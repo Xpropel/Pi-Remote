@@ -1722,7 +1722,8 @@ export function useRelay() {
     safeStore.set(SEND_MODE_KEY, next)
   }, [])
   const onlineRef = useRef(false)
-  const commandSendRef = useRef<(command: string, args?: Record<string, unknown>) => Promise<unknown>>(async () => {
+  const pinnedCommandRoomRef = useRef<string | null>(null)
+  const commandSendRef = useRef<(command: string, args?: Record<string, unknown>, targetRoomId?: string) => Promise<unknown>>(async () => {
     throw new Error("还没连上")
   })
   /** 同步 in-flight 锁：同一个 tick 的第二次 Enter 在 setState 之前就会被拒绝。 */
@@ -1833,7 +1834,7 @@ export function useRelay() {
   }, [])
   const failLazySendRef = useRef<(error: string, restore?: boolean) => void>(() => {})
   const cancelLazySendRef = useRef<(restore?: boolean) => void>(() => {})
-  const queueLazySendRef = useRef<(selection: LazySelection, text: string) => void>(() => {})
+  const queueLazySendRef = useRef<(selection: LazySelection, text: string, options?: { fromDraft?: boolean; retryKey?: string }) => boolean>(() => false)
   const lazyRoomReadyRef = useRef<(roomId: string, deviceId: string) => void>(() => {})
   const openLazyRoomRef = useRef<(roomId: string) => boolean>(() => false)
   const sessionTickets = useRef(createDeviceRequestTickets())
@@ -2326,6 +2327,7 @@ export function useRelay() {
             roomId: roomRef.current,
             shellId: String(event.shellId || ""),
             data: typeof event.data === "string" ? event.data : "",
+            ...(typeof event.seq === "number" ? { seq: event.seq } : {}),
           }
           for (const fn of shellListenersRef.current) fn(ev)
           break
@@ -3432,6 +3434,9 @@ export function useRelay() {
           draftHydratedRef.current = false
           if (current && gone.has(current)) clearRoom()
           else {
+            cancelLazySendRef.current(false)
+            clearLazyTimers()
+            lazyPendingModelRef.current = null
             lazySessionRef.current = null
             setLazySelection(null)
             setRoomId("")
@@ -4505,15 +4510,15 @@ export function useRelay() {
     // 气泡与上线帧都用展开后的全文，重试带回的也是全文，不会二次展开。
     const attachedFiles = fromDraft ? [...pendingFilesRef.current] : []
     const wireText = expandMentionText(text, attachedFiles)
-    // 点选但还没载入的会话：发送动作只排队，不在这里启动。真正加载发生在 queueLazySend。
+    // 点选但还没载入的会话：发送动作（包括失败气泡重试）都走 queueLazySend，不落进“先在左侧选一个会话”。
     const lazy = lazySessionRef.current
-    if (lazy && fromDraft) {
+    if (lazy) {
       if (lazySendRef.current) {
         setNotice({ text: "正在载入会话并发送，请稍候", tone: "warn", codes: ["progress"] })
         return
       }
-      queueLazySendRef.current(lazy, wireText)
-      if (attachedFiles.length) clearPendingFiles()
+      const queued = queueLazySendRef.current(lazy, wireText, { fromDraft, retryKey })
+      if (queued && attachedFiles.length) clearPendingFiles()
       return
     }
     if (!roomRef.current) {
@@ -4838,9 +4843,11 @@ export function useRelay() {
     return data
   }, [channel])
 
-  const runCommand = useCallback(async (command: string, args?: Record<string, unknown>) => {
+  const runCommand = useCallback(async (command: string, args?: Record<string, unknown>, targetRoomId?: string) => {
+    const pinnedRoomId = targetRoomId || pinnedCommandRoomRef.current || undefined
+    pinnedCommandRoomRef.current = null
     const switchesRoom = SWITCH_COMMANDS.has(command)
-    const lazy = lazySessionRef.current
+    const lazy = pinnedRoomId ? null : lazySessionRef.current
     if (lazy) {
       if (
         command === "get_available_models" ||
@@ -4892,11 +4899,17 @@ export function useRelay() {
       throw new RelayError("not_loaded", "先发送一条消息载入这个会话")
     }
     if (rosterActive({ deviceMode: deviceModeRef.current, devices: devicesRef.current, rooms: roomsRef.current })) {
-      const device = devicesRef.current.find((item) => item.id === selectedDeviceRef.current)
+      const targetDeviceId = pinnedRoomId
+        ? (roomsRef.current.find((item) => item.id === pinnedRoomId)?.deviceId ?? selectedDeviceRef.current)
+        : selectedDeviceRef.current
+      const device = devicesRef.current.find((item) => item.id === targetDeviceId)
       if (!device?.online) throw new RelayError("device_offline", COPY.deviceOffline)
     }
-    if (!roomRef.current) throw new RelayError("no_room", "先选一个会话")
-    if (!onlineRef.current) throw new RelayError("room_offline", "这个会话已结束，无法执行")
+    const effectiveRoomId = pinnedRoomId || roomRef.current
+    if (!effectiveRoomId) throw new RelayError("no_room", "先选一个会话")
+    if ((!pinnedRoomId || roomRef.current === pinnedRoomId) && !onlineRef.current) {
+      throw new RelayError("room_offline", "这个会话已结束，无法执行")
+    }
     // 预期目标只对"会换房间"的命令有效，且必须在前置校验通过之后记录：
     // delete_session 也带 sessionPath，提前记下会让 clearRoom 守卫长期失效、界面卡在"正在切换会话…"
     if (switchesRoom) {
@@ -4914,7 +4927,7 @@ export function useRelay() {
     const lostMessage = lostMessageFor(command)
     let data: unknown
     try {
-      data = await channel.command(roomRef.current, command, args, lostMessage)
+      data = await channel.command(effectiveRoomId, command, args, lostMessage)
     } catch (error) {
       // 没等到回应、断线后取不回结果：命令可能已经执行，切换类命令的预期目标要留着
       const unknownOutcome = errorCode(error) === "result_unknown"
@@ -5823,6 +5836,7 @@ export function useRelay() {
     if (roomRef.current !== send.sessionId) return
     const device = devicesRef.current.find((item) => item.id === send.deviceId)
     if (!device?.online) return
+    const isStillActive = () => lazySendRef.current?.token === token && roomRef.current === send.sessionId
     lazySubmitRef.current = token
     if (lazyReadyTimerRef.current) {
       window.clearTimeout(lazyReadyTimerRef.current)
@@ -5843,39 +5857,47 @@ export function useRelay() {
     if (lazyPendingModelRef.current?.sessionId === send.sessionId) lazyPendingModelRef.current = null
     try {
       if (pendingModel?.model) {
+        if (!isStillActive()) return
         try {
-          await commandSendRef.current("set_model", { provider: pendingModel.model.provider, modelId: pendingModel.model.modelId })
+          await commandSendRef.current("set_model", { provider: pendingModel.model.provider, modelId: pendingModel.model.modelId }, send.sessionId)
         } catch (error: unknown) {
           const msg = error instanceof Error ? error.message.trim() : ""
           stagedWarning = `切换模型失败：${msg || "命令失败"}`
         }
+        if (!isStillActive()) return
       }
       if (pendingModel?.thinkingLevel) {
+        if (!isStillActive()) return
         try {
-          await commandSendRef.current("set_thinking_level", { level: pendingModel.thinkingLevel })
+          await commandSendRef.current("set_thinking_level", { level: pendingModel.thinkingLevel }, send.sessionId)
         } catch (error: unknown) {
           const msg = error instanceof Error ? error.message.trim() : ""
           if (!stagedWarning) stagedWarning = `切换思考级别失败：${msg || "命令失败"}`
         }
+        if (!isStillActive()) return
       }
+      if (!isStillActive()) return
       // 刚载入的会话也走输入卡当前的投递方式：忙时按选择 steer / follow_up，空闲 prompt。
       const plan = deliveryPlan(sendModeRef.current, busyRef.current)
+      pinnedCommandRoomRef.current = send.sessionId
       const accepted = await commandSendRef.current(plan.command, args)
       // Same accept-time truth as sendText: a queued disposition (the room
       // was already busy when the lazy send landed) moves the bubble to
       // awaiting instead of leaving it at "sending" until consumption.
-      if (send.cid) noteSendAccepted(send.sessionId, send.cid, accepted)
+      if (send.cid && roomRef.current === send.sessionId) noteSendAccepted(send.sessionId, send.cid, accepted)
       if (lazySendRef.current?.token === token) {
         clearLazyTimers()
         setLazySend(stepLazySend(lazySendRef.current, { type: "submitted" }).send)
         // 只清这次发送的"正在发送…"；等待期间到达的错误/结果提示要保留，若暂存模型应用失败则提醒
-        if (stagedWarning) setNotice({ text: stagedWarning, tone: "warn" })
+        if (stagedWarning && roomRef.current === send.sessionId) setNotice({ text: stagedWarning, tone: "warn" })
         else setNotice((prev) => clearNoticeCode(prev, "lazy-send"))
       }
     } catch (error) {
       const message = error instanceof Error ? error.message : "发送失败"
       // 失败只进气泡：不摘掉发送中气泡、不回写草稿。
-      if (send.cid) dispatch({ type: "send-failed", cid: send.cid, error: message, drop: false })
+      if (send.cid && roomRef.current === send.sessionId) {
+        dispatch({ type: "send-failed", cid: send.cid, error: message, drop: false })
+      }
       if (lazySendRef.current?.token === token) {
         clearLazyTimers()
         setLazySend(stepLazySend(lazySendRef.current, { type: "failed" }).send)
@@ -5901,22 +5923,30 @@ export function useRelay() {
         void (async () => {
           let warning = ""
           if (target.model) {
+            if (roomRef.current !== roomId || lazySendRef.current) return
             try {
-              await commandSendRef.current("set_model", { provider: target.model.provider, modelId: target.model.modelId })
+              await commandSendRef.current(
+                "set_model",
+                { provider: target.model.provider, modelId: target.model.modelId },
+                roomId,
+              )
             } catch (error: unknown) {
               const msg = error instanceof Error ? error.message.trim() : ""
               warning = `切换模型失败：${msg || "命令失败"}`
             }
+            if (roomRef.current !== roomId || lazySendRef.current) return
           }
           if (target.thinkingLevel) {
+            if (roomRef.current !== roomId || lazySendRef.current) return
             try {
-              await commandSendRef.current("set_thinking_level", { level: target.thinkingLevel })
+              await commandSendRef.current("set_thinking_level", { level: target.thinkingLevel }, roomId)
             } catch (error: unknown) {
               const msg = error instanceof Error ? error.message.trim() : ""
               if (!warning) warning = `切换思考级别失败：${msg || "命令失败"}`
             }
+            if (roomRef.current !== roomId || lazySendRef.current) return
           }
-          if (warning) setNotice({ text: warning, tone: "warn" })
+          if (warning && roomRef.current === roomId) setNotice({ text: warning, tone: "warn" })
         })()
       }, 30)
       return
@@ -5937,42 +5967,26 @@ export function useRelay() {
     lazyRoomReadyRef.current = markLazyRoomReady
   }, [markLazyRoomReady])
 
-  /** 用户在未载入会话里点发送：先排队（清空输入），启动成功且房间上线后只提交一次。 */
-  const queueLazySend = useCallback((selection: LazySelection, text: string) => {
-    if (!authedRef.current) {
-      setNotice({ text: COPY.composerLinkDown, tone: "warn" })
-      return
-    }
+  /** 用户在未载入会话里点发送（含失败气泡重试）：先排队，启动成功且房间上线后只提交一次；返回是否已受理入队。 */
+  const queueLazySend = useCallback((selection: LazySelection, text: string, opts?: { fromDraft?: boolean; retryKey?: string }): boolean => {
+    const fromDraft = opts?.fromDraft !== false
+    if (!authedRef.current) { setNotice({ text: COPY.composerLinkDown, tone: "warn" }); return false }
     const device = devicesRef.current.find((item) => item.id === selection.deviceId)
-    if (!device?.online) {
-      setNotice({ text: COPY.deviceOffline, tone: "bad" })
-      return
-    }
-    if (lazySendRef.current) return
-    const attachedPlan = planSendImages([...pendingImagesRef.current])
+    if (!device?.online) { setNotice({ text: COPY.deviceOffline, tone: "bad" }); return false }
+    if (lazySendRef.current) return false
+    const attachedPlan = fromDraft ? planSendImages([...pendingImagesRef.current]) : { images: undefined, notice: null }
     if (attachedPlan.notice) setNotice({ text: attachedPlan.notice, tone: "warn" })
     const images = attachedPlan.images
     const token = ++lazyTokenSeq.current
     const localCid = newCid()
-    // LazySend 本体只有 image 单字段（类型在 lazySession.ts）；多图放在附加字段里随状态机原样传递。
-    const send: LazySendWithImages = {
-      token,
-      sessionId: selection.id,
-      deviceId: selection.deviceId,
-      phase: "starting",
-      text,
-      image: images?.[0] ?? null,
-      images,
-      cid: localCid,
-    }
+    const send: LazySendWithImages = { token, sessionId: selection.id, deviceId: selection.deviceId, phase: "starting", text, image: images?.[0] ?? null, images, cid: localCid }
     lazyAcceptedRef.current = 0
     lazySubmitRef.current = 0
     suppressStartedRoomsRef.current.delete(`${selection.deviceId}:${selection.id}`)
     clearLazyTimers()
     setLazySend(send)
-    setDraft("")
-    clearPendingImages()
-    // 先出乐观气泡：启动失败时失败状态留在气泡里，而不是把正文塞回输入框。
+    if (fromDraft) { draftRef.current = ""; setDraft(""); clearPendingImages() }
+    if (opts?.retryKey) dispatch({ type: "drop", key: opts.retryKey })
     noteLocalEchoCid(localCid)
     dispatch(images ? { type: "echo", text, images, cid: localCid } : { type: "echo", text, cid: localCid })
     setNotice({ text: lazySendPhaseText("starting"), tone: "warn", codes: ["progress"] })
@@ -5993,6 +6007,7 @@ export function useRelay() {
       // already_running / 已经在线：beginHarness 已经订阅了房间，
       // 等 subscribed/snapshot 的在线确认再提交（不在这里提前发）。
     })
+    return true
   }, [beginHarness, clearLazyTimers, clearPendingImages, failLazySend, noteLocalEchoCid, setLazySend])
 
   useEffect(() => {
@@ -6476,7 +6491,7 @@ export function useRelay() {
 }
 
 export type ShellStreamEvent =
-  | { type: "shell_output"; roomId: string; shellId: string; data: string }
+  | { type: "shell_output"; roomId: string; shellId: string; data: string; seq?: number }
   | { type: "shell_exit"; roomId: string; shellId: string; code: number | null; signal: string | null }
 
 /** usage_state 帧载荷（契约 §4.7.1）：pi 终端 footer 的实时数据。

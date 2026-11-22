@@ -63,7 +63,15 @@ export function PiLoginCard({ variant, relayHost, state = "empty", value = "", o
       <h1 className="mt-5 mb-0 text-(length:--cw-text-2xl) leading-[26px] font-semibold tracking-[-0.015em] text-(--cw-text)">连接 Pi-Remote</h1>
       <p className="mt-1.5 mb-0 text-(length:--cw-text-base) leading-[20px] text-(--cw-pi-text-secondary)">
         {/* 手机宽度放不下一行：两句分两行，免得末行只剩「里。」 */}
-        输入查看端 token。{phone ? <br /> : null}token 只存在这个浏览器里。
+        {phone ? (
+          <>
+            输入查看端 token。
+            <br />
+            token 只存在这个浏览器里。
+          </>
+        ) : (
+          "输入查看端 token。token 只存在这个浏览器里。"
+        )}
       </p>
       <ATokenInput
         label="查看端 token"

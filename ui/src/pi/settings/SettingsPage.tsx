@@ -16,6 +16,7 @@ import { openPiDialog, PI_UI_IDS, piDialogOf, type PiContainerProps } from "@/pi
 import { useNow } from "@/pi/hooks/useNow"
 import { useSettingsDialogFocus } from "./dialogFocus"
 import { SettingsProvider, useSettings, useSettingsLocalState } from "./SettingsContext"
+import { getRememberedSettingsPage, rememberSettingsPage as setRememberedSettingsPage } from "./rememberPage"
 import { settingsPiRestartBannerOf } from "./pages/settingsPiRestart.ts"
 import { settingsPiUpdateRowOf } from "./pages/settingsPiUpdate.ts"
 import { SettingsPiRestartDialog, useSettingsPiRestart } from "./pages/useSettingsPiRestart.tsx"
@@ -100,20 +101,31 @@ let lastSettingsPage: SettingsPageId | null = null
  */
 export function rememberSettingsPage(page: SettingsPageId): void {
   lastSettingsPage = settingsPageIdOf(page)
+  setRememberedSettingsPage(lastSettingsPage)
 }
 
 export function SettingsPage({ p, theme, page, initialPage, onPageChange, onBack }: SettingsPageProps) {
-  const [innerPage, setInnerPage] = useState<SettingsPageId>(() => settingsPageIdOf(page ?? initialPage ?? lastSettingsPage ?? "general"))
+  const [innerPage, setInnerPage] = useState<SettingsPageId>(() =>
+    settingsPageIdOf(page ?? initialPage ?? getRememberedSettingsPage() ?? lastSettingsPage ?? "general"),
+  )
   const [documentTheme] = useState<SettingsTheme>(themeFromDocument)
   const activePage = settingsPageIdOf(page ?? innerPage)
   const activeTheme = theme ?? documentTheme
-  const [prefs, prefActions] = useSettingsLocalState()
   const { toast, show: showToast } = useSettingsToast()
+  const [prefs, prefActions] = useSettingsLocalState({
+    onPersistError: (next, prev) => {
+      showToast(
+        next.language !== prev.language ? "无法保存语言设置，请允许浏览器存储。" : "无法保存设置，请允许浏览器存储。",
+        "bad",
+      )
+    },
+  })
 
   const setPage = useCallback(
     (next: SettingsPageId) => {
       // Remember every tab the user lands on so a remount restores it.
       lastSettingsPage = next
+      setRememberedSettingsPage(next)
       if (page === undefined) setInnerPage(next)
       onPageChange?.(next)
     },
@@ -125,6 +137,7 @@ export function SettingsPage({ p, theme, page, initialPage, onPageChange, onBack
       ...prefActions,
       back: () => {
         if (onBack) onBack()
+        else if (p.act.closeSettings) p.act.closeSettings()
         else p.act.openSession()
       },
       notify: showToast,

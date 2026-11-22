@@ -87,8 +87,13 @@ export function storedTimeLabel(now: number, at: number | undefined | null): str
   const diff = Math.max(0, now - at)
   if (diff < 60_000) return "刚刚"
   if (diff < 3_600_000) return `${Math.floor(diff / 60_000)}m`
-  const full = fullTimeLabel(at)
-  return new Date(at).getFullYear() === new Date(now).getFullYear() ? full.replace(/^\d+年|^\d{4}[/-]/, "") : full
+  const d = new Date(at)
+  if (d.getFullYear() === new Date(now).getFullYear()) {
+    const hh = String(d.getHours()).padStart(2, "0")
+    const mm = String(d.getMinutes()).padStart(2, "0")
+    return `${d.getMonth() + 1}月${d.getDate()}日 ${hh}:${mm}`
+  }
+  return fullTimeLabel(at)
 }
 
 /** Accessible row label: title + full timestamp, so screen readers and tooltips can tell same-title rows apart (D-3). */

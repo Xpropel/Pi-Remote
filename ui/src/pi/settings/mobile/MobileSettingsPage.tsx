@@ -14,6 +14,7 @@ import { ChevronLeft } from "lucide-react"
 import { openPiDialog, PI_UI_IDS, piDialogOf, type PiContainerProps } from "@/pi/containers/types"
 import { useSettingsDialogFocus } from "../dialogFocus.ts"
 import { SettingsProvider, useSettingsLocalState } from "../SettingsContext.tsx"
+import { getRememberedMobileSettingsPage, rememberMobileSettingsPage as setRememberedMobileSettingsPage } from "../rememberPage.ts"
 import {
   settingsThemeOf,
   type SettingsActions,
@@ -115,12 +116,23 @@ let lastMobileSettingsPage: MobileSettingsPageId | null = null
  *  deep-link counterpart of the desktop rememberSettingsPage). */
 export function rememberMobileSettingsPage(page: MobileSettingsPageId): void {
   lastMobileSettingsPage = mobilePageIdOf(page)
+  setRememberedMobileSettingsPage(lastMobileSettingsPage)
 }
 
 export function MobileSettingsPage({ p, theme, page, initialPage, onPageChange, onExit }: MobileSettingsPageProps) {
-  const [innerPage, setInnerPage] = useState<MobileSettingsPageId>(() => mobilePageIdOf(page ?? initialPage ?? lastMobileSettingsPage ?? "index"))
+  const [innerPage, setInnerPage] = useState<MobileSettingsPageId>(() =>
+    mobilePageIdOf(page ?? initialPage ?? getRememberedMobileSettingsPage() ?? lastMobileSettingsPage ?? "index"),
+  )
   const [previewTheme, setPreviewTheme] = useState<SettingsThemePref | null>(null)
-  const [prefs, prefActions] = useSettingsLocalState()
+  const { toast, show: showToast } = useSettingsToast()
+  const [prefs, prefActions] = useSettingsLocalState({
+    onPersistError: (next, prev) => {
+      showToast(
+        next.language !== prev.language ? "无法保存语言设置，请允许浏览器存储。" : "无法保存设置，请允许浏览器存储。",
+        "bad",
+      )
+    },
+  })
   const documentOrSystemTheme = useResolvedTheme()
   const mainRef = useRef<HTMLElement | null>(null)
   const rootRef = useRef<HTMLDivElement | null>(null)
@@ -139,6 +151,7 @@ export function MobileSettingsPage({ p, theme, page, initialPage, onPageChange, 
     (next: MobileSettingsPageId) => {
       // Remember the page so a remount restores it (F1).
       lastMobileSettingsPage = next
+      setRememberedMobileSettingsPage(next)
       if (page === undefined) setInnerPage(next)
       onPageChange?.(next)
     },
@@ -147,6 +160,7 @@ export function MobileSettingsPage({ p, theme, page, initialPage, onPageChange, 
 
   const exit = useCallback(() => {
     if (onExit) onExit()
+    else if (p.act.closeSettings) p.act.closeSettings()
     else p.act.openSession()
   }, [onExit, p.act])
 
@@ -158,7 +172,6 @@ export function MobileSettingsPage({ p, theme, page, initialPage, onPageChange, 
     navigate("index")
   }, [activePage, exit, navigate])
 
-  const { toast, show: showToast } = useSettingsToast()
   const act = useMemo<SettingsActions>(
     () => ({
       ...prefActions,

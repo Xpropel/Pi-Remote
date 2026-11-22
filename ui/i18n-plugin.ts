@@ -49,7 +49,18 @@ export function sourceMessage(node: ts.Node): string | null {
 
 export function productModule(id: string): boolean {
   const file = id.split("?")[0].replaceAll("\\", "/")
-  return /\/src\/.*\.tsx?$/.test(file) && !/\/src\/(?:i18n\/|pi\/dev\/)/.test(file) && !file.endsWith(".d.ts")
+  return /\/src\/.*\.tsx?$/.test(file) && !/\/src\/(?:i18n\/|(?:.*\/)?dev\/)/.test(file) && !file.endsWith(".d.ts")
+}
+
+function hasI18nIgnoreTrivia(node: ts.Node): boolean {
+  const source = node.getSourceFile()
+  if (!source) return false
+  const text = source.text
+  const leadingTrivia = text.slice(node.pos, node.getStart(source))
+  if (leadingTrivia.includes("i18n-ignore")) return true
+  const trailing = ts.getTrailingCommentRanges(text, node.end)
+  if (trailing?.some((range) => text.slice(range.pos, range.end).includes("i18n-ignore"))) return true
+  return false
 }
 
 /** Literal types, object keys, imports and tagged code templates are not UI copy. */
@@ -57,10 +68,23 @@ export function excludedNode(node: ts.Node): boolean {
   const parent = node.parent
   if (!parent) return false
   if (ts.isTypeNode(node) || ts.isTypeNode(parent)) return true
-  if ((ts.isPropertyAssignment(parent) || ts.isPropertyDeclaration(parent) || ts.isMethodDeclaration(parent)) && parent.name === node) return true
+  if (
+    (ts.isPropertyAssignment(parent) ||
+      ts.isPropertyDeclaration(parent) ||
+      ts.isPropertySignature(parent) ||
+      ts.isMethodDeclaration(parent) ||
+      ts.isEnumMember(parent) ||
+      ts.isGetAccessorDeclaration(parent) ||
+      ts.isSetAccessorDeclaration(parent)) &&
+    parent.name === node
+  ) {
+    return true
+  }
+  if (ts.isBindingElement(parent) && (parent.propertyName === node || parent.name === node)) return true
+  if (ts.isElementAccessExpression(parent) && parent.argumentExpression === node) return true
   if (ts.isImportDeclaration(parent) || ts.isExportDeclaration(parent) || ts.isTaggedTemplateExpression(parent)) return true
   // CSS selectors and original-language error matching must remain structural.
-  if ((ts.isStringLiteralLike(node) || ts.isTemplateExpression(node) || ts.isJsxText(node)) && node.getFullText().includes("i18n-ignore")) return true
+  if ((ts.isStringLiteralLike(node) || ts.isTemplateExpression(node) || ts.isJsxText(node)) && hasI18nIgnoreTrivia(node)) return true
   if (ts.isCallExpression(parent) && ts.isIdentifier(parent.expression) && parent.expression.text === "translate") return true
   if (ts.isCallExpression(parent) && ts.isPropertyAccessExpression(parent.expression)) {
     const method = parent.expression.name.text

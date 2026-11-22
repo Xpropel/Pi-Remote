@@ -152,7 +152,7 @@ test("useRelay 接线：恢复的设备成为初始选中设备（applyRoster �
 test("useRelay 接线：auth_result 的懒分支不订阅别的房间，且设备在线时按在线呈现", () => {
   const at = relay.indexOf("if (lazySessionRef.current) {")
   const body = relay.slice(at, relay.indexOf("} else if (!deviceModeRef.current) {", at))
-  assert.match(body, /if \(lazyDevice\?\.online\) setOnline\(true\)/)
+  assert.match(body, /if \(lazyDevice\?\.online\)\s*(?:\{[\s\S]*?setOnline\(true\)[\s\S]*?\}|setOnline\(true\))/)
   assert.doesNotMatch(body, /subscribeRef\.current/, "懒分支里不能订阅任何房间")
 })
 

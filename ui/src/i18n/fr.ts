@@ -2584,4 +2584,13 @@ export const FR: Record<string, string> = {
   "、": ",",
   "「": "« ",
   "」": " »",
+  "还有 {0} 项没有传过来，请在电脑上选": "{0} autres options n'ont pas été transmises ; sélectionnez-les sur votre ordinateur",
+  "隐藏令牌": "Masquer le jeton",
+  "输入查看端 token。token 只存在这个浏览器里。": "Saisissez le jeton d'accès en lecture. Il est enregistré uniquement dans ce navigateur.",
+  "允许向工作区外执行 {0}？": "Autoriser {0} hors de l'espace de travail ?",
+  "超时时间需为整数（100 - 600,000 毫秒）": "Le délai d'expiration doit être un entier (100 - 600,000 ms)",
+  "无法保存设置，请允许浏览器存储。": "Impossible d'enregistrer les paramètres. Veuillez autoriser le stockage du navigateur.",
+  "{0}月{1}日 {2}:{3}": "{1}/{0} {2}:{3}",
+  "从 {0} 起累计到今天的 {1}总量：{2}": "Cumul de {1} du {0} à aujourd'hui : {2}",
+  "近一年共使用 {0} Token · 其中 {1} 月占 {2}": "{0} tokens utilisés sur l'année écoulée · Le mois {1} représente {2}",
 }

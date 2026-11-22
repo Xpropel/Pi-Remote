@@ -208,7 +208,7 @@ export function PiApprovalCard({
             })}
             {dialog.optionsTotal != null && dialog.optionsTotal > options.length && (
               <div className={cn("text-(length:--cw-text-sm)", T_SECONDARY)}>
-                还有 {dialog.optionsTotal - options.length} 项没有传过来，请在电脑上选
+                {`还有 ${dialog.optionsTotal - options.length} 项没有传过来，请在电脑上选`}
               </div>
             )}
           </div>
@@ -242,7 +242,7 @@ export function PiApprovalCard({
             })}
             {dialog.optionsTotal != null && dialog.optionsTotal > options.length && (
               <div className={cn("text-(length:--cw-text-sm)", T_SECONDARY)}>
-                还有 {dialog.optionsTotal - options.length} 项没有传过来，请在电脑上选
+                {`还有 ${dialog.optionsTotal - options.length} 项没有传过来，请在电脑上选`}
               </div>
             )}
             <div className="mt-1 flex items-center gap-2">

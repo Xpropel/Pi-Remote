@@ -142,12 +142,30 @@ function parseSessionRaw(raw, { strict = false, action = "读取会话" } = {}) 
   return { header, entries, byId, leafId, name, labels };
 }
 
+function parseTimestampMs(raw) {
+  if (typeof raw === "number" && Number.isFinite(raw)) return raw;
+  if (typeof raw === "string" && raw.trim()) {
+    const ms = Date.parse(raw);
+    if (Number.isFinite(ms)) return ms;
+  }
+  return undefined;
+}
+
+/** 只有非 session_info 的正文/树条目带 parentId 才算树形会话；
+ *  单独追加的 session_info（改名）不得把旧版平铺会话误判成树形而藏掉历史消息。 */
+function hasTreeEntries(entries) {
+  return (
+    Array.isArray(entries) &&
+    entries.some(
+      (e) => e && e.type !== "session_info" && typeof e.id === "string" && e.id && Object.prototype.hasOwnProperty.call(e, "parentId"),
+    )
+  );
+}
+
 /** 从 leafId 沿 parentId 走回根并反转为 root→leaf；旧格式/测试条目未带 parentId 或 id 时退回顺序列表。 */
 function buildActiveBranch(entries, { byId = null, leafId = null } = {}) {
   if (!Array.isArray(entries) || !entries.length) return [];
-  const hasTree = entries.some(
-    (e) => e && typeof e.id === "string" && e.id && Object.prototype.hasOwnProperty.call(e, "parentId"),
-  );
+  const hasTree = hasTreeEntries(entries);
   if (!hasTree) return [...entries];
   const map = byId instanceof Map ? byId : new Map();
   if (!(byId instanceof Map)) {
@@ -224,7 +242,7 @@ function readArchive(file, options = {}) {
       id: String(entry.id || messages.length),
       role,
       text,
-      timestamp: typeof entry.timestamp === "number" ? entry.timestamp : undefined,
+      timestamp: parseTimestampMs(entry.timestamp),
     });
   }
   let used = 0;
@@ -238,6 +256,7 @@ function readArchive(file, options = {}) {
   const kept = messages.slice(start);
   const first = messages.find((item) => item.role === "user");
   const idFromName = path.basename(file).replace(/\.jsonl$/, "").split("_").pop();
+  const headerTs = header ? parseTimestampMs(header.timestamp) : undefined;
   return {
     id: header && header.id ? String(header.id) : idFromName,
     path: file,
@@ -248,7 +267,7 @@ function readArchive(file, options = {}) {
     modified: new Date(stat.mtimeMs).toISOString(),
     updatedAt: stat.mtimeMs,
     sizeBytes: stat.size,
-    createdAt: header && typeof header.timestamp === "number" ? header.timestamp : stat.mtimeMs,
+    createdAt: headerTs !== undefined ? headerTs : stat.mtimeMs,
     parentSession: header && header.parentSession ? String(header.parentSession) : null,
     truncated: start > 0,
     omitted: start,
@@ -302,7 +321,7 @@ function renameSessionFileOnDisk(file, rawName, _options = {}) {
   const entry = {
     type: "session_info",
     id: entryId,
-    parentId: parsed.leafId || null,
+    ...(hasTreeEntries(parsed.entries) ? { parentId: parsed.leafId || null } : {}),
     timestamp: new Date().toISOString(),
     name,
   };

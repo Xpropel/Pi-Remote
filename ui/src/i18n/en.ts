@@ -1022,7 +1022,7 @@ export const EN: Record<string, string> = {
   "已加密 · 等内容钥": "Encrypted · Waiting for content key",
   "已加密 · 无法解密": "Encrypted · Unable to decrypt",
   "本会话都允许": "Allow for this session",
-  "允许执行 {0}？": "Allow execution of {0}?",
+  "允许执行 {0}？": "Allow {0}?",
   "是": "Yes",
   "否": "No",
   "压缩中": "Compacting",
@@ -2583,5 +2583,14 @@ export const EN: Record<string, string> = {
   "）": ")",
   "、": ",",
   "「": "“",
-  "」": "”"
+  "」": "”",
+  "还有 {0} 项没有传过来，请在电脑上选": "{0} more options weren't sent; select them on your computer",
+  "隐藏令牌": "Hide token",
+  "输入查看端 token。token 只存在这个浏览器里。": "Enter the viewer token. The token is stored only in this browser.",
+  "允许向工作区外执行 {0}？": "Allow {0} outside the workspace?",
+  "超时时间需为整数（100 - 600,000 毫秒）": "Timeout must be an integer (100 - 600,000 ms)",
+  "无法保存设置，请允许浏览器存储。": "Unable to save settings. Please allow browser storage.",
+  "{0}月{1}日 {2}:{3}": "{0}/{1} {2}:{3}",
+  "从 {0} 起累计到今天的 {1}总量：{2}": "Cumulative {1} from {0} to today: {2}",
+  "近一年共使用 {0} Token · 其中 {1} 月占 {2}": "Used {0} tokens over the past year · Month {1} accounts for {2}"
 }

@@ -148,24 +148,74 @@ function startViewerServer(config, rooms, store, relayContext, onListening, onEr
   // and when broadcasting content_key_request frames to every keyed end.
   relayContext.viewerKeyEndpoints = viewerKeyEndpoints;
 
+  const ADMIN_REPLAY_WINDOW_MS = 5 * 60 * 1000;
+  const ADMIN_REPLAY_MAX = 2000;
+  const adminSigReplay = new Map(); // `${signerId}\0${nonce}` -> expiresAt
+
+  const MUTATING_ROOM_COMMANDS = new Set([
+    "prompt", "steer", "follow_up", "abort", "compact", "regenerate",
+    "new_session", "switch_session", "fork", "clone", "navigate_tree", "delete_session",
+    "bash", "shell_open", "shell_input", "shell_resize", "shell_close",
+    "set_model", "set_thinking_level", "set_session_name", "rename_session",
+    "rename_session_file", "fork_session_file",
+  ]);
+  const plaintextPolicy = () => (config && config.cryptoPlaintextRooms) || "allow";
+  const expirePendingPair = (entry) => {
+    const pendingWs = entry && entry.pending && entry.pending.ws;
+    if (pendingWs && pendingWs.readyState === 1) {
+      send(pendingWs, { type: "pair_expired" }, config);
+      try { pendingWs.close(1000, "pair expired"); } catch {}
+    }
+  };
+
   /**
    * adminSig track (design §7): instead of the adminToken, a registered, admin-flagged,
    * non-revoked viewer signs the management frame with its VIK. The signed payload is
    * pinned in pairing.adminPayload and documented in protocol/v4.json (crypto.auth).
-   * A connection already bound to a viewerId may only sign as that viewer.
+   * H-6: adminSig is ONLY accepted on a key-authenticated connection bound to the
+   * signer's viewerId (never on viewerToken-only sockets), and supports optional
+   * adminTs / adminNonce freshness & replay protection when present.
    */
   const adminSigAuthorized = (socket, frame) => {
     if (typeof frame.adminSig !== "string" || !frame.adminSig) return false;
     // The signer is named by the dedicated adminBy field, falling back to the
     // connection's bound viewerId. frame.viewerId is never the signer: on
     // viewer_revoke it names the revocation target instead.
-    const bound = socket._state && socket._state.viewerId ? socket._state.viewerId : "";
+    const st = socket._state;
+    const bound = st && st.auth === "key" && st.viewerId ? st.viewerId : "";
     const claimed = typeof frame.adminBy === "string" ? frame.adminBy.trim() : "";
     const signerId = claimed || bound;
-    if (!signerId || (bound && signerId !== bound)) return false;
+    if (!bound || signerId !== bound) return false;
+    const hasReplayFields = frame.adminTs !== undefined || frame.adminNonce !== undefined;
+    let replayKey = null;
+    const now = Date.now();
+    if (hasReplayFields) {
+      if (typeof frame.adminTs !== "number" || !Number.isFinite(frame.adminTs) || Math.abs(now - frame.adminTs) > ADMIN_REPLAY_WINDOW_MS) {
+        return false;
+      }
+      if (typeof frame.adminNonce !== "string" || frame.adminNonce.length < 8 || frame.adminNonce.length > 128) {
+        return false;
+      }
+      for (const [k, exp] of adminSigReplay) {
+        if (exp <= now) adminSigReplay.delete(k);
+        else break;
+      }
+      replayKey = `${signerId}\0${frame.adminNonce}`;
+      const existingExp = adminSigReplay.get(replayKey);
+      if (existingExp && existingExp > now) return false;
+    }
     const row = viewerRowSafe(signerId);
     if (!row || row.admin !== true || row.revokedAt || !row.signPub) return false;
-    return verifyP256(row.signPub, adminPayload(frame), frame.adminSig);
+    if (!verifyP256(row.signPub, adminPayload(frame), frame.adminSig)) return false;
+    if (replayKey) {
+      adminSigReplay.set(replayKey, now + ADMIN_REPLAY_WINDOW_MS);
+      while (adminSigReplay.size > ADMIN_REPLAY_MAX) {
+        const oldest = adminSigReplay.keys().next().value;
+        if (oldest === undefined) break;
+        adminSigReplay.delete(oldest);
+      }
+    }
+    return true;
   };
 
   /** Dual-track admin gate for management frames: adminToken OR adminSig. On failure
@@ -395,11 +445,21 @@ function startViewerServer(config, rooms, store, relayContext, onListening, onEr
     armWaiter(rooms, entry, waiter, config);
     rooms.commandWaiters.set(wireId, entry);
     if (dedupeKey) rooms.dedupe.set(dedupeKey, entry);
-    send(socket, { type: "command_accepted", id: origId, room: room && room.id ? room.id : undefined, deviceId: extra.deviceId, timeoutMs }, config);
     const outboundFrame = { type: "command", id: wireId, command: cmdName, args: commandArgs, timeoutMs };
     if (room && room.id) outboundFrame.room = room.id;
     if (extra.deviceId) outboundFrame.deviceId = extra.deviceId;
-    send(local, outboundFrame, config);
+    // M-7: verify send(local, outboundFrame) succeeded before accepting; on failure
+    // unwind waiter/dedupe/onSettle (releasing harness startInFlight) immediately.
+    if (!send(local, outboundFrame, config)) {
+      finishWaiter(waiter);
+      entry.waiters = [];
+      rooms.commandWaiters.delete(wireId);
+      if (dedupeKey && rooms.dedupe.get(dedupeKey) === entry) rooms.dedupe.delete(dedupeKey);
+      settleEntry(entry);
+      send(socket, ackFrame(origId, false, { ...ackExtra, error: "本机消息通道不可用，命令未能送出，请稍后重试", code: "offline" }), config);
+      return;
+    }
+    send(socket, { type: "command_accepted", id: origId, room: room && room.id ? room.id : undefined, deviceId: extra.deviceId, timeoutMs }, config);
   }
 
   function onlineRoomByCwd(deviceId, cwd, platform = "", activeRoomId = null) {
@@ -487,9 +547,13 @@ function startViewerServer(config, rooms, store, relayContext, onListening, onEr
     const deviceId = String(frame.deviceId).trim();
     const cmdName = String(frame.command || "");
     const commandArgs = frame.args && typeof frame.args === "object" ? frame.args : {};
-    const accountId = typeof frame.accountId === "string" && frame.accountId.trim() ? frame.accountId.trim() : normalizeAccount(config.accountId);
+    const accountId = viewerAccount();
     const deviceRecord = devices.get(deviceId);
     const dev = deviceRecord; // 锚点形状：relay/viewer.js 的文件级命令路由（ui-sync.test.mjs 钉住）
+    if (deviceRecord && deviceRecord.accountId && deviceRecord.accountId !== accountId) {
+      send(socket, ackFrame(origId, false, { error: DEVICE_ERRORS.no_device, code: "no_device", deviceId }), config);
+      return;
+    }
     let known = !!deviceRecord;
     if (!known) {
       try { known = !!index.getDeviceRow(accountId, deviceId); } catch { known = false; }
@@ -784,6 +848,7 @@ function startViewerServer(config, rooms, store, relayContext, onListening, onEr
             rooms.viewers.add(socket);
             state.auth = "key";
             state.viewerId = pend.viewerId;
+            state.accountId = viewerAccount();
             // New key-auth surface only: auth:"key", the bound viewerId, and the
             // account's agreed ackFp (null while unknown or diverged, §7). The token
             // path's auth_result below stays byte-identical for existing clients.
@@ -797,7 +862,7 @@ function startViewerServer(config, rooms, store, relayContext, onListening, onEr
               authResult.inbox = rooms.inboxSnapshotFor(socket);
             }
             send(socket, authResult, config);
-            replaySessionArchives(socket, devices, config);
+            replaySessionArchives(socket, devices, config, viewerAccount());
             log("viewer 已认证 key", pend.viewerId, helloText(state));
             return;
           }
@@ -836,6 +901,7 @@ function startViewerServer(config, rooms, store, relayContext, onListening, onEr
             noteAuthSuccess(source);
             releaseUnauthenticated();
             state.authed = true;
+            state.accountId = viewerAccount();
             Object.assign(state, parseHello(frame));
             clearTimeout(state.authTimer);
             rooms.viewers.add(socket);
@@ -854,7 +920,7 @@ function startViewerServer(config, rooms, store, relayContext, onListening, onEr
               authResult.inbox = rooms.inboxSnapshotFor(socket);
             }
             send(socket, authResult, config);
-            replaySessionArchives(socket, devices, config);
+            replaySessionArchives(socket, devices, config, viewerAccount());
             log("viewer 已认证（当前房间", rooms.list().length, "个）", helloText(state));
           } else {
             // 业务帧/坏帧在未认证阶段一律按认证失败处理：不进入下面的 switch，不产生订阅、命令等副作用。
@@ -903,6 +969,15 @@ function startViewerServer(config, rooms, store, relayContext, onListening, onEr
             const room = rooms.peek(roomId);
             if (!room) {
               send(socket, ackFrame(origId, false, { room: roomId || undefined, error: "会话不存在", code: "no_room" }), config);
+              return;
+            }
+            const schedEnc = store.encInfo(room.id);
+            if (schedEnc) {
+              send(socket, ackFrame(origId, false, { room: room.id, error: "已加密会话不支持明文定时消息", code: "crypto_required" }), config);
+              return;
+            }
+            if (plaintextPolicy() !== "allow") {
+              send(socket, ackFrame(origId, false, { room: room.id, error: "plaintext rooms are disabled by the cryptoPlaintextRooms policy", code: "unsupported" }), config);
               return;
             }
             const scheduleResult = rooms.createSchedule(viewerAccount(), { ...frame, roomId: room.id });
@@ -1169,7 +1244,7 @@ function startViewerServer(config, rooms, store, relayContext, onListening, onEr
             let body = null;
             if (since && since.rev) {
               const snap = store.snapshot(room.id, { limit: config.maxSnapshotRecords, maxBytes: config.maxSnapshotBytes, since });
-              if (snap && snap.delta) body = snapshotBodyFrom(snap);
+              if (snap && snap.delta) body = snapshotBodyWithFinalFrames(snapshotBodyFrom(snap), room);
             }
             const snapBody = body || fullSnapshotBody(room);
             send(socket, snapshotFrame(room, snapBody), config);
@@ -1251,6 +1326,10 @@ function startViewerServer(config, rooms, store, relayContext, onListening, onEr
               send(socket, ackFrame(frame.id, false, { room: room.id, error: "该会话未加密，不能发送 enc 信封", code: "bad_args" }), config);
               return;
             }
+            if (plaintextPolicy() !== "allow") {
+              send(socket, ackFrame(frame.id, false, { room: room.id, error: "plaintext rooms are disabled by the cryptoPlaintextRooms policy", code: "unsupported" }), config);
+              return;
+            }
             // 不再静默截断：截断后的半句话会被当成完整指令注入（单帧上限 maxPayloadBytes 已兜住体积）
             const text = String(frame.text ?? "");
             if (!text.trim()) {
@@ -1279,10 +1358,24 @@ function startViewerServer(config, rooms, store, relayContext, onListening, onEr
             const room = rooms.touch(rooms.peek(String(frame.room || "")));
             const origId = frame.id ? String(frame.id) : null;
             if (!room) { send(socket, ackFrame(origId, false, { error: "会话不存在", code: "no_room" }), config); return; }
+            const roomCmdName = String(frame.command || "");
+            const cmdEnc = store.encInfo(room.id);
+            if (cmdEnc) {
+              if (!hasCap(socket, "crypto.content")) {
+                send(socket, ackFrame(origId, false, { room: room.id, error: "该会话已加密，需要支持正文加密的客户端", code: "crypto_required" }), config);
+                return;
+              }
+            } else {
+              const policy = plaintextPolicy();
+              if (policy === "deny" || (policy === "readonly" && MUTATING_ROOM_COMMANDS.has(roomCmdName))) {
+                send(socket, ackFrame(origId, false, { room: room.id, error: "plaintext rooms are disabled by the cryptoPlaintextRooms policy", code: "unsupported" }), config);
+                return;
+              }
+            }
             // P9 B：旧网页按房间寻址的 delete_session，成功后同样清服务器副本。
             // 会话 id 从 sessionPath 反推（文件名最后一个 _ 之后、.jsonl 之前），索引键用服务端绑定的设备/账号。
             const extra = {};
-            if (String(frame.command || "") === "delete_session") {
+            if (roomCmdName === "delete_session") {
               const sessionId = sessionIdFromPath(frame.args && frame.args.sessionPath);
               if (sessionId) {
                 const deviceId = String(room.deviceId || UNREGISTERED_DEVICE);
@@ -1296,7 +1389,7 @@ function startViewerServer(config, rooms, store, relayContext, onListening, onEr
             // read ciphertext and the extension-side scan would have to decrypt
             // per viewer — the room answers with an explicit unsupported marker
             // instead of being silently omitted from the results.
-            if (String(frame.command || "") === "search_session_bodies" && store.encInfo(room.id)) {
+            if (roomCmdName === "search_session_bodies" && cmdEnc) {
               send(socket, ackFrame(origId, false, { error: "该会话已加密，正文搜索不支持", code: "unsupported", room: room.id, data: { unsupported: true, reason: "room_encrypted", roomId: room.id } }), config);
               break;
             }
@@ -1410,6 +1503,10 @@ function startViewerServer(config, rooms, store, relayContext, onListening, onEr
             const room = rooms.touch(rooms.peek(String(frame.room || "")));
             const origId = frame.id ? String(frame.id) : null;
             if (!room) { send(socket, ackFrame(origId, false, { error: "会话不存在", code: "no_room" }), config); return; }
+            if (!store.encInfo(room.id) && plaintextPolicy() !== "allow") {
+              send(socket, errorFrame("unsupported", "plaintext rooms are disabled by the cryptoPlaintextRooms policy", { id: origId, room: room.id }), config);
+              return;
+            }
             // 应答面按 cap 门控（A-6）：未声明 dialog.respond 的（旧）端不许应答，按
             // "已关闭"回绝，不转发、不建 waiter。观察形态的 dialog 卡不受此限——
             // 补发/直播只剥 answerable 字段，卡片照常只读展示。
@@ -1421,6 +1518,12 @@ function startViewerServer(config, rooms, store, relayContext, onListening, onEr
             const slot = dialogId && room.dialogs ? room.dialogs[dialogId] : null;
             if (!slot || slot.answerable !== true || !room.online || !room.local) {
               send(socket, errorFrame("dialog_gone", undefined, { id: origId, room: room.id }), config);
+              return;
+            }
+            // H-8: sealed dialog slots require crypto.dialog before accepting any answer
+            // (including field-less actions like allow/deny).
+            if ((slot.sealed === true || slot.textEnc || slot.titleEnc) && !hasCap(socket, "crypto.dialog")) {
+              send(socket, errorFrame("crypto_required", "该弹窗已加密，需要支持 crypto.dialog 的客户端", { id: origId, room: room.id }), config);
               return;
             }
             // 多选槽（G3）再加一道 cap：未声明 dialog.multiselect 的端从未拿到可答卡，
@@ -1509,6 +1612,15 @@ function startViewerServer(config, rooms, store, relayContext, onListening, onEr
               send(socket, ackFrame(frame.id, false, { error: "会话不存在", code: "no_room" }), config);
               return;
             }
+            const abortEnc = store.encInfo(room.id);
+            if (abortEnc && !hasCap(socket, "crypto.content")) {
+              send(socket, ackFrame(frame.id, false, { room: room.id, error: "该会话已加密，需要支持正文加密的客户端", code: "crypto_required" }), config);
+              return;
+            }
+            if (!abortEnc && plaintextPolicy() !== "allow") {
+              send(socket, ackFrame(frame.id, false, { room: room.id, error: "plaintext rooms are disabled by the cryptoPlaintextRooms policy", code: "unsupported" }), config);
+              return;
+            }
             if (!forwardToLocal(socket, room, { type: "abort", room: room.id }, frame, {
               offline: "本机未连接，无法中断",
               backpressure: "本机消息通道积压，中断请求未能送出，请稍后重试",
@@ -1522,7 +1634,12 @@ function startViewerServer(config, rooms, store, relayContext, onListening, onEr
             // 配对码只在内存里、只能用一次；日志不打印码本身
             const origId = frame.id ? String(frame.id) : null;
             const now = Date.now();
-            for (const [code, pairEntry] of relayContext.pairCodes) if (pairEntry.expiresAt <= now) relayContext.pairCodes.delete(code);
+            for (const [code, pairEntry] of relayContext.pairCodes) {
+              if (pairEntry.expiresAt <= now) {
+                relayContext.pairCodes.delete(code);
+                expirePendingPair(pairEntry);
+              }
+            }
             if (relayContext.pairCodes.size >= PAIR_CODES_MAX) {
               send(socket, ackFrame(origId, false, { error: "未使用的配对码太多，等旧的过期后再生成", code: "rate_limited" }), config);
               return;
@@ -1549,7 +1666,10 @@ function startViewerServer(config, rooms, store, relayContext, onListening, onEr
             const expired = !!entry && entry.expiresAt <= now;
             if (!entry || !entry.pending || expired) {
               notePairFailure(relayContext.pairFailures, source, now);
-              if (expired) relayContext.pairCodes.delete(code);
+              if (expired) {
+                relayContext.pairCodes.delete(code);
+                expirePendingPair(entry);
+              }
               log("pair_lookup 失败:", source, expired ? "配对码过期" : "配对码无效或不是待链接码");
               send(socket, errorFrame(expired ? "pair_expired" : "pair_invalid", undefined, { id: origId }), config);
               return;
@@ -1594,7 +1714,10 @@ function startViewerServer(config, rooms, store, relayContext, onListening, onEr
             const expired = !!entry && entry.expiresAt <= now;
             if (!entry || !entry.pending || expired) {
               notePairFailure(relayContext.pairFailures, source, now);
-              if (expired) relayContext.pairCodes.delete(code);
+              if (expired) {
+                relayContext.pairCodes.delete(code);
+                expirePendingPair(entry);
+              }
               log("pair_approve 失败:", source, expired ? "配对码过期" : "配对码无效或不是待链接码");
               send(socket, ackFrame(origId, false, { code: expired ? "pair_expired" : "pair_invalid" }), config);
               return;
@@ -1670,6 +1793,7 @@ function startViewerServer(config, rooms, store, relayContext, onListening, onEr
               send(socket, ackFrame(origId, false, { error: "撤销失败：令牌文件写不进去", code: "server_error", deviceId }), config);
               return;
             }
+            try { ackTrackerOf(relayContext).forgetPrefix(accountId, "device:" + deviceId + "#"); } catch {}
             const closed = relayContext.dropDevice(deviceId);
             log("撤销设备:", accountId, deviceId, "作废令牌", revoked, "断开连接", closed);
             send(socket, ackFrame(origId, true, { deviceId, data: { revoked, closed } }), config);
@@ -1777,7 +1901,7 @@ function startViewerServer(config, rooms, store, relayContext, onListening, onEr
               send(socket, ackFrame(origId, false, { error: "撤销失败：名册文件写不进去", code: "server_error", viewerId }), config);
               return;
             }
-            ackTrackerOf(relayContext).forget(viewerAccount(), "viewer:" + viewerId);
+            ackTrackerOf(relayContext).forgetPrefix(viewerAccount(), "viewer:" + viewerId + "#");
             let closed = 0;
             for (const viewerConnection of [...rooms.viewers]) {
               const state = viewerConnection._state;
@@ -1866,7 +1990,7 @@ function startViewerServer(config, rooms, store, relayContext, onListening, onEr
               send(socket, errorFrame("bad_args", "ackFp 必须是 16 位小写十六进制指纹"), config);
               return;
             }
-            ackTrackerOf(relayContext).report(viewerAccount(), "viewer:" + state.viewerId, frame.ackFp, (reportFrame) => send(socket, reportFrame, config));
+            ackTrackerOf(relayContext).report(viewerAccount(), "viewer:" + state.viewerId + "#" + state.connId, frame.ackFp, (reportFrame) => send(socket, reportFrame, config));
             break;
           }
           case "ping":
@@ -1881,8 +2005,11 @@ function startViewerServer(config, rooms, store, relayContext, onListening, onEr
     socket.on("close", () => {
       // A disconnected keyed viewer no longer counts in ackFp reconciliation.
       const state = socket._state;
-      if (state && state.authed && state.auth === "key" && state.viewerId) {
-        try { ackTrackerOf(relayContext).forget(viewerAccount(), "viewer:" + state.viewerId); } catch {}
+      if (state) {
+        if (state.authTimer) { clearTimeout(state.authTimer); state.authTimer = null; }
+        if (state.authed && state.auth === "key" && state.viewerId) {
+          try { ackTrackerOf(relayContext).forget(viewerAccount(), "viewer:" + state.viewerId + "#" + state.connId); } catch {}
+        }
       }
       const wasViewer = rooms.viewers.delete(socket);
       const room = socket._room;

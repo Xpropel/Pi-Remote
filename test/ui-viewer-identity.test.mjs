@@ -366,16 +366,30 @@ test("backup bookkeeping: markBackedUp survives reload and resets when the ACK c
 test("signAdminFrame signs only for a registered admin identity and the signature verifies", async () => {
   const core = await registeredCore()
   const frame = await core.signAdminFrame({ type: "list_viewers" })
-  // The signer is named by adminBy (stamped before signing, so it is part
-  // of the signed payload); viewerId is never stamped by the signer.
+  // The signer is named by adminBy, with replay-protection adminTs + adminNonce
+  // stamped before signing so all three sit inside the signed payload; viewerId
+  // is never stamped by the signer.
   assert.equal(frame.adminBy, core.snapshot().viewerId)
   assert.equal(frame.viewerId, undefined)
+  assert.equal(typeof frame.adminTs, "number")
+  assert.ok(Number.isFinite(frame.adminTs) && frame.adminTs > 0)
+  assert.equal(typeof frame.adminNonce, "string")
+  assert.match(frame.adminNonce, /^[0-9a-f]{32}$/)
   assert.ok(frame.adminSig)
   const verifyKey = crypto.createPublicKey({ key: Buffer.from(base64ToBytes(core.registrationInfo().signPub)), format: "der", type: "spki" })
   assert.equal(
-    crypto.verify("sha256", Buffer.from(adminSignPayload({ type: "list_viewers", adminBy: core.snapshot().viewerId })), { key: verifyKey, dsaEncoding: "ieee-p1363" }, Buffer.from(frame.adminSig, "base64")),
+    crypto.verify(
+      "sha256",
+      Buffer.from(adminSignPayload({ type: "list_viewers", adminBy: core.snapshot().viewerId, adminTs: frame.adminTs, adminNonce: frame.adminNonce })),
+      { key: verifyKey, dsaEncoding: "ieee-p1363" },
+      Buffer.from(frame.adminSig, "base64"),
+    ),
     true,
   )
+  // Two consecutive admin frames receive distinct nonces and signatures.
+  const second = await core.signAdminFrame({ type: "list_viewers" })
+  assert.notEqual(second.adminNonce, frame.adminNonce)
+  assert.notEqual(second.adminSig, frame.adminSig)
   // Non-admin identity: frame passes through unsigned (adminToken track).
   const plain = await createViewerIdentityCore(testPlatform())
   await plain.enable({
@@ -445,13 +459,17 @@ test("revokeViewer: adminSig track names the signer in adminBy and keeps viewerI
   assert.equal(sent.type, "viewer_revoke")
   assert.equal(sent.viewerId, "vw-other", "viewerId stays the revocation target")
   assert.equal(sent.adminBy, ownId, "adminBy names the signer")
+  assert.equal(typeof sent.adminTs, "number")
+  assert.ok(Number.isFinite(sent.adminTs) && sent.adminTs > 0)
+  assert.equal(typeof sent.adminNonce, "string")
+  assert.match(sent.adminNonce, /^[0-9a-f]{32}$/)
   assert.ok(sent.adminSig)
   // Test-side canonical payload, built independently of the module under
-  // test: adminBy is part of the signed canonical JSON (keys sorted).
+  // test: adminBy / adminNonce / adminTs are part of the signed canonical JSON (keys sorted).
   const payload = Buffer.concat([
     Buffer.from("pi-remote-admin-v1", "utf8"),
     Buffer.from("viewer_revoke", "utf8"),
-    Buffer.from(`{"adminBy":"${ownId}","viewerId":"vw-other"}`, "utf8"),
+    Buffer.from(`{"adminBy":"${ownId}","adminNonce":"${sent.adminNonce}","adminTs":${sent.adminTs},"viewerId":"vw-other"}`, "utf8"),
   ])
   const verifyKey = crypto.createPublicKey({ key: Buffer.from(base64ToBytes(core.registrationInfo().signPub)), format: "der", type: "spki" })
   assert.equal(

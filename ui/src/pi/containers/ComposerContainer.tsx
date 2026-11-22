@@ -31,8 +31,7 @@ import { useNow } from "@/pi/hooks/useNow"
 import { usePiSettingsPrefs } from "@/pi/hooks/usePiSettingsPrefs"
 import { useVoiceDictation } from "@/pi/hooks/useVoiceDictation"
 import { useSettingsEffectiveBool } from "@/pi/settings/pages/settingsWriteHooks"
-import { rememberSettingsPage } from "@/pi/settings/SettingsPage"
-import { rememberMobileSettingsPage } from "@/pi/settings/mobile/MobileSettingsPage"
+import { rememberMobileSettingsPage, rememberSettingsPage } from "@/pi/settings/rememberPage"
 import { useTranscriptStick } from "@/pi/hooks/useTranscriptStick"
 import { changesOfSessionCached, createChangesCache } from "@/components/pi/composer/sessionChanges"
 import { mentionPathsIn } from "@/components/pi/composer/mentionInline"
@@ -1093,9 +1092,13 @@ export function ComposerContainer(props: PiContainerProps & { extras?: PiSession
     shortcut: settingsPrefs.dictationShortcut,
     language: settingsPrefs.language,
     disabled: !roomId || ui.blockedBy === "approval" || state === "S7",
-    overlayBlocked: !!ui.menu || !!ui.sheet || !!ui.dialog,
+    overlayBlocked: !!ui.menu || !!ui.sheet || !!ui.dialog || ui.paletteOpen || ui.search !== null,
     onNotify: notify,
   })
+  const abortDictation = dictation.abort
+  useEffect(() => {
+    abortDictation()
+  }, [roomId, abortDictation])
 
   const dockDisabled = state === "S7" || ui.blockedBy === "approval"
   const onDockDragOver = isStatic
@@ -1194,6 +1197,7 @@ export function ComposerContainer(props: PiContainerProps & { extras?: PiSession
         onImportFiles={attach.importFiles}
         onHistoryKey={phone ? undefined : recallPrompt}
         onSend={() => {
+          dictation.abort()
           if (slash.trySend()) return
           if (attach.blockImages && relay.pendingImages.length > 0) {
             relay.notify("已在「数据与隐私」中开启禁止发送图片", "warn")

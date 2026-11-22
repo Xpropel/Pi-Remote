@@ -1,6 +1,6 @@
 "use strict";
 /** 设备在线时的会话正文：只留在内存里转给网页，不写入 data/。 */
-const { send, broadcast } = require("./wire");
+const { send, broadcast, hasCap } = require("./wire");
 
 const ARCHIVE_MAX_BYTES = 200 * 1024;
 // 每台设备最多缓存多少份会话正文（与 maxSessionsListed 默认值对齐）：
@@ -94,21 +94,33 @@ function storeSessionArchive(deviceRecord, session) {
   return sanitized;
 }
 
-function broadcastSessionArchive(rooms, deviceId, session, config) {
+function broadcastSessionArchive(rooms, deviceId, session, config, accountId) {
   // 实时路径也必须走 sanitize：调用方直接传原始对象时，200KB 上限与回放口径才一致
   // （报告 relay 中-6：广播原始对象会让上限形同虚设）。
   const sanitized = sanitizeArchive(session);
   if (!sanitized) return false;
-  broadcast([...rooms.viewers], { type: "session_archive", deviceId, session: sanitized }, config);
+  const sealed = isSealedArchive(sanitized);
+  const recipients = [...rooms.viewers].filter((viewer) => {
+    if (sealed && !hasCap(viewer, "crypto.content")) return false;
+    if (accountId && viewer && viewer._state && viewer._state.accountId && viewer._state.accountId !== accountId) return false;
+    return true;
+  });
+  if (recipients.length) broadcast(recipients, { type: "session_archive", deviceId, session: sanitized }, config);
   return true;
 }
 
 /** 后打开的网页也要拿到已经读过的正文。一帧一帧让出事件循环，不挡住 auth_result。 */
-function replaySessionArchives(socket, devices, config) {
+function replaySessionArchives(socket, devices, config, accountId) {
+  const canSealed = hasCap(socket, "crypto.content");
+  const targetAccount = accountId || (socket && socket._state && socket._state.accountId) || "";
   const frames = [];
   for (const deviceRecord of devices.values()) {
     if (!deviceRecord || !deviceRecord.archives || !deviceRecord.id) continue;
-    for (const session of deviceRecord.archives.values()) frames.push({ type: "session_archive", deviceId: deviceRecord.id, session });
+    if (targetAccount && deviceRecord.accountId && deviceRecord.accountId !== targetAccount) continue;
+    for (const session of deviceRecord.archives.values()) {
+      if (isSealedArchive(session) && !canSealed) continue;
+      frames.push({ type: "session_archive", deviceId: deviceRecord.id, session });
+    }
   }
   let frameIndex = 0;
   const step = () => {

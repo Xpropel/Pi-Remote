@@ -17,7 +17,6 @@ import {
   mergeSettingsPrefs,
   mergeSettingsShortcuts,
   resetSettingsPrefs,
-  replaceSettingsLocal,
   saveSettingsLocal,
   SETTINGS_PREFS_EVENT,
   SETTINGS_STORAGE_KEY,
@@ -71,6 +70,8 @@ export interface UseSettingsLocalStateOptions {
   storage?: SettingsStorage | null
   /** 首次挂载时覆盖一部分默认值（只影响第一次渲染）。 */
   initial?: Partial<SettingsPrefs>
+  /** 浏览器存储写入失败（隐私模式 / 配额满 / 禁用）时的错误回调。 */
+  onPersistError?: (next: SettingsPrefs, prev: SettingsPrefs) => void
 }
 
 /**
@@ -78,7 +79,7 @@ export interface UseSettingsLocalStateOptions {
  * 每次动作先合并存储里的最新值再写，所以刷新 / 关闭再打开立即恢复，也不会覆盖别的标签页。
  */
 export function useSettingsLocalState(options: UseSettingsLocalStateOptions = {}): [SettingsPrefs, SettingsPrefsActions] {
-  const { storage, initial } = options
+  const { storage, initial, onPersistError } = options
   const target = useCallback(() => (storage === undefined ? browserStorage() : storage), [storage])
   const [prefs, setPrefs] = useState<SettingsPrefs>(() => {
     const stored = loadSettingsLocal(target()).prefs
@@ -86,16 +87,22 @@ export function useSettingsLocalState(options: UseSettingsLocalStateOptions = {}
   })
   // 事件处理里要读到刚写出的值（同一个 tick 连点两次时 state 还没重渲染）。
   const latestPrefs = useRef(prefs)
+  const onPersistErrorRef = useRef(onPersistError)
+  onPersistErrorRef.current = onPersistError
 
-  /** 写存储 + 同标签页广播；state 先更新，宿主在点击当帧就能回读。 */
+  /** 写存储 + 同标签页广播；落盘失败时回绝更新并通知，避免偏好与真实存储/界面语言脱节。 */
   const commit = useCallback(
     (next: SettingsPrefs) => {
+      const memoryOnly = storage === null
+      if (!memoryOnly && !saveSettingsLocal(target(), next)) {
+        onPersistErrorRef.current?.(next, latestPrefs.current)
+        return
+      }
       latestPrefs.current = next
       setPrefs(next)
-      if (!saveSettingsLocal(target(), next)) return
-      if (typeof window !== "undefined") window.dispatchEvent(new Event(SETTINGS_PREFS_EVENT))
+      if (!memoryOnly && typeof window !== "undefined") window.dispatchEvent(new Event(SETTINGS_PREFS_EVENT))
     },
-    [target],
+    [storage, target],
   )
 
   /**
@@ -149,8 +156,8 @@ export function useSettingsLocalState(options: UseSettingsLocalStateOptions = {}
   const mergePrefs = useCallback((patch: Partial<SettingsPrefs>) => applyPatch(patch), [applyPatch])
 
   const resetPrefs = useCallback(() => {
-    commit(replaceSettingsLocal(target(), resetSettingsPrefs()))
-  }, [commit, target])
+    commit(resetSettingsPrefs())
+  }, [commit])
 
   // 别的标签页写完 storage 事件：同步本页 state。只读、不回写（否则两页会互相回声）。
   useEffect(() => {

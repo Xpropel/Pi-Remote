@@ -251,10 +251,26 @@ async function resolveCloudflared(options = {}) {
 
   const asset = releaseAsset(platform, arch, table);
   const cached = cachedBinaryPath(cacheDir, platform, version);
+  const sidecar = `${cached}.sha256`;
   if (fs.existsSync(cached)) {
     if (!asset) throw new Error(`缓存里有 cloudflared 但当前平台（${platform}-${arch}）不在钉死校验表内，拒绝使用`);
     const digest = await sha256File(cached);
-    if (digest === asset.sha256) {
+    let cacheValid = false;
+    if (asset.archive === "tgz") {
+      try {
+        const meta = JSON.parse(fs.readFileSync(sidecar, "utf8"));
+        cacheValid =
+          !!meta &&
+          meta.archiveSha256 === asset.sha256 &&
+          typeof meta.binSha256 === "string" &&
+          meta.binSha256 === digest;
+      } catch {
+        cacheValid = false;
+      }
+    } else {
+      cacheValid = digest === asset.sha256;
+    }
+    if (cacheValid) {
       if (platform !== "win32") {
         try {
           fs.chmodSync(cached, 0o755);
@@ -265,6 +281,9 @@ async function resolveCloudflared(options = {}) {
     log("缓存的 cloudflared 哈希对不上钉死表，删掉重新下载");
     try {
       fs.unlinkSync(cached);
+    } catch {}
+    try {
+      fs.unlinkSync(sidecar);
     } catch {}
   }
 
@@ -300,6 +319,8 @@ async function resolveCloudflared(options = {}) {
       try {
         fs.rmdirSync(extractDir);
       } catch {}
+      const binSha256 = await sha256File(cached);
+      fs.writeFileSync(sidecar, JSON.stringify({ archiveSha256: asset.sha256, binSha256 }) + "\n", "utf8");
     } else {
       fs.renameSync(tempPath, cached);
     }
@@ -443,7 +464,9 @@ function startTunnel(options = {}) {
       stopped = true;
       if (pollTimer) clearInterval(pollTimer);
       pollTimer = null;
+      const wasStarting = state === "starting";
       if (state === "starting" || state === "ready") state = "stopped";
+      if (wasStarting) readyReject(new Error("cloudflared 隧道已停止"));
       if (!child) return;
       killChildTree(child, "SIGTERM", { platform, spawnSyncImpl: options.spawnSyncImpl, killImpl: options.killImpl });
       const exited = await waitChildExit(child, 2500);
@@ -457,6 +480,7 @@ function startTunnel(options = {}) {
   (async () => {
     try {
       const metricsPort = options.metricsPort != null ? Number(options.metricsPort) : await pickFreePort();
+      if (stopped) return;
       const tunnelArgs = buildTunnelArgs({ viewerPort: options.viewerPort, localPort: options.localPort, metricsPort });
       // handle.args 是对外契约字段名（attach/doctor 与测试都读它），保持 args
       handle.args = tunnelArgs;
@@ -465,6 +489,7 @@ function startTunnel(options = {}) {
       fs.mkdirSync(home, { recursive: true });
       const env = { ...environ, HOME: home };
       if (platform === "win32") env.USERPROFILE = home;
+      if (stopped) return;
       child = spawnImpl(options.bin, tunnelArgs, {
         detached: platform !== "win32",
         stdio: ["ignore", "pipe", "pipe"],
@@ -493,6 +518,8 @@ function startTunnel(options = {}) {
       if (child.stdout && typeof child.stdout.on === "function") child.stdout.on("data", onData);
       if (child.stderr && typeof child.stderr.on === "function") child.stderr.on("data", onData);
       child.on("error", (spawnError) => {
+        if (pollTimer) clearInterval(pollTimer);
+        pollTimer = null;
         if (state === "starting") {
           state = "failed";
           readyReject(new Error("cloudflared 启动失败：" + (spawnError && spawnError.message ? spawnError.message : spawnError)));
@@ -514,13 +541,29 @@ function startTunnel(options = {}) {
         }
       });
       const deadline = Date.now() + readyTimeoutMs;
+      let probing = false;
       pollTimer = setInterval(async () => {
-        if (stopped || state !== "starting") return;
+        if (stopped || state !== "starting") {
+          if (pollTimer) clearInterval(pollTimer);
+          pollTimer = null;
+          return;
+        }
+        if (probing) return;
+        probing = true;
         let ok = false;
         try {
           ok = await probe(metricsPort);
-        } catch {}
-        if (ok && !stopped && state === "starting") {
+        } catch {
+          ok = false;
+        } finally {
+          probing = false;
+        }
+        if (stopped || state !== "starting") {
+          if (pollTimer) clearInterval(pollTimer);
+          pollTimer = null;
+          return;
+        }
+        if (ok && url) {
           state = "ready";
           if (pollTimer) clearInterval(pollTimer);
           pollTimer = null;
@@ -536,7 +579,8 @@ function startTunnel(options = {}) {
           state = "failed";
           if (pollTimer) clearInterval(pollTimer);
           pollTimer = null;
-          readyReject(new Error(`隧道 ${Math.round(readyTimeoutMs / 1000)}s 内没就绪（metrics /ready 一直没通）：\n${tailText()}`));
+          const why = ok ? "还没收到隧道网址" : "metrics /ready 一直没通";
+          readyReject(new Error(`隧道 ${Math.round(readyTimeoutMs / 1000)}s 内没就绪（${why}）：\n${tailText()}`));
           // 就绪超时的隧道留着也没用：回收掉，调用方按失败回落局域网
           handle.stop();
         }

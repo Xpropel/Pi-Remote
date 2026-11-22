@@ -352,7 +352,10 @@ export function deviceErrorText(error: unknown): string {
   const message = error instanceof Error ? error.message : ""
   if (code === "spawn_failed") {
     const reason = message && message !== "失败" ? message : "未知原因"
-    return /^(本机启动失败|Local launch failed)/i.test(reason) ? reason : `本机启动失败：${reason}`
+    const localizedPrefix = "本机启动失败"
+    const rawPrefix = /* i18n-ignore: server-origin prefix */ "本机启动失败"
+    const hasPrefix = reason.toLowerCase().startsWith(localizedPrefix.toLowerCase()) || reason.startsWith(rawPrefix)
+    return hasPrefix ? reason : `本机启动失败：${reason}`
   }
   if (code && CODE_COPY[code]) return CODE_COPY[code]
   return message || "失败"

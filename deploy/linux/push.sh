@@ -156,8 +156,8 @@ fi
 # it does not exist yet (npm ci runs below) and keeps the modes npm gives it.
 as_user find "$staging" -type d -exec chmod 755 {} + || { echo "FAIL perms $staging"; exit 1; }
 as_user find "$staging" -type f -name '*.sh' -exec chmod 755 {} + || { echo "FAIL perms $staging"; exit 1; }
-as_user find "$staging" -type f ! -name '*.sh' -perm /111 -exec chmod 755 {} + || { echo "FAIL perms $staging"; exit 1; }
-as_user find "$staging" -type f ! -name '*.sh' ! -perm /111 -exec chmod 644 {} + || { echo "FAIL perms $staging"; exit 1; }
+as_user find "$staging" -type f ! -name '*.sh' \( -perm -100 -o -perm -010 -o -perm -001 \) -exec chmod 755 {} + || { echo "FAIL perms $staging"; exit 1; }
+as_user find "$staging" -type f ! -name '*.sh' ! \( -perm -100 -o -perm -010 -o -perm -001 \) -exec chmod 644 {} + || { echo "FAIL perms $staging"; exit 1; }
 echo "OK perms_normalized"
 echo "OK staged $staging"
 # .env 不在压缩包里：从旧目录复制进暂存目录，切换后路径不变；失败时旧目录和旧 .env 都没动

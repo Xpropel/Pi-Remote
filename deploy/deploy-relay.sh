@@ -291,8 +291,8 @@ find "$app" -mindepth 1 -maxdepth 1 ! -name data ! -name logs -exec chmod -R go-
 # config.json is re-tightened to 640 by its dedicated step further down.
 find "$app" -mindepth 1 \( -path "$app/data" -o -path "$app/logs" -o -name node_modules \) -prune -o -type d -exec chmod 755 {} + || { echo "FAIL perms_norm_dir $app"; exit 1; }
 find "$app" -mindepth 1 \( -path "$app/data" -o -path "$app/logs" -o -name node_modules \) -prune -o -type f -name '*.sh' -exec chmod 755 {} + || { echo "FAIL perms_norm_script $app"; exit 1; }
-find "$app" -mindepth 1 \( -path "$app/data" -o -path "$app/logs" -o -name node_modules \) -prune -o -type f ! -name '*.sh' -perm /111 -exec chmod 755 {} + || { echo "FAIL perms_norm_exec $app"; exit 1; }
-find "$app" -mindepth 1 \( -path "$app/data" -o -path "$app/logs" -o -name node_modules \) -prune -o -type f ! -name '*.sh' ! -perm /111 -exec chmod 644 {} + || { echo "FAIL perms_norm_file $app"; exit 1; }
+find "$app" -mindepth 1 \( -path "$app/data" -o -path "$app/logs" -o -name node_modules \) -prune -o -type f ! -name '*.sh' \( -perm -100 -o -perm -010 -o -perm -001 \) -exec chmod 755 {} + || { echo "FAIL perms_norm_exec $app"; exit 1; }
+find "$app" -mindepth 1 \( -path "$app/data" -o -path "$app/logs" -o -name node_modules \) -prune -o -type f ! -name '*.sh' ! \( -perm -100 -o -perm -010 -o -perm -001 \) -exec chmod 644 {} + || { echo "FAIL perms_norm_file $app"; exit 1; }
 chown -R pi-remote:pi-remote "$app/data" "$app/logs" || { echo "FAIL perms_data_owner $app/data $app/logs"; exit 1; }
 # 索引含设备名/项目路径/会话标题：旧文件补一次收紧（新文件由 systemd UMask=0077 兜底）
 chmod -R go-rwx "$app/data" "$app/logs" || { echo "FAIL perms_data_mode $app/data $app/logs"; exit 1; }

@@ -68,8 +68,16 @@ export function dialogIsApproval(card: PiDialogApprovalLike | null | undefined):
  */
 export function approvalPartsOf(card: PiDialogApprovalLike): { question: string; command: string } {
   const title = card.title ?? ""
-  const english = /^(Allow\s+\S+(?:\s+outside the workspace)?\?)\s*([\s\S]*)$/.exec(title)
-  if (english) return { question: english[1], command: (card.message || english[2] || "").trim() }
+  const english = /^Allow\s+(\S+?)(\s+outside the workspace)?\?\s*([\s\S]*)$/.exec(title)
+  if (english) {
+    const tool = english[1]
+    const question = english[2] ? `允许向工作区外执行 ${tool}？` : `允许执行 ${tool}？`
+    return { question, command: (card.message || english[3] || "").trim() }
+  }
+  const matchOutside = /^允许向工作区外执行\s+(\S+?)？\s*([\s\S]*)$/.exec(title)
+  if (matchOutside) {
+    return { question: `允许向工作区外执行 ${matchOutside[1]}？`, command: (card.message || matchOutside[2] || "").trim() }
+  }
   const match = /^允许执行\s+(\S+?)？\s*([\s\S]*)$/.exec(title)
   if (match) {
     return { question: `允许执行 ${match[1]}？`, command: (card.message || match[2] || "").trim() }

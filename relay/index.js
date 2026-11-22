@@ -153,13 +153,15 @@ function rewriteFromMap(file, map) {
   fs.mkdirSync(path.dirname(file), { recursive: true });
   const temporaryFile = file + ".tmp";
   try {
-    fs.writeFileSync(temporaryFile, body);
+    fs.writeFileSync(temporaryFile, body, { mode: 0o600 });
+    try { fs.chmodSync(temporaryFile, 0o600); } catch {}
+    // 先把临时文件正文刷盘再 rename，避免掉电后目标文件变成空/半截内容（L-3）。
+    fsyncFile(temporaryFile);
     fs.renameSync(temporaryFile, file);
   } catch (writeError) {
     try { fs.unlinkSync(temporaryFile); } catch {}
     throw writeError;
   }
-  fsyncFile(file);
   // rename 只改了目录项：不同步父目录的话，掉电后旧文件可能还在（forgetSession 删掉的会话行"复活"）。
   fsyncDir(path.dirname(file));
   return rows.length;

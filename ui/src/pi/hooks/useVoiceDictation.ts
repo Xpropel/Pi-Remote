@@ -27,6 +27,7 @@ export interface UseVoiceDictationResult {
   listening: boolean
   toggle: () => void
   stop: () => void
+  abort: () => void
 }
 
 export function useVoiceDictation({
@@ -99,22 +100,28 @@ export function useVoiceDictation({
       rec.interimResults = true
       rec.lang = resolveRecognitionLang(language, typeof navigator !== "undefined" ? navigator.language : undefined)
       rec.onresult = (event) => {
+        if (recognitionRef.current !== rec) return
         const spoken = collectRecognitionTranscript(event.results)
         if (!spoken) return
         onDraftChangeRef.current(mergeDictationDraft(baseDraftRef.current, spoken))
       }
       rec.onerror = (event) => {
+        if (recognitionRef.current !== rec) return
+        rec.onresult = null
+        rec.onerror = null
+        rec.onend = null
+        recognitionRef.current = null
+        setListening(false)
         const code = event.error ?? ""
         if (code === "not-allowed" || code === "service-not-allowed") {
           onNotifyRef.current?.("麦克风权限被拒绝，请在浏览器地址栏允许访问", "warn")
         } else if (code && code !== "aborted" && code !== "no-speech") {
           onNotifyRef.current?.("语音听写不可用", "warn")
         }
-        recognitionRef.current = null
-        setListening(false)
       }
       rec.onend = () => {
-        if (recognitionRef.current === rec) recognitionRef.current = null
+        if (recognitionRef.current !== rec) return
+        recognitionRef.current = null
         setListening(false)
       }
       recognitionRef.current = rec
@@ -141,6 +148,10 @@ export function useVoiceDictation({
   useEffect(() => {
     if (!enabled || !supported || disabled || overlayBlocked || !shortcut) return
     const onKeyDown = (event: KeyboardEvent) => {
+      const target = event.target as Element | null
+      if (target && typeof target.closest === "function" && target.closest('[data-pi-part="shell-pane"], .xterm')) {
+        return
+      }
       if (!dictationShortcutMatchesEvent(shortcut, event)) return
       event.preventDefault()
       toggle()
@@ -149,5 +160,5 @@ export function useVoiceDictation({
     return () => window.removeEventListener("keydown", onKeyDown)
   }, [enabled, supported, disabled, overlayBlocked, shortcut, toggle])
 
-  return { supported, listening, toggle, stop }
+  return { supported, listening, toggle, stop, abort: abortSession }
 }

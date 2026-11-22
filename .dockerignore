@@ -1,16 +1,21 @@
 # Build context guard for deploy/docker/Dockerfile.
-# The relay image copies only package.json, package-lock.json, relay/,
-# web/, deploy/docker/ and LICENSE; this file keeps local state and
-# unrelated trees out of the context (and therefore out of the image)
-# even if the Dockerfile's COPY set grows later.
+# Stage 1 builds web/ from ui/; Stage 2 ships only package.json,
+# package-lock.json, relay/, built web/, deploy/docker/pre-upgrade-check.cjs
+# and LICENSE. Local secrets (.env, relay/config.json), state, and unrelated
+# trees stay out of the Docker build context.
 .git
 node_modules
+ui/node_modules
+ui/dist
 data
 logs
 .env
+**/.env
+**/.env.*
+!**/.env.example
+relay/config.json
 *.log
 test
-ui
 extension
 DOC
 assets

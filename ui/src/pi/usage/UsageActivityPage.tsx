@@ -494,7 +494,7 @@ export function UsageActivityPage({ deviceId, relay, theme: forcedTheme, classNa
               <path d={cumulative.line} className="pi-usage-area-line" />
             </svg>
             <p className="pi-usage-chart-note">
-              从 {cumulative.start ?? "—"} 起累计到今天的 {METRIC_LABEL[metric]}总量：{formatTokenCount(cumulative.total)}
+              {`从 ${cumulative.start ?? "—"} 起累计到今天的 ${METRIC_LABEL[metric]}总量：${formatTokenCount(cumulative.total)}`}
               {days.length < 30 ? "（数据积累中）" : ""}
             </p>
             <p className="pi-usage-chart-note">{cumulativeInsight}</p>
@@ -537,7 +537,7 @@ export function UsageActivityPage({ deviceId, relay, theme: forcedTheme, classNa
       </div>
       {showYearLine ? (
         <p className="pi-usage-fixture-stats">
-          近一年共使用 {yearTokensText ?? "—"} Token · 其中 {Number(todayKey.slice(5, 7))} 月占 {monthShareText ?? "—"}
+          {`近一年共使用 ${yearTokensText ?? "—"} Token · 其中 ${Number(todayKey.slice(5, 7))} 月占 ${monthShareText ?? "—"}`}
         </p>
       ) : null}
       <p className="pi-usage-footnote">

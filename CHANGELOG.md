@@ -9,6 +9,17 @@ relay 新增 Docker 一键部署（部署方式补充，不改运行时行为）
 - **Docker Compose 一条命令启动** — 新增 `deploy/docker/`：Dockerfile（`node:22-bookworm-slim`、仅生产依赖、非 root 运行，只含 relay 与预构建网页）、docker-compose.yml（数据存命名卷、`restart: unless-stopped`、`/healthz` 健康检查；7001 默认只发布到宿主机回环）与 `.env.example`（token 经 `.env` 注入，缺必填 token 时 compose 拒绝启动）。说明见 `deploy/docker/README.md`，运维手册新增第 3.1 节索引。
 - **升级前只读自检** — 新增 `deploy/docker/pre-upgrade-check.cjs`：升级换镜像前校验账号索引与房间文件可读、JSONL 索引逐行可解析、目录可写；只读不改数据，不过（退出码 1）就先停下处理。个别坏行只告警，与 relay 加载时跳过坏行的口径一致。
 
+## 2.1.29 — 2026-11-23
+
+全项目潜在缺陷审计与集中修复（安全边界、存储完整性、加密闭环、终端与跨平台、前端与六语言 i18n）：
+
+- **入口安全与跨设备边界加固** — 修复 7001 端口未鉴权 `pair_request` + `pair` 配对绕过（`handlePair` 拒绝兑换待确认二维码条目并及时清理过期/异常连接）；阻止跨设备 `room_register` 强占活跃房间并修复改注册离线竞态；`adminSig` 禁止无钥 token 连接重放并增加 `adminTs` + `adminNonce` 防重放校验；修复静态服务 symlink 逃逸与 `normPath` `..` 路径遍历。
+- **信任口径统一（已登录即本机使用权）** — 远程 bash（`!命令`）与交互式 PTY 终端统一为默认开启，支持通过 `PI_REMOTE_ALLOW_BASH=0` 或 `PI_REMOTE_DISABLE_SHELL=1` 显式关闭。
+- **存储与历史完整性** — 修复 `relay/store.js` 重启后分片封存写入 `.0NaN.jsonl` 丢历史、异步索引 `ReferenceError` 及 `[0-9a-segmentFile]` 正则损坏；修复保留期清理 `sweep()` 支持分组与分片目录；修复 `deploy/session-library.cjs` 旧版平铺会话改名隐藏消息及 ISO 时间戳解析。
+- **端到端加密闭环** — 修复扩展未解密加密 `message` 帧、加密房明文事件外泄、加密房 `echoH` 回显重复、`alignTail` 大图预算哈希不一致与 ACK 轮换冲突；补齐 relay 侧 `enc: 1` 与 `cryptoPlaintextRooms` 策略校验、`ackTracker` 按连接建键与晚到端 `key_mismatch` 告警。
+- **交互式 PTY 终端与设备/部署修复** — PTY 代理改为非阻塞 `master` + 写缓冲解决 macOS 大段粘贴死锁，`shell_*` 加入 `IMMEDIATE_COMMANDS` 避免被长命令阻塞，关闭时清理完整子进程树避免残留孤儿进程，新增输出 `seq` 去重；修复 `device.sh up`（macOS / Linux）连远端 relay 缺 `--allow-remote` 必败、`darwin/device.sh` 缺失 Homebrew/nvm `PATH`、`linux/device.cjs` `--` 崩溃、`attach.cjs` 重启竞态与死窗格残留、`cloudflared.cjs` macOS 缓存死循环与启动竞态、Docker 两阶段构建与密钥隔离以及 `pre-upgrade-check.cjs` JSON 锁解析。
+- **前端体验、六语言 i18n 与首屏体积优化** — 修复惰性会话发送期间切房跨房串发、失败气泡重试报错、语音听写切房/发送不停止与四语识别缺失、`ProviderConfigModal` 无条件 `authHeader: true` 破坏 `auth.json`、设置页重启/升级轮询器并发堆积、Device Hub 返回态与防休眠乐观态遮蔽；修复审批卡标题与 `ja`/`ko`/`es`/`fr` 四语正则遗漏；语言包与设置页改为按需动态加载，入口主包由 2.46 MB 降至 4.8 KB 引导 + 611 KB `PiApp`；`npm test` 纳入全部 193 个测试文件并修复全部 7 项基线失败与非英语 locale 下 `i18n.test.mjs` 失败。
+
 ## 2.1.28 — 2026-11-22
 
 - **六种界面语言与语言切换（英文框架为社区贡献 @siviae，PR #2）** — 界面语言可在登录页与设置中切换：简体中文 / English / 日本語 / 한국어 / Español / Français，偏好存入本地设置；未保存时按浏览器语言决定。实现为构建期源码级翻译（以中文原文为键、每种语言一部 2583 条字典），中文模式下字符串原样返回、行为不变；消息内容、代码、设备名与服务器原始错误不翻译。某语言缺译时先回退英文，不会中英混杂。设备端审批的本地终端选项标签与拦截理由同步英文化，协议线缆值不变。

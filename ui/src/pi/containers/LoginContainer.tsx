@@ -1,9 +1,10 @@
 import { useState } from "react"
 import { LanguagePicker } from "./LanguagePicker.tsx"
 import { PiLoginCard } from "@/components/pi/shell"
-import { PiPhonePage } from "@/components/pi/shared"
+import { PiPhonePage, usePiFrame, usePiStatic } from "@/components/pi/shared"
 import { relayHostOf } from "@/pi/model/boot"
-import { writeDeviceHubPicked } from "@/pi/model/deviceHub"
+import { shouldAutoOpenDeviceHub, writeDeviceHubPicked } from "@/pi/model/deviceHub"
+import { readPiSettingsPrefs } from "@/pi/model/settingsHost"
 import type { PiContainerProps } from "./types"
 
 /**
@@ -14,6 +15,8 @@ import type { PiContainerProps } from "./types"
  */
 export function LoginContainer(props: PiContainerProps) {
   const { relay, act, variant } = props
+  const frame = usePiFrame()
+  const isStatic = usePiStatic()
   const host = relayHostOf(import.meta.env.VITE_RELAY_URL, location)
   const [value, setValue] = useState("")
   const card = (
@@ -25,8 +28,21 @@ export function LoginContainer(props: PiContainerProps) {
       onValueChange={setValue}
       onSubmit={() => {
         writeDeviceHubPicked(false, typeof sessionStorage === "undefined" ? null : sessionStorage)
+        const search = typeof location === "undefined" ? "" : location.search
+        const startView = readPiSettingsPrefs(typeof localStorage === "undefined" ? null : localStorage).startView
         relay.login(value)
-        act.openDeviceHub()
+        if (
+          shouldAutoOpenDeviceHub({
+            isProduct: frame.mode === "product",
+            isStatic,
+            token: value,
+            search,
+            hubPicked: false,
+            startView,
+          })
+        ) {
+          act.openDeviceHub()
+        }
       }}
       // relay 的原话（"token 不正确"）+ 它已经做了的事（清掉本地 token）
       errorText={relay.authError ? `${relay.authError}，已清除这个浏览器里保存的 token` : undefined}

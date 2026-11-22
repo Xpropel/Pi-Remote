@@ -12,6 +12,7 @@ import { useEffect, useId, useRef, useState, type FormEvent, type ReactNode } fr
 import { createPortal } from "react-dom"
 import { X } from "lucide-react"
 import { formatCommandArgs, splitCommandArgs } from "./pages/extensionsLogic.ts"
+import { buildUpsertProviderPayload } from "./pages/modelData.ts"
 
 export { formatCommandArgs, splitCommandArgs }
 
@@ -341,10 +342,12 @@ export function ProviderConfigModal({ open, initialProvider, onClose, onSave, on
   const [id, setId] = useState("")
   const [name, setName] = useState("")
   const [api, setApi] = useState("openai-completions")
+  const [apiTouched, setApiTouched] = useState(false)
   const [baseUrl, setBaseUrl] = useState("")
   const [apiKey, setApiKey] = useState("")
   const [clearApiKey, setClearApiKey] = useState(false)
   const [authHeader, setAuthHeader] = useState(true)
+  const [authHeaderTouched, setAuthHeaderTouched] = useState(false)
   const [saving, setSaving] = useState(false)
   const [deleting, setDeleting] = useState(false)
   const [confirmDelete, setConfirmDelete] = useState(false)
@@ -355,10 +358,12 @@ export function ProviderConfigModal({ open, initialProvider, onClose, onSave, on
     setId(initialProvider?.id ?? "")
     setName(initialProvider?.name && initialProvider.name !== initialProvider.id ? initialProvider.name : "")
     setApi(initialProvider ? (initialProvider.api ?? "") : "openai-completions")
+    setApiTouched(false)
     setBaseUrl(initialProvider?.baseUrl ?? "")
     setApiKey("")
     setClearApiKey(false)
     setAuthHeader(initialProvider ? initialProvider.authHeader !== false : true)
+    setAuthHeaderTouched(false)
     setSaving(false)
     setDeleting(false)
     setConfirmDelete(false)
@@ -393,18 +398,21 @@ export function ProviderConfigModal({ open, initialProvider, onClose, onSave, on
     setError(null)
     setSaving(true)
     try {
-      await onSave({
-        id: trimmedId,
-        ...(isEdit
-          ? { name: trimmedName, baseUrl: trimmedBaseUrl, api }
-          : {
-              ...(trimmedName ? { name: trimmedName } : {}),
-              ...(trimmedBaseUrl ? { baseUrl: trimmedBaseUrl } : {}),
-              ...(api ? { api } : {}),
-            }),
-        authHeader,
-        ...(trimmedKey ? { apiKey: trimmedKey } : clearApiKey ? { clearApiKey: true } : {}),
-      })
+      await onSave(
+        buildUpsertProviderPayload({
+          isEdit,
+          inModelsJson: Boolean(initialProvider?.inModelsJson),
+          id: trimmedId,
+          name: trimmedName,
+          baseUrl: trimmedBaseUrl,
+          api,
+          apiTouched,
+          authHeader,
+          authHeaderTouched,
+          apiKey: trimmedKey,
+          clearApiKey,
+        }),
+      )
       onClose()
     } catch (err) {
       setError(errorMessageOf(err))
@@ -485,7 +493,10 @@ export function ProviderConfigModal({ open, initialProvider, onClose, onSave, on
             <select
               className="settings-modal-select"
               value={api}
-              onChange={(e) => setApi(e.target.value)}
+              onChange={(e) => {
+                setApi(e.target.value)
+                setApiTouched(true)
+              }}
               disabled={busy}
             >
               <option value="">自动 / 默认（仅内置供应商适用）</option>
@@ -545,7 +556,10 @@ export function ProviderConfigModal({ open, initialProvider, onClose, onSave, on
             <input
               type="checkbox"
               checked={authHeader}
-              onChange={(e) => setAuthHeader(e.target.checked)}
+              onChange={(e) => {
+                setAuthHeader(e.target.checked)
+                setAuthHeaderTouched(true)
+              }}
               disabled={busy}
             />
             <span>发送 Authorization: Bearer 请求头（OpenAI 兼容端点推荐开启）</span>
@@ -956,8 +970,8 @@ export function McpServerModal({ open, initialServer, onClose, onSave, onDelete 
     let parsedTimeout: number | undefined
     if (timeout.trim()) {
       const n = Number(timeout.trim())
-      if (!Number.isSafeInteger(n) || n <= 0 || n > 600_000) {
-        setError("超时时间需为正整数（1 - 600,000 毫秒）")
+      if (!Number.isSafeInteger(n) || n < 100 || n > 600_000) {
+        setError("超时时间需为整数（100 - 600,000 毫秒）")
         return
       }
       parsedTimeout = n
@@ -1241,7 +1255,8 @@ export function McpServerModal({ open, initialServer, onClose, onSave, onDelete 
               <span className="settings-modal-label">超时（毫秒，可选）</span>
               <input
                 type="number"
-                min={1}
+                min={100}
+                max={600000}
                 step={1}
                 className="settings-modal-input settings-modal-mono"
                 value={timeout}

@@ -25,6 +25,7 @@ const KIT_FILES = [
   "deploy/sync-extension.sh",
   "deploy/linux/device.cjs",
   "deploy/linux/device.sh",
+  "deploy/linux/supervise-attach.sh",
   "extension/pi-remote-sync.ts",
   "protocol/v4.json",
   "package.json",

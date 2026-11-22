@@ -19,6 +19,7 @@ import { adminTokenErrorText, adminTokenReady, canRevoke, deviceErrorText, ENC_F
 import { useReducedMotion } from "@/pi/hooks/useReducedMotion"
 import { useSettings } from "../../SettingsContext.tsx"
 import { usePreventSleepToggle } from "../../pages/deviceBehaviorHook.ts"
+import { settingsFallbackDeviceIdOf } from "../../pages/settingsWrite.ts"
 import { hostCommandsReady, useHostCommand } from "../data.ts"
 import { SettingsStatusDot } from "../../ui.tsx"
 import {
@@ -85,8 +86,9 @@ interface DeviceProbe {
 function MobilePreventSleepRow() {
   const { p } = useSettings()
   const { relay } = p
-  const ready = hostCommandsReady(relay) && relay.browserOnline
-  const query = useHostCommand(relay, "get_prevent_sleep", ready, relay.selectedDeviceId ?? "")
+  const deviceKey = settingsFallbackDeviceIdOf(relay) ?? relay.selectedDeviceId ?? ""
+  const ready = hostCommandsReady(relay, "get_prevent_sleep") && relay.browserOnline
+  const query = useHostCommand(relay, "get_prevent_sleep", ready, deviceKey)
   const sleep = usePreventSleepToggle(relay, ready, query)
   const sleepDesc =
     sleep.description === "在被控设备上生效，长任务过夜跑不会被系统睡眠打断" ? undefined : sleep.description

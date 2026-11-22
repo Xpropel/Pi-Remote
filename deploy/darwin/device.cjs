@@ -715,11 +715,13 @@ async function cmdUp(context, options = {}) {
   // The window runs under the supervisor loop: attach may ask for a
   // self-restart (system operations) by exiting with code 75, and
   // PI_REMOTE_SUPERVISED=1 tells attach that this loop will relaunch it.
+  // Non-local relays require --allow-remote on attach.cjs (local loopback stays unchanged).
+  const remoteFlag = config.relay && !attach.isLocalRelayHost(attach.relayHostOf(config.relay) || "") ? ["--allow-remote"] : [];
   const tmuxArgs = [
     "new-session", "-d", "-s", ATTACH_SESSION, "-c", context.kit,
     "/usr/bin/env", `PI_REMOTE_EXIT_FILE=${exitFile}`, "PI_REMOTE_SUPERVISED=1",
     "/bin/sh", context.superviseSh,
-    context.nodeBin, context.attachCjs, "--max-hours", String(hours), ...dirs,
+    context.nodeBin, context.attachCjs, ...remoteFlag, "--max-hours", String(hours), ...dirs,
   ].map(tmuxArg);
   // 窗口当场失败（令牌被撤销、缺配置）时窗格留着，下面把原因抓出来再收掉
   if (tmuxInfo.keepFailed) tmuxArgs.push(";", "set-option", "-w", "-t", `=${ATTACH_SESSION}:`, "remain-on-exit", "failed");
@@ -944,14 +946,15 @@ async function cmdDoctor(context) {
   let paired = false;
   let pairKind = "";
   const devKeys = deviceKeysOf(context);
-  if (config.deviceId && config.deviceToken) {
-    paired = true;
-    pairKind = "token";
-    ok(`已配对：设备 ${config.deviceId}`);
-  } else if (config.deviceId && devKeys) {
+  // 与 probeAuth 同优先级：有可用设备身份钥时先走身份钥，再回落设备令牌
+  if (config.deviceId && devKeys) {
     paired = true;
     pairKind = "key";
     ok(`已配对（身份钥）：设备 ${config.deviceId} · 指纹 ${attach.formatFingerprint(attach.keyFingerprint(devKeys.sign.pub))}`);
+  } else if (config.deviceId && config.deviceToken) {
+    paired = true;
+    pairKind = "token";
+    ok(`已配对：设备 ${config.deviceId}`);
   } else if (config.deviceId && config.token) warn("只有共享令牌（PI_REMOTE_TOKEN），没配对：网页「添加设备」后 " + hint(context, "pair XXXX-XXXX"));
   else fail("还没配对：网页「设备」→「添加设备」拿配对码，然后 " + hint(context, "pair XXXX-XXXX"));
 

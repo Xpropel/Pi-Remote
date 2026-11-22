@@ -1895,9 +1895,10 @@ function parseLivePiPanes(stdout) {
     if (!cwd) continue;
     let sessionPath = "";
     // tmux shows pane_start_command with tokens quoted ("--session" "<path>"),
-    // so the argument separator may sit between two quote characters.
-    const m = startCommand.match(/--session"?[\s=]+"?([^"\s]+)/);
-    if (m) sessionPath = m[1];
+    // so the argument separator may sit between two quote characters, and the
+    // path itself may contain spaces inside quotes.
+    const m = startCommand.match(/--session"?[\s=]+(?:"((?:\\.|[^"\\])+)"|'([^']+)'|([^\s"']+))/);
+    if (m) sessionPath = m[1] ? m[1].replace(/\\(["\\])/g, "$1") : m[2] || m[3] || "";
     out.push({ tmuxSession: name, cwd, sessionPath });
   }
   return out;
@@ -3983,27 +3984,28 @@ class AttachController {
         this.stateWritten = true;
       }
       this.send(this.registerFrame());
-      // Registration is complete: settle a component update this boot
-      // completed, even when this window has no start directories and
-      // bootDirs will never run.
-      this.consumeComponentUpdatePiRestart();
       this.paintStatus();
       this.scheduleLibrary();
       // P9 B：反向同步定时器跟着认证走（shutdown 时停；断线期间 rescanOnce 自己会跳过）
       this.startRescan();
       if (!this.booted) {
         this.booted = true;
-        // 等第一份 room_list 到了再拉起目录：此刻 onlineRooms 还是空的，会把已在跑的 pi 再起一份
+        // 等第一份 room_list 到了再拉起目录/重启组件更新后的 pi：此刻 onlineRooms 还是空的，
+        // 既会把已在跑的 pi 再起一份，也会让组件更新后的重启看不到在线房间并与 bootDirs 竞态。
         this.pendingBoot = !!(this.dirs && this.dirs.length);
       }
-      if (this.pendingBoot && !this.bootFallbackTimer) {
+      if ((this.pendingBoot || this.pendingComponentUpdatePiRestart) && !this.bootFallbackTimer) {
+        const fallbackMs = this.pendingBoot ? 3000 : 300;
         this.bootFallbackTimer = setTimeout(() => {
           this.bootFallbackTimer = null;
-          if (this.pendingBoot && this.authed) {
+          if (!this.authed) return;
+          if (this.pendingBoot) {
             this.pendingBoot = false;
             void this.bootDirs();
+          } else if (this.pendingComponentUpdatePiRestart) {
+            void this.consumeComponentUpdatePiRestart();
           }
-        }, 3000);
+        }, fallbackMs);
       }
       return;
     }
@@ -4014,13 +4016,15 @@ class AttachController {
     if (frame.type === "room_list") {
       this.observeRooms(frame.rooms);
       this.paintStatus();
+      if (this.bootFallbackTimer) {
+        clearTimeout(this.bootFallbackTimer);
+        this.bootFallbackTimer = null;
+      }
       if (this.pendingBoot) {
         this.pendingBoot = false;
-        if (this.bootFallbackTimer) {
-          clearTimeout(this.bootFallbackTimer);
-          this.bootFallbackTimer = null;
-        }
         void this.bootDirs();
+      } else if (this.pendingComponentUpdatePiRestart) {
+        void this.consumeComponentUpdatePiRestart();
       }
       return;
     }
@@ -4189,32 +4193,34 @@ class AttachController {
     // B-4: reclaim pis a previous window left running before launching
     // anything, so a restart never spawns an empty twin beside a live pi.
     this.adoptLivePi();
+    // Serialize any boot-completed component-update pi restart BEFORE launching
+    // dirs so bootDirs() and restartAllLaunchedPi() never race on this.launch()
+    // and newly-launched pis are never immediately restarted. When dirs is empty,
+    // keep the restart asynchronous so callers awaiting bootDirs() can inspect
+    // the in-flight running operation status.
+    if (this.pendingComponentUpdatePiRestart) {
+      const restartPromise = this.consumeComponentUpdatePiRestart();
+      if (restartPromise && this.dirs && this.dirs.length) await restartPromise;
+    }
     for (const dir of this.dirs) {
       const result = await this.launch({ cwd: dir, source: "cli" });
       if (!result.ok) this.writeOut(result.error || "启动失败：" + displayPathOf(dir));
       else if (result.status === "already_running") this.writeOut("已在运行，不另起：" + displayPathOf(dir));
       else this.writeOut("已拉起：" + displayPathOf(dir));
     }
-    // A component update completed by this boot swapped the extension on
-    // disk; restart the launched pi processes onto the new copy.
-    this.consumeComponentUpdatePiRestart();
   }
 
   /**
    * Consume the pi-restart follow-up a boot-completed component update left
-   * pending. bootDirs only runs for windows started with directories, so
-   * registration consumes the flag too: a connection-only window (attach
-   * started without directory arguments) never runs bootDirs, and its
-   * launched pi processes would otherwise keep the old extension — and
-   * stay offline — forever. The restart chain adopts live pi processes
-   * itself (launchedPiTargets), so no boot step needs to run first. The
-   * check-and-clear is synchronous: whichever path gets here first wins,
-   * the other one no-ops.
+   * pending. Triggered once the first room_list arrives after registration (or
+   * via bootDirs / the fallback timer if no room_list arrives). The
+   * check-and-clear is synchronous: whichever path gets here first wins, the
+   * other one no-ops.
    */
   consumeComponentUpdatePiRestart() {
-    if (!this.pendingComponentUpdatePiRestart) return;
+    if (!this.pendingComponentUpdatePiRestart) return null;
     this.pendingComponentUpdatePiRestart = false;
-    void this.restartPiAfterComponentUpdate();
+    return this.restartPiAfterComponentUpdate();
   }
 
   async onHarness(frame) {
@@ -4613,7 +4619,7 @@ class AttachController {
       targetCwd = found.cwd;
       sessionPath = found.path;
       // P9 C：会话头里的 cwd 可能来自浏览根目录（白名单外），两边规则要一致
-      if (!targetCwd || !this.launchAllowed(targetCwd)) {
+      if (!targetCwd || (source !== "cli" && !this.launchAllowed(targetCwd))) {
         return { ok: false, code: "cwd_not_allowed", error: "该目录不在这台设备的允许列表里" };
       }
     } else if (source !== "cli" && !this.launchAllowed(targetCwd)) {
@@ -4652,7 +4658,7 @@ class AttachController {
       } else {
         this.spawnedBySession.delete(sid);
       }
-      return { ok: true, status: "spawn", cwd: resolved, sessionPath, sessionId: sid };
+      return { ok: true, status: "spawn", cwd: resolved, sessionPath, sessionId: sid, source: source || "remote" };
     }
     const key = normalizeDir(resolved, this.platform);
     if (key && this.spawnedByCwd.has(key)) {
@@ -4675,7 +4681,7 @@ class AttachController {
         this.seenOnline.delete(key);
       }
     }
-    return { ok: true, status: "spawn", cwd: resolved, sessionPath };
+    return { ok: true, status: "spawn", cwd: resolved, sessionPath, source: source || "remote" };
   }
 
   async launch({ cwd, sessionId, source }) {
@@ -4752,8 +4758,11 @@ class AttachController {
       : null;
     const child = this.spawnImpl(spec.file, spec.args, spec.options);
     if (child && typeof child.unref === "function") child.unref();
-    // 占用记下 tmux 会话名：之后能直接查 pi 还在不在
-    const claim = spec.tmuxSession ? { at: Date.now(), tmuxSession: spec.tmuxSession } : { at: Date.now() };
+    // 占用记下 tmux 会话名与拉起来源：之后能直接查 pi 还在不在，重启时也保留 cli/remote 权限口径
+    const claimSource = plan.source || "remote";
+    const claim = spec.tmuxSession
+      ? { at: Date.now(), tmuxSession: spec.tmuxSession, source: claimSource }
+      : { at: Date.now(), source: claimSource };
     if (plan.sessionId) this.spawnedBySession.set(String(plan.sessionId), claim);
     else {
       const key = normalizeDir(plan.cwd, this.platform);
@@ -4872,6 +4881,23 @@ class AttachController {
    * or claim age. Throttled; adoption only fills gaps, never overwrites a
    * claim this window made itself.
    */
+  isBootDir(cwd) {
+    if (!cwd || !Array.isArray(this.dirs) || !this.dirs.length) return false;
+    let resolved = String(cwd);
+    try {
+      resolved = realDir(resolved, this.platform);
+    } catch {}
+    const key = normalizeDir(resolved, this.platform);
+    if (!key) return false;
+    for (const d of this.dirs) {
+      if (normalizeDir(d, this.platform) === key) return true;
+      try {
+        if (normalizeDir(realDir(String(d), this.platform), this.platform) === key) return true;
+      } catch {}
+    }
+    return false;
+  }
+
   adoptLivePi() {
     const now = Date.now();
     if (now - (this._adoptAt || 0) < 1000) return 0;
@@ -4879,14 +4905,15 @@ class AttachController {
     let adopted = 0;
     for (const pane of this.discoverLivePi()) {
       const key = this.adoptableCwdKey(pane.cwd);
+      const source = this.isBootDir(pane.cwd) ? "cli" : "remote";
       if (key && !this.spawnedByCwd.has(key)) {
-        this.spawnedByCwd.set(key, { at: now, tmuxSession: pane.tmuxSession, adopted: true, roomId: null });
+        this.spawnedByCwd.set(key, { at: now, tmuxSession: pane.tmuxSession, adopted: true, roomId: null, source });
         adopted++;
       }
       if (pane.sessionPath) {
         const sid = sessionIdFromSessionPath(pane.sessionPath);
         if (sid && !this.spawnedBySession.has(sid)) {
-          this.spawnedBySession.set(sid, { at: now, tmuxSession: pane.tmuxSession, adopted: true });
+          this.spawnedBySession.set(sid, { at: now, tmuxSession: pane.tmuxSession, adopted: true, source });
           adopted++;
         }
       }
@@ -5570,7 +5597,7 @@ class AttachController {
     });
   }
 
-  onSetPreventSleep(frame) {
+  async onSetPreventSleep(frame) {
     const args = frame && attachIsObject(frame.args) ? frame.args : {};
     if (typeof args.enabled !== "boolean") {
       return this.reply(frame.id, { ok: false, code: "bad_args", error: "set_prevent_sleep 需要布尔参数 enabled" });
@@ -5580,11 +5607,46 @@ class AttachController {
       return this.reply(frame.id, { ok: false, code: "unsupported", error: "当前系统暂不支持防休眠抑制" });
     }
     this.keepAwake = args.enabled;
-    if (this.keepAwake) this.armKeepAwake();
-    else this.releaseKeepAwake();
+    const tool = this.platform === "darwin" ? "caffeinate" : "systemd-inhibit";
+    if (this.keepAwake) {
+      this.armKeepAwake();
+      // Wait briefly for spawn confirmation or an immediate ENOENT / early-exit
+      // failure so the reply does not falsely claim active: true when the helper
+      // binary failed to launch.
+      const child = this.awakeChild;
+      if (child && typeof child.once === "function") {
+        await new Promise((resolve) => {
+          let settled = false;
+          const finish = () => {
+            if (settled) return;
+            settled = true;
+            clearTimeout(timer);
+            if (typeof child.removeListener === "function") {
+              child.removeListener("spawn", onSpawn);
+              child.removeListener("error", onFail);
+              child.removeListener("exit", onFail);
+            }
+            resolve();
+          };
+          const onSpawn = () => {
+            const t = setTimeout(finish, 40);
+            if (typeof t.unref === "function") t.unref();
+          };
+          const onFail = () => finish();
+          const timer = setTimeout(finish, 80);
+          if (typeof timer.unref === "function") timer.unref();
+          child.once("spawn", onSpawn);
+          child.once("error", onFail);
+          child.once("exit", onFail);
+        });
+      } else if (child) {
+        await new Promise((resolve) => setImmediate(resolve));
+      }
+    } else {
+      this.releaseKeepAwake();
+    }
     writePreventSleepPref(this.configAgentDir(), this.keepAwake);
     this.paintStatus();
-    const tool = this.platform === "darwin" ? "caffeinate" : "systemd-inhibit";
     this.reply(frame.id, {
       ok: true,
       status: "ok",
@@ -5625,6 +5687,7 @@ class AttachController {
         cwd: null,
         tmuxSession: claim.tmuxSession || null,
         roomId: String(sessionId),
+        source: claim.source || "remote",
         claimKeys: [{ map: "session", key: String(sessionId) }],
       });
     }
@@ -5642,22 +5705,26 @@ class AttachController {
         this.seenOnline.delete(key);
         continue;
       }
+      const resolvedCwd = room ? String(room.cwd) : key;
+      const resolvedSource = claim.source || (this.isBootDir(resolvedCwd) ? "cli" : "remote");
       if (claim.tmuxSession && seenTmuxSessions.has(claim.tmuxSession)) {
         // The same pi already has a session-form target; merge the ledger
         // keys so a restart clears both claims, and keep the raw cwd.
         const existing = targets.find((target) => target.tmuxSession === claim.tmuxSession);
         if (existing) {
           existing.claimKeys.push({ map: "cwd", key });
-          if (!existing.cwd) existing.cwd = room ? String(room.cwd) : key;
+          if (!existing.cwd) existing.cwd = resolvedCwd;
+          if (existing.source !== "cli" && resolvedSource === "cli") existing.source = "cli";
           continue;
         }
       }
       if (claim.tmuxSession) seenTmuxSessions.add(claim.tmuxSession);
       targets.push({
         sessionId: claim.roomId ? String(claim.roomId) : null,
-        cwd: room ? String(room.cwd) : key,
+        cwd: resolvedCwd,
         tmuxSession: claim.tmuxSession || null,
         roomId: claim.roomId ? String(claim.roomId) : null,
+        source: resolvedSource,
         claimKeys: [{ map: "cwd", key }],
       });
     }
@@ -5687,23 +5754,34 @@ class AttachController {
 
   /**
    * Stop one launched pi: SIGTERM, grace, SIGKILL, then drop the tmux
-   * session shell. Only tmux launches can be signalled — attach holds no
-   * handle on Terminal / console window launches, and says so per process.
+   * session shell (and reap any remain-on-exit failed dead pane + .code file).
+   * Only tmux launches can be signalled — attach holds no handle on Terminal /
+   * console window launches, and says so per process.
    */
   async stopLaunchedPi(target) {
     if (!target.tmuxSession) {
       return { ok: false, error: "pi was launched in a separate window (Terminal/console) that attach cannot signal" };
     }
     const session = target.tmuxSession;
+    const reapDeadSession = () => {
+      this.tmuxRun(["kill-session", "-t", "=" + session]);
+      if (this.exitHome) removeQuiet(exitCodePath(session, this.exitHome));
+    };
     for (const pid of this.tmuxPanePids(session)) this.signalProcessTree(pid, "SIGTERM");
     const deadline = Date.now() + this.opsStopGraceMs;
     while (Date.now() < deadline) {
-      if (!this.tmuxAlive(session)) return { ok: true };
+      if (!this.tmuxAlive(session)) {
+        reapDeadSession();
+        return { ok: true };
+      }
       await this.opsDelayImpl(200);
     }
-    if (!this.tmuxAlive(session)) return { ok: true };
+    if (!this.tmuxAlive(session)) {
+      reapDeadSession();
+      return { ok: true };
+    }
     for (const pid of this.tmuxPanePids(session)) this.signalProcessTree(pid, "SIGKILL");
-    this.tmuxRun(["kill-session", "-t", "=" + session]);
+    reapDeadSession();
     await this.opsDelayImpl(200);
     return this.tmuxAlive(session) ? { ok: false, error: "pi did not exit after SIGKILL" } : { ok: true };
   }
@@ -5716,7 +5794,8 @@ class AttachController {
   async restartLaunchedPi(target) {
     const stopped = await this.stopLaunchedPi(target);
     if (!stopped.ok) return { ok: false, roomId: target.roomId || null, error: stopped.error };
-    // Clear the ledger entries first, or the relaunch reads as already_running.
+    // Clear the ledger entries and stale onlineRooms cache first, or the
+    // relaunch reads as already_running before the relay broadcasts room_list.
     for (const claimKey of target.claimKeys) {
       if (claimKey.map === "session") this.spawnedBySession.delete(claimKey.key);
       else {
@@ -5724,7 +5803,16 @@ class AttachController {
         this.seenOnline.delete(claimKey.key);
       }
     }
-    const launchArgs = target.sessionId ? { sessionId: target.sessionId, source: "remote" } : { cwd: target.cwd, source: "remote" };
+    const targetIds = new Set([target.roomId, target.sessionId].filter(Boolean).map(String));
+    const targetCwdKey = target.cwd ? normalizeDir(target.cwd, this.platform) : "";
+    this.onlineRooms = (this.onlineRooms || []).filter((room) => {
+      if (!room) return false;
+      if (targetIds.size && targetIds.has(String(room.id))) return false;
+      if (!target.sessionId && targetCwdKey && normalizeDir(room.cwd, this.platform) === targetCwdKey) return false;
+      return true;
+    });
+    const source = target.source || "remote";
+    const launchArgs = target.sessionId ? { sessionId: target.sessionId, source } : { cwd: target.cwd, source };
     const waiter = this.armLaunchWaiter(
       target.sessionId ? "session" : "cwd",
       target.sessionId ? String(target.sessionId) : normalizeDir(target.cwd, this.platform),

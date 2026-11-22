@@ -119,14 +119,22 @@ function checkLock(dir) {
   } catch {
     return; // no lock file: the common case
   }
-  const pid = Number(String(raw).split("\n", 1)[0].trim());
+  const firstLine = String(raw).split("\n", 1)[0].trim();
+  let pid = 0;
+  try {
+    const parsed = JSON.parse(firstLine);
+    if (parsed && typeof parsed === "object") pid = Number(parsed.pid);
+    else pid = Number(parsed);
+  } catch {
+    pid = Number(firstLine);
+  }
   if (Number.isSafeInteger(pid) && pid > 0) {
     let alive = false;
     try {
       process.kill(pid, 0);
       alive = true;
-    } catch {
-      alive = false;
+    } catch (err) {
+      alive = !!(err && err.code === "EPERM");
     }
     if (alive) warnings.push(`a relay process (pid ${pid}) still holds ${dir}; stop it before upgrading`);
   }

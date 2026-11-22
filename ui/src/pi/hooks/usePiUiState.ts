@@ -52,6 +52,8 @@ export interface PiUi {
   blockedBy: PiBlockedBy
   /** 设备选择中心（登录后首屏 / 手动打开；不持久化，静态画廊默认 false） */
   deviceHub: boolean
+  /** 从设备选择中心进入设置后，关闭设置时恢复回到设备选择中心（仅内存态，纯状态推进） */
+  returnToHub?: boolean
 }
 
 /** 起始状态（#/live 的 seed）：prefs 可以只给几项，其余用默认值 */
@@ -60,6 +62,8 @@ export type PiUiSeed = Partial<Omit<PiUi, "prefs">> & { prefs?: Partial<PiPrefs>
 export interface PiUiActions {
   /** 回到会话视图（选哪个会话由调用方调 relay.selectRoom / selectListedSession）；手机切到对话页 */
   openSession(): void
+  /** 关闭设置页并返回原处（从设备中心进入设置时回到设备中心，否则回到会话视图） */
+  closeSettings?(): void
   /** 新建会话（⇧⌘O）：关右 pane，手机离开列表页 */
   newSession(): void
   /** 设置（⌘,） */
@@ -111,6 +115,7 @@ const DEFAULT_UI: PiUi = {
   prefs: DEFAULT_PI_PREFS,
   blockedBy: null,
   deviceHub: false,
+  returnToHub: false,
 }
 
 function storage(): Storage | null {
@@ -211,34 +216,26 @@ export function usePiUiState(options: { seed?: PiUiSeed; persist?: boolean } = {
     return () => window.removeEventListener("storage", onStorage)
   }, [persist])
 
-  const returnToHubRef = useRef(false)
   const act = useMemo<PiUiActions>(() => {
     const patch = (next: (cur: PiUi) => Partial<PiUi>) => setUi((cur) => ({ ...cur, ...next(cur) }))
     return {
       openSession: () =>
-        patch((cur) => {
-          const restoreHub = cur.view === "settings" && returnToHubRef.current
-          returnToHubRef.current = false
-          return { view: "session", phonePage: "chat", deviceHub: restoreHub }
-        }),
-      newSession: () => {
-        returnToHubRef.current = false
-        patch(() => ({ view: "new", pane: null, phonePage: "chat", search: null, deviceHub: false }))
-      },
+        patch(() => ({ view: "session", phonePage: "chat", deviceHub: false, returnToHub: false })),
+      closeSettings: () =>
+        patch((cur) => ({
+          view: "session",
+          phonePage: "chat",
+          deviceHub: cur.view === "settings" && Boolean(cur.returnToHub),
+          returnToHub: false,
+        })),
+      newSession: () =>
+        patch(() => ({ view: "new", pane: null, phonePage: "chat", search: null, deviceHub: false, returnToHub: false })),
       openSettings: () =>
-        patch((cur) => {
-          returnToHubRef.current = cur.deviceHub
-          return { view: "settings", pane: null, deviceHub: false }
-        }),
-      openInbox: () => {
-        returnToHubRef.current = false
-        patch(() => ({ view: "inbox", pane: null, deviceHub: false }))
-      },
-      openDeviceHub: () => patch(() => ({ deviceHub: true, menu: null, search: null })),
-      closeDeviceHub: () => {
-        returnToHubRef.current = false
-        patch(() => ({ deviceHub: false }))
-      },
+        patch((cur) => ({ view: "settings", pane: null, deviceHub: false, returnToHub: cur.deviceHub })),
+      openInbox: () =>
+        patch(() => ({ view: "inbox", pane: null, deviceHub: false, returnToHub: false })),
+      openDeviceHub: () => patch(() => ({ deviceHub: true, returnToHub: false, menu: null, search: null })),
+      closeDeviceHub: () => patch(() => ({ deviceHub: false, returnToHub: false })),
       setView: (view) => patch(() => ({ view })),
       // P13：共享侧栏（桌面 / 手机）的折叠读 prefs.sidebarCollapsed；
       // 旧 ui.sidebar 继续保留（#/play 舞台用），两边一起翻，⌘B 才真的看得见效果。

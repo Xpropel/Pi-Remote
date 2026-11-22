@@ -4,13 +4,23 @@ import { createRoot } from "react-dom/client"
 import "./styles/tokens.local.css"
 import "./styles/tokens.css"
 import "./styles/index.css"
-import PiApp from "./PiApp"
+import { loadCatalog } from "../i18n/index.ts"
 import { installLanguageSync } from "../i18n/locale.ts"
 
 installLanguageSync()
 
-createRoot(document.getElementById("root")!).render(
-  <StrictMode>
-    <PiApp />
-  </StrictMode>,
-)
+async function boot() {
+  try {
+    await loadCatalog()
+  } catch {
+    // Catalog chunk load failed; continue with source strings.
+  }
+  const { default: PiApp } = await import("./PiApp")
+  createRoot(document.getElementById("root")!).render(
+    <StrictMode>
+      <PiApp />
+    </StrictMode>,
+  )
+}
+
+void boot()

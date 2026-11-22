@@ -1,8 +1,8 @@
-import { useEffect, useState } from "react"
+import { useEffect, useRef, useState } from "react"
 import { commandErrorText } from "@/pi/containers/cShared"
 import { useSettings } from "../SettingsContext.tsx"
 import { parsePreventSleepData, preventSleepViewOf, type PreventSleepState } from "./deviceBehavior.ts"
-import { settingsRunCommand, type SettingsRelayLike } from "./settingsWrite.ts"
+import { settingsFallbackDeviceIdOf, settingsRunCommand, type SettingsRelayLike } from "./settingsWrite.ts"
 
 export interface PreventSleepQueryLike {
   phase: "idle" | "loading" | "ready" | "error"
@@ -17,17 +17,25 @@ export function usePreventSleepToggle(
   query: PreventSleepQueryLike,
 ) {
   const { act } = useSettings()
-  const deviceKey = relay.selectedDeviceId ?? ""
-  const [optimistic, setOptimistic] = useState<{ key: string; state: PreventSleepState } | null>(null)
+  const deviceKey = settingsFallbackDeviceIdOf(relay) ?? relay.selectedDeviceId ?? ""
+  const [optimistic, setOptimistic] = useState<{ key: string; state: PreventSleepState; baseData: unknown } | null>(null)
   const [saving, setSaving] = useState(false)
+  const queryDataRef = useRef(query.data)
+  queryDataRef.current = query.data
 
   useEffect(() => {
     setOptimistic(null)
     setSaving(false)
   }, [deviceKey])
 
+  // Clear optimistic overlay as soon as query.reload() delivers a fresh data reference.
+  useEffect(() => {
+    setOptimistic((cur) => (cur && cur.baseData !== query.data ? null : cur))
+  }, [query.data])
+
   const queryState = parsePreventSleepData(query.data)
-  const effectiveState = optimistic?.key === deviceKey ? optimistic.state : queryState
+  const effectiveState =
+    optimistic && optimistic.key === deviceKey && optimistic.baseData === query.data ? optimistic.state : queryState
   const view = preventSleepViewOf({
     ready,
     phase: query.phase,
@@ -47,7 +55,7 @@ export function usePreventSleepToggle(
         active: nextEnabled,
         tool: effectiveState?.tool ?? null,
       }
-      setOptimistic({ key: deviceKey, state: nextState })
+      setOptimistic({ key: deviceKey, state: nextState, baseData: queryDataRef.current })
       query.reload()
       act.notify(nextEnabled ? "已开启被控设备防休眠" : "已关闭被控设备防休眠")
     } catch (error) {

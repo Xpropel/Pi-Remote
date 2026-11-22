@@ -87,8 +87,8 @@ const MSG_PREFIX = /^\{"k":"msg","seq":(\d+),"m":/;
  *  fields follow seq in pinned order (enc, role, h, ct), so the fast path can slice
  *  the frame-form envelope out of the stored line without a JSON round trip. */
 const MSG_ENC_PREFIX = /^\{"k":"msg","seq":(\d+),"enc":1,/;
-const HMAC_HEX_RE = /^[0-9a-segmentFile]{64}$/; // envelope h: HMAC-SHA256 hex
-const ACK_FP_RE = /^[0-9a-segmentFile]{16}$/;   // content-key fingerprint (protocol limit contentKeyFpChars)
+const HMAC_HEX_RE = /^[0-9a-f]{64}$/; // envelope h: HMAC-SHA256 hex
+const ACK_FP_RE = /^[0-9a-f]{16}$/;   // content-key fingerprint (protocol limit contentKeyFpChars)
 const CID_RE = /^[A-Za-z0-9_-]{1,64}$/; // 与协议 limits.cidMax 一致
 // ended-tool 元数据：很小，但也不能让一条坏帧/异常会话无限占内存。
 // 默认每房保留最近 2000 条（旧的 200 条上限会让长会话的终端胶囊历史持续滚出）：
@@ -116,7 +116,7 @@ const ROOM_FILE_WARN_RATIO = 0.8;
 // 检查点指针临时文件（<room>.ckpt.json.<pid>.<hex>.tmp）只在一次同步写路径内存活，
 // 进程被强杀会留下孤儿；启动时只清理一小时以前的，避免误删另一个进程正在写的临时文件。
 // 清单文件（<room>.index.json）用同一套临时文件纪律，一并覆盖。
-const CKPT_TMP_RE = /\.(?:ckpt|index)\.json\.\d+\.[0-9a-segmentFile]+\.tmp$/;
+const CKPT_TMP_RE = /\.(?:ckpt|index)\.json\.\d+\.[0-9a-f]+\.tmp$/;
 const CKPT_TMP_MAX_AGE_MS = 60 * 60 * 1000;
 // 现役段封存阈值：写满即封存为 <room>.NNNN.jsonl 再开新现役段（见文件头第 8 条）。
 // 8MB 的来历：与既有常量同锚——热缓存上限 16MB 的一半、构造器预热阈值同为 8MB；
@@ -305,6 +305,11 @@ function isEnvelope(value) {
     typeof value.role === "string" && !!value.role &&
     typeof value.h === "string" && HMAC_HEX_RE.test(value.h) &&
     typeof value.ct === "string" && value.ct.length > 0;
+}
+
+/** Optional remote-echo supersede HMAC on encrypted user envelopes (M-8). */
+function cleanEchoH(value) {
+  return typeof value === "string" && HMAC_HEX_RE.test(value) ? value : null;
 }
 
 /** The envelope as delivered inside frames / snapshot items: {enc:1, role, h, ct}. */
@@ -1125,7 +1130,10 @@ class RoomStore {
         }
         room.msgCount += 1;
         indexContext.tail.push({ record, line: trimmed });
-        if (record.role === "user" && typeof record.h === "string") this._supersedePendingByH(room, record.h);
+        if (record.role === "user") {
+          const supersedeHash = cleanEchoH(record.echoH) || (typeof record.h === "string" && HMAC_HEX_RE.test(record.h) ? record.h : null);
+          if (supersedeHash) this._supersedePendingByH(room, supersedeHash);
+        }
       } else if (record.k === "msg" && record.m) {
         if (record.m.role === "system") return;
         if (!indexContext.firstMsg) indexContext.firstMsg = record.m;
@@ -1567,7 +1575,7 @@ class RoomStore {
    *  （state 缺失/作废处为 null），base = 最后一个完全有效的条目 {state, end（虚拟偏移）, upto}。
    *  清单缺失/损坏/版本不对 → entries 全空、base 为 null（调用方走扫描降级并重建）。 */
   _readManifest(roomId, layout) {
-    const empty = { entries: layout.sealed.map(() => null), base: null };
+    const empty = { entries: layout.sealed.map(() => null), base: null, encMeta: null };
     let raw;
     try {
       raw = fs.readFileSync(this._manifestFile(roomId, layout.dir), "utf8");
@@ -1583,7 +1591,7 @@ class RoomStore {
     if (!data || data.v !== MANIFEST_VERSION || data.room !== roomId || !Array.isArray(data.segments)) return empty;
     // Room-dimension enc fields (design section 4.1 manifest rule): a fallback
     // source for the enc meta when segment states are missing/invalid.
-    empty.encMeta = encMetaOf(data);
+    const encMeta = encMetaOf(data);
     const entries = layout.sealed.map(() => null);
     let base = null;
     let covered = 0;
@@ -1606,7 +1614,7 @@ class RoomStore {
       }
       entries[segmentIndex] = entry;
     }
-    return { entries, base };
+    return { entries, base, encMeta };
   }
 
   /** 原子写清单（临时文件 + fsync + rename + 目录 fsync，与检查点指针同一套耐久纪律）。
@@ -1880,7 +1888,7 @@ class RoomStore {
             try { this._applyBase(staging, job.base); } catch { job.base = { kind: "none", end: 0, checkpoint: null, entries: staging._manifestEntries }; }
           }
           job.checkpoint = job.base.kind === "ckpt" ? job.base.checkpoint : null;
-          staging._captureNeed = this._captureNeedFor(layout, staging._manifestEntries, job.base.end);
+          staging._captureNeed = this._captureNeedFor(relayout, staging._manifestEntries, job.base.end);
           staging._scanSkipped = 0;
           job.indexContext = this._newIndexCtx();
           from = job.base.end;
@@ -1933,6 +1941,15 @@ class RoomStore {
           live._indexing = false;
           live._indexJob = null;
           live.lastActivity = Date.now();
+          if (live._encMetaNeedsFlush) {
+            live._encMetaNeedsFlush = false;
+            this._encProbeCache.delete(live.id);
+            if (live.metaWritten && this.persist && encMetaOf(live.metaExtra)) {
+              const metadataRecord = { k: "meta", seq: 0, rev: live.rev, headTruncated: live.headTruncated || undefined };
+              Object.assign(metadataRecord, live.metaExtra);
+              this._writeLine(live, JSON.stringify(metadataRecord), { flush: true });
+            }
+          }
           const journal = live._journal || [];
           live._journal = null;
           for (const operation of journal) this._replayJournalOp(live, operation);
@@ -1973,7 +1990,20 @@ class RoomStore {
   _transplantIndex(live, staging) {
     live.rev = staging.rev;
     live.metaWritten = staging.metaWritten;
-    live.metaExtra = staging.metaExtra;
+    const liveEnc = encMetaOf(live.metaExtra);
+    const stagingEnc = encMetaOf(staging.metaExtra);
+    if (liveEnc) {
+      // Preserve enc meta declared on live during async indexing (H-8), while
+      // still respecting gate B if disk already had a conflicting ackFp.
+      if (stagingEnc && stagingEnc.ackFp && liveEnc.ackFp && stagingEnc.ackFp !== liveEnc.ackFp) {
+        live.metaExtra = staging.metaExtra;
+      } else {
+        live.metaExtra = { ...(staging.metaExtra || {}), ...live.metaExtra };
+        live._encMetaNeedsFlush = true;
+      }
+    } else {
+      live.metaExtra = staging.metaExtra;
+    }
     live.headTruncated = staging.headTruncated;
     live.seq = staging.seq;
     live.recent = staging.recent;
@@ -2015,7 +2045,7 @@ class RoomStore {
     try {
       if (operation.op === "record") this.record(room.id, operation.event);
       else if (operation.op === "toolEnd") this.recordToolEnd(room.id, operation.event);
-      else if (operation.op === "remoteFailed") this.markRemoteFailed(room.id, operation.text, operation.cid);
+      else if (operation.op === "remoteFailed") this.markRemoteFailed(room.id, operation.text, operation.cid, operation.h);
       else if (operation.op === "seed") this.seedOrMerge(room.id, operation.messages, { truncated: operation.truncated });
       else if (operation.op === "append") this.appendMessages(room.id, operation.base, operation.messages);
     } catch (replayError) {
@@ -2039,7 +2069,7 @@ class RoomStore {
       return { k: "remote", seq: record.seq, text: record.text, json: remoteJson(record.text, record.at || 0, cleanCid(record.cid)) };
     }
     let json = null;
-    if (line && record.enc === 1 && MSG_ENC_PREFIX.test(line) && line.endsWith("}")) {
+    if (line && record.enc === 1 && !record.echoH && MSG_ENC_PREFIX.test(line) && line.endsWith("}")) {
       // Stored line is {"k":"msg","seq":N,"enc":1,"role":..,"h":..,"ct":..}:
       // the frame envelope is the same tail behind an {"enc":1, head.
       const encPrefixMatch = MSG_ENC_PREFIX.exec(line);
@@ -2201,9 +2231,11 @@ class RoomStore {
     room.lastMsgHash = envelope.h;
     if (!room.firstMsgHash) room.firstMsgHash = envelope.h;
     room.msgCount += 1;
+    const echoH = cleanEchoH(envelope.echoH);
     const record = { k: "msg", seq: room.seq, enc: 1, role: envelope.role, h: envelope.h, ct: envelope.ct };
+    if (echoH) record.echoH = echoH;
     this._writeLine(room, JSON.stringify(record));
-    if (envelope.role === "user") this._supersedeRemoteByH(room, envelope.h);
+    if (envelope.role === "user") this._supersedeRemoteByH(room, echoH || envelope.h);
     return entry;
   }
 
@@ -2413,7 +2445,9 @@ class RoomStore {
     let size = 0;
     try { size = fs.statSync(room.file).size; } catch { return false; }
     if (size <= 0) return false;
-    const nextSegmentNumber = room.segs.length ? room.segs[room.segs.length - 1].n + 1 : 1;
+    const prevSeg = room.segs[room.segs.length - 1];
+    const prevNum = prevSeg ? (typeof prevSeg.segmentNumber === "number" ? prevSeg.segmentNumber : prevSeg.n) : 0;
+    const nextSegmentNumber = (Number.isInteger(prevNum) && prevNum >= 0 ? prevNum : room.segs.length) + 1;
     const name = `${room.id}.${String(nextSegmentNumber).padStart(4, "0")}.jsonl`;
     const dest = path.join(room.dir, name);
     const state = !room._diskStateStale && room._diskState ? room._diskState : this._rebuildSegState(room);
@@ -2428,7 +2462,7 @@ class RoomStore {
     this._fsyncFile(room.file);
     fs.renameSync(room.file, dest);
     this._fsyncDir(room.dir);
-    room.segs.push({ n: nextSegmentNumber, name, file: dest, bytes: size });
+    room.segs.push({ segmentNumber: nextSegmentNumber, n: nextSegmentNumber, name, file: dest, bytes: size });
     room.sealedBytes += size;
     room._manifestEntries[room.segs.length - 1] = entry;
     room._segLines = 0;
@@ -2961,7 +2995,9 @@ class RoomStore {
       }
       return room.seq;
     }
-    if (event.type === "remote_message_failed") this.markRemoteFailed(roomId, event.text, event.cid);
+    if (event.type === "remote_message_failed") {
+      this.markRemoteFailed(roomId, typeof event.text === "string" ? event.text : null, event.cid, event.enc === 1 ? event.h : null);
+    }
     return 0;
   }
 
@@ -2972,11 +3008,76 @@ class RoomStore {
     return this.persist && this._layoutIn(roomId, this._roomDir(roomId)).exists;
   }
 
+  /** Scan a segment/active file from startOffset for the latest valid enc meta
+   *  line (bounded line buffer so giant message lines never inflate memory). */
+  _scanFileForLastEncMeta(file, startOffset = 0) {
+    let fd;
+    let lastEnc = null;
+    try {
+      fd = fs.openSync(file, "r");
+      const buf = Buffer.alloc(64 * 1024);
+      const decoder = new StringDecoder("utf8");
+      let pos = Math.max(0, Number(startOffset) || 0);
+      let carry = "";
+      let skipLine = false;
+      const META_LINE_MAX = 256 * 1024;
+      const inspectLine = (rawLine) => {
+        if (!rawLine || !rawLine.includes('"k":"meta"')) return;
+        try {
+          const record = JSON.parse(rawLine.trim());
+          if (record && record.k === "meta") {
+            const extra = {};
+            for (const key of Object.keys(record)) {
+              if (key === "k" || key === "seq" || key === "rev" || key === "headTruncated") continue;
+              extra[key] = record[key];
+            }
+            const parsed = encMetaOf(extra);
+            if (parsed) lastEnc = parsed;
+          }
+        } catch {}
+      };
+      for (;;) {
+        const bytesRead = fs.readSync(fd, buf, 0, buf.length, pos);
+        if (bytesRead <= 0) break;
+        pos += bytesRead;
+        const text = decoder.write(buf.subarray(0, bytesRead));
+        let start = 0;
+        let nl;
+        while ((nl = text.indexOf("\n", start)) >= 0) {
+          const piece = text.slice(start, nl);
+          start = nl + 1;
+          if (skipLine) {
+            skipLine = false;
+            carry = "";
+            continue;
+          }
+          inspectLine(carry + piece);
+          carry = "";
+        }
+        const tail = text.slice(start);
+        if (!skipLine && tail) {
+          if (carry.length + tail.length > META_LINE_MAX) {
+            skipLine = true;
+            carry = "";
+          } else {
+            carry += tail;
+          }
+        }
+      }
+      const flushTail = decoder.end();
+      if (!skipLine && (carry || flushTail)) inspectLine(carry + flushTail);
+    } catch {
+      return lastEnc;
+    } finally {
+      if (fd !== undefined) { try { fs.closeSync(fd); } catch {} }
+    }
+    return lastEnc;
+  }
+
   /** A room's enc meta ({enc:1, ackFp?, rckWrap?}) or null when the room is
-   *  plaintext / does not exist. Loaded rooms answer from memory; otherwise the
-   *  meta line at the head of the first segment is probed with a bounded read
-   *  and cached against that file's (mtime, size) plus the layout total — the
-   *  meta line of a live generation never changes in place. */
+   *  plaintext / does not exist. Loaded rooms answer from memory; cold rooms
+   *  check line 0, manifest, checkpoint, and any meta line appended later to
+   *  the active segment (handling plaintext -> encrypted upgrades cleanly). */
   encInfo(roomId) {
     const loaded = this.rooms.get(roomId);
     if (loaded) return encMetaOf(loaded.metaExtra);
@@ -2985,11 +3086,18 @@ class RoomStore {
     if (!layout.exists) return null;
     const first = layout.sealed.length ? layout.sealed[0] : null;
     const firstFile = first ? first.file : layout.active.file;
-    let sig = null;
-    try {
-      const st = fs.statSync(firstFile);
-      sig = `${st.mtimeMs}:${st.size}:${layout.total}`;
-    } catch { return null; }
+    const statSig = (file) => {
+      try {
+        const st = fs.statSync(file);
+        return `${st.mtimeMs}:${st.size}`;
+      } catch {
+        return "";
+      }
+    };
+    const firstSig = statSig(firstFile);
+    if (!firstSig) return null;
+    const activeSig = layout.active.exists ? `${layout.active.mtimeMs}:${layout.active.size}` : "";
+    const sig = `${firstSig}|${activeSig}|${layout.total}|${statSig(this._manifestFile(roomId, layout.dir))}|${statSig(this._ckptFile(roomId))}`;
     const hit = this._encProbeCache.get(roomId);
     if (hit && hit.sig === sig) return hit.meta;
     let meta = null;
@@ -3011,6 +3119,24 @@ class RoomStore {
         }
       } finally { fs.closeSync(fd); }
     } catch { meta = null; }
+    const manifest = this._readManifest(roomId, layout);
+    if (manifest && manifest.encMeta) meta = manifest.encMeta;
+    const ckpt = this._readCheckpoint(roomId, layout, { quiet: true });
+    if (ckpt && ckpt.record && ckpt.record.encMeta) {
+      const ckptEnc = encMetaOf(ckpt.record.encMeta);
+      if (ckptEnc) meta = ckptEnc;
+    }
+    if (layout.active.exists && layout.active.size > 0) {
+      const ckptLocalStart = ckpt && ckpt.end >= layout.sealedBytes ? ckpt.end - layout.sealedBytes : 0;
+      const tailEnc = this._scanFileForLastEncMeta(layout.active.file, ckptLocalStart);
+      if (tailEnc) meta = tailEnc;
+    }
+    if (!meta && layout.sealed.length > 0 && !(manifest && manifest.base)) {
+      for (let i = layout.sealed.length - 1; i >= 0; i--) {
+        const segEnc = this._scanFileForLastEncMeta(layout.sealed[i].file, 0);
+        if (segEnc) { meta = segEnc; break; }
+      }
+    }
     this._encProbeCache.set(roomId, { sig, meta });
     return meta;
   }
@@ -3411,14 +3537,19 @@ class RoomStore {
    * 远程消息注入失败：把对应的 remote 回显从回放里摘掉（否则重订阅后失败的消息像发成功了一样）。
    * 带 cid 只认 cid（对不上就什么都不摘，不能误伤同文本的另一条）；没有 cid 的旧扩展退回按文本摘最近一条。
    */
-  markRemoteFailed(roomId, text, cid) {
+  markRemoteFailed(roomId, text, cid, h) {
     const room = this.rooms.get(roomId);
     if (!room) return false;
-    if (this._journalIfIndexing(room, { op: "remoteFailed", text, cid })) return false;
+    if (this._journalIfIndexing(room, { op: "remoteFailed", text, cid, h })) return false;
     const id = cleanCid(cid);
+    const cleanH = typeof h === "string" && HMAC_HEX_RE.test(h) ? h : null;
     let pendingIndex = -1;
     if (id) pendingIndex = room.pendingRemotes.findIndex((pendingRemote) => pendingRemote.cid === id);
-    else if (typeof text === "string") {
+    else if (cleanH) {
+      for (pendingIndex = room.pendingRemotes.length - 1; pendingIndex >= 0; pendingIndex--) {
+        if (room.pendingRemotes[pendingIndex].enc === 1 && room.pendingRemotes[pendingIndex].h === cleanH) break;
+      }
+    } else if (typeof text === "string") {
       for (pendingIndex = room.pendingRemotes.length - 1; pendingIndex >= 0; pendingIndex--) {
         if (typeof room.pendingRemotes[pendingIndex].text === "string" && remoteEchoMatches(room.pendingRemotes[pendingIndex].text, text)) break;
       }
@@ -3444,6 +3575,9 @@ class RoomStore {
       try { fs.unlinkSync(segment.file); removed = true; } catch {}
     }
     try { fs.unlinkSync(this._manifestFile(roomId, dir)); removed = true; } catch {}
+    this._roomDirs.delete(roomId);
+    this._encProbeCache.delete(roomId);
+    this._capProbeCache.delete(roomId);
     // 删除房文件的目录项也同步：掉电后不能把已 drop 的历史文件"复活"。
     if (removed) this._fsyncDir(dir);
   }

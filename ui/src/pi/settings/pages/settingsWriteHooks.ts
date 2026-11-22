@@ -515,9 +515,9 @@ export function useSettingsCommand<T = unknown>(
 ): SettingsCommandState<T> {
   const relayRef = useRef(relay)
   relayRef.current = relay
-  const ready = Boolean(relay && enabled && command && settingsCommandsReady(relay))
+  const ready = Boolean(relay && enabled && command && settingsCommandsReady(relay, command))
   const fallbackDeviceId = relay ? settingsFallbackDeviceIdOf(relay) : null
-  const key = `${relay?.selectedDeviceId ?? fallbackDeviceId ?? ""}|${relay?.roomId ?? ""}|${extraKey}`
+  const key = `${fallbackDeviceId ?? relay?.selectedDeviceId ?? ""}|${relay?.roomId ?? ""}|${extraKey}`
   const [nonce, setNonce] = useState(0)
   const [state, setState] = useState<{ phase: SettingsDocumentPhase; data: T | undefined; error: string; sig: string }>({
     phase: ready ? "loading" : "idle",

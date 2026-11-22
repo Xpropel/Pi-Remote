@@ -357,6 +357,10 @@ export interface SystemOpRow {
   buttonPrimary: boolean
   buttonEnabled: boolean
   buttonAction: SystemOpButtonAction | null
+  /** Bare target version when `kind === "update_pi"` and an update is available. */
+  latestVersion?: string | null
+  /** Language-independent reason when an operation row is unavailable. */
+  unsupportedReason?: "unsupervised"
 }
 
 export interface SystemOpsFacts {
@@ -448,6 +452,7 @@ function updatePiRow(facts: SystemOpsFacts, otherRunning: boolean): SystemOpRow 
   row.warningText = busyWarningOf("update_pi", busy)
   row.description = `把这台设备上的 Pi 更新到 ${update.latestVersion}（当前 ${update.currentVersion}）。更新完成后自动重启 Pi，会话不丢失。`
   row.buttonLabel = `更新到 ${update.latestVersion}`
+  row.latestVersion = update.latestVersion
   row.buttonPrimary = true
   row.buttonEnabled = !otherRunning
   row.buttonAction = "run"
@@ -489,6 +494,7 @@ function restartHostRow(facts: SystemOpsFacts, otherRunning: boolean): SystemOpR
   const supervised = attachFactOf<boolean>(facts, "supervised")
   if (supervised !== true) {
     row.description = supervisedReason("远程重启", supervised)
+    if (supervised === false) row.unsupportedReason = "unsupervised"
     row.buttonEnabled = false
     return row
   }
@@ -504,6 +510,7 @@ function updateComponentsRow(facts: SystemOpsFacts, otherRunning: boolean): Syst
   const supervised = attachFactOf<boolean>(facts, "supervised")
   if (supervised !== true) {
     row.description = supervisedReason("在此更新", supervised)
+    if (supervised === false) row.unsupportedReason = "unsupervised"
     row.buttonEnabled = false
     return row
   }
@@ -684,8 +691,9 @@ export function compactSystemOpLabelOf(row: SystemOpRow): string {
   if (row.phaseText) return COMPACT_RUNNING_LABELS[row.kind]
   if (row.buttonAction === "retry") return `重试${OPERATION_TITLES[row.kind]}`
   if (row.kind === "update_pi") {
-    if (row.buttonPrimary && row.buttonLabel) {
-      return `更新 Pi (${row.buttonLabel.replace(/^(?:更新到|Update to)\s*/i, "")})`
+    if (row.buttonPrimary && (row.latestVersion || row.buttonLabel)) {
+      const version = row.latestVersion || (row.buttonLabel ?? "").replace(/^(?:更新到|Update to)\s*/i, "")
+      return `更新 Pi (${version})`
     }
     if (row.buttonAction === "recheck") return "检查 Pi 更新"
     if (row.buttonLabel === "已是最新") return "Pi 已是最新"
@@ -693,6 +701,39 @@ export function compactSystemOpLabelOf(row: SystemOpRow): string {
     return "更新 Pi"
   }
   return OPERATION_TITLES[row.kind]
+}
+
+export interface OperationStatusBaseline {
+  kind: OperationKind | null
+  startedAt: number | null
+  finishedAt: number | null
+}
+
+/**
+ * Decide whether a polled terminal OperationStatus (`succeeded` / `failed`) belongs
+ * to the current operation run rather than a stale pre-trigger host status.
+ * Compares host-side timestamps only (never browser Date.now() vs host startedAt)
+ * so clock skew (>2min) and back-to-back runs within 2 minutes both converge accurately.
+ */
+export function isFreshTerminalOperationStatus(
+  nextStatus: OperationStatus,
+  kind: OperationKind,
+  seenRunning: boolean,
+  baseline: OperationStatusBaseline | null,
+): boolean {
+  if (nextStatus.kind !== kind) return false
+  if (nextStatus.state !== "succeeded" && nextStatus.state !== "failed") return false
+  if (seenRunning) return true
+  if (!baseline || baseline.kind !== kind) return true
+  const baseStart = typeof baseline.startedAt === "number" && baseline.startedAt > 0 ? baseline.startedAt : null
+  const baseFinish = typeof baseline.finishedAt === "number" && baseline.finishedAt > 0 ? baseline.finishedAt : null
+  const nextStart = typeof nextStatus.startedAt === "number" && nextStatus.startedAt > 0 ? nextStatus.startedAt : null
+  const nextFinish = typeof nextStatus.finishedAt === "number" && nextStatus.finishedAt > 0 ? nextStatus.finishedAt : null
+  if (baseStart !== null && nextStart !== null && nextStart <= baseStart) {
+    if (baseFinish === null || nextFinish === null || nextFinish <= baseFinish) return false
+  }
+  if (baseFinish !== null && nextFinish !== null && nextFinish <= baseFinish) return false
+  return true
 }
 
 export interface CompactSystemOpsSummary {
@@ -728,8 +769,14 @@ export function compactSystemOpsSummaryOf(
     if (harnessRow && !harnessRow.buttonEnabled && harnessRow.description) {
       mutedParts.push(harnessRow.description)
     }
-    const hostUnsup = hostRow && !hostRow.buttonEnabled && /不是常驻方式启动|not running in persistent mode/i.test(hostRow.description)
-    const compUnsup = compRow && !compRow.buttonEnabled && /不是常驻方式启动|not running in persistent mode/i.test(compRow.description)
+    const isUnsup = (row: SystemOpRow | undefined) =>
+      Boolean(
+        row &&
+          !row.buttonEnabled &&
+          (row.unsupportedReason === "unsupervised" || /不是常驻方式启动|not running in persistent mode/i.test(row.description)),
+      )
+    const hostUnsup = isUnsup(hostRow)
+    const compUnsup = isUnsup(compRow)
     if (hostUnsup && compUnsup) {
       mutedParts.push("非守护模式启动，暂不支持远程重启或更新设备端组件")
     } else {

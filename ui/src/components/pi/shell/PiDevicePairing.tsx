@@ -137,6 +137,7 @@ export function PiDevicePairing({
                 value={admin.value}
                 onValueChange={admin.onChange}
                 revealLabel="显示令牌"
+                hideLabel="隐藏令牌"
                 autoComplete="off"
                 scale={phone ? "lg" : "md"}
                 className="min-w-0 flex-1"

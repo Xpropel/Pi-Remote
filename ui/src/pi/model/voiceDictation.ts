@@ -76,16 +76,40 @@ export function mergeDictationDraft(baseDraft: string, spoken: string): string {
   return `${baseDraft} ${clean}`
 }
 
+const RECOGNITION_LANG_DEFAULTS: Record<string, string> = {
+  zh: "zh-CN",
+  en: "en-US",
+  ja: "ja-JP",
+  ko: "ko-KR",
+  es: "es-ES",
+  fr: "fr-FR",
+}
+
+const RECOGNITION_LANG_CANONICAL: Record<string, string> = {
+  "zh-cn": "zh-CN",
+  "en-us": "en-US",
+  "ja-jp": "ja-JP",
+  "ko-kr": "ko-KR",
+  "es-es": "es-ES",
+  "fr-fr": "fr-FR",
+}
+
+function normalizeRecognitionTag(tag: string | undefined): string {
+  const trimmed = (tag ?? "").trim()
+  if (!trimmed) return ""
+  const lower = trimmed.toLowerCase()
+  if (lower in RECOGNITION_LANG_DEFAULTS) return RECOGNITION_LANG_DEFAULTS[lower]
+  if (lower in RECOGNITION_LANG_CANONICAL) return RECOGNITION_LANG_CANONICAL[lower]
+  return trimmed
+}
+
 /** 规范化听写识别语言；"auto" 跟随浏览器语言并回落 zh-CN。 */
 export function resolveRecognitionLang(language: string | undefined, browserLang?: string): string {
   const normalized = language?.trim()
-  const lower = normalized?.toLowerCase()
-  if (normalized === "zh" || normalized === "zh-CN" || lower?.startsWith("zh")) return "zh-CN"
-  if (normalized === "en" || lower === "en-us") return "en-US"
-  const fallback = (browserLang ?? "").trim()
-  if (fallback.startsWith("en")) return fallback.includes("-") ? fallback : "en-US"
-  if (fallback.startsWith("zh")) return fallback.includes("-") ? fallback : "zh-CN"
-  return fallback || "zh-CN"
+  if (normalized && normalized.toLowerCase() !== "auto") {
+    return normalizeRecognitionTag(normalized)
+  }
+  return normalizeRecognitionTag(browserLang) || "zh-CN"
 }
 
 const SHORTCUT_MODIFIER_ALIASES: Record<string, string> = {

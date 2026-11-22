@@ -1,9 +1,17 @@
-# Pi-Remote relay image.
+# Pi-Remote relay image (2-stage build).
 #
-# Contents: relay/ + the prebuilt web/ + the one production dependency
-# (ws, pure JS -- no native modules, so no build toolchain is needed).
-# There is no build step: web/ ships prebuilt in the repository.
+# Stage 1 builds the static web UI from ui/ into /build/web.
+# Stage 2 ships relay/, the built web/ bundle, production dependencies
+# (ws, pure JS), deploy/docker/pre-upgrade-check.cjs, and LICENSE.
 # Base image tracks the engines field in package.json (node >= 22.18).
+FROM node:22-bookworm-slim AS web-builder
+
+WORKDIR /build/ui
+COPY ui/package.json ui/package-lock.json ./
+RUN npm ci
+COPY ui/ ./
+RUN npm run build
+
 FROM node:22-bookworm-slim
 
 ENV NODE_ENV=production
@@ -14,12 +22,11 @@ WORKDIR /app
 COPY package.json package-lock.json ./
 RUN npm ci --omit=dev && npm cache clean --force
 
-# Relay code, static web UI, the docker helpers (including the
-# pre-upgrade check) and the license. Tests, docs and device-side
-# tooling are deliberately not part of the relay image.
+# Relay code, built static web UI, the pre-upgrade check helper, and the
+# license. Never copy deploy/docker/.env or local config into the image.
 COPY --chown=node:node relay/ ./relay/
-COPY --chown=node:node web/ ./web/
-COPY --chown=node:node deploy/docker/ ./deploy/docker/
+COPY --from=web-builder --chown=node:node /build/web ./web/
+COPY --chown=node:node deploy/docker/pre-upgrade-check.cjs ./deploy/docker/pre-upgrade-check.cjs
 COPY --chown=node:node LICENSE ./
 
 # /app/data is the compose volume mount point (accounts index under

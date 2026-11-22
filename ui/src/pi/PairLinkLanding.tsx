@@ -204,6 +204,7 @@ export function PairLinkLanding({
                     value={adminDraft}
                     onValueChange={setAdminDraft}
                     revealLabel="显示令牌"
+              hideLabel="隐藏令牌"
                     autoComplete="off"
                     className="min-w-0 flex-1"
                   />
@@ -421,6 +422,7 @@ function LoginSection({ relay, onExit }: { relay: Relay; onExit: () => void }) {
               value={draft}
               onValueChange={setDraft}
               revealLabel="显示令牌"
+              hideLabel="隐藏令牌"
               autoComplete="off"
               className="min-w-0 flex-1"
             />

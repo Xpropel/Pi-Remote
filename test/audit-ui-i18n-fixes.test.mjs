@@ -1,0 +1,503 @@
+// Regression test suite for UI, Relay-UI, Settings, Voice, Shell, DeviceHub,
+// AdminSig replay protection, and v2.1.28 i18n audit fixes (C-5, H-14..H-17, M-16..M-22, L-7, L-8).
+import test, { describe } from "node:test"
+import assert from "node:assert/strict"
+import fs from "node:fs"
+import path from "node:path"
+import { createRequire } from "node:module"
+import { fileURLToPath } from "node:url"
+import { createJiti } from "jiti"
+
+const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..")
+const UI_ROOT = path.join(ROOT, "ui")
+const read = (rel) => fs.readFileSync(path.join(ROOT, rel), "utf8")
+
+const require = createRequire(import.meta.url)
+const ts = require("../ui/node_modules/typescript")
+const jiti = createJiti(import.meta.url, { interopDefault: false })
+
+const voice = await import("../ui/src/pi/model/voiceDictation.ts")
+const modelData = await import("../ui/src/pi/settings/pages/modelData.ts")
+const opsLogic = await import("../ui/src/pi/settings/pages/systemOpsLogic.ts")
+const settingsWrite = await import("../ui/src/pi/settings/pages/settingsWrite.ts")
+const viewerIdentityMod = await import("../ui/src/relay/viewerIdentity.ts")
+
+const { EN } = await jiti.import(path.join(UI_ROOT, "src/i18n/en.ts"))
+const { JA } = await jiti.import(path.join(UI_ROOT, "src/i18n/ja.ts"))
+const { KO } = await jiti.import(path.join(UI_ROOT, "src/i18n/ko.ts"))
+const { ES } = await jiti.import(path.join(UI_ROOT, "src/i18n/es.ts"))
+const { FR } = await jiti.import(path.join(UI_ROOT, "src/i18n/fr.ts"))
+const { translate, registerCatalog } = await jiti.import(path.join(UI_ROOT, "src/i18n/index.ts"))
+for (const [lang, dict] of Object.entries({ en: EN, ja: JA, ko: KO, es: ES, fr: FR })) registerCatalog(lang, dict)
+const { transformMessages, productModule } = await jiti.import(path.join(UI_ROOT, "i18n-plugin.ts"))
+
+const ALL_LANGS = ["zh-CN", "en", "ja", "ko", "es", "fr"]
+
+function evalModuleInLang(relPath, lang, extraRequire = {}) {
+  const fullPath = path.join(ROOT, relPath)
+  const raw = fs.readFileSync(fullPath, "utf8")
+  const transformed = transformMessages(raw, fullPath)
+  const input = (transformed?.code ?? raw).replace(/^import \{ translate as __piTranslate[^\n]+\n/, "")
+  const compiled = ts.transpileModule(input, {
+    compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2023 },
+  }).outputText
+  const exports = {}
+  const boundTranslate = (source, values = []) => translate(source, values, lang)
+  const boundTemplate = (parts, ...values) => {
+    const source = parts.reduce((message, part, index) => message + (index ? `{${index - 1}}` : "") + part, "")
+    return translate(source, values, lang)
+  }
+  const fakeRequire = (spec) => {
+    if (spec in extraRequire) return extraRequire[spec]
+    if (spec.startsWith(".")) {
+      const target = path.resolve(path.dirname(fullPath), spec)
+      return evalModuleInLang(path.relative(ROOT, target), lang, extraRequire)
+    }
+    throw new Error(`Unexpected require in evalModuleInLang(${relPath}): ${spec}`)
+  }
+  new Function("__piTranslate", "__piTemplate", "__piLocale", "require", "exports", compiled)(
+    boundTranslate,
+    boundTemplate,
+    () => lang,
+    fakeRequire,
+    exports,
+  )
+  return exports
+}
+
+describe("C-5: cross-room message & command isolation in lazy send", () => {
+  const relay = read("ui/src/relay/useRelay.ts")
+
+  test("runCommand accepts explicit targetRoomId / pinnedCommandRoomRef instead of blindly using roomRef.current", () => {
+    const runStart = relay.indexOf("const runCommand = useCallback")
+    const runEnd = relay.indexOf("if (switchesRoom) {\n      const res =", runStart)
+    const runBody = relay.slice(runStart, runEnd)
+    assert.match(runBody, /targetRoomId\?: string/)
+    assert.match(runBody, /const pinnedRoomId = targetRoomId \|\| pinnedCommandRoomRef\.current \|\| undefined/)
+    assert.match(runBody, /const effectiveRoomId = pinnedRoomId \|\| roomRef\.current/)
+    assert.match(runBody, /channel\.command\(effectiveRoomId, command, args, lostMessage\)/)
+  })
+
+  test("flushLazySend and markLazyRoomReady re-check active room/token after every await and pin target room", () => {
+    const flushStart = relay.indexOf("const flushLazySend = useCallback")
+    const readyStart = relay.indexOf("const markLazyRoomReady = useCallback", flushStart)
+    const queueStart = relay.indexOf("const queueLazySend = useCallback", readyStart)
+    const flush = relay.slice(flushStart, readyStart)
+    const ready = relay.slice(readyStart, queueStart)
+
+    assert.match(flush, /const isStillActive = \(\) => lazySendRef\.current\?\.token === token && roomRef\.current === send\.sessionId/)
+    assert.ok((flush.match(/if \(!isStillActive\(\)\) return/g) ?? []).length >= 5, "guard before/after each await in flushLazySend")
+    assert.match(flush, /commandSendRef\.current\("set_model"[\s\S]*?send\.sessionId\)/)
+    assert.match(flush, /commandSendRef\.current\("set_thinking_level"[\s\S]*?send\.sessionId\)/)
+    assert.match(flush, /pinnedCommandRoomRef\.current = send\.sessionId/)
+
+    assert.ok((ready.match(/if \(roomRef\.current !== roomId \|\| lazySendRef\.current\) return/g) ?? []).length >= 5)
+    assert.match(ready, /commandSendRef\.current\(\s*"set_model"[\s\S]*?roomId,?\s*\)/)
+    assert.match(ready, /commandSendRef\.current\("set_thinking_level"[\s\S]*?roomId\)/)
+  })
+})
+
+describe("H-17a & M-22a: lazy session retry, delete cleanup, and @file retention", () => {
+  const relay = read("ui/src/relay/useRelay.ts")
+
+  test("sendText routes failed lazy bubble retries into queueLazySend and only clears pending files when queued", () => {
+    const sendStart = relay.indexOf("const sendText = useCallback")
+    const sendBody = relay.slice(sendStart, sendStart + 1800)
+    assert.match(sendBody, /if \(lazy\) \{/)
+    assert.doesNotMatch(sendBody, /if \(lazy && fromDraft\)/)
+    assert.match(sendBody, /const queued = queueLazySendRef\.current\(lazy, wireText, \{ fromDraft, retryKey \}\)/)
+    assert.match(sendBody, /if \(queued && attachedFiles\.length\) clearPendingFiles\(\)/)
+  })
+
+  test("queueLazySend preserves composer draft on retry, drops retryKey bubble, and returns boolean", () => {
+    const qStart = relay.indexOf("const queueLazySend = useCallback")
+    const qEnd = relay.indexOf("const refreshSessions = useCallback", qStart)
+    const qBody = relay.slice(qStart, qEnd)
+    assert.match(qBody, /const fromDraft = opts\?\.fromDraft !== false/)
+    assert.match(qBody, /return false/)
+    assert.match(qBody, /if \(fromDraft\) \{ draftRef\.current = ""; setDraft\(""\); clearPendingImages\(\) \}/)
+    assert.match(qBody, /if \(opts\?\.retryKey\) dispatch\(\{ type: "drop", key: opts\.retryKey \}\)/)
+    assert.match(qBody, /return true/)
+  })
+
+  test("sessions_removed cancels active lazy send and clears lazy timers when active lazy session is deleted", () => {
+    const removedStart = relay.indexOf('if (type === "session_removed")')
+    const removedEnd = relay.indexOf('if (type === "error")', removedStart)
+    const branch = relay.slice(removedStart, removedEnd)
+    assert.match(branch, /cancelLazySendRef\.current\(false\)/)
+    assert.match(branch, /clearLazyTimers\(\)/)
+  })
+})
+
+describe("H-14 & M-17: voice dictation language, lifecycle guards, and overlay/terminal suppression", () => {
+  test("resolveRecognitionLang handles all 6 UI languages, BCP-47 preservation, and auto fallback", () => {
+    assert.equal(voice.resolveRecognitionLang("zh-CN", "en-US"), "zh-CN")
+    assert.equal(voice.resolveRecognitionLang("zh", "en-US"), "zh-CN")
+    assert.equal(voice.resolveRecognitionLang("en", "zh-CN"), "en-US")
+    assert.equal(voice.resolveRecognitionLang("ja", "zh-CN"), "ja-JP")
+    assert.equal(voice.resolveRecognitionLang("ko", "zh-CN"), "ko-KR")
+    assert.equal(voice.resolveRecognitionLang("es", "zh-CN"), "es-ES")
+    assert.equal(voice.resolveRecognitionLang("fr", "zh-CN"), "fr-FR")
+    assert.equal(voice.resolveRecognitionLang("fr-CA", "zh-CN"), "fr-CA")
+    assert.equal(voice.resolveRecognitionLang("zh-TW", "en-US"), "zh-TW")
+    assert.equal(voice.resolveRecognitionLang("auto", "ja"), "ja-JP")
+    assert.equal(voice.resolveRecognitionLang("auto", "ko-KR"), "ko-KR")
+    assert.equal(voice.resolveRecognitionLang("", "es"), "es-ES")
+    assert.equal(voice.resolveRecognitionLang(undefined, ""), "zh-CN")
+  })
+
+  test("useVoiceDictation guards stale callbacks, ignores terminal pane keys, and exposes abort", () => {
+    const hook = read("ui/src/pi/hooks/useVoiceDictation.ts")
+    assert.ok((hook.match(/if \(recognitionRef\.current !== rec\) return/g) ?? []).length >= 3)
+    assert.match(hook, /rec\.onend = null/)
+    assert.match(hook, /closest\('\[data-pi-part="shell-pane"\], \.xterm'\)/)
+    assert.match(hook, /abort: abortSession/)
+  })
+
+  test("ComposerContainer aborts dictation on room switch and send, and blocks shortcut on palette/search", () => {
+    const composer = read("ui/src/pi/containers/ComposerContainer.tsx")
+    assert.match(composer, /overlayBlocked: !!ui\.menu \|\| !!ui\.sheet \|\| !!ui\.dialog \|\| ui\.paletteOpen \|\| ui\.search !== null/)
+    assert.match(composer, /useEffect\(\(\) => \{\s*abortDictation\(\)\s*\}, \[roomId, abortDictation\]\)/)
+    assert.match(composer, /onSend=\{\(\) => \{\s*dictation\.abort\(\)/)
+  })
+})
+
+describe("H-15 & L-8: ProviderConfigModal auth.json routing and MCP timeout bounds", () => {
+  test("buildUpsertProviderPayload omits authHeader/api for built-in key-only saves so auth.json is reachable", () => {
+    const editBuiltinKeyOnly = modelData.buildUpsertProviderPayload({
+      isEdit: true,
+      inModelsJson: false,
+      id: "openai",
+      name: "",
+      baseUrl: "",
+      api: "",
+      apiTouched: false,
+      authHeader: true,
+      authHeaderTouched: false,
+      apiKey: "sk-test",
+      clearApiKey: false,
+    })
+    assert.deepEqual(editBuiltinKeyOnly, { id: "openai", apiKey: "sk-test" })
+
+    const newBuiltinKeyOnly = modelData.buildUpsertProviderPayload({
+      isEdit: false,
+      inModelsJson: false,
+      id: "deepseek",
+      name: "",
+      baseUrl: "",
+      api: "openai-completions",
+      apiTouched: false,
+      authHeader: true,
+      authHeaderTouched: false,
+      apiKey: "sk-ds",
+      clearApiKey: false,
+    })
+    assert.deepEqual(newBuiltinKeyOnly, { id: "deepseek", apiKey: "sk-ds" })
+
+    const newCustomWithUrl = modelData.buildUpsertProviderPayload({
+      isEdit: false,
+      inModelsJson: false,
+      id: "my-relay",
+      name: "",
+      baseUrl: "https://relay.example.com/v1",
+      api: "openai-completions",
+      apiTouched: false,
+      authHeader: true,
+      authHeaderTouched: false,
+      apiKey: "sk-custom",
+      clearApiKey: false,
+    })
+    assert.deepEqual(newCustomWithUrl, {
+      id: "my-relay",
+      baseUrl: "https://relay.example.com/v1",
+      api: "openai-completions",
+      authHeader: true,
+      apiKey: "sk-custom",
+    })
+
+    const editModelsJson = modelData.buildUpsertProviderPayload({
+      isEdit: true,
+      inModelsJson: true,
+      id: "my-relay",
+      name: "Relay",
+      baseUrl: "https://relay.example.com/v1",
+      api: "openai-completions",
+      apiTouched: false,
+      authHeader: false,
+      authHeaderTouched: true,
+      apiKey: "",
+      clearApiKey: false,
+    })
+    assert.equal(editModelsJson.authHeader, false)
+    assert.equal(editModelsJson.baseUrl, "https://relay.example.com/v1")
+  })
+
+  test("ConfigModals validates MCP timeout min 100 ms matching attach.cjs", () => {
+    const modals = read("ui/src/pi/settings/ConfigModals.tsx")
+    assert.match(modals, /n < 100 \|\| n > 600_000/)
+    assert.match(modals, /min=\{100\}/)
+  })
+})
+
+describe("H-16: module pollers inFlight guard, logout cleanup, and clock-skew-safe freshness", () => {
+  test("isFreshTerminalOperationStatus rejects stale pre-trigger runs and accepts clock-skewed fresh completions", () => {
+    const prevTerminal = {
+      state: "succeeded",
+      kind: "harness_restart",
+      phase: null,
+      startedAt: 1_000_000,
+      finishedAt: 1_005_000,
+      detail: null,
+      error: null,
+    }
+    const baseline = { kind: "harness_restart", startedAt: 1_000_000, finishedAt: 1_005_000 }
+    // Back-to-back restart 10s later reading stale previous result before running is observed -> rejected.
+    assert.equal(opsLogic.isFreshTerminalOperationStatus(prevTerminal, "harness_restart", false, baseline), false)
+    // Same baseline once running has been observed -> accepted.
+    assert.equal(opsLogic.isFreshTerminalOperationStatus(prevTerminal, "harness_restart", true, baseline), true)
+    // Fresh fast completion with host clock 10 minutes behind browser clock (no browser Date.now() used!) -> accepted.
+    const skewedFresh = { ...prevTerminal, startedAt: 1_015_000, finishedAt: 1_018_000 }
+    assert.equal(opsLogic.isFreshTerminalOperationStatus(skewedFresh, "harness_restart", false, baseline), true)
+    // No previous baseline -> accepted even with old host clock.
+    assert.equal(opsLogic.isFreshTerminalOperationStatus(prevTerminal, "harness_restart", false, null), true)
+    // Wrong operation kind -> rejected.
+    assert.equal(opsLogic.isFreshTerminalOperationStatus(prevTerminal, "update_pi", true, null), false)
+  })
+
+  test("useSettingsPiRestart and useSettingsPiUpdate have inFlight guard, module-level relay, authed stop, and no browser-vs-host 120s check", () => {
+    const restartSrc = read("ui/src/pi/settings/pages/useSettingsPiRestart.tsx")
+    const updateSrc = read("ui/src/pi/settings/pages/useSettingsPiUpdate.tsx")
+    for (const [name, src] of [["useSettingsPiRestart", restartSrc], ["useSettingsPiUpdate", updateSrc]]) {
+      assert.match(src, /let inFlight = false/, `${name}: missing inFlight guard`)
+      assert.match(src, /if \(cancelled \|\| inFlight\) return/, `${name}: tick must bail when inFlight`)
+      assert.match(src, /let latestRelay:/, `${name}: module-level latestRelay`)
+      assert.match(src, /if \(relay\?\.authed === false\) stopAllPollers\(\)/, `${name}: stop pollers on logout`)
+      assert.match(src, /isFreshTerminalOperationStatus\(/, `${name}: host baseline freshness check`)
+      assert.doesNotMatch(src, /startedAt - nextStatus\.startedAt > 120_000/, `${name}: must not compare browser clock to host clock`)
+    }
+    assert.match(updateSrc, /initialSeenRunning:\s*false/, "confirmUpdate must start with seenRunning=false")
+  })
+})
+
+describe("M-16 & L-7: shell output seq deduplication and post-exit input teardown", () => {
+  test("useRelay forwards seq on shell_output and PiShellPane deduplicates + tears down on shell_exit", () => {
+    const relay = read("ui/src/relay/useRelay.ts")
+    assert.match(relay, /type: "shell_output"; roomId: string; shellId: string; data: string; seq\?: number/)
+    assert.match(relay, /typeof event\.seq === "number" \? \{ seq: event\.seq \} : \{\}/)
+
+    const shellPane = read("ui/src/components/pi/conversation/PiShellPane.tsx")
+    assert.match(shellPane, /MAX_PENDING_SHELL_EVENTS/)
+    assert.match(shellPane, /ev\.type === "shell_output" && baseSeq !== null && typeof ev\.seq === "number" && ev\.seq <= baseSeq/)
+    assert.match(shellPane, /else if \(ev\.type === "shell_exit"\) \{[\s\S]*?openedShellId = null[\s\S]*?shellIdRef\.current = null[\s\S]*?dataSub\?\.dispose\(\)/)
+    assert.match(shellPane, /if \(openedShellId\) \{\s*dataSub = term\.onData\(/)
+  })
+})
+
+describe("M-18: Device Hub pure returnToHub state and LoginContainer deep link guard", () => {
+  test("usePiUiState stores returnToHub in state (no ref mutation in updater) and separates openSession from closeSettings", () => {
+    const src = read("ui/src/pi/hooks/usePiUiState.ts")
+    assert.doesNotMatch(src, /returnToHubRef/, "must not mutate returnToHubRef inside setUi updater")
+    assert.match(src, /openSession:\s*\(\) =>\s*patch\(\(\) => \(\{ view: "session", phonePage: "chat", deviceHub: false, returnToHub: false \}\)\)/)
+    assert.match(src, /closeSettings:\s*\(\) =>\s*patch\(\(cur\) => \(\{[\s\S]*?deviceHub: cur\.view === "settings" && Boolean\(cur\.returnToHub\)/)
+  })
+
+  test("LoginContainer checks shouldAutoOpenDeviceHub before opening Device Hub", () => {
+    const src = read("ui/src/pi/containers/LoginContainer.tsx")
+    assert.match(src, /shouldAutoOpenDeviceHub\(/)
+    assert.match(src, /if \(\s*shouldAutoOpenDeviceHub\(/)
+  })
+})
+
+describe("M-19: prevent-sleep readiness and optimistic state reset", () => {
+  test("settingsCommandsReady checks fallback device for direct device commands even when room is online", () => {
+    const roomOnlyNoDevice = {
+      authed: true,
+      browserOnline: true,
+      online: true,
+      roomId: "r1",
+      selectedDeviceId: "dev-off",
+      devices: [{ id: "dev-off", online: false }],
+      rooms: [{ id: "r1", deviceId: "dev-off" }],
+      runCommand: async () => ({}),
+      runDeviceCommand: async () => ({}),
+    }
+    assert.equal(settingsWrite.settingsCommandsReady(roomOnlyNoDevice, "get_prevent_sleep"), false)
+    assert.equal(settingsWrite.settingsCommandsReady(roomOnlyNoDevice, "set_prevent_sleep"), false)
+
+    const fallbackOnline = {
+      authed: true,
+      browserOnline: true,
+      online: false,
+      roomId: null,
+      selectedDeviceId: null,
+      devices: [{ id: "dev-on", online: true }],
+      runDeviceCommand: async () => ({}),
+    }
+    assert.equal(settingsWrite.settingsCommandsReady(fallbackOnline, "get_prevent_sleep"), true)
+  })
+
+  test("deviceBehaviorHook uses settingsFallbackDeviceIdOf and clears optimistic state when query.data refreshes", () => {
+    const hook = read("ui/src/pi/settings/pages/deviceBehaviorHook.ts")
+    assert.match(hook, /settingsFallbackDeviceIdOf\(relay\) \?\? relay\.selectedDeviceId \?\? ""/)
+    assert.match(hook, /cur\.baseData !== query\.data \? null : cur/)
+  })
+})
+
+describe("M-20, M-21, M-22: 6-language runtime behavior, bundle splitting, and i18n-plugin AST safety", () => {
+  test("M-20: systemOpsLogic compact label and unsupervised deduplication work cleanly across all 6 languages", () => {
+    const baseFacts = {
+      device: { id: "d1", name: "Mac", platform: "darwin", online: true },
+      diag: {
+        piVersion: "2.1.27",
+        nodeVersion: "22.0.0",
+        platform: "darwin",
+        arch: "arm64",
+        extensionVersion: "4.0.0",
+        attachVersion: "4.0.0",
+        piInstallMethod: "npm-global",
+        supervised: false,
+        launchedPiCount: 1,
+        operationStatus: opsLogic.IDLE_OPERATION_STATUS,
+      },
+      update: {
+        currentVersion: "2.1.27",
+        latestVersion: "2.1.28",
+        installMethod: "npm-global",
+        canUpdate: true,
+        checkError: null,
+        supervised: false,
+        launchedPiCount: 1,
+        attachVersion: "4.0.0",
+      },
+      updateCheckError: null,
+      busy: { generating: false, pendingDialog: false },
+    }
+    for (const lang of ALL_LANGS) {
+      const devicesMod = evalModuleInLang("ui/src/relay/devices.ts", lang)
+      const devicesLogicMod = evalModuleInLang("ui/src/pi/settings/pages/devicesLogic.ts", lang, {
+        "../../../relay/devices.ts": devicesMod,
+      })
+      const mod = evalModuleInLang("ui/src/pi/settings/pages/systemOpsLogic.ts", lang, {
+        "../../../relay/devices.ts": devicesMod,
+        "./devicesLogic.ts": devicesLogicMod,
+      })
+      const rows = mod.operationRowsOf(baseFacts, mod.IDLE_OPERATION_STATUS, 1_760_000_000_000)
+      const updateRow = rows.find((r) => r.kind === "update_pi")
+      const label = mod.compactSystemOpLabelOf(updateRow)
+      assert.equal(label, translate("更新 Pi ({0})", ["2.1.28"], lang), `update label in ${lang}`)
+      const summary = mod.compactSystemOpsSummaryOf(rows, null)
+      assert.equal(
+        summary.mutedText,
+        translate("非守护模式启动，暂不支持远程重启或更新设备端组件", [], lang),
+        `unsupervised dedupe in ${lang}`,
+      )
+    }
+  })
+
+  test("M-20: storedTimeLabel formats same-year timestamps cleanly without year prefix across all 6 languages", () => {
+    const now = new Date(2026, 10, 5, 12, 0).getTime()
+    const at = new Date(2026, 10, 4, 21, 7).getTime()
+    for (const lang of ALL_LANGS) {
+      const mod = evalModuleInLang("ui/src/pi/sidebar/model.ts", lang, {
+        "../model/sessionTitle.ts": { cleanSessionTitle: (s) => s, sessionRowTitleOf: () => "" },
+        "../../relay/devices.ts": { cwdLabel: (s) => s },
+      })
+      const label = mod.storedTimeLabel(now, at)
+      assert.equal(label, translate("{0}月{1}日 {2}:{3}", [11, 4, "21", "07"], lang), `storedTimeLabel in ${lang}`)
+      assert.ok(!label.includes("2026"), `year must not leak in ${lang}: ${label}`)
+    }
+  })
+
+  test("M-20: deviceErrorText and sessionDeleteErrorText deduplicate translated prefix across all 6 languages", () => {
+    for (const lang of ALL_LANGS) {
+      const devicesMod = evalModuleInLang("ui/src/relay/devices.ts", lang)
+      const sessionMenuMod = evalModuleInLang("ui/src/pi/model/sessionMenu.ts", lang, {
+        "../../relay/devices.ts": devicesMod,
+        "./sessionTitle.ts": { cleanSessionTitle: (s) => s },
+      })
+      const spawnPrefix = translate("本机启动失败：{0}", ["port busy"], lang)
+      assert.equal(devicesMod.deviceErrorText(new devicesMod.RelayError("spawn_failed", spawnPrefix)), spawnPrefix, `spawn_failed dedupe in ${lang}`)
+
+      const delPrefix = translate("删除失败：{0}", ["permission denied"], lang)
+      assert.equal(sessionMenuMod.sessionDeleteErrorText(new Error(delPrefix)), delPrefix, `delete dedupe in ${lang}`)
+    }
+  })
+
+  test("M-20 & M-21: ATokenInput uses explicit hideLabel, SettingsContext checks storage before state update, bundle splits catalogs", () => {
+    const parts = read("ui/src/components/pi/shell/parts.tsx")
+    assert.doesNotMatch(parts, /\.replace\(\/显示\|Show\/i/)
+    assert.match(parts, /hideLabel\?: string/)
+
+    const settingsCtx = read("ui/src/pi/settings/SettingsContext.tsx")
+    const commitIdx = settingsCtx.indexOf("const commit = useCallback")
+    const commitBlock = settingsCtx.slice(commitIdx, commitIdx + 700)
+    assert.ok(commitBlock.indexOf("saveSettingsLocal(target(), next)") < commitBlock.indexOf("setPrefs(next)"))
+
+    const i18nIndex = read("ui/src/i18n/index.ts")
+    assert.doesNotMatch(i18nIndex, /import \{ EN \} from "\.\/en\.ts"/)
+    assert.match(i18nIndex, /export async function loadCatalog/)
+
+    const mainSrc = read("ui/src/pi/main.tsx")
+    assert.match(mainSrc, /await loadCatalog\(\)/)
+    assert.ok(mainSrc.indexOf("await loadCatalog()") < mainSrc.indexOf('import("./PiApp")'))
+
+    const assetsDir = path.join(ROOT, "web/assets")
+    const piAppFile = fs.readdirSync(assetsDir).find((f) => /^PiApp-.*\.js$/.test(f))
+    const indexFile = fs.readdirSync(assetsDir).find((f) => /^index-.*\.js$/.test(f))
+    assert.ok(piAppFile && indexFile, "built index and PiApp chunks must exist")
+    assert.ok(fs.statSync(path.join(assetsDir, indexFile)).size < 100_000, "index entry chunk stays tiny")
+    assert.ok(fs.statSync(path.join(assetsDir, piAppFile)).size < 900_000, "PiApp chunk stays under 900 KB")
+  })
+
+  test("M-22b: i18n-plugin excludes structural AST positions, scopes i18n-ignore to trivia, and aligns productModule", () => {
+    assert.equal(productModule("/repo/ui/src/pi/settings/mobile/dev/harness.tsx"), false)
+    assert.equal(productModule("/repo/ui/src/pi/dev/fixture.ts"), false)
+    assert.equal(productModule("/repo/ui/src/i18n/en.ts"), false)
+    assert.equal(productModule("/repo/ui/src/pi/PiApp.tsx"), true)
+
+    const sample = `
+      interface I { "已连接": string }
+      enum E { "已连接" = 1 }
+      const { "已连接": a } = obj;
+      const b = obj["已连接"];
+      class C { get "已连接"() { return 1 } set "已连接"(v: number) {} }
+      export const tpl = \`已切换到「\${/* i18n-ignore */ "已连接"}」\`;
+      export const direct = /* i18n-ignore */ "已连接";
+    `
+    const out = transformMessages(sample, path.join(UI_ROOT, "src/example.tsx"))
+    assert.ok(out)
+    assert.match(out.code, /interface I \{ "已连接": string \}/)
+    assert.match(out.code, /enum E \{ "已连接" = 1 \}/)
+    assert.match(out.code, /const \{ "已连接": a \} = obj/)
+    assert.match(out.code, /obj\["已连接"\]/)
+    assert.match(out.code, /get "已连接"\(\)/)
+    assert.match(out.code, /set "已连接"\(/)
+    // Outer template IS translated even though inner expression carries i18n-ignore!
+    assert.match(out.code, /__piTemplate`已切换到「\$\{\/\* i18n-ignore \*\/ "已连接"\}」`/)
+    assert.match(out.code, /export const direct = \/\* i18n-ignore \*\/ "已连接"/)
+  })
+})
+
+describe("Item 10: adminSig client-side replay protection", () => {
+  test("signAdminFrame stamps adminTs and random hex adminNonce before signing and respects explicit overrides", async () => {
+    const core = await viewerIdentityMod.createViewerIdentityCore({
+      subtle: globalThis.crypto.subtle,
+      randomBytes: (n) => globalThis.crypto.getRandomValues(new Uint8Array(n)),
+      store: viewerIdentityMod.memoryIdentityStore(),
+    })
+    await core.enable({
+      sendAdminCommand: async (frame) => ({ viewerId: frame.viewerId, keyFp: "fp", admin: true }),
+      requestViewerList: async () => [],
+    })
+    const f1 = await core.signAdminFrame({ type: "pair_create" })
+    const f2 = await core.signAdminFrame({ type: "pair_create" })
+    assert.equal(typeof f1.adminTs, "number")
+    assert.match(f1.adminNonce, /^[0-9a-f]{32}$/)
+    assert.notEqual(f1.adminNonce, f2.adminNonce)
+    assert.notEqual(f1.adminSig, f2.adminSig)
+
+    const custom = await core.signAdminFrame({ type: "pair_create", adminTs: 1700000000000, adminNonce: "explicit-nonce-1234" })
+    assert.equal(custom.adminTs, 1700000000000)
+    assert.equal(custom.adminNonce, "explicit-nonce-1234")
+  })
+})

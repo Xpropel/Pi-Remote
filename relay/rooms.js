@@ -900,6 +900,11 @@ function broadcastRoomAttention(rooms, room, config) {
  * 旧端（未声明 room.dialogs）不看这两个字段，但仍要收 room_list 的既有面；
  * 所以摘要只在 list()/listFor 里按 cap 附加或剥离，广播帧 room_waiting 只发给声明端。 */
 
+/** Non-enumerable marker tagging sealed waiting entries (even when titleEnc is
+ *  absent/invalid) so roomsViewFor strips answerable for non-crypto.dialog
+ *  connections without ever leaking an internal field onto the wire (M-6). */
+const SEALED_WAIT_MARK = Symbol("sealed");
+
 /** 房间的等待摘要：只在线房间有；canAnswer=false 时去掉 answerable。
  *  waiting 只带 6 个字段（不带 options/message/prefill 等正文面）；waitingPrompt 是
  *  旧的单槽 ui_prompt 兜底信号，只在 waiting 为空时才有意义。 */
@@ -915,6 +920,7 @@ function waitingOf(room, canAnswer, canMulti = canAnswer, canSealed = true) {
     // payload at all and still derives as sealed here.
     const sealed = !!slot.sealed;
     if (sealed) {
+      Object.defineProperty(waitingEntry, SEALED_WAIT_MARK, { value: true, enumerable: false });
       if (canSealed && slot.titleEnc) waitingEntry.titleEnc = slot.titleEnc.ct;
     } else if (slot.title) waitingEntry.title = slot.title;
     if (slot.timeout) waitingEntry.timeout = slot.timeout;
@@ -927,6 +933,7 @@ function waitingOf(room, canAnswer, canMulti = canAnswer, canSealed = true) {
   if (!waiting.length && uiPrompt) {
     waitingPrompt = { kind: uiPrompt.kind || "", at: uiPrompt.at || 0 };
     if (uiPrompt.titleEnc) {
+      Object.defineProperty(waitingPrompt, SEALED_WAIT_MARK, { value: true, enumerable: false });
       if (canSealed) waitingPrompt.titleEnc = uiPrompt.titleEnc.ct;
     } else {
       waitingPrompt.title = uiPrompt.title || "";
@@ -958,7 +965,7 @@ function broadcastRoomWaiting(rooms, room, config) {
  * 没有 dialog.respond 去 waiting[].answerable；没有 room.activity 去 lastEvent（设计 D §2.3 追加）。
  * 四个 cap 的组合最多 16 种，
  * broadcastRoomList 按组合分组，每组只算一份副本（设备窗口连接不声明 cap，走最干净那份）。 */
-const ROOM_LIST_CAPS = ["room.attention", "room.dialogs", "dialog.respond", "room.activity", "room.schedule"];
+const ROOM_LIST_CAPS = ["room.attention", "room.dialogs", "dialog.respond", "room.activity", "room.schedule", "dialog.multiselect"];
 
 function roomListCapKey(socket) {
   let capMask = 0;
@@ -1036,6 +1043,7 @@ function roomsViewFor(socket, roomList) {
   const keepAnswerable = !!(key & 4);
   const keepActivity = !!(key & 8);
   const keepSchedule = !!(key & 16);
+  const keepMulti = !!(key & 32);
   return (roomList || []).map((roomEntry) => {
     if (!roomEntry) return roomEntry;
     let out = roomEntry;
@@ -1067,41 +1075,46 @@ function roomsViewFor(socket, roomList) {
       delete out.waiting;
       delete out.waitingPrompt;
     }
-    if (keepDialogs && !keepAnswerable && Array.isArray(out.waiting)) {
-      const hasAnswerable = out.waiting.some((waitingEntry) => waitingEntry && Object.prototype.hasOwnProperty.call(waitingEntry, "answerable"));
-      if (hasAnswerable) {
+    // Single-pass waiting filtering (M-6): strip answerable for viewers lacking
+    // dialog.respond, dialog.multiselect (on multiselect slots), or crypto.dialog
+    // (on ANY sealed slot, whether or not titleEnc is present); also strip titleEnc
+    // on sealed waiting entries and waitingPrompt when crypto.dialog is absent.
+    if (keepDialogs && Array.isArray(out.waiting)) {
+      const needsWaitingPrune = out.waiting.some((waitingEntry) => {
+        if (!waitingEntry) return false;
+        const isSealed = !!(waitingEntry[SEALED_WAIT_MARK] || waitingEntry.titleEnc || waitingEntry.sealed);
+        const stripTitle = !keepSealed && !!waitingEntry.titleEnc;
+        const stripAnswerable = Object.prototype.hasOwnProperty.call(waitingEntry, "answerable") && (
+          !keepAnswerable ||
+          (waitingEntry.kind === "multiselect" && !keepMulti) ||
+          (isSealed && !keepSealed)
+        );
+        return stripTitle || stripAnswerable;
+      });
+      if (needsWaitingPrune) {
         if (out === roomEntry) out = { ...roomEntry };
         out.waiting = out.waiting.map((waitingEntry) => {
-          if (!waitingEntry || !Object.prototype.hasOwnProperty.call(waitingEntry, "answerable")) return waitingEntry;
+          if (!waitingEntry) return waitingEntry;
+          const isSealed = !!(waitingEntry[SEALED_WAIT_MARK] || waitingEntry.titleEnc || waitingEntry.sealed);
+          const stripTitle = !keepSealed && !!waitingEntry.titleEnc;
+          const stripAnswerable = Object.prototype.hasOwnProperty.call(waitingEntry, "answerable") && (
+            !keepAnswerable ||
+            (waitingEntry.kind === "multiselect" && !keepMulti) ||
+            (isSealed && !keepSealed)
+          );
+          if (!stripTitle && !stripAnswerable) return waitingEntry;
           const prunedEntry = { ...waitingEntry };
-          delete prunedEntry.answerable;
+          if (stripTitle) delete prunedEntry.titleEnc;
+          if (stripAnswerable) delete prunedEntry.answerable;
           return prunedEntry;
         });
       }
     }
-    // (b+) sealed summary entries: titleEnc marks a sealed dialog/prompt.
-    // Without crypto.dialog, strip titleEnc and the sealed entry's
-    // answerable (the plaintext-title entries above are unaffected).
-    if (keepDialogs && !keepSealed) {
-      const sealedWaiting = Array.isArray(out.waiting) && out.waiting.some((waitingEntry) => waitingEntry && waitingEntry.titleEnc);
-      const sealedPrompt = !!(out.waitingPrompt && out.waitingPrompt.titleEnc);
-      if (sealedWaiting || sealedPrompt) {
-        if (out === roomEntry) out = { ...roomEntry };
-        if (sealedWaiting) {
-          out.waiting = out.waiting.map((waitingEntry) => {
-            if (!waitingEntry || !waitingEntry.titleEnc) return waitingEntry;
-            const prunedEntry = { ...waitingEntry };
-            delete prunedEntry.titleEnc;
-            delete prunedEntry.answerable;
-            return prunedEntry;
-          });
-        }
-        if (sealedPrompt) {
-          const copy = { ...out.waitingPrompt };
-          delete copy.titleEnc;
-          out.waitingPrompt = copy;
-        }
-      }
+    if (keepDialogs && !keepSealed && out.waitingPrompt && out.waitingPrompt.titleEnc) {
+      if (out === roomEntry) out = { ...roomEntry };
+      const copy = { ...out.waitingPrompt };
+      delete copy.titleEnc;
+      out.waitingPrompt = copy;
     }
     return out;
   });
@@ -1728,10 +1741,9 @@ class Rooms {
       // 每组只算一份副本（roomsViewFor），组内共用；没有声明任何 cap 的连接拿剥得最干净的那份。
       const views = new Map(); // capKey(+crypto 位) -> 清单副本
       const viewFor = (viewerConnection) => {
-        // The rooms view now also depends on crypto.content (enc flag), so the
-        // cache key must include it — same discipline as the group key below.
-        // (b+) adds crypto.dialog (titleEnc stripping) on bit 256, same reason.
-        const key = roomListCapKey(viewerConnection) | (hasCap(viewerConnection, "crypto.content") ? 128 : 0) | (hasCap(viewerConnection, "crypto.dialog") ? 256 : 0);
+        // roomListCapKey occupies bits 0..5 (up to 63); crypto.content / crypto.dialog
+        // ride bits 8 and 9 so view cache keys never collide with ROOM_LIST_CAPS.
+        const key = roomListCapKey(viewerConnection) | (hasCap(viewerConnection, "crypto.content") ? 256 : 0) | (hasCap(viewerConnection, "crypto.dialog") ? 512 : 0);
         let view = views.get(key);
         if (!view) {
           view = roomsViewFor(viewerConnection, rooms);
@@ -1743,11 +1755,9 @@ class Rooms {
       let cachedInboxSnapshot = null; // 账本快照懒算一次：只有声明 room.inbox 的组才附带（§1.5 cap 门控）
       for (const viewerConnection of this.viewers) {
         const withInbox = hasCap(viewerConnection, "room.inbox");
-        // inbox 位用 32：roomListCapKey 已占满低 5 位（room.schedule 是第 5 位 = 16），
-        // 原先的 16 位与排期 cap 位相撞，必须上移一位。
-        // crypto 位用 64：设备条目的 keyFp/keyAddedAt 只给声明 crypto.auth 的组（devicesViewFor）。
-        // crypto.content 位用 128：rooms 视图的 enc 标志随它开关，组键必须区分。
-        const key = roomListCapKey(viewerConnection) | (withInbox ? 32 : 0) | (hasCap(viewerConnection, "crypto.auth") ? 64 : 0) | (hasCap(viewerConnection, "crypto.content") ? 128 : 0) | (hasCap(viewerConnection, "crypto.dialog") ? 256 : 0);
+        // roomListCapKey 占低 6 位（dialog.multiselect 是第 6 位 = 32），
+        // inbox=64 / crypto.auth=128 / crypto.content=256 / crypto.dialog=512。
+        const key = roomListCapKey(viewerConnection) | (withInbox ? 64 : 0) | (hasCap(viewerConnection, "crypto.auth") ? 128 : 0) | (hasCap(viewerConnection, "crypto.content") ? 256 : 0) | (hasCap(viewerConnection, "crypto.dialog") ? 512 : 0);
         let group = groups.get(key);
         if (!group) {
           group = { view: viewFor(viewerConnection), devices: devicesViewFor(viewerConnection, devices), inbox: withInbox, sample: viewerConnection, conns: [] };

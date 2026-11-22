@@ -1,8 +1,13 @@
-import { SettingsPage, settingsThemeOf, type SettingsTheme } from "@/pi/settings"
-import { MobileSettingsPage } from "@/pi/settings/mobile"
+import { lazy, Suspense } from "react"
+import { settingsThemeOf, type SettingsTheme } from "@/pi/settings/types"
 import type { PiContainerProps } from "./types"
 import { HostDiagContainer } from "./HostDiagContainer"
 import { PairingContainer } from "./PairingContainer"
+
+const SettingsPage = lazy(() => import("@/pi/settings/SettingsPage").then((m) => ({ default: m.SettingsPage })))
+const MobileSettingsPage = lazy(() =>
+  import("@/pi/settings/mobile/MobileSettingsPage").then((m) => ({ default: m.MobileSettingsPage })),
+)
 
 /**
  * Cursor 宿主的统一设置页 v2 路由（桌面 / 手机共用）。
@@ -18,13 +23,19 @@ export function SettingsRoute({ p, theme }: { p: PiContainerProps; theme?: Setti
   if (p.variant === "phone") {
     return (
       <>
-        <MobileSettingsPage p={p} />
+        <Suspense fallback={null}>
+          <MobileSettingsPage p={p} />
+        </Suspense>
         <PairingContainer {...p} />
         <HostDiagContainer {...p} />
       </>
     )
   }
-  return <SettingsPage p={p} theme={theme ?? themeFromDocument()} />
+  return (
+    <Suspense fallback={null}>
+      <SettingsPage p={p} theme={theme ?? themeFromDocument()} />
+    </Suspense>
+  )
 }
 
 /** 产品入口由 CursorApp 显式传 theme；开发画廊 / 静态预览没传时读宿主写在 <html> 上的主题，再退系统偏好。 */

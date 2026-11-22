@@ -31,7 +31,7 @@ import {
 } from "@/pi/model/transcriptView"
 import { COPY } from "@/relay/devices"
 import { forkedSessionRow } from "@/relay/useRelay"
-import { rememberSettingsPage } from "@/pi/settings/SettingsPage"
+import { rememberSettingsPage } from "@/pi/settings/rememberPage"
 import type { Item } from "@/relay/transcript"
 import { openPiDialog, PI_UI_IDS, type PiContainerProps, type PiSessionExtras } from "./types"
 import { commandErrorText, openQueueEdit, useLegacyStyle } from "./cShared"

@@ -16,10 +16,12 @@ import {
 } from "./settingsPiRestart.ts"
 import { SystemOpsConfirm } from "./SystemOpsConfirm.tsx"
 import {
+  isFreshTerminalOperationStatus,
   operationErrorTextOf,
   operationStatusReplyOf,
   systemOpsDiagOf,
   type OperationStatus,
+  type OperationStatusBaseline,
 } from "./systemOpsLogic.ts"
 
 const POLL_MS = 2000
@@ -34,9 +36,12 @@ export interface PiRestartEntry {
 const IDLE_ENTRY: PiRestartEntry = { phase: "idle", error: "", startedAt: 0 }
 
 const entries = new Map<string, PiRestartEntry>()
+const lastHostStatuses = new Map<string, OperationStatusBaseline>()
 const activePollers = new Map<string, () => void>()
 const storeListeners = new Set<() => void>()
 let storeEpoch = 0
+let latestRelay: SettingsPiRestartRelay | null | undefined = null
+let latestNotify: ((message: string, tone?: "warn" | "bad") => void) | undefined = undefined
 
 function emitStore(): void {
   storeEpoch += 1
@@ -71,19 +76,22 @@ function stopPoller(deviceId: string): void {
   stop()
 }
 
+function stopAllPollers(): void {
+  for (const deviceId of [...activePollers.keys()]) stopPoller(deviceId)
+}
+
 function startPoller({
   deviceId,
   roomId,
-  relayRef,
-  notify,
+  baseline,
 }: {
   deviceId: string
   roomId: string | null | undefined
-  relayRef: { current: SettingsPiRestartRelay | null | undefined }
-  notify?: (message: string, tone?: "warn" | "bad") => void
+  baseline: OperationStatusBaseline | null
 }): void {
   stopPoller(deviceId)
   let cancelled = false
+  let inFlight = false
   const startedAt = Date.now()
   let seenRunning = false
 
@@ -95,52 +103,62 @@ function startPoller({
     setEntry(deviceId, { phase, error, startedAt })
     if (phase === "succeeded") {
       notifySettingsPiRestarted(deviceId, roomId)
-      notify?.("Pi 已重启，已保存的设置已生效")
+      latestNotify?.("Pi 已重启，已保存的设置已生效")
     } else if (error) {
-      notify?.(error, "bad")
+      latestNotify?.(error, "bad")
     }
   }
 
   const tick = async () => {
-    if (cancelled) return
+    if (cancelled || inFlight) return
+    if (latestRelay?.authed === false) {
+      stopPoller(deviceId)
+      return
+    }
     if (Date.now() - startedAt > MAX_WAIT_MS) {
       finish("failed", SETTINGS_PI_RESTART_TIMEOUT_TEXT)
       return
     }
-    const runDevice = relayRef.current?.runDeviceCommand
+    const runDevice = latestRelay?.runDeviceCommand
     if (typeof runDevice !== "function") return
 
-    let nextStatus: OperationStatus | null = null
+    inFlight = true
     try {
-      nextStatus = operationStatusReplyOf(await runDevice(deviceId, "get_operation_status"))
-    } catch {
-      // 设备重启或短暂离线阶段可能无响应，走下方 host_diag 回退或等下一轮。
-    }
-    if (!nextStatus && !cancelled) {
+      let nextStatus: OperationStatus | null = null
       try {
-        const diag = systemOpsDiagOf(await runDevice(deviceId, "get_host_diag"))
-        if (diag) nextStatus = diag.operationStatus
+        nextStatus = operationStatusReplyOf(await runDevice(deviceId, "get_operation_status"))
       } catch {
-        // 预期中的重启断连窗口，等待下一轮。
+        // 设备重启或短暂离线阶段可能无响应，走下方 host_diag 回退或等下一轮。
       }
-    }
-    if (cancelled || !nextStatus) return
-    if (nextStatus.kind !== "harness_restart") return
-    if (nextStatus.state === "running") {
-      seenRunning = true
-      return
-    }
-    // 防止在旧重启状态残留、未经过 running 就立即读到上一次 succeeded 时误判，
-    // 但若没有历史 finishedAt 或处于当前窗口内则直接收敛。
-    if (!seenRunning && typeof nextStatus.startedAt === "number" && nextStatus.startedAt > 0) {
-      if (startedAt - nextStatus.startedAt > 120_000) return
-    }
-    if (nextStatus.state === "succeeded") {
-      finish("succeeded", "")
-      return
-    }
-    if (nextStatus.state === "failed") {
-      finish("failed", nextStatus.error || nextStatus.detail || "重启 Pi 失败")
+      if (!nextStatus && !cancelled) {
+        try {
+          const diag = systemOpsDiagOf(await runDevice(deviceId, "get_host_diag"))
+          if (diag) nextStatus = diag.operationStatus
+        } catch {
+          // 预期中的重启断连窗口，等待下一轮。
+        }
+      }
+      if (cancelled || !nextStatus) return
+      if (nextStatus.kind !== "harness_restart") return
+      if (nextStatus.state === "running") {
+        seenRunning = true
+        return
+      }
+      if (!isFreshTerminalOperationStatus(nextStatus, "harness_restart", seenRunning, baseline)) return
+      lastHostStatuses.set(deviceId, {
+        kind: nextStatus.kind,
+        startedAt: nextStatus.startedAt,
+        finishedAt: nextStatus.finishedAt,
+      })
+      if (nextStatus.state === "succeeded") {
+        finish("succeeded", "")
+        return
+      }
+      if (nextStatus.state === "failed") {
+        finish("failed", nextStatus.error || nextStatus.detail || "重启 Pi 失败")
+      }
+    } finally {
+      inFlight = false
     }
   }
 
@@ -173,8 +191,12 @@ export function useSettingsPiRestart(
   useSyncExternalStore(subscribeStore, epochSnapshot, epochSnapshot)
   const relayRef = useRef(relay)
   relayRef.current = relay
-  const notifyRef = useRef(notify)
-  notifyRef.current = notify
+  latestRelay = relay
+  if (notify) latestNotify = notify
+
+  useEffect(() => {
+    if (relay?.authed === false) stopAllPollers()
+  }, [relay?.authed])
 
   const target = settingsPiRestartTargetOf(relay)
   const pendingRestart = useSettingsPendingRestart(relay ?? {})
@@ -205,6 +227,16 @@ export function useSettingsPiRestart(
     if (!deviceId || !currentTarget.canRestart || typeof currentRelay?.runDeviceCommand !== "function") {
       throw new Error(currentTarget.reason || "当前无法重启 Pi")
     }
+    let baseline: OperationStatusBaseline | null = lastHostStatuses.get(deviceId) ?? null
+    try {
+      const prev = operationStatusReplyOf(await currentRelay.runDeviceCommand(deviceId, "get_operation_status"))
+      if (prev && prev.kind === "harness_restart" && prev.state !== "idle") {
+        baseline = { kind: prev.kind, startedAt: prev.startedAt, finishedAt: prev.finishedAt }
+        lastHostStatuses.set(deviceId, baseline)
+      }
+    } catch {
+      // Best-effort baseline capture; proceed with restart if unavailable.
+    }
     try {
       await currentRelay.runDeviceCommand(deviceId, "harness_restart")
     } catch (error: unknown) {
@@ -214,8 +246,7 @@ export function useSettingsPiRestart(
     startPoller({
       deviceId,
       roomId: currentRelay.roomId,
-      relayRef,
-      notify: (msg, tone) => notifyRef.current?.(msg, tone),
+      baseline,
     })
   }, [])
 

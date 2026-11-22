@@ -893,8 +893,11 @@ export function settingsFallbackDeviceIdOf(relay: SettingsRelayLike): string | n
  * 1. 当前房间在线且已载入（且当前选中的设备没有指向另一台设备）；或
  * 2. 没有载入房间，但选中的在线设备（或任意在线设备）可通过 attach 设备级回落执行。
  */
-export function settingsCommandsReady(relay: SettingsRelayLike): boolean {
+export function settingsCommandsReady(relay: SettingsRelayLike, command?: string): boolean {
   if (!relay.authed || relay.browserOnline === false) return false
+  if (command && DIRECT_DEVICE_COMMANDS.has(command)) {
+    return Boolean(settingsFallbackDeviceIdOf(relay) && typeof relay.runDeviceCommand === "function")
+  }
   if (settingsRoomReady(relay)) {
     if (!relay.selectedDeviceId || !relay.rooms?.length) return true
     const room = relay.rooms.find((item) => item.id === relay.roomId)

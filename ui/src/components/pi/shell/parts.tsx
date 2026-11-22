@@ -79,6 +79,8 @@ export interface ATokenInputProps {
   invalid?: boolean
   /** 眼睛钮的名字（默认"显示 token"；管理员令牌写"显示令牌"） */
   revealLabel?: string
+  /** 显示明文态时眼睛钮的名字（默认按 revealLabel 匹配"隐藏 token" / "隐藏令牌"） */
+  hideLabel?: string
   autoComplete?: string
   /** P4 契约：静态态（画廊截图）。不传时取 PiStaticContext */
   static?: boolean
@@ -96,6 +98,7 @@ export function ATokenInput({
   describedBy,
   invalid,
   revealLabel = "显示 token",
+  hideLabel,
   autoComplete = "current-password",
   static: staticProp,
 }: ATokenInputProps) {
@@ -103,6 +106,7 @@ export function ATokenInput({
   const live = !isStatic && onValueChange != null
   // 可交互时眼睛钮切换明文 / 圆点（按下态 = 正在显示）
   const [reveal, setReveal] = useState(false)
+  const resolvedHideLabel = hideLabel ?? (revealLabel === "显示令牌" ? "隐藏令牌" : "隐藏 token")
   return (
     <div
       className={cn(
@@ -135,7 +139,7 @@ export function ATokenInput({
       />
       {/* 手机（48 高框）：眼睛钮 44×44（design §4.4；视觉审查第 1 轮 A1，之前 40） */}
       <GhostIconButton
-        label={live && reveal ? revealLabel.replace(/显示|Show/i, revealLabel.startsWith("Show") ? "Hide" : "隐藏") : revealLabel}
+        label={live && reveal ? resolvedHideLabel : revealLabel}
         icon={<Eye />}
         className={scale === "lg" ? "size-11 [&>svg]:size-5" : undefined}
         {...(live ? { onClick: () => setReveal((on) => !on), "aria-pressed": reveal } : {})}

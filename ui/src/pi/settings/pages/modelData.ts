@@ -624,3 +624,63 @@ export type ModelNewSessionMode = (typeof MODEL_NEW_SESSION_MODES)[number]["valu
  * 新会话默认模式字段，所以这里按设计稿给只读默认，不声称读到了主机值。
  */
 export const MODEL_NEW_SESSION_DEFAULT: ModelNewSessionMode = "agent"
+
+/* ------------------------------------------------------------------ */
+/* 供应商配置载荷构建                                                   */
+/* ------------------------------------------------------------------ */
+
+export interface BuildUpsertProviderInput {
+  isEdit: boolean
+  inModelsJson: boolean
+  id: string
+  name: string
+  baseUrl: string
+  api: string
+  apiTouched: boolean
+  authHeader: boolean
+  authHeaderTouched: boolean
+  apiKey: string
+  clearApiKey: boolean
+}
+
+export interface UpsertProviderPayloadShape {
+  id: string
+  name?: string
+  baseUrl?: string
+  api?: string
+  apiKey?: string
+  clearApiKey?: boolean
+  authHeader?: boolean
+}
+
+/**
+ * 构建 `upsert_model_provider` 请求体：
+ * - 编辑/新增内置供应商且仅配置 API Key（未填 baseUrl / name / 协议、未显式改 authHeader）时，
+ *   不附带 authHeader 或默认协议，确保后端写入 `auth.json` 而非生成不完整的 `models.json` 条目。
+ */
+export function buildUpsertProviderPayload(input: BuildUpsertProviderInput): UpsertProviderPayloadShape {
+  const id = input.id.trim()
+  const name = input.name.trim()
+  const baseUrl = input.baseUrl.trim()
+  const apiKey = input.apiKey.trim()
+  const effectiveApi = input.isEdit ? input.api : baseUrl || name || input.apiTouched ? input.api : ""
+  const isModelsConfig = Boolean(input.inModelsJson || baseUrl || name || effectiveApi || input.authHeaderTouched)
+  const keyPart = apiKey ? { apiKey } : input.clearApiKey ? { clearApiKey: true } : {}
+
+  if (!isModelsConfig) {
+    return { id, ...keyPart }
+  }
+  const includeAuthHeader = Boolean(input.inModelsJson || input.authHeaderTouched || baseUrl || effectiveApi)
+  return {
+    id,
+    ...(input.isEdit
+      ? { name, baseUrl, api: effectiveApi }
+      : {
+          ...(name ? { name } : {}),
+          ...(baseUrl ? { baseUrl } : {}),
+          ...(effectiveApi ? { api: effectiveApi } : {}),
+        }),
+    ...(includeAuthHeader ? { authHeader: input.authHeader } : {}),
+    ...keyPart,
+  }
+}

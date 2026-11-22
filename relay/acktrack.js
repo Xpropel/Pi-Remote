@@ -45,22 +45,31 @@ function createAckTracker() {
       reportedEnds = new Map();
       accounts.set(accountId, reportedEnds);
     }
-    reportedEnds.set(endId, { ackFp, notify });
+    const prevEnd = reportedEnds.get(endId);
+    const currentEnd = { ackFp, notify, warnedSig: prevEnd ? prevEnd.warnedSig : null };
+    reportedEnds.set(endId, currentEnd);
     const fingerprints = distinctFps(accountId);
     if (fingerprints.length > 1) {
       const signature = fingerprints.join(",");
+      // The warning frame lists the conflicting fingerprints so each end can show
+      // exactly which copies disagree; the ACK itself is never part of any frame.
+      const frame = errorFrame("key_mismatch");
+      frame.ackFps = fingerprints;
       if (warned.get(accountId) !== signature) {
         warned.set(accountId, signature);
-        // The warning frame lists the conflicting fingerprints so each end can show
-        // exactly which copies disagree; the ACK itself is never part of any frame.
-        const frame = errorFrame("key_mismatch");
-        frame.ackFps = fingerprints;
         for (const end of reportedEnds.values()) {
+          end.warnedSig = signature;
           try { end.notify(frame); } catch {}
         }
+      } else if (currentEnd.warnedSig !== signature) {
+        // Late-joining endpoint reporting during an already-warned divergence:
+        // warn only this newly reporting end without re-spamming already-warned ends.
+        currentEnd.warnedSig = signature;
+        try { currentEnd.notify(frame); } catch {}
       }
     } else {
       warned.delete(accountId);
+      for (const end of reportedEnds.values()) end.warnedSig = null;
     }
     return knownAckFp(accountId);
   }
@@ -76,10 +85,37 @@ function createAckTracker() {
       warned.delete(accountId);
       return;
     }
-    if (distinctFps(accountId).length <= 1) warned.delete(accountId);
+    if (distinctFps(accountId).length <= 1) {
+      warned.delete(accountId);
+      for (const end of reportedEnds.values()) end.warnedSig = null;
+    }
   }
 
-  return { report, forget, knownAckFp };
+  /** Drop all connection-scoped ends for a revoked device/viewer prefix. */
+  function forgetPrefix(accountId, prefix) {
+    if (!accountId || !prefix) return;
+    const reportedEnds = accounts.get(accountId);
+    if (!reportedEnds) return;
+    let removed = false;
+    for (const key of [...reportedEnds.keys()]) {
+      if (key === prefix || key.startsWith(prefix)) {
+        reportedEnds.delete(key);
+        removed = true;
+      }
+    }
+    if (!removed) return;
+    if (!reportedEnds.size) {
+      accounts.delete(accountId);
+      warned.delete(accountId);
+      return;
+    }
+    if (distinctFps(accountId).length <= 1) {
+      warned.delete(accountId);
+      for (const end of reportedEnds.values()) end.warnedSig = null;
+    }
+  }
+
+  return { report, forget, forgetPrefix, knownAckFp };
 }
 
 /** One tracker per relay process, lazily attached to the shared relay context so the

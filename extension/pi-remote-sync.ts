@@ -1153,12 +1153,33 @@ const NAME_SCAN_FILES = 20; // resolveSession 名字回退最多扫这么多个�
  *  反过来判定：**其余一律关键**（收尾/元数据/错误丢一个，远端就永久缺状态）。 */
 const DROPPABLE_FORWARD = new Set(["message_update", "tool_execution_update", "bash_execution_update", "provider_stream_event"]);
 /** Event types that carry body content (Phase 3): when the relay rejects
- *  enc writes (crypto_required), these stop instead of falling back to
- *  plaintext; every other frame keeps flowing. */
-const BODY_EVENT_TYPES = new Set(["message_start", "message_update", "message_end", "tool_execution_update", "tool_execution_end", "bash_execution_update", "remote_message"]);
+ *  enc writes (crypto_required), or the room is key_stale / relay-encrypted
+ *  without a usable key, these stop instead of falling back to plaintext;
+ *  metadata-only frames keep flowing. */
+const BODY_EVENT_TYPES = new Set([
+  "message_start",
+  "message_update",
+  "message_end",
+  "tool_execution_start",
+  "tool_execution_update",
+  "tool_execution_end",
+  "tool_call",
+  "bash_execution_update",
+  "user_bash",
+  "before_agent_start",
+  "turn_end",
+  "entry_appended",
+  "queue_update",
+  "remote_queue_state",
+  "compaction_end",
+  "session_compact",
+  "provider_stream_event",
+  "remote_message",
+  "shell_output",
+]);
 
 /** 只读命令：不进串行队列，立即执行（读不会和 set_model/compact 交错出问题；排在一条 30s 的 bash 后面才是问题）。
- *  abort / abort_bash 同样必须插队——排在被中断的那条命令后面就永远中断不了。 */
+ *  abort / abort_bash 以及交互式 PTY 终端 I/O（shell_*）同样必须插队——否则终端会被 compact/bash/regenerate 锁死。 */
 const IMMEDIATE_COMMANDS = new Set([
   "get_state", "get_messages", "get_entries", "get_all_tools", "get_available_models", "get_models",
   "get_available_thinking_levels", "get_thinking_levels", "get_provider_auth", "get_models_config", "get_settings", "get_active_tools",
@@ -1168,6 +1189,7 @@ const IMMEDIATE_COMMANDS = new Set([
   "get_commands", "get_fork_messages", "get_tree", "get_git_branch", "get_projection", "get_session_stats",
   "get_file", "get_image", "get_host_diag", "queue_get", "queue_edit", "queue_cancel", "queue_send",
   "rename_session_file", "export_session_file", "fork_session_file",
+  "shell_open", "shell_input", "shell_resize", "shell_close",
   "abort", "abort_bash",
 ]);
 
@@ -2098,18 +2120,58 @@ export function approvalCommandMatchesAllowlist(command: string, allowlist: read
   return false;
 }
 
-/** 判断目标路径是否落在工作区根目录内（展开 ~ 以便准确识别越界写入）。 */
+/** 解析真实路径（含尚未创建的子路径与悬空符号链接）：逐级上溯到最近存在的祖先并解开符号链接，
+ *  防止工作区内符号链接指向 /etc 或 ~/.ssh 等越界位置绕过 workspace 边界检查。符号链接循环返回 null（fail-closed）。 */
+function resolveRealOrAncestor(p: string, maxLinks = 40): string | null {
+  let cur = path.resolve(p);
+  let remaining = maxLinks;
+  while (remaining-- > 0) {
+    try {
+      return fs.realpathSync(cur);
+    } catch {}
+    const suffix: string[] = [];
+    let walk = cur;
+    let followedLink = false;
+    for (;;) {
+      try {
+        const lst = fs.lstatSync(walk);
+        if (lst.isSymbolicLink()) {
+          const linkTarget = fs.readlinkSync(walk);
+          const resolvedLink = path.resolve(path.dirname(walk), linkTarget);
+          cur = suffix.length ? path.join(resolvedLink, ...suffix) : resolvedLink;
+          followedLink = true;
+          break;
+        }
+      } catch {}
+      const parent = path.dirname(walk);
+      if (parent === walk) return cur;
+      suffix.unshift(path.basename(walk));
+      walk = parent;
+      try {
+        const realAncestor = fs.realpathSync(walk);
+        return path.join(realAncestor, ...suffix);
+      } catch {}
+    }
+    if (!followedLink) return cur;
+  }
+  return null;
+}
+
+/** 判断目标路径是否落在工作区根目录内（展开 ~ 并解析真实路径与符号链接，准确识别越界写入）。 */
 export function approvalPathWithinRoot(targetPath: string, rootDir: string): boolean {
   if (typeof targetPath !== "string" || typeof rootDir !== "string") return false;
   const raw = targetPath.trim();
   const rootRaw = rootDir.trim();
-  if (!raw || !rootRaw) return false;
+  if (!raw || !rootRaw || raw.includes("\0") || rootRaw.includes("\0")) return false;
   let expanded = raw;
   if (raw === "~") expanded = os.homedir();
   else if (/^~[\\/]/.test(raw)) expanded = path.join(os.homedir(), raw.slice(2));
   const resolvedRoot = path.resolve(rootRaw);
   const resolvedTarget = path.resolve(resolvedRoot, expanded);
-  const rel = path.relative(resolvedRoot, resolvedTarget);
+  const realRoot = resolveRealOrAncestor(resolvedRoot);
+  const realTarget = resolveRealOrAncestor(resolvedTarget);
+  if (!realRoot || !realTarget) return false;
+  const rel = path.relative(realRoot, realTarget);
   return rel === "" || (!rel.startsWith("..") && !path.isAbsolute(rel));
 }
 
@@ -5358,13 +5420,16 @@ class Bridge {
     shell: string;
     cwd: string;
     pty: boolean;
+    detachedGroup: boolean;
     cols: number;
     rows: number;
     proc: any;
     buffer: string;
+    outputSeq: number;
     closed: boolean;
     coalesceText: string;
     coalesceTimer: any;
+    flush: () => void;
   } | null = null;
 
   /** 发送缓冲上限：可丢帧超过它就丢；关键帧（快照/状态/回包）另有一个硬上限。 */
@@ -5486,18 +5551,25 @@ class Bridge {
     if (!this.authed) return;
     // Phase 4 gate A: a key_stale room's history is sealed under an ACK
     // this device cannot open, so there is no key to seal with -- and a
-    // plaintext fallback must never enter an enc room's history. Body
-    // events stop here (the same discipline as the crypto_required stop
-    // below; the transition into key_stale already logged loudly and
-    // requested the current key). Non-body frames keep flowing.
-    if (ev && typeof ev.type === "string" && this.keyStaleRooms.has(this.roomId) && BODY_EVENT_TYPES.has(ev.type)) return;
+    // plaintext fallback must never enter an enc room's history. Likewise,
+    // a room already known to be relay-encrypted whose key is not yet ready
+    // must never leak plaintext body events. Non-body frames keep flowing.
+    const enc = this.encEntry(this.roomId);
+    if (
+      ev &&
+      typeof ev.type === "string" &&
+      (this.keyStaleRooms.has(this.roomId) || (this.relayEncRooms.has(this.roomId) && !enc)) &&
+      BODY_EVENT_TYPES.has(ev.type)
+    ) {
+      return;
+    }
     // Phase 3 (tier b): for an enc room, body-carrying events are sealed
     // here -- the single choke point every live event passes through
     // (direct sends, coalesced deltas and queued tool updates alike). If
     // the relay has rejected enc writes on this connection
     // (crypto_required), body events stop loudly instead of ever falling
     // back to plaintext; non-body frames (dialog, status) keep flowing.
-    if (ev && typeof ev.type === "string" && this.encEntry(this.roomId)) {
+    if (ev && typeof ev.type === "string" && enc) {
       if (this.encWriteRejected && BODY_EVENT_TYPES.has(ev.type)) {
         if (!this.encRejectLogged) {
           this.encRejectLogged = true;
@@ -5506,6 +5578,7 @@ class Bridge {
         return;
       }
       ev = this.encryptEventForRoom(ev);
+      if (!ev) return;
     }
     this.send({ type: "event", room: this.roomId, event: ev }, { essential });
   }
@@ -7581,6 +7654,9 @@ class Bridge {
       this.keyStaleRooms.add(roomId);
       log("错误：房间", roomId, "已有内容钥包裹（本机钥文件或 relay 房间 meta），但当前 ACK 解不开——已进入 key_stale 状态：停止发送正文，且禁止重新生成房间钥（造钥并改声明会让该房全部加密历史永久不可解）；将向在线持钥端索取当前内容钥");
     }
+    if (this.activeShell && this.activeShell.roomId === roomId) {
+      this.closeActiveShell("room_encrypted");
+    }
     if (!this.deviceKey || !this.authed || this.staleKeyRequestsSent.has(roomId)) return;
     this.staleKeyRequestsSent.add(roomId);
     const accountId = deviceIdentity(process.env, this.platform).accountId;
@@ -7678,7 +7754,12 @@ class Bridge {
       msg.enc === 1 || msg.enc === true || (msg.meta && (msg.meta.enc === 1 || msg.meta.enc === true)) || !!wrap;
     // Gate A bookkeeping: an enc record at the relay is one of the two
     // wrap sources that forbid minting a fresh RCK for this room.
-    if (relayEnc) this.relayEncRooms.add(room);
+    if (relayEnc) {
+      this.relayEncRooms.add(room);
+      if (this.activeShell && this.activeShell.roomId === room) {
+        this.closeActiveShell("room_encrypted");
+      }
+    }
     const n = Number(msg.msgCount) || 0;
     if (relayEnc) {
       this.plainHistoryRooms.delete(room);
@@ -7750,6 +7831,9 @@ class Bridge {
     const lastHash = envs.length ? envs[envs.length - 1].h : "";
     this.migrationPending = { roomId: room, msgCount: envs.length, lastHash };
     this.migrationTrailerSent = false;
+    if (this.activeShell && this.activeShell.roomId === room) {
+      this.closeActiveShell("room_encrypted");
+    }
     log(
       "开始迁移房间", room, "的明文存量：", envs.length,
       "条将加密为新世代（msgCount " + envs.length + "，lastHash " + lastHash + "），relay 校验通过前保留明文世代",
@@ -7759,7 +7843,9 @@ class Bridge {
   }
 
   /** An ACK arrived (or changed) mid-connection: refresh cached room key
-   *  wraps under the current ACK, then give a still-plain live room its
+   *  wraps under the current ACK for rooms not yet registered as encrypted
+   *  on the relay (relay Gate B forbids changing an existing enc room's
+   *  ackFp via a plain room_register), then give a still-plain live room its
    *  chance to turn enc (empty room: re-register with meta; room with
    *  relay-side plaintext history: try migration, idle-gated inside). */
   maybeContentBecameReady() {
@@ -7769,11 +7855,23 @@ class Bridge {
     const key = this.deviceKey;
     for (const [roomId, entry] of this.roomKeyCache) {
       if (entry.ackFp !== fp) {
-        entry.rckWrap = wrapRoomKey(ack, entry.rck);
+        if (this.relayEncRooms.has(roomId)) {
+          log("房间", roomId, "已在 relay 登记为加密房间（ackFp", entry.ackFp + "），保留既有 rckWrap，不随新 ACK 改写注册声明");
+          continue;
+        }
+        const wrapped = wrapRoomKey(ack, entry.rck);
+        if (!wrapped) {
+          log("警告：房间", roomId, "的 rckWrap 按新 ACK 重新包裹失败，保留既有包裹");
+          continue;
+        }
+        entry.rckWrap = wrapped;
         entry.ackFp = fp;
-        if (key && key.filePath) storeRoomKeyInKeyFile(key, roomId, entry.rckWrap);
+        if (key && key.filePath) storeRoomKeyInKeyFile(key, roomId, wrapped);
         log("房间", roomId, "的 rckWrap 已按新 ACK 重新包裹（ackFp", fp + "）");
       }
+    }
+    if (this.roomId && this.isRoomEncrypted(this.roomId) && this.activeShell && this.activeShell.roomId === this.roomId) {
+      this.closeActiveShell("room_encrypted");
     }
     if (!this.roomId || this.confirmedRoom !== this.roomId || !this.contentReady()) return;
     if (this.plainHistoryRooms.has(this.roomId)) {
@@ -7796,13 +7894,19 @@ class Bridge {
     return hit && typeof hit.h === "string" ? hit.h : null;
   }
 
-  /** Seal one outgoing event for the live enc room. Only body-carrying
-   *  event shapes are touched; dialog / ext_notify / ext_status and all
-   *  other frames stay plaintext by design (tier b, section 4.1). */
+  /** Seal or strip body-carrying outgoing events for the live enc room.
+   *  Returns null to suppress events whose entire payload is plaintext body
+   *  that has no enc wire representation. Metadata-only events (agent_start,
+   *  agent_end, agent_settled, turn_start, dialog_open/dialog_close,
+   *  ext_status, ext_notify, etc.) pass through by design (tier b / b+). */
   encryptEventForRoom(ev: any): any {
     const entry = this.encEntry(this.roomId);
     if (!entry || !ev || typeof ev.type !== "string") return ev;
     const rck: Buffer = entry.rck;
+    const sealObjEnvelope = (obj: any) => ({
+      enc: 1,
+      ct: encryptTextCt(rck, canonicalJsonOf(shrinkImagesWithBudget(obj))),
+    });
     switch (ev.type) {
       case "message_start":
       case "message_end": {
@@ -7818,26 +7922,154 @@ class Bridge {
       case "message_update": {
         const a = ev.assistantMessageEvent;
         let out = ev;
-        if (a && (a.type === "text_delta" || a.type === "thinking_delta") && typeof a.delta === "string") {
-          out = { ...out, assistantMessageEvent: { ...a, delta: encryptTextCt(rck, a.delta), enc: 1 } };
+        if (a && typeof a === "object") {
+          const nextA: any = { ...a };
+          delete nextA.partial;
+          if ((a.type === "text_delta" || a.type === "thinking_delta") && typeof a.delta === "string") {
+            nextA.delta = encryptTextCt(rck, a.delta);
+            nextA.enc = 1;
+          } else if ((a.type === "text_end" || a.type === "thinking_end") && typeof a.content === "string") {
+            delete nextA.content;
+            nextA.ct = encryptTextCt(rck, a.content);
+            nextA.enc = 1;
+          } else if (a.type === "toolcall_delta" && typeof a.delta === "string") {
+            delete nextA.delta;
+            nextA.ct = encryptTextCt(rck, a.delta);
+            nextA.enc = 1;
+          } else if (a.type === "toolcall_end" && a.toolCall && typeof a.toolCall === "object") {
+            delete nextA.toolCall;
+            nextA.ct = encryptTextCt(rck, JSON.stringify(a.toolCall));
+            nextA.enc = 1;
+          } else {
+            if (typeof nextA.delta === "string") {
+              nextA.ct = encryptTextCt(rck, nextA.delta);
+              nextA.enc = 1;
+              delete nextA.delta;
+            } else if (typeof nextA.content === "string") {
+              nextA.ct = encryptTextCt(rck, nextA.content);
+              nextA.enc = 1;
+              delete nextA.content;
+            }
+            if (nextA.toolCall !== undefined) delete nextA.toolCall;
+          }
+          out = { ...out, assistantMessageEvent: nextA };
         }
         if (out.message && typeof out.message === "object") {
           out = { ...out, message: sealBody(rck, shrinkImagesWithBudget(out.message)) };
         }
         return out;
       }
+      case "tool_execution_start": {
+        const out: any = { ...ev };
+        if (out.args && typeof out.args === "object" && !Array.isArray(out.args)) {
+          out.args = sealObjEnvelope(out.args);
+        } else {
+          delete out.args;
+        }
+        delete out.input;
+        delete out.result;
+        delete out.partialResult;
+        return out;
+      }
       case "tool_execution_update":
       case "tool_execution_end": {
         const field = ev.type === "tool_execution_update" ? "partialResult" : "result";
-        if (ev[field] && typeof ev[field] === "object") {
-          const sealed = encryptTextBlocksDeep(rck, ev[field]);
-          if (sealed !== ev[field]) return { ...ev, [field]: sealed };
+        let out: any = { ...ev };
+        if (typeof out[field] === "string") {
+          out[field] = encryptTextCt(rck, out[field]);
+          out.enc = 1;
+        } else if (out[field] && typeof out[field] === "object") {
+          let sealed = encryptTextBlocksDeep(rck, out[field]);
+          if ("details" in sealed) {
+            sealed = { ...sealed };
+            delete sealed.details;
+          }
+          out[field] = sealed;
         }
-        return ev;
+        if ("args" in out) {
+          if (out.args && typeof out.args === "object" && !Array.isArray(out.args)) {
+            out.args = sealObjEnvelope(out.args);
+          } else {
+            delete out.args;
+          }
+        }
+        return out;
+      }
+      case "tool_call": {
+        const out: any = { type: "tool_call" };
+        if (ev.toolCallId !== undefined) out.toolCallId = ev.toolCallId;
+        if (ev.toolName !== undefined) out.toolName = ev.toolName;
+        return out;
       }
       case "bash_execution_update": {
-        if (typeof ev.output === "string" && ev.output) {
-          return { ...ev, output: encryptTextCt(rck, ev.output), enc: 1 };
+        const out: any = { ...ev };
+        delete out.command;
+        if (typeof out.output === "string" && out.output) {
+          out.output = encryptTextCt(rck, out.output);
+          out.enc = 1;
+        }
+        return out;
+      }
+      case "user_bash":
+        return { type: "user_bash", enc: 1 };
+      case "before_agent_start": {
+        const out: any = { type: "before_agent_start" };
+        if (ev.systemPromptChars !== undefined) out.systemPromptChars = ev.systemPromptChars;
+        if (ev.systemPromptOptions !== undefined) out.systemPromptOptions = ev.systemPromptOptions;
+        return out;
+      }
+      case "turn_end": {
+        const out: any = { ...ev };
+        delete out.message;
+        delete out.toolResults;
+        if (Array.isArray(out.entries)) out.entries = { omitted: true, kind: "array", length: out.entries.length };
+        return out;
+      }
+      case "entry_appended":
+      case "queue_update":
+      case "provider_stream_event":
+      case "shell_output":
+        return null;
+      case "remote_queue_state": {
+        const items = Array.isArray(ev.items)
+          ? ev.items.map((it: any) => {
+              if (!it || typeof it !== "object") return it;
+              const copy: any = { ...it, text: "", images: [] };
+              delete copy.preview;
+              return copy;
+            })
+          : [];
+        return { type: "remote_queue_state", rev: ev.rev ?? 0, items, enc: 1 };
+      }
+      case "compaction_end": {
+        const out: any = { type: "compaction_end" };
+        for (const k of ["aborted", "reason", "willRetry", "errorMessage", "tokensBefore", "estimatedTokensAfter"]) {
+          if (ev[k] !== undefined) out[k] = ev[k];
+        }
+        if (ev.result && typeof ev.result === "object") {
+          const safeRes: any = {};
+          if (typeof ev.result.tokensBefore === "number" && Number.isFinite(ev.result.tokensBefore)) {
+            safeRes.tokensBefore = ev.result.tokensBefore;
+          }
+          if (typeof ev.result.estimatedTokensAfter === "number" && Number.isFinite(ev.result.estimatedTokensAfter)) {
+            safeRes.estimatedTokensAfter = ev.result.estimatedTokensAfter;
+          }
+          if (Object.keys(safeRes).length) out.result = safeRes;
+        }
+        return out;
+      }
+      case "session_compact": {
+        const out: any = { type: "session_compact" };
+        if (ev.fromExtension !== undefined) out.fromExtension = !!ev.fromExtension;
+        if (ev.reason !== undefined) out.reason = ev.reason;
+        return out;
+      }
+      case "remote_message": {
+        if (ev.enc === 1) return ev;
+        if (typeof ev.text === "string") {
+          const out: any = { ...ev, enc: 1, ct: encryptTextCt(rck, ev.text), h: remoteHashOf(rck, ev.text) };
+          delete out.text;
+          return out;
         }
         return ev;
       }
@@ -7929,7 +8161,7 @@ class Bridge {
         if (L.length) this.pushSnapshot("seed", L);
         return;
       }
-      const j = this.alignTail(L, norm, enc ? (m: any) => contentHashOf(enc.rck, m) : undefined);
+      const j = this.alignTail(L, norm, enc ? (m: any) => contentHashOf(enc.rck, shrinkImagesWithBudget(m)) : undefined);
       if (j >= 0) {
         const tail = L.slice(j + 1);
         if (!tail.length) return;
@@ -8338,7 +8570,11 @@ class Bridge {
         if (msg.ok) {
           log("房间", room, "存量迁移完成：relay 校验通过（msgCount/lastHash 一致），明文世代已删除");
           this.plainHistoryRooms.delete(room);
+          this.relayEncRooms.add(room);
           this.migrationPending = null;
+          if (this.activeShell && this.activeShell.roomId === room) {
+            this.closeActiveShell("room_encrypted");
+          }
         } else {
           log("错误：房间", room, "存量迁移校验未通过（", msg.reason || msg.message || "未说明", "），relay 保留双世代，未删除明文；可重入重试");
         }
@@ -8492,7 +8728,34 @@ class Bridge {
       // 会话切换窗口内旧房间仍 online，此时注入会送到已离开的会话：报回原房间（relay 路由给它的观众）
       if (msg.room && this.roomId && String(msg.room) !== this.roomId) {
         log("忽略发往其他会话的注入:", msg.room, "!=", this.roomId);
-        this.failRemote(String(msg.text ?? ""), "目标会话已切换，消息未注入", String(msg.room), cid, "session_switched");
+        this.failRemote(msg.enc === 1 ? "" : String(msg.text ?? ""), "目标会话已切换，消息未注入", String(msg.room), cid, "session_switched");
+        return;
+      }
+      if (msg.enc === 1) {
+        if (typeof msg.ct !== "string" || !msg.ct) {
+          this.failRemote("", "加密消息缺少密文，消息未注入", null, cid, "bad_args");
+          return;
+        }
+        const enc = this.encEntry(this.roomId);
+        if (!enc) {
+          this.failRemote("", "当前房间内容钥未就绪，消息未注入", null, cid, "crypto_required");
+          return;
+        }
+        const text = decryptTextCt(enc.rck, msg.ct);
+        if (text === null) {
+          this.failRemote("", "加密消息解密失败，消息未注入", null, cid, "bad_args");
+          return;
+        }
+        if (typeof msg.h === "string" && msg.h) {
+          const expectedH = remoteHashOf(enc.rck, text);
+          const a = Buffer.from(expectedH, "utf8");
+          const b = Buffer.from(msg.h, "utf8");
+          if (a.length !== b.length || !crypto.timingSafeEqual(a, b)) {
+            this.failRemote("", "加密消息校验失败，消息未注入", null, cid, "bad_args");
+            return;
+          }
+        }
+        void this.inject(text, cid);
         return;
       }
       void this.inject(String(msg.text ?? ""), cid);
@@ -10486,9 +10749,10 @@ class Bridge {
   }
 
   async cmdBash(args: any) {
-    // 远程 shell（默认关闭：需 PI_REMOTE_ALLOW_BASH=1）
-    if (process.env.PI_REMOTE_ALLOW_BASH !== "1") {
-      throw new RemoteError("unsupported", "bash 接口未启用（在本机 .env 设置 PI_REMOTE_ALLOW_BASH=1 后重启 pi）");
+    // 远程 bash 默认对已登录用户开启；本机可通过 PI_REMOTE_ALLOW_BASH=0/false/off/no 或 PI_REMOTE_DISABLE_SHELL=1 显式禁用
+    const allowBashRaw = String(process.env.PI_REMOTE_ALLOW_BASH || "").trim();
+    if (process.env.PI_REMOTE_DISABLE_SHELL === "1" || /^(0|false|off|no)$/i.test(allowBashRaw)) {
+      throw new RemoteError("unsupported", "bash 接口已在本机禁用（移除 PI_REMOTE_ALLOW_BASH=0 / PI_REMOTE_DISABLE_SHELL=1 后重启 pi）");
     }
     if (!args.command) throw new RemoteError("bad_args", "bash 需要 command");
     if (!this.pi || typeof this.pi.exec !== "function") throw new RemoteError("unsupported", "当前 pi 不支持 exec");
@@ -10694,7 +10958,9 @@ class Bridge {
         k === "PI_REMOTE_VIEWER_TOKEN" ||
         k === "PI_REMOTE_ADMIN_TOKEN" ||
         k === "PI_REMOTE_LOCAL_TOKEN" ||
-        k === "PI_REMOTE_PI_ENV_FILE"
+        k === "PI_REMOTE_PI_ENV_FILE" ||
+        k === "PI_REMOTE_DEVICE_KEY_FILE" ||
+        k === "PI_REMOTE_NOTIFY_WEBHOOK_URL"
       ) {
         continue;
       }
@@ -10705,6 +10971,11 @@ class Bridge {
     env.TERM_PROGRAM = "Pi-Remote";
     if (!env.LANG) env.LANG = "en_US.UTF-8";
     return env;
+  }
+
+  private isRoomEncrypted(roomId: string | null): boolean {
+    if (!roomId) return false;
+    return !!(this.encEntry(roomId) || this.relayEncRooms.has(roomId) || this.keyStaleRooms.has(roomId));
   }
 
   private clampShellSize(raw: any, min: number, max: number, fallback: number): number {
@@ -10740,13 +11011,26 @@ class Bridge {
     try {
       if (s.proc && s.proc.stdin && !s.proc.stdin.destroyed) s.proc.stdin.end();
     } catch {}
+    const killProc = (sig: NodeJS.Signals) => {
+      if (!s.proc) return;
+      if (s.detachedGroup && Number.isInteger(s.proc.pid) && s.proc.pid > 0) {
+        try {
+          process.kill(-s.proc.pid, sig);
+          return;
+        } catch {}
+      }
+      try {
+        if (typeof s.proc.kill === "function") s.proc.kill(sig);
+      } catch {}
+    };
     try {
-      if (s.proc && typeof s.proc.kill === "function") {
-        s.proc.kill("SIGTERM");
-        const killer = setTimeout(() => {
-          try { if (s.proc && typeof s.proc.kill === "function") s.proc.kill("SIGKILL"); } catch {}
-        }, 1500);
-        if (typeof killer.unref === "function") killer.unref();
+      killProc("SIGTERM");
+      const killer = setTimeout(() => {
+        killProc("SIGKILL");
+      }, 1500);
+      if (typeof killer.unref === "function") killer.unref();
+      if (s.proc && typeof s.proc.once === "function") {
+        s.proc.once("close", () => clearTimeout(killer));
       }
     } catch {}
     log("关闭交互终端:", s.id, reason);
@@ -10757,7 +11041,7 @@ class Bridge {
     if (process.env.PI_REMOTE_DISABLE_SHELL === "1") {
       throw new RemoteError("unsupported", "Interactive shell is disabled on this host");
     }
-    if (this.encEntry(this.roomId)) {
+    if (this.isRoomEncrypted(this.roomId)) {
       throw new RemoteError("unsupported", "Encrypted rooms do not support plaintext interactive shell");
     }
     const cols = this.clampShellSize(args?.cols, 10, 500, 80);
@@ -10765,6 +11049,7 @@ class Bridge {
     const reset = !!args?.reset;
     const existing = this.activeShell;
     if (!reset && existing && !existing.closed && existing.roomId === this.roomId) {
+      existing.flush();
       if (existing.cols !== cols || existing.rows !== rows) this.resizeShellProc(existing, cols, rows);
       return {
         shellId: existing.id,
@@ -10774,6 +11059,7 @@ class Bridge {
         cols: existing.cols,
         rows: existing.rows,
         buffer: existing.buffer,
+        seq: existing.outputSeq,
         reused: true,
       };
     }
@@ -10783,9 +11069,10 @@ class Bridge {
     const cwd = (this.cwd && fs.existsSync(this.cwd) ? this.cwd : process.cwd());
     const env = this.buildShellEnv();
     const ptySupported = this.hasPythonPty();
+    const detachedGroup = !ptySupported && this.platform !== "win32";
     const shellId = `sh_${crypto.randomBytes(6).toString("hex")}`;
     const PY_PTY_SCRIPT = [
-      "import os, sys, pty, fcntl, termios, struct, select, signal",
+      "import os, sys, pty, fcntl, termios, struct, select, signal, time, subprocess",
       "cols = max(10, min(500, int(sys.argv[1])))",
       "rows = max(4, min(200, int(sys.argv[2])))",
       "shell = sys.argv[3]",
@@ -10811,6 +11098,17 @@ class Bridge {
       "    except Exception:",
       "        os._exit(127)",
       "os.close(slave)",
+      "try:",
+      "    fl = fcntl.fcntl(master, fcntl.F_GETFL)",
+      "    fcntl.fcntl(master, fcntl.F_SETFL, fl | os.O_NONBLOCK)",
+      "except OSError:",
+      "    pass",
+      "stop_requested = False",
+      "def on_term(signum, frame):",
+      "    global stop_requested",
+      "    stop_requested = True",
+      "signal.signal(signal.SIGTERM, on_term)",
+      "signal.signal(signal.SIGHUP, on_term)",
       "ctl_open = True",
       "try:",
       "    os.fstat(3)",
@@ -10818,16 +11116,34 @@ class Bridge {
       "    ctl_open = False",
       "stdin_open = True",
       'ctl_buf = b""',
+      "master_out_buf = bytearray()",
+      "MAX_MASTER_OUT = 65536",
       "def write_all(fd, data):",
       "    view = memoryview(data)",
       "    while len(view) > 0:",
       "        try:",
       "            n = os.write(fd, view)",
+      "            if n <= 0:",
+      "                break",
       "            view = view[n:]",
       "        except InterruptedError:",
       "            continue",
       "        except OSError:",
       "            break",
+      "def drain_master_out():",
+      "    while master_out_buf:",
+      "        try:",
+      "            n = os.write(master, master_out_buf)",
+      "            if n <= 0:",
+      "                break",
+      "            del master_out_buf[:n]",
+      "        except BlockingIOError:",
+      "            break",
+      "        except InterruptedError:",
+      "            continue",
+      "        except OSError:",
+      "            return False",
+      "    return True",
       "def apply_resize(line):",
       "    parts = line.strip().split()",
       "    if len(parts) == 2:",
@@ -10838,24 +11154,33 @@ class Bridge {
       "            os.killpg(pid, signal.SIGWINCH)",
       "        except Exception:",
       "            pass",
-      "while True:",
+      "while not stop_requested:",
       "    watch = [master]",
-      "    if stdin_open:",
+      "    if stdin_open and len(master_out_buf) < MAX_MASTER_OUT:",
       "        watch.append(0)",
       "    if ctl_open:",
       "        watch.append(3)",
+      "    wlist = [master] if master_out_buf else []",
       "    try:",
-      "        rlist, _, _ = select.select(watch, [], [], 0.25)",
+      "        rlist, ready_w, _ = select.select(watch, wlist, [], 0.25)",
       "    except InterruptedError:",
       "        continue",
+      "    if stop_requested:",
+      "        break",
       "    if master in rlist:",
       "        try:",
       "            data = os.read(master, 8192)",
+      "        except BlockingIOError:",
+      "            data = None",
       "        except OSError:",
       "            break",
-      "        if not data:",
+      "        if data is not None:",
+      "            if not data:",
+      "                break",
+      "            write_all(1, data)",
+      "    if master in ready_w:",
+      "        if not drain_master_out():",
       "            break",
-      "        write_all(1, data)",
       "    if 0 in rlist:",
       "        try:",
       "            data = os.read(0, 4096)",
@@ -10863,12 +11188,10 @@ class Bridge {
       '            data = b""',
       "        if not data:",
       "            stdin_open = False",
-      "            try:",
-      "                os.killpg(pid, signal.SIGHUP)",
-      "            except OSError:",
-      "                pass",
       "            break",
-      "        write_all(master, data)",
+      "        master_out_buf.extend(data)",
+      "        if not drain_master_out():",
+      "            break",
       "    if ctl_open and 3 in rlist:",
       "        try:",
       "            data = os.read(3, 1024)",
@@ -10881,19 +11204,94 @@ class Bridge {
       '            while b"\\n" in ctl_buf:',
       '                line, ctl_buf = ctl_buf.split(b"\\n", 1)',
       '                apply_resize(line.decode("ascii", "ignore"))',
+      "def collect_tree(root_pid):",
+      "    pids = set()",
+      "    pgids = {root_pid}",
+      "    try:",
+      "        fg = os.tcgetpgrp(master)",
+      "        if fg > 0:",
+      "            pgids.add(fg)",
+      "    except OSError:",
+      "        pass",
+      "    try:",
+      '        out = subprocess.check_output(["ps", "-ax", "-o", "pid=,ppid=,pgid="], stderr=subprocess.DEVNULL, timeout=1).decode("ascii", "ignore")',
+      "        children = {}",
+      "        pgid_of = {}",
+      "        for raw in out.splitlines():",
+      "            parts = raw.split()",
+      "            if len(parts) != 3:",
+      "                continue",
+      "            try:",
+      "                p, pp, pg = int(parts[0]), int(parts[1]), int(parts[2])",
+      "            except ValueError:",
+      "                continue",
+      "            children.setdefault(pp, []).append(p)",
+      "            pgid_of[p] = pg",
+      "        stack = [root_pid]",
+      "        seen = {root_pid}",
+      "        while stack:",
+      "            cur = stack.pop()",
+      "            for ch in children.get(cur, ()):",
+      "                if ch not in seen:",
+      "                    seen.add(ch)",
+      "                    pids.add(ch)",
+      "                    pg = pgid_of.get(ch)",
+      "                    if pg and pg > 0:",
+      "                        pgids.add(pg)",
+      "                    stack.append(ch)",
+      "    except Exception:",
+      "        pass",
+      "    return pids, pgids",
+      "tracked_pids = set()",
+      "tracked_pgids = {pid}",
+      "def kill_tree(sig):",
+      "    for pg in list(tracked_pgids):",
+      "        try:",
+      "            os.killpg(pg, sig)",
+      "        except OSError:",
+      "            pass",
+      "    for p in list(tracked_pids):",
+      "        try:",
+      "            os.kill(p, sig)",
+      "        except OSError:",
+      "            pass",
+      "if stop_requested or not stdin_open:",
+      "    tracked_pids, tracked_pgids = collect_tree(pid)",
       "try:",
       "    os.close(master)",
       "except OSError:",
       "    pass",
-      "try:",
-      "    _, status = os.waitpid(pid, 0)",
-      "    if os.WIFEXITED(status):",
-      "        sys.exit(os.WEXITSTATUS(status))",
-      "    if os.WIFSIGNALED(status):",
-      "        sys.exit(128 + os.WTERMSIG(status))",
-      "except ChildProcessError:",
-      "    pass",
-      "sys.exit(0)",
+      "if stop_requested or not stdin_open:",
+      "    kill_tree(signal.SIGHUP)",
+      "    kill_tree(signal.SIGTERM)",
+      "exit_code = 0",
+      "deadline = time.monotonic() + 1.0",
+      "while True:",
+      "    try:",
+      "        wpid, status = os.waitpid(pid, os.WNOHANG)",
+      "    except ChildProcessError:",
+      "        break",
+      "    if wpid == pid:",
+      "        if os.WIFEXITED(status):",
+      "            exit_code = os.WEXITSTATUS(status)",
+      "        elif os.WIFSIGNALED(status):",
+      "            exit_code = 128 + os.WTERMSIG(status)",
+      "        break",
+      "    if time.monotonic() >= deadline:",
+      "        kill_tree(signal.SIGKILL)",
+      "        try:",
+      "            _, status = os.waitpid(pid, 0)",
+      "            if os.WIFEXITED(status):",
+      "                exit_code = os.WEXITSTATUS(status)",
+      "            elif os.WIFSIGNALED(status):",
+      "                exit_code = 128 + os.WTERMSIG(status)",
+      "        except ChildProcessError:",
+      "            pass",
+      "        break",
+      "    time.sleep(0.02)",
+      "if stop_requested or not stdin_open:",
+      "    kill_tree(signal.SIGKILL)",
+      "sys.exit(exit_code)",
     ].join("\n");
 
     let proc: any;
@@ -10906,7 +11304,7 @@ class Bridge {
     } else if (this.platform === "win32") {
       proc = spawn(shell, ["-NoLogo"], { cwd, env, stdio: ["pipe", "pipe", "pipe"] });
     } else {
-      proc = spawn(shell, ["-i"], { cwd, env, stdio: ["pipe", "pipe", "pipe"] });
+      proc = spawn(shell, ["-i"], { cwd, env, stdio: ["pipe", "pipe", "pipe"], detached: true });
     }
 
     const state: NonNullable<Bridge["activeShell"]> = {
@@ -10915,13 +11313,16 @@ class Bridge {
       shell,
       cwd,
       pty: ptySupported,
+      detachedGroup,
       cols,
       rows,
       proc,
       buffer: "",
+      outputSeq: 0,
       closed: false,
       coalesceText: "",
       coalesceTimer: null,
+      flush: () => {},
     };
     this.activeShell = state;
 
@@ -10934,15 +11335,25 @@ class Bridge {
       if (!state.coalesceText) return;
       const chunk = state.coalesceText;
       state.coalesceText = "";
+      if (this.isRoomEncrypted(state.roomId)) {
+        if (this.activeShell === state) this.closeActiveShell("room_encrypted");
+        return;
+      }
       if (this.roomId === state.roomId && !this.closing) {
+        state.outputSeq += 1;
         this.send(
-          { type: "event", room: state.roomId, event: { type: "shell_output", shellId: state.id, data: chunk } },
+          { type: "event", room: state.roomId, event: { type: "shell_output", shellId: state.id, data: chunk, seq: state.outputSeq } },
           { essential: false },
         );
       }
     };
+    state.flush = flush;
     const pushChunk = (text: string) => {
       if (!text || state.closed) return;
+      if (this.isRoomEncrypted(state.roomId)) {
+        if (this.activeShell === state) this.closeActiveShell("room_encrypted");
+        return;
+      }
       state.buffer += text;
       if (state.buffer.length > SHELL_BUFFER_MAX) {
         state.buffer = state.buffer.slice(-SHELL_BUFFER_MAX);
@@ -10964,9 +11375,18 @@ class Bridge {
     const finalize = (code: number | null, signal: string | null) => {
       if (finalized) return;
       finalized = true;
-      pushChunk(outDec.end());
-      pushChunk(errDec.end());
-      flush();
+      const encrypted = this.isRoomEncrypted(state.roomId);
+      if (!encrypted) {
+        pushChunk(outDec.end());
+        pushChunk(errDec.end());
+        flush();
+      } else {
+        if (state.coalesceTimer) {
+          clearTimeout(state.coalesceTimer);
+          state.coalesceTimer = null;
+        }
+        state.coalesceText = "";
+      }
       const wasActive = this.activeShell === state;
       state.closed = true;
       if (wasActive) this.activeShell = null;
@@ -10991,6 +11411,7 @@ class Bridge {
       cols: state.cols,
       rows: state.rows,
       buffer: "",
+      seq: state.outputSeq,
       reused: false,
     };
   }
@@ -11000,6 +11421,10 @@ class Bridge {
     const sid = typeof args?.shellId === "string" ? args.shellId : "";
     if (!s || s.closed || (sid && sid !== s.id)) {
       throw new RemoteError("not_found", "No active shell session");
+    }
+    if (this.isRoomEncrypted(s.roomId)) {
+      this.closeActiveShell("room_encrypted");
+      throw new RemoteError("unsupported", "Encrypted rooms do not support plaintext interactive shell");
     }
     const data = typeof args?.data === "string" ? args.data : "";
     if (!data) return { ok: true };

@@ -36,7 +36,7 @@ import { useNow } from "@/pi/hooks/useNow"
 import { useReducedMotion } from "@/pi/hooks/useReducedMotion"
 import { useSettings } from "../SettingsContext"
 import { usePreventSleepToggle } from "./deviceBehaviorHook"
-import { settingsCommandsReady } from "./settingsWrite.ts"
+import { settingsCommandsReady, settingsFallbackDeviceIdOf } from "./settingsWrite.ts"
 import { useSettingsCommand, useSettingsPendingRestart } from "./settingsWriteHooks.ts"
 import {
   SettingsGroup,
@@ -91,8 +91,9 @@ function DeviceGlyph({ device }: { device: Device }) {
 function PreventSleepRow() {
   const { p } = useSettings()
   const { relay } = p
-  const ready = settingsCommandsReady(relay) && relay.browserOnline
-  const query = useSettingsCommand(relay, "get_prevent_sleep", ready, relay.selectedDeviceId ?? "")
+  const deviceKey = settingsFallbackDeviceIdOf(relay) ?? relay.selectedDeviceId ?? ""
+  const ready = settingsCommandsReady(relay, "get_prevent_sleep") && relay.browserOnline
+  const query = useSettingsCommand(relay, "get_prevent_sleep", ready, deviceKey)
   const sleep = usePreventSleepToggle(relay, ready, query)
   const sleepDesc =
     sleep.description === "在被控设备上生效，长任务过夜跑不会被系统睡眠打断" ? undefined : sleep.description

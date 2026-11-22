@@ -27,6 +27,7 @@ nvm_latest_node() {
   done | tail -n 1
 }
 
+nvm_dir=""
 node_bin=$(command -v node 2>/dev/null)
 if [ -z "$node_bin" ]; then
   nvm_dir=$(nvm_latest_node)
@@ -44,4 +45,19 @@ if [ -z "$node_bin" ]; then
   echo "[error] node not found: install Node.js 22+ or add it to PATH" >&2
   exit 127
 fi
+
+# launchd / cron 的 PATH 往往只有 /usr/bin:/bin，找不到 Homebrew 的 tmux 或 nvm 里的工具。
+prepend_path() {
+  [ -d "$1" ] || return 0
+  case ":${PATH:-}:" in
+    *":$1:"*) ;;
+    *) PATH="$1${PATH:+:$PATH}" ;;
+  esac
+}
+[ -n "$nvm_dir" ] || nvm_dir=$(nvm_latest_node)
+prepend_path /usr/local/bin
+prepend_path /opt/homebrew/bin
+[ -n "$nvm_dir" ] && prepend_path "$nvm_dir"
+export PATH
+
 exec "$node_bin" "$(dirname "$self")/device.cjs" "$@"

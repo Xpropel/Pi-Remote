@@ -704,7 +704,12 @@ export class ViewerIdentityCore {
    */
   async signAdminFrame<T extends Record<string, unknown>>(frame: T): Promise<T> {
     if (!this.identity?.registered || !this.identity.admin) return frame
-    const stamped = { ...frame, adminBy: this.identity.viewerId }
+    const adminTs = typeof frame.adminTs === "number" && Number.isFinite(frame.adminTs) ? frame.adminTs : Date.now()
+    const adminNonce =
+      typeof frame.adminNonce === "string" && frame.adminNonce.length >= 8 && frame.adminNonce.length <= 128
+        ? frame.adminNonce
+        : bytesToHex(this.platform.randomBytes(16))
+    const stamped = { ...frame, adminBy: this.identity.viewerId, adminTs, adminNonce }
     const signature = await this.platform.subtle.sign(
       { name: "ECDSA", hash: "SHA-256" },
       this.identity.signKey,

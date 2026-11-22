@@ -283,10 +283,10 @@ async function attachWindow(relay, device) {
   return w;
 }
 
-async function tokenViewer(relay) {
+async function tokenViewer(relay, caps = []) {
   const v = client(relay.viewerPort);
   await v.opened;
-  v.send({ type: "auth", role: "viewer", token: VIEWER_TOKEN, proto: 4, caps: [] });
+  v.send({ type: "auth", role: "viewer", token: VIEWER_TOKEN, proto: 4, caps });
   const res = await v.type("auth_result");
   assert.equal(res.ok, true, JSON.stringify(res));
   return v;
@@ -315,7 +315,7 @@ test("stage3-archive ws: a sealed archive survives store + broadcast + replay by
   const DEV = "dev-arch-ws";
   const win = await attachWindow(relay, { id: DEV, name: "Linux", platform: "linux", projects: [] });
   t.after(() => win.close());
-  const v1 = await tokenViewer(relay);
+  const v1 = await tokenViewer(relay, ["crypto.content"]);
   t.after(() => v1.close());
 
   const sealed = sealedSample();
@@ -335,7 +335,7 @@ test("stage3-archive ws: a sealed archive survives store + broadcast + replay by
   assert.equal(opened.firstMessage, FIRST);
 
   // A viewer that arrives later is served the same sealed body by replay.
-  const v2 = await tokenViewer(relay);
+  const v2 = await tokenViewer(relay, ["crypto.content"]);
   t.after(() => v2.close());
   const replayed = await v2.type("session_archive", (f) => f.session && f.session.id === sealed.id);
   assert.equal(JSON.stringify(replayed.session), sentJson, "the replayed body is byte-identical");

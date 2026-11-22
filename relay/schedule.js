@@ -678,6 +678,7 @@ class ScheduleEngine {
       } else {
         this._fail(entry, settledAt, (outcome && outcome.error) || "投递失败");
       }
+      this._changed();
     };
     try {
       this.host.deliver(room, entry, fireNo, done);

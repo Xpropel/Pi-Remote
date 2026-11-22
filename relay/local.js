@@ -1055,9 +1055,31 @@ function startLocalServer(config, rooms, store, relayContext, onListening, onErr
     }
   };
 
+  const expirePendingPair = (entry) => {
+    const pendingWs = entry && entry.pending && entry.pending.ws;
+    if (pendingWs && pendingWs.readyState === 1) {
+      send(pendingWs, { type: "pair_expired" }, config);
+      try { pendingWs.close(1000, "pair expired"); } catch {}
+    }
+  };
+
+  const rearmAuthTimer = (socket) => {
+    const st = socket._state;
+    if (!st || st.authed || st.authTimer) return;
+    const timer = setTimeout(() => {
+      if (!st.authed) {
+        send(socket, errorFrame("auth_timeout", "10 秒内未完成认证"), config);
+        try { socket.close(4001, "auth timeout"); } catch {}
+      }
+    }, 10000);
+    timer.unref();
+    st.authTimer = timer;
+  };
+
   /** 配对：未鉴权连接的第一帧。校验配对码 → 签发设备令牌（只存 hash）→ 回 pair_result 后关闭连接 */
   const handlePair = (socket, frame, source) => {
     clearTimeout(socket._state.authTimer);
+    socket._state.authTimer = null;
     const reply = (resultFrame) => {
       send(socket, resultFrame, config);
       try { socket.close(1000, "pair done"); } catch {}
@@ -1067,11 +1089,13 @@ function startLocalServer(config, rooms, store, relayContext, onListening, onErr
     if (pairSourceBlocked(relayContext.pairFailures, source, now)) return fail("rate_limited", "配对尝试太频繁，请一分钟后再试");
     const code = normalizePairCode(frame.code);
     const entry = code ? relayContext.pairCodes.get(code) : null;
-    if (!entry || entry.expiresAt <= now) {
+    if (!entry || entry.pending || entry.expiresAt <= now) {
       notePairFailure(relayContext.pairFailures, source, now);
-      if (entry) relayContext.pairCodes.delete(code);
-      log("配对失败:", source, entry ? "配对码过期" : "配对码无效");
-      return fail(entry ? "pair_expired" : "pair_invalid");
+      // C-1: pending QR-link codes require admin approval via pair_approve and
+      // must NEVER be redeemed OR deleted by an unauthenticated pair frame.
+      if (entry && !entry.pending) relayContext.pairCodes.delete(code);
+      log("配对失败:", source, !entry ? "配对码无效" : entry.pending ? "待链接码不接受 pair 核销" : "配对码过期");
+      return fail(entry && !entry.pending ? "pair_expired" : "pair_invalid");
     }
     const cleaned = cleanPairDevice(frame.device, entry.name);
     if (!cleaned) {
@@ -1105,10 +1129,24 @@ function startLocalServer(config, rooms, store, relayContext, onListening, onErr
    * 连接不关——出示端可以改正后在本连接重试。
    */
   const handlePairRequest = (socket, frame, source) => {
-    clearTimeout(socket._state.authTimer);
-    const fail = (code, error) => send(socket, { type: "pair_request_result", ok: false, code, error: error || PROTOCOL.errors[code].message }, config);
+    const fail = (code, error, { close = false } = {}) => {
+      send(socket, { type: "pair_request_result", ok: false, code, error: error || PROTOCOL.errors[code].message }, config);
+      const st = socket._state;
+      if (!st) return;
+      st.pairReqFails = (st.pairReqFails || 0) + 1;
+      if (st.pairExpireTimer) {
+        clearTimeout(st.pairExpireTimer);
+        st.pairExpireTimer = null;
+      }
+      if (close || st.pairReqFails >= 5) {
+        if (st.authTimer) { clearTimeout(st.authTimer); st.authTimer = null; }
+        try { socket.close(4003, "pair request failed"); } catch {}
+      } else {
+        rearmAuthTimer(socket);
+      }
+    };
     const now = Date.now();
-    if (pairSourceBlocked(relayContext.pairFailures, source, now)) return fail("rate_limited", "配对尝试太频繁，请一分钟后再试");
+    if (pairSourceBlocked(relayContext.pairFailures, source, now)) return fail("rate_limited", "配对尝试太频繁，请一分钟后再试", { close: true });
     // 一条连接只挂一个待链接条目：重复申请先撤旧码，免得一个终端占着多个码位
     dropPairPending(socket);
     const cleaned = cleanPairDevice(frame.device, "");
@@ -1116,7 +1154,12 @@ function startLocalServer(config, rooms, store, relayContext, onListening, onErr
       notePairFailure(relayContext.pairFailures, source, now);
       return fail("bad_args", "设备信息不完整：需要 name、platform，id 只能用字母数字和 ._-");
     }
-    for (const [code, entry] of relayContext.pairCodes) if (entry.expiresAt <= now) relayContext.pairCodes.delete(code);
+    for (const [code, entry] of relayContext.pairCodes) {
+      if (entry.expiresAt <= now) {
+        relayContext.pairCodes.delete(code);
+        expirePendingPair(entry);
+      }
+    }
     if (relayContext.pairCodes.size >= PAIR_CODES_MAX) return fail("rate_limited", "未使用的配对码太多，等旧的过期后再生成");
     // 带 keys = 密钥配对（阶段 1）：pop 签的是裸码、码在申请帧到达前 relay 还没生成——
     // 所以带钥申请必须自带配对码（设备生成并签名），relay 验 pop 后采用该码；
@@ -1137,7 +1180,8 @@ function startLocalServer(config, rooms, store, relayContext, onListening, onErr
     } else {
       code = newPairCode(relayContext.pairCodes);
     }
-    const expiresAt = now + (config.pairCodeTtlMs || PROTOCOL.limits.pairCodeTtlMs);
+    const ttlMs = config.pairCodeTtlMs || PROTOCOL.limits.pairCodeTtlMs;
+    const expiresAt = now + ttlMs;
     // 账号只认 relay 配置：设备侧申请不能指定账号，也不采信客户端上报的 accountId
     const accountId = normalizeAccount(config.accountId);
     // 重新配对时 attach 会带上 .env 里的旧设备令牌：先存进 pending，approve 签发前由共用段核验
@@ -1146,6 +1190,24 @@ function startLocalServer(config, rooms, store, relayContext, onListening, onErr
     // cross-module shape and must stay `ws` even though the local socket variable is named `socket`.
     const pending = { ws: socket, device: cleaned, deviceToken: presentedToken };
     if (keys) pending.keys = { signPub: keys.signPub, boxPub: keys.boxPub };
+    // C-1: only clear authTimer after all checks pass, and bound the waiting
+    // socket lifetime with pairExpireTimer (TTL + grace so lookup still sees pair_expired).
+    clearTimeout(socket._state.authTimer);
+    socket._state.authTimer = null;
+    if (socket._state.pairExpireTimer) clearTimeout(socket._state.pairExpireTimer);
+    const expireGraceMs = Math.max(5000, Math.min(ttlMs, 30000));
+    socket._state.pairExpireTimer = setTimeout(() => {
+      if (socket._state) socket._state.pairExpireTimer = null;
+      const cur = relayContext.pairCodes.get(code);
+      if (cur && cur.pending && cur.pending.ws === socket && cur.expiresAt <= Date.now()) {
+        relayContext.pairCodes.delete(code);
+        expirePendingPair(cur);
+      } else if (socket._state && !socket._state.authed && socket.readyState === 1) {
+        send(socket, { type: "pair_expired" }, config);
+        try { socket.close(1000, "pair expired"); } catch {}
+      }
+    }, ttlMs + expireGraceMs);
+    socket._state.pairExpireTimer.unref();
     relayContext.pairCodes.set(code, { accountId, name: cleaned.name, expiresAt, pending });
     const digits = keys ? pairCheckDigitsV2(code, keys.signPub, keys.boxPub) : pairCheckDigits(code);
     // 日志不打印码本身（与 pair_create 同口径）；核对字是派生值，可以记
@@ -1549,7 +1611,8 @@ function startLocalServer(config, rooms, store, relayContext, onListening, onErr
             }
             if (!fromWindow && !fromRoom) return;
             const body = storeSessionArchive(dev, frame.session);
-            if (body) broadcastSessionArchive(rooms, deviceId, body, config);
+            const archiveAccountId = (dev && dev.accountId) || boundAccount(index, devices, deviceId, config.accountId);
+            if (body) broadcastSessionArchive(rooms, deviceId, body, config, archiveAccountId);
             break;
           }
           case "room_register": {
@@ -1568,10 +1631,19 @@ function startLocalServer(config, rooms, store, relayContext, onListening, onErr
               mismatch(socket, "room_register", claimedDevice);
               return;
             }
+            const existing = rooms.peek(rid);
+            // H-5: prevent a bound device/account from hijacking another device's or account's room.
+            if (state.boundDeviceId && existing && existing.deviceId && existing.deviceId !== state.boundDeviceId) {
+              mismatch(socket, "room_register", claimedDevice);
+              return;
+            }
+            if (existing && existing.accountId && state.accountId && existing.accountId !== state.accountId) {
+              mismatch(socket, "room_register", claimedDevice);
+              return;
+            }
             if (!state.boundDeviceId) {
               // 已有房间按房间归属判断，新房间按上报的 deviceId 判断：两条路都不能碰已配对设备。
               // 用 peek 而不是 get：被拒绝的登记不该顺手创建一条离线房间。
-              const existing = rooms.peek(rid);
               const owner = (existing && existing.deviceId) || claimedDevice;
               if (legacyPaired(boundAccount(index, devices, owner, config.accountId), owner)) {
                 rejectLegacyPaired(socket, "room_register", owner);
@@ -1589,13 +1661,20 @@ function startLocalServer(config, rooms, store, relayContext, onListening, onErr
             // 同一 socket 改注册别的房间：先把旧房间下线，否则旧房间会变"永久在线"幽灵
             if (socket._room && socket._room !== room) {
               const old = socket._room;
-              old.local = null;
-              old.online = false;
-              // D-4: the idle window runs from when the session ended.
-              rooms.touch(old);
-              clearActive(old);
-              broadcast(old.viewers, { type: "room_offline", room: old.id }, config);
-              log("local 改注册房间，旧房间离线:", old.id);
+              // H-5: only mark old room offline if this socket still owns it; run
+              // full offline cleanup matching the close handler.
+              if (old.local === socket) {
+                old.local = null;
+                old.online = false;
+                // D-4: the idle window runs from when the session ended.
+                rooms.touch(old);
+                clearActive(old);
+                cancelResend(old);
+                broadcastClearedSessionState(old);
+                broadcastRoomWaiting(rooms, old, config);
+                broadcast(old.viewers, { type: "room_offline", room: old.id }, config);
+                log("local 改注册房间，旧房间离线:", old.id);
+              }
             }
             room.local = socket;
             room.lastLocal = socket;
@@ -1927,7 +2006,9 @@ function startLocalServer(config, rooms, store, relayContext, onListening, onErr
             // precedes any state change; migrateRoom applies the meta itself
             // once verification passes). Applying it here would flip a
             // still-plaintext room to enc on a refused migration.
-            if (declaresEnc && !frame.migration && store && typeof store.setEncMeta === "function") store.setEncMeta(room.id, snapEncDecl);
+            if (declaresEnc && !frame.migration && store && typeof store.setEncMeta === "function") {
+              if (store.setEncMeta(room.id, snapEncDecl)) evictIncapableViewers(room);
+            }
             if (frame.migration && store && typeof store.migrateRoom === "function") {
               // Encrypted-generation migration (design section 5): the store
               // verifies the trailer before touching the plaintext generation;
@@ -1956,8 +2037,10 @@ function startLocalServer(config, rooms, store, relayContext, onListening, onErr
               const info = store.info(room.id);
               if (!info.msgCount) {
                 cancelResend(room);
+                const emptyEncMeta = store.encInfo(room.id);
+                const emptyEncFields = emptyEncMeta ? { enc: 1, keyInfo: { ackFp: emptyEncMeta.ackFp || null, rckWrap: emptyEncMeta.rckWrap || null } } : {};
                 // E1: even an authoritative empty snapshot carries finals.
-                broadcast(room.viewers, snapshotFrame(room, snapshotBodyWithFinalFrames(snapshotBodyFrom({ rev: info.rev, seq: info.seq, truncated: false, items: [] }), room)), config);
+                broadcast(snapViewers(room), snapshotFrame(room, snapshotBodyWithFinalFrames(snapshotBodyFrom({ rev: info.rev, seq: info.seq, truncated: false, items: [], ...emptyEncFields }), room)), config);
                 log("空快照：本机确认会话还没有消息", room.id);
                 return;
               }
@@ -2106,10 +2189,18 @@ function startLocalServer(config, rooms, store, relayContext, onListening, onErr
             // 只接受该房间当前或上一任 local 的上报
             const room = rooms.peek(String(frame.room || ""));
             if (!room || (room.local !== socket && room.lastLocal !== socket)) return;
-            const event = { type: "remote_message_failed", text: String(frame.text || ""), error: String(frame.error || "消息未注入"), code: failureCode(frame.code), at: Date.now() };
+            const hasEncH = frame.enc === 1 && typeof frame.h === "string" && /^[0-9a-f]{64}$/.test(frame.h);
+            const event = hasEncH
+              ? { type: "remote_message_failed", enc: 1, h: frame.h, error: String(frame.error || "消息未注入"), code: failureCode(frame.code), at: Date.now() }
+              : { type: "remote_message_failed", text: String(frame.text || ""), error: String(frame.error || "消息未注入"), code: failureCode(frame.code), at: Date.now() };
             const cid = cleanCid(frame.cid);
             if (cid) event.cid = cid;
-            try { if (store.markRemoteFailed(room.id, event.text, cid)) rooms.invalidate(room.id); } catch {}
+            try { if (store.markRemoteFailed(room.id, hasEncH ? null : event.text, cid, hasEncH ? frame.h : null)) rooms.invalidate(room.id); } catch {}
+            // M-5: notify schedule engine on top-level remote_message_failed just
+            // like the event path does, so schedules stop when delivery fails during switch.
+            if (cid && room._scheduleRef && room._scheduleRef.engine) {
+              try { room._scheduleRef.engine.noteRemoteFailed(cid, event.error); } catch {}
+            }
             // E1: same per-room finals table as the event path, so a
             // re-subscribing viewer settles this cid from its snapshot.
             if (cid) {
@@ -2118,7 +2209,7 @@ function startLocalServer(config, rooms, store, relayContext, onListening, onErr
                 rooms.invalidate(room.id);
               } catch (finalRecordError) { log("终局帧记录失败:", finalRecordError.message); }
             }
-            broadcast(room.viewers, { type: "room_event", room: room.id, event }, config);
+            broadcast(snapViewers(room), { type: "room_event", room: room.id, event }, config);
             break;
           }
           case "room_closed": {
@@ -2207,7 +2298,7 @@ function startLocalServer(config, rooms, store, relayContext, onListening, onErr
               return;
             }
             const accountId = state.accountId || boundAccount(index, devices, state.boundDeviceId, config.accountId);
-            ackTrackerOf(relayContext).report(accountId, "device:" + state.boundDeviceId, frame.ackFp, (frame) => send(socket, frame, config));
+            ackTrackerOf(relayContext).report(accountId, "device:" + state.boundDeviceId + "#" + state.connId, frame.ackFp, (reportFrame) => send(socket, reportFrame, config));
             break;
           }
           case "key_update": {
@@ -2267,8 +2358,12 @@ function startLocalServer(config, rooms, store, relayContext, onListening, onErr
     socket.on("close", () => {
       // A disconnected keyed end no longer counts in ackFp reconciliation.
       const cs = socket._state;
-      if (cs && cs.authed && cs.auth === "key" && cs.boundDeviceId) {
-        try { ackTrackerOf(relayContext).forget(cs.accountId || "", "device:" + cs.boundDeviceId); } catch {}
+      if (cs) {
+        if (cs.authTimer) { clearTimeout(cs.authTimer); cs.authTimer = null; }
+        if (cs.pairExpireTimer) { clearTimeout(cs.pairExpireTimer); cs.pairExpireTimer = null; }
+        if (cs.authed && cs.auth === "key" && cs.boundDeviceId) {
+          try { ackTrackerOf(relayContext).forget(cs.accountId || "", "device:" + cs.boundDeviceId + "#" + cs.connId); } catch {}
+        }
       }
       // 二维码待链接码随出示连接生死：连接一断，pending 条目立即作废（手机再扫只会得到 pair_invalid）
       dropPairPending(socket);

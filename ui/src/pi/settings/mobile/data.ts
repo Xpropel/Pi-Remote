@@ -22,8 +22,8 @@ export interface HostCommandState<T = unknown> {
 }
 
 /** 设置 / 主机只读命令是否可跑（支持活跃房间 + attach 设备级回落）。 */
-export function hostCommandsReady(relay: SettingsRelayLike): boolean {
-  return settingsCommandsReady(relay)
+export function hostCommandsReady(relay: SettingsRelayLike, command?: string): boolean {
+  return settingsCommandsReady(relay, command)
 }
 
 function commandErrorText(error: unknown): string {
@@ -43,8 +43,8 @@ export function useHostCommand(
 ): HostCommandState {
   const relayRef = useRef(relay)
   relayRef.current = relay
-  const canRun = Boolean(command && enabled && relay && settingsCommandsReady(relay))
-  const deviceKey = relay ? (relay.selectedDeviceId ?? settingsFallbackDeviceIdOf(relay) ?? "") : ""
+  const canRun = Boolean(command && enabled && relay && settingsCommandsReady(relay, command))
+  const deviceKey = relay ? (settingsFallbackDeviceIdOf(relay) ?? relay.selectedDeviceId ?? "") : ""
   const [nonce, setNonce] = useState(0)
   const [state, setState] = useState<{ phase: HostCommandPhase; data: unknown; error: string; sig: string }>({
     phase: canRun ? "loading" : "idle",

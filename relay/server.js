@@ -29,9 +29,9 @@ const fs = require("node:fs");
 const path = require("node:path");
 const { RoomStore } = require("./store");
 const { AccountIndex } = require("./index");
-const { setQuiet, log } = require("./util");
+const { setQuiet, log, safeId } = require("./util");
 const { LOG_DIR, DEFAULT_CONFIG, loadConfig, normalizeAccount } = require("./config");
-const { RELAY_VERSION } = require("./wire");
+const { RELAY_VERSION, send } = require("./wire");
 const { PAIR_FAIL_WINDOW_MS, requestSource } = require("./pairing");
 const { commandTimeoutMs, pruneDedupe } = require("./commands");
 const { normalizePlatform, normPath, cwdAllowed, cleanProjects, buildDeviceList } = require("./devices");
@@ -324,8 +324,18 @@ function startRelay(overrides = {}) {
             return storeLastActivity != null && storeLastActivity > Date.now() - config.roomIdleEvictMs;
           });
           pruneDedupe(rooms, config);
-          for (const [code, pairEntry] of relayContext.pairCodes) if (pairEntry.expiresAt <= Date.now()) relayContext.pairCodes.delete(code);
-          for (const [source, failureTimes] of relayContext.pairFailures) if (failureTimes[failureTimes.length - 1] <= Date.now() - PAIR_FAIL_WINDOW_MS) relayContext.pairFailures.delete(source);
+          const sweepNow = Date.now();
+          for (const [code, pairEntry] of relayContext.pairCodes) {
+            if (pairEntry.expiresAt <= sweepNow) {
+              relayContext.pairCodes.delete(code);
+              const pendingWs = pairEntry && pairEntry.pending && pairEntry.pending.ws;
+              if (pendingWs && pendingWs.readyState === 1) {
+                send(pendingWs, { type: "pair_expired" }, config);
+                try { pendingWs.close(1000, "pair expired"); } catch {}
+              }
+            }
+          }
+          for (const [source, failureTimes] of relayContext.pairFailures) if (failureTimes[failureTimes.length - 1] <= sweepNow - PAIR_FAIL_WINDOW_MS) relayContext.pairFailures.delete(source);
           if (evictedRooms || evictedStoreEntries) log("内存淘汰：房间", evictedRooms, "个，存储热缓存", evictedStoreEntries, "个");
         }, Math.min(config.storeIdleEvictMs, 10 * 60 * 1000));
         evictTimer.unref();
@@ -397,6 +407,87 @@ function warnMissingWebRoot(config, logger = log) {
   return false;
 }
 
+/* ---------------- 保留期清理（M-1：支持分组子目录与分段文件） ----------------
+ * 递归扫描 dataDir（跳过隐藏/锁文件、符号链接与 accountsDir），识别平铺与分组目录中的
+ * `<roomId>.jsonl` 与 `<roomId>.NNNN.jsonl`，按逻辑 roomId 汇总全部段/现役段里最新的
+ * mtimeMs；仅当整房超期且非在线/非观看/非近期活跃时调用 store.drop(id) 与 rooms.map.delete(id)，
+ * 并尽力清理已空的分组子目录。
+ */
+function sweepExpiredRooms({ dataDir, accountsDir, retentionDays, rooms, store, now = Date.now(), dropRoom }) {
+  const cutoff = now - retentionDays * 86400 * 1000;
+  const resolvedDataDir = path.resolve(String(dataDir || ""));
+  const resolvedAccountsDir = accountsDir
+    ? path.resolve(String(accountsDir))
+    : (path.basename(resolvedDataDir) === "rooms"
+        ? path.join(path.dirname(resolvedDataDir), "accounts")
+        : path.join(resolvedDataDir, "accounts"));
+  const roomLatestMtime = new Map(); // roomId -> latest mtimeMs across active + sealed segments
+  const visitedSubdirs = []; // collected top-down for bottom-up empty dir cleanup
+
+  const walk = (dir) => {
+    let entries;
+    try {
+      entries = fs.readdirSync(dir, { withFileTypes: true });
+    } catch {
+      return;
+    }
+    for (const entry of entries) {
+      if (!entry.name || entry.name.startsWith(".")) continue;
+      const fullPath = path.join(dir, entry.name);
+      if (entry.isDirectory()) {
+        if (path.resolve(fullPath) === resolvedAccountsDir) continue;
+        visitedSubdirs.push(fullPath);
+        walk(fullPath);
+        continue;
+      }
+      if (!entry.isFile() || !entry.name.endsWith(".jsonl")) continue;
+      const id = entry.name.replace(/(?:\.\d{4})?\.jsonl$/, "");
+      if (!safeId(id)) continue;
+      let fileStat;
+      try {
+        fileStat = fs.statSync(fullPath);
+      } catch {
+        continue;
+      }
+      const prev = roomLatestMtime.get(id);
+      if (prev === undefined || fileStat.mtimeMs > prev) roomLatestMtime.set(id, fileStat.mtimeMs);
+    }
+  };
+
+  let removed = 0;
+  try {
+    walk(resolvedDataDir);
+    for (const [id, latestMtimeMs] of roomLatestMtime) {
+      if (latestMtimeMs >= cutoff) continue;
+      // 只读不刷新活跃度：在线或近期真实活跃的房间才保护
+      const r = rooms.peek(id);
+      if (r && (r.online || r.viewers.size || (r.lastActivity || 0) > cutoff)) continue;
+      const storeLast = store && typeof store.lastActivityOf === "function" ? store.lastActivityOf(id) : null;
+      if (storeLast != null && storeLast > cutoff) continue;
+      if (typeof dropRoom === "function") {
+        dropRoom(id, r);
+      } else {
+        if (r) cancelResend(r);
+        store.drop(id);
+        rooms.map.delete(id);
+      }
+      removed++;
+      log("保留期清理:", id);
+    }
+    if (removed > 0) {
+      for (let i = visitedSubdirs.length - 1; i >= 0; i--) {
+        const sub = visitedSubdirs[i];
+        try {
+          if (fs.readdirSync(sub).length === 0) fs.rmdirSync(sub);
+        } catch {}
+      }
+    }
+  } catch (sweepError) {
+    log("保留期清理异常:", sweepError.message);
+  }
+  return removed;
+}
+
 /* ---------------- main ---------------- */
 async function main() {
   // 进程级逃逸兜底最先装：启动阶段（loadConfig/建目录/监听）抛出的异常也要留下日志、
@@ -434,32 +525,22 @@ async function main() {
   process.on("SIGTERM", () => shutdown("SIGTERM"));
 
   // 保留期清理：超期房间文件删除（防磁盘无限增长）
-  const sweep = () => {
-    const cutoff = Date.now() - cfg.retentionDays * 86400 * 1000;
-    try {
-      for (const fileName of fs.readdirSync(cfg.dataDir)) {
-        if (!fileName.endsWith(".jsonl")) continue;
-        const filePath = path.join(cfg.dataDir, fileName);
-        const fileStat = fs.statSync(filePath);
-        if (fileStat.mtimeMs < cutoff) {
-          const id = fileName.replace(/\.jsonl$/, "");
-          // 只读不刷新活跃度：在线或近期真实活跃的房间才保护
-          const r = rooms.peek(id);
-          if (r && (r.online || r.viewers.size || (r.lastActivity || 0) > cutoff)) continue;
-          // 与 close 路径一致：删掉内存房间前先收掉 resend 兜底定时器，避免定时器晚到访问已删除房间。
-          if (r) cancelResend(r);
-          store.drop(id);
-          rooms.map.delete(id);
-          log("保留期清理:", fileName);
-        }
-      }
-    } catch (sweepError) {
-      log("保留期清理异常:", sweepError.message);
-    }
-  };
+  const sweep = () => sweepExpiredRooms({
+    dataDir: cfg.dataDir,
+    accountsDir: relay.cfg && relay.cfg.accountsDir,
+    retentionDays: cfg.retentionDays,
+    rooms,
+    store,
+    dropRoom(id, r) {
+      // 与 close 路径一致：删掉内存房间前先收掉 resend 兜底定时器，避免定时器晚到访问已删除房间。
+      if (r) cancelResend(r);
+      store.drop(id);
+      rooms.map.delete(id);
+    },
+  });
   sweep();
   setInterval(sweep, 24 * 3600 * 1000).unref();
 }
 
 if (require.main === module) main();
-module.exports = { main, startRelay, warnMissingWebRoot, loadConfig, commandTimeoutMs, shrinkImagesDeep, normalizePlatform, normPath, cwdAllowed, cleanProjects, requestSource, DEFAULT_CONFIG, RELAY_VERSION };
+module.exports = { main, startRelay, sweepExpiredRooms, warnMissingWebRoot, loadConfig, commandTimeoutMs, shrinkImagesDeep, normalizePlatform, normPath, cwdAllowed, cleanProjects, requestSource, DEFAULT_CONFIG, RELAY_VERSION };

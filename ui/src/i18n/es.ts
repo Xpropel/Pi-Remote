@@ -2584,4 +2584,13 @@ export const ES: Record<string, string> = {
   "、": ",",
   "「": "«",
   "」": "»",
+  "还有 {0} 项没有传过来，请在电脑上选": "No se enviaron {0} opciones más; selecciónalas en el equipo",
+  "隐藏令牌": "Ocultar token",
+  "输入查看端 token。token 只存在这个浏览器里。": "Introduce el token de visor. El token solo se guarda en este navegador.",
+  "允许向工作区外执行 {0}？": "¿Permitir {0} fuera del espacio de trabajo?",
+  "超时时间需为整数（100 - 600,000 毫秒）": "El tiempo de espera debe ser un entero (100 - 600,000 ms)",
+  "无法保存设置，请允许浏览器存储。": "No se pudieron guardar los ajustes. Permite el almacenamiento del navegador.",
+  "{0}月{1}日 {2}:{3}": "{1}/{0} {2}:{3}",
+  "从 {0} 起累计到今天的 {1}总量：{2}": "Total acumulado de {1} desde {0} hasta hoy: {2}",
+  "近一年共使用 {0} Token · 其中 {1} 月占 {2}": "Usado {0} tokens en el último año · El mes {1} representa {2}",
 }

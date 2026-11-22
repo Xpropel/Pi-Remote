@@ -213,7 +213,11 @@ test("手机产品模式改读新界面：安全区 env()、100vh → 100dvh 回
   assert.match(piTheme, /height:\s*100vh;/)
   assert.match(piTheme, /@supports \(height: 100dvh\)/)
   assert.doesNotMatch(piTheme, /100svh|100lvh/, "不得用 svh/lvh 做手机根节点高度")
-  assert.doesNotMatch(piTheme, /touch-action:\s*none/, "不得全局 touch-action:none")
+  const touchNoneRules = [...piTheme.matchAll(/([^{}]+)\{([^{}]*touch-action\s*:\s*none[^{}]*)\}/g)]
+  for (const [, sel] of touchNoneRules) {
+    const trimmed = sel.trim()
+    assert.doesNotMatch(trimmed, /(?:^|,)\s*(?:html|body|\*|:root|\[data-pi-root\])\s*(?:$|,)/, `不得全局 touch-action:none (${trimmed})`)
+  }
   assert.match(piTheme, /--cw-pi-topbar-h-phone:\s*52px;/)
   assert.match(piTheme, /--cw-pi-row-h-phone:\s*52px;/)
   assert.match(piTheme, /prefers-reduced-motion/)

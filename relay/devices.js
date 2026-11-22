@@ -28,16 +28,50 @@ function normalizePlatform(value) {
  * macOS（APFS 默认）不分大小写；Linux 等区分大小写。平台未知（老设备）沿用最宽松的旧规则。
  */
 function normPath(rawPath, platform = "") {
-  const posix = POSIX_PLATFORMS.has(platform);
+  const plat = normalizePlatform(platform);
+  const posix = POSIX_PLATFORMS.has(plat);
   let normalized = String(rawPath || "");
+  if (!normalized) return "";
   if (!posix) normalized = normalized.replace(/\\/g, "/");
-  // 根目录不能归一成空串：POSIX 的 "/" 去掉末尾斜杠后是 ""，会让 cwdAllowed(["/"], "/")
-  // 与 underRoots(["/"], "/tmp/x") 永远为 false（报告 relay 低-26）。
-  // Windows 盘根 "C:/" 去斜杠后是 "c:"，前缀判断会补成 "c:/"，本来就能匹配，保持原样。
-  const rooted = normalized.startsWith("/");
-  normalized = normalized.replace(/\/+$/, "");
-  if (!normalized && rooted) normalized = "/";
-  return !posix || platform === "macos" ? normalized.toLowerCase() : normalized;
+  // 归一 . 与 .. 段，防 `cwd: "/allowed/../../etc"` 绕过前缀边界校验（M-3）；
+  // 同时保持 Windows 盘根 ("D:\" -> "d:")、UNC ("\\server\share\x\" -> "//server/share/x")
+  // 与 POSIX 根 ("/" -> "/") 的既有比较键完全一致。
+  const resolveSegments = (parts, clampRoot) => {
+    const stack = [];
+    for (const part of parts) {
+      if (!part || part === ".") continue;
+      if (part === "..") {
+        if (stack.length && stack[stack.length - 1] !== "..") stack.pop();
+        else if (!clampRoot) stack.push("..");
+      } else {
+        stack.push(part);
+      }
+    }
+    return stack;
+  };
+  let out;
+  if (!posix && /^\/\/[^/]/.test(normalized)) {
+    const parts = normalized.slice(2).split("/");
+    const host = parts[0] || "";
+    const share = parts.length > 1 && parts[1] ? parts[1] : "";
+    if (share) {
+      const rest = resolveSegments(parts.slice(2), true);
+      out = "//" + host + "/" + share + (rest.length ? "/" + rest.join("/") : "");
+    } else {
+      out = "//" + host;
+    }
+  } else if (!posix && /^[A-Za-z]:(?:\/|$)/.test(normalized)) {
+    const drive = normalized.slice(0, 2);
+    const rest = resolveSegments(normalized.slice(2).split("/"), true);
+    out = rest.length ? drive + "/" + rest.join("/") : drive;
+  } else if (normalized.startsWith("/")) {
+    const rest = resolveSegments(normalized.split("/"), true);
+    out = "/" + rest.join("/");
+  } else {
+    const rest = resolveSegments(normalized.split("/"), false);
+    out = rest.length ? rest.join("/") : ".";
+  }
+  return !posix || plat === "macos" ? out.toLowerCase() : out;
 }
 
 /**

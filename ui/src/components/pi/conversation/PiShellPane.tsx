@@ -27,8 +27,11 @@ type ShellOpenResult = {
   cols: number
   rows: number
   buffer: string
+  seq?: number
   reused?: boolean
 }
+
+const MAX_PENDING_SHELL_EVENTS = 256
 
 type ShellStatus = "connecting" | "running" | "exited" | "error"
 
@@ -154,6 +157,10 @@ export function PiShellPane({
       if (ev.type === "shell_output") {
         if (ev.data) term.write(ev.data)
       } else if (ev.type === "shell_exit") {
+        openedShellId = null
+        shellIdRef.current = null
+        dataSub?.dispose()
+        dataSub = null
         setStatus("exited")
         setExitInfo({ code: ev.code, signal: ev.signal })
         const label = ev.code !== null ? `code ${ev.code}` : ev.signal ? `signal ${ev.signal}` : "closed"
@@ -164,6 +171,7 @@ export function PiShellPane({
     const unsubscribe = subscribeShellEvents((ev) => {
       if (disposed || (ev.roomId && ev.roomId !== roomId)) return
       if (!openedShellId) {
+        if (pendingEvents.length >= MAX_PENDING_SHELL_EVENTS) pendingEvents.shift()
         pendingEvents.push(ev)
         return
       }
@@ -294,19 +302,26 @@ export function PiShellPane({
         setStatus("running")
 
         if (res.buffer) term.write(res.buffer)
+        const baseSeq = typeof res.seq === "number" ? res.seq : null
         while (pendingEvents.length > 0) {
           const ev = pendingEvents.shift()
-          if (ev) applyEvent(ev)
+          if (!ev) continue
+          if (ev.type === "shell_output" && baseSeq !== null && typeof ev.seq === "number" && ev.seq <= baseSeq) {
+            continue
+          }
+          applyEvent(ev)
         }
 
-        dataSub = term.onData((data) => {
-          if (disposed || !openedShellId) return
-          void runCommand("shell_input", { shellId: openedShellId, data }).catch((err: unknown) => {
-            if (disposed) return
-            const msg = err instanceof Error ? err.message : "Shell input failed"
-            onNotifyRef.current?.(msg, "bad")
+        if (openedShellId) {
+          dataSub = term.onData((data) => {
+            if (disposed || !openedShellId) return
+            void runCommand("shell_input", { shellId: openedShellId, data }).catch((err: unknown) => {
+              if (disposed) return
+              const msg = err instanceof Error ? err.message : "Shell input failed"
+              onNotifyRef.current?.(msg, "bad")
+            })
           })
-        })
+        }
 
         rafId = window.requestAnimationFrame(() => {
           fitAndResize()
