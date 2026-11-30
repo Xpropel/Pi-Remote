@@ -1,4 +1,4 @@
-import { useMemo } from "react"
+import { useEffect, useMemo } from "react"
 import { PiPhonePage } from "@/components/pi/shared"
 import { PiDeviceHub } from "@/components/pi/shell"
 import type { PiTheme } from "@/components/pi/shared/viewport"
@@ -30,6 +30,12 @@ export function DeviceHubContainer(props: PiAppProps & { variant: PiVariant; the
     [relay.devices, relay.rooms, relay.sessionsByDevice],
   )
   const boot = bootViewOf(bootInputOf(relay, allSessions.length))
+
+  useEffect(() => {
+    if (!relay.authed || !relay.online) return
+    relay.refreshRemoteControllers?.()
+  }, [relay.authed, relay.online])
+
   const cards = useMemo(
     () =>
       deviceHubCardsOf({
@@ -113,6 +119,11 @@ export function DeviceHubContainer(props: PiAppProps & { variant: PiVariant; the
       bootKind={boot.kind}
       pairingSupported={relay.canManageDevices}
       cards={cards}
+      remoteControllers={relay.remoteControllers}
+      relayUrl={relay.relayUrl}
+      viewerToken={relay.token || ""}
+      onRefreshControllers={() => relay.refreshRemoteControllers?.()}
+      onNotify={(title) => relay.pushNotice({ level: "info", title })}
       onSelectDevice={selectDevice}
       onPairDevice={() => openPiDialog(p, { id: PI_UI_IDS.pairing })}
       onOpenSettings={() => {

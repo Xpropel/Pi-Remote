@@ -517,4 +517,26 @@ test("v2.2.2 version parity and two-part Devices page structure (Desktop & Mobil
   assert.ok(remoteSection.includes("qrToSvgDataUrl"));
   assert.ok(remoteSection.includes("renderQrToPngBlob"));
   assert.equal(/#[0-9a-fA-F]{3,8}|rgba?\(/.test(remoteSection), false);
+
+  // Device Center (PiDeviceHub) must also split cleanly into upper Pi hosts ("我的设备" + "添加设备")
+  // and lower Remote Controllers ("远程控制设备" + "添加控制设备" + QR share panel)
+  const hubSource = fs.readFileSync(path.join(REPO, "ui/src/components/pi/shell/PiDeviceHub.tsx"), "utf8");
+  const idxHubHosts = hubSource.indexOf("data-pi-hub-hosts");
+  const idxHubAdd = hubSource.indexOf("添加设备", idxHubHosts);
+  const idxHubRemote = hubSource.indexOf("<PiDeviceHubRemote", idxHubHosts);
+  assert.ok(idxHubHosts >= 0 && idxHubAdd > idxHubHosts && idxHubRemote > idxHubAdd);
+  assert.equal(/#[0-9a-fA-F]{3,8}|rgba?\(/.test(hubSource), false);
+
+  const hubRemote = fs.readFileSync(path.join(REPO, "ui/src/components/pi/shell/PiDeviceHubRemote.tsx"), "utf8");
+  assert.ok(hubRemote.includes("data-pi-hub-remote"));
+  assert.ok(hubRemote.includes("data-pi-hub-qr-panel"));
+  assert.ok(hubRemote.includes("远程控制设备"));
+  assert.ok(hubRemote.includes("添加控制设备"));
+  assert.ok(hubRemote.includes("qrToSvgDataUrl"));
+  assert.ok(hubRemote.includes("renderQrToPngBlob"));
+  assert.equal(/#[0-9a-fA-F]{3,8}|rgba?\(/.test(hubRemote), false);
+
+  const hubContainer = fs.readFileSync(path.join(REPO, "ui/src/pi/containers/DeviceHubContainer.tsx"), "utf8");
+  assert.ok(hubContainer.includes("refreshRemoteControllers"));
+  assert.ok(hubContainer.includes("remoteControllers={relay.remoteControllers}"));
 });
