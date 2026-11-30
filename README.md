@@ -4,39 +4,107 @@
 
 <h1 align="center">Pi-Remote</h1>
 
-<p align="center">Multi-device sync for the pi terminal: mirror a live session to the browser, view it, send messages, and run commands remotely.</p>
+<p align="center">Multi-device remote control & real-time sync for the <strong>pi</strong> coding agent — across Web, Android, and iOS.</p>
 
 <p align="center">
-  <a href="LICENSE"><img src="https://img.shields.io/github/license/Xpropel/Pi-Remote" alt="License"></a>
-  <a href="package.json"><img src="https://img.shields.io/badge/node-%3E%3D22.18-339933" alt="Node"></a>
-  <a href="https://github.com/Xpropel/Pi-Remote/stargazers"><img src="https://img.shields.io/github/stars/Xpropel/Pi-Remote" alt="Stars"></a>
+  <a href="https://github.com/Xpropel/Pi-Remote/tags"><img src="https://img.shields.io/github/v/tag/Xpropel/Pi-Remote?style=flat-square&label=version&logo=git&logoColor=white&color=047abd" alt="Version"></a>
+  <a href="https://github.com/Xpropel/Pi-Remote/stargazers"><img src="https://img.shields.io/github/stars/Xpropel/Pi-Remote?style=flat-square&logo=github&color=f59e0b" alt="Stars"></a>
+  <a href="https://github.com/Xpropel/Pi-Remote/network/members"><img src="https://img.shields.io/github/forks/Xpropel/Pi-Remote?style=flat-square&logo=github&color=6366f1" alt="Forks"></a>
+  <a href="https://github.com/Xpropel/Pi-Remote/commits/main"><img src="https://img.shields.io/github/last-commit/Xpropel/Pi-Remote?style=flat-square&logo=git&logoColor=white&color=10b981" alt="Last Commit"></a>
+  <a href="LICENSE"><img src="https://img.shields.io/github/license/Xpropel/Pi-Remote?style=flat-square&color=0ea5e9" alt="License"></a>
+  <a href="#contributing--community"><img src="https://img.shields.io/badge/PRs-welcome-10b981?style=flat-square&logo=githubsponsors&logoColor=white" alt="PRs Welcome"></a>
+</p>
+
+<p align="center">
+  <a href="#mobile-apps-android--ios"><img src="https://img.shields.io/badge/Android-Live%20Updates%20%C2%B7%20Fluid%20Cloud-3DDC84?style=flat-square&logo=android&logoColor=white" alt="Android App"></a>
+  <a href="#mobile-apps-android--ios"><img src="https://img.shields.io/badge/iOS-Dynamic%20Island%20%C2%B7%20SwiftPM-111827?style=flat-square&logo=apple&logoColor=white" alt="iOS App"></a>
+  <a href="#quick-start"><img src="https://img.shields.io/badge/Host-Windows%20%C2%B7%20macOS%20%C2%B7%20Linux-475569?style=flat-square&logo=gnubash&logoColor=white" alt="Host OS"></a>
+  <a href="#security-model"><img src="https://img.shields.io/badge/Security-E2EE%20%C2%B7%205m%20RAM%20Cache-7C3AED?style=flat-square&logo=letsencrypt&logoColor=white" alt="Security"></a>
+  <a href="#core-features"><img src="https://img.shields.io/badge/i18n-6%20Languages-0284C7?style=flat-square&logo=googletranslate&logoColor=white" alt="6 Languages"></a>
+</p>
+
+<p align="center">
+  <a href="package.json"><img src="https://img.shields.io/badge/Node.js-%3E%3D22.18-339933?style=flat-square&logo=nodedotjs&logoColor=white" alt="Node.js"></a>
+  <a href="ui/package.json"><img src="https://img.shields.io/badge/TypeScript-Strict-3178C6?style=flat-square&logo=typescript&logoColor=white" alt="TypeScript"></a>
+  <a href="ui/package.json"><img src="https://img.shields.io/badge/React%2019-Vite%208-0EA5E9?style=flat-square&logo=react&logoColor=white" alt="React 19 + Vite 8"></a>
+  <a href="ui/capacitor.config.ts"><img src="https://img.shields.io/badge/Capacitor-7-119EFF?style=flat-square&logo=capacitor&logoColor=white" alt="Capacitor 7"></a>
+  <a href="#how-it-works"><img src="https://img.shields.io/badge/Transport-WebSocket%20v4-F97316?style=flat-square&logo=socketdotio&logoColor=white" alt="WebSocket v4"></a>
 </p>
 
 <p align="center">English | <a href="README.zh-CN.md">简体中文</a></p>
 
-Pi-Remote attaches to a running pi session through pi's official extension API. It does not modify pi's source code and does not take over the terminal. The session stays in the local pi process at all times; the browser shows a real-time mirror of that session and can send messages and commands back to it, including switching models, changing the thinking level, compacting context, and navigating the session tree. The local side runs on Windows, macOS, and Linux, and several machines can be connected at the same time.
+Pi-Remote attaches to a running [pi](https://github.com/earendil-works/pi) session through pi's official extension API. It never modifies pi's source code and never hijacks your terminal. Your session stays in the local pi process on Windows, macOS, or Linux at all times, while your browser, Android app, or iPhone stays synced in real time — letting you read replies, inspect referenced files, answer model questions, switch models, run commands, and launch sessions across multiple machines.
 
-> **Relationship to pi**: Pi-Remote is a companion tool built for [pi](https://github.com/earendil-works/pi), Earendil's terminal coding agent, on pi's official extension API, for people who use pi. It is not a fork, variant, or replacement of pi: pi itself keeps running in the local terminal, and Pi-Remote only adds a remote mirror and control surface for it.
+> **Relationship to pi**: Pi-Remote is a companion tool built for [pi](https://github.com/earendil-works/pi), Earendil's terminal coding agent, using pi's official extension API. It is not a fork, variant, or replacement of pi — pi continues running in your local terminal while Pi-Remote adds a remote mirror and control surface.
 
 <p align="center">
-  <img src="assets/readme/design-single.png" alt="Pi-Remote UI design mockup" width="100%">
+  <img src="assets/readme/design-single.png" alt="Pi-Remote UI preview" width="100%">
 </p>
-<p align="center"><sub>UI design mockup: desktop on the left, mobile on the right.</sub></p>
+<p align="center"><sub>Desktop workspace on the left, mobile interface on the right.</sub></p>
 
-## Features
+---
 
-- **Live mirroring** — output, tool calls, and status changes in the terminal sync to the browser in real time, with incremental catch-up after a reconnect.
-- **Remote input** — send messages to the session from the browser. While pi is busy, messages can queue or steer, and delivery is confirmed.
-- **Remote commands** — switch model and thinking level, compact manually, create / fork / clone sessions, navigate the session tree, and inspect usage. Commands execute in the local pi process.
-- **Multiple devices** — several machines can share one relay. The UI lists each device, its online state, and its sessions, and can start a new session on a chosen device.
-- **QR device linking** — run `attach --link` on the machine that runs pi; the terminal and a local window show a QR code and a pairing code. Scan it with a phone, verify the device info and the 2-digit check code on the confirmation page, and approve with the admin token — the device token is then written to the local `.env` automatically. The manual pairing-code flow remains available.
-- **Serverless mode** — no cloud server required: the relay runs on your own computer (one-time `setup --local`), your phone connects over the LAN on the same Wi-Fi, and when you leave home you can turn on a Cloudflare Tunnel on demand and open a temporary public URL by QR code (the URL changes on every start, and closing the attach window stops everything).
-- **Desktop and mobile UI** — separate layouts for desktop and mobile in a Cursor-style interface, with light and dark themes (or follow the system).
-- **English and Simplified Chinese** — choose the interface language on the login screen or under **Settings → General → Interface language**, on desktop and mobile. The choice is saved in this browser; changing it reloads the page. Without a saved choice, Chinese-language browsers use Simplified Chinese and other browsers use English. Messages, code, device names, and original server errors remain unchanged.
-- **Usage visibility** — token and cost usage updates with the session and is shown in the UI status area.
-- **Connection gating** — a device is reachable only while its attach window is running. Closing the window disconnects it immediately.
+## Mobile Apps (Android & iOS)
 
-## How it works
+Pi-Remote now ships with **native Android and iOS Capacitor apps** alongside the responsive Web UI — bringing live task status right to your phone's Dynamic Island, Lock Screen, and status bar.
+
+### Android App (`android/`)
+
+<p>
+  <img src="https://img.shields.io/badge/Android%2016-API%2036%20Live%20Updates-3DDC84?style=flat-square&logo=android&logoColor=white" alt="Android 16 Live Updates">
+  <img src="https://img.shields.io/badge/Fluid%20Cloud-4--Stage%20Capsule-0EA5E9?style=flat-square" alt="Fluid Cloud">
+  <img src="https://img.shields.io/badge/Build-Zero%20Docker%20APK-475569?style=flat-square" alt="Zero Docker APK">
+</p>
+
+- **Live Updates & Fluid Cloud (Android 16 / API 36)** — Live status capsule (`Working` / `Thinking` / `Running` / `Worked`), 3-node task progress cards, live thinking preview, provider brand badges, and background keep-alive settings to prevent OS throttling.
+- **Multi-Server Profiles & Deep Links** — Save and switch between multiple relays (LAN, Cloudflare Tunnel, or self-hosted servers), with QR scanning and `pi-remote://` deep links.
+- **Native File Downloads** — Files opened from model replies can be saved straight to `Download/Pi-Remote/` via the built-in `PiFileSaverPlugin`.
+
+### iOS App (`ios/`)
+
+<p>
+  <img src="https://img.shields.io/badge/iOS-ActivityKit%20%C2%B7%20Dynamic%20Island-111827?style=flat-square&logo=apple&logoColor=white" alt="iOS Dynamic Island">
+  <img src="https://img.shields.io/badge/Packaging-SwiftPM%20%C2%B7%20Zero%20CocoaPods-F05138?style=flat-square&logo=swift&logoColor=white" alt="SwiftPM">
+  <img src="https://img.shields.io/badge/Install-Unsigned%20IPA%20%C2%B7%20Sideload%20Ready-6366F1?style=flat-square" alt="Unsigned IPA">
+</p>
+
+- **Dynamic Island & Lock Screen Live Activities** — Powered by `ActivityKit` + `PiLiveActivityExtension` (WidgetKit), showing real-time agent phase, active task progress, thinking snippet, and provider brand icon without unlocking or switching back to the app.
+- **Native File Export & Keyboard Polish** — Export remote files through the native iOS share sheet, plus WKWebView keyboard focus/resume polish and full iOS Safari PWA support.
+- **Zero CocoaPods & No Paid Developer Account Needed** — Built with Capacitor 7 + SwiftPM (`ios/App/CapApp-SPM`). Produces a clean unsigned `.ipa` ready for SideStore, AltStore, Sideloadly, TrollStore, or direct deployment via Xcode with a free Apple ID.
+
+### Building Mobile Apps Locally (No Docker Required)
+
+```bash
+# Prerequisites: Node >= 22.18, UI dependencies installed
+npm install
+npm --prefix ui install
+
+# Build Android APK (requires JDK 17/21 + Android SDK)
+# Output: dist/Pi-Remote-v<version>-android-debug.apk (pass --release for release APK)
+npm run build:android
+
+# Build unsigned iOS IPA on macOS (requires Xcode; pass --simulator for iOS Simulator)
+# Output: dist/Pi-Remote-v<version>-ios-unsigned.ipa
+npm run build:ios
+```
+
+---
+
+## Core Features
+
+- **Real-Time Mirroring & Remote Input** — Output, thinking, tool calls, diffs, and status changes sync live with incremental catch-up after disconnects. Queue or steer follow-up messages while pi is busy.
+- **Interactive Q&A & Approvals (`ask_user`)** — Answer model questions (single-select with inline custom input while keeping all options visible, multi-select, confirmations, free text) and tool approval prompts directly from web or mobile, including live hot-reclamation of open local prompts.
+- **Remote File Viewer with 5-Minute Ephemeral Cache** — Click Markdown links (`[label](path)`, `file:///...#L10-L20`), inline code paths with line ranges (`bridge.ts:160-170`), or bare file path mentions in model replies — including in archived / unloaded sessions:
+  - Line-range jump & highlight, Markdown Preview / Source toggle, animated file loading view, and one-click manual refresh.
+  - **Zero persistent file storage on the relay**: small referenced files (≤ 512 KB) are pre-uploaded asynchronously to a pure in-memory 5-minute TTL cache on the relay (never written to disk, automatically invalidated after `write`/`edit`, and disabled for E2EE rooms). Once expired (> 5 min), clicking immediately pulls the latest version from your machine (up to 5 MB).
+- **Smart Session & Model Defaults** — Existing sessions automatically resume with their last-used model and thinking level; new sessions use your configured default model. Manage providers, discover models from the host, and switch models/thinking levels remotely.
+- **Multi-Device, QR Linking & Serverless Mode** — Connect Windows, macOS, and Linux machines to one relay simultaneously. Link devices in seconds with `attach --link` QR codes, or run completely serverless via `setup --local` (LAN Wi-Fi + optional on-demand Cloudflare Tunnel).
+- **Interactive Shell & Scheduled Tasks** — Built-in interactive PTY shell (including E2EE shell support), remote bash, session tree / fork / clone / compact, inbox notifications, and scheduled messages.
+- **6 Languages & Adaptive Themes** — Simplified Chinese, English, Japanese, Korean, French, and Spanish, with light / dark / system themes across desktop, tablet, and mobile.
+
+---
+
+## How It Works
 
 <p align="center">
   <img src="assets/readme/how-it-works-en.png" alt="How Pi-Remote works" width="100%">
@@ -44,79 +112,98 @@ Pi-Remote attaches to a running pi session through pi's official extension API. 
 
 | Component | Location | Role |
 |---|---|---|
-| Sync extension | `extension/pi-remote-sync.ts` | Runs inside the pi process. Forwards session events, receives remote messages and commands and executes them locally, reconnects after drops |
-| Relay | `relay/` | Node service running on a server. Handles authentication, forwarding, and the device/session index. Holds no model credentials and no local files |
-| Web UI | `ui/` | Served by the relay. Renders the session stream, sends messages and commands, manages devices and sessions |
+| Sync extension | `extension/src/` → `extension/pi-remote-sync.ts` | Runs inside the local `pi` process. Streams session events, executes remote commands, handles interactive prompts, and pre-uploads referenced small files to the relay's 5-min ephemeral RAM cache |
+| Device attach daemon | `deploy/attach.cjs` & `deploy/lib/` | Keeps the device reachable, launches new sessions on demand, manages session archives, and serves `get_file` for archived/unloaded sessions inside allowed directories |
+| Relay server | `relay/` | Lightweight Node WebSocket relay handling auth, routing, device/session index, and a pure-RAM 5-minute ephemeral file cache (no model credentials, no persistent file storage) |
+| Web UI | `ui/` | Cursor-style desktop, tablet, and mobile interface built with React + Vite |
+| Mobile apps | `android/` & `ios/` | Native Capacitor wrappers adding Android 16 Live Updates / Fluid Cloud, iOS Dynamic Island Live Activities, multi-server profiles, and native file export |
 
-The full protocol definition is in [readyUI/data-interface.md](readyUI/data-interface.md).
+Full wire protocol details: [readyUI/data-interface.md](readyUI/data-interface.md).
 
-## Quick start
+---
 
-**Prerequisite: install pi on your device first.** Pi-Remote is a companion tool for [pi](https://github.com/earendil-works/pi) and does not include pi itself. Before using Pi-Remote, install pi on the machine you want to control and make sure it runs:
+## Quick Start
+
+**Prerequisite**: Install [pi](https://github.com/earendil-works/pi) first and verify it runs locally (`Node >= 22.18`):
 
 ```bash
 npm install -g @earendil-works/pi-coding-agent
 ```
 
-Requirements: Node ≥ 22.18.
+Run a complete local loop on one machine (no cloud server required):
 
-The following runs the full loop on one machine, no server involved:
-
-Windows:
+**Windows (PowerShell):**
 
 ```powershell
 npm install
-npm run relay          # 127.0.0.1:7001 (extension channel) and 7002 (web UI)
+npm run relay          # 127.0.0.1:7001 (extension) and 7002 (web UI)
 deploy\start-pi.cmd    # in a second terminal: start pi
 ```
 
-macOS / Linux:
+**macOS / Linux:**
 
 ```bash
 npm install
 npm run relay
 node deploy/setup.cjs ws://127.0.0.1:7001
-deploy/sync-extension.sh   # install the extension into ~/.pi/agent/extensions/
-deploy/attach.sh           # open the attach window; the device comes online
+deploy/sync-extension.sh   # install extension into ~/.pi/agent/extensions/
+deploy/attach.sh           # start attach window so the device comes online
 deploy/start-pi.sh         # in a second terminal: start pi
 ```
 
-Open `http://127.0.0.1:7002` and enter the viewer token from your `.env`.
+Open `http://127.0.0.1:7002` in your browser (or connect from the Android / iOS app) and enter the viewer token from your `.env`.
 
-For running the relay on a server (systemd setup, token management, troubleshooting), see [deploy/README.md](deploy/README.md). Alternatively, the relay runs as a single Docker Compose service — see [deploy/docker/README.md](deploy/docker/README.md).
+For production server deployment (systemd, reverse proxy, token management, troubleshooting), see [deploy/README.md](deploy/README.md) or [deploy/docker/README.md](deploy/docker/README.md).
 
-## Security model
+---
 
-- The extension and the web UI use separate tokens: a local token for the extension-to-relay channel and a viewer token for web login. Both configuration files are gitignored.
-- The extension channel (7001) binds to 127.0.0.1 by default. The web channel (7002) serves the page and WebSocket only; it exposes no file endpoints.
-- Anyone holding the viewer token can send messages to a session, and pi runs with tool permissions. Treat the token as a password. For access over the public internet, use a private network, a tunnel, or a TLS reverse proxy instead of exposing port 7002 directly.
-- Authenticated viewers have access to remote bash (working directory restricted to session directories and registered projects) and the interactive PTY shell (plaintext rooms only) by default. Both can be disabled locally via environment variables (`PI_REMOTE_ALLOW_BASH=0` for remote bash; `PI_REMOTE_DISABLE_SHELL=1` to disable both the interactive shell and remote bash).
-- Conversation content is not persisted by default. Persistence is opt-in, with a 30-day retention.
-- Accepted metadata-level plaintext: scheduled-message text is stored in plaintext in the relay's schedules file (mode 0600), and prompt commands cross the relay as plaintext command frames. The delivering side has to hold the text — the relay fires scheduled messages itself and has no room key — so this exception is accepted for a self-hosted, single-user relay. Room lists still never carry the full scheduled text, only a short preview.
+## Security Model
 
-## Known limitations
+- **Separated credentials**: Local extension channel (7001) and viewer channel (7002) use distinct tokens (plus optional Ed25519 device key auth & QR pairing). Secrets and `.env` files are gitignored.
+- **Strict path jail & ephemeral-only file relay**: `get_file` is strictly confined to the session's `cwd` (blocking `..` traversal and symlink escapes). The relay's 5-minute file cache stays strictly in memory, is never written to disk, expires automatically after 5 minutes, and is completely bypassed for E2EE encrypted rooms.
+- **Connection gating**: A device is only reachable while its attach window / extension is running.
+- **Local shell toggles**: Remote bash and interactive PTY shell can be disabled locally via `PI_REMOTE_ALLOW_BASH=0` or `PI_REMOTE_DISABLE_SHELL=1`.
+- **Single-user self-hosted design**: Anyone holding your viewer token can interact with your sessions; always protect public access with a private network, Cloudflare Tunnel, or TLS reverse proxy.
 
-- Long transcripts are not virtualized. The UI mounts the most recent 300 messages and loads older ones page by page.
-- The relay needs a server you manage (the local loop mode excepted).
-- Pi-Remote is designed for personal, single-user use. There is no multi-user permission system.
+---
 
-## Documentation
-
-- Deployment and troubleshooting: [deploy/README.md](deploy/README.md)
-- UI development: [ui/README.md](ui/README.md)
-- Sync protocol and command definitions: [readyUI/data-interface.md](readyUI/data-interface.md)
-- Terminal vs. remote capability inventory: [readyUI/pi-interface-inventory.md](readyUI/pi-interface-inventory.md)
-
-## Development
+## Development & Verification
 
 ```bash
 npm install
 npm --prefix ui install
-npm test              # unit and protocol tests; needs neither pi nor a model
+
+npm run build:extension    # assemble extension/pi-remote-sync.ts from extension/src/*.ts
+npm run check:extension    # verify extension bundle is up to date
+npm run check:js           # static syntax & reference guard for relay/deploy/scripts
+npm run check:tests        # verify all test files are registered
+npm run test:i18n          # verify 6-language i18n parity
+npm test                   # run full unit & protocol test suite
 cd ui && npx tsc -b && npm run build
 ```
 
-Make sure tests pass before submitting, and that the change contains no `.env` files, tokens, private keys, or real session content.
+---
+
+## Contributing & Community
+
+**Pi-Remote is evolving rapidly — we warmly welcome everyone to help improve and optimize this project together!**
+
+Whether you use Pi-Remote daily on your desktop, test the new **Android** and **iOS** apps on different devices, or have ideas to make remote coding smoother, your contributions make a huge difference:
+
+- **Bug reports & device feedback**: Open an [Issue](https://github.com/Xpropel/Pi-Remote/issues) — feedback on Android Live Updates / Fluid Cloud across ROMs, iOS Dynamic Island / sideloading, network edge cases, and UX rough edges is especially valuable.
+- **Pull Requests welcome**: Improvements to mobile native features, UI/UX polish, performance, security hardening, translations, or documentation are all appreciated.
+- **Before opening a PR**: Please run `npm test`, `npm run check:extension`, `npm run check:js`, `npm run test:i18n`, and `cd ui && npx tsc -b && npm run build`, and ensure no `.env`, tokens, private keys, or personal session files are included.
+
+If you find Pi-Remote helpful, feel free to star the repo, share ideas in Issues/Discussions, or jump in with a PR — let's build the best remote companion for `pi` together!
+
+---
+
+## Documentation
+
+- Deployment & troubleshooting: [deploy/README.md](deploy/README.md)
+- UI development: [ui/README.md](ui/README.md)
+- Sync protocol & command specs: [readyUI/data-interface.md](readyUI/data-interface.md)
+- Terminal vs. remote capability inventory: [readyUI/pi-interface-inventory.md](readyUI/pi-interface-inventory.md)
 
 ## Credits
 

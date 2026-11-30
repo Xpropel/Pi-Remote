@@ -4,36 +4,105 @@
 
 <h1 align="center">Pi-Remote</h1>
 
-<p align="center">pi 的多端同步工具：将会话从本机终端实时镜像到浏览器，远程查看、发消息、执行命令。</p>
+<p align="center">面向 <strong>pi</strong> 编码智能体的多端实时同步与远程控制台 —— 现已全面覆盖 Web、Android 与 iOS。</p>
 
 <p align="center">
-  <a href="LICENSE"><img src="https://img.shields.io/github/license/Xpropel/Pi-Remote" alt="License"></a>
-  <a href="package.json"><img src="https://img.shields.io/badge/node-%3E%3D22.18-339933" alt="Node"></a>
-  <a href="https://github.com/Xpropel/Pi-Remote/stargazers"><img src="https://img.shields.io/github/stars/Xpropel/Pi-Remote" alt="Stars"></a>
+  <a href="https://github.com/Xpropel/Pi-Remote/tags"><img src="https://img.shields.io/github/v/tag/Xpropel/Pi-Remote?style=flat-square&label=version&logo=git&logoColor=white&color=047abd" alt="Version"></a>
+  <a href="https://github.com/Xpropel/Pi-Remote/stargazers"><img src="https://img.shields.io/github/stars/Xpropel/Pi-Remote?style=flat-square&logo=github&color=f59e0b" alt="Stars"></a>
+  <a href="https://github.com/Xpropel/Pi-Remote/network/members"><img src="https://img.shields.io/github/forks/Xpropel/Pi-Remote?style=flat-square&logo=github&color=6366f1" alt="Forks"></a>
+  <a href="https://github.com/Xpropel/Pi-Remote/commits/main"><img src="https://img.shields.io/github/last-commit/Xpropel/Pi-Remote?style=flat-square&logo=git&logoColor=white&color=10b981" alt="Last Commit"></a>
+  <a href="LICENSE"><img src="https://img.shields.io/github/license/Xpropel/Pi-Remote?style=flat-square&color=0ea5e9" alt="License"></a>
+  <a href="#一起参与优化和改进"><img src="https://img.shields.io/badge/PRs-welcome-10b981?style=flat-square&logo=githubsponsors&logoColor=white" alt="PRs Welcome"></a>
+</p>
+
+<p align="center">
+  <a href="#手机端-appandroid--ios"><img src="https://img.shields.io/badge/Android-Live%20Updates%20%C2%B7%20%E6%B5%81%E4%BD%93%E4%BA%91-3DDC84?style=flat-square&logo=android&logoColor=white" alt="Android App"></a>
+  <a href="#手机端-appandroid--ios"><img src="https://img.shields.io/badge/iOS-%E7%81%B5%E5%8A%A8%E5%B2%9B%20%C2%B7%20SwiftPM-111827?style=flat-square&logo=apple&logoColor=white" alt="iOS App"></a>
+  <a href="#快速开始"><img src="https://img.shields.io/badge/%E4%B8%BB%E6%9C%BA%E7%AB%AF-Windows%20%C2%B7%20macOS%20%C2%B7%20Linux-475569?style=flat-square&logo=gnubash&logoColor=white" alt="主机端平台"></a>
+  <a href="#安全模型"><img src="https://img.shields.io/badge/%E5%AE%89%E5%85%A8-E2EE%20%C2%B7%205m%20%E5%86%85%E5%AD%98%E7%BC%93%E5%AD%98-7C3AED?style=flat-square&logo=letsencrypt&logoColor=white" alt="安全模型"></a>
+  <a href="#核心特性"><img src="https://img.shields.io/badge/i18n-6%20%E5%9B%BD%E8%AF%AD%E8%A8%80-0284C7?style=flat-square&logo=googletranslate&logoColor=white" alt="6 国语言"></a>
+</p>
+
+<p align="center">
+  <a href="package.json"><img src="https://img.shields.io/badge/Node.js-%3E%3D22.18-339933?style=flat-square&logo=nodedotjs&logoColor=white" alt="Node.js"></a>
+  <a href="ui/package.json"><img src="https://img.shields.io/badge/TypeScript-Strict-3178C6?style=flat-square&logo=typescript&logoColor=white" alt="TypeScript"></a>
+  <a href="ui/package.json"><img src="https://img.shields.io/badge/React%2019-Vite%208-0EA5E9?style=flat-square&logo=react&logoColor=white" alt="React 19 + Vite 8"></a>
+  <a href="ui/capacitor.config.ts"><img src="https://img.shields.io/badge/Capacitor-7-119EFF?style=flat-square&logo=capacitor&logoColor=white" alt="Capacitor 7"></a>
+  <a href="#工作原理"><img src="https://img.shields.io/badge/Transport-WebSocket%20v4-F97316?style=flat-square&logo=socketdotio&logoColor=white" alt="WebSocket v4"></a>
 </p>
 
 <p align="center"><a href="README.md">English</a> | 简体中文</p>
 
-Pi-Remote 通过 pi 官方扩展 API 接入正在运行的 pi 会话，不修改 pi 源码，不接管终端。会话始终由本机的 pi 进程持有；浏览器端看到的是同一会话的实时镜像，并可向该会话发送消息与命令，包括切换模型、调整思考级别、压缩上下文、管理会话树等。本机端支持 Windows、macOS 与 Linux，多台设备可同时接入。
+Pi-Remote 通过 [pi](https://github.com/earendil-works/pi) 官方扩展 API 接入正在运行的本机会话，不修改 pi 源码，也不接管本机终端。会话始终由你电脑（Windows / macOS / Linux）上的 pi 进程持有；你可以随时通过浏览器、Android App 或 iPhone App 实时查看输出、点击浏览模型引用的本地文件、回答模型提问、切换模型、执行命令以及管理多台设备上的会话。
 
-> **与 pi 的关系**：Pi-Remote 是为 [pi](https://github.com/earendil-works/pi)（Earendil 的终端编码智能体）开发的配套工具，基于 pi 官方扩展 API 构建，服务对象是 pi 的使用者。它不是 pi 的分支、变体或替代品：pi 本体始终在本机终端中运行，Pi-Remote 只为它增加远程镜像与操作入口。
+> **与 pi 的关系**：Pi-Remote 是为 [pi](https://github.com/earendil-works/pi)（Earendil 的终端编码智能体）开发的配套工具，基于 pi 官方扩展 API 构建，服务对象是 pi 的使用者。它不是 pi 的分支、变体或替代品：pi 本体始终在本机终端中运行，Pi-Remote 只为它提供跨端实时镜像与远程操作能力。
 
 <p align="center">
-  <img src="assets/readme/design-single.png" alt="Pi-Remote 界面设计稿" width="100%">
+  <img src="assets/readme/design-single.png" alt="Pi-Remote 界面预览" width="100%">
 </p>
-<p align="center"><sub>界面设计稿：左为桌面端，右为移动端。</sub></p>
+<p align="center"><sub>左为桌面端工作区，右为移动端界面。</sub></p>
 
-## 功能
+---
 
-- **实时镜像**：终端中的输出、工具调用与状态变化实时同步到浏览器，断线重连后按增量补齐。
-- **远程输入**：在浏览器中向会话发送消息；pi 忙碌时可选择排队或插队（steer），发送结果有确认回执。
-- **远程命令**：切换模型与思考级别、手动压缩、新建 / 分叉 / 克隆会话、会话树导航、查看用量等命令由本机 pi 执行后返回结果。
-- **多设备**：多台电脑可同时接入同一 relay，界面按设备展示在线状态与各自的会话列表，并可远程拉起某台设备上的新会话。
-- **扫码链接**：在运行 pi 的电脑上执行 `attach --link`，终端与本地窗口出示二维码和对照码；手机扫码后在确认页核对设备信息与 2 位核对字、经管理员批准即完成链接，设备令牌自动写入本机 `.env`。原手输配对码方式继续保留。
-- **免服务器模式**：没有云服务器也能用——relay 直接跑在自己的电脑上（`setup --local` 一次配好），同一 Wi-Fi 下手机局域网直连；出门时按需开启 Cloudflare 隧道，扫码打开临时公网网址即可（每次开启网址会更换，关掉 attach 窗口即全部停止）。
-- **双端界面**：桌面与移动两种布局；Cursor 风格界面，浅色 / 深色主题（也可跟随系统）。
-- **用量可见**：Token 与费用用量随会话实时更新，显示在界面状态区。
-- **连接门控**：设备仅在 attach 窗口运行期间上线，窗口关闭即断开，远程无法再触达本机。
+## 手机端 App（Android & iOS）
+
+除了自适应桌面与移动浏览器，Pi-Remote 现已正式推出 **Android 与 iOS 原生封装 App**（基于 Capacitor 7），把智能体的实时工作状态直接带到灵动岛、锁屏与状态栏。
+
+### Android 版（`android/`）
+
+<p>
+  <img src="https://img.shields.io/badge/Android%2016-API%2036%20Live%20Updates-3DDC84?style=flat-square&logo=android&logoColor=white" alt="Android 16 Live Updates">
+  <img src="https://img.shields.io/badge/%E6%B5%81%E4%BD%93%E4%BA%91-%E5%9B%9B%E9%98%B6%E6%AE%B5%E5%AE%9E%E6%97%B6%E8%83%B6%E5%9B%8A-0EA5E9?style=flat-square" alt="流体云">
+  <img src="https://img.shields.io/badge/%E6%9E%84%E5%BB%BA-%E9%9B%B6%20Docker%20%E6%9C%AC%E5%9C%B0%20APK-475569?style=flat-square" alt="零 Docker APK">
+</p>
+
+- **Android 16 Live Updates / 流体云实时状态胶囊**：内置 `LiveUpdateService` 与 `PiLiveUpdatePlugin`，支持 `Working` / `Thinking` / `Running` / `Worked` 四阶段胶囊展示、3 节点任务进度卡、实时思考摘要、模型厂商图标徽标以及后台保活引导，避免系统切后台后冻结状态。
+- **多服务器管理与深链扫码**：支持同时配置并切换多台中转服务器（局域网、Cloudflare 隧道或自建云服务器），支持扫码配对与 `pi-remote://` 深链直达。
+- **原生文件下载**：查看远程文件时可通过内置 `PiFileSaverPlugin` 直接保存到系统 `Download/Pi-Remote/` 目录。
+
+### iOS 版（`ios/`）
+
+<p>
+  <img src="https://img.shields.io/badge/iOS-ActivityKit%20%C2%B7%20%E7%81%B5%E5%8A%A8%E5%B2%9B-111827?style=flat-square&logo=apple&logoColor=white" alt="iOS 灵动岛">
+  <img src="https://img.shields.io/badge/%E4%BE%9D%E8%B5%96-SwiftPM%20%C2%B7%20%E9%9B%B6%20CocoaPods-F05138?style=flat-square&logo=swift&logoColor=white" alt="SwiftPM">
+  <img src="https://img.shields.io/badge/%E5%AE%89%E8%A3%85-%E6%9C%AA%E7%AD%BE%E5%90%8D%20IPA%20%C2%B7%20%E6%94%AF%E6%8C%81%E8%87%AA%E7%AD%BE-6366F1?style=flat-square" alt="未签名 IPA">
+</p>
+
+- **灵动岛与锁屏实时活动（Live Activities）**：基于 `ActivityKit` + `PiLiveActivityExtension`（WidgetKit），无需切回应用即可在灵动岛和锁屏界面实时查看模型运行阶段、任务进度与厂商图标。
+- **原生文件导出与键盘优化**：支持通过系统分享面板导出远程文件，内置 WKWebView 键盘聚焦恢复优化，同时完整兼容 iOS Safari PWA。
+- **零 CocoaPods、免付费苹果开发者账号即可本地构建**：基于 Capacitor 7 + SwiftPM（`ios/App/CapApp-SPM`），可直接打包干净的未签名 `.ipa` 安装包，支持通过 SideStore、AltStore、Sideloadly、TrollStore 安装，或在 Xcode 中打开 `ios/App/App.xcodeproj` 使用免费 Apple ID 真机部署。
+
+### 本地一键构建手机 App（无需 Docker）
+
+```bash
+# 前置准备：Node >= 22.18，先安装依赖
+npm install
+npm --prefix ui install
+
+# 构建 Android APK（需本机安装 JDK 17/21 与 Android SDK）
+# 产物：dist/Pi-Remote-v<version>-android-debug.apk（加 --release 打发布包）
+npm run build:android
+
+# 在 macOS 上构建 iOS 未签名 IPA（需安装 Xcode；加 --simulator 构建模拟器版）
+# 产物：dist/Pi-Remote-v<version>-ios-unsigned.ipa
+npm run build:ios
+```
+
+---
+
+## 核心特性
+
+- **实时镜像与远程交互**：终端输出、思考过程、工具调用、代码 Diff 与状态变化实时同步，断线重连按增量补齐；pi 忙碌时支持排队与插队（steer）发送消息。
+- **远程问答与审批（`ask_user`）**：支持在网页和手机 App 中直接回答模型发起的单选（内置行内自定义输入，输入时所有选项保持可见）、多选、确认与自由输入，并支持将终端中已打开的本地问答热接管为远程可答。
+- **回复引用文件远程查看 + 中转 5 分钟临时内存缓存**：模型回复中的 Markdown 链接（`[label](path)`、`file:///...#L10-L20`）、带行号范围的行内代码（`bridge.ts:160-170`）及正文裸路径均可直接点击查看，归档 / 未载入会话同样支持：
+  - 支持行号区间定位高亮、`.md` 文件 Markdown 预览 / 源码一键切换、文件加载过渡动画与手动重新拉取。
+  - **中转服务器绝不持久化保存用户文件**：模型引用文件时，本机扩展自动在后台将小文件（≤ 512 KB）预上传到中转服务器的**纯内存 5 分钟临时缓存**（不写磁盘、`write`/`edit` 修改后立即失效、加密房间跳过预上传）；超过 5 分钟过期后再次点击，立即向本机实时拉取最新版本（支持最大 5 MB）。
+- **会话与模型智能默认**：打开已有会话自动沿用该会话最后一次使用的模型与思考级别；新建会话自动使用你在设置页选定的默认模型；支持远程拉取本机各服务商可用模型与自定义模型管理。
+- **多设备、扫码链接与免服务器模式**：Windows / macOS / Linux 多台电脑可同时接入同一中转；支持 `attach --link` 扫码配对；没有云服务器也能通过 `setup --local` 开启免服务器本机模式（局域网直连 + 按需 Cloudflare 临时公网隧道）。
+- **交互式终端与排期收件箱**：内置交互式 PTY Shell（支持 E2EE 加密终端）、远程 bash、会话树导航 / 分叉 / 克隆 / 压缩、收件箱提醒与定时消息。
+- **6 国语言与主题自适应**：内置简体中文、English、日本語、한국어、Français、Español 六种界面语言，桌面 / 平板 / 手机全端支持浅色、深色与跟随系统主题。
+
+---
 
 ## 工作原理
 
@@ -43,81 +112,100 @@ Pi-Remote 通过 pi 官方扩展 API 接入正在运行的 pi 会话，不修改
 
 | 组件 | 位置 | 说明 |
 |---|---|---|
-| 同步扩展 | `extension/pi-remote-sync.ts` | 运行于 pi 进程内。订阅会话事件并转发，接收远程消息与命令并在本机执行，断线后自动重连 |
-| relay | `relay/` | Node 服务，部署在服务器上。负责鉴权、转发、设备与会话索引。不持有模型凭据，不接触本机文件 |
-| 网页界面 | `ui/` | 由 relay 静态托管。订阅会话流并渲染，发送消息与命令，管理设备与会话 |
+| 同步扩展 | `extension/src/` → `extension/pi-remote-sync.ts` | 运行在本地 `pi` 进程内，订阅会话事件并转发、执行远程命令、接管远程问答，并在回复完成后异步将小文件预上传至中转 5 分钟内存缓存 |
+| 设备连接窗口 | `deploy/attach.cjs` 与 `deploy/lib/` | 维持设备在线门控、按需拉起新会话、同步本地会话归档，并在归档/未载入会话中按路径监狱提供只读文件读取 |
+| 中转服务 | `relay/` | 轻量 Node WebSocket 服务，负责鉴权、转发、设备与会话索引以及 5 分钟纯内存临时文件缓存（不持有模型密钥、不落盘保存用户文件） |
+| 网页界面 | `ui/` | 基于 React + Vite 的 Cursor 风格桌面/平板/移动端界面 |
+| 手机端 App | `android/` 与 `ios/` | 基于 Capacitor 7 的原生 Android 与 iOS 工程，提供 Android 流体云/实时更新、iOS 灵动岛、多服务器切换与原生文件导出 |
 
-协议帧的完整定义见 [readyUI/data-interface.md](readyUI/data-interface.md)。
+完整协议帧定义见 [readyUI/data-interface.md](readyUI/data-interface.md)。
+
+---
 
 ## 快速开始
 
-**前置条件：先在自己的设备上安装 pi。** Pi-Remote 是 [pi](https://github.com/earendil-works/pi) 的配套工具，本身不包含 pi。使用本项目前，请先在你的设备上安装 pi 并确认能正常运行：
+**前置条件**：请先在电脑上安装 [pi](https://github.com/earendil-works/pi) 并确认可以正常运行（需要 `Node >= 22.18`）：
 
 ```bash
 npm install -g @earendil-works/pi-coding-agent
 ```
 
-环境要求：Node ≥ 22.18。
+以下为单机闭环体验（无需部署云服务器）：
 
-以下为本机闭环（不依赖服务器）：
-
-Windows：
+**Windows（PowerShell）：**
 
 ```powershell
 npm install
-npm run relay          # 127.0.0.1:7001（扩展通道）与 7002（网页）
-deploy\start-pi.cmd    # 在另一个终端中启动 pi
+npm run relay          # 启动 127.0.0.1:7001（扩展通道）与 7002（网页）
+deploy\start-pi.cmd    # 在第二个终端启动 pi
 ```
 
-macOS / Linux：
+**macOS / Linux：**
 
 ```bash
 npm install
 npm run relay
 node deploy/setup.cjs ws://127.0.0.1:7001
-deploy/sync-extension.sh   # 将扩展安装到 ~/.pi/agent/extensions/
-deploy/attach.sh           # 开启 attach 窗口，设备上线
-deploy/start-pi.sh         # 在另一个终端中启动 pi
+deploy/sync-extension.sh   # 安装同步扩展到 ~/.pi/agent/extensions/
+deploy/attach.sh           # 开启连接窗口，使设备上线
+deploy/start-pi.sh         # 在第二个终端启动 pi
 ```
 
-浏览器打开 `http://127.0.0.1:7002`，输入 `.env` 中的 viewer token 即可进入。
+浏览器打开 `http://127.0.0.1:7002`（或在 Android / iOS App 中填入你的服务地址），输入 `.env` 中的 viewer token 即可开始使用。
 
-将 relay 部署到服务器长期运行（含 systemd 配置、token 管理与故障排查）见 [deploy/README.md](deploy/README.md)。也可以用 Docker Compose 一条命令运行 relay，见 [deploy/docker/README.md](deploy/docker/README.md)。
+云服务器长期部署（systemd、反向代理、令牌管理与排障）请参阅 [deploy/README.md](deploy/README.md)，Docker Compose 一键部署请参阅 [deploy/docker/README.md](deploy/docker/README.md)。
+
+---
 
 ## 安全模型
 
-- 扩展与网页使用两枚独立 token：local token 用于扩展连接 relay，viewer token 用于网页登录。相关配置文件均已加入 `.gitignore`。
-- 扩展通道（7001）默认仅绑定 127.0.0.1；网页通道（7002）仅提供页面与 WebSocket，不提供文件接口。
-- 持有 viewer token 的人可以向会话发送消息，而 pi 具备工具执行权限，因此该 token 应按密码保管。跨公网使用时应通过内网、隧道或 TLS 反向代理访问，不要直接暴露 7002 端口。
-- 已登录用户默认可使用远程 bash（工作目录限制在会话目录与已登记项目内）与交互式 PTY 终端（仅限明文房间）；如需在本机关闭，可在 `.env` 设置 `PI_REMOTE_ALLOW_BASH=0`（关闭远程 bash）或 `PI_REMOTE_DISABLE_SHELL=1`（同时关闭交互式终端与远程 bash）。
-- 对话正文默认不落盘；仅在显式开启持久化时写入，保留期 30 天。
-- 元数据级接受明文：定时消息正文以明文存放在 relay 的排期表中（文件权限 0600），prompt 命令帧同样以明文命令过 relay。投递方必须持有正文——定时消息由 relay 自己到点投递、relay 也没有房间钥匙——故在自托管、单用户 relay 的前提下接受这一例外。房间清单里仍只带正文预览，不广播全文。
+- **双通道令牌隔离**：扩展通道（7001）与观看端通道（7002）使用独立令牌，并支持 Ed25519 设备密钥鉴权与扫码配对；敏感配置与 `.env` 均已加入 `.gitignore`。
+- **严格路径监狱与零落盘文件缓存**：`get_file` 严格限制在当前会话 `cwd` 内（拦截 `..` 穿越与符号链接逃逸）；中转端 5 分钟临时缓存仅驻留内存、绝不写盘、到期自动清除，且端到端加密房间（E2EE）绝不缓存明文文件。
+- **连接门控**：设备仅在连接窗口 / 扩展运行期间在线，关闭即立即断开。
+- **终端权限可控**：可通过本机环境变量 `PI_REMOTE_ALLOW_BASH=0` 关闭远程 bash，或 `PI_REMOTE_DISABLE_SHELL=1` 同时关闭交互式终端与远程 bash。
+- **单用户自托管定位**：持有 viewer token 即具备向本机会话发消息的能力，公网访问请务必配合内网穿透、Cloudflare Tunnel 或 TLS 反向代理使用。
 
-## 已知限制
+---
 
-- 长会话未做虚拟化渲染：界面一次挂载最近 300 条消息，更早内容按页加载。
-- relay 需要一台自行管理的服务器（本机闭环模式除外）。
-- 当前面向个人单用户场景设计，不提供多用户权限体系。
+## 开发与校验
 
-## 文档
+```bash
+npm install
+npm --prefix ui install
+
+npm run build:extension    # 从 extension/src/*.ts 组装 extension/pi-remote-sync.ts
+npm run check:extension    # 校验扩展产物同步状态
+npm run check:js           # 检查 relay/deploy/scripts 的静态语法与引用
+npm run check:tests        # 校验全部测试文件已纳入清单
+npm run test:i18n          # 校验 6 国语言翻译完整性
+npm test                   # 运行单元与协议测试（不依赖 pi 或模型）
+cd ui && npx tsc -b && npm run build
+```
+
+---
+
+## 一起参与优化和改进
+
+**Pi-Remote 仍在持续快速迭代，非常期待大家一起来体验、优化和改进这个项目！**
+
+无论你是重度终端开发者，还是刚在手机上装好最新的 **Android / iOS App**，都非常欢迎加入共建：
+
+- **反馈问题与机型适配**：欢迎随时提交 [Issue](https://github.com/Xpropel/Pi-Remote/issues) —— 尤其欢迎反馈不同品牌安卓机型的实时更新 / 流体云效果、iOS 灵动岛与自签安装体验、弱网断线重连场景以及交互细节建议。
+- **欢迎提交 Pull Request**：不论是移动端原生能力增强、UI/UX 打磨、性能优化、安全加固、多语言润色还是文档补充，每一份贡献都非常珍贵。
+- **提交前自检**：请确认 `npm test`、`npm run check:extension`、`npm run check:js`、`npm run test:i18n` 与 `cd ui && npx tsc -b && npm run build` 全部通过，且不包含 `.env`、token、私钥或个人会话记录。
+
+如果你觉得 Pi-Remote 好用，欢迎点个 Star 支持，也欢迎直接提 Issue 或 PR，和我们一起把它打磨得更好用！
+
+---
+
+## 更多文档
 
 - 部署与排障：[deploy/README.md](deploy/README.md)
 - 界面开发：[ui/README.md](ui/README.md)
 - 同步协议与命令定义：[readyUI/data-interface.md](readyUI/data-interface.md)
 - 终端与远端能力对照：[readyUI/pi-interface-inventory.md](readyUI/pi-interface-inventory.md)
 
-## 开发
-
-```bash
-npm install
-npm --prefix ui install
-npm test              # 单元与协议测试，不需要 pi 与模型
-cd ui && npx tsc -b && npm run build
-```
-
-提交代码前请确保测试通过，且不包含 `.env`、token、私钥或真实会话内容。
-
-## 贡献
+## 致谢
 
 | 分工 | 担当 |
 | --- | --- |
