@@ -18,7 +18,7 @@ import { useMissingFolders } from "@/pi/model/folderExistence"
 import { rememberMobileSettingsPage, rememberSettingsPage } from "@/pi/settings/rememberPage"
 import { HARNESS_START_TIMEOUT_MS } from "@/relay/devices"
 import { newSessionDraftOf, setNewSessionDraft, subscribeNewSessionDraft } from "@/relay/drafts"
-import { C_IDS, commandErrorText, useDeviceDefaultModelName, useDeviceModelData } from "./cShared"
+import { C_IDS, commandErrorText, useDeviceDefaultModel, useDeviceDefaultModelName, useDeviceModelData } from "./cShared"
 import { SheetHost } from "./ComposerContainer"
 import { PairingContainer } from "./PairingContainer"
 import { openPiDialog, PI_UI_IDS, type PiContainerProps, type Relay } from "./types"
@@ -60,6 +60,7 @@ type Starting = {
   roomId?: string
   knownRoomIds: readonly string[]
   model?: ChosenNewModel | null
+  defaultModel?: ChosenNewModel | null
   thinking?: string | null
 }
 /** `draft` 只是旧 store 形状的兼容字段：真正的草稿源是 @/relay/drafts 的共享 store（切皮肤保留），
@@ -269,7 +270,8 @@ function useStartFlow(p: PiContainerProps, state: NewState) {
     const send = () => {
       sendBy.current = null
       if (store.starting !== s) return
-      const chosenModel = s.model ?? null
+      const explicitModel = Boolean(s.model)
+      const chosenModel = s.model ?? s.defaultModel ?? null
       const chosenThinking = s.thinking ?? null
       setStore({ starting: null, error: null, draft: "" })
       setStore({ deviceId: null, folder: null, model: null, thinking: null })
@@ -289,7 +291,7 @@ function useStartFlow(p: PiContainerProps, state: NewState) {
               await relay.runCommand("set_model", { provider: chosenModel.provider, modelId: chosenModel.modelId })
               modelApplied = true
             } catch (err) {
-              relay.notify(`切换模型失败：${commandErrorText(err)}`, "warn")
+              if (explicitModel) relay.notify(`切换模型失败：${commandErrorText(err)}`, "warn")
             }
           }
           if (chosenThinking) {
@@ -477,6 +479,7 @@ function NewComposer(p: PiContainerProps & { onPickAttach?: (pick: PiAttachPick)
   }
   // 默认显示目标设备的默认模型；用户点选目标模型后仅暂存在本地 NewState，创建新房间后再应用（绝不改动已有会话）
   const defaultModelName = useDeviceDefaultModelName(relay, device?.id ?? null) ?? EMPTY_MODEL_FALLBACK
+  const defaultModel = useDeviceDefaultModel(relay, device?.id ?? null)
   const modelName = state.model
     ? (modelPillName({ model: state.model.name, modelMeta: { provider: state.model.provider, modelId: state.model.modelId } }) ?? state.model.name)
     : defaultModelName
@@ -501,6 +504,7 @@ function NewComposer(p: PiContainerProps & { onPickAttach?: (pick: PiAttachPick)
         phase: "select",
         knownRoomIds: relay.rooms.map((room) => room.id),
         model: state.model,
+        defaultModel: state.model ? null : defaultModel,
         thinking: state.thinking,
       },
     })

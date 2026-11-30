@@ -58,8 +58,6 @@ import {
   MAX_PENDING_IMAGES,
   SEND_MODE_KEY,
   deliveryPlan,
-  mergeModelMeta,
-  modelMetaFrom,
   parseSendMode,
   planSendImages,
   type ModelMeta,
@@ -121,7 +119,6 @@ import { useComposerUi } from "@/chat/composer/useComposerUi"
 import { useNotices } from "@/chat/composer/useNotices"
 import {
   LAZY_SESSION_STORAGE_KEY,
-  extractLazyCatalog,
   lazyRoomFromRow,
   lazySendCryptoBlocked,
   lazySendPhaseText,
@@ -135,6 +132,7 @@ import {
   type LazySelection,
   type LazySend,
 } from "./lazySession"
+import { useRelayModelSync } from "./useRelayModelSync"
 import { V3_SERVER, ackReportFrame, authFrame, contentKeyRequestFrame, deviceRevokeFrame, frameWithAdminToken, hasCap, isCid, newCid, pairApproveFrame, pairCreateFrame, serverInfo, viewerAuthFrame, type ServerInfo } from "./protocol"
 import type { PairLookupInfo } from "./pairLink"
 import {
@@ -1180,6 +1178,9 @@ export function useRelay() {
   const thinkingLevelRef = useRef("")
   const lazyPendingModelRef = useRef<LazyPendingModel | null>(null)
   const lazyCatalogRef = useRef<{ deviceId: string; items: LazyCatalogItem[] } | null>(null)
+  const runDeviceCommandRef = useRef<(deviceId: string, command: string, args?: Record<string, unknown>) => Promise<unknown>>(
+    () => Promise.reject(new RelayError("offline", "连接已断开，稍后再试")),
+  )
   const lazySendRef = useRef<LazySend | null>(null)
   const lazyTokenSeq = useRef(0)
   /** beginHarness 已经受理的那次启动；取消/失败时只清自己这次，别误伤别的设备命令 */
@@ -1356,12 +1357,14 @@ export function useRelay() {
     }
   }, [])
 
-  const rememberModel = useCallback((message?: AgentMessage) => {
-    if (!message) return
-    if (typeof message.model === "string" && message.model) setModel(message.model)
-    const meta = modelMetaFrom(message)
-    if (meta) setModelMeta((prev) => mergeModelMeta(prev, meta))
-  }, [])
+  const {
+    modelSourceRef, recordDeviceModels, seedSessionModel, resetModelState,
+    rememberModel, applyThinkingEvent, applyModelSelectEvent, applySnapshotModel, applyCommandModelResult,
+  } = useRelayModelSync({
+    authed, authedRef, devices, devicesRef, roomsRef, roomId, roomRef, selectedDeviceRef,
+    lazySession, lazySessionRef, lazyPendingModelRef, lazyCatalogRef, archivesRef, archiveTick,
+    sessionsByDevice, sessionsByDeviceRef, thinkingLevelRef, setModel, setModelMeta, setThinkingLevel, runDeviceCommandRef,
+  })
 
   const handleEvent = useCallback(
     (event: { type?: string; [key: string]: unknown }) => {
@@ -1587,16 +1590,12 @@ export function useRelay() {
         }
         case "thinking_level_select":
         case "thinking_level_changed":
-          setThinkingLevel(String(event.level || ""))
+          applyThinkingEvent(event.level)
           break
-        case "model_select": {
+        case "model_select":
           // pi 唯一没有 wire 事件的模型状态变化（v2.8 补的钩子转发）：终端里切模型即时生效
-          const m = event.model as { name?: string; modelId?: string; id?: string } | undefined
-          if (m) setModel(m.name || m.modelId || m.id || "")
-          const meta = modelMetaFrom(m)
-          if (meta) setModelMeta((prev) => mergeModelMeta(prev, meta))
+          applyModelSelectEvent(event.model)
           break
-        }
         case "session_tree":
           setNotice({ text: "本机切换了会话分支，历史已更新", tone: "warn" })
           break
@@ -1996,16 +1995,7 @@ export function useRelay() {
       // 快照落地后再发排队消息：此时乐观气泡不会再被 snapshot(reset) 擦掉。
       const lazyDeviceId = selectedDeviceRef.current
       if (lazyDeviceId && roomRef.current) lazyRoomReadyRef.current(roomRef.current, lazyDeviceId)
-      const hasStagedModel = !!(lazyPendingModelRef.current?.sessionId === roomRef.current && lazyPendingModelRef.current.model)
-      if (!hasStagedModel) {
-        for (let k = messages.length - 1; k >= 0; k -= 1) {
-          const item = messages[k]
-          if (item?.role === "assistant" && typeof item.model === "string" && item.model) {
-            rememberModel(item)
-            break
-          }
-        }
-      }
+      applySnapshotModel(messages)
     }
 
     /** Apply one room_event frame whose event payload is already plaintext. */
@@ -2904,6 +2894,7 @@ export function useRelay() {
     busyRef.current = false
     setActivity("")
     setSnapshotPending(false)
+    resetModelState(false)
     // 房间没了就撤掉任务清单；新房间的清单只由它自己的事件重新建立
     setTaskList([])
     // 终端与子智能体条目也属于旧房间：清房一并作废。
@@ -2977,9 +2968,8 @@ export function useRelay() {
     // 同步更新 ref：订阅确认帧可能在本轮 effect 之前到达，避免用旧房间的 busy 误判完成
     busyRef.current = !!room?.busy
     if (!resume) {
-      setModel("")
-      setModelMeta({})
-      setThinkingLevel("")
+      const targetDeviceId = (room ? roomDeviceId(room) : null) ?? selectedDeviceRef.current
+      seedSessionModel(id, targetDeviceId, { fetchIfMissing: !room?.online })
       setQueue({ steering: [], followUp: [] })
       // 换房间先清空远程待发：不能把上一个会话的待发挂到新会话上。
       remoteQueueRef.current = emptyRemoteQueue()
@@ -3044,7 +3034,7 @@ export function useRelay() {
       ws.send(JSON.stringify(resume ? { type: "subscribe", room: id, since: { rev: sync.rev, seq: sync.seq } } : { type: "subscribe", room: id }))
       socketRoomRef.current = id
     }
-  }, [cancelOffline, clearPendingFiles, clearPendingImages, dispatch, resetTurn, resetTerminals])
+  }, [cancelOffline, clearPendingFiles, clearPendingImages, dispatch, resetTurn, resetTerminals, seedSessionModel])
 
   const subscribeRef = useRef(subscribe)
   useEffect(() => {
@@ -3263,6 +3253,7 @@ export function useRelay() {
     clearLazyTimers()
     lazyPendingModelRef.current = null
     lazyCatalogRef.current = null
+    resetModelState(true)
     clearRoom()
     dispatch({ type: "reset" })
     roomsRef.current = []
@@ -3692,11 +3683,13 @@ export function useRelay() {
     const timeout = harness ? HARNESS_START_TIMEOUT_MS : DEVICE_COMMAND_TIMEOUT_MS
     const lost = harness ? COPY.requestTimeout : "命令没有回应"
     const data = await channel.deviceCommand(deviceId, command, args, timeout, lost)
-    if (command === "get_available_models") {
-      lazyCatalogRef.current = { deviceId, items: extractLazyCatalog(data) }
-    }
+    if (command === "get_available_models") recordDeviceModels(deviceId, data)
     return data
-  }, [channel])
+  }, [channel, recordDeviceModels])
+
+  useEffect(() => {
+    runDeviceCommandRef.current = runDeviceCommand
+  }, [runDeviceCommand])
 
   const runCommand = useCallback(async (command: string, args?: Record<string, unknown>, targetRoomId?: string) => {
     const pinnedRoomId = targetRoomId || pinnedCommandRoomRef.current || undefined
@@ -3736,6 +3729,7 @@ export function useRelay() {
           const catalog = lazyCatalogRef.current?.deviceId === lazy.deviceId ? lazyCatalogRef.current.items : []
           const staged = stageLazyModel(lazyPendingModelRef.current, lazy.id, provider, modelId, catalog, thinkingLevelRef.current)
           lazyPendingModelRef.current = staged.next
+          modelSourceRef.current = "staged"
           setModel(staged.name)
           setModelMeta({ provider, modelId, name: staged.name })
           if (staged.nextThinking !== thinkingLevelRef.current) {
@@ -3819,29 +3813,7 @@ export function useRelay() {
         }
       }
     }
-    if (command === "set_model" && data && typeof data === "object") {
-      const meta = modelMetaFrom((data as { model?: unknown }).model)
-      if (meta) {
-        setModel(meta.name || meta.modelId || "")
-        setModelMeta((prev) => mergeModelMeta(prev, meta))
-      }
-    }
-    if (command === "set_thinking_level" && data && typeof data === "object") {
-      const level = (data as { level?: string }).level
-      if (level) setThinkingLevel(level)
-    }
-    if (command === "get_state" && data && typeof data === "object") {
-      const st = data as { model?: unknown; thinkingLevel?: string }
-      const stagedForRoom = lazyPendingModelRef.current?.sessionId === roomRef.current ? lazyPendingModelRef.current : null
-      const meta = modelMetaFrom(st.model)
-      if (meta && !stagedForRoom?.model) {
-        setModel(meta.name || meta.modelId || "")
-        setModelMeta((prev) => mergeModelMeta(prev, meta))
-      }
-      if (typeof st.thinkingLevel === "string" && st.thinkingLevel && !stagedForRoom?.thinkingLevel) {
-        setThinkingLevel(st.thinkingLevel)
-      }
-    }
+    applyCommandModelResult(command, data, effectiveRoomId)
     if (command === "delete_session" || command === "fork" || command === "clone" || command === "switch_session") {
       const deviceId = selectedDeviceRef.current
       if (deviceId) loadSessionsRef.current(deviceId)
@@ -3970,9 +3942,7 @@ export function useRelay() {
     busyRef.current = false
     setActivity("")
     setSnapshotPending(false)
-    setModel("")
-    setModelMeta({})
-    setThinkingLevel("")
+    seedSessionModel(row.id, device.id, { rowHint: selection, fetchIfMissing: true })
     setQueue({ steering: [], followUp: [] })
     remoteQueueRef.current = emptyRemoteQueue()
     setRemoteQueueState(remoteQueueRef.current)
@@ -3998,7 +3968,7 @@ export function useRelay() {
     clearPendingFiles()
     resetSendState()
     dispatch({ type: "reset" })
-  }, [cancelLazySend, clearLazyTimers, clearPendingFiles, clearPendingImages, resetSendState, setLazySelection, dispatch, resetTerminals])
+  }, [cancelLazySend, clearLazyTimers, clearPendingFiles, clearPendingImages, resetSendState, seedSessionModel, setLazySelection, dispatch, resetTerminals])
 
   const selectRoom = useCallback((id: string) => {
     // 点“未载入会话”的合成 tab/行时不要把它当成真实房间去订阅
@@ -4218,11 +4188,32 @@ export function useRelay() {
     [],
   )
 
-  const getFile = useCallback(async (path: string) => {
+  const getFile = useCallback(async (path: string, opts?: { forceRefresh?: boolean }) => {
     const target = typeof path === "string" ? path.trim() : ""
     if (!target) throw new RelayError("path_required", "请输入文件路径")
-    return runCommand("get_file", { path: target })
-  }, [runCommand])
+    const force = opts?.forceRefresh === true
+    const lazy = lazySessionRef.current
+    const currentRoom = roomRef.current ? roomsRef.current.find((r) => r.id === roomRef.current) : null
+    if (!lazy && currentRoom?.online) {
+      return force ? runCommand("get_file", { path: target, forceRefresh: true }) : runCommand("get_file", { path: target })
+    }
+    const deviceId = lazy?.deviceId || currentRoom?.deviceId || selectedDeviceRef.current
+    const device = deviceId ? devicesRef.current.find((item) => item.id === deviceId) : null
+    if (deviceId && device?.online) {
+      const cwd =
+        lazy?.cwd ||
+        currentRoom?.cwd ||
+        (lazy ? (sessionsByDeviceRef.current[deviceId] ?? []).find((s) => s.id === lazy.id)?.cwd : undefined) ||
+        ""
+      const sessionId = lazy?.id || currentRoom?.id || ""
+      const args: Record<string, unknown> = { path: target }
+      if (cwd) args.cwd = cwd
+      if (sessionId) args.sessionId = sessionId
+      if (force) args.forceRefresh = true
+      return runDeviceCommand(deviceId, "get_file", args)
+    }
+    return force ? runCommand("get_file", { path: target, forceRefresh: true }) : runCommand("get_file", { path: target })
+  }, [runCommand, runDeviceCommand])
 
   /**
    * get_image（按需补拉 omit 图片）：entryId + blockIndex 必须来自投影/历史，缺一个就在本地拒绝，

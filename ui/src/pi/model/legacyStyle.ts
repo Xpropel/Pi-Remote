@@ -16,8 +16,8 @@ export const LEGACY_STYLE_EVENT = "pi-style"
 /** 旧三项的生效值形状（钉死三项：pi-p5-c 逐项对照；G1/G2 开关不并入这里，见下面 askGatePrefsOf） */
 export type PiLegacyStyle = { completionSound: boolean; dialogRemoteAnswer: boolean; queueSend: "steer" | "interrupt" }
 
-/** = style/prefs.ts 的 defaultStyle 里这三项 */
-export const LEGACY_STYLE_DEFAULTS: Readonly<PiLegacyStyle> = Object.freeze({ completionSound: false, dialogRemoteAnswer: false, queueSend: "interrupt" })
+/** = style/prefs.ts 的 defaultStyle 里这三项（dialogRemoteAnswer 默认开，与设备侧桥默认口径一致） */
+export const LEGACY_STYLE_DEFAULTS: Readonly<PiLegacyStyle> = Object.freeze({ completionSound: false, dialogRemoteAnswer: true, queueSend: "interrupt" })
 
 function parsed(raw: string | null | undefined): Record<string, unknown> | null {
   if (!raw) return null

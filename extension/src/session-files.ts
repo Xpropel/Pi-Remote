@@ -49,6 +49,19 @@ export function sessionParentPathOf(raw: any): string | null {
   return typeof value === "string" && value ? value.replace(/\\/g, "/") : null;
 }
 
+function cleanLastModel(raw: any): { provider?: string; modelId: string; name?: string } | null {
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) return null;
+  const modelId = typeof raw.modelId === "string" ? raw.modelId.trim() : typeof raw.id === "string" ? raw.id.trim() : "";
+  if (!modelId) return null;
+  const provider = typeof raw.provider === "string" ? raw.provider.trim() : "";
+  const name = typeof raw.name === "string" ? raw.name.trim() : "";
+  return {
+    ...(provider ? { provider } : {}),
+    modelId,
+    ...(name ? { name } : {}),
+  };
+}
+
 export function normalizeSessionEntry(raw: any, cwd: any, platform: string = process.platform) {
   if (!raw || typeof raw !== "object") return null;
   const id = String(raw.id || "").trim();
@@ -64,6 +77,8 @@ export function normalizeSessionEntry(raw: any, cwd: any, platform: string = pro
     }
   }
   const messageCount = Number(raw.messageCount);
+  const lastModel = cleanLastModel(raw.lastModel);
+  const lastThinkingLevel = typeof raw.lastThinkingLevel === "string" && raw.lastThinkingLevel.trim() ? raw.lastThinkingLevel.trim() : "";
   return {
     id,
     path: filePath.replace(/\\/g, "/"),
@@ -78,6 +93,8 @@ export function normalizeSessionEntry(raw: any, cwd: any, platform: string = pro
     // fork 谱系（R3-3 第 3 项）：父会话文件路径。数据源已核实——pi 的 SessionHeader.parentSession
     // 与 SessionManager.list 的 SessionInfo.parentSessionPath 同值同义，都是 fork 时写下的父路径。
     parentSession: sessionParentPathOf(raw),
+    ...(lastModel ? { lastModel } : {}),
+    ...(lastThinkingLevel ? { lastThinkingLevel } : {}),
   };
 }
 
@@ -86,19 +103,25 @@ export function buildSessionManifest(opts: any) {
   const now = Number(opts && opts.now) || Date.now();
   const activeId = opts && opts.activeId != null ? String(opts.activeId) : "";
   const maxBatch = Number(opts && opts.maxBatch) > 0 ? Number(opts.maxBatch) : MAX_MANIFEST_BATCH;
-  const rows = (opts && Array.isArray(opts.sessions) ? opts.sessions : []).map((s: any) => ({
-    id: String(s.id),
-    path: s.path ? String(s.path) : "",
-    name: s.name ? String(s.name) : null,
-    cwd: s.cwd ? String(s.cwd) : "",
-    firstMessage: clipFirstMessage(s.firstMessage),
-    messageCount: Number(s.messageCount) || 0,
-    sizeBytes: Number(s.sizeBytes) || 0,
-    createdAt: Number(s.createdAt) || 0,
-    updatedAt: Number(s.updatedAt) || 0,
-    parentSession: sessionParentPathOf(s),
-    active: !!activeId && String(s.id) === activeId,
-  }));
+  const rows = (opts && Array.isArray(opts.sessions) ? opts.sessions : []).map((s: any) => {
+    const lastModel = cleanLastModel(s.lastModel);
+    const lastThinkingLevel = typeof s.lastThinkingLevel === "string" && s.lastThinkingLevel.trim() ? s.lastThinkingLevel.trim() : "";
+    return {
+      id: String(s.id),
+      path: s.path ? String(s.path) : "",
+      name: s.name ? String(s.name) : null,
+      cwd: s.cwd ? String(s.cwd) : "",
+      firstMessage: clipFirstMessage(s.firstMessage),
+      messageCount: Number(s.messageCount) || 0,
+      sizeBytes: Number(s.sizeBytes) || 0,
+      createdAt: Number(s.createdAt) || 0,
+      updatedAt: Number(s.updatedAt) || 0,
+      parentSession: sessionParentPathOf(s),
+      ...(lastModel ? { lastModel } : {}),
+      ...(lastThinkingLevel ? { lastThinkingLevel } : {}),
+      active: !!activeId && String(s.id) === activeId,
+    };
+  });
   rows.sort((a: any, b: any) => (b.updatedAt || 0) - (a.updatedAt || 0) || String(a.id).localeCompare(String(b.id)));
   let sessions = rows;
   let truncated = false;

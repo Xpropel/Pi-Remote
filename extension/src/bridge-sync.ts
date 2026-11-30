@@ -1,6 +1,7 @@
 import * as crypto from "node:crypto";
 import { FRAME_MAX_BYTES, INTERNAL_EVENTS, MANIFEST_COALESCE_MS, MANIFEST_THROTTLE_MS, PROTOCOL, RECONNECT_MIN, validCid } from "./constants";
 import { canonicalCwd, currentPiVersion, deviceIdentity, log } from "./diag";
+import { bridgePrefetchMessageFiles, bridgeInvalidateFileCacheForTool } from "./file-prefetch";
 import { NOTIFY_PROJECTED, OVERSIZE_STRING_KEEP, extractMessages, hashOf, mirrorMessages, projectEvent, projectNotifyEvent, shrinkDeep, stoppedMarkable, truncateStringsDeep } from "./event-projection";
 import { contentHashOf, decryptTextCt, encryptAckText, remoteHashOf, sealBody, shrinkImagesWithBudget, signAuthChallenge } from "./crypto";
 import { buildSessionManifest, defaultSessionLister, manifestProjectDirs, normalizeSessionEntry } from "./session-files";
@@ -386,6 +387,26 @@ export async function bridgeFlushManifest(bridge: any) {
       sessions = sessions.map((s) => (String(s.id) === current ? { ...s, name: bridge.sessionName } : s));
       bridge.nameDirty = false;
     }
+    if (bridge.roomId) {
+      const current = String(bridge.roomId);
+      const curModel = bridge.ctx && bridge.ctx.model ? bridge.ctx.model : null;
+      const curModelId = curModel ? String(curModel.modelId || curModel.id || "").trim() : "";
+      const curProvider = curModel && typeof curModel.provider === "string" ? curModel.provider.trim() : "";
+      const curName = curModel && typeof curModel.name === "string" ? curModel.name.trim() : "";
+      const curThinking = bridge.pi && typeof bridge.pi.getThinkingLevel === "function"
+        ? String(bridge.safeRead(() => bridge.pi.getThinkingLevel(), "") || "").trim()
+        : "";
+      if (curModelId || curThinking) {
+        const lastModel = curModelId
+          ? { ...(curProvider ? { provider: curProvider } : {}), modelId: curModelId, ...(curName ? { name: curName } : {}) }
+          : undefined;
+        sessions = sessions.map((s) =>
+          String(s.id) === current
+            ? { ...s, ...(lastModel ? { lastModel } : {}), ...(curThinking ? { lastThinkingLevel: curThinking } : {}) }
+            : s,
+        );
+      }
+    }
     sessions = sessions.map((s) => bridge.stampSession(s));
     const frame = buildSessionManifest({
       accountId: idn.accountId,
@@ -716,8 +737,15 @@ export function bridgeForward(bridge: any, event: any, translate = true) {
   // entry_appended 自带真实条目：如果正好是挂起的那条，立刻补地址并放行。
   if (t === "entry_appended") bridge.tryResolveImageAddress(event.entry);
   // 任务清单是扩展侧派生状态，不在 pi 的 wire 事件里：tool 结束与 plan entry 落盘时各补一帧
-  if (t === "tool_execution_end") bridge.pushTaskListFromTool(event);
+  if (t === "tool_execution_end") {
+    bridge.pushTaskListFromTool(event);
+    try { bridgeInvalidateFileCacheForTool(bridge, event); } catch {}
+  }
   else if (t === "entry_appended") bridge.pushTaskListFromEntry(event.entry);
+  // 助手回复完成时，异步将回复里引用的小文件预上传到中转 5 分钟临时内存缓存（不阻塞对话流）
+  if (t === "message_end" && event.message && event.message.role === "assistant") {
+    try { bridgePrefetchMessageFiles(bridge, event.message); } catch {}
+  }
   // 压缩（手动/阈值/溢出）只在分支末尾追加一条 compaction 条目：镜像是整条分支，
   // 补上这条 compactionSummary 即可，不需要换代清库
   if (t === "compaction_end" && !event.aborted) bridge.requestSync("compaction");
@@ -942,6 +970,9 @@ export function bridgeHandle(bridge: any, msg: any) {
       bridge.noRoomLabel = true;
       if (bridge.roomId) bridge.send({ type: "room_register", room: bridge.roomPayload() });
     }
+    if (msg.code === "unknown_type" && /file_cache_(?:put|invalidate)/.test(String(msg.message || ""))) {
+      bridge.noFileCache = true;
+    }
     if (msg.code === "unknown_type" && !bridge._unknownLogged) {
       bridge._unknownLogged = true;
       log("relay 不支持新帧，清单/窗口功能降级:", msg.message || "");
@@ -1026,11 +1057,14 @@ export function bridgeHandle(bridge: any, msg: any) {
       // viewer 全离场：接管中的 dialog 无人能答、本机也不弹窗——立即交回本机，
       // 不许干等超时落定（fail-open 红线，发现 A-1；与 socketGone 同路）
       try { bridge.releaseAllHeldDialogs("local"); } catch {}
+    } else if (hasViewers) {
+      // viewer 进入房间或刷新重连：若有本机等待中的可回收 ask_user 弹窗，立即无缝升级为远程可答卡
+      try { bridge.reclaimLocalDialogs(); } catch {}
     }
     return;
   }
   if (msg.type === "dialog_answer_switch") {
-    // 开关下达（UI→relay→桥）：仅内存持有，重启回默认关；从未下达 = 关
+    // 开关下达（UI→relay→桥）：仅内存持有，默认开（env 可退回关）
     const enabled = msg.enabled === true;
     if (enabled !== bridge.dialogAnswerEnabled) {
       bridge.dialogAnswerEnabled = enabled;
@@ -1039,6 +1073,9 @@ export function bridgeHandle(bridge: any, msg: any) {
       if (!enabled) {
         // 开关关闭：持留 dialog 立即交回本机弹窗，不等超时（fail-open，发现 A-1）
         try { bridge.releaseAllHeldDialogs("local"); } catch {}
+      } else {
+        // 开关开启（含在只读卡上点“开启网页回答”）：把正在本机等待的可回收 ask_user 弹窗当场升级为远程可答
+        try { bridge.reclaimLocalDialogs(); } catch {}
       }
     }
     return;

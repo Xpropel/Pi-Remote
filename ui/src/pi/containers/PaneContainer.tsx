@@ -5,7 +5,7 @@ import { cn } from "@/lib/utils"
 import { piCopyText } from "@/components/pi/conversation/clipboard"
 import { changesOfSessionCached, createChangesCache } from "@/components/pi/composer/sessionChanges"
 import { PiChangesPane, type PiChangedFile } from "@/components/pi/conversation/PiChangesPane"
-import { PiFileOpenRow, PiFilePane, PiFileToolbar } from "@/components/pi/conversation/PiFilePane"
+import { PiFileLoading, PiFileOpenRow, PiFilePane, PiFileToolbar } from "@/components/pi/conversation/PiFilePane"
 import { PiPaneRail, PiPaneTabs, PiPaneTitle, type PiPaneKind } from "@/components/pi/conversation/PiPaneTabs"
 import { PiShellPane } from "@/components/pi/conversation/PiShellPane"
 import { PiTerminalPane, PiTerminalToolbar, type PiTerminalActions } from "@/components/pi/conversation/PiTerminalPane"
@@ -17,6 +17,7 @@ import { splitExitTrailer } from "@/components/pi/conversation/tools"
 import { useNow } from "@/pi/hooks/useNow"
 import { changesViewOf, type PiPaneDiffRow } from "@/pi/model/changesView"
 import { fileErrorTextOf, filePayloadOf, type PiFilePayload } from "@/pi/model/filePayload"
+import { formatFileTarget, parseFileTarget } from "@/shell/filePreview"
 import type { Item } from "@/relay/transcript"
 import { sessionLoaded } from "./cShared"
 import type { PiContainerProps } from "./types"
@@ -73,12 +74,27 @@ export function PaneContainer(props: PiContainerProps) {
     [numbers, terminals, phone, showShell, act],
   )
 
-  const file = useFileView(relay.getFile, view === "file" ? ui.file : null, relay.roomId)
+  const parsedFile = useMemo(() => (ui.file ? parseFileTarget(ui.file) : null), [ui.file])
+  const requestPath = parsedFile?.path ?? (ui.file || null)
+  const highlightRange = useMemo(
+    () => (parsedFile?.line ? { start: parsedFile.line, end: parsedFile.endLine ?? parsedFile.line } : undefined),
+    [parsedFile?.line, parsedFile?.endLine],
+  )
+  const openFileTarget = useCallback(
+    (raw: string) => {
+      const parsed = parseFileTarget(raw)
+      act.openFile(parsed ? formatFileTarget(parsed.path, parsed.line, parsed.endLine) : raw.trim())
+    },
+    [act],
+  )
+  const [mdPreviewState, setMdPreviewState] = useState<{ key: string | null; preview: boolean }>({ key: null, preview: false })
+  const mdPreview = mdPreviewState.key === ui.file ? mdPreviewState.preview : false
+  const file = useFileView(relay.getFile, view === "file" ? requestPath : null, relay.roomId)
 
   let body: ReactNode = null
   let subHeader: ReactNode = undefined
   if (view === "changes") {
-    body = <PiChangesPane files={files} total={total} variant={variant} unloaded={unloaded} onOpenFile={(path) => act.openFile(path)} />
+    body = <PiChangesPane files={files} total={total} variant={variant} unloaded={unloaded} onOpenFile={openFileTarget} />
   } else if (view === "terminal") {
     body = <PiTerminalPane items={terminals} now={now} key={relay.roomId} variant={variant} toolbar={!phone} lineNumbers={numbers} actions={terminalActions} unloaded={unloaded} />
     if (phone && terminals.length > 0) subHeader = <PiTerminalToolbar items={terminals} variant="phone" lineNumbers={numbers} actions={terminalActions} />
@@ -89,19 +105,19 @@ export function PaneContainer(props: PiContainerProps) {
       body = <PaneState title="还没有选择会话" body="先打开一个会话再使用 Shell" />
     }
   } else if (!ui.file) {
-    // 手动打开（B09）：顶部"打开文件…"输入行，回车 = act.openFile（之后同从流里点文件名）
+    // 手动打开（B09）：顶部"打开文件…"输入行，回车 = openFileTarget（之后同从流里点文件名）
     body = (
       <>
-        <PiFileOpenRow variant={variant} onOpen={act.openFile} />
+        <PiFileOpenRow variant={variant} onOpen={openFileTarget} />
         <PaneState title="还没有打开文件" body="在对话里点文件名（蓝色）打开" />
       </>
     )
   } else if (file.status === "loading") {
-    body = <PaneState spinner title="正在读取文件…" body={ui.file} />
+    body = <PiFileLoading path={requestPath ?? ui.file} variant={variant} />
   } else if (file.status === "error") {
     body = (
       <>
-        <PiFileOpenRow variant={variant} onOpen={act.openFile} />
+        <PiFileOpenRow variant={variant} onOpen={openFileTarget} />
         <PaneState
           title="读取失败"
           body={
@@ -113,8 +129,13 @@ export function PaneContainer(props: PiContainerProps) {
       </>
     )
   } else {
-    const result = fileResultOf(file.payload, ui.file)
-    const download = () => downloadFile(file.payload, ui.file ?? "", relay.notify)
+    const displayPath = file.payload.resolvedPath || requestPath || ui.file
+    const result = fileResultOf(file.payload, displayPath)
+    const download = () => downloadFile(file.payload, displayPath, relay.notify)
+    const isMarkdown = result.encoding === "utf-8" && /\.(?:md|markdown)$/i.test(result.path)
+    const toggleMarkdown = isMarkdown
+      ? () => setMdPreviewState({ key: ui.file, preview: !mdPreview })
+      : undefined
     body = (
       <PiFilePane
         file={result}
@@ -122,10 +143,27 @@ export function PaneContainer(props: PiContainerProps) {
         toolbar={!phone}
         truncatedNote="文件太大，只显示前 5 MB"
         onDownload={download}
-        onOpenPath={act.openFile}
+        onOpenPath={openFileTarget}
+        onRefresh={file.refresh}
+        highlightRange={highlightRange}
+        focusKey={ui.file}
+        markdownPreview={isMarkdown && mdPreview}
+        onToggleMarkdownPreview={toggleMarkdown}
       />
     )
-    if (phone) subHeader = <PiFileToolbar file={result} variant="phone" onDownload={download} onOpenPath={act.openFile} />
+    if (phone) {
+      subHeader = (
+        <PiFileToolbar
+          file={result}
+          variant="phone"
+          onDownload={download}
+          onOpenPath={openFileTarget}
+          onRefresh={file.refresh}
+          markdownPreview={isMarkdown && mdPreview}
+          onToggleMarkdownPreview={toggleMarkdown}
+        />
+      )
+    }
   }
 
   const content = (
@@ -150,6 +188,9 @@ export function PaneContainer(props: PiContainerProps) {
     </>
   )
 
+  const tabFilePath = file.status === "ready" ? (file.payload.resolvedPath || requestPath || ui.file) : requestPath
+  const tabFile = tabFilePath ? { name: piBaseName(tabFilePath), kind: fileKindOfPath(tabFilePath) } : undefined
+
   if (phone) {
     const shellActive = view === "shell" && shellMounted
     return (
@@ -162,7 +203,7 @@ export function PaneContainer(props: PiContainerProps) {
                 active={view}
                 changes={total}
                 showShell={showShell}
-                file={ui.file ? { name: piBaseName(ui.file), kind: fileKindOfPath(ui.file) } : undefined}
+                file={tabFile}
                 onSelect={(kind) => act.setPane(kind)}
               />
             }
@@ -185,7 +226,7 @@ export function PaneContainer(props: PiContainerProps) {
         changes={total}
         terminalRunning={terminals.some((t) => t.state === "running")}
         showShell={showShell}
-        file={ui.file ? { name: piBaseName(ui.file), kind: fileKindOfPath(ui.file) } : undefined}
+        file={tabFile}
         onSelect={(kind) => act.setPane(kind)}
         onClose={() => act.setPane(null)}
       />
@@ -214,13 +255,14 @@ export function PaneRailContainer(props: PiContainerProps) {
     relay.browserOnline &&
     (relay.selectedDevice?.online ?? true) &&
     relay.terminalItems.some((t) => t.state === "running")
+  const railFilePath = ui.file ? (parseFileTarget(ui.file)?.path ?? ui.file) : null
   return (
     <PiPaneRail
       hasChanges={hasChanges}
       changesStat={hasChanges ? { added: changes.added, removed: changes.removed } : undefined}
       terminalRunning={terminalRunning}
       showShell={showShell}
-      fileName={ui.file ? piBaseName(ui.file) : undefined}
+      fileName={railFilePath ? piBaseName(railFilePath) : undefined}
       onExpand={act.togglePane}
       onSelect={(kind) => act.setPane(kind)}
     />
@@ -327,20 +369,27 @@ function downloadFile(payload: PiFilePayload, path: string, onNotify?: (text: st
 type FileView =
   | { status: "loading" }
   | { status: "error"; error: string; retry: () => void }
-  | { status: "ready"; payload: PiFilePayload }
+  | { status: "ready"; payload: PiFilePayload; refresh: () => void }
 
 /**
- * 读文件：路径（或会话、重试次数）变了重新 get_file。结果按"路径 + 会话 + 第几次"记，对不上就是加载中，
- * 所以切文件时不会闪上一份内容。
+ * 读文件：路径（或会话、重试/刷新次数）变了重新 get_file。结果按"路径 + 会话 + 第几次"记，对不上就是加载中，
+ * 所以切文件或点击“重新拉取”时立刻进入文件加载动画，不闪上一份内容。
  */
-function useFileView(getFile: (path: string) => Promise<unknown>, path: string | null, roomId: string): FileView {
-  const [nonce, setNonce] = useState(0)
-  const key = path ? `${roomId}\n${path}\n${nonce}` : null
+function useFileView(
+  getFile: (path: string, opts?: { forceRefresh?: boolean }) => Promise<unknown>,
+  path: string | null,
+  roomId: string,
+): FileView {
+  const scope = path ? `${roomId}\n${path}` : null
+  const [req, setReq] = useState<{ scope: string | null; nonce: number }>({ scope: null, nonce: 0 })
+  const forceRefresh = !!scope && req.scope === scope && req.nonce > 0
+  const key = scope ? `${scope}\n${forceRefresh ? req.nonce : 0}` : null
   const [result, setResult] = useState<{ key: string; payload: PiFilePayload | null; error?: string } | null>(null)
   useEffect(() => {
     if (!key || !path) return
     let alive = true
-    getFile(path).then(
+    const promise = forceRefresh ? getFile(path, { forceRefresh: true }) : getFile(path)
+    promise.then(
       (data) => {
         if (!alive) return
         const payload = filePayloadOf(data)
@@ -353,9 +402,9 @@ function useFileView(getFile: (path: string) => Promise<unknown>, path: string |
     return () => {
       alive = false
     }
-  }, [getFile, key, path])
-  const retry = useCallback(() => setNonce((n) => n + 1), [])
+  }, [getFile, key, path, forceRefresh])
+  const refresh = useCallback(() => setReq((cur) => ({ scope, nonce: cur.nonce + 1 })), [scope])
   if (!key || result?.key !== key) return { status: "loading" }
-  if (result.payload) return { status: "ready", payload: result.payload }
-  return { status: "error", error: result.error ?? "读取文件失败，请重试", retry }
+  if (result.payload) return { status: "ready", payload: result.payload, refresh }
+  return { status: "error", error: result.error ?? "读取文件失败，请重试", retry: refresh }
 }

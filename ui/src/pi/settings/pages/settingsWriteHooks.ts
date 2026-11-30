@@ -90,6 +90,11 @@ function commitOverlayBook(next: SettingsOverlayBook): void {
     // 隐私模式 / 配额满：本会话内仍用内存 overlay，不阻断写设备设置。
   }
   for (const listener of overlayListeners) listener()
+  try {
+    if (typeof window !== "undefined") window.dispatchEvent(new CustomEvent("pi-settings-overlay-change"))
+  } catch {
+    // 非浏览器/受限环境忽略事件派发
+  }
 }
 
 function subscribeOverlay(listener: () => void): () => void {
@@ -303,14 +308,36 @@ export function useSettingsEffectiveBool(relay: SettingsRelayLike, path: string)
   return effectiveSettingsBoolOf(doc.data, applied, path)
 }
 
-/** 订阅当前设备最近一次已保存的默认模型键值，供新会话页在返回时即时重拉 get_available_models。 */
-export function useAppliedDefaultModelKey(relay: SettingsRelayLike): string {
-  const target = overlayTargetOf(relay)
+/** 订阅指定设备（或当前设置目标）最近一次已保存的默认模型；供新会话页与默认兜底即时生效。 */
+export function useAppliedDefaultModel(
+  relay: SettingsRelayLike,
+  deviceId?: string | null,
+): { provider: string; modelId: string; key: string } | null {
+  const target = deviceId
+    ? settingsOverlayTargetKey({ deviceId, roomId: null })
+    : overlayTargetOf(relay)
+  const fallbackTarget = overlayTargetOf(relay)
   const book = useSyncExternalStore(subscribeOverlay, overlayBookSnapshot, overlayBookSnapshot)
-  const applied = settingsOverlayAppliedOf(book, target)
-  const p = typeof applied.defaultProvider === "string" ? applied.defaultProvider : ""
-  const m = typeof applied.defaultModel === "string" ? applied.defaultModel : ""
-  return p && m ? `${p}/${m}` : ""
+  const primary = settingsOverlayAppliedOf(book, target)
+  const secondary = fallbackTarget !== target ? settingsOverlayAppliedOf(book, fallbackTarget) : {}
+  const p =
+    typeof primary.defaultProvider === "string" && primary.defaultProvider.trim()
+      ? primary.defaultProvider.trim()
+      : typeof secondary.defaultProvider === "string" && secondary.defaultProvider.trim()
+        ? secondary.defaultProvider.trim()
+        : ""
+  const m =
+    typeof primary.defaultModel === "string" && primary.defaultModel.trim()
+      ? primary.defaultModel.trim()
+      : typeof secondary.defaultModel === "string" && secondary.defaultModel.trim()
+        ? secondary.defaultModel.trim()
+        : ""
+  return p && m ? { provider: p, modelId: m, key: `${p}/${m}` } : null
+}
+
+/** 订阅当前设备最近一次已保存的默认模型键值，供新会话页在返回时即时重拉 get_available_models。 */
+export function useAppliedDefaultModelKey(relay: SettingsRelayLike, deviceId?: string | null): string {
+  return useAppliedDefaultModel(relay, deviceId)?.key ?? ""
 }
 
 export interface SettingsWriteFeedback {

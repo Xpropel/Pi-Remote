@@ -223,6 +223,48 @@ function readStrictFile(file, action) {
   return { stat, raw, parsed: parseSessionRaw(raw, { strict: true, action }) };
 }
 
+function trimNonEmpty(raw, maxLen = 200) {
+  if (typeof raw !== "string") return "";
+  const s = raw.trim();
+  return s ? s.slice(0, maxLen) : "";
+}
+
+/** 从活动分支提取最后使用的模型与思考等级（按 root → leaf 顺序）。
+ *  同时覆盖 model_change / thinking_level_change 与 assistant 消息上的 provider / model / thinkingLevel。 */
+function extractSessionModelMeta(branch) {
+  let lastModel = null;
+  let lastModelChange = null;
+  let lastThinkingLevel = null;
+  for (const entry of branch) {
+    if (!entry || typeof entry !== "object") continue;
+    if (entry.type === "model_change") {
+      const provider = trimNonEmpty(entry.provider, 100);
+      const modelId = trimNonEmpty(entry.modelId || entry.model, 200);
+      if (modelId) {
+        const next = provider ? { provider, modelId } : { modelId };
+        lastModelChange = next;
+        lastModel = next;
+      }
+    } else if (entry.type === "thinking_level_change") {
+      const lvl = trimNonEmpty(entry.thinkingLevel || entry.level, 32);
+      if (lvl) lastThinkingLevel = lvl;
+    } else if (entry.type === "message" && entry.message && entry.message.role === "assistant") {
+      const msg = entry.message;
+      const modelId = trimNonEmpty(msg.modelId || msg.model, 200);
+      let provider = trimNonEmpty(msg.provider, 100);
+      if (!provider && modelId && lastModelChange && lastModelChange.modelId === modelId && lastModelChange.provider) {
+        provider = lastModelChange.provider;
+      }
+      if (modelId) {
+        lastModel = provider ? { provider, modelId } : { modelId };
+      }
+      const msgThinking = trimNonEmpty(msg.thinkingLevel, 32);
+      if (msgThinking) lastThinkingLevel = msgThinking;
+    }
+  }
+  return { lastModel, lastThinkingLevel };
+}
+
 function readArchive(file, options = {}) {
   const budget = options.textBudget || TEXT_BUDGET;
   const perMessage = options.perMessage || PER_MESSAGE;
@@ -230,6 +272,7 @@ function readArchive(file, options = {}) {
   const stat = fs.statSync(file);
   const { header, entries, byId, leafId, name } = parseSessionRaw(raw, { strict: false });
   const branch = buildActiveBranch(entries, { byId, leafId });
+  const { lastModel, lastThinkingLevel } = extractSessionModelMeta(branch);
   const messages = [];
   for (const entry of branch) {
     if (!entry || entry.type !== "message" || !entry.message) continue;
@@ -269,6 +312,8 @@ function readArchive(file, options = {}) {
     sizeBytes: stat.size,
     createdAt: headerTs !== undefined ? headerTs : stat.mtimeMs,
     parentSession: header && header.parentSession ? String(header.parentSession) : null,
+    ...(lastModel ? { lastModel } : {}),
+    ...(lastThinkingLevel ? { lastThinkingLevel } : {}),
     truncated: start > 0,
     omitted: start,
     messages: kept,
@@ -579,12 +624,15 @@ function manifestRow(archive) {
     createdAt: archive.createdAt,
     updatedAt: archive.updatedAt,
     parentSession: archive.parentSession,
+    ...(archive.lastModel ? { lastModel: archive.lastModel } : {}),
+    ...(archive.lastThinkingLevel ? { lastThinkingLevel: archive.lastThinkingLevel } : {}),
     active: false,
   };
 }
 
 module.exports = {
   TEXT_BUDGET,
+  extractSessionModelMeta,
   readArchive,
   listSessionFiles,
   defaultSessionRoot,

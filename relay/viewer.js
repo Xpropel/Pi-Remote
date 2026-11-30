@@ -239,7 +239,11 @@ function startViewerServer(config, rooms, store, relayContext, onListening, onEr
       } catch {}
       if (pathname === "/healthz") {
         const body = JSON.stringify(healthBody(rooms, relayContext.startedAt, config.serverName));
-        response.writeHead(200, { "Content-Type": "application/json; charset=utf-8", "Cache-Control": "no-store" });
+        response.writeHead(200, {
+          "Content-Type": "application/json; charset=utf-8",
+          "Cache-Control": "no-store",
+          "Access-Control-Allow-Origin": "*",
+        });
         response.end(request.method === "HEAD" ? undefined : body);
         return;
       }
@@ -562,6 +566,49 @@ function startViewerServer(config, rooms, store, relayContext, onListening, onEr
       send(socket, ackFrame(origId, false, { error: DEVICE_ERRORS.no_device, code: "no_device", deviceId }), config);
       return;
     }
+    // 设备级 get_file：5 分钟临时内存缓存命中时直接返回（未超期不重复拉取，且支持短时离线读取）；
+    // 超过 5 分钟失效后走下方实时拉取并回填 5 分钟临时缓存。
+    let deviceGetFileScope = null;
+    if (cmdName === "get_file" && relayContext.fileCache) {
+      const targetAccountId = boundAccount(index, devices, deviceId, config.accountId);
+      const wantSessionId = typeof commandArgs.sessionId === "string" ? commandArgs.sessionId.trim() : "";
+      const wantCwd = typeof commandArgs.cwd === "string" ? commandArgs.cwd.trim() : "";
+      const platform = (deviceRecord && deviceRecord.platform) || "";
+      let indexedRow = null;
+      if (wantSessionId) {
+        try { indexedRow = index.getSession(targetAccountId, deviceId, wantSessionId); } catch { indexedRow = null; }
+      }
+      const cwdMismatch = !!(
+        wantSessionId &&
+        wantCwd &&
+        indexedRow &&
+        indexedRow.cwd &&
+        normPath(wantCwd, platform) !== normPath(indexedRow.cwd, platform)
+      );
+      const effectiveCwd = wantCwd || (indexedRow && indexedRow.cwd) || "";
+      const matchedForCache = effectiveCwd ? onlineRoomByCwd(deviceId, effectiveCwd, platform) : null;
+      const encSession = !!((matchedForCache && store.encInfo(matchedForCache.id)) || (wantSessionId && store.encInfo(wantSessionId)));
+      if (effectiveCwd && !cwdMismatch && !encSession) {
+        deviceGetFileScope = {
+          accountId: targetAccountId,
+          deviceId,
+          roomId: (matchedForCache && matchedForCache.id) || wantSessionId,
+          cwd: effectiveCwd,
+          platform,
+        };
+        if (commandArgs.forceRefresh !== true) {
+          const cached = relayContext.fileCache.get(deviceGetFileScope, commandArgs.path);
+          if (cached) {
+            send(socket, ackFrame(origId, true, {
+              ...(matchedForCache ? { room: matchedForCache.id } : {}),
+              deviceId,
+              data: cached,
+            }), config);
+            return;
+          }
+        }
+      }
+    }
     if (!deviceRecord || !deviceRecord.online || !deviceRecord.conn || deviceRecord.conn.readyState !== 1) {
       send(socket, ackFrame(origId, false, { error: DEVICE_ERRORS.device_offline, code: "device_offline", deviceId }), config);
       return;
@@ -674,6 +721,46 @@ function startViewerServer(config, rooms, store, relayContext, onListening, onEr
       runCommand(ws, msg, targetRoom, local, extra);
       return;
     }
+    const attachFileCacheHook = (extraObj, targetRoomForHook) => {
+      if (cmdName !== "get_file" || !relayContext.fileCache) return extraObj;
+      if (targetRoomForHook && store.encInfo(targetRoomForHook.id)) return extraObj;
+      const scope = deviceGetFileScope || (targetRoomForHook && targetRoomForHook.cwd
+        ? {
+            accountId: boundAccount(index, devices, deviceId, config.accountId),
+            deviceId,
+            roomId: targetRoomForHook.id,
+            cwd: targetRoomForHook.cwd,
+            platform: dev.platform || "",
+          }
+        : null);
+      if (!scope) return extraObj;
+      return {
+        ...extraObj,
+        onResult: (result) => {
+          if (result && result.ok && result.data) {
+            relayContext.fileCache.put(scope, {
+              path: commandArgs.path,
+              resolvedPath: result.data.resolvedPath,
+              file: result.data,
+            });
+          }
+        },
+      };
+    };
+    if (cmdName === "get_file" && ((typeof commandArgs.cwd === "string" && commandArgs.cwd.trim()) || (typeof commandArgs.sessionId === "string" && commandArgs.sessionId.trim()))) {
+      // 指定了目标目录或归档会话 id 的 get_file：优先转给同目录在线扩展房间，否则直达 attach 设备连接
+      const wantCwd = typeof commandArgs.cwd === "string" ? commandArgs.cwd.trim() : "";
+      if (wantCwd) {
+        const matchedRoom = onlineRoomByCwd(deviceId, wantCwd, dev.platform || "");
+        if (matchedRoom && matchedRoom.local && matchedRoom.local.readyState === 1) {
+          rooms.touch(matchedRoom);
+          runCommand(socket, frame, matchedRoom, matchedRoom.local, attachFileCacheHook({ dedupeScope: deviceId, deviceId }, matchedRoom));
+          return;
+        }
+      }
+      runCommand(socket, frame, null, deviceRecord.conn, attachFileCacheHook({ dedupeScope: deviceId, deviceId }, null));
+      return;
+    }
     const room = deviceRecord.activeRoomId ? rooms.peek(deviceRecord.activeRoomId) : null;
     const roomReady = !!(room && room.online && room.deviceId === deviceId);
     if (!roomReady) {
@@ -681,7 +768,7 @@ function startViewerServer(config, rooms, store, relayContext, onListening, onEr
       // B-4：只读设备命令不要求活动会话——诊断/文件回程正是没会话时最需要。
       // 仍受 DEVICE_COMMANDS 白名单和设备在线/连接检查约束；发消息类永远走房间。
       if ((READONLY_DEVICE_COMMANDS.has(cmdName) || FALLBACK_DEVICE_COMMANDS.has(cmdName)) && DEVICE_COMMANDS.has(cmdName)) {
-        runCommand(socket, frame, null, deviceRecord.conn, { dedupeScope: deviceId, deviceId });
+        runCommand(socket, frame, null, deviceRecord.conn, attachFileCacheHook({ dedupeScope: deviceId, deviceId }, null));
         return;
       }
       send(socket, ackFrame(origId, false, { error: DEVICE_ERRORS.device_no_active_session, code: "device_no_active_session", deviceId }), config);
@@ -697,7 +784,7 @@ function startViewerServer(config, rooms, store, relayContext, onListening, onEr
       send(socket, ackFrame(origId, false, { error: "该会话已加密，正文搜索不支持", code: "unsupported", room: room.id, data: { unsupported: true, reason: "room_encrypted", roomId: room.id } }), config);
       return;
     }
-    runCommand(socket, frame, room, room.local, { dedupeScope: deviceId, deviceId });
+    runCommand(socket, frame, room, room.local, attachFileCacheHook({ dedupeScope: deviceId, deviceId }, room));
   }
 
   /**
@@ -1392,6 +1479,34 @@ function startViewerServer(config, rooms, store, relayContext, onListening, onEr
             if (roomCmdName === "search_session_bodies" && cmdEnc) {
               send(socket, ackFrame(origId, false, { error: "该会话已加密，正文搜索不支持", code: "unsupported", room: room.id, data: { unsupported: true, reason: "room_encrypted", roomId: room.id } }), config);
               break;
+            }
+            if (roomCmdName === "get_file" && !cmdEnc && relayContext.fileCache) {
+              const roomArgs = frame.args && typeof frame.args === "object" ? frame.args : {};
+              const roomDevId = String(room.deviceId || "");
+              const roomDev = roomDevId ? devices.get(roomDevId) : null;
+              const fileScope = {
+                accountId: boundAccount(index, devices, roomDevId, config.accountId),
+                deviceId: roomDevId,
+                roomId: room.id,
+                cwd: room.cwd || "",
+                platform: (roomDev && roomDev.platform) || "",
+              };
+              if (roomArgs.forceRefresh !== true) {
+                const cached = relayContext.fileCache.get(fileScope, roomArgs.path);
+                if (cached) {
+                  send(socket, ackFrame(origId, true, { room: room.id, data: cached }), config);
+                  break;
+                }
+              }
+              extra.onResult = (result) => {
+                if (result && result.ok && result.data) {
+                  relayContext.fileCache.put(fileScope, {
+                    path: roomArgs.path,
+                    resolvedPath: result.data.resolvedPath,
+                    file: result.data,
+                  });
+                }
+              };
             }
             runCommand(socket, frame, room, room.local, extra);
             break;

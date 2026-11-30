@@ -5,7 +5,7 @@ import { EXT_VERSION, IMAGE_RETURN_MAX_CHARS, IMMEDIATE_COMMANDS, RPC_ALIAS, RPC
 import { attachDiagState, caseInsensitivePaths, currentPiVersion, deleteLikePi, diagRecentErrors, log, readFileInRoot, readLogTail, realDir, recordDiagError, samePath } from "./diag";
 import { BASH_COMMAND_MAX_CHARS, BASH_CONTEXT_MAX_CHARS, BASH_RESULT_MAX_CHARS, addressEntryImages, addressMessageImages, availableThinkingLevels, entryAddressableBlocks, extractMessages, mirrorMessages, redactDeep, shrinkDeep, shrinkEntryDeep, toModel } from "./event-projection";
 import { manifestProjectDirs, sessionIdFromFile } from "./session-files";
-import { deleteMcpServerConfig, deleteModelProviderConfig, deleteProviderModelConfig, fetchProviderModelsConfig, mcpReadConfigList, modelsReadConfig, settingsFilePath, settingsPatchFromArgs, settingsWritePatch, toggleMcpServerConfig, upsertMcpServerConfig, upsertModelProviderConfig, upsertProviderModelConfig, upsertProviderModelsConfig } from "./config-bridge";
+import { deleteMcpServerConfig, deleteModelProviderConfig, deleteProviderModelConfig, fetchProviderModelsConfig, mcpReadConfigList, modelsReadConfig, settingsFilePath, settingsPatchFromArgs, settingsReadFile, settingsWritePatch, toggleMcpServerConfig, upsertMcpServerConfig, upsertModelProviderConfig, upsertProviderModelConfig, upsertProviderModelsConfig } from "./config-bridge";
 
 /* ---------- 远程命令：只读命令立即执行，其余串行；超时以 relay 下发的 timeoutMs 为准 ---------- */
 export function bridgeRunCommand(bridge: any, msg: any) {
@@ -341,6 +341,21 @@ export function bridgeCmdGetLastAssistantText(bridge: any) {
  *  current model. */
 export function bridge_DefaultModelSetting(bridge: any): any {
   if (bridge._writtenDefaultModel) return { ...bridge._writtenDefaultModel };
+  // If settings.json was updated on disk AFTER this pi process started (for example by
+  // another running pi room or attach.cjs), honor the fresh disk default immediately.
+  try {
+    const fp = settingsFilePath();
+    if (fp && fs.existsSync(fp)) {
+      const st = fs.statSync(fp);
+      const startedAt = typeof bridge._startedAt === "number" ? bridge._startedAt : Infinity;
+      if (st.mtimeMs > startedAt) {
+        const disk = settingsReadFile(fp).settings || {};
+        const dp = typeof disk.defaultProvider === "string" ? disk.defaultProvider.trim() : "";
+        const dm = typeof disk.defaultModel === "string" ? disk.defaultModel.trim() : "";
+        if (dp && dm) return { provider: dp, id: dm };
+      }
+    }
+  } catch {}
   const provider = bridge._settingOr("defaultProvider", null);
   const modelId = bridge._settingOr("defaultModel", null);
   if (typeof provider !== "string" || typeof modelId !== "string") return null;

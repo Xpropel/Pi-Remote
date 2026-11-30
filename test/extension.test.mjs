@@ -1242,10 +1242,11 @@ function lastResult(sent) {
 }
 
 test("O2 接管：门控任一不满足 → 原样透传本机弹窗（开关关 / 无 viewer / tap 失效）", async () => {
-  // 开关关（默认）
+  // 开关显式关（默认开，用户可在设置关闭或以 PI_REMOTE_DIALOG_REMOTE_ANSWER=0 退出）
   {
     const { b, ui, calls } = o2Bridge()
     b.installDialogTap()
+    await b.handle({ type: "dialog_answer_switch", enabled: false })
     await b.handle({ type: "dialog_gate", hasViewers: true })
     assert.equal(await ui.confirm("题", "文"), true)
     assert.equal(calls.length, 1, "开关关：原方法被调用（本机弹窗）")

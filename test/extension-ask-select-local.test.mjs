@@ -237,3 +237,140 @@ test("A-1 execute: remote hold still wins in TUI mode; local renderers stay unto
   assert.equal(r.details.kind, "select")
   b.clearTimers()
 })
+
+test("ask_user 无 UI 模式（hasUI:false）只要远程门控就绪即可直接远程作答（单选/哨兵二段/多选/确认/自由文本）", async () => {
+  const b = new ext.Bridge()
+  const sent = []
+  b.ws = { bufferedAmount: 0, readyState: 1, send(s) { sent.push(JSON.parse(s)) }, close() {} }
+  b.connected = true
+  b.roomId = "room-headless-ask"
+  // dialogAnswerEnabled 默认开，无需手动拨开关；tapState 保持 off 也能直连远程应答
+  assert.equal(b.dialogAnswerEnabled, true)
+  assert.equal(b.tapState, "off")
+  await b.handle({ type: "dialog_gate", hasViewers: true })
+
+  // 1) 单选 + 哨兵二段自由输入
+  const p1 = b.executeAskUser({ question: "想吃什么？", options: ["面条", "米饭"] }, { hasUI: false })
+  assert.ok(b.dialogActiveId)
+  const firstId = b.dialogActiveId
+  b.noteDialogAnswer({ aid: "h1", dialogId: firstId, action: "submit", value: ext.ASK_FREE_TEXT_SENTINEL })
+  await new Promise((r) => setImmediate(r))
+  assert.ok(b.dialogActiveId && b.dialogActiveId !== firstId, "选哨兵后应立即进入二段 input 持留")
+  b.noteDialogAnswer({ aid: "h2", dialogId: b.dialogActiveId, action: "submit", value: "炒河粉" })
+  const r1 = await p1
+  assert.equal(r1.details.answer, "炒河粉")
+  assert.equal(r1.details.kind, "select+input")
+
+  // 2) 多选
+  const p2 = b.executeAskUser({ question: "配菜？", options: ["葱", "香菜", "蒜"], multi: true }, { hasUI: false })
+  assert.ok(b.dialogActiveId)
+  b.noteDialogAnswer({ aid: "h3", dialogId: b.dialogActiveId, action: "submit", values: ["葱", "蒜"] })
+  const r2 = await p2
+  assert.deepEqual(r2.details.answers, ["葱", "蒜"])
+
+  // 3) 二元确认
+  const p3 = b.executeAskUser({ question: "确认执行？", kind: "confirm", detail: "说明" }, { hasUI: false })
+  assert.ok(b.dialogActiveId)
+  b.noteDialogAnswer({ aid: "h4", dialogId: b.dialogActiveId, action: "allow" })
+  const r3 = await p3
+  assert.equal(r3.details.answer, "是")
+
+  // 4) 自由文本
+  const p4 = b.executeAskUser({ question: "输入备注" }, { hasUI: false })
+  assert.ok(b.dialogActiveId)
+  b.noteDialogAnswer({ aid: "h5", dialogId: b.dialogActiveId, action: "submit", value: "不要辣" })
+  const r4 = await p4
+  assert.equal(r4.details.answer, "不要辣")
+
+  // 5) 单选允许自由输入时，一步直接提交自定义文本（无需切二段空卡）；allowFreeText:false 仍严格拒绝列表外值
+  const p5 = b.executeAskUser({ question: "想吃什么？", options: ["面条", "米饭"] }, { hasUI: false })
+  assert.ok(b.dialogActiveId)
+  b.noteDialogAnswer({ aid: "h6", dialogId: b.dialogActiveId, action: "submit", value: "我自己煮饺子" })
+  const r5 = await p5
+  assert.equal(r5.details.answer, "我自己煮饺子")
+  assert.equal(r5.details.kind, "select+input")
+
+  const p6 = b.executeAskUser({ question: "严格二选一", options: ["甲", "乙"], allowFreeText: false }, { hasUI: false })
+  const strictId = b.dialogActiveId
+  assert.ok(strictId)
+  b.noteDialogAnswer({ aid: "h7", dialogId: strictId, action: "submit", value: "丙" })
+  const badRes = sent.filter((f) => f.type === "dialog_answer_result" && f.aid === "h7").at(-1)
+  assert.equal(badRes.ok, false)
+  assert.equal(badRes.code, "bad_args")
+  b.noteDialogAnswer({ aid: "h8", dialogId: strictId, action: "submit", value: "乙" })
+  const r6 = await p6
+  assert.equal(r6.details.answer, "乙")
+
+  b.clearTimers()
+})
+
+test("ask_user 热回收：本机等待期间 viewer 进房 / 刷新重连 / 开启网页回答，均立即无缝升级为远程可答卡", async () => {
+  const b = new ext.Bridge()
+  const events = []
+  b.emitEvent = (ev) => events.push(ev)
+  b.send = () => true
+  b.roomId = "room-reclaim"
+  b.tapState = "ok"
+
+  // 一个长期挂起直到被 AbortSignal 关闭的 TUI custom 组件（模拟真实终端等待）
+  const liveUi = {
+    select: async () => undefined,
+    confirm: async () => true,
+    input: async () => undefined,
+    custom: async (factory) => new Promise((resolve) => {
+      factory({ requestRender() {} }, {}, null, (val) => resolve(val))
+    }),
+  }
+
+  // 场景 A：发起提问时无 viewer（切去了别的会话），先落本机观察态；随后用户点通知进房（dialog_gate: true）→ 热回收为远程可答
+  b.dialogGateHasViewers = false
+  const pA = b.executeAskUser({ question: "选哪个方案？", options: ["方案 A", "方案 B"], allowFreeText: false, timeoutSec: 60 }, { hasUI: true, mode: "tui", ui: liveUi })
+  await new Promise((r) => setImmediate(r))
+  assert.equal(b.dialogActiveId, null, "无 viewer 时走本机")
+  const obsA = events.filter((e) => e.type === "dialog_open").at(-1)
+  assert.equal(obsA.answerable, undefined, "初始为观察态")
+
+  await b.handle({ type: "dialog_gate", hasViewers: true })
+  await new Promise((r) => setImmediate(r))
+  await new Promise((r) => setImmediate(r))
+  assert.ok(b.dialogActiveId, "viewer 进房后应热回收为远程持留")
+  const promotedA = events.filter((e) => e.type === "dialog_open").at(-1)
+  assert.equal(promotedA.answerable, true, "新开卡应带 answerable:true")
+  assert.ok(events.some((e) => e.type === "dialog_close" && e.dialogId === obsA.dialogId), "旧观察卡应成对关闭")
+
+  // 场景 B：回答前模拟 F5 刷新（viewer 离场 100ms 后重连）→ 先交回本机，重连后再次无缝回收为可答
+  await b.handle({ type: "dialog_gate", hasViewers: false })
+  await new Promise((r) => setImmediate(r))
+  assert.equal(b.dialogActiveId, null, "刷新断开时先交回本机")
+  await b.handle({ type: "dialog_gate", hasViewers: true })
+  await new Promise((r) => setImmediate(r))
+  await new Promise((r) => setImmediate(r))
+  assert.ok(b.dialogActiveId, "刷新重连后再次热回收为远程持留")
+  b.noteDialogAnswer({ aid: "rec-1", dialogId: b.dialogActiveId, action: "submit", value: "方案 B" })
+  const rA = await pA
+  assert.equal(rA.details.answer, "方案 B")
+
+  // 场景 C：原本关掉了网页回答开关，提问落本机只读；用户在只读卡上点“开启网页回答”（dialog_answer_switch: true）→ 当场热回收
+  await b.handle({ type: "dialog_answer_switch", enabled: false })
+  const pC = b.executeAskUser({ question: "现在切开开关？", options: ["甲", "乙"], allowFreeText: false }, { hasUI: true, mode: "tui", ui: liveUi })
+  await new Promise((r) => setImmediate(r))
+  assert.equal(b.dialogActiveId, null, "开关关时走本机")
+  await b.handle({ type: "dialog_answer_switch", enabled: true })
+  await new Promise((r) => setImmediate(r))
+  await new Promise((r) => setImmediate(r))
+  assert.ok(b.dialogActiveId, "开启网页回答后当场热回收")
+  b.noteDialogAnswer({ aid: "rec-2", dialogId: b.dialogActiveId, action: "submit", value: "甲" })
+  const rC = await pC
+  assert.equal(rC.details.answer, "甲")
+
+  // 场景 D：本机等待期间用户点停止（caller signal abort）→ 立即按未作答取消，不误触发回收
+  await b.handle({ type: "dialog_gate", hasViewers: false })
+  const ac = new AbortController()
+  const pD = b.executeAskUser({ question: "会被中止？", options: ["甲", "乙"], allowFreeText: false }, { hasUI: true, mode: "tui", ui: liveUi }, ac.signal)
+  await new Promise((r) => setImmediate(r))
+  ac.abort()
+  const rD = await pD
+  assert.equal(rD.details.cancelled, true)
+
+  b.clearTimers()
+})

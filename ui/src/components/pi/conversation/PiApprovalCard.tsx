@@ -15,7 +15,7 @@ import {
 } from "@/pi/model/approvalAnnounce"
 import { T_ATTENTION, T_ERROR, T_SECONDARY } from "./styles"
 import type { PiDialogCard } from "@/components/pi/shared/types"
-import { approvalPartsOf, dialogIsApproval, dialogSealedBlockedText } from "@/pi/model/dialogCard"
+import { approvalPartsOf, ASK_FREE_TEXT_SENTINEL, dialogIsApproval, dialogSealedBlockedText } from "@/pi/model/dialogCard"
 
 export type PiApprovalState = "open" | "sending" | "failed" | "answered-elsewhere" | "denied" | "expired" | "stopped"
 
@@ -43,6 +43,8 @@ export interface PiApprovalCardProps {
   onAnswer?: (answer: PiApprovalAnswer) => void
   /** failed 时卡内"重试" */
   onRetry?: () => void
+  /** 只读观察态（未加密阻塞）且远程回答开关关闭时，卡内一键开启网页回答 */
+  onEnableRemoteAnswer?: () => void
   className?: string
 }
 
@@ -66,6 +68,7 @@ export function PiApprovalCard({
   maxHeight,
   onAnswer,
   onRetry,
+  onEnableRemoteAnswer,
   className,
 }: PiApprovalCardProps) {
   const phone = variant === "phone"
@@ -79,6 +82,8 @@ export function PiApprovalCard({
   const [denying, setDenying] = useState(false)
   const [denyNote, setDenyNote] = useState("")
   const [text, setText] = useState(() => (dialog.kind === "editor" ? dialog.prefill || "" : ""))
+  // 单选卡自带的「其他（自己输入）」就地输入框：保留上方全部选项随时可看可点，不再切去二段空卡
+  const [customText, setCustomText] = useState("")
   // 多选（multiselect）的勾选集：点选只改本地集，点「确认」才整份提交（区别于 select 的点即答）
   const [checked, setChecked] = useState<ReadonlySet<string>>(() => new Set())
   const sending = state === "sending"
@@ -116,6 +121,8 @@ export function PiApprovalCard({
   // question/command split; ask_user cards keep the plain layout.
   const approval = dialogIsApproval(dialog)
   const approvalParts = approval ? approvalPartsOf(dialog) : null
+  const hasInlineFreeText = !approval && kind === "select" && options.includes(ASK_FREE_TEXT_SENTINEL)
+  const selectOptions = hasInlineFreeText ? options.filter((opt) => opt !== ASK_FREE_TEXT_SENTINEL) : options
   // 多选的选择数区间（桥侧组帧已钳制；这里再按实际选项数收一遍，防旧帧/坏帧）
   const minSel = Math.min(Math.max(0, dialog.minSelect ?? 1), options.length)
   const maxSel = Math.min(Math.max(minSel, dialog.maxSelect ?? options.length), options.length)
@@ -184,28 +191,78 @@ export function PiApprovalCard({
           </>
         )}
         {!answerable ? (
-          <div className={cn("mt-3 text-(length:--cw-text-md)", T_SECONDARY)}>
-            {dialog.sealedBlocked ? dialogSealedBlockedText(dialog.sealedBlocked) : "只能在电脑上回答"}
+          <div className="mt-3 flex flex-col gap-2">
+            {!dialog.sealedBlocked && (kind === "select" || kind === "multiselect") && options.length > 0 && (
+              <div className="flex flex-col gap-1.5" aria-label="选项预览">
+                {options.map((opt) => (
+                  <div
+                    key={opt}
+                    className={cn(
+                      "flex w-full items-center gap-2 rounded-(--cw-radius-button) border border-(--cw-border) bg-(--cw-surface) px-3 text-left text-(length:--cw-text-md) text-(--cw-text-3) opacity-75",
+                      rowH,
+                    )}
+                  >
+                    <span className="min-w-0 flex-1">{approval ? translate(opt) : opt}</span>
+                  </div>
+                ))}
+              </div>
+            )}
+            <div className={cn("flex flex-wrap items-center gap-x-2 gap-y-1 text-(length:--cw-text-md)", T_SECONDARY)}>
+              <span>{dialog.sealedBlocked ? dialogSealedBlockedText(dialog.sealedBlocked) : "只能在电脑上回答"}</span>
+              {interactive && !dialog.sealedBlocked && onEnableRemoteAnswer && (
+                <InlineLink className="text-(--cw-text) underline" onClick={onEnableRemoteAnswer}>
+                  开启网页回答
+                </InlineLink>
+              )}
+            </div>
           </div>
         ) : kind === "select" ? (
-          <div className="mt-3 flex flex-col gap-1.5" role="listbox" aria-label="选项">
-            {options.map((opt) => {
-              const busy = state === "sending" && answering === opt
-              return (
-                <button
-                  key={opt}
-                  type="button"
-                  role="option"
-                  aria-selected={busy}
-                  disabled={state === "sending"}
-                  onClick={interactive ? () => answer({ action: "submit", value: opt }) : undefined}
-                  className={cn(OPTION, "border-(--cw-border)", rowH)}
+          <div className="mt-3 flex flex-col gap-1.5">
+            <div className="flex flex-col gap-1.5" role="listbox" aria-label="选项">
+              {selectOptions.map((opt) => {
+                const busy = state === "sending" && answering === opt
+                return (
+                  <button
+                    key={opt}
+                    type="button"
+                    role="option"
+                    aria-selected={busy}
+                    disabled={state === "sending"}
+                    onClick={interactive ? () => answer({ action: "submit", value: opt }) : undefined}
+                    className={cn(OPTION, "border-(--cw-border)", rowH)}
+                  >
+                    <span className="min-w-0 flex-1">{approval ? translate(opt) : opt}</span>
+                    {busy && <PiSpinner size={12} tone="muted" label="发送中" />}
+                  </button>
+                )
+              })}
+            </div>
+            {hasInlineFreeText && (
+              <div data-pi-part="approval-inline-input" className="mt-0.5 flex items-center gap-2">
+                <input
+                  type="text"
+                  aria-label="其他（自己输入）"
+                  value={customText}
+                  placeholder="其他（自己输入）…"
+                  maxLength={500}
+                  disabled={!interactive || sending}
+                  onChange={(e) => setCustomText(e.target.value)}
+                  onKeyDown={(e) => {
+                    if (e.key === "Enter" && !e.nativeEvent.isComposing && customText.trim()) {
+                      answer({ action: "submit", value: customText.trim() })
+                    }
+                  }}
+                  className={cn(INPUT, "min-w-0 flex-1", rowH, phone ? "text-[16px]" : "text-(length:--cw-text-md)")}
+                />
+                <Button
+                  className={cn("shrink-0", phone ? "h-12 px-4" : "h-9 px-3.5")}
+                  disabled={!interactive || sending || !customText.trim()}
+                  onClick={interactive ? () => answer({ action: "submit", value: customText.trim() }) : undefined}
                 >
-                  <span className="min-w-0 flex-1">{approval ? translate(opt) : opt}</span>
-                  {busy && <PiSpinner size={12} tone="muted" label="发送中" />}
-                </button>
-              )
-            })}
+                  {state === "sending" && answering === customText.trim() ? <PiSpinner size={12} tone="muted" label="发送中" /> : "提交"}
+                </Button>
+              </div>
+            )}
             {dialog.optionsTotal != null && dialog.optionsTotal > options.length && (
               <div className={cn("text-(length:--cw-text-sm)", T_SECONDARY)}>
                 {`还有 ${dialog.optionsTotal - options.length} 项没有传过来，请在电脑上选`}
@@ -296,18 +353,24 @@ export function PiApprovalCard({
             ) : (
               <input
                 type="text"
+                autoFocus
+                data-pi-autofocus=""
                 aria-label={dialog.title || "回答"}
                 value={text}
                 placeholder={dialog.placeholder || "输入回答…"}
                 disabled={sending}
                 onChange={(e) => setText(e.target.value)}
                 onKeyDown={(e) => {
-                  if (e.key === "Enter" && !e.nativeEvent.isComposing) answer({ action: "submit", value: text })
+                  if (e.key === "Enter" && !e.nativeEvent.isComposing && text.trim()) answer({ action: "submit", value: text })
                 }}
                 className={cn(INPUT, phone ? "text-[16px]" : "text-(length:--cw-text-md)")}
               />
             )}
-            <Button className={cn("self-end", phone ? "h-11 px-4" : "")} disabled={sending} onClick={() => answer({ action: "submit", value: text })}>
+            <Button
+              className={cn("self-end", phone ? "h-11 px-4" : "")}
+              disabled={sending || (kind === "input" && !text.trim())}
+              onClick={() => answer({ action: "submit", value: text })}
+            >
               提交
             </Button>
           </div>

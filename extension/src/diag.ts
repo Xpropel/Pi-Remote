@@ -367,16 +367,29 @@ const FILE_IMAGE_MIME: Record<string, string> = {
 };
 
 const FILE_TEXT_MIME: Record<string, string> = {
-  txt: "text/plain", text: "text/plain", log: "text/plain", ini: "text/plain", conf: "text/plain", toml: "text/plain",
-  md: "text/markdown", markdown: "text/markdown",
-  json: "application/json", jsonl: "application/x-ndjson",
-  js: "text/javascript", mjs: "text/javascript", cjs: "text/javascript", jsx: "text/plain", ts: "text/plain", tsx: "text/plain",
-  css: "text/css", html: "text/html", htm: "text/html", xml: "application/xml", svg: "image/svg+xml",
-  yml: "application/yaml", yaml: "application/yaml", csv: "text/csv",
-  sh: "text/x-shellscript", bash: "text/x-shellscript", zsh: "text/x-shellscript",
-  py: "text/x-python", go: "text/plain", rs: "text/plain", java: "text/plain", c: "text/plain", h: "text/plain", cpp: "text/plain", hpp: "text/plain",
-  sql: "text/plain", env: "text/plain",
+  txt: "text/plain", text: "text/plain", log: "text/plain", ini: "text/plain", conf: "text/plain", cfg: "text/plain", toml: "text/plain",
+  md: "text/markdown", markdown: "text/markdown", mdx: "text/markdown",
+  json: "application/json", jsonc: "application/json", json5: "application/json", jsonl: "application/x-ndjson", ndjson: "application/x-ndjson",
+  js: "text/javascript", mjs: "text/javascript", cjs: "text/javascript", jsx: "text/plain",
+  ts: "text/plain", tsx: "text/plain", mts: "text/plain", cts: "text/plain",
+  css: "text/css", scss: "text/plain", less: "text/plain", html: "text/html", htm: "text/html",
+  vue: "text/plain", svelte: "text/plain", xml: "application/xml", svg: "image/svg+xml",
+  yml: "application/yaml", yaml: "application/yaml", csv: "text/csv", tsv: "text/tab-separated-values",
+  sh: "text/x-shellscript", bash: "text/x-shellscript", zsh: "text/x-shellscript", ps1: "text/plain", bat: "text/plain", cmd: "text/plain",
+  py: "text/x-python", rb: "text/plain", php: "text/plain", go: "text/plain", rs: "text/plain",
+  java: "text/plain", kt: "text/plain", swift: "text/plain", dart: "text/plain", lua: "text/plain",
+  c: "text/plain", h: "text/plain", cpp: "text/plain", hpp: "text/plain", cs: "text/plain",
+  sql: "text/plain", env: "text/plain", diff: "text/x-diff", patch: "text/x-diff",
 };
+
+const FILE_SUFFIX_SKIP_DIRS = new Set([
+  "node_modules", ".git", ".hg", ".svn", "dist", "build", "out", "target",
+  "vendor", "__pycache__", ".next", ".nuxt", ".venv", "venv", ".cache",
+  ".turbo", ".gradle", ".idea", "Pods",
+]);
+const FILE_SUFFIX_MAX_DEPTH = 6;
+const FILE_SUFFIX_MAX_ENTRIES = 2500;
+const FILE_SUFFIX_MAX_MS = 60;
 
 /** 按扩展名分类：png/jpeg/gif/webp 走 base64，其余按 UTF-8 文本读（未知扩展再按内容嗅探二进制）。 */
 export function mimeForFile(name: any): { kind: "image" | "text"; mimeType: string } {
@@ -389,13 +402,79 @@ export function mimeForFile(name: any): { kind: "image" | "text"; mimeType: stri
 }
 
 /** target 是否在 root 之内（含 root 本身）；path.relative 同时处理 `..` 与绝对路径越界。 */
+function cleanWinPath(value: string, platform: string): string {
+  return platform === "win32" ? String(value).replace(/^\\\\\?\\/, "") : String(value);
+}
+
 function pathWithin(root: string, target: string, platform: string = process.platform): boolean {
   const pa = pathApiFor(platform);
   // Windows 长路径 realpath 可能带 \\?\ 前缀：两侧去掉再比，避免同一个目录因前缀不同被判越界
-  const clean = (value: string) => platform === "win32" ? String(value).replace(/^\\\\\?\\/, "") : String(value);
-  const rel = pa.relative(clean(root), clean(target));
+  const rel = pa.relative(cleanWinPath(root, platform), cleanWinPath(target, platform));
   if (!rel) return true;
   return rel !== ".." && !rel.startsWith(".." + pa.sep) && !pa.isAbsolute(rel);
+}
+
+/**
+ * 相对路径直接查找 ENOENT 时，在 rootReal 内做有界 BFS 按路径后缀反查（支持模型只写短文件名如 `bridge.ts` 或 `src/bridge.ts`）。
+ * 严格拒绝 `..` 与任何逃出 rootReal 的符号链接；跳过 node_modules/.git 等大目录，限定深度/条目/耗时。
+ */
+function findFileBySuffixInRoot(rootReal: string, requested: string, platform: string): string | null {
+  const norm = String(requested || "").trim().replace(/\\/g, "/").replace(/^(?:\.\/)+/, "");
+  if (!norm || norm.startsWith("/")) return null;
+  const parts = norm.split("/").filter(Boolean);
+  if (!parts.length || parts.some((p) => p === "..")) return null;
+  const needle = parts.join("/");
+  const needleLower = needle.toLowerCase();
+  const pa = pathApiFor(platform);
+  const deadline = Date.now() + FILE_SUFFIX_MAX_MS;
+  let visited = 0;
+  let ciHit: string | null = null;
+  const queue: Array<{ dir: string; relPrefix: string; depth: number }> = [{ dir: rootReal, relPrefix: "", depth: 0 }];
+
+  const verifyFile = (full: string): string | null => {
+    try {
+      const real = fs.realpathSync(full);
+      if (!pathWithin(rootReal, real, platform)) return null;
+      if (!fs.statSync(real).isFile()) return null;
+      return real;
+    } catch {
+      return null;
+    }
+  };
+
+  while (queue.length > 0 && visited < FILE_SUFFIX_MAX_ENTRIES && Date.now() <= deadline) {
+    const cur = queue.shift()!;
+    let entries: fs.Dirent[];
+    try {
+      entries = fs.readdirSync(cur.dir, { withFileTypes: true });
+    } catch {
+      continue;
+    }
+    for (const entry of entries) {
+      visited += 1;
+      if (visited > FILE_SUFFIX_MAX_ENTRIES || Date.now() > deadline) break;
+      const name = String(entry.name || "");
+      if (!name) continue;
+      const rel = cur.relPrefix ? `${cur.relPrefix}/${name}` : name;
+      const full = pa.join(cur.dir, name);
+      if (entry.isFile() || entry.isSymbolicLink()) {
+        if (rel === needle || rel.endsWith("/" + needle)) {
+          const verified = verifyFile(full);
+          if (verified) return verified;
+        } else if (!ciHit) {
+          const relLower = rel.toLowerCase();
+          if (relLower === needleLower || relLower.endsWith("/" + needleLower)) {
+            const verified = verifyFile(full);
+            if (verified) ciHit = verified;
+          }
+        }
+      }
+      if (entry.isDirectory() && cur.depth < FILE_SUFFIX_MAX_DEPTH && !FILE_SUFFIX_SKIP_DIRS.has(name)) {
+        queue.push({ dir: full, relPrefix: rel, depth: cur.depth + 1 });
+      }
+    }
+  }
+  return ciHit;
 }
 
 function fileAccessError(e: any): RemoteError {
@@ -408,7 +487,7 @@ function fileAccessError(e: any): RemoteError {
 
 /**
  * 路径监狱：相对路径按 root（当前会话 cwd）解析，绝对路径也必须落在 root 内。
- * 先用字面路径挡 `..`，再 realpath 挡符号链接逃逸；返回真实路径供后续 open。
+ * 先用字面路径挡 `..`，再 realpath 挡符号链接逃逸；相对路径 ENOENT 时在 root 内做有界后缀反查。
  */
 export function resolveFileInRoot(root: any, requested: any, platform: string = process.platform): string {
   if (typeof requested !== "string" || !requested.trim()) throw new RemoteError("bad_args", "get_file 需要 path");
@@ -432,6 +511,10 @@ export function resolveFileInRoot(root: any, requested: any, platform: string = 
     real = fs.realpathSync(candidate);
   } catch (e: any) {
     if (!lexicalInside) throw new RemoteError("cwd_not_allowed", "路径越界：只能读取当前会话目录内的文件");
+    if (e && e.code === "ENOENT" && !pa.isAbsolute(requested)) {
+      const found = findFileBySuffixInRoot(rootReal, requested, platform);
+      if (found) return found;
+    }
     throw fileAccessError(e);
   }
   if (!pathWithin(rootReal, real, platform)) throw new RemoteError("cwd_not_allowed", "路径越界：符号链接指向当前会话目录之外");
@@ -474,6 +557,21 @@ function decodeUtf8Prefix(buf: Buffer, cutTail: boolean): string | null {
  */
 export function readFileInRoot(root: any, requested: any, platform: string = process.platform) {
   const real = resolveFileInRoot(root, requested, platform);
+  let resolvedPath: string | undefined;
+  const pa = pathApiFor(platform);
+  if (typeof requested === "string" && !pa.isAbsolute(requested)) {
+    let rootReal: string;
+    try {
+      rootReal = fs.realpathSync(String(root || ""));
+    } catch {
+      rootReal = realDir(String(root || ""), platform);
+    }
+    const relPosix = pa.relative(cleanWinPath(rootReal, platform), cleanWinPath(real, platform)).replace(/\\/g, "/");
+    const reqNorm = requested.trim().replace(/\\/g, "/").replace(/^(?:\.\/)+/, "");
+    if (relPosix && relPosix !== reqNorm && (platform !== "win32" || relPosix.toLowerCase() !== reqNorm.toLowerCase())) {
+      resolvedPath = relPosix;
+    }
+  }
   let fd: number;
   try {
     fd = fs.openSync(real, "r");
@@ -492,7 +590,15 @@ export function readFileInRoot(root: any, requested: any, platform: string = pro
         throw new RemoteError("payload_too_large", `图片过大（${size} 字节，上限 ${FILE_MAX_BYTES} 字节），不返回截断的图片`);
       }
       const buf = readFdBytes(fd, size);
-      return { name, mimeType: info.mimeType, size: buf.length, encoding: "base64", data: buf.toString("base64"), truncated: false };
+      return {
+        name,
+        mimeType: info.mimeType,
+        size: buf.length,
+        encoding: "base64",
+        data: buf.toString("base64"),
+        truncated: false,
+        ...(resolvedPath ? { resolvedPath } : {}),
+      };
     }
     const buf = readFdBytes(fd, Math.min(size, FILE_MAX_BYTES));
     // 二进制嗅探：NUL 或非法 UTF-8 都明确报不支持，不把乱码当文本回给网页
@@ -500,7 +606,15 @@ export function readFileInRoot(root: any, requested: any, platform: string = pro
     const truncated = size > buf.length;
     const data = decodeUtf8Prefix(buf, truncated);
     if (data == null) throw new RemoteError("unsupported", "不是 UTF-8 文本文件，二进制不支持预览");
-    return { name, mimeType: info.mimeType, size, encoding: "utf8", data, truncated };
+    return {
+      name,
+      mimeType: info.mimeType,
+      size,
+      encoding: "utf8",
+      data,
+      truncated,
+      ...(resolvedPath ? { resolvedPath } : {}),
+    };
   } finally {
     try { fs.closeSync(fd); } catch {}
   }

@@ -491,14 +491,14 @@ describe("旧键 pi_remote_style 的三项（model/legacyStyle.ts；P7 B4 前对
   test("读：空、坏 JSON、数组、坏值都回默认，完整偏好取三项；写：合并、其余字段原样保留", async () => {
     const { LEGACY_STYLE_DEFAULTS, LEGACY_STYLE_KEY, legacyStyleOf, legacyStyleWrite } = await import("../ui/src/pi/model/legacyStyle.ts")
     assert.equal(LEGACY_STYLE_KEY, "pi_remote_style")
-    assert.deepEqual({ ...LEGACY_STYLE_DEFAULTS }, { completionSound: false, dialogRemoteAnswer: false, queueSend: "interrupt" })
+    assert.deepEqual({ ...LEGACY_STYLE_DEFAULTS }, { completionSound: false, dialogRemoteAnswer: true, queueSend: "interrupt" })
     for (const raw of [null, "{", "[]", JSON.stringify({ completionSound: "yes", dialogRemoteAnswer: 1, queueSend: "later" })]) {
       assert.deepEqual(legacyStyleOf(raw), { ...LEGACY_STYLE_DEFAULTS }, String(raw))
     }
-    const full = JSON.stringify({ completionSound: true, dialogRemoteAnswer: true, queueSend: "steer", theme: "forest", chrome: "current" })
-    assert.deepEqual(legacyStyleOf(full), { completionSound: true, dialogRemoteAnswer: true, queueSend: "steer" })
+    const full = JSON.stringify({ completionSound: true, dialogRemoteAnswer: false, queueSend: "steer", theme: "forest", chrome: "current" })
+    assert.deepEqual(legacyStyleOf(full), { completionSound: true, dialogRemoteAnswer: false, queueSend: "steer" })
     const merged = legacyStyleWrite(full, { completionSound: false, queueSend: "interrupt" })
-    assert.deepEqual(legacyStyleOf(merged), { completionSound: false, dialogRemoteAnswer: true, queueSend: "interrupt" })
+    assert.deepEqual(legacyStyleOf(merged), { completionSound: false, dialogRemoteAnswer: false, queueSend: "interrupt" })
     assert.equal(JSON.parse(merged).theme, "forest", "别的字段原样保留")
     assert.equal(JSON.parse(merged).chrome, "current")
     assert.equal(legacyStyleOf(legacyStyleWrite(null, { completionSound: true })).completionSound, true)

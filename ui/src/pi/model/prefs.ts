@@ -35,7 +35,7 @@ export type PiPrefs = {
   delivery: PiDeliveryPref
   /** 回合结束提示音，默认关 */
   completionSound: boolean
-  /** 对话框远程应答（O2），默认关 */
+  /** 对话框远程应答（O2），默认开（与 ask_user 同口径；无 viewer 在线时桥侧自动回落本机终端，显式关仍生效） */
   dialogRemoteAnswer: boolean
   /** G1 ask_user tool switch (sent to the bridge via ask_user_switch).
    *  Default ON since the fix wave of 2026-10-30 (ruling D): the device-side
@@ -64,7 +64,7 @@ export const DEFAULT_PI_PREFS: PiPrefs = {
   grouping: "device",
   delivery: "steer",
   completionSound: false,
-  dialogRemoteAnswer: false,
+  dialogRemoteAnswer: true,
   askUserEnabled: true,
   approvalGateEnabled: false,
   approvalGateTier: "high-risk",

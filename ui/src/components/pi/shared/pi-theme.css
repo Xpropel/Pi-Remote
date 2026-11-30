@@ -431,6 +431,45 @@
     transform: rotate(360deg);
   }
 }
+/* 文件视图加载动画：顶部传输光条、代码骨架微脉动与加载浮卡三点波浪（减少动效时由下方总开关静默） */
+@keyframes pi-file-progress-slide {
+  0% {
+    transform: translateX(-100%);
+  }
+  100% {
+    transform: translateX(300%);
+  }
+}
+@keyframes pi-file-skeleton-pulse {
+  0%,
+  100% {
+    opacity: 0.42;
+  }
+  50% {
+    opacity: 0.85;
+  }
+}
+@keyframes pi-file-dot-bounce {
+  0%,
+  80%,
+  100% {
+    opacity: 0.3;
+    transform: translateY(0);
+  }
+  40% {
+    opacity: 1;
+    transform: translateY(-2.5px);
+  }
+}
+.pi-file-loading-bar {
+  animation: pi-file-progress-slide 1.35s cubic-bezier(0.4, 0, 0.2, 1) infinite;
+}
+.pi-file-skeleton-line {
+  animation: pi-file-skeleton-pulse 1.5s ease-in-out infinite;
+}
+.pi-file-loading-dot {
+  animation: pi-file-dot-bounce 1.2s ease-in-out infinite;
+}
 
 /*
  * v1.2（D-04、D-09，design §4.7）：减少动效。转场改成直接切换，spinner 停转（静止的半圆），淡出 / sheet 滑入不播，

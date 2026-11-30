@@ -254,15 +254,15 @@ test("ext_status 带设备侧开关真值；开关变化补发新快照", async 
   b.roomId = "r"
   b.emitExtStatus()
   const first = frames.filter((f) => f.type === "ext_status").at(-1)
-  assert.deepEqual(first.switches, { dialogRemoteAnswer: false, approvalGate: { enabled: false, tier: "high-risk" }, askUserEnabled: true })
+  assert.deepEqual(first.switches, { dialogRemoteAnswer: true, approvalGate: { enabled: false, tier: "high-risk" }, askUserEnabled: true })
 
   await b.handle({ type: "approval_gate_switch", enabled: true, tier: "list" })
   const afterGate = frames.filter((f) => f.type === "ext_status").at(-1)
   assert.deepEqual(afterGate.switches.approvalGate, { enabled: true, tier: "list" }, "审批门下达后补发新真值")
 
-  await b.handle({ type: "dialog_answer_switch", enabled: true })
+  await b.handle({ type: "dialog_answer_switch", enabled: false })
   const afterAnswer = frames.filter((f) => f.type === "ext_status").at(-1)
-  assert.equal(afterAnswer.switches.dialogRemoteAnswer, true, "远程应答开启后补发新真值")
+  assert.equal(afterAnswer.switches.dialogRemoteAnswer, false, "远程应答关闭后补发新真值")
 
   await b.handle({ type: "ask_user_switch", enabled: false })
   const afterAsk = frames.filter((f) => f.type === "ext_status").at(-1)
@@ -319,7 +319,7 @@ test("ext_status 送达再武装：注册完成补发全量快照；relay 索取
   await b.handle({ type: "room_registered", room: "r", msgCount: 0, rev: null, seq: 0 })
   const onRegister = frames.filter((f) => f.type === "ext_status")
   assert.equal(onRegister.length, 1, "room_registered 后恰补发一份 ext_status")
-  assert.deepEqual(onRegister[0].switches, { dialogRemoteAnswer: false, approvalGate: { enabled: false, tier: "high-risk" }, askUserEnabled: true })
+  assert.deepEqual(onRegister[0].switches, { dialogRemoteAnswer: true, approvalGate: { enabled: false, tier: "high-risk" }, askUserEnabled: true })
 
   // The relay asks when its per-room cache is empty: answer with the
   // full snapshot carrying the CURRENT truth (the gate was flipped

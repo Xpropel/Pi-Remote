@@ -17,6 +17,24 @@ function isSealedArchive(session) {
   return session.enc === 1 && typeof session.ct === "string" && session.ct.length > 0;
 }
 
+function sanitizeLastModel(raw) {
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) return null;
+  const modelId = typeof raw.modelId === "string" ? raw.modelId.trim().slice(0, 200) : typeof raw.id === "string" ? raw.id.trim().slice(0, 200) : "";
+  if (!modelId) return null;
+  const provider = typeof raw.provider === "string" ? raw.provider.trim().slice(0, 100) : "";
+  const name = typeof raw.name === "string" ? raw.name.trim().slice(0, 200) : "";
+  return {
+    ...(provider ? { provider } : {}),
+    modelId,
+    ...(name ? { name } : {}),
+  };
+}
+
+function sanitizeThinkingLevel(raw) {
+  if (typeof raw !== "string") return "";
+  return raw.trim().slice(0, 32);
+}
+
 function sanitizeArchive(session) {
   if (!session || typeof session !== "object") return null;
   const id = typeof session.id === "string" ? session.id.trim() : "";
@@ -51,12 +69,16 @@ function sanitizeArchive(session) {
       messages.push(row);
     }
   }
+  const lastModel = sanitizeLastModel(session.lastModel);
+  const lastThinkingLevel = sanitizeThinkingLevel(session.lastThinkingLevel);
   const body = {
     id,
     cwd: typeof session.cwd === "string" ? session.cwd.slice(0, 500) : "",
     name: session.name ? String(session.name).slice(0, 200) : null,
     firstMessage: session.firstMessage ? String(session.firstMessage).slice(0, 80) : null,
     messageCount: Number(session.messageCount) || messages.length,
+    ...(lastModel ? { lastModel } : {}),
+    ...(lastThinkingLevel ? { lastThinkingLevel } : {}),
     truncated: session.truncated === true,
     omitted: Number(session.omitted) || 0,
     messages,

@@ -726,6 +726,21 @@ class AccountIndex {
       firstMessage = previous.firstMessage || "";
       firstMessageEnc = sourceRow.firstMessageEnc === null ? null : (previous.firstMessageEnc || null);
     }
+    const cleanLastModel = (raw) => {
+      if (!raw || typeof raw !== "object" || Array.isArray(raw)) return null;
+      const modelId = typeof raw.modelId === "string" ? raw.modelId.trim().slice(0, 200) : typeof raw.id === "string" ? raw.id.trim().slice(0, 200) : "";
+      if (!modelId) return null;
+      const provider = typeof raw.provider === "string" ? raw.provider.trim().slice(0, 100) : "";
+      const name = typeof raw.name === "string" ? raw.name.trim().slice(0, 200) : "";
+      return { ...(provider ? { provider } : {}), modelId, ...(name ? { name } : {}) };
+    };
+    const cleanThinking = (raw) => (typeof raw === "string" ? raw.trim().slice(0, 32) : "");
+    const lastModel = sourceRow.lastModel === undefined
+      ? cleanLastModel(previous.lastModel)
+      : cleanLastModel(sourceRow.lastModel);
+    const lastThinkingLevel = sourceRow.lastThinkingLevel === undefined
+      ? cleanThinking(previous.lastThinkingLevel)
+      : cleanThinking(sourceRow.lastThinkingLevel);
     const row = {
       kind: "session",
       id: String(sourceRow.id),
@@ -748,6 +763,8 @@ class AccountIndex {
       active,
       deleted: !!deleted,
     };
+    if (lastModel) row.lastModel = lastModel;
+    if (lastThinkingLevel) row.lastThinkingLevel = lastThinkingLevel;
     // Plaintext rows keep their exact legacy shape: the envelope field is
     // only materialized while a sealed preview is actually stored.
     if (firstMessageEnc) row.firstMessageEnc = firstMessageEnc;

@@ -5,6 +5,7 @@ import { StringDecoder } from "node:string_decoder";
 import { NAME_SCAN_FILES, PROTOCOL, RemoteError } from "./constants";
 import { caseInsensitivePaths, log, readFdBytes, samePath } from "./diag";
 import { msgText, shrinkEntryDeep } from "./event-projection";
+import { settingsFilePath, settingsReadFile } from "./config-bridge";
 import { SESSION_FILE_EXPORT_DEFAULT_BYTES, SESSION_FILE_EXPORT_MAX_BYTES, SESSION_FILE_TEXT_READ_MAX_BYTES, SESSION_INFO_NAME_MAX, activeSessionPathFromScan, fallbackConversationText, formatBytes, normalizeSessionEntry, pathFromScan, readAllSync, readSessionFileStrict, readSessionHeaderLine, scanSessionFile, sessionFileError, sessionParentPathOf, writeAllSync } from "./session-files";
 import type { SessionEntryMeta, SessionFileScan } from "./session-files";
 
@@ -928,6 +929,123 @@ export function bridgeNavigateTreeError(bridge: any, e: any): RemoteError {
   return new RemoteError("internal", "跳转失败：" + msg);
 }
 
+function branchLastModelMeta(branch: any[]): { lastModel: { provider?: string; modelId: string } | null; lastThinkingLevel: string | null } {
+  let lastModel: { provider?: string; modelId: string } | null = null;
+  let lastModelChange: { provider?: string; modelId: string } | null = null;
+  let lastThinkingLevel: string | null = null;
+  for (const entry of branch) {
+    if (!entry || typeof entry !== "object") continue;
+    if (entry.type === "model_change") {
+      const provider = typeof entry.provider === "string" ? entry.provider.trim() : "";
+      const modelId = typeof entry.modelId === "string" ? entry.modelId.trim() : typeof entry.model === "string" ? entry.model.trim() : "";
+      if (modelId) {
+        const next = provider ? { provider, modelId } : { modelId };
+        lastModelChange = next;
+        lastModel = next;
+      }
+    } else if (entry.type === "thinking_level_change") {
+      const lvl = typeof entry.thinkingLevel === "string" ? entry.thinkingLevel.trim() : typeof entry.level === "string" ? entry.level.trim() : "";
+      if (lvl) lastThinkingLevel = lvl;
+    } else if (entry.type === "message" && entry.message && entry.message.role === "assistant") {
+      const msg = entry.message;
+      const modelId = typeof msg.modelId === "string" ? msg.modelId.trim() : typeof msg.model === "string" ? msg.model.trim() : "";
+      let provider = typeof msg.provider === "string" ? msg.provider.trim() : "";
+      if (!provider && modelId && lastModelChange && lastModelChange.modelId === modelId && lastModelChange.provider) {
+        provider = lastModelChange.provider;
+      }
+      if (modelId) lastModel = provider ? { provider, modelId } : { modelId };
+      const msgThinking = typeof msg.thinkingLevel === "string" ? msg.thinkingLevel.trim() : "";
+      if (msgThinking) lastThinkingLevel = msgThinking;
+    }
+  }
+  return { lastModel, lastThinkingLevel };
+}
+
+function resolveRegistryModel(bridge: any, provider?: string, modelId?: string): any {
+  if (!modelId) return null;
+  const mr = bridge.ctx && bridge.ctx.modelRegistry;
+  if (!mr) return null;
+  if (provider && typeof mr.find === "function") {
+    try {
+      const hit = mr.find(provider, modelId);
+      if (hit) return hit;
+    } catch {}
+  }
+  const lists: any[][] = [];
+  try { if (typeof mr.getAvailable === "function") lists.push(mr.getAvailable() || []); } catch {}
+  try { if (typeof mr.getAll === "function") lists.push(mr.getAll() || []); } catch {}
+  for (const list of lists) {
+    for (const m of list) {
+      if (!m) continue;
+      const mId = String(m.modelId || m.id || "");
+      const mProv = String(m.provider || "");
+      if (provider ? (mProv === provider && mId === modelId) : mId === modelId) return m;
+    }
+  }
+  return null;
+}
+
+async function applySessionModelAfterOp(bridge: any, kind: string, sm: any): Promise<void> {
+  if (kind !== "new_session" && kind !== "switch_session") return;
+  if (!bridge.pi || typeof bridge.pi.setModel !== "function") return;
+  let desiredModel: { provider?: string; modelId: string } | null = null;
+  let desiredThinking: string | null = null;
+  const defaultDef = (() => {
+    const fromBridge = typeof bridge._defaultModelSetting === "function" ? bridge._defaultModelSetting() : null;
+    if (fromBridge && fromBridge.provider && fromBridge.id) {
+      return { provider: String(fromBridge.provider), modelId: String(fromBridge.id) };
+    }
+    return null;
+  })();
+  const defaultThinking = (() => {
+    try {
+      const fp = settingsFilePath();
+      if (fp && fs.existsSync(fp)) {
+        const st = fs.statSync(fp);
+        const startedAt = typeof bridge._startedAt === "number" ? bridge._startedAt : Infinity;
+        if (st.mtimeMs > startedAt) {
+          const disk = settingsReadFile(fp).settings || {};
+          if (typeof disk.defaultThinkingLevel === "string" && disk.defaultThinkingLevel.trim()) {
+            return disk.defaultThinkingLevel.trim();
+          }
+        }
+      }
+    } catch {}
+    const lvl = typeof bridge._settingOr === "function" ? bridge._settingOr("defaultThinkingLevel", null) : null;
+    return typeof lvl === "string" && lvl.trim() ? lvl.trim() : null;
+  })();
+
+  if (kind === "new_session") {
+    desiredModel = defaultDef;
+    desiredThinking = defaultThinking;
+  } else if (kind === "switch_session") {
+    const branch = sm && typeof sm.getBranch === "function" ? bridge.safeRead(() => sm.getBranch(), []) || [] : [];
+    const meta = branchLastModelMeta(branch);
+    desiredModel = meta.lastModel || defaultDef;
+    desiredThinking = meta.lastThinkingLevel || (!meta.lastModel ? defaultThinking : null);
+  }
+
+  let target = desiredModel ? resolveRegistryModel(bridge, desiredModel.provider, desiredModel.modelId) : null;
+  if (!target && kind === "switch_session" && desiredModel !== defaultDef && defaultDef) {
+    target = resolveRegistryModel(bridge, defaultDef.provider, defaultDef.modelId);
+  }
+  if (target) {
+    const cur = bridge.ctx ? bridge.ctx.model : null;
+    const sameModel = cur && String(cur.provider || "") === String(target.provider || "") && String(cur.modelId || cur.id || "") === String(target.modelId || target.id || "");
+    if (!sameModel) {
+      try { await bridge.pi.setModel(target); } catch (e: any) { log("切换会话后应用模型失败（已忽略）:", e?.message); }
+    }
+  }
+  if (desiredThinking && typeof bridge.pi.setThinkingLevel === "function") {
+    try {
+      const curLvl = typeof bridge.pi.getThinkingLevel === "function" ? bridge.pi.getThinkingLevel() : null;
+      if (curLvl !== desiredThinking) await bridge.pi.setThinkingLevel(desiredThinking);
+    } catch (e: any) {
+      log("切换会话后应用思考等级失败（已忽略）:", e?.message);
+    }
+  }
+}
+
 export async function bridgeRunSessionOp(bridge: any, kind: string, args: any, commandCtx?: any): Promise<any> {
   if (kind === "navigate_tree" && bridge.compacting) {
     throw new RemoteError("busy", "pi 正在压缩上下文，不能跳转");
@@ -1036,7 +1154,12 @@ export async function bridgeRunSessionOp(bridge: any, kind: string, args: any, c
     return { ok: true, cancelled: false, kind, sessionFile: beforeN, sessionId: readSessionId() };
   }
 
-  // 换会话：旧房间下线 → 重新绑定（读新 sessionId → 注册新房 → 对齐镜像）
+  // 换会话：先对齐目标会话模型（已有会话恢复最后模型，新会话恢复默认模型），再下线旧房间并重新绑定
+  try {
+    await applySessionModelAfterOp(bridge, kind, sm);
+  } catch (e: any) {
+    log("换会话后对齐模型失败（已忽略）:", e?.message);
+  }
   if (beforeN && afterN && beforeN !== afterN) {
     bridge.flushPending();
     bridge.send({ type: "room_closed", room: bridge.roomId }, { essential: true });

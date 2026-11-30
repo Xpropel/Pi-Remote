@@ -93,22 +93,26 @@ test("Bridge 开关初始值读 env：ask/gate/tier/tools 名单", () => {
     delete process.env.PI_REMOTE_APPROVAL_GATE_TOOLS
   }
   const plain = new ext.Bridge()
-  // ask_user defaulted ON by the 2026-10-30 ruling (丁）; the approval gate
+  // ask_user and dialogAnswerEnabled both default ON; the approval gate
   // stays opt-in and its fail-closed behavior is untouched.
   assert.equal(plain.askUserEnabled, true)
+  assert.equal(plain.dialogAnswerEnabled, true)
   assert.equal(plain.approvalGateEnabled, false)
   assert.equal(plain.approvalGateTier, "high-risk")
   plain.clearTimers()
 })
 
-test("Bridge 初始值：PI_REMOTE_ASK_USER=0 显式退出默认开", () => {
+test("Bridge 初始值：PI_REMOTE_ASK_USER=0 / PI_REMOTE_DIALOG_REMOTE_ANSWER=0 显式退出默认开", () => {
   process.env.PI_REMOTE_ASK_USER = "0"
+  process.env.PI_REMOTE_DIALOG_REMOTE_ANSWER = "0"
   try {
     const b = new ext.Bridge()
     assert.equal(b.askUserEnabled, false)
+    assert.equal(b.dialogAnswerEnabled, false)
     b.clearTimers()
   } finally {
     delete process.env.PI_REMOTE_ASK_USER
+    delete process.env.PI_REMOTE_DIALOG_REMOTE_ANSWER
   }
 })
 

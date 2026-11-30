@@ -2697,4 +2697,15 @@ export const FR: Record<string, string> = {
   "在手机上回答电脑上的确认框": "Répondre aux confirmations du PC sur ce téléphone",
   "将设备终端弹出的确认框转发到移动端作答；关闭后仅能在设备终端内确认。": "Transfère les confirmations du terminal vers le mobile ; si désactivé, confirmez directement sur l'hôte.",
   "网络已断开": "Réseau hors ligne",
+  "开启网页回答": "Activer les réponses web",
+  "选项预览": "Aperçu des options",
+  "其他（自己输入）": "Autre (saisir soi-même)",
+  "其他（自己输入）…": "Autre (saisir soi-même)…",
+  "预览 Markdown": "Aperçu Markdown",
+  "查看源码": "Voir la source",
+  "重新拉取文件": "Recharger depuis l'appareil",
+  "加载中…": "Chargement…",
+  "正在加载文件": "Chargement du fichier",
+  "正在从电脑拉取文件，请稍候…": "Récupération du fichier depuis l'ordinateur, veuillez patienter…",
+  "正在准备文件预览…": "Préparation de l'aperçu du fichier…"
 }

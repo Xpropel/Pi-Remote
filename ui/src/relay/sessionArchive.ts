@@ -1,5 +1,30 @@
 import type { Item } from "./transcript"
 
+export type SessionLastModel = {
+  provider?: string
+  modelId: string
+  name?: string
+}
+
+export function parseSessionLastModel(raw: unknown): SessionLastModel | null {
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) return null
+  const rec = raw as Record<string, unknown>
+  const modelId =
+    typeof rec.modelId === "string" && rec.modelId.trim()
+      ? rec.modelId.trim()
+      : typeof rec.id === "string" && rec.id.trim()
+        ? rec.id.trim()
+        : ""
+  if (!modelId) return null
+  const provider = typeof rec.provider === "string" && rec.provider.trim() ? rec.provider.trim() : ""
+  const name = typeof rec.name === "string" && rec.name.trim() ? rec.name.trim() : ""
+  return {
+    ...(provider ? { provider } : {}),
+    modelId,
+    ...(name ? { name } : {}),
+  }
+}
+
 export type ArchiveMessage = {
   id: string
   role: "user" | "assistant"
@@ -20,6 +45,8 @@ export type ArchiveSession = {
   name?: string | null
   firstMessage?: string | null
   messageCount?: number
+  lastModel?: SessionLastModel | null
+  lastThinkingLevel?: string | null
   truncated?: boolean
   omitted?: number
   messages: ArchiveMessage[]

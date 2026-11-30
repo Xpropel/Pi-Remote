@@ -58,6 +58,7 @@ export function bridgeInstallDialogTap(bridge: any) {
 export function bridgeUninstallDialogTap(bridge: any) {
   // 接管持留的 dialog 先按取消落定：会话正在拆，不调原方法、不留挂起 promise（与属主无关，先于还原）
   try { bridge.releaseAllHeldDialogs("cancel"); } catch {}
+  try { if (bridge.reclaimableLocalDialogs) bridge.reclaimableLocalDialogs.clear(); } catch {}
   bridge.localOpenDialogs.clear(); // 已交回本机的登记随会话关闭一并作废（发现 A-5）
   try {
     if (tapSink.bridge !== bridge) return;
@@ -111,14 +112,35 @@ export function bridgeDialogCancelValue(bridge: any, kind: string): any {
   return kind === "confirm" ? false : undefined;
 }
 
+/** 直连远程应答门控（ask_user / 审批门）：不依赖本机 ctx.ui tap 包装，只要开关开、有 viewer 在线且已注册房间即可接管。 */
+export function bridgeCanRemoteAnswerDirect(bridge: any): boolean {
+  return !!(bridge.dialogAnswerEnabled && bridge.dialogGateHasViewers && bridge.roomId);
+}
+
+/** 门控翻真（viewer 回到房间、刷新重连，或在只读卡上点“开启网页回答”）时，把正在本机终端等待的可回收 ask_user 弹窗无缝升级为远程可答卡。 */
+export function bridgeReclaimLocalDialogs(bridge: any) {
+  if (!bridge.canRemoteAnswerDirect()) return;
+  if (!bridge.reclaimableLocalDialogs || !bridge.reclaimableLocalDialogs.size) return;
+  for (const promote of [...bridge.reclaimableLocalDialogs]) {
+    try { promote(); } catch {}
+  }
+}
+
 /** dialog 调用入口（wrap 内同步执行）：门控全真返回桥持的 promise，否则返回 null 落回透传。
  *  接管的 dialog 按调用顺序排队，同一时刻只一个处于可应答态（与本机单焦点对齐）。
  *  onSettle（可选）在该 dialog 唯一落定时恰好回调一次、带落定原因
  *  （answered / denied / timeout / aborted / local）：resolve 值本身装不下原因，
  *  需要按原因区分后续文案的生产者（如审批门）靠它分辨「用户拒绝」与「无人应答」。 */
-export function bridgeBeginDialog(bridge: any, kind: string, args: any[], release: () => any, onSettle?: (reason: string) => void): Promise<any> | null {
+export function bridgeBeginDialog(
+  bridge: any,
+  kind: string,
+  args: any[],
+  release: () => any,
+  onSettle?: (reason: string) => void,
+  beginOpts?: { directRemote?: boolean; allowFreeText?: boolean },
+): Promise<any> | null {
   if (!bridge.dialogAnswerEnabled || !bridge.dialogGateHasViewers) return null;
-  if (bridge.tapState !== "ok") return null; // 自检失效 → O2 整体退回透传
+  if (!beginOpts?.directRemote && bridge.tapState !== "ok") return null; // 自检失效 → O2 tap 透传整体退回本机；直连生产者不依赖 tap
   if (!bridge.roomId) return null;
   const opts = kind !== "editor" && args[2] && typeof args[2] === "object" ? args[2] : null;
   const signal = opts ? opts.signal : null;
@@ -134,6 +156,7 @@ export function bridgeBeginDialog(bridge: any, kind: string, args: any[], releas
     signal: signal && typeof signal.addEventListener === "function" ? signal : null,
     onAbort: null,
     onSettle: typeof onSettle === "function" ? onSettle : null,
+    allowFreeText: beginOpts?.allowFreeText === true,
   };
   if (entry.signal) {
     entry.onAbort = () => {
@@ -266,7 +289,12 @@ export function bridgeDialogAnswerValue(bridge: any, entry: any, msg: any): { ok
   if (typeof value !== "string") return { ok: false };
   if (entry.kind === "select") {
     const options = Array.isArray(entry.args[1]) ? entry.args[1].map((v: any) => String(v ?? "")) : [];
-    if (!options.includes(value)) return { ok: false };
+    if (options.includes(value)) return { ok: true, value };
+    // 允许自由输入的 ask_user 单选：支持网页端在保留选项列表的同时直接提交自定义回答（一步完成，无需销毁选项切二段弹窗）
+    if (entry.allowFreeText && value.trim()) {
+      return { ok: true, value: { __askLocalFreeText: value.trim() } };
+    }
+    return { ok: false };
   }
   return { ok: true, value };
 }
@@ -562,14 +590,75 @@ export function bridgeSetAskUserEnabled(bridge: any, enabled: boolean) {
   bridge.syncAskUserActivation();
 }
 
-/** ask_user 工具本体（§3.2/§3.3）：只用 ctx.ui 原生 dialog 拼装，全程走 tap 管道；
+const ASK_RECLAIM = Symbol("ask_reclaim");
+const MAX_ASK_RECLAIMS = 20;
+
+function remainingAskOpts(opts: any, deadline: number, reclaimCount: number): any | null {
+  if (reclaimCount === 0) return opts;
+  const next: any = opts && typeof opts === "object" ? { ...opts } : {};
+  if (deadline > 0) {
+    const left = deadline - Date.now();
+    if (left <= 0) return null;
+    next.timeout = left;
+  }
+  return next;
+}
+
+/** 运行一次可回收的本机 dialog：挂上子 AbortController 并向 bridge.reclaimableLocalDialogs 登记；
+ *  若等待期间 viewer 回到房间或开启网页回答，bridgeReclaimLocalDialogs 会中止本机选择器，
+ *  本函数仅在「确认是回收中止且未收到真实回答」时返回 ASK_RECLAIM，由外层无缝切回远程持留。 */
+async function runReclaimableLocal(
+  bridge: any,
+  curOpts: any,
+  runLocal: (localOpts: any) => Promise<any>,
+): Promise<any> {
+  const callerSignal = curOpts && typeof curOpts === "object" ? curOpts.signal : null;
+  if (callerSignal && callerSignal.aborted) return undefined;
+  const promoteAc = typeof AbortController === "function" ? new AbortController() : null;
+  let onCallerAbort: (() => void) | null = null;
+  if (promoteAc && callerSignal && typeof callerSignal.addEventListener === "function") {
+    onCallerAbort = () => { try { promoteAc.abort(); } catch {} };
+    try { callerSignal.addEventListener("abort", onCallerAbort, { once: true }); } catch { onCallerAbort = null; }
+  }
+  let promoted = false;
+  let settled = false;
+  const promote = () => {
+    if (settled || promoted || !promoteAc) return;
+    if (!bridge.canRemoteAnswerDirect()) return;
+    if (callerSignal && callerSignal.aborted) return;
+    promoted = true;
+    try { promoteAc.abort(); } catch {}
+  };
+  if (promoteAc && bridge.reclaimableLocalDialogs) {
+    bridge.reclaimableLocalDialogs.add(promote);
+  }
+  const localOpts = promoteAc
+    ? { ...(curOpts && typeof curOpts === "object" ? curOpts : {}), signal: promoteAc.signal }
+    : curOpts;
+  try {
+    const result = await runLocal(localOpts);
+    if (promoted && !(callerSignal && callerSignal.aborted) && result === undefined) {
+      return ASK_RECLAIM;
+    }
+    return result;
+  } finally {
+    settled = true;
+    if (bridge.reclaimableLocalDialogs) bridge.reclaimableLocalDialogs.delete(promote);
+    if (callerSignal && onCallerAbort) {
+      try { callerSignal.removeEventListener("abort", onCallerAbort); } catch {}
+    }
+  }
+}
+
+/** ask_user 工具本体（§3.2/§3.3）：所有题型统一走直连远程持留 + 本机回退（含无 UI 远程作答与热回收），
  *  取消/超时/异常一律规范化为「未作答」结果，绝不抛错（抛错会让模型误判工具故障而重试）。 */
 export async function bridgeExecuteAskUser(bridge: any, params: any, ctx: any, signal?: any): Promise<any> {
   const p = params && typeof params === "object" ? params : {};
   const question = typeof p.question === "string" ? p.question.trim() : "";
   if (!question) return askResultError("ask_user 需要非空的 question 参数。请重新提问。");
-  if (!ctx || ctx.hasUI === false || !ctx.ui) return askResultUnanswered("no_ui");
-  const ui = ctx.ui;
+  const hasUi = !!(ctx && ctx.hasUI !== false && ctx.ui);
+  if (!hasUi && !bridge.canRemoteAnswerDirect()) return askResultUnanswered("no_ui");
+  const ui = hasUi ? ctx.ui : null;
   const title = question.slice(0, PROTOCOL.limits.dialogTitleMax);
   const opts: any = {};
   const timeout = askTimeoutMs(p.timeoutSec);
@@ -577,7 +666,7 @@ export async function bridgeExecuteAskUser(bridge: any, params: any, ctx: any, s
   if (signal) opts.signal = signal;
   try {
     if (p.kind === "confirm") {
-      const ok = await ui.confirm(title, typeof p.detail === "string" ? p.detail : "", opts);
+      const ok = await bridge.askConfirmHeldOrLocal(ui, title, typeof p.detail === "string" ? p.detail : "", opts);
       return askResultOk(ok ? "是" : "否", "confirm");
     }
     if (Array.isArray(p.options) && p.options.length) {
@@ -590,14 +679,14 @@ export async function bridgeExecuteAskUser(bridge: any, params: any, ctx: any, s
       if (isAskLocalFreeText(picked)) return askResultOk(picked.__askLocalFreeText, "select+input");
       if (sentinelAt >= 0 && picked === display[sentinelAt]) {
         // 哨兵自由项：紧接二段 input；二段取消/空白 = 整问取消，不再发第三段
-        const text = await ui.input(title, typeof p.placeholder === "string" ? p.placeholder : undefined, opts);
+        const text = await bridge.askInputHeldOrLocal(ui, title, typeof p.placeholder === "string" ? p.placeholder : undefined, opts);
         if (typeof text !== "string" || !text.trim()) return askResultUnanswered();
         return askResultOk(text, "select+input");
       }
       // 推荐项被选中时把答案还原成选项原文（去掉「（推荐）」标记）
       return askResultOk(recAt >= 0 && picked === display[recAt] ? v.options[recAt] : picked, "select");
     }
-    const text = await ui.input(title, typeof p.placeholder === "string" ? p.placeholder : undefined, opts);
+    const text = await bridge.askInputHeldOrLocal(ui, title, typeof p.placeholder === "string" ? p.placeholder : undefined, opts);
     if (typeof text !== "string" || !text.trim()) return askResultUnanswered();
     return askResultOk(text, "input");
   } catch (e: any) {
@@ -606,27 +695,103 @@ export async function bridgeExecuteAskUser(bridge: any, params: any, ctx: any, s
   }
 }
 
-/** ask_user 单选的应答通道（A-1）：与多选同构——先向 dialog 子系统登记持留
- *  （门控全真时由远程裁决，resolve 值仍是展示选项，远程选哨兵后的二段 input
- *  流程不变）；不接管时本机渲染走 askSelectLocal，并在 tap 正常时按观察口径
- *  补记一次捕获/关闭（与 wrap 的 O1 账本一致，观看端仍能看到本机作答的问题）。
- *  不再直调 ctx.ui.select：它就是 wrap 里 orig 的本体——终端语义有缺陷的正是它。 */
-export async function bridgeAskSelectHeldOrLocal(bridge: any, ui: any, ctx: any, title: string, display: string[], opts: any, allowFreeText: boolean): Promise<any> {
-  const localSelect = () => bridge.askSelectLocal(ui, ctx, title, display, opts, allowFreeText);
-  const held = bridge.beginDialog("select", [title, display, opts], localSelect);
-  if (held) return await held;
-  // Same bookkeeping the wrap does for a local dialog (its capture call
-  // is also the tap self-check's heal path), so this stays unconditional.
-  const capId = bridge.noteDialogCapture("select", [title, display, opts]);
+/** ask_user 二元确认的应答通道：直连 beginDialog（支持无 UI 远程作答），回落本机原 confirm（避免重复捕获）。 */
+export async function bridgeAskConfirmHeldOrLocal(bridge: any, ui: any, title: string, detail: string, opts: any): Promise<boolean> {
+  const localConfirm = () => {
+    if (!ui) return Promise.resolve(false);
+    const orig = bridge.tapOriginals.get("confirm");
+    if (typeof orig === "function") return orig.apply(ui, [title, detail, opts]);
+    return ui.confirm(title, detail, opts);
+  };
+  const held = bridge.beginDialog("confirm", [title, detail, opts], localConfirm, undefined, { directRemote: true });
+  if (held) return (await held) === true;
+  if (!ui) return false;
+  const capId = bridge.noteDialogCapture("confirm", [title, detail, opts]);
   let outcome = "resolved";
   try {
-    return await localSelect();
+    return (await localConfirm()) === true;
   } catch (e) {
     outcome = "error";
     throw e;
   } finally {
     if (capId) bridge.noteDialogClosed(capId, outcome);
   }
+}
+
+/** ask_user 自由文本的应答通道（单问及哨兵二段共用）：直连 beginDialog + 可回收本机回退。 */
+export async function bridgeAskInputHeldOrLocal(bridge: any, ui: any, title: string, placeholder: string | undefined, opts: any): Promise<any> {
+  const deadline = opts && typeof opts.timeout === "number" && opts.timeout > 0 ? Date.now() + opts.timeout : 0;
+  for (let reclaims = 0; reclaims <= MAX_ASK_RECLAIMS; reclaims++) {
+    const curOpts = remainingAskOpts(opts, deadline, reclaims);
+    if (!curOpts) return undefined;
+    const localInput = () => {
+      if (!ui) return Promise.resolve(undefined);
+      return runReclaimableLocal(bridge, curOpts, (localOpts) => {
+        const orig = bridge.tapOriginals.get("input");
+        if (typeof orig === "function") return Promise.resolve(orig.apply(ui, [title, placeholder, localOpts]));
+        return Promise.resolve(ui.input(title, placeholder, localOpts));
+      });
+    };
+    const held = bridge.beginDialog("input", [title, placeholder, curOpts], localInput, undefined, { directRemote: true });
+    if (held) {
+      const res = await held;
+      if (res === ASK_RECLAIM) continue;
+      return res;
+    }
+    if (!ui) return undefined;
+    const capId = bridge.noteDialogCapture("input", [title, placeholder, curOpts]);
+    let outcome = "resolved";
+    try {
+      const res = await localInput();
+      if (res === ASK_RECLAIM) continue;
+      return res;
+    } catch (e) {
+      outcome = "error";
+      throw e;
+    } finally {
+      if (capId) bridge.noteDialogClosed(capId, outcome);
+    }
+  }
+  return undefined;
+}
+
+/** ask_user 单选的应答通道（A-1）：与多选同构——先向 dialog 子系统登记持留
+ *  （门控全真时由远程裁决，resolve 值仍是展示选项，远程选哨兵后的二段 input
+ *  流程不变）；不接管时本机渲染走 askSelectLocal（带可回收 AbortSignal），
+ *  若等待期间 viewer 回到房间或开启网页回答则无缝升级回远程可答卡。 */
+export async function bridgeAskSelectHeldOrLocal(bridge: any, ui: any, ctx: any, title: string, display: string[], opts: any, allowFreeText: boolean): Promise<any> {
+  const deadline = opts && typeof opts.timeout === "number" && opts.timeout > 0 ? Date.now() + opts.timeout : 0;
+  for (let reclaims = 0; reclaims <= MAX_ASK_RECLAIMS; reclaims++) {
+    const curOpts = remainingAskOpts(opts, deadline, reclaims);
+    if (!curOpts) return undefined;
+    const localSelect = () => {
+      if (!ui) return Promise.resolve(undefined);
+      return runReclaimableLocal(bridge, curOpts, (localOpts) =>
+        bridge.askSelectLocal(ui, ctx, title, display, localOpts, allowFreeText));
+    };
+    const held = bridge.beginDialog("select", [title, display, curOpts], localSelect, undefined, { directRemote: true, allowFreeText });
+    if (held) {
+      const res = await held;
+      if (res === ASK_RECLAIM) continue;
+      return res;
+    }
+    if (!ui) return undefined;
+    // Same bookkeeping the wrap does for a local dialog (its capture call
+    // is also the tap self-check's heal path), so this stays unconditional.
+    const capId = bridge.noteDialogCapture("select", [title, display, curOpts]);
+    let outcome = "resolved";
+    try {
+      const res = await localSelect();
+      if (res === ASK_RECLAIM) continue;
+      return res;
+    } catch (e) {
+      outcome = "error";
+      throw e;
+    } finally {
+      if (capId) bridge.noteDialogClosed(capId, outcome);
+    }
+  }
+  return undefined;
 }
 
 /** ask_user 单选的本机（终端）渲染（A-1）：宿主能展示自定义组件时（TUI 模式
@@ -670,7 +835,7 @@ export async function bridgeExecuteAskMulti(bridge: any, title: string, options:
   const release = () => bridge.askMultiLocalFallback(ui, title, display, range.max, opts);
   let picked: any;
   try {
-    const held = bridge.beginDialog("multiselect", [title, display, mopts], release);
+    const held = bridge.beginDialog("multiselect", [title, display, mopts], release, undefined, { directRemote: true });
     picked = held ? await held : await release();
   } catch (e: any) {
     log("ask_user 多选 dialog 异常（按未作答处理）:", e?.message);
@@ -853,7 +1018,7 @@ export async function bridgeApprovalSelectHeldOrLocal(bridge: any, ctx: any, tit
     return index < 0 ? selected : choices[index];
   };
   let settleReason = "";
-  const held = bridge.beginDialog("select", [title, choices], localSelect, (reason) => { settleReason = reason; });
+  const held = bridge.beginDialog("select", [title, choices], localSelect, (reason) => { settleReason = reason; }, { directRemote: true });
   if (held) {
     const picked = await held;
     return { picked, settleReason };

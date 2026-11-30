@@ -2696,5 +2696,16 @@ export const EN: Record<string, string> = {
   "设置仅保存在本机应用中；会话记录仍留在所连设备上。": "Settings are stored only in this app; transcripts stay on your connected devices.",
   "在手机上回答电脑上的确认框": "Answer desktop prompts on this phone",
   "将设备终端弹出的确认框转发到移动端作答；关闭后仅能在设备终端内确认。": "Forward terminal confirmation prompts to mobile; when off, confirm directly on the host.",
-  "网络已断开": "Network offline"
+  "网络已断开": "Network offline",
+  "开启网页回答": "Enable web answering",
+  "选项预览": "Options preview",
+  "其他（自己输入）": "Other (type your own)",
+  "其他（自己输入）…": "Other (type your own)…",
+  "预览 Markdown": "Preview Markdown",
+  "查看源码": "View source",
+  "重新拉取文件": "Reload file from device",
+  "加载中…": "Loading…",
+  "正在加载文件": "Loading file",
+  "正在从电脑拉取文件，请稍候…": "Fetching file from your computer, please wait…",
+  "正在准备文件预览…": "Preparing file preview…"
 }

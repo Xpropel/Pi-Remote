@@ -16,7 +16,7 @@ import {
 import { SubagentRow } from "@/components/kit/stream/SubagentRow"
 import { AgentProse, ChatColumn, InlineLink } from "@/components/kit"
 import { cn } from "@/lib/utils"
-import { piAgoEn, piDuration, piModelShort, piThinkSeconds, piTokens } from "@/components/pi/shared/format"
+import { piAgoEn, piDuration, piThinkSeconds, piTokens } from "@/components/pi/shared/format"
 import { usePiStatic } from "@/components/pi/shared/layers"
 import { usePiMotion } from "@/pi/hooks/useReducedMotion"
 import { usePiStickToBottom } from "@/pi/hooks/usePiStickToBottom"
@@ -448,13 +448,8 @@ function TranscriptContent({ src, items, hidden, nextPage, onShowEarlier, onOpen
 }
 
 function replyMeta(item: PiAssistantItem, now: number): string {
-  const parts: string[] = []
   const end = itemEndOf(item)
-  if (end != null) parts.push(piAgoEn(end, now))
-  if (item.model) parts.push(piModelShort(item.model))
-  // 停止生成的回复 pi 记 0 用量（没报上来），写「0 tok」是错的
-  if (item.usage?.totalTokens) parts.push(`${piTokens(item.usage.totalTokens)} tok`)
-  return parts.join(" · ")
+  return end != null ? piAgoEn(end, now) : ""
 }
 
 function SubagentRows({ subagents, now }: { subagents: readonly PiSubagent[]; now: number }) {

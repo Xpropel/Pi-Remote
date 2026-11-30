@@ -27,6 +27,7 @@ export const AUTO_GEN_BANNER =
 export const MANIFEST = [
   "constants.ts",
   "diag.ts",
+  "file-prefetch.ts",
   "dialog-approval.ts",
   "event-projection.ts",
   "crypto.ts",

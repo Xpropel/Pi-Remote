@@ -349,7 +349,11 @@ export function ModelPage() {
           disabled={writeDisabled || modelChoices.length === 0}
           onChange={(value) => {
             const choice = modelChoices.find((item) => item.key === value)
-            if (choice) void writer.save("defaultModel", defaultModelPatch(choice.provider, choice.modelId))
+            if (choice) {
+              void writer.save("defaultModel", defaultModelPatch(choice.provider, choice.modelId)).then((ok) => {
+                if (ok) modelsQuery.reload()
+              })
+            }
           }}
         />
         <MobileSelect

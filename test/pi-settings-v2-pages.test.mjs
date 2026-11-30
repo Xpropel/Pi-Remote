@@ -553,17 +553,17 @@ test("通用页「对话」组：与弹窗同一套读写口径（cShared），�
   assert.doesNotMatch(source, /pi_remote_pi_prefs|pi_remote_style/, "页面不得直读偏好键，读写走 cShared 口径")
 })
 
-test("对话三项口径：默认值不漂移（提问开 / 审批门关 / 网页应答关 / 只问高危），旧键优先", () => {
+test("对话三项口径：默认值不漂移（提问开 / 网页应答开 / 审批门关 / 只问高危），旧键优先", () => {
   const view = settingsView.settingsPrefsOf(prefsModel.DEFAULT_PI_PREFS, {}, "steer")
   assert.equal(view.askUser, true)
   assert.equal(view.approvalGate, false)
   assert.equal(view.approvalGateTier, "high-risk")
-  assert.equal(view.dialogRemote, false)
+  assert.equal(view.dialogRemote, true)
   // The legacy key is what useRelay actually reads when sending the switches,
   // so a stored legacy value wins over the new-key value.
-  const overridden = settingsView.settingsPrefsOf(prefsModel.DEFAULT_PI_PREFS, { askUserEnabled: false, dialogRemoteAnswer: true }, "steer")
+  const overridden = settingsView.settingsPrefsOf(prefsModel.DEFAULT_PI_PREFS, { askUserEnabled: false, dialogRemoteAnswer: false }, "steer")
   assert.equal(overridden.askUser, false)
-  assert.equal(overridden.dialogRemote, true)
+  assert.equal(overridden.dialogRemote, false)
 })
 
 test("对话三项口径：每一项都双写（新键 PiPrefs + 旧键 legacy），与弹窗写出的形状一致", () => {

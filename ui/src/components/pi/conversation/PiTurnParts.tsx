@@ -282,7 +282,7 @@ export function PiUserTurn({
 
 /**
  * 回复操作行（PiReplyActions；compose from kit: GhostIconButton；参照 ch5/ReplyActionsRow）：
- * 复制 / ↻ 重新回答（只在最后一条）/ … + 灰字"2 分钟前 · sonnet-4.5 · 29.6k tok"（D17 / D20）。
+ * 复制 / ↻ 重新回答（只在最后一条）/ … + 灰字相对时间（不展示模型名与 token 标识）。
  * 手机只在回合最后一条常显（修 U-11）；点击区 44（§4.4）。
  */
 export function PiReplyActions({
@@ -377,7 +377,7 @@ export function PiReplyActions({
         {retry && <GhostIconButton size="sm" label="Regenerate" icon={<RotateCcw />} className={btn} onClick={onRegenerate} />}
         {isStatic && <GhostIconButton size="sm" label="More" icon={<Ellipsis />} className={btn} />}
       </div>
-      <span className={cn("ml-1.5 truncate text-(length:--cw-text-sm) leading-(--cw-leading-sm)", T_SECONDARY)}>{meta}</span>
+      {meta ? <span className={cn("ml-1.5 truncate text-(length:--cw-text-sm) leading-(--cw-leading-sm)", T_SECONDARY)}>{meta}</span> : null}
     </div>
   )
 }

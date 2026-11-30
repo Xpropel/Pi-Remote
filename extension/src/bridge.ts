@@ -8,7 +8,7 @@ import type { RemoteQueueItem, RemoteQueueSegment, TaskItem, TaskSource } from "
 import type { SessionEntryMeta, SessionFileScan } from "./session-files";
 import { bridgeBuildShellEnv, bridgeClampShellSize, bridgeCloseActiveShell, bridgeCmdShellClose, bridgeCmdShellInput, bridgeCmdShellOpen, bridgeCmdShellResize, bridgeHasPythonPty, bridgeResizeShellProc, bridgeResolveInteractiveShell } from "./pty-shell";
 import type { ActiveShellState } from "./pty-shell";
-import { bridgeActivateHeldDialog, bridgeActivateNextHeldDialog, bridgeApprovalSelectHeldOrLocal, bridgeAskMultiLocalFallback, bridgeAskSelectHeldOrLocal, bridgeAskSelectLocal, bridgeBeginDialog, bridgeCheckToolCallApproval, bridgeDialogAnswerValue, bridgeDialogCancelValue, bridgeDialogSealContext, bridgeDropQueuedDialog, bridgeEmitExtStatus, bridgeExecuteAskMulti, bridgeExecuteAskUser, bridgeFireDialogSettle, bridgeForeignAskUserPresent, bridgeGetApprovalPolicy, bridgeInstallDialogTap, bridgeNoteDialogAnswer, bridgeNoteDialogCapture, bridgeNoteDialogClosed, bridgeNoteSealFailure, bridgeNoteSealKeyFileFault, bridgeNoteSealSuccess, bridgeNoteUiObserve, bridgeNoteUiPromptSignal, bridgeOpenSealedAnswer, bridgePumpLocalReleases, bridgeReleaseAllHeldDialogs, bridgeReleaseHeldDialogToLocal, bridgeRepublishLocalDialogs, bridgeSealInteractionEvent, bridgeSealKeyFileInvalid, bridgeSetApprovalGate, bridgeSetApprovalPolicy, bridgeSetAskUserEnabled, bridgeSettleHeldDialog, bridgeSyncAskUserActivation, bridgeUninstallDialogTap } from "./bridge-dialog";
+import { bridgeActivateHeldDialog, bridgeActivateNextHeldDialog, bridgeApprovalSelectHeldOrLocal, bridgeAskConfirmHeldOrLocal, bridgeAskInputHeldOrLocal, bridgeAskMultiLocalFallback, bridgeAskSelectHeldOrLocal, bridgeAskSelectLocal, bridgeBeginDialog, bridgeCanRemoteAnswerDirect, bridgeCheckToolCallApproval, bridgeDialogAnswerValue, bridgeDialogCancelValue, bridgeDialogSealContext, bridgeDropQueuedDialog, bridgeEmitExtStatus, bridgeExecuteAskMulti, bridgeExecuteAskUser, bridgeFireDialogSettle, bridgeForeignAskUserPresent, bridgeGetApprovalPolicy, bridgeInstallDialogTap, bridgeNoteDialogAnswer, bridgeNoteDialogCapture, bridgeNoteDialogClosed, bridgeNoteSealFailure, bridgeNoteSealKeyFileFault, bridgeNoteSealSuccess, bridgeNoteUiObserve, bridgeNoteUiPromptSignal, bridgeOpenSealedAnswer, bridgePumpLocalReleases, bridgeReclaimLocalDialogs, bridgeReleaseAllHeldDialogs, bridgeReleaseHeldDialogToLocal, bridgeRepublishLocalDialogs, bridgeSealInteractionEvent, bridgeSealKeyFileInvalid, bridgeSetApprovalGate, bridgeSetApprovalPolicy, bridgeSetAskUserEnabled, bridgeSettleHeldDialog, bridgeSyncAskUserActivation, bridgeUninstallDialogTap } from "./bridge-dialog";
 import { bridgeAcceptContentKeyGrant, bridgeAccountAck, bridgeAccountAckCandidates, bridgeAdoptRoomWrap, bridgeAnswerContentKeyRequest, bridgeApplyRelayCaps, bridgeClearRoomKeyStale, bridgeConsumeRemoteEcho, bridgeContentReady, bridgeEncEntry, bridgeEncryptEventForRoom, bridgeEnsureRoomKey, bridgeIsRoomEncrypted, bridgeMaybeContentBecameReady, bridgeMaybeMigrateRoom, bridgeNoteKeyAuthed, bridgeNoteKeyMismatch, bridgeNoteRoomCrypto, bridgeNoteRoomKeyStale, bridgeReportAckFp } from "./bridge-crypto";
 import { bridgeAlignTail, bridgeBindSession, bridgeBumpEpoch, bridgeClearSessionContextDirty, bridgeCollectSessions, bridgeContextMsgKey, bridgeEnqueueManifest, bridgeFlushManifest, bridgeForward, bridgeHandle, bridgeIsIdleNow, bridgeLiveMessageCount, bridgeMarkSessionContextDirty, bridgeMirror, bridgeNoteManifestActivity, bridgeNoteSessionBound, bridgeNoteTurnStopped, bridgeOnAuthSuccess, bridgePushSnapshot, bridgeReconcileDirtyContext, bridgeRefreshUsage, bridgeRequestSync, bridgeRetryAuthLater, bridgeRoomPayload, bridgeScheduleProbe, bridgeSerializeSnapshot, bridgeSetBusy, bridgeSnapshotPreSwitchContext, bridgeStampSession, bridgeSyncSnapshot, bridgeSyntheticSession, bridgeTranslateCompactionHook } from "./bridge-sync";
 import { bridgeAbandonDeliveries, bridgeCannotPrompt, bridgeCaptureAbortQueue, bridgeClearQueueIfIdle, bridgeCmdAbort, bridgeCmdQueueCancel, bridgeCmdQueueEdit, bridgeCmdQueueGet, bridgeCmdQueueSend, bridgeCmdSendLike, bridgeCmdSetModel, bridgeCommandCatalog, bridgeConsumeQueuedUser, bridgeDeliverText, bridgeDropDelivery, bridgeDropDeliveryEntry, bridgeEchoRemote, bridgeEditorTextApi, bridgeEnqueueRemoteMessage, bridgeFailAllPendingRemoteQueue, bridgeFailRemote, bridgeFindRemoteQueueItem, bridgeFlushRemoteQueue, bridgeHandBackAbortedQueue, bridgeInject, bridgeInjectRemoteQueueItem, bridgeIsExtensionCommand, bridgeMarkRemoteQueueFailed, bridgeMatchQueueDeliveries, bridgeNoteQueuedInput, bridgePendingMessagesNow, bridgePublishQueue, bridgePublishRemoteQueue, bridgeRemoteQueueSnapshot, bridgeResetRemoteQueueForSession, bridgeShiftDeliveredText, bridgeShiftPlaceholderHead, bridgeSyncOutboundQueue, bridgeTouchRemoteQueue, bridgeTrackDelivery, bridgeTrimRemoteQueue, bridgeTuiJoinedQueue, bridgeWatchDelivery } from "./bridge-queue";
@@ -67,6 +67,8 @@ export class Bridge {
 
   _writtenDefaultModel: { provider: string; id: string } | null = null;
 
+  _startedAt = Date.now();
+
   roomLabel: string | null = null;
 
   cwd: string | null = null;
@@ -123,6 +125,12 @@ export class Bridge {
   /** relay 回过 unknown_type(room_label)：旧版 relay，改名走 room_register */
   noRoomLabel = false;
 
+  /** relay 回过 unknown_type(file_cache_*)：旧版 relay，停止引用文件预上传 */
+  noFileCache = false;
+
+  /** 本机已预上传到中转 5 分钟缓存的文件去重表：(roomId + realPath) -> { mtimeMs, size, uploadedAt } */
+  prefetchedFiles: Map<string, { mtimeMs: number; size: number; uploadedAt: number }> = new Map();
+
   _manifestSkipLogged = false;
 
   /** 已打过日志的连接窗口关闭原因（避免 5 秒轮询/文件事件反复刷同一行） */
@@ -156,11 +164,17 @@ export class Bridge {
   tapOpenDialogs = new Map<string, number>();
 
   /* ---------------- 对话框应答接管（O2，定版说明第一部分 §2） ----------------
-   * 开关 dialogRemoteAnswer 经 relay 命令帧下达、仅内存持有（重启回默认关，桥不读本地文件）；
-   * 门控 = 开关开 AND relay 推送的 viewer 在线状态（dialog_gate 帧）为真，两条同真才接管。 */
-  dialogAnswerEnabled = false;
+   * 默认开（与 ask_user 同口径，PI_REMOTE_DIALOG_REMOTE_ANSWER=0 显式退出）；
+   * 运行时仍经 relay 命令帧 dialog_answer_switch 动态切换、仅内存持有；
+   * 门控 = 开关开 AND relay 推送的 viewer 在线状态（dialog_gate 帧）为真，两条同真才接管。
+   * 无 viewer 在线时仍自动回落本机终端弹窗，viewer 离场立即交回本机。 */
+  dialogAnswerEnabled = process.env.PI_REMOTE_DIALOG_REMOTE_ANSWER !== "0";
 
   dialogGateHasViewers = false;
+
+  /** 本机等待中的可回收 ask_user 弹窗回调集合：当 viewer 回到房间或开启网页回答时，
+   *  通过 AbortSignal 干净收起本机选择器并无缝升级为远程可答卡。 */
+  reclaimableLocalDialogs = new Set<() => void>();
 
   /* ---------------- G1/G2 producer state (in-memory only; see the G1/G2 section) ----------------
    * Env vars only seed the initial value. ask_user is ON by default (2026-10-30
@@ -486,7 +500,9 @@ export class Bridge {
   noteDialogCapture(kind: string, args: any[]): string | null { return bridgeNoteDialogCapture(this, kind, args); }
   noteDialogClosed(dialogId: string, outcome: string) { return bridgeNoteDialogClosed(this, dialogId, outcome); }
   private dialogCancelValue(kind: string): any { return bridgeDialogCancelValue(this, kind); }
-  beginDialog(kind: string, args: any[], release: () => any, onSettle?: (reason: string) => void): Promise<any> | null { return bridgeBeginDialog(this, kind, args, release, onSettle); }
+  canRemoteAnswerDirect(): boolean { return bridgeCanRemoteAnswerDirect(this); }
+  reclaimLocalDialogs() { return bridgeReclaimLocalDialogs(this); }
+  beginDialog(kind: string, args: any[], release: () => any, onSettle?: (reason: string) => void, opts?: { directRemote?: boolean; allowFreeText?: boolean }): Promise<any> | null { return bridgeBeginDialog(this, kind, args, release, onSettle, opts); }
   private activateHeldDialog(entry: any) { return bridgeActivateHeldDialog(this, entry); }
   private activateNextHeldDialog() { return bridgeActivateNextHeldDialog(this); }
   private fireDialogSettle(entry: any, reason: string) { return bridgeFireDialogSettle(this, entry, reason); }
@@ -505,6 +521,8 @@ export class Bridge {
   syncAskUserActivation() { return bridgeSyncAskUserActivation(this); }
   setAskUserEnabled(enabled: boolean) { return bridgeSetAskUserEnabled(this, enabled); }
   async executeAskUser(params: any, ctx: any, signal?: any): Promise<any> { return bridgeExecuteAskUser(this, params, ctx, signal); }
+  private async askConfirmHeldOrLocal(ui: any, title: string, detail: string, opts: any): Promise<any> { return bridgeAskConfirmHeldOrLocal(this, ui, title, detail, opts); }
+  private async askInputHeldOrLocal(ui: any, title: string, placeholder: string | undefined, opts: any): Promise<any> { return bridgeAskInputHeldOrLocal(this, ui, title, placeholder, opts); }
   private async askSelectHeldOrLocal(ui: any, ctx: any, title: string, display: string[], opts: any, allowFreeText: boolean): Promise<any> { return bridgeAskSelectHeldOrLocal(this, ui, ctx, title, display, opts, allowFreeText); }
   private async askSelectLocal(ui: any, ctx: any, title: string, display: string[], opts: any, allowFreeText: boolean): Promise<any> { return bridgeAskSelectLocal(this, ui, ctx, title, display, opts, allowFreeText); }
   private async executeAskMulti(title: string, options: string[], p: any, ui: any, opts: any): Promise<any> { return bridgeExecuteAskMulti(this, title, options, p, ui, opts); }

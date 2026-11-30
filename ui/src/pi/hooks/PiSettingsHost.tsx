@@ -444,15 +444,15 @@ function useApprovalPolicySync(relay: Relay, prefs: SettingsPrefs, enabled: bool
     }) &&
     typeof relay.runCommand === "function"
 
+  const runCommand = relay.runCommand
   useEffect(() => {
-    if (!canSync) return
+    if (!canSync || typeof runCommand !== "function") return
     const allowlist = prefs.approvalUseAllowlist ? [...prefs.approvalAllowlist] : []
-    void relay
-      .runCommand("set_approval_policy", { scope: effectiveScope, allowlist })
+    void runCommand("set_approval_policy", { scope: effectiveScope, allowlist })
       .catch(() => {
         /* 旧扩展不支持 set_approval_policy 时静默忽略 */
       })
-  }, [canSync, relay, relay.roomId, effectiveScope, allowlistKey])
+  }, [canSync, runCommand, relay.roomId, effectiveScope, allowlistKey])
 }
 
 export interface PiSettingsHostProps {

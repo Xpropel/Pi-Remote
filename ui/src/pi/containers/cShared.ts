@@ -3,7 +3,7 @@ import { noteSlashCommandUsed } from "@/chat/slashUsage"
 import { usePiStatic } from "@/components/pi/shared/layers"
 import { saveLegacyStyle, useLegacyPrefs, useLegacyStyle } from "@/pi/hooks/useLegacyStyle"
 import { modelDefaultOf, modelPillName, modelRowsOf, modelThinkingOptionsOf, thinkingSegmentsOf, type PiModelRow } from "@/pi/model/models"
-import { useAppliedDefaultModelKey } from "@/pi/settings/pages/settingsWriteHooks"
+import { useAppliedDefaultModel, useAppliedDefaultModelKey } from "@/pi/settings/pages/settingsWriteHooks"
 import { settingsPrefsOf, settingsWritesOf, type PiSettingsPrefs } from "@/pi/model/settingsView"
 import { roomDeviceId } from "@/relay/devices"
 import { roomTitle } from "@/relay/useRelay"
@@ -119,14 +119,40 @@ function currentRoomDeviceId(relay: Pick<Relay, "rooms" | "roomId">): string | n
   return room ? roomDeviceId(room) : null
 }
 
-/** 各设备默认模型的名字（get_available_models 回包的 defaultModel）：null = 回包没带。新会话页靠它，进出页面不必每次都等回包 */
-const deviceDefaultModelNames = new Map<string, string | null>()
+export type DeviceDefaultModelInfo = { provider: string; modelId: string; name: string }
 
-function useRememberDeviceDefault(deviceId: string | null, data: unknown, ready: boolean) {
-  const name = ready ? (modelDefaultOf(data)?.name ?? null) : undefined
+/** 各设备默认模型的名字与元数据（get_available_models 回包的 defaultModel）：null = 回包没带。新会话页靠它，进出页面不必每次都等回包 */
+const deviceDefaultModelNames = new Map<string, string | null>()
+const deviceDefaultModels = new Map<string, DeviceDefaultModelInfo | null>()
+
+function effectiveDeviceDefaultOf(
+  data: unknown,
+  applied: { provider: string; modelId: string } | null,
+): DeviceDefaultModelInfo | null {
+  if (applied) {
+    const base = data && typeof data === "object" && !Array.isArray(data) ? (data as Record<string, unknown>) : {}
+    const resolved = modelDefaultOf({ ...base, defaultModel: { provider: applied.provider, id: applied.modelId } })
+    if (resolved) return { provider: resolved.provider, modelId: resolved.modelId, name: resolved.name }
+    return { provider: applied.provider, modelId: applied.modelId, name: applied.modelId }
+  }
+  const resolved = modelDefaultOf(data)
+  return resolved ? { provider: resolved.provider, modelId: resolved.modelId, name: resolved.name } : null
+}
+
+function useRememberDeviceDefault(
+  deviceId: string | null,
+  data: unknown,
+  ready: boolean,
+  applied: { provider: string; modelId: string } | null = null,
+) {
+  const info = ready ? effectiveDeviceDefaultOf(data, applied) : applied ? effectiveDeviceDefaultOf(data, applied) : undefined
+  const name = info !== undefined ? (info?.name ?? null) : undefined
   useEffect(() => {
-    if (deviceId && name !== undefined) deviceDefaultModelNames.set(deviceId, name)
-  }, [deviceId, name])
+    if (deviceId && info !== undefined) {
+      deviceDefaultModels.set(deviceId, info)
+      deviceDefaultModelNames.set(deviceId, info?.name ?? null)
+    }
+  }, [deviceId, info])
   return name
 }
 
@@ -165,7 +191,8 @@ export function useModelData(relay: Relay, open: boolean) {
   const levels = useRelayCommand(relay.runCommand, open && mode === "room" ? "get_available_thinking_levels" : null, undefined, `${relay.roomId}|${relay.model}`)
   const model = relay.model
   const modelMeta = relay.modelMeta
-  useRememberDeviceDefault(deviceId, models.data, models.phase === "ready")
+  const applied = useAppliedDefaultModel(relay, deviceId)
+  useRememberDeviceDefault(deviceId, models.data, models.phase === "ready", applied)
   const rows: PiModelRow[] = useMemo(() => (models.phase === "ready" ? modelRowsOf(models.data, { model, modelMeta }) : []), [models.phase, models.data, model, modelMeta])
   const segments = useMemo(() => {
     if (levels.phase === "ready") return thinkingSegmentsOf(levels.data)
@@ -200,7 +227,8 @@ export function useModelData(relay: Relay, open: boolean) {
 export function useDeviceDefaultModelName(relay: Relay, deviceId: string | null): string | null {
   const relayRef = useRef(relay)
   relayRef.current = relay
-  const appliedDefault = useAppliedDefaultModelKey(relay)
+  const applied = useAppliedDefaultModel(relay, deviceId)
+  const appliedDefault = useAppliedDefaultModelKey(relay, deviceId)
   const roomReady = !!deviceId && currentRoomDeviceId(relay) === deviceId && commandsReady(relay)
   const deviceOnline =
     !!deviceId &&
@@ -227,9 +255,20 @@ export function useDeviceDefaultModelName(relay: Relay, deviceId: string | null)
     undefined,
     `${mode}|${relay.roomId}|${deviceId ?? ""}|${appliedDefault}`,
   )
-  const fresh = useRememberDeviceDefault(mode !== "off" ? deviceId : null, models.data, models.phase === "ready")
+  const fresh = useRememberDeviceDefault(mode !== "off" ? deviceId : null, models.data, models.phase === "ready", applied)
   const name = fresh !== undefined ? fresh : deviceId ? (deviceDefaultModelNames.get(deviceId) ?? null) : null
   return name ? modelPillName({ model: name }) : null
+}
+
+/** 读取已缓存的设备默认模型（provider + modelId + name），与设置页刚刚保存的 overlay 对齐。 */
+export function useDeviceDefaultModel(relay: Relay, deviceId: string | null): DeviceDefaultModelInfo | null {
+  const applied = useAppliedDefaultModel(relay, deviceId)
+  if (applied) {
+    const cached = deviceId ? deviceDefaultModels.get(deviceId) : null
+    if (cached && cached.provider === applied.provider && cached.modelId === applied.modelId) return cached
+    return { provider: applied.provider, modelId: applied.modelId, name: applied.modelId }
+  }
+  return deviceId ? (deviceDefaultModels.get(deviceId) ?? null) : null
 }
 
 /** composer 里的模型选择器文字：模型名（去掉"Claude "）· 思考级别原值（design：Sonnet 4.5 · medium） */
@@ -302,7 +341,8 @@ export function useDeviceModelData(
   const isStatic = usePiStatic()
   const relayRef = useRef(relay)
   relayRef.current = relay
-  const appliedDefault = useAppliedDefaultModelKey(relay)
+  const applied = useAppliedDefaultModel(relay, deviceId)
+  const appliedDefault = useAppliedDefaultModelKey(relay, deviceId)
   const roomReady = !!deviceId && currentRoomDeviceId(relay) === deviceId && commandsReady(relay)
   const deviceOnline =
     !!deviceId &&
@@ -330,20 +370,20 @@ export function useDeviceModelData(
     undefined,
     `${mode}|${relay.roomId}|${deviceId ?? ""}|${appliedDefault}`,
   )
-  useRememberDeviceDefault(mode !== "off" ? deviceId : null, models.data, models.phase === "ready")
+  useRememberDeviceDefault(mode !== "off" ? deviceId : null, models.data, models.phase === "ready", applied)
   const selectedProvider = selected?.provider ?? ""
   const selectedModelId = selected?.modelId ?? ""
   const selectedName = selected?.name ?? ""
   const rows: PiModelRow[] = useMemo(() => {
     if (models.phase !== "ready") return []
-    const def = modelDefaultOf(models.data)
+    const def = effectiveDeviceDefaultOf(models.data, applied)
     const current = selectedProvider && selectedModelId
       ? { model: selectedName || selectedModelId, modelMeta: { provider: selectedProvider, modelId: selectedModelId } }
       : def
         ? { model: def.name, modelMeta: { provider: def.provider, modelId: def.modelId } }
         : {}
     return modelRowsOf(models.data, current)
-  }, [models.phase, models.data, selectedProvider, selectedModelId, selectedName])
+  }, [models.phase, models.data, applied, selectedProvider, selectedModelId, selectedName])
   const segments = useMemo(() => {
     const currentRow = rows.find((r) => r.current)
     return modelThinkingOptionsOf(currentRow?.thinkingLevels)

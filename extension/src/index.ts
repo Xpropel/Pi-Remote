@@ -38,7 +38,7 @@ export default function (pi: any) {
       name: ASK_USER_TOOL_NAME,
       label: "向用户提问",
       description: "向用户提出一个需要拍板的问题并等待回答。仅在确实需要用户决定时使用，不要用它闲聊，也不要问能自行查明的事。支持单选（options，末尾可带「其他（自己输入）…」）、多选（options + multi:true，可用 minSelect/maxSelect 约束选择数；多选没有自由输入项）、自由文本、二元确认（kind:\"confirm\"）。用户取消或超时会返回「未作答」结果，此时请自行做出合理假设继续，并在回复中声明该假设。",
-      promptSnippet: "Ask the user a question (ask_user) when a decision only they can make is needed",
+      promptSnippet: "Ask the user a structured question with clickable options or free-text input (ask_user) whenever a decision or choice from the user is needed",
       exposure: "model-only",
       defaultActive: false,
       parameters: ASK_USER_PARAMETERS,

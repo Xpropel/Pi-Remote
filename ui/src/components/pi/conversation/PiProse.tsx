@@ -7,7 +7,7 @@ import { Square, SquareCheck } from "@/components/kit/icons"
 import { cn } from "@/lib/utils"
 import { piBaseName } from "@/components/pi/shared/format"
 import { parseStreamingTail, splitStreamingMarkdown } from "@/components/ui/streaming-markdown-core"
-import { looksLikeFilePath, normalizeFileTarget } from "@/shell/filePreview"
+import { formatFileTarget, looksLikeFilePath, parseFileLinkTarget, parseFileTarget, splitBareFileRefs } from "@/shell/filePreview"
 import { usePiTranscriptActions } from "./actions"
 import { PiDisclosure } from "./PiCard"
 import { PiCodeBlock } from "./PiCodeBlock"
@@ -22,13 +22,24 @@ import type { PiInline, PiProseNode } from "@/components/pi/shared/types"
 const FILE_CHIP_HIT =
   "relative after:absolute after:inset-x-0 after:top-1/2 after:h-(--cw-leading-base) after:-translate-y-1/2 after:content-['']"
 
-/** 蓝色 FileChip（点开文件视图）：显示文件名，title 是完整路径 */
-function PiFileChip({ path, label }: { path: string; label?: string }) {
+/** 已在本地文件 Markdown 链接（MdLink → PiFileChip）内部时，内层行内代码不再套一层 button/CodeChip */
+const InsideFileLinkContext = createContext(false)
+
+function formatChipLineSuffix(line?: number, endLine?: number): string {
+  if (line == null) return ""
+  return endLine != null && endLine > line ? `:${line}-${endLine}` : `:${line}`
+}
+
+/** 蓝色 FileChip（点开文件视图）：显示文件名（带可选行号），title 是完整路径 */
+function PiFileChip({ path, line, endLine, label }: { path: string; line?: number; endLine?: number; label?: ReactNode }) {
   const actions = usePiTranscriptActions()
   const open = actions?.openFile
+  const target = formatFileTarget(path, line, endLine)
+  const lineSuffix = formatChipLineSuffix(line, endLine)
+  const title = lineSuffix ? `${path}${lineSuffix}` : path
   return (
-    <FileChip tone="blue" title={path} className={FILE_CHIP_HIT} onClick={open ? () => open(path) : undefined}>
-      {label ?? piBaseName(path)}
+    <FileChip tone="blue" title={title} className={FILE_CHIP_HIT} onClick={open ? () => open(target) : undefined}>
+      {label ?? `${piBaseName(path)}${lineSuffix}`}
     </FileChip>
   )
 }
@@ -161,25 +172,75 @@ function safeHref(href: string | undefined): string | null {
 
 /** 行内代码：像文件路径的（shell/filePreview 的判定，和旧界面同一口径）= 蓝色 FileChip，其余 CodeChip */
 function MdInlineCode({ children }: { children?: ReactNode }) {
+  const insideFileLink = useContext(InsideFileLinkContext)
+  if (insideFileLink) return <>{children}</>
   const text = String(children ?? "")
-  if (looksLikeFilePath(text)) return <PiFileChip path={normalizeFileTarget(text)} />
+  const target = parseFileTarget(text)
+  if (target && (/^file:/i.test(text.trim()) || looksLikeFilePath(target.path))) {
+    return <PiFileChip path={target.path} line={target.line} endLine={target.endLine} />
+  }
   return <CodeChip>{children}</CodeChip>
 }
 
-function MdLink({ href, className, children }: { href?: string; className?: string; children?: ReactNode }) {
+function MdLink({ href, className, allowFile, children }: { href?: string; className?: string; allowFile?: boolean; children?: ReactNode }) {
   const safe = safeHref(href)
-  if (!safe) return <>{children}</>
-  return (
-    <InlineLink
-      href={safe}
-      target="_blank"
-      rel="noopener noreferrer"
-      className={className}
-      onClick={() => window.open(safe, "_blank", "noopener,noreferrer")}
-    >
-      {children}
-    </InlineLink>
+  if (safe) {
+    return (
+      <InlineLink
+        href={safe}
+        target="_blank"
+        rel="noopener noreferrer"
+        className={className}
+        onClick={() => window.open(safe, "_blank", "noopener,noreferrer")}
+      >
+        {children}
+      </InlineLink>
+    )
+  }
+  if (allowFile) {
+    const fileTarget = parseFileLinkTarget(href)
+    if (fileTarget) {
+      return (
+        <PiFileChip
+          path={fileTarget.path}
+          line={fileTarget.line}
+          endLine={fileTarget.endLine}
+          label={<InsideFileLinkContext.Provider value>{children}</InsideFileLinkContext.Provider>}
+        />
+      )
+    }
+  }
+  return <>{children}</>
+}
+
+function linkifyBareFileText(text: string): ReactNode {
+  const parts = splitBareFileRefs(text)
+  if (parts.length === 1 && parts[0].kind === "text") return text
+  return parts.map((part, i) =>
+    part.kind === "text" ? (
+      <Fragment key={i}>{part.text}</Fragment>
+    ) : (
+      <PiFileChip key={i} path={part.target.path} line={part.target.line} endLine={part.target.endLine} />
+    ),
   )
+}
+
+function linkifyBareFileChildren(children: ReactNode): ReactNode {
+  if (typeof children === "string") return linkifyBareFileText(children)
+  if (Array.isArray(children)) {
+    let changed = false
+    const next = children.map((child, i) => {
+      if (typeof child !== "string") return child
+      const linked = linkifyBareFileText(child)
+      if (linked !== child) {
+        changed = true
+        return <Fragment key={i}>{linked}</Fragment>
+      }
+      return child
+    })
+    return changed ? next : children
+  }
+  return children
 }
 
 /**
@@ -187,12 +248,16 @@ function MdLink({ href, className, children }: { href?: string; className?: stri
  * 对话里不用更大的字号：回复是一段对话，不是文档。围栏走 PiCodeBlock；表格、引用、任务清单同节点版
  */
 const MD_COMPONENTS: Components = {
+  p: ({ children }) => <p>{linkifyBareFileChildren(children)}</p>,
   h1: ({ children }) => <h3>{children}</h3>,
   h2: ({ children }) => <h3>{children}</h3>,
   h3: ({ children }) => <h4>{children}</h4>,
   h4: ({ children }) => <h4>{children}</h4>,
   h5: ({ children }) => <h4>{children}</h4>,
   h6: ({ children }) => <h4>{children}</h4>,
+  strong: ({ children }) => <strong>{linkifyBareFileChildren(children)}</strong>,
+  em: ({ children }) => <em>{linkifyBareFileChildren(children)}</em>,
+  del: ({ children }) => <del>{linkifyBareFileChildren(children)}</del>,
   // 围栏代码在 pre 里整块接管（PiCodeBlock 自己画框、高亮、复制）；剩下的 code 都是行内
   pre: ({ node }) => {
     const code = (node?.children ?? []).find((c) => c.type === "element" && c.tagName === "code") as HastNode | undefined
@@ -200,7 +265,11 @@ const MD_COMPONENTS: Components = {
     return <PiCodeBlock code={text} lang={fenceLang(code?.properties?.className)} />
   },
   code: ({ children }) => <MdInlineCode>{children}</MdInlineCode>,
-  a: ({ href, children }) => <MdLink href={href}>{children}</MdLink>,
+  a: ({ href, children }) => (
+    <MdLink href={href} allowFile>
+      {children}
+    </MdLink>
+  ),
   table: ({ children }) => (
     <div data-pi-part="table" className={TABLE_WRAP}>
       <table
@@ -213,9 +282,9 @@ const MD_COMPONENTS: Components = {
       </table>
     </div>
   ),
-  th: ({ children }) => <th className={TH}>{children}</th>,
-  td: ({ children }) => <td className={TD}>{children}</td>,
-  blockquote: ({ children }) => <blockquote className={QUOTE}>{children}</blockquote>,
+  th: ({ children }) => <th className={TH}>{linkifyBareFileChildren(children)}</th>,
+  td: ({ children }) => <td className={TD}>{linkifyBareFileChildren(children)}</td>,
+  blockquote: ({ children }) => <blockquote className={QUOTE}>{linkifyBareFileChildren(children)}</blockquote>,
   ul: ({ className, children }) =>
     typeof className === "string" && className.includes("contains-task-list") ? (
       <div data-pi-part="task-list" className={TASK_LIST}>
@@ -225,11 +294,12 @@ const MD_COMPONENTS: Components = {
       <ul>{children}</ul>
     ),
   li: ({ className, node, children }) => {
+    const linked = linkifyBareFileChildren(children)
     if (typeof className === "string" && className.includes("task-list-item")) {
       const box = (node?.children ?? []).find((c) => c.type === "element" && c.tagName === "input") as HastNode | undefined
-      return <TaskRow done={!!box?.properties?.checked}>{children}</TaskRow>
+      return <TaskRow done={!!box?.properties?.checked}>{linked}</TaskRow>
     }
-    return <li>{children}</li>
+    return <li>{linked}</li>
   },
   // 任务清单的勾选框由 TaskRow 画
   input: () => null,

@@ -294,8 +294,10 @@ describe("运行中 → 完成：行不跳、思考有计时、想完就收", ()
 })
 
 describe("真实会话收尾", () => {
-  test("停止生成的回复 pi 记 0 用量：回复下的灰字不写「0 tok」", () => {
-    assert.match(transcript, /if \(item\.usage\?\.totalTokens\) parts\.push\(`\$\{piTokens\(item\.usage\.totalTokens\)\} tok`\)/)
+  test("回复下的灰字不再展示模型名与 tok 标识，仅保留相对时间", () => {
+    const fn = transcript.slice(transcript.indexOf("function replyMeta("), transcript.indexOf("function SubagentRows("))
+    assert.match(fn, /piAgoEn\(end,\s*now\)/)
+    assert.doesNotMatch(fn, /piModelShort|\btok\b|totalTokens/)
   })
 
   test(".js / .mjs / .cjs 的卡头是 JS 徽（不再冒充 TS），ts / jsx 照旧", async () => {
@@ -995,5 +997,18 @@ describe("对话流英文状态与紧凑终端卡回归", () => {
       theme,
       /\[data-pi-root\]\s+\[data-pi-part="terminal-card"\]:hover\s+\[data-pi-part="terminal-cmd-scrollbar"\][^}]*opacity:\s*1;[^}]*pointer-events:\s*auto;/s,
     )
+  })
+
+  test("PiApprovalCard 只读观察态保留选项预览并提供一键开启网页回答；单选支持就地自定义输入保留全部选项；自由输入聚焦且阻止空白提交", () => {
+    assert.match(approvalCard, /aria-label="选项预览"/)
+    assert.match(approvalCard, /开启网页回答/)
+    assert.match(approvalCard, /onEnableRemoteAnswer/)
+    assert.match(approvalCard, /data-pi-part="approval-inline-input"/)
+    assert.match(approvalCard, /hasInlineFreeText/)
+    assert.match(approvalCard, /disabled=\{sending \|\| \(kind === "input" && !text\.trim\(\)\)\}/)
+    const approvalContainer = code(read("ui/src/pi/containers/ApprovalContainer.tsx"))
+    assert.match(approvalContainer, /onEnableRemoteAnswer=\{canEnableRemoteAnswer \? \(\) => writePrefs\(\{ dialogRemote: true \}\) : undefined\}/)
+    const settingsHost = code(read("ui/src/pi/hooks/PiSettingsHost.tsx"))
+    assert.match(settingsHost, /\[canSync,\s*runCommand,\s*relay\.roomId,\s*effectiveScope,\s*allowlistKey\]/)
   })
 })

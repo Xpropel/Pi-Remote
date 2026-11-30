@@ -42,6 +42,7 @@ const { ScheduleStore, ScheduleEngine } = require("./schedule");
 const { startLocalServer } = require("./local");
 const { startViewerServer } = require("./viewer");
 const { UsageBroker } = require("./usage");
+const { EphemeralFileCache } = require("./fileCache");
 
 /* ---------------- 数据目录进程锁（低-5） ----------------
  * 两个 relay 共用 data/rooms 会互相覆盖房间文件、清对方的索引/缓存。用一个原子创建的
@@ -241,7 +242,12 @@ function startRelay(overrides = {}) {
     rooms.bindSchedule(scheduleEngine);
     // pairCodes：码 → {accountId, name, expiresAt}，只在内存；二维码链接（pair_request）申请的条目
     // 多带 pending:{ws, device, deviceToken?}，绑定申请连接、连接断开即删码；pairFailures：来源 → 它最近配对失败的时间戳
-    const relayContext = { index, devices, pairCodes: new Map(), pairFailures: new Map(), startedAt: Date.now(), usage: null };
+    const fileCache = new EphemeralFileCache({
+      ttlMs: config.fileCacheTtlMs,
+      maxBytes: config.fileCacheMaxBytes,
+      maxItems: config.fileCacheMaxItems,
+    });
+    const relayContext = { index, devices, pairCodes: new Map(), pairFailures: new Map(), startedAt: Date.now(), usage: null, fileCache };
     // Phase 4 T-1: room_list encReason derivation reads the account ackFp
     // consensus from the same tracker the local/viewer channels reconcile on.
     rooms.ackFpLookup = (accountId) => ackTrackerOf(relayContext).knownAckFp(accountId);
@@ -262,6 +268,7 @@ function startRelay(overrides = {}) {
         if (evictTimer) clearInterval(evictTimer);
         try { scheduleEngine.stop(); } catch {}
         try { usageBroker.dispose(); } catch {}
+        try { fileCache.dispose(); } catch {}
         try { for (const room of rooms.map.values()) cancelResend(room); } catch {}
         try { for (const query of rooms.viewerQueries.values()) clearTimeout(query.timer); } catch {}
         try { rooms.viewerQueries.clear(); } catch {}
@@ -345,6 +352,7 @@ function startRelay(overrides = {}) {
           cfg: config,
           rooms,
           store,
+          fileCache,
           inbox: inboxStore,
           schedule: scheduleEngine,
           localPort,
@@ -359,6 +367,7 @@ function startRelay(overrides = {}) {
             for (const room of rooms.map.values()) cancelResend(room);
             for (const query of rooms.viewerQueries.values()) clearTimeout(query.timer);
             try { usageBroker.dispose(); } catch {}
+            try { fileCache.dispose(); } catch {}
             rooms.viewerQueries.clear();
             for (const connection of localWss.clients) connection.terminate();
             for (const connection of viewer.wss.clients) connection.terminate();

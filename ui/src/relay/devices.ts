@@ -284,6 +284,12 @@ export type Device = {
   trash?: boolean
 }
 
+export type SessionLastModel = {
+  provider?: string
+  modelId: string
+  name?: string
+}
+
 export type SessionEntry = {
   id: string
   name: string
@@ -300,6 +306,10 @@ export type SessionEntry = {
   deleted?: boolean
   /** fork 父会话的文件路径（文件头 parentSession，扩展/relay 透传）；非 fork 会话为 null。 */
   parentSession?: string | null
+  /** 会话活动分支最后使用的模型（来自 session_manifest / session_archive）。 */
+  lastModel?: SessionLastModel
+  /** 会话活动分支最后使用的思考等级。 */
+  lastThinkingLevel?: string
 }
 
 export type PendingStart = {
@@ -332,6 +342,10 @@ export type ListedSession = {
    *  room-backed rows carry it. Display only (live-row title
    *  disambiguation in mergeDeviceSessions). */
   createdAt?: number
+  /** 会话最后使用的模型（用于打开已有会话时立即回填，不留空）。 */
+  lastModel?: SessionLastModel
+  /** 会话最后使用的思考等级。 */
+  lastThinkingLevel?: string
 }
 
 export function errorCode(error: unknown): string {
@@ -1129,10 +1143,30 @@ export function parseDirList(raw: unknown): DirListResult {
   }
 }
 
+function parseLastModel(raw: unknown): SessionLastModel | undefined {
+  if (!isRecord(raw)) return undefined
+  const modelId =
+    typeof raw.modelId === "string" && raw.modelId.trim()
+      ? raw.modelId.trim()
+      : typeof raw.id === "string" && raw.id.trim()
+        ? raw.id.trim()
+        : ""
+  if (!modelId) return undefined
+  const provider = typeof raw.provider === "string" && raw.provider.trim() ? raw.provider.trim() : ""
+  const name = typeof raw.name === "string" && raw.name.trim() ? raw.name.trim() : ""
+  return {
+    ...(provider ? { provider } : {}),
+    modelId,
+    ...(name ? { name } : {}),
+  }
+}
+
 function parseSession(raw: unknown): SessionEntry | null {
   if (!isRecord(raw) || typeof raw.id !== "string" || !raw.id) return null
   if (raw.deleted === true) return null
   const firstMessageEnc = firstMessageEncOf(raw.firstMessage)
+  const lastModel = parseLastModel(raw.lastModel)
+  const lastThinkingLevel = typeof raw.lastThinkingLevel === "string" && raw.lastThinkingLevel.trim() ? raw.lastThinkingLevel.trim() : ""
   return {
     id: raw.id,
     name: typeof raw.name === "string" ? raw.name : "",
@@ -1147,6 +1181,8 @@ function parseSession(raw: unknown): SessionEntry | null {
     online: raw.online === true,
     deleted: false,
     parentSession: typeof raw.parentSession === "string" && raw.parentSession ? raw.parentSession : null,
+    ...(lastModel ? { lastModel } : {}),
+    ...(lastThinkingLevel ? { lastThinkingLevel } : {}),
   }
 }
 
@@ -1163,6 +1199,8 @@ function sessionRow(session: SessionEntry, openable: boolean): ListedSession {
     messageCount: session.messageCount,
     updatedAt: session.updatedAt,
     openable,
+    ...(session.lastModel ? { lastModel: session.lastModel } : {}),
+    ...(session.lastThinkingLevel ? { lastThinkingLevel: session.lastThinkingLevel } : {}),
   }
 }
 
@@ -1190,6 +1228,8 @@ function roomRow(room: RoomInfo, openable: boolean, session?: SessionEntry | nul
     // Same presence discipline for the room creation time: rows built
     // from old relays keep their exact previous shape.
     ...(room.createdAt !== undefined ? { createdAt: room.createdAt } : {}),
+    ...(session?.lastModel ? { lastModel: session.lastModel } : {}),
+    ...(session?.lastThinkingLevel ? { lastThinkingLevel: session.lastThinkingLevel } : {}),
   }
 }
 

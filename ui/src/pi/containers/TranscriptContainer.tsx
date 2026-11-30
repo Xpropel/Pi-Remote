@@ -33,6 +33,7 @@ import { COPY } from "@/relay/devices"
 import { forkedSessionRow } from "@/relay/useRelay"
 import { rememberSettingsPage } from "@/pi/settings/rememberPage"
 import type { Item } from "@/relay/transcript"
+import { resolveFileRefFromItems } from "@/shell/filePreview"
 import { openPiDialog, PI_UI_IDS, type PiContainerProps, type PiSessionExtras } from "./types"
 import { commandErrorText, openQueueEdit, useLegacyStyle } from "./cShared"
 import { sharedSendNowLock } from "@/components/pi/composer/queueGuard"
@@ -188,7 +189,7 @@ export function TranscriptContainer(props: PiContainerProps & { extras?: PiSessi
   legacyRef.current = legacy
   const actions = useMemo<PiTranscriptActions>(
     () => ({
-      openFile: (path) => act.openFile(path),
+      openFile: (path) => act.openFile(resolveFileRefFromItems(path, itemsRef.current)),
       retrySend: (item: PiUserItem) => {
         if (retryReady) void sendText(item.text, item.key)
       },

@@ -41,6 +41,7 @@ export type PiDialogApprovalLike = { kind: string; title?: string; options?: str
 
 const APPROVAL_OPTION_FIRST = /* i18n-ignore: exact bridge protocol value */ "允许一次"
 const APPROVAL_OPTION_DENY = /* i18n-ignore: exact bridge protocol value */ "拒绝"
+export const ASK_FREE_TEXT_SENTINEL = /* i18n-ignore: exact bridge protocol value */ "其他（自己输入）…"
 // The session-wide allow label exists in two spellings: the shipped bridge
 // wording and the design-gallery wording. Both are gate-only labels.
 const APPROVAL_OPTION_SESSION: readonly string[] = [

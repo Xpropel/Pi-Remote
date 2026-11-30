@@ -24,7 +24,7 @@ import {
   type RoomInfo,
   type SessionEntry,
 } from "./devices.ts"
-import { LAZY_SESSION_STORAGE_KEY, parseLazySelection, type LazySelection } from "./lazySession.ts"
+import { LAZY_SESSION_STORAGE_KEY, parseLazySelection, parseSessionModel, type LazySelection } from "./lazySession.ts"
 import { headerMeta } from "./presence.ts"
 import { newCid } from "./protocol.ts"
 import { SWITCH_COMMANDS, type Notice, type NoticeCode, type SessionRecordInput } from "./relayTypes.ts"
@@ -142,6 +142,8 @@ export function sessionFileRow(value: unknown): SessionEntry | null {
   const filePath = typeof raw.path === "string" ? raw.path : ""
   if (!id || !filePath) return null
   const firstMessageEnc = firstMessageEncOf(raw.firstMessage)
+  const lastModel = parseSessionModel(raw.lastModel)
+  const lastThinkingLevel = typeof raw.lastThinkingLevel === "string" && raw.lastThinkingLevel.trim() ? raw.lastThinkingLevel.trim() : ""
   return {
     id,
     path: filePath,
@@ -154,6 +156,8 @@ export function sessionFileRow(value: unknown): SessionEntry | null {
     updatedAt: typeof raw.updatedAt === "number" && Number.isFinite(raw.updatedAt) ? raw.updatedAt : 0,
     active: false,
     online: false,
+    ...(lastModel ? { lastModel } : {}),
+    ...(lastThinkingLevel ? { lastThinkingLevel } : {}),
   }
 }
 
@@ -229,8 +233,18 @@ export function buildListedSession(row: ListedSession | SessionRecordInput, know
   const path = row.path || known?.path
   const cwd = row.cwd || known?.cwd || ""
   const firstMessage = row.firstMessage || known?.firstMessage || undefined
+  const lastModel = ("lastModel" in row && row.lastModel) ? row.lastModel : known?.lastModel
+  const lastThinkingLevel =
+    ("lastThinkingLevel" in row && row.lastThinkingLevel) ? row.lastThinkingLevel : known?.lastThinkingLevel
   if ("openable" in row && "title" in row) {
-    return { ...row, ...(path ? { path } : {}), cwd, ...(firstMessage ? { firstMessage } : {}) }
+    return {
+      ...row,
+      ...(path ? { path } : {}),
+      cwd,
+      ...(firstMessage ? { firstMessage } : {}),
+      ...(lastModel ? { lastModel } : {}),
+      ...(lastThinkingLevel ? { lastThinkingLevel } : {}),
+    }
   }
   return {
     id: row.id,
@@ -244,6 +258,8 @@ export function buildListedSession(row: ListedSession | SessionRecordInput, know
     messageCount: row.messageCount ?? known?.messageCount ?? 0,
     updatedAt: row.updatedAt ?? known?.updatedAt ?? Date.now(),
     openable: false,
+    ...(lastModel ? { lastModel } : {}),
+    ...(lastThinkingLevel ? { lastThinkingLevel } : {}),
   }
 }
 
@@ -295,16 +311,24 @@ export function applySessionRenameToList(
   )
 }
 
-/** Enrich a lazy selection with path/cwd from the cached device session list once loaded. */
+/** Enrich a lazy selection with path/cwd/lastModel from the cached device session list once loaded. */
 export function resolveLazySessionWithCache(
   lazySession: LazySelection | null,
   sessionsByDevice: Record<string, SessionEntry[]>,
 ): LazySelection | null {
   if (!lazySession) return null
-  if (lazySession.path) return lazySession
   const hit = (sessionsByDevice[lazySession.deviceId] ?? []).find((s) => s.id === lazySession.id)
-  if (!hit?.path) return lazySession
-  return { ...lazySession, path: hit.path, cwd: lazySession.cwd || hit.cwd }
+  if (!hit) return lazySession
+  const needPath = !lazySession.path && !!hit.path
+  const needModel = !lazySession.lastModel && !!hit.lastModel
+  const needThinking = !lazySession.lastThinkingLevel && !!hit.lastThinkingLevel
+  if (!needPath && !needModel && !needThinking) return lazySession
+  return {
+    ...lazySession,
+    ...(needPath ? { path: hit.path, cwd: lazySession.cwd || hit.cwd } : {}),
+    ...(needModel ? { lastModel: hit.lastModel } : {}),
+    ...(needThinking ? { lastThinkingLevel: hit.lastThinkingLevel } : {}),
+  }
 }
 
 /** Pure helper: accept incoming pending images respecting per-image and total byte limits. */
@@ -341,3 +365,4 @@ export function omitRecordKeyWhen<T>(
   delete next[key]
   return next
 }
+

@@ -67,6 +67,9 @@ const DEFAULT_CONFIG = {
   storeIdleEvictMs: 30 * 60 * 1000,    // 存储热缓存空闲淘汰（文件保留）
   snapshotCacheTtlMs: 1500,
   dedupeTtlMs: 10 * 60 * 1000,         // 命令去重表保留时长（重发同 dedupeKey 返回首个结果）
+  fileCacheTtlMs: 5 * 60 * 1000,       // 引用文件临时内存缓存时长（默认 5 分钟，永不落盘）
+  fileCacheMaxBytes: 32 * 1024 * 1024, // 临时文件内存缓存总上限
+  fileCacheMaxItems: 128,              // 临时文件内存缓存条目上限
   quiet: false,
   // —— 设备窗口 / 会话清单（默认不落对话正文）——
   persistTranscripts: false,

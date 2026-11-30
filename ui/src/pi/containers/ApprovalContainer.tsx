@@ -6,6 +6,7 @@ import type { PiDialogCard } from "@/components/pi/shared/types"
 import { useNow } from "@/pi/hooks/useNow"
 import { approvalEndedOf, approvalReceiptOf, endedReceiptView, type PiLocalAnswer } from "@/pi/model/approvalReceipt"
 import { dialogCardState, PI_DIALOG_RECEIPT_MS, type PiDialogReceiptView } from "@/pi/model/dialogCard"
+import { usePrefsWriter, useSettingsPrefs } from "./cShared"
 import type { PiContainerProps } from "./types"
 
 /** 本页对一张卡的应答进度 + 发出去的那份答案（失败后"重试"再发一次） */
@@ -85,6 +86,16 @@ export function ApprovalContainer(props: PiContainerProps) {
   }, [endedHideAt, endedId, endedDenied, dismiss])
 
   const sendAnswer = relay.sendDialogAnswer
+  const settingsPrefs = useSettingsPrefs(props)
+  const writePrefs = usePrefsWriter(props)
+  const canEnableRemoteAnswer =
+    !isStatic &&
+    !!dialog &&
+    dialog.answerable !== true &&
+    !dialog.sealedBlocked &&
+    relay.authed &&
+    !!relay.roomId &&
+    !settingsPrefs.dialogRemote
   const dialogId = dialog?.dialogId ?? null
   const answer = useCallback(
     (a: PiApprovalAnswer) => {
@@ -111,6 +122,7 @@ export function ApprovalContainer(props: PiContainerProps) {
         maxHeight={maxHeight}
         onAnswer={answer}
         onRetry={mine?.status === "failed" ? () => answer(mine.answer) : undefined}
+        onEnableRemoteAnswer={canEnableRemoteAnswer ? () => writePrefs({ dialogRemote: true }) : undefined}
       />
     )
   }

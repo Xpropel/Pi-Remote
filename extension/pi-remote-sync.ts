@@ -996,16 +996,29 @@ const FILE_IMAGE_MIME: Record<string, string> = {
 };
 
 const FILE_TEXT_MIME: Record<string, string> = {
-  txt: "text/plain", text: "text/plain", log: "text/plain", ini: "text/plain", conf: "text/plain", toml: "text/plain",
-  md: "text/markdown", markdown: "text/markdown",
-  json: "application/json", jsonl: "application/x-ndjson",
-  js: "text/javascript", mjs: "text/javascript", cjs: "text/javascript", jsx: "text/plain", ts: "text/plain", tsx: "text/plain",
-  css: "text/css", html: "text/html", htm: "text/html", xml: "application/xml", svg: "image/svg+xml",
-  yml: "application/yaml", yaml: "application/yaml", csv: "text/csv",
-  sh: "text/x-shellscript", bash: "text/x-shellscript", zsh: "text/x-shellscript",
-  py: "text/x-python", go: "text/plain", rs: "text/plain", java: "text/plain", c: "text/plain", h: "text/plain", cpp: "text/plain", hpp: "text/plain",
-  sql: "text/plain", env: "text/plain",
+  txt: "text/plain", text: "text/plain", log: "text/plain", ini: "text/plain", conf: "text/plain", cfg: "text/plain", toml: "text/plain",
+  md: "text/markdown", markdown: "text/markdown", mdx: "text/markdown",
+  json: "application/json", jsonc: "application/json", json5: "application/json", jsonl: "application/x-ndjson", ndjson: "application/x-ndjson",
+  js: "text/javascript", mjs: "text/javascript", cjs: "text/javascript", jsx: "text/plain",
+  ts: "text/plain", tsx: "text/plain", mts: "text/plain", cts: "text/plain",
+  css: "text/css", scss: "text/plain", less: "text/plain", html: "text/html", htm: "text/html",
+  vue: "text/plain", svelte: "text/plain", xml: "application/xml", svg: "image/svg+xml",
+  yml: "application/yaml", yaml: "application/yaml", csv: "text/csv", tsv: "text/tab-separated-values",
+  sh: "text/x-shellscript", bash: "text/x-shellscript", zsh: "text/x-shellscript", ps1: "text/plain", bat: "text/plain", cmd: "text/plain",
+  py: "text/x-python", rb: "text/plain", php: "text/plain", go: "text/plain", rs: "text/plain",
+  java: "text/plain", kt: "text/plain", swift: "text/plain", dart: "text/plain", lua: "text/plain",
+  c: "text/plain", h: "text/plain", cpp: "text/plain", hpp: "text/plain", cs: "text/plain",
+  sql: "text/plain", env: "text/plain", diff: "text/x-diff", patch: "text/x-diff",
 };
+
+const FILE_SUFFIX_SKIP_DIRS = new Set([
+  "node_modules", ".git", ".hg", ".svn", "dist", "build", "out", "target",
+  "vendor", "__pycache__", ".next", ".nuxt", ".venv", "venv", ".cache",
+  ".turbo", ".gradle", ".idea", "Pods",
+]);
+const FILE_SUFFIX_MAX_DEPTH = 6;
+const FILE_SUFFIX_MAX_ENTRIES = 2500;
+const FILE_SUFFIX_MAX_MS = 60;
 
 /** 按扩展名分类：png/jpeg/gif/webp 走 base64，其余按 UTF-8 文本读（未知扩展再按内容嗅探二进制）。 */
 export function mimeForFile(name: any): { kind: "image" | "text"; mimeType: string } {
@@ -1018,13 +1031,79 @@ export function mimeForFile(name: any): { kind: "image" | "text"; mimeType: stri
 }
 
 /** target 是否在 root 之内（含 root 本身）；path.relative 同时处理 `..` 与绝对路径越界。 */
+function cleanWinPath(value: string, platform: string): string {
+  return platform === "win32" ? String(value).replace(/^\\\\\?\\/, "") : String(value);
+}
+
 function pathWithin(root: string, target: string, platform: string = process.platform): boolean {
   const pa = pathApiFor(platform);
   // Windows 长路径 realpath 可能带 \\?\ 前缀：两侧去掉再比，避免同一个目录因前缀不同被判越界
-  const clean = (value: string) => platform === "win32" ? String(value).replace(/^\\\\\?\\/, "") : String(value);
-  const rel = pa.relative(clean(root), clean(target));
+  const rel = pa.relative(cleanWinPath(root, platform), cleanWinPath(target, platform));
   if (!rel) return true;
   return rel !== ".." && !rel.startsWith(".." + pa.sep) && !pa.isAbsolute(rel);
+}
+
+/**
+ * 相对路径直接查找 ENOENT 时，在 rootReal 内做有界 BFS 按路径后缀反查（支持模型只写短文件名如 `bridge.ts` 或 `src/bridge.ts`）。
+ * 严格拒绝 `..` 与任何逃出 rootReal 的符号链接；跳过 node_modules/.git 等大目录，限定深度/条目/耗时。
+ */
+function findFileBySuffixInRoot(rootReal: string, requested: string, platform: string): string | null {
+  const norm = String(requested || "").trim().replace(/\\/g, "/").replace(/^(?:\.\/)+/, "");
+  if (!norm || norm.startsWith("/")) return null;
+  const parts = norm.split("/").filter(Boolean);
+  if (!parts.length || parts.some((p) => p === "..")) return null;
+  const needle = parts.join("/");
+  const needleLower = needle.toLowerCase();
+  const pa = pathApiFor(platform);
+  const deadline = Date.now() + FILE_SUFFIX_MAX_MS;
+  let visited = 0;
+  let ciHit: string | null = null;
+  const queue: Array<{ dir: string; relPrefix: string; depth: number }> = [{ dir: rootReal, relPrefix: "", depth: 0 }];
+
+  const verifyFile = (full: string): string | null => {
+    try {
+      const real = fs.realpathSync(full);
+      if (!pathWithin(rootReal, real, platform)) return null;
+      if (!fs.statSync(real).isFile()) return null;
+      return real;
+    } catch {
+      return null;
+    }
+  };
+
+  while (queue.length > 0 && visited < FILE_SUFFIX_MAX_ENTRIES && Date.now() <= deadline) {
+    const cur = queue.shift()!;
+    let entries: fs.Dirent[];
+    try {
+      entries = fs.readdirSync(cur.dir, { withFileTypes: true });
+    } catch {
+      continue;
+    }
+    for (const entry of entries) {
+      visited += 1;
+      if (visited > FILE_SUFFIX_MAX_ENTRIES || Date.now() > deadline) break;
+      const name = String(entry.name || "");
+      if (!name) continue;
+      const rel = cur.relPrefix ? `${cur.relPrefix}/${name}` : name;
+      const full = pa.join(cur.dir, name);
+      if (entry.isFile() || entry.isSymbolicLink()) {
+        if (rel === needle || rel.endsWith("/" + needle)) {
+          const verified = verifyFile(full);
+          if (verified) return verified;
+        } else if (!ciHit) {
+          const relLower = rel.toLowerCase();
+          if (relLower === needleLower || relLower.endsWith("/" + needleLower)) {
+            const verified = verifyFile(full);
+            if (verified) ciHit = verified;
+          }
+        }
+      }
+      if (entry.isDirectory() && cur.depth < FILE_SUFFIX_MAX_DEPTH && !FILE_SUFFIX_SKIP_DIRS.has(name)) {
+        queue.push({ dir: full, relPrefix: rel, depth: cur.depth + 1 });
+      }
+    }
+  }
+  return ciHit;
 }
 
 function fileAccessError(e: any): RemoteError {
@@ -1037,7 +1116,7 @@ function fileAccessError(e: any): RemoteError {
 
 /**
  * 路径监狱：相对路径按 root（当前会话 cwd）解析，绝对路径也必须落在 root 内。
- * 先用字面路径挡 `..`，再 realpath 挡符号链接逃逸；返回真实路径供后续 open。
+ * 先用字面路径挡 `..`，再 realpath 挡符号链接逃逸；相对路径 ENOENT 时在 root 内做有界后缀反查。
  */
 export function resolveFileInRoot(root: any, requested: any, platform: string = process.platform): string {
   if (typeof requested !== "string" || !requested.trim()) throw new RemoteError("bad_args", "get_file 需要 path");
@@ -1061,6 +1140,10 @@ export function resolveFileInRoot(root: any, requested: any, platform: string = 
     real = fs.realpathSync(candidate);
   } catch (e: any) {
     if (!lexicalInside) throw new RemoteError("cwd_not_allowed", "路径越界：只能读取当前会话目录内的文件");
+    if (e && e.code === "ENOENT" && !pa.isAbsolute(requested)) {
+      const found = findFileBySuffixInRoot(rootReal, requested, platform);
+      if (found) return found;
+    }
     throw fileAccessError(e);
   }
   if (!pathWithin(rootReal, real, platform)) throw new RemoteError("cwd_not_allowed", "路径越界：符号链接指向当前会话目录之外");
@@ -1103,6 +1186,21 @@ function decodeUtf8Prefix(buf: Buffer, cutTail: boolean): string | null {
  */
 export function readFileInRoot(root: any, requested: any, platform: string = process.platform) {
   const real = resolveFileInRoot(root, requested, platform);
+  let resolvedPath: string | undefined;
+  const pa = pathApiFor(platform);
+  if (typeof requested === "string" && !pa.isAbsolute(requested)) {
+    let rootReal: string;
+    try {
+      rootReal = fs.realpathSync(String(root || ""));
+    } catch {
+      rootReal = realDir(String(root || ""), platform);
+    }
+    const relPosix = pa.relative(cleanWinPath(rootReal, platform), cleanWinPath(real, platform)).replace(/\\/g, "/");
+    const reqNorm = requested.trim().replace(/\\/g, "/").replace(/^(?:\.\/)+/, "");
+    if (relPosix && relPosix !== reqNorm && (platform !== "win32" || relPosix.toLowerCase() !== reqNorm.toLowerCase())) {
+      resolvedPath = relPosix;
+    }
+  }
   let fd: number;
   try {
     fd = fs.openSync(real, "r");
@@ -1121,7 +1219,15 @@ export function readFileInRoot(root: any, requested: any, platform: string = pro
         throw new RemoteError("payload_too_large", `图片过大（${size} 字节，上限 ${FILE_MAX_BYTES} 字节），不返回截断的图片`);
       }
       const buf = readFdBytes(fd, size);
-      return { name, mimeType: info.mimeType, size: buf.length, encoding: "base64", data: buf.toString("base64"), truncated: false };
+      return {
+        name,
+        mimeType: info.mimeType,
+        size: buf.length,
+        encoding: "base64",
+        data: buf.toString("base64"),
+        truncated: false,
+        ...(resolvedPath ? { resolvedPath } : {}),
+      };
     }
     const buf = readFdBytes(fd, Math.min(size, FILE_MAX_BYTES));
     // 二进制嗅探：NUL 或非法 UTF-8 都明确报不支持，不把乱码当文本回给网页
@@ -1129,7 +1235,15 @@ export function readFileInRoot(root: any, requested: any, platform: string = pro
     const truncated = size > buf.length;
     const data = decodeUtf8Prefix(buf, truncated);
     if (data == null) throw new RemoteError("unsupported", "不是 UTF-8 文本文件，二进制不支持预览");
-    return { name, mimeType: info.mimeType, size, encoding: "utf8", data, truncated };
+    return {
+      name,
+      mimeType: info.mimeType,
+      size,
+      encoding: "utf8",
+      data,
+      truncated,
+      ...(resolvedPath ? { resolvedPath } : {}),
+    };
   } finally {
     try { fs.closeSync(fd); } catch {}
   }
@@ -1228,6 +1342,342 @@ export function insecureRelayWarning(relayUrl: any) {
   const loopback = host === "localhost" || host === "::1" || host === "0.0.0.0" || /^127\./.test(host);
   if (loopback) return null;
   return "警告：relay 地址 " + relayUrl + " 使用明文 ws:// 且不是本机回环地址，token 与消息会在网络上明文传输；建议改用 wss:// 或 SSH 隧道。";
+}
+
+// ================ [source: extension/src/file-prefetch.ts] ================
+/**
+ * 模型回复引用文件的自动预上传（file_cache_put）与写后失效（file_cache_invalidate）。
+ *
+ * 传输与安全纪律：
+ *   - 只在助手消息完成（message_end）时异步触发，按 25ms 错峰发送，绝不阻塞实时对话事件；
+ *   - 每条回复最多预上传 8 个文件，单文件上限 512 KB（大文件留给用户点击时按需 get_file 拉取，上限 5 MB）；
+ *   - 严格走 resolveFileInRoot / readFileInRoot 路径监狱，只上传 cwd 内普通 UTF-8 文本或小图，跳过越界/二进制；
+ *   - 加密房间（contentReady / roomKeyCache）绝不向中转预上传明文；
+ *   - 本机按 (roomId, realPath, mtimeMs, size) 在 4 分钟内去重，不重复上传未改动的文件；
+ *   - 工具 write/edit 完成后立即发送 file_cache_invalidate，避免 5 分钟内读到旧内容。
+ */
+
+
+export const PREFETCH_MAX_FILES_PER_MSG = 8;
+export const PREFETCH_MAX_BYTES = 512 * 1024;
+export const PREFETCH_DEDUPE_MS = 4 * 60 * 1000;
+const PREFETCH_STAGGER_MS = 25;
+const PREFETCH_LOCAL_CACHE_MAX = 128;
+
+const PREFETCH_EXTENSIONS = new Set([
+  "ts", "tsx", "mts", "cts", "js", "jsx", "mjs", "cjs",
+  "json", "jsonc", "json5", "jsonl", "ndjson",
+  "md", "mdx", "markdown", "rst", "org", "tex", "bib",
+  "css", "scss", "sass", "less", "styl", "html", "htm", "vue", "svelte", "astro",
+  "yaml", "yml", "toml", "ini", "cfg", "conf", "properties", "env",
+  "sh", "bash", "zsh", "fish", "ps1", "psm1", "psd1", "bat", "cmd",
+  "py", "pyi", "ipynb", "rb", "go", "rs", "java", "kt", "kts", "scala", "swift",
+  "c", "cc", "cpp", "cxx", "h", "hpp", "hh", "cs", "csproj", "sln", "fs", "fsx",
+  "lua", "pl", "pm", "php", "r", "ex", "exs", "erl", "clj", "dart", "zig", "sol", "nix",
+  "proto", "graphql", "gql", "prisma", "sql", "xml", "plist", "svg", "csv", "tsv",
+  "txt", "text", "log", "lock", "diff", "patch", "gradle", "cmake", "mk", "tf", "tfvars", "hcl",
+  "service", "socket", "timer", "desktop",
+  "png", "jpg", "jpeg", "gif", "webp",
+]);
+
+const PREFETCH_FILENAMES = new Set([
+  "makefile", "gnumakefile", "dockerfile", "containerfile", "procfile",
+  "gemfile", "rakefile", "brewfile", "vagrantfile", "caddyfile", "justfile",
+  "taskfile", "jenkinsfile", "codeowners", "go.mod", "go.sum", "go.work",
+  "license", "licence", "readme", "changelog", "changes", "contributing", "authors", "notice",
+]);
+
+const PREFETCH_DOTFILES = new Set([
+  ".gitignore", ".gitattributes", ".gitmodules", ".npmrc", ".nvmrc", ".yarnrc",
+  ".prettierrc", ".prettierignore", ".eslintrc", ".eslintignore", ".editorconfig",
+  ".dockerignore", ".bashrc", ".zshrc", ".profile", ".env",
+]);
+
+const MUTATING_FILE_TOOLS = new Set(["write", "edit", "multi_edit", "apply_patch", "str_replace", "create_file"]);
+const LINE_SUFFIX_RE = /(?::\d+(?::\d+)?(?:-\d+(?::\d+)?)?|#L\d+(?:C\d+)?(?:-L?\d+(?:C\d+)?)?)$/i;
+const URL_SCHEME_RE = /^(?:[a-z][a-z0-9+.-]*:\/\/|(?:mailto|tel|data|javascript|vbscript|blob|about):)/i;
+const SCHEME_RE = /^[a-z][a-z0-9+.-]*:/i;
+const WIN_DRIVE_RE = /^[a-z]:[/\\]/i;
+const SHELL_META_RE = /[|&;<>$`*?{}\[\]()=!\u0000-\u001f]/;
+const DOMAIN_SEG_RE = /^[a-z0-9-]+\.(?:com|net|org|io|dev|app|ai|cn|edu|gov|co|me|xyz|tv|gg)$/i;
+
+function decodeFileUriLocal(raw: string): string | null {
+  const noHash = raw.split("#")[0].split("?")[0];
+  const m = /^file:\/\/([^/?#]*)(\/[^?#]*)/i.exec(noHash);
+  if (!m) return null;
+  const host = m[1].toLowerCase();
+  if (host && host !== "localhost") return null;
+  let decoded: string;
+  try {
+    decoded = decodeURIComponent(m[2]);
+  } catch {
+    return null;
+  }
+  if (/^\/[a-z]:\//i.test(decoded)) return decoded.slice(1);
+  return decoded;
+}
+
+function cleanRefCandidate(raw: string, allowSpaces: boolean): string | null {
+  let text = String(raw || "").trim();
+  if (!text || text.length > 240) return null;
+  if (text.length > 1 && ((text[0] === '"' && text.endsWith('"')) || (text[0] === "'" && text.endsWith("'")))) {
+    text = text.slice(1, -1).trim();
+  }
+  if (/^file:/i.test(text)) {
+    const decoded = decodeFileUriLocal(text);
+    if (!decoded) return null;
+    text = decoded;
+  } else {
+    if (text.startsWith("#") || text.startsWith("//") || /^www\./i.test(text) || URL_SCHEME_RE.test(text)) return null;
+    const hashIdx = text.indexOf("#");
+    if (hashIdx >= 0) text = text.slice(0, hashIdx);
+    const queryIdx = text.indexOf("?");
+    if (queryIdx >= 0) text = text.slice(0, queryIdx);
+    if (allowSpaces && text.includes("%")) {
+      try { text = decodeURIComponent(text); } catch { return null; }
+    }
+  }
+  text = text.replace(LINE_SUFFIX_RE, "").trim();
+  if (SCHEME_RE.test(text) && !WIN_DRIVE_RE.test(text)) return null;
+  if (!text || text.length > 240 || /[\r\n\u0000]/.test(text)) return null;
+  if (!allowSpaces && /\s/.test(text)) return null;
+  if (SHELL_META_RE.test(text) || text.startsWith("-")) return null;
+  const norm = text.replace(/\\/g, "/");
+  const slash = norm.indexOf("/");
+  if (slash > 0 && DOMAIN_SEG_RE.test(norm.slice(0, slash))) return null;
+  const base = norm.split("/").pop() || "";
+  if (!base || base === "." || base === "..") return null;
+  const lower = base.toLowerCase();
+  if (PREFETCH_FILENAMES.has(lower) || PREFETCH_DOTFILES.has(lower) || /^\.env(?:\..+)?$/i.test(base)) return text;
+  const extMatch = /\.([A-Za-z0-9]+)$/.exec(base);
+  if (!extMatch || !PREFETCH_EXTENSIONS.has(extMatch[1].toLowerCase())) return null;
+  if (/^\d+(?:\.\d+)+$/.test(base)) return null;
+  return text;
+}
+
+/** 去掉围栏代码块（```...``` / ~~~...~~~），只扫描回复正文里的文件引用。 */
+function stripFencedCodeBlocks(markdown: string): string {
+  const lines = String(markdown || "").split("\n");
+  const out: string[] = [];
+  let fenceChar = "";
+  let fenceLen = 0;
+  for (const line of lines) {
+    const m = /^\s{0,3}(`{3,}|~{3,})/.exec(line);
+    if (!fenceChar) {
+      if (m) {
+        fenceChar = m[1][0];
+        fenceLen = m[1].length;
+        continue;
+      }
+      out.push(line);
+    } else if (m && m[1][0] === fenceChar && m[1].length >= fenceLen && /^\s*$/.test(line.slice(m[0].length))) {
+      fenceChar = "";
+      fenceLen = 0;
+    }
+  }
+  return out.join("\n");
+}
+
+/** 从助手回复 Markdown 文本中提取引用的文件路径（Markdown 链接、行内代码、正文裸路径）。 */
+export function extractFileRefsFromText(markdown: string, limit: number = PREFETCH_MAX_FILES_PER_MSG): string[] {
+  const body = stripFencedCodeBlocks(markdown);
+  if (!body.trim()) return [];
+  const results: string[] = [];
+  const seen = new Set<string>();
+  const push = (candidate: string | null) => {
+    if (!candidate || results.length >= limit) return;
+    const key = candidate.replace(/\\/g, "/").replace(/^(?:\.\/)+/, "");
+    if (!key || seen.has(key)) return;
+    seen.add(key);
+    results.push(candidate);
+  };
+
+  // 1. Markdown 链接 [label](href)
+  const linkRe = /!?\[[^\]]*\]\(([^)\r\n]+)\)/g;
+  let m: RegExpExecArray | null;
+  while ((m = linkRe.exec(body)) !== null && results.length < limit) {
+    if (m[0].startsWith("!")) continue;
+    const rawHref = m[1].trim().replace(/^<|>$/g, "").split(/\s+/)[0];
+    push(cleanRefCandidate(rawHref, true));
+  }
+
+  // 2. 行内代码 `path/to/file.ts:10-20`
+  const codeRe = /`([^`\r\n]{1,240})`/g;
+  while ((m = codeRe.exec(body)) !== null && results.length < limit) {
+    push(cleanRefCandidate(m[1], false));
+  }
+
+  // 3. 正文裸路径（必须含 `/` 或 `\` 或 `file://`；跳过链接与行内代码已覆盖的文本）
+  const plain = body.replace(linkRe, " ").replace(codeRe, " ");
+  if (plain.includes("/") || plain.includes("\\")) {
+    const bareRe =
+      /(?:https?:\/\/|mailto:|ftp:\/\/|ssh:\/\/|git@)[^\s"'<>()[\]{}\u3000-\u303f\uff00-\uffef\u4e00-\u9fff]+|file:\/\/[^\s"'<>()[\]{}\u3000-\u303f\uff00-\uffef\u4e00-\u9fff]+|(?:[A-Za-z]:[\\/]|~\/|\.\.?[\\/]|\/|[A-Za-z0-9._-]+[\\/])[A-Za-z0-9._\\/#:@+-]+/gi;
+    while ((m = bareRe.exec(plain)) !== null && results.length < limit) {
+      const raw = m[0];
+      if (/^(?:https?:\/\/|mailto:|ftp:\/\/|ssh:\/\/|git@)/i.test(raw)) continue;
+      const start = m.index;
+      if (start > 0 && /[A-Za-z0-9_@]/.test(plain[start - 1])) continue;
+      if (start >= 3 && plain.slice(start - 3, start) === "://") continue;
+      const trimmed = raw.replace(/[.,;:!?]+$/, "");
+      if (!trimmed || /^[^/\\]+@/.test(trimmed)) continue;
+      if (!/^file:/i.test(trimmed) && !trimmed.includes("/") && !trimmed.includes("\\")) continue;
+      push(cleanRefCandidate(trimmed, false));
+    }
+  }
+
+  return results;
+}
+
+function extractToolPathsFromArgs(args: any): string[] {
+  if (!args || typeof args !== "object") return [];
+  const out: string[] = [];
+  for (const key of ["path", "file_path", "filePath", "file"]) {
+    const val = args[key];
+    if (typeof val === "string" && val.trim()) out.push(val.trim());
+  }
+  return out;
+}
+
+function resolveRefWithToolHints(refPath: string, toolPaths: string[]): string {
+  const normReq = refPath.replace(/\\/g, "/");
+  if (normReq.startsWith("/") || WIN_DRIVE_RE.test(normReq) || normReq.startsWith("./") || normReq.startsWith("../")) {
+    return refPath;
+  }
+  const suffix = "/" + normReq;
+  for (const cand of toolPaths) {
+    const normCand = cand.replace(/\\/g, "/").replace(/^(?:\.\/)+/, "");
+    if (normCand === normReq || normCand.endsWith(suffix)) return cand;
+  }
+  const suffixLower = suffix.toLowerCase();
+  const reqLower = normReq.toLowerCase();
+  for (const cand of toolPaths) {
+    const normCand = cand.replace(/\\/g, "/").replace(/^(?:\.\/)+/, "").toLowerCase();
+    if (normCand === reqLower || normCand.endsWith(suffixLower)) return cand;
+  }
+  return refPath;
+}
+
+function isRoomEncryptedOnBridge(bridge: any): boolean {
+  if (!bridge) return true;
+  if (typeof bridge.contentReady === "function" && bridge.contentReady()) return true;
+  if (bridge.roomId && bridge.roomKeyCache && bridge.roomKeyCache.has(bridge.roomId)) return true;
+  return false;
+}
+
+function extractAssistantTextAndToolPaths(message: any): { text: string; toolPaths: string[] } {
+  if (!message || typeof message !== "object") return { text: "", toolPaths: [] };
+  if (typeof message.content === "string") return { text: message.content, toolPaths: [] };
+  if (!Array.isArray(message.content)) return { text: "", toolPaths: [] };
+  const textParts: string[] = [];
+  const toolPaths: string[] = [];
+  for (const block of message.content) {
+    if (!block || typeof block !== "object") continue;
+    if (block.type === "text" && typeof block.text === "string" && block.text.trim()) {
+      textParts.push(block.text);
+    } else if ((block.type === "toolCall" || block.type === "tool_use") && block.arguments) {
+      for (const p of extractToolPathsFromArgs(block.arguments)) toolPaths.push(p);
+    } else if ((block.type === "toolCall" || block.type === "tool_use") && block.input) {
+      for (const p of extractToolPathsFromArgs(block.input)) toolPaths.push(p);
+    }
+  }
+  return { text: textParts.join("\n\n"), toolPaths: toolPaths.reverse() };
+}
+
+/**
+ * 助手消息结束时，异步将回复中引用的文件预上传到中转端 5 分钟临时内存缓存。
+ */
+export function bridgePrefetchMessageFiles(bridge: any, message: any) {
+  if (!bridge || bridge.noFileCache) return;
+  if (!bridge.authed || !bridge.roomId || !bridge.cwd) return;
+  if (!message || message.role !== "assistant") return;
+  if (isRoomEncryptedOnBridge(bridge)) return;
+
+  const { text, toolPaths } = extractAssistantTextAndToolPaths(message);
+  if (!text) return;
+  const refs = extractFileRefsFromText(text, PREFETCH_MAX_FILES_PER_MSG);
+  if (!refs.length) return;
+
+  const roomId = String(bridge.roomId);
+  const cwd = String(bridge.cwd);
+  const platform = bridge.platform || process.platform;
+  const dedupeMap: Map<string, { mtimeMs: number; size: number; uploadedAt: number }> =
+    bridge.prefetchedFiles || (bridge.prefetchedFiles = new Map());
+
+  refs.forEach((rawRef, idx) => {
+    const timer = setTimeout(() => {
+      if (!bridge.authed || bridge.noFileCache || bridge.roomId !== roomId || bridge.cwd !== cwd) return;
+      if (isRoomEncryptedOnBridge(bridge)) return;
+      const targetRef = resolveRefWithToolHints(rawRef, toolPaths);
+      let real: string;
+      let st: fs.Stats;
+      try {
+        real = resolveFileInRoot(cwd, targetRef, platform);
+        st = fs.statSync(real);
+      } catch {
+        return;
+      }
+      if (!st.isFile() || st.size > PREFETCH_MAX_BYTES) return;
+      const cacheKey = `${roomId}\0${real}`;
+      const now = Date.now();
+      const prev = dedupeMap.get(cacheKey);
+      if (prev && prev.mtimeMs === st.mtimeMs && prev.size === st.size && now - prev.uploadedAt < PREFETCH_DEDUPE_MS) {
+        return;
+      }
+      let file: any;
+      try {
+        file = readFileInRoot(cwd, targetRef, platform);
+      } catch {
+        return;
+      }
+      // 再次检查连接状态（读盘后）
+      if (!bridge.authed || bridge.noFileCache || bridge.roomId !== roomId) return;
+      bridge.send({
+        type: "file_cache_put",
+        room: roomId,
+        cwd,
+        path: targetRef,
+        ...(file && file.resolvedPath ? { resolvedPath: file.resolvedPath } : {}),
+        file,
+      });
+      if (dedupeMap.size >= PREFETCH_LOCAL_CACHE_MAX) {
+        const oldestKey = dedupeMap.keys().next().value;
+        if (oldestKey !== undefined) dedupeMap.delete(oldestKey);
+      }
+      dedupeMap.set(cacheKey, { mtimeMs: st.mtimeMs, size: st.size, uploadedAt: now });
+    }, idx * PREFETCH_STAGGER_MS);
+    if (typeof (timer as any).unref === "function") (timer as any).unref();
+  });
+}
+
+/**
+ * 本机 write/edit 等修改类工具执行完成后，立即通知中转失效对应文件的 5 分钟临时缓存。
+ */
+export function bridgeInvalidateFileCacheForTool(bridge: any, event: any) {
+  if (!bridge || bridge.noFileCache || !bridge.authed || !bridge.roomId || !bridge.cwd) return;
+  if (!event || event.isError) return;
+  const toolName = String(event.toolName || event.name || "").trim().toLowerCase();
+  if (!MUTATING_FILE_TOOLS.has(toolName)) return;
+  const paths = [
+    ...extractToolPathsFromArgs(event.args),
+    ...extractToolPathsFromArgs(event.input),
+  ];
+  if (!paths.length) return;
+  const dedupeMap: Map<string, any> | undefined = bridge.prefetchedFiles;
+  if (dedupeMap && dedupeMap.size > 0) {
+    const platform = bridge.platform || process.platform;
+    for (const p of paths) {
+      try {
+        const real = resolveFileInRoot(bridge.cwd, p, platform);
+        dedupeMap.delete(`${bridge.roomId}\0${real}`);
+      } catch {}
+    }
+  }
+  bridge.send({
+    type: "file_cache_invalidate",
+    room: bridge.roomId,
+    cwd: bridge.cwd,
+    paths,
+  });
 }
 
 // ================ [source: extension/src/dialog-approval.ts] ================
@@ -3543,6 +3993,19 @@ export function sessionParentPathOf(raw: any): string | null {
   return typeof value === "string" && value ? value.replace(/\\/g, "/") : null;
 }
 
+function cleanLastModel(raw: any): { provider?: string; modelId: string; name?: string } | null {
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) return null;
+  const modelId = typeof raw.modelId === "string" ? raw.modelId.trim() : typeof raw.id === "string" ? raw.id.trim() : "";
+  if (!modelId) return null;
+  const provider = typeof raw.provider === "string" ? raw.provider.trim() : "";
+  const name = typeof raw.name === "string" ? raw.name.trim() : "";
+  return {
+    ...(provider ? { provider } : {}),
+    modelId,
+    ...(name ? { name } : {}),
+  };
+}
+
 export function normalizeSessionEntry(raw: any, cwd: any, platform: string = process.platform) {
   if (!raw || typeof raw !== "object") return null;
   const id = String(raw.id || "").trim();
@@ -3558,6 +4021,8 @@ export function normalizeSessionEntry(raw: any, cwd: any, platform: string = pro
     }
   }
   const messageCount = Number(raw.messageCount);
+  const lastModel = cleanLastModel(raw.lastModel);
+  const lastThinkingLevel = typeof raw.lastThinkingLevel === "string" && raw.lastThinkingLevel.trim() ? raw.lastThinkingLevel.trim() : "";
   return {
     id,
     path: filePath.replace(/\\/g, "/"),
@@ -3572,6 +4037,8 @@ export function normalizeSessionEntry(raw: any, cwd: any, platform: string = pro
     // fork 谱系（R3-3 第 3 项）：父会话文件路径。数据源已核实——pi 的 SessionHeader.parentSession
     // 与 SessionManager.list 的 SessionInfo.parentSessionPath 同值同义，都是 fork 时写下的父路径。
     parentSession: sessionParentPathOf(raw),
+    ...(lastModel ? { lastModel } : {}),
+    ...(lastThinkingLevel ? { lastThinkingLevel } : {}),
   };
 }
 
@@ -3580,19 +4047,25 @@ export function buildSessionManifest(opts: any) {
   const now = Number(opts && opts.now) || Date.now();
   const activeId = opts && opts.activeId != null ? String(opts.activeId) : "";
   const maxBatch = Number(opts && opts.maxBatch) > 0 ? Number(opts.maxBatch) : MAX_MANIFEST_BATCH;
-  const rows = (opts && Array.isArray(opts.sessions) ? opts.sessions : []).map((s: any) => ({
-    id: String(s.id),
-    path: s.path ? String(s.path) : "",
-    name: s.name ? String(s.name) : null,
-    cwd: s.cwd ? String(s.cwd) : "",
-    firstMessage: clipFirstMessage(s.firstMessage),
-    messageCount: Number(s.messageCount) || 0,
-    sizeBytes: Number(s.sizeBytes) || 0,
-    createdAt: Number(s.createdAt) || 0,
-    updatedAt: Number(s.updatedAt) || 0,
-    parentSession: sessionParentPathOf(s),
-    active: !!activeId && String(s.id) === activeId,
-  }));
+  const rows = (opts && Array.isArray(opts.sessions) ? opts.sessions : []).map((s: any) => {
+    const lastModel = cleanLastModel(s.lastModel);
+    const lastThinkingLevel = typeof s.lastThinkingLevel === "string" && s.lastThinkingLevel.trim() ? s.lastThinkingLevel.trim() : "";
+    return {
+      id: String(s.id),
+      path: s.path ? String(s.path) : "",
+      name: s.name ? String(s.name) : null,
+      cwd: s.cwd ? String(s.cwd) : "",
+      firstMessage: clipFirstMessage(s.firstMessage),
+      messageCount: Number(s.messageCount) || 0,
+      sizeBytes: Number(s.sizeBytes) || 0,
+      createdAt: Number(s.createdAt) || 0,
+      updatedAt: Number(s.updatedAt) || 0,
+      parentSession: sessionParentPathOf(s),
+      ...(lastModel ? { lastModel } : {}),
+      ...(lastThinkingLevel ? { lastThinkingLevel } : {}),
+      active: !!activeId && String(s.id) === activeId,
+    };
+  });
   rows.sort((a: any, b: any) => (b.updatedAt || 0) - (a.updatedAt || 0) || String(a.id).localeCompare(String(b.id)));
   let sessions = rows;
   let truncated = false;
@@ -6429,6 +6902,7 @@ export function bridgeInstallDialogTap(bridge: any) {
 export function bridgeUninstallDialogTap(bridge: any) {
   // 接管持留的 dialog 先按取消落定：会话正在拆，不调原方法、不留挂起 promise（与属主无关，先于还原）
   try { bridge.releaseAllHeldDialogs("cancel"); } catch {}
+  try { if (bridge.reclaimableLocalDialogs) bridge.reclaimableLocalDialogs.clear(); } catch {}
   bridge.localOpenDialogs.clear(); // 已交回本机的登记随会话关闭一并作废（发现 A-5）
   try {
     if (tapSink.bridge !== bridge) return;
@@ -6482,14 +6956,35 @@ export function bridgeDialogCancelValue(bridge: any, kind: string): any {
   return kind === "confirm" ? false : undefined;
 }
 
+/** 直连远程应答门控（ask_user / 审批门）：不依赖本机 ctx.ui tap 包装，只要开关开、有 viewer 在线且已注册房间即可接管。 */
+export function bridgeCanRemoteAnswerDirect(bridge: any): boolean {
+  return !!(bridge.dialogAnswerEnabled && bridge.dialogGateHasViewers && bridge.roomId);
+}
+
+/** 门控翻真（viewer 回到房间、刷新重连，或在只读卡上点“开启网页回答”）时，把正在本机终端等待的可回收 ask_user 弹窗无缝升级为远程可答卡。 */
+export function bridgeReclaimLocalDialogs(bridge: any) {
+  if (!bridge.canRemoteAnswerDirect()) return;
+  if (!bridge.reclaimableLocalDialogs || !bridge.reclaimableLocalDialogs.size) return;
+  for (const promote of [...bridge.reclaimableLocalDialogs]) {
+    try { promote(); } catch {}
+  }
+}
+
 /** dialog 调用入口（wrap 内同步执行）：门控全真返回桥持的 promise，否则返回 null 落回透传。
  *  接管的 dialog 按调用顺序排队，同一时刻只一个处于可应答态（与本机单焦点对齐）。
  *  onSettle（可选）在该 dialog 唯一落定时恰好回调一次、带落定原因
  *  （answered / denied / timeout / aborted / local）：resolve 值本身装不下原因，
  *  需要按原因区分后续文案的生产者（如审批门）靠它分辨「用户拒绝」与「无人应答」。 */
-export function bridgeBeginDialog(bridge: any, kind: string, args: any[], release: () => any, onSettle?: (reason: string) => void): Promise<any> | null {
+export function bridgeBeginDialog(
+  bridge: any,
+  kind: string,
+  args: any[],
+  release: () => any,
+  onSettle?: (reason: string) => void,
+  beginOpts?: { directRemote?: boolean; allowFreeText?: boolean },
+): Promise<any> | null {
   if (!bridge.dialogAnswerEnabled || !bridge.dialogGateHasViewers) return null;
-  if (bridge.tapState !== "ok") return null; // 自检失效 → O2 整体退回透传
+  if (!beginOpts?.directRemote && bridge.tapState !== "ok") return null; // 自检失效 → O2 tap 透传整体退回本机；直连生产者不依赖 tap
   if (!bridge.roomId) return null;
   const opts = kind !== "editor" && args[2] && typeof args[2] === "object" ? args[2] : null;
   const signal = opts ? opts.signal : null;
@@ -6505,6 +7000,7 @@ export function bridgeBeginDialog(bridge: any, kind: string, args: any[], releas
     signal: signal && typeof signal.addEventListener === "function" ? signal : null,
     onAbort: null,
     onSettle: typeof onSettle === "function" ? onSettle : null,
+    allowFreeText: beginOpts?.allowFreeText === true,
   };
   if (entry.signal) {
     entry.onAbort = () => {
@@ -6637,7 +7133,12 @@ export function bridgeDialogAnswerValue(bridge: any, entry: any, msg: any): { ok
   if (typeof value !== "string") return { ok: false };
   if (entry.kind === "select") {
     const options = Array.isArray(entry.args[1]) ? entry.args[1].map((v: any) => String(v ?? "")) : [];
-    if (!options.includes(value)) return { ok: false };
+    if (options.includes(value)) return { ok: true, value };
+    // 允许自由输入的 ask_user 单选：支持网页端在保留选项列表的同时直接提交自定义回答（一步完成，无需销毁选项切二段弹窗）
+    if (entry.allowFreeText && value.trim()) {
+      return { ok: true, value: { __askLocalFreeText: value.trim() } };
+    }
+    return { ok: false };
   }
   return { ok: true, value };
 }
@@ -6933,14 +7434,75 @@ export function bridgeSetAskUserEnabled(bridge: any, enabled: boolean) {
   bridge.syncAskUserActivation();
 }
 
-/** ask_user 工具本体（§3.2/§3.3）：只用 ctx.ui 原生 dialog 拼装，全程走 tap 管道；
+const ASK_RECLAIM = Symbol("ask_reclaim");
+const MAX_ASK_RECLAIMS = 20;
+
+function remainingAskOpts(opts: any, deadline: number, reclaimCount: number): any | null {
+  if (reclaimCount === 0) return opts;
+  const next: any = opts && typeof opts === "object" ? { ...opts } : {};
+  if (deadline > 0) {
+    const left = deadline - Date.now();
+    if (left <= 0) return null;
+    next.timeout = left;
+  }
+  return next;
+}
+
+/** 运行一次可回收的本机 dialog：挂上子 AbortController 并向 bridge.reclaimableLocalDialogs 登记；
+ *  若等待期间 viewer 回到房间或开启网页回答，bridgeReclaimLocalDialogs 会中止本机选择器，
+ *  本函数仅在「确认是回收中止且未收到真实回答」时返回 ASK_RECLAIM，由外层无缝切回远程持留。 */
+async function runReclaimableLocal(
+  bridge: any,
+  curOpts: any,
+  runLocal: (localOpts: any) => Promise<any>,
+): Promise<any> {
+  const callerSignal = curOpts && typeof curOpts === "object" ? curOpts.signal : null;
+  if (callerSignal && callerSignal.aborted) return undefined;
+  const promoteAc = typeof AbortController === "function" ? new AbortController() : null;
+  let onCallerAbort: (() => void) | null = null;
+  if (promoteAc && callerSignal && typeof callerSignal.addEventListener === "function") {
+    onCallerAbort = () => { try { promoteAc.abort(); } catch {} };
+    try { callerSignal.addEventListener("abort", onCallerAbort, { once: true }); } catch { onCallerAbort = null; }
+  }
+  let promoted = false;
+  let settled = false;
+  const promote = () => {
+    if (settled || promoted || !promoteAc) return;
+    if (!bridge.canRemoteAnswerDirect()) return;
+    if (callerSignal && callerSignal.aborted) return;
+    promoted = true;
+    try { promoteAc.abort(); } catch {}
+  };
+  if (promoteAc && bridge.reclaimableLocalDialogs) {
+    bridge.reclaimableLocalDialogs.add(promote);
+  }
+  const localOpts = promoteAc
+    ? { ...(curOpts && typeof curOpts === "object" ? curOpts : {}), signal: promoteAc.signal }
+    : curOpts;
+  try {
+    const result = await runLocal(localOpts);
+    if (promoted && !(callerSignal && callerSignal.aborted) && result === undefined) {
+      return ASK_RECLAIM;
+    }
+    return result;
+  } finally {
+    settled = true;
+    if (bridge.reclaimableLocalDialogs) bridge.reclaimableLocalDialogs.delete(promote);
+    if (callerSignal && onCallerAbort) {
+      try { callerSignal.removeEventListener("abort", onCallerAbort); } catch {}
+    }
+  }
+}
+
+/** ask_user 工具本体（§3.2/§3.3）：所有题型统一走直连远程持留 + 本机回退（含无 UI 远程作答与热回收），
  *  取消/超时/异常一律规范化为「未作答」结果，绝不抛错（抛错会让模型误判工具故障而重试）。 */
 export async function bridgeExecuteAskUser(bridge: any, params: any, ctx: any, signal?: any): Promise<any> {
   const p = params && typeof params === "object" ? params : {};
   const question = typeof p.question === "string" ? p.question.trim() : "";
   if (!question) return askResultError("ask_user 需要非空的 question 参数。请重新提问。");
-  if (!ctx || ctx.hasUI === false || !ctx.ui) return askResultUnanswered("no_ui");
-  const ui = ctx.ui;
+  const hasUi = !!(ctx && ctx.hasUI !== false && ctx.ui);
+  if (!hasUi && !bridge.canRemoteAnswerDirect()) return askResultUnanswered("no_ui");
+  const ui = hasUi ? ctx.ui : null;
   const title = question.slice(0, PROTOCOL.limits.dialogTitleMax);
   const opts: any = {};
   const timeout = askTimeoutMs(p.timeoutSec);
@@ -6948,7 +7510,7 @@ export async function bridgeExecuteAskUser(bridge: any, params: any, ctx: any, s
   if (signal) opts.signal = signal;
   try {
     if (p.kind === "confirm") {
-      const ok = await ui.confirm(title, typeof p.detail === "string" ? p.detail : "", opts);
+      const ok = await bridge.askConfirmHeldOrLocal(ui, title, typeof p.detail === "string" ? p.detail : "", opts);
       return askResultOk(ok ? "是" : "否", "confirm");
     }
     if (Array.isArray(p.options) && p.options.length) {
@@ -6961,14 +7523,14 @@ export async function bridgeExecuteAskUser(bridge: any, params: any, ctx: any, s
       if (isAskLocalFreeText(picked)) return askResultOk(picked.__askLocalFreeText, "select+input");
       if (sentinelAt >= 0 && picked === display[sentinelAt]) {
         // 哨兵自由项：紧接二段 input；二段取消/空白 = 整问取消，不再发第三段
-        const text = await ui.input(title, typeof p.placeholder === "string" ? p.placeholder : undefined, opts);
+        const text = await bridge.askInputHeldOrLocal(ui, title, typeof p.placeholder === "string" ? p.placeholder : undefined, opts);
         if (typeof text !== "string" || !text.trim()) return askResultUnanswered();
         return askResultOk(text, "select+input");
       }
       // 推荐项被选中时把答案还原成选项原文（去掉「（推荐）」标记）
       return askResultOk(recAt >= 0 && picked === display[recAt] ? v.options[recAt] : picked, "select");
     }
-    const text = await ui.input(title, typeof p.placeholder === "string" ? p.placeholder : undefined, opts);
+    const text = await bridge.askInputHeldOrLocal(ui, title, typeof p.placeholder === "string" ? p.placeholder : undefined, opts);
     if (typeof text !== "string" || !text.trim()) return askResultUnanswered();
     return askResultOk(text, "input");
   } catch (e: any) {
@@ -6977,27 +7539,103 @@ export async function bridgeExecuteAskUser(bridge: any, params: any, ctx: any, s
   }
 }
 
-/** ask_user 单选的应答通道（A-1）：与多选同构——先向 dialog 子系统登记持留
- *  （门控全真时由远程裁决，resolve 值仍是展示选项，远程选哨兵后的二段 input
- *  流程不变）；不接管时本机渲染走 askSelectLocal，并在 tap 正常时按观察口径
- *  补记一次捕获/关闭（与 wrap 的 O1 账本一致，观看端仍能看到本机作答的问题）。
- *  不再直调 ctx.ui.select：它就是 wrap 里 orig 的本体——终端语义有缺陷的正是它。 */
-export async function bridgeAskSelectHeldOrLocal(bridge: any, ui: any, ctx: any, title: string, display: string[], opts: any, allowFreeText: boolean): Promise<any> {
-  const localSelect = () => bridge.askSelectLocal(ui, ctx, title, display, opts, allowFreeText);
-  const held = bridge.beginDialog("select", [title, display, opts], localSelect);
-  if (held) return await held;
-  // Same bookkeeping the wrap does for a local dialog (its capture call
-  // is also the tap self-check's heal path), so this stays unconditional.
-  const capId = bridge.noteDialogCapture("select", [title, display, opts]);
+/** ask_user 二元确认的应答通道：直连 beginDialog（支持无 UI 远程作答），回落本机原 confirm（避免重复捕获）。 */
+export async function bridgeAskConfirmHeldOrLocal(bridge: any, ui: any, title: string, detail: string, opts: any): Promise<boolean> {
+  const localConfirm = () => {
+    if (!ui) return Promise.resolve(false);
+    const orig = bridge.tapOriginals.get("confirm");
+    if (typeof orig === "function") return orig.apply(ui, [title, detail, opts]);
+    return ui.confirm(title, detail, opts);
+  };
+  const held = bridge.beginDialog("confirm", [title, detail, opts], localConfirm, undefined, { directRemote: true });
+  if (held) return (await held) === true;
+  if (!ui) return false;
+  const capId = bridge.noteDialogCapture("confirm", [title, detail, opts]);
   let outcome = "resolved";
   try {
-    return await localSelect();
+    return (await localConfirm()) === true;
   } catch (e) {
     outcome = "error";
     throw e;
   } finally {
     if (capId) bridge.noteDialogClosed(capId, outcome);
   }
+}
+
+/** ask_user 自由文本的应答通道（单问及哨兵二段共用）：直连 beginDialog + 可回收本机回退。 */
+export async function bridgeAskInputHeldOrLocal(bridge: any, ui: any, title: string, placeholder: string | undefined, opts: any): Promise<any> {
+  const deadline = opts && typeof opts.timeout === "number" && opts.timeout > 0 ? Date.now() + opts.timeout : 0;
+  for (let reclaims = 0; reclaims <= MAX_ASK_RECLAIMS; reclaims++) {
+    const curOpts = remainingAskOpts(opts, deadline, reclaims);
+    if (!curOpts) return undefined;
+    const localInput = () => {
+      if (!ui) return Promise.resolve(undefined);
+      return runReclaimableLocal(bridge, curOpts, (localOpts) => {
+        const orig = bridge.tapOriginals.get("input");
+        if (typeof orig === "function") return Promise.resolve(orig.apply(ui, [title, placeholder, localOpts]));
+        return Promise.resolve(ui.input(title, placeholder, localOpts));
+      });
+    };
+    const held = bridge.beginDialog("input", [title, placeholder, curOpts], localInput, undefined, { directRemote: true });
+    if (held) {
+      const res = await held;
+      if (res === ASK_RECLAIM) continue;
+      return res;
+    }
+    if (!ui) return undefined;
+    const capId = bridge.noteDialogCapture("input", [title, placeholder, curOpts]);
+    let outcome = "resolved";
+    try {
+      const res = await localInput();
+      if (res === ASK_RECLAIM) continue;
+      return res;
+    } catch (e) {
+      outcome = "error";
+      throw e;
+    } finally {
+      if (capId) bridge.noteDialogClosed(capId, outcome);
+    }
+  }
+  return undefined;
+}
+
+/** ask_user 单选的应答通道（A-1）：与多选同构——先向 dialog 子系统登记持留
+ *  （门控全真时由远程裁决，resolve 值仍是展示选项，远程选哨兵后的二段 input
+ *  流程不变）；不接管时本机渲染走 askSelectLocal（带可回收 AbortSignal），
+ *  若等待期间 viewer 回到房间或开启网页回答则无缝升级回远程可答卡。 */
+export async function bridgeAskSelectHeldOrLocal(bridge: any, ui: any, ctx: any, title: string, display: string[], opts: any, allowFreeText: boolean): Promise<any> {
+  const deadline = opts && typeof opts.timeout === "number" && opts.timeout > 0 ? Date.now() + opts.timeout : 0;
+  for (let reclaims = 0; reclaims <= MAX_ASK_RECLAIMS; reclaims++) {
+    const curOpts = remainingAskOpts(opts, deadline, reclaims);
+    if (!curOpts) return undefined;
+    const localSelect = () => {
+      if (!ui) return Promise.resolve(undefined);
+      return runReclaimableLocal(bridge, curOpts, (localOpts) =>
+        bridge.askSelectLocal(ui, ctx, title, display, localOpts, allowFreeText));
+    };
+    const held = bridge.beginDialog("select", [title, display, curOpts], localSelect, undefined, { directRemote: true, allowFreeText });
+    if (held) {
+      const res = await held;
+      if (res === ASK_RECLAIM) continue;
+      return res;
+    }
+    if (!ui) return undefined;
+    // Same bookkeeping the wrap does for a local dialog (its capture call
+    // is also the tap self-check's heal path), so this stays unconditional.
+    const capId = bridge.noteDialogCapture("select", [title, display, curOpts]);
+    let outcome = "resolved";
+    try {
+      const res = await localSelect();
+      if (res === ASK_RECLAIM) continue;
+      return res;
+    } catch (e) {
+      outcome = "error";
+      throw e;
+    } finally {
+      if (capId) bridge.noteDialogClosed(capId, outcome);
+    }
+  }
+  return undefined;
 }
 
 /** ask_user 单选的本机（终端）渲染（A-1）：宿主能展示自定义组件时（TUI 模式
@@ -7041,7 +7679,7 @@ export async function bridgeExecuteAskMulti(bridge: any, title: string, options:
   const release = () => bridge.askMultiLocalFallback(ui, title, display, range.max, opts);
   let picked: any;
   try {
-    const held = bridge.beginDialog("multiselect", [title, display, mopts], release);
+    const held = bridge.beginDialog("multiselect", [title, display, mopts], release, undefined, { directRemote: true });
     picked = held ? await held : await release();
   } catch (e: any) {
     log("ask_user 多选 dialog 异常（按未作答处理）:", e?.message);
@@ -7224,7 +7862,7 @@ export async function bridgeApprovalSelectHeldOrLocal(bridge: any, ctx: any, tit
     return index < 0 ? selected : choices[index];
   };
   let settleReason = "";
-  const held = bridge.beginDialog("select", [title, choices], localSelect, (reason) => { settleReason = reason; });
+  const held = bridge.beginDialog("select", [title, choices], localSelect, (reason) => { settleReason = reason; }, { directRemote: true });
   if (held) {
     const picked = await held;
     return { picked, settleReason };
@@ -8571,6 +9209,26 @@ export async function bridgeFlushManifest(bridge: any) {
       sessions = sessions.map((s) => (String(s.id) === current ? { ...s, name: bridge.sessionName } : s));
       bridge.nameDirty = false;
     }
+    if (bridge.roomId) {
+      const current = String(bridge.roomId);
+      const curModel = bridge.ctx && bridge.ctx.model ? bridge.ctx.model : null;
+      const curModelId = curModel ? String(curModel.modelId || curModel.id || "").trim() : "";
+      const curProvider = curModel && typeof curModel.provider === "string" ? curModel.provider.trim() : "";
+      const curName = curModel && typeof curModel.name === "string" ? curModel.name.trim() : "";
+      const curThinking = bridge.pi && typeof bridge.pi.getThinkingLevel === "function"
+        ? String(bridge.safeRead(() => bridge.pi.getThinkingLevel(), "") || "").trim()
+        : "";
+      if (curModelId || curThinking) {
+        const lastModel = curModelId
+          ? { ...(curProvider ? { provider: curProvider } : {}), modelId: curModelId, ...(curName ? { name: curName } : {}) }
+          : undefined;
+        sessions = sessions.map((s) =>
+          String(s.id) === current
+            ? { ...s, ...(lastModel ? { lastModel } : {}), ...(curThinking ? { lastThinkingLevel: curThinking } : {}) }
+            : s,
+        );
+      }
+    }
     sessions = sessions.map((s) => bridge.stampSession(s));
     const frame = buildSessionManifest({
       accountId: idn.accountId,
@@ -8901,8 +9559,15 @@ export function bridgeForward(bridge: any, event: any, translate = true) {
   // entry_appended 自带真实条目：如果正好是挂起的那条，立刻补地址并放行。
   if (t === "entry_appended") bridge.tryResolveImageAddress(event.entry);
   // 任务清单是扩展侧派生状态，不在 pi 的 wire 事件里：tool 结束与 plan entry 落盘时各补一帧
-  if (t === "tool_execution_end") bridge.pushTaskListFromTool(event);
+  if (t === "tool_execution_end") {
+    bridge.pushTaskListFromTool(event);
+    try { bridgeInvalidateFileCacheForTool(bridge, event); } catch {}
+  }
   else if (t === "entry_appended") bridge.pushTaskListFromEntry(event.entry);
+  // 助手回复完成时，异步将回复里引用的小文件预上传到中转 5 分钟临时内存缓存（不阻塞对话流）
+  if (t === "message_end" && event.message && event.message.role === "assistant") {
+    try { bridgePrefetchMessageFiles(bridge, event.message); } catch {}
+  }
   // 压缩（手动/阈值/溢出）只在分支末尾追加一条 compaction 条目：镜像是整条分支，
   // 补上这条 compactionSummary 即可，不需要换代清库
   if (t === "compaction_end" && !event.aborted) bridge.requestSync("compaction");
@@ -9127,6 +9792,9 @@ export function bridgeHandle(bridge: any, msg: any) {
       bridge.noRoomLabel = true;
       if (bridge.roomId) bridge.send({ type: "room_register", room: bridge.roomPayload() });
     }
+    if (msg.code === "unknown_type" && /file_cache_(?:put|invalidate)/.test(String(msg.message || ""))) {
+      bridge.noFileCache = true;
+    }
     if (msg.code === "unknown_type" && !bridge._unknownLogged) {
       bridge._unknownLogged = true;
       log("relay 不支持新帧，清单/窗口功能降级:", msg.message || "");
@@ -9211,11 +9879,14 @@ export function bridgeHandle(bridge: any, msg: any) {
       // viewer 全离场：接管中的 dialog 无人能答、本机也不弹窗——立即交回本机，
       // 不许干等超时落定（fail-open 红线，发现 A-1；与 socketGone 同路）
       try { bridge.releaseAllHeldDialogs("local"); } catch {}
+    } else if (hasViewers) {
+      // viewer 进入房间或刷新重连：若有本机等待中的可回收 ask_user 弹窗，立即无缝升级为远程可答卡
+      try { bridge.reclaimLocalDialogs(); } catch {}
     }
     return;
   }
   if (msg.type === "dialog_answer_switch") {
-    // 开关下达（UI→relay→桥）：仅内存持有，重启回默认关；从未下达 = 关
+    // 开关下达（UI→relay→桥）：仅内存持有，默认开（env 可退回关）
     const enabled = msg.enabled === true;
     if (enabled !== bridge.dialogAnswerEnabled) {
       bridge.dialogAnswerEnabled = enabled;
@@ -9224,6 +9895,9 @@ export function bridgeHandle(bridge: any, msg: any) {
       if (!enabled) {
         // 开关关闭：持留 dialog 立即交回本机弹窗，不等超时（fail-open，发现 A-1）
         try { bridge.releaseAllHeldDialogs("local"); } catch {}
+      } else {
+        // 开关开启（含在只读卡上点“开启网页回答”）：把正在本机等待的可回收 ask_user 弹窗当场升级为远程可答
+        try { bridge.reclaimLocalDialogs(); } catch {}
       }
     }
     return;
@@ -10461,6 +11135,21 @@ export function bridgeCmdGetLastAssistantText(bridge: any) {
  *  current model. */
 export function bridge_DefaultModelSetting(bridge: any): any {
   if (bridge._writtenDefaultModel) return { ...bridge._writtenDefaultModel };
+  // If settings.json was updated on disk AFTER this pi process started (for example by
+  // another running pi room or attach.cjs), honor the fresh disk default immediately.
+  try {
+    const fp = settingsFilePath();
+    if (fp && fs.existsSync(fp)) {
+      const st = fs.statSync(fp);
+      const startedAt = typeof bridge._startedAt === "number" ? bridge._startedAt : Infinity;
+      if (st.mtimeMs > startedAt) {
+        const disk = settingsReadFile(fp).settings || {};
+        const dp = typeof disk.defaultProvider === "string" ? disk.defaultProvider.trim() : "";
+        const dm = typeof disk.defaultModel === "string" ? disk.defaultModel.trim() : "";
+        if (dp && dm) return { provider: dp, id: dm };
+      }
+    }
+  } catch {}
   const provider = bridge._settingOr("defaultProvider", null);
   const modelId = bridge._settingOr("defaultModel", null);
   if (typeof provider !== "string" || typeof modelId !== "string") return null;
@@ -12188,6 +12877,123 @@ export function bridgeNavigateTreeError(bridge: any, e: any): RemoteError {
   return new RemoteError("internal", "跳转失败：" + msg);
 }
 
+function branchLastModelMeta(branch: any[]): { lastModel: { provider?: string; modelId: string } | null; lastThinkingLevel: string | null } {
+  let lastModel: { provider?: string; modelId: string } | null = null;
+  let lastModelChange: { provider?: string; modelId: string } | null = null;
+  let lastThinkingLevel: string | null = null;
+  for (const entry of branch) {
+    if (!entry || typeof entry !== "object") continue;
+    if (entry.type === "model_change") {
+      const provider = typeof entry.provider === "string" ? entry.provider.trim() : "";
+      const modelId = typeof entry.modelId === "string" ? entry.modelId.trim() : typeof entry.model === "string" ? entry.model.trim() : "";
+      if (modelId) {
+        const next = provider ? { provider, modelId } : { modelId };
+        lastModelChange = next;
+        lastModel = next;
+      }
+    } else if (entry.type === "thinking_level_change") {
+      const lvl = typeof entry.thinkingLevel === "string" ? entry.thinkingLevel.trim() : typeof entry.level === "string" ? entry.level.trim() : "";
+      if (lvl) lastThinkingLevel = lvl;
+    } else if (entry.type === "message" && entry.message && entry.message.role === "assistant") {
+      const msg = entry.message;
+      const modelId = typeof msg.modelId === "string" ? msg.modelId.trim() : typeof msg.model === "string" ? msg.model.trim() : "";
+      let provider = typeof msg.provider === "string" ? msg.provider.trim() : "";
+      if (!provider && modelId && lastModelChange && lastModelChange.modelId === modelId && lastModelChange.provider) {
+        provider = lastModelChange.provider;
+      }
+      if (modelId) lastModel = provider ? { provider, modelId } : { modelId };
+      const msgThinking = typeof msg.thinkingLevel === "string" ? msg.thinkingLevel.trim() : "";
+      if (msgThinking) lastThinkingLevel = msgThinking;
+    }
+  }
+  return { lastModel, lastThinkingLevel };
+}
+
+function resolveRegistryModel(bridge: any, provider?: string, modelId?: string): any {
+  if (!modelId) return null;
+  const mr = bridge.ctx && bridge.ctx.modelRegistry;
+  if (!mr) return null;
+  if (provider && typeof mr.find === "function") {
+    try {
+      const hit = mr.find(provider, modelId);
+      if (hit) return hit;
+    } catch {}
+  }
+  const lists: any[][] = [];
+  try { if (typeof mr.getAvailable === "function") lists.push(mr.getAvailable() || []); } catch {}
+  try { if (typeof mr.getAll === "function") lists.push(mr.getAll() || []); } catch {}
+  for (const list of lists) {
+    for (const m of list) {
+      if (!m) continue;
+      const mId = String(m.modelId || m.id || "");
+      const mProv = String(m.provider || "");
+      if (provider ? (mProv === provider && mId === modelId) : mId === modelId) return m;
+    }
+  }
+  return null;
+}
+
+async function applySessionModelAfterOp(bridge: any, kind: string, sm: any): Promise<void> {
+  if (kind !== "new_session" && kind !== "switch_session") return;
+  if (!bridge.pi || typeof bridge.pi.setModel !== "function") return;
+  let desiredModel: { provider?: string; modelId: string } | null = null;
+  let desiredThinking: string | null = null;
+  const defaultDef = (() => {
+    const fromBridge = typeof bridge._defaultModelSetting === "function" ? bridge._defaultModelSetting() : null;
+    if (fromBridge && fromBridge.provider && fromBridge.id) {
+      return { provider: String(fromBridge.provider), modelId: String(fromBridge.id) };
+    }
+    return null;
+  })();
+  const defaultThinking = (() => {
+    try {
+      const fp = settingsFilePath();
+      if (fp && fs.existsSync(fp)) {
+        const st = fs.statSync(fp);
+        const startedAt = typeof bridge._startedAt === "number" ? bridge._startedAt : Infinity;
+        if (st.mtimeMs > startedAt) {
+          const disk = settingsReadFile(fp).settings || {};
+          if (typeof disk.defaultThinkingLevel === "string" && disk.defaultThinkingLevel.trim()) {
+            return disk.defaultThinkingLevel.trim();
+          }
+        }
+      }
+    } catch {}
+    const lvl = typeof bridge._settingOr === "function" ? bridge._settingOr("defaultThinkingLevel", null) : null;
+    return typeof lvl === "string" && lvl.trim() ? lvl.trim() : null;
+  })();
+
+  if (kind === "new_session") {
+    desiredModel = defaultDef;
+    desiredThinking = defaultThinking;
+  } else if (kind === "switch_session") {
+    const branch = sm && typeof sm.getBranch === "function" ? bridge.safeRead(() => sm.getBranch(), []) || [] : [];
+    const meta = branchLastModelMeta(branch);
+    desiredModel = meta.lastModel || defaultDef;
+    desiredThinking = meta.lastThinkingLevel || (!meta.lastModel ? defaultThinking : null);
+  }
+
+  let target = desiredModel ? resolveRegistryModel(bridge, desiredModel.provider, desiredModel.modelId) : null;
+  if (!target && kind === "switch_session" && desiredModel !== defaultDef && defaultDef) {
+    target = resolveRegistryModel(bridge, defaultDef.provider, defaultDef.modelId);
+  }
+  if (target) {
+    const cur = bridge.ctx ? bridge.ctx.model : null;
+    const sameModel = cur && String(cur.provider || "") === String(target.provider || "") && String(cur.modelId || cur.id || "") === String(target.modelId || target.id || "");
+    if (!sameModel) {
+      try { await bridge.pi.setModel(target); } catch (e: any) { log("切换会话后应用模型失败（已忽略）:", e?.message); }
+    }
+  }
+  if (desiredThinking && typeof bridge.pi.setThinkingLevel === "function") {
+    try {
+      const curLvl = typeof bridge.pi.getThinkingLevel === "function" ? bridge.pi.getThinkingLevel() : null;
+      if (curLvl !== desiredThinking) await bridge.pi.setThinkingLevel(desiredThinking);
+    } catch (e: any) {
+      log("切换会话后应用思考等级失败（已忽略）:", e?.message);
+    }
+  }
+}
+
 export async function bridgeRunSessionOp(bridge: any, kind: string, args: any, commandCtx?: any): Promise<any> {
   if (kind === "navigate_tree" && bridge.compacting) {
     throw new RemoteError("busy", "pi 正在压缩上下文，不能跳转");
@@ -12296,7 +13102,12 @@ export async function bridgeRunSessionOp(bridge: any, kind: string, args: any, c
     return { ok: true, cancelled: false, kind, sessionFile: beforeN, sessionId: readSessionId() };
   }
 
-  // 换会话：旧房间下线 → 重新绑定（读新 sessionId → 注册新房 → 对齐镜像）
+  // 换会话：先对齐目标会话模型（已有会话恢复最后模型，新会话恢复默认模型），再下线旧房间并重新绑定
+  try {
+    await applySessionModelAfterOp(bridge, kind, sm);
+  } catch (e: any) {
+    log("换会话后对齐模型失败（已忽略）:", e?.message);
+  }
   if (beforeN && afterN && beforeN !== afterN) {
     bridge.flushPending();
     bridge.send({ type: "room_closed", room: bridge.roomId }, { essential: true });
@@ -13397,6 +14208,8 @@ export class Bridge {
 
   _writtenDefaultModel: { provider: string; id: string } | null = null;
 
+  _startedAt = Date.now();
+
   roomLabel: string | null = null;
 
   cwd: string | null = null;
@@ -13453,6 +14266,12 @@ export class Bridge {
   /** relay 回过 unknown_type(room_label)：旧版 relay，改名走 room_register */
   noRoomLabel = false;
 
+  /** relay 回过 unknown_type(file_cache_*)：旧版 relay，停止引用文件预上传 */
+  noFileCache = false;
+
+  /** 本机已预上传到中转 5 分钟缓存的文件去重表：(roomId + realPath) -> { mtimeMs, size, uploadedAt } */
+  prefetchedFiles: Map<string, { mtimeMs: number; size: number; uploadedAt: number }> = new Map();
+
   _manifestSkipLogged = false;
 
   /** 已打过日志的连接窗口关闭原因（避免 5 秒轮询/文件事件反复刷同一行） */
@@ -13486,11 +14305,17 @@ export class Bridge {
   tapOpenDialogs = new Map<string, number>();
 
   /* ---------------- 对话框应答接管（O2，定版说明第一部分 §2） ----------------
-   * 开关 dialogRemoteAnswer 经 relay 命令帧下达、仅内存持有（重启回默认关，桥不读本地文件）；
-   * 门控 = 开关开 AND relay 推送的 viewer 在线状态（dialog_gate 帧）为真，两条同真才接管。 */
-  dialogAnswerEnabled = false;
+   * 默认开（与 ask_user 同口径，PI_REMOTE_DIALOG_REMOTE_ANSWER=0 显式退出）；
+   * 运行时仍经 relay 命令帧 dialog_answer_switch 动态切换、仅内存持有；
+   * 门控 = 开关开 AND relay 推送的 viewer 在线状态（dialog_gate 帧）为真，两条同真才接管。
+   * 无 viewer 在线时仍自动回落本机终端弹窗，viewer 离场立即交回本机。 */
+  dialogAnswerEnabled = process.env.PI_REMOTE_DIALOG_REMOTE_ANSWER !== "0";
 
   dialogGateHasViewers = false;
+
+  /** 本机等待中的可回收 ask_user 弹窗回调集合：当 viewer 回到房间或开启网页回答时，
+   *  通过 AbortSignal 干净收起本机选择器并无缝升级为远程可答卡。 */
+  reclaimableLocalDialogs = new Set<() => void>();
 
   /* ---------------- G1/G2 producer state (in-memory only; see the G1/G2 section) ----------------
    * Env vars only seed the initial value. ask_user is ON by default (2026-10-30
@@ -13816,7 +14641,9 @@ export class Bridge {
   noteDialogCapture(kind: string, args: any[]): string | null { return bridgeNoteDialogCapture(this, kind, args); }
   noteDialogClosed(dialogId: string, outcome: string) { return bridgeNoteDialogClosed(this, dialogId, outcome); }
   private dialogCancelValue(kind: string): any { return bridgeDialogCancelValue(this, kind); }
-  beginDialog(kind: string, args: any[], release: () => any, onSettle?: (reason: string) => void): Promise<any> | null { return bridgeBeginDialog(this, kind, args, release, onSettle); }
+  canRemoteAnswerDirect(): boolean { return bridgeCanRemoteAnswerDirect(this); }
+  reclaimLocalDialogs() { return bridgeReclaimLocalDialogs(this); }
+  beginDialog(kind: string, args: any[], release: () => any, onSettle?: (reason: string) => void, opts?: { directRemote?: boolean; allowFreeText?: boolean }): Promise<any> | null { return bridgeBeginDialog(this, kind, args, release, onSettle, opts); }
   private activateHeldDialog(entry: any) { return bridgeActivateHeldDialog(this, entry); }
   private activateNextHeldDialog() { return bridgeActivateNextHeldDialog(this); }
   private fireDialogSettle(entry: any, reason: string) { return bridgeFireDialogSettle(this, entry, reason); }
@@ -13835,6 +14662,8 @@ export class Bridge {
   syncAskUserActivation() { return bridgeSyncAskUserActivation(this); }
   setAskUserEnabled(enabled: boolean) { return bridgeSetAskUserEnabled(this, enabled); }
   async executeAskUser(params: any, ctx: any, signal?: any): Promise<any> { return bridgeExecuteAskUser(this, params, ctx, signal); }
+  private async askConfirmHeldOrLocal(ui: any, title: string, detail: string, opts: any): Promise<any> { return bridgeAskConfirmHeldOrLocal(this, ui, title, detail, opts); }
+  private async askInputHeldOrLocal(ui: any, title: string, placeholder: string | undefined, opts: any): Promise<any> { return bridgeAskInputHeldOrLocal(this, ui, title, placeholder, opts); }
   private async askSelectHeldOrLocal(ui: any, ctx: any, title: string, display: string[], opts: any, allowFreeText: boolean): Promise<any> { return bridgeAskSelectHeldOrLocal(this, ui, ctx, title, display, opts, allowFreeText); }
   private async askSelectLocal(ui: any, ctx: any, title: string, display: string[], opts: any, allowFreeText: boolean): Promise<any> { return bridgeAskSelectLocal(this, ui, ctx, title, display, opts, allowFreeText); }
   private async executeAskMulti(title: string, options: string[], p: any, ui: any, opts: any): Promise<any> { return bridgeExecuteAskMulti(this, title, options, p, ui, opts); }
@@ -14082,7 +14911,7 @@ export default function (pi: any) {
       name: ASK_USER_TOOL_NAME,
       label: "向用户提问",
       description: "向用户提出一个需要拍板的问题并等待回答。仅在确实需要用户决定时使用，不要用它闲聊，也不要问能自行查明的事。支持单选（options，末尾可带「其他（自己输入）…」）、多选（options + multi:true，可用 minSelect/maxSelect 约束选择数；多选没有自由输入项）、自由文本、二元确认（kind:\"confirm\"）。用户取消或超时会返回「未作答」结果，此时请自行做出合理假设继续，并在回复中声明该假设。",
-      promptSnippet: "Ask the user a question (ask_user) when a decision only they can make is needed",
+      promptSnippet: "Ask the user a structured question with clickable options or free-text input (ask_user) whenever a decision or choice from the user is needed",
       exposure: "model-only",
       defaultActive: false,
       parameters: ASK_USER_PARAMETERS,

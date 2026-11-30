@@ -59,6 +59,10 @@ export function parseLazySelection(raw: string | null): LazySelection | null {
   if (encReason) selection.encReason = encReason
   const parentLabel = text(row.parentLabel)
   if (parentLabel) selection.parentLabel = parentLabel
+  const lastModel = parseSessionModel(row.lastModel)
+  if (lastModel) selection.lastModel = lastModel
+  const lastThinkingLevel = text(row.lastThinkingLevel).trim()
+  if (lastThinkingLevel) selection.lastThinkingLevel = lastThinkingLevel
   return selection
 }
 
@@ -253,6 +257,146 @@ export function stageLazyModel(
   const next: LazyPendingModel = { sessionId, model: { provider, modelId, name } }
   if (thinkingLevel) next.thinkingLevel = thinkingLevel
   return { next, name, nextThinking }
+}
+
+export type SessionModelCandidate = {
+  provider?: string
+  modelId: string
+  name?: string
+}
+
+export type SessionModelSource = "none" | "default" | "archive" | "staged" | "live"
+
+export function parseSessionModel(raw: unknown): SessionModelCandidate | null {
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) return null
+  const rec = raw as Record<string, unknown>
+  const modelId =
+    typeof rec.modelId === "string" && rec.modelId.trim()
+      ? rec.modelId.trim()
+      : typeof rec.id === "string" && rec.id.trim()
+        ? rec.id.trim()
+        : ""
+  if (!modelId) return null
+  const provider = typeof rec.provider === "string" && rec.provider.trim() ? rec.provider.trim() : ""
+  const name = typeof rec.name === "string" && rec.name.trim() ? rec.name.trim() : ""
+  return {
+    ...(provider ? { provider } : {}),
+    modelId,
+    ...(name ? { name } : {}),
+  }
+}
+
+export type DeviceModelSnapshot = {
+  catalog: LazyCatalogItem[]
+  available: LazyCatalogItem[]
+  defaultModel: SessionModelCandidate | null
+}
+
+/** 从 get_available_models 回包抽取全量紧凑目录、已配置可用目录与设备默认模型。 */
+export function extractDeviceModelSnapshot(data: unknown): DeviceModelSnapshot {
+  const catalog = extractLazyCatalog(data)
+  if (!data || typeof data !== "object" || Array.isArray(data)) {
+    return { catalog, available: [], defaultModel: null }
+  }
+  const rec = data as { available?: unknown; defaultModel?: unknown }
+  const available = Array.isArray(rec.available) ? extractLazyCatalog({ available: rec.available }) : []
+  const rawDefault = parseSessionModel(rec.defaultModel)
+  const defaultModel = rawDefault
+    ? {
+        ...rawDefault,
+        name: resolveCatalogModelName(rawDefault, catalog),
+      }
+    : null
+  return { catalog, available, defaultModel }
+}
+
+/** 在目录中查找模型对应的可读显示名；找不到时退回自身 name / modelId。 */
+export function resolveCatalogModelName(candidate: SessionModelCandidate, catalog: readonly LazyCatalogItem[]): string {
+  const hit =
+    (candidate.provider
+      ? catalog.find((item) => item.provider === candidate.provider && item.modelId === candidate.modelId)
+      : undefined) ?? catalog.find((item) => item.modelId === candidate.modelId)
+  return hit?.name || candidate.name || candidate.modelId
+}
+
+/** 判断模型是否在可用目录中；可用目录尚未拉取（空）时不做淘汰判断。 */
+export function isModelAvailableInCatalog(candidate: SessionModelCandidate, available: readonly LazyCatalogItem[]): boolean {
+  if (!available.length) return true
+  if (candidate.provider) {
+    return available.some((item) => item.provider === candidate.provider && item.modelId === candidate.modelId)
+  }
+  return available.some((item) => item.modelId === candidate.modelId)
+}
+
+export type ResolvedSessionModel = {
+  source: SessionModelSource
+  model: string
+  modelMeta: { provider?: string; modelId?: string; name?: string }
+  thinkingLevel: string
+}
+
+/**
+ * 解析打开会话时的初始模型（优先级：用户显式暂存 > 会话最后使用的模型 > 设备默认模型 > 空）。
+ * 若会话最后使用的模型已被证实不再可用（旧供应商已删除）且设备默认模型可用，自动回落到设备默认模型。
+ */
+export function resolveInitialSessionModel(input: {
+  sessionId: string
+  staged?: LazyPendingModel | null
+  archiveModel?: SessionModelCandidate | null
+  archiveThinking?: string | null
+  rowModel?: SessionModelCandidate | null
+  rowThinking?: string | null
+  defaultModel?: SessionModelCandidate | null
+  defaultThinking?: string | null
+  catalog?: readonly LazyCatalogItem[]
+  available?: readonly LazyCatalogItem[]
+}): ResolvedSessionModel {
+  const catalog = input.catalog ?? []
+  const available = input.available ?? []
+  if (input.staged && input.staged.sessionId === input.sessionId && input.staged.model) {
+    const m = input.staged.model
+    const name = m.name || resolveCatalogModelName(m, catalog)
+    return {
+      source: "staged",
+      model: name,
+      modelMeta: { provider: m.provider, modelId: m.modelId, name },
+      thinkingLevel: (input.staged.thinkingLevel || "").trim(),
+    }
+  }
+  const recorded = input.archiveModel ?? input.rowModel ?? null
+  const recordedThinking = (input.archiveThinking || input.rowThinking || "").trim()
+  const defModel = input.defaultModel ?? null
+  const defThinking = (input.defaultThinking || "").trim()
+  if (recorded) {
+    const unavailableWithValidDefault =
+      available.length > 0 &&
+      !isModelAvailableInCatalog(recorded, available) &&
+      defModel !== null &&
+      isModelAvailableInCatalog(defModel, available)
+    if (!unavailableWithValidDefault) {
+      const name = resolveCatalogModelName(recorded, catalog)
+      const provider =
+        recorded.provider ||
+        catalog.find((item) => item.modelId === recorded.modelId)?.provider ||
+        undefined
+      return {
+        source: "archive",
+        model: name,
+        modelMeta: { ...(provider ? { provider } : {}), modelId: recorded.modelId, name },
+        thinkingLevel: recordedThinking,
+      }
+    }
+  }
+  if (defModel) {
+    const name = resolveCatalogModelName(defModel, catalog)
+    return {
+      source: "default",
+      model: name,
+      modelMeta: { ...(defModel.provider ? { provider: defModel.provider } : {}), modelId: defModel.modelId, name },
+      thinkingLevel: defThinking,
+    }
+  }
+  return { source: "none", model: "", modelMeta: {}, thinkingLevel: "" }
 }
 
 /** 未载入会话里暂存选中的思考级别（保留同一会话之前选过的模型）。 */

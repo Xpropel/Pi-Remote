@@ -354,12 +354,12 @@ export function providerRowsOf(
     }
     const configured = auth ? auth.configured : config ? config.hasApiKey : null
     const modelRows: ModelRow[] = mergedModels.map((model) => {
+      const customModel = customModelById.get(model.modelId)
       const enabled = enabledSet
         ? enabledSet.has(model.key) || enabledSet.has(model.modelId)
         : available
-          ? available.has(model.key)
+          ? available.has(model.key) || Boolean(customModel && config?.hasApiKey)
           : true
-      const customModel = customModelById.get(model.modelId)
       const displayName = model.name ?? customModel?.name ?? null
       const row: ModelRow = {
         key: model.key,

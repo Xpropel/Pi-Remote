@@ -2113,6 +2113,43 @@ function startLocalServer(config, rooms, store, relayContext, onListening, onErr
             if (room.usage) broadcast(room.viewers, { type: "usage_state", room: room.id, usage: room.usage }, config);
             break;
           }
+          case "file_cache_put": {
+            // 模型回复引用文件时的临时内存预上传：仅保留 5 分钟、永不落盘、加密房间拒收。
+            const room = ownRoom(socket, frame);
+            if (!room || !relayContext.fileCache) return;
+            if (store.encInfo(room.id)) return;
+            const devId = String(room.deviceId || "");
+            const devRec = devId ? devices.get(devId) : null;
+            const scope = {
+              accountId: boundAccount(index, devices, devId, config.accountId),
+              deviceId: devId,
+              roomId: room.id,
+              cwd: room.cwd || (typeof frame.cwd === "string" ? frame.cwd : ""),
+              platform: (devRec && devRec.platform) || "",
+            };
+            relayContext.fileCache.put(scope, {
+              path: frame.path,
+              resolvedPath: frame.resolvedPath,
+              file: frame.file,
+            });
+            break;
+          }
+          case "file_cache_invalidate": {
+            // 本机写/改文件后立即失效对应临时缓存，避免 5 分钟内读到旧内容。
+            const room = ownRoom(socket, frame);
+            if (!room || !relayContext.fileCache) return;
+            const devId = String(room.deviceId || "");
+            const devRec = devId ? devices.get(devId) : null;
+            const scope = {
+              accountId: boundAccount(index, devices, devId, config.accountId),
+              deviceId: devId,
+              roomId: room.id,
+              cwd: room.cwd || (typeof frame.cwd === "string" ? frame.cwd : ""),
+              platform: (devRec && devRec.platform) || "",
+            };
+            relayContext.fileCache.invalidate(scope, Array.isArray(frame.paths) ? frame.paths : []);
+            break;
+          }
           case "command_result": {
             const wireId = String(frame.id || "");
             const entry = rooms.commandWaiters.get(wireId);

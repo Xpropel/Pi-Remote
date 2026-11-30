@@ -43,6 +43,7 @@ const envMod = require("./lib/attach-env.cjs");
 const keysMod = require("./lib/attach-keys.cjs");
 const launchMod = require("./lib/attach-launch.cjs");
 const configBridge = require("./lib/config-bridge.cjs");
+const { readFileInRoot } = require("./lib/read-file.cjs");
 const sysopsMod = require("./lib/attach-sysops.cjs");
 const localModeMod = require("./lib/attach-local-mode.cjs");
 
@@ -1188,6 +1189,7 @@ class AttachController {
       if (name === "export_session_file") return void this.onExportSessionFile(frame);
       if (name === "fork_session_file") return void this.onForkSessionFile(frame);
       if (name === "list_dirs") return void this.onListDirs(frame);
+      if (name === "get_file") return void this.onGetFile(frame);
       // System operations: device-level, reachable with no active session.
       if (name === "get_host_diag") return void this.onHostDiag(frame);
       if (name === "get_pi_update_info") return void this.onPiUpdateInfo(frame);
@@ -1731,6 +1733,74 @@ class AttachController {
     if (code === "EACCES" || code === "EPERM") return this.reply(id, { ok: false, code: "fs_denied", error: "没有权限读取这个文件夹" });
     if (code === "ENOTDIR") return this.reply(id, { ok: false, code: "fs_not_dir", error: "这不是文件夹" });
     return this.reply(id, { ok: false, code: "internal", error: "读取文件夹失败：" + (e && e.message ? e.message : e) });
+  }
+
+  /**
+   * 设备级只读文件预览（get_file）：供归档/未载入会话或无活跃扩展房间时读取本机文件。
+   * 目录校验（严格监狱）：
+   *   1. 带 sessionId 时用本机真实会话头里的 cwd（且如果同时给了 cwd，必须一致）
+   *   2. 否则带 cwd 时必须通过 launchAllowed（projects 白名单或 browseRoots 内）
+   *   3. 两者都没给时：优先匹配绝对 path 落入的允许根目录，否则退到首个白名单项目目录
+   */
+  async onGetFile(frame) {
+    const args = frame && frame.args && typeof frame.args === "object" ? frame.args : {};
+    const targetPath = typeof args.path === "string" ? args.path.trim() : "";
+    if (!targetPath) {
+      return this.reply(frame.id, { ok: false, code: "bad_args", error: "get_file 需要 path" });
+    }
+    const wantSessionId = typeof args.sessionId === "string" ? args.sessionId.trim() : "";
+    const wantCwd = typeof args.cwd === "string" ? args.cwd.trim() : "";
+    let root = "";
+
+    if (wantSessionId) {
+      let found = null;
+      try {
+        found = await this.sessionLookup(wantSessionId, this.projects);
+      } catch {
+        found = null;
+      }
+      if (found && !found.deleted && found.cwd) {
+        if (wantCwd && normalizeDir(wantCwd, this.platform) !== normalizeDir(found.cwd, this.platform)) {
+          return this.reply(frame.id, { ok: false, code: "cwd_not_allowed", error: "这个路径不在当前会话目录里" });
+        }
+        root = String(found.cwd);
+      }
+    }
+
+    if (!root && wantCwd) {
+      if (unsafePath(wantCwd, this.platform) || !this.launchAllowed(wantCwd)) {
+        return this.reply(frame.id, { ok: false, code: "cwd_not_allowed", error: "这个路径不在当前会话目录里" });
+      }
+      root = wantCwd;
+    }
+
+    if (!root && !wantSessionId && !wantCwd) {
+      const pApi = pathApi(this.platform);
+      if (pApi.isAbsolute(targetPath) && !unsafePath(targetPath, this.platform)) {
+        const parentDir = pApi.dirname(targetPath);
+        if (this.launchAllowed(parentDir)) {
+          root = matchedRoot(realDir(parentDir, this.platform), [...(this.projects || []), ...(this.browseRoots || [])], this.platform) || parentDir;
+        }
+      }
+      if (!root && this.projects && this.projects.length > 0) {
+        root = this.projects[0];
+      }
+    }
+
+    if (!root) {
+      return this.reply(frame.id, { ok: false, code: "not_ready", error: "当前会话没有工作目录，读不了文件" });
+    }
+
+    try {
+      const data = readFileInRoot(root, targetPath, this.platform);
+      this.reply(frame.id, { ok: true, status: "ok", data });
+    } catch (e) {
+      this.reply(frame.id, {
+        ok: false,
+        code: (e && e.code) || "internal",
+        error: (e && e.message) ? String(e.message) : String(e),
+      });
+    }
   }
 
   /** P9 C：远程/本机拉起都认的目录——白名单，或者浏览根目录下面。 */

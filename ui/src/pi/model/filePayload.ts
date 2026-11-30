@@ -15,6 +15,8 @@ export type PiFilePayload = {
   encoding: "utf8" | "base64"
   data: string
   truncated: boolean
+  /** 后端通过目录内后缀匹配解析出的相对路径（仅回退命中时返回） */
+  resolvedPath?: string
 }
 
 /** 扩展的文本读取上限（FILE_MAX_BYTES）：截断时界面写"只显示前 5 MB" */
@@ -30,6 +32,7 @@ export function filePayloadOf(value: unknown): PiFilePayload | null {
   const encoding = value.encoding === "utf8" || value.encoding === "base64" ? value.encoding : null
   if (!encoding) return null
   const size = typeof value.size === "number" && Number.isFinite(value.size) && value.size >= 0 ? Math.trunc(value.size) : null
+  const resolvedPath = typeof value.resolvedPath === "string" && value.resolvedPath.trim() ? value.resolvedPath.trim() : undefined
   return {
     name: typeof value.name === "string" ? value.name : "",
     mimeType: typeof value.mimeType === "string" ? value.mimeType : "",
@@ -37,6 +40,7 @@ export function filePayloadOf(value: unknown): PiFilePayload | null {
     encoding,
     data: value.data,
     truncated: value.truncated === true,
+    ...(resolvedPath ? { resolvedPath } : {}),
   }
 }
 
