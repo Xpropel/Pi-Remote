@@ -272,8 +272,18 @@ export function useDeviceDefaultModel(relay: Relay, deviceId: string | null): De
 }
 
 /** composer 里的模型选择器文字：模型名（去掉"Claude "）· 思考级别原值（design：Sonnet 4.5 · medium） */
-export function modelPillOf(relay: Pick<Relay, "model" | "modelMeta" | "thinkingLevel">): { name: string; thinking: string } {
-  return { name: modelPillName(relay) ?? "选择模型", thinking: relay.thinkingLevel || "" }
+export function modelPillOf(relay: Pick<Relay, "model" | "modelMeta" | "thinkingLevel">): {
+  name: string
+  thinking: string
+  provider?: string
+  modelId?: string
+} {
+  return {
+    name: modelPillName(relay) ?? "选择模型",
+    thinking: relay.thinkingLevel || "",
+    provider: relay.modelMeta?.provider || "",
+    modelId: relay.modelMeta?.modelId || relay.model || "",
+  }
 }
 
 /** 切模型 / 思考级别：失败时选择器回到原值（选择器读 relay，本来就没改），出 warning 通知 */

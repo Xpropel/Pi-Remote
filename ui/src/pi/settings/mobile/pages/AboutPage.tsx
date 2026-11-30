@@ -14,7 +14,7 @@ import { PiMark } from "@/components/pi/shared"
 import { useNow } from "@/pi/hooks/useNow"
 import { normalizeHostDiag, type HostDiag } from "@/pi/model/hostDiag"
 import { serverDisplayName } from "@/pi/model/serverName"
-import { readActiveRelayUrl, relayDisplayHostFromUrl } from "@/relay/relayEndpoint"
+import { readActiveRelayUrl, relayDisplayHostFromUrl, relayHttpBaseFromUrl } from "@/relay/relayEndpoint"
 import { CLIENT_VERSION } from "@/relay/protocol"
 import { useSettings } from "../../SettingsContext.tsx"
 import {
@@ -91,13 +91,14 @@ export function AboutPage() {
 
   useEffect(() => {
     let active = true
-    void fetchRelayHealthVersion().then((info) => {
+    const httpBase = relayHttpBaseFromUrl(relay.relayUrl || readActiveRelayUrl())
+    void fetchRelayHealthVersion(undefined, httpBase || undefined).then((info) => {
       if (active && info?.version) setRelayHealthVersion(info.version)
     })
     return () => {
       active = false
     }
-  }, [relay.serverProto, relay.authed])
+  }, [relay.serverProto, relay.authed, relay.relayUrl])
   const cacheLabel = formatCacheSize(cacheBytes)
 
   useEffect(() => {

@@ -2,15 +2,34 @@
  * 手机端设置 · 通知（整页 ○ 纯本地；未读角标按 ◐ 只读）。
  *
  * 提醒时机 / 提醒条件 / 提示音：浏览器侧实现，改完即写本机偏好。
- * ◐ 标签页未读角标：现有角标机制同类可借，但“角标本体”尚无扩展桥，先只读呈现 +「需扩展桥」。
+ * Android 16+ / ColorOS 16+ 原生应用内提供「流体云 / 实时活动」控制与预览；
+ * iOS 16.1+ 原生应用内提供「灵动岛 / 实时活动」控制、实时效果预览与系统权限直达入口。
  */
+import { useCallback, useEffect, useState } from "react"
+import { isAndroidNative, isIosNative } from "@/relay/relayEndpoint"
+import { nativeRequestNotificationPermission } from "@/platform/android"
+import { PiLiveIslandPreview } from "@/components/pi/shell"
+import {
+  androidLiveUpdateClear,
+  androidLiveUpdateGetStatus,
+  androidLiveUpdateOpenSettings,
+  androidLiveUpdateRequestBatteryOptimization,
+  androidLiveUpdateRequestPermission,
+  androidLiveUpdateRunDemo,
+  readAndroidLiveUpdateEnabled,
+  writeAndroidLiveUpdateEnabled,
+  type LiveUpdateStatus,
+} from "@/platform/liveActivity"
 import { useSettings } from "../../SettingsContext.tsx"
 import {
+  MobileActionBar,
+  MobileActionButton,
   MobileGroup,
   MobileOptionList,
   MobilePageBody,
   MobileReadOnlyRow,
   MobileRow,
+  MobileStatusLine,
   MobileSwitch,
 } from "../atoms.tsx"
 
@@ -21,10 +40,96 @@ const CONDITION_OPTIONS = [
 
 export function NotificationsPage() {
   const { prefs, act } = useSettings()
+  const android = isAndroidNative()
+  const ios = isIosNative()
+  const nativeMobile = android || ios
+  const [liveEnabled, setLiveEnabled] = useState(() => (nativeMobile ? readAndroidLiveUpdateEnabled() : false))
+  const [liveStatus, setLiveStatus] = useState<LiveUpdateStatus | null>(null)
+  const [demoRunning, setDemoRunning] = useState(false)
+
+  const refreshLiveStatus = useCallback(() => {
+    if (!nativeMobile) return
+    void androidLiveUpdateGetStatus().then((st) => {
+      if (st) setLiveStatus(st)
+    })
+  }, [nativeMobile])
+
+  useEffect(() => {
+    if (!nativeMobile) return
+    refreshLiveStatus()
+    const onFocus = () => refreshLiveStatus()
+    window.addEventListener("focus", onFocus)
+    document.addEventListener("visibilitychange", onFocus)
+    return () => {
+      window.removeEventListener("focus", onFocus)
+      document.removeEventListener("visibilitychange", onFocus)
+    }
+  }, [nativeMobile, refreshLiveStatus])
+
+  const toggleLiveUpdate = (checked: boolean) => {
+    setLiveEnabled(checked)
+    writeAndroidLiveUpdateEnabled(checked)
+    if (!checked) {
+      void androidLiveUpdateClear()
+      return
+    }
+    void androidLiveUpdateRequestPermission().then(() => refreshLiveStatus())
+  }
+
+  const handleOpenLiveSettings = () => {
+    void (async () => {
+      await androidLiveUpdateRequestPermission()
+      await androidLiveUpdateOpenSettings()
+    })()
+  }
+
+  const handleRequestBatteryKeepAlive = () => {
+    void (async () => {
+      const res = await androidLiveUpdateRequestBatteryOptimization()
+      refreshLiveStatus()
+      if (res.alreadyIgnoring) {
+        act.notify("已允许后台持续运行")
+      }
+    })()
+  }
+
+  const handleTestLiveUpdate = () => {
+    if (demoRunning) return
+    setDemoRunning(true)
+    void (async () => {
+      const perm = await androidLiveUpdateRequestPermission()
+      if (android && perm && !perm.granted) {
+        setDemoRunning(false)
+        act.notify("请先在系统设置中开启通知权限", "warn")
+        return
+      }
+      const res = await androidLiveUpdateRunDemo()
+      refreshLiveStatus()
+      if (ios) {
+        if (res.ok) {
+          act.notify("已触发灵动岛四阶段演示（Working → Thinking → Running → Worked）")
+        } else {
+          act.notify("已启动应用内灵动胶囊演示；若未上岛请点「开启灵动岛权限」")
+        }
+      } else if (res.ok) {
+        act.notify(res.canPostPromoted ? "已触发流体云实时活动演示（约 6 秒后自动完成）" : "已发送实时进度通知；若未上岛请点「开启流体云权限」")
+      } else {
+        act.notify("无法启动实时活动演示，请检查通知权限", "warn")
+      }
+      window.setTimeout(() => setDemoRunning(false), 9000)
+    })()
+  }
 
   const toggleSystemNotify = (checked: boolean) => {
     if (!checked) {
       act.setPref("notifySystem", false)
+      return
+    }
+    if (nativeMobile) {
+      void nativeRequestNotificationPermission().then((ok) => {
+        if (ok) act.setPref("notifySystem", true)
+        else act.notify("未授予系统通知权限", "warn")
+      })
       return
     }
     if (typeof Notification === "undefined") {
@@ -45,8 +150,79 @@ export function NotificationsPage() {
     })
   }
 
+  const liveStatusText = ios
+    ? !liveStatus
+      ? "检测中…"
+      : liveStatus.canPostPromoted
+        ? "已就绪 · 支持灵动岛上岛"
+        : liveStatus.supported
+          ? "需在系统设置开启实时活动"
+          : "应用内灵动胶囊模式"
+    : !liveStatus
+      ? "检测中…"
+      : !liveStatus.notificationGranted
+        ? "未开启通知权限"
+        : liveStatus.supported
+          ? liveStatus.canPostPromoted
+            ? "已就绪 · 支持流体云上岛"
+            : "需在系统设置开启实时活动"
+          : "状态栏实时进度模式"
+
+  const liveReady = ios
+    ? Boolean(!liveStatus || liveStatus.canPostPromoted || !liveStatus.supported)
+    : Boolean(liveStatus?.notificationGranted && (!liveStatus.supported || liveStatus.canPostPromoted))
+
   return (
     <MobilePageBody page="notifications">
+      {nativeMobile ? (
+        <MobileGroup label={ios ? "灵动岛 / 实时活动" : "流体云 / 实时活动"}>
+          <PiLiveIslandPreview platform={ios ? "ios" : "android"} />
+          <MobileRow
+            title={ios ? "灵动岛与锁屏实时活动" : "状态栏实时胶囊"}
+            tooltip="对话运行时以全英文胶囊显示 Working / Thinking / Running，展开可看任务进度或实时思考，完成后显示 Worked"
+          >
+            <MobileSwitch
+              label={ios ? "灵动岛与锁屏实时活动" : "状态栏实时胶囊"}
+              checked={liveEnabled}
+              onChange={toggleLiveUpdate}
+            />
+          </MobileRow>
+          <MobileRow title="系统授权状态">
+            <MobileStatusLine tone={liveReady ? "online" : "offline"}>{liveStatusText}</MobileStatusLine>
+          </MobileRow>
+          {android && liveStatus ? (
+            <MobileRow
+              title="后台保活状态"
+              tooltip="允许后台运行可防止 ColorOS 切后台 5 秒后冻结动画与完成回调"
+            >
+              <MobileStatusLine tone={liveStatus.ignoringBatteryOptimizations ? "online" : "offline"}>
+                {liveStatus.ignoringBatteryOptimizations ? "已开启 · 切后台持续动画" : "建议开启 · 防止切后台暂停"}
+              </MobileStatusLine>
+            </MobileRow>
+          ) : null}
+          <MobileActionBar>
+            <MobileActionButton
+              title={ios ? "开启灵动岛权限" : "开启流体云权限"}
+              label={ios ? "开启灵动岛权限" : "开启流体云权限"}
+              onClick={handleOpenLiveSettings}
+            />
+            {android && liveStatus && !liveStatus.ignoringBatteryOptimizations ? (
+              <MobileActionButton
+                title="允许后台保活"
+                label="允许后台保活"
+                onClick={handleRequestBatteryKeepAlive}
+              />
+            ) : null}
+            <MobileActionButton
+              title={ios ? "测试灵动岛" : "测试流体云"}
+              label={demoRunning ? "演示中…" : ios ? "测试灵动岛" : "测试流体云"}
+              disabled={demoRunning}
+              onClick={handleTestLiveUpdate}
+            />
+          </MobileActionBar>
+        </MobileGroup>
+      ) : null}
+
       <MobileGroup label="提醒时机">
         <MobileRow title="等你回答时">
           <MobileSwitch

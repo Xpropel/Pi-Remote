@@ -37,6 +37,7 @@ import {
 import { piPlatformOf } from "@/pi/model/shortcuts"
 import { focusKindOf } from "@/pi/hooks/usePiShortcuts"
 import { useCompletionNotice, useWaitingNotice } from "@/pi/hooks/useCompletionNotice"
+import { useAndroidLiveUpdate } from "@/pi/hooks/useAndroidLiveUpdate"
 import { usePiSettingsPrefs } from "@/pi/hooks/usePiSettingsPrefs"
 import { toggleSidebarOrDrawer } from "@/pi/hooks/useSidebarDrawer"
 import { sidebarSessionKeyOf } from "@/pi/sidebar/model.ts"
@@ -511,6 +512,7 @@ export function PiSettingsHost({
     onlyWhenAway: gate.onlyWhenAway,
   })
   useCompletionNotice(relay, { gate, enabled: notifications })
+  useAndroidLiveUpdate(relay, notifications)
   // 等你回答：新出现的 waiting 条目 → 应用内提醒 + 提示音（仍受开关 / 仅页面外 / 总是提醒约束）；
   // 连上并拿到名册 / 账本后才建基线，打开页面时已挂着的不补发。
   useWaitingNotice(relay, {

@@ -193,10 +193,12 @@ export function formatRelayVersionText(
 
 export async function fetchRelayHealthVersion(
   fetchImpl: typeof fetch | undefined = typeof fetch === "function" ? fetch : undefined,
+  baseUrl?: string,
 ): Promise<{ version: string | null; proto: number | null } | null> {
   if (!fetchImpl) return null
   try {
-    const res = await fetchImpl("/healthz", { cache: "no-store" })
+    const cleanBase = typeof baseUrl === "string" ? baseUrl.trim().replace(/\/+$/, "") : ""
+    const res = await fetchImpl(cleanBase ? `${cleanBase}/healthz` : "/healthz", { cache: "no-store" })
     if (!res.ok) return null
     const data = (await res.json()) as { ok?: unknown; version?: unknown; proto?: unknown } | null
     if (!data || typeof data !== "object") return null

@@ -1,0 +1,1088 @@
+/**
+ * Cross-platform Mobile Live Activity bridge & pure state-derivation helpers:
+ *   - Android 16+ Live Updates (OPPO / OnePlus ColorOS 16 & 17 Fluid Cloud)
+ *   - iOS 16.1+ Dynamic Island & Lock Screen Live Activities (ActivityKit + WidgetKit)
+ *
+ * Strictly English capsule status words:
+ *   - "Working"  : model is busy / generating text (not in a thinking block, not running a script)
+ *   - "Thinking" : model is actively reasoning inside a thinking block
+ *   - "Running"  : waiting for a script / tool execution (bash, powershell, edit, etc.)
+ *   - "Worked"   : model finished replying cleanly
+ *   - "Confirm"  : waiting for user confirmation / approval dialog
+ *   - "Failed"   : turn ended with an error
+ *
+ * Expanded Fluid Cloud card content:
+ *   - When the model reports task nodes (`taskList`), shows up to 3 focused task lines
+ *     (completed / active / upcoming) plus real milestone progress.
+ *   - When there is no task list, shows live thinking content, active tool/script detail,
+ *     or current model activity.
+ *
+ * Pure TypeScript (no React runtime dependency) so Node unit tests can import
+ * and verify state derivation directly.
+ */
+import { isAndroidNative, isNativeApp, type StorageLike } from "../relay/relayEndpoint.ts"
+
+export const LIVE_UPDATE_ENABLED_KEY = "pi_remote_android_live_update_v1"
+export const LIVE_UPDATE_PREF_EVENT = "pi-remote:live-update-pref"
+
+export type LiveUpdatePhase = "idle" | "working" | "thinking" | "running" | "waiting" | "done" | "error"
+
+export interface LiveUpdatePayload {
+  phase: LiveUpdatePhase
+  chip?: string
+  title?: string
+  detail?: string
+  /** Active conversation title (Row 1 main bold title of the expanded Fluid Cloud card). */
+  sessionTitle?: string
+  /** Active model provider ID (drives provider brand icon on the Fluid Cloud card). */
+  modelProvider?: string
+  /** Active model ID shown on Row 2 alongside context ring and elapsed duration. */
+  modelId?: string
+  /** Context window usage percentage (0..100 integer) when trusted, omitted when unknown. */
+  contextPercent?: number
+  /** Current active task line ("▸ ...") or completed summary ("✓ ...") when task list exists. */
+  activeTask?: string
+  /** Live thinking excerpt / running script / tool call detail (Row 3 when no task, Row 4 when task active). */
+  liveActivityText?: string
+  /** Optional 3-node task lines (done / active / upcoming) for the expanded Fluid Cloud card. */
+  taskLines?: readonly string[]
+  /** Optional deterministic progress (0..100) when task nodes are active. */
+  progress?: number
+  taskCompleted?: number
+  taskTotal?: number
+  startedAt?: number
+  roomId?: string
+}
+
+export interface LiveUpdateStatus {
+  supported: boolean
+  sdkInt: number
+  notificationGranted: boolean
+  canPostPromoted: boolean
+  hasPromotableLast: boolean
+  ignoringBatteryOptimizations?: boolean
+  phase: string
+}
+
+export interface LiveUpdateTaskLike {
+  id: string
+  content: string
+  status: "pending" | "in_progress" | "completed"
+  activeForm?: string
+}
+
+export interface LiveUpdateRoomLike {
+  id: string
+  online?: boolean
+  busy?: boolean
+  lastActivity?: number
+  lastEvent?: { type?: string; toolName?: string; at?: number } | null
+  waiting?: readonly unknown[]
+  waitingPrompt?: unknown
+}
+
+export interface LiveUpdateTurnEndLike {
+  seq: number
+  at: number
+  roomId: string
+  error: boolean
+}
+
+export interface LiveUpdateInput {
+  authed: boolean
+  roomId: string
+  busy: boolean
+  activity?: string
+  /** Display title of the currently active conversation (Row 1 of the expanded Fluid Cloud card). */
+  sessionTitle?: string
+  /** Optional map of roomId -> display title for background rooms. */
+  sessionTitlesByRoom?: Readonly<Record<string, string>>
+  /** Active model provider ID (e.g. "deepseek", "anthropic", "openai"). */
+  modelProvider?: string
+  /** Active model ID (e.g. "deepseek-v4.1-flash-1017"). */
+  modelId?: string
+  /** Context window usage fraction (0..1, e.g. 0.24 = 24%) or null when unavailable. */
+  contextPercent?: number | null
+  /**
+   * Authoritative active tool/script name in the currently subscribed room.
+   * Pass `""` when subscribed and no tool is executing (prevents stale `room.lastEvent`
+   * from lingering as "Running" after `tool_execution_end`). Omit (`undefined`) when
+   * only room summaries are available.
+   */
+  runningToolName?: string
+  /** Optional short command/target for the running tool (e.g. "npm test" or "MainActivity.java"). */
+  runningToolCommand?: string
+  /** True when the live assistant message currently ends with an active thinking block. */
+  liveThinkingActive?: boolean
+  /** Latest live thinking snippet from the current assistant turn (when no task list). */
+  liveThinkingText?: string
+  /** Latest live response snippet from the current assistant turn (when no task list). */
+  liveOutputText?: string
+  /** Task checklist nodes reported by the model (`task_list_state`). */
+  taskList?: readonly LiveUpdateTaskLike[]
+  dialogsCount: number
+  hasUiPrompt: boolean
+  rooms: readonly LiveUpdateRoomLike[]
+  turnEnd?: LiveUpdateTurnEndLike | null
+  roomTurnEnds?: readonly LiveUpdateTurnEndLike[]
+  /** Last terminal turnEnd key already shown, so historical completions never replay on connect. */
+  lastAnnouncedTurnKey?: string
+}
+
+export interface ThreeTaskSummary {
+  lines: string[]
+  completed: number
+  total: number
+  progress: number
+  allComplete: boolean
+}
+
+function defaultStorage(): StorageLike | null {
+  try {
+    return typeof localStorage !== "undefined" ? localStorage : null
+  } catch {
+    return null
+  }
+}
+
+/** Enabled by default on Android native so Fluid Cloud works immediately once permission is granted. */
+export function readAndroidLiveUpdateEnabled(storage: StorageLike | null = defaultStorage()): boolean {
+  if (!storage) return true
+  try {
+    const raw = storage.getItem(LIVE_UPDATE_ENABLED_KEY)
+    if (raw === null) return true
+    return raw !== "0" && raw !== "false"
+  } catch {
+    return true
+  }
+}
+
+export function writeAndroidLiveUpdateEnabled(enabled: boolean, storage: StorageLike | null = defaultStorage()): void {
+  if (!storage) return
+  try {
+    storage.setItem(LIVE_UPDATE_ENABLED_KEY, enabled ? "1" : "0")
+    if (typeof window !== "undefined") {
+      window.dispatchEvent(new Event(LIVE_UPDATE_PREF_EVENT))
+    }
+  } catch {
+    /* ignore restricted storage */
+  }
+}
+
+/**
+ * Strip all non-ASCII / CJK characters for strictly-English capsule chips and status headers.
+ */
+export function sanitizeEnglishLiveText(raw: string | null | undefined, fallback: string, maxLen = 64): string {
+  const s = typeof raw === "string" ? raw : ""
+  let out = ""
+  for (let i = 0; i < s.length; i += 1) {
+    const code = s.charCodeAt(i)
+    if (code >= 0x20 && code <= 0x7e) out += s[i]
+  }
+  const cleaned = out.replace(/\s+/g, " ").trim()
+  if (!cleaned) return fallback
+  return cleaned.length > maxLen ? cleaned.slice(0, maxLen).trim() : cleaned
+}
+
+/**
+ * Clean readable card detail text (task node titles, live thinking excerpts, tool commands):
+ * removes control chars and noisy markdown formatting while preserving clear Unicode text.
+ */
+export function sanitizeCardText(raw: string | null | undefined, fallback: string, maxLen = 120): string {
+  const s = typeof raw === "string" ? raw : ""
+  const cleaned = s
+    .replace(/[\u0000-\u001f\u007f]/g, " ")
+    .replace(/[`*_~#>]+/g, "")
+    .replace(/\s+/g, " ")
+    .trim()
+  if (!cleaned) return fallback
+  if (cleaned.length <= maxLen) return cleaned
+  return `${cleaned.slice(0, Math.max(1, maxLen - 1)).trimEnd()}…`
+}
+
+/**
+ * Extract the most recent readable line/sentence from a live streaming thinking or text block.
+ */
+export function extractLatestLiveSnippet(raw: string | null | undefined, maxLen = 96): string {
+  if (typeof raw !== "string" || !raw.trim()) return ""
+  const lines = raw
+    .split(/\r?\n/)
+    .map((line) =>
+      line
+        .replace(/^\s*[-*•\d.)]+\s*/, "")
+        .replace(/[`*_~#>]+/g, "")
+        .replace(/\s+/g, " ")
+        .trim(),
+    )
+    .filter((line) => line.length >= 2)
+  if (!lines.length) return ""
+  const last = lines[lines.length - 1]
+  if (last.length <= maxLen) return last
+  return `${last.slice(0, Math.max(1, maxLen - 1)).trimEnd()}…`
+}
+
+function taskLabelOf(task: LiveUpdateTaskLike): string {
+  const raw = task.status === "in_progress" ? task.activeForm || task.content : task.content
+  return sanitizeCardText(raw, "Task", 46)
+}
+
+/**
+ * Select up to 3 focused task nodes for the expanded Fluid Cloud card:
+ *   Row 1: Latest completed task  ("✓ ...")
+ *   Row 2: Current working task   ("▸ ...")
+ *   Row 3: Next upcoming task     ("○ ...")
+ * Gracefully fills edge cases (start / end / all complete) in chronological order.
+ */
+export function selectThreeTaskNodes(tasks: readonly LiveUpdateTaskLike[] | null | undefined): ThreeTaskSummary | null {
+  if (!tasks || !tasks.length) return null
+  const total = tasks.length
+  let completed = 0
+  let activeIdx = -1
+  for (let i = 0; i < total; i += 1) {
+    if (tasks[i].status === "completed") completed += 1
+    else if (tasks[i].status === "in_progress" && activeIdx < 0) activeIdx = i
+  }
+  const allComplete = completed === total
+
+  if (allComplete) {
+    const tail = tasks.slice(Math.max(0, total - 3))
+    return {
+      lines: tail.map((t) => `✓ ${taskLabelOf(t)}`),
+      completed,
+      total,
+      progress: 100,
+      allComplete: true,
+    }
+  }
+
+  let doneTask: LiveUpdateTaskLike | null = null
+  const activeTask: LiveUpdateTaskLike | null = activeIdx >= 0 ? tasks[activeIdx] : null
+  let nextTask: LiveUpdateTaskLike | null = null
+
+  if (activeIdx >= 0) {
+    for (let i = activeIdx - 1; i >= 0; i -= 1) {
+      if (tasks[i].status === "completed") {
+        doneTask = tasks[i]
+        break
+      }
+    }
+    if (!doneTask) {
+      for (let i = total - 1; i >= 0; i -= 1) {
+        if (tasks[i].status === "completed") {
+          doneTask = tasks[i]
+          break
+        }
+      }
+    }
+    for (let i = activeIdx + 1; i < total; i += 1) {
+      if (tasks[i].status === "pending") {
+        nextTask = tasks[i]
+        break
+      }
+    }
+    if (!nextTask) {
+      for (let i = 0; i < total; i += 1) {
+        if (tasks[i].status === "pending") {
+          nextTask = tasks[i]
+          break
+        }
+      }
+    }
+  } else {
+    for (let i = total - 1; i >= 0; i -= 1) {
+      if (tasks[i].status === "completed") {
+        doneTask = tasks[i]
+        break
+      }
+    }
+    for (let i = 0; i < total; i += 1) {
+      if (tasks[i].status === "pending") {
+        nextTask = tasks[i]
+        break
+      }
+    }
+  }
+
+  const lines: string[] = []
+  const usedIds = new Set<string>()
+  if (doneTask) {
+    lines.push(`✓ ${taskLabelOf(doneTask)}`)
+    usedIds.add(doneTask.id)
+  }
+  if (activeTask) {
+    lines.push(`▸ ${taskLabelOf(activeTask)}`)
+    usedIds.add(activeTask.id)
+  }
+  if (nextTask && !usedIds.has(nextTask.id)) {
+    lines.push(`○ ${taskLabelOf(nextTask)}`)
+    usedIds.add(nextTask.id)
+  }
+
+  // If fewer than 3 lines (e.g. first task active with no completed task yet, or final task active with no pending),
+  // fill up to 3 lines cleanly with adjacent pending or completed tasks so the card stays rich.
+  if (lines.length < 3) {
+    for (let i = 0; i < total && lines.length < 3; i += 1) {
+      const t = tasks[i]
+      if (usedIds.has(t.id)) continue
+      if (t.status === "pending") {
+        lines.push(`○ ${taskLabelOf(t)}`)
+        usedIds.add(t.id)
+      }
+    }
+  }
+  if (lines.length < 3) {
+    for (let i = total - 1; i >= 0 && lines.length < 3; i -= 1) {
+      const t = tasks[i]
+      if (usedIds.has(t.id)) continue
+      if (t.status === "completed") {
+        lines.unshift(`✓ ${taskLabelOf(t)}`)
+        usedIds.add(t.id)
+      }
+    }
+  }
+
+  const progress = Math.min(96, Math.max(4, Math.round(((completed + (activeTask ? 0.35 : 0)) / total) * 100)))
+  return {
+    lines: lines.slice(0, 3),
+    completed,
+    total,
+    progress,
+    allComplete: false,
+  }
+}
+
+function isToolRunningEvent(lastEvent?: { type?: string; toolName?: string } | null): boolean {
+  const evType = typeof lastEvent?.type === "string" ? lastEvent.type.toLowerCase() : ""
+  return evType === "tool_execution_start" || evType === "tool_execution_update" || evType === "tool_start"
+}
+
+function isThinkingEvent(lastEvent?: { type?: string } | null): boolean {
+  const evType = typeof lastEvent?.type === "string" ? lastEvent.type.toLowerCase() : ""
+  return evType.includes("thinking")
+}
+
+function isThinkingActivity(activity?: string): boolean {
+  return typeof activity === "string" && /\u601d\u8003|think/i.test(activity)
+}
+
+function formatToolRunDetail(toolName?: string, command?: string): string {
+  const tool = sanitizeEnglishLiveText(toolName, "", 28)
+  const cmd = sanitizeCardText(command, "", 68)
+  if (tool && cmd) return `${tool} · ${cmd}`
+  if (tool) return `Running ${tool}`
+  if (cmd) return cmd
+  return "Running script"
+}
+
+function workingDetailFor(activity?: string, lastEvent?: { type?: string } | null, liveOutputText?: string): string {
+  const evType = typeof lastEvent?.type === "string" ? lastEvent.type.toLowerCase() : ""
+  const act = typeof activity === "string" ? activity : ""
+  if (evType.includes("compact") || /\u538b\u7f29|compact/i.test(act)) return "Compacting context"
+  if (evType.includes("retry") || /\u91cd\u8bd5|retry/i.test(act)) return "Retrying request"
+  const snippet = extractLatestLiveSnippet(liveOutputText, 92)
+  if (snippet) return snippet
+  return "Generating response"
+}
+
+function pickMostRecentRoom(rooms: readonly LiveUpdateRoomLike[], currentRoomId: string): LiveUpdateRoomLike | null {
+  if (!rooms.length) return null
+  const current = currentRoomId ? rooms.find((r) => r.id === currentRoomId) : null
+  if (current) return current
+  let best: LiveUpdateRoomLike | null = null
+  for (const r of rooms) {
+    if (!best || (r.lastActivity ?? 0) > (best.lastActivity ?? 0)) best = r
+  }
+  return best
+}
+
+export function formatContextRing(fraction?: number | null): string {
+  if (typeof fraction !== "number" || !Number.isFinite(fraction) || fraction < 0) return ""
+  const pct = Math.max(0, Math.min(100, Math.round(fraction * 100)))
+  const glyph = pct === 0 ? "○" : pct <= 35 ? "◔" : pct <= 65 ? "◑" : pct <= 89 ? "◕" : "●"
+  return `${glyph} ${pct}%`
+}
+
+function normalizedContextPct(fraction?: number | null): number | undefined {
+  if (typeof fraction !== "number" || !Number.isFinite(fraction) || fraction < 0) return undefined
+  return Math.max(0, Math.min(100, Math.round(fraction * 100)))
+}
+
+function resolveSessionTitleForRoom(input: LiveUpdateInput, targetRoomId?: string): string | undefined {
+  const rid = targetRoomId || input.roomId
+  const raw =
+    (rid && input.sessionTitlesByRoom?.[rid]) ||
+    (!targetRoomId || targetRoomId === input.roomId ? input.sessionTitle : "") ||
+    ""
+  const clean = sanitizeCardText(raw, "", 56)
+  return clean || undefined
+}
+
+function activeTaskLineOf(tasks: readonly LiveUpdateTaskLike[] | null | undefined, taskSummary: ThreeTaskSummary | null): string | undefined {
+  if (!tasks?.length || !taskSummary) return undefined
+  const active = tasks.find((t) => t.status === "in_progress")
+  if (active) return `▸ ${taskLabelOf(active)}`
+  if (taskSummary.allComplete) {
+    const last = tasks[tasks.length - 1]
+    return last ? `✓ ${taskLabelOf(last)}` : undefined
+  }
+  const next = tasks.find((t) => t.status === "pending")
+  if (next) return `○ ${taskLabelOf(next)}`
+  return taskSummary.lines[0]
+}
+
+function attachCardMeta(
+  base: LiveUpdatePayload,
+  input: LiveUpdateInput,
+  opts: {
+    targetRoomId?: string
+    taskSummary?: ThreeTaskSummary | null
+    statusWord?: string
+    includeModel?: boolean
+    liveActivityText?: string
+  } = {},
+): LiveUpdatePayload {
+  const sessionTitle = resolveSessionTitleForRoom(input, opts.targetRoomId)
+  const includeModel = opts.includeModel ?? (!opts.targetRoomId || opts.targetRoomId === input.roomId)
+  const modelProvider = includeModel && input.modelProvider ? sanitizeEnglishLiveText(input.modelProvider, "", 28) : ""
+  const modelId = includeModel && input.modelId ? sanitizeCardText(input.modelId, "", 32) : ""
+  const contextPercent = includeModel ? normalizedContextPct(input.contextPercent) : undefined
+  const liveActivityText = sanitizeCardText(opts.liveActivityText ?? base.detail, "", 120)
+  const activeTask = opts.taskSummary ? activeTaskLineOf(input.taskList, opts.taskSummary) : undefined
+
+  const merged: LiveUpdatePayload = {
+    ...base,
+    ...(sessionTitle ? { sessionTitle } : {}),
+    ...(modelProvider ? { modelProvider } : {}),
+    ...(modelId ? { modelId } : {}),
+    ...(contextPercent !== undefined ? { contextPercent } : {}),
+    ...(activeTask ? { activeTask } : {}),
+    ...(liveActivityText ? { liveActivityText } : {}),
+  }
+  if (!opts.taskSummary || !opts.statusWord) return merged
+  return {
+    ...merged,
+    title: `${opts.statusWord} · ${opts.taskSummary.completed}/${opts.taskSummary.total}`,
+    detail: opts.taskSummary.lines.join("\n"),
+    taskLines: opts.taskSummary.lines,
+    progress: opts.taskSummary.progress,
+    taskCompleted: opts.taskSummary.completed,
+    taskTotal: opts.taskSummary.total,
+  }
+}
+
+/**
+ * Derive the current Android Fluid Cloud / Live Activity state from the latest
+ * active conversation on the relay.
+ *
+ * State mapping:
+ *   - Waiting confirmation -> "Confirm"
+ *   - Executing script/tool -> "Running"
+ *   - Model thinking block  -> "Thinking"
+ *   - Model busy (default)  -> "Working"
+ *   - Turn completed        -> "Worked"
+ *   - Turn failed           -> "Failed"
+ */
+export function deriveLiveUpdatePayload(input: LiveUpdateInput): { payload: LiveUpdatePayload; turnKey?: string } {
+  if (!input.authed) return { payload: { phase: "idle" } }
+
+  const rooms = input.rooms ?? []
+  const currentRoom = input.roomId ? rooms.find((r) => r.id === input.roomId) ?? null : null
+  const taskSummary = selectThreeTaskNodes(input.taskList)
+
+  // 1. Highest priority: waiting for user confirmation / answer (current or any online room)
+  if (input.dialogsCount > 0 || input.hasUiPrompt) {
+    return {
+      payload: attachCardMeta(
+        {
+          phase: "waiting",
+          chip: "Confirm",
+          title: "Action required",
+          detail: "Waiting for your confirmation",
+          roomId: input.roomId || undefined,
+        },
+        input,
+        { targetRoomId: input.roomId || undefined, includeModel: true, liveActivityText: "Waiting for your confirmation" },
+      ),
+    }
+  }
+  const waitingRooms = rooms.filter(
+    (r) => r.online !== false && ((r.waiting && r.waiting.length > 0) || Boolean(r.waitingPrompt)),
+  )
+  const waitingRoom = pickMostRecentRoom(waitingRooms, input.roomId)
+  if (waitingRoom) {
+    return {
+      payload: attachCardMeta(
+        {
+          phase: "waiting",
+          chip: "Confirm",
+          title: "Action required",
+          detail: "Waiting for your confirmation",
+          roomId: waitingRoom.id,
+        },
+        input,
+        { targetRoomId: waitingRoom.id, liveActivityText: "Waiting for your confirmation" },
+      ),
+    }
+  }
+
+  // 2. Active current conversation: Running (script/tool) > Thinking (reasoning) > Working (generating/busy)
+  if (input.busy) {
+    const hasLocalToolTracking = input.runningToolName !== undefined
+    const activeToolName = hasLocalToolTracking
+      ? input.runningToolName
+      : isToolRunningEvent(currentRoom?.lastEvent)
+        ? currentRoom?.lastEvent?.toolName || "script"
+        : ""
+
+    if (activeToolName) {
+      const toolDetail = formatToolRunDetail(activeToolName, input.runningToolCommand)
+      const base: LiveUpdatePayload = {
+        phase: "running",
+        chip: "Running",
+        title: "Running",
+        detail: toolDetail,
+        ...(input.roomId ? { roomId: input.roomId } : {}),
+      }
+      return {
+        payload: attachCardMeta(base, input, {
+          targetRoomId: input.roomId || undefined,
+          taskSummary,
+          statusWord: "Running",
+          includeModel: true,
+          liveActivityText: toolDetail,
+        }),
+      }
+    }
+
+    const isThinking =
+      Boolean(input.liveThinkingActive) ||
+      isThinkingActivity(input.activity) ||
+      isThinkingEvent(currentRoom?.lastEvent)
+
+    if (isThinking) {
+      const thinkingSnippet = extractLatestLiveSnippet(input.liveThinkingText, 96) || "Reasoning"
+      const base: LiveUpdatePayload = {
+        phase: "thinking",
+        chip: "Thinking",
+        title: "Thinking",
+        detail: thinkingSnippet,
+        ...(input.roomId ? { roomId: input.roomId } : {}),
+      }
+      return {
+        payload: attachCardMeta(base, input, {
+          targetRoomId: input.roomId || undefined,
+          taskSummary,
+          statusWord: "Thinking",
+          includeModel: true,
+          liveActivityText: thinkingSnippet,
+        }),
+      }
+    }
+
+    const workDetail = workingDetailFor(input.activity, currentRoom?.lastEvent, input.liveOutputText)
+    const base: LiveUpdatePayload = {
+      phase: "working",
+      chip: "Working",
+      title: "Working",
+      detail: workDetail,
+      ...(input.roomId ? { roomId: input.roomId } : {}),
+    }
+    return {
+      payload: attachCardMeta(base, input, {
+        targetRoomId: input.roomId || undefined,
+        taskSummary,
+        statusWord: "Working",
+        includeModel: true,
+        liveActivityText: workDetail,
+      }),
+    }
+  }
+
+  // 3. Background active conversation on another online room
+  const busyRooms = rooms.filter((r) => r.online !== false && r.busy === true)
+  const busyRoom = pickMostRecentRoom(busyRooms, input.roomId)
+  if (busyRoom) {
+    if (isToolRunningEvent(busyRoom.lastEvent)) {
+      const detail = formatToolRunDetail(busyRoom.lastEvent?.toolName)
+      return {
+        payload: attachCardMeta(
+          {
+            phase: "running",
+            chip: "Running",
+            title: "Running",
+            detail,
+            roomId: busyRoom.id,
+          },
+          input,
+          { targetRoomId: busyRoom.id, liveActivityText: detail },
+        ),
+      }
+    }
+    if (isThinkingEvent(busyRoom.lastEvent)) {
+      return {
+        payload: attachCardMeta(
+          {
+            phase: "thinking",
+            chip: "Thinking",
+            title: "Thinking",
+            detail: "Reasoning",
+            roomId: busyRoom.id,
+          },
+          input,
+          { targetRoomId: busyRoom.id, liveActivityText: "Reasoning" },
+        ),
+      }
+    }
+    const detail = workingDetailFor(undefined, busyRoom.lastEvent)
+    return {
+      payload: attachCardMeta(
+        {
+          phase: "working",
+          chip: "Working",
+          title: "Working",
+          detail,
+          roomId: busyRoom.id,
+        },
+        input,
+        { targetRoomId: busyRoom.id, liveActivityText: detail },
+      ),
+    }
+  }
+
+  // 4. Fresh completion ("Worked") or failure ("Failed") signal for the latest conversation
+  const candidates: LiveUpdateTurnEndLike[] = []
+  if (input.turnEnd && input.turnEnd.roomId) candidates.push(input.turnEnd)
+  for (const t of input.roomTurnEnds ?? []) {
+    if (t && t.roomId) candidates.push(t)
+  }
+  if (candidates.length > 0) {
+    candidates.sort((a, b) => b.at - a.at || b.seq - a.seq)
+    const latest = candidates[0]
+    const turnKey = `${latest.roomId}:${latest.at}:${latest.seq}`
+    if (turnKey !== input.lastAnnouncedTurnKey) {
+      if (latest.error) {
+        return {
+          turnKey,
+          payload: attachCardMeta(
+            {
+              phase: "error",
+              chip: "Failed",
+              title: "Failed",
+              detail: "Tap to view error details",
+              roomId: latest.roomId,
+            },
+            input,
+            { targetRoomId: latest.roomId, liveActivityText: "Tap to view error details" },
+          ),
+        }
+      }
+      const doneForCurrent = Boolean(input.roomId && latest.roomId === input.roomId)
+      const base: LiveUpdatePayload = {
+        phase: "done",
+        chip: "Worked",
+        title: "Worked",
+        detail: "Response ready · Tap to view",
+        roomId: latest.roomId,
+      }
+      return {
+        turnKey,
+        payload: attachCardMeta(base, input, {
+          targetRoomId: latest.roomId,
+          taskSummary: doneForCurrent ? taskSummary : null,
+          statusWord: "Worked",
+          includeModel: doneForCurrent,
+          liveActivityText: "Response ready · Tap to view",
+        }),
+      }
+    }
+  }
+
+  return { payload: { phase: "idle" } }
+}
+
+interface PiLiveUpdateNative {
+  getStatus(): Promise<LiveUpdateStatus>
+  requestPermission(): Promise<{ granted: boolean; canPostPromoted: boolean }>
+  openPromotionSettings(): Promise<{ opened: boolean }>
+  requestBatteryOptimization?: () => Promise<{ opened: boolean; alreadyIgnoring?: boolean }>
+  update(opts: {
+    phase: string
+    chip?: string
+    title?: string
+    detail?: string
+    sessionTitle?: string
+    modelProvider?: string
+    modelId?: string
+    contextPercent?: number
+    activeTask?: string
+    liveActivityText?: string
+    taskLines?: string[]
+    progress?: number
+    taskCompleted?: number
+    taskTotal?: number
+    startedAt?: number
+    roomId?: string
+  }): Promise<{
+    ok: boolean
+    phase?: string
+    reason?: string
+    canPostPromoted?: boolean
+  }>
+  clear(): Promise<{ ok: boolean }>
+  runDemo(): Promise<{ ok: boolean; reason?: string; canPostPromoted?: boolean }>
+}
+
+export interface LiveCapsuleSnapshot {
+  phase: LiveUpdatePhase
+  chip: string
+  title: string
+  detail: string
+  sessionTitle?: string
+  modelProvider?: string
+  modelId?: string
+  contextPercent?: number
+  activeTask?: string
+  liveActivityText?: string
+  taskLines?: readonly string[]
+  progress?: number
+  taskCompleted?: number
+  taskTotal?: number
+  startedAt: number
+  roomId?: string
+  demo?: boolean
+}
+
+const IDLE_CAPSULE: LiveCapsuleSnapshot = {
+  phase: "idle",
+  chip: "",
+  title: "",
+  detail: "",
+  startedAt: 0,
+}
+
+let capsuleState: LiveCapsuleSnapshot = IDLE_CAPSULE
+const capsuleListeners = new Set<() => void>()
+const demoTimers: Array<ReturnType<typeof setTimeout>> = []
+
+function clearDemoTimers(): void {
+  while (demoTimers.length) {
+    const t = demoTimers.pop()
+    if (t) clearTimeout(t)
+  }
+}
+
+function emitCapsule(next: LiveCapsuleSnapshot): void {
+  capsuleState = next
+  for (const fn of capsuleListeners) {
+    try {
+      fn()
+    } catch {
+      /* isolate listener errors */
+    }
+  }
+}
+
+export function getLiveCapsuleSnapshot(): LiveCapsuleSnapshot {
+  return capsuleState
+}
+
+export function subscribeLiveCapsule(listener: () => void): () => void {
+  capsuleListeners.add(listener)
+  return () => {
+    capsuleListeners.delete(listener)
+  }
+}
+
+export function publishLiveCapsule(payload: LiveUpdatePayload, opts?: { demo?: boolean }): void {
+  if (!opts?.demo) clearDemoTimers()
+  if (payload.phase === "idle") {
+    emitCapsule(IDLE_CAPSULE)
+    return
+  }
+  const prevSame =
+    capsuleState.phase === payload.phase &&
+    capsuleState.roomId === payload.roomId &&
+    capsuleState.startedAt > 0
+  const cleanTaskLines = payload.taskLines?.length
+    ? payload.taskLines.slice(0, 3).map((line) => sanitizeCardText(line, "", 56)).filter(Boolean)
+    : undefined
+  emitCapsule({
+    phase: payload.phase,
+    chip: sanitizeEnglishLiveText(payload.chip, "Working", 12),
+    title: sanitizeCardText(payload.title, "Working", 56),
+    detail: cleanTaskLines ? cleanTaskLines.join("\n") : sanitizeCardText(payload.detail, "Generating response", 140),
+    ...(payload.sessionTitle ? { sessionTitle: sanitizeCardText(payload.sessionTitle, "", 56) } : {}),
+    ...(payload.modelProvider ? { modelProvider: sanitizeEnglishLiveText(payload.modelProvider, "", 28) } : {}),
+    ...(payload.modelId ? { modelId: sanitizeCardText(payload.modelId, "", 32) } : {}),
+    ...(typeof payload.contextPercent === "number" ? { contextPercent: payload.contextPercent } : {}),
+    ...(payload.activeTask ? { activeTask: sanitizeCardText(payload.activeTask, "", 56) } : {}),
+    ...(payload.liveActivityText ? { liveActivityText: sanitizeCardText(payload.liveActivityText, "", 120) } : {}),
+    ...(cleanTaskLines ? { taskLines: cleanTaskLines } : {}),
+    ...(typeof payload.progress === "number" ? { progress: payload.progress } : {}),
+    ...(typeof payload.taskCompleted === "number" ? { taskCompleted: payload.taskCompleted } : {}),
+    ...(typeof payload.taskTotal === "number" ? { taskTotal: payload.taskTotal } : {}),
+    startedAt: payload.startedAt ?? (prevSame ? capsuleState.startedAt : Date.now()),
+    roomId: payload.roomId,
+    demo: opts?.demo,
+  })
+  if (!opts?.demo && (payload.phase === "done" || payload.phase === "error")) {
+    const delay = payload.phase === "done" ? 8500 : 10000
+    demoTimers.push(
+      setTimeout(() => {
+        if (capsuleState.phase === payload.phase) emitCapsule(IDLE_CAPSULE)
+      }, delay),
+    )
+  }
+}
+
+export function clearLiveCapsule(): void {
+  clearDemoTimers()
+  if (capsuleState.phase !== "idle") emitCapsule(IDLE_CAPSULE)
+}
+
+/** Run the 4-state preview timeline: Working -> Thinking -> Running -> Worked -> auto-clear. */
+export function startInAppLiveDemo(): void {
+  clearLiveCapsule()
+  const startedAt = Date.now()
+  const initialTasks = [
+    "✓ Inspect relay state",
+    "▸ Update Live Activity card",
+    "○ Verify on device",
+  ]
+  publishLiveCapsule(
+    {
+      phase: "working",
+      chip: "Working",
+      title: "Working · 1/3",
+      sessionTitle: "Say hello in one short sentence",
+      modelProvider: "deepseek",
+      modelId: "deepseek-v4.1-flash",
+      contextPercent: 24,
+      activeTask: "▸ Update Live Activity card",
+      liveActivityText: "Syncing provider brand icons and 4-slot layout",
+      detail: initialTasks.join("\n"),
+      taskLines: initialTasks,
+      progress: 45,
+      taskCompleted: 1,
+      taskTotal: 3,
+      startedAt,
+      roomId: "demo",
+    },
+    { demo: true },
+  )
+  demoTimers.push(
+    setTimeout(() => {
+      publishLiveCapsule(
+        {
+          phase: "thinking",
+          chip: "Thinking",
+          title: "Thinking",
+          sessionTitle: "Say hello in one short sentence",
+          modelProvider: "deepseek",
+          modelId: "deepseek-v4.1-flash",
+          contextPercent: 25,
+          liveActivityText: "Evaluating live card layout and keyboard resume insets",
+          detail: "Evaluating live card layout and keyboard resume insets",
+          startedAt,
+          roomId: "demo",
+        },
+        { demo: true },
+      )
+    }, 3000),
+    setTimeout(() => {
+      publishLiveCapsule(
+        {
+          phase: "running",
+          chip: "Running",
+          title: "Running",
+          sessionTitle: "Say hello in one short sentence",
+          modelProvider: "deepseek",
+          modelId: "deepseek-v4.1-flash",
+          contextPercent: 26,
+          activeTask: "▸ Update Live Activity card",
+          liveActivityText: "bash · npm run build:ios",
+          detail: "bash · npm run build:ios",
+          taskLines: initialTasks,
+          progress: 68,
+          taskCompleted: 1,
+          taskTotal: 3,
+          startedAt,
+          roomId: "demo",
+        },
+        { demo: true },
+      )
+    }, 6000),
+    setTimeout(() => {
+      const completedTasks = [
+        "✓ Inspect relay state",
+        "✓ Update Live Activity card",
+        "✓ Verify on device",
+      ]
+      publishLiveCapsule(
+        {
+          phase: "done",
+          chip: "Worked",
+          title: "Worked · 3/3",
+          sessionTitle: "Say hello in one short sentence",
+          modelProvider: "deepseek",
+          modelId: "deepseek-v4.1-flash",
+          contextPercent: 27,
+          activeTask: "✓ All 3 tasks completed",
+          liveActivityText: "Response ready · Tap to view",
+          detail: completedTasks.join("\n"),
+          taskLines: completedTasks,
+          progress: 100,
+          taskCompleted: 3,
+          taskTotal: 3,
+          startedAt,
+          roomId: "demo",
+        },
+        { demo: true },
+      )
+    }, 9000),
+    setTimeout(() => {
+      clearLiveCapsule()
+    }, 17500),
+  )
+}
+
+export const readNativeLiveActivityEnabled = readAndroidLiveUpdateEnabled
+export const writeNativeLiveActivityEnabled = writeAndroidLiveUpdateEnabled
+
+let cachedPlugin: PiLiveUpdateNative | null | undefined
+
+/**
+ * Wrap the Capacitor Proxy in a plain non-thenable facade before returning from
+ * an async function. Returning a raw `registerPlugin(...)` Proxy from an async
+ * function triggers JS Promise resolution's `.then` lookup on the Proxy, which
+ * Capacitor misinterprets as calling a native `PiLiveUpdate.then()` method and
+ * rejects with `"PiLiveUpdate.then()" is not implemented on android/ios`.
+ */
+function wrapNativePlugin(raw: PiLiveUpdateNative): PiLiveUpdateNative {
+  return {
+    getStatus: () => raw.getStatus(),
+    requestPermission: () => raw.requestPermission(),
+    openPromotionSettings: () => raw.openPromotionSettings(),
+    requestBatteryOptimization: () =>
+      typeof raw.requestBatteryOptimization === "function"
+        ? raw.requestBatteryOptimization()
+        : Promise.resolve({ opened: false }),
+    update: (opts) => raw.update(opts),
+    clear: () => raw.clear(),
+    runDemo: () => raw.runDemo(),
+  }
+}
+
+async function getPlugin(): Promise<PiLiveUpdateNative | null> {
+  if (!isNativeApp()) return null
+  if (cachedPlugin !== undefined) return cachedPlugin
+  try {
+    const { registerPlugin } = await import("@capacitor/core")
+    const raw = registerPlugin<PiLiveUpdateNative>("PiLiveUpdate")
+    cachedPlugin = wrapNativePlugin(raw)
+    return cachedPlugin
+  } catch {
+    cachedPlugin = null
+    return null
+  }
+}
+
+export async function androidLiveUpdateGetStatus(): Promise<LiveUpdateStatus | null> {
+  const plugin = await getPlugin()
+  if (!plugin) return null
+  try {
+    return await plugin.getStatus()
+  } catch {
+    return null
+  }
+}
+
+export async function androidLiveUpdateRequestPermission(): Promise<{ granted: boolean; canPostPromoted: boolean } | null> {
+  const plugin = await getPlugin()
+  if (!plugin) return null
+  try {
+    return await plugin.requestPermission()
+  } catch {
+    return null
+  }
+}
+
+export async function androidLiveUpdateOpenSettings(): Promise<boolean> {
+  const plugin = await getPlugin()
+  if (!plugin) return false
+  try {
+    const res = await plugin.openPromotionSettings()
+    return Boolean(res?.opened)
+  } catch {
+    return false
+  }
+}
+
+export async function androidLiveUpdateRequestBatteryOptimization(): Promise<{ opened: boolean; alreadyIgnoring?: boolean }> {
+  if (!isAndroidNative()) return { opened: false }
+  const plugin = await getPlugin()
+  if (!plugin || typeof plugin.requestBatteryOptimization !== "function") return { opened: false }
+  try {
+    return await plugin.requestBatteryOptimization()
+  } catch {
+    return { opened: false }
+  }
+}
+
+export async function androidLiveUpdatePush(payload: LiveUpdatePayload): Promise<boolean> {
+  publishLiveCapsule(payload)
+  const plugin = await getPlugin()
+  if (!plugin) return false
+  try {
+    if (payload.phase === "idle") {
+      await plugin.clear()
+      return true
+    }
+    const cleanTaskLines = payload.taskLines?.length
+      ? payload.taskLines.slice(0, 3).map((line) => sanitizeCardText(line, "", 56)).filter(Boolean)
+      : undefined
+    const res = await plugin.update({
+      phase: payload.phase,
+      chip: sanitizeEnglishLiveText(payload.chip, "Working", 12),
+      title: sanitizeCardText(payload.title, "Working", 56),
+      detail: cleanTaskLines ? cleanTaskLines.join("\n") : sanitizeCardText(payload.detail, "Generating response", 140),
+      ...(payload.sessionTitle ? { sessionTitle: sanitizeCardText(payload.sessionTitle, "", 56) } : {}),
+      ...(payload.modelProvider ? { modelProvider: sanitizeEnglishLiveText(payload.modelProvider, "", 28) } : {}),
+      ...(payload.modelId ? { modelId: sanitizeCardText(payload.modelId, "", 32) } : {}),
+      ...(typeof payload.contextPercent === "number" ? { contextPercent: payload.contextPercent } : {}),
+      ...(payload.activeTask ? { activeTask: sanitizeCardText(payload.activeTask, "", 56) } : {}),
+      ...(payload.liveActivityText ? { liveActivityText: sanitizeCardText(payload.liveActivityText, "", 120) } : {}),
+      ...(cleanTaskLines ? { taskLines: cleanTaskLines } : {}),
+      ...(typeof payload.progress === "number" ? { progress: payload.progress } : {}),
+      ...(typeof payload.taskCompleted === "number" ? { taskCompleted: payload.taskCompleted } : {}),
+      ...(typeof payload.taskTotal === "number" ? { taskTotal: payload.taskTotal } : {}),
+      ...(payload.startedAt ? { startedAt: payload.startedAt } : {}),
+      ...(payload.roomId ? { roomId: payload.roomId } : {}),
+    })
+    return Boolean(res?.ok)
+  } catch {
+    return false
+  }
+}
+
+export async function androidLiveUpdateClear(): Promise<void> {
+  clearLiveCapsule()
+  const plugin = await getPlugin()
+  if (!plugin) return
+  try {
+    await plugin.clear()
+  } catch {
+    /* ignore */
+  }
+}
+
+export async function androidLiveUpdateRunDemo(): Promise<{ ok: boolean; reason?: string; canPostPromoted?: boolean }> {
+  startInAppLiveDemo()
+  const plugin = await getPlugin()
+  if (!plugin) return { ok: false, reason: "not_native" }
+  try {
+    return await plugin.runDemo()
+  } catch {
+    return { ok: false, reason: "plugin_error" }
+  }
+}

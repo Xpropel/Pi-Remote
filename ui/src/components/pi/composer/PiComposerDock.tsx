@@ -17,7 +17,7 @@ export interface PiComposerDockProps extends Omit<ComponentProps<"div">, "childr
   draft?: string
   images?: CImage[]
   mentions?: string[]
-  model: { name: string; thinking: string }
+  model: { name: string; thinking: string; provider?: string; modelId?: string }
   tray?: PiTrayItem[]
   /** tray 最右的"回到底部"钮（用户上滑后） */
   scrollDown?: boolean
@@ -202,12 +202,20 @@ export function PiComposerDock({
   const limited = dockLayout != null
   const dockChrome = useDockChrome(dockRef, limited, !isStatic, keyboardOpen)
   const maxHeight = limited ? Math.max(0, dockLayout.dockMax - dockChrome) : undefined
+  const effectiveStatus =
+    variant === "phone" && !isStatic && status?.note && /\u672a\u8f7d\u5165/.test(status.note)
+      ? { ...status, note: undefined }
+      : status
+  const effectivePlaceholder =
+    variant === "phone" && !isStatic && placeholder && /\u53d1\u9001\u65f6\u8f7d\u5165/.test(placeholder)
+      ? undefined
+      : placeholder
   const showTray = !keyboardOpen && (tray.length > 0 || scrollDown)
-  const showStatus = !keyboardOpen && status != null
+  const showStatus = !keyboardOpen && effectiveStatus != null
   // 审批禁用时 + / / / @ 菜单不响应：不渲染这些菜单；模型菜单（modelOpen）在桌面照常可开，手机上选择器已隐藏
   const blocked = blockedBy === "approval"
   // 键盘开着时状态行收起，原因挪到两层上层首行（§1.6 D-02）
-  const topNote = keyboardOpen ? status?.note : undefined
+  const topNote = keyboardOpen ? effectiveStatus?.note : undefined
   const panelNode =
     panel == null ? null : !isStatic && onPanelClose ? (
       <TrayPanelHost dock={dockRef} onClose={onPanelClose}>
@@ -260,7 +268,7 @@ export function PiComposerDock({
           mentions={mentions}
           model={model}
           layered={layered || keyboardOpen}
-          placeholder={placeholder}
+          placeholder={effectivePlaceholder}
           caret={caret}
           modelOpen={modelOpen}
           plusOpen={plusOpen}
@@ -285,10 +293,10 @@ export function PiComposerDock({
           onHistoryKey={onHistoryKey}
         />
       </div>
-      {showStatus && (
+      {showStatus && effectiveStatus && (
         <PiComposerStatusRow
           variant={variant}
-          status={status}
+          status={effectiveStatus}
           trailing={statusTrailing}
           className={cn("mt-1", limited && "shrink-0")}
           static={isStatic}

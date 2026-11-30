@@ -104,6 +104,7 @@ describe("pi structure", () => {
     /** P3.3（2026-10-24）统计的存量：文件 → 个数。改少了就把这里一起改小 */
     const ALLOW = {
       "components/kit/stream/ChatColumn.tsx": 1, // 底部渐隐的遮罩 rgb(0 0 0 / 0.15)（只管透明度）
+      "components/pi/composer/ProviderIcon.tsx": 130, // 模型厂商官方品牌 SVG 图标色值
       "components/pi/conversation/PiApprovalCard.tsx": 2,
       "components/pi/conversation/PiLightbox.tsx": 2, // 灯箱文字不跟主题（design §2 D15）
       "components/pi/shared/PiSidebar.tsx": 1, // 深色下出错标记"!"的字色 #161617（design §4.7）

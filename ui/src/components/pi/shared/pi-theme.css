@@ -1179,4 +1179,253 @@
   --cw-pi-scanner-card: #16181e;
   --cw-pi-scanner-frame: #14161b;
   --cw-pi-scanner-btn-fg: #111216;
+
+  /* Dynamic Island / Fluid Cloud obsidian live-capsule tokens */
+  --cw-pi-island-bg: #141416;
+  --cw-pi-island-surface: #1e1f24;
+  --cw-pi-island-border: rgba(255, 255, 255, 0.12);
+  --cw-pi-island-fg: #f8f8fa;
+  --cw-pi-island-muted: rgba(248, 248, 250, 0.66);
+  --cw-pi-island-faint: rgba(248, 248, 250, 0.42);
+  --cw-pi-island-pill: rgba(255, 255, 255, 0.1);
+  --cw-pi-island-shadow: 0 12px 32px rgba(0, 0, 0, 0.34), 0 2px 8px rgba(0, 0, 0, 0.22);
+  --cw-pi-island-accent-thinking: #f8f8fa;
+  --cw-pi-island-accent-sky: #38bdf8;
+  --cw-pi-island-accent-waiting: #f59e0b;
+  --cw-pi-island-accent-done: #22c55e;
+  --cw-pi-island-accent-error: #ef4444;
+  --cw-pi-island-point-pending: #71717a;
+  --cw-pi-island-badge-waiting-bg: rgba(245, 158, 11, 0.2);
+  --cw-pi-island-badge-waiting-fg: #fcd34d;
+  --cw-pi-island-badge-done-bg: rgba(34, 197, 94, 0.2);
+  --cw-pi-island-badge-done-fg: #86efac;
+  --cw-pi-island-badge-error-bg: rgba(239, 68, 68, 0.2);
+  --cw-pi-island-badge-error-fg: #fca5a5;
+}
+
+@keyframes pi-island-shimmer {
+  0% {
+    transform: translateX(-100%);
+  }
+  100% {
+    transform: translateX(260%);
+  }
+}
+
+@keyframes pi-island-text-shimmer {
+  0% {
+    background-position: 125% 0;
+  }
+  100% {
+    background-position: -125% 0;
+  }
+}
+
+@keyframes pi-island-pulse {
+  0%, 100% {
+    opacity: 1;
+    transform: scale(1);
+  }
+  50% {
+    opacity: 0.45;
+    transform: scale(0.82);
+  }
+}
+
+.pi-live-island-shell {
+  background: var(--cw-pi-island-bg);
+  color: var(--cw-pi-island-fg);
+  border: 1px solid var(--cw-pi-island-border);
+  box-shadow: var(--cw-pi-island-shadow);
+  transition: transform 220ms cubic-bezier(0.22, 1, 0.36, 1), opacity 180ms ease;
+}
+
+.pi-live-island-emblem {
+  background: var(--cw-pi-island-surface);
+  color: var(--cw-pi-island-fg);
+  border: 1px solid var(--cw-pi-island-border);
+}
+
+.pi-live-island-emblem[data-phase="done"] {
+  border-color: var(--cw-pi-island-accent-done);
+}
+
+.pi-live-island-emblem[data-phase="waiting"] {
+  border-color: var(--cw-pi-island-accent-waiting);
+}
+
+.pi-live-island-emblem[data-phase="error"] {
+  border-color: var(--cw-pi-island-accent-error);
+}
+
+.pi-live-island-dot {
+  background: var(--cw-pi-island-accent-thinking);
+}
+
+.pi-live-island-dot[data-phase="working"],
+.pi-live-island-dot[data-phase="thinking"],
+.pi-live-island-dot[data-phase="running"] {
+  animation: pi-island-pulse 1.5s ease-in-out infinite;
+}
+
+.pi-live-island-dot[data-phase="waiting"] {
+  background: var(--cw-pi-island-accent-waiting);
+}
+
+.pi-live-island-dot[data-phase="done"] {
+  background: var(--cw-pi-island-accent-done);
+}
+
+.pi-live-island-dot[data-phase="error"] {
+  background: var(--cw-pi-island-accent-error);
+}
+
+.pi-live-island-chip {
+  background: var(--cw-pi-island-pill);
+  color: var(--cw-pi-island-fg);
+}
+
+.pi-live-island-chip[data-phase="waiting"] {
+  background: var(--cw-pi-island-badge-waiting-bg);
+  color: var(--cw-pi-island-badge-waiting-fg);
+}
+
+.pi-live-island-chip[data-phase="done"] {
+  background: var(--cw-pi-island-badge-done-bg);
+  color: var(--cw-pi-island-badge-done-fg);
+}
+
+.pi-live-island-chip[data-phase="error"] {
+  background: var(--cw-pi-island-badge-error-bg);
+  color: var(--cw-pi-island-badge-error-fg);
+}
+
+.pi-live-island-track {
+  position: relative;
+  overflow: hidden;
+  height: 4px;
+  border-radius: 9999px;
+  background: var(--cw-pi-island-pill);
+}
+
+.pi-live-island-fill {
+  height: 100%;
+  border-radius: 9999px;
+  background: var(--cw-pi-island-accent-thinking);
+  transition: width 320ms cubic-bezier(0.22, 1, 0.36, 1);
+}
+
+.pi-live-island-fill[data-phase="working"],
+.pi-live-island-fill[data-phase="thinking"],
+.pi-live-island-fill[data-phase="running"] {
+  width: 42%;
+  animation: pi-island-shimmer 1.65s cubic-bezier(0.4, 0, 0.2, 1) infinite;
+}
+
+.pi-live-island-fill[data-phase="waiting"] {
+  width: 66%;
+  background: var(--cw-pi-island-accent-waiting);
+}
+
+.pi-live-island-fill[data-phase="done"] {
+  width: 100%;
+  background: var(--cw-pi-island-accent-done);
+}
+
+.pi-live-island-fill[data-phase="error"] {
+  width: 100%;
+  background: var(--cw-pi-island-accent-error);
+}
+
+.pi-live-island-fill[data-deterministic="true"] {
+  animation: none !important;
+  background: var(--cw-pi-island-accent-sky);
+}
+
+.pi-live-island-fill[data-deterministic="true"][data-phase="done"] {
+  background: var(--cw-pi-island-accent-done);
+}
+
+.pi-live-island-point {
+  position: absolute;
+  top: 50%;
+  width: 7px;
+  height: 7px;
+  border-radius: 9999px;
+  transform: translate(-50%, -50%);
+  background: var(--cw-pi-island-point-pending);
+  border: 1px solid var(--cw-pi-island-bg);
+}
+
+.pi-live-island-point[data-reached="true"] {
+  background: var(--cw-pi-island-accent-done);
+}
+
+.pi-live-island-task-mark[data-kind="done"] {
+  color: var(--cw-pi-island-accent-done);
+}
+
+.pi-live-island-task-mark[data-kind="active"] {
+  color: var(--cw-pi-island-accent-sky);
+}
+
+.pi-live-island-task-mark[data-kind="pending"] {
+  color: var(--cw-pi-island-faint);
+}
+
+.pi-live-island-shimmer-text {
+  display: inline-block;
+  color: transparent;
+  -webkit-text-fill-color: transparent;
+  background-image: linear-gradient(
+    112deg,
+    rgba(248, 248, 250, 0.42) 0%,
+    rgba(248, 248, 250, 0.42) 38%,
+    #ffffff 49%,
+    #ffffff 51%,
+    rgba(248, 248, 250, 0.42) 62%,
+    rgba(248, 248, 250, 0.42) 100%
+  );
+  background-size: 260% 100%;
+  background-position: 125% 0;
+  -webkit-background-clip: text;
+  background-clip: text;
+  animation: pi-island-text-shimmer 1.85s cubic-bezier(0.4, 0, 0.2, 1) infinite;
+}
+
+/* Unified diagonal highlight bar sweeping seamlessly across "Pi" and status text together */
+.pi-live-island-shimmer-group {
+  display: inline-flex;
+  align-items: center;
+  color: transparent;
+  -webkit-text-fill-color: transparent;
+  background-image: linear-gradient(
+    112deg,
+    rgba(248, 248, 250, 0.42) 0%,
+    rgba(248, 248, 250, 0.42) 38%,
+    #ffffff 49%,
+    #ffffff 51%,
+    rgba(248, 248, 250, 0.42) 62%,
+    rgba(248, 248, 250, 0.42) 100%
+  );
+  background-size: 260% 100%;
+  background-position: 125% 0;
+  -webkit-background-clip: text;
+  background-clip: text;
+  animation: pi-island-text-shimmer 1.85s cubic-bezier(0.4, 0, 0.2, 1) infinite;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .pi-live-island-dot,
+  .pi-live-island-fill,
+  .pi-live-island-shimmer-text,
+  .pi-live-island-shimmer-group {
+    animation: none !important;
+  }
+  .pi-live-island-shimmer-text,
+  .pi-live-island-shimmer-group {
+    background-image: none;
+    color: var(--cw-pi-island-fg);
+    -webkit-text-fill-color: var(--cw-pi-island-fg);
+  }
 }

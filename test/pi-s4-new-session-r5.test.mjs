@@ -150,10 +150,12 @@ describe("细节", () => {
     assert.match(dialogs, /<PiRegenerateDialog \{\.\.\.common\} resend=\{offline \? null : regenerateTargetOf\(relay\.transcript\.items\)\} \/>/)
     assert.match(dialogs, /return <PiCloneDialog \{\.\.\.common\} \/>/)
   })
-  test("手机状态行不再写设备名（会话页顶栏副标题已有），分支照旧；静态画廊不动", () => {
+  test("手机状态行不再重复写设备名，顶栏仅保留纯净会话标题；静态画廊不动", () => {
     const src = code(read("pi/containers/ComposerContainer.tsx"))
     assert.match(src, /const status = phone && !isStatic && view\.status\.device \? \{ \.\.\.view\.status, device: undefined \} : view\.status/)
     assert.match(src, /status=\{status\}/)
-    assert.match(code(read("pi/containers/PhoneApp.tsx")), /sessionSubtitle=\{head\.device\?\.name\}/, "前提：手机顶栏副标题写设备名")
+    const phoneApp = code(read("pi/containers/PhoneApp.tsx"))
+    assert.equal(/sessionSubtitle=/.test(phoneApp), false, "手机会话页顶栏不显示设备名")
+    assert.equal(/sessionAttentionCount=/.test(phoneApp), false, "手机会话页顶栏不显示未读提醒数字角标")
   })
 })

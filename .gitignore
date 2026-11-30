@@ -15,6 +15,13 @@ android/local.properties
 android/build/
 android/app/build/
 android/app/src/main/assets/public/
+ios/DerivedData/
+ios/App/build/
+ios/App/App/public/
+ios/App/Pods/
+ios/App/CapApp-SPM/.build/
+ios/App/CapApp-SPM/.swiftpm/
+ios/**/xcuserdata/
 .DS_Store
 
 mock-evidence/

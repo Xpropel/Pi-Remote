@@ -242,6 +242,8 @@ import {
   sessionFileRow,
   upsertSortedSessionRow,
   wsUrl,
+  removeActiveToolCall,
+  upsertActiveToolCall,
 } from "./relayHelpers"
 import {
   eventHasContentEnvelope,
@@ -659,6 +661,7 @@ export function useRelay() {
   const [failurePulse, setFailurePulse] = useState(false)
   const { transcript, dispatch } = useRelayTranscriptBatch()
   const [terminalItems, setTerminalItems] = useState<TerminalItem[]>([])
+  const [activeToolCalls, setActiveToolCalls] = useState<Array<{ id: string; name: string; command?: string }>>([])
   const [terminalMetaRevision, setTerminalMetaRevision] = useState(0)
   const terminalPendingRef = useRef<TerminalEvent[]>([])
   const terminalTimerRef = useRef<number | null>(null)
@@ -728,6 +731,7 @@ export function useRelay() {
   const settleTerminalsNow = useCallback(() => {
     flushTerminalUpdates()
     setTerminalItems((cur) => settleTerminalItems(cur, Date.now()))
+    setActiveToolCalls([])
   }, [flushTerminalUpdates])
   const resetTerminals = useCallback(() => {
     if (terminalTimerRef.current !== null) { window.clearTimeout(terminalTimerRef.current); terminalTimerRef.current = null }
@@ -738,6 +742,7 @@ export function useRelay() {
     terminalHistoryIdsRef.current.clear()
     terminalHistoryPendingRef.current = false
     setTerminalItems([])
+    setActiveToolCalls([])
   }, [])
   useEffect(() => () => { if (terminalTimerRef.current !== null) window.clearTimeout(terminalTimerRef.current); terminalPendingRef.current = [] }, [])
 
@@ -1392,8 +1397,17 @@ export function useRelay() {
         case "message_update": {
           const assistantMessageEvent = (event.assistantMessageEvent || {}) as AssistantEvent
           dispatch({ type: "message-update", event: assistantMessageEvent })
-          if (assistantMessageEvent.type === "thinking_start" || assistantMessageEvent.type === "thinking_delta") setActivity("正在思考")
-          if (assistantMessageEvent.type === "thinking_end") setActivity("正在输出")
+          if (assistantMessageEvent.type === "thinking_start" || assistantMessageEvent.type === "thinking_delta") {
+            setActivity("正在思考")
+          } else if (
+            assistantMessageEvent.type === "thinking_end" ||
+            assistantMessageEvent.type === "text_start" ||
+            assistantMessageEvent.type === "text_delta" ||
+            assistantMessageEvent.type === "toolcall_start" ||
+            assistantMessageEvent.type === "toolcall_delta"
+          ) {
+            setActivity((prev) => (prev === "正在思考" || !prev ? "正在输出" : prev))
+          }
           // 用户停止 / reason=aborted 不是出错；error 字段实际可能是整条助手消息，取它的 errorMessage
           if (assistantMessageEvent.type === "error" && !stopRequestedRef.current && assistantMessageEvent.reason !== "aborted") {
             turnErrorRef.current = true
@@ -1420,17 +1434,26 @@ export function useRelay() {
             }
             setBusy(false)
             setActivity("")
+            setActiveToolCalls([])
           }
           break
         }
-        case "tool_execution_start":
+        case "tool_execution_start": {
           applyTerminalEventNow(event as TerminalEvent)
+          const callId = String(event.toolCallId || "")
+          const callName = String(event.toolName || "")
+          const argsRec = isRecord(event.args) ? event.args : null
+          setActivity((prev) => (prev === "正在思考" ? "正在输出" : prev))
+          if (callId || callName) {
+            setActiveToolCalls((prev) => upsertActiveToolCall(prev, callId, callName, argsRec))
+          }
           dispatch({
             type: "tool",
-            id: String(event.toolCallId || ""),
-            patch: { name: String(event.toolName || ""), input: isRecord(event.args) ? event.args : undefined, state: "input-streaming" },
+            id: callId,
+            patch: { name: callName, input: argsRec ?? undefined, state: "input-streaming" },
           })
           break
+        }
         case "tool_execution_update": {
           const terminalId = typeof event.toolCallId === "string" ? event.toolCallId : ""
           if (isTerminalToolName(event.toolName) || (terminalId && terminalIdsRef.current.has(terminalId))) {
@@ -1443,10 +1466,14 @@ export function useRelay() {
           })
           break
         }
-        case "tool_execution_end":
+        case "tool_execution_end": {
           applyTerminalEventNow(event as TerminalEvent)
-          dispatch({ type: "tool", id: String(event.toolCallId || ""), patch: toolExecutionEndPatch(event) })
+          const endId = String(event.toolCallId || "")
+          const endName = String(event.toolName || "")
+          setActiveToolCalls((prev) => removeActiveToolCall(prev, endId, endName))
+          dispatch({ type: "tool", id: endId, patch: toolExecutionEndPatch(event) })
           break
+        }
         case "agent_start":
         case "turn_start":
           // Working 完成态到下一回合开始为止；仍有未结束子智能体时跨回合保留。
@@ -4931,6 +4958,8 @@ export function useRelay() {
     taskList,
     /** 终端胶囊派生条目：tool_execution_* 事件驱动，只认 bash/powershell。 */
     terminalItems,
+    /** 当前正在执行的全部工具/脚本条目（tool_execution_start → end）。 */
+    activeToolCalls,
     /** agent_state 全量快照；没有生产者时保持空数组，胶囊行不渲染。 */
     agentState,
     model,

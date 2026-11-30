@@ -85,6 +85,26 @@ function findBuildTool(sdkRoot, toolName) {
   return "";
 }
 
+function syncAndroidGradleVersion(version) {
+  const gradlePath = path.join(ANDROID_DIR, "app", "build.gradle");
+  if (!fs.existsSync(gradlePath)) return;
+  const match = /^(\d+)\.(\d+)\.(\d+)/.exec(String(version || "").trim());
+  if (!match) return;
+  const major = Number(match[1]);
+  const minor = Number(match[2]);
+  const patch = Number(match[3]);
+  const versionCode = major * 10000 + minor * 100 + patch;
+  const versionName = `${major}.${minor}.${patch}`;
+  const raw = fs.readFileSync(gradlePath, "utf8");
+  const updated = raw
+    .replace(/(versionCode\s+)\d+/, `$1${versionCode}`)
+    .replace(/(versionName\s+")[^"]+(")/, `$1${versionName}$2`);
+  if (updated !== raw) {
+    fs.writeFileSync(gradlePath, updated, "utf8");
+    console.log(`Synced android/app/build.gradle -> versionName="${versionName}", versionCode=${versionCode}`);
+  }
+}
+
 function main() {
   const isRelease = process.argv.includes("--release");
   const skipUi = process.argv.includes("--skip-ui");
@@ -96,6 +116,7 @@ function main() {
 
   const pkg = JSON.parse(fs.readFileSync(path.join(ROOT, "package.json"), "utf8"));
   const version = pkg.version || "0.0.0";
+  syncAndroidGradleVersion(version);
 
   console.log("[1/5] Generating PWA & Android icons...");
   runOrFail(process.execPath, [path.join(ROOT, "scripts", "generate-app-icons.mjs")], { cwd: ROOT });

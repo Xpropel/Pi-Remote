@@ -1,8 +1,10 @@
 package com.piremote.app;
 
+import android.content.Context;
 import android.os.Bundle;
 import android.view.View;
 import android.view.ViewGroup;
+import android.view.inputmethod.InputMethodManager;
 import android.webkit.WebSettings;
 import android.webkit.WebView;
 import androidx.core.graphics.Insets;
@@ -11,8 +13,13 @@ import androidx.core.view.WindowInsetsCompat;
 import com.getcapacitor.BridgeActivity;
 
 public class MainActivity extends BridgeActivity {
+    private final Runnable resyncInsetsFastRunnable = this::syncSafeInsets;
+    private final Runnable resyncInsetsSettledRunnable = this::syncSafeInsets;
+
     @Override
     protected void onCreate(Bundle savedInstanceState) {
+        registerPlugin(PiLiveUpdatePlugin.class);
+        registerPlugin(PiFileSaverPlugin.class);
         super.onCreate(savedInstanceState);
         applySafeInsets();
     }
@@ -23,22 +30,134 @@ public class MainActivity extends BridgeActivity {
         configureWebView();
     }
 
+    @Override
+    public void onResume() {
+        super.onResume();
+        scheduleInsetResync();
+    }
+
+    @Override
+    public void onStop() {
+        View root = findViewById(android.R.id.content);
+        if (root != null) {
+            InputMethodManager imm = (InputMethodManager) getSystemService(Context.INPUT_METHOD_SERVICE);
+            if (imm != null && root.getWindowToken() != null) {
+                imm.hideSoftInputFromWindow(root.getWindowToken(), 0);
+            }
+            WindowInsetsCompat current = ViewCompat.getRootWindowInsets(root);
+            if (current != null) {
+                Insets sysBars = current.getInsets(WindowInsetsCompat.Type.systemBars());
+                if (root.getPaddingBottom() != sysBars.bottom) {
+                    root.setPadding(sysBars.left, sysBars.top, sysBars.right, sysBars.bottom);
+                    root.requestLayout();
+                }
+            }
+            resetContentChildHeight(root);
+        }
+        super.onStop();
+    }
+
+    @Override
+    public void onWindowFocusChanged(boolean hasFocus) {
+        super.onWindowFocusChanged(hasFocus);
+        if (hasFocus) {
+            scheduleInsetResync();
+        }
+    }
+
+    @Override
+    public void onDestroy() {
+        View root = findViewById(android.R.id.content);
+        if (root != null) {
+            root.removeCallbacks(resyncInsetsFastRunnable);
+            root.removeCallbacks(resyncInsetsSettledRunnable);
+        }
+        super.onDestroy();
+    }
+
     /**
-     * Android 15 (API 35) enforces edge-to-edge by default; apply systemBars + IME
-     * insets directly onto the WebView root container so the status bar, gesture bar,
-     * and soft keyboard never overlap the Pi-Remote header, composer, or PTY touch bar.
+     * Android 15+ enforces edge-to-edge by default; apply systemBars + active IME insets
+     * directly onto the root container. Explicitly gate IME bottom inset on
+     * `isVisible(Type.ime())` and re-sync on resume/focus so returning from another app
+     * after the OS dismissed the soft keyboard never leaves a stale black void at the bottom.
      */
     private void applySafeInsets() {
         View root = findViewById(android.R.id.content);
         if (root == null) return;
         ViewCompat.setOnApplyWindowInsetsListener(root, (view, windowInsets) -> {
-            Insets insets = windowInsets.getInsets(
-                WindowInsetsCompat.Type.systemBars() | WindowInsetsCompat.Type.ime()
-            );
-            view.setPadding(insets.left, insets.top, insets.right, insets.bottom);
+            applyInsetsToView(view, windowInsets);
             return WindowInsetsCompat.CONSUMED;
         });
         ViewCompat.requestApplyInsets(root);
+    }
+
+    private void applyInsetsToView(View view, WindowInsetsCompat windowInsets) {
+        Insets sysBars = windowInsets.getInsets(WindowInsetsCompat.Type.systemBars());
+        boolean imeVisible = windowInsets.isVisible(WindowInsetsCompat.Type.ime());
+        Insets ime = imeVisible ? windowInsets.getInsets(WindowInsetsCompat.Type.ime()) : Insets.NONE;
+        int bottom = Math.max(sysBars.bottom, ime.bottom);
+        boolean changed = resetContentChildHeight(view);
+        if (
+            view.getPaddingLeft() != sysBars.left
+                || view.getPaddingTop() != sysBars.top
+                || view.getPaddingRight() != sysBars.right
+                || view.getPaddingBottom() != bottom
+        ) {
+            view.setPadding(sysBars.left, sysBars.top, sysBars.right, bottom);
+            changed = true;
+        }
+        if (changed) {
+            view.requestLayout();
+            if (getBridge() != null && getBridge().getWebView() != null) {
+                getBridge().getWebView().requestLayout();
+            }
+        }
+    }
+
+    /**
+     * Capacitor's Keyboard plugin (`resizeOnFullScreen: true`) mutates the height of
+     * `android.R.id.content`'s child `CoordinatorLayout` to a hardcoded pixel value when the IME
+     * animates in, and fails to reset it to `MATCH_PARENT` when the OS dismisses the IME while the
+     * app is backgrounded — leaving a permanent black void at the bottom upon returning.
+     * Because `MainActivity` already applies exact `systemBars` + active `ime` padding on
+     * `android.R.id.content`, keeping the child `CoordinatorLayout` at `MATCH_PARENT` prevents the
+     * stale pixel height leak completely.
+     */
+    private boolean resetContentChildHeight(View root) {
+        if (!(root instanceof ViewGroup)) return false;
+        ViewGroup vg = (ViewGroup) root;
+        if (vg.getChildCount() == 0) return false;
+        View child = vg.getChildAt(0);
+        if (child == null) return false;
+        ViewGroup.LayoutParams lp = child.getLayoutParams();
+        if (lp != null && lp.height != ViewGroup.LayoutParams.MATCH_PARENT) {
+            lp.height = ViewGroup.LayoutParams.MATCH_PARENT;
+            child.setLayoutParams(lp);
+            child.requestLayout();
+            return true;
+        }
+        return false;
+    }
+
+    private void syncSafeInsets() {
+        View root = findViewById(android.R.id.content);
+        if (root == null) return;
+        resetContentChildHeight(root);
+        WindowInsetsCompat current = ViewCompat.getRootWindowInsets(root);
+        if (current != null) {
+            applyInsetsToView(root, current);
+        }
+        ViewCompat.requestApplyInsets(root);
+    }
+
+    private void scheduleInsetResync() {
+        View root = findViewById(android.R.id.content);
+        if (root == null) return;
+        syncSafeInsets();
+        root.removeCallbacks(resyncInsetsFastRunnable);
+        root.removeCallbacks(resyncInsetsSettledRunnable);
+        root.postDelayed(resyncInsetsFastRunnable, 140L);
+        root.postDelayed(resyncInsetsSettledRunnable, 350L);
     }
 
     private void configureWebView() {

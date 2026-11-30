@@ -85,6 +85,7 @@ export function PiLoginCard({
     <form
       data-pi-login-card={state}
       aria-label="连接 Pi-Remote"
+      noValidate
       onSubmit={(event) => {
         event.preventDefault()
         if (live && ready && !connecting) onSubmit?.()
@@ -163,7 +164,7 @@ export function PiLoginCard({
             <input
               id={serverInputId}
               data-cw-id="pi-login-server-input"
-              type="url"
+              type="text"
               inputMode="url"
               autoCapitalize="none"
               autoCorrect="off"

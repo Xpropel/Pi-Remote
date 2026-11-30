@@ -100,6 +100,8 @@ export function PiComposerStatusRow({
     context != null && context.trusted && context.percent >= CONTEXT_WARN_PERCENT ? (
       <PiContextRing percent={context.percent} trusted showLabel size={phone ? 16 : 14} className={C_SECONDARY} />
     ) : null
+  const hasVisibleContent = Boolean(delivery || note || device || branch || extra.length > 0 || trailing || ring || running || copy != null)
+  if (phone && !isStatic && !hasVisibleContent) return null
   const row = (
     <div
       data-slot="pi-composer-status-row"

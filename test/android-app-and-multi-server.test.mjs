@@ -12,13 +12,30 @@ import {
   loadSavedServers,
   parseRelayInput,
   readActiveRelayUrl,
+  relayHttpBaseFromUrl,
   removeServerProfile,
   resolveRelayDisplayHost,
   resolveRelayWsUrl,
   saveServerProfile,
   writeActiveRelayUrl,
 } from "../ui/src/relay/relayEndpoint.ts";
+import { fetchRelayHealthVersion } from "../ui/src/pi/settings/pages/aboutData.ts";
 import { resolveAndroidBackAction } from "../ui/src/platform/android.ts";
+import {
+  deriveLiveUpdatePayload,
+  extractLatestLiveSnippet,
+  formatContextRing,
+  readAndroidLiveUpdateEnabled,
+  sanitizeCardText,
+  sanitizeEnglishLiveText,
+  selectThreeTaskNodes,
+  writeAndroidLiveUpdateEnabled,
+} from "../ui/src/platform/liveActivity.ts";
+import {
+  compactThinkingLabel,
+  resolveProviderBrand,
+  SUPPORTED_PROVIDER_BRANDS,
+} from "../ui/src/components/pi/composer/providerBrand.ts";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const ROOT = path.resolve(__dirname, "..");
@@ -135,6 +152,21 @@ test("resolveRelayWsUrl & resolveRelayDisplayHost differentiate Web same-origin 
   );
 });
 
+test("relayHttpBaseFromUrl and fetchRelayHealthVersion probe the remote relay origin on Android", async () => {
+  assert.equal(relayHttpBaseFromUrl("ws://139.196.158.121:7002/"), "http://139.196.158.121:7002");
+  assert.equal(relayHttpBaseFromUrl("wss://relay.example.com/sub/"), "https://relay.example.com/sub");
+  assert.equal(relayHttpBaseFromUrl(""), "");
+  assert.equal(relayHttpBaseFromUrl("javascript:alert(1)"), "");
+
+  let fetchedUrl = "";
+  const info = await fetchRelayHealthVersion(async (url) => {
+    fetchedUrl = String(url);
+    return { ok: true, json: async () => ({ ok: true, version: "2.2.0", proto: 4 }) };
+  }, "http://139.196.158.121:7002");
+  assert.equal(fetchedUrl, "http://139.196.158.121:7002/healthz");
+  assert.deepEqual(info, { version: "2.2.0", proto: 4 });
+});
+
 test("resolveAndroidBackAction peels overlays, sub-views, panes, and phone chat before exiting", () => {
   const base = {
     hasPairEntry: false,
@@ -181,8 +213,21 @@ test("Capacitor Android config, manifest, MainActivity, and PWA assets meet secu
     path.join(ROOT, "android", "app", "src", "main", "java", "com", "piremote", "app", "MainActivity.java"),
     "utf8",
   );
-  assert.match(mainAct, /WindowInsetsCompat\.Type\.systemBars\(\)\s*\|\s*WindowInsetsCompat\.Type\.ime\(\)/);
+  assert.match(mainAct, /WindowInsetsCompat\.Type\.systemBars\(\)/);
+  assert.match(mainAct, /WindowInsetsCompat\.Type\.ime\(\)/);
+  assert.match(mainAct, /windowInsets\.isVisible\(WindowInsetsCompat\.Type\.ime\(\)\)/);
+  assert.match(mainAct, /public void onResume\(\)/);
+  assert.match(mainAct, /public void onStop\(\)/);
+  assert.match(mainAct, /public void onWindowFocusChanged\(boolean hasFocus\)/);
+  assert.match(mainAct, /resetContentChildHeight/);
   assert.match(mainAct, /MIXED_CONTENT_ALWAYS_ALLOW/);
+
+  const mobileVp = fs.readFileSync(
+    path.join(ROOT, "ui", "src", "mobile", "useMobileViewport.ts"),
+    "utf8",
+  );
+  assert.match(mobileVp, /visibilitychange/);
+  assert.match(mobileVp, /!isTextInput\(document\.activeElement\)/);
 
   // PWA manifest & PNG icons exist with valid PNG headers
   const pwa = JSON.parse(fs.readFileSync(path.join(ROOT, "ui", "public", "manifest.webmanifest"), "utf8"));
@@ -198,4 +243,450 @@ test("Capacitor Android config, manifest, MainActivity, and PWA assets meet secu
     const buf = fs.readFileSync(path.join(ROOT, rel));
     assert.ok(buf.subarray(0, 8).equals(PNG_SIG), `${rel} must be a valid PNG`);
   }
+});
+
+test("Android 16 Live Updates / Fluid Cloud produces 4-state English capsules, 3-node task cards, live thinking context, and API 36 native service", () => {
+  const HAS_CJK = /[\u3400-\u9fff\uf900-\ufaff]/;
+  const assertEnglishChip = (payload) => {
+    assert.ok(payload.chip, "Payload must include a capsule chip");
+    assert.equal(HAS_CJK.test(payload.chip), false, `Chip must be strictly English: ${payload.chip}`);
+    assert.equal(payload.chip.endsWith("."), false, `Chip must not have trailing dots: ${payload.chip}`);
+  };
+  const assertAllEnglish = (payload) => {
+    for (const field of [payload.chip, payload.title, payload.detail]) {
+      if (field) assert.equal(HAS_CJK.test(field), false, `Must contain zero CJK chars: ${field}`);
+    }
+  };
+
+  assert.equal(sanitizeEnglishLiveText("正在思考 bash 工具", "Thinking"), "bash");
+  assert.equal(sanitizeEnglishLiveText("纯中文标题", "Worked"), "Worked");
+  assert.equal(sanitizeCardText("  `npm test` **done** \n ", "Fallback"), "npm test done");
+  assert.equal(extractLatestLiveSnippet("Line one\n- **Second line**"), "Second line");
+
+  // Default enabled preference store
+  const store = memStorage();
+  assert.equal(readAndroidLiveUpdateEnabled(store), true);
+  writeAndroidLiveUpdateEnabled(false, store);
+  assert.equal(readAndroidLiveUpdateEnabled(store), false);
+
+  // 1. Working (model busy, NOT thinking, NOT running a script)
+  const working = deriveLiveUpdatePayload({
+    authed: true,
+    roomId: "room-1",
+    busy: true,
+    activity: "正在输出",
+    runningToolName: "",
+    liveThinkingActive: false,
+    dialogsCount: 0,
+    hasUiPrompt: false,
+    // Even if room.lastEvent still holds a stale tool_execution_start, explicit runningToolName: "" wins!
+    rooms: [{ id: "room-1", online: true, busy: true, lastEvent: { type: "tool_execution_start", toolName: "bash" } }],
+  });
+  assert.equal(working.payload.phase, "working");
+  assert.equal(working.payload.chip, "Working");
+  assert.equal(working.payload.title, "Working");
+  assert.equal(working.payload.detail, "Generating response");
+  assertAllEnglish(working.payload);
+
+  const compactingWorking = deriveLiveUpdatePayload({
+    authed: true,
+    roomId: "",
+    busy: true,
+    activity: "正在压缩上下文",
+    runningToolName: "",
+    dialogsCount: 0,
+    hasUiPrompt: false,
+    rooms: [],
+  });
+  assert.equal(compactingWorking.payload.phase, "working");
+  assert.equal(compactingWorking.payload.chip, "Working");
+  assert.equal(compactingWorking.payload.detail, "Compacting context");
+  assertAllEnglish(compactingWorking.payload);
+
+  // 2. Thinking (model actively reasoning inside thinking block) -> shows live thinking excerpt when no task list
+  const thinkingLive = deriveLiveUpdatePayload({
+    authed: true,
+    roomId: "room-1",
+    busy: true,
+    activity: "正在思考",
+    runningToolName: "",
+    liveThinkingActive: true,
+    liveThinkingText: "Step 1: check insets\nStep 2: verify ColorOS 17 card slots",
+    dialogsCount: 0,
+    hasUiPrompt: false,
+    rooms: [{ id: "room-1", online: true, busy: true }],
+  });
+  assert.equal(thinkingLive.payload.phase, "thinking");
+  assert.equal(thinkingLive.payload.chip, "Thinking");
+  assert.equal(thinkingLive.payload.title, "Thinking");
+  assert.equal(thinkingLive.payload.detail, "Step 2: verify ColorOS 17 card slots");
+  assertEnglishChip(thinkingLive.payload);
+
+  // 3. Running (waiting for script / tool execution)
+  const runningBash = deriveLiveUpdatePayload({
+    authed: true,
+    roomId: "room-1",
+    busy: true,
+    runningToolName: "bash",
+    runningToolCommand: "npm run build:android",
+    liveThinkingActive: true,
+    dialogsCount: 0,
+    hasUiPrompt: false,
+    rooms: [{ id: "room-1", online: true, busy: true }],
+  });
+  assert.equal(runningBash.payload.phase, "running");
+  assert.equal(runningBash.payload.chip, "Running");
+  assert.equal(runningBash.payload.detail, "bash · npm run build:android");
+  assertAllEnglish(runningBash.payload);
+
+  // Room-summary fallback when runningToolName is omitted
+  const runningFromSummary = deriveLiveUpdatePayload({
+    authed: true,
+    roomId: "room-1",
+    busy: true,
+    dialogsCount: 0,
+    hasUiPrompt: false,
+    rooms: [{ id: "room-1", online: true, busy: true, lastEvent: { type: "tool_start", toolName: "bash" } }],
+  });
+  assert.equal(runningFromSummary.payload.phase, "running");
+  assert.equal(runningFromSummary.payload.chip, "Running");
+  assert.equal(runningFromSummary.payload.detail, "Running bash");
+  assertAllEnglish(runningFromSummary.payload);
+
+  const runningChineseTool = deriveLiveUpdatePayload({
+    authed: true,
+    roomId: "room-1",
+    busy: true,
+    dialogsCount: 0,
+    hasUiPrompt: false,
+    rooms: [{ id: "room-1", online: true, busy: true, lastEvent: { type: "tool_start", toolName: "中文工具" } }],
+  });
+  assert.equal(runningChineseTool.payload.phase, "running");
+  assert.equal(runningChineseTool.payload.chip, "Running");
+  assert.equal(runningChineseTool.payload.detail, "Running script");
+  assertAllEnglish(runningChineseTool.payload);
+
+  // 4. 3-Node Task List Selection (Done / Active / Upcoming) + Task Overlay on expanded card
+  const midTasks = selectThreeTaskNodes([
+    { id: "1", content: "Read MainActivity.java", status: "completed" },
+    { id: "2", content: "Fix IME bottom void", status: "completed" },
+    { id: "3", content: "Update Fluid Cloud card", activeForm: "Updating Fluid Cloud card", status: "in_progress" },
+    { id: "4", content: "Build debug APK", status: "pending" },
+    { id: "5", content: "Verify on OnePlus", status: "pending" },
+  ]);
+  assert.ok(midTasks);
+  assert.deepEqual(midTasks.lines, [
+    "✓ Fix IME bottom void",
+    "▸ Updating Fluid Cloud card",
+    "○ Build debug APK",
+  ]);
+  assert.equal(midTasks.completed, 2);
+  assert.equal(midTasks.total, 5);
+  assert.equal(midTasks.allComplete, false);
+  assert.ok(midTasks.progress > 40 && midTasks.progress < 60);
+
+  // Start of task list (0 completed -> active + next 2 pending)
+  const startTasks = selectThreeTaskNodes([
+    { id: "1", content: "Inspect logs", status: "in_progress" },
+    { id: "2", content: "Patch service", status: "pending" },
+    { id: "3", content: "Run tests", status: "pending" },
+  ]);
+  assert.deepEqual(startTasks?.lines, ["▸ Inspect logs", "○ Patch service", "○ Run tests"]);
+
+  // All tasks completed
+  const allDoneTasks = selectThreeTaskNodes([
+    { id: "1", content: "Inspect logs", status: "completed" },
+    { id: "2", content: "Patch service", status: "completed" },
+    { id: "3", content: "Run tests", status: "completed" },
+  ]);
+  assert.equal(allDoneTasks?.progress, 100);
+  assert.equal(allDoneTasks?.allComplete, true);
+  assert.deepEqual(allDoneTasks?.lines, ["✓ Inspect logs", "✓ Patch service", "✓ Run tests"]);
+
+  const withTasks = deriveLiveUpdatePayload({
+    authed: true,
+    roomId: "room-1",
+    busy: true,
+    sessionTitle: "Say hello in one short sentence",
+    modelProvider: "deepseek",
+    modelId: "deepseek-v4.1-flash-1017",
+    contextPercent: 0.24,
+    runningToolName: "",
+    liveThinkingActive: true,
+    liveThinkingText: "Evaluating ColorOS 17 card slots",
+    taskList: [
+      { id: "1", content: "Fix IME bottom void", status: "completed" },
+      { id: "2", content: "Update Fluid Cloud card", status: "in_progress" },
+      { id: "3", content: "Verify on OnePlus", status: "pending" },
+    ],
+    dialogsCount: 0,
+    hasUiPrompt: false,
+    rooms: [{ id: "room-1", online: true, busy: true }],
+  });
+  assert.equal(withTasks.payload.phase, "thinking");
+  assert.equal(withTasks.payload.chip, "Thinking");
+  assert.equal(withTasks.payload.sessionTitle, "Say hello in one short sentence");
+  assert.equal(withTasks.payload.modelProvider, "deepseek");
+  assert.equal(withTasks.payload.modelId, "deepseek-v4.1-flash-1017");
+  assert.equal(withTasks.payload.contextPercent, 24);
+  assert.equal(withTasks.payload.activeTask, "▸ Update Fluid Cloud card");
+  assert.equal(withTasks.payload.liveActivityText, "Evaluating ColorOS 17 card slots");
+  assert.equal(withTasks.payload.title, "Thinking · 1/3");
+  assert.deepEqual(withTasks.payload.taskLines, [
+    "✓ Fix IME bottom void",
+    "▸ Update Fluid Cloud card",
+    "○ Verify on OnePlus",
+  ]);
+  assert.equal(withTasks.payload.taskCompleted, 1);
+  assert.equal(withTasks.payload.taskTotal, 3);
+  assert.equal(formatContextRing(0.24), "◔ 24%");
+  assert.equal(formatContextRing(0.55), "◑ 55%");
+  assert.equal(formatContextRing(0.8), "◕ 80%");
+  assert.equal(formatContextRing(0.95), "● 95%");
+  assert.equal(resolveProviderBrand("custom", "deepseek-v4.1-flash-1017"), "deepseek");
+  assert.equal(resolveProviderBrand("anthropic", "claude-sonnet-4-5"), "anthropic");
+  assert.equal(resolveProviderBrand("", "glm-5.3"), "zhipu");
+  assert.equal(resolveProviderBrand("", "qwen4-max"), "qwen");
+  assert.equal(compactThinkingLabel("medium"), "Med");
+  assert.equal(compactThinkingLabel("xhigh"), "Max");
+
+  // Waiting for confirmation outranks active states
+  const waiting = deriveLiveUpdatePayload({
+    authed: true,
+    roomId: "room-1",
+    busy: true,
+    runningToolName: "bash",
+    dialogsCount: 1,
+    hasUiPrompt: false,
+    rooms: [{ id: "room-1", online: true, busy: true }],
+  });
+  assert.equal(waiting.payload.phase, "waiting");
+  assert.equal(waiting.payload.chip, "Confirm");
+  assertAllEnglish(waiting.payload);
+
+  // 5. Completed turn emits Worked once and deduplicates on replay
+  const done = deriveLiveUpdatePayload({
+    authed: true,
+    roomId: "room-1",
+    busy: false,
+    dialogsCount: 0,
+    hasUiPrompt: false,
+    rooms: [{ id: "room-1", online: true, busy: false }],
+    turnEnd: { seq: 5, at: 1700000000000, roomId: "room-1", error: false },
+  });
+  assert.equal(done.payload.phase, "done");
+  assert.equal(done.payload.chip, "Worked");
+  assert.equal(done.payload.title, "Worked");
+  assertAllEnglish(done.payload);
+
+  const replayed = deriveLiveUpdatePayload({
+    authed: true,
+    roomId: "room-1",
+    busy: false,
+    dialogsCount: 0,
+    hasUiPrompt: false,
+    rooms: [{ id: "room-1", online: true, busy: false }],
+    turnEnd: { seq: 5, at: 1700000000000, roomId: "room-1", error: false },
+    lastAnnouncedTurnKey: done.turnKey,
+  });
+  assert.equal(replayed.payload.phase, "idle");
+
+  // Error turn
+  const failed = deriveLiveUpdatePayload({
+    authed: true,
+    roomId: "room-1",
+    busy: false,
+    dialogsCount: 0,
+    hasUiPrompt: false,
+    rooms: [],
+    turnEnd: { seq: 6, at: 1700000001000, roomId: "room-1", error: true },
+  });
+  assert.equal(failed.payload.phase, "error");
+  assert.equal(failed.payload.chip, "Failed");
+  assertAllEnglish(failed.payload);
+
+  // Android 16 (API 36) manifest, gradle, service & Capacitor plugin wiring
+  const varsGradle = fs.readFileSync(path.join(ROOT, "android", "variables.gradle"), "utf8");
+  assert.match(varsGradle, /compileSdkVersion\s*=\s*36/);
+  assert.match(varsGradle, /targetSdkVersion\s*=\s*36/);
+
+  const manifest = fs.readFileSync(path.join(ROOT, "android", "app", "src", "main", "AndroidManifest.xml"), "utf8");
+  assert.match(manifest, /android\.permission\.POST_PROMOTED_NOTIFICATIONS/);
+  assert.match(manifest, /android\.permission\.FOREGROUND_SERVICE_DATA_SYNC/);
+  assert.match(manifest, /android\.permission\.REQUEST_IGNORE_BATTERY_OPTIMIZATIONS/);
+  assert.match(manifest, /android:name="\.LiveUpdateService"/);
+
+  const liveActivityTs = fs.readFileSync(path.join(ROOT, "ui", "src", "platform", "liveActivity.ts"), "utf8");
+  assert.match(liveActivityTs, /function wrapNativePlugin\(/);
+  assert.match(liveActivityTs, /cachedPlugin\s*=\s*wrapNativePlugin\(raw\)/);
+
+  const serviceJava = fs.readFileSync(
+    path.join(ROOT, "android", "app", "src", "main", "java", "com", "piremote", "app", "LiveUpdateService.java"),
+    "utf8",
+  );
+  assert.match(serviceJava, /setShortCriticalText/);
+  assert.match(serviceJava, /android\.requestPromotedOngoing/);
+  assert.match(serviceJava, /ProgressStyle/);
+  assert.match(serviceJava, /setProgressIndeterminate\(true\)/);
+  assert.match(serviceJava, /R\.drawable\.ic_stat_pi_word/);
+  assert.match(serviceJava, /"Working"/);
+  assert.match(serviceJava, /"Thinking"/);
+  assert.match(serviceJava, /"Running"/);
+  assert.match(serviceJava, /"Worked"/);
+  assert.match(serviceJava, /EXTRA_SESSION_TITLE/);
+  assert.match(serviceJava, /EXTRA_MODEL_ID/);
+  assert.match(serviceJava, /EXTRA_CONTEXT_PERCENT/);
+  assert.match(serviceJava, /EXTRA_ACTIVE_TASK/);
+  assert.match(serviceJava, /EXTRA_LIVE_ACTIVITY/);
+  assert.match(serviceJava, /EXTRA_TASK_LINES/);
+  assert.match(serviceJava, /ProviderBrandBitmap\.iconFor/);
+  assert.equal(/tickRunnable/.test(serviceJava), false, "LiveUpdateService must not rapidly re-post notifications");
+  assert.equal(HAS_CJK.test(serviceJava), false, "LiveUpdateService.java must contain zero Chinese characters");
+
+  const turnParts = fs.readFileSync(
+    path.join(ROOT, "ui", "src", "components", "pi", "conversation", "PiTurnParts.tsx"),
+    "utf8",
+  );
+  assert.equal(/\bgap-8\b/.test(turnParts), false, "Phone reply action icons must not use wide 32px gap-8");
+  assert.match(turnParts, /phone\s*\?\s*"gap-1\.5"\s*:\s*"gap-1"/, "Phone reply action icons must use tight gap-1.5");
+
+  const transcriptContainer = fs.readFileSync(
+    path.join(ROOT, "ui", "src", "pi", "containers", "TranscriptContainer.tsx"),
+    "utf8",
+  );
+  assert.match(transcriptContainer, /foldLong=\{false\}/, "Assistant replies must never be hidden behind fold chevrons");
+
+  const followUpComposer = fs.readFileSync(
+    path.join(ROOT, "ui", "src", "components", "pi", "composer", "PiFollowUpComposer.tsx"),
+    "utf8",
+  );
+  assert.equal(/pi-composer-thinking/.test(followUpComposer), false, "Phone composer must not render a separate thinking pill");
+  assert.match(followUpComposer, /<ProviderIcon\b/, "Phone composer must render official ProviderIcon");
+
+  const providerIconTsx = fs.readFileSync(
+    path.join(ROOT, "ui", "src", "components", "pi", "composer", "ProviderIcon.tsx"),
+    "utf8",
+  );
+  assert.match(providerIconTsx, /@lobehub\/icons-static-svg/, "ProviderIcon must use official SVG brand paths");
+  assert.match(providerIconTsx, /#4D6BFE/, "DeepSeek official cobalt brand color");
+  assert.match(providerIconTsx, /#D97757/, "Claude official terracotta brand color");
+
+  const providerBitmapJava = fs.readFileSync(
+    path.join(ROOT, "android", "app", "src", "main", "java", "com", "piremote", "app", "ProviderBrandBitmap.java"),
+    "utf8",
+  );
+  assert.match(providerBitmapJava, /PathParser\.createPathFromPathData/, "Android brand badge must parse official SVG paths");
+  assert.ok(SUPPORTED_PROVIDER_BRANDS.length >= 40, "Must support 40+ mainstream AI provider brands");
+  for (const brand of SUPPORTED_PROVIDER_BRANDS) {
+    assert.ok(
+      providerIconTsx.includes(`case "${brand}":`),
+      `ProviderIcon.tsx missing official SVG case for "${brand}"`,
+    );
+    assert.ok(
+      providerBitmapJava.includes(`case "${brand}":`),
+      `ProviderBrandBitmap.java missing official SVG case for "${brand}"`,
+    );
+  }
+
+  // Two-stage brand resolution: creator wins over aggregator, gateway fallback works cleanly
+  const brandCases = [
+    ["openai", "gpt-5.4", "openai"],
+    ["custom", "chatgpt-4o-latest", "openai"],
+    ["custom", "o4-mini", "openai"],
+    ["google", "gemini-2.5-pro", "google"],
+    ["anthropic", "claude-opus-4-6", "anthropic"],
+    ["stepfun", "step-3.5-flash", "stepfun"],
+    ["kimi-coding", "kimi-k2.5", "moonshot"],
+    ["minimax-cn", "MiniMax-M2.5", "minimax"],
+    ["volcengine", "doubao-seed-1-6", "doubao"],
+    ["xai", "grok-4", "xai"],
+    ["mistral", "codestral-latest", "mistral"],
+    ["baidu", "ernie-4.5-turbo", "baidu"],
+    ["tencent", "hunyuan-t1", "hunyuan"],
+    ["01-ai", "yi-lightning", "yi"],
+    ["baichuan", "Baichuan4-Turbo", "baichuan"],
+    ["iflytek", "spark-4.0-ultra", "spark"],
+    ["xiaomi", "mimo-v2-flash", "xiaomi"],
+    ["meituan", "longcat-flash-chat", "longcat"],
+    ["internlm", "internlm3-8b-instruct", "internlm"],
+    ["sensenova", "SenseNova-V6-Pro", "sensenova"],
+    ["cohere", "command-a-03-2025", "cohere"],
+    ["perplexity", "sonar-pro", "perplexity"],
+    ["nvidia", "nemotron-ultra-253b", "nvidia"],
+    ["microsoft", "phi-4-reasoning", "microsoft"],
+    ["bedrock", "amazon.nova-pro-v1:0", "amazon"],
+    // Aggregator -> underlying creator priority
+    ["openrouter", "anthropic/claude-sonnet-4", "anthropic"],
+    ["siliconflow", "deepseek-ai/DeepSeek-R1", "deepseek"],
+    ["azure", "gpt-4.1", "openai"],
+    ["bedrock", "us.anthropic.claude-3-7-sonnet", "anthropic"],
+    ["groq", "llama-3.3-70b-versatile", "meta"],
+    ["ollama", "qwen3:32b", "qwen"],
+    // Gateway / runtime fallbacks (and groq != grok, ollama != llama)
+    ["openrouter", "custom-router-model", "openrouter"],
+    ["siliconflow", "custom-model", "siliconcloud"],
+    ["groq", "custom-fast-model", "groq"],
+    ["ollama", "my-local-model", "ollama"],
+    ["github-copilot", "custom-copilot", "github"],
+    ["azure", "my-deployment", "azure"],
+    ["huggingface", "custom-hf", "huggingface"],
+    ["together", "custom-together", "together"],
+    ["fireworks", "custom-fw", "fireworks"],
+    ["cloudflare", "custom-cf", "cloudflare"],
+    ["cerebras", "custom-cb", "cerebras"],
+    ["modelscope", "custom-ms", "modelscope"],
+    ["vllm", "local-served", "vllm"],
+    ["lm-studio", "local-gguf", "lmstudio"],
+    ["deepinfra", "custom-di", "deepinfra"],
+    ["vercel", "gateway-model", "vercel"],
+  ];
+  for (const [prov, mod, expected] of brandCases) {
+    assert.equal(resolveProviderBrand(prov, mod), expected, `resolveProviderBrand(${prov}, ${mod})`);
+  }
+
+  const composerDockTsx = fs.readFileSync(
+    path.join(ROOT, "ui", "src", "components", "pi", "composer", "PiComposerDock.tsx"),
+    "utf8",
+  );
+  assert.match(composerDockTsx, /\\u672a\\u8f7d\\u5165/, "Phone composer dock must suppress lazy-load status note");
+
+  const statusRowTsx = fs.readFileSync(
+    path.join(ROOT, "ui", "src", "components", "pi", "composer", "PiComposerStatusRow.tsx"),
+    "utf8",
+  );
+  assert.match(statusRowTsx, /if \(phone && !isStatic && !hasVisibleContent\) return null/, "Empty phone status row must collapse to null");
+
+  const modelMenuTsx = fs.readFileSync(
+    path.join(ROOT, "ui", "src", "components", "pi", "composer", "PiModelMenu.tsx"),
+    "utf8",
+  );
+  assert.match(modelMenuTsx, /<ProviderIcon\b/, "Phone model sheet rows must display official provider icons");
+
+  const wordXml = path.join(ROOT, "android", "app", "src", "main", "res", "drawable", "ic_stat_pi_word.xml");
+  assert.equal(fs.existsSync(wordXml), true, "Missing static Pi wordmark drawable");
+
+  const phoneAppTsx = fs.readFileSync(path.join(ROOT, "ui", "src", "pi", "containers", "PhoneApp.tsx"), "utf8");
+  assert.match(phoneAppTsx, /!(?:isAndroidNative|isNativeApp)\(\)\s*\?\s*\(\s*<PiLiveCapsule/);
+
+  const mainAct = fs.readFileSync(
+    path.join(ROOT, "android", "app", "src", "main", "java", "com", "piremote", "app", "MainActivity.java"),
+    "utf8",
+  );
+  assert.match(mainAct, /registerPlugin\(PiLiveUpdatePlugin\.class\)/);
+  assert.match(mainAct, /registerPlugin\(PiFileSaverPlugin\.class\)/);
+
+  const fileSaverJava = fs.readFileSync(
+    path.join(ROOT, "android", "app", "src", "main", "java", "com", "piremote", "app", "PiFileSaverPlugin.java"),
+    "utf8",
+  );
+  assert.match(fileSaverJava, /MediaStore\.Downloads\.EXTERNAL_CONTENT_URI/);
+  assert.match(fileSaverJava, /sanitizeFilename/);
+
+  const paneContainer = fs.readFileSync(
+    path.join(ROOT, "ui", "src", "pi", "containers", "PaneContainer.tsx"),
+    "utf8",
+  );
+  assert.match(paneContainer, /isAndroidNative\(\)/);
+  assert.match(paneContainer, /nativeSaveFile\(/);
+  assert.match(paneContainer, /file\.status === "loading"/);
 });

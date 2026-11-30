@@ -23,6 +23,7 @@ import { explainerSideOf, type ExplainerSide } from "./explainerPlacement"
 import { contextWindowLabel, modelExplainerOf, modelFactsLineOf, modelMenuEntriesOf, modelThinkingOptionsOf, type PiModelMenuEntry, type PiModelRow } from "@/pi/model/models"
 import { usePiMenuClose } from "./menuClose"
 import { PiSheetSearch } from "./PiSheetSearch"
+import { ProviderIcon } from "./ProviderIcon"
 import type { CModel } from "./types"
 import {
   C_ERROR,
@@ -886,6 +887,7 @@ function ModelSheetList({
           >
             <ChevronLeft aria-hidden strokeWidth={1.75} className="size-5" />
           </button>
+          <ProviderIcon provider={row.provider} model={row.key || row.name} size={18} />
           <span className={cn(t.main, "min-w-0 truncate font-(--cw-weight-semibold) text-(--cw-text)")}>{row.name}</span>
         </div>
         {facts && <div className={cn("px-1 pb-2", t.sub, C_SECONDARY)}>{facts}</div>}
@@ -1022,6 +1024,7 @@ function ModelSheetList({
                       : undefined
                   }
                 >
+                  <ProviderIcon provider={row.provider} model={row.key || row.name} size={18} />
                   <span className="flex min-w-0 flex-1 flex-col">
                     <span className={cn(t.main, "text-(--cw-text)")}>{row.name}</span>
                   </span>

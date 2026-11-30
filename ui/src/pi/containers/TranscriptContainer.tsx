@@ -343,7 +343,7 @@ export function TranscriptContainer(props: PiContainerProps & { extras?: PiSessi
         subagents={subagents.length > 0 ? subagents : undefined}
         expanded={expanded}
         thinkingSince={thinkingSince}
-        foldLong={!!lazy}
+        foldLong={false}
         autoScroll={autoScroll}
         onStickChange={piTranscriptStick.report}
         onOpenImage={openImage}

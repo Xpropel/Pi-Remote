@@ -366,3 +366,40 @@ export function omitRecordKeyWhen<T>(
   return next
 }
 
+export interface ActiveToolCallItem {
+  id: string
+  name: string
+  command?: string
+}
+
+/** Pure helper: extract concise tool command/path summary and upsert into activeToolCalls. */
+export function upsertActiveToolCall(
+  prev: readonly ActiveToolCallItem[],
+  callId: string,
+  callName: string,
+  argsRec: Record<string, unknown> | null,
+): ActiveToolCallItem[] {
+  if (!callId && !callName) return prev as ActiveToolCallItem[]
+  const rawSummary =
+    (typeof argsRec?.command === "string" && argsRec.command) ||
+    (typeof argsRec?.cmd === "string" && argsRec.cmd) ||
+    (typeof argsRec?.path === "string" && argsRec.path) ||
+    (typeof argsRec?.file_path === "string" && argsRec.file_path) ||
+    (typeof argsRec?.pattern === "string" && argsRec.pattern) ||
+    ""
+  const cmdSummary = rawSummary.replace(/\s+/g, " ").trim().slice(0, 64)
+  const key = callId || callName
+  const filtered = prev.filter((t) => t.id !== key)
+  return [...filtered, { id: key, name: callName, ...(cmdSummary ? { command: cmdSummary } : {}) }]
+}
+
+/** Pure helper: remove a finished tool call from activeToolCalls (returns same ref if unchanged). */
+export function removeActiveToolCall(
+  prev: readonly ActiveToolCallItem[],
+  endId: string,
+  endName: string,
+): ActiveToolCallItem[] {
+  if (!prev.length) return prev as ActiveToolCallItem[]
+  const next = prev.filter((t) => (endId ? t.id !== endId : t.name !== endName))
+  return next.length === prev.length ? (prev as ActiveToolCallItem[]) : next
+}

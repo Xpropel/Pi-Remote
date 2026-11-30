@@ -411,6 +411,8 @@
   color: var(--st-text-3);
   font-size: 12.5px;
   line-height: 1.45;
+  overflow-wrap: anywhere;
+  word-break: break-word;
 }
 
 [data-pi-settings-mobile] .sm-row-control {

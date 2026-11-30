@@ -7,7 +7,7 @@ import { piBytes } from "@/components/pi/shared/format"
 import { compressedImageText, remoteImageRef } from "@/conversation/remoteImage"
 import { piImageSrcOf, usePiTranscriptActions } from "./actions"
 import { PI_COPIED_MS } from "./clipboard"
-import { T_ERROR, T_SECONDARY, TOUCH_44, TOUCH_44_TEXT } from "./styles"
+import { T_ERROR, T_SECONDARY, TOUCH_44_TEXT } from "./styles"
 import type { PiAssistantItem, PiImagePart, PiUserItem } from "@/components/pi/shared/types"
 
 /* ------------------------------------------------------------------ 图片 */
@@ -285,6 +285,10 @@ export function PiUserTurn({
  * 复制 / ↻ 重新回答（只在最后一条）/ … + 灰字相对时间（不展示模型名与 token 标识）。
  * 手机只在回合最后一条常显（修 U-11）；点击区 44（§4.4）。
  */
+/** Compact mobile tap target for reply footer icons: generous vertical reach without overlapping neighbors. */
+const REPLY_TOUCH =
+  "relative after:absolute after:top-1/2 after:left-1/2 after:h-10 after:w-6 after:-translate-x-1/2 after:-translate-y-1/2 after:content-['']"
+
 export function PiReplyActions({
   meta,
   retry = true,
@@ -301,7 +305,7 @@ export function PiReplyActions({
 }) {
   const phone = variant === "phone"
   const isStatic = usePiStatic()
-  const btn = cn(phone && TOUCH_44, "text-(--cw-text-3)")
+  const btn = cn(phone && REPLY_TOUCH, "text-(--cw-text-3)")
   const actions = usePiTranscriptActions()
   // 复制成功后 ✓ 停 1.2 秒（同代码块复制钮）
   const [copiedNow, setCopiedNow] = useState(false)
@@ -338,8 +342,7 @@ export function PiReplyActions({
       data-pi-part="reply-actions"
       className={cn(
         // 左缘往回收 3：钮里 14 的图标和正文左缘对齐（钮 20、图标居中）
-        "mr-(--stream-inset) ml-[calc(var(--stream-inset)_-_3px)] flex items-center",
-        phone ? "gap-6" : "gap-1",
+        "mr-(--stream-inset) ml-[calc(var(--stream-inset)_-_3px)] flex items-center gap-1",
         onHover
           ? // 藏着的行不再撑开回合间距：下边距 −18 和下一回合的 24 折叠成 6，正文到下一张用户卡 6 + 20 + 6 = 32
             cn(
@@ -349,9 +352,7 @@ export function PiReplyActions({
           : "my-(--cw-space-1-5)",
       )}
     >
-      {/* 手机：图标视觉 20、间距 32 → 图标中心相距 52，44×44 点击区之间隔 8（§4.4；B2、R2-B-m5）；
-          钮和灰字之间仍是原来的 24 + 6（灰字不是点击目标），免得灰字被挤到截断 */}
-      <div className={cn("flex shrink-0 items-center", phone ? "gap-8" : "gap-1")}>
+      <div className={cn("flex shrink-0 items-center", phone ? "gap-1.5" : "gap-1")}>
         <GhostIconButton
           size="sm"
           data-cw-id="pi-reply-copy"
@@ -377,7 +378,7 @@ export function PiReplyActions({
         {retry && <GhostIconButton size="sm" label="Regenerate" icon={<RotateCcw />} className={btn} onClick={onRegenerate} />}
         {isStatic && <GhostIconButton size="sm" label="More" icon={<Ellipsis />} className={btn} />}
       </div>
-      {meta ? <span className={cn("ml-1.5 truncate text-(length:--cw-text-sm) leading-(--cw-leading-sm)", T_SECONDARY)}>{meta}</span> : null}
+      {meta ? <span className={cn(phone ? "ml-0.5" : "ml-1.5", "truncate text-(length:--cw-text-sm) leading-(--cw-leading-sm)", T_SECONDARY)}>{meta}</span> : null}
     </div>
   )
 }

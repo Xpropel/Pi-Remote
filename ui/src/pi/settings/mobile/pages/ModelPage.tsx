@@ -9,6 +9,7 @@
  */
 import { useEffect, useMemo, useState } from "react"
 import { Plus, RefreshCw } from "lucide-react"
+import { ProviderIcon } from "@/components/pi/composer/ProviderIcon"
 import { commandErrorText } from "@/pi/containers/cShared"
 import { thinkingLevelZh } from "@/pi/model/models"
 import { useSettings } from "../../SettingsContext.tsx"
@@ -428,6 +429,7 @@ export function ModelPage() {
                     <MobileActionRow
                       title={
                         <span className="sm-provider-head">
+                          <ProviderIcon provider={provider.id} model={provider.name} size={17} style={{ color: "var(--st-text-1)" }} />
                           <span className="sm-provider-name">{provider.name}</span>
                           <MobileStatusLine tone="offline">未连接</MobileStatusLine>
                         </span>
@@ -463,6 +465,7 @@ export function ModelPage() {
                     className="sm-provider-header-row"
                     title={
                       <span className="sm-provider-head">
+                        <ProviderIcon provider={provider.id} model={provider.name} size={17} style={{ color: "var(--st-text-1)" }} />
                         <span className="sm-provider-name">{provider.name}</span>
                         <MobileStatusLine tone={provider.state === "connected" ? "online" : "offline"}>
                           {provider.state === "connected" ? "已连接" : provider.state === "disconnected" ? "未连接" : "状态未知"}
@@ -523,7 +526,12 @@ export function ModelPage() {
                     return (
                       <MobileRow
                         key={model.key}
-                        title={model.label}
+                        title={
+                          <span style={{ display: "inline-flex", alignItems: "center", gap: 7, minWidth: 0 }}>
+                            <ProviderIcon provider={provider.id} model={model.key || model.label} size={16} style={{ color: "var(--st-text-1)" }} />
+                            <span style={{ overflow: "hidden", textOverflow: "ellipsis" }}>{model.label}</span>
+                          </span>
+                        }
                         description={
                           <span className="sm-inline-controls">
                             <select

@@ -110,6 +110,10 @@ export function PiCodeView({ text, lang, wrap, highlightRange, focusKey, classNa
   )
 }
 
+/** 手机端文件工具栏按钮触控热区（32×44，保留足够纵向点击范围且 6 枚按钮横向互不重叠） */
+const TOOLBAR_TOUCH =
+  "relative after:absolute after:top-1/2 after:left-1/2 after:h-11 after:w-8 after:-translate-x-1/2 after:-translate-y-1/2 after:content-['']"
+
 export interface PiFileToolbarProps {
   file: PiFileResult
   variant: "desktop" | "phone"
@@ -204,7 +208,7 @@ export function PiFileToolbar({
           })}
         </nav>
         {!phone && <span className={cn("mr-1 shrink-0 text-(length:--cw-text-sm)", T_SECONDARY)}>{meta}</span>}
-        <span className={cn("flex shrink-0 items-center", phone ? "gap-4" : "gap-1")}>
+        <span className={cn("flex shrink-0 items-center", phone ? "gap-2" : "gap-1")}>
           {onToggleMarkdownPreview && !binary && (
             <GhostIconButton
               data-cw-id="pi-file-markdown-toggle"
@@ -212,7 +216,7 @@ export function PiFileToolbar({
               label={markdownPreview ? "查看源码" : "预览 Markdown"}
               title={markdownPreview ? "查看源码" : "预览 Markdown"}
               icon={markdownPreview ? <Code2 /> : <Eye />}
-              className={cn(phone && TOUCH_44, markdownPreview && "text-(--cw-blue) hover:text-(--cw-blue)")}
+              className={cn(phone && TOOLBAR_TOUCH, markdownPreview && "text-(--cw-blue) hover:text-(--cw-blue)")}
               onClick={onToggleMarkdownPreview}
             />
           )}
@@ -222,7 +226,7 @@ export function PiFileToolbar({
               label="重新拉取文件"
               title="重新拉取文件"
               icon={<RefreshCw />}
-              className={cn(phone && TOUCH_44)}
+              className={cn(phone && TOOLBAR_TOUCH)}
               onClick={onRefresh}
             />
           )}
@@ -233,7 +237,7 @@ export function PiFileToolbar({
               title="打开文件…"
               aria-expanded={openForm}
               icon={<FolderOpen />}
-              className={cn(phone && TOUCH_44)}
+              className={cn(phone && TOOLBAR_TOUCH)}
               onClick={() => {
                 setOpenForm((v) => !v)
                 setDraftPath("")
@@ -246,7 +250,7 @@ export function PiFileToolbar({
             label={copiedPath ? "已复制路径" : "复制路径"}
             title={copiedPath ? "已复制路径" : "复制路径"}
             icon={copiedPath ? <Check /> : <Copy />}
-            className={cn(phone && TOUCH_44, copiedPath && "text-(--cw-green) hover:text-(--cw-green)")}
+            className={cn(phone && TOOLBAR_TOUCH, copiedPath && "text-(--cw-green) hover:text-(--cw-green)")}
             onClick={() => copyFeedback(file.path, "path")}
           />
           <GhostIconButton
@@ -256,10 +260,10 @@ export function PiFileToolbar({
             title={binary ? "二进制或图片文件不支持复制文本" : copiedContent ? "已复制内容" : "复制内容"}
             disabled={binary}
             icon={copiedContent ? <Check /> : <ClipboardCopy />}
-            className={cn(phone && TOUCH_44, copiedContent && "text-(--cw-green) hover:text-(--cw-green)")}
+            className={cn(phone && TOOLBAR_TOUCH, copiedContent && "text-(--cw-green) hover:text-(--cw-green)")}
             onClick={() => copyFeedback(file.text, "content")}
           />
-          <GhostIconButton label="下载文件" title="下载文件" icon={<Download />} className={cn(phone && TOUCH_44)} onClick={onDownload} />
+          <GhostIconButton label="下载文件" title="下载文件" icon={<Download />} className={cn(phone && TOOLBAR_TOUCH)} onClick={onDownload} />
         </span>
       </div>
       {openForm && onOpenPath && (

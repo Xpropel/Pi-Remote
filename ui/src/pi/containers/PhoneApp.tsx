@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState, type CSSProperties } from "react"
+import { useEffect, useMemo, useRef, useState, type CSSProperties } from "react"
 import type { PiTheme } from "@/components/pi/shared/viewport"
 import { MenuItem, MenuSurface } from "@/components/kit"
 import { File, GitCompareArrows, SquareTerminal, Terminal } from "@/components/kit/icons"
@@ -26,12 +26,13 @@ import {
 import { usePiPhoneNav, type PiPhoneNav } from "@/pi/hooks/usePiPhoneNav"
 import { bodySearchNoteOf, openBodySearchHit, useBodySearch } from "@/pi/hooks/useBodySearch"
 import { bootInputOf, bootViewOf, connectingText, relayHostOf, type PiBootView } from "@/pi/model/boot"
-import { readActiveRelayUrl } from "@/relay/relayEndpoint"
+import { isNativeApp, readActiveRelayUrl } from "@/relay/relayEndpoint"
 import { paletteBodyHitsOf } from "@/pi/model/palette"
 import { phonePageOf, type PiPhonePageKey } from "@/pi/model/phoneRoute"
-import { otherAttentionCount, sidebarSessionsOf } from "@/pi/model/sidebarSource"
+import { sidebarSessionsOf } from "@/pi/model/sidebarSource"
 import { searchSessions } from "@/shell/searchModel"
 import type { PiSidebarSearchBody } from "@/pi/sidebar"
+import { PiLiveCapsule } from "@/components/pi/shell"
 import { CommandPaletteContainer } from "./CommandPaletteContainer"
 import { ComposerContainer, ComposerSheets } from "./ComposerContainer"
 import { useDeviceOfflineExtras } from "./DeviceOfflineContainer"
@@ -338,8 +339,6 @@ function CursorMobileShell({
           onOpenSession={selectSession}
           onBackToList={() => (nav?.back ? nav.back() : act.setPhonePage("list"))}
           sessionTitle={head.title}
-          sessionSubtitle={head.device?.name}
-          sessionAttentionCount={otherAttentionCount(head.data.attention, roomId, head.device?.id ?? null)}
           onSessionInfo={roomId ? () => act.openSheet({ id: A_SESSION_INFO }) : undefined}
           onSessionPane={showPaneTrigger ? () => act.openSheet({ id: A_PHONE_PANE_SHEET }) : undefined}
           onSessionMenu={roomId && head.row ? () => act.openSheet({ id: A_SESSION_MENU, arg: roomId }) : undefined}
@@ -363,16 +362,42 @@ function CursorMobileShell({
 }
 
 function PhoneShell({ nav, theme, ...app }: PiAppProps & { nav?: Omit<PiPhoneNav, "anchorRef">; theme?: PiTheme }) {
-  const { relay, ui } = app
+  const { relay, ui, act } = app
   const p: PiContainerProps = { ...app, variant: "phone" }
+  const isProduct = usePiFrame().mode === "product"
+  const isStatic = usePiStatic()
   const boot = useBootKind(relay)
   const page: PiPhonePageKey =
     nav?.page ?? phonePageOf({ boot, view: ui.view, pane: ui.pane, phonePage: ui.phonePage, search: ui.search, roomId: relay.roomId })
+  const prevPageRef = useRef<PiPhonePageKey>(page)
+  useEffect(() => {
+    if (prevPageRef.current === "chat" && page !== "chat" && typeof document !== "undefined") {
+      const el = document.activeElement
+      if (el instanceof HTMLElement && (el instanceof HTMLTextAreaElement || el instanceof HTMLInputElement || el.isContentEditable)) {
+        try {
+          el.blur()
+        } catch {
+          /* ignore */
+        }
+      }
+    }
+    prevPageRef.current = page
+  }, [page])
   const opening = page === "chat" ? (nav?.opening ?? null) : null
   return (
     <>
       <PhonePage p={p} page={page} nav={nav} opening={opening} theme={theme} boot={boot} />
       <PhoneNoticeOutlet p={p} page={page} piTopBar={page === "new" || page === "pane" || opening != null} />
+      {isProduct && !isStatic && !isNativeApp() ? (
+        <PiLiveCapsule
+          currentRoomId={page === "chat" ? relay.roomId : undefined}
+          onOpenRoom={(roomId) => {
+            relay.selectRoom(roomId)
+            act.openSession()
+            act.setPhonePage("chat")
+          }}
+        />
+      ) : null}
     </>
   )
 }

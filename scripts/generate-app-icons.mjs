@@ -230,6 +230,131 @@ function renderIconRgba(
   return rgba;
 }
 
+function encodeRgbPng(width, height, rgba) {
+  const stride = width * 3;
+  const raw = Buffer.alloc((stride + 1) * height);
+  for (let y = 0; y < height; y++) {
+    const rowStart = y * (stride + 1);
+    raw[rowStart] = 0;
+    for (let x = 0; x < width; x++) {
+      const src = (y * width + x) * 4;
+      const dst = rowStart + 1 + x * 3;
+      raw[dst] = rgba[src];
+      raw[dst + 1] = rgba[src + 1];
+      raw[dst + 2] = rgba[src + 2];
+    }
+  }
+  const ihdr = Buffer.alloc(13);
+  ihdr.writeUInt32BE(width, 0);
+  ihdr.writeUInt32BE(height, 4);
+  ihdr[8] = 8;
+  ihdr[9] = 2; // Pure opaque RGB (required by Apple for iOS AppIcon)
+  const idat = zlib.deflateSync(raw, { level: 9 });
+  return Buffer.concat([
+    Buffer.from([137, 80, 78, 71, 13, 10, 26, 10]),
+    pngChunk("IHDR", ihdr),
+    pngChunk("IDAT", idat),
+    pngChunk("IEND", Buffer.alloc(0)),
+  ]);
+}
+
+function writeRgbPng(outPath, size, opts) {
+  fs.mkdirSync(path.dirname(outPath), { recursive: true });
+  fs.writeFileSync(outPath, encodeRgbPng(size, size, renderIconRgba(size, opts)));
+}
+
+/** Render centered elevated obsidian squircle + crisp π badge on transparent canvas (matches Android ic_splash_pi.xml). */
+function renderSplashBadgeRgba(size) {
+  const rgba = Buffer.alloc(size * size * 4);
+  const center = size / 2;
+  const radius = size / 2;
+  const badgeHalf = size * 0.34;
+  const badgeR = size * 0.095;
+  const haloR = size * 0.48;
+  const SS = 3;
+  const invSS2 = 1 / (SS * SS);
+
+  for (let y = 0; y < size; y++) {
+    for (let x = 0; x < size; x++) {
+      let accR = 0;
+      let accG = 0;
+      let accB = 0;
+      let accA = 0;
+      for (let sy = 0; sy < SS; sy++) {
+        for (let sx = 0; sx < SS; sx++) {
+          const px = x + (sx + 0.5) / SS;
+          const py = y + (sy + 0.5) / SS;
+          const dx = px - center;
+          const dy = py - center;
+
+          // Layer 1: subtle translucent halo circle
+          let r = 0;
+          let g = 0;
+          let b = 0;
+          let a = 0;
+          const haloDist = Math.hypot(dx, dy) - haloR;
+          if (haloDist < 1) {
+            const ha = clamp(0.5 - haloDist, 0, 1) * 0.035;
+            r = 255;
+            g = 255;
+            b = 255;
+            a = ha;
+          }
+
+          // Layer 2: elevated dark squircle (#1E1F24 fill + #2E3038 1.5px stroke)
+          const boxSdf = roundedBoxSdf(dx, dy, badgeHalf, badgeR);
+          const strokeW = Math.max(1.2, size * 0.006);
+          if (boxSdf < 1) {
+            const boxA = clamp(0.5 - boxSdf, 0, 1);
+            const isBorder = boxSdf > -strokeW;
+            const br = isBorder ? 0x2e : 0x1e;
+            const bg = isBorder ? 0x30 : 0x1f;
+            const bb = isBorder ? 0x38 : 0x24;
+            const outA = boxA + a * (1 - boxA);
+            if (outA > 0) {
+              r = (br * boxA + r * a * (1 - boxA)) / outA;
+              g = (bg * boxA + g * a * (1 - boxA)) / outA;
+              b = (bb * boxA + b * a * (1 - boxA)) / outA;
+              a = outA;
+            }
+          }
+
+          // Layer 3: sleek geometric π stroke
+          const boxSize = badgeHalf * 2 * 0.66;
+          const vx = ((px - center) / boxSize) * 24 + 12;
+          const vy = ((py - center) / boxSize) * 24 + 12.65;
+          const d = minDistToPi(vx, vy);
+          const edge = (24 / boxSize) * 0.8;
+          const ga = clamp((1.24 + edge * 0.5 - d) / edge, 0, 1);
+          if (ga > 0) {
+            const outA = ga + a * (1 - ga);
+            r = (248 * ga + r * a * (1 - ga)) / outA;
+            g = (248 * ga + g * a * (1 - ga)) / outA;
+            b = (250 * ga + b * a * (1 - ga)) / outA;
+            a = outA;
+          }
+
+          if (a > 0) {
+            accR += r * a;
+            accG += g * a;
+            accB += b * a;
+            accA += a;
+          }
+        }
+      }
+      const idx = (y * size + x) * 4;
+      const a = accA * invSS2;
+      if (a > 0.001) {
+        rgba[idx] = clamp(Math.round((accR * invSS2) / a), 0, 255);
+        rgba[idx + 1] = clamp(Math.round((accG * invSS2) / a), 0, 255);
+        rgba[idx + 2] = clamp(Math.round((accB * invSS2) / a), 0, 255);
+        rgba[idx + 3] = clamp(Math.round(a * 255), 0, 255);
+      }
+    }
+  }
+  return rgba;
+}
+
 function writePng(outPath, size, opts) {
   fs.mkdirSync(path.dirname(outPath), { recursive: true });
   fs.writeFileSync(outPath, encodeRgbaPng(size, size, renderIconRgba(size, opts)));
@@ -296,6 +421,32 @@ function main() {
     "utf8",
   );
 
+  // Sleek typographic "Pi" wordmark vector for Android 16 / ColorOS Fluid Cloud capsule:
+  // Scaled cleanly to match the right-side capsule text cap-height (~10.8dp inside 24dp canvas)
+  // and optically nudged slightly right so "Pi" sits centered inside the left capsule wing.
+  const piWordPath = [
+    "M7.4,6.7 H9.65 V17.3 H7.4 Z",
+    "M9.6,6.7 H12.2 C14.45,6.7 15.85,8.05 15.85,9.95 C15.85,11.85 14.45,13.2 12.2,13.2 H9.6 V11.3 H12.0 C12.95,11.3 13.55,10.72 13.55,9.95 C13.55,9.18 12.95,8.6 12.0,8.6 H9.6 Z",
+    "M19.2,6.45 A1.2,1.2 0 1,0 19.2,8.85 A1.2,1.2 0 1,0 19.2,6.45 Z",
+    "M18.15,10.05 H20.25 V17.3 H18.15 Z",
+  ].join(" ");
+
+  fs.writeFileSync(
+    path.join(resDir, "drawable", "ic_stat_pi_word.xml"),
+    `<?xml version="1.0" encoding="utf-8"?>
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="24dp"
+    android:height="24dp"
+    android:viewportWidth="24"
+    android:viewportHeight="24">
+    <path
+        android:fillColor="#FFFFFFFF"
+        android:pathData="${piWordPath}" />
+</vector>
+`,
+    "utf8",
+  );
+
   // Elevated squircle badge vector for Android 12+ SplashScreen & legacy splash.xml
   // Viewport 288x288 follows Android 12 SplashScreen safe-circle (inner 160dp centered badge)
   const splashIconPath = path.join(resDir, "drawable", "ic_splash_pi.xml");
@@ -337,6 +488,104 @@ function main() {
   );
 
   console.log("Generated sleek π Android mipmaps, ic_stat_pi.xml, and ic_splash_pi.xml");
+
+  // 3. iOS AppIcon (1024x1024 + @2x/@3x iPhone/iPad RGB PNGs) & Splash images (when ios/ project exists)
+  const iosAppDir = path.join(ROOT, "ios", "App", "App");
+  const iosAssetsDir = path.join(iosAppDir, "Assets.xcassets");
+  if (!fs.existsSync(iosAssetsDir)) return;
+
+  const appIconDir = path.join(iosAssetsDir, "AppIcon.appiconset");
+  writeRgbPng(path.join(appIconDir, "AppIcon-512@2x.png"), 1024, {
+    roundedSquare: false,
+    glyphScale: 0.62,
+    strokeRadius: 1.26,
+  });
+
+  // Pre-rendered bundle-root iOS icons & full-bleed obsidian splash (allows clean arm64 builds even without iOS Simulator Runtime)
+  const iosResDir = path.join(iosAppDir, "Resources");
+  fs.mkdirSync(iosResDir, { recursive: true });
+  for (const [file, px] of [
+    ["AppIcon60x60@2x.png", 120],
+    ["AppIcon60x60@3x.png", 180],
+    ["AppIcon76x76@2x~ipad.png", 152],
+    ["AppIcon83.5x83.5@2x~ipad.png", 167],
+    ["AppIcon1024x1024.png", 1024],
+  ]) {
+    writeRgbPng(path.join(iosResDir, file), px, {
+      roundedSquare: false,
+      glyphScale: 0.62,
+      strokeRadius: 1.26,
+    });
+  }
+
+  // Full-bleed obsidian (#141416) splash with centered elevated π squircle badge
+  function renderOpaqueObsidianSplashRgba(width, height) {
+    const rgba = Buffer.alloc(width * height * 4);
+    for (let i = 0; i < width * height; i++) {
+      const idx = i * 4;
+      rgba[idx] = 0x14;
+      rgba[idx + 1] = 0x14;
+      rgba[idx + 2] = 0x16;
+      rgba[idx + 3] = 255;
+    }
+    const badgeDim = Math.round(Math.min(width, height) * 0.44);
+    const badge = renderSplashBadgeRgba(badgeDim);
+    const ox = Math.floor((width - badgeDim) / 2);
+    const oy = Math.floor((height - badgeDim) / 2);
+    for (let y = 0; y < badgeDim; y++) {
+      for (let x = 0; x < badgeDim; x++) {
+        const sIdx = (y * badgeDim + x) * 4;
+        const a = badge[sIdx + 3] / 255;
+        if (a <= 0) continue;
+        const dIdx = ((oy + y) * width + (ox + x)) * 4;
+        rgba[dIdx] = Math.round(badge[sIdx] * a + rgba[dIdx] * (1 - a));
+        rgba[dIdx + 1] = Math.round(badge[sIdx + 1] * a + rgba[dIdx + 1] * (1 - a));
+        rgba[dIdx + 2] = Math.round(badge[sIdx + 2] * a + rgba[dIdx + 2] * (1 - a));
+      }
+    }
+    return rgba;
+  }
+
+  // Full-bleed iPhone portrait 1x/2x/3x opaque obsidian splash for UILaunchScreen
+  // (440x956pt covers every iPhone up to iPhone 16 Pro Max edge-to-edge in both Light & Dark Mode)
+  for (const [file, w, h] of [
+    ["Splash.png", 440, 956],
+    ["Splash@2x.png", 880, 1912],
+    ["Splash@3x.png", 1320, 2868],
+  ]) {
+    const rgba = renderOpaqueObsidianSplashRgba(w, h);
+    fs.writeFileSync(path.join(iosResDir, file), encodeRgbPng(w, h, rgba));
+  }
+
+  const splashDir = path.join(iosAssetsDir, "Splash.imageset");
+  fs.mkdirSync(splashDir, { recursive: true });
+  for (const legacy of ["splash-2732x2732.png", "splash-2732x2732-1.png", "splash-2732x2732-2.png"]) {
+    fs.rmSync(path.join(splashDir, legacy), { force: true });
+  }
+  for (const [name, dim] of [
+    ["splash-badge@1x.png", 180],
+    ["splash-badge@2x.png", 360],
+    ["splash-badge@3x.png", 540],
+  ]) {
+    fs.writeFileSync(path.join(splashDir, name), encodeRgbaPng(dim, dim, renderSplashBadgeRgba(dim)));
+  }
+  fs.writeFileSync(
+    path.join(splashDir, "Contents.json"),
+    JSON.stringify(
+      {
+        images: [
+          { idiom: "universal", filename: "splash-badge@1x.png", scale: "1x" },
+          { idiom: "universal", filename: "splash-badge@2x.png", scale: "2x" },
+          { idiom: "universal", filename: "splash-badge@3x.png", scale: "3x" },
+        ],
+        info: { version: 1, author: "xcode" },
+      },
+      null,
+      2,
+    ) + "\n",
+    "utf8",
+  );
+  console.log("Generated sleek π iOS AppIcons (RGB) and Splash resources");
 }
 
 main();

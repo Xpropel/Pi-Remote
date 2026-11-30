@@ -17,7 +17,7 @@ import { LANGUAGE_LABELS } from "../../../i18n/locale.ts"
 import { commandErrorText, usePrefsWriter, useSettingsPrefs } from "@/pi/containers/cShared"
 import { useNow } from "@/pi/hooks/useNow"
 import { serverDisplayName } from "@/pi/model/serverName"
-import { readActiveRelayUrl, relayDisplayHostFromUrl } from "@/relay/relayEndpoint"
+import { readActiveRelayUrl, relayDisplayHostFromUrl, relayHttpBaseFromUrl } from "@/relay/relayEndpoint"
 import { switchDisplayStateOf } from "@/pi/model/switchSync"
 import type { PiApprovalGateTier } from "@/pi/model/prefs"
 import { useSettings } from "../SettingsContext"
@@ -165,7 +165,9 @@ export function GeneralPage() {
         act.notify(text)
         return
       }
-      const res = await fetch("/", { method: "HEAD", cache: "no-store" })
+      const httpBase = relayHttpBaseFromUrl(relay.relayUrl || readActiveRelayUrl())
+      const probeUrl = httpBase ? `${httpBase}/healthz` : "/"
+      const res = await fetch(probeUrl, { method: httpBase ? "GET" : "HEAD", cache: "no-store" })
       if (!res.ok) throw new Error(`HTTP ${res.status}`)
       const ms = Math.max(1, Math.round((typeof performance !== "undefined" ? performance.now() : Date.now()) - started))
       const text = `中转服务器连通 · ${ms} ms`

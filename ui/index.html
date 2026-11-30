@@ -7,6 +7,9 @@
     <link rel="manifest" href="/manifest.webmanifest" />
     <link rel="apple-touch-icon" href="/icon-192.png" />
     <meta name="mobile-web-app-capable" content="yes" />
+    <meta name="apple-mobile-web-app-capable" content="yes" />
+    <meta name="apple-mobile-web-app-title" content="Pi-Remote" />
+    <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent" />
     <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover, interactive-widget=resizes-content" />
     <!-- 浅 / 深两种都支持；实际用哪种由下面的首帧脚本按偏好写到 <html style="color-scheme"> -->
     <meta name="color-scheme" content="light dark" />
@@ -93,6 +96,11 @@
       })();
     </script>
     <style>
+      html,
+      body {
+        -webkit-tap-highlight-color: transparent;
+        overscroll-behavior: none;
+      }
       #pi-boot-splash {
         position: fixed;
         inset: 0;

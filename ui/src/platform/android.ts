@@ -1,12 +1,12 @@
 /**
- * Native Android bridge (Capacitor v7) with zero-overhead no-op fallbacks on
- * standard Web browsers and Node test environments.
+ * Native mobile bridge (Capacitor v7 — Android & iOS) with zero-overhead no-op
+ * fallbacks on standard Web browsers and Node test environments.
  *
  * All `@capacitor/*` plugins are lazily imported only when running inside the
- * native Android shell (`isNativeApp()`), keeping the desktop/mobile Web
+ * native mobile shell (`isNativeApp()`), keeping the desktop/mobile Web
  * bootstrap fast and completely decoupled from native runtime globals.
  */
-import { isAndroidNative, isNativeApp } from "../relay/relayEndpoint.ts"
+import { isAndroidNative, isIosNative, isNativeApp } from "../relay/relayEndpoint.ts"
 
 export type AndroidBackAction =
   | "close-menu"
@@ -54,7 +54,58 @@ export function resolveAndroidBackAction(state: AndroidBackState): AndroidBackAc
   return "exit"
 }
 
-export { isAndroidNative, isNativeApp }
+export { isAndroidNative, isIosNative, isNativeApp }
+
+export interface NativeSaveFileInput {
+  name: string
+  mimeType: string
+  encoding: "utf8" | "base64"
+  data: string
+}
+
+export interface NativeSaveFileResult {
+  saved: boolean
+  displayName?: string
+  relativePath?: string
+}
+
+interface PiFileSaverBridge {
+  saveFile(options: NativeSaveFileInput): Promise<NativeSaveFileResult>
+}
+
+let cachedFileSaver: PiFileSaverBridge | null | undefined
+
+async function getFileSaverPlugin(): Promise<PiFileSaverBridge | null> {
+  if (!isAndroidNative()) return null
+  if (cachedFileSaver !== undefined) return cachedFileSaver
+  try {
+    const { registerPlugin } = await import("@capacitor/core")
+    const raw = registerPlugin<PiFileSaverBridge>("PiFileSaver")
+    // Wrap Capacitor's Proxy so returning from an async fn never triggers `then()` lookup.
+    cachedFileSaver = {
+      saveFile: (options) => raw.saveFile(options),
+    }
+    return cachedFileSaver
+  } catch {
+    cachedFileSaver = null
+    return null
+  }
+}
+
+/**
+ * Save a file into Android's public Download/Pi-Remote/ folder via native MediaStore.
+ * Returns null on Web/iOS so callers fall back to browser Blob `<a download>`.
+ */
+export async function nativeSaveFile(input: NativeSaveFileInput): Promise<NativeSaveFileResult | null> {
+  if (!isAndroidNative()) return null
+  const plugin = await getFileSaverPlugin()
+  if (!plugin) return null
+  try {
+    return await plugin.saveFile(input)
+  } catch {
+    return { saved: false }
+  }
+}
 
 /** Copy text via native Android Clipboard when running in Capacitor; returns null on Web. */
 export async function nativeCopyText(text: string): Promise<boolean | null> {
@@ -80,15 +131,48 @@ export async function nativeReadClipboardText(): Promise<string | null> {
   }
 }
 
-/** Sync Android native status bar background and light/dark icons with the active theme. */
+/**
+ * Export / share a file natively on iOS via `UIActivityViewController` (Save to Files / AirDrop / Open In),
+ * because iOS WKWebView silently ignores `<a href="blob:..." download>` clicks under `capacitor://localhost`.
+ * Returns `{ handled: false, ok: false }` on Web and Android so callers fall back to standard Blob downloads.
+ */
+export async function nativeShareFile(input: {
+  name: string
+  data: string
+  encoding: "utf8" | "base64"
+  mimeType?: string
+}): Promise<{ handled: boolean; ok: boolean; error?: string }> {
+  if (!isIosNative()) return { handled: false, ok: false }
+  try {
+    const cap = (globalThis as { Capacitor?: { Plugins?: { PiFileShare?: { shareFile?: (opts: unknown) => Promise<{ ok?: boolean; error?: string }> } } } }).Capacitor
+    const plugin = cap?.Plugins?.PiFileShare
+    if (!plugin?.shareFile) return { handled: false, ok: false }
+    const res = await plugin.shareFile({
+      name: input.name,
+      data: input.data,
+      encoding: input.encoding,
+      mimeType: input.mimeType || "",
+    })
+    return { handled: true, ok: res?.ok !== false, error: res?.error }
+  } catch (err) {
+    return { handled: true, ok: false, error: err instanceof Error ? err.message : String(err) }
+  }
+}
+
+/** Sync native status bar (and iOS keyboard theme) with the active light/dark theme. */
 export async function nativeSyncStatusBar(theme: "light" | "dark"): Promise<void> {
   if (!isNativeApp()) return
   try {
     const { StatusBar, Style } = await import("@capacitor/status-bar")
-    await StatusBar.setOverlaysWebView({ overlay: false })
-    await StatusBar.setStyle({ style: theme === "dark" ? Style.Dark : Style.Light })
     if (isAndroidNative()) {
+      await StatusBar.setOverlaysWebView({ overlay: false })
+      await StatusBar.setStyle({ style: theme === "dark" ? Style.Dark : Style.Light })
       await StatusBar.setBackgroundColor({ color: theme === "dark" ? "#161617" : "#F7F7F7" })
+    } else if (isIosNative()) {
+      await StatusBar.setOverlaysWebView({ overlay: true })
+      await StatusBar.setStyle({ style: theme === "dark" ? Style.Dark : Style.Light })
+      const { Keyboard, KeyboardStyle } = await import("@capacitor/keyboard")
+      await Keyboard.setStyle({ style: theme === "dark" ? KeyboardStyle.Dark : KeyboardStyle.Light })
     }
   } catch {
     /* ignore unsupported environments */
@@ -156,7 +240,7 @@ export async function nativeFireNotification(title: string, body: string, tag: s
           title: title || "Pi-Remote",
           body,
           schedule: { at: new Date(Date.now() + 50) },
-          smallIcon: "ic_stat_pi",
+          ...(isAndroidNative() ? { smallIcon: "ic_stat_pi" } : {}),
         },
       ],
     })
@@ -186,24 +270,37 @@ export function attachAndroidAppListeners(handlers: {
       const { App } = await import("@capacitor/app")
       if (disposed) return
 
-      const backHandle = await App.addListener("backButton", () => {
-        if (handlers.onBack()) {
-          lastRootBackAt = 0
+      if (isAndroidNative()) {
+        const backHandle = await App.addListener("backButton", () => {
+          if (handlers.onBack()) {
+            lastRootBackAt = 0
+            return
+          }
+          const now = Date.now()
+          if (now - lastRootBackAt < 2000) {
+            void App.exitApp()
+            return
+          }
+          lastRootBackAt = now
+          handlers.onExitWarn?.()
+        })
+        if (disposed) {
+          void backHandle.remove()
           return
         }
-        const now = Date.now()
-        if (now - lastRootBackAt < 2000) {
-          void App.exitApp()
-          return
-        }
-        lastRootBackAt = now
-        handlers.onExitWarn?.()
-      })
-      if (disposed) {
-        void backHandle.remove()
-        return
+        handles.push(backHandle)
       }
-      handles.push(backHandle)
+
+      if (isIosNative()) {
+        try {
+          const { Keyboard } = await import("@capacitor/keyboard")
+          if (!disposed) {
+            await Keyboard.setAccessoryBarVisible({ isVisible: false })
+          }
+        } catch {
+          /* ignore keyboard plugin error */
+        }
+      }
 
       if (handlers.onResume) {
         const stateHandle = await App.addListener("appStateChange", ({ isActive }) => {

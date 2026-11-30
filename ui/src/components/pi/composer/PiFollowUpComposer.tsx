@@ -14,7 +14,7 @@ import {
   type RefObject,
 } from "react"
 import { FileChip, GhostIconButton, MediaImage, RoundIconButton, TextSelector } from "@/components/kit"
-import { Square, X } from "@/components/kit/icons"
+import { ChevronDown, Square, X } from "@/components/kit/icons"
 import { usePiFrame } from "@/components/pi/shared/frame"
 import { usePiControllableOpen, usePiLayer, usePiStatic } from "@/components/pi/shared/layers"
 import { PiSpinner } from "@/components/pi/shared/PiSpinner"
@@ -25,6 +25,7 @@ import { PiMenuCloseContext } from "./menuClose"
 import { nextComposerTextOverflow } from "./options"
 import { PiCMenu } from "./PiCMenu"
 import { PiComposerAssistMenu } from "./PiComposerMenu"
+import { ProviderIcon } from "./ProviderIcon"
 import type { CImage, SlashGroup, SlashRow } from "./types"
 import { C_SECONDARY, inputText, SEND_MUTED_STILL, TOUCH_44_BOX, TOUCH_44_SELECTOR, type CVariant } from "./styles"
 import { inlineMentionRanges } from "./mentionInline"
@@ -188,7 +189,7 @@ export interface PiFollowUpComposerProps extends Omit<ComponentProps<"div">, "ch
   images?: CImage[]
   /** @ 引用的路径（框内显示文件名 chip） */
   mentions?: string[]
-  model: { name: string; thinking: string }
+  model: { name: string; thinking: string; provider?: string; modelId?: string }
   /** 两层形态（聚焦或多行时）；有草稿换行、图片或引用时自动两层 */
   layered?: boolean
   placeholder?: string
@@ -555,11 +556,35 @@ export function PiFollowUpComposer({
     ) : (
       plusButton
     )
-  const selector = (
+  const phoneControls = (
+    <button
+      type="button"
+      data-cw-id="pi-composer-model"
+      aria-label={model.thinking ? `模型 ${model.name}，思考级别 ${model.thinking}，切换模型` : `模型 ${model.name}，切换模型`}
+      title={model.thinking ? `${model.name} · ${model.thinking}` : model.name}
+      aria-haspopup={!isStatic && sheetMenus ? "dialog" : "menu"}
+      aria-expanded={modelPressed ? true : false}
+      data-open={modelPressed ? "" : undefined}
+      disabled={disabled}
+      className={cn(
+        "inline-flex h-8 shrink-0 items-center gap-1.5 rounded-full bg-(--cw-chip-bg) px-2.5 text-(--cw-text) transition-colors",
+        "active:bg-(--cw-row-hover) disabled:opacity-45",
+        TOUCH_44_SELECTOR,
+      )}
+      onClick={!isStatic && (sheetMenus || popoverMenus || modelMenu == null) ? () => setModelOpen(!modelIsOpen) : undefined}
+      {...keepInputFocus}
+    >
+      <ProviderIcon provider={model.provider} model={model.modelId || model.name} size={18} />
+      <ChevronDown aria-hidden size={12} strokeWidth={2} className="text-(--cw-text-3)" />
+    </button>
+  )
+  const selector = phone ? (
+    phoneControls
+  ) : (
     <TextSelector
       data-cw-id="pi-composer-model"
       tone="secondary"
-      size={phone ? "lg" : "md"}
+      size="md"
       // P5：模型不支持思考级别时（thinking 为空）只写模型名。思考级别单独一段不收缩：放不下时截模型名，级别一直看得见
       label={model.name}
       detail={model.thinking ? `· ${model.thinking}` : undefined}
@@ -569,7 +594,7 @@ export function PiFollowUpComposer({
       open={modelPressed}
       disabled={disabled}
       // C6：模型名是用户判断当前模型的唯一可见信息，文字用 --cw-pi-text-secondary（kit secondary 是 --cw-text-3，3.8:1）
-      className={cn("min-w-0", C_SECONDARY_LABEL, phone && TOUCH_44_SELECTOR)}
+      className={cn("min-w-0", C_SECONDARY_LABEL)}
       onClick={!isStatic && (sheetMenus || popoverMenus || modelMenu == null) ? () => setModelOpen(!modelIsOpen) : undefined}
       {...keepInputFocus}
     />

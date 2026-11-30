@@ -22,8 +22,17 @@ const config: CapacitorConfig = {
     allowMixedContent: true,
     webContentsDebuggingEnabled: false,
   },
+  ios: {
+    path: "../ios",
+    contentInset: "never",
+    allowsLinkPreview: false,
+    scrollEnabled: false,
+    backgroundColor: "#141416",
+    webContentsDebuggingEnabled: false,
+  },
   server: {
     androidScheme: "http",
+    iosScheme: "capacitor",
     hostname: "localhost",
     cleartext: true,
   },

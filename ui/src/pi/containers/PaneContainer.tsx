@@ -18,6 +18,7 @@ import { useNow } from "@/pi/hooks/useNow"
 import { changesViewOf, type PiPaneDiffRow } from "@/pi/model/changesView"
 import { fileErrorTextOf, filePayloadOf, type PiFilePayload } from "@/pi/model/filePayload"
 import { formatFileTarget, parseFileTarget } from "@/shell/filePreview"
+import { isAndroidNative, isIosNative, nativeSaveFile, nativeShareFile } from "@/platform/android"
 import type { Item } from "@/relay/transcript"
 import { sessionLoaded } from "./cShared"
 import type { PiContainerProps } from "./types"
@@ -193,6 +194,7 @@ export function PaneContainer(props: PiContainerProps) {
 
   if (phone) {
     const shellActive = view === "shell" && shellMounted
+    const fillViewport = shellActive || (view === "file" && !!ui.file && file.status === "loading")
     return (
       <PiPhonePage
         topBar={
@@ -212,8 +214,8 @@ export function PaneContainer(props: PiContainerProps) {
           />
         }
         subHeader={subHeader}
-        selfScroll={shellActive}
-        contentClassName={shellActive ? "flex flex-col" : undefined}
+        selfScroll={fillViewport}
+        contentClassName={fillViewport ? "flex flex-col" : undefined}
       >
         {content}
       </PiPhonePage>
@@ -343,6 +345,34 @@ function fileResultOf(payload: PiFilePayload, path: string): PiFileResult {
 function downloadFile(payload: PiFilePayload, path: string, onNotify?: (text: string, tone?: "warn" | "bad") => void) {
   // 控制字符和路径 / 系统保留字符换成下划线（防目录穿越，同旧界面 fileDownloadName）
   const name = [...(payload.name || piBaseName(path) || "download")].map((ch) => (ch.charCodeAt(0) < 32 || '<>:"/\\|?*'.includes(ch) ? "_" : ch)).join("")
+  if (isIosNative()) {
+    void nativeShareFile({
+      name,
+      data: payload.data,
+      encoding: payload.encoding,
+      mimeType: payload.mimeType,
+    }).then((res) => {
+      if (res.handled && !res.ok) {
+        onNotify?.("导出文件失败，请重试", "bad")
+      }
+    })
+    return
+  }
+  if (isAndroidNative()) {
+    void nativeSaveFile({
+      name,
+      mimeType: payload.mimeType || (payload.encoding === "utf8" ? "text/plain" : "application/octet-stream"),
+      encoding: payload.encoding,
+      data: payload.data,
+    }).then((res) => {
+      if (res?.saved) {
+        onNotify?.(`已保存到下载目录：${res.relativePath || `Download/Pi-Remote/${name}`}`)
+      } else {
+        onNotify?.("下载失败：无法保存到设备下载目录", "bad")
+      }
+    })
+    return
+  }
   let blob: Blob
   if (payload.encoding === "utf8") blob = new Blob([payload.data], { type: payload.mimeType || "text/plain" })
   else {

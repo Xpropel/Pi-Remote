@@ -15,6 +15,7 @@ import { takePairLinkFromLocation } from "@/relay/pairLink"
 import { parseRelayInput } from "@/relay/relayEndpoint"
 import { useRelay } from "@/relay/useRelay"
 import { attachAndroidAppListeners, resolveAndroidBackAction } from "@/platform/android"
+import { androidLiveUpdateRequestPermission, androidLiveUpdateRunDemo } from "@/platform/liveActivity"
 import "@/pi/styles/privacy.css"
 
 /**
@@ -187,6 +188,13 @@ export default function PiApp() {
         if (curRelay.token && !curRelay.authed) curRelay.reconnectNow()
       },
       onDeepLink: (url) => {
+        if (/^pi-remote:\/\/live-demo\b/i.test(String(url || "").trim())) {
+          void (async () => {
+            await androidLiveUpdateRequestPermission()
+            await androidLiveUpdateRunDemo()
+          })()
+          return
+        }
         const parsed = parseRelayInput(url)
         if ("error" in parsed) return
         androidStateRef.current.relay.switchServer?.(parsed.wsUrl, {

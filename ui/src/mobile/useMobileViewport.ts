@@ -95,6 +95,11 @@ export function useMobileViewport(): MobileViewport {
       const vv = window.visualViewport
       const layoutHeight = Math.round(window.innerHeight)
       const visualHeight = Math.round(vv?.height ?? layoutHeight)
+      // Unmounting a focused <textarea> (e.g. navigating out of Chat) does not dispatch `focusout`
+      // in Chromium/Android WebView; verify activeElement is still a live text input in the DOM.
+      if (focusedRef.current && !isTextInput(document.activeElement)) {
+        focusedRef.current = false
+      }
       const focused = focusedRef.current
 
       if (!baselineRef.current) baselineRef.current = focused ? layoutHeight || visualHeight : layoutHeight || visualHeight
@@ -178,13 +183,77 @@ export function useMobileViewport(): MobileViewport {
       }, 0)
     }
 
+    let resumeTimer: number | null = null
+    let settledResumeTimer: number | null = null
+
     const onResize = () => {
-      if (!focusedRef.current) baselineRef.current = Math.round(window.innerHeight)
+      if (!focusedRef.current || !isTextInput(document.activeElement)) {
+        focusedRef.current = false
+        baselineRef.current = Math.round(window.innerHeight)
+      }
+      schedule()
+    }
+
+    const resyncOnResume = () => {
+      if (!focusedRef.current || !isTextInput(document.activeElement)) {
+        focusedRef.current = false
+        baselineRef.current = Math.round(window.innerHeight)
+        clearExit()
+        apply(snapshot(false))
+      }
+      schedule()
+    }
+
+    // Returning from background on Android/ColorOS: the OS dismisses the soft keyboard while
+    // paused without always emitting `focusout` in WebView. Clear stale keyboard mode on hide
+    // and re-measure layout height on resume so no empty bottom keyboard void remains.
+    const onVisibilityChange = () => {
+      if (document.visibilityState === "hidden") {
+        clearExit()
+        focusedRef.current = false
+        if (isTextInput(document.activeElement)) {
+          try {
+            ;(document.activeElement as HTMLElement).blur()
+          } catch {
+            /* ignore */
+          }
+        }
+        if (keyboardRef.current) {
+          apply(snapshot(false))
+          window.scrollTo(0, 0)
+        }
+        return
+      }
+      resyncOnResume()
+      if (resumeTimer !== null) window.clearTimeout(resumeTimer)
+      if (settledResumeTimer !== null) window.clearTimeout(settledResumeTimer)
+      resumeTimer = window.setTimeout(() => {
+        resumeTimer = null
+        resyncOnResume()
+      }, 150)
+      settledResumeTimer = window.setTimeout(() => {
+        settledResumeTimer = null
+        resyncOnResume()
+      }, 360)
+    }
+
+    const onWindowFocus = () => {
+      if (!isTextInput(document.activeElement)) {
+        focusedRef.current = false
+        baselineRef.current = Math.round(window.innerHeight)
+        clearExit()
+        if (keyboardRef.current) {
+          apply(snapshot(false))
+          window.scrollTo(0, 0)
+        }
+      }
       schedule()
     }
 
     document.addEventListener("focusin", onFocusIn, true)
     document.addEventListener("focusout", onFocusOut, true)
+    document.addEventListener("visibilitychange", onVisibilityChange)
+    window.addEventListener("focus", onWindowFocus)
     window.addEventListener("resize", onResize)
     const vv = window.visualViewport
     vv?.addEventListener("resize", schedule)
@@ -194,10 +263,14 @@ export function useMobileViewport(): MobileViewport {
     return () => {
       document.removeEventListener("focusin", onFocusIn, true)
       document.removeEventListener("focusout", onFocusOut, true)
+      document.removeEventListener("visibilitychange", onVisibilityChange)
+      window.removeEventListener("focus", onWindowFocus)
       window.removeEventListener("resize", onResize)
       vv?.removeEventListener("resize", schedule)
       vv?.removeEventListener("scroll", onVvScroll)
       if (rafRef.current !== null) window.cancelAnimationFrame(rafRef.current)
+      if (resumeTimer !== null) window.clearTimeout(resumeTimer)
+      if (settledResumeTimer !== null) window.clearTimeout(settledResumeTimer)
       clearExit()
       root.style.removeProperty("--app-height")
       root.style.removeProperty("--kv-top")

@@ -37,17 +37,30 @@ export interface StorageLike {
 }
 
 interface CapacitorGlobal {
+  location?: {
+    protocol?: string
+  }
   androidBridge?: unknown
+  webkit?: {
+    messageHandlers?: {
+      bridge?: unknown
+    }
+  }
   Capacitor?: {
     isNativePlatform?: () => boolean
     getPlatform?: () => string
   }
 }
 
+function runtimeGlobal(): CapacitorGlobal {
+  return (typeof window !== "undefined" ? window : globalThis) as unknown as CapacitorGlobal
+}
+
 export function isNativeApp(): boolean {
   try {
-    const g = globalThis as unknown as CapacitorGlobal
-    if (g.androidBridge) return true
+    const g = runtimeGlobal()
+    if (g.androidBridge || g.webkit?.messageHandlers?.bridge) return true
+    if (g.location?.protocol === "capacitor:") return true
     const cap = g.Capacitor
     return typeof cap?.isNativePlatform === "function" && cap.isNativePlatform() === true
   } catch {
@@ -57,10 +70,24 @@ export function isNativeApp(): boolean {
 
 export function isAndroidNative(): boolean {
   try {
-    const g = globalThis as unknown as CapacitorGlobal
+    const g = runtimeGlobal()
     if (g.androidBridge) return true
     const cap = g.Capacitor
     return isNativeApp() && typeof cap?.getPlatform === "function" && cap.getPlatform() === "android"
+  } catch {
+    return false
+  }
+}
+
+export function isIosNative(): boolean {
+  try {
+    const g = runtimeGlobal()
+    if (g.webkit?.messageHandlers?.bridge) return true
+    const cap = g.Capacitor
+    if (isNativeApp() && typeof cap?.getPlatform === "function") {
+      return cap.getPlatform() === "ios"
+    }
+    return g.location?.protocol === "capacitor:"
   } catch {
     return false
   }
@@ -211,6 +238,26 @@ export function relayDisplayHostFromUrl(url: string): string {
     return new URL(s).host || s
   } catch {
     return s
+  }
+}
+
+/** Convert a canonical ws:// or wss:// relay URL into an http(s):// base URL (no trailing slash) for REST health probes. */
+export function relayHttpBaseFromUrl(url: string): string {
+  const s = String(url || "").trim()
+  if (!s) return ""
+  try {
+    const parsed = new URL(s)
+    const proto =
+      parsed.protocol === "wss:" || parsed.protocol === "https:"
+        ? "https:"
+        : parsed.protocol === "ws:" || parsed.protocol === "http:"
+          ? "http:"
+          : ""
+    if (!proto || !parsed.host) return ""
+    const cleanPath = parsed.pathname && parsed.pathname !== "/" ? parsed.pathname.replace(/\/+$/, "") : ""
+    return `${proto}//${parsed.host}${cleanPath}`
+  } catch {
+    return ""
   }
 }
 
