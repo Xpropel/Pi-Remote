@@ -408,3 +408,64 @@ export function resolveRelayDisplayHost(
   if (native) return ""
   return "127.0.0.1:7002"
 }
+
+/**
+ * Extract an embedded viewer token from a QR join URL fragment (`#t=<token>` or `#token=<token>`).
+ * Ignores SPA hash routes (e.g. `#/live`) and preserves any sibling fragment params (e.g. `pair=...`).
+ */
+export function extractViewerTokenFromHash(hash: string): { token: string; restHash: string } {
+  const body = String(hash || "").replace(/^#/, "")
+  if (!body || body.startsWith("/")) return { token: "", restHash: body }
+  let token = ""
+  const kept: string[] = []
+  for (const part of body.split("&")) {
+    if (!part) continue
+    const eq = part.indexOf("=")
+    if (eq > 0) {
+      const key = part.slice(0, eq).trim()
+      if (key === "t" || key === "token") {
+        let raw = part.slice(eq + 1)
+        try {
+          raw = decodeURIComponent(raw)
+        } catch {
+          /* keep raw */
+        }
+        const cleaned = raw.trim()
+        if (!token && cleaned && !/[\u0000-\u001f\u007f\s]/.test(cleaned)) {
+          token = cleaned
+        }
+        continue
+      }
+    }
+    kept.push(part)
+  }
+  return { token, restHash: kept.join("&") }
+}
+
+type HashLocationLike = { hash: string; pathname: string; search: string }
+type HashHistoryLike = { replaceState: (data: unknown, unused: string, url?: string | null) => void }
+
+let takenViewerHashToken: string | undefined
+
+/**
+ * Consume `#t=<viewerToken>` once on page boot and immediately scrub it from
+ * `window.location.hash` via `history.replaceState` so the token never lingers
+ * in the address bar or browser history (and fragment `#` is never sent over HTTP).
+ */
+export function takeViewerTokenFromLocation(loc?: HashLocationLike, hist?: HashHistoryLike): string {
+  if (!loc && takenViewerHashToken !== undefined) return takenViewerHashToken
+  const l = loc ?? (typeof window !== "undefined" ? window.location : null)
+  const h = hist ?? (typeof window !== "undefined" ? window.history : null)
+  if (!l) return ""
+  const { token, restHash } = extractViewerTokenFromHash(l.hash || "")
+  if (token && h) {
+    try {
+      const nextUrl = `${l.pathname || "/"}${l.search || ""}${restHash ? `#${restHash}` : ""}`
+      h.replaceState(null, "", nextUrl)
+    } catch {
+      /* ignore replaceState errors in restricted frames */
+    }
+  }
+  if (!loc) takenViewerHashToken = token
+  return token
+}

@@ -130,30 +130,33 @@ npm run build:ios
 npm install -g @earendil-works/pi-coding-agent
 ```
 
-以下为单机闭环体验（无需部署云服务器）：
+以下为本地免云服务器快速体验（内置随机临时域名 + 手机扫码一键加入，免手输长域名与令牌）：
 
-**Windows（PowerShell）：**
-
-```powershell
-npm install
-npm run relay          # 启动 127.0.0.1:7001（扩展通道）与 7002（网页）
-deploy\start-pi.cmd    # 在第二个终端启动 pi
-```
-
-**macOS / Linux：**
+**1. 一键初始化本地配置（macOS / Linux / Windows 通用）：**
 
 ```bash
 npm install
-npm run relay
-node deploy/setup.cjs ws://127.0.0.1:7001
-deploy/sync-extension.sh   # 安装同步扩展到 ~/.pi/agent/extensions/
-deploy/attach.sh           # 开启连接窗口，使设备上线
-deploy/start-pi.sh         # 在第二个终端启动 pi
+node deploy/setup.cjs --local   # 自动生成 relay/config.json（三枚随机令牌）与本机 .env（权限 0600）
 ```
 
-浏览器打开 `http://127.0.0.1:7002`（或在 Android / iOS App 中填入你的服务地址），输入 `.env` 中的 viewer token 即可开始使用。
+**2. 启动本地中转与连接窗口，并生成手机扫码二维码：**
 
-云服务器长期部署（systemd、反向代理、令牌管理与排障）请参阅 [deploy/README.md](deploy/README.md)，Docker Compose 一键部署请参阅 [deploy/docker/README.md](deploy/docker/README.md)。
+```bash
+# macOS / Linux：
+deploy/sync-extension.sh        # 安装同步扩展到 ~/.pi/agent/extensions/
+deploy/attach.sh --tunnel       # 自动拉起本机 relay + Cloudflare 临时随机域名 + 终端与本机 127.0.0.1 扫码二维码
+# （仅局域网同 Wi-Fi 使用可改为：deploy/attach.sh --qr）
+deploy/start-pi.sh              # 在第二个终端启动 pi
+
+# Windows（PowerShell）：
+powershell -ExecutionPolicy Bypass -File deploy\sync-extension.ps1
+deploy\attach.cmd --tunnel      # 或仅局域网：deploy\attach.cmd --qr
+deploy\start-pi.cmd             # 在第二个终端启动 pi
+```
+
+**3. 手机扫码即连**：用 **Android / iOS App「扫码填入」**或手机系统相机直接扫描终端 / 本机 `127.0.0.1` 扫码页中的二维码（支持一键加入通用码与 `pi-remote://` App 直连码），自动填入临时域名与查看端令牌并直接进入工作区；也可随时运行 `npm run relay:tunnel`、`npm run relay:qr` 或 `node deploy/qr.cjs <任意临时域名>`（兼容 `ngrok` / `cpolar` / `frp` / Docker）生成二维码。
+
+云服务器长期部署（systemd、反向代理、令牌管理与排障）请参阅 [deploy/README.md](deploy/README.md)，Docker Compose 一键部署（含本地 `tunnel` profile 与扫码加入）请参阅 [deploy/docker/README.md](deploy/docker/README.md)。
 
 ---
 

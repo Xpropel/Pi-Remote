@@ -328,9 +328,43 @@ curl -s http://127.0.0.1:7002/healthz
 
 `PI_REMOTE_DEBUG=1` 时扩展日志同时打到 stderr。`PI_REMOTE_LOG` 可改扩展日志路径。
 
-## 10. 本机闭环（不碰云）
+## 10. 本机闭环与无云服务器扫码加入（临时随机域名 / 局域网）
 
-先在当前终端给 relay 三个令牌（都至少 16 字符，生成命令见 2.1 节），否则 `relay/server.js` 会按设计拒绝启动。PowerShell 写法：
+没有云服务器时，推荐直接走免服务器一键初始化 + 手机扫码加入，**无需在手机上手输随机域名或 43 位查看端令牌**：
+
+```bash
+# 1) 首次初始化（一次生成 relay/config.json 三枚随机令牌 + 本机 .env，权限 0600）
+npm install
+node deploy/setup.cjs --local
+
+# 2) 启动并自动生成手机一键扫码二维码（二选一）：
+deploy/attach.sh --tunnel      # 推荐：自动拉起本地 relay + Cloudflare 临时随机域名，终端与本机 127.0.0.1 扫码页同步出码
+deploy/attach.sh --qr          # 仅局域网（同一 Wi-Fi）：终端出码并打开本机 127.0.0.1 高清扫码页
+# Windows PowerShell：
+#   deploy\attach.cmd --tunnel
+#   deploy\attach.cmd --qr
+```
+
+也可以直接运行独立 relay 或独立二维码工具（适合本机独立跑 relay、Docker Compose、或使用 `ngrok` / `cpolar` / `frp` 等第三方临时随机域名）：
+
+```bash
+npm run relay:tunnel                               # 本地启动 relay + Cloudflare 随机域名 + 终端/网页扫码二维码
+npm run relay:qr                                   # 本地启动 relay + 局域网二维码
+node relay/server.js --public-url https://xxx.ngrok-free.app   # 使用第三方临时随机域名自动出码
+
+# 已有运行中的 relay / Docker，随时补打二维码或外挂临时隧道：
+npm run qr                                         # 读取本地配置与局域网 IP（及已开隧道），终端直接出码
+node deploy/qr.cjs --web                           # 打开本机 127.0.0.1 高清扫码页（可切换一键加入 / App 直连码 / 纯网址）
+node deploy/qr.cjs --tunnel --env deploy/docker/.env  # 给本地 Docker relay 挂上 Cloudflare 临时随机域名并出码
+node deploy/qr.cjs https://xxx.cpolar.top          # 为任意第三方临时域名生成手机一键扫码二维码
+```
+
+- **手机端一键加入方式**：
+  1. **Android / iOS App 内点「扫码填入」**（或选相册二维码截图）：扫终端或 `127.0.0.1` 扫码页的二维码，自动填入临时域名与查看端令牌并直接连入。
+  2. **手机系统相机直扫**：扫「一键扫码加入」码会在浏览器打开并自动消费 `#t=` 令牌（随后立即用 `history.replaceState` 清掉地址栏 hash，`#fragment` 永不经 HTTP 发往代理日志）；扫「App 直连码」（`pi-remote://connect?...`）可直接唤起已安装的 Android / iOS App。
+- **隐私与投屏模式**：终端纯文本行永不回显明文令牌；如需投屏或分享不含令牌的纯网址二维码，加 `--url-only-qr`（`deploy/qr.cjs` 用 `--url-only`）或在 `127.0.0.1` 扫码页切到「仅网址」。
+
+如果你希望完全手动用环境变量在本机启动最小闭环（不生成 `relay/config.json`），PowerShell 写法：
 
 ```powershell
 $env:PI_REMOTE_LOCAL_TOKEN = "<至少 16 字符>"
@@ -341,10 +375,9 @@ $env:PI_REMOTE_ADMIN_TOKEN = "<至少 16 字符，和上面两个都不同>"   #
 ```powershell
 cd D:\pi-myself
 npm install
-npm run relay                                  # 127.0.0.1:7001 + 7002
+npm run relay:qr                               # 127.0.0.1:7001 + 7002，并打印局域网扫码二维码（出门换 npm run relay:tunnel）
 # 另一个终端：
 deploy\start-pi.cmd
-# 浏览器 http://127.0.0.1:7002 ，token 用你给 relay 配的 viewerToken
 ```
 
 macOS / Linux：
@@ -355,7 +388,7 @@ npm install
 export PI_REMOTE_LOCAL_TOKEN="<至少 16 字符>"
 export PI_REMOTE_VIEWER_TOKEN="<至少 16 字符，和 local 不同>"
 export PI_REMOTE_ADMIN_TOKEN="<至少 16 字符，和上面两个都不同>"   # 可选
-npm run relay                                  # 127.0.0.1:7001 + 7002
+npm run relay:qr                               # 127.0.0.1:7001 + 7002，并打印局域网扫码二维码（出门换 npm run relay:tunnel）
 # 另一个终端：
 deploy/start-pi.sh
 ```

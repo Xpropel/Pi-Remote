@@ -1,8 +1,12 @@
 import UIKit
 import Capacitor
+import CoreImage
+import PhotosUI
+import UniformTypeIdentifiers
+import Vision
 
 /// Custom Capacitor ViewController that registers Pi-Remote's local iOS native plugins
-/// (`PiLiveUpdatePlugin` for Dynamic Island & Lock Screen Live Activities) and mirrors
+/// (`PiLiveUpdatePlugin`, `PiFileSharePlugin`, `PiQrPhotoPlugin`) and mirrors
 /// Android's keyboard/resume viewport hygiene so returning from background never leaves
 /// a stale keyboard offset or empty bottom void in WKWebView.
 class PiBridgeViewController: CAPBridgeViewController {
@@ -12,6 +16,7 @@ class PiBridgeViewController: CAPBridgeViewController {
     override open func capacitorDidLoad() {
         bridge?.registerPluginInstance(PiLiveUpdatePlugin())
         bridge?.registerPluginInstance(PiFileSharePlugin())
+        bridge?.registerPluginInstance(PiQrPhotoPlugin())
     }
 
     override open func viewDidLoad() {
@@ -181,5 +186,191 @@ public class PiFileSharePlugin: CAPPlugin, CAPBridgedPlugin {
             return "download"
         }
         return cleaned
+    }
+}
+
+/// Native iOS photo-library QR code scanner (`PHPickerViewController` + Apple `Vision`).
+///
+/// Uses iOS 14+'s out-of-process `PHPickerViewController` (zero camera permission and zero full
+/// photo-library permission prompt) combined with `VNDetectBarcodesRequest` (.qr) plus a CoreImage
+/// `CIColorInvert` fallback so even high-res tall screenshots or dark-mode inverted terminal QR
+/// codes decode reliably on the first try.
+@objc(PiQrPhotoPlugin)
+public class PiQrPhotoPlugin: CAPPlugin, CAPBridgedPlugin {
+    public let identifier = "PiQrPhotoPlugin"
+    public let jsName = "PiQrPhoto"
+    public let pluginMethods: [CAPPluginMethod] = [
+        CAPPluginMethod(name: "pickAndScanQr", returnType: CAPPluginReturnPromise),
+    ]
+
+    private var activeSession: PickerSession?
+
+    @objc func pickAndScanQr(_ call: CAPPluginCall) {
+        DispatchQueue.main.async { [weak self] in
+            guard let self else {
+                call.resolve(["ok": false, "error": "Plugin unavailable"])
+                return
+            }
+            guard let rootVC = self.bridge?.viewController else {
+                call.resolve(["ok": false, "error": "No active view controller"])
+                return
+            }
+
+            if let stale = self.activeSession {
+                stale.finish(["ok": false, "cancelled": true])
+                self.activeSession = nil
+            }
+
+            var config = PHPickerConfiguration()
+            config.selectionLimit = 1
+            config.filter = .images
+
+            let picker = PHPickerViewController(configuration: config)
+            let session = PickerSession(call: call) { [weak self] in
+                self?.activeSession = nil
+            }
+            self.activeSession = session
+            picker.delegate = session
+            picker.presentationController?.delegate = session
+
+            var presenter: UIViewController = rootVC
+            while let next = presenter.presentedViewController {
+                presenter = next
+            }
+            presenter.present(picker, animated: true)
+        }
+    }
+
+    private final class PickerSession: NSObject, PHPickerViewControllerDelegate, UIAdaptivePresentationControllerDelegate {
+        private let call: CAPPluginCall
+        private let onRelease: () -> Void
+        private var finished = false
+
+        init(call: CAPPluginCall, onRelease: @escaping () -> Void) {
+            self.call = call
+            self.onRelease = onRelease
+        }
+
+        func finish(_ payload: [String: Any]) {
+            DispatchQueue.main.async {
+                guard !self.finished else { return }
+                self.finished = true
+                self.call.resolve(payload)
+                self.onRelease()
+            }
+        }
+
+        func presentationControllerDidDismiss(_ presentationController: UIPresentationController) {
+            finish(["ok": false, "cancelled": true])
+        }
+
+        func picker(_ picker: PHPickerViewController, didFinishPicking results: [PHPickerResult]) {
+            picker.dismiss(animated: true)
+            guard let provider = results.first?.itemProvider else {
+                finish(["ok": false, "cancelled": true])
+                return
+            }
+
+            let imageType = UTType.image.identifier
+            if provider.hasItemConformingToTypeIdentifier(imageType) {
+                provider.loadDataRepresentation(forTypeIdentifier: imageType) { [weak self] data, _ in
+                    guard let self else { return }
+                    if let data, !data.isEmpty {
+                        self.decodeImageData(data)
+                        return
+                    }
+                    self.loadUIImageFallback(from: provider)
+                }
+            } else {
+                loadUIImageFallback(from: provider)
+            }
+        }
+
+        private func loadUIImageFallback(from provider: NSItemProvider) {
+            guard provider.canLoadObject(ofClass: UIImage.self) else {
+                finish(["ok": false, "notFound": true])
+                return
+            }
+            provider.loadObject(ofClass: UIImage.self) { [weak self] obj, _ in
+                guard let self else { return }
+                guard let uiImage = obj as? UIImage else {
+                    self.finish(["ok": false, "notFound": true])
+                    return
+                }
+                DispatchQueue.global(qos: .userInitiated).async {
+                    if let qr = Self.detectQr(in: uiImage) {
+                        self.finish(["ok": true, "text": qr])
+                    } else {
+                        self.finish(["ok": false, "notFound": true])
+                    }
+                }
+            }
+        }
+
+        private func decodeImageData(_ data: Data) {
+            DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+                guard let self else { return }
+                if let qr = Self.detectQr(in: data) {
+                    self.finish(["ok": true, "text": qr])
+                } else {
+                    self.finish(["ok": false, "notFound": true])
+                }
+            }
+        }
+
+        private static func detectQr(in data: Data) -> String? {
+            if let hit = runVisionQr(handler: VNImageRequestHandler(data: data, options: [:])) {
+                return hit
+            }
+            if let ci = CIImage(data: data), let inverted = invertImage(ci) {
+                return runVisionQr(handler: VNImageRequestHandler(ciImage: inverted, options: [:]))
+            }
+            return nil
+        }
+
+        private static func detectQr(in image: UIImage) -> String? {
+            if let cg = image.cgImage {
+                if let hit = runVisionQr(handler: VNImageRequestHandler(cgImage: cg, options: [:])) {
+                    return hit
+                }
+                let ci = CIImage(cgImage: cg)
+                if let inverted = invertImage(ci) {
+                    return runVisionQr(handler: VNImageRequestHandler(ciImage: inverted, options: [:]))
+                }
+            }
+            if let ci = image.ciImage {
+                if let hit = runVisionQr(handler: VNImageRequestHandler(ciImage: ci, options: [:])) {
+                    return hit
+                }
+                if let inverted = invertImage(ci) {
+                    return runVisionQr(handler: VNImageRequestHandler(ciImage: inverted, options: [:]))
+                }
+            }
+            return nil
+        }
+
+        private static func invertImage(_ ci: CIImage) -> CIImage? {
+            guard let filter = CIFilter(name: "CIColorInvert") else { return nil }
+            filter.setValue(ci, forKey: kCIInputImageKey)
+            return filter.outputImage
+        }
+
+        private static func runVisionQr(handler: VNImageRequestHandler) -> String? {
+            let request = VNDetectBarcodesRequest()
+            request.symbologies = [.qr]
+            do {
+                try handler.perform([request])
+            } catch {
+                return nil
+            }
+            guard let observations = request.results else { return nil }
+            for obs in observations {
+                if let raw = obs.payloadStringValue?.trimmingCharacters(in: .whitespacesAndNewlines),
+                   !raw.isEmpty {
+                    return raw
+                }
+            }
+            return nil
+        }
     }
 }

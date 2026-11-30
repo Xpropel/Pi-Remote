@@ -11,6 +11,7 @@ const os = require("node:os");
 const dgram = require("node:dgram");
 const http = require("node:http");
 const { spawn, spawnSync } = require("node:child_process");
+const localQr = require("./local-qr.cjs");
 
 const {
   ROOT,
@@ -1468,10 +1469,13 @@ function rankLanCandidates(interfaces, routeAddress = "") {
       const m = address.match(/^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/);
       if (!m || m.slice(1).some((n) => Number(n) > 255)) continue;
       if (address.startsWith("169.254.")) continue;
+      // 198.18.0.0/15（RFC 2544）常被代理软件 TUN 模式用作假 IP，局域网手机不可达
+      if (address.startsWith("198.18.") || address.startsWith("198.19.")) continue;
       let score = 100;
       const lower = String(name).toLowerCase();
-      if (VIRTUAL_IFACE_TOKENS.some((t) => lower.includes(t))) score -= 500;
-      if (routeAddress && address === routeAddress) score += 1000;
+      const isVirtual = VIRTUAL_IFACE_TOKENS.some((t) => lower.includes(t));
+      if (isVirtual) score -= 500;
+      if (routeAddress && address === routeAddress) score += isVirtual ? 50 : 1000;
       out.push({ name, address, score });
     }
   }
@@ -1999,8 +2003,8 @@ function printLocalAccessLines(keeper, out) {
 
 /* ---------- --share：只出示访问地址（不配对） ----------
  * 免服务器模式专用：管家拉起本机 relay + 按需开隧道，窗口页与终端并列出示
- * 局域网地址与隧道网址（各带二维码）。窗口骨架与 /state 轮询沿用 link 窗口的做法，
- * 样式令牌同一套（不另起设计体系）。窗口开着地址才有效，关窗即全停。
+ * 局域网地址与隧道网址（各带一键扫码加入二维码 / App 直连码 / 纯网址码）。
+ * 窗口开着地址才有效，关窗即全停；实现统一复用 deploy/lib/local-qr.cjs。
  */
 
 function shareQrSvg(state, key, url) {
@@ -2008,254 +2012,67 @@ function shareQrSvg(state, key, url) {
   state._svgCache = state._svgCache || {};
   const hit = state._svgCache[key];
   if (hit && hit.url === url) return hit.svg;
-  let svg = "";
-  const qr = loadQrLib();
-  if (qr) {
-    try {
-      svg = qr.matrixToSvg(qr.createQrMatrix(url).modules);
-    } catch {}
-  }
+  const svg = localQr.qrSvgForText(url);
   state._svgCache[key] = { url, svg };
   return svg;
 }
 
-/** 分享窗口 /state 数据面：双源地址 + 隧道状态；令牌永不进这个通道 */
+/** 分享窗口 /state 数据面：双源地址 + 隧道状态 + 扫码 SVG；viewerToken 明文永不进 /state JSON */
 function shareWindowStateJson(state) {
-  const tunnelUrl = state.tunnel ? state.tunnel.url || "" : "";
-  return {
-    deviceName: state.deviceName || "",
-    platformLabel: state.platformLabel || "",
-    lanUrl: state.lanUrl || "",
-    lanCandidates: state.lanCandidates || [],
-    lanQrSvg: shareQrSvg(state, "lan", state.lanUrl || ""),
-    tunnelStatus: state.tunnel ? state.tunnel.status || "off" : "off",
-    tunnelUrl,
-    tunnelQrSvg: shareQrSvg(state, "tunnel", tunnelUrl),
-    tunnelError: state.tunnel && state.tunnel.error ? state.tunnel.error : "",
-    serverNow: Date.now(),
-  };
+  return localQr.buildQrWindowStateJson(state);
 }
 
-function renderSharePage(state) {
-  const initial = JSON.stringify(shareWindowStateJson(state)).replace(/</g, "\\u003c");
-  const deviceName = escapeHtml(state.deviceName || "");
-  const platform = escapeHtml(state.platformLabel || "");
-  return `<!DOCTYPE html>
-<html lang="zh-CN">
-<head>
-<meta charset="UTF-8">
-<meta name="viewport" content="width=device-width, initial-scale=1.0">
-<title>Pi-Remote · 分享访问地址</title>
-<style>
-  :root{
-    --page-bg:#0e0e10; --main-bg:rgba(20,20,23,.55);
-    --t1:#ededf0; --t2:#c9c9cf; --t3:#a9a9b1; --t4:#7c7c84; --t5:#5f5f66;
-    --ic:#8e8e96; --ink:#ececf1;
-    --line:rgba(255,255,255,.08); --card-line:rgba(255,255,255,.07);
-    --accent:#a78bfa; --wait:#e0a63f; --ok:#3fb96f;
-    --font:-apple-system,BlinkMacSystemFont,"PingFang SC","Hiragino Sans GB","Microsoft YaHei","Noto Sans CJK SC",sans-serif;
-    --mono:ui-monospace,"SF Mono","Cascadia Mono",Consolas,"Roboto Mono",monospace;
-  }
-  *{margin:0;padding:0;box-sizing:border-box;}
-  body{ font-family:var(--font); color:var(--t1); background:var(--page-bg); -webkit-font-smoothing:antialiased; }
-  .stage{
-    min-height:100vh; display:flex; flex-direction:column; align-items:center; justify-content:center; padding:34px 20px 56px;
-    background:
-      radial-gradient(880px 520px at 10% -8%, rgba(106,74,224,.16), rgba(106,74,224,0) 60%),
-      radial-gradient(760px 520px at 96% 108%, rgba(47,90,160,.12), rgba(47,90,160,0) 62%),
-      linear-gradient(160deg,#17181b 0%,#0e0e10 58%,#101013 100%);
-  }
-  .win{
-    width:400px; max-width:92vw; border-radius:16px; overflow:hidden; background:var(--main-bg);
-    -webkit-backdrop-filter:blur(28px) saturate(1.2); backdrop-filter:blur(28px) saturate(1.2);
-    border:1px solid var(--line); box-shadow:0 24px 64px rgba(0,0,0,.5), 0 4px 16px rgba(0,0,0,.35);
-  }
-  .whead{ display:flex; align-items:flex-start; padding:20px 22px 0; }
-  .whead .tt{ flex:1; min-width:0; }
-  .whead h1{ font-size:15px; font-weight:600; color:var(--t1); line-height:21px; }
-  .whead .sub{ margin-top:3px; font-size:12.5px; line-height:17px; color:var(--t3); }
-  .devrow{ margin:16px 22px 0; display:flex; align-items:center; gap:10px; background:rgba(255,255,255,.05); border-radius:10px; padding:9px 12px; }
-  .devtile{ width:30px; height:30px; flex:none; border-radius:8px; background:rgba(255,255,255,.09); color:#dcdce0; display:flex; align-items:center; justify-content:center; }
-  .devrow .dn{ flex:1; min-width:0; }
-  .devrow .dn .n{ font-size:13.5px; font-weight:600; color:var(--t1); line-height:18px; white-space:nowrap; overflow:hidden; text-overflow:ellipsis; }
-  .devrow .dn .m{ font-size:11.5px; color:var(--t4); line-height:15px; margin-top:1px; }
-  .ondot{ width:7px; height:7px; border-radius:50%; background:var(--ok); flex:none; }
-  .devrow .st{ font-size:11.5px; color:var(--t3); flex:none; }
-  .wbody{ padding:20px 22px 22px; }
-  .seclab{ display:flex; align-items:baseline; justify-content:space-between; margin-bottom:10px; }
-  .seclab .lb{ font-size:11px; letter-spacing:.12em; color:var(--t4); text-transform:uppercase; }
-  .seclab .alt{ font-size:11.5px; color:var(--t5); }
-  .seclab .alt.ready{ color:var(--ok); }
-  .seclab .alt.waiting{ color:var(--wait); }
-  .qrcard{ position:relative; width:260px; margin:0 auto; border-radius:12px; background:#f4f4f5; padding:26px; box-shadow:0 2px 10px rgba(0,0,0,.35); }
-  .qrbox{ width:208px; height:208px; }
-  .qrbox svg{ display:block; width:208px; height:208px; }
-  .qrbox .empty{ width:208px; height:208px; display:flex; align-items:center; justify-content:center; color:#55555c; font-size:12.5px; text-align:center; padding:0 18px; line-height:19px; }
-  .urlbox{
-    margin-top:12px; text-align:center; font-family:var(--mono); font-size:13px; color:var(--ink);
-    background:rgba(255,255,255,.04); border:1px solid var(--card-line); border-radius:10px; padding:9px 8px;
-    word-break:break-all; line-height:19px;
-  }
-  .urlbox.dim{ color:var(--t5); font-family:var(--font); }
-  .divider{ height:1px; background:var(--card-line); margin:22px 0 18px; }
-  .cand{ margin-top:8px; text-align:center; font-size:11.5px; line-height:17px; color:var(--t5); word-break:break-all; }
-  .foot{ margin-top:14px; font-size:11.5px; line-height:16px; color:var(--t5); }
-</style>
-</head>
-<body>
-<div class="stage">
-  <section class="win" aria-label="分享访问地址窗口">
-    <div class="whead">
-      <div class="tt">
-        <h1>分享访问地址</h1>
-        <div class="sub">这台电脑正以免服务器模式运行 Pi-Remote。出门用公网地址，在家用局域网地址，手机扫码或输入网址打开。</div>
-      </div>
-    </div>
-    <div class="devrow">
-      <div class="devtile">
-        <svg width="16" height="16" viewBox="0 0 16 16" fill="none"><rect x="1.5" y="2.5" width="13" height="9" rx="1.5" stroke="currentColor" stroke-width="1.3"/><path d="M5.5 14h5" stroke="currentColor" stroke-width="1.3" stroke-linecap="round"/></svg>
-      </div>
-      <div class="dn">
-        <div class="n">${deviceName}</div>
-        <div class="m">${platform} · 免服务器（本地）模式</div>
-      </div>
-      <span class="ondot" title="在线"></span><span class="st">在线</span>
-    </div>
-    <div class="wbody">
-      <div class="seclab"><span class="lb">公网地址 · 出门用</span><span class="alt" id="tstatus">隧道启动中…</span></div>
-      <div class="qrcard"><div class="qrbox" id="tqr"><div class="empty">隧道就绪后这里会出现二维码</div></div></div>
-      <div class="urlbox dim" id="turl">正在向 Cloudflare 申请这次的网址…</div>
-      <div class="foot">公网网址每次重启都会变，变了请重新看这个页面；关掉 attach 窗口，隧道立即关闭，网址随即失效。</div>
-      <div class="divider"></div>
-      <div class="seclab"><span class="lb">局域网地址 · 同一 Wi-Fi</span><span class="alt">在家用这个，不用等隧道</span></div>
-      <div class="qrcard"><div class="qrbox" id="lqr"><div class="empty">没有可用的局域网地址</div></div></div>
-      <div class="urlbox" id="lurl"></div>
-      <div class="cand" id="lcand"></div>
-      <div class="foot">只有 viewer 端口会经隧道对外，本地通道永远只留在这台电脑上。打开页面要输入的 viewer 令牌就是门锁：地址只给信任的人。</div>
-    </div>
-  </section>
-</div>
-<script>
-  var S = ${initial};
-  function el(id){ return document.getElementById(id); }
-  function setQr(id, svg){
-    var box = el(id);
-    if (!box) return;
-    if (svg){
-      if (box.getAttribute('data-svg') !== svg){ box.innerHTML = svg; box.setAttribute('data-svg', svg); }
-    }
-  }
-  function applyState(s){
-    S = s;
-    var ts = el('tstatus'), tu = el('turl');
-    if (s.tunnelStatus === 'ready'){
-      ts.textContent = '已就绪'; ts.className = 'alt ready';
-      tu.textContent = s.tunnelUrl; tu.className = 'urlbox';
-      setQr('tqr', s.tunnelQrSvg);
-    } else if (s.tunnelStatus === 'failed'){
-      ts.textContent = '没开起来'; ts.className = 'alt waiting';
-      tu.textContent = s.tunnelError || '隧道没能建立，局域网地址照常可用'; tu.className = 'urlbox dim';
-    } else if (s.tunnelStatus === 'starting'){
-      ts.textContent = '启动中…'; ts.className = 'alt waiting';
-    } else {
-      ts.textContent = '未开启'; ts.className = 'alt';
-      tu.textContent = '隧道未开启'; tu.className = 'urlbox dim';
-    }
-    if (s.lanUrl){
-      el('lurl').textContent = s.lanUrl;
-      setQr('lqr', s.lanQrSvg);
-      el('lcand').textContent = (s.lanCandidates && s.lanCandidates.length)
-        ? '打不开时试试：' + s.lanCandidates.join(' 、 ') : '';
-    } else {
-      el('lurl').textContent = '没有可用的局域网地址（没连 Wi-Fi/网线？）';
-      el('lurl').className = 'urlbox dim';
-    }
-  }
-  setInterval(function(){
-    fetch('/state').then(function(r){ return r.json(); }).then(applyState).catch(function(){});
-  }, 900);
-  applyState(S);
-</script>
-</body>
-</html>`;
+function renderSharePage(state, options) {
+  return localQr.renderQrWindowPage(state, options);
 }
 
-/** 分享窗口服务：与 link 窗口同一骨架（只绑 127.0.0.1 随机端口，/state 轮询） */
-function startShareWindowServer(state) {
-  const server = http.createServer((request, response) => {
-    try {
-      const u = new URL(String(request.url || "/"), "http://127.0.0.1");
-      if (request.method === "GET" && u.pathname === "/state") {
-        response.writeHead(200, { "Content-Type": "application/json; charset=utf-8", "Cache-Control": "no-store" });
-        response.end(JSON.stringify(shareWindowStateJson(state)));
-        return;
-      }
-      if (request.method === "GET" && (u.pathname === "/" || u.pathname === "/index.html")) {
-        response.writeHead(200, { "Content-Type": "text/html; charset=utf-8", "Cache-Control": "no-store" });
-        response.end(renderSharePage(state));
-        return;
-      }
-      response.writeHead(404, { "Content-Type": "text/plain; charset=utf-8" });
-      response.end("not found");
-    } catch {
-      try {
-        response.writeHead(500);
-        response.end();
-      } catch {}
-    }
-  });
-  return new Promise((resolve) => {
-    server.once("error", () => resolve(null));
-    server.listen(0, "127.0.0.1", () => {
-      const addr = server.address();
-      resolve({
-        server,
-        url: `http://127.0.0.1:${addr.port}/`,
-        close: () => {
-          try {
-            server.close();
-          } catch {}
-        },
-      });
-    });
-  });
+/** 分享窗口服务：只绑 127.0.0.1 随机端口，支持 /state 轮询与 nonce 保护的 POST /copy-link */
+function startShareWindowServer(state, options) {
+  return localQr.startQrWindowServer(state, options);
 }
 
 /** 终端打印一条网址的字符二维码（太长/太窄时降级为只印网址） */
 function printUrlQr(url, { out, terminalWidth }) {
-  const qr = loadQrLib();
-  if (!qr || !url) return;
-  try {
-    const m = qr.createQrMatrix(url);
-    if (m.version > 16) return;
-    const lines = qr.matrixToTerminalLines(m.modules, { quiet: 4 });
-    if (lines.length && lines[0].length <= terminalWidth) {
-      for (const line of lines) out(line);
-    }
-  } catch {}
+  localQr.printTerminalQr(url, { out, terminalWidth });
 }
 
-function printShareOffer(state, { out, terminalWidth }) {
-  out("");
+function printShareOffer(state, { out, terminalWidth, viewerToken, serverName, urlOnlyQr } = {}) {
+  const token = urlOnlyQr || (state && state.urlOnlyQr)
+    ? ""
+    : String(viewerToken != null ? viewerToken : (state && state.viewerToken) || "").trim();
+  const name = String(serverName != null ? serverName : (state && (state.serverName || state.deviceName)) || "").trim();
   if (state.lanUrl) {
-    out("局域网地址（手机连同一个 Wi-Fi，扫一扫或输入网址）：");
-    printUrlQr(state.lanUrl, { out, terminalWidth });
-    out("  " + state.lanUrl);
-    if (state.lanCandidates && state.lanCandidates.length) out(`  手机打不开时试试：${state.lanCandidates.join(" 、 ")}`);
+    localQr.printMobileJoinOffer({
+      title: "局域网地址（手机连同一个 Wi-Fi，扫一扫或输入网址）：",
+      url: state.lanUrl,
+      viewerToken: token,
+      serverName: name,
+      urlOnlyQr: !token,
+      alternatives: state.lanCandidates,
+      out,
+      terminalWidth,
+    });
   } else {
+    out("");
     out("没探到可用的局域网地址（没连 Wi-Fi/网线？），先用下面的公网地址。");
   }
 }
 
-function printTunnelOffer(url, { out, terminalWidth }) {
-  out("");
-  out("公网地址（出门也能打开，手机扫一扫）：");
-  printUrlQr(url, { out, terminalWidth });
-  out("  " + url);
-  out("这个网址每次重启都会变；关掉 attach 窗口，隧道立即关闭、网址随即失效。");
+function printTunnelOffer(url, { out, terminalWidth, viewerToken, serverName, urlOnlyQr } = {}) {
+  const token = urlOnlyQr ? "" : String(viewerToken || "").trim();
+  localQr.printMobileJoinOffer({
+    title: "公网地址（临时随机域名，出门也能打开，手机扫一扫即可加入）：",
+    url,
+    viewerToken: token,
+    serverName: String(serverName || "").trim(),
+    urlOnlyQr: !token,
+    footer: "这个网址每次重启都会变；关掉 attach 窗口，隧道立即关闭、网址随即失效。",
+    out,
+    terminalWidth,
+  });
 }
 
-/** --share：本地模式专用。管家拉起 relay + 开隧道，只出示双源地址，常驻到 Ctrl-C */
+/** --share：本地模式专用。管家拉起 relay + 开隧道，出示双源地址与一键扫码加入二维码，常驻到 Ctrl-C */
 async function shareMain(args, envPath, options = {}) {
   const out = options.writeOut || ((line) => console.log(line));
   const error = options.writeErr || ((line) => console.error(line));
@@ -2274,11 +2091,17 @@ async function shareMain(args, envPath, options = {}) {
     error("  先运行 node deploy/setup.cjs --local 生成本地配置，再运行 attach --share。");
     return 1;
   }
+  const urlOnlyQr = !!args.urlOnlyQr;
+  const viewerToken = urlOnlyQr ? "" : String((info.config && info.config.viewerToken) || "").trim();
+  const serverName = String((info.config && info.config.serverName) || config.deviceName || "").trim();
   const state = {
     deviceName: config.deviceName || defaultDeviceName(platform),
+    serverName,
     platformLabel: platformLabel(platform),
     lanUrl: "",
     lanCandidates: [],
+    viewerToken,
+    urlOnlyQr,
     tunnel: { status: "off", url: "", error: "" },
   };
   let tunnelPrinted = false;
@@ -2307,7 +2130,7 @@ async function shareMain(args, envPath, options = {}) {
       if (line) out(line);
       if (t.status === "ready" && t.url && !tunnelPrinted) {
         tunnelPrinted = true;
-        printTunnelOffer(t.url, { out, terminalWidth });
+        printTunnelOffer(t.url, { out, terminalWidth, viewerToken, serverName, urlOnlyQr });
       }
     },
   });
@@ -2342,10 +2165,12 @@ async function shareMain(args, envPath, options = {}) {
     out(ensured.owned ? "免服务器模式：本地 relay 已拉起" : "免服务器模式：本地 relay 已在运行（不是本窗口拉起的，不接管）");
     if (options.shareWindow !== false) {
       win = await startShareWindowServer(state);
-      if (win && options.openBrowser !== false) openBrowserDefault(win.url, platform, options.spawnImplForBrowser || spawn);
+      if (win && options.openBrowser !== false && !args.noBrowser) {
+        openBrowserDefault(win.url, platform, options.spawnImplForBrowser || spawn);
+      }
     }
-    printShareOffer(state, { out, terminalWidth });
-    if (win) out(`分享窗口：${win.url}（只在本机 127.0.0.1 打开；隧道网址就绪后页面会自动更新）`);
+    printShareOffer(state, { out, terminalWidth, viewerToken, serverName, urlOnlyQr });
+    if (win) out(`分享窗口：${win.url}（只在本机 127.0.0.1 打开；支持一键加入码 / App 直连码 / 纯网址切换，隧道就绪后自动更新）`);
     state.tunnel.status = "starting";
     await keeper.startTunnel();
     out("分享中：这个窗口开着，上面两个地址就有效；按 Ctrl-C 关闭（隧道与本地 relay 一并停）。");

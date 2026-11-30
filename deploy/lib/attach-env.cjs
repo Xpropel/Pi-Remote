@@ -504,7 +504,7 @@ function formatPairCode(code) {
 }
 
 function parseArgs(argv) {
-  const out = { dirs: [], maxHours: DEFAULT_MAX_HOURS, viewerPort: 0, init: false, help: false, pair: "", upgradeToKey: "", link: false, share: false, tunnel: false, relay: "", doctor: false, env: "", allowRemote: false };
+  const out = { dirs: [], maxHours: DEFAULT_MAX_HOURS, viewerPort: 0, init: false, help: false, pair: "", upgradeToKey: "", link: false, share: false, tunnel: false, qr: false, urlOnlyQr: false, noBrowser: false, relay: "", doctor: false, env: "", allowRemote: false };
   const args = Array.isArray(argv) ? argv : [];
   for (let i = 0; i < args.length; i++) {
     const a = String(args[i]);
@@ -520,6 +520,9 @@ function parseArgs(argv) {
     else if (a === "--link") out.link = true;
     else if (a === "--share") out.share = true;
     else if (a === "--tunnel") out.tunnel = true;
+    else if (a === "--qr") out.qr = true;
+    else if (a === "--url-only-qr" || a === "--url-only") out.urlOnlyQr = true;
+    else if (a === "--no-browser") out.noBrowser = true;
     else if (a === "--relay" || a.startsWith("--relay=")) {
       const raw = String(a.startsWith("--relay=") ? a.slice("--relay=".length) : args[++i] ?? "").trim();
       if (!/^wss?:\/\/\S+$/.test(raw)) throw new Error("--relay 需要 ws:// 或 wss:// 地址");
@@ -1013,8 +1016,11 @@ pi-remote attach --doctor
   --pair        用网页上「添加或管理设备」给的配对码换这台电脑自己的设备令牌，写进 .env 后退出
   --upgrade-to-key 已用设备令牌配对的电脑改走身份钥：拿一枚新配对码运行，登记公钥并当场作废旧令牌（已是钥模式会直接说明，不做更改）
   --link        在本机出示二维码与对照码，手机扫码确认后把设备令牌写进 .env 后退出（relay 需支持扫码链接；太旧时改用 --pair）
-  --share       免服务器模式：拉起本机 relay 并开公网隧道，只出示访问地址（局域网地址 + 隧道网址，各带二维码），不配对
-  --tunnel      连接窗口 / --link 时顺带开 Cloudflare 公网隧道（仅免服务器模式；默认关，按需开；网址每次都会变）
+  --share       免服务器模式：拉起本机 relay 并开公网隧道，出示局域网 + 随机域名一键扫码二维码（支持浏览器与手机 App），不配对
+  --tunnel      连接窗口 / --link 时顺带开 Cloudflare 临时公网隧道，拿到随机域名后自动打印手机一键加入二维码并启动本机扫码页（仅免服务器模式）
+  --qr          免服务器模式开连接窗口时在终端打印局域网扫码二维码，并自动打开本机 127.0.0.1 高清扫码页（可与 --tunnel 同用）
+  --url-only-qr 二维码仅包含访问网址，不内嵌查看端令牌（适合投屏或公开分享；文本地址永不回显明文令牌）
+  --no-browser  --qr / --share 模式下不自动打开本机浏览器，只在终端打印本机扫码页网址与字符二维码
   --relay       配对时使用的 relay 地址（.env 还没配 PI_REMOTE_RELAY 时用）
   --env <file>  显式指定 env 文件（默认仓库根 .env；也可用 ATTACH_ENV_FILE）
                 本地真实测试必须用独立 env + 127.0.0.1 relay，禁止连生产

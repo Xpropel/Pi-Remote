@@ -22,10 +22,14 @@ WORKDIR /app
 COPY package.json package-lock.json ./
 RUN npm ci --omit=dev && npm cache clean --force
 
-# Relay code, built static web UI, the pre-upgrade check helper, and the
-# license. Never copy deploy/docker/.env or local config into the image.
+# Relay code, built static web UI, local QR helper (optional for LAN/temporary-domain
+# local deployments), the pre-upgrade check helper, and the license. Never copy
+# deploy/docker/.env or local config into the image.
 COPY --chown=node:node relay/ ./relay/
 COPY --from=web-builder --chown=node:node /build/web ./web/
+COPY --chown=node:node deploy/qrcode.js ./deploy/qrcode.js
+COPY --chown=node:node deploy/qr.cjs ./deploy/qr.cjs
+COPY --chown=node:node deploy/lib/local-qr.cjs ./deploy/lib/local-qr.cjs
 COPY --chown=node:node deploy/docker/pre-upgrade-check.cjs ./deploy/docker/pre-upgrade-check.cjs
 COPY --chown=node:node LICENSE ./
 

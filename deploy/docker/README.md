@@ -17,6 +17,27 @@ curl -s http://127.0.0.1:7002/healthz
 
 配置全部经 `.env` 注入，字段说明在 `.env.example` 里：`PI_REMOTE_LOCAL_TOKEN` 与 `PI_REMOTE_VIEWER_TOKEN` 必填（缺任何一个 compose 都会拒绝启动），`PI_REMOTE_ADMIN_TOKEN` 强烈建议填（不填则网页上无法生成配对码、撤销设备），其余可选。真实 token 只存在于 `.env`（已 gitignore），不进镜像、不进仓库。
 
+## 本地部署：临时随机域名 + 手机扫码加入（免云服务器）
+
+如果在自己电脑上用 Docker 运行 relay，没有固定公网域名，可以用下面任意一种方式生成手机一键扫码二维码（自动填入随机域名与查看端令牌，免手输）：
+
+1. **推荐（宿主机一键临时隧道 + 自动弹出 127.0.0.1 高清扫码页）**：
+   ```bash
+   docker compose up -d
+   # 回到仓库根目录执行（自动申请 Cloudflare 临时随机域名，仅转发 viewer 7002 端口）：
+   node deploy/qr.cjs --tunnel --env deploy/docker/.env
+   ```
+   终端会直接画出字符二维码，同时浏览器打开本机 `127.0.0.1` 扫码页（支持切换「一键扫码加入」「App 直连码 `pi-remote://`」「仅网址」及一键复制）。
+2. **纯容器 Cloudflare 临时隧道（`tunnel` profile）**：
+   ```bash
+   docker compose --profile tunnel up -d
+   docker compose logs tunnel | grep trycloudflare.com
+   # 把看到的 https://xxxx.trycloudflare.com 传给内置二维码脚本：
+   docker compose exec relay node deploy/qr.cjs https://xxxx.trycloudflare.com
+   ```
+3. **自带第三方临时随机域名（ngrok / cpolar / frp 等）**：
+   在 `deploy/docker/.env` 里设置 `PI_REMOTE_QR=1` 与 `PI_REMOTE_PUBLIC_URL=https://你的临时域名`，`docker compose up -d` 后执行 `docker compose logs relay` 即可直接扫码（不想内嵌令牌时加 `PI_REMOTE_QR_INCLUDE_TOKEN=0`）。
+
 ## 端口
 
 | 容器端口 | 宿主机映射（默认） | 说明 |

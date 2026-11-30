@@ -2744,5 +2744,17 @@ export const FR: Record<string, string> = {
   "正在准备文件预览…": "Préparation de l'aperçu du fichier…",
   "已保存到下载目录：{0}": "Enregistré dans Téléchargements : {0}",
   "下载失败：无法保存到设备下载目录": "Échec du téléchargement : impossible d'enregistrer dans Téléchargements",
-  "导出文件失败，请重试": "Échec de l'exportation du fichier, veuillez réessayer"
+  "导出文件失败，请重试": "Échec de l'exportation du fichier, veuillez réessayer",
+  "选择扫码方式": "Choisir le mode de scan QR",
+  "摄像头扫码": "Scanner avec la caméra",
+  "实时对准电脑端连接二维码识别": "Pointez la caméra vers le QR code de connexion de l'ordinateur",
+  "从相册选择图片": "Choisir une image dans la galerie",
+  "识别相册或截图中的二维码，无需相机权限": "Lit un QR code depuis une photo ou capture sans accès à la caméra",
+  "识别中…": "Analyse…",
+  "未在图片中识别到二维码，请确认图片清晰完整或改用粘贴链接": "Aucun QR code détecté dans l'image. Essayez une image plus nette ou collez le lien.",
+  "打开取景框实时识别": "Ouvrir le viseur de la caméra pour scanner en direct",
+  "正在识别图片中的二维码…": "Analyse du QR code dans l'image…",
+  "直接选取已保存的二维码截图": "Sélectionner une photo ou capture de QR enregistrée",
+  "当前环境不支持调用摄像头扫码，请改用相册图片或粘贴链接。": "Le scan par caméra n'est pas disponible ici. Choisissez une image ou collez le lien.",
+  "未能打开摄像头，请检查相机权限，或改用相册图片 / 粘贴链接。": "Impossible d'ouvrir la caméra. Vérifiez les permissions ou utilisez une image / collez le lien."
 }

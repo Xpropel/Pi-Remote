@@ -42,11 +42,14 @@
   "viewerLagBytes": 1048576,
   "viewerMaxBufferBytes": 67108864,
 
-  "_memory": "内存淘汰。roomIdleEvictMs：离线且无人观看的房间元数据保留时长；storeIdleEvictMs：存储热缓存空闲淘汰（文件保留）；snapshotCacheTtlMs：快照缓存 TTL；dedupeTtlMs：命令去重表保留时长（重发同 dedupeKey 返回首个结果）。",
+  "_memory": "内存淘汰。roomIdleEvictMs：离线且无人观看的房间元数据保留时长；storeIdleEvictMs：存储热缓存空闲淘汰（文件保留）；snapshotCacheTtlMs：快照缓存 TTL；dedupeTtlMs：命令去重表保留时长（重发同 dedupeKey 返回首个结果）；fileCacheTtlMs / fileCacheMaxBytes / fileCacheMaxItems：引用文件纯内存临时缓存时长（默认 5 分钟，永不落盘）与容量上限。",
   "roomIdleEvictMs": 21600000,
   "storeIdleEvictMs": 1800000,
   "snapshotCacheTtlMs": 1500,
   "dedupeTtlMs": 600000,
+  "fileCacheTtlMs": 300000,
+  "fileCacheMaxBytes": 33554432,
+  "fileCacheMaxItems": 128,
 
   "_sessions": "设备窗口/会话清单。maxSessionsListed：单设备一次列出的会话上限；harnessStartTimeoutMs：拉起新 pi 会话（harness_start）的超时；resendSnapshotWaitMs：订阅后补发快照的等待上限。webRoot：静态页面根目录，留空 = 仓库 web/（相对路径按进程 cwd 解析，一般留空）；exitOnListenError：监听失败是否直接退出（默认 true，测试/嵌入方设 false 让启动以 reject 报错）。",
   "maxSessionsListed": 200,

@@ -2744,5 +2744,17 @@ export const ES: Record<string, string> = {
   "正在准备文件预览…": "Preparando la vista previa del archivo…",
   "已保存到下载目录：{0}": "Guardado en Descargas: {0}",
   "下载失败：无法保存到设备下载目录": "Error al descargar: no se pudo guardar en Descargas",
-  "导出文件失败，请重试": "Error al exportar el archivo, inténtalo de nuevo"
+  "导出文件失败，请重试": "Error al exportar el archivo, inténtalo de nuevo",
+  "选择扫码方式": "Elegir modo de escaneo QR",
+  "摄像头扫码": "Escanear con cámara",
+  "实时对准电脑端连接二维码识别": "Apunta la cámara al código QR de conexión del equipo",
+  "从相册选择图片": "Elegir imagen de la galería",
+  "识别相册或截图中的二维码，无需相机权限": "Reconoce un código QR desde fotos o capturas sin permiso de cámara",
+  "识别中…": "Reconociendo…",
+  "未在图片中识别到二维码，请确认图片清晰完整或改用粘贴链接": "No se encontró ningún código QR en la imagen. Prueba con una imagen más clara o pega el enlace.",
+  "打开取景框实时识别": "Abre el visor de la cámara para escanear en directo",
+  "正在识别图片中的二维码…": "Escaneando código QR en la imagen…",
+  "直接选取已保存的二维码截图": "Selecciona una foto o captura de QR guardada",
+  "当前环境不支持调用摄像头扫码，请改用相册图片或粘贴链接。": "El escaneo con cámara no está disponible aquí. Usa una foto de la galería o pega el enlace.",
+  "未能打开摄像头，请检查相机权限，或改用相册图片 / 粘贴链接。": "No se pudo abrir la cámara. Comprueba los permisos o usa una foto de la galería / pega el enlace."
 }

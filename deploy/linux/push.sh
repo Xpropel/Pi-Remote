@@ -28,6 +28,7 @@ kit_files=(
   deploy/lib/attach-local-mode.cjs
   deploy/lib/attach-sysops.cjs
   deploy/lib/config-bridge.cjs
+  deploy/lib/local-qr.cjs
   deploy/lib/read-file.cjs
   deploy/session-library.cjs
   deploy/attach.sh

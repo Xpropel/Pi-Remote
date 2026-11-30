@@ -32,6 +32,8 @@ export interface PiLoginCardProps {
   onDeleteServer?: (id: string) => void
   onPasteLink?: () => void
   onScanQr?: () => void
+  /** 正在从相册图片中解码二维码 */
+  scanningQr?: boolean
   onToggleServerEdit?: () => void
   /** P4 契约：静态态（画廊截图）。不传时取 PiStaticContext */
   static?: boolean
@@ -63,6 +65,7 @@ export function PiLoginCard({
   onDeleteServer,
   onPasteLink,
   onScanQr,
+  scanningQr = false,
   onToggleServerEdit,
   static: staticProp,
   className,
@@ -206,14 +209,24 @@ export function PiLoginCard({
                   <button
                     type="button"
                     data-cw-id="pi-login-scan-qr"
+                    disabled={scanningQr}
                     onClick={onScanQr}
                     className={cn(
-                      "inline-flex items-center justify-center gap-1.5 rounded-(--cw-radius-button) border border-solid border-(--cw-border) bg-(--cw-bg) px-3 text-(length:--cw-text-sm) font-medium text-(--cw-text) transition active:scale-[0.98] active:bg-(--cw-row-hover)",
+                      "inline-flex items-center justify-center gap-1.5 rounded-(--cw-radius-button) border border-solid border-(--cw-border) bg-(--cw-bg) px-3 text-(length:--cw-text-sm) font-medium text-(--cw-text) transition active:scale-[0.98] active:bg-(--cw-row-hover) disabled:opacity-60",
                       phone ? "h-10" : "h-9",
                     )}
                   >
-                    <Camera size={14} strokeWidth={1.8} aria-hidden />
-                    <span>扫码填入</span>
+                    {scanningQr ? (
+                      <>
+                        <PiSpinner size={13} label="识别中…" />
+                        <span>识别中…</span>
+                      </>
+                    ) : (
+                      <>
+                        <Camera size={14} strokeWidth={1.8} aria-hidden />
+                        <span>扫码填入</span>
+                      </>
+                    )}
                   </button>
                 )}
               </div>

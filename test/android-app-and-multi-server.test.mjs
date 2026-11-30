@@ -36,6 +36,7 @@ import {
   resolveProviderBrand,
   SUPPORTED_PROVIDER_BRANDS,
 } from "../ui/src/components/pi/composer/providerBrand.ts";
+import { planQrScanPasses } from "../ui/src/components/pi/shell/qrImageDecode.ts";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const ROOT = path.resolve(__dirname, "..");
@@ -689,4 +690,46 @@ test("Android 16 Live Updates / Fluid Cloud produces 4-state English capsules, 3
   assert.match(paneContainer, /isAndroidNative\(\)/);
   assert.match(paneContainer, /nativeSaveFile\(/);
   assert.match(paneContainer, /file\.status === "loading"/);
+
+  // QR scan choice sheet (camera vs album photo) + multi-pass quiet-zone decoder
+  const squarePasses = planQrScanPasses(512, 512);
+  assert.equal(squarePasses.length, 1);
+  assert.equal(squarePasses[0].pad, 28);
+
+  const phoneShotPasses = planQrScanPasses(1264, 2780);
+  assert.equal(phoneShotPasses.length, 3, "Tall 2K phone screenshot must schedule full, downscaled, and center-crop passes");
+  assert.ok(phoneShotPasses[2].sy > 0 && phoneShotPasses[2].sh < 2780);
+
+  const qrModalSrc = fs.readFileSync(
+    path.join(ROOT, "ui", "src", "components", "pi", "shell", "PiQrScannerModal.tsx"),
+    "utf8",
+  );
+  assert.match(qrModalSrc, /export function PiQrSourceSheet/);
+  assert.match(qrModalSrc, /data-cw-id="pi-qr-source-camera"/);
+  assert.match(qrModalSrc, /data-cw-id="pi-qr-source-album"/);
+  assert.match(qrModalSrc, /data-cw-id="pi-qr-scanner-pick-photo"/);
+  assert.match(qrModalSrc, /inversionAttempts:\s*"attemptBoth"/);
+
+  const qrDecodeSrc = fs.readFileSync(
+    path.join(ROOT, "ui", "src", "components", "pi", "shell", "qrImageDecode.ts"),
+    "utf8",
+  );
+  assert.match(qrDecodeSrc, /export async function decodeQrFromImageFile/);
+  assert.match(qrDecodeSrc, /inversionAttempts/);
+  assert.match(qrDecodeSrc, /#000000/);
+
+  const loginContainerSrc = fs.readFileSync(
+    path.join(ROOT, "ui", "src", "pi", "containers", "LoginContainer.tsx"),
+    "utf8",
+  );
+  assert.match(loginContainerSrc, /<PiQrSourceSheet/);
+  assert.match(loginContainerSrc, /data-cw-id="pi-qr-album-input"/);
+  assert.match(loginContainerSrc, /decodeQrFromImageFile/);
+
+  const piAppSrc = fs.readFileSync(
+    path.join(ROOT, "ui", "src", "pi", "PiApp.tsx"),
+    "utf8",
+  );
+  assert.match(piAppSrc, /pi-qr-scanner-close/);
+  assert.match(piAppSrc, /pi-qr-source-cancel/);
 });

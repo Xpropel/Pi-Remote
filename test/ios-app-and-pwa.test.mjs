@@ -361,12 +361,27 @@ test("iOS Dynamic Island ActivityKit plugin, WidgetKit extension, keyboard resum
   assert.match(bridgeVc, /contentInsetAdjustmentBehavior = \.never/);
   assert.match(bridgeVc, /class PiFileSharePlugin:\s*CAPPlugin,\s*CAPBridgedPlugin/);
   assert.match(bridgeVc, /UIActivityViewController/);
+  assert.match(bridgeVc, /class PiQrPhotoPlugin:\s*CAPPlugin,\s*CAPBridgedPlugin/);
+  assert.match(bridgeVc, /PHPickerViewController/);
+  assert.match(bridgeVc, /VNDetectBarcodesRequest/);
+  assert.match(bridgeVc, /CIColorInvert/);
   assert.equal(HAS_CJK.test(bridgeVc), false, "PiBridgeViewController.swift must contain zero CJK characters");
 
   // iOS file downloads delegate to native UIActivityViewController share/save sheet (WKWebView ignores <a download>)
   assert.match(androidBridgeTs, /export async function nativeShareFile\(/);
+  assert.match(androidBridgeTs, /export async function nativePickAndScanQrPhoto\(/);
   const paneContainerTsx = fs.readFileSync(path.join(ROOT, "ui", "src", "pi", "containers", "PaneContainer.tsx"), "utf8");
   assert.match(paneContainerTsx, /if \(isIosNative\(\)\)[\s\S]*?nativeShareFile\(/);
+
+  // First-connect QR scan opens bottom choice Sheet (camera vs album) without requesting camera permission for album
+  const loginContainerTsx = fs.readFileSync(path.join(ROOT, "ui", "src", "pi", "containers", "LoginContainer.tsx"), "utf8");
+  assert.match(loginContainerTsx, /<PiQrSourceSheet/);
+  assert.match(loginContainerTsx, /nativePickAndScanQrPhoto\(/);
+  const qrModalTsx = fs.readFileSync(path.join(ROOT, "ui", "src", "components", "pi", "shell", "PiQrScannerModal.tsx"), "utf8");
+  assert.match(qrModalTsx, /export function PiQrSourceSheet/);
+  assert.match(qrModalTsx, /data-cw-id="pi-qr-source-camera"/);
+  assert.match(qrModalTsx, /data-cw-id="pi-qr-source-album"/);
+  assert.match(qrModalTsx, /inversionAttempts:\s*"attemptBoth"/);
 
   // Native iOS app uses real system Dynamic Island when backgrounded and must not
   // overlay a duplicate in-app floating capsule while the user is inside the app

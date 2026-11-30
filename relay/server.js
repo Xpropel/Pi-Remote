@@ -498,11 +498,71 @@ function sweepExpiredRooms({ dataDir, accountsDir, retentionDays, rooms, store, 
 }
 
 /* ---------------- main ---------------- */
+function loadLocalQrHelper() {
+  const helperPath = path.resolve(__dirname, "..", "deploy", "lib", "local-qr.cjs");
+  if (!fs.existsSync(helperPath)) return null;
+  try {
+    return require(helperPath);
+  } catch {
+    return null;
+  }
+}
+
+function printRelayHelp() {
+  console.log(`Pi-Remote relay 中转服务器
+
+用法：
+  node relay/server.js [选项]
+
+本地/无云服务器部署选项（按需开启；云服务器 systemd 部署无需传参）：
+  --qr                  启动后自动探测局域网 IP，在终端打印手机一键扫码加入二维码，并启动本机 127.0.0.1 扫码页
+  --tunnel              同时启动 Cloudflare 临时随机域名隧道（仅暴露 viewer 端口），拿到随机域名后自动输出手机扫码二维码
+  --public-url <url>    为自定义/第三方临时随机域名（如 ngrok / cpolar / frp）生成手机一键扫码二维码
+  --app-qr              终端二维码改用 pi-remote:// 原生 App 直连深链格式
+  --url-only-qr         二维码仅含网址，不内嵌查看端令牌（适合投屏/公开分享）
+  --no-browser          不自动拉起本机浏览器打开 127.0.0.1 扫码页（适合无界面终端 / SSH / Docker）
+  --qr-port <port>      指定本机 127.0.0.1 扫码页监听端口（默认随机空闲端口）
+  -h, --help            显示本帮助
+
+对应环境变量（适合 Docker / 本地脚本）：
+  PI_REMOTE_QR=1  PI_REMOTE_TUNNEL=1  PI_REMOTE_PUBLIC_URL=https://...
+  PI_REMOTE_QR_INCLUDE_TOKEN=0  PI_REMOTE_NO_BROWSER=1  PI_REMOTE_QR_PORT=0`);
+}
+
 async function main() {
   // 进程级逃逸兜底最先装：启动阶段（loadConfig/建目录/监听）抛出的异常也要留下日志、
   // 走同一条退出路径，不能裸奔打死进程（报告 relay 中-11）。
   process.on("uncaughtException", (uncaughtError) => log("uncaughtException（已忽略，进程继续）:", uncaughtError && uncaughtError.message, uncaughtError && uncaughtError.stack ? String(uncaughtError.stack).split("\n")[1] : ""));
   process.on("unhandledRejection", (rejectionReason) => log("unhandledRejection（已忽略，进程继续）:", rejectionReason && rejectionReason.message ? rejectionReason.message : rejectionReason));
+
+  const cliList = process.argv.slice(2);
+  if (cliList.includes("--help") || cliList.includes("-h")) {
+    printRelayHelp();
+    return;
+  }
+  const wantsLocalQr =
+    cliList.length > 0 ||
+    /^(1|true|yes|on)$/i.test(String(process.env.PI_REMOTE_QR || "").trim()) ||
+    /^(1|true|yes|on)$/i.test(String(process.env.PI_REMOTE_TUNNEL || "").trim()) ||
+    Boolean(String(process.env.PI_REMOTE_PUBLIC_URL || "").trim());
+  const localQr = wantsLocalQr ? loadLocalQrHelper() : null;
+  let cli = { qr: false, tunnel: false, urlOnlyQr: false, appQr: false, noBrowser: false, publicUrl: "", qrPort: 0, help: false };
+  if (wantsLocalQr) {
+    if (localQr) {
+      try {
+        cli = localQr.parseRelayCliArgs(cliList, process.env);
+      } catch (cliError) {
+        console.error("[relay] 参数错误：" + (cliError && cliError.message ? cliError.message : cliError));
+        process.exit(2);
+      }
+      if (cli.help) {
+        printRelayHelp();
+        return;
+      }
+    } else if (cliList.length > 0) {
+      console.error("[relay] 警告：未找到 deploy/lib/local-qr.cjs，已忽略本地扫码/隧道选项并按标准 relay 启动");
+    }
+  }
 
   let cfg;
   let relay;
@@ -522,13 +582,32 @@ async function main() {
   const { rooms, store } = relay;
   log(`relay 启动完成（存储目录 ${cfg.dataDir}，快照安全阀 ${cfg.maxSnapshotRecords} 条 / ${Math.round(cfg.maxSnapshotBytes / 1048576)}MB）`);
 
-  // 退出前刷盘（追加式写，最多丢一个 flush 周期）
-  const shutdown = (sig) => {
-    log(`收到 ${sig}，刷盘并退出`);
+  let localCompanion = null;
+  if (localQr && (cli.qr || cli.tunnel || cli.publicUrl)) {
     try {
-      store.flushAll();
-    } catch {}
-    process.exit(0);
+      localCompanion = await localQr.startRelayLocalCompanion({ cfg, cli });
+    } catch (qrErr) {
+      log("本地扫码/隧道助手启动失败（不影响 relay 本体运行）:", qrErr && qrErr.message ? qrErr.message : qrErr);
+    }
+  }
+
+  // 退出前刷盘（追加式写，最多丢一个 flush 周期）并回收本地扫码页 / 临时隧道
+  let shuttingDown = false;
+  const shutdown = (sig) => {
+    if (shuttingDown) return;
+    shuttingDown = true;
+    log(`收到 ${sig}，刷盘并退出`);
+    const finish = () => {
+      try {
+        store.flushAll();
+      } catch {}
+      process.exit(0);
+    };
+    if (localCompanion) {
+      Promise.resolve(localCompanion.stop()).then(finish, finish);
+      return;
+    }
+    finish();
   };
   process.on("SIGINT", () => shutdown("SIGINT"));
   process.on("SIGTERM", () => shutdown("SIGTERM"));

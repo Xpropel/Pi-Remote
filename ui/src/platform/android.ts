@@ -159,6 +159,54 @@ export async function nativeShareFile(input: {
   }
 }
 
+/**
+ * Pick an image from iOS Photos via `PHPickerViewController` (zero camera/library permission prompt)
+ * and decode any QR code inside it using Apple's native `Vision` framework.
+ * Returns `{ handled: false, ok: false }` on Web and Android so callers use `<input type="file">`.
+ */
+export async function nativePickAndScanQrPhoto(): Promise<{
+  handled: boolean
+  ok: boolean
+  text?: string
+  cancelled?: boolean
+  notFound?: boolean
+  error?: string
+}> {
+  if (!isIosNative()) return { handled: false, ok: false }
+  try {
+    const cap = (
+      globalThis as {
+        Capacitor?: {
+          Plugins?: {
+            PiQrPhoto?: {
+              pickAndScanQr?: () => Promise<{
+                ok?: boolean
+                text?: string
+                cancelled?: boolean
+                notFound?: boolean
+                error?: string
+              }>
+            }
+          }
+        }
+      }
+    ).Capacitor
+    const plugin = cap?.Plugins?.PiQrPhoto
+    if (!plugin?.pickAndScanQr) return { handled: false, ok: false }
+    const res = await plugin.pickAndScanQr()
+    return {
+      handled: true,
+      ok: res?.ok === true && typeof res.text === "string" && res.text.trim().length > 0,
+      text: typeof res?.text === "string" ? res.text.trim() : undefined,
+      cancelled: res?.cancelled === true,
+      notFound: res?.notFound === true,
+      error: res?.error,
+    }
+  } catch (err) {
+    return { handled: true, ok: false, error: err instanceof Error ? err.message : String(err) }
+  }
+}
+
 /** Sync native status bar (and iOS keyboard theme) with the active light/dark theme. */
 export async function nativeSyncStatusBar(theme: "light" | "dark"): Promise<void> {
   if (!isNativeApp()) return

@@ -2744,5 +2744,17 @@ export const EN: Record<string, string> = {
   "正在准备文件预览…": "Preparing file preview…",
   "已保存到下载目录：{0}": "Saved to Downloads: {0}",
   "下载失败：无法保存到设备下载目录": "Download failed: could not save to device Downloads",
-  "导出文件失败，请重试": "Failed to export file, please retry"
+  "导出文件失败，请重试": "Failed to export file, please retry",
+  "选择扫码方式": "Choose QR scan method",
+  "摄像头扫码": "Scan with camera",
+  "实时对准电脑端连接二维码识别": "Point camera at the desktop connection QR code",
+  "从相册选择图片": "Choose image from album",
+  "识别相册或截图中的二维码，无需相机权限": "Decode a QR code from photos or screenshots without camera permission",
+  "识别中…": "Scanning…",
+  "未在图片中识别到二维码，请确认图片清晰完整或改用粘贴链接": "No QR code found in the image. Please choose a clearer image or paste the link instead.",
+  "打开取景框实时识别": "Open the camera viewfinder for live scanning",
+  "正在识别图片中的二维码…": "Scanning QR code from image…",
+  "直接选取已保存的二维码截图": "Pick a saved QR code photo or screenshot",
+  "当前环境不支持调用摄像头扫码，请改用相册图片或粘贴链接。": "Camera scanning is not available here. Choose an album photo or paste the link instead.",
+  "未能打开摄像头，请检查相机权限，或改用相册图片 / 粘贴链接。": "Could not open camera. Check camera permission, or choose an album photo / paste the link."
 }

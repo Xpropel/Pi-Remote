@@ -34,6 +34,12 @@ services:
       # Transcript persistence stays off unless explicitly enabled in
       # .env (PI_REMOTE_PERSIST_TRANSCRIPTS=1); empty means "unset".
       PI_REMOTE_PERSIST_TRANSCRIPTS: ${PI_REMOTE_PERSIST_TRANSCRIPTS:-}
+      # Optional local-deployment QR output in container logs (set PI_REMOTE_QR=1
+      # and/or PI_REMOTE_PUBLIC_URL=https://... in .env for temporary domains).
+      PI_REMOTE_QR: ${PI_REMOTE_QR:-}
+      PI_REMOTE_PUBLIC_URL: ${PI_REMOTE_PUBLIC_URL:-}
+      PI_REMOTE_QR_INCLUDE_TOKEN: ${PI_REMOTE_QR_INCLUDE_TOKEN:-}
+      PI_REMOTE_NO_BROWSER: "1"
     ports:
       # Viewer channel: web UI + viewer WebSocket + /healthz.
       - "${PI_REMOTE_VIEWER_PORT:-7002}:7002"
@@ -52,6 +58,23 @@ services:
       timeout: 5s
       retries: 3
       start_period: 10s
+
+  # Optional Cloudflare Quick Tunnel sidecar for local deployments without a
+  # cloud server (`docker compose --profile tunnel up -d`). Strictly targets
+  # ONLY the viewer port (relay:7002); the local extension channel (7001) is
+  # never exposed. After startup, print a scannable mobile join QR code with:
+  #   docker compose exec relay node deploy/qr.cjs <https://xxx.trycloudflare.com>
+  # Or run directly on the host for automatic tunnel + browser QR dashboard:
+  #   node deploy/qr.cjs --tunnel --env deploy/docker/.env
+  tunnel:
+    image: cloudflare/cloudflared:latest
+    container_name: pi-remote-tunnel
+    profiles: ["tunnel"]
+    restart: unless-stopped
+    depends_on:
+      relay:
+        condition: service_healthy
+    command: ["tunnel", "--no-autoupdate", "--url", "http://relay:7002"]
 
 volumes:
   pi-remote-data:

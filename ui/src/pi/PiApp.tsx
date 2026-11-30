@@ -12,7 +12,7 @@ import { CursorApp } from "@/pi/variants/cursor/CursorApp"
 import type { VariantAppProps } from "@/pi/variants/types"
 import { TUNNEL_COPY } from "@/relay/devices"
 import { takePairLinkFromLocation } from "@/relay/pairLink"
-import { parseRelayInput } from "@/relay/relayEndpoint"
+import { parseRelayInput, takeViewerTokenFromLocation } from "@/relay/relayEndpoint"
 import { useRelay } from "@/relay/useRelay"
 import { attachAndroidAppListeners, resolveAndroidBackAction } from "@/platform/android"
 import { androidLiveUpdateRequestPermission, androidLiveUpdateRunDemo } from "@/platform/liveActivity"
@@ -33,9 +33,20 @@ export default function PiApp() {
   const relay = useRelay()
   const device = usePiDevice()
   const [ui, act] = usePiUiState()
+  // 本地/随机域名一键扫码落地：若浏览器经 `<url>/#t=<viewerToken>` 打开，立即取出令牌并清空 hash（不留地址栏与历史），
+  // 自动完成登录；若同时带有 `#pair=` 则保留 pair 段给紧随其后的 takePairLinkFromLocation。
+  const [hashJoinToken] = useState(() => takeViewerTokenFromLocation())
+  const hashJoinAppliedRef = useRef(false)
   // 二维码设备链接落地（qr-pairing §3.2）：启动时命中 #pair= 就先进落地视图（hash 在取码时已清掉，
   // 码只留在内存里），退出后才进下面的界面树。
   const [pairEntry, setPairEntry] = useState(() => takePairLinkFromLocation())
+  useEffect(() => {
+    if (!hashJoinToken || hashJoinAppliedRef.current) return
+    hashJoinAppliedRef.current = true
+    if (!relay.authed && relay.token !== hashJoinToken) {
+      relay.login(hashJoinToken)
+    }
+  }, [hashJoinToken, relay])
   // P11 prefs-sync（additive）：mobileNav 跨设备跟随账号。
   // 1) 采用服务端值（旧 relay = null 不覆盖本地）；采用后记入 lastPushed，避免回声回发。
   // 2) 本地值变化且已认证 → 上行 {mobileNav}；首连无服务端记录时以本地值 seed。
@@ -130,6 +141,15 @@ export default function PiApp() {
   useEffect(() => {
     return attachAndroidAppListeners({
       onBack: () => {
+        if (typeof document !== "undefined") {
+          const qrClose =
+            document.querySelector<HTMLButtonElement>('[data-cw-id="pi-qr-scanner-close"]') ??
+            document.querySelector<HTMLButtonElement>('[data-cw-id="pi-qr-source-cancel"]')
+          if (qrClose) {
+            qrClose.click()
+            return true
+          }
+        }
         const cur = androidStateRef.current
         const action = resolveAndroidBackAction({
           hasPairEntry: !!cur.pairEntry,

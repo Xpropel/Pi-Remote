@@ -130,30 +130,33 @@ Full wire protocol details: [readyUI/data-interface.md](readyUI/data-interface.m
 npm install -g @earendil-works/pi-coding-agent
 ```
 
-Run a complete local loop on one machine (no cloud server required):
+Run locally without a cloud server (with built-in temporary random domain + one-scan mobile QR code — no typing long tunnel URLs or tokens):
 
-**Windows (PowerShell):**
-
-```powershell
-npm install
-npm run relay          # 127.0.0.1:7001 (extension) and 7002 (web UI)
-deploy\start-pi.cmd    # in a second terminal: start pi
-```
-
-**macOS / Linux:**
+**1. Initialize local config once (macOS / Linux / Windows):**
 
 ```bash
 npm install
-npm run relay
-node deploy/setup.cjs ws://127.0.0.1:7001
-deploy/sync-extension.sh   # install extension into ~/.pi/agent/extensions/
-deploy/attach.sh           # start attach window so the device comes online
-deploy/start-pi.sh         # in a second terminal: start pi
+node deploy/setup.cjs --local   # generates relay/config.json (3 random tokens) + local .env (mode 0600)
 ```
 
-Open `http://127.0.0.1:7002` in your browser (or connect from the Android / iOS app) and enter the viewer token from your `.env`.
+**2. Start local relay + attach window with automatic QR code:**
 
-For production server deployment (systemd, reverse proxy, token management, troubleshooting), see [deploy/README.md](deploy/README.md) or [deploy/docker/README.md](deploy/docker/README.md).
+```bash
+# macOS / Linux:
+deploy/sync-extension.sh        # install extension into ~/.pi/agent/extensions/
+deploy/attach.sh --tunnel       # starts local relay + Cloudflare random tunnel + terminal & 127.0.0.1 QR page
+# (LAN / same Wi-Fi only: deploy/attach.sh --qr)
+deploy/start-pi.sh              # in a second terminal: start pi
+
+# Windows (PowerShell):
+powershell -ExecutionPolicy Bypass -File deploy\sync-extension.ps1
+deploy\attach.cmd --tunnel      # or LAN only: deploy\attach.cmd --qr
+deploy\start-pi.cmd             # in a second terminal: start pi
+```
+
+**3. Scan on your phone to join**: Scan the terminal QR or the local `127.0.0.1` QR page using the **Android / iOS app ("Scan QR")** or your phone camera (supports both universal `#t=` one-scan join and `pi-remote://` native app deep links). You can also run `npm run relay:tunnel`, `npm run relay:qr`, or `node deploy/qr.cjs <any-temp-url>` anytime (compatible with Cloudflare, ngrok, cpolar, frp, and local Docker).
+
+For production server deployment (systemd, reverse proxy, token management, troubleshooting), see [deploy/README.md](deploy/README.md) or [deploy/docker/README.md](deploy/docker/README.md) (including the Docker `tunnel` profile & QR join flow).
 
 ---
 

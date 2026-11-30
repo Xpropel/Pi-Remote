@@ -170,9 +170,10 @@ function setupLocal(options = {}) {
   out("  relay 配置 = " + configPath + "（权限 600；localToken / viewerToken / adminToken 三个令牌已随机生成，互不相同，不回显）");
   out("  设备 .env = " + localEnvPath + "（PI_REMOTE_RELAY=ws://127.0.0.1:7001，PI_REMOTE_TOKEN 已填本地令牌）");
   out("下一步：");
-  out("  1) deploy/attach.sh --link   扫码把这台设备换成正式设备令牌（与服务器模式同一条正规路径）");
-  out("  2) deploy/attach.sh          打开连接窗口（attach 会自己拉起本机 relay；窗口关掉整套就停）");
-  out("  出门时想从公网访问：开窗口时加 --tunnel，或单独运行 deploy/attach.sh --share 只出示公网网址");
+  out("  1) deploy/attach.sh --link           扫码把这台设备换成正式设备令牌（与服务器模式同一条正规路径）");
+  out("  2) deploy/attach.sh --qr             打开连接窗口并生成手机一键扫码二维码（局域网同一 Wi-Fi）");
+  out("  3) deploy/attach.sh --tunnel         开窗同时申请 Cloudflare 临时随机公网域名，自动输出手机扫码二维码");
+  out("  或单独运行 npm run qr / deploy/attach.sh --share 随时查看二维码（支持浏览器与 Android / iOS App 一键加入）");
   return { code: 0, configPath, envPath: localEnvPath, config };
 }
 

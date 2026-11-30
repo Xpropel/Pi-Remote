@@ -1,28 +1,102 @@
 import { useEffect, useRef, useState } from "react"
-import { Camera, X } from "lucide-react"
+import { Camera, Image as ImageIcon, X } from "lucide-react"
+import { PiSheet } from "@/components/pi/shared"
 import { cn } from "@/lib/utils"
+import { createBarcodeDetector, loadJsQr, type JsQrDecodeFn } from "./qrImageDecode"
+
+export interface PiQrSourceSheetProps {
+  open: boolean
+  onOpenChange: (open: boolean) => void
+  onSelectCamera: () => void
+  onSelectAlbum: () => void
+  busy?: boolean
+}
+
+/**
+ * Concise bottom choice sheet shown when tapping "扫码填入".
+ * Lets the user pick between live camera scanning or decoding a QR code
+ * from an album photo/screenshot without triggering any camera permission prompt.
+ */
+export function PiQrSourceSheet({
+  open,
+  onOpenChange,
+  onSelectCamera,
+  onSelectAlbum,
+  busy = false,
+}: PiQrSourceSheetProps) {
+  return (
+    <PiSheet
+      open={open}
+      onOpenChange={onOpenChange}
+      title="选择扫码方式"
+      className="sm:mx-auto sm:w-full sm:max-w-[440px]"
+      bodyClassName="px-4 pt-1 pb-2"
+    >
+      <div data-cw-id="pi-qr-source-sheet" className="flex flex-col gap-2.5">
+        <button
+          type="button"
+          data-cw-id="pi-qr-source-camera"
+          disabled={busy}
+          onClick={onSelectCamera}
+          className="flex min-h-[60px] w-full items-center gap-3.5 rounded-[14px] border border-(--cw-border) bg-(--cw-surface) px-4 py-3 text-left transition active:scale-[0.99] active:bg-(--cw-row-hover) disabled:opacity-50"
+        >
+          <span className="flex size-10 shrink-0 items-center justify-center rounded-full bg-(--cw-pi-hub-icon-bg) text-(--cw-text)">
+            <Camera size={19} strokeWidth={1.8} aria-hidden />
+          </span>
+          <span className="min-w-0 flex-1">
+            <span className="block text-[15px] leading-[20px] font-semibold text-(--cw-text)">摄像头扫码</span>
+            <span className="mt-0.5 block text-[12px] leading-[17px] text-(--cw-text-3)">实时对准电脑端连接二维码识别</span>
+          </span>
+        </button>
+
+        <button
+          type="button"
+          data-cw-id="pi-qr-source-album"
+          disabled={busy}
+          onClick={onSelectAlbum}
+          className="flex min-h-[60px] w-full items-center gap-3.5 rounded-[14px] border border-(--cw-border) bg-(--cw-surface) px-4 py-3 text-left transition active:scale-[0.99] active:bg-(--cw-row-hover) disabled:opacity-50"
+        >
+          <span className="flex size-10 shrink-0 items-center justify-center rounded-full bg-(--cw-pi-hub-icon-bg) text-(--cw-text)">
+            <ImageIcon size={19} strokeWidth={1.8} aria-hidden />
+          </span>
+          <span className="min-w-0 flex-1">
+            <span className="block text-[15px] leading-[20px] font-semibold text-(--cw-text)">从相册选择图片</span>
+            <span className="mt-0.5 block text-[12px] leading-[17px] text-(--cw-text-3)">
+              {busy ? "识别中…" : "识别相册或截图中的二维码，无需相机权限"}
+            </span>
+          </span>
+        </button>
+
+        <button
+          type="button"
+          data-cw-id="pi-qr-source-cancel"
+          onClick={() => onOpenChange(false)}
+          className="mt-1 flex h-11 w-full items-center justify-center rounded-[12px] text-[15px] font-medium text-(--cw-text-2) transition active:bg-(--cw-row-hover)"
+        >
+          取消
+        </button>
+      </div>
+    </PiSheet>
+  )
+}
 
 export interface PiQrScannerModalProps {
   open: boolean
   onClose: () => void
   onDetected: (rawText: string) => void
+  /** Optional shortcut to switch from camera viewfinder or error screen to album photo decoding. */
+  onPickPhoto?: () => void
 }
-
-interface BarcodeDetectorLike {
-  detect(source: ImageBitmapSource): Promise<Array<{ rawValue?: string }>>
-}
-
-type BarcodeDetectorCtor = new (opts?: { formats?: string[] }) => BarcodeDetectorLike
 
 /**
  * Lightweight camera QR code scanner modal for scanning `attach --share` and
- * `attach --link` QR codes on Android (and mobile browsers).
+ * `attach --link` QR codes on iOS, Android, and mobile browsers.
  *
- * Uses Android WebView's built-in `BarcodeDetector` when available and falls
- * back to lazy-loaded `jsqr` over an offscreen canvas so zero QR decoding code
- * ships in the initial bundle.
+ * Uses built-in `BarcodeDetector` when available and falls back to lazy-loaded
+ * `jsqr` (with `inversionAttempts: "attemptBoth"` for dark-theme terminal QR codes)
+ * over an offscreen canvas so zero QR decoding code ships in the initial bundle.
  */
-export function PiQrScannerModal({ open, onClose, onDetected }: PiQrScannerModalProps) {
+export function PiQrScannerModal({ open, onClose, onDetected, onPickPhoto }: PiQrScannerModalProps) {
   const videoRef = useRef<HTMLVideoElement | null>(null)
   const onDetectedRef = useRef(onDetected)
   const onCloseRef = useRef(onClose)
@@ -93,27 +167,8 @@ export function PiQrScannerModal({ open, onClose, onDetected }: PiQrScannerModal
       }
       if (!disposed) setStarting(false)
 
-      const Ctor = (window as unknown as { BarcodeDetector?: BarcodeDetectorCtor }).BarcodeDetector
-      let detector: BarcodeDetectorLike | null = null
-      if (typeof Ctor === "function") {
-        try {
-          detector = new Ctor({ formats: ["qr_code"] })
-        } catch {
-          detector = null
-        }
-      }
-
-      type JsQrDecode = (data: Uint8ClampedArray, w: number, h: number) => { data?: string } | null
-      let jsQrFn: JsQrDecode | null = null
-      if (!detector) {
-        try {
-          const mod = await import("jsqr")
-          const fn = (mod as unknown as { default?: JsQrDecode }).default ?? (mod as unknown as JsQrDecode)
-          jsQrFn = typeof fn === "function" ? fn : null
-        } catch {
-          jsQrFn = null
-        }
-      }
+      const detector = createBarcodeDetector()
+      const jsQrFn: JsQrDecodeFn | null = detector ? null : await loadJsQr()
 
       const canvas = document.createElement("canvas")
       const ctx = canvas.getContext("2d", { willReadFrequently: true })
@@ -138,7 +193,7 @@ export function PiQrScannerModal({ open, onClose, onDetected }: PiQrScannerModal
               }
               ctx.drawImage(video, 0, 0, w, h)
               const img = ctx.getImageData(0, 0, w, h)
-              const res = jsQrFn(img.data, w, h)
+              const res = jsQrFn(img.data, w, h, { inversionAttempts: "attemptBoth" })
               value = res?.data?.trim() || ""
             }
             if (!disposed && value) {
@@ -201,10 +256,26 @@ export function PiQrScannerModal({ open, onClose, onDetected }: PiQrScannerModal
               <Camera size={22} strokeWidth={1.8} aria-hidden />
             </div>
             <p className="mt-4 mb-0 text-[15px] leading-[22px] font-medium text-white/90">{error}</p>
+            {onPickPhoto && (
+              <button
+                type="button"
+                data-cw-id="pi-qr-scanner-pick-photo"
+                onClick={onPickPhoto}
+                className="mt-5 inline-flex h-11 w-full items-center justify-center gap-2 rounded-full bg-white px-5 text-[15px] font-semibold text-(--cw-pi-scanner-btn-fg) transition active:scale-[0.98]"
+              >
+                <ImageIcon size={17} strokeWidth={2} aria-hidden />
+                <span>从相册选择图片</span>
+              </button>
+            )}
             <button
               type="button"
               onClick={onClose}
-              className="mt-5 inline-flex h-11 w-full items-center justify-center rounded-full bg-white px-5 text-[15px] font-semibold text-(--cw-pi-scanner-btn-fg) transition active:scale-[0.98]"
+              className={cn(
+                "inline-flex h-11 w-full items-center justify-center rounded-full px-5 text-[15px] font-semibold transition active:scale-[0.98]",
+                onPickPhoto
+                  ? "mt-2.5 border border-white/15 bg-white/10 text-white"
+                  : "mt-5 bg-white text-(--cw-pi-scanner-btn-fg)",
+              )}
             >
               返回手动输入
             </button>
@@ -233,6 +304,17 @@ export function PiQrScannerModal({ open, onClose, onDetected }: PiQrScannerModal
             <p className="mt-5 max-w-[260px] text-center text-[13px] leading-[19px] text-white/65">
               对准电脑端 Pi-Remote 出示的连接二维码，自动识别服务器地址与令牌。
             </p>
+            {onPickPhoto && (
+              <button
+                type="button"
+                data-cw-id="pi-qr-scanner-pick-photo"
+                onClick={onPickPhoto}
+                className="mt-5 inline-flex h-10 items-center justify-center gap-2 rounded-full border border-white/15 bg-white/10 px-5 text-[14px] font-medium text-white backdrop-blur-md transition active:scale-[0.98] active:bg-white/20"
+              >
+                <ImageIcon size={16} strokeWidth={1.9} aria-hidden />
+                <span>从相册选择图片</span>
+              </button>
+            )}
           </>
         )}
       </div>

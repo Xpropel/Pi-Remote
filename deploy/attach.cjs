@@ -555,6 +555,20 @@ class AttachController {
     this.stdout.write(lines.map((line) => `\x1b[2K${line}`).join("\n") + "\n");
   }
 
+  /** 在不破坏实时状态行的前提下输出多行内容（如异步到达的临时隧道二维码）。 */
+  printBlock(fn) {
+    if (typeof fn !== "function") return;
+    const hadTtyStatus = !!(this.statusEnabled && !this.closing && this.stdout && this.stdout.isTTY && this._statusLines > 0);
+    if (hadTtyStatus) {
+      this.stdout.write(`\x1b[${this._statusLines}A`);
+      for (let i = 0; i < this._statusLines; i++) this.stdout.write("\x1b[2K\n");
+      this.stdout.write(`\x1b[${this._statusLines}A`);
+      this._statusLines = 0;
+    }
+    fn();
+    if (hadTtyStatus) this.paintStatus();
+  }
+
   start() {
     if (!this.deviceId) {
       this.writeOut("缺少 PI_REMOTE_DEVICE_ID。请先运行：" + initHint(this.platform));
@@ -3604,18 +3618,56 @@ async function main(argv) {
   }
   if (!isLocalRelayHost(relayHostOf(config.relay) || "")) printRemoteRelayWarning(config.relay, envPath);
   // 免服务器模式：attach 当管家——先把本机 relay 拉起来并等就绪（控制器写状态文件放行扩展在那之后，
-  // 顺序不能反，否则扩展连空端口白白退避）；--tunnel 按需顺带开公网隧道。关窗时控制器 shutdown 钩子回收管家。
+  // 顺序不能反，否则扩展连空端口白白退避）；--tunnel 按需顺带开公网隧道并自动输出手机扫码二维码。关窗时控制器 shutdown 钩子回收管家。
   let keeper = null;
+  let qrWin = null;
+  let ctl = null;
   const modeInfo = localModeInfo(config.relay);
   if (modeInfo.local) {
+    const terminalWidth = (process.stdout && process.stdout.columns) || 80;
+    const urlOnlyQr = !!args.urlOnlyQr;
+    const viewerToken = urlOnlyQr ? "" : String((modeInfo.config && modeInfo.config.viewerToken) || "").trim();
+    const serverName = String((modeInfo.config && modeInfo.config.serverName) || config.deviceName || "").trim();
+    const wantQrUi = !!(args.tunnel || args.qr);
+    const localQrState = {
+      deviceName: config.deviceName || defaultDeviceName(HOST_PLATFORM),
+      serverName,
+      platformLabel: platformLabel(HOST_PLATFORM),
+      lanUrl: "",
+      lanCandidates: [],
+      viewerToken,
+      urlOnlyQr,
+      tunnel: { status: args.tunnel ? "starting" : "off", url: "", error: "" },
+    };
+    let printedTunnelUrl = "";
+    const writeClean = (fn) => {
+      if (ctl) ctl.printBlock(fn);
+      else fn();
+    };
     keeper = createLocalKeeper({
       config: modeInfo.config,
       relay: config.relay,
       viewerPort: args.viewerPort || undefined,
-      out: (line) => console.log(line),
+      out: (line) => writeClean(() => console.log(line)),
       onTunnel: (t) => {
+        localQrState.tunnel.status = t.status;
+        if (t.url) localQrState.tunnel.url = t.url;
+        if (t.error) localQrState.tunnel.error = t.error;
         const line = tunnelStatusLine(t);
-        if (line) console.log(line);
+        writeClean(() => {
+          if (line) console.log(line);
+          if (t.status === "ready" && t.url && t.url !== printedTunnelUrl) {
+            printedTunnelUrl = t.url;
+            printTunnelOffer(t.url, {
+              out: (l) => console.log(l),
+              terminalWidth,
+              viewerToken,
+              serverName,
+              urlOnlyQr,
+            });
+            if (qrWin) console.log(`本机扫码页（高清二维码 / 可切换 App 直连码）：${qrWin.url}`);
+          }
+        });
       },
     });
     try {
@@ -3625,10 +3677,31 @@ async function main(argv) {
           ? "免服务器模式：本地 relay 已由 attach 拉起（关掉这个窗口，整套本地服务就停）"
           : "免服务器模式：本地 relay 已在运行（不是本窗口拉起的，本窗口不接管它）",
       );
-      printLocalAccessLines(keeper, (line) => console.log(line));
+      const lan = keeper.lanInfo();
+      localQrState.lanUrl = lan.origin;
+      localQrState.lanCandidates = lan.alternatives;
+      if (wantQrUi) {
+        qrWin = await startShareWindowServer(localQrState);
+        if (args.qr) {
+          printShareOffer(localQrState, {
+            out: (l) => console.log(l),
+            terminalWidth,
+            viewerToken,
+            serverName,
+            urlOnlyQr,
+          });
+          if (qrWin && !args.noBrowser) openBrowserDefault(qrWin.url, HOST_PLATFORM, spawn);
+        } else {
+          printLocalAccessLines(keeper, (line) => console.log(line));
+        }
+        if (qrWin) console.log(`本机扫码页（仅 127.0.0.1 可访问，支持一键扫码加入 / App 直连码）：${qrWin.url}`);
+      } else {
+        printLocalAccessLines(keeper, (line) => console.log(line));
+      }
       if (args.tunnel) Promise.resolve(keeper.startTunnel()).catch(() => {});
     } catch (e) {
       console.error("本地 relay 没能启动：" + (e && e.message ? e.message : e));
+      if (qrWin) qrWin.close();
       await keeper.stop();
       return 1;
     }
@@ -3641,7 +3714,7 @@ async function main(argv) {
   } catch (e) {
     console.error("设备钥文件不可用，本次窗口回退令牌鉴权：" + (e && e.message ? e.message : e));
   }
-  const ctl = new AttachController({
+  ctl = new AttachController({
     relay: config.relay,
     token: config.token,
     deviceToken: config.deviceToken,
@@ -3668,6 +3741,7 @@ async function main(argv) {
     viewerUrlProvider: keeper ? () => keeper.origin() : undefined,
     onShutdown: keeper
       ? () => {
+          if (qrWin) qrWin.close();
           keeper.stop();
         }
       : undefined,

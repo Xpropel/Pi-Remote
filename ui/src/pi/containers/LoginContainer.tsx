@@ -1,18 +1,20 @@
-import { useState } from "react"
+import { useRef, useState, type ChangeEvent } from "react"
 import { LanguagePicker } from "./LanguagePicker.tsx"
-import { PiLoginCard, PiQrScannerModal } from "@/components/pi/shell"
+import { PiLoginCard, PiQrScannerModal, PiQrSourceSheet } from "@/components/pi/shell"
+import { decodeQrFromImageFile } from "@/components/pi/shell/qrImageDecode"
 import { PiPhonePage, usePiFrame, usePiStatic } from "@/components/pi/shared"
 import { relayHostOf } from "@/pi/model/boot"
 import { shouldAutoOpenDeviceHub, writeDeviceHubPicked } from "@/pi/model/deviceHub"
 import { readPiSettingsPrefs } from "@/pi/model/settingsHost"
 import {
+  isIosNative,
   isNativeApp,
   parseRelayInput,
   readActiveRelayUrl,
   relayDisplayHostFromUrl,
   type RelayServerProfile,
 } from "@/relay/relayEndpoint"
-import { nativeReadClipboardText } from "@/platform/android"
+import { nativeHapticTap, nativePickAndScanQrPhoto, nativeReadClipboardText } from "@/platform/android"
 import type { PiContainerProps } from "./types"
 
 /**
@@ -36,16 +38,111 @@ export function LoginContainer(props: PiContainerProps) {
   const [serverValue, setServerValue] = useState(() => activeUrl || (native ? "" : host))
   const [serverError, setServerError] = useState("")
   const [value, setValue] = useState("")
+  const [qrChoiceOpen, setQrChoiceOpen] = useState(false)
   const [qrOpen, setQrOpen] = useState(false)
+  const [qrDecoding, setQrDecoding] = useState(false)
+  const qrFileInputRef = useRef<HTMLInputElement | null>(null)
 
-  const applyScannedOrPasted = (raw: string) => {
+  const handleChooseCamera = () => {
+    setQrChoiceOpen(false)
+    setQrOpen(true)
+  }
+
+  const handleChooseAlbum = () => {
+    setQrChoiceOpen(false)
+    setQrOpen(false)
+    if (isIosNative()) {
+      setServerError("")
+      setQrDecoding(true)
+      void nativePickAndScanQrPhoto()
+        .then((res) => {
+          if (res.handled) {
+            if (res.ok && res.text) {
+              void nativeHapticTap()
+              applyScannedOrPasted(res.text, { autoSubmit: true })
+            } else if (res.notFound || (!res.cancelled && res.error)) {
+              setServerError("未在图片中识别到二维码，请确认图片清晰完整或改用粘贴链接")
+            }
+            return
+          }
+          // Fallback to standard file input if native plugin is unavailable
+          qrFileInputRef.current?.click()
+        })
+        .catch(() => {
+          setServerError("未在图片中识别到二维码，请确认图片清晰完整或改用粘贴链接")
+        })
+        .finally(() => {
+          setQrDecoding(false)
+        })
+      return
+    }
+    // Trigger file chooser synchronously inside the click handler so mobile WebViews allow opening the Photo Picker.
+    qrFileInputRef.current?.click()
+  }
+
+  const handleQrImageChange = (event: ChangeEvent<HTMLInputElement>) => {
+    const file = event.currentTarget.files?.[0]
+    event.currentTarget.value = ""
+    if (!file) return
+    setServerError("")
+    setQrDecoding(true)
+    void decodeQrFromImageFile(file)
+      .then((decoded) => {
+        if (decoded) {
+          void nativeHapticTap()
+          applyScannedOrPasted(decoded, { autoSubmit: true })
+        } else {
+          setServerError("未在图片中识别到二维码，请确认图片清晰完整或改用粘贴链接")
+        }
+      })
+      .catch(() => {
+        setServerError("未在图片中识别到二维码，请确认图片清晰完整或改用粘贴链接")
+      })
+      .finally(() => {
+        setQrDecoding(false)
+      })
+  }
+
+  const finishAfterLogin = (effectiveToken: string) => {
+    writeDeviceHubPicked(false, typeof sessionStorage === "undefined" ? null : sessionStorage)
+    const search = typeof location === "undefined" ? "" : location.search
+    const startView = readPiSettingsPrefs(typeof localStorage === "undefined" ? null : localStorage).startView
+    if (
+      shouldAutoOpenDeviceHub({
+        isProduct: frame.mode === "product",
+        isStatic,
+        token: effectiveToken,
+        search,
+        hubPicked: false,
+        startView,
+      })
+    ) {
+      act.openDeviceHub()
+    }
+  }
+
+  const applyScannedOrPasted = (raw: string, opts?: { autoSubmit?: boolean }) => {
     const text = raw.trim()
     if (!text) return
     const parsed = parseRelayInput(text)
     if (!("error" in parsed)) {
+      setServerEditable(true)
       setServerValue(parsed.wsUrl)
       setServerError("")
-      if (parsed.token) setValue(parsed.token)
+      if (parsed.token) {
+        setValue(parsed.token)
+        if (opts?.autoSubmit && !isStatic) {
+          const switched = relay.switchServer?.(parsed.wsUrl, {
+            token: parsed.token,
+            ...(parsed.name ? { name: parsed.name } : {}),
+          })
+          if (switched && !switched.ok) {
+            setServerError(switched.error)
+            return
+          }
+          finishAfterLogin(parsed.token)
+        }
+      }
       return
     }
     // Plain token pasted directly when server is already filled
@@ -109,21 +206,7 @@ export function LoginContainer(props: PiContainerProps) {
     } else {
       relay.login(effectiveToken)
     }
-    writeDeviceHubPicked(false, typeof sessionStorage === "undefined" ? null : sessionStorage)
-    const search = typeof location === "undefined" ? "" : location.search
-    const startView = readPiSettingsPrefs(typeof localStorage === "undefined" ? null : localStorage).startView
-    if (
-      shouldAutoOpenDeviceHub({
-        isProduct: frame.mode === "product",
-        isStatic,
-        token: effectiveToken,
-        search,
-        hubPicked: false,
-        startView,
-      })
-    ) {
-      act.openDeviceHub()
-    }
+    finishAfterLogin(effectiveToken)
   }
 
   const card = (
@@ -150,7 +233,8 @@ export function LoginContainer(props: PiContainerProps) {
       onPickServer={handlePickServer}
       onDeleteServer={relay.removeSavedServer}
       onPasteLink={handlePasteLink}
-      onScanQr={() => setQrOpen(true)}
+      onScanQr={() => setQrChoiceOpen(true)}
+      scanningQr={qrDecoding}
       onToggleServerEdit={native ? undefined : () => setServerEditable((prev) => !prev)}
       onSubmit={handleSubmit}
       // relay 的原话（"token 不正确"）+ 它已经做了的事（清掉本地 token）
@@ -161,16 +245,43 @@ export function LoginContainer(props: PiContainerProps) {
       }
     />
   )
-  const scanner = (
-    <PiQrScannerModal
-      open={qrOpen}
-      onClose={() => setQrOpen(false)}
-      onDetected={applyScannedOrPasted}
+  const qrChoiceSheet = (
+    <PiQrSourceSheet
+      open={qrChoiceOpen}
+      onOpenChange={setQrChoiceOpen}
+      onSelectCamera={handleChooseCamera}
+      onSelectAlbum={handleChooseAlbum}
+      busy={qrDecoding}
     />
+  )
+  const scanner = (
+    <>
+      <input
+        ref={qrFileInputRef}
+        type="file"
+        accept="image/*"
+        hidden
+        data-cw-id="pi-qr-album-input"
+        onChange={handleQrImageChange}
+      />
+      <PiQrScannerModal
+        open={qrOpen}
+        onClose={() => setQrOpen(false)}
+        onDetected={(decoded) => {
+          void nativeHapticTap()
+          applyScannedOrPasted(decoded, { autoSubmit: true })
+        }}
+        onPickPhoto={handleChooseAlbum}
+      />
+    </>
   )
   if (variant === "phone") {
     return (
-      <PiPhonePage className="pi-hub-surface" contentClassName="flex min-h-full flex-col justify-center px-5 pt-16 pb-10">
+      <PiPhonePage
+        className="pi-hub-surface"
+        contentClassName="flex min-h-full flex-col justify-center px-5 pt-16 pb-10"
+        sheet={qrChoiceSheet}
+      >
         <LanguagePicker />
         {card}
         {scanner}
@@ -181,6 +292,7 @@ export function LoginContainer(props: PiContainerProps) {
     <div className="pi-hub-surface absolute inset-0 flex items-center justify-center pb-20">
       <LanguagePicker />
       {card}
+      {qrChoiceSheet}
       {scanner}
     </div>
   )
