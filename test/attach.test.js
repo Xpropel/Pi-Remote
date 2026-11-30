@@ -461,9 +461,14 @@ test("buildSpawnSpec：childEnv 三种拉起方式都带上（tmux env 包装 / 
   assert.doesNotMatch(termSpec.script.text, /1BAD|export BAD=/);
 
   const winSpec = attach.buildSpawnSpec({ cwd: "C:\\app", startPi: "C:\\k\\start-pi.cmd", platform: "win32", childEnv });
+  assert.equal(winSpec.options.windowsHide, true, "Windows 外层 cmd /c start 必须隐藏窗口，不闪出多余 shell 框");
+  assert.equal(winSpec.options.env.PI_REMOTE_CLOSE_ON_EXIT, "1", "Windows 独立控制台拉起必须带 PI_REMOTE_CLOSE_ON_EXIT=1，pi 退出后自动关闭窗口");
   assert.equal(winSpec.options.env.PI_REMOTE_RELAY, "ws://127.0.0.1:7111");
   assert.equal(winSpec.options.env.PI_REMOTE_ATTACH_FILE, "/tmp/w 'x'.json");
   assert.equal(winSpec.options.env.BAD, undefined);
+
+  assert.match(termSpec.script.text, /TERM_PROGRAM:-.*Apple_Terminal/, "macOS Terminal 正常退出后自动关闭空闲窗口");
+  assert.match(termSpec.script.text, /exit \$_pi_rc/);
 });
 
 test("F2 回归：attach --env 拉起的 pi 读到的是 --env 文件的配置，不是仓库根 .env", { skip: process.platform === "win32" }, () => {
@@ -736,7 +741,7 @@ test("harness_start：白名单外拒绝，同目录不另起，sessionId 走独
   assert.equal(spec.args[5], path.join(__dirname, "..", "deploy", "start-pi.cmd"));
   assert.equal(spec.opts.detached, true);
   assert.equal(spec.opts.stdio, "ignore");
-  assert.equal(spec.opts.windowsHide, false);
+  assert.equal(spec.opts.windowsHide, true);
   assert.notEqual(spec.opts.shell, true);
   assert.equal(spec.args.join(" ").includes("&"), false);
 

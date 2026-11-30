@@ -2353,7 +2353,7 @@ class AttachController {
     try {
       const result =
         this.platform === "win32"
-          ? this.spawnSyncImpl("cmd.exe", ["/c", "npm", "root", "-g"], { encoding: "utf8", timeout: 10000 })
+          ? this.spawnSyncImpl("cmd.exe", ["/c", "npm", "root", "-g"], { encoding: "utf8", timeout: 10000, windowsHide: true })
           : this.spawnSyncImpl("npm", ["root", "-g"], { encoding: "utf8", timeout: 10000 });
       if (result && !result.error && result.status === 0) {
         const line = String(result.stdout || "").trim().split(/\r?\n/)[0];
@@ -3126,7 +3126,7 @@ class AttachController {
     return new Promise((resolve) => {
       let child;
       try {
-        child = this.spawnImpl(file, args, { stdio: ["ignore", "pipe", "pipe"] });
+        child = this.spawnImpl(file, args, { stdio: ["ignore", "pipe", "pipe"], windowsHide: true });
       } catch (e) {
         resolve({ code: -1, stdoutTail: "", stderrTail: e && e.message ? e.message : String(e) });
         return;

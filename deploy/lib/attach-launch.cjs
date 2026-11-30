@@ -266,7 +266,7 @@ function hasTrashCommand(platform = HOST_PLATFORM, environ = process.env) {
  */
 function runTrash(trash, target, platform, environ) {
   const args = target.startsWith("-") ? ["--", target] : [target];
-  const options = { encoding: "utf8", timeout: 10000, env: environ };
+  const options = { encoding: "utf8", timeout: 10000, env: environ, windowsHide: true };
   if (platform !== "win32" || !/\.(cmd|bat)$/i.test(trash)) return spawnSync(trash, args, options);
   const env = { ...(environ || process.env), PI_REMOTE_TRASH_TARGET: target };
   const comspec = String((environ && environ.ComSpec) || process.env.ComSpec || "cmd.exe");
@@ -509,14 +509,16 @@ function buildSpawnSpec({ cwd, sessionPath, startPi, platform = HOST_PLATFORM, l
     const options = {
       detached: true,
       stdio: "ignore",
-      windowsHide: false,
+      windowsHide: true,
       cwd,
     };
     // `start` opens the new console with the env cmd.exe was spawned with, so
     // the values must be merged into the spawn env itself.
-    const mergedEnv = Object.fromEntries(envEntries);
+    // Windows `start` runs .cmd files under `cmd.exe /K`, which leaves dead shell
+    // windows behind after pi exits unless start-pi.cmd runs `exit` (no /b).
+    const mergedEnv = { PI_REMOTE_CLOSE_ON_EXIT: "1", ...Object.fromEntries(envEntries) };
     if (resolvedPidFile) mergedEnv.PI_REMOTE_PID_FILE = resolvedPidFile;
-    if (Object.keys(mergedEnv).length) options.env = { ...process.env, ...mergedEnv };
+    options.env = { ...process.env, ...mergedEnv };
     return {
       file: "cmd.exe",
       args: ["/c", "start", "", "/D", cwd, startPi, ...piArgs],
@@ -561,7 +563,25 @@ function buildSpawnSpec({ cwd, sessionPath, startPi, platform = HOST_PLATFORM, l
   for (const [k, v] of envEntries) lines.push(`export ${k}=${shellQuote(v)}`);
   if (exitFile) lines.push(`export PI_REMOTE_EXIT_FILE=${shellQuote(exitFile)}`);
   if (resolvedPidFile) lines.push(`export PI_REMOTE_PID_FILE=${shellQuote(resolvedPidFile)}`);
-  lines.push(`exec /bin/bash ${[startPi, ...piArgs].map(shellQuote).join(" ")}`, "");
+  if (!terminalApp || terminalApp === "Terminal") {
+    // Run start-pi.sh without leaving an idle "[Process completed]" Terminal.app window
+    // behind on clean exit (exit code 0, e.g. /exit or remote Pi restart). Non-zero exits
+    // stay open so startup/crash errors remain visible.
+    lines.push(
+      `/bin/bash ${[startPi, ...piArgs].map(shellQuote).join(" ")}`,
+      "_pi_rc=$?",
+      'if [ "$_pi_rc" -eq 0 ] && [ "${TERM_PROGRAM:-}" = "Apple_Terminal" ]; then',
+      '  _pi_tty=$(tty 2>/dev/null || true)',
+      '  if [ -n "$_pi_tty" ]; then',
+      '    (sleep 0.2; osascript -e \'on run argv\' -e \'set targetTty to item 1 of argv\' -e \'tell application "Terminal" to close (every window whose (count of tabs) is 1 and tty of first tab is targetTty) saving no\' -e \'end run\' "$_pi_tty" >/dev/null 2>&1) &',
+      "  fi",
+      "fi",
+      "exit $_pi_rc",
+      "",
+    );
+  } else {
+    lines.push(`exec /bin/bash ${[startPi, ...piArgs].map(shellQuote).join(" ")}`, "");
+  }
   return {
     file: "open",
     args: ["-a", terminalApp || "Terminal", file],
@@ -646,7 +666,7 @@ function openBrowserDefault(url, platform = HOST_PLATFORM, spawnImpl = spawn) {
       file = "xdg-open";
       args = [String(url)];
     }
-    const child = spawnImpl(file, args, { detached: true, stdio: "ignore" });
+    const child = spawnImpl(file, args, { detached: true, stdio: "ignore", windowsHide: true });
     if (child && typeof child.on === "function") child.on("error", () => {});
     if (child && typeof child.unref === "function") child.unref();
     return true;

@@ -216,7 +216,7 @@ export function hasTrashCommand(platform: string = process.platform, environ: an
 
 function runTrash(trash: string, target: string, platform: string, environ: any): any {
   const args = target.startsWith("-") ? ["--", target] : [target];
-  const opts: any = { encoding: "utf8", timeout: 10000, env: environ };
+  const opts: any = { encoding: "utf8", timeout: 10000, env: environ, windowsHide: true };
   if (platform !== "win32" || !/\.(cmd|bat)$/i.test(trash)) return spawnSync(trash, args, opts);
   const env = { ...(environ || process.env), PI_REMOTE_TRASH_TARGET: target };
   const comspec = String((environ && environ.ComSpec) || process.env.ComSpec || "cmd.exe");

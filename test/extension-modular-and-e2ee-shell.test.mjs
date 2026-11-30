@@ -390,3 +390,11 @@ test("window-launched PID file registration & .stop signal handler cleanly stop 
     ext.cleanupBridgePidFile(fakeBridge, 42424);
   }
 });
+
+test("Windows PTY shell hides console window and tears down entire process tree via taskkill /T /F", () => {
+  const ptySrc = fs.readFileSync(path.join(REPO, "extension", "src", "pty-shell.ts"), "utf8");
+  assert.match(ptySrc, /spawn\(shell,\s*\["-NoLogo"\],\s*\{[^}]*windowsHide:\s*true/);
+  assert.match(ptySrc, /spawnSync\("taskkill",\s*\["\/PID",\s*String\(s\.proc\.pid\),\s*"\/T",\s*"\/F"\],\s*\{[^}]*windowsHide:\s*true/);
+  const diagSrc = fs.readFileSync(path.join(REPO, "extension", "src", "diag.ts"), "utf8");
+  assert.match(diagSrc, /timeout:\s*10000,\s*env:\s*environ,\s*windowsHide:\s*true/);
+});

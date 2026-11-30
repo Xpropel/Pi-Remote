@@ -41,6 +41,7 @@ test("start-pi.cmd 先认 PI_REMOTE_PI_BIN（可执行校验）再 PATH / npm �
   assert.match(text, /%LOCALAPPDATA%\\npm\\pi\.cmd/);
   assert.match(text, /%ProgramFiles%\\nodejs\\pi\.cmd/);
   assert.match(text, /call "%PI_BIN%" %\*/);
+  assert.match(text, /if "%PI_REMOTE_CLOSE_ON_EXIT%"=="1" endlocal & exit %PI_EXIT%/, "独立控制台拉起时退出后必须自动关闭 cmd 窗口，避免堆积无用 shell 窗口");
   assert.match(text, /exit \/b 127/);
   assert.doesNotMatch(text, /^\s*call pi %\*$/m, "不能再只认 PATH 上的 pi");
 });

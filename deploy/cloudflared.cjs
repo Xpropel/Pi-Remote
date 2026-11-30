@@ -167,7 +167,7 @@ function sha256File(file) {
 
 function probeVersion(bin, spawnSyncImpl = spawnSync) {
   try {
-    const probeResult = spawnSyncImpl(bin, ["--version"], { encoding: "utf8", timeout: 5000 });
+    const probeResult = spawnSyncImpl(bin, ["--version"], { encoding: "utf8", timeout: 5000, windowsHide: true });
     if (!probeResult || probeResult.error || probeResult.status !== 0) return "";
     const match = String(probeResult.stdout || probeResult.stderr || "").match(/cloudflared version (\S+)/);
     return match ? match[1] : "";
@@ -211,7 +211,7 @@ function downloadHttps(url, dest) {
 /** tar 解压 .tgz（darwin 资产）到目录，返回解出的 cloudflared 路径。系统 tar 在三平台都自带。 */
 function extractTgzBinary(tgzPath, destDir, spawnSyncImpl = spawnSync) {
   fs.mkdirSync(destDir, { recursive: true });
-  const tarResult = spawnSyncImpl("tar", ["-xzf", tgzPath, "-C", destDir], { encoding: "utf8", timeout: 60000 });
+  const tarResult = spawnSyncImpl("tar", ["-xzf", tgzPath, "-C", destDir], { encoding: "utf8", timeout: 60000, windowsHide: true });
   if (!tarResult || tarResult.error || tarResult.status !== 0) {
     throw new Error("解压 cloudflared 压缩包失败：" + ((tarResult && (tarResult.stderr || tarResult.error)) || "tar 不可用"));
   }
@@ -373,7 +373,7 @@ function killChildTree(child, signal, options = {}) {
   if (!child || child.pid == null) return;
   if (platform === "win32") {
     try {
-      (options.spawnSyncImpl || spawnSync)("taskkill", ["/pid", String(child.pid), "/T", signal === "SIGKILL" ? "/F" : ""].filter(Boolean), { timeout: 5000 });
+      (options.spawnSyncImpl || spawnSync)("taskkill", ["/pid", String(child.pid), "/T", signal === "SIGKILL" ? "/F" : ""].filter(Boolean), { timeout: 5000, windowsHide: true });
     } catch {}
     try {
       child.kill();
@@ -493,6 +493,7 @@ function startTunnel(options = {}) {
       child = spawnImpl(options.bin, tunnelArgs, {
         detached: platform !== "win32",
         stdio: ["ignore", "pipe", "pipe"],
+        windowsHide: true,
         env,
       });
       if (typeof child.unref === "function") child.unref();

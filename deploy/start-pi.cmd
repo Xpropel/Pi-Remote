@@ -62,6 +62,7 @@ REM "call" never returns here, so the code page would never be restored.
 call "%PI_BIN%" %*
 set "PI_EXIT=%ERRORLEVEL%"
 if defined PI_REMOTE_OLDCP chcp %PI_REMOTE_OLDCP% >nul
+if "%PI_REMOTE_CLOSE_ON_EXIT%"=="1" endlocal & exit %PI_EXIT%
 endlocal & exit /b %PI_EXIT%
 
 :pi_missing

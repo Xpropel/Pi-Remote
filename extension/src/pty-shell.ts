@@ -306,6 +306,7 @@ export function bridgeHasPythonPty(bridge: any): boolean {
     const r = spawnSync("python3", ["-c", "import pty, termios, fcntl, select, struct"], {
       stdio: "ignore",
       timeout: 2000,
+      windowsHide: true,
     });
     bridge._pyPtyAvailable = r.status === 0;
   } catch {
@@ -355,6 +356,15 @@ export function bridgeCloseActiveShell(bridge: any, reason = "closed") {
   } catch {}
   const killProc = (sig: NodeJS.Signals) => {
     if (!s.proc) return;
+    if (bridge.platform === "win32" && Number.isInteger(s.proc.pid) && s.proc.pid > 0) {
+      try {
+        spawnSync("taskkill", ["/PID", String(s.proc.pid), "/T", "/F"], {
+          stdio: "ignore",
+          timeout: 5000,
+          windowsHide: true,
+        });
+      } catch {}
+    }
     if (s.detachedGroup && Number.isInteger(s.proc.pid) && s.proc.pid > 0) {
       try {
         process.kill(-s.proc.pid, sig);
@@ -442,7 +452,7 @@ export function bridgeCmdShellOpen(bridge: any, args: any) {
       stdio: ["pipe", "pipe", "pipe", "pipe"],
     });
   } else if (bridge.platform === "win32") {
-    proc = spawn(shell, ["-NoLogo"], { cwd, env, stdio: ["pipe", "pipe", "pipe"] });
+    proc = spawn(shell, ["-NoLogo"], { cwd, env, stdio: ["pipe", "pipe", "pipe"], windowsHide: true });
   } else {
     proc = spawn(shell, ["-i"], { cwd, env, stdio: ["pipe", "pipe", "pipe"], detached: true });
   }

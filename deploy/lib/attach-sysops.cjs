@@ -374,7 +374,7 @@ function findPiInfo(spawnSyncImpl = spawnSync, environ = process.env, platform =
     if (onPath) return { path: onPath, from: "PATH" };
   }
   try {
-    const r = spawnSyncImpl("pi", ["--version"], { encoding: "utf8", timeout: 4000 });
+    const r = spawnSyncImpl("pi", ["--version"], { encoding: "utf8", timeout: 4000, windowsHide: true });
     if (r && !r.error && r.status === 0) return { path: "pi", from: "PATH" };
   } catch {}
   const home = String((environ && (environ.HOME || environ.USERPROFILE)) || os.homedir());
