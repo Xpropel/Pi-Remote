@@ -45,6 +45,7 @@ import {
 } from "../atoms.tsx"
 import { MobileIdentitySection } from "./IdentitySection.tsx"
 import { MobileSystemOpsPage } from "./SystemOpsPage.tsx"
+import { MobileRemoteControllersSection } from "../../pages/RemoteControllersSection.tsx"
 
 /** 测试连接的计时起点；浏览器有 performance 就用单调时钟。 */
 function nowMs(): number {
@@ -337,9 +338,11 @@ export function DevicesPage() {
           </MobileCard>
         )}
         <MobileCard>
-          <MobileActionRow title="添加设备" onClick={act.openPairing} />
+          <MobileActionRow title="添加设备" description="配对新的电脑 / 服务器作为 Pi 运行主机" onClick={act.openPairing} />
         </MobileCard>
       </MobileGroup>
+
+      <MobileRemoteControllersSection />
 
       <MobileIdentitySection />
 

@@ -278,16 +278,8 @@ import { useRelayConnectionOps } from "./useRelayConnectionOps"
 import { useRelayPendingFiles } from "./useRelayAttachments"
 import { useRelayOutbox } from "./useRelayOutbox"
 import { useRelayRemoteQueue } from "./useRelayRemoteQueue"
-import {
-  loadSavedServers,
-  parseRelayInput,
-  readActiveRelayUrl,
-  relayDisplayHostFromUrl,
-  removeServerProfile,
-  saveServerProfile,
-  writeActiveRelayUrl,
-  type RelayServerProfile,
-} from "./relayEndpoint"
+import { EMPTY_CONTROLLERS_STATE, detectLocalControllerMeta, normalizeControllersPayload, sendControllersGetFrame, type RemoteControllersState } from "./controllers"
+import { loadSavedServers, parseRelayInput, readActiveRelayUrl, relayDisplayHostFromUrl, removeServerProfile, saveServerProfile, writeActiveRelayUrl, type RelayServerProfile } from "./relayEndpoint"
 
 export type { Device, ListedSession, PendingStart, RoomInfo, SessionEntry } from "./devices"
 export type { RoomCryptoStatus, SessionRecordInput, UsageState }
@@ -498,6 +490,7 @@ export function useRelay() {
    *  旧 relay 无此面恒为空数组，attention 归约据「切片在不在」决定别房 waiting 的来源。 */
   const [inbox, setInbox] = useState<InboxEntry[]>([])
   const inboxRef = useRef<InboxEntry[]>([])
+  const [remoteControllers, setRemoteControllers] = useState<RemoteControllersState>(EMPTY_CONTROLLERS_STATE)
   /** 定时排期本地副本（设计 D §3）：按房间分桶——room_list 条目内的 schedules 快照
    *  整替、schedule_update 单房全量替换；旧 relay 无此面恒为空。 */
   const [schedulesByRoom, setSchedulesByRoom] = useState<Record<string, ScheduleEntry[]>>({})
@@ -1840,10 +1833,11 @@ export function useRelay() {
         const core = await ensureIdentityReady()
         if (wsRef.current !== ws || ws.readyState !== WebSocket.OPEN) return
         const attempt = core?.beginKeyAuth() ?? null
+        const clientMeta = detectLocalControllerMeta() as unknown as Record<string, string | undefined>
         if (attempt) {
           authModeRef.current = "key"
           try {
-            ws.send(JSON.stringify(viewerAuthFrame(attempt)))
+            const f = viewerAuthFrame(attempt); ws.send(JSON.stringify({ ...f, client: { ...f.client, ...clientMeta } }))
           } catch {
             /* the close path handles a dead socket */
           }
@@ -1852,7 +1846,7 @@ export function useRelay() {
         authModeRef.current = "token"
         // v4 握手：旧 relay 会忽略 proto/caps/client，照常按 token 鉴权
         try {
-          ws.send(JSON.stringify(authFrame(tokenRef.current)))
+          ws.send(JSON.stringify(authFrame(tokenRef.current, clientMeta)))
         } catch {
           /* the close path handles a dead socket */
         }
@@ -2519,6 +2513,7 @@ export function useRelay() {
         if (rid && queriesRef.current.has(rid)) settleQuery(rid, msg, null)
         return
       }
+      if (type === "controllers_state" || type === "controllers_update") { setRemoteControllers(normalizeControllersPayload(msg)); return }
       // ack / command_accepted 与房间无关，必须在 room 过滤**之前**处理：
       // 命令发起后会话可能已换代（roomRef 已变成新房间，而 ack 带的是旧房间 id）。
       if (type === "ack") {
@@ -5006,6 +5001,8 @@ export function useRelay() {
       switchServer,
       removeSavedServer,
       clearCustomServer,
+      remoteControllers,
+      refreshRemoteControllers: () => sendControllersGetFrame(wsRef.current),
     } as {
       relayUrl?: string
       relayDisplayHost?: string
@@ -5013,6 +5010,8 @@ export function useRelay() {
       switchServer?: (rawUrl: string, opts?: { token?: string; name?: string }) => { ok: true; url: string; host: string } | { ok: false; error: string }
       removeSavedServer?: (idOrUrl: string) => void
       clearCustomServer?: () => void
+      remoteControllers?: RemoteControllersState
+      refreshRemoteControllers?: () => boolean
     }),
     /** P10 使用活动：usage_get → usage_snapshot（无连接/超时/旧 relay 返回诚实空态）。 */
     getUsage,

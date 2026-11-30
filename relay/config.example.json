@@ -58,9 +58,10 @@
   "webRoot": "",
   "exitOnListenError": true,
 
-  "_identity": "账号与身份。accountId：本 relay 的设备/房间/会话清单一律登记到这个账号（缺省 admin，也可用环境变量 PI_REMOTE_RELAY_ACCOUNT 覆盖），不采信客户端上报；已登记过的设备沿用原账号。serverName：侧栏底部身份行的中转服务器显示名（可选，留空则客户端用 window.location.hostname）。allowLegacyLocal：兼容期是否仍接受共享 localToken 登录（PI_REMOTE_ALLOW_LEGACY_LOCAL=0 关闭，关闭后只认配对换来的设备令牌）。pairCodeTtlMs：配对码有效期。",
+  "_identity": "账号与身份。accountId：本 relay 的设备/房间/会话清单一律登记到这个账号（缺省 admin，也可用环境变量 PI_REMOTE_RELAY_ACCOUNT 覆盖），不采信客户端上报；已登记过的设备沿用原账号。serverName：侧栏底部身份行的中转服务器显示名（可选，留空则客户端用 window.location.hostname）。publicUrl：部署对外访问基址（可选，如 https://你的域名 或临时穿透域名，也可用 PI_REMOTE_PUBLIC_URL 覆盖，供网页「设备 › 添加控制设备」生成二维码）。allowLegacyLocal：兼容期是否仍接受共享 localToken 登录（PI_REMOTE_ALLOW_LEGACY_LOCAL=0 关闭，关闭后只认配对换来的设备令牌）。pairCodeTtlMs：配对码有效期。",
   "accountId": "admin",
   "serverName": "",
+  "publicUrl": "",
   "allowLegacyLocal": true,
   "pairCodeTtlMs": 600000,
 

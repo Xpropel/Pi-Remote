@@ -60,6 +60,7 @@ import {
 } from "./devicesLogic"
 import { DeviceSystemOps } from "./DeviceSystemOps"
 import { IdentitySection } from "./IdentitySection"
+import { DesktopRemoteControllersSection } from "./RemoteControllersSection"
 import { deviceOpsSupportedOf } from "./systemOpsLogic"
 import "./devices.css"
 
@@ -381,7 +382,24 @@ export function DevicesPage() {
             )
           })
         )}
+        <button
+          type="button"
+          className="settings-device-add settings-device-add--divided"
+          data-add-host-device-btn=""
+          onClick={act.openPairing}
+        >
+          <span className="settings-device-icon" aria-hidden="true">
+            <Plus size={17} strokeWidth={1.8} />
+          </span>
+          <span className="settings-device-meta">
+            <span className="settings-device-name">添加设备</span>
+            <span className="settings-device-add-desc">配对新的电脑 / 服务器作为 Pi 运行主机</span>
+          </span>
+          <ChevronRight size={15} strokeWidth={2} aria-hidden="true" className="settings-device-chevron" />
+        </button>
       </SettingsGroup>
+
+      <DesktopRemoteControllersSection />
 
       <IdentitySection />
 
@@ -438,18 +456,6 @@ export function DevicesPage() {
             onChange={(checked) => act.setPref("autoConnectDevice", checked)}
           />
         </SettingsRow>
-      </SettingsGroup>
-
-      <SettingsGroup label="添加">
-        <button type="button" className="settings-device-add" onClick={act.openPairing}>
-          <span className="settings-device-icon" aria-hidden="true">
-            <Plus size={17} strokeWidth={1.8} />
-          </span>
-          <span className="settings-device-meta">
-            <span className="settings-device-name">添加设备</span>
-          </span>
-          <ChevronRight size={15} strokeWidth={2} aria-hidden="true" className="settings-device-chevron" />
-        </button>
       </SettingsGroup>
     </div>
   )

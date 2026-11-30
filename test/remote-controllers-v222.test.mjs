@@ -1,0 +1,520 @@
+/**
+ * Tests for v2.2.2 Remote Control Devices ("Pi 远程方") & "添加控制设备" QR share:
+ *   - relay/controllers.js (UA + client meta parsing, snapshot & counts, LAN detection, tunnel discovery, broadcaster)
+ *   - relay/server.js + relay/viewer.js + relay/config.js (live WS multi-controller tracking, controllers_get,
+ *     controllers_update push on join/disconnect/setPublicUrl, capability gating for legacy viewers, PI_REMOTE_PUBLIC_URL)
+ *   - ui/src/lib/qrEncode.ts (UTF-8 QR matrix & black-on-white SVG generation without hex literals)
+ *   - ui/src/relay/controllers.ts (local controller classification, access URL priority, join/app/url payload round-trip)
+ *   - Desktop & Mobile DevicesPage two-part layout ("我的设备 + 添加设备" / "远程控制设备 + 添加控制设备") & v2.2.2 version parity
+ */
+import test from "node:test";
+import assert from "node:assert/strict";
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import { createRequire } from "node:module";
+import {
+  createQrMatrix,
+  qrMatrixToSvg,
+  qrToSvgDataUrl,
+} from "../ui/src/lib/qrEncode.ts";
+import {
+  buildControllerAccessOptions,
+  buildControllerJoinPayload,
+  buildLocalFallbackControllersState,
+  detectLocalControllerMeta,
+  normalizeControllersPayload,
+} from "../ui/src/relay/controllers.ts";
+import { parseRelayInput } from "../ui/src/relay/relayEndpoint.ts";
+
+const require = createRequire(import.meta.url);
+const REPO = path.join(import.meta.dirname, "..");
+
+const WebSocket = require("ws");
+const { startRelay } = require("../relay/server");
+const { loadConfig } = require("../relay/config");
+const controllers = require("../relay/controllers");
+
+function mkTmp(t, prefix = "pi-v222-ctrl-") {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), prefix));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  return dir;
+}
+
+function connectWs(url, headers = {}) {
+  return new Promise((resolve, reject) => {
+    const ws = new WebSocket(url, { headers });
+    const queue = [];
+    const waiters = [];
+    ws.on("message", (raw) => {
+      const msg = JSON.parse(raw.toString("utf8"));
+      if (waiters.length) {
+        const idx = waiters.findIndex((w) => w.pred(msg));
+        if (idx >= 0) {
+          const [w] = waiters.splice(idx, 1);
+          clearTimeout(w.timer);
+          w.resolve(msg);
+          return;
+        }
+      }
+      queue.push(msg);
+    });
+    ws.nextMessage = (pred = () => true, timeoutMs = 4000) => {
+      const queuedIdx = queue.findIndex(pred);
+      if (queuedIdx >= 0) {
+        const [msg] = queue.splice(queuedIdx, 1);
+        return Promise.resolve(msg);
+      }
+      return new Promise((res, rej) => {
+        const entry = {
+          pred,
+          resolve: res,
+          timer: setTimeout(() => {
+            const pos = waiters.indexOf(entry);
+            if (pos >= 0) waiters.splice(pos, 1);
+            rej(new Error("timeout waiting for WebSocket frame"));
+          }, timeoutMs),
+        };
+        waiters.push(entry);
+      });
+    };
+    ws.drainMessages = () => queue.splice(0, queue.length);
+    ws.once("open", () => resolve(ws));
+    ws.once("error", reject);
+  });
+}
+
+test("relay/controllers.js parses UA, prefers declared client metadata, and never leaks raw UA/IP", () => {
+  const macChrome = controllers.parseControllerFromUa(
+    "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/130.0.0.0 Safari/537.36",
+  );
+  assert.deepEqual(macChrome, { category: "web", platform: "macos", browser: "Chrome", appKind: "web" });
+
+  const iphoneSafari = controllers.parseControllerFromUa(
+    "Mozilla/5.0 (iPhone; CPU iPhone OS 18_1 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.1 Mobile/15E148 Safari/604.1",
+  );
+  assert.deepEqual(iphoneSafari, { category: "phone", platform: "ios", browser: "Safari", appKind: "web" });
+
+  const ipadSafari = controllers.parseControllerFromUa(
+    "Mozilla/5.0 (iPad; CPU OS 18_1 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.1 Mobile/15E148 Safari/604.1",
+  );
+  assert.deepEqual(ipadSafari, { category: "tablet", platform: "ipados", browser: "Safari", appKind: "web" });
+
+  const androidPhone = controllers.parseControllerFromUa(
+    "Mozilla/5.0 (Linux; Android 15; Pixel 9) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/130.0.0.0 Mobile Safari/537.36",
+  );
+  assert.deepEqual(androidPhone, { category: "phone", platform: "android", browser: "Chrome", appKind: "web" });
+
+  const androidTablet = controllers.parseControllerFromUa(
+    "Mozilla/5.0 (Linux; Android 14; SM-X910) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/130.0.0.0 Safari/537.36",
+  );
+  assert.deepEqual(androidTablet, { category: "tablet", platform: "android", browser: "Chrome", appKind: "web" });
+
+  // Client metadata overrides UA and promotes native app from generic web to phone
+  const nativeAndroid = controllers.createControllerMeta(
+    { appKind: "android_app", deviceType: "web", label: "Pixel 9\u0007 Pro", version: "2.2.2", instanceId: "ci_12345678" },
+    "Mozilla/5.0 (X11; Linux x86_64)",
+    { now: 1700000000000 },
+  );
+  assert.equal(nativeAndroid.category, "phone");
+  assert.equal(nativeAndroid.appKind, "android_app");
+  assert.equal(nativeAndroid.platform, "android");
+  assert.equal(nativeAndroid.label, "Pixel 9 Pro");
+  assert.equal(nativeAndroid.version, "2.2.2");
+  assert.match(nativeAndroid.id, /^ctrl_[0-9a-f]{12}$/);
+  assert.equal("userAgent" in nativeAndroid, false);
+  assert.equal("ip" in nativeAndroid, false);
+});
+
+test("relay/controllers.js detects LAN URLs excluding 198.18.0.0/15 fake-IP and resolves access priority", (t) => {
+  const dir = mkTmp(t);
+  const keeperFile = path.join(dir, "pi-remote-local.json");
+  fs.writeFileSync(
+    keeperFile,
+    JSON.stringify({
+      viewerPort: 7002,
+      tunnelUrl: "https://keeper-active.trycloudflare.com",
+      tunnelPid: process.pid,
+    }),
+  );
+
+  const fakeIfaces = () => ({
+    lo0: [{ address: "127.0.0.1", family: "IPv4", internal: true }],
+    utun4: [{ address: "198.18.0.1", family: "IPv4", internal: false }],
+    utun5: [{ address: "198.19.12.34", family: "IPv4", internal: false }],
+    en1: [{ address: "169.254.12.34", family: "IPv4", internal: false }],
+    docker0: [{ address: "172.17.0.1", family: "IPv4", internal: false }],
+    en0: [{ address: "192.168.31.88", family: "IPv4", internal: false }],
+  });
+
+  const lanUrls = controllers.detectLanUrls(7002, { networkInterfaces: fakeIfaces });
+  assert.deepEqual(lanUrls, ["http://192.168.31.88:7002/", "http://172.17.0.1:7002/"]);
+
+  // Keeper tunnel is used when neither live nor config publicUrl is set
+  const fromKeeper = controllers.resolveDeploymentAccess(
+    { viewerPort: 7002, publicUrl: "", serverName: "Studio" },
+    { viewerPort: 7002, publicUrl: "" },
+    { keeperStateFile: keeperFile, networkInterfaces: fakeIfaces },
+  );
+  assert.equal(fromKeeper.publicUrl, "https://keeper-active.trycloudflare.com/");
+  assert.equal(fromKeeper.serverName, "Studio");
+  assert.equal(fromKeeper.lanUrls[0], "http://192.168.31.88:7002/");
+
+  // Live relayContext.publicUrl overrides config.publicUrl and keeper tunnel
+  const fromLive = controllers.resolveDeploymentAccess(
+    { viewerPort: 7002, publicUrl: "https://cfg.example.com" },
+    { viewerPort: 7002, publicUrl: "https://live-tunnel.trycloudflare.com" },
+    { keeperStateFile: keeperFile, networkInterfaces: fakeIfaces },
+  );
+  assert.equal(fromLive.publicUrl, "https://live-tunnel.trycloudflare.com/");
+
+  // Dead tunnelPid or mismatched port is ignored
+  const stale = controllers.readActiveLocalTunnelUrl(7002, {
+    keeperStateFile: keeperFile,
+    pidAlive: () => false,
+  });
+  assert.equal(stale, "");
+  const wrongPort = controllers.readActiveLocalTunnelUrl(7099, {
+    keeperStateFile: keeperFile,
+    pidAlive: () => true,
+  });
+  assert.equal(wrongPort, "");
+});
+
+test("relay tracks Web/Phone/Tablet controllers live, pushes controllers_update, gates legacy viewers, and loads PI_REMOTE_PUBLIC_URL", async (t) => {
+  const dir = mkTmp(t);
+  const viewerToken = "v222-viewer-token-test-0123456789";
+
+  // Verify env var loading in relay/config.js
+  const prevPub = process.env.PI_REMOTE_PUBLIC_URL;
+  process.env.PI_REMOTE_PUBLIC_URL = "https://env-relay.example.com";
+  t.after(() => {
+    if (prevPub === undefined) delete process.env.PI_REMOTE_PUBLIC_URL;
+    else process.env.PI_REMOTE_PUBLIC_URL = prevPub;
+  });
+  const envCfg = loadConfig();
+  assert.equal(envCfg.publicUrl, "https://env-relay.example.com");
+
+  const relay = await startRelay({
+    localPort: 0,
+    viewerPort: 0,
+    bridgeToken: "v222-bridge-token-0123456789",
+    viewerToken,
+    adminToken: "v222-admin-token-0123456789",
+    dataDir: dir,
+    serverName: "Home-Relay",
+    publicUrl: "https://initial-public.example.com",
+    log: () => {},
+  });
+  t.after(async () => {
+    await relay.close();
+  });
+
+  const wsUrl = `ws://127.0.0.1:${relay.viewerPort}`;
+
+  // 1. Desktop Web viewer WITH viewer.controllers capability
+  const wsWeb = await connectWs(wsUrl, {
+    "User-Agent": "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) Chrome/131.0.0.0 Safari/537.36",
+  });
+  t.after(() => wsWeb.close());
+  wsWeb.send(
+    JSON.stringify({
+      type: "auth",
+      role: "viewer",
+      token: viewerToken,
+      proto: 4,
+      caps: ["viewer.controllers"],
+      client: {
+        name: "pi-remote-web",
+        version: "2.2.2",
+        deviceType: "web",
+        appKind: "web",
+        platform: "macos",
+        browser: "Chrome",
+        label: "macOS · Chrome",
+        instanceId: "ci_desktop_001",
+      },
+    }),
+  );
+  const authWeb = await wsWeb.nextMessage((m) => m.type === "auth_result");
+  assert.equal(authWeb.ok, true);
+  assert.equal(authWeb.caps.includes("viewer.controllers"), true);
+
+  // 2. Legacy viewer WITHOUT viewer.controllers capability (must NOT receive unsolicited controllers_update)
+  const wsLegacy = await connectWs(wsUrl, {
+    "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) Firefox/131.0",
+  });
+  t.after(() => wsLegacy.close());
+  wsLegacy.send(
+    JSON.stringify({
+      type: "auth",
+      role: "viewer",
+      token: viewerToken,
+      proto: 4,
+      caps: [],
+    }),
+  );
+  const authLegacy = await wsLegacy.nextMessage((m) => m.type === "auth_result");
+  assert.equal(authLegacy.ok, true);
+  assert.equal("controllers" in authLegacy, false);
+
+  // 3. Phone native iOS App viewer
+  const wsPhone = await connectWs(wsUrl, {
+    "User-Agent": "Mozilla/5.0 (iPhone; CPU iPhone OS 18_1 like Mac OS X) AppleWebKit/605.1.15",
+  });
+  t.after(() => wsPhone.close());
+  wsPhone.send(
+    JSON.stringify({
+      type: "auth",
+      role: "viewer",
+      token: viewerToken,
+      proto: 4,
+      caps: ["viewer.controllers"],
+      client: {
+        name: "pi-remote-web",
+        version: "2.2.2",
+        deviceType: "phone",
+        appKind: "ios_app",
+        platform: "ios",
+        browser: "Pi-Remote App",
+        label: "iPhone · iOS App",
+      },
+    }),
+  );
+  await wsPhone.nextMessage((m) => m.type === "auth_result");
+
+  // 4. Tablet iPad Safari viewer (relying on UA + basic client)
+  const wsTablet = await connectWs(wsUrl, {
+    "User-Agent": "Mozilla/5.0 (iPad; CPU OS 18_1 like Mac OS X) AppleWebKit/605.1.15 Version/18.1 Safari/604.1",
+  });
+  t.after(() => wsTablet.close());
+  wsTablet.send(
+    JSON.stringify({
+      type: "auth",
+      role: "viewer",
+      token: viewerToken,
+      proto: 4,
+      caps: ["viewer.controllers"],
+    }),
+  );
+  await wsTablet.nextMessage((m) => m.type === "auth_result");
+
+  // Query controllers_get from wsWeb
+  wsWeb.drainMessages();
+  wsWeb.send(JSON.stringify({ type: "controllers_get" }));
+  const stateMsg = await wsWeb.nextMessage((m) => m.type === "controllers_state");
+
+  assert.deepEqual(stateMsg.counts, { total: 4, web: 2, phone: 1, tablet: 1 });
+  assert.equal(stateMsg.controllers.length, 4);
+  assert.equal(stateMsg.controllers[0].self, true);
+  assert.equal(stateMsg.controllers[0].label, "macOS · Chrome");
+  assert.equal(stateMsg.controllers.filter((c) => c.self).length, 1);
+  assert.equal(stateMsg.access.publicUrl, "https://initial-public.example.com/");
+  assert.equal(stateMsg.access.serverName, "Home-Relay");
+  assert.equal(stateMsg.access.viewerPort, relay.viewerPort);
+  for (const item of stateMsg.controllers) {
+    assert.equal("ip" in item, false);
+    assert.equal("userAgent" in item, false);
+    assert.equal("token" in item, false);
+    assert.equal("instanceId" in item, false);
+  }
+
+  // Live setPublicUrl pushes updated random domain to subscribed controllers
+  wsWeb.drainMessages();
+  relay.setPublicUrl("https://random-v222-demo.trycloudflare.com");
+  const tunnelPush = await wsWeb.nextMessage((m) => m.type === "controllers_update");
+  assert.equal(tunnelPush.access.publicUrl, "https://random-v222-demo.trycloudflare.com/");
+  assert.equal(tunnelPush.counts.total, 4);
+
+  // Disconnecting phone updates counts in real time
+  wsWeb.drainMessages();
+  wsPhone.close();
+  const afterClose = await wsWeb.nextMessage(
+    (m) => m.type === "controllers_update" && m.counts && m.counts.total === 3,
+  );
+  assert.deepEqual(afterClose.counts, { total: 3, web: 2, phone: 0, tablet: 1 });
+
+  // Legacy viewer never received any controllers_update
+  wsLegacy.send(JSON.stringify({ type: "ping" }));
+  const legacyPong = await wsLegacy.nextMessage((m) => m.type === "pong");
+  assert.equal(legacyPong.type, "pong");
+  const leaked = wsLegacy.drainMessages().filter((m) => m.type === "controllers_update");
+  assert.equal(leaked.length, 0);
+});
+
+test("ui/src/lib/qrEncode.ts renders UTF-8 QR matrices and black-on-white SVGs without hex literals", () => {
+  const payload = "pi-remote://connect?url=https%3A%2F%2Frandom-demo.trycloudflare.com&token=abc123XYZ&name=%E6%88%91%E7%9A%84Pi";
+  const matrix = createQrMatrix(payload);
+  assert.ok(matrix.size >= 29 && matrix.size <= 177);
+  assert.equal(matrix.modules.length, matrix.size);
+  assert.equal(matrix.modules[0].length, matrix.size);
+  // Top-left finder pattern corner must be dark
+  assert.equal(matrix.modules[0][0], true);
+
+  const svg = qrMatrixToSvg(matrix);
+  assert.match(svg, /^<svg\b/);
+  assert.ok(svg.includes('fill="white"'));
+  assert.ok(svg.includes('fill="black"'));
+  assert.equal(/#[0-9a-fA-F]{3,8}/.test(svg), false);
+
+  const dataUrl = qrToSvgDataUrl(payload);
+  assert.ok(dataUrl.startsWith("data:image/svg+xml;charset=utf-8,"));
+});
+
+test("ui/src/relay/controllers.ts classifies devices, prioritizes reachable access URLs, and round-trips QR join payloads", () => {
+  const desktop = detectLocalControllerMeta({
+    userAgent: "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) Chrome/131.0.0.0 Safari/537.36",
+    maxTouchPoints: 0,
+    standalone: false,
+    androidNative: false,
+    iosNative: false,
+    instanceId: "ci_mac",
+  });
+  assert.equal(desktop.deviceType, "web");
+  assert.equal(desktop.appKind, "web");
+  assert.equal(desktop.platform, "macos");
+  assert.equal(desktop.label, "macOS · Chrome");
+
+  const ipados = detectLocalControllerMeta({
+    userAgent: "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) Version/18.1 Safari/605.1.15",
+    maxTouchPoints: 5,
+    standalone: false,
+    androidNative: false,
+    iosNative: false,
+    instanceId: "ci_ipad",
+  });
+  assert.equal(ipados.deviceType, "tablet");
+  assert.equal(ipados.platform, "ipados");
+  assert.equal(ipados.label, "iPad · Safari");
+
+  const iosApp = detectLocalControllerMeta({
+    userAgent: "Mozilla/5.0 (iPhone; CPU iPhone OS 18_1 like Mac OS X) AppleWebKit/605.1.15",
+    maxTouchPoints: 5,
+    standalone: false,
+    androidNative: false,
+    iosNative: true,
+    instanceId: "ci_ios",
+  });
+  assert.equal(iosApp.deviceType, "phone");
+  assert.equal(iosApp.appKind, "ios_app");
+  assert.equal(iosApp.label, "iPhone · iOS App");
+
+  const pwaPhone = detectLocalControllerMeta({
+    userAgent: "Mozilla/5.0 (Linux; Android 15; Pixel 9) Chrome/131.0.0.0 Mobile Safari/537.36",
+    maxTouchPoints: 5,
+    standalone: true,
+    androidNative: false,
+    iosNative: false,
+    instanceId: "ci_pwa",
+  });
+  assert.equal(pwaPhone.deviceType, "phone");
+  assert.equal(pwaPhone.appKind, "pwa");
+  assert.equal(pwaPhone.label, "Android 手机 · PWA");
+
+  // Access URL option priority: tunnel publicUrl > LAN URL, avoiding 127.0.0.1 when reachable URL exists
+  const opts = buildControllerAccessOptions(
+    {
+      publicUrl: "https://my-temp.trycloudflare.com/",
+      lanUrls: ["http://192.168.1.50:7002/"],
+      viewerPort: 7002,
+      serverName: "Lab",
+    },
+    { pageOrigin: "http://127.0.0.1:7002", native: false },
+  );
+  assert.equal(opts.length, 2);
+  assert.equal(opts[0].url, "https://my-temp.trycloudflare.com/");
+  assert.equal(opts[0].kind, "public");
+  assert.equal(opts[1].url, "http://192.168.1.50:7002/");
+  assert.equal(opts[1].kind, "lan");
+
+  // Loopback fallback only appears when zero public/LAN URLs exist
+  const loopbackOnly = buildControllerAccessOptions(
+    { publicUrl: "", lanUrls: [], viewerPort: 7002, serverName: "" },
+    { pageOrigin: "http://127.0.0.1:7002", native: false },
+  );
+  assert.equal(loopbackOnly.length, 1);
+  assert.equal(loopbackOnly[0].kind, "loopback");
+
+  // Round-trip join / app / url QR payloads through parseRelayInput
+  const token = "T9xK2mP7vR4nQ8wL1zJ5cT3bH6fY0aS9";
+  const joinPayload = buildControllerJoinPayload("https://my-temp.trycloudflare.com", {
+    mode: "join",
+    viewerToken: token,
+    serverName: "我的工作站",
+  });
+  assert.equal(joinPayload, `https://my-temp.trycloudflare.com/#t=${token}`);
+  const parsedJoin = parseRelayInput(joinPayload);
+  assert.equal("error" in parsedJoin, false);
+  assert.equal(parsedJoin.wsUrl, "wss://my-temp.trycloudflare.com/");
+  assert.equal(parsedJoin.token, token);
+
+  const appPayload = buildControllerJoinPayload("https://my-temp.trycloudflare.com", {
+    mode: "app",
+    viewerToken: token,
+    serverName: "我的工作站",
+  });
+  assert.ok(appPayload.startsWith("pi-remote://connect?"));
+  const parsedApp = parseRelayInput(appPayload);
+  assert.equal("error" in parsedApp, false);
+  assert.equal(parsedApp.wsUrl, "wss://my-temp.trycloudflare.com/");
+  assert.equal(parsedApp.token, token);
+  assert.equal(parsedApp.name, "我的工作站");
+
+  const urlOnly = buildControllerJoinPayload("https://my-temp.trycloudflare.com?foo=bar#baz", {
+    mode: "url",
+    viewerToken: token,
+  });
+  assert.equal(urlOnly, "https://my-temp.trycloudflare.com/");
+
+  // Payload normalization & legacy fallback
+  const normalized = normalizeControllersPayload({
+    controllers: [
+      { id: "c1", category: "phone", appKind: "android_app", platform: "android", label: "Android 手机 · App", self: true },
+      { id: "c2", category: "web", appKind: "web", platform: "macos", label: "macOS · Chrome", self: false },
+    ],
+    access: { publicUrl: "https://my-temp.trycloudflare.com/", lanUrls: ["http://192.168.1.50:7002/"], viewerPort: 7002, serverName: "Lab" },
+  });
+  assert.equal(normalized.supported, true);
+  assert.deepEqual(normalized.counts, { total: 2, web: 1, phone: 1, tablet: 0 });
+
+  const fallback = buildLocalFallbackControllersState(1700000000000);
+  assert.equal(fallback.supported, false);
+  assert.equal(fallback.counts.total, 1);
+  assert.equal(fallback.controllers[0].self, true);
+});
+
+test("v2.2.2 version parity and two-part Devices page structure (Desktop & Mobile)", () => {
+  const pkg = JSON.parse(fs.readFileSync(path.join(REPO, "package.json"), "utf8"));
+  assert.equal(pkg.version, "2.2.2");
+
+  const gradle = fs.readFileSync(path.join(REPO, "android/app/build.gradle"), "utf8");
+  assert.match(gradle, /versionCode\s+20202\b/);
+  assert.match(gradle, /versionName\s+"2\.2\.2"/);
+
+  const pbx = fs.readFileSync(path.join(REPO, "ios/App/App.xcodeproj/project.pbxproj"), "utf8");
+  assert.equal((pbx.match(/CURRENT_PROJECT_VERSION = 20202;/g) || []).length, 4);
+  assert.equal((pbx.match(/MARKETING_VERSION = 2\.2\.2;/g) || []).length, 4);
+
+  const desktopDevices = fs.readFileSync(path.join(REPO, "ui/src/pi/settings/pages/DevicesPage.tsx"), "utf8");
+  const idxDesktopTop = desktopDevices.indexOf('label="我的设备"');
+  const idxDesktopAddHost = desktopDevices.indexOf("添加设备", idxDesktopTop);
+  const idxDesktopRemote = desktopDevices.indexOf("<DesktopRemoteControllersSection", idxDesktopTop);
+  const idxDesktopIdentity = desktopDevices.indexOf("<IdentitySection", idxDesktopTop);
+  assert.ok(idxDesktopTop >= 0 && idxDesktopAddHost > idxDesktopTop);
+  assert.ok(idxDesktopRemote > idxDesktopAddHost && idxDesktopIdentity > idxDesktopRemote);
+
+  const mobileDevices = fs.readFileSync(path.join(REPO, "ui/src/pi/settings/mobile/pages/DevicesPage.tsx"), "utf8");
+  const idxMobileTop = mobileDevices.indexOf('label="我的设备"');
+  const idxMobileAddHost = mobileDevices.indexOf("添加设备", idxMobileTop);
+  const idxMobileRemote = mobileDevices.indexOf("<MobileRemoteControllersSection", idxMobileTop);
+  const idxMobileIdentity = mobileDevices.indexOf("<MobileIdentitySection", idxMobileTop);
+  assert.ok(idxMobileTop >= 0 && idxMobileAddHost > idxMobileTop);
+  assert.ok(idxMobileRemote > idxMobileAddHost && idxMobileIdentity > idxMobileRemote);
+
+  const remoteSection = fs.readFileSync(path.join(REPO, "ui/src/pi/settings/pages/RemoteControllersSection.tsx"), "utf8");
+  assert.ok(remoteSection.includes("远程控制设备"));
+  assert.ok(remoteSection.includes("添加控制设备"));
+  assert.ok(remoteSection.includes("qrToSvgDataUrl"));
+  assert.ok(remoteSection.includes("renderQrToPngBlob"));
+  assert.equal(/#[0-9a-fA-F]{3,8}|rgba?\(/.test(remoteSection), false);
+});

@@ -87,6 +87,9 @@ const DEFAULT_CONFIG = {
   accountId: "admin",
   // P11：侧栏底部身份行的中转服务器名（可选；默认空 → 客户端用 window.location.hostname 回退）
   serverName: "",
+  // v2.2.2：可选公开访问基址（如自建域名或 ngrok / cpolar / Cloudflare 临时域名，也可用 PI_REMOTE_PUBLIC_URL 覆盖），
+  // 供网页「设备 › 添加控制设备」直接生成手机扫码加入二维码
+  publicUrl: "",
   // —— 设备令牌（device.token）——
   // 兼容期仍接受共享 localToken 登录（连接标 legacy）；PI_REMOTE_ALLOW_LEGACY_LOCAL=0 时只认配对换来的设备令牌
   allowLegacyLocal: true,
@@ -159,7 +162,7 @@ function validConfigInt(value, { min, max }) {
  * 令牌写成数字会被静默当成未配置，路径写成对象会在启动时崩溃。
  */
 const STRING_CONFIG_FIELDS = [
-  "localHost", "viewerHost", "dataDir", "accountsDir", "accountId", "serverName",
+  "localHost", "viewerHost", "dataDir", "accountsDir", "accountId", "serverName", "publicUrl",
   "localToken", "viewerToken", "adminToken", "notifyWebhookUrl", "webRoot",
 ];
 /**
@@ -290,6 +293,8 @@ function loadConfig(configPath = path.join(__dirname, "config.json")) {
   config.accountsDir = path.isAbsolute(config.accountsDir || "") ? config.accountsDir : path.join(ROOT, config.accountsDir || "data/accounts");
   if (process.env.PI_REMOTE_SERVER_NAME != null) config.serverName = process.env.PI_REMOTE_SERVER_NAME;
   config.serverName = cleanServerName(config.serverName);
+  if (process.env.PI_REMOTE_PUBLIC_URL != null) config.publicUrl = String(process.env.PI_REMOTE_PUBLIC_URL).trim();
+  else config.publicUrl = typeof config.publicUrl === "string" ? config.publicUrl.trim() : "";
   if (process.env.PI_REMOTE_RELAY_ACCOUNT) config.accountId = process.env.PI_REMOTE_RELAY_ACCOUNT;
   config.accountId = normalizeAccount(config.accountId);
   const persistEnv = process.env.PI_REMOTE_PERSIST_TRANSCRIPTS;

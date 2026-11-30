@@ -20,6 +20,7 @@ const { replaySessionArchives } = require("./sessionArchive");
 const { purgeSessions } = require("./purge");
 const { resendFallbackBody, queryKey, sendCachedAssistant, sendCachedAutoRetry, sendCachedUiPrompt, sendCachedDialogs, sendCachedExtStatus, sendCachedCompaction, sendCachedTools, sendCachedToolEnds, sendCachedTaskList, sendCachedAgentState, sendCachedRemoteQueue, pushDialogGate, clearRoomTurnEnd, broadcastRoomAttention, devicesViewFor, snapshotBodyWithFinalFrames } = require("./rooms");
 const { makeServeWeb, healthBody } = require("./web");
+const { createControllerMeta, buildControllersSnapshot, resolveDeploymentAccess, createControllersBroadcaster } = require("./controllers");
 
 // 认证失败记账的来源数上限（只在内存里）。满了挤掉最久没有活动的来源；正常部署远到不了这个数。
 const AUTH_FAIL_SOURCES_MAX = 1000;
@@ -272,9 +273,14 @@ function startViewerServer(config, rooms, store, relayContext, onListening, onEr
     else if (config.exitOnListenError !== false) process.exit(1);
   });
   server.listen({ port: config.viewerPort, host: config.viewerHost || "0.0.0.0" }, () => {
-    log(`viewer 通道监听 :${server.address().port}`);
-    if (onListening) onListening(server.address().port);
+    const actualPort = server.address().port;
+    relayContext.viewerPort = actualPort;
+    log(`viewer 通道监听 :${actualPort}`);
+    if (onListening) onListening(actualPort);
   });
+
+  const broadcastControllers = createControllersBroadcaster(rooms, config, relayContext);
+  relayContext.broadcastControllers = broadcastControllers;
 
   const fullSnapshotBody = (room) =>
     rooms.snapshotBody(room.id, () => snapshotBodyFrom(store.snapshot(room.id, { limit: config.maxSnapshotRecords, maxBytes: config.maxSnapshotBytes })));
@@ -856,6 +862,7 @@ function startViewerServer(config, rooms, store, relayContext, onListening, onEr
   }
 
   wss.on("connection", (socket, req) => {
+    socket._userAgent = String((req && req.headers && req.headers["user-agent"]) || "");
     const source = requestSource(req);
     // 锁定中的来源在建连后立刻拒绝：不占未认证连接名额，也拿不到 10 秒的认证窗口反复试 token。
     const lockLeft = authLockLeft(source);
@@ -936,6 +943,8 @@ function startViewerServer(config, rooms, store, relayContext, onListening, onEr
             state.auth = "key";
             state.viewerId = pend.viewerId;
             state.accountId = viewerAccount();
+            state.connectedAt = Date.now();
+            state.controller = createControllerMeta(state.client, socket._userAgent, { now: state.connectedAt });
             // New key-auth surface only: auth:"key", the bound viewerId, and the
             // account's agreed ackFp (null while unknown or diverged, §7). The token
             // path's auth_result below stays byte-identical for existing clients.
@@ -950,6 +959,7 @@ function startViewerServer(config, rooms, store, relayContext, onListening, onEr
             }
             send(socket, authResult, config);
             replaySessionArchives(socket, devices, config, viewerAccount());
+            broadcastControllers();
             log("viewer 已认证 key", pend.viewerId, helloText(state));
             return;
           }
@@ -992,6 +1002,8 @@ function startViewerServer(config, rooms, store, relayContext, onListening, onEr
             Object.assign(state, parseHello(frame));
             clearTimeout(state.authTimer);
             rooms.viewers.add(socket);
+            state.connectedAt = Date.now();
+            state.controller = createControllerMeta(state.client, socket._userAgent, { now: state.connectedAt });
             const authResult = { type: "auth_result", ok: true, proto: PROTOCOL.proto, caps: RELAY_CAPS, boot: rooms.boot, rooms: rooms.listFor(socket), devices: devicesViewFor(socket, rooms.deviceSnapshot()) };
             if (config.serverName) authResult.serverName = config.serverName;
             // 偏好同步快照（R4-1，新面按 cap 剥离）：声明了 prefs.sync 才带 prefs 字段
@@ -1008,6 +1020,7 @@ function startViewerServer(config, rooms, store, relayContext, onListening, onEr
             }
             send(socket, authResult, config);
             replaySessionArchives(socket, devices, config, viewerAccount());
+            broadcastControllers();
             log("viewer 已认证（当前房间", rooms.list().length, "个）", helloText(state));
           } else {
             // 业务帧/坏帧在未认证阶段一律按认证失败处理：不进入下面的 switch，不产生订阅、命令等副作用。
@@ -1029,6 +1042,20 @@ function startViewerServer(config, rooms, store, relayContext, onListening, onEr
             // 收件箱账本快照（设计 D §1）：与 auth_result 同口径，按 cap 附带，未声明不带字段。
             if (hasCap(socket, "room.inbox")) listFrame.inbox = rooms.inboxSnapshotFor(socket);
             send(socket, listFrame, config);
+            break;
+          }
+          case "controllers_get": {
+            // v2.2.2：查询当前账号所有在线远程控制端（Web / 手机 / 平板）及部署端可达访问地址（供扫码加入）
+            socket._controllersSubscribed = true;
+            const snap = buildControllersSnapshot(rooms.viewers, socket);
+            const access = resolveDeploymentAccess(config, relayContext);
+            send(socket, {
+              type: "controllers_state",
+              ...(typeof frame.id === "string" && frame.id ? { id: frame.id } : null),
+              controllers: snap.controllers,
+              counts: snap.counts,
+              access,
+            }, config);
             break;
           }
           case "inbox_dismiss": {
@@ -2163,6 +2190,7 @@ function startViewerServer(config, rooms, store, relayContext, onListening, onEr
         armOrphanCleanup(entry, rooms);
       }
       if (wasViewer || room) rooms.broadcastRoomList();
+      if (wasViewer) broadcastControllers();
     });
   });
 

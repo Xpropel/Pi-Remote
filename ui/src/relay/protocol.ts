@@ -32,7 +32,7 @@ export const PROTO = 4
  *  声明必须与落地同轮（第 2 轮审查 A-6）：UI 实际在用应答面却不声明，
  *  relay 一旦落 cap 门控就会把自己的应答面剥掉。
  *  room.label / sync.v3 / session.files / fs.browse 是 local / 设备通道的能力，网页不声明。 */
-export const VIEWER_CAPS = ["err.v4", "msg.cid", "device.token", "dialog.respond", "dialog.multiselect", "room.attention", "room.dialogs", "room.activity", "session.purge", "prefs.sync", "room.inbox", "room.schedule"] as const
+export const VIEWER_CAPS = ["err.v4", "msg.cid", "device.token", "dialog.respond", "dialog.multiselect", "room.attention", "room.dialogs", "room.activity", "session.purge", "prefs.sync", "room.inbox", "room.schedule", "viewer.controllers"] as const
 
 export const CLIENT_VERSION = "4.0.0"
 
@@ -49,6 +49,7 @@ export type Cap =
   | "prefs.sync"
   | "room.inbox"
   | "room.schedule"
+  | "viewer.controllers"
   | "crypto.auth"
   | "crypto.content"
   | "crypto.dialog"
@@ -61,13 +62,13 @@ export type ServerInfo = { proto: number; caps: string[]; /** P11 身份行：re
 
 export const V3_SERVER: ServerInfo = { proto: 3, caps: [] }
 
-export function authFrame(token: string) {
+export function authFrame(token: string, clientMeta?: Record<string, string | undefined>) {
   return {
     type: "auth",
     role: "viewer",
     proto: PROTO,
     caps: [...VIEWER_CAPS],
-    client: { kind: "viewer", version: CLIENT_VERSION },
+    client: { kind: "viewer", version: CLIENT_VERSION, ...(clientMeta ?? null) },
     token,
   }
 }
@@ -127,7 +128,10 @@ export function pairApproveFrame(code: string, adminToken: string, contentKeyGra
  * follows in auth_response. Declares crypto.auth -- the token frame above
  * deliberately does not, so non-identity behavior stays byte-identical.
  */
-export function viewerAuthFrame(input: { viewerId: string; keyFp: string; clientNonce: string }) {
+export function viewerAuthFrame(
+  input: { viewerId: string; keyFp: string; clientNonce: string },
+  clientMeta?: Record<string, string | undefined>,
+) {
   return {
     type: "auth",
     role: "viewer",
@@ -140,7 +144,7 @@ export function viewerAuthFrame(input: { viewerId: string; keyFp: string; client
     // forwards sealed dialog text to connections declaring it, and only
     // a keyed viewer can open or seal it.
     caps: [...VIEWER_CAPS, "crypto.auth", "crypto.content", "crypto.dialog"],
-    client: { kind: "viewer", version: CLIENT_VERSION },
+    client: { kind: "viewer", version: CLIENT_VERSION, ...(clientMeta ?? null) },
     viewerId: input.viewerId,
     keyFp: input.keyFp,
     clientNonce: input.clientNonce,

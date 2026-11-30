@@ -14,7 +14,7 @@ const RELAY_VERSION = "4.0.0";
  * 注意：session.files / fs.browse 是 attach 声明、relay 只转发的能力，不在 relay 的
  * 能力表里（relay 通过 room_list.devices[].features 把设备侧能力透传给网页）。
  */
-const RELAY_CAPS = ["crypto.auth", "crypto.content", "crypto.dialog", "device.ops", "device.qr-link", "device.token", "dialog.multiselect", "dialog.observe", "dialog.respond", "err.v4", "health", "msg.cid", "prefs.sync", "room.activity", "room.attention", "room.dialogs", "room.inbox", "room.label", "room.schedule", "session.purge", "sync.v3", "usage.activity.v1"];
+const RELAY_CAPS = ["crypto.auth", "crypto.content", "crypto.dialog", "device.ops", "device.qr-link", "device.token", "dialog.multiselect", "dialog.observe", "dialog.respond", "err.v4", "health", "msg.cid", "prefs.sync", "room.activity", "room.attention", "room.dialogs", "room.inbox", "room.label", "room.schedule", "session.purge", "sync.v3", "usage.activity.v1", "viewer.controllers"];
 const CODE_RE = /^[a-z][a-z0-9_]*$/;
 
 /** 对方连接在握手里声明过这个能力（新帧/新字段只发给声明过的一方） */
@@ -36,8 +36,11 @@ function parseHello(hello) {
   }
   const client = {};
   const rawClient = hello.client && typeof hello.client === "object" ? hello.client : {};
-  for (const field of ["kind", "version", "platform"]) {
-    if (typeof rawClient[field] === "string" && rawClient[field].trim()) client[field] = rawClient[field].trim().slice(0, 32);
+  for (const field of ["kind", "version", "platform", "deviceType", "appKind", "browser", "label", "instanceId"]) {
+    if (typeof rawClient[field] === "string" && rawClient[field].trim()) {
+      const limit = field === "instanceId" || field === "label" ? 64 : 32;
+      client[field] = rawClient[field].replace(/[\u0000-\u001f\u007f]/g, "").trim().slice(0, limit);
+    }
   }
   return { proto, caps, client };
 }

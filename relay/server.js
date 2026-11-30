@@ -247,7 +247,18 @@ function startRelay(overrides = {}) {
       maxBytes: config.fileCacheMaxBytes,
       maxItems: config.fileCacheMaxItems,
     });
-    const relayContext = { index, devices, pairCodes: new Map(), pairFailures: new Map(), startedAt: Date.now(), usage: null, fileCache };
+    const relayContext = {
+      index,
+      devices,
+      pairCodes: new Map(),
+      pairFailures: new Map(),
+      startedAt: Date.now(),
+      usage: null,
+      fileCache,
+      publicUrl: config.publicUrl || "",
+      viewerPort: 0,
+      broadcastControllers: null,
+    };
     // Phase 4 T-1: room_list encReason derivation reads the account ackFp
     // consensus from the same tracker the local/viewer channels reconcile on.
     rooms.ackFpLookup = (accountId) => ackTrackerOf(relayContext).knownAckFp(accountId);
@@ -359,6 +370,10 @@ function startRelay(overrides = {}) {
           viewerPort,
           index,
           devices,
+          setPublicUrl(url) {
+            relayContext.publicUrl = typeof url === "string" ? url.trim() : "";
+            if (typeof relayContext.broadcastControllers === "function") relayContext.broadcastControllers();
+          },
           close() {
             clearInterval(evictTimer);
             scheduleEngine.stop();
@@ -585,7 +600,11 @@ async function main() {
   let localCompanion = null;
   if (localQr && (cli.qr || cli.tunnel || cli.publicUrl)) {
     try {
-      localCompanion = await localQr.startRelayLocalCompanion({ cfg, cli });
+      localCompanion = await localQr.startRelayLocalCompanion({
+        cfg,
+        cli,
+        onPublicUrlChange: (url) => relay.setPublicUrl(url),
+      });
     } catch (qrErr) {
       log("本地扫码/隧道助手启动失败（不影响 relay 本体运行）:", qrErr && qrErr.message ? qrErr.message : qrErr);
     }

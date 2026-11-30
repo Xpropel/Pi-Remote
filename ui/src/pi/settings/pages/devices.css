@@ -471,3 +471,306 @@
   border-color: var(--st-text-1);
   background: var(--st-text-1);
 }
+
+/* ---------------- 远程控制设备（Pi 远程方）与扫码添加面板 ---------------- */
+
+.settings-devices .settings-device-add--divided {
+  border-top: 1px solid var(--st-divider);
+}
+
+.settings-device-chevron.is-open {
+  transform: rotate(90deg);
+}
+
+.settings-ctrl-summary {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px 12px;
+  padding-block: 10px;
+  border-bottom: 1px solid var(--st-divider);
+}
+
+.settings-ctrl-pills {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+}
+
+.settings-ctrl-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  height: 24px;
+  padding: 0 9px;
+  border-radius: 999px;
+  background: var(--st-tile-bg);
+  color: var(--st-text-2);
+  font-size: 12px;
+  font-weight: 500;
+  font-variant-numeric: tabular-nums;
+}
+
+.settings-ctrl-refresh-text {
+  margin-left: 4px;
+}
+
+.settings-ctrl-tag {
+  display: inline-flex;
+  align-items: center;
+  height: 18px;
+  padding: 0 6px;
+  border-radius: 4px;
+  corner-shape: squircle;
+  background: var(--st-tile-bg);
+  color: var(--st-text-3);
+  font-size: 11px;
+  font-weight: 500;
+  line-height: 1;
+}
+
+.settings-ctrl-legacy-hint {
+  padding-block: 8px;
+  border-bottom: 1px solid var(--st-divider);
+  color: var(--st-text-3);
+  font-size: 12px;
+  line-height: 1.5;
+}
+
+.settings-ctrl-qr {
+  border-top: 1px solid var(--st-divider);
+  padding: 16px 0 6px;
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+
+.settings-ctrl-qr-head {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 12px;
+}
+
+.settings-ctrl-qr-title-wrap {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.settings-ctrl-qr-title {
+  color: var(--st-text-1);
+  font-size: 13.5px;
+  font-weight: 600;
+}
+
+.settings-ctrl-qr-sub {
+  color: var(--st-text-3);
+  font-size: 12px;
+  line-height: 1.45;
+}
+
+.settings-root .settings-ctrl-qr-close {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 26px;
+  height: 26px;
+  border-radius: 6px;
+  color: var(--st-text-3);
+}
+
+.settings-root .settings-ctrl-qr-close:hover {
+  background: var(--st-row-hover-bg);
+  color: var(--st-text-1);
+}
+
+.settings-ctrl-qr-modes {
+  display: inline-flex;
+  gap: 4px;
+  padding: 3px;
+  border-radius: 9px;
+  border: 1px solid var(--st-divider);
+  background: var(--st-tile-bg);
+  align-self: flex-start;
+}
+
+.settings-root .settings-ctrl-qr-mode {
+  height: 26px;
+  padding: 0 11px;
+  border-radius: 6px;
+  color: var(--st-text-3);
+  font-size: 12px;
+  font-weight: 500;
+}
+
+.settings-root .settings-ctrl-qr-mode:hover {
+  color: var(--st-text-1);
+}
+
+.settings-root .settings-ctrl-qr-mode.is-active {
+  background: var(--st-card-bg);
+  color: var(--st-text-1);
+  box-shadow: 0 1px 2px color-mix(in srgb, var(--st-text-1) 8%, transparent);
+}
+
+.settings-ctrl-qr-sources {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+.settings-root .settings-ctrl-qr-source {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  max-width: 100%;
+  padding: 5px 10px;
+  border: 1px solid var(--st-control-border);
+  border-radius: 8px;
+  background: var(--st-control-bg);
+  color: var(--st-text-2);
+  font-size: 12px;
+  text-align: left;
+}
+
+.settings-root .settings-ctrl-qr-source.is-active {
+  border-color: var(--st-accent);
+  background: color-mix(in srgb, var(--st-accent) 10%, var(--st-card-bg));
+  color: var(--st-text-1);
+}
+
+.settings-ctrl-qr-source-badge {
+  flex: none;
+  padding: 1px 6px;
+  border-radius: 4px;
+  background: var(--st-tile-bg);
+  color: var(--st-text-2);
+  font-size: 11px;
+  font-weight: 600;
+}
+
+.settings-ctrl-qr-source-url {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-family: var(--st-font-mono, ui-monospace, monospace);
+  font-size: 11.5px;
+}
+
+.settings-ctrl-qr-custom {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.settings-root .settings-ctrl-qr-custom-input {
+  width: 100%;
+  height: 32px;
+  padding: 0 10px;
+  border: 1px solid var(--st-control-border);
+  border-radius: var(--st-radius-control);
+  background: var(--st-control-bg);
+  color: var(--st-text-1);
+  font-family: var(--st-font-mono, ui-monospace, monospace);
+  font-size: 12px;
+}
+
+.settings-ctrl-qr-warn {
+  padding: 8px 10px;
+  border-radius: 8px;
+  background: color-mix(in srgb, var(--st-wait) 14%, transparent);
+  color: var(--st-wait);
+  font-size: 12px;
+  line-height: 1.5;
+}
+
+.settings-ctrl-qr-body {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 10px;
+  padding: 14px 12px 6px;
+  border-radius: 12px;
+  border: 1px solid var(--st-divider);
+  background: var(--st-tile-bg);
+}
+
+.settings-ctrl-qr-card {
+  width: 216px;
+  height: 216px;
+  padding: 10px;
+  border-radius: 12px;
+  background: white;
+  display: grid;
+  place-items: center;
+}
+
+.settings-ctrl-qr-img {
+  display: block;
+  width: 100%;
+  height: 100%;
+  image-rendering: pixelated;
+}
+
+.settings-ctrl-qr-empty {
+  color: var(--st-text-4);
+  font-size: 12px;
+  text-align: center;
+}
+
+.settings-ctrl-qr-url {
+  max-width: 100%;
+  padding: 4px 10px;
+  border-radius: 6px;
+  background: var(--st-card-bg);
+  color: var(--st-text-2);
+  font-family: var(--st-font-mono, ui-monospace, monospace);
+  font-size: 12px;
+  word-break: break-all;
+  text-align: center;
+}
+
+.settings-ctrl-qr-actions {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: center;
+  gap: 8px;
+}
+
+.settings-root .settings-ctrl-qr-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  height: 30px;
+  padding: 0 12px;
+  border: 1px solid var(--st-control-border);
+  border-radius: var(--st-radius-control);
+  background: var(--st-card-bg);
+  color: var(--st-text-1);
+  font-size: 12px;
+  font-weight: 500;
+}
+
+.settings-root .settings-ctrl-qr-btn.is-primary {
+  border-color: var(--st-text-1);
+  background: var(--st-text-1);
+  color: var(--st-card-bg);
+}
+
+.settings-root .settings-ctrl-qr-btn:disabled {
+  opacity: 0.45;
+  cursor: not-allowed;
+}
+
+.settings-ctrl-qr-note {
+  margin: 0;
+  color: var(--st-text-3);
+  font-size: 11.5px;
+  line-height: 1.5;
+  text-align: center;
+  max-width: 440px;
+}

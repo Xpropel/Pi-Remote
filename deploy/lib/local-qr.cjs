@@ -806,7 +806,14 @@ async function startRelayLocalCompanion({
   resolveCloudflared,
   tunnelStartImpl,
   openBrowserImpl,
+  onPublicUrlChange,
 } = {}) {
+  const notifyPublicUrl = (url) => {
+    if (typeof onPublicUrlChange === "function") {
+      try { onPublicUrlChange(url || ""); } catch {}
+    }
+  };
+  if (cli.publicUrl) notifyPublicUrl(cli.publicUrl);
   const lan = await detectLanOrigin(cfg.viewerPort, lanDeps);
   const state = {
     deviceName: cfg.serverName || os.hostname() || "Pi-Remote Relay",
@@ -887,6 +894,7 @@ async function startRelayLocalCompanion({
             onReady: (url) => {
               const readyUrl = url || state.tunnel.url;
               state.tunnel = { status: "ready", url: readyUrl, error: "" };
+              notifyPublicUrl(readyUrl);
               if (readyUrl && !printed) {
                 printed = true;
                 printMobileJoinOffer({
@@ -906,6 +914,7 @@ async function startRelayLocalCompanion({
               if (stopped) return;
               if (state.tunnel.status === "ready") {
                 state.tunnel = { status: "failed", url: "", error: "隧道进程已退出，局域网地址仍可使用" };
+                notifyPublicUrl("");
                 err("[relay] Cloudflare 临时隧道已退出，局域网地址仍可使用");
               }
             },
