@@ -29,6 +29,8 @@ const KIT = path.resolve(__dirname, "..", "..");
 const ATTACH_SESSION = "pi-remote-attach";
 const LOOPBACK_RELAY = "ws://127.0.0.1:7001";
 const DEFAULT_HOURS = 12;
+const DEFAULT_AGENT_LABEL = "com.pi-remote.attach";
+const DEFAULT_AGENT_HOURS = 8760;
 const UP_WAIT_MS = 8000;
 const DOWN_WAIT_MS = 3000;
 const MIN_NODE = [22, 18];
@@ -60,10 +62,16 @@ function makeContext(options = {}) {
     // reading only the env here made status/up look at the wrong device file.
     stateFile: attach.resolveAttachFile(path.join(kit, ".env"), env, path.join(agentHome, "remote-attach.json")),
     logFile: env.PI_REMOTE_LOG || path.join(agentHome, "pi-remote-sync.log"),
+    agentLabel: options.agentLabel || DEFAULT_AGENT_LABEL,
+    launchAgentsDir: options.launchAgentsDir || path.join(home, "Library", "LaunchAgents"),
+    agentLogDir: options.agentLogDir || path.join(agentHome, "logs"),
     nodeBin: options.nodeBin || process.execPath,
     piFallbacks: options.piFallbacks || piFallbacks(home, env),
     // tmux 客户端环境由 runTmux 注入 UTF-8 locale；tmux 本身用这个壳（第二参数给 runTmux 传 env）
     tmux: options.tmux || ((argv, runOpts) => spawnSync("tmux", argv, { encoding: "utf8", env: (runOpts && runOpts.env) || env, timeout: 10000 })),
+    // 外部系统命令（如 launchctl）执行钩子，供单测注入，避免测试触碰真实 launchd
+    runCmd: options.runCmd || null,
+    spawnSync: options.spawnSync || null,
     // 探测本机 UTF-8 locale 用；测试可注入。undefined = 还没探，空串 = 探过但没有（走兼容解析）
     localeSpawn: options.localeSpawn || spawnSync,
     utf8Locale: options.utf8Locale,
@@ -1018,6 +1026,264 @@ function cmdLogs(context, options = {}) {
   return 0;
 }
 
+/* ---------- macOS launchd（开机登录后自动常驻） ---------- */
+
+function xmlEscape(value) {
+  return String(value == null ? "" : value)
+    .replace(/&/g, "&amp;")
+    .replace(/</g, "&lt;")
+    .replace(/>/g, "&gt;")
+    .replace(/"/g, "&quot;")
+    .replace(/'/g, "&apos;");
+}
+
+function isValidAgentLabel(label) {
+  const s = String(label == null ? "" : label).trim();
+  if (!s || s.length > 128) return false;
+  if (s === "." || s === ".." || s.includes("..")) return false;
+  return /^[A-Za-z0-9][A-Za-z0-9._-]*$/.test(s);
+}
+
+/**
+ * LaunchAgent plist 路径：接受 context 对象或 home 路径字符串。
+ * 优先取 context.launchAgentsDir（测试可重定向到临时目录，绝不碰真实 ~/Library/LaunchAgents）。
+ */
+function launchAgentPath(homeOrContext, label) {
+  const isCtx = homeOrContext && typeof homeOrContext === "object";
+  const resolvedLabel = String(label != null ? label : (isCtx && homeOrContext.agentLabel) || DEFAULT_AGENT_LABEL).trim();
+  if (!isValidAgentLabel(resolvedLabel)) {
+    throw new UsageError(`--label 不合法（只允许字母、数字和 . _ -，且不能含 ..）：${resolvedLabel}`);
+  }
+  const dir = isCtx
+    ? homeOrContext.launchAgentsDir || path.join(homeOrContext.home || os.homedir(), "Library", "LaunchAgents")
+    : path.join(String(homeOrContext || os.homedir()), "Library", "LaunchAgents");
+  return path.join(dir, `${resolvedLabel}.plist`);
+}
+
+/** 给 launchd 拼一份包含当前 node、nvm、Homebrew、用户本地 bin 与系统路径的 PATH */
+function buildAgentPathEnv(home, environ = process.env, nodeBin = "") {
+  const dirs = [];
+  const add = (dir) => {
+    const s = String(dir || "").trim();
+    if (s && !dirs.includes(s)) dirs.push(s);
+  };
+  if (nodeBin && path.isAbsolute(String(nodeBin))) add(path.dirname(String(nodeBin)));
+  for (const dir of attach.nvmNodeBins(home, environ)) add(dir);
+  add("/opt/homebrew/bin");
+  add("/opt/homebrew/sbin");
+  add("/usr/local/bin");
+  add("/usr/local/sbin");
+  add(path.join(home, ".local", "bin"));
+  add(path.join(home, ".npm-global", "bin"));
+  add("/usr/bin");
+  add("/bin");
+  add("/usr/sbin");
+  add("/sbin");
+  return dirs.join(":");
+}
+
+/**
+ * 生成 macOS LaunchAgent plist XML：
+ *   - RunAtLoad = true（登录后执行一次 device.sh up --max-hours <hours>，tmux 会话接管常驻与监督重启）
+ *   - 不设 KeepAlive（device.sh up 拉起 tmux 后即退出 0，KeepAlive 会导致 launchd 反复重跑）
+ *   - 所有路径与环境变量均经 XML 转义
+ */
+function buildLaunchAgentPlist(options = {}) {
+  const label = String(options.label || DEFAULT_AGENT_LABEL).trim();
+  if (!isValidAgentLabel(label)) {
+    throw new UsageError(`--label 不合法（只允许字母、数字和 . _ -，且不能含 ..）：${label}`);
+  }
+  const hours = options.hours == null ? DEFAULT_AGENT_HOURS : Number(options.hours);
+  if (!Number.isFinite(hours) || hours <= 0) {
+    throw new UsageError("--hours 需要正数（小时）");
+  }
+  const home = String(options.home || os.homedir());
+  const env = options.env || process.env;
+  const kit = options.kit ? String(options.kit) : options.deviceSh ? path.resolve(path.dirname(String(options.deviceSh)), "..", "..") : KIT;
+  const deviceSh = options.deviceSh ? String(options.deviceSh) : path.join(kit, "deploy", "darwin", "device.sh");
+  const pathEnv = options.pathEnv != null ? String(options.pathEnv) : buildAgentPathEnv(home, env, options.nodeBin || "");
+  const logDir = options.logDir ? String(options.logDir) : path.join(home, ".pi", "agent", "logs");
+  const stdoutPath = options.stdoutPath ? String(options.stdoutPath) : path.join(logDir, `${label}.out.log`);
+  const stderrPath = options.stderrPath ? String(options.stderrPath) : path.join(logDir, `${label}.err.log`);
+  const curLocale = attach.currentLocale(env);
+  const lang = options.lang != null ? String(options.lang) : attach.localeIsUtf8(curLocale) ? curLocale : "en_US.UTF-8";
+  const programArgs = ["/bin/sh", deviceSh, "up", "--max-hours", String(hours)];
+
+  const lines = [
+    '<?xml version="1.0" encoding="UTF-8"?>',
+    '<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">',
+    '<plist version="1.0">',
+    "<dict>",
+    "  <key>Label</key>",
+    `  <string>${xmlEscape(label)}</string>`,
+    "  <key>ProgramArguments</key>",
+    "  <array>",
+    ...programArgs.map((arg) => `    <string>${xmlEscape(arg)}</string>`),
+    "  </array>",
+    "  <key>WorkingDirectory</key>",
+    `  <string>${xmlEscape(kit)}</string>`,
+    "  <key>RunAtLoad</key>",
+    "  <true/>",
+    "  <key>EnvironmentVariables</key>",
+    "  <dict>",
+    "    <key>HOME</key>",
+    `    <string>${xmlEscape(home)}</string>`,
+    "    <key>LANG</key>",
+    `    <string>${xmlEscape(lang)}</string>`,
+    "    <key>PATH</key>",
+    `    <string>${xmlEscape(pathEnv)}</string>`,
+    "  </dict>",
+    "  <key>StandardOutPath</key>",
+    `  <string>${xmlEscape(stdoutPath)}</string>`,
+    "  <key>StandardErrorPath</key>",
+    `  <string>${xmlEscape(stderrPath)}</string>`,
+    "</dict>",
+    "</plist>",
+    "",
+  ];
+  return lines.join("\n");
+}
+
+function launchctlDomain(context) {
+  const uid = Number.isInteger(context.uid) && context.uid >= 0 ? context.uid : typeof process.getuid === "function" ? process.getuid() : 0;
+  return `gui/${uid}`;
+}
+
+function runLaunchctl(context, argv) {
+  const runner =
+    typeof context.runCmd === "function"
+      ? context.runCmd
+      : typeof context.spawnSync === "function"
+        ? context.spawnSync
+        : (cmd, args, runOpts) => spawnSync(cmd, args, { encoding: "utf8", env: (runOpts && runOpts.env) || context.env, timeout: 15000 });
+  const result = runner("launchctl", argv, { encoding: "utf8", env: context.env, timeout: 15000 }) || {};
+  return {
+    status: result.status == null ? -1 : result.status,
+    stdout: String(result.stdout || ""),
+    stderr: String(result.stderr || "").trim(),
+    missing: !!(result.error && result.error.code === "ENOENT"),
+    error: result.error || null,
+  };
+}
+
+function cmdInstallAgent(context, options = {}) {
+  if (blockRoot(context)) return 2;
+  if (context.platform !== "darwin") {
+    context.err("install-agent 仅支持 macOS（launchd）");
+    return 1;
+  }
+  const label = String(options.label != null ? options.label : context.agentLabel || DEFAULT_AGENT_LABEL).trim();
+  if (!isValidAgentLabel(label)) {
+    context.err(`--label 不合法（只允许字母、数字和 . _ -，且不能含 ..）：${label}`);
+    return 2;
+  }
+  const hours = options.hours == null ? DEFAULT_AGENT_HOURS : Number(options.hours);
+  if (!Number.isFinite(hours) || hours <= 0) {
+    context.err("--hours 需要正数（小时）");
+    return 2;
+  }
+  if (!fs.existsSync(context.envPath)) {
+    context.err(`缺少 ${tilde(context, context.envPath)}：先运行 ${hint(context, "init --projects <目录>")} 并 ${hint(context, "pair XXXX-XXXX")}`);
+    return 1;
+  }
+  const { config } = settings(context);
+  if (!config.deviceId || !config.relay || (!config.deviceToken && !config.token && !deviceKeysOf(context))) {
+    context.err(`还没配对：网页「设备」→「添加设备」拿配对码，然后 ${hint(context, "pair XXXX-XXXX")}`);
+    return 1;
+  }
+  const tmuxInfo = tmuxVersion(context);
+  if (!tmuxInfo) {
+    context.err("找不到 tmux：" + attach.tmuxInstallHint("darwin"));
+    return 1;
+  }
+  if (!fs.existsSync(context.deviceSh)) {
+    context.err("套件里没有 " + context.deviceSh);
+    return 1;
+  }
+
+  const plistPath = launchAgentPath(context, label);
+  const logDir = context.agentLogDir || path.join(context.home, ".pi", "agent", "logs");
+  const stdoutPath = path.join(logDir, `${label}.out.log`);
+  const stderrPath = path.join(logDir, `${label}.err.log`);
+  const plistXml = buildLaunchAgentPlist({
+    label,
+    deviceSh: context.deviceSh,
+    kit: context.kit,
+    hours,
+    home: context.home,
+    env: context.env,
+    nodeBin: context.nodeBin,
+    logDir,
+    stdoutPath,
+    stderrPath,
+  });
+
+  fs.mkdirSync(path.dirname(plistPath), { recursive: true });
+  fs.mkdirSync(logDir, { recursive: true });
+  const tempPath = `${plistPath}.${process.pid}.tmp`;
+  try {
+    fs.writeFileSync(tempPath, plistXml, { encoding: "utf8", mode: 0o644 });
+    fs.renameSync(tempPath, plistPath);
+  } catch (error) {
+    removeQuiet(tempPath);
+    context.err("写入 plist 失败：" + (error && error.message ? error.message : String(error)));
+    return 1;
+  }
+
+  const domain = launchctlDomain(context);
+  // 先卸载旧实例（未加载时 bootout 返回非 0 属正常，直接忽略）
+  const outRes = runLaunchctl(context, ["bootout", `${domain}/${label}`]);
+  if (outRes.missing) {
+    context.err("找不到 launchctl（仅 macOS 可用）");
+    return 1;
+  }
+  const bootRes = runLaunchctl(context, ["bootstrap", domain, plistPath]);
+  if (bootRes.missing) {
+    context.err("找不到 launchctl（仅 macOS 可用）");
+    return 1;
+  }
+  if (bootRes.status !== 0) {
+    context.err(`launchctl bootstrap 失败（退出码 ${bootRes.status}）：${bootRes.stderr || bootRes.stdout || "未知错误"}`);
+    return 1;
+  }
+
+  context.out(`已安装并启用 macOS LaunchAgent：${label}（开机登录后自动执行 device.sh up --max-hours ${hours}）`);
+  context.out(`  plist：${tilde(context, plistPath)}`);
+  context.out(`  日志：${tilde(context, stdoutPath)} / ${tilde(context, stderrPath)}`);
+  context.out(`  卸载：${hint(context, label === DEFAULT_AGENT_LABEL ? "uninstall-agent" : `uninstall-agent --label ${label}`)}`);
+  return 0;
+}
+
+function cmdUninstallAgent(context, options = {}) {
+  if (blockRoot(context)) return 2;
+  if (context.platform !== "darwin") {
+    context.err("uninstall-agent 仅支持 macOS（launchd）");
+    return 1;
+  }
+  const label = String(options.label != null ? options.label : context.agentLabel || DEFAULT_AGENT_LABEL).trim();
+  if (!isValidAgentLabel(label)) {
+    context.err(`--label 不合法（只允许字母、数字和 . _ -，且不能含 ..）：${label}`);
+    return 2;
+  }
+  const plistPath = launchAgentPath(context, label);
+  const domain = launchctlDomain(context);
+  // 忽略未加载错误，保证重复卸载幂等
+  runLaunchctl(context, ["bootout", `${domain}/${label}`]);
+  const existed = fs.existsSync(plistPath);
+  if (existed) {
+    try {
+      fs.unlinkSync(plistPath);
+    } catch (error) {
+      context.err("移除 plist 失败：" + (error && error.message ? error.message : String(error)));
+      return 1;
+    }
+    context.out(`已卸载 macOS LaunchAgent：${label}（已移除 ${tilde(context, plistPath)}）`);
+  } else {
+    context.out(`LaunchAgent ${label} 未安装（未找到 ${tilde(context, plistPath)}）`);
+  }
+  return 0;
+}
+
 const HELP = `pi-remote macOS 设备（tmux 拉起，监督模式）
 
   device.sh init [--projects 目录[;目录…]] [--name 显示名] [--relay ws://…]
@@ -1035,6 +1301,10 @@ const HELP = `pi-remote macOS 设备（tmux 拉起，监督模式）
   device.sh clean      收掉已经退出的 pi 会话
   device.sh doctor     逐项体检：用户、node、tmux、pi、依赖、.env、配对、扩展、relay
   device.sh logs [-n 40]   扩展日志末尾
+  device.sh install-agent [--hours ${DEFAULT_AGENT_HOURS}] [--label ${DEFAULT_AGENT_LABEL}]
+      安装 macOS LaunchAgent（开机登录后自动拉起连接窗口并常驻）
+  device.sh uninstall-agent [--label ${DEFAULT_AGENT_LABEL}]
+      卸载 macOS LaunchAgent 并移除 plist
 
 看窗口：tmux attach -t ${ATTACH_SESSION}（Ctrl+B 再按 D 离开，窗口不关）
 进某个 pi：tmux attach -t <会话名>（名字见 device.sh sessions）`;
@@ -1108,6 +1378,16 @@ async function main(argv, context = makeContext()) {
         onlyPositional(options, 0, "device.sh logs [-n 40]");
         return cmdLogs(context, options);
       }
+      case "install-agent": {
+        const options = parseOpts(rest, { "--hours": "hours", "--max-hours": "hours", "--label": "label" });
+        onlyPositional(options, 0, "device.sh install-agent [--hours N] [--label <id>]");
+        return cmdInstallAgent(context, options);
+      }
+      case "uninstall-agent": {
+        const options = parseOpts(rest, { "--label": "label" });
+        onlyPositional(options, 0, "device.sh uninstall-agent [--label <id>]");
+        return cmdUninstallAgent(context, options);
+      }
       case undefined:
       case "help":
       case "-h":
@@ -1130,6 +1410,8 @@ async function main(argv, context = makeContext()) {
 module.exports = {
   ATTACH_SESSION,
   LOOPBACK_RELAY,
+  DEFAULT_AGENT_LABEL,
+  DEFAULT_AGENT_HOURS,
   makeContext,
   main,
   parseOpts,
@@ -1148,6 +1430,13 @@ module.exports = {
   extensionState,
   probeAuth,
   displayPathOf,
+  xmlEscape,
+  isValidAgentLabel,
+  buildAgentPathEnv,
+  launchAgentPath,
+  buildLaunchAgentPlist,
+  cmdInstallAgent,
+  cmdUninstallAgent,
 };
 
 if (require.main === module) {

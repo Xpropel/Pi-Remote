@@ -13,6 +13,7 @@ import { PiMark } from "@/components/pi/shared"
 import { useNow } from "@/pi/hooks/useNow"
 import { normalizeHostDiag, type HostDiag } from "@/pi/model/hostDiag"
 import { serverDisplayName } from "@/pi/model/serverName"
+import { readActiveRelayUrl, relayDisplayHostFromUrl } from "@/relay/relayEndpoint"
 import { CLIENT_VERSION } from "@/relay/protocol"
 import { useSettings } from "../SettingsContext"
 import { SettingsHoverTitle, SettingsPageTitle, SettingsStatusBadge } from "../ui"
@@ -39,6 +40,8 @@ import "./about.css"
 
 function hostname(): string {
   try {
+    const custom = readActiveRelayUrl()
+    if (custom) return relayDisplayHostFromUrl(custom)
     return typeof window === "undefined" ? "" : window.location.hostname
   } catch {
     return ""

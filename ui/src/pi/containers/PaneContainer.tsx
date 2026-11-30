@@ -37,7 +37,8 @@ export function PaneContainer(props: PiContainerProps) {
   const { relay, ui, act, variant } = props
   const phone = variant === "phone"
   const view: PiPaneKind = ui.pane ?? "changes"
-  const showShell = !isRoomEncrypted(relay)
+  const roomEncrypted = isRoomEncrypted(relay)
+  const showShell = !roomEncrypted || relay.roomCryptoStatus === "ready"
   const now = useNow(1000)
   const items: Item[] = relay.roomId ? relay.transcript.items : EMPTY_ITEMS
   const unloaded = !sessionLoaded(relay)
@@ -83,7 +84,7 @@ export function PaneContainer(props: PiContainerProps) {
     if (phone && terminals.length > 0) subHeader = <PiTerminalToolbar items={terminals} variant="phone" lineNumbers={numbers} actions={terminalActions} />
   } else if (view === "shell") {
     if (!showShell) {
-      body = <PaneState title="加密房间不支持 Shell" body="端到端加密会话无法开启明文交互终端" />
+      body = <PaneState title="加密终端等待内容钥" body="本机获取房间内容钥后即可开启端到端加密交互终端" />
     } else if (!relay.roomId) {
       body = <PaneState title="还没有选择会话" body="先打开一个会话再使用 Shell" />
     }
@@ -136,6 +137,9 @@ export function PaneContainer(props: PiContainerProps) {
             variant={variant}
             online={relay.authed && relay.online && (relay.selectedDevice?.online ?? true)}
             unloaded={unloaded}
+            roomEncrypted={roomEncrypted}
+            encryptShellInput={relay.encryptShellInput}
+            decryptShellText={relay.decryptShellText}
             runCommand={relay.runCommand}
             subscribeShellEvents={relay.subscribeShellEvents}
             onNotify={relay.notify}
@@ -204,7 +208,7 @@ export function PaneRailContainer(props: PiContainerProps) {
   const [changesCache] = useState(createChangesCache)
   const changes = useMemo(() => changesOfSessionCached(items, changesCache), [items, changesCache])
   const hasChanges = changes != null && changes.files.length > 0
-  const showShell = !isRoomEncrypted(relay)
+  const showShell = !isRoomEncrypted(relay) || relay.roomCryptoStatus === "ready"
   const terminalRunning =
     relay.authed &&
     relay.browserOnline &&

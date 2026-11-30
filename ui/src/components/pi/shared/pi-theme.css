@@ -1107,3 +1107,37 @@
   scrollbar-width: thin;
   scrollbar-color: var(--cw-scrollbar-thumb) transparent;
 }
+
+/* Mobile immersive dark terminal palette (consistent high-contrast terminal even in light UI mode) */
+[data-pi-root] [data-pi-part="shell-pane"][data-pi-shell-dark=""] {
+  --cw-pi-shell-bg: #111318;
+  --cw-pi-shell-fg: #eceef2;
+  --cw-pi-shell-cursor: #f4f4f5;
+  --cw-pi-shell-cursor-accent: #111318;
+  --cw-pi-shell-selection: rgba(96, 165, 250, 0.34);
+  --cw-pi-shell-black: #27272a;
+  --cw-pi-shell-red: #f87171;
+  --cw-pi-shell-green: #4ade80;
+  --cw-pi-shell-yellow: #facc15;
+  --cw-pi-shell-blue: #60a5fa;
+  --cw-pi-shell-magenta: #c084fc;
+  --cw-pi-shell-cyan: #22d3ee;
+  --cw-pi-shell-white: #e4e4e7;
+  --cw-pi-shell-bright-black: #71717a;
+  --cw-pi-shell-chrome-bg: #181a20;
+  --cw-pi-shell-chrome-border: rgba(255, 255, 255, 0.09);
+  --cw-pi-shell-key-bg: #232630;
+  --cw-pi-shell-key-active: #2f3340;
+  --cw-pi-shell-key-border: rgba(255, 255, 255, 0.11);
+  --cw-pi-shell-key-fg: #f0f2f6;
+  --cw-pi-shell-muted: #989ca8;
+  --cw-pi-shell-danger: #f87171;
+}
+
+/* Immersive dark QR scanner tokens */
+:root {
+  --cw-pi-scanner-bg: #0b0c0f;
+  --cw-pi-scanner-card: #16181e;
+  --cw-pi-scanner-frame: #14161b;
+  --cw-pi-scanner-btn-fg: #111216;
+}

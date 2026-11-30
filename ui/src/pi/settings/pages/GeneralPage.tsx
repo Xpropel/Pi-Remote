@@ -17,6 +17,7 @@ import { LANGUAGE_LABELS } from "../../../i18n/locale.ts"
 import { commandErrorText, usePrefsWriter, useSettingsPrefs } from "@/pi/containers/cShared"
 import { useNow } from "@/pi/hooks/useNow"
 import { serverDisplayName } from "@/pi/model/serverName"
+import { readActiveRelayUrl, relayDisplayHostFromUrl } from "@/relay/relayEndpoint"
 import { switchDisplayStateOf } from "@/pi/model/switchSync"
 import type { PiApprovalGateTier } from "@/pi/model/prefs"
 import { useSettings } from "../SettingsContext"
@@ -94,6 +95,8 @@ const APPROVAL_TIER_OPTIONS = [
 
 function serverAddress(): string {
   try {
+    const custom = readActiveRelayUrl()
+    if (custom) return relayDisplayHostFromUrl(custom)
     return typeof window !== "undefined" && window.location.host ? window.location.host : "—"
   } catch {
     return "—"
@@ -102,6 +105,8 @@ function serverAddress(): string {
 
 function hostname(): string {
   try {
+    const custom = readActiveRelayUrl()
+    if (custom) return relayDisplayHostFromUrl(custom)
     return typeof window === "undefined" ? "" : window.location.hostname
   } catch {
     return ""

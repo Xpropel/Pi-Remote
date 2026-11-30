@@ -273,3 +273,13 @@
 .xterm .xterm-scrollable-element > .shadow.top.left {
   box-shadow: var(--vscode-scrollbar-shadow, var(--cw-shadow-card)) 6px 0 6px -6px inset;
 }
+
+/* Mobile interactive terminal touch accessory bar */
+[data-pi-part="shell-touch-bar"] {
+  scrollbar-width: none;
+  -webkit-overflow-scrolling: touch;
+  padding-bottom: max(0.375rem, env(safe-area-inset-bottom));
+}
+[data-pi-part="shell-touch-bar"]::-webkit-scrollbar {
+  display: none;
+}

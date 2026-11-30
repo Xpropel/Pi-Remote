@@ -13,7 +13,8 @@ const attach = require("../deploy/attach.cjs");
 const REPO = path.join(__dirname, "..");
 const ADMIN_TOKEN = "test-admin-token-linux-6c2e";
 const LINUX_DIR = path.join(REPO, "deploy", "linux");
-const KIT_FILES = ["deploy/attach.cjs", "deploy/session-library.cjs", "deploy/start-pi.sh", "deploy/linux/device.cjs", "deploy/linux/device.sh", "extension/pi-remote-sync.ts", "protocol/v4.json", ".env.example"];
+const DEPLOY_LIB_FILES = fs.readdirSync(path.join(REPO, "deploy", "lib")).filter((f) => f.endsWith(".cjs")).map((f) => "deploy/lib/" + f);
+const KIT_FILES = ["deploy/attach.cjs", ...DEPLOY_LIB_FILES, "deploy/session-library.cjs", "deploy/start-pi.sh", "deploy/linux/device.cjs", "deploy/linux/device.sh", "extension/pi-remote-sync.ts", "protocol/v4.json", ".env.example"];
 
 function tmp(prefix) {
   return fs.realpathSync.native(fs.mkdtempSync(path.join(os.tmpdir(), prefix)));
@@ -696,7 +697,7 @@ function pushSandbox(t, { live = false } = {}) {
   const root = tmp("pi-linux-push-");
   t.after(() => fs.rmSync(root, { recursive: true, force: true }));
   const repo = path.join(root, "repo");
-  const files = ["package.json", "package-lock.json", ".env.example", "protocol/v4.json", "extension/pi-remote-sync.ts", "deploy/attach.cjs", "deploy/session-library.cjs", "deploy/attach.sh", "deploy/start-pi.sh", "deploy/sync-extension.sh", "deploy/linux/device.cjs", "deploy/linux/device.sh", "deploy/linux/push.sh", "deploy/linux/supervise-attach.sh"];
+  const files = ["package.json", "package-lock.json", ".env.example", "protocol/v4.json", "extension/pi-remote-sync.ts", "deploy/attach.cjs", ...DEPLOY_LIB_FILES, "deploy/session-library.cjs", "deploy/attach.sh", "deploy/start-pi.sh", "deploy/sync-extension.sh", "deploy/linux/device.cjs", "deploy/linux/device.sh", "deploy/linux/push.sh", "deploy/linux/supervise-attach.sh"];
   for (const rel of files) {
     fs.mkdirSync(path.dirname(path.join(repo, rel)), { recursive: true });
     fs.copyFileSync(path.join(REPO, rel), path.join(repo, rel));

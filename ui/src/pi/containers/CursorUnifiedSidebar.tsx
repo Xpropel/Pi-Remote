@@ -235,7 +235,7 @@ export function CursorUnifiedSidebar({ p, theme, drawer }: { p: PiContainerProps
     })()
     return {
       style: "cursor", theme: resolvedTheme,
-      serverName: sidebarIdentityNameOf(relay.serverName, typeof location === "undefined" ? "" : location.hostname),
+      serverName: sidebarIdentityNameOf(relay.serverName, relay.relayDisplayHost || (typeof location === "undefined" ? "" : location.hostname)),
       // 服务器连接态（relay.online 是当前会话的 pi 在线，不是这个）
       online: relay.status === "已连接",
       devices,

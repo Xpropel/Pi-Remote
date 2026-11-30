@@ -2,20 +2,23 @@ import { useEffect, useMemo, useRef, useSyncExternalStore, type MouseEvent, type
 import { decodeTextFile, insertFileBlock, TEXT_FILE_MAX_BYTES } from "@/chat/composerTools"
 import { MenuItem } from "@/components/kit"
 import { SuggestionPills } from "@/components/kit/composer/SuggestionPills"
-import { EMPTY_MODEL_FALLBACK, PiAttachMenu, PiEmptyComposer, PiFolderBrowser, PiFolderPicker, type PiAttachPick, type PiEmptyMenu } from "@/components/pi/composer"
-import { TOUCH_44_DOWN } from "@/components/pi/composer/styles"
-import { PiDeviceMenu, PiPhonePage, PiSheet, PiTopBar } from "@/components/pi/shared"
+import { ModelExplainerCard } from "@/components/kit/menu/ModelExplainerCard"
+import { EMPTY_MODEL_FALLBACK, PiAttachMenu, PiEmptyComposer, PiFolderBrowser, PiFolderPicker, PiModelMenu, type PiAttachPick, type PiEmptyMenu } from "@/components/pi/composer"
+import { C_EXPLAINER_ORANGE, TOUCH_44_DOWN } from "@/components/pi/composer/styles"
+import { PiDeviceMenu, PiMark, PiPhonePage, PiSheet, PiTopBar } from "@/components/pi/shared"
 import { piBaseName } from "@/components/pi/shared/format"
 import { usePiStatic } from "@/components/pi/shared/layers"
 import { cn } from "@/lib/utils"
 import { useNow } from "@/pi/hooks/useNow"
 import { usePiSettingsPrefs } from "@/pi/hooks/usePiSettingsPrefs"
 import { browseAccessOf, initialBrowsePathOf, knownFoldersOf } from "@/pi/model/folderBrowser"
+import { modelContextWindowOf, modelExplainerOf, modelPillName } from "@/pi/model/models"
 import { deviceScopeLabel, folderForDevice, newSessionDefaultsOf, offlineReasonOf, recentFoldersOf, runningRoomOf, sessionCountsOf, startingText } from "@/pi/model/newSession"
 import { useMissingFolders } from "@/pi/model/folderExistence"
+import { rememberMobileSettingsPage, rememberSettingsPage } from "@/pi/settings/rememberPage"
 import { HARNESS_START_TIMEOUT_MS } from "@/relay/devices"
 import { newSessionDraftOf, setNewSessionDraft, subscribeNewSessionDraft } from "@/relay/drafts"
-import { C_IDS, useDeviceDefaultModelName } from "./cShared"
+import { C_IDS, commandErrorText, useDeviceDefaultModelName, useDeviceModelData } from "./cShared"
 import { SheetHost } from "./ComposerContainer"
 import { PairingContainer } from "./PairingContainer"
 import { openPiDialog, PI_UI_IDS, type PiContainerProps, type Relay } from "./types"
@@ -40,19 +43,35 @@ const SUGGESTIONS = [
   { key: "todo", label: "列出代码里的 TODO" },
 ]
 
+type ChosenNewModel = { provider: string; modelId: string; name: string; thinkingLevels?: string[] }
+
 /** phase existing：同目录已有会话（already_running），roomId = 那个会话的房间。
  *  knownRoomIds (F3): every room id that existed when the start was issued.
  *  The start phase may only treat a room change as "the new room is ready"
  *  when the room is NOT in this set -- a switch to a pre-existing room is
  *  the already-running room, never a freshly created one. */
-type Starting = { deviceId: string; cwd: string; text: string; prevRoomId: string; at: number; phase: "select" | "start" | "send" | "existing"; roomId?: string; knownRoomIds: readonly string[] }
+type Starting = {
+  deviceId: string
+  cwd: string
+  text: string
+  prevRoomId: string
+  at: number
+  phase: "select" | "start" | "send" | "existing"
+  roomId?: string
+  knownRoomIds: readonly string[]
+  model?: ChosenNewModel | null
+  thinking?: string | null
+}
 /** `draft` 只是旧 store 形状的兼容字段：真正的草稿源是 @/relay/drafts 的共享 store（切皮肤保留），
  *  经 setStore({ draft }) 写入时同步过去；读取一律用 useSyncExternalStore 的共享快照。
  *  browsing：桌面的文件夹浏览器开着（手机的在 ui.sheet = C_IDS.newBrowse）。
- *  auto：没手选时这次进页冻结的预选，离开页面清掉。 */
+ *  auto：没手选时这次进页冻结的预选，离开页面清掉。
+ *  model / thinking：新会话页本地暂存的目标模型与思考等级；绝不向当前已有房间下发，只在创建新房间后发送首条消息前应用。 */
 type NewState = {
   deviceId: string | null
   folder: string | null
+  model: ChosenNewModel | null
+  thinking: string | null
   draft: string
   starting: Starting | null
   error: string | null
@@ -64,6 +83,8 @@ type NewState = {
 let store: NewState = {
   deviceId: null,
   folder: null,
+  model: null,
+  thinking: null,
   draft: "",
   starting: null,
   error: null,
@@ -97,12 +118,14 @@ export function syncActiveRelayRoom(roomId: string) {
 /** 侧栏组头"+"（在这个目录新建会话，m6）：预选这一组的设备和目录，草稿留着；正在启动时不改（启动的是已经选好的那一组） */
 export function presetNewSession(deviceId: string, folder: string) {
   if (store.starting) return
+  const deviceChanged = store.deviceId !== deviceId
   setStore({ deviceId, folder, error: null })
+  if (deviceChanged) setStore({ model: null, thinking: null })
 }
 /** 顶栏「新会话」清掉上一次工作区组头+或页内选择留下的锁定，按当前默认设备与项目重选 */
 export function resetNewSessionSelection() {
   if (store.starting) return
-  setStore({ deviceId: null, folder: null, auto: null, error: null, browsing: false })
+  setStore({ deviceId: null, folder: null, model: null, thinking: null, auto: null, error: null, browsing: false })
 }
 function useNewState(): NewState {
   return useSyncExternalStore(
@@ -203,7 +226,7 @@ function useStartFlow(p: PiContainerProps, state: NewState) {
       const text = newSessionDraftOf()
       relay.setDraft(own.trim() && own.trim() !== text.trim() ? `${own}\n\n${text}` : text)
       setStore({ starting: null, error: null, draft: "" })
-      setStore({ deviceId: null, folder: null })
+      setStore({ deviceId: null, folder: null, model: null, thinking: null })
       act.openSession()
       return
     }
@@ -246,8 +269,10 @@ function useStartFlow(p: PiContainerProps, state: NewState) {
     const send = () => {
       sendBy.current = null
       if (store.starting !== s) return
+      const chosenModel = s.model ?? null
+      const chosenThinking = s.thinking ?? null
       setStore({ starting: null, error: null, draft: "" })
-      setStore({ deviceId: null, folder: null })
+      setStore({ deviceId: null, folder: null, model: null, thinking: null })
       act.openSession()
       const curSettings = piSettingsRef.current
       const askMode = curSettings.newSessionMode === "ask"
@@ -256,7 +281,25 @@ function useStartFlow(p: PiContainerProps, state: NewState) {
       if (targetRoomId) activeRelayRoomId = targetRoomId
       void (async () => {
         let askApplied = false
+        let modelApplied = !chosenModel
+        let thinkingApplied = !chosenThinking
         if (relay.online) {
+          if (chosenModel) {
+            try {
+              await relay.runCommand("set_model", { provider: chosenModel.provider, modelId: chosenModel.modelId })
+              modelApplied = true
+            } catch (err) {
+              relay.notify(`切换模型失败：${commandErrorText(err)}`, "warn")
+            }
+          }
+          if (chosenThinking) {
+            try {
+              await relay.runCommand("set_thinking_level", { level: chosenThinking })
+              thinkingApplied = true
+            } catch (err) {
+              relay.notify(`切换思考级别失败：${commandErrorText(err)}`, "warn")
+            }
+          }
           if (askMode) {
             try {
               await relay.runCommand("set_active_tools", { tools: [...ASK_TOOLS] })
@@ -271,7 +314,7 @@ function useStartFlow(p: PiContainerProps, state: NewState) {
         }
         const promptText = askMode && !askApplied ? `[仅提问，不改文件]\n\n${s.text}` : s.text
         await relay.sendText(promptText)
-        if (!relay.online && targetRoomId && (askMode || autoTitle)) {
+        if (!relay.online && targetRoomId && (askMode || autoTitle || !modelApplied || !thinkingApplied)) {
           const runWhenReady = async (command: string, args: Record<string, unknown>) => {
             const deadline = Date.now() + Math.max(20_000, HARNESS_START_TIMEOUT_MS)
             while (Date.now() < deadline) {
@@ -286,6 +329,12 @@ function useStartFlow(p: PiContainerProps, state: NewState) {
               await new Promise((resolve) => window.setTimeout(resolve, 750))
             }
             return false
+          }
+          if (chosenModel && !modelApplied) {
+            await runWhenReady("set_model", { provider: chosenModel.provider, modelId: chosenModel.modelId })
+          }
+          if (chosenThinking && !thinkingApplied) {
+            await runWhenReady("set_thinking_level", { level: chosenThinking })
           }
           if (askMode && !askApplied) await runWhenReady("set_active_tools", { tools: [...ASK_TOOLS] })
           if (autoTitle) await runWhenReady("set_session_name", { name: autoTitle })
@@ -311,6 +360,71 @@ function useStartFlow(p: PiContainerProps, state: NewState) {
     const timer = window.setTimeout(() => setStore({ starting: null, error: "启动超时：pi 没有起来，可以重试" }), HARNESS_START_TIMEOUT_MS + 5000)
     return () => window.clearTimeout(timer)
   }, [s])
+}
+
+function NewModelMenu({
+  relay,
+  act,
+  deviceId,
+  variant,
+  open,
+  state,
+}: {
+  relay: Relay
+  act: PiContainerProps["act"]
+  deviceId: string | null
+  variant: "desktop" | "phone"
+  open: boolean
+  state: NewState
+}) {
+  const data = useDeviceModelData(relay, deviceId, open, state.model)
+  const explainerFor = (key: string): ReactNode => {
+    const row = data.rows.find((m) => m.key === key)
+    if (!row) return null
+    const ex = modelExplainerOf(row, modelContextWindowOf(data.raw, key))
+    if (!ex.cost) return null
+    return <ModelExplainerCard data-cw-id="pi-model-explainer" explainer={ex} className={C_EXPLAINER_ORANGE} />
+  }
+  const openModelConfigure = () => {
+    if (variant === "phone") act.closeSheet()
+    else act.closeMenu()
+    rememberSettingsPage("model")
+    rememberMobileSettingsPage("model")
+    act.openSettings()
+  }
+  const effectiveThinking = state.thinking ?? ""
+  return (
+    <PiModelMenu
+      variant={variant}
+      bare={variant === "phone"}
+      models={data.rows}
+      thinkingLevels={data.segments}
+      thinking={effectiveThinking}
+      explainerFor={variant === "desktop" ? explainerFor : undefined}
+      onSelectModel={async (key) => {
+        const row = data.rows.find((m) => m.key === key)
+        if (!row || row.unconfigured) return false
+        const keepThinking = state.thinking && row.thinkingLevels?.includes(state.thinking) ? state.thinking : null
+        setStore({
+          model: {
+            provider: row.provider,
+            modelId: row.modelId,
+            name: row.name,
+            thinkingLevels: row.thinkingLevels,
+          },
+          thinking: keepThinking,
+        })
+        return true
+      }}
+      onThinkingChange={(level) => {
+        setStore({ thinking: level })
+      }}
+      onConfigureModels={openModelConfigure}
+      listPhase={data.listPhase}
+      listError={data.listError}
+      onRetry={data.reload}
+    />
+  )
 }
 
 function NewComposer(p: PiContainerProps & { onPickAttach?: (pick: PiAttachPick) => void }) {
@@ -343,8 +457,16 @@ function NewComposer(p: PiContainerProps & { onPickAttach?: (pick: PiAttachPick)
   const counts = sessionCountsOf(relay.sessionsByDevice, relay.devices)
   const openId = phone ? ui.sheet?.id : ui.menu?.id
   const open: PiEmptyMenu | null =
-    openId === C_IDS.newDevice ? "device" : openId === C_IDS.newFolder ? "folder" : openId === C_IDS.newPlus ? "plus" : null
-  const idOf: Partial<Record<PiEmptyMenu, string>> = { device: C_IDS.newDevice, folder: C_IDS.newFolder, plus: C_IDS.newPlus }
+    openId === C_IDS.newDevice
+      ? "device"
+      : openId === C_IDS.newFolder
+        ? "folder"
+        : openId === C_IDS.newPlus
+          ? "plus"
+          : openId === C_IDS.newModel
+            ? "model"
+            : null
+  const idOf: Partial<Record<PiEmptyMenu, string>> = { device: C_IDS.newDevice, folder: C_IDS.newFolder, plus: C_IDS.newPlus, model: C_IDS.newModel }
   const onOpenChange = (which: PiEmptyMenu | null) => {
     const id = which ? idOf[which] : undefined
     if (phone) {
@@ -353,18 +475,35 @@ function NewComposer(p: PiContainerProps & { onPickAttach?: (pick: PiAttachPick)
     } else if (id) act.openMenu({ id })
     else act.closeMenu()
   }
-  // 只读显示：新会话页绝不向已有房间发 set_model / set_thinking_level（那会改掉当前打开的旧会话）
-  const modelName = useDeviceDefaultModelName(relay, device?.id ?? null) ?? EMPTY_MODEL_FALLBACK
+  // 默认显示目标设备的默认模型；用户点选目标模型后仅暂存在本地 NewState，创建新房间后再应用（绝不改动已有会话）
+  const defaultModelName = useDeviceDefaultModelName(relay, device?.id ?? null) ?? EMPTY_MODEL_FALLBACK
+  const modelName = state.model
+    ? (modelPillName({ model: state.model.name, modelMeta: { provider: state.model.provider, modelId: state.model.modelId } }) ?? state.model.name)
+    : defaultModelName
+  const modelThinking = state.thinking ?? ""
   const selectDevice = (id: string) => {
     const next = relay.devices.find((d) => d.id === id)
     if (!next) return
-    setStore({ deviceId: id, folder: folderForDevice(next, state.folder ?? folder), error: null, browsing: false })
+    setStore({ deviceId: id, folder: folderForDevice(next, state.folder ?? folder), model: null, thinking: null, error: null, browsing: false })
   }
   const pair = <MenuItem onSelect={() => openPiDialog(p, { id: PI_UI_IDS.pairing })}>配对新设备…</MenuItem>
   const start = () => {
     const text = draft.trim()
     if (!device || !folder || !text || !device.online || starting) return
-    setStore({ error: null, starting: { deviceId: device.id, cwd: folder, text, prevRoomId: relay.roomId, at: Date.now(), phase: "select", knownRoomIds: relay.rooms.map((room) => room.id) } })
+    setStore({
+      error: null,
+      starting: {
+        deviceId: device.id,
+        cwd: folder,
+        text,
+        prevRoomId: relay.roomId,
+        at: Date.now(),
+        phase: "select",
+        knownRoomIds: relay.rooms.map((room) => room.id),
+        model: state.model,
+        thinking: state.thinking,
+      },
+    })
     if (relay.selectedDeviceId !== device.id) relay.selectDevice(device.id)
   }
   // 选目录时就说：同目录已有在线会话（already_running 同一口径），发送不另起 pi，而是进那个会话、草稿放进它的输入框
@@ -454,13 +593,13 @@ function NewComposer(p: PiContainerProps & { onPickAttach?: (pick: PiAttachPick)
         variant={variant}
         device={relay.devices.length > 1 && device ? { name: device.name, platform: device.platform, offline: !device.online } : null}
         folder={folder ? piBaseName(folder) : null}
-        model={{ name: modelName, thinking: "" }}
+        model={{ name: modelName, thinking: modelThinking }}
         draft={draft}
         onDraftChange={setNewSessionDraft}
         onSend={start}
         open={isStatic ? (open === "device" || open === "folder" ? open : null) : open}
         onOpenChange={onOpenChange}
-        // 静态态：打开中的选择器下方垂下的菜单（桌面）；可交互时由四个锚定菜单画
+        // 静态态：打开中的选择器下方垂下的菜单（桌面）；可交互时由锚定菜单画
         menu={isStatic && !phone && open === "folder" ? folderPicker("desktop") : undefined}
         deviceMenu={
           phone ? undefined : (
@@ -469,6 +608,11 @@ function NewComposer(p: PiContainerProps & { onPickAttach?: (pick: PiAttachPick)
         }
         folderMenu={phone ? undefined : folderPicker("desktop")}
         plusMenu={phone ? undefined : <PiAttachMenu variant="desktop" className="w-[280px]" commandsDisabled onPick={(pick) => p.onPickAttach?.(pick)} />}
+        modelMenu={
+          phone ? undefined : (
+            <NewModelMenu relay={relay} act={act} deviceId={device?.id ?? null} variant="desktop" open={open === "model"} state={state} />
+          )
+        }
         below={below}
         sending={!!starting}
         className={cn(starting && "pointer-events-none opacity-90")}
@@ -536,7 +680,7 @@ function NewSheets(p: PiContainerProps & { onPickAttach?: (pick: PiAttachPick) =
           now={now}
           onSelect={(next) => {
             const d = relay.devices.find((x) => x.id === next)
-            setStore({ deviceId: next, folder: folderForDevice(d, state.folder ?? folder), error: null, browsing: false })
+            setStore({ deviceId: next, folder: folderForDevice(d, state.folder ?? folder), model: null, thinking: null, error: null, browsing: false })
             close()
           }}
           footer={<MenuItem onSelect={() => openPiDialog(p, { id: PI_UI_IDS.pairing })}>配对新设备…</MenuItem>}
@@ -561,6 +705,15 @@ function NewSheets(p: PiContainerProps & { onPickAttach?: (pick: PiAttachPick) =
             onBrowse={openBrowser}
             onSelect={(path) => setStore({ folder: path, error: null })}
           />
+        </SheetHost>
+      </PiSheet>
+    )
+  }
+  if (id === C_IDS.newModel) {
+    return (
+      <PiSheet title="模型与思考" bodyClassName="px-4" onOpenChange={onOpenChange} returnFocus={byCwId("pi-new-model")}>
+        <SheetHost close={close}>
+          <NewModelMenu relay={relay} act={act} deviceId={device?.id ?? null} variant="phone" open state={state} />
         </SheetHost>
       </PiSheet>
     )
@@ -646,11 +799,22 @@ export function NewSessionContainer(props: PiContainerProps) {
           </>
         }
       >
-        <div className="flex h-full flex-col justify-end px-4 pb-3">
+        <div className="flex h-full flex-col justify-between px-4 pt-6 pb-3">
+          <div className="flex flex-1 flex-col items-center justify-center py-6 text-center">
+            <div className="flex size-14 items-center justify-center rounded-[18px] border border-(--cw-border) bg-(--cw-surface) shadow-(--cw-shadow-card)">
+              <PiMark size={32} />
+            </div>
+            <h2 className="mt-4 mb-0 text-[18px] leading-[24px] font-semibold tracking-[-0.015em] text-(--cw-text)">
+              开始新会话
+            </h2>
+            <p className="mt-1 mb-0 max-w-[240px] text-(length:--cw-text-sm) leading-[19px] text-(--cw-pi-text-secondary)">
+              在下方选择设备与工作目录，或直接点选常用提示词开始。
+            </p>
+          </div>
           <SuggestionPills
             data-cw-id="pi-new-suggestions"
             items={SUGGESTIONS}
-            className="flex-col items-stretch gap-2"
+            className="shrink-0 flex-col items-stretch gap-2"
             pillClassName="h-11 w-full justify-start px-4 text-[15px]"
             onClick={(event) => {
               const id = (event.target as Element).closest("[data-cw-id]")?.getAttribute("data-cw-id") ?? ""

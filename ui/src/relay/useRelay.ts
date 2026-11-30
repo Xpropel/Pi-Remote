@@ -1,19 +1,11 @@
-import { useCallback, useEffect, useMemo, useReducer, useRef, useState } from "react"
+import { useCallback, useEffect, useMemo, useRef, useState } from "react"
 import type { UsageSnapshotFrame } from "@/pi/usage/types"
 import { bodySearchTargetsOf, mergeBodySearchReplies, type BodySearchReply } from "./bodySearch"
 import { CommandChannel } from "./commands"
-import {
-  DELETED_SESSIONS_KEY,
-  HIDDEN_SESSION_TTL_MS,
-  readDeletedSessions,
-  rememberDeletedSession,
-  withoutDeletedRooms,
-  withoutDeletedSessions,
-  type DeletedSessionsStorage,
-} from "./deletedSessions"
+import { readDeletedSessions, withoutDeletedRooms, withoutDeletedSessions } from "./deletedSessions"
 import { composerFactsOf } from "./composerFacts"
 import { sessionTitleOf } from "./titleText"
-import { archiveView, rememberSessionArchive, touchSessionArchive, type ArchiveMessage, type ArchiveSession } from "./sessionArchive"
+import { archiveView, rememberSessionArchive, touchSessionArchive, type ArchiveSession } from "./sessionArchive"
 import {
   archiveKeysOf,
   createPurgedSessionTable,
@@ -30,9 +22,7 @@ import {
   ADMIN_TOKEN_STORAGE_KEY,
   COPY,
   DEVICE_COMMAND_TIMEOUT_MS,
-  GET_SESSIONS_TIMEOUT_MS,
   HARNESS_START_TIMEOUT_MS,
-  PAIR_CODE_TTL_MS,
   RelayError,
   SESSION_ONLINE_WATCH_MS,
   UNREGISTERED_DEVICE_ID,
@@ -43,7 +33,6 @@ import {
   errorCode,
   devicesFromRoomList,
   findStartedRoom,
-  firstMessageEncOf,
   folderAllowed,
   isUnknownType,
   isViaTunnelHostname,
@@ -67,11 +56,8 @@ import {
 } from "./devices"
 import {
   MAX_PENDING_IMAGES,
-  SEND_IMAGE_MAX_CHARS,
-  SEND_IMAGE_TOTAL_MAX_CHARS,
   SEND_MODE_KEY,
   deliveryPlan,
-  imageCharsTotal,
   mergeModelMeta,
   modelMetaFrom,
   parseSendMode,
@@ -84,15 +70,12 @@ import { ACK_TIMEOUT_MS, createSendLock } from "@/chat/composerMachine"
 import { OFFLINE_SEND_COPY } from "@/chat/composer/composerPlan"
 import { autoRetryEndNotice, autoRetryStartNotice, compactionErrorNotice, legacyNoticeInput, NOTICE_LINK_DOWN_SCOPE, noticeChannel } from "@/chat/composer/noticeBridge"
 import { taskListAfterEvent, type TaskListItem } from "@/chat/composer/taskList"
-import { expandMentionText, MAX_PENDING_FILES, type MentionFile } from "@/chat/composer/mention"
+import { expandMentionText } from "@/chat/composer/mention"
 import {
   dialogReceiptOf,
   dialogsAfterEvent,
   extStatusAfterEvent,
-  extStatusSwitchesOf,
   uiPromptAfterEvent,
-  type DialogAnswer,
-  type DialogAnswerResult,
   type DialogCard,
   type DialogReceipt,
   type ExtStatusSnapshot,
@@ -112,10 +95,9 @@ import {
   type RoomTurnTracker,
 } from "@/relay/attention"
 import { applyInboxUpdate, inboxTurnSeedsOf, parseInboxEntries, type InboxEntry } from "@/relay/inbox"
-import { parseScheduleEntries, parseScheduleTextData, scheduleMapOfRooms, type ScheduleCreateInput, type ScheduleEntry } from "@/relay/schedule"
-import { saveLegacyStyle, useAskGatePrefs, useLegacyStyle } from "@/pi/hooks/useLegacyStyle"
-import { askGatePrefsOf, legacyStyleOf, LEGACY_STYLE_KEY } from "@/pi/model/legacyStyle"
-import { SWITCH_SYNC_PENDING_VIEW, switchSyncAfterPush, switchSyncEntryInit, switchSyncOnReport, switchSyncShouldPush, switchSyncViewFromEntries, type AdoptedSwitchValues, type SwitchSyncEntry, type SwitchSyncView } from "@/pi/model/switchSync"
+import { parseScheduleEntries, type ScheduleEntry } from "@/relay/schedule"
+import { useAskGatePrefs, useLegacyStyle } from "@/pi/hooks/useLegacyStyle"
+import { switchSyncAfterPush, switchSyncEntryInit, switchSyncShouldPush } from "@/pi/model/switchSync"
 import {
   TERMINAL_UPDATE_FLUSH_MS,
   TOOL_END_META_MAX,
@@ -143,7 +125,6 @@ import {
   lazyRoomFromRow,
   lazySendCryptoBlocked,
   lazySendPhaseText,
-  parseLazySelection,
   serializeLazySelection,
   stageLazyModel,
   stageLazyThinking,
@@ -154,9 +135,8 @@ import {
   type LazySelection,
   type LazySend,
 } from "./lazySession"
-import { headerMeta } from "./presence"
-import { V3_SERVER, ackReportFrame, authFrame, authResponseFrame, contentKeyGrantFrame, contentKeyRequestFrame, deviceRevokeFrame, frameWithAdminToken, hasCap, isCid, newCid, pairApproveFrame, pairCreateFrame, pairLookupFrame, serverInfo, viewerAuthFrame, type ServerInfo } from "./protocol"
-import { parsePairLookup, type PairLookupInfo } from "./pairLink"
+import { V3_SERVER, ackReportFrame, authFrame, contentKeyRequestFrame, deviceRevokeFrame, frameWithAdminToken, hasCap, isCid, newCid, pairApproveFrame, pairCreateFrame, serverInfo, viewerAuthFrame, type ServerInfo } from "./protocol"
+import type { PairLookupInfo } from "./pairLink"
 import {
   EMPTY_VIEWER_IDENTITY_STATE,
   getDefaultViewerIdentityCore,
@@ -167,49 +147,33 @@ import {
 } from "./viewerIdentity"
 import {
   RoomKeyCache,
-  UNDECRYPTABLE_LABEL,
-  UNDECRYPTABLE_TEXT,
-  decryptCtText,
   decryptRoomEvent,
   decryptSnapshotMessages,
-  envelopeFromTextField,
   isContentEnvelope,
   isKeylessDeliveryReceipt,
   snapshotKeyInfoOf,
 } from "./contentDecrypt"
-import { dialogAnswerFrame, dialogEventHasSealedFields, resolveDialogEvent } from "./dialogCrypto"
-import { mobileNavFromPrefsSubset, type PiApprovalGateTier } from "@/pi/model/prefs"
+import { resolveDialogEvent } from "./dialogCrypto"
+import { mobileNavFromPrefsSubset } from "@/pi/model/prefs"
 import type { PiMobileNavMode } from "@/pi/mobile/types"
-import { emptyRemoteQueue, parseRemoteQueueItem, parseRemoteQueueState, type RemoteQueueState } from "./remoteQueue"
+import { emptyRemoteQueue, parseRemoteQueueState, type RemoteQueueState } from "./remoteQueue"
 import { compactionNumbersOf } from "./compactionResult"
 import { readRoomDraft, saveRoomDraft, reconcileRemoteDraft, roomDraftFromRaw, shouldPersistDraft, DRAFTS_STORAGE_KEY } from "./drafts"
 import {
   EMPTY_OUTBOX,
   OUTBOX_DELIVERY_CONFIRM_MS,
-  OUTBOX_STORAGE_KEY,
   finalFramesOf,
   loadOutbox,
-  newOutboxOwner,
   nextReplay,
   outboxClaimedBy,
   outboxOf,
-  outboxReducer,
   saveOutbox,
-  type OutboxAction,
   type OutboxEntry,
-  type OutboxState,
-  type StorageLike,
 } from "@/pi/model/outbox"
 import { emptySync, eventStep, snapshotStep, type SyncState } from "./sync"
 import {
   chainInWindow,
-  entryIdOf,
-  findAnchor,
-  headFingerprints,
-  parseEntriesResult,
   slicePageBefore,
-  windowStartOf,
-  HISTORY_DISCOVERY_START,
   HISTORY_PAGE_MESSAGES,
   HISTORY_WINDOW_MAX,
   HISTORY_WINDOW_START,
@@ -227,120 +191,115 @@ import {
   acceptSocketFrame,
   backfillInfoOf,
   createDeviceRequestTickets,
-  emptyTranscript,
-  reduceTranscript,
-  textOf,
-  imagesOf,
   type AgentMessage,
   type AssistantEvent,
   type SendImage,
   type Transcript,
-  type TranscriptAction,
 } from "./transcript"
+import {
+  CONNECT_TIMEOUT_MS,
+  DELIVERY_CONFIRM_TIMEOUT_COPY,
+  FINAL_FRAME_FAILED_COPY,
+  KNOWN_ROOM_IDS_MAX,
+  LOCAL_ECHO_CIDS_MAX,
+  MESSAGE_START_DEDUPE_MS,
+  OUTBOX_REQUEUE_CODES,
+  PING_INTERVAL_MS,
+  RESYNC_GAP_MS,
+  SUPPRESSED_STARTED_ROOMS_MAX,
+  SWITCH_COMMANDS,
+  type HistoryState,
+  type LastCompaction,
+  type LazySendWithImages,
+  type NoticeCode,
+  type PendingBackfill,
+  type Queue,
+  type RelayQueryWaiter,
+  type RoomCryptoStatus,
+  type SessionRecordInput,
+  type UsageState,
+  type ViewerListWaiter,
+} from "./relayTypes"
+import {
+  acceptPendingImages,
+  applySessionRenameToList,
+  buildListedSession,
+  clearConnectivity,
+  clearNoticeCode,
+  cwdLabel,
+  deletedStorage,
+  forkedSessionRow,
+  hasNoticeCode,
+  headerLine,
+  isRecord,
+  lostMessageFor,
+  newDedupeKey,
+  omitRecordKeyWhen,
+  outboxStorage,
+  readStoredLazySelection,
+  resolveLazySessionWithCache,
+  resultText,
+  roomGroups,
+  safeStore,
+  sessionFileRow,
+  upsertSortedSessionRow,
+  wsUrl,
+} from "./relayHelpers"
+import {
+  eventHasContentEnvelope,
+  eventHasSealedFields,
+  isSealedArchiveSession,
+  normalizeExtNotifyLevel,
+  parseKeyMismatchFps,
+  parsePairCreateReply,
+  parseRemovedTurnKeys,
+  parseRenameFileReply,
+  patchRoomOffline,
+  patchRoomWaiting,
+  pickAutoSwitchRoom,
+  toolExecutionEndPatch,
+} from "./relayFrameParsers"
+import {
+  discoverHistoryAnchor,
+  fetchHistoryWindow,
+  handleAuthChallengeFrame,
+  handleContentKeyGrantFrame,
+  handleContentKeyRequestFrame,
+  handleViewerListFrame,
+} from "./relaySocketHelpers"
+import { useRelayCrypto } from "./useRelayCrypto"
+import { decryptShellOutputEvent, useRelayShellCrypto } from "./useRelayShellCrypto"
+import { sendUsageQueryFrame } from "./useRelayUsage"
+import { useRelayTranscriptBatch } from "./useRelayTranscriptBatch"
+import { useRelaySwitchSync } from "./useRelaySwitchSync"
+import { useRelayDialogsAndSchedules } from "./useRelayDialogsAndSchedules"
+import { useRelaySessionOps } from "./useRelaySessionOps"
+import { useRelayConnectionOps } from "./useRelayConnectionOps"
+import { useRelayPendingFiles } from "./useRelayAttachments"
+import { useRelayOutbox } from "./useRelayOutbox"
+import { useRelayRemoteQueue } from "./useRelayRemoteQueue"
+import {
+  loadSavedServers,
+  parseRelayInput,
+  readActiveRelayUrl,
+  relayDisplayHostFromUrl,
+  removeServerProfile,
+  saveServerProfile,
+  writeActiveRelayUrl,
+  type RelayServerProfile,
+} from "./relayEndpoint"
 
 export type { Device, ListedSession, PendingStart, RoomInfo, SessionEntry } from "./devices"
-export { composerGate, rosterActive }
+export type { RoomCryptoStatus, SessionRecordInput, UsageState }
+export { composerGate, cwdLabel, forkedSessionRow, headerLine, roomGroups, rosterActive }
 
-/** 存储安全封装：隐私模式 / 配额已满时 localStorage/sessionStorage 会抛异常，
- *  裸调用会让订阅流程半途中断（标题已换、正文还是旧会话、永远等不到 snapshot）。 */
-const safeStore = {
-  get(key: string): string | null {
-    try { return window.localStorage.getItem(key) } catch { return null }
-  },
-  set(key: string, value: string): boolean {
-    try { window.localStorage.setItem(key, value); return true } catch { return false }
-  },
-  remove(key: string) {
-    try { window.localStorage.removeItem(key) } catch {}
-  },
-  session: {
-    get(key: string): string | null {
-      try { return window.sessionStorage.getItem(key) } catch { return null }
-    },
-    set(key: string, value: string): boolean {
-      try { window.sessionStorage.setItem(key, value); return true } catch { return false }
-    },
-    remove(key: string) {
-      try { window.sessionStorage.removeItem(key) } catch {}
-    },
-  },
-}
-
-/** The not-yet-loaded selection restores from the same sessionStorage slot
- *  family as the live room's "pi_room": setLazySelection writes it, and the
- *  state initializers below read it back after a reload / shell switch. */
-function readStoredLazySelection(): LazySelection | null {
-  return parseLazySelection(safeStore.session.get(LAZY_SESSION_STORAGE_KEY))
-}
-
-/** outbox 的存储：访问 window.localStorage 本身就可能抛（隐私模式），拿不到时 outbox 停用、退回"消息留在输入框" */
-function outboxStorage(): StorageLike | null {
-  try { return window.localStorage } catch { return null }
-}
-/** 网页删掉的会话（deletedSessions.ts）：同 outbox，拿不到 localStorage 时不记，删掉的会话只是在侧栏里多留一会儿 */
-function deletedStorage(): DeletedSessionsStorage | null {
-  try { return window.localStorage } catch { return null }
-}
-/** 页面载入：读出上次的 outbox，把关在回放途中的条目转失败（结果未知，绝不自动再发同一个 cid） */
-function initialOutbox(): OutboxState {
-  const storage = outboxStorage()
-  const loaded = loadOutbox(storage)
-  const next = outboxReducer(loaded, { type: "recover", error: "上次发送途中页面关闭，结果未知；请看会话再决定是否重试" })
-  if (next !== loaded) saveOutbox(storage, next)
-  return next
-}
-function newDedupeKey(): string {
-  return "ob_" + newCid()
-}
-/** 回放时这些失败码表示帧没送到 pi（连接断了 / 本机未连接）：cid 没上过线，原样再排，不算失败 */
-const OUTBOX_REQUEUE_CODES = new Set(["offline", "room_offline", "device_offline"])
-
-/** 提示的稳定类别：清提示按 category 判断，不把文案正则当唯一判据（文案会改，错误文本也可能碰巧命中）。 */
-type NoticeCode = "connectivity" | "progress" | "truncated" | "compaction" | "summarization" | "lazy-send"
 type Notice = { text: string; tone: "warn" | "bad"; codes?: NoticeCode[]; scope?: string; context?: string } | null
-type Queue = { steering: AgentMessage[]; followUp: AgentMessage[] }
 /** 一次助手回合的完成信号：seq 单调递增供 UI 只消费一次；error 区分成功/错误角标。 */
 export type TurnEnd = { seq: number; at: number; roomId: string; error: boolean }
-/** lazySession.ts 的 LazySend 只声明了单图字段；多图作为附加字段随对象原样传递。 */
-type LazySendWithImages = LazySend & { images?: SendImage[] }
 
-/** 缺口补齐的最小间隔：一次重订阅在飞时，后续缺口帧都会被它的回复覆盖 */
-const RESYNC_GAP_MS = 1500
-/** 心跳间隔；页面在前台时整整一轮连 pong 都没收到，就当死连接换一条 */
-const PING_INTERVAL_MS = 25000
-/** 切回前台 / 网络恢复时验活：发 ping 后这么久什么都没收到就换连接 */
-const PROBE_TIMEOUT_MS = 8000
-/** 建连加鉴权的上限：手机网络下 TCP 握手可能挂一分多钟，超时就关掉走正常的退避重连 */
-const CONNECT_TIMEOUT_MS = 12000
-/** 流式 delta 的提交间隔：50ms 内的事件合成一次 reducer 调用（20fps），避免每个 delta 复制整段 items */
-const TRANSCRIPT_DELTA_FLUSH_MS = 50
-/** 后台标签页的定时器会被节流：队列超过这个数就立刻提交，避免事件在内存里无限堆积 */
-const TRANSCRIPT_DELTA_MAX_PENDING = 512
-
-/*
- * 只增登记表的硬上限（UI 低危：长期会话的缓慢内存增长）。
- * 这些表只为"识别旧 id / 去重"存在，超出部分按插入顺序丢最旧的；其中 terminalHistoryIdsRef
- * 与 terminalEndMetaRef 同额（元数据已被 FIFO 丢掉的 id 不会再生成历史条目，丢 id 不会复活）。
- * purgedSessionsRef 不封顶：B1 的整表过滤要求页面生命周期内已删 id 一个都不能少；它的规模
- * 只随"删除过的会话数"增长，远小于会话正文，不构成缓慢泄漏。
- */
-const KNOWN_ROOM_IDS_MAX = 4096
-const SUPPRESSED_STARTED_ROOMS_MAX = 512
-const LOCAL_ECHO_CIDS_MAX = 200
-/**
- * B-3/E2 confirm-sweep failure copy: one wording for every surface the
- * sweep settles (outbox entry and direct-send bubble alike) -- the
- * device never confirmed pi consumed the message within the bound.
- */
-const DELIVERY_CONFIRM_TIMEOUT_COPY = "设备长时间没有确认收到这条消息（可能仍堵在设备队列里，或已经丢失）"
-/** E1/E2: failure copy for a terminal outcome the relay re-sent on a
- *  snapshot (finalFrames); the frame carries no error text of its own. */
-const FINAL_FRAME_FAILED_COPY = "设备报告这条消息注入失败"
+// purgedSessionsRef 不封顶：B1 的整表过滤要求页面生命周期内已删 id 一个都不能少。
 const TERMINAL_HISTORY_IDS_MAX = TOOL_END_META_MAX
-/** 同一条 assistant 消息的起始帧重复到达（重连 / 重复订阅）的去重窗口 */
-const MESSAGE_START_DEDUPE_MS = 60_000
 
-/** 只增 Set 的封顶：超过 max 时按插入顺序丢最旧的（Set 迭代顺序 = 插入顺序）。 */
 function capGrowingSet(set: Set<string>, max: number): void {
   while (set.size > max) {
     const oldest = set.values().next().value
@@ -349,64 +308,8 @@ function capGrowingSet(set: Set<string>, max: number): void {
   }
 }
 
-/** relay 地址：构建时的 VITE_RELAY_URL > 同源 > 本机兜底。不接受链接里的地址，避免把查看端 token 发给别人。 */
-const DEFAULT_RELAY = "ws://127.0.0.1:7002";
-function wsUrl() {
-  const env = (import.meta as any).env?.VITE_RELAY_URL
-  if (env) return String(env)
-  const host = location.host
-  if (host && location.protocol.startsWith("http")) {
-    const proto = location.protocol === "https:" ? "wss:" : "ws:"
-    return `${proto}//${host}/`
-  }
-  return DEFAULT_RELAY + "/"
-}
-
 export function roomTitle(room: RoomInfo | null) {
   return room ? sessionTitleOf(room) : "选择一个会话"
-}
-
-export function cwdLabel(cwd: string) {
-  const parts = cwd.split(/[/\\]/).filter(Boolean)
-  return parts[parts.length - 1] || cwd
-}
-
-export function roomGroups(rooms: RoomInfo[]) {
-  const groups = new Map<string, RoomInfo[]>()
-  for (const room of rooms) {
-    const key = room.cwd || ""
-    const list = groups.get(key) || []
-    list.push(room)
-    groups.set(key, list)
-  }
-  return [...groups.entries()]
-}
-
-const SWITCH_COMMANDS = new Set(["new_session", "switch_session", "fork", "clone"])
-
-function hasNoticeCode(notice: Notice, code: NoticeCode): boolean {
-  return !!notice?.codes?.includes(code)
-}
-
-/** 只清带指定稳定类别的提示；新提示都带 codes，unrelated 的错误/结果提示不会被误清 */
-function clearNoticeCode(prev: Notice, code: NoticeCode): Notice {
-  return hasNoticeCode(prev, code) ? null : prev
-}
-
-/** 恢复在线时只清"连接/切换中"类提示：room_list 随任何人订阅都会广播，无差别清空会吞掉错误提示。
- *  只认稳定 code，不再用文案正则猜（错误文本也可能碰巧包含这些词）。 */
-function clearConnectivity(prev: Notice): Notice {
-  return hasNoticeCode(prev, "connectivity") ? null : prev
-}
-
-/** 命令丢失（没等到结果）时给用户的话：有副作用的命令要说清楚"可能已经执行了" */
-function lostMessageFor(command: string): string {
-  if (command === "regenerate") return "没有收到回应。重新生成可能仍在进行，请看会话再决定是否重试"
-  if (command === "compact") return "没有收到回应。压缩可能仍在后台进行，请稍看上下文占用再决定是否重压"
-  if (SWITCH_COMMANDS.has(command)) return "没有收到回应。成功与否以会话列表里出现的新会话为准"
-  if (command === "navigate_tree") return "没有收到回应。请确认当前分支后再决定是否重跳"
-  if (command === "prompt" || command === "steer" || command === "follow_up") return "没有收到回应。消息可能已经送达，请看会话再决定是否重发"
-  return COPY.requestTimeout
 }
 
 /** 回合结束时最后一条助手消息是否错误：error / errorMessage 任一成立即算错误结束。 */
@@ -440,112 +343,11 @@ export function lastAssistantMessageStopped(messages: readonly AgentMessage[]): 
   return false
 }
 
-/** 扩展回包里的 session 行（改名/冷 fork）→ 前端清单行；字段不合法就丢弃，不让脏数据进列表。 */
-/**
- * Per-room content-crypto status surfaced to the UI (crypto Phase 3,
- * design 4.1): ready = the room key is unwrapped and envelopes decrypt;
- * waiting-ack = the room is encrypted but this viewer holds no ACK yet
- * (a content_key_request is in flight); mismatch = the snapshot's keyInfo
- * ackFp disagrees with the held ACK (NOT a pile of decrypt failures --
- * the room is keyed by a different account content key); crypto-required
- * = the relay refused this viewer access to the enc room; failed = the
- * keyInfo arrived but the RCK would not unwrap under the held ACK.
- */
-export type RoomCryptoStatus = "ready" | "waiting-ack" | "mismatch" | "crypto-required" | "failed"
-
-type RoomCryptoEntry = {
-  /** The relay stated (room_list / snapshot header) that this room is body-encrypted. */
-  enc: boolean
-  /** Snapshot keyInfo for this room: the RCK wrap + the ACK fingerprint it belongs to. */
-  keyInfo: { ackFp: string; rckWrap: string } | null
-  status: RoomCryptoStatus | null
-  /** Resolvers parked until keyInfo lands (live events ahead of the first snapshot). */
-  keyWaiters: Array<() => void>
-  /** A content_key_request was already sent for this room since it was last opened. */
-  ackRequested: boolean
-  /**
-   * Frames held back while the room key is missing but an ACK grant is
-   * still pending (status waiting-ack): the newest snapshot plus the
-   * room events that followed it, in arrival order. Held frames are NOT
-   * settled into placeholders; the drain replays them once a key
-   * resolves, so a grant that lands seconds after the room opened heals
-   * the transcript in place. Null when nothing is held.
-   */
-  deferred: { snapshot: Record<string, unknown> | null; events: Array<Record<string, unknown>> } | null
-  /** A deferred-drain task is already queued/running for this room. */
-  drainingDeferred: boolean
-}
-
-/** Cap on held room events per room while a grant is pending (drop policy in deferRoomEvent). */
-const DEFERRED_EVENT_CAP = 1000
-
-/** Upper bound a live event may wait for its room's keyInfo before degrading to placeholders. */
-const ROOM_KEY_WAIT_MS = 15000
-
-function sessionFileRow(value: unknown): SessionEntry | null {
-  if (!value || typeof value !== "object" || Array.isArray(value)) return null
-  const raw = value as Record<string, unknown>
-  const id = typeof raw.id === "string" ? raw.id.trim() : ""
-  const filePath = typeof raw.path === "string" ? raw.path : ""
-  if (!id || !filePath) return null
-  const firstMessageEnc = firstMessageEncOf(raw.firstMessage)
-  return {
-    id,
-    path: filePath,
-    name: typeof raw.name === "string" ? raw.name : "",
-    firstMessage: typeof raw.firstMessage === "string" ? raw.firstMessage : "",
-    ...(firstMessageEnc ? { firstMessageEnc } : {}),
-    cwd: typeof raw.cwd === "string" ? raw.cwd : "",
-    messageCount: typeof raw.messageCount === "number" && Number.isFinite(raw.messageCount) ? raw.messageCount : 0,
-    sizeBytes: typeof raw.sizeBytes === "number" && Number.isFinite(raw.sizeBytes) ? raw.sizeBytes : 0,
-    updatedAt: typeof raw.updatedAt === "number" && Number.isFinite(raw.updatedAt) ? raw.updatedAt : 0,
-    active: false,
-    online: false,
-  }
-}
-
-export type SessionRecordInput = {
-  id: string
-  deviceId?: string
-  path?: string
-  cwd?: string
-  name?: string | null
-  firstMessage?: string | null
-  messageCount?: number
-  sizeBytes?: number
-  updatedAt?: number
-}
-
-export function forkedSessionRow(data: unknown): (ListedSession & { deviceId?: string }) | null {
-  if (!data || typeof data !== "object" || Array.isArray(data)) return null
-  const rec = data as Record<string, unknown>
-  const nested = sessionFileRow(rec.session)
-  const id = nested?.id || (typeof rec.id === "string" ? rec.id.trim() : "")
-  const filePath = nested?.path || (typeof rec.sessionPath === "string" ? rec.sessionPath.trim() : "")
-  if (!id || !filePath) return null
-  const cwd = nested?.cwd || (typeof rec.cwd === "string" ? rec.cwd : "")
-  const firstMessage = nested?.firstMessage || (typeof rec.firstMessage === "string" ? rec.firstMessage : "")
-  const name = nested?.name || (typeof rec.name === "string" ? rec.name : "")
-  const deviceId = typeof rec.deviceId === "string" && rec.deviceId ? rec.deviceId : undefined
-  return {
-    id,
-    ...(deviceId ? { deviceId } : {}),
-    title: sessionTitleOf({ name, firstMessage, cwd }),
-    ...(firstMessage ? { firstMessage } : {}),
-    path: filePath,
-    cwd,
-    online: false,
-    busy: false,
-    viewers: 0,
-    messageCount: nested?.messageCount ?? 0,
-    updatedAt: nested?.updatedAt || Date.now(),
-    openable: false,
-  }
-}
-
 export function useRelay() {
-  /** 页面是否经 Cloudflare quick tunnel 打开（源 hostname 判定，免服务器模式 §4.3）：页面源在打开时就定了，连接期间不变。 */
-  const isViaTunnel = isViaTunnelHostname(location.hostname)
+  const [relayUrl, setRelayUrl] = useState(() => readActiveRelayUrl())
+  const [savedServers, setSavedServers] = useState<RelayServerProfile[]>(() => loadSavedServers())
+  /** 页面是否经 Cloudflare quick tunnel 打开（或移动端连向 quick tunnel 地址，免服务器模式 §4.3）。 */
+  const isViaTunnel = isViaTunnelHostname(location.hostname) || (!!relayUrl && isViaTunnelHostname(relayDisplayHostFromUrl(relayUrl).replace(/:\d+$/, "")))
   const [token, setToken] = useState(() => safeStore.get("pi_remote_viewer_token") || "")
   /** 管理命令的独立口令；只存本机浏览器，不进 viewer 握手，也不在界面明文回显。 */
   const [adminToken, setAdminTokenValue] = useState(() => safeStore.get(ADMIN_TOKEN_STORAGE_KEY) || "")
@@ -576,11 +378,8 @@ export function useRelay() {
   const ackSettledGenRef = useRef(0)
   /** Pending list_viewers waiters, keyed by the request id the relay echoes
    *  back on the viewer_list frame. */
-  const viewerListWaitersRef = useRef(new Map<string, { resolve: (value: unknown) => void; reject: (error: Error) => void; timer: number }>())
-  /** Fail a pending roster read at once with the relay's own refusal reason.
-   *  A refused list_viewers is answered with an ack/error frame carrying the
-   *  request id, never with a viewer_list frame, so without this the waiter
-   *  would sit out its full timeout and report a misleading "timed out". */
+  const viewerListWaitersRef = useRef(new Map<string, ViewerListWaiter>())
+  /** Fail a pending roster read at once with the relay's own refusal reason. */
   const failViewerListWaiter = (id: string, reason: string, code?: unknown): boolean => {
     const waiter = viewerListWaitersRef.current.get(id)
     if (!waiter) return false
@@ -589,28 +388,11 @@ export function useRelay() {
     waiter.reject(viewerListRefusal(reason, code))
     return true
   }
-  /** Last pair_lookup result per code, so approvePairLink can compute the
-   *  contentKeyGrant for a keyed pairing (needs the device box key). */
   const pairLookupStashRef = useRef<{ code: string; info: PairLookupInfo } | null>(null)
-  // Content decryption (crypto Phase 3, design 4.1): per-room envelope
-  // state. Decryption is async (WebCrypto) while frame dispatch is sync,
-  // so frames for an enc room are serialized through a per-room promise
-  // chain and decrypted in arrival order; plaintext rooms never enter the
-  // chain and keep the byte-identical synchronous path. RCKs live only as
-  // non-extractable CryptoKeys in the RoomKeyCache (memory only).
-  const roomCryptoRef = useRef(new Map<string, RoomCryptoEntry>())
-  /** Assigned by connect(): drains frames held for a pending room key in every room. */
-  const cryptoDrainRef = useRef<() => void>(() => {})
   const roomKeyCacheRef = useRef(new RoomKeyCache())
-  const roomChainsRef = useRef(new Map<string, Promise<void>>())
-  const [decryptFailures, setDecryptFailures] = useState<Readonly<Record<string, number>>>({})
-  const [roomCryptoStatuses, setRoomCryptoStatuses] = useState<Readonly<Record<string, RoomCryptoStatus>>>({})
-  /** Decrypted firstMessage previews keyed by the envelope ct they came from. */
-  const [decryptedPreviews, setDecryptedPreviews] = useState<ReadonlyMap<string, string>>(new Map())
-  /** Preview cts a decrypt pass was already kicked for (deleted again when no ACK was available, so a later pass retries). */
-  const previewKickedRef = useRef(new Set<string>())
-  /** Sealed summary-title cts (waiting / inbox titleEnc) a decrypt pass was already kicked for. */
-  const titleKickedRef = useRef(new Set<string>())
+  const archivesRef = useRef(new Map<string, ArchiveSession>())
+  const [archiveTick, setArchiveTick] = useState(0)
+  const bumpArchiveTick = useCallback(() => setArchiveTick((n) => n + 1), [])
   const [authed, setAuthed] = useState(false)
   const [status, setStatus] = useState("未连接")
   /** 这个 token 连上过：之后断开算"重连"，界面出断线横幅而不是首次连接的加载条 */
@@ -656,7 +438,7 @@ export function useRelay() {
    * truncated 区分 done 的两种含义（“已到最早” vs “从未截断”）；
    * loads/lastAdded 供 parts 在补拉落地后扩渲染窗并锚定滚动。
    */
-  const [history, setHistory] = useState<{ room: string; status: "more" | "loading" | "error" | "done"; error: string; truncated: boolean; loads: number; lastAdded: number }>({
+  const [history, setHistory] = useState<HistoryState>({
     room: "",
     status: "done",
     error: "",
@@ -720,14 +502,6 @@ export function useRelay() {
    *  整替、schedule_update 单房全量替换；旧 relay 无此面恒为空。 */
   const [schedulesByRoom, setSchedulesByRoom] = useState<Record<string, ScheduleEntry[]>>({})
   const schedulesRef = useRef<Record<string, ScheduleEntry[]>>({})
-  /** 名册快照并入排期副本：没有任何一房带 schedules 字段（旧 relay）时不动副本。 */
-  const applySchedulesSnapshot = (rawRooms: unknown): boolean => {
-    const { map, seen } = scheduleMapOfRooms(rawRooms)
-    if (!seen) return false
-    schedulesRef.current = map
-    setSchedulesByRoom(map)
-    return true
-  }
   const roomTurnTrackerRef = useRef<RoomTurnTracker>(emptyRoomTurnTracker())
   /** 追踪器提交：引用没变（无边沿）就不触发状态更新，流式高频帧下保持安静。 */
   const commitRoomTurnTracker = (next: RoomTurnTracker) => {
@@ -771,16 +545,12 @@ export function useRelay() {
    *  的即时值），此状态只作事件路的前向兼容记录。防冒充纪律：新一轮 compaction_start
    *  到达即清零，事件帧没带新数值时保持 null，绝不留上一轮的值冒充本次结果；
    *  日后接消费者必须先过这条纪律（只读本轮 start 之后写入的值）。 */
-  const [lastCompaction, setLastCompaction] = useState<{ tokensBefore?: number; estimatedTokensAfter?: number; at: number } | null>(null)
+  const [lastCompaction, setLastCompaction] = useState<LastCompaction>(null)
   /** 扩展自管远程待发：整帧替换；pending 可编辑/取消，injected/failed 只展示。 */
   const [remoteQueue, setRemoteQueueState] = useState<RemoteQueueState>(() => emptyRemoteQueue())
   const remoteQueueRef = useRef<RemoteQueueState>(remoteQueue)
   /** 后端 task_list_state 的最新快照：空数组=清空；只由事件驱动，不在前端合成任务。 */
   const [taskList, setTaskList] = useState<TaskListItem[]>([])
-  /** 终端胶囊派生条目：只由 tool_execution_* 事件驱动，按 toolCallId 去重。 */
-  const [terminalItems, setTerminalItems] = useState<TerminalItem[]>([])
-  /** `tool_end_meta` 到达计数：只用于触发“历史条目重建”effect（transcript 没变时也要跑）。 */
-  const [terminalMetaRevision, setTerminalMetaRevision] = useState(0)
   /** agent_state 全量快照（子智能体）；后端可能暂无生产者，没有帧就保持空。 */
   const [agentState, setAgentState] = useState<AgentEntry[]>([])
   const [model, setModel] = useState("")
@@ -804,9 +574,6 @@ export function useRelay() {
     const lazy = readStoredLazySelection()
     return lazy ? readRoomDraft(lazy.id) : ""
   })
-  /** P5.6 离线 outbox：按会话存 localStorage；断线 / 设备离线时发送进这里，恢复后按序回放 */
-  const [outboxState, setOutboxState] = useState<OutboxState>(initialOutbox)
-  const outboxRef = useRef(outboxState)
   /**
    * 本页乐观气泡的 cid（UI 低危：queue-sync 每帧全表扫一万条转录）。
    * remote_queue_state 只需要更新"本页发出去、还挂着的气泡"；命中集合才进 transcript reducer，
@@ -814,24 +581,7 @@ export function useRelay() {
    * 集合按插入顺序封顶，避免长期页面无限增长。
    */
   const localEchoCidsRef = useRef(new Set<string>())
-  /** 本标签页的 outbox 回放认领 id：跨标签页时区分"谁认领、谁的结果能改这条" */
-  const outboxOwnerRef = useRef(newOutboxOwner())
-  /**
-   * E2: direct-send bubbles parked in "awaiting" that have NO outbox
-   * entry -- the confirm sweep only iterates outbox entries, so these
-   * bubbles are tracked here (cid -> ms when the bubble entered
-   * awaiting) and swept by the same timer with the same timeout and
-   * failure copy. An entry leaves the map when a terminal signal
-   * settles the cid (delivered / failed / echo) or the sweep gives up
-   * on it. Outbox-backed sends are never tracked here: their entry is
-   * the sweep's business.
-   */
   const directAwaitingRef = useRef(new Map<string, number>())
-  const noteDirectAwaiting = (roomId: string, cid: string) => {
-    if (!cid || directAwaitingRef.current.has(cid)) return
-    if (roomId && outboxOf(outboxRef.current, roomId).some((entry) => entry.cid === cid)) return
-    directAwaitingRef.current.set(cid, Date.now())
-  }
   const noteLocalEchoCid = useCallback((cid?: string) => {
     if (!cid) return
     localEchoCidsRef.current.delete(cid)
@@ -859,167 +609,111 @@ export function useRelay() {
     }
     return needed
   }, [])
-  /** 浏览器自己的联网状态（navigator.onLine）：断网时连接可能还没报 onclose，发送也要进 outbox */
-  const [browserOnline, setBrowserOnline] = useState(() => typeof navigator === "undefined" || navigator.onLine !== false)
-  /** 忙时投递方式：自动 / 插入当前回合 / 排队。默认自动，用户选择存 localStorage。 */
   const [sendMode, setSendModeState] = useState<SendMode>(() => parseSendMode(safeStore.get(SEND_MODE_KEY)))
-  /** 输入条上的待发图片（最多 5 张）。发送成功才清掉；失败或没有文字时留着。 */
+  const sendModeRef = useRef<SendMode>(sendMode)
+  const setSendMode = useCallback((mode: SendMode) => {
+    const next = parseSendMode(mode)
+    sendModeRef.current = next
+    setSendModeState(next)
+    safeStore.set(SEND_MODE_KEY, next)
+  }, [])
   const [pendingImages, setPendingImagesState] = useState<SendImage[]>([])
-  /** 输入条上的待发文件引用 chip（P3-4）。与图片同口径：发送成功才清，失败留着。 */
-  const [pendingFiles, setPendingFilesState] = useState<MentionFile[]>([])
+  const pendingImagesRef = useRef<SendImage[]>([])
+  const imageTicket = useRef(0)
+  const commitPendingImages = useCallback((next: SendImage[]) => {
+    const list = next.slice(0, MAX_PENDING_IMAGES)
+    imageTicket.current += 1
+    pendingImagesRef.current = list
+    setPendingImagesState(list)
+  }, [])
+  const addPendingImages = useCallback((incoming: SendImage[]) => {
+    const current = pendingImagesRef.current
+    const accepted = acceptPendingImages(current, incoming)
+    if (accepted.length) commitPendingImages([...current, ...accepted])
+    return accepted.length
+  }, [commitPendingImages])
+  const removePendingImage = useCallback((target: SendImage | number) => {
+    const current = pendingImagesRef.current
+    const index = typeof target === "number" ? target : current.indexOf(target)
+    if (index >= 0 && index < current.length) commitPendingImages(current.filter((_, i) => i !== index))
+  }, [commitPendingImages])
+  const clearPendingImages = useCallback(() => {
+    if (pendingImagesRef.current.length) commitPendingImages([])
+  }, [commitPendingImages])
+  const dropSentPendingImages = useCallback((sent: readonly SendImage[]) => {
+    if (!sent.length) return
+    const next = pendingImagesRef.current.filter((image) => !sent.includes(image))
+    if (next.length !== pendingImagesRef.current.length) commitPendingImages(next)
+  }, [commitPendingImages])
+  const {
+    pendingFiles,
+    pendingFilesRef,
+    filesTicket,
+    addPendingFiles,
+    removePendingFile,
+    clearPendingFiles,
+    dropSentPendingFiles,
+  } = useRelayPendingFiles()
   /** 已发出一帧、正在等 ack（S2）。值来自 createSendLock 的同步状态，不只靠 React 渲染。 */
   const [sendingSend, setSendingSend] = useState(false)
   /** 最近一次发送失败（带不上草稿）：S6 只存在一帧，气泡上的重试不依赖它。 */
   const [lastFailure, setLastFailure] = useState<{ retryable: boolean; text: string; at: number } | null>(null)
   const [failurePulse, setFailurePulse] = useState(false)
-  const [transcript, dispatchTranscriptNow] = useReducer(reduceTranscript, undefined, emptyTranscript)
-
-  /*
-   * 流式 delta 先攒 50ms 再一次性提交。reducer 每提交一次仍要复制一次 items 数组
-   * （React 要求新引用），但复制频率从"每个 token"降到固定 20fps，且数组里都是旧 item
-   * 的引用、不复制 item 内容；配合 transcript.ts 的条数/字节上限，长会话的单次成本有上界。
-   */
-  const pendingDeltasRef = useRef<AssistantEvent[]>([])
-  const deltaTimerRef = useRef<number | null>(null)
-  const flushPendingDeltas = useCallback(() => {
-    if (deltaTimerRef.current !== null) {
-      window.clearTimeout(deltaTimerRef.current)
-      deltaTimerRef.current = null
-    }
-    const events = pendingDeltasRef.current
-    if (!events.length) return
-    pendingDeltasRef.current = []
-    dispatchTranscriptNow({ type: "message-update-batch", events })
-  }, [dispatchTranscriptNow])
-  const dispatch = useCallback(
-    (action: TranscriptAction) => {
-      if (action.type === "message-update") {
-        pendingDeltasRef.current.push(action.event)
-        if (pendingDeltasRef.current.length >= TRANSCRIPT_DELTA_MAX_PENDING) {
-          flushPendingDeltas()
-          return
-        }
-        if (deltaTimerRef.current === null) {
-          deltaTimerRef.current = window.setTimeout(() => {
-            deltaTimerRef.current = null
-            flushPendingDeltas()
-          }, TRANSCRIPT_DELTA_FLUSH_MS)
-        }
-        return
-      }
-      if (action.type === "reset" || action.type === "snapshot") {
-        // 换房/重置会整段替换正文：旧 live 的残余 delta 直接丢，不必先归约一遍
-        if (deltaTimerRef.current !== null) {
-          window.clearTimeout(deltaTimerRef.current)
-          deltaTimerRef.current = null
-        }
-        pendingDeltasRef.current = []
-      } else {
-        // message_end / settle / tool / echo… 必须先应用此前攒下的正文增量，保持事件顺序
-        flushPendingDeltas()
-      }
-      dispatchTranscriptNow(action)
-    },
-    [flushPendingDeltas, dispatchTranscriptNow],
-  )
-  useEffect(
-    () => () => {
-      if (deltaTimerRef.current !== null) window.clearTimeout(deltaTimerRef.current)
-      pendingDeltasRef.current = []
-    },
-    [],
-  )
-
-  /*
-   * 终端胶囊：start/end/settle 立即归约，保证计数与字形即时正确；update 只缓存
-   * partialResult，250ms 合成一帧再提交（累积全量快照，后一帧覆盖前一帧即可）。
-   */
+  const { transcript, dispatch } = useRelayTranscriptBatch()
+  const [terminalItems, setTerminalItems] = useState<TerminalItem[]>([])
+  const [terminalMetaRevision, setTerminalMetaRevision] = useState(0)
   const terminalPendingRef = useRef<TerminalEvent[]>([])
   const terminalTimerRef = useRef<number | null>(null)
-  /** 收到过 start 或 bash 类 update 的 toolCallId：让省略 toolName 的 update 也能对上。 */
   const terminalIdsRef = useRef(new Set<string>())
-  /** 首帧时钟偏移（本地 - relay）；只校正一次，换房/清房时归零。 */
   const terminalOffsetRef = useRef<number | null>(null)
-  /** `tool_end_meta`：先暂存（可能早于 start/end），start/end 后到时再合并。 */
   const terminalEndMetaRef = useRef(new Map<string, ToolEndMeta>())
-  /** 已从 transcript 重建过的历史 id：条目滚出后不再因为 effect 重跑而复活。 */
   const terminalHistoryIdsRef = useRef(new Set<string>())
-  /** 有新的元数据/全量快照时置位，等 transcript ref 同步后重建一次历史条目。 */
   const terminalHistoryPendingRef = useRef(false)
-
   const flushTerminalUpdates = useCallback(() => {
-    if (terminalTimerRef.current !== null) {
-      window.clearTimeout(terminalTimerRef.current)
-      terminalTimerRef.current = null
-    }
+    if (terminalTimerRef.current !== null) { window.clearTimeout(terminalTimerRef.current); terminalTimerRef.current = null }
     const pending = terminalPendingRef.current
     if (!pending.length) return
     terminalPendingRef.current = []
     const now = Date.now()
     const offset = terminalOffsetRef.current ?? 0
-    const aligned = offset ? pending.map((event) => shiftTerminalEvent(event, offset)) : pending
-    setTerminalItems((current) => reduceTerminalEvents(current, aligned, now))
+    setTerminalItems((cur) => reduceTerminalEvents(cur, offset ? pending.map((e) => shiftTerminalEvent(e, offset)) : pending, now))
   }, [])
-  const applyTerminalEventNow = useCallback(
-    (event: TerminalEvent) => {
-      flushTerminalUpdates()
-      const now = Date.now()
-      let offset = terminalOffsetRef.current
-      if (offset === null) {
-        const next = terminalClockOffset(event, now)
-        if (next !== null) {
-          offset = next
-          terminalOffsetRef.current = next
-        }
-      }
-      const aligned = shiftTerminalEvent(event, offset ?? 0)
-      setTerminalItems((current) => {
-        let next = reduceTerminalEvent(current, aligned, now)
-        const id = typeof event.toolCallId === "string" ? event.toolCallId : ""
-        const meta = id ? terminalEndMetaRef.current.get(id) : undefined
-        if (meta) next = applyToolEndMeta(next, [meta], now)
-        return next
-      })
-      const id = typeof event.toolCallId === "string" ? event.toolCallId : ""
-      if (!id) return
-      if (event.type === "tool_execution_end") terminalIdsRef.current.delete(id)
-      else if (isTerminalToolName(event.toolName)) terminalIdsRef.current.add(id)
-    },
-    [flushTerminalUpdates],
-  )
-  const scheduleTerminalUpdate = useCallback(
-    (event: TerminalEvent) => {
-      const id = typeof event.toolCallId === "string" ? event.toolCallId : ""
-      if (id && isTerminalToolName(event.toolName)) terminalIdsRef.current.add(id)
-      terminalPendingRef.current.push(event)
-      if (terminalPendingRef.current.length >= 64) {
-        flushTerminalUpdates()
-        return
-      }
-      if (terminalTimerRef.current !== null) return
-      terminalTimerRef.current = window.setTimeout(() => {
-        terminalTimerRef.current = null
-        flushTerminalUpdates()
-      }, TERMINAL_UPDATE_FLUSH_MS)
-    },
-    [flushTerminalUpdates],
-  )
-  /**
-   * relay 结束元数据：订阅/补发是全量 entries，live end 后是单条。
-   * 先暂存（start/end 还没到也能等），能立刻合入现有条目就合；没有任何
-   * 结束证据的条目只保留在 map 里，不伪造成功。到达后触发历史重建。
-   */
+  const applyTerminalEventNow = useCallback((event: TerminalEvent) => {
+    flushTerminalUpdates()
+    const now = Date.now()
+    let offset = terminalOffsetRef.current
+    if (offset === null) {
+      const next = terminalClockOffset(event, now)
+      if (next !== null) { offset = next; terminalOffsetRef.current = next }
+    }
+    const aligned = shiftTerminalEvent(event, offset ?? 0)
+    const id = typeof event.toolCallId === "string" ? event.toolCallId : ""
+    setTerminalItems((current) => {
+      let next = reduceTerminalEvent(current, aligned, now)
+      const meta = id ? terminalEndMetaRef.current.get(id) : undefined
+      if (meta) next = applyToolEndMeta(next, [meta], now)
+      return next
+    })
+    if (!id) return
+    if (event.type === "tool_execution_end") terminalIdsRef.current.delete(id)
+    else if (isTerminalToolName(event.toolName)) terminalIdsRef.current.add(id)
+  }, [flushTerminalUpdates])
+  const scheduleTerminalUpdate = useCallback((event: TerminalEvent) => {
+    const id = typeof event.toolCallId === "string" ? event.toolCallId : ""
+    if (id && isTerminalToolName(event.toolName)) terminalIdsRef.current.add(id)
+    terminalPendingRef.current.push(event)
+    if (terminalPendingRef.current.length >= 64) { flushTerminalUpdates(); return }
+    if (terminalTimerRef.current !== null) return
+    terminalTimerRef.current = window.setTimeout(() => { terminalTimerRef.current = null; flushTerminalUpdates() }, TERMINAL_UPDATE_FLUSH_MS)
+  }, [flushTerminalUpdates])
   const consumeToolEndMeta = useCallback((frame: TerminalEvent) => {
     const parsed = parseToolEndMetaFrame(frame)
-    if (!parsed || !parsed.length) return
+    if (!parsed?.length) return
     const now = Date.now()
     let offset = terminalOffsetRef.current
     if (offset === null) {
       const next = terminalClockOffset(frame, now)
-      if (next !== null) {
-        offset = next
-        terminalOffsetRef.current = next
-      }
+      if (next !== null) { offset = next; terminalOffsetRef.current = next }
     }
     const metas = parsed.map((meta) => shiftToolEndMeta(meta, offset ?? 0))
     for (const meta of metas) terminalEndMetaRef.current.set(meta.toolCallId, meta)
@@ -1028,23 +722,17 @@ export function useRelay() {
       if (typeof oldest !== "string") break
       terminalEndMetaRef.current.delete(oldest)
     }
-    const applicable = metas.filter((meta) => meta.exitCode !== undefined || meta.termStatus != null || meta.isError !== undefined)
-    if (applicable.length) {
-      setTerminalItems((current) => applyToolEndMeta(current, applicable, now))
-    }
+    const applicable = metas.filter((m) => m.exitCode !== undefined || m.termStatus != null || m.isError !== undefined)
+    if (applicable.length) setTerminalItems((cur) => applyToolEndMeta(cur, applicable, now))
     terminalHistoryPendingRef.current = true
-    setTerminalMetaRevision((current) => current + 1)
+    setTerminalMetaRevision((n) => n + 1)
   }, [])
   const settleTerminalsNow = useCallback(() => {
     flushTerminalUpdates()
-    const now = Date.now()
-    setTerminalItems((current) => settleTerminalItems(current, now))
+    setTerminalItems((cur) => settleTerminalItems(cur, Date.now()))
   }, [flushTerminalUpdates])
   const resetTerminals = useCallback(() => {
-    if (terminalTimerRef.current !== null) {
-      window.clearTimeout(terminalTimerRef.current)
-      terminalTimerRef.current = null
-    }
+    if (terminalTimerRef.current !== null) { window.clearTimeout(terminalTimerRef.current); terminalTimerRef.current = null }
     terminalPendingRef.current = []
     terminalIdsRef.current.clear()
     terminalOffsetRef.current = null
@@ -1053,13 +741,7 @@ export function useRelay() {
     terminalHistoryPendingRef.current = false
     setTerminalItems([])
   }, [])
-  useEffect(
-    () => () => {
-      if (terminalTimerRef.current !== null) window.clearTimeout(terminalTimerRef.current)
-      terminalPendingRef.current = []
-    },
-    [],
-  )
+  useEffect(() => () => { if (terminalTimerRef.current !== null) window.clearTimeout(terminalTimerRef.current); terminalPendingRef.current = [] }, [])
 
   const wsRef = useRef<WebSocket | null>(null)
   const serverRef = useRef<ServerInfo>(V3_SERVER)
@@ -1101,306 +783,47 @@ export function useRelay() {
     void ensureIdentityReady()
   }, [ensureIdentityReady])
 
-  /* ---------------- content decryption (crypto Phase 3) ---------------- */
+  /* ---------------- content decryption & E2EE shell crypto (Phase 3 + E2EE PTY) ---------------- */
+  const {
+    roomCryptoRef,
+    cryptoDrainRef,
+    decryptFailures,
+    roomCryptoStatuses,
+    decryptedPreviews: _decryptedPreviews,
+    roomCryptoEntryOf,
+    noteRoomCryptoStatus,
+    noteDecryptFailures,
+    wakeRoomKeyWaiters,
+    noteRoomKeyInfo,
+    noteRoomsCrypto,
+    noteFileCapped,
+    enqueueRoomCryptoTask,
+    awaitRoomKey,
+    decryptAndStoreArchive,
+    deferEncSnapshot,
+    deferEncRoomEvent,
+    previewRooms,
+    previewInbox,
+    previewSessionsByDevice,
+  } = useRelayCrypto({
+    roomKeyCacheRef,
+    identityCoreRef,
+    ensureIdentityReady,
+    syncIdentityState,
+    wsRef,
+    authedRef,
+    archivesRef,
+    onArchiveStored: bumpArchiveTick,
+    pushNotice,
+    rooms,
+    sessionsByDevice,
+    inbox,
+    viewerIdentity,
+  })
+  void _decryptedPreviews
 
-  const roomCryptoEntryOf = (roomId: string): RoomCryptoEntry => {
-    let entry = roomCryptoRef.current.get(roomId)
-    if (!entry) {
-      entry = { enc: false, keyInfo: null, status: null, keyWaiters: [], ackRequested: false, deferred: null, drainingDeferred: false }
-      roomCryptoRef.current.set(roomId, entry)
-    }
-    return entry
-  }
-
-  const noteRoomCryptoStatus = (roomId: string, status: RoomCryptoStatus) => {
-    const entry = roomCryptoEntryOf(roomId)
-    if (entry.status === status) return
-    entry.status = status
-    setRoomCryptoStatuses((prev) => (prev[roomId] === status ? prev : { ...prev, [roomId]: status }))
-  }
-
-  const noteDecryptFailures = (roomId: string, count: number) => {
-    if (!roomId || count <= 0) return
-    setDecryptFailures((prev) => ({ ...prev, [roomId]: (prev[roomId] ?? 0) + count }))
-  }
-
-  const wakeRoomKeyWaiters = (roomId: string) => {
-    const entry = roomCryptoRef.current.get(roomId)
-    if (!entry || !entry.keyWaiters.length) return
-    const waiters = entry.keyWaiters
-    entry.keyWaiters = []
-    for (const wake of waiters) wake()
-  }
-
-  /** Record a room's snapshot keyInfo (noted synchronously at the frame gate, before the frame is chained). */
-  const noteRoomKeyInfo = (roomId: string, keyInfo: { ackFp: string; rckWrap: string }) => {
-    const entry = roomCryptoEntryOf(roomId)
-    entry.enc = true
-    entry.keyInfo = keyInfo
-    wakeRoomKeyWaiters(roomId)
-  }
-
-  /** Sync encryption flags from a roster (room_list / auth_result rooms). */
-  const noteRoomsCrypto = (list: readonly RoomInfo[]) => {
-    for (const room of list) {
-      if (room.enc !== undefined) roomCryptoEntryOf(room.id).enc = room.enc
-    }
-  }
-
-  /** Rooms whose storage-cap notice was already shown this page session. */
-  const fileCappedNotifiedRef = useRef(new Set<string>())
-
-  /**
-   * Show the storage-cap state of the open room as a room-scoped notice
-   * (the same pattern as the encrypted-room notice): the room's persisted
-   * transcript hit the relay's per-room cap, so new messages are no longer
-   * being saved -- the live conversation and the saved history are fine.
-   * Once per room per page session; the notice itself is persistent until
-   * dismissed or the room is left. Fed by the room_list flag and by the
-   * snapshot header, whichever lands first.
-   */
-  const noteFileCapped = (roomId: string) => {
-    if (!roomId || fileCappedNotifiedRef.current.has(roomId)) return
-    fileCappedNotifiedRef.current.add(roomId)
-    pushNotice({
-      level: "error",
-      title: "本会话已达中继保存上限，新消息不再保存到中继；实时对话不受影响，已保存的历史仍可读。",
-      scope: `room:${roomId}`,
-      dedupeKey: `file-capped:${roomId}`,
-      sticky: true,
-    })
-  }
-
-  /** Serialize one async unit of work per room so decrypted frames keep arrival order. */
-  const enqueueRoomCryptoTask = (roomId: string, task: () => Promise<void>) => {
-    const prev = roomChainsRef.current.get(roomId) ?? Promise.resolve()
-    const next = prev.then(task, task).then(undefined, () => {})
-    roomChainsRef.current.set(roomId, next)
-    void next.then(() => {
-      if (roomChainsRef.current.get(roomId) === next) roomChainsRef.current.delete(roomId)
-    })
-  }
-
-  /**
-   * Ask the account's keyed ends for an ACK delivery. Latched per room so
-   * a stream of undecryptable frames asks once, not once per frame; the
-   * latch is re-armed every time the room is opened (see subscribe), so
-   * opening a keyless encrypted room re-asks even when an earlier ask
-   * went out while no keyed end was online to answer it. Never fires
-   * once an ACK is held -- awaitRoomKey only calls this on its no-ACK
-   * branches.
-   */
-  const requestAckForRoom = (roomId: string) => {
-    const entry = roomCryptoEntryOf(roomId)
-    if (entry.ackRequested) return
-    const ws = wsRef.current
-    if (!ws || ws.readyState !== WebSocket.OPEN || !authedRef.current) return
-    entry.ackRequested = true
-    try {
-      ws.send(JSON.stringify(contentKeyRequestFrame()))
-    } catch {
-      entry.ackRequested = false
-    }
-  }
-
-  /**
-   * Resolve the room's RCK: unwrap the noted keyInfo under the held ACK.
-   * With park=true a caller ahead of the first snapshot waits (bounded)
-   * for the keyInfo the snapshot gate notes synchronously. Every failure
-   * mode lands in a named room status instead of per-item noise: no ACK
-   * -> waiting-ack (+ a content_key_request), ackFp disagreement ->
-   * mismatch (the held ACK is simply a different key), unwrap failure ->
-   * failed. Returns null in all of those cases.
-   */
-  const awaitRoomKey = async (roomId: string, park: boolean): Promise<CryptoKey | null> => {
-    const entry = roomCryptoEntryOf(roomId)
-    if (!entry.keyInfo && park) {
-      await new Promise<void>((resolve) => {
-        const timer = window.setTimeout(resolve, ROOM_KEY_WAIT_MS)
-        entry.keyWaiters.push(() => {
-          window.clearTimeout(timer)
-          resolve()
-        })
-      })
-    }
-    const core = identityCoreRef.current ?? (await ensureIdentityReady())
-    if (!core) return null
-    const accountId = core.accountId()
-    if (!entry.keyInfo) {
-      if (!core.hasAckFor(accountId)) {
-        noteRoomCryptoStatus(roomId, "waiting-ack")
-        requestAckForRoom(roomId)
-      } else {
-        // The room is enc but the relay sent no keyInfo: nothing honest
-        // to decrypt with, and inventing a key is not an option.
-        noteRoomCryptoStatus(roomId, "failed")
-      }
-      return null
-    }
-    const heldFp = core.ackFpFor(accountId)
-    if (heldFp && entry.keyInfo.ackFp && heldFp !== entry.keyInfo.ackFp) {
-      // Notify once per transition; the check itself re-runs on every
-      // frame, so importing the right ACK later heals the room on its own.
-      if (entry.status !== "mismatch") {
-        noteRoomCryptoStatus(roomId, "mismatch")
-        core.noteKeyMismatch([heldFp, entry.keyInfo.ackFp])
-        syncIdentityState()
-      }
-      return null
-    }
-    const ackKey = core.ackCryptoKey(accountId)
-    if (!ackKey) {
-      noteRoomCryptoStatus(roomId, "waiting-ack")
-      requestAckForRoom(roomId)
-      return null
-    }
-    const key = await roomKeyCacheRef.current.roomKey(roomId, entry.keyInfo.ackFp, entry.keyInfo.rckWrap, ackKey)
-    if (!key) {
-      noteRoomCryptoStatus(roomId, "failed")
-      return null
-    }
-    noteRoomCryptoStatus(roomId, "ready")
-    return key
-  }
-
-  /**
-   * Kick the async decrypt of one encrypted firstMessage preview (an
-   * ACK-level text envelope). Results land in decryptedPreviews keyed by
-   * ct and are substituted into rooms/sessions before list building, so
-   * titles and previews behave exactly as with plaintext previews. A
-   * failed open shows the undecryptable label instead of ciphertext.
-   */
-  const kickPreviewDecryption = (ct: string) => {
-    if (!ct || previewKickedRef.current.has(ct)) return
-    previewKickedRef.current.add(ct)
-    void (async () => {
-      const core = identityCoreRef.current ?? (await ensureIdentityReady())
-      const ackKey = core?.ackCryptoKey(core.accountId()) ?? null
-      if (!ackKey) {
-        // No ACK yet: un-kick so the pass re-runs when an ACK lands.
-        previewKickedRef.current.delete(ct)
-        return
-      }
-      const text = await decryptCtText(ackKey, ct)
-      const value = text ?? UNDECRYPTABLE_LABEL
-      setDecryptedPreviews((prev) => {
-        if (prev.get(ct) === value) return prev
-        const next = new Map(prev)
-        next.set(ct, value)
-        return next
-      })
-    })()
-  }
-
-  /**
-   * Kick the async decrypt of one sealed summary title (waiting list,
-   * waiting prompt, inbox ledger): a bare ct under the account ACK.
-   * Success lands in the same decryptedPreviews map, keyed by ct, and is
-   * substituted into the title before exposure. Unlike message previews
-   * a failed open stores NOTHING -- a summary falls back to its kind
-   * copy, never to a failure label posing as a title -- and the ct is
-   * un-kicked so a corrected ACK can heal it on a later pass.
-   */
-  const kickTitleDecryption = (ct: string) => {
-    if (!ct || titleKickedRef.current.has(ct)) return
-    titleKickedRef.current.add(ct)
-    void (async () => {
-      const core = identityCoreRef.current ?? (await ensureIdentityReady())
-      const ackKey = core?.ackCryptoKey(core.accountId()) ?? null
-      if (!ackKey) {
-        // No ACK yet: un-kick so the pass re-runs when an ACK lands.
-        titleKickedRef.current.delete(ct)
-        return
-      }
-      const text = await decryptCtText(ackKey, ct)
-      if (text === null) {
-        titleKickedRef.current.delete(ct)
-        return
-      }
-      setDecryptedPreviews((prev) => {
-        if (prev.get(ct) === text) return prev
-        const next = new Map(prev)
-        next.set(ct, text)
-        return next
-      })
-    })()
-  }
-
-  /** Kick preview decryption for every encrypted preview currently in view (re-run when an ACK lands). */
-  useEffect(() => {
-    for (const room of rooms) if (room.firstMessageEnc) kickPreviewDecryption(room.firstMessageEnc)
-    for (const list of Object.values(sessionsByDevice)) {
-      for (const session of list) if (session.firstMessageEnc) kickPreviewDecryption(session.firstMessageEnc)
-    }
-    for (const room of rooms) {
-      for (const waiting of room.waiting ?? []) if (waiting.titleEnc) kickTitleDecryption(waiting.titleEnc)
-      if (room.waitingPrompt?.titleEnc) kickTitleDecryption(room.waitingPrompt.titleEnc)
-    }
-    for (const entry of inbox) if (entry.titleEnc) kickTitleDecryption(entry.titleEnc)
-    // Room frames held for a pending grant (see RoomCryptoEntry.deferred)
-    // drain through the same trigger: an ACK landing is the one event
-    // that can turn a waiting-ack room readable.
-    cryptoDrainRef.current()
-    // kickPreviewDecryption / kickTitleDecryption are ref/setState-only;
-    // the identity fields are the re-run trigger for items that were
-    // waiting on an ACK.
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [rooms, sessionsByDevice, inbox, viewerIdentity.hasAck, viewerIdentity.ackFp])
-
-  /**
-   * Decrypt a session_archive payload (design 4.1: ACK-level envelopes --
-   * either the whole body as one sealed blob, or per-message ct, plus an
-   * envelope firstMessage). Only the decrypted session is ever stored in
-   * the archive cache; entries that cannot be opened keep their slot with
-   * the undecryptable text rather than leaking ciphertext into the view.
-   */
-  const decryptAndStoreArchive = async (deviceId: string, session: ArchiveSession) => {
-    const core = identityCoreRef.current ?? (await ensureIdentityReady())
-    const ackKey = core?.ackCryptoKey(core.accountId()) ?? null
-    let messages: ArchiveMessage[] | null = null
-    if (session.enc === 1 && typeof session.ct === "string") {
-      const text = ackKey ? await decryptCtText(ackKey, session.ct) : null
-      if (text !== null) {
-        try {
-          const parsed: unknown = JSON.parse(text)
-          const list = Array.isArray(parsed)
-            ? parsed
-            : parsed && typeof parsed === "object" && Array.isArray((parsed as { messages?: unknown }).messages)
-              ? (parsed as { messages: unknown[] }).messages
-              : null
-          if (list) {
-            messages = list.filter(
-              (m): m is ArchiveMessage => !!m && typeof m === "object" && typeof (m as ArchiveMessage).text === "string",
-            )
-          }
-        } catch {
-          messages = null
-        }
-      }
-      if (!messages) {
-        messages = [{ id: "undecryptable", role: "assistant", text: UNDECRYPTABLE_TEXT }]
-      }
-    } else {
-      messages = []
-      for (const message of session.messages) {
-        if (message.enc === 1 && typeof message.ct === "string") {
-          const text = ackKey ? await decryptCtText(ackKey, message.ct) : null
-          messages.push({ id: message.id, role: message.role, text: text ?? UNDECRYPTABLE_TEXT, timestamp: message.timestamp })
-        } else {
-          messages.push(message)
-        }
-      }
-    }
-    let firstMessage = session.firstMessage ?? null
-    const firstEnc = firstMessageEncOf(session.firstMessage)
-    if (firstEnc) {
-      const text = ackKey ? await decryptCtText(ackKey, firstEnc) : null
-      firstMessage = text ?? UNDECRYPTABLE_LABEL
-    }
-    const decrypted: ArchiveSession = { ...session, messages, firstMessage, enc: undefined, ct: undefined }
-    rememberSessionArchive(archivesRef.current, `${deviceId}\n${decrypted.id}`, decrypted)
-    setArchiveTick((n) => n + 1)
-  }
+  const resolveShellKey = useCallback((id: string) => awaitRoomKey(id, false), [awaitRoomKey])
+  const { encryptShellInput, decryptShellText } = useRelayShellCrypto(resolveShellKey)
   // Identity transport: the settings facade (relay/viewerIdentity.ts) reaches
   // the relay through these closures. Management frames that carry no
   // adminSig get the current adminToken attached here; the token field is
@@ -1575,7 +998,7 @@ export function useRelay() {
   const pendingSwitchRef = useRef(false)
   const switchTicketRef = useRef(0)
   /** fork 回填：命令回包可能早于或晚于新房订阅。晚到时先挂起，等 subscribe 清完草稿再补上。 */
-  const pendingBackfillRef = useRef<{ text: string; notice: string; targetRoomId?: string } | null>(null)
+  const pendingBackfillRef = useRef<PendingBackfill | null>(null)
   // draft/online 的 ref 镜像：sendText 依赖改成 [] 后引用才稳定，
   // memo(TranscriptItem) 的 onRetry 才不会每次按键都失效（整条会话重渲）
   const draftRef = useRef("")
@@ -1614,113 +1037,6 @@ export function useRelay() {
     draftHydratedRef.current = true
     setDraft(value)
   }, [])
-  const pendingImagesRef = useRef<SendImage[]>([])
-  /** sendText 是 [] 依赖：投递方式必须走 ref，才能读到用户刚切的最新值。 */
-  const sendModeRef = useRef<SendMode>(sendMode)
-  /** 选图/移除/发送成功都会加一：发送中的新选择不会被旧请求清掉。 */
-  const imageTicket = useRef(0)
-  const commitPendingImages = useCallback((next: SendImage[]) => {
-    const list = next.slice(0, MAX_PENDING_IMAGES)
-    imageTicket.current += 1
-    pendingImagesRef.current = list
-    setPendingImagesState(list)
-  }, [])
-  /** 追加图片；返回真正接收的张数。槽位/合计超限时由调用方负责提示。 */
-  const addPendingImages = useCallback(
-    (incoming: SendImage[]) => {
-      if (!incoming.length) return 0
-      const current = pendingImagesRef.current
-      const room = Math.max(0, MAX_PENDING_IMAGES - current.length)
-      let total = imageCharsTotal(current)
-      const accepted: SendImage[] = []
-      for (const image of incoming) {
-        if (accepted.length >= room) break
-        if (!image.data || image.data.length > SEND_IMAGE_MAX_CHARS) continue
-        if (total + image.data.length > SEND_IMAGE_TOTAL_MAX_CHARS) break
-        accepted.push(image)
-        total += image.data.length
-      }
-      if (accepted.length) commitPendingImages([...current, ...accepted])
-      return accepted.length
-    },
-    [commitPendingImages],
-  )
-  /** 按对象引用或下标移除一张，避免压缩批次晚到时按错下标删掉新图。 */
-  const removePendingImage = useCallback(
-    (target: SendImage | number) => {
-      const current = pendingImagesRef.current
-      const index = typeof target === "number" ? target : current.indexOf(target)
-      if (index < 0 || index >= current.length) return
-      commitPendingImages(current.filter((_, itemIndex) => itemIndex !== index))
-    },
-    [commitPendingImages],
-  )
-  const clearPendingImages = useCallback(() => {
-    if (!pendingImagesRef.current.length) return
-    commitPendingImages([])
-  }, [commitPendingImages])
-  /** 发送期间用户又加了图：只摘掉这次真正发出去的，新加的那批留在输入条。 */
-  const dropSentPendingImages = useCallback(
-    (sent: readonly SendImage[]) => {
-      if (!sent.length) return
-      const current = pendingImagesRef.current
-      const next = current.filter((image) => !sent.includes(image))
-      if (next.length !== current.length) commitPendingImages(next)
-    },
-    [commitPendingImages],
-  )
-  const pendingFilesRef = useRef<MentionFile[]>([])
-  /** 选 chip/移除/发送成功都会加一：发送中的新选择不会被旧请求清掉（与图片同一口径）。 */
-  const filesTicket = useRef(0)
-  const commitPendingFiles = useCallback((next: MentionFile[]) => {
-    const list = next.slice(0, MAX_PENDING_FILES)
-    filesTicket.current += 1
-    pendingFilesRef.current = list
-    setPendingFilesState(list)
-  }, [])
-  /** 追加引用 chip（按 path 去重）；返回真正接收的条数。 */
-  const addPendingFiles = useCallback(
-    (incoming: MentionFile[]) => {
-      if (!incoming.length) return 0
-      const current = pendingFilesRef.current
-      const fresh = incoming.filter((file) => file.path && !current.some((item) => item.path === file.path))
-      const accepted = fresh.slice(0, Math.max(0, MAX_PENDING_FILES - current.length))
-      if (accepted.length) commitPendingFiles([...current, ...accepted])
-      return accepted.length
-    },
-    [commitPendingFiles],
-  )
-  /** 按对象或 path 移除一个引用 chip。 */
-  const removePendingFile = useCallback(
-    (target: MentionFile | string) => {
-      const path = typeof target === "string" ? target : target.path
-      const current = pendingFilesRef.current
-      if (!current.some((file) => file.path === path)) return
-      commitPendingFiles(current.filter((file) => file.path !== path))
-    },
-    [commitPendingFiles],
-  )
-  const clearPendingFiles = useCallback(() => {
-    if (!pendingFilesRef.current.length) return
-    commitPendingFiles([])
-  }, [commitPendingFiles])
-  /** 发送期间用户又加了 chip：只摘掉这次真正发出去的，新加的那批留在输入条。 */
-  const dropSentPendingFiles = useCallback(
-    (sent: readonly MentionFile[]) => {
-      if (!sent.length) return
-      const sentPaths = new Set(sent.map((file) => file.path))
-      const current = pendingFilesRef.current
-      const next = current.filter((file) => !sentPaths.has(file.path))
-      if (next.length !== current.length) commitPendingFiles(next)
-    },
-    [commitPendingFiles],
-  )
-  const setSendMode = useCallback((mode: SendMode) => {
-    const next = parseSendMode(mode)
-    sendModeRef.current = next
-    setSendModeState(next)
-    safeStore.set(SEND_MODE_KEY, next)
-  }, [])
   const onlineRef = useRef(false)
   const pinnedCommandRoomRef = useRef<string | null>(null)
   const commandSendRef = useRef<(command: string, args?: Record<string, unknown>, targetRoomId?: string) => Promise<unknown>>(async () => {
@@ -1751,27 +1067,83 @@ export function useRelay() {
     return () => window.cancelAnimationFrame(frame)
   }, [failurePulse])
 
-  /** 换绑后校验实际会话文件；不一致就明确告知，不假装成功 */
-  const checkSwitchedRoom = useCallback(
-    async (roomId: string, sessionFile: string) => {
-      try {
-        const state = (await channel.command(roomId, "get_state", {}, "校验超时")) as { sessionFile?: string } | null
-        const actual = state && state.sessionFile ? String(state.sessionFile).replace(/\\/g, "/") : ""
-        expectedSessionFile.current = null
-        expectedRoomId.current = null
-        // Windows 盘符大小写可能不同（pi 给 D:\Users\...，列表里是 d:\users\...）：按这台设备的平台比
-        const switchedRoom = roomsRef.current.find((room) => room.id === roomId)
-        const platform = switchedRoom ? devicePlatformOf(devicesRef.current, roomDeviceId(switchedRoom)) : undefined
-        if (actual && !samePath(actual, sessionFile, platform)) {
-          setNotice({ text: "切换后的会话与预期不一致，请从左侧列表确认要看哪个。", tone: "warn" })
-        }
-      } catch {
-        expectedSessionFile.current = null
-        expectedRoomId.current = null
-      }
-    },
-    [channel],
-  )
+  const roomsRef = useRef<RoomInfo[]>([])
+  const devicesRef = useRef<Device[]>([])
+  const selectedDeviceRef = useRef<string | null>(null)
+  const queriesRef = useRef(new Map<string, RelayQueryWaiter>())
+  const connectRef = useRef<() => void>(() => {})
+
+  const {
+    settleQuery,
+    rejectQueries,
+    sendQuery,
+    reconnect,
+    probe,
+    reconnectNow,
+    login,
+    checkSwitchedRoom,
+    lookupPairLink,
+    enableViewerIdentity,
+    disableViewerIdentity,
+    retryViewerIdentityAuth,
+    notify,
+  } = useRelayConnectionOps({
+    wsRef,
+    authedRef,
+    tokenRef,
+    stopRef,
+    backoffRef,
+    lastRxRef,
+    probeTimerRef,
+    roomRef,
+    roomsRef,
+    devicesRef,
+    expectedSessionFile,
+    expectedRoomId,
+    queriesRef,
+    identityCoreRef,
+    keyAuthBlockedFpRef,
+    pairLookupStashRef,
+    channel,
+    connectRef,
+    ensureIdentityReady,
+    syncIdentityState,
+    setAuthed,
+    setToken,
+    setEverConnected,
+    setAuthError,
+    setNotice,
+  })
+
+  const {
+    dialogSyncRef,
+    gateSyncRef,
+    askSyncRef,
+    switchSyncView,
+    adoptedSwitches,
+    noteSwitchReport,
+  } = useRelaySwitchSync(roomId, roomRef)
+
+  const {
+    applySchedulesSnapshot,
+    sendDialogAnswerTo,
+    sendDialogAnswer,
+    dismissInbox,
+    createSchedule,
+    cancelSchedule,
+    fetchScheduleText,
+    dismissDialogReceipt,
+  } = useRelayDialogsAndSchedules({
+    roomRef,
+    wsRef,
+    dialogsRef,
+    schedulesRef,
+    setSchedulesByRoom,
+    setDialogReceipts,
+    awaitRoomKey,
+    sendQuery,
+    pushNotice,
+  })
 
   const completeRoomSwitch = useCallback(
     (switched: RoomInfo) => {
@@ -1788,12 +1160,6 @@ export function useRelay() {
     },
     [checkSwitchedRoom, setNotice],
   )
-  const roomsRef = useRef<RoomInfo[]>([])
-  const devicesRef = useRef<Device[]>([])
-  const selectedDeviceRef = useRef<string | null>(null)
-  /** 本机读到的会话正文，键是 deviceId + 会话 id。只在这次页面连接里保留。 */
-  const archivesRef = useRef(new Map<string, ArchiveSession>())
-  const [archiveTick, setArchiveTick] = useState(0)
   const deviceModeRef = useRef(false)
   const legacyRef = useRef(false)
   const pendingWatchRef = useRef<Record<string, PendingStart & { seen: Set<string> }>>({})
@@ -1840,8 +1206,6 @@ export function useRelay() {
   const sessionTickets = useRef(createDeviceRequestTickets())
   /** get_sessions 在飞计数：sessionsLoading 是全局单值，只有全部落地才收起 */
   const sessionsInFlight = useRef(0)
-  const querySeq = useRef(0)
-  const queriesRef = useRef(new Map<string, { resolve: (msg: Record<string, unknown>) => void; reject: (error: Error) => void; timer: number }>())
   // ref 同步放进 effect：渲染期写 ref 在 React 并发渲染下是不纯的
   useEffect(() => {
     tokenRef.current = token
@@ -1858,30 +1222,35 @@ export function useRelay() {
     thinkingLevelRef.current = thinkingLevel
   }, [token, roomId, rooms, devices, selectedDeviceId, deviceMode, busy, draft, online, lazySession, transcript, thinkingLevel])
 
-  /**
-   * outbox 的唯一写口：先读存储再改再写（同一浏览器的别的标签页可能刚认领 / 取消过），
-   * 读改写在同一同步段里完成，两个标签页不会认领同一条。
-   * 入队存不进去（配额满 / 存储不可用）返回 null，调用方把消息留在输入框；其余动作存不进去也照样改内存。
-   */
-  const commitOutbox = useCallback((action: OutboxAction): OutboxState | null => {
-    const storage = outboxStorage()
-    const base = storage ? loadOutbox(storage) : outboxRef.current
-    const next = outboxReducer(base, action)
-    // 动作没生效（对不上条目等）：不写存储、不触发重渲染（在线发送的重试路径因此零开销）
-    if (next === base) return base
-    if (!saveOutbox(storage, next) && action.type === "enqueue") return null
-    outboxRef.current = next
-    setOutboxState(next)
-    return next
-  }, [])
+  const {
+    outboxState,
+    setOutboxState,
+    outboxRef,
+    outboxOwnerRef,
+    browserOnline,
+    commitOutbox,
+    bubbleCid,
+    dropFailedBubble,
+    sendOffline,
+  } = useRelayOutbox({
+    recoverAction: { type: "recover", error: "上次发送途中页面关闭，结果未知；请看会话再决定是否重试" },
+    authedRef,
+    onlineRef,
+    deviceModeRef,
+    devicesRef,
+    roomsRef,
+    selectedDeviceRef,
+    transcriptRef,
+    dispatch,
+  })
+  const noteDirectAwaiting = (roomId: string, cid: string) => {
+    if (!cid || directAwaitingRef.current.has(cid)) return
+    if (roomId && outboxOf(outboxRef.current, roomId).some((entry) => entry.cid === cid)) return
+    directAwaitingRef.current.set(cid, Date.now())
+  }
   useEffect(() => {
-    // 别的标签页改了 outbox / drafts：跟着刷新（计数、排队面板、同房草稿）
+    // 别的标签页改了 drafts：跟着刷新同房草稿（outbox 与 online/offline 已在 useRelayOutbox 中监听）
     const onStorage = (event: StorageEvent) => {
-      if (event.key === null || event.key === OUTBOX_STORAGE_KEY) {
-        const next = loadOutbox(outboxStorage())
-        outboxRef.current = next
-        setOutboxState(next)
-      }
       if (event.key === null || event.key === DRAFTS_STORAGE_KEY) {
         const key = draftOwnerRef.current
         if (!key || !draftHydratedRef.current) return
@@ -1891,36 +1260,8 @@ export function useRelay() {
         if (merged.adopt) setDraft(merged.draft)
       }
     }
-    const up = () => setBrowserOnline(true)
-    const down = () => setBrowserOnline(false)
     window.addEventListener("storage", onStorage)
-    window.addEventListener("online", up)
-    window.addEventListener("offline", down)
-    return () => {
-      window.removeEventListener("storage", onStorage)
-      window.removeEventListener("online", up)
-      window.removeEventListener("offline", down)
-    }
-  }, [])
-  /** 转录里某条气泡的 cid（重试 / 取消时对上 outbox 条目） */
-  const bubbleCid = useCallback((key: string): string => {
-    const item = transcriptRef.current.items.find((entry) => entry.key === key)
-    return item && item.kind === "user" && item.cid ? item.cid : ""
-  }, [])
-  /** 摘掉某个 cid 的失败气泡（outbox 条目被取消 / 换新 cid 重试后，旧气泡不再有意义） */
-  const dropFailedBubble = useCallback((cid: string) => {
-    const item = transcriptRef.current.items.find((entry) => entry.kind === "user" && entry.cid === cid)
-    if (item && item.kind === "user" && item.failed) dispatch({ type: "drop", key: item.key })
-  }, [dispatch])
-  /** 现在发不出去：没连上 / 房间不在线 / 浏览器断网 / 选中的设备离线。此时发送进 outbox */
-  const sendOffline = useCallback((): boolean => {
-    if (!authedRef.current || !onlineRef.current) return true
-    if (typeof navigator !== "undefined" && navigator.onLine === false) return true
-    if (rosterActive({ deviceMode: deviceModeRef.current, devices: devicesRef.current, rooms: roomsRef.current })) {
-      const device = devicesRef.current.find((item) => item.id === selectedDeviceRef.current)
-      if (!device?.online) return true
-    }
-    return false
+    return () => window.removeEventListener("storage", onStorage)
   }, [])
 
   /**
@@ -2054,7 +1395,8 @@ export function useRelay() {
           if (assistantMessageEvent.type === "error" && !stopRequestedRef.current && assistantMessageEvent.reason !== "aborted") {
             turnErrorRef.current = true
             const failure: unknown = assistantMessageEvent.error
-            const detail = typeof failure === "string" ? failure : isRecord(failure) && typeof failure.errorMessage === "string" ? failure.errorMessage : ""
+            const detail =
+              typeof failure === "string" ? failure : isRecord(failure) && typeof failure.errorMessage === "string" ? failure.errorMessage : ""
             setNotice({ text: detail || "模型流出错", tone: "bad" })
           }
           break
@@ -2100,17 +1442,7 @@ export function useRelay() {
         }
         case "tool_execution_end":
           applyTerminalEventNow(event as TerminalEvent)
-          dispatch({
-            type: "tool",
-            id: String(event.toolCallId || ""),
-            patch: {
-              name: String(event.toolName || ""),
-              outputText: resultText(event.result),
-              state: event.isError ? "output-error" : "output-available",
-              images: imagesOf(isRecord(event.result) ? event.result.content : undefined),
-              errorText: event.isError ? resultText(event.result) : undefined,
-            },
-          })
+          dispatch({ type: "tool", id: String(event.toolCallId || ""), patch: toolExecutionEndPatch(event) })
           break
         case "agent_start":
         case "turn_start":
@@ -2305,10 +1637,8 @@ export function useRelay() {
           setExtStatus((current) => extStatusAfterEvent(current, event))
           break
         case "ext_notify": {
-          // 扩展 notify 原文进通知栈：info/warning/error 对齐通知栈 level，其余归 info
-          const level = event.level === "warning" ? "warning" : event.level === "error" ? "error" : "info"
           const message = typeof event.message === "string" ? event.message : ""
-          if (message) pushNotice({ level, title: message })
+          if (message) pushNotice({ level: normalizeExtNotifyLevel(event.level), title: message })
           break
         }
         case "extension_error":
@@ -2422,20 +1752,6 @@ export function useRelay() {
     return found
   }
 
-  function settleQuery(id: string, msg: Record<string, unknown> | null, error: Error | null) {
-    const waiter = id ? queriesRef.current.get(id) : undefined
-    if (!waiter) return
-    window.clearTimeout(waiter.timer)
-    queriesRef.current.delete(id)
-    if (error) waiter.reject(error)
-    else if (msg) waiter.resolve(msg)
-  }
-
-  function rejectQueries(error: Error, onlyId = "") {
-    const ids = onlyId && queriesRef.current.has(onlyId) ? [onlyId] : [...queriesRef.current.keys()]
-    for (const id of ids) settleQuery(id, null, error)
-  }
-
   /* ---- 主题偏好跨设备同步（R4-1）：P7 B4 起客户端不再参与 ----
    * 同步的是旧界面 style/prefs.ts 的外观五字段（theme / chrome / font / size / mono），新界面一个都不用
    * （主题在 pi_remote_pi_prefs，plan §6.5），style/prefs.ts 已删，所以不再上行 prefs_set、不再应用 auth 快照与 prefs_changed。
@@ -2472,7 +1788,13 @@ export function useRelay() {
     setDialogs([])
     setDialogReceipts([])
     setExtStatus(null)
-    const ws = new WebSocket(wsUrl())
+    const targetUrl = wsUrl()
+    if (!targetUrl) {
+      setStatus("未连接")
+      setTrying(false)
+      return
+    }
+    const ws = new WebSocket(targetUrl)
     wsRef.current = ws
     channel.attach(ws)
     const guard = window.setTimeout(() => {
@@ -2698,40 +2020,6 @@ export function useRelay() {
       handleEventRef.current(event)
     }
 
-    /** Does this streaming event carry a sealed CONTENT envelope (message
-     *  body material)? Only these prove the room body itself is encrypted. */
-    const eventHasContentEnvelope = (event: Record<string, unknown>): boolean => {
-      if (isContentEnvelope(event.message) || isContentEnvelope(event.text)) return true
-      if (isContentEnvelope(event.args) || isContentEnvelope(event.result) || isContentEnvelope(event.partialResult)) return true
-      const inner = event.assistantMessageEvent
-      if (isRecord(inner)) {
-        if (typeof inner.ct === "string") return true
-        if (envelopeFromTextField(inner.delta) || envelopeFromTextField(inner.content)) return true
-      }
-      return false
-    }
-
-    /** Does this streaming event carry any sealed field? (detection only; decryption happens in the chain) */
-    const eventHasSealedFields = (event: Record<string, unknown>): boolean => {
-      if (eventHasContentEnvelope(event)) return true
-      // (b+) dialog-family sealed fields (textEnc / titleEnc / messageEnc
-      // envelopes, dialog_close noteEnc) ride the same chain.
-      if (dialogEventHasSealedFields(event)) return true
-      return false
-    }
-
-    /**
-     * The enc gate (crypto Phase 3): decide synchronously, at frame
-     * arrival, whether a snapshot / room_event frame for the current room
-     * must go through the per-room async decrypt chain. A snapshot's
-     * keyInfo is noted here -- synchronously, before chaining -- so live
-     * events chained behind it find the room key ready. The noting runs
-     * BEFORE the enc early return below: roster frames pre-flag enc
-     * rooms without carrying keyInfo, so an already-flagged room would
-     * otherwise never record the wrap its snapshots carry, and its
-     * decrypt chain could never resolve the room key. Plaintext rooms
-     * never satisfy the gate and keep the synchronous path untouched.
-     */
     const frameNeedsCrypto = (roomId: string, msg: Record<string, unknown>): boolean => {
       if (msg.type === "snapshot") {
         const keyInfo = snapshotKeyInfoOf(msg)
@@ -2746,69 +2034,12 @@ export function useRelay() {
         return needs
       }
       if (msg.type === "room_event" && isRecord(msg.event) && eventHasSealedFields(msg.event)) {
-        // Only a content envelope may flag the room body as encrypted.
-        // A dialog-family sealed field alone ((b+) interaction text, e.g. a
-        // sealed dialog title resent to a viewer without crypto.dialog)
-        // still routes this frame through the chain, but must not poison
-        // the sticky flag: in a plaintext room it would park every later
-        // plaintext snapshot in the waiting-ACK queue of a viewer that can
-        // never hold a key, leaving the room stuck on the empty hero.
         if (eventHasContentEnvelope(msg.event)) roomCryptoEntryOf(roomId).enc = true
         return true
       }
       return false
     }
 
-    /**
-     * Hold a snapshot whose room key is still waiting on an ACK grant
-     * instead of settling it: settled-without-a-key would stamp every
-     * message as an undecryptable placeholder and count a pile of
-     * failures for what is really one pending delivery. The room keeps
-     * showing the single waiting-ack line; drainDeferredCrypto replays
-     * the frame once a key resolves. Events already held stay held (they
-     * precede this snapshot; the seq guards sort them out at replay),
-     * and a held snapshot is only replaced by one carrying at least as
-     * many messages, so the relay's empty snapshotPending anchor frame
-     * can never displace a real snapshot.
-     */
-    const deferEncSnapshot = (roomId: string, msg: Record<string, unknown>) => {
-      const entry = roomCryptoEntryOf(roomId)
-      const held = entry.deferred
-      const heldCount = held?.snapshot && Array.isArray(held.snapshot.messages) ? held.snapshot.messages.length : -1
-      const thisCount = Array.isArray(msg.messages) ? msg.messages.length : 0
-      if (held?.snapshot && thisCount < heldCount) return
-      entry.deferred = { snapshot: msg, events: held?.events ?? [] }
-    }
-
-    /**
-     * Hold one room event behind the same pending grant (arrival order
-     * preserved). The queue is capped: past the cap the oldest streaming
-     * delta is dropped (a later delta / the message_end supersedes it);
-     * if no delta can be dropped the incoming frame is dropped instead
-     * -- the seq gap it leaves makes the event step resync from the
-     * relay's authoritative snapshot, so nothing settles wrong.
-     */
-    const deferEncRoomEvent = (roomId: string, msg: Record<string, unknown>) => {
-      const entry = roomCryptoEntryOf(roomId)
-      if (!entry.deferred) entry.deferred = { snapshot: null, events: [] }
-      const events = entry.deferred.events
-      if (events.length >= DEFERRED_EVENT_CAP) {
-        const deltaAt = events.findIndex((frame) => isRecord(frame.event) && frame.event.type === "message_update")
-        if (deltaAt < 0) return
-        events.splice(deltaAt, 1)
-      }
-      events.push(msg)
-    }
-
-    /**
-     * Replay a room's held frames, in order, through the normal chain.
-     * Called when a key may newly resolve: a frame that settles with a
-     * key, an accepted ACK grant, and the identity-state effect that
-     * fires when an ACK lands by any path. Re-deferral during the drain
-     * (grant still not usable for this room) simply rebuilds the held
-     * set; the finally-pass re-drains once more if the key resolved
-     * mid-drain after an early frame had already re-deferred.
-     */
     const drainDeferredCrypto = (roomId: string) => {
       const entry = roomCryptoEntryOf(roomId)
       if (entry.drainingDeferred) return
@@ -2827,8 +2058,6 @@ export function useRelay() {
       })
     }
 
-    // The identity effect (component scope) drains held rooms whenever an
-    // ACK lands; connect owns the processors, so it publishes the hook.
     cryptoDrainRef.current = () => {
       for (const id of roomCryptoRef.current.keys()) drainDeferredCrypto(id)
     }
@@ -2839,8 +2068,6 @@ export function useRelay() {
       if (!roomId) return
       const key = await awaitRoomKey(roomId, false)
       if (!key && roomCryptoEntryOf(roomId).status === "waiting-ack") {
-        // Grant pending: hold the frame (the room shows the one calm
-        // waiting state) instead of a screen of per-message errors.
         deferEncSnapshot(roomId, msg)
         wakeRoomKeyWaiters(roomId)
         return
@@ -2849,40 +2076,28 @@ export function useRelay() {
       const raw = Array.isArray(msg.messages) ? msg.messages : []
       const { messages, failures } = await decryptSnapshotMessages(key, raw)
       noteDecryptFailures(roomId, failures)
-      // Wake any live events parked on this room's key (they re-resolve it
-      // from the cache); done even when the snapshot itself carried no
-      // keyInfo, so the chain can never stall on a missing wrap.
       wakeRoomKeyWaiters(roomId)
       if (roomRef.current !== roomId) return
       processSnapshotFrame(msg, messages)
     }
 
-    /** Enc room_event: decrypt the payload, then run the shared event step. A dropped delta settles via message_end. */
+    /** Enc room_event: decrypt message / E2EE shell_output / dialog payloads on the per-room chain. */
     const processEncRoomEvent = async (msg: Record<string, unknown>): Promise<void> => {
       const roomId = typeof msg.room === "string" ? msg.room : roomRef.current
       if (!roomId) return
       const rawEvent = isRecord(msg.event) ? msg.event : {}
       const key = await awaitRoomKey(roomId, true)
       if (!key && roomCryptoEntryOf(roomId).status === "waiting-ack" && !isKeylessDeliveryReceipt(rawEvent)) {
-        // Same hold as the snapshot: a live event must not settle its
-        // sealed fields as placeholders while a grant is still pending.
-        // Delivery receipts are the one exception (B-2): they carry
-        // nothing the key could open and have no seq, and they are the
-        // only signal that settles this viewer's own bubbles -- holding
-        // them would leave every message sent into a keyless room stuck
-        // at "sending" even after the device confirmed delivery.
         deferEncRoomEvent(roomId, msg)
         return
       }
       if (key) drainDeferredCrypto(roomId)
-      const { event, failures, drop } = await decryptRoomEvent(key, rawEvent)
+      const shellDec = await decryptShellOutputEvent(key, rawEvent)
+      noteDecryptFailures(roomId, shellDec.failures)
+      if (shellDec.drop) return
+      const { event, failures, drop } = await decryptRoomEvent(key, shellDec.event)
       noteDecryptFailures(roomId, failures)
       if (drop) return
-      // (b+) dialog-family events ride the same chain: resolveDialogEvent
-      // opens textEnc / messageEnc under the room key and titleEnc under
-      // the ACK, or degrades the card honestly (sealedBlocked). The
-      // blocked flavour follows the room crypto status: still waiting on
-      // the account key vs. a key that will never open it.
       const core = identityCoreRef.current ?? (await ensureIdentityReady())
       const ackKey = core?.ackCryptoKey(core.accountId()) ?? null
       const blockedReason = roomCryptoEntryOf(roomId).status === "waiting-ack" ? "waiting" : "failed"
@@ -2922,6 +2137,15 @@ export function useRelay() {
           const info = serverInfo(msg)
           serverRef.current = info
           setServer(info)
+          const activeCustom = readActiveRelayUrl()
+          if (activeCustom) {
+            const nextList = saveServerProfile({
+              url: activeCustom,
+              name: info.serverName || undefined,
+              token: authModeRef.current === "token" ? tokenRef.current || undefined : undefined,
+            })
+            setSavedServers(nextList)
+          }
           // Viewer identity post-auth (crypto Phase 2, design 3.2/3.5): once
           // per key-authed connection -- learn the account binding when the
           // relay states it, then either report our ACK fingerprint for the
@@ -3088,115 +2312,50 @@ export function useRelay() {
         }
         return
       }
-      // Viewer key auth, second move (crypto Phase 2): sign the relay nonce
-      // with the VIK and answer. A local signing failure closes the attempt;
-      // this socket never re-enters as a token attempt.
       if (type === "auth_challenge") {
-        if (authModeRef.current === "key" && !authedRef.current) {
-          const core = identityCoreRef.current
-          const nonce = typeof msg.nonce === "string" ? msg.nonce : ""
-          void (async () => {
-            const sig = core ? await core.answerChallenge(nonce) : null
-            if (wsRef.current !== ws) return
-            if (sig) {
-              try {
-                ws.send(JSON.stringify(authResponseFrame(sig)))
-              } catch {
-                /* the close path handles a dead socket */
-              }
-              return
-            }
-            if (core) {
-              core.noteAuthFailure("auth_failed")
-              keyAuthBlockedFpRef.current = core.snapshot().keyFp
-              syncIdentityState()
-            }
-            setAuthError("观看端密钥签名失败，已停止本次密钥登录（不会改用令牌回退）")
-            try {
-              ws.close()
-            } catch {
-              /* already closed */
-            }
-          })()
-        }
+        handleAuthChallengeFrame({
+          ws,
+          wsRef,
+          authMode: authModeRef.current,
+          authed: authedRef.current,
+          core: identityCoreRef.current,
+          msg,
+          keyAuthBlockedFpRef,
+          syncIdentityState,
+          setAuthError,
+        })
         return
       }
-      // ACK delivery addressed to this viewer (crypto Phase 2, design 3.2):
-      // the relay stamped from/fromBoxPub from the granter's roster row.
-      // Unwrap with the VBK and store; a bad grant is dropped, never applied.
       if (type === "content_key_grant") {
-        const core = identityCoreRef.current
-        if (core && authedRef.current) {
-          const blob =
-            msg.blob && typeof msg.blob === "object" && !Array.isArray(msg.blob)
-              ? (msg.blob as { nonce?: unknown; ct?: unknown })
-              : { nonce: msg.nonce, ct: msg.ct }
-          const grant = {
-            to: typeof msg.to === "string" ? msg.to : undefined,
-            from: typeof msg.from === "string" ? msg.from : "",
-            fromBoxPub:
-              typeof msg.fromBoxPub === "string"
-                ? msg.fromBoxPub
-                : typeof (msg as Record<string, unknown>).boxPub === "string"
-                  ? ((msg as Record<string, unknown>).boxPub as string)
-                  : "",
-            accountId: typeof msg.accountId === "string" ? msg.accountId : undefined,
-            blob,
-          }
-          void core.acceptAckGrant(grant).then((accepted) => {
-            syncIdentityState()
-            if (!accepted) return
-            // Rooms opened ahead of this grant hold their frames back
-            // (RoomCryptoEntry.deferred): replay them now that the key
-            // can resolve. The identity effect drains on the same event;
-            // doing it here too keeps the heal immediate, not effect-paced.
+        handleContentKeyGrantFrame({
+          ws,
+          wsRef,
+          authed: authedRef.current,
+          core: identityCoreRef.current,
+          msg,
+          syncIdentityState,
+          drainAllDeferred: () => {
             for (const id of roomCryptoRef.current.keys()) drainDeferredCrypto(id)
-            setNotice({ text: "已收到账号内容钥（ACK）：本机现在持有内容钥。", tone: "warn" })
-            // Report the new fingerprint so the relay reconciliation can converge.
-            const fp = core.ackFpFor(core.accountId())
-            if (fp && wsRef.current === ws) {
-              try {
-                ws.send(JSON.stringify(ackReportFrame(fp)))
-              } catch {
-                /* the close path handles a dead socket */
-              }
-            }
-          })
-        }
+          },
+          setNotice,
+          sendAckReport: (fp) => {
+            try { ws.send(JSON.stringify(ackReportFrame(fp))) } catch {}
+          },
+        })
         return
       }
-      // Another keyed end asks for the ACK (crypto Phase 2, design 3.2):
-      // answer with a grant wrapped to the requester's box key when this
-      // viewer holds the ACK. The relay stamped from/fromBoxPub already.
       if (type === "content_key_request") {
-        const core = identityCoreRef.current
-        if (core && authedRef.current) {
-          const fromFp = typeof msg.from === "string" ? msg.from : ""
-          const fromBoxPub = typeof msg.fromBoxPub === "string" ? msg.fromBoxPub : ""
-          const account = typeof msg.accountId === "string" && msg.accountId ? msg.accountId : core.accountId()
-          if (fromFp && fromBoxPub && fromFp !== core.snapshot().keyFp) {
-            void core.wrapAckGrant(account, fromFp, fromBoxPub).then((blob) => {
-              if (blob && wsRef.current === ws) {
-                try {
-                  ws.send(JSON.stringify(contentKeyGrantFrame({ to: fromFp, blob })))
-                } catch {
-                  /* the close path handles a dead socket */
-                }
-              }
-            })
-          }
-        }
+        handleContentKeyRequestFrame({
+          ws,
+          wsRef,
+          authed: authedRef.current,
+          core: identityCoreRef.current,
+          msg,
+        })
         return
       }
-      // Viewer roster reply (crypto Phase 2): routed by the echoed request
-      // id to the transport waiter that list_viewers is blocked on.
       if (type === "viewer_list") {
-        const waiter = typeof msg.id === "string" ? viewerListWaitersRef.current.get(msg.id) : undefined
-        if (waiter) {
-          viewerListWaitersRef.current.delete(msg.id as string)
-          window.clearTimeout(waiter.timer)
-          waiter.resolve(Array.isArray(msg.viewers) ? msg.viewers : [])
-        }
+        handleViewerListFrame(msg, viewerListWaitersRef.current)
         return
       }
       if (type === "room_list") {
@@ -3286,39 +2445,31 @@ export function useRelay() {
           }
           return
         }
-        // 同 cwd 可能出现多个在线房间（同目录开两个 pi）。优先挑预期 roomId，其次挑"上次列表里没有的新房间"，
-        // 并在订阅后用 get_state.sessionFile 校验目标；不一致就提示让用户自己选，
-        // 而不是静默展示一个错会话的历史。
-        const cwd = current?.cwd || previous?.cwd
-        const candidates = list.filter((room) => room.online && !!cwd && samePath(room.cwd, cwd, devicePlatformOf(devicesRef.current, roomDeviceId(room))) && room.id !== roomRef.current)
-        // 只有一个候选 = 没有"选错"风险：哪怕它是之前见过的房间（切回旧会话）也直接跟随。
-        // knownRoomIds 只在"多个候选"时用于区分谁是真新房——否则切回旧会话永远跟不上，
-        // 界面会卡在已离线的旧房间上（房间 id 就是 sessionId，会反复重现）。
-        if (pendingSwitchRef.current && expectedRoomId.current) {
+        const switchDecision = pickAutoSwitchRoom({
+          list,
+          devices: devicesRef.current,
+          currentRoomId: roomRef.current,
+          cwd: current?.cwd || previous?.cwd,
+          pendingSwitch: pendingSwitchRef.current,
+          expectedRoomId: expectedRoomId.current,
+          expectedSessionFile: expectedSessionFile.current,
+          knownRoomIds: knownRoomIds.current,
+        })
+        if (switchDecision.kind === "wait-offline") {
           if (current) scheduleOffline(current.id)
           return
         }
-        const allowKnownSole = !pendingSwitchRef.current || !!expectedSessionFile.current
-        const expected = expectedRoomId.current ? candidates.find((room) => room.id === expectedRoomId.current) : undefined
-        const sole = allowKnownSole && candidates.length === 1 ? candidates[0] : undefined
-        const fresh = candidates.find((room) => !knownRoomIds.current.has(room.id))
-        if (pendingSwitchRef.current && !expected && !fresh && !sole) {
-          if (current) scheduleOffline(current.id)
+        if (switchDecision.kind === "ambiguous") {
+          expectedSessionFile.current = null
+          expectedRoomId.current = null
+          pendingSwitchRef.current = false
+          setNotice({ text: "检测到多个在线会话，请手动选择要看的那个。", tone: "warn" })
           return
         }
-        const switched = expected || sole || fresh || (expectedSessionFile.current ? candidates.find((room) => room.id !== roomRef.current) : undefined)
-        if (switched) {
-          knownRoomIds.current.add(switched.id)
+        if (switchDecision.kind === "switch") {
+          knownRoomIds.current.add(switchDecision.room.id)
           capGrowingSet(knownRoomIds.current, KNOWN_ROOM_IDS_MAX)
-          if (candidates.length > 1 && !expected && !fresh && !sole) {
-            // 这一步不订阅、不校验：把预期目标作废，否则 clearRoom 守卫会长期失效
-            expectedSessionFile.current = null
-            expectedRoomId.current = null
-            pendingSwitchRef.current = false
-            setNotice({ text: "检测到多个在线会话，请手动选择要看的那个。", tone: "warn" })
-            return
-          }
-          completeRoomSwitch(switched)
+          completeRoomSwitch(switchDecision.room)
           return
         }
         if (current) {
@@ -3382,19 +2533,10 @@ export function useRelay() {
         const deviceId = typeof msg.deviceId === "string" ? msg.deviceId : ""
         const session = msg.session as ArchiveSession | undefined
         if (deviceId && session && typeof session.id === "string" && Array.isArray(session.messages)) {
-          // Crypto Phase 3: a sealed archive (whole-blob ct, per-message
-          // ct, or an envelope firstMessage) is decrypted first and only
-          // the decrypted session enters the cache -- ciphertext must
-          // never reach the archive view as if it were text.
-          const sealed =
-            (session.enc === 1 && typeof session.ct === "string") ||
-            session.messages.some((m) => m.enc === 1 && typeof m.ct === "string") ||
-            firstMessageEncOf(session.firstMessage) !== null
-          if (sealed) {
+          if (isSealedArchiveSession(session)) {
             void decryptAndStoreArchive(deviceId, session)
             return
           }
-          // LRU 上限（UI·relay 中-4）：点开过的归档正文不会无限常驻，最旧的最多留 32 份。
           rememberSessionArchive(archivesRef.current, `${deviceId}\n${session.id}`, session)
           setArchiveTick((n) => n + 1)
         }
@@ -3482,14 +2624,8 @@ export function useRelay() {
           setNotice({ text: "这个会话已经不存在，已切换到其他会话。", tone: "warn" })
           return
         }
-        // ACK fingerprint divergence (crypto Phase 2, design 3.5): the relay
-        // warns every reporting end while the account's ends disagree. The
-        // frame lists the conflicting fingerprints; the ACK itself is never
-        // part of it. Not an id-bearing command error -- handle it here
-        // instead of letting it fall through to the generic notice.
         if (code === "key_mismatch") {
-          const fps = Array.isArray(msg.ackFps) ? msg.ackFps.filter((fp): fp is string => typeof fp === "string") : []
-          identityCoreRef.current?.noteKeyMismatch(fps.length > 1 ? fps : null)
+          identityCoreRef.current?.noteKeyMismatch(parseKeyMismatchFps(msg.ackFps))
           syncIdentityState()
           setNotice({ text: "内容钥指纹对不上：账号里各端持有的 ACK 不一致，请核对各端的备份与导入。", tone: "warn" })
           return
@@ -3548,26 +2684,14 @@ export function useRelay() {
         }
         return
       }
-      // 房间等待摘要（P9 A，room.dialogs）：与 room_attention 一样是别房信号，必须在
-      // 房间过滤之前处理。每帧是这个房间的全量摘要，整个替换、不做增量；解析复用
-      // parseRooms（校验规则只有 devices.ts 一份），房间不在名册里时只更新已有条目。
       if (type === "room_waiting") {
         const waitingRoom = typeof msg.room === "string" ? msg.room : ""
         if (!waitingRoom) return
-        const [patched] = parseRooms([{ id: waitingRoom, online: true, waiting: msg.waiting, waitingPrompt: msg.waitingPrompt }])
-        const next = roomsRef.current.map((room) =>
-          room.id === waitingRoom
-            ? { ...room, waiting: patched?.waiting ?? [], waitingPrompt: patched?.waitingPrompt ?? null }
-            : room,
-        )
+        const next = patchRoomWaiting(roomsRef.current, waitingRoom, msg.waiting, msg.waitingPrompt)
         roomsRef.current = next
         setRooms(next)
         return
       }
-      // 收件箱账本增量（D-§1）：与 room_attention 一样是全局信号，必须在房间过滤之前处理。
-      // upserts 并入本地副本并把 turn 条目作种子补追踪器；removed 的 turn 条目按 key 里的
-      // 时刻与追踪器记录比对——不新于记录才 forget（别端清掉的是同一份落定；本地若已有
-      // 更新的实时边沿记录，不能被旧清账误伤）。
       if (type === "inbox_update") {
         const upserts = parseInboxEntries(msg.upserts)
         const removed = Array.isArray(msg.removed) ? msg.removed.filter((k): k is string => typeof k === "string") : []
@@ -3579,19 +2703,12 @@ export function useRelay() {
         if (upserts.length) {
           commitRoomTurnTracker(seedRoomTurnEnds(roomTurnTrackerRef.current, inboxTurnSeedsOf(upserts), roomRef.current))
         }
-        for (const key of removed) {
-          if (!key.startsWith("turn:")) continue
-          const cut = key.lastIndexOf(":")
-          const at = cut > 0 ? Number(key.slice(cut + 1)) : NaN
-          const roomId = cut > 0 ? key.slice("turn:".length, cut) : ""
-          if (!roomId || !Number.isFinite(at)) continue
-          const prev = roomTurnTrackerRef.current.ends.get(roomId)
-          if (prev && prev.at <= at) commitRoomTurnTracker(forgetRoomTurnEnd(roomTurnTrackerRef.current, roomId))
+        for (const { roomId: turnRoomId, at } of parseRemovedTurnKeys(removed)) {
+          const prev = roomTurnTrackerRef.current.ends.get(turnRoomId)
+          if (prev && prev.at <= at) commitRoomTurnTracker(forgetRoomTurnEnd(roomTurnTrackerRef.current, turnRoomId))
         }
         return
       }
-      // 定时排期增量（D-§3）：单房全量替换该房的排期桶；与 inbox_update 一样是全局
-      // 信号，必须在房间过滤之前处理（别房排期到点/失败也要同步进副本）。
       if (type === "schedule_update") {
         const roomId = typeof msg.room === "string" ? msg.room : ""
         if (roomId) {
@@ -3601,12 +2718,10 @@ export function useRelay() {
         }
         return
       }
-      // room_offline 要在房间过滤之前处理：别的房间下线也得更新侧栏里的在线标记
       if (type === "room_offline") {
         const offlineId = String(msg.room || "")
-        setRooms((list) => list.map((room) => (room.id === offlineId ? { ...room, online: false, busy: false } : room)))
-        roomsRef.current = roomsRef.current.map((room) => (room.id === offlineId ? { ...room, online: false, busy: false } : room))
-        // B-1：下线不是跑完——追踪器只落基准、不产落定记录（与紧接着的名册边沿去重靠基准一致）
+        setRooms((list) => patchRoomOffline(list, offlineId))
+        roomsRef.current = patchRoomOffline(roomsRef.current, offlineId)
         commitRoomTurnTracker(trackRoomOfflineEdge(roomTurnTrackerRef.current, offlineId))
         if (offlineId && offlineId !== roomRef.current) return
         setBusy(false)
@@ -3749,6 +2864,10 @@ export function useRelay() {
     // onmessage 闭包里用到 scheduleOffline / cancelOffline / checkSwitchedRoom / completeRoomSwitch / resync：
     // 都是 useCallback 且依赖为空/稳定数组，显式声明不会引起重连抖动。
   }, [scheduleOffline, cancelOffline, checkSwitchedRoom, completeRoomSwitch, resync, sendResync, channel, dispatch, finishTurn, resetTurn])
+
+  useEffect(() => {
+    connectRef.current = connect
+  }, [connect])
 
   function clearRoom() {
     // Room-scoped notices (e.g. the encrypted-room notice) belong to the
@@ -3932,118 +3051,8 @@ export function useRelay() {
     subscribeRef.current = subscribe
   }, [subscribe])
 
-  const sendQuery = useCallback((frame: Record<string, unknown>) => {
-    const ws = wsRef.current
-    if (!ws || ws.readyState !== WebSocket.OPEN) return Promise.reject(new RelayError("offline", "连接不可用"))
-    const id = "q" + (++querySeq.current) + "_" + Math.random().toString(36).slice(2, 8)
-    return new Promise<Record<string, unknown>>((resolve, reject) => {
-      const timer = window.setTimeout(() => {
-        queriesRef.current.delete(id)
-        reject(new RelayError("timeout", COPY.requestTimeout))
-      }, GET_SESSIONS_TIMEOUT_MS)
-      queriesRef.current.set(id, { resolve, reject, timer })
-      try {
-        ws.send(JSON.stringify({ ...frame, id }))
-      } catch {
-        window.clearTimeout(timer)
-        queriesRef.current.delete(id)
-        reject(new RelayError("offline", "发送失败"))
-      }
-    })
-  }, [])
-
-  /* ---- 对话框应答（O2）：开关下达 + 答案发送 + 回执管理 ---- */
+  /* ---- 对话框应答（O2）：开关下达（设备侧开关状态由 useRelaySwitchSync 维护） ---- */
   const legacyStyle = useLegacyStyle()
-
-  /* ---- 设备侧开关同步（model/switchSync 口径）：远程应答与审批门归设备所有。
-   * ext_status 的 switches 是设备真值：到达即对齐基线，并把本地偏好改写成设备值
-   * （设置页显示跟着设备走）；本地值与基线不一致时才下达——那只发生在用户显式
-   * 改动之后，连上/进房本身不再下达，各端本地存值也就不再互相覆盖设备状态。
-   * 旧桥的快照没有 switches：该房间落 legacy 模式（进房/变化即下达，与此前一致）。
-   * The ask_user switch (G1) follows the same device-ownership discipline via a third entry. */
-  const dialogSyncRef = useRef(new Map<string, SwitchSyncEntry>())
-  const gateSyncRef = useRef(new Map<string, SwitchSyncEntry>())
-  const askSyncRef = useRef(new Map<string, SwitchSyncEntry>())
-  // React mirror of the CURRENT room's sync entries, for settings
-  // surfaces: mode "pending" means no device report has arrived yet, so
-  // the local prefs value must not be presented as settled truth;
-  // mode "device" carries the device-reported values.
-  const [switchSyncView, setSwitchSyncView] = useState<SwitchSyncView>(SWITCH_SYNC_PENDING_VIEW)
-  /**
-   * E5: the switch values the latest device report adopted, published
-   * for the app root to dual-write into the PiPrefs copy (the legacy
-   * key is rewritten in noteSwitchReport; the prefs copy goes through
-   * its state owner, act.setPref, the same channel the mobileNav
-   * adoption uses). Deduped by serialized value so repeated identical
-   * reports do not churn the prefs state.
-   */
-  const [adoptedSwitches, setAdoptedSwitches] = useState<AdoptedSwitchValues | null>(null)
-  const adoptedSwitchesSigRef = useRef("")
-  const refreshSwitchSyncView = (room: string | null) => {
-    setSwitchSyncView(
-      room
-        ? switchSyncViewFromEntries(dialogSyncRef.current.get(room), gateSyncRef.current.get(room), askSyncRef.current.get(room))
-        : SWITCH_SYNC_PENDING_VIEW,
-    )
-  }
-  const readLegacyRaw = () => {
-    try {
-      return window.localStorage.getItem(LEGACY_STYLE_KEY)
-    } catch {
-      return null
-    }
-  }
-  const noteSwitchReport = (room: string, event: unknown) => {
-    if (!room) return
-    const switches = extStatusSwitchesOf(event as { switches?: unknown })
-    // switches 字段在场但不合法 = 坏帧：整份报告忽略；字段根本不在场才是旧桥（落 legacy）。
-    if (switches === null && event !== null && typeof event === "object" && "switches" in (event as Record<string, unknown>)) return
-    // E5: the values this report adopts, collected per switch for the
-    // prefs dual-write (published below). A field is collected only
-    // when its fold adopted -- an in-flight push stays protected.
-    const adopted: AdoptedSwitchValues = {}
-    {
-      const entry = dialogSyncRef.current.get(room) ?? switchSyncEntryInit()
-      const next = switchSyncOnReport(entry, switches ? String(switches.dialogRemoteAnswer) : null, String(legacyStyleOf(readLegacyRaw()).dialogRemoteAnswer))
-      dialogSyncRef.current.set(room, next.entry)
-      if (next.adopt !== null && switches) adopted.dialogRemoteAnswer = switches.dialogRemoteAnswer
-      if (next.adopt !== null && switches && legacyStyleOf(readLegacyRaw()).dialogRemoteAnswer !== switches.dialogRemoteAnswer) {
-        saveLegacyStyle({ dialogRemoteAnswer: switches.dialogRemoteAnswer })
-      }
-    }
-    {
-      const entry = gateSyncRef.current.get(room) ?? switchSyncEntryInit()
-      const cur = askGatePrefsOf(readLegacyRaw())
-      const next = switchSyncOnReport(entry, switches ? String(switches.approvalGate.enabled) + "|" + switches.approvalGate.tier : null, String(cur.approvalGateEnabled) + "|" + cur.approvalGateTier)
-      gateSyncRef.current.set(room, next.entry)
-      if (next.adopt !== null && switches) {
-        adopted.approvalGateEnabled = switches.approvalGate.enabled
-        adopted.approvalGateTier = switches.approvalGate.tier
-      }
-      if (next.adopt !== null && switches) {
-        if (cur.approvalGateEnabled !== switches.approvalGate.enabled || cur.approvalGateTier !== switches.approvalGate.tier) {
-          saveLegacyStyle({ approvalGateEnabled: switches.approvalGate.enabled, approvalGateTier: switches.approvalGate.tier as PiApprovalGateTier })
-        }
-      }
-    }
-    {
-      const entry = askSyncRef.current.get(room) ?? switchSyncEntryInit()
-      const next = switchSyncOnReport(entry, switches ? String(switches.askUserEnabled) : null, String(askGatePrefsOf(readLegacyRaw()).askUserEnabled))
-      askSyncRef.current.set(room, next.entry)
-      if (next.adopt !== null && switches) adopted.askUserEnabled = switches.askUserEnabled
-      if (next.adopt !== null && switches && askGatePrefsOf(readLegacyRaw()).askUserEnabled !== switches.askUserEnabled) {
-        saveLegacyStyle({ askUserEnabled: switches.askUserEnabled })
-      }
-    }
-    if (switches && Object.keys(adopted).length) {
-      const sig = JSON.stringify(adopted)
-      if (sig !== adoptedSwitchesSigRef.current) {
-        adoptedSwitchesSigRef.current = sig
-        setAdoptedSwitches(adopted)
-      }
-    }
-    if (room === roomRef.current) refreshSwitchSyncView(room)
-  }
 
   // 开关下达（定版通道：UI → relay 命令帧 → 桥）：只在本地值偏离基线时发（用户显式
   // 改动）；relay 存当前值，桥重连时由 relay 重下达。extStatus 入依赖：设备报告
@@ -4099,113 +3108,6 @@ export function useRelay() {
       gateSyncRef.current.set(roomId, switchSyncAfterPush(entry, current))
     } catch {}
   }, [authed, roomId, askGate.approvalGateEnabled, askGate.approvalGateTier, extStatus])
-
-  // The settings-facing sync view follows the current room: entries a
-  // room already folded stay valid when the user comes back to it;
-  // a room with no report yet reads as pending.
-  useEffect(() => {
-    refreshSwitchSyncView(roomId)
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [roomId])
-
-
-  /** 发送一份远程答案（先答广播：桥以第一个到达者为准）。结果三态供卡片 phase 用。
-   *  To 版显式带目标房间：收件箱里对别房 confirm 条目原地应答走它（D-§1.5），
-   *  不带房间的 sendDialogAnswer 仍是当前房语义、既有调用方不变。 */
-  const sendDialogAnswerTo = useCallback(
-    (room: string, dialogId: string, answer: DialogAnswer): Promise<DialogAnswerResult> => {
-      if (!room) return Promise.resolve("error")
-      const fail = (): DialogAnswerResult => {
-        pushNotice({ level: "error", title: "答案发送失败，请重试" })
-        return "error"
-      }
-      const run = async (): Promise<DialogAnswerResult> => {
-        // (b+) a dialog that arrived sealed must be answered sealed: the
-        // relay rejects plaintext text for a sealed slot, and the bridge
-        // adjudicates only after opening. The current room's card is the
-        // record of the form; foreign-room inbox answers carry no text
-        // fields, so they never need a key. No key / seal failure fails
-        // the answer honestly -- never a plaintext fallback.
-        const card = room === roomRef.current ? dialogsRef.current.find((item) => item.dialogId === dialogId) : undefined
-        const sealed = card?.sealed === true
-        let sealKey: CryptoKey | null = null
-        if (sealed) {
-          sealKey = await awaitRoomKey(room, false)
-          if (!sealKey) return fail()
-        }
-        const frame = await dialogAnswerFrame({ room, dialogId, answer, sealed, sealKey })
-        if (!frame) return fail()
-        return sendQuery(frame).then(
-          () => "ok" as const,
-          (error: unknown) => {
-            if (errorCode(error) === "dialog_gone") {
-              pushNotice({ level: "info", title: "这个弹窗已被处理" })
-              return "gone" as const
-            }
-            return fail()
-          },
-        )
-      }
-      return run()
-    },
-    [pushNotice, sendQuery],
-  )
-
-  /** 当前房语义的应答（既有调用方走这里）。 */
-  const sendDialogAnswer = useCallback(
-    (dialogId: string, answer: DialogAnswer): Promise<DialogAnswerResult> => sendDialogAnswerTo(roomRef.current, dialogId, answer),
-    [sendDialogAnswerTo],
-  )
-
-  /** 收件箱手动清除（D-§1）：只对 done/error 有效，waiting 由 relay 账本层拒清；
-   *  结果经 inbox_update 广播回各端对齐（含本端），本地不抢先改副本。 */
-  const dismissInbox = useCallback((key: string) => {
-    const ws = wsRef.current
-    if (!ws || ws.readyState !== WebSocket.OPEN || !key) return
-    try {
-      ws.send(JSON.stringify({ type: "inbox_dismiss", key }))
-    } catch {}
-  }, [])
-
-  /** 定时排期创建（D-§3）：绑当前房；走 sendQuery 等回执——校验/上限错误要原样抛给
-   *  创建表单显示。成功后清单经 schedule_update 广播对齐，本地不抢先改副本。 */
-  const createSchedule = useCallback(
-    (input: ScheduleCreateInput): Promise<ScheduleEntry | null> => {
-      const room = roomRef.current
-      if (!room) return Promise.reject(new RelayError("no_room", "还没有打开的会话"))
-      return sendQuery({ type: "schedule_create", roomId: room, ...input }).then((msg) => {
-        const entries = parseScheduleEntries([msg.data])
-        return entries[0] ?? null
-      })
-    },
-    [sendQuery],
-  )
-
-  /** 定时排期取消（D-§3）：结果同样经 schedule_update 对齐；回执失败抛给调用方提示。 */
-  const cancelSchedule = useCallback(
-    (scheduleId: string): Promise<void> => sendQuery({ type: "schedule_cancel", scheduleId }).then(() => undefined),
-    [sendQuery],
-  )
-
-  /**
-   * On-demand full body for one schedule (list entries carry only a
-   * preview): asks the relay for this schedule id via the schedule_text
-   * frame, which the relay answers to this viewer only. Any failure (an
-   * older relay that does not know the frame, a missing schedule) resolves
-   * to null — callers fall back to the preview text.
-   */
-  const fetchScheduleText = useCallback(
-    (scheduleId: string): Promise<string | null> =>
-      sendQuery({ type: "schedule_text", scheduleId }).then(
-        (msg) => parseScheduleTextData(msg.data)?.text ?? null,
-        () => null,
-      ),
-    [sendQuery],
-  )
-
-  const dismissDialogReceipt = useCallback((dialogId: string) => {
-    setDialogReceipts((current) => current.filter((item) => item.dialogId !== dialogId))
-  }, [])
 
   const loadSessions = useCallback((deviceId: string) => {
     if (!deviceId || legacyRef.current) return
@@ -4286,69 +3188,6 @@ export function useRelay() {
   }, [selectedDeviceId])
 
   useEffect(() => {
-    const entries = Object.entries(pendingStarts)
-    if (!entries.length) return
-    const timers = entries.map(([deviceId, pending]) => {
-      const left = SESSION_ONLINE_WATCH_MS - (Date.now() - pending.at)
-      return window.setTimeout(() => {
-        const current = pendingWatchRef.current[deviceId]
-        if (!current || current.at !== pending.at) return
-        resolvedArmingAt.current.delete(pending.at)
-        delete pendingWatchRef.current[deviceId]
-        setPendingStarts((prev) => {
-          if (prev[deviceId]?.at !== pending.at) return prev
-          const next = { ...prev }
-          delete next[deviceId]
-          return next
-        })
-        const queued = lazySendRef.current
-        if (queued && queued.deviceId === deviceId && queued.sessionId === pending.key) {
-          failLazySendRef.current(COPY.watchTimeout, true)
-        } else {
-          setNotice({ text: COPY.watchTimeout, tone: "bad" })
-        }
-      }, Math.max(0, left))
-    })
-    return () => {
-      for (const timer of timers) window.clearTimeout(timer)
-    }
-  }, [pendingStarts])
-
-  /** 立刻重连，不等退避。force：连接看着还开着但已经死了（收不到 onclose），直接换一条新连接 */
-  const reconnect = useCallback((force: boolean) => {
-    if (!tokenRef.current || stopRef.current) return
-    const state = wsRef.current ? wsRef.current.readyState : WebSocket.CLOSED
-    if (state === WebSocket.CONNECTING) return
-    if (state === WebSocket.OPEN && !force) return
-    if (state !== WebSocket.CLOSED) {
-      // 旧连接的 onclose 会被代际守卫挡掉，断线善后在这里做：在飞命令挂起等重连，查询立即失败
-      authedRef.current = false
-      setAuthed(false)
-      channel.disconnected()
-      rejectQueries(new RelayError("offline", "连接已断开"))
-    }
-    backoffRef.current = 1000
-    connect()
-  }, [connect, channel])
-
-  /** 验活：手机切后台、换网络后连接常常已经死了却没有 onclose。发个 ping，一段时间内什么都没收到就换连接 */
-  const probe = useCallback(() => {
-    const ws = wsRef.current
-    if (!ws || ws.readyState !== WebSocket.OPEN || !authedRef.current || probeTimerRef.current) return
-    const sentAt = Date.now()
-    try {
-      ws.send(JSON.stringify({ type: "ping" }))
-    } catch {
-      reconnect(true)
-      return
-    }
-    probeTimerRef.current = window.setTimeout(() => {
-      probeTimerRef.current = null
-      if (wsRef.current === ws && lastRxRef.current < sentAt) reconnect(true)
-    }, PROBE_TIMEOUT_MS)
-  }, [reconnect])
-
-  useEffect(() => {
     if (!token) return
     stopRef.current = false
     connect()
@@ -4402,22 +3241,7 @@ export function useRelay() {
       wsRef.current?.close()
       wsRef.current = null
     }
-  }, [token, connect, cancelOffline, channel, reconnect, probe, clearLazyTimers, clearSendAckTimer])
-
-  const reconnectNow = useCallback(() => reconnect(false), [reconnect])
-
-  const login = useCallback((value: string) => {
-    const next = value.trim()
-    if (!next) {
-      setAuthError("请输入 viewerToken")
-      return
-    }
-    safeStore.set("pi_remote_viewer_token", next)
-    tokenRef.current = next
-    setToken(next)
-    setEverConnected(false)
-    setAuthError("")
-  }, [])
+  }, [token, relayUrl, connect, cancelOffline, channel, reconnect, probe, clearLazyTimers, clearSendAckTimer, rejectQueries])
 
   /** 退出登录：忘掉这台浏览器保存的 token，断开连接、清空界面回到登录页 */
   const logout = useCallback(() => {
@@ -4472,6 +3296,42 @@ export function useRelay() {
     outboxRef.current = EMPTY_OUTBOX
     setOutboxState(EMPTY_OUTBOX)
   }, [clearPendingFiles, clearPendingImages, dispatch, setAdminToken])
+
+  /** 多中转服务器切换（安卓 App / 可选 Web 自定义服务器）：切换地址并重置会话状态，传入 token 则直接连入。 */
+  const switchServer = useCallback(
+    (rawUrl: string, opts?: { token?: string; name?: string }): { ok: true; url: string; host: string } | { ok: false; error: string } => {
+      const parsed = parseRelayInput(rawUrl)
+      if ("error" in parsed) return { ok: false, error: parsed.error }
+      const nextToken = (opts?.token ?? parsed.token ?? "").trim()
+      writeActiveRelayUrl(parsed.wsUrl)
+      const updated = saveServerProfile({
+        url: parsed.wsUrl,
+        name: opts?.name || parsed.name,
+        ...(nextToken ? { token: nextToken } : {}),
+      })
+      setSavedServers(updated)
+      logout()
+      setRelayUrl(parsed.wsUrl)
+      if (nextToken) {
+        safeStore.set("pi_remote_viewer_token", nextToken)
+        tokenRef.current = nextToken
+        setToken(nextToken)
+      }
+      return { ok: true, url: parsed.wsUrl, host: parsed.host }
+    },
+    [logout],
+  )
+
+  const removeSavedServer = useCallback((idOrUrl: string) => {
+    const next = removeServerProfile(idOrUrl)
+    setSavedServers(next)
+  }, [])
+
+  const clearCustomServer = useCallback(() => {
+    writeActiveRelayUrl("")
+    logout()
+    setRelayUrl("")
+  }, [logout])
 
   /**
    * B-3/B-2 round 2: a send command's result is the device's own word at
@@ -4804,11 +3664,6 @@ export function useRelay() {
     }
   }, [channel])
 
-  const notify = useCallback((text: string, tone: "warn" | "bad" = "warn") => {
-    if (!text) setNotice(null)
-    else setNotice({ text, tone })
-  }, [setNotice])
-
   /**
    * fork 之后把分叉消息放回输入框。
    * originRoom 是发起命令时的房间：
@@ -5013,32 +3868,15 @@ export function useRelay() {
     if (hasLocalQueueCid(next.items)) dispatch({ type: "queue-sync", items: next.items })
   }, [dispatch, hasLocalQueueCid])
 
-  /**
-   * queue_get：relay 已按房间缓存并在订阅时补发，这里只给"手动刷新/补偿"用。
-   * 离线或还没选房间时直接返回 null，不发注定失败的请求。
-   */
-  const refreshRemoteQueue = useCallback(async () => {
-    if (!roomRef.current || !onlineRef.current) return null
-    const data = await runCommand("queue_get")
-    const next = parseRemoteQueueState(data)
-    if (next) applyRemoteQueueSnapshot(next)
-    return data
-  }, [applyRemoteQueueSnapshot, runCommand])
-
-  /** queue_get 单条全文（R3-3 第 1 项）：编辑被投影截断的待发条目时按 id 拉全文。
-   *  一次性回包，不落本地队列状态（全文不进状态帧/补发缓存的口径在扩展侧）。
-   *  回包仍带 truncated 或形状不全 → 明确抛错，由卡片呈只读诚实态。
-   *  返回 { text, textHash }：textHash 是这份全文的版本指纹，卡片拿它当缓存基线
-   *  与保存时的 baseHash（C-2/C-8）；老扩展回包没指纹时为 undefined。 */
-  const queueFetchFullText = useCallback(async (id: string) => {
-    const target = String(id || "").trim()
-    if (!target) throw new RelayError("bad_args", "待发消息 id 为空")
-    const data = await runCommand("queue_get", { id: target, full: true })
-    const item = isRecord(data) ? parseRemoteQueueItem(data.item) : null
-    if (!item) throw new RelayError("internal", "全文拉取回包不完整")
-    if (item.truncated) throw new RelayError("payload_too_large", "回包仍是截断文本，未能取得全文")
-    return { text: item.text, textHash: item.textHash }
-  }, [runCommand])
+  const { refreshRemoteQueue, queueFetchFullText, queueSendNow, queueCancel } = useRelayRemoteQueue({
+    commands: { get: "queue_get", send: "queue_send", cancel: "queue_cancel" },
+    roomRef,
+    onlineRef,
+    remoteQueueRef,
+    runCommand,
+    applyRemoteQueueSnapshot,
+    dispatch,
+  })
 
   /** queue_edit：只改 pending 的正文，扩展侧保 id/段位/图片/位次。
    *  baseHash（C-8）：编辑开始时的全文指纹，带上后扩展比对现值，不符回 queue_conflict
@@ -5049,23 +3887,6 @@ export function useRelay() {
     if (!String(text || "").trim()) throw new RelayError("bad_args", "待发消息不能为空")
     return runCommand("queue_edit", { id: target, text, ...(baseHash ? { baseHash } : {}) })
   }, [runCommand])
-
-  /** queue_send：用户明确点“立即发送”，不等回合边界；原段位是 follow_up 也按 steer 立即送达。 */
-  const queueSendNow = useCallback(async (id: string, interrupt = true) => {
-    const target = String(id || "").trim()
-    if (!target) throw new RelayError("bad_args", "待发消息 id 为空")
-    return runCommand("queue_send", { id: target, interrupt })
-  }, [runCommand])
-
-  /** queue_cancel：命令成功后把发送方的乐观气泡一并撤掉；别人删的由 queue-sync 终态兜底。 */
-  const queueCancel = useCallback(async (id: string) => {
-    const target = String(id || "").trim()
-    if (!target) throw new RelayError("bad_args", "待发消息 id 为空")
-    const item = remoteQueueRef.current.items.find((entry) => entry.id === target)
-    const data = await runCommand("queue_cancel", { id: target })
-    if (item?.cid) dispatch({ type: "queue-drop", cid: item.cid })
-    return data
-  }, [dispatch, runCommand])
 
   /** 切换选择/设备/主动放弃时调用：队列立刻作废，旧启动即使完成也不自动打开、不发送。 */
   const cancelLazySend = useCallback((_restore = false) => {
@@ -5124,25 +3945,7 @@ export function useRelay() {
     clearLazyTimers()
     if (lazyPendingModelRef.current?.sessionId !== row.id) lazyPendingModelRef.current = null
     const known = (sessionsByDeviceRef.current[device.id] ?? []).find((s) => s.id === row.id)
-    const path = row.path || known?.path
-    const cwd = row.cwd || known?.cwd || ""
-    const firstMessage = row.firstMessage || known?.firstMessage || undefined
-    const listed: ListedSession =
-      "openable" in row && "title" in row
-        ? { ...row, ...(path ? { path } : {}), cwd, ...(firstMessage ? { firstMessage } : {}) }
-        : {
-            id: row.id,
-            title: sessionTitleOf({ name: row.name ?? known?.name, firstMessage, cwd }),
-            ...(firstMessage ? { firstMessage } : {}),
-            ...(path ? { path } : {}),
-            cwd,
-            online: false,
-            busy: false,
-            viewers: 0,
-            messageCount: row.messageCount ?? known?.messageCount ?? 0,
-            updatedAt: row.updatedAt ?? known?.updatedAt ?? Date.now(),
-            openable: false,
-          }
+    const listed = buildListedSession(row, known)
     const selection: LazySelection = { ...listed, deviceId: device.id }
     setLazySelection(selection)
     setSelectionNonce((n) => n + 1)
@@ -5238,12 +4041,7 @@ export function useRelay() {
     if (!row) return
     // B1：写文件类命令（改名 / 冷 fork）的回包也可能晚于 purge 落地；已 purge 的会话不写回清单
     if (purgedIdsOf(purgedSessionsRef.current, deviceId)?.has(row.id)) return
-    setSessionsByDevice((prev) => {
-      const list = prev[deviceId] || []
-      const next = list.some((item) => item.id === row.id) ? list.map((item) => (item.id === row.id ? row : item)) : [...list, row]
-      next.sort((a, b) => (b.updatedAt || 0) - (a.updatedAt || 0))
-      return { ...prev, [deviceId]: next }
-    })
+    setSessionsByDevice((prev) => ({ ...prev, [deviceId]: upsertSortedSessionRow(prev[deviceId], row) }))
   }, [])
 
   // 扩展会在写文件后立刻发增量 manifest；稍后补拉一次，让 relay 索引与前端清单完全对齐。
@@ -5255,35 +4053,25 @@ export function useRelay() {
     sessionRefreshTimersRef.current.add(timer)
   }, [])
 
-  /** 删除会话文件（P8 R25）：发给和目标同目录的在线房间（SessionMenuContainer 用 model/sessionMenu.ts 的 sessionDeleteRouteOf 选，
-   *  不一定是当前房间）。扩展只删回答它的那个 pi 自己会话目录里的文件（pi 的会话目录按 cwd 分），所以不能像 runCommand 那样固定发给当前房间。
-   *  扩展确认删掉以后：清单里去掉这一行并稍后补拉；在 localStorage 记下会话 id，它的离线房间从名册里去掉（deletedSessions.ts）。
-   *  扩展的拒绝原样上抛（带协议码），由呈现层改写文案。 */
-  const deleteSessionFile = useCallback(async ({ sessionId, sessionPath, roomId }: { sessionId: string; sessionPath: string; roomId: string }) => {
-    const target = typeof sessionPath === "string" ? sessionPath.trim() : ""
-    if (!target) throw new RelayError("bad_args", "缺少会话路径")
-    if (!authedRef.current) throw new RelayError("offline", "连接已断开，稍后再试")
-    const room = roomId ? roomsRef.current.find((item) => item.id === roomId) : undefined
-    if (!room?.online) throw new RelayError("room_offline", "这个项目里的 pi 已经不在运行了")
-    const data = await channel.command(room.id, "delete_session", { sessionPath: target }, COPY.requestTimeout)
-    // 扩展删完文件才合并发增量 manifest（MANIFEST_COALESCE_MS 之后），马上拉清单可能还是旧的：
-    // 先在本地去掉这一行（同改名 / 冷 fork 的 upsertSessionRow），再稍后补拉一次和 relay 索引对齐
-    const deviceId = roomDeviceId(room)
-    const platform = devicePlatformOf(devicesRef.current, deviceId)
-    setSessionsByDevice((prev) => {
-      const list = prev[deviceId]
-      if (!list) return prev
-      return { ...prev, [deviceId]: list.filter((item) => !samePath(item.path, target, platform)) }
-    })
-    // relay 会把这个会话的离线房间在名册里留到驱逐（默认 6 小时），不记下的话它会以 pi 的标签回到侧栏
-    const rest = withoutDeletedRooms(roomsRef.current, rememberDeletedSession(deletedStorage(), sessionId, Date.now()), roomRef.current || null)
-    if (rest !== roomsRef.current) {
-      roomsRef.current = rest
-      setRooms(rest)
-    }
-    window.setTimeout(() => loadSessionsRef.current(deviceId), 800)
-    return data
-  }, [channel])
+  const { deleteSessionFile, hideSession } = useRelaySessionOps({
+    channel,
+    authedRef,
+    roomRef,
+    roomsRef,
+    devicesRef,
+    setRooms,
+    setSessionsByDevice,
+    loadSessionsRef,
+    pendingStarts,
+    setPendingStarts,
+    pendingWatchRef,
+    onPendingTimeout: (pending) => {
+      resolvedArmingAt.current.delete(pending.at)
+    },
+    lazySendRef,
+    failLazySendRef,
+    setNotice,
+  })
 
   /**
    * 删除会话（P9 B，F-R7）：relay 有 session.purge 能力时走设备级 delete_session——设备确认删除
@@ -5310,63 +4098,6 @@ export function useRelay() {
     [channel, deleteSessionFile],
   )
 
-  /** 仅从当前浏览器侧边栏与清单中移除指定会话，保留设备上的会话文件与记录。 */
-  const hideSession = useCallback(
-    async ({ deviceId, sessionId }: { deviceId?: string; sessionId: string }) => {
-      const id = typeof sessionId === "string" ? sessionId.trim() : ""
-      if (!id) throw new RelayError("bad_args", "缺少会话 id")
-      const hidden = rememberDeletedSession(deletedStorage(), id, Date.now(), HIDDEN_SESSION_TTL_MS)
-      const rest = withoutDeletedRooms(roomsRef.current, hidden, roomRef.current || null)
-      if (rest !== roomsRef.current) {
-        roomsRef.current = rest
-        setRooms(rest)
-      }
-      setSessionsByDevice((prev) => {
-        if (deviceId) {
-          const list = prev[deviceId]
-          if (!list) return prev
-          const kept = withoutDeletedSessions(list, hidden)
-          return kept === list ? prev : { ...prev, [deviceId]: kept }
-        }
-        let changed = false
-        const next: typeof prev = {}
-        for (const [key, list] of Object.entries(prev)) {
-          const kept = list ? withoutDeletedSessions(list, hidden) : list
-          if (kept !== list) changed = true
-          next[key] = kept
-        }
-        return changed ? next : prev
-      })
-      return { status: "hidden" as const }
-    },
-    [],
-  )
-
-  // 别的标签页删了会话（deletedSessions.ts 的记录变了）：这一页的名册和手里的会话清单马上跟着去掉，不等下一份 room_list / get_sessions
-  useEffect(() => {
-    const onStorage = (event: StorageEvent) => {
-      if (event.key !== DELETED_SESSIONS_KEY && event.key !== null) return
-      const deleted = readDeletedSessions(deletedStorage(), Date.now())
-      const rest = withoutDeletedRooms(roomsRef.current, deleted, roomRef.current || null)
-      if (rest !== roomsRef.current) {
-        roomsRef.current = rest
-        setRooms(rest)
-      }
-      setSessionsByDevice((prev) => {
-        let changed = false
-        const next: typeof prev = {}
-        for (const [deviceId, list] of Object.entries(prev)) {
-          const kept = list ? withoutDeletedSessions(list, deleted) : list
-          if (kept !== list) changed = true
-          next[deviceId] = kept
-        }
-        return changed ? next : prev
-      })
-    }
-    window.addEventListener("storage", onStorage)
-    return () => window.removeEventListener("storage", onStorage)
-  }, [])
-
   /** 未载入会话改名：直接追加目标 .jsonl 的 session_info，不要求先载入。 */
   const renameSessionFile = useCallback(async (sessionPath: string, name: string) => {
     const target = typeof sessionPath === "string" ? sessionPath.trim() : ""
@@ -5375,17 +4106,14 @@ export function useRelay() {
     if (!next) throw new RelayError("bad_args", "会话名不能为空")
     const deviceId = requireFileDevice()
     const data = await runDeviceCommand(deviceId, "rename_session_file", { sessionPath: target, name: next })
-    const rec = data && typeof data === "object" && !Array.isArray(data) ? (data as Record<string, unknown>) : {}
-    const actual = typeof rec.name === "string" && rec.name ? rec.name : next
-    const changedId = typeof rec.id === "string" ? rec.id : ""
-    const row = sessionFileRow(rec.session)
+    const { actual, changedId, row } = parseRenameFileReply(data, next)
     if (row) upsertSessionRow(deviceId, { ...row, name: actual })
     else {
       setSessionsByDevice((prev) => {
         const list = prev[deviceId]
         if (!list) return prev
         const platform = devicePlatformOf(devicesRef.current, deviceId)
-        return { ...prev, [deviceId]: list.map((item) => (item.id === changedId || samePath(item.path, target, platform) ? { ...item, name: actual, updatedAt: Date.now() } : item)) }
+        return { ...prev, [deviceId]: applySessionRenameToList(list, changedId, target, actual, platform, Date.now()) }
       })
     }
     setRooms((list) => list.map((room) => (room.id === changedId ? { ...room, label: actual, name: actual } : room)))
@@ -5477,32 +4205,18 @@ export function useRelay() {
 
   /** P10 使用活动：向 relay 请求某设备的 usage.activity.v1 快照（无连接/超时/旧 relay 回诚实空态）。 */
   const usageRequestSeq = useRef(0)
-  const getUsage = useCallback((deviceId: string, opts: { force?: boolean } = {}): Promise<UsageSnapshotFrame> => {
-    const target = typeof deviceId === "string" ? deviceId.trim() : ""
-    const unavailable = (reason: UsageSnapshotFrame["reason"]): UsageSnapshotFrame => ({ type: "usage_snapshot", deviceId: target, available: false, reason })
-    if (!target) return Promise.resolve(unavailable("no_data"))
-    const ws = wsRef.current
-    if (!ws || ws.readyState !== WebSocket.OPEN) return Promise.resolve(unavailable("device_offline"))
-    const requestId = "u" + (++usageRequestSeq.current) + "_" + Math.random().toString(36).slice(2, 8)
-    return new Promise<UsageSnapshotFrame>((resolve) => {
-      const timer = window.setTimeout(() => {
-        queriesRef.current.delete(requestId)
-        resolve(unavailable("timeout"))
-      }, 12000)
-      queriesRef.current.set(requestId, {
-        resolve: (msg) => resolve(msg as unknown as UsageSnapshotFrame),
-        reject: () => resolve(unavailable("unsupported")),
-        timer,
-      })
-      try {
-        ws.send(JSON.stringify({ type: "usage_get", deviceId: target, requestId, ...(opts.force === true ? { force: true } : null) }))
-      } catch {
-        window.clearTimeout(timer)
-        queriesRef.current.delete(requestId)
-        resolve(unavailable("device_offline"))
-      }
-    })
-  }, [])
+  const getUsage = useCallback(
+    (deviceId: string, opts: { force?: boolean } = {}): Promise<UsageSnapshotFrame> =>
+      sendUsageQueryFrame({
+        type: "usage_get",
+        deviceId,
+        force: opts.force,
+        ws: wsRef.current,
+        seqRef: usageRequestSeq,
+        queriesRef,
+      }),
+    [],
+  )
 
   const getFile = useCallback(async (path: string) => {
     const target = typeof path === "string" ? path.trim() : ""
@@ -5552,50 +4266,21 @@ export function useRelay() {
       historyCacheRef.current = cache
     }
     try {
-      /** 取一窗条目；体积超限就对半缩窗重试（扩展的报错文案本身就指了 get_entries 的 limit 这条路）。 */
-      const fetchWindow = async (limit: number): Promise<EntriesResult> => {
-        let lim = Math.max(1, Math.floor(limit))
-        for (let tries = 0; ; tries += 1) {
-          try {
-            const data = await runCommand("get_entries", { limit: lim })
-            const parsed = parseEntriesResult(data)
-            if (!parsed) throw new RelayError("bad_args", "get_entries 回包形状不对，无法补拉")
-            return parsed
-          } catch (error) {
-            if (errorCode(error) === "payload_too_large" && lim > 64 && tries < 3) {
-              lim = Math.floor(lim / 2)
-              continue
-            }
-            throw error
-          }
-        }
-      }
+      const fetchWindow = (limit: number) => fetchHistoryWindow(runCommand, limit)
 
       let cursor = historyCursorRef.current
       let chain: ChainEntry[] | null = null
 
       if (!cursor) {
-        // 首个游标：扩窗 + 转录头部指纹对齐发现
-        const head = headFingerprints(transcriptRef.current.items)
-        if (!head.length) throw new RelayError("bad_args", "当前转录没有可对齐的历史条目")
-        let limit = HISTORY_DISCOVERY_START
-        for (let round = 0; round < 6 && !cursor; round += 1) {
-          const page = await fetchWindow(limit)
-          if (!alive()) return false
-          remember(page)
-          const tail = page.entries[page.entries.length - 1]
-          const seg = chainInWindow(page, page.leafId || entryIdOf(tail))
-          const hit = findAnchor(seg, head)
-          if (hit) {
-            cursor = { entryId: hit.id, index: hit.index }
-            chain = seg
-          } else if (windowStartOf(page) <= 0) {
-            throw new RelayError("bad_args", "转录与本机会话条目对不齐（可能刚切换过分支），重开会话后再试")
-          } else {
-            limit *= 2
-          }
-        }
-        if (!cursor) throw new RelayError("bad_args", "历史太长，暂时定位不到已加载的开头，重开会话后再试")
+        const discovered = await discoverHistoryAnchor({
+          items: transcriptRef.current.items,
+          alive,
+          fetchWindow,
+          remember,
+        })
+        if (!discovered) return false
+        cursor = discovered.cursor
+        chain = discovered.chain
       }
 
       // 以游标切页；本窗切不出可见条目就扩窗重切，直到切出、到根、或扩到上限接受现状
@@ -5759,22 +4444,12 @@ export function useRelay() {
       const data = (await runDeviceCommand(deviceId, "harness_start", args)) as { status?: string; roomId?: string } | null
       if (resolvedArmingAt.current.has(at)) {
         resolvedArmingAt.current.delete(at)
-        setCommandInFlight((prev) => {
-          if (prev[deviceId] !== at) return prev
-          const next = { ...prev }
-          delete next[deviceId]
-          return next
-        })
+        setCommandInFlight((prev) => omitRecordKeyWhen(prev, deviceId, (v) => v === at))
         return { ok: true, roomId: kind === "session" ? key : undefined }
       }
       if (data?.status === "already_running") {
         if (armingRef.current[deviceId]?.at === at) delete armingRef.current[deviceId]
-        setCommandInFlight((prev) => {
-          if (prev[deviceId] !== at) return prev
-          const next = { ...prev }
-          delete next[deviceId]
-          return next
-        })
+        setCommandInFlight((prev) => omitRecordKeyWhen(prev, deviceId, (v) => v === at))
         if (data.roomId) {
           openStarted(String(data.roomId))
           // 按目录新建却撞上已有会话：必须说明“已切到旧会话”，否则 UI 静默回旧会话，
@@ -5790,12 +4465,7 @@ export function useRelay() {
       if (armingRef.current[deviceId]?.at !== at) return { ok: false, error: "启动已取消" }
       pendingWatchRef.current[deviceId] = watch
       delete armingRef.current[deviceId]
-      setCommandInFlight((prev) => {
-        if (prev[deviceId] !== at) return prev
-        const next = { ...prev }
-        delete next[deviceId]
-        return next
-      })
+      setCommandInFlight((prev) => omitRecordKeyWhen(prev, deviceId, (v) => v === at))
       const existing = findStartedRoom(watch, deviceId, roomsRef.current, devicePlatformOf(devicesRef.current, deviceId))
       if (existing) {
         delete pendingWatchRef.current[deviceId]
@@ -5810,18 +4480,8 @@ export function useRelay() {
       // 不清掉会和下次同毫秒的 at 撞上，让那次被误判为"已结案"而永不订阅
       resolvedArmingAt.current.delete(at)
       delete pendingWatchRef.current[deviceId]
-      setCommandInFlight((prev) => {
-        if (prev[deviceId] !== at) return prev
-        const next = { ...prev }
-        delete next[deviceId]
-        return next
-      })
-      setPendingStarts((prev) => {
-        if (prev[deviceId]?.at !== at) return prev
-        const next = { ...prev }
-        delete next[deviceId]
-        return next
-      })
+      setCommandInFlight((prev) => omitRecordKeyWhen(prev, deviceId, (v) => v === at))
+      setPendingStarts((prev) => omitRecordKeyWhen(prev, deviceId, (entry) => entry?.at === at))
       const message = deviceErrorText(error)
       setNotice({ text: message, tone: "bad" })
       return { ok: false, error: message }
@@ -6038,9 +4698,9 @@ export function useRelay() {
     const secret = adminToken.trim()
     if (!adminTokenReady(secret)) throw new RelayError("admin_required", ADMIN_TOKEN_COPY.required)
     const data = await channel.raw(pairCreateFrame(secret), "没有收到配对码，请重试")
-    const rec = data && typeof data === "object" ? (data as { code?: unknown; expiresAt?: unknown }) : {}
-    if (typeof rec.code !== "string" || !rec.code) throw new RelayError("server_error", "服务端没有给出配对码")
-    return { code: rec.code, expiresAt: typeof rec.expiresAt === "number" ? rec.expiresAt : Date.now() + PAIR_CODE_TTL_MS }
+    const parsed = parsePairCreateReply(data)
+    if (!parsed) throw new RelayError("server_error", "服务端没有给出配对码")
+    return parsed
   }, [channel])
 
   /** 撤销设备：必须带管理员令牌；作废它的全部令牌，relay 断开它的窗口和扩展连接，名册随 room_list 更新 */
@@ -6049,20 +4709,6 @@ export function useRelay() {
     const secret = adminToken.trim()
     if (!adminTokenReady(secret)) throw new RelayError("admin_required", ADMIN_TOKEN_COPY.required)
     await channel.raw(deviceRevokeFrame(deviceId, secret), "没有收到回应，撤销结果未知，请看设备列表确认")
-  }, [channel])
-
-  /**
-   * 二维码设备链接第一步（qr-pairing §3.2）：手机扫码落地后按码查待链接设备。
-   * 只查不核销，回包只有非秘密元数据（name / platform / expiresAt / checkDigits），清洗在 relay/pairLink.ts；
-   * 码不对 / 已过期由 relay 回 pair_invalid / pair_expired，旧 relay 回 unknown_type（落地页据此给升级提示）。
-   */
-  const lookupPairLink = useCallback(async (code: string): Promise<PairLookupInfo> => {
-    const data = await channel.raw(pairLookupFrame(code), "没有收到回应，请重试")
-    const info = parsePairLookup(data)
-    // Stash for approvePairLink: a keyed pairing's contentKeyGrant needs the
-    // pending device's box key and fingerprint from this lookup reply.
-    pairLookupStashRef.current = { code, info }
-    return info
   }, [channel])
 
   /**
@@ -6123,105 +4769,7 @@ export function useRelay() {
     return () => window.clearInterval(timer)
   }, [waitingAck, authed, keyedOnlineSig])
 
-  /**
-   * Viewer identity enable (crypto Phase 2, settings surface): generate the
-   * keys and register them via the facade (which uses the transport installed
-   * above), then reconnect so this session switches from token auth to key
-   * auth and the ACK delivery machinery can engage.
-   */
-  const enableViewerIdentity = useCallback(async () => {
-    const state = await viewerIdentityFacade.enable()
-    keyAuthBlockedFpRef.current = null
-    syncIdentityState()
-    reconnect(true)
-    return state
-  }, [reconnect, syncIdentityState])
-
-  /**
-   * Forget the local viewer identity (keys + ACK copies wiped). The roster
-   * row on the relay is a separate concern (revoke from the roster UI);
-   * reconnecting drops this session back to plain token auth.
-   */
-  const disableViewerIdentity = useCallback(async () => {
-    const core = identityCoreRef.current ?? (await ensureIdentityReady())
-    await core?.forget()
-    keyAuthBlockedFpRef.current = null
-    syncIdentityState()
-    reconnect(true)
-  }, [ensureIdentityReady, reconnect, syncIdentityState])
-
-  /** Clear a key-auth rejection block and try key auth again. */
-  const retryViewerIdentityAuth = useCallback(() => {
-    keyAuthBlockedFpRef.current = null
-    reconnect(true)
-  }, [reconnect])
-
   const selectedDevice = devices.find((device) => device.id === selectedDeviceId) ?? null
-  // Encrypted firstMessage previews (crypto Phase 3): substitute the
-  // decrypted text (or the undecryptable label) over the raw preview
-  // before any list building, so titles/previews never see ciphertext.
-  // Rooms/sessions without an enc preview keep their object identity.
-  const previewRooms = useMemo(
-    () =>
-      decryptedPreviews.size
-        ? rooms.map((room) => {
-            let next = room
-            if (room.firstMessageEnc && decryptedPreviews.has(room.firstMessageEnc)) {
-              next = { ...next, firstMessage: decryptedPreviews.get(room.firstMessageEnc) ?? room.firstMessage }
-            }
-            // (b+) sealed summary titles: substitute the opened title
-            // into the waiting entries that carried it as titleEnc
-            // (object identity kept when nothing substitutes).
-            if (room.waiting?.some((waiting) => waiting.titleEnc && decryptedPreviews.has(waiting.titleEnc))) {
-              next = {
-                ...next,
-                waiting: room.waiting.map((waiting) =>
-                  waiting.titleEnc && decryptedPreviews.has(waiting.titleEnc)
-                    ? { ...waiting, title: decryptedPreviews.get(waiting.titleEnc) ?? waiting.title }
-                    : waiting,
-                ),
-              }
-            }
-            if (room.waitingPrompt?.titleEnc && decryptedPreviews.has(room.waitingPrompt.titleEnc)) {
-              next = {
-                ...next,
-                waitingPrompt: { ...room.waitingPrompt, title: decryptedPreviews.get(room.waitingPrompt.titleEnc) ?? room.waitingPrompt.title },
-              }
-            }
-            return next
-          })
-        : rooms,
-    [rooms, decryptedPreviews],
-  )
-  // (b+) the inbox is exposed with opened sealed titles substituted the
-  // same way; the raw state stays the ledger copy (titleEnc intact for
-  // the kick pass and for update diffing).
-  const previewInbox = useMemo(
-    () =>
-      decryptedPreviews.size
-        ? inbox.map((entry) =>
-            entry.titleEnc && decryptedPreviews.has(entry.titleEnc)
-              ? { ...entry, title: decryptedPreviews.get(entry.titleEnc) ?? entry.title }
-              : entry,
-          )
-        : inbox,
-    [inbox, decryptedPreviews],
-  )
-  const previewSessionsByDevice = useMemo(() => {
-    if (!decryptedPreviews.size) return sessionsByDevice
-    let changed = false
-    const next: Record<string, SessionEntry[]> = {}
-    for (const [deviceId, list] of Object.entries(sessionsByDevice)) {
-      next[deviceId] = list.map((session) => {
-        if (session.firstMessageEnc && decryptedPreviews.has(session.firstMessageEnc)) {
-          changed = true
-          return { ...session, firstMessage: decryptedPreviews.get(session.firstMessageEnc) ?? session.firstMessage }
-        }
-        return session
-      })
-    }
-    return changed ? next : sessionsByDevice
-  }, [sessionsByDevice, decryptedPreviews])
   const listedSessions = useMemo(
     () =>
       selectedDevice
@@ -6231,13 +4779,10 @@ export function useRelay() {
   )
   const sessionsTruncated = selectedDeviceId ? !!truncatedByDevice[selectedDeviceId] : false
   const pendingStart = selectedDeviceId ? pendingStarts[selectedDeviceId] ?? null : null
-  const resolvedLazySession = useMemo(() => {
-    if (!lazySession) return null
-    if (lazySession.path) return lazySession
-    const hit = (sessionsByDevice[lazySession.deviceId] ?? []).find((s) => s.id === lazySession.id)
-    if (!hit?.path) return lazySession
-    return { ...lazySession, path: hit.path, cwd: lazySession.cwd || hit.cwd }
-  }, [lazySession, sessionsByDevice])
+  const resolvedLazySession = useMemo(
+    () => resolveLazySessionWithCache(lazySession, sessionsByDevice),
+    [lazySession, sessionsByDevice],
+  )
   /** 只点选未载入会话时，给三套皮肤一个可显示的“合成房间”（不订阅、不启动） */
   const lazyRoom = useMemo(() => (resolvedLazySession ? lazyRoomFromRow(resolvedLazySession) : null), [resolvedLazySession])
   const shownRooms = useMemo(() => withLazyRoom(previewRooms, lazyRoom), [previewRooms, lazyRoom])
@@ -6428,6 +4973,27 @@ export function useRelay() {
     abort,
     runCommand,
     subscribeShellEvents,
+    /** E2EE PTY shell crypto helpers (optional on Relay type so dev fixtures stay compatible). */
+    ...({ encryptShellInput, decryptShellText } as {
+      encryptShellInput?: (roomId: string, data: string) => Promise<string | null>
+      decryptShellText?: (roomId: string, ct: string) => Promise<string | null>
+    }),
+    /** Multi-server relay switching (optional on Relay type for Android App & custom Web endpoints). */
+    ...({
+      relayUrl,
+      relayDisplayHost: relayUrl ? relayDisplayHostFromUrl(relayUrl) : "",
+      savedServers,
+      switchServer,
+      removeSavedServer,
+      clearCustomServer,
+    } as {
+      relayUrl?: string
+      relayDisplayHost?: string
+      savedServers?: readonly RelayServerProfile[]
+      switchServer?: (rawUrl: string, opts?: { token?: string; name?: string }) => { ok: true; url: string; host: string } | { ok: false; error: string }
+      removeSavedServer?: (idOrUrl: string) => void
+      clearCustomServer?: () => void
+    }),
     /** P10 使用活动：usage_get → usage_snapshot（无连接/超时/旧 relay 返回诚实空态）。 */
     getUsage,
     /** P11 身份行：relay 自定的中转服务器名（旧 relay null → UI 回退 hostname） */
@@ -6494,42 +5060,4 @@ export type ShellStreamEvent =
   | { type: "shell_output"; roomId: string; shellId: string; data: string; seq?: number }
   | { type: "shell_exit"; roomId: string; shellId: string; code: number | null; signal: string | null }
 
-/** usage_state 帧载荷（契约 §4.7.1）：pi 终端 footer 的实时数据。
- *  contextUsage.percent 是百分点（100 = 满）；usageByKind 如 cache_warm（非消息用量）；
- *  costByModel 按 provider/model 拆分费用（虚拟模型路由时看物理模型花费）。 */
-export interface UsageState {
-  tokens?: { input?: number; output?: number; cacheRead?: number; cacheWrite?: number; total?: number }
-  cost?: number
-  usageByKind?: Record<string, { count?: number; tokens?: { input?: number; output?: number; cacheRead?: number; cacheWrite?: number; total?: number }; cost?: number }>
-  costByModel?: Record<string, number>
-  contextUsage?: { tokens?: number | null; contextWindow?: number; percent?: number | null } | null
-}
-
 export type Relay = ReturnType<typeof useRelay>
-
-/** 页面头部的状态行（三套皮肤、桌面和手机共用一个口径；运行状态不在这里） */
-export function headerLine(relay: Relay, room: RoomInfo | null): string {
-  if (relay.lazySession && relay.lazySession.id === room?.id && relay.authed && (!relay.selectedDevice || relay.selectedDevice.online)) {
-    return ["待载入", room?.cwd ? cwdLabel(room.cwd) : "", relay.selectedDevice?.name || ""].filter(Boolean).join(" · ")
-  }
-  return headerMeta({
-    room,
-    authed: relay.authed,
-    everConnected: relay.everConnected,
-    online: relay.online,
-    roomDown: relay.roomDown,
-    busy: relay.busy,
-    device: rosterActive(relay) ? relay.selectedDevice : null,
-  }).join(" · ")
-}
-
-function isRecord(value: unknown): value is Record<string, unknown> {
-  return !!value && typeof value === "object" && !Array.isArray(value)
-}
-
-function resultText(result: unknown): string {
-  if (typeof result === "string") return result
-  if (Array.isArray(result)) return textOf(result)
-  if (isRecord(result) && "content" in result) return textOf(result.content)
-  return ""
-}

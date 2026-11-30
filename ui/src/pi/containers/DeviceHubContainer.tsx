@@ -22,8 +22,8 @@ export function DeviceHubContainer(props: PiAppProps & { variant: PiVariant; the
   const { variant, ...app } = props
   const { relay, act } = app
   const p: PiContainerProps = { ...app, variant }
-  const host = relayHostOf(import.meta.env.VITE_RELAY_URL, location)
-  const serverName = sidebarIdentityNameOf(relay.serverName, typeof location === "undefined" ? "" : location.hostname)
+  const host = relayHostOf(relay.relayUrl || import.meta.env.VITE_RELAY_URL, location)
+  const serverName = sidebarIdentityNameOf(relay.serverName, relay.relayDisplayHost || (typeof location === "undefined" ? "" : location.hostname))
 
   const allSessions = useMemo(
     () => sidebarSessionsOf(relay.devices, relay.rooms, relay.sessionsByDevice),

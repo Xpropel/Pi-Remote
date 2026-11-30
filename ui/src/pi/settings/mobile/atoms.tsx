@@ -27,6 +27,7 @@ export function MobilePageBody({ children, page }: { children: ReactNode; page: 
 /** 分组：标题在卡片外，卡片本身是圆角 14 的单列容器。 */
 export function MobileGroup({
   label,
+  headerActions,
   description,
   tooltip,
   footnote,
@@ -35,6 +36,7 @@ export function MobileGroup({
   stacked = false,
 }: {
   label?: string
+  headerActions?: ReactNode
   description?: ReactNode
   tooltip?: string
   footnote?: ReactNode
@@ -46,7 +48,15 @@ export function MobileGroup({
 }) {
   return (
     <section className="sm-group">
-      {label ? (
+      {label && headerActions ? (
+        <div className="sm-group-header">
+          <h2 className="sm-group-label">
+            <SettingsHoverTitle tooltip={tooltip}>{label}</SettingsHoverTitle>
+            <SettingsStatusBadge status={badge} />
+          </h2>
+          <div className="sm-group-actions">{headerActions}</div>
+        </div>
+      ) : label ? (
         <h2 className="sm-group-label">
           <SettingsHoverTitle tooltip={tooltip}>{label}</SettingsHoverTitle>
           <SettingsStatusBadge status={badge} />

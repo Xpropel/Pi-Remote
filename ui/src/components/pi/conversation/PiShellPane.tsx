@@ -1,18 +1,27 @@
-import { useEffect, useRef, useState } from "react"
+import { useCallback, useEffect, useRef, useState, type PointerEvent } from "react"
 import type { ITheme, Terminal as XTerm } from "@xterm/xterm"
 import "./pi-xterm.css"
 import { GhostIconButton } from "@/components/kit"
-import { Check, Copy, Eraser, RotateCcw, Square, Terminal } from "@/components/kit/icons"
+import { Check, Copy, Eraser, Lock, RotateCcw, Square, Terminal } from "@/components/kit/icons"
 import { piCopyText, PI_COPIED_MS } from "./clipboard"
 import { T_SECONDARY, TOUCH_44 } from "./styles"
 import { cn } from "@/lib/utils"
 import type { ShellStreamEvent } from "@/relay/useRelay"
+import {
+  SHELL_TOUCH_KEYS_AFTER_CTRL,
+  SHELL_TOUCH_KEYS_BEFORE_CTRL,
+  applyStickyCtrl,
+} from "@/relay/shellTouchKeys"
+import { nativeHapticTap, nativeReadClipboardText } from "@/platform/android"
 
 export interface PiShellPaneProps {
   roomId: string
   variant: "desktop" | "phone"
   online: boolean
   unloaded?: boolean
+  roomEncrypted?: boolean
+  encryptShellInput?: (roomId: string, data: string) => Promise<string | null>
+  decryptShellText?: (roomId: string, ct: string) => Promise<string | null>
   runCommand: (command: string, args?: Record<string, unknown>) => Promise<unknown>
   subscribeShellEvents: (fn: (ev: ShellStreamEvent) => void) => () => void
   onNotify?: (text: string, tone?: "warn" | "bad") => void
@@ -26,7 +35,9 @@ type ShellOpenResult = {
   cwd: string
   cols: number
   rows: number
-  buffer: string
+  buffer?: string
+  enc?: 1
+  bufferEnc?: string
   seq?: number
   reused?: boolean
 }
@@ -100,16 +111,23 @@ function readTerminalCopyText(term: XTerm): string {
   return lines.join("\n")
 }
 
+const TOUCH_KEY_BASE =
+  "flex h-9 min-w-9 shrink-0 select-none items-center justify-center rounded-(--cw-radius-button) border px-2.5 font-mono text-(length:--cw-text-xs) font-medium transition-colors disabled:opacity-40"
+
 /**
  * Interactive PTY shell pane (zsh / OS default shell on macOS/Linux, PowerShell on Windows).
- * Streams live I/O over existing relay commands + shell_output / shell_exit events, and preserves
- * the running shell session across pane collapse/reopen until the user restarts or switches sessions.
+ * Streams live I/O over existing relay commands + shell_output / shell_exit events, supports
+ * end-to-end encrypted shells on encrypted rooms, renders a mobile touch accessory bar on
+ * phones, and preserves the running shell session across pane collapse/reopen until restart.
  */
 export function PiShellPane({
   roomId,
   variant,
   online,
   unloaded,
+  roomEncrypted = false,
+  encryptShellInput,
+  decryptShellText,
   runCommand,
   subscribeShellEvents,
   onNotify,
@@ -119,21 +137,74 @@ export function PiShellPane({
   const hostRef = useRef<HTMLDivElement | null>(null)
   const termRef = useRef<XTerm | null>(null)
   const shellIdRef = useRef<string | null>(null)
+  const shellEncryptedRef = useRef(false)
+  const inputChainRef = useRef<Promise<void>>(Promise.resolve())
   const resetNextRef = useRef(false)
   const copyTimerRef = useRef<number | undefined>(undefined)
   const phoneRef = useRef(phone)
   phoneRef.current = phone
+  const roomIdRef = useRef(roomId)
+  roomIdRef.current = roomId
   const onNotifyRef = useRef(onNotify)
   onNotifyRef.current = onNotify
+  const encryptShellInputRef = useRef(encryptShellInput)
+  encryptShellInputRef.current = encryptShellInput
+  const decryptShellTextRef = useRef(decryptShellText)
+  decryptShellTextRef.current = decryptShellText
+  const ctrlArmedRef = useRef(false)
 
   const [restartNonce, setRestartNonce] = useState(0)
   const [status, setStatus] = useState<ShellStatus>("connecting")
+  const [shellEncrypted, setShellEncrypted] = useState(false)
+  const [ctrlArmed, setCtrlArmed] = useState(false)
   const [shellMeta, setShellMeta] = useState<{ shell: string; cwd: string; pty: boolean } | null>(null)
   const [exitInfo, setExitInfo] = useState<{ code: number | null; signal: string | null } | null>(null)
   const [errorMsg, setErrorMsg] = useState("")
   const [copied, setCopied] = useState(false)
 
   useEffect(() => () => window.clearTimeout(copyTimerRef.current), [])
+
+  const clearStickyCtrl = useCallback(() => {
+    if (!ctrlArmedRef.current) return
+    ctrlArmedRef.current = false
+    setCtrlArmed(false)
+  }, [])
+
+  const sendShellInput = useCallback(
+    (data: string, sidOverride?: string) => {
+      const sid = sidOverride ?? shellIdRef.current
+      if (!sid || !data) return
+      const activeRoom = roomIdRef.current
+      if (shellEncryptedRef.current) {
+        const encryptor = encryptShellInputRef.current
+        if (!encryptor) {
+          onNotifyRef.current?.("加密终端输入失败：缺少房间内容钥", "bad")
+          return
+        }
+        inputChainRef.current = inputChainRef.current.then(async () => {
+          if (shellIdRef.current !== sid || roomIdRef.current !== activeRoom) return
+          const ct = await encryptor(activeRoom, data)
+          if (!ct) {
+            onNotifyRef.current?.("加密终端输入失败：无法加密输入内容", "bad")
+            return
+          }
+          if (shellIdRef.current !== sid || roomIdRef.current !== activeRoom) return
+          try {
+            await runCommand("shell_input", { shellId: sid, enc: 1, ct })
+          } catch (err: unknown) {
+            const msg = err instanceof Error ? err.message : "终端输入失败"
+            onNotifyRef.current?.(msg, "bad")
+          }
+        })
+        return
+      }
+      void runCommand("shell_input", { shellId: sid, data }).catch((err: unknown) => {
+        const msg = err instanceof Error ? err.message : "终端输入失败"
+        onNotifyRef.current?.(msg, "bad")
+      })
+    },
+    [runCommand],
+  )
 
   useEffect(() => {
     if (!roomId || !online || unloaded) return
@@ -159,12 +230,16 @@ export function PiShellPane({
       } else if (ev.type === "shell_exit") {
         openedShellId = null
         shellIdRef.current = null
+        shellEncryptedRef.current = false
+        setShellEncrypted(false)
+        clearStickyCtrl()
         dataSub?.dispose()
         dataSub = null
         setStatus("exited")
         setExitInfo({ code: ev.code, signal: ev.signal })
-        const label = ev.code !== null ? `code ${ev.code}` : ev.signal ? `signal ${ev.signal}` : "closed"
-        term.write(`\r\n\r\n[Process exited: ${label}]\r\n`)
+        const label = ev.code !== null ? `退出码 ${ev.code}` : ev.signal ? `信号 ${ev.signal}` : "已关闭"
+        const exitLine = `进程已退出：${label}`
+        term.write(`\r\n\r\n[${exitLine}]\r\n`)
       }
     }
 
@@ -183,6 +258,10 @@ export function PiShellPane({
       setExitInfo(null)
       setErrorMsg("")
       shellIdRef.current = null
+      shellEncryptedRef.current = false
+      setShellEncrypted(false)
+      inputChainRef.current = Promise.resolve()
+      clearStickyCtrl()
 
       try {
         const [{ Terminal: XTermCtor }, { FitAddon }] = await Promise.all([
@@ -291,17 +370,55 @@ export function PiShellPane({
         const res = (await runCommand("shell_open", {
           cols: lastCols,
           rows: lastRows,
+          ...(roomEncrypted ? { enc: 1 } : {}),
           ...(shouldReset ? { reset: true } : {}),
         })) as ShellOpenResult
 
         if (disposed || !res || !res.shellId) return
+        const isEncShell = res.enc === 1
+        if (roomEncrypted && !isEncShell) {
+          void runCommand("shell_close", { shellId: res.shellId }).catch(() => {})
+          const msg = "宿主端暂不支持端到端加密交互终端，请升级宿主端扩展"
+          setStatus("error")
+          setErrorMsg(msg)
+          term.write(`\r\n[${msg}]\r\n`)
+          return
+        }
+
+        let initialBuffer = res.buffer || ""
+        if (isEncShell) {
+          initialBuffer = ""
+          if (typeof res.bufferEnc === "string" && res.bufferEnc) {
+            const decryptor = decryptShellTextRef.current
+            if (!decryptor) {
+              const msg = "缺少房间内容钥，无法解密加密终端历史缓冲"
+              setStatus("error")
+              setErrorMsg(msg)
+              term.write(`\r\n[${msg}]\r\n`)
+              return
+            }
+            const plain = await decryptor(roomId, res.bufferEnc)
+            if (disposed) return
+            if (plain === null) {
+              const msg = "解密加密终端历史缓冲失败"
+              setStatus("error")
+              setErrorMsg(msg)
+              term.write(`\r\n[${msg}]\r\n`)
+              return
+            }
+            initialBuffer = plain
+          }
+        }
+
         openedShellId = res.shellId
         shellIdRef.current = res.shellId
+        shellEncryptedRef.current = isEncShell
+        setShellEncrypted(isEncShell)
         term.options.convertEol = !res.pty
         setShellMeta({ shell: res.shell || "shell", cwd: res.cwd || "", pty: !!res.pty })
         setStatus("running")
 
-        if (res.buffer) term.write(res.buffer)
+        if (initialBuffer) term.write(initialBuffer)
         const baseSeq = typeof res.seq === "number" ? res.seq : null
         while (pendingEvents.length > 0) {
           const ev = pendingEvents.shift()
@@ -315,11 +432,13 @@ export function PiShellPane({
         if (openedShellId) {
           dataSub = term.onData((data) => {
             if (disposed || !openedShellId) return
-            void runCommand("shell_input", { shellId: openedShellId, data }).catch((err: unknown) => {
-              if (disposed) return
-              const msg = err instanceof Error ? err.message : "Shell input failed"
-              onNotifyRef.current?.(msg, "bad")
-            })
+            let payload = data
+            if (ctrlArmedRef.current) {
+              ctrlArmedRef.current = false
+              setCtrlArmed(false)
+              payload = applyStickyCtrl(data).out
+            }
+            sendShellInput(payload, openedShellId)
           })
         }
 
@@ -329,10 +448,11 @@ export function PiShellPane({
         })
       } catch (err: unknown) {
         if (disposed) return
-        const msg = err instanceof Error ? err.message : "Failed to start interactive shell"
+        const msg = err instanceof Error ? err.message : "启动交互终端失败"
         setStatus("error")
         setErrorMsg(msg)
-        term?.write(`\r\n[Failed to open shell: ${msg}]\r\n`)
+        const failLine = `打开终端失败：${msg}`
+        term?.write(`\r\n[${failLine}]\r\n`)
       }
     }
 
@@ -348,16 +468,19 @@ export function PiShellPane({
       dataSub?.dispose()
       termRef.current = null
       shellIdRef.current = null
+      shellEncryptedRef.current = false
+      inputChainRef.current = Promise.resolve()
+      clearStickyCtrl()
       term?.dispose()
     }
-  }, [roomId, online, unloaded, restartNonce, runCommand, subscribeShellEvents])
+  }, [roomId, online, unloaded, roomEncrypted, restartNonce, runCommand, subscribeShellEvents, sendShellInput, clearStickyCtrl])
 
   if (unloaded) {
     return (
       <div data-pi-part="shell-pane" data-empty="unloaded" className={cn("flex min-h-0 flex-1 flex-col items-center justify-center px-6 text-center", className)}>
-        <div className="text-(length:--cw-text-md) text-(--cw-text-2)">Session not loaded</div>
+        <div className="text-(length:--cw-text-md) text-(--cw-text-2)">会话未载入</div>
         <div className={cn("mt-1 text-(length:--cw-text-sm)", T_SECONDARY)}>
-          Send a message or load this session first to open an interactive shell
+          先发送一条消息或载入这个会话，再开启交互终端
         </div>
       </div>
     )
@@ -366,9 +489,9 @@ export function PiShellPane({
   if (!online) {
     return (
       <div data-pi-part="shell-pane" data-empty="offline" className={cn("flex min-h-0 flex-1 flex-col items-center justify-center px-6 text-center", className)}>
-        <div className="text-(length:--cw-text-md) text-(--cw-text-2)">Device offline</div>
+        <div className="text-(length:--cw-text-md) text-(--cw-text-2)">设备离线</div>
         <div className={cn("mt-1 text-(length:--cw-text-sm)", T_SECONDARY)}>
-          Connect the host device to open an interactive shell
+          连接宿主设备后即可开启交互终端
         </div>
       </div>
     )
@@ -377,20 +500,71 @@ export function PiShellPane({
   const shellLabel = shellMeta ? `${shellBaseName(shellMeta.shell)}${shellMeta.pty ? " (PTY)" : ""}` : "Shell"
   const statusText =
     status === "connecting"
-      ? "Starting shell…"
+      ? "正在启动终端…"
       : status === "error"
-        ? errorMsg || "Shell error"
+        ? errorMsg || "终端出错"
         : status === "exited"
-          ? `${shellLabel} · Exited${exitInfo?.code !== null && exitInfo?.code !== undefined ? ` (${exitInfo.code})` : ""}`
+          ? exitInfo?.code !== null && exitInfo?.code !== undefined
+            ? `${shellLabel} · 已退出（${exitInfo.code}）`
+            : `${shellLabel} · 已退出`
           : shellMeta?.cwd
             ? `${shellLabel} · ${shellMeta.cwd}`
             : shellLabel
 
   const onSigint = () => {
-    const sid = shellIdRef.current
-    if (!sid || status !== "running") return
-    void runCommand("shell_input", { shellId: sid, data: "\x03" }).catch(() => {})
+    if (!shellIdRef.current || status !== "running") return
+    clearStickyCtrl()
+    sendShellInput("\x03")
     termRef.current?.focus()
+  }
+
+  const onTouchKey = (data: string) => {
+    if (!shellIdRef.current || status !== "running") return
+    void nativeHapticTap()
+    clearStickyCtrl()
+    sendShellInput(data)
+    termRef.current?.focus()
+  }
+
+  const onToggleCtrl = () => {
+    if (status !== "running") return
+    void nativeHapticTap()
+    const next = !ctrlArmedRef.current
+    ctrlArmedRef.current = next
+    setCtrlArmed(next)
+    termRef.current?.focus()
+  }
+
+  const onPasteTouch = () => {
+    if (!shellIdRef.current || status !== "running") return
+    void nativeHapticTap()
+    const deliver = (text: string) => {
+      if (!text || !shellIdRef.current) return
+      clearStickyCtrl()
+      if (termRef.current) termRef.current.paste(text)
+      else sendShellInput(text)
+      termRef.current?.focus()
+    }
+    void nativeReadClipboardText().then((nativeText) => {
+      if (nativeText !== null) {
+        if (nativeText) deliver(nativeText)
+        else termRef.current?.focus()
+        return
+      }
+      const readText = typeof navigator !== "undefined" ? navigator.clipboard?.readText : undefined
+      if (typeof readText !== "function") {
+        onNotifyRef.current?.("无法读取剪贴板，请长按终端手动粘贴", "warn")
+        termRef.current?.focus()
+        return
+      }
+      void readText.call(navigator.clipboard).then(
+        (text) => deliver(text),
+        () => {
+          onNotifyRef.current?.("无法读取剪贴板，请长按终端手动粘贴", "warn")
+          termRef.current?.focus()
+        },
+      )
+    })
   }
 
   const onClear = () => {
@@ -408,7 +582,7 @@ export function PiShellPane({
     if (!text) return
     void piCopyText(text).then((ok) => {
       if (!ok) {
-        onNotify?.("Copy failed: clipboard access is unavailable in this browser context", "bad")
+        onNotify?.("复制失败：当前浏览器环境无法访问剪贴板", "bad")
         return
       }
       setCopied(true)
@@ -422,64 +596,185 @@ export function PiShellPane({
     setRestartNonce((n) => n + 1)
   }
 
+  const preventBlur = (e: PointerEvent<HTMLButtonElement>) => {
+    e.preventDefault()
+  }
+
   return (
-    <div data-pi-part="shell-pane" className={cn("flex min-h-0 flex-1 flex-col", className)}>
+    <div
+      data-pi-part="shell-pane"
+      data-pi-shell-dark={phone ? "" : undefined}
+      className={cn("flex min-h-0 flex-1 flex-col", phone && "bg-(--cw-pi-shell-bg)", className)}
+    >
       <div
         data-pi-part="shell-toolbar"
         className={cn(
-          "flex shrink-0 items-center gap-1 border-b border-(--cw-divider) bg-(--cw-bg)",
-          phone ? "h-11 gap-3 pr-2.5 pl-4" : "h-9 pr-2 pl-3.5",
+          "flex shrink-0 items-center gap-1 border-b",
+          phone
+            ? "h-11 gap-1.5 border-(--cw-pi-shell-chrome-border) bg-(--cw-pi-shell-chrome-bg) pr-2 pl-3.5 text-(--cw-pi-shell-key-fg)"
+            : "h-9 border-(--cw-divider) bg-(--cw-bg) pr-2 pl-3.5",
         )}
       >
-        <Terminal size={13} strokeWidth={1.7} className="shrink-0 text-(--cw-text-3)" aria-hidden />
-        <span className={cn("min-w-0 flex-1 truncate text-(length:--cw-text-sm)", T_SECONDARY)} title={statusText}>
+        {phone ? (
+          <span
+            aria-hidden
+            className={cn(
+              "size-2 shrink-0 rounded-full",
+              status === "running"
+                ? "bg-(--cw-pi-shell-green)"
+                : status === "error"
+                  ? "bg-(--cw-pi-shell-danger)"
+                  : "bg-(--cw-pi-shell-muted)",
+            )}
+          />
+        ) : (
+          <Terminal size={13} strokeWidth={1.7} className="shrink-0 text-(--cw-text-3)" aria-hidden />
+        )}
+        {shellEncrypted && (
+          <span
+            data-cw-id="pi-shell-encrypted"
+            title="端到端加密"
+            aria-label="端到端加密"
+            className={cn("inline-flex shrink-0 items-center", phone ? "text-(--cw-pi-shell-green)" : "text-(--cw-green)")}
+          >
+            <Lock size={12} strokeWidth={1.8} aria-hidden />
+          </span>
+        )}
+        <span
+          className={cn(
+            "min-w-0 flex-1 truncate font-mono text-(length:--cw-text-xs)",
+            phone ? "text-(--cw-pi-shell-muted)" : cn("font-sans text-(length:--cw-text-sm)", T_SECONDARY),
+          )}
+          title={statusText}
+        >
           {statusText}
         </span>
         <GhostIconButton
-          data-cw-id="pi-shell-sigint"
-          label="Send Ctrl+C"
-          title="Interrupt (Ctrl+C)"
-          icon={<Square />}
-          disabled={status !== "running"}
-          className={cn(phone && TOUCH_44)}
-          onClick={onSigint}
-        />
-        <GhostIconButton
           data-cw-id="pi-shell-clear"
-          label="Clear terminal"
-          title="Clear"
+          label="清空终端"
+          title="清空"
           icon={<Eraser />}
-          className={cn(phone && TOUCH_44)}
+          className={cn(phone && TOUCH_44, phone && "text-(--cw-pi-shell-muted) hover:bg-white/10 hover:text-(--cw-pi-shell-key-fg)")}
           onClick={onClear}
         />
         <GhostIconButton
           data-cw-id="pi-shell-copy"
           data-copied={copied ? "true" : undefined}
-          label={copied ? "Copied" : "Copy output"}
-          title={copied ? "Copied" : "Copy selection or buffer"}
+          label={copied ? "已复制" : "复制输出"}
+          title={copied ? "已复制" : "复制选中内容或终端缓冲"}
           icon={copied ? <Check /> : <Copy />}
-          className={cn(phone && TOUCH_44, copied && "text-(--cw-green) hover:text-(--cw-green)")}
+          className={cn(
+            phone && TOUCH_44,
+            phone && !copied && "text-(--cw-pi-shell-muted) hover:bg-white/10 hover:text-(--cw-pi-shell-key-fg)",
+            copied && (phone ? "text-(--cw-pi-shell-green)" : "text-(--cw-green) hover:text-(--cw-green)"),
+          )}
           onClick={onCopy}
         />
         <GhostIconButton
           data-cw-id="pi-shell-restart"
-          label="Restart shell"
-          title="Restart shell"
+          label="重启终端"
+          title="重启终端"
           icon={<RotateCcw />}
-          className={cn(phone && TOUCH_44)}
+          className={cn(phone && TOUCH_44, phone && "text-(--cw-pi-shell-muted) hover:bg-white/10 hover:text-(--cw-pi-shell-key-fg)")}
           onClick={onRestart}
+        />
+        {phone && <span aria-hidden className="mx-0.5 h-4 w-px shrink-0 bg-(--cw-pi-shell-chrome-border)" />}
+        <GhostIconButton
+          data-cw-id="pi-shell-sigint"
+          label="发送 Ctrl+C"
+          title="中断（Ctrl+C）"
+          icon={<Square />}
+          disabled={status !== "running"}
+          className={cn(phone && TOUCH_44, phone && "text-(--cw-pi-shell-danger) hover:bg-white/10")}
+          onClick={onSigint}
         />
       </div>
       <div
         ref={hostRef}
         data-pi-part="shell-viewport"
         data-cw-id="pi-shell-viewport"
-        className="relative min-h-0 flex-1 overflow-hidden p-2"
+        className={cn("relative min-h-0 flex-1 overflow-hidden", phone ? "px-3 py-2.5" : "p-2")}
         onClick={() => termRef.current?.focus()}
         onKeyDown={(e) => {
           if (e.ctrlKey && !e.metaKey && !e.altKey) e.stopPropagation()
         }}
       />
+      {phone && (
+        <div
+          role="toolbar"
+          aria-label="终端快捷按键栏"
+          data-pi-part="shell-touch-bar"
+          data-cw-id="pi-shell-touch-bar"
+          className="flex shrink-0 items-center gap-1.5 overflow-x-auto border-t border-(--cw-pi-shell-chrome-border) bg-(--cw-pi-shell-chrome-bg) px-2.5 py-2"
+        >
+          {SHELL_TOUCH_KEYS_BEFORE_CTRL.map((key) => (
+            <button
+              key={key.id}
+              type="button"
+              data-cw-id={`pi-shell-key-${key.id}`}
+              aria-label={key.ariaLabel ?? key.label}
+              disabled={status !== "running"}
+              onPointerDown={preventBlur}
+              onClick={() => onTouchKey(key.data)}
+              className={cn(
+                TOUCH_KEY_BASE,
+                "border-(--cw-pi-shell-key-border) bg-(--cw-pi-shell-key-bg) text-(--cw-pi-shell-key-fg) active:bg-(--cw-pi-shell-key-active)",
+              )}
+            >
+              {key.label}
+            </button>
+          ))}
+          <button
+            type="button"
+            data-cw-id="pi-shell-key-ctrl"
+            aria-label="切换粘滞 Ctrl 修饰键"
+            aria-pressed={ctrlArmed}
+            disabled={status !== "running"}
+            onPointerDown={preventBlur}
+            onClick={onToggleCtrl}
+            className={cn(
+              TOUCH_KEY_BASE,
+              ctrlArmed
+                ? "border-(--cw-pi-shell-blue) bg-(--cw-pi-shell-blue) text-(--cw-pi-shell-bg)"
+                : "border-(--cw-pi-shell-key-border) bg-(--cw-pi-shell-key-bg) text-(--cw-pi-shell-key-fg) active:bg-(--cw-pi-shell-key-active)",
+            )}
+          >
+            Ctrl
+          </button>
+          {SHELL_TOUCH_KEYS_AFTER_CTRL.map((key) => (
+            <button
+              key={key.id}
+              type="button"
+              data-cw-id={`pi-shell-key-${key.id}`}
+              aria-label={key.ariaLabel ?? key.label}
+              disabled={status !== "running"}
+              onPointerDown={preventBlur}
+              onClick={() => onTouchKey(key.data)}
+              className={cn(
+                TOUCH_KEY_BASE,
+                "border-(--cw-pi-shell-key-border) bg-(--cw-pi-shell-key-bg) text-(--cw-pi-shell-key-fg) active:bg-(--cw-pi-shell-key-active)",
+              )}
+            >
+              {key.label}
+            </button>
+          ))}
+          <button
+            type="button"
+            data-cw-id="pi-shell-key-paste"
+            aria-label="粘贴剪贴板内容"
+            title="粘贴剪贴板内容"
+            disabled={status !== "running"}
+            onPointerDown={preventBlur}
+            onClick={onPasteTouch}
+            className={cn(
+              TOUCH_KEY_BASE,
+              "border-(--cw-pi-shell-key-border) bg-(--cw-pi-shell-key-bg) font-sans text-(--cw-pi-shell-key-fg) active:bg-(--cw-pi-shell-key-active)",
+            )}
+          >
+            粘贴
+          </button>
+        </div>
+      )}
     </div>
   )
 }

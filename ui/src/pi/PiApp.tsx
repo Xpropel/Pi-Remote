@@ -12,7 +12,9 @@ import { CursorApp } from "@/pi/variants/cursor/CursorApp"
 import type { VariantAppProps } from "@/pi/variants/types"
 import { TUNNEL_COPY } from "@/relay/devices"
 import { takePairLinkFromLocation } from "@/relay/pairLink"
+import { parseRelayInput } from "@/relay/relayEndpoint"
 import { useRelay } from "@/relay/useRelay"
+import { attachAndroidAppListeners, resolveAndroidBackAction } from "@/platform/android"
 import "@/pi/styles/privacy.css"
 
 /**
@@ -111,6 +113,90 @@ export default function PiApp() {
     }
   }, [ui.view, relay.roomId, relay.notices, relay])
   const theme = usePiTheme(ui.prefs.theme, act)
+  // Native Android lifecycle: hardware/gesture back stack, foreground reconnect, and pi-remote:// deep links.
+  const androidStateRef = useRef({
+    ui,
+    pairEntry,
+    isPhone: device.viewport === "phone",
+    relay,
+  })
+  androidStateRef.current = {
+    ui,
+    pairEntry,
+    isPhone: device.viewport === "phone",
+    relay,
+  }
+  useEffect(() => {
+    return attachAndroidAppListeners({
+      onBack: () => {
+        const cur = androidStateRef.current
+        const action = resolveAndroidBackAction({
+          hasPairEntry: !!cur.pairEntry,
+          hasMenu: !!cur.ui.menu,
+          hasSheet: !!cur.ui.sheet,
+          hasDialog: !!cur.ui.dialog,
+          paletteOpen: cur.ui.paletteOpen,
+          hasSearch: cur.ui.search !== null,
+          view: cur.ui.view,
+          hasPane: cur.ui.pane !== null,
+          deviceHub: cur.ui.deviceHub,
+          phonePage: cur.ui.phonePage,
+          isPhone: cur.isPhone,
+        })
+        switch (action) {
+          case "close-pair":
+            setPairEntry(null)
+            return true
+          case "close-menu":
+            act.closeMenu()
+            return true
+          case "close-sheet":
+            act.closeSheet()
+            return true
+          case "close-dialog":
+            act.closeDialog()
+            return true
+          case "close-palette":
+            act.setPaletteOpen(false)
+            return true
+          case "close-search":
+            act.setSearch(null)
+            return true
+          case "close-settings":
+            if (act.closeSettings) act.closeSettings()
+            else act.openSession()
+            return true
+          case "close-subview":
+            act.openSession()
+            return true
+          case "close-pane":
+            act.setPane(null)
+            return true
+          case "back-to-list":
+            act.setPhonePage("list")
+            return true
+          case "exit":
+            return false
+        }
+      },
+      onExitWarn: () => {
+        androidStateRef.current.relay.notify("再按一次返回退出 Pi-Remote", "warn")
+      },
+      onResume: () => {
+        const curRelay = androidStateRef.current.relay
+        if (curRelay.token && !curRelay.authed) curRelay.reconnectNow()
+      },
+      onDeepLink: (url) => {
+        const parsed = parseRelayInput(url)
+        if ("error" in parsed) return
+        androidStateRef.current.relay.switchServer?.(parsed.wsUrl, {
+          ...(parsed.token ? { token: parsed.token } : {}),
+          ...(parsed.name ? { name: parsed.name } : {}),
+        })
+        if (parsed.pairCode) setPairEntry({ code: parsed.pairCode })
+      },
+    })
+  }, [act])
   const app: VariantAppProps = {
     relay,
     ui,

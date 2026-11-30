@@ -61,8 +61,8 @@ export function PiDeviceHub({
       )}
     >
       {/* 顶栏：中转服务身份与快捷控制 */}
-      <header className="flex flex-wrap items-center justify-between gap-3">
-        <div className="flex min-w-0 items-center gap-3">
+      <header className={cn("flex items-center justify-between gap-3", !phone && "flex-wrap")}>
+        <div className="flex min-w-0 flex-1 items-center gap-3">
           <div className="flex size-10 shrink-0 items-center justify-center rounded-[14px] border border-(--cw-border) bg-(--cw-surface) shadow-(--cw-shadow-float)">
             <PiMark size={22} />
           </div>
@@ -76,15 +76,15 @@ export function PiDeviceHub({
                 </>
               ) : null}
             </div>
-            <div className="mt-0.5 inline-flex items-center gap-1.5 text-(length:--cw-text-xs) text-(--cw-pi-text-secondary)">
+            <div className="mt-0.5 inline-flex max-w-full items-center gap-1.5 text-(length:--cw-text-xs) text-(--cw-pi-text-secondary)">
               {relayOnline ? (
                 <>
-                  <span aria-hidden className="size-1.5 rounded-full bg-(--cw-green-solid)" />
+                  <span aria-hidden className="size-1.5 shrink-0 rounded-full bg-(--cw-green-solid)" />
                   <span className="truncate">已连接 {relayHost}</span>
                 </>
               ) : (
                 <>
-                  <PiSpinner size={11} label="正在连接" className="text-(--cw-pi-text-secondary)" />
+                  <PiSpinner size={11} label="正在连接" className="shrink-0 text-(--cw-pi-text-secondary)" />
                   <span className="truncate">正在连接 {relayHost}…</span>
                 </>
               )}
@@ -92,24 +92,34 @@ export function PiDeviceHub({
           </div>
         </div>
 
-        <div className="flex items-center gap-2">
+        <div className="flex shrink-0 items-center gap-2">
           <button
             type="button"
             data-pi-hub-action="settings"
+            aria-label="设置"
+            title="设置"
             onClick={onOpenSettings}
-            className="inline-flex h-9 items-center gap-1.5 rounded-full border border-(--cw-border) bg-(--cw-surface) px-3.5 text-(length:--cw-text-md) font-medium text-(--cw-text-2) shadow-(--cw-shadow-card) transition hover:border-(--cw-border-strong) hover:bg-(--cw-row-hover) hover:text-(--cw-text) active:scale-[0.98]"
+            className={cn(
+              "inline-flex items-center justify-center rounded-full border border-(--cw-border) bg-(--cw-surface) text-(length:--cw-text-md) font-medium text-(--cw-text-2) shadow-(--cw-shadow-card) transition hover:border-(--cw-border-strong) hover:bg-(--cw-row-hover) hover:text-(--cw-text) active:scale-[0.97]",
+              phone ? "size-9" : "h-9 gap-1.5 px-3.5",
+            )}
           >
-            <Settings size={14} strokeWidth={1.6} aria-hidden />
-            <span>设置</span>
+            <Settings size={phone ? 16 : 14} strokeWidth={1.7} aria-hidden />
+            {!phone && <span>设置</span>}
           </button>
           <button
             type="button"
             data-pi-hub-action="logout"
+            aria-label="退出"
+            title="退出"
             onClick={onLogout}
-            className="inline-flex h-9 items-center gap-1.5 rounded-full border border-(--cw-border) bg-(--cw-surface) px-3.5 text-(length:--cw-text-md) font-medium text-(--cw-pi-text-secondary) shadow-(--cw-shadow-card) transition hover:border-(--cw-border-strong) hover:bg-(--cw-row-hover) hover:text-(--cw-text) active:scale-[0.98]"
+            className={cn(
+              "inline-flex items-center justify-center rounded-full border border-(--cw-border) bg-(--cw-surface) text-(length:--cw-text-md) font-medium text-(--cw-pi-text-secondary) shadow-(--cw-shadow-card) transition hover:border-(--cw-border-strong) hover:bg-(--cw-row-hover) hover:text-(--cw-text) active:scale-[0.97]",
+              phone ? "size-9" : "h-9 gap-1.5 px-3.5",
+            )}
           >
-            <LogOut size={14} strokeWidth={1.6} aria-hidden />
-            <span>退出</span>
+            <LogOut size={phone ? 16 : 14} strokeWidth={1.7} aria-hidden />
+            {!phone && <span>退出</span>}
           </button>
         </div>
       </header>
@@ -288,13 +298,16 @@ export function PiDeviceHub({
 
         {/* 底部辅助操作条：接入新设备 / 直接进入工作区 */}
         {cards.length > 0 && (
-          <div className="mt-5 flex flex-wrap items-center justify-end gap-2">
+          <div className={cn("mt-5", phone ? "grid grid-cols-2 gap-2.5" : "flex flex-wrap items-center justify-end gap-2")}>
             {onEnterWorkspace && (
               <button
                 type="button"
                 data-pi-hub-action="workspace"
                 onClick={onEnterWorkspace}
-                className="inline-flex h-9 items-center gap-1.5 rounded-full border border-(--cw-border) bg-(--cw-surface) px-4 text-(length:--cw-text-md) font-medium text-(--cw-text-2) transition hover:bg-(--cw-row-hover) hover:text-(--cw-text) active:scale-[0.98]"
+                className={cn(
+                  "inline-flex items-center justify-center gap-1.5 rounded-full border border-(--cw-border) bg-(--cw-surface) px-4 text-(length:--cw-text-md) font-medium text-(--cw-text-2) shadow-(--cw-shadow-card) transition hover:bg-(--cw-row-hover) hover:text-(--cw-text) active:scale-[0.98]",
+                  phone ? "h-11 w-full" : "h-9",
+                )}
               >
                 <span>进入工作区</span>
               </button>
@@ -303,7 +316,10 @@ export function PiDeviceHub({
               type="button"
               data-pi-hub-action="pair"
               onClick={onPairDevice}
-              className="inline-flex h-9 items-center gap-1.5 rounded-full bg-(--cw-primary) px-4 text-(length:--cw-text-md) font-medium text-(--cw-primary-fg) transition hover:opacity-90 active:scale-[0.98]"
+              className={cn(
+                "inline-flex items-center justify-center gap-1.5 rounded-full bg-(--cw-primary) px-4 text-(length:--cw-text-md) font-medium text-(--cw-primary-fg) transition hover:opacity-90 active:scale-[0.98]",
+                phone ? (onEnterWorkspace ? "h-11 w-full" : "col-span-2 h-11 w-full") : "h-9",
+              )}
             >
               <Plus size={14} strokeWidth={2} aria-hidden />
               <span>接入新设备</span>

@@ -1,0 +1,85 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  verify:
+    name: Verify (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest, windows-latest]
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: "npm"
+          cache-dependency-path: |
+            package-lock.json
+            ui/package-lock.json
+
+      - name: Install tmux on Ubuntu
+        if: runner.os == 'Linux'
+        run: sudo apt-get update && sudo apt-get install -y tmux
+
+      - name: Install root dependencies
+        run: npm ci
+
+      - name: Install UI dependencies
+        run: npm --prefix ui ci
+
+      - name: Check standalone extension build is up to date
+        run: npm run check:extension
+
+      - name: Check all test files are registered in package.json
+        run: npm run check:tests
+
+      - name: Check JS/CJS/MJS references and syntax
+        run: npm run check:js
+
+      - name: Typecheck and build UI
+        working-directory: ui
+        run: npx tsc -b && npm run build
+
+      - name: Run i18n locale regression tests (zh_CN & en_US)
+        if: runner.os != 'Windows'
+        shell: bash
+        run: |
+          LC_ALL=zh_CN.UTF-8 LANG=zh_CN.UTF-8 npm run test:i18n
+          LC_ALL=en_US.UTF-8 LANG=en_US.UTF-8 npm run test:i18n
+
+      - name: Run full test suite
+        run: npm test
+
+  docker:
+    name: Docker image build & hygiene
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Build relay Docker image
+        run: docker build -f deploy/docker/Dockerfile -t pi-remote-ci:test .
+
+      - name: Verify built web bundle & absence of secrets in image
+        run: |
+          docker run --rm --entrypoint sh pi-remote-ci:test -c '
+            test -f /app/web/index.html &&
+            test -f /app/relay/server.js &&
+            test ! -e /app/.env &&
+            test ! -e /app/relay/config.json &&
+            echo "Docker image hygiene OK"
+          '

@@ -24,6 +24,7 @@ export const C_IDS = {
   newDevice: "c:new-device",
   newFolder: "c:new-folder",
   newPlus: "c:new-plus",
+  newModel: "c:new-model",
   /** 手机新会话页的文件夹浏览器（全高 sheet）：放在 ui.sheet 里，手机导航把它当一层，系统返回只关它 */
   newBrowse: "c:new-browse",
 } as const
@@ -286,4 +287,82 @@ export function usePrefsWriter(p: Pick<PiContainerProps, "act" | "relay">) {
 export function useSettingsPrefs(p: Pick<PiContainerProps, "ui" | "relay">): PiSettingsPrefs {
   const legacy = useLegacyPrefs()
   return settingsPrefsOf(p.ui.prefs, legacy, p.relay.sendMode)
+}
+
+/**
+ * 新会话页按目标设备只读查询可用模型列表（绝不向已有房间发 set_model / set_thinking_level）。
+ * 用户在新会话页选中的模型先暂存在 NewSessionContainer 本地，发送创建新房间后再下发给新房间。
+ */
+export function useDeviceModelData(
+  relay: Relay,
+  deviceId: string | null,
+  open: boolean,
+  selected?: { provider: string; modelId: string; name?: string } | null,
+) {
+  const isStatic = usePiStatic()
+  const relayRef = useRef(relay)
+  relayRef.current = relay
+  const appliedDefault = useAppliedDefaultModelKey(relay)
+  const roomReady = !!deviceId && currentRoomDeviceId(relay) === deviceId && commandsReady(relay)
+  const deviceOnline =
+    !!deviceId &&
+    relay.authed &&
+    relay.browserOnline !== false &&
+    relay.devices.some((d) => d.id === deviceId && d.online) &&
+    typeof relay.runDeviceCommand === "function"
+  const mode = roomReady ? "room" : deviceOnline ? "device" : "off"
+  const runModels = useCallback(
+    (command: string, args?: Record<string, unknown>) => {
+      const cur = relayRef.current
+      if (deviceId && currentRoomDeviceId(cur) === deviceId && commandsReady(cur)) {
+        return cur.runCommand(command, args)
+      }
+      if (deviceId && typeof cur.runDeviceCommand === "function") {
+        return cur.runDeviceCommand(deviceId, command, args)
+      }
+      return Promise.reject(new Error("设备未连接"))
+    },
+    [deviceId],
+  )
+  const models = useRelayCommand(
+    runModels,
+    open && mode !== "off" ? "get_available_models" : null,
+    undefined,
+    `${mode}|${relay.roomId}|${deviceId ?? ""}|${appliedDefault}`,
+  )
+  useRememberDeviceDefault(mode !== "off" ? deviceId : null, models.data, models.phase === "ready")
+  const selectedProvider = selected?.provider ?? ""
+  const selectedModelId = selected?.modelId ?? ""
+  const selectedName = selected?.name ?? ""
+  const rows: PiModelRow[] = useMemo(() => {
+    if (models.phase !== "ready") return []
+    const def = modelDefaultOf(models.data)
+    const current = selectedProvider && selectedModelId
+      ? { model: selectedName || selectedModelId, modelMeta: { provider: selectedProvider, modelId: selectedModelId } }
+      : def
+        ? { model: def.name, modelMeta: { provider: def.provider, modelId: def.modelId } }
+        : {}
+    return modelRowsOf(models.data, current)
+  }, [models.phase, models.data, selectedProvider, selectedModelId, selectedName])
+  const segments = useMemo(() => {
+    const currentRow = rows.find((r) => r.current)
+    return modelThinkingOptionsOf(currentRow?.thinkingLevels)
+  }, [rows])
+  let listPhase: "loading" | "error" | undefined
+  let listError = ""
+  if (models.phase === "loading" || models.phase === "error") {
+    listPhase = models.phase
+    listError = models.error
+  } else if (open && !isStatic && mode === "off") {
+    listPhase = "error"
+    if (!relay.authed || relay.browserOnline === false) {
+      listError = "未连接服务器"
+    } else if (deviceId) {
+      const devName = relay.devices.find((d) => d.id === deviceId)?.name
+      listError = `${devName || "设备"}未连接`
+    } else {
+      listError = "先选一台在线设备"
+    }
+  }
+  return { rows, segments, raw: models.data, listPhase, listError, reload: models.reload }
 }

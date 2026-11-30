@@ -3,8 +3,16 @@
  * 供应商卡里，模型行、「另有 N 个」与「添加模型」缩进到供应商名之下，层级一眼可见。
  */
 
-.settings-root .settings-card:has([data-settings-provider]) > .settings-row:not(.settings-row--action) {
+.settings-root .settings-card:has([data-settings-provider]) > .settings-row:not(.settings-row--action):not(.settings-model-provider-row) {
   padding-left: 40px;
+}
+
+.settings-model-provider-actions {
+  display: inline-flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 6px;
 }
 
 .settings-model-provider {

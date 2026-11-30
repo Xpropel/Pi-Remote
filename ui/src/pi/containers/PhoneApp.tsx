@@ -13,8 +13,10 @@ import {
   PiButton,
   PiCenteredState,
   PiHomeIndicator,
+  PiMark,
   PiPhonePage,
   PiSheet,
+  PiSpinner,
   PiStatusBarPlaceholder,
   PiTopBar,
   piBaseName,
@@ -23,7 +25,8 @@ import {
 } from "@/components/pi/shared"
 import { usePiPhoneNav, type PiPhoneNav } from "@/pi/hooks/usePiPhoneNav"
 import { bodySearchNoteOf, openBodySearchHit, useBodySearch } from "@/pi/hooks/useBodySearch"
-import { bootInputOf, bootViewOf } from "@/pi/model/boot"
+import { bootInputOf, bootViewOf, connectingText, relayHostOf, type PiBootView } from "@/pi/model/boot"
+import { readActiveRelayUrl } from "@/relay/relayEndpoint"
 import { paletteBodyHitsOf } from "@/pi/model/palette"
 import { phonePageOf, type PiPhonePageKey } from "@/pi/model/phoneRoute"
 import { otherAttentionCount, sidebarSessionsOf } from "@/pi/model/sidebarSource"
@@ -368,7 +371,7 @@ function PhoneShell({ nav, theme, ...app }: PiAppProps & { nav?: Omit<PiPhoneNav
   const opening = page === "chat" ? (nav?.opening ?? null) : null
   return (
     <>
-      <PhonePage p={p} page={page} nav={nav} opening={opening} theme={theme} bootReady={boot === "ready"} />
+      <PhonePage p={p} page={page} nav={nav} opening={opening} theme={theme} boot={boot} />
       <PhoneNoticeOutlet p={p} page={page} piTopBar={page === "new" || page === "pane" || opening != null} />
     </>
   )
@@ -462,21 +465,85 @@ function PhoneInboxPage({ p, theme }: { p: PiContainerProps; theme?: PiTheme }) 
   )
 }
 
+function PhoneConnectingStage({ p }: { p: PiContainerProps }) {
+  const { relay } = p
+  const host = relayHostOf(relay.relayUrl || readActiveRelayUrl() || import.meta.env.VITE_RELAY_URL, location)
+  return (
+    <PiPhonePage
+      page="list"
+      className="pi-hub-surface"
+      contentClassName="flex min-h-full flex-col items-center justify-center px-6 py-10"
+    >
+      <div data-pi-boot="connecting" className="flex w-full max-w-[320px] flex-col items-center text-center">
+        <div className="relative flex size-[72px] items-center justify-center rounded-[22px] border border-(--cw-border) bg-(--cw-surface) shadow-(--cw-shadow-palette)">
+          <span
+            aria-hidden
+            className="pointer-events-none absolute -inset-2 rounded-[28px] border border-(--cw-border-strong)/50 animate-ping"
+            style={{ animationDuration: "2.2s" }}
+          />
+          <PiMark size={40} />
+        </div>
+        <h1 className="mt-5 mb-0 text-[20px] leading-[26px] font-semibold tracking-[-0.02em] text-(--cw-text)">
+          Pi-Remote
+        </h1>
+        <div
+          role="status"
+          className="mt-3 inline-flex max-w-full items-center gap-2 rounded-full border border-(--cw-border) bg-(--cw-surface) px-3.5 py-1.5 text-(length:--cw-text-sm) text-(--cw-pi-text-secondary) shadow-(--cw-shadow-card)"
+        >
+          <PiSpinner size={13} label="正在连接" className="shrink-0 text-(--cw-text)" />
+          <span className="truncate">{connectingText(host)}</span>
+        </div>
+
+        <div
+          aria-hidden
+          className="mt-7 w-full space-y-2.5 rounded-[20px] border border-(--cw-border)/80 bg-(--cw-surface)/75 p-4 shadow-(--cw-shadow-card)"
+        >
+          <div className="flex items-center gap-3">
+            <div className="size-8 shrink-0 animate-pulse rounded-[10px] bg-(--cw-pi-skeleton)" />
+            <div className="flex-1 space-y-2">
+              <div className="h-3 w-3/5 animate-pulse rounded-full bg-(--cw-pi-skeleton)" />
+              <div className="h-2.5 w-2/5 animate-pulse rounded-full bg-(--cw-pi-skeleton)/70" />
+            </div>
+          </div>
+          <div className="h-px bg-(--cw-divider-soft)" />
+          <div className="flex items-center gap-3">
+            <div className="size-8 shrink-0 animate-pulse rounded-[10px] bg-(--cw-pi-skeleton)" />
+            <div className="flex-1 space-y-2">
+              <div className="h-3 w-4/5 animate-pulse rounded-full bg-(--cw-pi-skeleton)" />
+              <div className="h-2.5 w-1/3 animate-pulse rounded-full bg-(--cw-pi-skeleton)/70" />
+            </div>
+          </div>
+        </div>
+
+        <button
+          type="button"
+          data-cw-id="pi-connecting-switch-server"
+          onClick={() => relay.logout()}
+          className="mt-6 inline-flex h-9 items-center justify-center rounded-full border border-(--cw-border) bg-(--cw-surface) px-4 text-(length:--cw-text-sm) font-medium text-(--cw-pi-text-secondary) transition active:scale-[0.98]"
+        >
+          切换服务器
+        </button>
+      </div>
+    </PiPhonePage>
+  )
+}
+
 function PhonePage({
   p,
   page,
   nav,
   opening,
   theme,
-  bootReady,
+  boot,
 }: {
   p: PiContainerProps
   page: PiPhonePageKey
   nav?: Omit<PiPhoneNav, "anchorRef">
   opening: { unavailable: boolean } | null
   theme?: PiTheme
-  bootReady: boolean
+  boot: PiBootView["kind"]
 }) {
+  const isStatic = usePiStatic()
   const extras = useDeviceOfflineExtras(p) ?? undefined
   if (page === "new") return <NewSessionContainer {...p} />
   if (page === "settings") return <SettingsRoute p={p} theme={theme} />
@@ -495,6 +562,14 @@ function PhonePage({
       <DialogsContainer {...p} />
     </>
   )
+  if (boot === "connecting" && page === "list" && !isStatic) {
+    return (
+      <>
+        <PhoneConnectingStage p={p} />
+        {sheets}
+      </>
+    )
+  }
   if (opening && nav) {
     // 深链 / 前进到的会话还没找到（design J08）：先"正在打开会话…"，5 秒没找到"会话不可用"。
     // 要在列表/会话页之前判：那边画的是 relay 里还开着的上一个会话
@@ -526,5 +601,5 @@ function PhonePage({
     )
   }
   // P11 B3：列表/会话页接共享移动框架（子组件保证 hooks 无条件调用）
-  return <CursorMobileShell p={p} page={page} nav={nav} sheets={sheets} extras={extras} theme={theme} bootReady={bootReady} />
+  return <CursorMobileShell p={p} page={page} nav={nav} sheets={sheets} extras={extras} theme={theme} bootReady={boot === "ready"} />
 }

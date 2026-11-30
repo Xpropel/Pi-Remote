@@ -18,7 +18,8 @@ function tmp(prefix) {
   return fs.realpathSync.native(fs.mkdtempSync(path.join(os.tmpdir(), prefix)));
 }
 
-const KIT_FILES = ["deploy/attach.cjs", "deploy/session-library.cjs", "deploy/start-pi.sh", "deploy/darwin/device.cjs", "deploy/darwin/device.sh", "deploy/darwin/supervise-attach.sh", "extension/pi-remote-sync.ts", "protocol/v4.json", ".env.example"];
+const DEPLOY_LIB_FILES = fs.readdirSync(path.join(REPO, "deploy", "lib")).filter((f) => f.endsWith(".cjs")).map((f) => "deploy/lib/" + f);
+const KIT_FILES = ["deploy/attach.cjs", ...DEPLOY_LIB_FILES, "deploy/session-library.cjs", "deploy/start-pi.sh", "deploy/darwin/device.cjs", "deploy/darwin/device.sh", "deploy/darwin/supervise-attach.sh", "extension/pi-remote-sync.ts", "protocol/v4.json", ".env.example"];
 
 /** 沙箱：套件（只拷用得到的文件）+ 家目录 + 两个项目目录。.env 写在沙箱里，不碰仓库的 */
 function sandbox(t) {

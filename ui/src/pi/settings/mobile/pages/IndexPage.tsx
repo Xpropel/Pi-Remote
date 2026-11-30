@@ -7,6 +7,7 @@
 import { useEffect, useState } from "react"
 import { ArrowUpCircle, PanelLeft, RotateCw } from "lucide-react"
 import { useNow } from "@/pi/hooks/useNow"
+import { isNativeApp } from "@/relay/relayEndpoint"
 import { useSettings } from "../../SettingsContext.tsx"
 import { settingsPiRestartBannerOf } from "../../pages/settingsPiRestart.ts"
 import { settingsPiUpdateRowOf } from "../../pages/settingsPiUpdate.ts"
@@ -72,6 +73,7 @@ export function MobileIndexPage({ onNavigate }: { onNavigate: (page: MobileSetti
     unsupportedReason: restart.target.reason,
   })
 
+  const native = isNativeApp()
   return (
     <MobilePageBody page="index">
       {showUpdateCard ? (
@@ -119,21 +121,27 @@ export function MobileIndexPage({ onNavigate }: { onNavigate: (page: MobileSetti
           </MobileCard>
         </MobileGroup>
       ) : null}
-      {MOBILE_INDEX_GROUPS.map((group) => (
-        <MobileGroup key={group.id} label={group.label} stacked>
-          <MobileCard className="sm-index-card">
-            {group.entries.map((page) => (
-              <MobileActionRow
-                key={page}
-                title={MOBILE_SETTINGS_PAGE_LABELS[page]}
-                leading={<EntryIcon page={page} />}
-                onClick={() => onNavigate(page)}
-              />
-            ))}
-          </MobileCard>
-        </MobileGroup>
-      ))}
-      <p className="sm-note">设置只保存在这个浏览器里；会话记录仍留在所连设备上。</p>
+      {MOBILE_INDEX_GROUPS.map((group) => {
+        const entries = native ? group.entries.filter((page) => page !== "shortcuts") : group.entries
+        if (entries.length === 0) return null
+        return (
+          <MobileGroup key={group.id} label={group.label} stacked>
+            <MobileCard className="sm-index-card">
+              {entries.map((page) => (
+                <MobileActionRow
+                  key={page}
+                  title={MOBILE_SETTINGS_PAGE_LABELS[page]}
+                  leading={<EntryIcon page={page} />}
+                  onClick={() => onNavigate(page)}
+                />
+              ))}
+            </MobileCard>
+          </MobileGroup>
+        )
+      })}
+      <p className="sm-note">
+        {native ? "设置仅保存在本机应用中；会话记录仍留在所连设备上。" : "设置只保存在这个浏览器里；会话记录仍留在所连设备上。"}
+      </p>
       <SettingsPiUpdateDialog viewport="phone" piUpdate={piUpdate} />
       <SettingsPiRestartDialog viewport="phone" restart={restart} />
     </MobilePageBody>

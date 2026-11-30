@@ -1,4 +1,5 @@
 import { useState } from "react"
+import { ChevronDown, Globe } from "lucide-react"
 import { loadSettingsLocal, saveSettingsLocal, setSettingsPref } from "../settings/model.ts"
 import { translate } from "../../i18n/index.ts"
 import { getLanguage, LANGUAGE_LABELS, LANGUAGE_SETTINGS_EVENT, SUPPORTED_LANGUAGES, type Language } from "../../i18n/locale.ts"
@@ -15,19 +16,36 @@ export function LanguagePicker() {
     } catch { setError(true) }
   }
   return (
-    <div className="absolute right-4 top-4 z-10 flex flex-col items-end gap-1 text-sm">
-      <label className="flex items-center gap-2">
-        <span>{translate("界面语言")}</span>
+    <div
+      className="absolute right-4 z-10 flex flex-col items-end gap-1 text-sm"
+      style={{ top: "calc(var(--cw-pi-safe-top, 0px) + 14px)" }}
+    >
+      <div className="relative inline-flex h-8 items-center rounded-full border border-solid border-(--cw-border) bg-(--cw-surface)/90 pl-2.5 pr-2 text-(length:--cw-text-sm) text-(--cw-text-2) shadow-(--cw-shadow-card) backdrop-blur-md">
+        <Globe size={13} strokeWidth={1.8} aria-hidden className="pointer-events-none shrink-0 text-(--cw-pi-text-secondary)" />
         <select
           aria-label={translate("界面语言")}
           value={getLanguage()}
           onChange={(event) => change(event.target.value as Language)}
-          className="rounded border border-(--cw-border) bg-(--cw-surface) px-2 py-1 text-(--cw-text)"
+          className="cursor-pointer appearance-none bg-transparent pl-1.5 pr-5 text-(length:--cw-text-sm) font-medium text-(--cw-text) focus:outline-none"
         >
-          {SUPPORTED_LANGUAGES.map((language) => <option key={language} value={language}>{LANGUAGE_LABELS[language]}</option>)}
+          {SUPPORTED_LANGUAGES.map((language) => (
+            <option key={language} value={language}>
+              {LANGUAGE_LABELS[language]}
+            </option>
+          ))}
         </select>
-      </label>
-      {error && <span role="alert">{translate("无法保存语言设置，请允许浏览器存储。")}</span>}
+        <ChevronDown
+          size={13}
+          strokeWidth={1.8}
+          aria-hidden
+          className="pointer-events-none absolute right-2.5 shrink-0 text-(--cw-pi-text-secondary)"
+        />
+      </div>
+      {error && (
+        <span role="alert" className="text-(length:--cw-text-xs) text-(--cw-pi-error)">
+          {translate("无法保存语言设置，请允许浏览器存储。")}
+        </span>
+      )}
     </div>
   )
 }

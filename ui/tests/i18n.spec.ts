@@ -34,8 +34,11 @@ for (const layout of ["desktop", "phone"] as const) {
     await page.getByRole("button", { name: "Connect", exact: true }).click()
     await expect(page.getByRole("button", { name: "Settings", exact: true })).toBeVisible()
     // This name arrived over the wire and must never be translated.
-    await expect(page.getByText("我的服务器", { exact: true }).first()).toHaveText("我的服务器")
+    if (layout === "desktop") {
+      await expect(page.getByText("我的服务器", { exact: true }).first()).toHaveText("我的服务器")
+    }
     await openSettings(page, layout)
+    await expect(page.getByText(/我的服务器/).first()).toContainText("我的服务器")
     await expect(page.getByText("Startup and navigation", { exact: true })).toBeVisible()
     const picker = page.getByRole("combobox", { name: "Interface language", exact: true })
     await expect(picker).toHaveValue("en")

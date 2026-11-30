@@ -8,7 +8,7 @@
  *   ○ 新会话默认模式、新会话自动生成标题：本机偏好（立即持久化并在新建会话首条消息生效）。
  */
 import { Fragment, useEffect, useMemo, useState, type CSSProperties } from "react"
-import { ChevronDown, Plus } from "lucide-react"
+import { ChevronDown, Plus, RefreshCw } from "lucide-react"
 import { commandErrorText } from "@/pi/containers/cShared"
 import { settingsDeviceOfflineOf } from "../model"
 import { useSettings } from "../SettingsContext"
@@ -61,6 +61,7 @@ import { SettingsPiRestartDialog, useSettingsPiRestart } from "./useSettingsPiRe
 import {
   ModelConfigModal,
   ProviderConfigModal,
+  ProviderModelsFetchModal,
   SettingsActionBar,
   SettingsActionButton,
   SettingsActionRow,
@@ -71,6 +72,8 @@ import {
   SettingsSelect,
   SettingsStatusDot,
   SettingsSwitch,
+  type FetchedProviderModel,
+  type FetchedProviderModelsResult,
   type ModelConfigModel,
   type ModelConfigProvider,
   type UpsertModelPayload,
@@ -293,6 +296,55 @@ export function ModelPage() {
     modelsConfigQuery.reload()
   }
 
+  const [fetchingProviderId, setFetchingProviderId] = useState<string | null>(null)
+  const [fetchModal, setFetchModal] = useState<{
+    open: boolean
+    providerLabel: string
+    result: FetchedProviderModelsResult | null
+  }>({ open: false, providerLabel: "", result: null })
+
+  const handleFetchProviderModels = async (provider: ProviderRow) => {
+    if (!refreshReady || fetchingProviderId) return
+    setFetchingProviderId(provider.id)
+    try {
+      const res = (await settingsRunCommand(relay, "fetch_provider_models", { provider: provider.id })) as FetchedProviderModelsResult | undefined
+      if (!res || !Array.isArray(res.models)) {
+        act.notify("未能读取到供应商模型列表，请稍后重试", "bad")
+        return
+      }
+      setFetchModal({ open: true, providerLabel: provider.name || provider.id, result: res })
+    } catch (error) {
+      act.notify(`拉取「${provider.name}」模型失败：${commandErrorText(error)}`, "bad")
+    } finally {
+      setFetchingProviderId(null)
+    }
+  }
+
+  const handleImportFetchedModels = async (models: FetchedProviderModel[]) => {
+    const providerId = fetchModal.result?.provider
+    if (!providerId || models.length === 0) return
+    try {
+      let added = models.length
+      try {
+        const res = (await settingsRunCommand(relay, "upsert_provider_models", { provider: providerId, models })) as { added?: number } | undefined
+        if (typeof res?.added === "number") added = res.added
+      } catch (err) {
+        const msg = commandErrorText(err)
+        if (/unknown_command|不支持/i.test(msg)) {
+          for (const model of models) {
+            await settingsRunCommand(relay, "upsert_provider_model", { provider: providerId, model })
+          }
+        } else {
+          throw err
+        }
+      }
+      reloadAllCatalog()
+      act.notify(added > 0 ? `已为「${fetchModal.providerLabel || providerId}」导入 ${added} 个模型` : `「${fetchModal.providerLabel || providerId}」所选模型已存在，已保留原配置`)
+    } catch (error) {
+      throw new Error(commandErrorText(error))
+    }
+  }
+
   const handleSaveProvider = async (payload: UpsertProviderPayload) => {
     try {
       await settingsRunCommand(relay, "upsert_model_provider", payload)
@@ -379,7 +431,33 @@ export function ModelPage() {
       <SettingsWriteNote feedback={defaultModelFeedback} fallback={topWriteHint} />
 
       {/* 组 2：供应商与模型管理 */}
-      <SettingsGroup label="供应商">
+      <SettingsGroup
+        label="供应商"
+        headerActions={
+          <>
+            <SettingsActionButton
+              title="添加供应商"
+              leading={<Plus size={13} strokeWidth={1.8} aria-hidden="true" />}
+              disabled={!ready}
+              onClick={() => setProviderModal({ open: true, initial: null })}
+            />
+            <SettingsActionButton
+              title="刷新模型目录"
+              label={modelsLoading ? "正在读取…" : undefined}
+              hint={modelsHint}
+              disabled={!refreshReady || modelsLoading}
+              onClick={reloadAllCatalog}
+            />
+            <SettingsActionButton
+              title="重启 Pi"
+              label={restart.running ? "重启中…" : restartBanner.buttonLabel}
+              hint={restartBanner.description}
+              disabled={restartBanner.buttonDisabled}
+              onClick={restart.requestRestart}
+            />
+          </>
+        }
+      >
         {providers.length === 0 ? (
           <SettingsRow title="供应商清单" description={noProviderHint} status="existing">
             <span className="settings-value">—</span>
@@ -389,7 +467,7 @@ export function ModelPage() {
             {visibleProviders.length === 0 ? (
               <SettingsRow
                 title="尚未配置模型供应商"
-                description="点击下方「添加供应商」配置自定义接口，或展开内置目录填入 API 密钥"
+                description="点击上方「添加供应商」配置自定义接口，或展开内置目录填入 API 密钥"
               />
             ) : null}
             {visibleProviders.map((provider) => {
@@ -428,29 +506,56 @@ export function ModelPage() {
               const shown = isExpanded ? provider.models : provider.models.slice(0, MODEL_PROVIDER_MODEL_LIMIT)
               return (
                 <Fragment key={provider.id}>
-                  <SettingsActionRow
+                  <SettingsRow
+                    className="settings-model-provider-row"
                     title={<ProviderTitle provider={provider} />}
                     description={<ProviderMeta provider={provider} />}
-                    disabled={!ready}
-                    value="配置"
-                    onClick={() =>
-                      setProviderModal({
-                        open: true,
-                        initial: provider.customConfig ?? {
-                          id: provider.id,
-                          name: provider.name,
-                          inModelsJson: false,
-                          inAuthJson: false,
-                          hasApiKey: provider.configured === true,
-                          models: [],
-                        },
-                      })
-                    }
-                  />
+                  >
+                    <span className="settings-model-provider-actions">
+                      <SettingsActionButton
+                        title="拉取模型"
+                        label={fetchingProviderId === provider.id ? "正在拉取…" : undefined}
+                        hint="由宿主机请求该供应商接口查询可用模型列表"
+                        leading={<RefreshCw size={12} strokeWidth={2} aria-hidden="true" />}
+                        disabled={!refreshReady || fetchingProviderId !== null}
+                        onClick={() => void handleFetchProviderModels(provider)}
+                      />
+                      <SettingsActionButton
+                        title="添加模型"
+                        leading={<Plus size={13} strokeWidth={2} aria-hidden="true" />}
+                        disabled={!ready}
+                        onClick={() =>
+                          setModelModal({
+                            open: true,
+                            providerId: provider.id,
+                            providerLabel: provider.name,
+                            initial: null,
+                          })
+                        }
+                      />
+                      <SettingsActionButton
+                        title="配置"
+                        disabled={!ready}
+                        onClick={() =>
+                          setProviderModal({
+                            open: true,
+                            initial: provider.customConfig ?? {
+                              id: provider.id,
+                              name: provider.name,
+                              inModelsJson: false,
+                              inAuthJson: false,
+                              hasApiKey: provider.configured === true,
+                              models: [],
+                            },
+                          })
+                        }
+                      />
+                    </span>
+                  </SettingsRow>
                   {provider.models.length === 0 && !modelsLoading && modelsConfigQuery.phase !== "loading" ? (
                     <SettingsRow
                       title="尚未添加模型"
-                      description="点击下方「添加模型」填入模型 ID（如 deepseek-chat、gpt-4o）后即可在对话与默认模型中使用"
+                      description="点击上方「拉取模型」或「添加模型」填入模型 ID（如 deepseek-chat、gpt-4o）后即可在对话与默认模型中使用"
                     />
                   ) : null}
                   {shown.map((model) => {
@@ -510,8 +615,8 @@ export function ModelPage() {
                       </SettingsRow>
                     )
                   })}
-                  <SettingsActionBar>
-                    {overflow > 0 ? (
+                  {overflow > 0 ? (
+                    <SettingsActionBar>
                       <SettingsActionButton
                         title={isExpanded ? "收起模型列表" : `展开另外 ${overflow} 个模型`}
                         hint={isExpanded ? undefined : `共 ${provider.models.length} 个模型，点击查看并逐个配置`}
@@ -523,21 +628,8 @@ export function ModelPage() {
                           }))
                         }
                       />
-                    ) : null}
-                    <SettingsActionButton
-                      title="添加模型"
-                      leading={<Plus size={13} strokeWidth={2} aria-hidden="true" />}
-                      disabled={!ready}
-                      onClick={() =>
-                        setModelModal({
-                          open: true,
-                          providerId: provider.id,
-                          providerLabel: provider.name,
-                          initial: null,
-                        })
-                      }
-                    />
-                  </SettingsActionBar>
+                    </SettingsActionBar>
+                  ) : null}
                 </Fragment>
               )
             })}
@@ -551,38 +643,14 @@ export function ModelPage() {
           />
         ) : null}
       </SettingsGroup>
-      <SettingsWriteNote feedback={providerFeedback} />
-
-      <SettingsGroup>
-        <SettingsActionBar
-          description={
-            restartBanner.title !== "重启 Pi"
-              ? `${restartBanner.title} · ${restartBanner.description}`
-              : modelsHint
-          }
-        >
-          <SettingsActionButton
-            title="添加供应商"
-            leading={<Plus size={13} strokeWidth={1.8} aria-hidden="true" />}
-            disabled={!ready}
-            onClick={() => setProviderModal({ open: true, initial: null })}
-          />
-          <SettingsActionButton
-            title="刷新模型目录"
-            label={modelsLoading ? "正在读取…" : undefined}
-            hint={modelsHint}
-            disabled={!refreshReady || modelsLoading}
-            onClick={reloadAllCatalog}
-          />
-          <SettingsActionButton
-            title="重启 Pi"
-            label={restart.running ? "重启中…" : restartBanner.buttonLabel}
-            hint={restartBanner.description}
-            disabled={restartBanner.buttonDisabled}
-            onClick={restart.requestRestart}
-          />
-        </SettingsActionBar>
-      </SettingsGroup>
+      <SettingsWriteNote
+        feedback={providerFeedback}
+        fallback={
+          restartBanner.title !== "重启 Pi"
+            ? `${restartBanner.title} · ${restartBanner.description}`
+            : modelsHint
+        }
+      />
       <SettingsPiRestartDialog viewport="desktop" restart={restart} />
 
       {/* 组 3：上下文压缩（写 compaction.*） */}
@@ -660,6 +728,13 @@ export function ModelPage() {
         onClose={() => setModelModal({ open: false, providerId: "", initial: null })}
         onSave={handleSaveModel}
         onDelete={modelModal.initial ? handleDeleteModel : undefined}
+      />
+      <ProviderModelsFetchModal
+        open={fetchModal.open}
+        providerLabel={fetchModal.providerLabel}
+        result={fetchModal.result}
+        onClose={() => setFetchModal({ open: false, providerLabel: "", result: null })}
+        onImport={handleImportFetchedModels}
       />
     </div>
   )

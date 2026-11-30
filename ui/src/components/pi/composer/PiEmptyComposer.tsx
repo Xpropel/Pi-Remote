@@ -8,7 +8,7 @@ import { cn } from "@/lib/utils"
 import { PiCMenu } from "./PiCMenu"
 import { inputText, SEND_MUTED_STILL, TOUCH_44, type CVariant } from "./styles"
 
-/** 空状态 composer 里能打开的菜单。"model" 只为旧调用方保留：模型现在只读显示，不再有菜单 */
+/** 空状态 composer 里能打开的菜单 */
 export type PiEmptyMenu = "device" | "folder" | "plus" | "model"
 
 export interface PiEmptyComposerProps extends Omit<ComponentProps<"div">, "children"> {
@@ -19,7 +19,7 @@ export interface PiEmptyComposerProps extends Omit<ComponentProps<"div">, "child
   folder?: string | null
   /** 哪个选择器呈打开态（静态态：只认 device / folder，menu 垂在它下面；可交互：受控的打开菜单，配 onOpenChange） */
   open?: PiEmptyMenu | null
-  /** 新会话将用的模型（设备默认模型），只读显示：harness_start 不能指定模型，这里不能切 */
+  /** 新会话将用的模型（默认显示设备默认模型，支持在新会话页点击选择目标模型，发送创建新房间后生效） */
   model: { name: string; thinking: string }
   /** 模型名下面的一句说明 */
   modelNote?: string
@@ -37,10 +37,11 @@ export interface PiEmptyComposerProps extends Omit<ComponentProps<"div">, "child
   onSend?: () => void
   /** 打开 / 关掉某个菜单（不给时自己记） */
   onOpenChange?: (open: PiEmptyMenu | null) => void
-  /** 桌面三个锚定菜单的内容（PiDeviceMenu、PiFolderPicker、PiAttachMenu）；手机由容器开 sheet，只回调 onOpenChange */
+  /** 桌面锚定菜单的内容（PiDeviceMenu、PiFolderPicker、PiAttachMenu、PiModelMenu）；手机由容器开 sheet，只回调 onOpenChange */
   deviceMenu?: ReactNode
   folderMenu?: ReactNode
   plusMenu?: ReactNode
+  modelMenu?: ReactNode
   /** 菜单由容器开底部 sheet（默认 = 手机） */
   menusAsSheet?: boolean
   /** 第一条已发出、正在启动 pi：黑圆钮换成转圈，不能再点 */
@@ -89,6 +90,7 @@ export function PiEmptyComposer({
   deviceMenu,
   folderMenu,
   plusMenu,
+  modelMenu,
   menusAsSheet,
   sending = false,
   className,
@@ -115,17 +117,18 @@ export function PiEmptyComposer({
     el.style.height = `${el.scrollHeight}px`
   }, [isStatic, value])
 
-  // 框内底行的 + 菜单往下开，落在框下沿以下 MENU_GAP，不盖住正在写的字：
+  // 框内底行的 + / 模型菜单往下开，落在框下沿以下 MENU_GAP，不盖住正在写的字：
   // Radix 从触发钮量 sideOffset，所以要加上触发钮下沿到框下沿的距离，打开时量
   const [triggerRise, setTriggerRise] = useState(0)
-  const plusOpen = !isStatic && !sheetMenus && current === "plus"
+  const bottomMenuKind = !isStatic && !sheetMenus && (current === "plus" || current === "model") ? current : null
   useLayoutEffect(() => {
     const box = boxRef.current
-    const trigger = plusOpen ? box?.querySelector<HTMLElement>('[data-cw-id="pi-new-plus"]') : null
+    const selector = bottomMenuKind === "plus" ? '[data-cw-id="pi-new-plus"]' : bottomMenuKind === "model" ? '[data-cw-id="pi-new-model"]' : null
+    const trigger = selector ? box?.querySelector<HTMLElement>(selector) : null
     if (!box || !trigger) return
     const next = Math.max(0, Math.round(box.getBoundingClientRect().bottom - trigger.getBoundingClientRect().bottom))
     setTriggerRise((prev) => (prev === next ? prev : next))
-  }, [plusOpen, value])
+  }, [bottomMenuKind, value])
   const modelLabel = model.thinking ? `${model.name} · ${model.thinking}` : model.name
 
   const menuNode = (which: "device" | "folder") =>
@@ -258,14 +261,34 @@ export function PiEmptyComposer({
             "start",
             triggerRise + MENU_GAP,
           )}
-          {/* 只读：harness_start 不能指定模型，新会话用设备默认模型，会话起来后才能在追问框里切 */}
-          <div data-cw-id="pi-new-model" data-slot="pi-new-model" className="flex min-w-0 flex-col leading-(--cw-leading-tight)">
-            <span className={cn("truncate text-(--cw-text-2)", phone ? "text-(length:--cw-text-base)" : "text-(length:--cw-text-md)")}>
-              <span className="sr-only">新会话使用的模型：</span>
-              {modelLabel}
-            </span>
-            {modelNote ? <span className={cn("truncate text-(--cw-text-3)", phone ? "text-(length:--cw-text-sm)" : "text-(length:--cw-text-xs)")}>{modelNote}</span> : null}
-          </div>
+          {!isStatic && (modelMenu != null || sheetMenus) ? (
+            withMenu(
+              "model",
+              <TextSelector
+                data-cw-id="pi-new-model"
+                data-slot="pi-new-model"
+                label={modelLabel}
+                size={selectorSize}
+                open={current === "model"}
+                aria-label={`选择新会话模型：${modelLabel}`}
+                aria-haspopup={sheetMenus ? "dialog" : "menu"}
+                className={cn("min-w-0", phone && TOUCH_44)}
+                onClick={sheetClick("model", modelMenu)}
+              />,
+              modelMenu,
+              "bottom",
+              "start",
+              triggerRise + MENU_GAP,
+            )
+          ) : (
+            <div data-cw-id="pi-new-model" data-slot="pi-new-model" className="flex min-w-0 flex-col leading-(--cw-leading-tight)">
+              <span className={cn("truncate text-(--cw-text-2)", phone ? "text-(length:--cw-text-base)" : "text-(length:--cw-text-md)")}>
+                <span className="sr-only">新会话使用的模型：</span>
+                {modelLabel}
+              </span>
+              {modelNote ? <span className={cn("truncate text-(--cw-text-3)", phone ? "text-(length:--cw-text-sm)" : "text-(length:--cw-text-xs)")}>{modelNote}</span> : null}
+            </div>
+          )}
           <RoundIconButton
             variant={canSend || sending ? "send" : "send-muted"}
             data-cw-id={sending ? "pi-new-sending" : canSend ? "pi-new-send" : "pi-new-send-muted"}

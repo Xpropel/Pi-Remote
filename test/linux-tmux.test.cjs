@@ -17,8 +17,10 @@ const attach = require("../deploy/attach.cjs");
 
 const REPO = path.join(__dirname, "..");
 const ADMIN_TOKEN = "test-admin-token-tmux-3a7d";
+const DEPLOY_LIB_FILES = fs.readdirSync(path.join(REPO, "deploy", "lib")).filter((f) => f.endsWith(".cjs")).map((f) => "deploy/lib/" + f);
 const KIT_FILES = [
   "deploy/attach.cjs",
+  ...DEPLOY_LIB_FILES,
   "deploy/session-library.cjs",
   "deploy/attach.sh",
   "deploy/start-pi.sh",

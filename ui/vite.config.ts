@@ -29,6 +29,8 @@ const VENDOR_GROUPS = [
   },
   { name: "vendor-lucide", test: /node_modules[\\/]lucide-react[\\/]/ },
   { name: "vendor-marked", test: /node_modules[\\/]marked[\\/]/ },
+  // relay 协议 / 加密 / 转录数据层独立成稳定 chunk：改 UI 展示组件不失效协议层缓存，同时保持 PiApp 入口 chunk < 900KB
+  { name: "pi-relay", test: /[\\/]src[\\/]relay[\\/]/ },
   // 注意：不要用 `/node_modules[\\/]/` 兜底——dynamic import 的 shiki 语法包也来自 node_modules，
   // 兜底会把它们拉进首屏（实测 vendor-misc 9.9MB）。未命中分组的小依赖继续留在入口。
 ]
@@ -79,7 +81,7 @@ export default defineConfig({
   ...(gallery ? { base: "./" } : {}),
   resolve: {
     alias: {
-      "@": path.resolve(__dirname, "./src"),
+      "@": path.resolve(import.meta.dirname, "./src"),
     },
   },
   build: {
@@ -91,11 +93,11 @@ export default defineConfig({
     ...(gallery ? { modulePreload: false } : {}),
     rolldownOptions: {
       input: gallery
-        ? { gallery: path.resolve(__dirname, "gallery.html") }
-        : { index: path.resolve(__dirname, "index.html") },
+        ? { gallery: path.resolve(import.meta.dirname, "gallery.html") }
+        : { index: path.resolve(import.meta.dirname, "index.html") },
       // 画廊：不拆 chunk，整个入口一个 JS 文件，供上面的插件内联；
       // 产品构建：vendor 拆分（见 VENDOR_GROUPS）；shiki 语言包仍是按需 lazy chunk，不受影响
-      ...(gallery ? { output: { codeSplitting: false } } : { output: { advancedChunks: { groups: VENDOR_GROUPS } } }),
+      ...(gallery ? { output: { codeSplitting: false } } : { output: { codeSplitting: { groups: VENDOR_GROUPS } } }),
     },
   },
 })

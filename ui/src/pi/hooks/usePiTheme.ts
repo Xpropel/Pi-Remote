@@ -1,6 +1,7 @@
 import { useEffect, useLayoutEffect, useState, useSyncExternalStore } from "react"
 import type { PiUiActions } from "@/pi/hooks/usePiUiState"
 import { LEGACY_THEME_KEY, PI_PREFS_KEY, piThemePrefOf, resolvePiTheme, storedThemeOf, type PiThemePref } from "@/pi/model/prefs"
+import { nativeSyncStatusBar } from "@/platform/android"
 
 /*
  * 运行中的主题（PLAN 6.4，a 线；R2/p6-lanes.md §2.6）。首帧由 ui/index.html 的同步脚本按同一条规则写好，React 起来以后这里接手：
@@ -74,5 +75,8 @@ export function usePiTheme(pref: PiThemePref, act?: Pick<PiUiActions, "setPref">
   useLayoutEffect(() => {
     applyPiTheme(document, theme, effective)
   }, [theme, effective])
+  useEffect(() => {
+    void nativeSyncStatusBar(theme)
+  }, [theme])
   return theme
 }

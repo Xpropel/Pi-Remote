@@ -8,7 +8,7 @@
  * 注意：密钥与 env/headers 只传写入值；已有配置只展示脱敏提示（hasApiKey / apiKeyHint / envKeys / headerKeys）。
  * 所有样式复用 `.settings-modal-*` 类名与 tokens.css 变量，不出现字面色值。
  */
-import { useEffect, useId, useRef, useState, type FormEvent, type ReactNode } from "react"
+import { useEffect, useId, useMemo, useRef, useState, type FormEvent, type ReactNode } from "react"
 import { createPortal } from "react-dom"
 import { X } from "lucide-react"
 import { formatCommandArgs, splitCommandArgs } from "./pages/extensionsLogic.ts"
@@ -1307,6 +1307,245 @@ export function McpServerModal({ open, initialServer, onClose, onSave, onDelete 
           </button>
           <button type="submit" className="settings-modal-btn settings-modal-btn--primary" disabled={busy}>
             {saving ? "保存中…" : "保存"}
+          </button>
+        </div>
+      </form>
+    </SettingsModal>
+  )
+}
+
+/* ------------------------------------------------------------------ */
+/* 4. 按供应商拉取模型选择弹窗                                          */
+/* ------------------------------------------------------------------ */
+
+export interface FetchedProviderModel {
+  id: string
+  name?: string
+  contextWindow?: number
+  maxTokens?: number
+  reasoning?: boolean
+  input?: string[]
+}
+
+export interface FetchedProviderModelsResult {
+  provider: string
+  endpoint: string
+  protocol: string
+  models: FetchedProviderModel[]
+  totalFound: number
+  truncated: boolean
+  existingIds: string[]
+}
+
+export interface ProviderModelsFetchModalProps {
+  open: boolean
+  providerLabel: string
+  result: FetchedProviderModelsResult | null
+  onClose: () => void
+  onImport: (models: FetchedProviderModel[]) => Promise<void>
+}
+
+function formatTokenShort(count?: number): string | null {
+  if (!count || count <= 0) return null
+  if (count >= 1_000_000) return `${(count / 1_000_000).toFixed(count % 1_000_000 === 0 ? 0 : 1)}M`
+  if (count >= 1_000) return `${Math.round(count / 1_000)}k`
+  return String(count)
+}
+
+export function ProviderModelsFetchModal({
+  open,
+  providerLabel,
+  result,
+  onClose,
+  onImport,
+}: ProviderModelsFetchModalProps) {
+  const [query, setQuery] = useState("")
+  const [onlyNew, setOnlyNew] = useState(false)
+  const [selectedIds, setSelectedIds] = useState<string[]>([])
+  const [saving, setSaving] = useState(false)
+  const [error, setError] = useState<string | null>(null)
+
+  const existingSet = useMemo(() => new Set(result?.existingIds ?? []), [result?.existingIds])
+
+  useEffect(() => {
+    if (!open || !result) return
+    setQuery("")
+    setOnlyNew(false)
+    setSaving(false)
+    setError(null)
+    // 如果新发现模型数量较少（<= 12），默认全选方便直接导入；数量较多时留给用户搜索勾选，避免一次把菜单刷爆。
+    const freshIds = result.models.filter((m) => !result.existingIds.includes(m.id)).map((m) => m.id)
+    setSelectedIds(freshIds.length > 0 && freshIds.length <= 12 ? freshIds : [])
+  }, [open, result])
+
+  const selectedSet = useMemo(() => new Set(selectedIds), [selectedIds])
+
+  const filtered = useMemo(() => {
+    const list = result?.models ?? []
+    const needle = query.trim().toLowerCase()
+    return list.filter((m) => {
+      if (onlyNew && existingSet.has(m.id)) return false
+      if (!needle) return true
+      return m.id.toLowerCase().includes(needle) || (m.name?.toLowerCase().includes(needle) ?? false)
+    })
+  }, [result?.models, query, onlyNew, existingSet])
+
+  const toggleId = (id: string) => {
+    setSelectedIds((prev) => (prev.includes(id) ? prev.filter((item) => item !== id) : [...prev, id]))
+  }
+
+  const selectVisible = () => {
+    setSelectedIds((prev) => {
+      const next = new Set(prev)
+      for (const m of filtered) {
+        if (!existingSet.has(m.id)) next.add(m.id)
+      }
+      return [...next]
+    })
+  }
+
+  const clearSelected = () => setSelectedIds([])
+
+  const submit = async (event: FormEvent) => {
+    event.preventDefault()
+    if (!result || saving) return
+    const chosen = result.models.filter((m) => selectedSet.has(m.id))
+    if (chosen.length === 0) {
+      setError("请至少勾选一个要导入的模型")
+      return
+    }
+    setSaving(true)
+    setError(null)
+    try {
+      await onImport(chosen)
+      onClose()
+    } catch (err) {
+      setError(errorMessageOf(err))
+    } finally {
+      setSaving(false)
+    }
+  }
+
+  const totalFound = result?.totalFound ?? 0
+  const subtitle = result
+    ? `${result.endpoint ? `来源 ${result.endpoint} · ` : ""}共发现 ${totalFound} 个可用模型${result.truncated ? `（展示前 ${result.models.length} 个）` : ""}`
+    : ""
+
+  return (
+    <SettingsModal
+      open={open && Boolean(result)}
+      title={`拉取模型 · ${providerLabel || result?.provider || ""}`}
+      subtitle={subtitle}
+      busy={saving}
+      onClose={onClose}
+    >
+      <form className="settings-modal-form" noValidate onSubmit={(e) => void submit(e)}>
+        <div className="settings-modal-body">
+          {error ? (
+            <div className="settings-modal-error" role="alert">
+              {error}
+            </div>
+          ) : null}
+
+          <div className="settings-fetch-toolbar">
+            <input
+              type="search"
+              className="settings-modal-input"
+              aria-label="搜索模型"
+              placeholder="搜索模型 ID 或名称…"
+              value={query}
+              onChange={(e) => setQuery(e.target.value)}
+              disabled={saving}
+              autoComplete="off"
+              spellCheck={false}
+            />
+            <label className="settings-modal-check">
+              <input
+                type="checkbox"
+                checked={onlyNew}
+                onChange={(e) => setOnlyNew(e.target.checked)}
+                disabled={saving}
+              />
+              <span>仅看未添加</span>
+            </label>
+          </div>
+
+          <div className="settings-fetch-actions">
+            <span>{`已选 ${selectedIds.length} / ${result?.models.length ?? 0} 个`}</span>
+            <span className="settings-fetch-quick">
+              <button
+                type="button"
+                className="settings-fetch-link"
+                disabled={saving || filtered.length === 0}
+                onClick={selectVisible}
+              >
+                全选当前未添加
+              </button>
+              <button
+                type="button"
+                className="settings-fetch-link"
+                disabled={saving || selectedIds.length === 0}
+                onClick={clearSelected}
+              >
+                清空选择
+              </button>
+            </span>
+          </div>
+
+          <div className="settings-fetch-list" role="group" aria-label="拉取到的模型列表">
+            {filtered.length === 0 ? (
+              <div className="settings-fetch-empty">
+                {totalFound === 0 ? "该供应商接口未返回任何可用模型" : "没有匹配的模型"}
+              </div>
+            ) : (
+              filtered.map((model) => {
+                const already = existingSet.has(model.id)
+                const checked = selectedSet.has(model.id)
+                const cw = formatTokenShort(model.contextWindow)
+                const mt = formatTokenShort(model.maxTokens)
+                const metaParts = [
+                  model.name && model.name !== model.id ? model.name : null,
+                  cw ? `上下文 ${cw}` : null,
+                  mt ? `输出 ${mt}` : null,
+                ].filter(Boolean)
+                return (
+                  <label key={model.id} className="settings-fetch-item">
+                    <input
+                      type="checkbox"
+                      checked={checked}
+                      disabled={saving}
+                      onChange={() => toggleId(model.id)}
+                    />
+                    <span className="settings-fetch-item-main">
+                      <span className="settings-fetch-item-head">
+                        <span className="settings-fetch-item-id">{model.id}</span>
+                        {already ? <span className="settings-fetch-tag">已添加</span> : null}
+                        {model.reasoning ? <span className="settings-fetch-tag">推理</span> : null}
+                        {model.input?.includes("image") ? <span className="settings-fetch-tag">图片</span> : null}
+                      </span>
+                      {metaParts.length > 0 ? (
+                        <span className="settings-fetch-item-meta">{metaParts.join(" · ")}</span>
+                      ) : null}
+                    </span>
+                  </label>
+                )
+              })
+            )}
+          </div>
+        </div>
+
+        <div className="settings-modal-foot">
+          <span className="settings-modal-hint">已有模型会保留原自定义参数，不会覆盖</span>
+          <span className="settings-modal-spacer" />
+          <button type="button" className="settings-modal-btn settings-modal-btn--ghost" disabled={saving} onClick={onClose}>
+            取消
+          </button>
+          <button
+            type="submit"
+            className="settings-modal-btn settings-modal-btn--primary"
+            disabled={saving || selectedIds.length === 0}
+          >
+            {saving ? "导入中…" : `导入选中模型（${selectedIds.length}）`}
           </button>
         </div>
       </form>

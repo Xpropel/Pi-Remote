@@ -12,6 +12,7 @@ const path = require("node:path");
 const ROOT = path.resolve(__dirname, "..");
 const SOURCE = path.join(__dirname, "v4.json");
 const RELAY_COPY = path.join(ROOT, "relay", "protocol.json");
+const EXTENSION_SRC = path.join(ROOT, "extension", "src", "constants.ts");
 const EXTENSION = path.join(ROOT, "extension", "pi-remote-sync.ts");
 const BEGIN = "// @@PROTOCOL_BEGIN（由 protocol/sync.cjs 生成，勿手改）";
 const END = "// @@PROTOCOL_END";
@@ -50,10 +51,12 @@ function replaceBlock(text, block) {
 function plan() {
   const json = canonical();
   const out = [{ file: RELAY_COPY, want: json, have: fs.existsSync(RELAY_COPY) ? fs.readFileSync(RELAY_COPY, "utf8") : null }];
-  if (fs.existsSync(EXTENSION)) {
-    const have = fs.readFileSync(EXTENSION, "utf8");
-    const want = replaceBlock(have, extensionBlock(json));
-    out.push({ file: EXTENSION, want, have });
+  for (const target of [EXTENSION_SRC, EXTENSION]) {
+    if (fs.existsSync(target)) {
+      const have = fs.readFileSync(target, "utf8");
+      const want = replaceBlock(have, extensionBlock(json));
+      out.push({ file: target, want, have });
+    }
   }
   return out;
 }

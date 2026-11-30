@@ -154,13 +154,6 @@ export function usePiShortcuts(options: UsePiShortcutsOptions): void {
       }
       if (!handler) return
       event.preventDefault()
-      if (action === "new-session") {
-        void import("@/pi/containers/NewSessionContainer")
-          .then(({ resetNewSessionSelection }) => resetNewSessionSelection())
-          .catch(() => {})
-          .finally(() => handler())
-        return
-      }
       handler()
     }
 

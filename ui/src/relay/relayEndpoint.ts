@@ -1,0 +1,363 @@
+/**
+ * Multi-server relay endpoint parser & localStorage profile store.
+ *
+ * Pure TypeScript (zero React dependencies) so Node unit tests can exercise
+ * URL/link normalization, share/pair link extraction, and server profile CRUD
+ * directly. Used by both Web (optional custom server) and the Capacitor Android
+ * app (where there is no same-origin relay host).
+ */
+import { normalizePairCodeInput } from "./pairLink.ts"
+
+export const RELAY_SERVERS_STORAGE_KEY = "pi_remote_relay_servers_v1"
+export const RELAY_ACTIVE_URL_KEY = "pi_remote_relay_active_url_v1"
+export const MAX_SAVED_SERVERS = 12
+const DEFAULT_FALLBACK_WS = "ws://127.0.0.1:7002/"
+
+export interface RelayServerProfile {
+  id: string
+  name: string
+  url: string
+  host: string
+  token?: string
+  lastUsedAt: number
+}
+
+export interface ParsedRelayInput {
+  wsUrl: string
+  host: string
+  token?: string
+  pairCode?: string
+  name?: string
+}
+
+export interface StorageLike {
+  getItem(key: string): string | null
+  setItem(key: string, value: string): void
+  removeItem(key: string): void
+}
+
+interface CapacitorGlobal {
+  androidBridge?: unknown
+  Capacitor?: {
+    isNativePlatform?: () => boolean
+    getPlatform?: () => string
+  }
+}
+
+export function isNativeApp(): boolean {
+  try {
+    const g = globalThis as unknown as CapacitorGlobal
+    if (g.androidBridge) return true
+    const cap = g.Capacitor
+    return typeof cap?.isNativePlatform === "function" && cap.isNativePlatform() === true
+  } catch {
+    return false
+  }
+}
+
+export function isAndroidNative(): boolean {
+  try {
+    const g = globalThis as unknown as CapacitorGlobal
+    if (g.androidBridge) return true
+    const cap = g.Capacitor
+    return isNativeApp() && typeof cap?.getPlatform === "function" && cap.getPlatform() === "android"
+  } catch {
+    return false
+  }
+}
+
+function defaultStorage(): StorageLike | null {
+  try {
+    return typeof window !== "undefined" ? window.localStorage : null
+  } catch {
+    return null
+  }
+}
+
+function isLocalOrIpHostname(hostname: string): boolean {
+  const h = hostname.toLowerCase().replace(/^\[|\]$/g, "")
+  if (!h) return false
+  if (h === "localhost" || h.endsWith(".local") || h.endsWith(".lan") || h.endsWith(".home") || h.endsWith(".internal")) {
+    return true
+  }
+  // IPv4 address
+  if (/^\d{1,3}(\.\d{1,3}){3}$/.test(h)) return true
+  // IPv6 literal
+  if (h.includes(":")) return true
+  return false
+}
+
+function extractParamFromQueryOrHash(url: URL, keys: readonly string[]): string {
+  for (const key of keys) {
+    const q = url.searchParams.get(key)
+    if (q && q.trim()) return q.trim()
+  }
+  const hash = (url.hash || "").replace(/^#/, "")
+  if (hash) {
+    for (const part of hash.split("&")) {
+      const eq = part.indexOf("=")
+      if (eq < 0) continue
+      const k = part.slice(0, eq).trim()
+      if (!keys.includes(k)) continue
+      let val = part.slice(eq + 1)
+      try {
+        val = decodeURIComponent(val)
+      } catch {
+        /* keep raw */
+      }
+      if (val.trim()) return val.trim()
+    }
+  }
+  return ""
+}
+
+/**
+ * Parse a user-typed server address or pasted Pi-Remote share/pair link into a
+ * canonical `ws://` or `wss://` endpoint plus any embedded viewer token or
+ * pairing code.
+ *
+ * Accepted examples:
+ *   - `192.168.1.10:7002`               -> `ws://192.168.1.10:7002/`
+ *   - `relay.example.com`               -> `wss://relay.example.com/`
+ *   - `http://192.168.1.10:7002/#t=abc` -> `ws://192.168.1.10:7002/` + token
+ *   - `https://xxx.trycloudflare.com/#pair=K7Q4MX2P` -> `wss://.../` + pairCode
+ *   - `pi-remote://connect?url=...&token=...`
+ */
+export function parseRelayInput(raw: string): ParsedRelayInput | { error: string } {
+  const trimmed = String(raw || "").trim()
+  if (!trimmed) return { error: "请输入中转服务器地址" }
+  if (/[\u0000-\u001f\u007f\s]/.test(trimmed)) {
+    return { error: "服务器地址不能包含空格或换行" }
+  }
+
+  // Handle custom app deep link: pi-remote://connect?url=...&token=...&pair=...&name=...
+  if (/^pi-remote:\/\//i.test(trimmed)) {
+    let deep: URL
+    try {
+      deep = new URL(trimmed)
+    } catch {
+      return { error: "链接格式不正确" }
+    }
+    const targetUrl = extractParamFromQueryOrHash(deep, ["url", "relay", "server"])
+    if (!targetUrl) return { error: "链接里缺少服务器地址" }
+    const inner = parseRelayInput(targetUrl)
+    if ("error" in inner) return inner
+    const token = extractParamFromQueryOrHash(deep, ["token", "t"]) || inner.token
+    const rawPair = extractParamFromQueryOrHash(deep, ["pair"])
+    const pairCode = normalizePairCodeInput(rawPair) || inner.pairCode
+    const name = extractParamFromQueryOrHash(deep, ["name"]) || inner.name
+    return {
+      ...inner,
+      ...(token ? { token } : {}),
+      ...(pairCode ? { pairCode } : {}),
+      ...(name ? { name } : {}),
+    }
+  }
+
+  const schemeMatch = /^([a-zA-Z][a-zA-Z0-9+.-]*):\/\//.exec(trimmed)
+  let candidate = trimmed
+  if (schemeMatch) {
+    const scheme = schemeMatch[1].toLowerCase()
+    if (scheme !== "http" && scheme !== "https" && scheme !== "ws" && scheme !== "wss") {
+      return { error: "仅支持 http://、https://、ws:// 或 wss:// 地址" }
+    }
+  } else {
+    // Reject non-URL schemes like `javascript:alert(1)` or `file:///etc/passwd`
+    if (/^[a-zA-Z][a-zA-Z0-9+.-]*:/.test(trimmed) && !/^(\[|[0-9a-zA-Z.-]+:\d{1,5}(\/|$|\?|#))/.test(trimmed)) {
+      return { error: "仅支持 http://、https://、ws:// 或 wss:// 地址" }
+    }
+    // Infer protocol: LAN/IP/explicit non-443 port -> ws://, public domain -> wss://
+    const hostPortPart = trimmed.split(/[/?#]/, 1)[0]
+    const hostOnly = hostPortPart.startsWith("[")
+      ? hostPortPart.slice(0, hostPortPart.indexOf("]") + 1)
+      : hostPortPart.split(":")[0]
+    const portMatch = /:\d+$/.exec(hostPortPart)
+    const explicitPort = portMatch ? Number(portMatch[0].slice(1)) : 0
+    const useWs = isLocalOrIpHostname(hostOnly) || (explicitPort > 0 && explicitPort !== 443)
+    candidate = `${useWs ? "ws" : "wss"}://${trimmed}`
+  }
+
+  let parsed: URL
+  try {
+    parsed = new URL(candidate)
+  } catch {
+    return { error: "服务器地址格式不正确（示例：192.168.1.10:7002 或 https://relay.example.com）" }
+  }
+  if (!parsed.hostname) {
+    return { error: "服务器地址缺少主机名" }
+  }
+
+  const wsProto = parsed.protocol === "https:" || parsed.protocol === "wss:" ? "wss:" : "ws:"
+  // Keep path prefix if a reverse proxy mounts Pi-Remote under a sub-path, default "/"
+  const cleanPath = parsed.pathname && parsed.pathname !== "/" ? parsed.pathname.replace(/\/+$/, "") + "/" : "/"
+  const wsUrl = `${wsProto}//${parsed.host}${cleanPath}`
+
+  const token = extractParamFromQueryOrHash(parsed, ["token", "t"])
+  const rawPair = extractParamFromQueryOrHash(parsed, ["pair"])
+  const pairCode = normalizePairCodeInput(rawPair)
+
+  return {
+    wsUrl,
+    host: parsed.host,
+    ...(token ? { token } : {}),
+    ...(pairCode ? { pairCode } : {}),
+  }
+}
+
+export function relayDisplayHostFromUrl(url: string): string {
+  const s = String(url || "").trim()
+  if (!s) return ""
+  try {
+    return new URL(s).host || s
+  } catch {
+    return s
+  }
+}
+
+export function readActiveRelayUrl(storage: StorageLike | null = defaultStorage()): string {
+  if (!storage) return ""
+  try {
+    const raw = storage.getItem(RELAY_ACTIVE_URL_KEY)
+    if (!raw) return ""
+    const parsed = parseRelayInput(raw)
+    return "error" in parsed ? "" : parsed.wsUrl
+  } catch {
+    return ""
+  }
+}
+
+export function writeActiveRelayUrl(url: string, storage: StorageLike | null = defaultStorage()): void {
+  if (!storage) return
+  try {
+    const trimmed = String(url || "").trim()
+    if (!trimmed) {
+      storage.removeItem(RELAY_ACTIVE_URL_KEY)
+      return
+    }
+    const parsed = parseRelayInput(trimmed)
+    if (!("error" in parsed)) {
+      storage.setItem(RELAY_ACTIVE_URL_KEY, parsed.wsUrl)
+    }
+  } catch {
+    /* ignore storage failures */
+  }
+}
+
+export function loadSavedServers(storage: StorageLike | null = defaultStorage()): RelayServerProfile[] {
+  if (!storage) return []
+  try {
+    const raw = storage.getItem(RELAY_SERVERS_STORAGE_KEY)
+    if (!raw) return []
+    const arr = JSON.parse(raw)
+    if (!Array.isArray(arr)) return []
+    const out: RelayServerProfile[] = []
+    const seen = new Set<string>()
+    for (const item of arr) {
+      if (!item || typeof item !== "object") continue
+      const rec = item as Record<string, unknown>
+      const parsed = typeof rec.url === "string" ? parseRelayInput(rec.url) : { error: "bad" }
+      if ("error" in parsed) continue
+      if (seen.has(parsed.wsUrl)) continue
+      seen.add(parsed.wsUrl)
+      out.push({
+        id: typeof rec.id === "string" && rec.id ? rec.id : parsed.wsUrl,
+        name: typeof rec.name === "string" && rec.name.trim() ? rec.name.trim().slice(0, 64) : parsed.host,
+        url: parsed.wsUrl,
+        host: parsed.host,
+        ...(typeof rec.token === "string" && rec.token.trim() ? { token: rec.token.trim() } : {}),
+        lastUsedAt: typeof rec.lastUsedAt === "number" && Number.isFinite(rec.lastUsedAt) ? rec.lastUsedAt : 0,
+      })
+      if (out.length >= MAX_SAVED_SERVERS) break
+    }
+    out.sort((a, b) => b.lastUsedAt - a.lastUsedAt)
+    return out
+  } catch {
+    return []
+  }
+}
+
+export function saveServerProfile(
+  input: { url: string; name?: string; token?: string },
+  storage: StorageLike | null = defaultStorage(),
+): RelayServerProfile[] {
+  const parsed = parseRelayInput(input.url)
+  if ("error" in parsed) return loadSavedServers(storage)
+  const existing = loadSavedServers(storage)
+  const prev = existing.find((s) => s.url === parsed.wsUrl)
+  const nextProfile: RelayServerProfile = {
+    id: prev?.id ?? parsed.wsUrl,
+    name: (input.name && input.name.trim().slice(0, 64)) || prev?.name || parsed.host,
+    url: parsed.wsUrl,
+    host: parsed.host,
+    ...(input.token && input.token.trim()
+      ? { token: input.token.trim() }
+      : prev?.token
+        ? { token: prev.token }
+        : {}),
+    lastUsedAt: Date.now(),
+  }
+  const merged = [nextProfile, ...existing.filter((s) => s.url !== parsed.wsUrl)].slice(0, MAX_SAVED_SERVERS)
+  if (storage) {
+    try {
+      storage.setItem(RELAY_SERVERS_STORAGE_KEY, JSON.stringify(merged))
+    } catch {
+      /* ignore */
+    }
+  }
+  return merged
+}
+
+export function removeServerProfile(
+  idOrUrl: string,
+  storage: StorageLike | null = defaultStorage(),
+): RelayServerProfile[] {
+  const next = loadSavedServers(storage).filter((s) => s.id !== idOrUrl && s.url !== idOrUrl)
+  if (storage) {
+    try {
+      storage.setItem(RELAY_SERVERS_STORAGE_KEY, JSON.stringify(next))
+    } catch {
+      /* ignore */
+    }
+  }
+  return next
+}
+
+/**
+ * Resolve the effective WebSocket URL for `useRelay`.
+ * Priority:
+ *   1. User-selected custom server saved in localStorage (used by Android app & optional Web switch)
+ *   2. Build-time `VITE_RELAY_URL`
+ *   3. Same-origin `location.host` when running in a standard Web browser
+ *   4. Empty string `""` when running inside the native Android app with no server configured yet
+ *   5. `ws://127.0.0.1:7002/` fallback for non-HTTP dev/test environments
+ */
+export function resolveRelayWsUrl(
+  envUrl?: string | null,
+  loc?: { host: string; protocol: string } | null,
+  storage: StorageLike | null = defaultStorage(),
+  native: boolean = isNativeApp(),
+): string {
+  const custom = readActiveRelayUrl(storage)
+  if (custom) return custom
+  if (envUrl) return String(envUrl)
+  if (!native && loc?.host && loc.protocol.startsWith("http")) {
+    const proto = loc.protocol === "https:" ? "wss:" : "ws:"
+    return `${proto}//${loc.host}/`
+  }
+  if (native) return ""
+  return DEFAULT_FALLBACK_WS
+}
+
+export function resolveRelayDisplayHost(
+  envUrl?: string | null,
+  loc?: { host: string; protocol: string } | null,
+  storage: StorageLike | null = defaultStorage(),
+  native: boolean = isNativeApp(),
+): string {
+  const custom = readActiveRelayUrl(storage)
+  if (custom) return relayDisplayHostFromUrl(custom)
+  if (envUrl) return relayDisplayHostFromUrl(String(envUrl))
+  if (!native && loc?.host && loc.protocol.startsWith("http")) return loc.host
+  if (native) return ""
+  return "127.0.0.1:7002"
+}

@@ -175,6 +175,24 @@
   line-height: 1.4;
 }
 
+[data-pi-settings-mobile] .sm-group-header {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  margin: 0 4px 10px;
+}
+
+[data-pi-settings-mobile] .sm-group-header .sm-group-label {
+  margin: 0;
+}
+
+[data-pi-settings-mobile] .sm-group-actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+}
+
 [data-pi-settings-mobile] .sm-group-description {
   margin: -2px 4px 8px;
   color: var(--st-text-4);
@@ -1551,6 +1569,19 @@
 
 [data-pi-settings-mobile] .sm-provider .sm-row {
   border-top: 1px solid var(--st-divider);
+}
+
+[data-pi-settings-mobile] .sm-row.sm-provider-header-row {
+  flex-wrap: wrap;
+  gap: 8px 12px;
+}
+
+[data-pi-settings-mobile] .sm-provider-actions {
+  display: inline-flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 6px;
 }
 
 /* ---------------- 首页 ---------------- */

@@ -15,6 +15,7 @@ import { LANGUAGE_LABELS, SUPPORTED_LANGUAGES } from "../../../../i18n/locale.ts
 import { commandErrorText, usePrefsWriter, useSettingsPrefs } from "@/pi/containers/cShared"
 import { useNow } from "@/pi/hooks/useNow"
 import { serverDisplayName } from "@/pi/model/serverName"
+import { isNativeApp, readActiveRelayUrl, relayDisplayHostFromUrl } from "@/relay/relayEndpoint"
 import { switchDisplayStateOf } from "@/pi/model/switchSync"
 import type { PiApprovalGateTier } from "@/pi/model/prefs"
 import { useSettings } from "../../SettingsContext.tsx"
@@ -80,16 +81,20 @@ const APPROVAL_TIER_OPTIONS = [
   { value: "list", title: "只问名单里的工具" },
 ] as const satisfies readonly { value: PiApprovalGateTier; title: string }[]
 
-function serverAddress(): string {
+function serverAddress(relayUrl?: string): string {
   try {
+    const custom = relayUrl || readActiveRelayUrl()
+    if (custom) return relayDisplayHostFromUrl(custom)
     return typeof window !== "undefined" && window.location.host ? window.location.host : "—"
   } catch {
     return "—"
   }
 }
 
-function hostname(): string {
+function hostname(relayUrl?: string): string {
   try {
+    const custom = relayUrl || readActiveRelayUrl()
+    if (custom) return relayDisplayHostFromUrl(custom)
     return typeof window === "undefined" ? "" : window.location.hostname
   } catch {
     return ""
@@ -105,8 +110,15 @@ export function GeneralPage() {
   const identityRequired = switchDisplayStateOf(relay.switchSyncView, relay.viewerIdentity) === "identity-required"
   const settingsDoc = useSettingsDocument(relay)
   const writer = useSettingsWriter(relay)
+  const native = isNativeApp()
   const connected = relay.authed && relay.browserOnline
-  const connectionText = connected ? `已连接 · ${serverDisplayName(relay.serverName, hostname())}` : relay.browserOnline ? "未连接" : "浏览器离线"
+  const connectionText = connected
+    ? `已连接 · ${serverDisplayName(relay.serverName, hostname(relay.relayUrl))}`
+    : relay.browserOnline
+      ? "未连接"
+      : native
+        ? "网络已断开"
+        : "浏览器离线"
   const dictationKeys = prefs.dictationShortcut.split(/\s+\+\s+/).filter(Boolean)
   const writeHint = readOnlyHintOf(settingsDoc, writer)
   const writeDisabled = !writer.canWrite || settingsDoc.phase !== "ready" || writer.saving !== null
@@ -152,11 +164,13 @@ export function GeneralPage() {
             onChange={(value) => act.setPref("startView", value)}
           />
         </MobileField>
-        <MobileSwitchRow
-          title="侧边栏常驻搜索框"
-          checked={prefs.sidebarPersistentSearch}
-          onChange={(checked) => act.setPref("sidebarPersistentSearch", checked)}
-        />
+        {!native && (
+          <MobileSwitchRow
+            title="侧边栏常驻搜索框"
+            checked={prefs.sidebarPersistentSearch}
+            onChange={(checked) => act.setPref("sidebarPersistentSearch", checked)}
+          />
+        )}
         <MobileSelect
           label="界面语言"
           value={prefs.language}
@@ -166,12 +180,14 @@ export function GeneralPage() {
       </MobileGroup>
 
       <MobileGroup label="发送与会话">
-        <MobileField
-          title="发送消息"
-          value={prefs.sendKey}
-          options={SEND_KEY_OPTIONS}
-          onChange={(value) => act.setPref("sendKey", value)}
-        />
+        {!native && (
+          <MobileField
+            title="发送消息"
+            value={prefs.sendKey}
+            options={SEND_KEY_OPTIONS}
+            onChange={(value) => act.setPref("sendKey", value)}
+          />
+        )}
         <MobileSwitchRow
           title="生成时自动滚到底部"
           checked={prefs.autoScroll}
@@ -258,14 +274,14 @@ export function GeneralPage() {
           )}
         </MobileRow>
         <MobileRow
-          title="在网页上回答电脑上的确认框"
-          tooltip="将设备终端弹出的确认框转发到网页端作答；关闭后仅能在设备终端内确认。"
+          title={native ? "在手机上回答电脑上的确认框" : "在网页上回答电脑上的确认框"}
+          tooltip="将设备终端弹出的确认框转发到移动端作答；关闭后仅能在设备终端内确认。"
         >
           {identityRequired ? (
             <MobileValue>需先启用身份</MobileValue>
           ) : (
             <MobileSwitch
-              label="在网页上回答电脑上的确认框"
+              label={native ? "在手机上回答电脑上的确认框" : "在网页上回答电脑上的确认框"}
               checked={conversation.dialogRemote}
               disabled={switchesPending}
               onChange={(checked) => writeConversation({ dialogRemote: checked })}
@@ -316,20 +332,22 @@ export function GeneralPage() {
           checked={prefs.speechToText}
           onChange={(checked) => act.setPref("speechToText", checked)}
         />
-        <MobileRow title="听写快捷键">
-          <SettingsShortcutCapture
-            label="听写快捷键"
-            keys={dictationKeys}
-            onChange={(keys) => act.setPref("dictationShortcut", keys.join(" + "))}
-          />
-        </MobileRow>
+        {!native && (
+          <MobileRow title="听写快捷键">
+            <SettingsShortcutCapture
+              label="听写快捷键"
+              keys={dictationKeys}
+              onChange={(keys) => act.setPref("dictationShortcut", keys.join(" + "))}
+            />
+          </MobileRow>
+        )}
       </MobileGroup>
 
       <MobileGroup label="中转服务器">
         <MobileRow title="连接状态">
           <MobileStatusLine tone={connected ? "online" : "offline"}>{connectionText}</MobileStatusLine>
         </MobileRow>
-        <MobileReadOnlyRow title="服务器地址" value={serverAddress()} />
+        <MobileReadOnlyRow title="服务器地址" value={serverAddress(relay.relayUrl)} />
         <MobileActionBar
           title="连接与配对"
           description={diag.text}
@@ -343,6 +361,13 @@ export function GeneralPage() {
             }}
           />
           <MobileActionButton title="重新配对" onClick={act.openPairing} />
+          <MobileActionButton
+            title="切换服务器"
+            label="切换服务器"
+            onClick={() => {
+              relay.logout()
+            }}
+          />
         </MobileActionBar>
       </MobileGroup>
 

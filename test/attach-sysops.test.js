@@ -605,6 +605,161 @@ test("harness_restart: tmux pi is SIGTERMed, relaunched with its session, and co
   assert.deepEqual(ctl.operationStatus.result.failed, []);
 });
 
+test("harness_restart: Windows console pi with pidFile receives .stop signal, cleans up, relaunches with new PI_REMOTE_PID_FILE, and falls back from session_not_found to cwd", async () => {
+  const dir = tmpDir();
+  const app = "D:\\pi-work";
+  const startPi = path.join(dir, "start-pi.cmd");
+  fs.writeFileSync(startPi, "@echo off\r\n");
+  const pidFile = attach.pidFilePath("win-old-test", dir);
+  fs.mkdirSync(path.dirname(pidFile), { recursive: true });
+  fs.writeFileSync(pidFile, JSON.stringify({ pid: 24680, ppid: 1200, startedAt: Date.now(), cwd: app }) + "\n");
+
+  let alive = true;
+  const spawnedSpecs = [];
+  const frames = [];
+  const ctl = new attach.AttachController({
+    platform: "win32",
+    relay: "ws://127.0.0.1:7001",
+    deviceId: "dev-win",
+    projects: [app],
+    attachFile: path.join(dir, "remote-attach.json"),
+    exitHome: dir,
+    startPi,
+    existsDir: () => true,
+    status: false,
+    exit: () => {},
+    writeOut: () => {},
+    spawnImpl: (file, args, options) => {
+      spawnedSpecs.push({ file, args, options });
+      const child = new EventEmitter();
+      child.unref = () => {};
+      setImmediate(() => {
+        child.emit("exit", 0);
+        // New room comes online shortly after spawn
+        ctl.observeRooms([{ id: "s-new", cwd: app, online: true }]);
+      });
+      return child;
+    },
+    // Simulate brand-new empty session with no .jsonl yet -> session_not_found -> cwd fallback!
+    sessionLookup: async () => null,
+    opsKillProcess: (pid, signal) => {
+      if (pid === 24680 && signal === 0) {
+        // As soon as .stop file is written, simulate pi-remote-sync exiting cleanly
+        if (fs.existsSync(`${pidFile}.stop`)) {
+          const req = JSON.parse(fs.readFileSync(`${pidFile}.stop`, "utf8"));
+          assert.equal(req.pid, 24680);
+          alive = false;
+        }
+        if (!alive) {
+          const err = new Error("ESRCH");
+          err.code = "ESRCH";
+          throw err;
+        }
+      }
+    },
+    opsDelayImpl: async () => {},
+    opsStopGraceMs: 1000,
+    opsRoomWaitMs: 3000,
+    launchWaitMs: 3000,
+  });
+  ctl.ws = {
+    readyState: 1,
+    send(payload) {
+      frames.push(JSON.parse(payload));
+    },
+    close() {},
+  };
+  ctl.onlineRooms = [{ id: "s-empty", cwd: app, online: true }];
+  ctl.spawnedByCwd.set(attach.normalizeDir(app, "win32"), {
+    at: Date.now(),
+    roomId: "s-empty",
+    pidFile,
+    source: "cli",
+  });
+
+  await ctl.handleMessage({ type: "command", id: "r-win", command: "harness_restart", args: {} });
+  const accepted = frames.find((f) => f.id === "r-win");
+  assert.equal(accepted.ok, true);
+  assert.equal(accepted.data.accepted, true);
+
+  await waitFor(() => ctl.operationStatus.state !== "running");
+  assert.equal(ctl.operationStatus.state, "succeeded");
+  assert.equal(ctl.operationStatus.result.restarted, 1);
+  assert.deepEqual(ctl.operationStatus.result.failed, []);
+  assert.equal(fs.existsSync(pidFile), false, "old pidFile must be cleaned up");
+  assert.equal(fs.existsSync(`${pidFile}.stop`), false, "stop signal file must be cleaned up");
+  assert.equal(spawnedSpecs.length, 1);
+  assert.equal(spawnedSpecs[0].file, "cmd.exe");
+  assert.ok(spawnedSpecs[0].options?.env?.PI_REMOTE_PID_FILE, "relaunched Windows pi must receive a fresh PI_REMOTE_PID_FILE");
+});
+
+test("harness_restart: macOS Terminal pi with pidFile sends .stop + SIGTERM and escalates to SIGKILL when hung", async () => {
+  const dir = tmpDir();
+  const app = path.join(dir, "app");
+  fs.mkdirSync(app);
+  const startPi = path.join(dir, "start-pi.sh");
+  fs.writeFileSync(startPi, "exit 0\n");
+  const pidFile = attach.pidFilePath("term-hung-test", dir);
+  fs.mkdirSync(path.dirname(pidFile), { recursive: true });
+  fs.writeFileSync(pidFile, JSON.stringify({ pid: 35791, ppid: 900, startedAt: Date.now(), cwd: app }) + "\n");
+
+  let alive = true;
+  const signals = [];
+  const frames = [];
+  const ctl = new attach.AttachController({
+    platform: "darwin",
+    launcher: "terminal",
+    relay: "ws://127.0.0.1:7001",
+    deviceId: "dev-mac",
+    projects: [app],
+    attachFile: path.join(dir, "remote-attach.json"),
+    exitHome: dir,
+    scriptDir: dir,
+    startPi,
+    status: false,
+    exit: () => {},
+    writeOut: () => {},
+    spawnImpl: () => {
+      const child = new EventEmitter();
+      child.unref = () => {};
+      setImmediate(() => {
+        child.emit("exit", 0);
+        ctl.observeRooms([{ id: "s-mac", cwd: app, online: true }]);
+      });
+      return child;
+    },
+    sessionLookup: async () => ({ id: "s-mac", path: path.join(dir, "s-mac.jsonl"), cwd: app }),
+    opsKillProcess: (pid, signal) => {
+      signals.push([pid, signal]);
+      if (pid === 35791 && signal === "SIGKILL") alive = false;
+      if (pid === 35791 && signal === 0 && !alive) {
+        const err = new Error("ESRCH");
+        err.code = "ESRCH";
+        throw err;
+      }
+    },
+    opsDelayImpl: async () => {},
+    opsStopGraceMs: 0,
+    opsRoomWaitMs: 3000,
+    launchWaitMs: 3000,
+  });
+  ctl.ws = {
+    readyState: 1,
+    send(payload) {
+      frames.push(JSON.parse(payload));
+    },
+    close() {},
+  };
+  ctl.onlineRooms = [{ id: "s-mac", cwd: app, online: true }];
+  ctl.spawnedBySession.set("s-mac", { at: Date.now(), pidFile, source: "remote" });
+
+  await ctl.handleMessage({ type: "command", id: "r-mac", command: "harness_restart", args: {} });
+  await waitFor(() => ctl.operationStatus.state !== "running");
+  assert.equal(ctl.operationStatus.state, "succeeded");
+  assert.ok(signals.some(([pid, sig]) => pid === 35791 && sig === "SIGTERM"), "POSIX Terminal pi must receive SIGTERM");
+  assert.ok(signals.some(([pid, sig]) => pid === 35791 && sig === "SIGKILL"), "hung pi must escalate to SIGKILL");
+});
+
 /* ---------------- update_components ---------------- */
 
 const RELEASE = {

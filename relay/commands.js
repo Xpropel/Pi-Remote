@@ -6,7 +6,7 @@ const { send, ackFrame } = require("./wire");
 
 /* ---------------- 命令超时表（relay 是唯一权威；转发给扩展，回给 viewer） ---------------- */
 const SESSION_OP_COMMANDS = new Set(["new_session", "switch_session", "fork", "clone", "navigate_tree", "delete_session"]);
-const SLOW_READ_COMMANDS = new Set(["export_session", "list_sessions", "get_entries", "get_projection", "get_tree", "get_session_stats", "get_file", "get_image", "search_session_bodies"]);
+const SLOW_READ_COMMANDS = new Set(["export_session", "list_sessions", "get_entries", "get_projection", "get_tree", "get_session_stats", "get_file", "get_image", "search_session_bodies", "fetch_provider_models"]);
 /** 没有活动房间也能对目标 .jsonl 执行的会话文件操作（改名/导出/冷 fork）。 */
 const INACTIVE_SESSION_COMMANDS = new Set(["rename_session_file", "export_session_file", "fork_session_file"]);
 /** Mutating system operations (device.ops): attach executes them fire-and-track,
@@ -55,7 +55,8 @@ const DEVICE_COMMANDS = new Set([
   ...INACTIVE_SESSION_COMMANDS,
   "get_settings", "settings_set", "get_available_models", "get_provider_auth",
   "get_models_config", "upsert_model_provider", "delete_model_provider",
-  "upsert_provider_model", "delete_provider_model",
+  "upsert_provider_model", "upsert_provider_models", "delete_provider_model",
+  "fetch_provider_models",
   "get_mcp_servers", "upsert_mcp_server", "toggle_mcp_server", "delete_mcp_server",
   "get_commands", "get_prevent_sleep", "set_prevent_sleep",
 ]);
@@ -73,7 +74,8 @@ const FALLBACK_DEVICE_COMMANDS = new Set([
   "get_settings", "settings_set",
   "get_available_models", "get_provider_auth", "get_models_config",
   "upsert_model_provider", "delete_model_provider",
-  "upsert_provider_model", "delete_provider_model",
+  "upsert_provider_model", "upsert_provider_models", "delete_provider_model",
+  "fetch_provider_models",
   "get_mcp_servers", "upsert_mcp_server", "toggle_mcp_server", "delete_mcp_server",
   ...DIRECT_DEVICE_COMMANDS,
 ]);

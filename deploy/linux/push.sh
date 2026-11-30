@@ -22,6 +22,12 @@ kit_files=(
   protocol/v4.json
   extension/pi-remote-sync.ts
   deploy/attach.cjs
+  deploy/lib/attach-env.cjs
+  deploy/lib/attach-keys.cjs
+  deploy/lib/attach-launch.cjs
+  deploy/lib/attach-local-mode.cjs
+  deploy/lib/attach-sysops.cjs
+  deploy/lib/config-bridge.cjs
   deploy/session-library.cjs
   deploy/attach.sh
   deploy/start-pi.sh

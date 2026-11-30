@@ -14,6 +14,7 @@
 import { useEffect, useMemo, useRef, useState } from "react"
 import { pageAway } from "@/chat/composer/faviconBadge"
 import { playCompletionSound } from "@/chat/composer/sound"
+import { isNativeApp, nativeFireNotification } from "@/platform/android"
 import {
   notificationNoticeOf,
   notificationSoundVisible,
@@ -27,6 +28,10 @@ import {
 } from "../model/settingsHost"
 
 function fireSystemNotification(title: string, tag: string): void {
+  if (isNativeApp()) {
+    void nativeFireNotification("Pi-Remote", title, tag)
+    return
+  }
   if (typeof window === "undefined" || typeof Notification === "undefined") return
   if (Notification.permission !== "granted") return
   try {

@@ -224,7 +224,7 @@ export function useMobileSidebarData(p: VariantAppProps, input: MobileSidebarDat
     const data = {
       style: input.style,
       theme: input.theme,
-      serverName: sidebarIdentityNameOf(relay.serverName, typeof location === "undefined" ? "" : location.host),
+      serverName: sidebarIdentityNameOf(relay.serverName, relay.relayDisplayHost || (typeof location === "undefined" ? "" : location.host)),
       serverUrl: undefined,
       online: relay.status === "已连接",
       devices: sortedDevices.map((device: PiSidebarDevice) => ({ ...device, current: device.id === relay.selectedDeviceId })),

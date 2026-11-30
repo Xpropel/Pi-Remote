@@ -1,24 +1,131 @@
 import { useState } from "react"
 import { LanguagePicker } from "./LanguagePicker.tsx"
-import { PiLoginCard } from "@/components/pi/shell"
+import { PiLoginCard, PiQrScannerModal } from "@/components/pi/shell"
 import { PiPhonePage, usePiFrame, usePiStatic } from "@/components/pi/shared"
 import { relayHostOf } from "@/pi/model/boot"
 import { shouldAutoOpenDeviceHub, writeDeviceHubPicked } from "@/pi/model/deviceHub"
 import { readPiSettingsPrefs } from "@/pi/model/settingsHost"
+import {
+  isNativeApp,
+  parseRelayInput,
+  readActiveRelayUrl,
+  relayDisplayHostFromUrl,
+  type RelayServerProfile,
+} from "@/relay/relayEndpoint"
+import { nativeReadClipboardText } from "@/platform/android"
 import type { PiContainerProps } from "./types"
 
 /**
  * 登录（plan §7.1 login，a 线）：PiLoginCard + relay.login / authError；token 去空白后非空才能点"连接"（design §9.2）。
  * auth → auth_result；失败后 relay 清掉本地 token（4003）并写 authError，这里在输入框下红字说明。token 只在输入框和 relay.login 里，不进日志。
- * 脚注的 relay 地址口径同 useRelay 的 wsUrl（VITE_RELAY_URL > 同源 > 127.0.0.1:7002）。
- * 桌面：满屏居中（略偏上）；手机：PiPhonePage 里卡顶在安全区下 96。
+ * 脚注的 relay 地址口径同 useRelay 的 wsUrl（已选自定义服务器 > VITE_RELAY_URL > 同源 > 127.0.0.1:7002）。
+ * 安卓 App 内默认展开服务器地址选择与粘贴/扫码填入；Web 端默认保持极简，可按需点「切换服务器」展开。
  */
 export function LoginContainer(props: PiContainerProps) {
   const { relay, act, variant } = props
   const frame = usePiFrame()
   const isStatic = usePiStatic()
-  const host = relayHostOf(import.meta.env.VITE_RELAY_URL, location)
+  const native = isNativeApp()
+  const activeUrl = relay.relayUrl || readActiveRelayUrl()
+  const host = activeUrl
+    ? relayDisplayHostFromUrl(activeUrl)
+    : native
+      ? ""
+      : relayHostOf(import.meta.env.VITE_RELAY_URL, location)
+  const [serverEditable, setServerEditable] = useState(() => native || !!activeUrl)
+  const [serverValue, setServerValue] = useState(() => activeUrl || (native ? "" : host))
+  const [serverError, setServerError] = useState("")
   const [value, setValue] = useState("")
+  const [qrOpen, setQrOpen] = useState(false)
+
+  const applyScannedOrPasted = (raw: string) => {
+    const text = raw.trim()
+    if (!text) return
+    const parsed = parseRelayInput(text)
+    if (!("error" in parsed)) {
+      setServerValue(parsed.wsUrl)
+      setServerError("")
+      if (parsed.token) setValue(parsed.token)
+      return
+    }
+    // Plain token pasted directly when server is already filled
+    if (text.length >= 16 && !/\s/.test(text) && !text.includes("://")) {
+      setValue(text)
+      return
+    }
+    setServerValue(text)
+    setServerError(parsed.error)
+  }
+
+  const handlePasteLink = () => {
+    void (async () => {
+      const nativeText = await nativeReadClipboardText()
+      if (nativeText !== null) {
+        if (nativeText.trim()) applyScannedOrPasted(nativeText)
+        else setServerError("剪贴板为空")
+        return
+      }
+      if (typeof navigator !== "undefined" && typeof navigator.clipboard?.readText === "function") {
+        try {
+          const text = await navigator.clipboard.readText()
+          if (text.trim()) applyScannedOrPasted(text)
+          else setServerError("剪贴板为空")
+          return
+        } catch {
+          /* fall through */
+        }
+      }
+      setServerError("无法读取剪贴板，请长按输入框手动粘贴")
+    })()
+  }
+
+  const handlePickServer = (profile: RelayServerProfile) => {
+    setServerValue(profile.url)
+    setServerError("")
+    if (profile.token) setValue(profile.token)
+  }
+
+  const handleSubmit = () => {
+    let effectiveToken = value.trim()
+    if (serverEditable) {
+      const parsed = parseRelayInput(serverValue)
+      if ("error" in parsed) {
+        setServerError(parsed.error)
+        return
+      }
+      setServerError("")
+      if (!effectiveToken && parsed.token) {
+        effectiveToken = parsed.token
+        setValue(effectiveToken)
+      }
+      const switched = relay.switchServer?.(parsed.wsUrl, {
+        token: effectiveToken,
+        ...(parsed.name ? { name: parsed.name } : {}),
+      })
+      if (switched && !switched.ok) {
+        setServerError(switched.error)
+        return
+      }
+    } else {
+      relay.login(effectiveToken)
+    }
+    writeDeviceHubPicked(false, typeof sessionStorage === "undefined" ? null : sessionStorage)
+    const search = typeof location === "undefined" ? "" : location.search
+    const startView = readPiSettingsPrefs(typeof localStorage === "undefined" ? null : localStorage).startView
+    if (
+      shouldAutoOpenDeviceHub({
+        isProduct: frame.mode === "product",
+        isStatic,
+        token: effectiveToken,
+        search,
+        hubPicked: false,
+        startView,
+      })
+    ) {
+      act.openDeviceHub()
+    }
+  }
+
   const card = (
     <PiLoginCard
       variant={variant}
@@ -26,35 +133,55 @@ export function LoginContainer(props: PiContainerProps) {
       state={relay.authError ? "error" : value.trim() ? "typing" : "empty"}
       value={value}
       onValueChange={setValue}
-      onSubmit={() => {
-        writeDeviceHubPicked(false, typeof sessionStorage === "undefined" ? null : sessionStorage)
-        const search = typeof location === "undefined" ? "" : location.search
-        const startView = readPiSettingsPrefs(typeof localStorage === "undefined" ? null : localStorage).startView
-        relay.login(value)
-        if (
-          shouldAutoOpenDeviceHub({
-            isProduct: frame.mode === "product",
-            isStatic,
-            token: value,
-            search,
-            hubPicked: false,
-            startView,
-          })
-        ) {
-          act.openDeviceHub()
+      serverEditable={serverEditable}
+      serverValue={serverValue}
+      onServerChange={(next) => {
+        setServerError("")
+        const parsed = parseRelayInput(next)
+        if (!("error" in parsed) && parsed.token && !value.trim()) {
+          setServerValue(parsed.wsUrl)
+          setValue(parsed.token)
+          return
         }
+        setServerValue(next)
       }}
+      serverError={serverError || undefined}
+      savedServers={relay.savedServers}
+      onPickServer={handlePickServer}
+      onDeleteServer={relay.removeSavedServer}
+      onPasteLink={handlePasteLink}
+      onScanQr={() => setQrOpen(true)}
+      onToggleServerEdit={native ? undefined : () => setServerEditable((prev) => !prev)}
+      onSubmit={handleSubmit}
       // relay 的原话（"token 不正确"）+ 它已经做了的事（清掉本地 token）
-      errorText={relay.authError ? `${relay.authError}，已清除这个浏览器里保存的 token` : undefined}
+      errorText={
+        relay.authError
+          ? `${relay.authError}，${native ? "已清除本机保存的 token" : "已清除这个浏览器里保存的 token"}`
+          : undefined
+      }
+    />
+  )
+  const scanner = (
+    <PiQrScannerModal
+      open={qrOpen}
+      onClose={() => setQrOpen(false)}
+      onDetected={applyScannedOrPasted}
     />
   )
   if (variant === "phone") {
     return (
-      <PiPhonePage className="pi-hub-surface" contentClassName="px-4 pt-24">
+      <PiPhonePage className="pi-hub-surface" contentClassName="flex min-h-full flex-col justify-center px-5 pt-16 pb-10">
         <LanguagePicker />
         {card}
+        {scanner}
       </PiPhonePage>
     )
   }
-  return <div className="pi-hub-surface absolute inset-0 flex items-center justify-center pb-20"><LanguagePicker />{card}</div>
+  return (
+    <div className="pi-hub-surface absolute inset-0 flex items-center justify-center pb-20">
+      <LanguagePicker />
+      {card}
+      {scanner}
+    </div>
+  )
 }

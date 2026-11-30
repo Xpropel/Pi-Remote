@@ -200,12 +200,14 @@ export function SettingsPageTitle({ title, note, tooltip }: { title: string; not
 
 export function SettingsGroup({
   label,
+  headerActions,
   description,
   tooltip,
   first = false,
   children,
 }: {
   label?: string
+  headerActions?: ReactNode
   description?: ReactNode
   tooltip?: string
   first?: boolean
@@ -213,7 +215,14 @@ export function SettingsGroup({
 }) {
   return (
     <section className={first ? "settings-group settings-group--first" : "settings-group"}>
-      {label ? (
+      {label && headerActions ? (
+        <div className="settings-group-header">
+          <h2 className="settings-group-label">
+            <SettingsHoverTitle tooltip={tooltip}>{label}</SettingsHoverTitle>
+          </h2>
+          <div className="settings-group-actions">{headerActions}</div>
+        </div>
+      ) : label ? (
         <h2 className="settings-group-label">
           <SettingsHoverTitle tooltip={tooltip}>{label}</SettingsHoverTitle>
         </h2>
@@ -974,13 +983,17 @@ export {
   ProviderConfigModal,
   ModelConfigModal,
   McpServerModal,
+  ProviderModelsFetchModal,
   type ModelConfigModel,
   type ModelConfigProvider,
   type UpsertProviderPayload,
   type UpsertModelPayload,
   type McpConfigServer,
   type UpsertMcpServerPayload,
+  type FetchedProviderModel,
+  type FetchedProviderModelsResult,
   type ProviderConfigModalProps,
   type ModelConfigModalProps,
   type McpServerModalProps,
+  type ProviderModelsFetchModalProps,
 } from "./ConfigModals.tsx"

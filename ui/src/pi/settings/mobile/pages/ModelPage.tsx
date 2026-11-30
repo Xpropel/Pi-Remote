@@ -8,7 +8,7 @@
  *   ○ 新会话默认模式与自动标题：本机偏好（立即生效并持久化）。
  */
 import { useEffect, useMemo, useState } from "react"
-import { Plus } from "lucide-react"
+import { Plus, RefreshCw } from "lucide-react"
 import { commandErrorText } from "@/pi/containers/cShared"
 import { thinkingLevelZh } from "@/pi/model/models"
 import { useSettings } from "../../SettingsContext.tsx"
@@ -27,6 +27,7 @@ import {
   thinkingLevelLabelOf,
   tokenCountLabel,
   toggledEnabledModelsOf,
+  type ProviderRow,
 } from "../../pages/modelData.ts"
 import {
   SETTINGS_WRITE_PENDING_RESTART_TEXT,
@@ -53,6 +54,9 @@ import { SettingsPiRestartDialog, useSettingsPiRestart } from "../../pages/useSe
 import {
   ModelConfigModal,
   ProviderConfigModal,
+  ProviderModelsFetchModal,
+  type FetchedProviderModel,
+  type FetchedProviderModelsResult,
   type ModelConfigModel,
   type ModelConfigProvider,
   type UpsertModelPayload,
@@ -243,6 +247,55 @@ export function ModelPage() {
     modelsConfigQuery.reload()
   }
 
+  const [fetchingProviderId, setFetchingProviderId] = useState<string | null>(null)
+  const [fetchModal, setFetchModal] = useState<{
+    open: boolean
+    providerLabel: string
+    result: FetchedProviderModelsResult | null
+  }>({ open: false, providerLabel: "", result: null })
+
+  const handleFetchProviderModels = async (provider: ProviderRow) => {
+    if (!ready || fetchingProviderId) return
+    setFetchingProviderId(provider.id)
+    try {
+      const res = (await settingsRunCommand(relay, "fetch_provider_models", { provider: provider.id })) as FetchedProviderModelsResult | undefined
+      if (!res || !Array.isArray(res.models)) {
+        act.notify("未能读取到供应商模型列表，请稍后重试", "bad")
+        return
+      }
+      setFetchModal({ open: true, providerLabel: provider.name || provider.id, result: res })
+    } catch (error) {
+      act.notify(`拉取「${provider.name}」模型失败：${commandErrorText(error)}`, "bad")
+    } finally {
+      setFetchingProviderId(null)
+    }
+  }
+
+  const handleImportFetchedModels = async (models: FetchedProviderModel[]) => {
+    const providerId = fetchModal.result?.provider
+    if (!providerId || models.length === 0) return
+    try {
+      let added = models.length
+      try {
+        const res = (await settingsRunCommand(relay, "upsert_provider_models", { provider: providerId, models })) as { added?: number } | undefined
+        if (typeof res?.added === "number") added = res.added
+      } catch (err) {
+        const msg = commandErrorText(err)
+        if (/unknown_command|不支持/i.test(msg)) {
+          for (const model of models) {
+            await settingsRunCommand(relay, "upsert_provider_model", { provider: providerId, model })
+          }
+        } else {
+          throw err
+        }
+      }
+      reloadAllCatalog()
+      act.notify(added > 0 ? `已为「${fetchModal.providerLabel || providerId}」导入 ${added} 个模型` : `「${fetchModal.providerLabel || providerId}」所选模型已存在，已保留原配置`)
+    } catch (error) {
+      throw new Error(commandErrorText(error))
+    }
+  }
+
   const handleSaveProvider = async (payload: UpsertProviderPayload) => {
     try {
       await settingsRunCommand(relay, "upsert_model_provider", payload)
@@ -321,7 +374,34 @@ export function ModelPage() {
       </MobileGroup>
       <MobileSettingsWriteNote feedback={modelFeedback} fallback={topWriteHint} />
 
-      <MobileGroup label="供应商" stacked>
+      <MobileGroup
+        label="供应商"
+        stacked
+        headerActions={
+          <>
+            <MobileActionButton
+              title="添加供应商"
+              leading={<Plus size={14} strokeWidth={2} aria-hidden="true" />}
+              disabled={!ready}
+              onClick={() => setProviderModal({ open: true, initial: null })}
+            />
+            <MobileActionButton
+              title="刷新模型目录"
+              label={modelsValue}
+              hint={refreshHint}
+              disabled={!ready || modelsLoading}
+              onClick={reloadAllCatalog}
+            />
+            <MobileActionButton
+              title="重启 Pi"
+              label={restart.running ? "重启中…" : restartBanner.buttonLabel}
+              hint={restartBanner.description}
+              disabled={restartBanner.buttonDisabled}
+              onClick={restart.requestRestart}
+            />
+          </>
+        }
+      >
         {providers.length === 0 ? (
           <MobileCard>
             <MobileEmpty title="供应商清单" body={providersEmpty} />
@@ -332,7 +412,7 @@ export function ModelPage() {
               <MobileCard>
                 <MobileEmpty
                   title="尚未配置模型供应商"
-                  body="点击下方「添加供应商」配置自定义接口，或展开内置供应商填入 API 密钥"
+                  body="点击上方「添加供应商」配置自定义接口，或展开内置供应商填入 API 密钥"
                 />
               </MobileCard>
             ) : null}
@@ -375,7 +455,8 @@ export function ModelPage() {
               const shown = isExpanded ? provider.models : provider.models.slice(0, MODEL_PROVIDER_MODEL_LIMIT)
               return (
                 <MobileCard key={provider.id}>
-                  <MobileActionRow
+                  <MobileRow
+                    className="sm-provider-header-row"
                     title={
                       <span className="sm-provider-head">
                         <span className="sm-provider-name">{provider.name}</span>
@@ -387,24 +468,51 @@ export function ModelPage() {
                     description={
                       `${provider.endpoint ? `${provider.endpoint} · ` : ""}${provider.configured ? "密钥已配置" : "未配置密钥"}`
                     }
-                    value="配置"
-                    disabled={!ready}
-                    onClick={() =>
-                      setProviderModal({
-                        open: true,
-                        initial: provider.customConfig ?? {
-                          id: provider.id,
-                          name: provider.name,
-                          inModelsJson: false,
-                          inAuthJson: false,
-                          hasApiKey: provider.configured === true,
-                          models: [],
-                        },
-                      })
-                    }
-                  />
+                  >
+                    <span className="sm-provider-actions">
+                      <MobileActionButton
+                        title="拉取模型"
+                        label={fetchingProviderId === provider.id ? "正在拉取…" : undefined}
+                        hint="由宿主机请求该供应商接口查询可用模型列表"
+                        leading={<RefreshCw size={13} strokeWidth={2} aria-hidden="true" />}
+                        disabled={!ready || fetchingProviderId !== null}
+                        onClick={() => void handleFetchProviderModels(provider)}
+                      />
+                      <MobileActionButton
+                        title="添加模型"
+                        hint="添加该供应商下的模型 ID"
+                        leading={<Plus size={14} strokeWidth={2} aria-hidden="true" />}
+                        disabled={!ready}
+                        onClick={() =>
+                          setModelModal({
+                            open: true,
+                            providerId: provider.id,
+                            providerLabel: provider.name,
+                            initial: null,
+                          })
+                        }
+                      />
+                      <MobileActionButton
+                        title="配置"
+                        disabled={!ready}
+                        onClick={() =>
+                          setProviderModal({
+                            open: true,
+                            initial: provider.customConfig ?? {
+                              id: provider.id,
+                              name: provider.name,
+                              inModelsJson: false,
+                              inAuthJson: false,
+                              hasApiKey: provider.configured === true,
+                              models: [],
+                            },
+                          })
+                        }
+                      />
+                    </span>
+                  </MobileRow>
                   {provider.models.length === 0 && !modelsLoading && modelsConfigQuery.phase !== "loading" ? (
-                    <MobileRow title="尚未添加模型" description="点击下方「添加模型」填入模型 ID 后即可使用" />
+                    <MobileRow title="尚未添加模型" description="点击上方「拉取模型」或「添加模型」填入模型 ID 后即可使用" />
                   ) : null}
                   {shown.map((model) => {
                     const perModelLevel = effectiveThinkingMap[model.key] ?? ""
@@ -465,8 +573,8 @@ export function ModelPage() {
                       </MobileRow>
                     )
                   })}
-                  <MobileActionBar>
-                    {overflow > 0 ? (
+                  {overflow > 0 ? (
+                    <MobileActionBar>
                       <MobileActionButton
                         title={isExpanded ? "收起模型列表" : `展开另外 ${overflow} 个模型`}
                         ariaExpanded={isExpanded}
@@ -477,22 +585,8 @@ export function ModelPage() {
                           }))
                         }
                       />
-                    ) : null}
-                    <MobileActionButton
-                      title="添加模型"
-                      hint="添加该供应商下的模型 ID"
-                      leading={<Plus size={14} strokeWidth={2} aria-hidden="true" />}
-                      disabled={!ready}
-                      onClick={() =>
-                        setModelModal({
-                          open: true,
-                          providerId: provider.id,
-                          providerLabel: provider.name,
-                          initial: null,
-                        })
-                      }
-                    />
-                  </MobileActionBar>
+                    </MobileActionBar>
+                  ) : null}
                 </MobileCard>
               )
             })}
@@ -507,39 +601,16 @@ export function ModelPage() {
             />
           </MobileCard>
         ) : null}
-        <MobileCard>
-          <MobileActionBar
-            description={
-              restartBanner.title !== "重启 Pi"
-                ? `${restartBanner.title} · ${restartBanner.description}`
-                : refreshHint
-            }
-          >
-            <MobileActionButton
-              title="添加供应商"
-              leading={<Plus size={14} strokeWidth={2} aria-hidden="true" />}
-              disabled={!ready}
-              onClick={() => setProviderModal({ open: true, initial: null })}
-            />
-            <MobileActionButton
-              title="刷新模型目录"
-              label={modelsValue}
-              hint={refreshHint}
-              disabled={!ready || modelsLoading}
-              onClick={reloadAllCatalog}
-            />
-            <MobileActionButton
-              title="重启 Pi"
-              label={restart.running ? "重启中…" : restartBanner.buttonLabel}
-              hint={restartBanner.description}
-              disabled={restartBanner.buttonDisabled}
-              onClick={restart.requestRestart}
-            />
-          </MobileActionBar>
-        </MobileCard>
       </MobileGroup>
       <SettingsPiRestartDialog viewport="phone" restart={restart} />
-      <MobileSettingsWriteNote feedback={providerFeedback} />
+      <MobileSettingsWriteNote
+        feedback={providerFeedback}
+        fallback={
+          restartBanner.title !== "重启 Pi"
+            ? `${restartBanner.title} · ${restartBanner.description}`
+            : refreshHint
+        }
+      />
 
       <MobileGroup label="上下文压缩">
         <MobileSwitchRow
@@ -618,6 +689,13 @@ export function ModelPage() {
         onClose={() => setModelModal({ open: false, providerId: "", initial: null })}
         onSave={handleSaveModel}
         onDelete={modelModal.initial ? handleDeleteModel : undefined}
+      />
+      <ProviderModelsFetchModal
+        open={fetchModal.open}
+        providerLabel={fetchModal.providerLabel}
+        result={fetchModal.result}
+        onClose={() => setFetchModal({ open: false, providerLabel: "", result: null })}
+        onImport={handleImportFetchedModels}
       />
     </MobilePageBody>
   )

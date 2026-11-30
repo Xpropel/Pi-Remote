@@ -9,6 +9,12 @@ backup/
 deploy/known_hosts
 .pi/
 ui/dist/
+dist/
+android/.gradle/
+android/local.properties
+android/build/
+android/app/build/
+android/app/src/main/assets/public/
 .DS_Store
 
 mock-evidence/

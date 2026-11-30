@@ -34,7 +34,7 @@ describe("模型菜单不再有 Auto", () => {
   })
 })
 
-describe("新会话页的模型：只读显示设备默认模型，绝不向已有房间发命令", () => {
+describe("新会话页的模型：本地暂选目标模型，创建新房间后再应用，绝不改动已有房间", () => {
   const code = (s) => s.replace(/\/\*[\s\S]*?\*\//g, "").replace(/(^|[^:])\/\/.*$/gm, "$1")
   const fnBody = (src, head) => {
     const at = src.indexOf(head)
@@ -43,35 +43,44 @@ describe("新会话页的模型：只读显示设备默认模型，绝不向已�
     return next < 0 ? src.slice(at) : src.slice(at, at + head.length + next)
   }
 
-  test("NewSessionContainer：不挂模型菜单 / sheet，不碰 set_model、set_thinking_level、Auto", () => {
+  test("NewSessionContainer：NewModelMenu 只更新本地 store，不调用 set_model / set_thinking_level；新房间就绪后发首条消息前才应用", () => {
     const src = code(read("pi/containers/NewSessionContainer.tsx"))
-    for (const bad of [/ModelMenuContent/, /useModelActions/, /set_model/, /set_thinking_level/, /setThinking|setModel\(/, /useModelAuto/, /useModelData/, /modelMenu=/, /C_IDS\.newModel/, /runCommand\(["'](?:set_model|set_thinking_level|get_available_models)["']/]) {
-      assert.doesNotMatch(src, bad, `新会话页不该出现 ${bad}`)
-    }
-    assert.match(src, /const modelName = useDeviceDefaultModelName\(relay, device\?\.id \?\? null\) \?\? EMPTY_MODEL_FALLBACK/)
-    assert.match(src, /model=\{\{ name: modelName, thinking: "" \}\}/)
+    assert.doesNotMatch(src, /useModelAuto|useModelActions|ModelMenuContent/, "新会话页不得引入 Auto 或直改已有房间的 useModelActions")
+    const menuBody = fnBody(src, "function NewModelMenu(")
+    assert.doesNotMatch(menuBody, /set_model|set_thinking_level/, "点选新会话模型时绝不能向已有房间发切换命令")
+    assert.match(menuBody, /useDeviceModelData\(/)
+    assert.match(menuBody, /setStore\(\{/)
+    const flowBody = fnBody(src, "function useStartFlow(")
+    const setModelAt = flowBody.indexOf('"set_model"')
+    const sendTextAt = flowBody.indexOf("relay.sendText(promptText)")
+    assert.ok(setModelAt > 0 && sendTextAt > setModelAt, "新房间就绪后必须先 set_model 再 sendText")
+    assert.match(src, /const defaultModelName = useDeviceDefaultModelName\(relay, device\?\.id \?\? null\) \?\? EMPTY_MODEL_FALLBACK/)
+    assert.match(src, /modelMenu=\{/)
+    assert.match(src, /id === C_IDS\.newModel/)
   })
 
-  test("useDeviceDefaultModelName：只发只读的 get_available_models（优先当前房间，否则走设备直连）", () => {
-    const body = code(fnBody(read("pi/containers/cShared.ts"), "export function useDeviceDefaultModelName("))
-    assert.match(body, /currentRoomDeviceId\((?:relay|cur)\) === deviceId && commandsReady\((?:relay|cur)\)/)
-    assert.match(body, /runDeviceCommand/)
-    assert.match(body, /mode !== "off" \? "get_available_models" : null/)
-    assert.deepEqual(body.match(/"[a-z]+_[a-z_]+"/g), ['"get_available_models"'], "只有这一条命令")
-    assert.doesNotMatch(body, /set_model|set_thinking_level/)
-    assert.match(body, /return name \? modelPillName\(\{ model: name \}\) : null/)
-    assert.doesNotMatch(read("pi/containers/cShared.ts"), /newModel:/, "C_IDS 里没有新会话页的模型菜单 id")
+  test("useDeviceDefaultModelName 与 useDeviceModelData：均只发只读 get_available_models", () => {
+    const shared = read("pi/containers/cShared.ts")
+    const defBody = code(fnBody(shared, "export function useDeviceDefaultModelName("))
+    assert.match(defBody, /currentRoomDeviceId\((?:relay|cur)\) === deviceId && commandsReady\((?:relay|cur)\)/)
+    assert.match(defBody, /runDeviceCommand/)
+    assert.match(defBody, /mode !== "off" \? "get_available_models" : null/)
+    assert.deepEqual(defBody.match(/"[a-z]+_[a-z_]+"/g), ['"get_available_models"'], "只有这一条命令")
+    assert.doesNotMatch(defBody, /set_model|set_thinking_level/)
+    assert.match(defBody, /return name \? modelPillName\(\{ model: name \}\) : null/)
+
+    const dataBody = code(fnBody(shared, "export function useDeviceModelData("))
+    assert.match(dataBody, /open && mode !== "off" \? "get_available_models" : null/)
+    assert.doesNotMatch(dataBody, /set_model|set_thinking_level/)
+    assert.match(shared, /newModel:\s*"c:new-model"/)
   })
 
-  test("PiEmptyComposer：模型是静态文字（不是按钮、没有菜单）；拿不到名字写「设备默认模型」且不带切换废话", () => {
+  test("PiEmptyComposer：可交互时支持点击选择模型（桌面菜单 / 手机 sheet），静态态保持只读文字且无废话", () => {
     const src = code(read("components/pi/composer/PiEmptyComposer.tsx"))
-    assert.doesNotMatch(src, /withMenu\(\s*"model"/)
-    assert.doesNotMatch(src, /sheetClick\("model"/)
-    const at = src.indexOf('data-cw-id="pi-new-model"')
-    assert.equal(src.slice(src.lastIndexOf("<", at), at).trim(), "<div", "模型显示是 div，不是按钮 / TextSelector")
-    const block = src.slice(at, src.indexOf("</div>", at))
-    assert.doesNotMatch(block, /aria-haspopup|onClick|tabIndex/)
-    assert.match(block, /\{modelLabel\}[\s\S]*\{modelNote\}/)
+    assert.match(src, /withMenu\(\s*"model"/)
+    assert.match(src, /sheetClick\("model"/)
+    assert.match(src, /<TextSelector[\s\S]*?data-cw-id="pi-new-model"/)
+    assert.match(src, /<div data-cw-id="pi-new-model"/)
     assert.match(src, /export const EMPTY_MODEL_FALLBACK = "设备默认模型"/)
     assert.match(src, /export const EMPTY_MODEL_NOTE = ""/)
     assert.doesNotMatch(src, /开始后可在输入框里切换/)

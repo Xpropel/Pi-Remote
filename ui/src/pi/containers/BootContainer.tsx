@@ -3,6 +3,7 @@ import { PiNoDevices } from "@/components/pi/shell"
 import { PiCenteredState, PiMark } from "@/components/pi/shared"
 import { bootInputOf, bootViewOf, connectingText, relayHostOf } from "@/pi/model/boot"
 import { sidebarSessionsOf } from "@/pi/model/sidebarSource"
+import { readActiveRelayUrl } from "@/relay/relayEndpoint"
 import { openPiDialog, PI_UI_IDS, type PiContainerProps } from "./types"
 
 /**
@@ -29,7 +30,7 @@ export function BootContainer(props: PiContainerProps) {
         <div data-pi-boot="connecting" className="flex h-full items-center justify-center pb-16">
           <PiCenteredState
             spinner
-            title={<span className="font-normal text-(--cw-pi-text-secondary)">{connectingText(relayHostOf(import.meta.env.VITE_RELAY_URL, location))}</span>}
+            title={<span className="font-normal text-(--cw-pi-text-secondary)">{connectingText(relayHostOf(relay.relayUrl || readActiveRelayUrl() || import.meta.env.VITE_RELAY_URL, location))}</span>}
           />
         </div>
       )
