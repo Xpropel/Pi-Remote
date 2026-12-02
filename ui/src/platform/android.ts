@@ -215,7 +215,7 @@ export async function nativeSyncStatusBar(theme: "light" | "dark"): Promise<void
     if (isAndroidNative()) {
       await StatusBar.setOverlaysWebView({ overlay: false })
       await StatusBar.setStyle({ style: theme === "dark" ? Style.Dark : Style.Light })
-      await StatusBar.setBackgroundColor({ color: theme === "dark" ? "#161617" : "#F7F7F7" })
+      await StatusBar.setBackgroundColor({ color: theme === "dark" ? "#141517" : "#F6F7F9" })
     } else if (isIosNative()) {
       await StatusBar.setOverlaysWebView({ overlay: true })
       await StatusBar.setStyle({ style: theme === "dark" ? Style.Dark : Style.Light })
@@ -227,12 +227,55 @@ export async function nativeSyncStatusBar(theme: "light" | "dark"): Promise<void
   }
 }
 
-/** Light haptic tap for mobile PTY accessory keys on Android. */
+/** Light haptic tap (ticks: segmented control, switch, QR scan, PTY key). */
 export async function nativeHapticTap(): Promise<void> {
   if (!isNativeApp()) return
   try {
+    if (isAndroidNative()) {
+      const cap = (globalThis as { Capacitor?: { Plugins?: { PiHaptics?: { selection?: () => Promise<void> | void } } } }).Capacitor
+      if (cap?.Plugins?.PiHaptics?.selection) {
+        await cap.Plugins.PiHaptics.selection()
+        return
+      }
+    }
     const { Haptics, ImpactStyle } = await import("@capacitor/haptics")
     await Haptics.impact({ style: ImpactStyle.Light })
+  } catch {
+    /* ignore */
+  }
+}
+
+/** Medium haptic confirm (send message, approve gate, hold-to-confirm complete). */
+export async function nativeHapticConfirm(): Promise<void> {
+  if (!isNativeApp()) return
+  try {
+    if (isAndroidNative()) {
+      const cap = (globalThis as { Capacitor?: { Plugins?: { PiHaptics?: { impact?: (opts: { style: string }) => Promise<void> | void } } } }).Capacitor
+      if (cap?.Plugins?.PiHaptics?.impact) {
+        await cap.Plugins.PiHaptics.impact({ style: "MEDIUM" })
+        return
+      }
+    }
+    const { Haptics, ImpactStyle } = await import("@capacitor/haptics")
+    await Haptics.impact({ style: ImpactStyle.Medium })
+  } catch {
+    /* ignore */
+  }
+}
+
+/** Warning / soft notification haptic (validation error, undo toast, long-press menu). */
+export async function nativeHapticWarn(): Promise<void> {
+  if (!isNativeApp()) return
+  try {
+    if (isAndroidNative()) {
+      const cap = (globalThis as { Capacitor?: { Plugins?: { PiHaptics?: { notification?: (opts: { type: string }) => Promise<void> | void } } } }).Capacitor
+      if (cap?.Plugins?.PiHaptics?.notification) {
+        await cap.Plugins.PiHaptics.notification({ type: "WARNING" })
+        return
+      }
+    }
+    const { Haptics, NotificationType } = await import("@capacitor/haptics")
+    await Haptics.notification({ type: NotificationType.Warning })
   } catch {
     /* ignore */
   }
@@ -312,6 +355,14 @@ export function attachAndroidAppListeners(handlers: {
   let disposed = false
   let lastRootBackAt = 0
   const handles: Array<{ remove: () => Promise<void> }> = []
+  let iosEdgeBackHandler: (() => void) | null = null
+
+  if (isIosNative() && typeof window !== "undefined") {
+    iosEdgeBackHandler = () => {
+      if (!disposed) handlers.onBack()
+    }
+    window.addEventListener("pi:ios-edge-back", iosEdgeBackHandler)
+  }
 
   void (async () => {
     try {
@@ -383,6 +434,10 @@ export function attachAndroidAppListeners(handlers: {
 
   return () => {
     disposed = true
+    if (iosEdgeBackHandler && typeof window !== "undefined") {
+      window.removeEventListener("pi:ios-edge-back", iosEdgeBackHandler)
+      iosEdgeBackHandler = null
+    }
     for (const h of handles) {
       void h.remove().catch(() => {})
     }

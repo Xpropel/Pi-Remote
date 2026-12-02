@@ -11,6 +11,7 @@
  */
 import { useCallback, useEffect, useMemo, useRef, useState, type ComponentType } from "react"
 import { ChevronLeft } from "lucide-react"
+import { hapticSelection } from "@/platform/haptics"
 import { openPiDialog, PI_UI_IDS, piDialogOf, type PiContainerProps } from "@/pi/containers/types"
 import { useSettingsDialogFocus } from "../dialogFocus.ts"
 import { SettingsProvider, useSettingsLocalState } from "../SettingsContext.tsx"
@@ -228,7 +229,10 @@ export function MobileSettingsPage({ p, theme, page, initialPage, onPageChange, 
             type="button"
             className="sm-back"
             aria-label={activePage === "index" ? MOBILE_SETTINGS_COPY.exit : MOBILE_SETTINGS_COPY.back}
-            onClick={back}
+            onClick={() => {
+              hapticSelection()
+              back()
+            }}
           >
             <ChevronLeft size={22} strokeWidth={2} aria-hidden="true" />
           </button>

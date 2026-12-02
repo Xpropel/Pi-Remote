@@ -255,6 +255,10 @@ test("iOS Dynamic Island ActivityKit plugin, WidgetKit extension, keyboard resum
   assert.match(widget, /PiModelTelemetryLine/);
   assert.match(widget, /PiTaskRowsView/);
   assert.match(widget, /PiMilestoneProgressTrack/);
+  assert.match(widget, /truncationMode\(\.middle\)/);
+  assert.match(widget, /alignment:\s*\.firstTextBaseline/);
+  assert.match(widget, /lineWidth:\s*0\.5/);
+  assert.match(widget, /cornerRadius:\s*11/);
   assert.match(widget, /Text\("Pi"\)/);
   assert.match(widget, /compactLeading:/);
   assert.match(widget, /compactTrailing:/);
@@ -365,7 +369,17 @@ test("iOS Dynamic Island ActivityKit plugin, WidgetKit extension, keyboard resum
   assert.match(bridgeVc, /PHPickerViewController/);
   assert.match(bridgeVc, /VNDetectBarcodesRequest/);
   assert.match(bridgeVc, /CIColorInvert/);
+  assert.match(bridgeVc, /class PiSpeechPlugin:\s*CAPPlugin,\s*CAPBridgedPlugin/);
+  assert.match(bridgeVc, /SFSpeechRecognizer/);
+  assert.match(bridgeVc, /AVAudioEngine/);
   assert.equal(HAS_CJK.test(bridgeVc), false, "PiBridgeViewController.swift must contain zero CJK characters");
+
+  const appPlist = fs.readFileSync(path.join(ROOT, "ios", "App", "App", "Info.plist"), "utf8");
+  assert.match(appPlist, /NSSpeechRecognitionUsageDescription/);
+
+  const voiceBridgeTs = fs.readFileSync(path.join(ROOT, "ui", "src", "platform", "voice.ts"), "utf8");
+  assert.match(voiceBridgeTs, /getIosNativeSpeechPlugin/);
+  assert.match(voiceBridgeTs, /PiSpeech/);
 
   // iOS file downloads delegate to native UIActivityViewController share/save sheet (WKWebView ignores <a download>)
   assert.match(androidBridgeTs, /export async function nativeShareFile\(/);
@@ -435,4 +449,193 @@ test("iOS Dynamic Island ActivityKit plugin, WidgetKit extension, keyboard resum
   } finally {
     unsub();
   }
+});
+
+test("iOS native optimizations: Taptic selectionStart priming, edge swipe-back, keyboard inset reset, Fast model badge, and Settings preload", async () => {
+  const { hapticSelection } = await import("../ui/src/platform/haptics.ts");
+
+  // 1. Behavioral test: iOS Capacitor Haptics requires selectionStart() before selectionChanged()
+  const calls = [];
+  const origWindow = globalThis.window;
+  globalThis.window = {
+    Capacitor: {
+      Plugins: {
+        Haptics: {
+          selectionStart: () => {
+            calls.push("start");
+          },
+          selectionChanged: () => {
+            calls.push("changed");
+          },
+        },
+      },
+    },
+  };
+  try {
+    hapticSelection();
+    await new Promise((r) => setTimeout(r, 10));
+    hapticSelection();
+    assert.deepEqual(calls, ["start", "changed", "changed"]);
+  } finally {
+    if (origWindow === undefined) delete globalThis.window;
+    else globalThis.window = origWindow;
+  }
+
+  // 2. PiBridgeViewController: native left-edge swipe-back, keyboardDidHide inset reset, and Design System v3 adaptive canvas
+  const bridgeVc = fs.readFileSync(path.join(ROOT, "ios", "App", "App", "PiBridgeViewController.swift"), "utf8");
+  assert.match(bridgeVc, /UIScreenEdgePanGestureRecognizer/);
+  assert.match(bridgeVc, /edge\.edges\s*=\s*\.left/);
+  assert.match(bridgeVc, /pi:ios-edge-back/);
+  assert.match(bridgeVc, /UIResponder\.keyboardDidHideNotification/);
+  assert.match(bridgeVc, /adaptiveCanvasColor/);
+  assert.match(bridgeVc, /alwaysBounceVertical\s*=\s*false/);
+  assert.equal(/[\u4e00-\u9fff]/.test(bridgeVc), false, "PiBridgeViewController.swift must remain pure ASCII");
+
+  const appDelegate = fs.readFileSync(path.join(ROOT, "ios", "App", "App", "AppDelegate.swift"), "utf8");
+  assert.match(appDelegate, /PiBridgeViewController\.adaptiveCanvasColor/);
+
+  // 3. JS bridge wires pi:ios-edge-back & nested mobile subpage peel-back (ModelSheet + MobileSettings)
+  const androidBridge = fs.readFileSync(path.join(ROOT, "ui", "src", "platform", "android.ts"), "utf8");
+  assert.match(androidBridge, /window\.addEventListener\("pi:ios-edge-back"/);
+  const piApp = fs.readFileSync(path.join(ROOT, "ui", "src", "pi", "PiApp.tsx"), "utf8");
+  assert.match(piApp, /data-cw-id="pi-model-sheet-back"/);
+  assert.match(piApp, /\[data-pi-settings-mobile\]:not\(\[data-pi-settings-page="index"\]\) \.sm-back/);
+
+  // 4. SettingsRoute uses valid 5-tier z-index token and PhoneApp preloads MobileSettingsPage
+  const settingsRoute = fs.readFileSync(path.join(ROOT, "ui", "src", "pi", "containers", "SettingsRoute.tsx"), "utf8");
+  assert.match(settingsRoute, /z-\(--cw-pi-z-sheet\)/);
+  assert.equal(settingsRoute.includes("--cw-pi-z-overlay"), false, "SettingsRoute must not reference undefined --cw-pi-z-overlay");
+  const phoneApp = fs.readFileSync(path.join(ROOT, "ui", "src", "pi", "containers", "PhoneApp.tsx"), "utf8");
+  assert.match(phoneApp, /preloadSettingsPage\("phone"\)/);
+
+  // 5. Phone ModelSheetList resets subpage state on pick & ThinkingSegments honors prefers-reduced-motion
+  const modelMenu = fs.readFileSync(path.join(ROOT, "ui", "src", "components", "pi", "composer", "PiModelMenu.tsx"), "utf8");
+  assert.match(modelMenu, /data-cw-id="pi-model-sheet-back"/);
+  assert.match(modelMenu, /motion-reduce:transition-none/);
+
+  // 6. Live Activity syncs Web Fast model variant with amber bolt indicator & Asking phase (violet questionmark badge)
+  const liveAttr = fs.readFileSync(path.join(ROOT, "ios", "App", "App", "PiLiveActivityAttributes.swift"), "utf8");
+  const livePlugin = fs.readFileSync(path.join(ROOT, "ios", "App", "App", "PiLiveUpdatePlugin.swift"), "utf8");
+  const liveWidget = fs.readFileSync(
+    path.join(ROOT, "ios", "App", "PiLiveActivityExtension", "PiLiveActivityWidget.swift"),
+    "utf8",
+  );
+  assert.match(liveAttr, /public var isFastModel: Bool/);
+  assert.match(liveAttr, /case "asking": return "Asking"/);
+  assert.match(livePlugin, /case "asking": return "asking"/);
+  assert.match(livePlugin, /case "asking": return "Asking"/);
+  assert.match(liveWidget, /state\.isFastModel/);
+  assert.match(liveWidget, /bolt\.fill/);
+  assert.match(liveWidget, /case "asking":/);
+  assert.match(liveWidget, /questionmark\.circle\.fill/);
+});
+
+test("iOS native Cloud STT 16kHz PCM WAV recorder integrates cleanly with voice.ts and PiSpeechPlugin", async () => {
+  const {
+    base64ToUint8Array,
+    encodePcm16Wav,
+    isWavRecordingSupported,
+    startWavRecording,
+  } = await import("../ui/src/platform/voice.ts");
+
+  // 1. Generate a valid 16kHz RIFF/WAVE sample and verify base64 round-trip decoding
+  const pcm = new Float32Array(320); // 20ms at 16kHz
+  for (let i = 0; i < pcm.length; i += 1) pcm[i] = Math.sin((i / 16000) * 440 * Math.PI * 2) * 0.25;
+  const wavBytes = encodePcm16Wav(pcm, 16000);
+  const wavBase64 = Buffer.from(wavBytes).toString("base64");
+  const decoded = base64ToUint8Array(wavBase64);
+  assert.equal(decoded.byteLength, wavBytes.byteLength);
+  assert.equal(String.fromCharCode(decoded[0], decoded[1], decoded[2], decoded[3]), "RIFF");
+  assert.equal(String.fromCharCode(decoded[8], decoded[9], decoded[10], decoded[11]), "WAVE");
+
+  // 2. Behavioral test: on native iOS, startWavRecording delegates directly to Capacitor.Plugins.PiSpeech
+  const listeners = new Map();
+  let startedOpts = null;
+  let cancelled = false;
+  const origWindow = globalThis.window;
+  globalThis.window = {
+    location: { protocol: "capacitor:", host: "localhost", origin: "capacitor://localhost" },
+    Capacitor: {
+      isNativePlatform: () => true,
+      getPlatform: () => "ios",
+      Plugins: {
+        PiSpeech: {
+          isAvailable: async () => ({ available: true, wavRecorder: true }),
+          start: async () => ({ ok: true }),
+          startWavRecording: async (opts) => {
+            startedOpts = opts;
+            return { ok: true };
+          },
+          stopWavRecording: async () => ({
+            ok: true,
+            base64: wavBase64,
+            durationMs: 1450,
+            mimeType: "audio/wav",
+          }),
+          cancelWavRecording: async () => {
+            cancelled = true;
+            return { ok: true };
+          },
+          addListener: async (event, cb) => {
+            listeners.set(event, cb);
+            return {
+              remove: async () => {
+                listeners.delete(event);
+              },
+            };
+          },
+        },
+      },
+    },
+  };
+  try {
+    assert.equal(isWavRecordingSupported(), true);
+    const levels = [];
+    const durations = [];
+    const session = await startWavRecording({
+      maxDurationMs: 45_000,
+      onLevel: (lvl) => levels.push(lvl),
+      onDurationMs: (ms) => durations.push(ms),
+    });
+    assert.ok(session, "expected native iOS WAV recording session");
+    assert.deepEqual(startedOpts, { maxDurationMs: 45_000 });
+    listeners.get("wavLevel")?.({ level: 0.62, durationMs: 800 });
+    assert.deepEqual(levels, [0.62]);
+    assert.deepEqual(durations, [800]);
+
+    const output = await session.stop();
+    assert.ok(output, "expected WAV output blob on stop");
+    assert.equal(output.mimeType, "audio/wav");
+    assert.equal(output.durationMs, 1450);
+    assert.equal(output.blob.size, wavBytes.byteLength);
+    assert.equal(listeners.size, 0, "all native listeners must be cleaned up on stop");
+
+    // Verify cancel path cleans up natively too
+    const session2 = await startWavRecording();
+    assert.ok(session2);
+    session2.cancel();
+    assert.equal(cancelled, true);
+  } finally {
+    if (origWindow === undefined) delete globalThis.window;
+    else globalThis.window = origWindow;
+  }
+
+  // 3. Static contract assertions on PiBridgeViewController.swift & ComposerContainer.tsx
+  const bridgeVc = fs.readFileSync(path.join(ROOT, "ios", "App", "App", "PiBridgeViewController.swift"), "utf8");
+  assert.match(bridgeVc, /CAPPluginMethod\(name:\s*"isAvailable"/);
+  assert.match(bridgeVc, /CAPPluginMethod\(name:\s*"startWavRecording"/);
+  assert.match(bridgeVc, /CAPPluginMethod\(name:\s*"stopWavRecording"/);
+  assert.match(bridgeVc, /CAPPluginMethod\(name:\s*"cancelWavRecording"/);
+  assert.match(bridgeVc, /AVAudioRecorder/);
+  assert.match(bridgeVc, /kAudioFormatLinearPCM/);
+  assert.match(bridgeVc, /AVSampleRateKey:\s*16000\.0/);
+  assert.match(bridgeVc, /AVAudioSession\.interruptionNotification/);
+  assert.match(bridgeVc, /"wavLevel"/);
+  assert.match(bridgeVc, /"wavAutoStop"/);
+  assert.equal(/[\u4e00-\u9fff]/.test(bridgeVc), false, "PiBridgeViewController.swift must remain pure ASCII");
+
+  const composer = fs.readFileSync(path.join(ROOT, "ui", "src", "pi", "containers", "ComposerContainer.tsx"), "utf8");
+  assert.match(composer, /data-stt-mode=\{dictation\.mode\}/);
+  assert.match(composer, /hapticImpact\("light"\)/);
+  assert.match(composer, /hapticWarning\(\)/);
 });

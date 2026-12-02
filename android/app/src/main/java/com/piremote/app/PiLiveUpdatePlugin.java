@@ -257,6 +257,12 @@ public class PiLiveUpdatePlugin extends Plugin {
         }
         Intent intent = new Intent(ctx, LiveUpdateService.class);
         intent.setAction(LiveUpdateService.ACTION_DEMO);
+        if (call.hasOption("phase")) {
+            String phase = call.getString("phase");
+            if (phase != null && !phase.isEmpty()) {
+                intent.putExtra(LiveUpdateService.EXTRA_PHASE, phase);
+            }
+        }
         startLiveService(ctx, intent);
         JSObject ret = new JSObject();
         ret.put("ok", true);

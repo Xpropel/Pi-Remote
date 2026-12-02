@@ -76,6 +76,8 @@
 	<string>Pi-Remote 需要访问本地局域网以连接同一 Wi-Fi 下的中转服务器。</string>
 	<key>NSMicrophoneUsageDescription</key>
 	<string>Pi-Remote 需要使用麦克风进行语音转文字输入。</string>
+	<key>NSSpeechRecognitionUsageDescription</key>
+	<string>Pi-Remote 需要使用语音识别将你的语音实时转为输入文字。</string>
 	<key>NSSupportsLiveActivities</key>
 	<true/>
 	<key>NSSupportsLiveActivitiesFrequentUpdates</key>

@@ -28,16 +28,46 @@
   --cw-pi-island-border: rgba(15, 23, 42, 0.11);
   --cw-pi-island-shadow: 0 1px 3px rgba(15, 23, 42, 0.045), 0 6px 20px rgba(15, 23, 42, 0.04), inset 0 1px 0 rgba(255, 255, 255, 0.8);
   --cw-pi-sidebar-float-shadow: 0 12px 36px rgba(15, 23, 42, 0.16), 0 2px 8px rgba(15, 23, 42, 0.08), inset 0 1px 0 rgba(255, 255, 255, 0.8);
-  --cw-pi-hub-glow: radial-gradient(720px 380px at 50% 0%, rgba(4, 122, 189, 0.07), transparent 70%);
-  --cw-pi-hub-card-shadow: 0 2px 6px rgba(0, 0, 0, 0.03), 0 10px 26px rgba(0, 0, 0, 0.045);
-  --cw-pi-hub-card-hover-shadow: 0 6px 16px rgba(0, 0, 0, 0.055), 0 18px 38px rgba(0, 0, 0, 0.075);
-  --cw-pi-hub-icon-bg: rgba(4, 122, 189, 0.08);
+  --cw-pi-hub-glow: radial-gradient(720px 380px at 50% 0%, rgba(47, 95, 208, 0.08), transparent 70%);
+  --cw-pi-hub-card-shadow: 0 1px 2px rgba(15, 23, 42, 0.04), 0 8px 24px rgba(15, 23, 42, 0.05);
+  --cw-pi-hub-card-hover-shadow: 0 4px 12px rgba(15, 23, 42, 0.06), 0 16px 34px rgba(15, 23, 42, 0.08);
+  --cw-pi-hub-icon-bg: rgba(47, 95, 208, 0.09);
   --cw-pi-user-bubble-bg: #ffffff;
   --cw-pi-user-bubble-border: rgba(15, 23, 42, 0.08);
   --cw-pi-user-bubble-shadow: 0 1px 2px rgba(15, 23, 42, 0.03), 0 4px 12px rgba(15, 23, 42, 0.04);
-  --cw-pi-composer-focus-halo: 0 0 0 3px rgba(4, 122, 189, 0.12), var(--cw-shadow-composer);
+  --cw-pi-composer-focus-halo: 0 0 0 2.5px rgba(47, 95, 208, 0.14), var(--cw-pi-shadow-dock);
   --cw-pi-sb-menu-shadow: 0 0 0 1px var(--sb-menu-border, rgba(0, 0, 0, 0.06)), 0 10px 30px rgba(0, 0, 0, 0.09), 0 2px 8px rgba(0, 0, 0, 0.04);
-  --cw-pi-sheet-radius: 28px;
+  --cw-pi-sheet-radius: 24px;
+  /* Design System 2.0: Cobalt/Indigo Brand Accent, Surface Ladder, Concentric Radii, Hairlines & Edge Fades */
+  --cw-pi-accent: #2f5fd0;
+  --cw-pi-accent-hover: #254fb8;
+  --cw-pi-accent-fg: #ffffff;
+  --cw-pi-accent-text: #2752bc;
+  --cw-pi-accent-soft: rgba(47, 95, 208, 0.1);
+  --cw-pi-accent-soft-strong: rgba(47, 95, 208, 0.16);
+  --cw-pi-accent-border: rgba(47, 95, 208, 0.26);
+  --cw-pi-canvas: #f6f7f9;
+  --cw-pi-surface-elevated: #ffffff;
+  --cw-pi-surface-inset: #eef0f4;
+  --cw-pi-card-highlight: inset 0 1px 0 rgba(255, 255, 255, 0.85);
+  --cw-pi-hairline-strong: rgba(15, 23, 42, 0.14);
+  --cw-pi-ok-soft: rgba(31, 122, 68, 0.1);
+  --cw-pi-ok-border: rgba(31, 122, 68, 0.24);
+  --cw-pi-warn-soft: rgba(160, 107, 0, 0.11);
+  --cw-pi-warn-border: rgba(160, 107, 0, 0.26);
+  --cw-pi-danger-soft: rgba(198, 60, 85, 0.1);
+  --cw-pi-r-sheet: 24px;
+  --cw-pi-r-sheet-inner: 12px;
+  --cw-pi-r-composer: 20px;
+  --cw-pi-r-composer-inner: 12px;
+  --cw-pi-r-card: 16px;
+  --cw-pi-r-card-inner: 10px;
+  --cw-pi-r-seg: 12px;
+  --cw-pi-r-seg-inner: 9px;
+  --cw-pi-shadow-dock: 0 1px 2px rgba(15, 23, 42, 0.04), 0 6px 18px rgba(15, 23, 42, 0.06), 0 14px 32px rgba(15, 23, 42, 0.05);
+  --cw-pi-shadow-fab: 0 2px 6px rgba(15, 23, 42, 0.08), 0 8px 20px rgba(15, 23, 42, 0.09);
+  --cw-pi-edge-fade-y: linear-gradient(to bottom, transparent 0%, #000 12px, #000 calc(100% - 14px), transparent 100%);
+  --cw-pi-edge-fade-x: linear-gradient(to right, #000 0%, #000 calc(100% - 22px), transparent 100%);
   --cw-radius-xs: 8px;
   --cw-radius-button: 12px;
   --cw-radius-row: 12px;
@@ -152,6 +182,37 @@
   --cw-diff-lineno: #686868;
   --cw-diff-lineno-add: #447461;
   --cw-diff-lineno-del: #aa4f66;
+
+  /* ---------- Design System v3: 语义微色、禁用/危险态、4 档圆角、发丝描边、吸顶与字距 ---------- */
+  --cw-pi-tint-neutral-bg: rgba(15, 23, 42, 0.06);
+  --cw-pi-tint-neutral-fg: #3f4148;
+  --cw-pi-tint-blue-bg: rgba(4, 122, 189, 0.085);
+  --cw-pi-tint-blue-fg: #036096;
+  --cw-pi-tint-green-bg: rgba(34, 148, 100, 0.09);
+  --cw-pi-tint-green-fg: #24684b;
+  --cw-pi-tint-amber-bg: rgba(184, 138, 46, 0.1);
+  --cw-pi-tint-amber-fg: #7a5810;
+  --cw-pi-tint-red-bg: rgba(156, 69, 88, 0.09);
+  --cw-pi-tint-red-fg: #8c2f44;
+  --cw-pi-disabled-bg: #eaecef;
+  --cw-pi-disabled-fg: #90949d;
+  --cw-pi-disabled-border: rgba(15, 23, 42, 0.06);
+  --cw-pi-danger-tint-bg: rgba(185, 28, 28, 0.075);
+  --cw-pi-danger-fg: #b42334;
+  --cw-pi-danger-border: rgba(185, 28, 28, 0.2);
+  --cw-pi-danger-fill: rgba(185, 28, 28, 0.16);
+  --cw-r-sm: 8px;
+  --cw-r-md: 12px;
+  --cw-r-lg: 16px;
+  --cw-r-xl: 24px;
+  --cw-pi-hairline: rgba(15, 23, 42, 0.08);
+  --cw-pi-top-specular: inset 0 1px 0 rgba(255, 255, 255, 0.72);
+  --cw-pi-sticky-bg: rgba(247, 247, 247, 0.86);
+  --cw-pi-sticky-shadow: 0 1px 0 var(--cw-pi-hairline), 0 6px 18px rgba(15, 23, 42, 0.05);
+  --cw-pi-elevated-shadow: 0 0 0 0.5px var(--cw-pi-hairline), 0 2px 6px rgba(15, 23, 42, 0.04), 0 12px 28px rgba(15, 23, 42, 0.06);
+  --cw-pi-selection-ring: 0 0 0 1.5px var(--cw-blue), 0 2px 10px rgba(4, 122, 189, 0.12);
+  --cw-pi-tracking-display: -0.02em;
+  --cw-pi-tracking-micro: 0.04em;
 }
 
 /*
@@ -285,15 +346,35 @@
   --cw-pi-island-border: rgba(255, 255, 255, 0.095);
   --cw-pi-island-shadow: 0 2px 8px rgba(0, 0, 0, 0.4), 0 10px 28px rgba(0, 0, 0, 0.3), inset 0 1px 0 rgba(255, 255, 255, 0.05);
   --cw-pi-sidebar-float-shadow: 0 16px 44px rgba(0, 0, 0, 0.58), 0 4px 12px rgba(0, 0, 0, 0.36), inset 0 1px 0 rgba(255, 255, 255, 0.06);
-  --cw-pi-hub-glow: radial-gradient(720px 380px at 50% 0%, rgba(58, 155, 217, 0.11), transparent 70%);
-  --cw-pi-hub-card-shadow: 0 0 0 0.5px rgba(255, 255, 255, 0.07), 0 8px 24px rgba(0, 0, 0, 0.32);
-  --cw-pi-hub-card-hover-shadow: 0 0 0 1px rgba(255, 255, 255, 0.14), 0 14px 36px rgba(0, 0, 0, 0.45);
-  --cw-pi-hub-icon-bg: rgba(58, 155, 217, 0.14);
+  --cw-pi-hub-glow: radial-gradient(720px 380px at 50% 0%, rgba(91, 141, 239, 0.13), transparent 70%);
+  --cw-pi-hub-card-shadow: 0 0 0 0.5px rgba(255, 255, 255, 0.075), 0 8px 24px rgba(0, 0, 0, 0.36), inset 0 0.5px 0 rgba(255, 255, 255, 0.08);
+  --cw-pi-hub-card-hover-shadow: 0 0 0 1px rgba(255, 255, 255, 0.14), 0 14px 36px rgba(0, 0, 0, 0.48), inset 0 0.5px 0 rgba(255, 255, 255, 0.1);
+  --cw-pi-hub-icon-bg: rgba(91, 141, 239, 0.15);
   --cw-pi-user-bubble-bg: rgba(255, 255, 255, 0.055);
-  --cw-pi-user-bubble-border: rgba(255, 255, 255, 0.09);
-  --cw-pi-user-bubble-shadow: 0 1px 3px rgba(0, 0, 0, 0.28), 0 6px 16px rgba(0, 0, 0, 0.22);
-  --cw-pi-composer-focus-halo: 0 0 0 3px rgba(58, 155, 217, 0.18), var(--cw-shadow-composer);
+  --cw-pi-user-bubble-border: rgba(255, 255, 255, 0.085);
+  --cw-pi-user-bubble-shadow: 0 1px 3px rgba(0, 0, 0, 0.28), 0 6px 16px rgba(0, 0, 0, 0.22), inset 0 0.5px 0 rgba(255, 255, 255, 0.07);
+  --cw-pi-composer-focus-halo: 0 0 0 2.5px rgba(91, 141, 239, 0.22), var(--cw-pi-shadow-dock);
   --cw-pi-sb-menu-shadow: 0 0 0 1px rgba(255, 255, 255, 0.1), 0 14px 36px rgba(0, 0, 0, 0.48), 0 4px 12px rgba(0, 0, 0, 0.28);
+  /* Design System 2.0 Dark: Refined Charcoal #141517 + Top-Highlight Layered Cards + Cobalt Accent */
+  --cw-pi-accent: #5b8def;
+  --cw-pi-accent-hover: #719ef5;
+  --cw-pi-accent-fg: #0b1120;
+  --cw-pi-accent-text: #7da6ff;
+  --cw-pi-accent-soft: rgba(91, 141, 239, 0.14);
+  --cw-pi-accent-soft-strong: rgba(91, 141, 239, 0.22);
+  --cw-pi-accent-border: rgba(125, 166, 255, 0.3);
+  --cw-pi-canvas: #141517;
+  --cw-pi-surface-elevated: #1c1d21;
+  --cw-pi-surface-inset: #25272c;
+  --cw-pi-card-highlight: inset 0 0.5px 0 rgba(255, 255, 255, 0.08);
+  --cw-pi-hairline-strong: rgba(255, 255, 255, 0.13);
+  --cw-pi-ok-soft: rgba(63, 185, 111, 0.14);
+  --cw-pi-ok-border: rgba(63, 185, 111, 0.28);
+  --cw-pi-warn-soft: rgba(217, 174, 87, 0.14);
+  --cw-pi-warn-border: rgba(217, 174, 87, 0.32);
+  --cw-pi-danger-soft: rgba(236, 113, 134, 0.13);
+  --cw-pi-shadow-dock: 0 0 0 0.5px rgba(255, 255, 255, 0.09), 0 4px 16px rgba(0, 0, 0, 0.34), 0 14px 36px rgba(0, 0, 0, 0.28), inset 0 0.5px 0 rgba(255, 255, 255, 0.09);
+  --cw-pi-shadow-fab: 0 0 0 0.5px rgba(255, 255, 255, 0.1), 0 6px 20px rgba(0, 0, 0, 0.45), inset 0 0.5px 0 rgba(255, 255, 255, 0.08);
   /* Pi 变量的深色值 */
   --cw-pi-text-secondary: #8e8e93;
   --cw-pi-status-line-bg: #232325;
@@ -324,6 +405,31 @@
   --cw-pi-shell-cyan: #22d3ee;
   --cw-pi-shell-white: #e4e4e7;
   --cw-pi-shell-bright-black: #71717a;
+
+  /* ---------- Design System v3 深色语义微色、禁用/危险态、发丝描边与顶部玻璃高光 ---------- */
+  --cw-pi-tint-neutral-bg: rgba(255, 255, 255, 0.08);
+  --cw-pi-tint-neutral-fg: #d2d3d8;
+  --cw-pi-tint-blue-bg: rgba(58, 155, 217, 0.16);
+  --cw-pi-tint-blue-fg: #7cc4f0;
+  --cw-pi-tint-green-bg: rgba(74, 222, 128, 0.14);
+  --cw-pi-tint-green-fg: #86efac;
+  --cw-pi-tint-amber-bg: rgba(245, 158, 11, 0.16);
+  --cw-pi-tint-amber-fg: #fcd34d;
+  --cw-pi-tint-red-bg: rgba(248, 113, 113, 0.15);
+  --cw-pi-tint-red-fg: #fca5a5;
+  --cw-pi-disabled-bg: #222328;
+  --cw-pi-disabled-fg: #666871;
+  --cw-pi-disabled-border: rgba(255, 255, 255, 0.06);
+  --cw-pi-danger-tint-bg: rgba(248, 113, 113, 0.13);
+  --cw-pi-danger-fg: #fca5a5;
+  --cw-pi-danger-border: rgba(248, 113, 113, 0.26);
+  --cw-pi-danger-fill: rgba(248, 113, 113, 0.24);
+  --cw-pi-hairline: rgba(255, 255, 255, 0.09);
+  --cw-pi-top-specular: inset 0 1px 0 rgba(255, 255, 255, 0.07);
+  --cw-pi-sticky-bg: rgba(22, 22, 23, 0.84);
+  --cw-pi-sticky-shadow: 0 1px 0 var(--cw-pi-hairline), 0 8px 22px rgba(0, 0, 0, 0.42);
+  --cw-pi-elevated-shadow: 0 0 0 0.5px var(--cw-pi-hairline), var(--cw-pi-top-specular), 0 10px 28px rgba(0, 0, 0, 0.36);
+  --cw-pi-selection-ring: 0 0 0 1.5px var(--cw-blue), 0 4px 16px rgba(58, 155, 217, 0.2);
 }
 
 /* Kit Switch ON thumb in dark: the ON track is now --cw-text (near-white in dark), so the
@@ -881,8 +987,15 @@
 }
 
 /* 登录页与设备选择中心的柔和背景光晕及悬浮设备卡反馈 */
+[data-pi-root][data-pi-mode="product"] [data-pi-shell="phone"] {
+  background-color: var(--cw-pi-canvas);
+}
+[data-pi-root][data-pi-mode="product"] [data-pi-shell="phone"] [data-cw-scroller] {
+  mask-image: var(--cw-pi-edge-fade-y);
+  -webkit-mask-image: var(--cw-pi-edge-fade-y);
+}
 [data-pi-root] .pi-hub-surface {
-  background-color: var(--cw-bg);
+  background-color: var(--cw-pi-canvas);
   background-image: var(--cw-pi-hub-glow);
   background-repeat: no-repeat;
 }
@@ -1191,10 +1304,13 @@
   --cw-pi-island-shadow: 0 12px 32px rgba(0, 0, 0, 0.34), 0 2px 8px rgba(0, 0, 0, 0.22);
   --cw-pi-island-accent-thinking: #f8f8fa;
   --cw-pi-island-accent-sky: #38bdf8;
+  --cw-pi-island-accent-asking: #8b5cf6;
   --cw-pi-island-accent-waiting: #f59e0b;
   --cw-pi-island-accent-done: #22c55e;
   --cw-pi-island-accent-error: #ef4444;
   --cw-pi-island-point-pending: #71717a;
+  --cw-pi-island-badge-asking-bg: rgba(139, 92, 246, 0.22);
+  --cw-pi-island-badge-asking-fg: #ddd6fe;
   --cw-pi-island-badge-waiting-bg: rgba(245, 158, 11, 0.2);
   --cw-pi-island-badge-waiting-fg: #fcd34d;
   --cw-pi-island-badge-done-bg: rgba(34, 197, 94, 0.2);
@@ -1250,6 +1366,10 @@
   border-color: var(--cw-pi-island-accent-done);
 }
 
+.pi-live-island-emblem[data-phase="asking"] {
+  border-color: var(--cw-pi-island-accent-asking);
+}
+
 .pi-live-island-emblem[data-phase="waiting"] {
   border-color: var(--cw-pi-island-accent-waiting);
 }
@@ -1268,6 +1388,10 @@
   animation: pi-island-pulse 1.5s ease-in-out infinite;
 }
 
+.pi-live-island-dot[data-phase="asking"] {
+  background: var(--cw-pi-island-accent-asking);
+}
+
 .pi-live-island-dot[data-phase="waiting"] {
   background: var(--cw-pi-island-accent-waiting);
 }
@@ -1283,6 +1407,11 @@
 .pi-live-island-chip {
   background: var(--cw-pi-island-pill);
   color: var(--cw-pi-island-fg);
+}
+
+.pi-live-island-chip[data-phase="asking"] {
+  background: var(--cw-pi-island-badge-asking-bg);
+  color: var(--cw-pi-island-badge-asking-fg);
 }
 
 .pi-live-island-chip[data-phase="waiting"] {
@@ -1320,6 +1449,11 @@
 .pi-live-island-fill[data-phase="running"] {
   width: 42%;
   animation: pi-island-shimmer 1.65s cubic-bezier(0.4, 0, 0.2, 1) infinite;
+}
+
+.pi-live-island-fill[data-phase="asking"] {
+  width: 72%;
+  background: var(--cw-pi-island-accent-asking);
 }
 
 .pi-live-island-fill[data-phase="waiting"] {
@@ -1427,5 +1561,704 @@
     background-image: none;
     color: var(--cw-pi-island-fg);
     -webkit-text-fill-color: var(--cw-pi-island-fg);
+  }
+}
+
+/* ============================================================================
+ * Design System v3 Utilities & Interactive Primitives (M1 – M5)
+ * ============================================================================ */
+
+.pi-text-balance {
+  text-wrap: balance;
+}
+
+.pi-display-title {
+  letter-spacing: var(--cw-pi-tracking-display, -0.02em);
+}
+
+.pi-micro-label {
+  letter-spacing: var(--cw-pi-tracking-micro, 0.04em);
+  text-transform: uppercase;
+}
+
+.pi-hairline-b {
+  box-shadow: inset 0 -0.5px 0 var(--cw-pi-hairline);
+}
+
+.pi-hairline-t {
+  box-shadow: inset 0 0.5px 0 var(--cw-pi-hairline);
+}
+
+.pi-hairline-box {
+  box-shadow: inset 0 0 0 0.5px var(--cw-pi-hairline);
+}
+
+.pi-pressable {
+  transition:
+    transform 140ms var(--pi-ease-ios, cubic-bezier(0.32, 0.72, 0, 1)),
+    background-color 140ms ease,
+    border-color 140ms ease,
+    box-shadow 160ms ease,
+    opacity 140ms ease;
+}
+
+.pi-pressable:active:not(:disabled) {
+  transform: scale(0.98);
+}
+
+.pi-cta-primary:disabled,
+.pi-cta-primary[aria-disabled="true"] {
+  background: var(--cw-pi-disabled-bg) !important;
+  color: var(--cw-pi-disabled-fg) !important;
+  border-color: var(--cw-pi-disabled-border) !important;
+  box-shadow: none !important;
+  opacity: 1 !important;
+}
+
+/* Sticky Header elevation: seamless at scroll top, frosted hairline + shadow on scroll */
+[data-pi-sticky-bar] {
+  transition:
+    background-color 180ms ease,
+    box-shadow 200ms var(--pi-ease-ios, cubic-bezier(0.32, 0.72, 0, 1)),
+    border-color 180ms ease;
+}
+
+[data-pi-page-scrolled="true"] [data-pi-sticky-bar] {
+  background-color: var(--cw-pi-sticky-bg);
+  box-shadow: var(--cw-pi-sticky-shadow);
+  backdrop-filter: blur(16px);
+  -webkit-backdrop-filter: blur(16px);
+}
+
+[data-pi-page-scrolled="false"] [data-pi-sticky-bar][data-pi-seamless-top="true"] {
+  border-bottom-color: transparent !important;
+  box-shadow: none;
+}
+
+/* Edge Fade masks for horizontally/vertically scrollable strips */
+.pi-edge-fade-right {
+  -webkit-mask-image: linear-gradient(to right, #000 0%, #000 calc(100% - 28px), transparent 100%);
+  mask-image: linear-gradient(to right, #000 0%, #000 calc(100% - 28px), transparent 100%);
+}
+
+.pi-edge-fade-x {
+  -webkit-mask-image: linear-gradient(to right, transparent 0%, #000 18px, #000 calc(100% - 18px), transparent 100%);
+  mask-image: linear-gradient(to right, transparent 0%, #000 18px, #000 calc(100% - 18px), transparent 100%);
+}
+
+.pi-edge-fade-bottom {
+  -webkit-mask-image: linear-gradient(to bottom, #000 0%, #000 calc(100% - 24px), transparent 100%);
+  mask-image: linear-gradient(to bottom, #000 0%, #000 calc(100% - 24px), transparent 100%);
+}
+
+/* Scroll Snap for horizontal suggestion / hub strips */
+.pi-scroll-snap-x {
+  scroll-snap-type: x mandatory;
+  -webkit-overflow-scrolling: touch;
+}
+
+.pi-scroll-snap-x > * {
+  scroll-snap-align: start;
+}
+
+/* Subtle staggered entry (capped at 120ms total) */
+@keyframes pi-stagger-enter {
+  from {
+    opacity: 0;
+    translate: 0 6px;
+  }
+  to {
+    opacity: 1;
+    translate: 0 0;
+  }
+}
+
+.pi-stagger-item {
+  animation: pi-stagger-enter 220ms var(--pi-ease-out-expo, cubic-bezier(0.16, 1, 0.3, 1)) both;
+  animation-delay: min(calc(var(--pi-stagger-i, 0) * 25ms), 120ms);
+}
+
+/* Exit motion row collapse */
+.pi-exit-row {
+  display: grid;
+  grid-template-rows: 1fr;
+  transition:
+    opacity 160ms var(--pi-ease-exit, cubic-bezier(0.4, 0, 1, 1)),
+    transform 160ms var(--pi-ease-exit, cubic-bezier(0.4, 0, 1, 1)),
+    grid-template-rows 180ms var(--pi-ease-ios, cubic-bezier(0.32, 0.72, 0, 1)) 120ms;
+}
+
+.pi-exit-row > * {
+  min-height: 0;
+  overflow: hidden;
+}
+
+.pi-exit-row[data-exiting="true"] {
+  opacity: 0;
+  transform: scale(0.98);
+  grid-template-rows: 0fr;
+  pointer-events: none;
+}
+
+/* Selection Card tactile state */
+.pi-selection-card {
+  border: 1px solid var(--cw-border);
+  background: var(--cw-surface);
+  transition:
+    border-color 150ms ease,
+    background-color 150ms ease,
+    box-shadow 180ms var(--pi-ease-ios, cubic-bezier(0.32, 0.72, 0, 1)),
+    transform 140ms var(--pi-ease-ios, cubic-bezier(0.32, 0.72, 0, 1));
+}
+
+.pi-selection-card:active:not(:disabled) {
+  transform: scale(0.985);
+}
+
+.pi-selection-card[data-selected="true"] {
+  border-color: var(--cw-blue);
+  background: var(--cw-pi-tint-blue-bg);
+  box-shadow: var(--cw-pi-selection-ring);
+}
+
+/* Segmented Control (sliding capsule) */
+.pi-segmented-control {
+  display: inline-flex;
+  align-items: center;
+  padding: 2px;
+  border-radius: 9999px;
+  background: var(--cw-pi-tint-neutral-bg);
+  box-shadow: inset 0 0 0 0.5px var(--cw-pi-hairline);
+}
+
+.pi-segmented-item {
+  position: relative;
+  border-radius: 9999px;
+  transition:
+    background-color 180ms var(--pi-ease-spring, cubic-bezier(0.32, 0.72, 0, 1)),
+    color 150ms ease,
+    box-shadow 180ms ease;
+}
+
+.pi-segmented-item[data-active="true"] {
+  background: var(--cw-surface);
+  color: var(--cw-text);
+  box-shadow: 0 1px 2px rgba(0, 0, 0, 0.08), inset 0 0 0 0.5px var(--cw-pi-hairline);
+}
+
+/* Voice Input monochrome live waveform bars */
+@keyframes pi-voice-bar-pulse {
+  0%,
+  100% {
+    transform: scaleY(0.28);
+    opacity: 0.55;
+  }
+  50% {
+    transform: scaleY(1);
+    opacity: 1;
+  }
+}
+
+.pi-voice-wave-bar {
+  width: 2.5px;
+  border-radius: 9999px;
+  background: currentColor;
+  transform-origin: center;
+  animation: pi-voice-bar-pulse 920ms ease-in-out infinite;
+}
+
+/* Number Ticker vertical rolling digit */
+.pi-ticker-strip {
+  display: inline-flex;
+  flex-direction: column;
+  line-height: 1.25;
+  transition: transform 220ms var(--pi-ease-out-expo, cubic-bezier(0.16, 1, 0.3, 1));
+  will-change: transform;
+}
+
+/* Stacked queue card deck silhouette */
+.pi-card-stack {
+  position: relative;
+}
+
+.pi-card-stack::before,
+.pi-card-stack::after {
+  content: "";
+  position: absolute;
+  left: 10px;
+  right: 10px;
+  height: 10px;
+  border-radius: 12px 12px 0 0;
+  background: var(--cw-surface);
+  border: 0.5px solid var(--cw-pi-hairline);
+  border-bottom: none;
+  pointer-events: none;
+}
+
+.pi-card-stack::before {
+  top: -5px;
+  opacity: 0.82;
+}
+
+.pi-card-stack::after {
+  left: 20px;
+  right: 20px;
+  top: -9px;
+  opacity: 0.5;
+}
+
+.pi-card-stack[data-stack-depth="2"]::after {
+  display: none;
+}
+
+/* Destructive Zone separator & Hold-to-Confirm progress bar */
+.pi-destructive-zone {
+  padding-top: 8px;
+  border-top: 0.5px solid var(--cw-pi-hairline);
+}
+
+.pi-hold-confirm-fill {
+  position: absolute;
+  inset: 0;
+  transform-origin: left center;
+  background: var(--cw-pi-danger-fill);
+  pointer-events: none;
+}
+
+/* Icon Container tones (Tint & Shade) */
+.pi-icon-box {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex-shrink: 0;
+  box-shadow: inset 0 0 0 0.5px var(--cw-pi-hairline);
+}
+
+.pi-icon-box[data-tone="neutral"] {
+  background: var(--cw-pi-tint-neutral-bg);
+  color: var(--cw-pi-tint-neutral-fg);
+}
+
+.pi-icon-box[data-tone="blue"] {
+  background: var(--cw-pi-tint-blue-bg);
+  color: var(--cw-pi-tint-blue-fg);
+}
+
+.pi-icon-box[data-tone="green"] {
+  background: var(--cw-pi-tint-green-bg);
+  color: var(--cw-pi-tint-green-fg);
+}
+
+.pi-icon-box[data-tone="amber"] {
+  background: var(--cw-pi-tint-amber-bg);
+  color: var(--cw-pi-tint-amber-fg);
+}
+
+.pi-icon-box[data-tone="red"] {
+  background: var(--cw-pi-tint-red-bg);
+  color: var(--cw-pi-tint-red-fg);
+}
+
+/* Citation FileChip tint distinct from neutral inline code */
+[data-pi-root] [data-pi-citation="true"] {
+  background: var(--cw-pi-tint-blue-bg);
+  color: var(--cw-pi-tint-blue-fg);
+  box-shadow: inset 0 0 0 0.5px color-mix(in srgb, var(--cw-blue) 26%, transparent);
+}
+
+/* Flatten Nested Cards inside tool / diff / approval cards (eliminates double borders) */
+[data-pi-root] [data-pi-card] [data-pi-inner-surface] {
+  border-width: 0;
+  border-radius: 0;
+  box-shadow: none;
+}
+
+/* Sidebar workspace group spacing: space-based proximity instead of heavy dividers */
+[data-pi-root] [data-pi-sidebar-group] + [data-pi-sidebar-group] {
+  margin-top: 18px;
+}
+
+/* Subtle dark-mode top-edge specular on elevated cards */
+[data-pi-root][data-pi-theme="dark"] [data-pi-elevated-card="true"] {
+  box-shadow: var(--cw-pi-elevated-shadow);
+}
+
+/* Directional mobile navigation transitions (M2) */
+@keyframes pi-nav-push-in {
+  from {
+    opacity: 0.92;
+    translate: 24% 0;
+  }
+  to {
+    opacity: 1;
+    translate: 0 0;
+  }
+}
+
+@keyframes pi-nav-pop-in {
+  from {
+    opacity: 0.9;
+    translate: -14% 0;
+  }
+  to {
+    opacity: 1;
+    translate: 0 0;
+  }
+}
+
+[data-pi-root][data-pi-mode="product"] [data-pi-nav-dir="push"] {
+  animation: pi-nav-push-in 260ms var(--pi-ease-ios, cubic-bezier(0.32, 0.72, 0, 1)) both;
+}
+
+[data-pi-root][data-pi-mode="product"] [data-pi-nav-dir="pop"] {
+  animation: pi-nav-pop-in 240ms var(--pi-ease-ios, cubic-bezier(0.32, 0.72, 0, 1)) both;
+}
+
+/* Optical centering adjustments for directional icons */
+.pi-optical-arrow-up {
+  transform: translateY(-0.5px);
+}
+
+.pi-optical-play {
+  transform: translateX(1px);
+}
+
+.pi-optical-back {
+  transform: translateX(-0.5px);
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .pi-voice-wave-bar {
+    animation: none !important;
+    transform: scaleY(0.6);
+  }
+  .pi-stagger-item,
+  [data-pi-nav-dir] {
+    animation: none !important;
+  }
+}
+
+/* ==========================================================================
+ * 7. UI/UX 全面升级设计底座（Concentric Radius · Layered Elevation · Semantic Tints · Typography）
+ * 严格零硬编码泄漏到 TSX：全部由 CSS 变量与 color-mix() 驱动，暗/亮模式与静态画廊无缝兼容。
+ * ========================================================================== */
+:root:root[data-pi-theme],
+[data-pi-root] {
+  /* 5 档语义圆角与同心内圆角基线 */
+  --pi-r-xs: 6px;
+  --pi-r-sm: 10px;
+  --pi-r-md: 14px;
+  --pi-r-lg: 20px;
+  --pi-r-xl: 24px;
+  --pi-r-pill: 9999px;
+
+  /* 语义浅底与细描边（浅色 10–13% 底 + 24% 边） */
+  --pi-tint-green: color-mix(in srgb, var(--cw-green) 11%, transparent);
+  --pi-tint-green-border: color-mix(in srgb, var(--cw-green) 26%, transparent);
+  --pi-tint-amber: color-mix(in srgb, var(--cw-pi-warning) 12%, transparent);
+  --pi-tint-amber-border: color-mix(in srgb, var(--cw-pi-warning) 28%, transparent);
+  --pi-tint-red: color-mix(in srgb, var(--cw-red) 11%, transparent);
+  --pi-tint-red-border: color-mix(in srgb, var(--cw-red) 28%, transparent);
+  --pi-tint-blue: color-mix(in srgb, var(--cw-blue) 11%, transparent);
+  --pi-tint-blue-border: color-mix(in srgb, var(--cw-blue) 28%, transparent);
+
+  /* 内嵌降噪底色（Nested Cards 替代二次重描边） */
+  --pi-nested-bg: color-mix(in srgb, var(--cw-text) 3.5%, var(--cw-bg));
+  --pi-nested-hover-bg: color-mix(in srgb, var(--cw-text) 6%, var(--cw-bg));
+  --pi-scrim-bg: rgba(15, 23, 42, 0.34);
+
+  /* 三层海报级海拔阴影 */
+  --pi-elev-1: 0 0 0 0.5px color-mix(in srgb, var(--cw-text) 8%, transparent), 0 1px 2px rgba(15, 23, 42, 0.04), 0 6px 18px rgba(15, 23, 42, 0.045);
+  --pi-elev-2: 0 0 0 0.5px color-mix(in srgb, var(--cw-text) 10%, transparent), 0 4px 12px rgba(15, 23, 42, 0.07), 0 14px 34px rgba(15, 23, 42, 0.09);
+  --pi-elev-3: 0 0 0 0.5px color-mix(in srgb, var(--cw-text) 12%, transparent), 0 8px 20px rgba(15, 23, 42, 0.12), 0 24px 60px rgba(15, 23, 42, 0.18);
+  --pi-card-specular: inset 0 1px 0 rgba(255, 255, 255, 0.72);
+}
+
+:root:root[data-pi-theme="dark"],
+[data-pi-root][data-pi-theme="dark"] {
+  --pi-tint-green: color-mix(in srgb, var(--cw-green) 16%, transparent);
+  --pi-tint-green-border: color-mix(in srgb, var(--cw-green) 32%, transparent);
+  --pi-tint-amber: color-mix(in srgb, var(--cw-pi-warning) 16%, transparent);
+  --pi-tint-amber-border: color-mix(in srgb, var(--cw-pi-warning) 34%, transparent);
+  --pi-tint-red: color-mix(in srgb, var(--cw-red) 16%, transparent);
+  --pi-tint-red-border: color-mix(in srgb, var(--cw-red) 34%, transparent);
+  --pi-tint-blue: color-mix(in srgb, var(--cw-blue) 16%, transparent);
+  --pi-tint-blue-border: color-mix(in srgb, var(--cw-blue) 34%, transparent);
+
+  --pi-nested-bg: color-mix(in srgb, white 4.5%, var(--cw-surface));
+  --pi-nested-hover-bg: color-mix(in srgb, white 7.5%, var(--cw-surface));
+  --pi-scrim-bg: rgba(0, 0, 0, 0.58);
+
+  --pi-elev-1: 0 0 0 0.5px rgba(255, 255, 255, 0.08), 0 2px 6px rgba(0, 0, 0, 0.34), 0 10px 26px rgba(0, 0, 0, 0.28), inset 0 1px 0 rgba(255, 255, 255, 0.06);
+  --pi-elev-2: 0 0 0 0.5px rgba(255, 255, 255, 0.11), 0 6px 18px rgba(0, 0, 0, 0.44), 0 18px 42px rgba(0, 0, 0, 0.38), inset 0 1px 0 rgba(255, 255, 255, 0.07);
+  --pi-elev-3: 0 0 0 0.5px rgba(255, 255, 255, 0.13), 0 12px 28px rgba(0, 0, 0, 0.56), 0 28px 68px rgba(0, 0, 0, 0.52), inset 0 1px 0 rgba(255, 255, 255, 0.08);
+  --pi-card-specular: inset 0 1px 0 rgba(255, 255, 255, 0.07);
+}
+
+/* 等宽数字、文本平衡、字距与对齐实用类 */
+[data-pi-root] .pi-tabular,
+[data-pi-root] [data-pi-tabular] {
+  font-variant-numeric: tabular-nums;
+}
+
+[data-pi-root] .pi-balance {
+  text-wrap: balance;
+}
+
+[data-pi-root] .pi-tracking-display {
+  letter-spacing: -0.02em;
+}
+
+[data-pi-root] .pi-tracking-micro {
+  letter-spacing: 0.04em;
+}
+
+/* 键值对左标签右数值对齐 */
+[data-pi-root] .pi-kv-row {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 12px;
+}
+
+/* 卡片三层海拔与高分屏极细描边 */
+[data-pi-root] .pi-elev-1 {
+  box-shadow: var(--pi-elev-1);
+}
+[data-pi-root] .pi-elev-2 {
+  box-shadow: var(--pi-elev-2);
+}
+[data-pi-root] .pi-elev-3 {
+  box-shadow: var(--pi-elev-3);
+}
+
+@media (min-resolution: 2dppx) {
+  [data-pi-root][data-pi-mode="product"] .pi-hairline {
+    border-color: color-mix(in srgb, var(--cw-border) 72%, transparent);
+    box-shadow: inset 0 0 0 0.5px var(--cw-border), var(--pi-card-specular);
+  }
+}
+
+/* 悬浮毛玻璃栏（手机端输入浮岛 / Undo Toast / Selection Toolbar） */
+[data-pi-root] .pi-floating-bar {
+  background: color-mix(in srgb, var(--cw-surface) 86%, transparent);
+  backdrop-filter: blur(16px) saturate(1.25);
+  -webkit-backdrop-filter: blur(16px) saturate(1.25);
+  box-shadow: var(--pi-elev-2);
+}
+
+/* 横向 / 纵向滚动边缘柔和渐隐（Edge Fade） */
+[data-pi-root] .pi-edge-fade-x,
+[data-pi-root][data-pi-mode="product"] [data-pi-part="table"] {
+  mask-image: linear-gradient(to right, #000 calc(100% - 22px), transparent 100%);
+  -webkit-mask-image: linear-gradient(to right, #000 calc(100% - 22px), transparent 100%);
+}
+
+[data-pi-root][data-pi-mode="product"] .pi-edge-fade-y {
+  mask-image: linear-gradient(to bottom, transparent 0, #000 12px, #000 calc(100% - 14px), transparent 100%);
+  -webkit-mask-image: linear-gradient(to bottom, transparent 0, #000 12px, #000 calc(100% - 14px), transparent 100%);
+}
+
+/* 滚动吸顶栏：仅在 data-scrolled="true" 时渐显底边与轻模糊 */
+[data-pi-root] .pi-sticky-bar {
+  position: sticky;
+  top: 0;
+  z-index: var(--cw-pi-z-raised);
+  transition: background-color 160ms ease, border-color 160ms ease, box-shadow 160ms ease;
+}
+[data-pi-root] .pi-sticky-bar[data-scrolled="true"] {
+  background: color-mix(in srgb, var(--cw-surface) 88%, transparent);
+  backdrop-filter: blur(12px) saturate(1.2);
+  -webkit-backdrop-filter: blur(12px) saturate(1.2);
+  box-shadow: 0 1px 0 var(--cw-divider-soft);
+}
+
+/* 克制呼吸圆点：仅运行中 / 等待中 / 连接中 */
+[data-pi-root] .pi-status-pulse {
+  position: relative;
+}
+[data-pi-root][data-pi-mode="product"] .pi-status-pulse::after {
+  content: "";
+  position: absolute;
+  inset: 0;
+  border-radius: 9999px;
+  background: currentColor;
+  animation: pi-status-pulse-ring 1.9s cubic-bezier(0.22, 1, 0.36, 1) infinite;
+  pointer-events: none;
+}
+
+/* 骨架微光扫过（遵守 reduced-motion） */
+[data-pi-root] .pi-skeleton-bar {
+  position: relative;
+  overflow: hidden;
+  background: var(--cw-pi-skeleton);
+}
+[data-pi-root][data-pi-mode="product"] .pi-skeleton-bar::after {
+  content: "";
+  position: absolute;
+  inset: 0;
+  background: linear-gradient(
+    90deg,
+    transparent 0%,
+    color-mix(in srgb, var(--cw-surface) 42%, transparent) 50%,
+    transparent 100%
+  );
+  animation: pi-shimmer-sweep 1.45s cubic-bezier(0.4, 0, 0.2, 1) infinite;
+}
+
+/* 拖放 Dropzone 语义高亮 */
+[data-pi-root] .pi-dropzone-active {
+  border-style: dashed !important;
+  border-color: var(--cw-blue) !important;
+  background: var(--pi-tint-blue) !important;
+  box-shadow: 0 0 0 3px color-mix(in srgb, var(--cw-blue) 16%, transparent) !important;
+}
+
+/* Markdown 有序/无序列表悬挂缩进优化（Hanging Indent） */
+[data-pi-root] [data-slot="prose"] ul,
+[data-pi-root] [data-slot="prose"] ol {
+  list-style-position: outside;
+  padding-inline-start: 1.35em;
+}
+[data-pi-root] [data-slot="prose"] li > p:first-child {
+  display: inline;
+}
+
+/* 引用文件 Citation Pill */
+[data-pi-root] .pi-citation-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  max-width: 100%;
+  vertical-align: -2px;
+  padding: 1.5px 7px 1.5px 6px;
+  border-radius: 9999px;
+  border: 1px solid var(--pi-tint-blue-border);
+  background: var(--pi-tint-blue);
+  color: var(--cw-link);
+  font-family: var(--cw-font-mono);
+  font-size: 0.92em;
+  line-height: 1.35;
+  text-decoration: none;
+  cursor: pointer;
+  transition: transform 120ms var(--pi-spring-snappy), background-color 140ms ease, border-color 140ms ease, box-shadow 140ms ease;
+}
+[data-pi-root] .pi-citation-pill:hover {
+  transform: translateY(-1px);
+  background: color-mix(in srgb, var(--cw-blue) 18%, transparent);
+  border-color: color-mix(in srgb, var(--cw-blue) 42%, transparent);
+  box-shadow: 0 2px 8px color-mix(in srgb, var(--cw-blue) 14%, transparent);
+}
+[data-pi-root] .pi-citation-pill:active {
+  transform: scale(0.97);
+}
+[data-pi-root] .pi-citation-line {
+  display: inline-flex;
+  align-items: center;
+  padding: 0 5px;
+  border-radius: 9999px;
+  background: color-mix(in srgb, var(--cw-blue) 15%, var(--cw-surface));
+  color: var(--cw-link);
+  font-size: 0.85em;
+  font-weight: 500;
+  font-variant-numeric: tabular-nums;
+}
+
+/* Diff 卡头轻动作图标钮（遵循 PiDiffCard 零局部 rounded- 约束） */
+[data-pi-root] .pi-diff-icon-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 24px;
+  height: 24px;
+  border-radius: 6px;
+  color: var(--cw-pi-text-secondary);
+  transition: background-color 140ms ease, color 140ms ease, transform 90ms ease;
+}
+[data-pi-root] .pi-diff-icon-btn:hover {
+  background: var(--cw-row-hover);
+  color: var(--cw-text);
+}
+
+/* 审批卡顶部语义微光边条与 Elevation 2 质感 */
+[data-pi-root] [data-pi-approval-card] {
+  position: relative;
+  overflow: hidden;
+  box-shadow: var(--pi-elev-2);
+}
+[data-pi-root] [data-pi-approval-card]::before {
+  content: "";
+  position: absolute;
+  inset: 0 0 auto 0;
+  height: 2px;
+  background: linear-gradient(
+    90deg,
+    color-mix(in srgb, var(--cw-pi-warning) 35%, transparent),
+    var(--cw-pi-warning),
+    color-mix(in srgb, var(--cw-pi-warning) 35%, transparent)
+  );
+  pointer-events: none;
+}
+[data-pi-root] [data-pi-approval-card][data-approval-kind="question"]::before {
+  background: linear-gradient(
+    90deg,
+    color-mix(in srgb, var(--cw-blue) 35%, transparent),
+    var(--cw-blue),
+    color-mix(in srgb, var(--cw-blue) 35%, transparent)
+  );
+}
+
+/* 语音三柱声波 */
+[data-pi-root] .pi-voice-wave {
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+  height: 14px;
+}
+[data-pi-root] .pi-voice-wave > span {
+  width: 2.5px;
+  height: 100%;
+  border-radius: 9999px;
+  background: currentColor;
+  transform-origin: center;
+  animation: pi-voice-bar 760ms ease-in-out infinite;
+}
+[data-pi-root] .pi-voice-wave > span:nth-child(2) {
+  animation-delay: 140ms;
+}
+[data-pi-root] .pi-voice-wave > span:nth-child(3) {
+  animation-delay: 280ms;
+}
+[data-pi-root] .pi-voice-wave[data-live-level="true"] > span {
+  animation: none;
+  transition: transform 90ms linear;
+  transform: scaleY(calc(0.28 + var(--pi-voice-level, 0.25) * 0.72));
+}
+[data-pi-root] .pi-voice-wave[data-live-level="true"] > span:nth-child(2) {
+  transform: scaleY(calc(0.42 + var(--pi-voice-level, 0.25) * 0.58));
+}
+[data-pi-root] .pi-voice-wave[data-live-level="true"] > span:nth-child(3) {
+  transform: scaleY(calc(0.22 + var(--pi-voice-level, 0.25) * 0.78));
+}
+
+/* 移动端隐藏桌面快捷键提示 kbd，并放大 Diff 卡头轻动作触控热区 */
+@media (hover: none), (pointer: coarse) {
+  [data-pi-root] .pi-kbd-desktop {
+    display: none !important;
+  }
+  [data-pi-root] .pi-diff-icon-btn {
+    width: 32px;
+    height: 32px;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  [data-pi-root] .pi-status-pulse::after,
+  [data-pi-root] .pi-skeleton-bar::after,
+  [data-pi-root] .pi-voice-wave > span {
+    animation: none !important;
+  }
+  [data-pi-root] .pi-citation-pill:hover {
+    transform: none !important;
   }
 }

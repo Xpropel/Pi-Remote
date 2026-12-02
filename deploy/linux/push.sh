@@ -138,6 +138,8 @@ if [ -z "$home" ]; then home=$(eval "printf '%s' ~$want"); fi
 [ -n "$dir" ] || dir=$home/pi-remote
 dir=${dir%/}
 [ -n "$dir" ] || { echo "FAIL bad_dir"; exit 1; }
+# 离开 /root（0700）等设备用户不可进入的工作目录，防止 runuser 下的 find/npm 无法恢复 CWD
+if [ "$me" != "$want" ]; then cd "$home" 2>/dev/null || cd /; fi
 as_user() {
   if [ "$me" = "$want" ]; then
     "$@"

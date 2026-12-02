@@ -13,6 +13,13 @@ import { createPortal } from "react-dom"
 import { X } from "lucide-react"
 import { formatCommandArgs, splitCommandArgs } from "./pages/extensionsLogic.ts"
 import { buildUpsertProviderPayload } from "./pages/modelData.ts"
+import {
+  CUSTOM_TOKEN_SENTINEL,
+  formatTokenPresetLabel,
+  resolveModelContextOptions,
+  resolveModelOutputOptions,
+  type CatalogModelSpec,
+} from "./pages/modelContextOptions.ts"
 
 export { formatCommandArgs, splitCommandArgs }
 
@@ -599,6 +606,8 @@ export interface ModelConfigModalProps {
   providerId: string
   providerLabel?: string
   initialModel?: ModelConfigModel | null
+  /** Pi's live built-in model catalog (`get_available_models`), used to match official context/output caps first. */
+  catalogModels?: readonly CatalogModelSpec[]
   onClose: () => void
   onSave: (payload: UpsertModelPayload) => Promise<void>
   onDelete?: (providerId: string, modelId: string) => Promise<void>
@@ -609,6 +618,7 @@ export function ModelConfigModal({
   providerId,
   providerLabel,
   initialModel,
+  catalogModels,
   onClose,
   onSave,
   onDelete,
@@ -621,27 +631,109 @@ export function ModelConfigModal({
   const [reasoning, setReasoning] = useState(false)
   const [supportsImage, setSupportsImage] = useState(false)
   const [contextWindow, setContextWindow] = useState("")
+  const [contextCustomMode, setContextCustomMode] = useState(false)
   const [maxTokens, setMaxTokens] = useState("")
+  const [outputCustomMode, setOutputCustomMode] = useState(false)
   const [saving, setSaving] = useState(false)
   const [deleting, setDeleting] = useState(false)
   const [confirmDelete, setConfirmDelete] = useState(false)
   const [error, setError] = useState<string | null>(null)
 
+  const contextPlan = useMemo(
+    () =>
+      resolveModelContextOptions({
+        modelId: id,
+        providerId,
+        catalogModels,
+        currentValue: initialModel?.contextWindow ?? null,
+      }),
+    [id, providerId, catalogModels, initialModel?.contextWindow],
+  )
+  const outputPlan = useMemo(
+    () =>
+      resolveModelOutputOptions({
+        modelId: id,
+        providerId,
+        catalogModels,
+        currentValue: initialModel?.maxTokens ?? null,
+      }),
+    [id, providerId, catalogModels, initialModel?.maxTokens],
+  )
+
   useEffect(() => {
     if (!open) return
-    setId(initialModel?.id ?? "")
+    const nextId = initialModel?.id ?? ""
+    const initCw = typeof initialModel?.contextWindow === "number" ? initialModel.contextWindow : null
+    const initMt = typeof initialModel?.maxTokens === "number" ? initialModel.maxTokens : null
+    const cwPlan = resolveModelContextOptions({ modelId: nextId, providerId, catalogModels, currentValue: initCw })
+    const mtPlan = resolveModelOutputOptions({ modelId: nextId, providerId, catalogModels, currentValue: initMt })
+    setId(nextId)
     setName(initialModel?.name && initialModel.name !== initialModel.id ? initialModel.name : "")
     setApi(initialModel?.api ?? "")
     setBaseUrl(initialModel?.baseUrl ?? "")
     setReasoning(Boolean(initialModel?.reasoning))
     setSupportsImage(Array.isArray(initialModel?.input) ? initialModel.input.includes("image") : false)
-    setContextWindow(typeof initialModel?.contextWindow === "number" ? String(initialModel.contextWindow) : "")
-    setMaxTokens(typeof initialModel?.maxTokens === "number" ? String(initialModel.maxTokens) : "")
+    setContextWindow(initCw != null ? String(initCw) : "")
+    setContextCustomMode(Boolean(cwPlan.allowCustom && initCw != null && !cwPlan.options.some((o) => o.tokens === initCw)))
+    setMaxTokens(initMt != null ? String(initMt) : "")
+    setOutputCustomMode(Boolean(mtPlan.allowCustom && initMt != null && !mtPlan.options.some((o) => o.tokens === initMt)))
     setSaving(false)
     setDeleting(false)
     setConfirmDelete(false)
     setError(null)
   }, [open, initialModel, providerId])
+
+  // If the user changes the model ID while adding a new model and it matches an official cap,
+  // drop out of custom mode and ensure any selected preset remains within the official options.
+  useEffect(() => {
+    if (!open) return
+    if (!contextPlan.allowCustom) {
+      if (contextCustomMode) setContextCustomMode(false)
+      if (contextWindow && !contextPlan.options.some((o) => o.value === contextWindow)) {
+        setContextWindow(contextPlan.officialMax ? String(contextPlan.officialMax) : "")
+      }
+    }
+  }, [open, contextPlan, contextCustomMode, contextWindow])
+
+  useEffect(() => {
+    if (!open) return
+    if (!outputPlan.allowCustom) {
+      if (outputCustomMode) setOutputCustomMode(false)
+      if (maxTokens && !outputPlan.options.some((o) => o.value === maxTokens)) {
+        setMaxTokens(outputPlan.officialMax ? String(outputPlan.officialMax) : "")
+      }
+    }
+  }, [open, outputPlan, outputCustomMode, maxTokens])
+
+  const contextSelectValue = contextPlan.allowCustom && contextCustomMode
+    ? CUSTOM_TOKEN_SENTINEL
+    : contextPlan.options.some((o) => o.value === contextWindow)
+      ? contextWindow
+      : contextPlan.allowCustom && contextWindow
+        ? CUSTOM_TOKEN_SENTINEL
+        : ""
+
+  const outputSelectValue = outputPlan.allowCustom && outputCustomMode
+    ? CUSTOM_TOKEN_SENTINEL
+    : outputPlan.options.some((o) => o.value === maxTokens)
+      ? maxTokens
+      : outputPlan.allowCustom && maxTokens
+        ? CUSTOM_TOKEN_SENTINEL
+        : ""
+
+  const contextHint =
+    contextPlan.source === "pi-catalog" && contextPlan.officialMax
+      ? `已匹配 pi 官方目录 · 上限 ${formatTokenPresetLabel(contextPlan.officialMax)}`
+      : contextPlan.source === "official-family" && contextPlan.officialMax
+        ? `已匹配官方参考规格 · 上限 ${formatTokenPresetLabel(contextPlan.officialMax)}`
+        : "未匹配官方规格，可选常用档位或自定义"
+
+  const outputHint =
+    outputPlan.source === "pi-catalog" && outputPlan.officialMax
+      ? `已匹配 pi 官方目录 · 上限 ${formatTokenPresetLabel(outputPlan.officialMax)}`
+      : outputPlan.source === "official-family" && outputPlan.officialMax
+        ? `已匹配官方参考规格 · 上限 ${formatTokenPresetLabel(outputPlan.officialMax)}`
+        : "未匹配官方规格，可选常用档位或自定义"
 
   const busy = saving || deleting
   const extraApi = initialModel?.api && !API_TYPE_OPTIONS.some((item) => item.value === initialModel.api)
@@ -816,29 +908,83 @@ export function ModelConfigModal({
           <div className="settings-modal-row2">
             <label className="settings-modal-field">
               <span className="settings-modal-label">上下文窗口（可选）</span>
-              <input
-                type="number"
-                min={1}
-                step={1}
-                className="settings-modal-input settings-modal-mono"
-                value={contextWindow}
-                onChange={(e) => setContextWindow(e.target.value)}
-                placeholder="例如 128000"
+              <select
+                className="settings-modal-select"
+                data-settings-model-context-select=""
+                value={contextSelectValue}
+                onChange={(e) => {
+                  const next = e.target.value
+                  if (next === CUSTOM_TOKEN_SENTINEL) {
+                    setContextCustomMode(true)
+                  } else {
+                    setContextCustomMode(false)
+                    setContextWindow(next)
+                  }
+                }}
                 disabled={busy}
-              />
+              >
+                {contextPlan.options.map((opt) => (
+                  <option key={opt.value || "default"} value={opt.value}>
+                    {opt.label}
+                  </option>
+                ))}
+              </select>
+              {contextPlan.allowCustom && contextSelectValue === CUSTOM_TOKEN_SENTINEL ? (
+                <input
+                  type="number"
+                  min={1}
+                  step={1}
+                  data-settings-model-context-custom=""
+                  className="settings-modal-input settings-modal-mono"
+                  value={contextWindow}
+                  onChange={(e) => setContextWindow(e.target.value)}
+                  placeholder="例如 128000"
+                  disabled={busy}
+                />
+              ) : null}
+              <span className="settings-modal-hint" data-settings-model-context-hint="">
+                {contextHint}
+              </span>
             </label>
             <label className="settings-modal-field">
               <span className="settings-modal-label">最大输出 Token（可选）</span>
-              <input
-                type="number"
-                min={1}
-                step={1}
-                className="settings-modal-input settings-modal-mono"
-                value={maxTokens}
-                onChange={(e) => setMaxTokens(e.target.value)}
-                placeholder="例如 8192"
+              <select
+                className="settings-modal-select"
+                data-settings-model-output-select=""
+                value={outputSelectValue}
+                onChange={(e) => {
+                  const next = e.target.value
+                  if (next === CUSTOM_TOKEN_SENTINEL) {
+                    setOutputCustomMode(true)
+                  } else {
+                    setOutputCustomMode(false)
+                    setMaxTokens(next)
+                  }
+                }}
                 disabled={busy}
-              />
+              >
+                {outputPlan.options.map((opt) => (
+                  <option key={opt.value || "default"} value={opt.value}>
+                    {opt.label}
+                  </option>
+                ))}
+              </select>
+              {outputPlan.allowCustom && outputSelectValue === CUSTOM_TOKEN_SENTINEL ? (
+                <input
+                  type="number"
+                  min={1}
+                  step={1}
+                  data-settings-model-output-custom=""
+                  className="settings-modal-input settings-modal-mono"
+                  value={maxTokens}
+                  onChange={(e) => setMaxTokens(e.target.value)}
+                  placeholder="例如 8192"
+                  disabled={busy}
+                />
+              ) : null}
+              <span className="settings-modal-hint" data-settings-model-output-hint="">
+                {outputHint}
+              </span>
             </label>
           </div>
 

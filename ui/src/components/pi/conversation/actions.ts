@@ -39,6 +39,8 @@ export interface PiTranscriptActions {
   loadImage?: (image: PiImagePart) => void
   /** 某张图的按需加载状态；没有加载过返回 undefined */
   imageLoad?: (image: PiImagePart) => PiImageLoad | undefined
+  /** 桌面划词浮条「引用追问」：将选中的回复片段作为引用填入输入框 */
+  quoteSelection?: (text: string) => void
 }
 
 export const PiTranscriptActionsContext = createContext<PiTranscriptActions | null>(null)

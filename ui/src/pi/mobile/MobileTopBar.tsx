@@ -1,4 +1,5 @@
 import type { ReactNode } from "react"
+import { hapticSelection } from "@/platform/haptics"
 import { IconBack, IconSearch, IconSettings, IconSidebar } from "./icons"
 
 export type MobileTopBarVariant = "home" | "chat" | "page"
@@ -35,7 +36,7 @@ export function MobileTopBar({
 }) {
   const count = attentionCount > 0 ? attentionCount : 0
   const countBadge = count ? (
-    <span className="pm-topbar-count" aria-hidden>
+    <span className="pm-topbar-count pi-tabular" aria-hidden>
       {count}
     </span>
   ) : null
@@ -61,7 +62,10 @@ export function MobileTopBar({
               type="button"
               className={count ? "pm-icon-btn pm-icon-btn-count" : "pm-icon-btn"}
               aria-label={count ? `返回，${count} 个会话需要处理` : "返回"}
-              onClick={onBack}
+              onClick={() => {
+                hapticSelection()
+                onBack()
+              }}
             >
               <IconBack size={20} />
               {countBadge}
@@ -71,7 +75,10 @@ export function MobileTopBar({
               type="button"
               className={count ? "pm-icon-btn pm-icon-btn-count" : "pm-icon-btn"}
               aria-label={count ? `打开侧栏，${count} 个会话需要处理` : "打开侧栏"}
-              onClick={onOpenDrawer}
+              onClick={() => {
+                hapticSelection()
+                onOpenDrawer()
+              }}
             >
               <IconSidebar size={20} />
               {countBadge}
@@ -80,7 +87,14 @@ export function MobileTopBar({
             <span className="pm-topbar-backspace" aria-hidden />
           )}
           {onTitleClick ? (
-            <button type="button" className="pm-topbar-heading pm-topbar-heading-btn" onClick={onTitleClick}>
+            <button
+              type="button"
+              className="pm-topbar-heading pm-topbar-heading-btn"
+              onClick={() => {
+                hapticSelection()
+                onTitleClick()
+              }}
+            >
               {heading}
             </button>
           ) : (
@@ -91,12 +105,28 @@ export function MobileTopBar({
       <span className="pm-topbar-actions">
         {actions}
         {onSearch ? (
-          <button type="button" className="pm-icon-btn" aria-label="搜索" onClick={onSearch}>
+          <button
+            type="button"
+            className="pm-icon-btn"
+            aria-label="搜索"
+            onClick={() => {
+              hapticSelection()
+              onSearch()
+            }}
+          >
             <IconSearch size={20} />
           </button>
         ) : null}
         {onOpenSettings ? (
-          <button type="button" className="pm-icon-btn" aria-label="设置" onClick={onOpenSettings}>
+          <button
+            type="button"
+            className="pm-icon-btn"
+            aria-label="设置"
+            onClick={() => {
+              hapticSelection()
+              onOpenSettings()
+            }}
+          >
             <IconSettings size={20} />
           </button>
         ) : null}

@@ -26,6 +26,10 @@ export type PiModelRow = {
   reasoning?: boolean
   /** Whether the model accepts image input, when the reply carries the input list */
   supportsImage?: boolean
+  /** Per-model saved or default thinking level from host settings.json (modelThinkingLevels / defaultThinkingLevel) */
+  defaultThinkingLevel?: string
+  /** True when the model explicitly advertises fast mode / serviceTier="fast" */
+  fast?: boolean
 }
 
 /** 当前模型：useRelay 的 model（模型 id 或名字）+ modelMeta（provider / modelId / name） */
@@ -39,6 +43,13 @@ function isRecord(value: unknown): value is Record<string, unknown> {
 export function contextWindowLabel(n: number): string {
   if (n < 1000) return String(Math.round(n))
   if (n < 1_000_000) return `${Math.round((n / 1000) * 10) / 10}k`
+  return `${Math.round((n / 1_000_000) * 100) / 100}M`
+}
+
+/** 菜单行与参数卡用的大写紧凑窗口标签："128K"、"200K"、"300K"、"1M"、"1.05M" */
+export function contextWindowBadge(n: number): string {
+  if (n < 1000) return String(Math.round(n))
+  if (n < 1_000_000) return `${Math.round((n / 1000) * 10) / 10}K`
   return `${Math.round((n / 1_000_000) * 100) / 100}M`
 }
 
@@ -66,6 +77,20 @@ function isCurrent(provider: string, modelId: string, name: string, current: PiC
  * 已配置的排在前面、未配置的接在后面（各自保持回包顺序）：真实 pi 1.3 的 models 是整份内置目录（一千多个），
  * 用户配了的那几个按回包顺序排在最末，要滚过上千行灰字才看得到当前模型（lane-real F-R3；design model-menu 的 mock 也是未配置在后）。
  */
+const THINKING_ORDER = ["off", "minimal", "low", "medium", "high", "xhigh", "max"]
+
+/** Clamp a configured thinking level to the highest supported level <= chosen (matching Pi's runtime clamping). */
+function clampThinkingToModel(chosen: string, supported: readonly string[] | undefined): string | undefined {
+  if (!supported || supported.length === 0) return chosen
+  if (supported.includes(chosen)) return chosen
+  const idx = THINKING_ORDER.indexOf(chosen)
+  if (idx < 0) return undefined
+  for (let i = idx - 1; i >= 0; i--) {
+    if (supported.includes(THINKING_ORDER[i])) return THINKING_ORDER[i]
+  }
+  return supported[0]
+}
+
 /** Per-model thinking levels from a reply item; absent or malformed means the field is not carried */
 function thinkingLevelsOf(item: Record<string, unknown>): string[] | undefined {
   if (!Array.isArray(item.thinkingLevels)) return undefined
@@ -78,6 +103,8 @@ export function modelRowsOf(data: unknown, current: PiCurrentModel = {}): PiMode
   const models = Array.isArray(rec.models) ? rec.models : []
   const available = Array.isArray(rec.available) ? rec.available : []
   const list = models.length ? models : available
+  const defaultThinking = typeof rec.defaultThinkingLevel === "string" && rec.defaultThinkingLevel.trim() ? rec.defaultThinkingLevel.trim() : undefined
+  const modelThinkingMap = isRecord(rec.modelThinkingLevels) ? rec.modelThinkingLevels : null
   const configured = new Set(
     available.flatMap((item) => (isRecord(item) && typeof item.provider === "string" && idOf(item) ? [`${item.provider}/${idOf(item)}`] : [])),
   )
@@ -109,6 +136,16 @@ export function modelRowsOf(data: unknown, current: PiCurrentModel = {}): PiMode
     if (levels) row.thinkingLevels = levels
     if (typeof item.reasoning === "boolean") row.reasoning = item.reasoning
     if (Array.isArray(item.input)) row.supportsImage = item.input.includes("image")
+    if (item.fast === true || item.serviceTier === "fast") row.fast = true
+    if (row.reasoning !== false) {
+      const rawPerModel = modelThinkingMap ? modelThinkingMap[key] ?? modelThinkingMap[modelId] : undefined
+      const perModel = typeof rawPerModel === "string" && rawPerModel.trim() ? rawPerModel.trim() : undefined
+      const chosen = perModel ?? defaultThinking
+      const effective = chosen ? clampThinkingToModel(chosen, row.thinkingLevels) : undefined
+      if (effective) {
+        row.defaultThinkingLevel = effective
+      }
+    }
     rows.push(row)
   }
   return [...rows.filter((r) => !r.unconfigured), ...rows.filter((r) => r.unconfigured)]
@@ -144,43 +181,139 @@ export function modelDefaultOf(data: unknown): { provider: string; modelId: stri
 export interface PiModelMenuEntry<T> {
   /** Stable entry key: the representative row's key */
   key: string
+  /** Display name with trailing "Fast" stripped when folded as a standard/fast pair */
+  displayName?: string
   /** The row the list renders for this entry */
   representative: T
   /** One row per distinct context window, ascending by size; longer than 1 only for a real variant group */
   variants: T[]
   /** True when this entry folds two or more distinct context windows of one (provider, name) group */
   hasContextVariants: boolean
+  /** True when this entry folds both a standard and a Fast variant in the same provider */
+  hasFastOption?: boolean
+  /** True when the active representative is the Fast variant */
+  isFast?: boolean
+  /** Key of the opposite speed variant (standard <-> fast) for the Fast switch */
+  fastToggleKey?: string
 }
 
-type ModelEntryRow = { key: string; provider?: string; name: string; contextWindow?: number; current?: boolean }
+type ModelEntryRow = { key: string; provider?: string; modelId?: string; name: string; contextWindow?: number; current?: boolean; fast?: boolean }
+
+function isFastModelRow(row: ModelEntryRow): boolean {
+  if (row.fast === true) return true
+  if (row.modelId && /[-:_]fast$/i.test(row.modelId)) return true
+  return /(?:\s+|\()fast\)?$/i.test(row.name.trim())
+}
+
+function stripFastName(name: string): string {
+  return name
+    .trim()
+    .replace(/\s*\(fast\)$/i, "")
+    .replace(/\s+fast$/i, "")
+    .replace(/[-:_]fast$/i, "")
+    .trim()
+}
+
+function stripFastId(id: string | undefined): string {
+  return (id ?? "").replace(/[-:_]fast$/i, "")
+}
 
 /**
  * Fold model rows into menu entries (redesign section 2.2, viewer-side only):
- * rows sharing (provider, name) with two or more distinct context windows collapse
- * into one entry whose representative is the current row when one is in the group,
- * else the first row; the entry's variants hold one row per distinct window size.
+ * - rows sharing (provider, name) with two or more distinct context windows collapse
+ *   into one entry whose representative is the current row when one is in the group,
+ *   else the first row; the entry's variants hold one row per distinct window size.
+ * - rows where a provider carries both a standard model and a matching Fast variant
+ *   (fast: true, -fast id suffix, or "Fast" name suffix) fold into one entry exposing
+ *   hasFastOption / isFast / fastToggleKey so the Edit panel renders a real Fast switch.
  * Rows without a context window, duplicate rows of an already-kept window size, and
- * groups with a single window size all stay individual entries -- nothing is merged
- * on a guess. Entry order follows the first member row's position.
+ * groups with a single window size & no fast twin stay individual entries -- nothing
+ * is merged on a guess. Entry order follows the first member row's position.
  */
 export function modelMenuEntriesOf<T extends ModelEntryRow>(rows: readonly T[]): PiModelMenuEntry<T>[] {
-  const buckets = new Map<string, { firstIndex: number; rows: T[] }>()
+  const standardByProvName = new Set<string>()
+  const standardByProvId = new Map<string, string>()
+  for (const row of rows) {
+    if (isFastModelRow(row)) continue
+    const prov = row.provider ?? ""
+    const normName = stripFastName(row.name).toLowerCase()
+    standardByProvName.add(`${prov}\n${normName}`)
+    if (row.modelId) standardByProvId.set(`${prov}\n${row.modelId.toLowerCase()}`, row.name)
+  }
+
+  const buckets = new Map<string, { firstIndex: number; rows: T[]; baseName: string }>()
   rows.forEach((row, index) => {
-    const bucketKey = `${row.provider ?? ""}\n${row.name}`
+    const prov = row.provider ?? ""
+    let groupName = row.name
+    if (isFastModelRow(row)) {
+      const strippedName = stripFastName(row.name)
+      const matchedById = row.modelId ? standardByProvId.get(`${prov}\n${stripFastId(row.modelId).toLowerCase()}`) : undefined
+      if (matchedById) groupName = matchedById
+      else if (strippedName && standardByProvName.has(`${prov}\n${strippedName.toLowerCase()}`)) groupName = strippedName
+    }
+    const bucketKey = `${prov}\n${groupName.toLowerCase()}`
     const bucket = buckets.get(bucketKey)
     if (bucket) bucket.rows.push(row)
-    else buckets.set(bucketKey, { firstIndex: index, rows: [row] })
+    else buckets.set(bucketKey, { firstIndex: index, rows: [row], baseName: groupName })
   })
+
+  const distinctVariantsOf = (pool: T[]): T[] => {
+    const windows = [...new Set(pool.map((row) => row.contextWindow).filter((w): w is number => typeof w === "number" && w > 0))].sort((a, b) => a - b)
+    if (windows.length < 2) return []
+    return windows.map((windowSize) => {
+      const candidates = pool.filter((row) => row.contextWindow === windowSize)
+      return candidates.find((row) => row.current) ?? candidates[0]
+    })
+  }
+
   const placed: { index: number; entry: PiModelMenuEntry<T> }[] = []
   const indexOfRow = new Map<T, number>()
   rows.forEach((row, index) => indexOfRow.set(row, index))
+
   for (const bucket of buckets.values()) {
-    const windows = [...new Set(bucket.rows.map((row) => row.contextWindow).filter((w): w is number => typeof w === "number" && w > 0))].sort((a, b) => a - b)
-    if (windows.length >= 2) {
-      const variants = windows.map((windowSize) => {
-        const candidates = bucket.rows.filter((row) => row.contextWindow === windowSize)
-        return candidates.find((row) => row.current) ?? candidates[0]
+    const standardRows = bucket.rows.filter((row) => !isFastModelRow(row))
+    const fastRows = bucket.rows.filter((row) => isFastModelRow(row))
+    if (standardRows.length > 0 && fastRows.length > 0) {
+      const currentRow = bucket.rows.find((row) => row.current)
+      const isFast = currentRow ? fastRows.includes(currentRow) : false
+      const activePool = isFast ? fastRows : standardRows
+      const otherPool = isFast ? standardRows : fastRows
+      const activeVariants = distinctVariantsOf(activePool)
+      const representative = currentRow ?? (activeVariants[0] ?? activePool[0])
+      const toggleRow =
+        otherPool.find((row) => representative.contextWindow != null && row.contextWindow === representative.contextWindow) ??
+        otherPool[0]
+      const folded = new Set<T>([
+        representative,
+        ...activeVariants,
+        ...otherPool.filter((row) => row === toggleRow || activeVariants.some((v) => v.contextWindow != null && v.contextWindow === row.contextWindow)),
+      ])
+      placed.push({
+        index: bucket.firstIndex,
+        entry: {
+          key: representative.key,
+          displayName: stripFastName(bucket.baseName) || representative.name,
+          representative,
+          variants: activeVariants.length >= 2 ? activeVariants : [representative],
+          hasContextVariants: activeVariants.length >= 2,
+          hasFastOption: true,
+          isFast,
+          fastToggleKey: toggleRow.key,
+        },
       })
+      for (const row of bucket.rows) {
+        if (!folded.has(row)) {
+          placed.push({
+            index: indexOfRow.get(row) ?? bucket.firstIndex,
+            entry: { key: row.key, representative: row, variants: [row], hasContextVariants: false },
+          })
+        }
+      }
+      continue
+    }
+
+    const variants = distinctVariantsOf(bucket.rows)
+    if (variants.length >= 2) {
       const representative = variants.find((row) => row.current) ?? variants[0]
       placed.push({ index: bucket.firstIndex, entry: { key: representative.key, representative, variants, hasContextVariants: true } })
       const folded = new Set(variants)
@@ -188,7 +321,12 @@ export function modelMenuEntriesOf<T extends ModelEntryRow>(rows: readonly T[]):
         if (!folded.has(row)) placed.push({ index: indexOfRow.get(row) ?? bucket.firstIndex, entry: { key: row.key, representative: row, variants: [row], hasContextVariants: false } })
       }
     } else {
-      for (const row of bucket.rows) placed.push({ index: indexOfRow.get(row) ?? bucket.firstIndex, entry: { key: row.key, representative: row, variants: [row], hasContextVariants: false } })
+      for (const row of bucket.rows) {
+        placed.push({
+          index: indexOfRow.get(row) ?? bucket.firstIndex,
+          entry: { key: row.key, representative: row, variants: [row], hasContextVariants: false, ...(isFastModelRow(row) ? { isFast: true } : {}) },
+        })
+      }
     }
   }
   return placed.sort((a, b) => a.index - b.index).map((placedEntry) => placedEntry.entry)

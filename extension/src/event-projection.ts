@@ -6,7 +6,7 @@ import { dialogText } from "./dialog-approval";
  *  （本通道既有契约为 {provider, modelId, name}，别名保证两种读法都能用）。 */
 export function toModel(m: any): any {
   if (!m) return null;
-  return {
+  const out: any = {
     id: m.id,
     name: m.name,
     api: m.api,
@@ -20,6 +20,9 @@ export function toModel(m: any): any {
     type: m.type,
     modelId: m.modelId || m.id,
   };
+  if (typeof m.fast === "boolean") out.fast = m.fast;
+  if (typeof m.serviceTier === "string" && m.serviceTier) out.serviceTier = m.serviceTier;
+  return out;
 }
 
 /** 没有当前模型时回退的基础档（不含需显式开通的 xhigh/max）。 */

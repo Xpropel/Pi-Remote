@@ -155,6 +155,37 @@ function WeeklyBars({ days, todayKey, metric }: { days: readonly UsageDay[]; tod
   )
 }
 
+/** 14-day smooth area sparkline (zero axes/gridlines, clay dot marking today). */
+function UsageSparkline({ days, todayKey, metric }: { days: readonly UsageDay[]; todayKey: string; metric: string }) {
+  const series = useMemo(() => {
+    const byDate = new Map(days.map((d) => [d.date, metricValueOf(d, metric)]))
+    const pts: number[] = []
+    for (let i = 13; i >= 0; i -= 1) {
+      pts.push(byDate.get(addDaysToDayKey(todayKey, -i)) ?? 0)
+    }
+    const max = Math.max(1, ...pts)
+    const w = 112
+    const h = 34
+    const step = w / Math.max(1, pts.length - 1)
+    const coords = pts.map((v, idx) => ({
+      x: Number((idx * step).toFixed(1)),
+      y: Number((h - 3 - (v / max) * (h - 7)).toFixed(1)),
+    }))
+    const line = coords.map((p, idx) => `${idx === 0 ? "M" : "L"}${p.x},${p.y}`).join(" ")
+    const area = `${line} L${w},${h} L0,${h} Z`
+    const last = coords[coords.length - 1] ?? { x: w, y: h - 3 }
+    return { line, area, last, hasAny: pts.some((v) => v > 0) }
+  }, [days, todayKey, metric])
+  if (!series.hasAny) return null
+  return (
+    <svg className="sm-stat-sparkline" viewBox="0 0 112 36" aria-hidden="true">
+      <path className="sm-stat-sparkline-area" d={series.area} />
+      <path className="sm-stat-sparkline-line" d={series.line} />
+      <circle className="sm-stat-sparkline-dot" cx={series.last.x} cy={series.last.y} r="2.75" />
+    </svg>
+  )
+}
+
 export function UsagePage() {
   const { p, prefs, act } = useSettings()
   const relay = p.relay
@@ -212,13 +243,22 @@ export function UsagePage() {
 
       {snapshot ? (
         <>
-          <div className="sm-stats">
-            <MobileStatCard
-              label="Token 总量"
-              value={formatTokenCount(totals?.tokens ?? 0)}
-              delta={tokenDelta?.show ? { text: tokenDelta.text, dir: tokenDelta.dir } : undefined}
-              aside="较前 30 天"
-            />
+          <div className="sm-stats sm-stats--bento">
+            <div className="sm-stat sm-stat--hero">
+              <div className="sm-stat-head">
+                <span className="sm-stat-label">Token 总量</span>
+                {tokenDelta?.show ? (
+                  <span className={`sm-delta sm-delta--${tokenDelta.dir}`}>{tokenDelta.text}</span>
+                ) : null}
+              </div>
+              <div className="sm-stat-hero-body">
+                <div>
+                  <div className="sm-stat-number">{formatTokenCount(totals?.tokens ?? 0)}</div>
+                  <div className="sm-stat-aside">较前 30 天</div>
+                </div>
+                <UsageSparkline days={snapshot.days} todayKey={todayKey} metric={metric} />
+              </div>
+            </div>
             <MobileStatCard
               label="发送消息数"
               value={formatCount(totals?.messagesUser ?? 0)}
@@ -346,6 +386,43 @@ export function UsagePage() {
             {models.length > 0 ? (
               <div className="sm-models">
                 <div className="sm-models-title">按模型分布 · 近 30 天</div>
+                {modelTotal > 0 ? (
+                  <div className="sm-segbar" data-pi-segmented-bar="">
+                    <div className="sm-segbar-track">
+                      {topModels.map((row, idx) => (
+                        <span
+                          key={`${row.provider}/${row.model}`}
+                          className="sm-segbar-seg"
+                          data-rank={String(idx)}
+                          style={{ width: `${Math.max(2, (row.tokens / modelTotal) * 100)}%` }}
+                        />
+                      ))}
+                      {otherTokens > 0 ? (
+                        <span
+                          className="sm-segbar-seg"
+                          data-rank="other"
+                          style={{ width: `${Math.max(2, (otherTokens / modelTotal) * 100)}%` }}
+                        />
+                      ) : null}
+                    </div>
+                    <div className="sm-segbar-legend">
+                      {topModels.map((row, idx) => (
+                        <span key={`${row.provider}/${row.model}`} className="sm-segbar-item">
+                          <span className="sm-segbar-dot" data-rank={String(idx)} />
+                          <span>{row.model}</span>
+                          <span>{`${Math.round((row.tokens / modelTotal) * 100)}%`}</span>
+                        </span>
+                      ))}
+                      {otherTokens > 0 ? (
+                        <span className="sm-segbar-item">
+                          <span className="sm-segbar-dot" data-rank="other" />
+                          <span>其他模型</span>
+                          <span>{`${Math.round((otherTokens / modelTotal) * 100)}%`}</span>
+                        </span>
+                      ) : null}
+                    </div>
+                  </div>
+                ) : null}
                 {topModels.map((row) => (
                   <div className="sm-model-row" key={`${row.provider}/${row.model}`}>
                     <span className="sm-model-name">{row.model}</span>

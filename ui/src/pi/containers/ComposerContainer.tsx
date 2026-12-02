@@ -1,6 +1,7 @@
-import { useEffect, useLayoutEffect, useMemo, useRef, useState, type DragEvent, type ReactNode } from "react"
+import { useEffect, useLayoutEffect, useMemo, useRef, useState, type CSSProperties, type DragEvent, type PointerEvent, type ReactNode } from "react"
 import { GhostIconButton } from "@/components/kit"
-import { Mic, MicOff } from "@/components/kit/icons"
+import { Mic, MicOff, X } from "@/components/kit/icons"
+import { PiSpinner } from "@/components/pi/shared/PiSpinner"
 import { ModelExplainerCard } from "@/components/kit/menu/ModelExplainerCard"
 import {
   PiAttachMenu,
@@ -30,6 +31,8 @@ import { frequentSlashNames, loadSlashUsage, noteSlashCommandUsed, SLASH_USAGE_E
 import { useNow } from "@/pi/hooks/useNow"
 import { usePiSettingsPrefs } from "@/pi/hooks/usePiSettingsPrefs"
 import { useVoiceDictation } from "@/pi/hooks/useVoiceDictation"
+import { isAndroidNative } from "@/platform/android"
+import { hapticImpact, hapticSelection, hapticWarning } from "@/platform/haptics"
 import { useSettingsEffectiveBool } from "@/pi/settings/pages/settingsWriteHooks"
 import { rememberMobileSettingsPage, rememberSettingsPage } from "@/pi/settings/rememberPage"
 import { useTranscriptStick } from "@/pi/hooks/useTranscriptStick"
@@ -1093,12 +1096,98 @@ export function ComposerContainer(props: PiContainerProps & { extras?: PiSession
     language: settingsPrefs.language,
     disabled: !roomId || ui.blockedBy === "approval" || state === "S7",
     overlayBlocked: !!ui.menu || !!ui.sheet || !!ui.dialog || ui.paletteOpen || ui.search !== null,
+    relayUrl: relay.relayUrl,
+    relayToken: relay.token,
+    relayAuthed: relay.authed,
     onNotify: notify,
   })
   const abortDictation = dictation.abort
   useEffect(() => {
     abortDictation()
   }, [roomId, abortDictation])
+
+  const voiceHoldRef = useRef<{ active: boolean; stopOnUp: boolean; downAt: number; startY: number; slideCancel: boolean }>({
+    active: false,
+    stopOnUp: false,
+    downAt: 0,
+    startY: 0,
+    slideCancel: false,
+  })
+  const [voiceSlideCancel, setVoiceSlideCancel] = useState(false)
+  const [voiceHolding, setVoiceHolding] = useState(false)
+
+  const onMicPointerDown = (event: PointerEvent<HTMLButtonElement>) => {
+    event.preventDefault()
+    if (dictation.mode !== "relay") return
+    if (dictation.transcribing) return
+    if (dictation.listening) {
+      hapticSelection()
+      voiceHoldRef.current = { active: true, stopOnUp: true, downAt: Date.now(), startY: event.clientY, slideCancel: false }
+      setVoiceHolding(true)
+      return
+    }
+    hapticImpact("light")
+    voiceHoldRef.current = { active: true, stopOnUp: false, downAt: Date.now(), startY: event.clientY, slideCancel: false }
+    setVoiceHolding(true)
+    setVoiceSlideCancel(false)
+    try {
+      event.currentTarget.setPointerCapture(event.pointerId)
+    } catch {
+      /* ignore capture errors */
+    }
+    dictation.start()
+  }
+
+  const onMicPointerMove = (event: PointerEvent<HTMLButtonElement>) => {
+    const hold = voiceHoldRef.current
+    if (dictation.mode !== "relay" || !hold.active || hold.stopOnUp) return
+    const nextCancel = hold.startY - event.clientY > 48
+    if (nextCancel !== hold.slideCancel) {
+      hold.slideCancel = nextCancel
+      setVoiceSlideCancel(nextCancel)
+      if (nextCancel) hapticWarning()
+      else hapticSelection()
+    }
+  }
+
+  const onMicPointerUp = (event: PointerEvent<HTMLButtonElement>) => {
+    const hold = voiceHoldRef.current
+    if (dictation.mode !== "relay" || !hold.active) return
+    hold.active = false
+    setVoiceHolding(false)
+    setVoiceSlideCancel(false)
+    try {
+      if (event.currentTarget.hasPointerCapture(event.pointerId)) {
+        event.currentTarget.releasePointerCapture(event.pointerId)
+      }
+    } catch {
+      /* ignore */
+    }
+    if (hold.stopOnUp) {
+      dictation.stop()
+      return
+    }
+    if (hold.slideCancel) {
+      hapticWarning()
+      dictation.abort()
+      notify("已取消语音输入")
+      return
+    }
+    // 按住超过 260ms 松开即立即转文字（按住说话）；轻点一下则保持录音，再点结束
+    if (Date.now() - hold.downAt >= 260) {
+      hapticSelection()
+      dictation.stop()
+    }
+  }
+
+  const onMicPointerCancel = () => {
+    const hold = voiceHoldRef.current
+    if (dictation.mode !== "relay" || !hold.active) return
+    hold.active = false
+    setVoiceHolding(false)
+    setVoiceSlideCancel(false)
+    if (!hold.stopOnUp) dictation.abort()
+  }
 
   const dockDisabled = state === "S7" || ui.blockedBy === "approval"
   const onDockDragOver = isStatic
@@ -1120,6 +1209,64 @@ export function ComposerContainer(props: PiContainerProps & { extras?: PiSession
         event.stopPropagation()
         if (!dockDisabled && rawFiles?.length) attach.importFiles(Array.from(rawFiles))
       }
+
+  const voiceRecSeconds = Math.floor(Math.max(0, dictation.recordingMs) / 1000)
+  const voiceTimerLabel = `${Math.floor(voiceRecSeconds / 60)}:${String(voiceRecSeconds % 60).padStart(2, "0")}`
+  const relayVoiceBanner =
+    dictationAllowed && dictation.mode === "relay" && (dictation.listening || dictation.transcribing) ? (
+      <div
+        role="status"
+        aria-live="polite"
+        data-cw-id="pi-voice-status-banner"
+        data-state={dictation.transcribing ? "transcribing" : voiceSlideCancel ? "cancel" : "recording"}
+        className="pointer-events-auto inline-flex max-w-full items-center gap-2 rounded-full border border-solid border-(--cw-border) bg-(--cw-surface) px-3.5 py-1.5 text-(length:--cw-text-xs) shadow-(--cw-shadow-float)"
+      >
+        {dictation.transcribing ? (
+          <>
+            <PiSpinner size={12} label="正在语音转文字" />
+            <span className="truncate font-medium text-(--cw-text)">
+              {dictation.providerName ? `${dictation.providerName} · ` : ""}
+              正在识别语音…
+            </span>
+          </>
+        ) : (
+          <>
+            <span
+              className={voiceSlideCancel ? "pi-voice-wave text-(--cw-pi-warning)" : "pi-voice-wave text-(--cw-blue)"}
+              data-live-level={dictation.voiceLevel !== null ? "true" : undefined}
+              style={
+                dictation.voiceLevel !== null
+                  ? ({ "--pi-voice-level": dictation.voiceLevel.toFixed(2) } as CSSProperties)
+                  : undefined
+              }
+              aria-hidden
+            >
+              <span />
+              <span />
+              <span />
+            </span>
+            <span className="font-mono font-semibold tabular-nums text-(--cw-text)">{voiceTimerLabel}</span>
+            <span className={voiceSlideCancel ? "truncate font-medium text-(--cw-pi-warning)" : "truncate text-(--cw-text-2)"}>
+              {voiceSlideCancel ? "松开取消语音输入" : "松开转文字 · 上滑取消"}
+            </span>
+            {!voiceHolding && (
+              <button
+                type="button"
+                aria-label="取消语音输入"
+                onClick={() => {
+                  hapticWarning()
+                  dictation.abort()
+                  notify("已取消语音输入")
+                }}
+                className="inline-flex size-5 shrink-0 items-center justify-center rounded-full text-(--cw-text-3) hover:bg-(--cw-row-hover) hover:text-(--cw-text)"
+              >
+                <X size={12} strokeWidth={2.2} aria-hidden />
+              </button>
+            )}
+          </>
+        )}
+      </div>
+    ) : undefined
 
   return (
     <>
@@ -1148,17 +1295,79 @@ export function ComposerContainer(props: PiContainerProps & { extras?: PiSession
         onPanelClose={act.closeMenu}
         status={status}
         statusTrailing={phone ? undefined : extras?.statusTrailing}
+        voiceBanner={relayVoiceBanner}
         voiceSlot={
-          dictationAllowed && dictation.supported ? (
+          !dictationAllowed ? (
+            false
+          ) : isAndroidNative() && dictation.mode !== "relay" ? undefined : dictation.supported ? (
             <GhostIconButton
               data-cw-id="pi-composer-mic"
-              label={dictation.listening ? "停止语音听写" : "语音听写"}
+              data-stt-mode={dictation.mode}
+              label={
+                dictation.transcribing
+                  ? "正在语音转文字"
+                  : dictation.listening
+                    ? voiceSlideCancel
+                      ? "松开取消语音输入"
+                      : "停止语音听写"
+                    : dictation.mode === "relay"
+                      ? "按住说话"
+                      : "语音听写"
+              }
               aria-pressed={dictation.listening}
-              title={dictation.listening ? "点击或按快捷键停止语音听写" : `语音听写（${settingsPrefs.dictationShortcut || "快捷键"}）`}
-              icon={dictation.listening ? <MicOff className="text-(--cw-danger)" /> : <Mic />}
-              className={phone ? "relative size-8 after:absolute after:-inset-1.5 after:content-['']" : undefined}
-              onPointerDown={(e) => e.preventDefault()}
-              onClick={dictation.toggle}
+              disabled={dictation.transcribing}
+              title={
+                dictation.transcribing
+                  ? "正在识别语音…"
+                  : dictation.listening
+                    ? dictation.mode === "relay"
+                      ? voiceSlideCancel
+                        ? "松开取消语音输入"
+                        : `录音中 ${Math.max(1, Math.round(dictation.recordingMs / 1000))}s · 松开转文字，上滑取消`
+                      : "点击或按快捷键停止语音听写"
+                    : dictation.mode === "relay"
+                      ? `按住说话或轻点录音（${dictation.providerName || "云端语音"}${settingsPrefs.dictationShortcut ? ` · ${settingsPrefs.dictationShortcut}` : ""}）`
+                      : `语音听写（${settingsPrefs.dictationShortcut || "快捷键"}）`
+              }
+              icon={
+                dictation.transcribing ? (
+                  <PiSpinner size={14} label="正在语音转文字" />
+                ) : dictation.listening ? (
+                  voiceSlideCancel ? (
+                    <MicOff className="text-(--cw-pi-warning)" />
+                  ) : dictation.mode === "relay" ? (
+                    <span
+                      className="pi-voice-wave text-(--cw-danger)"
+                      data-live-level={dictation.voiceLevel !== null ? "true" : undefined}
+                      style={
+                        dictation.voiceLevel !== null
+                          ? ({ "--pi-voice-level": dictation.voiceLevel.toFixed(2) } as CSSProperties)
+                          : undefined
+                      }
+                      aria-hidden
+                    >
+                      <span />
+                      <span />
+                      <span />
+                    </span>
+                  ) : (
+                    <MicOff className="text-(--cw-danger)" />
+                  )
+                ) : (
+                  <Mic />
+                )
+              }
+              className={
+                phone
+                  ? "relative size-8 touch-none select-none after:absolute after:-inset-1.5 after:content-['']"
+                  : "touch-none select-none"
+              }
+              onContextMenu={(event) => event.preventDefault()}
+              onPointerDown={onMicPointerDown}
+              onPointerMove={onMicPointerMove}
+              onPointerUp={onMicPointerUp}
+              onPointerCancel={onMicPointerCancel}
+              onClick={dictation.mode === "browser" ? dictation.toggle : undefined}
             />
           ) : undefined
         }

@@ -1,8 +1,9 @@
 import { useLayoutEffect, useRef, useState, type ComponentProps, type ReactElement, type ReactNode } from "react"
 import { RoundIconButton, TextSelector } from "@/components/kit"
-import { Folder, Laptop, Monitor, Server } from "@/components/kit/icons"
+import { Folder, Laptop, Monitor, Server, Sparkles } from "@/components/kit/icons"
 import { usePiStatic } from "@/components/pi/shared/layers"
 import { PiSpinner } from "@/components/pi/shared/PiSpinner"
+import { hapticSelection } from "@/platform/haptics"
 import { useComposerEnter } from "@/pi/headless/useComposerEnter"
 import { cn } from "@/lib/utils"
 import { PiCMenu } from "./PiCMenu"
@@ -56,6 +57,14 @@ function platformIcon(platform: string) {
 
 /** 新会话的第一条只能是文字任务：这里没有斜杠 / @ 菜单（会话起来后的追问框才有），占位不提它们 */
 export const EMPTY_PLACEHOLDER = "要 pi 做什么？"
+
+/** 新会话空白页快捷建议提示词（Suggested Prompts） */
+const SUGGESTED_PROMPTS = [
+  "检查当前工作区改动",
+  "总结最近提交",
+  "跑一次测试并定位失败",
+  "梳理当前项目目录结构",
+] as const
 
 /** 拿不到设备默认模型的名字时写这个 */
 export const EMPTY_MODEL_FALLBACK = "设备默认模型"
@@ -313,7 +322,37 @@ export function PiEmptyComposer({
           />
         </div>
       </div>
-      {below != null && <div className="mt-3 min-w-0">{below}</div>}
+      {below != null ? (
+        <div className="mt-3 min-w-0">{below}</div>
+      ) : (
+        !isStatic &&
+        folder &&
+        !device?.offline &&
+        !value.trim() && (
+          <div
+            data-pi-suggested-prompts=""
+            className="pi-edge-fade-x mt-3 flex items-center gap-1.5 overflow-x-auto pb-0.5 [scrollbar-width:none] [&::-webkit-scrollbar]:hidden"
+          >
+            {SUGGESTED_PROMPTS.map((prompt) => (
+              <button
+                key={prompt}
+                type="button"
+                data-pi-press="sm"
+                onClick={() => {
+                  hapticSelection()
+                  if (onDraftChange) onDraftChange(prompt)
+                  else setInnerDraft(prompt)
+                  inputRef.current?.focus()
+                }}
+                className="inline-flex shrink-0 items-center gap-1.5 rounded-full border border-(--cw-divider-soft) bg-(--cw-surface) px-3 py-1.5 text-(length:--cw-text-xs) text-(--cw-text-2) shadow-(--cw-shadow-card) transition hover:border-(--cw-border-strong) hover:bg-(--cw-row-hover) hover:text-(--cw-text)"
+              >
+                <Sparkles size={11} strokeWidth={1.8} aria-hidden className="text-(--cw-pi-text-secondary)" />
+                <span>{prompt}</span>
+              </button>
+            ))}
+          </div>
+        )
+      )}
     </div>
   )
 }

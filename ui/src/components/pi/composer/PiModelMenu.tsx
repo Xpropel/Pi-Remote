@@ -1,4 +1,4 @@
-import { useCallback, useId, useLayoutEffect, useMemo, useRef, useState, type ComponentProps, type CSSProperties, type KeyboardEvent, type MouseEvent, type ReactNode } from "react"
+import { useCallback, useEffect, useId, useLayoutEffect, useMemo, useRef, useState, type ComponentProps, type CSSProperties, type KeyboardEvent, type MouseEvent, type ReactNode } from "react"
 import {
   MENU_DIVIDER_BORDER,
   MENU_ROW_HL,
@@ -17,10 +17,11 @@ import { ModelExplainerCard } from "@/components/kit/menu/ModelExplainerCard"
 import { Check, ChevronLeft } from "@/components/kit/icons"
 import { usePiMenuSurface, usePiStatic } from "@/components/pi/shared/layers"
 import { PiSpinner } from "@/components/pi/shared/PiSpinner"
+import { hapticSelection } from "@/platform/haptics"
 import { cn } from "@/lib/utils"
 import { paletteMatches } from "@/pi/model/composerInput"
 import { explainerSideOf, type ExplainerSide } from "./explainerPlacement"
-import { contextWindowLabel, modelExplainerOf, modelFactsLineOf, modelMenuEntriesOf, modelThinkingOptionsOf, type PiModelMenuEntry, type PiModelRow } from "@/pi/model/models"
+import { contextWindowBadge, modelExplainerOf, modelFactsLineOf, modelMenuEntriesOf, modelThinkingOptionsOf, thinkingLevelZh, type PiModelMenuEntry, type PiModelRow } from "@/pi/model/models"
 import { usePiMenuClose } from "./menuClose"
 import { PiSheetSearch } from "./PiSheetSearch"
 import { ProviderIcon } from "./ProviderIcon"
@@ -33,7 +34,6 @@ import {
   rowText,
   SEGMENT_ITEM,
   SEGMENT_ITEM_PHONE,
-  SEGMENT_ON,
   SEGMENT_TRACK,
   segmentTrackH,
   TOUCH_44,
@@ -48,7 +48,16 @@ import { useListNav } from "./useListNav"
  * default model is parallel to this change; every read below tolerates their
  * absence (redesign section 2.3 fallback).
  */
-export type PiModelMenuRow = CModel & { provider: string; name: string; contextWindow?: number; thinkingLevels?: string[]; reasoning?: boolean; supportsImage?: boolean }
+export type PiModelMenuRow = CModel & {
+  provider: string
+  name: string
+  contextWindow?: number
+  thinkingLevels?: string[]
+  reasoning?: boolean
+  supportsImage?: boolean
+  defaultThinkingLevel?: string
+  fast?: boolean
+}
 
 export interface PiThinkingSegmentsProps extends ComponentProps<"div"> {
   variant: CVariant
@@ -59,23 +68,63 @@ export interface PiThinkingSegmentsProps extends ComponentProps<"div"> {
   onValueChange?: (value: string) => void
 }
 
-/** Thinking level segment row (E11, G02): levels from get_available_thinking_levels; text no longer orange */
+/** Thinking level segment row (E11, G02): shared-element sliding thumb + concentric 12px/9px radii + haptic tick */
 export function PiThinkingSegments({ variant, levels, value, onValueChange, className, ...rest }: PiThinkingSegmentsProps) {
   const phone = variant === "phone"
+  const activeIdx = levels.findIndex((l) => l.value === value)
+  const count = Math.max(1, levels.length)
   return (
-    <div role="radiogroup" aria-label="思考级别" className={cn(SEGMENT_TRACK, segmentTrackH(variant), className)} {...rest}>
-      {levels.map((l) => (
-        <button
-          key={l.value}
-          type="button"
-          role="radio"
-          aria-checked={l.value === value}
-          className={cn(SEGMENT_ITEM, phone ? SEGMENT_ITEM_PHONE : "text-(length:--cw-text-sm)", l.value === value && SEGMENT_ON)}
-          onClick={onValueChange ? () => onValueChange(l.value) : undefined}
-        >
-          {l.label}
-        </button>
-      ))}
+    <div
+      role="radiogroup"
+      aria-label="思考级别"
+      data-pi-thinking-segments=""
+      className={cn(
+        SEGMENT_TRACK,
+        "relative grid rounded-[12px] p-[3px]",
+        segmentTrackH(variant),
+        className,
+      )}
+      style={{ gridTemplateColumns: `repeat(${count}, minmax(0, 1fr))` }}
+      {...rest}
+    >
+      {activeIdx >= 0 && (
+        <span
+          aria-hidden
+          data-pi-thinking-thumb=""
+          className="pointer-events-none absolute top-[3px] bottom-[3px] left-[3px] rounded-[9px] bg-(--cw-surface) shadow-(--cw-shadow-float) transition-transform duration-[220ms] ease-[cubic-bezier(0.22,1,0.36,1)] motion-reduce:transition-none"
+          style={{
+            width: `calc((100% - 6px) / ${count})`,
+            transform: `translateX(${activeIdx * 100}%)`,
+          }}
+        />
+      )}
+      {levels.map((l) => {
+        const on = l.value === value
+        return (
+          <button
+            key={l.value}
+            type="button"
+            role="radio"
+            aria-checked={on}
+            className={cn(
+              SEGMENT_ITEM,
+              "relative rounded-[9px] transition-colors",
+              phone ? SEGMENT_ITEM_PHONE : "text-(length:--cw-text-sm)",
+              on && "font-(--cw-weight-medium) text-(--cw-text)",
+            )}
+            onClick={
+              onValueChange
+                ? () => {
+                    if (l.value !== value) hapticSelection()
+                    onValueChange(l.value)
+                  }
+                : undefined
+            }
+          >
+            {l.label}
+          </button>
+        )
+      })}
     </div>
   )
 }
@@ -220,13 +269,39 @@ function entryCurrent(entry: PiModelMenuEntry<PiModelMenuRow>): boolean {
   return entry.representative.current === true || entry.variants.some((row) => row.current === true)
 }
 
-/** Whether an entry can show Edit (redesign section 2.3): context variants, or a model that can think */
+/** Whether an entry can show Edit (redesign section 2.3): context info/variants, fast option, or a model that can think */
 function entryEditable(entry: PiModelMenuEntry<PiModelMenuRow>, currentSegments: { value: string; label: string }[]): boolean {
-  if (entry.hasContextVariants) return true
+  if (entry.hasContextVariants || entry.hasFastOption) return true
   const row = entry.representative
+  if (typeof row.contextWindow === "number" && row.contextWindow > 0) return true
   if (row.reasoning === false) return false
   if ((row.thinkingLevels?.length ?? 0) > 0) return true
   return entryCurrent(entry) && currentSegments.length > 0
+}
+
+/** Active or saved thinking level for one model entry */
+function effectiveThinkingOf(entry: PiModelMenuEntry<PiModelMenuRow>, currentThinking: string): string {
+  const row = entry.representative
+  if (row.reasoning === false) return ""
+  if (entryCurrent(entry) && currentThinking) return currentThinking
+  return row.defaultThinkingLevel ?? ""
+}
+
+/** Inline metadata badge rendered to the left of Edit / Check: e.g. "1M Max", "128K High", "1M Max Fast" */
+function modelMetaBadgeOf(entry: PiModelMenuEntry<PiModelMenuRow>, currentThinking: string): string {
+  const row = entry.representative
+  const parts: string[] = []
+  if (typeof row.contextWindow === "number" && row.contextWindow > 0) {
+    parts.push(contextWindowBadge(row.contextWindow))
+  }
+  const level = effectiveThinkingOf(entry, currentThinking)
+  if (level) {
+    parts.push(thinkingLevelZh(level))
+  }
+  if (entry.isFast) {
+    parts.push("Fast")
+  }
+  return parts.join(" ")
 }
 
 type ThinkingSection = { kind: "options"; options: { value: string; label: string }[] } | { kind: "unknown" } | { kind: "none" }
@@ -329,29 +404,35 @@ function ModelEmptyState({ query, onConfigureModels }: { query?: string; onConfi
   )
 }
 
-/** The parameter panel that replaces the explainer card once Edit is clicked (redesign section 5.2) */
+/** The parameter panel that replaces the explainer card once Edit is clicked (Context / Thinking effort / Options) */
 function ModelParamsPanel({
   entry,
-  isCurrent,
   thinking,
   section,
   onContext,
   onThinking,
+  onToggleFast,
   onBack,
 }: {
   entry: PiModelMenuEntry<PiModelMenuRow>
-  isCurrent: boolean
   thinking: string
   section: ThinkingSection
   onContext: (row: PiModelMenuRow) => void
   onThinking: (value: string) => void
+  onToggleFast?: () => void
   onBack?: () => void
 }) {
+  const row = entry.representative
+  const hasSingleContext = !entry.hasContextVariants && typeof row.contextWindow === "number" && row.contextWindow > 0
+  const showContext = entry.hasContextVariants || hasSingleContext
+  const activeThinking = effectiveThinkingOf(entry, thinking)
+  const showThinking = section.kind === "options" || section.kind === "unknown"
+  const showFast = Boolean(entry.hasFastOption && entry.fastToggleKey)
   return (
     <div
       data-slot="pi-model-params"
       role="group"
-      aria-label={`${entry.representative.name} 的参数`}
+      aria-label={`${entry.displayName ?? row.name} 的参数`}
       onKeyDown={(event) => {
         if (event.key === "Escape" || event.key === "ArrowLeft") {
           event.preventDefault()
@@ -359,52 +440,117 @@ function ModelParamsPanel({
           onBack?.()
         }
       }}
-      className={cn(menuSurfaceClass, menuShadowClass("popover"), "w-[212px] text-left")}
+      className={cn(menuSurfaceClass, menuShadowClass("popover"), "w-[224px] text-left")}
     >
-      {entry.hasContextVariants && (
+      {showContext && (
         <>
           <MenuLabel className={C_SECONDARY}>上下文</MenuLabel>
-          {entry.variants.map((variant) => (
-            <button
-              key={variant.key}
-              type="button"
+          {entry.hasContextVariants ? (
+            entry.variants.map((variant) => {
+              const checked = variant.current || variant.key === row.key
+              return (
+                <button
+                  key={variant.key}
+                  type="button"
+                  role="menuitemradio"
+                  aria-checked={checked}
+                  className={cn(PARAM_ROW, "justify-between")}
+                  onClick={() => {
+                    hapticSelection()
+                    onContext(variant)
+                  }}
+                >
+                  <span className="pi-tabular">{contextWindowBadge(variant.contextWindow ?? 0)}</span>
+                  <span className={cn(TAIL, "pl-2")}>
+                    {checked ? <Check aria-hidden strokeWidth={1.5} className="size-(--cw-icon-size-sm) text-(--cw-icon-fg)" /> : null}
+                  </span>
+                </button>
+              )
+            })
+          ) : (
+            <div
               role="menuitemradio"
-              aria-checked={!!variant.current}
-              className={PARAM_ROW}
-              onClick={() => onContext(variant)}
+              aria-checked="true"
+              data-slot="pi-model-context-single"
+              className={cn(
+                "flex min-h-7 w-full items-center justify-between rounded-[var(--cw-menu-item-radius,6px)] px-2 text-left text-(length:--cw-text-md) text-(--cw-text)",
+              )}
             >
-              {contextWindowLabel(variant.contextWindow ?? 0)}
-              <span className={cn(TAIL, "pl-2")}>{variant.current ? <Check aria-hidden strokeWidth={1.5} className="size-(--cw-icon-size-sm) text-(--cw-icon-fg)" /> : null}</span>
-            </button>
-          ))}
-          <MenuSeparator />
+              <span className="pi-tabular">{contextWindowBadge(row.contextWindow ?? 0)}</span>
+              <span className={cn(TAIL, "pl-2")}>
+                <Check aria-hidden strokeWidth={1.5} className="size-(--cw-icon-size-sm) text-(--cw-icon-fg)" />
+              </span>
+            </div>
+          )}
+          {(showThinking || showFast) && <MenuSeparator />}
         </>
       )}
       {section.kind === "options" && (
         <>
-          <MenuLabel className={C_SECONDARY}>Thinking</MenuLabel>
-          {section.options.map((option) => (
-            <button
-              key={option.value}
-              type="button"
-              role="menuitemradio"
-              aria-checked={isCurrent && option.value === thinking}
-              className={PARAM_ROW}
-              onClick={() => onThinking(option.value)}
-            >
-              {option.label}
-              <span className={cn(TAIL, "pl-2")}>{isCurrent && option.value === thinking ? <Check aria-hidden strokeWidth={1.5} className="size-(--cw-icon-size-sm) text-(--cw-icon-fg)" /> : null}</span>
-            </button>
-          ))}
+          <MenuLabel className={C_SECONDARY}>思考强度</MenuLabel>
+          {section.options.map((option) => {
+            const checked = option.value === activeThinking
+            return (
+              <button
+                key={option.value}
+                type="button"
+                role="menuitemradio"
+                aria-checked={checked}
+                className={cn(PARAM_ROW, "justify-between")}
+                onClick={() => {
+                  hapticSelection()
+                  onThinking(option.value)
+                }}
+              >
+                <span>{option.label}</span>
+                <span className={cn(TAIL, "pl-2")}>
+                  {checked ? <Check aria-hidden strokeWidth={1.5} className="size-(--cw-icon-size-sm) text-(--cw-icon-fg)" /> : null}
+                </span>
+              </button>
+            )
+          })}
         </>
       )}
       {section.kind === "unknown" && (
         <>
-          <MenuLabel className={C_SECONDARY}>Thinking</MenuLabel>
+          <MenuLabel className={C_SECONDARY}>思考强度</MenuLabel>
           <div className={cn("px-2 py-1 text-(length:--cw-text-sm)", C_SECONDARY)}>切换到该模型后可调</div>
         </>
       )}
-      {section.kind === "none" && !entry.hasContextVariants && <div className={cn("px-2 py-1 text-(length:--cw-text-sm)", C_SECONDARY)}>这个模型没有可调的参数</div>}
+      {showFast && (
+        <>
+          {(showContext || showThinking) && <MenuSeparator />}
+          <MenuLabel className={C_SECONDARY}>选项</MenuLabel>
+          <button
+            type="button"
+            role="switch"
+            aria-checked={!!entry.isFast}
+            data-slot="pi-model-fast-toggle"
+            className={cn(PARAM_ROW, "justify-between")}
+            onClick={() => {
+              hapticSelection()
+              onToggleFast?.()
+            }}
+          >
+            <span>Fast</span>
+            <span
+              aria-hidden
+              className={cn(
+                "relative inline-flex h-[18px] w-[30px] shrink-0 items-center rounded-full p-[2px] transition-colors",
+                entry.isFast ? "bg-(--cw-primary)" : "bg-(--cw-border-strong)",
+              )}
+            >
+              <span
+                className={cn(
+                  "size-[14px] rounded-full bg-(--cw-surface) shadow-(--cw-shadow-card) transition-transform",
+                  entry.isFast ? "translate-x-[12px]" : "translate-x-0",
+                )}
+              />
+            </span>
+          </button>
+        </>
+      )}
+      {section.kind === "none" && !showContext && !showFast && <div className={cn("px-2 py-1 text-(length:--cw-text-sm)", C_SECONDARY)}>这个模型没有可调的参数</div>}
     </div>
   )
 }
@@ -543,6 +689,18 @@ function ModelMenuStatic({
   )
 }
 
+/**
+ * Mounted inside MenuSurface (whose children unmount via Radix Presence whenever
+ * the dropdown closes). Clears transient sub-panel / search state on every close
+ * so reopening the model menu never leaves a stale thinking panel open.
+ */
+function MenuPresenceReset({ onClose }: { onClose: () => void }) {
+  const onCloseRef = useRef(onClose)
+  onCloseRef.current = onClose
+  useEffect(() => () => onCloseRef.current(), [])
+  return null
+}
+
 function ModelMenuInteractive({
   models,
   thinkingLevels,
@@ -565,6 +723,8 @@ function ModelMenuInteractive({
   const explainerId = `${base}-explainer`
   const [query, setQuery] = useState("")
   const [editingKey, setEditingKey] = useState<string | null>(null)
+  const [hoveredKey, setHoveredKey] = useState<string | null>(null)
+  const [kbNavActive, setKbNavActive] = useState(false)
   const allEntries = useMemo(() => entriesOf(models, ""), [models])
   const entries = useMemo(() => entriesOf(models, query), [models, query])
   const nav = useListNav(
@@ -573,12 +733,19 @@ function ModelMenuInteractive({
   )
   const active = entries[nav.active]
   const editingEntry = editingKey ? entries.find((entry) => entry.key === editingKey) ?? null : null
+  const hoveredEntry = hoveredKey ? entries.find((entry) => entry.key === hoveredKey) ?? null : null
   const searchRef = useRef<HTMLInputElement>(null)
   const surfaceRef = useRef<HTMLDivElement>(null)
   const scrollRef = useRef<HTMLDivElement>(null)
   const closePanel = useCallback(() => {
     setEditingKey(null)
     searchRef.current?.focus({ preventScroll: true })
+  }, [])
+  const resetTransientState = useCallback(() => {
+    setEditingKey(null)
+    setHoveredKey(null)
+    setKbNavActive(false)
+    setQuery("")
   }, [])
   const fallbackCard = (entry: PiModelMenuEntry<PiModelMenuRow>): ReactNode => {
     // Facts only (redesign section 2.4): the explainer is built from the row's own
@@ -596,49 +763,67 @@ function ModelMenuInteractive({
       return (
         <ModelParamsPanel
           entry={editingEntry}
-          isCurrent={entryCurrent(editingEntry)}
           thinking={thinking}
           section={section}
           onBack={closePanel}
           onContext={(variant) => {
-            if (variant.current) return
+            if (variant.current) {
+              setEditingKey(null)
+              return
+            }
             onSelectModel?.(variant.key)
-            if (!entryCurrent(editingEntry)) close?.()
+            setEditingKey(null)
+            close?.()
           }}
           onThinking={async (value) => {
             if (entryCurrent(editingEntry)) {
               onThinkingChange?.(value)
+              setEditingKey(null)
+              close?.()
               return
             }
             const ok = await onSelectModel?.(editingEntry.representative.key)
             if (ok !== false) {
               onThinkingChange?.(value, { force: true })
+              setEditingKey(null)
               close?.()
             }
           }}
+          onToggleFast={
+            editingEntry.hasFastOption && editingEntry.fastToggleKey
+              ? () => {
+                  onSelectModel?.(editingEntry.fastToggleKey!)
+                  setEditingKey(null)
+                  close?.()
+                }
+              : undefined
+          }
         />
       )
     }
-    if (!active) return null
-    return explainerFor?.(active.representative.key) ?? fallbackCard(active)
-  }, [editingEntry, active, explainerFor, thinkingLevels, thinking, closePanel, onSelectModel, onThinkingChange, close])
-  const anchorEntry = editingEntry ?? active ?? null
+    if (!hoveredEntry) return null
+    return explainerFor?.(hoveredEntry.representative.key) ?? fallbackCard(hoveredEntry)
+  }, [editingEntry, hoveredEntry, explainerFor, thinkingLevels, thinking, closePanel, onSelectModel, onThinkingChange, close])
+  const anchorEntry = editingEntry ?? hoveredEntry ?? null
   const activeRowId = activeCard != null && anchorEntry ? modelRowId(base, anchorEntry.representative.key) : null
+  const scrollTargetId = active ? modelRowId(base, active.representative.key) : null
   // After opening, and after keyboard Up/Down: scroll the active row into the list's visible range (pointer-hovered rows are already visible, so they do not scroll)
   const reveal = useRef(true)
   useLayoutEffect(() => {
     const scroller = scrollRef.current
-    const row = activeRowId ? document.getElementById(activeRowId)?.parentElement : null
+    const row = scrollTargetId ? document.getElementById(scrollTargetId)?.parentElement : null
     // 列表还没到时先不消耗这次滚动，等行出来再滚到当前模型
     if (!reveal.current || !scroller || !row) return
     reveal.current = false
     if (row.offsetTop < scroller.scrollTop) scroller.scrollTop = row.offsetTop
     else if (row.offsetTop + row.offsetHeight > scroller.scrollTop + scroller.clientHeight) scroller.scrollTop = row.offsetTop + row.offsetHeight - scroller.clientHeight
-  }, [activeRowId])
+  }, [scrollTargetId])
   const explainer = useExplainerTop(surfaceRef, scrollRef, activeCard != null ? activeRowId : null)
   const side = useExplainerSide(surfaceRef, EXPLAINER_GAP)
   const select = (entry: PiModelMenuEntry<PiModelMenuRow> | undefined) => {
     if (!entry) return
+    setEditingKey(null)
+    setHoveredKey(null)
     onSelectModel?.(entry.representative.key)
     close?.()
   }
@@ -664,6 +849,7 @@ function ModelMenuInteractive({
       return
     }
     if (nav.onKeyDown(event)) {
+      setKbNavActive(true)
       reveal.current = true
       return
     }
@@ -675,6 +861,12 @@ function ModelMenuInteractive({
   // With a MenuSearch anchored menu, focus goes into the search box on open (design section 4.7 focus table); Radix would otherwise focus the menu itself
   const focusSearch = (event: Event) => {
     event.preventDefault()
+    setEditingKey(null)
+    setHoveredKey(null)
+    setKbNavActive(false)
+    const curIdx = entries.findIndex((entry) => entryCurrent(entry))
+    if (curIdx >= 0) nav.setActive(curIdx)
+    reveal.current = true
     searchRef.current?.focus({ preventScroll: true })
   }
   const empty = allEntries.length === 0
@@ -692,9 +884,10 @@ function ModelMenuInteractive({
       data-cw-id="pi-model-menu"
       role="group"
       aria-label="模型"
-      className={cn("relative w-[300px]", MENU_MAX_H, className)}
+      className={cn("relative w-[328px]", MENU_MAX_H, className)}
       {...div}
     >
+      <MenuPresenceReset onClose={resetTransientState} />
       <MenuSearch
         ref={searchRef}
         placeholder="搜索模型…"
@@ -708,6 +901,8 @@ function ModelMenuInteractive({
         onValueChange={(v) => {
           setQuery(v)
           setEditingKey(null)
+          setHoveredKey(null)
+          setKbNavActive(Boolean(v.trim()))
           nav.setActive(0)
           reveal.current = true
         }}
@@ -724,14 +919,23 @@ function ModelMenuInteractive({
           <MenuLabel id={labelId} className={C_SECONDARY}>
             模型
           </MenuLabel>
-          <div ref={scrollRef} data-slot="pi-model-list-scroll" className={LIST_SCROLL} onScroll={explainer.place}>
+          <div
+            ref={scrollRef}
+            data-slot="pi-model-list-scroll"
+            className={LIST_SCROLL}
+            onScroll={explainer.place}
+            onPointerLeave={() => setHoveredKey(null)}
+          >
             <div role="listbox" id={listId} aria-labelledby={labelId} className="flex flex-col">
               {entries.length === 0 && <ModelEmptyState query={query} onConfigureModels={onConfigureModels} />}
               {entries.map((entry, i) => {
                 const on = i === nav.active
+                const isHovered = hoveredEntry?.key === entry.key
                 const isEditing = editingEntry?.key === entry.key
-                const card = on && !editingEntry ? activeCard : null
-                const showEdit = (on || isEditing) && entryEditable(entry, thinkingLevels)
+                const rowHighlighted = isHovered || isEditing || (kbNavActive && on)
+                const card = isHovered && !editingEntry ? activeCard : null
+                const showEdit = rowHighlighted && entryEditable(entry, thinkingLevels)
+                const metaBadge = modelMetaBadgeOf(entry, thinking)
                 return (
                   <div key={entry.key} role="none" className="relative flex shrink-0 flex-col">
                     <div
@@ -740,24 +944,43 @@ function ModelMenuInteractive({
                       aria-selected={on}
                       aria-checked={entryCurrent(entry)}
                       aria-describedby={card != null ? explainerId : undefined}
-                      data-highlighted={on || isEditing ? "" : undefined}
+                      data-highlighted={rowHighlighted ? "" : undefined}
                       className={cn(
-                        menuItemClass({ kind: "dropdown", weak: false, dim: false, forcedOn: on || isEditing, twoLine: false }),
+                        menuItemClass({ kind: "dropdown", weak: false, dim: false, forcedOn: rowHighlighted, twoLine: false }),
                         "min-h-7",
                       )}
                       onMouseDown={(event) => event.preventDefault()}
+                      onPointerEnter={() => {
+                        setHoveredKey(entry.key)
+                        setKbNavActive(false)
+                        if (!on) nav.setActive(i)
+                      }}
                       onPointerMove={() => {
+                        if (hoveredKey !== entry.key) setHoveredKey(entry.key)
+                        if (kbNavActive) setKbNavActive(false)
                         if (!on) nav.setActive(i)
                       }}
                       onClick={() => select(entry)}
                     >
                       <MenuItemContent
-                        label={entry.representative.name}
-                        trailing={<ModelTail current={entryCurrent(entry)} showEdit={showEdit} onEdit={() => openPanel(entry)} interactive />}
+                        label={entry.displayName ?? entry.representative.name}
+                        trailing={
+                          <>
+                            {metaBadge && (
+                              <span
+                                data-slot="pi-model-meta"
+                                className="pi-tabular shrink-0 text-(length:--cw-text-xs) text-(--cw-text-3)"
+                              >
+                                {metaBadge}
+                              </span>
+                            )}
+                            <ModelTail current={entryCurrent(entry)} showEdit={showEdit} onEdit={() => openPanel(entry)} interactive />
+                          </>
+                        }
                         checked={false}
                         weak={false}
                         dim={false}
-                        forcedOn={on || isEditing}
+                        forcedOn={rowHighlighted}
                       />
                     </div>
                   </div>
@@ -838,7 +1061,9 @@ function ModelSheetList({
   const activeId = activeKey ? rowId(activeKey) : undefined
   const select = (entry: PiModelMenuEntry<PiModelMenuRow> | undefined) => {
     if (!interactive || !entry) return
+    hapticSelection()
     onSelectModel?.(entry.representative.key)
+    setPageKey(null)
     close?.()
   }
   const onKeyDown = (event: KeyboardEvent<HTMLDivElement>) => {
@@ -851,24 +1076,28 @@ function ModelSheetList({
   }
   const pickContext = (entry: PiModelMenuEntry<PiModelMenuRow>, variantRow: PiModelMenuRow) => {
     if (!interactive) return
+    hapticSelection()
     if (variantRow.current) {
       setPageKey(null)
       return
     }
     onSelectModel?.(variantRow.key)
-    if (entryCurrent(entry)) setPageKey(null)
-    else close?.()
+    setPageKey(null)
+    if (!entryCurrent(entry)) close?.()
   }
   const pickThinking = async (entry: PiModelMenuEntry<PiModelMenuRow>, value: string) => {
     if (!interactive) return
+    hapticSelection()
     if (entryCurrent(entry)) {
       onThinkingChange?.(value)
       setPageKey(null)
+      close?.()
       return
     }
     const ok = await onSelectModel?.(entry.representative.key)
     if (ok !== false) {
       onThinkingChange?.(value, { force: true })
+      setPageKey(null)
       close?.()
     }
   }
@@ -876,41 +1105,56 @@ function ModelSheetList({
     const row = pageEntry.representative
     const section = thinkingSectionOf(pageEntry, thinkingLevels)
     const facts = modelFactsLineOf(row) || row.spec
+    const hasSingleContext = !pageEntry.hasContextVariants && typeof row.contextWindow === "number" && row.contextWindow > 0
+    const showContext = pageEntry.hasContextVariants || hasSingleContext
+    const activeThinking = effectiveThinkingOf(pageEntry, thinking)
+    const showFast = Boolean(pageEntry.hasFastOption && pageEntry.fastToggleKey)
     return (
       <div data-slot="pi-model-menu" data-cw-id="pi-model-menu" role="group" aria-label="模型参数" className={cn("flex flex-col", className)} {...div}>
         <div className="flex min-h-11 items-center gap-1 pb-1">
           <button
             type="button"
+            data-cw-id="pi-model-sheet-back"
             aria-label="返回模型列表"
             className={cn("-ml-1.5 inline-flex size-9 shrink-0 items-center justify-center rounded-full text-(--cw-icon-fg)", TOUCH_44_BOX, MENU_ROW_HL_HOVER)}
-            onClick={() => setPageKey(null)}
+            onClick={() => {
+              hapticSelection()
+              setPageKey(null)
+            }}
           >
             <ChevronLeft aria-hidden strokeWidth={1.75} className="size-5" />
           </button>
           <ProviderIcon provider={row.provider} model={row.key || row.name} size={18} />
-          <span className={cn(t.main, "min-w-0 truncate font-(--cw-weight-semibold) text-(--cw-text)")}>{row.name}</span>
+          <span className={cn(t.main, "min-w-0 truncate font-(--cw-weight-semibold) text-(--cw-text)")}>{pageEntry.displayName ?? row.name}</span>
         </div>
         {facts && <div className={cn("px-1 pb-2", t.sub, C_SECONDARY)}>{facts}</div>}
         {row.costNote && <div className={cn("px-1 pb-2", t.sub, C_WARNING)}>{row.costNote}</div>}
-        {pageEntry.hasContextVariants && (
+        {showContext && (
           <>
             <div className={cn("mt-2 px-1 pb-1", t.sub, C_SECONDARY)}>上下文</div>
-            {pageEntry.variants.map((variantRow) => (
-              <button
-                key={variantRow.key}
-                type="button"
-                className={SHEET_OPTION_ROW}
-                onClick={() => pickContext(pageEntry, variantRow)}
-              >
-                <span className={cn(t.main, "flex-1 text-(--cw-text)")}>{contextWindowLabel(variantRow.contextWindow ?? 0)}</span>
-                {variantRow.current && <Check aria-hidden strokeWidth={1.75} className="size-5 shrink-0 text-(--cw-icon-fg)" />}
-              </button>
-            ))}
+            {pageEntry.hasContextVariants ? (
+              pageEntry.variants.map((variantRow) => (
+                <button
+                  key={variantRow.key}
+                  type="button"
+                  className={SHEET_OPTION_ROW}
+                  onClick={() => pickContext(pageEntry, variantRow)}
+                >
+                  <span className={cn(t.main, "pi-tabular flex-1 text-(--cw-text)")}>{contextWindowBadge(variantRow.contextWindow ?? 0)}</span>
+                  {(variantRow.current || variantRow.key === row.key) && <Check aria-hidden strokeWidth={1.75} className="size-5 shrink-0 text-(--cw-icon-fg)" />}
+                </button>
+              ))
+            ) : (
+              <div className={SHEET_OPTION_ROW}>
+                <span className={cn(t.main, "pi-tabular flex-1 text-(--cw-text)")}>{contextWindowBadge(row.contextWindow ?? 0)}</span>
+                <Check aria-hidden strokeWidth={1.75} className="size-5 shrink-0 text-(--cw-icon-fg)" />
+              </div>
+            )}
           </>
         )}
         {section.kind === "options" && (
           <>
-            <div className={cn("mt-4 px-1 pb-1", t.sub, C_SECONDARY)}>Thinking</div>
+            <div className={cn("mt-4 px-1 pb-1", t.sub, C_SECONDARY)}>思考强度</div>
             {section.options.map((option) => (
               <button
                 key={option.value}
@@ -919,18 +1163,53 @@ function ModelSheetList({
                 onClick={() => pickThinking(pageEntry, option.value)}
               >
                 <span className={cn(t.main, "flex-1 text-(--cw-text)")}>{option.label}</span>
-                {entryCurrent(pageEntry) && option.value === thinking && <Check aria-hidden strokeWidth={1.75} className="size-5 shrink-0 text-(--cw-icon-fg)" />}
+                {option.value === activeThinking && <Check aria-hidden strokeWidth={1.75} className="size-5 shrink-0 text-(--cw-icon-fg)" />}
               </button>
             ))}
           </>
         )}
         {section.kind === "unknown" && (
           <>
-            <div className={cn("mt-4 px-1 pb-1", t.sub, C_SECONDARY)}>Thinking</div>
+            <div className={cn("mt-4 px-1 pb-1", t.sub, C_SECONDARY)}>思考强度</div>
             <div className={cn("px-1 py-2", t.sub, C_SECONDARY)}>切换到该模型后可调</div>
           </>
         )}
-        {section.kind === "none" && !pageEntry.hasContextVariants && <div className={cn("px-1 py-2", t.sub, C_SECONDARY)}>这个模型没有可调的参数</div>}
+        {showFast && (
+          <>
+            <div className={cn("mt-4 px-1 pb-1", t.sub, C_SECONDARY)}>选项</div>
+            <button
+              type="button"
+              role="switch"
+              aria-checked={!!pageEntry.isFast}
+              data-slot="pi-model-fast-toggle"
+              className={SHEET_OPTION_ROW}
+              onClick={() => {
+                if (!interactive) return
+                hapticSelection()
+                onSelectModel?.(pageEntry.fastToggleKey!)
+                setPageKey(null)
+                close?.()
+              }}
+            >
+              <span className={cn(t.main, "flex-1 text-(--cw-text)")}>Fast</span>
+              <span
+                aria-hidden
+                className={cn(
+                  "relative inline-flex h-[22px] w-[38px] shrink-0 items-center rounded-full p-[2px] transition-colors",
+                  pageEntry.isFast ? "bg-(--cw-primary)" : "bg-(--cw-border-strong)",
+                )}
+              >
+                <span
+                  className={cn(
+                    "size-[18px] rounded-full bg-(--cw-surface) shadow-(--cw-shadow-card) transition-transform",
+                    pageEntry.isFast ? "translate-x-[16px]" : "translate-x-0",
+                  )}
+                />
+              </span>
+            </button>
+          </>
+        )}
+        {section.kind === "none" && !showContext && !showFast && <div className={cn("px-1 py-2", t.sub, C_SECONDARY)}>这个模型没有可调的参数</div>}
       </div>
     )
   }
@@ -1003,6 +1282,7 @@ function ModelSheetList({
               const row = entry.representative
               const isCurrent = entryCurrent(entry)
               const showEdit = !isCurrent && entryEditable(entry, thinkingLevels)
+              const metaBadge = modelMetaBadgeOf(entry, thinking)
               return (
                 <div
                   key={entry.key}
@@ -1018,16 +1298,25 @@ function ModelSheetList({
                   onClick={
                     interactive
                       ? () => {
-                          if (isCurrent) setPageKey(entry.key)
-                          else select(entry)
+                          if (isCurrent) {
+                            hapticSelection()
+                            setPageKey(entry.key)
+                          } else {
+                            select(entry)
+                          }
                         }
                       : undefined
                   }
                 >
                   <ProviderIcon provider={row.provider} model={row.key || row.name} size={18} />
                   <span className="flex min-w-0 flex-1 flex-col">
-                    <span className={cn(t.main, "text-(--cw-text)")}>{row.name}</span>
+                    <span className={cn(t.main, "truncate text-(--cw-text)")}>{entry.displayName ?? row.name}</span>
                   </span>
+                  {metaBadge && (
+                    <span data-slot="pi-model-meta" className={cn(t.sub, "pi-tabular shrink-0 text-(--cw-text-3)")}>
+                      {metaBadge}
+                    </span>
+                  )}
                   {showEdit ? (
                     interactive ? (
                       <button
@@ -1037,6 +1326,7 @@ function ModelSheetList({
                         className={cn(t.main, TOUCH_44, "shrink-0 px-2 py-1 text-(--cw-text-2)")}
                         onClick={(event: MouseEvent<HTMLButtonElement>) => {
                           event.stopPropagation()
+                          hapticSelection()
                           setPageKey(entry.key)
                         }}
                       >

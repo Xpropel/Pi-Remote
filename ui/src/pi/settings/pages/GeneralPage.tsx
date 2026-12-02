@@ -44,6 +44,7 @@ import { settingsPiRestartBannerOf } from "./settingsPiRestart.ts"
 import { settingsPiUpdateRowOf } from "./settingsPiUpdate.ts"
 import { SettingsPiRestartDialog, useSettingsPiRestart } from "./useSettingsPiRestart.tsx"
 import { SettingsPiUpdateDialog, useSettingsPiUpdate } from "./useSettingsPiUpdate.tsx"
+import { DesktopSttSettingsRows } from "./SttSection.tsx"
 import {
   SettingsActionBar,
   SettingsActionButton,
@@ -356,6 +357,7 @@ export function GeneralPage() {
             onChange={(keys) => act.setPref("dictationShortcut", keys.join(" + "))}
           />
         </SettingsRow>
+        <DesktopSttSettingsRows />
       </SettingsGroup>
 
       <SettingsGroup label="中转服务器">

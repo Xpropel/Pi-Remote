@@ -26,9 +26,12 @@ export interface PiSessionInfoCardProps {
 
 interface Row {
   key: string
+  label: string
   icon: ReactNode
   text: ReactNode
+  value: ReactNode
   mono?: boolean
+  tnum?: boolean
 }
 
 /** 上下文窗口可信：有窗口大小和百分比（contextUsage.percent 是百分点） */
@@ -55,24 +58,31 @@ export function PiSessionInfoCard({ variant, title, device, branch, cwd, model, 
   const hit = cacheHit(usage)
   const rows: Row[] = []
   // 设计 D §2.2：信息卡与侧栏共用同一句状态行（roomStatusLine），放首行（"现在怎么样"最先看）
-  if (statusLine) rows.push({ key: "status", icon: <Activity size={iconSize} strokeWidth={1.5} />, text: statusLine })
+  if (statusLine) rows.push({ key: "status", label: "状态", icon: <Activity size={iconSize} strokeWidth={1.5} />, text: statusLine, value: statusLine })
   if (device) {
+    const deviceText = `${device.name} · ${device.online ? "在线" : "未连接"}`
     rows.push({
       key: "device",
+      label: "设备",
       icon: <PiPlatformIcon platform={device.platform} size={iconSize} className="text-(--cw-text-3)" />,
-      text: `${device.name} · ${device.online ? "在线" : "未连接"}`,
+      text: deviceText,
+      value: deviceText,
     })
   }
-  if (branch) rows.push({ key: "branch", icon: <GitBranch size={iconSize} strokeWidth={1.5} />, text: branch })
-  if (cwd) rows.push({ key: "cwd", icon: <Folder size={iconSize} strokeWidth={1.5} />, text: cwd, mono: false })
-  if (model) rows.push({ key: "model", icon: <Box size={iconSize} strokeWidth={1.5} />, text: model })
+  if (branch) rows.push({ key: "branch", label: "分支", icon: <GitBranch size={iconSize} strokeWidth={1.5} />, text: branch, value: branch, mono: true })
+  if (cwd) rows.push({ key: "cwd", label: "目录", icon: <Folder size={iconSize} strokeWidth={1.5} />, text: cwd, value: cwd, mono: true })
+  if (model) rows.push({ key: "model", label: "模型", icon: <Box size={iconSize} strokeWidth={1.5} />, text: model, value: model })
   if (c) {
+    const ctxVal = trusted
+      ? `${piPercent(c.percent ?? 0)}% · ${piTokens(c.tokens ?? 0)} / ${piTokens(c.contextWindow ?? 0)}`
+      : `${c.tokens != null ? piTokens(c.tokens) : "—"} tokens`
     rows.push({
       key: "context",
+      label: "上下文",
       icon: <PiContextRing percent={c.percent ?? null} trusted={trusted} size={phone ? 16 : 13} />,
-      text: trusted
-        ? `上下文 ${piPercent(c.percent ?? 0)}% · ${piTokens(c.tokens ?? 0)} / ${piTokens(c.contextWindow ?? 0)}`
-        : `上下文 ${c.tokens != null ? piTokens(c.tokens) : "—"} tokens`,
+      text: `上下文 ${ctxVal}`,
+      value: ctxVal,
+      tnum: true,
     })
   }
   // Fees are never shown on any usage surface (owner's ruling); the row
@@ -80,27 +90,46 @@ export function PiSessionInfoCard({ variant, title, device, branch, cwd, model, 
   if (hit != null) {
     rows.push({
       key: "cache",
+      label: "缓存命中",
       icon: <Database size={iconSize} strokeWidth={1.5} />,
       text: `缓存命中 ${hit}%`,
+      value: `${hit}%`,
+      tnum: true,
     })
   }
-  rows.push({ key: "session", icon: <Hash size={iconSize} strokeWidth={1.5} />, text: `会话 ${piShortId(sessionId)}` })
+  const shortId = piShortId(sessionId)
+  rows.push({ key: "session", label: "会话", icon: <Hash size={iconSize} strokeWidth={1.5} />, text: `会话 ${shortId}`, value: shortId, mono: true, tnum: true })
 
   if (phone) {
     return (
       <div data-pi-session-info="phone" className={cn("flex flex-col px-2", className)}>
-        {/* sheet 自己的标题是「会话信息」：会话名降一档（16/500），不和它抢 */}
-        <div className="pb-2.5 text-[16px] leading-[22px] font-medium text-(--cw-text)">{title}</div>
-        {rows.map((row) => (
-          <div
-            key={row.key}
-            data-pi-info-row={row.key}
-            className="flex h-11 min-w-0 items-center gap-3 border-t border-solid border-(--cw-divider) text-[15px] text-(--cw-text-2)"
-          >
-            <span className="flex w-5 shrink-0 items-center justify-center text-(--cw-text-3)">{row.icon}</span>
-            <span className="min-w-0 truncate">{row.text}</span>
-          </div>
-        ))}
+        {/* sheet 自己的标题是「会话信息」：会话名降一档（16/600），不和它抢 */}
+        <div className="pb-3 text-[16px] leading-[22px] font-semibold tracking-[-0.01em] text-(--cw-text)">{title}</div>
+        {/* Key-Value Alignment + Divider vs. Space：取消全宽硬分割线，改为紧凑键值双列 */}
+        <div className="flex flex-col gap-1 rounded-[14px] bg-(--cw-surface) px-3.5 py-2.5">
+          {rows.map((row) => (
+            <div
+              key={row.key}
+              data-pi-info-row={row.key}
+              className="flex min-h-[38px] min-w-0 items-center justify-between gap-4 py-1 text-[14px]"
+            >
+              <span className="flex shrink-0 items-center gap-2.5 text-(--cw-pi-text-secondary)">
+                <span className="flex w-4 shrink-0 items-center justify-center text-(--cw-text-3)">{row.icon}</span>
+                <span>{row.label}</span>
+              </span>
+              <span
+                className={cn(
+                  "min-w-0 truncate text-right font-medium text-(--cw-text)",
+                  row.mono && "font-mono text-[13px]",
+                  row.tnum && "tabular-nums",
+                )}
+                title={typeof row.value === "string" ? row.value : undefined}
+              >
+                {row.value}
+              </span>
+            </div>
+          ))}
+        </div>
       </div>
     )
   }

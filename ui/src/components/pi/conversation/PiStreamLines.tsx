@@ -80,7 +80,14 @@ export function PiReceipt({
 export function PiRunningLine({ label = "Working", elapsed }: { label?: string; elapsed?: string }) {
   return (
     <PiReceipt spinner>
-      {elapsed != null ? `${label} ${elapsed}` : label}
+      {elapsed != null ? (
+        <span className="inline-flex items-baseline gap-1">
+          <span>{label}</span>
+          <span className="pi-tabular">{elapsed}</span>
+        </span>
+      ) : (
+        label
+      )}
     </PiReceipt>
   )
 }
@@ -174,7 +181,7 @@ function ThinkingElapsed({ since }: { since: number }) {
     return () => window.clearInterval(timer)
   }, [])
   const ms = now - since
-  return ms >= 1000 ? <span className={T_SECONDARY}>{piThinkSeconds(ms)}</span> : null
+  return ms >= 1000 ? <span className={cn("pi-tabular", T_SECONDARY)}>{piThinkSeconds(ms)}</span> : null
 }
 
 /** 思考块（PiThinking：kit ThinkingBlock 的薄包装）。done 收起 = "思考 6 秒 ›"；无时长 = "已思考 ›"；live = "思考中 3 秒 ∨" */
@@ -221,7 +228,7 @@ export function PiThinking({
       status={status}
       label={label}
       // 时长是要读的灰字：--cw-pi-text-secondary（§4.6；kit 默认 --cw-text-3）
-      duration={typeof shownDuration === "string" ? <span className={T_SECONDARY}>{shownDuration}</span> : shownDuration}
+      duration={typeof shownDuration === "string" ? <span className={cn("pi-tabular", T_SECONDARY)}>{shownDuration}</span> : shownDuration}
       // done 态收起时也画箭头（转成 "›"），展开后是 ∨（kit-requests pi b3）
       collapsedChevron
       phase={phase}
@@ -331,17 +338,55 @@ export function PiToolLine({
 }
 
 /**
- * 探索行展开后的明细：一次调用一行。动词（--cw-text-2）+ 对象（等宽）+ 范围（灰）+ 行尾结果计数（灰，右对齐）。
- * 读取那一行的文件名可点（onOpenFile → 文件视图）。
+ * 探索行展开后的垂直步骤轨（`Tool Call Steps`）：
+ * 左侧细竖轨串联每个工具状态节点（运行中脉动蓝点 + 动词扫光、成功细点、失败红点）；
+ * 运行中步骤数 > 3 时自动收纳更早已完成步为「已完成 N 步」，点开即展开全部明细，不占满手机首屏。
  */
 export function PiExploreRows({ rows, onOpenFile }: { rows: readonly ExploreRow[]; onOpenFile?: (path: string) => void }) {
   const isStatic = usePiStatic()
+  const [showAll, setShowAll] = useState(false)
+  const hasRunning = rows.some((r) => r.running)
+  const shouldFoldEarly = !isStatic && !showAll && hasRunning && rows.length > 3
+  const hiddenCount = shouldFoldEarly ? rows.length - 3 : 0
+  const visibleRows = shouldFoldEarly ? rows.slice(-3) : rows
+
   return (
-    <>
-      {rows.map((r) => {
+    <div data-pi-tool-steps="" className="relative space-y-1 py-0.5">
+      {hiddenCount > 0 && (
+        <button
+          type="button"
+          onClick={() => setShowAll(true)}
+          className={cn(
+            "mb-1 inline-flex items-center gap-1.5 rounded-full border border-(--cw-divider-soft) bg-(--pi-nested-bg) px-2.5 py-0.5 text-[11px] font-medium transition hover:border-(--cw-border-strong) hover:text-(--cw-text)",
+            T_SECONDARY,
+          )}
+        >
+          <span className="pi-tabular">{`已完成 ${hiddenCount} 步`}</span>
+          <ChevronRight size={11} strokeWidth={1.8} aria-hidden />
+        </button>
+      )}
+      {visibleRows.map((r, idx) => {
         const open = r.path && onOpenFile ? () => onOpenFile(r.path as string) : undefined
+        const isLast = idx === visibleRows.length - 1
         return (
-          <div key={r.id} data-pi-part="explore-row" className="flex min-w-0 items-center gap-1.5">
+          <div key={r.id} data-pi-part="explore-row" className="relative flex min-w-0 items-center gap-2 pl-3.5">
+            {!isLast && (
+              <span
+                aria-hidden
+                className="pointer-events-none absolute top-3.5 bottom-[-6px] left-[3.5px] w-[1.5px] bg-(--cw-divider)"
+              />
+            )}
+            <span
+              aria-hidden
+              className={cn(
+                "absolute left-[1px] size-[6px] shrink-0 rounded-full",
+                r.running
+                  ? "pi-status-pulse bg-(--cw-blue) text-(--cw-blue)"
+                  : r.failed
+                    ? "bg-(--cw-red)"
+                    : "bg-(--cw-green-solid)/75",
+              )}
+            />
             <span className="shrink-0 text-(--cw-text-2)">
               <Shimmer on={r.running && !isStatic}>{r.verb}</Shimmer>
               {/* 这里的动词不写进行态，运行中另外念出来 */}
@@ -367,6 +412,6 @@ export function PiExploreRows({ rows, onOpenFile }: { rows: readonly ExploreRow[
           </div>
         )
       })}
-    </>
+    </div>
   )
 }

@@ -1,7 +1,13 @@
 import { useState } from "react"
 import { DiffStat, FileTypeIcon, UnifiedDiff, type SyntaxLang } from "@/components/kit"
+import { Check, Copy, ExternalLink } from "@/components/kit/icons"
 import { cn } from "@/lib/utils"
 import { piBaseName } from "@/components/pi/shared/format"
+import { middleTruncateText } from "@/components/pi/shared/PiMiddleTruncate"
+import { usePiStatic } from "@/components/pi/shared/layers"
+import { hapticSelection, hapticSuccess } from "@/platform/haptics"
+import { usePiTranscriptActions } from "./actions"
+import { piCopyText, PI_COPIED_MS } from "./clipboard"
 import { CARD, CARD_DIVIDER, CARD_GAP, CARD_HEAD, CARD_HEAD_H, CARD_HEAD_H_PHONE, CARD_PEEK, PiCardFoot, PiCardPeekFade } from "./PiCard"
 import { contentToRows, editsToLines, patchLines } from "./patch"
 import { T_ERROR, T_SECONDARY } from "./styles"
@@ -53,6 +59,8 @@ function writeLines(content: string) {
  * 渐隐和箭头都不压在最后一行代码上。手机多一列行号（design §3.4："diff 卡在手机上软换行、保留行号"）。
  */
 export function PiDiffCard({ path, patch, content, edits, variant, collapsedRows = 6, defaultOpen, failed, cancelled, className }: PiDiffCardProps) {
+  const isStatic = usePiStatic()
+  const actions = usePiTranscriptActions()
   const lang = langOf(path)
   const { rows, added, removed } = patch
     ? patchLines(patch)
@@ -61,6 +69,9 @@ export function PiDiffCard({ path, patch, content, edits, variant, collapsedRows
       : writeLines(content ?? "")
   const phone = variant === "phone"
   const [open, setOpen] = useState(!!defaultOpen)
+  const [copied, setCopied] = useState(false)
+  const copyPayload = patch ?? content ?? ""
+  const displayPath = !isStatic && !phone && path.includes("/") ? middleTruncateText(path, 42) : piBaseName(path)
   // 只多出一行时直接全露，不为一行出展开条
   const overflowing = rows.length > collapsedRows + 1
   const clipped = overflowing && !open
@@ -70,8 +81,46 @@ export function PiDiffCard({ path, patch, content, edits, variant, collapsedRows
     <div data-pi-part="diff-card" data-state={open ? "open" : "closed"} title={path} className={cn(CARD, CARD_GAP, className)}>
       <div className={cn(CARD_HEAD, CARD_DIVIDER, phone ? CARD_HEAD_H_PHONE : CARD_HEAD_H)}>
         <FileTypeIcon kind={kindOf(path)} />
-        <span className="min-w-0 truncate text-(--cw-text)">{piBaseName(path)}</span>
+        <span className="min-w-0 truncate text-(--cw-text)">{displayPath}</span>
         <DiffStat added={added} removed={removed > 0 || added === 0 ? removed : undefined} />
+        {!isStatic && actions && !failed && !cancelled && (
+          <div className="ml-auto flex shrink-0 items-center gap-1 pl-2">
+            {actions.openFile && (
+              <button
+                type="button"
+                aria-label="打开完整文件"
+                title="打开完整文件"
+                data-pi-press="sm"
+                onClick={() => {
+                  hapticSelection()
+                  actions.openFile?.(path)
+                }}
+                className="pi-diff-icon-btn"
+              >
+                <ExternalLink size={13} strokeWidth={1.7} aria-hidden />
+              </button>
+            )}
+            {copyPayload && (
+              <button
+                type="button"
+                aria-label={copied ? "已复制补丁" : "复制补丁"}
+                title={copied ? "已复制补丁" : "复制补丁"}
+                data-pi-press="sm"
+                onClick={() => {
+                  void piCopyText(copyPayload).then((ok) => {
+                    if (!ok) return
+                    hapticSuccess()
+                    setCopied(true)
+                    window.setTimeout(() => setCopied(false), PI_COPIED_MS)
+                  })
+                }}
+                className="pi-diff-icon-btn"
+              >
+                {copied ? <Check size={13} strokeWidth={2} aria-hidden /> : <Copy size={13} strokeWidth={1.7} aria-hidden />}
+              </button>
+            )}
+          </div>
+        )}
         {(failed || cancelled) && (
           <span className={cn("ml-auto shrink-0 pl-2 text-(length:--cw-text-sm)", failed ? T_ERROR : T_SECONDARY)}>{failed ? "Failed" : "Cancelled"}</span>
         )}

@@ -20,6 +20,13 @@ private struct PiPhaseStyle {
                 badgeText: Color(red: 0.525, green: 0.937, blue: 0.675),
                 statusIcon: "checkmark.circle.fill"
             )
+        case "asking":
+            return PiPhaseStyle(
+                accent: Color(red: 0.545, green: 0.361, blue: 0.965), // #8B5CF6 violet asking accent
+                badgeBg: Color(red: 0.545, green: 0.361, blue: 0.965).opacity(0.22),
+                badgeText: Color(red: 0.867, green: 0.839, blue: 0.996), // #DDD6FE soft lavender
+                statusIcon: "questionmark.circle.fill"
+            )
         case "waiting":
             return PiPhaseStyle(
                 accent: Color(red: 0.961, green: 0.620, blue: 0.043), // #F59E0B
@@ -36,14 +43,14 @@ private struct PiPhaseStyle {
             )
         case "running":
             return PiPhaseStyle(
-                accent: Color(red: 0.220, green: 0.741, blue: 0.973), // #38BDF8
-                badgeBg: Color(red: 0.220, green: 0.741, blue: 0.973).opacity(0.18),
-                badgeText: Color(red: 0.729, green: 0.902, blue: 0.992),
+                accent: Color(red: 0.357, green: 0.553, blue: 0.937), // #5B8DEF v3 cobalt accent
+                badgeBg: Color(red: 0.357, green: 0.553, blue: 0.937).opacity(0.20),
+                badgeText: Color(red: 0.745, green: 0.847, blue: 0.996),
                 statusIcon: "terminal.fill"
             )
         default:
             let tint = hasTasks
-                ? Color(red: 0.220, green: 0.741, blue: 0.973) // #38BDF8 sky progress
+                ? Color(red: 0.357, green: 0.553, blue: 0.937) // #5B8DEF v3 cobalt task progress
                 : Color(red: 0.973, green: 0.973, blue: 0.980) // #F8F8FA obsidian white
             return PiPhaseStyle(
                 accent: tint,
@@ -67,12 +74,18 @@ private struct PiModelTelemetryLine: View {
         let ring = state.contextRingText
         let hasPrefix = !model.isEmpty || !ring.isEmpty
 
-        HStack(spacing: 4) {
+        HStack(alignment: .firstTextBaseline, spacing: 4) {
             if !model.isEmpty {
                 Text(model)
                     .font(.system(size: compact ? 11 : 11.5, weight: .medium, design: .rounded))
-                    .foregroundStyle(Color.white.opacity(0.72))
+                    .foregroundStyle(Color.white.opacity(0.74))
                     .lineLimit(1)
+                    .truncationMode(.middle)
+                if state.isFastModel {
+                    Image(systemName: "bolt.fill")
+                        .font(.system(size: compact ? 8.5 : 9, weight: .bold))
+                        .foregroundStyle(Color(red: 0.961, green: 0.620, blue: 0.043))
+                }
             }
             if !model.isEmpty && !ring.isEmpty {
                 Text("·")
@@ -107,17 +120,17 @@ private struct PiTaskRowsView: View {
             ForEach(Array(lines.prefix(3).enumerated()), id: \.offset) { _, line in
                 let isDone = line.hasPrefix("✓")
                 let isActive = line.hasPrefix("▸")
-                HStack(spacing: 5) {
+                HStack(alignment: .firstTextBaseline, spacing: 6) {
                     Text(String(line.prefix(1)))
                         .font(.system(size: compact ? 10.5 : 11.5, weight: .bold))
                         .foregroundStyle(
                             isDone
                                 ? Color(red: 0.133, green: 0.773, blue: 0.369)
                                 : isActive
-                                    ? Color(red: 0.220, green: 0.741, blue: 0.973)
+                                    ? Color(red: 0.357, green: 0.553, blue: 0.937)
                                     : Color.white.opacity(0.42)
                         )
-                        .frame(width: 11, alignment: .center)
+                        .frame(width: 12, alignment: .center)
                     Text(String(line.dropFirst()).trimmingCharacters(in: .whitespaces))
                         .font(.system(size: compact ? 11.5 : 12.5, weight: isActive ? .semibold : .regular))
                         .foregroundStyle(
@@ -128,6 +141,7 @@ private struct PiTaskRowsView: View {
                                     : Color.white.opacity(0.50)
                         )
                         .lineLimit(1)
+                        .truncationMode(.tail)
                 }
             }
         }
@@ -142,6 +156,7 @@ private struct PiMilestoneProgressTrack: View {
 
     private var resolvedFraction: Double {
         if state.phase == "done" || state.phase == "error" { return 1.0 }
+        if state.phase == "asking" { return 0.72 }
         if state.phase == "waiting" { return 0.65 }
         if state.progress >= 0 && state.progress <= 100 && state.taskTotal > 0 {
             return max(0.06, min(1.0, Double(state.progress) / 100.0))
@@ -193,24 +208,26 @@ private struct PiLockScreenLiveView: View {
         let hasTasks = !state.taskLines.isEmpty
         let style = PiPhaseStyle.of(state.phase, hasTasks: hasTasks)
         let isActive = state.isActiveWorkPhase
-        let isTerminalOrAlert = state.phase == "done" || state.phase == "waiting" || state.phase == "error"
+        let isTerminalOrAlert = state.phase == "done" || state.phase == "asking" || state.phase == "waiting" || state.phase == "error"
         let secondary = state.secondaryLiveLine
 
         VStack(alignment: .leading, spacing: 8) {
             HStack(spacing: 11) {
-                // Leading: Official AI Provider Brand Icon (or crisp Pi fallback)
+                // Leading: Official AI Provider Brand Icon with concentric Lock Screen radius (R_inner = 11pt)
                 PiProviderBrandBadge(
                     provider: state.modelProvider,
                     modelId: state.modelId,
                     accentColor: style.accent,
                     highlightedBorder: isTerminalOrAlert,
-                    size: 40
+                    size: 40,
+                    cornerRadius: 11
                 )
 
                 // Row 1 (Conversation title) + Row 2 (Model · Context Ring)
                 VStack(alignment: .leading, spacing: 2.5) {
                     Text(state.cardHeadline)
                         .font(.system(size: 14.5, weight: .semibold, design: .rounded))
+                        .tracking(-0.2)
                         .foregroundStyle(.white)
                         .lineLimit(1)
 
@@ -219,9 +236,9 @@ private struct PiLockScreenLiveView: View {
 
                 Spacer(minLength: 6)
 
-                // Trailing live timer or terminal status pill with frozen duration
+                // Trailing live timer or terminal status pill with hairline border & baseline alignment
                 if isActive {
-                    HStack(spacing: 5) {
+                    HStack(alignment: .center, spacing: 5) {
                         Circle()
                             .fill(style.accent)
                             .frame(width: 6, height: 6)
@@ -234,9 +251,10 @@ private struct PiLockScreenLiveView: View {
                     .padding(.horizontal, 9)
                     .padding(.vertical, 5)
                     .background(Capsule().fill(Color.white.opacity(0.10)))
+                    .overlay(Capsule().strokeBorder(Color.white.opacity(0.10), lineWidth: 0.5))
                 } else {
                     let dur = state.terminalDurationText
-                    HStack(spacing: 4) {
+                    HStack(alignment: .firstTextBaseline, spacing: 4) {
                         Image(systemName: style.statusIcon)
                             .font(.system(size: 11, weight: .semibold))
                         Text(dur.isEmpty ? state.cleanChip : "\(state.cleanChip) \(dur)")
@@ -247,6 +265,7 @@ private struct PiLockScreenLiveView: View {
                     .padding(.horizontal, 9)
                     .padding(.vertical, 5)
                     .background(Capsule().fill(style.badgeBg))
+                    .overlay(Capsule().strokeBorder(style.accent.opacity(0.28), lineWidth: 0.5))
                 }
             }
 
@@ -261,12 +280,13 @@ private struct PiLockScreenLiveView: View {
                     .lineLimit(2)
             }
 
-            // Row 4 (Live thinking excerpt / running bash script when task list is active)
+            // Row 4 (Live thinking excerpt / running bash script with middle truncation for long paths)
             if !secondary.isEmpty {
                 Text(secondary)
                     .font(.system(size: 11.5, weight: .regular))
                     .foregroundStyle(Color.white.opacity(0.56))
                     .lineLimit(1)
+                    .truncationMode(.middle)
             }
 
             PiMilestoneProgressTrack(state: state)
@@ -291,7 +311,7 @@ struct PiLiveActivityWidget: Widget {
             let hasTasks = !state.taskLines.isEmpty
             let style = PiPhaseStyle.of(state.phase, hasTasks: hasTasks)
             let isActive = state.isActiveWorkPhase
-            let isTerminalOrAlert = state.phase == "done" || state.phase == "waiting" || state.phase == "error"
+            let isTerminalOrAlert = state.phase == "done" || state.phase == "asking" || state.phase == "waiting" || state.phase == "error"
             let secondary = state.secondaryLiveLine
 
             return DynamicIsland {
@@ -301,7 +321,8 @@ struct PiLiveActivityWidget: Widget {
                         modelId: state.modelId,
                         accentColor: style.accent,
                         highlightedBorder: isTerminalOrAlert,
-                        size: 38
+                        size: 38,
+                        cornerRadius: 12
                     )
                     .padding(.leading, 4)
                 }
@@ -316,11 +337,11 @@ struct PiLiveActivityWidget: Widget {
                                 .frame(minWidth: 42, alignment: .trailing)
                             Text(state.cleanChip.uppercased())
                                 .font(.system(size: 9, weight: .bold, design: .rounded))
-                                .tracking(0.6)
+                                .tracking(0.5)
                                 .foregroundStyle(style.accent.opacity(0.88))
                         } else {
                             let dur = state.terminalDurationText
-                            HStack(spacing: 4) {
+                            HStack(alignment: .firstTextBaseline, spacing: 4) {
                                 Image(systemName: style.statusIcon)
                                     .font(.system(size: 10.5, weight: .semibold))
                                 Text(dur.isEmpty ? state.cleanChip : "\(state.cleanChip) \(dur)")
@@ -331,6 +352,7 @@ struct PiLiveActivityWidget: Widget {
                             .padding(.horizontal, 8)
                             .padding(.vertical, 4)
                             .background(Capsule().fill(style.badgeBg))
+                            .overlay(Capsule().strokeBorder(style.accent.opacity(0.28), lineWidth: 0.5))
                         }
                     }
                     .padding(.trailing, 4)
@@ -340,6 +362,7 @@ struct PiLiveActivityWidget: Widget {
                     VStack(alignment: .leading, spacing: 2) {
                         Text(state.cardHeadline)
                             .font(.system(size: 14, weight: .semibold, design: .rounded))
+                            .tracking(-0.2)
                             .foregroundStyle(.white)
                             .lineLimit(1)
                         PiModelTelemetryLine(state: state, compact: true)
@@ -362,6 +385,7 @@ struct PiLiveActivityWidget: Widget {
                                 .font(.system(size: 11, weight: .regular))
                                 .foregroundStyle(Color.white.opacity(0.54))
                                 .lineLimit(1)
+                                .truncationMode(.middle)
                         }
                         PiMilestoneProgressTrack(state: state)
                     }

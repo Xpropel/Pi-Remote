@@ -1,8 +1,8 @@
-import { useRef, useState, type ChangeEvent } from "react"
+import { useEffect, useRef, useState, type ChangeEvent } from "react"
 import { LanguagePicker } from "./LanguagePicker.tsx"
 import { PiLoginCard, PiQrScannerModal, PiQrSourceSheet } from "@/components/pi/shell"
 import { decodeQrFromImageFile } from "@/components/pi/shell/qrImageDecode"
-import { PiPhonePage, usePiFrame, usePiStatic } from "@/components/pi/shared"
+import { PiPhonePage, PiUndoToast, usePiFrame, usePiStatic } from "@/components/pi/shared"
 import { relayHostOf } from "@/pi/model/boot"
 import { shouldAutoOpenDeviceHub, writeDeviceHubPicked } from "@/pi/model/deviceHub"
 import { readPiSettingsPrefs } from "@/pi/model/settingsHost"
@@ -12,9 +12,10 @@ import {
   parseRelayInput,
   readActiveRelayUrl,
   relayDisplayHostFromUrl,
+  saveServerProfile,
   type RelayServerProfile,
 } from "@/relay/relayEndpoint"
-import { nativeHapticTap, nativePickAndScanQrPhoto, nativeReadClipboardText } from "@/platform/android"
+import { nativeHapticConfirm, nativeHapticTap, nativeHapticWarn, nativePickAndScanQrPhoto, nativeReadClipboardText } from "@/platform/android"
 import type { PiContainerProps } from "./types"
 
 /**
@@ -41,7 +42,43 @@ export function LoginContainer(props: PiContainerProps) {
   const [qrChoiceOpen, setQrChoiceOpen] = useState(false)
   const [qrOpen, setQrOpen] = useState(false)
   const [qrDecoding, setQrDecoding] = useState(false)
+  const [deletedServer, setDeletedServer] = useState<RelayServerProfile | null>(null)
+  const undoTimerRef = useRef<number | null>(null)
   const qrFileInputRef = useRef<HTMLInputElement | null>(null)
+
+  useEffect(
+    () => () => {
+      if (undoTimerRef.current != null) window.clearTimeout(undoTimerRef.current)
+    },
+    [],
+  )
+
+  const handleDeleteServer = (id: string) => {
+    const found = (relay.savedServers ?? []).find((s) => s.id === id) ?? null
+    relay.removeSavedServer?.(id)
+    if (!found) return
+    void nativeHapticWarn()
+    setDeletedServer(found)
+    if (undoTimerRef.current != null) window.clearTimeout(undoTimerRef.current)
+    undoTimerRef.current = window.setTimeout(() => {
+      undoTimerRef.current = null
+      setDeletedServer(null)
+    }, 4000)
+  }
+
+  const handleUndoDeleteServer = () => {
+    if (!deletedServer) return
+    if (undoTimerRef.current != null) {
+      window.clearTimeout(undoTimerRef.current)
+      undoTimerRef.current = null
+    }
+    const restore = deletedServer
+    setDeletedServer(null)
+    void nativeHapticConfirm()
+    saveServerProfile({ url: restore.url, name: restore.name, token: restore.token })
+    setServerValue(restore.url)
+    if (restore.token) setValue(restore.token)
+  }
 
   const handleChooseCamera = () => {
     setQrChoiceOpen(false)
@@ -231,7 +268,7 @@ export function LoginContainer(props: PiContainerProps) {
       serverError={serverError || undefined}
       savedServers={relay.savedServers}
       onPickServer={handlePickServer}
-      onDeleteServer={relay.removeSavedServer}
+      onDeleteServer={relay.removeSavedServer ? handleDeleteServer : undefined}
       onPasteLink={handlePasteLink}
       onScanQr={() => setQrChoiceOpen(true)}
       scanningQr={qrDecoding}
@@ -273,6 +310,19 @@ export function LoginContainer(props: PiContainerProps) {
         }}
         onPickPhoto={handleChooseAlbum}
       />
+      {deletedServer && (
+        <PiUndoToast
+          message={`已移除 ${deletedServer.name || deletedServer.host}`}
+          onUndo={handleUndoDeleteServer}
+          onDismiss={() => {
+            if (undoTimerRef.current != null) {
+              window.clearTimeout(undoTimerRef.current)
+              undoTimerRef.current = null
+            }
+            setDeletedServer(null)
+          }}
+        />
+      )}
     </>
   )
   if (variant === "phone") {

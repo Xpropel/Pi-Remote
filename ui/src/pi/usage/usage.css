@@ -157,11 +157,14 @@
 }
 
 .pi-usage-root .pi-usage-stat-value {
+  display: inline-flex;
+  align-items: baseline;
   font-family: var(--pu-serif);
   font-size: 26px;
   line-height: 32px;
   font-weight: 600;
   letter-spacing: 0.01em;
+  font-variant-numeric: tabular-nums;
 }
 
 .pi-usage-root .pi-usage-stat-sub {
@@ -439,6 +442,31 @@
 .pi-usage-root .pi-usage-model-fill[data-rank="1"] { background: var(--pu-purple-2); }
 .pi-usage-root .pi-usage-model-fill[data-rank="2"] { background: var(--pu-accent-deep); }
 .pi-usage-root .pi-usage-model-fill[data-rank="3"] { background: var(--pu-ink3); }
+
+/* Multi-Model Proportional Segmented Bar */
+.pi-usage-root .pi-usage-segbar {
+  display: flex;
+  gap: 2px;
+  height: 7px;
+  width: 100%;
+  margin: 8px 0 10px;
+  overflow: hidden;
+  border-radius: 999px;
+  background: var(--pu-grid-empty);
+}
+
+.pi-usage-root .pi-usage-segbar-seg {
+  height: 100%;
+  min-width: 4px;
+  border-radius: 999px;
+  background: var(--pu-accent);
+}
+
+.pi-usage-root .pi-usage-segbar-seg[data-rank="0"] { background: var(--pu-purple-4); }
+.pi-usage-root .pi-usage-segbar-seg[data-rank="1"] { background: var(--pu-purple-3); }
+.pi-usage-root .pi-usage-segbar-seg[data-rank="2"] { background: var(--pu-clay); }
+.pi-usage-root .pi-usage-segbar-seg[data-rank="3"] { background: var(--pu-purple-2); }
+.pi-usage-root .pi-usage-segbar-seg[data-rank="4"] { background: var(--pu-ink3); }
 
 .pi-usage-root .pi-usage-model-pct {
   flex: 0 0 34px;

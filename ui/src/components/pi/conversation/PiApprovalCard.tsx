@@ -1,7 +1,9 @@
 import { useCallback, useEffect, useId, useLayoutEffect, useRef, useState } from "react"
 import { Button, CodeChip, InlineLink, ReceiptLine } from "@/components/kit"
 import { PiSpinner } from "@/components/pi/shared/PiSpinner"
+import { PiSegmentedBar } from "@/components/pi/shared/PiMicroWidgets"
 import { usePiStatic } from "@/components/pi/shared/layers"
+import { hapticSelection, hapticSuccess, hapticWarning } from "@/platform/haptics"
 import { Check, CircleHelp, ShieldCheck } from "@/components/kit/icons"
 import { cn } from "@/lib/utils"
 import { translate } from "@/i18n"
@@ -88,7 +90,10 @@ export function PiApprovalCard({
   const [checked, setChecked] = useState<ReadonlySet<string>>(() => new Set())
   const sending = state === "sending"
   const answer = (a: PiApprovalAnswer) => {
-    if (!sending) onAnswer?.(a)
+    if (sending) return
+    if (a.action === "deny") hapticWarning()
+    else hapticSuccess()
+    onAnswer?.(a)
   }
 
   if (state === "expired") {
@@ -127,6 +132,7 @@ export function PiApprovalCard({
   const minSel = Math.min(Math.max(0, dialog.minSelect ?? 1), options.length)
   const maxSel = Math.min(Math.max(minSel, dialog.maxSelect ?? options.length), options.length)
   const toggleChecked = (opt: string) => {
+    hapticSelection()
     setChecked((cur) => {
       const next = new Set(cur)
       if (next.has(opt)) next.delete(opt)
@@ -141,12 +147,14 @@ export function PiApprovalCard({
   return (
     <section
       data-pi-part="approval-card"
+      data-pi-approval-card=""
+      data-approval-kind={approval ? "approval" : "question"}
       data-kind={kind}
       data-state={state}
       role="group"
       aria-labelledby={headId}
       className={cn(
-        "flex w-full min-w-0 flex-col overflow-hidden rounded-(--cw-radius-bubble) bg-(--cw-surface)",
+        "pi-anim-panel flex w-full min-w-0 flex-col overflow-hidden rounded-(--cw-radius-bubble) bg-(--cw-surface)",
         "[box-shadow:var(--cw-pi-approval-shadow,0_0_0_.5px_rgba(0,0,0,.12),0_8px_24px_rgba(0,0,0,.14))]",
         className,
       )}
@@ -170,6 +178,21 @@ export function PiApprovalCard({
           {announce}
         </span>
       </header>
+      {dialog.timeout != null && dialog.timeout > 0 && remaining != null && (
+        <div className="px-3.5 pt-2">
+          <PiSegmentedBar
+            height={3}
+            total={dialog.timeout}
+            parts={[
+              {
+                key: "remaining",
+                value: Math.max(0, remaining),
+                tone: remaining <= APPROVAL_WARN_MS ? "red" : remaining <= APPROVAL_WARN_MS * 2 ? "amber" : approval ? "amber" : "blue",
+              },
+            ]}
+          />
+        </div>
+      )}
       <div ref={scrollRef} className={cn("min-h-0 overflow-y-auto px-3.5 pt-2 pb-3", SCROLL_FADE)}>
         {approvalParts ? (
           <>

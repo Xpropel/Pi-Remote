@@ -24,6 +24,7 @@ import { isOwnSendAppended, lastKeyOf, newItemsAfter, PI_TRANSCRIPT_WINDOW, show
 import { PiTranscriptActionsContext, usePiTranscriptActions, type PiTranscriptActions } from "./actions"
 import { PiDiffCard } from "./PiDiffCard"
 import { PiProse } from "./PiProse"
+import { PiSelectionToolbar } from "./PiSelectionToolbar"
 import { PiExploreRows, PiReceipt, PiRunningLine, PiThinking, PiToolLine, PiTurnError } from "./PiStreamLines"
 import { PiTerminalCard } from "./PiTerminalCard"
 import { PiImageGrid, PiReplyActions, PiUserTurn } from "./PiTurnParts"
@@ -318,6 +319,7 @@ function PiTranscriptLive(props: PiTranscriptProps) {
   return (
     <ChatColumn data-pi-part="transcript" data-variant="desktop" {...stickData} {...desktopColumn(layout)} className={className}>
       {content}
+      <PiSelectionToolbar containerRef={scrollerRef} onQuote={props.actions?.quoteSelection} />
       <div ref={anchorRef} aria-hidden data-pi-part="stream-end" />
     </ChatColumn>
   )

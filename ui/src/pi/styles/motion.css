@@ -1,48 +1,82 @@
 /*
- * Shared overlay motion language (anim audit B2/B3): one duration/easing set for
- * every overlay surface in every shell, instead of per-shell literals.
+ * Shared overlay & navigation motion language (Design System v3 — M1/M2):
+ * one unified duration/easing/spring token set for every surface across all shells.
  *
  * Scopes match pi-theme.css: [data-pi-root] covers in-tree rendering, and
- * :root[data-pi-theme] (the <html> attribute mirrored by the headless root)
- * makes the tokens inherit into Radix portals, which render under <body>,
- * outside the pi root element.
+ * :root[data-pi-theme] inherits into Radix portals under <body>.
  *
- * The keyframes animate the standalone `translate` / `scale` properties rather
- * than `transform`, so they compose with a transform the surface already owns
- * (e.g. a centered menu keeps its translateX(-50%), and Radix
- * popper positioning is never overridden).
+ * Keyframes animate standalone `translate` / `scale` properties so they compose
+ * cleanly with Radix popper positioning (`transform: translate3d(...)`).
  *
- * Reduced motion: the rails in pi-theme.css set `animation: none !important`
- * and `transition: none !important` under these same two scopes, so every
- * animation defined or consumed here is disabled automatically when the
- * system asks for reduced motion. JS-driven surfaces additionally consult
- * usePiMotion() before starting a closing phase.
+ * Reduced motion: pi-theme.css kills all animations & transitions globally under
+ * both `@media (prefers-reduced-motion: reduce)` and `:root[data-pi-reduced-motion="on"]`.
  */
 [data-pi-root],
 :root:root[data-pi-theme] {
   --pi-motion-in: 160ms;
   --pi-motion-out: 120ms;
-  --pi-ease-out: cubic-bezier(0.2, 0.8, 0.2, 1);
-  --pi-ease-sheet: cubic-bezier(0.32, 0.72, 0, 1);
+  --pi-ease-ios: cubic-bezier(0.32, 0.72, 0, 1);
+  --pi-ease-out-expo: cubic-bezier(0.16, 1, 0.3, 1);
+  --pi-ease-exit: cubic-bezier(0.4, 0, 1, 1);
+  --pi-ease-out: var(--pi-ease-out-expo);
+  --pi-ease-sheet: var(--pi-ease-ios);
+  /* Fallback for older engines; progressive spring override below */
+  --pi-ease-spring: cubic-bezier(0.34, 1.32, 0.64, 1);
 }
 
-/* Menus and anchored popovers: fade in while rising 2px. */
+@supports (transition-timing-function: linear(0, 1)) {
+  [data-pi-root],
+  :root:root[data-pi-theme] {
+    /* Subtle 3.5% physical overshoot spring for toggles, chips & segmented controls */
+    --pi-ease-spring: linear(
+      0,
+      0.009,
+      0.035 2.1%,
+      0.141 4.4%,
+      0.723 12.9%,
+      0.938 16.7%,
+      1.017 19.6%,
+      1.036 22.8%,
+      1.028 26.8%,
+      1.006 34.4%,
+      0.998 44%,
+      1
+    );
+  }
+}
+
+/* Menus and anchored popovers: origin-aware scale (0.94 -> 1) + 2px settle. */
 @keyframes pi-overlay-in {
   from {
     opacity: 0;
+    scale: 0.94;
     translate: 0 2px;
   }
   to {
     opacity: 1;
+    scale: 1;
     translate: 0 0;
   }
 }
 
-/* Centered dialogs: fade in while settling from 98% scale. */
+@keyframes pi-overlay-in-top {
+  from {
+    opacity: 0;
+    scale: 0.94;
+    translate: 0 -2px;
+  }
+  to {
+    opacity: 1;
+    scale: 1;
+    translate: 0 0;
+  }
+}
+
+/* Centered dialogs: fade in while settling from 96% scale. */
 @keyframes pi-dialog-in {
   from {
     opacity: 0;
-    scale: 0.98;
+    scale: 0.96;
   }
   to {
     opacity: 1;
@@ -50,32 +84,202 @@
   }
 }
 
-/* Generic exit fade (menu close; the sheet scrim close reuses it too). */
+/* Generic exit fade (menu close; sheet scrim close reuses it too). */
 @keyframes pi-fade-out {
   from {
     opacity: 1;
+    scale: 1;
   }
   to {
     opacity: 0;
+    scale: 0.97;
   }
 }
 
 /*
- * Kit menus (kit MenuSurface on Radix DropdownMenu / ContextMenu): the content
- * element carries data-state="open" | "closed". Enter plays pi-overlay-in.
- * On close, Radix Presence keeps the node mounted while the computed
- * animation-name differs from the enter one, so pi-fade-out runs as a real
- * exit before unmount; with forceMount the node stays mounted and the filled
- * end state (opacity 0) simply holds. Applies to root contents and
- * sub-contents of both menu kinds. Static surfaces render no data-state and
- * are untouched.
+ * Origin-Aware Motion on Radix DropdownMenu / ContextMenu / Popover surfaces:
+ * transform-origin follows the trigger anchor side + alignment automatically.
  */
+[data-slot="menu-surface"],
+[data-slot="menu-sub-surface"],
+[data-pi-composer-popover] {
+  transform-origin: var(--radix-dropdown-menu-content-transform-origin, var(--radix-popover-content-transform-origin, top center));
+}
+
+[data-slot="menu-surface"][data-side="top"],
+[data-pi-composer-popover][data-side="top"] {
+  transform-origin: bottom center;
+}
+
+[data-slot="menu-surface"][data-side="top"][data-align="start"],
+[data-pi-composer-popover][data-side="top"][data-align="start"] {
+  transform-origin: bottom left;
+}
+
+[data-slot="menu-surface"][data-side="top"][data-align="end"],
+[data-pi-composer-popover][data-side="top"][data-align="end"] {
+  transform-origin: bottom right;
+}
+
+[data-slot="menu-surface"][data-side="bottom"][data-align="start"],
+[data-pi-composer-popover][data-side="bottom"][data-align="start"] {
+  transform-origin: top left;
+}
+
+[data-slot="menu-surface"][data-side="bottom"][data-align="end"],
+[data-pi-composer-popover][data-side="bottom"][data-align="end"] {
+  transform-origin: top right;
+}
+
 [data-slot="menu-surface"][data-state="open"],
 [data-slot="menu-sub-surface"][data-state="open"] {
-  animation: pi-overlay-in var(--pi-motion-in) var(--pi-ease-out) both;
+  animation: pi-overlay-in var(--pi-motion-in) var(--pi-ease-out-expo) both;
+}
+
+[data-slot="menu-surface"][data-side="top"][data-state="open"] {
+  animation: pi-overlay-in-top var(--pi-motion-in) var(--pi-ease-out-expo) both;
 }
 
 [data-slot="menu-surface"][data-state="closed"],
 [data-slot="menu-sub-surface"][data-state="closed"] {
-  animation: pi-fade-out var(--pi-motion-out) var(--pi-ease-out) both;
+  animation: pi-fade-out var(--pi-motion-out) var(--pi-ease-exit) both;
+}
+
+[data-pi-composer-popover] {
+  animation: pi-overlay-in-top var(--pi-motion-in) var(--pi-ease-out-expo) both;
+}
+
+/* Extended UI/UX Upgrade Motion Tokens & Keyframes (Spring · Stagger · Shimmer · Voice · Undo) */
+[data-pi-root],
+:root:root[data-pi-theme] {
+  --pi-motion-fast: 90ms;
+  --pi-motion-snappy: 220ms;
+  --pi-motion-gentle: 320ms;
+  --pi-ease-enter: var(--pi-ease-out-expo);
+  --pi-ease-move: cubic-bezier(0.22, 1, 0.36, 1);
+  --pi-spring-snappy: var(--pi-ease-spring);
+  --pi-spring-gentle: cubic-bezier(0.22, 1, 0.36, 1);
+}
+
+@keyframes pi-slide-in-right {
+  from { opacity: 0; translate: 18px 0; }
+  to { opacity: 1; translate: 0 0; }
+}
+
+@keyframes pi-slide-in-left {
+  from { opacity: 0; translate: -18px 0; }
+  to { opacity: 1; translate: 0 0; }
+}
+
+@keyframes pi-panel-expand {
+  from { opacity: 0; translate: 0 8px; scale: 0.985; }
+  to { opacity: 1; translate: 0 0; scale: 1; }
+}
+
+@keyframes pi-stagger-in {
+  from { opacity: 0; translate: 0 8px; }
+  to { opacity: 1; translate: 0 0; }
+}
+
+@keyframes pi-shimmer-sweep {
+  0% { transform: translateX(-100%); }
+  100% { transform: translateX(100%); }
+}
+
+@keyframes pi-ticker-in {
+  from { opacity: 0; translate: 0 40%; }
+  to { opacity: 1; translate: 0 0; }
+}
+
+@keyframes pi-status-pulse-ring {
+  0% { opacity: 0.55; scale: 1; }
+  70% { opacity: 0; scale: 2.3; }
+  100% { opacity: 0; scale: 2.3; }
+}
+
+@keyframes pi-voice-bar {
+  0%, 100% { transform: scaleY(0.32); }
+  50% { transform: scaleY(1); }
+}
+
+@keyframes pi-undo-countdown {
+  from { transform: scaleX(1); }
+  to { transform: scaleX(0); }
+}
+
+[data-pi-root][data-pi-mode="product"] .pi-anim-panel {
+  animation: pi-panel-expand var(--pi-motion-gentle) var(--pi-spring-gentle) both;
+}
+
+[data-pi-root][data-pi-mode="product"] .pi-anim-slide-right {
+  animation: pi-slide-in-right var(--pi-motion-snappy) var(--pi-ease-enter) both;
+}
+
+[data-pi-root][data-pi-mode="product"] .pi-anim-slide-left {
+  animation: pi-slide-in-left var(--pi-motion-snappy) var(--pi-ease-enter) both;
+}
+
+[data-pi-root][data-pi-mode="product"] .pi-anim-stagger {
+  animation: pi-stagger-in var(--pi-motion-gentle) var(--pi-spring-gentle) both;
+  animation-delay: min(calc(var(--pi-stagger-i, 0) * 28ms), 140ms);
+}
+
+[data-pi-root][data-pi-mode="product"] .pi-anim-ticker {
+  display: inline-block;
+  animation: pi-ticker-in 260ms var(--pi-spring-gentle) both;
+}
+
+[data-pi-root] [data-pi-press="sm"] {
+  transition: transform var(--pi-motion-fast) var(--pi-spring-snappy), background-color 140ms ease, border-color 140ms ease, opacity 140ms ease;
+}
+[data-pi-root] [data-pi-press="sm"]:active:not(:disabled) {
+  transform: scale(0.95);
+}
+
+[data-pi-root] [data-pi-press="md"] {
+  transition: transform var(--pi-motion-fast) var(--pi-spring-snappy), background-color 150ms ease, border-color 150ms ease, box-shadow 160ms ease, opacity 140ms ease;
+}
+[data-pi-root] [data-pi-press="md"]:active:not(:disabled) {
+  transform: scale(0.98);
+}
+
+[data-pi-root] [data-pi-press="lg"] {
+  transition: transform 170ms var(--pi-spring-gentle), border-color 170ms ease, box-shadow 190ms ease;
+}
+[data-pi-root] [data-pi-press="lg"]:active:not(:disabled) {
+  transform: scale(0.99);
+}
+
+@media (hover: hover) and (pointer: fine) {
+  [data-pi-root] [data-pi-hover-group] [data-pi-hover-reveal] {
+    opacity: 0;
+    transition: opacity 120ms var(--pi-ease-out);
+  }
+  [data-pi-root] [data-pi-hover-group]:hover [data-pi-hover-reveal],
+  [data-pi-root] [data-pi-hover-group]:focus-within [data-pi-hover-reveal] {
+    opacity: 1;
+  }
+}
+
+[data-pi-root] .pi-scroll-snap-x {
+  scroll-snap-type: x mandatory;
+  -webkit-overflow-scrolling: touch;
+}
+[data-pi-root] .pi-scroll-snap-x > * {
+  scroll-snap-align: center;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  [data-pi-root] .pi-anim-panel,
+  [data-pi-root] .pi-anim-slide-right,
+  [data-pi-root] .pi-anim-slide-left,
+  [data-pi-root] .pi-anim-stagger,
+  [data-pi-root] .pi-anim-ticker {
+    animation: none !important;
+  }
+  [data-pi-root] [data-pi-press="sm"]:active,
+  [data-pi-root] [data-pi-press="md"]:active,
+  [data-pi-root] [data-pi-press="lg"]:active {
+    transform: none !important;
+  }
 }

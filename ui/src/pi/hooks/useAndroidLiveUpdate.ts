@@ -62,8 +62,9 @@ function inspectLiveTranscript(transcript: Transcript | undefined): {
  *   - Working  (model busy, not in thinking block, not running script)
  *   - Thinking (model actively reasoning inside thinking block)
  *   - Running  (waiting for script / tool execution)
+ *   - Asking   (model asking the user a question and awaiting reply)
+ *   - Confirm  (waiting for tool approval / permission confirmation)
  *   - Worked   (model finished replying cleanly)
- *   - Confirm  (waiting for user confirmation)
  *   - Failed   (turn ended with error)
  */
 export function useAndroidLiveUpdate(relay: Relay, enabled = true): void {
@@ -197,6 +198,8 @@ export function useAndroidLiveUpdate(relay: Relay, enabled = true): void {
       taskList: relay.taskList,
       dialogsCount: relay.dialogs.length,
       hasUiPrompt: relay.uiPrompt != null,
+      dialogs: relay.dialogs,
+      uiPrompt: relay.uiPrompt,
       rooms: relay.rooms,
       turnEnd: relay.turnEnd,
       roomTurnEnds: relay.roomTurnEnds,
@@ -286,6 +289,7 @@ export function useAndroidLiveUpdate(relay: Relay, enabled = true): void {
     relay.activeToolCalls,
     relay.taskList,
     relay.transcript,
+    relay.dialogs,
     relay.dialogs.length,
     relay.uiPrompt,
     relay.rooms,

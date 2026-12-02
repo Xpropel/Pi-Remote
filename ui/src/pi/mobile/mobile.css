@@ -110,8 +110,23 @@
   /* 底线铺满；内容跟着内容列（宽屏手机布局时随 --pm-column-gutter 内收） */
   padding: var(--pm-inset-top) max(8px, var(--pm-inset-right), calc(var(--pm-column-gutter) + 8px)) 0
     max(16px, var(--pm-inset-left), calc(var(--pm-column-gutter) + 16px));
-  box-shadow: inset 0 -1px 0 var(--pm-border);
+  box-shadow: inset 0 -0.5px 0 var(--pm-border);
   background: var(--pm-page);
+  transition: box-shadow 180ms cubic-bezier(0.32, 0.72, 0, 1);
+}
+/* Design System v3 Sticky Header：首页未滚动时无缝融于背景，滚动后平滑浮现发丝底线与轻影 */
+.pm-list-page .pm-topbar[data-variant="home"] {
+  position: relative;
+  z-index: 12;
+  box-shadow: none;
+}
+.pm-list-page[data-scrolled="true"] .pm-topbar[data-variant="home"] {
+  box-shadow: inset 0 -0.5px 0 var(--pm-border), 0 6px 18px -10px rgba(0, 0, 0, 0.14);
+}
+.pm-list-page .pm-topbar[data-variant="home"] .pm-topbar-title {
+  font-size: calc(19.5px + var(--pm-fs));
+  font-weight: 680;
+  letter-spacing: -0.025em;
 }
 /* 返回 / 侧栏钮那一侧：图标落在正文 16 的栅格上 */
 .pm-topbar:not([data-variant="home"]) {
@@ -238,33 +253,40 @@
 .pm-device-strip-wrap {
   position: relative;
   flex: none;
-  padding: 10px calc(14px + var(--pm-column-gutter)) 0;
+  padding: 6px calc(16px + var(--pm-column-gutter)) 0;
 }
 .pm-device-strip {
   display: flex;
   align-items: center;
-  gap: 10px;
+  gap: 9px;
   width: 100%;
-  height: 48px;
-  padding: 0 13px 0 14px;
-  border: 1px solid var(--pm-border);
-  border-radius: var(--pm-r-lg);
+  height: 44px;
+  padding: 0 12px 0 13px;
+  border: 0;
+  border-radius: 14px;
   corner-shape: squircle;
-  background: var(--pm-pill);
-  color: var(--pm-text-1);
+  background: transparent;
+  box-shadow: inset 0 0 0 0.75px var(--pm-border);
+  color: var(--pm-text-2);
   text-align: left;
-  transition: background-color 140ms ease, border-color 140ms ease;
+  transition: background-color 140ms ease, box-shadow 140ms ease, transform 120ms cubic-bezier(0.32, 0.72, 0, 1);
 }
 .pm-device-strip:hover {
   background: var(--pm-hover);
+  color: var(--pm-text-1);
+}
+.pm-device-strip:active {
+  background: var(--pm-selected);
+  transform: scale(0.99);
 }
 .pm-device-name {
   min-width: 0;
   overflow: hidden;
   white-space: nowrap;
   text-overflow: ellipsis;
-  font-size: calc(15px + var(--pm-fs));
-  font-weight: 550;
+  color: var(--pm-text-1);
+  font-size: calc(14.5px + var(--pm-fs));
+  font-weight: 560;
 }
 .pm-device-chevron {
   margin-left: auto;
@@ -284,16 +306,17 @@
 .pm-device-menu {
   position: absolute;
   z-index: 40;
-  /* 设备条下方 2px：wrap 上内边距 10 + 条高 48 */
-  top: 60px;
-  right: calc(14px + var(--pm-column-gutter));
-  left: calc(14px + var(--pm-column-gutter));
+  /* 设备条下方 4px：wrap 上内边距 6 + 条高 44 */
+  top: 54px;
+  right: calc(16px + var(--pm-column-gutter));
+  left: calc(16px + var(--pm-column-gutter));
   padding: 4px;
-  border: 1px solid var(--pm-border);
-  border-radius: 12px;
+  border: 0.5px solid var(--pm-border);
+  border-radius: 14px;
   corner-shape: squircle;
   background: var(--pm-card);
-  box-shadow: 0 12px 32px rgba(0, 0, 0, 0.35);
+  box-shadow: 0 12px 32px rgba(0, 0, 0, 0.24);
+  transform-origin: top center;
 }
 .pm-device-menu-row {
   display: flex;
@@ -335,6 +358,7 @@
   color: var(--pm-text-4);
   font-size: calc(12px + var(--pm-fs));
 }
+/* Design System v3：首页唯一高对比主 CTA（与轻量化设备上下文条彻底拉开主次） */
 .pm-new-pill {
   display: flex;
   flex: none;
@@ -342,18 +366,24 @@
   justify-content: center;
   gap: 8px;
   height: 46px;
-  margin: 12px calc(14px + var(--pm-column-gutter)) 8px;
-  border: 1px solid var(--pm-border);
-  border-radius: var(--pm-r-lg);
+  margin: 10px calc(16px + var(--pm-column-gutter)) 8px;
+  border: 0;
+  border-radius: 14px;
   corner-shape: squircle;
-  background: var(--pm-pill);
-  color: var(--pm-pill-fg);
+  background: var(--pm-text-1);
+  color: var(--pm-page);
+  box-shadow: 0 1px 2px rgba(0, 0, 0, 0.1), 0 8px 18px -10px rgba(0, 0, 0, 0.28);
   font-size: calc(15px + var(--pm-fs));
-  font-weight: 550;
-  transition: background-color 140ms ease, transform 140ms ease;
+  font-weight: 600;
+  letter-spacing: -0.01em;
+  transition: opacity 140ms ease, transform 130ms cubic-bezier(0.32, 0.72, 0, 1), box-shadow 140ms ease;
 }
 .pm-new-pill:hover {
-  background: var(--pm-hover);
+  opacity: 0.92;
+}
+.pm-new-pill:active {
+  opacity: 0.86;
+  transform: scale(0.985);
 }
 /* 列表滚到底部安全区之下（不再垫一条实色底段）；滚动条同正文滚动区一样隐藏 */
 .pm-home-scroll {
@@ -378,10 +408,17 @@
   font-size: calc(12px + var(--pm-fs));
 }
 .pm-group {
-  margin-top: 16px;
+  margin-top: 18px;
 }
 .pm-group:first-child {
-  margin-top: 8px;
+  margin-top: 10px;
+}
+.pm-group[data-empty] {
+  margin-top: 4px;
+  opacity: 0.64;
+}
+.pm-group:not([data-empty]) + .pm-group[data-empty] {
+  margin-top: 16px;
 }
 .pm-group-head {
   display: flex;
@@ -571,9 +608,17 @@
   overflow: hidden;
   background: var(--pm-page);
 }
-.pm-swipe + .pm-swipe .pm-swipe-row::after,
-.pm-swipe + .pm-swipe {
-  border-top: 1px solid var(--pm-border);
+/* Design System v3：缩进发丝分隔线对齐标题左缘（x=41），不再通栏横切状态圆点 */
+.pm-swipe + .pm-swipe::before {
+  content: "";
+  position: absolute;
+  top: 0;
+  right: 20px;
+  left: 41px;
+  z-index: 3;
+  height: 0.5px;
+  background: var(--pm-border);
+  pointer-events: none;
 }
 .pm-swipe-actions {
   position: absolute;
@@ -808,34 +853,50 @@
 .pm-drawer-device {
   display: flex;
   align-items: center;
-  gap: 10px;
+  gap: 9px;
   width: 100%;
-  height: 48px;
+  height: 42px;
   padding: 0 12px;
-  border-radius: var(--pm-r-md);
+  border: 1px solid var(--pm-border);
+  border-radius: 12px;
   corner-shape: squircle;
-  background: var(--pm-pill);
-  color: var(--pm-text-1);
+  background: transparent;
+  color: var(--pm-text-2);
+  font-size: calc(14px + var(--pm-fs));
   text-align: left;
+  transition: background-color 140ms ease, transform 90ms cubic-bezier(0.2, 0, 0, 1);
+}
+.pm-drawer-device:active {
+  background: var(--pm-hover);
+  transform: scale(0.985);
 }
 .pm-drawer-device .pm-device-chevron {
   margin-left: auto;
+  color: var(--pm-text-4);
 }
+/* Primary drawer CTA: sole high-contrast focal button separated cleanly from device switcher */
 .pm-drawer-new {
   display: flex;
   align-items: center;
-  gap: 9px;
+  justify-content: center;
+  gap: 8px;
   width: 100%;
-  height: 48px;
+  height: 46px;
   margin-top: 10px;
-  padding: 0 12px;
-  border-radius: var(--pm-r-md);
+  padding: 0 14px;
+  border-radius: 13px;
   corner-shape: squircle;
-  background: var(--pm-pill);
-  color: var(--pm-pill-fg);
+  background: var(--sb-badge-bg, var(--pm-accent));
+  color: var(--sb-badge-fg, var(--pm-pill-fg));
   font-size: calc(15px + var(--pm-fs));
-  font-weight: 550;
-  text-align: left;
+  font-weight: 600;
+  text-align: center;
+  box-shadow: 0 2px 10px color-mix(in srgb, var(--sb-badge-bg, var(--pm-accent)) 24%, transparent);
+  transition: transform 90ms cubic-bezier(0.2, 0, 0, 1), opacity 140ms ease;
+}
+.pm-drawer-new:active {
+  transform: scale(0.98);
+  opacity: 0.92;
 }
 .pm-drawer-naive {
   display: flex;
@@ -1324,10 +1385,14 @@
 }
 
 @media (prefers-reduced-motion: reduce) {
+  .pm-topbar,
   .pm-swipe-row,
   .pm-device-strip,
-  .pm-new-pill {
+  .pm-new-pill,
+  .pm-list-page,
+  .pm-session-host {
     transition: none;
+    animation: none;
   }
 }
 
@@ -1341,11 +1406,32 @@
   height: 100%;
   background: var(--pm-page);
 }
+@keyframes pm-push-in {
+  from {
+    opacity: 0.45;
+    transform: translateX(16px);
+  }
+  to {
+    opacity: 1;
+    transform: translateX(0);
+  }
+}
+@keyframes pm-pop-in {
+  from {
+    opacity: 0.55;
+    transform: translateX(-10px);
+  }
+  to {
+    opacity: 1;
+    transform: translateX(0);
+  }
+}
 .pm-list-page {
   display: flex;
   flex-direction: column;
   flex: 1 1 auto;
   min-height: 0;
+  animation: pm-pop-in 200ms cubic-bezier(0.32, 0.72, 0, 1) both;
 }
 .pm-session-host {
   position: relative;
@@ -1354,6 +1440,7 @@
   flex: 1 1 auto;
   min-height: 0;
   overflow: hidden;
+  animation: pm-push-in 240ms cubic-bezier(0.32, 0.72, 0, 1) both;
 }
 /* 宽屏手机布局：会话列（正文 + 输入区）同列表限宽 640 居中；滚动区仍铺满 */
 .pm-session-host [data-pi-shell="phone"][data-pi-page="chat"] > [data-pi-dock],

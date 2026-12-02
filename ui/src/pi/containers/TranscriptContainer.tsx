@@ -275,8 +275,21 @@ export function TranscriptContainer(props: PiContainerProps & { extras?: PiSessi
         const ref = remoteImageRef(image)
         return ref ? loadMap[imageKey(ref)] : undefined
       },
+      quoteSelection: (selected) => {
+        const clean = selected.trim().slice(0, 1200)
+        if (!clean) return
+        const quoted = clean
+          .split(/\r?\n/)
+          .map((line) => `> ${line}`)
+          .join("\n")
+        const prev = relay.draft
+        const next = prev.trim() ? `${prev.trimEnd()}\n\n${quoted}\n\n` : `${quoted}\n\n`
+        relay.setDraft(next)
+        const input = document.querySelector<HTMLTextAreaElement>('[data-cw-id="pi-composer-input"]')
+        input?.focus()
+      },
     }),
-    [act, variant, roomId, lazySessionId, retryReady, sendText, notify, loadImage, loadMap, itemsRef, queueSendNow, queueCancel, runCommand, forkSessionFile, selectListedSession],
+    [act, variant, roomId, lazySessionId, retryReady, sendText, notify, loadImage, loadMap, itemsRef, queueSendNow, queueCancel, runCommand, forkSessionFile, selectListedSession, relay],
   )
 
   // 流顶一行：外壳的说明 + 本机记录 / 正在拉快照 + 补拉状态

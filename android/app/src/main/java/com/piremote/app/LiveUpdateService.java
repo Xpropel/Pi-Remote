@@ -27,7 +27,7 @@ import androidx.core.app.NotificationCompat;
  *
  * Top Fluid Cloud capsule:
  *   - Left: static pure-white "Pi" wordmark (`R.drawable.ic_stat_pi_word`)
- *   - Right: strictly English status word (`Working`, `Thinking`, `Running`, `Worked`, `Confirm`, `Failed`)
+ *   - Right: strictly English status word (`Working`, `Thinking`, `Running`, `Asking`, `Confirm`, `Worked`, `Failed`)
  *
  * Expanded Fluid Cloud card (4 clean semantic slots):
  *   - Row 1 (Main bold title): Active conversation title (`sessionTitle`)
@@ -141,6 +141,26 @@ public class LiveUpdateService extends Service {
         taskCompleted = 1;
         taskTotal = 3;
         postCurrentNotification(false);
+    };
+
+    private final Runnable demoAskingRunnable = () -> {
+        handler.removeCallbacks(elapsedRefreshRunnable);
+        phase = "asking";
+        currentPhase = phase;
+        chipBase = "Asking";
+        titleBase = "Question for you";
+        sessionTitle = "Say hello in one short sentence";
+        modelProvider = "deepseek";
+        modelId = "deepseek-v4.1-flash";
+        contextPercent = 26;
+        activeTask = null;
+        liveActivityText = "Should I deploy the release build to production?";
+        detailText = liveActivityText;
+        taskLines = null;
+        progress = -1;
+        taskCompleted = 0;
+        taskTotal = 0;
+        postCurrentNotification(true);
     };
 
     private final Runnable demoCompleteRunnable = () -> {
@@ -311,6 +331,7 @@ public class LiveUpdateService extends Service {
     private void cancelDemoCallbacks() {
         handler.removeCallbacks(demoThinkingRunnable);
         handler.removeCallbacks(demoRunningRunnable);
+        handler.removeCallbacks(demoAskingRunnable);
         handler.removeCallbacks(demoCompleteRunnable);
     }
 
@@ -326,6 +347,14 @@ public class LiveUpdateService extends Service {
             handler.removeCallbacks(autoDismissRunnable);
             handler.removeCallbacks(elapsedRefreshRunnable);
             cancelDemoCallbacks();
+            String demoPhase = intent != null ? intent.getStringExtra(EXTRA_PHASE) : null;
+            if ("asking".equalsIgnoreCase(demoPhase)) {
+                startedAtMs = System.currentTimeMillis() - 6000L;
+                finishedAtMs = 0L;
+                demoAskingRunnable.run();
+                handler.postDelayed(autoDismissRunnable, 15000L);
+                return START_NOT_STICKY;
+            }
             phase = "working";
             currentPhase = phase;
             chipBase = "Working";
@@ -350,7 +379,8 @@ public class LiveUpdateService extends Service {
             postCurrentNotification(true);
             handler.postDelayed(demoThinkingRunnable, 2800L);
             handler.postDelayed(demoRunningRunnable, 5600L);
-            handler.postDelayed(demoCompleteRunnable, 8400L);
+            handler.postDelayed(demoAskingRunnable, 8400L);
+            handler.postDelayed(demoCompleteRunnable, 11400L);
             return START_NOT_STICKY;
         }
 
@@ -541,7 +571,7 @@ public class LiveUpdateService extends Service {
             | (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M ? PendingIntent.FLAG_IMMUTABLE : 0);
         PendingIntent contentIntent = PendingIntent.getActivity(context, 1001, launchIntent, piFlags);
 
-        boolean active = isActiveWorkPhase(phase) || "waiting".equals(phase);
+        boolean active = isActiveWorkPhase(phase) || "waiting".equals(phase) || "asking".equals(phase);
 
         // Row 1 (Main bold title): strictly 1 single line with "..." ellipsis (never wraps)
         String rawTitle = (sessionTitle != null && !sessionTitle.isEmpty()) ? sessionTitle : title;
@@ -563,16 +593,16 @@ public class LiveUpdateService extends Service {
         if (activeTask != null && !activeTask.isEmpty()) {
             primaryWork = ellipsizeVisual(activeTask, 28f);
             if (!liveClean.isEmpty() && !liveClean.equals(activeTask)) {
-                secondaryDetail = ellipsizeVisual(liveClean, 30f);
+                secondaryDetail = ellipsizeMiddlePath(liveClean, 30f);
             }
         } else if (taskLines != null && taskLines.length > 0) {
             String picked = pickPrimaryTaskLine(taskLines);
             primaryWork = ellipsizeVisual(picked, 28f);
             if (!liveClean.isEmpty() && !liveClean.equals(picked)) {
-                secondaryDetail = ellipsizeVisual(liveClean, 30f);
+                secondaryDetail = ellipsizeMiddlePath(liveClean, 30f);
             }
         } else {
-            primaryWork = ellipsizeVisual(liveClean, 28f);
+            primaryWork = ellipsizeMiddlePath(liveClean, 28f);
         }
 
         // Compose ColorOS 17 card slots:
@@ -633,13 +663,17 @@ public class LiveUpdateService extends Service {
                 style.setStyledByProgress(true);
                 style.addProgressSegment(new Notification.ProgressStyle.Segment(100).setColor(Color.parseColor("#EF4444")));
                 style.setProgress(100);
+            } else if ("asking".equals(phase)) {
+                style.setStyledByProgress(true);
+                style.addProgressSegment(new Notification.ProgressStyle.Segment(100).setColor(Color.parseColor("#8B5CF6")));
+                style.setProgress(72);
             } else if ("waiting".equals(phase)) {
                 style.setStyledByProgress(true);
                 style.addProgressSegment(new Notification.ProgressStyle.Segment(100).setColor(Color.parseColor("#F59E0B")));
                 style.setProgress(65);
             } else if (progress >= 0 && progress <= 100 && taskTotal > 0) {
                 style.setStyledByProgress(true);
-                style.addProgressSegment(new Notification.ProgressStyle.Segment(100).setColor(Color.parseColor("#38BDF8")));
+                style.addProgressSegment(new Notification.ProgressStyle.Segment(100).setColor(Color.parseColor("#5B8DEF")));
                 addTaskPoints(style, taskCompleted, taskTotal, false);
                 style.setProgress(progress);
             } else {
@@ -672,6 +706,10 @@ public class LiveUpdateService extends Service {
             compat.setProgress(100, progress, false);
         } else if (isActiveWorkPhase(phase)) {
             compat.setProgress(0, 0, true);
+        } else if ("asking".equals(phase)) {
+            compat.setProgress(100, 72, false);
+        } else if ("waiting".equals(phase)) {
+            compat.setProgress(100, 65, false);
         } else if ("done".equals(phase)) {
             compat.setProgress(100, 100, false);
         }
@@ -691,9 +729,23 @@ public class LiveUpdateService extends Service {
             ? contextRingGlyph(contextPercent) + contextPercent + "%"
             : "";
         String dur = formatDurationShort(phase, startedAtMs, finishedAtMs);
-        String verbShort = "done".equals(phase) ? "Worked" : "error".equals(phase) ? "Failed" : "Working";
-        String elapsedFull = dur.isEmpty() ? "" : (verbShort + " for " + dur);
-        String elapsedMid = dur.isEmpty() ? "" : (verbShort + " " + dur);
+        String verbShort = "done".equals(phase)
+            ? "Worked"
+            : "error".equals(phase)
+                ? "Failed"
+                : "asking".equals(phase)
+                    ? "Asking"
+                    : "waiting".equals(phase)
+                        ? "Confirm"
+                        : "Working";
+        boolean userPromptPhase = "asking".equals(phase) || "waiting".equals(phase);
+        String elapsedFull = userPromptPhase
+            ? ("asking".equals(phase) ? "Reply needed" : "Confirm needed")
+            : (dur.isEmpty() ? "" : (verbShort + " for " + dur));
+        String elapsedMid = userPromptPhase
+            ? verbShort
+            : (dur.isEmpty() ? "" : (verbShort + " " + dur));
+        String elapsedCompact = userPromptPhase ? verbShort : dur;
 
         String rawModel = modelId == null ? "" : stripProviderPrefix(modelId);
         if (rawModel.isEmpty()) {
@@ -714,9 +766,9 @@ public class LiveUpdateService extends Service {
         String shortModel = compactModelId(rawModel, 14);
         String c3 = joinDot(shortModel, ring, elapsedMid);
         if (c3.length() <= 28) return c3;
-        String c4 = joinDot(compactModelId(rawModel, 15), ring, dur);
+        String c4 = joinDot(compactModelId(rawModel, 15), ring, elapsedCompact);
         if (c4.length() <= 28) return c4;
-        return joinDot(compactModelId(rawModel, 12), ring, dur);
+        return joinDot(compactModelId(rawModel, 12), ring, elapsedCompact);
     }
 
     private static String joinDot(String a, String b, String c) {
@@ -742,11 +794,64 @@ public class LiveUpdateService extends Service {
         return s;
     }
 
-    private static String compactModelId(String s, int maxLen) {
-        // Trim trailing date stamp (e.g. "-20250514" or "-1017") before hard truncating
+    static String compactModelId(String s, int maxLen) {
+        // Trim trailing date stamp (e.g. "-20250514" or "-1017"), then middle-truncate so
+        // critical version or speed suffixes (e.g. "-4-6", "-flash", "-fast") stay visible.
         String cleaned = s.replaceFirst("-\\d{4,8}$", "");
         if (cleaned.length() <= maxLen) return cleaned;
-        return cleaned.substring(0, Math.max(1, maxLen - 1)).trim() + "…";
+        if (maxLen <= 5) {
+            return cleaned.substring(0, Math.max(1, maxLen - 1)).trim() + "…";
+        }
+        int tailLen = Math.max(4, Math.min(7, (maxLen - 1) / 2));
+        int headLen = Math.max(2, maxLen - 1 - tailLen);
+        String head = cleaned.substring(0, headLen).replaceAll("[-_.\\s]+$", "");
+        String tail = cleaned.substring(cleaned.length() - tailLen).replaceAll("^[-_.\\s]+", "");
+        if (head.isEmpty() || tail.isEmpty()) {
+            return cleaned.substring(0, Math.max(1, maxLen - 1)).trim() + "…";
+        }
+        return head + "…" + tail;
+    }
+
+    /**
+     * Middle-truncate path-like activity snippets (e.g. "read · ui/src/.../PiModelMenu.tsx")
+     * so filenames stay visible on narrow Fluid Cloud rows; falls back to normal visual ellipsize.
+     */
+    private static String ellipsizeMiddlePath(@Nullable String raw, float maxUnits) {
+        if (raw == null) return "";
+        String cleaned = raw.replaceAll("[\\p{Cntrl}]+", " ").replaceAll("\\s+", " ").trim();
+        if (cleaned.isEmpty()) return "";
+        float total = 0f;
+        for (int i = 0; i < cleaned.length(); i++) {
+            total += charVisualUnits(cleaned.charAt(i));
+        }
+        if (total <= maxUnits) return cleaned;
+        int lastSlash = cleaned.lastIndexOf('/');
+        if (lastSlash > 3 && lastSlash < cleaned.length() - 2) {
+            String tail = cleaned.substring(lastSlash + 1);
+            float tailUnits = 0f;
+            for (int i = 0; i < tail.length(); i++) {
+                tailUnits += charVisualUnits(tail.charAt(i));
+            }
+            if (tailUnits + 6f <= maxUnits) {
+                float headBudget = maxUnits - tailUnits - 2.6f;
+                float acc = 0f;
+                int cut = 0;
+                for (int i = 0; i < lastSlash; i++) {
+                    float w = charVisualUnits(cleaned.charAt(i));
+                    if (acc + w > headBudget) break;
+                    acc += w;
+                    cut = i + 1;
+                }
+                String head = cleaned.substring(0, Math.max(1, cut)).trim();
+                while (head.endsWith("/") || head.endsWith("·") || head.endsWith("-")) {
+                    head = head.substring(0, head.length() - 1).trim();
+                }
+                if (!head.isEmpty()) {
+                    return head + "/…/" + tail;
+                }
+            }
+        }
+        return ellipsizeVisual(cleaned, maxUnits);
     }
 
     private static String contextRingGlyph(int pct) {
@@ -820,6 +925,7 @@ public class LiveUpdateService extends Service {
     private static int accentColorFor(String p) {
         if ("done".equals(p)) return Color.parseColor("#22C55E");
         if ("error".equals(p)) return Color.parseColor("#EF4444");
+        if ("asking".equals(p)) return Color.parseColor("#8B5CF6");
         if ("waiting".equals(p)) return Color.parseColor("#F59E0B");
         // Proven on ColorOS 17: dark obsidian accent triggers crisp pure-white rendering of
         // the left "Pi" wordmark on the black Fluid Cloud capsule without contrast-darkening.
@@ -832,6 +938,7 @@ public class LiveUpdateService extends Service {
             case "working": return "working";
             case "thinking": return "thinking";
             case "running": return "running";
+            case "asking": return "asking";
             case "waiting": return "waiting";
             case "done": return "done";
             case "error": return "error";
@@ -939,6 +1046,7 @@ public class LiveUpdateService extends Service {
         switch (p) {
             case "thinking": return "Thinking";
             case "running": return "Running";
+            case "asking": return "Asking";
             case "waiting": return "Confirm";
             case "done": return "Worked";
             case "error": return "Failed";
@@ -950,6 +1058,7 @@ public class LiveUpdateService extends Service {
         switch (p) {
             case "thinking": return "Thinking";
             case "running": return "Running";
+            case "asking": return "Question for you";
             case "waiting": return "Action required";
             case "done": return "Worked";
             case "error": return "Failed";
@@ -961,6 +1070,7 @@ public class LiveUpdateService extends Service {
         switch (p) {
             case "thinking": return "Reasoning";
             case "running": return "Running script";
+            case "asking": return "Tap to reply in Pi-Remote";
             case "waiting": return "Tap to confirm in Pi-Remote";
             case "done": return "Response ready · Tap to view";
             case "error": return "Tap to inspect error";

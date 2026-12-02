@@ -1,6 +1,7 @@
 import { useState, type KeyboardEvent } from "react"
 import { ChangesSummaryRow, DiffFileRow, DiffFileSection, DiffStat, type DiffRow } from "@/components/kit"
 import { cn } from "@/lib/utils"
+import { hapticSelection } from "@/platform/haptics"
 import { langOf } from "./PiDiffCard"
 import { T_ERROR, T_SECONDARY, TOUCH_44_CHILD_BUTTON } from "./styles"
 
@@ -64,6 +65,7 @@ export function PiChangesPane({ files, total, variant, openPaths, unloaded, onOp
   const isOpen = (path: string) => toggled[path] ?? defaultOpenSet.has(path)
   const allOpen = files.length > 0 && files.every((f) => isOpen(f.path))
   const toggleAll = () => {
+    hapticSelection()
     const next = !allOpen
     const nextMap: Record<string, boolean> = {}
     for (const f of files) nextMap[f.path] = next
@@ -88,7 +90,7 @@ export function PiChangesPane({ files, total, variant, openPaths, unloaded, onOp
         <DiffStat
           added={total.added}
           removed={total.removed}
-          className={cn("font-(--cw-weight-semibold)", phone ? "text-[17px]" : "text-(length:--cw-text-lg)")}
+          className={cn("pi-tabular font-(--cw-weight-semibold)", phone ? "text-[17px]" : "text-(length:--cw-text-lg)")}
         />
       </div>
       <ChangesSummaryRow
@@ -125,8 +127,14 @@ export function PiChangesPane({ files, total, variant, openPaths, unloaded, onOp
               revert={false}
               checkbox={false}
               open
-              onOpenChange={(next) => setToggled((prev) => ({ ...prev, [f.path]: next }))}
-              onOpen={onOpenFile ? () => onOpenFile(f.path) : undefined}
+              onOpenChange={(next) => {
+                hapticSelection()
+                setToggled((prev) => ({ ...prev, [f.path]: next }))
+              }}
+              onOpen={onOpenFile ? () => {
+                hapticSelection()
+                onOpenFile(f.path)
+              } : undefined}
               labels={FILE_LABELS}
               // 手机：文件行高 44，Open file ↗ 视觉 16、点击区 44×44（B3）
               headerClassName={phone ? cn("h-11", TOUCH_44_CHILD_BUTTON) : undefined}
@@ -144,7 +152,10 @@ export function PiChangesPane({ files, total, variant, openPaths, unloaded, onOp
               role="button"
               tabIndex={0}
               aria-expanded={false}
-              onClick={() => setToggled((prev) => ({ ...prev, [f.path]: true }))}
+              onClick={() => {
+                hapticSelection()
+                setToggled((prev) => ({ ...prev, [f.path]: true }))
+              }}
               onKeyDown={(e: KeyboardEvent<HTMLDivElement>) => {
                 if (e.target !== e.currentTarget) return
                 if (e.key === "Enter" || e.key === " ") {

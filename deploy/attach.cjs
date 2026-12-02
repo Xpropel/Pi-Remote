@@ -208,6 +208,7 @@ const {
   attachLoadPiModule,
   attachProjectRegistryModel,
   attachReadDefaultModel,
+  attachReadThinkingSettings,
   attachAvailableThinkingLevels,
   attachGetAvailableModelsFallback,
   attachGetProviderAuthFallback,
@@ -2679,10 +2680,12 @@ class AttachController {
         if (!availMap.has(key)) availMap.set(key, proj);
       }
       const defaultModel = attachReadDefaultModel(dir) || fb.defaultModel || null;
+      const thinkingPrefs = attachReadThinkingSettings(dir);
       return {
         models: Array.from(allMap.values()),
         available: Array.from(availMap.values()),
         ...(defaultModel ? { defaultModel } : {}),
+        ...thinkingPrefs,
       };
     });
   }

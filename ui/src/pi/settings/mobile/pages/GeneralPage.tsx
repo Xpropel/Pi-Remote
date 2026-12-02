@@ -19,7 +19,7 @@ import { isNativeApp, readActiveRelayUrl, relayDisplayHostFromUrl, relayHttpBase
 import { switchDisplayStateOf } from "@/pi/model/switchSync"
 import type { PiApprovalGateTier } from "@/pi/model/prefs"
 import { useSettings } from "../../SettingsContext.tsx"
-import { SettingsHoverTitle, SettingsShortcutCapture } from "../../ui.tsx"
+import { SettingsShortcutCapture } from "../../ui.tsx"
 import type { SettingsDeliveryMode, SettingsSendKey, SettingsStartView } from "../../types.ts"
 import {
   autoResizeImagesPatch,
@@ -36,6 +36,7 @@ import { settingsPiRestartBannerOf } from "../../pages/settingsPiRestart.ts"
 import { settingsPiUpdateRowOf } from "../../pages/settingsPiUpdate.ts"
 import { SettingsPiRestartDialog, useSettingsPiRestart } from "../../pages/useSettingsPiRestart.tsx"
 import { SettingsPiUpdateDialog, useSettingsPiUpdate } from "../../pages/useSettingsPiUpdate.tsx"
+import { MobileSttSettingsRows } from "../../pages/SttSection.tsx"
 import {
   MobileActionBar,
   MobileActionButton,
@@ -54,10 +55,10 @@ import {
 } from "../atoms.tsx"
 
 const START_VIEW_OPTIONS = [
-  { value: "last", title: "上次会话" },
-  { value: "list", title: "会话列表" },
-  { value: "hub", title: "设备选择页" },
-] as const satisfies readonly { value: SettingsStartView; title: string }[]
+  { value: "last", label: "上次会话" },
+  { value: "list", label: "会话列表" },
+  { value: "hub", label: "设备选择" },
+] as const satisfies readonly { value: SettingsStartView; label: string }[]
 
 const SEND_KEY_OPTIONS = [
   { value: "enter", label: "Enter 发送" },
@@ -71,9 +72,9 @@ const AUTO_ARCHIVE_OPTIONS = [
 ] as const
 
 const DELIVERY_OPTIONS = [
-  { value: "one-at-a-time", title: "逐条发送" },
-  { value: "all", title: "全部一起" },
-] as const satisfies readonly { value: SettingsDeliveryMode; title: string }[]
+  { value: "one-at-a-time", label: "逐条发送" },
+  { value: "all", label: "全部一起" },
+] as const satisfies readonly { value: SettingsDeliveryMode; label: string }[]
 
 const APPROVAL_TIER_OPTIONS = [
   { value: "high-risk", title: "只问高危操作" },
@@ -158,14 +159,12 @@ export function GeneralPage() {
   return (
     <MobilePageBody page="general">
       <MobileGroup label="启动与导航">
-        <MobileField title="打开时进入">
-          <MobileOptionList
-            label="打开时进入"
-            value={prefs.startView}
-            options={START_VIEW_OPTIONS}
-            onChange={(value) => act.setPref("startView", value)}
-          />
-        </MobileField>
+        <MobileField
+          title="打开时进入"
+          value={prefs.startView}
+          options={START_VIEW_OPTIONS}
+          onChange={(value) => act.setPref("startView", value)}
+        />
         {!native && (
           <MobileSwitchRow
             title="侧边栏常驻搜索框"
@@ -201,38 +200,26 @@ export function GeneralPage() {
           options={AUTO_ARCHIVE_OPTIONS}
           onChange={(value) => act.setPref("autoArchive", value)}
         />
-        <div className="sm-pad">
-          <div className="sm-field-title">
-            <SettingsHoverTitle tooltip="模型生成期间发送新消息时的投递策略（逐条插入或合并发送）；写入设备 settings.json，重启 Pi 后生效。">
-              插话消息投递
-            </SettingsHoverTitle>
-          </div>
-          <MobileOptionList
-            label="插话消息投递"
-            value={steering}
-            options={DELIVERY_OPTIONS}
-            disabled={writeDisabled}
-            onChange={(value) => {
-              void writer.save("steeringMode", steeringModePatch(value))
-            }}
-          />
-        </div>
-        <div className="sm-pad">
-          <div className="sm-field-title">
-            <SettingsHoverTitle tooltip="模型本轮生成结束后排队消息的投递策略；写入设备 settings.json，重启 Pi 后生效。">
-              收尾消息投递
-            </SettingsHoverTitle>
-          </div>
-          <MobileOptionList
-            label="收尾消息投递"
-            value={followUp}
-            options={DELIVERY_OPTIONS}
-            disabled={writeDisabled}
-            onChange={(value) => {
-              void writer.save("followUpMode", followUpModePatch(value))
-            }}
-          />
-        </div>
+        <MobileField
+          title="插话消息投递"
+          tooltip="模型生成期间发送新消息时的投递策略（逐条插入或合并发送）；写入设备 settings.json，重启 Pi 后生效。"
+          value={steering ?? undefined}
+          options={DELIVERY_OPTIONS}
+          disabled={writeDisabled}
+          onChange={(value) => {
+            void writer.save("steeringMode", steeringModePatch(value))
+          }}
+        />
+        <MobileField
+          title="收尾消息投递"
+          tooltip="模型本轮生成结束后排队消息的投递策略；写入设备 settings.json，重启 Pi 后生效。"
+          value={followUp ?? undefined}
+          options={DELIVERY_OPTIONS}
+          disabled={writeDisabled}
+          onChange={(value) => {
+            void writer.save("followUpMode", followUpModePatch(value))
+          }}
+        />
         <MobileSwitchRow
           title="发送图片前自动缩小"
           tooltip="发送前将超尺寸图片等比压缩至 2000px 以内以降低上下文占用；写入设备 settings.json，重启 Pi 后生效。"
@@ -343,6 +330,7 @@ export function GeneralPage() {
             />
           </MobileRow>
         )}
+        <MobileSttSettingsRows />
       </MobileGroup>
 
       <MobileGroup label="中转服务器">

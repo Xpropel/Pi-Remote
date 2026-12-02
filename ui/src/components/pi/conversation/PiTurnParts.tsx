@@ -4,6 +4,7 @@ import { usePiStatic } from "@/components/pi/shared/layers"
 import { Check, Copy, Ellipsis, GitFork, ImageOff, RotateCcw, Smartphone } from "@/components/kit/icons"
 import { cn } from "@/lib/utils"
 import { piBytes } from "@/components/pi/shared/format"
+import { hapticSelection, hapticSuccess } from "@/platform/haptics"
 import { compressedImageText, remoteImageRef } from "@/conversation/remoteImage"
 import { piImageSrcOf, usePiTranscriptActions } from "./actions"
 import { PI_COPIED_MS } from "./clipboard"
@@ -319,18 +320,26 @@ export function PiReplyActions({
       ? () => {
           void copyReply(item).then((ok) => {
             if (!ok) return
+            hapticSuccess()
             setCopiedNow(true)
             window.clearTimeout(timer.current)
             timer.current = window.setTimeout(() => setCopiedNow(false), PI_COPIED_MS)
           })
         }
       : undefined
-  const onRegenerate = actions?.regenerate
+  const regenerate = actions?.regenerate
+  const onRegenerate = regenerate
+    ? () => {
+        hapticSelection()
+        regenerate()
+      }
+    : undefined
   const forkReply = actions?.forkReply
   const onFork =
     !isStatic && forkReply && item
       ? () => {
           if (forking) return
+          hapticSelection()
           setForking(true)
           void Promise.resolve(forkReply(item)).finally(() => setForking(false))
         }
@@ -378,7 +387,7 @@ export function PiReplyActions({
         {retry && <GhostIconButton size="sm" label="Regenerate" icon={<RotateCcw />} className={btn} onClick={onRegenerate} />}
         {isStatic && <GhostIconButton size="sm" label="More" icon={<Ellipsis />} className={btn} />}
       </div>
-      {meta ? <span className={cn(phone ? "ml-0.5" : "ml-1.5", "truncate text-(length:--cw-text-sm) leading-(--cw-leading-sm)", T_SECONDARY)}>{meta}</span> : null}
+      {meta ? <span className={cn(phone ? "ml-0.5" : "ml-1.5", "pi-tabular truncate text-(length:--cw-text-sm) leading-(--cw-leading-sm)", T_SECONDARY)}>{meta}</span> : null}
     </div>
   )
 }

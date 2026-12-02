@@ -9,6 +9,7 @@
  */
 import type { ReactNode } from "react"
 import { Check, ChevronRight } from "lucide-react"
+import { hapticSelection } from "@/platform/haptics"
 import { settingsItemInert, type SettingsItemStatus } from "../types.ts"
 import { SettingsHoverTitle, SettingsStatusBadge, SettingsStatusDot } from "../ui.tsx"
 
@@ -345,7 +346,10 @@ export function MobileSwitch({
       disabled={disabled}
       className={checked ? "sm-switch is-on" : "sm-switch"}
       onClick={() => {
-        if (!disabled) onChange?.(!checked)
+        if (!disabled) {
+          hapticSelection()
+          onChange?.(!checked)
+        }
       }}
     >
       <span className="sm-switch-track" aria-hidden="true">
@@ -392,7 +396,10 @@ export function MobileSegmented<T extends string>({
             disabled={off}
             className={on ? "sm-segment is-on" : "sm-segment"}
             onClick={() => {
-              if (!off && !on) onChange?.(option.value)
+              if (!off && !on) {
+                hapticSelection()
+                onChange?.(option.value)
+              }
             }}
           >
             {option.label}
@@ -488,7 +495,10 @@ export function MobileOptionList<T extends string>({
             disabled={off}
             className={on ? "sm-option is-on" : "sm-option"}
             onClick={() => {
-              if (!off && !on) onChange?.(option.value)
+              if (!off && !on) {
+                hapticSelection()
+                onChange?.(option.value)
+              }
             }}
           >
             <span className="sm-option-copy">

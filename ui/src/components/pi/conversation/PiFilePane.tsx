@@ -3,7 +3,9 @@ import { GhostIconButton, MenuSearch, SyntaxTokens, tokenizeLines } from "@/comp
 import { Check, ChevronRight, ClipboardCopy, Code2, Copy, Download, Eye, FileText, FolderOpen, RefreshCw } from "@/components/kit/icons"
 import { cn } from "@/lib/utils"
 import { piBaseName, piBytes } from "@/components/pi/shared/format"
+import { PiSegmentedControl } from "@/components/pi/shared/PiSegmentedControl"
 import { PiSpinner } from "@/components/pi/shared/PiSpinner"
+import { hapticSelection, hapticSuccess } from "@/platform/haptics"
 import { fileLangLabelOf, highlightLangOfPath, highlightRouteOf } from "@/pi/model/highlight"
 import { resolveRelativeFilePath } from "@/shell/filePreview"
 import { PiTranscriptActionsContext, type PiTranscriptActions } from "./actions"
@@ -165,6 +167,7 @@ export function PiFileToolbar({
     if (!text) return
     void piCopyText(text).then((ok) => {
       if (!ok) return
+      hapticSuccess()
       if (which === "path") {
         setCopiedPath(true)
         window.clearTimeout(pathTimerRef.current)
@@ -191,34 +194,91 @@ export function PiFileToolbar({
         <nav
           aria-label="文件路径"
           className={cn(
-            "flex min-w-0 flex-1 items-center whitespace-nowrap",
-            phone ? "overflow-x-auto text-(length:--cw-text-md) [scrollbar-width:none] [&::-webkit-scrollbar]:hidden" : "overflow-hidden text-(length:--cw-text-sm)",
+            "flex min-w-0 flex-1 items-center overflow-hidden whitespace-nowrap",
+            phone ? "text-(length:--cw-text-md)" : "text-(length:--cw-text-sm)",
           )}
         >
-          {segments.map((seg, i) => {
-            const last = i === segments.length - 1
+          {(() => {
+            const parents = segments.slice(0, -1)
+            const fileName = segments[segments.length - 1] ?? file.path
+            const compactParents =
+              parents.length > 2
+                ? [
+                    { label: parents[0], pathPrefix: parents[0] },
+                    { label: "…", pathPrefix: "" },
+                    { label: parents[parents.length - 1], pathPrefix: parents.join("/") },
+                  ]
+                : parents.map((seg, idx) => ({ label: seg, pathPrefix: parents.slice(0, idx + 1).join("/") }))
             return (
-              <Fragment key={i}>
-                {i > 0 && <ChevronRight aria-hidden size={12} strokeWidth={1.5} className="mx-0.5 shrink-0 text-(--cw-text-4)" />}
-                <span aria-current={last ? "page" : undefined} className={cn(last ? "text-(--cw-text)" : T_SECONDARY, last && !phone && "truncate")}>
-                  {seg}
+              <>
+                {compactParents.length > 0 && (
+                  <span className="flex min-w-0 shrink items-center overflow-hidden">
+                    {compactParents.map((item, idx) => (
+                      <Fragment key={`${item.label}-${idx}`}>
+                        {idx > 0 && <ChevronRight aria-hidden size={12} strokeWidth={1.5} className="mx-0.5 shrink-0 text-(--cw-text-4)" />}
+                        {item.pathPrefix && onOpenPath ? (
+                          <button
+                            type="button"
+                            onClick={() => {
+                              setOpenForm(true)
+                              setDraftPath(`${item.pathPrefix}/`)
+                            }}
+                            className={cn("min-w-0 truncate bg-transparent p-0 transition-colors hover:text-(--cw-text)", T_SECONDARY)}
+                          >
+                            {item.label}
+                          </button>
+                        ) : (
+                          <span className={cn("min-w-0 truncate", T_SECONDARY)}>{item.label}</span>
+                        )}
+                      </Fragment>
+                    ))}
+                    <ChevronRight aria-hidden size={12} strokeWidth={1.5} className="mx-0.5 shrink-0 text-(--cw-text-4)" />
+                  </span>
+                )}
+                {/* Filename is shrink-0 so AGENTS.md / deep file names are NEVER truncated to AGEN */}
+                <span
+                  aria-current="page"
+                  title={file.path}
+                  className="shrink-0 font-medium text-(--cw-text)"
+                >
+                  {fileName}
                 </span>
-              </Fragment>
+              </>
             )
-          })}
+          })()}
         </nav>
-        {!phone && <span className={cn("mr-1 shrink-0 text-(length:--cw-text-sm)", T_SECONDARY)}>{meta}</span>}
+        {!phone && <span className={cn("pi-tabular mr-1 shrink-0 text-(length:--cw-text-sm)", T_SECONDARY)}>{meta}</span>}
         <span className={cn("flex shrink-0 items-center", phone ? "gap-2" : "gap-1")}>
           {onToggleMarkdownPreview && !binary && (
-            <GhostIconButton
-              data-cw-id="pi-file-markdown-toggle"
-              aria-pressed={markdownPreview}
-              label={markdownPreview ? "查看源码" : "预览 Markdown"}
-              title={markdownPreview ? "查看源码" : "预览 Markdown"}
-              icon={markdownPreview ? <Code2 /> : <Eye />}
-              className={cn(phone && TOOLBAR_TOUCH, markdownPreview && "text-(--cw-blue) hover:text-(--cw-blue)")}
-              onClick={onToggleMarkdownPreview}
-            />
+            phone ? (
+              <GhostIconButton
+                data-cw-id="pi-file-markdown-toggle"
+                aria-pressed={markdownPreview}
+                label={markdownPreview ? "查看源码" : "预览 Markdown"}
+                title={markdownPreview ? "查看源码" : "预览 Markdown"}
+                icon={markdownPreview ? <Code2 /> : <Eye />}
+                className={cn(TOOLBAR_TOUCH, markdownPreview && "text-(--cw-blue) hover:text-(--cw-blue)")}
+                onClick={() => {
+                  hapticSelection()
+                  onToggleMarkdownPreview()
+                }}
+              />
+            ) : (
+              <span data-cw-id="pi-file-markdown-toggle" className="mr-0.5 inline-flex">
+                <PiSegmentedControl
+                  ariaLabel="预览模式"
+                  size="sm"
+                  value={markdownPreview ? "preview" : "source"}
+                  onChange={(next) => {
+                    if ((next === "preview") !== Boolean(markdownPreview)) onToggleMarkdownPreview()
+                  }}
+                  options={[
+                    { value: "preview", label: "预览" },
+                    { value: "source", label: "源码" },
+                  ]}
+                />
+              </span>
+            )
           )}
           {onRefresh && (
             <GhostIconButton
@@ -316,7 +376,54 @@ export function PiFileToolbar({
           </button>
         </form>
       )}
-      {phone && <div className={cn("px-4 pt-2 text-(length:--cw-text-sm)", T_SECONDARY)}>{meta}</div>}
+      {phone && (
+        <div className="flex items-center justify-between gap-2 px-4 pt-2 pb-1">
+          <span className={cn("text-(length:--cw-text-sm) tabular-nums", T_SECONDARY)}>{meta}</span>
+          {onToggleMarkdownPreview && !binary && (
+            <div
+              role="tablist"
+              aria-label="预览模式"
+              data-cw-id="pi-file-markdown-seg"
+              className="inline-flex shrink-0 items-center rounded-[10px] border border-(--cw-divider-soft) bg-(--cw-chip-bg) p-[2px]"
+            >
+              <button
+                type="button"
+                role="tab"
+                aria-selected={!markdownPreview}
+                onClick={() => {
+                  if (markdownPreview) {
+                    hapticSelection()
+                    onToggleMarkdownPreview()
+                  }
+                }}
+                className={cn(
+                  "h-6 rounded-[8px] px-2.5 text-[12px] font-medium transition-colors",
+                  !markdownPreview ? "bg-(--cw-surface) text-(--cw-text) shadow-(--cw-shadow-card)" : "text-(--cw-pi-text-secondary)",
+                )}
+              >
+                源码
+              </button>
+              <button
+                type="button"
+                role="tab"
+                aria-selected={!!markdownPreview}
+                onClick={() => {
+                  if (!markdownPreview) {
+                    hapticSelection()
+                    onToggleMarkdownPreview()
+                  }
+                }}
+                className={cn(
+                  "h-6 rounded-[8px] px-2.5 text-[12px] font-medium transition-colors",
+                  markdownPreview ? "bg-(--cw-surface) text-(--cw-text) shadow-(--cw-shadow-card)" : "text-(--cw-pi-text-secondary)",
+                )}
+              >
+                预览
+              </button>
+            </div>
+          )}
+        </div>
+      )}
     </div>
   )
 }

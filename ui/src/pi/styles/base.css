@@ -37,3 +37,66 @@
     height: 100vh !important;
   }
 }
+
+/* ---------- Design System 2.0 Typography, Hairline, Edge Fade & Tactile Helpers ---------- */
+.pi-tnum {
+  font-variant-numeric: tabular-nums;
+}
+
+.pi-balance {
+  text-wrap: balance;
+}
+
+.pi-hairline {
+  border: 0.5px solid var(--cw-pi-hairline, var(--cw-border));
+}
+
+.pi-hairline-b {
+  border-bottom: 0.5px solid var(--cw-pi-hairline, var(--cw-divider));
+}
+
+.pi-hairline-t {
+  border-top: 0.5px solid var(--cw-pi-hairline, var(--cw-divider));
+}
+
+.pi-edge-fade-y {
+  mask-image: var(--cw-pi-edge-fade-y);
+  -webkit-mask-image: var(--cw-pi-edge-fade-y);
+}
+
+.pi-edge-fade-x {
+  mask-image: var(--cw-pi-edge-fade-x);
+  -webkit-mask-image: var(--cw-pi-edge-fade-x);
+}
+
+.pi-press {
+  transition: transform 90ms cubic-bezier(0.2, 0, 0, 1), background-color 140ms ease, border-color 140ms ease, box-shadow 160ms ease;
+}
+
+.pi-press:active:not(:disabled) {
+  transform: scale(0.98);
+}
+
+.pi-optical-up {
+  transform: translateY(-0.5px);
+}
+
+@keyframes pi-undo-countdown {
+  from {
+    transform: scaleX(1);
+  }
+  to {
+    transform: scaleX(0);
+  }
+}
+
+/* Expand hit target to >=44x44px while preserving slender icon visual footprint */
+.pi-touch-hit {
+  position: relative;
+}
+
+.pi-touch-hit::after {
+  content: "";
+  position: absolute;
+  inset: -6px;
+}

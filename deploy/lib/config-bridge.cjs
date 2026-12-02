@@ -449,6 +449,8 @@ function attachProjectRegistryModel(m) {
   };
   if (m.cost !== undefined) proj.cost = m.cost;
   if (m.type !== undefined) proj.type = m.type;
+  if (typeof m.fast === "boolean") proj.fast = m.fast;
+  if (typeof m.serviceTier === "string" && m.serviceTier) proj.serviceTier = m.serviceTier;
   return proj;
 }
 
@@ -457,6 +459,24 @@ function attachReadDefaultModel(agentDir) {
   const defProv = typeof settings.defaultProvider === "string" && settings.defaultProvider.trim() ? settings.defaultProvider.trim() : "";
   const defModel = typeof settings.defaultModel === "string" && settings.defaultModel.trim() ? settings.defaultModel.trim() : "";
   return defProv && defModel ? { provider: defProv, id: defModel, modelId: defModel } : null;
+}
+
+function attachReadThinkingSettings(agentDir) {
+  const settings = attachReadJsonObjectFile(path.join(agentDir, "settings.json"), "settings.json").data;
+  const out = {};
+  if (typeof settings.defaultThinkingLevel === "string" && settings.defaultThinkingLevel.trim()) {
+    out.defaultThinkingLevel = settings.defaultThinkingLevel.trim();
+  }
+  if (attachIsObject(settings.modelThinkingLevels)) {
+    const clean = {};
+    for (const [k, v] of Object.entries(settings.modelThinkingLevels)) {
+      if (typeof k === "string" && k.trim() && typeof v === "string" && v.trim()) {
+        clean[k.trim()] = v.trim();
+      }
+    }
+    if (Object.keys(clean).length) out.modelThinkingLevels = clean;
+  }
+  return out;
 }
 
 function attachAvailableThinkingLevels(model) {
@@ -476,6 +496,7 @@ function attachGetAvailableModelsFallback(agentDir) {
   const modelsData = attachReadJsonObjectFile(path.join(agentDir, "models.json"), "models.json").data;
   const authData = attachReadJsonObjectFile(path.join(agentDir, "auth.json"), "auth.json").data;
   const defaultModel = attachReadDefaultModel(agentDir);
+  const thinkingPrefs = attachReadThinkingSettings(agentDir);
   const providers = attachIsObject(modelsData.providers) ? modelsData.providers : {};
   const models = [];
   const available = [];
@@ -504,6 +525,7 @@ function attachGetAvailableModelsFallback(agentDir) {
     models,
     available,
     ...(defaultModel ? { defaultModel } : {}),
+    ...thinkingPrefs,
   };
 }
 
@@ -1230,6 +1252,7 @@ module.exports = {
   attachLoadPiModule,
   attachProjectRegistryModel,
   attachReadDefaultModel,
+  attachReadThinkingSettings,
   attachAvailableThinkingLevels,
   attachGetAvailableModelsFallback,
   attachGetProviderAuthFallback,

@@ -2305,7 +2305,7 @@ export function makeObserveMethod(ui: any, orig: any, name: string): any {
  *  （本通道既有契约为 {provider, modelId, name}，别名保证两种读法都能用）。 */
 export function toModel(m: any): any {
   if (!m) return null;
-  return {
+  const out: any = {
     id: m.id,
     name: m.name,
     api: m.api,
@@ -2319,6 +2319,9 @@ export function toModel(m: any): any {
     type: m.type,
     modelId: m.modelId || m.id,
   };
+  if (typeof m.fast === "boolean") out.fast = m.fast;
+  if (typeof m.serviceTier === "string" && m.serviceTier) out.serviceTier = m.serviceTier;
+  return out;
 }
 
 /** 没有当前模型时回退的基础档（不含需显式开通的 xhigh/max）。 */
@@ -11160,11 +11163,44 @@ export function bridge_DefaultModelSetting(bridge: any): any {
   return { provider: trimmedProvider, id: trimmedModelId };
 }
 
+/** Read defaultThinkingLevel and per-model modelThinkingLevels from settings (disk if newer, else running settings). */
+function readThinkingSettings(bridge: any): { defaultThinkingLevel?: string; modelThinkingLevels?: Record<string, string> } {
+  let rawDefault: unknown = bridge._settingOr("defaultThinkingLevel", null);
+  let rawMap: unknown = bridge._settingOr("modelThinkingLevels", null);
+  try {
+    const fp = settingsFilePath();
+    if (fp && fs.existsSync(fp)) {
+      const st = fs.statSync(fp);
+      const startedAt = typeof bridge._startedAt === "number" ? bridge._startedAt : Infinity;
+      if (st.mtimeMs > startedAt || (rawDefault == null && rawMap == null)) {
+        const disk = settingsReadFile(fp).settings || {};
+        if (typeof disk.defaultThinkingLevel === "string" && disk.defaultThinkingLevel.trim()) rawDefault = disk.defaultThinkingLevel;
+        if (disk.modelThinkingLevels && typeof disk.modelThinkingLevels === "object" && !Array.isArray(disk.modelThinkingLevels)) {
+          rawMap = disk.modelThinkingLevels;
+        }
+      }
+    }
+  } catch {}
+  const out: { defaultThinkingLevel?: string; modelThinkingLevels?: Record<string, string> } = {};
+  if (typeof rawDefault === "string" && rawDefault.trim()) out.defaultThinkingLevel = rawDefault.trim();
+  if (rawMap && typeof rawMap === "object" && !Array.isArray(rawMap)) {
+    const clean: Record<string, string> = {};
+    for (const [k, v] of Object.entries(rawMap as Record<string, unknown>)) {
+      if (typeof k === "string" && k.trim() && typeof v === "string" && v.trim()) {
+        clean[k.trim()] = v.trim();
+      }
+    }
+    if (Object.keys(clean).length) out.modelThinkingLevels = clean;
+  }
+  return out;
+}
+
 export function bridgeCmdGetModels(bridge: any) {
   // 官方入口：ctx.modelRegistry（extensions.md：model runtime 由 host 拥有）。
   // 方法名以实测为准（probe7）：modelRegistry 上没有 getAvailableModels，可用的是 getAll/getAvailable。
   // 顺序对齐 RPC get_available_models 的语义：先 getAll 全量，再 getAvailable；都不可用才回退读 models.json。
   const defaultModel = bridge._defaultModelSetting();
+  const thinkingPrefs = readThinkingSettings(bridge);
   const mr = bridge.ctx && bridge.ctx.modelRegistry;
   for (const fn of ["getAll", "getAvailable", "getAvailableModels"]) {
     if (mr && typeof mr[fn] === "function") {
@@ -11173,6 +11209,7 @@ export function bridgeCmdGetModels(bridge: any) {
         if (Array.isArray(list) && list.length) {
           return {
             ...(defaultModel ? { defaultModel } : {}),
+            ...thinkingPrefs,
             models: list.map(toModel),
           // available = 认证可用（getAvailable）——告诉前端哪些真能切（[探针 probe12]：
           // setModel 对未认证模型返回 false，pi 自己的 /model 也不会列出来）
@@ -11202,7 +11239,7 @@ export function bridgeCmdGetModels(bridge: any) {
   try {
     const agentDir = process.env.PI_CODING_AGENT_DIR || path.join(os.homedir(), ".pi", "agent");
     const modelsPath = path.join(agentDir, "models.json");
-    if (!fs.existsSync(modelsPath)) return { models: [], ...(defaultModel ? { defaultModel } : {}) };
+    if (!fs.existsSync(modelsPath)) return { models: [], ...(defaultModel ? { defaultModel } : {}), ...thinkingPrefs };
     const raw = JSON.parse(fs.readFileSync(modelsPath, "utf8"));
     const out = [];
     const providers = (raw && raw.providers) || {};
@@ -11210,9 +11247,9 @@ export function bridgeCmdGetModels(bridge: any) {
       const models = (cfg && cfg.models) || [];
       for (const m of models) out.push(toModel({ provider, ...m }));
     }
-    return { models: out, ...(defaultModel ? { defaultModel } : {}) };
+    return { models: out, ...(defaultModel ? { defaultModel } : {}), ...thinkingPrefs };
   } catch (e) {
-    return { models: [], error: e.message, ...(defaultModel ? { defaultModel } : {}) };
+    return { models: [], error: e.message, ...(defaultModel ? { defaultModel } : {}), ...thinkingPrefs };
   }
 }
 

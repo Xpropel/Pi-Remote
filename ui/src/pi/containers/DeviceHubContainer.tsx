@@ -9,6 +9,7 @@ import { sidebarIdentityNameOf } from "@/pi/sidebar"
 import { NoticeContainer } from "./NoticeContainer"
 import { presetNewSession } from "./NewSessionContainer"
 import { PairingContainer } from "./PairingContainer"
+import { preloadSettingsPage } from "./SettingsRoute"
 import { openPiDialog, PI_UI_IDS, type PiAppProps, type PiContainerProps, type PiVariant } from "./types"
 
 /**
@@ -34,7 +35,8 @@ export function DeviceHubContainer(props: PiAppProps & { variant: PiVariant; the
   useEffect(() => {
     if (!relay.authed || !relay.online) return
     relay.refreshRemoteControllers?.()
-  }, [relay.authed, relay.online])
+    preloadSettingsPage(variant)
+  }, [relay.authed, relay.online, variant])
 
   const cards = useMemo(
     () =>

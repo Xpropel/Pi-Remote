@@ -125,8 +125,46 @@ export function PiDevicePairing({
   const phone = variant === "phone"
   const adminReady = admin ? admin.saved && !admin.editing : true
   const expired = !!pair && pair.expiresAt - now <= 0
+  const activeStep = flow?.pairedName ? 3 : pair && !expired ? 2 : adminReady ? 1 : 0
+  const stepItems = ["验证令牌", "生成配对码", "电脑端配对"]
   return (
     <div data-pi-device-pairing="" className={cn("flex flex-col", className)}>
+      {/* 3-step visual Step Indicator for device pairing flow */}
+      <ol
+        aria-label="配对步骤"
+        data-pi-step-indicator=""
+        className="m-0 mb-3 flex list-none items-center gap-1.5 rounded-[12px] bg-(--cw-chip-bg)/70 px-3 py-2 p-0"
+      >
+        {stepItems.map((stepLabel, idx) => {
+          const done = activeStep > idx
+          const current = activeStep === idx
+          return (
+            <li key={stepLabel} className="flex min-w-0 flex-1 items-center gap-1.5">
+              <span
+                aria-hidden
+                className={cn(
+                  "flex size-5 shrink-0 items-center justify-center rounded-full text-[11px] font-semibold tabular-nums transition-colors",
+                  done
+                    ? "bg-(--cw-pi-ok-soft) text-(--cw-green)"
+                    : current
+                      ? "bg-(--cw-pi-accent) text-(--cw-pi-accent-fg)"
+                      : "bg-(--cw-surface) text-(--cw-text-3)",
+                )}
+              >
+                {done ? <Check size={11} strokeWidth={2.4} /> : idx + 1}
+              </span>
+              <span
+                className={cn(
+                  "truncate text-[12px]",
+                  current ? "font-semibold text-(--cw-text)" : done ? "text-(--cw-text-2)" : "text-(--cw-text-3)",
+                )}
+              >
+                {stepLabel}
+              </span>
+            </li>
+          )
+        })}
+      </ol>
       <Section title="管理员令牌" phone={phone} className="pt-0">
         {admin && (admin.editing || !admin.saved) ? (
           <div data-pi-admin-token="" className="flex flex-col gap-1.5">
@@ -189,17 +227,35 @@ export function PiDevicePairing({
           </div>
         ) : (
           <>
-            {/* 桌面：码 · 倒计时 · 重新生成 一行；手机放不下三段：码单独一行，倒计时与「重新生成」在下一行 */}
-            <div className={cn(phone ? "flex flex-col" : "flex flex-wrap items-center gap-x-3 gap-y-1")}>
+            {/* 桌面：码 · 倒计时 · 重新生成 一行；手机放不下三段：4+4 分格字块独立一行，倒计时与「重新生成」在下一行 */}
+            <div className={cn(phone ? "flex flex-col gap-2" : "flex flex-wrap items-center gap-x-3 gap-y-1.5")}>
               <code
                 data-pi-pair-code=""
+                aria-label={aFormatPairCode(pair.code)}
                 className={cn(
-                  "font-mono font-semibold tracking-[0.04em]",
-                  expired ? "text-(--cw-text-4) line-through" : "text-(--cw-text)",
-                  phone ? "text-[32px] leading-[40px]" : "text-[28px] leading-[34px]",
+                  "inline-flex items-center gap-1 font-mono font-semibold tabular-nums",
+                  expired ? "text-(--cw-text-4) line-through opacity-70" : "text-(--cw-text)",
                 )}
               >
-                {aFormatPairCode(pair.code)}
+                {aFormatPairCode(pair.code)
+                  .split("")
+                  .map((ch, idx) =>
+                    ch === "-" ? (
+                      <span key={idx} className="px-0.5 text-[18px] text-(--cw-text-4)">
+                        -
+                      </span>
+                    ) : (
+                      <span
+                        key={idx}
+                        className={cn(
+                          "inline-flex items-center justify-center rounded-[10px] border border-(--cw-pi-hairline-strong) bg-(--cw-surface) shadow-(--cw-shadow-card)",
+                          phone ? "h-11 w-9 text-[22px]" : "h-10 w-8 text-[20px]",
+                        )}
+                      >
+                        {ch}
+                      </span>
+                    ),
+                  )}
               </code>
               <div className={phone ? "-mt-0.5 flex items-center gap-2" : "contents"}>
                 {/* 倒计时不进 live region（每秒变，design §4.7：倒计时不播报） */}

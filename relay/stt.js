@@ -1,0 +1,1257 @@
+"use strict";
+/**
+ * 语音转文字（STT）中转层：统一多端（Web / iOS / Android）语音识别 HTTP 接口与账号级供应商配置。
+ *
+ * 设计要点：
+ * - 密钥只存在中转端（data/accounts/<account>/stt.json，0600 权限，原子写盘），前端/App 永不接触原始 API Key；
+ * - 音频只在内存中流转并直接转发到上游 STT 供应商，不落盘、不进聊天存储；
+ * - 初始内置两个供应商（阿里云百炼 DashScope、DeepSeek 语音），并预留用户自定义供应商（支持 OpenAI Whisper 兼容 / DashScope Chat Audio / DeepSeek ASR 三种标准协议）；
+ * - `/api/stt/transcribe` 同时接受 raw binary（audio/wav 等）、JSON（audioBase64）与 multipart/form-data（file 字段），便于 Web、iOS、Android 各自以最自然的方式接入。
+ */
+const fs = require("node:fs");
+const path = require("node:path");
+const crypto = require("node:crypto");
+const { safeKey } = require("./index");
+const { log, safeEqual } = require("./util");
+
+const STT_MAX_BYTES = 8 * 1024 * 1024; // 8 MiB（对齐 DeepSeek ASR 上限，16kHz PCM WAV 约 256 秒）
+const STT_MAX_DURATION_SEC = 120;
+const STT_MAX_JSON_BODY_BYTES = 12 * 1024 * 1024; // base64 膨胀约 1.34x，留足 8 MiB 音频空间
+const STT_MAX_CONFIG_BODY_BYTES = 64 * 1024;
+const STT_MAX_PROVIDERS = 20;
+const STT_UPSTREAM_TIMEOUT_MS = 30_000;
+const STT_RATE_LIMIT_MAX = 30;
+const STT_RATE_LIMIT_WINDOW_MS = 60_000;
+const STT_RATE_SOURCES_MAX = 1000;
+
+const PROVIDER_ID_RE = /^[a-z0-9][a-z0-9_-]{0,47}$/;
+
+const DEFAULT_OMNI_TRANSCRIBE_PROMPT =
+  "请把这段语音精确转写成文字，只输出转写文本本身，保留中英文混合术语和标点，不要添加任何解释、前缀或引号。";
+
+const STT_PROTOCOLS = Object.freeze([
+  Object.freeze({
+    id: "dashscope_chat_audio",
+    label: "阿里云百炼 / Chat Audio",
+    endpointHint: "/chat/completions",
+  }),
+  Object.freeze({
+    id: "deepseek_asr",
+    label: "DeepSeek ASR",
+    endpointHint: "/tools/asr",
+  }),
+  Object.freeze({
+    id: "openai_whisper",
+    label: "OpenAI Whisper 兼容",
+    endpointHint: "/audio/transcriptions",
+  }),
+]);
+
+const STT_PROTOCOL_IDS = new Set(STT_PROTOCOLS.map((p) => p.id));
+
+const BUILTIN_STT_PROVIDERS = Object.freeze([
+  Object.freeze({
+    id: "dashscope",
+    name: "阿里云百炼",
+    protocol: "dashscope_chat_audio",
+    baseUrl: "https://dashscope.aliyuncs.com/compatible-mode/v1",
+    model: "qwen3.8-omni-flash",
+    models: Object.freeze(["qwen3.8-omni-flash", "qwen3-asr-flash"]),
+    prompt: "",
+    builtin: true,
+  }),
+  Object.freeze({
+    id: "deepseek",
+    name: "DeepSeek 语音",
+    protocol: "deepseek_asr",
+    baseUrl: "https://api.deepseek.com/v1",
+    model: "deepseek-asr",
+    models: Object.freeze(["deepseek-asr"]),
+    prompt: "",
+    builtin: true,
+  }),
+]);
+
+const BUILTIN_MAP = new Map(BUILTIN_STT_PROVIDERS.map((p) => [p.id, p]));
+
+function maskApiKey(key) {
+  const s = typeof key === "string" ? key.trim() : "";
+  if (!s) return null;
+  if (s.length <= 10) return "••••";
+  return `${s.slice(0, 6)}…${s.slice(-3)}`;
+}
+
+function isLoopbackHost(host) {
+  const h = String(host || "").toLowerCase().replace(/^\[|\]$/g, "");
+  return h === "localhost" || h === "::1" || h === "127.0.0.1" || /^127\.\d{1,3}\.\d{1,3}\.\d{1,3}$/.test(h);
+}
+
+function isBlockedMetadataHost(host) {
+  const h = String(host || "").toLowerCase().replace(/^\[|\]$/g, "");
+  if (!h) return true;
+  if (h === "0.0.0.0" || h === "::" || h === "metadata.google.internal" || h === "metadata.goog") return true;
+  if (/^169\.254\./.test(h)) return true;
+  if (/^fe80:/i.test(h)) return true;
+  return false;
+}
+
+/**
+ * 校验并规范化上游接口地址（防 SSRF：阻断元数据地址、禁止 URL 内嵌凭据，HTTP 仅限本机回环）。
+ * @returns {{ ok: true, url: string } | { ok: false, error: string }}
+ */
+function normalizeSttBaseUrl(raw) {
+  const text = typeof raw === "string" ? raw.trim() : "";
+  if (!text) return { ok: false, error: "接口地址不能为空" };
+  if (/[\u0000-\u001f\u007f\s]/.test(text)) return { ok: false, error: "接口地址不能包含空格或控制字符" };
+  let parsed;
+  try {
+    parsed = new URL(text);
+  } catch {
+    return { ok: false, error: "接口地址不是合法的 URL" };
+  }
+  if (parsed.username || parsed.password) {
+    return { ok: false, error: "接口地址不能包含用户名或密码" };
+  }
+  if (parsed.protocol !== "https:" && parsed.protocol !== "http:") {
+    return { ok: false, error: "接口地址仅支持 https://（本机自托管支持 http://127.0.0.1 或 http://localhost）" };
+  }
+  if (isBlockedMetadataHost(parsed.hostname)) {
+    return { ok: false, error: "不允许访问该目标主机地址" };
+  }
+  if (parsed.protocol === "http:" && !isLoopbackHost(parsed.hostname)) {
+    return { ok: false, error: "远程接口必须使用 https://（仅本机回环地址允许 http://）" };
+  }
+  const cleanPath = parsed.pathname.replace(/\/+$/, "");
+  return { ok: true, url: `${parsed.origin}${cleanPath}` };
+}
+
+function cleanStringList(list, fallback = []) {
+  if (!Array.isArray(list)) return [...fallback];
+  const seen = new Set();
+  const out = [];
+  for (const item of list) {
+    if (typeof item !== "string") continue;
+    const s = item.trim();
+    if (!s || s.length > 120 || seen.has(s)) continue;
+    seen.add(s);
+    out.push(s);
+    if (out.length >= 20) break;
+  }
+  return out;
+}
+
+function fsyncFile(file) {
+  let fd;
+  try {
+    fd = fs.openSync(file, "r");
+    fs.fsyncSync(fd);
+    return true;
+  } catch (err) {
+    log("stt 配置 fsync 失败:", file, err && err.message ? err.message : String(err));
+    return false;
+  } finally {
+    if (fd !== undefined) {
+      try { fs.closeSync(fd); } catch {}
+    }
+  }
+}
+
+function envFallbackKeyFor(id, env = process.env) {
+  if (!env) return "";
+  if (id === "dashscope") return String(env.PI_REMOTE_STT_DASHSCOPE_KEY || env.DASHSCOPE_API_KEY || "").trim();
+  if (id === "deepseek") return String(env.PI_REMOTE_STT_DEEPSEEK_KEY || "").trim();
+  return "";
+}
+
+/**
+ * 账号级 STT 配置持久化（data/accounts/<safeKey(accountId)>/stt.json）。
+ */
+class SttStore {
+  constructor(accountsDir, options = {}) {
+    this.dir = accountsDir;
+    this.env = options.env || process.env;
+    this.cache = new Map();
+  }
+
+  _file(accountId) {
+    return path.join(this.dir, safeKey(accountId), "stt.json");
+  }
+
+  _emptyRaw() {
+    return { version: 1, activeProviderId: "", providers: {}, updatedAt: 0 };
+  }
+
+  _readRaw(accountId) {
+    if (this.cache.has(accountId)) return this.cache.get(accountId);
+    const file = this._file(accountId);
+    let loaded = this._emptyRaw();
+    try {
+      const raw = JSON.parse(fs.readFileSync(file, "utf8"));
+      if (raw && typeof raw === "object") {
+        const providers = {};
+        if (raw.providers && typeof raw.providers === "object" && !Array.isArray(raw.providers)) {
+          for (const [key, entry] of Object.entries(raw.providers)) {
+            if (!PROVIDER_ID_RE.test(key) || !entry || typeof entry !== "object") continue;
+            providers[key] = { ...entry, id: key };
+          }
+        }
+        loaded = {
+          version: 1,
+          activeProviderId: typeof raw.activeProviderId === "string" ? raw.activeProviderId.trim() : "",
+          providers,
+          updatedAt: typeof raw.updatedAt === "number" && Number.isFinite(raw.updatedAt) ? raw.updatedAt : 0,
+        };
+      }
+    } catch (err) {
+      if (!err || err.code !== "ENOENT") {
+        log("stt 配置读取失败，回落默认:", file, err && err.message ? err.message : String(err));
+      }
+    }
+    this.cache.set(accountId, loaded);
+    return loaded;
+  }
+
+  _writeRaw(accountId, record) {
+    const file = this._file(accountId);
+    const dir = path.dirname(file);
+    fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
+    const tmp = `${file}.tmp.${process.pid}.${crypto.randomBytes(4).toString("hex")}`;
+    fs.writeFileSync(tmp, JSON.stringify(record, null, 2) + "\n", { mode: 0o600 });
+    fsyncFile(tmp);
+    fs.renameSync(tmp, file);
+    try { fs.chmodSync(file, 0o600); } catch {}
+    this.cache.set(accountId, record);
+  }
+
+  /**
+   * 合并内置两个供应商 + 持久化记录 + 环境变量兜底（不泄露到外部）。
+   */
+  resolveAccount(accountId) {
+    const raw = this._readRaw(accountId);
+    const list = [];
+    const seen = new Set();
+
+    for (const def of BUILTIN_STT_PROVIDERS) {
+      const saved = raw.providers[def.id] || {};
+      const storedKey = typeof saved.apiKey === "string" ? saved.apiKey.trim() : "";
+      const envKey = storedKey ? "" : envFallbackKeyFor(def.id, this.env);
+      const apiKey = storedKey || envKey;
+      const keySource = storedKey ? "config" : envKey ? "env" : null;
+      const baseCheck = typeof saved.baseUrl === "string" && saved.baseUrl.trim() ? normalizeSttBaseUrl(saved.baseUrl) : null;
+      const baseUrl = baseCheck && baseCheck.ok ? baseCheck.url : def.baseUrl;
+      const model = typeof saved.model === "string" && saved.model.trim() ? saved.model.trim() : def.model;
+      const models = cleanStringList(saved.models, def.models);
+      if (model && !models.includes(model)) models.unshift(model);
+      list.push({
+        id: def.id,
+        name: typeof saved.name === "string" && saved.name.trim() ? saved.name.trim().slice(0, 60) : def.name,
+        protocol: STT_PROTOCOL_IDS.has(saved.protocol) ? saved.protocol : def.protocol,
+        baseUrl,
+        model,
+        models,
+        prompt: typeof saved.prompt === "string" ? saved.prompt.slice(0, 500) : "",
+        builtin: true,
+        apiKey,
+        keySource,
+      });
+      seen.add(def.id);
+    }
+
+    const customIds = Object.keys(raw.providers)
+      .filter((id) => !seen.has(id))
+      .sort();
+    for (const id of customIds) {
+      const saved = raw.providers[id];
+      if (!saved) continue;
+      const baseCheck = normalizeSttBaseUrl(saved.baseUrl);
+      if (!baseCheck.ok) continue;
+      const protocol = STT_PROTOCOL_IDS.has(saved.protocol) ? saved.protocol : "openai_whisper";
+      const model = typeof saved.model === "string" ? saved.model.trim() : "";
+      const models = cleanStringList(saved.models, model ? [model] : []);
+      if (model && !models.includes(model)) models.unshift(model);
+      const apiKey = typeof saved.apiKey === "string" ? saved.apiKey.trim() : "";
+      list.push({
+        id,
+        name: typeof saved.name === "string" && saved.name.trim() ? saved.name.trim().slice(0, 60) : id,
+        protocol,
+        baseUrl: baseCheck.url,
+        model,
+        models,
+        prompt: typeof saved.prompt === "string" ? saved.prompt.slice(0, 500) : "",
+        builtin: false,
+        apiKey,
+        keySource: apiKey ? "config" : null,
+      });
+    }
+
+    const byId = new Map(list.map((p) => [p.id, p]));
+    const envActive = String((this.env && this.env.PI_REMOTE_STT_PROVIDER) || "").trim();
+    const explicitId = raw.activeProviderId && byId.has(raw.activeProviderId)
+      ? raw.activeProviderId
+      : envActive && byId.has(envActive)
+        ? envActive
+        : "";
+    const firstConfigured = list.find((p) => Boolean(p.apiKey));
+    const activeProvider =
+      (explicitId && byId.get(explicitId) && byId.get(explicitId).apiKey ? byId.get(explicitId) : null) ||
+      firstConfigured ||
+      (explicitId ? byId.get(explicitId) : null) ||
+      list[0] ||
+      null;
+
+    return {
+      configured: Boolean(firstConfigured),
+      activeProviderId: activeProvider ? activeProvider.id : "",
+      selectedProviderId: explicitId || (activeProvider ? activeProvider.id : ""),
+      updatedAt: raw.updatedAt || 0,
+      providers: list,
+      byId,
+    };
+  }
+
+  publicConfig(accountId) {
+    const resolved = this.resolveAccount(accountId);
+    return {
+      configured: resolved.configured,
+      activeProviderId: resolved.activeProviderId,
+      maxBytes: STT_MAX_BYTES,
+      maxDurationSec: STT_MAX_DURATION_SEC,
+      protocols: STT_PROTOCOLS,
+      updatedAt: resolved.updatedAt,
+      providers: resolved.providers.map((p) => ({
+        id: p.id,
+        name: p.name,
+        protocol: p.protocol,
+        baseUrl: p.baseUrl,
+        model: p.model,
+        models: p.models,
+        prompt: p.prompt,
+        builtin: p.builtin,
+        hasApiKey: Boolean(p.apiKey),
+        apiKeyHint: maskApiKey(p.apiKey),
+        keySource: p.keySource,
+      })),
+    };
+  }
+
+  setActiveProvider(accountId, providerId) {
+    const id = typeof providerId === "string" ? providerId.trim() : "";
+    const resolved = this.resolveAccount(accountId);
+    if (id && !resolved.byId.has(id)) {
+      return { ok: false, error: `未知语音供应商：${id}` };
+    }
+    const raw = this._readRaw(accountId);
+    const next = {
+      ...raw,
+      providers: { ...raw.providers },
+      activeProviderId: id,
+      updatedAt: Date.now(),
+    };
+    this._writeRaw(accountId, next);
+    return { ok: true, config: this.publicConfig(accountId) };
+  }
+
+  upsertProvider(accountId, input, opts = {}) {
+    if (!input || typeof input !== "object" || Array.isArray(input)) {
+      return { ok: false, error: "供应商配置格式不正确" };
+    }
+    const rawId = typeof input.id === "string" ? input.id.trim().toLowerCase() : "";
+    if (!PROVIDER_ID_RE.test(rawId)) {
+      return { ok: false, error: "供应商 ID 须以小写字母或数字开头，仅允许小写字母、数字、-、_（1~48 位）" };
+    }
+    const builtin = BUILTIN_MAP.get(rawId) || null;
+    const raw = this._readRaw(accountId);
+    const existing = raw.providers[rawId] || null;
+
+    if (!builtin && !existing) {
+      const customCount = Object.keys(raw.providers).filter((k) => !BUILTIN_MAP.has(k)).length;
+      if (customCount >= STT_MAX_PROVIDERS) {
+        return { ok: false, error: `自定义语音供应商最多支持 ${STT_MAX_PROVIDERS} 个` };
+      }
+    }
+
+    const name = typeof input.name === "string" && input.name.trim()
+      ? input.name.trim().slice(0, 60)
+      : (existing && existing.name) || (builtin ? builtin.name : rawId);
+
+    const protocolRaw = typeof input.protocol === "string" && input.protocol.trim()
+      ? input.protocol.trim()
+      : (existing && existing.protocol) || (builtin ? builtin.protocol : "openai_whisper");
+    if (!STT_PROTOCOL_IDS.has(protocolRaw)) {
+      return { ok: false, error: `不支持的语音识别协议：${protocolRaw}` };
+    }
+
+    const baseUrlCandidate = typeof input.baseUrl === "string" && input.baseUrl.trim()
+      ? input.baseUrl.trim()
+      : (existing && existing.baseUrl) || (builtin ? builtin.baseUrl : "");
+    const baseCheck = normalizeSttBaseUrl(baseUrlCandidate);
+    if (!baseCheck.ok) return { ok: false, error: baseCheck.error };
+
+    const model = typeof input.model === "string"
+      ? input.model.trim().slice(0, 120)
+      : (existing && existing.model) || (builtin ? builtin.model : "");
+    if (!model && protocolRaw !== "deepseek_asr") {
+      return { ok: false, error: "请填写语音识别模型名称" };
+    }
+
+    const prompt = typeof input.prompt === "string"
+      ? input.prompt.trim().slice(0, 500)
+      : (existing && typeof existing.prompt === "string" ? existing.prompt : "");
+
+    const models = input.models !== undefined
+      ? cleanStringList(input.models, builtin ? builtin.models : model ? [model] : [])
+      : cleanStringList(existing && existing.models, builtin ? builtin.models : model ? [model] : []);
+    if (model && !models.includes(model)) models.unshift(model);
+
+    let apiKey = existing && typeof existing.apiKey === "string" ? existing.apiKey : "";
+    if (input.clearApiKey === true) {
+      apiKey = "";
+    } else if (typeof input.apiKey === "string" && input.apiKey.trim()) {
+      const cleaned = input.apiKey.trim();
+      if (/[\r\n\u0000-\u001f\u007f]/.test(cleaned)) {
+        return { ok: false, error: "API 密钥不能包含换行或控制字符" };
+      }
+      if (cleaned.length > 512) {
+        return { ok: false, error: "API 密钥过长" };
+      }
+      apiKey = cleaned;
+    }
+
+    const entry = {
+      id: rawId,
+      name,
+      protocol: protocolRaw,
+      baseUrl: baseCheck.url,
+      model: model || (protocolRaw === "deepseek_asr" ? "deepseek-asr" : ""),
+      models,
+      prompt,
+      builtin: Boolean(builtin),
+      ...(apiKey ? { apiKey } : {}),
+    };
+
+    const nextProviders = { ...raw.providers, [rawId]: entry };
+    let nextActive = raw.activeProviderId;
+    if (opts.setActive === true) {
+      nextActive = rawId;
+    } else if (!nextActive && apiKey) {
+      nextActive = rawId;
+    }
+
+    this._writeRaw(accountId, {
+      version: 1,
+      activeProviderId: nextActive,
+      providers: nextProviders,
+      updatedAt: Date.now(),
+    });
+    return { ok: true, config: this.publicConfig(accountId) };
+  }
+
+  deleteProvider(accountId, providerId) {
+    const id = typeof providerId === "string" ? providerId.trim().toLowerCase() : "";
+    if (!PROVIDER_ID_RE.test(id)) return { ok: false, error: "无效的供应商 ID" };
+    const raw = this._readRaw(accountId);
+    const builtin = BUILTIN_MAP.get(id) || null;
+    const nextProviders = { ...raw.providers };
+
+    if (builtin) {
+      // 内置供应商删除 = 清除已保存的密钥并恢复默认参数
+      delete nextProviders[id];
+    } else {
+      if (!nextProviders[id]) return { ok: false, error: `未找到自定义供应商：${id}` };
+      delete nextProviders[id];
+    }
+
+    let nextActive = raw.activeProviderId;
+    if (nextActive === id && !builtin) {
+      nextActive = "";
+    }
+    this._writeRaw(accountId, {
+      version: 1,
+      activeProviderId: nextActive,
+      providers: nextProviders,
+      updatedAt: Date.now(),
+    });
+    return { ok: true, config: this.publicConfig(accountId) };
+  }
+}
+
+/* ---------------- 音频格式嗅探与 WAV 测试样本 ---------------- */
+
+function detectAudioInfo(mimeRaw, buffer, filename = "") {
+  const mime = String(mimeRaw || "").split(";")[0].trim().toLowerCase();
+  const ext = path.extname(String(filename || "")).toLowerCase();
+
+  if (mime === "audio/wav" || mime === "audio/wave" || mime === "audio/x-wav" || ext === ".wav") {
+    return { format: "wav", mime: "audio/wav", ext: "wav" };
+  }
+  if (mime === "audio/ogg" || mime === "audio/opus" || ext === ".ogg" || ext === ".opus") {
+    return { format: "ogg", mime: "audio/ogg", ext: "ogg" };
+  }
+  if (mime === "audio/webm" || ext === ".webm") {
+    return { format: "webm", mime: "audio/webm", ext: "webm" };
+  }
+  if (mime === "audio/mp4" || mime === "audio/m4a" || mime === "audio/x-m4a" || mime === "audio/aac" || ext === ".m4a" || ext === ".mp4") {
+    return { format: "mp4", mime: "audio/mp4", ext: "m4a" };
+  }
+  if (mime === "audio/mpeg" || mime === "audio/mp3" || ext === ".mp3") {
+    return { format: "mp3", mime: "audio/mpeg", ext: "mp3" };
+  }
+  if (mime === "audio/flac" || ext === ".flac") {
+    return { format: "flac", mime: "audio/flac", ext: "flac" };
+  }
+
+  // 魔数嗅探（兜底 application/octet-stream）
+  if (Buffer.isBuffer(buffer) && buffer.length >= 12) {
+    if (buffer.slice(0, 4).toString("ascii") === "RIFF" && buffer.slice(8, 12).toString("ascii") === "WAVE") {
+      return { format: "wav", mime: "audio/wav", ext: "wav" };
+    }
+    if (buffer.slice(0, 4).toString("ascii") === "OggS") {
+      return { format: "ogg", mime: "audio/ogg", ext: "ogg" };
+    }
+    if (buffer[0] === 0x1a && buffer[1] === 0x45 && buffer[2] === 0xdf && buffer[3] === 0xa3) {
+      return { format: "webm", mime: "audio/webm", ext: "webm" };
+    }
+    if (buffer.slice(4, 8).toString("ascii") === "ftyp") {
+      return { format: "mp4", mime: "audio/mp4", ext: "m4a" };
+    }
+    if (buffer.slice(0, 4).toString("ascii") === "fLaC") {
+      return { format: "flac", mime: "audio/flac", ext: "flac" };
+    }
+    if ((buffer[0] === 0x49 && buffer[1] === 0x44 && buffer[2] === 0x33) || (buffer[0] === 0xff && (buffer[1] & 0xe0) === 0xe0)) {
+      return { format: "mp3", mime: "audio/mpeg", ext: "mp3" };
+    }
+  }
+  return null;
+}
+
+/**
+ * 纯 Node 生成一段 0.6s 16kHz 16-bit mono PCM WAV（约 19 KB），供 /api/stt/test 探活验证。
+ */
+function createTestWavBuffer(durationSec = 0.6, sampleRate = 16000) {
+  const numSamples = Math.max(1600, Math.floor(sampleRate * durationSec));
+  const dataBytes = numSamples * 2;
+  const buf = Buffer.alloc(44 + dataBytes);
+  buf.write("RIFF", 0, "ascii");
+  buf.writeUInt32LE(36 + dataBytes, 4);
+  buf.write("WAVE", 8, "ascii");
+  buf.write("fmt ", 12, "ascii");
+  buf.writeUInt32LE(16, 16); // PCM chunk size
+  buf.writeUInt16LE(1, 20); // PCM format
+  buf.writeUInt16LE(1, 22); // mono
+  buf.writeUInt32LE(sampleRate, 24);
+  buf.writeUInt32LE(sampleRate * 2, 28); // byteRate
+  buf.writeUInt16LE(2, 32); // blockAlign
+  buf.writeUInt16LE(16, 34); // bitsPerSample
+  buf.write("data", 36, "ascii");
+  buf.writeUInt32LE(dataBytes, 40);
+  // 极轻微柔和音调 + 淡入淡出，避免部分接口拒收全零静音包
+  for (let i = 0; i < numSamples; i++) {
+    const t = i / sampleRate;
+    const env = Math.sin(Math.PI * Math.min(1, i / numSamples));
+    const sample = Math.round(Math.sin(2 * Math.PI * 440 * t) * 1200 * env);
+    buf.writeInt16LE(sample, 44 + i * 2);
+  }
+  return buf;
+}
+
+function shortIsoLanguage(lang) {
+  const s = String(lang || "").trim().toLowerCase();
+  if (!s) return "";
+  const primary = s.split(/[-_]/)[0];
+  return /^[a-z]{2,3}$/.test(primary) ? primary : "";
+}
+
+function extractUpstreamError(status, bodyText) {
+  let msg = "";
+  try {
+    const parsed = JSON.parse(bodyText);
+    if (parsed && typeof parsed === "object") {
+      if (parsed.error && typeof parsed.error === "object" && typeof parsed.error.message === "string") {
+        msg = parsed.error.message;
+      } else if (typeof parsed.error === "string") {
+        msg = parsed.error;
+      } else if (typeof parsed.message === "string") {
+        msg = parsed.message;
+      } else if (typeof parsed.detail === "string") {
+        msg = parsed.detail;
+      }
+    }
+  } catch {
+    msg = String(bodyText || "").trim();
+  }
+  msg = msg.replace(/\s+/g, " ").trim().slice(0, 260);
+  if (status === 401 || status === 403) {
+    return msg ? `上游鉴权失败（HTTP ${status}）：${msg}` : `上游 API 密钥无效或无权限（HTTP ${status}）`;
+  }
+  return msg ? `上游识别失败（HTTP ${status}）：${msg}` : `上游识别失败（HTTP ${status}）`;
+}
+
+function extractChatContentText(payload) {
+  const content = payload && payload.choices && payload.choices[0] && payload.choices[0].message && payload.choices[0].message.content;
+  if (typeof content === "string") return content.trim();
+  if (Array.isArray(content)) {
+    return content
+      .map((part) => (part && typeof part === "object" && typeof part.text === "string" ? part.text : ""))
+      .join("")
+      .trim();
+  }
+  return "";
+}
+
+/**
+ * 调用上游语音转文字接口（支持三种标准协议）。
+ */
+async function transcribeWithProvider({
+  provider,
+  audioBuffer,
+  audioInfo,
+  modelOverride,
+  language,
+  promptOverride,
+  timeoutMs = STT_UPSTREAM_TIMEOUT_MS,
+  fetchImpl = globalThis.fetch,
+}) {
+  if (!provider) {
+    const err = new Error("未配置语音识别供应商");
+    err.statusCode = 503;
+    err.code = "stt_not_configured";
+    throw err;
+  }
+  if (!provider.apiKey) {
+    const err = new Error(`语音识别供应商「${provider.name}」尚未配置 API 密钥`);
+    err.statusCode = 503;
+    err.code = "stt_key_missing";
+    throw err;
+  }
+  if (!Buffer.isBuffer(audioBuffer) || audioBuffer.length === 0) {
+    const err = new Error("音频数据为空");
+    err.statusCode = 400;
+    err.code = "empty_audio";
+    throw err;
+  }
+  if (!audioInfo) {
+    const err = new Error("不支持的音频格式（支持 wav / ogg / webm / mp4 / m4a / mp3 / flac）");
+    err.statusCode = 400;
+    err.code = "unsupported_audio_format";
+    throw err;
+  }
+
+  const baseCheck = normalizeSttBaseUrl(provider.baseUrl);
+  if (!baseCheck.ok) {
+    const err = new Error(baseCheck.error);
+    err.statusCode = 400;
+    err.code = "invalid_base_url";
+    throw err;
+  }
+  const baseUrl = baseCheck.url;
+  const model = (typeof modelOverride === "string" && modelOverride.trim()) || provider.model || "";
+  const prompt = (typeof promptOverride === "string" && promptOverride.trim()) || provider.prompt || "";
+  const lang = shortIsoLanguage(language);
+
+  const startedAt = Date.now();
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), timeoutMs);
+  if (typeof timer.unref === "function") timer.unref();
+
+  try {
+    if (provider.protocol === "dashscope_chat_audio") {
+      if (!model) {
+        const err = new Error("请指定阿里云百炼语音模型名称");
+        err.statusCode = 400;
+        err.code = "missing_model";
+        throw err;
+      }
+      const dataUri = `data:${audioInfo.mime};base64,${audioBuffer.toString("base64")}`;
+      const isPureAsr = /(?:^|[-_/])asr(?:[-_/]|$)/i.test(model);
+      let body;
+      if (isPureAsr) {
+        const messages = [];
+        if (prompt) messages.push({ role: "system", content: [{ type: "text", text: prompt }] });
+        messages.push({
+          role: "user",
+          content: [{ type: "input_audio", input_audio: { data: dataUri } }],
+        });
+        const asrOptions = { enable_itn: true };
+        if (lang) asrOptions.language = lang;
+        body = { model, messages, asr_options: asrOptions };
+      } else {
+        body = {
+          model,
+          modalities: ["text"],
+          messages: [
+            {
+              role: "user",
+              content: [
+                { type: "input_audio", input_audio: { data: dataUri, format: audioInfo.format } },
+                { type: "text", text: prompt || DEFAULT_OMNI_TRANSCRIBE_PROMPT },
+              ],
+            },
+          ],
+        };
+      }
+
+      const res = await fetchImpl(`${baseUrl}/chat/completions`, {
+        method: "POST",
+        headers: {
+          Authorization: `Bearer ${provider.apiKey}`,
+          "Content-Type": "application/json",
+        },
+        body: JSON.stringify(body),
+        signal: controller.signal,
+      });
+      const rawText = await res.text();
+      if (!res.ok) {
+        const err = new Error(extractUpstreamError(res.status, rawText));
+        err.statusCode = res.status >= 400 && res.status < 500 ? 502 : 502;
+        err.upstreamStatus = res.status;
+        err.code = "upstream_error";
+        throw err;
+      }
+      let json;
+      try { json = JSON.parse(rawText); } catch { json = null; }
+      const text = extractChatContentText(json);
+      return {
+        text,
+        providerId: provider.id,
+        model,
+        latencyMs: Math.max(1, Date.now() - startedAt),
+      };
+    }
+
+    if (provider.protocol === "deepseek_asr") {
+      if (audioInfo.format !== "wav" && audioInfo.format !== "ogg") {
+        const err = new Error("DeepSeek 语音接口仅支持 WAV（16-bit PCM）或 Ogg Opus 格式，请以 audio/wav 上传");
+        err.statusCode = 400;
+        err.code = "unsupported_audio_format";
+        throw err;
+      }
+      const form = new FormData();
+      form.append("file", new Blob([audioBuffer], { type: audioInfo.mime }), `voice.${audioInfo.ext}`);
+      const res = await fetchImpl(`${baseUrl}/tools/asr`, {
+        method: "POST",
+        headers: { Authorization: `Bearer ${provider.apiKey}` },
+        body: form,
+        signal: controller.signal,
+      });
+      const rawText = await res.text();
+      if (!res.ok) {
+        const err = new Error(extractUpstreamError(res.status, rawText));
+        err.statusCode = 502;
+        err.upstreamStatus = res.status;
+        err.code = "upstream_error";
+        throw err;
+      }
+      let json;
+      try { json = JSON.parse(rawText); } catch { json = null; }
+      const text = json && typeof json.text === "string" ? json.text.trim() : "";
+      const out = {
+        text,
+        providerId: provider.id,
+        model: model || "deepseek-asr",
+        latencyMs: Math.max(1, Date.now() - startedAt),
+      };
+      if (json && typeof json.duration_ms === "number" && Number.isFinite(json.duration_ms)) {
+        out.durationMs = json.duration_ms;
+      }
+      return out;
+    }
+
+    if (provider.protocol === "openai_whisper") {
+      if (!model) {
+        const err = new Error("请指定语音识别模型名称");
+        err.statusCode = 400;
+        err.code = "missing_model";
+        throw err;
+      }
+      const form = new FormData();
+      form.append("file", new Blob([audioBuffer], { type: audioInfo.mime }), `voice.${audioInfo.ext}`);
+      form.append("model", model);
+      if (lang) form.append("language", lang);
+      if (prompt) form.append("prompt", prompt);
+      const res = await fetchImpl(`${baseUrl}/audio/transcriptions`, {
+        method: "POST",
+        headers: { Authorization: `Bearer ${provider.apiKey}` },
+        body: form,
+        signal: controller.signal,
+      });
+      const rawText = await res.text();
+      if (!res.ok) {
+        const err = new Error(extractUpstreamError(res.status, rawText));
+        err.statusCode = 502;
+        err.upstreamStatus = res.status;
+        err.code = "upstream_error";
+        throw err;
+      }
+      let text = "";
+      try {
+        const json = JSON.parse(rawText);
+        if (json && typeof json.text === "string") text = json.text.trim();
+      } catch {
+        text = rawText.trim();
+      }
+      return {
+        text,
+        providerId: provider.id,
+        model,
+        latencyMs: Math.max(1, Date.now() - startedAt),
+      };
+    }
+
+    const err = new Error(`不支持的语音识别协议：${provider.protocol}`);
+    err.statusCode = 400;
+    err.code = "unsupported_protocol";
+    throw err;
+  } catch (err) {
+    if (err && err.name === "AbortError") {
+      const timeoutErr = new Error("语音识别上游请求超时");
+      timeoutErr.statusCode = 504;
+      timeoutErr.code = "upstream_timeout";
+      throw timeoutErr;
+    }
+    if (err && typeof err.statusCode === "number") throw err;
+    const netErr = new Error(`连接语音识别服务失败：${err && err.message ? err.message : String(err)}`);
+    netErr.statusCode = 502;
+    netErr.code = "upstream_network_error";
+    throw netErr;
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+/* ---------------- HTTP 请求体与 multipart 解析 ---------------- */
+
+function readRequestBuffer(request, maxBytes) {
+  return new Promise((resolve, reject) => {
+    const chunks = [];
+    let total = 0;
+    let settled = false;
+    const finish = (err, buf) => {
+      if (settled) return;
+      settled = true;
+      if (err) reject(err);
+      else resolve(buf);
+    };
+    request.on("data", (chunk) => {
+      if (settled) return;
+      total += chunk.length;
+      if (total > maxBytes) {
+        const err = new Error(`请求体超过上限（最大 ${Math.round(maxBytes / (1024 * 1024))} MB）`);
+        err.statusCode = 413;
+        err.code = "payload_too_large";
+        try { request.resume(); } catch {}
+        finish(err);
+        return;
+      }
+      chunks.push(chunk);
+    });
+    request.on("end", () => finish(null, Buffer.concat(chunks)));
+    request.on("error", (err) => finish(err));
+    request.on("aborted", () => {
+      const err = new Error("请求已中止");
+      err.statusCode = 400;
+      err.code = "aborted";
+      finish(err);
+    });
+  });
+}
+
+/**
+ * 轻量纯 Buffer multipart/form-data 解析（仅用于 /api/stt/transcribe 的 file + 字段），零外部依赖。
+ */
+function parseMultipartFormData(body, contentType) {
+  const match = /boundary=(?:"([^"]+)"|([^;\s]+))/i.exec(String(contentType || ""));
+  if (!match) return null;
+  const boundary = match[1] || match[2];
+  if (!boundary) return null;
+  const delimiter = Buffer.from(`--${boundary}`);
+  const headerSep = Buffer.from("\r\n\r\n");
+
+  const fields = {};
+  let file = null;
+
+  let pos = body.indexOf(delimiter);
+  while (pos !== -1) {
+    pos += delimiter.length;
+    if (body[pos] === 0x2d && body[pos + 1] === 0x2d) break; // -- closing
+    if (body[pos] === 0x0d && body[pos + 1] === 0x0a) pos += 2;
+    const nextPos = body.indexOf(delimiter, pos);
+    if (nextPos === -1) break;
+    let partEnd = nextPos;
+    if (partEnd >= 2 && body[partEnd - 2] === 0x0d && body[partEnd - 1] === 0x0a) partEnd -= 2;
+
+    const sepIdx = body.indexOf(headerSep, pos);
+    if (sepIdx !== -1 && sepIdx < partEnd) {
+      const headerStr = body.slice(pos, sepIdx).toString("utf8");
+      const contentBuf = body.slice(sepIdx + 4, partEnd);
+      const dispMatch = /content-disposition:\s*[^\r\n]*\bname="([^"]+)"/i.exec(headerStr);
+      const fieldName = dispMatch ? dispMatch[1] : "";
+      const fileMatch = /\bfilename="([^"]*)"/i.exec(headerStr);
+      const typeMatch = /content-type:\s*([^\r\n;]+)/i.exec(headerStr);
+      if (fieldName) {
+        if (fileMatch || fieldName === "file" || fieldName === "audio") {
+          file = {
+            name: fieldName,
+            filename: fileMatch ? fileMatch[1] : "",
+            mimeType: typeMatch ? typeMatch[1].trim() : "",
+            buffer: contentBuf,
+          };
+        } else {
+          fields[fieldName] = contentBuf.toString("utf8").trim();
+        }
+      }
+    }
+    pos = nextPos;
+  }
+  return { fields, file };
+}
+
+function corsHeadersFor() {
+  return {
+    "Access-Control-Allow-Origin": "*",
+    "Access-Control-Allow-Methods": "GET, POST, PUT, DELETE, OPTIONS",
+    "Access-Control-Allow-Headers": "Authorization, Content-Type, X-Pi-Viewer-Token, X-Stt-Provider, X-Stt-Model, X-Stt-Language",
+    "Access-Control-Max-Age": "600",
+    "Cache-Control": "no-store",
+  };
+}
+
+function sendJson(response, statusCode, payload) {
+  if (response.headersSent || response.writableEnded) return;
+  const body = JSON.stringify(payload);
+  response.writeHead(statusCode, {
+    ...corsHeadersFor(),
+    "Content-Type": "application/json; charset=utf-8",
+  });
+  response.end(body);
+}
+
+function sendSttError(response, statusCode, message, errCode) {
+  sendJson(response, statusCode, { ok: false, error: message, code: errCode });
+}
+
+function extractRequestToken(request) {
+  const auth = String(request.headers.authorization || "").trim();
+  if (/^bearer\s+/i.test(auth)) {
+    return auth.replace(/^bearer\s+/i, "").trim();
+  }
+  const alt = request.headers["x-pi-viewer-token"];
+  if (typeof alt === "string" && alt.trim()) return alt.trim();
+  return "";
+}
+
+/**
+ * 创建挂载在 viewer HTTP server 上的 `/api/stt/*` 路由处理器。
+ * 返回 boolean：true 表示已接管该请求，false 表示交由后续静态路由处理。
+ */
+function createSttHttpHandler({
+  config,
+  sttStore,
+  accountIdOf,
+  requestSourceOf,
+  authLockLeft,
+  noteAuthFailure,
+  noteAuthSuccess,
+  noteLockedReject,
+  fetchImpl,
+}) {
+  const rateBuckets = new Map(); // source -> number[]
+
+  function checkRateLimit(source) {
+    const now = Date.now();
+    let times = rateBuckets.get(source);
+    if (!times) times = [];
+    else rateBuckets.delete(source);
+    times = times.filter((t) => t > now - STT_RATE_LIMIT_WINDOW_MS);
+    if (times.length >= STT_RATE_LIMIT_MAX) {
+      rateBuckets.set(source, times);
+      return false;
+    }
+    times.push(now);
+    rateBuckets.set(source, times);
+    while (rateBuckets.size > STT_RATE_SOURCES_MAX) {
+      const oldest = rateBuckets.keys().next().value;
+      if (oldest === undefined) break;
+      rateBuckets.delete(oldest);
+    }
+    return true;
+  }
+
+  function verifyAuth(request, response) {
+    const source = requestSourceOf(request);
+    const lockLeft = typeof authLockLeft === "function" ? authLockLeft(source) : 0;
+    if (lockLeft > 0) {
+      if (typeof noteLockedReject === "function") noteLockedReject(source, lockLeft);
+      sendSttError(response, 429, "认证失败次数过多，请稍后再试", "rate_limited");
+      return false;
+    }
+    const token = extractRequestToken(request);
+    const validViewer = Boolean(config && config.viewerToken && token && safeEqual(token, config.viewerToken));
+    const validAdmin = Boolean(config && config.adminToken && token && safeEqual(token, config.adminToken));
+    if (!validViewer && !validAdmin) {
+      if (typeof noteAuthFailure === "function") noteAuthFailure(source);
+      sendSttError(response, 401, "需要有效的访问令牌", "auth_required");
+      return false;
+    }
+    if (typeof noteAuthSuccess === "function") noteAuthSuccess(source);
+    return true;
+  }
+
+  return function handleSttHttp(request, response) {
+    let url;
+    try {
+      url = new URL(request.url, "http://127.0.0.1");
+    } catch {
+      return false;
+    }
+    const pathname = url.pathname;
+    if (pathname !== "/api/stt" && !pathname.startsWith("/api/stt/")) return false;
+
+    if (request.method === "OPTIONS") {
+      response.writeHead(204, corsHeadersFor());
+      response.end();
+      return true;
+    }
+
+    if (!verifyAuth(request, response)) return true;
+
+    const accountId = accountIdOf();
+    const source = requestSourceOf(request);
+
+    (async () => {
+      try {
+        // GET /api/stt/config
+        if (pathname === "/api/stt/config" && request.method === "GET") {
+          sendJson(response, 200, { ok: true, ...sttStore.publicConfig(accountId) });
+          return;
+        }
+
+        // PUT /api/stt/config
+        if (pathname === "/api/stt/config" && request.method === "PUT") {
+          const rawBuf = await readRequestBuffer(request, STT_MAX_CONFIG_BODY_BYTES);
+          let body;
+          try {
+            body = JSON.parse(rawBuf.toString("utf8") || "{}");
+          } catch {
+            sendSttError(response, 400, "请求体不是合法的 JSON", "invalid_json");
+            return;
+          }
+          if (!body || typeof body !== "object" || Array.isArray(body)) {
+            sendSttError(response, 400, "配置请求体必须为 JSON 对象", "invalid_body");
+            return;
+          }
+
+          let latestConfig = null;
+          if (body.provider !== undefined) {
+            const res = sttStore.upsertProvider(accountId, body.provider, {
+              setActive: body.setActive === true,
+            });
+            if (!res.ok) {
+              sendSttError(response, 400, res.error, "invalid_config");
+              return;
+            }
+            latestConfig = res.config;
+          }
+          if (typeof body.activeProviderId === "string") {
+            const res = sttStore.setActiveProvider(accountId, body.activeProviderId);
+            if (!res.ok) {
+              sendSttError(response, 400, res.error, "invalid_config");
+              return;
+            }
+            latestConfig = res.config;
+          }
+          if (!latestConfig) latestConfig = sttStore.publicConfig(accountId);
+          sendJson(response, 200, { ok: true, ...latestConfig });
+          return;
+        }
+
+        // DELETE /api/stt/config/:id
+        if (pathname.startsWith("/api/stt/config/") && request.method === "DELETE") {
+          let id = "";
+          try {
+            id = decodeURIComponent(pathname.slice("/api/stt/config/".length));
+          } catch {
+            sendSttError(response, 400, "无效的供应商 ID 编码", "invalid_config");
+            return;
+          }
+          const res = sttStore.deleteProvider(accountId, id);
+          if (!res.ok) {
+            sendSttError(response, 400, res.error, "invalid_config");
+            return;
+          }
+          sendJson(response, 200, { ok: true, ...res.config });
+          return;
+        }
+
+        // POST /api/stt/test
+        if (pathname === "/api/stt/test" && request.method === "POST") {
+          if (!checkRateLimit(source)) {
+            sendSttError(response, 429, "语音测试请求过于频繁，请稍后再试", "rate_limited");
+            return;
+          }
+          const rawBuf = await readRequestBuffer(request, STT_MAX_CONFIG_BODY_BYTES);
+          let body = {};
+          if (rawBuf.length > 0) {
+            try {
+              body = JSON.parse(rawBuf.toString("utf8"));
+            } catch {
+              sendSttError(response, 400, "请求体不是合法的 JSON", "invalid_json");
+              return;
+            }
+          }
+          const resolved = sttStore.resolveAccount(accountId);
+          const targetId = typeof body.providerId === "string" && body.providerId.trim()
+            ? body.providerId.trim().toLowerCase()
+            : resolved.activeProviderId;
+          const baseProvider = (targetId && resolved.byId.get(targetId)) || null;
+          const candidate = {
+            id: (baseProvider && baseProvider.id) || targetId || "custom",
+            name: (typeof body.name === "string" && body.name.trim()) || (baseProvider && baseProvider.name) || targetId || "自定义供应商",
+            protocol: (typeof body.protocol === "string" && body.protocol.trim()) || (baseProvider && baseProvider.protocol) || "openai_whisper",
+            baseUrl: (typeof body.baseUrl === "string" && body.baseUrl.trim()) || (baseProvider && baseProvider.baseUrl) || "",
+            model: (typeof body.model === "string" && body.model.trim()) || (baseProvider && baseProvider.model) || "",
+            prompt: typeof body.prompt === "string" ? body.prompt : (baseProvider && baseProvider.prompt) || "",
+            apiKey: (typeof body.apiKey === "string" && body.apiKey.trim()) || (baseProvider && baseProvider.apiKey) || "",
+          };
+          const testWav = createTestWavBuffer();
+          const result = await transcribeWithProvider({
+            provider: candidate,
+            audioBuffer: testWav,
+            audioInfo: { format: "wav", mime: "audio/wav", ext: "wav" },
+            language: "zh",
+            fetchImpl,
+          });
+          sendJson(response, 200, {
+            ok: true,
+            providerId: result.providerId,
+            model: result.model,
+            latencyMs: result.latencyMs,
+            text: result.text,
+          });
+          return;
+        }
+
+        // POST /api/stt/transcribe (and alias POST /api/stt)
+        if ((pathname === "/api/stt/transcribe" || pathname === "/api/stt") && request.method === "POST") {
+          if (!checkRateLimit(source)) {
+            sendSttError(response, 429, "语音识别请求过于频繁，请稍后再试", "rate_limited");
+            return;
+          }
+          const ct = String(request.headers["content-type"] || "").toLowerCase();
+          let audioBuffer = null;
+          let mimeType = "";
+          let filename = "";
+          let providerId = url.searchParams.get("provider") || String(request.headers["x-stt-provider"] || "");
+          let modelOverride = url.searchParams.get("model") || String(request.headers["x-stt-model"] || "");
+          let language = url.searchParams.get("language") || String(request.headers["x-stt-language"] || "");
+          let promptOverride = url.searchParams.get("prompt") || "";
+
+          if (ct.includes("application/json")) {
+            const rawBuf = await readRequestBuffer(request, STT_MAX_JSON_BODY_BYTES);
+            let body;
+            try {
+              body = JSON.parse(rawBuf.toString("utf8") || "{}");
+            } catch {
+              sendSttError(response, 400, "请求体不是合法的 JSON", "invalid_json");
+              return;
+            }
+            const b64Raw = typeof body.audioBase64 === "string" ? body.audioBase64.trim() : "";
+            if (!b64Raw) {
+              sendSttError(response, 400, "缺少 audioBase64 音频字段", "empty_audio");
+              return;
+            }
+            let b64 = b64Raw;
+            const dataUriMatch = /^data:([^;,]+);base64,(.+)$/i.exec(b64Raw);
+            if (dataUriMatch) {
+              mimeType = dataUriMatch[1];
+              b64 = dataUriMatch[2];
+            }
+            if (typeof body.mimeType === "string" && body.mimeType.trim()) mimeType = body.mimeType.trim();
+            if (typeof body.filename === "string" && body.filename.trim()) filename = body.filename.trim();
+            if (typeof body.providerId === "string" && body.providerId.trim()) providerId = body.providerId.trim();
+            if (typeof body.model === "string" && body.model.trim()) modelOverride = body.model.trim();
+            if (typeof body.language === "string" && body.language.trim()) language = body.language.trim();
+            if (typeof body.prompt === "string" && body.prompt.trim()) promptOverride = body.prompt.trim();
+            audioBuffer = Buffer.from(b64, "base64");
+          } else if (ct.includes("multipart/form-data")) {
+            const rawBuf = await readRequestBuffer(request, STT_MAX_BYTES + 256 * 1024);
+            const parsed = parseMultipartFormData(rawBuf, request.headers["content-type"]);
+            if (!parsed || !parsed.file) {
+              sendSttError(response, 400, "multipart 表单缺少音频 file 字段", "empty_audio");
+              return;
+            }
+            audioBuffer = parsed.file.buffer;
+            mimeType = parsed.file.mimeType;
+            filename = parsed.file.filename;
+            if (parsed.fields.providerId || parsed.fields.provider) providerId = parsed.fields.providerId || parsed.fields.provider;
+            if (parsed.fields.model) modelOverride = parsed.fields.model;
+            if (parsed.fields.language) language = parsed.fields.language;
+            if (parsed.fields.prompt) promptOverride = parsed.fields.prompt;
+          } else {
+            audioBuffer = await readRequestBuffer(request, STT_MAX_BYTES);
+            mimeType = ct;
+          }
+
+          if (!audioBuffer || audioBuffer.length === 0) {
+            sendSttError(response, 400, "音频数据为空", "empty_audio");
+            return;
+          }
+          if (audioBuffer.length > STT_MAX_BYTES) {
+            sendSttError(response, 413, `音频体积超过上限（最大 ${Math.round(STT_MAX_BYTES / (1024 * 1024))} MB）`, "payload_too_large");
+            return;
+          }
+
+          const audioInfo = detectAudioInfo(mimeType, audioBuffer, filename);
+          const resolved = sttStore.resolveAccount(accountId);
+          const chosenId = providerId ? providerId.trim().toLowerCase() : resolved.activeProviderId;
+          const provider = chosenId ? resolved.byId.get(chosenId) || null : null;
+          if (providerId && !provider) {
+            sendSttError(response, 400, `未找到语音识别供应商：${providerId}`, "unknown_provider");
+            return;
+          }
+
+          const result = await transcribeWithProvider({
+            provider,
+            audioBuffer,
+            audioInfo,
+            modelOverride,
+            language,
+            promptOverride,
+            fetchImpl,
+          });
+          sendJson(response, 200, { ok: true, ...result });
+          return;
+        }
+
+        if (pathname === "/api/stt/config" || pathname === "/api/stt/test" || pathname === "/api/stt/transcribe" || pathname === "/api/stt") {
+          sendSttError(response, 405, "不支持的请求方法", "method_not_allowed");
+          return;
+        }
+        sendSttError(response, 404, "未知语音接口路径", "not_found");
+      } catch (err) {
+        const status = err && typeof err.statusCode === "number" ? err.statusCode : 500;
+        const errCode = (err && typeof err.code === "string" && err.code) || "internal_error";
+        const message = (err && typeof err.message === "string" && err.message) || "语音服务处理失败";
+        if (status >= 500) log("STT 请求失败:", pathname, errCode, message);
+        sendSttError(response, status, message, errCode);
+      }
+    })();
+
+    return true;
+  };
+}
+
+module.exports = {
+  STT_MAX_BYTES,
+  STT_MAX_DURATION_SEC,
+  STT_PROTOCOLS,
+  BUILTIN_STT_PROVIDERS,
+  DEFAULT_OMNI_TRANSCRIBE_PROMPT,
+  maskApiKey,
+  normalizeSttBaseUrl,
+  detectAudioInfo,
+  createTestWavBuffer,
+  parseMultipartFormData,
+  SttStore,
+  transcribeWithProvider,
+  createSttHttpHandler,
+};

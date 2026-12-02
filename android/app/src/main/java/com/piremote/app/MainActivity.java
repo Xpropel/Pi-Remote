@@ -1,6 +1,9 @@
 package com.piremote.app;
 
 import android.content.Context;
+import android.content.res.Configuration;
+import android.graphics.Color;
+import android.graphics.drawable.ColorDrawable;
 import android.os.Bundle;
 import android.view.View;
 import android.view.ViewGroup;
@@ -13,6 +16,9 @@ import androidx.core.view.WindowInsetsCompat;
 import com.getcapacitor.BridgeActivity;
 
 public class MainActivity extends BridgeActivity {
+    private static final int CANVAS_DARK = Color.parseColor("#141517");
+    private static final int CANVAS_LIGHT = Color.parseColor("#F6F7F9");
+
     private final Runnable resyncInsetsFastRunnable = this::syncSafeInsets;
     private final Runnable resyncInsetsSettledRunnable = this::syncSafeInsets;
 
@@ -20,8 +26,17 @@ public class MainActivity extends BridgeActivity {
     protected void onCreate(Bundle savedInstanceState) {
         registerPlugin(PiLiveUpdatePlugin.class);
         registerPlugin(PiFileSaverPlugin.class);
+        registerPlugin(PiSpeechPlugin.class);
+        registerPlugin(PiHapticsPlugin.class);
         super.onCreate(savedInstanceState);
+        applyAdaptiveCanvasBackground();
         applySafeInsets();
+    }
+
+    @Override
+    public void onConfigurationChanged(Configuration newConfig) {
+        super.onConfigurationChanged(newConfig);
+        applyAdaptiveCanvasBackground();
     }
 
     @Override
@@ -160,6 +175,25 @@ public class MainActivity extends BridgeActivity {
         root.postDelayed(resyncInsetsSettledRunnable, 350L);
     }
 
+    private int adaptiveCanvasColor() {
+        int nightMask = getResources().getConfiguration().uiMode & Configuration.UI_MODE_NIGHT_MASK;
+        return nightMask == Configuration.UI_MODE_NIGHT_YES ? CANVAS_DARK : CANVAS_LIGHT;
+    }
+
+    private void applyAdaptiveCanvasBackground() {
+        int bg = adaptiveCanvasColor();
+        if (getWindow() != null) {
+            getWindow().setBackgroundDrawable(new ColorDrawable(bg));
+        }
+        View root = findViewById(android.R.id.content);
+        if (root != null) {
+            root.setBackgroundColor(bg);
+        }
+        if (getBridge() != null && getBridge().getWebView() != null) {
+            getBridge().getWebView().setBackgroundColor(bg);
+        }
+    }
+
     private void configureWebView() {
         if (getBridge() == null) return;
         WebView webView = getBridge().getWebView();
@@ -168,6 +202,10 @@ public class MainActivity extends BridgeActivity {
         settings.setDomStorageEnabled(true);
         settings.setMixedContentMode(WebSettings.MIXED_CONTENT_ALWAYS_ALLOW);
         settings.setMediaPlaybackRequiresUserGesture(false);
+        webView.setBackgroundColor(adaptiveCanvasColor());
+        webView.setOverScrollMode(View.OVER_SCROLL_NEVER);
+        webView.setVerticalScrollBarEnabled(false);
+        webView.setHorizontalScrollBarEnabled(false);
         ViewGroup.LayoutParams lp = webView.getLayoutParams();
         if (lp != null) {
             lp.width = ViewGroup.LayoutParams.MATCH_PARENT;

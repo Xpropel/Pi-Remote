@@ -7,8 +7,9 @@
  *   - "Working"  : model is busy / generating text (not in a thinking block, not running a script)
  *   - "Thinking" : model is actively reasoning inside a thinking block
  *   - "Running"  : waiting for a script / tool execution (bash, powershell, edit, etc.)
+ *   - "Asking"   : model is asking the user a question (`ask_user` / input / choice) and waiting for reply
+ *   - "Confirm"  : waiting for tool approval / permission confirmation
  *   - "Worked"   : model finished replying cleanly
- *   - "Confirm"  : waiting for user confirmation / approval dialog
  *   - "Failed"   : turn ended with an error
  *
  * Expanded Fluid Cloud card content:
@@ -20,12 +21,13 @@
  * Pure TypeScript (no React runtime dependency) so Node unit tests can import
  * and verify state derivation directly.
  */
+import { dialogIsApproval } from "../pi/model/dialogCard.ts"
 import { isAndroidNative, isNativeApp, type StorageLike } from "../relay/relayEndpoint.ts"
 
 export const LIVE_UPDATE_ENABLED_KEY = "pi_remote_android_live_update_v1"
 export const LIVE_UPDATE_PREF_EVENT = "pi-remote:live-update-pref"
 
-export type LiveUpdatePhase = "idle" | "working" | "thinking" | "running" | "waiting" | "done" | "error"
+export type LiveUpdatePhase = "idle" | "working" | "thinking" | "running" | "asking" | "waiting" | "done" | "error"
 
 export interface LiveUpdatePayload {
   phase: LiveUpdatePhase
@@ -71,14 +73,27 @@ export interface LiveUpdateTaskLike {
   activeForm?: string
 }
 
+export interface LiveUpdateDialogLike {
+  dialogId?: string
+  kind?: string
+  title?: string
+  options?: readonly string[]
+  message?: string
+}
+
+export interface LiveUpdatePromptLike {
+  kind?: string
+  title?: string
+}
+
 export interface LiveUpdateRoomLike {
   id: string
   online?: boolean
   busy?: boolean
   lastActivity?: number
   lastEvent?: { type?: string; toolName?: string; at?: number } | null
-  waiting?: readonly unknown[]
-  waitingPrompt?: unknown
+  waiting?: readonly LiveUpdateDialogLike[]
+  waitingPrompt?: LiveUpdatePromptLike | null | unknown
 }
 
 export interface LiveUpdateTurnEndLike {
@@ -122,6 +137,10 @@ export interface LiveUpdateInput {
   taskList?: readonly LiveUpdateTaskLike[]
   dialogsCount: number
   hasUiPrompt: boolean
+  /** Optional open dialog descriptors for distinguishing model questions (`Asking`) vs tool approvals (`Confirm`). */
+  dialogs?: readonly LiveUpdateDialogLike[]
+  /** Optional legacy uiPrompt descriptor when `dialogs` is empty. */
+  uiPrompt?: LiveUpdatePromptLike | null
   rooms: readonly LiveUpdateRoomLike[]
   turnEnd?: LiveUpdateTurnEndLike | null
   roomTurnEnds?: readonly LiveUpdateTurnEndLike[]
@@ -470,12 +489,54 @@ function attachCardMeta(
   }
 }
 
+const APPROVAL_TITLE_RE = /^(?:Allow\s+\S+(?:\s+outside the workspace)?\?|允许(?:向工作区外)?执行\s+\S+？)/i
+
+function isAskUserToolName(raw: string | null | undefined): boolean {
+  const s = (raw || "").trim().toLowerCase()
+  return s === "ask_user" || s === "askuser" || s === "ask_question" || s === "askuserquestion"
+}
+
+/**
+ * Classify a pending dialog/prompt into:
+ *   - `"asking"`  : model is asking the user a question (`ask_user` / input / choice) and awaiting reply
+ *   - `"waiting"` : tool approval gate or generic confirmation requiring user approval
+ */
+export function classifyWaitingPrompt(
+  prompt: LiveUpdateDialogLike | LiveUpdatePromptLike | null | undefined,
+  runningToolName?: string,
+): { phase: "asking" | "waiting"; questionText?: string } {
+  const obj = prompt && typeof prompt === "object" ? (prompt as LiveUpdateDialogLike) : null
+  const kind = typeof obj?.kind === "string" ? obj.kind.trim().toLowerCase() : ""
+  const title = typeof obj?.title === "string" ? obj.title.trim() : ""
+
+  if (obj && dialogIsApproval({ kind, title, options: obj.options ? [...obj.options] : undefined, message: obj.message })) {
+    return { phase: "waiting" }
+  }
+  if (title && APPROVAL_TITLE_RE.test(title)) {
+    return { phase: "waiting" }
+  }
+  if (
+    kind === "input" ||
+    kind === "editor" ||
+    kind === "multiselect" ||
+    kind === "select" ||
+    (kind === "confirm" && isAskUserToolName(runningToolName)) ||
+    (!kind && isAskUserToolName(runningToolName))
+  ) {
+    const rawQuestion = title || (typeof obj?.message === "string" ? obj.message.trim() : "")
+    const cleanQuestion = rawQuestion ? sanitizeCardText(rawQuestion, "", 100) : ""
+    return { phase: "asking", ...(cleanQuestion ? { questionText: cleanQuestion } : {}) }
+  }
+  return { phase: "waiting" }
+}
+
 /**
  * Derive the current Android Fluid Cloud / Live Activity state from the latest
  * active conversation on the relay.
  *
  * State mapping:
- *   - Waiting confirmation -> "Confirm"
+ *   - Model asking user     -> "Asking"
+ *   - Waiting confirmation  -> "Confirm"
  *   - Executing script/tool -> "Running"
  *   - Model thinking block  -> "Thinking"
  *   - Model busy (default)  -> "Working"
@@ -489,8 +550,27 @@ export function deriveLiveUpdatePayload(input: LiveUpdateInput): { payload: Live
   const currentRoom = input.roomId ? rooms.find((r) => r.id === input.roomId) ?? null : null
   const taskSummary = selectThreeTaskNodes(input.taskList)
 
-  // 1. Highest priority: waiting for user confirmation / answer (current or any online room)
-  if (input.dialogsCount > 0 || input.hasUiPrompt) {
+  // 1. Highest priority: model asking user a question or waiting for approval (current or any online room)
+  const activeDialog = input.dialogs && input.dialogs.length > 0 ? input.dialogs[0] : null
+  const activePrompt = activeDialog ?? (input.uiPrompt ?? null)
+  if (input.dialogsCount > 0 || input.hasUiPrompt || activePrompt !== null) {
+    const classified = classifyWaitingPrompt(activePrompt, input.runningToolName)
+    if (classified.phase === "asking") {
+      const detail = classified.questionText || "Waiting for your reply"
+      return {
+        payload: attachCardMeta(
+          {
+            phase: "asking",
+            chip: "Asking",
+            title: "Question for you",
+            detail,
+            roomId: input.roomId || undefined,
+          },
+          input,
+          { targetRoomId: input.roomId || undefined, includeModel: true, liveActivityText: detail },
+        ),
+      }
+    }
     return {
       payload: attachCardMeta(
         {
@@ -510,6 +590,28 @@ export function deriveLiveUpdatePayload(input: LiveUpdateInput): { payload: Live
   )
   const waitingRoom = pickMostRecentRoom(waitingRooms, input.roomId)
   if (waitingRoom) {
+    const bgPrompt =
+      (waitingRoom.waiting && waitingRoom.waiting.length > 0 ? waitingRoom.waiting[0] : null) ??
+      (waitingRoom.waitingPrompt && typeof waitingRoom.waitingPrompt === "object"
+        ? (waitingRoom.waitingPrompt as LiveUpdatePromptLike)
+        : null)
+    const classified = classifyWaitingPrompt(bgPrompt, waitingRoom.lastEvent?.toolName)
+    if (classified.phase === "asking") {
+      const detail = classified.questionText || "Waiting for your reply"
+      return {
+        payload: attachCardMeta(
+          {
+            phase: "asking",
+            chip: "Asking",
+            title: "Question for you",
+            detail,
+            roomId: waitingRoom.id,
+          },
+          input,
+          { targetRoomId: waitingRoom.id, liveActivityText: detail },
+        ),
+      }
+    }
     return {
       payload: attachCardMeta(
         {
@@ -525,7 +627,7 @@ export function deriveLiveUpdatePayload(input: LiveUpdateInput): { payload: Live
     }
   }
 
-  // 2. Active current conversation: Running (script/tool) > Thinking (reasoning) > Working (generating/busy)
+  // 2. Active current conversation: Asking (ask_user tool) > Running (script/tool) > Thinking (reasoning) > Working (generating/busy)
   if (input.busy) {
     const hasLocalToolTracking = input.runningToolName !== undefined
     const activeToolName = hasLocalToolTracking
@@ -533,6 +635,23 @@ export function deriveLiveUpdatePayload(input: LiveUpdateInput): { payload: Live
       : isToolRunningEvent(currentRoom?.lastEvent)
         ? currentRoom?.lastEvent?.toolName || "script"
         : ""
+
+    if (isAskUserToolName(activeToolName)) {
+      const askDetail = sanitizeCardText(input.runningToolCommand, "Waiting for your reply", 100)
+      return {
+        payload: attachCardMeta(
+          {
+            phase: "asking",
+            chip: "Asking",
+            title: "Question for you",
+            detail: askDetail,
+            ...(input.roomId ? { roomId: input.roomId } : {}),
+          },
+          input,
+          { targetRoomId: input.roomId || undefined, includeModel: true, liveActivityText: askDetail },
+        ),
+      }
+    }
 
     if (activeToolName) {
       const toolDetail = formatToolRunDetail(activeToolName, input.runningToolCommand)
@@ -602,6 +721,21 @@ export function deriveLiveUpdatePayload(input: LiveUpdateInput): { payload: Live
   const busyRooms = rooms.filter((r) => r.online !== false && r.busy === true)
   const busyRoom = pickMostRecentRoom(busyRooms, input.roomId)
   if (busyRoom) {
+    if (isToolRunningEvent(busyRoom.lastEvent) && isAskUserToolName(busyRoom.lastEvent?.toolName)) {
+      return {
+        payload: attachCardMeta(
+          {
+            phase: "asking",
+            chip: "Asking",
+            title: "Question for you",
+            detail: "Waiting for your reply",
+            roomId: busyRoom.id,
+          },
+          input,
+          { targetRoomId: busyRoom.id, liveActivityText: "Waiting for your reply" },
+        ),
+      }
+    }
     if (isToolRunningEvent(busyRoom.lastEvent)) {
       const detail = formatToolRunDetail(busyRoom.lastEvent?.toolName)
       return {
@@ -729,7 +863,7 @@ interface PiLiveUpdateNative {
     canPostPromoted?: boolean
   }>
   clear(): Promise<{ ok: boolean }>
-  runDemo(): Promise<{ ok: boolean; reason?: string; canPostPromoted?: boolean }>
+  runDemo(opts?: { phase?: string }): Promise<{ ok: boolean; reason?: string; canPostPromoted?: boolean }>
 }
 
 export interface LiveCapsuleSnapshot {
@@ -840,10 +974,34 @@ export function clearLiveCapsule(): void {
   if (capsuleState.phase !== "idle") emitCapsule(IDLE_CAPSULE)
 }
 
-/** Run the 4-state preview timeline: Working -> Thinking -> Running -> Worked -> auto-clear. */
-export function startInAppLiveDemo(): void {
+/** Run the 5-state preview timeline: Working -> Thinking -> Running -> Asking -> Worked -> auto-clear. */
+export function startInAppLiveDemo(focusPhase?: LiveUpdatePhase): void {
   clearLiveCapsule()
   const startedAt = Date.now()
+  if (focusPhase === "asking") {
+    publishLiveCapsule(
+      {
+        phase: "asking",
+        chip: "Asking",
+        title: "Question for you",
+        sessionTitle: "Say hello in one short sentence",
+        modelProvider: "deepseek",
+        modelId: "deepseek-v4.1-flash",
+        contextPercent: 26,
+        liveActivityText: "Should I deploy the release build to production?",
+        detail: "Should I deploy the release build to production?",
+        startedAt,
+        roomId: "demo",
+      },
+      { demo: true },
+    )
+    demoTimers.push(
+      setTimeout(() => {
+        clearLiveCapsule()
+      }, 15000),
+    )
+    return
+  }
   const initialTasks = [
     "✓ Inspect relay state",
     "▸ Update Live Activity card",
@@ -913,6 +1071,24 @@ export function startInAppLiveDemo(): void {
       )
     }, 6000),
     setTimeout(() => {
+      publishLiveCapsule(
+        {
+          phase: "asking",
+          chip: "Asking",
+          title: "Question for you",
+          sessionTitle: "Say hello in one short sentence",
+          modelProvider: "deepseek",
+          modelId: "deepseek-v4.1-flash",
+          contextPercent: 26,
+          liveActivityText: "Should I deploy the release build to production?",
+          detail: "Should I deploy the release build to production?",
+          startedAt,
+          roomId: "demo",
+        },
+        { demo: true },
+      )
+    }, 8500),
+    setTimeout(() => {
       const completedTasks = [
         "✓ Inspect relay state",
         "✓ Update Live Activity card",
@@ -939,10 +1115,10 @@ export function startInAppLiveDemo(): void {
         },
         { demo: true },
       )
-    }, 9000),
+    }, 11500),
     setTimeout(() => {
       clearLiveCapsule()
-    }, 17500),
+    }, 20000),
   )
 }
 
@@ -969,7 +1145,7 @@ function wrapNativePlugin(raw: PiLiveUpdateNative): PiLiveUpdateNative {
         : Promise.resolve({ opened: false }),
     update: (opts) => raw.update(opts),
     clear: () => raw.clear(),
-    runDemo: () => raw.runDemo(),
+    runDemo: (opts) => (opts ? raw.runDemo(opts) : raw.runDemo()),
   }
 }
 
@@ -1076,12 +1252,14 @@ export async function androidLiveUpdateClear(): Promise<void> {
   }
 }
 
-export async function androidLiveUpdateRunDemo(): Promise<{ ok: boolean; reason?: string; canPostPromoted?: boolean }> {
-  startInAppLiveDemo()
+export async function androidLiveUpdateRunDemo(
+  focusPhase?: LiveUpdatePhase,
+): Promise<{ ok: boolean; reason?: string; canPostPromoted?: boolean }> {
+  startInAppLiveDemo(focusPhase)
   const plugin = await getPlugin()
   if (!plugin) return { ok: false, reason: "not_native" }
   try {
-    return await plugin.runDemo()
+    return await (focusPhase ? plugin.runDemo({ phase: focusPhase }) : plugin.runDemo())
   } catch {
     return { ok: false, reason: "plugin_error" }
   }

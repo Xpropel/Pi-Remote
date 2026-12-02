@@ -45,7 +45,7 @@ import { PairingContainer } from "./PairingContainer"
 import { PaneContainer } from "./PaneContainer"
 import { A_SESSION_INFO, SessionInfoSheet, useSessionHead } from "./SessionInfoContainer"
 import { A_SESSION_MENU, SessionMenuContainer } from "./SessionMenuContainer"
-import { SettingsRoute } from "./SettingsRoute"
+import { preloadSettingsPage, SettingsRoute } from "./SettingsRoute"
 import { TaskPanelContainer } from "./TaskPanelContainer"
 import { TranscriptContainer } from "./TranscriptContainer"
 import type { PiAppProps, PiContainerProps, PiSessionExtras, Relay } from "./types"
@@ -85,6 +85,11 @@ function useBootKind(relay: Relay) {
  */
 function PhoneNavShell(props: PiAppProps & { theme?: PiTheme }) {
   const { anchorRef, ...nav } = usePiPhoneNav(props, useBootKind(props.relay))
+  useEffect(() => {
+    if (!props.relay.authed) return
+    const timer = window.setTimeout(() => preloadSettingsPage("phone"), 900)
+    return () => window.clearTimeout(timer)
+  }, [props.relay.authed])
   return (
     <>
       <PhoneShell {...props} nav={nav} />

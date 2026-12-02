@@ -7,6 +7,7 @@ import {
   useState,
   type ClipboardEvent,
   type ComponentProps,
+  type CSSProperties,
   type DragEvent,
   type KeyboardEvent,
   type MouseEvent,
@@ -14,10 +15,12 @@ import {
   type RefObject,
 } from "react"
 import { FileChip, GhostIconButton, MediaImage, RoundIconButton, TextSelector } from "@/components/kit"
-import { ChevronDown, Square, X } from "@/components/kit/icons"
+import { ChevronDown, Mic, Square, X } from "@/components/kit/icons"
 import { usePiFrame } from "@/components/pi/shared/frame"
 import { usePiControllableOpen, usePiLayer, usePiStatic } from "@/components/pi/shared/layers"
 import { PiSpinner } from "@/components/pi/shared/PiSpinner"
+import { hapticImpact, hapticSelection, hapticWarning } from "@/platform/haptics"
+import { isVoiceInputSupported, startVoiceRecognition, type VoiceSession } from "@/platform/voice"
 import { cn } from "@/lib/utils"
 import { composerBlockOf, composerButtonLabel } from "@/pi/model/composerButton"
 import { useComposerEnter } from "@/pi/headless/useComposerEnter"
@@ -497,6 +500,79 @@ export function PiFollowUpComposer({
     }
   }, [isStatic, twoLayer, value])
 
+  const [dragActive, setDragActive] = useState(false)
+  const [voiceActive, setVoiceActive] = useState(false)
+  const [voiceInterim, setVoiceInterim] = useState("")
+  const [voiceLevel, setVoiceLevel] = useState<number | null>(null)
+  const [voiceError, setVoiceError] = useState("")
+  const voiceSessionRef = useRef<VoiceSession | null>(null)
+  const voiceErrorTimerRef = useRef<number | null>(null)
+  const voiceSupported = useMemo(() => !isStatic && isVoiceInputSupported(), [isStatic])
+
+  useEffect(() => {
+    return () => {
+      voiceSessionRef.current?.abort()
+      voiceSessionRef.current = null
+      if (voiceErrorTimerRef.current !== null) {
+        window.clearTimeout(voiceErrorTimerRef.current)
+        voiceErrorTimerRef.current = null
+      }
+    }
+  }, [])
+
+  const showVoiceError = (code: string) => {
+    const message =
+      code === "not-allowed"
+        ? "麦克风权限未开启"
+        : code === "service-not-allowed"
+          ? "当前设备未安装系统语音服务，可在「设置 › 通用」配置云端语音"
+          : code === "no-speech"
+            ? "未检测到语音，请重试"
+            : "语音输入暂不可用"
+    setVoiceError(message)
+    hapticWarning()
+    if (voiceErrorTimerRef.current !== null) window.clearTimeout(voiceErrorTimerRef.current)
+    voiceErrorTimerRef.current = window.setTimeout(() => {
+      setVoiceError("")
+      voiceErrorTimerRef.current = null
+    }, 3500)
+  }
+
+  const toggleVoice = () => {
+    if (voiceActive) {
+      voiceSessionRef.current?.stop()
+      voiceSessionRef.current = null
+      setVoiceActive(false)
+      setVoiceInterim("")
+      setVoiceLevel(null)
+      hapticSelection()
+      return
+    }
+    setVoiceError("")
+    hapticImpact("light")
+    const session = startVoiceRecognition({
+      onInterim: (interim) => setVoiceInterim(interim),
+      onLevel: (level) => setVoiceLevel(Math.max(0, Math.min(1, level))),
+      onError: (code) => showVoiceError(code),
+      onFinal: (spoken) => {
+        const base = valueRef.current
+        const sep = base && !/\s$/.test(base) ? " " : ""
+        const next = `${base}${sep}${spoken}`
+        setDraftValue(next, next.length)
+      },
+      onEnd: () => {
+        voiceSessionRef.current = null
+        setVoiceActive(false)
+        setVoiceInterim("")
+        setVoiceLevel(null)
+      },
+    })
+    if (session) {
+      voiceSessionRef.current = session
+      setVoiceActive(true)
+    }
+  }
+
   const rootInteractive = isStatic
     ? {}
     : {
@@ -507,6 +583,16 @@ export function PiFollowUpComposer({
           event.preventDefault()
           inputRef.current?.focus()
         },
+        onDragEnter: (event: DragEvent<HTMLDivElement>) => {
+          const hasFiles = Boolean(event.dataTransfer?.types?.includes("Files")) || Boolean(event.dataTransfer?.files?.length)
+          if (!hasFiles || disabled || blocked || (!onDropFiles && !onImportFiles && !onAddFiles)) return
+          event.preventDefault()
+          setDragActive(true)
+        },
+        onDragLeave: (event: DragEvent<HTMLDivElement>) => {
+          if (event.currentTarget.contains(event.relatedTarget as Node | null)) return
+          setDragActive(false)
+        },
         onDragOver: (event: DragEvent<HTMLDivElement>) => {
           const hasFiles = Boolean(event.dataTransfer?.types?.includes("Files")) || Boolean(event.dataTransfer?.files?.length)
           if (!hasFiles) return
@@ -515,14 +601,17 @@ export function PiFollowUpComposer({
           if (event.dataTransfer) {
             event.dataTransfer.dropEffect = disabled || blocked || (!onDropFiles && !onImportFiles && !onAddFiles) ? "none" : "copy"
           }
+          if (!disabled && !blocked && (onDropFiles || onImportFiles || onAddFiles)) setDragActive(true)
         },
         onDrop: (event: DragEvent<HTMLDivElement>) => {
+          setDragActive(false)
           const rawFiles = event.dataTransfer?.files
           const hasFiles = (rawFiles?.length ?? 0) > 0 || Boolean(event.dataTransfer?.types?.includes("Files"))
           if (!hasFiles) return
           event.preventDefault()
           event.stopPropagation()
           if (disabled || blocked || !rawFiles?.length) return
+          hapticImpact("light")
           const files = Array.from(rawFiles)
           if (onDropFiles) onDropFiles(files)
           else if (onImportFiles) onImportFiles(files)
@@ -641,6 +730,7 @@ export function PiFollowUpComposer({
             // 点发送不抢输入框的焦点（手机：不收键盘，design §4.2 第 6 条）
             onPointerDown: (event: { preventDefault(): void }) => event.preventDefault(),
             onClick: () => {
+              hapticImpact("light")
               if (btn.variant === "stop") onStop?.()
               else if (canSend) onSend?.()
             },
@@ -919,6 +1009,44 @@ export function PiFollowUpComposer({
     </KeyboardMenu>
   ) : null
 
+  const builtInVoiceNode =
+    voiceSlot === undefined && voiceSupported && !disabled && !blocked && (phone || voiceActive) ? (
+      <button
+        type="button"
+        data-cw-id="pi-composer-voice"
+        aria-label={voiceActive ? "停止语音输入" : "语音输入"}
+        title={voiceActive ? "停止语音输入" : "语音输入"}
+        aria-pressed={voiceActive}
+        data-pi-press="sm"
+        onPointerDown={keepFocus}
+        onMouseDown={keepFocus}
+        onClick={toggleVoice}
+        className={cn(
+          "inline-flex size-8 shrink-0 items-center justify-center rounded-full transition",
+          voiceActive
+            ? "bg-(--pi-tint-blue) text-(--cw-blue)"
+            : "text-(--cw-pi-text-secondary) hover:bg-(--cw-row-hover) hover:text-(--cw-text)",
+          phone && TOUCH_44_BOX,
+        )}
+      >
+        {voiceActive ? (
+          <span
+            className="pi-voice-wave"
+            data-live-level={voiceLevel !== null ? "true" : undefined}
+            style={voiceLevel !== null ? ({ "--pi-voice-level": voiceLevel.toFixed(2) } as CSSProperties) : undefined}
+            aria-hidden
+          >
+            <span />
+            <span />
+            <span />
+          </span>
+        ) : (
+          <Mic size={16} strokeWidth={1.7} aria-hidden />
+        )}
+      </button>
+    ) : null
+  const effectiveVoiceSlot = voiceSlot === undefined ? builtInVoiceNode : voiceSlot || null
+
   if (!twoLayer) {
     return (
       <div
@@ -928,6 +1056,8 @@ export function PiFollowUpComposer({
         className={cn(
           "flex min-w-0 items-center rounded-(--cw-radius-composer) border border-solid border-(--cw-border) bg-(--cw-surface) shadow-(--cw-shadow-composer) focus-within:border-(--cw-pi-field-focus-border)",
           phone ? "min-h-[52px] gap-2 py-1 pr-1.5 pl-2.5" : "h-(--cw-composer-min-h) gap-2 px-2.5",
+          phone && !isStatic && "pi-floating-bar",
+          dragActive && "pi-dropzone-active",
           disabled && "bg-(--cw-bg)",
           !isStatic && "relative",
           className,
@@ -940,7 +1070,7 @@ export function PiFollowUpComposer({
           top,
           <div key="controls" className="flex shrink-0 items-center gap-2.5">
             {modelNode}
-            {voiceSlot}
+            {effectiveVoiceSlot}
             {ghostStop}
             {action}
           </div>,
@@ -959,6 +1089,8 @@ export function PiFollowUpComposer({
       className={cn(
         "flex min-w-0 flex-col rounded-[22px] border border-solid border-(--cw-border) bg-(--cw-surface) shadow-(--cw-shadow-composer) focus-within:border-(--cw-pi-field-focus-border)",
         phone ? "min-h-[92px]" : isStatic && "min-h-(--cw-composer-new-min-h)",
+        phone && !isStatic && "pi-floating-bar",
+        dragActive && "pi-dropzone-active",
         disabled && "bg-(--cw-bg)",
         !isStatic && "relative",
         className,
@@ -967,13 +1099,42 @@ export function PiFollowUpComposer({
       {...rest}
     >
       {[
+        voiceActive && voiceInterim ? (
+          <div
+            key="voice-interim"
+            role="status"
+            aria-live="polite"
+            className="flex items-center gap-2 px-3.5 pt-2.5 text-(length:--cw-text-xs) text-(--cw-blue)"
+          >
+            <span
+              className="pi-voice-wave"
+              data-live-level={voiceLevel !== null ? "true" : undefined}
+              style={voiceLevel !== null ? ({ "--pi-voice-level": voiceLevel.toFixed(2) } as CSSProperties) : undefined}
+              aria-hidden
+            >
+              <span />
+              <span />
+              <span />
+            </span>
+            <span className="truncate">{voiceInterim}</span>
+          </div>
+        ) : voiceError ? (
+          <div
+            key="voice-error"
+            role="status"
+            aria-live="polite"
+            className="flex items-center gap-2 px-3.5 pt-2.5 text-(length:--cw-text-xs) text-(--cw-pi-warning)"
+          >
+            <span className="truncate">{voiceError}</span>
+          </div>
+        ) : null,
         // 上层：引用 chip 行 → 待发缩略图 → 文字（文字区最高 132 / 200，超出框内滚动）
         top,
         // 下层：+ / 模型 · 思考级别 ∨ …… [裸停止] 黑圆钮
         <div key="bottom" className={cn("mt-auto flex min-w-0 items-center gap-2.5 px-2 pt-2 pb-2", phone && "gap-3 px-2 pb-2")}>
           {plus}
           <div className="flex min-w-0 flex-1 items-center">{modelNode}</div>
-          {voiceSlot}
+          {effectiveVoiceSlot}
           {ghostStop}
           {action}
         </div>,

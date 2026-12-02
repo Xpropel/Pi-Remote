@@ -52,6 +52,7 @@ import { readOnlyHintOf, settingsFeedbackFor, useSettingsDocument, useSettingsWr
 import { MobileSettingsWriteNote } from "../../pages/settingsWriteFeedback.tsx"
 import { settingsPiRestartBannerOf } from "../../pages/settingsPiRestart.ts"
 import { SettingsPiRestartDialog, useSettingsPiRestart } from "../../pages/useSettingsPiRestart.tsx"
+import { catalogModelSpecsOf } from "../../pages/modelContextOptions.ts"
 import {
   ModelConfigModal,
   ProviderConfigModal,
@@ -156,6 +157,7 @@ export function ModelPage() {
       ),
     [providersQuery.data, modelsData, thinkingLabelMap, modelsConfigQuery.data, configuredEnabledModels],
   )
+  const catalogModels = useMemo(() => catalogModelSpecsOf(modelsData), [modelsData])
   const providerFold = useMemo(() => splitSettingsProviders(providers), [providers])
   const [providersExpanded, setProvidersExpanded] = useState(false)
   const [expandedProviders, setExpandedProviders] = useState<Record<string, boolean>>({})
@@ -698,6 +700,7 @@ export function ModelPage() {
         providerId={modelModal.providerId}
         providerLabel={modelModal.providerLabel}
         initialModel={modelModal.initial}
+        catalogModels={catalogModels}
         onClose={() => setModelModal({ open: false, providerId: "", initial: null })}
         onSave={handleSaveModel}
         onDelete={modelModal.initial ? handleDeleteModel : undefined}

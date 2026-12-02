@@ -1,9 +1,12 @@
+import type { CSSProperties } from "react"
 import { cn } from "@/lib/utils"
 import { ArrowRight, Folder, LogOut, Plus, Settings } from "@/components/kit/icons"
 import { PiButton } from "@/components/pi/shared/PiButton"
 import { PiCenteredState } from "@/components/pi/shared/PiFeedback"
 import { PiMark, PiPlatformIcon } from "@/components/pi/shared/PiMark"
+import { PiNumberTicker, PiSkeleton, PiTagList } from "@/components/pi/shared/PiMicroWidgets"
 import { PiSpinner } from "@/components/pi/shared/PiSpinner"
+import { hapticImpact, hapticSelection } from "@/platform/haptics"
 import type { PiDeviceHubCard } from "@/pi/model/deviceHub"
 import type { RemoteControllersState } from "@/relay/controllers"
 import { PiDeviceHubRemote } from "./PiDeviceHubRemote"
@@ -145,8 +148,10 @@ export function PiDeviceHub({
               {subtitle && (
                 <span
                   className={cn(
-                    "inline-flex items-center gap-1.5 rounded-full border border-(--cw-divider-soft) bg-(--cw-surface) px-2.5 py-0.5 text-(length:--cw-text-xs) font-medium",
-                    onlineCount > 0 ? "text-(--cw-green)" : "text-(--cw-pi-text-secondary)",
+                    "pi-tabular inline-flex items-center gap-1.5 rounded-full border px-2.5 py-0.5 text-(length:--cw-text-xs) font-medium",
+                    onlineCount > 0
+                      ? "border-(--pi-tint-green-border) bg-(--pi-tint-green) text-(--cw-green)"
+                      : "border-(--cw-divider-soft) bg-(--cw-surface) text-(--cw-pi-text-secondary)",
                   )}
                 >
                   <span
@@ -156,7 +161,7 @@ export function PiDeviceHub({
                       onlineCount > 0 ? "bg-(--cw-green-solid)" : "bg-(--cw-status-pending)",
                     )}
                   />
-                  <span>{subtitle}</span>
+                  <PiNumberTicker value={subtitle} />
                 </span>
               )}
             </div>
@@ -167,9 +172,13 @@ export function PiDeviceHub({
               <button
                 type="button"
                 data-pi-hub-action="workspace"
-                onClick={onEnterWorkspace}
+                data-pi-press="md"
+                onClick={() => {
+                  hapticSelection()
+                  onEnterWorkspace()
+                }}
                 className={cn(
-                  "inline-flex items-center justify-center gap-1.5 rounded-full border border-(--cw-border) bg-(--cw-surface) px-4 text-(length:--cw-text-md) font-medium text-(--cw-text-2) shadow-(--cw-shadow-card) transition hover:bg-(--cw-row-hover) hover:text-(--cw-text) active:scale-[0.98]",
+                  "inline-flex items-center justify-center gap-1.5 rounded-full border border-(--cw-border) bg-(--cw-surface) px-4 text-(length:--cw-text-md) font-medium text-(--cw-text-2) shadow-(--cw-shadow-card) transition hover:bg-(--cw-row-hover) hover:text-(--cw-text)",
                   phone ? "h-10 w-full" : "h-9",
                 )}
               >
@@ -179,9 +188,13 @@ export function PiDeviceHub({
             <button
               type="button"
               data-pi-hub-action="pair"
-              onClick={onPairDevice}
+              data-pi-press="md"
+              onClick={() => {
+                hapticImpact("light")
+                onPairDevice()
+              }}
               className={cn(
-                "inline-flex items-center justify-center gap-1.5 rounded-full bg-(--cw-primary) px-4 text-(length:--cw-text-md) font-medium text-(--cw-primary-fg) transition hover:opacity-90 active:scale-[0.98]",
+                "inline-flex items-center justify-center gap-1.5 rounded-full bg-(--cw-primary) px-4 text-(length:--cw-text-md) font-medium text-(--cw-primary-fg) transition hover:opacity-90",
                 phone ? (onEnterWorkspace ? "h-10 w-full" : "col-span-2 h-10 w-full") : "h-9",
               )}
             >
@@ -193,26 +206,7 @@ export function PiDeviceHub({
 
         <div className={cn(phone ? "mt-4" : "mt-5")}>
           {connectingEmpty ? (
-            <div className={cn("grid gap-4", !phone && "md:grid-cols-2")}>
-              {[0, 1].map((idx) => (
-                <div
-                  key={idx}
-                  className="flex flex-col justify-between rounded-[24px] border border-(--cw-border) bg-(--cw-surface) p-5 shadow-(--cw-shadow-card)"
-                >
-                  <div className="flex items-center gap-3.5">
-                    <div className="size-11 rounded-[15px] bg-(--cw-pi-skeleton)" />
-                    <div className="flex-1 space-y-2">
-                      <div className="h-4 w-28 rounded-full bg-(--cw-pi-skeleton)" />
-                      <div className="h-3 w-16 rounded-full bg-(--cw-pi-skeleton)" />
-                    </div>
-                  </div>
-                  <div className="mt-6 flex items-center gap-2">
-                    <div className="h-5 w-20 rounded-full bg-(--cw-pi-skeleton)" />
-                    <div className="h-5 w-24 rounded-full bg-(--cw-pi-skeleton)" />
-                  </div>
-                </div>
-              ))}
-            </div>
+            <PiSkeleton kind="device-card" count={2} className={phone ? "grid-cols-1" : undefined} />
           ) : cards.length === 0 ? (
             <div className="rounded-[26px] border border-(--cw-border) bg-(--cw-surface) p-6 shadow-(--cw-shadow-composer) md:p-10">
               <PiCenteredState
@@ -252,15 +246,20 @@ export function PiDeviceHub({
             </div>
           ) : (
             <div className={cn("grid grid-cols-1 gap-4", !phone && cards.length >= 2 && "md:grid-cols-2")}>
-              {cards.map((card) => (
+              {cards.map((card, cardIdx) => (
                 <button
                   key={card.id}
                   type="button"
                   data-pi-device-card={card.id}
+                  data-pi-press="lg"
                   data-online={card.online ? "" : undefined}
                   data-selected={card.selected ? "" : undefined}
-                  onClick={() => onSelectDevice(card.id)}
-                  className="group flex flex-col justify-between rounded-[24px] border border-(--cw-border) bg-(--cw-surface) p-5 text-left transition duration-200 focus-visible:ring-2 focus-visible:ring-(--cw-border-strong) focus-visible:outline-none"
+                  style={{ ["--pi-stagger-i" as string]: cardIdx } as CSSProperties}
+                  onClick={() => {
+                    hapticImpact("light")
+                    onSelectDevice(card.id)
+                  }}
+                  className="pi-anim-stagger pi-elev-1 pi-hairline group flex flex-col justify-between rounded-[24px] border border-(--cw-border) bg-(--cw-surface) p-5 text-left transition duration-200 focus-visible:ring-2 focus-visible:ring-(--cw-border-strong) focus-visible:outline-none"
                 >
                   <div>
                     <div className="flex items-start justify-between gap-3">
@@ -268,8 +267,8 @@ export function PiDeviceHub({
                         <div
                           data-pi-hub-icon={card.online ? "online" : "offline"}
                           className={cn(
-                            "flex size-11 shrink-0 items-center justify-center rounded-[15px] border border-(--cw-border)/80 transition-colors",
-                            card.online ? "bg-(--cw-pi-hub-icon-bg)" : "bg-(--cw-chip-bg)/70",
+                            "flex size-11 shrink-0 items-center justify-center rounded-[14px] border border-(--cw-border)/70 transition-colors",
+                            card.online ? "bg-(--cw-pi-hub-icon-bg)" : "bg-(--pi-nested-bg)",
                           )}
                         >
                           <PiPlatformIcon
@@ -292,17 +291,23 @@ export function PiDeviceHub({
 
                       <span
                         className={cn(
-                          "inline-flex shrink-0 items-center gap-1.5 rounded-full border border-(--cw-divider-soft) px-2.5 py-1 text-(length:--cw-text-xs) font-medium",
+                          "inline-flex shrink-0 items-center gap-1.5 rounded-full border px-2.5 py-1 text-(length:--cw-text-xs) font-medium",
                           card.online
-                            ? "bg-(--cw-chip-bg)/70 text-(--cw-green)"
-                            : "bg-(--cw-chip-bg)/70 text-(--cw-pi-text-secondary)",
+                            ? card.runningCount > 0
+                              ? "border-(--pi-tint-blue-border) bg-(--pi-tint-blue) text-(--cw-blue)"
+                              : "border-(--pi-tint-green-border) bg-(--pi-tint-green) text-(--cw-green)"
+                            : "border-(--cw-divider-soft) bg-(--pi-nested-bg) text-(--cw-pi-text-secondary)",
                         )}
                       >
                         <span
                           aria-hidden
                           className={cn(
                             "size-1.5 rounded-full",
-                            card.online ? "bg-(--cw-green-solid)" : "bg-(--cw-status-pending)",
+                            card.online
+                              ? card.runningCount > 0
+                                ? "pi-status-pulse bg-(--cw-blue) text-(--cw-blue)"
+                                : "bg-(--cw-green-solid)"
+                              : "bg-(--cw-status-pending)",
                           )}
                         />
                         <span>{card.online ? (card.runningCount > 0 ? "运行中" : "在线") : "离线"}</span>
@@ -310,7 +315,7 @@ export function PiDeviceHub({
                     </div>
 
                     <div className="mt-4 space-y-1.5">
-                      <p className="m-0 text-(length:--cw-text-md) font-medium text-(--cw-text-2)">
+                      <p className="pi-tabular m-0 text-(length:--cw-text-md) font-medium text-(--cw-text-2)">
                         {card.activityLabel}
                       </p>
                       {card.recentTitle && (
@@ -321,17 +326,16 @@ export function PiDeviceHub({
                     </div>
 
                     {card.folders.length > 0 && (
-                      <div className="mt-3.5 flex flex-wrap gap-1.5">
-                        {card.folders.map((folder) => (
-                          <span
-                            key={folder}
-                            className="inline-flex max-w-full items-center gap-1 rounded-full bg-(--cw-chip-bg)/65 px-2.5 py-0.5 text-(length:--cw-text-xs) text-(--cw-text-2)"
-                          >
-                            <Folder size={11} strokeWidth={1.6} aria-hidden className="shrink-0 text-(--cw-pi-text-secondary)" />
-                            <span className="truncate">{folder}</span>
-                          </span>
-                        ))}
-                      </div>
+                      <PiTagList
+                        maxVisible={3}
+                        stopPropagation
+                        className="mt-3.5"
+                        items={card.folders.map((folder) => ({
+                          key: folder,
+                          label: folder,
+                          icon: <Folder size={11} strokeWidth={1.6} aria-hidden className="shrink-0 text-(--cw-pi-text-secondary)" />,
+                        }))}
+                      />
                     )}
                   </div>
 

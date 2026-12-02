@@ -6,9 +6,9 @@ import ActivityKit
 /// and the PiLiveActivityExtension WidgetKit target so Dynamic Island and
 /// Lock Screen Live Activities stay strictly type-compatible.
 ///
-/// Mirrors Android's upgraded 6-state Fluid Cloud model & 4-slot semantic card:
+/// Mirrors Android's upgraded 7-state Fluid Cloud model & 4-slot semantic card:
 ///   - Top compact capsule: static "Pi" wordmark + English status word
-///     ("Working" / "Thinking" / "Running" / "Worked" / "Confirm" / "Failed")
+///     ("Working" / "Thinking" / "Running" / "Asking" / "Confirm" / "Worked" / "Failed")
 ///   - Expanded Dynamic Island & Lock Screen card:
 ///       Leading : Official AI provider brand icon badge (13 brands + Pi fallback)
 ///       Row 1   : Active conversation title (`sessionTitle`)
@@ -18,7 +18,7 @@ import ActivityKit
 @available(iOS 16.1, *)
 public struct PiLiveActivityAttributes: ActivityAttributes {
     public struct ContentState: Codable, Hashable {
-        /// "working" | "thinking" | "running" | "waiting" | "done" | "error"
+        /// "working" | "thinking" | "running" | "asking" | "waiting" | "done" | "error"
         public var phase: String
         /// Strictly ASCII English compact capsule status word (no trailing "...")
         public var chip: String
@@ -96,6 +96,7 @@ public struct PiLiveActivityAttributes: ActivityAttributes {
             switch phase {
             case "thinking": return "Thinking"
             case "running": return "Running"
+            case "asking": return "Asking"
             case "waiting": return "Confirm"
             case "done": return "Worked"
             case "error": return "Failed"
@@ -109,15 +110,30 @@ public struct PiLiveActivityAttributes: ActivityAttributes {
             return s.isEmpty ? title : s
         }
 
-        /// Shortened model label without provider prefix or trailing date stamp.
+        /// True when the active model targets a Fast service tier / variant (synced with Web model menu Fast switch).
+        public var isFastModel: Bool {
+            let trimmed = modelId.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !trimmed.isEmpty else { return false }
+            return trimmed.range(of: "(?:^|[-_/:.\\s])fast(?:$|[-_/:.\\s])", options: [.regularExpression, .caseInsensitive]) != nil
+        }
+
+        /// Shortened model label without provider prefix, trailing date stamp, or redundant "-fast" tag.
+        /// Uses middle truncation so critical model version suffixes (e.g. "-4-6", "-flash", "-1m") stay visible.
         public var compactModelLabel: String {
             var s = modelId.trimmingCharacters(in: .whitespacesAndNewlines)
             if let slash = s.lastIndex(of: "/"), s.index(after: slash) < s.endIndex {
                 s = String(s[s.index(after: slash)...])
             }
             s = s.replacingOccurrences(of: "-\\d{4,8}$", with: "", options: .regularExpression)
+            if isFastModel {
+                s = s.replacingOccurrences(of: "[-_\\s]fast$", with: "", options: [.regularExpression, .caseInsensitive])
+            }
             if s.count > 22 {
-                return String(s.prefix(21)).trimmingCharacters(in: .whitespacesAndNewlines) + "…"
+                let tailLen = 9
+                let headLen = 12
+                let head = String(s.prefix(headLen)).trimmingCharacters(in: .whitespacesAndNewlines)
+                let tail = String(s.suffix(tailLen)).trimmingCharacters(in: .whitespacesAndNewlines)
+                return "\(head)…\(tail)"
             }
             return s
         }

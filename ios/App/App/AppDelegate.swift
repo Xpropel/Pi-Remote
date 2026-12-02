@@ -9,7 +9,7 @@ class AppDelegate: UIResponder, UIApplicationDelegate {
 
     func application(_ application: UIApplication, didFinishLaunchingWithOptions launchOptions: [UIApplication.LaunchOptionsKey: Any]?) -> Bool {
         let win = UIWindow(frame: UIScreen.main.bounds)
-        win.backgroundColor = .systemBackground
+        win.backgroundColor = PiBridgeViewController.adaptiveCanvasColor
         let vc = PiBridgeViewController()
         self.bridgeController = vc
         win.rootViewController = vc

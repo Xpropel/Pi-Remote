@@ -483,17 +483,20 @@ test("ui/src/relay/controllers.ts classifies devices, prioritizes reachable acce
   assert.equal(fallback.controllers[0].self, true);
 });
 
-test("v2.2.2 version parity and two-part Devices page structure (Desktop & Mobile)", () => {
+test("v2.2.2+ version parity and two-part Devices page structure (Desktop & Mobile)", () => {
   const pkg = JSON.parse(fs.readFileSync(path.join(REPO, "package.json"), "utf8"));
-  assert.equal(pkg.version, "2.2.2");
+  const verMatch = /^(\d+)\.(\d+)\.(\d+)/.exec(String(pkg.version || ""));
+  assert.ok(verMatch, `invalid semver in package.json: ${pkg.version}`);
+  const expectedCode = Number(verMatch[1]) * 10000 + Number(verMatch[2]) * 100 + Number(verMatch[3]);
+  const escapedVer = pkg.version.replace(/\./g, "\\.");
 
   const gradle = fs.readFileSync(path.join(REPO, "android/app/build.gradle"), "utf8");
-  assert.match(gradle, /versionCode\s+20202\b/);
-  assert.match(gradle, /versionName\s+"2\.2\.2"/);
+  assert.match(gradle, new RegExp(`versionCode\\s+${expectedCode}\\b`));
+  assert.match(gradle, new RegExp(`versionName\\s+"${escapedVer}"`));
 
   const pbx = fs.readFileSync(path.join(REPO, "ios/App/App.xcodeproj/project.pbxproj"), "utf8");
-  assert.equal((pbx.match(/CURRENT_PROJECT_VERSION = 20202;/g) || []).length, 4);
-  assert.equal((pbx.match(/MARKETING_VERSION = 2\.2\.2;/g) || []).length, 4);
+  assert.equal((pbx.match(new RegExp(`CURRENT_PROJECT_VERSION = ${expectedCode};`, "g")) || []).length, 4);
+  assert.equal((pbx.match(new RegExp(`MARKETING_VERSION = ${escapedVer};`, "g")) || []).length, 4);
 
   const desktopDevices = fs.readFileSync(path.join(REPO, "ui/src/pi/settings/pages/DevicesPage.tsx"), "utf8");
   const idxDesktopTop = desktopDevices.indexOf('label="我的设备"');

@@ -5,7 +5,9 @@
  */
 import { useEffect, useMemo, useState } from "react"
 import { Check, ChevronRight, Copy, Download, Globe, QrCode, RefreshCw, Smartphone, Tablet, X } from "lucide-react"
+import { PiMiddleTruncate, PiSegmentedControl } from "@/components/pi/shared"
 import { qrToSvgDataUrl, renderQrToPngBlob } from "@/lib/qrEncode"
+import { hapticSelection, hapticSuccess } from "@/platform/haptics"
 import {
   buildControllerAccessOptions,
   buildControllerJoinPayload,
@@ -19,6 +21,7 @@ import {
   type RemoteControllerCategory,
 } from "@/relay/controllers"
 import { useNow } from "@/pi/hooks/useNow"
+import { isAndroidNative, nativeCopyText, nativeSaveFile } from "@/platform/android"
 import { useSettings } from "../SettingsContext"
 import { SettingsGroup, SettingsStatusDot } from "../ui"
 import { lastOnlineTextOf } from "./devicesLogic"
@@ -42,7 +45,9 @@ function categoryLabelOf(category: RemoteControllerCategory): string {
   return "Web"
 }
 
-function copyTextFallback(text: string): Promise<boolean> {
+async function copyTextFallback(text: string): Promise<boolean> {
+  const nativeCopied = await nativeCopyText(text)
+  if (nativeCopied !== null) return nativeCopied
   if (typeof navigator !== "undefined" && navigator.clipboard && typeof navigator.clipboard.writeText === "function") {
     return navigator.clipboard.writeText(text).then(
       () => true,
@@ -50,7 +55,7 @@ function copyTextFallback(text: string): Promise<boolean> {
     )
   }
   try {
-    if (typeof document === "undefined") return Promise.resolve(false)
+    if (typeof document === "undefined") return false
     const ta = document.createElement("textarea")
     ta.value = text
     ta.style.position = "fixed"
@@ -59,10 +64,23 @@ function copyTextFallback(text: string): Promise<boolean> {
     ta.select()
     const ok = document.execCommand("copy")
     document.body.removeChild(ta)
-    return Promise.resolve(ok)
+    return ok
   } catch {
-    return Promise.resolve(false)
+    return false
   }
+}
+
+function blobToBase64(blob: Blob): Promise<string> {
+  return new Promise((resolve, reject) => {
+    const reader = new FileReader()
+    reader.onload = () => {
+      const result = typeof reader.result === "string" ? reader.result : ""
+      const idx = result.indexOf(",")
+      resolve(idx >= 0 ? result.slice(idx + 1) : result)
+    }
+    reader.onerror = () => reject(reader.error || new Error("read failed"))
+    reader.readAsDataURL(blob)
+  })
 }
 
 function useRemoteControllersData() {
@@ -160,6 +178,7 @@ function ControllerQrPanel({
     if (!text) return
     void copyTextFallback(text).then((ok) => {
       if (ok) {
+        hapticSuccess()
         setCopiedKind(kind)
         onNotify(kind === "url" ? "已复制纯访问地址" : mode === "app" ? "已复制 App 直连链接" : "已复制一键加入链接")
         window.setTimeout(() => setCopiedKind((cur) => (cur === kind ? null : cur)), 1800)
@@ -173,9 +192,21 @@ function ControllerQrPanel({
     if (!qrPayload || savingPng) return
     setSavingPng(true)
     void renderQrToPngBlob(qrPayload, 640)
-      .then((blob) => {
+      .then(async (blob) => {
         if (!blob) {
           onNotify("生成二维码图片失败")
+          return
+        }
+        if (isAndroidNative()) {
+          const base64 = await blobToBase64(blob)
+          const res = await nativeSaveFile({
+            name: "pi-remote-controller-qr.png",
+            mimeType: "image/png",
+            encoding: "base64",
+            data: base64,
+          })
+          if (res?.saved) onNotify("已保存二维码图片，可直接分享给手机扫码")
+          else onNotify("生成二维码图片失败")
           return
         }
         const url = URL.createObjectURL(blob)
@@ -194,7 +225,7 @@ function ControllerQrPanel({
   const clsPrefix = variant === "mobile" ? "sm-ctrl-qr" : "settings-ctrl-qr"
 
   return (
-    <div className={clsPrefix} data-controller-qr-panel="">
+    <div className={`${clsPrefix} pi-anim-panel`} data-controller-qr-panel="">
       <div className={`${clsPrefix}-head`}>
         <div className={`${clsPrefix}-title-wrap`}>
           <span className={`${clsPrefix}-title`}>扫码添加控制设备</span>
@@ -202,42 +233,39 @@ function ControllerQrPanel({
             用另一台手机、平板或浏览器的相机 / Pi-Remote App 扫码即可快速加入
           </span>
         </div>
-        <button type="button" className={`${clsPrefix}-close`} aria-label="关闭二维码面板" onClick={onClose}>
+        <button
+          type="button"
+          className={`${clsPrefix}-close`}
+          aria-label="关闭二维码面板"
+          onClick={() => {
+            hapticSelection()
+            onClose()
+          }}
+        >
           <X size={15} strokeWidth={2} aria-hidden="true" />
         </button>
       </div>
 
-      {/* 模式切换：一键扫码加入 / App 直连码 / 仅网址 */}
-      <div className={`${clsPrefix}-modes`} role="tablist" aria-label="二维码类型">
-        {hasToken ? (
-          <button
-            type="button"
-            role="tab"
-            aria-selected={mode === "join"}
-            className={`${clsPrefix}-mode${mode === "join" ? " is-active" : ""}`}
-            onClick={() => setMode("join")}
-          >
-            一键扫码加入
-          </button>
-        ) : null}
-        <button
-          type="button"
-          role="tab"
-          aria-selected={mode === "app"}
-          className={`${clsPrefix}-mode${mode === "app" ? " is-active" : ""}`}
-          onClick={() => setMode("app")}
-        >
-          App 直连码
-        </button>
-        <button
-          type="button"
-          role="tab"
-          aria-selected={mode === "url"}
-          className={`${clsPrefix}-mode${mode === "url" ? " is-active" : ""}`}
-          onClick={() => setMode("url")}
-        >
-          仅网址
-        </button>
+      {/* 模式切换：共享滑块分段控件（一键扫码加入 / App 直连码 / 仅网址） */}
+      <div className={`${clsPrefix}-modes`}>
+        <PiSegmentedControl
+          ariaLabel="二维码类型"
+          value={mode}
+          onChange={setMode}
+          fullWidth={variant === "mobile"}
+          options={
+            hasToken
+              ? [
+                  { value: "join", label: "一键扫码加入" },
+                  { value: "app", label: "App 直连码" },
+                  { value: "url", label: "仅网址" },
+                ]
+              : [
+                  { value: "app", label: "App 直连码" },
+                  { value: "url", label: "仅网址" },
+                ]
+          }
+        />
       </div>
 
       {/* 访问地址选择（由部署端下发公网/临时域名与局域网 IP） */}
@@ -251,19 +279,25 @@ function ControllerQrPanel({
                 type="button"
                 className={`${clsPrefix}-source${active ? " is-active" : ""}`}
                 onClick={() => {
+                  hapticSelection()
                   setCustomOpen(false)
                   setSelectedUrl(opt.url)
                 }}
               >
                 <span className={`${clsPrefix}-source-badge`}>{opt.badge}</span>
-                <span className={`${clsPrefix}-source-url`}>{opt.url}</span>
+                <span className={`${clsPrefix}-source-url`}>
+                  <PiMiddleTruncate text={opt.url} maxChars={34} mono />
+                </span>
               </button>
             )
           })}
           <button
             type="button"
             className={`${clsPrefix}-source${customOpen ? " is-active" : ""}`}
-            onClick={() => setCustomOpen((prev) => !prev)}
+            onClick={() => {
+              hapticSelection()
+              setCustomOpen((prev) => !prev)
+            }}
           >
             <span className={`${clsPrefix}-source-badge`}>自定义</span>
             <span className={`${clsPrefix}-source-url`}>填入临时穿透域名</span>

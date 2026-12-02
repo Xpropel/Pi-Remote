@@ -3,9 +3,11 @@ import ReactMarkdown, { type Components } from "react-markdown"
 import remarkBreaks from "remark-breaks"
 import remarkGfm from "remark-gfm"
 import { AgentProse, CodeChip, FileChip, InlineLink } from "@/components/kit"
-import { Square, SquareCheck } from "@/components/kit/icons"
+import { FileText, Square, SquareCheck } from "@/components/kit/icons"
 import { cn } from "@/lib/utils"
 import { piBaseName } from "@/components/pi/shared/format"
+import { middleTruncateText } from "@/components/pi/shared/PiMiddleTruncate"
+import { hapticSelection } from "@/platform/haptics"
 import { parseStreamingTail, splitStreamingMarkdown } from "@/components/ui/streaming-markdown-core"
 import { formatFileTarget, looksLikeFilePath, parseFileLinkTarget, parseFileTarget, splitBareFileRefs } from "@/shell/filePreview"
 import { usePiTranscriptActions } from "./actions"
@@ -30,16 +32,37 @@ function formatChipLineSuffix(line?: number, endLine?: number): string {
   return endLine != null && endLine > line ? `:${line}-${endLine}` : `:${line}`
 }
 
-/** 蓝色 FileChip（点开文件视图）：显示文件名（带可选行号），title 是完整路径 */
+function formatCitationLineBadge(line?: number, endLine?: number): string {
+  if (line == null) return ""
+  return endLine != null && endLine > line ? `L${line}–${endLine}` : `L${line}`
+}
+
+/** 引用文件 Citation Pill（点开文件视图）：左侧矢量文件图标 + 精简文件名 + 柔和行号微标，title 为完整路径 */
 function PiFileChip({ path, line, endLine, label }: { path: string; line?: number; endLine?: number; label?: ReactNode }) {
   const actions = usePiTranscriptActions()
   const open = actions?.openFile
   const target = formatFileTarget(path, line, endLine)
   const lineSuffix = formatChipLineSuffix(line, endLine)
+  const lineBadge = formatCitationLineBadge(line, endLine)
   const title = lineSuffix ? `${path}${lineSuffix}` : path
   return (
-    <FileChip tone="blue" title={title} className={FILE_CHIP_HIT} onClick={open ? () => open(target) : undefined}>
-      {label ?? `${piBaseName(path)}${lineSuffix}`}
+    <FileChip
+      tone="blue"
+      title={title}
+      data-pi-citation-pill=""
+      className={cn("pi-citation-pill", FILE_CHIP_HIT)}
+      onClick={
+        open
+          ? () => {
+              hapticSelection()
+              open(target)
+            }
+          : undefined
+      }
+    >
+      <FileText size={12} strokeWidth={1.7} aria-hidden className="shrink-0 opacity-80" />
+      <span className="truncate">{label ?? middleTruncateText(piBaseName(path), 32)}</span>
+      {lineBadge && <span className="pi-citation-line">{lineBadge}</span>}
     </FileChip>
   )
 }

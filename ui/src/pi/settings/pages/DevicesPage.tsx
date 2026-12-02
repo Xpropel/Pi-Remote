@@ -34,6 +34,7 @@ import { ChevronRight, Laptop, Monitor, Plus, Server } from "lucide-react"
 import { adminTokenErrorText, adminTokenReady, canRevoke, deviceErrorText, ENC_FALLBACK_LABEL, ENC_REASON_LABELS, errorCode, type Device } from "@/relay/devices"
 import { useNow } from "@/pi/hooks/useNow"
 import { useReducedMotion } from "@/pi/hooks/useReducedMotion"
+import { hapticSelection, hapticSuccess, hapticWarning } from "@/platform/haptics"
 import { useSettings } from "../SettingsContext"
 import { usePreventSleepToggle } from "./deviceBehaviorHook"
 import { settingsCommandsReady, settingsFallbackDeviceIdOf } from "./settingsWrite.ts"
@@ -172,6 +173,7 @@ export function DevicesPage() {
   const revoke = (device: Device) => {
     if (revoking) return
     if (armed !== device.id) {
+      hapticWarning()
       setArmed(device.id)
       return
     }
@@ -189,6 +191,7 @@ export function DevicesPage() {
     setRevoking(device.id)
     void relay.revokeDevice(device.id, relay.adminToken).then(
       () => {
+        hapticSuccess()
         setArmed(null)
         setRevoking(null)
         relay.pushNotice({ level: "success", title: `已撤销「${deviceNameOf(device)}」，它要重新配对才能再连` })
@@ -216,6 +219,7 @@ export function DevicesPage() {
       roomOwned &&
       !(relay.lazySession && relay.lazySession.id === relay.roomId)
     const current = device.id === relay.selectedDeviceId
+    hapticSelection()
     setProbingId(device.id)
     setProbes((prev) => ({ ...prev, [device.id]: { phase: "probing" } }))
     const started = nowMs()
@@ -224,6 +228,7 @@ export function DevicesPage() {
     void command.then(
       () => {
         const finished = nowMs()
+        hapticSuccess()
         setProbes((prev) => ({ ...prev, [device.id]: { phase: "ready", ms: finished - started } }))
         setProbingId(null)
       },
@@ -240,6 +245,7 @@ export function DevicesPage() {
 
   const makeDefault = (device: Device) => {
     if (prefs.defaultDeviceId === device.id) return
+    hapticSuccess()
     act.setPref("defaultDeviceId", device.id)
     act.notify(`已将「${deviceNameOf(device)}」设为本机默认设备`)
   }
@@ -311,14 +317,14 @@ export function DevicesPage() {
                     {device.online ? (
                       <>
                         <span className="settings-device-sep">·</span>
-                        <span className="settings-device-latency">{deviceLatencyTextOf(device.latencyMs)}</span>
+                        <span className="settings-device-latency pi-tabular">{deviceLatencyTextOf(device.latencyMs)}</span>
                       </>
                     ) : null}
                     {probe?.phase === "probing" ? (
                       <span className="settings-device-probe">正在测试连接…</span>
                     ) : null}
                     {probe?.phase === "ready" ? (
-                      <span className="settings-device-probe" data-device-probe="ready">
+                      <span className="settings-device-probe pi-tabular" data-device-probe="ready">
                         {DEVICE_RTT_SCOPE} · {deviceRoundTripTextOf(probe.ms)}
                       </span>
                     ) : null}
@@ -354,7 +360,10 @@ export function DevicesPage() {
                     disabled={!device.online && !opsOpen}
                     aria-expanded={opsOpen}
                     title={device.online || opsOpen ? "版本、更新 Pi、重启 Pi、重启设备端、更新设备端组件" : "设备离线，无法执行系统操作"}
-                    onClick={() => setOpsDeviceId(opsOpen ? null : device.id)}
+                    onClick={() => {
+                      hapticSelection()
+                      setOpsDeviceId(opsOpen ? null : device.id)
+                    }}
                   >
                     系统操作
                   </button>
@@ -414,7 +423,7 @@ export function DevicesPage() {
             <div key={group.key} className="settings-plaintext-group">
               <div className="settings-plaintext-class">
                 {group.key === "unknown" ? ENC_FALLBACK_LABEL : ENC_REASON_LABELS[group.key]}
-                <span className="settings-plaintext-count">{group.rooms.length} 个会话</span>
+                <span className="settings-plaintext-count pi-tabular">{group.rooms.length} 个会话</span>
               </div>
               {group.rooms.map((room) => {
                 const host = room.deviceId ? deviceById.get(room.deviceId) : undefined

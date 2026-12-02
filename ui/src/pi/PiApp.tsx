@@ -142,11 +142,17 @@ export default function PiApp() {
     return attachAndroidAppListeners({
       onBack: () => {
         if (typeof document !== "undefined") {
-          const qrClose =
+          const nestedBack =
+            document.querySelector<HTMLButtonElement>(".settings-modal-close") ??
             document.querySelector<HTMLButtonElement>('[data-cw-id="pi-qr-scanner-close"]') ??
-            document.querySelector<HTMLButtonElement>('[data-cw-id="pi-qr-source-cancel"]')
-          if (qrClose) {
-            qrClose.click()
+            document.querySelector<HTMLButtonElement>('[data-cw-id="pi-qr-source-cancel"]') ??
+            document.querySelector<HTMLButtonElement>('[data-cw-id="pi-model-sheet-back"]') ??
+            document.querySelector<HTMLButtonElement>('[data-pi-hub-qr-panel] button[aria-label="关闭二维码面板"]') ??
+            document.querySelector<HTMLButtonElement>('[data-controller-qr-panel] button[aria-label="关闭二维码面板"]') ??
+            document.querySelector<HTMLButtonElement>('[data-pi-settings-mobile] .sm-ops-back') ??
+            document.querySelector<HTMLButtonElement>('[data-pi-settings-mobile]:not([data-pi-settings-page="index"]) .sm-back')
+          if (nestedBack) {
+            nestedBack.click()
             return true
           }
         }
@@ -208,10 +214,13 @@ export default function PiApp() {
         if (curRelay.token && !curRelay.authed) curRelay.reconnectNow()
       },
       onDeepLink: (url) => {
-        if (/^pi-remote:\/\/live-demo\b/i.test(String(url || "").trim())) {
+        const trimmedUrl = String(url || "").trim()
+        if (/^pi-remote:\/\/live-demo\b/i.test(trimmedUrl)) {
+          const phaseMatch = /[?&]phase=([a-z]+)/i.exec(trimmedUrl)
+          const demoPhase = phaseMatch?.[1]?.toLowerCase() === "asking" ? "asking" : undefined
           void (async () => {
             await androidLiveUpdateRequestPermission()
-            await androidLiveUpdateRunDemo()
+            await androidLiveUpdateRunDemo(demoPhase)
           })()
           return
         }

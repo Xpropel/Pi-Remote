@@ -779,21 +779,30 @@ struct PiProviderBrandBadge: View {
     let accentColor: Color
     let highlightedBorder: Bool
     let size: CGFloat
+    /// Optional explicit concentric corner radius (`R_inner = max(8, R_outer - padding)`).
+    var cornerRadius: CGFloat? = nil
 
     var body: some View {
         let brand = PiProviderBrand.resolve(provider: provider, modelId: modelId)
         let iconSize = size * 0.64
+        let resolvedRadius = cornerRadius ?? max(8, size * 0.28)
         let hasModelIdentity = !provider.trimmingCharacters(in: .whitespaces).isEmpty
             || !modelId.trimmingCharacters(in: .whitespaces).isEmpty
 
         ZStack {
-            RoundedRectangle(cornerRadius: size * 0.28, style: .continuous)
+            RoundedRectangle(cornerRadius: resolvedRadius, style: .continuous)
                 .fill(Color(red: 0.137, green: 0.141, blue: 0.165)) // #23242A
                 .overlay(
-                    RoundedRectangle(cornerRadius: size * 0.28, style: .continuous)
+                    RoundedRectangle(cornerRadius: resolvedRadius, style: .continuous)
                         .strokeBorder(
-                            highlightedBorder ? accentColor.opacity(0.70) : Color.white.opacity(0.18),
-                            lineWidth: 1.2
+                            LinearGradient(
+                                colors: highlightedBorder
+                                    ? [accentColor.opacity(0.78), accentColor.opacity(0.36)]
+                                    : [Color.white.opacity(0.22), Color.white.opacity(0.08)],
+                                startPoint: .top,
+                                endPoint: .bottom
+                            ),
+                            lineWidth: highlightedBorder ? 1.0 : 0.5
                         )
                 )
 

@@ -3,6 +3,7 @@ import { Camera, ClipboardPaste, Server, X } from "lucide-react"
 import { cn } from "@/lib/utils"
 import { PiSpinner } from "@/components/pi/shared/PiSpinner"
 import { PiMark, usePiStatic } from "@/components/pi/shared"
+import { hapticImpact, hapticSelection } from "@/platform/haptics"
 import type { RelayServerProfile } from "@/relay/relayEndpoint"
 import { APrimaryButton, ATokenInput } from "./parts"
 
@@ -91,21 +92,24 @@ export function PiLoginCard({
       noValidate
       onSubmit={(event) => {
         event.preventDefault()
-        if (live && ready && !connecting) onSubmit?.()
+        if (live && ready && !connecting) {
+          hapticImpact("light")
+          onSubmit?.()
+        }
       }}
       className={cn(
-        "flex flex-col rounded-[26px] border border-solid border-(--cw-border) bg-(--cw-surface) shadow-(--cw-shadow-palette)",
+        "flex flex-col rounded-(--cw-pi-r-composer) border border-solid border-(--cw-pi-hairline-strong) bg-(--cw-surface) shadow-(--cw-pi-shadow-dock)",
         phone ? "w-full px-6 pt-7 pb-6" : "w-[416px] px-8 pt-8 pb-7",
         className,
       )}
     >
       <div className="flex items-center gap-3.5">
-        <div className="flex size-12 shrink-0 items-center justify-center rounded-[16px] border border-(--cw-border) bg-(--cw-bg) shadow-(--cw-shadow-card)">
+        <div className="flex size-12 shrink-0 items-center justify-center rounded-[14px] border border-(--cw-pi-hairline) bg-(--cw-bg) shadow-(--cw-shadow-card)">
           <PiMark size={28} />
         </div>
         <div className="min-w-0">
           <h1 className="m-0 text-(length:--cw-text-2xl) leading-[26px] font-semibold tracking-[-0.02em] text-(--cw-text)">连接 Pi-Remote</h1>
-          <p className="mt-0.5 mb-0 text-(length:--cw-text-sm) leading-[18px] text-(--cw-pi-text-secondary)">
+          <p className="pi-balance mt-0.5 mb-0 text-(length:--cw-text-sm) leading-[18px] text-(--cw-pi-text-secondary)">
             {serverEditable ? (
               "填写中转地址与令牌，或扫码 / 粘贴链接"
             ) : phone ? (
@@ -125,22 +129,26 @@ export function PiLoginCard({
             </label>
           </div>
           {hasSaved && (
-            <div className="flex flex-wrap gap-1.5" data-cw-id="pi-login-saved-servers">
+            <div className="pi-edge-fade-x flex flex-nowrap gap-1.5 overflow-x-auto pb-0.5 [scrollbar-width:none] [&::-webkit-scrollbar]:hidden" data-cw-id="pi-login-saved-servers">
               {savedServers.map((srv) => {
                 const active = srv.host === relayHost || srv.url === serverValue.trim()
                 return (
                   <div
                     key={srv.id}
                     className={cn(
-                      "inline-flex h-8 max-w-full items-center gap-1.5 rounded-full border border-solid pl-2.5 pr-1 text-(length:--cw-text-sm) transition-colors",
+                      "inline-flex h-8 shrink-0 items-center gap-1.5 rounded-full border border-solid pl-2.5 pr-1 text-(length:--cw-text-sm) transition-colors",
                       active
-                        ? "border-(--cw-primary) bg-(--cw-bg) font-medium text-(--cw-text) shadow-(--cw-shadow-card)"
-                        : "border-(--cw-border) bg-(--cw-bg)/70 text-(--cw-pi-text-secondary)",
+                        ? "border-(--pi-tint-blue-border) bg-(--pi-tint-blue) font-medium text-(--cw-text) shadow-(--cw-shadow-card)"
+                        : "border-(--cw-border) bg-(--pi-nested-bg) text-(--cw-pi-text-secondary)",
                     )}
                   >
                     <button
                       type="button"
-                      onClick={() => onPickServer?.(srv)}
+                      data-pi-press="sm"
+                      onClick={() => {
+                        hapticSelection()
+                        onPickServer?.(srv)
+                      }}
                       className="inline-flex min-w-0 items-center gap-1.5 bg-transparent p-0 text-inherit"
                       title={srv.host}
                     >
@@ -164,26 +172,52 @@ export function PiLoginCard({
           )}
 
           <div className="flex flex-col gap-2">
-            <input
-              id={serverInputId}
-              data-cw-id="pi-login-server-input"
-              type="text"
-              inputMode="url"
-              autoCapitalize="none"
-              autoCorrect="off"
-              spellCheck={false}
-              aria-label="中转服务器地址"
-              aria-invalid={serverError ? true : undefined}
-              aria-describedby={serverError ? serverErrorId : undefined}
-              placeholder="192.168.1.10:7002 或 https://..."
-              value={serverValue}
-              onChange={(e) => onServerChange?.(e.target.value)}
-              className={cn(
-                "w-full rounded-(--cw-radius-input) border border-solid bg-(--cw-bg) px-3.5 text-(--cw-text) placeholder:text-(--cw-text-3) transition-colors focus:border-(--cw-pi-field-focus-border) focus:outline-none",
-                phone ? "h-12 text-[15px]" : "h-10 text-(length:--cw-text-base)",
-                serverError ? "border-(--cw-pi-error)" : "border-(--cw-border)",
-              )}
-            />
+            <div className="relative flex items-center">
+              <input
+                id={serverInputId}
+                data-cw-id="pi-login-server-input"
+                type="text"
+                inputMode="url"
+                autoCapitalize="none"
+                autoCorrect="off"
+                spellCheck={false}
+                aria-label="中转服务器地址"
+                aria-invalid={serverError ? true : undefined}
+                aria-describedby={serverError ? serverErrorId : undefined}
+                placeholder="192.168.1.10:7002 或 https://..."
+                value={serverValue}
+                onChange={(e) => onServerChange?.(e.target.value)}
+                className={cn(
+                  "w-full rounded-(--cw-pi-r-composer-inner) border border-solid bg-(--cw-bg) pl-3.5 text-(--cw-text) placeholder:text-(--cw-text-3) transition-colors focus:border-(--cw-pi-field-focus-border) focus:outline-none",
+                  serverValue.trim() ? "pr-16" : "pr-3.5",
+                  phone ? "h-12 text-[15px]" : "h-10 text-(length:--cw-text-base)",
+                  serverError ? "border-(--cw-pi-error)" : "border-(--cw-border)",
+                )}
+              />
+              {(() => {
+                const v = serverValue.trim().toLowerCase()
+                if (!v) return null
+                const proto = v.startsWith("wss://") || v.startsWith("https://")
+                  ? "TLS"
+                  : v.startsWith("ws://") || v.startsWith("http://") || /^(?:\d{1,3}\.){3}\d{1,3}|localhost|\.local\b/.test(v)
+                    ? "LAN"
+                    : "TLS"
+                return (
+                  <span
+                    aria-hidden
+                    data-pi-input-affix=""
+                    className={cn(
+                      "pointer-events-none absolute right-2.5 inline-flex h-5 items-center rounded-[6px] px-1.5 font-mono text-[10.5px] font-semibold tracking-[0.04em]",
+                      proto === "TLS"
+                        ? "bg-(--cw-pi-ok-soft) text-(--cw-green)"
+                        : "bg-(--cw-pi-accent-soft) text-(--cw-pi-accent-text)",
+                    )}
+                  >
+                    {proto}
+                  </span>
+                )
+              })()}
+            </div>
             {serverError && (
               <p id={serverErrorId} role="alert" className="m-0 text-(length:--cw-text-sm) text-(--cw-pi-error)">
                 {serverError}
@@ -255,14 +289,22 @@ export function PiLoginCard({
           {error}
         </p>
       )}
-      <APrimaryButton type="submit" scale={scale} disabled={disabled} className="mt-4 w-full">
-        {connecting ? (
-          <>
-            <PiSpinner size={14} label="正在连接" className="text-(--cw-primary-fg)" />
-            正在连接…
-          </>
-        ) : (
-          "连接"
+      <APrimaryButton
+        type="submit"
+        scale={scale}
+        disabled={disabled}
+        className={cn(
+          "relative mt-4 w-full transition-all duration-150 active:scale-[0.985]",
+          !disabled && "!bg-(--cw-pi-accent) !text-(--cw-pi-accent-fg) hover:!bg-(--cw-pi-accent-hover)",
+          disabled && "!bg-(--cw-pi-disabled-bg) !text-(--cw-pi-disabled-fg) !opacity-100",
+        )}
+      >
+        <span className={cn("inline-flex items-center gap-1.5", connecting && "opacity-0")}>连接</span>
+        {connecting && (
+          <span className="pointer-events-none absolute inset-0 inline-flex items-center justify-center gap-1.5">
+            <PiSpinner size={14} label="正在连接" className="text-current" />
+            <span>正在连接…</span>
+          </span>
         )}
       </APrimaryButton>
       <div className="mt-4 flex items-center justify-between gap-2 text-(length:--cw-text-xs) leading-(--cw-leading-sm) text-(--cw-pi-text-secondary)">

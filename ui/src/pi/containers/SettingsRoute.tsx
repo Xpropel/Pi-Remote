@@ -1,13 +1,28 @@
 import { lazy, Suspense } from "react"
+import { PiSpinner } from "@/components/pi/shared"
 import { settingsThemeOf, type SettingsTheme } from "@/pi/settings/types"
 import type { PiContainerProps } from "./types"
 import { HostDiagContainer } from "./HostDiagContainer"
 import { PairingContainer } from "./PairingContainer"
 
-const SettingsPage = lazy(() => import("@/pi/settings/SettingsPage").then((m) => ({ default: m.SettingsPage })))
-const MobileSettingsPage = lazy(() =>
-  import("@/pi/settings/mobile/MobileSettingsPage").then((m) => ({ default: m.MobileSettingsPage })),
-)
+const loadDesktopSettings = () => import("@/pi/settings/SettingsPage")
+const loadMobileSettings = () => import("@/pi/settings/mobile/MobileSettingsPage")
+
+const SettingsPage = lazy(() => loadDesktopSettings().then((m) => ({ default: m.SettingsPage })))
+const MobileSettingsPage = lazy(() => loadMobileSettings().then((m) => ({ default: m.MobileSettingsPage })))
+
+/** Preload the lazy settings chunk ahead of navigation (e.g. from Device Hub) to eliminate cold-start blank frames. */
+export function preloadSettingsPage(variant: "desktop" | "phone") {
+  void (variant === "phone" ? loadMobileSettings() : loadDesktopSettings())
+}
+
+function SettingsLoadingFallback() {
+  return (
+    <div className="fixed inset-0 z-(--cw-pi-z-sheet) flex items-center justify-center bg-(--cw-bg)">
+      <PiSpinner size={20} label="加载中…" className="text-(--cw-text-3)" />
+    </div>
+  )
+}
 
 /**
  * Cursor 宿主的统一设置页 v2 路由（桌面 / 手机共用）。
@@ -23,7 +38,7 @@ export function SettingsRoute({ p, theme }: { p: PiContainerProps; theme?: Setti
   if (p.variant === "phone") {
     return (
       <>
-        <Suspense fallback={null}>
+        <Suspense fallback={<SettingsLoadingFallback />}>
           <MobileSettingsPage p={p} />
         </Suspense>
         <PairingContainer {...p} />
@@ -32,7 +47,7 @@ export function SettingsRoute({ p, theme }: { p: PiContainerProps; theme?: Setti
     )
   }
   return (
-    <Suspense fallback={null}>
+    <Suspense fallback={<SettingsLoadingFallback />}>
       <SettingsPage p={p} theme={theme ?? themeFromDocument()} />
     </Suspense>
   )

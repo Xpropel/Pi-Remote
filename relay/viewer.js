@@ -20,6 +20,7 @@ const { replaySessionArchives } = require("./sessionArchive");
 const { purgeSessions } = require("./purge");
 const { resendFallbackBody, queryKey, sendCachedAssistant, sendCachedAutoRetry, sendCachedUiPrompt, sendCachedDialogs, sendCachedExtStatus, sendCachedCompaction, sendCachedTools, sendCachedToolEnds, sendCachedTaskList, sendCachedAgentState, sendCachedRemoteQueue, pushDialogGate, clearRoomTurnEnd, broadcastRoomAttention, devicesViewFor, snapshotBodyWithFinalFrames } = require("./rooms");
 const { makeServeWeb, healthBody } = require("./web");
+const { SttStore, createSttHttpHandler } = require("./stt");
 const { createControllerMeta, buildControllersSnapshot, resolveDeploymentAccess, createControllersBroadcaster } = require("./controllers");
 
 // 认证失败记账的来源数上限（只在内存里）。满了挤掉最久没有活动的来源；正常部署远到不了这个数。
@@ -114,6 +115,9 @@ function startViewerServer(config, rooms, store, relayContext, onListening, onEr
   const devices = relayContext.devices;
   // 主题偏好同步（R4-1）：per-account 托管存储，与名册同根落盘（index.dir = data/accounts）
   const prefsStore = new PrefsStore(index.dir);
+  // 语音转文字（STT）：per-account 供应商配置存储（密钥仅存中转端 0600 文件）
+  const sttStore = relayContext.sttStore || new SttStore(index.dir);
+  relayContext.sttStore = sttStore;
   // viewer 通道只有一个账号口径（握手令牌即账号），客户端上报的 accountId 不作数
   const viewerAccount = () => normalizeAccount(config.accountId);
 
@@ -231,7 +235,18 @@ function startViewerServer(config, rooms, store, relayContext, onListening, onEr
   // 配置层已检查过同一份 config 时不重复告警；直接 startRelay 的调用方在这里补上。
   warnAdminTokenSeparation(config);
   const serveWeb = makeServeWeb(config.webRoot || path.join(ROOT, "web"));
-  // /healthz 不要 token（部署脚本回环验证、监控用），其余路径照旧是静态页面
+  const handleSttHttp = createSttHttpHandler({
+    config,
+    sttStore,
+    accountIdOf: viewerAccount,
+    requestSourceOf: (req) => requestSource(req, config),
+    authLockLeft: (source) => authLockLeft(source),
+    noteAuthFailure: (source) => noteAuthFailure(source),
+    noteAuthSuccess: (source) => noteAuthSuccess(source),
+    noteLockedReject: (source, left) => noteLockedReject(source, left),
+    fetchImpl: config && typeof config.sttFetch === "function" ? config.sttFetch : undefined,
+  });
+  // /healthz 不要 token（部署脚本回环验证、监控用），/api/stt/* 走 viewer 鉴权，其余路径照旧是静态页面
   const server = http.createServer((request, response) => {
     if (request.method === "GET" || request.method === "HEAD") {
       let pathname = "";
@@ -249,6 +264,7 @@ function startViewerServer(config, rooms, store, relayContext, onListening, onEr
         return;
       }
     }
+    if (handleSttHttp(request, response)) return;
     serveWeb(request, response);
   });
   const deflate = config.perMessageDeflate

@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react"
+import { hapticImpact, hapticSelection } from "@/platform/haptics"
 import { PI_SIDEBAR_COPY, type PiSidebarActions, type PiSidebarData, type PiSidebarGroup, type PiSidebarSession } from "../sidebar/types.ts"
 import { MOBILE_GROUP_TONE_LABEL, mobileGroupToneOf } from "./groupTone.ts"
 import { IconArchive, IconChevronDown, IconChevronRight, IconFolder, IconInbox, IconMonitor, IconPin, IconSend } from "./icons"
@@ -146,12 +147,18 @@ export function MobileDeviceMenu({
  */
 export function MobileListHome({ mode, data, actions, onOpenSession, onRowMenu, archiveView = false, archivedCount = 0 }: PiMobileNavProps) {
   const [preview, setPreview] = useState<PiSidebarSession | null>(null)
+  const [scrolled, setScrolled] = useState(false)
   const dev = useMobileDeviceMenu(data, actions)
   const groups = useMemo(() => data.groups.filter((group) => group.kind !== "archive"), [data.groups])
   const visibleCount = useMemo(() => groups.reduce((count, group) => count + group.count, 0), [groups])
   const inboxCount = data.inboxCount ?? 0
   return (
-    <div className="pm-list-page" data-pi-mobile-mode={mode} data-pi-mobile-surface="P11-MOB-04">
+    <div
+      className="pm-list-page"
+      data-pi-mobile-mode={mode}
+      data-pi-mobile-surface="P11-MOB-04"
+      data-scrolled={scrolled ? "true" : undefined}
+    >
       <MobileTopBar variant="home" onSearch={actions.openSearch} onOpenSettings={actions.openSettings} />
       <div className="pm-list-body">
         <div ref={dev.wrapRef} className="pm-device-strip-wrap" data-pi-mobile-surface="P11-MOB-05">
@@ -162,20 +169,37 @@ export function MobileListHome({ mode, data, actions, onOpenSession, onRowMenu, 
             aria-expanded={dev.open}
             aria-haspopup="menu"
             aria-label={`切换设备：当前 ${dev.activeDevice?.name ?? "本机"}`}
-            onClick={() => dev.toggle(!dev.open)}
+            onClick={() => {
+              hapticSelection()
+              dev.toggle(!dev.open)
+            }}
           >
-            <IconMonitor size={19} />
+            <IconMonitor size={18} />
             <span className="pm-device-name">{dev.activeDevice?.name ?? "本机"}</span>
             <span className="pm-online-dot" data-online={dev.online ? "" : undefined} aria-label={dev.online ? "在线" : "离线"} />
             <IconChevronDown size={15} className="pm-device-chevron" />
           </button>
           {dev.open ? <MobileDeviceMenu data={data} actions={actions} activeDeviceId={dev.activeDevice?.id} onClose={() => dev.toggle(false)} /> : null}
         </div>
-        <button type="button" className="pm-new-pill" data-pi-mobile-surface="P11-MOB-06" onClick={actions.newSession}>
-          <IconSend size={17} />
+        <button
+          type="button"
+          className="pm-new-pill"
+          data-pi-mobile-surface="P11-MOB-06"
+          onClick={() => {
+            hapticImpact("light")
+            actions.newSession()
+          }}
+        >
+          <IconSend size={16} />
           {data.newSessionLabel ?? "新会话"}
         </button>
-        <div className="pm-home-scroll">
+        <div
+          className="pm-home-scroll"
+          onScroll={(event) => {
+            const next = event.currentTarget.scrollTop > 4
+            if (next !== scrolled) setScrolled(next)
+          }}
+        >
           {archiveView ? (
             <div className="pm-section-head">
               <span className="pm-section-title">已归档</span>
@@ -239,9 +263,10 @@ function ListGroup({
 }) {
   const pinned = group.kind === "pinned"
   const collapsed = !pinned && group.collapsed
+  const empty = !pinned && group.count === 0 && group.sessions.length === 0
   const tone = collapsed ? mobileGroupToneOf(group) : "idle"
   return (
-    <section className="pm-group" data-pi-mobile-surface="P11-MOB-07" data-kind={group.kind}>
+    <section className="pm-group" data-pi-mobile-surface="P11-MOB-07" data-kind={group.kind} data-empty={empty ? "" : undefined}>
       {pinned ? (
         <div className="pm-group-head pm-group-static">
           <IconPin size={16} />

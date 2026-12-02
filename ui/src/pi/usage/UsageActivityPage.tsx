@@ -1,5 +1,7 @@
-import { useEffect, useMemo, useRef, useState } from "react"
+import { useEffect, useMemo, useRef, useState, type CSSProperties } from "react"
 import "./usage.css"
+import { PiNumberTicker, PiSkeleton, PiSparkline } from "@/components/pi/shared/PiMicroWidgets"
+import { hapticSelection } from "@/platform/haptics"
 import {
   addDaysToDayKey,
   dayKeyRange,
@@ -257,11 +259,19 @@ export function UsageActivityPage({ deviceId, relay, theme: forcedTheme, classNa
     return match ? { value: match[1], unit: match[2] } : { value: text, unit: "" }
   }
   const tokenMain = tokenParts(totals.tokens)
+  const recent14Tokens = useMemo(() => {
+    const byDay = new Map(days.map((d) => [d.date, d]))
+    return dayKeyRange(addDaysToDayKey(todayKey, -13), todayKey).map((k) => byDay.get(k)?.tokens.total ?? 0)
+  }, [days, todayKey])
+  const recent14Messages = useMemo(() => {
+    const byDay = new Map(days.map((d) => [d.date, d]))
+    return dayKeyRange(addDaysToDayKey(todayKey, -13), todayKey).map((k) => byDay.get(k)?.messages.user ?? 0)
+  }, [days, todayKey])
   const summaryCards = [
-    { label: "近 30 天 Token 总量", value: tokenMain.value, unit: tokenMain.unit, sub: overrides.tokenDeltaText ?? delta(totals.tokens, prevTotals.tokens) },
-    { label: "发送消息数", value: formatCount(totals.messagesUser), unit: "条", sub: delta(totals.messagesUser, prevTotals.messages) },
-    { label: "活跃天数", value: String(totals.activeDays), unit: "/ 30 天", sub: short || empty ? `数据积累中 · 已记录 ${days.length} 天` : `占近 30 天的 ${formatPercent((totals.activeDays || 0) / 30)}` },
-    { label: "最长连续使用", value: String(snapshot.summary.streaks.longest), unit: "天", sub: `当前已连续 ${snapshot.summary.streaks.current} 天` },
+    { label: "近 30 天 Token 总量", value: tokenMain.value, unit: tokenMain.unit, sub: overrides.tokenDeltaText ?? delta(totals.tokens, prevTotals.tokens), spark: recent14Tokens },
+    { label: "发送消息数", value: formatCount(totals.messagesUser), unit: "条", sub: delta(totals.messagesUser, prevTotals.messages), spark: recent14Messages },
+    { label: "活跃天数", value: String(totals.activeDays), unit: "/ 30 天", sub: short || empty ? `数据积累中 · 已记录 ${days.length} 天` : `占近 30 天的 ${formatPercent((totals.activeDays || 0) / 30)}`, spark: null },
+    { label: "最长连续使用", value: String(snapshot.summary.streaks.longest), unit: "天", sub: `当前已连续 ${snapshot.summary.streaks.current} 天`, spark: null },
   ]
   if (loading || degradation) {
     const showRetry = !loading && (reason === "timeout" || reason === "invalid" || previewState === "error")
@@ -284,6 +294,7 @@ export function UsageActivityPage({ deviceId, relay, theme: forcedTheme, classNa
         <section className="pi-usage-card pi-usage-main" aria-live="polite" data-pi-usage-surface="P10-USAGE-13">
           <h3 className="pi-usage-card-title">{loading ? "正在读取本机使用数据…" : degradation?.title}</h3>
           <p className="pi-usage-empty-line">{loading ? "正在从设备读取聚合后的使用活动（不会显示演示数据）。" : degradation?.body}</p>
+          {loading ? <PiSkeleton kind="kpi-grid" count={4} className="mt-4" /> : null}
           {!loading && reason === "invalid" && errorSummary ? (
             <p className="pi-usage-error" role="status" data-pi-usage-error>
               {errorSummary}
@@ -334,7 +345,17 @@ export function UsageActivityPage({ deviceId, relay, theme: forcedTheme, classNa
             }}
           >
             {(Object.keys(METRIC_LABEL) as UsageMetric[]).map((id) => (
-              <button key={id} type="button" role="radio" aria-checked={metric === id} data-active={metric === id ? "" : undefined} onClick={() => setMetric(id)}>
+              <button
+                key={id}
+                type="button"
+                role="radio"
+                aria-checked={metric === id}
+                data-active={metric === id ? "" : undefined}
+                onClick={() => {
+                  hapticSelection()
+                  setMetric(id)
+                }}
+              >
                 {METRIC_LABEL[id]}
               </button>
             ))}
@@ -352,7 +373,17 @@ export function UsageActivityPage({ deviceId, relay, theme: forcedTheme, classNa
             }}
           >
             {(Object.keys(VIEW_LABEL) as UsageViewMode[]).map((id) => (
-              <button key={id} type="button" role="radio" aria-checked={view === id} data-active={view === id ? "" : undefined} onClick={() => setView(id)}>
+              <button
+                key={id}
+                type="button"
+                role="radio"
+                aria-checked={view === id}
+                data-active={view === id ? "" : undefined}
+                onClick={() => {
+                  hapticSelection()
+                  setView(id)
+                }}
+              >
                 {VIEW_LABEL[id]}
               </button>
             ))}
@@ -365,13 +396,22 @@ export function UsageActivityPage({ deviceId, relay, theme: forcedTheme, classNa
         </p>
       ) : null}
       <section className="pi-usage-stats" aria-label="近 30 天汇总" data-pi-usage-surface="P10-USAGE-02">
-        {summaryCards.map((card) => (
-          <div key={card.label} className="pi-usage-card pi-usage-stat">
+        {summaryCards.map((card, cardIdx) => (
+          <div
+            key={card.label}
+            className="pi-usage-card pi-usage-stat pi-anim-stagger"
+            style={{ ["--pi-stagger-i" as string]: cardIdx } as CSSProperties}
+          >
             <p className="pi-usage-stat-label">{card.label}</p>
-            <p className="pi-usage-stat-value">
-              {card.value}
-              {card.unit ? <span className="pi-usage-stat-unit">{card.unit}</span> : null}
-            </p>
+            <div className="flex items-end justify-between gap-2">
+              <p className="pi-usage-stat-value pi-tabular">
+                <PiNumberTicker value={card.value} />
+                {card.unit ? <span className="pi-usage-stat-unit">{card.unit}</span> : null}
+              </p>
+              {card.spark && !empty && card.spark.some((v) => v > 0) ? (
+                <PiSparkline values={card.spark} width={68} height={22} className="shrink-0 opacity-85" />
+              ) : null}
+            </div>
             <p className="pi-usage-stat-sub">{card.sub}</p>
           </div>
         ))}
@@ -523,6 +563,18 @@ export function UsageActivityPage({ deviceId, relay, theme: forcedTheme, classNa
         </section>
         <section className="pi-usage-card" aria-label="按模型分布" data-pi-usage-surface="P10-USAGE-07">
           <h3 className="pi-usage-card-title">按模型分布（近 30 天 Token 占比）</h3>
+          {modelSum > 0 && modelRows.length > 0 ? (
+            <div className="pi-usage-segbar" aria-hidden="true">
+              {[...modelRows.map((row) => ({ label: `${row.model}`, tokens: row.tokens })), ...(otherTokens > 0 ? [{ label: "其他", tokens: otherTokens }] : [])].map((row, index) => (
+                <span
+                  key={row.label}
+                  className="pi-usage-segbar-seg"
+                  data-rank={index}
+                  style={{ width: `${Math.max(2, (row.tokens / modelSum) * 100)}%` }}
+                />
+              ))}
+            </div>
+          ) : null}
           {[...modelRows.map((row) => ({ label: `${row.model}`, tokens: row.tokens })), ...(otherTokens > 0 ? [{ label: "其他", tokens: otherTokens }] : [])].map((row, index) => (
             <div key={row.label} className="pi-usage-model-row">
               <span className="pi-usage-model-name">{row.label}</span>

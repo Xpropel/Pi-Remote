@@ -1,7 +1,7 @@
 import { cn } from "@/lib/utils"
 import { SuggestionPills } from "@/components/kit/composer/SuggestionPills"
 import { Plus } from "@/components/kit/icons"
-import { PiCenteredState, PiMark, usePiStatic } from "@/components/pi/shared"
+import { PiCenteredState, PiMark, PiStepIndicator, usePiStatic } from "@/components/pi/shared"
 
 export interface PiNoDevicesProps {
   variant: "desktop" | "phone"
@@ -34,18 +34,15 @@ export function PiNoDevices({ variant, pairingSupported = true, onPair, onGuide,
   return (
     <PiCenteredState
       icon={<PiMark size={32} />}
-      title="还没有电脑连上 Pi-Remote"
+      title={<span className="pi-balance">还没有电脑连上 Pi-Remote</span>}
       body={
-        <ol className="m-0 mt-2 flex list-none flex-col gap-2 p-0 text-left">
-          {STEPS.map((step, index) => (
-            <li key={step} className="flex items-start gap-2.5">
-              <span className="mt-px flex size-[18px] shrink-0 items-center justify-center rounded-full bg-(--cw-chip-bg) text-[11px] leading-none font-medium text-(--cw-text-2) tabular-nums">
-                {index + 1}
-              </span>
-              <span>{step}</span>
-            </li>
-          ))}
-        </ol>
+        <PiStepIndicator
+          className="mt-2"
+          steps={STEPS.map((step, index) => ({
+            title: step,
+            active: index === 0,
+          }))}
+        />
       }
       actions={
         <SuggestionPills

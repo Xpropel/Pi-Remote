@@ -69,7 +69,11 @@ public class PiLiveUpdatePlugin: CAPPlugin, CAPBridgedPlugin {
             object: nil
         )
         #if DEBUG
-        if ProcessInfo.processInfo.arguments.contains("--pi-live-demo") {
+        if ProcessInfo.processInfo.arguments.contains("--pi-live-demo-asking") {
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.6) { [weak self] in
+                _ = self?.startAskingDemoPreview()
+            }
+        } else if ProcessInfo.processInfo.arguments.contains("--pi-live-demo") {
             DispatchQueue.main.asyncAfter(deadline: .now() + 0.8) { [weak self] in
                 _ = self?.startDemoSequence()
             }
@@ -83,7 +87,7 @@ public class PiLiveUpdatePlugin: CAPPlugin, CAPBridgedPlugin {
     }
 
     @objc private func handleDidEnterBackground() {
-        if isActiveWorkPhase(currentPhase) || currentPhase == "waiting" || dismissTimer != nil {
+        if isActiveWorkPhase(currentPhase) || currentPhase == "waiting" || currentPhase == "asking" || dismissTimer != nil {
             beginBackgroundKeepAlive()
         }
     }
@@ -226,7 +230,7 @@ public class PiLiveUpdatePlugin: CAPPlugin, CAPBridgedPlugin {
             }
 
             let dismissDelay = self.autoDismissDelay(for: nextPhase)
-            if self.isActiveWorkPhase(nextPhase) || nextPhase == "waiting" || dismissDelay != nil {
+            if self.isActiveWorkPhase(nextPhase) || nextPhase == "waiting" || nextPhase == "asking" || dismissDelay != nil {
                 if UIApplication.shared.applicationState == .background {
                     self.beginBackgroundKeepAlive()
                 }
@@ -338,7 +342,23 @@ public class PiLiveUpdatePlugin: CAPPlugin, CAPBridgedPlugin {
             self.finishedAt = nil
             _ = self.pushToActivityKit(staleAfterSeconds: nil)
         }
-        let t3 = Timer.scheduledTimer(withTimeInterval: 9.0, repeats: false) { [weak self] _ in
+        let t3 = Timer.scheduledTimer(withTimeInterval: 8.5, repeats: false) { [weak self] _ in
+            guard let self = self else { return }
+            self.currentPhase = "asking"
+            self.chipBase = "Asking"
+            self.titleBase = "Question for you"
+            self.contextPercent = 26
+            self.activeTask = ""
+            self.liveActivityText = "Should I deploy the release build to production?"
+            self.taskLines = []
+            self.detailText = self.liveActivityText
+            self.progress = -1
+            self.taskCompleted = 0
+            self.taskTotal = 0
+            self.finishedAt = nil
+            _ = self.pushToActivityKit(staleAfterSeconds: nil)
+        }
+        let t4 = Timer.scheduledTimer(withTimeInterval: 11.5, repeats: false) { [weak self] _ in
             guard let self = self else { return }
             self.currentPhase = "done"
             self.chipBase = "Worked"
@@ -359,8 +379,33 @@ public class PiLiveUpdatePlugin: CAPPlugin, CAPBridgedPlugin {
             _ = self.pushToActivityKit(staleAfterSeconds: 8.5)
             self.scheduleDismissEnd(after: 8.5)
         }
-        self.demoTimers = [t1, t2, t3]
+        self.demoTimers = [t1, t2, t3, t4]
         return ok
+    }
+
+    @discardableResult
+    private func startAskingDemoPreview() -> Bool {
+        self.cancelDemoTimers()
+        self.dismissTimer?.invalidate()
+        self.dismissTimer = nil
+        self.currentPhase = "asking"
+        self.chipBase = "Asking"
+        self.titleBase = "Question for you"
+        self.sessionTitle = "Deploy v2.2.2 iOS Release"
+        self.modelProvider = "deepseek"
+        self.modelId = "deepseek-v4.1-flash"
+        self.contextPercent = 26
+        self.activeTask = ""
+        self.liveActivityText = "Should I deploy the release build to production?"
+        self.taskLines = []
+        self.detailText = self.liveActivityText
+        self.progress = -1
+        self.taskCompleted = 0
+        self.taskTotal = 0
+        self.startedAt = Date()
+        self.finishedAt = nil
+        self.roomId = "demo"
+        return self.pushToActivityKit(staleAfterSeconds: 30)
     }
 
     // MARK: - ActivityKit Engine
@@ -523,6 +568,7 @@ public class PiLiveUpdatePlugin: CAPPlugin, CAPBridgedPlugin {
         case "working": return "working"
         case "thinking": return "thinking"
         case "running": return "running"
+        case "asking": return "asking"
         case "waiting": return "waiting"
         case "done": return "done"
         case "error": return "error"
@@ -598,6 +644,7 @@ public class PiLiveUpdatePlugin: CAPPlugin, CAPBridgedPlugin {
         switch p {
         case "thinking": return "Thinking"
         case "running": return "Running"
+        case "asking": return "Asking"
         case "waiting": return "Confirm"
         case "done": return "Worked"
         case "error": return "Failed"
@@ -609,6 +656,7 @@ public class PiLiveUpdatePlugin: CAPPlugin, CAPBridgedPlugin {
         switch p {
         case "thinking": return "Thinking"
         case "running": return "Running"
+        case "asking": return "Question for you"
         case "waiting": return "Action required"
         case "done": return "Worked"
         case "error": return "Failed"
@@ -620,6 +668,7 @@ public class PiLiveUpdatePlugin: CAPPlugin, CAPBridgedPlugin {
         switch p {
         case "thinking": return "Reasoning"
         case "running": return "Running script"
+        case "asking": return "Tap to reply in Pi-Remote"
         case "waiting": return "Tap to confirm in Pi-Remote"
         case "done": return "Response ready · Tap to view"
         case "error": return "Tap to inspect error"

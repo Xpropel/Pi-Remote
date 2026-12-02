@@ -1,7 +1,8 @@
-import { useState, type ReactNode } from "react"
+import { useEffect, useState, type ReactNode } from "react"
 import { cn } from "@/lib/utils"
 import { AgentStatusMarker, GhostIconButton, InlineLink } from "@/components/kit"
 import { usePiMotion } from "@/pi/hooks/useReducedMotion"
+import { hapticSuccess } from "@/platform/haptics"
 import { PiSpinner } from "./PiSpinner"
 import { Check, CircleAlert, CircleCheck, Info, TriangleAlert, X } from "@/components/kit/icons"
 
@@ -232,7 +233,7 @@ export function PiCenteredState({ icon, spinner, title, body, actions, actionsCl
       {icon != null ? <div className="mb-4 flex items-center justify-center">{icon}</div> : null}
       <div className="text-(length:--cw-text-lg) leading-[22px] font-semibold text-(--cw-text)">{title}</div>
       {body != null ? (
-        <div className="mt-1.5 max-w-[440px] text-(length:--cw-text-md) leading-[20px] text-(--cw-pi-text-secondary)">{body}</div>
+        <div className="pi-balance mt-1.5 max-w-[440px] text-(length:--cw-text-md) leading-[20px] text-(--cw-pi-text-secondary)">{body}</div>
       ) : null}
       {actions != null ? (
         <div className={cn("mt-5 flex flex-wrap items-center justify-center gap-2", actionsClassName)}>{actions}</div>
@@ -261,6 +262,75 @@ export function PiSlot({ label, height, className }: PiSlotProps) {
       style={{ height: height ?? 96 }}
     >
       {label}
+    </div>
+  )
+}
+
+/* ======================= 可撤销轻提示（Undo Toast） ======================= */
+
+export interface PiUndoToastProps {
+  message: string
+  undoLabel?: string
+  durationMs?: number
+  onUndo: () => void
+  onDismiss: () => void
+  className?: string
+}
+
+/**
+ * 4-second reversible floating Undo Toast (`Undo Toast` + `Exit Motion`).
+ * Keeps destructive-adjacent actions instant without blocking confirmation dialogs.
+ */
+export function PiUndoToast({
+  message,
+  undoLabel = "撤销",
+  durationMs = 4000,
+  onUndo,
+  onDismiss,
+  className,
+}: PiUndoToastProps) {
+  useEffect(() => {
+    if (durationMs <= 0) return
+    const timer = window.setTimeout(onDismiss, durationMs)
+    return () => window.clearTimeout(timer)
+  }, [durationMs, onDismiss])
+
+  return (
+    <div
+      role="status"
+      aria-live="polite"
+      data-pi-undo-toast=""
+      className={cn(
+        "pi-anim-panel fixed right-4 bottom-[calc(var(--cw-pi-safe-bottom,0px)+20px)] left-4 z-(--cw-pi-z-popover) mx-auto flex max-w-[420px] flex-col overflow-hidden rounded-[14px] border border-(--cw-pi-hairline-strong) bg-(--cw-surface) shadow-(--cw-shadow-popover)",
+        className,
+      )}
+    >
+      <div className="flex items-center justify-between gap-3 px-4 py-2.5">
+        <span className="min-w-0 truncate text-(length:--cw-text-md) font-medium text-(--cw-text)">{message}</span>
+        <div className="flex shrink-0 items-center gap-1">
+          <button
+            type="button"
+            data-cw-id="pi-undo-toast-action"
+            data-pi-press="sm"
+            onClick={() => {
+              hapticSuccess()
+              onUndo()
+            }}
+            className="inline-flex h-8 items-center rounded-[9px] bg-(--cw-pi-accent-soft) px-3 text-(length:--cw-text-sm) font-semibold text-(--cw-pi-accent-text) transition active:scale-[0.97]"
+          >
+            {undoLabel}
+          </button>
+          <GhostIconButton size="sm" label="关闭" icon={<X />} onClick={onDismiss} />
+        </div>
+      </div>
+      <div aria-hidden className="h-[2px] w-full bg-(--cw-divider-soft)">
+        <div
+          className="h-full origin-left bg-(--cw-pi-accent)"
+          style={{
+            animation: `pi-undo-countdown ${durationMs}ms linear forwards`,
+          }}
+        />
+      </div>
     </div>
   )
 }

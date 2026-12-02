@@ -1,5 +1,5 @@
 import { useEffect, useState, useSyncExternalStore } from "react"
-import { ArrowUpRight, Check, AlertTriangle, X, XCircle } from "lucide-react"
+import { ArrowUpRight, Check, AlertTriangle, HelpCircle, X, XCircle } from "lucide-react"
 import {
   clearLiveCapsule,
   getLiveCapsuleSnapshot,
@@ -48,6 +48,7 @@ function useLiveTimer(active: boolean) {
 
 function PhaseBadgeIcon({ phase }: { phase: LiveUpdatePhase }) {
   if (phase === "done") return <Check size={11} strokeWidth={2.5} aria-hidden />
+  if (phase === "asking") return <HelpCircle size={11} strokeWidth={2.3} aria-hidden />
   if (phase === "waiting") return <AlertTriangle size={11} strokeWidth={2.3} aria-hidden />
   if (phase === "error") return <XCircle size={11} strokeWidth={2.3} aria-hidden />
   return null

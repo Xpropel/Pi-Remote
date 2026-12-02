@@ -1,7 +1,7 @@
 import { useEffect, useRef, useState, type ComponentProps, type ReactNode } from "react"
 import { MENU_DIVIDER_BG, MENU_ROW_HL_HOVER, MenuSurface } from "@/components/kit"
 import { ArrowUp, Pencil, Plus, RotateCcw, X, type LucideIcon } from "@/components/kit/icons"
-import { PiButton } from "@/components/pi/shared"
+import { PiButton, PiSegmentedControl } from "@/components/pi/shared"
 import { usePiStatic } from "@/components/pi/shared/layers"
 import { cn } from "@/lib/utils"
 import { agoText, DELIVERY_LABEL, hostMessageText } from "./options"
@@ -214,17 +214,20 @@ function ScheduleCreateForm({
         onChange={(event) => setText(event.currentTarget.value)}
         className={cn("w-full resize-none", inputCls)}
       />
-      <div className={cn("flex flex-wrap items-center gap-1.5", t.sub)}>
-        <button type="button" className={chipCls(kind === "once")} onClick={() => setKind("once")}>
-          一次
-        </button>
-        <button type="button" className={chipCls(kind === "every")} onClick={() => setKind("every")}>
-          每隔一段时间
-        </button>
+      <div className={cn("flex flex-wrap items-center gap-2", t.sub)}>
+        <PiSegmentedControl
+          ariaLabel="定时类型"
+          value={kind}
+          onChange={setKind}
+          options={[
+            { value: "once", label: "一次" },
+            { value: "every", label: "每隔一段时间" },
+          ]}
+        />
         <span className={cn("ml-auto", C_SECONDARY)}>{segment === "follow_up" ? "回合结束后发送" : "插入当前回合"}</span>
       </div>
       {kind === "once" ? (
-        <input type="datetime-local" aria-label="目标时刻" value={when} onChange={(event) => setWhen(event.currentTarget.value)} className={cn("w-full", inputCls)} />
+        <input type="datetime-local" aria-label="目标时刻" value={when} onChange={(event) => setWhen(event.currentTarget.value)} className={cn("pi-tabular w-full", inputCls)} />
       ) : (
         <>
           <div className={cn("flex flex-wrap items-center gap-1.5", t.sub)}>
@@ -232,7 +235,8 @@ function ScheduleCreateForm({
               <button
                 key={m}
                 type="button"
-                className={chipCls(!customMinutes.trim() && minutes === m)}
+                data-pi-press="sm"
+                className={cn("pi-tabular", chipCls(!customMinutes.trim() && minutes === m))}
                 onClick={() => {
                   setMinutes(m)
                   setCustomMinutes("")
@@ -241,26 +245,49 @@ function ScheduleCreateForm({
                 {m} 分钟
               </button>
             ))}
-            <input
-              aria-label="自定义间隔（分钟）"
-              inputMode="numeric"
-              placeholder="自定义分钟"
-              value={customMinutes}
-              onChange={(event) => setCustomMinutes(event.currentTarget.value)}
-              className={cn("w-[104px]", inputCls)}
-            />
+            <span className="inline-flex items-center rounded-[8px] border border-solid border-(--cw-border) bg-(--cw-surface) pr-2 focus-within:border-(--cw-pi-field-focus-border)">
+              <input
+                aria-label="自定义间隔（分钟）"
+                inputMode="numeric"
+                placeholder="自定义"
+                value={customMinutes}
+                onChange={(event) => setCustomMinutes(event.currentTarget.value)}
+                className={cn("pi-tabular w-[64px] border-0 bg-transparent px-2 py-1.5 text-(--cw-text) outline-none", phone ? "text-[16px] leading-[22px]" : t.main)}
+              />
+              <span className={cn("shrink-0 text-(length:--cw-text-xs)", C_SECONDARY)}>分钟</span>
+            </span>
           </div>
           <span className={cn(t.sub, C_SECONDARY)}>每次触发都是一次真实发送，会消耗模型额度。</span>
         </>
       )}
-      <div className={cn("flex items-center gap-2", t.sub)}>
-        <label className="flex items-center gap-1.5">
+      <div className={cn("flex flex-wrap items-center gap-2.5", t.sub)}>
+        <label className="inline-flex items-center gap-1.5">
           <span className={C_SECONDARY}>最多触发</span>
-          <input aria-label="最多触发次数" inputMode="numeric" placeholder="不限" value={maxFires} onChange={(event) => setMaxFires(event.currentTarget.value)} className={cn("w-[64px]", inputCls)} />
+          <span className="inline-flex items-center rounded-[8px] border border-solid border-(--cw-border) bg-(--cw-surface) pr-2 focus-within:border-(--cw-pi-field-focus-border)">
+            <input
+              aria-label="最多触发次数"
+              inputMode="numeric"
+              placeholder="不限"
+              value={maxFires}
+              onChange={(event) => setMaxFires(event.currentTarget.value)}
+              className={cn("pi-tabular w-[56px] border-0 bg-transparent px-2 py-1.5 text-(--cw-text) outline-none", phone ? "text-[16px] leading-[22px]" : t.main)}
+            />
+            <span className={cn("shrink-0 text-(length:--cw-text-xs)", C_SECONDARY)}>次</span>
+          </span>
         </label>
-        <label className="flex items-center gap-1.5">
-          <span className={C_SECONDARY}>到期（小时）</span>
-          <input aria-label="到期小时数" inputMode="numeric" placeholder="24" value={expireHours} onChange={(event) => setExpireHours(event.currentTarget.value)} className={cn("w-[64px]", inputCls)} />
+        <label className="inline-flex items-center gap-1.5">
+          <span className={C_SECONDARY}>到期</span>
+          <span className="inline-flex items-center rounded-[8px] border border-solid border-(--cw-border) bg-(--cw-surface) pr-2 focus-within:border-(--cw-pi-field-focus-border)">
+            <input
+              aria-label="到期小时数"
+              inputMode="numeric"
+              placeholder="24"
+              value={expireHours}
+              onChange={(event) => setExpireHours(event.currentTarget.value)}
+              className={cn("pi-tabular w-[56px] border-0 bg-transparent px-2 py-1.5 text-(--cw-text) outline-none", phone ? "text-[16px] leading-[22px]" : t.main)}
+            />
+            <span className={cn("shrink-0 text-(length:--cw-text-xs)", C_SECONDARY)}>小时</span>
+          </span>
         </label>
       </div>
       {error && (

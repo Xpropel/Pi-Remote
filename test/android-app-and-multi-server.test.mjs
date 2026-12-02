@@ -451,7 +451,7 @@ test("Android 16 Live Updates / Fluid Cloud produces 4-state English capsules, 3
   assert.equal(compactThinkingLabel("medium"), "Med");
   assert.equal(compactThinkingLabel("xhigh"), "Max");
 
-  // Waiting for confirmation outranks active states
+  // Waiting for confirmation outranks active states (legacy count-only fallback stays Confirm)
   const waiting = deriveLiveUpdatePayload({
     authed: true,
     roomId: "room-1",
@@ -464,6 +464,112 @@ test("Android 16 Live Updates / Fluid Cloud produces 4-state English capsules, 3
   assert.equal(waiting.payload.phase, "waiting");
   assert.equal(waiting.payload.chip, "Confirm");
   assertAllEnglish(waiting.payload);
+
+  // Explicit tool approval gate stays Confirm ("waiting")
+  const approvalGate = deriveLiveUpdatePayload({
+    authed: true,
+    roomId: "room-1",
+    busy: true,
+    dialogsCount: 1,
+    hasUiPrompt: false,
+    dialogs: [
+      {
+        dialogId: "dlg-gate",
+        kind: "select",
+        title: "Allow bash? rm -rf dist",
+        options: ["允许一次", "本会话都允许", "拒绝"],
+      },
+    ],
+    rooms: [{ id: "room-1", online: true, busy: true }],
+  });
+  assert.equal(approvalGate.payload.phase, "waiting");
+  assert.equal(approvalGate.payload.chip, "Confirm");
+
+  // 4b. Asking: model asking user a question (ask_user select / input / multiselect / background room)
+  const askingSelect = deriveLiveUpdatePayload({
+    authed: true,
+    roomId: "room-1",
+    busy: true,
+    dialogsCount: 1,
+    hasUiPrompt: false,
+    dialogs: [
+      {
+        dialogId: "dlg-ask-1",
+        kind: "select",
+        title: "你想采用哪种认证方案？",
+        options: ["JWT Token", "Session Cookie"],
+      },
+    ],
+    rooms: [{ id: "room-1", online: true, busy: true }],
+  });
+  assert.equal(askingSelect.payload.phase, "asking");
+  assert.equal(askingSelect.payload.chip, "Asking");
+  assert.equal(askingSelect.payload.title, "Question for you");
+  assert.equal(askingSelect.payload.detail, "你想采用哪种认证方案？");
+  assert.equal(askingSelect.payload.liveActivityText, "你想采用哪种认证方案？");
+  assertEnglishChip(askingSelect.payload);
+
+  const askingInput = deriveLiveUpdatePayload({
+    authed: true,
+    roomId: "room-1",
+    busy: true,
+    dialogsCount: 1,
+    hasUiPrompt: false,
+    dialogs: [{ dialogId: "dlg-ask-2", kind: "input", title: "Enter target environment name" }],
+    rooms: [{ id: "room-1", online: true, busy: true }],
+  });
+  assert.equal(askingInput.payload.phase, "asking");
+  assert.equal(askingInput.payload.chip, "Asking");
+  assert.equal(askingInput.payload.detail, "Enter target environment name");
+
+  // Message-only question fallback (when title is blank)
+  const askingMessageFallback = deriveLiveUpdatePayload({
+    authed: true,
+    roomId: "room-1",
+    busy: true,
+    dialogsCount: 1,
+    hasUiPrompt: false,
+    dialogs: [{ dialogId: "dlg-ask-msg", kind: "editor", title: "", message: "Paste release notes summary" }],
+    rooms: [{ id: "room-1", online: true, busy: true }],
+  });
+  assert.equal(askingMessageFallback.payload.phase, "asking");
+  assert.equal(askingMessageFallback.payload.chip, "Asking");
+  assert.equal(askingMessageFallback.payload.detail, "Paste release notes summary");
+
+  const askingTool = deriveLiveUpdatePayload({
+    authed: true,
+    roomId: "room-1",
+    busy: true,
+    runningToolName: "ask_user",
+    runningToolCommand: "Choose release channel",
+    dialogsCount: 0,
+    hasUiPrompt: false,
+    rooms: [{ id: "room-1", online: true, busy: true }],
+  });
+  assert.equal(askingTool.payload.phase, "asking");
+  assert.equal(askingTool.payload.chip, "Asking");
+  assert.equal(askingTool.payload.detail, "Choose release channel");
+
+  const askingBgRoom = deriveLiveUpdatePayload({
+    authed: true,
+    roomId: "room-other",
+    busy: false,
+    dialogsCount: 0,
+    hasUiPrompt: false,
+    rooms: [
+      { id: "room-other", online: true, busy: false },
+      {
+        id: "room-bg",
+        online: true,
+        busy: true,
+        waiting: [{ dialogId: "dlg-bg", kind: "multiselect", title: "选择需要发布的平台" }],
+      },
+    ],
+  });
+  assert.equal(askingBgRoom.payload.phase, "asking");
+  assert.equal(askingBgRoom.payload.chip, "Asking");
+  assert.equal(askingBgRoom.payload.roomId, "room-bg");
+  assert.equal(askingBgRoom.payload.detail, "选择需要发布的平台");
 
   // 5. Completed turn emits Worked once and deduplicates on replay
   const done = deriveLiveUpdatePayload({
@@ -533,7 +639,12 @@ test("Android 16 Live Updates / Fluid Cloud produces 4-state English capsules, 3
   assert.match(serviceJava, /"Working"/);
   assert.match(serviceJava, /"Thinking"/);
   assert.match(serviceJava, /"Running"/);
+  assert.match(serviceJava, /"Asking"/);
+  assert.match(serviceJava, /"Question for you"/);
+  assert.match(serviceJava, /"Reply needed"/);
+  assert.match(serviceJava, /demoAskingRunnable/);
   assert.match(serviceJava, /"Worked"/);
+  assert.match(serviceJava, /#8B5CF6/);
   assert.match(serviceJava, /EXTRA_SESSION_TITLE/);
   assert.match(serviceJava, /EXTRA_MODEL_ID/);
   assert.match(serviceJava, /EXTRA_CONTEXT_PERCENT/);
@@ -732,4 +843,233 @@ test("Android 16 Live Updates / Fluid Cloud produces 4-state English capsules, 3
   );
   assert.match(piAppSrc, /pi-qr-scanner-close/);
   assert.match(piAppSrc, /pi-qr-source-cancel/);
+  assert.match(piAppSrc, /pi-model-sheet-back/);
+  assert.match(piAppSrc, /\.sm-ops-back/);
+  assert.match(piAppSrc, /data-pi-hub-qr-panel/);
+});
+
+test("Android native v2.3 optimizations: PiSpeech voice input, PiHaptics linear-motor ticks, adaptive canvas, and Fluid Cloud middle truncation", async () => {
+  const manifest = fs.readFileSync(path.join(ROOT, "android", "app", "src", "main", "AndroidManifest.xml"), "utf8");
+  assert.match(manifest, /android\.permission\.RECORD_AUDIO/);
+  assert.match(manifest, /android\.permission\.VIBRATE/);
+  assert.match(manifest, /android\.speech\.RecognitionService/);
+
+  const mainAct = fs.readFileSync(
+    path.join(ROOT, "android", "app", "src", "main", "java", "com", "piremote", "app", "MainActivity.java"),
+    "utf8",
+  );
+  assert.match(mainAct, /registerPlugin\(PiSpeechPlugin\.class\)/);
+  assert.match(mainAct, /registerPlugin\(PiHapticsPlugin\.class\)/);
+  assert.match(mainAct, /applyAdaptiveCanvasBackground/);
+  assert.match(mainAct, /#141517/);
+  assert.match(mainAct, /#F6F7F9/);
+
+  const speechJava = fs.readFileSync(
+    path.join(ROOT, "android", "app", "src", "main", "java", "com", "piremote", "app", "PiSpeechPlugin.java"),
+    "utf8",
+  );
+  assert.match(speechJava, /@CapacitorPlugin\([\s\S]*?name = "PiSpeech"/);
+  assert.match(speechJava, /Manifest\.permission\.RECORD_AUDIO/);
+  assert.match(speechJava, /SpeechRecognizer\.isRecognitionAvailable/);
+  assert.match(speechJava, /isOnDeviceRecognitionAvailable/);
+  assert.match(speechJava, /notifyListeners\("result"/);
+  assert.match(speechJava, /notifyListeners\("level"/);
+  assert.match(speechJava, /notifyListeners\("error"/);
+  assert.match(speechJava, /notifyListeners\("end"/);
+  assert.match(speechJava, /handleOnDestroy/);
+
+  const hapticsJava = fs.readFileSync(
+    path.join(ROOT, "android", "app", "src", "main", "java", "com", "piremote", "app", "PiHapticsPlugin.java"),
+    "utf8",
+  );
+  assert.match(hapticsJava, /@CapacitorPlugin\(name = "PiHaptics"\)/);
+  assert.match(hapticsJava, /VibrationEffect\.EFFECT_TICK/);
+  assert.match(hapticsJava, /VibrationEffect\.EFFECT_CLICK/);
+  assert.match(hapticsJava, /VibrationEffect\.EFFECT_HEAVY_CLICK/);
+  assert.match(hapticsJava, /VibrationEffect\.EFFECT_DOUBLE_CLICK/);
+  assert.match(hapticsJava, /HAPTIC_FEEDBACK_ENABLED/);
+
+  const liveServiceJava = fs.readFileSync(
+    path.join(ROOT, "android", "app", "src", "main", "java", "com", "piremote", "app", "LiveUpdateService.java"),
+    "utf8",
+  );
+  assert.match(liveServiceJava, /ellipsizeMiddlePath/);
+  assert.match(liveServiceJava, /head \+ "…" \+ tail/);
+
+  const brandJava = fs.readFileSync(
+    path.join(ROOT, "android", "app", "src", "main", "java", "com", "piremote", "app", "ProviderBrandBitmap.java"),
+    "utf8",
+  );
+  assert.match(brandJava, /border\.setShader\(new LinearGradient/);
+
+  // Behavioral test 1: Android voice.ts bridges PiSpeech natively (SpeechRecognizer + native 16kHz WAV capture)
+  const {
+    isVoiceInputSupported,
+    startVoiceRecognition,
+    isWavRecordingSupported,
+    startWavRecording,
+    encodePcm16Wav,
+  } = await import("../ui/src/platform/voice.ts");
+  const { hapticSelection, hapticImpact, hapticSuccess } = await import("../ui/src/platform/haptics.ts");
+  const origWindow = globalThis.window;
+  const listeners = new Map();
+  const hapticsLog = [];
+  let startedLang = "";
+  let stopCount = 0;
+  let wavStartMaxMs = 0;
+  let wavCancelled = false;
+  const sampleWavBytes = encodePcm16Wav(new Float32Array([0, 0.25, -0.25, 0.5, -0.5, 0.1, -0.1, 0]), 16000);
+  const sampleWavBase64 = Buffer.from(sampleWavBytes).toString("base64");
+
+  globalThis.window = {
+    androidBridge: {},
+    Capacitor: {
+      getPlatform: () => "android",
+      isNativePlatform: () => true,
+      Plugins: {
+        PiSpeech: {
+          addListener: async (event, cb) => {
+            listeners.set(event, cb);
+            return { remove: async () => { listeners.delete(event); } };
+          },
+          start: async (opts) => {
+            startedLang = opts?.lang || "";
+            return { ok: true };
+          },
+          stop: async () => {
+            stopCount += 1;
+            return { ok: true };
+          },
+          abort: async () => ({ ok: true }),
+          startWavRecording: async (opts) => {
+            wavStartMaxMs = opts?.maxDurationMs || 0;
+            return { ok: true, sampleRate: 16000 };
+          },
+          stopWavRecording: async () => ({
+            ok: true,
+            base64: sampleWavBase64,
+            durationMs: 1450,
+            mimeType: "audio/wav",
+          }),
+          cancelWavRecording: async () => {
+            wavCancelled = true;
+            return { ok: true };
+          },
+        },
+        PiHaptics: {
+          selection: () => { hapticsLog.push("selection"); },
+          impact: (opts) => { hapticsLog.push(`impact:${opts?.style}`); },
+          notification: (opts) => { hapticsLog.push(`notif:${opts?.type}`); },
+        },
+      },
+    },
+  };
+
+  try {
+    assert.equal(isVoiceInputSupported(), true, "Android native PiSpeech must enable Voice Input");
+    assert.equal(isWavRecordingSupported(), true, "Android native PiSpeech must enable 16kHz WAV capture");
+    const interims = [];
+    const finals = [];
+    const levels = [];
+    let ended = false;
+    const session = startVoiceRecognition({
+      lang: "zh",
+      onInterim: (t) => interims.push(t),
+      onFinal: (t) => finals.push(t),
+      onLevel: (v) => levels.push(v),
+      onEnd: () => { ended = true; },
+    });
+    assert.ok(session, "startVoiceRecognition must return a live VoiceSession on Android");
+    await new Promise((r) => setTimeout(r, 15));
+    assert.equal(startedLang, "zh-CN");
+    listeners.get("level")?.({ level: 0.72 });
+    listeners.get("result")?.({ text: "你好", isFinal: false });
+    listeners.get("result")?.({ text: "你好世界", isFinal: true });
+    listeners.get("end")?.({});
+    assert.deepEqual(levels, [0.72]);
+    assert.equal(interims[0], "你好");
+    assert.deepEqual(finals, ["你好世界"]);
+    assert.equal(ended, true);
+    session.stop();
+    assert.equal(stopCount, 1);
+
+    // Behavioral test 1b: Android native AudioRecord 16kHz PCM WAV session streams levels & yields valid RIFF/WAVE Blob
+    const wavLevels = [];
+    const wavDurations = [];
+    const wavSession = await startWavRecording({
+      maxDurationMs: 45000,
+      onLevel: (v) => wavLevels.push(v),
+      onDurationMs: (ms) => wavDurations.push(ms),
+    });
+    assert.ok(wavSession, "startWavRecording must return native session on Android");
+    assert.equal(wavStartMaxMs, 45000);
+    listeners.get("wavLevel")?.({ level: 0.64, durationMs: 820 });
+    assert.deepEqual(wavLevels, [0.64]);
+    assert.deepEqual(wavDurations, [820]);
+    const wavOut = await wavSession.stop();
+    assert.ok(wavOut, "stop() must decode native Base64 WAV into Blob");
+    assert.equal(wavOut.mimeType, "audio/wav");
+    assert.equal(wavOut.durationMs, 1450);
+    assert.equal(wavOut.blob.size, sampleWavBytes.byteLength);
+    const wavHeader = Buffer.from(await wavOut.blob.arrayBuffer()).subarray(0, 4).toString("ascii");
+    assert.equal(wavHeader, "RIFF");
+
+    const cancelSession = await startWavRecording({ maxDurationMs: 30000 });
+    assert.ok(cancelSession);
+    cancelSession.cancel();
+    assert.equal(wavCancelled, true);
+
+    // Behavioral test 2: Android PiHaptics receives crisp hardware tick / click / double-click
+    hapticSelection();
+    hapticImpact("light");
+    hapticImpact("medium");
+    hapticSuccess();
+    assert.deepEqual(hapticsLog, ["selection", "impact:LIGHT", "impact:MEDIUM", "notif:SUCCESS"]);
+  } finally {
+    if (origWindow === undefined) delete globalThis.window;
+    else globalThis.window = origWindow;
+  }
+
+  // Android native AudioRecord WAV capture plugin contract
+  assert.match(speechJava, /public void startWavRecording\(/);
+  assert.match(speechJava, /public void stopWavRecording\(/);
+  assert.match(speechJava, /public void cancelWavRecording\(/);
+  assert.match(speechJava, /AudioRecord/);
+  assert.match(speechJava, /NoiseSuppressor/);
+  assert.match(speechJava, /AcousticEchoCanceler/);
+  assert.match(speechJava, /wrapPcm16AsWav/);
+  assert.match(speechJava, /"wavLevel"/);
+  assert.match(speechJava, /"wavAutoStop"/);
+  assert.match(speechJava, /"wavRecorder"/);
+
+  // Composer voice stale-closure fix + live level + Android Relay Cloud STT routing & hold HUD
+  const composerSrc = fs.readFileSync(
+    path.join(ROOT, "ui", "src", "components", "pi", "composer", "PiFollowUpComposer.tsx"),
+    "utf8",
+  );
+  assert.match(composerSrc, /const base = valueRef\.current/);
+  assert.match(composerSrc, /onLevel:/);
+  assert.match(composerSrc, /onError:/);
+  assert.match(composerSrc, /--pi-voice-level/);
+
+  const composerContainerSrc = fs.readFileSync(
+    path.join(ROOT, "ui", "src", "pi", "containers", "ComposerContainer.tsx"),
+    "utf8",
+  );
+  assert.match(composerContainerSrc, /isAndroidNative\(\)\s*&&\s*dictation\.mode\s*!==\s*"relay"\s*\?\s*undefined\s*:\s*dictation\.supported/);
+  assert.match(composerContainerSrc, /data-cw-id="pi-voice-status-banner"/);
+  assert.match(composerContainerSrc, /onContextMenu=\{/);
+
+  const piAppSrc = fs.readFileSync(
+    path.join(ROOT, "ui", "src", "pi", "PiApp.tsx"),
+    "utf8",
+  );
+  assert.match(piAppSrc, /\.settings-modal-close/);
+
+  const holdConfirmSrc = fs.readFileSync(
+    path.join(ROOT, "ui", "src", "components", "pi", "shared", "PiHoldConfirmButton.tsx"),
+    "utf8",
+  );
+  assert.match(holdConfirmSrc, /onContextMenu=\{/);
+  assert.match(holdConfirmSrc, /\btouch-none\b/);
 });

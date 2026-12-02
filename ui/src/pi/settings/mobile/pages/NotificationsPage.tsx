@@ -112,11 +112,15 @@ export function NotificationsPage() {
           act.notify("已启动应用内灵动胶囊演示；若未上岛请点「开启灵动岛权限」")
         }
       } else if (res.ok) {
-        act.notify(res.canPostPromoted ? "已触发流体云实时活动演示（约 6 秒后自动完成）" : "已发送实时进度通知；若未上岛请点「开启流体云权限」")
+        act.notify(
+          res.canPostPromoted
+            ? "已触发流体云五阶段演示（Working → Thinking → Running → Asking → Worked）"
+            : "已发送实时进度通知；若未上岛请点「开启流体云权限」",
+        )
       } else {
         act.notify("无法启动实时活动演示，请检查通知权限", "warn")
       }
-      window.setTimeout(() => setDemoRunning(false), 9000)
+      window.setTimeout(() => setDemoRunning(false), 12500)
     })()
   }
 
@@ -179,7 +183,7 @@ export function NotificationsPage() {
           <PiLiveIslandPreview platform={ios ? "ios" : "android"} />
           <MobileRow
             title={ios ? "灵动岛与锁屏实时活动" : "状态栏实时胶囊"}
-            tooltip="对话运行时以全英文胶囊显示 Working / Thinking / Running，展开可看任务进度或实时思考，完成后显示 Worked"
+            tooltip="对话运行时以全英文胶囊显示 Working / Thinking / Running / Asking，展开可看任务进度、实时思考或模型提问，完成后显示 Worked"
           >
             <MobileSwitch
               label={ios ? "灵动岛与锁屏实时活动" : "状态栏实时胶囊"}

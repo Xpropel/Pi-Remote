@@ -219,8 +219,17 @@ final class ProviderBrandBitmap {
 
         Paint border = new Paint(Paint.ANTI_ALIAS_FLAG);
         border.setStyle(Paint.Style.STROKE);
-        border.setStrokeWidth(2.2f);
-        border.setColor(Color.argb(42, 255, 255, 255));
+        border.setStrokeWidth(2.0f);
+        // DS 2.0/3.0 subtle top-lit specular hairline border matching dark layered cards
+        border.setShader(new LinearGradient(
+            0f,
+            3f,
+            0f,
+            SIZE - 3f,
+            new int[] { Color.argb(62, 255, 255, 255), Color.argb(22, 255, 255, 255) },
+            new float[] { 0f, 1f },
+            Shader.TileMode.CLAMP
+        ));
         c.drawRoundRect(new RectF(3f, 3f, SIZE - 3f, SIZE - 3f), 25f, 25f, border);
 
         // Scale normalized 24x24 official icon space into padded 64x64 center area

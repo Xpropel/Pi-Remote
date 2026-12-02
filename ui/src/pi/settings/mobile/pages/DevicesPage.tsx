@@ -17,6 +17,7 @@
 import { useEffect, useMemo, useState } from "react"
 import { adminTokenErrorText, adminTokenReady, canRevoke, deviceErrorText, ENC_FALLBACK_LABEL, ENC_REASON_LABELS, errorCode, type Device } from "@/relay/devices"
 import { useReducedMotion } from "@/pi/hooks/useReducedMotion"
+import { hapticSelection, hapticSuccess, hapticWarning } from "@/platform/haptics"
 import { useSettings } from "../../SettingsContext.tsx"
 import { usePreventSleepToggle } from "../../pages/deviceBehaviorHook.ts"
 import { settingsFallbackDeviceIdOf } from "../../pages/settingsWrite.ts"
@@ -132,6 +133,7 @@ export function DevicesPage() {
   const revoke = (device: Device) => {
     if (revoking) return
     if (armed !== device.id) {
+      hapticWarning()
       setArmed(device.id)
       return
     }
@@ -146,11 +148,13 @@ export function DevicesPage() {
       act.openPairing()
       return
     }
+    hapticWarning()
     setRevoking(device.id)
     void relay.revokeDevice(device.id, relay.adminToken).then(
       () => {
         setArmed(null)
         setRevoking(null)
+        hapticSuccess()
         relay.pushNotice({ level: "success", title: `已撤销「${deviceNameOf(device)}」，它要重新配对才能再连` })
       },
       (error: unknown) => {
@@ -162,6 +166,7 @@ export function DevicesPage() {
 
   const makeDefault = (device: Device) => {
     if (prefs.defaultDeviceId === device.id) return
+    hapticSuccess()
     act.setPref("defaultDeviceId", device.id)
     act.notify(`已将「${deviceNameOf(device)}」设为本机默认设备`)
   }
@@ -272,11 +277,11 @@ export function DevicesPage() {
                     {isDefault ? <MobileTag>默认设备</MobileTag> : null}
                     {device.paired ? <MobileTag>已配对</MobileTag> : null}
                   </div>
-                  <div className="sm-device-meta">
+                  <div className="sm-device-meta pi-tabular">
                     <span>{deviceMetaOf(device)}</span>
                     {probe?.phase === "probing" ? <span className="sm-device-probe">正在测试连接…</span> : null}
                     {probe?.phase === "ready" ? (
-                      <span className="sm-device-probe" data-device-probe="ready">
+                      <span className="sm-device-probe pi-tabular" data-device-probe="ready">
                         {DEVICE_RTT_SCOPE} · {deviceRoundTripTextOf(probe.ms)}
                       </span>
                     ) : null}
@@ -292,7 +297,10 @@ export function DevicesPage() {
                       className="sm-device-action"
                       disabled={!device.online || probingId === device.id}
                       title={device.online ? "向设备发一次只读命令，测到回包为止" : "设备离线，无法测试连接"}
-                      onClick={() => probeDevice(device)}
+                      onClick={() => {
+                        hapticSelection()
+                        probeDevice(device)
+                      }}
                     >
                       {probingId === device.id ? "测试中…" : "测试连接"}
                     </button>
@@ -301,7 +309,10 @@ export function DevicesPage() {
                       className="sm-device-action"
                       disabled={!device.online}
                       title={device.online ? "查看这台设备上 pi、扩展与运行环境的诊断信息" : "设备离线，无法诊断"}
-                      onClick={() => act.openHostDiag(device.id)}
+                      onClick={() => {
+                        hapticSelection()
+                        act.openHostDiag(device.id)
+                      }}
                     >
                       诊断
                     </button>
@@ -310,7 +321,10 @@ export function DevicesPage() {
                       className="sm-device-action"
                       disabled={!device.online}
                       title={device.online ? "版本、更新 Pi、重启 Pi、重启设备端、更新设备端组件" : "设备离线，无法执行系统操作"}
-                      onClick={() => setOpsDeviceId(device.id)}
+                      onClick={() => {
+                        hapticSelection()
+                        setOpsDeviceId(device.id)
+                      }}
                     >
                       系统操作
                     </button>

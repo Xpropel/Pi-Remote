@@ -41,6 +41,8 @@ export interface PiComposerDockProps extends Omit<ComponentProps<"div">, "childr
   statusTrailing?: ReactNode
   /** 输入框控制区尾部按钮（例如语音听写，可选） */
   voiceSlot?: ReactNode
+  /** 录音 / 语音识别进行中的顶部浮动状态条（可选，不传时零 DOM 改动） */
+  voiceBanner?: ReactNode
   /** 模型选择器 / + 呈打开态（可交互时 = 受控的打开状态，配 onModelOpenChange / onPlusOpenChange） */
   modelOpen?: boolean
   plusOpen?: boolean
@@ -168,6 +170,7 @@ export function PiComposerDock({
   caret,
   statusTrailing,
   voiceSlot,
+  voiceBanner,
   modelOpen,
   plusOpen,
   blockedBy,
@@ -255,6 +258,14 @@ export function PiComposerDock({
       )}
       <div className={cn("relative min-w-0", limited && "shrink-0")}>
         {!showTray && panelNode}
+        {voiceBanner != null && menu == null && (
+          <div
+            data-slot="pi-composer-voice-banner"
+            className="pointer-events-none absolute inset-x-0 bottom-full z-(--cw-pi-z-popover) mb-2 flex justify-center px-2"
+          >
+            {voiceBanner}
+          </div>
+        )}
         {menu != null && (!blocked || modelOpen) && (
           <div data-slot="pi-composer-menu-anchor" className="absolute inset-x-0 bottom-full z-(--cw-pi-z-popover) mb-2">
             {menu}
