@@ -41,15 +41,20 @@ Pi-Remote attaches to a running [pi](https://github.com/earendil-works/pi) sessi
 > **Project Status Notice**: Pi-Remote is under active, rapid development and **still has many design flaws, rough edges, and potential bugs** across its architecture, UI/UX, and multi-platform behavior. Everyone is warmly welcome to test it out, report issues via [Issues](https://github.com/Xpropel/Pi-Remote/issues), and submit Pull Requests to help optimize and improve it together!
 
 <p align="center">
-  <img src="assets/readme/design-single.png" alt="Pi-Remote UI preview" width="100%">
+  <img src="assets/readme/hero-showcase.jpg" alt="Pi-Remote Desktop & Mobile UI Showcase" width="100%">
 </p>
-<p align="center"><sub>Desktop workspace on the left, mobile interface on the right.</sub></p>
+<p align="center"><sub>Desktop workspace (Cursor-style model picker, clickable file refs & diff viewer) synced in real time with the native mobile app.</sub></p>
 
 ---
 
 ## Mobile Apps (Android & iOS)
 
 Pi-Remote now ships with **native Android and iOS Capacitor apps** alongside the responsive Web UI — bringing live task status right to your phone's Dynamic Island, Lock Screen, and status bar.
+
+<p align="center">
+  <img src="assets/readme/mobile-live-activities.jpg" alt="Pi-Remote iOS Dynamic Island and Android 16 Fluid Cloud" width="100%">
+</p>
+<p align="center"><sub>iOS Dynamic Island Live Activities on the left; Android 16 Fluid Cloud Live Updates & Push-to-Talk Cloud STT on the right.</sub></p>
 
 ### Android App (`android/`)
 
@@ -111,7 +116,7 @@ npm run build:ios
 ## How It Works
 
 <p align="center">
-  <img src="assets/readme/how-it-works-en.png" alt="How Pi-Remote works" width="100%">
+  <img src="assets/readme/how-it-works-en.jpg" alt="Pi-Remote System Architecture" width="100%">
 </p>
 
 | Component | Location | Role |
