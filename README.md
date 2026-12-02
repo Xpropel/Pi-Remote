@@ -41,15 +41,20 @@ Pi-Remote attaches to a running [pi](https://github.com/earendil-works/pi) sessi
 > **Project Status Notice**: Pi-Remote is under active, rapid development and **still has many design flaws, rough edges, and potential bugs** across its architecture, UI/UX, and multi-platform behavior. Everyone is warmly welcome to test it out, report issues via [Issues](https://github.com/Xpropel/Pi-Remote/issues), and submit Pull Requests to help optimize and improve it together!
 
 <p align="center">
-  <img src="assets/readme/design-single.png" alt="Pi-Remote UI preview" width="100%">
+  <img src="assets/readme/design-single.png" alt="Pi-Remote Desktop & Mobile UI preview" width="100%">
 </p>
-<p align="center"><sub>Desktop workspace on the left, mobile interface on the right.</sub></p>
+<p align="center"><sub>Three-pane desktop workspace with inline diffs, clickable file links, and adaptive light/dark themes on the left; real-time mobile companion on the right.</sub></p>
 
 ---
 
 ## Mobile Apps (Android & iOS)
 
 Pi-Remote now ships with **native Android and iOS Capacitor apps** alongside the responsive Web UI — bringing live task status right to your phone's Dynamic Island, Lock Screen, and status bar.
+
+<p align="center">
+  <img src="assets/readme/mobile-showcase.png" alt="Pi-Remote Mobile Apps — Live Diffs, Multi-Host Control, and Cloud Speech-to-Text" width="100%">
+</p>
+<p align="center"><sub>Mobile companion views: live code diffs &amp; file viewer, multi-host &amp; remote controller hub, and unified Cloud Speech-to-Text providers.</sub></p>
 
 ### Android App (`android/`)
 

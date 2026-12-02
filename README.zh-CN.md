@@ -41,15 +41,20 @@ Pi-Remote 通过 [pi](https://github.com/earendil-works/pi) 官方扩展 API 接
 > **项目状态声明**：Pi-Remote 目前仍处于快速迭代阶段，在架构设计、交互细节与多端适配上**仍存在大量设计不合理之处以及潜在的 BUG**。非常欢迎大家一起参与测试、提交 [Issue](https://github.com/Xpropel/Pi-Remote/issues) 反馈问题，或直接提交 PR 共同优化与改进！
 
 <p align="center">
-  <img src="assets/readme/design-single.png" alt="Pi-Remote 界面预览" width="100%">
+  <img src="assets/readme/design-single.png" alt="Pi-Remote 桌面端与移动端界面预览" width="100%">
 </p>
-<p align="center"><sub>左为桌面端工作区，右为移动端界面。</sub></p>
+<p align="center"><sub>左侧为支持浅色/深色主题的三栏桌面工作区（内联 Diff、可点击文件引用与右侧变更面板），右侧为移动端实时同步界面。</sub></p>
 
 ---
 
 ## 手机端 App（Android & iOS）
 
 除了自适应桌面与移动浏览器，Pi-Remote 现已正式推出 **Android 与 iOS 原生封装 App**（基于 Capacitor 7），把智能体的实时工作状态直接带到灵动岛、锁屏与状态栏。
+
+<p align="center">
+  <img src="assets/readme/mobile-showcase.png" alt="Pi-Remote 移动端界面展示：实时 Diff、多主机管理与云端语音识别" width="100%">
+</p>
+<p align="center"><sub>移动端实拍：内联代码 Diff 与文件预览、多主机与远程控制端管理、统一云端语音识别（STT）供应商配置。</sub></p>
 
 ### Android 版（`android/`）
 
