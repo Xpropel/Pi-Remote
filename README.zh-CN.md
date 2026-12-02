@@ -41,20 +41,15 @@ Pi-Remote 通过 [pi](https://github.com/earendil-works/pi) 官方扩展 API 接
 > **项目状态声明**：Pi-Remote 目前仍处于快速迭代阶段，在架构设计、交互细节与多端适配上**仍存在大量设计不合理之处以及潜在的 BUG**。非常欢迎大家一起参与测试、提交 [Issue](https://github.com/Xpropel/Pi-Remote/issues) 反馈问题，或直接提交 PR 共同优化与改进！
 
 <p align="center">
-  <img src="assets/readme/hero-showcase.jpg" alt="Pi-Remote 桌面端与移动端界面展示" width="100%">
+  <img src="assets/readme/design-single.png" alt="Pi-Remote 界面预览" width="100%">
 </p>
-<p align="center"><sub>左侧为桌面端工作区（Cursor 风格模型选择器、引用文件直达与代码 Diff），右侧为实时同步的原生手机 App。</sub></p>
+<p align="center"><sub>左为桌面端工作区，右为移动端界面。</sub></p>
 
 ---
 
 ## 手机端 App（Android & iOS）
 
 除了自适应桌面与移动浏览器，Pi-Remote 现已正式推出 **Android 与 iOS 原生封装 App**（基于 Capacitor 7），把智能体的实时工作状态直接带到灵动岛、锁屏与状态栏。
-
-<p align="center">
-  <img src="assets/readme/mobile-live-activities.jpg" alt="Pi-Remote iOS 灵动岛与 Android 16 流体云展示" width="100%">
-</p>
-<p align="center"><sub>左为 iOS 灵动岛实时活动；右为 Android 16 流体云实时更新与按住说话云端语音输入。</sub></p>
 
 ### Android 版（`android/`）
 
@@ -116,7 +111,7 @@ npm run build:ios
 ## 工作原理
 
 <p align="center">
-  <img src="assets/readme/how-it-works-zh.jpg" alt="Pi-Remote 系统架构示意图" width="100%">
+  <img src="assets/readme/how-it-works-zh.png" alt="Pi-Remote 工作原理示意图" width="100%">
 </p>
 
 | 组件 | 位置 | 说明 |
