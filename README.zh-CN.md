@@ -37,6 +37,9 @@ Pi-Remote 通过 [pi](https://github.com/earendil-works/pi) 官方扩展 API 接
 
 > **与 pi 的关系**：Pi-Remote 是为 [pi](https://github.com/earendil-works/pi)（Earendil 的终端编码智能体）开发的配套工具，基于 pi 官方扩展 API 构建，服务对象是 pi 的使用者。它不是 pi 的分支、变体或替代品：pi 本体始终在本机终端中运行，Pi-Remote 只为它提供跨端实时镜像与远程操作能力。
 
+> [!NOTE]
+> **项目状态声明**：Pi-Remote 目前仍处于快速迭代阶段，在架构设计、交互细节与多端适配上**仍存在大量设计不合理之处以及潜在的 BUG**。非常欢迎大家一起参与测试、提交 [Issue](https://github.com/Xpropel/Pi-Remote/issues) 反馈问题，或直接提交 PR 共同优化与改进！
+
 <p align="center">
   <img src="assets/readme/design-single.png" alt="Pi-Remote 界面预览" width="100%">
 </p>

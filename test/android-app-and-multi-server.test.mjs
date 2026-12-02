@@ -154,7 +154,7 @@ test("resolveRelayWsUrl & resolveRelayDisplayHost differentiate Web same-origin 
 });
 
 test("relayHttpBaseFromUrl and fetchRelayHealthVersion probe the remote relay origin on Android", async () => {
-  assert.equal(relayHttpBaseFromUrl("ws://139.196.158.121:7002/"), "http://139.196.158.121:7002");
+  assert.equal(relayHttpBaseFromUrl("ws://203.0.113.10:7002/"), "http://203.0.113.10:7002");
   assert.equal(relayHttpBaseFromUrl("wss://relay.example.com/sub/"), "https://relay.example.com/sub");
   assert.equal(relayHttpBaseFromUrl(""), "");
   assert.equal(relayHttpBaseFromUrl("javascript:alert(1)"), "");
@@ -163,8 +163,8 @@ test("relayHttpBaseFromUrl and fetchRelayHealthVersion probe the remote relay or
   const info = await fetchRelayHealthVersion(async (url) => {
     fetchedUrl = String(url);
     return { ok: true, json: async () => ({ ok: true, version: "2.2.0", proto: 4 }) };
-  }, "http://139.196.158.121:7002");
-  assert.equal(fetchedUrl, "http://139.196.158.121:7002/healthz");
+  }, "http://203.0.113.10:7002");
+  assert.equal(fetchedUrl, "http://203.0.113.10:7002/healthz");
   assert.deepEqual(info, { version: "2.2.0", proto: 4 });
 });
 

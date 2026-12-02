@@ -37,6 +37,9 @@ Pi-Remote attaches to a running [pi](https://github.com/earendil-works/pi) sessi
 
 > **Relationship to pi**: Pi-Remote is a companion tool built for [pi](https://github.com/earendil-works/pi), Earendil's terminal coding agent, using pi's official extension API. It is not a fork, variant, or replacement of pi — pi continues running in your local terminal while Pi-Remote adds a remote mirror and control surface.
 
+> [!NOTE]
+> **Project Status Notice**: Pi-Remote is under active, rapid development and **still has many design flaws, rough edges, and potential bugs** across its architecture, UI/UX, and multi-platform behavior. Everyone is warmly welcome to test it out, report issues via [Issues](https://github.com/Xpropel/Pi-Remote/issues), and submit Pull Requests to help optimize and improve it together!
+
 <p align="center">
   <img src="assets/readme/design-single.png" alt="Pi-Remote UI preview" width="100%">
 </p>
