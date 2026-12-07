@@ -49,31 +49,60 @@ if (-not $same -and (Test-Path -LiteralPath $dst)) {
 }
 if ($same) {
   Write-Host "OK 扩展已链接到源码，无需同步 -> $dst" -ForegroundColor Green
-  Write-Host "  重启 pi 后生效（交互模式退出重进；RPC 模式重启进程）。"
-  exit 0
-}
-if (Test-Path -LiteralPath $dst -PathType Container) { throw "目标位置是目录，不能覆盖: $dst" }
+} else {
+  if (Test-Path -LiteralPath $dst -PathType Container) { throw "目标位置是目录，不能覆盖: $dst" }
 
-New-Item -ItemType Directory -Path $dstDir -Force | Out-Null
-# 先写临时文件再改名：pi 正在启动时不会读到写了一半的扩展；中途失败不留半截临时文件
-$tmp = "$dst.tmp.$PID"
-try {
-  Copy-Item -LiteralPath $src -Destination $tmp -Force
+  New-Item -ItemType Directory -Path $dstDir -Force | Out-Null
+  # 先写临时文件再改名：pi 正在启动时不会读到写了一半的扩展；中途失败不留半截临时文件
+  $tmp = "$dst.tmp.$PID"
   try {
-    Move-Item -LiteralPath $tmp -Destination $dst -Force
-  } catch {
-    # 目标是符号链接时 Windows PowerShell 5.1 的 Move-Item -Force 可能拒绝覆盖：换成先删链接再改名
-    if (Test-Path -LiteralPath $dst) { Remove-Item -LiteralPath $dst -Force }
-    Move-Item -LiteralPath $tmp -Destination $dst -Force
+    Copy-Item -LiteralPath $src -Destination $tmp -Force
+    try {
+      Move-Item -LiteralPath $tmp -Destination $dst -Force
+    } catch {
+      # 目标是符号链接时 Windows PowerShell 5.1 的 Move-Item -Force 可能拒绝覆盖：换成先删链接再改名
+      if (Test-Path -LiteralPath $dst) { Remove-Item -LiteralPath $dst -Force }
+      Move-Item -LiteralPath $tmp -Destination $dst -Force
+    }
+  } finally {
+    if (Test-Path -LiteralPath $tmp) { Remove-Item -LiteralPath $tmp -Force -ErrorAction SilentlyContinue }
   }
-} finally {
-  if (Test-Path -LiteralPath $tmp) { Remove-Item -LiteralPath $tmp -Force -ErrorAction SilentlyContinue }
+
+  $h1 = (Get-FileHash $src -Algorithm MD5).Hash
+  $h2 = (Get-FileHash $dst -Algorithm MD5).Hash
+  if ($h1 -ne $h2) { throw "MD5 不一致，同步失败: $h1 vs $h2" }
+
+  Write-Host "OK 扩展已同步 -> $dst" -ForegroundColor Green
+  Write-Host "  md5 = $h1"
 }
 
-$h1 = (Get-FileHash $src -Algorithm MD5).Hash
-$h2 = (Get-FileHash $dst -Algorithm MD5).Hash
-if ($h1 -ne $h2) { throw "MD5 不一致，同步失败: $h1 vs $h2" }
-
-Write-Host "OK 扩展已同步 -> $dst" -ForegroundColor Green
-Write-Host "  md5 = $h1"
-Write-Host "  重启 pi 后生效（交互模式退出重进；RPC 模式重启进程）。"
+# 写入/更新自动上线配置指针 (~/.pi/agent/pi-remote.json)，让用户直接输入 pi 即可自动加载 .env 并后台上线
+$profilePath = Join-Path $agentDir "pi-remote.json"
+$autoAttach = $true
+if (Test-Path -LiteralPath $profilePath -PathType Leaf) {
+  try {
+    $prev = Get-Content -LiteralPath $profilePath -Raw -Encoding UTF8 | ConvertFrom-Json
+    if ($null -ne $prev -and $prev.PSObject.Properties.Name -contains "autoAttach" -and $prev.autoAttach -is [bool]) {
+      $autoAttach = [bool]$prev.autoAttach
+    }
+  } catch { }
+}
+$profileObj = [ordered]@{
+  version      = 1
+  rootDir      = [System.IO.Path]::GetFullPath($root)
+  envFile      = [System.IO.Path]::GetFullPath((Join-Path $root ".env"))
+  attachScript = [System.IO.Path]::GetFullPath((Join-Path $root "deploy\attach.cjs"))
+  autoAttach   = $autoAttach
+}
+New-Item -ItemType Directory -Path $agentDir -Force | Out-Null
+$profileTmp = "$profilePath.tmp.$PID"
+try {
+  $jsonText = ($profileObj | ConvertTo-Json -Depth 4) + "`n"
+  [System.IO.File]::WriteAllText($profileTmp, $jsonText, (New-Object System.Text.UTF8Encoding($false)))
+  Move-Item -LiteralPath $profileTmp -Destination $profilePath -Force
+} finally {
+  if (Test-Path -LiteralPath $profileTmp) { Remove-Item -LiteralPath $profileTmp -Force -ErrorAction SilentlyContinue }
+}
+Write-Host "OK 自动上线配置已更新 -> $profilePath" -ForegroundColor Green
+Write-Host "  现在可在任意终端直接运行 pi 自动上线（无需再手动启动 start-pi.cmd / attach.cmd）。"
+Write-Host "  查看或停止后台窗口：deploy\attach.cmd --status / deploy\attach.cmd --stop"

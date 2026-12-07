@@ -2,8 +2,9 @@ import * as fs from "node:fs";
 import * as path from "node:path";
 import * as crypto from "node:crypto";
 import { StringDecoder } from "node:string_decoder";
-import { NAME_SCAN_FILES, PROTOCOL, RemoteError } from "./constants";
-import { caseInsensitivePaths, log, readFdBytes, samePath } from "./diag";
+import { NAME_SCAN_FILES, PROTOCOL, RemoteError, relayUrlOf } from "./constants";
+import { attachDiagState, caseInsensitivePaths, deviceIdentity, log, readFdBytes, samePath } from "./diag";
+import { stopAttachWindow } from "./auto-online";
 import { msgText, shrinkEntryDeep } from "./event-projection";
 import { settingsFilePath, settingsReadFile } from "./config-bridge";
 import { SESSION_FILE_EXPORT_DEFAULT_BYTES, SESSION_FILE_EXPORT_MAX_BYTES, SESSION_FILE_TEXT_READ_MAX_BYTES, SESSION_INFO_NAME_MAX, activeSessionPathFromScan, fallbackConversationText, formatBytes, normalizeSessionEntry, pathFromScan, readAllSync, readSessionFileStrict, readSessionHeaderLine, scanSessionFile, sessionFileError, sessionParentPathOf, writeAllSync } from "./session-files";
@@ -1282,13 +1283,40 @@ export async function bridgeNavigateTreeWithSummary(bridge: any, targetId: strin
 export async function bridgeRunManualOp(bridge: any, manualArgs: string, cmdCtx: any): Promise<any> {
   const m = String(manualArgs || "").trim();
   if (!m) {
-    bridge.notifySafe(cmdCtx, `用法：/pi-remote [new | switch <路径> | fork [entryId] | goto <entryId>]`, "warning");
+    bridge.notifySafe(cmdCtx, `用法：/pi-remote [status | online | offline | new | switch <路径> | fork [entryId] | goto <entryId>]`, "warning");
     return { ok: false, error: "缺少参数" };
   }
   const sp = m.split(/\s+/);
   const kind = sp[0];
   const rest = sp.slice(1).join(" ").trim();
   try {
+    if (kind === "status") {
+      const idn = deviceIdentity(process.env, bridge.platform);
+      const attach = attachDiagState(process.env, Date.now());
+      const connState = bridge.authed ? "在线" : bridge.connected ? "鉴权中" : "离线";
+      const attachState = attach.active ? "窗口已开" : "窗口未开";
+      const summary = `Pi-Remote ${connState} · 设备 ${idn.deviceName}${idn.deviceId ? ` (${idn.deviceId.slice(0, 8)})` : ""} · ${attachState} · relay ${relayUrlOf(process.env)}`;
+      bridge.notifySafe(cmdCtx, summary, bridge.authed ? "info" : "warning");
+      return { ok: true, status: connState, attach, device: idn, relay: relayUrlOf(process.env) };
+    }
+    if (kind === "online") {
+      bridge.autoStopped = false;
+      bridge.autoAttachLastAt = 0;
+      bridge.evaluateGate("manual-online");
+      bridge.notifySafe(cmdCtx, "Pi-Remote：正在上线连接...", "info");
+      return { ok: true };
+    }
+    if (kind === "offline") {
+      bridge.autoStopped = true;
+      const stopped = stopAttachWindow(process.env);
+      bridge.suspendConnection();
+      bridge.notifySafe(
+        cmdCtx,
+        stopped.stopped ? `Pi-Remote：已断开并停止后台 attach (pid=${stopped.pid})` : "Pi-Remote：当前会话已离线",
+        "info",
+      );
+      return { ok: true, stopped };
+    }
     // 命令上下文（ExtensionCommandContext）里有 pi 的公开 navigateTree；传给 runSessionOp，
     // 让手动 /pi-remote goto 与终端一样触发 session_before_tree / session_tree。
     if (kind === "new" || kind === "new_session") return await bridge.runSessionOp("new_session", {}, cmdCtx);
@@ -1301,7 +1329,7 @@ export async function bridgeRunManualOp(bridge: any, manualArgs: string, cmdCtx:
       if (!rest) throw new Error("用法：/pi-remote goto <entryId>");
       return await bridge.runSessionOp("navigate_tree", { targetId: rest }, cmdCtx);
     }
-    throw new Error("用法：/pi-remote [new | switch <路径> | fork [entryId] | goto <entryId>]");
+    throw new Error("用法：/pi-remote [status | online | offline | new | switch <路径> | fork [entryId] | goto <entryId>]");
   } catch (e: any) {
     bridge.notifySafe(cmdCtx, String((e && e.message) || e), "error");
     return { ok: false, error: String((e && e.message) || e) };

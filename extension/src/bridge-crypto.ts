@@ -1,5 +1,5 @@
 import * as crypto from "node:crypto";
-import { HAS_DEVICE_TOKEN } from "./constants";
+import { hasDeviceTokenOf } from "./constants";
 import { deviceIdentity, log } from "./diag";
 import { msgText } from "./event-projection";
 import { canonicalJsonOf, contentKeyCandidates, contentKeyFingerprint, encryptTextBlocksDeep, encryptTextCt, heldContentKey, installContentKeyInKeyFile, remoteEchoMatchesText, remoteHashOf, sealBody, shrinkImagesWithBudget, storeRoomKeyInKeyFile, unwrapAckGrant, unwrapRoomKey, wrapAckGrant, wrapRoomKey } from "./crypto";
@@ -15,7 +15,7 @@ export function bridgeApplyRelayCaps(bridge: any, msg: any) {
   // 能力明说了就不用再猜：sync.v3 → 直接走轻量 sync；没有 room.label 就一直用整包 room_register 改名
   if (bridge.relayCaps.has("sync.v3")) bridge.relayV3 = true;
   bridge.noRoomLabel = !bridge.relayCaps.has("room.label");
-  if (bridge.relayAuth === "legacy" && HAS_DEVICE_TOKEN) log("relay 没接受设备令牌，按共享令牌登录了（检查 PI_REMOTE_DEVICE_ID / PI_REMOTE_DEVICE_TOKEN）");
+  if (bridge.relayAuth === "legacy" && hasDeviceTokenOf(process.env)) log("relay 没接受设备令牌，按共享令牌登录了（检查 PI_REMOTE_DEVICE_ID / PI_REMOTE_DEVICE_TOKEN）");
 }
 
 /** 钥鉴权成功后的 ACK 自持对账（加密阶段 1，§3.2）：已持有 → 记 ackFp 并与

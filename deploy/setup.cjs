@@ -177,12 +177,28 @@ function setupLocal(options = {}) {
   return { code: 0, configPath, envPath: localEnvPath, config };
 }
 
+function maybeWriteAutoProfile(rootDir, targetEnvPath) {
+  try {
+    const { writeAutoProfile } = require("./lib/attach-env.cjs");
+    return writeAutoProfile({
+      rootDir,
+      envFile: targetEnvPath,
+      attachScript: path.join(rootDir, "deploy", "attach.cjs"),
+    });
+  } catch {
+    return null;
+  }
+}
+
 function main(argv) {
   const cliArgs = Array.isArray(argv) ? argv : [];
   if (cliArgs.includes("--local")) {
-    return setupLocal({ force: cliArgs.includes("--force") }).code;
+    const res = setupLocal({ force: cliArgs.includes("--force") });
+    if (res.code === 0) maybeWriteAutoProfile(ROOT, res.envPath);
+    return res.code;
   }
   legacyMain();
+  maybeWriteAutoProfile(ROOT, envPath);
   return 0;
 }
 

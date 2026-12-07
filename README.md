@@ -148,20 +148,23 @@ npm install
 node deploy/setup.cjs --local   # generates relay/config.json (3 random tokens) + local .env (mode 0600)
 ```
 
-**2. Start local relay + attach window with automatic QR code:**
+**2. Sync the extension once — then just run `pi` directly anywhere:**
 
 ```bash
 # macOS / Linux:
-deploy/sync-extension.sh        # install extension into ~/.pi/agent/extensions/
-deploy/attach.sh --tunnel       # starts local relay + Cloudflare random tunnel + terminal & 127.0.0.1 QR page
-# (LAN / same Wi-Fi only: deploy/attach.sh --qr)
-deploy/start-pi.sh              # in a second terminal: start pi
+deploy/sync-extension.sh        # installs extension & writes ~/.pi/agent/pi-remote.json
+pi                              # run pi directly in any project — auto-loads .env & brings this host online in the background!
+# Optional: interactive foreground window with QR / Cloudflare tunnel:
+# deploy/attach.sh --tunnel     # or LAN only: deploy/attach.sh --qr
 
 # Windows (PowerShell):
 powershell -ExecutionPolicy Bypass -File deploy\sync-extension.ps1
-deploy\attach.cmd --tunnel      # or LAN only: deploy\attach.cmd --qr
-deploy\start-pi.cmd             # in a second terminal: start pi
+pi                              # run pi directly in any terminal/folder — auto-connects silently (zero popup window!)
+# Optional: check/stop background attach anytime:
+# deploy\attach.cmd --status  |  deploy\attach.cmd --stop  (or /pi-remote status | offline inside pi)
 ```
+
+> **Zero-script auto-online**: After running `sync-extension` once, `~/.pi/agent/pi-remote.json` points the extension at your `.env` and `deploy/attach.cjs`. Whenever you type `pi` in any directory, Pi-Remote automatically loads your `.env`, silently starts `attach` in the background if not already running, and brings both your machine and active session online immediately. Set `PI_REMOTE_AUTO_ATTACH=0` in `.env` if you prefer the strict manual attach-window mode.
 
 **3. Scan on your phone to join**: Scan the terminal QR or the local `127.0.0.1` QR page using the **Android / iOS app ("Scan QR")** or your phone camera (supports both universal `#t=` one-scan join and `pi-remote://` native app deep links). You can also run `npm run relay:tunnel`, `npm run relay:qr`, or `node deploy/qr.cjs <any-temp-url>` anytime (compatible with Cloudflare, ngrok, cpolar, frp, and local Docker).
 

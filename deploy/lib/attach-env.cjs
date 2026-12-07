@@ -504,12 +504,15 @@ function formatPairCode(code) {
 }
 
 function parseArgs(argv) {
-  const out = { dirs: [], maxHours: DEFAULT_MAX_HOURS, viewerPort: 0, init: false, help: false, pair: "", upgradeToKey: "", link: false, share: false, tunnel: false, qr: false, urlOnlyQr: false, noBrowser: false, relay: "", doctor: false, env: "", allowRemote: false };
+  const out = { dirs: [], extraProjects: [], maxHours: DEFAULT_MAX_HOURS, maxHoursExplicit: false, viewerPort: 0, init: false, help: false, pair: "", upgradeToKey: "", link: false, share: false, tunnel: false, qr: false, urlOnlyQr: false, noBrowser: false, relay: "", doctor: false, env: "", allowRemote: false, autoBackground: false, stop: false, status: false };
   const args = Array.isArray(argv) ? argv : [];
   for (let i = 0; i < args.length; i++) {
     const a = String(args[i]);
     if (a === "--init") out.init = true;
     else if (a === "--doctor") out.doctor = true;
+    else if (a === "--auto-background") out.autoBackground = true;
+    else if (a === "--stop") out.stop = true;
+    else if (a === "--status") out.status = true;
     else if (a === "--help" || a === "-h") out.help = true;
     else if (a === "--pair" || a.startsWith("--pair=")) {
       out.pair = normalizePairCode(a.startsWith("--pair=") ? a.slice("--pair=".length) : args[++i]);
@@ -535,12 +538,19 @@ function parseArgs(argv) {
       if (!file) throw new Error("--env 需要 env 文件路径");
       out.env = file;
     }
+    else if (a === "--project" || a.startsWith("--project=")) {
+      const raw = a.startsWith("--project=") ? a.slice("--project=".length) : args[++i] == null ? "" : args[i];
+      const dir = String(raw == null ? "" : raw).trim();
+      if (!dir) throw new Error("--project 需要目录路径");
+      out.extraProjects.push(dir);
+    }
     else if (a === "--headless") throw new Error("本期不支持 --headless");
     else if (a === "--max-hours" || a.startsWith("--max-hours=")) {
       const raw = a.startsWith("--max-hours=") ? a.slice("--max-hours=".length) : args[++i];
       const v = Number(raw);
       if (!Number.isFinite(v) || v <= 0) throw new Error("--max-hours 需要正数（小时）");
       out.maxHours = v;
+      out.maxHoursExplicit = true;
     } else if (a === "--viewer-port" || a.startsWith("--viewer-port=")) {
       const raw = a.startsWith("--viewer-port=") ? a.slice("--viewer-port=".length) : args[++i];
       const v = Number(raw);
@@ -998,6 +1008,84 @@ function removeQuiet(file) {
   } catch {}
 }
 
+function autoProfilePath(environ = process.env, home = os.homedir()) {
+  const custom = environ && typeof environ.PI_CODING_AGENT_DIR === "string" ? environ.PI_CODING_AGENT_DIR.trim() : "";
+  const agentDir = custom ? path.resolve(custom) : path.join(home, ".pi", "agent");
+  return path.join(agentDir, "pi-remote.json");
+}
+
+/**
+ * Write ~/.pi/agent/pi-remote.json (mode 0600) so running plain `pi` in any terminal
+ * automatically discovers `.env` and `deploy/attach.cjs` without wrapper scripts.
+ * Preserves an existing `autoAttach: false` opt-out unless explicitly overridden.
+ */
+function writeAutoProfile(options = {}) {
+  const environ = options.env || process.env;
+  const home = options.home || os.homedir();
+  const profileFile = options.profilePath ? path.resolve(options.profilePath) : autoProfilePath(environ, home);
+  let existing = null;
+  try {
+    const parsed = JSON.parse(fs.readFileSync(profileFile, "utf8"));
+    if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) existing = parsed;
+  } catch {}
+  const rootDir = path.resolve(options.rootDir || ROOT);
+  const envFile = path.resolve(options.envFile || ENV_PATH);
+  const attachScript = path.resolve(options.attachScript || path.join(rootDir, "deploy", "attach.cjs"));
+  const autoAttach =
+    typeof options.autoAttach === "boolean"
+      ? options.autoAttach
+      : existing && typeof existing.autoAttach === "boolean"
+        ? existing.autoAttach
+        : true;
+  const payload = {
+    version: 1,
+    rootDir,
+    envFile,
+    attachScript,
+    autoAttach,
+  };
+  fs.mkdirSync(path.dirname(profileFile), { recursive: true });
+  const tempPath = `${profileFile}.${process.pid}.tmp`;
+  fs.writeFileSync(tempPath, JSON.stringify(payload, null, 2) + "\n", { encoding: "utf8", mode: 0o600 });
+  fs.renameSync(tempPath, profileFile);
+  try {
+    fs.chmodSync(profileFile, 0o600);
+  } catch {}
+  return { path: profileFile, profile: payload };
+}
+
+function attachPidAlive(pid) {
+  if (!Number.isInteger(pid) || pid <= 0) return false;
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch (e) {
+    return !!(e && e.code === "EPERM");
+  }
+}
+
+function inspectAttachWindow(attachFile, now = Date.now(), alive = attachPidAlive) {
+  let state = null;
+  try {
+    const parsed = JSON.parse(fs.readFileSync(attachFile, "utf8"));
+    if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) state = parsed;
+  } catch {
+    return { running: false, state: null, remainingMs: 0, stale: false };
+  }
+  if (!state) return { running: false, state: null, remainingMs: 0, stale: false };
+  const pid = Number(state.pid);
+  const exp = Number(state.expiresAt);
+  const isAlive = Number.isInteger(pid) && pid > 0 && alive(pid);
+  const notExpired = Number.isFinite(exp) && exp > now;
+  const running = isAlive && notExpired;
+  return {
+    running,
+    state,
+    remainingMs: running ? Math.max(0, exp - now) : 0,
+    stale: !running,
+  };
+}
+
 function launcherText(platform = HOST_PLATFORM) {
   if (platform === "win32") return "新控制台";
   if (platform === "darwin") return "Terminal 新窗口；.env 设 PI_REMOTE_LAUNCHER=tmux 则开 tmux 后台会话";
@@ -1027,6 +1115,10 @@ pi-remote attach --doctor
   --allow-remote 允许连接非 localhost relay（默认拒绝；部署/冒烟才用，需显式确认）
   --init        尚未配置 PI_REMOTE_DEVICE_ID 时写入 .env 片段，已有则不动
   --doctor      本机自检（只读）：node / pi / 扩展 / .env / relay 端口 / 连接窗口 / 拉起方式
+  --status      查看当前连接窗口（含后台自动拉起窗口）的运行状态与剩余时长
+  --stop        停止当前运行中的连接窗口（适合关闭由 pi 自动后台拉起的窗口）
+  --auto-background 后台静默运行（由 pi 扩展自动调用；已有存活窗口时直接退出）
+  --project <dir> 额外登记项目目录到白名单，但不自动拉起新 pi 窗口
   --max-hours   窗口最长小时数，默认 12。到点删状态文件并断开
   --viewer-port viewer 端口（默认 7002；也可用 PI_REMOTE_VIEWER_PORT），状态行提示用
 无目录参数时只开窗口；带目录则在每个目录拉起一份 pi（${launcherText()}）。
@@ -1141,6 +1233,10 @@ module.exports = {
   macComputerName,
   writeJsonAtomic,
   removeQuiet,
+  autoProfilePath,
+  writeAutoProfile,
+  attachPidAlive,
+  inspectAttachWindow,
   launcherText,
   printHelp,
 };

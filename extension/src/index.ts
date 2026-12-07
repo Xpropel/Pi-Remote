@@ -1,19 +1,22 @@
-import { BUSY_ON, FORWARD_EVENTS, HAS_DEVICE_TOKEN, RELAY_URL, TOKEN } from "./constants";
+import { BUSY_ON, FORWARD_EVENTS, hasDeviceTokenOf, relayUrlOf, tokenOf } from "./constants";
 import { log } from "./diag";
+import { hydrateAutoEnv } from "./auto-online";
 import { ASK_USER_PARAMETERS, ASK_USER_TOOL_NAME } from "./dialog-approval";
 import { loadDeviceKey } from "./crypto";
 import { Bridge } from "./bridge";
 
 export default function (pi: any) {
+  const autoProfile = hydrateAutoEnv(process.env);
   const bridge = new Bridge();
   bridge.pi = pi;
+  bridge.autoProfile = autoProfile;
 
   // Key-paired devices are issued no token at all (Phase 1), so a valid
   // device key file must count as a credential at this gate too — this
   // mirrors the Bridge.start() gate. Without it, key-only installs got a
   // fully inert extension: no handlers registered, no log output.
   const hasDeviceKey = !!loadDeviceKey(process.env).key;
-  if (!RELAY_URL || (!TOKEN && !HAS_DEVICE_TOKEN && !hasDeviceKey)) {
+  if (!relayUrlOf(process.env) || (!tokenOf(process.env) && !hasDeviceTokenOf(process.env) && !hasDeviceKey)) {
     // 未配置时扩展完全不干活，pi 行为零影响
     return;
   }
@@ -21,7 +24,7 @@ export default function (pi: any) {
   // 远端会话操作已改为直接执行（与终端等价），不再需要本机确认快捷键。
   try {
     pi.registerCommand("pi-remote", {
-    description: `会话操作（与终端等价，直接执行）；手动：/pi-remote [new|switch <路径>|fork [entryId]|goto <entryId>]`,
+    description: `远程状态与会话操作；手动：/pi-remote [status|online|offline|new|switch <路径>|fork [entryId]|goto <entryId>]`,
     handler: async (args: string, ctx: any) => { await bridge.runManualOp(args, ctx); },
     });
   } catch (e: any) {
@@ -167,8 +170,9 @@ export default function (pi: any) {
   } catch {}
 }
 
-export { RemoteError, remoteErrorCode, validCid, authFrame, CLIENT_CAPS, PROTOCOL, platformId, STREAM_DELTA_MAX_CHARS, IMAGE_RETURN_MAX_CHARS, MAX_MANIFEST_BATCH, MANIFEST_THROTTLE_MS } from "./constants";
+export { RemoteError, remoteErrorCode, validCid, authFrame, CLIENT_CAPS, PROTOCOL, platformId, STREAM_DELTA_MAX_CHARS, IMAGE_RETURN_MAX_CHARS, MAX_MANIFEST_BATCH, MANIFEST_THROTTLE_MS, relayUrlOf, tokenOf, hasDeviceTokenOf } from "./constants";
 export { deleteLikePi, hasTrashCommand, deviceIdentity, defaultDeviceName, samePath, canonicalCwd, evaluateAttachWindow, attachStatePath, attachGateHint, insecureRelayWarning, LOG_ROTATE_BYTES, LOG_CHECK_EVERY, LOG_FILE, log, pidAlive, DIAG_ERROR_MAX, LOG_TAIL_LINES, redactDiagText, recordDiagError, readLogTail, attachDiagState, FILE_MAX_BYTES, mimeForFile, resolveFileInRoot, readFileInRoot, readPiVersion } from "./diag";
+export { AUTO_PROFILE_FILE_NAME, STANDALONE_ENV_FILE_NAME, AUTO_ATTACH_LOCK_SUFFIX, AUTO_ATTACH_LOCK_STALE_MS, AUTO_ATTACH_COOLDOWN_MS, agentDirOf, autoProfilePath, parseSimpleEnv, readAutoProfileFile, hydrateAutoEnv, refreshDeviceIdFromEnvFile, maybeSpawnAutoAttach, stopAttachWindow } from "./auto-online";
 export { ASK_USER_TOOL_NAME, ASK_FREE_TEXT_SENTINEL, ASK_UNANSWERED_TEXT, APPROVAL_CHOICE_ONCE, APPROVAL_CHOICE_SESSION, APPROVAL_CHOICE_DENY, APPROVAL_GATE_TIERS, APPROVAL_SCOPES, ASK_USER_PARAMETERS, askTimeoutMs, validateAskOptions, prepareAskOptions, isAskLocalFreeText, createAskSelectState, normalizeAskSelectKeys, askSelectApplyKey, askSelectComponentFactory, multiSelectRange, validateMultiValues, approvalCommandMatchesAllowlist, approvalPathWithinRoot, approvalGateDecision, approvalSummary, approvalBlockReason, buildDialogOpen, capDialogOptions } from "./dialog-approval";
 export type { ApprovalPolicyScope, AskSelectState, AskSelectKey, AskSelectOutcome, AskLocalFreeText } from "./dialog-approval";
 export { taskListFromDetails, taskListFromPlanEntry, taskListFromBranch, projectEvent, projectNotifyEvent, shrinkDeep, mirrorMessages, hashOf, redactDeep, mergeableDelta, truncateStringsDeep, oversizeFallback, deliveryKey, deliveryMatches } from "./event-projection";

@@ -133,6 +133,10 @@ const {
   macComputerName,
   writeJsonAtomic,
   removeQuiet,
+  autoProfilePath,
+  writeAutoProfile,
+  attachPidAlive,
+  inspectAttachWindow,
   printHelp,
 } = envMod;
 
@@ -392,6 +396,7 @@ class AttachController {
     this.writeOut = typeof options.writeOut === "function" ? options.writeOut : (line) => console.log(line);
     this.bindSignals = options.bindSignals === true;
     this.statusEnabled = options.status !== false;
+    this.mode = typeof options.mode === "string" && options.mode ? options.mode : null;
     this.stdout = options.stdout || process.stdout;
     this.starting = false;
     this.spawnedByCwd = new Map();
@@ -480,6 +485,7 @@ class AttachController {
       relay: this.relay,
       startedAt: this.startedAt,
       expiresAt: this.expiresAt,
+      ...(this.mode ? { mode: this.mode } : {}),
     });
   }
 
@@ -3561,6 +3567,82 @@ class AttachController {
   }
 }
 
+function createBackgroundLogger(logFile) {
+  const MAX_BYTES = 2 * 1024 * 1024;
+  let calls = 0;
+  return (...parts) => {
+    try {
+      fs.mkdirSync(path.dirname(logFile), { recursive: true });
+      if (++calls % 50 === 0) {
+        try {
+          if (fs.statSync(logFile).size > MAX_BYTES) fs.renameSync(logFile, logFile + ".old");
+        } catch {}
+      }
+      const msg = parts.map((p) => (typeof p === "string" ? p : p instanceof Error ? p.message : JSON.stringify(p))).join(" ");
+      fs.appendFileSync(logFile, `${new Date().toISOString()} [attach] ${msg}\n`, "utf8");
+    } catch {}
+  };
+}
+
+function formatDurationMs(ms) {
+  const totalSec = Math.max(0, Math.floor(ms / 1000));
+  const h = Math.floor(totalSec / 3600);
+  const m = Math.floor((totalSec % 3600) / 60);
+  if (h > 0) return `${h}h ${m}m`;
+  if (m > 0) return `${m}m`;
+  return `${totalSec}s`;
+}
+
+function statusMain(envPath) {
+  const attachFile = resolveAttachFile(envPath);
+  const info = inspectAttachWindow(attachFile);
+  if (!info.running) {
+    console.log("Pi-Remote attach 未运行" + (info.stale ? "（检测到已过期或已退出的残留状态文件）" : ""));
+    return 0;
+  }
+  const st = info.state || {};
+  const modeLabel = st.mode === "auto-background" ? "后台自动运行" : "前台运行";
+  console.log(`Pi-Remote attach 运行中（${modeLabel}）`);
+  console.log(`  PID       : ${st.pid}`);
+  console.log(`  Device ID : ${st.deviceId || "(未知)"}`);
+  console.log(`  Relay     : ${st.relay || "(未知)"}`);
+  console.log(`  剩余时长  : ${formatDurationMs(info.remainingMs)}`);
+  console.log(`  状态文件  : ${attachFile}`);
+  return 0;
+}
+
+function stopMain(envPath) {
+  const attachFile = resolveAttachFile(envPath);
+  const info = inspectAttachWindow(attachFile);
+  if (!info.running) {
+    if (info.stale) removeQuiet(attachFile);
+    console.log("Pi-Remote attach 当前未运行" + (info.stale ? "（已清理残留状态文件）" : ""));
+    return 0;
+  }
+  const pid = Number(info.state && info.state.pid);
+  try {
+    process.kill(pid, "SIGTERM");
+    console.log(`已发送停止信号给 Pi-Remote attach (pid=${pid})`);
+    return 0;
+  } catch (e) {
+    if (e && e.code === "ESRCH") {
+      removeQuiet(attachFile);
+      console.log("Pi-Remote attach 进程已退出，已清理状态文件");
+      return 0;
+    }
+    console.error(`停止 Pi-Remote attach (pid=${pid}) 失败：${e && e.message ? e.message : e}`);
+    return 1;
+  }
+}
+
+function maybeSyncAutoProfile(envPath, envInfo) {
+  // Never overwrite the real user ~/.pi/agent/pi-remote.json when an explicit temp --env is passed in tests
+  if (envInfo && envInfo.explicit && !process.env.PI_CODING_AGENT_DIR) return;
+  try {
+    writeAutoProfile({ rootDir: ROOT, envFile: envPath, attachScript: __filename });
+  } catch {}
+}
+
 async function main(argv) {
   const args = parseArgs(argv);
   if (args.help) {
@@ -3570,24 +3652,85 @@ async function main(argv) {
   // ① env 来源显式可配：--env > ATTACH_ENV_FILE > 默认仓库根 .env（默认保留旧行为，但打印来源+风险提示）
   const envInfo = resolveEnvFile(argv);
   const envPath = envInfo.path;
+  if (args.status) return statusMain(envPath);
+  if (args.stop) return stopMain(envPath);
   if (envInfo.explicit && !fs.existsSync(envPath)) {
     console.error("找不到 --env/ATTACH_ENV_FILE 指定的 env 文件：" + envPath);
     return 1;
   }
+  const attachFile = resolveAttachFile(envPath);
+  let bgLogger = null;
+  if (args.autoBackground) {
+    args.noBrowser = true;
+    bgLogger = createBackgroundLogger(path.join(path.dirname(attachFile), "pi-remote-attach.log"));
+    console.log = (...p) => bgLogger(...p);
+    console.warn = (...p) => bgLogger("[warn]", ...p);
+    console.error = (...p) => bgLogger("[error]", ...p);
+  }
   if (envInfo.explicit) console.log(`[attach] env 文件：${envPath}（来源：${envInfo.source}）`);
   else console.log(`[attach] env 文件：${envPath}（来源：默认仓库根 .env；本地测试请用 --env 或 ATTACH_ENV_FILE 指向独立 env）`);
   if (args.doctor) return doctorMain(args, envPath);
-  if (args.upgradeToKey) return upgradeMain(args, envPath, { enforceSafety: true });
-  if (args.pair) return pairMain(args, envPath, { enforceSafety: true });
-  if (args.link) return linkMain(args, envPath, { enforceSafety: true });
+  if (args.upgradeToKey) {
+    const code = await upgradeMain(args, envPath, { enforceSafety: true });
+    if (code === 0) maybeSyncAutoProfile(envPath, envInfo);
+    return code;
+  }
+  if (args.pair) {
+    const code = await pairMain(args, envPath, { enforceSafety: true });
+    if (code === 0) maybeSyncAutoProfile(envPath, envInfo);
+    return code;
+  }
+  if (args.link) {
+    const code = await linkMain(args, envPath, { enforceSafety: true });
+    if (code === 0) maybeSyncAutoProfile(envPath, envInfo);
+    return code;
+  }
   if (args.share) return shareMain(args, envPath);
   if (args.init) {
     const result = initEnvFile(envPath, { deviceName: macComputerName() });
     if (result.changed) console.log("已写入 .env：PI_REMOTE_DEVICE_ID=" + result.deviceId);
     else console.log("PI_REMOTE_DEVICE_ID 已存在，未修改 .env");
+    maybeSyncAutoProfile(envPath, envInfo);
     return 0;
   }
-  const config = loadConfig(envPath);
+  let config = loadConfig(envPath);
+  // Auto-background first-run convenience: if legacy relay+token are set in .env but PI_REMOTE_DEVICE_ID was never initialized, initialize it once automatically.
+  if (args.autoBackground && !config.deviceId && config.relay && config.token && fs.existsSync(envPath)) {
+    const initRes = initEnvFile(envPath, { deviceName: macComputerName() });
+    if (initRes && initRes.deviceId) {
+      console.log("自动后台启动检测到缺少 PI_REMOTE_DEVICE_ID，已自动初始化：" + initRes.deviceId);
+      config = loadConfig(envPath);
+    }
+  }
+  // Merge optional --project dirs without launching duplicate pi terminals
+  if (Array.isArray(args.extraProjects) && args.extraProjects.length) {
+    const merged = Array.isArray(config.projects) ? [...config.projects] : [];
+    for (const dir of args.extraProjects) {
+      if (!dir) continue;
+      if (!merged.includes(dir)) merged.push(dir);
+    }
+    config.projects = merged;
+  }
+  // If --auto-background and a live attach window already owns remote-attach.json for this device, exit 0 cleanly without fighting it.
+  if (args.autoBackground && config.deviceId) {
+    const existingWin = inspectAttachWindow(attachFile);
+    if (existingWin.running && existingWin.state && existingWin.state.deviceId === config.deviceId) {
+      console.log(`已有存活的 attach 窗口 (pid=${existingWin.state.pid})，后台自动启动直接退出`);
+      return 0;
+    }
+  }
+  // Allow configuring auto-background duration via PI_REMOTE_AUTO_ATTACH_HOURS in .env or process.env
+  if (args.autoBackground && !args.maxHoursExplicit) {
+    let rawHours = process.env.PI_REMOTE_AUTO_ATTACH_HOURS || "";
+    if (!rawHours && fs.existsSync(envPath)) {
+      try {
+        const parsed = parseEnv(fs.readFileSync(envPath, "utf8"));
+        if (parsed.PI_REMOTE_AUTO_ATTACH_HOURS) rawHours = parsed.PI_REMOTE_AUTO_ATTACH_HOURS;
+      } catch {}
+    }
+    const h = Number(rawHours);
+    if (Number.isFinite(h) && h > 0) args.maxHours = h;
+  }
   // The pi sessions this window launches must resolve the SAME config from
   // piChildEnv (F2 / A3-F1). Both sides read the same sources, so a mismatch
   // here means the propagation contract itself broke: stop loudly instead of
@@ -3613,6 +3756,7 @@ async function main(argv) {
     console.error("缺少 PI_REMOTE_RELAY，或 PI_REMOTE_TOKEN 与设备令牌都没配。请先配对：" + pairHint() + "，或扫码链接：" + linkHint());
     return 1;
   }
+  maybeSyncAutoProfile(envPath, envInfo);
   // ② 本地安全 guard：非 localhost relay 默认直接退出，必须 --allow-remote 显式确认
   const relaySafety = attachRelaySafetyError(config.relay, { allowRemote: args.allowRemote });
   if (relaySafety) {
@@ -3748,9 +3892,12 @@ async function main(argv) {
           keeper.stop();
         }
       : undefined,
-    attachFile: resolveAttachFile(envPath),
+    attachFile,
     childEnv,
     bindSignals: true,
+    status: !args.autoBackground,
+    mode: args.autoBackground ? "auto-background" : undefined,
+    writeOut: bgLogger || undefined,
     exit: (code) => process.exit(code),
   });
   ctl.start();

@@ -88,6 +88,15 @@ export class Bridge {
 
   started = false;
 
+  /** Auto-hydrated profile from ~/.pi/agent/pi-remote.json (or pi-remote.env) when pi is started directly. */
+  autoProfile: any = null;
+
+  /** Timestamp of the last silent background attach spawn attempt (cooldown guard). */
+  autoAttachLastAt = 0;
+
+  /** Set to true when the user explicitly runs `/pi-remote offline` in this pi session. */
+  autoStopped = false;
+
   /** 独立窗口（Windows 控制台 / macOS Terminal）启动时 attach 注入的 PID 文件与停机监听 */
   pidFilePath: string | null = null;
 

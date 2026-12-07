@@ -148,20 +148,23 @@ npm install
 node deploy/setup.cjs --local   # 自动生成 relay/config.json（三枚随机令牌）与本机 .env（权限 0600）
 ```
 
-**2. 启动本地中转与连接窗口，并生成手机扫码二维码：**
+**2. 同步一次扩展，之后在任意终端直接输入 `pi` 即可自动上线：**
 
 ```bash
 # macOS / Linux：
-deploy/sync-extension.sh        # 安装同步扩展到 ~/.pi/agent/extensions/
-deploy/attach.sh --tunnel       # 自动拉起本机 relay + Cloudflare 临时随机域名 + 终端与本机 127.0.0.1 扫码二维码
-# （仅局域网同 Wi-Fi 使用可改为：deploy/attach.sh --qr）
-deploy/start-pi.sh              # 在第二个终端启动 pi
+deploy/sync-extension.sh        # 安装扩展并写入 ~/.pi/agent/pi-remote.json
+pi                              # 任意目录直接运行 pi —— 自动读取 .env 并静默后台拉起 attach 上线！
+# 如需免服务器模式并出示局域网 / Cloudflare 扫码二维码，可前台运行：
+# deploy/attach.sh --tunnel     # 或仅局域网：deploy/attach.sh --qr
 
-# Windows（PowerShell）：
+# Windows（PowerShell / CMD）：
 powershell -ExecutionPolicy Bypass -File deploy\sync-extension.ps1
-deploy\attach.cmd --tunnel      # 或仅局域网：deploy\attach.cmd --qr
-deploy\start-pi.cmd             # 在第二个终端启动 pi
+pi                              # 任意终端/目录直接运行 pi —— 无黑窗弹窗，设备与会话自动上线！
+# 随时查看或关闭后台连接窗口：
+# deploy\attach.cmd --status  |  deploy\attach.cmd --stop（或在 pi 内输入 /pi-remote status | offline）
 ```
+
+> **直接运行 `pi` 自动上线**：跑过一次 `sync-extension` 后，扩展会通过 `~/.pi/agent/pi-remote.json` 自动加载你的 `.env`；当你直接在命令行输入 `pi` 且尚未手动开启连接窗口时，扩展会在后台静默拉起 `attach`（Windows 零黑窗弹窗），让本机设备与当前会话立即出现在网页 / 手机 App 中。如果你希望恢复“仅手动开 attach 窗口才允许上线”的严格门控，只需在 `.env` 中设置 `PI_REMOTE_AUTO_ATTACH=0`。
 
 **3. 手机扫码即连**：用 **Android / iOS App「扫码填入」**或手机系统相机直接扫描终端 / 本机 `127.0.0.1` 扫码页中的二维码（支持一键加入通用码与 `pi-remote://` App 直连码），自动填入临时域名与查看端令牌并直接进入工作区；也可随时运行 `npm run relay:tunnel`、`npm run relay:qr` 或 `node deploy/qr.cjs <任意临时域名>`（兼容 `ngrok` / `cpolar` / `frp` / Docker）生成二维码。
 

@@ -1,8 +1,9 @@
 import * as fs from "node:fs";
 import * as path from "node:path";
 import * as crypto from "node:crypto";
-import { AUTH_RESULT_TIMEOUT_MS, BODY_EVENT_TYPES, BRIDGE_KEY, DELTA_COALESCE_MS, DROPPABLE_FORWARD, FRAME_MAX_BYTES, HAS_DEVICE_TOKEN, IDLE_PROBE_MS, LIVENESS_TICK_MS, PROBE_DEAD_MS, RECONNECT_MAX, RECONNECT_MIN, RELAY_URL, STREAM_DELTA_MAX_CHARS, TOKEN, TOOL_UPDATE_COALESCE_MS, WAKE_GAP_MS, authFrame } from "./constants";
+import { AUTH_RESULT_TIMEOUT_MS, BODY_EVENT_TYPES, BRIDGE_KEY, DELTA_COALESCE_MS, DROPPABLE_FORWARD, FRAME_MAX_BYTES, IDLE_PROBE_MS, LIVENESS_TICK_MS, PROBE_DEAD_MS, RECONNECT_MAX, RECONNECT_MIN, STREAM_DELTA_MAX_CHARS, TOOL_UPDATE_COALESCE_MS, WAKE_GAP_MS, authFrame, hasDeviceTokenOf, relayUrlOf, tokenOf } from "./constants";
 import { attachGateHint, attachStatePath, attachWindowOpen, insecureRelayWarning, log, readAttachWindow } from "./diag";
+import { AUTO_ATTACH_COOLDOWN_MS, maybeSpawnAutoAttach, refreshDeviceIdFromEnvFile } from "./auto-online";
 import { tapSink } from "./dialog-approval";
 import { addressProjectedFrame, entryAddressableBlocks, isTodoToolName, mergeableDelta, oversizeFallback, projectedHasOmittedImage, rawHasAddressableImage, taskListFromBranch, taskListFromDetails, taskListFromPlanEntry } from "./event-projection";
 import type { TaskItem, TaskSource } from "./event-projection";
@@ -111,11 +112,12 @@ export function bridgeStart(bridge: any) {
     // loudly, at load time -- not discovered per sealed message.
     bridge.noteSealKeyFileFault();
   }
-  if (!RELAY_URL || (!TOKEN && !HAS_DEVICE_TOKEN && !bridge.deviceKey)) {
+  const relayUrl = relayUrlOf(process.env);
+  if (!relayUrl || (!tokenOf(process.env) && !hasDeviceTokenOf(process.env) && !bridge.deviceKey)) {
     log("PI_REMOTE_RELAY 为空，或 PI_REMOTE_TOKEN 与设备令牌都没配，扩展不连接");
     return;
   }
-  const insecure = insecureRelayWarning(RELAY_URL);
+  const insecure = insecureRelayWarning(relayUrl);
   if (insecure) log(insecure);
   bridge.armAttachWatch();
   bridge.armLiveness();
@@ -167,6 +169,17 @@ export function bridgeGateOpen(bridge: any) {
 /** 窗口开着且还没连上 → 立刻连（退避清零）。窗口关着或已过期 → 断开并停止重连。 */
 export function bridgeEvaluateGate(bridge: any, reason: string) {
   if (bridge.closing) return;
+  if (bridge.autoStopped) {
+    bridge.clearExactExpiry();
+    if (bridge.connected || bridge.ws || bridge.reconnectTimer) {
+      log("已手动离线，断开 relay（", reason, "）");
+      bridge.suspendConnection();
+    }
+    return;
+  }
+  if (!String(process.env.PI_REMOTE_DEVICE_ID || "").trim() && bridge.autoProfile && bridge.autoProfile.envFile) {
+    refreshDeviceIdFromEnvFile(process.env, bridge.autoProfile.envFile);
+  }
   const open = bridge.gateOpen();
   // 窗口原因单独算一次：gateOpen() 在测试里可被替换，日志只用于解释真实关闭原因
   const verdict = readAttachWindow(attachStatePath(), process.env, Date.now());
@@ -177,6 +190,17 @@ export function bridgeEvaluateGate(bridge: any, reason: string) {
       bridge._gateHintKey = key;
       const hint = attachGateHint(verdict, process.env, attachStatePath());
       if (hint) log(hint);
+    }
+    if (!bridge.authFailed && bridge.autoProfile && bridge.autoProfile.autoAttach) {
+      const now = Date.now();
+      if (now - (bridge.autoAttachLastAt || 0) >= AUTO_ATTACH_COOLDOWN_MS) {
+        bridge.autoAttachLastAt = now;
+        let cwd: string | null = bridge.cwd || null;
+        if (!cwd) {
+          try { cwd = process.cwd(); } catch { cwd = null; }
+        }
+        maybeSpawnAutoAttach({ profile: bridge.autoProfile, env: process.env, cwd, now });
+      }
     }
     if (bridge.connected || bridge.ws || bridge.reconnectTimer) {
       log("连接窗口关闭，断开 relay（", reason, "）");
@@ -300,7 +324,8 @@ export function bridgeConnect(bridge: any) {
   // token 只在 pi 启动时读取，不重启 pi 重连也只会再失败一次
   if (bridge.closing || bridge.authFailed || !bridge.gateOpen()) return;
   try {
-    const ws = new WebSocket(RELAY_URL);
+    const relayUrl = relayUrlOf(process.env);
+    const ws = new WebSocket(relayUrl);
     bridge.ws = ws;
 
     ws.onopen = () => {
@@ -316,7 +341,7 @@ export function bridgeConnect(bridge: any) {
       bridge.lastInbound = Date.now();
       bridge.probeSentAt = 0;
       bridge.confirmedRoom = null;
-      log("已连接 relay:", RELAY_URL);
+      log("已连接 relay:", relayUrl);
       // 钥模式：每条连接生成新 clientNonce 并随 auth 帧带出（§3.3），挑战回来时按它签名；
       // 无钥时 keyAuth 为 null，auth 帧与旧版逐字节一致。
       bridge.pendingClientNonce = null;

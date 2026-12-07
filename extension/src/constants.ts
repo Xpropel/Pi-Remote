@@ -50,6 +50,22 @@ export const TOKEN = process.env.PI_REMOTE_TOKEN || DEFAULT_TOKEN;
 /** 配对后拿到的设备令牌（v4）。只有它、没有共享 TOKEN 也能连 */
 export const HAS_DEVICE_TOKEN = !!(String(process.env.PI_REMOTE_DEVICE_TOKEN || "").trim() && String(process.env.PI_REMOTE_DEVICE_ID || "").trim());
 
+/** Dynamic env getters: pick up values hydrated from ~/.pi/agent/pi-remote.json or .env after module import. */
+export function relayUrlOf(env: any = process.env): string {
+  const raw = env && typeof env.PI_REMOTE_RELAY === "string" ? env.PI_REMOTE_RELAY.trim() : "";
+  return raw || DEFAULT_RELAY;
+}
+
+export function tokenOf(env: any = process.env): string {
+  const raw = env && typeof env.PI_REMOTE_TOKEN === "string" ? env.PI_REMOTE_TOKEN.trim() : "";
+  return raw || DEFAULT_TOKEN;
+}
+
+export function hasDeviceTokenOf(env: any = process.env): boolean {
+  if (!env) return false;
+  return !!(String(env.PI_REMOTE_DEVICE_TOKEN || "").trim() && String(env.PI_REMOTE_DEVICE_ID || "").trim());
+}
+
 /** 调试开关：转发 provider_stream_event 原始流（每个 provider chunk 一帧，UI 不消费，默认不转） */
 export const FORWARD_RAW = process.env.PI_REMOTE_FORWARD_RAW === "1";
 
