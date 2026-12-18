@@ -13,7 +13,22 @@ docker compose up -d
 curl -s http://127.0.0.1:7002/healthz
 ```
 
-`docker compose up -d` builds the image first and then starts the container. Once `/healthz` returns `{"ok":true,...}`, the relay is ready. Open `http://<server-address>:7002` in your browser and enter the viewer token from `.env` to sign in.
+`docker compose up -d` builds the image first and then starts the container. Once `/healthz` returns `{"ok":true,...}`, the relay is ready.
+
+**The viewer port is published to host loopback only by default** (`127.0.0.1:7002`), so the browser opens `http://127.0.0.1:7002`; phones reach it over a private network, recommended via Tailscale (no public ports, and it also solves TLS):
+
+```bash
+# relay side (run once after compose is up)
+tailscale serve --bg https / http://127.0.0.1:7002
+# open the https://<machine>.<tailnet>.ts.net/ URL printed by tailscale serve on the phone/browser
+```
+
+⚠️ **Think twice before exposing 7002 on all interfaces**: the viewer token is a remote-control
+credential (it can drive pi, its tools, and its settings) and can be sniffed over plaintext `ws://`.
+If you must, explicitly set `PI_REMOTE_VIEWER_BIND=0.0.0.0` in `.env`, add TLS in front, and restrict
+source addresses with a firewall.
+
+Then open `http://<server-address>:7002` in your browser and enter the viewer token from `.env` to sign in.
 
 All configuration is injected via `.env` and documented in `.env.example`: `PI_REMOTE_LOCAL_TOKEN` and `PI_REMOTE_VIEWER_TOKEN` are required (Compose refuses to start if either is missing), `PI_REMOTE_ADMIN_TOKEN` is strongly recommended (without it you cannot generate pairing codes or revoke devices from the web UI), and the rest are optional. Real tokens live only in `.env` (gitignored), never in the image or repository.
 
@@ -42,10 +57,19 @@ If you run the relay in Docker on your own computer without a fixed public domai
 
 | Container port | Host mapping (default) | Description |
 |---|---|---|
-| 7002 | `7002` (all interfaces) | Web UI and viewer WebSocket, including `/healthz` |
-| 7001 | `127.0.0.1:7001` (host loopback only) | Extension channel. Closed to the network by default: usable directly from same-host `attach` or an SSH tunnel; if `pi` runs on another machine, change this line in compose to `"7001:7001"` and restrict source IPs with a firewall |
+| 7002 | `127.0.0.1:7002` (host loopback only) | Web UI and viewer WebSocket, including `/healthz`. **Not open to the network by default**; phones access it via `tailscale serve --bg https / http://127.0.0.1:7002` over the private network |
+| 7001 | `127.0.0.1:7001` (host loopback only) | Extension channel. Closed to the network by default: same-host `attach` or an SSH tunnel can use it directly; if `pi` runs on another machine, change that line in compose to `"7001:7001"` and restrict source IPs with a firewall |
 
-Public exposure and TLS considerations are the same as for systemd deployment; see [deploy/README.md](../README.md) (section 1.1).
+⚠️ **Both channels are published to host loopback only by default.** To make either visible to other
+machines you must explicitly change compose or set `PI_REMOTE_VIEWER_BIND=0.0.0.0` (viewer channel only), and:
+
+- **Viewer channel (7002)**: the viewer token is a remote-control credential (it can drive pi, its
+  tools, and its settings) and can be sniffed over plaintext `ws://`. Exposing it requires TLS
+  (`tailscale serve` or a reverse proxy) and source restrictions (firewall / security group).
+- **Extension channel (7001)**: same-host attach and SSH tunnels need no exposure; cross-machine use
+  relies on token auth, but source addresses should still be restricted.
+
+Public exposure and TLS considerations are the same as for the systemd deployment; see [deploy/README.md](../README.md) (section 1.1); the Tailscale-only deployment is described in the Tailscale-only subsection there.
 
 ## Data
 

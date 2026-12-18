@@ -42,7 +42,18 @@ services:
       PI_REMOTE_NO_BROWSER: "1"
     ports:
       # Viewer channel: web UI + viewer WebSocket + /healthz.
-      - "${PI_REMOTE_VIEWER_PORT:-7002}:7002"
+      #
+      # WARNING: the viewer token is a remote-control credential — it can
+      # drive pi, its tools and its settings. It is published on the HOST
+      # LOOPBACK ONLY by default, so the channel is not reachable from the
+      # network. Reach it over a private network instead: with Tailscale no
+      # inbound public port is needed and TLS is terminated for you:
+      #   tailscale serve --bg https / http://127.0.0.1:7002
+      # Publishing it on every host interface must be an explicit choice:
+      #   PI_REMOTE_VIEWER_BIND=0.0.0.0
+      # and then it needs TLS plus a firewall rule that restricts source
+      # IPs — over plain ws:// the viewer token is sniffable.
+      - "${PI_REMOTE_VIEWER_BIND:-127.0.0.1}:${PI_REMOTE_VIEWER_PORT:-7002}:7002"
       # Local (extension) channel: published on the host loopback only,
       # so it is not reachable from the network. Attach processes on the
       # same host and SSH tunnels work out of the box. If pi runs on a
@@ -66,6 +77,11 @@ services:
   #   docker compose exec relay node deploy/qr.cjs <https://xxx.trycloudflare.com>
   # Or run directly on the host for automatic tunnel + browser QR dashboard:
   #   node deploy/qr.cjs --tunnel --env deploy/docker/.env
+  #
+  # WARNING: a quick tunnel hands your viewer channel to a third party that
+  # terminates TLS and can see the traffic. Prefer the private path —
+  # `tailscale serve --bg https / http://127.0.0.1:7002` — which needs no
+  # public endpoint at all.
   tunnel:
     image: cloudflare/cloudflared:latest
     container_name: pi-remote-tunnel
