@@ -206,7 +206,7 @@ function buildDeviceList(index, devices, rooms, accountId = DEFAULT_ACCOUNT) {
   // device.token：auth = 在线窗口连接的鉴权方式（离线 null），paired = 有没有有效令牌
   const authOf = (deviceRecord) => (deviceRecord && deviceRecord.online && deviceRecord.conn && deviceRecord.conn._state ? deviceRecord.conn._state.auth || "legacy" : null);
   // 连接窗口到期时间：窗口在线时才可信；离线不编造（重连后 attach 会立刻重新登记）
-  const windowOf = (deviceRecord) => (deviceRecord && deviceRecord.online && Number.isFinite(Number(deviceRecord.windowExpiresAt)) ? Number(deviceRecord.windowExpiresAt) : null);
+  const windowOf = (deviceRecord) => (deviceRecord && deviceRecord.online && deviceRecord.windowExpiresAt != null && deviceRecord.windowExpiresAt !== "" && Number.isFinite(Number(deviceRecord.windowExpiresAt)) && Number(deviceRecord.windowExpiresAt) > 0 ? Number(deviceRecord.windowExpiresAt) : null);
   // P9 B/C：设备侧能力与事实只在线时可信（离线时 features/browseRoots 下发空，trash 沿用最后登记值）
   const featuresOf = (deviceRecord) => (deviceRecord && deviceRecord.online && Array.isArray(deviceRecord.features) ? deviceRecord.features : []);
   const trashOf = (deviceRecord) => !!(deviceRecord && deviceRecord.trash);

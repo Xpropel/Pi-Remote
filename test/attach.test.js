@@ -2870,3 +2870,71 @@ test("B-4 认领范围：不在本窗口工作区/项目内的 pi 不认领，�
   const plan = await ctl.planLaunch({ cwd: ws, source: "remote" });
   assert.equal(plan.status, "spawn");
 });
+
+test("默认不设 12 小时限制：maxHours/expiresAt 为空，不挂到期定时器，状态与提示不显示剩余/到期", async () => {
+  const parsed = attach.parseArgs([]);
+  assert.equal(parsed.maxHours, null);
+  assert.equal(parsed.maxHoursExplicit, false);
+  const attachEnv = require("../deploy/lib/attach-env.cjs");
+  assert.equal(attachEnv.DEFAULT_MAX_HOURS, null);
+
+  const dir = tmpDir();
+  const attachFile = path.join(dir, "remote-attach.json");
+  const ctl = new attach.AttachController({
+    deviceId: "dev-nolimit",
+    accountId: "admin",
+    relay: "ws://127.0.0.1:7001",
+    token: "tok",
+    attachFile,
+    dirs: [dir],
+    now: () => 1_000_000,
+  });
+  assert.equal(ctl.maxHours, null);
+  assert.equal(ctl.expiresAt, null);
+  ctl.armExpiry();
+  assert.equal(ctl.expiryTimer, null);
+
+  ctl.writeState();
+  const saved = JSON.parse(fs.readFileSync(attachFile, "utf8"));
+  assert.equal("expiresAt" in saved, false);
+
+  const inspected = attachEnv.inspectAttachWindow(attachFile, { now: 1_000_000 + 48 * 3600 * 1000, alive: () => true });
+  assert.equal(inspected.running, true);
+  assert.equal(inspected.remainingMs, null);
+
+  const statusLine = attach.statusText({
+    connected: true,
+    reconnecting: false,
+    expiresAt: null,
+    now: 1_000_000,
+    activeCount: 1,
+    viewer: "http://127.0.0.1:7002/",
+  });
+  assert.doesNotMatch(statusLine, /剩余/);
+  assert.match(statusLine, /设备已连接 · 活动会话 1 个/);
+
+  const reg = ctl.registerFrame();
+  assert.equal(reg.device.windowExpiresAt, null);
+
+  const { createJiti } = require("jiti");
+  const jiti = createJiti(__filename, { interopDefault: false });
+  const ext = await jiti.import("../extension/src/diag.ts");
+  assert.equal(ext.evaluateAttachWindow(saved, { PI_REMOTE_DEVICE_ID: "dev-nolimit" }, 1_000_000 + 48 * 3600 * 1000, () => true).ok, true);
+  assert.equal(ext.evaluateAttachWindow({ ...saved, expiresAt: null }, { PI_REMOTE_DEVICE_ID: "dev-nolimit" }, 1_000_000 + 48 * 3600 * 1000, () => true).ok, true);
+  const diag = ext.attachDiagState({ PI_REMOTE_ATTACH_FILE: attachFile, PI_REMOTE_DEVICE_ID: "dev-nolimit" }, 1_000_000);
+  assert.equal("expiresAt" in diag, false);
+
+  const hostDiag = await jiti.import("../ui/src/pi/model/hostDiag.ts");
+  const rows = hostDiag.hostDiagSectionsOf({
+    piVersion: null,
+    nodeVersion: null,
+    extensionVersion: null,
+    platform: null,
+    arch: null,
+    attach: { active: true, expiresAt: null, deviceId: "dev-nolimit" },
+    tap: null,
+    recentErrors: [],
+    logTail: "",
+  });
+  assert.equal(rows.attach.some(([label]) => label === "到期"), false);
+});

@@ -224,8 +224,9 @@ export function bridgeEvaluateGate(bridge: any, reason: string) {
 /** 到 expiresAt 就重评，不等 5 秒轮询。文件内容不变时 fs.watch 不会响。 */
 export function bridgeArmExactExpiry(bridge: any, state: any) {
   bridge.clearExactExpiry();
-  const exp = state && Number(state.expiresAt);
-  if (!Number.isFinite(exp)) return;
+  const hasExp = state && state.expiresAt != null && state.expiresAt !== "";
+  const exp = hasExp ? Number(state.expiresAt) : NaN;
+  if (!Number.isFinite(exp) || exp <= 0) return;
   const wait = exp - Date.now();
   const delay = Math.min(Math.max(wait, 1), 0x7fffffff);
   bridge.exactExpiry = setTimeout(() => {

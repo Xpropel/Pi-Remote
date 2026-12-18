@@ -32,6 +32,7 @@ const { resolveLanguage, readLanguage, installLanguageSync } = await withNavigat
   jiti.import(path.join(root, 'src/i18n/locale.ts')),
 )
 const { translate, registerCatalog, loadCatalog } = await jiti.import(path.join(root, 'src/i18n/index.ts'))
+const { localizeServerMessage, localizeOptionLabel, SERVER_MESSAGE_EXACT_KEYS, SERVER_MESSAGE_TEMPLATE_KEYS } = await jiti.import(path.join(root, 'src/i18n/serverMessages.ts'))
 for (const [lang, dict] of Object.entries({ en: EN, ja: JA, ko: KO, es: ES, fr: FR })) registerCatalog(lang, dict)
 const { transformMessages, productModule, sourceMessage, excludedNode } = await jiti.import(path.join(root, 'i18n-plugin.ts'))
 
@@ -194,7 +195,7 @@ test('all product-owned Chinese messages have a catalog entry', () => {
       function visit(node) {
         if (excludedNode(node)) return
         const message = sourceMessage(node)
-        if (message && /\p{Script=Han}/u.test(message) && !Object.hasOwn(EN, message) && !Object.hasOwn(EN, message.trim())) {
+        if (message && /[\p{Script=Han}，。！？；：（）「」『』、【】《》]/u.test(message) && !Object.hasOwn(EN, message) && !Object.hasOwn(EN, message.trim())) {
           const line = source.getLineAndCharacterOfPosition(node.getStart(source)).line + 1
           missing.push({ file: path.relative(root, file), line, message })
         }
@@ -210,13 +211,18 @@ test('all product-owned Chinese messages have a catalog entry', () => {
 test('all language catalogs share the English key set and preserve placeholders', async () => {
   const catalogs = { ja: JA, ko: KO, es: ES, fr: FR }
   const nonHanLanguages = new Set(['ko', 'es', 'fr'])
+  const fullwidthPunctRe = /[，。！？；：（）「」『』、【】《》]/
   const englishKeys = Object.keys(EN).sort()
+  for (const [k, text] of Object.entries(EN)) {
+    assert.ok(!fullwidthPunctRe.test(text), `en leaked CJK punctuation: ${k} => ${text}`)
+  }
   for (const [language, catalog] of Object.entries(catalogs)) {
     assert.deepEqual(Object.keys(catalog).sort(), englishKeys, language)
     for (const [source, text] of Object.entries(catalog)) {
       assert.ok(text.trim(), `${language}: ${source}`)
       if (nonHanLanguages.has(language)) {
         assert.ok(!/\p{Script=Han}/u.test(text), `${language} leaked Han: ${source}`)
+        assert.ok(!fullwidthPunctRe.test(text), `${language} leaked CJK punctuation: ${source} => ${text}`)
       }
       assert.deepEqual((text.match(/\{\d+\}/g) ?? []).sort(), (source.match(/\{\d+\}/g) ?? []).sort(), `${language}: ${source}`)
     }
@@ -267,4 +273,41 @@ test('all language catalogs share the English key set and preserve placeholders'
       `approvalPartsOf outside in ${lang}`,
     )
   }
+})
+
+test('serverMessages localizes relay and extension messages across all 6 languages', () => {
+  for (const key of [...SERVER_MESSAGE_EXACT_KEYS, ...SERVER_MESSAGE_TEMPLATE_KEYS]) {
+    assert.ok(Object.hasOwn(EN, key), `Missing EN entry for server message key: ${key}`)
+  }
+  const samples = [
+    '10 秒内未完成认证',
+    '本机执行超时（15s）',
+    'Android 平板 · App',
+    '重启 pi 后生效。在本机 TUI 执行 /reload 会重载设置与扩展，但启动期设置（主题/TUI 模式等）仍需重启',
+    '已配置（****1234）',
+    '命令过长（5000 字符，上限 4000），未执行',
+    '语音识别供应商「阿里云百炼」尚未配置 API 密钥',
+    '上游鉴权失败（HTTP 401）：invalid key',
+    '改名失败：没有权限（EACCES）',
+    '设置 model 必须是字符串数组或 null',
+    'output\n…[远端镜像已截断 120 字符]',
+    '…[前 80 字符已省略]\noutput',
+  ]
+  const nonHanRe = /[\p{Script=Han}，。！？；：（）「」『』、【】《》]/u
+  for (const lang of ['en', 'ja', 'ko', 'es', 'fr']) {
+    for (const raw of samples) {
+      const out = localizeServerMessage(raw, lang)
+      assert.notEqual(out, raw, `${lang} did not localize: ${raw}`)
+      if (lang !== 'ja') {
+        assert.ok(!nonHanRe.test(out), `${lang} leaked Han/CJK punct: ${raw} => ${out}`)
+      }
+    }
+    assert.equal(localizeServerMessage('macOS · Web', lang), 'macOS · Web')
+    const rec = localizeOptionLabel('Option A（推荐）', lang)
+    assert.ok(rec.startsWith('Option A') && rec !== 'Option A（推荐）', `${lang} did not localize recommended suffix: ${rec}`)
+    if (lang !== 'ja') assert.ok(!nonHanRe.test(rec), `${lang} leaked Han/CJK punct in option: ${rec}`)
+  }
+  assert.equal(localizeServerMessage('10 秒内未完成认证', 'zh-CN'), '10 秒内未完成认证')
+  assert.equal(localizeServerMessage('plain English user error: boom', 'en'), 'plain English user error: boom')
+  assert.equal(localizeOptionLabel('Option A（推荐）', 'zh-CN'), 'Option A（推荐）')
 })

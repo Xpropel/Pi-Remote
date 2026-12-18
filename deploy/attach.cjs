@@ -1,11 +1,11 @@
 /**
  * pi-remote attach —— 连接窗口（前台命令），Windows / macOS / Linux 共用。
  *
- *   node deploy/attach.cjs [项目目录...] [--max-hours 12] [--init]
+ *   node deploy/attach.cjs [项目目录...] [--init]
  *   deploy\attach.cmd（Windows）/ deploy/attach.sh（macOS、Linux）同上
  *
  * 窗口开着：写 ~/.pi/agent/remote-attach.json，连 7001 发 device_register，
- * 响应 harness_start。退出 / 到期 / 被顶替：删状态文件并断开。已拉起的 pi 不杀——
+ * 响应 harness_start。退出 / 被顶替：删状态文件并断开。已拉起的 pi 不杀——
  * 唯一例外是「系统操作」：用户在设置里主动要求时，才停/重启本窗口账本内拉起的进程。
  *
  * 不读模型密钥。连上之后读取本机会话目录（认 PI_CODING_AGENT_SESSION_DIR，缺省 ~/.pi/agent/sessions），
@@ -361,9 +361,10 @@ class AttachController {
     // Env handed to every pi this window launches (piChildEnv); empty in the
     // default layout, where start-pi reads the same env file attach did.
     this.childEnv = options.childEnv && typeof options.childEnv === "object" ? { ...options.childEnv } : {};
-    this.maxHours = Number(options.maxHours) > 0 ? Number(options.maxHours) : DEFAULT_MAX_HOURS;
+    const rawMaxHours = options.maxHours;
+    this.maxHours = rawMaxHours != null && Number(rawMaxHours) > 0 ? Number(rawMaxHours) : DEFAULT_MAX_HOURS;
     this.startedAt = now;
-    this.expiresAt = now + Math.round(this.maxHours * 3600 * 1000);
+    this.expiresAt = this.maxHours != null ? now + Math.round(this.maxHours * 3600 * 1000) : null;
     // viewer 端口可配（--viewer-port / PI_REMOTE_VIEWER_PORT），状态行提示的地址才对得上
     this.viewerPort = Number(options.viewerPort) > 0 ? Number(options.viewerPort) : (Number(process.env.PI_REMOTE_VIEWER_PORT) > 0 ? Number(process.env.PI_REMOTE_VIEWER_PORT) : 7002);
     /** 免服务器模式：状态行的 viewer 地址走管家的当前出示源（隧道网址/局域网地址会动态变）；缺省仍按 relay 推导 */
@@ -484,7 +485,7 @@ class AttachController {
       accountId: this.accountId,
       relay: this.relay,
       startedAt: this.startedAt,
-      expiresAt: this.expiresAt,
+      ...(this.expiresAt != null ? { expiresAt: this.expiresAt } : {}),
       ...(this.mode ? { mode: this.mode } : {}),
     });
   }
@@ -517,7 +518,7 @@ class AttachController {
     if (!cur || typeof cur !== "object") return;
     if (Number(cur.pid) === process.pid) return;
     // 窗口早过期：哪怕 pid 还被系统复用着，也按残留处理
-    if (Number(cur.expiresAt) > 0 && Number(cur.expiresAt) <= now) {
+    if (cur.expiresAt != null && Number(cur.expiresAt) > 0 && Number(cur.expiresAt) <= now) {
       removeQuiet(this.attachFile);
       return;
     }
@@ -537,7 +538,7 @@ class AttachController {
     return statusText({
       connected: this.connected && this.authed,
       reconnecting: this.reconnecting,
-      expiresAt: this.expiresAt,
+      ...(this.expiresAt != null ? { expiresAt: this.expiresAt } : {}),
       now,
       activeCount: this.activeSessionCount(),
       viewer: this.viewerUrlProvider ? this.viewerUrlProvider() : viewerUrlFromRelay(this.relay, this.viewerPort),
@@ -677,6 +678,7 @@ class AttachController {
   }
 
   armExpiry() {
+    if (this.expiresAt == null) return;
     const wait = Math.max(0, this.expiresAt - Date.now());
     // setTimeout 超过 2^31-1 毫秒会被收成 1 毫秒，窗口会立刻被掐掉。先挂到上限，到点再续。
     // 不 unref：这是前台窗口，定时器必须撑住事件循环。unref 后 relay 一断进程就退出，状态文件还留着。
@@ -855,8 +857,8 @@ class AttachController {
     if (this.livenessTimer) return;
     this.lastTick = Date.now();
     this.livenessTimer = setInterval(() => this.checkLiveness(), LIVENESS_TICK_MS);
-    // 前台窗口靠到期定时器撑住进程，这个不必再撑
-    if (typeof this.livenessTimer.unref === "function") this.livenessTimer.unref();
+    // 无期限窗口没有到期定时器，保持 livenessTimer 撑住事件循环；显式设置了期限时沿用到期定时器撑住进程
+    if (this.expiresAt != null && typeof this.livenessTimer.unref === "function") this.livenessTimer.unref();
   }
 
   /** 每 LIVENESS_TICK_MS 跑一次；返回判定结果给测试看 */
@@ -2564,7 +2566,12 @@ class AttachController {
         platform: platformId(this.platform),
         arch: process.arch,
         extensionVersion: this.readExtensionVersion(),
-        attach: { active: true, version: ATTACH_VERSION, deviceId: this.deviceId, expiresAt: this.expiresAt },
+        attach: {
+          active: true,
+          version: ATTACH_VERSION,
+          deviceId: this.deviceId,
+          ...(this.expiresAt != null ? { expiresAt: this.expiresAt } : {}),
+        },
         piInstallMethod: detected.installMethod,
         supervised: this.supervised,
         operationStatus: { ...this.operationStatus },
@@ -3606,7 +3613,7 @@ function statusMain(envPath) {
   console.log(`  PID       : ${st.pid}`);
   console.log(`  Device ID : ${st.deviceId || "(未知)"}`);
   console.log(`  Relay     : ${st.relay || "(未知)"}`);
-  console.log(`  剩余时长  : ${formatDurationMs(info.remainingMs)}`);
+  if (info.remainingMs != null) console.log(`  剩余时长  : ${formatDurationMs(info.remainingMs)}`);
   console.log(`  状态文件  : ${attachFile}`);
   return 0;
 }
@@ -3718,18 +3725,6 @@ async function main(argv) {
       console.log(`已有存活的 attach 窗口 (pid=${existingWin.state.pid})，后台自动启动直接退出`);
       return 0;
     }
-  }
-  // Allow configuring auto-background duration via PI_REMOTE_AUTO_ATTACH_HOURS in .env or process.env
-  if (args.autoBackground && !args.maxHoursExplicit) {
-    let rawHours = process.env.PI_REMOTE_AUTO_ATTACH_HOURS || "";
-    if (!rawHours && fs.existsSync(envPath)) {
-      try {
-        const parsed = parseEnv(fs.readFileSync(envPath, "utf8"));
-        if (parsed.PI_REMOTE_AUTO_ATTACH_HOURS) rawHours = parsed.PI_REMOTE_AUTO_ATTACH_HOURS;
-      } catch {}
-    }
-    const h = Number(rawHours);
-    if (Number.isFinite(h) && h > 0) args.maxHours = h;
   }
   // The pi sessions this window launches must resolve the SAME config from
   // piChildEnv (F2 / A3-F1). Both sides read the same sources, so a mismatch

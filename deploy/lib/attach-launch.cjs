@@ -643,8 +643,11 @@ function viewerUrlFromRelay(relay, viewerPort) {
 }
 
 function statusText({ connected, reconnecting, expiresAt, now, activeCount, viewer, authMode, keepAwake }) {
+  const remainPart = expiresAt != null && Number.isFinite(Number(expiresAt)) && Number(expiresAt) > 0
+    ? ` · 剩余 ${formatRemain(Number(expiresAt) - now)}`
+    : "";
   const head = connected
-    ? `设备已连接 · 剩余 ${formatRemain(expiresAt - now)} · 活动会话 ${activeCount} 个${authMode === "legacy" ? " · 共享令牌（建议配对）" : ""}${keepAwake ? " · 防休眠" : ""}`
+    ? `设备已连接${remainPart} · 活动会话 ${activeCount} 个${authMode === "legacy" ? " · 共享令牌（建议配对）" : ""}${keepAwake ? " · 防休眠" : ""}`
     : reconnecting
       ? "重连中…"
       : "正在连接…";

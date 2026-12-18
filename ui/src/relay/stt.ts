@@ -9,6 +9,7 @@
  * - POST   /api/stt/transcribe  上传音频二进制（推荐 audio/wav）并返回识别文字
  */
 import { readActiveRelayUrl, relayHttpBaseFromUrl } from "./relayEndpoint.ts"
+import { localizeServerMessage } from "../i18n/serverMessages.ts"
 
 export type SttProtocol = "dashscope_chat_audio" | "deepseek_asr" | "openai_whisper"
 
@@ -155,17 +156,36 @@ async function parseJsonResponse<T>(res: Response): Promise<T> {
     parsed = null
   }
   if (!res.ok || (parsed && parsed.ok === false)) {
-    const errMsg =
-      (parsed && typeof parsed.error === "string" && parsed.error.trim()) ||
-      `请求失败（HTTP ${res.status}）`
+    const rawErr =
+      (parsed && typeof parsed.error === "string" && parsed.error.trim()) || ""
+    const errMsg = rawErr ? localizeServerMessage(rawErr) : `请求失败（HTTP ${res.status}）`
     throw new Error(errMsg)
   }
   return (parsed ?? {}) as T
 }
 
 function normalizeConfigSnapshot(raw: Record<string, unknown>): SttConfigSnapshot {
-  const providers = Array.isArray(raw.providers) ? (raw.providers as SttProviderSummary[]) : []
-  const protocols = Array.isArray(raw.protocols) ? (raw.protocols as SttProtocolInfo[]) : []
+  const providers = Array.isArray(raw.providers)
+    ? (raw.providers as SttProviderSummary[]).map((p) =>
+        p && typeof p === "object"
+          ? {
+              ...p,
+              name: typeof p.name === "string" ? localizeServerMessage(p.name) : p.name,
+              apiKeyHint: typeof p.apiKeyHint === "string" ? localizeServerMessage(p.apiKeyHint) : p.apiKeyHint,
+            }
+          : p,
+      )
+    : []
+  const protocols = Array.isArray(raw.protocols)
+    ? (raw.protocols as SttProtocolInfo[]).map((proto) =>
+        proto && typeof proto === "object"
+          ? {
+              ...proto,
+              label: typeof proto.label === "string" ? localizeServerMessage(proto.label) : proto.label,
+            }
+          : proto,
+      )
+    : []
   return {
     configured: Boolean(raw.configured),
     activeProviderId: typeof raw.activeProviderId === "string" ? raw.activeProviderId : "",

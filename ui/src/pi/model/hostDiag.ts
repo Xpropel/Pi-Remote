@@ -377,7 +377,7 @@ export function hostDiagSectionsOf(diag: HostDiag): HostDiagSections {
     ],
     attach: [
       ["状态", attachStateText(diag.attach.active)],
-      ["到期", formatDiagTimestamp(diag.attach.expiresAt) || MISSING],
+      ...(diag.attach.expiresAt != null ? ([["到期", formatDiagTimestamp(diag.attach.expiresAt) || MISSING]] as [string, string][]) : []),
       ["设备 ID", diag.attach.deviceId || MISSING],
       [
         "弹窗捕获",

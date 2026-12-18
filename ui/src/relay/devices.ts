@@ -1,6 +1,7 @@
 /** 设备名册 / 会话清单的纯逻辑（不依赖 React）。契约见 DOC/50 与 DOC/40。 */
 // test/*.test.mjs 用 node 直接跑 .ts 源文件，相对导入必须带扩展名
 import { sessionTitleOf } from "./titleText.ts"
+import { localizeServerMessage } from "../i18n/serverMessages.ts"
 
 export const UNREGISTERED_DEVICE_ID = /* i18n-ignore: relay device identifier */ "未登记设备"
 
@@ -365,14 +366,14 @@ export function deviceErrorText(error: unknown): string {
   const code = errorCode(error)
   const message = error instanceof Error ? error.message : ""
   if (code === "spawn_failed") {
-    const reason = message && message !== "失败" ? message : "未知原因"
+    const reason = message && message !== "失败" ? localizeServerMessage(message) : "未知原因"
     const localizedPrefix = "本机启动失败"
     const rawPrefix = /* i18n-ignore: server-origin prefix */ "本机启动失败"
     const hasPrefix = reason.toLowerCase().startsWith(localizedPrefix.toLowerCase()) || reason.startsWith(rawPrefix)
     return hasPrefix ? reason : `本机启动失败：${reason}`
   }
   if (code && CODE_COPY[code]) return CODE_COPY[code]
-  return message || "失败"
+  return message ? localizeServerMessage(message) : "失败"
 }
 
 /** 管理操作失败：admin_required 统一成可读文案，不区分“没配置”还是“令牌错了”。 */
@@ -1108,7 +1109,7 @@ function parseDevice(raw: unknown): Device | null {
     browseRoots,
     lastAttachAt: typeof raw.lastAttachAt === "number" ? raw.lastAttachAt : null,
     firstSeenAt: typeof raw.firstSeenAt === "number" ? raw.firstSeenAt : null,
-    windowExpiresAt: typeof raw.windowExpiresAt === "number" ? raw.windowExpiresAt : null,
+    windowExpiresAt: typeof raw.windowExpiresAt === "number" && Number.isFinite(raw.windowExpiresAt) && raw.windowExpiresAt > 0 ? raw.windowExpiresAt : null,
     auth: raw.auth === "token" || raw.auth === "legacy" ? raw.auth : null,
     paired: raw.paired === true,
     // 延迟白名单：只认有限非负数；缺省 / null / 字符串 / 负值一律 null（不把「没有样本」写成 0ms）

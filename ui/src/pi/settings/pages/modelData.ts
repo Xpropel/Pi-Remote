@@ -11,6 +11,8 @@
  *
  * 口径：缺字段就回 null（页面写「—」），不拿当前会话值冒充持久默认值，也不拼默认值。
  */
+import { localizeServerMessage } from "../../../i18n/serverMessages.ts"
+
 /* ------------------------------------------------------------------ */
 /* 思考等级                                                            */
 /* ------------------------------------------------------------------ */
@@ -218,7 +220,7 @@ export function modelsConfigOf(value: unknown): ModelConfigProviderData[] {
     const source = nonEmptyString(prov.apiKeySource)
     if (source) cfg.apiKeySource = source
     const hint = nonEmptyString(prov.apiKeyHint)
-    if (hint) cfg.apiKeyHint = hint
+    if (hint) cfg.apiKeyHint = localizeServerMessage(hint)
     out.push(cfg)
   }
   return out

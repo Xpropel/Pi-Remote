@@ -54,7 +54,7 @@ const TERMINAL_CLAIM_GRACE_MS = 30000;
 const PREFERRED_UTF8_LOCALES = ["C.UTF-8", "en_US.UTF-8"];
 const START_PI_WIN = path.join(DEPLOY_DIR, "start-pi.cmd");
 const START_PI_POSIX = path.join(DEPLOY_DIR, "start-pi.sh");
-const DEFAULT_MAX_HOURS = 12;
+const DEFAULT_MAX_HOURS = null;
 const RECONNECT_MIN = 1000;
 const RECONNECT_MAX = 20000;
 const STATUS_MS = 5000;
@@ -1074,14 +1074,15 @@ function inspectAttachWindow(attachFile, now = Date.now(), alive = attachPidAliv
   }
   if (!state) return { running: false, state: null, remainingMs: 0, stale: false };
   const pid = Number(state.pid);
-  const exp = Number(state.expiresAt);
+  const hasExp = state.expiresAt != null && state.expiresAt !== "";
+  const exp = hasExp ? Number(state.expiresAt) : NaN;
   const isAlive = Number.isInteger(pid) && pid > 0 && alive(pid);
-  const notExpired = Number.isFinite(exp) && exp > now;
+  const notExpired = !hasExp || (Number.isFinite(exp) && exp > now);
   const running = isAlive && notExpired;
   return {
     running,
     state,
-    remainingMs: running ? Math.max(0, exp - now) : 0,
+    remainingMs: running && hasExp && Number.isFinite(exp) ? Math.max(0, exp - now) : null,
     stale: !running,
   };
 }
@@ -1093,7 +1094,7 @@ function launcherText(platform = HOST_PLATFORM) {
 }
 
 function printHelp() {
-  console.log(`pi-remote attach [项目目录...] [--max-hours 12] [--init]
+  console.log(`pi-remote attach [项目目录...] [--init]
 pi-remote attach --pair XXXX-XXXX [--relay ws://<服务器>:7001]
 pi-remote attach --upgrade-to-key XXXX-XXXX [--relay ws://<服务器>:7001]
 pi-remote attach --link [--relay ws://<服务器>:7001]
@@ -1115,14 +1116,14 @@ pi-remote attach --doctor
   --allow-remote 允许连接非 localhost relay（默认拒绝；部署/冒烟才用，需显式确认）
   --init        尚未配置 PI_REMOTE_DEVICE_ID 时写入 .env 片段，已有则不动
   --doctor      本机自检（只读）：node / pi / 扩展 / .env / relay 端口 / 连接窗口 / 拉起方式
-  --status      查看当前连接窗口（含后台自动拉起窗口）的运行状态与剩余时长
+  --status      查看当前连接窗口（含后台自动拉起窗口）的运行状态
   --stop        停止当前运行中的连接窗口（适合关闭由 pi 自动后台拉起的窗口）
   --auto-background 后台静默运行（由 pi 扩展自动调用；已有存活窗口时直接退出）
   --project <dir> 额外登记项目目录到白名单，但不自动拉起新 pi 窗口
-  --max-hours   窗口最长小时数，默认 12。到点删状态文件并断开
+  --max-hours   （可选）窗口最长小时数，默认不限时；仅在显式指定时到点断开
   --viewer-port viewer 端口（默认 7002；也可用 PI_REMOTE_VIEWER_PORT），状态行提示用
 无目录参数时只开窗口；带目录则在每个目录拉起一份 pi（${launcherText()}）。
-Ctrl+C / 关终端 / 到期即断开。已经拉起的 pi 不会被关掉。${
+Ctrl+C / 关终端即断开。已经拉起的 pi 不会被关掉。${
     HOST_PLATFORM === "darwin" ? "\n窗口开着时这台 Mac 不会空闲睡眠（合盖照常睡；.env 设 PI_REMOTE_KEEP_AWAKE=0 关掉）。" : ""
   }`);
 }

@@ -11,6 +11,8 @@
  *    去重表已丢）只重发只读命令，有副作用的命令明确报"结果未知"
  */
 
+import { localizeServerMessage } from "../i18n/serverMessages.ts"
+
 export type SocketLike = { readyState: number; send(data: string): void }
 
 type Pending = {
@@ -120,7 +122,9 @@ export class CommandChannel {
     this.pending.delete(p.id)
     if (msg.ok) p.resolve(msg.data)
     else {
-      const error = coded(typeof msg.code === "string" ? msg.code : "", String(msg.error || "失败"), msg.retryable)
+      const rawError = String(msg.error || "失败")
+      const error = coded(typeof msg.code === "string" ? msg.code : "", localizeServerMessage(rawError), msg.retryable)
+      ;(error as Error & { rawMessage?: string }).rawMessage = rawError
       // Keep the ack's structured detail on the rejection: the code alone
       // cannot always say WHY a command was refused (an encrypted room and
       // an old extension both surface as "unsupported"; only data.reason
@@ -139,7 +143,10 @@ export class CommandChannel {
   error(msg: { id?: unknown; code?: unknown; message?: unknown; retryable?: unknown }): boolean {
     const p = typeof msg.id === "string" ? this.pending.get(msg.id) : undefined
     if (!p) return false
-    this.fail(p, coded(typeof msg.code === "string" ? msg.code : "", String(msg.message || msg.code || "失败"), msg.retryable))
+    const rawError = String(msg.message || msg.code || "失败")
+    const error = coded(typeof msg.code === "string" ? msg.code : "", localizeServerMessage(rawError), msg.retryable)
+    ;(error as Error & { rawMessage?: string }).rawMessage = rawError
+    this.fail(p, error)
     return true
   }
 

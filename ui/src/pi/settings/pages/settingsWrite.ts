@@ -12,6 +12,8 @@
  *   3. 把回包 / 错误码翻译成「已保存，重启 pi 后生效」或「需更新扩展 / 需设备在线」。
  */
 
+import { localizeServerMessage } from "../../../i18n/serverMessages.ts"
+
 type Obj = Record<string, unknown>
 
 function recordOf(value: unknown): Obj | null {
@@ -799,8 +801,8 @@ export function settingsSetResultOf(value: unknown): SettingsSetSuccess | null {
     ok: true,
     applied: flattenSettingsPatch(recordOf(record.applied) ?? {}),
     restartRequired: record.restartRequired === true,
-    restartReason: textOf(record.restartReason),
-    reloadHint: textOf(record.reloadHint),
+    restartReason: localizeServerMessage(textOf(record.restartReason)),
+    reloadHint: localizeServerMessage(textOf(record.reloadHint)),
   }
 }
 
@@ -828,7 +830,7 @@ function errorTextOf(error: unknown): string {
 /** relay / 扩展错误 → 可展示的分类。未知错误不猜成功。 */
 export function settingsFailureOf(error: unknown): SettingsWriteFailure {
   const code = errorCodeOf(error)
-  const detail = errorTextOf(error)
+  const detail = localizeServerMessage(errorTextOf(error))
   switch (code) {
     case "unknown_command":
     case "unknown_type":

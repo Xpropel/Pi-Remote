@@ -25,6 +25,7 @@
  * 禁用项的原因给读屏用（aria-describedby），见 PiSessionMenu 的 state。
  */
 import { deviceErrorText, errorCode, roomDeviceId, samePath, type Device, type RoomInfo } from "../../relay/devices.ts"
+import { localizeServerMessage } from "../../i18n/serverMessages.ts"
 
 export type PiSessionMenuKey = "open" | "rename" | "fork" | "clone" | "export" | "tab" | "tree" | "compact" | "copy-cwd" | "copy-id" | "delete"
 
@@ -139,16 +140,23 @@ export function sessionDeleteErrorText(error: unknown): string {
   if (code === "device_update_required") return "删除失败：这台设备的连接窗口（attach）需要更新"
   if (code === "device_offline") return "删除失败：设备未连接，连上后才能删除"
   // 扩展的 internal 原文自己就以「删除失败：」开头（cmdDeleteSession），括号里不再重复
-  const raw = (error instanceof Error ? error.message : "").replace(/^删除失败[:：]\s*/, "")
+  const sourceMessage =
+    error instanceof Error
+      ? (typeof (error as Error & { rawMessage?: unknown }).rawMessage === "string"
+          ? String((error as Error & { rawMessage?: unknown }).rawMessage)
+          : error.message)
+      : ""
+  const rawOriginal = sourceMessage.replace(/^删除失败[:：]\s*/, "")
+  const raw = rawOriginal ? localizeServerMessage(rawOriginal) : ""
   let what: string | null = null
   if (code === "bad_args") {
-    if (/越界/.test(raw)) what = "会话不在可删范围内"
-    else if (/不能删除当前会话/.test(raw)) what = "会话正在运行，不能删除"
-    else if (/\.jsonl|不是普通会话文件|目标是目录/.test(raw)) what = "这不是会话文件"
+    if (/越界/.test(rawOriginal)) what = "会话不在可删范围内"
+    else if (/不能删除当前会话/.test(rawOriginal)) what = "会话正在运行，不能删除"
+    else if (/\.jsonl|不是普通会话文件|目标是目录/.test(rawOriginal)) what = "这不是会话文件"
     else what = "电脑上的 pi 拒绝了这次删除"
   } else if (code === "not_found") what = "会话文件已经不在了"
   else if (code === "not_ready") what = "这个项目的 pi 还没准备好"
-  else if (code === "internal") what = /没有权限|EACCES|EPERM/.test(raw) ? "没有权限删除这个文件" : "电脑上删除文件时出错"
+  else if (code === "internal") what = /没有权限|EACCES|EPERM/.test(rawOriginal) ? "没有权限删除这个文件" : "电脑上删除文件时出错"
   if (what) return raw ? `删除失败：${what}（${raw}）` : `删除失败：${what}`
   const text = deviceErrorText(error)
   const localizedPrefix = "删除失败"

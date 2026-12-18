@@ -1,5 +1,8 @@
 <!doctype html>
-<html><head><meta charset="utf-8"><title>pi-remote 部署验证</title>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>pi-remote Deploy Verification</title>
 <style>body{font-family:system-ui;margin:24px;background:#0b0d12;color:#e6e6e6}
 .card{background:#151922;border:1px solid #262c3a;border-radius:12px;padding:16px;margin:12px 0}
 .ok{color:#4ade80}.bad{color:#f87171}.warn{color:#fbbf24}
@@ -7,20 +10,175 @@ code{background:#000;padding:2px 6px;border-radius:4px}
 iframe{width:100%;height:520px;border:1px solid #262c3a;border-radius:12px;background:#fff}
 input{background:#0b0d12;color:#e6e6e6;border:1px solid #262c3a;border-radius:8px;padding:8px}
 button{background:#1f6feb;color:#fff;border:0;border-radius:8px;padding:8px 14px;cursor:pointer}
-</style></head><body>
-<h2>pi-remote 部署验证</h2>
+</style>
+</head>
+<body>
+<h2 id="heading">pi-remote Deploy Verification</h2>
 <div class="card">
-  <label for="tok">viewer token（只从输入框读，不进地址栏/浏览历史/Referer）：</label>
+  <label id="tok-label" for="tok">viewer token (read only from this input; never stored in URL, history, or Referer):</label>
   <input id="tok" type="password" autocomplete="off" style="width:min(420px,100%);margin-left:8px">
-  <button id="go" type="button" style="margin-left:8px">开始检测</button>
+  <button id="go" type="button" style="margin-left:8px">Run Checks</button>
   <span id="hint" class="warn" style="margin-left:8px"></span>
 </div>
-<div id="out" class="card">填 token 后点「开始检测」。</div>
-<h3>实际页面（同源托管）</h3>
+<div id="out" class="card">Enter token and click "Run Checks".</div>
+<h3 id="frame-heading">Live Page (same-origin)</h3>
 <iframe id="frame" src=""></iframe>
-<!-- 由 deploy-web.ps1 随站点部署，打开 http://<服务器>:7002/verify.html。
-     必须同源打开：file:// 或别的源读不到 relay 的响应状态（没有 CORS 头）。 -->
+<!-- Deployed by deploy-web.ps1 alongside the site; open http://<server>:7002/verify.html.
+     Must be opened from the same origin as the relay (file:// or other origins cannot read relay HTTP statuses without CORS). -->
 <script type="module">
+const I18N = {
+  "zh-CN": {
+    title: "pi-remote 部署验证",
+    tokLabel: "viewer token（只从输入框读，不进地址栏/浏览历史/Referer）：",
+    run: "开始检测",
+    initial: "填 token 后点「开始检测」。",
+    livePage: "实际页面（同源托管）",
+    needToken: "先填 viewer token",
+    crossOrigin: (base) => `本页不是从 relay 同源打开：下面的 HTTP 检测会全部显示 ERR。请打开 ${base}/verify.html`,
+    mainJs: "主 JS",
+    mainCss: "主 CSS",
+    assetMissing: (label) => `index.html 里找不到${label}（构建产物不完整？）`,
+    traversal: (p, st) => `路径穿越 ${p} → ${st}（非 200 即正确）`,
+    viewerAuth: (res) => `viewer 鉴权（token 来自输入框）→ ${res}`,
+    proto: (val) => `relay 协议版本 → ${val}`,
+    protoOk: (boot) => `v3（boot=${boot}）`,
+    protoOld: "旧版（没有 boot 字段，请重新 deploy-relay）",
+    rooms: (total, online) => `房间 ${total} 个，在线 ${online} 个`,
+    badToken: (res) => `错误 token → ${res}（rejected 才正确）`,
+    failSummary: (n) => `${n} 项未通过`,
+    passSummary: "全部通过",
+  },
+  en: {
+    title: "pi-remote Deploy Verification",
+    tokLabel: "viewer token (read only from this input; never stored in URL, history, or Referer):",
+    run: "Run Checks",
+    initial: "Enter token and click \"Run Checks\".",
+    livePage: "Live Page (same-origin)",
+    needToken: "Enter viewer token first",
+    crossOrigin: (base) => `This page is not opened from the relay origin: HTTP checks below will report ERR. Open ${base}/verify.html`,
+    mainJs: "Main JS",
+    mainCss: "Main CSS",
+    assetMissing: (label) => `${label} not found in index.html (incomplete build output?)`,
+    traversal: (p, st) => `Path traversal ${p} → ${st} (non-200 expected)`,
+    viewerAuth: (res) => `viewer auth (token from input) → ${res}`,
+    proto: (val) => `relay protocol version → ${val}`,
+    protoOk: (boot) => `v3 (boot=${boot})`,
+    protoOld: "legacy (missing boot field; re-run deploy-relay)",
+    rooms: (total, online) => `Rooms: ${total}, online: ${online}`,
+    badToken: (res) => `Invalid token → ${res} (rejected expected)`,
+    failSummary: (n) => `${n} check(s) failed`,
+    passSummary: "All checks passed",
+  },
+  ja: {
+    title: "pi-remote デプロイ検証",
+    tokLabel: "viewer token（この入力欄からのみ読み取り、URL・履歴・Referer には含めません）：",
+    run: "検証開始",
+    initial: "token を入力して「検証開始」をクリックしてください。",
+    livePage: "実際のページ（同一オリジン）",
+    needToken: "先に viewer token を入力してください",
+    crossOrigin: (base) => `このページは relay と同一オリジンで開かれていません。下の HTTP チェックは ERR になります。${base}/verify.html を開いてください`,
+    mainJs: "メイン JS",
+    mainCss: "メイン CSS",
+    assetMissing: (label) => `index.html に ${label} が見つかりません（ビルド成果物が不完全ですか？）`,
+    traversal: (p, st) => `パストラバーサル ${p} → ${st}（200 以外が正常）`,
+    viewerAuth: (res) => `viewer 認証（入力欄の token）→ ${res}`,
+    proto: (val) => `relay プロトコルバージョン → ${val}`,
+    protoOk: (boot) => `v3（boot=${boot}）`,
+    protoOld: "旧版（boot フィールドがありません。deploy-relay を再実行してください）",
+    rooms: (total, online) => `ルーム ${total} 件、オンライン ${online} 件`,
+    badToken: (res) => `不正な token → ${res}（rejected が正常）`,
+    failSummary: (n) => `${n} 件失敗`,
+    passSummary: "すべて成功",
+  },
+  ko: {
+    title: "pi-remote 배포 검증",
+    tokLabel: "viewer token (이 입력창에서만 읽으며 URL/기록/Referer에 저장되지 않음):",
+    run: "검사 시작",
+    initial: "token을 입력한 뒤 '검사 시작'을 누르세요.",
+    livePage: "실제 페이지 (동일 출처)",
+    needToken: "먼저 viewer token을 입력하세요",
+    crossOrigin: (base) => `이 페이지가 relay와 같은 출처에서 열리지 않았습니다. 아래 HTTP 검사는 모두 ERR로 표시됩니다. ${base}/verify.html 페이지를 여세요`,
+    mainJs: "메인 JS",
+    mainCss: "메인 CSS",
+    assetMissing: (label) => `index.html에서 ${label}을(를) 찾을 수 없습니다 (빌드 산출물이 불완전한가요?)`,
+    traversal: (p, st) => `경로 탐색 ${p} → ${st} (200이 아니면 정상)`,
+    viewerAuth: (res) => `viewer 인증 (입력창 token) → ${res}`,
+    proto: (val) => `relay 프로토콜 버전 → ${val}`,
+    protoOk: (boot) => `v3 (boot=${boot})`,
+    protoOld: "구버전 (boot 필드 없음, deploy-relay를 다시 실행하세요)",
+    rooms: (total, online) => `룸 ${total}개, 온라인 ${online}개`,
+    badToken: (res) => `잘못된 token → ${res} (rejected이면 정상)`,
+    failSummary: (n) => `${n}개 항목 실패`,
+    passSummary: "모두 통과",
+  },
+  es: {
+    title: "Verificación de despliegue de pi-remote",
+    tokLabel: "viewer token (solo se lee de este campo; no se envía a la URL, historial ni Referer):",
+    run: "Iniciar verificación",
+    initial: "Introduce el token y pulsa \"Iniciar verificación\".",
+    livePage: "Página real (mismo origen)",
+    needToken: "Introduce primero el viewer token",
+    crossOrigin: (base) => `Esta página no se abrió desde el origen del relay: las pruebas HTTP mostrarán ERR. Abre ${base}/verify.html`,
+    mainJs: "JS principal",
+    mainCss: "CSS principal",
+    assetMissing: (label) => `No se encontró ${label} en index.html (¿compilación incompleta?)`,
+    traversal: (p, st) => `Salto de ruta ${p} → ${st} (se espera distinto de 200)`,
+    viewerAuth: (res) => `autenticación viewer (token del campo) → ${res}`,
+    proto: (val) => `versión del protocolo relay → ${val}`,
+    protoOk: (boot) => `v3 (boot=${boot})`,
+    protoOld: "antigua (falta el campo boot; vuelve a ejecutar deploy-relay)",
+    rooms: (total, online) => `Salas: ${total}, en línea: ${online}`,
+    badToken: (res) => `token inválido → ${res} (se espera rejected)`,
+    failSummary: (n) => `${n} comprobación(es) fallida(s)`,
+    passSummary: "Todas las comprobaciones pasaron",
+  },
+  fr: {
+    title: "Vérification de déploiement pi-remote",
+    tokLabel: "viewer token (lu uniquement depuis ce champ ; jamais stocké dans l'URL, l'historique ni Referer) :",
+    run: "Lancer la vérification",
+    initial: "Saisissez le token puis cliquez sur « Lancer la vérification ».",
+    livePage: "Page réelle (même origine)",
+    needToken: "Saisissez d'abord le viewer token",
+    crossOrigin: (base) => `Cette page n'est pas ouverte depuis l'origine du relay : les vérifications HTTP renverront ERR. Ouvrez ${base}/verify.html`,
+    mainJs: "JS principal",
+    mainCss: "CSS principal",
+    assetMissing: (label) => `${label} introuvable dans index.html (build incomplet ?)`,
+    traversal: (p, st) => `Traversée de chemin ${p} → ${st} (différent de 200 attendu)`,
+    viewerAuth: (res) => `authentification viewer (token du champ) → ${res}`,
+    proto: (val) => `version du protocole relay → ${val}`,
+    protoOk: (boot) => `v3 (boot=${boot})`,
+    protoOld: "ancienne (champ boot absent ; relancez deploy-relay)",
+    rooms: (total, online) => `Salons : ${total}, en ligne : ${online}`,
+    badToken: (res) => `token invalide → ${res} (rejected attendu)`,
+    failSummary: (n) => `${n} vérification(s) échouée(s)`,
+    passSummary: "Toutes les vérifications ont réussi",
+  },
+};
+
+function resolveLang() {
+  try {
+    const env = JSON.parse(localStorage.getItem("pi_remote_pi_settings_v2") || "null");
+    if (env && env.v === 1 && env.prefs && I18N[env.prefs.language]) return env.prefs.language;
+  } catch {}
+  const nav = (navigator.language || "en").toLowerCase();
+  if (nav.startsWith("zh")) return "zh-CN";
+  if (nav.startsWith("ja")) return "ja";
+  if (nav.startsWith("ko")) return "ko";
+  if (nav.startsWith("es")) return "es";
+  if (nav.startsWith("fr")) return "fr";
+  return "en";
+}
+
+const LANG = resolveLang();
+const T = I18N[LANG] || I18N.en;
+document.documentElement.lang = LANG;
+document.title = T.title;
+document.getElementById("heading").textContent = T.title;
+document.getElementById("tok-label").textContent = T.tokLabel;
+document.getElementById("go").textContent = T.run;
+document.getElementById("out").textContent = T.initial;
+document.getElementById("frame-heading").textContent = T.livePage;
+
 const Q = new URLSearchParams(location.search);
 const BASE = (Q.get("base") || location.origin).replace(/\/$/, "");
 const WS = BASE.replace(/^http/, "ws") + "/";
@@ -31,12 +189,16 @@ const esc = (s) => String(s).replace(/[&<>"]/g, (c) => ({"&": "&amp;", "<": "&lt
 const out = document.getElementById("out");
 function add(ok, text) { lines.push(`<div class="${ok?"ok":"bad"}">${ok?"✔":"✘"} ${esc(text)}</div>`); }
 function render() {
+  if (!lines.length) {
+    out.textContent = T.initial;
+    return;
+  }
   const fails = lines.filter((l) => l.includes('class="bad"')).length;
-  out.innerHTML = lines.join("") + `<div class="${fails?"bad":"ok"}" style="margin-top:10px;font-weight:600">${fails ? fails + " 项未通过" : "全部通过"}</div>`;
+  out.innerHTML = lines.join("") + `<div class="${fails?"bad":"ok"}" style="margin-top:10px;font-weight:600">${fails ? T.failSummary(fails) : T.passSummary}</div>`;
 }
 
 if (location.protocol === "file:" || (Q.get("base") && new URL(BASE).origin !== location.origin)) {
-  add(false, "本页不是从 relay 同源打开：下面的 HTTP 检测会全部显示 ERR。请打开 " + BASE + "/verify.html");
+  add(false, T.crossOrigin(BASE));
 }
 
 async function get(url) {
@@ -51,33 +213,29 @@ async function get(url) {
 document.getElementById("go").addEventListener("click", async () => {
   const TOKEN = document.getElementById("tok").value.trim();
   if (!TOKEN) {
-    document.getElementById("hint").textContent = "先填 viewer token";
+    document.getElementById("hint").textContent = T.needToken;
     return;
   }
   document.getElementById("hint").textContent = "";
   lines.length = 0;
   render();
 
-  // 1) 静态资源：主 JS/CSS 名带内容 hash，从 index.html 里现取
   const index = await get(BASE + "/");
   add(index.status === 200, `GET / → ${index.status}`);
   const js = (index.text.match(/src="(\/assets\/index-[^"]+\.js)"/) || [])[1];
   const css = (index.text.match(/href="(\/assets\/index-[^"]+\.css)"/) || [])[1];
-  for (const [label, p] of [["主 JS", js], ["主 CSS", css]]) {
-    if (!p) { add(false, `index.html 里找不到${label}（构建产物不完整？）`); continue; }
+  for (const [label, p] of [[T.mainJs, js], [T.mainCss, css]]) {
+    if (!p) { add(false, T.assetMissing(label)); continue; }
     const r = await get(BASE + p);
     add(r.status === 200, `GET ${label} ${p} → ${r.status}`);
   }
   const ico = await get(BASE + "/favicon.svg");
   add(ico.status === 200, `GET favicon.svg → ${ico.status}`);
 
-  // 2) 路径穿越必须被拒。浏览器会把字面的 /../ 在发出前规范化掉（实际请求的是 /relay/server.js），
-  //    所以用编码斜杠 ..%2f 让 ".." 原样到达服务器
   const travPath = "/assets/..%2f..%2frelay%2fserver.js";
   const trav = await get(BASE + travPath);
-  add(typeof trav.status === "number" && trav.status !== 200 && !/startRelay/.test(trav.text), `路径穿越 ${travPath} → ${trav.status}（非 200 即正确）`);
+  add(typeof trav.status === "number" && trav.status !== 200 && !/startRelay/.test(trav.text), T.traversal(travPath, trav.status));
 
-  // 3) viewer 鉴权（同源 WS，用的就是页面默认连的地址）
   const auth = await new Promise((res) => {
     const ws = new WebSocket(WS);
     const t = setTimeout(() => { try { ws.close(); } catch {} res({ result: "timeout" }); }, 12000);
@@ -88,15 +246,13 @@ document.getElementById("go").addEventListener("click", async () => {
     };
     ws.onerror = () => { clearTimeout(t); res({ result: "ws-error" }); };
   });
-  add(auth.result === "ok", `viewer 鉴权（token 来自输入框）→ ${auth.result}`);
+  add(auth.result === "ok", T.viewerAuth(auth.result));
   if (auth.result === "ok") {
-    // v3 relay 才回 boot（增量同步 / 命令去重的协议版本）；旧 relay 说明后端没部署上新版
-    add(!!auth.msg.boot, `relay 协议版本 → ${auth.msg.boot ? "v3（boot=" + auth.msg.boot + "）" : "旧版（没有 boot 字段，请重新 deploy-relay）"}`);
+    add(!!auth.msg.boot, T.proto(auth.msg.boot ? T.protoOk(auth.msg.boot) : T.protoOld));
     const rooms = Array.isArray(auth.msg.rooms) ? auth.msg.rooms : [];
-    add(true, `房间 ${rooms.length} 个，在线 ${rooms.filter((r) => r.online).length} 个`);
+    add(true, T.rooms(rooms.length, rooms.filter((r) => r.online).length));
   }
 
-  // 4) 错误 token 必须被拒
   const authBad = await new Promise((res) => {
     const ws = new WebSocket(WS);
     const t = setTimeout(() => { try { ws.close(); } catch {} res("timeout"); }, 12000);
@@ -107,10 +263,11 @@ document.getElementById("go").addEventListener("click", async () => {
     };
     ws.onerror = () => { clearTimeout(t); res("ws-error"); };
   });
-  add(authBad === "rejected", `错误 token → ${authBad}（rejected 才正确）`);
+  add(authBad === "rejected", T.badToken(authBad));
 
   render();
 });
 render();
 </script>
-</body></html>
+</body>
+</html>

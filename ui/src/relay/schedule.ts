@@ -4,6 +4,8 @@
  * 以及排队条目 cid 的来源标注解析。创建/取消命令在 useRelay 里走 sendQuery。
  */
 
+import { localizeServerMessage } from "../i18n/serverMessages.ts"
+
 export type ScheduleSegment = "steer" | "follow_up"
 export type ScheduleKind = "once" | "every"
 export type ScheduleState = "armed" | "retired" | "failed"
@@ -228,7 +230,7 @@ const RETIRE_TEXT: Record<ScheduleRetireReason, string> = {
 /** 排期卡的状态行：armed 报节律与下次时刻，终态报结局（§3.7 一行式样）。 */
 export function scheduleStatusLine(entry: ScheduleEntry, now: number): string {
   if (entry.state === "failed") {
-    return entry.lastError ? `投递失败 · ${entry.lastError}` : RETIRE_TEXT.delivery_failed
+    return entry.lastError ? `投递失败 · ${localizeServerMessage(entry.lastError)}` : RETIRE_TEXT.delivery_failed
   }
   if (entry.state === "retired") {
     const base = entry.retireReason ? RETIRE_TEXT[entry.retireReason] : "已结束"

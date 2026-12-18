@@ -1489,7 +1489,7 @@ function startLocalServer(config, rooms, store, relayContext, onListening, onErr
             dev.trash = device.trash === true;
             dev.browseRoots = cleanProjects(device.browse && device.browse.roots)
               .slice(0, (PROTOCOL.limits && PROTOCOL.limits.browseRootsMax) || 8);
-            dev.windowExpiresAt = Number.isFinite(Number(device.windowExpiresAt)) ? Number(device.windowExpiresAt) : null;
+            dev.windowExpiresAt = device.windowExpiresAt != null && device.windowExpiresAt !== "" && Number.isFinite(Number(device.windowExpiresAt)) && Number(device.windowExpiresAt) > 0 ? Number(device.windowExpiresAt) : null;
             dev.conn = socket;
             dev.online = true;
             dev.lastAttachAt = Date.now();

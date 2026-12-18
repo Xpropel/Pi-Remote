@@ -920,7 +920,7 @@ export function attachStatePath(env: any = process.env) {
 
 /**
  * 窗口是否允许连接。raw 为状态文件正文；null/空 = 文件不存在。
- * PI_REMOTE_ALWAYS_ONLINE=1 时直接放行。expiresAt < now、JSON 损坏、deviceId 与 .env 不一致都关闭。
+ * PI_REMOTE_ALWAYS_ONLINE=1 时直接放行。无 expiresAt 时视为长期有效；若显式写了 expiresAt 且已过期，或 JSON 损坏、deviceId 与 .env 不一致都关闭。
  */
 /** 进程是否还活着：signal 0 只探测不发信号。EPERM = 存在但无权限，也算活着。 */
 export function pidAlive(pid: number): boolean {
@@ -944,8 +944,11 @@ export function evaluateAttachWindow(raw: any, env: any, now: number, alive: (pi
     return { ok: false, reason: "parse" };
   }
   if (!state || typeof state !== "object" || Array.isArray(state)) return { ok: false, reason: "parse" };
-  const exp = Number(state.expiresAt);
-  if (!Number.isFinite(exp) || exp < now) return { ok: false, reason: "expired" };
+  const hasExp = state.expiresAt != null && state.expiresAt !== "";
+  if (hasExp) {
+    const exp = Number(state.expiresAt);
+    if (!Number.isFinite(exp) || exp < now) return { ok: false, reason: "expired" };
+  }
   const want = String(environ.PI_REMOTE_DEVICE_ID || "").trim();
   const got = String(state.deviceId || "").trim();
   if (!want || got !== want) return { ok: false, reason: "device" };
@@ -992,8 +995,9 @@ export function attachDiagState(env: any = process.env, now: number = Date.now()
   try { active = readAttachWindow(file, env, now).ok; } catch {}
   const out: any = { active };
   if (state) {
-    const exp = Number(state.expiresAt);
-    if (Number.isFinite(exp)) out.expiresAt = exp;
+    const hasExp = state.expiresAt != null && state.expiresAt !== "";
+    const exp = hasExp ? Number(state.expiresAt) : NaN;
+    if (Number.isFinite(exp) && exp > 0) out.expiresAt = exp;
     const deviceId = String(state.deviceId || "").trim();
     if (deviceId) out.deviceId = deviceId;
   }
@@ -13957,8 +13961,9 @@ export function bridgeEvaluateGate(bridge: any, reason: string) {
 /** 到 expiresAt 就重评，不等 5 秒轮询。文件内容不变时 fs.watch 不会响。 */
 export function bridgeArmExactExpiry(bridge: any, state: any) {
   bridge.clearExactExpiry();
-  const exp = state && Number(state.expiresAt);
-  if (!Number.isFinite(exp)) return;
+  const hasExp = state && state.expiresAt != null && state.expiresAt !== "";
+  const exp = hasExp ? Number(state.expiresAt) : NaN;
+  if (!Number.isFinite(exp) || exp <= 0) return;
   const wait = exp - Date.now();
   const delay = Math.min(Math.max(wait, 1), 0x7fffffff);
   bridge.exactExpiry = setTimeout(() => {

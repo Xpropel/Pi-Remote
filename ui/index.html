@@ -19,6 +19,26 @@
     -->
     <meta name="theme-color" media="(prefers-color-scheme: light)" content="#F7F7F7" data-pi-theme-color="light" />
     <meta name="theme-color" media="(prefers-color-scheme: dark)" content="#161617" data-pi-theme-color="dark" />
+    <script>
+      (function () {
+        var SUPPORTED = ["zh-CN", "en", "ja", "ko", "es", "fr"];
+        var PREFIXES = [["zh", "zh-CN"], ["ja", "ja"], ["ko", "ko"], ["es", "es"], ["fr", "fr"], ["en", "en"]];
+        var stored = null;
+        try {
+          var env = JSON.parse(window.localStorage.getItem("pi_remote_pi_settings_v2") || "null");
+          if (env && env.v === 1 && env.prefs) stored = env.prefs.language;
+        } catch (e) {}
+        var lang = null;
+        if (typeof stored === "string" && SUPPORTED.indexOf(stored) !== -1) lang = stored;
+        if (!lang) {
+          var nav = (typeof navigator === "object" && navigator && navigator.language ? navigator.language : "en").toLowerCase();
+          for (var i = 0; i < PREFIXES.length; i++) {
+            if (nav.indexOf(PREFIXES[i][0]) === 0) { lang = PREFIXES[i][1]; break; }
+          }
+        }
+        document.documentElement.lang = lang || "en";
+      })();
+    </script>
     <title>pi</title>
     <script>
       /*

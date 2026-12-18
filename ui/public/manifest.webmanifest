@@ -1,7 +1,7 @@
 {
   "name": "Pi-Remote",
   "short_name": "Pi-Remote",
-  "description": "Pi 多端同步：远程查看会话、发消息、审批与端到端加密交互终端",
+  "description": "Multi-device sync for pi: view sessions, send messages, approve actions, and use an E2EE interactive terminal remotely.",
   "start_url": "/",
   "scope": "/",
   "display": "standalone",

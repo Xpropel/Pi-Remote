@@ -206,10 +206,12 @@ async function doctorMain(args, envPath, options = {}) {
     } catch (e) {
       alive = !!(e && e.code === "EPERM");
     }
-    const remain = Number(state.expiresAt) - Date.now();
+    const hasExp = state.expiresAt != null && state.expiresAt !== "";
+    const remain = hasExp ? Number(state.expiresAt) - Date.now() : Infinity;
     if (!alive) add("warn", "连接窗口状态文件是残留", `pid ${pid} 已不在；下次 attach 会自动清掉`);
-    else if (remain <= 0) add("warn", "连接窗口已到期", "attach 会自行断开；重新运行 attach");
-    else add("ok", "连接窗口", `pid ${pid} · 剩余 ${formatRemain(remain)}`);
+    else if (hasExp && Number.isFinite(remain) && remain <= 0) add("warn", "连接窗口已到期", "attach 会自行断开；重新运行 attach");
+    else if (hasExp && Number.isFinite(remain)) add("ok", "连接窗口", `pid ${pid} · 剩余 ${formatRemain(remain)}`);
+    else add("ok", "连接窗口", `pid ${pid}`);
   }
 
   const picked = resolveLauncher(config.launcher, platform);

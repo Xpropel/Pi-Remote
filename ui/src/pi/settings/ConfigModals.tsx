@@ -12,6 +12,7 @@ import { useEffect, useId, useMemo, useRef, useState, type FormEvent, type React
 import { createPortal } from "react-dom"
 import { X } from "lucide-react"
 import { formatCommandArgs, splitCommandArgs } from "./pages/extensionsLogic.ts"
+import { localizeServerMessage } from "../../i18n/serverMessages.ts"
 import { buildUpsertProviderPayload } from "./pages/modelData.ts"
 import {
   CUSTOM_TOKEN_SENTINEL,
@@ -154,8 +155,8 @@ function visibleFocusablesOf(container: HTMLElement | null): HTMLElement[] {
 }
 
 function errorMessageOf(error: unknown): string {
-  if (error instanceof Error && error.message.trim()) return error.message.trim()
-  if (typeof error === "string" && error.trim()) return error.trim()
+  if (error instanceof Error && error.message.trim()) return localizeServerMessage(error.message.trim())
+  if (typeof error === "string" && error.trim()) return localizeServerMessage(error.trim())
   return "操作失败，请稍后重试"
 }
 
@@ -449,7 +450,7 @@ export function ProviderConfigModal({ open, initialProvider, onClose, onSave, on
 
   const keyHintParts = [
     initialProvider?.apiKeySource ? `来源：${initialProvider.apiKeySource}` : null,
-    initialProvider?.apiKeyHint ? initialProvider.apiKeyHint : null,
+    initialProvider?.apiKeyHint ? localizeServerMessage(initialProvider.apiKeyHint) : null,
   ].filter(Boolean)
 
   return (

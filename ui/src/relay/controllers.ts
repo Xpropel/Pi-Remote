@@ -5,6 +5,7 @@
  * Pure TypeScript (no React runtime dependency) so `node --test` can import directly.
  */
 import { isAndroidNative, isIosNative, isNativeApp, relayHttpBaseFromUrl } from "./relayEndpoint.ts"
+import { localizeServerMessage } from "../i18n/serverMessages.ts"
 
 export type RemoteControllerCategory = "web" | "phone" | "tablet"
 export type RemoteControllerAppKind = "web" | "android_app" | "ios_app" | "pwa"
@@ -208,7 +209,8 @@ export function normalizeControllersPayload(msg: Record<string, unknown>): Remot
     const appKind = cleanAppKind(rec.appKind)
     const platform = cleanPlatform(rec.platform)
     const browser = typeof rec.browser === "string" ? rec.browser.trim() : ""
-    const label = typeof rec.label === "string" && rec.label.trim() ? rec.label.trim() : "Web 浏览器"
+    const rawLabel = typeof rec.label === "string" && rec.label.trim() ? rec.label.trim() : "Web 浏览器"
+    const label = localizeServerMessage(rawLabel)
     const version = typeof rec.version === "string" ? rec.version.trim() : ""
     const connectedAt = typeof rec.connectedAt === "number" && Number.isFinite(rec.connectedAt) ? rec.connectedAt : 0
     const currentRoomId = typeof rec.currentRoomId === "string" && rec.currentRoomId ? rec.currentRoomId : null

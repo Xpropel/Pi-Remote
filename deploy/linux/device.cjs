@@ -21,7 +21,7 @@ const displayPathOf = attach.displayPathOf;
 const KIT = path.resolve(__dirname, "..", "..");
 const ATTACH_SESSION = "pi-remote-attach";
 const LOOPBACK_RELAY = "ws://127.0.0.1:7001";
-const DEFAULT_HOURS = 12;
+const DEFAULT_HOURS = null;
 const UP_WAIT_MS = 8000;
 const DOWN_WAIT_MS = 3000;
 const MIN_NODE = [22, 18];
@@ -333,12 +333,13 @@ function readWindow(context) {
   }
   if (!stateDoc || typeof stateDoc !== "object") return { broken: true, alive: false };
   const pid = Number(stateDoc.pid);
-  const expiresAt = Number(stateDoc.expiresAt) || 0;
+  const hasExp = stateDoc.expiresAt != null && stateDoc.expiresAt !== "";
+  const expiresAt = hasExp && Number.isFinite(Number(stateDoc.expiresAt)) && Number(stateDoc.expiresAt) > 0 ? Number(stateDoc.expiresAt) : null;
   return {
     broken: false,
     pid,
     // 过期的按残留处理：pid 可能早被系统复用给了别的进程（attach 的 clearStaleState 同样这么判）
-    alive: expiresAt > context.now() && pidAlive(pid),
+    alive: (expiresAt == null || expiresAt > context.now()) && pidAlive(pid),
     deviceId: String(stateDoc.deviceId || ""),
     startedAt: Number(stateDoc.startedAt) || 0,
     expiresAt,
@@ -606,7 +607,10 @@ function describeWindow(context, windowState, inTmux) {
     return windowState ? "连接窗口没开（状态文件是上次残留的，下次 up 会清掉）" : "连接窗口没开";
   }
   const where = inTmux ? `tmux 会话 ${ATTACH_SESSION}` : `不在 tmux 里，pid ${windowState.pid}：到它的终端里 Ctrl+C 关闭`;
-  return `连接窗口开着（${where}），到 ${fmtTime(windowState.expiresAt)} 自动关闭（还剩 ${fmtLeft(windowState.expiresAt - context.now())}）`;
+  if (windowState.expiresAt != null) {
+    return `连接窗口开着（${where}），到 ${fmtTime(windowState.expiresAt)} 自动关闭（还剩 ${fmtLeft(windowState.expiresAt - context.now())}）`;
+  }
+  return `连接窗口开着（${where}）`;
 }
 
 /** 连接窗口自己的退出码落盘位置；device.sh up 拉起时注入给 attach.cjs */
@@ -621,7 +625,11 @@ async function waitWindowUp(context, config, before, hours, dirs) {
     // attach 认证通过才写状态文件：文件是这次开的（不是开之前就在的那份）、进程活着、设备对得上，才算窗口真的开了
     const fresh = windowState && (!before || windowState.pid !== before.pid || windowState.startedAt !== before.startedAt);
     if (windowOpen(windowState) && fresh && windowState.deviceId === config.deviceId) {
-      context.out(`连接窗口已打开（tmux 会话 ${ATTACH_SESSION}），到 ${fmtTime(windowState.expiresAt)} 自动关闭（--max-hours ${hours}）`);
+      if (hours != null && windowState.expiresAt != null) {
+        context.out(`连接窗口已打开（tmux 会话 ${ATTACH_SESSION}），到 ${fmtTime(windowState.expiresAt)} 自动关闭（--max-hours ${hours}）`);
+      } else {
+        context.out(`连接窗口已打开（tmux 会话 ${ATTACH_SESSION}）`);
+      }
       if (dirs.length) context.out(`  窗口拿到会话列表后在 tmux 里拉起：${dirs.map((dateValue) => tilde(context, dateValue)).join("  ")}（${hint(context, "sessions")} 查看）`);
       context.out(`  看状态：tmux attach -t ${ATTACH_SESSION}（Ctrl+B 再按 D 离开，窗口不关）`);
       context.out(`  关闭：${hint(context, "down")}`);
@@ -662,10 +670,13 @@ async function cmdUp(context, options = {}) {
     context.err(`还没配对：网页「设备」→「添加设备」拿配对码，然后 ${hint(context, "pair XXXX-XXXX")}`);
     return 1;
   }
-  const hours = options.maxHours == null ? DEFAULT_HOURS : Number(options.maxHours);
-  if (!Number.isFinite(hours) || hours <= 0) {
-    context.err("--max-hours 需要正数（小时）");
-    return 2;
+  let hours = DEFAULT_HOURS;
+  if (options.maxHours != null) {
+    hours = Number(options.maxHours);
+    if (!Number.isFinite(hours) || hours <= 0) {
+      context.err("--max-hours 需要正数（小时）");
+      return 2;
+    }
   }
   const dirs = [];
   for (const dateValue of options.dirs || []) {
@@ -710,11 +721,12 @@ async function cmdUp(context, options = {}) {
   // PI_REMOTE_SUPERVISED=1 tells attach that this loop will relaunch it.
   // Non-local relays require --allow-remote on attach.cjs (local loopback stays unchanged).
   const remoteFlag = config.relay && !attach.isLocalRelayHost(attach.relayHostOf(config.relay) || "") ? ["--allow-remote"] : [];
+  const maxHoursArgs = hours != null ? ["--max-hours", String(hours)] : [];
   const tmuxArgs = [
     "new-session", "-d", "-s", ATTACH_SESSION, "-c", context.kit,
     "/usr/bin/env", `PI_REMOTE_EXIT_FILE=${exitFile}`, "PI_REMOTE_SUPERVISED=1",
     "/bin/sh", context.superviseSh,
-    context.nodeBin, context.attachCjs, ...remoteFlag, "--max-hours", String(hours), ...dirs,
+    context.nodeBin, context.attachCjs, ...remoteFlag, ...maxHoursArgs, ...dirs,
   ].map(tmuxArg);
   // 窗口当场失败（令牌被撤销、缺配置）时窗格留着，下面把原因抓出来再收掉
   if (tmuxInfo.keepFailed) tmuxArgs.push(";", "set-option", "-w", "-t", `=${ATTACH_SESSION}:`, "remain-on-exit", "failed");
@@ -1014,7 +1026,7 @@ const HELP = `pi-remote Linux 设备（服务器式，tmux 拉起）
       生成或补全 .env（relay 缺省 ${LOOPBACK_RELAY}；找到的 pi 写进 PI_REMOTE_PI_BIN）
   device.sh pair XXXX-XXXX [--relay ws://…]
       用网页「添加设备」给的配对码换这台设备的令牌（写进 .env，不打印）
-  device.sh up [--max-hours ${DEFAULT_HOURS}] [项目目录…]
+  device.sh up [--max-hours <小时>] [项目目录…]
       在 tmux 会话 ${ATTACH_SESSION} 里打开连接窗口；带目录就顺带各起一份 pi
   device.sh down
       关闭连接窗口：扩展断开 relay，已经拉起的 pi 不关

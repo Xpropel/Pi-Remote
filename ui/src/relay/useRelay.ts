@@ -279,6 +279,7 @@ import { useRelayPendingFiles } from "./useRelayAttachments"
 import { useRelayOutbox } from "./useRelayOutbox"
 import { useRelayRemoteQueue } from "./useRelayRemoteQueue"
 import { EMPTY_CONTROLLERS_STATE, detectLocalControllerMeta, normalizeControllersPayload, sendControllersGetFrame, type RemoteControllersState } from "./controllers"
+import { localizeServerMessage } from "../i18n/serverMessages"
 import { loadSavedServers, parseRelayInput, readActiveRelayUrl, relayDisplayHostFromUrl, removeServerProfile, saveServerProfile, writeActiveRelayUrl, type RelayServerProfile } from "./relayEndpoint"
 
 export type { Device, ListedSession, PendingStart, RoomInfo, SessionEntry } from "./devices"
@@ -1509,16 +1510,18 @@ export function useRelay() {
             if (roomRef.current) commitOutbox({ type: "delivered", roomId: roomRef.current, cid: event.cid })
           }
           break
-        case "remote_message_failed":
+        case "remote_message_failed": {
           if (isCid(event.cid)) directAwaitingRef.current.delete(event.cid)
-          dispatch({ type: "remote-failed", text: String(event.text || ""), error: String(event.error || "发送失败"), cid: isCid(event.cid) ? event.cid : undefined })
+          const failMsg = typeof event.error === "string" && event.error ? localizeServerMessage(event.error) : "发送失败"
+          dispatch({ type: "remote-failed", text: String(event.text || ""), error: failMsg, cid: isCid(event.cid) ? event.cid : undefined })
           // B-3: an outbox entry waiting on this cid gets its terminal
           // failure from the device too (no-op when the cid is not queued).
           if (isCid(event.cid) && roomRef.current) {
-            commitOutbox({ type: "delivery-failed", roomId: roomRef.current, cid: event.cid, error: String(event.error || "发送失败") })
+            commitOutbox({ type: "delivery-failed", roomId: roomRef.current, cid: event.cid, error: failMsg })
           }
-          setNotice({ text: String(event.error || "远程消息没有送进会话"), tone: "bad" })
+          setNotice({ text: typeof event.error === "string" && event.error ? failMsg : "远程消息没有送进会话", tone: "bad" })
           break
+        }
         case "queue_update":
           setQueue({
             steering: Array.isArray(event.steering) ? (event.steering as AgentMessage[]) : [],
@@ -1661,7 +1664,7 @@ export function useRelay() {
           break
         }
         case "extension_error":
-          setNotice({ text: String(event.error || "扩展出错"), tone: "bad" })
+          setNotice({ text: typeof event.error === "string" && event.error ? localizeServerMessage(event.error) : "扩展出错", tone: "bad" })
           break
         case "bash_execution_update":
           dispatch({ type: "bash-delta", delta: String(event.delta || "") })
@@ -1894,7 +1897,7 @@ export function useRelay() {
       }
       devicesRef.current = nextDevices
       setDevices(nextDevices)
-      // 12h attach 到期/断线时当前房间会被 clearRoom；设备与房间都回来后再自动接上上次看的会话。
+      // attach 断线时当前房间会被 clearRoom；设备与房间都回来后再自动接上上次看的会话。
       // 不只在 offline→online 那一帧做：attach 重连时设备可能先上线、房间晚一拍才注册。
       if (!roomRef.current && selected) {
         const dev = nextDevices.find((device) => device.id === selected)
@@ -2290,7 +2293,7 @@ export function useRelay() {
               keyAuthBlockedFpRef.current = core.snapshot().keyFp
               syncIdentityState()
             }
-            setAuthError(String(msg.error || "观看端密钥登录被拒绝"))
+            setAuthError(typeof msg.error === "string" && msg.error ? localizeServerMessage(msg.error) : "观看端密钥登录被拒绝")
             setStatus("未连接")
             setRetryCount(0)
             setTrying(false)
@@ -2307,7 +2310,7 @@ export function useRelay() {
           tokenRef.current = ""
           setToken("")
           safeStore.remove("pi_remote_viewer_token")
-          setAuthError(String(msg.error || "token 不正确"))
+          setAuthError(typeof msg.error === "string" && msg.error ? localizeServerMessage(msg.error) : "token 不正确")
           setStatus("未连接")
           setRetryCount(0)
           setTrying(false)
@@ -2521,7 +2524,7 @@ export function useRelay() {
         // 应答其实成功了还弹"答案发送失败"（L3 L38）
         const ackId = typeof msg.id === "string" ? msg.id : ""
         if (ackId && queriesRef.current.has(ackId)) {
-          if (msg.ok === false) settleQuery(ackId, null, new RelayError(typeof msg.code === "string" && msg.code ? msg.code : "error", typeof msg.error === "string" && msg.error ? msg.error : "请求失败"))
+          if (msg.ok === false) settleQuery(ackId, null, new RelayError(typeof msg.code === "string" && msg.code ? msg.code : "error", typeof msg.error === "string" && msg.error ? localizeServerMessage(msg.error) : "请求失败"))
           else settleQuery(ackId, msg, null)
           return
         }
@@ -2529,7 +2532,7 @@ export function useRelay() {
           // A refused list_viewers comes back as this failure ack (the relay
           // never acks a successful one -- it sends viewer_list instead):
           // fail the roster waiter with the real reason, not a timeout.
-          failViewerListWaiter(ackId, typeof msg.error === "string" && msg.error ? msg.error : "读取观看端名册被中转服务拒绝", msg.code)
+          failViewerListWaiter(ackId, typeof msg.error === "string" && msg.error ? localizeServerMessage(msg.error) : "读取观看端名册被中转服务拒绝", msg.code)
         }
         return
       }
@@ -2607,7 +2610,7 @@ export function useRelay() {
       }
       if (type === "error") {
         const code = typeof msg.code === "string" ? msg.code : ""
-        const message = String(msg.message || msg.code || "出错了")
+        const message = localizeServerMessage(String(msg.message || msg.code || "出错了"))
         const qid = typeof msg.id === "string" ? msg.id : ""
         // 只有没带 proto 的旧 relay 才靠 unknown_type 猜"不支持设备名册"、整体降级；
         // v4 按 caps 开关界面，某个请求被拒只让它自己失败（下面按 id 结案）
@@ -2666,7 +2669,7 @@ export function useRelay() {
           // floating over the room's first lines / title row.
           return
         }
-        setNotice({ text: String(msg.message || msg.code || "出错了"), tone: "bad" })
+        setNotice({ text: message, tone: "bad" })
         return
       }
       if (type === "usage_state") {

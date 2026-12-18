@@ -8,6 +8,7 @@
  */
 import { useCallback, useEffect, useMemo, useState, type CSSProperties, type FormEvent } from "react"
 import { Plus, RefreshCw } from "lucide-react"
+import { localizeServerMessage } from "@/i18n/serverMessages"
 import {
   deleteSttProvider,
   fetchSttConfig,
@@ -65,8 +66,8 @@ const PROTOCOL_OPTIONS: readonly { value: SttProtocol; label: string; placeholde
 ]
 
 function errorTextOf(err: unknown): string {
-  if (err instanceof Error && err.message.trim()) return err.message.trim()
-  if (typeof err === "string" && err.trim()) return err.trim()
+  if (err instanceof Error && err.message.trim()) return localizeServerMessage(err.message.trim())
+  if (typeof err === "string" && err.trim()) return localizeServerMessage(err.trim())
   return "操作失败，请稍后重试"
 }
 
