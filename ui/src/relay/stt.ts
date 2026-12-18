@@ -87,6 +87,12 @@ export interface SttTranscribeResult {
 export interface SttAuthParams {
   relayUrl?: string | null
   token?: string | null
+  /**
+   * Admin token for config mutations and /api/stt/test. Falls back to `token`
+   * so older relay setups that accept the viewer token keep working until
+   * the relay enforces admin-only writes.
+   */
+  adminToken?: string | null
   fetchImpl?: typeof fetch
   signal?: AbortSignal
 }
@@ -139,6 +145,11 @@ export function resolveSttHttpBase(relayUrl?: string | null): string {
     return window.location.origin.replace(/\/+$/, "")
   }
   return ""
+}
+
+function authTokenOf(params: SttAuthParams): string | null {
+  const admin = typeof params.adminToken === "string" ? params.adminToken.trim() : ""
+  return admin || params.token || null
 }
 
 function authHeadersOf(token?: string | null, extra?: Record<string, string>): Record<string, string> {
@@ -232,7 +243,7 @@ export async function saveSttConfig(
   const res = await fn(`${base}/api/stt/config`, {
     method: "PUT",
     cache: "no-store",
-    headers: authHeadersOf(params.token, { "Content-Type": "application/json" }),
+    headers: authHeadersOf(authTokenOf(params), { "Content-Type": "application/json" }),
     body: JSON.stringify(payload),
     signal: params.signal,
   })
@@ -249,7 +260,7 @@ export async function deleteSttProvider(params: SttAuthParams & { id: string }):
   const res = await fn(`${base}/api/stt/config/${encodeURIComponent(params.id)}`, {
     method: "DELETE",
     cache: "no-store",
-    headers: authHeadersOf(params.token),
+    headers: authHeadersOf(authTokenOf(params)),
     signal: params.signal,
   })
   const data = await parseJsonResponse<Record<string, unknown>>(res)
@@ -265,7 +276,7 @@ export async function testSttProvider(params: SttAuthParams & { payload?: SttTes
   const res = await fn(`${base}/api/stt/test`, {
     method: "POST",
     cache: "no-store",
-    headers: authHeadersOf(params.token, { "Content-Type": "application/json" }),
+    headers: authHeadersOf(authTokenOf(params), { "Content-Type": "application/json" }),
     body: JSON.stringify(params.payload ?? {}),
     signal: params.signal,
   })

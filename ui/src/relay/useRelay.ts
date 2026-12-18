@@ -761,7 +761,7 @@ export function useRelay() {
   const probeTimerRef = useRef<number | null>(null)
   const stopRef = useRef(false)
   const genRef = useRef(0)
-  const [channel] = useState(() => new CommandChannel())
+  const [channel] = useState(() => new CommandChannel({ getAdminToken: () => adminTokenRef.current }))
   /** Re-read the identity core snapshot into React state after any mutation. */
   const syncIdentityState = useCallback(() => {
     const core = identityCoreRef.current

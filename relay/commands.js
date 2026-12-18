@@ -65,6 +65,19 @@ const DEVICE_COMMANDS = new Set([
  *  Still a subset of DEVICE_COMMANDS: allowlist and online checks still apply; message commands never belong here. */
 const READONLY_DEVICE_COMMANDS = new Set(["get_file", "get_image", "get_host_diag", "get_pi_update_info", "get_operation_status"]);
 
+/** Host-mutating configuration / system commands: any viewer token alone must not
+ *  be enough (upsert_mcp_server can register an arbitrary stdio command). The
+ *  relay requires adminToken / adminSig for these, on both the room and the
+ *  device command routes. */
+const ADMIN_ONLY_COMMANDS = new Set([
+  "settings_set",
+  "upsert_model_provider", "delete_model_provider",
+  "upsert_provider_model", "upsert_provider_models", "delete_provider_model",
+  "upsert_mcp_server", "toggle_mcp_server", "delete_mcp_server",
+  "set_prevent_sleep",
+  "harness_restart", "update_pi", "restart_host", "update_components",
+]);
+
 /** Device-level commands always routed straight to attach (bypassing the active room extension): prevent-sleep state lives in attach. */
 const DIRECT_DEVICE_COMMANDS = new Set(["get_prevent_sleep", "set_prevent_sleep"]);
 
@@ -226,4 +239,4 @@ function pruneDedupe(rooms, config) {
   }
 }
 
-module.exports = { commandTimeoutMs, MESSAGE_COMMANDS, REMOTE_MESSAGE_EVENTS, DEVICE_COMMANDS, READONLY_DEVICE_COMMANDS, DIRECT_DEVICE_COMMANDS, FALLBACK_DEVICE_COMMANDS, DEVICE_OPERATION_COMMANDS, INACTIVE_SESSION_COMMANDS, DEVICE_ERRORS, HARNESS_BUSY, HARNESS_ARGS, COMMAND_RECONCILE_GRACE_MS, finishWaiter, settleEntry, armWaiter, armReconcileCleanup, pruneDedupe, stableJson, argsDigest, dedupeKeyOf };
+module.exports = { commandTimeoutMs, MESSAGE_COMMANDS, REMOTE_MESSAGE_EVENTS, DEVICE_COMMANDS, READONLY_DEVICE_COMMANDS, ADMIN_ONLY_COMMANDS, DIRECT_DEVICE_COMMANDS, FALLBACK_DEVICE_COMMANDS, DEVICE_OPERATION_COMMANDS, INACTIVE_SESSION_COMMANDS, DEVICE_ERRORS, HARNESS_BUSY, HARNESS_ARGS, COMMAND_RECONCILE_GRACE_MS, finishWaiter, settleEntry, armWaiter, armReconcileCleanup, pruneDedupe, stableJson, argsDigest, dedupeKeyOf };

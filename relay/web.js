@@ -20,10 +20,31 @@ const WEB_TYPES = {
   ".webmanifest": "application/manifest+json",
 };
 
+const SECURITY_HEADERS = {
+  "X-Content-Type-Options": "nosniff",
+  "X-Frame-Options": "DENY",
+  "Referrer-Policy": "no-referrer",
+  // The UI ships an inline theme bootstrap script + inline styles, hence 'unsafe-inline'.
+  // connect-src keeps ws/wss (WebSocket relay) and http/https (self-hosted relay URLs).
+  "Content-Security-Policy": [
+    "default-src 'self'",
+    "script-src 'self' 'unsafe-inline'",
+    "style-src 'self' 'unsafe-inline'",
+    "img-src 'self' data: blob:",
+    "font-src 'self' data:",
+    "media-src 'self' data: blob:",
+    "connect-src 'self' ws: wss: http: https:",
+    "worker-src 'self' blob:",
+    "object-src 'none'",
+    "base-uri 'self'",
+    "frame-ancestors 'none'",
+  ].join("; "),
+};
+
 function makeServeWeb(webRoot) {
   const sendStatus = (response, statusCode) => {
     if (response.headersSent) { try { response.end(); } catch {} return; }
-    response.writeHead(statusCode, { "Content-Type": "text/plain; charset=utf-8" });
+    response.writeHead(statusCode, { "Content-Type": "text/plain; charset=utf-8", ...SECURITY_HEADERS });
     response.end(statusCode === 404 ? "not found" : String(statusCode));
   };
 
@@ -104,6 +125,7 @@ function makeServeWeb(webRoot) {
           const headers = {
             "Content-Type": WEB_TYPES[path.extname(file)] || "application/octet-stream",
             "Cache-Control": cacheable ? "public, max-age=31536000, immutable" : "no-cache",
+            ...SECURITY_HEADERS,
           };
           if (request.method === "HEAD") {
             response.writeHead(200, headers);

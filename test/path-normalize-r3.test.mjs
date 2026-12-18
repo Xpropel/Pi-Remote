@@ -371,6 +371,7 @@ test("relay: room_register and manifest ingest canonicalize cwd by platform; leg
     quiet: true,
     exitOnListenError: false,
     localToken: LOCAL_TOKEN,
+    allowLegacyLocal: true,
     viewerToken: VIEWER_TOKEN,
     adminToken: ADMIN_TOKEN,
     flushIntervalMs: 10,

@@ -32,6 +32,7 @@ function boot(dataDir = tmpDir()) {
     quiet: true,
     exitOnListenError: false,
     localToken: LOCAL_TOKEN,
+    allowLegacyLocal: true,
     viewerToken: VIEWER_TOKEN,
     adminToken: ADMIN_TOKEN,
     flushIntervalMs: 10,
@@ -192,7 +193,7 @@ test("device.ops routing without an active session: the whole group reaches atta
   // the fire-and-track acceptance reply passes through untouched.
   for (const [index, command] of MUTATING_OPS.entries()) {
     const id = "op" + index;
-    v.send({ type: "command", id, deviceId: DEV, command, args: {} });
+    v.send({ type: "command", id, deviceId: DEV, command, args: {}, adminToken: ADMIN_TOKEN });
     const accepted = await v.type("command_accepted", (f) => f.id === id);
     assert.equal(accepted.timeoutMs, 15000, command);
     const forwarded = await win.type("command", (f) => f.command === command);
@@ -204,7 +205,7 @@ test("device.ops routing without an active session: the whole group reaches atta
   }
 
   // An attach-side validation error passes through with its code intact.
-  v.send({ type: "command", id: "opx", deviceId: DEV, command: "update_pi", args: {} });
+  v.send({ type: "command", id: "opx", deviceId: DEV, command: "update_pi", args: {}, adminToken: ADMIN_TOKEN });
   await v.type("command_accepted", (f) => f.id === "opx");
   const deniedForwarded = await win.type("command", (f) => f.command === "update_pi");
   win.send({ type: "command_result", id: deniedForwarded.id, ok: false, error: "pi is not an npm global install", code: "unsupported_install_method" });
@@ -224,7 +225,7 @@ test("device.ops routing with an active session: still attach, never the room", 
   const { v } = await viewer(relay);
   t.after(() => v.close());
 
-  v.send({ type: "command", id: "r1", deviceId: DEV, command: "harness_restart", args: {} });
+  v.send({ type: "command", id: "r1", deviceId: DEV, command: "harness_restart", args: {}, adminToken: ADMIN_TOKEN });
   await v.type("command_accepted", (f) => f.id === "r1");
   const forwarded = await win.type("command", (f) => f.command === "harness_restart");
   win.send({ type: "command_result", id: forwarded.id, ok: true, data: { accepted: true, operationId: "op-r1" } });
@@ -244,6 +245,33 @@ test("device.ops routing with an active session: still attach, never the room", 
   // connection never saw the operation.
   await new Promise((resolve) => setTimeout(resolve, 200));
   assert.equal(ext.frames.some((f) => f.type === "command"), false, "extension room connection must not receive device operations");
+});
+
+test("admin-only commands: viewer token alone is rejected (admin_required); adminToken passes", async (t) => {
+  const relay = await boot();
+  t.after(() => relay.close());
+  const DEV = "dev-admin-gate";
+  const win = await attachWindow(relay, deviceOf(DEV), ["err.v4"]);
+  t.after(() => win.close());
+  const { v } = await viewer(relay);
+  t.after(() => v.close());
+
+  for (const command of ["settings_set", "upsert_mcp_server", "toggle_mcp_server", "delete_mcp_server", "upsert_model_provider", "delete_provider_model", "set_prevent_sleep"]) {
+    v.send({ type: "command", id: "deny-" + command, deviceId: DEV, command, args: {} });
+    const ack = await v.type("ack", (f) => f.id === "deny-" + command);
+    assert.equal(ack.ok, false, command);
+    assert.equal(ack.code, "admin_required", command);
+  }
+  await new Promise((resolve) => setTimeout(resolve, 100));
+  assert.equal(win.frames.some((f) => f.type === "command"), false, "rejected admin commands must not reach attach");
+
+  v.send({ type: "command", id: "allow-mcp", deviceId: DEV, command: "upsert_mcp_server", args: {}, adminToken: ADMIN_TOKEN });
+  await v.type("command_accepted", (f) => f.id === "allow-mcp");
+  const forwarded = await win.type("command", (f) => f.command === "upsert_mcp_server");
+  assert.equal("adminToken" in forwarded, false, "adminToken is not forwarded to the host");
+  win.send({ type: "command_result", id: forwarded.id, ok: true, data: { ok: true } });
+  const ok = await v.type("ack", (f) => f.id === "allow-mcp");
+  assert.equal(ok.ok, true);
 });
 
 test("device.ops cap passthrough: roster features carry the cap only when attach declares it", async (t) => {

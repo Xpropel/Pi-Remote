@@ -40,6 +40,7 @@ async function boot(overrides = {}) {
     quiet: true,
     exitOnListenError: false,
     localToken: LOCAL_TOKEN,
+    allowLegacyLocal: true,
     viewerToken: VIEWER_TOKEN,
     adminToken: ADMIN_TOKEN,
     flushIntervalMs: 10,
@@ -410,6 +411,7 @@ test("relay mid-11: startRelay rejects when port is in use instead of hanging or
         quiet: true,
         exitOnListenError: false,
         localToken: LOCAL_TOKEN,
+        allowLegacyLocal: true,
         viewerToken: VIEWER_TOKEN,
       }),
       /EADDRINUSE|address already in use/i,
@@ -479,7 +481,7 @@ test("relay mid-12: loadConfig applies type validation (string 'false' is not tr
     const cfg = loadConfig(file);
     assert.equal(cfg.quiet, false);
     assert.equal(cfg.persistTranscripts, false);
-    assert.equal(cfg.allowLegacyLocal, true);
+    assert.equal(cfg.allowLegacyLocal, false);
     assert.equal(cfg.perMessageDeflate, true);
     assert.ok(errors.join("\n").includes("invalid config.json field quiet"));
   } finally {

@@ -30,6 +30,8 @@ const TMP = fs.mkdtempSync(path.join(os.tmpdir(), "pi-audit-ext-deploy-"))
 process.env.PI_REMOTE_LOG = path.join(TMP, "ext.log")
 process.env.PI_REMOTE_ATTACH_FILE = path.join(TMP, "missing-attach.json")
 process.env.PI_REMOTE_TOKEN = "audit-test-token"
+// Tests drive the PTY shell directly; remote bash/shell are off unless opted in.
+process.env.PI_REMOTE_ALLOW_SHELL = "1"
 delete process.env.PI_REMOTE_ACCOUNT
 delete process.env.PI_REMOTE_DEVICE_KEY_FILE
 after(() => {
@@ -107,9 +109,9 @@ async function waitFor(pred, ms = 5000, what = "condition") {
   throw new Error(`Timed out waiting for ${what}`)
 }
 
-/* ==================== 1. C-3: Default-ON bash + opt-out + shell env stripping ==================== */
+/* ==================== 1. C-3: Default-OFF bash + explicit opt-in + shell env stripping ==================== */
 
-test("C-3: cmdBash is enabled by default and opts out via PI_REMOTE_ALLOW_BASH=0/false/off/no or PI_REMOTE_DISABLE_SHELL=1", async () => {
+test("C-3: cmdBash is disabled by default; opts in via PI_REMOTE_ALLOW_BASH=1/true/on/yes; PI_REMOTE_DISABLE_SHELL=1 wins", async () => {
   const prevAllow = process.env.PI_REMOTE_ALLOW_BASH
   const prevDisable = process.env.PI_REMOTE_DISABLE_SHELL
   const restore = () => {
@@ -130,24 +132,72 @@ test("C-3: cmdBash is enabled by default and opts out via PI_REMOTE_ALLOW_BASH=0
   try {
     delete process.env.PI_REMOTE_ALLOW_BASH
     delete process.env.PI_REMOTE_DISABLE_SHELL
-    const res = await bridge.cmdBash({ command: "echo hi", excludeFromContext: true })
-    assert.equal(res.result.output, "ok\n")
-    assert.equal(execCalls.length, 1)
+    await assert.rejects(
+      () => bridge.cmdBash({ command: "echo hi", excludeFromContext: true }),
+      (e) => e.code === "unsupported",
+      "remote bash must be disabled by default",
+    )
+    assert.equal(execCalls.length, 0)
 
     for (const off of ["0", "false", "FALSE", "off", "no", " 0 "]) {
       process.env.PI_REMOTE_ALLOW_BASH = off
       await assert.rejects(
         () => bridge.cmdBash({ command: "echo hi", excludeFromContext: true }),
         (e) => e.code === "unsupported",
-        `PI_REMOTE_ALLOW_BASH=${off} must disable cmdBash`,
+        `PI_REMOTE_ALLOW_BASH=${off} must keep cmdBash disabled`,
       )
     }
-    delete process.env.PI_REMOTE_ALLOW_BASH
+
+    for (const on of ["1", "true", "TRUE", "on", "yes"]) {
+      process.env.PI_REMOTE_ALLOW_BASH = on
+      execCalls.length = 0
+      const res = await bridge.cmdBash({ command: "echo hi", excludeFromContext: true })
+      assert.equal(res.result.output, "ok\n")
+      assert.equal(execCalls.length, 1, `PI_REMOTE_ALLOW_BASH=${on} must enable cmdBash`)
+    }
+
+    process.env.PI_REMOTE_ALLOW_BASH = "1"
     process.env.PI_REMOTE_DISABLE_SHELL = "1"
     await assert.rejects(
       () => bridge.cmdBash({ command: "echo hi", excludeFromContext: true }),
       (e) => e.code === "unsupported",
-      "PI_REMOTE_DISABLE_SHELL=1 must also disable cmdBash",
+      "PI_REMOTE_DISABLE_SHELL=1 must override PI_REMOTE_ALLOW_BASH=1",
+    )
+  } finally {
+    restore()
+    bridge.clearTimers()
+  }
+})
+
+test("C-3: cmdShellOpen is disabled by default; PI_REMOTE_ALLOW_SHELL=1 enables it; PI_REMOTE_DISABLE_SHELL=1 wins", () => {
+  const prevAllow = process.env.PI_REMOTE_ALLOW_SHELL
+  const prevDisable = process.env.PI_REMOTE_DISABLE_SHELL
+  const restore = () => {
+    if (prevAllow === undefined) delete process.env.PI_REMOTE_ALLOW_SHELL
+    else process.env.PI_REMOTE_ALLOW_SHELL = prevAllow
+    if (prevDisable === undefined) delete process.env.PI_REMOTE_DISABLE_SHELL
+    else process.env.PI_REMOTE_DISABLE_SHELL = prevDisable
+  }
+  const bridge = new ext.Bridge()
+  bridge.roomId = "room-shell-default-off"
+  try {
+    delete process.env.PI_REMOTE_ALLOW_SHELL
+    delete process.env.PI_REMOTE_DISABLE_SHELL
+    assert.throws(
+      () => bridge.cmdShellOpen({ cols: 80, rows: 24 }),
+      (e) => e.code === "unsupported",
+      "interactive shell must be disabled by default",
+    )
+    for (const off of ["0", "false", "off", "no"]) {
+      process.env.PI_REMOTE_ALLOW_SHELL = off
+      assert.throws(() => bridge.cmdShellOpen({ cols: 80, rows: 24 }), (e) => e.code === "unsupported")
+    }
+    process.env.PI_REMOTE_ALLOW_SHELL = "1"
+    process.env.PI_REMOTE_DISABLE_SHELL = "1"
+    assert.throws(
+      () => bridge.cmdShellOpen({ cols: 80, rows: 24 }),
+      (e) => e.code === "unsupported",
+      "PI_REMOTE_DISABLE_SHELL=1 must override PI_REMOTE_ALLOW_SHELL=1",
     )
   } finally {
     restore()

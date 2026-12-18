@@ -978,7 +978,7 @@ function createSttHttpHandler({
     return true;
   }
 
-  function verifyAuth(request, response) {
+  function verifyAuth(request, response, { adminOnly = false } = {}) {
     const source = requestSourceOf(request);
     const lockLeft = typeof authLockLeft === "function" ? authLockLeft(source) : 0;
     if (lockLeft > 0) {
@@ -992,6 +992,14 @@ function createSttHttpHandler({
     if (!validViewer && !validAdmin) {
       if (typeof noteAuthFailure === "function") noteAuthFailure(source);
       sendSttError(response, 401, "A valid access token is required", "auth_required");
+      return false;
+    }
+    if (adminOnly && !validAdmin) {
+      // A viewer token is enough to read config / transcribe, but cannot
+      // change provider endpoints or fire /api/stt/test: both would let any
+      // authenticated viewer redirect stored provider API keys to a host
+      // of its choosing.
+      sendSttError(response, 403, "该操作需要管理员令牌", "admin_required");
       return false;
     }
     if (typeof noteAuthSuccess === "function") noteAuthSuccess(source);
@@ -1014,7 +1022,11 @@ function createSttHttpHandler({
       return true;
     }
 
-    if (!verifyAuth(request, response)) return true;
+    const adminOnly =
+      (pathname === "/api/stt/config" && request.method === "PUT") ||
+      (pathname.startsWith("/api/stt/config/") && request.method === "DELETE") ||
+      (pathname === "/api/stt/test" && request.method === "POST");
+    if (!verifyAuth(request, response, { adminOnly })) return true;
 
     const accountId = accountIdOf();
     const source = requestSourceOf(request);

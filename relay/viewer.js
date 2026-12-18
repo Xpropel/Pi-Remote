@@ -14,7 +14,7 @@ const { PrefsStore, cleanPrefsSubset } = require("./prefs");
 const { attachCommon, keepalive } = require("./conn");
 const { PAIR_CODES_MAX, newPairCode, formatPairCode, normalizePairCode, pairCheckDigits, pairCheckDigitsV2, pairSourceBlocked, notePairFailure, requestSource, b64buf, authPayload, p256PubKey, verifyP256, cleanViewerPubKeys, adminPayload } = require("./pairing");
 const { ackTrackerOf, isAckFp } = require("./acktrack");
-const { commandTimeoutMs, MESSAGE_COMMANDS, DEVICE_COMMANDS, READONLY_DEVICE_COMMANDS, DIRECT_DEVICE_COMMANDS, FALLBACK_DEVICE_COMMANDS, DEVICE_OPERATION_COMMANDS, INACTIVE_SESSION_COMMANDS, DEVICE_ERRORS, HARNESS_BUSY, HARNESS_ARGS, COMMAND_RECONCILE_GRACE_MS, finishWaiter, settleEntry, armWaiter, pruneDedupe, dedupeKeyOf } = require("./commands");
+const { commandTimeoutMs, MESSAGE_COMMANDS, DEVICE_COMMANDS, READONLY_DEVICE_COMMANDS, ADMIN_ONLY_COMMANDS, DIRECT_DEVICE_COMMANDS, FALLBACK_DEVICE_COMMANDS, DEVICE_OPERATION_COMMANDS, INACTIVE_SESSION_COMMANDS, DEVICE_ERRORS, HARNESS_BUSY, HARNESS_ARGS, COMMAND_RECONCILE_GRACE_MS, finishWaiter, settleEntry, armWaiter, pruneDedupe, dedupeKeyOf } = require("./commands");
 const { MAX_DEVICE_NAME, UNREGISTERED_DEVICE, normPath, canonicalCwd, cwdAllowed, underRoots, boundAccount } = require("./devices");
 const { replaySessionArchives } = require("./sessionArchive");
 const { purgeSessions } = require("./purge");
@@ -258,6 +258,9 @@ function startViewerServer(config, rooms, store, relayContext, onListening, onEr
           "Content-Type": "application/json; charset=utf-8",
           "Cache-Control": "no-store",
           "Access-Control-Allow-Origin": "*",
+          "X-Content-Type-Options": "nosniff",
+          "X-Frame-Options": "DENY",
+          "Referrer-Policy": "no-referrer",
         });
         response.end(request.method === "HEAD" ? undefined : body);
         return;
@@ -287,7 +290,7 @@ function startViewerServer(config, rooms, store, relayContext, onListening, onEr
     if (typeof onError === "function") onError(socketError);
     else if (config.exitOnListenError !== false) process.exit(1);
   });
-  server.listen({ port: config.viewerPort, host: config.viewerHost || "0.0.0.0" }, () => {
+  server.listen({ port: config.viewerPort, host: config.viewerHost || "127.0.0.1" }, () => {
     const actualPort = server.address().port;
     relayContext.viewerPort = actualPort;
     log(`viewer channel listening on :${actualPort}`);
@@ -567,6 +570,8 @@ function startViewerServer(config, rooms, store, relayContext, onListening, onEr
     const deviceId = String(frame.deviceId).trim();
     const cmdName = String(frame.command || "");
     const commandArgs = frame.args && typeof frame.args === "object" ? frame.args : {};
+    // Host-mutating config/system commands require the admin gate on the device route too.
+    if (ADMIN_ONLY_COMMANDS.has(cmdName) && rejectAdminAny(socket, frame)) return;
     const accountId = viewerAccount();
     const deviceRecord = devices.get(deviceId);
     const dev = deviceRecord; // Anchor shape pinned by ui-sync.test.mjs for file-level command routing
@@ -1454,6 +1459,9 @@ function startViewerServer(config, rooms, store, relayContext, onListening, onEr
             const origId = frame.id ? String(frame.id) : null;
             if (!room) { send(socket, ackFrame(origId, false, { error: "Session not found", code: "no_room" }), config); return; }
             const roomCmdName = String(frame.command || "");
+            // Host-mutating config/system commands need adminToken/adminSig — a viewer token alone
+            // must not be able to rewrite settings.json or register an arbitrary MCP stdio command.
+            if (ADMIN_ONLY_COMMANDS.has(roomCmdName) && rejectAdminAny(socket, frame)) break;
             const cmdEnc = store.encInfo(room.id);
             if (cmdEnc) {
               if (!hasCap(socket, "crypto.content")) {

@@ -185,7 +185,7 @@ When an offline device is selected, its manifest is readable but cannot be opene
 ## 10. Non-Goals
 
 - Never move pi or model API calls to the cloud server.
-- Never use remote bash to launch pi. Bash remains disabled by `PI_REMOTE_ALLOW_BASH` and is unrelated to this feature.
+- Never use remote bash to launch pi. Bash (`PI_REMOTE_ALLOW_BASH`) and interactive shell (`PI_REMOTE_ALLOW_SHELL`) are off by default and unrelated to this feature.
 - **No auto-start on boot, no always-on daemon**: a connection window must be intentionally opened by a person — that is part of the security model (offline literally means "nobody is running the command").
 - Never delete sessions remotely, shut down machines, or reboot other devices from the web UI. ("Disconnect this device" is out of scope; `device_detach` is reserved only, see D6.)
 - No second user account system. Devices register via their own `.env`, not web "invite codes".

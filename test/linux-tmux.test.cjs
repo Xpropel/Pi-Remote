@@ -149,6 +149,7 @@ async function relayWithViewer(t, root) {
     quiet: true,
     exitOnListenError: false,
     localToken: "lt",
+    allowLegacyLocal: true,
     viewerToken: "vt",
     adminToken: ADMIN_TOKEN,
     persistTranscripts: false,

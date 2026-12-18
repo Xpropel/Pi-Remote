@@ -22,11 +22,12 @@ const MIN_TOKEN_LENGTH = 16;
 const DEFAULT_CONFIG = {
   localPort: 7001,
   viewerPort: 7002,
-  // Listen addresses: local defaults to loopback (extension/attach connect locally or via tunnel);
-  // set PI_REMOTE_LOCAL_HOST=0.0.0.0 explicitly to expose publicly. Viewer defaults to all interfaces
-  // for mobile access and can be narrowed via PI_REMOTE_VIEWER_HOST.
+  // Listen addresses: both channels default to loopback. Remote access goes via Tailscale
+  // (tailscale serve or an explicit Tailscale-IP bind) or a TLS reverse proxy; opening them on
+  // all interfaces requires explicitly setting PI_REMOTE_LOCAL_HOST / PI_REMOTE_VIEWER_HOST
+  // plus TLS and access controls.
   localHost: "127.0.0.1",
-  viewerHost: "0.0.0.0",
+  viewerHost: "127.0.0.1",
   // Default tokens are empty placeholders and must be configured explicitly via
   // PI_REMOTE_LOCAL_TOKEN / PI_REMOTE_VIEWER_TOKEN (> relay/config.json > default; config.json is gitignored).
   localToken: "",
@@ -92,8 +93,9 @@ const DEFAULT_CONFIG = {
   // used under Devices > Add controller to generate a QR code for mobile onboarding
   publicUrl: "",
   // -- device tokens (device.token) --
-  // During the compatibility period, shared localToken is still accepted (tagged legacy); PI_REMOTE_ALLOW_LEGACY_LOCAL=0 allows paired device tokens only
-  allowLegacyLocal: true,
+  // Shared localToken login during the compatibility period is off by default: only paired device tokens
+  // are accepted; legacy deployments explicitly set PI_REMOTE_ALLOW_LEGACY_LOCAL=1 or config.json allowLegacyLocal=true.
+  allowLegacyLocal: false,
   pairCodeTtlMs: PROTOCOL.limits.pairCodeTtlMs,
   // -- out-of-page notifications (R2-2 / P2-4b, orchestrator in relay/notify.js) --
   // Fixed fields (P4-1 preferences UI must bind to these exact fields):
@@ -302,8 +304,8 @@ function loadConfig(configPath = path.join(__dirname, "config.json")) {
   if (persistEnv != null && persistEnv !== "") config.persistTranscripts = persistEnv === "1" || /^true$/i.test(persistEnv);
   else config.persistTranscripts = !!config.persistTranscripts;
   const legacyEnv = process.env.PI_REMOTE_ALLOW_LEGACY_LOCAL;
-  if (legacyEnv != null && legacyEnv !== "") config.allowLegacyLocal = !(legacyEnv === "0" || /^false$/i.test(legacyEnv));
-  else config.allowLegacyLocal = config.allowLegacyLocal !== false;
+  if (legacyEnv != null && legacyEnv !== "") config.allowLegacyLocal = /^(1|true|on|yes)$/i.test(legacyEnv);
+  else config.allowLegacyLocal = config.allowLegacyLocal === true;
   // Out-of-page notifications: env overrides URL; event matrix accepts only boolean true for the three keys.
   // Any defined env var wins (C-5), including empty string to temporarily pause delivery without editing config.json.
   if (process.env.PI_REMOTE_NOTIFY_WEBHOOK_URL != null) config.notifyWebhookUrl = String(process.env.PI_REMOTE_NOTIFY_WEBHOOK_URL).trim();

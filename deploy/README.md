@@ -42,7 +42,7 @@ The local host only makes outbound connections: port `7001` accepts only `role=l
   To connect remotely to `7001`, pick one of these options:
   1. **SSH tunnel (recommended, no extra components)**: run `ssh -N -L 7001:127.0.0.1:7001 root@<your-server-ip>` locally, then set `PI_REMOTE_RELAY=ws://127.0.0.1:7001` in `.env`. Port `7001` does not need to be exposed publicly.
   2. **Reverse proxy + TLS**: use Caddy to terminate TLS automatically and proxy `wss://<domain>/local` to `127.0.0.1:7001`.
-- Port `7002` binds to all interfaces by default so phones can connect. **Over plaintext `ws`, `viewerToken` can be sniffed**, and anyone holding it can prompt a tool-enabled `pi` -- equivalent to remote execution. Use it only over a trusted LAN/tunnel, or put TLS in front of `7002`:
+- Port `7002` binds to `127.0.0.1` by default (set `PI_REMOTE_VIEWER_HOST` explicitly for phones/direct connects; **prefer the Tailscale setup below**). **Over plaintext `ws`, `viewerToken` can be sniffed**, and anyone holding it can prompt a tool-enabled `pi` -- equivalent to remote execution. Use it only over a trusted LAN/tunnel, or put TLS in front of `7002`:
 
 ```caddy
 # /etc/caddy/Caddyfile
@@ -57,7 +57,24 @@ The local host only makes outbound connections: port `7001` accepts only `role=l
 **Actual setting on the current deployment** (since 2026-10-09): devices connect to `IP:7001` over the public internet, so `/etc/pi-remote.env` explicitly sets `PI_REMOTE_LOCAL_HOST=0.0.0.0` -- an intentional override of the loopback default, restricted via `localToken` and security group rules. To revert to the default, switch the local host to an SSH tunnel (`PI_REMOTE_RELAY=ws://127.0.0.1:7001`) first, then remove that line from the env file.
 **Known pitfall**: changing only the code default without updating the server env file causes `7001` to listen only on loopback and leaves devices stuck reconnecting. After changing the bind address, always verify `ss -ltn | grep 7001` and confirm devices are online.
 
-### 1.2 Personal LAN Usage (TLS Context -- Not Required Here)
+### 1.2 Tailscale-only (recommended; no public ports needed)
+
+The link layer is WireGuard-encrypted, so the relay needs no TLS and no publicly open ports. Keep the relay listening on loopback and reverse-proxy the viewer port with `tailscale serve`, letting Tailscale terminate HTTPS (trusted certificates, works on mobile):
+
+```bash
+# relay side (both channels stay on their default loopback listeners)
+tailscale serve --bg https / http://127.0.0.1:7002
+
+# on this machine / other devices (same tailnet)
+# open the https://<machine>.<tailnet>.ts.net/ URL printed by tailscale serve
+```
+
+- The `7001` local channel listens on loopback by default and needs no exposure. To use the relay across machines, reach `127.0.0.1:7001` via a `tailscale serve` TCP forward or an SSH tunnel.
+- Do not set `PI_REMOTE_VIEWER_HOST` / `PI_REMOTE_LOCAL_HOST` to `0.0.0.0` (unless you have extra firewalling and TLS in place).
+- Do not enable `--tunnel` / `--share` (Cloudflare quick tunnel): traffic decrypts at the Cloudflare edge, a third-party-visible surface.
+- Also set `PI_REMOTE_DISABLE_SHELL=1` / leave `PI_REMOTE_ALLOW_BASH=0` (this version disables remote bash and interactive shell by default), and after pairing in the local `.env` remove the shared `PI_REMOTE_TOKEN` (the relay's `allowLegacyLocal` defaults off; only paired device tokens are accepted).
+
+### 1.3 Personal LAN Usage (TLS Context -- Not Required Here)
 
 - When the relay and phone/laptop share a trusted home LAN, `http://<lan-ip>:7002` works directly; however, plaintext `ws` exposes `viewerToken`, session contents, and remote commands to anyone sniffing the same Layer-2 network. Public Wi-Fi, shared housing networks, and untrusted routers should not be treated as trusted LANs.
 - LAN-only does not eliminate risk: `viewerToken` allows prompting a tool-enabled `pi`. Never port-forward `7002` on your router. For cross-network personal access, prefer WireGuard, Tailscale, or SSH tunneling so transport encryption is handled at the link layer with no relay/UI changes.

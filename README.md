@@ -177,8 +177,10 @@ For production server deployment (systemd, reverse proxy, token management, trou
 - **Separated credentials**: Local extension channel (7001) and viewer channel (7002) use distinct tokens (plus optional Ed25519 device key auth & QR pairing). Secrets and `.env` files are gitignored.
 - **Strict path jail & ephemeral-only file relay**: `get_file` is strictly confined to the session's `cwd` (blocking `..` traversal and symlink escapes). The relay's 5-minute file cache stays strictly in memory, is never written to disk, expires automatically after 5 minutes, and is completely bypassed for E2EE encrypted rooms.
 - **Connection gating**: A device is only reachable while its attach window / extension is running.
-- **Local shell toggles**: Remote bash and interactive PTY shell can be disabled locally via `PI_REMOTE_ALLOW_BASH=0` or `PI_REMOTE_DISABLE_SHELL=1`.
-- **Single-user self-hosted design**: Anyone holding your viewer token can interact with your sessions; always protect public access with a private network, Cloudflare Tunnel, or TLS reverse proxy.
+- **Secured-by-default listeners & auth**: Both relay channels bind `127.0.0.1` by default (expose via Tailscale / `tailscale serve` or an explicit host + TLS). Shared `localToken` login is off by default (`allowLegacyLocal: false`); devices authenticate with paired device tokens / Ed25519 keys.
+- **Local shell toggles**: Remote bash and the interactive PTY shell are disabled by default; enable them explicitly with `PI_REMOTE_ALLOW_BASH=1` / `PI_REMOTE_ALLOW_SHELL=1`. `PI_REMOTE_DISABLE_SHELL=1` force-disables both.
+- **Admin-gated host config**: `settings_set`, model provider writes, MCP server writes and host ops (update/restart) require `adminToken` / `adminSig`; a viewer token alone is rejected. STT provider config writes and `/api/stt/test` are admin-only too.
+- **Single-user self-hosted design**: Anyone holding your viewer token can interact with your sessions; always keep access on a private network (Tailscale / WireGuard) or a TLS reverse proxy, never a raw public port.
 
 ---
 

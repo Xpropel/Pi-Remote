@@ -281,6 +281,7 @@ test("E2E: plain pi profile auto-spawns attach --auto-background, brings device 
     quiet: true,
     exitOnListenError: false,
     localToken: LOCAL_TOKEN,
+    allowLegacyLocal: true,
     viewerToken: VIEWER_TOKEN,
     adminToken: ADMIN_TOKEN,
     perMessageDeflate: false,

@@ -38,7 +38,27 @@ export type CommandChannelOptions = {
   slackMs?: number
   /** Max wait for reconnect after disconnect before failing */
   graceMs?: number
+  /** 管理命令随帧携带的管理员令牌（relay 对 ADMIN_ONLY_COMMANDS 强制要求） */
+  getAdminToken?: () => string | null | undefined
 }
+
+/** 与 relay/commands.js 的 ADMIN_ONLY_COMMANDS 保持同一清单：这些命令随帧附带 adminToken。 */
+export const ADMIN_ONLY_COMMANDS: ReadonlySet<string> = new Set([
+  "settings_set",
+  "upsert_model_provider",
+  "delete_model_provider",
+  "upsert_provider_model",
+  "upsert_provider_models",
+  "delete_provider_model",
+  "upsert_mcp_server",
+  "toggle_mcp_server",
+  "delete_mcp_server",
+  "set_prevent_sleep",
+  "harness_restart",
+  "update_pi",
+  "restart_host",
+  "update_components",
+])
 
 const OPEN = 1
 
@@ -64,11 +84,19 @@ export class CommandChannel {
   private readonly acceptTimeoutMs: number
   private readonly slackMs: number
   private readonly graceMs: number
+  private readonly getAdminToken?: () => string | null | undefined
 
   constructor(opts: CommandChannelOptions = {}) {
     this.acceptTimeoutMs = opts.acceptTimeoutMs ?? 10000
     this.slackMs = opts.slackMs ?? 5000
     this.graceMs = opts.graceMs ?? 20000
+    this.getAdminToken = opts.getAdminToken
+  }
+
+  private adminTokenFieldOf(command: string): Record<string, string> {
+    if (!ADMIN_ONLY_COMMANDS.has(command)) return {}
+    const admin = String(this.getAdminToken?.() ?? "").trim()
+    return admin ? { adminToken: admin } : {}
   }
 
   get size(): number {
@@ -83,7 +111,7 @@ export class CommandChannel {
   /** Generic command (with dedupeKey, safe to resend). dedupeKey defaults to frame id; outbox replay passes item key */
   command(room: string, command: string, args?: Record<string, unknown>, lostMessage = t("Command did not respond"), dedupeKey?: string): Promise<unknown> {
     const id = this.nextId("c")
-    const frame = JSON.stringify({ type: "command", id, room, command, args: args ?? {}, dedupeKey: dedupeKey || id })
+    const frame = JSON.stringify({ type: "command", id, room, command, args: args ?? {}, dedupeKey: dedupeKey || id, ...this.adminTokenFieldOf(command) })
     return this.start(id, command, frame, true, lostMessage, null)
   }
 
@@ -94,7 +122,7 @@ export class CommandChannel {
    */
   deviceCommand(deviceId: string, command: string, args: Record<string, unknown> | undefined, deadlineMs: number, lostMessage: string): Promise<unknown> {
     const id = this.nextId("c")
-    const frame = JSON.stringify({ type: "command", id, deviceId, command, args: args ?? {}, dedupeKey: id })
+    const frame = JSON.stringify({ type: "command", id, deviceId, command, args: args ?? {}, dedupeKey: id, ...this.adminTokenFieldOf(command) })
     return this.start(id, command, frame, false, lostMessage, Date.now() + Math.max(0, deadlineMs))
   }
 

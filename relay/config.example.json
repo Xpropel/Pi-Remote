@@ -6,11 +6,11 @@
   "viewerToken": "change-me",
   "adminToken": "",
 
-  "_listen": "Listen addresses and ports. The local channel defaults to loopback (extension/attach connect locally or via tunnel); change localHost (or PI_REMOTE_LOCAL_HOST) explicitly to expose it publicly. The viewer channel defaults to all interfaces for mobile access and can be narrowed via PI_REMOTE_VIEWER_HOST. port=0 picks a random port (for tests).",
+  "_listen": "Listen addresses and ports. Both the local and viewer channels default to loopback; for remote access use Tailscale (tailscale serve or bind the Tailscale IP) or a TLS reverse proxy. Opening them on all interfaces requires explicitly setting PI_REMOTE_LOCAL_HOST / PI_REMOTE_VIEWER_HOST. port=0 picks a random port (for tests).",
   "localPort": 7001,
   "viewerPort": 7002,
   "localHost": "127.0.0.1",
-  "viewerHost": "0.0.0.0",
+  "viewerHost": "127.0.0.1",
 
   "_payload": "Frame limits and rate limiting. Viewer frames must be <= maxPayloadBytes (default 256KB) or the socket closes. The local channel allows up to localMaxPayloadBytes (full snapshots and large command_result frames can reach several MB). Viewers default to 20 msg/s with burst 60; authenticated local connections are unlimited. maxViewersPerRoom caps concurrent viewers per room.",
   "maxPayloadBytes": 262144,
@@ -58,11 +58,11 @@
   "webRoot": "",
   "exitOnListenError": true,
 
-  "_identity": "Account and identity. accountId: all devices, rooms, and session manifests on this relay register under this account (default admin; overridable via PI_REMOTE_RELAY_ACCOUNT), ignoring client-reported values; previously registered devices keep their original account. serverName: optional display name for the relay server in the sidebar footer (empty falls back to window.location.hostname). publicUrl: optional public base URL (e.g., https://your-domain or a temporary tunnel URL; overridable via PI_REMOTE_PUBLIC_URL), used to build the QR code under Devices > Add controller. allowLegacyLocal: accept shared localToken during the compatibility period (PI_REMOTE_ALLOW_LEGACY_LOCAL=0 requires paired device tokens only). pairCodeTtlMs: pairing code TTL.",
+  "_identity": "Account and identity. accountId: all devices, rooms, and session manifests on this relay register under this account (default admin; overridable via PI_REMOTE_RELAY_ACCOUNT), ignoring client-reported values; previously registered devices keep their original account. serverName: optional display name for the relay server in the sidebar footer (empty falls back to window.location.hostname). publicUrl: optional public base URL (e.g., https://your-domain or a temporary tunnel URL; overridable via PI_REMOTE_PUBLIC_URL), used to build the QR code under Devices > Add controller. allowLegacyLocal: keep accepting the shared localToken during the compatibility period (default false: only paired device tokens are accepted; set PI_REMOTE_ALLOW_LEGACY_LOCAL=1 for legacy deployments). pairCodeTtlMs: pairing code TTL.",
   "accountId": "admin",
   "serverName": "",
   "publicUrl": "",
-  "allowLegacyLocal": true,
+  "allowLegacyLocal": false,
   "pairCodeTtlMs": 600000,
 
   "_quiet": "quiet=true silences routine relay logs (keeping console.error warnings); leave off while troubleshooting.",

@@ -227,7 +227,7 @@ New: harness_start{cwd} ──▶ New sessionId room comes online (correlated by
 |---|---|---|
 | `windowMaxHours` | 12 | `attach` command (`--max-hours`) |
 | `harnessStartTimeoutMs` | 10000 | relay |
-| `localHost` / `viewerHost` | `127.0.0.1` / `0.0.0.0` | relay (7001 listens on loopback by default; public exposure requires explicit config) |
+| `localHost` / `viewerHost` | `127.0.0.1` / `127.0.0.1` | relay (both channels listen on loopback by default; public exposure requires explicit config) |
 | `roomIdleEvictMs` / `storeIdleEvictMs` | 6h / 30min | relay (aligns offline room body retention with list visibility) |
 | `sessionOnlineWatchMs` (frontend watch window) | 60000 | frontend |
 | `maxSessionsListed` | 200 | relay (`session_list` truncation) |

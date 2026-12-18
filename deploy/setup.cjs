@@ -109,7 +109,7 @@ function buildLocalRelayConfig({ root = ROOT, hostname = os.hostname(), randomBy
     localPort: 7001,
     viewerPort: 7002,
     localHost: "127.0.0.1",
-    viewerHost: "0.0.0.0",
+    viewerHost: "127.0.0.1",
     localToken,
     viewerToken,
     adminToken,

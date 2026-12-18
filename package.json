@@ -23,7 +23,7 @@
     "test:i18n": "node --test test/i18n.test.mjs"
   },
   "dependencies": {
-    "ws": "^8.18.0"
+    "ws": "^8.23.0"
   },
   "devDependencies": {
     "jiti": "^2.7.0"
