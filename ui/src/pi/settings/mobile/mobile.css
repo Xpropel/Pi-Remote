@@ -2836,3 +2836,116 @@
   line-height: 1.45;
   text-align: center;
 }
+
+/* ---------------- Smoky obsidian ChatGPT-mobile harmony ---------------- */
+/* Only literal color allowed in this file is --sm-usage-clay; all values below use black/white/transparent/tokens. */
+
+[data-pi-settings-mobile][data-pi-theme="dark"] {
+  background-color: color-mix(in srgb, black 93%, white);
+  background-image:
+    radial-gradient(62% 36% at 10% 34%, color-mix(in srgb, white 5.5%, transparent) 0%, transparent 72%),
+    radial-gradient(56% 32% at 86% 14%, color-mix(in srgb, white 4%, transparent) 0%, transparent 70%),
+    radial-gradient(64% 40% at 24% 84%, color-mix(in srgb, white 3.5%, transparent) 0%, transparent 72%);
+  background-repeat: no-repeat;
+}
+
+[data-pi-settings-mobile][data-pi-theme="light"] {
+  background-color: color-mix(in srgb, var(--st-rail-bg) 72%, white);
+  background-image:
+    radial-gradient(60% 34% at 10% 24%, color-mix(in srgb, var(--st-text-1) 3.5%, transparent) 0%, transparent 72%),
+    radial-gradient(56% 32% at 86% 14%, color-mix(in srgb, white 88%, transparent) 0%, transparent 70%);
+  background-repeat: no-repeat;
+}
+
+[data-pi-settings-mobile] .sm-topbar {
+  border-bottom: 0;
+  background: transparent;
+  -webkit-backdrop-filter: blur(22px) saturate(1.3);
+  backdrop-filter: blur(22px) saturate(1.3);
+}
+
+[data-pi-settings-mobile] .sm-card,
+[data-pi-settings-mobile] .sm-stat,
+[data-pi-settings-mobile] .sm-nav-card {
+  border: 0;
+  border-radius: 18px;
+  corner-shape: squircle;
+}
+
+[data-pi-settings-mobile][data-pi-theme="dark"] .sm-card,
+[data-pi-settings-mobile][data-pi-theme="dark"] .sm-stat,
+[data-pi-settings-mobile][data-pi-theme="dark"] .sm-nav-card {
+  background: color-mix(in srgb, white 6.5%, transparent);
+  box-shadow: inset 0 0.75px 0 color-mix(in srgb, white 7%, transparent);
+}
+
+[data-pi-settings-mobile][data-pi-theme="light"] .sm-card,
+[data-pi-settings-mobile][data-pi-theme="light"] .sm-stat,
+[data-pi-settings-mobile][data-pi-theme="light"] .sm-nav-card {
+  background: white;
+  box-shadow:
+    inset 0 0 0 0.5px color-mix(in srgb, black 5%, transparent),
+    0 6px 20px -12px color-mix(in srgb, black 12%, transparent);
+}
+
+[data-pi-settings-mobile] .sm-nav-card.is-on {
+  box-shadow: inset 0 0 0 1.5px var(--st-selected-ring);
+}
+
+[data-pi-settings-mobile] .sm-card > * + *,
+[data-pi-settings-mobile] .sm-option + .sm-option {
+  border-top-color: color-mix(in srgb, var(--st-hairline) 65%, transparent);
+}
+
+[data-pi-settings-mobile] .sm-index-card .sm-row-leading {
+  background: color-mix(in srgb, var(--st-text-1) 6%, transparent);
+  color: var(--st-text-1);
+}
+
+[data-pi-settings-mobile] .sm-index-icon,
+[data-pi-settings-mobile] .sm-index-card .sm-row-leading .settings-icon {
+  color: var(--st-text-1);
+}
+
+[data-pi-settings-mobile] .sm-usage-controls {
+  padding: 0;
+  border: 0;
+  background: transparent;
+}
+
+[data-pi-settings-mobile] .sm-device-action,
+[data-pi-settings-mobile] .sm-clear-button {
+  box-shadow: none;
+  background-color: color-mix(in srgb, var(--st-text-1) 8%, transparent);
+}
+
+[data-pi-settings-mobile] .sm-device-action.is-primary {
+  box-shadow: none;
+  background-color: var(--st-text-1);
+  color: var(--st-page-bg);
+}
+
+[data-pi-settings-mobile] .sm-segmented {
+  background: color-mix(in srgb, var(--st-text-1) 6%, transparent);
+}
+
+[data-pi-settings-mobile] .sm-segment.is-on {
+  box-shadow: inset 0 0 0 0.5px color-mix(in srgb, var(--st-text-1) 10%, transparent);
+}
+
+[data-pi-settings-mobile][data-pi-theme="dark"] .sm-segment.is-on {
+  box-shadow: inset 0 0.75px 0 color-mix(in srgb, white 10%, transparent);
+}
+
+[data-pi-settings-mobile] .settings-modal {
+  border: 0;
+  border-radius: 22px;
+  corner-shape: squircle;
+}
+
+[data-pi-settings-mobile][data-pi-theme="dark"] .settings-modal {
+  background: color-mix(in srgb, black 88%, white);
+  box-shadow:
+    inset 0 0.75px 0 color-mix(in srgb, white 10%, transparent),
+    0 24px 60px color-mix(in srgb, black 55%, transparent);
+}

@@ -1,0 +1,568 @@
+/**
+ * Comprehensive ChatGPT-inspired iOS 26 (Liquid Glass) design layer for Pi-Remote.
+ *
+ * Scoped strictly to `:root[data-pi-platform="ios"]` (set by PiApp when running
+ * inside the native Capacitor iOS WKWebView) so Desktop Web and Android remain
+ * untouched while every iOS screen — Home, Drawer, Search, Inbox, Chat, Composer,
+ * Code/Terminal/Approval cards, Sheets/Dialogs, Device Hub, Login, Connecting, and
+ * all 13 Mobile Settings pages — shares one cohesive atmospheric glass aesthetic.
+ */
+
+/* ---------- 1. Semantic atmospheric tokens (Dark default + Light) ---------- */
+:root[data-pi-platform="ios"],
+:root[data-pi-platform="ios"][data-pi-theme="dark"] {
+  --ios-ambient-bg: #111111;
+  --ios-ambient-clouds:
+    radial-gradient(72% 44% at 8% 42%, rgba(84, 96, 90, 0.23) 0%, rgba(84, 96, 90, 0.08) 40%, transparent 78%),
+    radial-gradient(66% 42% at 86% 18%, rgba(255, 255, 255, 0.046) 0%, rgba(255, 255, 255, 0.014) 42%, transparent 78%),
+    radial-gradient(74% 46% at 24% 82%, rgba(124, 130, 128, 0.14) 0%, rgba(124, 130, 128, 0.04) 44%, transparent 78%),
+    radial-gradient(60% 38% at 52% 52%, rgba(255, 255, 255, 0.036) 0%, transparent 74%);
+  --ios-azure: #00a6f0;
+  --ios-azure-hover: #0db0fa;
+  --ios-azure-glow:
+    inset 0 0.75px 0 rgba(255, 255, 255, 0.3),
+    0 12px 30px -8px rgba(0, 166, 240, 0.5),
+    0 2px 10px rgba(0, 0, 0, 0.38);
+  --ios-glass-bg: rgba(54, 56, 60, 0.44);
+  --ios-glass-strong: rgba(34, 36, 40, 0.72);
+  --ios-glass-card: rgba(30, 31, 35, 0.62);
+  --ios-glass-chip: rgba(255, 255, 255, 0.085);
+  --ios-glass-chip-active: rgba(255, 255, 255, 0.14);
+  --ios-glass-border: rgba(255, 255, 255, 0.14);
+  --ios-glass-hairline: rgba(255, 255, 255, 0.085);
+  --ios-glass-shadow:
+    inset 0 0.75px 0 rgba(255, 255, 255, 0.2),
+    inset 0 -0.5px 0 rgba(255, 255, 255, 0.05),
+    0 12px 32px rgba(0, 0, 0, 0.46);
+  --ios-sheet-bg: rgba(26, 27, 30, 0.86);
+  --ios-user-bubble-bg: rgba(44, 46, 51, 0.78);
+  --ios-user-bubble-border: rgba(255, 255, 255, 0.09);
+  --ios-user-bubble-shadow:
+    inset 0 0.5px 0 rgba(255, 255, 255, 0.1),
+    0 6px 20px -8px rgba(0, 0, 0, 0.55);
+  --ios-code-bg: rgba(18, 19, 22, 0.82);
+  --ios-scrim-fade: linear-gradient(
+    to top,
+    var(--ios-ambient-bg) 0%,
+    rgba(17, 17, 17, 0.88) 46%,
+    rgba(17, 17, 17, 0.28) 78%,
+    transparent 100%
+  );
+  --ios-blur: blur(30px) saturate(1.45);
+  --ios-blur-strong: blur(36px) saturate(1.55);
+  --ios-overlay-mask: rgba(0, 0, 0, 0.52);
+
+  /* Align shared Pi tokens on iOS Dark so kit primitives inherit seamlessly */
+  --cw-bg: #111111;
+  --cw-surface: #1c1d20;
+  --cw-user-bubble: #2c2e33;
+  --cw-code-bg: #151619;
+  --cw-pi-canvas: #111111;
+  --cw-pi-accent: #00a6f0;
+  --cw-pi-accent-hover: #14b3fa;
+  --cw-pi-accent-fg: #ffffff;
+  --cw-pi-accent-text: #45c2ff;
+  --cw-pi-accent-soft: rgba(0, 166, 240, 0.16);
+  --cw-pi-accent-soft-strong: rgba(0, 166, 240, 0.24);
+  --cw-pi-accent-border: rgba(0, 166, 240, 0.36);
+  --cw-pi-sticky-bg: rgba(17, 17, 17, 0.72);
+  --cw-pi-hairline: rgba(255, 255, 255, 0.085);
+  --cw-pi-hairline-strong: rgba(255, 255, 255, 0.14);
+}
+
+:root[data-pi-platform="ios"][data-pi-theme="light"] {
+  --ios-ambient-bg: #f5f6f8;
+  --ios-ambient-clouds:
+    radial-gradient(64% 40% at 10% 38%, rgba(154, 178, 204, 0.22) 0%, transparent 72%),
+    radial-gradient(58% 36% at 86% 18%, rgba(255, 255, 255, 0.94) 0%, transparent 70%),
+    radial-gradient(64% 40% at 24% 82%, rgba(176, 192, 210, 0.18) 0%, transparent 72%);
+  --ios-azure: #0095e8;
+  --ios-azure-hover: #05a1f7;
+  --ios-azure-glow:
+    inset 0 0.75px 0 rgba(255, 255, 255, 0.34),
+    0 12px 26px -8px rgba(0, 149, 232, 0.45),
+    0 2px 8px rgba(0, 0, 0, 0.09);
+  --ios-glass-bg: rgba(255, 255, 255, 0.72);
+  --ios-glass-strong: rgba(255, 255, 255, 0.84);
+  --ios-glass-card: rgba(255, 255, 255, 0.78);
+  --ios-glass-chip: rgba(15, 23, 42, 0.055);
+  --ios-glass-chip-active: rgba(15, 23, 42, 0.1);
+  --ios-glass-border: rgba(15, 23, 42, 0.08);
+  --ios-glass-hairline: rgba(15, 23, 42, 0.065);
+  --ios-glass-shadow:
+    inset 0 0.75px 0 rgba(255, 255, 255, 0.96),
+    0 10px 28px -8px rgba(15, 23, 42, 0.14);
+  --ios-sheet-bg: rgba(248, 249, 252, 0.9);
+  --ios-user-bubble-bg: rgba(255, 255, 255, 0.92);
+  --ios-user-bubble-border: rgba(15, 23, 42, 0.075);
+  --ios-user-bubble-shadow:
+    inset 0 0.5px 0 rgba(255, 255, 255, 0.95),
+    0 4px 16px -6px rgba(15, 23, 42, 0.08);
+  --ios-code-bg: rgba(255, 255, 255, 0.88);
+  --ios-scrim-fade: linear-gradient(
+    to top,
+    var(--ios-ambient-bg) 0%,
+    rgba(245, 246, 248, 0.88) 46%,
+    rgba(245, 246, 248, 0.28) 78%,
+    transparent 100%
+  );
+  --ios-overlay-mask: rgba(15, 23, 42, 0.28);
+
+  --cw-bg: #f5f6f8;
+  --cw-surface: #ffffff;
+  --cw-user-bubble: #ffffff;
+  --cw-code-bg: #fafbfc;
+  --cw-pi-canvas: #f5f6f8;
+  --cw-pi-accent: #0095e8;
+  --cw-pi-accent-hover: #05a1f7;
+  --cw-pi-accent-fg: #ffffff;
+  --cw-pi-accent-text: #0074b8;
+  --cw-pi-accent-soft: rgba(0, 149, 232, 0.1);
+  --cw-pi-accent-soft-strong: rgba(0, 149, 232, 0.16);
+  --cw-pi-accent-border: rgba(0, 149, 232, 0.28);
+  --cw-pi-sticky-bg: rgba(245, 246, 248, 0.78);
+  --cw-pi-hairline: rgba(15, 23, 42, 0.075);
+  --cw-pi-hairline-strong: rgba(15, 23, 42, 0.12);
+}
+
+/* Native touch polish: zero Safari grey flash anywhere on iOS */
+:root[data-pi-platform="ios"] button,
+:root[data-pi-platform="ios"] a,
+:root[data-pi-platform="ios"] [role="button"] {
+  -webkit-tap-highlight-color: transparent;
+}
+
+/* ---------- 2. Full-bleed atmospheric shells (Login, Connecting, Hub, Chat, New, Pane) ---------- */
+:root[data-pi-platform="ios"] [data-pi-shell="phone"],
+:root[data-pi-platform="ios"] .pi-hub-surface {
+  background-color: var(--ios-ambient-bg);
+  background-image: var(--ios-ambient-clouds);
+  background-repeat: no-repeat;
+}
+
+/* Frosted glass circular navigation buttons on pushed / chat / inbox / search top bars */
+:root[data-pi-platform="ios"] .pi-mobile .pm-topbar[data-pi-topbar]:not([data-variant="home"]) {
+  background: color-mix(in srgb, var(--ios-ambient-bg) 68%, transparent);
+  -webkit-backdrop-filter: var(--ios-blur);
+  backdrop-filter: var(--ios-blur);
+  box-shadow: inset 0 -0.5px 0 var(--ios-glass-hairline);
+}
+:root[data-pi-platform="ios"] .pi-mobile .pm-topbar:not([data-variant="home"]) .pm-icon-btn,
+:root[data-pi-platform="ios"] .pi-mobile .pm-search-bar .pm-icon-btn {
+  width: 36px;
+  height: 36px;
+  border-radius: 999px;
+  corner-shape: round;
+  background: var(--ios-glass-chip);
+  box-shadow: inset 0 0.5px 0 var(--ios-glass-border);
+  -webkit-backdrop-filter: blur(18px) saturate(1.3);
+  backdrop-filter: blur(18px) saturate(1.3);
+  transition: background-color 140ms ease, transform 120ms cubic-bezier(0.32, 0.72, 0, 1);
+}
+:root[data-pi-platform="ios"] .pi-mobile .pm-topbar:not([data-variant="home"]) .pm-icon-btn:active,
+:root[data-pi-platform="ios"] .pi-mobile .pm-search-bar .pm-icon-btn:active {
+  background: var(--ios-glass-chip-active);
+  transform: scale(0.92);
+}
+:root[data-pi-platform="ios"] .pi-mobile .pm-topbar-actions {
+  gap: 8px;
+}
+
+/* Keep pushed PiTopBar pages (New session / Terminal / Changes / Files / Opening) equally frosted */
+:root[data-pi-platform="ios"] [data-pi-shell="phone"] > [data-pi-topbar] {
+  background: color-mix(in srgb, var(--ios-ambient-bg) 68%, transparent);
+  -webkit-backdrop-filter: var(--ios-blur);
+  backdrop-filter: var(--ios-blur);
+  border-bottom-color: var(--ios-glass-hairline);
+}
+:root[data-pi-platform="ios"] [data-pi-shell="phone"] [data-pi-topbar="phone-page"] {
+  padding-left: 12px;
+  padding-right: 12px;
+}
+:root[data-pi-platform="ios"] [data-pi-shell="phone"] [data-pi-topbar="phone-page"] button {
+  width: 36px;
+  height: 36px;
+  border-radius: 999px;
+  corner-shape: round;
+  background: var(--ios-glass-chip);
+  box-shadow: inset 0 0.5px 0 var(--ios-glass-border);
+  -webkit-backdrop-filter: blur(18px) saturate(1.3);
+  backdrop-filter: blur(18px) saturate(1.3);
+}
+
+/* ---------- 3. Home, Folders, Search & Inbox glass refinements ---------- */
+:root[data-pi-platform="ios"] .pm-nav-row:not(.pm-nav-row-quiet) {
+  background: var(--ios-glass-bg);
+  box-shadow: var(--ios-glass-shadow), inset 0 0 0 0.75px var(--ios-glass-border);
+  -webkit-backdrop-filter: var(--ios-blur);
+  backdrop-filter: var(--ios-blur);
+  border-radius: 999px;
+  corner-shape: round;
+}
+:root[data-pi-platform="ios"] .pm-home-inbox-pill {
+  width: calc(100% - 40px);
+  margin: 0 20px 22px;
+  padding: 0 14px 0 16px;
+}
+:root[data-pi-platform="ios"] .pm-home-folders .pm-swipe + .pm-swipe::before {
+  background: var(--ios-glass-hairline);
+}
+:root[data-pi-platform="ios"] .pm-home-folders .pm-swipe-row {
+  background: transparent;
+}
+:root[data-pi-platform="ios"] .pm-home-folders .pm-swipe[data-dragging] .pm-swipe-row,
+:root[data-pi-platform="ios"] .pm-home-folders .pm-swipe[data-open] .pm-swipe-row {
+  background: var(--ios-ambient-bg);
+}
+
+:root[data-pi-platform="ios"] .pm-device-menu {
+  background: var(--ios-sheet-bg);
+  border: 0.75px solid var(--ios-glass-border);
+  border-radius: 24px;
+  -webkit-backdrop-filter: var(--ios-blur-strong);
+  backdrop-filter: var(--ios-blur-strong);
+  box-shadow: var(--ios-glass-shadow);
+  animation: ios-glass-pop 180ms cubic-bezier(0.22, 1, 0.36, 1) both;
+}
+
+@keyframes ios-glass-pop {
+  from {
+    opacity: 0;
+    transform: translateY(-6px) scale(0.96);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0) scale(1);
+  }
+}
+
+/* Search page: floating full-pill search bar + borderless airy result rows */
+:root[data-pi-platform="ios"] .pm-search-field {
+  height: 40px;
+  padding: 0 14px;
+  border-radius: 999px;
+  corner-shape: round;
+  background: var(--ios-glass-bg);
+  box-shadow: inset 0 0.75px 0 rgba(255, 255, 255, 0.16), inset 0 0 0 0.75px var(--ios-glass-border);
+  -webkit-backdrop-filter: var(--ios-blur);
+  backdrop-filter: var(--ios-blur);
+}
+:root[data-pi-platform="ios"] .pm-search-row {
+  border-bottom-color: var(--ios-glass-hairline);
+  transition: background-color 140ms ease;
+}
+
+/* Pending inbox: translucent glass grouped cards + pill Allow / Deny actions */
+:root[data-pi-platform="ios"] .pm-inbox-group {
+  margin-top: 16px;
+}
+:root[data-pi-platform="ios"] .pm-inbox-row {
+  margin: 8px 16px 0;
+  border: 0.75px solid var(--ios-glass-border);
+  border-radius: 20px;
+  background: var(--ios-glass-card);
+  -webkit-backdrop-filter: var(--ios-blur);
+  backdrop-filter: var(--ios-blur);
+  box-shadow: inset 0 0.5px 0 var(--ios-glass-hairline);
+  overflow: hidden;
+}
+:root[data-pi-platform="ios"] .pm-inbox-btn {
+  border-radius: 999px;
+}
+:root[data-pi-platform="ios"] .pm-inbox-btn[data-primary] {
+  background: var(--ios-azure);
+  color: #ffffff;
+  border-color: transparent;
+  box-shadow: var(--ios-azure-glow);
+}
+
+/* Long-press preview card */
+:root[data-pi-platform="ios"] .pm-card-layer {
+  background: var(--ios-overlay-mask);
+  -webkit-backdrop-filter: blur(8px);
+  backdrop-filter: blur(8px);
+}
+:root[data-pi-platform="ios"] .pm-longpress-card {
+  border-radius: 24px;
+  border-color: var(--ios-glass-border);
+  background: var(--ios-sheet-bg);
+  -webkit-backdrop-filter: var(--ios-blur-strong);
+  backdrop-filter: var(--ios-blur-strong);
+  box-shadow: var(--ios-glass-shadow);
+}
+
+/* ---------- 4. Chat transcript, user bubbles, code/terminal & approval cards ---------- */
+:root[data-pi-platform="ios"] .pm-session-host [data-pi-shell="phone"][data-pi-page="chat"] {
+  background: transparent;
+}
+:root[data-pi-platform="ios"] [data-pi-part="transcript"][data-variant="phone"] {
+  padding-top: 8px;
+  padding-bottom: 20px;
+}
+
+/* User message bubble: elevated rounded pill card (ChatGPT iOS feel) */
+:root[data-pi-platform="ios"] [data-pi-part="user-turn"] > :first-child {
+  border-radius: 22px;
+  border: 0.75px solid var(--ios-user-bubble-border);
+  background: var(--ios-user-bubble-bg);
+  box-shadow: var(--ios-user-bubble-shadow);
+  padding: 11px 16px;
+  -webkit-backdrop-filter: blur(18px) saturate(1.3);
+  backdrop-filter: blur(18px) saturate(1.3);
+}
+
+/* Code blocks, terminal cards, diff cards, and approval cards: frosted obsidian / pearl surfaces */
+:root[data-pi-platform="ios"] [data-pi-part="code-block"],
+:root[data-pi-platform="ios"] [data-pi-part="terminal-card"],
+:root[data-pi-platform="ios"] [data-pi-part="diff-card"] {
+  border-radius: 18px;
+  border-color: var(--ios-glass-border);
+  background: var(--ios-code-bg);
+  box-shadow: inset 0 0.5px 0 var(--ios-glass-hairline);
+}
+:root[data-pi-platform="ios"] [data-pi-part="approval-card"] {
+  border-radius: 24px;
+  border: 0.75px solid var(--ios-glass-border);
+  background: var(--ios-sheet-bg);
+  -webkit-backdrop-filter: var(--ios-blur-strong);
+  backdrop-filter: var(--ios-blur-strong);
+  box-shadow: var(--ios-glass-shadow);
+}
+:root[data-pi-platform="ios"] [data-pi-part="approval-card"] [role="radio"],
+:root[data-pi-platform="ios"] [data-pi-part="approval-card"] [role="checkbox"],
+:root[data-pi-platform="ios"] [data-pi-part="approval-card"] .rounded-\(--cw-radius-button\) {
+  border-radius: 14px;
+  background: var(--ios-glass-chip);
+  border-color: var(--ios-glass-border);
+}
+
+/* ---------- 5. Signature Floating Liquid Glass Composer Dock ---------- */
+:root[data-pi-platform="ios"] [data-pi-shell="phone"][data-pi-page="chat"] > [data-pi-dock] {
+  position: relative;
+  background: transparent;
+}
+:root[data-pi-platform="ios"] [data-pi-shell="phone"][data-pi-page="chat"] > [data-pi-dock]::before {
+  content: "";
+  position: absolute;
+  inset: -28px 0 0;
+  background: var(--ios-scrim-fade);
+  pointer-events: none;
+  z-index: 0;
+}
+:root[data-pi-platform="ios"] [data-pi-shell="phone"][data-pi-page="chat"] > [data-pi-dock] > * {
+  position: relative;
+  z-index: 1;
+}
+
+/* Composer pill (single-line) & rounded card (multi-line) */
+:root[data-pi-platform="ios"] [data-slot="pi-follow-up-composer"] {
+  border: 0.75px solid var(--ios-glass-border);
+  background: var(--ios-glass-strong);
+  -webkit-backdrop-filter: var(--ios-blur-strong);
+  backdrop-filter: var(--ios-blur-strong);
+  box-shadow: var(--ios-glass-shadow);
+  transition: border-radius 180ms cubic-bezier(0.32, 0.72, 0, 1), border-color 150ms ease, box-shadow 180ms ease;
+}
+:root[data-pi-platform="ios"] [data-slot="pi-follow-up-composer"][data-layered="false"] {
+  border-radius: 999px;
+  corner-shape: round;
+}
+:root[data-pi-platform="ios"] [data-slot="pi-follow-up-composer"][data-layered="true"] {
+  border-radius: 26px;
+}
+/* New session empty composer & selectors — match ChatGPT iOS glass world */
+:root[data-pi-platform="ios"] [data-slot="pi-empty-box"] {
+  border-radius: 26px;
+  border: 0.75px solid var(--ios-glass-border);
+  background: var(--ios-glass-strong);
+  -webkit-backdrop-filter: var(--ios-blur-strong);
+  backdrop-filter: var(--ios-blur-strong);
+  box-shadow: var(--ios-glass-shadow);
+}
+:root[data-pi-platform="ios"] [data-cw-id="pi-new-device"],
+:root[data-pi-platform="ios"] [data-cw-id="pi-new-folder"] {
+  border-radius: 999px;
+  corner-shape: round;
+  background: var(--ios-glass-chip);
+  border: 0.5px solid var(--ios-glass-border);
+  -webkit-backdrop-filter: blur(20px) saturate(1.35);
+  backdrop-filter: blur(20px) saturate(1.35);
+}
+:root[data-pi-platform="ios"] [data-cw-id="pi-new-plus"] {
+  background: var(--ios-glass-chip);
+  border: 0.5px solid var(--ios-glass-hairline);
+}
+:root[data-pi-platform="ios"] [data-cw-id="pi-new-send"] {
+  background: var(--ios-azure);
+  color: #ffffff;
+  box-shadow: var(--ios-azure-glow);
+}
+:root[data-pi-platform="ios"] [data-slot="pi-follow-up-composer"]:focus-within {
+  border-color: color-mix(in srgb, var(--ios-azure) 42%, var(--ios-glass-border));
+  box-shadow:
+    inset 0 0.75px 0 rgba(255, 255, 255, 0.22),
+    0 0 0 3px color-mix(in srgb, var(--ios-azure) 14%, transparent),
+    0 14px 36px rgba(0, 0, 0, 0.44);
+}
+:root[data-pi-platform="ios"][data-pi-theme="light"] [data-slot="pi-follow-up-composer"]:focus-within {
+  box-shadow:
+    inset 0 0.75px 0 rgba(255, 255, 255, 0.96),
+    0 0 0 3px color-mix(in srgb, var(--ios-azure) 14%, transparent),
+    0 14px 32px -8px rgba(15, 23, 42, 0.16);
+}
+
+/* Composer + button, model chip, voice mic & vibrant Azure send circle */
+:root[data-pi-platform="ios"] [data-cw-id="pi-composer-plus"],
+:root[data-pi-platform="ios"] [data-cw-id="pi-composer-model"] {
+  background: var(--ios-glass-chip);
+  border: 0.5px solid var(--ios-glass-hairline);
+}
+:root[data-pi-platform="ios"] [data-cw-id="pi-composer-send"] {
+  background: var(--ios-azure);
+  color: #ffffff;
+  box-shadow: var(--ios-azure-glow);
+}
+:root[data-pi-platform="ios"] [data-cw-id="pi-composer-send"]:active {
+  background: var(--ios-azure-hover);
+  transform: scale(0.93);
+}
+:root[data-pi-platform="ios"] [data-slot="pi-tray"] button {
+  background: var(--ios-glass-bg);
+  border: 0.5px solid var(--ios-glass-border);
+  border-radius: 999px;
+  -webkit-backdrop-filter: blur(22px) saturate(1.4);
+  backdrop-filter: blur(22px) saturate(1.4);
+  box-shadow: inset 0 0.5px 0 var(--ios-glass-hairline);
+}
+:root[data-pi-platform="ios"] [data-pi-composer-popover] {
+  border-radius: 22px;
+  border: 0.75px solid var(--ios-glass-border);
+  background: var(--ios-sheet-bg);
+  -webkit-backdrop-filter: var(--ios-blur-strong);
+  backdrop-filter: var(--ios-blur-strong);
+  box-shadow: var(--ios-glass-shadow);
+}
+
+/* ---------- 6. Bottom Sheets, Dialogs & Popover Menus ---------- */
+:root[data-pi-platform="ios"] [data-pi-sheet-backdrop],
+:root[data-pi-platform="ios"] [data-pi-overlay-layer] > div[aria-hidden],
+:root[data-pi-platform="ios"] [data-pi-dialog] > div[aria-hidden] {
+  background: var(--ios-overlay-mask);
+  -webkit-backdrop-filter: blur(8px);
+  backdrop-filter: blur(8px);
+}
+:root[data-pi-platform="ios"] [data-pi-sheet-card] {
+  border-top-left-radius: 28px;
+  border-top-right-radius: 28px;
+  border-top: 0.75px solid var(--ios-glass-border);
+  background: var(--ios-sheet-bg);
+  -webkit-backdrop-filter: var(--ios-blur-strong);
+  backdrop-filter: var(--ios-blur-strong);
+  box-shadow: var(--ios-glass-shadow);
+}
+:root[data-pi-platform="ios"] [data-pi-dialog] [role="dialog"] {
+  border-radius: 24px;
+  border: 0.75px solid var(--ios-glass-border);
+  background: var(--ios-sheet-bg);
+  -webkit-backdrop-filter: var(--ios-blur-strong);
+  backdrop-filter: var(--ios-blur-strong);
+  box-shadow: var(--ios-glass-shadow);
+}
+
+/* ---------- 7. Login Card, Connecting Stage & Device Hub ---------- */
+:root[data-pi-platform="ios"] [data-pi-login-card] {
+  border-radius: 28px;
+  border: 0.75px solid var(--ios-glass-border);
+  background: var(--ios-glass-card);
+  -webkit-backdrop-filter: var(--ios-blur-strong);
+  backdrop-filter: var(--ios-blur-strong);
+  box-shadow: var(--ios-glass-shadow);
+}
+:root[data-pi-platform="ios"] [data-pi-login-card] button[type="submit"],
+:root[data-pi-platform="ios"] [data-pi-hub-action="workspace"],
+:root[data-pi-platform="ios"] [data-pi-hub-action="pair"] {
+  border-radius: 999px;
+}
+:root[data-pi-platform="ios"] [data-pi-login-card] button[type="submit"]:not(:disabled) {
+  background: var(--ios-azure) !important;
+  color: #ffffff !important;
+  box-shadow: var(--ios-azure-glow);
+}
+:root[data-pi-platform="ios"] [data-cw-id="pi-login-paste-link"],
+:root[data-pi-platform="ios"] [data-cw-id="pi-login-scan-qr"] {
+  border-radius: 999px;
+  border-color: var(--ios-glass-border);
+  background: var(--ios-glass-chip);
+}
+:root[data-pi-platform="ios"] [data-cw-id="pi-login-server-input"],
+:root[data-pi-platform="ios"] [data-pi-token-field] {
+  border-radius: 16px;
+  background: var(--ios-glass-chip);
+  border-color: var(--ios-glass-border);
+}
+
+/* ---------- 8. Mobile Settings (all 13 pages) — Frosted Inset Grouped Glass ---------- */
+:root[data-pi-platform="ios"] [data-pi-settings-mobile] {
+  --st-page-bg: var(--ios-ambient-bg);
+  --st-rail-bg: color-mix(in srgb, var(--ios-ambient-bg) 68%, transparent);
+  --st-card-bg: var(--ios-glass-card);
+  --st-card-border: var(--ios-glass-border);
+  --st-divider: var(--ios-glass-hairline);
+  --st-hairline: var(--ios-glass-hairline);
+  --st-backdrop: var(--ios-blur);
+  --st-menu-bg: var(--ios-sheet-bg);
+  --st-radius-card: 20px;
+  --st-card-highlight: inset 0 0.75px 0 var(--ios-glass-border);
+
+  background-color: var(--ios-ambient-bg);
+  background-image: var(--ios-ambient-clouds);
+  background-repeat: no-repeat;
+}
+:root[data-pi-platform="ios"] [data-pi-settings-mobile] .sm-topbar {
+  border-bottom-color: var(--ios-glass-hairline);
+  background: color-mix(in srgb, var(--ios-ambient-bg) 68%, transparent);
+  -webkit-backdrop-filter: var(--ios-blur);
+  backdrop-filter: var(--ios-blur);
+}
+:root[data-pi-platform="ios"] [data-pi-settings-mobile] .sm-back {
+  position: relative;
+  width: 36px;
+  height: 36px;
+  margin-left: 6px;
+  margin-right: 4px;
+  border-radius: 999px;
+  corner-shape: round;
+  background: var(--ios-glass-chip);
+  box-shadow: inset 0 0.5px 0 var(--ios-glass-border);
+  -webkit-backdrop-filter: blur(18px) saturate(1.3);
+  backdrop-filter: blur(18px) saturate(1.3);
+}
+:root[data-pi-platform="ios"] [data-pi-settings-mobile] .sm-back::after {
+  position: absolute;
+  inset: -4px;
+  content: "";
+}
+:root[data-pi-platform="ios"] [data-pi-settings-mobile] .sm-back:active {
+  background: var(--ios-glass-chip-active);
+  transform: scale(0.92);
+}
+:root[data-pi-platform="ios"] [data-pi-settings-mobile] .sm-card {
+  border: 0.75px solid var(--ios-glass-border);
+  border-radius: 20px;
+  background: var(--ios-glass-card);
+  -webkit-backdrop-filter: var(--ios-blur);
+  backdrop-filter: var(--ios-blur);
+  box-shadow: inset 0 0.75px 0 var(--ios-glass-hairline);
+}
+:root[data-pi-platform="ios"] [data-pi-settings-mobile] .sm-note-action {
+  border-radius: 999px;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  :root[data-pi-platform="ios"] .pm-device-menu,
+  :root[data-pi-platform="ios"] [data-slot="pi-follow-up-composer"],
+  :root[data-pi-platform="ios"] .pi-mobile .pm-topbar .pm-icon-btn {
+    animation: none;
+    transition: none;
+  }
+}

@@ -12,12 +12,15 @@ import android.webkit.WebSettings;
 import android.webkit.WebView;
 import androidx.core.graphics.Insets;
 import androidx.core.view.ViewCompat;
+import androidx.core.view.WindowCompat;
 import androidx.core.view.WindowInsetsCompat;
+import androidx.core.view.WindowInsetsControllerCompat;
 import com.getcapacitor.BridgeActivity;
 
 public class MainActivity extends BridgeActivity {
-    private static final int CANVAS_DARK = Color.parseColor("#141517");
-    private static final int CANVAS_LIGHT = Color.parseColor("#F6F7F9");
+    private static final int CANVAS_DARK = Color.parseColor("#111111");
+    private static final int CANVAS_LIGHT = Color.parseColor("#F5F6F8");
+    private Boolean overrideDarkTheme = null;
 
     private final Runnable resyncInsetsFastRunnable = this::syncSafeInsets;
     private final Runnable resyncInsetsSettledRunnable = this::syncSafeInsets;
@@ -28,6 +31,7 @@ public class MainActivity extends BridgeActivity {
         registerPlugin(PiFileSaverPlugin.class);
         registerPlugin(PiSpeechPlugin.class);
         registerPlugin(PiHapticsPlugin.class);
+        registerPlugin(PiSystemUiPlugin.class);
         super.onCreate(savedInstanceState);
         applyAdaptiveCanvasBackground();
         applySafeInsets();
@@ -175,15 +179,36 @@ public class MainActivity extends BridgeActivity {
         root.postDelayed(resyncInsetsSettledRunnable, 350L);
     }
 
-    private int adaptiveCanvasColor() {
+    public void setCanvasTheme(final boolean dark) {
+        overrideDarkTheme = dark;
+        runOnUiThread(this::applyAdaptiveCanvasBackground);
+    }
+
+    private boolean isDarkThemeActive() {
+        if (overrideDarkTheme != null) {
+            return overrideDarkTheme;
+        }
         int nightMask = getResources().getConfiguration().uiMode & Configuration.UI_MODE_NIGHT_MASK;
-        return nightMask == Configuration.UI_MODE_NIGHT_YES ? CANVAS_DARK : CANVAS_LIGHT;
+        return nightMask == Configuration.UI_MODE_NIGHT_YES;
+    }
+
+    private int adaptiveCanvasColor() {
+        return isDarkThemeActive() ? CANVAS_DARK : CANVAS_LIGHT;
     }
 
     private void applyAdaptiveCanvasBackground() {
-        int bg = adaptiveCanvasColor();
+        boolean dark = isDarkThemeActive();
+        int bg = dark ? CANVAS_DARK : CANVAS_LIGHT;
         if (getWindow() != null) {
             getWindow().setBackgroundDrawable(new ColorDrawable(bg));
+            View decor = getWindow().getDecorView();
+            if (decor != null) {
+                WindowInsetsControllerCompat controller = WindowCompat.getInsetsController(getWindow(), decor);
+                if (controller != null) {
+                    controller.setAppearanceLightStatusBars(!dark);
+                    controller.setAppearanceLightNavigationBars(!dark);
+                }
+            }
         }
         View root = findViewById(android.R.id.content);
         if (root != null) {

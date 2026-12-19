@@ -3380,5 +3380,8 @@ export const ZH_CN: Record<string, string> = {
   "{0} failed: new session file header is not valid JSON": "{0}失败：新会话文件头不是合法 JSON",
   "{0} failed: new session file is missing session header": "{0}失败：新会话文件缺少 session 头",
   "\n...[remote mirror truncated {0} chars]": "\n…[远端镜像已截断 {0} 字符]",
-  "...[first {0} chars omitted]\n": "…[前 {0} 字符已省略]\n"
+  "...[first {0} chars omitted]\n": "…[前 {0} 字符已省略]\n",
+  "Home": "主页",
+  "Chats": "聊天",
+  "New": "新建"
 }

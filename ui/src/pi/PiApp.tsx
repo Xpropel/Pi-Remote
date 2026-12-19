@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from "react"
+import { useEffect, useLayoutEffect, useRef, useState } from "react"
 import { PiSettingsHost } from "@/pi/hooks/PiSettingsHost"
 import { usePiDevice } from "@/pi/hooks/usePiDevice"
 import { usePiTheme } from "@/pi/hooks/usePiTheme"
@@ -12,7 +12,7 @@ import { CursorApp } from "@/pi/variants/cursor/CursorApp"
 import type { VariantAppProps } from "@/pi/variants/types"
 import { TUNNEL_COPY } from "@/relay/devices"
 import { takePairLinkFromLocation } from "@/relay/pairLink"
-import { parseRelayInput, takeViewerTokenFromLocation } from "@/relay/relayEndpoint"
+import { isIosNative, parseRelayInput, takeViewerTokenFromLocation } from "@/relay/relayEndpoint"
 import { useRelay } from "@/relay/useRelay"
 import { attachAndroidAppListeners, resolveAndroidBackAction } from "@/platform/android"
 import { androidLiveUpdateRequestPermission, androidLiveUpdateRunDemo } from "@/platform/liveActivity"
@@ -126,6 +126,13 @@ export default function PiApp() {
     }
   }, [ui.view, relay.roomId, relay.notices, relay])
   const theme = usePiTheme(ui.prefs.theme, act)
+  useLayoutEffect(() => {
+    if (!isIosNative() || typeof document === "undefined") return
+    document.documentElement.dataset.piPlatform = "ios"
+    return () => {
+      delete document.documentElement.dataset.piPlatform
+    }
+  }, [])
   // Native Android lifecycle: hardware/gesture back stack, foreground reconnect, and pi-remote:// deep links.
   const androidStateRef = useRef({
     ui,

@@ -16,12 +16,12 @@ class PiBridgeViewController: CAPBridgeViewController, UIGestureRecognizerDelega
     private var settledResyncWorkItem: DispatchWorkItem?
     private var edgeBackGesture: UIScreenEdgePanGestureRecognizer?
 
-    /// Adaptive Design System v3 canvas color matching Web/Android (`#F6F7F9` light / `#141517` dark).
+    /// Adaptive ambient canvas color matching mobile Web/Android (`#F5F6F8` light / `#111111` dark).
     static let adaptiveCanvasColor: UIColor = UIColor { traits in
         if traits.userInterfaceStyle == .dark {
-            return UIColor(red: 0.078, green: 0.082, blue: 0.090, alpha: 1.0)
+            return UIColor(red: 17.0 / 255.0, green: 17.0 / 255.0, blue: 17.0 / 255.0, alpha: 1.0)
         }
-        return UIColor(red: 0.965, green: 0.969, blue: 0.976, alpha: 1.0)
+        return UIColor(red: 245.0 / 255.0, green: 246.0 / 255.0, blue: 248.0 / 255.0, alpha: 1.0)
     }
 
     override open func capacitorDidLoad() {

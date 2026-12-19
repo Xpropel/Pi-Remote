@@ -2,7 +2,7 @@ import { useCallback, useEffect, useLayoutEffect, useRef, useState } from "react
 import { PI_SIDEBAR_COPY, type PiSidebarSession } from "../sidebar/types.ts"
 import { usePiMotion } from "../hooks/useReducedMotion.ts"
 import { MOBILE_GROUP_TONE_LABEL, mobileGroupToneOf } from "./groupTone.ts"
-import { IconArchive, IconChevronDown, IconFolder, IconInbox, IconMonitor, IconPin, IconSearch, IconSend, IconSettings } from "./icons"
+import { IconArchive, IconChevronDown, IconCompose, IconFolder, IconInbox, IconMonitor, IconPin, IconSearch, IconSettings } from "./icons"
 import { LongPressCard } from "./LongPressCard"
 import { MobileDeviceMenu, useMobileDeviceMenu } from "./MobileListHome"
 import type { PiMobileNavProps } from "./types.ts"
@@ -179,7 +179,7 @@ export function MobileDrawerNav({
             ) : null}
           </div>
           <button type="button" className="pm-drawer-new" onClick={() => { actions.newSession(); beginClose() }}>
-            <IconSend size={17} />
+            <IconCompose size={18} />
             {data.newSessionLabel ?? t("New session")}
           </button>
           <nav className="pm-drawer-naive" aria-label={t("Sidebar navigation")}>

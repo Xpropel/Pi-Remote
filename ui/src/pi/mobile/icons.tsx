@@ -171,3 +171,32 @@ export function IconTerminal(props: IconProps) {
     </Svg>
   )
 }
+
+export function IconHome(props: IconProps) {
+  return (
+    <Svg {...props} strokeWidth={1.9}>
+      <path d="M4 10.6 12 4l8 6.6v8.1a2.1 2.1 0 0 1-2.1 2.1H6.1A2.1 2.1 0 0 1 4 18.7z" />
+      <path d="M9.6 20.8v-5.6a2.4 2.4 0 0 1 4.8 0v5.6" />
+    </Svg>
+  )
+}
+
+export function IconGrid(props: IconProps) {
+  return (
+    <Svg {...props} strokeWidth={1.9}>
+      <circle cx="8" cy="8" r="3" />
+      <circle cx="16" cy="8" r="3" />
+      <circle cx="8" cy="16" r="3" />
+      <circle cx="16" cy="16" r="3" />
+    </Svg>
+  )
+}
+
+export function IconCompose(props: IconProps) {
+  return (
+    <Svg {...props} strokeWidth={2}>
+      <path d="M12 4H6.5A2.5 2.5 0 0 0 4 6.5v11A2.5 2.5 0 0 0 6.5 20h11a2.5 2.5 0 0 0 2.5-2.5V12" />
+      <path d="M18.6 3.8a1.9 1.9 0 0 1 2.7 2.7L12.6 15.2l-3.6.9.9-3.6z" />
+    </Svg>
+  )
+}

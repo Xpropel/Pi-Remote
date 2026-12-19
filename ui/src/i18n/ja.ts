@@ -3380,5 +3380,8 @@ export const JA: Record<string, string> = {
   "{0} failed: new session file header is not valid JSON": "{0}に失敗しました：新しいセッションファイルのヘッダーが有効な JSON ではありません",
   "{0} failed: new session file is missing session header": "{0}に失敗しました：新しいセッションファイルに session ヘッダーがありません",
   "\n...[remote mirror truncated {0} chars]": "\n…[リモートミラーは {0} 文字で切り捨てられました]",
-  "...[first {0} chars omitted]\n": "…[先頭の {0} 文字は省略されました]\n"
+  "...[first {0} chars omitted]\n": "…[先頭の {0} 文字は省略されました]\n",
+  "Home": "ホーム",
+  "Chats": "チャット",
+  "New": "新規"
 }

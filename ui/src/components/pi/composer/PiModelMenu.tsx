@@ -1,7 +1,5 @@
 import { useCallback, useEffect, useId, useLayoutEffect, useMemo, useRef, useState, type ComponentProps, type CSSProperties, type KeyboardEvent, type MouseEvent, type ReactNode } from "react"
 import {
-  MENU_DIVIDER_BORDER,
-  MENU_ROW_HL,
   MENU_ROW_HL_HOVER,
   MenuItem,
   MenuItemContent,
@@ -203,8 +201,9 @@ const PARAM_ROW = cn(
   "flex min-h-7 w-full items-center rounded-[var(--cw-menu-item-radius,6px)] px-2 text-left text-(length:--cw-text-md) text-(--cw-text)",
   MENU_ROW_HL_HOVER,
 )
-/** Radio row in phone parameter page (44px tall, hairline divider matching model list) */
-const SHEET_OPTION_ROW = cn("flex min-h-[44px] items-center gap-3 border-b border-solid px-1 py-2 text-left last:border-b-0", MENU_DIVIDER_BORDER)
+/** Radio row in phone parameter page (44px tall inside a grouped rounded card) */
+const SHEET_OPTION_ROW = "flex min-h-[48px] w-full items-center gap-3 border-b border-solid border-(--cw-divider-soft) px-3.5 py-2.5 text-left transition-colors last:border-b-0 active:bg-(--cw-row-selected)"
+const SHEET_OPTION_GROUP = "overflow-hidden rounded-[16px] bg-(--cw-chip-bg)"
 
 /**
  * The card's top (relative to the menu card's padding box): the anchored row's center line,
@@ -1097,7 +1096,7 @@ function ModelSheetList({
     const activeThinking = effectiveThinkingOf(pageEntry, thinking)
     const showFast = Boolean(pageEntry.hasFastOption && pageEntry.fastToggleKey)
     return (
-      <div data-slot="pi-model-menu" data-cw-id="pi-model-menu" role="group" aria-label={__piT("Model parameters")} className={cn("flex flex-col", className)} {...div}>
+      <div data-slot="pi-model-menu" data-cw-id="pi-model-menu" role="group" aria-label={__piT("Model parameters")} className={cn("flex flex-col pb-2", className)} {...div}>
         <div className="flex min-h-11 items-center gap-1 pb-1">
           <button
             type="button"
@@ -1118,82 +1117,88 @@ function ModelSheetList({
         {row.costNote && <div className={cn("px-1 pb-2", t.sub, C_WARNING)}>{row.costNote}</div>}
         {showContext && (
           <>
-            <div className={cn("mt-2 px-1 pb-1", t.sub, C_SECONDARY)}>{__piT("Context")}</div>
-            {pageEntry.hasContextVariants ? (
-              pageEntry.variants.map((variantRow) => (
-                <button
-                  key={variantRow.key}
-                  type="button"
-                  className={SHEET_OPTION_ROW}
-                  onClick={() => pickContext(pageEntry, variantRow)}
-                >
-                  <span className={cn(t.main, "pi-tabular flex-1 text-(--cw-text)")}>{contextWindowBadge(variantRow.contextWindow ?? 0)}</span>
-                  {(variantRow.current || variantRow.key === row.key) && <Check aria-hidden strokeWidth={1.75} className="size-5 shrink-0 text-(--cw-icon-fg)" />}
-                </button>
-              ))
-            ) : (
-              <div className={SHEET_OPTION_ROW}>
-                <span className={cn(t.main, "pi-tabular flex-1 text-(--cw-text)")}>{contextWindowBadge(row.contextWindow ?? 0)}</span>
-                <Check aria-hidden strokeWidth={1.75} className="size-5 shrink-0 text-(--cw-icon-fg)" />
-              </div>
-            )}
+            <div className={cn("mt-2 px-1 pb-1.5", t.sub, C_SECONDARY)}>{__piT("Context")}</div>
+            <div className={SHEET_OPTION_GROUP}>
+              {pageEntry.hasContextVariants ? (
+                pageEntry.variants.map((variantRow) => (
+                  <button
+                    key={variantRow.key}
+                    type="button"
+                    className={SHEET_OPTION_ROW}
+                    onClick={() => pickContext(pageEntry, variantRow)}
+                  >
+                    <span className={cn(t.main, "pi-tabular flex-1 text-(--cw-text)")}>{contextWindowBadge(variantRow.contextWindow ?? 0)}</span>
+                    {(variantRow.current || variantRow.key === row.key) && <Check aria-hidden strokeWidth={2} className="size-5 shrink-0 text-(--cw-blue)" />}
+                  </button>
+                ))
+              ) : (
+                <div className={SHEET_OPTION_ROW}>
+                  <span className={cn(t.main, "pi-tabular flex-1 text-(--cw-text)")}>{contextWindowBadge(row.contextWindow ?? 0)}</span>
+                  <Check aria-hidden strokeWidth={2} className="size-5 shrink-0 text-(--cw-blue)" />
+                </div>
+              )}
+            </div>
           </>
         )}
         {section.kind === "options" && (
           <>
-            <div className={cn("mt-4 px-1 pb-1", t.sub, C_SECONDARY)}>{__piT("Thinking effort")}</div>
-            {section.options.map((option) => (
-              <button
-                key={option.value}
-                type="button"
-                className={SHEET_OPTION_ROW}
-                onClick={() => pickThinking(pageEntry, option.value)}
-              >
-                <span className={cn(t.main, "flex-1 text-(--cw-text)")}>{option.label}</span>
-                {option.value === activeThinking && <Check aria-hidden strokeWidth={1.75} className="size-5 shrink-0 text-(--cw-icon-fg)" />}
-              </button>
-            ))}
+            <div className={cn("mt-4 px-1 pb-1.5", t.sub, C_SECONDARY)}>{__piT("Thinking effort")}</div>
+            <div className={SHEET_OPTION_GROUP}>
+              {section.options.map((option) => (
+                <button
+                  key={option.value}
+                  type="button"
+                  className={SHEET_OPTION_ROW}
+                  onClick={() => pickThinking(pageEntry, option.value)}
+                >
+                  <span className={cn(t.main, "flex-1 text-(--cw-text)")}>{option.label}</span>
+                  {option.value === activeThinking && <Check aria-hidden strokeWidth={2} className="size-5 shrink-0 text-(--cw-blue)" />}
+                </button>
+              ))}
+            </div>
           </>
         )}
         {section.kind === "unknown" && (
           <>
-            <div className={cn("mt-4 px-1 pb-1", t.sub, C_SECONDARY)}>{__piT("Thinking effort")}</div>
-            <div className={cn("px-1 py-2", t.sub, C_SECONDARY)}>{__piT("Adjustable after switching to this model")}</div>
+            <div className={cn("mt-4 px-1 pb-1.5", t.sub, C_SECONDARY)}>{__piT("Thinking effort")}</div>
+            <div className={cn("rounded-[16px] bg-(--cw-chip-bg) px-3.5 py-3", t.sub, C_SECONDARY)}>{__piT("Adjustable after switching to this model")}</div>
           </>
         )}
         {showFast && (
           <>
-            <div className={cn("mt-4 px-1 pb-1", t.sub, C_SECONDARY)}>{__piT("Option")}</div>
-            <button
-              type="button"
-              role="switch"
-              aria-checked={!!pageEntry.isFast}
-              data-slot="pi-model-fast-toggle"
-              className={SHEET_OPTION_ROW}
-              onClick={() => {
-                if (!interactive) return
-                hapticSelection()
-                onSelectModel?.(pageEntry.fastToggleKey!)
-                setPageKey(null)
-                close?.()
-              }}
-            >
-              <span className={cn(t.main, "flex-1 text-(--cw-text)")}>Fast</span>
-              <span
-                aria-hidden
-                className={cn(
-                  "relative inline-flex h-[22px] w-[38px] shrink-0 items-center rounded-full p-[2px] transition-colors",
-                  pageEntry.isFast ? "bg-(--cw-primary)" : "bg-(--cw-border-strong)",
-                )}
+            <div className={cn("mt-4 px-1 pb-1.5", t.sub, C_SECONDARY)}>{__piT("Option")}</div>
+            <div className={SHEET_OPTION_GROUP}>
+              <button
+                type="button"
+                role="switch"
+                aria-checked={!!pageEntry.isFast}
+                data-slot="pi-model-fast-toggle"
+                className={SHEET_OPTION_ROW}
+                onClick={() => {
+                  if (!interactive) return
+                  hapticSelection()
+                  onSelectModel?.(pageEntry.fastToggleKey!)
+                  setPageKey(null)
+                  close?.()
+                }}
               >
+                <span className={cn(t.main, "flex-1 text-(--cw-text)")}>Fast</span>
                 <span
+                  aria-hidden
                   className={cn(
-                    "size-[18px] rounded-full bg-(--cw-surface) shadow-(--cw-shadow-card) transition-transform",
-                    pageEntry.isFast ? "translate-x-[16px]" : "translate-x-0",
+                    "relative inline-flex h-[22px] w-[38px] shrink-0 items-center rounded-full p-[2px] transition-colors",
+                    pageEntry.isFast ? "bg-(--cw-primary)" : "bg-(--cw-border-strong)",
                   )}
-                />
-              </span>
-            </button>
+                >
+                  <span
+                    className={cn(
+                      "size-[18px] rounded-full bg-(--cw-surface) shadow-(--cw-shadow-card) transition-transform",
+                      pageEntry.isFast ? "translate-x-[16px]" : "translate-x-0",
+                    )}
+                  />
+                </span>
+              </button>
+            </div>
           </>
         )}
         {section.kind === "none" && !showContext && !showFast && <div className={cn("px-1 py-2", t.sub, C_SECONDARY)}>{__piT("This model has no configurable parameters")}</div>}
@@ -1256,7 +1261,7 @@ function ModelSheetList({
             // The list is already here while the models are still loading, so focus never falls back to the search box (no keyboard on open)
             data-pi-autofocus={interactive ? "" : undefined}
             onKeyDown={interactive ? onKeyDown : undefined}
-            className="flex flex-col"
+            className="flex flex-col gap-1"
           >
             {allEntries.length === 0 ? (
               <ModelListStatus phase="loading" phone />
@@ -1276,9 +1281,8 @@ function ModelSheetList({
                   aria-selected={entry.key === activeKey}
                   aria-checked={isCurrent}
                   className={cn(
-                    "flex min-h-[52px] items-center gap-3 border-b border-solid px-1 py-2 last:border-b-0",
-                    MENU_DIVIDER_BORDER,
-                    interactive && entry.key === activeKey && MENU_ROW_HL,
+                    "flex min-h-[54px] items-center gap-3 rounded-[14px] px-3 py-2 transition-colors active:bg-(--cw-row-selected)",
+                    (isCurrent || (interactive && entry.key === activeKey)) && "bg-(--cw-row-selected)",
                   )}
                   onClick={
                     interactive
@@ -1293,12 +1297,14 @@ function ModelSheetList({
                       : undefined
                   }
                 >
-                  <ProviderIcon provider={row.provider} model={row.key || row.name} size={18} />
+                  <span className="inline-flex size-8 shrink-0 items-center justify-center rounded-[10px] bg-(--cw-chip-bg)">
+                    <ProviderIcon provider={row.provider} model={row.key || row.name} size={18} />
+                  </span>
                   <span className="flex min-w-0 flex-1 flex-col">
-                    <span className={cn(t.main, "truncate text-(--cw-text)")}>{entry.displayName ?? row.name}</span>
+                    <span className={cn(t.main, "truncate font-(--cw-weight-medium) text-(--cw-text)")}>{entry.displayName ?? row.name}</span>
                   </span>
                   {metaBadge && (
-                    <span data-slot="pi-model-meta" className={cn(t.sub, "pi-tabular shrink-0 text-(--cw-text-3)")}>
+                    <span data-slot="pi-model-meta" className="pi-tabular shrink-0 rounded-full bg-(--cw-chip-bg) px-2 py-0.5 text-[11.5px] leading-[15px] text-(--cw-text-2)">
                       {metaBadge}
                     </span>
                   )}
@@ -1308,7 +1314,7 @@ function ModelSheetList({
                         type="button"
                         data-slot="pi-model-edit"
                         aria-label={tpl`Edit parameters for ${row.name}`}
-                        className={cn(t.main, TOUCH_44, "shrink-0 px-2 py-1 text-(--cw-text-2)")}
+                        className={cn(TOUCH_44, "inline-flex shrink-0 items-center rounded-full bg-(--cw-chip-bg) px-3 py-1 text-[13px] font-(--cw-weight-medium) text-(--cw-text-2)")}
                         onClick={(event: MouseEvent<HTMLButtonElement>) => {
                           event.stopPropagation()
                           hapticSelection()
@@ -1316,10 +1322,10 @@ function ModelSheetList({
                         }}
                       >{__piT("Edit")}</button>
                     ) : (
-                      <span data-slot="pi-model-edit" className={cn(t.main, "shrink-0 px-2 py-1 text-(--cw-text-2)")}>{__piT("Edit")}</span>
+                      <span data-slot="pi-model-edit" className="inline-flex shrink-0 items-center rounded-full bg-(--cw-chip-bg) px-3 py-1 text-[13px] font-(--cw-weight-medium) text-(--cw-text-2)">{__piT("Edit")}</span>
                     )
                   ) : isCurrent ? (
-                    <Check aria-hidden strokeWidth={1.75} className="size-5 shrink-0 text-(--cw-icon-fg)" />
+                    <Check aria-hidden strokeWidth={2} className="size-5 shrink-0 text-(--cw-blue)" />
                   ) : null}
                 </div>
               )
@@ -1331,8 +1337,7 @@ function ModelSheetList({
               data-slot="pi-model-configure"
               data-cw-id="pi-model-configure"
               className={cn(
-                "mt-2 flex min-h-11 w-full items-center justify-between border-t border-solid px-1 py-2 text-left",
-                MENU_DIVIDER_BORDER,
+                "mt-3 flex min-h-11 w-full items-center justify-center rounded-[14px] bg-(--cw-chip-bg) px-3 py-2 text-center font-(--cw-weight-medium)",
                 C_SECONDARY,
                 t.sub,
               )}

@@ -3380,5 +3380,8 @@ export const KO: Record<string, string> = {
   "{0} failed: new session file header is not valid JSON": "{0} 실패: 새 세션 파일 헤더가 올바른 JSON이 아닙니다",
   "{0} failed: new session file is missing session header": "{0} 실패: 새 세션 파일에 session 헤더가 없습니다",
   "\n...[remote mirror truncated {0} chars]": "\n…[원격 미러에서 {0}자가 잘렸습니다]",
-  "...[first {0} chars omitted]\n": "…[앞부분 {0}자 생략됨]\n"
+  "...[first {0} chars omitted]\n": "…[앞부분 {0}자 생략됨]\n",
+  "Home": "홈",
+  "Chats": "채팅",
+  "New": "새 채팅"
 }

@@ -215,7 +215,15 @@ export async function nativeSyncStatusBar(theme: "light" | "dark"): Promise<void
     if (isAndroidNative()) {
       await StatusBar.setOverlaysWebView({ overlay: false })
       await StatusBar.setStyle({ style: theme === "dark" ? Style.Dark : Style.Light })
-      await StatusBar.setBackgroundColor({ color: theme === "dark" ? "#141517" : "#F6F7F9" })
+      await StatusBar.setBackgroundColor({ color: theme === "dark" ? "#111111" : "#F5F6F8" })
+      const cap = (
+        globalThis as {
+          Capacitor?: { Plugins?: { PiSystemUi?: { setTheme?: (opts: { theme: "light" | "dark" }) => Promise<void> | void } } }
+        }
+      ).Capacitor
+      if (cap?.Plugins?.PiSystemUi?.setTheme) {
+        await cap.Plugins.PiSystemUi.setTheme({ theme })
+      }
     } else if (isIosNative()) {
       await StatusBar.setOverlaysWebView({ overlay: true })
       await StatusBar.setStyle({ style: theme === "dark" ? Style.Dark : Style.Light })

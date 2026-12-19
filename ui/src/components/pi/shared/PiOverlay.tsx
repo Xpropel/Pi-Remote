@@ -179,7 +179,7 @@ const SHEET_LAYER = "absolute inset-x-0 top-0 z-(--cw-pi-z-sheet) flex flex-col 
 const SHEET_CARD = "relative flex min-h-0 flex-col rounded-t-(--cw-pi-sheet-radius) bg-(--cw-surface) shadow-(--cw-shadow-palette)"
 const SHEET_TITLE = "text-[17px] leading-[22px] font-semibold text-(--cw-text)"
 const SHEET_SUBTITLE = "mt-0.5 text-[13px] leading-[18px] text-(--cw-pi-text-secondary)"
-const SHEET_BODY = "min-h-0 flex-1 overflow-y-auto overscroll-contain px-2 [scrollbar-width:none] [&::-webkit-scrollbar]:hidden"
+const SHEET_BODY = "min-h-0 flex-1 overflow-y-auto overscroll-contain px-3 [scrollbar-width:none] [&::-webkit-scrollbar]:hidden"
 
 function sheetStyle(size: PiSheetProps["size"], keyboardOpen: boolean): CSSProperties {
   // With keyboard open, outer bottom edge = keyboard top, so 100% here equals visual viewport height
@@ -335,7 +335,7 @@ function PiSheetStatic({ title, label, subtitle, size = "auto", handle = true, c
 function SheetHandle({ ref }: { ref?: Ref<HTMLDivElement> }) {
   return (
     <div ref={ref} aria-hidden className="flex shrink-0 justify-center pt-2 pb-1">
-      <span className="h-[5px] w-9 rounded-full bg-(--cw-pi-sheet-handle)" />
+      <span className="h-[4px] w-10 rounded-full bg-(--cw-pi-sheet-handle)" />
     </div>
   )
 }

@@ -861,8 +861,8 @@ test("Android native v2.3 optimizations: PiSpeech voice input, PiHaptics linear-
   assert.match(mainAct, /registerPlugin\(PiSpeechPlugin\.class\)/);
   assert.match(mainAct, /registerPlugin\(PiHapticsPlugin\.class\)/);
   assert.match(mainAct, /applyAdaptiveCanvasBackground/);
-  assert.match(mainAct, /#141517/);
-  assert.match(mainAct, /#F6F7F9/);
+  assert.match(mainAct, /#111111/);
+  assert.match(mainAct, /#F5F6F8/);
 
   const speechJava = fs.readFileSync(
     path.join(ROOT, "android", "app", "src", "main", "java", "com", "piremote", "app", "PiSpeechPlugin.java"),

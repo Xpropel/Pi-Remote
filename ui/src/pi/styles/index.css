@@ -10,6 +10,8 @@
 @import "./base.css";
 /* Shared overlay motion tokens and keyframes (anim audit B2/B3); see motion.css. */
 @import "./motion.css";
+/* Comprehensive ChatGPT-inspired iOS 26 (Liquid Glass) layer; scoped to [data-pi-platform="ios"]. */
+@import "./ios-chatgpt.css";
 
 @source "../../components/kit";
 @source "../../components/pi";

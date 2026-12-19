@@ -2,7 +2,7 @@ import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } fr
 import { hapticImpact, hapticSelection } from "@/platform/haptics"
 import { PI_SIDEBAR_COPY, type PiSidebarActions, type PiSidebarData, type PiSidebarGroup, type PiSidebarSession } from "../sidebar/types.ts"
 import { MOBILE_GROUP_TONE_LABEL, mobileGroupToneOf } from "./groupTone.ts"
-import { IconArchive, IconChevronDown, IconChevronRight, IconFolder, IconInbox, IconMonitor, IconPin, IconSend } from "./icons"
+import { IconArchive, IconChevronRight, IconCompose, IconFolder, IconGrid, IconHome, IconInbox, IconMonitor, IconPin, IconSearch, IconSettings } from "./icons"
 import { LongPressCard } from "./LongPressCard"
 import { MobileTopBar } from "./MobileTopBar"
 import { SwipeRow } from "./SwipeRow"
@@ -148,92 +148,205 @@ export function MobileDeviceMenu({
  */
 export function MobileListHome({ mode, data, actions, onOpenSession, onRowMenu, archiveView = false, archivedCount = 0 }: PiMobileNavProps) {
   const [preview, setPreview] = useState<PiSidebarSession | null>(null)
-  const [scrolled, setScrolled] = useState(false)
+  const [showFolders, setShowFolders] = useState(false)
+  const scrollRef = useRef<HTMLDivElement>(null)
   const dev = useMobileDeviceMenu(data, actions)
   const groups = useMemo(() => data.groups.filter((group) => group.kind !== "archive"), [data.groups])
   const visibleCount = useMemo(() => groups.reduce((count, group) => count + group.count, 0), [groups])
   const inboxCount = data.inboxCount ?? 0
+  // Flat recent conversations list (ChatGPT mobile style): deduplicated, pinned first, newest eventAt first.
+  const recentSessions = useMemo(() => {
+    const seen = new Set<string>()
+    const pinnedRows: PiSidebarSession[] = []
+    const regularRows: PiSidebarSession[] = []
+    for (const group of groups) {
+      for (const session of group.sessions) {
+        if (session.archived || seen.has(session.key)) continue
+        seen.add(session.key)
+        if (session.pinned) pinnedRows.push(session)
+        else regularRows.push(session)
+      }
+    }
+    const byRecent = (a: PiSidebarSession, b: PiSidebarSession) => (b.eventAt ?? 0) - (a.eventAt ?? 0)
+    return [...pinnedRows.sort(byRecent), ...regularRows.sort(byRecent)]
+  }, [groups])
+  const activeDeviceName = dev.activeDevice?.name ?? t("Local")
   return (
     <div
       className="pm-list-page"
       data-pi-mobile-mode={mode}
       data-pi-mobile-surface="P11-MOB-04"
-      data-scrolled={scrolled ? "true" : undefined}
+      data-home-view={archiveView ? "archive" : showFolders ? "folders" : "chats"}
     >
-      <MobileTopBar variant="home" onSearch={actions.openSearch} onOpenSettings={actions.openSettings} />
+      {archiveView ? (
+        <MobileTopBar variant="page" title={t("Archived")} onBack={() => actions.openArchiveView?.()} />
+      ) : null}
       <div className="pm-list-body">
-        <div ref={dev.wrapRef} className="pm-device-strip-wrap" data-pi-mobile-surface="P11-MOB-05">
+        <div ref={scrollRef} className="pm-home-scroll pm-home-scroll-ambient">
+          {!archiveView ? (
+            <nav className="pm-home-nav" aria-label={t("Home")}>
+              <button
+                type="button"
+                className="pm-home-nav-row"
+                data-active={!showFolders ? "" : undefined}
+                onClick={() => {
+                  hapticSelection()
+                  setShowFolders(false)
+                  scrollRef.current?.scrollTo({ top: 0, behavior: "smooth" })
+                }}
+              >
+                <IconHome size={25} className="pm-home-nav-icon" />
+                <span className="pm-home-nav-label">{t("Home")}</span>
+              </button>
+              <div ref={dev.wrapRef} className="pm-device-strip-wrap" data-pi-mobile-surface="P11-MOB-05">
+                <button
+                  ref={dev.triggerRef}
+                  type="button"
+                  className="pm-home-nav-row pm-device-strip"
+                  aria-expanded={dev.open}
+                  aria-haspopup="menu"
+                  aria-label={tpl`Switch device: current ${activeDeviceName}`}
+                  onClick={() => {
+                    hapticSelection()
+                    dev.toggle(!dev.open)
+                  }}
+                >
+                  <IconMonitor size={25} className="pm-home-nav-icon" />
+                  <span className="pm-home-nav-label pm-device-name">{activeDeviceName}</span>
+                  <span className="pm-online-dot" data-online={dev.online ? "" : undefined} aria-label={dev.online ? t("Online") : t("Offline")} />
+                </button>
+                {dev.open ? <MobileDeviceMenu data={data} actions={actions} activeDeviceId={dev.activeDevice?.id} onClose={() => dev.toggle(false)} /> : null}
+              </div>
+              <button
+                type="button"
+                className="pm-home-nav-row"
+                data-active={showFolders ? "" : undefined}
+                aria-expanded={showFolders}
+                onClick={() => {
+                  hapticSelection()
+                  setShowFolders((prev) => !prev)
+                }}
+              >
+                <IconGrid size={25} className="pm-home-nav-icon" />
+                <span className="pm-home-nav-label">{t("More")}</span>
+                {inboxCount > 0 ? (
+                  <span className="pm-nav-badge" aria-hidden>
+                    {inboxCount > 99 ? "99+" : inboxCount}
+                  </span>
+                ) : null}
+              </button>
+            </nav>
+          ) : null}
+
+          {archiveView ? (
+            groups.length === 0 ? (
+              <div className="pm-empty">
+                <p className="pm-empty-title">{PI_SIDEBAR_COPY.archiveEmpty}</p>
+                <p className="pm-empty-hint">{PI_SIDEBAR_COPY.archiveHint}</p>
+              </div>
+            ) : (
+              groups.map((group) => (
+                <ListGroup key={group.id} group={group} actions={actions} onOpen={onOpenSession} onLongPress={setPreview} />
+              ))
+            )
+          ) : showFolders ? (
+            <div className="pm-home-folders">
+              {inboxCount > 0 && actions.openInbox ? (
+                <button type="button" className="pm-nav-row" aria-label={tpl`Awaiting response, ${inboxCount} items pending`} onClick={() => actions.openInbox?.()}>
+                  <IconInbox size={17} />
+                  <span className="pm-nav-row-label">{t("Pending")}</span>
+                  <span className="pm-nav-badge" aria-hidden>
+                    {inboxCount > 99 ? "99+" : inboxCount}
+                  </span>
+                  <IconChevronRight size={15} className="pm-nav-row-chevron" />
+                </button>
+              ) : null}
+              {!data.groups.length ? <p className="pm-home-note">{visibleCount === 0 ? t("No sessions yet") : t("Loading sessions…")}</p> : null}
+              {groups.map((group) => (
+                <ListGroup key={group.id} group={group} actions={actions} onOpen={onOpenSession} onLongPress={setPreview} />
+              ))}
+              {archivedCount > 0 && actions.openArchiveView ? (
+                <button type="button" className="pm-nav-row pm-nav-row-quiet" title={PI_SIDEBAR_COPY.archiveTitle} onClick={() => actions.openArchiveView?.()}>
+                  <IconArchive size={17} />
+                  <span className="pm-nav-row-label">{t("Archive")}</span>
+                  <span className="pm-nav-row-meta">{archivedCount}</span>
+                  <IconChevronRight size={15} className="pm-nav-row-chevron" />
+                </button>
+              ) : null}
+            </div>
+          ) : (
+            <section className="pm-chats-section" aria-label={t("Chats")}>
+              {inboxCount > 0 && actions.openInbox ? (
+                <button type="button" className="pm-nav-row pm-home-inbox-pill" aria-label={tpl`Awaiting response, ${inboxCount} items pending`} onClick={() => actions.openInbox?.()}>
+                  <IconInbox size={17} />
+                  <span className="pm-nav-row-label">{t("Pending")}</span>
+                  <span className="pm-nav-badge" aria-hidden>
+                    {inboxCount > 99 ? "99+" : inboxCount}
+                  </span>
+                  <IconChevronRight size={15} className="pm-nav-row-chevron" />
+                </button>
+              ) : null}
+              <h2 className="pm-chats-heading">{t("Chats")}</h2>
+              {recentSessions.length === 0 ? (
+                <p className="pm-home-note pm-chats-empty">{t("No sessions yet")}</p>
+              ) : (
+                <div className="pm-chats-list">
+                  {recentSessions.map((session) => (
+                    <SwipeRow
+                      key={session.key}
+                      session={session}
+                      minimal
+                      onOpen={onOpenSession}
+                      onPin={actions.togglePin}
+                      onArchive={actions.toggleArchive}
+                      onLongPress={setPreview}
+                    />
+                  ))}
+                </div>
+              )}
+            </section>
+          )}
+          <div className="pm-home-dock-spacer" aria-hidden />
+        </div>
+
+        <div className="pm-home-dock">
           <button
-            ref={dev.triggerRef}
             type="button"
-            className="pm-device-strip"
-            aria-expanded={dev.open}
-            aria-haspopup="menu"
-            aria-label={tpl`Switch device: current ${dev.activeDevice?.name ?? t("Local")}`}
+            className="pm-new-pill"
+            data-pi-mobile-surface="P11-MOB-06"
+            aria-label={data.newSessionLabel ?? t("New session")}
             onClick={() => {
-              hapticSelection()
-              dev.toggle(!dev.open)
+              hapticImpact("light")
+              actions.newSession()
             }}
           >
-            <IconMonitor size={18} />
-            <span className="pm-device-name">{dev.activeDevice?.name ?? t("Local")}</span>
-            <span className="pm-online-dot" data-online={dev.online ? "" : undefined} aria-label={dev.online ? t("Online") : t("Offline")} />
-            <IconChevronDown size={15} className="pm-device-chevron" />
+            <IconCompose size={20} />
+            <span>{t("New")}</span>
           </button>
-          {dev.open ? <MobileDeviceMenu data={data} actions={actions} activeDeviceId={dev.activeDevice?.id} onClose={() => dev.toggle(false)} /> : null}
-        </div>
-        <button
-          type="button"
-          className="pm-new-pill"
-          data-pi-mobile-surface="P11-MOB-06"
-          onClick={() => {
-            hapticImpact("light")
-            actions.newSession()
-          }}
-        >
-          <IconSend size={16} />
-          {data.newSessionLabel ?? t("New session")}
-        </button>
-        <div
-          className="pm-home-scroll"
-          onScroll={(event) => {
-            const next = event.currentTarget.scrollTop > 4
-            if (next !== scrolled) setScrolled(next)
-          }}
-        >
-          {archiveView ? (
-            <div className="pm-section-head">
-              <span className="pm-section-title">{t("Archived")}</span>
-              <button type="button" className="pm-section-action" onClick={() => actions.openArchiveView?.()}>{t("Back")}</button>
-            </div>
-          ) : inboxCount > 0 && actions.openInbox ? (
-            <button type="button" className="pm-nav-row" aria-label={tpl`Awaiting response, ${inboxCount} items pending`} onClick={() => actions.openInbox?.()}>
-              <IconInbox size={17} />
-              <span className="pm-nav-row-label">{t("Pending")}</span>
-              <span className="pm-nav-badge" aria-hidden>
-                {inboxCount > 99 ? "99+" : inboxCount}
-              </span>
-              <IconChevronRight size={15} className="pm-nav-row-chevron" />
+          <div className="pm-dock-capsule" role="group">
+            <button
+              type="button"
+              className="pm-dock-icon-btn"
+              aria-label={t("Search")}
+              onClick={() => {
+                hapticSelection()
+                actions.openSearch()
+              }}
+            >
+              <IconSearch size={22} />
             </button>
-          ) : null}
-          {archiveView && groups.length === 0 ? (
-            <div className="pm-empty">
-              <p className="pm-empty-title">{PI_SIDEBAR_COPY.archiveEmpty}</p>
-              <p className="pm-empty-hint">{PI_SIDEBAR_COPY.archiveHint}</p>
-            </div>
-          ) : null}
-          {!archiveView && !data.groups.length ? <p className="pm-home-note">{visibleCount === 0 ? t("No sessions yet") : t("Loading sessions…")}</p> : null}
-          {groups.map((group) => (
-            <ListGroup key={group.id} group={group} actions={actions} onOpen={onOpenSession} onLongPress={setPreview} />
-          ))}
-          {!archiveView && archivedCount > 0 && actions.openArchiveView ? (
-            <button type="button" className="pm-nav-row pm-nav-row-quiet" title={PI_SIDEBAR_COPY.archiveTitle} onClick={() => actions.openArchiveView?.()}>
-              <IconArchive size={17} />
-              <span className="pm-nav-row-label">{t("Archive")}</span>
-              <span className="pm-nav-row-meta">{archivedCount}</span>
-              <IconChevronRight size={15} className="pm-nav-row-chevron" />
+            <button
+              type="button"
+              className="pm-dock-icon-btn"
+              aria-label={t("Settings")}
+              onClick={() => {
+                hapticSelection()
+                actions.openSettings()
+              }}
+            >
+              <IconSettings size={22} />
             </button>
-          ) : null}
+          </div>
         </div>
       </div>
       {preview ? (

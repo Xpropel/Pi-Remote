@@ -124,7 +124,7 @@ test("resolveRelayWsUrl & resolveRelayDisplayHost handle iOS capacitor://localho
 test("Capacitor iOS config, SwiftPM package, AppDelegate, and Info.plist meet iOS 14+ & sideload requirements", () => {
   const capCfg = fs.readFileSync(path.join(ROOT, "ui", "capacitor.config.ts"), "utf8");
   assert.match(capCfg, /iosScheme:\s*"capacitor"/);
-  assert.match(capCfg, /ios:\s*\{[\s\S]*path:\s*"\.\.\/ios"[\s\S]*contentInset:\s*"never"[\s\S]*backgroundColor:\s*"#141416"/);
+  assert.match(capCfg, /ios:\s*\{[\s\S]*path:\s*"\.\.\/ios"[\s\S]*contentInset:\s*"never"[\s\S]*backgroundColor:\s*"#111111"/);
 
   const appDelegate = fs.readFileSync(path.join(ROOT, "ios", "App", "App", "AppDelegate.swift"), "utf8");
   assert.match(appDelegate, /PiBridgeViewController\(\)/);
@@ -638,4 +638,44 @@ test("iOS native Cloud STT 16kHz PCM WAV recorder integrates cleanly with voice.
   assert.match(composer, /data-stt-mode=\{dictation\.mode\}/);
   assert.match(composer, /hapticImpact\("light"\)/);
   assert.match(composer, /hapticWarning\(\)/);
+});
+
+test("iOS ChatGPT-style mobile chrome: smoky obsidian/pearl adaptive canvas, floating dock, and frosted drawer", () => {
+  const bridgeVc = fs.readFileSync(path.join(ROOT, "ios", "App", "App", "PiBridgeViewController.swift"), "utf8");
+  assert.match(bridgeVc, /17\.0 \/ 255\.0/);
+  assert.match(bridgeVc, /245\.0 \/ 255\.0/);
+  assert.equal(/[\u3400-\u9fff\uf900-\ufaff]/.test(bridgeVc), false, "PiBridgeViewController.swift must contain zero CJK characters");
+
+  const listHome = fs.readFileSync(path.join(ROOT, "ui", "src", "pi", "mobile", "MobileListHome.tsx"), "utf8");
+  assert.match(listHome, /pm-home-nav/);
+  assert.match(listHome, /pm-home-dock/);
+  assert.match(listHome, /pm-new-pill/);
+  assert.match(listHome, /pm-dock-capsule/);
+  assert.match(listHome, /IconCompose/);
+  assert.match(listHome, /IconHome/);
+  assert.match(listHome, /IconGrid/);
+
+  const drawer = fs.readFileSync(path.join(ROOT, "ui", "src", "pi", "mobile", "MobileDrawerNav.tsx"), "utf8");
+  assert.match(drawer, /IconCompose/);
+
+  const mobileCss = fs.readFileSync(path.join(ROOT, "ui", "src", "pi", "mobile", "mobile.css"), "utf8");
+  assert.match(mobileCss, /--pm-ambient-bg:\s*#111111;/);
+  assert.match(mobileCss, /--pm-ambient-bg:\s*#f5f6f8;/);
+  assert.match(mobileCss, /--pm-azure:\s*#00a6f0;/);
+  assert.match(mobileCss, /-webkit-tap-highlight-color:\s*transparent;/);
+
+  const piApp = fs.readFileSync(path.join(ROOT, "ui", "src", "pi", "PiApp.tsx"), "utf8");
+  assert.match(piApp, /document\.documentElement\.dataset\.piPlatform = "ios"/);
+
+  const indexCss = fs.readFileSync(path.join(ROOT, "ui", "src", "pi", "styles", "index.css"), "utf8");
+  assert.match(indexCss, /@import "\.\/ios-chatgpt\.css";/);
+
+  const iosCss = fs.readFileSync(path.join(ROOT, "ui", "src", "pi", "styles", "ios-chatgpt.css"), "utf8");
+  assert.match(iosCss, /:root\[data-pi-platform="ios"\]\[data-pi-theme="dark"\]/);
+  assert.match(iosCss, /:root\[data-pi-platform="ios"\]\[data-pi-theme="light"\]/);
+  assert.match(iosCss, /\[data-slot="pi-follow-up-composer"\]\[data-layered="false"\]/);
+  assert.match(iosCss, /\[data-pi-settings-mobile\] \.sm-card/);
+  assert.match(iosCss, /\[data-pi-sheet-card\]/);
+  assert.match(iosCss, /\[data-pi-login-card\]/);
+  assert.match(iosCss, /prefers-reduced-motion: reduce/);
 });

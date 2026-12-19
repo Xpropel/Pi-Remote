@@ -3380,5 +3380,8 @@ export const ES: Record<string, string> = {
   "{0} failed: new session file header is not valid JSON": "{0} falló: el encabezado del nuevo archivo de sesión no es un JSON válido",
   "{0} failed: new session file is missing session header": "{0} falló: al nuevo archivo de sesión le falta el encabezado session",
   "\n...[remote mirror truncated {0} chars]": "\n…[espejo remoto truncado: {0} caracteres]",
-  "...[first {0} chars omitted]\n": "…[primeros {0} caracteres omitidos]\n"
+  "...[first {0} chars omitted]\n": "…[primeros {0} caracteres omitidos]\n",
+  "Home": "Inicio",
+  "Chats": "Chats",
+  "New": "Nuevo"
 }

@@ -618,6 +618,7 @@ function NewComposer(p: PiContainerProps & { onPickAttach?: (pick: PiAttachPick)
         }
         below={below}
         sending={!!starting}
+        hideSuggestedPrompts={phone}
         className={cn(starting && "pointer-events-none opacity-90")}
       />
       {browser}
@@ -803,18 +804,16 @@ export function NewSessionContainer(props: PiContainerProps) {
         }
       >
         <div className="flex h-full flex-col justify-between px-4 pt-6 pb-3">
-          <div className="flex flex-1 flex-col items-center justify-center py-6 text-center">
-            <div className="flex size-14 items-center justify-center rounded-[18px] border border-(--cw-border) bg-(--cw-surface) shadow-(--cw-shadow-card)">
-              <PiMark size={32} />
-            </div>
-            <h2 className="mt-4 mb-0 text-[18px] leading-[24px] font-semibold tracking-[-0.015em] text-(--cw-text)">{t("Start a new session")}</h2>
-            <p className="mt-1 mb-0 max-w-[240px] text-(length:--cw-text-sm) leading-[19px] text-(--cw-pi-text-secondary)">{t("Pick a device and workspace below, or tap a prompt to begin.")}</p>
+          <div className="pi-new-hero-stage flex flex-1 flex-col items-center justify-center py-6 text-center">
+            <PiMark size={38} />
+            <h2 className="mt-4 mb-0 text-[22px] leading-[28px] font-semibold tracking-[-0.025em] text-(--cw-text)">{t("Start a new session")}</h2>
+            <p className="mt-1.5 mb-0 max-w-[260px] text-(length:--cw-text-sm) leading-[20px] text-(--cw-pi-text-secondary)">{t("Pick a device and workspace below, or tap a prompt to begin.")}</p>
           </div>
           <SuggestionPills
             data-cw-id="pi-new-suggestions"
             items={SUGGESTIONS}
-            className="shrink-0 flex-col items-stretch gap-2"
-            pillClassName="h-11 w-full justify-start px-4 text-[15px]"
+            className="pi-edge-fade-x shrink-0 flex-row flex-nowrap items-center gap-2 overflow-x-auto pb-1 [scrollbar-width:none] [&::-webkit-scrollbar]:hidden"
+            pillClassName="pi-new-suggestion-card h-10 shrink-0 justify-center rounded-full border-0 bg-(--cw-chip-bg) px-4 text-[14px] whitespace-nowrap text-(--cw-text-2)"
             onClick={(event) => {
               const id = (event.target as Element).closest("[data-cw-id]")?.getAttribute("data-cw-id") ?? ""
               const hit = SUGGESTIONS.find((s) => id.endsWith(`-${s.key}`))

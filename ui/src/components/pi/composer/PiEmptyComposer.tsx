@@ -48,6 +48,8 @@ export interface PiEmptyComposerProps extends Omit<ComponentProps<"div">, "child
   menusAsSheet?: boolean
   /** First message sent, starting pi: swap black circle button to spinner and disable */
   sending?: boolean
+  /** Hide built-in quick prompt pills below the composer (used on phone where the page renders its own pills) */
+  hideSuggestedPrompts?: boolean
 }
 
 function platformIcon(platform: string) {
@@ -103,6 +105,7 @@ export function PiEmptyComposer({
   modelMenu,
   menusAsSheet,
   sending = false,
+  hideSuggestedPrompts = false,
   className,
   ...rest
 }: PiEmptyComposerProps) {
@@ -170,7 +173,7 @@ export function PiEmptyComposer({
 
   return (
     <div data-slot="pi-empty-composer" className={cn("flex w-full min-w-0 flex-col", className)} {...rest}>
-      <div data-slot="pi-empty-selectors" className={cn("mb-2.5 flex min-w-0 items-center", phone ? "gap-5 px-1" : "gap-4 px-0.5")}>
+      <div data-slot="pi-empty-selectors" className={cn("mb-2.5 flex min-w-0 items-center", phone ? "gap-2 px-0.5" : "gap-4 px-0.5")}>
         {device && (
           <span className="relative inline-flex min-w-0">
             {withMenu(
@@ -182,7 +185,7 @@ export function PiEmptyComposer({
                 size={selectorSize}
                 open={isStatic ? open === "device" : current === "device"}
                 aria-haspopup={!isStatic && sheetMenus ? "dialog" : undefined}
-                className={cn(phone && TOUCH_44)}
+                className={cn(phone && TOUCH_44, phone && "rounded-full bg-(--cw-chip-bg) px-3 text-(--cw-text)")}
                 onClick={sheetClick("device", deviceMenu)}
               />,
               deviceMenu,
@@ -202,7 +205,7 @@ export function PiEmptyComposer({
               size={selectorSize}
               open={isStatic ? open === "folder" : current === "folder"}
               aria-haspopup={!isStatic && sheetMenus ? "dialog" : undefined}
-              className={cn(phone && TOUCH_44)}
+              className={cn(phone && TOUCH_44, phone && "rounded-full bg-(--cw-chip-bg) px-3 text-(--cw-text)")}
               onClick={sheetClick("folder", folderMenu)}
             />,
             folderMenu,
@@ -216,8 +219,10 @@ export function PiEmptyComposer({
         ref={boxRef}
         data-slot="pi-empty-box"
         className={cn(
-          "flex min-w-0 flex-col rounded-(--cw-radius-composer-new) border border-solid border-(--cw-border) bg-(--cw-surface) shadow-(--cw-shadow-composer) focus-within:border-(--cw-pi-field-focus-border)",
-          phone ? "min-h-[108px]" : "min-h-(--cw-composer-new-min-h)",
+          "flex min-w-0 flex-col",
+          phone
+            ? cn("min-h-[108px] rounded-[26px] border-0 bg-(--cw-surface) shadow-(--cw-shadow-composer)", !isStatic && "pi-floating-bar")
+            : "min-h-(--cw-composer-new-min-h) rounded-(--cw-radius-composer-new) border border-solid border-(--cw-border) bg-(--cw-surface) shadow-(--cw-shadow-composer) focus-within:border-(--cw-pi-field-focus-border)",
         )}
       >
         {isStatic ? (
@@ -326,6 +331,7 @@ export function PiEmptyComposer({
       {below != null ? (
         <div className="mt-3 min-w-0">{below}</div>
       ) : (
+        !hideSuggestedPrompts &&
         !isStatic &&
         folder &&
         !device?.offline &&

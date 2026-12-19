@@ -17,12 +17,14 @@ export function SwipeRow({
   onPin,
   onArchive,
   onLongPress,
+  minimal = false,
 }: {
   session: PiSidebarSession
   onOpen: (sessionKey: string) => void
   onPin: (sessionKey: string) => void
   onArchive: (sessionKey: string) => void
   onLongPress: (session: PiSidebarSession) => void
+  minimal?: boolean
 }) {
   const [offset, setOffset] = useState(0)
   const [dragging, setDragging] = useState(false)
@@ -98,7 +100,7 @@ export function SwipeRow({
         </button>
       </div>
       <div
-        className="pm-swipe-row"
+        className={minimal ? "pm-swipe-row pm-swipe-row-minimal" : "pm-swipe-row"}
         data-pi-row-key={session.id}
         data-dragging={dragging ? "" : undefined}
         style={{ transform: `translateX(${offset}px)` }}
@@ -161,16 +163,29 @@ export function SwipeRow({
           }
         }}
       >
-        <span className="pm-row-dot" data-marker={tone} aria-hidden>
-          <IconDot size={8} />
-        </span>
-        <span className="pm-row-main">
-          <span className="pm-row-line1">
-            <span className="pm-row-title">{session.title}</span>
-            {session.timeLabel ? <span className="pm-row-time" title={session.dateTimeLabel}>{session.timeLabel}</span> : null}
-          </span>
-          <span className="pm-row-line2">{session.summary || "\u00a0"}</span>
-        </span>
+        {minimal ? (
+          <>
+            <span className="pm-minimal-title">{session.title}</span>
+            {tone !== "idle" ? (
+              <span className="pm-row-dot pm-minimal-dot" data-marker={tone} aria-hidden>
+                <IconDot size={8} />
+              </span>
+            ) : null}
+          </>
+        ) : (
+          <>
+            <span className="pm-row-dot" data-marker={tone} aria-hidden>
+              <IconDot size={8} />
+            </span>
+            <span className="pm-row-main">
+              <span className="pm-row-line1">
+                <span className="pm-row-title">{session.title}</span>
+                {session.timeLabel ? <span className="pm-row-time" title={session.dateTimeLabel}>{session.timeLabel}</span> : null}
+              </span>
+              <span className="pm-row-line2">{session.summary || "\u00a0"}</span>
+            </span>
+          </>
+        )}
       </div>
     </div>
   )
