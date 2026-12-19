@@ -974,6 +974,7 @@ export const FR: Record<string, string> = {
   "Loading sessions…": "Chargement des sessions…",
   "Close search": "Fermer la recherche",
   "Back, {0} sessions need attention": "Retour, {0} sessions nécessitent votre attention",
+  "Home, {0} sessions need attention": "Accueil, {0} sessions nécessitent votre attention",
   "Open sidebar, {0} sessions need attention": "Ouvrir la barre latérale, {0} sessions nécessitent votre attention",
   "Open sidebar": "Ouvrir la barre latérale",
   "Sessions running": "Sessions en cours d'exécution",

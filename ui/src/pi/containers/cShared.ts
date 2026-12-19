@@ -5,6 +5,7 @@ import { saveLegacyStyle, useLegacyPrefs, useLegacyStyle } from "@/pi/hooks/useL
 import { modelDefaultOf, modelPillName, modelRowsOf, modelThinkingOptionsOf, thinkingSegmentsOf, type PiModelRow } from "@/pi/model/models"
 import { useAppliedDefaultModel, useAppliedDefaultModelKey } from "@/pi/settings/pages/settingsWriteHooks"
 import { settingsPrefsOf, settingsWritesOf, type PiSettingsPrefs } from "@/pi/model/settingsView"
+import { regenerateTargetOf } from "@/components/pi/composer/regenerateTarget"
 import { roomDeviceId } from "@/relay/devices"
 import { roomTitle } from "@/relay/useRelay"
 import type { PiUiActions } from "@/pi/hooks/usePiUiState"
@@ -43,6 +44,45 @@ export function openQueueEdit(act: Pick<PiUiActions, "openMenu" | "openSheet">, 
 /** Current session is loaded (not a preview-only lazySession) */
 export function sessionLoaded(relay: Pick<Relay, "lazySession" | "roomId">): boolean {
   return !(relay.lazySession && relay.lazySession.id === relay.roomId)
+}
+
+/** User-facing reason when command cannot run */
+export function sessionBlockedReason(relay: Pick<Relay, "authed" | "browserOnline" | "online" | "roomId" | "lazySession">): string | null {
+  if (relay.authed && relay.browserOnline && relay.online && !!relay.roomId && sessionLoaded(relay)) return null
+  if (relay.lazySession && relay.lazySession.id === relay.roomId) return t("Session not loaded yet: send a message to load it, then come back")
+  if (!relay.authed || !relay.browserOnline) return t("Not connected to the server. Try again once connected")
+  return t("This device is not connected. Try again later")
+}
+
+const regenerateInFlight = new Set<string>()
+
+/** Trigger regenerate immediately without a confirmation dialog, guarding offline / busy / image-only / double-tap cases. */
+export async function runRegenerateNow(relay: Relay): Promise<void> {
+  const blocked = sessionBlockedReason(relay)
+  if (blocked) {
+    relay.notify(blocked, "bad")
+    return
+  }
+  if (relay.busy) {
+    relay.notify(t("pi is generating a response. Wait for this turn to finish before regenerating."), "warn")
+    return
+  }
+  const target = regenerateTargetOf(relay.transcript.items)
+  if (target && !target.text) {
+    relay.notify(t("The previous message contains only an image, with no text to resend."), "bad")
+    return
+  }
+  const key = relay.roomId
+  if (regenerateInFlight.has(key)) return
+  regenerateInFlight.add(key)
+  try {
+    await relay.runCommand("regenerate")
+    noteSlashCommandUsed("/regenerate")
+  } catch (err: unknown) {
+    relay.notify(tpl`${t("Regenerate answer")} failed: ${commandErrorText(err)}`, "bad")
+  } finally {
+    regenerateInFlight.delete(key)
+  }
 }
 
 /** Room connected and loaded: device commands (get_git_branch, get_commands, ...) can run */

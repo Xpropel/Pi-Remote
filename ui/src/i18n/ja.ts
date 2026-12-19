@@ -974,6 +974,7 @@ export const JA: Record<string, string> = {
   "Loading sessions…": "セッションを読み込み中…",
   "Close search": "検索を閉じる",
   "Back, {0} sessions need attention": "戻る、{0} 件のセッションが対応待ちです",
+  "Home, {0} sessions need attention": "ホーム、{0} 件のセッションが対応待ちです",
   "Open sidebar, {0} sessions need attention": "サイドバーを開く、{0} 件のセッションが対応待ちです",
   "Open sidebar": "サイドバーを開く",
   "Sessions running": "実行中のセッションがあります",

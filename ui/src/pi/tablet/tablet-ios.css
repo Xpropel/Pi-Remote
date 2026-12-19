@@ -293,12 +293,12 @@
 }
 :root[data-pi-platform="ios"][data-pi-form-factor^="tablet"] [data-pi-part="user-turn"] > :first-child,
 :root[data-pi-platform="ios"][data-pi-form-factor="dual-pane"] [data-pi-part="user-turn"] > :first-child {
-  border: 1px solid var(--ipad-user-bubble-border) !important;
+  border: 0 !important;
   border-radius: 20px;
   corner-shape: round;
   background: var(--ipad-user-bubble) !important;
   box-shadow: none;
-  padding: 11px 16px;
+  padding: 0;
 }
 
 /* Inset rounded cards for code, terminal, diffs & tool rows */
@@ -510,12 +510,12 @@
   margin-inline: auto;
 }
 :root[data-pi-platform="ios"][data-pi-form-factor="tablet-compact"] [data-pi-shell="phone"] [data-pi-part="user-turn"] > :first-child {
-  border: 1px solid var(--ios-user-bubble-border) !important;
+  border: 0 !important;
   border-radius: 22px;
   corner-shape: round;
   background: var(--ios-user-bubble) !important;
   box-shadow: none;
-  padding: 11px 16px;
+  padding: 0;
 }
 :root[data-pi-platform="ios"][data-pi-form-factor="tablet-compact"] [data-pi-settings-mobile] {
   --st-page-bg: var(--ios-canvas);

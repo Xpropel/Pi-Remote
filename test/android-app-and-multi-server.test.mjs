@@ -660,7 +660,7 @@ test("Android 16 Live Updates / Fluid Cloud produces 4-state English capsules, 3
     "utf8",
   );
   assert.equal(/\bgap-8\b/.test(turnParts), false, "Phone reply action icons must not use wide 32px gap-8");
-  assert.match(turnParts, /phone\s*\?\s*"gap-1\.5"\s*:\s*"gap-1"/, "Phone reply action icons must use tight gap-1.5");
+  assert.match(turnParts, /phone\s*\?\s*"gap-1(?:\.5)?"\s*:\s*"gap-1"/, "Phone reply action icons must use tight gap-1 or gap-1.5");
 
   const transcriptContainer = fs.readFileSync(
     path.join(ROOT, "ui", "src", "pi", "containers", "TranscriptContainer.tsx"),

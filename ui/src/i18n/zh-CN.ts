@@ -974,6 +974,7 @@ export const ZH_CN: Record<string, string> = {
   "Loading sessions…": "正在载入会话…",
   "Close search": "关闭搜索",
   "Back, {0} sessions need attention": "返回，{0} 个会话需要处理",
+  "Home, {0} sessions need attention": "主页，{0} 个会话需要处理",
   "Open sidebar, {0} sessions need attention": "打开侧栏，{0} 个会话需要处理",
   "Open sidebar": "打开侧栏",
   "Sessions running": "有会话在运行",

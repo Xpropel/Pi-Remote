@@ -4,7 +4,7 @@ import { paletteBodyHitsOf, PALETTE_RECENT, PI_PALETTE_COMMANDS, paletteOfflineR
 import { paletteMatches } from "@/pi/model/composerInput"
 import { bodySearchNoteOf, openBodySearchHit, useBodySearch } from "@/pi/hooks/useBodySearch"
 import { attentionItemsOf } from "@/relay/attention"
-import { sessionLoaded } from "./cShared"
+import { runRegenerateNow, sessionLoaded } from "./cShared"
 import { openPiDialog, PI_UI_IDS, type PiContainerProps } from "./types"
 import { t, tpl } from "../../i18n/index.ts"
 
@@ -21,7 +21,6 @@ import { t, tpl } from "../../i18n/index.ts"
 /** Command -> dialog family */
 const COMMAND_DIALOG: Record<string, string> = {
   compact: PI_UI_IDS.compact,
-  regenerate: PI_UI_IDS.regenerate,
   tree: PI_UI_IDS.tree,
   usage: PI_UI_IDS.usage,
   inspect: PI_UI_IDS.inspect,
@@ -90,6 +89,10 @@ export function CommandPaletteContainer(props: PiContainerProps) {
         relay.selectListedSession(hit.row)
       }
       act.openSession()
+      return
+    }
+    if (row.key === "regenerate") {
+      void runRegenerateNow(relay)
       return
     }
     const dialog = COMMAND_DIALOG[row.key]

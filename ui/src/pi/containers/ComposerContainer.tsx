@@ -63,6 +63,7 @@ import {
   commandErrorText,
   commandsReady,
   copyToClipboard,
+  runRegenerateNow,
   modelPillOf,
   sessionLoaded,
   useLegacyStyle,
@@ -417,7 +418,6 @@ const BUILTIN_ROWS = slashBuiltinRows(SLASH_BUILTINS_COPY)
 const BUILTIN_NAMES = new Set(BUILTIN_ROWS.map((r) => r.key))
 /** Dialog to open after selection (G03-G18) */
 const SLASH_DIALOG: Record<string, string> = {
-  regenerate: PI_UI_IDS.regenerate,
   session: PI_UI_IDS.sessionState,
   settings: PI_UI_IDS.hostSettings,
   system: PI_UI_IDS.systemPrompt,
@@ -492,6 +492,11 @@ function useSlashCommands(p: PiContainerProps, resources: ResourceCommand[]) {
         },
         (error: unknown) => relay.notify(commandErrorText(error), "bad"),
       )
+      return
+    }
+    if (key === "regenerate") {
+      clear()
+      void runRegenerateNow(relay)
       return
     }
     const dialog = SLASH_DIALOG[key]

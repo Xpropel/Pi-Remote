@@ -974,6 +974,7 @@ export const KO: Record<string, string> = {
   "Loading sessions…": "세션 로드 중…",
   "Close search": "검색 닫기",
   "Back, {0} sessions need attention": "돌아가기, {0}개 세션에 처리가 필요합니다",
+  "Home, {0} sessions need attention": "홈, {0}개 세션에 처리가 필요합니다",
   "Open sidebar, {0} sessions need attention": "사이드바 열기, {0}개 세션에 처리가 필요합니다",
   "Open sidebar": "사이드바 열기",
   "Sessions running": "실행 중인 세션이 있습니다",

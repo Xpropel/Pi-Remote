@@ -1,6 +1,6 @@
 import type { ReactNode } from "react"
 import { hapticSelection } from "@/platform/haptics"
-import { IconBack, IconSearch, IconSettings, IconSidebar } from "./icons"
+import { IconBack, IconHome, IconSearch, IconSettings, IconSidebar } from "./icons"
 import { t, tpl } from "../../i18n/index.ts"
 
 export type MobileTopBarVariant = "home" | "chat" | "page"
@@ -62,13 +62,21 @@ export function MobileTopBar({
             <button
               type="button"
               className={count ? "pm-icon-btn pm-icon-btn-count" : "pm-icon-btn"}
-              aria-label={count ? tpl`Back, ${count} sessions need attention` : t("Back")}
+              aria-label={
+                variant === "chat"
+                  ? count
+                    ? tpl`Home, ${count} sessions need attention`
+                    : t("Home")
+                  : count
+                    ? tpl`Back, ${count} sessions need attention`
+                    : t("Back")
+              }
               onClick={() => {
                 hapticSelection()
                 onBack()
               }}
             >
-              <IconBack size={20} />
+              {variant === "chat" ? <IconHome size={21} /> : <IconBack size={20} />}
               {countBadge}
             </button>
           ) : onOpenDrawer ? (

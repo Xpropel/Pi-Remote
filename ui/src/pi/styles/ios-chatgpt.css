@@ -180,15 +180,31 @@
   background: var(--ios-drawer-bg);
 }
 
-/* Top bar on Chat / Pushed / Inbox / Search: pure transparent fade, crisp 48px circular buttons */
+/* Top bar on Chat / Pushed / Inbox / Search: seamless pure OLED / light canvas with soft bottom fade, zero blur slab */
 :root[data-pi-platform="ios"][data-pi-form-factor="compact"] .pi-mobile .pm-topbar[data-pi-topbar]:not([data-variant="home"]) {
+  position: relative;
+  z-index: 4;
+  box-sizing: border-box;
+  height: auto;
   min-height: calc(60px + var(--pm-inset-top, 0px));
+  padding-top: var(--pm-inset-top, 0px);
+  padding-bottom: 6px;
   padding-left: 16px;
   padding-right: 16px;
-  background: var(--ios-scrim-down);
+  background: var(--ios-canvas);
+  -webkit-backdrop-filter: none;
+  backdrop-filter: none;
   box-shadow: none;
   border-bottom: 0;
   gap: 12px;
+}
+:root[data-pi-platform="ios"][data-pi-form-factor="compact"] .pi-mobile .pm-topbar[data-pi-topbar]:not([data-variant="home"])::after {
+  content: "";
+  position: absolute;
+  inset: 100% 0 auto 0;
+  height: 18px;
+  background: linear-gradient(to bottom, var(--ios-canvas) 0%, transparent 100%);
+  pointer-events: none;
 }
 :root[data-pi-platform="ios"][data-pi-form-factor="compact"] .pi-mobile .pm-topbar:not([data-variant="home"]) > .pm-icon-btn,
 :root[data-pi-platform="ios"][data-pi-form-factor="compact"] .pi-mobile .pm-search-bar .pm-icon-btn {
@@ -245,8 +261,13 @@
 
 /* Pushed PiTopBar pages (New session / Terminal / Changes / Files / Opening) */
 :root[data-pi-platform="ios"][data-pi-form-factor="compact"] [data-pi-shell="phone"] > [data-pi-topbar] {
+  position: relative;
+  z-index: 4;
+  box-sizing: border-box;
   min-height: calc(60px + var(--cw-pi-safe-top, 0px));
-  background: var(--ios-scrim-down);
+  background: var(--ios-canvas);
+  -webkit-backdrop-filter: none;
+  backdrop-filter: none;
   border-bottom: 0;
 }
 :root[data-pi-platform="ios"][data-pi-form-factor="compact"] [data-pi-shell="phone"] [data-pi-topbar="phone-page"] {
@@ -370,14 +391,14 @@
   padding-bottom: 22px;
 }
 
-/* User message bubble: deep ocean teal #032837 (Dark) / soft ice #e4f2f8 (Light) */
+/* User message bubble: borderless deep ocean teal #032837 (Dark) / soft ice #e4f2f8 (Light), no double padding */
 :root[data-pi-platform="ios"][data-pi-form-factor="compact"] [data-pi-part="user-turn"] > :first-child {
   border-radius: 22px;
   corner-shape: round;
-  border: 1px solid var(--ios-user-bubble-border) !important;
+  border: 0 !important;
   background: var(--ios-user-bubble) !important;
   box-shadow: none;
-  padding: 11px 16px;
+  padding: 0;
 }
 
 /* Code, terminal, diff & approval cards */

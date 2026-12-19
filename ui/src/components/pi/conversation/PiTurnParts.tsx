@@ -1,7 +1,7 @@
 import { useEffect, useRef, useState, type ReactNode } from "react"
 import { GhostIconButton, InlineLink, MediaImage, UserMessage } from "@/components/kit"
 import { usePiStatic } from "@/components/pi/shared/layers"
-import { Check, Copy, Ellipsis, GitFork, ImageOff, RotateCcw, Smartphone } from "@/components/kit/icons"
+import { Check, ImageOff, Smartphone } from "@/components/kit/icons"
 import { cn } from "@/lib/utils"
 import { piBytes } from "@/components/pi/shared/format"
 import { hapticSelection, hapticSuccess } from "@/platform/haptics"
@@ -281,14 +281,55 @@ export function PiUserTurn({
 
 /* ------------------------------------------------------------------ Reply actions row */
 
+/* ChatGPT-style rounded reply action icons (24×24 outline, stroke inherits GhostIconButton / override). */
+function GptCopyIcon() {
+  return (
+    <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeLinecap="round" strokeLinejoin="round" aria-hidden>
+      <rect x="8.5" y="8.5" width="11.5" height="11.5" rx="3" />
+      <path d="M5.5 15.5H5A2.5 2.5 0 0 1 2.5 13V5A2.5 2.5 0 0 1 5 2.5h8A2.5 2.5 0 0 1 15.5 5v.5" />
+    </svg>
+  )
+}
+
+function GptForkIcon() {
+  return (
+    <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeLinecap="round" strokeLinejoin="round" aria-hidden>
+      <circle cx="18" cy="5.5" r="2.5" />
+      <circle cx="6" cy="12" r="2.5" />
+      <circle cx="18" cy="18.5" r="2.5" />
+      <path d="M8.3 10.7 15.7 6.8" />
+      <path d="M8.3 13.3 15.7 17.2" />
+    </svg>
+  )
+}
+
+function GptRegenerateIcon() {
+  return (
+    <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeLinecap="round" strokeLinejoin="round" aria-hidden>
+      <path d="M20 12a8 8 0 1 1-2.34-5.66L20 8.5" />
+      <path d="M20 3.8v4.7h-4.7" />
+    </svg>
+  )
+}
+
+function GptMoreIcon() {
+  return (
+    <svg viewBox="0 0 24 24" fill="currentColor" stroke="none" aria-hidden>
+      <circle cx="12" cy="5.5" r="1.75" />
+      <circle cx="12" cy="12" r="1.75" />
+      <circle cx="12" cy="18.5" r="1.75" />
+    </svg>
+  )
+}
+
 /**
- * Reply actions row (PiReplyActions; compose from kit: GhostIconButton; modeled after ch5/ReplyActionsRow):
- * Copy / ↻ Regenerate (last reply only) / ... + muted relative time (no model name or token badge).
- * On phone, always visible only on the last item of a turn (fix U-11); 44px hit target (§4.4).
+ * Reply actions row (PiReplyActions; compose from kit: GhostIconButton; modeled after ChatGPT mobile):
+ * Copy / Fork / ↻ Regenerate (last reply only) / More + muted relative time.
+ * On phone, always visible only on the last item of a turn (fix U-11); generous hit targets (§4.4).
  */
 /** Compact mobile tap target for reply footer icons: generous vertical reach without overlapping neighbors. */
 const REPLY_TOUCH =
-  "relative after:absolute after:top-1/2 after:left-1/2 after:h-10 after:w-6 after:-translate-x-1/2 after:-translate-y-1/2 after:content-['']"
+  "relative size-8 rounded-full [&>svg]:size-[19px] [&>svg]:[stroke-width:1.9] after:absolute after:top-1/2 after:left-1/2 after:h-11 after:w-9 after:-translate-x-1/2 after:-translate-y-1/2 after:content-['']"
 
 export function PiReplyActions({
   meta,
@@ -350,8 +391,9 @@ export function PiReplyActions({
     <div
       data-pi-part="reply-actions"
       className={cn(
-        // Pull left edge in 3px so the 14px icon inside the 20px button aligns with prose left edge
-        "mr-(--stream-inset) ml-[calc(var(--stream-inset)_-_3px)] flex items-center gap-1",
+        // Pull left edge in so the Copy icon aligns cleanly with prose left edge
+        "mr-(--stream-inset) flex items-center gap-1",
+        phone ? "ml-[calc(var(--stream-inset)_-_6px)]" : "ml-[calc(var(--stream-inset)_-_3px)]",
         onHover
           ? // Hidden row does not expand turn spacing: -18px bottom margin collapses with next turn's 24px to 6px, so prose-to-next-card is 6 + 20 + 6 = 32
             cn(
@@ -361,31 +403,31 @@ export function PiReplyActions({
           : "my-(--cw-space-1-5)",
       )}
     >
-      <div className={cn("flex shrink-0 items-center", phone ? "gap-1.5" : "gap-1")}>
+      <div className={cn("flex shrink-0 items-center", phone ? "gap-1" : "gap-1")}>
         <GhostIconButton
-          size="sm"
+          size={phone ? "md" : "sm"}
           data-cw-id="pi-reply-copy"
           data-copied={copied ? "true" : undefined}
           label={copied ? "Copied" : "Copy reply"}
           title={copied ? "Copied" : "Copy reply"}
-          icon={copied ? <Check /> : <Copy />}
+          icon={copied ? <Check /> : <GptCopyIcon />}
           className={cn(btn, copied && "text-(--cw-green) hover:text-(--cw-green)")}
           onClick={onCopy}
         />
         {onFork && (
           <GhostIconButton
-            size="sm"
+            size={phone ? "md" : "sm"}
             data-cw-id="pi-reply-fork"
             label="Fork"
             title="Fork conversation from this reply"
-            icon={<GitFork />}
+            icon={<GptForkIcon />}
             disabled={forking}
             className={cn(btn, forking && "opacity-50")}
             onClick={onFork}
           />
         )}
-        {retry && <GhostIconButton size="sm" label="Regenerate" icon={<RotateCcw />} className={btn} onClick={onRegenerate} />}
-        {isStatic && <GhostIconButton size="sm" label="More" icon={<Ellipsis />} className={btn} />}
+        {retry && <GhostIconButton size={phone ? "md" : "sm"} label="Regenerate" icon={<GptRegenerateIcon />} className={btn} onClick={onRegenerate} />}
+        {isStatic && <GhostIconButton size={phone ? "md" : "sm"} label="More" icon={<GptMoreIcon />} className={btn} />}
       </div>
       {meta ? <span className={cn(phone ? "ml-0.5" : "ml-1.5", "pi-tabular truncate text-(length:--cw-text-sm) leading-(--cw-leading-sm)", T_SECONDARY)}>{meta}</span> : null}
     </div>

@@ -41,6 +41,10 @@
   --pm-dock-glass-bg: rgba(58, 60, 64, 0.44);
   --pm-dock-glass-border: rgba(255, 255, 255, 0.16);
   --pm-dock-glass-shadow: inset 0 0.75px 0 rgba(255, 255, 255, 0.24), inset 0 -0.5px 0 rgba(255, 255, 255, 0.06), 0 12px 32px rgba(0, 0, 0, 0.46);
+  --pm-topbar-pill-bg: rgba(48, 48, 52, 0.88);
+  --pm-topbar-pill-active: rgba(68, 68, 72, 0.96);
+  --pm-topbar-pill-border: rgba(255, 255, 255, 0.14);
+  --pm-topbar-pill-shadow: inset 0 0.5px 0 rgba(255, 255, 255, 0.16), 0 6px 20px rgba(0, 0, 0, 0.28);
   --pm-swipe-pin-bg: rgba(0, 166, 240, 0.24);
   --pm-swipe-pin-fg: #e6f7ff;
   --pm-swipe-archive-bg: #26262b;
@@ -89,6 +93,10 @@
   --pm-dock-glass-bg: rgba(255, 255, 255, 0.72);
   --pm-dock-glass-border: rgba(0, 0, 0, 0.08);
   --pm-dock-glass-shadow: inset 0 0.75px 0 rgba(255, 255, 255, 0.96), 0 12px 28px -8px rgba(0, 0, 0, 0.16);
+  --pm-topbar-pill-bg: rgba(255, 255, 255, 0.9);
+  --pm-topbar-pill-active: rgba(236, 236, 241, 0.96);
+  --pm-topbar-pill-border: rgba(0, 0, 0, 0.085);
+  --pm-topbar-pill-shadow: inset 0 0.75px 0 rgba(255, 255, 255, 0.96), 0 4px 16px rgba(15, 23, 42, 0.07);
   --pm-swipe-pin-bg: rgba(0, 149, 232, 0.14);
   --pm-swipe-pin-fg: #0066a3;
   --pm-swipe-archive-bg: rgba(20, 20, 40, 0.07);
@@ -153,22 +161,73 @@
 }
 /* Back / drawer button side: align icon to body 16px grid */
 .pm-topbar:not([data-variant="home"]) {
-  padding-left: max(8px, var(--pm-inset-left), calc(var(--pm-column-gutter) + 8px));
+  padding-left: max(16px, var(--pm-inset-left), calc(var(--pm-column-gutter) + 16px));
+  padding-right: max(16px, var(--pm-inset-right), calc(var(--pm-column-gutter) + 16px));
 }
-/* Chat top bar sets data-pi-topbar (for composer overlay measurement); product theme narrows PiTopBar padding on that attr, so restore 8px here */
+/* Chat & pushed page top bar (iOS ChatGPT-style floating circular pill + merged action capsule + soft bottom fade scrim) */
 .pi-mobile .pm-topbar[data-pi-topbar]:not([data-variant="home"]) {
-  padding-left: max(8px, var(--pm-inset-left), calc(var(--pm-column-gutter) + 8px));
-  padding-right: max(8px, var(--pm-inset-right), calc(var(--pm-column-gutter) + 8px));
-  background: color-mix(in srgb, var(--pm-ambient-bg) 82%, transparent);
-  -webkit-backdrop-filter: blur(24px) saturate(1.35);
-  backdrop-filter: blur(24px) saturate(1.35);
-  box-shadow: inset 0 -0.5px 0 var(--pm-border);
+  position: relative;
+  z-index: 4;
+  box-sizing: border-box;
+  height: auto;
+  min-height: calc(60px + var(--pm-inset-top));
+  gap: 12px;
+  padding-top: var(--pm-inset-top);
+  padding-bottom: 6px;
+  padding-left: max(16px, var(--pm-inset-left), calc(var(--pm-column-gutter) + 16px));
+  padding-right: max(16px, var(--pm-inset-right), calc(var(--pm-column-gutter) + 16px));
+  background: var(--pm-ambient-bg);
+  -webkit-backdrop-filter: none;
+  backdrop-filter: none;
+  box-shadow: none;
+  border-bottom: 0;
+}
+.pi-mobile .pm-topbar[data-pi-topbar]:not([data-variant="home"])::after {
+  content: "";
+  position: absolute;
+  inset: 100% 0 auto 0;
+  height: 18px;
+  background: linear-gradient(to bottom, var(--pm-ambient-bg) 0%, transparent 100%);
+  pointer-events: none;
+}
+.pi-mobile .pm-topbar:not([data-variant="home"]) > .pm-icon-btn,
+.pi-mobile .pm-search-bar .pm-icon-btn {
+  width: 48px;
+  height: 48px;
+  border-radius: 999px;
+  corner-shape: round;
+  border: 1px solid var(--pm-topbar-pill-border);
+  background: var(--pm-topbar-pill-bg);
+  color: var(--pm-text-1);
+  box-shadow: var(--pm-topbar-pill-shadow);
+  -webkit-backdrop-filter: blur(20px) saturate(1.3);
+  backdrop-filter: blur(20px) saturate(1.3);
+  transition: background-color 140ms ease, transform 120ms cubic-bezier(0.32, 0.72, 0, 1);
+}
+.pi-mobile .pm-topbar:not([data-variant="home"]) > .pm-icon-btn::after,
+.pi-mobile .pm-search-bar .pm-icon-btn::after {
+  inset: 0;
+}
+.pi-mobile .pm-topbar:not([data-variant="home"]) > .pm-icon-btn:hover,
+.pi-mobile .pm-search-bar .pm-icon-btn:hover {
+  background: var(--pm-topbar-pill-bg);
+}
+.pi-mobile .pm-topbar:not([data-variant="home"]) > .pm-icon-btn:active,
+.pi-mobile .pm-search-bar .pm-icon-btn:active {
+  background: var(--pm-topbar-pill-active);
+  transform: scale(0.94);
+}
+.pi-mobile .pm-topbar:not([data-variant="home"]) > .pm-icon-btn-count {
+  width: auto;
+  min-width: 48px;
+  padding: 0 14px;
+  gap: 4px;
 }
 .pm-topbar-title {
   color: var(--pm-text-1);
-  font-size: calc(17.5px + var(--pm-fs));
-  font-weight: 650;
-  letter-spacing: -0.01em;
+  font-size: calc(17px + var(--pm-fs));
+  font-weight: 560;
+  letter-spacing: -0.015em;
 }
 .pm-topbar-heading {
   display: flex;
@@ -181,7 +240,10 @@
   overflow: hidden;
   white-space: nowrap;
   text-overflow: ellipsis;
-  font-size: calc(16px + var(--pm-fs));
+  font-size: calc(17px + var(--pm-fs));
+  font-weight: 560;
+  line-height: calc(22px + var(--pm-lh));
+  letter-spacing: -0.015em;
 }
 .pm-topbar-sub {
   overflow: hidden;
@@ -194,9 +256,15 @@
 .pm-topbar-heading-btn {
   justify-content: center;
   height: 44px;
-  border-radius: 8px;
+  padding: 0 6px;
+  margin-left: -6px;
+  border-radius: 12px;
   corner-shape: squircle;
   text-align: left;
+  transition: background-color 130ms ease;
+}
+.pm-topbar-heading-btn:active {
+  background: var(--pm-hover);
 }
 .pm-icon-btn-count {
   gap: 1px;
@@ -220,6 +288,38 @@
   align-items: center;
   gap: 2px;
   margin-left: auto;
+}
+.pm-topbar-actions:empty {
+  display: none;
+}
+.pi-mobile .pm-topbar[data-variant="chat"] .pm-topbar-actions {
+  gap: 0;
+  height: 48px;
+  padding: 0 4px;
+  border: 1px solid var(--pm-topbar-pill-border);
+  border-radius: 999px;
+  corner-shape: round;
+  background: var(--pm-topbar-pill-bg);
+  box-shadow: var(--pm-topbar-pill-shadow);
+  -webkit-backdrop-filter: blur(20px) saturate(1.3);
+  backdrop-filter: blur(20px) saturate(1.3);
+}
+.pi-mobile .pm-topbar[data-variant="chat"] .pm-topbar-actions .pm-icon-btn {
+  width: 40px;
+  height: 40px;
+  border: 0;
+  border-radius: 999px;
+  corner-shape: round;
+  background: transparent;
+  box-shadow: none;
+  color: var(--pm-text-1);
+}
+.pi-mobile .pm-topbar[data-variant="chat"] .pm-topbar-actions .pm-icon-btn::after {
+  inset: -4px -1px;
+}
+.pi-mobile .pm-topbar[data-variant="chat"] .pm-topbar-actions .pm-icon-btn:active {
+  background: var(--pm-topbar-pill-active);
+  transform: scale(0.92);
 }
 .pm-icon-btn {
   position: relative;

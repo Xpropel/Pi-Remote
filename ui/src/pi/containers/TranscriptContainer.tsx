@@ -38,7 +38,7 @@ import { useSessionLaunching } from "@/pi/model/sessionLaunch"
 import type { Item } from "@/relay/transcript"
 import { resolveFileRefFromItems } from "@/shell/filePreview"
 import { openPiDialog, PI_UI_IDS, type PiContainerProps, type PiSessionExtras } from "./types"
-import { commandErrorText, openQueueEdit, useLegacyStyle } from "./cShared"
+import { commandErrorText, openQueueEdit, runRegenerateNow, useLegacyStyle } from "./cShared"
 import { sharedSendNowLock } from "@/components/pi/composer/queueGuard"
 import { t, tpl } from "../../i18n/index.ts"
 
@@ -268,7 +268,10 @@ export function TranscriptContainer(props: PiContainerProps & { extras?: PiSessi
         void queueCancel(item.queueId).catch((error) => notify(commandErrorText(error, t("Queue operation failed")), "bad"))
       },
       queueEdit: (item) => item.queueId && openQueueEdit(act, variant, item.queueId),
-      regenerate: () => openPiDialog({ act, variant }, { id: PI_UI_IDS.regenerate, arg: roomId }),
+      regenerate: () => {
+        hapticImpact("light")
+        void runRegenerateNow(relay)
+      },
       copyReply: async (item) => {
         const text = turnTextOf(itemsRef.current, item.key)
         if (!text) return false
