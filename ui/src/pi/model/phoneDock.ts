@@ -1,13 +1,13 @@
 /**
- * 手机 dock 与带输入框 sheet 的几何（design §4.2 规则 3–4、§4.3、§10；v1.2 D-05，v1.3 R2-M-07）。纯函数，node --test 直接加载。
+ * Geometry for mobile dock and sheets with inputs (design §4.2 rules 3-4, §4.3, §10; v1.2 D-05, v1.3 R2-M-07). Pure functions loaded directly by node --test.
  */
 
 export type PiPhoneDockLayout = {
-  /** dock 总高上限（审批卡 + composer）：键盘收起 50%、开着 60% */
+  /** Total dock max height (approval card + composer): 50% keyboard hidden, 60% keyboard open */
   dockMax: number
-  /** 审批卡限高：键盘开着 40%，收起时同 dockMax */
+  /** Approval card max height: 40% keyboard open, same as dockMax when hidden */
   approvalMax: number
-  /** 审批卡实际高度（裁到 approvalMax）；没有审批卡为 0 */
+  /** Actual approval card height (clamped to approvalMax); 0 if no approval card */
   approvalHeight: number
 }
 
@@ -15,7 +15,7 @@ function finite(n: unknown): n is number {
   return typeof n === "number" && Number.isFinite(n)
 }
 
-/** vvHeight 不可用（缺失 / ≤0）时返回 null。舞台 844 收起 → 422；508 开着 → dock 305、审批 203。 */
+/** Returns null when vvHeight is unavailable (missing / <=0). Stage 844 hidden -> 422; 508 open -> dock 305, approval 203. */
 export function phoneDockLayout(vvHeight: number, keyboardOpen: boolean, approvalHeight: number | null | undefined): PiPhoneDockLayout | null {
   if (!finite(vvHeight) || vvHeight <= 0) return null
   const dockMax = Math.round(vvHeight * (keyboardOpen ? 0.6 : 0.5))
@@ -27,24 +27,24 @@ export function phoneDockLayout(vvHeight: number, keyboardOpen: boolean, approva
 export type PiSheetLayoutInput = {
   vvHeight: number
   vvOffsetTop: number
-  /** 把手 + 标题行 */
+  /** Handle + title row */
   headerHeight: number
-  /** 只算内容区 */
+  /** Content area only */
   contentHeight: number
   footerHeight: number
   safeTop: number
-  /** full = PiSheet(full) / 手机版 PiDialog：高度固定为上限 */
+  /** full = PiSheet(full) / mobile PiDialog: height fixed at cap */
   size?: "auto" | "half" | "full"
 }
 export type PiSheetLayout = { top: number; height: number; bodyHeight: number; compact: boolean }
 
-/** 低于这个高度去掉把手和标题行（§4.3） */
+/** Below this height drop the handle and title row (§4.3) */
 export const PI_SHEET_COMPACT_BELOW = 160
 
 /**
- * 键盘下的 sheet（§4.3）：高 = min(header + content + footer, vvHeight − safeTop − 24)，full 固定为上限；
- * 底边贴可视视口底：top = vvOffsetTop + vvHeight − 高；高 < 160 时 compact（不出把手和标题，bodyHeight 不减 header）。
- * vvHeight 不可用时返回 null。
+ * Sheet above keyboard (§4.3): height = min(header + content + footer, vvHeight - safeTop - 24); full fixes height at cap;
+ * bottom edge hugs visual viewport bottom: top = vvOffsetTop + vvHeight - height; height < 160 enables compact (no handle or title, bodyHeight does not subtract header).
+ * Returns null when vvHeight is unavailable.
  */
 export function sheetLayout(input: PiSheetLayoutInput): PiSheetLayout | null {
   const { vvHeight, headerHeight, contentHeight, footerHeight } = input

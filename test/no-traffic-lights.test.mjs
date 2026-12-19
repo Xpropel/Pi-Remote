@@ -1,4 +1,4 @@
-// 产品要求：界面不画 macOS 风格假窗口三色点（网页不是原生窗口，装饰性圆点会误导）。
+// Product requirement: UI must not render fake macOS-style window traffic-light dots (the web app is not a native window, so decorative dots mislead users).
 import test from "node:test"
 import assert from "node:assert/strict"
 import { readdir, readFile } from "node:fs/promises"
@@ -18,26 +18,26 @@ async function walk(dir) {
 }
 
 const FORBIDDEN = [
-  { needle: "TrafficLights", why: "Cursor kit 三色点组件不得再被渲染/导出" },
-  { needle: "data-slot=\"traffic-lights\"", why: "不得渲染 traffic-lights DOM" },
-  { needle: "--cw-traffic", why: "Cursor traffic token 已删除" },
+  { needle: "TrafficLights", why: "Cursor kit traffic-light component must no longer be rendered or exported" },
+  { needle: "data-slot=\"traffic-lights\"", why: "must not render traffic-lights DOM" },
+  { needle: "--cw-traffic", why: "Cursor traffic token has been removed" },
 ]
 
-test("产品代码不再包含任何三色点实现", async () => {
+test("Product code no longer contains any traffic-light implementation", async () => {
   const roots = [fileURLToPath(new URL("../ui/src/components/", import.meta.url)), fileURLToPath(new URL("../ui/src/pi/variants/", import.meta.url))]
   const files = (await Promise.all(roots.map((dir) => walk(dir)))).flat()
   assert.ok(files.length > 20)
   for (const file of files) {
     const text = await readFile(file, "utf8")
     for (const { needle, why } of FORBIDDEN) {
-      assert.equal(text.includes(needle), false, `${path.relative(ROOT, file)} 仍包含 ${needle}（${why}）`)
+      assert.equal(text.includes(needle), false, `${path.relative(ROOT, file)} still contains ${needle} (${why})`)
     }
   }
 })
 
-test("Cursor traffic token 已从 tokens/theme 删除", async () => {
+test("Cursor traffic token has been removed from tokens/theme", async () => {
   for (const file of ["../ui/src/pi/styles/tokens.css", "../ui/src/pi/styles/tokens.local.css", "../ui/src/pi/styles/theme.css"]) {
     const text = await readFile(new URL(file, import.meta.url), "utf8")
-    assert.equal(text.includes("--cw-traffic"), false, `${file} 仍含 --cw-traffic token`)
+    assert.equal(text.includes("--cw-traffic"), false, `${file} still contains --cw-traffic token`)
   }
 })

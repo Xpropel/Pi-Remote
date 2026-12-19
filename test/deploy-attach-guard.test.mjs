@@ -1,6 +1,6 @@
-// deploy/attach.cjs 本地安全 guard（Round 1 事故补丁）：
-// ① env 来源显式可配（--env > ATTACH_ENV_FILE > 默认根 .env，且默认会打印风险提示）
-// ② 非 localhost relay 且未 --allow-remote → 启动前直接退出；③ 本文件只验证纯函数/CLI 静态行为，不真实连接。
+// Local safety guard for deploy/attach.cjs (Round 1 incident patch):
+// 1. env source is explicitly configurable (--env > ATTACH_ENV_FILE > default root .env, with a risk notice by default)
+// 2. Non-local relay without --allow-remote -> exit before startup; 3. This file verifies only pure functions / static CLI behavior without real connections.
 import test from "node:test"
 import assert from "node:assert/strict"
 import fs from "node:fs"
@@ -15,7 +15,7 @@ const ROOT = path.resolve(import.meta.dirname, "..")
 
 const tmpDir = () => fs.mkdtempSync(path.join(os.tmpdir(), "pi-attach-guard-"))
 
-test("isLocalRelayHost：只认 localhost / 127.0.0.0/8 / ::1", () => {
+test("isLocalRelayHost: accepts only localhost / 127.0.0.0/8 / ::1", () => {
   for (const host of ["localhost", "LOCALHOST", "127.0.0.1", "127.8.9.10", "::1", "[::1]", " 127.0.0.1 "]) {
     assert.equal(attach.isLocalRelayHost(host), true, host)
   }
@@ -24,28 +24,28 @@ test("isLocalRelayHost：只认 localhost / 127.0.0.0/8 / ::1", () => {
   }
 })
 
-test("relayHostOf：解析 ws/wss；非法地址返回 null", () => {
+test("relayHostOf: parses ws/wss and returns null for invalid URLs", () => {
   assert.equal(attach.relayHostOf("ws://127.0.0.1:7001"), "127.0.0.1")
   assert.equal(attach.relayHostOf("wss://relay.example.com/path"), "relay.example.com")
   assert.equal(attach.relayHostOf("not a url"), null)
   assert.equal(attach.relayHostOf(""), null)
 })
 
-test("attachRelaySafetyError：本地放行；远端默认阻止；--allow-remote 放行；非法地址阻止", () => {
+test("attachRelaySafetyError: allows local; blocks remote by default; allows with --allow-remote; blocks invalid URLs", () => {
   assert.equal(attach.attachRelaySafetyError("ws://127.0.0.1:7001"), null)
   assert.equal(attach.attachRelaySafetyError("ws://localhost:7001"), null)
   const blocked = attach.attachRelaySafetyError("ws://relay.prod.example:7001")
-  assert.ok(blocked, "远端 relay 默认必须阻止")
-  assert.match(blocked, /非本地 relay/)
+  assert.ok(blocked, "remote relay must be blocked by default")
+  assert.match(blocked, /Non-local relay/)
   assert.match(blocked, /relay\.prod\.example/)
   assert.match(blocked, /--allow-remote/)
   assert.equal(attach.attachRelaySafetyError("ws://relay.prod.example:7001", { allowRemote: true }), null)
-  assert.match(attach.attachRelaySafetyError("nope"), /无法解析/)
+  assert.match(attach.attachRelaySafetyError("nope"), /Unable to parse/)
 })
 
-test("resolveEnvFile：--env > ATTACH_ENV_FILE > 默认根 .env（来源可追踪）", () => {
+test("resolveEnvFile: --env > ATTACH_ENV_FILE > default root .env (traceable source)", () => {
   const def = attach.resolveEnvFile([], {})
-  assert.deepEqual(def, { path: path.join(ROOT, ".env"), source: "默认根 .env", explicit: false })
+  assert.deepEqual(def, { path: path.join(ROOT, ".env"), source: "default root .env", explicit: false })
   assert.deepEqual(attach.resolveEnvFile([], { ATTACH_ENV_FILE: "/tmp/pi-attach.env" }), {
     path: "/tmp/pi-attach.env",
     source: "ATTACH_ENV_FILE",
@@ -59,21 +59,21 @@ test("resolveEnvFile：--env > ATTACH_ENV_FILE > 默认根 .env（来源可追�
   assert.deepEqual(attach.resolveEnvFile(["--env=/tmp/eq.env"], {}).path, "/tmp/eq.env")
   assert.deepEqual(attach.resolveEnvFile([], {}, "/tmp/custom-root"), {
     path: "/tmp/custom-root/.env",
-    source: "默认根 .env",
+    source: "default root .env",
     explicit: false,
   })
 })
 
-test("parseArgs：--env / --allow-remote 解析；--env 缺值报错", () => {
+test("parseArgs: parses --env / --allow-remote; throws when --env lacks a value", () => {
   const args = attach.parseArgs(["--env", "/tmp/x.env", "--allow-remote"])
   assert.equal(args.env, "/tmp/x.env")
   assert.equal(args.allowRemote, true)
   assert.equal(attach.parseArgs(["--env=/tmp/y.env"]).env, "/tmp/y.env")
-  assert.equal(attach.parseArgs([]).allowRemote, false, "默认不允许远端")
-  assert.throws(() => attach.parseArgs(["--env"]), /--env 需要/)
+  assert.equal(attach.parseArgs([]).allowRemote, false, "remote disallowed by default")
+  assert.throws(() => attach.parseArgs(["--env"]), /--env requires/)
 })
 
-test("doctor：非本地 relay 只给警告（只读探测，不退出、不鉴权）", async () => {
+test("doctor: non-local relay only emits a warning (read-only probe, no exit, no auth)", async () => {
   const dir = tmpDir()
   const envPath = path.join(dir, ".env")
   fs.writeFileSync(envPath, "PI_REMOTE_RELAY=ws://relay.prod.example:7001\nPI_REMOTE_DEVICE_ID=d1\nPI_REMOTE_TOKEN=t\n", "utf8")
@@ -86,11 +86,11 @@ test("doctor：非本地 relay 只给警告（只读探测，不退出、不鉴�
     spawnSyncImpl: () => ({ status: 0, stdout: "" }),
   })
   assert.equal(code, 0)
-  assert.ok(lines.some((line) => line.includes("非本地 relay")), lines.join("\n"))
+  assert.ok(lines.some((line) => line.includes("Non-local relay")), lines.join("\n"))
   fs.rmSync(dir, { recursive: true, force: true })
 })
 
-test("CLI guard：远端 relay 启动前退出（exit 2），本地测试环境不会真的连出去", () => {
+test("CLI guard: exits before starting on remote relay (exit 2); local test never connects out", () => {
   const dir = tmpDir()
   const envPath = path.join(dir, "local-test.env")
   fs.writeFileSync(envPath, "PI_REMOTE_RELAY=ws://relay.prod.example:7001\nPI_REMOTE_DEVICE_ID=guard-device\nPI_REMOTE_TOKEN=guard-token\n", "utf8")
@@ -100,16 +100,16 @@ test("CLI guard：远端 relay 启动前退出（exit 2），本地测试环境�
     timeout: 15000,
   })
   assert.equal(r.status, 2, r.stdout + r.stderr)
-  assert.match(r.stderr, /非本地 relay/)
+  assert.match(r.stderr, /Non-local relay/)
   assert.match(r.stderr, /relay\.prod\.example/)
   assert.match(r.stderr, /--allow-remote/)
-  // env 来源日志（①）：显式 --env 必须打印来源
-  assert.match(r.stdout, /env 文件：.*local-test\.env（来源：--env）/)
-  // 本地测试 env 文件里没有生产令牌；guard 在构造连接前退出（不产生 relay 连接）
+  // env source log (1): explicit --env must print source
+  assert.match(r.stdout, /env file:.*local-test\.env \(source: --env\)/)
+  // Local test env file has no production token; guard exits before creating a relay connection
   fs.rmSync(dir, { recursive: true, force: true })
 })
 
-test("CLI guard：--env 指向不存在的文件 → 退出 1 并报错（不落回默认根 .env）", () => {
+test("CLI guard: --env pointing to missing file exits 1 with error (never falls back to default root .env)", () => {
   const missing = path.join(tmpDir(), "missing.env")
   const r = spawnSync(process.execPath, [path.join(ROOT, "deploy/attach.cjs"), "--env", missing], {
     cwd: ROOT,
@@ -117,5 +117,5 @@ test("CLI guard：--env 指向不存在的文件 → 退出 1 并报错（不落
     timeout: 15000,
   })
   assert.equal(r.status, 1, r.stdout + r.stderr)
-  assert.match(r.stderr, /找不到 --env\/ATTACH_ENV_FILE 指定的 env 文件/)
+  assert.match(r.stderr, /Env file specified by --env\/ATTACH_ENV_FILE not found/)
 })

@@ -6,8 +6,8 @@ import { useMenuContext } from "./MenuSurface"
 export type MenuLabelProps = ComponentProps<"div">
 
 /**
- * 分组小标题 / 菜单标题（Repos、Recents、Run on、Self-Hosted Machines、Actions、Suggestions）。
- * 12px/400 --cw-text-3，左缘与菜单项图标左缘对齐，行高约 24。
+ * Group subheader / menu heading (Repos, Recents, Run on, Self-Hosted Machines, Actions, Suggestions).
+ * 12px/400 --cw-text-3, left edge aligned with menu item icons, line height ~24.
  */
 export function MenuLabel({ className, ...rest }: MenuLabelProps) {
   const { kind } = useMenuContext()

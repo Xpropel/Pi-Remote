@@ -29,6 +29,7 @@ import {
 import type { LazySend } from "./lazySession.ts"
 import { deletedStorage, filterSessionsMapByDeleted, omitRecordKeyWhen } from "./relayHelpers.ts"
 import type { Notice } from "./relayTypes.ts"
+import { t } from "../i18n/index.ts"
 
 export interface UseRelaySessionOpsArgs {
   channel: CommandChannel
@@ -70,10 +71,10 @@ export function useRelaySessionOps(args: UseRelaySessionOpsArgs) {
   const deleteSessionFile = useCallback(
     async ({ sessionId, sessionPath, roomId }: { sessionId: string; sessionPath: string; roomId: string }) => {
       const target = typeof sessionPath === "string" ? sessionPath.trim() : ""
-      if (!target) throw new RelayError("bad_args", "缺少会话路径")
-      if (!authedRef.current) throw new RelayError("offline", "连接已断开，稍后再试")
+      if (!target) throw new RelayError("bad_args", t("Missing session path"))
+      if (!authedRef.current) throw new RelayError("offline", t("Connection lost. Try again later"))
       const room = roomId ? roomsRef.current.find((item) => item.id === roomId) : undefined
-      if (!room?.online) throw new RelayError("room_offline", "这个项目里的 pi 已经不在运行了")
+      if (!room?.online) throw new RelayError("room_offline", t("pi is no longer running in this project"))
       const data = await channel.command(room.id, "delete_session", { sessionPath: target }, COPY.requestTimeout)
       const deviceId = roomDeviceId(room)
       const platform = devicePlatformOf(devicesRef.current, deviceId)
@@ -96,7 +97,7 @@ export function useRelaySessionOps(args: UseRelaySessionOpsArgs) {
   const hideSession = useCallback(
     async ({ deviceId, sessionId }: { deviceId?: string; sessionId: string }) => {
       const id = typeof sessionId === "string" ? sessionId.trim() : ""
-      if (!id) throw new RelayError("bad_args", "缺少会话 id")
+      if (!id) throw new RelayError("bad_args", t("Missing session ID"))
       const hidden = rememberDeletedSession(deletedStorage(), id, Date.now(), HIDDEN_SESSION_TTL_MS)
       const rest = withoutDeletedRooms(roomsRef.current, hidden, roomRef.current || null)
       if (rest !== roomsRef.current) {

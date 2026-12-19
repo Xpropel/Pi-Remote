@@ -1,7 +1,8 @@
 /**
- * Composer 语音听写（Web Speech API）纯逻辑（无 React / 无 DOM，node --test 直载）。
+ * Composer voice dictation (Web Speech API) pure logic (no React / DOM; loaded directly by node --test).
  */
 import { chordOf, chordSignature, keycapOf, type ShortcutKeyInput } from "../settings/pages/shortcutsLogic.ts"
+import { tpl } from "../../i18n/index.ts"
 
 export interface SpeechRecognitionAlternativeLike {
   transcript?: string
@@ -45,7 +46,7 @@ export interface DictationKeyEvent extends ShortcutKeyInput {
   repeat?: boolean
 }
 
-/** 从宿主对象取可用的 SpeechRecognition 构造器（优先标准，回落 webkit 前缀）。 */
+/** Extract available SpeechRecognition constructor from host object (prefer standard, fall back to webkit prefix). */
 export function speechRecognitionCtorOf(
   scope: { SpeechRecognition?: unknown; webkitSpeechRecognition?: unknown } | null | undefined,
 ): SpeechRecognitionConstructor | null {
@@ -55,7 +56,7 @@ export function speechRecognitionCtorOf(
   return null
 }
 
-/** 把语音识别结果列表拼成一段可读文本。 */
+/** Join speech recognition result list into readable text. */
 export function collectRecognitionTranscript(results: SpeechRecognitionEventLike["results"] | null | undefined): string {
   if (!results || typeof results.length !== "number") return ""
   const chunks: string[] = []
@@ -67,13 +68,13 @@ export function collectRecognitionTranscript(results: SpeechRecognitionEventLike
   return chunks.join("").trim()
 }
 
-/** 将听写结果合入听写开始前的基础草稿，保留既有文本并在需要时补一个空格。 */
+/** Merge dictation transcript into pre-dictation base draft, preserving existing text and adding a space when needed. */
 export function mergeDictationDraft(baseDraft: string, spoken: string): string {
   const clean = spoken.trim()
   if (!clean) return baseDraft
   if (!baseDraft) return clean
   if (/[\s\n]$/.test(baseDraft)) return `${baseDraft}${clean}`
-  return `${baseDraft} ${clean}`
+  return tpl`${baseDraft} ${clean}`
 }
 
 const RECOGNITION_LANG_DEFAULTS: Record<string, string> = {
@@ -103,7 +104,7 @@ function normalizeRecognitionTag(tag: string | undefined): string {
   return trimmed
 }
 
-/** 规范化听写识别语言；"auto" 跟随浏览器语言并回落 zh-CN。 */
+/** Normalize dictation recognition language; "auto" follows browser language and falls back to zh-CN. */
 export function resolveRecognitionLang(language: string | undefined, browserLang?: string): string {
   const normalized = language?.trim()
   if (normalized && normalized.toLowerCase() !== "auto") {
@@ -135,7 +136,7 @@ function normalizeShortcutPart(part: string): string {
   return mapped ?? part.trim()
 }
 
-/** 判断一次 keydown 是否命中设置中的听写快捷键（兼容单键 Caps Lock 与组合键）。 */
+/** Check whether a keydown matches the configured dictation shortcut (supports single-key Caps Lock and chords). */
 export function dictationShortcutMatchesEvent(shortcut: string, event: DictationKeyEvent): boolean {
   if (!shortcut || event.isComposing || event.keyCode === 229 || event.repeat) return false
   const parts = shortcut

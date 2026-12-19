@@ -19,23 +19,23 @@ import { PiRoot, PiSheet } from "@/components/pi/shared"
 export const piScreen: PiScreenMeta = {
   id: "queue-panel",
   area: "c",
-  title: "排队面板",
+  title: "Queue panel",
   states: [
-    "编辑中（就地文本框 + 「保存 / 取消」；被截断的条目先「正在拉取全文…」）",
-    "冲突（「这条刚在别处改过 · 用我的 / 用新的」）",
-    "立即发送（按设置走「打断当前操作」或「等当前工具结束」）",
-    "发送失败（红字「发送失败 · 重试」）",
-    "离线 outbox（面板第一段「本页待发 · 等重连」，每行带「取消」；回放失败的行红字「发送失败 · 重试 / 取消」；tray pill 写「排队 N · 等重连」，N 含 outbox）",
-    "编辑中的手机 sheet 遇到键盘（PiSheet keyboardOpen，按 sheetLayout（pi/model/phoneDock.ts）贴可视视口：sheet 高 ≤ 508 − 47 − 24 = 437，「保存 / 取消」钉在键盘上沿，底部内边距 8，内容区内滚动）",
+    "Editing (inline textarea + Save / Cancel; truncated entries first show 'Fetching full text...')",
+    "Conflict ('Edited elsewhere just now · Keep mine / Use latest')",
+    "Send now (per settings: 'Interrupt current action' or 'Wait for current tool')",
+    "Send failed (red 'Failed to send · Retry')",
+    "Offline outbox (first section 'Pending on this page · waiting to reconnect' with Cancel per row; failed replays show red 'Failed to send · Retry / Cancel'; tray pill reads 'Queued N · waiting to reconnect' including outbox)",
+    "Phone edit sheet with keyboard (PiSheet keyboardOpen sized via sheetLayout in pi/model/phoneDock.ts: max height <= 508 - 47 - 24 = 437, Save / Cancel pinned above keyboard with 8px bottom padding, inner scroll)",
   ],
   notes:
-    "F08 F09。运行中的 r-s1：remote_queue_state rev 12（q1 等这轮结束、q2 已插入当前回合）+ 本机 queue_update（followUp 1 条，只读）；tray「排队 2」= 仍在等的条目（q1 + 本机 1）。排队消息编辑 / 取消属 run-brief ⑦ 未核实项，面板版式整套推断。mock 改动：q1 正文、q2 时间（见 c/mock.ts 注释）。",
+    "F08 F09. Running r-s1: remote_queue_state rev 12 (q1 waiting for turn end, q2 injected into current turn) + local queue_update (1 read-only followUp); tray 'Queued 2' = pending entries (q1 + 1 local). Queue editing / cancellation is unverified (run-brief #7), layout inferred. Mock tweaks: q1 text and q2 timestamps (see c/mock.ts comments).",
 }
 
 export default function Screen({ viewport, theme }: PiScreenProps) {
   const phone = viewport === "phone"
   const variant = phone ? "phone" : "desktop"
-  const queuePill: PiTrayItem = { kind: "queue", label: `排队 ${queueWaitingCount()}`, active: true }
+  const queuePill: PiTrayItem = { kind: "queue", label: `Queued ${queueWaitingCount()}`, active: true }
   const dock = (
     <PiComposerDock static
       variant={variant}
@@ -63,7 +63,7 @@ export default function Screen({ viewport, theme }: PiScreenProps) {
           roomId="r-s1"
           dock={dock}
           sheet={
-            <PiSheet static title="排队" subtitle={`${queueWaitingCount()} 条在等`} size="half" bodyClassName="px-4">
+            <PiSheet static title="Queue" subtitle={`${queueWaitingCount()} waiting`} size="half" bodyClassName="px-4">
               <PiQueuePanel static variant="phone" remote={C_REMOTE_QUEUE} host={C_HOST_QUEUE} now={C_NOW} bare />
             </PiSheet>
           }

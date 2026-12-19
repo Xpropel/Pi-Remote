@@ -1,23 +1,24 @@
 /**
- * 设置 › 模型与会话 · 纯数据适配（无 React / 无 DOM / 无副作用），node --test 直接加载。
+ * Settings > Models & Sessions · pure data adapters (no React / DOM / side effects), tested with node --test.
  *
- * 设计册 §4 的四组：默认模型 / 供应商 / 上下文压缩 / 新会话。
- * 读侧只用现成只读命令（附录 A）：
- *   get_settings         默认模型 / 默认思考等级 / hideThinkingBlock / modelThinkingLevels / compaction.*
- *   get_provider_auth    供应商清单与登录状态（不含密钥）
- *   get_available_models 供应商下的模型清单 + 认证可用清单（Model.baseUrl 给「接口地址」）
+ * Design book §4 four groups: Default model / Providers / Context compaction / New session.
+ * Read side uses existing read-only commands (Appendix A):
+ *   get_settings         default model / default thinking level / hideThinkingBlock / modelThinkingLevels / compaction.*
+ *   get_provider_auth    provider list and login state (no secrets)
+ *   get_available_models models per provider + auth-available list (Model.baseUrl provides endpoint)
  *   get_state            autoCompactionEnabled
- * 写侧全部是 ◐：本模块只把值整理成只读呈现，不提供任何写入函数。
+ * Write side is handled elsewhere; this module only formats values for read-only display.
  *
- * 口径：缺字段就回 null（页面写「—」），不拿当前会话值冒充持久默认值，也不拼默认值。
+ * Missing fields return null (UI shows "-"), never substituting session values or invented defaults.
  */
 import { localizeServerMessage } from "../../../i18n/serverMessages.ts"
+import { t, tpl } from "../../../i18n/index.ts"
 
 /* ------------------------------------------------------------------ */
-/* 思考等级                                                            */
+/* Thinking levels                                                    */
 /* ------------------------------------------------------------------ */
 
-/** pi 的七档（docs/settings.md §Model and thinking）：档位由 pi 按当前模型返回，这里只做文案映射。 */
+/** pi's seven levels (docs/settings.md §Model and thinking): pi reports supported levels per model; this only maps labels. */
 export const MODEL_THINKING_LEVELS = ["off", "minimal", "low", "medium", "high", "xhigh", "max"] as const
 export type ModelThinkingLevel = (typeof MODEL_THINKING_LEVELS)[number]
 
@@ -31,8 +32,8 @@ export const MODEL_THINKING_LEVEL_LABELS: Record<ModelThinkingLevel, string> = {
   max: "Max",
 }
 
-/** 设计稿「默认思考等级」行下的说明。 */
-export const MODEL_THINKING_LEVELS_COPY = "共七档：Off / Minimal / Low / Medium / High / XHigh / Max"
+/** Helper text under the "Default thinking level" row. */
+export const MODEL_THINKING_LEVELS_COPY = t("Seven levels: Off / Minimal / Low / Medium / High / XHigh / Max")
 
 export function thinkingLevelLabelOf(value: unknown): string | null {
   if (typeof value !== "string") return null
@@ -40,7 +41,7 @@ export function thinkingLevelLabelOf(value: unknown): string | null {
 }
 
 /* ------------------------------------------------------------------ */
-/* 设置回包                                                            */
+/* Settings response                                                  */
 /* ------------------------------------------------------------------ */
 
 function asRecord(value: unknown): Record<string, unknown> | null {
@@ -65,26 +66,26 @@ function nonNegativeNumber(value: unknown): number | null {
   return typeof value === "number" && Number.isFinite(value) && value >= 0 ? value : null
 }
 
-/** get_settings 回包是 { settings } 或裸设置对象；两种都吃。 */
+/** get_settings returns either { settings } or a bare settings object; accept both. */
 export function settingsRecordOf(value: unknown): Record<string, unknown> {
   const outer = asRecord(value)
   if (!outer) return {}
   return asRecord(outer.settings) ?? outer
 }
 
-/** pi 的设置默认值（docs/settings.md §Compaction），仅用于 ◌ 只读数值行读不到时展示。 */
+/** pi compaction defaults (docs/settings.md §Compaction), used only when read-only rows fail to fetch values. */
 export const MODEL_COMPACTION_DEFAULTS = { reserveTokens: 16384, keepRecentTokens: 20000 } as const
 
 export interface ModelSettingsView {
   defaultModel: string | null
   defaultProvider: string | null
-  /** 已映射成设计稿中文档位（关 / 最小 / … / 最高）；读不到就是 null。 */
+  /** Mapped thinking level label (Off / Minimal / ... / Max), or null if unavailable. */
   defaultThinkingLevel: string | null
-  /** 显示思考过程 = !hideThinkingBlock（pi 默认 false，即默认显示）。 */
+  /** Show thinking process = !hideThinkingBlock (pi defaults false, i.e. shown). */
   showThinking: boolean
   reserveTokens: number | null
   keepRecentTokens: number | null
-  /** "provider/modelId" → 中文档位，供供应商卡的「思考·最高」列。 */
+  /** "provider/modelId" -> level label, used for the provider card's thinking column. */
   modelThinkingLevels: Record<string, string>
 }
 
@@ -110,7 +111,7 @@ export function modelSettingsOf(value: unknown): ModelSettingsView {
 }
 
 /* ------------------------------------------------------------------ */
-/* 供应商与模型                                                        */
+/* Providers and models                                               */
 /* ------------------------------------------------------------------ */
 
 export type ModelProviderState = "connected" | "disconnected" | "unknown"
@@ -143,19 +144,19 @@ export interface ModelConfigProviderData {
 }
 
 export interface ModelRow {
-  /** provider/modelId，与 modelThinkingLevels 的键一致。 */
+  /** provider/modelId, matching modelThinkingLevels keys. */
   key: string
   provider: string
   modelId: string
-  /** 卡内左列展示的模型名（等宽），照设计稿用 modelId。 */
+  /** Monospace model name shown in left column (matches design using modelId). */
   label: string
-  /** 可读显示名（来自 get_available_models / models.json），缺失时为空。 */
+  /** Human-readable display name (from get_available_models / models.json), if available. */
   name?: string | null
-  /** 「思考·最高」里的档位；没配就是 null（页面不编值）。 */
+  /** Thinking level label; null if unset (never fabricated). */
   thinking: string | null
-  /** 认证可用 = 开（pi 的可用清单）；或来自 enabledModels 白名单。 */
+  /** Auth-available = enabled (pi available list), or listed in enabledModels allow-list. */
   enabled: boolean
-  /** 来自 models.json 的模型定义（存在即可在设置中编辑/删除）。 */
+  /** Model definition from models.json (present if editable/deletable in settings). */
   customModel?: ModelConfigModelData | null
 }
 
@@ -163,12 +164,12 @@ export interface ProviderRow {
   id: string
   name: string
   state: ModelProviderState
-  /** 去掉协议与尾斜杠后的接口地址，例如 api.stepfun.com/v1。 */
+  /** Endpoint with protocol and trailing slash stripped, e.g. api.stepfun.com/v1. */
   endpoint: string | null
-  /** 密钥是否已配置；未知就是 null。 */
+  /** Whether API key is configured; null if unknown. */
   configured: boolean | null
   models: ModelRow[]
-  /** 来自 get_models_config 的供应商详情，供编辑弹窗预填。 */
+  /** Provider details from get_models_config for pre-filling the edit dialog. */
   customConfig?: ModelConfigProviderData | null
 }
 
@@ -226,7 +227,7 @@ export function modelsConfigOf(value: unknown): ModelConfigProviderData[] {
   return out
 }
 
-/** "https://api.stepfun.com/v1/" → "api.stepfun.com/v1"（设计稿的接口地址写法）。 */
+/** "https://api.stepfun.com/v1/" -> "api.stepfun.com/v1" (endpoint display format). */
 export function endpointLabelOf(value: unknown): string | null {
   const raw = nonEmptyString(value)
   if (!raw) return null
@@ -266,7 +267,7 @@ function modelsOf(value: unknown): RawModel[] {
   return rows
 }
 
-/** get_available_models.available 的键集合；字段缺失返回 null（表示「可用清单没给」）。 */
+/** Key set for get_available_models.available; returns null when field is absent. */
 function availableKeysOf(value: unknown): Set<string> | null {
   const record = asRecord(value)
   if (!Array.isArray(record?.available)) return null
@@ -306,8 +307,8 @@ function authProvidersOf(value: unknown): RawAuthProvider[] {
 }
 
 /**
- * 供应商卡数据：以 get_provider_auth 的顺序为准，再补上只出现在模型清单里的供应商。
- * 登录状态只认 configured（true/false），读不到就是 unknown —— 不猜「已连接」。
+ * Provider card data: keeps get_provider_auth order, then appends providers found only in the model list.
+ * Connection state strictly trusts `configured` (true/false); missing means unknown (never guesses "connected").
  */
 export function providerRowsOf(
   authData: unknown,
@@ -406,12 +407,12 @@ export function toggledEnabledModelsOf(
   return base.filter((entry) => entry !== targetKey && entry !== modelIdOnly)
 }
 
-/** 未配置密钥的供应商少于这个数时不折叠（折叠只为压住 pi 内置目录的几十个空供应商）。 */
+/** Don't fold unconfigured providers when fewer than this count (folding only keeps dozens of built-in empty providers manageable). */
 export const MODEL_PROVIDER_FOLD_MIN = 4
 
 /**
- * 供应商卡的默认展示：unconfigured 判为未配置的收进一行「另有 N 个」，其余照常列出。
- * 一个可展示的都没有、或未配置的不多时不折叠，原样返回。
+ * Default provider card display: folds entries flagged by `unconfigured` into a "N more" row, leaving the rest visible.
+ * Does not fold when nothing is primary or too few are unconfigured.
  */
 export function providerFoldOf<T>(providers: readonly T[], unconfigured: (provider: T) => boolean): { primary: T[]; folded: T[] } {
   const primary = providers.filter((provider) => !unconfigured(provider))
@@ -420,12 +421,12 @@ export function providerFoldOf<T>(providers: readonly T[], unconfigured: (provid
   return { primary, folded }
 }
 
-/** 供应商是否带有用户在 models.json 或 auth.json 中显式写入的配置。 */
+/** Whether the provider has explicit user configuration in models.json or auth.json. */
 export function hasUserProviderConfig(provider: ProviderRow): boolean {
   return Boolean(provider.customConfig?.inModelsJson || provider.customConfig?.inAuthJson)
 }
 
-/** 未被用户配置、仅来自内置目录的未认证供应商（无论数量多少都可折起，不淹没设置页）。 */
+/** Built-in catalog provider without user config or auth (foldable regardless of count so settings stay uncluttered). */
 export function isBuiltInUnconfiguredProvider(provider: ProviderRow): boolean {
   if (hasUserProviderConfig(provider)) return false
   return (
@@ -435,11 +436,11 @@ export function isBuiltInUnconfiguredProvider(provider: ProviderRow): boolean {
 }
 
 /**
- * 模型页「供应商」分区展示拆分与排序：
- * - 已连接 / 用户显式配置的排在最前；
- * - 其余状态未知且已启用模型的供应商排在后面；
- * - 来自内置目录且未配置的供应商（>= MODEL_PROVIDER_FOLD_MIN）统一折进「另有 N 个未配置的供应商」，
- *   即便当前零配置（primary.length === 0）也不直接展开几十个内置空供应商。
+ * Split and sort Providers section on the Models page:
+ * - Connected or explicitly user-configured providers appear first;
+ * - Unknown-state providers with enabled models follow;
+ * - Built-in unconfigured providers (>= MODEL_PROVIDER_FOLD_MIN) fold into "N more unconfigured providers",
+ *   even when primary.length === 0, so dozens of empty built-ins aren't expanded at once.
  */
 export function splitSettingsProviders(providers: readonly ProviderRow[]): { primary: ProviderRow[]; folded: ProviderRow[] } {
   const primaryRaw = providers.filter((provider) => !isBuiltInUnconfiguredProvider(provider))
@@ -453,7 +454,7 @@ export function splitSettingsProviders(providers: readonly ProviderRow[]): { pri
   return { primary, folded }
 }
 
-/** 默认模型下拉只收纳「已配置/可用」的供应商模型（未配置凭据或未启用的模型不进入默认模型清单）。 */
+/** Default-model dropdown only lists configured/enabled provider models. */
 export function isProviderModelSelectable(provider: ProviderRow, model: ModelRow): boolean {
   return provider.configured !== false && model.enabled
 }
@@ -472,7 +473,7 @@ function duplicateDisplayNamesOf(models: readonly { name?: string | null }[]): S
   return dupes
 }
 
-/** 默认模型下拉项标签：优先用人类可读的 name，重名时补充 `(modelId)` 消歧。 */
+/** Default-model option label: prefer human-readable name, appending `(modelId)` to disambiguate duplicates. */
 export function defaultModelOptionLabelOf(
   model: { modelId: string; label: string; name?: string | null },
   duplicateNames?: ReadonlySet<string>,
@@ -494,7 +495,7 @@ export interface DefaultModelChoice {
   label: string
 }
 
-/** 仅收集可选的已配置模型；若 settings.json 已存的默认模型不在其中，单独在首位保留这一条当前值。 */
+/** Collect selectable configured models; if the saved settings.json default isn't among them, prepend it alone. */
 export function configuredModelChoicesOf(
   providers: readonly ProviderRow[],
   defaultProvider: string | null,
@@ -543,9 +544,9 @@ export interface DefaultModelGroup {
 }
 
 /**
- * 默认模型下拉分组：只列已配置/可用的模型，按供应商分组并使用可读模型名；
- * 若当前已保存的 defaultProvider/defaultModel 不在可选清单内（例如已被删或尚未配置凭据），
- * 仅在最上方单独保留这一条已存值，避免丢选或把上千条未配置模型全倾倒进下拉框。
+ * Grouped default-model options: only configured/available models grouped by provider with readable names;
+ * if the saved defaultProvider/defaultModel isn't selectable (e.g. removed or missing credentials),
+ * prepend only that saved entry instead of losing selection or dumping thousands of unconfigured models.
  */
 export function defaultModelGroupsOf(providers: readonly ProviderRow[], currentKey: string): DefaultModelGroup[] {
   const groups: DefaultModelGroup[] = []
@@ -576,7 +577,7 @@ export function defaultModelGroupsOf(providers: readonly ProviderRow[], currentK
     }
     const groupLabel = matchedProvider
       ? matchedProvider.configured === false
-        ? `${matchedProvider.name}（当前已存 · 未配置凭据）`
+        ? tpl`${matchedProvider.name} (currently saved · credentials not configured)`
         : matchedProvider.name
       : currentKey.split("/")[0] || currentKey
     groups.unshift({
@@ -587,7 +588,7 @@ export function defaultModelGroupsOf(providers: readonly ProviderRow[], currentK
   return groups
 }
 
-/** 供应商卡只列前几个模型（设计稿一行一个模型），其余数量单独一行。 */
+/** Show only the first N models on a provider card (one per row); remaining count appears on its own line. */
 export const MODEL_PROVIDER_MODEL_LIMIT = 3
 
 export function providerModelOverflowOf(provider: ProviderRow): number {
@@ -595,40 +596,40 @@ export function providerModelOverflowOf(provider: ProviderRow): number {
 }
 
 /* ------------------------------------------------------------------ */
-/* 状态与数值                                                          */
+/* Status and values                                                  */
 /* ------------------------------------------------------------------ */
 
-/** get_state.autoCompactionEnabled；读不到就不冒充（页面回落 pi 默认值 true 并保留 ◐ 徽标）。 */
+/** get_state.autoCompactionEnabled; returns null if unreadable (UI falls back to pi default true with badge). */
 export function autoCompactionOf(value: unknown): boolean | null {
   const record = asRecord(value)
   return record && typeof record.autoCompactionEnabled === "boolean" ? record.autoCompactionEnabled : null
 }
 
-/** 千分位（设计稿 16,384 / 20,000）；不依赖 locale。 */
+/** Thousands separator (16,384 / 20,000), locale-independent. */
 export function tokenCountLabel(value: number | null): string {
   if (value === null) return "—"
   return String(Math.round(value)).replace(/\B(?=(\d{3})+(?!\d))/g, ",")
 }
 
 /* ------------------------------------------------------------------ */
-/* 新会话                                                              */
+/* New session                                                        */
 /* ------------------------------------------------------------------ */
 
 export const MODEL_NEW_SESSION_MODES = [
   { value: "agent", label: "Agent" },
-  { value: "ask", label: "仅提问" },
+  { value: "ask", label: t("Ask only") },
 ] as const
 
 export type ModelNewSessionMode = (typeof MODEL_NEW_SESSION_MODES)[number]["value"]
 
 /**
- * 设计稿「默认模式」选中 Agent。pi 1.3 的设置表（schemas/settings.schema.json）里没有
- * 新会话默认模式字段，所以这里按设计稿给只读默认，不声称读到了主机值。
+ * Default mode in design is Agent. pi 1.3's settings schema (schemas/settings.schema.json) has no
+ * default new-session mode field, so this returns a read-only default rather than claiming a host value.
  */
 export const MODEL_NEW_SESSION_DEFAULT: ModelNewSessionMode = "agent"
 
 /* ------------------------------------------------------------------ */
-/* 供应商配置载荷构建                                                   */
+/* Provider config payload builder                                    */
 /* ------------------------------------------------------------------ */
 
 export interface BuildUpsertProviderInput {
@@ -656,9 +657,9 @@ export interface UpsertProviderPayloadShape {
 }
 
 /**
- * 构建 `upsert_model_provider` 请求体：
- * - 编辑/新增内置供应商且仅配置 API Key（未填 baseUrl / name / 协议、未显式改 authHeader）时，
- *   不附带 authHeader 或默认协议，确保后端写入 `auth.json` 而非生成不完整的 `models.json` 条目。
+ * Build `upsert_model_provider` request payload:
+ * - When editing/adding a built-in provider with only an API key (no baseUrl / name / api / explicit authHeader change),
+ *   omit authHeader and default api so the backend updates `auth.json` instead of writing a partial `models.json` entry.
  */
 export function buildUpsertProviderPayload(input: BuildUpsertProviderInput): UpsertProviderPayloadShape {
   const id = input.id.trim()

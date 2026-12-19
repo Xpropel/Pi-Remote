@@ -3,16 +3,16 @@ import { PiFolderBrowser } from "@/components/pi/composer/PiFolderBrowser"
 import { emptyFolderBrowserState } from "@/pi/model/folderBrowser"
 import { BrowserStage } from "./_frame"
 
-// 画廊屏必须同时导出 piScreen 元数据和默认组件；新屏不占 lint 的 warning 预算（P9 §6.1 上限 117），
-// 这里局部关掉 react-refresh 的「文件只导出组件」规则（既有 30+ 个画廊屏都有这条 warning）。
+// Gallery screens must export both piScreen metadata and a default component; suppress react-refresh warning so new screens stay within lint budget (P9 §6.1 cap 117)
+// (30+ existing gallery screens already carry this warning).
 // eslint-disable-next-line react/only-export-components
 export const piScreen: PiScreenMeta = {
   id: "folder-browser",
   area: "c",
-  title: "文件夹浏览器（P9 C，开发屏）",
-  states: ["正常：面包屑 + 上一级 + 子文件夹列表 + 显示隐藏文件夹开关", "加载中（Spinner + 正在读取…）", "截断（只显示前 500 个）"],
+  title: "Folder browser (P9 C, dev screen)",
+  states: ["Normal: breadcrumbs + parent row + subfolder list + show hidden folders toggle", "Loading (Spinner + Loading...)", "Truncated (first 500 only)"],
   notes:
-    "P9 C（spec §5.5）：桌面 PiDialog「在这台 Mac 上选择文件夹」/ 手机全高 PiSheet；底部从左到右是当前路径（中段截断）、取消、「在这里新建会话」。这一屏画正常态；出错 / 空目录见 folder-browser-states。不进 80 张对图。",
+    "P9 C (spec §5.5): desktop PiDialog 'Choose folder on this Mac' / phone full-height PiSheet; footer left-to-right shows current path (middle-truncated), Cancel, and 'New session here'. Shows normal state; error / empty live in folder-browser-states. Excluded from 80 screenshot diffs.",
 }
 
 const SNAPSHOT = emptyFolderBrowserState({
@@ -29,7 +29,7 @@ const SNAPSHOT = emptyFolderBrowserState({
 export default function Screen({ viewport, theme }: PiScreenProps) {
   return (
     <BrowserStage viewport={viewport} theme={theme}>
-      <PiFolderBrowser static viewport={viewport} scopeLabel="在这台 Mac 上" snapshot={SNAPSHOT} />
+      <PiFolderBrowser static viewport={viewport} scopeLabel="On this Mac" snapshot={SNAPSHOT} />
     </BrowserStage>
   )
 }

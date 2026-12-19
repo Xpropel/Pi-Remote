@@ -1,5 +1,6 @@
-// S2 第五轮 · 平板档（视口 768–1023）：桌面外壳的侧栏默认收成 56 窄栏，展开是覆盖式浮层（点外面 / Esc / 打开会话收回），
-// 右侧面板浮在正文上不挤压对话列；≥ 1024 不变，平板档不读写桌面的展开 / 收起偏好。浮层 store 直接跑；接线看源码。
+// S2 round 5 · tablet tier (viewport 768-1023): desktop shell sidebar collapses to a 56px rail by default,
+// expands as an overlay (collapses on outside click / Esc / opening a session), and the right pane floats over content
+// without squeezing the conversation column; >= 1024 unchanged and tablet does not read/write desktop collapse prefs.
 import test, { describe } from "node:test"
 import assert from "node:assert/strict"
 import fs from "node:fs"
@@ -10,57 +11,57 @@ const read = (p) => fs.readFileSync(new URL(`../ui/${p}`, import.meta.url), "utf
 const code = (s) => s.replace(/\/\*[\s\S]*?\*\//g, "").replace(/(^|[^:])\/\/.*$/gm, "$1")
 const numOf = (src, name, unit = "") => {
   const m = new RegExp(`${name}:\\s*(\\d+)${unit};`).exec(src)
-  assert.ok(m, `找不到 ${name}`)
+  assert.ok(m, `cannot find ${name}`)
   return Number(m[1])
 }
 const pxOf = (src, name) => numOf(src, name, "px")
 
-describe("浮层 store（useSidebarDrawer）", () => {
-  test("isTabletWidth：768–1023 才是平板档", () => {
+describe("overlay store (useSidebarDrawer)", () => {
+  test("isTabletWidth: only 768-1023 matches tablet tier", () => {
     assert.deepEqual(
       [767, 768, 820, 1000, 1023, 1024, 1440].map(drawer.isTabletWidth),
       [false, true, true, true, true, false, false],
     )
   })
 
-  test("不在平板档：开浮层无效，「切换侧栏」交给桌面偏好", () => {
+  test("outside tablet tier: opening overlay is a no-op and toggleSidebarOrDrawer delegates to desktop pref", () => {
     drawer.setSidebarDrawerActive(false)
     const idle = drawer.sidebarDrawerState()
     assert.deepEqual({ ...idle }, { active: false, open: false })
     drawer.setSidebarDrawerOpen(true)
-    assert.equal(drawer.sidebarDrawerState(), idle, "没变就不换快照（useSyncExternalStore 要稳定引用）")
+    assert.equal(drawer.sidebarDrawerState(), idle, "keeps stable snapshot reference when unchanged")
     let desktop = 0
     drawer.toggleSidebarOrDrawer(() => desktop++)
     assert.equal(desktop, 1)
     assert.equal(drawer.sidebarDrawerState(), idle)
   })
 
-  test("平板档：切换只开关浮层、不碰桌面偏好；离开平板档浮层收起，回来仍是窄栏", () => {
+  test("tablet tier: toggles overlay without touching desktop pref; resets on exit and re-entry", () => {
     drawer.setSidebarDrawerActive(true)
-    assert.deepEqual({ ...drawer.sidebarDrawerState() }, { active: true, open: false }, "进平板档默认窄栏")
+    assert.deepEqual({ ...drawer.sidebarDrawerState() }, { active: true, open: false }, "defaults to narrow rail on tablet entry")
     let desktop = 0
     const toggleDesktop = () => desktop++
     drawer.toggleSidebarOrDrawer(toggleDesktop)
     assert.equal(drawer.sidebarDrawerState().open, true)
     const opened = drawer.sidebarDrawerState()
     drawer.setSidebarDrawerOpen(true)
-    assert.equal(drawer.sidebarDrawerState(), opened, "同值不发新快照")
+    assert.equal(drawer.sidebarDrawerState(), opened, "no new snapshot for identical value")
     drawer.toggleSidebarOrDrawer(toggleDesktop)
     assert.equal(drawer.sidebarDrawerState().open, false)
-    assert.equal(desktop, 0, "平板档不写 sidebarCollapsed")
+    assert.equal(desktop, 0, "tablet tier does not write sidebarCollapsed")
     drawer.setSidebarDrawerOpen(true)
     drawer.setSidebarDrawerActive(false)
-    assert.deepEqual({ ...drawer.sidebarDrawerState() }, { active: false, open: false }, "到桌面宽度浮层一并收起")
+    assert.deepEqual({ ...drawer.sidebarDrawerState() }, { active: false, open: false }, "collapses overlay on leaving tablet tier")
     drawer.setSidebarDrawerActive(true)
-    assert.equal(drawer.sidebarDrawerState().open, false, "回到平板档不记上次的展开")
+    assert.equal(drawer.sidebarDrawerState().open, false, "does not remember prior open state")
     drawer.setSidebarDrawerActive(false)
   })
 })
 
-describe("PiDesktopShell 平板档", () => {
+describe("PiDesktopShell tablet tier", () => {
   const shell = code(read("src/components/pi/shared/PiShell.tsx"))
 
-  test("侧栏槽固定窄栏宽，侧栏放进 sheet 层浮层；桌面档照旧直出", () => {
+  test("sidebar slot stays narrow rail width while sidebar floats in sheet layer; desktop renders inline", () => {
     assert.match(shell, /\{tablet \? \(\s*<div data-pi-sidebar-slot="" className="relative h-full w-\(--cw-pi-tablet-rail-w\) shrink-0">/)
     assert.match(
       shell,
@@ -70,19 +71,19 @@ describe("PiDesktopShell 平板档", () => {
     assert.match(shell, /const drawerOpen = tablet && sidebarOverlay/)
   })
 
-  test("遮罩在 popover 层（盖住正文与 pane、低于侧栏浮层），点它收回", () => {
+  test("scrim lives in popover layer (above pane, below floating sidebar) and closes on click", () => {
     assert.match(
       shell,
       /\{drawerOpen && \(\s*<div data-pi-sidebar-scrim="" aria-hidden className="absolute inset-0 z-\(--cw-pi-z-popover\)" onClick=\{onSidebarOverlayClose\} \/>/,
     )
     const theme = read("src/components/pi/shared/pi-theme.css")
     const z = (name) => numOf(theme, name)
-    assert.ok(z("--cw-pi-z-raised") < z("--cw-pi-z-popover"), "遮罩盖住 pane")
-    assert.ok(z("--cw-pi-z-popover") < z("--cw-pi-z-sheet"), "侧栏浮层在遮罩上面")
-    assert.ok(z("--cw-pi-z-sheet") < z("--cw-pi-z-modal"), "弹窗仍在最上")
+    assert.ok(z("--cw-pi-z-raised") < z("--cw-pi-z-popover"), "scrim covers pane")
+    assert.ok(z("--cw-pi-z-popover") < z("--cw-pi-z-sheet"), "sidebar overlay sits above scrim")
+    assert.ok(z("--cw-pi-z-sheet") < z("--cw-pi-z-modal"), "modals remain on top")
   })
 
-  test("pane：平板档浮在正文上（raised 层），对话列照 pane 关着排；通知只在 pane 左边居中", () => {
+  test("pane floats in raised layer on tablet without squeezing conversation column; notices shift left of pane", () => {
     assert.match(shell, /const paneInFlow = paneOpen && !tablet/)
     assert.match(shell, /"--cw-pi-chat-w": paneInFlow \? "100%" : "var\(--cw-pi-chat-max-w\)"/)
     assert.match(shell, /"--cw-pi-chat-gutter": paneInFlow \? "24px" : "40px"/)
@@ -91,24 +92,24 @@ describe("PiDesktopShell 平板档", () => {
     assert.match(shell, /style=\{paneOpen && tablet \? \{ right: paneFloatW \} : undefined\}/)
   })
 
-  test("窄栏宽 = 侧栏收起宽（56）", () => {
+  test("narrow rail width equals collapsed sidebar width (56)", () => {
     const rail = pxOf(read("src/components/pi/shared/pi-theme.css"), "--cw-pi-tablet-rail-w")
     assert.equal(rail, 56)
     assert.equal(rail, pxOf(read("src/pi/sidebar/tokens.css"), "--sb-width-collapsed"))
   })
 })
 
-describe("DesktopApp / 侧栏 / 快捷键接线", () => {
+describe("DesktopApp / sidebar / shortcut wiring", () => {
   const app = code(read("src/pi/containers/DesktopApp.tsx"))
 
-  test("只在产品模式的 768–1023 进平板档；卸载 / 变宽时退出", () => {
+  test("tablet tier activates only in product mode at 768-1023 and cleans up on unmount or resize", () => {
     assert.match(app, /const tabletWidth = useWidthValue\(isTabletWidth\)/)
     assert.match(app, /const tablet = tabletWidth && frame\.mode === "product"/)
     assert.match(app, /setSidebarDrawerActive\(tablet\)\s*return \(\) => setSidebarDrawerActive\(false\)\s*\}, \[tablet\]\)/)
     assert.match(app, /const drawerOpen = useSidebarDrawer\(\)\.open && tablet/)
   })
 
-  test("Esc 走 overlay 层收浮层；换会话 / 换视图后收起；收起时焦点回窄栏的展开钮", () => {
+  test("Esc closes overlay; switching room/view collapses it; focus returns to rail expand button", () => {
     assert.match(app, /usePiLayer\(drawerOpen, "overlay", closeDrawer\)/)
     assert.match(app, /setSidebarDrawerOpen\(false\)\s*\}, \[relay\.roomId, ui\.view\]\)/)
     assert.match(app, /closest\("\[data-pi-sidebar-float\]"\) != null/)
@@ -116,7 +117,7 @@ describe("DesktopApp / 侧栏 / 快捷键接线", () => {
     assert.match(read("src/pi/sidebar/components/SidebarToolRow.tsx"), /data-sb-collapse=""/)
   })
 
-  test("「切换侧栏」所有入口都经 toggleSidebarOrDrawer：侧栏按钮、⌘B、命令面板、设置里改过的快捷键", () => {
+  test("all toggle-sidebar entry points route through toggleSidebarOrDrawer", () => {
     assert.match(app, /toggleSidebar: \(\) => toggleSidebarOrDrawer\(props\.act\.toggleSidebar\)/)
     assert.match(app, /onToggleSidebar: act\.toggleSidebar/)
     assert.match(app, /tablet \? \{ open: drawerOpen, toggle: act\.toggleSidebar, close: closeDrawer \} : undefined/)
@@ -126,12 +127,12 @@ describe("DesktopApp / 侧栏 / 快捷键接线", () => {
     assert.match(host, /case "toggleSidebar":\s*toggleSidebarOrDrawer\(act\.toggleSidebar\)\s*return true/)
   })
 
-  test("侧栏：平板档窄栏 / 展开只跟浮层，桌面偏好不读不写；点了去处先收浮层", () => {
+  test("sidebar reads/writes sidebarCollapsed only on desktop and closes overlay before navigation", () => {
     assert.match(code(read("src/pi/containers/SidebarContainer.tsx")), /<CursorUnifiedSidebar p=\{p\} theme=\{theme\} drawer=\{drawer\} \/>/)
     const sb = code(read("src/pi/containers/CursorUnifiedSidebar.tsx"))
     assert.match(sb, /const collapsed = drawer \? !drawer\.open : ui\.prefs\.sidebarCollapsed/)
     assert.match(sb, /toggleCollapse: drawer \? drawer\.toggle : \(\) => act\.setPref\("sidebarCollapsed", !ui\.prefs\.sidebarCollapsed\)/)
-    assert.equal((sb.match(/ui\.prefs\.sidebarCollapsed/g) ?? []).length, 2, "sidebarCollapsed 只在桌面档分支里读 / 写")
+    assert.equal((sb.match(/ui\.prefs\.sidebarCollapsed/g) ?? []).length, 2, "sidebarCollapsed only read/written on desktop branch")
     assert.match(sb, /drawer\?\.close\(\)\s*run\(\.\.\.args\)/)
     for (const name of ["selectSession", "selectBodyHit", "newSession", "openSettings", "openInbox", "back"]) {
       assert.match(sb, new RegExp(`${name}: (?:ui\\.view === "session" \\? undefined : )?leave\\(`), name)
@@ -139,10 +140,10 @@ describe("DesktopApp / 侧栏 / 快捷键接线", () => {
   })
 })
 
-test("README：≥ 768 是桌面外壳，768–1023 是它的平板档；不再写「≥ 1024 是桌面」", () => {
+test("README documents >= 768 desktop shell with 768-1023 tablet tier", () => {
   const readme = read("README.md")
-  assert.match(readme, /≥ 768 是桌面外壳（`containers\/DesktopApp\.tsx`）/)
-  assert.match(readme, /768–1023 是桌面外壳的平板档：侧栏默认收成 56 窄栏/)
-  assert.match(readme, /平板档的展开 \/ 收起不写偏好，≥ 1024 仍按用户在桌面上的选择/)
-  assert.doesNotMatch(readme, /≥ ?1024 是桌面|1024 断点/)
+  assert.match(readme, /≥ 768 uses the desktop shell \(`containers\/DesktopApp\.tsx`\)/)
+  assert.match(readme, /768-1023 is the tablet tier of the desktop shell: the sidebar collapses by default to a 56px rail/)
+  assert.match(readme, /Tablet expand\/collapse state does not persist to preferences; ≥ 1024 continues to follow the user's desktop choice/)
+  assert.doesNotMatch(readme, /≥ ?1024 (?:uses|is) desktop|1024 breakpoint/)
 })

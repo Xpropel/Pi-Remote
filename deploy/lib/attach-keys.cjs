@@ -22,26 +22,26 @@ const {
   normalizePairCode,
 } = require("./attach-env.cjs");
 
-/* ---------- 设备身份钥（加密阶段 1 · attach 侧，设计 A §3.1/§3.2/§7） ----------
- * 钥文件与 .env 同目录（pi-remote-device.key.json，0600），格式：
+/* ---------- Device identity keys (Crypto Phase 1, attach side, Design A §3.1/§3.2/§7) ----------
+ * Key file lives beside .env (pi-remote-device.key.json, mode 0600), format:
  *   {v:1, deviceId, createdAt, sign:{alg:"ed25519",pub,priv}, box:{alg:"p256",pub,priv}, contentKeys?}
- * pub/priv 均为 der base64（pub=spki、priv=pkcs8）。私钥与 ACK 只许进这个文件：
- * .env 里只写一行路径 PI_REMOTE_DEVICE_KEY_FILE，钥料永不进 .env、永不打印。
- * 扩展侧将来读同一文件完成签名与 ACK 取用——读写函数都收在本段并导出，形状不许另立第二套。 */
+ * pub/priv are DER base64 (pub=spki, priv=pkcs8). Private keys and ACK belong only in this file:
+ * .env stores only the path line PI_REMOTE_DEVICE_KEY_FILE; key material never enters .env or logs.
+ * The extension reads the same file for signing and ACK access — all read/write helpers live here and are exported. */
 
-/** 公钥指纹：与 relay/util.js 的 keyFingerprint 同源同算法（公钥字节 SHA-256 前 8 字节 = 16 位 hex），两端对拍必须一致 */
+/** Public key fingerprint: matches keyFingerprint in relay/util.js (first 8 bytes of SHA-256 = 16 hex chars). */
 function keyFingerprint(pub) {
   const buf = Buffer.isBuffer(pub) ? pub : Buffer.from(String(pub), "base64");
   return crypto.createHash("sha256").update(buf).digest("hex").slice(0, 16);
 }
 
-/** 指纹人读形态：与 relay/util.js 的 formatFingerprint 同口径（每 4 位 hex 一组空格分隔） */
+/** Human-readable fingerprint: matches formatFingerprint in relay/util.js (space-separated groups of 4 hex chars). */
 function formatFingerprint(fp) {
   const hex = String(fp).replace(/[^0-9a-f]/gi, "").toLowerCase();
   return hex.replace(/(.{4})(?=.)/g, "$1 ");
 }
 
-/** 钥文件落盘：临时文件 + 0600 + rename（沿 writeEnvVars 的原子写纪律）；收紧失败直接报错，不降级成宽权限 */
+/** Persist key file atomically: temp file + 0600 + rename (same discipline as writeEnvVars); fail loudly if chmod fails. */
 function writeDeviceKeyFile(file, data) {
   fs.mkdirSync(path.dirname(file), { recursive: true });
   const tempPath = `${file}.${process.pid}.tmp`;
@@ -59,25 +59,25 @@ function writeDeviceKeyFile(file, data) {
   try {
     fs.chmodSync(file, 0o600);
   } catch (e) {
-    throw new Error(`无法把 ${file} 的权限收紧到 0600（里面有私钥）：${e && e.message ? e.message : e}`);
+    throw new Error(`Unable to restrict permissions of ${file} to 0600 (contains private key): ${e && e.message ? e.message : e}`);
   }
 }
 
-/** 把钥文件里的 der base64 还原成 KeyObject，并校验公钥确由私钥导出（不成对即坏钥）；校验失败抛错 */
+/** Convert DER base64 keys into KeyObjects and verify the public keys match the private keys. */
 function deviceKeyObjects(keys) {
   const signPriv = crypto.createPrivateKey({ key: Buffer.from(keys.sign.priv, "base64"), format: "der", type: "pkcs8" });
   const boxPriv = crypto.createPrivateKey({ key: Buffer.from(keys.box.priv, "base64"), format: "der", type: "pkcs8" });
   const signPub = crypto.createPublicKey(signPriv).export({ format: "der", type: "spki" }).toString("base64");
   const boxPub = crypto.createPublicKey(boxPriv).export({ format: "der", type: "spki" }).toString("base64");
-  if (signPub !== keys.sign.pub || boxPub !== keys.box.pub) throw new Error("公钥与私钥对不上");
+  if (signPub !== keys.sign.pub || boxPub !== keys.box.pub) throw new Error("Public key does not match private key");
   return { signPriv, boxPriv };
 }
 
-const DEVICE_KEY_CORRUPT_HINT = "如确认要弃用这台设备的这套身份钥：先备份该文件，再删除它并重新配对（会生成新钥，旧钥登记随之失效）";
+const DEVICE_KEY_CORRUPT_HINT = "To discard this device's identity key, back up the file first, delete it, and re-pair (a new key will be generated and the old registration will stop working)";
 
 /**
- * 读钥文件并完整校验（形状 + 私钥可用 + 公私钥成对）：不存在返回 null；
- * 存在但损坏直接抛错并给处理办法——绝不静默当作无钥（静默回退等于把损坏伪装成新设备）。
+ * Load and fully validate the key file (shape + usable private keys + matching key pairs).
+ * Returns null if missing; throws with recovery instructions if corrupt (never silently fall back to "no key").
  */
 function loadDeviceKeys(file) {
   if (!fs.existsSync(file)) return null;
@@ -85,17 +85,17 @@ function loadDeviceKeys(file) {
   try {
     data = JSON.parse(fs.readFileSync(file, "utf8").replace(/^\uFEFF/, ""));
   } catch (e) {
-    throw new Error(`设备钥文件损坏（${file}）：${e && e.message ? e.message : e}。${DEVICE_KEY_CORRUPT_HINT}`);
+    throw new Error(`Device key file is corrupted (${file}): ${e && e.message ? e.message : e}. ${DEVICE_KEY_CORRUPT_HINT}`);
   }
-  const bad = (why) => new Error(`设备钥文件形状不对（${file}）：${why}。${DEVICE_KEY_CORRUPT_HINT}`);
-  if (!data || typeof data !== "object" || Array.isArray(data) || data.v !== 1) throw bad("缺 v:1");
-  if (!data.sign || data.sign.alg !== "ed25519" || typeof data.sign.pub !== "string" || !data.sign.pub || typeof data.sign.priv !== "string" || !data.sign.priv) throw bad("sign 段缺失或算法不是 ed25519");
-  if (!data.box || data.box.alg !== "p256" || typeof data.box.pub !== "string" || !data.box.pub || typeof data.box.priv !== "string" || !data.box.priv) throw bad("box 段缺失或算法不是 p256");
-  if (data.contentKeys != null && (typeof data.contentKeys !== "object" || Array.isArray(data.contentKeys))) throw bad("contentKeys 不是对象");
+  const bad = (why) => new Error(`Invalid device key file format (${file}): ${why}. ${DEVICE_KEY_CORRUPT_HINT}`);
+  if (!data || typeof data !== "object" || Array.isArray(data) || data.v !== 1) throw bad("missing v:1");
+  if (!data.sign || data.sign.alg !== "ed25519" || typeof data.sign.pub !== "string" || !data.sign.pub || typeof data.sign.priv !== "string" || !data.sign.priv) throw bad("missing sign section or algorithm is not ed25519");
+  if (!data.box || data.box.alg !== "p256" || typeof data.box.pub !== "string" || !data.box.pub || typeof data.box.priv !== "string" || !data.box.priv) throw bad("missing box section or algorithm is not p256");
+  if (data.contentKeys != null && (typeof data.contentKeys !== "object" || Array.isArray(data.contentKeys))) throw bad("contentKeys is not an object");
   try {
     deviceKeyObjects(data);
   } catch (e) {
-    throw bad("私钥不可用或与公钥不成对：" + (e && e.message ? e.message : e));
+    throw bad("private key is unusable or does not match public key: " + (e && e.message ? e.message : e));
   }
   return data;
 }
@@ -148,7 +148,7 @@ function deviceKeyState(envPath, options = {}) {
   return { state: "ok", file, keys, error: null };
 }
 
-/** 生成一套新身份钥的数据对象（DIK=Ed25519 签名、DBK=P-256 协商，设计 §2.1/§3.1；编码长度与协议 limits 对齐） */
+/** Generate a new identity key object (DIK=Ed25519 signing, DBK=P-256 key agreement, design §2.1/§3.1). */
 function generateDeviceKeys(deviceId = "") {
   const sign = crypto.generateKeyPairSync("ed25519");
   const box = crypto.generateKeyPairSync("ec", { namedCurve: "P-256" });
@@ -163,8 +163,9 @@ function generateDeviceKeys(deviceId = "") {
 }
 
 /**
- * 确保本机有身份钥：已有就读（损坏报错、绝不覆盖）；没有就生成并以 0600 落盘。
- * 返回 { file, keys, created }。deviceId 是生成当下已知的设备编号（可空，配对成功后由 persistPairResult 回填）。
+ * Ensure this host has an identity key: load if present (throw on corruption, never overwrite),
+ * or generate and write with mode 0600. Returns { file, keys, created }.
+ * deviceId may be empty before pairing and filled in later by persistPairResult.
  */
 function ensureDeviceKeys(envPath, options = {}) {
   const file = deviceKeyFilePath(envPath, options);
@@ -176,17 +177,16 @@ function ensureDeviceKeys(envPath, options = {}) {
 }
 
 /**
- * 配对持有证明 PoP（设计 §3.2/§7）：用 DIK 对「裸配对码」签名——裸码指归一后的大写无横线码
- * （normalizePairCode 口径，与 relay/pairing.js 的 popPayload 同口径：签裸码的 UTF-8 字节），
- * 不加域分隔（§7 对 pop 只定到裸码；auth / key_update 的签名才有各自的域分隔串，不许混用）。
- * relay 用帧里同送的 signPub 对归一后的码验签，通过才登记公钥。入参必须是归一后的裸码。
+ * Proof of possession (PoP, design §3.2/§7): sign the bare pairing code (uppercase, no dashes,
+ * matching relay/pairing.js popPayload — UTF-8 bytes of the normalized bare code, no domain prefix).
+ * Relay verifies the signature with signPub in the same frame before registering the public key.
  */
 function signPairPop(keys, bareCode) {
   const { signPriv } = deviceKeyObjects(keys);
   return crypto.sign(null, Buffer.from(String(bareCode), "utf8"), signPriv).toString("base64");
 }
 
-/** 本机生成一枚配对码（带钥 pair_request 用）：字母表/长度与 relay 的 newPairCode 同源（协议 limits），随机源同为 crypto.randomInt */
+/** Generate a pairing code locally (used by key-bearing pair_request), matching relay newPairCode. */
 function newDevicePairCode() {
   const { pairCodeLength, pairCodeAlphabet } = PROTOCOL.limits;
   let out = "";
@@ -194,7 +194,7 @@ function newDevicePairCode() {
   return out;
 }
 
-/** 读某账号的 ACK（base64）；没有返回 ""。ACK 只从钥文件读，永不打印、永不进 .env */
+/** Read an account's ACK (base64); returns "" if absent. Never print or store ACK in .env. */
 function accountAckOf(keys, accountId) {
   const all = keys && keys.contentKeys && typeof keys.contentKeys === "object" ? keys.contentKeys : {};
   const v = all[accountId];
@@ -202,12 +202,12 @@ function accountAckOf(keys, accountId) {
 }
 
 /**
- * 写某账号的 ACK：先重新读盘再改再写——钥文件将来还有扩展侧同写，拿着旧快照整份覆写会把
- * 对方刚写进来的 ACK 冲掉；只动 contentKeys[accountId]，其余字段原样保留。返回最新钥对象。
+ * Write an account's ACK: re-read from disk first so we do not clobber updates written by the extension.
+ * Only updates contentKeys[accountId] and preserves all other fields. Returns the updated key object.
  */
 function storeAccountAck(file, accountId, ackB64) {
   const keys = loadDeviceKeys(file);
-  if (!keys) throw new Error(`设备钥文件不存在（${file}），无法存账号内容钥`);
+  if (!keys) throw new Error(`Device key file does not exist (${file}); cannot store account content key`);
   const all = keys.contentKeys && typeof keys.contentKeys === "object" ? { ...keys.contentKeys } : {};
   all[accountId] = ackB64;
   keys.contentKeys = all;
@@ -216,9 +216,8 @@ function storeAccountAck(file, accountId, ackB64) {
 }
 
 /**
- * 确保本机持有某账号的 ACK：已有直接返回；没有才生成 32B 随机并存入钥文件。
- * 只许由 finalizePairKeys 在「本设备是本账号首台钥设备」时调——ACK 全账号一把，
- * 各端各生成一把就是钥分叉，所以这个函数不许被随手调用；已有 ACK 时永不重生成。
+ * Ensure this host holds an ACK for an account: return existing, or generate 32 random bytes and save.
+ * Only call from finalizePairKeys when this is the first key-enabled device for the account.
  */
 function ensureAccountAck(file, keys, accountId) {
   const have = accountAckOf(keys, accountId);
@@ -228,7 +227,7 @@ function ensureAccountAck(file, keys, accountId) {
   return { ack, created: true, keys: next };
 }
 
-/** 配对成功后把 relay 签发的 deviceId 回填钥文件（生成钥时可能还没有编号）；先重新读盘再改，已一致不动文件 */
+/** Write the relay-assigned deviceId back to the key file after pairing (re-reads first; no-op if identical). */
 function syncDeviceKeyId(file, keys, deviceId) {
   if (!deviceId) return keys;
   const fresh = loadDeviceKeys(file) || keys;
@@ -239,12 +238,10 @@ function syncDeviceKeyId(file, keys, deviceId) {
 }
 
 /**
- * 钥形态配对成功后的 ACK 自持判定（设计 §8 阶段 1，persistPairResult 在 result.keyRegistered 时调）：
- * 「账号已有 ACK」的信号任一在场 → 本机不生成，保持无内容钥状态等交付/索取：contentKeyGrant
- * （持钥端正在交付）、ackFp（relay 所知本账号内容钥指纹）、hasKeyHolder（relay 报本次登记前
- * 本账号已有其他已登记公钥的设备——在册持钥端存在的代理信号；上线后桥走 content_key_request
- * 索取）。信号全缺席（旧 relay 也全缺席）→ 本机就是首台钥设备，生成并自持。
- * 本机已有该账号 ACK 时一律不动（ensureAccountAck 内部保证）。
+ * Decide whether to self-mint an ACK after key-based pairing (design §8 Phase 1, called by persistPairResult):
+ * if any signal indicates the account already has an ACK (contentKeyGrant, ackFp, or hasKeyHolder===true),
+ * do not generate one — wait for delivery or request via content_key_request after connecting.
+ * Otherwise this is the first key-enabled device for the account, so generate and store one.
  */
 function finalizePairKeys(keyCtx, result) {
   const accountId = result.accountId || "admin";
@@ -254,7 +251,7 @@ function finalizePairKeys(keyCtx, result) {
   keyCtx.keys = ensureAccountAck(keyCtx.file, keyCtx.keys, accountId).keys;
 }
 
-/** local 通道鉴权帧（attach 窗口）：有设备令牌就按设备鉴权；共享 token 照带，旧 relay 只认它 */
+/** Local channel auth frame (attach window): sends deviceToken when paired; keeps shared token for older relays. */
 function attachAuthFrame({ token, deviceId, deviceToken, platform = HOST_PLATFORM }) {
   const frame = {
     type: "auth",
@@ -271,15 +268,14 @@ function attachAuthFrame({ token, deviceId, deviceToken, platform = HOST_PLATFOR
   return frame;
 }
 
-/** 挑战-签名的 clientNonce：16 字节随机 base64（relay 口径 16–64 字节，每次连接新生成一份） */
+/** Challenge-response clientNonce: 16 random bytes, base64-encoded (relay accepts 16-64 bytes; fresh per connection). */
 function newClientNonce() {
   return crypto.randomBytes(16).toString("base64");
 }
 
 /**
- * 钥模式鉴权帧（设计 §3.3）：带 keyFp 即走挑战路，按协议不带 deviceToken（带了反而会被
- * relay 当降级拒绝）；caps 在窗口既有能力上加 crypto.auth。clientNonce 由调用方生成并
- * 留存（应答签名要用同一份）；没传时本函数生成，调用方从返回帧的 clientNonce 读回。
+ * Key-mode auth frame (design §3.3): sending keyFp enters challenge-response and omits deviceToken
+ * (sending deviceToken would be rejected as a downgrade); adds crypto.auth to caps.
  */
 function attachKeyAuthFrame({ deviceId, keys, platform = HOST_PLATFORM, clientNonce }) {
   return {
@@ -295,8 +291,8 @@ function attachKeyAuthFrame({ deviceId, keys, platform = HOST_PLATFORM, clientNo
 }
 
 /**
- * 挑战应答签名（设计 §3.3，与 relay/pairing.js 的 authPayload 同口径，两处不许漂移）：
- * Ed25519 签 域分隔串 "pi-remote-auth-v1" ‖ deviceId ‖ relayNonce ‖ clientNonce（nonce 均为原始字节）。
+ * Challenge-response signature (design §3.3, must match relay/pairing.js authPayload):
+ * Ed25519 sign("pi-remote-auth-v1" || deviceId || relayNonce || clientNonce), with raw nonce bytes.
  */
 function signAuthResponse(keys, deviceId, relayNonceB64, clientNonceB64) {
   const { signPriv } = deviceKeyObjects(keys);
@@ -310,11 +306,10 @@ function signAuthResponse(keys, deviceId, relayNonceB64, clientNonceB64) {
 }
 
 /**
- * pair_result 的成功形态判定（pair 与 pair_request 两条路径共用，不许各写一份）：
- *  - 令牌形态：带 deviceToken（旧 relay、或未走钥登记）——原样，与旧行为逐字节一致；
- *  - 钥形态（设计 §3.2/§7）：keyRegistered:true 且无 deviceToken。钥设备不再下发令牌，
- *    「没令牌」不是失败；contentKeyGrant / ackFp / hasKeyHolder 若在场原样带回（ACK 交付判定在落盘处）。
- * 都不满足 → 按失败归一 {ok:false, code, error}。
+ * Normalize pair_result success shapes (shared by pair and pair_request):
+ *  - Token mode: includes deviceToken (older relays or non-key pairing).
+ *  - Key mode (design §3.2/§7): keyRegistered:true with no deviceToken; preserves contentKeyGrant / ackFp / hasKeyHolder.
+ * Otherwise normalize to {ok:false, code, error}.
  */
 function pairResultFromMsg(frame) {
   if (!frame || frame.type !== "pair_result") return null;
@@ -334,11 +329,10 @@ function pairResultFromMsg(frame) {
 }
 
 /**
- * 配对：连 relay 的 7001，第一帧发 pair{code, device}，等 pair_result。
- * 成功返回 {ok, accountId, deviceId, deviceToken}（钥形态另带 keyRegistered:true、deviceToken 为空）；
- * 失败返回 {ok:false, code, error}。不写文件，由调用方落盘。
- * deviceKeys 在场时帧里带 keys{signPub, boxPub, pop}（设计 §7）；旧 relay 不认 keys 字段、
- * 照旧回令牌形态，本函数两种都收——新 attach × 旧 relay 的行为与今天一致。
+ * Pairing: connect to relay port 7001, send pair{code, device}, await pair_result.
+ * Does not write files; callers handle persistence.
+ * When deviceKeys is provided, includes keys{signPub, boxPub, pop} (design §7);
+ * older relays ignore keys and still return a device token.
  */
 function requestPairing({ relay, code, deviceId, deviceName, deviceToken, deviceKeys, platform = HOST_PLATFORM, WebSocketImpl, timeoutMs = PAIR_TIMEOUT_MS }) {
   return new Promise((resolve) => {
@@ -347,7 +341,7 @@ function requestPairing({ relay, code, deviceId, deviceName, deviceToken, device
       try {
         WS = require("ws");
       } catch (e) {
-        resolve({ ok: false, code: "internal", error: "无法加载 ws：" + (e && e.message ? e.message : e) });
+        resolve({ ok: false, code: "internal", error: "Unable to load ws: " + (e && e.message ? e.message : e) });
         return;
       }
     }
@@ -362,17 +356,17 @@ function requestPairing({ relay, code, deviceId, deviceName, deviceToken, device
       } catch {}
       resolve(result);
     };
-    const timer = setTimeout(() => finish({ ok: false, code: "timeout", error: "relay 没有回应配对请求" }), timeoutMs);
+    const timer = setTimeout(() => finish({ ok: false, code: "timeout", error: "Relay did not respond to pairing request" }), timeoutMs);
     try {
       ws = new WS(relay);
     } catch (e) {
-      finish({ ok: false, code: "offline", error: "连不上 relay：" + (e && e.message ? e.message : e) });
+      finish({ ok: false, code: "offline", error: "Cannot connect to relay: " + (e && e.message ? e.message : e) });
       return;
     }
     const device = { name: deviceName || defaultDeviceName(platform), platform: platformId(platform) };
     if (deviceId) device.id = deviceId;
-    // 码在本机先归一（CLI 路径 parseArgs 已归一，直接调本函数的可能带展示形态 XXXX-XXXX）：
-    // relay 按归一码查表、按归一码验 pop，两处必须同口径；归一失败的怪码原样发，让 relay 按旧路回 pair_invalid
+    // Normalize the code locally first (direct callers may pass formatted XXXX-XXXX):
+    // relay looks up and verifies pop against the normalized bare code. Invalid input passes through for pair_invalid.
     let frameCode = String(code == null ? "" : code);
     try {
       frameCode = normalizePairCode(frameCode);
@@ -380,13 +374,13 @@ function requestPairing({ relay, code, deviceId, deviceName, deviceToken, device
     const onOpen = () => {
       try {
         const frame = { type: "pair", proto: PROTOCOL.proto, code: frameCode, device };
-        // 重新配对已有设备时 relay 要求出示旧设备令牌；首次配对/撤销后重配没有令牌也能过
+        // Re-pairing an existing device requires presenting the previous device token.
         if (deviceToken) frame.deviceToken = String(deviceToken);
-        // 钥登记（设计 §7）：pop 签归一后的裸码，relay 验签通过才登记公钥
+        // Key registration (design §7): pop signs the normalized bare code.
         if (deviceKeys) frame.keys = { signPub: deviceKeys.sign.pub, boxPub: deviceKeys.box.pub, pop: signPairPop(deviceKeys, frameCode) };
         ws.send(JSON.stringify(frame));
       } catch (e) {
-        finish({ ok: false, code: "offline", error: "发送配对请求失败：" + (e && e.message ? e.message : e) });
+        finish({ ok: false, code: "offline", error: "Failed to send pairing request: " + (e && e.message ? e.message : e) });
       }
     };
     const onMessage = (data) => {
@@ -402,10 +396,10 @@ function requestPairing({ relay, code, deviceId, deviceName, deviceToken, device
         return;
       }
       if (frame.type === "error" && frame.code === "unknown_type") {
-        finish({ ok: false, code: "unsupported", error: "relay 版本太旧，不支持配对（先升级服务器上的 relay）" });
+        finish({ ok: false, code: "unsupported", error: "Relay version is too old and does not support pairing (upgrade the relay on the server first)" });
       }
     };
-    const onClose = () => finish({ ok: false, code: "offline", error: "relay 关闭了连接，没有给出配对结果" });
+    const onClose = () => finish({ ok: false, code: "offline", error: "Relay closed the connection without returning a pairing result" });
     if (typeof ws.on === "function") {
       ws.on("open", onOpen);
       ws.on("message", onMessage);
@@ -436,7 +430,7 @@ function probeKeyAuth({ relay, deviceId, keys, platform = HOST_PLATFORM, WebSock
       try {
         WS = require("ws");
       } catch (e) {
-        resolve({ ok: false, auth: null, code: "internal", error: "无法加载 ws：" + (e && e.message ? e.message : e) });
+        resolve({ ok: false, auth: null, code: "internal", error: "Unable to load ws: " + (e && e.message ? e.message : e) });
         return;
       }
     }
@@ -452,18 +446,18 @@ function probeKeyAuth({ relay, deviceId, keys, platform = HOST_PLATFORM, WebSock
       } catch {}
       resolve(result);
     };
-    const timer = setTimeout(() => finish({ ok: false, auth: null, code: "timeout", error: "relay 没有回应鉴权探测" }), timeoutMs);
+    const timer = setTimeout(() => finish({ ok: false, auth: null, code: "timeout", error: "Relay did not respond to auth probe" }), timeoutMs);
     try {
       ws = new WS(relay);
     } catch (e) {
-      finish({ ok: false, auth: null, code: "offline", error: "连不上 relay：" + (e && e.message ? e.message : e) });
+      finish({ ok: false, auth: null, code: "offline", error: "Cannot connect to relay: " + (e && e.message ? e.message : e) });
       return;
     }
     const onOpen = () => {
       try {
         ws.send(JSON.stringify(attachKeyAuthFrame({ deviceId, keys, platform, clientNonce })));
       } catch (e) {
-        finish({ ok: false, auth: null, code: "offline", error: "发送鉴权帧失败：" + (e && e.message ? e.message : e) });
+        finish({ ok: false, auth: null, code: "offline", error: "Failed to send auth frame: " + (e && e.message ? e.message : e) });
       }
     };
     const onMessage = (data) => {
@@ -478,7 +472,7 @@ function probeKeyAuth({ relay, deviceId, keys, platform = HOST_PLATFORM, WebSock
         try {
           ws.send(JSON.stringify({ type: "auth_response", sig: signAuthResponse(keys, deviceId, frame.nonce, clientNonce) }));
         } catch (e) {
-          finish({ ok: false, auth: null, code: "internal", error: "挑战应答失败（本机钥不可用）：" + (e && e.message ? e.message : e) });
+          finish({ ok: false, auth: null, code: "internal", error: "Challenge response failed (local key unusable): " + (e && e.message ? e.message : e) });
         }
         return;
       }
@@ -486,15 +480,15 @@ function probeKeyAuth({ relay, deviceId, keys, platform = HOST_PLATFORM, WebSock
         finish(
           frame.ok
             ? { ok: true, auth: typeof frame.auth === "string" ? frame.auth : null, code: "", error: "" }
-            : { ok: false, auth: null, code: frame.code || "auth_failed", error: frame.error || "relay 鉴权失败" },
+            : { ok: false, auth: null, code: frame.code || "auth_failed", error: frame.error || "Relay authentication failed" },
         );
         return;
       }
       if (frame.type === "error" && frame.code === "unknown_type") {
-        finish({ ok: false, auth: null, code: "unsupported", error: "relay 版本太旧，不支持钥鉴权（先升级服务器上的 relay）" });
+        finish({ ok: false, auth: null, code: "unsupported", error: "Relay version is too old and does not support key authentication (upgrade the relay on the server first)" });
       }
     };
-    const onClose = () => finish({ ok: false, auth: null, code: "offline", error: "relay 关闭了连接，没有给出鉴权结果" });
+    const onClose = () => finish({ ok: false, auth: null, code: "offline", error: "Relay closed the connection without returning an auth result" });
     if (typeof ws.on === "function") {
       ws.on("open", onOpen);
       ws.on("message", onMessage);

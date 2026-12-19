@@ -4,15 +4,15 @@ import { STREAM_CARD_GAP, STREAM_INSET } from "./styles"
 
 export interface MediaImageProps extends ComponentPropsWithoutRef<"div"> {
   /**
-   * 占位内容。screenshot = 浅色网页界面 + 底部深色 dock 条（#14 #25 #26 #27 的 demo 截图，specs/ch5 §3.3 C）；
-   * plain = 纯浅灰块。传 children 时不画占位。
+   * Placeholder content. screenshot = light web UI + dark bottom dock (#14 #25 #26 #27 demo screenshots, specs/ch5 §3.3 C);
+   * plain = flat light gray block. Omitted when children are passed.
    */
   placeholder?: "screenshot" | "plain"
 }
 
 /**
- * 回复里内嵌的截图：圆角 + 1px 深色描边。默认宽高比 16:10，屏幕可用 className（aspect-auto + 高度）或 style 覆盖。
- * 内容一律中性占位（plan 决策 9），不贴位图。
+ * Inline screenshot inside a reply: rounded corners + 1px dark border. Default aspect ratio 16:10; override with className (aspect-auto + height) or style.
+ * Always uses neutral placeholders (plan decision 9), never bitmaps.
  */
 export function MediaImage({ placeholder = "screenshot", className, children, ...rest }: MediaImageProps) {
   return (
@@ -33,7 +33,7 @@ export function MediaImage({ placeholder = "screenshot", className, children, ..
 function ScreenshotPlaceholder() {
   return (
     <div data-cw-placeholder="media" className="absolute inset-0 flex flex-col">
-      {/* 浅色网页：左侧浅灰导航 + 中间几块白卡 */}
+      {/* Light web page: light gray side nav + white cards in center */}
       <div className="flex min-h-0 flex-1">
         <div className="w-[18%] space-y-[5%] border-r border-(--cw-divider) bg-(--cw-sidebar-bg) p-[2.5%]">
           <div className="h-[3%] min-h-1 w-4/5 rounded-full bg-(--cw-border)" />
@@ -48,7 +48,7 @@ function ScreenshotPlaceholder() {
           <div className="flex-[0.6] rounded-(--cw-radius-xs) border border-(--cw-divider) bg-(--cw-surface)" />
         </div>
       </div>
-      {/* 底部深色桌面条 + 居中 3 个 dock 小方块 */}
+      {/* Dark bottom desktop bar + 3 centered dock squares */}
       <div className="flex h-[7%] min-h-2 items-center justify-center gap-[0.8%] bg-linear-to-r from-(--cw-primary) to-(--cw-text-2)">
         <span className="aspect-square h-[55%] rounded-[2px] bg-(--cw-text-3)" />
         <span className="aspect-square h-[55%] rounded-[2px] bg-(--cw-text-4)" />

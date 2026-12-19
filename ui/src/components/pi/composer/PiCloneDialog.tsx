@@ -1,10 +1,11 @@
 import { PiDialog, usePiStatic } from "@/components/pi/shared"
 import { PiDialogError, PiDialogNote } from "./PiDialogParts"
 import { ConfirmFooter, type PiConfirmDialogProps } from "./PiRegenerateDialog"
+import { t } from "../../../i18n/index.ts"
 
 /**
- * 克隆分支（G09，design §2 H：PiDialog 确认）。桌面 PiDialog 360；手机全高 sheet。版式推断。
- * 命令 clone：把当前分支复制成一个新会话，原会话不变；新会话出现在列表里。
+ * Clone branch (G09, design §2 H: PiDialog confirmation). Desktop PiDialog 360; mobile full-height sheet. Layout inferred.
+ * Command clone: duplicates the current branch into a new session without altering the original; the new session appears in the list.
  */
 export function PiCloneDialog({ viewport, open, onOpenChange, static: staticProp, returnFocus, subtitle, busy, offline, working, error, onConfirm }: PiConfirmDialogProps) {
   const isStatic = usePiStatic(staticProp)
@@ -12,7 +13,7 @@ export function PiCloneDialog({ viewport, open, onOpenChange, static: staticProp
   const v = phone ? "phone" : "desktop"
   return (
     <PiDialog
-      title="克隆成新会话"
+      title={t("Clone as new session")}
       subtitle={subtitle ?? undefined}
       viewport={viewport}
       width={360}
@@ -24,9 +25,9 @@ export function PiCloneDialog({ viewport, open, onOpenChange, static: staticProp
         <ConfirmFooter
           phone={phone}
           isStatic={isStatic}
-          confirm="克隆"
+          confirm={t("Clone")}
           working={working}
-          workingText="正在克隆…"
+          workingText={t("Cloning…")}
           disabled={busy || !!offline}
           onCancel={() => onOpenChange?.(false)}
           onConfirm={onConfirm}
@@ -34,7 +35,7 @@ export function PiCloneDialog({ viewport, open, onOpenChange, static: staticProp
       }
     >
       <div data-slot="pi-clone-dialog" className="flex flex-col gap-2 pt-1 empty:hidden">
-        {busy && <PiDialogNote variant={v}>pi 输出中，结束后可克隆。</PiDialogNote>}
+        {busy && <PiDialogNote variant={v}>{t("pi is generating; cloning will be available when it finishes.")}</PiDialogNote>}
         {offline && <PiDialogNote variant={v}>{offline}</PiDialogNote>}
         <PiDialogError>{error}</PiDialogError>
       </div>

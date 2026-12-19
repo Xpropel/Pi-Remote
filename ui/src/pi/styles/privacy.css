@@ -1,9 +1,9 @@
 /*
- * 设置页 v2 · 隐私模式（宿主渲染层脱敏）
+ * Settings v2 - Privacy Mode (host render-layer redaction)
  *
- * 只由根节点的 data-pi-privacy="on" 触发；真实数据 / aria-label / title 属性都不改。
- * 侧栏会话标题、摘要、顶部标题模糊；hover / 焦点时临时看清（满足“看一眼再藏起来”）。
- * 选择器覆盖桌面壳与共享移动壳（含手机会话页顶栏的会话标题）；新增显示会话标题的位置时把类名加进下面这组列表。
+ * Triggered solely by data-pi-privacy="on" on the root; real data, aria-label, and title attributes are untouched.
+ * Blurs sidebar session titles, summaries, and topbar titles; hover/focus briefly reveals ("peek then re-hide").
+ * Selectors cover both desktop and shared mobile shells (including mobile chat topbar title); add new title selectors below.
  */
 
 [data-pi-privacy="on"] .sb-row-title,
@@ -21,7 +21,7 @@
   transition: filter 120ms ease;
 }
 
-/* hover / 键盘焦点 / 行内焦点：临时看清（不改变布局，不写回数据）。 */
+/* hover / keyboard focus / focus-within: briefly reveal without shifting layout or modifying data. */
 [data-pi-privacy="on"] .sb-row-title:hover,
 [data-pi-privacy="on"] .sb-rowwrap:hover .sb-row-title,
 [data-pi-privacy="on"] .sb-row:focus-within .sb-row-title,
@@ -40,7 +40,7 @@
   filter: none;
 }
 
-/* 减少动效：不做过渡，但保留模糊 / 看清两态。 */
+/* Reduced motion: skip transition while keeping blurred / revealed states. */
 @media (prefers-reduced-motion: reduce) {
   [data-pi-privacy="on"] .sb-row-title,
   [data-pi-privacy="on"] .sb-bubble-title,

@@ -1,12 +1,13 @@
 /**
- * 启动分支与空态（plan §7.1 boot-loading / no-devices、P5.3；design §3.3、§5 加载行）。纯函数，node --test 直接加载。
- * 口径照旧界面 shell/Shell.tsx 的 firstDataReady + shell/skeletonModel.ts：
- *   - 还没连上过（!authed && !everConnected）= 首次连接：列表骨架 + 主区 Spinner，绝不出空会话卡（修 U-12）；
- *   - 会话清单在拉、手里一行都没有 = 列表骨架；
- *   - 名册生效（rosterActive）而一台设备都没有 = no-devices 空态（relay 声明了 device.token 才给"配对新设备"）。
- * 打开会话后快照未到（snapshotPending）是对话流自己的状态（b 线），不在这里。
+ * Startup branches and empty states (plan section 7.1 boot-loading / no-devices, P5.3; design sections 3.3, 5). Pure functions, directly loadable by node --test.
+ * Mirrors legacy shell/Shell.tsx firstDataReady + shell/skeletonModel.ts:
+ *   - Never connected yet (!authed && !everConnected) = initial connect: list skeleton + main spinner, never empty-session card (fixes U-12);
+ *   - Session list loading with zero rows = list skeleton;
+ *   - Roster active (rosterActive) with zero devices = no-devices empty state (shows "Pair new device" only if relay declares device.token).
+ * Post-open snapshotPending belongs to the transcript itself (lane b), not here.
  */
 import { rosterActive } from "../../relay/devices.ts"
+import { t, tpl } from "../../i18n/index.ts"
 
 export type PiBootInput = {
   token: string
@@ -16,14 +17,14 @@ export type PiBootInput = {
   devices: readonly { id: string; online: boolean }[]
   rooms: readonly { id: string }[]
   sessionsLoading: boolean
-  /** 侧栏手里的会话行数（所有设备合起来） */
+  /** Total session rows held by the sidebar across all devices */
   sessionCount: number
-  /** relay 声明了 device.token（能配对） */
+  /** Relay declares device.token (supports pairing) */
   canManageDevices: boolean
   roomId: string
 }
 
-/** relay 的切片 → PiBootInput（字段名同 useRelay 的返回值；sessionCount = 侧栏手里的会话行数） */
+/** Relay slice -> PiBootInput (field names match useRelay return; sessionCount = sidebar row count) */
 export function bootInputOf(r: Omit<PiBootInput, "sessionCount">, sessionCount: number): PiBootInput {
   return {
     token: r.token,
@@ -40,11 +41,11 @@ export function bootInputOf(r: Omit<PiBootInput, "sessionCount">, sessionCount: 
 }
 
 export type PiBootView =
-  /** 还没连上过：列表骨架 + 主区"正在连接 <host>…" */
+  /** Never connected yet: list skeleton + main "Connecting to <host>..." */
   | { kind: "connecting" }
-  /** 名册生效、一台设备都没有 */
+  /** Roster active with zero devices */
   | { kind: "no-devices"; pairing: boolean }
-  /** 有设备，但都未连接、也没打开会话：主区写"N 台设备都未连接" */
+  /** Devices exist but all are offline and no session is open: main shows "All N devices are offline" */
   | { kind: "all-offline"; count: number }
   | { kind: "ready" }
 
@@ -57,14 +58,14 @@ export function bootViewOf(input: PiBootInput): PiBootView {
   return { kind: "ready" }
 }
 
-/** 侧栏是不是该画骨架行：首次连接，或清单在拉、手里一行都没有（同 firstDataReady 的第二条） */
+/** Whether sidebar should render skeleton rows: initial connect, or loading with zero rows (matches second branch of firstDataReady) */
 export function listLoadingOf(input: Pick<PiBootInput, "token" | "authed" | "everConnected" | "sessionsLoading" | "sessionCount">): boolean {
   if (input.token && !input.authed && !input.everConnected) return true
   return input.sessionsLoading && input.sessionCount === 0
 }
 
 /**
- * relay 的 host（登录卡脚注"连接到 …"、主区"正在连接 …"）：口径同 useRelay 的 wsUrl（构建时的 VITE_RELAY_URL > 同源 > 本机兜底 127.0.0.1:7002）。
+ * Relay host (login card footnote "Connecting to ...", main "Connecting to ..."): precedence matches useRelay wsUrl (VITE_RELAY_URL > same origin > local 127.0.0.1:7002).
  */
 export function relayHostOf(envUrl: string | null | undefined, loc: { host: string; protocol: string }): string {
   if (envUrl) {
@@ -78,7 +79,7 @@ export function relayHostOf(envUrl: string | null | undefined, loc: { host: stri
   return "127.0.0.1:7002"
 }
 
-/** 主区"正在连接 relay.example.com…" */
+/** Main area "Connecting to relay.example.com..." */
 export function connectingText(host: string | null | undefined): string {
-  return host ? `正在连接 ${host}…` : "正在连接…"
+  return host ? tpl`Connecting to ${host}…` : t("Connecting…")
 }

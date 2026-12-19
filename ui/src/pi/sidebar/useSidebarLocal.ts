@@ -1,8 +1,8 @@
 /**
- * P11 侧栏本机状态 hook（pin/archive/文件夹折叠；arch 共享模块，非变体代码）。
+ * P11 sidebar local-state hook (pin / archive / folder collapse; shared arch module, not variant code).
  *
- * 独立性守卫要求变体源码不得直接读写 localStorage —— 变体适配器只调本 hook；
- * 存储实现/容错/隔离仍在 storage.ts（纯函数），本文件只做 React 接线。
+ * Isolation guard forbids variant code from touching localStorage directly -- adapters call this hook;
+ * storage / tolerance / scoping stay in storage.ts (pure functions), while this file wires React state.
  */
 import { useCallback, useEffect, useMemo, useState } from "react"
 import {
@@ -22,9 +22,9 @@ import {
 } from "./storage.ts"
 
 /**
- * 同一标签页内的 pin / archive 共享：侧栏与快捷键分发各持一个 useSidebarLocalState 实例，
- * 只写 storage 不会触发别的实例重渲染。模块级监听表只广播内存里的最新状态（写失败也同步），
- * 跨标签页仍由 storage 事件兜住。
+ * Same-tab pin/archive sync: sidebar and shortcut dispatch each hold a useSidebarLocalState instance,
+ * and writing storage alone won't re-render sibling instances. Module-level listeners broadcast latest state
+ * (even when storage write fails); cross-tab sync relies on the storage event.
  */
 const localListeners = new Set<(state: PiSidebarLocalState) => void>()
 
@@ -55,9 +55,9 @@ export interface SidebarLocalState {
   archives: readonly string[]
   togglePin: (sessionKey: string) => void
   toggleArchive: (sessionKey: string) => void
-  /** collapsedNow = 界面上此刻的折叠态（待处理自动展开的组靠它翻对）；不给时按存的值翻 */
+  /** collapsedNow = currently displayed collapse state (fixes attention-expanded groups); uses stored value if omitted */
   toggleFolder: (groupId: string, collapsedNow?: boolean) => void
-  /** 组从没手动开合过时记成展开（当前会话所在的组用）；开合过的不动 */
+  /** Expand the group if never manually toggled (used for the active session's group); leaves manual toggles alone */
   revealFolder: (groupId: string) => void
   workspaceName: (groupKey: string) => string | undefined
   renameWorkspace: (groupKey: string, name: string) => void
@@ -85,7 +85,7 @@ export function useSidebarLocalState(accountId: string | undefined | null, devic
     try {
       window.localStorage.setItem(PI_SIDEBAR_LOCAL_STORAGE_KEY, serializeSidebarLocalState(next))
     } catch {
-      // 隐私模式/配额满：本会话仍可用（不假装已持久化）
+      // Private mode / quota exceeded: stays usable in-session without pretending it persisted
     }
     publishSidebarLocal(next)
   }, [])

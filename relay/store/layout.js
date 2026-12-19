@@ -35,15 +35,15 @@ const layoutMethods = {
     return path.join(dir || this._roomDir(roomId), `${roomId}.index.json`);
   },
 
-  /** 接入房间定位器（Rooms.bindStore 调用）：id -> {deviceId, cwd} | null。
-   *  接入即触发一次存量平铺文件迁移（幂等；失败只告警，文件保留平铺、读路径仍能找到）。 */
+  /** Wire the room locator (called by Rooms.bindStore): id -> {deviceId, cwd} | null.
+   *  Triggers one idempotent migration of legacy flat files (logs a warning on failure and keeps flat files readable). */
   setLocator(fn) {
     this._locator = typeof fn === "function" ? fn : null;
     if (this._locator) {
       try {
         this._migrateFlatRooms();
       } catch (migrationError) {
-        console.warn("[store] 存量房文件迁移失败（保留平铺，下次接入重试）:", migrationError.message);
+        console.warn("[store] legacy flat room migration failed (keeping flat layout, will retry on next bind):", migrationError.message);
       }
     }
   },
@@ -58,24 +58,24 @@ const layoutMethods = {
     }
   },
 
-  /** 定位结果 → 分组目录。缺哪级用 _未分类 占位（两级结构恒定，枚举/迁移口径统一）。 */
+  /** Location -> grouped directory. Missing levels use UNCLASSIFIED_SEG so the two-level hierarchy stays uniform. */
   _groupedDir(location) {
     const deviceSegmentName = location && location.deviceId ? deviceSegment(location.deviceId) : UNCLASSIFIED_SEG;
     const workspaceSegmentName = location && location.cwd ? encodeCwdSegment(location.cwd) || UNCLASSIFIED_SEG : UNCLASSIFIED_SEG;
     return path.join(this.dir, deviceSegmentName, workspaceSegmentName);
   },
 
-  /** 枚举一个目录里某房间的全部段文件（封存段按序号排序）与指针/清单存在性。
-   *  只 stat 不读内容；冷打开/预热/迁移共用。 */
+  /** List all segment files for a room in dir (sealed segments sorted by number) plus metadata presence.
+   *  Stats only, never reads contents; shared by cold open, prewarm, and migration. */
   _layoutIn(roomId, dir) {
     const layout = {
       dir,
-      sealed: [],        // [{segmentNumber, name, file, bytes}]，序号小→大
+      sealed: [],        // [{segmentNumber, name, file, bytes}], ascending segment number
       sealedBytes: 0,
       active: { file: path.join(dir, `${roomId}.jsonl`), size: 0, exists: false, ino: null, mtimeMs: null },
       total: 0,
-      exists: false,     // 有现役段或任一封存段
-      hasMeta: false,    // 有检查点指针或清单（房已删净数据但元文件还在时定位仍认这里）
+      exists: false,     // has an active segment or at least one sealed segment
+      hasMeta: false,    // has checkpoint pointer or manifest (still locates the room if data files were removed)
     };
     let names;
     try {
@@ -114,7 +114,7 @@ const layoutMethods = {
     return layout;
   },
 
-  /** 在整个数据目录里找某房间现在的家：分组两级逐层看，最后看平铺。找不到返回 null。 */
+  /** Find a room's current directory across the data dir: check two-level grouped dirs first, then flat root. Returns null if missing. */
   _findRoomDir(roomId) {
     let deviceSegmentEntries;
     try {
@@ -143,10 +143,9 @@ const layoutMethods = {
     return null;
   },
 
-  /** 房间的家（定格缓存）：定位器算出的分组目录已有该房文件 → 用它；否则磁盘搜索
-   *  （存量房可能在别的分组或平铺处，稳定性优先于新定位）；都没有且要新建 → 定位分组
-   *  （无定位器时平铺 = 旧形态；有定位器但查不到 → _未分类 组）。查无此房且不新建时
-   *  返回 this.dir 但不定格——之后房间真出现了还能按真定位归位。 */
+  /** Pinned room directory: prefer locator's grouped dir if files already exist there; otherwise search disk
+   *  (legacy rooms stay stable in place); if absent and creating, use locator's grouped dir (or flat when unset).
+   *  When absent and not creating, return this.dir without pinning so a future appearance resolves cleanly. */
   _roomDir(roomId, { create = false } = {}) {
     const cached = this._roomDirs.get(roomId);
     if (cached) return cached;
@@ -169,11 +168,9 @@ const layoutMethods = {
     } catch {}
   },
 
-  /** 存量平铺 → 分组的一次性迁移（定位器接入时跑）：按房间收集平铺工件
-   *  （现役段/封存段/检查点指针/清单），逐个同盘 rename 到定位目录，查不到定位的归 _未分类。
-   *  幂等且崩溃可重入：rename 一次只挪一个文件，崩在中间时每个文件恰好只在一处，
-   *  下次接入把剩下的接着挪；目标已存在同名文件说明上次已挪过（或外部干预），保留目标、告警跳过。
-   *  已在内存/索引中的房间跳过（启动时接入，正常不存在）。 */
+  /** One-time migration from flat to grouped layout (runs when locator is bound): groups flat artifacts by room
+   *  (active/sealed segments, checkpoint pointer, manifest) and renames each into the target directory (or UNCLASSIFIED_SEG).
+   *  Idempotent and crash-reentrant: if destination exists, keep it, warn, and skip; skip rooms already in memory/indexing. */
   _migrateFlatRooms() {
     if (this._migrationDone) return;
     this._migrationDone = true;
@@ -208,14 +205,14 @@ const layoutMethods = {
         const dst = path.join(destDir, name);
         try {
           if (fs.existsSync(dst)) {
-            console.warn(`[store] 迁移跳过（目标已存在同名文件，保留目标）: ${name}`);
+            console.warn(`[store] migration skipped (destination already exists, keeping existing file): ${name}`);
             continue;
           }
           fs.renameSync(src, dst);
           roomMoved = true;
           moved++;
         } catch (renameError) {
-          console.warn("[store] 迁移房文件失败（保留原地）:", roomId, name, renameError.message);
+          console.warn("[store] failed to migrate room file (leaving in place):", roomId, name, renameError.message);
         }
       }
       if (roomMoved) {
@@ -225,12 +222,12 @@ const layoutMethods = {
     }
     if (moved) {
       this._fsyncDir(this.dir);
-      console.warn(`[store] 存量房文件迁移完成：${moved} 个文件已按设备/工作区分组归位`);
+      console.warn(`[store] legacy room migration complete: moved ${moved} file(s) into device/workspace directories`);
     }
   },
 
-  /** 枚举数据目录里全部房间的布局（平铺 + 分组两级），预热/运维用。同一 id 出现多处时
-   *  以 _roomDir 的解析结果为准（分组优先、平铺兜底，与读路径一致）。 */
+  /** Enumerate layouts for all rooms across flat and grouped directories (for prewarm/ops).
+   *  When an id appears in multiple locations, _roomDir's resolution wins (grouped before flat). */
   _enumerateLayouts() {
     const ids = new Set();
     const collect = (dir) => {
@@ -271,7 +268,7 @@ const layoutMethods = {
     return out;
   },
 
-  /** 预热指纹对账：总量/封存规模/现役段指纹全对得上才许接管预热索引。 */
+  /** Prewarm fingerprint check: adopt a prewarmed index only if total/sealed/active stats all match. */
   _layoutMatchesFp(layout, fingerprint) {
     if (!fingerprint) return false;
     return layout.total === fingerprint.total &&
@@ -282,8 +279,8 @@ const layoutMethods = {
       (fingerprint.mtimeMs == null || layout.active.mtimeMs === fingerprint.mtimeMs);
   },
 
-  /** 房间的段序列（虚拟字节流）：封存段在前、现役段殿后。activeSize 可由调用方
-   *  传入刚 stat 的值（异步索引主循环），缺省现 stat。 */
+  /** Segment sequence for a room (virtual byte stream): sealed segments first, active segment last.
+   *  Callers in the async index loop may pass a freshly statted activeSize. */
   _segRanges(room, activeSize = null) {
     const out = room.segs.map((sealedSegment, segmentIndex) => ({ file: sealedSegment.file, bytes: sealedSegment.bytes, sealed: true, idx: segmentIndex }));
     let size = activeSize;
@@ -295,10 +292,9 @@ const layoutMethods = {
     return out;
   },
 
-  /** 读清单并逐段核对：条目与布局里的封存段一一对位（文件名/字节数必须一致），
-   *  state 过 _stateRecValid 才算数。返回 {entries, base, encMeta}：entries 与 layout.sealed 对位
-   *  （state 缺失/作废处为 null），base = 最后一个完全有效的条目 {state, end（虚拟偏移）, upto}。
-   *  清单缺失/损坏/版本不对 → entries 全空、base 为 null（调用方走扫描降级并重建）。 */
+  /** Read manifest and verify each entry against layout.sealed (matching filename and byte size) and _stateRecValid.
+   *  Returns {entries, base, encMeta}: base is the latest fully valid entry {state, end (virtual offset), upto}.
+   *  Missing/corrupt/wrong-version manifests yield empty entries and null base (caller rescans and rebuilds). */
   _readManifest(roomId, layout) {
     const empty = { entries: layout.sealed.map(() => null), base: null, encMeta: null };
     let raw;
@@ -342,15 +338,14 @@ const layoutMethods = {
     return { entries, base, encMeta };
   },
 
-  /** 原子写清单（临时文件 + fsync + rename + 目录 fsync，与检查点指针同一套耐久纪律）。
-   *  只收 room._manifestEntries 里已成形的条目（与 room.segs 对位）；清单写失败只告警——它只是
-   *  冷打开的加速器，丢了下次重扫重建，绝不能反过来阻断写路径。 */
+  /** Atomically write the manifest (temp file + fsync + rename + dir fsync, matching checkpoint pointers).
+   *  Writes only complete entries aligned with room.segs; failures only warn since it is purely a cold-open accelerator. */
   _writeManifest(room) {
     if (!this.persist || !room.dir) return false;
     const segments = [];
     for (let segmentIndex = 0; segmentIndex < room.segs.length; segmentIndex++) {
       const manifestEntry = room._manifestEntries[segmentIndex];
-      if (!manifestEntry) return false; // 条目与段不对位：宁可不写，也不写一份错位的清单
+      if (!manifestEntry) return false; // entry misaligned with segment: skip rather than write a corrupt manifest
       segments.push({
         file: room.segs[segmentIndex].name,
         bytes: room.segs[segmentIndex].bytes,
@@ -383,7 +378,7 @@ const layoutMethods = {
       this._fsyncDir(room.dir);
       return true;
     } catch (writeError) {
-      console.warn("[store] 写清单失败（下次打开重扫重建）:", room.id, writeError.message);
+      console.warn("[store] failed to write manifest (will rescan on next open):", room.id, writeError.message);
       try { fs.unlinkSync(temporaryFile); } catch {}
       return false;
     } finally {
@@ -391,9 +386,8 @@ const layoutMethods = {
     }
   },
 
-  /** 冷打开的起点裁决：检查点与清单 base 谁覆盖的虚拟偏移大用谁（两者都按各自校验独立成立）。
-   *  返回 {kind:"ckpt"|"manifest"|"none", end, checkpoint?, state?, entries, encMeta}；entries 恒为与 layout.sealed
-   *  对位的清单条目（无清单则全 null），顺路指出哪些封存段的 state 缺失/作废（_captureNeed）。 */
+  /** Choose the cold-open base offset: pick whichever valid checkpoint or manifest base covers more virtual bytes.
+   *  Returns {kind:"ckpt"|"manifest"|"none", end, checkpoint?, state?, entries, encMeta}. */
   _probeBase(roomId, layout, { quiet = false } = {}) {
     const checkpoint = this._readCheckpoint(roomId, layout, { quiet });
     const manifest = this._readManifest(roomId, layout);
@@ -406,11 +400,9 @@ const layoutMethods = {
     return { kind: "none", end: 0, checkpoint: null, entries: manifest.entries, encMeta: manifest.encMeta || null };
   },
 
-  /** 启动时清理检查点指针/清单的临时文件孤儿：_writeCheckpointPointer/_writeManifest
-   *  只在自己的同步写路径里兜底删除，进程被强杀（或宿主机掉电）留下的
-   *  <room>.ckpt.json.<pid>.<hex>.tmp / <room>.index.json.<pid>.<hex>.tmp 没人清理，
-   *  会永久占着目录。只删一小时以前的：另一个进程可能正在写同名临时文件，不能误删。
-   *  房文件分组后临时文件落在房间目录里，平铺根目录与分组两级子目录一并扫。 */
+  /** Clean up orphaned checkpoint/manifest temp files at startup (left behind by killed writers or power loss).
+   *  Deletes only files older than 1 hour so active writes from another process are untouched.
+   *  Scans flat root plus both grouped directory levels. */
   _cleanupOrphanTemps() {
     const dirs = [this.dir];
     try {
@@ -446,12 +438,12 @@ const layoutMethods = {
       }
     }
     if (removed) {
-      console.warn(`[store] 清理检查点临时文件孤儿 ${removed} 个（上次写入进程异常退出）`);
+      console.warn(`[store] removed ${removed} orphaned checkpoint temp file(s) from an abnormal exit`);
     }
     return removed;
   },
 
-  /** 房间是否真实存在（在内存注册表，或磁盘有文件）——供 viewer 订阅前验真，防幻影房 */
+  /** Whether a room actually exists (in memory or on disk) -- used to verify viewer subscriptions and avoid ghost rooms. */
   exists(roomId) {
     if (!safeRoomId(roomId)) return false;
     if (this.rooms.has(roomId)) return true;

@@ -5,48 +5,49 @@ import { PiSegments } from "./PiDisplayOptions"
 import { PiDialogError, PiDialogListRow, PiDialogNote, PiDialogStatus, type PiDialogPhase } from "./PiDialogParts"
 import type { PiFamilyDialogProps } from "./PiRegenerateDialog"
 import { C_SECONDARY } from "./styles"
+import { t } from "../../../i18n/index.ts"
 
-/** 树的一个节点（chat/treeFlatten.ts 的 FlatNode 里界面要用的字段） */
+/** One node in the tree (fields needed by UI from FlatNode in chat/treeFlatten.ts) */
 export interface PiTreeNode {
   id: string
   label: string
   depth: number
-  /** 当前叶（加粗、行尾"当前叶"） */
+  /** Current leaf (bold, trailing "Current leaf") */
   current: boolean
 }
 
 export interface PiTreeDialogProps extends PiFamilyDialogProps {
-  /** 已按筛选 / 搜索过滤好的节点 */
+  /** Nodes already filtered by category / search */
   nodes?: PiTreeNode[]
-  /** 树本身是空的（不是过滤后为空） */
+  /** Tree itself is empty (not empty after filtering) */
   treeEmpty?: boolean
   phase?: PiDialogPhase
   loadError?: string | null
   onRetry?: () => void
-  /** 跳转方式：直接跳转 / 跳转并总结（navigate_tree 的 summarize） */
+  /** Jump mode: jump directly / jump and summarize (navigate_tree summarize) */
   jumpMode?: "direct" | "summarize"
   onJumpModeChange?: (mode: "direct" | "summarize") => void
-  /** 筛选（treeFlatten 的五种） */
+  /** Filter (five modes from treeFlatten) */
   filter?: string
   filterOptions?: readonly { value: string; label: string }[]
   onFilterChange?: (value: string) => void
   query?: string
   onQueryChange?: (value: string) => void
-  /** 正在跳的节点 */
+  /** Node currently jumping to */
   pendingId?: string | null
   error?: string | null
   onJump?: (id: string) => void
 }
 
 const JUMP_OPTIONS = [
-  { value: "direct", label: "直接跳转" },
-  { value: "summarize", label: "跳转并总结" },
+  { value: "direct", label: t("Jump directly") },
+  { value: "summarize", label: t("Jump and summarize") },
 ]
 
 /**
- * 会话树（G10，design §2 H：PiDialog + compose from kit: MenuSearch；缩进参照 ch5/TaskGroup；当前路径加粗，推断）。
- * 桌面 PiDialog 560；手机全高 sheet（搜索框遇到键盘时 sheet 按 sheetLayout 摆，P6.3）。
- * 顶部：跳转方式（分段）→ 筛选（分段）→ 搜索；下面是缩进的节点行，点一行 = navigate_tree。
+ * Session tree (G10, design §2 H: PiDialog + composed from kit MenuSearch; indentation mirrors ch5/TaskGroup; current path bold, inferred).
+ * Desktop PiDialog 560; phone full-height sheet (positioned by sheetLayout when keyboard opens, P6.3).
+ * Top: jump mode (segmented) → filter (segmented) → search; below: indented node rows, clicking a row calls navigate_tree.
  */
 export function PiTreeDialog({
   viewport,
@@ -77,7 +78,7 @@ export function PiTreeDialog({
   const ready = phase === "ready" && !treeEmpty
   return (
     <PiDialog
-      title="会话树"
+      title={t("Session tree")}
       subtitle={subtitle ?? undefined}
       viewport={viewport}
       width={560}
@@ -90,20 +91,20 @@ export function PiTreeDialog({
         {ready && (
           <>
             <div className="flex flex-col gap-1.5">
-              <span className={cn("text-(length:--cw-text-sm)", C_SECONDARY)}>跳转方式</span>
+              <span className={cn("text-(length:--cw-text-sm)", C_SECONDARY)}>{t("Navigation method")}</span>
               <PiSegments
                 variant={v}
-                label="跳转方式"
+                label={t("Navigation method")}
                 options={JUMP_OPTIONS}
                 value={jumpMode}
                 className={phone ? "w-full" : "w-[240px]"}
                 onValueChange={isStatic ? undefined : (value) => onJumpModeChange?.(value as "direct" | "summarize")}
               />
-              {jumpMode === "summarize" && <PiDialogNote variant={v}>总结耗时较长，失败时不跳转。</PiDialogNote>}
+              {jumpMode === "summarize" && <PiDialogNote variant={v}>{t("Summarizing takes a while; won’t navigate if it fails.")}</PiDialogNote>}
             </div>
             <PiSegments
               variant={v}
-              label="会话树筛选"
+              label={t("Session tree filters")}
               options={[...filterOptions]}
               value={filter}
               className="w-full"
@@ -111,12 +112,12 @@ export function PiTreeDialog({
             />
             <div className="rounded-(--cw-radius-card) border border-solid border-(--cw-border)">
               <MenuSearch
-                placeholder="搜索书签、预览、类型、角色或 id"
-                aria-label="搜索会话树"
+                placeholder={t("Search bookmarks, previews, types, roles, or IDs")}
+                aria-label={t("Search session tree")}
                 value={query}
                 readOnly={isStatic}
                 onValueChange={isStatic ? undefined : onQueryChange}
-                // 手机：输入框 44 高、16px（防 iOS 聚焦放大，§4.2 第 8 条）
+                // Phone: 44px tall, 16px font (prevents iOS focus zoom, §4.2 rule 8)
                 className={phone ? "h-11 text-[16px]" : undefined}
               />
             </div>
@@ -127,9 +128,9 @@ export function PiTreeDialog({
           phase={phase}
           error={loadError}
           onRetry={onRetry}
-          empty={phase === "ready" && nodes.length === 0 ? (treeEmpty ? "这条会话还没有可跳的节点" : "没有匹配的节点") : null}
+          empty={phase === "ready" && nodes.length === 0 ? (treeEmpty ? t("No navigable nodes in this session yet") : t("No matching nodes")) : null}
         >
-          <div role="list" aria-label="会话树节点" className="-mx-2 flex flex-col">
+          <div role="list" aria-label={t("Session tree node")} className="-mx-2 flex flex-col">
             {nodes.map((n) => (
               <div role="listitem" key={`${n.id}-${n.depth}`}>
                 <PiDialogListRow
@@ -138,7 +139,7 @@ export function PiTreeDialog({
                   subtitle={n.id}
                   indent={n.depth}
                   current={n.current}
-                  mark={pendingId === n.id ? (jumpMode === "summarize" ? "总结并跳转…" : "跳转中…") : n.current ? "当前叶" : undefined}
+                  mark={pendingId === n.id ? (jumpMode === "summarize" ? t("Summarize and navigate…") : t("Navigating…")) : n.current ? t("Current leaf") : undefined}
                   disabled={!!pendingId}
                   onClick={isStatic ? undefined : () => onJump?.(n.id)}
                 />

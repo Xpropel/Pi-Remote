@@ -9,35 +9,36 @@ import { dialogCardState, PI_DIALOG_RECEIPT_MS, type PiDialogReceiptView } from 
 import { usePrefsWriter, useSettingsPrefs } from "./cShared"
 import type { PiContainerProps } from "./types"
 
-/** 本页对一张卡的应答进度 + 发出去的那份答案（失败后"重试"再发一次） */
+/** Local answer progress for one card + submitted payload (resent on Retry after failure) */
 type LocalAnswer = PiLocalAnswer & { answer: PiApprovalAnswer }
 
-/** 关掉了的卡留下的回执（已拒绝 / 已超时 / 已在别处回答），8 秒后或下一张卡出现时消失 */
+/** Receipt left behind by a closed card (denied / timed out / answered elsewhere), cleared after 8s or when the next card arrives */
 type Ended = { dialog: PiDialogCard; receipt: PiDialogReceiptView; note?: string }
 
 /**
- * 静态态（#/live 对图）里手机审批卡在键盘收起时的最高高度：舞台口径，同画廊屏 b/approval-waiting（dock 其余部分约 148，卡最高 264），
- * 和设计图对得上（改成 dock 上限收出来的 266 时，L2 这张对 R 从 0.23% 变成 3.46%）。可交互（产品、设备模式）不用它，读 phoneDockLayout。
+ * Static mode (#/live screenshot comparison) max height for phone approval card with keyboard closed: matches gallery screen b/approval-waiting
+ * (dock remainder ~148, card max 264) and design reference (changing to dock cap 266 regresses L2 diff vs R from 0.23% to 3.46%).
+ * Interactive modes (product, device mode) ignore this and read phoneDockLayout.
  */
 const STAGE_CARD_MAX = 264
 
 /**
- * 审批卡（plan §7.2 approval-waiting、P5.4，b 线）：relay.dialogs / uiPrompt / dialogReceipts / sendDialogAnswer / dismissDialogReceipt。
- * - 一次一张卡（relay.dialogs 的第一张，先开的先答）；dialogCardState 六态 + 只读观察态（answerable !== true，M-06）。
- * - 应答（PromptWaiting 的口径）：sendDialogAnswer 的结果 ok → 等关闭帧（选项保持禁用）；gone → 已在别处回答；error → 卡内红字 + 重试
- *   （relay 自己也会弹"答案发送失败"通知）。
- * - 卡关掉以后（dialog_close）的回执：pi/model/approvalReceipt.ts（拒绝 / 超时 / 回合已停止 / 别处回答；本页答的直接消失），8 秒后或下一张卡出现时消失。
- *   回合停止和别处回答的关闭帧看起来一样，靠随后到的停止收尾消息分开（endedReceiptView，最多等 1 秒再写"已在其他设备回答"）。
- * - 没有对话框、只有旧式 ui_prompt 信号时：一行"电脑上有一个弹窗在等你回答"（F07）。
- * 跨线契约（R2/p5-lanes.md §2）：c 的 ComposerContainer 把它放进 PiComposerDock 的 approval 槽；没有卡时什么都不画。
- * 有可答卡（blocksComposer）时 act.setBlockedBy("approval")，卡结束（已答、超时、别处回答）或卸掉立刻 null；观察态不写。
+ * Approval card (plan §7.2 approval-waiting, P5.4, lane b): relay.dialogs / uiPrompt / dialogReceipts / sendDialogAnswer / dismissDialogReceipt.
+ * - One card at a time (first in relay.dialogs, FIFO); six dialogCardState states + read-only observer mode (answerable !== true, M-06).
+ * - Answering (PromptWaiting semantics): ok -> wait for close frame (options stay disabled); gone -> answered elsewhere; error -> inline red error + retry
+ *   (relay also pops a "send failed" notice).
+ * - Post-close receipt (dialog_close): pi/model/approvalReceipt.ts (denied / timed out / turn stopped / answered elsewhere; dismissed immediately if answered here), cleared after 8s or on next card.
+ *   Turn stop and answered-elsewhere share the same close frame, separated by the trailing stop message (endedReceiptView waits up to 1s before labeling "answered on another device").
+ * - Legacy ui_prompt signal without a dialog: single line saying a popup is waiting on the computer (F07).
+ * Cross-lane contract (R2/p5-lanes.md §2): lane c's ComposerContainer places this in PiComposerDock's approval slot; renders nothing when empty.
+ * Calls act.setBlockedBy("approval") when an answerable card is active (blocksComposer); clears immediately when ended or unmounted. Observer mode does not block.
  */
 export function ApprovalContainer(props: PiContainerProps) {
   const { relay, act, variant, keyboardOpen } = props
   const now = useNow(1000)
-  // P6.3（c 线单项许可，design §4.2 规则 4）：手机审批卡限高 = phoneDockLayout 的 approvalMax（PiPhonePage 经 usePiDockLayout 给：
-  // 键盘开着 40%，舞台 203；收起 = dock 上限 50%，422）；卡 + composer 的 dock 总高由 PiComposerDock 收在 dockMax 里。
-  // 静态态键盘收起时用舞台口径 STAGE_CARD_MAX（对图）
+  // P6.3 (lane c single exception, design §4.2 rule 4): phone approval card maxHeight = phoneDockLayout.approvalMax (from PiPhonePage via usePiDockLayout:
+  // 40% with keyboard open = stage 203; 50% dock cap closed = 422); card + composer height is capped by PiComposerDock at dockMax.
+  // Static mode with keyboard closed uses STAGE_CARD_MAX (screenshot parity).
   const dockLayout = usePiDockLayout()
   const isStatic = usePiStatic()
   const dialogs = relay.dialogs
@@ -45,7 +46,7 @@ export function ApprovalContainer(props: PiContainerProps) {
   const [local, setLocal] = useState<Record<string, LocalAnswer>>({})
   const [ended, setEnded] = useState<Ended | null>(null)
 
-  // 卡关掉了：按关闭的原因留回执（渲染期间调整 state，React 文档的写法：比较上一次看到的 dialogs）
+  // Card closed: capture receipt per close reason (adjust state during render, per React docs comparing against previous dialogs)
   const [seen, setSeen] = useState(dialogs)
   if (seen !== dialogs) {
     setSeen(dialogs)
@@ -62,13 +63,13 @@ export function ApprovalContainer(props: PiContainerProps) {
   const view = dialogCardState(dialog, dialog ? approvalReceiptOf(dialog.dialogId, mine) : null, now)
   const blocks = !!view?.blocksComposer
 
-  // blockedBy：有可答卡 → "approval"；卡没了 / 结束 / 卸掉 → null（D-08）
+  // blockedBy: answerable card -> "approval"; gone / ended / unmounted -> null (D-08)
   useEffect(() => {
     act.setBlockedBy(blocks ? "approval" : null)
   }, [act, blocks])
   useEffect(() => () => act.setBlockedBy(null), [act])
 
-  // 回执到时消失；拒绝回执顺手从 relay 里清掉
+  // Clear receipt on expiry; also dismiss denied receipts from relay
   const dismiss = relay.dismissDialogReceipt
   const endedHideAt = ended ? ended.receipt.at + PI_DIALOG_RECEIPT_MS : null
   const endedId = ended?.receipt.dialogId ?? null

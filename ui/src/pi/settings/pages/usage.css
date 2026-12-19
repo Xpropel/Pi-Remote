@@ -1,9 +1,9 @@
 /**
- * 设置 › 使用活动 · 页面级样式。
+ * Settings > Usage activity page-level styles.
  *
- * 组件只消费 --st-*；数据色统一由当前强调色派生。
- * 陶土高亮只用于今天格描边与单日峰值。
- * 卡片的圆角、描边、阴影与共享 .settings-card 一致；分段控件沿用共享样式。
+ * Components consume --st-* only; data colors derive from current accent color.
+ * Terracotta highlight is reserved for today border and daily peak.
+ * Card radius, border, and shadow match shared .settings-card; segmented controls reuse shared styles.
  */
 
 .settings-usage {
@@ -70,7 +70,7 @@
   line-height: 1.5;
 }
 
-/* ---------------- 汇总卡 ×4 ---------------- */
+/* ---------------- Summary cards x4 ---------------- */
 
 .settings-usage-stats {
   display: grid;
@@ -137,7 +137,7 @@
   font-weight: 600;
 }
 
-/* ---------------- 供应商额度（预留） ---------------- */
+/* ---------------- Provider quotas (reserved) ---------------- */
 
 .settings-usage-quota {
   margin-top: 12px;
@@ -255,7 +255,7 @@
   font-size: 12px;
 }
 
-/* ---------------- 热力图 ---------------- */
+/* ---------------- Heatmap ---------------- */
 
 .settings-usage-heat-card {
   margin-top: 12px;
@@ -422,7 +422,7 @@
   line-height: 1.5;
 }
 
-/* ---------------- 周柱 / 累计 ---------------- */
+/* ---------------- Weekly bars / cumulative ---------------- */
 
 .settings-usage-week {
   margin-top: 14px;
@@ -486,7 +486,7 @@
   vector-effect: non-scaling-stroke;
 }
 
-/* ---------------- 明细 / 模型 ---------------- */
+/* ---------------- Details / models ---------------- */
 
 .settings-usage-detail-grid {
   display: grid;
@@ -608,7 +608,7 @@
   line-height: 1.5;
 }
 
-/* ---------------- 口径注记 / 状态卡 / tooltip ---------------- */
+/* ---------------- Methodology note / status card / tooltip ---------------- */
 
 .settings-usage-footnote {
   margin: 16px auto 0;

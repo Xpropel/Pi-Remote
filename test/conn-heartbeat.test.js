@@ -1,8 +1,8 @@
 "use strict";
 /**
- * relay/conn.js 保活：心跳发送、pong 更新、连续 miss 回收、半开连接清理。
- * 定时器是 30s 固定值：测试直接截获 keepalive 注册的 interval 回调并手动 tick，
- * 不依赖真实等待，也不改被测模块行为。
+ * relay/conn.js keepalive: ping dispatch, pong updates, consecutive-miss termination, half-open cleanup.
+ * The timer is fixed at 30s: tests intercept keepalive's interval callback and tick it manually
+ * without real waiting or altering the module under test.
  */
 const test = require("node:test");
 const assert = require("node:assert/strict");
@@ -50,8 +50,8 @@ function clearAuthTimer(ws) {
 }
 
 /**
- * 截获 keepalive 内部注册的 interval：
- * 返回 tick() 手动触发一轮，unref 是否被调用也能断言。恢复全局 setInterval 后再返回。
+ * Intercept the interval registered by keepalive:
+ * returns tick() to fire a round manually and lets tests assert unref(). Restores global setInterval before returning.
  */
 function captureKeepalive(clients) {
   const original = global.setInterval;
@@ -74,18 +74,18 @@ function captureKeepalive(clients) {
   } finally {
     global.setInterval = original;
   }
-  assert.equal(typeof callback, "function", "keepalive 必须注册 interval");
+  assert.equal(typeof callback, "function", "keepalive must register an interval");
   assert.equal(timer, handle);
   return { tick: () => callback(), delay, handle, timer };
 }
 
-test("attachCommon：pong 把 alive 重新置 true，且不产生任何发帧副作用", () => {
+test("attachCommon: pong resets alive to true with no frame side effects", () => {
   const ws = makeAttached();
   try {
     assert.equal(ws._state.alive, true);
     ws._state.alive = false;
     ws.emit("pong");
-    assert.equal(ws._state.alive, true, "pong 是存活依据");
+    assert.equal(ws._state.alive, true, "pong proves liveness");
     assert.deepEqual(ws.sent, []);
     assert.deepEqual(ws.closed, []);
     assert.equal(ws.terminated, 0);
@@ -94,26 +94,26 @@ test("attachCommon：pong 把 alive 重新置 true，且不产生任何发帧副
   }
 });
 
-test("keepalive：30 秒一轮并 unref，不拖住进程退出", () => {
+test("keepalive: runs every 30s and calls unref so it does not keep the process alive", () => {
   const ws = makeAttached();
   try {
     const k = captureKeepalive([ws]);
     assert.equal(k.delay, 30000);
     assert.equal(k.handle.unrefCalled, true);
-    assert.equal(ws.pings, 0, "注册 interval 本身不立即 ping");
+    assert.equal(ws.pings, 0, "registering interval must not ping immediately");
   } finally {
     clearAuthTimer(ws);
   }
 });
 
-test("keepalive：每轮发 ping；一次未 pong 只记 miss，连续两次才 terminate", () => {
+test("keepalive: pings every round; single missed pong records miss, two consecutive misses terminate", () => {
   const ws = makeAttached();
   try {
     const k = captureKeepalive([ws]);
 
     k.tick();
-    assert.equal(ws.pings, 1, "每轮都要 ping");
-    assert.equal(ws._state.alive, false, "发 ping 后先标记未回");
+    assert.equal(ws.pings, 1, "must ping every round");
+    assert.equal(ws._state.alive, false, "marks unacknowledged after ping");
     assert.equal(ws._state.misses, 0);
 
     ws.emit("pong");
@@ -123,33 +123,33 @@ test("keepalive：每轮发 ping；一次未 pong 只记 miss，连续两次才 
     assert.equal(ws.pings, 2);
     assert.equal(ws._state.alive, false);
 
-    // 第一次没回 pong：只累计 miss，给 VPS 抖动一次机会
+    // First missed pong: increment miss count to tolerate transient VPS jitter
     k.tick();
     assert.equal(ws.pings, 3);
     assert.equal(ws._state.misses, 1);
-    assert.equal(ws.terminated, 0, "单次 miss 不能判死");
+    assert.equal(ws.terminated, 0, "single miss must not terminate");
 
     ws.emit("pong");
     assert.equal(ws._state.alive, true);
     k.tick();
-    assert.equal(ws._state.misses, 0, "恢复 pong 后 miss 归零");
+    assert.equal(ws._state.misses, 0, "miss count resets after pong resumes");
     assert.equal(ws.pings, 4);
 
-    // 连续第二次没回 pong：回收
+    // Second consecutive missed pong: terminate
     k.tick();
     assert.equal(ws._state.misses, 1);
     assert.equal(ws.pings, 5);
     k.tick();
     assert.equal(ws._state.misses, 2);
-    assert.equal(ws.terminated, 1, "连续两次 miss 必须 terminate");
-    assert.equal(ws.pings, 5, "terminate 后不再 ping 这条连接");
+    assert.equal(ws.terminated, 1, "two consecutive misses must terminate");
+    assert.equal(ws.pings, 5, "terminated connection is no longer pinged");
     assert.equal(ws._state.alive, false);
   } finally {
     clearAuthTimer(ws);
   }
 });
 
-test("keepalive：健康连接持续 pong 不被回收，半开连接两轮 miss 后 terminate", () => {
+test("keepalive: healthy client stays alive while half-open client terminates after two misses", () => {
   const healthy = makeAttached();
   const half = makeAttached();
   try {
@@ -159,7 +159,7 @@ test("keepalive：健康连接持续 pong 不被回收，半开连接两轮 miss
     assert.equal(healthy.pings, 1);
     assert.equal(half.pings, 1);
 
-    healthy.emit("pong"); // 半开连接永不回 pong
+    healthy.emit("pong"); // half-open client never replies with pong
     k.tick();
     assert.equal(healthy.pings, 2);
     assert.equal(half.pings, 2);
@@ -167,10 +167,10 @@ test("keepalive：健康连接持续 pong 不被回收，半开连接两轮 miss
 
     healthy.emit("pong");
     k.tick();
-    assert.equal(healthy.pings, 3, "健康连接一直被 ping，不被误杀");
+    assert.equal(healthy.pings, 3, "healthy connection continues receiving pings");
     assert.equal(healthy.terminated, 0);
-    assert.equal(half.pings, 2, "被判死后不再 ping");
-    assert.equal(half.terminated, 1, "半开连接最终回收");
+    assert.equal(half.pings, 2, "terminated connection is no longer pinged");
+    assert.equal(half.terminated, 1, "half-open connection is terminated");
     assert.equal(half._state.misses, 2);
     assert.equal(healthy._state.misses, 0);
   } finally {
@@ -179,10 +179,10 @@ test("keepalive：健康连接持续 pong 不被回收，半开连接两轮 miss
   }
 });
 
-/* ---------------- 设备↔relay 延迟（ping/pong RTT + EMA） ---------------- */
+/* ---------------- device <-> relay latency (ping/pong RTT + EMA) ---------------- */
 
-/** 可推进的假时钟：RTT 断言要精确到毫秒，不靠真实等待。
- *  node:test 同一文件内用例串行执行，用例结束必须 restore()。 */
+/** Advanceable fake clock for millisecond-exact RTT assertions without real waits.
+ *  node:test runs tests in a file sequentially; call restore() at the end. */
 function fakeClock(start = 1_000_000) {
   const original = Date.now;
   let now = start;
@@ -198,31 +198,31 @@ function fakeClock(start = 1_000_000) {
   };
 }
 
-test("keepalive：发 ping 记发送时刻，pong 算出 RTT 并写 latencyMs / _lastPongAt", () => {
+test("keepalive: records send timestamp on ping and updates latencyMs / _lastPongAt on pong", () => {
   const clock = fakeClock();
   const ws = makeAttached();
   try {
     const k = captureKeepalive([ws]);
-    assert.equal(ws._state.latencyMs, null, "还没 pong 过就没有样本");
+    assert.equal(ws._state.latencyMs, null, "no sample before first pong");
     assert.equal(ws._state._lastPongAt, 0);
 
     k.tick();
-    assert.equal(ws._state._pingSentAt, clock.now(), "ping 发出时记时间戳");
+    assert.equal(ws._state._pingSentAt, clock.now(), "records timestamp when ping is sent");
 
     clock.advance(40);
     ws.emit("pong");
-    assert.equal(ws._state.latencyMs, 40, "第一个样本直接取原始 RTT");
-    assert.equal(ws._state._lastPongAt, clock.now(), "pong 时刻要留档");
-    assert.equal(ws._state._pingSentAt, 0, "样本取走后清空，避免重复计入");
+    assert.equal(ws._state.latencyMs, 40, "first sample uses raw RTT");
+    assert.equal(ws._state._lastPongAt, clock.now(), "records pong timestamp");
+    assert.equal(ws._state._pingSentAt, 0, "clears timestamp after sampling to prevent double counting");
 
-    // EMA：新值占 0.3 → 40 + 0.3 * (20 - 40) = 34
+    // EMA weight 0.3 -> 40 + 0.3 * (20 - 40) = 34
     k.tick();
-    assert.equal(ws._state._pingSentAt, clock.now(), "每轮 ping 都刷新时间戳");
+    assert.equal(ws._state._pingSentAt, clock.now(), "refreshes timestamp on every ping");
     clock.advance(20);
     ws.emit("pong");
     assert.equal(ws._state.latencyMs, 34);
 
-    // 再来一次：34 + 0.3 * (100 - 34) = 53.8
+    // Next sample: 34 + 0.3 * (100 - 34) = 53.8
     k.tick();
     clock.advance(100);
     ws.emit("pong");
@@ -233,18 +233,18 @@ test("keepalive：发 ping 记发送时刻，pong 算出 RTT 并写 latencyMs / 
   }
 });
 
-test("keepalive：没有在飞 ping 的 pong 只记时刻，不产生样本（不拿 0 冒充延迟）", () => {
+test("keepalive: unsolicited pong records timestamp without creating a fake 0ms sample", () => {
   const clock = fakeClock();
   const ws = makeAttached();
   try {
-    // 主动/迟到 pong：连接是活的，但没发过 ping，不能算出 RTT
+    // Unsolicited/late pong: connection is alive, but no in-flight ping means no RTT
     clock.advance(500);
     ws.emit("pong");
     assert.equal(ws._state.alive, true);
-    assert.equal(ws._state.latencyMs, null, "没有 ping 就没有样本");
+    assert.equal(ws._state.latencyMs, null, "no sample without a ping");
     assert.equal(ws._state._lastPongAt, clock.now());
 
-    // 一轮 ping 只计一次：同轮重复 pong 不改 EMA（_pingSentAt 已清空）
+    // One ping produces at most one sample: duplicate pong does not shift EMA
     const k = captureKeepalive([ws]);
     k.tick();
     clock.advance(30);
@@ -252,38 +252,38 @@ test("keepalive：没有在飞 ping 的 pong 只记时刻，不产生样本（�
     assert.equal(ws._state.latencyMs, 30);
     clock.advance(30);
     ws.emit("pong");
-    assert.equal(ws._state.latencyMs, 30, "多余的 pong 不重复计入");
+    assert.equal(ws._state.latencyMs, 30, "extra pong does not double count");
 
-    // 负 RTT（系统时钟回拨）：丢弃这次样本，保留上一个值
+    // Negative RTT (clock moved backward): drop sample and keep prior value
     k.tick();
     clock.advance(-500);
     ws.emit("pong");
-    assert.equal(ws._state.latencyMs, 30, "时钟回拨不写负延迟");
+    assert.equal(ws._state.latencyMs, 30, "backward clock never records negative latency");
   } finally {
     clock.restore();
     clearAuthTimer(ws);
   }
 });
 
-test("keepalive：ping 抛异常不留悬挂时间戳，之后到的 pong 不算假延迟", () => {
+test("keepalive: throwing ping leaves no dangling timestamp so later pong does not skew latency", () => {
   const clock = fakeClock();
   const ws = makeAttached();
   const k = captureKeepalive([ws]);
   const realPing = ws.ping.bind(ws);
   try {
     ws.ping = () => {
-      throw new Error("半开连接");
+      throw new Error("half-open connection");
     };
     k.tick();
-    assert.equal(ws._state._pingSentAt, 0, "ping 没送出去就不能记时间戳");
+    assert.equal(ws._state._pingSentAt, 0, "failed ping must not store timestamp");
 
     ws.ping = realPing;
-    clock.advance(30_000); // 假设这一轮 pong 迟到 30s
+    clock.advance(30_000); // assume a pong arrives 30s later
     ws.emit("pong");
-    assert.equal(ws._state.latencyMs, null, "没有有效 ping 时不产生几十秒的假延迟");
+    assert.equal(ws._state.latencyMs, null, "must not record bogus 30s latency without a sent ping");
     assert.equal(ws._state._lastPongAt, clock.now());
 
-    // 恢复正常：下一轮照常测量
+    // Recovery: next round measures normally
     k.tick();
     clock.advance(12);
     ws.emit("pong");
@@ -294,7 +294,7 @@ test("keepalive：ping 抛异常不留悬挂时间戳，之后到的 pong 不算
   }
 });
 
-test("keepalive：单条连接 ping 抛异常不影响本轮其他连接，也不中断 miss 计数", () => {
+test("keepalive: throwing ping on one client does not disrupt other clients or miss counting", () => {
   const bad = new FakeWS();
   bad._state = { alive: true, misses: 0 };
   bad.ping = () => {
@@ -306,14 +306,14 @@ test("keepalive：单条连接 ping 抛异常不影响本轮其他连接，也�
   const k = captureKeepalive([bad, good]);
   assert.doesNotThrow(() => k.tick());
   assert.equal(bad.terminated, 0);
-  assert.equal(good.pings, 1, "异常连接不能挡住后面的连接");
+  assert.equal(good.pings, 1, "failing client must not block subsequent clients");
 
-  // 下一轮 bad 进入 miss=1，再 ping 仍然抛；good 照常再 ping
+  // Next round: bad reaches miss=1 while ping keeps throwing; good gets pinged again
   assert.doesNotThrow(() => k.tick());
   assert.equal(bad._state.misses, 1);
   assert.equal(good.pings, 2);
 
-  // 第三轮 bad 连续两次 miss → terminate（ping 抛异常不影响回收）；good 模拟 pong 保持健康
+  // Third round: bad hits two consecutive misses -> terminate; good simulates pong and stays healthy
   good._state.alive = true;
   k.tick();
   assert.equal(bad.terminated, 1);

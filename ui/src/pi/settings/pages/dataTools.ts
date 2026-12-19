@@ -1,23 +1,24 @@
 /**
- * 设置页 v2 · 数据与隐私 / 关于两页共用的浏览器侧小工具。
+ * Browser-side helpers shared by Settings v2 Data & Privacy and About pages.
  *
- * 边界：
- *   - 只碰**本机缓存**（草稿缓存、命令使用计数、CacheStorage 里本应用的缓存）；
- *   - 绝不碰 token、账号、旧版偏好键、`pi_remote_pi_settings_v2`、outbox（断线待发不是缓存）；
- *   - 导出文件由用户显式点击触发，不打印、不上传；会话索引只留 id / 标题 / 时间 / 设备 / 在线态，
- *     不带 cwd、路径、正文或任何凭据；
- *   - 纯函数（解析 / 组包 / 计量）不依赖 React 与 DOM，node --test 可直载。
+ * Boundaries:
+ *   - Touches **local caches only** (draft cache, command usage counts, this app's CacheStorage entries);
+ *   - Never touches tokens, accounts, legacy pref keys, `pi_remote_pi_settings_v2`, or outbox (pending offline sends are not cache);
+ *   - Data export runs only on explicit user click, never logs or uploads; session index keeps only id / title / timestamp / device / online state,
+ *     never cwd, paths, body content, or credentials;
+ *   - Pure functions (parse / pack / measure) have zero React or DOM deps and load directly in node --test.
  */
 import { DEFAULT_SETTINGS_PREFS, normalizeSettingsPrefs } from "../model.ts"
 import type { SettingsPrefs } from "../types.ts"
+import { t, tpl } from "../../../i18n/index.ts"
 
-/** localStorage 里属于「可清缓存」的键；不含设置、token、outbox、侧栏置顶/归档。 */
+/** Clearable cache keys in localStorage; excludes settings, tokens, outbox, and sidebar pins/archives. */
 export const LOCAL_CACHE_KEYS = ["pi_remote_drafts_v1", "pi_remote_slash_usage_v1"] as const
 
-/** sessionStorage 里属于「可清缓存」的键。 */
+/** Clearable cache keys in sessionStorage. */
 export const SESSION_CACHE_KEYS = ["pi_remote_draft_images_v1"] as const
 
-/** 导入文件上限：设置 JSON 正常 < 100KB，1MB 已经异常。 */
+/** Import file size cap: settings JSON is normally < 100KB, so 1MB is already abnormal. */
 export const SETTINGS_IMPORT_MAX_CHARS = 1_000_000
 
 export interface CacheStorageLike {
@@ -45,7 +46,7 @@ function storageRemove(storage: CacheStorageLike | null | undefined, key: string
   }
 }
 
-/** UTF-8 近似字节数；localStorage 实际按 UTF-16 存，这里统一用 UTF-8 便于和文件大小同一口径。 */
+/** Approximate UTF-8 byte length; localStorage stores UTF-16 internally, normalized to UTF-8 to match file sizes. */
 function byteLength(text: string): number {
   try {
     return new TextEncoder().encode(text).length
@@ -54,7 +55,7 @@ function byteLength(text: string): number {
   }
 }
 
-/** 本机缓存大小（不含设置 / token / outbox）。 */
+/** Total local cache size (excludes settings / tokens / outbox). */
 export function measureCacheBytes(
   local: CacheStorageLike | null | undefined,
   session: CacheStorageLike | null | undefined,
@@ -71,7 +72,7 @@ export function measureCacheBytes(
   return total
 }
 
-/** 清掉本机缓存；返回是否至少删掉一项。 */
+/** Clear local caches; returns whether at least one entry was removed. */
 export function clearCacheStorage(
   local: CacheStorageLike | null | undefined,
   session: CacheStorageLike | null | undefined,
@@ -82,12 +83,12 @@ export function clearCacheStorage(
   return removed
 }
 
-/** 应用自己创建的 CacheStorage（名含 pi-remote / pi_remote）；其他站的缓存不碰。 */
+/** CacheStorage buckets owned by this app (names containing pi-remote / pi_remote); leaves other origins untouched. */
 function isOwnedCacheName(name: string): boolean {
   return /pi[-_]?remote/i.test(name)
 }
 
-/** CacheStorage 里本应用缓存的大小；不可用（无 API / 读取失败）返回 0。 */
+/** Total size of this app's CacheStorage buckets; returns 0 if unavailable (no API / read error). */
 export async function measureBrowserCacheBytes(): Promise<number> {
   try {
     if (typeof caches === "undefined") return 0
@@ -107,7 +108,7 @@ export async function measureBrowserCacheBytes(): Promise<number> {
   }
 }
 
-/** 删掉本应用名下的 CacheStorage；返回是否至少清掉了一个缓存箱。 */
+/** Delete this app's CacheStorage buckets; returns whether at least one bucket was deleted. */
 export async function clearBrowserCaches(): Promise<boolean> {
   try {
     if (typeof caches === "undefined") return false
@@ -116,16 +117,16 @@ export async function clearBrowserCaches(): Promise<boolean> {
     const results = await Promise.all(names.map((name) => caches.delete(name)))
     return results.some(Boolean)
   } catch {
-    // 隐私模式下没有 CacheStorage：忽略。
+    // CacheStorage may be unavailable in private browsing: ignore.
     return false
   }
 }
 
-/** 缓存大小文案：0 → "约 0 KB"；<1MB → KB；否则 MB。未知传 null → "—"。 */
+/** Cache size label: 0 -> "~0 KB"; <1MB -> KB; otherwise MB. Null (unknown) -> "—". */
 export function formatCacheSize(bytes: number | null | undefined): string {
   if (bytes == null || !Number.isFinite(bytes) || bytes < 0) return "—"
-  if (bytes < 1024 * 1024) return `约 ${Math.round(bytes / 1024)} KB`
-  return `约 ${(bytes / (1024 * 1024)).toFixed(1)} MB`
+  if (bytes < 1024 * 1024) return tpl`About ${Math.round(bytes / 1024)} KB`
+  return tpl`About ${(bytes / (1024 * 1024)).toFixed(1)} MB`
 }
 
 const KNOWN_PREF_KEYS = new Set(Object.keys(DEFAULT_SETTINGS_PREFS))
@@ -135,34 +136,34 @@ export type SettingsImportResult =
   | { ok: false; error: string }
 
 /**
- * 设置文件 → 合法偏好。
- * 接受两种输入：本页导出的信封 { v:1, prefs, updatedAt } 与裸偏好对象。
- * 版本不符 / 无任何已知字段 / 文件过大都明确报错，不静默套默认值。
+ * Settings file -> valid preferences.
+ * Accepts either the exported envelope { v:1, prefs, updatedAt } or a bare prefs object.
+ * Explicitly rejects version mismatch, zero known fields, or oversized files instead of silently applying defaults.
  */
 export function parseSettingsImport(text: string): SettingsImportResult {
   if (typeof text !== "string" || text.length > SETTINGS_IMPORT_MAX_CHARS) {
-    return { ok: false, error: "文件过大，无法作为设置文件导入" }
+    return { ok: false, error: t("File is too large to import as a settings file") }
   }
   let raw: unknown
   try {
     raw = JSON.parse(text)
   } catch {
-    return { ok: false, error: "文件不是合法的 JSON" }
+    return { ok: false, error: t("File is not valid JSON") }
   }
   if (!raw || typeof raw !== "object" || Array.isArray(raw)) {
-    return { ok: false, error: "文件里没有设置对象" }
+    return { ok: false, error: t("File contains no settings object") }
   }
   const record = raw as Record<string, unknown>
   if ("prefs" in record && "v" in record && record.v !== 1) {
-    return { ok: false, error: "设置文件版本不兼容" }
+    return { ok: false, error: t("Settings file version is incompatible") }
   }
   const candidate = "prefs" in record ? record.prefs : record
   if (!candidate || typeof candidate !== "object" || Array.isArray(candidate)) {
-    return { ok: false, error: "文件里没有设置对象" }
+    return { ok: false, error: t("File contains no settings object") }
   }
   const keys = Object.keys(candidate as Record<string, unknown>)
   if (!keys.some((key) => KNOWN_PREF_KEYS.has(key))) {
-    return { ok: false, error: "文件里没有可导入的设置项" }
+    return { ok: false, error: t("File contains no settings to import") }
   }
   return { ok: true, prefs: normalizeSettingsPrefs(candidate) }
 }
@@ -215,8 +216,8 @@ function safeSessionRow(row: ExportSessionLike): Record<string, string | number 
 }
 
 /**
- * 「导出我的数据」组包：本机设置 + 会话索引 + 当前会话正文（用户点导出时才带）。
- * 会话行只留白名单字段，绝不带 cwd / 路径 / 凭据 / 原始记录。
+ * "Export my data" payload: local prefs + session index + current session body (included only on explicit export).
+ * Session rows keep allowlisted fields only; never cwd / paths / credentials / raw logs.
  */
 export function buildDataExport(input: DataExportInput): DataExportFile {
   const now = typeof input.now === "number" && Number.isFinite(input.now) ? input.now : Date.now()
@@ -244,7 +245,7 @@ export function buildDataExport(input: DataExportInput): DataExportFile {
   }
 }
 
-/** 浏览器下载（用户显式动作）。不可用环境返回 false。 */
+/** Trigger browser download (explicit user action). Returns false when unavailable. */
 export function downloadTextFile(fileName: string, text: string, mime = "application/json"): boolean {
   try {
     if (typeof document === "undefined" || typeof URL === "undefined" || typeof Blob === "undefined") return false

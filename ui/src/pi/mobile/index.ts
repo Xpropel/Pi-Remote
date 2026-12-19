@@ -1,6 +1,6 @@
 import "./mobile.css"
 
-/** P11 共享移动框架出口：arch 契约（types） + codex 实现组件。 */
+/** P11 shared mobile shell exports: arch contract (types) + codex implementation components. */
 export * from "./types.ts"
 export { MobileTopBar } from "./MobileTopBar"
 export { MobileListHome, MobileListHome as ListHome } from "./MobileListHome"

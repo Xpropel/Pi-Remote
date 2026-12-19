@@ -2,54 +2,55 @@ import { useEffect, useLayoutEffect, useRef, type CSSProperties, type ReactNode 
 import { cn } from "@/lib/utils"
 import { phoneDockLayout } from "@/pi/model/phoneDock"
 import { PiDockLayoutContext, usePiFrame } from "./frame"
+import { t } from "../../../i18n/index.ts"
 
-/* ======================= 桌面 1440×900 ======================= */
+/* ======================= Desktop 1440x900 ======================= */
 
-/** 平板档 pane 浮层外按下也不收起的目标：通知卡，和自带动作的控件（「终端 / 改动」pill、文件链接、顶栏开关自己会开关 pane，先收再开会闪或开不回来） */
+/** Targets that should not dismiss the tablet floating pane on pointerdown: notice card and self-toggling controls (Terminal/Changes pills, file links, top-bar toggles). */
 const PANE_DISMISS_SKIP =
   "[data-pi-notice-slot], button, a[href], summary, select, [role='button'], [role='link'], [role='tab'], [role='menuitem'], [role='switch'], [role='checkbox']"
 
 export interface PiDesktopShellProps {
-  /** 左栏（PiSidebar variant expanded / rail） */
+  /** Left sidebar (PiSidebar variant expanded / rail). */
   sidebar: ReactNode
-  /** 主区顶栏（PiTopBar variant desktop） */
+  /** Main top bar (PiTopBar variant desktop). */
   topBar?: ReactNode
-  /** 顶栏下的连接状态行（PiStatusLine），异常时才有 */
+  /** Connection status bar below the top bar (PiStatusLine); shown only when abnormal. */
   statusLine?: ReactNode
-  /** 通知卡（PiNoticeCard）：浮在主区正文上方 12px、水平居中，不挤占布局、不压 dock；层级 raised，菜单 / sheet / 弹窗都盖在它上面 */
+  /** Notice card (PiNoticeCard): floats 12px above main body, centered horizontally without shifting layout or overlapping dock; raised layer under menus/sheets/dialogs. */
   notice?: ReactNode
-  /** 主区正文（对话流等）：放在满高的 relative 盒里，自己负责滚动。列宽用 var(--cw-pi-chat-w)、左右留白用 var(--cw-pi-chat-gutter) */
+  /** Main content (transcript etc.) in a full-height relative box managing its own scroll. Uses var(--cw-pi-chat-w) and var(--cw-pi-chat-gutter). */
   children?: ReactNode
-  /** 贴底的 dock（PiComposerDock）：与对话列同宽，底边距 16 */
+  /** Bottom-pinned dock (PiComposerDock): matches transcript width, 16px from bottom edge. */
   dock?: ReactNode
-  /** 右 pane（终端 / 改动 / 文件）；不传 = 关闭 */
+  /** Right pane (terminal / changes / file); omitted = closed. */
   pane?: ReactNode
-  /** 右 pane 关闭时浮在正文右上角的快捷条（产品模式） */
+  /** Quick-action rail floating top-right when the right pane is closed (production mode). */
   paneRail?: ReactNode
-  /** 右 pane 宽度（CSS px），默认 460（--cw-pi-pane-w） */
+  /** Right pane width (CSS px), default 460 (--cw-pi-pane-w). */
   paneWidth?: number
-  /** 全屏浮层（PiDialog、命令面板等），盖住整个外壳 */
+  /** Fullscreen overlay slot (PiDialog, command palette, etc.) covering the entire shell. */
   overlay?: ReactNode
   /**
-   * 平板档（视口 768–1023）：侧栏只占一条窄栏，展开时浮在正文上；右 pane 也浮在正文右侧，对话列照 pane 关着排。
-   * 不传 = 桌面档（侧栏、pane 都占位）。
+   * Tablet tier (viewport 768-1023): sidebar sits as a narrow rail and floats over content when expanded; right pane also floats so transcript lays out as if closed.
+   * Omitted = desktop tier (sidebar and pane occupy layout flow).
    */
   tablet?: boolean
-  /** 平板档的侧栏浮层开着：展开的侧栏盖在正文上，外面铺一层透明遮罩接点击 */
+  /** Tablet floating sidebar is open: covers main content with a transparent click-to-dismiss scrim. */
   sidebarOverlay?: boolean
-  /** 点侧栏浮层外面时调用 */
+  /** Called when clicking outside the tablet floating sidebar. */
   onSidebarOverlayClose?: () => void
-  /** 平板档：在 pane 浮层外面（正文 / 窄栏）按下时调用；按在按钮、链接这类控件和通知卡上不算 */
+  /** Tablet: called on pointer press outside the floating pane (body / narrow rail); excludes buttons, links, and notice cards. */
   onPaneDismiss?: () => void
   className?: string
 }
 
 /**
- * 1440 三栏骨架（design §3.1）：左栏 256 → 主区（顶栏 44 → 状态行 → 正文 → dock）→ 可选右 pane 460。
- * 在根上设两个变量给正文和 dock 用：--cw-pi-chat-w（右 pane 关闭时 768，打开时占满）、--cw-pi-chat-gutter（40 / 24）。
- * 平板档：侧栏槽固定窄栏宽（--cw-pi-tablet-rail-w），侧栏浮层（sheet 层）与 pane（raised 层）都不挤压主区；
- * 遮罩在 popover 层，盖住主区与 pane、低于侧栏。pane 浮层最多盖住正文的一半（--cw-pi-pane-float-max-w），
- * 不铺遮罩：正文照样能滚、控件照样能点，点在正文其余地方才收起（onPaneDismiss）；通知卡只在 pane 左边的可见区居中。
+ * 1440 three-column shell (design §3.1): left sidebar 256 -> main column (top bar 44 -> status line -> body -> dock) -> optional right pane 460.
+ * Sets --cw-pi-chat-w (768 when pane closed, full width when open) and --cw-pi-chat-gutter (40 / 24) on root for body and dock.
+ * Tablet tier: sidebar slot locks to narrow rail (--cw-pi-tablet-rail-w); floating sidebar (sheet layer) and pane (raised layer) do not squeeze main column.
+ * Scrim sits at popover layer over main + pane and below sidebar. Floating pane caps at half body width (--cw-pi-pane-float-max-w)
+ * without a scrim so body stays scrollable/clickable; notice card centers in visible area left of pane.
  */
 export function PiDesktopShell({
   sidebar,
@@ -89,13 +90,13 @@ export function PiDesktopShell({
     const onPointerDown = (event: PointerEvent) => {
       dropPendingTap()
       const target = event.target instanceof Element ? event.target : null
-      // 只认正文和窄栏：pane 自己、弹窗槽、portal 出去的菜单都不在这两块里
+      // Only match body and narrow rail: pane itself, dialog slot, and portaled menus live outside.
       if (!target?.closest("[data-pi-main], [data-pi-sidebar-slot]") || target.closest(PANE_DISMISS_SKIP)) return
       if (event.pointerType === "mouse") {
         dismissPane.current?.()
         return
       }
-      // 触屏 / 笔按下去可能是在滑正文：等 click 真来了再收（滑动不会有 click）
+      // Touch/pen press may be a scroll gesture: wait for a real click before dismissing.
       pendingTap = () => {
         pendingTap = null
         dismissPane.current?.()
@@ -179,7 +180,7 @@ export function PiDesktopShell({
         <div data-pi-sidebar-scrim="" aria-hidden className="absolute inset-0 z-(--cw-pi-z-popover)" onClick={onSidebarOverlayClose} />
       )}
       {overlay != null && (
-        // 可交互的浮层关着时什么都不渲染：空槽 display:none，不挡住整个外壳的点击
+        // Render nothing when interactive overlay is closed: empty slot uses display:none so it never blocks shell clicks.
         <div data-pi-overlay="" className="absolute inset-0 z-(--cw-pi-z-modal) empty:hidden">
           {overlay}
         </div>
@@ -188,9 +189,9 @@ export function PiDesktopShell({
   )
 }
 
-/* ======================= 手机 390×844 ======================= */
+/* ======================= Phone 390x844 ======================= */
 
-/** 中性状态栏占位：只画时间，右侧标"占位"（design §3.1；不画信号 / 电池图标） */
+/** Neutral status bar placeholder: shows time only with a placeholder label on the right (design §3.1; no signal/battery icons). */
 export function PiStatusBarPlaceholder() {
   return (
     <div
@@ -201,12 +202,12 @@ export function PiStatusBarPlaceholder() {
       style={{ height: "var(--cw-pi-safe-top)" }}
     >
       <span className="text-[16px] leading-[20px] font-semibold tracking-[-0.2px] text-(--cw-text)">9:41</span>
-      <span className="text-[11px] leading-[14px] text-(--cw-text-4)">状态栏占位</span>
+      <span className="text-[11px] leading-[14px] text-(--cw-text-4)">{t("Status bar placeholder")}</span>
     </div>
   )
 }
 
-/** Home 指示条占位：134×5，距底 8（design §3.1） */
+/** Home indicator placeholder: 134x5, 8px from bottom (design §3.1). */
 export function PiHomeIndicator() {
   return (
     <div
@@ -221,62 +222,62 @@ export function PiHomeIndicator() {
   )
 }
 
-/** 产品模式（P6.1）里状态栏位置只留安全区那么高的空白：系统自己画状态栏，"9:41 / 状态栏占位"只给舞台用 */
+/** In production (P6.1), reserve only safe-area height at the status bar slot: system draws its own bar; "9:41 / placeholder" is stage-only. */
 function PiSafeTopSpacer() {
   return <div aria-hidden data-pi-safe-top="" className="shrink-0" style={{ height: "var(--cw-pi-safe-top)" }} />
 }
 
 export interface PiPhonePageProps {
   /**
-   * 哪一页（P6.1）：写成 data-pi-page。chat = 对话页，平板（视口宽 ≥ 768）下对话列和 dock 限宽 768 居中（pi-theme.css）；
-   * list / push 不限宽。不传 = 不标
+   * Current page (P6.1): written to data-pi-page. On tablets (width >= 768), `chat` caps transcript and dock at 768px centered (pi-theme.css);
+   * list / push span full width. Omitted = unlabeled.
    */
   page?: "list" | "chat" | "push"
-  /** 顶栏（PiTopBar phone-list / phone-chat / phone-page） */
+  /** Top bar (PiTopBar phone-list / phone-chat / phone-page). */
   topBar?: ReactNode
-  /** 顶栏下的连接状态行 */
+  /** Connection status line under the top bar. */
   statusLine?: ReactNode
-  /** 钉在顶栏（和状态行）下、滚动区上的一条，不随滚动（推入页的工具行、面包屑） */
+  /** Sticky strip pinned between top bar/status line and scroll area (push-page toolbar, breadcrumbs). */
   subHeader?: ReactNode
-  /** 通知卡：顶部偏移 = 安全区 + 顶栏 52 + 8，左右 16；层级 raised，不盖菜单 / sheet */
+  /** Notice card: top offset = safe area + top bar 52 + 8, 16px side margin; raised layer below menus/sheets. */
   notice?: ReactNode
-  /** 唯一的滚动区 */
+  /** Single scroll container. */
   children?: ReactNode
-  /** 对话页的 dock（PiComposerDock） */
+  /** Chat page dock (PiComposerDock). */
   dock?: ReactNode
-  /** 列表页的账户栏（PiAccountFooter phone） */
+  /** List page account footer (PiAccountFooter phone). */
   footer?: ReactNode
   /**
-   * 键盘开着：根节点底部让出 --cw-pi-keyboard-h（舞台 844 − 336 = 508），Home 指示条隐藏，dock / 账户栏底部内边距 8。
-   * 不传 = 跟 PiRoot 的视口帧（usePiFrame().keyboardOpen：舞台 = 屏幕的 keyboard 标记，产品 = useMobileViewport）
+   * Keyboard open: reserves --cw-pi-keyboard-h at root bottom (stage 844 - 336 = 508), hides home indicator, sets 8px bottom padding on dock/footer.
+   * Defaults to PiRoot viewport frame (`usePiFrame().keyboardOpen`: stage flag or live `useMobileViewport`).
    */
   keyboardOpen?: boolean
-  /** 底部 sheet（PiSheet / PiDialog 的手机形态）：渲染在本页树里，盖住整页 */
+  /** Bottom sheet (PiSheet / phone PiDialog): rendered inside this page tree covering the page. */
   sheet?: ReactNode
-  /** 全屏浮层 */
+  /** Fullscreen overlay slot. */
   overlay?: ReactNode
-  /** 滚动区初始位置："bottom" = 贴底（对话页），数字 = scrollTop */
+  /** Initial scroll offset: "bottom" = pinned at bottom (chat page), number = scrollTop. */
   scrollTop?: number | "bottom"
-  /** 滚动区内容盒的 class */
+  /** Class applied to the scroll container content box. */
   contentClassName?: string
   /**
-   * children 自己管滚动（PiTranscript / kit ChatColumn 这种 h-full 的滚动容器）：不再包一层页面滚动，
-   * 直接放进满高的 relative 盒里。默认 false
+   * Children manage their own scroll (e.g. h-full containers like PiTranscript / kit ChatColumn): skip outer page scroll
+   * and mount directly in a full-height relative box. Default false.
    */
   selfScroll?: boolean
   /**
-   * 嵌在共享移动壳（MobileNavShell）的会话区里：顶栏和顶部安全区由外壳给，这里不画状态栏占位 / 顶部留白，
-   * 通知卡从本页顶端起算。父盒要 relative。默认 false
+   * Embedded inside the shared mobile shell (MobileNavShell): shell provides top bar and safe area, so omit status bar placeholder/top padding
+   * and measure notice offset from this container's top. Parent must be relative. Default false.
    */
   embedded?: boolean
   className?: string
 }
 
 /**
- * 390 单页骨架（design §3.1、§4）：状态栏占位 47 → 顶栏 52 → 状态行 →（subHeader）→ 唯一滚动区 → dock / 账户栏 → Home 指示条 34。
- * 键盘开着时根节点底部让出 --cw-pi-keyboard-h（舞台画键盘占位），dock 贴在键盘上方、底距 8。
- * P6：键盘状态默认跟 PiRoot 的视口帧；dock / 账户栏底部 = max(安全区, 8)（§4.3，舞台 34 不变）；
- * dock 的高度上限由 phoneDockLayout 算（usePiDockLayout）；产品模式不画状态栏 / Home 指示条占位（系统自己画）。
+ * 390 single-page shell (design §3.1, §4): status bar placeholder 47 -> top bar 52 -> status line -> (subHeader) -> single scroll area -> dock / account footer -> home indicator 34.
+ * When keyboard opens, root bottom reserves --cw-pi-keyboard-h so dock sits 8px above the keyboard.
+ * P6: keyboard defaults to PiRoot viewport frame; dock/footer bottom = max(safe area, 8) (§4.3, stage stays 34);
+ * dock max height comes from phoneDockLayout (usePiDockLayout); production omits status bar / home indicator placeholders.
  */
 export function PiPhonePage({
   page,
@@ -303,7 +304,7 @@ export function PiPhonePage({
   const dockVars = dockLayout
     ? ({ "--cw-pi-dock-max": `${dockLayout.dockMax}px`, "--cw-pi-approval-max": `${dockLayout.approvalMax}px` } as CSSProperties)
     : undefined
-  // 键盘开着：dock / 账户栏底距 8（键盘已盖住 Home 指示条）；收起：底部留 max(安全区, 8)，没有 dock / 账户栏的页面只留安全区
+  // Keyboard open: 8px bottom gap (keyboard covers home indicator); closed: max(safe area, 8), or safe area only when no dock/footer.
   const bottomPad = keyboardOpen ? { paddingBottom: 8 } : undefined
   const bottomSpace = dock != null || footer != null ? "max(var(--cw-pi-safe-bottom), 8px)" : "var(--cw-pi-safe-bottom)"
   const scrollerRef = useRef<HTMLDivElement>(null)
@@ -329,7 +330,7 @@ export function PiPhonePage({
       data-keyboard-open={keyboardOpen ? "" : undefined}
       className={cn(
         "absolute inset-0 flex flex-col overflow-hidden bg-(--cw-bg)",
-        // 嵌在移动壳里时，外壳根节点改过的字体 / 字号 / 颜色不能漏进来：恢复成 PiRoot 给的那一套
+        // When embedded in the mobile shell, restore PiRoot typography/colors so shell root overrides do not bleed in.
         embedded && "font-(family-name:--cw-font-sans) text-(length:--cw-text-base) leading-(--cw-leading-base) text-(--cw-text)",
         className,
       )}

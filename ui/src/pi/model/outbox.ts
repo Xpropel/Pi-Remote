@@ -1,22 +1,21 @@
 /**
- * 离线 outbox（design §1.12、§9.1，决定 5）：断线或设备离线时点发送，消息进本页 outbox，
- * 恢复后按顺序发出；回放失败留在 outbox 标失败，可重试或取消。
+ * Offline outbox (design §1.12, §9.1, decision 5): sends while disconnected or device offline enter this page's outbox
+ * and flush in order on reconnect; replay failures stay marked failed for retry or cancel.
  *
- * 纯逻辑、不依赖 React（node --test 直接 import）：import 只用 .ts、相对路径带扩展名。
+ * Pure logic with no React dependency (imported directly by node --test): .ts imports with explicit extensions.
  *
- * 不重复发送由客户端保证（relay 只按 (room, dedupeKey) 在内存里去重 10 分钟，不按 cid 去重，
- * 重启即丢）：
- *  - 一条只在 queued → replaying 时被认领一次，replaying 的条目绝不自动再发；
- *  - B-3：命令结果只证明设备接受了调用，条目先转 awaiting（已到设备、等 pi 确认），
- *    收到 remote_message_delivered 才算真送达移出；remote_message_failed 或超
- *    OUTBOX_DELIVERY_CONFIRM_MS 无确认 → failed（正文保留，用户决定重试）；
- *  - 页面在 replaying 途中关掉，下次载入时由 recover 转成 failed（结果未知），由用户决定重试；
- *  - 重试换新的 cid + dedupeKey：等同于用户重新发一条，旧 cid 不会第二次上线。
+ * Deduplication is enforced client-side (relay only dedupes (room, dedupeKey) in memory for 10 minutes, not by cid, lost on restart):
+ *  - An entry is claimed once on queued -> replaying; replaying entries are never auto-sent again;
+ *  - B-3: command_result only confirms the device accepted the call, so entries move to awaiting (reached device, awaiting pi confirmation);
+ *    only remote_message_delivered removes them; remote_message_failed or exceeding OUTBOX_DELIVERY_CONFIRM_MS -> failed (keeps text for retry);
+ *  - If the page closes during replaying/awaiting, recover turns entries into failed (outcome unknown) on next load;
+ *  - Retry assigns a fresh cid + dedupeKey so the old cid never hits the wire twice.
  */
 import { isCid } from "../../relay/protocol.ts"
+import { t } from "../../i18n/index.ts"
 
 export const OUTBOX_STORAGE_KEY = "pi_remote_outbox_v1"
-/** 每个会话最多排多少条：localStorage 配额有限，超出时入队被拒，消息留在输入框 */
+/** Max queued entries per session: localStorage quota is finite; extra enqueues are rejected and text stays in composer */
 export const OUTBOX_ROOM_MAX = 50
 /**
  * B-3: after the command result comes back the message is only known to have
@@ -30,33 +29,33 @@ export const OUTBOX_ROOM_MAX = 50
  * the same horizon.
  */
 export const OUTBOX_DELIVERY_CONFIRM_MS = 10 * 60 * 1000
-/** 单条正文上限，与 composer 的 COMPOSER_TEXT_MAX 一致 */
+/** Max single message length, matching composer COMPOSER_TEXT_MAX */
 export const OUTBOX_TEXT_MAX = 100_000
 const DEDUPE_KEY_RE = /^[A-Za-z0-9_-]{1,128}$/
 
 export type OutboxStatus = "queued" | "replaying" | "awaiting" | "failed"
 
-/** 结构上兼容 P5.1 的 PiOutboxItemView（cid / text / status） */
+/** Structurally compatible with P5.1 PiOutboxItemView (cid / text / status) */
 export type OutboxEntry = {
   cid: string
-  /** 命令帧的 dedupeKey：channel 重发同一帧时 relay 合并 / 回放结果，不会二次执行 */
+  /** Command frame dedupeKey: relay merges/replays duplicates on channel resend without double execution */
   dedupeKey: string
   roomId: string
-  /** 上线的全文（引用行已展开） */
+  /** Wire payload text (quoted lines already expanded) */
   text: string
-  /** 入队时刻（ms） */
+  /** Enqueue timestamp (ms) */
   at: number
   status: OutboxStatus
-  /** awaiting 时的交出时刻（ms）：命令已被设备接受、等设备确认 pi 真正接收 */
+  /** Handoff timestamp (ms) while awaiting: command accepted by device, waiting for pi receipt confirmation */
   handedAt?: number
-  /** failed 时的原因 */
+  /** Failure reason */
   error?: string
-  /** failed 且命令可能已执行（发出后没等到结果）：提示用户先看会话再决定重试 */
+  /** failed and command may already have executed (no result received): advise checking the session before retrying */
   unknown?: boolean
   /**
-   * 回放认领者（标签页级随机 id，UI 低危：跨标签页认领分不清自他）。
-   * 只在 replaying 时存在：本页认领后写进 localStorage，别的标签页的 sent/fail/requeue 带自己的
-   * owner 就对不上，不会把别人正在发的条目改掉；载入时 recover 会一并清掉。
+   * Replay claimant (per-tab random id; low-risk UI guard for cross-tab claims).
+   * Present only while replaying: written to localStorage when this tab claims an entry so other tabs'
+   * sent/fail/requeue with a different owner cannot clobber it; cleared on recover at load.
    */
   claim?: string
 }
@@ -64,36 +63,35 @@ export type OutboxEntry = {
 export type OutboxState = { readonly byRoom: Readonly<Record<string, readonly OutboxEntry[]>> }
 
 export type OutboxAction =
-  /** 入队；cid / dedupeKey 已存在（任一会话）或该会话已满时不变 */
+  /** Enqueue; no-op if cid/dedupeKey already exists in any room or room is full */
   | { type: "enqueue"; roomId: string; cid: string; dedupeKey: string; text: string; at: number }
-  /** 回放认领：queued → replaying（同一会话同时只有一条在飞，保证顺序）。owner = 认领的标签页 id */
+  /** Claim for replay: queued -> replaying (at most one in flight per room to preserve order). owner = claiming tab id */
   | { type: "replay"; roomId: string; cid: string; owner?: string }
-  /** 回放成功：移出 outbox（owner 与认领者不一致时不动，防跨标签页误清） */
+  /** Replay succeeded: remove from outbox (ignored if owner mismatches claimant to prevent cross-tab deletion) */
   | { type: "sent"; roomId: string; cid: string; owner?: string }
   /**
-   * B-3: 命令已被设备接受（command_result ok）但 pi 还没确认接收：replaying → awaiting。
-   * 条目留在 outbox 里，直到 delivered / delivery-failed / 超时巡查给出终局。
+   * B-3: command accepted by device (command_result ok) while pi has not yet confirmed receipt: replaying -> awaiting.
+   * Entry stays until delivered / delivery-failed / confirm timeout resolves it.
    */
   | { type: "handoff"; roomId: string; cid: string; at: number; owner?: string }
   /**
-   * B-3: 设备确认 pi 已真正接收（remote_message_delivered 按 cid 对上）：移出 outbox。
-   * 这是设备侧事实，哪个标签页收到事件都可落定，不查 owner；迟到时 failed 也认
-   * （超时巡查先标了失败、确认随后才到，以设备事实为准）。
+   * B-3: device confirmed pi consumed the message (remote_message_delivered matched by cid): remove from outbox.
+   * Device-side fact so any tab may settle it without checking owner; also accepts failed (late confirmation after sweep timeout).
    */
   | { type: "delivered"; roomId: string; cid: string }
-  /** B-3: 设备明确报注入失败（remote_message_failed 按 cid 对上）：awaiting / replaying → failed，正文保留可重试 */
+  /** B-3: device explicitly reported injection failure (remote_message_failed matched by cid): awaiting / replaying -> failed, keeps text */
   | { type: "delivery-failed"; roomId: string; cid: string; error: string }
-  /** B-3: 交出后超过 OUTBOX_DELIVERY_CONFIRM_MS 仍无确认：awaiting → failed（结果未知，正文保留） */
+  /** B-3: no confirmation within OUTBOX_DELIVERY_CONFIRM_MS after handoff: awaiting -> failed (unknown outcome, keeps text) */
   | { type: "confirm-timeout"; roomId: string; cid: string; error: string }
-  /** 回放失败：replaying → failed，留在原位（owner 同 sent） */
+  /** Replay failed: replaying -> failed in place (owner check matches sent) */
   | { type: "fail"; roomId: string; cid: string; error: string; unknown?: boolean; owner?: string }
-  /** 帧根本没发出去（连接已断、本机未连接）：replaying → queued，cid 没上过线，原样再排 */
+  /** Frame never left the client (disconnected / host offline): replaying -> queued with same cid */
   | { type: "requeue"; roomId: string; cid: string; owner?: string }
-  /** 用户点重试：failed → queued，换新 cid + dedupeKey */
+  /** User retry: failed -> queued with fresh cid + dedupeKey */
   | { type: "retry"; roomId: string; cid: string; nextCid: string; nextDedupeKey: string }
-  /** 用户取消：queued / failed 移出；replaying 已在飞，不能取消 */
+  /** User cancel: remove queued / failed; replaying is already in flight and cannot be cancelled */
   | { type: "cancel"; roomId: string; cid: string }
-  /** 载入时调用一次：上次页面关在 replaying / awaiting 途中的条目转 failed（结果未知） */
+  /** Called once on load: move entries left in replaying / awaiting when the page closed to failed (unknown outcome) */
   | { type: "recover"; error: string }
 
 export const EMPTY_OUTBOX: OutboxState = { byRoom: {} }
@@ -135,18 +133,18 @@ export function outboxSize(state: OutboxState): number {
   return n
 }
 
-/** 一个标签页的回放认领 id（随机 + 时间，不落 token / 会话内容）。 */
+/** Per-tab replay claim id (random + timestamp; stores no token or session content). */
 export function newOutboxOwner(): string {
   return `w${Date.now().toString(36)}${Math.random().toString(36).slice(2, 10)}`
 }
 
-/** 这条 replaying 条目是否正由 owner 认领（回放前回读共享存储时用；没有 claim / 不是 replaying 都返回 false）。 */
+/** Whether this replaying entry is currently claimed by owner (checked when re-reading shared storage; false if missing claim or not replaying). */
 export function outboxClaimedBy(state: OutboxState, roomId: string, cid: string, owner: string): boolean {
   const entry = outboxOf(state, roomId).find((item) => item.cid === cid)
   return !!entry && entry.status === "replaying" && entry.claim === owner
 }
 
-/** 下一条该回放的：该会话第一条 queued；已有条目在飞（replaying / awaiting）时返回 null（一条一条按序发，等上一条有设备侧终局再发下一条） */
+/** Next entry to replay: first queued entry in the room, or null if one is already in flight (replaying / awaiting) to preserve strict order. */
 export function nextReplay(state: OutboxState, roomId: string | null | undefined): OutboxEntry | null {
   const list = outboxOf(state, roomId)
   if (list.some((entry) => entry.status === "replaying" || entry.status === "awaiting")) return null
@@ -178,7 +176,7 @@ function patchEntry(
   const list = outboxOf(state, roomId)
   const at = list.findIndex((entry) => entry.cid === cid)
   if (at < 0 || !from.includes(list[at].status)) return state
-  // 认领归属：认领者已被别的标签页覆盖时，本页的 sent/fail/requeue 不能动这条
+  // Ownership check: do not mutate when another tab has overwritten the claim
   if (owner && list[at].claim && list[at].claim !== owner) return state
   const next = patch(list[at])
   const copy = [...list]
@@ -207,7 +205,7 @@ export function outboxReducer(state: OutboxState, action: OutboxAction): OutboxS
       return withRoom(state, action.roomId, [...list, entry])
     }
     case "replay": {
-      // 只认领"下一条"：前面还有 queued 或已有在飞的，一律不动（顺序与单飞都由这里守）
+      // Claim only the next entry: never skip ahead while an earlier queued or in-flight entry exists (enforces order + single flight)
       const next = nextReplay(state, action.roomId)
       if (!next || next.cid !== action.cid) return state
       const owner = action.owner ? action.owner.trim().slice(0, 128) : ""
@@ -217,7 +215,7 @@ export function outboxReducer(state: OutboxState, action: OutboxAction): OutboxS
       }))
     }
     case "sent":
-      // failed 也认：别的标签页载入时可能已把在飞条目 recover 成 failed，结果实际送达了
+      // Also accept failed: another tab may have recovered the in-flight entry before delivery succeeded
       return patchEntry(state, action.roomId, action.cid, ["replaying", "failed"], () => null, action.owner)
     case "handoff":
       return patchEntry(
@@ -229,7 +227,7 @@ export function outboxReducer(state: OutboxState, action: OutboxAction): OutboxS
         action.owner,
       )
     case "delivered":
-      // 设备侧事实，不查 owner：回放中的竞态（确认先于 handoff 落定）与超时后的迟到确认都认
+      // Device-side fact, no owner check: handles race before handoff settles and late confirmation after sweep timeout
       return patchEntry(state, action.roomId, action.cid, ["replaying", "awaiting", "failed"], () => null)
     case "delivery-failed":
       return patchEntry(
@@ -237,7 +235,7 @@ export function outboxReducer(state: OutboxState, action: OutboxAction): OutboxS
         action.roomId,
         action.cid,
         ["replaying", "awaiting"],
-        (entry) => ({ ...settled(entry, "failed"), error: action.error || "发送失败" }),
+        (entry) => ({ ...settled(entry, "failed"), error: action.error || t("Send failed") }),
       )
     case "confirm-timeout":
       return patchEntry(
@@ -245,7 +243,7 @@ export function outboxReducer(state: OutboxState, action: OutboxAction): OutboxS
         action.roomId,
         action.cid,
         ["awaiting"],
-        (entry) => ({ ...settled(entry, "failed"), error: action.error || "设备长时间没有确认收到", unknown: true }),
+        (entry) => ({ ...settled(entry, "failed"), error: action.error || t("Device hasn’t acknowledged receipt for a long time"), unknown: true }),
       )
     case "fail":
       return patchEntry(
@@ -255,7 +253,7 @@ export function outboxReducer(state: OutboxState, action: OutboxAction): OutboxS
         ["replaying"],
         (entry) => ({
           ...settled(entry, "failed"),
-          error: action.error || "发送失败",
+          error: action.error || t("Send failed"),
           ...(action.unknown ? { unknown: true } : {}),
         }),
         action.owner,
@@ -288,7 +286,7 @@ export function outboxReducer(state: OutboxState, action: OutboxAction): OutboxS
   }
 }
 
-// —— 持久化（localStorage，按会话分组存在一个键里） ——
+// -- Persistence (localStorage, grouped by room under one key) --
 
 export type StorageLike = {
   getItem(key: string): string | null
@@ -317,13 +315,13 @@ function parseEntry(raw: unknown, roomId: string): OutboxEntry | null {
     entry.handedAt = typeof handedAt === "number" && Number.isFinite(handedAt) ? handedAt : at
   }
   if (status === "failed") {
-    entry.error = typeof error === "string" && error ? error : "发送失败"
+    entry.error = typeof error === "string" && error ? error : t("Send failed")
     if (unknown === true) entry.unknown = true
   }
   return entry
 }
 
-/** 容错解析：坏 JSON、错类型、坏条目一律丢弃，不抛；重复的 cid / dedupeKey 只留第一条 */
+/** Tolerant parse: drop corrupt JSON, wrong types, and invalid entries without throwing; keep first duplicate cid / dedupeKey */
 export function parseOutbox(raw: string | null | undefined): OutboxState {
   if (!raw) return EMPTY_OUTBOX
   let data: unknown
@@ -354,13 +352,13 @@ export function parseOutbox(raw: string | null | undefined): OutboxState {
 export function serializeOutbox(state: OutboxState): string {
   const rooms: Record<string, unknown[]> = {}
   for (const [roomId, list] of Object.entries(state.byRoom)) {
-    // roomId 是分组键，不重复写进每条
+    // roomId is the grouping key; omit from each serialized entry
     if (list.length) rooms[roomId] = list.map(({ roomId: _roomId, ...rest }) => rest)
   }
   return JSON.stringify({ v: 1, rooms })
 }
 
-/** 读不到（隐私模式、被禁用）时当作空 outbox */
+/** Treat unreadable storage (private mode / disabled) as empty outbox */
 export function loadOutbox(storage: StorageLike | null | undefined): OutboxState {
   if (!storage) return EMPTY_OUTBOX
   try {
@@ -370,7 +368,7 @@ export function loadOutbox(storage: StorageLike | null | undefined): OutboxState
   }
 }
 
-/** 写入；配额满 / 存储不可用返回 false（调用方据此拒绝入队，消息留在输入框） */
+/** Persist outbox; returns false on quota/storage failure (caller rejects enqueue and leaves text in composer) */
 export function saveOutbox(storage: StorageLike | null | undefined, state: OutboxState): boolean {
   if (!storage) return false
   try {

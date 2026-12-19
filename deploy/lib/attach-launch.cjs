@@ -32,8 +32,8 @@ function sessionRootFromEnv(environ = process.env) {
 }
 
 /**
- * pi 会话目录名：去掉首部斜杠，把 / \ : 换成 -，再包一层 --。
- * D:\pi-myself → --D--pi-myself--；/Users/user/CLI/Pi-Remote → --Users-user-CLI-Pi-Remote--（按真实路径，/tmp 记作 --private-tmp--）
+ * pi session directory name: strip leading slashes, replace / \ : with -, wrap with --.
+ * D:\pi-myself -> --D--pi-myself--; /Users/user/CLI/Pi-Remote -> --Users-user-CLI-Pi-Remote-- (using realpath, so /tmp -> --private-tmp--).
  */
 function encodeCwdDir(cwd, platform = HOST_PLATFORM) {
   const resolved = realDir(cwd, platform);
@@ -49,9 +49,9 @@ function parseHarnessArgs(args) {
   const sessionId = src.sessionId == null ? "" : String(src.sessionId).trim();
   const hasCwd = cwd !== "";
   const hasSid = sessionId !== "";
-  if (hasCwd === hasSid) return { ok: false, error: "参数错误：cwd 与 sessionId 必须二选一" };
+  if (hasCwd === hasSid) return { ok: false, error: "Invalid arguments: provide either cwd or sessionId (not both)" };
   if (hasCwd) return { ok: true, cwd };
-  if (!/^[A-Za-z0-9_-]+$/.test(sessionId)) return { ok: false, code: "session_not_found", error: "这台设备上没有这个会话" };
+  if (!/^[A-Za-z0-9_-]+$/.test(sessionId)) return { ok: false, code: "session_not_found", error: "This session does not exist on this device" };
   return { ok: true, sessionId };
 }
 
@@ -68,11 +68,11 @@ async function loadSessionManager() {
   return sessionManagerApi;
 }
 
-/** 优先 SessionManager.list；当前 node 解析不到 pi 包时，退回会话目录文件名。 */
+/** Prefer SessionManager.list; fall back to scanning session filenames when pi package is not resolvable. */
 const SESSION_LOOKUP_TTL_MS = 30 * 1000;
 const sessionListCache = new Map();
 
-/** SessionManager.list 同步 stat 全目录：项目多时每次都跑一遍，10s 的 harness 超时很容易被吃光。按目录缓存 30s。 */
+/** SessionManager.list synchronously stats the directory; cache per directory for 30s to stay under the 10s harness timeout. */
 async function listSessionsCached(SM, dir, fresh = false) {
   const hit = sessionListCache.get(dir);
   if (!fresh && hit && Date.now() - hit.at < SESSION_LOOKUP_TTL_MS) return hit.list;
@@ -84,7 +84,7 @@ async function listSessionsCached(SM, dir, fresh = false) {
 async function defaultSessionLookup(sessionId, projects, root, smOverride, platform = HOST_PLATFORM) {
   const SM = smOverride !== undefined ? smOverride : await loadSessionManager();
   if (SM) {
-    // 先查缓存；没命中再强制刷新一遍（刚新建不到 30s 的会话不在缓存里）
+    // Check cache first, then force-refresh (sessions newer than 30s may not be cached yet).
     for (const fresh of [false, true]) {
       for (const dir of projects || []) {
         let list = [];
@@ -105,8 +105,8 @@ async function defaultSessionLookup(sessionId, projects, root, smOverride, platf
 }
 
 /**
- * 在白名单项目对应的会话目录里按文件名找 `<timestamp>_<sessionId>.jsonl`。
- * 只匹配文件名，不读对话正文。
+ * Locate `<timestamp>_<sessionId>.jsonl` under allowlisted project session folders.
+ * Matches filenames only; does not read transcript contents.
  */
 function findSessionFile(sessionId, projects, root, platform = HOST_PLATFORM) {
   const id = String(sessionId || "");
@@ -134,10 +134,10 @@ function findSessionFile(sessionId, projects, root, platform = HOST_PLATFORM) {
 }
 
 /**
- * P9 B：在整个会话根目录里按 sessionId 找会话文件（不再只查白名单项目）。
- * 只认 root/* 下一层目录里的 `<时间戳>_<id>.jsonl` / `<id>.jsonl`；文件名匹配，不读正文；
- * 文件本身必须 lstat 是普通文件（符号链接文件不收，防止拿链接指到根目录外面）。
- * 目录项若本身是符号链接会跟进去看一眼：真正的 jail 在调用方用 realpath 判（insideDir）。
+ * P9 B: search the entire session root by sessionId (not just allowlisted projects).
+ * Matches `<timestamp>_<id>.jsonl` or `<id>.jsonl` one directory below root; checks filename only.
+ * The file itself must be a regular file via lstat (symlinks rejected to prevent escaping root).
+ * Directory symlinks are traversed; callers enforce the realpath jail with insideDir.
  */
 function findSessionFileAnywhere(root, sessionId, platform = HOST_PLATFORM) {
   const id = String(sessionId || "");
@@ -176,7 +176,7 @@ function findSessionFileAnywhere(root, sessionId, platform = HOST_PLATFORM) {
   return null;
 }
 
-/** 从 `<时间戳>_<sessionId>.jsonl` 文件名取出 id（只认文件名，不读正文）。 */
+/** Extract the session id from `<timestamp>_<sessionId>.jsonl` (filename only, no file read). */
 function sessionIdFromFileName(file) {
   const base = path.basename(String(file || "")).replace(/\.jsonl$/i, "");
   if (!base) return "";
@@ -185,7 +185,7 @@ function sessionIdFromFileName(file) {
   return /^[A-Za-z0-9_-]{1,200}$/.test(id) ? id : "";
 }
 
-/** 只读会话文件第一行（pi 的 session 头），拿不到/坏行返回 null。 */
+/** Read only the first line (pi session header) of a session file; returns null if unreadable/invalid. */
 function readSessionHeader(file) {
   let fd = null;
   try {
@@ -206,7 +206,7 @@ function readSessionHeader(file) {
   }
 }
 
-/** P9 C：按 sessionId 在全根里找会话文件，并从会话头读出 cwd（拉起时用）。 */
+/** P9 C: find a session file anywhere under the session root and read cwd from its header (for launching). */
 function defaultSessionFindAnywhere(sessionId, platform = HOST_PLATFORM) {
   const file = findSessionFileAnywhere(sessionRootFromEnv(), sessionId, platform);
   if (!file) return null;
@@ -217,8 +217,8 @@ function defaultSessionFindAnywhere(sessionId, platform = HOST_PLATFORM) {
 }
 
 /**
- * realpath 之后的包含判定（P9 B 的路径监狱）：target 必须在 root 里（含相等）。
- * 两个参数都应是 fs.realpathSync.native 的结果；大小写按平台，Windows 分隔符也认 /。
+ * Containment check after realpath (P9 B path jail): target must be inside or equal to root.
+ * Both inputs should come from fs.realpathSync.native; case sensitivity follows platform, accepting / on Windows.
  */
 function insideDir(target, root, platform = HOST_PLATFORM) {
   const t = String(target || "");
@@ -235,7 +235,7 @@ function insideDir(target, root, platform = HOST_PLATFORM) {
   return a.startsWith(b + sep) || (alt !== null && a.startsWith(b + alt));
 }
 
-/** PATH 里第一个可执行的 trash 的完整路径（Windows 也找 trash.exe / trash.cmd / trash.bat）；没有返回 ""。 */
+/** Full path of the first executable `trash` on PATH (also checks trash.exe/cmd/bat on Windows); "" if missing. */
 function findTrashCommand(platform = HOST_PLATFORM, environ = process.env) {
   const raw = String((environ && (environ.PATH || environ.Path || environ.path)) || "");
   if (!raw) return "";
@@ -261,8 +261,8 @@ function hasTrashCommand(platform = HOST_PLATFORM, environ = process.env) {
 }
 
 /**
- * 执行 trash。Windows 的 npm 全局 trash 是 trash.cmd 批处理 shim，CreateProcess 不能直接起
- * （Node 会报 EINVAL），必须经 cmd.exe；目标路径走环境变量传入，避免路径里的 % 被 cmd 再展开。
+ * Execute trash. npm's global trash on Windows is a trash.cmd batch shim that CreateProcess cannot spawn directly
+ * (Node throws EINVAL), so run via cmd.exe and pass the target path through an env var to avoid % expansion.
  */
 function runTrash(trash, target, platform, environ) {
   const args = target.startsWith("-") ? ["--", target] : [target];
@@ -276,8 +276,8 @@ function runTrash(trash, target, platform, environ) {
 }
 
 /**
- * 和 pi 删除会话文件一样的动作（P9 B/C，扩展里有一份同逻辑的）：
- * 有 trash 就先 trash（参数按 pi 的写法处理 - 开头的文件名），失败或不在了再 unlink。
+ * Delete a session file the same way pi does (P9 B/C, mirrored in the extension):
+ * prefer `trash` (handling leading `-` filenames), fall back to `unlink` if missing or failed.
  */
 function deleteLikePi(file, platform = HOST_PLATFORM, environ = process.env) {
   const target = String(file || "");
@@ -299,12 +299,12 @@ function deleteLikePi(file, platform = HOST_PLATFORM, environ = process.env) {
     const code = e && e.code;
     return {
       ok: false,
-      error: code === "EACCES" || code === "EPERM" ? "没有权限删除这个文件" : "删除失败：" + (e && e.message ? e.message : e),
+      error: code === "EACCES" || code === "EPERM" ? "You don't have permission to delete this file" : "Delete failed: " + (e && e.message ? e.message : e),
     };
   }
 }
 
-/** session_archive 帧里只放正文摘要：路径与本机文件元数据不过线。 */
+/** session_archive payload carries only body summary: strip local paths and file metadata. */
 function archiveBody(archive) {
   const session = { ...archive };
   delete session.path;
@@ -372,15 +372,10 @@ function manifestWireRow(archive, ack) {
 }
 
 /**
- * P1-4：正文读不出来的会话文件也要出现在带 scope:"device" 的全量清单里，
- * 否则 relay 对账会当成「设备上已经删掉了」，打墓碑并清副本，可文件还在磁盘上。
- * P9 第 2 轮审查 BUG-2：兜底行**只带 id / path / updatedAt**，其余字段一律不写（undefined，不是 null/""/0）。
- * relay 的 `_sessionFrom` 对缺省字段沿用旧行；写了空值会把索引里的名字、cwd、消息数、
- * 大小、创建时间全清掉（网页上会话丢标题、跑进 cwd 为空的组）。
- *
- * P9 第 3 轮审查 R3-1：`updatedAt` 必须带**文件真实 mtime**。不带的话 relay 会用帧时间代替，
- * 读不出的会话每次 attach 重发清单时都会在列表里显示「刚刚」并排到最前面；带了 mtime 后
- * `take()` 会把它和旧行比较（更旧则整行跳过），时间不再跳。stat 拿不到 mtime 时就不写该字段。
+ * P1-4: Include unreadable session files in the scope:"device" full manifest so relay reconciliation
+ * does not tombstone and delete a file that still exists on disk.
+ * P9 R2 BUG-2: Emit only id / path / updatedAt (leave other fields undefined so relay preserves old metadata).
+ * P9 R3 R3-1: Set updatedAt to the file's real mtime so the session doesn't jump to the top as "just now".
  */
 function fallbackManifestRow(file, id, mtimeMs) {
   const row = {
@@ -393,31 +388,30 @@ function fallbackManifestRow(file, id, mtimeMs) {
 }
 
 /**
- * 拉起方式（PI_REMOTE_LAUNCHER）：Windows 固定 console（新控制台）；
- * macOS 默认 terminal（Terminal 新窗口），可设 tmux；Linux 只有 tmux。
- * 不认识或本平台不支持的值回到缺省，并给出 warning。
+ * Launcher selection (PI_REMOTE_LAUNCHER): Windows always uses `console` (new console window);
+ * macOS defaults to `terminal` (new Terminal window) or `tmux`; Linux supports only `tmux`.
+ * Unsupported or unknown values fall back to the platform default with a warning.
  */
 function resolveLauncher(value, platform = HOST_PLATFORM) {
   const want = String(value || "").trim().toLowerCase();
   if (platform === "win32") {
-    return { launcher: "console", warning: want && want !== "console" ? `Windows 只支持新控制台，忽略 PI_REMOTE_LAUNCHER=${want}` : "" };
+    return { launcher: "console", warning: want && want !== "console" ? `Windows only supports a new console window; ignoring PI_REMOTE_LAUNCHER=${want}` : "" };
   }
   const fallback = platform === "darwin" ? "terminal" : "tmux";
   if (!want) return { launcher: fallback, warning: "" };
   if (want === "tmux") return { launcher: "tmux", warning: "" };
   if (want === "terminal" && platform === "darwin") return { launcher: "terminal", warning: "" };
-  return { launcher: fallback, warning: `本机不支持 PI_REMOTE_LAUNCHER=${want}，改用 ${fallback}` };
+  return { launcher: fallback, warning: `PI_REMOTE_LAUNCHER=${want} is not supported on this platform; using ${fallback} instead` };
 }
 
-/** POSIX 单引号转义：'a'\''b' */
+/** POSIX single-quote escaping: 'a'\''b'. */
 function shellQuote(s) {
   return "'" + String(s).replace(/'/g, "'\\''") + "'";
 }
 
 /**
- * 显示用路径：还原外层（shell / tmux 格式）留下的 `\$`，只用于打印。
- * P13 deploy 低-3：设备列表/窗口输出里照着复制的路径不能带转义反斜杠；
- * 命令执行、白名单比较、状态文件一律用原值。
+ * Display path: unescape `\$` left by outer shells/tmux formats for printing only.
+ * P13 deploy low-3: keep raw values for execution, allowlists, and state files.
  */
 function displayPathOf(p) {
   return String(p == null ? "" : p).replace(/\\\$/g, "$");
@@ -475,13 +469,13 @@ function parseLivePiPanes(stdout) {
   return out;
 }
 
-/** tmux 把以 ; 结尾的参数当命令分隔符：末尾的 ; 要写成 \; 才是字面量 */
+/** tmux treats trailing `;` as a command separator; escape it as `\;` to keep it literal. */
 function tmuxArg(a) {
   const s = String(a);
   return s.endsWith(";") ? s.slice(0, -1) + "\\;" : s;
 }
 
-/** 找不到 tmux 返回 null。remain-on-exit failed 从 3.2 起才有；认不出版本号（master 之类）按新版处理 */
+/** Returns null if tmux is missing. `remain-on-exit failed` exists from 3.2+; unrecognized versions assume modern. */
 function probeTmux(spawnSyncImpl = spawnSync) {
   let r;
   try {
@@ -528,9 +522,9 @@ function buildSpawnSpec({ cwd, sessionPath, startPi, platform = HOST_PLATFORM, l
   }
   const mode = resolveLauncher(launcher, platform).launcher;
   if (mode === "tmux") {
-    // 命令拆成多个参数：tmux 直接 exec，不经 sh -c，路径里的空格、引号、$ 都不会被再解析（只有末尾的 ; 要转义）
+    // Pass argv directly so tmux execs without `sh -c`; spaces, quotes, and `$` are not re-parsed (only trailing `;` needs escaping).
     const session = tmuxSessionName(cwd, platform);
-    // tmux 3.4 约四成概率丢 #{pane_dead_status}：拉起时把退出码落盘文件注入 start-pi.sh，读侧再按"窗格优先、落盘回落"
+    // tmux 3.4 drops #{pane_dead_status} ~40% of the time: pass PI_REMOTE_EXIT_FILE so readers can fall back to the file.
     // A tmux pane inherits the tmux server's env, not attach's: every
     // propagated value rides the /usr/bin/env wrapper, like the exit file.
     const codeFile = exitFile || (exitHome ? exitCodePath(session, exitHome) : "");
@@ -540,7 +534,7 @@ function buildSpawnSpec({ cwd, sessionPath, startPi, platform = HOST_PLATFORM, l
       ? ["/usr/bin/env", ...assignments, "/bin/bash", startPi, ...piArgs]
       : ["/bin/bash", startPi, ...piArgs];
     const args = ["new-session", "-d", "-s", session, "-c", cwd, ...command].map(tmuxArg);
-    // 同一条命令里设，pi 再快退出也赶得上：失败退出的窗格留着（tmux attach 看得到原因），正常退出照常收掉
+    // Set remain-on-exit in the same tmux command so even instant failures keep the pane for inspection.
     if (keepFailed) args.push(";", "set-option", "-w", "-t", `=${session}:`, "remain-on-exit", "failed");
     return {
       file: "tmux",
@@ -550,7 +544,7 @@ function buildSpawnSpec({ cwd, sessionPath, startPi, platform = HOST_PLATFORM, l
       exitFile: codeFile,
     };
   }
-  // Terminal 只接受脚本文件：一次性 .command，第一行就删掉自己；路径一律单引号转义
+  // Terminal accepts script files only: one-shot .command that deletes itself on line 1; single-quote all paths.
   const resolvedPidFile = pidFile || (exitHome ? pidFilePath(`term-${Date.now().toString(36)}-${crypto.randomBytes(3).toString("hex")}`, exitHome) : "");
   const file = path.join(scriptDir || os.tmpdir(), `pi-remote-${Date.now().toString(36)}-${crypto.randomBytes(4).toString("hex")}.command`);
   const lines = [
@@ -593,10 +587,10 @@ function buildSpawnSpec({ cwd, sessionPath, startPi, platform = HOST_PLATFORM, l
 }
 
 /**
- * 设备登记帧。trash / browse / features 是 P9 的新字段：
- *   trash    PATH 里有没有 trash（网页据此写删除确认文案）
- *   browse   { roots } 浏览根目录；空数组 = 关闭浏览
- *   features 声明能力里 session.files / fs.browse 的交集（relay 也会按 auth caps 自己算一遍，带上方便排查）
+ * Device registration frame. P9 added trash / browse / features:
+ *   trash    whether `trash` is available on PATH (drives delete confirmation wording in the UI)
+ *   browse   { roots } allowed browse roots; empty array disables browsing
+ *   features declared subset including session.files / fs.browse (relay also derives from auth caps)
  */
 function deviceRegisterFrame({ accountId, deviceId, deviceName, projects, windowExpiresAt, platform = HOST_PLATFORM, trash = false, browse = null, features = null }) {
   const device = {
@@ -631,7 +625,7 @@ function viewerUrlFromRelay(relay, viewerPort) {
   try {
     const u = new URL(relay);
     u.protocol = u.protocol === "wss:" || u.protocol === "https:" ? "https:" : "http:";
-    // 端口可配（PI_REMOTE_VIEWER_PORT / --viewer-port）：原来写死 7002，自定义端口下提示的地址是错的
+    // Configurable port (PI_REMOTE_VIEWER_PORT / --viewer-port); avoids hardcoding 7002.
     u.port = String(viewerPort || 7002);
     u.pathname = "/";
     u.search = "";
@@ -644,17 +638,17 @@ function viewerUrlFromRelay(relay, viewerPort) {
 
 function statusText({ connected, reconnecting, expiresAt, now, activeCount, viewer, authMode, keepAwake }) {
   const remainPart = expiresAt != null && Number.isFinite(Number(expiresAt)) && Number(expiresAt) > 0
-    ? ` · 剩余 ${formatRemain(Number(expiresAt) - now)}`
+    ? ` · ${formatRemain(Number(expiresAt) - now)} remaining`
     : "";
   const head = connected
-    ? `设备已连接${remainPart} · 活动会话 ${activeCount} 个${authMode === "legacy" ? " · 共享令牌（建议配对）" : ""}${keepAwake ? " · 防休眠" : ""}`
+    ? `Device connected${remainPart} · ${activeCount} active session${activeCount === 1 ? "" : "s"}${authMode === "legacy" ? " · shared token (pairing recommended)" : ""}${keepAwake ? " · keep awake" : ""}`
     : reconnecting
-      ? "重连中…"
-      : "正在连接…";
-  return `${head}\nviewer 地址 ${viewer}`;
+      ? "Reconnecting..."
+      : "Connecting...";
+  return `${head}\nviewer URL ${viewer}`;
 }
 
-/** 用系统默认浏览器打开本地窗口页；失败不致命（调用方打印 URL 兜底） */
+/** Open the local window page in the default system browser (non-fatal; caller prints URL as fallback). */
 function openBrowserDefault(url, platform = HOST_PLATFORM, spawnImpl = spawn) {
   try {
     let file;

@@ -1,12 +1,12 @@
-/** 标签页角标：页面失焦/隐藏时的完成角标，以及「等你回答」的常驻提示。
- *  提示音是独立模块（sound.ts），与完成角标共用同一 turnEnd 信号与 pageAway 定义。
+/** Tab badge: completion badge when the page is unfocused/hidden, plus persistent "waiting for your response" indicator.
+ *  Sound chime is a separate module (sound.ts) sharing the same turnEnd signal and pageAway definition.
  *
- *  完成 = 「● 」+ 蓝点；出错结束 = 「! 」+ 红圈白色 !；等你回答 = 「? 」+ 蓝圈白色 ?（P9 修复线 W，review-1 P2-2）。
- *  标题的「? 」前缀由 usePageTitle 负责（它先写标题），本 hook 在有 waiting 时只画 favicon、不碰标题，
- *  避免 MutationObserver 叠出「? ?」/「? ●」；其它标题先去掉已知前缀再叠加，避免「● ●」。
- *  favicon 用原始 SVG 内联后画角标，恢复时写回原 href，不依赖重新请求。
+ *  done = "● " + blue dot; error = "! " + red circle with white !; waiting = "? " + blue circle with white ? (P9 fix line W, review-1 P2-2).
+ *  The "? " title prefix is owned by usePageTitle (it writes the title first); when waiting, this hook only draws the favicon and leaves the title alone
+ *  to prevent MutationObserver from stacking "? ?" / "? ●"; other titles strip known prefixes first to avoid "● ●".
+ *  The favicon inlines the original SVG and draws the badge on top, restoring the original href without refetching.
  *
- *  纯逻辑（角标形状 / 标题前缀 / 优先级）在 ./badgeMarks.ts，零依赖、node --test 直接加载。
+ *  Pure logic (badge shapes / title prefix / priority) lives in ./badgeMarks.ts with zero dependencies for node --test.
  */
 
 import { useEffect, useRef, useState } from "react"
@@ -32,7 +32,7 @@ export type BadgeRelay = {
   } | null
 }
 
-/** 页面不在场：标签隐藏，或窗口已失焦。与角标/提示音共用同一口径。 */
+/** Page is away: tab is hidden or window is unfocused. Shared by badges and sound chimes. */
 export function pageAway(): boolean {
   if (typeof document === "undefined") return false
   if (document.visibilityState === "hidden") return true
@@ -43,7 +43,7 @@ function faviconLink(): HTMLLinkElement | null {
   return (document.getElementById("app-favicon") as HTMLLinkElement | null) ?? null
 }
 
-/** 原始 href / SVG 源只在第一次上角标时抓一次；之后恢复都写回这份原件。 */
+/** Capture the original href / SVG source once on first badge apply; restore writes this original back. */
 let originalFaviconHref: string | null = null
 let originalFaviconSource: Promise<string> | null = null
 let faviconToken = 0
@@ -65,7 +65,7 @@ function paintFavicon(kind: CompletionBadgeKind) {
   const source = originalFaviconSource
   if (!source) return
   void source.then((svg) => {
-    // 期间已经恢复或切换了角标：丢弃这次异步结果
+    // Badge was already restored or switched while loading: discard this async result
     if (token !== faviconToken) return
     if (!svg || !link.isConnected) return
     link.setAttribute("type", "image/svg+xml")
@@ -82,26 +82,26 @@ function restoreFavicon() {
 }
 
 /**
- * 标签页角标 hook。必须在 usePageTitle 之后调用：页面标题由 usePageTitle 先写，
- * 这里在它之上加/去标记，并用 MutationObserver 兜住它后续的标题变化。
+ * Tab badge hook. Must be called after usePageTitle: usePageTitle writes the title first,
+ * and this hook adds/removes prefixes on top and watches subsequent changes via MutationObserver.
  *
- *  - 完成角标：页面失焦或隐藏时才生效；可见且重新聚焦后清除；turnEnd 每条只消费一次；
- *  - 等你回答（waiting > 0）：**常驻**（不分页面焦点）在 favicon 上画蓝圈问号，压过完成/出错角标；
- *    标题前缀由 usePageTitle 写「? 」，本 hook 不碰标题，避免重复前缀；
- *  - 已经处于角标状态时又完成一回合：成功/错误互相覆盖，不叠加。
+ *  - Completion badge: activates when page is unfocused or hidden; clears when visible and refocused; each turnEnd is consumed once;
+ *  - Waiting for response (waiting > 0): **persistent** (regardless of focus) blue circle question mark on the favicon, overriding done/error;
+ *    usePageTitle writes the "? " title prefix, so this hook leaves the title alone to avoid duplicate prefixes;
+ *  - Another turn finishing while badged: done/error overwrite each other instead of stacking.
  *
- * @param waiting attentionItemsOf 里 kind==="waiting" 的条数（含别房 waiting / waitingPrompt）
+ * @param waiting Number of kind==="waiting" entries in attentionItemsOf (including waiting / waitingPrompt from other rooms)
  */
 export interface UseCompletionBadgeOptions {
-  /** 总开关（设置 › 通知「标签页未读角标」）。false = 不画 favicon、不写完成标题。 */
+  /** Master switch (Settings > Notifications "Tab unread badge"). false = skip favicon and completion title. */
   enabled?: boolean
-  /** 等待你确认时（?" 角标）。 */
+  /** When waiting for your confirmation ("?" badge). */
   waitingEnabled?: boolean
-  /** 任务完成时。 */
+  /** When a task completes. */
   doneEnabled?: boolean
-  /** 出错时。 */
+  /** On error. */
   errorEnabled?: boolean
-  /** true = 仅当页面不在场；false = 总是提醒（页面在场也点亮，下一次交互 / 聚焦时清除）。 */
+  /** true = only when page is away; false = always notify (lights up even when focused, clears on next interaction/focus). */
   onlyWhenAway?: boolean
 }
 
@@ -112,7 +112,7 @@ export function useCompletionBadge(relay: BadgeRelay, waiting = 0, options: UseC
   const consumedRef = useRef(0)
   const activeRef = useRef<CompletionBadgeKind | null>(null)
   const baseTitleRef = useRef("")
-  /** 最后一次由本 hook 写进 document.title 的完整字符串：恢复时只覆盖自己写的那一版。 */
+  /** Last full document.title string written by this hook: only overwrite our own version when restoring. */
   const lastAppliedRef = useRef("")
 
   useEffect(() => {
@@ -129,9 +129,9 @@ export function useCompletionBadge(relay: BadgeRelay, waiting = 0, options: UseC
 
   const signal = relay.turnEnd && relay.turnEnd.roomId === relay.roomId ? relay.turnEnd : null
 
-  // 完成信号的状态机放在 effect 里（不在渲染期读 ref）：
-  // 失焦/隐藏时点亮；可见时消费掉这一次信号，之后重新失焦不会弹旧角标。
-  // P13：「总是提醒」时页面在场也点亮，并当场消费；偏好关闭 / 事件类型关闭则静默消费。
+  // Keep the completion signal state machine inside an effect (never read ref during render):
+  // Light up when unfocused/hidden; consume immediately when visible so refocus/blur later won't show a stale badge.
+  // P13: "Always notify" lights up even when focused and consumes immediately; disabled prefs/event types consume silently.
   useEffect(() => {
     if (!signal) {
       setCompletionKind(null)
@@ -149,7 +149,7 @@ export function useCompletionBadge(relay: BadgeRelay, waiting = 0, options: UseC
     if (!away) consumedRef.current = signal.seq
   }, [signal, away, enabled, doneEnabled, errorEnabled, onlyWhenAway])
 
-  // 「总是提醒」在页面在场时点亮的角标：下一次点击 / 按键 / 聚焦就清掉（已经看到了）。
+  // Clear badges lit while focused under "Always notify" on the next click / keydown / focus (user has seen it).
   useEffect(() => {
     if (!completionKind || away || onlyWhenAway) return
     const clear = () => setCompletionKind(null)
@@ -163,20 +163,20 @@ export function useCompletionBadge(relay: BadgeRelay, waiting = 0, options: UseC
     }
   }, [completionKind, away, onlyWhenAway])
 
-  // 实际角标形态：有 waiting 时恒为 waiting（优先级最高），否则用完成/出错角标的原行为。
+  // Effective badge kind: waiting always wins (highest priority); otherwise use the completion badge behavior.
   const waitingCount = enabled && waitingEnabled ? waiting : 0
   const kind = badgeKindOf({ waiting: waitingCount, completion: completionKind })
 
   useEffect(() => {
     if (kind) {
       if (activeRef.current !== kind) {
-        // 从干净标题重新取基准：usePageTitle 可能刚写进 ● / ✓ / ? 前缀
+        // Re-baseline from the clean title: usePageTitle may have just written a ● / ✓ / ? prefix
         baseTitleRef.current = stripTitleMark(document.title) || "pi"
         paintFavicon(kind)
       }
       activeRef.current = kind
       if (kind === "waiting") {
-        // 「? 」前缀由 usePageTitle 负责（它在前面先写）：这里不碰标题，避免「? ?」/「? ●」重复前缀
+        // usePageTitle owns the "? " prefix (it runs first): leave document.title alone to avoid "? ?" / "? ●" duplicates
         lastAppliedRef.current = ""
         return
       }
@@ -190,8 +190,8 @@ export function useCompletionBadge(relay: BadgeRelay, waiting = 0, options: UseC
     if (activeRef.current) {
       activeRef.current = null
       const current = document.title
-      // 角标还在时 usePageTitle 可能已换成新会话标题：只覆盖自己最后写的那一版，
-      // 别把新标题回写成旧房间名。标题已经不是自己写的就原样保留（含新的忙碌标记 / ? 前缀）。
+      // usePageTitle may have switched to a new session title while badged: only overwrite the exact version we wrote,
+      // never reverting a new title back to an old room name. Keep any title we didn't write (including new busy / ? prefixes).
       if (lastAppliedRef.current && current === lastAppliedRef.current) {
         document.title = baseTitleRef.current || stripTitleMark(current) || "pi"
       }
@@ -200,8 +200,8 @@ export function useCompletionBadge(relay: BadgeRelay, waiting = 0, options: UseC
     }
   }, [kind])
 
-  // usePageTitle 在 busy / waiting 变化时还会重写标题；完成角标生效期间以干净标题为基准重新叠。
-  // waiting 期间不观察（标题由 usePageTitle 独占，避免叠加）。
+  // usePageTitle also rewrites the title on busy / waiting changes; re-apply the completion prefix from the clean title.
+  // Do not observe while waiting (usePageTitle exclusively owns the title to avoid stacking).
   useEffect(() => {
     if (!kind || kind === "waiting") return
     const titleEl = document.querySelector("title")

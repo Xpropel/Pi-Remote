@@ -71,13 +71,13 @@
 		<true/>
 	</dict>
 	<key>NSCameraUsageDescription</key>
-	<string>Pi-Remote 需要使用相机扫描电脑端出示的连接或配对二维码。</string>
+	<string>Pi-Remote uses the camera to scan connection or pairing QR codes displayed on your computer.</string>
 	<key>NSLocalNetworkUsageDescription</key>
-	<string>Pi-Remote 需要访问本地局域网以连接同一 Wi-Fi 下的中转服务器。</string>
+	<string>Pi-Remote needs access to your local network to connect to a relay server on the same Wi-Fi.</string>
 	<key>NSMicrophoneUsageDescription</key>
-	<string>Pi-Remote 需要使用麦克风进行语音转文字输入。</string>
+	<string>Pi-Remote uses the microphone for speech-to-text input.</string>
 	<key>NSSpeechRecognitionUsageDescription</key>
-	<string>Pi-Remote 需要使用语音识别将你的语音实时转为输入文字。</string>
+	<string>Pi-Remote uses speech recognition to transcribe your voice into text in real time.</string>
 	<key>NSSupportsLiveActivities</key>
 	<true/>
 	<key>NSSupportsLiveActivitiesFrequentUpdates</key>

@@ -1,224 +1,219 @@
 # REFACTOR-PLAN
 
-把 Pi-Remote 提质到 S 级工程水准的施工图。**先读全仓 → 列问题 → 分块 → 逐块改/测/提交**。
-施工纪律与留痕格式见 `REFACTOR-LOG.md`（基线测试结果已记录在那里）。
+Blueprint for elevating Pi-Remote to S-grade engineering quality. **Read the entire repo first -> list issues -> split into blocks -> edit/test/commit block by block**.
+Rules of engagement and logging format are in `REFACTOR-LOG.md` (baseline test results are recorded there).
 
-- 开工前基线：`npm test` 退出码 1，2537 用例 / 2467 通过 / 12 失败 / 51 取消 / 7 跳过。
-  其中 8 个测试文件因 `ui/node_modules` 未安装整体崩溃，一个用例都没跑。
-- 基线修复后：`npm test` 退出码 0，2702 用例 / 2695 通过 / 0 失败 / 0 取消 / 7 跳过。
-  修复内容（可执行位、`unref()` 定时器、过期断言）已记入 `REFACTOR-LOG.md` 并单独提交。
-- 上游 v2.1.16 已合入（`dea18c1`）：`relay/rooms.js`、`relay/local.js`、`relay/viewer.js` 与
-  B1.4 / B1.6 / B2.3 / B2.4 / B2.5 重叠，所以在动这些块之前先合，冲突面只剩 3 个调用点。
-  合并后全套 2731 用例 / 2724 通过 / 0 失败 / 0 取消。
-- **行为相关变更必须单独标注**：凡是会改可观察时序/退出时机/错误路径的修补（例如 B0.2 去 `unref()`），
-  在 `REFACTOR-LOG.md` 里用 ⚠️ 标出来，不与纯改名/纯拆分混报。
-
----
-
-## 0. 仓库画像
-
-| 区域 | 文件数 | 代码行数 | 角色 |
-|---|---|---|---|
-| `relay/` | 24 | 14 620 | 云端中转服务（`npm run relay` → `relay/server.js`） |
-| `extension/` | 1 | 11 025 | pi 进程内扩展（单文件部署） |
-| `deploy/` | 22 | 13 423 | 设备侧 attach 窗口 / 安装 / 发布脚本 |
-| `ui/src/` | ~480 | 112 158 | 浏览器端（React + TS） |
-| `test/` | 166 | 64 763 | 全套回归 |
-| `DOC/` `readyUI/` `protocol/` | 20 | 3 875 | 设计与协议文档（事实源在 `protocol/v4.json`） |
-
-技术形态：relay 与 deploy 是 CommonJS（Node ≥ 22.18）；UI 是 TS/React（Vite），测试用 Node 原生
-`node --test` 直接 import `.ts` 源文件 + `jiti` 加载扩展。
-
-### 边界约束（先讲清楚，后面所有分块都受它约束）
-
-| 约束 | 来源 | 后果 |
-|---|---|---|
-| `extension/pi-remote-sync.ts` 必须是**单个自包含文件** | `deploy/sync-extension.sh` / `.ps1` 只拷这一个文件；`test/linux-device.test.cjs`、`test/start-pi*.test.*`、`test/deploy-scripts.test.js` 都按"一个文件"断言内容相等 | **不能拆**。只能做重命名、去死代码、内部重排、注释与常量归位 |
-| `deploy/`、`deploy/docker/` 的**文件构成冻结** | `test/linux-device.test.cjs` 的 `KIT_FILES` 是精确清单；加/删/改名文件都会让测试红 | **不能加新文件**。只能做文件内重构 |
-| 协议常量不许手改副本 | `protocol/sync.cjs` 从 `protocol/v4.json` 生成 `relay/protocol.json` 与扩展里的 `PROTOCOL` 块，`test/protocol.test.js` 用 `--check` 校验 | 改协议只能改 `protocol/v4.json` 再跑 `npm run sync:protocol`；本计划不碰 |
-| 跨进程同源的实现不许合并 | 扩展 / relay / attach / UI 是四个进程，`hashOf`、`remoteEchoMatches`、`keyFingerprint`、`normPath`、`shrinkImagesDeep` 必须逐字一致 | 只补"同源"注释与对拍测试，不抽公共模块 |
+- Pre-work baseline: `npm test` exit code 1, 2537 tests / 2467 passed / 12 failed / 51 cancelled / 7 skipped.
+  Eight test files crashed completely because `ui/node_modules` was not installed, running zero cases.
+- After baseline fixes: `npm test` exit code 0, 2702 tests / 2695 passed / 0 failed / 0 cancelled / 7 skipped.
+  Fixes (executable bits, `unref()` timers, stale assertions) are recorded in `REFACTOR-LOG.md` and committed separately.
+- Upstream v2.1.16 merged (`dea18c1`): `relay/rooms.js`, `relay/local.js`, and `relay/viewer.js` overlapped with
+  B1.4 / B1.6 / B2.3 / B2.4 / B2.5, so upstream was merged first, leaving conflicts at only 3 call sites.
+  Post-merge full suite: 2731 tests / 2724 passed / 0 failed / 0 cancelled.
+- **Behavior-affecting changes must be tagged separately**: any change that alters observable timing, exit behavior, or error paths (e.g., removing `unref()` in B0.2) is marked with ⚠️ in `REFACTOR-LOG.md` and never mixed with pure renames/splits.
 
 ---
 
-## 1. 问题清单
+## 0. Repository Profile
 
-### A. 规模与结构
+| Area | Files | LOC | Role |
+|---|---|---|---|
+| `relay/` | 24 | 14,620 | Cloud relay service (`npm run relay` -> `relay/server.js`) |
+| `extension/` | 1 | 11,025 | In-process pi extension (single-file deployment) |
+| `deploy/` | 22 | 13,423 | Device-side attach window / install / release scripts |
+| `ui/src/` | ~480 | 112,158 | Browser client (React + TS) |
+| `test/` | 166 | 64,763 | Full regression suite |
+| `DOC/` `readyUI/` `protocol/` | 20 | 3,875 | Design and protocol docs (source of truth: `protocol/v4.json`) |
 
-| # | 问题 | 位置 |
+Tech stack: `relay` and `deploy` are CommonJS (Node ≥ 22.18); `UI` is TS/React (Vite); tests use native Node
+`node --test` importing `.ts` source files directly plus `jiti` to load the extension.
+
+### Boundary Constraints (explicit upfront; every block below obeys these)
+
+| Constraint | Source | Consequence |
 |---|---|---|
-| A1 | 11 025 行单文件扩展：`class Bridge` 一个类约 6 600 行，外加约 120 个模块级函数 | `extension/pi-remote-sync.ts` |
-| A2 | 6 456 行 attach CLI：157 个顶层函数 + 2 000 行 `AttachController` | `deploy/attach.cjs` |
-| A3 | `useRelay()` 一个 React hook 5 400 行、约 150 个 `useState`/`useRef` | `ui/src/relay/useRelay.ts` |
-| A4 | `RoomStore` 一个类 125 个方法，外加 60 个模块级助手 | `relay/store.js`（3 584 行） |
-| A5 | 2 394 行二维码渲染/终端绘制 | `deploy/qrcode.js` |
-| A6 | `startLocalServer` 约 1 540 行，外加 90 个 `remember*` 房间状态函数混住 | `relay/local.js`（2 264 行） |
-| A7 | `startViewerServer` 约 1 730 行单函数 | `relay/viewer.js`（1 811 行） |
-| A8 | `Rooms` 类与 60 个 `sendCached*` / 视图投影函数混住 | `relay/rooms.js`（1 782 行） |
-| A9 | 转录归约、类型、分组、图片、bash 截断、工具渲染全在一个文件 | `ui/src/relay/transcript.ts`（1 733 行） |
-| A10 | `ui/src/pi/**` 一批 600–1 000 行组件（侧栏、容器、设置页） | `PiSidebar.tsx`、`ComposerContainer.tsx`、`settings/**` 等 |
-
-### B. 依赖结构
-
-| # | 问题 | 位置 |
-|---|---|---|
-| B1 | **循环依赖**：`relay/index.js` 顶层 `require("./devices")`，`relay/devices.js` 顶层 `require("./index")`。现在靠 `index.js` 里一个函数内懒 `require("./devices")` 拆环（`pathUnderRoot`） | `relay/index.js:183`、`relay/devices.js:3` |
-| B2 | `DOC/10-relay-backend.md` §1.1 明确写"依赖只往表的上方指，没有循环"，实现已走样；后续 store/local/viewer/rooms 膨胀后没再拆分 | — |
-
-### C. 命名（违反原则 2）
-
-| # | 问题 | 规模 |
-|---|---|---|
-| C1 | 缩写/泛词标识符：`seq` `idx` `tmp` `val` `cfg` `msg` `opts` `args` `cb` `fn` `err` `res` `req` `ctx` `obj` `arr` `str` `num` `dir` | 209 处声明（extension 43、attach 38、store 15、rooms 7、server 6、local 6 …） |
-| C2 | 单字母标识符：`r` `s` `t` `p` `e` `b` … | 约 700 处（extension 212、store 101、qrcode 89、attach 67、transcript 44 …） |
-| C3 | 同义不同名：`cfg` / `config` / `options` 并存；`dir` / `path` / `root` 混用 | 全仓 |
-
-### D. 重复实现
-
-| # | 问题 | 位置 |
-|---|---|---|
-| D1 | `aDeviceRosterParts` 用注释"照 `relay/devices.ts` `deviceAuthState` 的口径"复刻了一份设备状态判定 | `ui/src/components/pi/shell/PiDevicePairing.tsx:10` |
-| D2 | TODO 工具名集合两份，内容还不一致（`todoread`/`tasks` 只在一份里） | `ui/src/pi/model/toolWeight.ts:15`、`ui/src/components/pi/conversation/tools.ts:14` |
-| D3 | `capStr` 两份、`fsyncFile` 三份、`numOr` 独一份 | `relay/inbox.js`、`relay/schedule.js`、`relay/index.js`、`relay/prefs.js` |
-| D4 | relay 内多处"JSONL 追加 + fsync + 读时按 id 合并"逻辑各写一遍 | `relay/index.js`、`inbox.js`、`schedule.js`、`prefs.js` |
-
-### E. 死代码 / 死导出
-
-| # | 问题 | 规模 |
-|---|---|---|
-| E1 | 导出但仓库内（含测试）无人引用的名字 | 39 个，见 `REFACTOR-LOG.md` 附录（`store.js` 的 `deviceSegment`/`SEGMENT_MAX_BYTES`/`UNCLASSIFIED_SEG`、`rooms.js` 的 `encReasonOf`/`roomListCapKey`/`inboxViewFor`、`schedule.js` 的 9 个 `SCHEDULE_*` 常量 …）——**全部仍在本文件内部使用，死的是导出面** |
-| E2 | 纯别名导出，无人使用 | `extension/pi-remote-sync.ts:914` `encryptMessageBody = sealBody`、`:932` `decryptMessageBody = openBody` |
-| E3 | `extension/pi-remote-sync.ts` 导出的 `PROTOCOL` / `CLIENT_CAPS` 等被测试引用，**不是**死代码（误报高发区，逐个确认后再动） | — |
-
-### F. 错误处理不一致
-
-| # | 问题 | 规模 |
-|---|---|---|
-| F1 | 静默吞错的空 `catch {}` | 331 处（无法逐个人工判断，按"是否必须吞"分级：必须吞的加一句为什么，其余改成记录或上报） |
-| F2 | `: any` 大量使用，类型边界糊 | 658 处（集中在扩展；全改成精确类型不现实，优先改公开导出签名） |
-| F3 | 错误构造三套并存：`RemoteError` + `remoteErrorCode`、`fileAccessError`、`sessionFileError` | `extension/pi-remote-sync.ts` |
-| F4 | `deploy/attach.cjs` 与 `extension/pi-remote-sync.ts` 对"钥文件损坏"的文案/降级路径各写一份 | — |
-
-### G. 魔法常量
-
-| # | 问题 | 位置 |
-|---|---|---|
-| G1 | `dialogAnswerTimeoutMs` 的兜底值 `120000` 在扩展里写死，而协议里已有该键 | `extension/pi-remote-sync.ts:5199` |
-| G2 | 命令超时 `120000` 写死两处 | `relay/commands.js:19,21` |
-| G3 | 字符/字节上限常量散落，未标注是否来自 `protocol/v4.json` 的 `limits` | 全仓（`IMAGE_MAX_CHARS`、`PARTIAL_TAIL_CHARS`、`HEAVY_FIELD_CHARS` …） |
-
-### H. 已知但**不动**（改了就等于改接口语义，只记录）
-
-| # | 问题 | 为什么不改 |
-|---|---|---|
-| H1 | `deviceAuthState({auth:"key", paired:false})` 显示"未配对"，而钥设备其实已配对 | `paired` 的契约在 `relay/devices.js` 注释里写死为"有没有有效设备令牌"；改 relay 输出=改协议，改 UI=改展示语义。记录待产品决策 |
-| H2 | 扩展单文件契约 | 见边界约束 |
-| H3 | `deploy/` 文件构成 | 见边界约束 |
+| `extension/pi-remote-sync.ts` must remain a **single self-contained file** | `deploy/sync-extension.sh` / `.ps1` copy only this file; `test/linux-device.test.cjs`, `test/start-pi*.test.*`, and `test/deploy-scripts.test.js` assert single-file content equality | **Cannot be split**. Only renaming, dead-code removal, internal reordering, comments, and constant consolidation |
+| File layout of `deploy/` and `deploy/docker/` is **frozen** | `KIT_FILES` in `test/linux-device.test.cjs` is an exact list; adding/deleting/renaming files turns tests red | **Cannot add new files**. Only in-file refactoring |
+| Never hand-edit protocol constant copies | `protocol/sync.cjs` generates `relay/protocol.json` and the `PROTOCOL` block in the extension from `protocol/v4.json`; `test/protocol.test.js` verifies via `--check` | Protocol changes happen only in `protocol/v4.json` followed by `npm run sync:protocol`; untouched by this plan |
+| Do not merge cross-process duplicate implementations | Extension / relay / attach / UI are four separate processes; `hashOf`, `remoteEchoMatches`, `keyFingerprint`, `normPath`, and `shrinkImagesDeep` must stay byte-for-byte consistent | Add "same-source" comments and parity tests only; do not extract a shared module |
 
 ---
 
-## 2. 分块计划
+## 1. Issue Inventory
 
-顺序原则：**先叶子后枝干、先低风险后高风险、先能单独验证的**。每块一个提交，提交前跑全套 `npm test`。
+### A. Size & Structure
 
-图例：风险 = 改坏的可能性 × 回归面；验证 = 该块的专项验证手段（全套 `npm test` 每块都跑）。
+| # | Issue | Location |
+|---|---|---|
+| A1 | 11,025-line single-file extension: `class Bridge` alone is ~6,600 lines, plus ~120 module-level functions | `extension/pi-remote-sync.ts` |
+| A2 | 6,456-line attach CLI: 157 top-level functions + 2,000-line `AttachController` | `deploy/attach.cjs` |
+| A3 | `useRelay()` single React hook: 5,400 lines, ~150 `useState`/`useRef` calls | `ui/src/relay/useRelay.ts` |
+| A4 | `RoomStore` single class: 125 methods + 60 module-level helpers | `relay/store.js` (3,584 lines) |
+| A5 | 2,394-line QR rendering / terminal drawing | `deploy/qrcode.js` |
+| A6 | `startLocalServer` ~1,540 lines mixed with 90 `remember*` room-state functions | `relay/local.js` (2,264 lines) |
+| A7 | `startViewerServer` ~1,730-line single function | `relay/viewer.js` (1,811 lines) |
+| A8 | `Rooms` class mixed with 60 `sendCached*` / view-projection functions | `relay/rooms.js` (1,782 lines) |
+| A9 | Transcript reducer, types, grouping, images, bash truncation, and tool rendering all in one file | `ui/src/relay/transcript.ts` (1,733 lines) |
+| A10 | Batch of 600-1,000-line components under `ui/src/pi/**` (sidebar, containers, settings pages) | `PiSidebar.tsx`, `ComposerContainer.tsx`, `settings/**`, etc. |
 
-### 第 0 阶段 · 基线修复（已完成，见 REFACTOR-LOG.md）
+### B. Dependency Structure
 
-| 块 | 内容 | 风险 | 验证 |
+| # | Issue | Location |
+|---|---|---|
+| B1 | **Circular dependency**: `relay/index.js` top-level `require("./devices")`, `relay/devices.js` top-level `require("./index")`. Currently broken by a lazy inside-function `require("./devices")` in `index.js` (`pathUnderRoot`) | `relay/index.js:183`, `relay/devices.js:3` |
+| B2 | `DOC/10-relay-backend.md` §1.1 explicitly states "dependencies point only upward in the table, no cycles", but the implementation drifted as store/local/viewer/rooms grew without splitting | — |
+
+### C. Naming (violates Principle 2)
+
+| # | Issue | Scale |
+|---|---|---|
+| C1 | Abbreviated/generic identifiers: `seq` `idx` `tmp` `val` `cfg` `msg` `opts` `args` `cb` `fn` `err` `res` `req` `ctx` `obj` `arr` `str` `num` `dir` | 209 declarations (extension 43, attach 38, store 15, rooms 7, server 6, local 6 ...) |
+| C2 | Single-letter identifiers: `r` `s` `t` `p` `e` `b` ... | ~700 occurrences (extension 212, store 101, qrcode 89, attach 67, transcript 44 ...) |
+| C3 | Synonyms for the same concept: `cfg` / `config` / `options` coexist; `dir` / `path` / `root` mixed | Repo-wide |
+
+### D. Duplicate Implementations
+
+| # | Issue | Location |
+|---|---|---|
+| D1 | `aDeviceRosterParts` clones device-status classification with a comment saying "matching `relay/devices.ts` `deviceAuthState`" | `ui/src/components/pi/shell/PiDevicePairing.tsx:10` |
+| D2 | Two divergent TODO tool-name sets (`todoread`/`tasks` appear in only one) | `ui/src/pi/model/toolWeight.ts:15`, `ui/src/components/pi/conversation/tools.ts:14` |
+| D3 | Two copies of `capStr`, three of `fsyncFile`, one standalone `numOr` | `relay/inbox.js`, `relay/schedule.js`, `relay/index.js`, `relay/prefs.js` |
+| D4 | Multiple copies of "JSONL append + fsync + merge-by-id on read" inside relay | `relay/index.js`, `inbox.js`, `schedule.js`, `prefs.js` |
+
+### E. Dead Code / Dead Exports
+
+| # | Issue | Scale |
+|---|---|---|
+| E1 | Exported names with zero callers anywhere in the repo (including tests) | 39 items; see `REFACTOR-LOG.md` appendix (`store.js`: `deviceSegment`/`SEGMENT_MAX_BYTES`/`UNCLASSIFIED_SEG`; `rooms.js`: `encReasonOf`/`roomListCapKey`/`inboxViewFor`; `schedule.js`: 9 `SCHEDULE_*` constants ...) — **all are still used internally; only the export surface is dead** |
+| E2 | Unused pure-alias exports | `extension/pi-remote-sync.ts:914` `encryptMessageBody = sealBody`, `:932` `decryptMessageBody = openBody` |
+| E3 | `PROTOCOL` / `CLIENT_CAPS` etc. exported from `extension/pi-remote-sync.ts` are referenced by tests and are **not** dead code (false-positive hotspot; verify each before touching) | — |
+
+### F. Inconsistent Error Handling
+
+| # | Issue | Scale |
+|---|---|---|
+| F1 | Silent error-swallowing empty `catch {}` blocks | 331 occurrences (classify by "must swallow": add a brief reason for mandatory swallows, log or report the rest) |
+| F2 | Heavy `: any` usage blurring type boundaries | 658 occurrences (concentrated in extension; converting everything is impractical — prioritize public export signatures) |
+| F3 | Three coexisting error constructors: `RemoteError` + `remoteErrorCode`, `fileAccessError`, `sessionFileError` | `extension/pi-remote-sync.ts` |
+| F4 | Separate wording/fallback paths for "corrupt key file" in `deploy/attach.cjs` and `extension/pi-remote-sync.ts` | — |
+
+### G. Magic Constants
+
+| # | Issue | Location |
+|---|---|---|
+| G1 | Fallback `120000` for `dialogAnswerTimeoutMs` hardcoded in extension even though the protocol already defines the key | `extension/pi-remote-sync.ts:5199` |
+| G2 | Command timeout `120000` hardcoded in two places | `relay/commands.js:19,21` |
+| G3 | Character/byte cap constants scattered without noting whether they originate from `limits` in `protocol/v4.json` | Repo-wide (`IMAGE_MAX_CHARS`, `PARTIAL_TAIL_CHARS`, `HEAVY_FIELD_CHARS` ...) |
+
+### H. Known but **Left Untouched** (changing them would alter interface semantics; recorded only)
+
+| # | Issue | Why unchanged |
+|---|---|---|
+| H1 | `deviceAuthState({auth:"key", paired:false})` displays "Unpaired" even though key devices are paired | `paired` contract is pinned in `relay/devices.js` comments as "has a valid device token"; changing relay output changes the protocol, changing UI alters display semantics. Recorded pending product decision |
+| H2 | Single-file extension contract | See boundary constraints |
+| H3 | `deploy/` file layout | See boundary constraints |
+
+---
+
+## 2. Block Plan
+
+Ordering principle: **leaves before branches, low risk before high risk, independently verifiable first**. One commit per block; run full `npm test` before committing.
+
+Legend: Risk = likelihood of breakage x regression surface; Verification = block-specific checks (full `npm test` runs on every block).
+
+### Phase 0 - Baseline Fixes (complete; see REFACTOR-LOG.md)
+
+| Block | Scope | Risk | Verification |
 |---|---|---|---|
-| B0.1 | 恢复 `deploy/start-pi.sh`、`deploy/linux/push.sh`、`deploy/deploy-relay.sh` 的可执行位 | 无 | `deploy-scripts`、`start-pi-sh`、`linux-device` |
-| B0.2 | 去掉三处"正确性依赖"定时器的 `unref()` | 低 | `cloudflared`、`extension`、`extension-ask-select-local` |
-| B0.3 | 修正 `linux-tmux` 的过期断言 + tmux 3.4 探针口径 | 低 | `linux-tmux` 连跑 8 次 |
+| B0.1 | Restore executable bits on `deploy/start-pi.sh`, `deploy/linux/push.sh`, and `deploy/deploy-relay.sh` | None | `deploy-scripts`, `start-pi-sh`, `linux-device` |
+| B0.2 | Remove `unref()` from three correctness-critical timers | Low | `cloudflared`, `extension`, `extension-ask-select-local` |
+| B0.3 | Update stale assertions in `linux-tmux` + tmux 3.4 probe handling | Low | `linux-tmux` 8 consecutive runs |
 
-### 第 1 阶段 · 命名具体化（C1/C2/C3）
+### Phase 1 - Concrete Naming (C1/C2/C3)
 
-纯机械改名，逐文件推进；每块改完立刻全套测试。**从被依赖最多的叶子模块开始**，让后面的块受益。
+Pure mechanical renaming, file by file; full test suite after every block. **Start with the most-depended-upon leaf modules** so downstream blocks benefit.
 
-| 块 | 范围 | 风险 | 验证 |
+| Block | Scope | Risk | Verification |
 |---|---|---|---|
-| B1.1 | ✅ `relay/util.js`、`relay/wire.js`、`relay/conn.js`、`relay/acktrack.js`、`relay/web.js`、`relay/notify.js`、`relay/purge.js`、`relay/sessionArchive.js` | 低 | `conn-frames`、`conn-heartbeat`、`web-static`、`notify`、`relay-runtime-hardening` |
-| B1.2 | ✅ `relay/config.js`、`relay/pairing.js`、`relay/devices.js`、`relay/index.js`、`relay/prefs.js` | 中 | `devices`、`index`、`preauth-local`、`prefs-sync`、`pair-qr-link`、`protocol` |
-| B1.3 | ✅ `relay/commands.js`、`relay/inbox.js`、`relay/schedule.js`、`relay/usage.js` | 中 | `inbox*`、`schedule*`、`usage*`、`relay-waiting` |
-| B1.4 | ✅ `relay/rooms.js` | 中高 | `relay`、`relay-waiting`、`crypto-phase4-t1`、`attention*` |
-| B1.5 | ✅ `relay/store.js`（101 处单字母，最密） | 中高 | `store`、`store-*`、`crypto-stage3*`、`relay-image-budget` |
-| B1.6 | ✅ `relay/local.js`、`relay/viewer.js`、`relay/server.js` | 中高 | `relay`、`attach*`、`local-device`、`integration-v4` |
-| B1.7 | ✅ `deploy/cloudflared.cjs`、`deploy/setup.cjs`、`deploy/session-library.cjs`、`deploy/linux/device.cjs` | 中 | `cloudflared`、`start-pi*`、`linux-*`、`deploy-scripts` |
-| B1.8 | `deploy/attach.cjs`（105 处） | 中高 | `attach*`、`qrcode`、`deploy-scripts`、`linux-*` |
-| B1.9 | `deploy/qrcode.js`（89 处） | 中 | `qrcode`、`pair-qr-link` |
-| B1.10 | `extension/pi-remote-sync.ts`（255 处，最密） | 高 | `extension*`、`usage*`、`keyauth*`、`integration-v4`、`ui-*` |
-| B1.11 | `ui/src/relay/*.ts` | 中 | `ui-sync`、`ui-*` |
-| B1.12 | `ui/src/chat/**`、`ui/src/conversation/**`、`ui/src/shell/**` | 中 | `chapter5-*`、`conversation`、`shell`、`streaming-markdown` |
-| B1.13 | `ui/src/pi/**`、`ui/src/components/**` | 中 | `pi-*` 全量 |
+| B1.1 | ✅ `relay/util.js`, `relay/wire.js`, `relay/conn.js`, `relay/acktrack.js`, `relay/web.js`, `relay/notify.js`, `relay/purge.js`, `relay/sessionArchive.js` | Low | `conn-frames`, `conn-heartbeat`, `web-static`, `notify`, `relay-runtime-hardening` |
+| B1.2 | ✅ `relay/config.js`, `relay/pairing.js`, `relay/devices.js`, `relay/index.js`, `relay/prefs.js` | Medium | `devices`, `index`, `preauth-local`, `prefs-sync`, `pair-qr-link`, `protocol` |
+| B1.3 | ✅ `relay/commands.js`, `relay/inbox.js`, `relay/schedule.js`, `relay/usage.js` | Medium | `inbox*`, `schedule*`, `usage*`, `relay-waiting` |
+| B1.4 | ✅ `relay/rooms.js` | Medium-High | `relay`, `relay-waiting`, `crypto-phase4-t1`, `attention*` |
+| B1.5 | ✅ `relay/store.js` (101 single-letter sites, densest) | Medium-High | `store`, `store-*`, `crypto-stage3*`, `relay-image-budget` |
+| B1.6 | ✅ `relay/local.js`, `relay/viewer.js`, `relay/server.js` | Medium-High | `relay`, `attach*`, `local-device`, `integration-v4` |
+| B1.7 | ✅ `deploy/cloudflared.cjs`, `deploy/setup.cjs`, `deploy/session-library.cjs`, `deploy/linux/device.cjs` | Medium | `cloudflared`, `start-pi*`, `linux-*`, `deploy-scripts` |
+| B1.8 | `deploy/attach.cjs` (105 sites) | Medium-High | `attach*`, `qrcode`, `deploy-scripts`, `linux-*` |
+| B1.9 | `deploy/qrcode.js` (89 sites) | Medium | `qrcode`, `pair-qr-link` |
+| B1.10 | `extension/pi-remote-sync.ts` (255 sites, densest) | High | `extension*`, `usage*`, `keyauth*`, `integration-v4`, `ui-*` |
+| B1.11 | `ui/src/relay/*.ts` | Medium | `ui-sync`, `ui-*` |
+| B1.12 | `ui/src/chat/**`, `ui/src/conversation/**`, `ui/src/shell/**` | Medium | `chapter5-*`, `conversation`, `shell`, `streaming-markdown` |
+| B1.13 | `ui/src/pi/**`, `ui/src/components/**` | Medium | all `pi-*` |
 
-> 改名手法：整文件 `git mv` 不动（只改标识符），用词表驱动 + 编译/导入检查。
-> UI 侧额外跑 `ui` 的 `tsc -b`（`ui/package.json` 的 `build` 第一步）确认没有拼错引用。
+> Renaming method: no `git mv` on whole files (identifiers only), dictionary-driven + compile/import checks.
+> On the UI side, also run `tsc -b` in `ui` (step 1 of `ui/package.json`'s `build`) to confirm no misspelled references.
 
-### 第 2 阶段 · 大文件拆分（A1–A10）
+### Phase 2 - Large File Splits (A1-A10)
 
-只拆**允许加文件**的区域：`relay/`、`ui/src/`。`extension/`、`deploy/` 受边界约束不能加文件，只做第 3 阶段的内部整理。
+Only split areas **where new files are allowed**: `relay/` and `ui/src/`. `extension/` and `deploy/` are constrained against adding files and receive only Phase 3 internal cleanup.
 
-| 块 | 拆分 | 新模块 | 风险 | 验证 |
+| Block | Split | New modules | Risk | Verification |
 |---|---|---|---|---|
-| B2.1 | 破环：把 `normPath` / `underRoots` / `cwdAllowed` / `normalizePlatform` / `POSIX_PLATFORMS` 提到 `relay/paths.js`（叶子，无内部依赖） | `relay/paths.js` | 中 | `devices`、`index`、`attach*`、`relay`；并加一条"index 不再懒加载 devices"的断言 |
-| B2.2 | `relay/store.js` 抽出纯函数层：seq 区间打包、记录/信封形状、`hashOf`、`remoteEchoMatches`、`cleanCid`、`toolMeta*`、路径段编码、存储常量 | `relay/store/seqRanges.js`、`relay/store/recordShape.js`、`relay/store/constants.js`；`relay/store.js` 保留 `RoomStore` 与既有导出（转出） | 中高 | `store`、`store-*`、`crypto-stage3*`、`relay-image-budget` |
-| B2.3 | `relay/local.js` 拆成"房间状态记忆"与"7001 通道装配" | `relay/local/roomState.js`（90 个 `remember*`/`clean*`）、`relay/local/server.js`（`startLocalServer`）；`relay/local.js` 只转出 | 中高 | `relay`、`local-device`、`integration-v4`、`attach*` |
-| B2.4 | `relay/viewer.js` 拆出认证/配对/命令路由/帧处理 | `relay/viewer/auth.js`、`relay/viewer/commands.js`、`relay/viewer/frames.js`、`relay/viewer/server.js` | 高 | `relay`、`viewer-*`、`crypto-*`、`usage-*`、`pi-pair-link` |
-| B2.5 | `relay/rooms.js` 拆出"重发缓存发送器"与"名册/收件箱/排期视图" | `relay/rooms/resend.js`、`relay/rooms/views.js`、`relay/rooms/inboxSync.js`、`relay/rooms/scheduleDispatch.js` | 中高 | `relay`、`relay-waiting`、`inbox*`、`schedule*`、`crypto-phase4-t1` |
-| B2.6 | `ui/src/relay/transcript.ts` 按职责拆 | `transcript/types.ts`、`transcript/reducer.ts`、`transcript/grouping.ts`、`transcript/images.ts`、`transcript/bashTail.ts`、`transcript/toolDisplay.ts`；原文件转出 | 中 | `ui-sync`、`ui-perf-*`、`conversation`、`streaming-markdown`、`pi-*` |
-| B2.7 | `ui/src/relay/devices.ts`、`viewerIdentity.ts` 拆 | `devices/roster.ts`、`devices/pairLink.ts`、`viewerIdentity/core.ts`、`viewerIdentity/backup.ts` | 中 | `ui-viewer-identity*`、`identity-backup-ui`、`pi-pair-link`、`ui-sync` |
-| B2.8 | `ui/src/relay/useRelay.ts` 抽子 hook（**最高风险，放最后**） | `useRelay/connection.ts`、`useRelay/rooms.ts`、`useRelay/dialogs.ts`、`useRelay/roomCrypto.ts`、`useRelay/history.ts`、`useRelay/outbox.ts`、`useRelay/notices.ts`、`useRelay/index.ts` | 高 | `ui-sync`、`ui-*`、`pi-*`、`mobile`、`chapter5-*` |
-| B2.9 | `ui/src/pi/**` 大组件：把纯模型/逻辑搬到同级 `model/` 或 `*.model.ts`，组件只留渲染 | 逐文件 | 中 | 对应 `pi-*` 测试 |
+| B2.1 | Break cycle: extract `normPath` / `underRoots` / `cwdAllowed` / `normalizePlatform` / `POSIX_PLATFORMS` into `relay/paths.js` (leaf, zero internal deps) | `relay/paths.js` | Medium | `devices`, `index`, `attach*`, `relay`; plus assertion that `index` no longer lazy-requires `devices` |
+| B2.2 | Extract pure-function layer from `relay/store.js`: seq-range packing, record/envelope shapes, `hashOf`, `remoteEchoMatches`, `cleanCid`, `toolMeta*`, path-segment encoding, store constants | `relay/store/seqRanges.js`, `relay/store/recordShape.js`, `relay/store/constants.js`; `relay/store.js` keeps `RoomStore` and re-exports existing API | Medium-High | `store`, `store-*`, `crypto-stage3*`, `relay-image-budget` |
+| B2.3 | Split `relay/local.js` into "room-state tracking" and "7001 channel wiring" | `relay/local/roomState.js` (90 `remember*`/`clean*`), `relay/local/server.js` (`startLocalServer`); `relay/local.js` re-exports only | Medium-High | `relay`, `local-device`, `integration-v4`, `attach*` |
+| B2.4 | Split `relay/viewer.js` into auth / pairing / command routing / frame handlers | `relay/viewer/auth.js`, `relay/viewer/commands.js`, `relay/viewer/frames.js`, `relay/viewer/server.js` | High | `relay`, `viewer-*`, `crypto-*`, `usage-*`, `pi-pair-link` |
+| B2.5 | Split `relay/rooms.js` into "resend cache senders" and "roster/inbox/schedule views" | `relay/rooms/resend.js`, `relay/rooms/views.js`, `relay/rooms/inboxSync.js`, `relay/rooms/scheduleDispatch.js` | Medium-High | `relay`, `relay-waiting`, `inbox*`, `schedule*`, `crypto-phase4-t1` |
+| B2.6 | Split `ui/src/relay/transcript.ts` by responsibility | `transcript/types.ts`, `transcript/reducer.ts`, `transcript/grouping.ts`, `transcript/images.ts`, `transcript/bashTail.ts`, `transcript/toolDisplay.ts`; original file re-exports | Medium | `ui-sync`, `ui-perf-*`, `conversation`, `streaming-markdown`, `pi-*` |
+| B2.7 | Split `ui/src/relay/devices.ts` and `viewerIdentity.ts` | `devices/roster.ts`, `devices/pairLink.ts`, `viewerIdentity/core.ts`, `viewerIdentity/backup.ts` | Medium | `ui-viewer-identity*`, `identity-backup-ui`, `pi-pair-link`, `ui-sync` |
+| B2.8 | Extract sub-hooks from `ui/src/relay/useRelay.ts` (**highest risk, do last**) | `useRelay/connection.ts`, `useRelay/rooms.ts`, `useRelay/dialogs.ts`, `useRelay/roomCrypto.ts`, `useRelay/history.ts`, `useRelay/outbox.ts`, `useRelay/notices.ts`, `useRelay/index.ts` | High | `ui-sync`, `ui-*`, `pi-*`, `mobile`, `chapter5-*` |
+| B2.9 | Large `ui/src/pi/**` components: move pure model/logic into sibling `model/` or `*.model.ts`, leaving rendering only in components | Per file | Medium | Corresponding `pi-*` tests |
 
-> 拆分手法：**逐行搬运，行为不变**（DOC/10 §1.1 当年就是这么做的）。原文件保留并转出所有既有导出名，
-> 保证 `require`/`import` 路径不变；新模块之间不允许成环（拆完跑一次环检测脚本）。
+> Split method: **move line-for-line with unchanged behavior** (same method used previously in DOC/10 §1.1). Original files remain and re-export all existing names so `require`/`import` paths stay unchanged; no cycles allowed among new modules (run a cycle detector after each split).
 
-### 第 3 阶段 · 设计纠偏（D/E/F/G）
+### Phase 3 - Design Corrections (D/E/F/G)
 
-| 块 | 内容 | 风险 | 验证 |
+| Block | Scope | Risk | Verification |
 |---|---|---|---|
-| B3.1 | 收敛 D1/D2：`aDeviceRosterParts` 改为复用共享纯函数；两份 TODO 工具名集合合并成一处导出 | 中 | `pi-fixtures`、`ui-sync`、`pi-ui-variants` |
-| B3.2 | 收敛 D3/D4：`capStr`/`fsyncFile`/JSONL 读写助手提到 `relay/jsonl.js`，四家共用 | 中 | `index`、`inbox`、`schedule`、`prefs-sync` |
-| B3.3 | 删 E1 的死导出（本文件内部仍可用的保留定义，只从 `module.exports` 去掉）；删 E2 的两个别名 | 低 | 全套（重点 `store`、`rooms`、`schedule`、`usage`、`config`） |
-| B3.4 | G1/G2/G3：魔法常量改为具名常量，来自协议的标注 `PROTOCOL.limits.<key>`，来自产品决策的标注出处注释 | 低 | 全套 |
-| B3.5 | F1：331 处空 `catch` 分级——必须吞的（清理路径、尽力而为的通知）加一句为什么；其余改成记日志或计数 | 中 | 全套 + 人工审 diff |
-| B3.6 | F3：统一扩展侧错误构造出口（`RemoteError` + 码表），`fileAccessError`/`sessionFileError` 改为它的薄包装 | 中 | `extension*`、`integration-v4` |
-| B3.7 | 文档同步：`DOC/10-relay-backend.md` §1.1 的模块表按拆分后的真实结构更新；`README` 的组件表不变 | 无 | `deploy-scripts`（不改脚本） |
+| B3.1 | Consolidate D1/D2: reuse shared pure function in `aDeviceRosterParts`; merge the two TODO tool-name sets into one exported constant | Medium | `pi-fixtures`, `ui-sync`, `pi-ui-variants` |
+| B3.2 | Consolidate D3/D4: extract `capStr`/`fsyncFile`/JSONL read-write helpers into `relay/jsonl.js`, shared by all four callers | Medium | `index`, `inbox`, `schedule`, `prefs-sync` |
+| B3.3 | Remove dead exports from E1 (keep definitions still used internally; only remove from `module.exports`); remove the two E2 aliases | Low | Full suite (focus on `store`, `rooms`, `schedule`, `usage`, `config`) |
+| B3.4 | G1/G2/G3: convert magic constants to named constants; annotate protocol-sourced ones with `PROTOCOL.limits.<key>` and product-decision ones with source comments | Low | Full suite |
+| B3.5 | F1: triage 331 empty `catch` blocks — add a one-line justification for mandatory swallows (cleanup paths, best-effort notifications); log or count the rest | Medium | Full suite + manual diff review |
+| B3.6 | F3: unify extension-side error constructors (`RemoteError` + code table); turn `fileAccessError`/`sessionFileError` into thin wrappers | Medium | `extension*`, `integration-v4` |
+| B3.7 | Doc sync: update the module table in `DOC/10-relay-backend.md` §1.1 to match the post-split layout; leave the component table in `README` unchanged | None | `deploy-scripts` (scripts untouched) |
 
-#### B3.3 开工前置（硬性，审查意见 #2）
+#### B3.3 Pre-work Gate (mandatory, Review Note #2)
 
-删死导出之前必须做**全仓复搜**，不能只扫 `relay/` + `test/`：
+Before deleting dead exports, run a **repo-wide re-search**, not just `relay/` + `test/`:
 
-1. 语料必须覆盖 `relay/`、`extension/`、`deploy/`、`ui/src/`、`ui/vendor/`、`test/`、`DOC/`、
-   `readyUI/`、`protocol/`（排除 `node_modules` / `.git` / `dist` / `.registry` / `public`）。
-2. 匹配前先剥掉行注释与块注释——「照 relay/devices.js `deviceAuthState` 的口径」这类说明文字
-   不是引用，`DOC/*.md` 与 `protocol/*.md` 的散文提及也不算。
-3. 对每个命中逐个查证是不是**真引用**（`require`/`import`/解构），同名但各自定义的常量要能说清
-   两边写的是不同文件（例：`USAGE_CACHE_VERSION` 在扩展里是自己定义的那份）。
-4. 复搜结果写进 `REFACTOR-LOG.md` 附录；**删除单独成一个提交**，便于整体回退。
+1. Corpus must cover `relay/`, `extension/`, `deploy/`, `ui/src/`, `ui/vendor/`, `test/`, `DOC/`, `readyUI/`, and `protocol/` (excluding `node_modules` / `.git` / `dist` / `.registry` / `public`).
+2. Strip line and block comments before matching — prose like "matching `relay/devices.js` `deviceAuthState`" is not a reference, nor are prose mentions in `DOC/*.md` or `protocol/*.md`.
+3. Inspect each hit individually to verify whether it is a **real reference** (`require`/`import`/destructuring); for same-named independent constants, document which distinct file each side writes (e.g., `USAGE_CACHE_VERSION` has its own local definition in the extension).
+4. Record re-search findings in the `REFACTOR-LOG.md` appendix; **land the deletion as a standalone commit** for easy full revert.
 
-已完成的复搜结论见 `REFACTOR-LOG.md`「附录 · 复搜记录」：39 个全部仍然死，名单无需增删。
+Completed re-search results are in `REFACTOR-LOG.md` "Appendix: Re-search Record" — all 39 remain dead, list unchanged.
 
-### 收尾
+### Wrap-up
 
-- 全量 `npm test` 绿 + `npm run sync:protocol -- --check` 绿 + `cd ui && npx tsc -b` 绿。
-- `REFACTOR-LOG.md` 补一条总结：改了哪些文件、行数变化、测试从 2537→? 。
-- 本地 git 提交，不推远端。
+- Full `npm test` green + `npm run sync:protocol -- --check` green + `cd ui && npx tsc -b` green.
+- Append a summary entry to `REFACTOR-LOG.md`: files touched, line-count delta, test count progression from 2537 -> ?.
+- Local git commit only; do not push to remote.
 
 ---
 
-## 3. 每块的通用验证方式
+## 3. Standard Verification per Block
 
-1. **全套**：`npm test`，要求 `# fail 0` 且 `# cancelled 0`（7 个平台 skip 允许）。
-2. **协议副本一致性**：`npm run sync:protocol -- --check`（`test/protocol.test.js` 已覆盖，单独跑用于快速定位）。
-3. **UI 类型**：`cd ui && npx tsc -b --noEmit` 风格的编译检查（`ui/package.json` 的 `build` 第一步就是 `tsc -b`）。
-4. **环检测**：拆分类块跑一次 `relay/` 的 `require` 环扫描（B2.1 起每次都要）。
-5. **定向**：按上表"验证"列先跑相关测试文件，再跑全套。
-6. **回退线**：任一块全套不绿且 30 分钟内修不绿，`git reset --hard` 回退该块，把结论写进 `REFACTOR-LOG.md` 再换思路。
+1. **Full suite**: `npm test`, requiring `# fail 0` and `# cancelled 0` (7 platform skips allowed).
+2. **Protocol copy consistency**: `npm run sync:protocol -- --check` (already covered by `test/protocol.test.js`; run directly for fast diagnosis).
+3. **UI types**: `cd ui && npx tsc -b --noEmit` style type check (step 1 of `ui/package.json`'s `build` is `tsc -b`).
+4. **Cycle detection**: run a `require` cycle scan across `relay/` on every split block (mandatory from B2.1 onward).
+5. **Targeted**: run the relevant tests from the "Verification" column first, then the full suite.
+6. **Rollback line**: if any block leaves the full suite red and cannot be fixed within 30 minutes, `git reset --hard` that block, record the finding in `REFACTOR-LOG.md`, and try another approach.
 
-## 4. 明确不做
+## 4. Explicit Non-Goals
 
-- 不改 `package.json` / `ui/package.json` 的版本号与依赖（`ui/node_modules` 只是把锁文件里已有的包装上，不入库）。
-- 不动 `deploy/`、`deploy/docker/`、`extension/` 的文件构成。
-- 不改协议语义、帧字段、命令名与参数、错误码表。
-- 不推远端。
-- 不改 H1/H2/H3 三项（记录待决）。
+- Do not change versions or dependencies in `package.json` / `ui/package.json` (`ui/node_modules` merely installs packages already locked, untracked).
+- Do not change the file layout of `deploy/`, `deploy/docker/`, or `extension/`.
+- Do not change protocol semantics, frame fields, command names/arguments, or error code tables.
+- Do not push to remote.
+- Do not change H1/H2/H3 (recorded as pending).

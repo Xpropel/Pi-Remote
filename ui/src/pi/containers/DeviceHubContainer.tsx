@@ -11,13 +11,14 @@ import { presetNewSession } from "./NewSessionContainer"
 import { PairingContainer } from "./PairingContainer"
 import { preloadSettingsPage } from "./SettingsRoute"
 import { openPiDialog, PI_UI_IDS, type PiAppProps, type PiContainerProps, type PiVariant } from "./types"
+import { t } from "../../i18n/index.ts"
 
 /**
- * 登录后设备选择中心容器：
- * - 展示中转服务在线态与每台已接入设备的状态卡；
- * - 选中某台设备后记录本标签页已选择（sessionStorage），若该设备已有活跃房间则直入对话，
- *   否则桌面切至新建会话视图（侧栏保留历史会话列表）、手机切至该设备的会话列表页；
- * - 挂载 PairingContainer 与 NoticeContainer，允许在选设备前直接配对新设备或进设置/退出登录。
+ * Post-login device hub container:
+ * - Displays relay online status and status cards for every registered device;
+ * - Selecting a device records tab selection (sessionStorage); jumps straight into chat if it has an active room,
+ *   otherwise opens new-session view on desktop (keeping history in sidebar) or session list page on mobile;
+ * - Mounts PairingContainer and NoticeContainer so users can pair new devices, open settings, or sign out before picking a device.
  */
 export function DeviceHubContainer(props: PiAppProps & { variant: PiVariant; theme?: PiTheme }) {
   const { variant, ...app } = props
@@ -117,7 +118,7 @@ export function DeviceHubContainer(props: PiAppProps & { variant: PiVariant; the
       variant={variant}
       relayHost={host}
       serverName={serverName}
-      relayOnline={relay.status === "已连接"}
+      relayOnline={relay.status === t("Connected")}
       bootKind={boot.kind}
       pairingSupported={relay.canManageDevices}
       cards={cards}

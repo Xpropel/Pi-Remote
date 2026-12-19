@@ -6,10 +6,10 @@ import { DialogStage } from "./_frame"
 export const piScreen: PiScreenMeta = {
   id: "dialog-host-settings",
   area: "c",
-  title: "本机设置（G14，开发屏）",
+  title: "Host settings (G14, dev screen)",
   themes: ["light", "dark"],
-  states: ["加载中", "读取失败 · 重试", "内容很长（截断说明）"],
-  notes: "P5 c 线新做，版式推断（design §2 H：JSON，敏感键 ***，560）。get_settings 的内容是 mock。不进 80 张对图。",
+  states: ["Loading", "Load failed · Retry", "Long content (truncation note)"],
+  notes: "Added in P5 lane c, layout inferred (design §2 H: JSON with sensitive keys masked as ***, 560px). Mock get_settings content. Excluded from 80 screenshot diffs.",
 }
 
 const SETTINGS = {

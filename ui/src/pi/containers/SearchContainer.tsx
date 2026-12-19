@@ -22,8 +22,9 @@ import {
   type BodySearchPage,
 } from "@/shell/searchModel"
 import type { PiContainerProps } from "./types"
+import { t, tpl } from "../../i18n/index.ts"
 
-/** 正文搜索（search_session_bodies，选中设备的各项目并发，relay/bodySearch.ts）的状态；换词或换设备就作废 */
+/** Body search state (search_session_bodies across selected device projects in parallel, relay/bodySearch.ts); invalidated when query or device changes */
 type BodyState =
   | { phase: "idle" }
   | { phase: "searching"; query: string }
@@ -31,9 +32,9 @@ type BodyState =
   | { phase: "error"; query: string; text: string }
 
 const SEARCH_NAV = '[data-pi-sidebar] [data-pi-nav="search"]'
-const PHONE_SEARCH_BTN = `[data-pi-topbar="phone-list"] button[aria-label="${translate("搜索会话")}"]`
+const PHONE_SEARCH_BTN = `[data-pi-topbar="phone-list"] button[aria-label="${translate("Search sessions")}"]`
 
-/** 退出搜索：清掉 ui.search，焦点回"搜索"行（桌面）/ 搜索钮（手机） */
+/** Exit search: clear ui.search and restore focus to the search row (desktop) or search button (phone). */
 function exitSearch(p: PiContainerProps) {
   p.act.setSearch(null)
   const target = p.variant === "phone" ? PHONE_SEARCH_BTN : SEARCH_NAV
@@ -57,13 +58,13 @@ function rowOf(x: PiDeviceListedSession, data: PiSidebarData, now: number): PiSe
 
 const norm = (path: string) => path.replace(/\\/g, "/")
 
-/** search_session_bodies 的回包 → 结果态（形状不对按出错算：宁可不出结果，不呈假数据） */
+/** search_session_bodies reply -> result state (malformed shape counts as error: prefer no results over fake data) */
 function pageState(query: string, data: unknown): BodyState {
   const page = bodySearchPageOf(data)
-  return page ? { phase: "done", query, page } : { phase: "error", query, text: "正文搜索回包形状不对，请重试" }
+  return page ? { phase: "done", query, page } : { phase: "error", query, text: t("Unexpected response format for message search. Please try again") }
 }
 
-/** 失败 → 四种诚实态文案（离线 / 无活动会话 / 超时 / 不支持，searchModel） */
+/** Failure -> four honest states (offline / no active session / timeout / unsupported, searchModel) */
 function errorState(query: string, error: unknown): BodyState {
   return { phase: "error", query, text: bodySearchErrorText(errorCode(error), error instanceof Error ? error.message : "") }
 }
@@ -83,12 +84,12 @@ function SearchNote({ phone, children }: { phone: boolean; children: ReactNode }
 }
 
 /**
- * 搜索会话（plan §7.1 session-search，a 线）：标题过滤在本地做（shell/searchModel.ts 的 searchSessions，所有设备的会话，
- * 顺序同列表：在线在前、再按最近活动）；正文搜索至少 2 个字、点"在正文中搜索"才发 search_session_bodies（relay.searchSessionBodies：
- * 选中设备的在线房间每个项目一个、按房间并发，结果合并去重；没有在线房间才按设备发），四种错误文案、截断说明和部分结果说明照 searchModel；
- * 命中词加粗用 model/highlightMatch.ts（不用底色）。
- * 搜索词在 ui.search（null = 没在搜）。桌面放在侧栏分组区（含搜索框），手机放在列表页正文（搜索框在 SearchTopBar）。
- * 静态态（#/live 对图）按画廊屏的摆法：已经点过"在正文中搜索"（挂载时发一次）。
+ * Search sessions (plan §7.1 session-search, line a): title filtering runs locally (shell/searchModel.ts searchSessions across all devices,
+ * same order as list: online first, then recent activity); body search requires >= 2 chars and clicking "Search in bodies" to send search_session_bodies
+ * (relay.searchSessionBodies: concurrent per online room per project, merged and deduped; falls back to device-level when no room is online),
+ * using searchModel's four error states, truncation note, and partial-results note; matches bolded via model/highlightMatch.ts (no highlight bg).
+ * Query lives in ui.search (null = inactive). Desktop renders inside sidebar groups area (with search box); mobile inside list body (SearchTopBar).
+ * Static mode (#/live matching) mimics gallery layout: triggers body search once on mount.
  */
 export function SearchContainer(props: PiContainerProps) {
   const { relay, ui, act, variant } = props
@@ -121,7 +122,7 @@ export function SearchContainer(props: PiContainerProps) {
   const deviceId = relay.selectedDeviceId
   const deviceName = relay.selectedDevice?.name ?? ""
   const searchBodies = relay.searchSessionBodies
-  // 正文搜索的结果记着它是哪个词、哪台设备的：换词或换设备时直接按"没搜过"算，不能把上一台设备的命中挂在新设备名下（同旧界面 BodySearchSection）
+  // Body search results tag their query and device: changing either resets to unsearched so hits from a previous device never appear under a new one (matches legacy BodySearchSection)
   const [result, setResult] = useState<{ query: string; deviceId: string | null; state: BodyState } | null>(null)
   const ticket = useRef(0)
   const body: BodyState = result && result.query === trimmed && result.deviceId === deviceId ? result.state : { phase: "idle" }
@@ -137,7 +138,7 @@ export function SearchContainer(props: PiContainerProps) {
       if (ticket.current === mine) setResult({ ...key, state: errorState(trimmed, error) })
     }
   }
-  // 静态态（#/live 对图）：画廊屏是"已经点过在正文中搜索"的样子，挂载时发一次
+  // Static mode (#/live visual match): gallery screen shows body search already triggered, so run once on mount
   useEffect(() => {
     if (!isStatic || tooShort) return
     let alive = true
@@ -165,7 +166,7 @@ export function SearchContainer(props: PiContainerProps) {
       open(known)
       return
     }
-    // 不在清单窗口里（清单有 200 上限）：按回包合成一行，走同样的打开路径（同旧界面 openHit）
+    // Outside the 200-item manifest window: synthesize a row from the reply and open through the same path (matches legacy openHit)
     const online = relay.rooms.some((r) => r.id === hit.id && r.online)
     open({
       id: hit.id,
@@ -189,57 +190,53 @@ export function SearchContainer(props: PiContainerProps) {
     const known = data.sessions.find((x) => x.id === hit.id)
     const base = known ? rowOf(known, data, now) : { id: hit.id, title: hit.title, marker: "idle" as const }
     const subtitle = hit.snippets[0]?.text ?? ""
-    return { ...base, subtitle, highlight: highlightPartOf(base.title, trimmed) ?? highlightPartOf(subtitle, trimmed), trailingText: `命中 ${hit.matchCount} 条` }
+    return { ...base, subtitle, highlight: highlightPartOf(base.title, trimmed) ?? highlightPartOf(subtitle, trimmed), trailingText: tpl`${hit.matchCount} results` }
   })
 
   const trigger =
     body.phase === "idle" && !tooShort ? (
       <SearchNote phone={phone}>
-        <ATextButton tone="link" touch={phone} className="-ml-1.5" onClick={() => void run()}>
-          在正文中搜索「{trimmed}」
-        </ATextButton>
+        <ATextButton tone="link" touch={phone} className="-ml-1.5" onClick={() => void run()}>{t("Search in message text “")}{trimmed}{t("”")}</ATextButton>
       </SearchNote>
     ) : null
   const sections: PiSearchSection[] = []
-  if (titleRows.length) sections.push({ key: "title", label: `标题匹配 ${titleRows.length}`, rows: titleRows, note: trigger })
+  if (titleRows.length) sections.push({ key: "title", label: tpl`Title match ${titleRows.length}`, rows: titleRows, note: trigger })
   if (body.phase === "searching") {
     sections.push({
       key: "body",
-      label: `内容匹配${deviceName ? ` · ${deviceName}` : ""}`,
+      label: tpl`Content match ${deviceName ? ` · ${deviceName}` : ""}`,
       rows: [],
       note: (
         <SearchNote phone={phone}>
-          <PiSpinner size={12} tone="muted" label="正在搜索正文" />
-          {deviceName ? `正在 ${deviceName} 上搜索…` : "正在搜索…"}
+          <PiSpinner size={12} tone="muted" label={t("Searching message body")} />
+          {deviceName ? tpl`Searching on ${deviceName}…` : t("Searching…")}
         </SearchNote>
       ),
     })
   } else if (body.phase === "error") {
     sections.push({
       key: "body",
-      label: "内容匹配",
+      label: t("Content match"),
       rows: [],
       note: (
         <SearchNote phone={phone}>
           <span role="alert">{body.text}</span>
-          <ATextButton tone="link" touch={phone} onClick={() => void run()}>
-            重新搜索
-          </ATextButton>
+          <ATextButton tone="link" touch={phone} onClick={() => void run()}>{t("Search again")}</ATextButton>
         </SearchNote>
       ),
     })
   } else if (body.phase === "done") {
     const truncated = body.page.truncated ? bodySearchTruncatedText(body.page) : null
-    // 部分结果（8.1b）：并发搜的项目里有超时 / 失败的，写明是哪个项目（relay/bodySearch.ts 合并时记下）
+    // Partial results (8.1b): list which projects timed out or failed during concurrent search (recorded by relay/bodySearch.ts during merge)
     const partial = bodySearchPartialText(body.page)
     sections.push({
       key: "body",
-      label: `内容匹配 ${bodyRows.length}${deviceName ? ` · ${deviceName}` : ""}`,
+      label: tpl`Content match ${bodyRows.length}${deviceName ? ` · ${deviceName}` : ""}`,
       rows: bodyRows,
       note:
         truncated || partial || bodyRows.length === 0 ? (
           <SearchNote phone={phone}>
-            {bodyRows.length === 0 ? (body.page.results.length ? "正文命中的会话已在上面列出" : `正文里没有找到「${body.query}」`) : null}
+            {bodyRows.length === 0 ? (body.page.results.length ? t("Sessions with body matches are listed above") : tpl`No “${body.query}” found in the message body`) : null}
             {partial ? <span role="status">{partial}</span> : null}
             {truncated ? <span role="status">{truncated}</span> : null}
           </SearchNote>
@@ -261,11 +258,9 @@ export function SearchContainer(props: PiContainerProps) {
         }}
       />
     ) : trimmed ? (
-      // 无结果（design session-search states）："没有匹配的会话" + "清空搜索"；够 2 个字时仍可以去正文里搜
+      // No results (design session-search states): "No matching sessions" + "Clear search"; still allow body search if query >= 2 chars
       <div data-pi-search-empty="" className={cn("flex flex-col items-start gap-1", phone ? "px-2 pt-4" : "px-1.5 pt-3")}>
-        <p className={cn("m-0 text-(--cw-pi-text-secondary)", phone ? "text-[15px] leading-5" : "text-(length:--cw-text-sm) leading-(--cw-leading-sm)")}>
-          没有匹配的会话
-        </p>
+        <p className={cn("m-0 text-(--cw-pi-text-secondary)", phone ? "text-[15px] leading-5" : "text-(length:--cw-text-sm) leading-(--cw-leading-sm)")}>{t("No matching sessions")}</p>
         <div className="-ml-1.5 flex flex-wrap items-center">
           <ATextButton
             tone="link"
@@ -274,13 +269,9 @@ export function SearchContainer(props: PiContainerProps) {
               act.setSearch("")
               requestAnimationFrame(() => document.querySelector<HTMLElement>("[data-pi-search-field] input")?.focus())
             }}
-          >
-            清空搜索
-          </ATextButton>
+          >{t("Clear search")}</ATextButton>
           {!tooShort && body.phase === "idle" ? (
-            <ATextButton tone="link" touch={phone} onClick={() => void run()}>
-              在正文中搜索「{trimmed}」
-            </ATextButton>
+            <ATextButton tone="link" touch={phone} onClick={() => void run()}>{t("Search in message text “")}{trimmed}{t("”")}</ATextButton>
           ) : null}
         </div>
       </div>
@@ -303,7 +294,7 @@ export function SearchContainer(props: PiContainerProps) {
   )
 }
 
-/** 手机列表页搜索态的顶栏：搜索框 + "取消"（同画廊屏 a/session-search 390） */
+/** Mobile list-page search top bar: search input + "Cancel" (matches gallery a/session-search 390) */
 export function SearchTopBar(props: PiContainerProps) {
   const { ui, act } = props
   return (
@@ -319,9 +310,7 @@ export function SearchTopBar(props: PiContainerProps) {
             onClear={() => act.setSearch("")}
             onEscape={() => exitSearch(props)}
           />
-          <ATextButton touch className="text-[16px] text-(--cw-text)" onClick={() => exitSearch(props)}>
-            取消
-          </ATextButton>
+          <ATextButton touch className="text-[16px] text-(--cw-text)" onClick={() => exitSearch(props)}>{t("Cancel")}</ATextButton>
         </>
       }
     />

@@ -1,14 +1,14 @@
-/** a/boot-loading：首次连接（LinkView first），已发 auth、没收到 auth_result / room_list；名册和房间为空。 */
+/** a/boot-loading: initial connect (LinkView first); auth sent, no auth_result / room_list received yet; device roster and rooms are empty. */
 import { MOCK_NOW, type PiLiveFixture } from "../types.ts"
 
 const fixture: PiLiveFixture = {
   id: "boot-loading",
   now: MOCK_NOW,
-  note: "主区「正在连接 relay.example.com…」的 host 来自页面 location，不是 relay 字段。",
+  note: "The host in the main-area \"Connecting to relay.example.com…\" comes from page location, not a relay field.",
   relay: {
     token: "fixture-viewer-token",
     authed: false,
-    status: "连接中",
+    status: "Connecting",
     everConnected: false,
     retryAt: null,
     retryCount: 0,

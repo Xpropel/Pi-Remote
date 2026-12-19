@@ -12,7 +12,7 @@ export function bridgeRoomPayload(bridge: any) {
   const room: any = {
     id: bridge.roomId,
     label: bridge.sessionName || (bridge.cwd ? bridge.cwd.replace(/\\/g, "/").split("/").filter(Boolean).pop() : null) || bridge.roomId,
-    // label 在未命名时是目录名，接收方分不出它是不是会话名：会话名单列（null = 未命名），relay 据此下发 room.name
+    // When unnamed, label falls back to folder name; pass sessionName separately (null = unnamed) so relay sets room.name properly
     sessionName: bridge.sessionName || null,
     cwd: bridge.cwd ? canonicalCwd(bridge.cwd, bridge.platform) : bridge.cwd,
     epoch: bridge.gen,
@@ -44,11 +44,11 @@ export function bridgeRoomPayload(bridge: any) {
   return room;
 }
 
-/** 分支换代：epoch +1 并重新注册（relay reset 存储 → room_registered 回 0 条 → 推全量 seed）。
- *  必须先 bump 再同步：先推快照会被当成"重连补洞"，得到新旧分支并集。 */
+/** Branch epoch bump: increment epoch and re-register (relay resets store -> replies 0 items -> full seed).
+ *  Must bump before syncing; pushing a snapshot first would merge old and new branches. */
 export function bridgeBumpEpoch(bridge: any, reason: string) {
   bridge.gen += 1;
-  log("会话换代 epoch →", bridge.gen, "(", reason, ")");
+  log("Session epoch ->", bridge.gen, "(", reason, ")");
   bridge.requestSync(reason, true);
 }
 
@@ -164,15 +164,15 @@ export function bridgeReconcileDirtyContext(bridge: any, canonical: any[], rawIn
   return overlap > 0 ? [...canonical, ...postSwitch.slice(overlap)] : [...canonical, ...postSwitch];
 }
 
-/** session_start / 换会话后调用：绑定当前会话并对齐镜像。任何异常只能吞掉——
- *  这里抛异常会逃逸进 pi 的事件分发，连累整个扩展 runtime */
+/** Called on session_start / after session switch: bind current session and align mirror. Swallow all exceptions —
+ *  throwing here escapes into pi's event dispatch and breaks the extension runtime. */
 export function bridgeBindSession(bridge: any, ctx: any, opts?: { preserveContextDirty?: boolean }) {
   try {
     bridge.ctx = ctx;
     const sm = ctx?.sessionManager;
     const id = sm?.sessionId || sm?.sessionFile || null;
     if (!id) {
-      log("拿不到 sessionId，跳过绑定");
+      log("Could not obtain sessionId; skipping bind");
       return;
     }
     const previousId = bridge.roomId;
@@ -182,13 +182,13 @@ export function bridgeBindSession(bridge: any, ctx: any, opts?: { preserveContex
     }
     if (changed) {
       bridge.flushPending();
-      // 还在等送达确认的消息属于旧会话：不在这里结案的话，新会话里一条更长的同前缀消息会把它误判成已送达
-      if (bridge.roomId) bridge.abandonDeliveries("目标会话已切换，消息未注入");
-      // 远程待发缓冲不跨会话：旧房间的 pending 记失败并广播，新会话从空队列开始。
-      if (bridge.roomId) bridge.resetRemoteQueueForSession("目标会话已切换，待发消息未注入", "session_switched", bridge.roomId);
+      // Pending deliveries belong to the old session; fail them so a longer prefix match in the new session can't falsely confirm them
+      if (bridge.roomId) bridge.abandonDeliveries("Target session changed; message was not injected");
+      // Remote pending queue does not cross sessions: fail old pending items and start empty
+      if (bridge.roomId) bridge.resetRemoteQueueForSession("Target session changed; pending message was not injected", "session_switched", bridge.roomId);
       bridge.closeActiveShell("session_switched");
       bridge._lastUsagePayload = "";
-      // 审批门的「本会话都允许」只活在本会话内，换会话即清（§4.3）
+      // "Allow for this session" approval entries live only within this session (section 4.3)
       bridge.approvalSessionAllow.clear();
       // Phase 3: remote echoes belong to the old room (its relay-side
       // pending records retire with that room), and a pending migration
@@ -201,21 +201,21 @@ export function bridgeBindSession(bridge: any, ctx: any, opts?: { preserveContex
     const name = (sm && typeof sm.getSessionName === "function" ? sm.getSessionName() : null) || (bridge.pi && typeof bridge.pi.getSessionName === "function" ? bridge.pi.getSessionName() : null) || null;
     bridge.sessionName = name ? String(name) : null;
     bridge.nameDirty = true;
-    log("绑定会话:", bridge.roomId, bridge.sessionName ? `(${bridge.sessionName})` : "");
+    log("Bound session:", bridge.roomId, bridge.sessionName ? `(${bridge.sessionName})` : "");
     bridge.requestSync(changed ? "session_switch" : "bind", true);
     bridge.pushUsage("bind");
-    try { bridge.noteSessionBound(changed, previousId); } catch (err: any) { log("清单上报调度失败:", err?.message); }
-    // dialog tap 在 session_start 后装（宿主此时已 setUIContext）：观察层，本机零感知
-    try { bridge.installDialogTap(); } catch (err: any) { log("dialog tap 安装调度失败:", err?.message); }
-    // ask_user 的 active set 是会话级的：新会话按桥内存里的开关意图重放一次（含同名冲突复查）
+    try { bridge.noteSessionBound(changed, previousId); } catch (err: any) { log("Manifest report scheduling failed:", err?.message); }
+    // Install dialog tap after session_start (host has called setUIContext): observe layer, transparent locally
+    try { bridge.installDialogTap(); } catch (err: any) { log("dialog tap install scheduling failed:", err?.message); }
+    // ask_user active set is session-scoped: replay switch intent and conflict check on each session
     try { bridge.syncAskUserActivation(); } catch {}
   } catch (e: any) {
-    // sessionManager getter 在 runtime 失效时直接抛（assertActive）
-    log("绑定会话失败（runtime 可能已失效，已忽略）:", e?.message);
+    // sessionManager getter throws directly when runtime is stale (assertActive)
+    log("Failed to bind session (runtime may be stale; ignored):", e?.message);
   }
 }
 
-/** 连上后的第一次绑定发全量；之后 session_start / 换会话发增量（旧活动置假）。 */
+/** First bind after connect sends full manifest; subsequent session_start/switches send incremental updates. */
 export function bridgeNoteSessionBound(bridge: any, changed: boolean, previousId: any) {
   if (!deviceIdentity().deviceId) return;
   if (!bridge.connected || !bridge.roomId) return;
@@ -228,7 +228,7 @@ export function bridgeNoteSessionBound(bridge: any, changed: boolean, previousId
   else bridge.enqueueManifest({ ids: [bridge.roomId] });
 }
 
-/** agent_settled：当前活动会话的 updatedAt/messageCount，至少间隔 60s。 */
+/** agent_settled: report active session updatedAt/messageCount, throttled to at least 60s. */
 export function bridgeNoteManifestActivity(bridge: any) {
   if (!deviceIdentity().deviceId || !bridge.connected || !bridge.roomId) return;
   const now = Date.now();
@@ -249,7 +249,7 @@ export function bridgeEnqueueManifest(bridge: any, partial: any) {
   if (partial && partial.activity) cur.activity = true;
   for (const id of (partial && partial.ids) || []) if (id) cur.ids.add(String(id));
   for (const id of (partial && partial.removed) || []) if (id) cur.removed.add(String(id));
-  // 文件级操作（改名/冷 fork）不依赖 SessionManager.list 能扫到目标目录：把刚写的行直接带进增量帧。
+  // File-level ops (rename/cold fork) may touch dirs SessionManager.list doesn't scan: include freshly written rows directly.
   for (const row of (partial && partial.rows) || []) if (row && row.id) cur.rows.push(row);
   bridge.pendingManifest = cur;
   if (bridge.manifestTimer) return;
@@ -278,7 +278,7 @@ export async function bridgeCollectSessions(bridge: any) {
         if (!prev || (row.updatedAt || 0) >= (prev.updatedAt || 0)) merged.set(row.id, row);
       }
     } catch (e: any) {
-      log("SessionManager.list 失败:", cwd, e?.message);
+      log("SessionManager.list failed:", cwd, e?.message);
     }
   }
   if (!ok) return null;
@@ -298,8 +298,7 @@ export function bridgeSyntheticSession(bridge: any, id: any) {
   if (!sid) return null;
   const cached = bridge.indexCache.get(sid);
   if (cached && sid !== String(bridge.roomId)) return cached;
-  // 非活动会话查不到（目录被移出 projects / 文件被删）就**不上报**：
-  // 以前的 messageCount:0 假行会靠 updatedAt=now 覆盖 relay 里准确的那一行
+  // Do not synthesize missing inactive sessions (avoid overwriting accurate relay rows with messageCount:0 / now).
   if (sid !== String(bridge.roomId)) return cached || null;
   let file = "";
   try {
@@ -316,13 +315,12 @@ export function bridgeSyntheticSession(bridge: any, id: any) {
   }, bridge.cwd || "", bridge.platform);
 }
 
-/** 文件时间是基准。只有名字、条数、路径、活动位变了才把时间拨到现在，避免增量的“现在”把随后的全量文件时间盖掉。 */
+/** File mtime is the baseline. Advance updatedAt to now only when name, count, path, active flag, or cwd changed. */
 export function bridgeStampSession(bridge: any, row: any) {
   const id = String(row.id);
   const fileAt = Number(row.updatedAt) || 0;
   const prev = bridge.sentStamp.get(id);
-  // active 由调用方按 this.roomId 判定后传入：原来直接比 row.active，而清单行走到这里时还没有
-  // active 字段（buildSessionManifest 之后才打），比较永远不成立——换会话时旧活动行不会被重新盖时间。
+  // Determine active from roomId because row.active isn't stamped until buildSessionManifest runs.
   const active = !!row.active || String(id) === String(bridge.roomId);
   const changed = !prev || prev.name !== row.name || prev.messageCount !== row.messageCount || prev.path !== row.path || prev.active !== active || prev.cwd !== row.cwd;
   const updatedAt = changed ? Math.max(fileAt, prev ? prev.at + 1 : fileAt) : Math.max(fileAt, prev ? prev.at : 0);
@@ -363,7 +361,7 @@ export async function bridgeFlushManifest(bridge: any) {
     if (listed == null && job.full && !extra.size) {
       if (!bridge._manifestSkipLogged) {
         bridge._manifestSkipLogged = true;
-        log("会话清单读取失败，跳过全量上报");
+        log("Failed to read session list; skipping full manifest report");
       }
       return;
     }
@@ -436,20 +434,20 @@ export async function bridgeFlushManifest(bridge: any) {
     }
     bridge.send(frame, { essential: true });
   } catch (e: any) {
-    log("会话清单上报失败:", e?.message);
+    log("Session manifest report failed:", e?.message);
   }
 }
 
-/** 镜像消息 = 当前分支路径（mirrorMessages）；runtime 失效时 getter 会抛 */
+/** Mirror messages = current branch path (mirrorMessages); getter throws when runtime is stale */
 export function bridgeMirror(bridge: any): any[] | null {
   const sm = bridge.ctx && bridge.ctx.sessionManager;
   if (!sm || typeof sm.getBranch !== "function") return null;
   return mirrorMessages(sm.getBranch() || []);
 }
 
-/** 发起对齐：register=true 走 room_register（绑定/换代/重连），否则走轻量 sync。
- *  relay 回 room_registered {msgCount, firstHash, lastHash} 后由 syncSnapshot 决定发什么。
- *  旧版 relay 不回：超时兜底推全量。 */
+/** Request sync: register=true sends room_register (bind/epoch/reconnect), else lightweight sync.
+ *  After relay replies room_registered {msgCount, firstHash, lastHash}, syncSnapshot decides what to send.
+ *  Older relays that don't reply fall back to a full snapshot after timeout. */
 export function bridgeRequestSync(bridge: any, reason: string, register = false) {
   // Pre-auth calls must not emit room_register/sync either: until
   // auth_result ok the relay has not accepted this connection (the
@@ -462,15 +460,14 @@ export function bridgeRequestSync(bridge: any, reason: string, register = false)
   if (bridge.syncTimer) clearTimeout(bridge.syncTimer);
   bridge.syncTimer = setTimeout(() => {
     bridge.syncTimer = null;
-    log("relay 未回 room_registered，推全量快照（", reason, "）");
+    log("relay did not reply room_registered; pushing full snapshot (", reason, ")");
     bridge.pushSnapshot(reason);
     bridge.pushTaskList();
     bridge.publishRemoteQueue();
   }, bridge.relayV3 ? 5000 : 2500);
 }
 
-/** 去抖的对齐探测：终端 `!cmd`（bashExecution）、回合结束时冲刷的挂起消息都不走 message_end，
- *  只能事后按 hash 对一次 */
+/** Debounced sync probe: terminal `!cmd` (bashExecution) and flushed pending messages skip message_end, so verify by hash afterward. */
 export function bridgeScheduleProbe(bridge: any, ms: number) {
   if (!bridge.relayV3 || !bridge.roomId) return;
   if (bridge.probeTimer) clearTimeout(bridge.probeTimer);
@@ -480,10 +477,9 @@ export function bridgeScheduleProbe(bridge: any, ms: number) {
   }, ms);
 }
 
-/** relay 的存储是否是本机镜像 L 的一段连续区间 [j-n+1, j]。
- *  首尾 hash 都要对上；relay 带了 tailHashes（最近若干条）时整段逐条对上。
- *  只看首尾时，同内容的 custom/摘要会把另一段误认成已同步，补尾部会把中间消息再追加一遍。
- *  常见情况 j = n-1（relay 存的就是前 n 条）；relay 用截断快照 seed 过时区间从中间开始。 */
+/** Check whether relay's stored slice matches a contiguous range [j-n+1, j] of local mirror L.
+ *  Both head and tail hashes must match, plus every hash in tailHashes when provided (prevents duplicate appends on repeated content).
+ *  Usually j = n-1; truncated snapshots start further into L. */
 export function bridgeAlignTail(bridge: any, L: any[], info: any, hashFn: (m: any) => string = hashOf): number {
   const n = Number(info.msgCount) || 0;
   if (n <= 0 || L.length < n || !info.lastHash || !info.firstHash) return -1;
@@ -538,25 +534,24 @@ export function bridgeSyncSnapshot(bridge: any, info: any) {
         : bridge.serializeSnapshot(tail.map((m) => shrinkDeep(m)), { mode: "append", base: { count: n, hash: norm.lastHash } });
       if (payload) {
         bridge.sendRaw(payload.json, { essential: true }, "snapshot");
-        log("镜像补尾部:", tail.length, "条");
+        log("Appended mirror tail:", tail.length, "items");
         return;
       }
     }
-    log("镜像与 relay 不连续（relay", n, "条，本机", L.length, "条），推全量");
+    log("Mirror not contiguous with relay (relay", n, "items, local", L.length, "items); pushing full snapshot");
     bridge.pushSnapshot("realign", L);
   } catch (e: any) {
-    log("镜像对齐失败:", e?.message);
+    log("Mirror sync failed:", e?.message);
   } finally {
-    // 对齐结果是“完全一致/只补尾部”时没有快照帧，但 relay 可能刚重启、内存缓存为空：
-    // 任务清单与远程待发缓冲仍要补一次，否则新观众看不到当前状态。
+    // When sync is already aligned or only appends tail, no snapshot frame is sent; re-push task list and remote queue in case relay restarted.
     try { bridge.pushTaskList(); } catch {}
     try { bridge.publishRemoteQueue(); } catch {}
   }
 }
 
-/** 逐条序列化一次，从尾部往前装到预算为止（O(n)；旧实现每丢一条就整包重新 stringify，O(n²)）。
- *  单条超过 1/4 预算的消息先截断长字符串（头部保留 ⇒ hash 不变）。
- *  allowDrop=false（append）时装不下直接返回 null，由调用方退回全量。 */
+/** Serialize messages once and pack from the tail up to the frame budget (O(n)).
+ *  Strings in any single message exceeding 1/4 budget are truncated (keeping head so hash stays unchanged).
+ *  When allowDrop=false (append), return null if it doesn't fit so caller falls back to full snapshot. */
 export function bridgeSerializeSnapshot(bridge: any, msgs: any[], extra: any, allowDrop = false, roomId?: string, preEnveloped = false): { json: string; dropped: number } | null {
   const budget = FRAME_MAX_BYTES - 64 * 1024;
   const parts: string[] = new Array(msgs.length);
@@ -566,7 +561,7 @@ export function bridgeSerializeSnapshot(bridge: any, msgs: any[], extra: any, al
     try {
       s = JSON.stringify(msgs[i]);
     } catch {
-      s = JSON.stringify({ role: msgs[i] && msgs[i].role, timestamp: msgs[i] && msgs[i].timestamp, content: [{ type: "text", text: "[消息无法序列化]" }] });
+      s = JSON.stringify({ role: msgs[i] && msgs[i].role, timestamp: msgs[i] && msgs[i].timestamp, content: [{ type: "text", text: "[message cannot be serialized]" }] });
     }
     // Pre-enveloped items (Phase 3) skip the oversize string truncation:
     // truncating a ciphertext string would corrupt the envelope. Size
@@ -592,8 +587,8 @@ export function bridgeSerializeSnapshot(bridge: any, msgs: any[], extra: any, al
   return { json, dropped };
 }
 
-/** 全量快照：relay 用 seedOrMerge 判断续传还是换代。超预算从头部丢最旧消息并标记 truncated。
- *  roomId 缺省用当前房间；resend_snapshot 以帧里的 room 为准。 */
+/** Full snapshot: relay uses seedOrMerge to decide resume vs generation replace. Drops oldest messages when over budget.
+ *  Defaults to current room; resend_snapshot passes the room from the frame. */
 export function bridgePushSnapshot(bridge: any, reason: string, pre?: any[], roomId?: string) {
   try {
     const room = roomId || bridge.roomId;
@@ -607,7 +602,7 @@ export function bridgePushSnapshot(bridge: any, reason: string, pre?: any[], roo
     // encrypted relay generation. Withhold it loudly -- the same stop
     // as the crypto_required snapshot refusal below.
     if (bridge.keyStaleRooms.has(room)) {
-      log("错误：房间", room, "处于 key_stale（当前 ACK 解不开既有包裹），快照未发送（不会回退明文快照）");
+      log("Error: room", room, "is in key_stale (current ACK cannot open existing wrap); snapshot withheld (will not fall back to plaintext)");
       return;
     }
     const L = pre || bridge.mirror();
@@ -619,7 +614,7 @@ export function bridgePushSnapshot(bridge: any, reason: string, pre?: any[], roo
     const enc = room === bridge.roomId ? bridge.encEntry(room) : null;
     if (enc) {
       if (bridge.encWriteRejected) {
-        log("错误：relay 已以 crypto_required 拒绝本房的加密写入，快照未发送（不会回退明文快照）");
+        log("Error: relay rejected encrypted write for this room with crypto_required; snapshot withheld (will not fall back to plaintext)");
         return;
       }
       const envs = L.map((m) => sealBody(enc.rck, shrinkImagesWithBudget(m)));
@@ -632,7 +627,7 @@ export function bridgePushSnapshot(bridge: any, reason: string, pre?: any[], roo
       const out = bridge.serializeSnapshot(envs, extra, true, room, true);
       if (!out) return;
       if (out.dropped) {
-        log("加密快照超预算，已从头部丢弃最旧", out.dropped, "条，剩余", envs.length - out.dropped, "条");
+        log("Encrypted snapshot exceeded budget; dropped", out.dropped, "oldest items,", envs.length - out.dropped, "remaining");
         // A truncated seed cannot carry a truthful full-history trailer:
         // if the relay verified against it and deleted the plaintext
         // generation, the dropped head would be lost. The trailer was
@@ -640,28 +635,27 @@ export function bridgePushSnapshot(bridge: any, reason: string, pre?: any[], roo
         // not-verifiable from this seed instead -- the relay sees a
         // trailer whose msgCount exceeds the records in hand and must
         // keep both generations (its verify step compares counts).
-        if (migrating) log("警告：迁移种子被截断，校验尾的 msgCount 大于本帧实际条数，relay 应保留双世代、本次迁移不会完成删除明文");
+        if (migrating) log("Warning: migration seed was truncated; trailer msgCount exceeds items in this frame, so relay should keep both generations and not delete plaintext");
       }
       bridge.sendRaw(out.json, { essential: true }, "snapshot");
-      log("推全量加密快照（", reason, "）:", envs.length - out.dropped, "条");
+      log("Pushed full encrypted snapshot (", reason, "):", envs.length - out.dropped, "items");
       return;
     }
     const out = bridge.serializeSnapshot(L.map((m) => shrinkDeep(m)), {}, true, room);
     if (!out) return;
-    if (out.dropped) log("快照超预算，已从头部丢弃最旧", out.dropped, "条，剩余", L.length - out.dropped, "条");
+    if (out.dropped) log("Snapshot exceeded budget; dropped", out.dropped, "oldest items,", L.length - out.dropped, "remaining");
     bridge.sendRaw(out.json, { essential: true }, "snapshot");
-    log("推全量快照（", reason, "）:", L.length - out.dropped, "条");
+    log("Pushed full snapshot (", reason, "):", L.length - out.dropped, "items");
   } catch (e: any) {
-    // sessionManager getter 在 runtime 失效时直接抛（assertActive）
-    log("快照失败:", e?.message);
+    // sessionManager getter throws directly when runtime is stale (assertActive)
+    log("Snapshot failed:", e?.message);
   }
 }
 
 /**
- * pi 1.0.2 扩展钩子 → 网页已在听的 compaction_start / compaction_end。
- * 返回 true 表示已处理。不是这三条钩子（还没进入压缩）返回 false，不发这两帧。
- * session_before_compact 的原事件含 branchEntries / signal / preparation，不上线。
- * session_compact 不带 compactionEntry，结束帧仍走 forward 里原来的 requestSync("compaction")。
+ * Translate pi 1.0.2 extension hooks into compaction_start / compaction_end frames expected by web clients.
+ * Returns true if handled. Raw session_before_compact carries branchEntries / signal / preparation and is never sent.
+ * session_compact omits compactionEntry, so completion still syncs via requestSync("compaction") in forward.
  */
 export function bridgeTranslateCompactionHook(bridge: any, event: any): boolean {
   const t = event.type;
@@ -696,70 +690,66 @@ export function bridgeTranslateCompactionHook(bridge: any, event: any): boolean 
   return false;
 }
 
-/** 事件转发：事件一个不少、顺序不变；载荷经 projectEvent 投影、流式 delta 经 emitEvent 合并
- *  （见 FORWARD_EVENTS 注释）。任何异常只记录不抛出——抛进 pi 事件循环会让扩展 runtime 失效。
- *  translate=false 时不再把扩展压缩钩子翻成网页帧（避免 session_compact_failed 递归）。 */
+/** Event forwarding: preserves every event in order; payloads go through projectEvent and deltas coalesce via emitEvent.
+ *  Never throws into pi's event loop. translate=false avoids recursion from session_compact_failed. */
 export function bridgeForward(bridge: any, event: any, translate = true) {
   if (!event || !bridge.roomId) return;
-  // 先于本帧发出队列变化：pi 自己也是先改队列再发 message_start。queue_update 不再进来，避免递归。
+  // Emit queue changes before this frame (matching pi's ordering). Skip queue_update to prevent recursion.
   if (event.type !== "queue_update") {
-    try { bridge.syncOutboundQueue(event); } catch (e: any) { log("待发队列更新失败:", event.type, e?.message); }
+    try { bridge.syncOutboundQueue(event); } catch (e: any) { log("Outbound queue update failed:", event.type, e?.message); }
   }
   if (translate && bridge.translateCompactionHook(event)) return;
   const t = event.type;
   if (t === "before_agent_start" || t === "agent_start") bridge.turnStopped = false;
-  // dialog tap 自检/自愈：只看原始事件的 kind（投影后字段不够），处理在投影之前
+  // dialog tap self-check/self-heal inspects raw event kind before projection
   if (t === "ui_prompt_start") { try { bridge.noteUiPromptSignal(event); } catch {} }
-  // isCompacting 官方字段：压缩期间 get_state 要能反映（rpc-commands.md §get_state）
-  // pi 1.0.2 扩展面先把 session_before_compact / session_compact 翻译成这两帧，再走这里。
+  // Official isCompacting flag for get_state (rpc-commands.md §get_state)
   if (t === "compaction_start") bridge.compacting = true;
   else if (t === "compaction_end") bridge.compacting = false;
-  // 本地生命周期事件只服务于扩展自身（绑房/收尾/信任判定），不占远端流量
+  // Internal lifecycle events stay local and do not occupy wire traffic
   if (INTERNAL_EVENTS.has(t)) return;
   bridge.trackDelivery(event);
   let ev: any;
   try {
-    // 通知钩子走白名单投影（不透原始对象，防敏感/不可序列化字段外泄）
+    // Notify hooks use allowlist projection to prevent leaking sensitive or non-serializable fields
     ev = NOTIFY_PROJECTED.has(t) ? projectNotifyEvent(event) : projectEvent(event);
   } catch (e: any) {
-    log("事件投影失败（已跳过）:", t, e?.message);
+    log("Event projection failed (skipped):", t, e?.message);
     return;
   }
   if (ev && bridge.turnStopped && stoppedMarkable(ev)) ev = { ...ev, stopped: true };
-  // 实时 message_end：投影里的 omit 图片此刻还没有 entryId（pi 尚未 appendMessage）。
-  // 先挂起这一帧，等持久化后回读 branch/leaf 拿到真实条目；等待期间的后续事件进入队列。
+  // Live message_end with omitted image lacks entryId until appendMessage finishes; pause frame and queue followers.
   const waitingAddress = !!ev && t === "message_end" && bridge.beginImageAddressWait(event, ev);
   if (ev && !waitingAddress) bridge.emitEvent(ev);
-  // 本机中断（终端 Esc 等）不经扩展：助手消息落成 aborted 就是停止，之后的余波同样按停止处理
+  // Local abort (e.g. terminal Esc): an aborted assistant message marks the turn stopped for trailing events.
   if (t === "message_end" && event.message && event.message.role === "assistant" && event.message.stopReason === "aborted") {
     bridge.noteTurnStopped("local");
   }
-  // entry_appended 自带真实条目：如果正好是挂起的那条，立刻补地址并放行。
+  // entry_appended carries the persisted entry: attach image address and release if matching.
   if (t === "entry_appended") bridge.tryResolveImageAddress(event.entry);
-  // 任务清单是扩展侧派生状态，不在 pi 的 wire 事件里：tool 结束与 plan entry 落盘时各补一帧
+  // Task list is derived extension state: emit on tool completion and plan entry append
   if (t === "tool_execution_end") {
     bridge.pushTaskListFromTool(event);
     try { bridgeInvalidateFileCacheForTool(bridge, event); } catch {}
   }
   else if (t === "entry_appended") bridge.pushTaskListFromEntry(event.entry);
-  // 助手回复完成时，异步将回复里引用的小文件预上传到中转 5 分钟临时内存缓存（不阻塞对话流）
+  // Asynchronously prefetch small files referenced in assistant replies to the relay's 5-min temporary cache
   if (t === "message_end" && event.message && event.message.role === "assistant") {
     try { bridgePrefetchMessageFiles(bridge, event.message); } catch {}
   }
-  // 压缩（手动/阈值/溢出）只在分支末尾追加一条 compaction 条目：镜像是整条分支，
-  // 补上这条 compactionSummary 即可，不需要换代清库
+  // Compaction only appends a compaction entry: sync tail without epoch bump
   if (t === "compaction_end" && !event.aborted) bridge.requestSync("compaction");
-  // 终端 /tree 换了活动分支：内容整体换掉，必须换代
+  // Terminal /tree switched the active branch: bump epoch to replace full contents
   else if (t === "session_tree") bridge.bumpEpoch("session_tree");
-  // 终端 `!cmd` 的 bashExecution 消息不发 message_end，执行完才落盘
+  // Terminal `!cmd` bashExecution skips message_end and persists on completion
   else if (t === "user_bash") bridge.scheduleProbe(2000);
   else if (t === "bash_execution_update") bridge.scheduleProbe(1500);
-  // 终端 footer 的实时用量：一条回复结束/压缩结束都会改变累计值
+  // Update live usage totals after assistant message or compaction
   if (t === "compaction_end" || (t === "message_end" && event.message && event.message.role === "assistant")) bridge.pushUsage();
   if (t === "session_info_changed") {
     bridge.sessionName = event.name ? String(event.name) : null;
     bridge.nameDirty = true;
-    // 改名只需要更新房间标题：发轻量 room_label，不做整包 room_register（少一次重注册+广播）
+    // Rename only needs lightweight room_label rather than full room_register
     // Pre-auth the label send waits: the name rides the next room_register
     // payload anyway (onAuthSuccess re-registers with the current name).
     if (bridge.roomId && bridge.authed) {
@@ -768,13 +758,13 @@ export function bridgeForward(bridge: any, event: any, translate = true) {
     }
     if (bridge.roomId) bridge.enqueueManifest({ ids: [bridge.roomId] });
   }
-  // 远程缓冲的回合边界：turn_end 放行 steer；agent_settled 再放行 follow_up。
-  // 放在事件发出之后注入，sendUserMessage 同步触发的新事件不会插到边界事件前面。
+  // Remote queue turn boundaries: turn_end flushes steer; agent_settled also flushes follow_up.
+  // Inject after emitting the boundary event so synchronous events from sendUserMessage stay ordered after it.
   if (t === "turn_end" || t === "agent_settled") {
     try {
       bridge.flushRemoteQueue(t === "turn_end" ? "turn_end" : "settled");
     } catch (e: any) {
-      log("远程待发注入失败:", e?.message);
+      log("Remote queue injection failed:", e?.message);
     }
   }
 }
@@ -797,8 +787,8 @@ export function bridgeIsIdleNow(bridge: any): boolean {
   return !bridge.busy;
 }
 
-/** 用户停止了这一轮：立刻发 turn_stopped（赶在 pi 的收尾余波之前），之后的收尾事件由 forward 打 stopped 标。
- *  远端停止在空闲时不算（没有可停的回合）；本机 aborted 已经是停止的证据，不再看空闲。 */
+/** User stopped this turn: emit turn_stopped immediately before pi's trailing events, which forward marks stopped:true.
+ *  Remote stop while idle is ignored (nothing running); local abort is already evidence of a stop. */
 export function bridgeNoteTurnStopped(bridge: any, source: "remote" | "local") {
   if (bridge.turnStopped) return;
   if (source === "remote" && bridge.isIdleNow()) return;
@@ -806,11 +796,11 @@ export function bridgeNoteTurnStopped(bridge: any, source: "remote" | "local") {
   if (bridge.roomId) bridge.emitEvent({ type: "turn_stopped", source, at: Date.now() });
 }
 
-/** 可重试的鉴权失败：关掉这条 socket，按当前退避另起一条。
- *  只有协议码表/relay 明确标了 retryable 才走这里；设备撤销、token 错等仍永久停连。 */
+/** Retryable auth failure: close this socket and reconnect using current backoff.
+ *  Only retry when explicitly marked retryable by relay/protocol table; revocation or bad tokens still halt permanently. */
 export function bridgeRetryAuthLater(bridge: any, code: string, error: any) {
   const wait = bridge.backoff;
-  log("relay 鉴权暂时失败（可重试），按退避重连:", code || "(no code)", error || "", Math.round(wait / 1000) + "s 后");
+  log("Relay auth temporarily failed (retryable); reconnecting with backoff:", code || "(no code)", error || "", "in " + Math.round(wait / 1000) + "s");
   const ws = bridge.ws;
   bridge.socketGone();
   bridge.detachSocket(ws);
@@ -820,7 +810,7 @@ export function bridgeRetryAuthLater(bridge: any, code: string, error: any) {
   bridge.scheduleReconnect();
 }
 
-/** P10：执行一次使用活动刷新（串行合并；扫描失败回空快照；只上聚合计数） */
+/** P10: run a usage refresh (serialized; returns empty snapshot on scan failure; aggregate counts only). */
 export function bridgeRefreshUsage(bridge: any, msg: any): Promise<any> {
   const requestId = typeof msg?.requestId === "string" ? msg.requestId : "";
   const deviceId = String((process.env.PI_REMOTE_DEVICE_ID || "").trim());
@@ -830,12 +820,12 @@ export function bridgeRefreshUsage(bridge: any, msg: any): Promise<any> {
       const result = await usageScanSnapshot({ deviceId: deviceId || undefined });
       snapshot = result && result.snapshot;
     } catch (e: any) {
-      log("usage 刷新失败（回空快照）:", e?.message);
+      log("Usage refresh failed (returning empty snapshot):", e?.message);
     }
     if (!bridge.authed || !bridge.connected) return;
     if (!snapshot) snapshot = usageEmptySnapshot({ deviceId: deviceId || undefined });
-    try { bridge.send({ type: "usage_snapshot", deviceId, requestId, snapshot }); } catch (e: any) { log("usage_snapshot 发送失败:", e?.message); }
-  }).catch((e: any) => { log("usage 刷新队列异常:", e?.message); });
+    try { bridge.send({ type: "usage_snapshot", deviceId, requestId, snapshot }); } catch (e: any) { log("Failed to send usage_snapshot:", e?.message); }
+  }).catch((e: any) => { log("Usage refresh queue error:", e?.message); });
   return bridge.usageQueue;
 }
 
@@ -871,7 +861,7 @@ export function bridgeHandle(bridge: any, msg: any) {
     if (!msg.ok) {
       const code = typeof msg.code === "string" ? msg.code : "";
       const known = !!code && Object.prototype.hasOwnProperty.call(PROTOCOL.errors, code);
-      // relay 显式带 retryable 时以它为准；旧 relay 只带 code 时查协议码表。
+      // Prefer explicit retryable flag from relay; fall back to protocol table for older relays.
       const retryable = typeof msg.retryable === "boolean"
         ? msg.retryable
         : !!(known && (PROTOCOL.errors as any)[code].retryable);
@@ -881,44 +871,41 @@ export function bridgeHandle(bridge: any, msg: any) {
       }
       bridge.authFailed = true;
       const hint = msg.code === "device_revoked" || msg.code === "device_mismatch"
-        ? "（停止重连：在网页上生成配对码，本机运行 attach --pair 重新配对后重启 pi）"
-        : "（停止重连：改 .env 的 PI_REMOTE_TOKEN 或重新配对后重启 pi）";
-      log("relay 鉴权失败:", msg.code || "", msg.error, hint);
+        ? "(stopped reconnecting: generate a pairing code on the web, run attach --pair on this host, then restart pi)"
+        : "(stopped reconnecting: fix PI_REMOTE_TOKEN in .env or re-pair, then restart pi)";
+      log("Relay auth failed:", msg.code || "", msg.error, hint);
       try { bridge.ws && bridge.ws.close(4001, "auth failed"); } catch {}
       return;
     }
-    // 认证成功才重置退避：握手成功本身不代表对端可用（可能马上断开）。
+    // Reset backoff only after auth succeeds (handshake alone doesn't prove peer health).
     bridge.authFailed = false;
     bridge.backoff = RECONNECT_MIN;
     bridge.applyRelayCaps(msg);
-    // 加密阶段 1：本机持有设备钥且 relay 按钥接受（auth:"key"）才走 ACK 自持逻辑；
-    // relay 没走钥鉴权（旧 relay 按令牌登录）只记一行——本次连接就是令牌连接，不补降级动作。
+    // Encryption phase 1: enable ACK custody logic only when we hold a device key and relay accepted key auth (auth:"key").
     if (bridge.deviceKey) {
       if (bridge.relayAuth === "key") bridge.noteKeyAuthed(msg);
-      else log("本机持有设备钥，但 relay 未走钥鉴权（auth=" + (bridge.relayAuth || "null") + "），按令牌连接运行，ACK 逻辑不启用");
+      else log("Device key is loaded, but relay did not use key auth (auth=" + (bridge.relayAuth || "null") + "); running as token connection without ACK logic");
     }
     bridge.onAuthSuccess();
     return;
   }
   if (msg.type === "auth_challenge") {
-    // 加密阶段 1（§3.3）：relay 对钥 auth 的挑战。用 DIK 对域分隔输入签名回 auth_response，
-    // 仍走既有 15 秒鉴权截止（armAuthDeadline 在 onopen 已挂），不另设预算。
-    // 签不出/材料不合口径就不作答——绝不改走令牌重发 auth（relay 拒降级，桥也不自作主张），
-    // 本次连接等截止关闭即失败，日志写清。
+    // Encryption phase 1 (section 3.3): relay challenge for key auth. Sign domain-separated input with DIK within the existing 15s auth deadline.
+    // Never fall back to token auth on signing failure; let the auth deadline close the socket.
     if (!bridge.deviceKey || !bridge.pendingClientNonce) {
-      log("收到 auth_challenge 但本机不在钥模式，忽略（不作答）");
+      log("Received auth_challenge while not in key mode; ignored (no reply)");
       return;
     }
     const sig = signAuthChallenge(bridge.deviceKey, msg.nonce, bridge.pendingClientNonce);
     if (!sig) {
-      log("auth_challenge 材料不合口径或签名失败，本次连接不作答（等待鉴权截止关闭）");
+      log("Invalid auth_challenge material or signing failed; not replying (waiting for auth deadline)");
       return;
     }
     bridge.send({ type: "auth_response", sig }, { essential: true });
     return;
   }
   if (msg.type === "content_key_grant") {
-    // 加密阶段 1（§3.2）：在线持钥端经 relay 透传来的 ACK 交付，解包后存回钥文件自持。
+    // Encryption phase 1 (section 3.2): ACK grant relayed from an online key holder; unwrap and save to key file.
     bridge.acceptContentKeyGrant(msg);
     return;
   }
@@ -937,7 +924,7 @@ export function bridgeHandle(bridge: any, msg: any) {
     const room = typeof msg.room === "string" ? msg.room : "";
     if (bridge.migrationPending && room === bridge.migrationPending.roomId) {
       if (msg.ok) {
-        log("房间", room, "存量迁移完成：relay 校验通过（msgCount/lastHash 一致），明文世代已删除");
+        log("Room", room, "migration completed: relay verified msgCount/lastHash and deleted plaintext generation");
         bridge.plainHistoryRooms.delete(room);
         bridge.relayEncRooms.add(room);
         bridge.migrationPending = null;
@@ -945,10 +932,10 @@ export function bridgeHandle(bridge: any, msg: any) {
           bridge.closeActiveShell("room_encrypted");
         }
       } else {
-        log("错误：房间", room, "存量迁移校验未通过（", msg.reason || msg.message || "未说明", "），relay 保留双世代，未删除明文；可重入重试");
+        log("Error: room", room, "migration verification failed (", msg.reason || msg.message || "no reason provided", "); relay kept both generations and can retry");
       }
     } else {
-      log("收到 migration_result（room", room + "，ok=" + !!msg.ok + "），当前无待确认的迁移");
+      log("Received migration_result (room", room + ", ok=" + !!msg.ok + "), no migration pending");
     }
     return;
   }
@@ -959,13 +946,13 @@ export function bridgeHandle(bridge: any, msg: any) {
       // room on this connection and say so loudly (design section 4.1
       // version gate + section 7 error vocabulary).
       bridge.encWriteRejected = true;
-      log("错误：relay 以 crypto_required 拒绝加密房间操作（", msg.message || "", "），本连接已停止向该房间发送正文，不会回退明文");
+      log("Error: relay rejected encrypted room operation with crypto_required (", msg.message || "", "); stopping body sends on this connection (no plaintext fallback)");
     }
-    if (msg.code === "device_mismatch") log("relay 拒绝了与设备令牌不符的帧:", msg.message || "");
+    if (msg.code === "device_mismatch") log("Relay rejected frame mismatched with device token:", msg.message || "");
     // key_mismatch is a reconciliation warning (design section 3.5), not an
     // auth failure: warn loudly, never touch the held keys automatically.
     if (msg.code === "key_mismatch") bridge.noteKeyMismatch(msg.message || "");
-    // 旧 relay 不认 room_label：退回整包 room_register，改名照样能同步
+    // Legacy relay doesn't recognize room_label: fall back to full room_register
     if (msg.code === "unknown_type" && /room_label/.test(String(msg.message || ""))) {
       bridge.noRoomLabel = true;
       if (bridge.roomId) bridge.send({ type: "room_register", room: bridge.roomPayload() });
@@ -975,7 +962,7 @@ export function bridgeHandle(bridge: any, msg: any) {
     }
     if (msg.code === "unknown_type" && !bridge._unknownLogged) {
       bridge._unknownLogged = true;
-      log("relay 不支持新帧，清单/窗口功能降级:", msg.message || "");
+      log("Relay does not support new frame; degrading manifest/window features:", msg.message || "");
     }
     return;
   }
@@ -997,8 +984,8 @@ export function bridgeHandle(bridge: any, msg: any) {
     // not ALSO run against this (pre-migration) reply.
     if (bridge.noteRoomCrypto(msg)) return;
     bridge.syncSnapshot(msg);
-    // sync 完成后再重发交回本机仍在开的 dialog（发现 A-5）：排在快照帧之后发出，
-    // 不会被 relay 的清槽/对齐冲掉，等待卡/注意力的断粮到此补齐
+    // After sync completes, republish observe-only frames for dialogs handed back to local (finding A-5)
+    // so they follow the snapshot frame and aren't wiped by relay alignment.
     bridge.republishLocalDialogs();
     // Re-report the full ext_status snapshot once registration has
     // completed. The relay caches it per room and serves it to late
@@ -1012,7 +999,7 @@ export function bridgeHandle(bridge: any, msg: any) {
   }
   if (msg.type === "snapshot_request") {
     if (!bridge.roomId || String(msg.room) !== bridge.roomId) return;
-    log("relay 要求全量快照:", msg.reason || "");
+    log("Relay requested full snapshot:", msg.reason || "");
     bridge.pushSnapshot("snapshot_request");
     bridge.pushTaskList();
     bridge.publishRemoteQueue();
@@ -1021,10 +1008,10 @@ export function bridgeHandle(bridge: any, msg: any) {
   if (msg.type === "resend_snapshot") {
     const room = msg.room != null && msg.room !== "" ? String(msg.room) : bridge.roomId;
     if (!room || (bridge.roomId && String(room) !== String(bridge.roomId))) {
-      log("忽略其他房间的 resend_snapshot:", room);
+      log("Ignoring resend_snapshot for other room:", room);
       return;
     }
-    log("relay 要求重推快照");
+    log("Relay requested snapshot resend");
     bridge.pushSnapshot("resend_snapshot", undefined, String(room));
     bridge.pushTaskList();
     bridge.publishRemoteQueue();
@@ -1033,7 +1020,7 @@ export function bridgeHandle(bridge: any, msg: any) {
   if (msg.type === "ext_status_request") {
     const room = msg.room != null && msg.room !== "" ? String(msg.room) : bridge.roomId;
     if (!room || (bridge.roomId && String(room) !== String(bridge.roomId))) {
-      log("忽略其他房间的 ext_status_request:", room);
+      log("Ignoring ext_status_request for other room:", room);
       return;
     }
     // The relay's per-room cache of this snapshot is empty (cleared on
@@ -1044,55 +1031,54 @@ export function bridgeHandle(bridge: any, msg: any) {
     return;
   }
   if (msg.type === "usage_refresh") {
-    // P10：viewer 打开设置页 → relay 转发。增量扫描后回 usage_snapshot（relay 校验/缓存/分发给 viewer）
+    // P10: viewer opened settings -> relay forwards; scan incrementally and reply usage_snapshot
     bridge.refreshUsage(msg);
     return;
   }
   if (msg.type === "dialog_gate") {
-    // relay 推送的 viewer 在线门控（订阅数 0↔>0 / 桥重连补发）：接管门控第②条的数据来源
+    // Relay-pushed viewer presence gate (subscriber count 0 <-> >0, or re-sent on reconnect)
     const hasViewers = msg.hasViewers === true;
     const flippedOff = bridge.dialogGateHasViewers && !hasViewers;
     bridge.dialogGateHasViewers = hasViewers;
     if (flippedOff) {
-      // viewer 全离场：接管中的 dialog 无人能答、本机也不弹窗——立即交回本机，
-      // 不许干等超时落定（fail-open 红线，发现 A-1；与 socketGone 同路）
+      // All viewers left: release held dialogs back to local immediately instead of waiting for timeout (fail-open invariant)
       try { bridge.releaseAllHeldDialogs("local"); } catch {}
     } else if (hasViewers) {
-      // viewer 进入房间或刷新重连：若有本机等待中的可回收 ask_user 弹窗，立即无缝升级为远程可答卡
+      // Viewer joined/reconnected: promote any waiting reclaimable local ask_user dialog to a remote answerable card
       try { bridge.reclaimLocalDialogs(); } catch {}
     }
     return;
   }
   if (msg.type === "dialog_answer_switch") {
-    // 开关下达（UI→relay→桥）：仅内存持有，默认开（env 可退回关）
+    // Switch update (UI -> relay -> bridge): in-memory only, defaults to on (env can opt out)
     const enabled = msg.enabled === true;
     if (enabled !== bridge.dialogAnswerEnabled) {
       bridge.dialogAnswerEnabled = enabled;
-      log("对话框远程应答接管:", enabled ? "开（仍需 viewer 在线才接管）" : "关");
+      log("Remote dialog answer takeover:", enabled ? "on (requires viewers online)" : "off");
       try { bridge.emitExtStatus(); } catch {}
       if (!enabled) {
-        // 开关关闭：持留 dialog 立即交回本机弹窗，不等超时（fail-open，发现 A-1）
+        // Switch turned off: release held dialogs to local immediately (fail-open)
         try { bridge.releaseAllHeldDialogs("local"); } catch {}
       } else {
-        // 开关开启（含在只读卡上点“开启网页回答”）：把正在本机等待的可回收 ask_user 弹窗当场升级为远程可答
+        // Switch turned on (including clicking "Enable web answering" on a read-only card): promote waiting local ask_user dialogs
         try { bridge.reclaimLocalDialogs(); } catch {}
       }
     }
     return;
   }
   if (msg.type === "ask_user_switch") {
-    // G1 开关下达（与 dialog_answer_switch 同路同纪律）：仅内存持有，重启回默认
+    // G1 switch update (in-memory only, resets to env default on restart)
     bridge.setAskUserEnabled(msg.enabled === true);
     return;
   }
   if (msg.type === "approval_gate_switch") {
-    // G2 开关下达：enabled 必带；tier（high-risk|all-non-readonly|list）与 tools（名单制）可选
+    // G2 switch update: enabled required; tier (high-risk|all-non-readonly|list) and tools optional
     bridge.setApprovalGate({ enabled: msg.enabled === true, tier: msg.tier, tools: msg.tools });
     return;
   }
   if (msg.type === "dialog_answer") {
     if (msg.room && bridge.roomId && String(msg.room) !== bridge.roomId) {
-      // 发往别的会话的答案不落本会话：回 gone 让答题端收回
+      // Answer targeting another session: reply dialog_gone so the caller withdraws it
       if (typeof msg.aid === "string" && msg.aid) {
         try { bridge.send({ type: "dialog_answer_result", aid: msg.aid, dialogId: typeof msg.dialogId === "string" ? msg.dialogId : "", ok: false, code: "dialog_gone" }); } catch {}
       }
@@ -1103,25 +1089,25 @@ export function bridgeHandle(bridge: any, msg: any) {
   }
   if (msg.type === "message") {
     const cid = validCid(msg.cid);
-    // 会话切换窗口内旧房间仍 online，此时注入会送到已离开的会话：报回原房间（relay 路由给它的观众）
+    // Old room may still be online during session switch: report failure back to original room
     if (msg.room && bridge.roomId && String(msg.room) !== bridge.roomId) {
-      log("忽略发往其他会话的注入:", msg.room, "!=", bridge.roomId);
-      bridge.failRemote(msg.enc === 1 ? "" : String(msg.text ?? ""), "目标会话已切换，消息未注入", String(msg.room), cid, "session_switched");
+      log("Ignoring message injection for other session:", msg.room, "!=", bridge.roomId);
+      bridge.failRemote(msg.enc === 1 ? "" : String(msg.text ?? ""), "Target session changed; message was not injected", String(msg.room), cid, "session_switched");
       return;
     }
     if (msg.enc === 1) {
       if (typeof msg.ct !== "string" || !msg.ct) {
-        bridge.failRemote("", "加密消息缺少密文，消息未注入", null, cid, "bad_args");
+        bridge.failRemote("", "Encrypted message is missing ciphertext; message was not injected", null, cid, "bad_args");
         return;
       }
       const enc = bridge.encEntry(bridge.roomId);
       if (!enc) {
-        bridge.failRemote("", "当前房间内容钥未就绪，消息未注入", null, cid, "crypto_required");
+        bridge.failRemote("", "Content key for the current room is not ready; message was not injected", null, cid, "crypto_required");
         return;
       }
       const text = decryptTextCt(enc.rck, msg.ct);
       if (text === null) {
-        bridge.failRemote("", "加密消息解密失败，消息未注入", null, cid, "bad_args");
+        bridge.failRemote("", "Failed to decrypt encrypted message; message was not injected", null, cid, "bad_args");
         return;
       }
       if (typeof msg.h === "string" && msg.h) {
@@ -1129,7 +1115,7 @@ export function bridgeHandle(bridge: any, msg: any) {
         const a = Buffer.from(expectedH, "utf8");
         const b = Buffer.from(msg.h, "utf8");
         if (a.length !== b.length || !crypto.timingSafeEqual(a, b)) {
-          bridge.failRemote("", "加密消息校验失败，消息未注入", null, cid, "bad_args");
+          bridge.failRemote("", "Failed to verify encrypted message; message was not injected", null, cid, "bad_args");
           return;
         }
       }
@@ -1145,7 +1131,7 @@ export function bridgeHandle(bridge: any, msg: any) {
   }
   if (msg.type === "abort") {
     if (msg.room && bridge.roomId && String(msg.room) !== bridge.roomId) {
-      log("忽略发往其他会话的中断:", msg.room, "!=", bridge.roomId);
+      log("Ignoring abort for other session:", msg.room, "!=", bridge.roomId);
       return;
     }
     try {
@@ -1154,17 +1140,17 @@ export function bridgeHandle(bridge: any, msg: any) {
         const snap = bridge.captureAbortQueue();
         const after = () => {
           bridge.handBackAbortedQueue(snap);
-          bridge.failAllPendingRemoteQueue("已停止，待发消息没有送进会话", "aborted");
+          bridge.failAllPendingRemoteQueue("Stopped; pending message was not delivered to the session", "aborted");
         };
         const r = bridge.ctx.abort();
-        if (r && typeof r.then === "function") r.then(after, (e: any) => log("abort 异常:", e?.message));
+        if (r && typeof r.then === "function") r.then(after, (e: any) => log("abort error:", e?.message));
         else after();
-        log("已执行 abort");
+        log("Executed abort");
       } else {
-        log("当前 ctx 无 abort 能力");
+        log("Current ctx has no abort capability");
       }
     } catch (e: any) {
-      log("abort 失败:", e?.message);
+      log("abort failed:", e?.message);
     }
     return;
   }

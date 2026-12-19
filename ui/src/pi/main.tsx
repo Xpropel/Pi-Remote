@@ -1,6 +1,6 @@
 import { StrictMode } from "react"
 import { createRoot } from "react-dom/client"
-// 顺序照 replica 的 src/main.tsx：kit 补充 token → 官方 tokens（同名以官方为准）→ Tailwind + 主题映射 + 基础样式
+// Order matches replica src/main.tsx: local kit tokens -> official tokens (official wins on collision) -> Tailwind + theme map + base styles
 import "./styles/tokens.local.css"
 import "./styles/tokens.css"
 import "./styles/index.css"

@@ -1,14 +1,14 @@
 /**
- * 设置 › `settings_set` 写桥 · React 适配（页面共用；纯逻辑在 settingsWrite.ts）。
+ * Settings > `settings_set` write bridge · React adapters (shared across pages; pure logic in settingsWrite.ts).
  *
- * - `useSettingsDocument`：只读 `get_settings`，保留错误分类（unknown_command / device_offline），
- *   页面据此显示「需更新扩展 / 需设备在线」并保持只读；
- * - `useSettingsWriter`：`relay.runCommand("settings_set", { patch })`，乐观更新 + 失败回滚 +
- *   「已保存，重启 pi 后生效」反馈。写成功后不重新拉 `get_settings`（DOC/76 §2.3）。
- * - 写成功的 applied 落进本地 overlay（`pi_remote_pi_settings_v2.write_overlay`）：运行中的 pi
- *   还读内存旧值时，页面仍显示已写入值；下一次 get_settings 读到新值 / 主机版本变化后自动收敛。
+ * - `useSettingsDocument`: reads `get_settings` only, keeping error classifications (unknown_command / device_offline)
+ *   so pages stay read-only with "update extension / device offline" hints;
+ * - `useSettingsWriter`: `relay.runCommand("settings_set", { patch })` with optimistic update + rollback on failure +
+ *   "saved, restart pi to apply" feedback. Does not refetch `get_settings` after success (DOC/76 §2.3).
+ * - Confirmed writes land in local overlay (`pi_remote_pi_settings_v2.write_overlay`) so the UI still shows written values
+ *   while running pi holds stale in-memory state; converges automatically on next `get_settings` match or host version change.
  *
- * 不写本机偏好（`pi_remote_pi_settings_v2`）；overlay 只存写桥白名单里的设置值，不打印正文 / token。
+ * Never writes local UI prefs (`pi_remote_pi_settings_v2`); overlay only stores whitelisted settings values (no bodies/tokens).
  */
 import { useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore } from "react"
 import { useSettings } from "../SettingsContext.tsx"
@@ -44,11 +44,12 @@ import {
   type SettingsSetSuccess,
   type SettingsWriteFailure,
 } from "./settingsWrite.ts"
+import { t } from "../../../i18n/index.ts"
 
 type Obj = Record<string, unknown>
 
 /* ------------------------------------------------------------------ */
-/* 待重启 overlay 的外部 store（localStorage 持久化 + 同页多 hook 同步） */
+/* External store for pending-restart overlay (localStorage + cross-hook sync) */
 /* ------------------------------------------------------------------ */
 
 let overlayBookCache: SettingsOverlayBook | null = null
@@ -82,18 +83,18 @@ function commitOverlayBook(next: SettingsOverlayBook): void {
   try {
     const storage = overlayStorage()
     if (storage) {
-      // 全部收敛后删除键，而不是留一份空信封。
+      // Delete key once fully converged instead of leaving an empty envelope.
       if (Object.keys(next).length === 0) storage.removeItem(SETTINGS_OVERLAY_STORAGE_KEY)
       else storage.setItem(SETTINGS_OVERLAY_STORAGE_KEY, settingsOverlayEnvelopeOf(next))
     }
   } catch {
-    // 隐私模式 / 配额满：本会话内仍用内存 overlay，不阻断写设备设置。
+    // Private mode / quota exceeded: keep in-memory overlay for this session without blocking writes.
   }
   for (const listener of overlayListeners) listener()
   try {
     if (typeof window !== "undefined") window.dispatchEvent(new CustomEvent("pi-settings-overlay-change"))
   } catch {
-    // 非浏览器/受限环境忽略事件派发
+    // Ignore event dispatch errors in non-browser / restricted environments.
   }
 }
 
@@ -109,7 +110,7 @@ function commitOverlayApplied(target: string, applied: SettingsApplied): void {
 }
 
 /* ------------------------------------------------------------------ */
-/* Pi 重启收敛信号：设置页触发 harness_restart 成功后，对齐状态与提示 */
+/* Pi restart convergence signal: align state & feedback after harness_restart */
 /* ------------------------------------------------------------------ */
 
 let restartEpoch = 0
@@ -128,7 +129,7 @@ function subscribeRestart(listener: () => void): () => void {
   }
 }
 
-/** 清除某个目标键下尚未生效的 overlay（例如 Pi 已完成重启后）。 */
+/** Clear pending overlay for a target key (e.g. after Pi finished restarting). */
 export function clearSettingsOverlayTarget(target: string): void {
   if (!target) return
   const current = overlayBookSnapshot()
@@ -138,7 +139,7 @@ export function clearSettingsOverlayTarget(target: string): void {
   commitOverlayBook(next)
 }
 
-/** 通知所有设置 hook：指定设备上的 Pi 已完成重启，需要重新对齐运行态设置与提示。 */
+/** Notify all settings hooks that Pi restarted on the given device so runtime settings and banners realign. */
 export function notifySettingsPiRestarted(deviceId: string | null | undefined, roomId?: string | null): void {
   const id = (deviceId ?? "").trim()
   const rid = (roomId ?? "").trim()
@@ -154,22 +155,22 @@ export function notifySettingsPiRestarted(deviceId: string | null | undefined, r
   for (const listener of restartListeners) listener()
 }
 
-/** 跨页面查询当前设置目标是否仍有「已写入待重启」的未生效变更。 */
+/** Check across pages whether the active settings target still has pending-restart changes. */
 export function useSettingsPendingRestart(relay: SettingsRelayLike): boolean {
   const target = overlayTargetOf(relay)
   const overlayBook = useSyncExternalStore(subscribeOverlay, overlayBookSnapshot, overlayBookSnapshot)
   return Object.keys(settingsOverlayAppliedOf(overlayBook, target)).length > 0
 }
 
-/** 目标标识：设置文件是设备级全局文件，优先按设备隔离，没设备时退回房间。 */
+/** Target key: settings file is global per device, so key by device first and fall back to room. */
 function overlayTargetOf(relay: SettingsRelayLike): string {
   const deviceId = relay.selectedDeviceId || settingsFallbackDeviceIdOf(relay)
   return settingsOverlayTargetKey({ deviceId, roomId: relay.roomId })
 }
 
 /**
- * 一次 get_settings 读完后收敛 overlay：先按运行中值移除已生效键，
- * 再（有 overlay 时）读主机版本，扩展 / pi 版本变了就整条作废。
+ * Reconcile overlay after a get_settings read: remove keys matching runtime values first,
+ * then (if overlay remains) check host version and clear the whole entry if extension / pi version changed.
  */
 function reconcileOverlayAfterRead(
   target: string,
@@ -201,7 +202,7 @@ function reconcileOverlayAfterRead(
       if (versioned.book !== latest) commitOverlayBook(versioned.book)
     },
     () => {
-      // 旧扩展 / 设备离线：没有版本签名就不做版本清除，overlay 仍按运行中值收敛。
+      // Legacy extension / offline device: skip version clearing; overlay still converges against runtime values.
     },
   )
 }
@@ -217,8 +218,8 @@ export interface SettingsDocumentState {
 }
 
 /**
- * 读当前设备的全局设置。设备离线 / 无可用设备与房间时保持 idle 且不发命令。
- * 换设备 / 换会话 / 手动 reload 都会重跑；卸载后晚到的回包丢弃。
+ * Read global settings for the current device. Stays idle when offline or no device/room is available.
+ * Re-runs on device / session change or manual reload; discards late replies after unmount.
  */
 export function useSettingsDocument(relay: SettingsRelayLike): SettingsDocumentState {
   const relayRef = useRef(relay)
@@ -255,15 +256,15 @@ export function useSettingsDocument(relay: SettingsRelayLike): SettingsDocumentS
             const failure: SettingsWriteFailure = {
               kind: "error",
               code: "bad_response",
-              text: "设置读取失败，暂时只读",
-              detail: "设备回包缺少设置内容",
+              text: t("Failed to read settings. Read-only for now"),
+              detail: t("Device response is missing settings content"),
             }
             setState({ phase: "error", data: undefined, error: failure.text, failure, sig })
             return
           }
           setState({ phase: "ready", data, error: "", failure: null, sig })
-          // 读成功才收敛 overlay；扩展内部读失败（settings:{} + error）不能当成「运行值已变」。
-          // 版本探测走同一条房间命令，与 get_settings / settings_set 命中同一个 pi 进程。
+          // Only reconcile overlay on a clean read; internal read failures (settings:{} + error) don't mean runtime changed.
+          // Version probe uses the same room command so it hits the exact same pi process as get_settings / settings_set.
           if (!settingsReadErrorOf(data)) {
             const resolvedDeviceId = (
               relayRef.current.selectedDeviceId ||
@@ -300,7 +301,7 @@ export function useSettingsDocument(relay: SettingsRelayLike): SettingsDocumentS
   }
 }
 
-/** 宿主组件读取某个布尔设置（合并 get_settings 与待重启 overlay），无需处于 SettingsProvider 内。 */
+/** Read an effective boolean setting (merging get_settings with pending-restart overlay) without requiring SettingsProvider. */
 export function useSettingsEffectiveBool(relay: SettingsRelayLike, path: string): boolean | null {
   const doc = useSettingsDocument(relay)
   const overlayBook = useSyncExternalStore(subscribeOverlay, overlayBookSnapshot, overlayBookSnapshot)
@@ -308,7 +309,7 @@ export function useSettingsEffectiveBool(relay: SettingsRelayLike, path: string)
   return effectiveSettingsBoolOf(doc.data, applied, path)
 }
 
-/** 订阅指定设备（或当前设置目标）最近一次已保存的默认模型；供新会话页与默认兜底即时生效。 */
+/** Subscribe to the latest saved default model for a device (or current target) for immediate effect on new-session page. */
 export function useAppliedDefaultModel(
   relay: SettingsRelayLike,
   deviceId?: string | null,
@@ -335,23 +336,23 @@ export function useAppliedDefaultModel(
   return p && m ? { provider: p, modelId: m, key: `${p}/${m}` } : null
 }
 
-/** 订阅当前设备最近一次已保存的默认模型键值，供新会话页在返回时即时重拉 get_available_models。 */
+/** Subscribe to the latest saved default model key so the new-session page refetches get_available_models on return. */
 export function useAppliedDefaultModelKey(relay: SettingsRelayLike, deviceId?: string | null): string {
   return useAppliedDefaultModel(relay, deviceId)?.key ?? ""
 }
 
 export interface SettingsWriteFeedback {
-  /** 触发保存的控件 id（同一页多组时用来把提示放在对应分组下）。 */
+  /** Control ID that triggered save (places feedback under the matching section). */
   id: string
   tone: "ok" | "warn" | "bad"
   text: string
-  /** 重启说明（可点开看）；仅成功时有。 */
+  /** Expandable restart note; only set on success. */
   hint?: string
-  /** restartReason / 原始错误 message；仅作补充说明。 */
+  /** restartReason / raw error message; supplemental detail only. */
   detail?: string
 }
 
-/** 只取指定控件的反馈；其余分组的提示不在这里重复显示。 */
+/** Pick feedback belonging to the specified control IDs so other groups don't duplicate it. */
 export function settingsFeedbackFor(
   feedback: SettingsWriteFeedback | null,
   ids: readonly string[],
@@ -361,22 +362,22 @@ export function settingsFeedbackFor(
 
 export interface SettingsWriter {
   ready: boolean
-  /** 正在保存的控件 id；非 null 时页面应禁用全部写控件。 */
+  /** Control ID currently saving; pages should disable all write controls while non-null. */
   saving: string | null
   feedback: SettingsWriteFeedback | null
-  /** 已确认写入（含跨页面持久化的 overlay）+ 本次保存中的乐观值；页面读值优先用它。 */
+  /** Confirmed writes (including persisted overlay) + current optimistic values; prefer reading from here. */
   applied: SettingsApplied
-  /** 是否还有已写入但运行中的 pi 尚未生效的键（overlay 非空）。 */
+  /** Whether any written keys have not yet taken effect in running pi (non-empty overlay). */
   pendingRestart: boolean
-  /** 已确认扩展不支持写入：整页保持只读并提示更新。 */
+  /** Confirmed extension does not support writes: keep page read-only with update hint. */
   unsupported: boolean
   canWrite: boolean
   save: (id: string, patch: Obj | null) => Promise<boolean>
 }
 
 /**
- * 写设备设置。`patch` 由 settingsWrite.ts 的映射函数生成；返回是否保存成功。
- * 失败一定回滚乐观值（不会把没写进去的值留在界面上，也不会写进 overlay）。
+ * Write device settings. `patch` comes from settingsWrite.ts mappers; returns whether save succeeded.
+ * Always rolls back optimistic values on failure (never leaves unwritten values in UI or overlay).
  */
 export function useSettingsWriter(relay: SettingsRelayLike): SettingsWriter {
   const { act } = useSettings()
@@ -390,18 +391,18 @@ export function useSettingsWriter(relay: SettingsRelayLike): SettingsWriter {
   const overlayApplied = useMemo(() => settingsOverlayAppliedOf(overlayBook, target), [overlayBook, target])
   const [saving, setSaving] = useState<string | null>(null)
   const [feedback, setFeedback] = useState<SettingsWriteFeedback | null>(null)
-  // 只放本次保存中的乐观值；落盘确认的部分在 overlay（跨页面 / 刷新保留）。
+  // Holds only in-flight optimistic values; confirmed writes live in overlay (persisted across pages / reloads).
   const [optimistic, setOptimistic] = useState<SettingsApplied>({})
   const [unsupported, setUnsupported] = useState(false)
   const [offline, setOffline] = useState(false)
-  // 同一 tick 的连点也要拦住：state 更新要等下一次渲染，不能用 saving 单独兜底。
+  // Guard same-tick double clicks: state updates lag a render, so saving alone isn't enough.
   const busyRef = useRef(false)
   const restartedAt = useSyncExternalStore(subscribeRestart, restartEpochSnapshot, restartEpochSnapshot)
   const prevRestartRef = useRef(restartedAt)
   const applied = useMemo(() => mergeSettingsApplied(overlayApplied, optimistic), [overlayApplied, optimistic])
   const pendingRestart = Object.keys(overlayApplied).length > 0
 
-  // 换设备 / 换会话：上一台的乐观值不能留在这一台；overlay 按目标隔离，无需清。
+  // Device / session switch: drop optimistic state from the previous target; overlay is already scoped by target.
   useEffect(() => {
     setSaving(null)
     setFeedback(null)
@@ -410,7 +411,7 @@ export function useSettingsWriter(relay: SettingsRelayLike): SettingsWriter {
     setOffline(false)
   }, [key])
 
-  // 设置页触发 Pi 重启并成功后，将原本的「待重启」成功提示收敛为「已生效」。
+  // After Pi restarts from settings, upgrade the pending-restart success toast to applied.
   useEffect(() => {
     if (restartedAt === prevRestartRef.current) return
     prevRestartRef.current = restartedAt
@@ -430,7 +431,7 @@ export function useSettingsWriter(relay: SettingsRelayLike): SettingsWriter {
   const save = useCallback(
     async (id: string, patch: Obj | null) => {
       if (!patch || Object.keys(patch).length === 0) {
-        setFeedback({ id, tone: "warn", text: "没有可保存的改动" })
+        setFeedback({ id, tone: "warn", text: t("No changes to save") })
         return false
       }
       if (!ready) {
@@ -439,7 +440,7 @@ export function useSettingsWriter(relay: SettingsRelayLike): SettingsWriter {
       }
       if (saving || busyRef.current) return false
 
-      // 失败 / 结果未知时回到保存前的乐观快照；overlay 只在确认成功后追加。
+      // Restore pre-save snapshot on failure / unknown result; append to overlay only after confirmed success.
       const before = optimistic
       busyRef.current = true
       const optimisticPatch = flattenSettingsPatch(patch)
@@ -453,13 +454,13 @@ export function useSettingsWriter(relay: SettingsRelayLike): SettingsWriter {
         result = settingsSetResultOf(data)
         if (!result) {
           setOptimistic(before)
-          setFeedback({ id, tone: "warn", text: "写入结果无法确认；请重启 pi 后检查设置是否生效" })
-          act.notify("写入结果无法确认，请重启 pi 后检查设置", "warn")
+          setFeedback({ id, tone: "warn", text: t("Unable to confirm write result; restart pi and check whether the settings took effect") })
+          act.notify(t("Unable to confirm write result. Restart pi and check the settings"), "warn")
           return false
         }
-        // 回包没带 applied 但 ok:true 时，以实际发送的 patch 为准（扩展契约总是回 applied）。
+        // If reply omitted applied despite ok:true, fall back to the sent patch (extension contract always returns applied).
         const confirmed = Object.keys(result.applied).length > 0 ? result.applied : optimisticPatch
-        // 先落 overlay 再撤乐观值，避免中间一帧闪回 get_settings 的旧值。
+        // Commit overlay before reverting optimistic state to avoid a single-frame flash back to stale get_settings value.
         commitOverlayApplied(target, confirmed)
         setOptimistic(before)
         setFeedback({
@@ -510,8 +511,8 @@ export function useSettingsWriter(relay: SettingsRelayLike): SettingsWriter {
 }
 
 /**
- * 页面写桥说明：读失败 / 写不支持优先；都没有但 overlay 里还有待重启的键时，
- * 给一句常驻说明（重进页面后不会只剩「看起来已生效」的开关）。
+ * Page write-bridge hint: read failure / unsupported write take priority; otherwise, if overlay has pending-restart keys,
+ * show a persistent note so reopening the page doesn't show switches that only look applied.
  */
 export function readOnlyHintOf(document: SettingsDocumentState, writer: SettingsWriter): string | null {
   const hint = settingsReadOnlyHintOf({
@@ -532,7 +533,7 @@ export interface SettingsCommandState<T = unknown> {
 }
 
 /**
- * 执行一条设置只读命令：优先走当前在线房间，无开放房间时自动回落到选中/在线设备的 attach 通道。
+ * Run a single read-only settings command: prefers active online room, falling back to selected/online device attach channel.
  */
 export function useSettingsCommand<T = unknown>(
   relay: SettingsRelayLike | null | undefined,
@@ -567,7 +568,7 @@ export function useSettingsCommand<T = unknown>(
         },
         (error: unknown) => {
           const message = error instanceof Error ? error.message.trim() : ""
-          if (alive) setState({ phase: "error", data: undefined, error: message || "读取失败", sig })
+          if (alive) setState({ phase: "error", data: undefined, error: message || t("Read failed"), sig })
         },
       )
     return () => {

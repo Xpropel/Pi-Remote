@@ -1,6 +1,6 @@
 /**
- * 设置 › 设备 · 页面级样式（只消费 tokens.css 的 --st-*）。
- * 设备行比标准行高（图标 36 + 两行信息），其余卡片 / 行复用共享组件。
+ * Settings > Devices · page-level styles (consumes only --st-* from tokens.css).
+ * Device rows are taller than standard rows (36px icon + two text lines); other cards/rows reuse shared components.
  */
 
 .settings-device-row {
@@ -92,7 +92,7 @@
   line-height: 1;
 }
 
-/* 动作区里的「已设为默认」：只是说明，不像按钮。 */
+/* "Set as default" status text inside action area: informational only, not styled as a button. */
 .settings-device-default.is-action {
   height: 26px;
   padding: 0 4px;
@@ -111,7 +111,7 @@
   gap: 6px;
 }
 
-/* 设备 / 身份区的动作：紧凑描边按钮（挂在 .settings-root 下才压得过壳的按钮复位）。 */
+/* Device / identity actions: compact outlined buttons (scoped under .settings-root to outrank shell button reset). */
 .settings-root .settings-device-action {
   display: inline-flex;
   align-items: center;
@@ -151,10 +151,10 @@
   background: var(--st-notice-bad-bg);
 }
 
-/* 添加设备行要铺满卡片内宽（负 margin 吃掉卡片 16px 内边距）。
-   外壳的 `.settings-root button`（0,1,1）会重置 margin / padding，单类选择器赢不了；
-   用页面作用域提高优先级，width / margin 一起生效；只把 margin 赢回来而 width 仍
-   用 calc(100% + 32px) 时，行正好铺到卡片边框内缘，不再右溢（VIS-01）。 */
+/* Add-device row spans full card inner width (negative margin cancels 16px card padding).
+   Shell `.settings-root button` (0,1,1) resets margin/padding so a single class loses;
+   page scope raises specificity so width and margin win together and calc(100% + 32px)
+   aligns cleanly inside the card border without overflowing right (VIS-01). */
 .settings-devices .settings-device-add {
   display: flex;
   align-items: center;
@@ -472,7 +472,7 @@
   background: var(--st-text-1);
 }
 
-/* ---------------- 远程控制设备（Pi 远程方）与扫码添加面板 ---------------- */
+/* ---------------- Remote controller devices (Pi remote) & QR add panel ---------------- */
 
 .settings-devices .settings-device-add--divided {
   border-top: 1px solid var(--st-divider);

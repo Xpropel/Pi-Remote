@@ -1,11 +1,11 @@
 /**
- * Tests for v2.2.2 Remote Control Devices ("Pi 远程方") & "添加控制设备" QR share:
+ * Tests for v2.2.2 Remote Control Devices ("Pi Remote") & "Add controller device" QR share:
  *   - relay/controllers.js (UA + client meta parsing, snapshot & counts, LAN detection, tunnel discovery, broadcaster)
  *   - relay/server.js + relay/viewer.js + relay/config.js (live WS multi-controller tracking, controllers_get,
  *     controllers_update push on join/disconnect/setPublicUrl, capability gating for legacy viewers, PI_REMOTE_PUBLIC_URL)
  *   - ui/src/lib/qrEncode.ts (UTF-8 QR matrix & black-on-white SVG generation without hex literals)
  *   - ui/src/relay/controllers.ts (local controller classification, access URL priority, join/app/url payload round-trip)
- *   - Desktop & Mobile DevicesPage two-part layout ("我的设备 + 添加设备" / "远程控制设备 + 添加控制设备") & v2.2.2 version parity
+ *   - Desktop & Mobile DevicesPage two-part layout ("My devices + Add device" / "Remote control devices + Add controller device") & v2.2.2 version parity
  */
 import test from "node:test";
 import assert from "node:assert/strict";
@@ -409,7 +409,7 @@ test("ui/src/relay/controllers.ts classifies devices, prioritizes reachable acce
   });
   assert.equal(pwaPhone.deviceType, "phone");
   assert.equal(pwaPhone.appKind, "pwa");
-  assert.equal(pwaPhone.label, "Android 手机 · PWA");
+  assert.equal(pwaPhone.label, "Android Phone · PWA");
 
   // Access URL option priority: tunnel publicUrl > LAN URL, avoiding 127.0.0.1 when reachable URL exists
   const opts = buildControllerAccessOptions(
@@ -440,7 +440,7 @@ test("ui/src/relay/controllers.ts classifies devices, prioritizes reachable acce
   const joinPayload = buildControllerJoinPayload("https://my-temp.trycloudflare.com", {
     mode: "join",
     viewerToken: token,
-    serverName: "我的工作站",
+    serverName: "My Workstation",
   });
   assert.equal(joinPayload, `https://my-temp.trycloudflare.com/#t=${token}`);
   const parsedJoin = parseRelayInput(joinPayload);
@@ -451,14 +451,14 @@ test("ui/src/relay/controllers.ts classifies devices, prioritizes reachable acce
   const appPayload = buildControllerJoinPayload("https://my-temp.trycloudflare.com", {
     mode: "app",
     viewerToken: token,
-    serverName: "我的工作站",
+    serverName: "My Workstation",
   });
   assert.ok(appPayload.startsWith("pi-remote://connect?"));
   const parsedApp = parseRelayInput(appPayload);
   assert.equal("error" in parsedApp, false);
   assert.equal(parsedApp.wsUrl, "wss://my-temp.trycloudflare.com/");
   assert.equal(parsedApp.token, token);
-  assert.equal(parsedApp.name, "我的工作站");
+  assert.equal(parsedApp.name, "My Workstation");
 
   const urlOnly = buildControllerJoinPayload("https://my-temp.trycloudflare.com?foo=bar#baz", {
     mode: "url",
@@ -469,7 +469,7 @@ test("ui/src/relay/controllers.ts classifies devices, prioritizes reachable acce
   // Payload normalization & legacy fallback
   const normalized = normalizeControllersPayload({
     controllers: [
-      { id: "c1", category: "phone", appKind: "android_app", platform: "android", label: "Android 手机 · App", self: true },
+      { id: "c1", category: "phone", appKind: "android_app", platform: "android", label: "Android Phone · App", self: true },
       { id: "c2", category: "web", appKind: "web", platform: "macos", label: "macOS · Chrome", self: false },
     ],
     access: { publicUrl: "https://my-temp.trycloudflare.com/", lanUrls: ["http://192.168.1.50:7002/"], viewerPort: 7002, serverName: "Lab" },
@@ -499,33 +499,33 @@ test("v2.2.2+ version parity and two-part Devices page structure (Desktop & Mobi
   assert.equal((pbx.match(new RegExp(`MARKETING_VERSION = ${escapedVer};`, "g")) || []).length, 4);
 
   const desktopDevices = fs.readFileSync(path.join(REPO, "ui/src/pi/settings/pages/DevicesPage.tsx"), "utf8");
-  const idxDesktopTop = desktopDevices.indexOf('label="我的设备"');
-  const idxDesktopAddHost = desktopDevices.indexOf("添加设备", idxDesktopTop);
+  const idxDesktopTop = desktopDevices.indexOf('label={t("My devices")}');
+  const idxDesktopAddHost = desktopDevices.indexOf("Add device", idxDesktopTop);
   const idxDesktopRemote = desktopDevices.indexOf("<DesktopRemoteControllersSection", idxDesktopTop);
   const idxDesktopIdentity = desktopDevices.indexOf("<IdentitySection", idxDesktopTop);
   assert.ok(idxDesktopTop >= 0 && idxDesktopAddHost > idxDesktopTop);
   assert.ok(idxDesktopRemote > idxDesktopAddHost && idxDesktopIdentity > idxDesktopRemote);
 
   const mobileDevices = fs.readFileSync(path.join(REPO, "ui/src/pi/settings/mobile/pages/DevicesPage.tsx"), "utf8");
-  const idxMobileTop = mobileDevices.indexOf('label="我的设备"');
-  const idxMobileAddHost = mobileDevices.indexOf("添加设备", idxMobileTop);
+  const idxMobileTop = mobileDevices.indexOf('label={t("My devices")}');
+  const idxMobileAddHost = mobileDevices.indexOf("Add device", idxMobileTop);
   const idxMobileRemote = mobileDevices.indexOf("<MobileRemoteControllersSection", idxMobileTop);
   const idxMobileIdentity = mobileDevices.indexOf("<MobileIdentitySection", idxMobileTop);
   assert.ok(idxMobileTop >= 0 && idxMobileAddHost > idxMobileTop);
   assert.ok(idxMobileRemote > idxMobileAddHost && idxMobileIdentity > idxMobileRemote);
 
   const remoteSection = fs.readFileSync(path.join(REPO, "ui/src/pi/settings/pages/RemoteControllersSection.tsx"), "utf8");
-  assert.ok(remoteSection.includes("远程控制设备"));
-  assert.ok(remoteSection.includes("添加控制设备"));
+  assert.ok(remoteSection.includes("Remote control devices"));
+  assert.ok(remoteSection.includes("Add controller device"));
   assert.ok(remoteSection.includes("qrToSvgDataUrl"));
   assert.ok(remoteSection.includes("renderQrToPngBlob"));
   assert.equal(/#[0-9a-fA-F]{3,8}|rgba?\(/.test(remoteSection), false);
 
-  // Device Center (PiDeviceHub) must also split cleanly into upper Pi hosts ("我的设备" + "添加设备")
-  // and lower Remote Controllers ("远程控制设备" + "添加控制设备" + QR share panel)
+  // Device Center (PiDeviceHub) must also split cleanly into upper Pi hosts ("My devices" + "Add device")
+  // and lower Remote Controllers ("Remote control devices" + "Add controller device" + QR share panel)
   const hubSource = fs.readFileSync(path.join(REPO, "ui/src/components/pi/shell/PiDeviceHub.tsx"), "utf8");
   const idxHubHosts = hubSource.indexOf("data-pi-hub-hosts");
-  const idxHubAdd = hubSource.indexOf("添加设备", idxHubHosts);
+  const idxHubAdd = hubSource.indexOf("Add device", idxHubHosts);
   const idxHubRemote = hubSource.indexOf("<PiDeviceHubRemote", idxHubHosts);
   assert.ok(idxHubHosts >= 0 && idxHubAdd > idxHubHosts && idxHubRemote > idxHubAdd);
   assert.equal(/#[0-9a-fA-F]{3,8}|rgba?\(/.test(hubSource), false);
@@ -533,8 +533,8 @@ test("v2.2.2+ version parity and two-part Devices page structure (Desktop & Mobi
   const hubRemote = fs.readFileSync(path.join(REPO, "ui/src/components/pi/shell/PiDeviceHubRemote.tsx"), "utf8");
   assert.ok(hubRemote.includes("data-pi-hub-remote"));
   assert.ok(hubRemote.includes("data-pi-hub-qr-panel"));
-  assert.ok(hubRemote.includes("远程控制设备"));
-  assert.ok(hubRemote.includes("添加控制设备"));
+  assert.ok(hubRemote.includes("Remote control devices"));
+  assert.ok(hubRemote.includes("Add controller device"));
   assert.ok(hubRemote.includes("qrToSvgDataUrl"));
   assert.ok(hubRemote.includes("renderQrToPngBlob"));
   assert.equal(/#[0-9a-fA-F]{3,8}|rgba?\(/.test(hubRemote), false);

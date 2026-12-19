@@ -23,23 +23,23 @@ import {
   type PiSessionGroup,
 } from "@/components/pi/shared"
 
-/** 会话标题与设备（在 shared mock 里查） */
+/** Session title and device (looked up in shared mock) */
 export function aHead(roomId: string | undefined): { title?: string; platform?: string; device?: PiDevice } {
   const s = roomId ? mockSession(roomId) : undefined
   const device = mockDevice(s?.deviceId)
   return { title: s?.title, platform: device?.platform, device }
 }
 
-/** 左栏 / 手机列表共用的选项（都有默认值：全部设备、MOCK_ATTENTION、已连接） */
+/** Shared options for left sidebar / phone list (defaults: all devices, MOCK_ATTENTION, connected) */
 export interface ASidebarOptions {
   selectedId?: string
   hoverId?: string
   contextId?: string
   groups?: PiSessionGroup[]
-  /** 不传 = MOCK_ATTENTION；桌面有当前会话时再按 piAttentionOnOpen 清掉它的完成 / 出错条目（同 b 的 BFrames） */
+  /** Omitted = MOCK_ATTENTION; on desktop with an active session, clears its done/error entries via piAttentionOnOpen (same as BFrames) */
   attention?: PiAttentionItem[]
   link?: PiLinkSummary
-  /** 替换分组区（搜索结果） */
+  /** Replaces the grouped list body (e.g. search results) */
   sidebarBody?: ReactNode
   loading?: boolean
   listNote?: string
@@ -50,7 +50,7 @@ export interface ASidebarOptions {
 }
 
 export interface ADesktopProps extends ASidebarOptions {
-  /** 不传 = 当前会话（selectedId）的标题 + 设备图标 */
+  /** Omitted = title + device icon for current session (selectedId) */
   topBar?: ReactNode
   statusLine?: ReactNode
   notice?: ReactNode
@@ -59,7 +59,7 @@ export interface ADesktopProps extends ASidebarOptions {
   overlay?: ReactNode
 }
 
-/** 1440：PiDesktopShell + PiSidebar(expanded) + PiTopBar(desktop) */
+/** 1440: PiDesktopShell + PiSidebar(expanded) + PiTopBar(desktop) */
 export function ADesktop({
   selectedId,
   hoverId,
@@ -82,7 +82,7 @@ export function ADesktop({
   overlay,
 }: ADesktopProps) {
   const head = aHead(selectedId)
-  // 进入会话即清掉它的「完成 / 出错」注意力（design §5）；分组行的行首标记与需要处理组用同一份
+  // Opening a session clears its done / error attention items (design §5); row markers and the Needs Attention group share the same list
   const attention = attentionProp ?? piAttentionOnOpen(selectedId, MOCK_ATTENTION)
   return (
     <PiDesktopShell
@@ -116,25 +116,25 @@ export function ADesktop({
   )
 }
 
-/** 主区没有会话时的顶栏：空的 44 高条（不放标题和右端按钮） */
+/** Top bar when main pane has no session: blank 44px bar (no title or trailing actions) */
 export function AEmptyTopBar() {
   return <PiTopBar variant="desktop" showActions={false} />
 }
 
 export interface APhoneListProps extends ASidebarOptions {
-  /** 不传 = 列表页顶栏（PiMark + Pi-Remote，右侧搜索 / 新建） */
+  /** Omitted = phone list top bar (PiMark + Pi-Remote, search / new on the right) */
   topBar?: ReactNode
   statusLine?: ReactNode
   notice?: ReactNode
   sheet?: ReactNode
-  /** 替换整个列表正文（no-devices 的居中块） */
+  /** Replaces the entire list body (centered empty block for no-devices) */
   children?: ReactNode
   contentClassName?: string
-  /** 账户栏：不传 = PiAccountFooter(phone)；null = 不要（搜索态） */
+  /** Account footer: omitted = PiAccountFooter(phone); null = none (search mode) */
   footer?: ReactNode | null
 }
 
-/** 390 列表页：PiPhonePage + PiTopBar(phone-list) + PiSidebar(phone) + PiAccountFooter(phone) */
+/** 390 list page: PiPhonePage + PiTopBar(phone-list) + PiSidebar(phone) + PiAccountFooter(phone) */
 export function APhoneList({
   selectedId,
   hoverId,
@@ -197,7 +197,7 @@ export interface APhoneChatProps {
   dock?: ReactNode
 }
 
-/** 390 对话页：‹ 返回（其他会话的注意力计数）+ 标题 + 设备图标 + …；流贴底；dock 左右 16 */
+/** 390 chat page: < Back (attention count for other sessions) + title + device icon + ...; stream scrolled to bottom; dock padded 16px horizontally */
 export function APhoneChat({ roomId, attention = MOCK_ATTENTION, statusLine, notice, sheet, children, dock }: APhoneChatProps) {
   const head = aHead(roomId)
   return (

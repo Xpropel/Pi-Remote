@@ -1,7 +1,7 @@
-// Pi-Remote 设置页 v2 · 第一阶段框架契约测试（纯 Node，无浏览器）。
-// 守卫：11 页 IA / 桌面几何 / 浅 / 深两套 --st-* token 与侧栏定版 token 同源 / 样式作用域 /
-//       无窗口控制按钮 / ◐◌ 徽标与不可用口径 /
-//       General 页交互与只读状态 / 新 localStorage 键的版本与逐字段校验。
+// Pi-Remote settings v2 · phase 1 framework contract tests (pure Node, no browser).
+// Guards: 11-page IA / desktop geometry / light & dark --st-* tokens sourced from unified sidebar tokens / scoped CSS /
+//         no window traffic-light controls / bridge & reserved badge semantics /
+//         General page wiring & read-only state / new localStorage key versioning and per-field validation.
 import test from "node:test"
 import assert from "node:assert/strict"
 import fs from "node:fs"
@@ -32,9 +32,9 @@ const settingsSourceText = settingsSources.map((file) => fs.readFileSync(file, "
 
 function blockOf(source, selectorStart) {
   const at = source.indexOf(selectorStart)
-  assert.notEqual(at, -1, `缺少选择器：${selectorStart}`)
+  assert.notEqual(at, -1, `missing selector: ${selectorStart}`)
   const open = source.indexOf("{", at)
-  assert.notEqual(open, -1, `${selectorStart} 后没有 {`)
+  assert.notEqual(open, -1, `no '{' after ${selectorStart}`)
   let depth = 0
   for (let i = open; i < source.length; i += 1) {
     if (source[i] === "{") depth += 1
@@ -43,10 +43,10 @@ function blockOf(source, selectorStart) {
       if (depth === 0) return source.slice(open + 1, i)
     }
   }
-  throw new Error(`块未闭合：${selectorStart}`)
+  throw new Error(`unclosed block: ${selectorStart}`)
 }
 
-test("11 页 IA：顺序、文案、图标、分组、使用活动宽列", () => {
+test("11-page IA: order, labels, icons, groups, wide usage column", () => {
   assert.deepEqual([...types.SETTINGS_PAGE_IDS], [
     "general", "model", "approval", "extensions", "appearance", "devices",
     "notifications", "shortcuts", "privacy", "usage", "about",
@@ -54,20 +54,20 @@ test("11 页 IA：顺序、文案、图标、分组、使用活动宽列", () =>
   assert.equal(types.SETTINGS_PAGES.length, 11)
   assert.equal(new Set(types.SETTINGS_PAGE_IDS).size, 11)
   assert.deepEqual(types.SETTINGS_PAGES.map((page) => page.label), [
-    "通用", "模型与会话", "审批与执行", "扩展", "外观", "设备",
-    "通知", "快捷键", "数据与隐私", "使用活动", "关于",
+    "General", "Models & sessions", "Approval & execution", "Extensions", "Appearance", "Device",
+    "Notifications", "Keyboard shortcuts", "Data & privacy", "Usage activity", "About",
   ])
   for (const page of types.SETTINGS_PAGES) {
-    assert.ok(page.icon, `${page.id} 缺图标名`)
-    assert.ok(Object.keys(types.SETTINGS_PAGE_GROUP_LABELS).includes(page.group), `${page.id} 分组不合法`)
+    assert.ok(page.icon, `${page.id} missing icon name`)
+    assert.ok(Object.keys(types.SETTINGS_PAGE_GROUP_LABELS).includes(page.group), `${page.id} invalid group`)
   }
-  assert.equal(types.SETTINGS_PAGE_META.usage.wide, true, "使用活动页例外 880")
+  assert.equal(types.SETTINGS_PAGE_META.usage.wide, true, "usage page uses wide 880 layout")
   assert.deepEqual(types.SETTINGS_PAGES.filter((page) => page.wide).map((page) => page.id), ["usage"])
   assert.equal(types.settingsPageIdOf("usage"), "usage")
   assert.equal(types.settingsPageIdOf("nope"), "general")
 })
 
-test("桌面几何与主题契约：260 / 30 / 15 / 692 / 880，浅 / 深两套", () => {
+test("desktop geometry and theme contract: 260 / 30 / 15 / 692 / 880, light / dark", () => {
   assert.deepEqual(types.SETTINGS_METRICS, {
     railWidth: 260,
     navRowHeight: 30,
@@ -82,7 +82,7 @@ test("桌面几何与主题契约：260 / 30 / 15 / 692 / 880，浅 / 深两套"
   assert.equal(types.settingsThemeOf(null), null)
 })
 
-test("浅 / 深两套 token：选择器齐全、每套 22 个色位、颜色字面值全部来自统一侧栏 token", () => {
+test("light/dark tokens: selectors complete, 22 color slots each, all color literals come from unified sidebar tokens", () => {
   const tokens = stripComments(read("ui/src/pi/settings/tokens.css"))
   const sidebar = stripComments(read("ui/src/pi/sidebar/tokens.css"))
   const required = [
@@ -95,28 +95,28 @@ test("浅 / 深两套 token：选择器齐全、每套 22 个色位、颜色字�
   for (const style of ["cursor"]) {
     for (const theme of types.SETTINGS_THEMES) {
       const self = `[data-pi-settings][data-pi-settings-style="${style}"][data-pi-theme="${theme}"]`
-      // 祖先主题选择器用 :where() 降低特异性（根属性优先）；兼容未降特异性的旧写法。
+      // Ancestor theme selector uses :where() to lower specificity (root attribute wins); stays compatible with legacy form.
       const ancestor = `[data-pi-theme="${theme}"] [data-pi-settings][data-pi-settings-style="${style}"]`
       const ancestorWhere = `:where([data-pi-theme="${theme}"]) [data-pi-settings][data-pi-settings-style="${style}"]`
-      assert.ok(tokens.includes(self), `${style}/${theme} 缺根属性选择器`)
-      assert.ok(tokens.includes(ancestor) || tokens.includes(ancestorWhere), `${style}/${theme} 缺祖先主题选择器`)
+      assert.ok(tokens.includes(self), `${style}/${theme} missing root-attribute selector`)
+      assert.ok(tokens.includes(ancestor) || tokens.includes(ancestorWhere), `${style}/${theme} missing ancestor theme selector`)
       const block = blockOf(tokens, self)
       const missing = required.filter((name) => !block.includes(`${name}:`))
-      assert.deepEqual(missing, [], `${style}/${theme} 缺色位：${missing.join(", ")}`)
-      assert.ok((block.match(COLOR_RE) ?? []).length >= 21, `${style}/${theme} 颜色值不足`)
+      assert.deepEqual(missing, [], `${style}/${theme} missing slots: ${missing.join(", ")}`)
+      assert.ok((block.match(COLOR_RE) ?? []).length >= 21, `${style}/${theme} insufficient color values`)
     }
   }
 
-  // token 层的颜色字面值必须逐字来自统一侧栏定版令牌，禁止设置页另起颜色。
+  // Token-layer color literals must come verbatim from the unified sidebar tokens; no bespoke settings colors allowed.
   const sidebarColors = new Set((sidebar.match(COLOR_RE) ?? []).map(normalizeColor))
   const tokenColors = [...new Set((tokens.match(COLOR_RE) ?? []).map(normalizeColor))]
   const bespoke = tokenColors.filter((color) => !sidebarColors.has(color))
-  assert.deepEqual(bespoke, [], `设置页自造颜色：${bespoke.join(", ")}`)
+  assert.deepEqual(bespoke, [], `bespoke settings colors: ${bespoke.join(", ")}`)
   assert.ok(tokenColors.length >= 20)
 
-  // 组件样式不得出现字面色；只消费语义 token。
+  // Component styles must not hardcode color literals; consume semantic tokens only.
   const css = stripComments(read("ui/src/pi/settings/settings.css"))
-  assert.deepEqual(css.match(COLOR_RE) ?? [], [], "settings.css 不得写死颜色")
+  assert.deepEqual(css.match(COLOR_RE) ?? [], [], "settings.css must not hardcode colors")
   assert.match(tokens, /--st-rail-w:\s*260px/)
   assert.match(tokens, /--st-content-w:\s*692px/)
   assert.match(tokens, /--st-content-w-wide:\s*880px/)
@@ -124,7 +124,7 @@ test("浅 / 深两套 token：选择器齐全、每套 22 个色位、颜色字�
   assert.match(tokens, /--st-nav-icon:\s*15px/)
 })
 
-test("样式全部作用域化；只有页标题 / 分组标题用 display 字体（无衬线）；无窗口控制按钮", () => {
+test("styles are fully scoped; only page/group titles use display font (sans-serif); no window controls", () => {
   const css = stripComments(read("ui/src/pi/settings/settings.css"))
   const rules = [...css.matchAll(/([^{}]+)\{/g)]
     .map((match) => match[1].trim())
@@ -135,28 +135,28 @@ test("样式全部作用域化；只有页标题 / 分组标题用 display 字�
       if (!selector) continue
       assert.ok(
         selector.startsWith("[data-pi-settings]") || selector.startsWith(".settings-root") || selector.startsWith(".settings-"),
-        `未命名空间化的设置页规则：${selector}`,
+        `unscoped settings rule: ${selector}`,
       )
     }
   }
 
   const tokens = stripComments(read("ui/src/pi/settings/tokens.css"))
-  assert.equal((tokens.match(/--st-font-display:/g) ?? []).length, 1, "字体显示 token 只有基础一套")
+  assert.equal((tokens.match(/--st-font-display:/g) ?? []).length, 1, "only one base display font token")
   assert.match(tokens, /--st-font-display:\s*var\(--st-font-sans\)/)
-  assert.doesNotMatch(tokens, /--st-font-serif/, "衬线字体栈随 Claude 皮肤删除")
-  assert.equal((css.match(/font-family:\s*var\(--st-font-display\)/g) ?? []).length, 2, "只有页标题与分组标题可用 display 字体")
+  assert.doesNotMatch(tokens, /--st-font-serif/, "serif stack removed along with Claude skin")
+  assert.equal((css.match(/font-family:\s*var\(--st-font-display\)/g) ?? []).length, 2, "only page and group titles use display font")
   assert.match(css, /\.settings-page-title\s*\{[^}]*font-family:\s*var\(--st-font-display\)/)
   assert.match(css, /\.settings-group-label\s*\{[^}]*font-family:\s*var\(--st-font-display\)/)
-  assert.match(css, /\.settings-rail-title\s*\{[^}]*font-family:\s*var\(--st-font-sans\)/, "左栏标题基础规则保持无衬线")
+  assert.match(css, /\.settings-rail-title\s*\{[^}]*font-family:\s*var\(--st-font-sans\)/, "rail title stays sans-serif")
 
-  // 设计册总则：网页端不放窗口红黄绿控制。
-  assert.doesNotMatch(settingsSourceText, /traffic[-_ ]?light|红绿灯|window-controls?/i)
+  // Spec rule: web client renders no macOS-style window traffic-light controls.
+  assert.doesNotMatch(settingsSourceText, /traffic[-_ ]?light|\u7ea2\u7eff\u706f|window-controls?/i)
 })
 
-test("本机持久化：新键、版本、逐字段校验、坏数据回落、纯函数不污染入参", () => {
+test("local persistence: new key, version, per-field validation, fallback on bad data, pure updates", () => {
   assert.equal(model.SETTINGS_STORAGE_KEY, "pi_remote_pi_settings_v2")
   assert.equal(model.SETTINGS_STORAGE_VERSION, 1)
-  assert.doesNotMatch(settingsSourceText, /pi_remote_pi_prefs|PI_PREFS_KEY/, "不得读写旧偏好键")
+  assert.doesNotMatch(settingsSourceText, /pi_remote_pi_prefs|PI_PREFS_KEY/, "must not read or write legacy pref key")
 
   const defaults = model.DEFAULT_SETTINGS_PREFS
   assert.equal(defaults.startView, "last")
@@ -166,7 +166,7 @@ test("本机持久化：新键、版本、逐字段校验、坏数据回落、�
   assert.equal(defaults.sidebarPersistentSearch, true)
   assert.equal(defaults.speechToText, true)
   assert.equal(defaults.dictationShortcut, "Caps Lock")
-  assert.equal("appearanceStyle" in defaults, false, "界面风格只剩一套，不再存")
+  assert.equal("appearanceStyle" in defaults, false, "only one UI style remains; no longer stored")
   assert.equal(defaults.appearanceTheme, "system")
   assert.equal(defaults.fontSize, "standard")
   assert.equal(defaults.density, "compact")
@@ -183,14 +183,14 @@ test("本机持久化：新键、版本、逐字段校验、坏数据回落、�
   assert.equal(Object.keys(defaults.shortcuts).length, 16)
   assert.equal(defaults.retention, "forever")
   assert.equal(defaults.autoConnectDevice, true)
-  assert.equal(defaults.defaultDeviceId, "", "默认设备初始为空；由设备页「设为默认」写入本机偏好")
+  assert.equal(defaults.defaultDeviceId, "", "defaultDeviceId starts empty until set from Device page")
 
   const before = structuredClone(defaults)
   const next = model.setSettingsPref(defaults, "autoScroll", false)
   assert.equal(next.autoScroll, false)
-  assert.equal(defaults.autoScroll, true, "setSettingsPref 不得原地改入参")
+  assert.equal(defaults.autoScroll, true, "setSettingsPref must not mutate input")
   assert.deepEqual(defaults, before)
-  assert.equal(next.shortcuts.newSession.join(" "), "⌘ N", "改普通偏好不动快捷键")
+  assert.equal(next.shortcuts.newSession.join(" "), "⌘ N", "updating ordinary prefs preserves shortcuts")
 
   const merged = model.mergeSettingsPrefs(next, {
     notifySound: true,
@@ -198,7 +198,7 @@ test("本机持久化：新键、版本、逐字段校验、坏数据回落、�
   })
   assert.equal(merged.notifySound, true)
   assert.deepEqual(merged.shortcuts.newSession, ["Ctrl", "N"])
-  assert.deepEqual(merged.shortcuts.globalSearch, ["⌘", "K"], "快捷键批量改是深合并")
+  assert.deepEqual(merged.shortcuts.globalSearch, ["⌘", "K"], "batch shortcut update deep-merges")
 
   const dirty = model.parseSettingsLocal({
     v: 1,
@@ -218,10 +218,10 @@ test("本机持久化：新键、版本、逐字段校验、坏数据回落、�
   assert.equal(dirty.prefs.fontSize, "standard")
   assert.equal(dirty.prefs.contentWidth, types.SETTINGS_CONTENT_WIDTH_MAX)
   assert.deepEqual(dirty.prefs.shortcuts.newSession, ["Alt", "N"])
-  assert.deepEqual(dirty.prefs.shortcuts.stopGeneration, ["Esc"], "空键位回落默认")
+  assert.deepEqual(dirty.prefs.shortcuts.stopGeneration, ["Esc"], "empty binding falls back to default")
   assert.equal("extraUnknown" in dirty.prefs, false)
 
-  // 老用户存过的界面风格（claude / codex）：同版本照常读入、该字段静默丢掉，强调色与明暗等其余设置原样保留
+  // Legacy appearanceStyle (claude / codex): loads cleanly at same version, silently drops field while keeping accent/theme/etc.
   const legacy = model.parseSettingsLocal({ v: 1, updatedAt: 5, prefs: { appearanceStyle: "claude", accent: "clay", appearanceTheme: "dark", autoScroll: false } })
   assert.equal(legacy.updatedAt, 5)
   assert.equal("appearanceStyle" in legacy.prefs, false)
@@ -229,7 +229,7 @@ test("本机持久化：新键、版本、逐字段校验、坏数据回落、�
 
   const wrongVersion = model.parseSettingsLocal({ v: 99, prefs: { autoScroll: false }, updatedAt: 9 })
   assert.equal(wrongVersion.v, 1)
-  assert.equal(wrongVersion.prefs.autoScroll, true, "版本不符整份回落默认")
+  assert.equal(wrongVersion.prefs.autoScroll, true, "mismatched version resets whole payload to defaults")
   assert.equal(wrongVersion.updatedAt, 0)
   assert.deepEqual(model.parseSettingsLocal("{broken json").prefs, model.createDefaultSettingsPrefs())
 
@@ -253,9 +253,9 @@ test("本机持久化：新键、版本、逐字段校验、坏数据回落、�
   assert.equal(model.saveSettingsLocal(null, next), false)
 })
 
-test("●/◐/◌ 口径：徽标文案、inert 判定、General 页真实接线", () => {
-  assert.equal(types.SETTINGS_STATUS_BADGE.bridge, "需扩展桥")
-  assert.equal(types.SETTINGS_STATUS_BADGE.reserved, "设计预留")
+test("status badge semantics: badge labels, inert detection, General page wiring", () => {
+  assert.equal(types.SETTINGS_STATUS_BADGE.bridge, "Relay bridge required")
+  assert.equal(types.SETTINGS_STATUS_BADGE.reserved, "Reserved for design")
   assert.equal(types.settingsItemInert("bridge"), true)
   assert.equal(types.settingsItemInert("reserved"), true)
   assert.equal(types.settingsItemInert("local"), false)
@@ -276,22 +276,22 @@ test("●/◐/◌ 口径：徽标文案、inert 判定、General 页真实接线
   assert.match(ui, /export function SettingsColorDots/)
   assert.match(ui, /export function SettingsShortcutCapture/)
 
-  // 通用页：投递 ×2 + 图片自动缩小改走 settings_set；连接诊断改走真实 get_host_diag 设备命令。
-  assert.equal((general.match(/status="bridge"/g) ?? []).length, 0, "通用页已全部接入真实读写，不再留 ◐")
-  assert.match(general, /get_host_diag/, "连接诊断需接真实 get_host_diag")
+  // General page: delivery x2 + autoResizeImages use settings_set; connection diagnostics call real get_host_diag command.
+  assert.equal((general.match(/status="bridge"/g) ?? []).length, 0, "General page is fully wired with no bridge badges left")
+  assert.match(general, /get_host_diag/, "connection diagnostics should call get_host_diag")
   assert.match(general, /useSettingsDocument/)
   assert.match(general, /get_settings|settingsSetResultOf|useSettingsWriter/)
   assert.match(general, /steeringModePatch/)
   assert.match(general, /followUpModePatch/)
   assert.match(general, /autoResizeImagesPatch/)
-  assert.doesNotMatch(general, /get_state/, "投递值改读 get_settings，不用当前会话状态冒充")
+  assert.doesNotMatch(general, /get_state/, "delivery modes read from get_settings rather than current session state")
   assert.match(general, /relay\.authed/)
   assert.match(general, /act\.openPairing/)
-  assert.ok((general.match(/act\.setPref\(/g) ?? []).length >= 8, "○ 本机项必须即时写偏好")
+  assert.ok((general.match(/act\.setPref\(/g) ?? []).length >= 8, "local items must persist preferences immediately")
   assert.match(general, /serverDisplayName/)
 })
 
-test("壳与页文件：11 个入口齐、data 标记、内容列宽、返回原会话、统一 barrel", () => {
+test("shell and page files: 11 entries, data attributes, column widths, return to session, unified barrel", () => {
   const shell = read("ui/src/pi/settings/SettingsPage.tsx")
   assert.match(shell, /data-pi-settings=""/)
   assert.match(shell, /data-pi-settings-style="cursor"/)
@@ -317,9 +317,9 @@ test("壳与页文件：11 个入口齐、data 标记、内容列宽、返回原
   }
   for (const [component, id] of Object.entries(pageFiles)) {
     const source = read(`ui/src/pi/settings/pages/${component}.tsx`)
-    assert.match(source, new RegExp(`export function ${component}\\(`), `${component} 缺导出`)
-    assert.ok(source.includes(id), `${component} 缺页 id`)
-    assert.ok(shell.includes(component), `SettingsPage 未挂载 ${component}`)
+    assert.match(source, new RegExp(`export function ${component}\\(`), `${component} missing export`)
+    assert.ok(source.includes(id), `${component} missing page id`)
+    assert.ok(shell.includes(component), `SettingsPage does not mount ${component}`)
   }
 
   const barrel = read("ui/src/pi/settings/index.ts")
@@ -330,8 +330,8 @@ test("壳与页文件：11 个入口齐、data 标记、内容列宽、返回原
   assert.match(barrel, /GeneralPage/)
   assert.match(barrel, /AboutPage/)
 
-  // 文件 / 导出存在性（后续阶段可改内容，不锁占位文案）。
+  // File/export presence (content may evolve in later phases).
   for (const file of ["types.ts", "model.ts", "SettingsContext.tsx", "ui.tsx", "SettingsPage.tsx", "tokens.css", "settings.css", "index.ts"]) {
-    assert.ok(fs.existsSync(path.join(SETTINGS_DIR, file)), `缺 ${file}`)
+    assert.ok(fs.existsSync(path.join(SETTINGS_DIR, file)), `missing ${file}`)
   }
 })

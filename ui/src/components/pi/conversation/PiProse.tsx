@@ -18,13 +18,13 @@ import { T_SECONDARY, TOUCH_44, TOUCH_44_TEXT } from "./styles"
 import type { PiInline, PiProseNode } from "@/components/pi/shared/types"
 
 /**
- * 行内 FileChip 的点击区（R2-B-m2）：chip 视觉约 18 高，::after 以 chip 为中心上下外扩到正文行高（手机 22、桌面 21），
- * 填满它所在的那一行，不伸进上下相邻行。到不了 44：44 会压住上下两行的字（行内链接按 WCAG 2.5.8 的 inline 例外）。视觉不变。
+ * Hit target for inline FileChip (R2-B-m2): chip is ~18px tall; ::after expands vertically to match body line height (22 mobile, 21 desktop),
+ * filling its own line without overlapping adjacent lines. Cannot reach 44px without covering neighboring text (WCAG 2.5.8 inline exception). Visuals unchanged.
  */
 const FILE_CHIP_HIT =
   "relative after:absolute after:inset-x-0 after:top-1/2 after:h-(--cw-leading-base) after:-translate-y-1/2 after:content-['']"
 
-/** 已在本地文件 Markdown 链接（MdLink → PiFileChip）内部时，内层行内代码不再套一层 button/CodeChip */
+/** When already inside a local-file Markdown link (MdLink -> PiFileChip), inner inline code skips wrapping another button/CodeChip */
 const InsideFileLinkContext = createContext(false)
 
 function formatChipLineSuffix(line?: number, endLine?: number): string {
@@ -37,7 +37,7 @@ function formatCitationLineBadge(line?: number, endLine?: number): string {
   return endLine != null && endLine > line ? `L${line}–${endLine}` : `L${line}`
 }
 
-/** 引用文件 Citation Pill（点开文件视图）：左侧矢量文件图标 + 精简文件名 + 柔和行号微标，title 为完整路径 */
+/** File citation pill (opens file pane): leading vector file icon + compact filename + subtle line-number badge, full path in title */
 function PiFileChip({ path, line, endLine, label }: { path: string; line?: number; endLine?: number; label?: ReactNode }) {
   const actions = usePiTranscriptActions()
   const open = actions?.openFile
@@ -67,7 +67,7 @@ function PiFileChip({ path, line, endLine, label }: { path: string; line?: numbe
   )
 }
 
-/** 行内节点 → kit 部件：CodeChip / 蓝色 FileChip（点开文件 pane）/ InlineLink / 加粗 */
+/** Inline node -> kit primitives: CodeChip / blue FileChip (opens file pane) / InlineLink / bold */
 export function PiInlines({ nodes }: { nodes: readonly PiInline[] }) {
   return (
     <>
@@ -82,7 +82,7 @@ export function PiInlines({ nodes }: { nodes: readonly PiInline[] }) {
   )
 }
 
-/** 任务清单的一行（勾选 = 蓝，规则 2：蓝 = 选中与确认；只读，不可点）。节点版和 Markdown 版共用 */
+/** Single task-list row (blue check, rule 2: blue = selected/confirmed; read-only). Shared by node and Markdown renderers */
 function TaskRow({ done, children }: { done: boolean; children: ReactNode }) {
   return (
     <div className="flex items-start gap-2">
@@ -101,10 +101,10 @@ function TaskRow({ done, children }: { done: boolean; children: ReactNode }) {
 const TASK_LIST = "my-(--cw-space-1-5) space-y-(--cw-space-1-5)"
 const TABLE_WRAP = "my-(--cw-space-2-5) overflow-x-auto"
 /**
- * 表格（O-R2）：放得下时照旧占满正文宽；放不下时单元格换行（不再一格一行地横向拖），每列至少 TABLE_CELL_MIN 宽；
- * 列多到最小列宽也放不下时，表格比容器宽，整块在 TABLE_WRAP 里横向滚动。长英文 / 路径在格内任意处断（overflow-wrap:anywhere），
- * 最小列宽由 min-width 兜住，不会被挤成一字一行。
- * 格里的行内代码 / 文件 chip 只在词边界断（正文里的 chip 任意处断）：列至少容下整个 chip，文件名不会断成 "cart.test.j / s"。
+ * Table (O-R2): fills prose width when it fits; otherwise cells wrap (no single-cell horizontal stretch) with min width TABLE_CELL_MIN per column;
+ * when total min width exceeds container, the whole block scrolls horizontally in TABLE_WRAP. Long words/paths break anywhere (overflow-wrap:anywhere),
+ * protected by column min-width against collapsing to 1 char/line.
+ * Inline code / file chips inside cells break only at word boundaries (body chips break anywhere) so filenames don't split like "cart.test.j / s".
  */
 const TABLE = "w-full border-collapse text-(length:--cw-text-md)"
 const TABLE_CELL_MIN = "min-w-[7em]"
@@ -132,7 +132,7 @@ function Node({ node }: { node: PiProseNode }): ReactNode {
     )
   if ("table" in node)
     return (
-      // 独立横滚容器，只有横线（D05 / session-archived）
+      // Independent horizontal scroll container with horizontal borders only (D05 / session-archived)
       <div data-pi-part="table" className={TABLE_WRAP}>
         <table className={TABLE}>
           <thead>
@@ -163,7 +163,7 @@ function Node({ node }: { node: PiProseNode }): ReactNode {
   return <PiCodeBlock code={node.code} lang={node.lang ?? "plain"} />
 }
 
-/* ---------------- Markdown（产品：react-markdown + remark-gfm 渲染到同一套部件，design §6.4 / D05 / D06） ---------------- */
+/* ---------------- Markdown (product: react-markdown + remark-gfm mapped to the same primitives, design §6.4 / D05 / D06) ---------------- */
 
 type HastNode = { type: string; tagName?: string; value?: string; properties?: Record<string, unknown>; children?: HastNode[] }
 
@@ -173,14 +173,14 @@ function hastText(node: HastNode | undefined): string {
   return (node.children ?? []).map(hastText).join("")
 }
 
-/** 围栏语言：`language-xxx` → xxx（带 - + # 的语言名照留）；没有就是纯文本 */
+/** Fence language: "language-xxx" -> xxx (preserving -, +, # in language names); plain text if absent */
 function fenceLang(className: unknown): string {
   const text = Array.isArray(className) ? className.join(" ") : typeof className === "string" ? className : ""
   const m = /(?:^|\s)language-(\S+)/.exec(text)
   return m ? m[1] : "plain"
 }
 
-/** 只放行 http(s) / mailto；别的协议（javascript: 等）只显示文字 */
+/** Allow only http(s) / mailto; render other schemes (javascript:, etc.) as plain text */
 function safeHref(href: string | undefined): string | null {
   const raw = (href ?? "").trim()
   if (!raw) return null
@@ -193,7 +193,7 @@ function safeHref(href: string | undefined): string | null {
   }
 }
 
-/** 行内代码：像文件路径的（shell/filePreview 的判定，和旧界面同一口径）= 蓝色 FileChip，其余 CodeChip */
+/** Inline code: file-like paths (shell/filePreview check, matching legacy UI) -> blue FileChip, else CodeChip */
 function MdInlineCode({ children }: { children?: ReactNode }) {
   const insideFileLink = useContext(InsideFileLinkContext)
   if (insideFileLink) return <>{children}</>
@@ -267,8 +267,8 @@ function linkifyBareFileChildren(children: ReactNode): ReactNode {
 }
 
 /**
- * 元素映射：# / ## = 节标题（h3，15/600，"改动""测试"这一档），### 及更深 = 小标题（h4，14/600，同 replica 的 h 节点）。
- * 对话里不用更大的字号：回复是一段对话，不是文档。围栏走 PiCodeBlock；表格、引用、任务清单同节点版
+ * Element mapping: # / ## = section heading (h3, 15/600, e.g. "Changes", "Tests"); ###+ = subheading (h4, 14/600, matching replica h node).
+ * Avoid larger display sizes in chat: replies are conversation, not documents. Fences use PiCodeBlock; tables/blockquotes/tasks match node renderer.
  */
 const MD_COMPONENTS: Components = {
   p: ({ children }) => <p>{linkifyBareFileChildren(children)}</p>,
@@ -281,7 +281,7 @@ const MD_COMPONENTS: Components = {
   strong: ({ children }) => <strong>{linkifyBareFileChildren(children)}</strong>,
   em: ({ children }) => <em>{linkifyBareFileChildren(children)}</em>,
   del: ({ children }) => <del>{linkifyBareFileChildren(children)}</del>,
-  // 围栏代码在 pre 里整块接管（PiCodeBlock 自己画框、高亮、复制）；剩下的 code 都是行内
+  // Fenced code is handled wholesale inside <pre> (PiCodeBlock draws frame/highlight/copy); remaining <code> elements are inline
   pre: ({ node }) => {
     const code = (node?.children ?? []).find((c) => c.type === "element" && c.tagName === "code") as HastNode | undefined
     const text = hastText(code).replace(/\n$/, "")
@@ -324,29 +324,29 @@ const MD_COMPONENTS: Components = {
     }
     return <li>{linked}</li>
   },
-  // 任务清单的勾选框由 TaskRow 画
+  // Task-list checkboxes are rendered by TaskRow
   input: () => null,
-  // 正文里的图片链接不内嵌（来源不明的外链图），只写替代文字
+  // Do not embed external images in prose (untrusted origins); render alt text only
   img: ({ alt }) => (alt ? <span>{alt}</span> : null),
 }
 
-/* ---------------- 思考原文：同一条 Markdown 管线，换一套弱化、紧凑的元素映射 ---------------- */
+/* ---------------- Thinking body: same Markdown pipeline with a muted, compact element mapping ---------------- */
 
-/** 思考里的块：间距 6（正文同档，字小一号），首尾不往外撑 */
+/** Blocks inside thinking: 6px spacing (same cadence as prose, one size smaller), no outer margin bleed */
 const THINKING_BLOCK = "my-(--cw-space-1-5) first:mt-0 last:mb-0"
-/** 思考里的加粗 / 标题：同思考块的阶段小标题（600，--cw-thinking-phase），不跳到正文的满亮度 */
+/** Bold / headings in thinking: match thinking phase subheading (600, --cw-thinking-phase), never jumping to full prose brightness */
 const THINKING_STRONG = "font-(--cw-weight-semibold) text-(--cw-thinking-phase)"
-/** 思考里的代码：等宽、chip 底色减淡，字色随思考正文 */
+/** Code in thinking: monospace, softened chip fill, color inherits thinking body */
 const THINKING_CODE_BG = "bg-(--cw-code-chip-bg)/60"
 const THINKING_LINK = "text-inherit underline decoration-(--cw-text-3) hover:text-(--cw-thinking-phase)"
 const THINKING_CELL = "py-1 pr-4 text-left align-top [overflow-wrap:anywhere]"
 
-/** 思考想完了（PiThinkingText 的 fold）：长代码段收起。流式中不收：新写的行要看得见，围栏闭合前后也不跳 */
+/** Completed thinking (PiThinkingText fold): collapse long code blocks. Keep expanded while streaming so new lines stay visible without layout jump on close */
 const ThinkingFoldContext = createContext(false)
-/** 思考里的代码段超过这么多行收起（同回复代码块，PiCodeBlock 的 foldAfter） */
+/** Collapse thinking code blocks exceeding this line count (matches reply PiCodeBlock foldAfter) */
 const THINKING_CODE_FOLD = 12
 
-/** 思考里的开合钮：一行灰字 + 箭头（思考是弱化的，不放卡底展开条），点击区 ≥ 44 */
+/** Thinking fold toggle: muted single line + arrow (no card-footer fold bar since thinking is subdued), >= 44px hit target */
 function ThinkingFoldToggle({ open, onToggle, label }: { open: boolean; onToggle: () => void; label: string }) {
   return (
     <button
@@ -365,7 +365,7 @@ function ThinkingFoldToggle({ open, onToggle, label }: { open: boolean; onToggle
   )
 }
 
-/** 思考里的代码段（也接流式中没闭合的围栏）：没有代码框头、高亮和复制钮，换行照留；想完以后超过 12 行收起，底部渐隐 */
+/** Code block in thinking (also handles unclosed streaming fences): no header, highlighting, or copy button; preserves newlines; collapses >12 lines once done with bottom fade */
 function ThinkingCode({ text }: { text: string }) {
   const fold = useContext(ThinkingFoldContext)
   const [open, setOpen] = useState(false)
@@ -381,7 +381,7 @@ function ThinkingCode({ text }: { text: string }) {
         "rounded-(--cw-radius-xs) px-2 py-1.5 font-(family-name:--cw-font-mono) text-(length:--cw-text-code) leading-[1.5] whitespace-pre-wrap [overflow-wrap:anywhere]",
         clipped && "overflow-hidden",
       )}
-      // 12 行 + 上下内边距（py-1.5）；lh = 这一段自己的行高
+      // 12 lines + vertical padding (py-1.5); lh = this block's own line height
       style={clipped ? { maxHeight: `calc(${THINKING_CODE_FOLD}lh + 12px)`, maskImage: FOLD_MASK, WebkitMaskImage: FOLD_MASK } : undefined}
     >
       {text}
@@ -396,7 +396,7 @@ function ThinkingCode({ text }: { text: string }) {
   )
 }
 
-/** 思考里的标题不当真标题（不进标题导航），写成一行加粗 */
+/** Headings inside thinking are not real headings (excluded from heading navigation); render as bold text */
 const ThinkingHeading = ({ children }: { children?: ReactNode }) => <p className={cn(THINKING_BLOCK, THINKING_STRONG)}>{children}</p>
 
 const THINKING_COMPONENTS: Components = {
@@ -412,7 +412,7 @@ const THINKING_COMPONENTS: Components = {
     const code = (node?.children ?? []).find((c) => c.type === "element" && c.tagName === "code") as HastNode | undefined
     return <ThinkingCode text={hastText(code).replace(/\n$/, "")} />
   },
-  // 行内代码不分文件 chip：思考里不放蓝色可点的东西
+  // Inline code stays plain monospace: no clickable blue file chips inside thinking
   code: ({ children }) => <CodeChip className={cn(THINKING_CODE_BG, "text-inherit")}>{children}</CodeChip>,
   a: ({ href, children }) => (
     <MdLink href={href} className={THINKING_LINK}>
@@ -468,15 +468,15 @@ const THINKING_COMPONENTS: Components = {
 
 const REMARK_PLUGINS = [remarkGfm, remarkBreaks]
 
-/** 一套 Markdown 外观：元素映射 + 流式中没闭合的围栏怎么画（lang = 围栏写的语言，可能还没写） */
+/** Markdown appearance bundle: element mapping + unclosed streaming fence renderer (lang = fence info string, possibly empty) */
 type MarkdownLook = { components: Components; openCode: (text: string, lang: string) => ReactNode }
-// 卡头语言名从围栏一开就写对（闭合前后不从「纯文本」跳成「TypeScript」）
+// Set header language label from the very start of the fence (avoids jumping "Plain text" -> "TypeScript" on close)
 const REPLY_LOOK: MarkdownLook = { components: MD_COMPONENTS, openCode: (text, lang) => <PiCodeBlock code={text} lang={lang} streaming /> }
 const THINKING_LOOK: MarkdownLook = { components: THINKING_COMPONENTS, openCode: (text) => <ThinkingCode text={text} /> }
-/** 回复正文与思考原文共用 MarkdownBlock / StreamingMarkdown，外观从这里取（默认回复） */
+/** Shared MarkdownBlock / StreamingMarkdown appearance for replies and thinking (defaults to reply) */
 const LookContext = createContext<MarkdownLook>(REPLY_LOOK)
 
-/** 一段 Markdown（memo：流式时稳定前缀不重复解析） */
+/** Single Markdown block (memoized so the stable prefix is not re-parsed while streaming) */
 const MarkdownBlock = memo(function MarkdownBlock({ content }: { content: string }) {
   const { components } = useContext(LookContext)
   return (
@@ -487,12 +487,12 @@ const MarkdownBlock = memo(function MarkdownBlock({ content }: { content: string
 })
 
 /**
- * 流式正文（D06）：streaming-markdown-core 切出稳定前缀（只在新的空行边界变化）+ 活动尾部；
- * 尾部最后是没闭合的围栏时，那一段按纯文本放进代码框（闭合后再交给正常 Markdown），不闪错结构【测试 streaming-markdown】。无光标竖条。
- * 稳定前缀再按顶层块切开（UI·perf 中-5）：前缀每推进一个空行边界只多解析新增的那一块，
- * 已经稳定的段落内容不变 → MarkdownBlock 的 memo 命中，不再整段重跑 markdown 管线。
- * 活动尾部的结尾先补成稳定的样子（closeOpenMarkdown）：没闭合的行内代码 / 加粗 / 删除线 / 链接补上闭合，写到一半的表格补分隔行，
- * 只敲了块标记的最后一行先不画 —— 字到齐前就按最终的结构画，不闪出孤立的 ` ** [ | 再跳成 chip / 加粗 / 链接 / 表格。
+ * Streaming prose (D06): streaming-markdown-core splits a stable prefix (advancing only at blank-line boundaries) + active tail;
+ * unclosed trailing fences render as plain text inside a code frame (handed to normal Markdown once closed) without flashing broken structure [test streaming-markdown]. No caret bar.
+ * The stable prefix is further split into top-level blocks (UI perf M-5) so each new blank-line boundary only parses the newly appended block;
+ * unchanged blocks hit MarkdownBlock's memo without re-running the whole pipeline.
+ * The active tail closes open constructs (closeOpenMarkdown): unclosed inline code / bold / strikethrough / links, separator row for partial tables,
+ * and hiding marker-only trailing lines so structure renders cleanly without flashing stray `, **, [, |.
  */
 function StreamingMarkdown({ text }: { text: string }) {
   const look = useContext(LookContext)
@@ -503,11 +503,11 @@ function StreamingMarkdown({ text }: { text: string }) {
     const last = [...nodes].reverse().find((n) => n.kind !== "space")
     if (last?.kind === "open-code" && split.tail.endsWith(last.raw)) {
       const head = split.tail.slice(0, split.tail.length - last.raw.length)
-      // 围栏头那行（```ts）还没写完：先不出代码框，免得卡头先写「t」再变「TypeScript」
+      // Fence header line (```ts) is still incomplete: wait before rendering code frame so label doesn't flash "t" -> "TypeScript"
       if (!last.raw.includes("\n")) return { head, open: null, lang: "plain" }
-      // 同闭合后 react-markdown 的 language-xxx：info string 的第一个词
+      // Matches closed react-markdown language-xxx: first token of the info string
       const lang = last.lang?.trim().split(/\s+/)[0] || "plain"
-      // 收尾的围栏写到一半（` / ``）：那行不是代码，先不画（不然先露出反引号、闭合时又缩回去）
+      // Partial closing fence (` / ``): not code text, hide it so backticks don't flash then disappear on close
       const open = last.text.replace(last.raw.trimStart().startsWith("~") ? /(?:^|\n) {0,3}~+$/ : /(?:^|\n) {0,3}`+$/, "")
       return { head, open, lang }
     }
@@ -516,7 +516,7 @@ function StreamingMarkdown({ text }: { text: string }) {
   return (
     <>
       {chunks.map((chunk, index) => (
-        // 前缀只会在末尾追加新块，下标 key 因此稳定（老块不会换位）
+        // Prefix only appends new blocks at the end, so index keys stay stable (existing blocks never shift)
         <MarkdownBlock key={index} content={chunk} />
       ))}
       {tail.head.trim() && <MarkdownBlock content={tail.head} />}
@@ -526,11 +526,11 @@ function StreamingMarkdown({ text }: { text: string }) {
 }
 
 /**
- * 思考原文（PiThinking 的正文）：和回复同一条 Markdown 管线（流式时同样是稳定前缀 + 活动尾部，不闪不跳），
- * 换一套弱化、紧凑的元素映射：字号 / 字色随思考块（--cw-thinking-body），加粗与标题同阶段小标题，
- * 行内代码与代码段等宽、底色减淡，没有代码框头、复制钮和蓝色文件 chip。换行照留（remark-breaks）。
- * cut：思考停在半路（停止生成 / 出错）时同样补成稳定的样子（closeOpenMarkdown）。
- * fold：想完了的思考（流式中不给）：超过 THINKING_FOLD_PX 收起、底部渐隐，下面一行「展开全文」；超过 12 行的代码段各自收起。
+ * Thinking text (PiThinking body): same Markdown pipeline as replies (stable prefix + active tail while streaming, no flicker),
+ * using a muted compact mapping: size/color inherit --cw-thinking-body, bold/headings match phase subheads,
+ * inline/block code is monospace with dimmed fill, no header, copy button, or blue file chips. Preserves newlines (remark-breaks).
+ * cut: applies closeOpenMarkdown when thinking stopped mid-stream (abort / error).
+ * fold: completed thinking (omitted while streaming): collapses past THINKING_FOLD_PX with bottom fade and "Show full", and folds >12-line code blocks.
  */
 export function PiThinkingText({ text, streaming, cut, fold }: { text: string; streaming?: boolean; cut?: boolean; fold?: boolean }) {
   const body = streaming ? <StreamingMarkdown text={text} /> : <MarkdownBlock content={cut ? closeOpenMarkdown(text) : text} />
@@ -552,33 +552,33 @@ export function PiThinkingText({ text, streaming, cut, fold }: { text: string; s
 }
 
 export interface PiProseProps {
-  /** 节点版正文（画廊 mock：replica 不解析 Markdown，design §3.4） */
+  /** Node-based body (gallery mock: replica does not parse Markdown, design §3.4) */
   nodes?: readonly PiProseNode[]
-  /** Markdown 原文（产品：text 块的 text）；给了就不看 nodes */
+  /** Raw Markdown (product: text block's text); ignores nodes when supplied */
   markdown?: string
-  /** 正在流式生成（isLiveText）：未闭合围栏按纯文本 */
+  /** Currently streaming (isLiveText): unclosed fences render as plain text */
   streaming?: boolean
-  /** 回复停在半路（停止生成 / 出错 / 达到长度上限）的结尾：同流式的活动尾部补成稳定的样子（closeOpenMarkdown），不露出孤立的 ` / ** / [ */
+  /** Truncated reply tail (abort / error / max tokens): run closeOpenMarkdown like streaming tail to hide stray ` / ** / [ */
   cut?: boolean
   /**
-   * 长回复折叠（D16）：超过 maxHeight 时底部渐隐 + 居中 chevron（推断）。
-   * auto：先量正文高度，明显超过（多出 40px 以上）才折叠，短的原样显示（产品用；画廊屏直接点名要折叠的块，不量）
+   * Long reply folding (D16): collapses past maxHeight with bottom fade + centered chevron (inferred).
+   * auto: measure prose height first and fold only if clearly taller (>40px extra), leaving short replies as-is (product; gallery names folded blocks explicitly).
    */
   fold?: { maxHeight: number; auto?: boolean }
   className?: string
 }
 
-/** 自动折叠时多出这么多才折（只多一两行不值得藏起来） */
+/** Extra height required before auto-folding (not worth hiding 1-2 extra lines) */
 const FOLD_SLACK = 40
-/** 收起时底部 56px 渐隐 */
+/** 56px bottom fade when collapsed */
 const FOLD_MASK = "linear-gradient(to bottom, black calc(100% - 56px), transparent)"
-/** 想完的思考展开后最多这么高（约 12 行），再长收起（多出 FOLD_SLACK 才折） */
+/** Max collapsed height for completed thinking (~12 lines); folds when exceeding by FOLD_SLACK */
 const THINKING_FOLD_PX = 240
 
 /**
- * 长内容折叠（回复正文 D16、想完的思考）：超过 maxHeight 时收起、底部渐隐，下面一颗开合钮（toggle 画）。
- * auto：先量高度，明显超过（多出 FOLD_SLACK 以上）才折，短的原样显示；不 auto 就一律折（画廊屏点名要折的块，不量）。
- * 在 layout 阶段量（首帧前就收好，不先露全文再收），内容长高时 ResizeObserver 再量；children 是一个元素（量它的尺寸变化）。
+ * Long content fold container (reply prose D16, completed thinking): collapses past maxHeight with bottom fade and toggle button.
+ * auto: measures height first and folds only if >FOLD_SLACK taller; without auto, always folds (explicit gallery blocks).
+ * Measures in layout phase (folded before first paint, no flash of full text) and tracks growth via ResizeObserver on single child element.
  */
 function PiFold({
   maxHeight,
@@ -622,7 +622,7 @@ function PiFold({
   )
 }
 
-/** 助手正文（D05 / D06；compose from kit: AgentProse, CodeChip, FileChip, InlineLink）。流式时无光标竖条。 */
+/** Assistant prose (D05 / D06; compose from kit: AgentProse, CodeChip, FileChip, InlineLink). No caret bar while streaming. */
 export function PiProse({ nodes, markdown, streaming, cut, fold, className }: PiProseProps) {
   const prose = (
     <AgentProse>
@@ -650,7 +650,7 @@ export function PiProse({ nodes, markdown, streaming, cut, fold, className }: Pi
   )
 }
 
-/** 回复正文的开合钮：居中 chevron（D16） */
+/** Collapse/expand toggle for reply prose: centered chevron (D16) */
 function proseFoldToggle(open: boolean, onToggle: () => void) {
   return (
     <button
@@ -658,8 +658,8 @@ function proseFoldToggle(open: boolean, onToggle: () => void) {
       aria-expanded={open}
       aria-label={open ? "Show less" : "Show more"}
       onClick={onToggle}
-      // 视觉 40×24 不变，点击区 44×44（§4.4；B4）。z-[1]：点击区下沿伸到下一段正文上（下一个 PiProse 根是 relative，DOM 在后，
-      // 默认会盖住这颗钮的 ::after；O-R2 表格换行后折叠出现在段落标题正上方时，ui-device E8 量到下沿那一点落在标题上），同 PiCodeBlock 的展开钮
+      // Visual 40x24 unchanged, hit target 44x44 (§4.4; B4). z-[1]: bottom edge extends onto the next prose block (next PiProse root is relative and later in DOM,
+      // so it would cover ::after otherwise; ui-device E8 caught the bottom edge hitting a heading after table wrap), matching PiCodeBlock's toggle
       className={cn("group/fold z-[1] mx-auto -mt-1 flex h-6 w-10 cursor-pointer items-center justify-center", TOUCH_44)}
     >
       <PiDisclosure open={open} sideways={false} className="group-hover/fold:text-(--cw-text-2)" />

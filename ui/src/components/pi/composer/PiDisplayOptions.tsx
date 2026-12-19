@@ -6,6 +6,7 @@ import { PI_SHORTCUT_KEYS, piPlatformOf } from "@/pi/model/shortcuts"
 import { DENSITY_OPTIONS, THEME_OPTIONS } from "./options"
 import type { CPrefs } from "./types"
 import { C_SECONDARY, SEGMENT_ITEM, SEGMENT_ITEM_PHONE, SEGMENT_ON, SEGMENT_TRACK, segmentTrackH, type CVariant } from "./styles"
+import { t } from "../../../i18n/index.ts"
 
 export interface PiSegmentsProps {
   variant: CVariant
@@ -13,11 +14,11 @@ export interface PiSegmentsProps {
   options: { value: string; label: string }[]
   value: string
   className?: string
-  /** P4：点一段 */
+  /** P4: segment selected */
   onValueChange?: (value: string) => void
 }
 
-/** 分段选择（主题、字号、工具显示；推断：Cursor 帧里没有分段控件） */
+/** Segmented control (theme, font size, tool display; inferred, not present in Cursor reference frames) */
 export function PiSegments({ variant, label, options, value, className, onValueChange }: PiSegmentsProps) {
   const phone = variant === "phone"
   return (
@@ -43,23 +44,23 @@ export interface PiDisplayOptionsProps {
   variant: CVariant
   /** Current preferences (grouping, theme, tool display) */
   prefs: CPrefs
-  /** 作为 PiSheet 内容（手机）：去掉卡片外观 */
+  /** Rendered inside PiSheet (phone): strips card chrome */
   bare?: boolean
   className?: string
-  /** P4：true = 静态态；不传时取 PiStaticContext */
+  /** P4: true = static mode; defaults to PiStaticContext */
   static?: boolean
-  /** P4：改一项偏好（分组、主题、工具显示） */
+  /** P4: update a preference (grouping, theme, tool display) */
   onPrefsChange?: (patch: Partial<CPrefs>) => void
-  /** P4："全部设置…"（= ⌘, / Ctrl+,） */
+  /** P4: "All settings..." (= ⌘, / Ctrl+,) */
   onOpenSettings?: () => void
 }
 
 /**
- * 显示选项（K01 C03 H06；待用户确认 6）：账户区滑杆图标打开。分组方式
- * —— 主题（分段）—— 工具显示（分段）—— 全部设置… ⌘,（键帽取 PI_SHORTCUT_KEYS，Windows / Linux 写 Ctrl+,；静态画廊按 mac 画）。打开后的内容整套推断。
- * 桌面宽 260，从滑杆上方弹出、左缘与左栏对齐；手机是 PiSheet"显示选项"的内容，行 48。
- * P4 可交互：桌面放进锚定菜单（PiMenu：分组 / 全部设置… 是 Radix Item，↑↓ 可达、选中后关菜单；分段钮可点）；
- * 手机 sheet 里同一组项可点（选中后由调用方决定关不关 sheet）。
+ * Display options (K01 C03 H06; pending confirmation 6): opened from the account slider icon. Grouping
+ * -- Theme (segmented) -- Tool display (segmented) -- All settings... ⌘, (keycaps from PI_SHORTCUT_KEYS, Ctrl+, on Windows/Linux; mac in static gallery). Entire popover layout inferred.
+ * Desktop 260px wide, opens above slider aligned with left sidebar edge; phone renders inside PiSheet with 48px rows.
+ * P4 interactive: desktop sits in an anchored menu (PiMenu: group / All settings... are Radix items, arrow-key navigable, close on select; segments clickable);
+ * phone sheet items are clickable (caller decides whether to close the sheet).
  */
 export function PiDisplayOptions({ variant, prefs, bare, className, static: staticProp, onPrefsChange, onOpenSettings }: PiDisplayOptionsProps) {
   const isStatic = usePiStatic(staticProp)
@@ -74,42 +75,36 @@ export function PiDisplayOptions({ variant, prefs, bare, className, static: stat
       {...(radix ? surface : undefined)}
       data-slot="pi-display-options"
       data-cw-id="pi-display-options"
-      aria-label="显示选项"
+      aria-label={t("Display options")}
       elevation="popover"
       className={cn(sheet ? "w-full bg-transparent p-0 shadow-none" : "w-[260px]", className)}
     >
-      <MenuLabel className={C_SECONDARY}>分组</MenuLabel>
-      <MenuItem checked={prefs.grouping === "device"} onSelect={change && (() => change({ grouping: "device" }))}>
-        设备与目录
-      </MenuItem>
-      <MenuItem checked={prefs.grouping === "flat"} onSelect={change && (() => change({ grouping: "flat" }))}>
-        不分组（按最近活动）
-      </MenuItem>
+      <MenuLabel className={C_SECONDARY}>{t("Group")}</MenuLabel>
+      <MenuItem checked={prefs.grouping === "device"} onSelect={change && (() => change({ grouping: "device" }))}>{t("Devices and directories")}</MenuItem>
+      <MenuItem checked={prefs.grouping === "flat"} onSelect={change && (() => change({ grouping: "flat" }))}>{t("No grouping (by recent activity)")}</MenuItem>
       <MenuSeparator />
-      <MenuLabel className={C_SECONDARY}>主题</MenuLabel>
+      <MenuLabel className={C_SECONDARY}>{t("Theme")}</MenuLabel>
       <div className="px-2 pb-2">
         <PiSegments
           variant={variant}
-          label="主题"
+          label={t("Theme")}
           options={THEME_OPTIONS}
           value={prefs.theme}
           onValueChange={change && ((v) => change({ theme: v as CPrefs["theme"] }))}
         />
       </div>
-      <MenuLabel className={C_SECONDARY}>工具显示</MenuLabel>
+      <MenuLabel className={C_SECONDARY}>{t("Tool display")}</MenuLabel>
       <div className="px-2 pb-2">
         <PiSegments
           variant={variant}
-          label="工具显示"
+          label={t("Tool display")}
           options={DENSITY_OPTIONS}
           value={prefs.density}
           onValueChange={change && ((v) => change({ density: v as CPrefs["density"] }))}
         />
       </div>
       <MenuSeparator />
-      <MenuItem icon={<Settings />} shortcut={phone ? undefined : settingsKeys} chevron={phone} onSelect={isStatic ? undefined : onOpenSettings}>
-        全部设置…
-      </MenuItem>
+      <MenuItem icon={<Settings />} shortcut={phone ? undefined : settingsKeys} chevron={phone} onSelect={isStatic ? undefined : onOpenSettings}>{t("All settings…")}</MenuItem>
     </MenuSurface>
   )
 }

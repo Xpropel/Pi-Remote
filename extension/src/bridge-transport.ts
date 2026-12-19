@@ -23,7 +23,7 @@ export function registerBridgePidFile(bridge: any, env: any = process.env, opts:
       { encoding: "utf8", mode: 0o600 },
     );
   } catch (e: any) {
-    log("写入 PI_REMOTE_PID_FILE 失败（已忽略）:", e?.message);
+    log("Failed to write PI_REMOTE_PID_FILE (ignored):", e?.message);
     return false;
   }
   bridge.pidFilePath = raw;
@@ -54,7 +54,7 @@ export function checkBridgeStopSignal(bridge: any, opts: { pid?: number; exit?: 
   bridge.pidStopping = true;
   try { fs.unlinkSync(stopFile); } catch {}
   try { fs.unlinkSync(pidFile); } catch {}
-  log("收到本机 attach 停机/重启信号，正在安全退出");
+  log("Received local attach stop/restart signal; shutting down safely");
   try { bridge.stop(); } catch {}
   try {
     if (bridge.ctx && typeof bridge.ctx.shutdown === "function") bridge.ctx.shutdown();
@@ -81,40 +81,39 @@ export function cleanupBridgePidFile(bridge: any, selfPid: number = process.pid)
   } catch {}
 }
 
-/** 连接只在 session_start 里建立（pi 文档：不要在扩展工厂里开 socket——
- *  `pi --list-models` 之类不进会话的调用也会执行工厂，会凭空注册一个幽灵房间） */
+/** Connections are opened only inside session_start (pi docs: never open a socket inside the extension factory —
+ *  non-session calls like `pi --list-models` also execute the factory and would register a ghost room). */
 export function bridgeStart(bridge: any) {
   if (bridge.started) return;
   bridge.started = true;
   bridge.closing = false;
   registerBridgePidFile(bridge);
-  // 被更新的 Bridge 取代时，旧 socket 已无人使用（它的 ws._room 仍指向旧房间）：关掉它。
+  // When superseded by a newer Bridge, the old socket is unused (its ws._room still points at the old room): close it.
   const g: any = globalThis as any;
   const old = g[BRIDGE_KEY];
   if (old && old !== bridge) {
     old.closing = true;
-    try { old.abandonDeliveries("扩展已重载，消息未确认送达"); } catch {}
+    try { old.abandonDeliveries("Extension reloaded; message delivery was not confirmed"); } catch {}
     old.clearTimers();
     try { old.suspendConnection(); } catch {}
-    log("关闭已被取代的旧连接");
+    log("Closed superseded connection");
   }
   g[BRIDGE_KEY] = bridge;
   tapSink.bridge = bridge;
-  // 加密阶段 1：启动先加载设备钥。钥模式下设备可以没有任何令牌（配对不再签发），
-  // 故连接门槛把「持有有效设备钥」也算一份凭据；缺失/损坏时 loadDeviceKey 给出
-  // warning 并回退令牌——在这里打进日志明示，绝不静默。
+  // Encryption phase 1: load the device key at startup. In key mode a device may have no tokens (pairing no longer issues them),
+  // so the connection gate counts a valid device key as credentials; if missing/corrupt, loadDeviceKey returns a warning and falls back to token — log it explicitly, never silently.
   const keyLoad = loadDeviceKey(process.env);
   bridge.deviceKey = keyLoad.key || null;
   if (keyLoad.warning) log(keyLoad.warning);
   if (bridge.deviceKey) {
-    log("设备钥已加载，钥模式待命（deviceId " + bridge.deviceKey.deviceId + "，keyFp " + bridge.deviceKey.keyFp + "）");
+    log("Device key loaded; key mode ready (deviceId " + bridge.deviceKey.deviceId + ", keyFp " + bridge.deviceKey.keyFp + ")");
     // D-5: a malformed content key in the file is announced once,
     // loudly, at load time -- not discovered per sealed message.
     bridge.noteSealKeyFileFault();
   }
   const relayUrl = relayUrlOf(process.env);
   if (!relayUrl || (!tokenOf(process.env) && !hasDeviceTokenOf(process.env) && !bridge.deviceKey)) {
-    log("PI_REMOTE_RELAY 为空，或 PI_REMOTE_TOKEN 与设备令牌都没配，扩展不连接");
+    log("PI_REMOTE_RELAY is empty, or neither PI_REMOTE_TOKEN nor a device token is configured; extension will not connect");
     return;
   }
   const insecure = insecureRelayWarning(relayUrl);
@@ -124,14 +123,14 @@ export function bridgeStart(bridge: any) {
   bridge.evaluateGate("start");
 }
 
-/** 会话关闭：声明房间离线并断线，清掉所有定时器（否则旧 runtime 的定时器还会往新 socket 上发东西） */
+/** Session shutdown: announce room offline, disconnect, and clear all timers (so an old runtime's timers never send onto a new socket). */
 export function bridgeStop(bridge: any) {
   try { bridge.uninstallDialogTap(); } catch {}
   try {
     if (bridge.pendingImageAddress) bridge.finishImageAddress(null);
     bridge.flushPending();
-    bridge.abandonDeliveries("本机会话已关闭，消息未注入");
-    bridge.resetRemoteQueueForSession("本机会话已关闭，待发消息未注入", "session_switched");
+    bridge.abandonDeliveries("Local session closed; message was not injected");
+    bridge.resetRemoteQueueForSession("Local session closed; pending message was not injected", "session_switched");
     bridge.closeActiveShell("shutdown");
     if (bridge.roomId) bridge.send({ type: "room_closed", room: bridge.roomId }, { essential: true });
   } catch {}
@@ -166,13 +165,13 @@ export function bridgeGateOpen(bridge: any) {
   return attachWindowOpen(attachStatePath(), process.env, Date.now());
 }
 
-/** 窗口开着且还没连上 → 立刻连（退避清零）。窗口关着或已过期 → 断开并停止重连。 */
+/** If the window is open and disconnected -> connect immediately (reset backoff). If closed or expired -> disconnect and stop reconnecting. */
 export function bridgeEvaluateGate(bridge: any, reason: string) {
   if (bridge.closing) return;
   if (bridge.autoStopped) {
     bridge.clearExactExpiry();
     if (bridge.connected || bridge.ws || bridge.reconnectTimer) {
-      log("已手动离线，断开 relay（", reason, "）");
+      log("Manually set offline; disconnecting relay (", reason, ")");
       bridge.suspendConnection();
     }
     return;
@@ -181,7 +180,7 @@ export function bridgeEvaluateGate(bridge: any, reason: string) {
     refreshDeviceIdFromEnvFile(process.env, bridge.autoProfile.envFile);
   }
   const open = bridge.gateOpen();
-  // 窗口原因单独算一次：gateOpen() 在测试里可被替换，日志只用于解释真实关闭原因
+  // Evaluate window reason separately: tests may stub gateOpen(); logs only explain the real close reason
   const verdict = readAttachWindow(attachStatePath(), process.env, Date.now());
   if (!open) {
     bridge.clearExactExpiry();
@@ -203,7 +202,7 @@ export function bridgeEvaluateGate(bridge: any, reason: string) {
       }
     }
     if (bridge.connected || bridge.ws || bridge.reconnectTimer) {
-      log("连接窗口关闭，断开 relay（", reason, "）");
+      log("Connection window closed; disconnecting relay (", reason, ")");
       bridge.suspendConnection();
     }
     return;
@@ -212,16 +211,16 @@ export function bridgeEvaluateGate(bridge: any, reason: string) {
   if (verdict.ok) bridge.armExactExpiry(verdict.state);
   else bridge.clearExactExpiry();
   if (bridge.connected || bridge.ws) return;
-  if (bridge.authFailed) return; // 鉴权失败：窗口开着也不重连（原来这里每 5 秒连一次）
-  // 已有重连计时器 = 正在按退避等待。5 秒窗口轮询不能把它清掉重来，
-  // 否则 onopen 前就被断开的对端会永远以 1s 间隔狂连（退避形同虚设）。
+  if (bridge.authFailed) return; // Auth failed: do not reconnect even while window is open (previously retried every 5s)
+  // An active reconnect timer means we are already backing off. Do not let 5s window polling reset it,
+  // or a peer that disconnects before onopen would be hammered every 1s (defeating backoff).
   if (bridge.reconnectTimer) return;
   bridge.backoff = RECONNECT_MIN;
-  log("连接窗口已开，连接 relay（", reason, "）");
+  log("Connection window open; connecting relay (", reason, ")");
   bridge.connect();
 }
 
-/** 到 expiresAt 就重评，不等 5 秒轮询。文件内容不变时 fs.watch 不会响。 */
+/** Re-evaluate at expiresAt without waiting for the 5s poll (fs.watch will not fire if file contents don't change). */
 export function bridgeArmExactExpiry(bridge: any, state: any) {
   bridge.clearExactExpiry();
   const hasExp = state && state.expiresAt != null && state.expiresAt !== "";
@@ -242,7 +241,7 @@ export function bridgeClearExactExpiry(bridge: any) {
   bridge.exactExpiry = null;
 }
 
-/** 摘掉一条旧 socket 的全部回调。关窗/被顶替后，即使底层仍投递在途帧，也进不了 handle()。 */
+/** Detach all callbacks from an old socket so in-flight frames can never reach handle() after close/supersede. */
 export function bridgeDetachSocket(bridge: any, ws: any) {
   if (!ws) return;
   try {
@@ -263,7 +262,7 @@ export function bridgeSuspendConnection(bridge: any) {
   bridge.ws = null;
   bridge.connected = false;
   bridge.authed = false;
-  // 先摘回调再关：close 事件不该再触发重连，在途 message/command 也不该再执行
+  // Detach callbacks before closing: close should not trigger reconnect, and in-flight messages/commands should not run
   bridge.detachSocket(ws);
   if (ws) {
     try { ws.close(); } catch {}
@@ -286,7 +285,7 @@ export function bridgeArmAttachWatch(bridge: any) {
         return;
       }
       bridge.attachWatcher = fs.watch(dir, (_event: any, filename: any) => {
-        // 原子写会先出现 remote-attach.json.<pid>.tmp，再改名为正式文件。日志文件在同一目录，不能跟着每次 append 重评。
+        // Atomic writes create remote-attach.json.<pid>.tmp before renaming; log files share this directory, so ignore unrelated appends.
         if (filename && !String(filename).startsWith(base)) return;
         bridge.evaluateGate("watch");
       });
@@ -321,8 +320,8 @@ export function bridgeReleaseAttachWatch(bridge: any) {
 }
 
 export function bridgeConnect(bridge: any) {
-  // 鉴权失败后任何路径都不再连（onclose、5 秒窗口轮询 evaluateGate、scheduleReconnect）：
-  // token 只在 pi 启动时读取，不重启 pi 重连也只会再失败一次
+  // Once auth fails, stop reconnecting on every path (onclose, 5s window poll evaluateGate, scheduleReconnect):
+  // tokens are only read when pi starts, so reconnecting without restarting pi would only fail again.
   if (bridge.closing || bridge.authFailed || !bridge.gateOpen()) return;
   try {
     const relayUrl = relayUrlOf(process.env);
@@ -332,19 +331,19 @@ export function bridgeConnect(bridge: any) {
     ws.onopen = () => {
       if (bridge.ws !== ws) return;
       if (!bridge.gateOpen()) {
-        log("连接完成时窗口已关，放弃");
+        log("Window closed before connection finished; aborting");
         bridge.suspendConnection();
         return;
       }
       bridge.connected = true;
-      // 退避只在 auth_result.ok 之后清零：对端“握手成功但立刻断开、不回 auth”时，
-      // 在这里清零会让退避永远停在 1s，变成无限快连。
+      // Backoff is reset only after auth_result.ok: if the peer accepts the handshake and immediately disconnects without auth,
+      // resetting here would keep backoff stuck at 1s forever.
       bridge.lastInbound = Date.now();
       bridge.probeSentAt = 0;
       bridge.confirmedRoom = null;
-      log("已连接 relay:", relayUrl);
-      // 钥模式：每条连接生成新 clientNonce 并随 auth 帧带出（§3.3），挑战回来时按它签名；
-      // 无钥时 keyAuth 为 null，auth 帧与旧版逐字节一致。
+      log("Connected to relay:", relayUrl);
+      // Key mode: generate a fresh clientNonce per connection and send it in the auth frame (section 3.3), signing the challenge against it;
+      // without a key, keyAuth is null and the auth frame is byte-identical to legacy.
       bridge.pendingClientNonce = null;
       let keyAuth: any = null;
       if (bridge.deviceKey) {
@@ -364,8 +363,8 @@ export function bridgeConnect(bridge: any) {
     };
 
     ws.onmessage = (ev: any) => {
-      // 归属守卫：suspendConnection / 关窗 / 被新连接取代后，这条 socket 上已在途的帧一律不执行。
-      // 只挡记账不够——handle() 会真的注入消息、执行命令，与“窗口关闭立即断开”的承诺对不上。
+      // Ownership guard: after suspendConnection / window close / supersede, ignore any in-flight frames from this socket.
+      // Dropping bookkeeping isn't enough — handle() injects messages and runs commands, violating immediate disconnect on window close.
       if (bridge.ws !== ws) return;
       bridge.lastInbound = Date.now();
       bridge.probeSentAt = 0;
@@ -375,31 +374,31 @@ export function bridgeConnect(bridge: any) {
       } catch {
         return;
       }
-      // 顶层兜底（与 forward()「绝不能抛」同一条红线）：单帧处理出异常只丢这一帧并记日志，
-      // 不能冒泡进 ws 事件分发、把宿主进程的事件循环带下水。只记帧类型/命令名，不记帧内容。
+      // Top-level safety net (same invariant as forward()): an exception in one frame drops only that frame and logs it,
+      // never bubbling into ws dispatch and taking down the host event loop. Log only frame type/command, never payload.
       try {
         const r: any = bridge.handle(msg);
         if (r && typeof r.catch === "function") {
-          r.catch((e: any) => log("处理帧异步异常:", msg.type, e?.message || String(e)));
+          r.catch((e: any) => log("Async frame handling error:", msg.type, e?.message || String(e)));
         }
       } catch (e: any) {
-        log("处理帧异常（已丢弃该帧）:", msg.type, typeof msg.command === "string" ? msg.command : "", e?.message || String(e));
+        log("Frame handling error (frame dropped):", msg.type, typeof msg.command === "string" ? msg.command : "", e?.message || String(e));
       }
     };
 
     ws.onclose = () => {
-      if (bridge.ws !== ws) return; // 已被更新的连接取代（重连竞态）：旧 socket 的 close 不能把新连接标成断开
+      if (bridge.ws !== ws) return; // Superseded by a newer connection (reconnect race): old socket close must not mark new connection down
       bridge.socketGone();
       if (bridge.closing) return;
       if (bridge.authFailed) {
-        log("鉴权失败，不重连（修正 .env 的 PI_REMOTE_TOKEN 后重启 pi）");
+        log("Authentication failed; not reconnecting (fix PI_REMOTE_TOKEN in .env and restart pi)");
         return;
       }
       if (!bridge.gateOpen()) {
-        log("窗口未开，不重连");
+        log("Window is closed; not reconnecting");
         return;
       }
-      log("relay 连接断开，安排重连");
+      log("Relay connection closed; scheduling reconnect");
       bridge.scheduleReconnect();
     };
 
@@ -409,20 +408,19 @@ export function bridgeConnect(bridge: any) {
       } catch {}
     };
   } catch (e: any) {
-    log("连接失败:", e?.message);
+    log("Connection failed:", e?.message);
     bridge.scheduleReconnect();
   }
 }
 
-/** 鉴权截止：onopen 发完鉴权帧后挂上；AUTH_RESULT_TIMEOUT_MS 内没等到 auth_result 就关掉
- *  这条 socket，让既有 onclose → scheduleReconnect 接管。归属按 socket 认：回调触发时连接
- *  已被新连接取代、或已经鉴权成功，都不动手。 */
+/** Auth deadline: armed right after sending the auth frame in onopen; closes this socket if auth_result does not arrive within AUTH_RESULT_TIMEOUT_MS,
+ *  letting onclose -> scheduleReconnect take over. Scoped by socket identity so superseded or already-authed connections are untouched. */
 export function bridgeArmAuthDeadline(bridge: any, ws: any) {
   bridge.clearAuthDeadline();
   bridge.authTimer = setTimeout(() => {
     bridge.authTimer = null;
     if (bridge.ws !== ws || bridge.authed || bridge.closing) return;
-    log("连接后", Math.round(AUTH_RESULT_TIMEOUT_MS / 1000), "秒未收到鉴权结果（auth_timeout），关闭连接重连");
+    log("No auth result within", Math.round(AUTH_RESULT_TIMEOUT_MS / 1000), "seconds after connecting (auth_timeout); closing to reconnect");
     try { ws.close(); } catch {}
   }, AUTH_RESULT_TIMEOUT_MS);
   if (bridge.authTimer.unref) bridge.authTimer.unref();
@@ -432,7 +430,7 @@ export function bridgeClearAuthDeadline(bridge: any) {
   if (bridge.authTimer) { clearTimeout(bridge.authTimer); bridge.authTimer = null; }
 }
 
-/** 当前连接没了（收到 close，或被判定为半开连接主动丢弃）：清掉只属于这条连接的状态 */
+/** Current connection is gone (closed or dropped as half-open): clear per-connection state. */
 export function bridgeSocketGone(bridge: any) {
   bridge.connected = false;
   bridge.authed = false;
@@ -440,7 +438,7 @@ export function bridgeSocketGone(bridge: any) {
   bridge.clearAuthDeadline();
   bridge.confirmedRoom = null;
   bridge.probeSentAt = 0;
-  // 钥模式的连接级状态一并作废：clientNonce 单次有效、ACK 请求标记按连接重计
+  // Reset key-mode per-connection state: clientNonce is single-use and ACK request flag is per connection
   bridge.pendingClientNonce = null;
   bridge.ackRequestSent = false;
   // Gate A: a key_stale room may ask for the current content key once
@@ -458,14 +456,14 @@ export function bridgeSocketGone(bridge: any) {
   bridge.encWriteRejected = false;
   bridge.encRejectLogged = false;
   bridge.migrationTrailerSent = false;
-  // 接管门控随连接作废（重连后 relay 补发当前值）；持留 dialog 交回本机弹窗——
-  // 答案通道已断，继续持留只会让调用方干等到超时（fail-open 红线）
+  // Dialog takeover gate resets with the connection (relay re-sends on reconnect); release held dialogs back to local —
+  // the answer channel is gone, so holding them would only stall the caller until timeout (fail-open invariant).
   bridge.dialogGateHasViewers = false;
   try { bridge.releaseAllHeldDialogs("local"); } catch {}
   if (bridge.syncTimer) { clearTimeout(bridge.syncTimer); bridge.syncTimer = null; }
   bridge.pendingDelta = null;
   bridge.pendingTools.clear();
-  // 这条连接上的等待窗作废；重连后由快照/对齐补齐，不能把旧队列发到新 socket。
+  // Drop the image-address wait window for this connection; reconnect snapshot/alignment will reconcile without leaking old queues onto a new socket.
   bridge.dropPendingImageAddress();
 }
 
@@ -476,21 +474,21 @@ export function bridgeArmLiveness(bridge: any) {
   if (bridge.livenessTimer.unref) bridge.livenessTimer.unref();
 }
 
-/** 每 LIVENESS_TICK_MS 跑一次；返回判定结果给测试看 */
+/** Runs every LIVENESS_TICK_MS; returns the verdict for tests. */
 export function bridgeCheckLiveness(bridge: any, now: number = Date.now()): string {
   const prev = bridge.lastTick || now;
   bridge.lastTick = now;
   if (bridge.closing || !bridge.ws || !bridge.connected) return "idle";
   if (now - prev > LIVENESS_TICK_MS + WAKE_GAP_MS) {
-    bridge.reviveConnection(`定时器晚了 ${Math.round((now - prev) / 1000)}s，像是刚从睡眠中醒来`);
+    bridge.reviveConnection(`timer fired ${Math.round((now - prev) / 1000)}s late; likely woke from sleep`);
     return "wake";
   }
   if (bridge.probeSentAt) {
     if (now - bridge.probeSentAt < PROBE_DEAD_MS) return "probing";
-    bridge.reviveConnection(`探活 ${Math.round((now - bridge.probeSentAt) / 1000)}s 没有回应`);
+    bridge.reviveConnection(`no probe response after ${Math.round((now - bridge.probeSentAt) / 1000)}s`);
     return "dead";
   }
-  // 只在空闲、且 relay 已确认本连接拥有这个房间时探：sync 对不属于本连接的房间不回包；忙时补尾部会和在途事件抢先后
+  // Probe only when idle and relay has confirmed ownership of this room: sync is ignored for unowned rooms, and tail appends during busy turns race live events.
   if (!bridge.authed || !bridge.relayV3 || bridge.busy || !bridge.roomId || bridge.confirmedRoom !== bridge.roomId) return "ok";
   if (now - bridge.lastInbound < IDLE_PROBE_MS) return "ok";
   bridge.flushPending();
@@ -499,11 +497,11 @@ export function bridgeCheckLiveness(bridge: any, now: number = Date.now()): stri
   return "probe";
 }
 
-/** 丢掉疑似半开的连接，立刻另起一条。旧 socket 摘掉回调再关：半开时 close 握手可能永远等不到回音 */
+/** Drop a suspected half-open connection and open a new one immediately. Detach callbacks first because a half-open close handshake may never return. */
 export function bridgeReviveConnection(bridge: any, why: string) {
   const ws = bridge.ws;
   if (!ws) return;
-  log("relay 连接疑似已断（", why, "），丢弃旧连接立刻重连");
+  log("Relay connection appears dead (", why, "); dropping and reconnecting immediately");
   bridge.socketGone();
   bridge.detachSocket(ws);
   try { ws.close(); } catch {}
@@ -529,16 +527,16 @@ export function bridgeSend(bridge: any, obj: any, opts?: { essential?: boolean }
   try {
     payload = JSON.stringify(obj);
   } catch (e: any) {
-    // 循环引用/超深结构：必须留痕，否则远端只看到"命令超时"
-    log("发送序列化失败:", obj && obj.type, e?.message);
-    if (obj && obj.type === "command_result") return bridge.send({ type: "command_result", room: obj.room, id: obj.id, ok: false, code: "internal", error: "结果无法序列化：" + (e?.message || e) }, opts);
+    // Circular references / overly deep structures: record it, otherwise the remote side only sees a command timeout
+    log("Failed to serialize outgoing frame:", obj && obj.type, e?.message);
+    if (obj && obj.type === "command_result") return bridge.send({ type: "command_result", room: obj.room, id: obj.id, ok: false, code: "internal", error: "Result cannot be serialized: " + (e?.message || e) }, opts);
     return false;
   }
-  // 超过 relay local 通道单帧上限的帧会让 relay 直接断开连接（1009）→ 重连 → 再发 → 再断。
-  // 字符数 ×3 ≥ 字节数：绝大多数帧不用真的去算字节
+  // Frames exceeding relay's local channel max cause relay to disconnect (1009) -> reconnect -> resend -> disconnect loop.
+  // chars * 3 >= bytes: avoids measuring byteLength for most frames.
   if (payload.length * 3 > FRAME_MAX_BYTES && Buffer.byteLength(payload, "utf8") > FRAME_MAX_BYTES) {
     const smaller = oversizeFallback(obj, Buffer.byteLength(payload, "utf8"));
-    log("帧超过单帧上限，已降级:", obj && obj.type, (obj && obj.event && obj.event.type) || "", Math.round(payload.length / 1048576) + "MB");
+    log("Frame exceeded max frame size; degraded:", obj && obj.type, (obj && obj.event && obj.event.type) || "", Math.round(payload.length / 1048576) + "MB");
     if (!smaller) return false;
     try {
       payload = JSON.stringify(smaller);
@@ -549,12 +547,12 @@ export function bridgeSend(bridge: any, obj: any, opts?: { essential?: boolean }
   return bridge.sendRaw(payload, opts, obj && obj.type);
 }
 
-/** 关键帧把发送缓冲顶过硬上限：断开重连（不清退避；认证成功后会从 1s 重新开始）。
- *  不能在这里继续 send：bufferedAmount 只增不减会把 TUI 进程内存拖爆。 */
+/** Essential frame pushed send buffer past hard cap: disconnect and reconnect (keep backoff; auth success resets it to 1s).
+ *  Continuing to send would grow bufferedAmount without bound and exhaust TUI process memory. */
 export function bridgeReconnectForBacklog(bridge: any, what: string, buffered: number, bytes: number) {
   if (!bridge._backlogHardLogged || Date.now() - bridge._backlogHardLogged > 5000) {
     bridge._backlogHardLogged = Date.now();
-    log("发送背压超过硬上限，断开重连:", what || "raw", "buffered=", Math.round(buffered / 1048576) + "MB", "frame=", Math.round(bytes / 1048576) + "MB");
+    log("Send backlog exceeded hard cap; disconnecting to reconnect:", what || "raw", "buffered=", Math.round(buffered / 1048576) + "MB", "frame=", Math.round(bytes / 1048576) + "MB");
   }
   const ws = bridge.ws;
   bridge.socketGone();
@@ -565,16 +563,16 @@ export function bridgeReconnectForBacklog(bridge: any, what: string, buffered: n
   if (!bridge.closing && !bridge.authFailed && bridge.gateOpen()) bridge.scheduleReconnect();
 }
 
-/** 发送已序列化好的字符串（快照等大帧：避免 stringify → parse → stringify 的双倍 CPU） */
+/** Send a pre-serialized JSON string (used for snapshots and large frames to avoid stringify -> parse -> stringify CPU overhead). */
 export function bridgeSendRaw(bridge: any, payload: string, opts?: { essential?: boolean }, what?: string): boolean {
   if (!bridge.ws || !bridge.connected) return false;
   const essential = !!(opts && opts.essential);
   const buffered = Number(bridge.ws.bufferedAmount) || 0;
-  // 背压：慢网络下 bufferedAmount 无人理会会让 TUI 进程内存持续膨胀
+  // Backpressure: unchecked bufferedAmount on slow networks would grow TUI memory indefinitely
   if (!essential && buffered > (bridge.constructor as any).SEND_BACKLOG_BYTES) {
     if (!bridge._backlogLogged || Date.now() - bridge._backlogLogged > 5000) {
       bridge._backlogLogged = Date.now();
-      log("发送背压：丢弃可丢帧", what || "", "buffered=", buffered);
+      log("Send backpressure: dropping droppable frame", what || "", "buffered=", buffered);
     }
     return false;
   }
@@ -589,7 +587,7 @@ export function bridgeSendRaw(bridge: any, payload: string, opts?: { essential?:
     bridge.ws.send(payload);
     return true;
   } catch (e: any) {
-    log("发送失败:", what || "raw", e?.message);
+    log("Send failed:", what || "raw", e?.message);
     return false;
   }
 }
@@ -602,7 +600,7 @@ export function bridgeArmCoalesce(bridge: any, ms: number) {
   }, ms);
 }
 
-/** 把挂起的合并帧按到达顺序发出。任何非合并事件发送前都必须先调用它，保证远端看到的顺序与本机一致 */
+/** Flush queued coalesced frames in arrival order. Call before sending any non-coalesced event so remote order matches local order. */
 export function bridgeFlushPending(bridge: any) {
   if (bridge.coalesceTimer) { clearTimeout(bridge.coalesceTimer); bridge.coalesceTimer = null; }
   if (bridge.pendingDelta) {
@@ -650,7 +648,7 @@ export function bridgeSendEvent(bridge: any, ev: any, essential: boolean) {
     if (bridge.encWriteRejected && BODY_EVENT_TYPES.has(ev.type)) {
       if (!bridge.encRejectLogged) {
         bridge.encRejectLogged = true;
-        log("错误：relay 已以 crypto_required 拒绝本房的加密写入，已停止发送正文（不会回退明文）；请先处理 relay 侧问题");
+        log("Error: relay rejected encrypted write for this room with crypto_required; stopping body sends (will not fall back to plaintext). Fix the relay-side issue first.");
       }
       return;
     }
@@ -660,18 +658,18 @@ export function bridgeSendEvent(bridge: any, ev: any, essential: boolean) {
   bridge.send({ type: "event", room: bridge.roomId, event: ev }, { essential });
 }
 
-/** 流式草稿截断记录：累计字符数只做诊断；5 秒内最多写一行日志，避免每帧刷盘。 */
+/** Record streaming draft truncation: cumulative count is for diagnostics only; log at most once every 5s. */
 export function bridgeNoteStreamTruncated(bridge: any, type: string, dropped: number) {
   if (dropped <= 0) return;
   bridge.streamTruncatedChars += dropped;
   const now = Date.now();
   if (!bridge._streamTruncatedLoggedAt || now - bridge._streamTruncatedLoggedAt > 5000) {
     bridge._streamTruncatedLoggedAt = now;
-    log("流式草稿超过上限，已截断:", type, "丢弃", dropped, "字符，累计", bridge.streamTruncatedChars);
+    log("Streaming draft exceeded limit and was truncated:", type, "dropped", dropped, "chars, total", bridge.streamTruncatedChars);
   }
 }
 
-/** text/thinking delta 入口先封顶：单条超大 delta 也不进 pendingDelta。 */
+/** Cap text/thinking deltas on ingress so a single oversized delta never enters pendingDelta. */
 export function bridgeCapDeltaEvent(bridge: any, ev: any) {
   const a = ev && ev.type === "message_update" ? ev.assistantMessageEvent : null;
   if (!a || (a.type !== "text_delta" && a.type !== "thinking_delta") || typeof a.delta !== "string") return ev;
@@ -680,7 +678,7 @@ export function bridgeCapDeltaEvent(bridge: any, ev: any) {
   return { ...ev, assistantMessageEvent: { ...a, delta: a.delta.slice(0, STREAM_DELTA_MAX_CHARS) } };
 }
 
-/** 合并时只保留剩余额度，超出部分计数后丢弃（message_end 会补权威全文）。 */
+/** Append only up to remaining budget while coalescing; excess is counted and dropped (message_end carries authoritative full text). */
 export function bridgeAppendDelta(bridge: any, pending: any, a: any) {
   const cur = pending.assistantMessageEvent.delta;
   if (cur.length >= STREAM_DELTA_MAX_CHARS) {
@@ -696,7 +694,7 @@ export function bridgeAppendDelta(bridge: any, pending: any, a: any) {
   bridge.noteStreamTruncated(a.type, a.delta.length - room);
 }
 
-/** 已投影的事件入口：有 message_end 在等图片地址时先排队，保证顺序不变 */
+/** Entry point for projected events: queue while a message_end is waiting for its image address to preserve order. */
 export function bridgeEmitEvent(bridge: any, ev: any) {
   if (!ev || !bridge.roomId) return;
   if (bridge.pendingImageAddress) {
@@ -706,7 +704,7 @@ export function bridgeEmitEvent(bridge: any, ev: any) {
   bridge.emitEventNow(ev);
 }
 
-/** 真正进入合并/发送队列；等待图片地址的 message_end 补完地址后也从这里发出。 */
+/** Actually enter the coalesce/send pipeline; a paused message_end also emits through here once addressed. */
 export function bridgeEmitEventNow(bridge: any, ev: any) {
   if (!ev || !bridge.roomId) return;
   ev = bridge.capDeltaEvent(ev);
@@ -726,7 +724,7 @@ export function bridgeEmitEventNow(bridge: any, ev: any) {
   }
   if (ev.type === "tool_execution_update" && ev.toolCallId) {
     if (bridge.pendingDelta) bridge.flushPending();
-    // partialResult 是累积全量：同一工具只需要最新一帧
+    // partialResult is cumulative: only the latest frame per tool call is needed
     bridge.pendingTools.delete(String(ev.toolCallId));
     bridge.pendingTools.set(String(ev.toolCallId), ev);
     bridge.armCoalesce(TOOL_UPDATE_COALESCE_MS);
@@ -737,8 +735,8 @@ export function bridgeEmitEventNow(bridge: any, ev: any) {
   bridge.sendEvent(ev, !DROPPABLE_FORWARD.has(ev.type));
 }
 
-/** 从当前分支里找回“这条 message 对应的持久化条目”。只认对象同一性（pi 的
- *  SessionManager.appendMessage(event.message) 存的就是同一个对象），不做内容相似匹配。 */
+/** Find the persisted session entry for this message in the current branch. Matches by object identity only
+ *  (pi's SessionManager.appendMessage(event.message) stores the exact same object), never by content similarity. */
 export function bridgePersistedMessageEntry(bridge: any, message: any): { entryId: string; raw: any[] } | null {
   if (!message) return null;
   let sm: any = null;
@@ -766,7 +764,7 @@ export function bridgePersistedMessageEntry(bridge: any, message: any): { entryI
       if (hit) return hit;
     }
   }
-  // 有的 runtime/测试只暴露 leaf：回读 leaf 同样只认对象同一性，内容像不算。
+  // Some runtimes/tests only expose leaf: read back leaf by object identity only, never by similar content.
   try {
     if (typeof sm.getLeafId === "function" && typeof sm.getEntry === "function") {
       const leafId = sm.getLeafId();
@@ -779,8 +777,8 @@ export function bridgePersistedMessageEntry(bridge: any, message: any): { entryI
   return null;
 }
 
-/** message_end 先挂起（只有投影里出现 omit 图片才挂）：pi 已经持久化时这里第一时间补地址；
- *  还没持久化就微任务/下一拍再回读，最多几十次；拿不到就原样发出，不猜。 */
+/** Pause message_end (only if its projection has an omitted image): attach address right away if already persisted,
+ *  otherwise retry on microtask/next tick up to a few dozen times; if still not found, emit unchanged without guessing. */
 export function bridgeBeginImageAddressWait(bridge: any, event: any, frame: any): boolean {
   if (!event || event.type !== "message_end" || !frame || frame.type !== "message_end") return false;
   if (!rawHasAddressableImage(event.message) || !projectedHasOmittedImage(frame.message)) return false;
@@ -789,10 +787,10 @@ export function bridgeBeginImageAddressWait(bridge: any, event: any, frame: any)
   const canLookup = sm && (typeof sm.getBranch === "function" || typeof sm.getEntries === "function" ||
     (typeof sm.getLeafId === "function" && typeof sm.getEntry === "function"));
   if (!canLookup) return false;
-  // 之前若还有一条在等（极端的同步连发），先把它按无地址原样放出去，避免覆盖/乱序。
+  // If a previous entry is still waiting (extreme synchronous burst), flush it unaddressed to avoid overwriting or reordering.
   if (bridge.pendingImageAddress) bridge.finishImageAddress(null);
   if (bridge.pendingDelta || bridge.pendingTools.size) bridge.flushPending();
-  // 有的 runtime 会先把消息放进 branch 再发扩展事件：能同步定位就不引入等待。
+  // Some runtimes append to the branch before emitting the extension event: attach synchronously to avoid waiting.
   const syncHit = bridge.persistedMessageEntry(event.message);
   if (syncHit) {
     bridge.emitEvent(addressProjectedFrame(frame, syncHit.raw, syncHit.entryId));
@@ -839,7 +837,7 @@ export function bridgeResolveImageAddress(bridge: any) {
   bridge.scheduleImageAddressResolve();
 }
 
-/** entry_appended 自带真实条目 id：如果正好是挂起的那条，立刻补地址放行。 */
+/** entry_appended carries the real entry id: if it matches the pending message, attach its address and release immediately. */
 export function bridgeTryResolveImageAddress(bridge: any, entry: any): boolean {
   const p = bridge.pendingImageAddress;
   if (!p || !entry || typeof entry !== "object" || typeof entry.id !== "string" || !entry.id) return false;
@@ -853,8 +851,8 @@ export function bridgeTryResolveImageAddress(bridge: any, entry: any): boolean {
   return true;
 }
 
-/** 放行挂起的 message_end：能定位就补 entryId/blockIndex（原数组下标），然后把等待期间
- *  排队的事件按原顺序发出。拿不到地址时 frame 原样发出，不在消息上伪造任何定位字段。 */
+/** Release the paused message_end: attach entryId/blockIndex (original array index) if found, then emit queued events in original order.
+ *  If no address was resolved, emit the frame unchanged without fabricating location fields. */
 export function bridgeFinishImageAddress(bridge: any, hit: { entryId: string; raw: any[] } | null) {
   const p = bridge.pendingImageAddress;
   if (!p) return;
@@ -870,27 +868,27 @@ export function bridgeDropPendingImageAddress(bridge: any) {
   bridge.pendingImageAddress = null;
 }
 
-/** 当前分支里最近一份任务清单（todo 工具结果 / plan-mode entry）；没有返回 null。 */
+/** Most recent task list in the current branch (todo tool result / plan-mode entry), or null if none. */
 export function bridgeBranchTaskList(bridge: any): any | null {
   try {
     const sm = bridge.ctx && bridge.ctx.sessionManager;
     if (!sm || typeof sm.getBranch !== "function") return null;
     return taskListFromBranch(sm.getBranch() || []);
   } catch {
-    // sessionManager getter 在 runtime 失效时直接抛（同 bindSession）
+    // sessionManager getter throws when runtime is stale (same as bindSession)
     return null;
   }
 }
 
-/** 对齐/快照之后补发任务清单：分支里有状态才发（空清单只在明确清空时发，不伪造）。
- *  不带 seq/rev，relay 按房间缓存后给新观众补发。 */
+/** Re-emit task list after sync/snapshot: emit only when the branch has state (never fabricate an empty list).
+ *  Carries no seq/rev; relay caches it per room and replays it to late-joining viewers. */
 export function bridgePushTaskList(bridge: any) {
   const state = bridge.branchTaskList();
   if (state) bridge.emitEvent(state);
 }
 
-/** todo 工具执行结束：用本次 result.details 即时发（此刻 toolResult 可能还没进分支）。
- *  嵌套调用（parentToolCallId）不进主分支，非 todo 工具不发。 */
+/** After a todo tool finishes: emit immediately from result.details (toolResult may not be on the branch yet).
+ *  Ignore nested calls (parentToolCallId) and non-todo tools. */
 export function bridgePushTaskListFromTool(bridge: any, event: any) {
   if (!event || event.parentToolCallId) return;
   if (!isTodoToolName(event.toolName)) return;
@@ -900,7 +898,7 @@ export function bridgePushTaskListFromTool(bridge: any, event: any) {
   bridge.emitTaskList(tasks, "todo", Date.now());
 }
 
-/** plan-mode 扩展 appendEntry 的即时推送（会话内状态变化不一定伴随工具执行）。 */
+/** Immediate push for plan-mode appendEntry (state updates inside a session don't always accompany a tool execution). */
 export function bridgePushTaskListFromEntry(bridge: any, entry: any) {
   const plan = taskListFromPlanEntry(entry);
   if (!plan) return;

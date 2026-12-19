@@ -11,17 +11,17 @@ ExecStart=/usr/local/bin/node relay/server.js
 Restart=on-failure
 RestartSec=2
 Environment=NODE_ENV=production
-# 索引里有设备名/项目路径/会话标题：默认 0644 会让同机其它用户读到。UMask 统一收紧到 0600/0700。
+# The index contains device names, project paths, and session titles: default 0644 would let other local users read them. UMask tightens new files to 0600/0700.
 UMask=0077
 NoNewPrivileges=yes
 PrivateTmp=yes
 ProtectSystem=strict
 ProtectHome=yes
 ReadWritePaths=/opt/pi-remote/app/data /opt/pi-remote/app/logs
-# token 只放在 /etc/pi-remote.env（权限 600，绝不入库）。
-# 前缀 - 表示这个文件可以暂时不存在。
-# 不要在这里设置 PI_REMOTE_PERSIST_TRANSCRIPTS：不设置 = 默认停写对话正文。
-# 索引在 WorkingDirectory/data/accounts，部署不删除。
+# Store tokens only in /etc/pi-remote.env (mode 600, never commit to git).
+# The leading - allows the file to be absent temporarily.
+# Do not set PI_REMOTE_PERSIST_TRANSCRIPTS here: leaving it unset disables transcript persistence by default.
+# The index lives in WorkingDirectory/data/accounts and is never deleted by deploys.
 EnvironmentFile=-/etc/pi-remote.env
 
 [Install]

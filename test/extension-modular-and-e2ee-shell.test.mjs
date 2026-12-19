@@ -5,10 +5,11 @@ import os from "node:os";
 import path from "node:path";
 import crypto from "node:crypto";
 import { spawnSync } from "node:child_process";
+import { fileURLToPath } from "node:url";
 import { createJiti } from "jiti";
 import { assembleExtension, MANIFEST, AUTO_GEN_BANNER } from "../scripts/build-extension.mjs";
 
-const REPO = path.resolve(new URL("..", import.meta.url).pathname);
+const REPO = path.resolve(fileURLToPath(new URL("..", import.meta.url)));
 const TMP = fs.mkdtempSync(path.join(os.tmpdir(), "pi-ext-mod-e2ee-"));
 const LOG_PATH = path.join(TMP, "ext.log");
 process.env.PI_REMOTE_LOG = LOG_PATH;

@@ -1,476 +1,475 @@
-# 更新记录（Changelog）
+# Changelog
 
-本项目所有值得注意的变更都记在这里，按版本倒序。版本号遵循语义化版本。
+All notable changes to this project are documented here in reverse chronological order. Version numbers follow Semantic Versioning.
 
-## 未发布（Unreleased）
+## Unreleased
 
-relay 新增 Docker 一键部署（部署方式补充，不改运行时行为）：
+Added one-command Docker deployment for the relay (deployment option only; no runtime behavior changes):
 
-- **Docker Compose 一条命令启动** — 新增 `deploy/docker/`：Dockerfile（`node:22-bookworm-slim`、仅生产依赖、非 root 运行，只含 relay 与预构建网页）、docker-compose.yml（数据存命名卷、`restart: unless-stopped`、`/healthz` 健康检查；7001 默认只发布到宿主机回环）与 `.env.example`（token 经 `.env` 注入，缺必填 token 时 compose 拒绝启动）。说明见 `deploy/docker/README.md`，运维手册新增第 3.1 节索引。
-- **升级前只读自检** — 新增 `deploy/docker/pre-upgrade-check.cjs`：升级换镜像前校验账号索引与房间文件可读、JSONL 索引逐行可解析、目录可写；只读不改数据，不过（退出码 1）就先停下处理。个别坏行只告警，与 relay 加载时跳过坏行的口径一致。
+- **One-command Docker Compose startup** — Added `deploy/docker/`: Dockerfile (`node:22-bookworm-slim`, production dependencies only, non-root user, containing only the relay and prebuilt web assets), `docker-compose.yml` (data stored in a named volume, `restart: unless-stopped`, `/healthz` health check; port 7001 published to host loopback only by default), and `.env.example` (tokens injected via `.env`; compose refuses to start when required tokens are missing). See `deploy/docker/README.md`, indexed in Section 3.1 of the ops manual.
+- **Read-only pre-upgrade self-check** — Added `deploy/docker/pre-upgrade-check.cjs`: before swapping images during an upgrade, verifies account index and room files are readable, JSONL index lines parse cleanly, and directories are writable. Read-only (modifies nothing); exits 1 so upgrades stop when failing. Individual corrupt lines emit warnings only, matching the relay's skip-bad-line load behavior.
 
 ## 2.1.29 — 2026-11-23
 
-全项目潜在缺陷审计与集中修复（安全边界、存储完整性、加密闭环、终端与跨平台、前端与六语言 i18n）：
+Repo-wide latent defect audit and consolidated fixes (security boundaries, storage integrity, E2E encryption loop, terminal & cross-platform, frontend & six-language i18n):
 
-- **入口安全与跨设备边界加固** — 修复 7001 端口未鉴权 `pair_request` + `pair` 配对绕过（`handlePair` 拒绝兑换待确认二维码条目并及时清理过期/异常连接）；阻止跨设备 `room_register` 强占活跃房间并修复改注册离线竞态；`adminSig` 禁止无钥 token 连接重放并增加 `adminTs` + `adminNonce` 防重放校验；修复静态服务 symlink 逃逸与 `normPath` `..` 路径遍历。
-- **信任口径统一（已登录即本机使用权）** — 远程 bash（`!命令`）与交互式 PTY 终端统一为默认开启，支持通过 `PI_REMOTE_ALLOW_BASH=0` 或 `PI_REMOTE_DISABLE_SHELL=1` 显式关闭。
-- **存储与历史完整性** — 修复 `relay/store.js` 重启后分片封存写入 `.0NaN.jsonl` 丢历史、异步索引 `ReferenceError` 及 `[0-9a-segmentFile]` 正则损坏；修复保留期清理 `sweep()` 支持分组与分片目录；修复 `deploy/session-library.cjs` 旧版平铺会话改名隐藏消息及 ISO 时间戳解析。
-- **端到端加密闭环** — 修复扩展未解密加密 `message` 帧、加密房明文事件外泄、加密房 `echoH` 回显重复、`alignTail` 大图预算哈希不一致与 ACK 轮换冲突；补齐 relay 侧 `enc: 1` 与 `cryptoPlaintextRooms` 策略校验、`ackTracker` 按连接建键与晚到端 `key_mismatch` 告警。
-- **交互式 PTY 终端与设备/部署修复** — PTY 代理改为非阻塞 `master` + 写缓冲解决 macOS 大段粘贴死锁，`shell_*` 加入 `IMMEDIATE_COMMANDS` 避免被长命令阻塞，关闭时清理完整子进程树避免残留孤儿进程，新增输出 `seq` 去重；修复 `device.sh up`（macOS / Linux）连远端 relay 缺 `--allow-remote` 必败、`darwin/device.sh` 缺失 Homebrew/nvm `PATH`、`linux/device.cjs` `--` 崩溃、`attach.cjs` 重启竞态与死窗格残留、`cloudflared.cjs` macOS 缓存死循环与启动竞态、Docker 两阶段构建与密钥隔离以及 `pre-upgrade-check.cjs` JSON 锁解析。
-- **前端体验、六语言 i18n 与首屏体积优化** — 修复惰性会话发送期间切房跨房串发、失败气泡重试报错、语音听写切房/发送不停止与四语识别缺失、`ProviderConfigModal` 无条件 `authHeader: true` 破坏 `auth.json`、设置页重启/升级轮询器并发堆积、Device Hub 返回态与防休眠乐观态遮蔽；修复审批卡标题与 `ja`/`ko`/`es`/`fr` 四语正则遗漏；语言包与设置页改为按需动态加载，入口主包由 2.46 MB 降至 4.8 KB 引导 + 611 KB `PiApp`；`npm test` 纳入全部 193 个测试文件并修复全部 7 项基线失败与非英语 locale 下 `i18n.test.mjs` 失败。
+- **Entry-point security & cross-device boundary hardening** — Fixed unauthenticated `pair_request` + `pair` bypass on port 7001 (`handlePair` now rejects pending QR entries and promptly cleans up expired/abnormal connections); blocked cross-device `room_register` takeover of active rooms and fixed re-registration offline races; prohibited keyless token connections from replaying `adminSig` and added `adminTs` + `adminNonce` anti-replay checks; fixed static-server symlink escape and `normPath` `..` traversal.
+- **Unified trust model (signed-in = local machine access)** — Remote bash (`!command`) and interactive PTY terminal are both enabled by default and can be explicitly disabled via `PI_REMOTE_ALLOW_BASH=0` or `PI_REMOTE_DISABLE_SHELL=1`.
+- **Storage & history integrity** — Fixed `relay/store.js` sealing segments as `.0NaN.jsonl` after restart (history loss), async index `ReferenceError`, and corrupted `[0-9a-segmentFile]` regex; fixed retention `sweep()` to support grouped and segmented directories; fixed `deploy/session-library.cjs` hiding messages after renaming legacy flat sessions and ISO timestamp parsing.
+- **End-to-end encryption closure** — Fixed extension failing to decrypt encrypted `message` frames, plaintext event leaks in encrypted rooms, duplicate `echoH` echoes in encrypted rooms, hash mismatches in `alignTail` with large-image budgets, and ACK rotation conflicts; added relay-side `enc: 1` and `cryptoPlaintextRooms` policy enforcement, per-connection `ackTracker` keys, and late-joiner `key_mismatch` warnings.
+- **Interactive PTY terminal & device/deployment fixes** — Switched PTY proxy to non-blocking `master` + write buffer to resolve macOS large-paste deadlocks; added `shell_*` to `IMMEDIATE_COMMANDS` so long commands don't block it; cleaned up the full child process tree on close to prevent orphaned processes; added output `seq` deduplication; fixed `device.sh up` (macOS / Linux) always failing against remote relays without `--allow-remote`, missing Homebrew/nvm `PATH` in `darwin/device.sh`, `--` crash in `linux/device.cjs`, restart races and dead-pane remnants in `attach.cjs`, macOS cache loop and startup races in `cloudflared.cjs`, Docker two-stage build & secret isolation, and JSON lock parsing in `pre-upgrade-check.cjs`.
+- **Frontend UX, six-language i18n & initial bundle size** — Fixed cross-room message leaks when switching rooms during lazy-session send, retry errors on failed bubbles, voice dictation failing to stop on room switch/send and missing recognition in four languages, `ProviderConfigModal` unconditionally setting `authHeader: true` (breaking `auth.json`), piling-up restart/upgrade pollers in Settings, Device Hub back-navigation state and keep-awake optimistic masking; fixed approval card titles and missing regex rules for `ja`/`ko`/`es`/`fr`; switched locale packs and Settings to on-demand dynamic imports, cutting entry bundle from 2.46 MB to a 4.8 KB bootstrap + 611 KB `PiApp`; included all 193 test files in `npm test` and fixed all 7 baseline failures plus `i18n.test.mjs` failures under non-English locales.
 
 ## 2.1.28 — 2026-11-22
 
-- **六种界面语言与语言切换（英文框架为社区贡献 @siviae，PR #2）** — 界面语言可在登录页与设置中切换：简体中文 / English / 日本語 / 한국어 / Español / Français，偏好存入本地设置；未保存时按浏览器语言决定。实现为构建期源码级翻译（以中文原文为键、每种语言一部 2583 条字典），中文模式下字符串原样返回、行为不变；消息内容、代码、设备名与服务器原始错误不翻译。某语言缺译时先回退英文，不会中英混杂。设备端审批的本地终端选项标签与拦截理由同步英文化，协议线缆值不变。
-- **i18n 覆盖守卫进默认测试清单** — `test/i18n.test.mjs` 加入 `npm test`：源码新增中文文案而任一语言字典漏译时，测试会直接报警。
+- **Six interface languages & language switcher (English framework contributed by @siviae, PR #2)** — UI language can be switched on the login page and in Settings: Simplified Chinese / English / Japanese / Korean / Spanish / French, persisted in local preferences; defaults to browser language when unset. Implemented via build-time source-level translation (keyed by original Chinese strings, with a 2,583-entry catalog per language); Chinese mode returns strings verbatim with zero behavior change. Message bodies, code, device names, and raw server errors are never translated. Missing translations fall back to English first so languages do not mix. Local terminal option labels and block reasons for device-side approvals were also aligned to English without changing wire values.
+- **i18n coverage guard in default test suite** — Added `test/i18n.test.mjs` to `npm test`: fails immediately when new UI copy lacks a translation in any language catalog.
 
 ## 2.1.27 — 2026-11-19
 
-合入 Mac 本地完成的一批更新：
+Merged a batch of updates completed locally on macOS:
 
-- **macOS 设备端补齐** — 新增 `deploy/darwin/` 设备套件（device.cjs / device.sh / supervise-attach.sh）：连接窗口在 tmux 会话中受监督运行，Mac 设备的「重启设备端」「更新设备端组件」自此可用（此前仅 Linux 支持）；Pi 查找路径、doctor 提示按 macOS 口径适配（Homebrew 前缀、brew install tmux）。
-- **防休眠** — 设备端新增防休眠控制（macOS 用 caffeinate、Linux 用 systemd-inhibit），网页可查看与开关；该命令直达设备端，不依赖打开的会话。
-- **设备中枢** — 新增设备总览界面，集中查看各设备状态并快速切换。
-- **终端窗格** — 对话页新增终端窗格（xterm.js），带自定义滚动条。
-- **设置页深化** — 没有打开的会话时，设置、模型供应商与 MCP 服务器等配置命令也可直达设备端执行；设置页内的 Pi 更新 / 重启流程与结果反馈补齐，默认模型选择体验修整。
-- **会话懒加载与工作区动作** — 会话按需载入、恢复时的呈现修整；会话 fork / 复制与工作区动作补齐。
-- **语音输入** — 输入框新增语音听写。
-- **视觉打磨** — squircle 圆角、托盘与窗格导轨、使用量页等细节修整。
+- **macOS device tooling parity** — Added `deploy/darwin/` device kit (`device.cjs` / `device.sh` / `supervise-attach.sh`): connection windows run supervised inside tmux, enabling "Restart device" and "Update device components" on Mac devices (previously Linux-only); adapted Pi lookup paths and doctor hints for macOS (Homebrew prefix, `brew install tmux`).
+- **Keep awake** — Added device-side keep-awake control (`caffeinate` on macOS, `systemd-inhibit` on Linux), inspectable and toggleable from the web UI; command routes directly to the device without requiring an open session.
+- **Device Hub** — Added device overview screen to inspect device statuses and switch quickly.
+- **Terminal pane** — Added terminal pane (`xterm.js`) to the conversation page with custom scrollbar.
+- **Settings page expansion** — Settings, model providers, and MCP server configuration commands now execute directly against the device even with no open session; completed Pi update/restart flows and result feedback inside Settings; refined default model selection.
+- **Lazy session loading & workspace actions** — Refined on-demand session loading and restore presentation; completed session fork / clone and workspace actions.
+- **Voice input** — Added voice dictation to the composer.
+- **Visual polish** — Refined squircle corners, tray and pane rails, usage page, and other details.
 
 ## 2.1.26 — 2026-11-14
 
-两处界面清理：
+Two UI cleanups:
 
-- **手机会话菜单副标题去掉设备名** — 从本设备列表打开会话操作菜单时，副标题只显示「目录名 · N 条」；从待答、搜索等跨设备入口打开时仍带设备名以便认清是哪台设备的会话，删除确认同此口径。
-- **删除无效的「设备筛选」偏好** — 显示选项里原有一组设备筛选，但它从未真正影响过任何列表（侧栏一直按当前选中设备过滤）。现整组移除；旧版本存下的该项设置会被自动忽略，不影响其他偏好。
+- **Dropped device name from mobile session menu subtitle** — When opening the session action menu from the current device's list, the subtitle shows only "<folder> · N messages"; cross-device entry points such as Pending and Search keep the device name so it's clear which device owns the session (same rule for delete confirmation).
+- **Removed dead "Device filter" preference** — Display options previously included a device filter that never actually affected any list (the sidebar always filtered by the selected device). Removed entirely; saved values from older versions are silently ignored without affecting other preferences.
 
 ## 2.1.25 — 2026-11-14
 
-修「更新设备端组件」结果显示的两处细节（v2.1.24 发布后补验发现，功能本身不受影响）：
+Fixed two result-display details in "Update device components" (found during post-v2.1.24 verification; the feature itself was unaffected):
 
-- **结果行一次写全** — 此前设备端先写下成功状态、之后才把「Pi 已重启加载新扩展」补进结果说明，界面在状态落定时停下刷新，最终只显示前半句。现在设备端做完 Pi 重启后一次性写入完整结果。
-- **重开面板能读回上次结果** — 此前设备有活动会话时，重开「系统操作」读不回上次操作的结果行；现在面板打开时直查设备端的操作状态并与诊断信息按新鲜程度合并显示。
+- **Write full result line atomically** — Previously the device wrote the success status first and appended "Pi restarted with new extension" afterward; the UI stopped polling once the status settled, showing only the first half. The device now writes the complete result in one step after restarting Pi.
+- **Reopening panel restores last result** — Previously, when a device had an active session, reopening "System operations" could not read back the last operation's result line; the panel now queries the device's operation state directly on open and merges it with diagnostics by freshness.
 
 ## 2.1.24 — 2026-11-14
 
-修复 v2.1.23「更新设备端组件」的两个缺陷（发布后真实验收发现）：
+Fixed two defects in v2.1.23 "Update device components" (caught in live post-release acceptance testing):
 
-- **换文件改为合并方式** — 此前更新会整目录替换 deploy/，从代码仓安装的设备会因此丢失发布包未包含的文件（包括 attach 拉起 Pi 必需的 start-pi.sh，更新后 Pi 无法打开）。现在只覆盖/新增发布包内有的文件，包外文件一律保留；回滚同样按合并方式还原并清掉本次新增文件。自动备份行为不变。
-- **组件更新后 Pi 必定自动重启** — 此前以纯连接窗口方式常驻的设备端在组件更新后不会重启 Pi（房间一直离线到手动重启）；现在设备端注册完成即执行该重启，与启动方式无关。
-- **Linux 设备包补入 deploy/start-pi.sh** — 此前 Linux 包一直缺这个 attach 拉起 Pi 的必需脚本（macOS / Windows 包都有），从发布包安装的 Linux 设备因此无法经网页打开 Pi；本版补齐。
+- **Merged file replacement instead of full directory swap** — Updates previously replaced all of `deploy/`, wiping files omitted from the release bundle on repo-installed devices (including `start-pi.sh`, required by attach to launch Pi, leaving Pi unable to start). Updates now overwrite/add only files present in the release bundle and keep all extra files untouched; rollback likewise restores by merging and removes files newly added by the update. Automatic backups remain unchanged.
+- **Pi always restarts after component update** — Previously, standalone attach-window daemons did not restart Pi after updating components (leaving rooms offline until manual restart); the device now triggers the restart as soon as registration finishes regardless of launch mode.
+- **Added `deploy/start-pi.sh` to Linux device bundle** — The Linux bundle previously lacked this required launch script (present in macOS / Windows bundles), preventing Linux release-bundle installs from starting Pi from the web UI; added in this release.
 
-从 v2.1.23 升级请注意：在网页里用「更新设备端组件」升到本版可以完成，但执行更新的仍是旧版程序，deploy/ 会被裁成发布包文件集（自动备份保留，可从 ~/.pi/agent/component-backup 恢复多出的文件）；介意的话可手动下载本版设备包解压覆盖。
+Upgrade note from v2.1.23: upgrading via "Update device components" in the web UI works, though the older updater still runs and trims `deploy/` to the release bundle file set (automatic backup is preserved under `~/.pi/agent/component-backup` for restoring extra files). Alternatively, manually download and extract this release's device bundle over your installation.
 
 ## 2.1.23 — 2026-11-14
 
-设置「设备」页新增「系统操作」：每台设备可展开查看版本（Pi / 扩展 / Attach / Node / 平台），并远程执行系统操作。
+Added "System operations" to Settings -> Devices: expand any device to view versions (Pi / Extension / Attach / Node / Platform) and run remote system operations.
 
-- **更新 Pi** — 自动检查新版，一键更新到最新版（支持 npm 默认全局与 `--prefix` 自定义前缀两种装法），更新完成自动重启 Pi 并核对版本；非 npm 安装的 Pi 会注明无法在此更新。
-- **重启 Pi** — 重启这台设备上经 Pi-Remote 打开的 Pi 进程，重启后自动回到原会话；设备正在生成或有未答提问时，确认弹窗会先讲清将打断什么。
-- **重启设备端** — 设备端以常驻方式启动（Linux 经新的监督启动脚本）时可用，重启后自动重连。
-- **更新设备端组件** — 从 GitHub 发布包下载本平台组件，校验 SHA256 后替换扩展与 attach 文件（带备份，失败自动回滚），随后自动重启设备端与 Pi 加载新组件；同样需要设备端以常驻方式启动。
-- 操作状态由设备端保存：进行中显示阶段与已用时，中途关掉页面再打开仍能看到最终结果；同一台设备同时只执行一个操作。
+- **Update Pi** — Automatically checks for new versions and updates to latest in one click (supports both default global npm and custom `--prefix` installs), then restarts Pi and verifies the version; non-npm installs note that in-app updates are unavailable.
+- **Restart Pi** — Restarts Pi processes launched via Pi-Remote on this device and automatically returns to the previous session; if generating or awaiting answers, the confirmation dialog explains what will be interrupted.
+- **Restart device** — Available when the device runs in daemon mode (via the new supervisor script on Linux); automatically reconnects after restart.
+- **Update device components** — Downloads this platform's release bundle from GitHub, verifies SHA256, replaces extension and attach files (with backup and automatic rollback on failure), then restarts both device daemon and Pi to load the new components; also requires daemon mode.
+- Operation state persists on the device: displays phase and elapsed time while running, and shows the final outcome even if you close and reopen the page; only one operation runs per device at a time.
 
 ## 2.1.22 — 2026-11-13
 
-三项界面调整（实机使用后提出）：
+Three UI adjustments requested after daily use:
 
-- **侧栏目录不再带设备名前缀** — 进入某台设备后，目录分组只显示目录名本身，且只列当前这台设备的目录，不再混入其他设备的；全局搜索、命令面板等跨设备界面仍保留设备名以便区分。
-- **输入框下方改显 This Mac / This PC / This Linux** — 按设备平台显示，不再显示具体设备名；位置右移，与输入框胶囊左侧圆弧结束处（底部直线起点）对齐。
-- **模型菜单移除 Auto** — 不再有 Auto 行与「设备默认」描述，模型按钮直接显示当前实际模型名；菜单仍只列已配置模型，悬停介绍卡与参数面板不变。
+- **Removed device-name prefix from sidebar folders** — Inside a device view, folder groups show only the folder name and list only that device's folders (no mixing across devices); cross-device views such as global search and the command palette keep the device name for disambiguation.
+- **Composer footer now shows This Mac / This PC / This Linux** — Shown by platform instead of specific device name, shifted right to align with where the composer pill's left corner arc meets its straight bottom edge.
+- **Removed Auto from model menu** — Dropped the Auto row and "device default" caption; the model button displays the actual active model directly. The menu continues to list only configured models, with hover info cards and parameter panels unchanged.
 
 ## 2.1.21 — 2026-11-13
 
-界面收敛：只保留 Cursor 风格（浅色 / 深色 / 跟随系统三个主题选项照旧）：
+UI consolidation: kept only the Cursor style (light / dark / follow system themes unchanged):
 
-- **移除 Claude、Codex 两套界面皮肤** — 网页端桌面与手机只保留 Cursor 风格一套界面；设置页「外观」去掉界面风格选项，主题与强调色照旧可选。
-- **老用户自动迁移** — 之前选过 Claude 或 Codex 风格的浏览器，升级后打开直接是 Cursor 风格：存着的风格选择静默忽略、不报错，首屏也不会先闪一下旧皮肤的底色；主题、强调色和其余设置原样保留，导入旧的设置备份文件同样适用。
+- **Removed Claude and Codex UI skins** — Desktop and mobile web clients now keep only the Cursor style; removed the UI style picker from Settings -> Appearance while keeping theme and accent color options.
+- **Automatic migration for existing users** — Browsers previously set to Claude or Codex open directly in Cursor style: the stored style setting is silently ignored with no error and no flash of the old background color on first paint; theme, accent color, and all other preferences remain intact (including when importing older settings backups).
 
-同批修复：
+Fixes in the same batch:
 
-- **停止回合不再误报** — 用户中途停止一轮生成后，网页与推送通知不再把这一轮报成「已完成」或「出错」：停止状态从设备扩展经中继全链路传递，重连补发的快照也带同一标记；侧栏的回合结束记录同步按停止口径落账。
-- **Windows 路径写法统一** — 同一工作目录在设备端与中继之间因盘符大小写、斜杠方向不同被记成两条的问题已修：注册、会话清单与下发统一用规范写法，旧索引里的混写在下发时自动归一。
-- **会话名与 pi 版本实时上报** — 设备改名即时反映到网页名册（不再被旧标签顶替）；`PI_REMOTE_LABEL` 环境变量停用，会话标题按会话名、首条消息、工作区名的顺序回落。
+- **Stopped turns no longer misreported** — After stopping a generation mid-turn, web UI and push notifications no longer report it as "completed" or "errored": stopped state propagates end-to-end from the device extension through the relay and is included in snapshots replayed on reconnect; sidebar turn-completion records also log it as stopped.
+- **Unified Windows path normalization** — Fixed duplicate entries caused by differing drive-letter case or slash direction between device and relay: registration, session manifests, and outbound lists all use canonical paths, normalizing mixed entries in existing indexes on read.
+- **Live reporting of session name and pi version** — Renames on the device immediately reflect in the web roster (no longer shadowed by stale labels); deprecated `PI_REMOTE_LABEL` env var; session titles fall back in order: session name -> first message -> workspace name.
 
 ## 2.1.20 — 2026-11-09
 
-模型选择器改版：换成 Cursor 式结构——只列已配置的模型、悬停出 Edit 与介绍卡、点 Edit 才出参数面板，另加 Auto（设备默认）行。
+Redesigned the model picker around a Cursor-style layout: configured models only, hover reveals Edit and an info card, clicking Edit opens parameters, plus an Auto (device default) row.
 
-- **没配置的模型不再露面** — 此前菜单把 pi 目录里上千个模型全列出来、绝大多数标着「未配置」，找个能用的要翻半天。现在只展示这台设备已经配好钥匙的模型，未配置的整行消失，也不再有「还有多少个未配置」的计数尾巴；要添模型去设置页「模型与会话」。
-- **列表只剩模型名** — 原先每行尾巴上挂着的上下文窗口数字删掉（占地方又不是选模型时最想看的），最右固定一列：当前模型是 ✓，悬停时换成 Edit。
-- **悬停只给一张介绍卡** — 鼠标停在某行上，右边浮出小卡：上下文窗口、是否支持图片输入、是否支持思考，外加原有的分段计价说明一行——全是目录里的事实，模型目录本身不带简介文字，卡里也不编。悬停不出参数，免得手一滑就改了设置。
-- **点 Edit 才出参数面板** — 面板顶替介绍卡的位置：有「思考级别」段（按这个模型自己支持的档位列，不是全局一把尺）；同名模型有多个上下文规格时才多一段「上下文」选择（整个 pi 目录实测只有一组这样的模型）。在别的模型面板里选档，等于把模型和档位一起切过去，当场生效；菜单太靠右时卡片与面板自动翻到左侧，不再溢出屏幕。
-- **Auto 行＝设备默认模型** — 菜单顶部新增 Auto 开关：打开即切到这台设备在 pi 里设的默认模型，列表置灰，输入框旁的模型按钮显示 Auto；桥的模型清单回包为此附上了默认模型与每个模型支持的思考档位。没有默认模型信息的设备不显示这一行。
-- **手机端两级页** — 手机上点模型按钮出底部页：第一级每行尾巴常驻 Edit（当前行是 ✓），点任意一行的 Edit 进它自己的参数页（事实行＋思考级别），选完即生效；桌面三套界面（标准／Claude／Codex）结构行为一致。
-- **空态** — 设备上一个模型都没配时，菜单显示「这台设备还没有配置任何模型」＋一个直达设置页模型区的按钮；搜索无结果显示「没有匹配的模型」，Auto 行保留。
+- **Unconfigured models hidden** — Previously the menu dumped over a thousand catalog models, mostly labeled "unconfigured", making usable ones hard to find. Now only models with configured credentials on this device appear, with unconfigured rows and the "N more unconfigured" footer removed; add models under Settings -> Models & Sessions.
+- **Rows show model name only** — Dropped trailing context-window numbers from each row; the fixed rightmost column shows ✓ for the active model and switches to Edit on hover.
+- **Hover displays a single info card** — Hovering a row floats a compact card to the right with context window, image input support, thinking support, and tiered pricing — strictly facts from the catalog (the catalog carries no descriptions, and none are invented). No parameters appear on hover, preventing accidental changes.
+- **Click Edit to open parameter panel** — Replaces the info card with a "Thinking level" section (showing levels supported by that model rather than one global list) and, when a model name has multiple context tiers, a "Context" selector (only one such group exists in the pi catalog). Picking a level inside another model's panel switches model and level atomically; cards and panels flip left automatically when near the right edge.
+- **Auto row = device default model** — Added an Auto toggle at the top: switches to the device's default pi model, dims the list, and displays Auto on the composer button. The bridge's model-list response now includes the default model and each model's supported thinking levels. Hidden for devices without default-model metadata.
+- **Two-level sheet on mobile** — Tapping the model button opens a bottom sheet: level 1 shows persistent Edit on each row (✓ on current); tapping Edit opens that model's parameter page (facts + thinking levels), applying immediately on selection. Consistent across all three desktop skins (Standard / Claude / Codex).
+- **Empty states** — When no models are configured on a device, displays "No models configured on this device yet" plus a button jumping to Settings -> Models; empty search shows "No matching models" while retaining the Auto row.
 
 ## 2.1.19 — 2026-11-09
 
-真机实测揪出的四项修复：待答弹窗撞号、中继启动收尾失效、Claude 壳建不了定时、明文房被误判加密。
+Four fixes uncovered in live device testing: colliding pending-dialog IDs, broken relay shutdown/cleanup hooks, missing schedule creation in Claude shell, and plaintext rooms misclassified as encrypted.
 
-- **两台设备同时弹窗不再互相顶掉** — 每台设备的弹窗编号各自从头数，中继待答账本此前拿编号当全局键：两台设备同号时后来的覆盖先前的，先答完的关闭还会把另一台仍在等的弹窗连带消账（对方明明还卡在终端前，网页待答里却凭空消失）。账本键现带房间号隔离，网页端派生口径同步对齐，并补了双房间同号的回归测试。
-- **中继启动收尾恢复：退出刷盘与超期清理** — 2.1.17 的内部重构把主函数里的配置变量改名漏了尾巴，启动最后一步每次必抛错（日志里的 unhandledRejection），抛错点之后的优雅退出刷盘与每日超期房间清理自此从未执行。现在四处引用对齐：启动日志恢复「启动完成」一行，收到退出信号会刷盘再退，超期清理按日运行。
-- **Claude 壳能建定时消息了** — Claude 壳的排队浮层此前没有定时区段、也没有入口（队列为空时浮层根本打不开），忙时投递方式只有一句指向不存在设置项的提示文字。现在浮层常驻「定时」入口：可看本房已挂的定时（60 字预览＋状态行）、可取消、可新建（表单与标准壳同口径）；忙时投递改为真开关（自动／插入当前回合／排队），直接生效。
-- **没启用身份时明文房不再被误判成加密房** — 明文房里若有标题被密封的弹窗，中继补发时会把密封标题原样发给没声明解密能力的观看端，前端据此把整个房间误标为「正文加密」，把中继发来的明文历史无限期扣在等钥队列里（界面只剩空荡荡的开始页）。现在补发按连接能力降级，前端也只认正文信封才标加密——明文房打开即有历史，加密房的门控不受影响。
+- **Simultaneous dialogs on two devices no longer clobber each other** — Each device numbers dialogs independently from the start, yet the relay pending-answer ledger keyed globally by dialog number: identical numbers across devices overwrote each other, and closing the first dialog wiped the other device's still-open dialog from the web pending list (even though its terminal remained blocked). Ledger keys are now scoped by room ID, frontend derivation aligned, and a dual-room colliding-ID regression test added.
+- **Restored relay startup tail: shutdown flush and expiry sweep** — An internal rename in 2.1.17 missed trailing references to the config variable in `main`, causing an `unhandledRejection` at the very end of startup every time; graceful shutdown flushing and daily expired-room sweeping had never run since. All four references are aligned: startup logs "startup complete" again, exit signals flush before quitting, and expiry sweeping runs daily.
+- **Claude shell can create scheduled messages** — The Claude shell's queue popover previously lacked a schedule section and entry point (it wouldn't even open when the queue was empty), and busy-delivery mode showed only text pointing to a nonexistent setting. The popover now always includes a "Schedule" entry (view room schedules with 60-char preview + status line, cancel, create with the same form as Standard shell), and busy delivery is now a real live toggle (auto / steer into current turn / queue).
+- **Plaintext rooms no longer misclassified as encrypted when no identity is enabled** — When a plaintext room contained a dialog with a sealed title, relay replay forwarded the sealed title verbatim to viewers that had not declared decryption support; the frontend misread that as "encrypted room body" and parked plaintext history indefinitely in the waiting-for-key queue (leaving an empty start screen). Replay now downgrades by connection capability, and the frontend marks encryption only on body envelopes — plaintext rooms show history immediately while encrypted-room gating stays intact.
 
 ## 2.1.18 — 2026-11-09
 
-设计审查登记的一批修复：空置房间回收、定时消息正文收敛、偏好同步防洪、同名会话消歧与消息终局对账。
+Batch of fixes from design review: idle-room reclamation, scheduled message text scoping, preference-sync flood control, unnamed-session disambiguation, and message terminal-state reconciliation.
 
-- **中继重启后空置房间回收不再误判** — 房间空置回收此前只看内存中的房间登记：中继重启后，磁盘上明明刚活跃过的房间会因为内存里没有它的活动记录，被当成久置房间提前回收索引（文件本身不动，之后打开要走一遍重建）。现在回收判断会回落到磁盘上该房间最后写入的时间，与在线房间同一把 6 小时尺子量；预热进内存也不再把「刚被扫到」算作活动。
-- **定时消息正文不再随房间清单广播** — 排期正文此前跟着房间清单发给每一个观看端。现在清单里只带前 60 字预览和「有正文」标记，需要全文的端按条目单独向中继索取、只回给它自己；落盘与到点投递仍用全文，不受影响。安全模型一节同步补了一条定性说明：定时正文以明文存在中继排期文件里（权限 0600），因为到点投递必须由中继自己拿着正文发出，在自托管单用户前提下接受这一例外。
-- **偏好同步不再空转、不再被洪泛** — 观看端重复提交内容没变的界面偏好时，中继此前每次都涨一版并向所有端广播。现在内容没变直接短路：不涨版、不落盘、不广播，提交端照常收到对齐回执；同一连接的偏好提交另加每秒 5 次（突发 10 次）的限速，超限明确回「太频繁」而不是默默处理。
-- **同目录的同名未命名会话能分清了** — 同一设备、同一目录下多个未命名实时会话此前在列表里长得一模一样。现在仅当出现重名时，标题后加创建时刻（· HH:MM）区分，同分钟撞车再加一段房间短码；创建时间只用于显示，不参与任何回收与排序判断。已存会话不受影响。
-- **消息到底成没成，不再靠猜** — 实时连接下消息的「已送达／注入失败」回执此前只走一瞬的实时广播：恰好在重连、切房的空档错过，气泡就永远停在「发送中」。现在中继为每个房间留最近 10 分钟的终局账（每房上限 200 条），重连与重新订阅的快照里把账一并带回，观看端据此把气泡收成已送达或失败；直发消息（不走发件箱的那种）也纳入同款 10 分钟确认巡查，超期未确认明确标失败，不再无限等待。
-- **设置页三个开关不再被「未进房」误锁** — 远程回答／提问／审批三个开关此前只要同步状态是等待中就整组禁用，哪怕用户根本还没进入任何房间。现在只有「已进房且该房正在同步」才禁用；未进房拨动只记本机意向，进房后仍按「与设备真值有偏离才下达」的既有规则处理，不会一进房就无条件覆盖设备状态。
-- **设备采纳的开关值两边都记账** — 观看端采纳设备上报的开关真值时，此前只写老存储键，直读新偏好的几个变体设置页会读到旧值。现在采纳值同时写入新偏好存储，经统一的状态通道落账，不与用户拨动路径打架。
-- **协议文档结案两条固有边界** — 桥重连后亚秒级窗口内新弹的确认框仍落本机终端、已在本机弹出的确认框不被后来接入的观看端抢走：这两条是「设备是所有者」模型的既定语义，已写入协议文档正式结案，不再按缺陷处理。
+- **Fixed false idle-room reclamation after relay restart** — Idle reclamation previously checked only in-memory room registrations: after a relay restart, recently active rooms on disk lacked in-memory timestamps and were prematurely indexed out (files stayed intact, forcing a rebuild on reopen). Reclamation now falls back to the room's last disk write time using the same 6-hour threshold as online rooms; prewarming into memory no longer counts as activity.
+- **Scheduled message bodies no longer broadcast in room lists** — Full schedule bodies previously rode along in room-list broadcasts to every viewer. Lists now carry only a 60-character preview and a `hasText` flag; clients needing full text request it per item directly from the relay. Persistence and scheduled delivery still use full text. Added an explicit security-model note: schedule text is stored in plaintext in the relay schedule file (mode 0600) because the relay itself must send it at trigger time, accepted under the single-user self-hosted assumption.
+- **Preference sync stops spinning and resists floods** — Resubmitting unchanged UI preferences previously bumped the version and broadcast to all viewers every time. Identical submissions now short-circuit without bumping, persisting, or broadcasting (still returning an aligned ack to the submitter). Added per-connection rate limiting at 5/s (burst 10), returning an explicit "too frequent" error rather than dropping silently.
+- **Same-folder unnamed sessions are distinguishable** — Multiple unnamed live sessions in the same folder on the same device previously looked identical. Only when duplicates collide, creation time (`· HH:MM`) is appended, plus a short room code if collisions share the same minute; creation time is display-only and never affects reclamation or sorting. Saved sessions are unchanged.
+- **Message delivery outcomes are no longer guesswork** — Live "delivered / injection failed" receipts previously went out only as transient broadcasts: missing one during reconnect or room switch left bubbles stuck on "Sending..." forever. The relay now keeps a 10-minute terminal-outcome ledger per room (max 200 entries) included in snapshots on reconnect/resubscribe so viewers settle bubbles cleanly; direct sends (bypassing outbox) join the same 10-minute confirmation sweep and explicitly fail with text preserved on timeout.
+- **Three settings switches no longer falsely locked outside a room** — Remote answer / ask / approval switches previously locked whenever sync status was pending, even before entering any room. They now disable only while inside a room currently syncing; toggling outside a room stores local intent only and still follows the "push only when diverging from device truth" rule on entry.
+- **Device-adopted switch values persisted on both stores** — When adopting switch truth reported by a device, viewers previously wrote only the legacy storage key, leaving variant settings pages reading stale values. Adopted values now write to the new preference store too through the unified state channel without fighting user toggles.
+- **Closed two inherent protocol boundaries** — Confirm dialogs popping within the sub-second bridge-reconnect window still land in the local terminal, and dialogs already displayed locally are not hijacked by later-joining viewers: both reflect the established "device is owner" model and are documented as closed in the protocol spec rather than tracked as bugs.
 
 ## 2.1.17 — 2026-11-08
 
-内部代码质量整备：relay 与部署脚本的命名具体化重构，加一组基线修复；另修复一项网页端提问卡无法作答的问题（见首条）。
+Internal code quality overhaul: concrete naming across relay and deploy scripts plus baseline fixes, and one bugfix for unanswerable web prompt cards (listed first).
 
-- **网页端提问卡在部分房间无法作答修复** — 「在网页上回答确认框／允许智能体提问／工具审批门」三个开关此前在中继侧按单个房间存储，设置页拨动只对当时寻址的房间生效：其他房间里弹出的提问卡收不到开关值，只能落回「在电脑上回答」、网页端点不动。现在三个开关改为账号级统一记录：拨动即扇出全部房间，新接入的设备桥在注册时自动采纳当前值。真机复验：在从未被开关寻址过的房间里触发提问，卡面为网页可答形态，点选后设备端正确收到答案。
-
-- **命名具体化重构** — relay 全部模块与 deploy 脚本把 cfg、idx 这类缩写标识符统一换成完整自明的词，为后续维护与审查打底。逐文件做过归一化比对（剥注释、标识符占位后逐字对照），重构前后逻辑等价；全套测试与重构前同账（2731 例：2724 通过、0 失败、7 跳过，美国机实测）。
-- **定时器提前回收修复** — 云隧道脚本与设备端扩展里三处定时器此前被标为「不阻塞进程退出」，在特定退出路径下计划中的同步与保活可能随进程提前结束而丢失；现改为正常持有，注释写明依赖关系。
-- **三个部署脚本恢复可执行位** — deploy-relay.sh、linux/push.sh、start-pi.sh 此前在仓库里是不可执行权限，克隆后要手动加权限才能跑；现恢复可执行，与其余脚本一致。
-- **attach 启动崩溃修复** — attach.cjs 改名收尾漏改两处旧变量名：一处在子进程环境构造路径上，带自定义环境变量启动 attach 会直接报错崩溃；一处在 Windows 回收分支（潜伏）。两处已修，attach 与 linux-tmux 测试组复验转绿（此前失败的真机全流程用例已通过）。
-- **测试对齐已上线契约** — linux-tmux 测试中关于身份钥的断言追上已发布的设备身份行为（此前是测试滞后于产品代码，非产品问题）。
-- 本次重构的计划与逐块日志随仓附带（REFACTOR-PLAN.md / REFACTOR-LOG.md），作为审计记录。
+- **Fixed web prompt cards being unanswerable in some rooms** — The three switches ("Answer confirm dialogs on web" / "Allow agent questions" / "Tool approval gate") were previously stored per room on the relay, so toggling in Settings affected only the addressed room: prompt cards in other rooms received no switch value and fell back to "Answer on computer". The three switches are now account-scoped: toggles fan out to all rooms, and newly registered device bridges automatically adopt current values. Re-verified on real hardware: prompts triggered in rooms never addressed by a toggle render as web-answerable and deliver answers back to the device.
+- **Concrete naming refactor** — Replaced abbreviated identifiers like `cfg` and `idx` with self-describing words across all relay modules and deploy scripts. Verified file-by-file with normalized comparison (comments stripped, identifiers tokenized) confirming logical equivalence; full test suite matches pre-refactor baseline (2,731 tests: 2,724 passed, 0 failed, 7 skipped on US host).
+- **Fixed premature timer unreferencing** — Three timers in the cloudflared script and device extension were previously `unref()`ed, allowing scheduled sync/keepalive work to be lost if the process exited along certain paths; now held normally with dependency comments.
+- **Restored executable bits on three deploy scripts** — `deploy-relay.sh`, `linux/push.sh`, and `start-pi.sh` lacked executable mode in git, requiring manual `chmod` after clone; restored to match sibling scripts.
+- **Fixed attach startup crashes** — Two trailing old variable names were missed during renaming in `attach.cjs`: one in child-process env construction (crashing immediately when starting attach with custom env vars) and one latent in the Windows cleanup branch. Fixed both; attach and `linux-tmux` suites returned green.
+- **Aligned test with shipped contract** — Updated identity-key assertions in `linux-tmux` to match shipped device-identity behavior (stale test, not a product bug).
+- Included the refactor plan and block-by-block log (`REFACTOR-PLAN.md` / `REFACTOR-LOG.md`) as audit records.
 
 ## 2.1.16 — 2026-11-05
 
-极限负载验收后的一轮修复（大房间渲染、流式洪峰、名册压力、存储会话找回路径）：
+Fixes after extreme-load acceptance testing (large-room rendering, streaming bursts, roster pressure, stored-session recovery paths):
 
-- **无观看端身份时不再被假状态误导** — 设置页的审批门/网页回答/提问三个开关此前在无身份时把本机偏好值显示成设备状态（实际设备可能是关着的）。现在无身份时开关区明确呈「需先启用身份」并给出直达入口，不显示任何冒充真值；加密房顶部的提示行也恒带「启用观看端身份」入口，不再只在有待答问题时出现。启用身份后仍按既有口径：设备报告到达前为等待态、到达后显示设备真值。
-- **向加密的已存会话发消息不再无声丢失** — 没有观看端身份时打开已存的加密会话发消息，此前消息根本发不出却要干等 75 秒通用超时、最后还误报「会话还没上线」。根因是订阅被中继以加密为由拒绝后、观看端的待发消息无人处理。现在命中拒绝即刻失败并明示真实原因（这个会话已加密、请先启用观看端身份再重新发送）；有身份时的认领全链不变（消息落盘、会话续跑）。
-- **已存会话行终于能分辨** — 侧栏已存会话行此前只有工作区名与相对时间，同目录的十几行长得一模一样、点错难免。现在行标题走与实时行相同的回落链（会话名 → 首条消息 → 工作区名），超过 1 小时的行直接显示日期与时分，完整时间戳进入悬停提示、长按卡与无障碍标签；默认皮肤与手机端的分组补上「更多 N / 收起」展开行，不再截断在 5 行无处展开。
-- **中继房间注册表不再只涨不落** — attach 每重注册一次，中继里就多出几个同设备同目录的陈旧空壳（一晚能涨近十个）。现在重注册时顶替回收陈壳，长期离线且无转录、无待答、无排期、无在线观看的空壳一并回收；带转录的房间、排期与挂起对话一律保全，实测连重启三次房间总数不变。
-- **对话密封钥的健康状态可见** — 密封钥不可用时此前没有任何告警面，只有日志里逐条失败行（且对话框一直是「有卡无文」无人察觉）。扩展现在在加载钥时逐条校验：坏钥在启动时一次性明确报错，并进入设备诊断（get_host_diag 的 seal 段：钥状态、无效条目元数据、累计失败数、最近错误），故障不修不消失；密封与解封的失败口径不变（仍不发明文、应答解不开仍拒绝）。
-- **手机抽屉模式补上触摸长按** — 抽屉式导航的会话行此前只有右键与 Shift+F10 两条唤出操作卡的路，触摸用户无路可达置顶/归档。现在抽屉行支持触摸/触控笔长按（480ms、移动超 10px 取消防滚动误触），与列表模式的长按口径一致。
+- **No more misleading fake states without viewer identity** — Settings switches for approval gate / web answer / ask previously showed local preference values as if they were device state when no identity was set (even when the device had them off). Without identity, the switch group now explicitly reads "Enable identity first" with a direct link and never masquerades as device truth; encrypted-room notices always include the "Enable viewer identity" link rather than only when a dialog is pending. With identity enabled, existing rules hold: waiting state until device report arrives, then real device truth.
+- **Sending to encrypted stored sessions no longer fails silently** — Opening a stored encrypted session without viewer identity and sending a message previously sat for the 75s generic timeout and wrongly reported "session not online yet" because nothing handled relay subscription rejections. Rejection now fails immediately with the real cause (this session is encrypted; enable viewer identity and resend). With identity enabled, the claim flow is unchanged (message persisted, session resumes).
+- **Saved session rows are now distinguishable** — Saved session rows previously showed only workspace name and relative time, making a dozen rows from the same folder indistinguishable. Titles now share the live-row fallback chain (session name -> first message -> workspace name); rows older than 1 hour show date and hour:minute, with full timestamps in hover tooltips, long-press cards, and aria labels; default skin and mobile groups gain "More N / Collapse" toggles instead of truncating at 5 rows.
+- **Relay room registry stops growing unboundedly** — Every attach re-registration left behind stale empty shells for the same device/folder (nearly ten overnight). Re-registration now reaps stale shells, along with long-offline empty shells having no transcript, pending dialogs, schedules, or online viewers; rooms with transcripts, schedules, or active conversations are always preserved (three consecutive restarts held room count flat).
+- **Seal-key health is now visible** — Unusable seal keys previously produced no alert surface beyond per-entry failure logs (leaving silent empty dialogs). The extension now validates keys individually on load: bad keys report once at startup and appear in device diagnostics (`get_host_diag` `seal` section: key state, invalid-entry metadata, failure count, last error) until fixed. Failure semantics remain unchanged (never sends plaintext; rejects undecryptable replies).
+- **Added touch long-press to mobile drawer** — Drawer session rows previously supported only right-click and Shift+F10 to open action cards, leaving touch users unable to pin/archive. Drawer rows now support touch/pen long-press (480ms, cancelled on >10px movement to avoid scroll conflicts), matching list mode.
 
-真机复验（美国测试台，V1–V8 全项）：无身份设置页与房内指引、有/无身份双向认领（无身份 8 秒内明示失败、有身份消息落盘）、20 行已存会话互不相同且带完整时间戳、attach 连重启三次房间数恒定、密封诊断 ok 且真实对话框卡面带正文、抽屉真触摸长按出卡、791 行已存会话完整渲染滚到顶无空白、审批全链回归，均通过。全套测试 2731 个，失败仅为沙盒环境性既有项与满载计时 flake（相关测试文件单跑全过）。
+Live re-verification (US testbed, V1-V8 all passed): no-identity Settings and room guidance, claim flow with/without identity (fails clearly in <8s without identity; persists with identity), 20 distinct saved session rows with full timestamps, flat room count across 3 attach restarts, healthy seal diagnostics with real dialog body text, real touch long-press on drawer, 791 saved session rows rendered scrolling to top without blank gaps, full approval regression. Full suite: 2,731 tests; only pre-existing sandbox-environment items and full-load timing flakes failed (related test files passed standalone).
 
 ## 2.1.15 — 2026-11-05
 
-真实使用深测（多设备长时对话、离线与重连、加密房无钥观看、多观看端同连一台设备）后的一轮可靠性修复：
+Reliability fixes after deep real-world testing (multi-device long conversations, offline/reconnect, keyless encrypted-room viewing, multiple viewers on one device):
 
-- **待答期间在终端打字不再被吞** — 提问的选择器此前独占键盘：在电脑前打字会被无声丢弃，按回车还会把高亮的第一项直接提交。现在待答改由安全选择器接管：打字进入可见输入行、只有明确选中才提交、粘贴多行不中途触发；网页远程回答的口径不变。
-- **弹卡不再把网页端拽进别的房间** — 任一房间弹出提问/审批都会刷新中继的活动时间，网页重连时被自动带进那个房间、打断正在输入的内容。现在登录落点固定为名册顺序中第一个在线房间。
-- **正文搜索接通全部界面** — 正文搜索管线一直在，但默认皮肤 Claude 与 Codex 的侧栏搜索浮层此前未接线；现三套皮肤与手机端都能搜正文（只搜所选设备在本地读到的明文，并注明设备）。房间已加密时明说加密，不再误报「扩展版本不支持」。
-- **加密房无钥时有出路** — 没有观看端身份时，房内提示行在有待答问题时直接给出「启用观看端身份」入口，点按直达设置页对应位置；手机设置里补上与桌面同位的观看端身份区（启用、备份导出/导入、已授权名单与撤销），新手机不再永远读不了加密会话。
-- **跨设备不再出现影子行** — 同一会话被两台设备各报一行时，点开错的那行是空的影子视图、发消息还可能让错设备抢走会话。现在按会话文件路径归属裁定，只在真正持有它的设备下显示。
-- **发送状态说真话** — 消息气泡此前只靠 pi 消费时的回显推进状态，pi 一忙就整段假「发送中…」。现在以设备回包为准：受理排队即显示「已到设备 · 等待 pi 处理」，送达与失败各自落定；离线排队的消息重发后同样等真送达回执（上限 10 分钟，超时明示失败并保留正文）。在无钥的加密房里发送也有同一终局，不再无限转圈。
-- **attach 重启不再双开 pi** — attach 重启后先认领仍在运行的 pi（按 tmux 窗格双信号核对），不再另拉一个空 pi 与原会话并存；设备面板的活动会话数把认领的存活会话一并计入。
-- **已存会话跨界面/重载可恢复** — 从会话清单点开的已存会话（含未发出的草稿）此前一切换皮肤或刷新页面就丢失；现在选择会被持久化并在重载后恢复，登出时清除。
-- **审批门与提问开关归设备所有** — 多个观看端同连一台设备时，后连入者的本地偏好把设备开关翻转的毛病修掉：开关真值以设备报告为准，连接本身不下达任何变更，设置页在报告到达前呈等待态而不是把本地值当真值；设备真值帧在扩展注册完成后主动补发，中继无缓存时可向设备索取，晚进场的观看端也能拿到真值。审批未落定的提示文案按原因区分：只有明确拒绝才写「用户拒绝了该工具调用」，超时与取消各有其词。
+- **Terminal typing no longer swallowed during pending dialogs** — The prompt selector previously grabbed the keyboard exclusively: typing at the computer was silently dropped, and Enter immediately submitted the highlighted first option. Pending dialogs now use a safe selector: typing enters a visible input line, submission requires explicit selection, and multi-line paste never triggers early submission; remote web answering is unchanged.
+- **Pop-up cards no longer yank the web UI into other rooms** — Any room opening a prompt/approval bumped relay activity time, causing web reconnects to jump into that room and interrupt active drafting. Login landing now pins to the first online room in roster order.
+- **Full-text search wired into every UI** — The search pipeline existed, yet Claude and Codex sidebar search overlays were unwired; all three skins and mobile now search message bodies (local plaintext readable on the selected device only, labeled by device). Encrypted rooms explicitly state they are encrypted instead of claiming "extension version unsupported".
+- **Clear escape hatch for keyless encrypted rooms** — Without viewer identity, the in-room banner shows an "Enable viewer identity" link whenever a dialog is pending, jumping straight to Settings; mobile Settings adds the full viewer-identity section matching desktop (enable, backup export/import, authorized viewer roster and revoke), so new phones are no longer locked out of encrypted sessions.
+- **No more cross-device shadow rows** — When two devices reported the same session, opening the wrong row yielded an empty shadow view and risked routing messages to the wrong device. Ownership now resolves by session file path, showing the session only under the owning device.
+- **Honest send states** — Message bubbles previously advanced only when pi echoed consumption, showing fake "Sending..." while pi was busy. Status now tracks device acknowledgments: queued receipt displays "Reached device · waiting for pi", settling separately on delivery or failure; resent offline-queued messages await true delivery receipts (10-minute cap, explicit failure preserving text). Sending in a keyless encrypted room reaches the same terminal state instead of spinning forever.
+- **Attach restarts no longer spawn duplicate pi instances** — On restart, attach now adopts still-running pi processes (dual-signal tmux pane check) rather than spawning an extra empty pi; active-session counts include adopted live sessions.
+- **Saved-session selection survives skin switch / reload** — Saved sessions opened from the list (including unsent drafts) were previously lost on skin change or refresh; selection is now persisted and restored on reload, cleared on logout.
+- **Devices own approval gate and ask switches** — Fixed late-joining viewers flipping device switches via local preferences: device reports are authoritative, connecting sends zero mutations, and Settings shows waiting state until a report arrives. Device truth frames resend proactively after extension registration and can be requested by the relay when uncached. Unsettled approval notices distinguish causes: only explicit rejection says "User rejected tool call"; timeouts and cancellations use distinct wording.
 
 ## 2.1.14 — 2026-11-04
 
-用真实累积数据（长会话、多设备归档、多周历史）对全界面做逐帧审查后的一轮修复：
+Frame-by-frame UI audit against real accumulated data (long sessions, multi-device archives, multi-week history):
 
-- **会话列表不再出现孪生行** — 正在运行的会话此前会同时出现为实时行与它自己的归档行（归档快照停在会话早期的条数与时间）。合并口径补全：按会话文件路径内嵌的编号把实时房间与设备索引条目配对（编号须精确且唯一才配对），Claude 皮肤侧边栏改为与其它皮肤共用同一套合并逻辑；离线时索引条目仍独立成行。
-- **标题不再露出原始编号** — 标题解不开时，Claude 皮肤与手机端此前回落到截断的会话编号（如「01a19c2d-9f44…」）当标题；现三套皮肤与手机顶栏统一走共享回落链：会话名 → 首条消息 → 工作区名，原始编号不再出现在任何标题位置。
-- **等房钥不再满屏「无法解密」** — 新观看端打开已有加密房间时，内容钥授权还在途的帧此前被按无钥结算并缓存成报错卡，钥到达后也不重解。现在授权在途期间按房间暂存这些帧，钥一到按序解开渲染；确实没有钥时占位文案改为「这条消息已加密，本机还没有能打开它的内容钥」，「密文损坏」只在有钥却解失败时出现。打开无钥房间会重新发起内容钥请求。
-- **上锁提示只剩一处** — 加密房的锁定提示此前同时以浮卡与内嵌行两种形态出现，且浮卡/横条会盖住记录首行或房间标题。移除重复的堆叠通知，只保留记录区内一行内嵌提示，三套皮肤一致。
-- **「减少动态效果」开关接通主界面** — 该设置此前只静止设置页自身；现在与系统偏好并联作用于整个应用（CSS 总开关与各处 JS 动效门同时生效，切换即时生效、无需重载），设备页的两处平滑滚动定位也纳入同一门控。
-- **动效语言统一** — 新增全应用共享的动效令牌（入场 160ms、退场 120ms 与统一缓动）：桌面菜单与对话框、Claude 皮肤菜单/对话框补齐入场动画，菜单关闭有了淡出退场；手机底部面板关闭改为滑出而非瞬间消失；手机抽屉双向滑入滑出。三处开关滑块的位移动画从布局属性改为变换（位置不变、不再逐帧触发布局），Codex 听写波形同理；Claude 皮肤两个转圈速度统一为 0.8 秒；Codex 皮肤的历史内容不再在切会话/翻页时整屏淡入（淡入只保留给实时到达的新内容）。
+- **No more twin rows in session lists** — Running sessions previously appeared both as live rows and as their own archived rows (frozen at older counts and times). Merge logic now pairs live rooms with device index entries via the session ID embedded in the file path (exact, unique match only); Claude sidebar shares the same merge helper as other skins. Offline index entries remain standalone.
+- **Titles never leak raw IDs** — When titles failed to decrypt, Claude skin and mobile previously fell back to truncated session IDs (like `01a19c2d-9f44...`); all three skins and the mobile top bar now share the fallback chain: session name -> first message -> workspace name.
+- **No wall of "Cannot decrypt" while waiting for room key** — When a new viewer opened an encrypted room before the content-key grant arrived, frames were settled as keyless errors and cached as error cards without retrying once the key landed. Frames are now staged per room while grants are in flight and decrypted in order once the key arrives; missing keys say "This message is encrypted and this device lacks its content key", reserving "Corrupt ciphertext" for genuine decryption failures with a key present. Opening a keyless room re-triggers a content-key request.
+- **Single lock notice** — Encrypted-room lock notices previously appeared simultaneously as floating cards and inline rows, covering the first transcript line or room title. Removed duplicate stacked alerts, keeping one inline notice in the transcript area across all three skins.
+- **"Reduce motion" wired to the entire app** — Previously stilled only the Settings page; now OR'd with system preference across the whole app (master CSS switch plus JS animation gates, immediate effect with no reload), including the two smooth-scroll jumps on Devices.
+- **Unified motion language** — Added shared app-wide motion tokens (160ms enter, 120ms exit, unified easing): added enter animations for desktop/Claude menus and dialogs, fade-out exit on menu close, slide-out exit on mobile bottom sheets, and bidirectional slide on mobile drawers. Three toggle thumbs moved from layout properties to transforms (same position, zero per-frame layout thrash), as did the Codex dictation waveform; both Claude spinners unified to 0.8s; Codex history no longer fades in wholesale on room switch/pagination (fade reserved for live arrivals).
 
 ## 2.1.13 — 2026-11-03
 
-全界面真机审查（三套皮肤 × 桌面/手机、设置全部页面、提问卡与审批卡实测）后的一轮界面优化：
+UI polish after full live-device audit (3 skins x desktop/mobile, all Settings pages, live prompt and approval cards):
 
-- **审批卡可辨认、命令可看全** — 工具审批门弹出的卡与普通提问卡不再同貌：卡头改为盾形图标 +「需要你的批准」，Claude 皮肤另有「工具审批」徽章；被审批的命令进入等宽命令块完整换行显示，超长时块内滚动。桥侧组帧同步补完：命令不再只取首行，全文随帧下发（正文上限 500 字），多行命令在卡面上一行不缺。
-- **会话列表去重** — 同一会话在实时房间与设备会话清单两侧的 id 拼写不一致时（例如桥以会话文件路径兜底作房间 id），列表按文件与活动标记把两行合并为一行（以实时行为准），不再出现内容雷同、真假难辨的重复行。
-- **待答页条目有名有姓** — 已完成未读与出错条目的标题此前一律显示为「会话」，现在与等答条目同口径解析会话标题（房间标题 → 清单标题 → 设备名回落）。
-- **模型页去噪** — 「模型与会话」页每个模型行上重复的「需扩展桥」徽标移除，只保留在供应商标题行；会话内模型选择器底部「还有 N 个未配置的模型」的目录计数行一并移除。
-- **Claude 右侧栏收噪** — 产出物、扩展连接等能力未接入时只显示一行弱化的「未接入」，不再展示整段内部说明与文档锚点文字。
-- **Codex 侧边栏底部不再裁字** — 作用域说明里与模式提示、摘要行重复的一行小字删除，侧边栏最后一行完整可见。
-- **细节统一** — 设置页单选选中态口径统一为圆点 + 变亮（不再有的页面加粗、有的不加粗）；Claude 输入框的英文残留「Add content」改「添加内容」。
+- **Distinct approval cards with full command visibility** — Tool approval cards no longer resemble ordinary questions: header uses shield icon + "Approval required", with a "Tool approval" badge in Claude skin; approved commands display wrapped in a monospace block scrolling internally when long. Bridge framing updated to send full command text (up to 500 chars) rather than only the first line.
+- **Session-list deduplication** — When live room and device manifest IDs differed (e.g., bridge falling back to file path), lists now merge matching rows by file and active flag (preferring the live row) instead of displaying confusing duplicates.
+- **Named pending entries** — Completed-unread and errored entries previously always displayed "Session"; they now resolve session titles via the same rule as awaiting entries (room title -> manifest title -> device name fallback).
+- **Reduced noise on Models page** — Removed repeated "Bridge required" badges on each model row (kept only on provider headers) and removed the "N more unconfigured models" footer from the in-session model picker.
+- **Quieter Claude right sidebar** — Unwired capabilities (artifacts, connected extensions) now show a muted "Not connected" line instead of internal notes and doc anchors.
+- **Codex sidebar footer no longer clips text** — Removed a redundant scope note duplicating the mode hint and summary line, keeping the final line fully visible.
+- **Consistency tweaks** — Unified Settings radio selected state to dot + brighter text; replaced leftover English "Add content" in Claude composer with localized copy.
 
 ## 2.1.12 — 2026-11-02
 
-单会话存储上限的处置：上限值与触顶语义不变，补上可配置、预警与用户可见性（依据实测：现有部署的房间文件远未触及任何阈值，8MB 封段阈值与 256MB 上限均维持原值）。
+Per-session storage cap handling: cap value and hit semantics unchanged, adding configurability, early warning, and user visibility (based on measurements showing existing rooms nowhere near any limit; 8MB segment seal threshold and 256MB cap remain unchanged).
 
-- **上限可配** — 新增配置项 `persistMaxRoomBytes`（relay/config.json，默认 256MB 与从前一致；非法值回落默认并在日志中说明；0 = 不限）。仅在开启正文落盘（persistTranscripts）时有效。
-- **80% 预警** — 某个会话的落盘量首次达到上限的 80% 时，中继日志告警一次，房间列表同步带上预警标志；此时继续落盘，不停写。
-- **触顶对用户可见** — 会话达到上限停止落盘后，房间列表与会话快照带专门标志（已停止保存 + 累计丢弃条数），网页端在该会话内给出专门提示「本会话已达中继保存上限，新消息不再保存到中继；实时对话不受影响，已保存的历史仍可读」，不再与其它原因的历史截断混为一谈。
-- **语义不变** — 触顶仍是整批拒写、不写半条、不删旧数据、不自动轮转腾空间；实时对话照常进行，重启后已保存历史仍可读。
+- **Configurable cap** — Added `persistMaxRoomBytes` (`relay/config.json`, default 256MB; invalid values fall back to default with a log warning; `0` = unlimited). Effective only when `persistTranscripts` is enabled.
+- **80% warning** — Logs once when a session first reaches 80% of the cap and flags the room list; persistence continues uninterrupted.
+- **User-visible cap state** — Once a session stops persisting at cap, room list and snapshots carry dedicated flags (persistence halted + dropped-record count), and the web UI shows a specific notice explaining that new messages are no longer saved to the relay while live chat continues and saved history remains readable, distinct from other truncation causes.
+- **Unchanged semantics** — At cap, whole batches are refused with no partial writes, no deletion of older data, and no automatic rotation; live chat continues and saved history remains readable across restarts.
 
 ## 2.1.11 — 2026-11-02
 
-加密补全：交互文本加密（加密阶段 4 的 (b+) 切片）。此前加密房间只加密会话正文，弹窗类文本（提问、工具审批、扩展对话框、扩展通知）仍以明文过中继；本版把这部分也封进端到端加密。
+Encryption completion: interactive-text encryption (Crypto Phase 4 slice (b+)). Encrypted rooms previously protected only message bodies, leaving dialog text (questions, tool approvals, extension dialogs, extension notices) in plaintext over the relay; this release moves those into E2E encryption too.
 
-- **弹窗文本端到端加密** — 加密房间里，提问卡 / 审批卡 / 扩展对话框的标题、选项、说明、预填值在设备端打包加密后才发出，中继只搬运密文；等待列表与收件箱里的提问标题同样只存密文，网页端凭账号内容钥解开显示。扩展通知正文同口径加密。
-- **答复同样加密** — 网页端提交的答复（所选项、填写的文本、拒绝理由）在浏览器里加密后发出，设备端解开再交给 pi；密封问题只收加密答复、明文问题只收明文答复，混发一律拒绝。
-- **密封优先、失败不降级** — 帧上只要带了加密字段，同帧的明文字段一律丢弃，不会因信封损坏退回明文；设备端加密失败时发出无文本的卡（只有结构），绝不改发明文。
-- **无钥观看端只见降级卡** — 没有内容钥或未声明该能力的观看端，收到的是只读降级卡（提示已加密、等内容钥），不显示密文乱码，也不显示问题内容。
-- **兼容口径不变** — 明文房间、旧设备、旧中继的组合下行为逐字不变；新旧混跑时，旧观看端在加密房间里对弹窗只能看降级卡（正文阅读不受影响）。
-- 说明：定时消息的正文仍以明文存于中继的定时表（属元数据级，后续单独评估）；扩展状态文本不在本版范围内。
+- **Dialog text encrypted end-to-end** — In encrypted rooms, titles, options, descriptions, and defaults of prompt / approval / extension dialogs are sealed on the device before sending; relay transports ciphertext only. Pending lists and inbox titles store ciphertext only, decrypted in the browser with the account content key. Extension notice bodies use the same path.
+- **Replies encrypted too** — Web replies (selected options, free text, rejection reasons) are encrypted in the browser and decrypted on the device before reaching pi; sealed questions accept only encrypted replies, plaintext questions accept only plaintext replies; mismatches are rejected.
+- **Seal-first, never downgrade on failure** — When a frame carries encrypted fields, plaintext siblings on the same frame are dropped so corrupted envelopes never fall back to plaintext; if encryption fails on the device, a structure-only card without text is sent instead of plaintext.
+- **Degraded cards for keyless viewers** — Viewers lacking the content key or capability see a read-only degraded card (encrypted, waiting for key) with neither garbage ciphertext nor question text.
+- **Unchanged compatibility** — Plaintext rooms, old devices, and old relays behave byte-for-byte identically; in mixed setups, old viewers see degraded cards for dialogs in encrypted rooms (body reading unaffected).
+- Note: scheduled message bodies remain plaintext in the relay schedule table (metadata tier, evaluated separately later); extension status text is out of scope for this release.
 
-已在真实部署环境验收：加密房间里真实提问，中继数据与日志中问题 / 选项明文零命中，收件箱只存密文标题，持钥网页端正常解开并作答。
+Accepted in live deployment: real question in an encrypted room yielded zero plaintext hits for question/option text in relay data and logs; inbox stored ciphertext title only; keyed web client decrypted and answered normally.
 
 ## 2.1.10 — 2026-10-31
 
-全界面版式审查（2026-10-31）发现的 8 项问题集中修复，均已在真实部署环境逐项复验。
+Consolidated fixes for 8 issues found in the full-UI layout audit (2026-10-31), each re-verified on live deployment:
 
-- **Claude 界面新会话页「最近的会话」恢复样式** — 该区块的样式规则从未写进样式表，会话挤成无样式纯文本；现按建议卡样式补齐为卡片网格（名称一行、路径截断一行）。
-- **Claude 界面新会话页去掉重复头图** — 原页面上下叠放两个问候区（左对齐问候块 + 居中开始区）；现合并为一行居中问候（问候语 + 当前设备），下方只保留一个开始区。
-- **Codex 环境卡标签不再断词** — 窄卡里「当前设备」等标签被挤到从中间断行；现标签整词不换行，值放不下时整行换到下一行右对齐；进度环与卡片右边留出间距，不再贴边。
-- **移动端会话行静止时不再透出滑动操作** — 半透玻璃行面让底层的「置顶 / 归档」字样透出来压住时间戳；现操作层静止时完全隐藏，滑动开始时才出现（手势、阈值不变）。
-- **Claude 界面打开列表会话首行不再被切一半** — 已列出会话的预览被强制滚到底部，第一行提示被切掉；现预览打开停在顶部，发送第一条载入正文后恢复原有的贴底跟随。
-- **设备页身份卡分隔点不再悬空** — 内容钥指纹行末尾的「·」在换行时会被单独甩在行尾；现分隔点与备份状态成组换行，指纹行干净收尾。
-- **加密房间提示不再跨页常驻** — 加密房间的「无法读取」提示的作用域绑定房间，离开会话视图（新会话 / 设置 / 收件箱）即撤下（含后台恢复房间时迟到的提示）；手动关闭与全局提示（如已收到 ACK）行为不变。
-- **Codex 界面英文残留中文化** — 顶栏 Open / Commit、回复操作 Good / Bad / Fork 改为「打开 / 提交 / 好评 / 差评 / 分叉」，提交弹窗与创建 PR 的提示文案同步中文化。
+- **Restored styling for "Recent sessions" on Claude new-session page** — CSS rules had never been added, collapsing sessions into unstyled plain text; styled as a card grid matching suggestion cards (single-line name, truncated path).
+- **Removed duplicate hero header on Claude new-session page** — Stacked two greeting sections vertically (left-aligned greeting + centered starter); merged into one centered greeting line (greeting + current device) with a single starter section below.
+- **Codex environment card labels no longer break mid-word** — Narrow cards wrapped labels like "Current device" mid-word; labels now stay intact with overflowing values dropping cleanly to the next right-aligned line; progress ring given breathing room from the right edge.
+- **Mobile session rows no longer reveal swipe actions at rest** — Translucent glass row surfaces let underlying "Pin / Archive" labels bleed through timestamps; action layer now stays completely hidden at rest and appears only once swiping begins (gestures and thresholds unchanged).
+- **Claude preview opening no longer clips the first line** — Listed session previews forced scroll-to-bottom, cutting off the first prompt line; previews now open at the top, resuming bottom-follow once the first sent message loads transcript content.
+- **Identity card dot separator no longer orphans at line end** — Trailing `·` after content-key fingerprint could wrap alone; separator now groups with backup status.
+- **Encrypted-room notice no longer sticks across pages** — "Cannot read" notice scoped to the room and clears on leaving the conversation view (new session / Settings / Inbox), including late notices from background restores; manual dismiss and global notices (e.g., ACK received) unchanged.
+- **Localized leftover English labels in Codex UI** — Top bar Open / Commit and reply actions Good / Bad / Fork localized, along with commit-dialog and PR-creation prompts.
 
 ## 2.1.9 — 2026-10-31
 
-### 修复
+### Fix
 
-- **Claude 界面输入框工具行悬空**：输入框卡片底部有一条永远渲染的状态行（无状态时为空、仍占 16px 高加间距），把模型选择所在的工具行顶离卡片底部，下方留出一条约 22px 的空白带。状态行现只在真正有内容时出现（等待授权 / 发送中 / 建议回执 / 忙碌转圈），空闲时工具行贴合卡片底部（实测工具行下沿距卡片底边由约 30px 降为 9px，与内边距一致）。
+- **Claude composer toolbar floated above card bottom**: A permanently rendered status row at the bottom of the composer card stayed empty at 16px height plus gap, pushing the model-picker row upward and leaving a ~22px blank band. The status row now renders only when non-empty (awaiting auth / sending / suggestion ack / busy spinner), keeping the toolbar flush at idle (~30px down to 9px matching padding).
 
 ## 2.1.8 — 2026-10-30
 
-本版集中做三件事：修复全量实测的验收遗留、把加密推进到「阶段 4」的地基（轮换安全门、双钥存储、明文成因诚实标签、老设备升级钥模式的产品化），以及把全部界面的开关视觉对齐到设计定版。
+Focused on three areas: resolving full-test acceptance follow-ups, laying Crypto Phase 4 foundations (rotation safety gates, dual-key storage, honest plaintext-cause labels, productized key-mode upgrade for older devices), and aligning all toggle visuals with final design.
 
-### 修复
+### Fixes
 
-- **旧会话行点击报错**：侧边栏里点某些只有清单记录的旧会话会抛 TypeError（房间其实能打开，控制台留错）。根因是 Claude 界面侧边栏把裸会话 id 传给了只收整行数据的入口，且已选中判定在空值上误判。现统一走共享的按行打开路径：陈旧登记的会话会落到既有的「设备离线」如实提示，不再报错。
-- **从 Mac 部署中转后服务起不来**：`deploy-relay.sh` 过去只去掉组/其他写权限，Mac 带来的 600 文件权限会原样上服务器，服务账户读不了代码直接崩溃循环。现部署脚本在重启前统一归一化权限（目录 755、脚本 755、普通文件 644，跳过 node_modules），失败会响亮报错并回滚；`deploy/linux/push.sh` 的打包阶段同步补上归一化。
-- **开关 ON 颜色不统一**：产品里五处开关实现此前都用强调色填充，与设计定版不符。现全部对齐中性派：浅色用近黑、深色用暖白（与正文同色），强调色不再填充开关。
+- **Clicking old session rows threw errors**: Clicking certain manifest-only legacy sessions threw a `TypeError` (room still opened, leaving console errors). Claude sidebar passed bare session IDs to an entry expecting full row objects, and selection checks misbehaved on null values. Unified on the shared row-opening path: stale entries cleanly show the existing "Device offline" notice without throwing.
+- **Relay deployed from macOS failed to start**: `deploy-relay.sh` previously stripped only group/other write bits, uploading mode-600 files from macOS that the service account could not read, causing crash loops. Deploy script now normalizes permissions before restart (dirs 755, scripts 755, regular files 644, skipping `node_modules`), failing loudly and rolling back on error; `deploy/linux/push.sh` applies the same normalization during packaging.
+- **Inconsistent toggle ON colors**: Five toggle implementations filled ON state with the accent color contrary to final design. Unified to neutral styling: near-black on light theme, warm white on dark theme (matching body text).
 
-### 设置
+### Settings
 
-- **问答三开关进了设置页**：「允许智能体向我提问」「在网页上回答电脑上的确认框」「工具执行审批门」（含审批层级单选）此前只能在会话输入框的弹窗里改，现已进入设置「通用」页的「对话」分组，与弹窗共用同一份存储，两处改动互相同步；默认值不变（提问默认开、网页答确认框默认关、审批门默认关）。
+- **Moved Q&A trio of switches into Settings**: "Allow agent to ask me questions", "Answer computer confirm dialogs on web", and "Tool execution approval gate" (with level radios) moved from the composer popover into Settings -> General -> Conversation, sharing the same store so both stay synchronized; defaults unchanged (ask on, web-answer off, approval gate off).
 
-### 加密 · 阶段 4 地基
+### Encryption - Phase 4 Foundations
 
-- **轮换安全门（防丢历史）**：为内容钥轮换先立两道门。设备端：某个已加密会话的房间钥包裹「有来源但打不开」时，扩展进入明确的钥匙过期状态、停发该房正文并自动向持钥端重新索钥，绝不用新造的钥覆盖旧包裹（此前兜底会铸新钥，等于把旧历史永久锁死）。中转端：房间登记的账号钥指纹一旦确立，任何声明想把它换成另一把钥都会被拒绝（合法的历史迁移通道不受影响）。
-- **双钥过渡存储**：设备钥文件与观看端身份存储都新增「上一把钥」槽位：按指纹在新旧两把钥里选钥解包裹；新钥顶替旧钥时，旧钥降入旧槽而不是消失；带轮换标记的授权只有在指明顶替对象且与本机所持一致时才切换。轮换仪式本体（发起、重包裹、向导界面）后续版本交付，本版先保证任何一端先升级都不会丢钥。
-- **未加密会话如实标注成因**：侧边栏不再把所有未加密会话一律标为「未加密（旧设备）」。中转按已有事实派生成因并下发：设备未启用密钥 / 等内容钥（待迁移）/ 设备已离线（名册缺席或离线超 30 天，可配置）；定不了性的仍回落旧标签。设置「设备」页新增「未加密会话」清单，按成因分组并给出对应处置入口（升级这台设备 / 查看迁移积压 / 按孤儿房处置）。
-- **老设备升级钥模式产品化**：`attach --doctor` 新增鉴权姿态段（这台设备会被中转按钥 / 令牌 / 旧鉴权哪种方式认、残存令牌是否已作废、是否具备一条命令升级的资格，逐态给结论与下一步）；新命令 `attach --upgrade-to-key <配对码>` 在出示旧设备令牌的前提下一次完成登记身份钥 + 作废令牌 + 活体自检，遇到太旧的中转会中止并明示「升级未完成」（新令牌照常落盘，设备不掉线）。没有设备令牌（只有共享令牌）的安装会明确被拒绝并指引用普通 `--pair` 完成同样的升级——实测中一台纯令牌设备已由此路径完成升级（同一设备编号、钥登记、令牌停用、doctor 转为钥鉴权）。
+- **Rotation safety gates (prevent history loss)**: Two gates laid ahead of content-key rotation. Device side: if an encrypted room's key wrap exists with provenance but fails to open, the extension enters an explicit key-expired state, halts sending body plaintext for that room, and requests the key from holders — never overwriting the old wrap with a freshly minted key (which previously risked locking old history forever). Relay side: once a room records an account-key fingerprint, claims attempting to swap in a different key are rejected (legitimate legacy migration unaffected).
+- **Dual-key transition storage**: Both device key files and viewer identity storage gain a "previous key" slot: unwraps pick between current and previous keys by fingerprint; replacing a key demotes the old key into the previous slot instead of discarding it; rotation-marked grants switch only when naming the expected replacement matching the locally held key. Full rotation ceremony (initiate, re-wrap, wizard UI) ships in a later release; this version guarantees neither upgrade order loses keys.
+- **Honest labeling of unencrypted sessions**: Sidebars no longer label every unencrypted session "Unencrypted (legacy device)". Relay derives and sends the reason from known facts: device keys not enabled / waiting for content key (pending migration) / device offline (absent from roster or offline >30 days, configurable); unclassifiable cases fall back to the old label. Settings -> Devices adds an "Unencrypted sessions" list grouped by cause with action links (upgrade device / view migration backlog / handle as orphan).
+- **Productized key-mode upgrade for older devices**: `attach --doctor` adds an auth-posture section (how the relay recognizes this device: key / token / legacy auth; whether residual tokens are revoked; eligibility for one-command upgrade, with next steps). New command `attach --upgrade-to-key <code>` presents the old device token to register identity keys, revoke the token, and run a live self-check in one pass; relays too old abort cleanly with "upgrade incomplete" (keeping the new token on disk so the device stays online). Tokenless (shared-token-only) installs are rejected clearly and directed to standard `--pair` — validated live on a token-only device (same device ID, key registered, token disabled, doctor switched to key auth).
 
 ## 2.1.7 — 2026-10-30
 
-本版是对 2.1.6 做完全量真实用户测试（六套界面皮肤 × 明暗、设置页逐项点验、真实设备全流程）后的一次集中修复版，无新功能面扩张。
+Consolidated fixes after full real-user testing of 2.1.6 (all skins x light/dark, every Settings page, real device end-to-end); no new feature surface.
 
-### 修复：设备启动与配置传递
+### Fixes: Device Startup & Config Propagation
 
-- **`--env` 启动的设备静默失效**：attach 以 `--env <文件>` 启动时，文件里的配置没有传给它拉起的 pi 会话——attach 本人连得上，但会话拿不到中转配置、扩展完全不工作且无任何日志，设备呈「假在线」。现已统一子进程环境解析：`--env` 配置与 attach 文件路径会传进每一种启动方式拉起的会话；两边解析不一致时 attach 启动即报错，不再造死设备。配套的真实 tmux 端到端回归已加上（故意用别的设备的配置当根配置，会话也只能看到 `--env` 指定的那份）。
-- **多设备共用一个 HOME 时桥静默死亡**：attach 文件路径只存在于 attach 自己的环境变量时，会话里的扩展会读到另一台设备的窗口文件、拒绝连接，界面却仍显示设备「在线」。除传递修复外，中转侧现已区分「远程窗口在线」与「桥真连通」：桥未连通的设备在设备列表里明确显示降级状态（琥珀点 +「仅远程窗口在线」）。
+- **`--env`-launched devices failed silently**: When attach started with `--env <file>`, config inside that file was not forwarded to spawned pi sessions — attach connected fine, while sessions lacked relay config, the extension stayed silent with no logs, and the device looked "fake online". Unified child-process environment resolution: `--env` config and attach file paths pass into every spawn path; divergent resolution fails attach startup immediately instead of creating dead devices. Added real tmux E2E regression (deliberately planting a different device's config as root config to confirm sessions see only `--env`).
+- **Silent bridge death when multiple devices share one HOME**: When the attach file path lived only in attach's own env, the session extension read another device's window file and refused to connect while the UI kept showing "Online". Beyond fixing propagation, the relay now separates "remote window online" from "bridge connected": devices without a live bridge display a degraded state (amber dot + "Remote window online only").
 
-### 修复：会话与队列
+### Fixes: Sessions & Queues
 
-- **新会话误投既有会话**：在已有活跃会话的工作区点「新会话」，提示词曾会静默投进既有会话而不建新会话（创建与判定的竞态，三套界面同修）；文件夹选择也不再默认到已被删除的工作区（仅在设备明确回报不存在时才排除，离线/无权限不误杀）。
-- **排队气泡无操作入口**：排队中的消息气泡以前点/悬停/右键全无反应，所有操作都藏在排队计数小药丸里。现气泡自带「立即发送 / 编辑 / 取消」（Claude、Codex 界面为立即发送 / 取消），与输入框上方的排队面板共用同一把发送锁，互不双发。
+- **New session misrouted into existing session**: Clicking "New session" in a workspace with an active session sometimes silently routed the prompt into the existing session (create-vs-check race fixed across all three skins); folder picker no longer defaults to deleted workspaces (excluded only when the device explicitly confirms absence; offline/no-permission never prunes them).
+- **Queued bubbles lacked action controls**: Clicking/hovering/right-clicking queued message bubbles did nothing — all controls hid inside the count pill. Bubbles now expose "Send now / Edit / Cancel" (Send now / Cancel in Claude and Codex skins), sharing the composer's send lock to prevent double sends.
 
-### 修复：设置与用量
+### Fixes: Settings & Usage
 
-- **切界面风格弹回「通用」页签**：设置页现会记住当前页签，切换风格/明暗后停留在原页。
-- **投递方式显示空白**：设备上没有显式值时，两组投递方式单选曾呈现全不选；现显示 pi 的实际生效默认值（仅显示，不落盘，用户选定后才写）。
-- **默认模型下拉混杂**：数百个模型原先平铺混排、近似重名易误选未配置凭据的模型；现按供应商分组，未配置凭据的供应商明确标注，当前已存但不在目录里的模型仍可选中。
-- **用量不再显示费用**：会话用量弹窗与会话信息卡移除了费用金额（与全产品口径一致），弹窗改名「用量」并以缓存命中替代费用格。
+- **Switching UI style bounced back to General tab**: Settings now remembers the active tab across style/theme switches.
+- **Delivery mode displayed blank**: With no explicit device value, both delivery-mode radio groups appeared unchecked; they now display pi's effective default (display-only, persisted only after explicit user selection).
+- **Flat cluttered default-model dropdown**: Hundreds of flat models with near-duplicate names made selecting unconfigured models too easy; now grouped by provider with unconfigured providers clearly labeled, while still retaining saved models absent from the catalog.
+- **Removed cost figures from usage views**: Session usage dialog and session info card dropped cost amounts (matching product-wide rule); dialog renamed "Usage" and replaced cost with cache-hit ratio.
 
-### 修复：设备、身份与窄屏
+### Fixes: Devices, Identity & Narrow Screens
 
-- **身份启用后名册误报未连接**：启用观看端身份后，同一会话内读取已授权观看端名册曾持续误报「尚未连接中转服务」（新启动则正常）；现读取会等身份重连完成再返回，失败时按真实原因给文案。
-- **内容钥送达靠运气**：内容钥请求现会在「在线且已配对设备集合」变化时重发、等待期间周期重试，设备页随身份状态实时刷新；原「保持连接稍候即可」的文案改为如实说明（送达时间不确定，并给出回房间触发与检查持钥设备在线的办法）。
-- **身份「已就绪」无出口**：「重新登记 / 忘记本机身份」此前只在未登记/等钥状态出现，已就绪状态没有；现已补齐，忘记仍走原有的不可恢复警告确认。
-- **390px 提示卡挡返回**：窄屏下加密房提示卡曾盖住返回按钮并吞掉点击；现提示卡回到文档流内，不再覆盖导航。
+- **Roster falsely reported disconnected right after enabling identity**: Fetching the authorized-viewer roster within the same session after enabling identity repeatedly reported "Not connected to relay" (fresh launch worked); reads now wait for identity reconnect to settle and report real failure reasons.
+- **Content-key delivery depended on luck**: Content-key requests now resend whenever the online paired-device set changes and retry periodically while waiting; Devices page refreshes live with identity state; wording switched from "just wait connected" to honest guidance (delivery timing varies; suggests returning to a room and verifying a key-holding device is online).
+- **No actions in "Ready" identity state**: "Re-register / Forget local identity" previously appeared only while unregistered or waiting; now available in Ready too (forget keeps the irreversible warning confirmation).
+- **390px notice card blocked back button**: On narrow screens, the encrypted-room notice overlapped the back button and swallowed taps; returned to normal document flow.
 
-### 问答（ask_user）默认可用
+### Ask User (`ask_user`) Enabled by Default
 
-- 提问工具改为**默认可用**：设备端门控默认开（`PI_REMOTE_ASK_USER=0` 可关），界面偏好默认值同步对齐——此前界面每次进房间下达的偏好会把设备端默认盖掉，两边已一致；用户显式关闭仍然有效。工具审批门行为不变（默认关、fail-closed）。
-- **待答入口补齐三套界面**：Claude、Codex 界面此前完全没有待答入口（只有 Cursor 界面有）；现三套界面侧边栏均有带计数的「待答」入口与待答页，房内问答卡照常作答。
-- **使用说明（如实）**：问答卡要在网页端作答，还需打开会话设置里的「在网页上回答电脑上的确认框」——这是既定的谨慎口径：不开时，提问在电脑端回答，网页显示只读卡片并计入待答提醒，不会抢答电脑前的操作。
+- Prompt tool switched to **on by default**: device gate defaults open (`PI_REMOTE_ASK_USER=0` disables it) and UI preference defaults align — previously the UI overwrote the device default on every room entry; explicit user disable still works. Tool approval gate remains unchanged (default off, fail-closed).
+- **Added Pending entry to all three skins**: Claude and Codex skins previously lacked the Pending sidebar entry (only Cursor had it); all three now show counted Pending entries and pages with normal in-room answering.
+- **Usage note (honest)**: Answering question cards on the web still requires turning on "Answer computer confirm dialogs on web" in session settings — intentional caution: while off, questions answer at the computer and the web displays read-only cards counted under Pending without hijacking local input.
 
-### 测试
+### Tests
 
-- 全套 2460 个测试：2447 通过、9 跳过、4 个失败为沙盒环境性既有失败（真 tmux 类，较 2.1.6 基线少 2 个——attach 医生类两项已被本版的配置传递修复转绿）。本版新增/更新回归覆盖：attach 环境传递端到端、桥在线状态、问答默认值对齐、新会话竞态与文件夹存在性、排队气泡操作、身份就绪态入口等。
-- 发版前真实验收（固定门槛）：美国测试机真实部署三端新代码 + 真实 pi 会话，逐项亲验并截图：加密房对持钥观看端完整解密渲染、对无钥观看端明示不可读且窄屏提示不挡导航；身份开通→名册→就绪态入口全程；问答卡从只读态到开应答开关后的可答全程（网页作答、模型续行）；排队气泡悬停操作；切风格保页签；用量无费用。
+- Full suite 2,460 tests: 2,447 passed, 9 skipped, 4 pre-existing sandbox-environment failures (real tmux tests, 2 fewer than 2.1.6 baseline — both attach-doctor items turned green via the config-propagation fix). Added/updated regressions for attach env propagation E2E, bridge online status, ask default alignment, new-session race & folder existence, queued-bubble actions, and ready-state identity controls.
+- Pre-release live acceptance (mandatory gate): deployed all three components + real pi session on US testbed with screenshots covering encrypted-room full decryption for keyed viewer, explicit unreadable notice with unblocked nav on narrow screen for unkeyed viewer, identity enable -> roster -> ready controls, ask card from read-only to web-answerable continuation, queued-bubble hover actions, style-switch tab persistence, and cost-free usage views.
 
 ## 2.1.6 — 2026-10-29
 
-### 新功能：正文加密（加密阶段 3，分级 b）
+### New Feature: Body Encryption (Crypto Stage 3, Tier b)
 
-对话正文从这一版起端到端加密：relay 只存密文，解密只发生在设备与观看端本地。
+Conversation bodies are end-to-end encrypted starting with this release: the relay stores ciphertext only, and decryption runs solely on devices and viewers.
 
-- **正文信封**：消息正文以每房间一把内容钥（RCK，AES-256-GCM）封存后才离开设备；RCK 本身以账号内容钥（ACK）包裹后写入房间元数据，relay 落盘的只有信封（密文 + 完整性锚点），无法读到任何正文。图片在加密前先按预算收缩（单图/整批上限，超出以占位记录原始大小）。会话列表预览与 session_archive 同步改走 ACK 级信封。
-- **新房默认加密，旧房自动迁移**：持钥设备新建的会话默认加密；已有的明文会话在该设备的 pi 下次连接时由设备端驱动迁移——新一代密文先落盘校验（条数与锚点对齐），通过后 relay 才删除明文一代，迁移中途失败不丢数据。持钥设备已消失的房间保持明文并明确标记「未加密（旧设备）」。
-- **版本门与诚实状态**：不支持正文加密的旧观看端打开加密房会被明确拒绝（`crypto_required`），不会拿到快照、更不会看到密文乱码；加密房的正文搜索在 relay 侧不可行，界面明示「该房间已加密，无法在中转侧搜索」；钥状态异常（等钥/钥不一致/无法解密）在界面上如实呈现，单条解不开的消息以占位保留位置，绝不整房空白。
-- **分级 b 的明文面（如实声明）**：本阶段只加密正文。会话元数据（标题、时间、设备与会话清单）与问答弹窗类文本（dialog / ext_notify）仍以明文经过并存储于 relay。这是本阶段的既定取舍，不是疏漏；介意这部分暴露面的使用者请等待后续阶段评估。
+- **Body envelopes**: Message bodies are sealed with a per-room content key (RCK, AES-256-GCM) before leaving the device; RCK itself is wrapped with the account content key (ACK) and stored in room metadata. The relay persists only envelopes (ciphertext + integrity anchors) and cannot read body text. Images shrink to budget before encryption (per-image and batch caps, replacing oversized images with placeholders recording original byte size). Session-list previews and `session_archive` likewise moved to ACK-level envelopes.
+- **New rooms encrypted by default; legacy rooms auto-migrate**: New sessions created on key-holding devices encrypt by default; existing plaintext sessions migrate when that device's pi next connects — a new ciphertext generation is persisted and verified (count and anchor alignment) before the relay removes the plaintext generation, preventing data loss on mid-migration failure. Rooms whose key-holding device is gone remain plaintext and are clearly labeled "Unencrypted (legacy device)".
+- **Version gate & honest status**: Old viewers lacking body-encryption support are explicitly rejected (`crypto_required`) when opening encrypted rooms — never receiving snapshots or garbled ciphertext. Relay-side body search is impossible on encrypted rooms, so the UI explicitly says "This room is encrypted and cannot be searched on the relay". Key anomalies (waiting / mismatch / decrypt failure) display honestly; single undecryptable messages show inline placeholders rather than blanking the entire room.
+- **Plaintext surface of Tier b (honest disclosure)**: This stage encrypts message bodies only. Session metadata (titles, timestamps, device and session manifests) and dialog text (`dialog` / `ext_notify`) still pass through and persist on the relay in plaintext — an explicit staged tradeoff, not an oversight. Users sensitive to metadata exposure should await later stages.
 
-### 修复：钥模式与内容钥流转的真实路径缺陷
+### Fixes: Real-path Defects in Key Mode & Content-Key Flow
 
-以下缺陷存在于 2.1.3–2.1.5 期间：钥登录、身份开通与内容钥交付在单元/集成测试下全绿，但在真实使用路径下并不可靠。本版逐一修复，并按真实部署方式重新验收（真实 pi 会话 + 浏览器端完整走查 + 明文房迁移实测）。
+These defects existed during 2.1.3-2.1.5: unit and integration tests were green, yet live usage paths were unreliable. Each was fixed and re-accepted against real deployments (real pi session + full browser walkthrough + live plaintext-room migration).
 
-- **钥模式设备三处失效**：attach 的凭据门会拒绝「只有钥、没有设备令牌」的设备（钥设备按设计就没有令牌）；扩展的启动门让钥模式安装完全不启动、且无任何日志；钥鉴权的挑战-应答窗口里，先于鉴权结果发出的业务帧会被 relay 当场判死并锁死连接——真实 pi 会话的镜像因此从未成功。三处均已修复，relay 侧改为在挑战待验期间暂存丢弃业务帧（纵深防御）。
-- **观看端身份开通死胡同**：未存管理员令牌时登记被 relay 拒绝、界面却呈现为成功；卡住后没有重新登记与忘记身份的入口；已授权观看端名册读取必然超时；启用身份后当前连接不切换为钥鉴权、内容钥交付链不启动。均已修复，登记结果只以 relay 的真实回执为准。
-- **管理签名被传输字段破坏**：adminSig 的规范摘要未排除传输层后加的相关 id，导致所有签名管理帧（名册读取、观看端撤销等）在 relay 侧验签必失败，且带签名的帧又不能走令牌兜底。两端已统一排除集并补回归测试。
-- **加密房打开即解不开**：房间先被名册标为已加密后，快照携带的房间钥包裹会被门控逻辑跳过记录，观看端持钥也解不开任何消息、且无状态提示。已改为快照钥信息无条件先行记录，并补真行为回归测试。
-- **网页回显条无法解密**：网页发送的消息在快照里有一条回显记录，其信封封存的是 prompt 纯文本而非 JSON 消息对象，快照解密按 JSON 处理必然失败、恒显占位。消费者已按回显形态还原为普通用户消息。
-- **内容钥交付两处失效**：网页端拼出的交付帧形状与 relay 的清洗口径不一致，观看端发出的交付必被拒（设备端自拼的平铺形状不受影响）；且交付路由只投目标指纹的第一条连接——同一设备的 attach 连接先连上时交付会被静默丢弃。交付帧已统一为平铺规范形状，路由改为投递目标指纹的全部在线连接（交付幂等）。
+- **Three failures on key-mode devices**: attach's credential gate rejected devices with "key only, no device token" (key devices intentionally have no token); the extension's startup gate silently skipped starting key-mode installs with zero logs; during the key-auth challenge-response window, business frames sent before `auth_result` killed and locked the connection — live mirroring had never succeeded. All three fixed; relay now parks/drops business frames while challenge verification is pending (defense in depth).
+- **Viewer identity onboarding dead-ends**: Registering without a stored admin token was rejected by the relay while the UI claimed success; stuck states lacked re-register/forget controls; reading the authorized-viewer roster always timed out; enabling identity failed to switch the active connection to key auth or start content-key delivery. All fixed; registration now trusts only real relay acknowledgments.
+- **Admin signatures broken by transport fields**: `adminSig` canonical digests failed to exclude transport-added correlation IDs, breaking signature verification for every signed admin frame (roster reads, viewer revokes, etc.), while signed frames could not fall back to token auth. Unified exclusion sets on both sides with regression tests.
+- **Encrypted rooms opened undecryptable**: Once the roster pre-marked a room encrypted, gating logic skipped recording room-key wraps carried in snapshots, preventing even keyed viewers from decrypting any messages and emitting no status hint. Snapshot key metadata now records unconditionally, covered by behavioral regression tests.
+- **Web echo entries failed to decrypt**: Echo records for web-sent messages stored prompt plaintext rather than a JSON message object inside the envelope; JSON-only snapshot decryption always failed and rendered placeholders. Consumers now restore echo shapes as standard user messages.
+- **Two content-key delivery failures**: Browser-constructed grant frames did not match the relay's sanitizer shape, rejecting all browser-originated grants (device-built flat frames worked); delivery routing targeted only the first connection for a fingerprint, silently dropping grants whenever the device's attach connection came up first. Unified grant frames to flat canonical shape and routed to all live connections matching the target fingerprint (delivery is idempotent).
 
-### 测试
+### Tests
 
-- 全套 2450 个测试：2435 通过、9 跳过、6 个失败为沙盒环境性既有失败（与 v2.1.5 基线同名同数）。新增回归覆盖：钥鉴权启动竞态（含令牌对照组）、身份未登记状态与名册通道、adminSig 在加盖传输 id 后仍可验、名册预标记房间的快照钥记录、回显信封解密、交付帧穿过 relay 真实清洗、双连接同指纹交付必达。
-- 发版前真实验收（本版起为固定门槛）：在独立测试机上真实部署，用真实 pi 会话产生加密房，浏览器端全新身份走完登记→交付→解密全程并截图核对，中转落盘全文检索确认无明文；另用上一版真实产生的明文房验证迁移后落盘为信封、离线解密与原文一致。
+- Full suite 2,450 tests: 2,435 passed, 9 skipped, 6 pre-existing sandbox-environment failures (identical names and count to v2.1.5 baseline). Added regressions for key-auth startup races (with token control), unregistered identity state & roster channel, `adminSig` surviving transport IDs, snapshot key capture on roster-premarked rooms, echo-envelope decryption, grant frames passing real relay sanitization, and multi-connection same-fingerprint delivery.
+- Pre-release live acceptance (mandatory gate from this release onward): clean independent deployment producing an encrypted room from a real pi session; fresh browser identity completing registration -> grant -> decryption with screenshot verification and full-text relay disk grep confirming zero plaintext; plus a real plaintext room from the prior release verified to migrate to envelopes matching offline decryption of the original text.
 
 ## 2.1.5 — 2026-10-29
 
-### 新功能：观看端身份（加密阶段 2）
+### New Feature: Viewer Identity (Crypto Stage 2)
 
-浏览器观看端从这一版起可以拥有自己的身份钥、用签名代替令牌登录；内容钥（ACK）开始在设备与观看端之间完整流转。**注意：本阶段完成的仍只是身份与内容钥分发，正文加密在下一阶段——当前对话正文仍以明文经过并存储于 relay。**
+Browser viewers can now hold identity keys and sign in with signatures instead of tokens; account content keys (ACK) begin flowing between devices and viewers. **Note: this stage covers identity and content-key distribution only — conversation bodies still transit and persist on the relay in plaintext until the next stage.**
 
-- **观看端身份钥**：设置页「设备」新增「观看端身份」与「已授权观看端」两块。启用后浏览器生成签名钥与协商钥，私钥由浏览器以不可导出形式保存在 IndexedDB（不进 localStorage、永不以明文落盘）；启用确认里明示恢复边界：没有口令备份时，一旦所有持钥设备丢失且浏览器数据被清空，历史将永久无法恢复，服务器与管理员令牌都救不回来。
-- **挑战-签名登录**：已登记身份的观看端连接时走与设备端同构的挑战-签名登录（一次性 nonce、双侧绑定）；钥登录失败不自动降级为令牌登录、也不清掉已存令牌，失败原因明确呈现并可重试；被撤销的观看端回 `device_revoked`。
-- **管理签名双轨**：配对批准、设备撤销、观看端登记/撤销等管理操作除管理员令牌外，也可由已登记的管理员观看端以签名授权（adminSig，签的是帧的规范摘要、签名者由 adminBy 字段明示）；管理员令牌保留为兜底通道——它只恢复访问权，恢复不了内容。
-- **内容钥流转补全**：批准带钥设备配对时，持钥的观看端可直接在批准帧里附上包好的内容钥，新设备开机即持钥；设备与观看端均可应答内容钥索取（按指纹限频；relay 只按指纹盖戳路由，不解析、不落盘）；各端在钥登录后上报所持内容钥指纹，relay 对账发现同一账号两端不一致时向相关端发 `key_mismatch` 警告（relay 只见指纹，永不接触内容钥本身）。
-- **口令备份包**：观看端可把内容钥用自设口令加密导出为备份文件（PBKDF2 派生钥 + AES-256-GCM），换浏览器时导入恢复；口令错误与文件损坏统一干净报错，口令与钥料不落盘、不进日志。撤销观看端时确认框如实说明：撤销只断访问，对方手里的内容钥副本不会失效，真正的密码学移除要等后续阶段的内容钥轮换。
+- **Viewer identity keys**: Settings -> Devices adds "Viewer identity" and "Authorized viewers". Enabling generates signing and key-agreement keys whose private parts are stored non-extractably in IndexedDB (never `localStorage`, never plaintext on disk). The enable dialog explicitly states recovery limits: without a passphrase backup, losing all key-holding devices and clearing browser data permanently loses history — neither the server nor admin tokens can recover it.
+- **Challenge-signature login**: Registered viewers authenticate with the same challenge-signature handshake as devices (single-use nonce, two-sided binding); key-login failures never auto-downgrade to token login or wipe stored tokens, showing explicit errors with retry; revoked viewers receive `device_revoked`.
+- **Dual-track admin signatures**: Pairing approval, device revocation, and viewer registration/revocation may be authorized by a signed admin viewer (`adminSig` over canonical frame digest, signer identified via `adminBy`) as well as admin tokens; admin tokens remain as fallback for access recovery only (not content recovery).
+- **Complete content-key flow**: When approving a key-bearing device pairing, keyed viewers may attach the wrapped content key directly so the new device boots keyed; both devices and viewers can answer content-key requests (rate-limited per fingerprint; relay routes stamped frames by fingerprint without parsing or persisting). Each side reports its content-key fingerprint after key login; mismatches within an account trigger `key_mismatch` warnings to affected endpoints (relay sees fingerprints only, never the key).
+- **Passphrase backup bundles**: Viewers can export content keys encrypted with a user-chosen passphrase (PBKDF2 + AES-256-GCM) for restoring in another browser; wrong passphrases and corrupt files fail cleanly without persisting or logging passphrases or key material. Revoke confirmation honestly notes that revoking cuts access only and does not invalidate the target's copy of the content key — true cryptographic removal requires future key rotation.
 
-### 测试
+### Tests
 
-- 全套 2354 个测试：2339 通过、9 跳过、6 个失败为沙盒环境性既有失败（与 v2.1.4 基线同名同数）。新增覆盖：观看端注册与钥登录端到端（伪造签名拒绝、撤销拒绝、防降级）、adminSig 双轨授权（含跨端撤销的签名者标注）、内容钥跨端 grant 往返与应答限频、钥指纹对账分叉报警、口令备份包往返与错口令拒绝。
+- Full suite 2,354 tests: 2,339 passed, 9 skipped, 6 pre-existing sandbox-environment failures (identical to v2.1.4 baseline). Added coverage for viewer registration & E2E key login (forged signature rejection, revoke rejection, anti-downgrade), dual-track `adminSig` authorization (incl. cross-device revoke signer labeling), cross-device content-key grant roundtrip & answer rate limiting, key-fingerprint divergence alerts, and passphrase backup roundtrip / wrong-passphrase rejection.
 
 ## 2.1.4 — 2026-10-29
 
-### 新功能：设备身份（加密阶段 1）
+### New Feature: Device Identity (Crypto Stage 1)
 
-新设备从这一版起可以用**身份钥**代替设备令牌，旧设备与旧 relay 的行为完全不变。
+New devices can now use **identity keys** instead of device tokens; legacy devices and older relays remain completely unchanged.
 
-- **设备钥文件**：新版 attach 首次运行自动生成设备身份钥（Ed25519 签名钥 + P-256 协商钥），存放在独立文件 `pi-remote-device.key.json`（权限 0600），`.env` 里只记录文件路径、永不写钥料；`attach --doctor` 显示钥指纹与持有状态，私钥永不打印。
-- **配对 v2**：配对时设备出示公钥并附持有证明签名（relay 验签通过才登记，冒名登记不了）；核对字升级为绑定握手记录的 SAS。登记公钥的设备 **relay 不再下发设备令牌**，并作废其已有令牌行。
-- **挑战-签名登录**：设备连接时 relay 随机出题，设备用私钥签名作答（一次性 nonce、双侧绑定，录播无效）；已登记钥的设备改走令牌登录会被明确拒绝（不自动降级）；钥已撤销回 `device_revoked`、设备与公钥对不上回 `device_mismatch`。
-- **钥轮换与撤销衔接**：新增 `key_update`（旧钥签名授权换新钥，旧指纹留档）；设备撤销同时作废其钥。
-- **内容钥（ACK）自持框架**：账号第一台钥设备生成账号内容钥并自持于钥文件；配对结果带 `hasKeyHolder` 标记，后加入的钥设备不重复生成、上线后经 relay 透传通道向持钥端索取（relay 只按指纹路由、盖戳转发，不解析不落盘）。**注意：本阶段正文仍未加密**——内容钥只是就位，正文加密在后续阶段。
+- **Device key file**: New attach auto-generates device identity keys (Ed25519 signing + P-256 key agreement) on first run, stored in standalone `pi-remote-device.key.json` (mode 0600). `.env` records only the file path, never key material; `attach --doctor` shows key fingerprints and possession state, never printing private keys.
+- **Pairing v2**: During pairing, devices present public keys plus a proof-of-possession signature (relay registers only after verifying, blocking impersonation); verification words upgraded to SAS bound to the handshake transcript. For key-registered devices, **the relay stops issuing device tokens** and revokes existing token rows.
+- **Challenge-signature login**: On connect, the relay issues a random challenge signed by the device's private key (single-use nonce, two-sided binding, immune to replay); key-registered devices attempting token login are rejected explicitly (no auto-downgrade); revoked keys return `device_revoked`, mismatched device/pubkey returns `device_mismatch`.
+- **Key rotation & revocation integration**: Added `key_update` (old key signs authorization for new key; old fingerprint archived); revoking a device revokes its key simultaneously.
+- **Self-custodied account content key (ACK) scaffolding**: An account's first key device generates the ACK in its key file; pairing results carry `hasKeyHolder` so later key devices do not regenerate it and instead request it from holders via the relay passthrough channel (stamped fingerprint routing only; never parsed or persisted). **Note: bodies are not encrypted yet** — the content key is simply staged for later encryption.
 
-### 测试
+### Tests
 
-- 全套 2301 个测试：2286 通过、9 跳过、6 个失败为沙盒环境性既有失败（与 v2.1.3 基线同名同数）。新增覆盖：钥生命周期与配对 v2、挑战-签名全链端到端（含伪造拒绝/防降级/轮换/撤销）、内容钥索取与 grant 解包往返。
+- Full suite 2,301 tests: 2,286 passed, 9 skipped, 6 pre-existing sandbox-environment failures (identical to v2.1.3 baseline). Added coverage for key lifecycle & pairing v2, full challenge-signature chain E2E (forged rejection, anti-downgrade, rotation, revocation), and content-key request / grant unwrap roundtrip.
 
 ## 2.1.3 — 2026-10-29
 
-### 新功能
+### New Feature
 
-- **ask_user 多选提问**：提问工具新增多选形态（`multi`），可设最少/最多选择数（minSelect/maxSelect）；网页端三套审批卡新增复选渲染（勾选计数、未达最少不可提交、达上限其余禁用），应答以 `values` 数组回传并经桥侧值域校验（伪造值过滤、去重、区间不满足不落定）。本机无远程接收方时降级为逐项确认序列。协议新增能力 `dialog.multiselect`，未声明该能力的端不显示多选卡、行为不变。
+- **`ask_user` multi-select prompts**: Added `multi` mode with `minSelect`/`maxSelect` bounds; all three web approval cards render checkboxes (selection counter, submit disabled below min, remaining options disabled at max). Replies return `values` arrays validated on the bridge (forged values filtered, deduplicated, range enforced). Falls back to sequential per-item confirmation when no remote receiver exists. Added protocol capability `dialog.multiselect`; endpoints without it hide multi-select cards with zero behavior change.
 
-### 内部（为加密阶段铺设的地基，无行为变化）
+### Internal (Foundations for Encryption; Zero Behavior Change)
 
-- 协议登记加密地基：能力 `crypto.auth` / `crypto.content`（阶段 0 仅登记、未实现，握手不宣称）、错误码 `crypto_required` / `key_mismatch` 与相关 limits。
-- relay 设备名册与 viewers 名册的落盘行可保留 `keys` 公钥字段（只存不用）；房间存储 meta 可原样保留未知字段（含未来的 `enc` 信封字段），老设备行与普通房间的落盘形状逐字节不变；新增公钥指纹函数（SHA-256 前 8 字节）。
+- Registered crypto foundations in protocol: capabilities `crypto.auth` / `crypto.content` (registered only in Stage 0, unimplemented and unadvertised during handshake), error codes `crypto_required` / `key_mismatch`, and related limits.
+- Relay device and viewer roster rows preserve `keys` public-key fields (stored unused); room store meta preserves unknown fields verbatim (for future `enc` envelopes), leaving legacy device rows and ordinary rooms byte-for-byte identical; added public-key fingerprint helper (first 8 bytes of SHA-256).
 
-### 测试
+### Tests
 
-- 全套 2263 个测试：2248 通过、9 跳过、6 个失败为沙盒环境性既有失败（与 v2.1.2 基线同名同数）。新增：加密地基 9 例、多选 16 例。
+- Full suite 2,263 tests: 2,248 passed, 9 skipped, 6 pre-existing sandbox-environment failures (identical to v2.1.2 baseline). Added 9 crypto-foundation tests and 16 multi-select tests.
 
 ## 2.1.2 — 2026-10-29
 
-### 新功能
+### New Features
 
-- **智能体提问（ask_user 工具）**：pi 现在能主动向用户提问——单选、确认、自由输入三类问题在网页端渲染为可点选卡片，答完流程自动继续；等待超时或未作答时规范化返回、不抛错不阻塞。问题与选项的校验从严（超限直接回错误让模型改问法，不静默截断）。设置页「对话」组新增开关，默认关闭；与同名第三方工具（如 pi-ask）共存时自动避让。
-- **工具执行审批门**：开启后 pi 执行工具前先弹窗审批（允许一次 / 本会话都允许 / 拒绝），三档策略——只问高危（默认档，按工具注解判定）/ 所有非只读都问 / 只问名单里的工具；审批标题带工具名与入参摘要。拒绝、超时、无人可问一律拦截执行（fail-closed）。与上同在设置页「对话」组，默认关闭。
-- **待答收件箱**：侧边栏新增「待答」入口，把所有设备、所有会话里等待处理的事汇成一处：提问与审批、可原地批准/拒绝的确认类、已完成/出错的回合结果。角标计数全 UI 单一出口；账本只存元数据不存正文，跨 relay 重启保留，条目消项有墓碑防「已答复活」。
-- **会话状态行与标题清洗**：会话列表、悬停气泡、信息卡与手机端列表新增一行实时状态（等你回复 / 运行中 · 正在… / 出错了 / 已完成未读等，relay 新增 room.activity 摘要，只带元数据）；会话标题生成规则统一（首条含文本消息清洗折叠、按码点截断、跳过纯图片消息）。
-- **定时与心跳消息**：可给会话排期发消息——一次性定时，或每 N 分钟（≥60 秒）的周期心跳（默认 24 小时总到期、可设触发上限）。到点由 relay 把消息当作普通提问入队（不打断正在进行的回合），投递失败/队列满自动停机并进待答收件箱报错；排期表落盘，relay 重启自动恢复。排队面板新增「定时」段与新建表单，会话菜单可查看本会话排期。
+- **Agent questioning (`ask_user` tool)**: pi can proactively ask the user questions — single-select, confirm, and free-text render as interactive web cards and resume automatically once answered; timeouts and unanswered cases return normalized outcomes without throwing or blocking. Strict validation on questions/options (oversized inputs error back to the model instead of silently truncating). Toggle added under Settings -> Conversation (default off); automatically yields if a conflicting third-party tool (e.g., `pi-ask`) exists.
+- **Tool execution approval gate**: When enabled, pi prompts before running tools (Allow once / Allow for session / Deny) under three policies: high-risk only (default, via tool annotations) / all non-read-only / allowlisted tools; titles include tool name and arg summary. Denials, timeouts, and nobody-to-ask all fail closed. Same Settings -> Conversation group, default off.
+- **Pending inbox**: Added "Pending" sidebar entry consolidating items needing attention across all devices and sessions: questions/approvals, confirm items approvable inline, and completed/errored turn results. Badge count has a single UI source of truth; ledger stores metadata only (no body text), persists across relay restarts, and uses tombstones so dismissed items never resurrect.
+- **Session status lines & title cleanup**: Session lists, hover tooltips, info cards, and mobile rows show real-time status lines (waiting for reply / running · ... / errored / completed unread, via metadata-only `room.activity` summaries); unified title derivation (clean/collapse first text message, truncate by code points, skip image-only messages).
+- **Scheduled & heartbeat messages**: Schedule one-shot messages or periodic heartbeats every N minutes (≥60s; default 24h expiry, optional max triggers). At trigger time the relay queues the message as a normal prompt (never interrupting an active turn); delivery failure or full queue stops the schedule and surfaces an error in Pending. Persisted to disk and restored across relay restarts. Queue popover adds a "Schedule" section and creation form; session menu shows room schedules.
 
-### 协议
+### Protocol
 
-- 新增能力：`room.activity`（会话最近事件摘要）、`room.inbox`（待答账本）、`room.schedule`（定时排期）；`dialog.respond` 补登记 `ask_user_switch` / `approval_gate_switch` 两帧（设置开关下达口径与既有远程应答开关一致）。旧端不声明新能力时零变化。
+- Added capabilities: `room.activity` (recent event summary), `room.inbox` (pending ledger), `room.schedule` (scheduled prompts); registered `ask_user_switch` / `approval_gate_switch` frames under `dialog.respond` (matching existing remote-answer switch). Zero change for older endpoints that do not advertise them.
 
-### 测试
+### Tests
 
-- 全套 2238 个测试：2223 通过、9 跳过、6 个失败为沙盒环境性既有失败（真 tmux / doctor / device.sh 全流程，与 v2.1.1 基线同名同数）。新增覆盖：ask/审批门 21 例、收件箱 28 例、状态行/标题 12 例、开关全链路、定时排期 25 例。
+- Full suite 2,238 tests: 2,223 passed, 9 skipped, 6 pre-existing sandbox-environment failures (real tmux / doctor / `device.sh` full flow, matching v2.1.1 baseline). Added coverage: ask/approval gate (21), inbox (28), status line/title (12), full switch chain, and schedules (25).
 
 ## 2.1.1 — 2026-10-29
 
-存储与打开性能修复版，无新功能、无协议变更。升级后 relay 首次启动会自动把既有对话日志归位到新目录结构（见下），数据不丢、过程可重入。
+Storage and open-performance release; no new features or protocol changes. On first start after upgrading, the relay automatically migrates existing conversation logs into the new directory layout (lossless, re-entrant).
 
-### 修复
+### Fixes
 
-- **打开大会话会冻住整个 relay（R-4）**：房间日志首次打开时原本同步解析整个文件——上百 MB 的房间会把事件循环冻住数百毫秒，两条通道与心跳一起卡死。已改为异步分块索引：打开调用毫秒级返回，索引在后台分块建立（每块让出事件循环）；索引期间新到消息按序排队、落地后按真实锚点重放，不丢不乱序。检查点恢复的长尾扫描与预热索引的保留策略同理修正（被打开接管的索引不再被 TTL 误过期）。
-- **单一大文件改为分段存储**：对话日志默认仍是一场对话一个文件；写满 8MB 后封存为带序号的段文件（`.0001.jsonl` 递增），续写新段，一条记录不跨段。单房总量上限（256MB）改为按全部段总和计算，到顶行为不变。
+- **Opening large sessions froze the entire relay (R-4)**: First open previously parsed the entire log synchronously — hundred-MB rooms froze the event loop for hundreds of milliseconds, stalling both channels and heartbeats. Switched to async chunked indexing: open returns in milliseconds while chunks index in the background yielding to the event loop; incoming messages queue in order and replay against real anchors once ready, preventing drops or reordering. Fixed checkpoint tail scanning and prewarmed-index retention likewise (adopted indexes are no longer evicted by TTL).
+- **Single huge file replaced with segmented storage**: Logs remain logically one conversation per file, sealing at 8MB into numbered segments (`.0001.jsonl` ascending) before rolling to a new segment without splitting records. The 256MB per-room cap sums across all segments with unchanged cap behavior.
 
-### 改进
+### Improvements
 
-- **目录分组**：对话日志从 `data/rooms/` 平铺改为 `data/rooms/<设备>/<工作区>/<会话>` 两级分组（工作区段沿用既有的 cwd 路径编码），按设备/项目查看、备份、清理都以文件夹为单位。启动时自动迁移存量文件；设备或工作区无从考证的房间归入 `_未分类`，不丢数据。
-- **清单索引**：每场对话维护一份 `.index.json` 清单，封存段的索引随段落盘。冷打开只现扫仍在写的尾段——110MB / 14 段的房间实测冷打开约 30ms 完成索引（此前约 0.7 秒且伴随事件循环冻结）；清单缺失或与段文件对不上时自动全量重扫重建，不报错。
+- **Directory grouping**: Logs moved from flat `data/rooms/` to two-level `data/rooms/<device>/<workspace>/<session>` (workspace segment reuses existing cwd encoding), making inspection, backup, and cleanup folder-scoped. Startup automatically migrates legacy files; rooms whose device or workspace cannot be determined land in the unclassified bucket without data loss.
+- **Manifest index**: Each conversation keeps an `.index.json` manifest caching sealed-segment indexes on disk. Cold open scans only the live tail segment — 110MB / 14-segment rooms cold-index in ~30ms (down from ~0.7s freezing the event loop); missing or mismatched manifests rebuild automatically without errors.
 
-### 测试
+### Tests
 
-- 新增 `test/store-segments.test.js`（15 例：分段封存与跨段快照、清单命中/损坏两路、检查点落在封存段、平铺存量三路迁移、整房清理、总量按段总和）并登记进 `npm test`；全套 2148 个测试：2133 通过、9 跳过、6 个失败为沙盒环境性既有失败（真 tmux / doctor / device.sh 全流程，已与改造前基线同名同数对照）。
-- 基准：108–110MB 房间冷打开——旧同步路径单次冻结事件循环 509–669ms；本版清单命中路径封存段读取 0 字节、尾段索引约 30–46ms 落地，快照条数完整。
+- Added `test/store-segments.test.js` (15 cases: segment sealing & cross-segment snapshots, manifest hit/corrupt paths, checkpoint inside sealed segment, 3-way flat-file migration, whole-room cleanup, cross-segment cap sum) to `npm test`. Full suite 2,148 tests: 2,133 passed, 9 skipped, 6 pre-existing sandbox-environment failures (identical to pre-change baseline).
+- Benchmark: 108-110MB room cold open — old sync path blocked event loop 509-669ms; manifest-hit path reads 0 bytes from sealed segments and indexes tail segment in ~30-46ms with exact snapshot counts.
 
 ## 2.1.0 — 2026-10-29
 
-### 新功能
+### New Features
 
-- **免服务器模式（本地 relay + 局域网直连 + Cloudflare 隧道）**：没有服务器的用户也能完整使用 Pi-Remote——relay 跑在自己电脑上，同局域网手机直连，出门时一条隧道把页面推到公网。
-  - **一次初始化**：`node deploy/setup.cjs --local` 一次生成 relay 配置（三个互不相同的随机令牌，文件 0600、不回显）与设备 `.env`（指向 `ws://127.0.0.1:7001`）；已存在配置拒绝覆盖，`--force` 才重建并警告令牌轮换。
-  - **attach 当管家**：本地模式下 attach 负责拉起并看护 relay——relay 就绪后才放行扩展连接，崩溃按 2s→30s 退避自动重拉，关掉 attach 窗口整套服务全停；已在运行的健康 relay 不会被接管或误杀。局域网地址按默认路由自动选定出示，多网卡有候选地址兜底。
-  - **Cloudflare 快速隧道（按需开）**：开窗加 `--tunnel`（或单独 `attach --share` 只出示网址），cloudflared 首次启用时从官方 Release 下载并校验 SHA256（版本钉死 2026.10.4；系统已装则优先用系统的），隧道只穿 viewer 端口 7002、目标写死本机回环，本地通道 7001 永不进隧道（拼装断言 + doctor 核对真实进程参数双重把关）。隧道就绪后出示本次公网网址与二维码；**网址每次重启都会变**，`--link` 等待扫码期间隧道就绪会自动换新网址重出示同一枚配对码。
-  - **网页侧**：经隧道打开页面时顶部显示「经 Cloudflare 隧道连接」徽标（按域名后缀识别，零后端改动）；relay 启动时若 web 页面物料缺失会明确告警，不再是手机打开 404 无从诊断。
-  - 安全口径：现有 viewer 登录防护（失败锁定、未认证上限等）足以支撑公网登录门；Cloudflare 边缘是 TLS 终结点，网址是门牌号、令牌才是钥匙——详见 `deploy/README.md` 的「免服务器模式」一节。
-- **发布包**：设备包现包含 relay 本体与 `web/` 页面物料——解压即可跑免服务器模式（发布前实测曾发现设备包缺 relay 代码、本地模式起不来，已在本版打包环节补齐并以发布包原件复验）；relay 包同样包含 `web/`。
+- **Serverless mode (local relay + LAN direct + Cloudflare tunnel)**: Use Pi-Remote without renting a server — run the relay on your own machine, connect directly over LAN on your phone, and expose the page via a tunnel when away.
+  - **One-step setup**: `node deploy/setup.cjs --local` generates relay config (three distinct random tokens, mode 0600, never echoed) and device `.env` (pointing at `ws://127.0.0.1:7001`); refuses to overwrite existing config unless `--force` is passed (warning about token rotation).
+  - **attach as supervisor**: In local mode, attach launches and monitors the relay — releasing the extension connection only after readiness, restarting crashes with 2s->30s backoff, and shutting everything down when attach closes; already-running healthy relays are never taken over or killed. Auto-picks the LAN IP from the default route, falling back to multi-NIC candidates.
+  - **On-demand Cloudflare quick tunnel**: Pass `--tunnel` (or `attach --share` to print the URL only); on first use, `cloudflared` downloads from official Releases and verifies SHA256 (pinned to 2026.10.4; prefers system binary if installed). Tunnels only viewer port 7002 targeting loopback — local port 7001 never enters the tunnel (enforced by both assembly assertions and doctor arg checks). Displays public URL and QR code once ready; **URL changes on every restart**, and `--link` refreshes the displayed QR with the new URL using the same pairing code if the tunnel finishes while waiting.
+  - **Web client**: Pages opened through a tunnel show a "Connected via Cloudflare Tunnel" badge (hostname-suffix check, zero backend change); relay logs an explicit warning at startup if `web/` assets are missing instead of leaving phones debugging a silent 404.
+  - Security note: existing viewer login defenses (failure lockouts, unauthenticated limits, etc.) protect the public gate; Cloudflare edge terminates TLS — the URL is an address, tokens are the keys. See "Serverless mode" in `deploy/README.md`.
+- **Release bundles**: Device bundles now include the relay runtime and `web/` assets so serverless mode works out of the box (live pre-release check caught missing relay code in device bundles; fixed and re-verified from the built archive); relay bundles likewise include `web/`.
 
-### 测试
+### Tests
 
-- 新增 `test/cloudflared.test.js`、`test/attach-local.test.js` 并登记进 `npm test` 清单；全套 2127 个测试：2112 通过、9 跳过、6 个真 tmux / doctor 用例在沙盒 root 环境下失败（已与原始代码对照，属既有环境性失败）。
-- 真实网络端到端验收（独立测试机）：`setup --local` → `attach --share --tunnel` 全程跑通——管家拉起 relay、cloudflared 首次下载校验、隧道就绪后从公网实取首页 200 与 `/healthz`、关闭后进程与端口全部回收。
+- Added `test/cloudflared.test.js` and `test/attach-local.test.js` to `npm test`. Full suite 2,127 tests: 2,112 passed, 9 skipped, 6 pre-existing real-tmux/doctor failures under sandbox root (identical to original code).
+- Live network E2E acceptance (independent test host): `setup --local` -> `attach --share --tunnel` passed end-to-end — relay supervised, `cloudflared` downloaded & verified, public `/` (200) and `/healthz` fetched over internet, all processes and ports cleaned up on close.
 
 ## 2.0.2 — 2026-10-28
 
-纯修复版本，无新功能、无协议变更。
+Bugfix-only release; no new features or protocol changes.
 
-### 修复
+### Fixes
 
-- **命令超时会打乱串行执行（扩展）**：远程命令的超时原本只竞速回包——超时后命令本体还在跑，排在后面的命令却已经被放行，两条本应串行的命令会交错执行（远程 bash 硬顶 120 秒、通道预算约 58.5 秒，必然发生）。已改为：回包仍按超时返回，串行队列等命令本体真正结束才放行下一条。
-- **鉴权无截止会永久假死（扩展）**：连上 relay 后若一直收不到鉴权结果，扩展既不重连也不报错、永久挂起。已加 15 秒鉴权截止：超时主动断开并走既有重连路径。
-- **单帧异常会冒泡（扩展）**：消息处理缺少顶层兜底，一帧处理抛错会冒泡进 WebSocket 事件分发。已改为只丢弃该帧并记日志。
-- **退出登录不清管理员令牌（网页）**：退出时清了观众令牌却漏了管理员令牌，它存在浏览器本地存储里，下次打开页面会被静默读回、直接可用。退出登录现已连带清除。
-- **房间状态缓存无上限（relay）**：几处房间缓存（工具运行表、任务列表、智能体状态、队列）没有条数与体积上限，与相邻缓存的防御口径不一致，扩展行为异常时内存只涨不降。已按相邻实现补齐上限（120 条 / 256KB，超限整帧不缓存、保留上一份）。
-- **查会话采信客户端上报的账号（relay）**：`get_sessions` 原本采信 viewer 上报的 accountId，与本文件其他处理「客户端上报不作数」的口径矛盾。已改为只认连接自身已鉴权的账号。
+- **Command timeout broke serial execution (extension)**: Timeouts originally raced only the reply — commands kept running in the background while queued commands started early, interleaving supposedly serial work (remote bash caps at 120s while channel budget is ~58.5s). Replies still time out on schedule, while the serial queue now waits until execution actually finishes.
+- **Missing auth deadline caused permanent hang (extension)**: If `auth_result` never arrived after connecting, the extension hung forever without reconnecting or erroring. Added a 15-second auth deadline closing the socket to trigger existing reconnect logic.
+- **Single-frame errors bubbled out (extension)**: Message handling lacked a top-level catch, letting one malformed frame bubble into WebSocket event dispatch. Now drops the frame and logs.
+- **Logout left admin token behind (web)**: Logout cleared the viewer token but missed the admin token stored in `localStorage`, silently reloading it on the next visit. Logout now clears it too.
+- **Unbounded room-state caches (relay)**: Several room caches (active tools, tasks, agent state, queues) lacked entry and byte caps, risking unbounded memory growth on misbehaving extensions. Applied matching caps (120 items / 256KB; oversized frames are ignored while preserving prior cache).
+- **`get_sessions` trusted client-supplied account (relay)**: Previously trusted viewer-supplied `accountId`, contradicting the "never trust client claims" rule elsewhere in the file. Now uses only the connection's authenticated account.
 
-### 维护
+### Maintenance
 
-- 7 个测试文件此前从未被测试命令执行（清单手工维护时漏登记），现已补进 `npm test` 清单，其 38 个用例与本版新增的 11 个回归用例一并转正。
-- 移除声明了但全仓零引用的 `dotenv` 依赖（`.env` 解析一直是手写实现）。
-- 修正 `deploy/attach.cjs` 注释中一处示例路径编码与同句匿名路径不一致的问题。
+- Added 7 previously unregistered test files (38 cases) to `npm test` alongside 11 new regression cases.
+- Removed unused `dotenv` dependency (zero references; `.env` parsing has always been hand-rolled).
+- Fixed a mismatched anonymous example path encoding in a `deploy/attach.cjs` comment.
 
-### 测试
+### Tests
 
-- 全套 2093 个测试：2078 通过、9 跳过、6 个真 tmux / doctor 用例在沙盒 root 环境下失败（已用 v2.0.0 原始代码同环境对照，失败集合一致，属既有环境性失败）。
-- UI 类型检查与构建通过；relay 改动经美国测试机真实链路回归（配对、链接、会话查询）。
+- Full suite 2,093 tests: 2,078 passed, 9 skipped, 6 pre-existing real-tmux/doctor failures under sandbox root (identical failure set to v2.0.0).
+- UI type check and build passed; relay changes verified against US test host (pairing, link, session query).
 
 ## 2.0.1 — 2026-10-28
 
-### 新功能
+### New Feature
 
-- **二维码设备链接（`device.qr-link`）**：在运行 pi 的电脑上执行 `attach --link` 即可链接这台设备，不必再先去网页生成配对码、手抄到目标机器。
-  - attach 向 relay 申请与手输码同表、同 10 分钟有效、同一次性语义的配对码，在终端打印字符二维码、完整链接与 `XXXX-XXXX` 对照码，并同时打开一个本机窗口页出示同样的码（待扫码 / 处理中 / 成功 / 过期四态）。
-  - 手机扫码打开网页确认页：展示设备名、平台、剩余有效期与 **2 位核对字**（由 relay 对码统一派生，电脑端与手机端同显，核对一致再批准）；批准必须过管理员令牌门（与生成配对码同一道门）。
-  - 码绑定申请它的那条等待连接：连接断开即删码；被截图或转发也只能替这台正在等待的设备完成链接，无法把别人的设备配进账号。批准后 relay 沿等待连接下发设备令牌，attach 复用 `--pair` 的同一落盘段写入 `.env`（0600）。
-  - 协议新增帧 `pair_request` / `pair_request_result` / `pair_lookup` / `pair_lookup_result` / `pair_approve` / `pair_claimed`（`pair_result` 复用），已同步进 `protocol/v4.json` 单一事实源与三处副本。
-  - 二维码编码器为内置的单文件实现（qrcode-generator 1.4.4，MIT，位于 `deploy/qrcode.js`），**不新增任何 npm 依赖**。终端太窄、链接过长或编码器缺失时自动降级为只打印链接与对照码；relay 太旧不认识新帧时明确提示改用 `--pair`。
-  - 原有手输配对码流程（网页生成码 + `attach --pair`）完整保留，两条路径长期并存。
+- **QR-code device linking (`device.qr-link`)**: Run `attach --link` on the machine running pi to link it without generating a pairing code on the web first and retyping it.
+  - attach requests a single-use, 10-minute pairing code from the same relay table as manual codes, prints a terminal QR code, full URL, and `XXXX-XXXX` comparison code, and opens a local browser window showing the same code (waiting / processing / success / expired states).
+  - Scanning on a phone opens the web confirmation page displaying device name, platform, remaining TTL, and a **2-character verification code** (derived uniformly by the relay and displayed on both sides to match before approving); approval requires the admin token gate.
+  - Codes bind to the waiting connection that requested them: disconnect deletes the code, so screenshots or forwards can link only that waiting device. Upon approval, the relay sends the device token over the waiting connection and attach writes `.env` (mode 0600) via the same persistence path as `--pair`.
+  - Added protocol frames `pair_request` / `pair_request_result` / `pair_lookup` / `pair_lookup_result` / `pair_approve` / `pair_claimed` (reusing `pair_result`), synced from `protocol/v4.json` to all three generated copies.
+  - Bundled single-file QR encoder (`qrcode-generator` 1.4.4, MIT, at `deploy/qrcode.js`) with **zero new npm dependencies**. Falls back to URL + comparison code when terminal is narrow, URL is long, or encoder is missing; relays too old for the new frames explicitly suggest `--pair`.
+  - Existing manual pairing flow (web code + `attach --pair`) remains intact for long-term coexistence.
 
-### 修复
+### Fixes
 
-- **viewer 鉴权空令牌守卫缺失**：relay 的 viewer 通道比对令牌时未做非空校验，当 viewerToken 未配置（空串）且客户端也发空 token 时会误判通过（正常启动入口有缺 token 拦截，直接以编程方式启动 relay 时可达）。已改为与 local / admin 通道一致的非空守卫口径。
-- **会话清理可能误广播**：`purge` 调用会话索引的 `forgetSession` 时只捕获异常、未检查其失败返回值（该函数失败时返回 `false` 而不抛错），索引没清掉也会广播 `session_removed`，旧会话会在清单里以空壳形式残留。已改为返回值失败时不计入已删、不广播，留待下一轮清理重试。
-- **广播序列化无兜底**：`wire.broadcast` 的 `JSON.stringify` 没有异常保护，遇到不可序列化的帧会把异常抛到定时器 / setImmediate 路径。已与单发 `send` 对齐：出错记日志并跳过本次广播。
+- **Missing empty-token guard in viewer auth**: Viewer token comparison omitted a non-empty check, allowing an empty client token to pass if `viewerToken` was unconfigured (blocked by normal startup checks, reachable via programmatic startup). Aligned with local/admin non-empty guards.
+- **Session purge could broadcast falsely**: `purge` caught exceptions from `forgetSession` without checking its boolean return value (`false` on failure without throwing), broadcasting `session_removed` even when index deletion failed and leaving empty ghosts. Failed deletes now skip counting and broadcasting so the next sweep retries.
+- **Broadcast serialization lacked error handling**: `wire.broadcast` ran unguarded `JSON.stringify`, throwing non-serializable frame errors into timer / `setImmediate` paths. Aligned with single-send `send`: log and skip.
 
-### 打包修复
+### Packaging Fixes
 
-- **v2.0.0 设备包解压后 attach 无法启动**：三个设备包都漏放 attach 顶层依赖的 `protocol/v4.json`，Linux 包另漏 `deploy/session-library.cjs`，且包内没有 `package.json`（文档流程的 `npm install` 无从执行）。干净解压实测 v2.0.0 的 attach 会因找不到模块直接退出。本版设备包已补齐上述文件，并新增 `deploy/qrcode.js`；每个包均经干净解压 + 实际运行验证。
+- **v2.0.0 device bundles could not start attach after extraction**: All three device bundles omitted `protocol/v4.json` (imported at top level by attach); Linux also omitted `deploy/session-library.cjs`, and none shipped `package.json` (leaving documented `npm install` unusable). Fixed all missing files and added `deploy/qrcode.js`; verified every bundle by clean extraction and execution.
 
-### 测试
+### Tests
 
-- 新增测试文件并全部登记进 `npm test` 清单：`test/pair-qr-link.test.js`（链接全链路、管理员门、过期、断线删码、重配旧令牌校验、限速与上述三项修复的回归）、`test/attach-link.test.js`、`test/qrcode.test.js`、`test/pi-pair-link.test.mjs`。
-- 全套 2044 个测试通过；另有 6 个真 tmux / doctor 用例在沙盒 root 环境下失败，已用 v2.0.0 原始代码同环境对照，失败集合完全一致，属既有环境性失败、非本次引入。
-- 上线前另在独立测试机完成真链路冒烟：真 relay + 真 `attach --link`（出码、窗口四态、核对字一致、错误管理员令牌被拒、批准后令牌落盘 0600）与真 `attach --pair` 回归，共 18 项检查全过。
+- Added and registered in `npm test`: `test/pair-qr-link.test.js` (full flow, admin gate, expiry, disconnect cleanup, re-pair old-token check, rate limits, and regressions for all 3 fixes), `test/attach-link.test.js`, `test/qrcode.test.js`, `test/pi-pair-link.test.mjs`.
+- Full suite: 2,044 tests passed; 6 real-tmux/doctor failures under sandbox root matched original v2.0.0 verbatim (pre-existing environment failures).
+- Completed live smoke test on independent host: real relay + real `attach --link` (QR generation, 4-state page, matching verification words, wrong admin token rejected, token persisted mode 0600) plus `attach --pair` regression (18/18 checks passed).
 
 ## 2.0.0 — 2026-10-28
 
-- 首个公开发布：relay 中转服务（双端口、设备配对、会话镜像与命令通道）、pi 扩展、桌面与移动双端网页界面（六套皮肤）、Windows / macOS / Linux 设备包与部署脚本。
+- First public release: relay server (dual ports, device pairing, session mirroring & command channel), pi extension, desktop and mobile web clients (six skins), and Windows / macOS / Linux device bundles and deploy scripts.

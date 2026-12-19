@@ -24,29 +24,31 @@ import {
 import { openSessionRow, sidebarSessionsOf } from "@/pi/model/sidebarSource"
 import { mobileRouteUrl, parseMobileRoute, type MobileRoute } from "@/mobile/model"
 import { useMobileNavigation } from "@/mobile/useMobileNavigation"
+import { translate as __piT } from "../../i18n/index.ts"
 
 /*
- * 手机导航（PLAN 6.2，a 线；design §4.1、J08；R2/p6-lanes.md §2.5）。PhoneApp 在可交互时调一次（静态态 = 画廊、#/live 对图不调：不碰 history、不放转场）。
- * - 列表页 ↔ 对话页：useMobileNavigation（pushState / popstate、弹层哨兵、350ms 转场锁；mobile/*.ts 原样复用）。
- *   界面（usePiUiState 的 phonePage、relay.roomId）变了 → openConversation / goIndex；用户按系统返回 / 前进 → 改 phonePage。
- *   两边谁先变由这里的路由镜像（routeRef：popstate 时按 location.search 重读）判断，对应规则是 model/phoneRoute.ts 的纯函数。
- * - 搜索页、推入页（新会话、设置、终端 / 改动 / 文件）、命令面板、sheet 各算一层弹层（overlayCount）；系统返回关最上面一层（closeTopOverlay：
- *   sheet → 命令面板 → 推入页 → 搜索页）。推入页被界面关上时回到进来前的那一页（新会话 / 设置的 ‹ 调的是 act.openSession），新会话起好了就进它的对话页。
- *   搜索页不换页（列表式、抽屉式都盖在当前页上），从结果进会话时等它的哨兵退掉再压对话项。
- * - 深链 ?device=&session=：找回真实房间（openSessionRow：别的设备先 selectDevice，未载入的只本地选择）；
- *   房间、当前会话、会话清单 5 秒没变化还没找到 → "会话不可用"（同旧手机壳 MobileApp）。
- * - 240ms 转场（usePiMotion().pageTransitionMs，减少动效时 0）：新的一页用 Web Animations 滑进来（关键帧照旧手机壳）；
- *   系统自己已经放过返回动画（PopStateEvent.hasUAVisualTransition，iOS 边缘右滑）时不再放。
- * 本 hook 只用 usePiUiState 已有的字段和动作（P5B 契约不变）；"会话不可用"计时、推入页下面那一页这些导航自己的状态放在这里。
+ * Mobile navigation (PLAN 6.2, line a; design §4.1, J08; R2/p6-lanes.md §2.5). Called once by interactive PhoneApp (skipped in static/gallery/#live: no history or transitions).
+ * - List <-> conversation: useMobileNavigation (pushState / popstate, overlay sentinels, 350ms transition lock; mobile/*.ts reused verbatim).
+ *   UI state changes (usePiUiState phonePage, relay.roomId) -> openConversation / goIndex; OS back/forward -> update phonePage.
+ *   Who changed first is determined by routeRef (re-read from location.search on popstate) using pure rules in model/phoneRoute.ts.
+ * - Search, pushed pages (new session, settings, terminal/changes/files), command palette, and sheets each push an overlay sentinel (overlayCount);
+ *   OS back pops the topmost layer (closeTopOverlay: sheet -> command palette -> pushed page -> search). Closing a pushed page from UI returns to the prior page
+ *   (new session / settings back arrow calls act.openSession); starting a new session opens its chat page.
+ *   Search does not swap pages (covers current page in both list and drawer modes); opening a session from search waits for its sentinel to pop before pushing chat.
+ * - Deep link ?device=&session=: resolve the real room (openSessionRow: selectDevice for other device, local select for unloaded);
+ *   if room, current session, and manifest don't change for 5s without finding it -> "Session unavailable" (matches legacy MobileApp).
+ * - 240ms transition (usePiMotion().pageTransitionMs, 0 when reduced motion): new page slides in via Web Animations (legacy keyframes);
+ *   skipped if OS already played a back gesture animation (PopStateEvent.hasUAVisualTransition, iOS edge swipe).
+ * Uses only existing usePiUiState fields/actions (P5B contract unchanged); navigation-local state ("session unavailable" timer, underlying page) lives here.
  */
 
-/** 同 useMobileNavigation 的转场锁：锁期间它不接第二次路由，这里到时再补一次 */
+/** Matches useMobileNavigation transition lock: retry once it expires if blocked */
 const ROUTE_LOCK_MS = 350
-/** 等 history.back() 回来的 popstate 最多这么久 */
+/** Max wait for popstate triggered by history.back() */
 const POP_WAIT_MS = 600
-/** design J08 的 5 秒规则 */
+/** 5-second timeout rule from design J08 */
 export const PHONE_UNAVAILABLE_MS = 5000
-/** popstate 之后这么久以内的换页算"系统返回带出来的" */
+/** Window after popstate during which a page switch counts as triggered by OS back */
 const UA_TRANSITION_WINDOW_MS = 400
 
 type Target = { sessionId: string; deviceId?: string }
@@ -60,34 +62,34 @@ const routeOfTarget = (t: Target): MobileRoute => phoneRouteOf("chat", t.session
 const targetOf = (x: { sessionId: string; deviceId?: string }): Target => (x.deviceId ? { sessionId: x.sessionId, deviceId: x.deviceId } : { sessionId: x.sessionId })
 
 export interface PiPhoneNav {
-  /** 这一帧画哪一页（推入页从界面关上、要回列表页时，这一帧就画列表页） */
+  /** Which page renders this frame (when closing a pushed page back to list from UI, render list immediately) */
   page: PiPhonePageKey
-  /** 深链 / 前进到的会话还没找到：对话页画"正在打开会话…"，5 秒后"会话不可用" */
+  /** Deep-linked / navigated session not yet found: chat renders "Opening session...", then "Session unavailable" after 5s */
   opening: { sessionId: string; unavailable: boolean } | null
-  /** "正在打开会话" / "会话不可用"页上的 ‹ 和"返回会话列表" */
+  /** Back arrow and "Back to sessions" on "Opening session" / "Session unavailable" screens */
   back: () => void
-  /** 页面后面那个隐藏的标记（转场动画放在它前面的页面根节点上，跳过中间的通知出口） */
+  /** Hidden sentinel marker after page (transition animates the page root preceding it, skipping notice portal in between) */
   anchorRef: RefObject<HTMLSpanElement | null>
 }
 
 export function usePiPhoneNav({ relay, ui, act }: PiAppProps, boot: PiPhoneBoot): PiPhoneNav {
   const roomId = relay.roomId
   const deviceId = relay.rooms.find((r) => r.id === roomId)?.deviceId ?? relay.lazySession?.deviceId ?? relay.selectedDeviceId ?? undefined
-  /** 推入页开着：它下面那一页、开时的会话、哪一页、开时那个会话输入框里的草稿 */
+  /** Active pushed page state: underlying page, initial session, page kind, and initial draft in that session's composer */
   const [push, setPush] = useState<{ base: PiPhoneBase; room: string; page: PiPhonePageKey; draft: string } | null>(null)
-  /** 推入页是系统返回关的（closeTopOverlay 已经回到下面那一页） */
+  /** Whether the pushed page was dismissed by OS back (closeTopOverlay already returned to underlying page) */
   const [pushByBack, setPushByBack] = useState(false)
   const [opening, setOpening] = useState<Target | null>(null)
   const [unavailable, setUnavailable] = useState(false)
-  // popstate、转场锁到时：再对一遍
+  // Re-reconcile on popstate or transition-lock expiry
   const [tick, setTick] = useState(0)
   const rerun = useCallback(() => setTick((t) => t + 1), [])
 
-  // 搜索页是弹层（下面 layers 的 search），不是换页：抽屉式在对话页上开搜索不退回列表、不动历史
+  // Search is an overlay (layers.search below), not a page swap: opening search from chat in drawer mode stays on chat without touching history
   const raw = phonePageOf({ boot, view: ui.view, pane: ui.pane, phonePage: ui.phonePage, search: null, roomId, opening: opening != null })
   const pushClose = push && !isPhonePushPage(raw) && !pushByBack ? phonePushClosed({ base: push.base, roomAtOpen: push.room, roomId, phonePage: ui.phonePage }) : null
-  // 新会话撞上同目录已在运行的会话、而它正是进来前的当前会话：房间没换，但新会话页把草稿放进了它的输入框
-  // （NewSessionContainer 的 existing；‹ 不动草稿）→ 也进它的对话页：草稿在那里的输入框里，「已切换到它」的通知卡也在那里
+  // New session collided with a running session in the same cwd that was already active: room didn't change, but the draft was moved into its composer
+  // (NewSessionContainer existing; back arrow keeps draft) -> also enter its chat page so user sees the draft and "Switched" notice
   const closed =
     pushClose?.kind === "list" && push?.page === "new" && roomId && relay.draft !== push.draft
       ? ({ kind: "forward", sessionId: roomId } as const)
@@ -96,7 +98,7 @@ export function usePiPhoneNav({ relay, ui, act }: PiAppProps, boot: PiPhoneBoot)
   const closedSession = closed?.kind === "forward" ? closed.sessionId : null
   const page: PiPhonePageKey = closedKind === "list" ? "list" : raw
   const overlays = phoneLayersOf({ page, paletteOpen: ui.paletteOpen, sheet: ui.sheet != null })
-  // 搜索页整屏盖住列表 / 对话页，是最底下一层：系统返回先关上面的，最后关它
+  // Search covers the whole list/chat screen as the lowest overlay layer: OS back closes higher layers first, search last
   const layers: NavLayer[] = ui.search != null ? ["search", ...overlays] : overlays
 
   const latest = useRef({ layers, page, base: null as PiPhoneBase | null, draft: relay.draft })
@@ -119,7 +121,7 @@ export function usePiPhoneNav({ relay, ui, act }: PiAppProps, boot: PiPhoneBoot)
   }, [act])
   const { openConversation, goIndex } = useMobileNavigation({ overlayCount: layers.length, closeTopOverlay })
 
-  /** 路由镜像：popstate 时按 location.search 重读；自己 openConversation 时直接写 */
+  /** Route mirror: re-read from location.search on popstate; updated directly on openConversation */
   const routeRef = useRef<MobileRoute>({ screen: "index" })
   const startedRef = useRef(false)
   const seenRef = useRef<{ page: PiPhonePageKey; roomId: string } | null>(null)
@@ -153,7 +155,7 @@ export function usePiPhoneNav({ relay, ui, act }: PiAppProps, boot: PiPhoneBoot)
     },
     [openConversation],
   )
-  /** 刚关掉的弹层哨兵还在：useMobileNavigation 正要 history.back() 把它退掉，等那次 popstate 再压对话项（没等到就到时直接压） */
+  /** Recently closed overlay sentinel still unwinding: wait for useMobileNavigation's history.back() popstate before pushing chat (or push on timeout) */
   const pushAfterSentinel = useCallback(
     (to: Target) => {
       waitOpenRef.current = to
@@ -183,19 +185,19 @@ export function usePiPhoneNav({ relay, ui, act }: PiAppProps, boot: PiPhoneBoot)
 
   useEffect(() => {
     const onPop = (event: PopStateEvent) => {
-      // 还没对上（正在退刷新留下的弹层哨兵）：那几次 popstate 不算用户返回
+      // Still unwinding stale sentinels left over from reload: ignore those popstates as OS back
       if (!startedRef.current) return
       const next = parseMobileRoute(window.location.search)
       const changed = !samePhoneRoute(next, routeRef.current)
       routeRef.current = next
       popAtRef.current = { at: performance.now(), ua: (event as PopStateEvent & { hasUAVisualTransition?: boolean }).hasUAVisualTransition === true }
       if (changed) {
-        // 路由换了：自己 goIndex 发的，或者用户按了系统返回 / 前进
+        // Route changed: either our own goIndex or OS back/forward
         if (waitBackRef.current) waitBackRef.current = false
         else userPopRef.current = true
         waitOpenRef.current = null
       } else if (waitOpenRef.current) {
-        // 哨兵退掉了（URL 不变），再压对话项
+        // Sentinel popped (URL unchanged), push chat entry now
         const to = waitOpenRef.current
         waitOpenRef.current = null
         pushConversation(to)
@@ -206,11 +208,11 @@ export function usePiPhoneNav({ relay, ui, act }: PiAppProps, boot: PiPhoneBoot)
     return () => window.removeEventListener("popstate", onPop)
   }, [pushConversation, rerun])
 
-  // 第一次渲染：URL 和界面对上（布局 effect，赶在 useMobileNavigation 的首次挂载 effect 读 location 之前改写当前历史项）
+  // First render: align URL and UI (layout effect, rewrites current history entry before useMobileNavigation mount effect reads location)
   const drainRef = useRef<"draining" | "done" | null>(null)
   useLayoutEffect(() => {
     if (startedRef.current || drainRef.current === "draining") return
-    // 刷新前开着的弹层没了、它的哨兵（同 URL）还在栈顶：先一条条退掉再对，不然系统返回要白按（刷新后退回 pushState 的项仍是同一文档，只来 popstate）
+    // Stale overlay sentinels (same URL) left on stack from before reload: pop them one by one first so OS back doesn't waste presses (same-document popstate)
     if (drainRef.current === null && historyState()?.__piMobileLayer && layers.length === 0) {
       drainRef.current = "draining"
       const finish = () => {
@@ -242,11 +244,11 @@ export function usePiPhoneNav({ relay, ui, act }: PiAppProps, boot: PiPhoneBoot)
       } else show(targetOf(init))
     }
     seenRef.current = { page, roomId }
-    // 只在第一次渲染跑（退哨兵时等到退完那次 rerun）
+    // Run on first render only (re-runs while unwinding stale sentinels)
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [tick])
 
-  // 每次提交：推入页的开关、系统返回 / 前进、界面换页 → 历史
+  // Every commit: sync pushed page toggle, OS back/forward, and UI navigation to history
   useLayoutEffect(() => {
     if (!startedRef.current) return
     const layerClosed = layerCountRef.current > layers.length
@@ -297,12 +299,12 @@ export function usePiPhoneNav({ relay, ui, act }: PiAppProps, boot: PiPhoneBoot)
     if (step.kind !== "none") {
       const wait = lockUntilRef.current - Date.now()
       if (wait > 0) {
-        // 转场锁里：到时再来（seen 不更新，那时还会再比一次）
+        // Inside transition lock: retry after expiry (seen stays stale so comparison reruns)
         later(rerun, wait + 20)
         return
       }
       if (step.kind === "push") {
-        // 从搜索结果（或命令面板）进会话：这一帧弹层刚关、哨兵还在，同上等它退掉，不然对话项压在哨兵上、留一条空的列表项
+        // Opening session from search/command palette: overlay just closed and sentinel still exists; wait for pop to avoid pushing chat onto sentinel with an empty list entry
         if (layerClosed && layers.length === 0 && historyState()?.__piMobileLayer) pushAfterSentinel(targetOf(step))
         else pushConversation(targetOf(step))
       } else {
@@ -311,7 +313,7 @@ export function usePiPhoneNav({ relay, ui, act }: PiAppProps, boot: PiPhoneBoot)
         lockUntilRef.current = Date.now() + ROUTE_LOCK_MS
         later(() => {
           if (!waitBackRef.current) return
-          // 没等到 popstate（goIndex 在锁里或已经在列表）：按 URL 重读，不再追
+          // popstate never arrived (goIndex locked or already on list): re-read URL and stop chasing
           waitBackRef.current = false
           routeRef.current = parseMobileRoute(window.location.search)
         }, POP_WAIT_MS)
@@ -320,7 +322,7 @@ export function usePiPhoneNav({ relay, ui, act }: PiAppProps, boot: PiPhoneBoot)
     seenRef.current = { page, roomId }
   }, [tick, page, roomId, deviceId, boot, ui.phonePage, push, closedKind, closedSession, opening, layers.length, act, show, later, rerun, pushConversation, pushAfterSentinel, goIndex])
 
-  // 深链 / 前进：找回真实房间（同旧手机壳 MobileApp；跨设备的会话行用 sidebarSessionsOf + openSessionRow）
+  // Deep link / forward: resolve real room (matches legacy MobileApp; cross-device rows use sidebarSessionsOf + openSessionRow)
   const triedRef = useRef("")
   const { authed, deviceMode, selectedDeviceId, devices, rooms, sessionsByDevice } = relay
   useEffect(() => {
@@ -339,11 +341,11 @@ export function usePiPhoneNav({ relay, ui, act }: PiAppProps, boot: PiPhoneBoot)
       return
     }
     if (!deviceMode && rooms.some((r) => r.id === opening.sessionId)) relay.selectRoom(opening.sessionId)
-    // relay 的函数成员引用稳定；relay 本身每次渲染都是新对象，不放进依赖
+    // relay method references are stable; relay itself is a fresh object every render, omit from deps
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [opening, authed, roomId, deviceMode, selectedDeviceId, devices, rooms, sessionsByDevice])
 
-  // 5 秒规则：房间、当前会话、会话清单 5 秒没有变化还没找到 → 会话不可用（变化一次重新计时；找到了 opening 就清掉）
+  // 5s rule: no change to room, current session, or manifest for 5s without finding it -> unavailable (resets on change; cleared when found)
   const { sessionsLoading } = relay
   useEffect(() => {
     if (!opening || roomId === opening.sessionId) return
@@ -351,8 +353,8 @@ export function usePiPhoneNav({ relay, ui, act }: PiAppProps, boot: PiPhoneBoot)
     return () => window.clearTimeout(id)
   }, [opening, roomId, rooms, sessionsLoading])
 
-  // 标签页标题：这时画的不是 relay 里还开着的上一个会话，标题也不写它
-  const titleStandIn = opening ? (unavailable ? "会话不可用" : "正在打开会话…") : null
+  // Tab title: we are not displaying the previous active room in relay, so omit it from title
+  const titleStandIn = opening ? (unavailable ? __piT("Session unavailable") : __piT("Opening session…")) : null
   useEffect(() => setPageTitleStandIn(titleStandIn), [titleStandIn])
   useEffect(() => () => setPageTitleStandIn(null), [])
 
@@ -362,7 +364,7 @@ export function usePiPhoneNav({ relay, ui, act }: PiAppProps, boot: PiPhoneBoot)
     act.setPhonePage("list")
   }, [act])
 
-  // 240ms 转场：只给新的一页放（旧的一页已经卸掉）
+  // 240ms transition: animate only the incoming page (previous page is already unmounted)
   const { pageTransitionMs } = usePiMotion()
   const anchorRef = useRef<HTMLSpanElement | null>(null)
   const lastPageRef = useRef<PiPhonePageKey | null>(null)
@@ -374,7 +376,7 @@ export function usePiPhoneNav({ relay, ui, act }: PiAppProps, boot: PiPhoneBoot)
     if (!direction || pageTransitionMs <= 0) return
     const pop = popAtRef.current
     if (pop?.ua && performance.now() - pop.at < UA_TRANSITION_WINDOW_MS) return
-    // 页面和标记之间可能隔着通知出口（PhoneApp 的 [data-pi-notice-slot]），跳过它找页面根
+    // Notice portal (PhoneApp [data-pi-notice-slot]) may sit between page and marker; skip it to find the page root
     let el = anchorRef.current?.previousElementSibling ?? null
     while (el?.hasAttribute("data-pi-notice-slot")) el = el.previousElementSibling
     if (!(el instanceof HTMLElement) || typeof el.animate !== "function") return

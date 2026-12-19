@@ -45,7 +45,7 @@ test("readArchive & manifestRow extract last model and thinking level from activ
         id: "e3",
         parentId: "e2",
         timestamp: "2026-11-30T10:00:02.000Z",
-        message: { role: "user", content: [{ type: "text", text: "你好" }] },
+        message: { role: "user", content: [{ type: "text", text: "Hello" }] },
       },
       // Abandoned branch switched to a different model — must NOT win because leafId points to e5
       { type: "model_change", id: "e-dead-m", parentId: "e3", timestamp: "2026-11-30T10:00:03.000Z", provider: "dead", modelId: "abandoned-model" },
@@ -62,7 +62,7 @@ test("readArchive & manifestRow extract last model and thinking level from activ
           provider: "xing",
           model: "glm-5.3",
           thinkingLevel: "max",
-          content: [{ type: "text", text: "你好！" }],
+          content: [{ type: "text", text: "Hello!" }],
         },
       },
       { type: "leaf", leafId: "e5" },

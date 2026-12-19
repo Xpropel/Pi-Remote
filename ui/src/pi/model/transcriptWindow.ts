@@ -1,41 +1,41 @@
 /**
- * 对话流的渲染窗与"新消息"计数（PLAN 4.3；design D01、D21）。纯函数，Node 单测直接测（test/pi-p4-b.test.mjs）。
+ * Transcript render window and "new messages" count (PLAN 4.3; design D01, D21). Pure functions tested directly with Node (test/pi-p4-b.test.mjs).
  *
- * - 渲染窗（D01）：长会话一次只挂最近 PI_TRANSCRIPT_WINDOW 条（和旧界面 chat/parts.tsx 的 TRANSCRIPT_PAGE 同为 300）；
- *   窗外还有时，流顶出一行"显示更早的 N 条"（N = 下一页的条数，最多 300），点一次多挂一页。状态层上限是
- *   relay/transcript.ts 的 TRANSCRIPT_MAX_ITEMS（1 万条），渲染窗只管 DOM 里挂多少。
- * - 新消息计数（D21）：用户上滑离开底部时记下当时最后一条的 key；之后追加在它后面的条目数就是 tray 右端
- *   "回到底部"钮旁的"N 条新消息"。流式更新同一条（key 不变）不算新消息；回到底部后清零。
+ * - Render window (D01): long sessions mount only the latest PI_TRANSCRIPT_WINDOW items at once (matches TRANSCRIPT_PAGE = 300 in legacy chat/parts.tsx);
+ *   when older items remain, a "Show N earlier messages" row sits at the top (N = next page, max 300). State layer cap is
+ *   TRANSCRIPT_MAX_ITEMS (10,000) in relay/transcript.ts; the render window only limits DOM nodes.
+ * - New-message count (D21): scrolling up records the last item's key; items appended after it count toward the badge beside the "Jump to bottom" button.
+ *   Streaming updates to the same item (same key) don't count; scrolling back to bottom resets to 0.
  */
 
-/** 渲染窗：每页条数，也是初始挂载的条数 */
+/** Render window: page size and initial mount count */
 export const PI_TRANSCRIPT_WINDOW = 300
 
 export interface PiTranscriptWindow<T> {
-  /** 挂进 DOM 的那一段（最后 limit 条） */
+  /** Slice mounted in DOM (latest `limit` items) */
   visible: readonly T[]
-  /** 窗外（更早）还有几条 */
+  /** Number of older items outside the window */
   hidden: number
-  /** 点"显示更早的 N 条"会多挂几条（= min(hidden, page)） */
+  /** Items added when clicking "Show N earlier messages" (= min(hidden, page)) */
   nextPage: number
 }
 
-/** 取最后 limit 条；limit 不是正数时按 0 */
+/** Return the last `limit` items; treats non-positive limits as 0 */
 export function transcriptWindowOf<T>(items: readonly T[], limit: number, page: number = PI_TRANSCRIPT_WINDOW): PiTranscriptWindow<T> {
   const keep = Math.max(0, Math.floor(limit))
   const hidden = Math.max(0, items.length - keep)
   return { visible: hidden > 0 ? items.slice(hidden) : items, hidden, nextPage: Math.min(hidden, Math.max(0, page)) }
 }
 
-/** 流顶那一行的文字（D01） */
+/** Label for the top row of the stream (D01) */
 export function showEarlierText(nextPage: number): string {
   return `Show ${nextPage} earlier ${nextPage === 1 ? "message" : "messages"}`
 }
 
 /**
- * 上滑时记下的最后一条（markKey）之后又追加了几条。markKey 为 null（在底部）时为 0。从尾部往前找：新消息总在末尾，找到得快。
- * markKey 已经不在列表里时（O-R1：记下的是本页发出的乐观气泡，pi 的 user 消息到了会换成另一个 key），
- * 有 markAt（记下时它在列表里的下标）就按下标数：气泡是原位换掉的，条数不变，之后追加的照样算；没有 markAt 为 0。
+ * Counts items appended after `markKey` recorded on scroll-up (0 when markKey is null / at bottom). Scans from the tail for speed.
+ * If markKey disappeared (O-R1: an optimistic local bubble replaced in place by pi's user message with a new key),
+ * falls back to `markAt` (its recorded index) so subsequent items still count; returns 0 if markAt is absent.
  */
 export function newItemsAfter(items: readonly { key: string }[], markKey: string | null, markAt?: number): number {
   if (markKey == null) return 0
@@ -44,8 +44,8 @@ export function newItemsAfter(items: readonly { key: string }[], markKey: string
 }
 
 /**
- * 本页刚发出一条消息（O-R1）：最后一条换了，而且是本页的用户气泡（乐观气泡 from=local，或离线进了 outbox 的卡）。
- * 这时对话流回到底部重新贴住，用户能看到自己发的消息和随后的回答；别处（终端、别的网页）发来的不算。
+ * Message just sent from this page (O-R1): last item changed to a local user bubble (optimistic from=local or offline outbox card).
+ * Re-stick stream to bottom so the user sees their message and the reply; messages from elsewhere (terminal, other tabs) don't count.
  */
 export function isOwnSendAppended(items: readonly { key: string; kind?: string; from?: string; outbox?: boolean }[], prevLastKey: string | null): boolean {
   const last = items[items.length - 1]
@@ -53,7 +53,7 @@ export function isOwnSendAppended(items: readonly { key: string; kind?: string; 
   return last.from === "local" || last.outbox === true
 }
 
-/** 列表最后一条的 key（空列表 null）：上滑离开底部时用它当 markKey */
+/** Key of the last item (null if empty): used as markKey when scrolling up off the bottom */
 export function lastKeyOf(items: readonly { key: string }[]): string | null {
   return items.length > 0 ? items[items.length - 1].key : null
 }

@@ -8,22 +8,22 @@ import { PiRoot } from "@/components/pi/shared"
 export const piScreen: PiScreenMeta = {
   id: "composer-keyboard",
   area: "c",
-  title: "输入区 · 键盘弹出",
+  title: "Composer · Keyboard open",
   themes: ["light", "dark"],
   keyboard: true,
   states: [
-    "S0 空闲且空（浅灰 ↑，不可点）",
-    "S2 发送中（↑ 短暂禁用，ack 超过 200ms 框下写「发送中…」）",
-    "S5 离线 / 设备离线（占位「写好先排队」，原因在框下状态行，发送进 outbox）",
-    "S7 撤销或只读（输入区整体禁用，占位「输入已禁用」，原因在框下状态行）",
-    "键盘开着时有原因（状态行收起，原因挪到两层上层首行：13px、--cw-pi-text-secondary、单行截断，在引用 chip 行之上；键盘收起后回到状态行）",
-    "超长（框下红字「太长了，最多 100000 字」）",
-    "到 132px 上限后框内滚动",
-    "上下文 ≥70% 预警环（只在键盘收起时出现在状态行右端）",
-    "桌面 ↑ / ↓ 提示词历史（K04）",
+    "S0 idle & empty (muted ↑, disabled)",
+    "S2 sending (↑ briefly disabled; shows \"Sending…\" below box if ack > 200ms)",
+    "S5 offline / device offline (placeholder \"Draft to queue\", reason in status line, sends to outbox)",
+    "S7 revoked or read-only (whole input disabled, placeholder \"Input disabled\", reason in status line)",
+    "Reason while keyboard is open (status line collapses; reason moves to top row of the 2-layer composer: 13px, --cw-pi-text-secondary, single-line truncate above mention chips; returns to status line on dismiss)",
+    "Over length limit (red \"Too long, max 100,000 characters\" below box)",
+    "Scrolls internally after reaching 132px cap",
+    "Context ≥70% warning ring (shown at right end of status line only when keyboard is closed)",
+    "Desktop ↑ / ↓ prompt history (K04)",
   ],
   notes:
-    "E01 E02 E06 E15 J06 K04。S1：两行草稿 + 1 个 @ 引用 chip + 1 张待发图（jpeg 96 KB）。手机键盘开着：composer 两层贴在键盘占位上方（底距 8），tray、框下状态行、Home 指示条收起，流停在底部；输入框 16px（防 iOS 放大）、Enter 换行、发送只靠黑圆钮。键盘高度 336 是估计，真机贴边未验证。两层形态的圆角 20 推断。",
+    "E01 E02 E06 E15 J06 K04. S1: 2-line draft + 1 @ mention chip + 1 pending image (jpeg 96 KB). Phone keyboard open: 2-layer composer sits 8px above keyboard placeholder; tray, status line, and Home indicator collapse; transcript stays pinned to bottom; input font is 16px (prevents iOS zoom), Enter inserts newline, black circle sends. 336px keyboard height is estimated and unverified on hardware. 20px layered radius inferred.",
 }
 
 export default function Screen({ viewport, theme }: PiScreenProps) {

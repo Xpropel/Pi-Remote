@@ -7,9 +7,9 @@ import { C_MODEL_LABEL, NEW_SESSION_SUGGESTIONS } from "@/pi/dev/fixtures/galler
 import type { PiLayout, PiTheme } from "@/pi/dev/registry"
 
 /*
- * P9 C 文件夹浏览器开发屏共用的舞台（下划线文件、没有 piScreen：registry 当辅助文件忽略）。
- * 背景 = 新建会话页（同 c/new-session）；浏览器桌面挂在 CDesktop 的 overlay 槽、手机挂在 PiPhonePage 的 sheet 槽。
- * 这些屏不进 80 张对图，只给人看新部件的四种状态（加载 / 出错 / 空 / 截断）。
+ * Shared stage for P9 C folder browser dev screens (underscore file without piScreen: ignored as helper by registry).
+ * Background = new session page (same as c/new-session); desktop mounts browser in CDesktop overlay slot, phone in PiPhonePage sheet slot.
+ * Excluded from the 80 screenshot diffs; used to inspect all four states (loading / error / empty / truncated).
  */
 export function BrowserStage({ viewport, theme, children }: { viewport: PiLayout; theme: PiTheme; children: ReactNode }) {
   const phone = viewport === "phone"
@@ -27,7 +27,7 @@ export function BrowserStage({ viewport, theme, children }: { viewport: PiLayout
     <PiRoot viewport={viewport} theme={theme}>
       {phone ? (
         <PiPhonePage
-          topBar={<PiTopBar variant="phone-page" title="新会话" />}
+          topBar={<PiTopBar variant="phone-page" title="New session" />}
           contentClassName="h-full"
           dock={<div className="px-4 pt-2 pb-2">{composer}</div>}
           sheet={children}

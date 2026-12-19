@@ -98,7 +98,7 @@ test("printTerminalQr fits ~100-byte random tunnel + 43-char token inside standa
   const tunnelUrl = "https://alpha-bravo-charlie-delta.trycloudflare.com";
   const lines = [];
   const res = localQr.printMobileJoinOffer({
-    title: "公网访问二维码：",
+    title: "Public access QR code:",
     url: tunnelUrl,
     viewerToken: token,
     out: (l) => lines.push(String(l)),
@@ -114,7 +114,7 @@ test("printTerminalQr fits ~100-byte random tunnel + 43-char token inside standa
 test("127.0.0.1 QR window server serves join/app/url SVGs, never exposes raw token in GET /state or HTML, and gates POST /copy-link by nonce", async (t) => {
   const token = "viewer-secret-token-0123456789abcdefABCDEF";
   const state = {
-    deviceName: "测试工作站",
+    deviceName: "Test Workstation",
     serverName: "Office-Mac",
     platformLabel: "macOS",
     lanUrl: "http://192.168.1.25:7002/",
@@ -143,9 +143,9 @@ test("127.0.0.1 QR window server serves join/app/url SVGs, never exposes raw tok
   const htmlRes = await httpRequest(win.url);
   assert.equal(htmlRes.status, 200);
   assert.equal(htmlRes.body.includes(token), false, "HTML page must NEVER embed plaintext viewerToken");
-  assert.match(htmlRes.body, /一键扫码加入/);
-  assert.match(htmlRes.body, /App 直连码/);
-  assert.match(htmlRes.body, /仅网址/);
+  assert.match(htmlRes.body, /One-tap join/);
+  assert.match(htmlRes.body, /App link/);
+  assert.match(htmlRes.body, /URL only/);
 
   // 3. POST /copy-link rejects missing or bad nonce
   const badRes = await httpRequest(win.url + "copy-link", {

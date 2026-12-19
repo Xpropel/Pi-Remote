@@ -1,4 +1,4 @@
-/** a/no-devices：已连接，room_list.devices = []、rooms 为空；relay 声明了 device.token（能配对）。 */
+/** a/no-devices: connected, room_list.devices = [], rooms empty; relay advertises device.token (pairing supported). */
 import { BASE } from "../shared.ts"
 import { MOCK_NOW, type PiLiveFixture } from "../types.ts"
 

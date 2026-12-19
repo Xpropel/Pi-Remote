@@ -1,6 +1,6 @@
-// macOS 设备（deploy/darwin/device.cjs）的命令行为——.env 生成、root 拦截、tmux 参数形状、
-// 窗口起停与失败现场、pi 会话列表；与 linux-device.test.cjs 结构对齐，但适配 darwin。
-// tmux 用假的（记账 + 按脚本回话），不依赖真实 macOS 环境。
+// macOS device (deploy/darwin/device.cjs) command behavior: .env generation, root guard, tmux arg shape,
+// attach window start/stop and failure capture, pi session listing; aligned with linux-device.test.cjs for darwin.
+// Uses a fake tmux (records calls + scripted replies) so tests do not require a real macOS environment.
 import test from "node:test";
 import assert from "node:assert/strict";
 import fs from "node:fs";
@@ -21,7 +21,7 @@ function tmp(prefix) {
 const DEPLOY_LIB_FILES = fs.readdirSync(path.join(REPO, "deploy", "lib")).filter((f) => f.endsWith(".cjs")).map((f) => "deploy/lib/" + f);
 const KIT_FILES = ["deploy/attach.cjs", ...DEPLOY_LIB_FILES, "deploy/session-library.cjs", "deploy/start-pi.sh", "deploy/darwin/device.cjs", "deploy/darwin/device.sh", "deploy/darwin/supervise-attach.sh", "extension/pi-remote-sync.ts", "protocol/v4.json", ".env.example"];
 
-/** 沙箱：套件（只拷用得到的文件）+ 家目录 + 两个项目目录。.env 写在沙箱里，不碰仓库的 */
+/** Sandbox: kit (only required files) + home dir + two project dirs. Writes .env inside sandbox, never touching the repo. */
 function sandbox(t) {
   const root = tmp("pi-darwin-dev-");
   t.after(() => fs.rmSync(root, { recursive: true, force: true }));
@@ -45,7 +45,7 @@ function fakePi(file, version = "1.0.2") {
   return file;
 }
 
-/** 假 tmux：记下每次调用；会话表按 new-session / kill-session 增减 */
+/** Fake tmux: records every call; session map updates on new-session / kill-session. */
 function fakeTmux({ version = "tmux 3.4", onNew, collapsed = false, extraLines = [] } = {}) {
   const calls = [];
   const envs = [];
@@ -121,7 +121,7 @@ function ctxFor(box, extra = {}) {
     sleep: (ms) => new Promise((r) => setTimeout(r, Math.min(ms, 5))),
     upWaitMs: 400,
     downWaitMs: 300,
-    // 只在沙箱里找 pi：开发机装没装 pi 不影响结果
+    // Look for pi only inside the sandbox so host installation state does not affect results.
     piFallbacks: [path.join(box.home, ".local", "bin", "pi"), path.join(box.home, ".npm-global", "bin", "pi")],
     ...extra.opts,
   });
@@ -136,7 +136,7 @@ function pairedEnv(box, extra = "") {
   );
 }
 
-/** 假 attach：tmux 开窗口时按 attach 的样子写状态文件（认证通过后才写） */
+/** Fake attach: writes the state file when tmux opens the window (as real attach does after auth succeeds). */
 function writesState(box, deviceId = "dev-mac-1") {
   return () => {
     const file = path.join(box.home, ".pi", "agent", "remote-attach.json");
@@ -147,7 +147,7 @@ function writesState(box, deviceId = "dev-mac-1") {
 
 // ---------- init ----------
 
-test("init：新建 .env（600）沿用模板，relay 走回环、清掉占位 token 和示例标签、拉起方式 tmux、pi 写成绝对路径", async (t) => {
+test("init: creates .env (600) from template, loopback relay, clears placeholder token/label, tmux launcher, absolute pi path", async (t) => {
   const box = sandbox(t);
   const pi = fakePi(path.join(box.home, ".local", "bin", "pi"));
   const app = path.join(box.work, "app");
@@ -157,17 +157,17 @@ test("init：新建 .env（600）沿用模板，relay 走回环、清掉占位 t
   assert.equal(fs.statSync(box.envPath).mode & 0o777, 0o600);
   const env = attach.parseEnv(fs.readFileSync(box.envPath, "utf8"));
   assert.equal(env.PI_REMOTE_RELAY, device.LOOPBACK_RELAY);
-  assert.equal(env.PI_REMOTE_TOKEN, "", "模板里的 change-me 不能留着去登录");
-  assert.equal(env.PI_REMOTE_LABEL, "", "「我的电脑」不是 Mac 的名字");
+  assert.equal(env.PI_REMOTE_TOKEN, "", "template change-me must not remain for login");
+  assert.equal(env.PI_REMOTE_LABEL, "", "default sample label is not the Mac's name");
   assert.equal(env.PI_REMOTE_DEVICE_NAME, "MacBook");
-  assert.equal(env.PI_REMOTE_PROJECTS, `${app};${other}`, "末尾斜杠、分号两侧空格去掉；$ 和空格原样");
-  assert.equal(env.PI_REMOTE_LAUNCHER, "tmux", "macOS device.sh 默认用 tmux");
-  assert.equal(env.PI_REMOTE_PI_BIN, pi, "pi 不在 PATH 里也找得到，并写死成绝对路径");
-  assert.match(text(), /未配对/);
+  assert.equal(env.PI_REMOTE_PROJECTS, `${app};${other}`, "strips trailing slash and spaces around semicolons; keeps $ and spaces");
+  assert.equal(env.PI_REMOTE_LAUNCHER, "tmux", "macOS device.sh defaults to tmux");
+  assert.equal(env.PI_REMOTE_PI_BIN, pi, "finds pi outside PATH and writes absolute path");
+  assert.match(text(), /unpaired/);
   assert.match(text(), /device\.sh pair XXXX-XXXX/);
 });
 
-test("init：参数校验——relay 要 ws(s)://，白名单要绝对路径且目录存在，名字不能换行；出错不生成 .env", async (t) => {
+test("init: validates args (ws(s):// relay, existing absolute project dirs, single-line name); writes no .env on error", async (t) => {
   const box = sandbox(t);
   for (const args of [
     ["init", "--relay", "http://x:7001"],
@@ -188,15 +188,15 @@ test("init：参数校验——relay 要 ws(s)://，白名单要绝对路径且�
 
 // ---------- root ----------
 
-test("root：init / pair / up / start 一律拒绝；darwin 不给 adduser 建议", async (t) => {
+test("root: rejects init / pair / up / start without suggesting adduser on darwin", async (t) => {
   const box = sandbox(t);
   const tmux = fakeTmux();
   for (const args of [["init"], ["pair", "ABCD-EFGH"], ["up"], ["start", box.work]]) {
     const { ctx, errText } = ctxFor(box, { tmux, opts: { uid: 0 } });
     assert.equal(await device.main(args, ctx), 2, args[0]);
-    assert.match(errText(), /不要用 root/, args[0]);
-    // macOS 版不给 adduser 建议（Linux 版有）
-    assert.doesNotMatch(errText(), /adduser/, args[0] + " 不该出 adduser");
+    assert.match(errText(), /Do not run pi as root/, args[0]);
+    // macOS build omits the adduser suggestion (present on Linux).
+    assert.doesNotMatch(errText(), /adduser/, args[0] + " must not mention adduser");
   }
   assert.equal(fs.existsSync(box.envPath), false);
   assert.equal(tmux.calls.some((c) => c[0] === "new-session"), false);
@@ -204,11 +204,11 @@ test("root：init / pair / up / start 一律拒绝；darwin 不给 adduser 建�
 
 // ---------- up ----------
 
-test("up：没配对先拦；tmux 命令通过 darwin/supervise-attach.sh 带 PI_REMOTE_SUPERVISED=1 拉起", async (t) => {
+test("up: blocks when unpaired; launches tmux via darwin/supervise-attach.sh with PI_REMOTE_SUPERVISED=1", async (t) => {
   const box = sandbox(t);
   const none = ctxFor(box);
   assert.equal(await device.main(["up"], none.ctx), 1);
-  assert.match(none.errText(), /还没配对/);
+  assert.match(none.errText(), /Not paired yet/);
 
   pairedEnv(box);
   const tmux = fakeTmux({ onNew: writesState(box) });
@@ -224,12 +224,12 @@ test("up：没配对先拦；tmux 命令通过 darwin/supervise-attach.sh 带 PI
     path.join(box.work, "app"), path.join(box.work, "a b\\;"),
     ";", "set-option", "-w", "-t", `=${device.ATTACH_SESSION}:`, "remain-on-exit", "failed",
   ]);
-  for (const c of tmux.calls) if (c.includes("-t")) assert.match(c[c.indexOf("-t") + 1], /^=/, "目标一律 = 精确匹配：" + c.join(" "));
-  assert.match(text(), /连接窗口已打开/);
+  for (const c of tmux.calls) if (c.includes("-t")) assert.match(c[c.indexOf("-t") + 1], /^=/, "targets must use exact = match: " + c.join(" "));
+  assert.match(text(), /Attach window opened/);
   assert.match(text(), /tmux attach -t pi-remote-attach/);
 });
 
-test("up：窗口已开不重开；没有 tmux 时给 brew 安装提示", async (t) => {
+test("up: does not reopen an already-open window; suggests brew install when tmux is missing", async (t) => {
   const box = sandbox(t);
   pairedEnv(box);
   const tmux = fakeTmux({ onNew: writesState(box) });
@@ -239,34 +239,34 @@ test("up：窗口已开不重开；没有 tmux 时给 brew 安装提示", async 
   const before = tmux.calls.length;
   const again = ctxFor(box, { tmux });
   assert.equal(await device.main(["up"], again.ctx), 0);
-  assert.equal(tmux.calls.slice(before).some((c) => c[0] === "new-session"), false, "窗口已经开着就不再开第二个");
-  assert.match(again.text(), /连接窗口开着（tmux 会话 pi-remote-attach）/);
+  assert.equal(tmux.calls.slice(before).some((c) => c[0] === "new-session"), false, "does not open a second window");
+  assert.match(again.text(), /Attach window is running \(tmux session pi-remote-attach\)/);
 
   const missing = ctxFor(box, { tmux: fakeTmux({ version: "" }) });
   assert.equal(await device.main(["up"], missing.ctx), 1);
-  assert.match(missing.errText(), /brew install tmux/, "macOS 应提示 brew install");
+  assert.match(missing.errText(), /brew install tmux/, "macOS should suggest brew install");
 });
 
-test("up：窗口当场退出时把窗格里的原因抓出来", async (t) => {
+test("up: captures pane output when window exits immediately", async (t) => {
   const box = sandbox(t);
   pairedEnv(box);
   const tmux = fakeTmux({
     onNew: (s) => {
       s.dead = true;
       s.status = 1;
-      s.screen = ["正在连接…", "relay 鉴权失败：这台设备已被撤销"];
+      s.screen = ["Connecting…", "relay auth failed: this device has been revoked"];
     },
   });
   const { ctx, errText } = ctxFor(box, { tmux });
   assert.equal(await device.main(["up"], ctx), 1);
-  assert.match(errText(), /退出码 1/);
-  assert.match(errText(), /已被撤销/);
-  assert.equal(tmux.sessions.has(device.ATTACH_SESSION), false, "失败现场抓完就收掉");
+  assert.match(errText(), /exit code 1/);
+  assert.match(errText(), /revoked/);
+  assert.equal(tmux.sessions.has(device.ATTACH_SESSION), false, "cleans up failed session after capturing output");
 });
 
 // ---------- down ----------
 
-test("down：关闭 tmux 会话", async (t) => {
+test("down: closes tmux session", async (t) => {
   const box = sandbox(t);
   pairedEnv(box);
   const state = path.join(box.home, ".pi", "agent", "remote-attach.json");
@@ -275,7 +275,7 @@ test("down：关闭 tmux 会话", async (t) => {
   assert.equal(await device.main(["up"], upCtx.ctx), 0);
   assert.ok(tmux.sessions.has(device.ATTACH_SESSION));
 
-  // 真 attach 收到 SIGHUP 会自己删状态文件；假的这里替它删
+  // Real attach deletes its state file on SIGHUP; simulate that here.
   const killing = fakeTmux();
   killing.sessions.set(device.ATTACH_SESSION, tmux.sessions.get(device.ATTACH_SESSION));
   const origRun = killing.run;
@@ -285,20 +285,20 @@ test("down：关闭 tmux 会话", async (t) => {
   };
   const { ctx, text } = ctxFor(box, { tmux: killing });
   assert.equal(await device.main(["down"], ctx), 0);
-  assert.match(text(), /连接窗口已关闭/);
+  assert.match(text(), /Attach window stopped/);
   assert.equal(killing.sessions.has(device.ATTACH_SESSION), false);
 });
 
-test("down：窗口没开时清残留", async (t) => {
+test("down: cleans up when window is not running", async (t) => {
   const box = sandbox(t);
   const { ctx, text } = ctxFor(box);
   assert.equal(await device.main(["down"], ctx), 0);
-  assert.match(text(), /没有在运行/);
+  assert.match(text(), /not running/);
 });
 
 // ---------- sessions / clean ----------
 
-test("sessions：列出 pi 的 tmux 会话", async (t) => {
+test("sessions: lists pi tmux sessions", async (t) => {
   const box = sandbox(t);
   const tmux = fakeTmux();
   tmux.sessions.set("pi-app-abc123456789", { name: "pi-app-abc123456789", cwd: "/tmp/app", dead: false, status: null, screen: [], created: Math.floor(Date.now() / 1000) });
@@ -306,61 +306,61 @@ test("sessions：列出 pi 的 tmux 会话", async (t) => {
   const { ctx, text } = ctxFor(box, { tmux });
   assert.equal(await device.main(["sessions"], ctx), 0);
   assert.match(text(), /pi-app-abc123456789/);
-  assert.match(text(), /运行中/);
-  assert.match(text(), /已退出/);
+  assert.match(text(), /running/);
+  assert.match(text(), /exited/);
   assert.match(text(), /clean/);
 });
 
-test("clean：收掉已退出的 pi 会话", async (t) => {
+test("clean: removes exited pi sessions", async (t) => {
   const box = sandbox(t);
   const tmux = fakeTmux();
   tmux.sessions.set("pi-dead-aaa123456789", { name: "pi-dead-aaa123456789", cwd: "/tmp", dead: true, status: 1, screen: [], created: Math.floor(Date.now() / 1000) });
   tmux.sessions.set("pi-alive-bbb123456789", { name: "pi-alive-bbb123456789", cwd: "/tmp", dead: false, status: null, screen: [], created: Math.floor(Date.now() / 1000) });
   const { ctx, text } = ctxFor(box, { tmux });
   assert.equal(await device.main(["clean"], ctx), 0);
-  assert.match(text(), /收掉了 1 个/);
+  assert.match(text(), /Removed 1 exited pi session/);
   assert.equal(tmux.sessions.has("pi-dead-aaa123456789"), false);
   assert.ok(tmux.sessions.has("pi-alive-bbb123456789"));
 });
 
 // ---------- help ----------
 
-test("help：打出帮助文本", async (t) => {
+test("help: prints usage text", async (t) => {
   const box = sandbox(t);
   const { ctx, text } = ctxFor(box);
   assert.equal(await device.main(["help"], ctx), 0);
-  assert.match(text(), /macOS 设备/);
+  assert.match(text(), /macOS device/);
   assert.match(text(), /device\.sh init/);
   assert.match(text(), /device\.sh up/);
   assert.match(text(), /device\.sh doctor/);
 });
 
-test("未知命令返回 2", async (t) => {
+test("unknown command returns exit code 2", async (t) => {
   const box = sandbox(t);
   const { ctx, errText } = ctxFor(box);
   assert.equal(await device.main(["bogus"], ctx), 2);
-  assert.match(errText(), /未知命令/);
+  assert.match(errText(), /Unknown command/);
 });
 
-// ---------- superviseSh 路径指向 darwin ----------
+// ---------- superviseSh points to darwin ----------
 
-test("makeContext：superviseSh 和 deviceSh 指向 deploy/darwin/", (t) => {
+test("makeContext: superviseSh and deviceSh point under deploy/darwin/", (t) => {
   const ctx = device.makeContext({ kit: "/fake/kit", platform: "darwin" });
   assert.match(ctx.superviseSh, /deploy\/darwin\/supervise-attach\.sh$/);
   assert.match(ctx.deviceSh, /deploy\/darwin\/device\.sh$/);
 });
 
-// ---------- piFallbacks 包含 Homebrew 路径 ----------
+// ---------- piFallbacks includes Homebrew paths ----------
 
-test("piFallbacks：包含 /opt/homebrew/bin/pi 和 /usr/local/bin/pi", (t) => {
+test("piFallbacks: includes /opt/homebrew/bin/pi and /usr/local/bin/pi", (t) => {
   const fb = device.piFallbacks("/Users/test", {});
-  assert.ok(fb.includes("/opt/homebrew/bin/pi"), "应包含 Apple Silicon Homebrew 路径");
-  assert.ok(fb.includes("/usr/local/bin/pi"), "应包含 Intel Homebrew 路径");
+  assert.ok(fb.includes("/opt/homebrew/bin/pi"), "should include Apple Silicon Homebrew path");
+  assert.ok(fb.includes("/usr/local/bin/pi"), "should include Intel Homebrew path");
 });
 
 // ---------- findPi ----------
 
-test("findPi：PIN → PATH → 常见位置", (t) => {
+test("findPi: PIN -> PATH -> common locations", (t) => {
   const box = { home: "/tmp/pi-test-find-" + process.pid };
   fs.mkdirSync(box.home, { recursive: true });
   const pi = fakePi(path.join(box.home, ".local", "bin", "pi"));

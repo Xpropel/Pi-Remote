@@ -1,13 +1,13 @@
 /**
- * 设置 › 数据与隐私（设计册 §11 / 源码 settings-set-privacy-v3.html）。
+ * Settings > Data & Privacy (design doc §11 / source settings-set-privacy-v3.html).
  *
- * 状态口径：
- *   ○ 隐私模式：本机偏好（prefs.privacyMode），只影响本机渲染层脱敏，不改设备数据；
- *   ● 匿名安装统计 / 禁止发送图片：经 settings_set 写全局 settings.json（enableInstallTelemetry /
- *      images.blockImages）；成功后提示重启 pi，写失败回滚并说明原因。
- *   ◐ 数据存放 / 删除会话时同步删记录：继续只读（写桥白名单没有对应键）。
- *   ○ 本机记录保留 / 导入设置 / 清除本机缓存：浏览器侧即时生效并持久化。
- *   ● 导出我的数据：当前会话 export_session 已有桥；导出内容由用户显式点击下载，不打印。
+ * Status legend:
+ *   o Privacy mode: local pref (prefs.privacyMode), redacts only local render layer, never touches device data;
+ *   * Anonymous install telemetry / Block images: writes global settings.json via settings_set (enableInstallTelemetry /
+ *      images.blockImages); prompts to restart pi on success, rolls back with reason on failure.
+ *   ~ Data location / Delete records with session: still read-only (not in write-bridge allowlist).
+ *   o Local history retention / Import settings / Clear local cache: browser-side, effective and persisted immediately.
+ *   * Export my data: existing export_session bridge for current session; downloaded only on explicit click, never printed.
  */
 import { useRef, useState, type ChangeEvent } from "react"
 import { exportViewOf } from "@/pi/model/dialogsData"
@@ -43,6 +43,7 @@ import {
   parseSettingsImport,
 } from "./dataTools"
 import "./privacy.css"
+import { t } from "../../../i18n/index.ts"
 
 const RETENTION_OPTIONS = SETTINGS_RETENTION.map((value) => ({ value, label: SETTINGS_RETENTION_LABELS[value] })) as readonly {
   value: SettingsRetention
@@ -81,7 +82,7 @@ export function PrivacyPage() {
         sessionText = view.text
         sessionTruncated = view.truncated
       } catch {
-        // 会话正文导出失败不影响设置 + 会话索引导出；不把错误原文塞进界面。
+        // Session body export failure does not block settings + session index export; keep raw error text out of UI.
       }
     }
     const file = buildDataExport({
@@ -94,10 +95,10 @@ export function PrivacyPage() {
     const ok = downloadTextFile(file.fileName, file.text, file.mime)
     setExporting(false)
     if (!ok) {
-      act.notify("无法下载导出文件", "warn")
+      act.notify(t("Unable to download export file"), "warn")
       return
     }
-    act.notify(sessionText ? "已导出我的数据" : "已导出设置与会话索引（当前会话正文未导出）")
+    act.notify(sessionText ? t("My data exported") : t("Settings and session index exported (current session content was not exported)"))
   }
 
   const openImport = () => {
@@ -112,7 +113,7 @@ export function PrivacyPage() {
     try {
       text = await file.text()
     } catch {
-      act.notify("读取设置文件失败", "warn")
+      act.notify(t("Failed to read settings file"), "warn")
       return
     }
     const parsed = parseSettingsImport(text)
@@ -122,7 +123,7 @@ export function PrivacyPage() {
     }
     act.mergePrefs(parsed.prefs)
     p.act.setPref("theme", parsed.prefs.appearanceTheme)
-    act.notify("已导入本机设置")
+    act.notify(t("Local settings imported"))
   }
 
   const clearCache = async () => {
@@ -136,34 +137,34 @@ export function PrivacyPage() {
     }
     const browserCleared = await clearBrowserCaches()
     setClearing(false)
-    act.notify(removed || browserCleared ? "已清除本机缓存与索引" : "本机没有可清理的缓存")
+    act.notify(removed || browserCleared ? t("Local cache and index cleared") : t("No cache to clear on this device"))
   }
 
   return (
     <div className="settings-page settings-privacy" data-settings-page="privacy">
-      <SettingsPageTitle title="数据与隐私" />
+      <SettingsPageTitle title={t("Data & privacy")} />
 
       <SettingsGroup
-        label="隐私"
-        tooltip="Pi-Remote 仅把设备会话镜像到本浏览器，中转服务器不保存会话内容"
+        label={t("Privacy")}
+        tooltip={t("Pi-Remote only mirrors device sessions to this browser; the relay server does not store session content")}
         first
       >
         <SettingsRow
-          title="隐私模式"
-          tooltip="仅本机显示脱敏，不改设备数据；只模糊本机界面里的会话标题与摘要（悬停或聚焦可临时看清），也不同步到其它设备"
+          title={t("Privacy mode")}
+          tooltip={t("Redaction is local only and doesn't modify device data; it only blurs session titles and summaries in the local interface (hover or focus to temporarily reveal them) and is not synced to other devices")}
         >
           <SettingsSwitch
-            label="隐私模式"
+            label={t("Privacy mode")}
             checked={prefs.privacyMode}
             onChange={(checked) => act.setPref("privacyMode", checked)}
           />
         </SettingsRow>
         <SettingsRow
-          title="匿名安装统计"
-          tooltip="pi 默认开启：匿名上报安装与更新统计，与会话内容无关"
+          title={t("Anonymous installation statistics")}
+          tooltip={t("Enabled by default in Pi: anonymously report installation and update statistics, unrelated to session content")}
         >
           <SettingsSwitch
-            label="匿名安装统计"
+            label={t("Anonymous installation statistics")}
             checked={installTelemetry === true}
             disabled={writeDisabled || installTelemetry === null}
             onChange={(checked) => {
@@ -171,9 +172,9 @@ export function PrivacyPage() {
             }}
           />
         </SettingsRow>
-        <SettingsRow title="禁止发送图片">
+        <SettingsRow title={t("Disallow image sending")}>
           <SettingsSwitch
-            label="禁止发送图片"
+            label={t("Disallow image sending")}
             checked={blockImages === true}
             disabled={writeDisabled}
             onChange={(checked) => {
@@ -181,53 +182,53 @@ export function PrivacyPage() {
             }}
           />
         </SettingsRow>
-        <SettingsReadOnlyRow title="数据存放" value="所连设备本机" status="existing" />
+        <SettingsReadOnlyRow title={t("Data storage")} value={t("On the connected device")} status="existing" />
       </SettingsGroup>
       <SettingsWriteNote feedback={writer.feedback} fallback={writeHint} />
 
-      <SettingsGroup label="保留">
+      <SettingsGroup label={t("Retention")}>
         <SettingsInlineRadio
-          label="本机记录保留"
-          tooltip="本机索引按此保留并立即生效；设备侧旧会话记录自动清理需扩展桥支持"
+          label={t("Local history retention")}
+          tooltip={t("The local index is retained according to this setting, which takes effect immediately. Automatic cleanup of old session history on the device requires extension bridge support.")}
           value={prefs.retention}
           options={RETENTION_OPTIONS}
           onChange={(value) => act.setPref("retention", value)}
         />
         <SettingsRow
-          title="删除会话时同步删记录"
-          tooltip="开启时同时删除设备上的会话文件；关闭后仅在本机浏览器隐藏该会话（防止历史同步拉回）"
+          title={t("Also delete history when deleting a session")}
+          tooltip={t("When enabled, also deletes session files on the device; when disabled, the session is hidden only in this local browser (to prevent history sync from restoring it)")}
         >
           <SettingsSwitch
-            label="删除会话时同步删记录"
+            label={t("Also delete history when deleting a session")}
             checked={prefs.syncDeleteSession}
             onChange={(checked) => act.setPref("syncDeleteSession", checked)}
           />
         </SettingsRow>
       </SettingsGroup>
 
-      <SettingsGroup label="我的数据">
+      <SettingsGroup label={t("My data")}>
         <SettingsActionBar
-          title="我的数据与本机缓存"
-          tooltip="导出会打包本机设置与会话索引；导入只更新当前浏览器的本机偏好；清除缓存不删除设备上的原始会话记录"
+          title={t("My data and local cache")}
+          tooltip={t("Export bundles local settings and the session index; import only updates local preferences in the current browser; clearing the cache does not delete original session records on the device")}
         >
           <SettingsActionButton
-            title="导出我的数据"
-            label={exporting ? "导出中…" : undefined}
-            hint="打包设置与会话索引为一个文件"
+            title={t("Export my data")}
+            label={exporting ? t("Exporting…") : undefined}
+            hint={t("Bundle settings and the session index into one file")}
             disabled={exporting}
             onClick={() => {
               void exportData()
             }}
           />
           <SettingsActionButton
-            title="导入设置"
-            hint="从文件导入本机设置与偏好"
+            title={t("Import settings")}
+            hint={t("Import local settings and preferences from a file")}
             onClick={openImport}
           />
           <SettingsActionButton
-            title="清除本机缓存与索引"
-            label={clearing ? "清理中…" : "清除缓存"}
-            hint="不删除设备上的原始会话记录"
+            title={t("Clear local cache and index")}
+            label={clearing ? t("Clearing…") : t("Clear cache")}
+            hint={t("Does not delete original session history on the device")}
             tone="danger"
             disabled={clearing}
             onClick={() => {

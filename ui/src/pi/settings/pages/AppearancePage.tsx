@@ -1,10 +1,10 @@
 /**
- * 设置 › 外观（设计册 §7 / 源码 settings-set-appearance.html）。
+ * Settings > Appearance (design book section 7 / source settings-set-appearance.html).
  *
- * 本页全部 ○ 纯本地：改完立即写 `pi_remote_pi_settings_v2`，没有确定 / 取消。
- * 明暗同时落到宿主偏好（theme）；强调色 / 字号 / 密度 / 界面字体 / 动效由 PiSettingsHost 镜像到 <html>，
- * pi-theme.css 按属性改全局令牌，所以切换立即作用到整个界面。
- * 内容列宽、等宽字体没法在不改默认外观的前提下全局生效，不在本页提供（偏好字段仍保留）。
+ * Entirely local: edits immediately write `pi_remote_pi_settings_v2` with no OK/Cancel.
+ * Light/dark also writes host pref (theme); accent / font size / density / UI font / motion are mirrored to <html> by PiSettingsHost,
+ * and pi-theme.css updates global tokens by attribute so switches apply immediately across the UI.
+ * Content column width and monospace font aren't exposed here because they can't apply globally without altering defaults (pref fields retained).
  */
 import { Contrast, Moon, Sun } from "lucide-react"
 import "@fontsource-variable/inter/wght.css"
@@ -34,6 +34,7 @@ import {
   SettingsSwitch,
 } from "../ui"
 import "./appearance.css"
+import { t, tpl } from "../../../i18n/index.ts"
 
 const ACCENT_SWATCHES = [
   { value: "violet", label: SETTINGS_ACCENT_LABELS.violet, color: "var(--ap-accent-violet)" },
@@ -44,14 +45,14 @@ const ACCENT_SWATCHES = [
 ] as const satisfies readonly { value: SettingsAccent; label: string; color: string }[]
 
 const THEME_OPTIONS = [
-  { value: "dark", label: "深色", icon: Moon },
-  { value: "light", label: "浅色", icon: Sun },
-  { value: "system", label: "跟随系统", icon: Contrast },
+  { value: "dark", label: t("Dark"), icon: Moon },
+  { value: "light", label: t("Light"), icon: Sun },
+  { value: "system", label: t("Follow system"), icon: Contrast },
 ] as const satisfies readonly { value: SettingsThemePref; label: string; icon: typeof Moon }[]
 
 const FONT_SIZE_OPTIONS = SETTINGS_FONT_SIZES.map((value) => ({
   value,
-  label: value === "small" ? "小" : value === "large" ? "大" : "标准",
+  label: value === "small" ? t("Small") : value === "large" ? t("Large") : t("Standard"),
 })) as readonly { value: SettingsFontSize; label: string }[]
 
 const DENSITY_OPTIONS = SETTINGS_DENSITIES.map((value) => ({ value, label: SETTINGS_DENSITY_LABELS[value] })) as readonly {
@@ -68,17 +69,17 @@ function contentWidthOptions(current: number): { value: string; label: string }[
     .sort((a, b) => a - b)
     .map((width) => ({
       value: String(width),
-      label: width === 860 ? `${width} px（默认）` : `${width} px`,
+      label: width === 860 ? tpl`${width} px (default)` : `${width} px`,
     }))
 }
 
 const MONO_FONT_OPTIONS = SETTINGS_MONO_FONTS.map((value) => ({
   value,
-  label: value === "jetbrains-mono" ? "JetBrains Mono（默认）" : "系统等宽字体",
+  label: value === "jetbrains-mono" ? t("JetBrains Mono (default)") : t("System monospace font"),
 })) as readonly { value: SettingsMonoFont; label: string }[]
 
 const UI_FONT_LABELS: Record<SettingsUiFont, string> = {
-  system: "系统默认",
+  system: t("System default"),
   inter: "Inter",
   geist: "Geist",
 }
@@ -118,11 +119,11 @@ export function AppearancePage() {
       data-font-size={prefs.fontSize}
       data-reduced-motion={prefs.reducedMotion ? "true" : undefined}
     >
-      <SettingsPageTitle title="外观" />
+      <SettingsPageTitle title={t("Appearance")} />
 
-      <SettingsGroup label="主题" first>
-        <SettingsRow title="明暗">
-          <div className="settings-segmented" role="radiogroup" aria-label="明暗">
+      <SettingsGroup label={t("Theme")} first>
+        <SettingsRow title={t("Light / dark")}>
+          <div className="settings-segmented" role="radiogroup" aria-label={t("Light / dark")}>
             {THEME_OPTIONS.map((option) => {
               const Icon = option.icon
               const on = themePref === option.value
@@ -144,7 +145,7 @@ export function AppearancePage() {
             })}
           </div>
         </SettingsRow>
-        <SettingsRow title="强调色">
+        <SettingsRow title={t("Accent color")}>
           <SettingsColorDots
             value={prefs.accent}
             options={ACCENT_SWATCHES}
@@ -153,59 +154,59 @@ export function AppearancePage() {
         </SettingsRow>
       </SettingsGroup>
 
-      <SettingsGroup label="文字与布局">
+      <SettingsGroup label={t("Text & layout")}>
         <SettingsRow
-          title="字号"
+          title={t("Font size")}
           description={
             <span className="settings-appearance-preview">
-              <span className="settings-appearance-preview-tag">预览</span>
-              <span className="settings-appearance-preview-text">Aa 正文与代码</span>
+              <span className="settings-appearance-preview-tag">{t("Preview")}</span>
+              <span className="settings-appearance-preview-text">{t("Aa Body text & code")}</span>
             </span>
           }
         >
           <SettingsSegmented
-            label="字号"
+            label={t("Font size")}
             value={prefs.fontSize}
             options={FONT_SIZE_OPTIONS}
             onChange={(value) => act.setPref("fontSize", value)}
           />
         </SettingsRow>
-        <SettingsRow title="界面密度" tooltip="影响侧边栏、菜单与设置面板的行高和留白">
+        <SettingsRow title={t("Interface density")} tooltip={t("Affects line height and spacing in the sidebar, menus, and settings panels")}>
           <SettingsSegmented
-            label="界面密度"
+            label={t("Interface density")}
             value={prefs.density}
             options={DENSITY_OPTIONS}
             onChange={(value) => act.setPref("density", value)}
           />
         </SettingsRow>
         <SettingsSelect
-          label="内容列宽"
-          tooltip="调整会话正文区域的最大宽度（默认 860 px）"
+          label={t("Content column width")}
+          tooltip={t("Adjust the maximum width of the session body area (default 860 px)")}
           value={String(prefs.contentWidth)}
           options={contentWidthOptions(prefs.contentWidth)}
           onChange={(value) => act.setPref("contentWidth", Number(value))}
         />
       </SettingsGroup>
 
-      <SettingsGroup label="字体">
+      <SettingsGroup label={t("Fonts")}>
         <SettingsSelect
-          label="界面字体"
+          label={t("Interface font")}
           value={prefs.uiFont}
           options={UI_FONT_OPTIONS}
           onChange={(value) => act.setPref("uiFont", value)}
         />
         <SettingsSelect
-          label="等宽字体"
+          label={t("Monospace font")}
           value={prefs.monoFont}
           options={MONO_FONT_OPTIONS}
           onChange={(value) => act.setPref("monoFont", value)}
         />
       </SettingsGroup>
 
-      <SettingsGroup label="动态效果">
-        <SettingsRow title="减少动态效果">
+      <SettingsGroup label={t("Animations")}>
+        <SettingsRow title={t("Reduce animations")}>
           <SettingsSwitch
-            label="减少动态效果"
+            label={t("Reduce animations")}
             checked={prefs.reducedMotion}
             onChange={(checked) => act.setPref("reducedMotion", checked)}
           />

@@ -1,11 +1,12 @@
-/** 未载入会话的本地状态机（不依赖 React）。
+/** Local state machine for not-loaded sessions (no React).
  *
- *  点选一个不在跑的会话时只记一个本地选择，哨兵 roomRef 仍为空；真正发送时才
- *  harness_start，等目标房间上线后只提交一次。把这些状态迁移写成纯函数，
- *  是因为这里最容易出现「重复发送」和「切走后还发到旧会话」两个问题。 */
+ *  Selecting an inactive session stores only a local selection while sentinel roomRef stays empty; only on send do we call
+ *  harness_start and submit once after the room comes online. Transitions are pure functions because
+ *  "duplicate sends" and "sending to old session after switching" are the two easiest bugs here. */
 
 import { parseEncReason, type ListedSession, type RoomInfo } from "./devices.ts"
 import { sessionTitleOf } from "./titleText.ts"
+import { t } from "../i18n/index.ts"
 
 export type LazySelection = ListedSession & { deviceId: string }
 
@@ -71,15 +72,15 @@ export type LazySendImage = { data: string; mimeType: string }
 export type LazySendPhase = "starting" | "waiting" | "sending"
 
 export type LazySend = {
-  /** 每次发送的本地序号：异步结束后用它判断队列是否已经被换掉/取消 */
+  /** Local sequence number per send: checks after async work whether queue was replaced/cancelled */
   token: number
   sessionId: string
   deviceId: string
   phase: LazySendPhase
   text: string
-  /** 已经按发送要求校验过的图（mime 归一、体积不超限） */
+  /** Images already validated for sending (normalized mime, within size limit) */
   image: LazySendImage | null
-  /** relay 支持 msg.cid 时用于把乐观气泡和送达回执对上 */
+  /** Matches optimistic bubble with delivery ack when relay supports msg.cid */
   cid: string
 }
 
@@ -95,8 +96,8 @@ export type LazySendTransition = {
   action: "none" | "submit" | "fail" | "cancel"
 }
 
-/** 房间上线通知可能来自 subscribed / snapshot / room_list 好几处：
- *  只有第一次把 waiting 推进到 sending，后续同目标的通知都返回 none。 */
+/** Room-online notice may arrive from subscribed / snapshot / room_list:
+ *  only the first transitions waiting → sending; subsequent notices for the same target return none. */
 export function stepLazySend(current: LazySend | null, event: LazySendEvent): LazySendTransition {
   if (!current) return { send: null, action: "none" }
   switch (event.type) {
@@ -116,12 +117,12 @@ export function stepLazySend(current: LazySend | null, event: LazySendEvent): La
 }
 
 export function lazySendPhaseText(phase: LazySendPhase): string {
-  if (phase === "sending") return "正在发送…"
-  if (phase === "waiting") return "正在载入会话并发送…"
-  return "正在启动本机会话…"
+  if (phase === "sending") return t("Sending…")
+  if (phase === "waiting") return t("Loading session and sending…")
+  return t("Starting local session…")
 }
 
-/** 队列只属于一个“设备 + 会话”：切走时用它做最后一道校验。 */
+/** Queue belongs to one "device + session" pair: final guard when switching away. */
 export function lazySendTargets(send: LazySend | null, sessionId: string, deviceId: string): boolean {
   return !!send && send.sessionId === sessionId && send.deviceId === deviceId
 }
@@ -141,8 +142,8 @@ export function lazySendCryptoBlocked(send: LazySend | null, roomId: string): bo
   return !!send && !!roomId && send.sessionId === roomId && send.phase !== "sending"
 }
 
-/** 未载入会话在列表里的合成房间：online 只表示“设备在线，可点选/可发送”，
- *  不代表本机已有这个房间；正文由 UI 的空态接管，不订阅。 */
+/** Synthetic room in list for not-loaded session: online means only "device online, selectable/sendable",
+ *  not that a local room exists; body shows empty state without subscribing. */
 export function lazyRoomFromRow(row: LazySelection): RoomInfo {
   // Callers may hand in a raw stored-session entry (no resolved title,
   // first message possibly sealed and therefore empty). The listed title
@@ -165,7 +166,7 @@ export function lazyRoomFromRow(row: LazySelection): RoomInfo {
   }
 }
 
-/** 把合成房间并进 relay 的房间列表：同 id 的真实在线房间优先，真实离线房间被合成项替换。 */
+/** Merge synthetic rooms into relay room list: real online room wins on same id; real offline room is replaced by synthetic entry. */
 export function withLazyRoom(rooms: RoomInfo[], lazy: RoomInfo | null): RoomInfo[] {
   if (!lazy) return rooms
   const at = rooms.findIndex((room) => room.id === lazy.id)
@@ -176,7 +177,7 @@ export function withLazyRoom(rooms: RoomInfo[], lazy: RoomInfo | null): RoomInfo
   return next
 }
 
-/** 载入/发送失败时退回草稿：用户若已经在输入框里写了新内容，不覆盖新内容。 */
+/** Restore draft when load/send fails: do not overwrite newer text if the user already typed in the input. */
 export function restoreLazyDraft(current: string, original: string): string {
   if (!original) return current
   if (!current.trim()) return original
@@ -184,7 +185,7 @@ export function restoreLazyDraft(current: string, original: string): string {
   return `${original}\n\n${current}`
 }
 
-/** 图片同理：输入条里已经有新图就不动，空着才把排队时那张放回去。 */
+/** Same for images: keep newer images already in the bar; restore queued image only when empty. */
 export function restoreLazyImage<T>(current: T | null, original: T | null): T | null {
   if (current) return current
   return original
@@ -203,7 +204,7 @@ export type LazyPendingModel = {
   thinkingLevel?: string
 }
 
-/** 从 get_available_models 回包抽取紧凑目录；先扫 available 保留每个模型的 thinkingLevels，再去重合并 models。 */
+/** Extract compact catalog from get_available_models response; scan available first to retain thinkingLevels, then deduplicate and merge models. */
 export function extractLazyCatalog(data: unknown): LazyCatalogItem[] {
   if (!data || typeof data !== "object" || Array.isArray(data)) return []
   const rec = data as { available?: unknown; models?: unknown }
@@ -236,7 +237,7 @@ export function extractLazyCatalog(data: unknown): LazyCatalogItem[] {
   return out
 }
 
-/** 未载入会话里暂存选中的模型；若已选过的思考级别不在新模型支持列表内，顺手归一到新模型支持的一档。 */
+/** Stage selected model for a not-loaded session; if chosen thinking level is unsupported by the new model, normalize to a supported level. */
 export function stageLazyModel(
   prev: LazyPendingModel | null,
   sessionId: string,
@@ -292,7 +293,7 @@ export type DeviceModelSnapshot = {
   defaultModel: SessionModelCandidate | null
 }
 
-/** 从 get_available_models 回包抽取全量紧凑目录、已配置可用目录与设备默认模型。 */
+/** Extract full compact catalog, configured available catalog, and device default model from get_available_models response. */
 export function extractDeviceModelSnapshot(data: unknown): DeviceModelSnapshot {
   const catalog = extractLazyCatalog(data)
   if (!data || typeof data !== "object" || Array.isArray(data)) {
@@ -310,7 +311,7 @@ export function extractDeviceModelSnapshot(data: unknown): DeviceModelSnapshot {
   return { catalog, available, defaultModel }
 }
 
-/** 在目录中查找模型对应的可读显示名；找不到时退回自身 name / modelId。 */
+/** Look up readable display name for a model in catalog; fall back to own name / modelId if missing. */
 export function resolveCatalogModelName(candidate: SessionModelCandidate, catalog: readonly LazyCatalogItem[]): string {
   const hit =
     (candidate.provider
@@ -319,7 +320,7 @@ export function resolveCatalogModelName(candidate: SessionModelCandidate, catalo
   return hit?.name || candidate.name || candidate.modelId
 }
 
-/** 判断模型是否在可用目录中；可用目录尚未拉取（空）时不做淘汰判断。 */
+/** Check whether a model is in the available catalog; skip eviction check while catalog is empty (not fetched yet). */
 export function isModelAvailableInCatalog(candidate: SessionModelCandidate, available: readonly LazyCatalogItem[]): boolean {
   if (!available.length) return true
   if (candidate.provider) {
@@ -336,8 +337,8 @@ export type ResolvedSessionModel = {
 }
 
 /**
- * 解析打开会话时的初始模型（优先级：用户显式暂存 > 会话最后使用的模型 > 设备默认模型 > 空）。
- * 若会话最后使用的模型已被证实不再可用（旧供应商已删除）且设备默认模型可用，自动回落到设备默认模型。
+ * Resolve initial model when opening a session (priority: explicit staged > last used in session > device default > empty).
+ * If last-used model is confirmed unavailable (old provider deleted) and device default is available, fall back to device default.
  */
 export function resolveInitialSessionModel(input: {
   sessionId: string
@@ -399,7 +400,7 @@ export function resolveInitialSessionModel(input: {
   return { source: "none", model: "", modelMeta: {}, thinkingLevel: "" }
 }
 
-/** 未载入会话里暂存选中的思考级别（保留同一会话之前选过的模型）。 */
+/** Stage selected thinking level for a not-loaded session (preserving previously chosen model for the same session). */
 export function stageLazyThinking(prev: LazyPendingModel | null, sessionId: string, level: string): LazyPendingModel {
   const next: LazyPendingModel = { sessionId, thinkingLevel: level }
   if (prev?.sessionId === sessionId && prev.model) next.model = prev.model

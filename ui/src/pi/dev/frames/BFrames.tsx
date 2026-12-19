@@ -17,7 +17,7 @@ import {
   PiTopBar,
 } from "@/components/pi/shared"
 
-/** 会话标题与设备平台（shared mock 里查；查不到就用传入的兜底） */
+/** Session title and device platform (looked up in shared mock; falls back to roomId) */
 export function sessionHead(roomId: string): { title: string; platform?: string; device?: string } {
   const s = mockSession(roomId)
   const d = mockDevice(s?.deviceId)
@@ -25,7 +25,7 @@ export function sessionHead(roomId: string): { title: string; platform?: string;
 }
 
 export interface BDesktopProps {
-  /** 当前会话（左栏选中、顶栏标题） */
+  /** Active session (selected in sidebar, titled in top bar) */
   roomId: string
   children: ReactNode
   dock?: ReactNode
@@ -36,13 +36,13 @@ export interface BDesktopProps {
 }
 
 /**
- * 进入会话即清除它的"完成 / 出错"注意力（§5）；"等你回答"要等回答了才清，所以保留。
+ * Opening a session clears its done / error attention (§5); "waiting" stays until answered.
  */
 export function attentionFor(roomId: string) {
   return MOCK_ATTENTION.filter((a) => !(a.roomId === roomId && a.kind !== "waiting"))
 }
 
-/** 1440：左栏（全部设备、需要处理组）+ 顶栏（标题 + 设备图标）+ 正文 + dock（+ 右 pane） */
+/** 1440: sidebar (all devices, Needs Attention group) + top bar (title + device icon) + body + dock (+ right pane) */
 export function BDesktop({ roomId, children, dock, pane, overlay, statusLine, notice }: BDesktopProps) {
   const head = sessionHead(roomId)
   const attention = attentionFor(roomId)
@@ -77,11 +77,11 @@ export interface BPhoneChatProps {
   dock?: ReactNode
   sheet?: ReactNode
   statusLine?: ReactNode
-  /** 默认贴底 */
+  /** Defaults to bottom */
   scrollTop?: number | "bottom"
 }
 
-/** 390 对话页：‹ 返回（带其他会话的注意力计数）+ 标题 + 设备图标 + …；流贴底；dock 左右 16 */
+/** 390 chat page: < Back (with attention count for other sessions) + title + device icon + ...; stream scrolled to bottom; dock padded 16px horizontally */
 export function BPhoneChat({ roomId, children, dock, sheet, statusLine, scrollTop = "bottom" }: BPhoneChatProps) {
   const head = sessionHead(roomId)
   return (
@@ -105,8 +105,8 @@ export function BPhoneChat({ roomId, children, dock, sheet, statusLine, scrollTo
 }
 
 /**
- * 390 推入页（终端 / 改动 / 文件）：‹ + 可切换的页名；工具行（PiTerminalToolbar / PiFileToolbar）放进
- * PiPhonePage.subHeader 钉在顶栏下，不随正文滚走（M-10）；正文顺着页面唯一的滚动区往下排（§4.5）
+ * 390 pushed page (terminal / changes / file): < + switchable page title; toolbar row (PiTerminalToolbar / PiFileToolbar) goes into
+ * PiPhonePage.subHeader pinned below the top bar so it doesn't scroll away (M-10); body flows in the page's sole scroll container (§4.5)
  */
 export function BPhonePushed({ title, subHeader, children }: { title: ReactNode; subHeader?: ReactNode; children: ReactNode }) {
   return (

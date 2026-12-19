@@ -6,8 +6,9 @@
 import type { TOOL_END_META_MAX } from "../chat/capsules/terminalModel.ts"
 import type { LazySend } from "./lazySession.ts"
 import type { AgentMessage, SendImage } from "./transcript.ts"
+import { t } from "../i18n/index.ts"
 
-/** 提示的稳定类别：清提示按 category 判断，不把文案正则当唯一判据（文案会改，错误文本也可能碰巧命中）。 */
+/** Stable notice category: clear notices by category rather than relying solely on message regexes (copy changes and errors may coincidentally match). */
 export type NoticeCode = "connectivity" | "progress" | "truncated" | "compaction" | "summarization" | "lazy-send"
 
 export type Notice = {
@@ -20,10 +21,10 @@ export type Notice = {
 
 export type Queue = { steering: AgentMessage[]; followUp: AgentMessage[] }
 
-/** 一次助手回合的完成信号：seq 单调递增供 UI 只消费一次；error 区分成功/错误角标。 */
+/** Assistant turn completion signal: monotonic seq consumed once by UI; error distinguishes success/error badge. */
 export type TurnEnd = { seq: number; at: number; roomId: string; error: boolean }
 
-/** lazySession.ts 的 LazySend 只声明了单图字段；多图作为附加字段随对象原样传递。 */
+/** LazySend in lazySession.ts declares only the single-image field; extra images pass through as additional properties. */
 export type LazySendWithImages = LazySend & { images?: SendImage[] }
 
 /**
@@ -69,9 +70,9 @@ export type ShellStreamEvent =
   | { type: "shell_output"; roomId: string; shellId: string; data: string; seq?: number }
   | { type: "shell_exit"; roomId: string; shellId: string; code: number | null; signal: string | null }
 
-/** usage_state 帧载荷（契约 §4.7.1）：pi 终端 footer 的实时数据。
- *  contextUsage.percent 是百分点（100 = 满）；usageByKind 如 cache_warm（非消息用量）；
- *  costByModel 按 provider/model 拆分费用（虚拟模型路由时看物理模型花费）。 */
+/** usage_state frame payload (contract §4.7.1): live data from pi terminal footer.
+ *  contextUsage.percent is percentage points (100 = full); usageByKind e.g. cache_warm (non-message usage);
+ *  costByModel breaks down cost by provider/model (shows physical model spend under virtual routing). */
 export interface UsageState {
   tokens?: { input?: number; output?: number; cacheRead?: number; cacheWrite?: number; total?: number }
   cost?: number
@@ -113,22 +114,22 @@ export type LastCompaction = {
   at: number
 } | null
 
-/** 回放时这些失败码表示帧没送到 pi（连接断了 / 本机未连接）：cid 没上过线，原样再排，不算失败 */
+/** Replay failure codes indicating frame never reached pi (disconnected / device offline): cid never went on the wire, re-queue as-is */
 export const OUTBOX_REQUEUE_CODES = new Set(["offline", "room_offline", "device_offline"])
 
 export const SWITCH_COMMANDS = new Set(["new_session", "switch_session", "fork", "clone"])
 
-/** 缺口补齐的最小间隔：一次重订阅在飞时，后续缺口帧都会被它的回复覆盖 */
+/** Minimum gap-backfill interval: while a resubscribe is in flight, its reply covers subsequent gaps */
 export const RESYNC_GAP_MS = 1500
-/** 心跳间隔；页面在前台时整整一轮连 pong 都没收到，就当死连接换一条 */
+/** Heartbeat interval; treat socket as dead and reconnect if no pong arrives over a full foreground cycle */
 export const PING_INTERVAL_MS = 25000
-/** 切回前台 / 网络恢复时验活：发 ping 后这么久什么都没收到就换连接 */
+/** Liveness probe timeout on foreground resume / network recovery: replace socket if silent after ping */
 export const PROBE_TIMEOUT_MS = 8000
-/** 建连加鉴权的上限：手机网络下 TCP 握手可能挂一分多钟，超时就关掉走正常的退避重连 */
+/** Connect + auth timeout: TCP handshake can hang over a minute on mobile networks; close and back off normally */
 export const CONNECT_TIMEOUT_MS = 12000
-/** 流式 delta 的提交间隔：50ms 内的事件合成一次 reducer 调用（20fps），避免每个 delta 复制整段 items */
+/** Streaming delta flush interval: batch events within 50ms into one reducer pass (20fps) to avoid copying items on every delta */
 export const TRANSCRIPT_DELTA_FLUSH_MS = 50
-/** 后台标签页的定时器会被节流：队列超过这个数就立刻提交，避免事件在内存里无限堆积 */
+/** Background tabs throttle timers: flush immediately past this queue size to prevent unbounded memory growth */
 export const TRANSCRIPT_DELTA_MAX_PENDING = 512
 
 export const KNOWN_ROOM_IDS_MAX = 4096
@@ -140,12 +141,12 @@ export const LOCAL_ECHO_CIDS_MAX = 200
  * sweep settles (outbox entry and direct-send bubble alike) -- the
  * device never confirmed pi consumed the message within the bound.
  */
-export const DELIVERY_CONFIRM_TIMEOUT_COPY = "设备长时间没有确认收到这条消息（可能仍堵在设备队列里，或已经丢失）"
+export const DELIVERY_CONFIRM_TIMEOUT_COPY = t("Device hasn't acknowledged this message for a long time (it may still be stuck in the device queue or may have been lost)")
 /** E1/E2: failure copy for a terminal outcome the relay re-sent on a
  *  snapshot (finalFrames); the frame carries no error text of its own. */
-export const FINAL_FRAME_FAILED_COPY = "设备报告这条消息注入失败"
+export const FINAL_FRAME_FAILED_COPY = t("Device reported that injection of this message failed")
 
-/** 同一条 assistant 消息的起始帧重复到达（重连 / 重复订阅）的去重窗口 */
+/** Dedup window for duplicate start frames of the same assistant message (reconnect / duplicate subscribe) */
 export const MESSAGE_START_DEDUPE_MS = 60_000
 
 /** Cap on held room events per room while a grant is pending (drop policy in deferEventInEntry). */
@@ -154,7 +155,7 @@ export const DEFERRED_EVENT_CAP = 1000
 /** Upper bound a live event may wait for its room's keyInfo before degrading to placeholders. */
 export const ROOM_KEY_WAIT_MS = 15000
 
-/** relay 地址兜底（无 VITE_RELAY_URL 且非 http(s) 源时使用）。 */
+/** Fallback relay URL (used when VITE_RELAY_URL is unset and origin is not http(s)). */
 export const DEFAULT_RELAY = "ws://127.0.0.1:7002"
 
 export type TerminalHistoryCap = typeof TOOL_END_META_MAX

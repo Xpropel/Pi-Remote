@@ -1,17 +1,18 @@
 /**
- * viewer → relay 命令通道（不依赖 React，便于单测）。
+ * viewer → relay command channel (no React, easily unit-testable).
  *
- * 超时协调：发出后先等 relay 的 command_accepted（ACCEPT_TIMEOUT_MS），收到后按其中的
- * timeoutMs（relay 的权威超时）+ 余量重设计时器，前端不再自己猜每条命令要多久。
+ * Timeout coordination: after send, wait for relay command_accepted (ACCEPT_TIMEOUT_MS), then reset timer
+ * to relay authoritative timeoutMs + margin so frontend stops guessing each command timeout.
  *
- * 重传与去重：每个逻辑请求生成一个 dedupeKey，重发时保持不变。relay 按 (room, dedupeKey)
- * 在飞合并、完成后回放结果，所以在同一个 relay 进程内重发任何命令都不会重复执行。
- *  - 没等到受理回执 → 同一连接上重发一次
- *  - 连接断开 → 先挂起，重连后若 relay boot 未变就重发（取回结果），boot 变了（relay 重启、
- *    去重表已丢）只重发只读命令，有副作用的命令明确报"结果未知"
+ * Retries and dedupe: each logical request generates a dedupeKey preserved on resend. Relay coalesces in-flight
+ * requests by (room, dedupeKey) and replays finished results, so resending inside the same relay process never double-executes.
+ *  - No acceptance ack → resend once on the same connection
+ *  - Disconnect → park; on reconnect, resend to fetch result if relay boot is unchanged; if boot changed (relay restarted,
+ *    dedupe table lost), resend only read-only commands and report "result unknown" for mutating commands
  */
 
 import { localizeServerMessage } from "../i18n/serverMessages.ts"
+import { t } from "../i18n/index.ts"
 
 export type SocketLike = { readyState: number; send(data: string): void }
 
@@ -27,15 +28,15 @@ type Pending = {
   retry: boolean
   parked: boolean
   lostMessage: string
-  /** 设备级命令的等待截止时刻：受理前是前端给的上限；收到 command_accepted 后改为 relay 的 timeoutMs + 余量 */
+  /** Wait deadline for device-level commands: frontend cap before accept; relay timeoutMs + margin after command_accepted */
   deadlineAt: number | null
 }
 
 export type CommandChannelOptions = {
   acceptTimeoutMs?: number
-  /** 收到 command_accepted 后在 relay 超时之外再等的余量 */
+  /** Extra margin waited beyond relay timeout after command_accepted */
   slackMs?: number
-  /** 断线后等重连的最长时间，超过即判失败 */
+  /** Max wait for reconnect after disconnect before failing */
   graceMs?: number
 }
 
@@ -43,7 +44,7 @@ const OPEN = 1
 
 export type CodedError = Error & { code: string; retryable?: boolean; data?: unknown }
 
-/** 通道自己判的失败也带码（DOC/71 §2）：没等到回应或断线后取不回结果 result_unknown（命令可能已执行），发不出去 offline */
+/** Channel-originated failures also carry codes (DOC/71 §2): missing response or unrecoverable disconnect → result_unknown (may have run); send failure → offline */
 function coded(code: string, message: string, retryable?: unknown): CodedError {
   const error = new Error(message) as CodedError
   error.code = code
@@ -74,22 +75,22 @@ export class CommandChannel {
     return this.pending.size
   }
 
-  /** 当前连接（新建 socket 时换上；在飞命令仍只认发出时的那条连接做受理重发） */
+  /** Current connection (swapped on new socket; in-flight commands still resend accept only on originating connection) */
   attach(ws: SocketLike | null): void {
     this.ws = ws
   }
 
-  /** 通用命令（带 dedupeKey，可安全重发）。dedupeKey 缺省用帧 id；outbox 回放传条目自己的 key */
-  command(room: string, command: string, args?: Record<string, unknown>, lostMessage = "命令没有回应", dedupeKey?: string): Promise<unknown> {
+  /** Generic command (with dedupeKey, safe to resend). dedupeKey defaults to frame id; outbox replay passes item key */
+  command(room: string, command: string, args?: Record<string, unknown>, lostMessage = t("Command did not respond"), dedupeKey?: string): Promise<unknown> {
     const id = this.nextId("c")
     const frame = JSON.stringify({ type: "command", id, room, command, args: args ?? {}, dedupeKey: dedupeKey || id })
     return this.start(id, command, frame, true, lostMessage, null)
   }
 
   /**
-   * 设备级命令：用 deviceId 寻址，不自动重发。
-   * deadlineMs 是等受理回执的上限；收到 command_accepted 后按 relay 回执里的 timeoutMs（relay 配置是唯一口径）+ 余量重新计时，
-   * 这样 relay 改了 harnessStartTimeoutMs，前端不会比它先判超时。
+   * Device-level command: addressed by deviceId, never auto-resent.
+   * deadlineMs caps waiting for accept ack; after command_accepted, reset to relay timeoutMs (single source of truth) + margin,
+   * so frontend will not time out earlier than relay if harnessStartTimeoutMs changes.
    */
   deviceCommand(deviceId: string, command: string, args: Record<string, unknown> | undefined, deadlineMs: number, lostMessage: string): Promise<unknown> {
     const id = this.nextId("c")
@@ -97,13 +98,13 @@ export class CommandChannel {
     return this.start(id, command, frame, false, lostMessage, Date.now() + Math.max(0, deadlineMs))
   }
 
-  /** 非命令帧（relay 直接 ack、不去重）：只发一次，绝不重发 */
-  raw(frame: Record<string, unknown>, lostMessage = "没有收到回应"): Promise<unknown> {
+  /** Non-command frame (relay acks directly without dedupe): send once, never resend */
+  raw(frame: Record<string, unknown>, lostMessage = t("No response received")): Promise<unknown> {
     const id = this.nextId("r")
     return this.start(id, String(frame.type || ""), JSON.stringify({ ...frame, id }), false, lostMessage, null)
   }
 
-  /** 处理 command_accepted；返回是否属于本通道 */
+  /** Handle command_accepted; return whether it belonged to this channel */
   accepted(id: unknown, timeoutMs: unknown): boolean {
     const p = typeof id === "string" ? this.pending.get(id) : undefined
     if (!p) return false
@@ -114,7 +115,7 @@ export class CommandChannel {
     return true
   }
 
-  /** 处理 ack；返回是否属于本通道。v4 下失败必带 code（旧 relay 可能没有，code 为空串） */
+  /** Handle ack; return whether it belonged to this channel. v4 failures always carry code (legacy relay may omit it, empty string) */
   ack(msg: { id?: unknown; ok?: unknown; data?: unknown; error?: unknown; code?: unknown; retryable?: unknown }): boolean {
     const p = typeof msg.id === "string" ? this.pending.get(msg.id) : undefined
     if (!p) return false
@@ -122,7 +123,7 @@ export class CommandChannel {
     this.pending.delete(p.id)
     if (msg.ok) p.resolve(msg.data)
     else {
-      const rawError = String(msg.error || "失败")
+      const rawError = String(msg.error || t("Failed"))
       const error = coded(typeof msg.code === "string" ? msg.code : "", localizeServerMessage(rawError), msg.retryable)
       ;(error as Error & { rawMessage?: string }).rawMessage = rawError
       // Keep the ack's structured detail on the rejection: the code alone
@@ -137,32 +138,32 @@ export class CommandChannel {
   }
 
   /**
-   * relay 回了带 id 的 error 帧（rate_limited / no_device 等）：对应命令立刻失败，不用干等超时。
-   * 返回是否属于本通道。
+   * Relay returned an error frame carrying id (rate_limited / no_device, etc.): fail that command immediately instead of waiting for timeout.
+   * Return whether it belonged to this channel.
    */
   error(msg: { id?: unknown; code?: unknown; message?: unknown; retryable?: unknown }): boolean {
     const p = typeof msg.id === "string" ? this.pending.get(msg.id) : undefined
     if (!p) return false
-    const rawError = String(msg.message || msg.code || "失败")
+    const rawError = String(msg.message || msg.code || t("Failed"))
     const error = coded(typeof msg.code === "string" ? msg.code : "", localizeServerMessage(rawError), msg.retryable)
     ;(error as Error & { rawMessage?: string }).rawMessage = rawError
     this.fail(p, error)
     return true
   }
 
-  /** 连接断开：可重发的挂起等重连，其余立即失败 */
+  /** Connection dropped: park retryable commands for reconnect; fail all others immediately */
   disconnected(): void {
     for (const p of [...this.pending.values()]) {
       if (!p.retry) {
-        this.fail(p, coded("offline", "连接已断开"))
+        this.fail(p, coded("offline", t("Connection disconnected")))
         continue
       }
       p.parked = true
-      this.arm(p, this.graceMs, () => this.fail(p, coded("result_unknown", "连接已断开，命令结果未知")))
+      this.arm(p, this.graceMs, () => this.fail(p, coded("result_unknown", t("Connection disconnected; command result unknown"))))
     }
   }
 
-  /** 重新认证成功（boot = relay 进程实例 id） */
+  /** Re-auth succeeded (boot = relay process instance id) */
   connected(boot: string): void {
     const previous = this.boot
     this.boot = boot || ""
@@ -174,13 +175,13 @@ export class CommandChannel {
         p.sends = 0
         this.transmit(p)
       } else {
-        this.fail(p, coded("result_unknown", previous && this.boot !== previous ? "relay 已重启，命令结果未知，请确认后再操作" : "连接已断开，命令结果未知"))
+        this.fail(p, coded("result_unknown", previous && this.boot !== previous ? t("Relay restarted; command result unknown. Please verify before proceeding") : t("Connection disconnected; command result unknown")))
       }
     }
   }
 
-  /** 卸载 / 换 token：全部失败 */
-  dispose(reason = "连接已关闭"): void {
+  /** Unmount / token change: fail all pending */
+  dispose(reason = t("Connection closed")): void {
     for (const p of [...this.pending.values()]) this.fail(p, coded("closed", reason))
   }
 
@@ -200,7 +201,7 @@ export class CommandChannel {
   private transmit(p: Pending): void {
     const ws = this.ws
     if (!ws || ws.readyState !== OPEN) {
-      this.fail(p, coded("offline", "连接不可用"))
+      this.fail(p, coded("offline", t("Connection unavailable")))
       return
     }
     p.parked = false
@@ -208,7 +209,7 @@ export class CommandChannel {
     try {
       ws.send(p.frame)
     } catch {
-      this.fail(p, coded("offline", "发送失败"))
+      this.fail(p, coded("offline", t("Send failed")))
       return
     }
     const initial = p.deadlineAt ? Math.max(0, p.deadlineAt - Date.now()) : this.acceptTimeoutMs

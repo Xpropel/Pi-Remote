@@ -3,23 +3,24 @@ import { cn } from "@/lib/utils"
 import { PiSegments } from "./PiDisplayOptions"
 import { PiDialogError, PiDialogNote, PiDialogStatus, PiTextBlock, type PiDialogPhase } from "./PiDialogParts"
 import type { PiFamilyDialogProps } from "./PiRegenerateDialog"
+import { t, tpl, getLanguage } from "../../../i18n/index.ts"
 
 export interface PiExportDialogProps extends PiFamilyDialogProps {
-  /** 导出的文本（export_session / export_session_file 的 text） */
+  /** Exported text (from export_session / export_session_file) */
   text?: string
   phase?: PiDialogPhase
   loadError?: string | null
   onRetry?: () => void
-  /** 扩展截断了（全文字数在 chars） */
+  /** Truncated by extension (full character count in chars) */
   truncated?: boolean
   chars?: number | null
-  /** 未载入会话导出：可选 文本 / JSONL，直接读文件 */
+  /** Unloaded session export: choose text / JSONL, read directly from file */
   cold?: boolean
   format?: "text" | "jsonl"
   onFormatChange?: (format: "text" | "jsonl") => void
-  /** 大小说明（"共 38 KB / 12,040 字符"）；单次上限 512KB 的说明由弹窗自己写 */
+  /** Size note (e.g. "38 KB / 12,040 chars total"); the 512KB per-export cap note is rendered by the dialog */
   sizeNote?: string | null
-  /** 下载的文件扩展名 */
+  /** Downloaded file extension */
   ext?: string
   error?: string | null
   onCopy?: () => void
@@ -27,13 +28,13 @@ export interface PiExportDialogProps extends PiFamilyDialogProps {
 }
 
 const FORMAT_OPTIONS = [
-  { value: "text", label: "文本（可读）" },
-  { value: "jsonl", label: "JSONL（原始）" },
+  { value: "text", label: t("Text (readable)") },
+  { value: "jsonl", label: t("JSONL (raw)") },
 ]
 
 /**
- * 导出（G12，design §2 H：PiDialog（文本预览 + 复制 / 下载 .txt）；单次 ≤ 512KB）。桌面 PiDialog 560；手机全高 sheet。版式推断。
- * 已载入：export_session 的文本；未载入（cold）：export_session_file，可选文本 / JSONL，超限报错而不是导出半份。
+ * Export (G12, design section 2 H: PiDialog (text preview + copy / download .txt); <= 512KB per export). Desktop PiDialog 560; phone full-height sheet. Layout inferred.
+ * Loaded: export_session text; unloaded (cold): export_session_file with text / JSONL option, errors when over limit instead of exporting half.
  */
 export function PiExportDialog({
   viewport,
@@ -62,17 +63,14 @@ export function PiExportDialog({
   const v = phone ? "phone" : "desktop"
   const footer = (
     <>
-      <PiButton kind="outline" variant={v} className={cn(phone && "flex-1")} disabled={!text} onClick={isStatic ? undefined : onCopy}>
-        复制
-      </PiButton>
-      <PiButton variant={v} className={cn(phone && "flex-1")} disabled={!text} onClick={isStatic ? undefined : onDownload}>
-        下载 .{ext}
+      <PiButton kind="outline" variant={v} className={cn(phone && "flex-1")} disabled={!text} onClick={isStatic ? undefined : onCopy}>{t("Copy")}</PiButton>
+      <PiButton variant={v} className={cn(phone && "flex-1")} disabled={!text} onClick={isStatic ? undefined : onDownload}>{t("Download .")}{ext}
       </PiButton>
     </>
   )
   return (
     <PiDialog
-      title={cold ? "导出会话（未载入）" : "导出会话"}
+      title={cold ? t("Export session (not loaded)") : t("Export session")}
       subtitle={subtitle ?? undefined}
       viewport={viewport}
       width={560}
@@ -86,17 +84,17 @@ export function PiExportDialog({
         {cold && (
           <PiSegments
             variant={v}
-            label="导出格式"
+            label={t("Export format")}
             options={FORMAT_OPTIONS}
             value={format}
             className={phone ? "w-full" : "w-[260px]"}
             onValueChange={isStatic ? undefined : (value) => onFormatChange?.(value as "text" | "jsonl")}
           />
         )}
-        <PiDialogStatus variant={v} phase={phase} error={loadError} onRetry={onRetry} empty={phase === "ready" && !text ? "还没有可导出的内容" : null}>
-          {truncated && <PiDialogNote variant={v}>导出已截断{chars != null ? `（全文 ${chars.toLocaleString("zh-CN")} 字符）` : ""}。</PiDialogNote>}
+        <PiDialogStatus variant={v} phase={phase} error={loadError} onRetry={onRetry} empty={phase === "ready" && !text ? t("Nothing to export yet") : null}>
+          {truncated && <PiDialogNote variant={v}>{t("Export truncated")}{chars != null ? tpl`(Full text: ${chars.toLocaleString(getLanguage())} characters)` : ""}{t(".")}</PiDialogNote>}
           {sizeNote && <PiDialogNote variant={v}>{sizeNote}</PiDialogNote>}
-          <PiTextBlock variant={v} text={text} label="导出的会话文本" maxHeight={phone ? 420 : 300} />
+          <PiTextBlock variant={v} text={text} label={t("Exported session text")} maxHeight={phone ? 420 : 300} />
         </PiDialogStatus>
         <PiDialogError>{error}</PiDialogError>
       </div>

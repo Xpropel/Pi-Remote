@@ -1,30 +1,30 @@
 /**
- * P3-5 slash「常用」使用计数：只存命令名 → { count, at }，落本机 localStorage。
+ * P3-5 slash "Frequent" usage counter: stores only commandName -> { count, at } in localStorage.
  *
- * 隐私与体积口径（ROUND3-PLAN R3-4 定版）：
- *  - 计数 API 只接受命令名，**没有任何参数入参**——/name 的新名字、/follow 的
- *    排队正文这类参数内容在结构上就进不了存储，不是靠调用方自觉过滤；
- *  - 命令名归一为「去斜杠、小写、无空白」：带空白的串一律拒绝记账，
- *    万一调用方误把整行草稿传进来也只会记空账，不会把参数片段存下去；
- *  - 条数上限 + 最久未用淘汰，长期使用也不会把存储撑大。
+ * Privacy and size rules (ROUND3-PLAN R3-4):
+ *  - The API accepts only command names with **no argument parameter** -- args like `/name` values or `/follow`
+ *    queued text structurally cannot enter storage rather than relying on caller filtering;
+ *  - Command names normalize to "no leading slash, lowercase, no whitespace": strings containing whitespace are rejected,
+ *    so accidentally passing a full draft line records nothing and never persists argument fragments;
+ *  - Entry cap + LRU eviction prevents unbounded storage growth over time.
  *
- * 存储读写照 drafts.ts 的安全封装范式：全部吞异常，隐私模式 / 配额满 /
- * 存储被禁时静默降级（常用组不出现，菜单其余功能不受影响）。
+ * Storage I/O follows drafts.ts safe wrappers: swallow all exceptions and degrade silently in private mode / quota full /
+ * disabled storage (Frequent group disappears; rest of menu is unaffected).
  */
 
 export type SlashUsageEntry = { count: number; at: number }
 export type SlashUsageTable = Record<string, SlashUsageEntry>
 
 export const SLASH_USAGE_STORAGE_KEY = "pi_remote_slash_usage_v1"
-/** 计数变化的同页广播名（与 prefs 的 "pi-style" 同法）：storage 事件只跨标签页
- * 触发，同页的多个 composer 实例靠这个事件重读计数（第 3 轮代码审 B-4）。 */
+/** Same-tab broadcast event for counter updates (mirrors prefs "pi-style"): `storage` events only fire across tabs,
+ * so multiple composer instances in the same tab re-read counts via this event (round 3 review B-4). */
 export const SLASH_USAGE_EVENT = "pi-slash-usage"
-/** 计数表最多保留的命令名数；超限按 at 最久未用淘汰。 */
+/** Maximum command names retained in the counter table; oldest `at` entries are evicted. */
 export const SLASH_USAGE_MAX_ENTRIES = 64
-/** 「常用」分组最多列出的条数（菜单一屏的量级，其余命令仍在下方分组里）。 */
+/** Maximum entries shown in the "Frequent" section (about one screen; other commands stay in lower sections). */
 export const SLASH_FREQUENT_LIMIT = 5
 
-/** 命令名归一：去前导斜杠、去首尾空白、小写。含空白 / 为空 / 非字符串 → ""（不记账）。 */
+/** Normalize command name: strip leading slash, trim, lowercase. Whitespace / empty / non-string -> "" (not recorded). */
 export function normalizeSlashName(name: unknown): string {
   if (typeof name !== "string") return ""
   const clean = name.trim().replace(/^\/+/, "").toLowerCase()
@@ -32,7 +32,7 @@ export function normalizeSlashName(name: unknown): string {
   return clean
 }
 
-/** 防御式解析存储原文：形状不对的条目逐条丢弃，不让脏数据毒化整表。 */
+/** Defensively parse raw stored value: drop malformed entries individually so dirty data never poisons the table. */
 export function parseSlashUsage(raw: string | null): SlashUsageTable {
   if (!raw) return {}
   let parsed: unknown
@@ -60,7 +60,7 @@ export function serializeSlashUsage(table: SlashUsageTable): string {
   return JSON.stringify(table)
 }
 
-/** 记一次使用：返回新表（不改入参）。名归一失败 → 原样返回（记空账）。超上限淘汰 at 最小者。 */
+/** Record one use: returns a new map without mutating input. Invalid name -> unchanged map. Evicts smallest `at` above cap. */
 export function recordSlashUsage(table: SlashUsageTable, name: unknown, now: number): SlashUsageTable {
   const key = normalizeSlashName(name)
   if (!key) return table
@@ -77,7 +77,7 @@ export function recordSlashUsage(table: SlashUsageTable, name: unknown, now: num
   return next
 }
 
-/** 常用排序：计数降序，同计数按最近使用（at 降序），再同按名升序保证确定。 */
+/** Sort for Frequent group: count desc, then most recent `at` desc, then name asc for determinism. */
 export function frequentSlashNames(table: SlashUsageTable, limit: number = SLASH_FREQUENT_LIMIT): string[] {
   return Object.entries(table)
     .sort(([nameA, a], [nameB, b]) => b.count - a.count || b.at - a.at || (nameA < nameB ? -1 : nameA > nameB ? 1 : 0))
@@ -134,22 +134,22 @@ export function saveSlashUsage(table: SlashUsageTable, to: SlashUsageStore = sto
   try {
     to.set(SLASH_USAGE_STORAGE_KEY, serializeSlashUsage(table))
   } catch {
-    /* 存储不可用就只活在内存里 */
+    /* Keep in memory only when storage is unavailable */
   }
 }
 
-/** 记账后广播变化：同页其他 composer 实例据此重读（storage 事件负责跨标签页）。 */
+/** Broadcast update after recording so other composer instances in the same tab re-read (`storage` handles cross-tab). */
 function announceSlashUsageChanged() {
   try {
     if (typeof window !== "undefined") window.dispatchEvent(new Event(SLASH_USAGE_EVENT))
   } catch {
-    /* 广播失败不影响记账本身 */
+    /* Broadcast failure must not affect recording */
   }
 }
 
 /**
- * 执行成功回执点的唯一记账入口：读 → 记 → 存 → 广播，返回新表供 UI 即时刷新常用组。
- * 只收命令名——参数在任何情况下都不会、也不能传进来。
+ * Single entry point at the execution-success receipt site: read -> record -> save -> broadcast, returning the updated map for immediate UI refresh.
+ * Accepts command name only -- arguments can never be passed in.
  */
 export function noteSlashCommandUsed(name: unknown, from: SlashUsageStore = store(), now: number = Date.now()): SlashUsageTable {
   const next = recordSlashUsage(loadSlashUsage(from), name, now)

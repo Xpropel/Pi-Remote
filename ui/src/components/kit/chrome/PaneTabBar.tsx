@@ -6,49 +6,49 @@ import { GhostIconButton } from "@/components/kit/controls/GhostIconButton"
 
 export interface PaneTab {
   id: string
-  /** 页签图标（14px）：GitBranch / Monitor / Globe / SquareTerminal / File / Atom … */
+  /** Tab icon (14px): GitBranch / Monitor / Globe / SquareTerminal / File / Atom ... */
   icon?: IconComponent
-  /** 任意图标节点（例如 FileTypeIcon），给了就代替 icon 渲染（kit-requests pi a/b） */
+  /** Custom icon node (e.g. FileTypeIcon); overrides `icon` when provided (kit-requests pi a/b) */
   iconNode?: ReactNode
-  /** 页签文字（"Cursor · Agent"、文件名…）；不给就是 24×24 的纯图标页签 */
+  /** Tab label ("Cursor · Agent", filename, ...); omit for a 24x24 icon-only tab */
   label?: ReactNode
-  /** 带统计的 diff 页签（#5 "+48 -9"、#12 "+2392 -1"） */
+  /** Diff tab with stats (#5 "+48 -9", #12 "+2392 -1") */
   stat?: { added?: number | string; removed?: number | string }
-  /** 文字之后的附加内容：浅灰端口号 " :4001"、未保存圆点 "•" 等 */
+  /** Extra content after label: muted port " :4001", unsaved dot "•", etc. */
   suffix?: ReactNode
-  /** 文字最大宽度（CSS px），超出用 … 截断（#25 "CloudAgentPreferredName…"） */
+  /** Max label width (CSS px); overflows truncate with ellipsis (#25 "CloudAgentPreferredName...") */
   labelMaxWidth?: number
-  /** 原生 title / 无障碍名（纯图标页签建议给） */
+  /** Native title / accessible name (recommended for icon-only tabs) */
   title?: string
-  /** 写到页签按钮的 data-cw-id，给交互步骤用 */
+  /** Applied to tab button's data-cw-id for interactive steps */
   cwId?: string
 }
 
 export interface PaneTabBarProps extends ComponentProps<"div"> {
   tabs: PaneTab[]
-  /** 受控选中页签 */
+  /** Controlled active tab */
   selectedId?: string | null
-  /** 初始选中页签（帧态） */
+  /** Initial active tab (frame state) */
   defaultSelectedId?: string | null
   onSelectedIdChange?: (id: string) => void
-  /** 页签之前的内容（#28 浏览器 pane 最左的侧栏开关） */
+  /** Content before tabs (#28 sidebar toggle at far left of browser pane) */
   leading?: ReactNode
-  /** 紧跟页签之后、不属于页签的内容（#28 页签后的浅色小图标） */
+  /** Content right after tabs, outside the tab group (#28 muted small icons after tabs) */
   afterTabs?: ReactNode
-  /** 右端动作，替换默认的 + 与分屏 */
+  /** Trailing actions, replacing the default + and split controls */
   actions?: ReactNode
-  /** 默认动作里是否带分屏钮，默认 true */
+  /** Whether default actions include the split button (default true) */
   showPanelToggle?: boolean
-  /** 默认动作里是否带 "New tab +"，默认 true（pi a：当分段切换用时关掉）；两个都关时右端不渲染默认动作 */
+  /** Whether default actions include "New tab +" (default true; pi a disables it when used as a segmented toggle); omits default actions if both are false */
   showNewTab?: boolean
-  /** 加在每个页签按钮上的 class（字号、内距按帧调；kit-requests ch5 #1） */
+  /** Extra class on each tab button (font size/padding tuned per frame; kit-requests ch5 #1) */
   tabClassName?: string
 }
 
 /**
- * 右 pane 顶部页签条：高 --cw-titlebar-h，底 --cw-titlebar-bg，下边 1px --cw-divider；内容中线距顶 18（与窗口红黄绿同线）。
- * 页签高 24、圆角 6；选中 = --cw-chip-bg 浅灰底 + --cw-text 字；文字 12px --cw-text-2，图标 14px --cw-icon-fg。
- * 右端默认 "+" 与分屏（中心距右缘 47 / 21，#5）。点击页签切换选中（只切高亮，内容由屏幕决定）。
+ * Right pane top tab bar: height --cw-titlebar-h, bg --cw-titlebar-bg, bottom 1px --cw-divider; vertical centerline at 18px (aligned with window traffic lights).
+ * Tab height 24, radius 6; active = --cw-chip-bg subtle gray + --cw-text; label 12px --cw-text-2, icon 14px --cw-icon-fg.
+ * Default trailing actions are "+" and split (centers 47 / 21 from right edge, #5). Clicking switches selection (highlight only; content is managed by the screen).
  */
 export function PaneTabBar({
   tabs,
@@ -70,7 +70,7 @@ export function PaneTabBar({
     if (selectedId === undefined) setInner(id)
     onSelectedIdChange?.(id)
   }
-  // 整排页签只占一个 Tab 停靠点（选中的那个，没有就第一个）；组内 ← → / Home End 移动并切换
+  // Single Tab stop for the whole tab bar (active tab, or first if none); Left/Right/Home/End move and switch within the group
   const stop = tabs.some((tab) => tab.id === current) ? current : tabs[0]?.id
   const onTabKeyDown = (event: KeyboardEvent<HTMLButtonElement>, index: number) => {
     if (event.altKey || event.ctrlKey || event.metaKey) return

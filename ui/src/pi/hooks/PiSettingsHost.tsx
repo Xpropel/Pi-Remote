@@ -1,15 +1,15 @@
 /**
- * 设置页 v2 · 宿主消费接线（P13）。
+ * Settings v2 host wiring (P13).
  *
- * 设置页只写本机偏好；本组件把偏好接到宿主行为上，不改设置页实现：
- *   - 默认设备：连接成功后自动选中（当前无选中 / 当前选中离线；手动选择后本会话不覆盖）；
- *   - 通知：标题前缀 / favicon 角标 / 提示音 / 应用内提醒按 prefs.notifications 与 privacyMode 生效；
- *   - 快捷键：window keydown → prefs.shortcuts → 现有 act / composer / relay 动作；
- *   - 隐私：把 prefs.privacyMode 交给根节点（data-pi-privacy + html 镜像）；
- *   - 外观：减少动效、强调色 / 字号 / 密度 / 界面字体镜像到 <html>（pi-theme.css 消费）。
+ * Settings pages only write local prefs; this component wires those prefs to host behavior without modifying the pages:
+ *   - Default device: auto-selected after connect (when none selected or current is offline; never overrides manual selection in this session);
+ *   - Notifications: title prefix / favicon badge / sound / in-app notices respect prefs.notifications and privacyMode;
+ *   - Shortcuts: window keydown -> prefs.shortcuts -> existing act / composer / relay actions;
+ *   - Privacy: passes prefs.privacyMode to root (data-pi-privacy + <html> mirror);
+ *   - Appearance: mirrors reduced motion, accent / font size / density / UI font to <html> (consumed by pi-theme.css).
  *
- * 产品入口 PiApp 与开发画廊 #/live 共用本组件；静态画廊可关掉 notifications / shortcuts，
- * 避免截图被副作用影响。设置页打开时快捷键一律不抢（页面自己负责录制/校验）。
+ * Shared by production PiApp and dev gallery #/live; static gallery can disable notifications/shortcuts
+ * to avoid side effects in screenshots. Shortcuts yield completely while Settings is open (page handles recording/validation).
  */
 import { useEffect, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from "react"
 import "@fontsource-variable/inter/wght.css"
@@ -51,17 +51,18 @@ import type { Relay } from "@/relay/useRelay"
 import { attentionItemsOf, attentionWaitingCountOf } from "@/relay/attention"
 import { settingsRoomReady } from "@/pi/settings/pages/settingsWrite.ts"
 import { SETTINGS_CONTENT_WIDTH_DEFAULT, type SettingsPrefs } from "@/pi/settings/types.ts"
+import { t, tpl } from "../../i18n/index.ts"
 
 /* ------------------------------------------------------------------ */
-/* 默认设备                                                             */
+/* Default device                                                      */
 /* ------------------------------------------------------------------ */
 
 function useDefaultDeviceSelection(relay: Relay, prefs: SettingsPrefs, enabled: boolean): void {
-  /** 用户本会话手动选过设备后，默认设备不再覆盖。 */
+  /** Once the user manually picks a device in this session, default device never overrides it. */
   const manual = useRef(false)
-  /** 已自动应用过的默认设备 id（同一个 id 只应用一次）。 */
+  /** Default device ID already auto-applied (each ID is applied only once). */
   const applied = useRef<string | null>(null)
-  /** 上次看到的选中设备；只在“用户已经交互过”时把变化认定为手动选择。 */
+  /** Last observed selected device; treat a change as manual only after user interaction. */
   const lastSelected = useRef(relay.selectedDeviceId)
   const interacted = useRef(false)
 
@@ -82,7 +83,7 @@ function useDefaultDeviceSelection(relay: Relay, prefs: SettingsPrefs, enabled: 
   useEffect(() => {
     const current = relay.selectedDeviceId
     if (current === lastSelected.current) return
-    // 排除宿主自己刚应用的默认设备；其余在用户交互后发生的变化都视为手动选择。
+    // Ignore the default device just applied by host; any other change after user interaction counts as manual.
     if (current && current !== applied.current && interacted.current) manual.current = true
     lastSelected.current = current
   }, [relay.selectedDeviceId])
@@ -110,7 +111,7 @@ function useDefaultDeviceSelection(relay: Relay, prefs: SettingsPrefs, enabled: 
 }
 
 /* ------------------------------------------------------------------ */
-/* 快捷键动作                                                           */
+/* Shortcut actions                                                    */
 /* ------------------------------------------------------------------ */
 
 interface ShortcutContext {
@@ -121,7 +122,7 @@ interface ShortcutContext {
   keyboardOpen: boolean
 }
 
-/** 焦点在按钮 / 链接 / 菜单行上时，裸键（Enter / Space / Esc）归它们自己，不抢。 */
+/** When focus is on a button / link / menu item, bare keys (Enter / Space / Esc) belong to it. */
 function isInteractiveTarget(target: EventTarget | null): boolean {
   const element = target as { closest?: (selector: string) => unknown } | null
   if (!element || typeof element.closest !== "function") return false
@@ -133,7 +134,7 @@ function errorTextOf(error: unknown, fallback: string): string {
   return message || fallback
 }
 
-/** 点现有 composer 的发送钮：斜杠命令 / 草稿校验 / 发送锁都走既有实现。 */
+/** Click existing composer send button so slash commands / validation / send lock reuse the standard path. */
 function clickComposerSend(): boolean {
   if (typeof document === "undefined") return false
   const button = document.querySelector<HTMLButtonElement>(
@@ -156,7 +157,7 @@ function sendWithDeliveryMode(ctx: ShortcutContext, mode: "steer" | "follow_up")
     }
     void relay.sendText()
   }
-  // sendText 在同一 tick 里同步读 sendModeRef；下一 tick 恢复输入条原来的投递方式。
+  // sendText reads sendModeRef synchronously in this tick; restore the previous delivery mode on the next tick.
   window.setTimeout(() => relay.setSendMode(previous), 0)
   return true
 }
@@ -184,7 +185,7 @@ function insertNewlineIntoComposer(ctx: ShortcutContext): boolean {
   return true
 }
 
-/** 展开 / 折叠所有已完成思考块：有任意一个收起就全开，否则全收。 */
+/** Expand / collapse all completed thinking blocks: if any is closed, open all; otherwise close all. */
 function toggleThinkingBlocks(): boolean {
   const roots = [...document.querySelectorAll<HTMLElement>('[data-pi-part="thinking"]')]
   const triggers = roots
@@ -233,19 +234,19 @@ function cycleModel(ctx: ShortcutContext): boolean {
     .then(async (data) => {
       const rows = modelRowsOf(data, { model: relay.model, modelMeta: relay.modelMeta }).filter((row) => !row.unconfigured)
       if (!rows.length) {
-        relay.notify("当前无法读取模型列表，未切换", "warn")
+        relay.notify(t("Unable to load model list right now; not switched"), "warn")
         return
       }
       if (rows.length === 1) {
-        relay.notify("当前只有一个可用模型", "warn")
+        relay.notify(t("Only one model is available"), "warn")
         return
       }
       const current = rows.findIndex((row) => row.current)
       const next = rows[(current + 1 + rows.length) % rows.length]
       await relay.runCommand("set_model", { provider: next.provider, modelId: next.modelId })
-      relay.notify(`已切换到 ${next.name}`)
+      relay.notify(tpl`Switched to ${next.name}`)
     })
-    .catch((error: unknown) => relay.notify(`切换模型失败：${errorTextOf(error, "命令失败")}`, "warn"))
+    .catch((error: unknown) => relay.notify(tpl`Failed to switch model: ${errorTextOf(error, t("Command failed"))}`, "warn"))
   return true
 }
 
@@ -256,19 +257,19 @@ function cycleThinkingLevel(ctx: ShortcutContext): boolean {
     .then(async (data) => {
       const levels = thinkingSegmentsOf(data).map((segment) => segment.value)
       if (!levels.length) {
-        relay.notify("当前模型没有可选的思考级别", "warn")
+        relay.notify(t("No reasoning levels available for the current model"), "warn")
         return
       }
       const current = levels.indexOf(relay.thinkingLevel)
       const next = levels[(current + 1) % levels.length]
       await relay.runCommand("set_thinking_level", { level: next })
-      relay.notify(`思考级别：${next}`)
+      relay.notify(tpl`Thinking level: ${next}`)
     })
-    .catch((error: unknown) => relay.notify(`切换思考级别失败：${errorTextOf(error, "命令失败")}`, "warn"))
+    .catch((error: unknown) => relay.notify(tpl`Failed to switch thinking level: ${errorTextOf(error, t("Command failed"))}`, "warn"))
   return true
 }
 
-/** 返回 true = 这个动作确实处理了（调用方 preventDefault）；false = 交给浏览器。 */
+/** Returns true if handled (caller calls preventDefault); false delegates back to the browser. */
 function runShortcutAction(id: keyof SettingsPrefs["shortcuts"], ctx: ShortcutContext): boolean {
   const { relay, act } = ctx
   switch (id) {
@@ -330,7 +331,7 @@ function useShortcutDispatch(options: {
     latest.current = { relay, ui, act, prefs, sidebar, keyboardOpen }
   })
   const platform = useMemo(() => piPlatformOf(typeof navigator === "undefined" ? null : navigator), [])
-  /** 浏览器保留键提示：每个组合一次会话只提示一次。 */
+  /** Browser-reserved key hint: shown at most once per combo per session. */
   const hinted = useRef(new Set<string>())
 
   useEffect(() => {
@@ -354,7 +355,7 @@ function useShortcutDispatch(options: {
         platform,
       )
       if (!hit) return
-      // 设置页 / 菜单 / 弹窗 / 命令面板打开时，键盘归它们；移动端软键盘开着时裸键也归输入框。
+      // Settings / menus / dialogs / palette own the keyboard when open; bare keys also belong to the input when mobile keyboard is open.
       if (
         shortcutBlockedByOverlay({
           menu: !!current.ui.menu,
@@ -383,10 +384,10 @@ function useShortcutDispatch(options: {
 }
 
 /* ------------------------------------------------------------------ */
-/* 通知                                                                 */
+/* Notifications                                                       */
 /* ------------------------------------------------------------------ */
 
-/** 页面在不在场（与角标 / 提示音 / 应用内提醒同一口径）。 */
+/** Whether the page is away (shared definition across badge / sound / in-app notices). */
 function usePageAway(): boolean {
   const [away, setAway] = useState(pageAway)
   useEffect(() => {
@@ -420,14 +421,14 @@ function useAttentionState(relay: Relay): { waiting: number; waitingKeys: readon
     return {
       waiting: attentionWaitingCountOf(items),
       waitingKeys: waitingKeysOf(items),
-      // 等待提醒的基线：不区分当前会话、只看名册 / 账本，当前会话的实时弹窗晚一步到时也认得出是旧的
+      // Baseline for waiting notices: session-agnostic from roster/ledger so a late-arriving live dialog in the current room is recognized as stale
       knownWaitingKeys: waitingKeysOf(attentionItemsOf({ ...snapshot, currentRoomId: "", dialogs: [], uiPrompt: null })),
     }
   }, [relay.roomId, relay.rooms, relay.dialogs, relay.uiPrompt, relay.turnEnd, relay.roomTurnEnds, relay.inbox, relay.selectedDevice])
 }
 
 /* ------------------------------------------------------------------ */
-/* 宿主组件                                                             */
+/* Host component                                                      */
 /* ------------------------------------------------------------------ */
 
 function useApprovalPolicySync(relay: Relay, prefs: SettingsPrefs, enabled: boolean): void {
@@ -451,7 +452,7 @@ function useApprovalPolicySync(relay: Relay, prefs: SettingsPrefs, enabled: bool
     const allowlist = prefs.approvalUseAllowlist ? [...prefs.approvalAllowlist] : []
     void runCommand("set_approval_policy", { scope: effectiveScope, allowlist })
       .catch(() => {
-        /* 旧扩展不支持 set_approval_policy 时静默忽略 */
+        /* Silently ignore when older extensions do not support set_approval_policy */
       })
   }, [canSync, runCommand, relay.roomId, effectiveScope, allowlistKey])
 }
@@ -461,11 +462,11 @@ export interface PiSettingsHostProps {
   ui: PiUi
   act: PiUiActions
   keyboardOpen?: boolean
-  /** 消费通知偏好（标题 / 角标 / 提示音 / 应用内提醒）。默认 true。 */
+  /** Consume notification prefs (title / badge / sound / in-app notices). Default true. */
   notifications?: boolean
-  /** 消费快捷键偏好（window keydown）。默认 true。 */
+  /** Consume shortcut prefs (window keydown). Default true. */
   shortcuts?: boolean
-  /** 消费默认设备偏好（连接成功后自动选中）。默认 true。 */
+  /** Consume default device pref (auto-select after connect). Default true. */
   defaultDevice?: boolean
   children: ReactNode
 }
@@ -490,8 +491,8 @@ export function PiSettingsHost({
   useApprovalPolicySync(relay, prefs, relay.authed)
   useShortcutDispatch({ relay, ui, act, prefs, enabled: shortcuts, keyboardOpen })
 
-  // 通知四个消费者：偏好关闭时对应提醒不发；privacyMode 让标题不带会话正文。
-  // 「仅页面外」对等待角标同样生效；「总是提醒」时等待角标常驻。
+  // Four notification consumers: disabled prefs suppress notices; privacyMode keeps session text out of the title.
+  // "Only when away" also applies to waiting badge; "Always notify" keeps waiting badge visible.
   const waitingVisible = notifications ? titleWaitingCountOf(gate, notificationAwayOk(gate, away) ? waiting : 0) : 0
   usePageTitle(relay, waitingVisible, {
     completion: notifications && titleCompletionEnabled(gate),
@@ -513,8 +514,8 @@ export function PiSettingsHost({
   })
   useCompletionNotice(relay, { gate, enabled: notifications })
   useAndroidLiveUpdate(relay, notifications)
-  // 等你回答：新出现的 waiting 条目 → 应用内提醒 + 提示音（仍受开关 / 仅页面外 / 总是提醒约束）；
-  // 连上并拿到名册 / 账本后才建基线，打开页面时已挂着的不补发。
+  // Waiting notices: newly appearing waiting entries -> in-app notice + sound (still gated by toggles / only-when-away / always);
+  // build baseline only after connecting and receiving roster/ledger so items already pending at load do not fire.
   useWaitingNotice(relay, {
     gate,
     enabled: notifications,
@@ -523,7 +524,7 @@ export function PiSettingsHost({
     ready: relay.authed,
   })
 
-  // 偏好里的 appearanceTheme 变化（重置默认、导入或跨标签页同步）时同步宿主 theme。
+  // Sync host theme when prefs.appearanceTheme changes (reset, import, or cross-tab sync).
   const prevAppearanceTheme = useRef(prefs.appearanceTheme)
   useEffect(() => {
     if (prevAppearanceTheme.current === prefs.appearanceTheme) return
@@ -547,8 +548,8 @@ export function PiSettingsHost({
     }
   }, [prefs.reducedMotion])
 
-  // 外观（强调色 / 字号 / 密度 / 界面字体）同样镜像到 <html>：pi-theme.css 第 5 节按属性改令牌，
-  // portal 到 body 的菜单、侧栏、设置页一起变；默认档不写属性
+  // Mirror appearance attrs (accent / font size / density / UI font) onto <html>: pi-theme.css §5 updates tokens by attribute
+  // so portaled menus, sidebar, and settings update together; default values omit the attribute
   const { accent, fontSize, density, uiFont } = prefs
   useLayoutEffect(() => {
     const el = document.documentElement
@@ -563,7 +564,7 @@ export function PiSettingsHost({
     }
   }, [accent, fontSize, density, uiFont])
 
-  // 等宽字体与内容列宽全局生效：默认 JetBrains Mono / 860px；改档后同步到 <html> 与自定义变量
+  // Apply monospace font and content width globally: defaults are JetBrains Mono / 860px; overrides sync to <html> and CSS var
   const { monoFont, contentWidth } = prefs
   useLayoutEffect(() => {
     const el = document.documentElement

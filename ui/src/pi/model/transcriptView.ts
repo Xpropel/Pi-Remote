@@ -1,11 +1,11 @@
 /**
- * 对话流容器（TranscriptContainer，PLAN 5.4 / §7.2）用的纯函数：relay 的转录 → PiTranscript 的 props。
- * 纯函数，node --test 直接加载（相对导入带 .ts）。口径：
- * - 诚实数据（design §1.9）：时间戳缺就不写用时；思考时长只有界面层实时观测到起止时才有（observedMs），快照恢复的历史写"已思考"。
- * - 工具块上由 transcript 提升的 patch（G5）交给 diff 卡（PiToolBlock.details.patch）；write 没有 patch，diff 卡用 input.content。
- * - 默认展开（推断，和 replica 各屏一致）：回合在跑、没在等你批准 / 回答、右 pane 没开时，展开本回合的思考块和正在跑的终端卡
- *   （pane 开着时终端输出在终端视图里展开，§1.8 同一条命令只在一处展开）；失败的终端卡只在报错还要看时展开（stderr 红字看得到）：
- *   回合以出错结束，或它是回合里最后一条命令；中途失败、智能体自己绕过去的收起（见 liveExpandedOf）。
+ * Pure helpers for TranscriptContainer (PLAN 5.4 / §7.2): relay transcript -> PiTranscript props.
+ * Pure functions loaded directly by node --test (relative imports include .ts). Rules:
+ * - Honest data (design §1.9): omit duration when timestamps are missing; thinking duration exists only when start/end were observed live (observedMs), else restored snapshots show "Thought".
+ * - Promoted patch on tool blocks (G5) passes to the diff card (PiToolBlock.details.patch); write has no patch and uses input.content.
+ * - Default expansion (inferred, matching replica screens): while a turn runs with no pending approval and right pane closed, expand this turn's thinking blocks and running terminal cards
+ *   (when pane is open, terminal output expands in the terminal view, §1.8 one place per command); failed terminal cards expand only when stderr still matters:
+ *   turn ended with error, or it is the last command in the turn (earlier failures bypassed by the agent stay collapsed; see liveExpandedOf).
  */
 import { isLiveThinking, toolDisplayState, type Block, type Item } from "../../relay/transcript.ts"
 import { turnErrorOf } from "./turnError.ts"
@@ -14,6 +14,7 @@ import { abortedToolResult } from "../../chat/capsules/terminalModel.ts"
 import { assistantMarkdown } from "../../conversation/messageActionsModel.ts"
 import type { PiItem, PiSubagent, PiUserItem } from "../../components/pi/shared/types.ts"
 import type { OutboxEntry } from "./outbox.ts"
+import { translate as __piT, tpl } from "../../i18n/index.ts"
 
 type ToolBlock = Extract<Block, { kind: "tool" }>
 
@@ -23,19 +24,19 @@ function isTerminalTool(block: Block): block is ToolBlock {
   return block.kind === "tool" && TERMINAL_TOOLS.has(block.name.trim().toLowerCase())
 }
 
-/** 思考块的键（PiTranscript 的 expanded / observed 都用它）："<item.key>:<块下标>" */
+/** Key for a thinking block (used by PiTranscript expanded / observed): "<item.key>:<blockIndex>" */
 export function thinkingKey(itemKey: string, index: number): string {
   return `${itemKey}:${index}`
 }
 
 /**
- * relay 条目 → PiTranscript 的条目：工具块的 patch 放进 details.patch；思考块补上观测到的时长。
- * 没有要改的条目原样返回（同一个对象），方便部件按引用比较。
+ * relay items -> PiTranscript items: copy tool patch into details.patch; attach observed thinking duration.
+ * Unchanged items keep their original reference for cheap equality checks.
  */
 export function piItemsOf(items: readonly Item[], observedMs?: ReadonlyMap<string, number> | null): PiItem[] {
   return items.map((item): PiItem => {
-    // 压缩摘要的收据行写 design D19 的"已压缩上下文"（relay 转录层沿用旧界面的"已折叠早期对话"，分支摘要不动）
-    if (item.kind === "summary") return item.title === "已折叠早期对话" ? { ...item, title: "已压缩上下文" } : item
+    // Compaction summary receipt uses design D19 "Context compacted" (relay transcript keeps legacy "Earlier conversation collapsed"; branch summaries unchanged)
+    if (item.kind === "summary") return item.title === __piT("Earlier conversation collapsed") ? { ...item, title: __piT("Context compacted") } : item
     if (item.kind !== "assistant") return item
     let changed = false
     const blocks = item.blocks.map((block, index) => {
@@ -56,16 +57,16 @@ export function piItemsOf(items: readonly Item[], observedMs?: ReadonlyMap<strin
   })
 }
 
-/** outbox 条目里流尾要用的字段（OutboxEntry 的子集） */
+/** Subset of OutboxEntry fields needed at the tail of the stream */
 export type PiOutboxStreamEntry = Pick<OutboxEntry, "cid" | "text" | "status" | "at">
 
 /**
- * 本页 outbox（P5.6，design §1.12 / A07）→ 接在流尾的用户卡，卡下灰字"等重连后发送"（PiUserItem.outbox）。
- * - 只画还没送出去的（queued；replaying 在回放 echo 之前的一瞬也算）：转录里已经有同 cid 气泡的不重复画
- *   （回放时 useRelay 先 echo 同 cid 的气泡，之后由它显示发送中 / 送达 / 失败）。
- * - failed 不画：回放失败的气泡在转录里（红字"发送失败 · 重试"）；页面重开后结果未知的只在排队面板里（"可能已送达，先看会话"），
- *   流里不再画一张可能重复的卡。
- * 形状同画廊屏 a/reconnecting（from "remote" = 从网页发的；key 带 cid，重试换了 cid 这一行会重建）。
+ * Local outbox (P5.6, design §1.12 / A07) -> trailing user cards marked outbox (PiUserItem.outbox).
+ * - Renders only unsent entries (queued, plus replaying briefly before echo); skips any cid already echoed in transcript
+ *   (useRelay echoes the bubble with the same cid first and owns sending/delivered/failed afterward).
+ * - Skips failed: replay failures live in the transcript ("Send failed · Retry"); post-reload unknown outcomes stay in the queue panel only
+ *   to avoid showing duplicate cards in the stream.
+ * Matches gallery screen a/reconnecting (from "remote" = sent from web; key uses cid so retry rebuilds the row).
  */
 export function outboxItemsOf(outbox: readonly PiOutboxStreamEntry[], items: readonly Item[]): PiUserItem[] {
   if (outbox.length === 0) return []
@@ -79,7 +80,7 @@ export function outboxItemsOf(outbox: readonly PiOutboxStreamEntry[], items: rea
   return out
 }
 
-/** 按用户消息切回合：返回每个回合在 items 里的 [起, 止)；第一条用户消息之前的条目单独算一个回合 */
+/** Split items into turns by user message: returns [start, end) ranges; items before the first user message form their own turn */
 function turnRanges(items: readonly Item[]): [number, number][] {
   const out: [number, number][] = []
   let start = 0
@@ -93,8 +94,8 @@ function turnRanges(items: readonly Item[]): [number, number][] {
 }
 
 /**
- * pi 在跑的回合在 items 里的 [起, 止)：最后一个回合；流尾只有一条还没交到 pi 的用户消息（排队等注入 = awaiting、发送失败）的回合跳过 ——
- * 排队的消息要等前一回合的工具跑完才插进去，在那之前 pi 还在前一回合里（同 PiTranscript 的 runningTurnOf）。
+ * [start, end) range of the active pi turn: the last turn, skipping trailing turns containing only an undelivered user message (awaiting or failed) --
+ * queued messages inject only after the prior turn's tool finishes, so pi is still in the previous turn (matches PiTranscript runningTurnOf).
  */
 function activeRangeOf(items: readonly Item[]): [number, number] | undefined {
   const ranges = turnRanges(items)
@@ -111,7 +112,7 @@ function stamp(n: unknown): number | null {
   return typeof n === "number" && Number.isFinite(n) && n > 0 ? n : null
 }
 
-/** 正在跑的回合从什么时候开始：它的用户消息的时间戳；没有就用它后面第一条助手消息的开始时间；都没有返回 null（不编） */
+/** Start timestamp of the running turn: its user message timestamp, else first assistant startedAt/timestamp, else null (never fabricated) */
 export function turnStartOf(items: readonly Item[]): number | null {
   const last = activeRangeOf(items)
   if (!last) return null
@@ -125,8 +126,8 @@ export function turnStartOf(items: readonly Item[]): number | null {
 }
 
 /**
- * 运行行（PiTranscript 的 running）：回合在跑才有。waiting = 有审批卡在等你（"等你批准 / 等你回答"只在卡上表达，流末尾不放运行行，§5）。
- * since 为 null 时运行行不写用时。
+ * Running row (PiTranscript running): shown only while turn is busy. waiting = approval card pending (approval/answer state lives on the card, not in a trailing running row, §5).
+ * When since is null, the row omits elapsed time.
  */
 export function runningOf(items: readonly Item[], busy: boolean, waiting: boolean): { since: number | null; line: boolean } | null {
   if (!busy) return null
@@ -134,20 +135,20 @@ export function runningOf(items: readonly Item[], busy: boolean, waiting: boolea
 }
 
 export type PiExpandInput = {
-  /** 回合在跑（relay.busy） */
+  /** Turn is running (relay.busy) */
   running: boolean
-  /** 有审批卡在等你：不自动展开（终端卡其实停在确认框前，G6） */
+  /** Approval card pending: skip auto-expand (terminal card is paused at confirmation, G6) */
   waiting: boolean
-  /** 右 pane 开着（桌面）：主区变窄，运行中也不自动展开；终端输出这时在终端视图里展开（§1.8 同一条命令只在一处展开） */
+  /** Right pane open (desktop): narrow main column suppresses auto-expand; terminal output expands in the terminal view (§1.8) */
   paneOpen: boolean
 }
 
-/** 失败的终端卡（拒绝 / 超时 / 停止打断的只是一行灰字，不算） */
+/** Failed terminal card (denied / timeout / aborted render as muted one-line text, excluded) */
 function isFailedCard(block: Block): block is ToolBlock {
   return isTerminalTool(block) && toolDisplayState(block) === "failed" && block.outcome !== "timeout" && !abortedToolResult(block.outputText)
 }
 
-/** 回合里最后一条终端命令（不管结果）；没有返回 null */
+/** Last terminal command in the turn regardless of outcome; null if none */
 function lastCommandOf(turn: readonly Item[]): Block | null {
   for (let i = turn.length - 1; i >= 0; i--) {
     const it = turn[i]
@@ -157,7 +158,7 @@ function lastCommandOf(turn: readonly Item[]): Block | null {
   return null
 }
 
-/** 回合以出错结束：最后一条助手消息的结尾是红字出错行（停止、截断不算） */
+/** Turn ended in error: last assistant message ends with a red error line (aborted/truncated excluded) */
 function endedWithError(turn: readonly Item[]): boolean {
   for (let i = turn.length - 1; i >= 0; i--) {
     const it = turn[i]
@@ -167,9 +168,9 @@ function endedWithError(turn: readonly Item[]): boolean {
 }
 
 /**
- * 默认展开的块（工具块 id、思考块键），规则见文件头。失败的终端卡：
- * - 回合在跑：还是本回合最后一条命令时展开（报错看得到），智能体接着跑别的命令（绕过去了）就收起，只留"失败 · 退出 N"卡头；
- * - 回合结束（最近一个有回复的回合）：以出错结束时，所有失败卡展开；否则只展开失败的最后一条命令，中途失败、后面又跑了别的命令的收起。
+ * Blocks expanded by default (tool block ids, thinking keys); see file header. Failed terminal cards:
+ * - While running: expand only if still the last command in the turn; collapse once the agent runs another command after it.
+ * - After turn ends (latest turn with an assistant reply): expand all failed cards if ended in error; else expand only a failed last command.
  */
 export function liveExpandedOf(items: readonly Item[], input: PiExpandInput): string[] {
   const out: string[] = []
@@ -206,7 +207,7 @@ export function liveExpandedOf(items: readonly Item[], input: PiExpandInput): st
   return out
 }
 
-/** agent_state → subagent 行：只要排队 / 在跑、有开始时间的（没有上报就是空数组，不出现 subagent 行，D13） */
+/** agent_state -> subagent rows: only queued / running entries with a startedAt (empty when unreported, D13) */
 export function subagentsOf(agents: readonly AgentEntry[] | null | undefined): PiSubagent[] {
   if (!agents) return []
   const out: PiSubagent[] = []
@@ -218,11 +219,11 @@ export function subagentsOf(agents: readonly AgentEntry[] | null | undefined): P
   return out
 }
 
-/* ---------------- 思考时长的实时观测（observedMs，design §1.9、§7.2 conversation-streaming） ---------------- */
+/* ---------------- Live thinking-duration observation (observedMs, design §1.9, §7.2 conversation-streaming) ---------------- */
 
 /**
- * open：正在思考的块 → 开始时刻；done：已结束的块 → 观测到的时长；skip：第一次观测时已经在思考的块
- * （开头没看到，计出来会偏短，所以不计，照旧写"已思考"）。started = 这个会话已经观测过一次。
+ * open: active thinking block -> start time; done: finished block -> observed duration; skip: blocks already thinking on first observation
+ * (start unseen, so duration would be too short; keep showing "Thought"). started = observed at least once in this session.
  */
 export type PiThinkingClock = {
   readonly open: ReadonlyMap<string, number>
@@ -250,8 +251,8 @@ function liveThinkingKeys(items: readonly Item[]): Set<string> {
 }
 
 /**
- * 每次转录变化时调一次（容器在快照落地之后才开始调）：活动尾部的思考块从无到有 = 开始，不再是活动尾部 = 结束，
- * 时长 = 两次调用的时刻差。没有变化时原样返回同一个对象。
+ * Call on every transcript change (after initial snapshot lands): an active tail thinking block appearing marks start, leaving marks end,
+ * and duration = delta between calls. Returns the same reference when unchanged.
  */
 export function observeThinking(clock: PiThinkingClock, items: readonly Item[], now: number): PiThinkingClock {
   const live = liveThinkingKeys(items)
@@ -271,35 +272,35 @@ export function observeThinking(clock: PiThinkingClock, items: readonly Item[], 
     if (live.has(key)) continue
     edit()
     open!.delete(key)
-    // 时刻是秒级时钟（useNow(1000)）：不到一秒的思考起止落在同一拍时差为 0。起止都看到了就是观测到了，
-    // 至少记 1ms（显示"思考 1 秒"），不然会被 piItemsOf 的 ms > 0 当成"没有时长"写成"已思考"（design §1.9）
+    // Clock ticks every 1s (useNow(1000)): sub-second thoughts starting and ending in the same tick yield 0.
+    // Record at least 1ms since both boundaries were observed, so piItemsOf (ms > 0) does not downgrade it to "Thought" (design §1.9)
     done!.set(key, Math.max(1, now - start))
   }
   return open && done ? { ...clock, open, done } : clock
 }
 
-/* ---------------- 流顶一行（D02 补拉、未载入会话的本机记录） ---------------- */
+/* ---------------- Top-of-stream row (D02 backfill, local record for unloaded sessions) ---------------- */
 
-/** relay.history 的形状（useRelay 的 history state） */
+/** Shape of relay.history (history state in useRelay) */
 export type HistoryLike = { room: string; status: "more" | "loading" | "error" | "done"; error?: string; truncated: boolean }
 
 export type PiTopLine = { text: string; action?: "load-earlier" | "enable-identity"; actionText?: string; tone?: "muted" | "error"; spinner?: boolean }
 
 /**
- * 历史补拉的流顶行（D02，状态来自 relay.history，补拉规则不变【测试 history-backfill】）：
- * more = 更早的还在电脑上；loading = 正在拉；error = 失败可重试；done 且截断过 = 到顶了。别的房间的状态不显示。
+ * History backfill top row (D02, driven by relay.history, unchanged backfill rules [test history-backfill]):
+ * more = earlier messages remain on device; loading = fetching; error = retryable failure; done & truncated = reached start. Hidden for other rooms.
  */
 export function historyTopLineOf(history: HistoryLike | null | undefined, roomId: string | null | undefined): PiTopLine | null {
   if (!history || !roomId || history.room !== roomId) return null
   switch (history.status) {
     case "more":
-      return { text: "更早的消息还没加载", action: "load-earlier", actionText: "加载" }
+      return { text: __piT("Earlier messages haven't loaded yet"), action: "load-earlier", actionText: __piT("Load") }
     case "loading":
-      return { text: "正在加载更早的消息…", spinner: true }
+      return { text: __piT("Loading earlier messages…"), spinner: true }
     case "error":
-      return { text: "更早的消息加载失败", action: "load-earlier", actionText: "重试" }
+      return { text: __piT("Failed to load earlier messages"), action: "load-earlier", actionText: __piT("Retry") }
     case "done":
-      return history.truncated ? { text: "已到会话开头" } : null
+      return history.truncated ? { text: __piT("Reached the beginning of the session") } : null
     default:
       return null
   }
@@ -315,21 +316,21 @@ export function historyTopLineOf(history: HistoryLike | null | undefined, roomId
  * even when nothing is pending.
  */
 export function cryptoRequiredTopLineOf(): PiTopLine {
-  return { text: "这个房间已加密，当前观看端无法读取加密内容", tone: "error", action: "enable-identity", actionText: "启用观看端身份" }
+  return { text: __piT("This room is encrypted; the current viewer can't read the encrypted content"), tone: "error", action: "enable-identity", actionText: __piT("Enable viewer identity") }
 }
 
 export type PiArchiveLike = { truncated: boolean; omitted: number }
 
-/** 未载入会话（session-archived）的流顶说明：有本机记录 / 没有本机记录（只显示首条消息） */
+/** Top note for unloaded sessions (session-archived): with local record vs. none (first message only) */
 export function archiveTopLinesOf(archive: PiArchiveLike | null, deviceName: string | null | undefined): PiTopLine[] {
-  const where = deviceName ? `在 ${deviceName} 上` : ""
-  if (!archive) return [{ text: `这个会话还没载入，发第一条消息时${where}载入` }]
-  const lines: PiTopLine[] = [{ text: `这是电脑上保存的记录，发第一条消息时${where}载入` }]
-  if (archive.truncated && archive.omitted > 0) lines.push({ text: `更早的 ${archive.omitted} 条没有放进这一页` })
+  const where = deviceName ? tpl`On ${deviceName}` : ""
+  if (!archive) return [{ text: tpl`This session hasn't been loaded; it will be loaded ${where} when you send the first message` }]
+  const lines: PiTopLine[] = [{ text: tpl`This is a record saved on the computer; it will be loaded ${where} when you send the first message` }]
+  if (archive.truncated && archive.omitted > 0) lines.push({ text: tpl`The ${archive.omitted} earlier messages aren't included on this page` })
   return lines
 }
 
-/** 复制回复（PiReplyActions）：这条助手消息所在回合的全部正文（Markdown 原文，messageActionsModel 的口径，按出现顺序空行拼接） */
+/** Copy reply (PiReplyActions): full Markdown text of the assistant message's turn (messageActionsModel, joined by blank lines) */
 export function turnTextOf(items: readonly Item[], itemKey: string): string {
   const at = items.findIndex((it) => it.key === itemKey)
   if (at < 0) return ""

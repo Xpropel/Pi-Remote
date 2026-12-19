@@ -1,11 +1,11 @@
 "use strict";
 /**
- * 畸形帧：非对象 JSON、空帧、数组、二进制帧、超出 maxPayload 的帧。
- * 两条通道（local 7001 / viewer 7002）都按 relay/conn.js 的现有实现断言：
- *   - 非对象 JSON / 空文本帧 → error bad_json，不断开；
- *   - 数组是 object，未认证阶段按业务帧处理 → auth_failed + 4003；
- *   - 二进制帧（含 0 字节）→ error binary_not_allowed + 4002；
- *   - 超过 ws maxPayload → ws 层 1009 关闭，不进入业务层。
+ * Malformed frames: non-object JSON, empty frames, arrays, binary frames, and frames exceeding maxPayload.
+ * Both channels (local 7001 / viewer 7002) follow the current relay/conn.js behavior:
+ *   - non-object JSON / empty text frame -> error bad_json, keep connection open;
+ *   - array is an object, handled as a business frame before auth -> auth_failed + 4003;
+ *   - binary frame (including 0 bytes) -> error binary_not_allowed + 4002;
+ *   - exceeding ws maxPayload -> closed at the ws layer with 1009, never enters business logic.
  */
 const test = require("node:test");
 const assert = require("node:assert/strict");
@@ -38,12 +38,12 @@ function boot(overrides = {}) {
   });
 }
 
-/** err.v4 的码必须在码表里；畸形帧都不 retryable */
+/** err.v4 codes must exist in the error table; malformed frames are never retryable */
 function assertCoded(frame, code) {
   assert.equal(frame.code, code, JSON.stringify(frame));
-  assert.ok(PROTOCOL.errors[code], "码表里没有 " + code);
-  assert.equal(typeof (frame.message ?? frame.error), "string", code + " 缺文案");
-  assert.equal(frame.retryable, undefined, code + " 不应可重试");
+  assert.ok(PROTOCOL.errors[code], "Missing from error table: " + code);
+  assert.equal(typeof (frame.message ?? frame.error), "string", code + " missing message");
+  assert.equal(frame.retryable, undefined, code + " must not be retryable");
 }
 
 function withTimeout(promise, ms, what) {
@@ -51,13 +51,13 @@ function withTimeout(promise, ms, what) {
   return Promise.race([
     promise,
     new Promise((_, reject) => {
-      timer = setTimeout(() => reject(new Error("等待 " + what + " 超时")), ms);
+      timer = setTimeout(() => reject(new Error("Timed out waiting for " + what)), ms);
       timer.unref();
     }),
   ]).finally(() => clearTimeout(timer));
 }
 
-/** 收帧客户端：wait 返回第一条尚未取走且满足条件的帧 */
+/** Frame-receiving client: wait returns the first unconsumed frame matching the predicate */
 function client(port) {
   const ws = new WebSocket(`ws://127.0.0.1:${port}/`);
   const frames = [];
@@ -107,7 +107,7 @@ function client(port) {
           resolve,
           timer: setTimeout(() => {
             waiters.splice(waiters.indexOf(w), 1);
-            reject(new Error(`等待 ${what} 超时；已收到：${frames.map((f) => f.__raw || f.type).join(",")}`));
+            reject(new Error(`Timed out waiting for ${what}; received: ${frames.map((f) => f.__raw || f.type).join(",")}`));
           }, ms),
         };
         w.timer.unref();
@@ -130,7 +130,7 @@ function authToken(role) {
   return role === "local" ? LOCAL_TOKEN : VIEWER_TOKEN;
 }
 
-test("非对象 JSON / 空文本帧：bad_json，连接不断开，随后仍能认证（两条通道）", async (t) => {
+test("non-object JSON / empty text frames: bad_json, keep connection open, can still authenticate afterwards (both channels)", async (t) => {
   const relay = await boot();
   t.after(() => relay.close());
   for (const [port, role] of [[relay.localPort, "local"], [relay.viewerPort, "viewer"]]) {
@@ -138,12 +138,12 @@ test("非对象 JSON / 空文本帧：bad_json，连接不断开，随后仍能�
     t.after(() => c.close());
     await c.opened;
 
-    // JSON.parse 成功但不是对象（null 也走 !msg 分支）；空帧在 parse 时抛错
+    // Valid JSON that isn't an object (null also takes the !msg branch); empty frame throws during parse
     for (const raw of ["42", "\"hello\"", "true", "null", ""]) {
       c.sendRaw(raw);
       const err = await c.wait((f) => f.type === "error", 2000, "bad_json");
       assertCoded(err, "bad_json");
-      assert.equal(c.ws.readyState, WebSocket.OPEN, `${role} 收到坏帧 ${JSON.stringify(raw)} 后不能断开`);
+      assert.equal(c.ws.readyState, WebSocket.OPEN, `${role} must stay open after malformed frame ${JSON.stringify(raw)}`);
     }
 
     c.send({ type: "auth", role, token: authToken(role) });
@@ -152,7 +152,7 @@ test("非对象 JSON / 空文本帧：bad_json，连接不断开，随后仍能�
   }
 });
 
-test("数组是 object：未认证阶段按业务帧处理，auth_failed + 4003，不返回任何业务帧（两条通道）", async (t) => {
+test("array is an object: handled as business frame before auth, auth_failed + 4003, no business frames returned (both channels)", async (t) => {
   const relay = await boot();
   t.after(() => relay.close());
   for (const [port, role] of [[relay.localPort, "local"], [relay.viewerPort, "viewer"]]) {
@@ -163,13 +163,13 @@ test("数组是 object：未认证阶段按业务帧处理，auth_failed + 4003�
     const auth = await c.type("auth_result");
     assert.equal(auth.ok, false, role);
     assertCoded(auth, "auth_failed");
-    const closed = await withTimeout(c.closed, 3000, role + " 关闭");
+    const closed = await withTimeout(c.closed, 3000, role + " close");
     assert.equal(closed.code, 4003, role);
-    assert.deepEqual(c.frames.map((f) => f.type), ["auth_result"], role + " 未认证帧不能产生业务响应");
+    assert.deepEqual(c.frames.map((f) => f.type), ["auth_result"], role + " unauthenticated frame must not produce business replies");
   }
 });
 
-test("二进制帧（含 0 字节）：binary_not_allowed + 4002（两条通道）", async (t) => {
+test("binary frames (including 0 bytes): binary_not_allowed + 4002 (both channels)", async (t) => {
   const relay = await boot();
   t.after(() => relay.close());
   for (const [port, role] of [[relay.localPort, "local"], [relay.viewerPort, "viewer"]]) {
@@ -180,15 +180,15 @@ test("二进制帧（含 0 字节）：binary_not_allowed + 4002（两条通道�
       c.ws.send(payload);
       const err = await c.type("error");
       assertCoded(err, "binary_not_allowed");
-      const closed = await withTimeout(c.closed, 3000, role + " 关闭");
-      assert.equal(closed.code, 4002, role + " 二进制帧应立即断开");
-      assert.deepEqual(c.frames.map((f) => f.type), ["error"], role + " 二进制帧不能进入业务层");
+      const closed = await withTimeout(c.closed, 3000, role + " close");
+      assert.equal(closed.code, 4002, role + " binary frame must close immediately");
+      assert.deepEqual(c.frames.map((f) => f.type), ["error"], role + " binary frame must not enter business layer");
     }
   }
 });
 
-test("超过 maxPayload 的帧：ws 层以 1009 关闭，不产生错误/业务帧（两条通道）", async (t) => {
-  // 用配置项把上限压小，避免测试构造 16MB 的 local 帧；被测的是 WebSocketServer.maxPayload 这条机制
+test("frames exceeding maxPayload: ws layer closes with 1009, no error/business frames (both channels)", async (t) => {
+  // Lower the limit via config to avoid building a 16MB local frame; this tests WebSocketServer.maxPayload
   const relay = await boot({ maxPayloadBytes: 2048, localMaxPayloadBytes: 2048 });
   t.after(() => relay.close());
   const huge = JSON.stringify({ type: "event", room: "r", pad: "x".repeat(8192) });
@@ -197,13 +197,13 @@ test("超过 maxPayload 的帧：ws 层以 1009 关闭，不产生错误/业务�
     t.after(() => c.close());
     await c.opened;
     c.sendRaw(huge);
-    const closed = await withTimeout(c.closed, 3000, role + " 超限关闭");
-    assert.equal(closed.code, 1009, role + " 超限帧应由 ws 以 1009 关闭");
-    assert.deepEqual(c.frames, [], role + " 超限帧不该收到 bad_json/业务帧");
+    const closed = await withTimeout(c.closed, 3000, role + " oversize close");
+    assert.equal(closed.code, 1009, role + " oversize frame must be closed by ws with 1009");
+    assert.deepEqual(c.frames, [], role + " oversize frame must not receive bad_json/business frames");
   }
 });
 
-test("已认证后的空帧/非对象帧仍然只报 bad_json，连接继续可用（两条通道）", async (t) => {
+test("empty/non-object frames after auth still only return bad_json and keep connection usable (both channels)", async (t) => {
   const relay = await boot();
   t.after(() => relay.close());
   const local = client(relay.localPort);
@@ -228,7 +228,7 @@ test("已认证后的空帧/非对象帧仍然只报 bad_json，连接继续可�
     assert.equal(c.ws.readyState, WebSocket.OPEN);
   }
 
-  // 坏帧没有把连接踢掉：认证后的正常帧照常工作
+  // Bad frames did not drop the connection: normal authenticated frames still work
   viewer.send({ type: "list_rooms" });
   assert.ok(Array.isArray((await viewer.type("room_list")).rooms));
   local.send({ type: "room_register", room: { id: "room-after-bad-json", label: "t", cwd: "/tmp", epoch: 1, instance: "inst-a" } });

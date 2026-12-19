@@ -1,70 +1,71 @@
-/** 设备名册 / 会话清单的纯逻辑（不依赖 React）。契约见 DOC/50 与 DOC/40。 */
-// test/*.test.mjs 用 node 直接跑 .ts 源文件，相对导入必须带扩展名
+/** Pure logic for device roster / session manifest (no React). Contract in DOC/50 and DOC/40. */
+// test/*.test.mjs runs .ts sources directly in Node, so relative imports must include extensions
 import { sessionTitleOf } from "./titleText.ts"
 import { localizeServerMessage } from "../i18n/serverMessages.ts"
+import { t, tpl } from "../i18n/index.ts"
 
-export const UNREGISTERED_DEVICE_ID = /* i18n-ignore: relay device identifier */ "未登记设备"
+export const UNREGISTERED_DEVICE_ID = "Unregistered device"
 
 export const SESSION_ONLINE_WATCH_MS = 60_000
 /**
- * harness_start 等 relay 受理回执的上限：relay 默认 harnessStartTimeoutMs=10s，再留 5s 余量。
- * 受理后按 relay 回执里的 timeoutMs + 余量计时（relay 配置是唯一口径），前端不会和 relay 同一刻各判一次超时。
+ * Cap for harness_start waiting on relay ack: relay default harnessStartTimeoutMs=10s plus 5s buffer.
+ * After ack, time out on relay's timeoutMs + buffer (single source of truth) so frontend and relay don't race.
  */
 export const HARNESS_START_TIMEOUT_MS = 15_000
-/** 覆盖 relay 对 switch/new/fork/clone 的 30s，再留 5s 余量。16s 会在命令还在跑时判失败并触发第二次真实切换。 */
+/** Covers relay's 30s for switch/new/fork/clone plus 5s buffer. 16s would falsely fail mid-command and trigger a second real switch. */
 export const DEVICE_COMMAND_TIMEOUT_MS = 35_000
 export const GET_SESSIONS_TIMEOUT_MS = 10_000
-/** 配对码有效期（protocol/v4.json limits.pairCodeTtlMs）：relay 没回 expiresAt 时按它倒计时 */
+/** Pairing code TTL (protocol/v4.json limits.pairCodeTtlMs): fallback countdown when relay omits expiresAt */
 export const PAIR_CODE_TTL_MS = 600_000
 
 export const COPY = {
-  deviceOffline: "设备未连接：先在电脑上打开 attach 窗口",
-  deviceOfflineBanner: "这台设备未连接——在电脑上打开 attach 窗口后可操作",
-  noActive: "这台设备没有在跑的会话：在左侧点选一个会话，发送第一条消息时载入；或新建会话",
-  sessionNotFound: "这台设备上没有这个会话（可能已删除）",
-  cwdNotAllowed: "该目录不在这台设备的允许列表里",
-  noDevice: "这台设备从未连接过",
-  requestTimeout: "本机没有回应，请重试",
-  watchTimeout: "已通知本机启动，但会话还没上线——请到电脑上看终端",
-  truncated: "仅显示最近 200 个会话",
-  composerOffline: "这台设备未连接，先在电脑上打开 attach 窗口",
-  composerIdle: "在左侧点选一个会话，发送第一条消息时载入；或新建会话",
-  composerPickDevice: "先选一台设备",
-  composerDefault: "给这个会话发一条消息，/ 选择命令",
-  composerLinkDown: "还没连上服务器，连上后再发",
-  snapshotPending: "正在从本机拉取会话…",
-  roomDown: "这个会话已结束：本机 pi 没在跑。历史还可以看，消息送不出去。",
-  pairExpired: "配对码已过期，请重新生成",
-  pairHint: "配对码 10 分钟内有效，只能用一次。配对成功后按提示重启 pi。",
-  revokeExplain: "撤销后这台设备的令牌立即作废，它的窗口和扩展会断开，要重新配对才能再连。",
-  pairDone: "请在那台电脑上重启 pi；再在 Pi-Remote 目录运行 deploy/attach.sh（Windows：deploy\\attach.cmd）打开连接窗口，设备才会变成已连接。",
+  deviceOffline: t("Device not connected: open the attach window on your computer first"),
+  deviceOfflineBanner: t("This device isn't connected—open the attach window on your computer to use it"),
+  noActive: t("No running sessions on this device: select a session on the left to load it when you send the first message, or create a new session"),
+  sessionNotFound: t("This session isn't on this device (it may have been deleted)"),
+  cwdNotAllowed: t("This directory isn't on this device's allowlist"),
+  noDevice: t("This device has never connected"),
+  requestTimeout: t("No response from local device; please try again"),
+  watchTimeout: t("Notified local device to start, but the session isn't online yet—check the terminal on your computer"),
+  truncated: t("Showing only the 200 most recent sessions"),
+  composerOffline: t("This device isn't connected. First, open the attach window on your computer"),
+  composerIdle: t("Select a session on the left to load it when you send the first message, or create a new session"),
+  composerPickDevice: t("Select a device first"),
+  composerDefault: t("Send a message to this session, or / to select a command"),
+  composerLinkDown: t("Not connected to the server yet. Connect before sending"),
+  snapshotPending: t("Loading sessions from local device…"),
+  roomDown: t("This session has ended: local pi isn't running. You can still view history, but can't send messages."),
+  pairExpired: t("Pairing code expired. Please generate a new one"),
+  pairHint: t("Pairing codes are valid for 10 minutes and can only be used once. After pairing, restart pi as prompted."),
+  revokeExplain: t("Revoking this device immediately invalidates its token and disconnects its windows and extensions. It must be paired again to reconnect."),
+  pairDone: t("Restart pi on that computer, then run deploy/attach.sh in the Pi-Remote directory (Windows: deploy\\attach.cmd) to open the connection window and bring the device online."),
 } as const
 
-/** 管理员令牌只存这台浏览器：不参与 viewer 认证，也不回显到状态/日志/URL。 */
+/** Admin token is stored in this browser only: excluded from viewer auth and never echoed to state/logs/URLs. */
 export const ADMIN_TOKEN_STORAGE_KEY = "pi_remote_admin_token"
 
 export const ADMIN_TOKEN_COPY = {
-  label: "管理员令牌",
-  hint: "只保存在本机浏览器，不会同步到其他设备。",
-  required: "需要管理员令牌才能生成配对码或撤销设备",
-  invalid: "管理员令牌不正确/未配置",
+  label: t("Admin token"),
+  hint: t("Stored only in this local browser; it won't sync to other devices."),
+  required: t("An admin token is required to generate pairing codes or revoke devices"),
+  invalid: t("Admin token is incorrect/not configured"),
 } as const
 
-/** 经 Cloudflare 隧道打开页面时的提示文案（免服务器模式 §4.3）。 */
+/** Banner copy when opened over a Cloudflare tunnel (serverless mode §4.3). */
 export const TUNNEL_COPY = {
-  badge: "经 Cloudflare 隧道连接",
+  badge: t("Connected through a Cloudflare tunnel"),
 } as const
 
 /**
- * 当前页面是否经 Cloudflare quick tunnel 打开：quick tunnel 的网址恒为
- * https://<随机词>.trycloudflare.com，hostname 以 .trycloudflare.com 结尾即是。
- * 纯前端判定、零后端改动；裸 trycloudflare.com（无子域）不算，仿冒后缀也不算。
+ * Whether the current page is loaded via a Cloudflare quick tunnel: quick tunnel URLs are always
+ * https://<random>.trycloudflare.com, so hostname ending in .trycloudflare.com matches.
+ * Pure frontend check, zero backend change; excludes bare trycloudflare.com and spoofed suffixes.
  */
 export function isViaTunnelHostname(hostname: string): boolean {
   return typeof hostname === "string" && hostname.toLowerCase().endsWith(".trycloudflare.com")
 }
 
-/** 输入框非空才允许管理操作；只做本地判断，正确与否以 relay 的 admin_required 为准。 */
+/** Enable admin actions when input is non-empty; local check only -- relay admin_required is authoritative. */
 export function adminTokenReady(token: string): boolean {
   return token.trim().length > 0
 }
@@ -87,12 +88,12 @@ export class RelayError extends Error {
   }
 }
 
-/** 观看端名册读取被拒：relay 带了错误码就保留成 RelayError（设置页先按码判断「仅管理员可见」），没带码才只剩文案。 */
+/** Viewer roster read rejected: preserve RelayError when relay supplied an error code (Settings checks code for "admin only"), else message only. */
 export function viewerListRefusal(reason: string, code?: unknown): Error {
   return typeof code === "string" && code ? new RelayError(code, reason) : new Error(reason)
 }
 
-/** room.dialogs（P9 A）房间等待摘要里的一条未决 dialog：只带聚合所需字段，不带 options/message/prefill 正文。 */
+/** room.dialogs (P9 A) single pending dialog summary: carries aggregation fields only, no options/message/prefill body. */
 export type RoomWaiting = {
   dialogId: string
   kind: string
@@ -104,21 +105,21 @@ export type RoomWaiting = {
   titleEnc?: string
   startedAt: number
   timeout?: number
-  /** 这个网页能不能直接答（relay 按 dialog.respond cap 决定带不带；旧 relay 不带）。 */
+  /** Whether this web client can respond directly (set by relay per dialog.respond cap; omitted by old relays). */
   answerable?: boolean
 }
 
-/** room.dialogs（P9 A）旧的单槽 ui_prompt 兜底摘要：只在 waiting 为空时有意义。 */
+/** room.dialogs (P9 A) legacy single-slot ui_prompt fallback summary: meaningful only when waiting is empty. */
 export type RoomWaitingPrompt = { kind: string; title: string; at: number; titleEnc?: string }
 
 /**
- * room.activity（设计 D §2.3）房间最近事件摘要：relay 只记白名单事件类型与
- * toolName 工具名元数据（不带任何正文/参数）；回合落定后 relay 清空（null）。
- * 旧 relay 不下发（字段缺失）；UI 据它生成 busy 中的状态短语。
+ * room.activity (design D §2.3) latest room event summary: relay records allowlisted event types and
+ * toolName metadata only (no body/args); cleared to null when turn settles.
+ * Omitted by old relays; UI turns it into busy status phrasing.
  */
 export type RoomLastEvent = { type: string; toolName?: string; at: number }
 
-/** room_list 房间条目里等待摘要的上限（协议 limits.dialogSlotsMax = 8）。 */
+/** Max pending summaries per room_list entry (protocol limits.dialogSlotsMax = 8). */
 export const ROOM_WAITING_MAX = 8
 
 /** (b+) sealed summary titles are bare ct strings capped by the
@@ -142,17 +143,17 @@ export function parseEncReason(raw: unknown): RoomEncReason | undefined {
   return typeof raw === "string" && ROOM_ENC_REASONS.has(raw) ? (raw as RoomEncReason) : undefined
 }
 
-/** 会话行徽标文案（阶段 4 设计 §2.5 状态表，逐字定版）。 */
+/** Session row badge copy (phase 4 design §2.5 status table, locked verbatim). */
 export const ENC_REASON_LABELS: Record<RoomEncReason, string> = {
-  sealed: "已加密",
-  host_keyless: "未加密（设备未启用密钥）",
-  awaiting_key: "未加密（等内容钥/待迁移）",
-  no_source: "未加密（本机历史缺失）",
-  orphan: "未加密（设备已离线）",
+  sealed: t("Encrypted"),
+  host_keyless: t("Unencrypted (device encryption not enabled)"),
+  awaiting_key: t("Unencrypted (waiting for content key/pending migration)"),
+  no_source: t("Unencrypted (local history missing)"),
+  orphan: t("Unencrypted (device offline)"),
 }
 
-/** 旧 relay / 无法判定时的缺省徽标（阶段 4 设计 §2.5 缺省行：维持现标签）。 */
-export const ENC_FALLBACK_LABEL = "未加密（旧设备）"
+/** Fallback badge for old relays / indeterminate states (phase 4 design §2.5 default row: keep current label). */
+export const ENC_FALLBACK_LABEL = t("Unencrypted (legacy device)")
 
 /**
  * The session-row encryption badge text. null = no badge at all (the relay
@@ -170,11 +171,11 @@ export function encBadgeLabelOf(enc: boolean | undefined, encReason: RoomEncReas
 
 export type RoomInfo = {
   id: string
-  /** 扩展注册的房间标签。旧扩展在会话未命名时填的是设备标签（PI_REMOTE_LABEL），所以不作标题素材（见 sessionTitleOf） */
+  /** Room label registered by extension. Old extensions filled device label (PI_REMOTE_LABEL) when unnamed, so excluded as title source (see sessionTitleOf). */
   label: string | null
-  /** 会话自定义名（session_info.name），没有就是 null */
+  /** Custom session name (session_info.name), or null */
   name?: string | null
-  /** 会话首条用户消息，pi 未命名会话的默认标题 */
+  /** First user message of the session; default title for unnamed pi sessions */
   firstMessage?: string | null
   /**
    * Crypto Phase 3 (design 4.1/7): the firstMessage preview arrived as an
@@ -213,17 +214,17 @@ export type RoomInfo = {
   online: boolean
   busy: boolean
   viewers: number
-  /** 房间最近活动时间（relay 内存态）。同 cwd 多房间时据此挑最新的；旧 relay 不下发时为 0 */
+  /** Room last-activity timestamp (relay in-memory). Breaks ties across same-cwd rooms; 0 on old relays */
   lastActivity: number
   /**
-   * 最近一次有意义的 pi 事件时刻（回合/消息/工具/压缩/弹窗）；与 lastActivity 不同，
-   * 不随观看、命令、注册、断线刷新。0 = relay 启动后还没见过事件；缺失 = 旧 relay。
-   * 时间列与状态行都经 roomActivityAt 取它。
+   * Timestamp of last meaningful pi event (turn/message/tool/compaction/dialog); unlike lastActivity,
+   * not bumped by viewer join, commands, registration, or disconnect. 0 = none seen since relay start; absent = old relay.
+   * Both time column and status line read it via roomActivityAt.
    */
   eventAt?: number
-  /** 最近一轮是用户停止的（新 relay 只在成立时带）：重连/后到的端不把它补报成完成或出错 */
+  /** Last turn was aborted by user (sent by new relays only when true): reconnect/late viewers won't report it as done or error */
   turnStopped?: boolean
-  /** 扩展注册时报的 pi 版本（旧扩展 / 旧 relay 不带） */
+  /** pi version reported by extension on register (omitted by old extensions / old relays) */
   piVersion?: string
   /**
    * Room creation time (ms epoch), immutable for the life of the room
@@ -235,11 +236,11 @@ export type RoomInfo = {
   createdAt?: number
   accountId?: string
   deviceId?: string
-  /** P9 A：这个房间的未决 dialog 摘要（旧 relay 不带；离线房间恒为空数组） */
+  /** P9 A: pending dialog summaries for this room (omitted by old relays; [] when offline) */
   waiting?: RoomWaiting[]
-  /** P9 A：旧的单槽 ui_prompt 兜底（旧 relay 不带；离线房间恒为 null） */
+  /** P9 A: legacy single-slot ui_prompt fallback (omitted by old relays; null when offline) */
   waitingPrompt?: RoomWaitingPrompt | null
-  /** 设计 D §2.3：最近事件摘要（旧 relay 不带；无事件/已落定时为 null） */
+  /** Design D §2.3: latest event summary (omitted by old relays; null when idle/none) */
   lastEvent?: RoomLastEvent | null
 }
 
@@ -250,38 +251,38 @@ export type Device = {
   platform: string
   online: boolean
   projects: string[]
-  /** P9 C：允许浏览的目录（device_register.device.browse.roots，relay 原样下发）。没开启浏览、旧 attach 或离线时为 [] */
+  /** P9 C: browsable root directories (device_register.device.browse.roots, forwarded verbatim). [] when disabled, old attach, or offline */
   browseRoots: string[]
   lastAttachAt: number | null
-  /** 首次登记（第一次连接）时间；老 relay / 老索引没有该字段时为 null，排序回退 lastAttachAt */
+  /** First registration timestamp; null on old relays / old indexes (falls back to lastAttachAt for sorting) */
   firstSeenAt: number | null
-  /** 连接窗口到期时间（relay 在窗口在线时下发；离线或旧 relay 为 null） */
+  /** Connection window expiry timestamp (sent while window is online; null when offline or old relay) */
   windowExpiresAt: number | null
-  /** 当前在线连接的鉴权方式（v4 device.token）：token = 设备令牌，legacy = 旧的共享 localToken；离线或旧 relay 为 null */
+  /** Auth mode of current online connection (v4 device.token): token = device token, legacy = shared localToken; null when offline or old relay */
   auth: "token" | "legacy" | null
-  /** 有没有有效的设备令牌（配过对且没被撤销） */
+  /** Whether a valid device token exists (paired and not revoked) */
   paired: boolean
   /**
-   * 设备 ↔ relay 的心跳 RTT（毫秒；relay 用 ping/pong 实测后平滑，下发整数）。
-   * 只有在线且已经开始心跳、有 pong 样本时才有值；离线 / 刚连上还没样本 / 旧 relay 为 null。
-   * 页面据此显示「延迟 38ms」或「延迟 —」，不拿当前设备或上次连接的值外推。
+   * Device <-> relay heartbeat RTT (ms; smoothed integer from relay ping/pong measurements).
+   * Populated only when online with at least one pong sample; null when offline, freshly connected, or old relay.
+   * UI displays "Latency 38ms" or "Latency —" without extrapolating from another device or prior connection.
    */
   latencyMs: number | null
   /**
    * Whether any pi bridge (extension) of this device is currently connected
    * and authenticated at the relay. `online` alone only proves the attach
    * window is connected; online && !bridgeOnline is the degraded state the
-   * device list renders as 「仅远程窗口在线」. Optional for hand-written
+   * device list renders as "remote window only". Optional for hand-written
    * literals; the roster mapper defaults it to true when an old relay does
    * not send the field, so old relays never trigger a false degraded badge.
    */
   bridgeOnline?: boolean
   /**
-   * P9 B：这台设备在线连接声明的文件类能力（session.files / fs.browse 的交集；离线或旧 relay 为 []）。
-   * 可选是为了兼容手写字面量（画廊 fixture 等）；业务读法统一 `device.features ?? []`。
+   * P9 B: file capabilities declared by this device's online connection (intersection of session.files / fs.browse; [] when offline or old relay).
+   * Optional for compatibility with hand-written literals (gallery fixtures, etc.); always read via `device.features ?? []`.
    */
   features?: string[]
-  /** P9 B：设备 PATH 里有没有 trash 命令（决定删除确认文案能不能说"移到废纸篓"）；缺省 false。 */
+  /** P9 B: whether device PATH includes a trash command (decides whether delete confirm may say "move to trash"); default false. */
   trash?: boolean
 }
 
@@ -305,11 +306,11 @@ export type SessionEntry = {
   active: boolean
   online: boolean
   deleted?: boolean
-  /** fork 父会话的文件路径（文件头 parentSession，扩展/relay 透传）；非 fork 会话为 null。 */
+  /** File path of fork parent session (header parentSession, forwarded by extension/relay); null for non-fork sessions. */
   parentSession?: string | null
-  /** 会话活动分支最后使用的模型（来自 session_manifest / session_archive）。 */
+  /** Last model used on the session's active branch (from session_manifest / session_archive). */
   lastModel?: SessionLastModel
-  /** 会话活动分支最后使用的思考等级。 */
+  /** Last thinking level used on the session's active branch. */
   lastThinkingLevel?: string
 }
 
@@ -330,22 +331,22 @@ export type ListedSession = {
   viewers: number
   messageCount: number
   updatedAt: number
-  /** 设备已连接且这是活动会话时才能订阅打开正文 */
+  /** Can subscribe to open body only when device is connected and this is an active session */
   openable: boolean
   /** Crypto Phase 3: the backing room's encryption flag (RoomInfo.enc); undefined when there is no room or the relay did not say. */
   enc?: boolean
   /** Crypto Phase 4 T-1: the backing room's plaintext reason (RoomInfo.encReason); undefined when the relay did not say. */
   encReason?: RoomEncReason
-  /** fork 谱系呈现（R3-3 第 3 项）：merge 时按父路径在同设备清单内解析——
-   *  "源自 <父会话当前名>"；父已不在清单 → "源会话已删除"；非 fork 行不带此字段、不占位。 */
+  /** Fork lineage display (R3-3 item 3): resolved during merge against same-device manifest by parent path --
+   *  "From <parent current name>"; parent missing from manifest -> "Source session deleted"; omitted on non-fork rows. */
   parentLabel?: string
   /** The backing live room's creation time (RoomInfo.createdAt); only
    *  room-backed rows carry it. Display only (live-row title
    *  disambiguation in mergeDeviceSessions). */
   createdAt?: number
-  /** 会话最后使用的模型（用于打开已有会话时立即回填，不留空）。 */
+  /** Last model used by session (backfills immediately on open without leaving empty). */
   lastModel?: SessionLastModel
-  /** 会话最后使用的思考等级。 */
+  /** Last thinking level used by session. */
   lastThinkingLevel?: string
 }
 
@@ -361,34 +362,34 @@ export function isUnknownType(error: unknown): boolean {
   return errorCode(error) === "unknown_type"
 }
 
-/** 错误码 → 统一文案。没有码时用服务端原文。 */
+/** Error code -> unified copy. Uses raw server message when code is absent. */
 export function deviceErrorText(error: unknown): string {
   const code = errorCode(error)
   const message = error instanceof Error ? error.message : ""
   if (code === "spawn_failed") {
-    const reason = message && message !== "失败" ? localizeServerMessage(message) : "未知原因"
-    const localizedPrefix = "本机启动失败"
-    const rawPrefix = /* i18n-ignore: server-origin prefix */ "本机启动失败"
+    const reason = message && message !== t("Failed") ? localizeServerMessage(message) : t("Unknown reason")
+    const localizedPrefix = t("Failed to start local device")
+    const rawPrefix = "Local launch failed"
     const hasPrefix = reason.toLowerCase().startsWith(localizedPrefix.toLowerCase()) || reason.startsWith(rawPrefix)
-    return hasPrefix ? reason : `本机启动失败：${reason}`
+    return hasPrefix ? reason : tpl`Failed to start local device: ${reason}`
   }
   if (code && CODE_COPY[code]) return CODE_COPY[code]
-  return message ? localizeServerMessage(message) : "失败"
+  return message ? localizeServerMessage(message) : t("Failed")
 }
 
-/** 管理操作失败：admin_required 统一成可读文案，不区分“没配置”还是“令牌错了”。 */
+/** Admin action failed: map admin_required to unified readable copy without distinguishing "unset" vs "wrong token". */
 export function adminTokenErrorText(error: unknown): string {
   if (errorCode(error) === "admin_required") return ADMIN_TOKEN_COPY.invalid
   return deviceErrorText(error)
 }
 
-/** 配对码展示成 XXXX-XXXX（DOC/71 §4.1）；relay 给的码带不带分隔符都规整成同一种 */
+/** Format pairing code as XXXX-XXXX (DOC/71 §4.1); normalizes with or without dash from relay. */
 export function formatPairCode(code: string): string {
   const raw = code.replace(/[^0-9A-Za-z]/g, "").toUpperCase()
   return raw.length === 8 ? `${raw.slice(0, 4)}-${raw.slice(4)}` : raw
 }
 
-/** 在要添加的电脑上执行的配对命令（DOC/71 §4.1）：macOS 和 Linux 共用 attach.sh */
+/** Pairing command run on the target computer (DOC/71 §4.1): macOS and Linux share attach.sh */
 export function pairCommands(code: string): { platform: "windows" | "unix"; label: string; command: string }[] {
   const shown = formatPairCode(code)
   return [
@@ -397,58 +398,58 @@ export function pairCommands(code: string): { platform: "windows" | "unix"; labe
   ]
 }
 
-/** 生成配对码那一刻名册里各设备是否已配对，用来认出这次配上的是哪台 */
+/** Snapshot of each device's paired flag when generating a pairing code, to identify the newly paired device */
 export function pairBaseline(devices: Pick<Device, "id" | "paired">[]): Record<string, boolean> {
   return Object.fromEntries(devices.map((device) => [device.id, device.paired]))
 }
 
-/** 生成配对码之后新配上的设备：名册里新出现的已配对设备，或原来未配对、现在已配对的设备。
- *  已配对的设备重新配对时 paired 一直是 true，认不出来 */
+/** Newly paired device after generating a code: a newly appearing paired device or one transitioning from unpaired to paired.
+ *  Re-pairing an already paired device keeps paired=true so cannot be detected here */
 export function newlyPaired<T extends Pick<Device, "id" | "paired">>(baseline: Record<string, boolean>, devices: T[]): T | null {
   return devices.find((device) => device.paired && baseline[device.id] !== true) ?? null
 }
 
-/** 配对码剩余时间 m:ss */
+/** Pairing code remaining time m:ss */
 export function pairRemainText(ms: number): string {
   const total = Math.max(0, Math.ceil(ms / 1000))
   return `${Math.floor(total / 60)}:${String(total % 60).padStart(2, "0")}`
 }
 
-/** attach 连接窗口剩余：11:32（不到 1 小时带秒），到期返回“已到期” */
+/** attach connection window remaining: 11:32 (with seconds under 1 hour), returns "Expired" when elapsed */
 export function windowRemainText(ms: number): string {
   const total = Math.max(0, Math.floor(ms / 1000))
-  if (total <= 0) return "已到期"
+  if (total <= 0) return t("Expired")
   const h = Math.floor(total / 3600)
   const m = Math.floor((total % 3600) / 60)
   return h > 0 ? `${h}:${String(m).padStart(2, "0")}` : `${m}:${String(total % 60).padStart(2, "0")}`
 }
 
-/** 会话/设备时间的人话：刚刚 / N 分钟前 / N 小时前 / N 天前 / M 月 D 日 */
+/** Human-readable session/device time: just now / N min ago / N hr ago / N days ago / M/D */
 export function relativeTime(ts: number | null | undefined, now = Date.now()): string {
   const at = Number(ts) || 0
   if (!at) return ""
   const diff = now - at
-  if (diff < 60_000) return "刚刚"
-  if (diff < 3600_000) return `${Math.floor(diff / 60_000)} 分钟前`
-  if (diff < 86_400_000) return `${Math.floor(diff / 3_600_000)} 小时前`
-  if (diff < 7 * 86_400_000) return `${Math.floor(diff / 86_400_000)} 天前`
+  if (diff < 60_000) return t("Just now")
+  if (diff < 3600_000) return tpl`${Math.floor(diff / 60_000)} minutes ago`
+  if (diff < 86_400_000) return tpl`${Math.floor(diff / 3_600_000)} hours ago`
+  if (diff < 7 * 86_400_000) return tpl`${Math.floor(diff / 86_400_000)} days ago`
   const d = new Date(at)
-  return `${d.getMonth() + 1} 月 ${d.getDate()} 日`
+  return tpl`${d.getMonth() + 1}/${d.getDate()}`
 }
 
-/** 名册里的鉴权状态（只在 relay 有 device.token 能力时展示：旧 relay 没有这两个字段） */
+/** Auth status in roster (shown only when relay supports device.token; old relays omit both fields) */
 export function deviceAuthState(device: Pick<Device, "auth" | "paired">): { text: string; tone: "ok" | "warn" | "muted" } {
-  if (device.auth === "legacy") return device.paired ? { text: "已配对，但还在用旧令牌连接（重启 pi 后生效）", tone: "warn" } : { text: "旧令牌连接，未配对", tone: "warn" }
-  if (device.paired) return { text: "已配对", tone: "ok" }
-  return { text: "未配对", tone: "muted" }
+  if (device.auth === "legacy") return device.paired ? { text: t("Paired, but still connecting with the old token (takes effect after restarting pi)"), tone: "warn" } : { text: t("Connected with old token; not paired"), tone: "warn" }
+  if (device.paired) return { text: t("Paired"), tone: "ok" }
+  return { text: t("Not paired"), tone: "muted" }
 }
 
-/** 有令牌可作废、或正用令牌连着的设备才能撤销；未登记设备（旧扩展）没有身份可撤 */
+/** Only devices with a revocable token or currently connected via token can be revoked; unregistered legacy devices have no identity */
 export function canRevoke(device: Pick<Device, "id" | "auth" | "paired">): boolean {
   return device.id !== UNREGISTERED_DEVICE_ID && (device.paired || device.auth === "token")
 }
 
-/** 设备平台展示名。relay 已把 darwin / win32 归一成 macos / windows，这里也兼容老数据。 */
+/** Device platform display name. relay normalizes darwin / win32 to macos / windows; tolerates legacy values too. */
 export function platformLabel(platform: string | null | undefined): string {
   const key = (platform || "").trim().toLowerCase()
   if (key === "windows" || key === "win32") return "Windows"
@@ -457,7 +458,7 @@ export function platformLabel(platform: string | null | undefined): string {
   return (platform || "").trim()
 }
 
-/** 名册生效时才走设备门控。没有 devices 字段、或名册是空的但房间还在时，退回原来的房间列表。 */
+/** Apply device gating only when roster is active. Without devices field, or if roster is empty while rooms remain, fall back to room list. */
 export function rosterActive(input: { deviceMode?: boolean; devices?: { id: string }[]; rooms?: { id: string }[] }): boolean {
   if (!input.deviceMode) return false
   if (input.devices && input.devices.length > 0) return true
@@ -465,7 +466,7 @@ export function rosterActive(input: { deviceMode?: boolean; devices?: { id: stri
 }
 
 type GateInput = {
-  /** 和 relay 的连接已鉴权；断线重连期间发不出去，命令通道会直接报 offline */
+  /** Connection to relay is authenticated; commands cannot send during reconnect and fail with offline */
   authed?: boolean
   deviceMode?: boolean
   devices?: Device[]
@@ -475,14 +476,14 @@ type GateInput = {
   roomId?: string
 }
 
-/** canType 管输入框，canSend 管发送：断线重连期间照样能打字（手机上禁用输入框会把键盘收起），只是发不出去 */
+/** canType controls input, canSend controls send: keep typing enabled while reconnecting (disabling collapses mobile keyboard), just block send */
 export function composerGate(input: GateInput): { canSend: boolean; canType: boolean; placeholder: string } {
   const gate = sessionGate(input)
   if (input.authed === false) return { canSend: false, canType: gate.canSend, placeholder: COPY.composerLinkDown }
   return { ...gate, canType: gate.canSend }
 }
 
-/** 这条设备上真正要敲的 attach 命令：Mac/Linux 是 deploy/attach.sh，Windows 是 deploy\attach.cmd */
+/** Exact attach command to run on this device: deploy/attach.sh on Mac/Linux, deploy\attach.cmd on Windows */
 export function attachCommand(platform?: string | null): string {
   return platform === "windows" || platform === "win32" ? "deploy\\attach.cmd" : "deploy/attach.sh"
 }
@@ -493,18 +494,18 @@ function sessionGate(input: GateInput): { canSend: boolean; placeholder: string 
   }
   const device = (input.devices || []).find((item) => item.id === input.selectedDeviceId) || null
   if (!device) return { canSend: false, placeholder: COPY.composerPickDevice }
-  if (!device.online) return { canSend: false, placeholder: `这台设备未连接：在电脑上运行 ${attachCommand(device.platform)}` }
+  if (!device.online) return { canSend: false, placeholder: tpl`This device isn't connected: run ${attachCommand(device.platform)} on your computer` }
   if (!input.online || !input.roomId) return { canSend: false, placeholder: COPY.composerIdle }
   return { canSend: true, placeholder: COPY.composerDefault }
 }
 
-/** 像 relay/devices.js 的 POSIX_PLATFORMS：这些平台区分大小写（其中 macOS 不区分）。 */
+/** Mirrors relay/devices.js POSIX_PLATFORMS: case-sensitive platforms (except macOS). */
 const POSIX_PLATFORMS = new Set(["macos", "linux", "freebsd", "openbsd", "netbsd", "sunos", "aix", "android"])
-/** relay 归一之前的 Node 平台叫法（旧数据里还有） */
+/** Pre-normalization Node platform names (still seen in legacy data) */
 const PLATFORM_ALIASES: Record<string, string> = { darwin: "macos", mac: "macos", osx: "macos", win32: "windows", win: "windows" }
 
-/** 网页里路径比较的唯一口径，和 relay/devices.js 的 normPath 同一套规则：Windows 与平台未知（旧设备）两种斜杠等价、不分大小写；
- *  macOS（APFS 默认）不分大小写；Linux 等区分大小写，反斜杠是普通字符。去掉末尾斜杠，根目录留 "/"。只用于比较，不用于显示。 */
+/** Single path comparison key matching relay/devices.js normPath: Windows & unknown platform treat slashes equivalently and ignore case;
+ *  macOS (default APFS) ignores case; Linux is case-sensitive with backslash as literal char. Strips trailing slash, keeps "/" for root. Comparison only. */
 export function pathKeyOf(path: string | null | undefined, platform?: string | null): string {
   const raw = (platform || "").trim().toLowerCase()
   const p = PLATFORM_ALIASES[raw] ?? raw
@@ -517,19 +518,19 @@ export function pathKeyOf(path: string | null | undefined, platform?: string | n
   return !posix || p === "macos" ? s.toLowerCase() : s
 }
 
-/** 两个路径是不是同一个（pathKeyOf 口径）；空路径和谁都不相等 */
+/** Whether two paths match (pathKeyOf semantics); empty path matches nothing */
 export function samePath(a: string | null | undefined, b: string | null | undefined, platform?: string | null): boolean {
   const key = pathKeyOf(a, platform)
   return key !== "" && key === pathKeyOf(b, platform)
 }
 
-/** 新建会话只能用名册里的 projects，不能随便写一条路径。 */
+/** New sessions may only use roster projects, not arbitrary paths. */
 export function cwdInProjects(projects: readonly string[] | undefined, cwd: string, platform?: string | null): boolean {
   return (projects || []).some((item) => samePath(item, cwd, platform))
 }
 
-/** 路径在不在某个浏览根目录下：相等，或者「根目录 + 分隔符」开头（大小写、分隔符按平台）。
- *  和 relay/viewer.js 的 underRoots 同口径——前缀后面必须紧跟分隔符，`/Users/user2` 不算在 `/Users/user` 下。 */
+/** Whether path is under a browse root: equal, or prefixed with "root + separator" (case/sep per platform).
+ *  Matches relay/viewer.js underRoots -- separator must immediately follow prefix so "/Users/user2" is not under "/Users/user". */
 export function underRoots(roots: readonly string[] | null | undefined, cwd: string, platform?: string | null): boolean {
   const want = pathKeyOf(cwd, platform)
   if (!want) return false
@@ -541,26 +542,26 @@ export function underRoots(roots: readonly string[] | null | undefined, cwd: str
   return false
 }
 
-/** P9 C §5.5：这个文件夹能不能选——在设备的 projects 白名单里，或者在它的浏览根目录下。规则和 relay 一致。 */
+/** P9 C §5.5: whether this folder can be selected -- in device projects allowlist or under its browse roots. Matches relay. */
 export function folderAllowed(device: Pick<Device, "projects" | "browseRoots" | "platform">, cwd: string): boolean {
   return cwdInProjects(device.projects, cwd, device.platform) || underRoots(device.browseRoots, cwd, device.platform)
 }
 
-/** 名册里这台设备的平台，给 pathKeyOf / samePath 用；找不到为 undefined（按平台未知的宽松规则比） */
+/** Device platform from roster for pathKeyOf / samePath; undefined if missing (uses loose unknown-platform rules) */
 export function devicePlatformOf(devices: readonly Pick<Device, "id" | "platform">[], deviceId: string | null | undefined): string | undefined {
   return deviceId ? devices.find((device) => device.id === deviceId)?.platform : undefined
 }
 
-/** list_dirs 回包上限（protocol/v4.json 的 limits.dirListMax）：attach 只取前 500 个，网页再按同一上限兜一次 */
+/** list_dirs reply cap (protocol/v4.json limits.dirListMax): attach caps at 500, web enforces the same cap */
 export const DIR_LIST_MAX = 500
 
-/** 浏览根目录上限（protocol/v4.json 的 limits.browseRootsMax） */
+/** Browse root cap (protocol/v4.json limits.browseRootsMax) */
 export const BROWSE_ROOTS_MAX = 8
 
-/** attach 的 list_dirs 回包里的一个子文件夹。只列目录名和路径，不返回文件，也不返回任何文件内容 */
+/** One subfolder entry in attach list_dirs reply. Lists directory name and path only -- no files or contents */
 export type DirEntry = { name: string; path: string }
 
-/** attach 的 list_dirs 回包（relay 原样透传）：root = 这个路径所属的浏览根目录；parent 在根目录时为 null */
+/** attach list_dirs reply (forwarded verbatim by relay): root = enclosing browse root; parent is null at root */
 export type DirListResult = {
   root: string
   path: string
@@ -569,8 +570,8 @@ export type DirListResult = {
   truncated: boolean
 }
 
-/** 有在线房间的设备优先；多台都有时选最近有活动的那台（lastActivity 相同则取列表里更靠后的房间）。
- *  都没有在线房间时，才退回第一台在线设备，再没有就用名册第一台。 */
+/** Prefer devices with online rooms; break ties by most recent activity (later room in list if lastActivity ties).
+ *  Fall back to first online device, then first device in roster. */
 export function pickDefaultDevice(devices: Device[], rooms: Pick<RoomInfo, "online" | "deviceId" | "lastActivity">[] = []): string | null {
   if (!devices.length) return null
   const known = new Set(devices.map((device) => device.id))
@@ -580,7 +581,7 @@ export function pickDefaultDevice(devices: Device[], rooms: Pick<RoomInfo, "onli
   return (devices.find((device) => device.online) || devices[0]).id
 }
 
-/** 当前房间仍在线、而且它的设备也在线时，留在这台设备上（刷新/重连不要被另一台抢走）。 */
+/** Keep current device when active room and its device are both online (avoid another device stealing focus on refresh/reconnect). */
 export function preferredDeviceId(
   rooms: Pick<RoomInfo, "id" | "online" | "deviceId">[],
   currentRoomId: string,
@@ -622,21 +623,21 @@ export function pickLoginRoom(
   return pickEntryRoom(rooms, selectedDeviceId)?.id ?? null
 }
 
-/** 设备在线但没有正在跑的会话时给用户的说明。有在跑的会话、或设备离线时不显示。 */
+/** Hint shown when device is online with no running session. Hidden when a session is running or device is offline. */
 export function idleDeviceHint(device: Pick<Device, "online" | "projects"> | null | undefined, running: boolean): string | null {
   if (!device?.online || running) return null
   const names = [...new Set((device.projects || []).map((cwd) => baseName(cwd)).filter(Boolean))]
-  if (!names.length) return "这台设备在线，但没有正在跑的会话，也没有允许的目录可以新建。在左侧点选已保存的会话，发送第一条消息时载入。"
-  return `这台设备在线，但没有正在跑的会话。在左侧点选一个会话，发送第一条消息时载入；或点「新建会话」从允许的目录开始：${names.join("、")}`
+  if (!names.length) return t("This device is online, but has no running sessions and no allowed directories for creating one. Select a saved session on the left to load it when you send the first message.")
+  return tpl`This device is online, but has no running sessions. Select a session on the left to load it when you send the first message, or click “New session” to start in an allowed directory: ${names.join(t(","))}`
 }
 
-/** 还没打开房间时，主区域的空状态。三套皮肤共用这一句。 */
+/** Main area empty state when no room is open. Shared across all three skins. */
 export function sessionEmptyHint(device: Pick<Device, "online" | "projects"> | null | undefined, running: boolean): string {
   const idle = idleDeviceHint(device, running)
   if (idle) return idle
-  if (!device) return "先选一台设备，再打开活动会话。"
-  if (!device.online) return "这台设备未连接，只能看清单，不能打开正文。"
-  return "从列表打开正在跑的会话。"
+  if (!device) return t("Select a device first, then open an active session.")
+  if (!device.online) return t("This device isn't connected; you can only view the list, not open the content.")
+  return t("Open a running session from the list.")
 }
 
 export function roomDeviceId(room: Pick<RoomInfo, "deviceId"> | null | undefined): string {
@@ -681,11 +682,10 @@ export function parseSessionList(raw: unknown): SessionEntry[] {
   return [...byId.values()]
 }
 
-/** fork 谱系解析（R3-3 第 3 项）：按父路径在同设备清单内找父行，父名走与 sessionRow 相同的
- *  标题口径（父改名后呈现自然跟随当前名）；父行在清单内且已删除 → "源会话已删除"。
- *  父行不在清单时要看清单完不完整（C-3）：清单被截断（listTruncated，relay 只取最近
- *  200/帧批次截断）时父行可能只是没被带上，只许呈中性态"源会话不在当前清单"，
- *  不许假报已删除；清单完整时不在才真是已删除。 */
+/** Fork lineage resolution (R3-3 item 3): look up parent row in same-device manifest by parent path using sessionRow
+ *  title semantics (tracks parent renames naturally); parent present & deleted -> "Source session deleted".
+ *  If parent is absent, check completeness (C-3): when truncated (listTruncated, relay caps at recent 200/batch),
+ *  parent may simply be omitted, so show neutral "Source session not in current list" instead of falsely claiming deleted. */
 function withSessionLineage(rows: ListedSession[], sessions: SessionEntry[], listTruncated = false, platform?: string | null): ListedSession[] {
   const parentPathById = new Map(sessions.map((session) => [session.id, session.parentSession ?? null]))
   if (![...parentPathById.values()].some(Boolean)) return rows
@@ -695,14 +695,14 @@ function withSessionLineage(rows: ListedSession[], sessions: SessionEntry[], lis
     const parentPath = parentPathById.get(row.id)
     if (!parentPath) return row
     const parent = byPath.get(pathKeyOf(parentPath, platform))
-    if (!parent) return { ...row, parentLabel: listTruncated ? "源会话不在当前清单" : "源会话已删除" }
-    if (parent.deleted || parent.id === row.id) return { ...row, parentLabel: "源会话已删除" }
-    return { ...row, parentLabel: `源自 ${sessionTitleOf(parent)}` }
+    if (!parent) return { ...row, parentLabel: listTruncated ? t("Source session isn't in the current list") : t("Source session has been deleted") }
+    if (parent.deleted || parent.id === row.id) return { ...row, parentLabel: t("Source session has been deleted") }
+    return { ...row, parentLabel: tpl`From ${sessionTitleOf(parent)}` }
   })
 }
 
-/** 活动房间置顶，索引按 updatedAt 倒序；同 id 以活动房间为准。设备未连接时只留索引（外加尚未进索引的房间），全部不可打开。
- *  listTruncated = 该设备清单帧带 truncated（不完整）：只喂 fork 谱系的诚实态判定（C-3）。 */
+/** Active rooms pinned first, index sorted by updatedAt desc; active room wins on id tie. When device is disconnected, keep index only (plus unindexed rooms), all unopenable.
+ *  listTruncated = manifest frame carried truncated (incomplete): drives honest fork lineage state (C-3). */
 export function mergeDeviceSessions(device: Device, rooms: RoomInfo[], sessions: SessionEntry[], listTruncated = false): ListedSession[] {
   const mine = rooms.filter((room) => roomDeviceId(room) === device.id)
   // Live rows for the title disambiguation below: rows backed by one of
@@ -831,7 +831,7 @@ export function mergeDeviceSessions(device: Device, rooms: RoomInfo[], sessions:
     else rest.push(sessionRow({ ...session, online: false }, false))
   }
   rest.sort((a, b) => b.updatedAt - a.updatedAt)
-  // 设备在线、但还没进索引的离线房间（刚关掉、清单还没推上来）：留在列表末尾可回看，不能直接丢
+  // Device is online, offline room not yet in index (just closed, manifest pending): keep at list tail for viewing rather than dropping
   const indexed = new Set(sessions.map((session) => session.id))
   const idle = mine.filter((room) => !room.online && !indexed.has(room.id) && !paired.has(room.id)).map((room) => roomRow(room, false, entryForRoom(room)))
   return withSessionLineage(disambiguateLiveRowTitles(uniqueRows([...active, ...indexedActive, ...rest, ...idle]), liveRoomIds, device.platform), sessions, listTruncated, device.platform)
@@ -923,8 +923,8 @@ export function findStartedRoom(
   const matches = rooms.filter(
     (room) => room.online && roomDeviceId(room) === deviceId && samePath(room.cwd, watch.key, platform) && !watch.seen.has(room.id),
   )
-  // 同 cwd 同时起两个会话时挑**最近活动**的那个（和 relay 的 onlineRoomByCwd 一致）。
-  // 旧 relay 不下发 lastActivity（全 0）时退化成"列表最后一个"，与旧行为相同。
+  // When two rooms share cwd, pick the **most recently active** one (matches relay onlineRoomByCwd).
+  // Fall back to "last in list" when old relay omits lastActivity (all 0), matching legacy behavior.
   if (!matches.length) return null
   return matches.reduce((best, room) => ((room.lastActivity || 0) >= (best.lastActivity || 0) ? room : best), matches[0])
 }
@@ -1030,7 +1030,7 @@ function parseRoom(raw: unknown): RoomInfo {
   }
 }
 
-/** room.activity（设计 D §2.3）：lastEvent 的类型校验；字段不出现 = 旧 relay，返回 undefined。形状不合法记 null（无事件），不猜。 */
+/** room.activity (design D §2.3): validate lastEvent; absent field = old relay (undefined). Malformed shape records null (no event), never guesses. */
 function parseRoomLastEvent(raw: unknown): RoomLastEvent | null | undefined {
   if (raw === undefined) return undefined
   if (!isRecord(raw)) return null
@@ -1043,9 +1043,9 @@ function parseRoomLastEvent(raw: unknown): RoomLastEvent | null | undefined {
 }
 
 /**
- * room.dialogs（P9 A）：waiting[] 的类型校验。非法项直接丢掉（不猜）；最多 ROOM_WAITING_MAX 条；
- * dialogId 必须是非空字符串（条目定位与去重键），其余字段缺省按零值。字段不出现 = 旧 relay，
- * 返回 undefined 以便区分"旧 relay 不带"和"新 relay 明确为空"。
+ * room.dialogs (P9 A): validate waiting[]. Drop invalid items (never guess); cap at ROOM_WAITING_MAX;
+ * dialogId must be a non-empty string (lookup and dedup key), other fields default to zero values. Absent field = old relay,
+ * returning undefined to distinguish "old relay omitted" from "new relay explicitly empty".
  */
 function parseRoomWaiting(raw: unknown): RoomWaiting[] | undefined {
   if (raw === undefined) return undefined
@@ -1070,7 +1070,7 @@ function parseRoomWaiting(raw: unknown): RoomWaiting[] | undefined {
   return out
 }
 
-/** room.dialogs（P9 A）：waitingPrompt 的类型校验；null / 缺失 = 不在等。 */
+/** room.dialogs (P9 A): validate waitingPrompt; null / absent = not waiting. */
 function parseRoomWaitingPrompt(raw: unknown): RoomWaitingPrompt | null | undefined {
   if (raw === undefined) return undefined
   if (!isRecord(raw)) return null
@@ -1093,9 +1093,9 @@ function parseRoomWaitingPrompt(raw: unknown): RoomWaitingPrompt | null | undefi
 function parseDevice(raw: unknown): Device | null {
   if (!isRecord(raw) || typeof raw.id !== "string" || !raw.id) return null
   const projects = Array.isArray(raw.projects) ? raw.projects.filter((item): item is string => typeof item === "string" && !!item) : []
-  // P9 B：features 只在设备在线时由 relay 下发（attach 的能力交集）；离线 / 旧 relay 缺省 []。
+  // P9 B: features sent by relay only while device is online (attach capability intersection); default [] when offline / old relay.
   const features = Array.isArray(raw.features) ? raw.features.filter((item): item is string => typeof item === "string" && !!item) : []
-  // P9 C：允许浏览的根目录（device.browse.roots）；缺省 [] = 没有开启文件夹浏览
+  // P9 C: browsable root directories (device.browse.roots); default [] = folder browsing disabled
   const browseRoots = Array.isArray(raw.browseRoots)
     ? raw.browseRoots.filter((item): item is string => typeof item === "string" && !!item.trim()).slice(0, BROWSE_ROOTS_MAX)
     : []
@@ -1112,7 +1112,7 @@ function parseDevice(raw: unknown): Device | null {
     windowExpiresAt: typeof raw.windowExpiresAt === "number" && Number.isFinite(raw.windowExpiresAt) && raw.windowExpiresAt > 0 ? raw.windowExpiresAt : null,
     auth: raw.auth === "token" || raw.auth === "legacy" ? raw.auth : null,
     paired: raw.paired === true,
-    // 延迟白名单：只认有限非负数；缺省 / null / 字符串 / 负值一律 null（不把「没有样本」写成 0ms）
+    // Latency allowlist: finite non-negative numbers only; absent / null / string / negative -> null (never write "no sample" as 0ms)
     latencyMs:
       typeof raw.latencyMs === "number" && Number.isFinite(raw.latencyMs) && raw.latencyMs >= 0
         ? Math.round(raw.latencyMs)
@@ -1125,8 +1125,8 @@ function parseDevice(raw: unknown): Device | null {
   }
 }
 
-/** list_dirs 回包清洗（relay 原样透传 attach 的结果）：只信任 name / path 两个非空字符串，最多留 500 条。
- *  path 为空串说明回包缺了必填字段——调用方（useRelay.listDirs）据此报 bad_reply，不拿半个结果去浏览。 */
+/** Sanitize list_dirs reply (forwarded verbatim from attach): trust only non-empty name / path strings, cap at 500.
+ *  Empty path indicates missing required field -- caller (useRelay.listDirs) reports bad_reply instead of browsing partial results. */
 export function parseDirList(raw: unknown): DirListResult {
   const rec = isRecord(raw) ? raw : {}
   const entries: DirEntry[] = []
@@ -1208,7 +1208,7 @@ function sessionRow(session: SessionEntry, openable: boolean): ListedSession {
 function roomRow(room: RoomInfo, openable: boolean, session?: SessionEntry | null): ListedSession {
   return {
     id: room.id,
-    // 房间在前：room.name 随名册广播刷新，比清单条目新
+    // Rooms first: room.name updates with roster broadcasts and is fresher than manifest entries
     title: sessionTitleOf(room, session),
     firstMessage: session?.firstMessage || room.firstMessage || undefined,
     path: session?.path || undefined,
@@ -1216,9 +1216,9 @@ function roomRow(room: RoomInfo, openable: boolean, session?: SessionEntry | nul
     online: openable && room.online,
     busy: room.busy,
     viewers: room.viewers,
-    // P5 G3：房间行的条数 / 时间回落到清单里同 id 的会话（会话文件）和房间的活动时刻，取较新的那个；
-    // 都没有时仍是 0（行尾不显示时间，§1.9）。以前固定写 0，在线会话的行尾没有时间、菜单副标题缺条数。
-    // relay 见过事件（eventAt > 0）时就是它：会话文件时间会被改名/重启写盘带新，与状态行对不上
+    // P5 G3: fall back room message count / time to matching manifest row (session file) and room activity time, picking the newer;
+    // stays 0 if neither exists (no timestamp shown at row end, §1.9). Previously hardcoded to 0, hiding time on online rows and counts on menus.
+    // Use eventAt whenever relay has seen an event (> 0): session file mtime can bump on rename/restart writes and disagree with status line
     messageCount: session?.messageCount ?? 0,
     updatedAt: room.eventAt ? room.eventAt : Math.max(session?.updatedAt || 0, roomActivityAt(room)),
     openable,
@@ -1235,8 +1235,8 @@ function roomRow(room: RoomInfo, openable: boolean, session?: SessionEntry | nul
 }
 
 /**
- * 房间「最近有意义的事件」时刻：侧栏 / 手机列表的时间列与状态行同源。
- * 新 relay 带 eventAt（不随观看、命令、注册、断线刷新）就只认它；旧 relay 没有才回落 lastActivity。
+ * Room "last meaningful event" timestamp: sidebar / mobile list time column shares the same source as status line.
+ * Trust eventAt exclusively when new relay supplies it (unaffected by viewer join, commands, register, disconnect); fall back to lastActivity on old relays.
  */
 export function roomActivityAt(room: Pick<RoomInfo, "eventAt" | "lastActivity">): number {
   return room.eventAt !== undefined ? room.eventAt : room.lastActivity || 0
@@ -1249,7 +1249,7 @@ function startTimeLabelOf(ms: number, seconds = false): string {
   return seconds ? `${minute}:${String(date.getSeconds()).padStart(2, "0")}` : minute
 }
 
-/** 同一秒开始的同名会话的短码：取 id 末尾的字母数字（UUIDv7 一类的 id 前段按时间排序，同秒几乎一样），4 位起加长到互不相同。 */
+/** Short disambiguator for same-name sessions starting in the same second: trailing alphanumerics of id (UUIDv7 prefixes sort by time so nearly identical), growing from 4 chars until unique. */
 function shortCodesOf(ids: readonly string[]): string[] {
   const tails = ids.map((id) => id.replace(/[^0-9a-z]/gi, "").toLowerCase())
   const longest = Math.max(0, ...tails.map((tail) => tail.length))

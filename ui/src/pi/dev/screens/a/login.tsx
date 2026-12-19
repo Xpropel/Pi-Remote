@@ -6,17 +6,17 @@ import { PiPhonePage, PiRoot } from "@/components/pi/shared"
 export const piScreen: PiScreenMeta = {
   id: "login",
   area: "a",
-  title: "登录",
+  title: "Login",
   themes: ["light", "dark"],
   states: [
-    "输入中（「连接」可点）",
-    "token 错误（输入框下红字：token 不正确，已清除这个浏览器里保存的 token）",
-    "连接中（按钮内 Spinner + 正在连接…）",
-    "退出登录后回到本页",
-    "手机键盘弹出时卡片上移到顶栏位置下方",
+    "Typing (\"Connect\" enabled)",
+    "Invalid token (red text under input: invalid token, cleared saved token from this browser)",
+    "Connecting (Spinner inside button + Connecting…)",
+    "Returns to this page after signing out",
+    "Card shifts below top bar when phone keyboard opens",
   ],
   notes:
-    "A01、清单·品牌标志。本图 = 空表单，「连接」禁用（design §9.2：token 去空白后非空才可点）。推断：登录卡整体（Cursor 帧里没有登录页）、PiMark 单色 π 标、深色配色。",
+    "A01, brand mark. This view = empty form, \"Connect\" disabled (design §9.2: enabled only when trimmed token is non-empty). Inferred: whole login card (no login page in Cursor frames), monochrome PiMark π icon, dark palette.",
 }
 
 export default function Screen({ viewport, theme }: PiScreenProps) {

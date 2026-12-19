@@ -1,11 +1,11 @@
 /**
- * 手机端设置 · 审批与执行（移动压缩版）。
+ * Mobile Settings - Approval & Execution (compact mobile layout).
  *
- *   ● 何时询问 / 能碰什么（活动范围）/ 高危解锁 / 免审名单：实时同步到当前会话（set_approval_policy）；
- *   ● 项目信任默认：经 settings_set 写 defaultProjectTrust；当前项目信任状态经 get_state 读；
- *   ● 可用工具：真实 `get_active_tools` / `get_all_tools` → `set_active_tools`，
- *     作用域 = 当前会话（与 ToolsDialog 同一桥）；无会话时可写设备默认 defaultTools。
- *     读不到工具表时显示空态 /「连接主机后显示」。
+ *   (*) When to ask / scope / high-risk unlock / allowlist: synced live to current session (set_approval_policy);
+ *   (*) Project trust default: writes defaultProjectTrust via settings_set; current project trust read via get_state;
+ *   (*) Available tools: real `get_active_tools` / `get_all_tools` -> `set_active_tools`,
+ *       scoped to current session (same bridge as ToolsDialog); writes device defaultTools when no session is open.
+ *       Shows empty state / "Available after connecting to a host" when tool list cannot be read.
  */
 import { useMemo, useState } from "react"
 import { X } from "lucide-react"
@@ -40,36 +40,37 @@ import {
   MobileRow,
   MobileSwitch,
 } from "../atoms.tsx"
+import { t, tpl } from "../../../../i18n/index.ts"
 
 const ASK_OPTIONS = [
-  { value: "ask", title: "逐项询问", description: "命令与工具调用先经你确认" },
-  { value: "allowlist", title: "名单内自动通过", description: "免审名单里的命令直接执行，其余仍询问" },
-  { value: "never", title: "永不询问", description: "全部直接执行，风险高，仅建议在可信环境开启" },
+  { value: "ask", title: t("Ask every time"), description: t("Ask for confirmation before commands and tool calls") },
+  { value: "allowlist", title: t("Auto-approve allowlisted commands"), description: t("Run allowlisted commands directly; ask about all others") },
+  { value: "never", title: t("Never ask"), description: t("Run everything directly. High risk; only recommended in trusted environments") },
 ] as const
 
 const TRUST_OPTIONS = [
-  { value: "ask", title: "打开新项目时先询问" },
-  { value: "always", title: "总是信任" },
-  { value: "never", title: "从不信任" },
+  { value: "ask", title: t("Ask before opening a new project") },
+  { value: "always", title: t("Always trust") },
+  { value: "never", title: t("Never trust") },
 ] as const
 
 const SCOPE_OPTIONS = [
-  { value: "read-only", title: "仅查看", description: "只能读取，不能改动" },
-  { value: "workspace", title: "工作区内可改", description: "可改当前工作区内的文件" },
-  { value: "full", title: "完全访问", description: "可改设备上任意文件 · 需先在下方解锁" },
+  { value: "read-only", title: t("Read-only"), description: t("Can read but not make changes") },
+  { value: "workspace", title: t("Can edit within workspace"), description: t("Can edit files in the current workspace") },
+  { value: "full", title: t("Full access"), description: t("Can edit any file on the device · unlock below first") },
 ] as const
 
-/** pi 常见内建工具 → 设计稿中文名；未知工具原样显示。 */
+/** Common built-in pi tools -> localized display labels; unknown tools shown verbatim. */
 const TOOL_LABEL: Record<string, string> = {
-  read: "读取文件",
-  bash: "运行命令",
-  edit: "编辑文件",
-  write: "写入文件",
-  grep: "搜索文件",
-  ls: "文件列表",
-  find: "查找文件",
-  codemode: "脚本工具 codemode",
-  tool_search: "工具搜索",
+  read: t("Read file"),
+  bash: t("Run command"),
+  edit: t("Edit file"),
+  write: t("Write file"),
+  grep: t("Search files"),
+  ls: t("File list"),
+  find: t("Find files"),
+  codemode: t("Script tool codemode"),
+  tool_search: t("Tool search"),
 }
 
 export function ApprovalPage() {
@@ -107,16 +108,16 @@ export function ApprovalPage() {
   const defaultWritable = !live && writer.canWrite && settingsDoc.phase === "ready" && writer.saving === null
   const projectTrusted = typeof state.projectTrusted === "boolean" ? state.projectTrusted : null
   const defaultTrust = effectiveProjectTrustOf(settingsDoc.data, writer.applied)
-  const defaultTrustLabel = TRUST_OPTIONS.find((option) => option.value === defaultTrust)?.title ?? "未知"
+  const defaultTrustLabel = TRUST_OPTIONS.find((option) => option.value === defaultTrust)?.title ?? t("Unknown")
   const writeHint = readOnlyHintOf(settingsDoc, writer)
   const trustWriteDisabled = !writer.canWrite || settingsDoc.phase !== "ready" || writer.saving !== null
   const toolsEmpty = !ready
-    ? "连接主机后显示可用工具"
+    ? t("Available tools will appear after connecting to a host")
     : activeQuery.phase === "loading" || allQuery.phase === "loading"
-      ? "正在读取可用工具…"
+      ? t("Loading available tools…")
       : activeQuery.phase === "error" || allQuery.phase === "error"
-        ? "可用工具读取失败，可稍后重新打开设置"
-        : "当前没有可用工具"
+        ? t("Failed to load available tools. You can reopen Settings later")
+        : t("No tools are currently available")
 
   const askMode = approvalAskModeOf(conversation.approvalGate, prefs.approvalUseAllowlist)
   const askSwitchDisabled = switchesPending || identityRequired
@@ -185,12 +186,12 @@ export function ApprovalPage() {
         setSaving(false)
         const confirmed = (data as { tools?: unknown } | null)?.tools
         if (Array.isArray(confirmed)) setPicked(confirmed.filter((item): item is string => typeof item === "string"))
-        act.notify(next.length ? `当前会话已启用 ${next.length} 个工具` : "当前会话已清空工具")
+        act.notify(next.length ? tpl`${next.length} tools enabled for the current session` : t("Tools cleared for the current session"))
       },
       (error: unknown) => {
         setSaving(false)
         setPicked(selected)
-        act.notify(`工具保存失败：${error instanceof Error ? error.message : "未知错误"}`, "bad")
+        act.notify(tpl`Failed to save tools: ${error instanceof Error ? error.message : t("Unknown error")}`, "bad")
       },
     )
   }
@@ -198,18 +199,18 @@ export function ApprovalPage() {
   return (
     <MobilePageBody page="approval">
       <MobileGroup
-        label="何时询问"
-        tooltip="实时控制当前会话工具调用的拦截策略；切换至「永不询问」需先开启下方高危解锁。"
+        label={t("When to ask")}
+        tooltip={t("Controls the approval policy for tool calls in the current session in real time. To switch to “Never ask,” first enable the high-risk unlock below.")}
         footnote={
           identityRequired
-            ? "需先在「设备」启用浏览器身份，才能远程切换审批门开关。"
+            ? t("Enable browser identity in “Devices” before you can remotely toggle the approval gate.")
             : switchesPending
-              ? "正在与设备同步当前会话审批门状态…"
+              ? t("Syncing the current session’s approval gate status with the device…")
               : undefined
         }
       >
         <MobileOptionList
-          label="何时询问"
+          label={t("When to ask")}
           value={askMode}
           options={askOptions}
           disabled={askSwitchDisabled}
@@ -218,16 +219,16 @@ export function ApprovalPage() {
       </MobileGroup>
 
       <MobileGroup
-        label="项目信任"
+        label={t("Project trust")}
         tooltip={APPROVAL_TRUST_NOTE}
         footnote={
           projectTrusted === null
-            ? `新项目默认策略：${defaultTrustLabel}`
-            : `当前项目：${projectTrusted ? "已信任" : "未信任"} · 默认：${defaultTrustLabel}`
+            ? tpl`Default policy for new projects: ${defaultTrustLabel}`
+            : tpl`Current project: ${projectTrusted ? t("Trusted") : t("Untrusted")} · Default: ${defaultTrustLabel}`
         }
       >
         <MobileOptionList
-          label="项目信任"
+          label={t("Project trust")}
           value={defaultTrust}
           options={TRUST_OPTIONS}
           disabled={trustWriteDisabled}
@@ -239,11 +240,11 @@ export function ApprovalPage() {
       <MobileSettingsWriteNote feedback={writer.feedback} fallback={writeHint} />
 
       <MobileGroup
-        label="能碰什么"
-        tooltip="限制当前会话允许读写的文件范围；切换至「完全访问」需先开启下方高危解锁。"
+        label={t("What can it access?")}
+        tooltip={t("Restrict which files the current session can read and write. To switch to “Full access,” first enable the high-risk unlock below.")}
       >
         <MobileOptionList
-          label="活动范围"
+          label={t("Activity range")}
           value={effectiveScope}
           options={scopeOptions}
           onChange={(value) => {
@@ -254,28 +255,28 @@ export function ApprovalPage() {
         />
       </MobileGroup>
 
-      <MobileGroup label="高危解锁">
+      <MobileGroup label={t("High-risk unlock")}>
         <MobileRow
-          title="允许「完全访问」与「永不询问」"
-          tooltip="防误触安全锁：开启后才允许在上方选择「完全访问」或「永不询问」高危档位。"
+          title={t("Allow “Full Access” and “Never Ask”")}
+          tooltip={t("Accidental-tap safety lock: Enable this to allow selecting the high-risk “Full Access” or “Never Ask” options above.")}
         >
-          <MobileSwitch label="高危解锁" checked={prefs.approvalUnlockHighRisk} onChange={handleUnlockChange} />
+          <MobileSwitch label={t("High-risk unlock")} checked={prefs.approvalUnlockHighRisk} onChange={handleUnlockChange} />
         </MobileRow>
       </MobileGroup>
 
       <MobileGroup
-        label="免审命令名单"
-        tooltip="上方选择「名单内自动通过」时匹配的命令直接放行；仅支持单条命令或通配前缀，禁止管道与串接符。"
+        label={t("Auto-approve command list")}
+        tooltip={t("When “Auto-approve commands on the list” is selected above, matching commands are allowed directly; only single commands or wildcard prefixes are supported. Pipes and command chaining are prohibited.")}
       >
         {prefs.approvalAllowlist.length === 0 ? (
-          <MobileRow title="尚未添加免审命令" description="仅在上方选「名单内自动通过」时生效" />
+          <MobileRow title={t("No auto-approve commands added yet")} description={t("Only takes effect when “Auto-approve commands on the list” is selected above")} />
         ) : (
           prefs.approvalAllowlist.map((command) => (
             <MobileRow key={command} title={command}>
               <button
                 type="button"
                 className="sm-inline-btn"
-                aria-label={`移除 ${command}`}
+                aria-label={tpl`Remove ${command}`}
                 onClick={() =>
                   act.setPref(
                     "approvalAllowlist",
@@ -290,8 +291,8 @@ export function ApprovalPage() {
         )}
         {addingCommand ? (
           <MobileRow
-            title="新增命令"
-            description={commandError ?? "输入命令前缀或通配格式，如 git status 或 npm run *"}
+            title={t("Add command")}
+            description={commandError ?? t("Enter a command prefix or wildcard pattern, such as git status or npm run *")}
           >
             <span className="sm-inline-controls">
               <input
@@ -310,11 +311,9 @@ export function ApprovalPage() {
                   }
                 }}
                 placeholder="git status"
-                aria-label="新增免审命令"
+                aria-label={t("Add auto-approve command")}
               />
-              <button type="button" className="sm-inline-btn" onClick={submitAddCommand}>
-                添加
-              </button>
+              <button type="button" className="sm-inline-btn" onClick={submitAddCommand}>{t("Add")}</button>
               <button
                 type="button"
                 className="sm-inline-btn"
@@ -323,14 +322,12 @@ export function ApprovalPage() {
                   setNewCommand("")
                   setCommandError(null)
                 }}
-              >
-                关闭
-              </button>
+              >{t("Close")}</button>
             </span>
           </MobileRow>
         ) : (
           <MobileActionRow
-            title="添加命令"
+            title={t("Add command")}
             onClick={() => {
               setAddingCommand(true)
               setCommandError(null)
@@ -340,12 +337,12 @@ export function ApprovalPage() {
       </MobileGroup>
 
       <MobileGroup
-        label="可用工具"
+        label={t("Available tools")}
         tooltip={
           live
             ? APPROVAL_TOOLS_NOTE
             : defaultWritable
-              ? "当前未打开会话，开关将写入新会话默认可用工具（defaultTools）。"
+              ? t("No session is currently open. This setting will be applied to the tools available by default in new sessions (defaultTools).")
               : APPROVAL_TOOLS_NOTE
         }
       >
@@ -353,7 +350,7 @@ export function ApprovalPage() {
           rows.map((name) => (
             <MobileRow key={name} title={TOOL_LABEL[name] ?? name} status="existing">
               <MobileSwitch
-                label={`${TOOL_LABEL[name] ?? name}（当前会话）`}
+                label={tpl`${TOOL_LABEL[name] ?? name} (current session)`}
                 checked={selected.includes(name)}
                 disabled={!live || saving}
                 onChange={() => toggle(name)}
@@ -364,7 +361,7 @@ export function ApprovalPage() {
           defaultToolView.rows.map((row) => (
             <MobileRow key={row.id} title={row.label} status="existing">
               <MobileSwitch
-                label={`${row.label}（新会话默认）`}
+                label={tpl`${row.label} (new session default)`}
                 checked={row.enabled}
                 disabled={!defaultWritable}
                 onChange={() => {
@@ -376,11 +373,11 @@ export function ApprovalPage() {
             </MobileRow>
           ))
         ) : (
-          <MobileEmpty title="可用工具" body={toolsEmpty} />
+          <MobileEmpty title={t("Available tools")} body={toolsEmpty} />
         )}
       </MobileGroup>
 
-      {activeQuery.phase === "error" && activeQuery.error ? <MobileNote>工具读取失败：{activeQuery.error}</MobileNote> : null}
+      {activeQuery.phase === "error" && activeQuery.error ? <MobileNote>{t("Failed to read tools:")}{activeQuery.error}</MobileNote> : null}
     </MobilePageBody>
   )
 }

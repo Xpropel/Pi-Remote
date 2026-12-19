@@ -4,21 +4,22 @@ import { PiButton } from "@/components/pi/shared/PiButton"
 import { PiDialog } from "@/components/pi/shared/PiOverlay"
 import type { PiOverlayControl, PiReturnFocus } from "@/components/pi/shared/layers"
 import type { PiLayout } from "@/components/pi/shared/viewport"
+import { t } from "../../../i18n/index.ts"
 
 /**
- * 改名弹窗（G11，plan P5.3；replica 只写在 states 里，起点是 #/play 的 a 线版本）：桌面 PiDialog 360，手机全高 sheet
- * （键盘弹出时按 sheetLayout 摆，P6.3）。输入 + 黑色"保存"：去空白后非空才能保存，Enter = 保存，焦点进输入框、关闭后回行。
- * 保存失败时弹窗不关，按钮行上方红字（M-04 的口径）。
+ * Rename dialog (G11, plan P5.3; replica specifies states only, starting from #/play section a version): desktop PiDialog 360, mobile full-height sheet
+ * (laid out via sheetLayout when keyboard is open, P6.3). Input + black "Save": enabled only when trimmed non-empty, Enter = Save, focus enters input and returns to row on close.
+ * On save failure, dialog stays open with red text above button row (M-04 convention).
  */
 export interface PiRenameDialogProps extends PiOverlayControl {
   viewport: PiLayout
-  /** 现在的名字（输入框初值） */
+  /** Current name (initial input value) */
   title: string
-  /** 保存：返回 Promise 时按钮显示"保存中…"，失败（reject 一个 Error）时红字写 error.message，弹窗不关 */
+  /** Save: when returning a Promise, button shows "Saving...", and rejecting with an Error shows error.message in red while keeping dialog open */
   onSave?: (name: string) => void | Promise<void>
-  /** 输入框上方的一行灰字（未载入会话："直接写入这个会话文件，不需要先载入"） */
+  /** Gray text line above input (unloaded session: "Written directly to this session file without loading it first") */
   note?: string
-  /** 关闭后焦点回哪（默认 = 打开前的焦点元素，不在了回顶栏标题） */
+  /** Where focus returns after close (default = element focused before opening, else top bar title) */
   returnFocus?: PiReturnFocus
 }
 
@@ -39,13 +40,13 @@ export function PiRenameDialog({ viewport, title, onSave, note, returnFocus, ope
     try {
       await onSave(next)
     } catch (e) {
-      setError(e instanceof Error && e.message ? e.message : "改名失败，请重试")
+      setError(e instanceof Error && e.message ? e.message : t("Rename failed. Please try again."))
       setSaving(false)
     }
   }
   return (
     <PiDialog
-      title="重命名会话"
+      title={t("Rename session")}
       viewport={viewport}
       width={360}
       static={staticProp}
@@ -54,11 +55,9 @@ export function PiRenameDialog({ viewport, title, onSave, note, returnFocus, ope
       returnFocus={returnFocus}
       footer={
         <>
-          <PiButton kind="outline" variant={variant} className={phone ? "flex-1" : undefined} onClick={() => onOpenChange?.(false)}>
-            取消
-          </PiButton>
+          <PiButton kind="outline" variant={variant} className={phone ? "flex-1" : undefined} onClick={() => onOpenChange?.(false)}>{t("Cancel")}</PiButton>
           <PiButton variant={variant} className={phone ? "flex-1" : undefined} disabled={!next || saving} data-cw-id="pi-rename-save" onClick={() => void save()}>
-            {saving ? "保存中…" : "保存"}
+            {saving ? t("Saving…") : t("Save")}
           </PiButton>
         </>
       }
@@ -66,7 +65,7 @@ export function PiRenameDialog({ viewport, title, onSave, note, returnFocus, ope
       {note ? <p className="mt-0 mb-2 text-(length:--cw-text-sm) leading-(--cw-leading-sm) text-(--cw-pi-text-secondary)">{note}</p> : null}
       <input
         data-cw-id="pi-rename-input"
-        aria-label="会话名称"
+        aria-label={t("Session name")}
         value={value}
         spellCheck={false}
         disabled={saving}

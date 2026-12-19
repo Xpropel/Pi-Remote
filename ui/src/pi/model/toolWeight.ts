@@ -1,8 +1,9 @@
 /**
- * 工具活动按动作的重量呈现（design §1.5、§10）。纯函数，node --test 直接加载。
- * 查表口径与 replica 的 b/tools.ts toolWeight 一致；chat/toolConfigs.ts 的 form 字段不变【测试 tool-render-config】。
+ * Present tool activity according to action weight (design §1.5, §10). Pure functions loaded directly by node --test.
+ * Lookup rules match toolWeight in replica's b/tools.ts; form field in chat/toolConfigs.ts stays unchanged [test tool-render-config].
  */
 import type { Block } from "../../relay/transcript.ts"
+import { t, tpl } from "../../i18n/index.ts"
 
 export type PiToolWeight = "line" | "terminal" | "diff" | "tray" | "subagent"
 export type PiDensity = "compact" | "balanced" | "detailed"
@@ -16,8 +17,8 @@ const TODO = new Set(["todo", "todo_write", "todowrite", "todo_read", "todoread"
 const SUBAGENT = new Set(["subagent", "task", "agent"])
 
 /**
- * 工具名 → 呈现方式：read / 探索 / 其他工具是一行灰字（line），bash 类是终端卡，edit / write 是 diff 卡，
- * todo 系列进 tray，subagent 是角色行。密度不改变重量：它只影响探索合并（mergeExploreRuns）和终端卡默认露几行（部件）。
+ * Tool name -> presentation: read / explore / other tools as a gray line (line), bash family as terminal card, edit / write as diff card,
+ * todo family in tray, subagent as role row. Density does not change weight: only affects explore merging (mergeExploreRuns) and default terminal card lines (component).
  */
 export function toolWeightOf(toolName: string, _density?: PiDensity): PiToolWeight {
   const n = toolName.trim().toLowerCase()
@@ -42,8 +43,8 @@ function outputLines(text: string): number {
 }
 
 /**
- * 一段探索 → "查看了 3 个文件，搜索 2 次"：grep / glob 记搜索；find / ls 按结果列出的文件计数；read 记 1 个文件。
- * 结果还没到（文件数 0、也没有搜索）时只写"查看了 N 次"。
+ * Explore run -> "Viewed 3 files, searched 2 times": grep / glob count searches; find / ls count files listed in result; read counts 1 file.
+ * Before results arrive (0 files, no searches), show only "Viewed N times".
  */
 export function exploreSummaryOf(blocks: readonly PiToolBlock[]): PiExploreSummary {
   let files = 0
@@ -55,15 +56,15 @@ export function exploreSummaryOf(blocks: readonly PiToolBlock[]): PiExploreSumma
     else files += outputLines(b.outputText)
   }
   const parts: string[] = []
-  if (files > 0) parts.push(`${files} 个文件`)
-  if (searches > 0) parts.push(`搜索 ${searches} 次`)
-  const text = parts.length ? `查看了 ${parts.join("，")}` : `查看了 ${blocks.length} 次`
+  if (files > 0) parts.push(tpl`${files} files`)
+  if (searches > 0) parts.push(tpl`Searched ${searches} times`)
+  const text = parts.length ? tpl`Viewed ${parts.join(t(", "))}` : tpl`Viewed ${blocks.length} times`
   return { files, searches, text }
 }
 
 /**
- * 连续 2 个以上的探索调用合并成一行（§1.5）；非工具块、别的工具打断合并。
- * 精简密度下 read 也算探索（"读和探索全部合并成一行"）。单个探索调用保持原样。
+ * Merge 2+ consecutive explore calls into one row (§1.5); non-tool blocks or other tools break the run.
+ * Under compact density read also counts as explore ("merge all reads and explores into one row"). Single explore calls stay as-is.
  */
 export function mergeExploreRuns(blocks: readonly Block[], density: PiDensity = "balanced"): PiToolRun[] {
   const out: PiToolRun[] = []

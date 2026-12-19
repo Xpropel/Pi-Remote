@@ -5,44 +5,44 @@ import { AgentPlaneIcon } from "@/components/kit/icons"
 import { cn } from "@/lib/utils"
 import { subId } from "../stream/util"
 
-/** 一颗建议 pill：primary = 黑底白字（全图唯一的黑色主建议，#16）；否则透明底细描边 */
+/** One suggestion pill: primary = black bg with white text (the sole black primary suggestion in the frame, #16); otherwise transparent with a hairline outline */
 export interface SuggestionPill {
-  /** 也是子元素 data-cw-id 的后缀：`<id>-<key>` */
+  /** Also used as the suffix of child element data-cw-id: `<id>-<key>` */
   key: string
   label: ReactNode
   primary?: boolean
-  /** 前置图标（黑 pill 的纸飞机） */
+  /** Leading icon (paper plane on the black pill) */
   icon?: ReactNode
-  /** 行尾快捷键原文（'⇧Tab'） */
+  /** Trailing raw shortcut label ('⇧Tab') */
   kbd?: string
-  /** 静态悬停 / 按下态（推断：黑 pill 底变浅一档、描边 pill 底变 --cw-row-hover） */
+  /** Static hover / pressed state (inferred: slightly lighter bg for black pill, --cw-row-hover for outlined pill) */
   forced?: Forced
 }
 
-/** #16 empty-state-composer：Set up Agent Demos（黑）+ Plan New Idea ⇧Tab（描边） */
+/** #16 empty-state-composer: Set up Agent Demos (black) + Plan New Idea ⇧Tab (outline) */
 export const EMPTY_STATE_SUGGESTIONS: SuggestionPill[] = [
   { key: "agent-demos", label: "Set up Agent Demos", primary: true, icon: <AgentPlaneIcon strokeWidth={2} /> },
   { key: "plan", label: "Plan New Idea", kbd: "⇧Tab" },
 ]
 
-/** #17 run-on-menu：Plan New Idea ⇧Tab + Multitask（两颗描边，本帧没有黑 pill） */
+/** #17 run-on-menu: Plan New Idea ⇧Tab + Multitask (two outlined pills, no black pill in this frame) */
 export const RUN_ON_SUGGESTIONS: SuggestionPill[] = [
   { key: "plan", label: "Plan New Idea", kbd: "⇧Tab" },
   { key: "multitask", label: "Multitask" },
 ]
 
 export interface SuggestionPillsProps extends Omit<ComponentProps<"div">, "children"> {
-  /** 默认 #16 的两颗 */
+  /** Defaults to the two pills from #16 */
   items?: SuggestionPill[]
-  /** pill 的额外 class（屏幕按帧微调高度 / 内距用） */
+  /** Extra class for each pill (used to fine-tune height / padding per frame) */
   pillClassName?: string
 }
 
 /**
- * 空状态建议 pill 行：composer 框下方、与框左缘对齐的一排胶囊（一黑 + 描边）。
- * 用 kit Pill：黑 = solid-black（13px/500 白字）；描边 = outline + fill="transparent"（实测与页面同色，不是白底）。
- * 点击行为图上没有（推断为把提示填进输入框），这里只给 hover / 按下态。
- * 子元素 id = `<id>-<item.key>`。
+ * Empty-state suggestion pill row: pills aligned to the left edge below the composer box (one black + outlined).
+ * Uses kit Pill: black = solid-black (13px/500 white text); outline = outline + fill="transparent" (measured same color as page, not white).
+ * Click behavior isn't shown in the frame (inferred to fill the prompt into the input); only hover / pressed states are provided here.
+ * Child element id = `<id>-<item.key>`.
  */
 export function SuggestionPills({ items = EMPTY_STATE_SUGGESTIONS, pillClassName, className, ...rest }: SuggestionPillsProps) {
   return (

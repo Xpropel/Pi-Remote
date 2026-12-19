@@ -3,22 +3,22 @@ import type { PiBlockedBy } from "@/pi/model/composerButton"
 import { DEFAULT_PI_PREFS, LEGACY_STYLE_KEY, migratePiPrefs, PI_PREFS_KEY, setPiPref, storedThemeOf, type PiPrefs, type PiThemePref } from "@/pi/model/prefs"
 
 /*
- * 新界面的本机界面状态（plan §7.0、P5.3；取代 shell/shellStore.ts，后者 P7 删）。
- * PiApp 里调一次（桌面 / 手机切换时状态不丢），经 PiContainerProps 的 ui / act 交给所有容器。
- * 存 localStorage 的只有：侧栏 expanded / rail、右 pane 的视图、"更多 N"展开的组（键 pi_remote_pi_ui），
- * 以及显示选项等偏好（model/prefs.ts 的 PI_PREFS_KEY，第一次读时从旧键迁移）。其余是会话内状态，刷新即清。
- * 别的标签页改了偏好（storage 事件）：只接主题（P6.4，清单 D2），接过来的主题不写回存储（见 usePiUiState 里的 adoptedTheme）。
- * 开发画廊的 #/live 用 seed 摆起始状态、persist: false（不读不写存储，L2 对图稳定）。
- * 契约由 p5-base 定（R2/p5-lanes.md §2）：各线只读、只调 act；要加字段或动作写 lane-requests。
+ * Local UI state for the new shell (plan §7.0, P5.3; replaces shell/shellStore.ts, removed in P7).
+ * Called once in PiApp (survives desktop / phone switches); passed to all containers via PiContainerProps ui / act.
+ * Persisted to localStorage: only sidebar expanded / rail, right pane view, "More N" expanded groups (key pi_remote_pi_ui),
+ * and display prefs (PI_PREFS_KEY in model/prefs.ts, migrated from legacy key on first read). Rest is in-session, cleared on reload.
+ * Cross-tab pref updates (storage event): adopt theme only (P6.4, checklist D2); adopted theme is not written back (see adoptedTheme in usePiUiState).
+ * Dev gallery #/live uses seed with persist: false (no storage read/write, stable L2 snapshots).
+ * Contract owned by p5-base (R2/p5-lanes.md §2): lanes only read and call act; request new fields or actions via lane-requests.
  */
 
-/** 主区视图：会话 / 新建会话 / 设置 / 收件箱（设计 D §1 的全局待答清单） */
+/** Main view: session / new session / settings / inbox (global pending list in design D §1) */
 export type PiView = "session" | "new" | "settings" | "inbox"
 
-/** 右 pane（桌面）/ 推入页（手机）当前的视图 */
+/** Current view of right pane (desktop) / pushed page (phone) */
 export type PiPaneView = "changes" | "terminal" | "shell" | "file"
 
-/** 菜单、sheet、弹窗的打开状态：id 带线名前缀（"a:session-menu"、"c:model"），arg 是它作用的对象（会话 id、文件路径……） */
+/** Open state of menu, sheet, or dialog: id carries lane prefix ("a:session-menu", "c:model"); arg is target (session id, file path, ...) */
 export interface PiUiOverlay {
   id: string
   arg?: string
@@ -26,61 +26,61 @@ export interface PiUiOverlay {
 
 export interface PiUi {
   view: PiView
-  /** 桌面侧栏（⌘B）；存储 */
+  /** Desktop sidebar (Cmd+B); persisted */
   sidebar: "expanded" | "rail"
-  /** 右 pane / 推入页；null = 关着。存储（刷新后还是上次的视图） */
+  /** Right pane / pushed page; null = closed. Persisted (reopens last view after reload) */
   pane: PiPaneView | null
-  /** 文件视图当前的文件路径（pane = "file" 时） */
+  /** Current file path in file view (when pane = "file") */
   file: string | null
-  /** 命令面板（⌘K 只开这里，D-01） */
+  /** Command palette (Cmd+K opens only this, D-01) */
   paletteOpen: boolean
-  /** 手机：会话列表页 / 对话页 */
+  /** Phone: session list page / conversation page */
   phonePage: "list" | "chat"
-  /** 侧栏搜索：null = 没在搜；"" = 搜索框刚打开 */
+  /** Sidebar search: null = inactive; "" = search box just opened */
   search: string | null
-  /** 锚定菜单和 tray 上方的浮层面板（桌面） */
+  /** Anchored menus and popover panel above tray (desktop) */
   menu: PiUiOverlay | null
-  /** 手机 sheet（PiPhonePage 的 sheet 槽；390 下的弹窗也是 sheet） */
+  /** Phone sheet (PiPhonePage sheet slot; dialogs at 390px are also sheets) */
   sheet: PiUiOverlay | null
-  /** 桌面弹窗（PiDesktopShell 的 overlay 槽） */
+  /** Desktop dialog (PiDesktopShell overlay slot) */
   dialog: PiUiOverlay | null
-  /** "更多 N"展开的组（model/sidebarGroups.ts 的 sidebarGroupKey）；存储；改分组时清空 */
+  /** Expanded "More N" groups (sidebarGroupKey in model/sidebarGroups.ts); persisted; cleared when grouping changes */
   expanded: readonly string[]
-  /** 显示选项与设置里的偏好；存储 */
+  /** Display options and settings prefs; persisted */
   prefs: PiPrefs
-  /** 有可答的审批卡时是 "approval"：ApprovalContainer（b）写，ComposerContainer（c）读（D-08） */
+  /** "approval" when an answerable approval card exists: written by ApprovalContainer (b), read by ComposerContainer (c) (D-08) */
   blockedBy: PiBlockedBy
-  /** 设备选择中心（登录后首屏 / 手动打开；不持久化，静态画廊默认 false） */
+  /** Device selector hub (initial screen after login / manual open; not persisted, false in static gallery) */
   deviceHub: boolean
-  /** 从设备选择中心进入设置后，关闭设置时恢复回到设备选择中心（仅内存态，纯状态推进） */
+  /** After entering settings from device hub, restore back to device hub on close (in-memory only, pure transition) */
   returnToHub?: boolean
 }
 
-/** 起始状态（#/live 的 seed）：prefs 可以只给几项，其余用默认值 */
+/** Initial state (seed for #/live): prefs may be partial, remaining fields use defaults */
 export type PiUiSeed = Partial<Omit<PiUi, "prefs">> & { prefs?: Partial<PiPrefs> }
 
 export interface PiUiActions {
-  /** 回到会话视图（选哪个会话由调用方调 relay.selectRoom / selectListedSession）；手机切到对话页 */
+  /** Return to session view (caller calls relay.selectRoom / selectListedSession); phone switches to conversation page */
   openSession(): void
-  /** 关闭设置页并返回原处（从设备中心进入设置时回到设备中心，否则回到会话视图） */
+  /** Close settings and return where user came from (device hub if entered from there, otherwise session view) */
   closeSettings?(): void
-  /** 新建会话（⇧⌘O）：关右 pane，手机离开列表页 */
+  /** New session (Shift+Cmd+O): close right pane, phone leaves list page */
   newSession(): void
-  /** 设置（⌘,） */
+  /** Settings (Cmd+,) */
   openSettings(): void
-  /** 收件箱（设计 D §1：侧栏「待答」行进入） */
+  /** Inbox (design D §1: entered via sidebar "Pending" row) */
   openInbox(): void
-  /** 打开登录后设备选择中心 */
+  /** Open post-login device selector hub */
   openDeviceHub(): void
-  /** 关闭设备选择中心，回到工作区 */
+  /** Close device selector hub and return to workspace */
   closeDeviceHub(): void
   setView(view: PiView): void
   /** ⌘B */
   toggleSidebar(): void
   setPane(pane: PiPaneView | null): void
-  /** ⌘.：关着时打开上一次的视图（默认改动）；不在会话视图时不动 */
+  /** Cmd+.: when closed, opens last view (default changes); no-op outside session view */
   togglePane(): void
-  /** 打开文件视图 */
+  /** Open file view */
   openFile(path: string): void
   setPaletteOpen(open: boolean): void
   setPhonePage(page: "list" | "chat"): void
@@ -91,9 +91,9 @@ export interface PiUiActions {
   closeSheet(): void
   openDialog(dialog: PiUiOverlay): void
   closeDialog(): void
-  /** "更多 N" / "收起" */
+  /** "More N" / "Collapse" */
   toggleExpanded(groupKey: string): void
-  /** 改偏好；改分组时一并清空 expanded（setPiPref 的 clearExpanded） */
+  /** Update pref; clears expanded when changing grouping (setPiPref clearExpanded) */
   setPref<K extends Exclude<keyof PiPrefs, "v">>(key: K, value: PiPrefs[K]): void
   setBlockedBy(blockedBy: PiBlockedBy): void
 }
@@ -138,13 +138,13 @@ function write(key: string, value: string) {
   try {
     storage()?.setItem(key, value)
   } catch {
-    // 存储不可用 / 配额满：界面状态只在本页有效，不报错
+    // Storage unavailable / quota exceeded: UI state stays page-local without throwing
   }
 }
 
 const PANES: readonly string[] = ["changes", "terminal", "shell", "file"]
 
-/** 存储 → 界面状态里能存的那几项；坏数据逐项丢掉 */
+/** Storage → persistable UI state fields; drop invalid fields individually */
 function loadStored(): Partial<PiUi> {
   const out: Partial<PiUi> = { prefs: migratePiPrefs(read(PI_PREFS_KEY), read(LEGACY_STYLE_KEY)) }
   let raw: unknown = null
@@ -161,7 +161,7 @@ function loadStored(): Partial<PiUi> {
   return out
 }
 
-/** 两份偏好只差主题（偏好都经 migratePiPrefs 规整过：字段齐全，值都是标量） */
+/** Two pref objects differ only in theme (both normalized by migratePiPrefs: complete fields, scalar values) */
 function onlyThemeChanged(prev: PiPrefs, next: PiPrefs): boolean {
   if (prev.theme === next.theme) return false
   return (Object.keys(next) as (keyof PiPrefs)[]).every((key) => key === "theme" || prev[key] === next[key])
@@ -175,8 +175,8 @@ function initialUi(seed: PiUiSeed | undefined, persist: boolean): PiUi {
 }
 
 /**
- * 界面状态 + 动作。seed 只在第一次渲染时用；persist（默认 true）= 读写 localStorage。
- * 返回的 act 引用稳定，可以放进依赖数组。
+ * UI state + actions. seed applies only on first render; persist (default true) reads/writes localStorage.
+ * Returned act reference is stable and safe for dependency arrays.
  */
 export function usePiUiState(options: { seed?: PiUiSeed; persist?: boolean } = {}): [PiUi, PiUiActions] {
   const persist = options.persist ?? true
@@ -190,8 +190,8 @@ export function usePiUiState(options: { seed?: PiUiSeed; persist?: boolean } = {
     if (!persist) return
     write(PI_UI_KEY, JSON.stringify({ v: 1, sidebar: ui.sidebar, pane: ui.pane, expanded: ui.expanded }))
   }, [persist, ui.sidebar, ui.pane, ui.expanded])
-  // 别的标签页改了偏好（storage 事件）：只接主题（别的偏好照旧各页各管各的），而且接过来的这一次不写回存储。
-  // 本页别的偏好可能落后于存储，写回去会盖掉那一页刚改的，两页再来回互写、停不下来（P6 审查 P6-R1-1）。
+  // Cross-tab pref change (storage event): adopt theme only (other prefs stay per-tab), and do not write back.
+  // Other prefs in this tab may lag behind storage; writing back would clobber the other tab and cause an endless ping-pong (P6 review P6-R1-1).
   const adoptedTheme = useRef<PiThemePref | null>(null)
   const lastPrefs = useRef<PiPrefs | null>(null)
   useEffect(() => {
@@ -237,8 +237,8 @@ export function usePiUiState(options: { seed?: PiUiSeed; persist?: boolean } = {
       openDeviceHub: () => patch(() => ({ deviceHub: true, returnToHub: false, menu: null, search: null })),
       closeDeviceHub: () => patch(() => ({ deviceHub: false, returnToHub: false })),
       setView: (view) => patch(() => ({ view })),
-      // P13：共享侧栏（桌面 / 手机）的折叠读 prefs.sidebarCollapsed；
-      // 旧 ui.sidebar 继续保留（#/play 舞台用），两边一起翻，⌘B 才真的看得见效果。
+      // P13: shared sidebar (desktop / phone) collapse reads prefs.sidebarCollapsed;
+      // keep legacy ui.sidebar too (for #/play stage); flip both together so Cmd+B visibly works.
       toggleSidebar: () =>
         patch((cur) => ({
           sidebar: cur.sidebar === "expanded" ? "rail" : "expanded",

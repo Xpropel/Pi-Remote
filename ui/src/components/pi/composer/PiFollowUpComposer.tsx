@@ -33,15 +33,16 @@ import type { CImage, SlashGroup, SlashRow } from "./types"
 import { C_SECONDARY, inputText, SEND_MUTED_STILL, TOUCH_44_BOX, TOUCH_44_SELECTOR, type CVariant } from "./styles"
 import { inlineMentionRanges } from "./mentionInline"
 import { useComposerAssist } from "./useComposerAssist"
+import { t, tpl } from "../../../i18n/index.ts"
 
 export type { PiComposerButton } from "@/pi/model/composerButton"
 
-/** 句子里的 @ 引用垫的 pill（字由上面的输入框画，这里只画底色；外扩 2px 用 box-shadow，不挪字的位置） */
+/** Backing pill for inline @ mentions (text is drawn by the textarea above, this layer only draws the bg; 2px outward via box-shadow without shifting glyphs) */
 const MENTION_PILL = "rounded-[4px] bg-(--cw-link-chip-bg) text-transparent shadow-[0_0_0_2px_var(--cw-link-chip-bg)] [box-decoration-break:clone]"
 
 /**
- * TextSelector 文案段（模型名、"· 思考级别"）改用需要读的灰（两段 span 自己设色，盖过按钮继承的 kit secondary 色）；
- * 两段的色是自己设的，kit 的「悬停 / 打开时深一级」到不了它们，这里照 kit secondary 的口径补上（--cw-text-2）
+ * Override TextSelector label segments (model name, "· thinking level") to readable gray (the two spans set their own color, overriding the button's kit secondary color);
+ * because they set their own color, kit's "darker on hover/open" can't reach them, so mirror kit secondary here (--cw-text-2).
  */
 const C_SECONDARY_LABEL = cn(
   "[&>[data-slot=text-selector-label]]:text-[color:var(--cw-pi-text-secondary,var(--cw-text-3))] [&>[data-slot=text-selector-detail]]:text-[color:var(--cw-pi-text-secondary,var(--cw-text-3))]",
@@ -49,43 +50,43 @@ const C_SECONDARY_LABEL = cn(
 )
 
 /**
- * 手机引用 chip 的点击区（§4.4 ≥ 44，N8）：视觉高约 25，::after 高 44、下沿 = chip 下沿，只往上外扩约 19（框的上内距 12 和上一行之间）；
- * 不往下伸，免得压住下一行的待发图角标和输入框（P6 清单 E12，编排 10-25 17:44 定的方案 b：相邻目标隔 8，design §4.4）。
- * 比 44 窄的 chip 左右居中补到 44。
- * ::after 用 -z-10 压在 chip 行（isolate）里所有 chip 的下面：折成多行时外扩区只占行间空白，不盖住别的 chip。
+ * Mobile mention chip tap target (section 4.4 >= 44, N8): visual height ~25, ::after height 44 aligned to the chip's bottom edge, expanding ~19 upward only (between top padding 12 and row above);
+ * never expands downward so it won't overlap image badges or the input below (P6 checklist E12, option b: 8px gap between adjacent targets, design section 4.4).
+ * Chips narrower than 44 are centered horizontally up to 44.
+ * ::after uses -z-10 beneath all chips in the isolated chip row: when wrapped onto multiple lines, expansion occupies only inter-row whitespace.
  */
 const CHIP_TOUCH_44 =
   "relative after:absolute after:left-1/2 after:bottom-0 after:-z-10 after:h-11 after:w-full after:min-w-11 after:-translate-x-1/2 after:content-['']"
 
-/** 输入区状态机 S0–S7（design §1.6，产品里是 composerMachine.ts） */
+/** Composer state machine S0-S7 (design section 1.6; composerMachine.ts in product) */
 export type PiComposerState = "S0" | "S1" | "S2" | "S3" | "S4" | "S5" | "S6" | "S7"
 
-/** 默认占位；非默认只用 §1.6 的三种短句（"写好先排队""输入已禁用""发送时载入"），原因写进框下状态行 */
-export const FOLLOW_UP_PLACEHOLDER = "继续追问…"
-/** S7 和审批禁用的占位 */
-export const BLOCKED_PLACEHOLDER = "输入已禁用"
+/** Default placeholder; non-defaults only use the three short strings from section 1.6 ("Queue while busy", "Input disabled", "Load on send"), with details in the status row below */
+export const FOLLOW_UP_PLACEHOLDER = t("Continue asking…")
+/** S7 and approval-blocked placeholder */
+export const BLOCKED_PLACEHOLDER = t("Input disabled")
 
-/** 输入区最高（ComposerCard.tsx 的 INPUT_MAX_HEIGHT_PHONE / INPUT_MAX_HEIGHT），超出在框内滚动 */
+/** Max input height (ComposerCard.tsx INPUT_MAX_HEIGHT_PHONE / INPUT_MAX_HEIGHT); scrolls inside beyond this */
 const INPUT_MAX_PHONE = 132
 const INPUT_MAX_DESKTOP = 200
-/** 斜杠 / @ 菜单最高：手机键盘开着时限在可视视口里 288，桌面 360（design slash-menu） */
+/** Max slash / @ menu height: 288 inside visual viewport with mobile keyboard open, 360 on desktop (design slash-menu) */
 const ASSIST_MAX_PHONE = 288
 const ASSIST_MAX_DESKTOP = 360
-/** composer 上沿和浮层下沿的间距（菜单锚点的 mb-2） */
+/** Gap between composer top edge and popover bottom edge (mb-2 on menu anchor) */
 const MENU_GAP = 8
-/** 输入框上方浮层的入场：和 Radix 菜单同一套（motion.css 的 pi-overlay-in；减少动效时由全局规则关掉） */
+/** Enter animation for popovers above the input: matches Radix menus (pi-overlay-in in motion.css; disabled globally under reduced motion) */
 const MENU_ENTER = "animate-[pi-overlay-in_var(--pi-motion-in)_var(--pi-ease-out)_both]"
-/** 按下时不抢输入框的焦点（手机：键盘不收，design §4.2 第 6、7 条） */
+/** Don't steal focus from the input on press (mobile: keep keyboard open, design section 4.2 items 6-7) */
 const keepFocus = (event: { preventDefault(): void }) => event.preventDefault()
-/** 键盘浮层里只有非输入元素不抢焦点；浮层自带搜索框仍可正常聚焦输入 */
+/** Inside keyboard popovers, only non-input elements keep focus on the composer; embedded search inputs still focus normally */
 const keepPopoverFocus = (event: { target: EventTarget | null; preventDefault(): void }) => {
   if (event.target instanceof Element && event.target.closest("input, textarea, select, [contenteditable='true']")) return
   event.preventDefault()
 }
-/** 发出后等回执超过这么久，黑圆钮里的 ↑ 才换成转圈（和框下"发送中…"同一个门槛，快的发送不闪一下） */
+/** Delay before swapping the ↑ arrow in the black circle button to a spinner while waiting for ack (same threshold as "Sending..." below, so fast sends don't flash) */
 const SENDING_SPINNER_DELAY = 200
 
-/** on 持续为真超过 ms 之后才返回真 */
+/** Returns true only after `on` stays true for more than `ms` */
 function useLate(on: boolean, ms: number): boolean {
   const [late, setLate] = useState(false)
   useEffect(() => {
@@ -98,15 +99,15 @@ function useLate(on: boolean, ms: number): boolean {
   }, [on, ms])
   return on && late
 }
-/** 手机顶栏内容高（量不到顶栏时的兜底：安全区 + 52 = 舞台 99） */
+/** Mobile topbar content height (fallback when unmeasurable: safe area + 52 = stage 99) */
 const PHONE_TOPBAR_H = 52
 
 /**
- * 手机 composer 上方的浮层能用多高（P6.3，design §4.2 第 7 条：限在 99…(可视视口高 − dock − 8)）：
- * 从顶栏下沿到 composer 上沿 − 8。可视视口变了（键盘、visualViewport 的 resize / scroll 经视口帧）或 composer 长高时重量。
- * 菜单先开、键盘后弹时 composer 只是被推高、尺寸不变，ResizeObserver 不报，所以开着时也直接听视口。
- * 手机顶栏不一定在 composer 所在的 [data-pi-shell] 里，按整页找。
- * active 为假（没有浮层开着）时返回 null。
+ * Available height for popovers above the mobile composer (P6.3, design section 4.2 item 7: bounded to 99...(visual viewport height - dock - 8)):
+ * from topbar bottom edge to composer top edge - 8. Remeasures on visual viewport changes (keyboard, visualViewport resize/scroll via frame) or composer growth.
+ * When the keyboard opens after the menu, the composer moves up without resizing so ResizeObserver won't fire -- listen to viewport directly while active.
+ * The mobile topbar isn't necessarily inside the composer's [data-pi-shell], so query the full document.
+ * Returns null when inactive (no popover open).
  */
 function useMenuRoom(rootRef: RefObject<HTMLDivElement | null>, active: boolean): number | null {
   const frame = usePiFrame()
@@ -142,10 +143,10 @@ function useMenuRoom(rootRef: RefObject<HTMLDivElement | null>, active: boolean)
 }
 
 /**
- * 手机键盘开着时的 + / 模型菜单（P6.3，design §4.2 第 7 条）：输入框上方的浮层（宽 = composer 宽），不是 sheet——
- * sheet 会被键盘挡住、或者一打开就把键盘收掉。按下浮层里的任何地方都不抢输入框的焦点（键盘不收）；
- * 点浮层和 + / 模型钮以外的地方关闭（登记为 menu 层：有外壳 Esc 分层时 Esc 也关它）。
- * 内容（PiAttachMenu bare、手机 PiModelMenu）选中后经 PiMenuCloseContext 关。
+ * + / model menu while the mobile keyboard is open (P6.3, design section 4.2 item 7): popover above the input (width = composer width), not a sheet --
+ * a sheet would be covered by the keyboard or dismiss it on open. Pressing anywhere inside won't steal focus (keyboard stays open);
+ * clicking outside the popover and + / model button closes it (registered as a menu layer so Esc closes it when layered Esc is active).
+ * Content (PiAttachMenu bare, mobile PiModelMenu) closes via PiMenuCloseContext on selection.
  */
 function KeyboardMenu({ kind, maxHeight, onClose, children }: { kind: "plus" | "model"; maxHeight: number | null; onClose: () => void; children: ReactNode }) {
   const ref = useRef<HTMLDivElement>(null)
@@ -190,72 +191,72 @@ export interface PiFollowUpComposerProps extends Omit<ComponentProps<"div">, "ch
   state: PiComposerState
   draft?: string
   images?: CImage[]
-  /** @ 引用的路径（框内显示文件名 chip） */
+  /** @ mentioned paths (shown as filename chips in the box) */
   mentions?: string[]
   model: { name: string; thinking: string; provider?: string; modelId?: string }
-  /** 两层形态（聚焦或多行时）；有草稿换行、图片或引用时自动两层 */
+  /** Two-layer layout (focused or multiline); auto-enables on draft newline, images, or mentions */
   layered?: boolean
   placeholder?: string
-  /** 文字末尾的静态光标（聚焦中） */
+  /** Static caret at end of text (focused state) */
   caret?: boolean
-  /** 模型菜单打开（静态态：选择器呈打开态；可交互：受控的打开状态，配 onModelOpenChange） */
+  /** Model menu open (static: selector appears open; interactive: controlled state with onModelOpenChange) */
   modelOpen?: boolean
-  /** + 菜单打开（静态态：+ 呈按下态；可交互：受控的打开状态，配 onPlusOpenChange） */
+  /** + menu open (static: + appears pressed; interactive: controlled state with onPlusOpenChange) */
   plusOpen?: boolean
-  /** 替换模型选择器（例如外层包了菜单触发器） */
+  /** Replace model selector (e.g. wrapped in a menu trigger externally) */
   modelSlot?: ReactNode
-  /** 听写等尾部辅助按钮（P4 可交互；不传时零 DOM 改动） */
+  /** Trailing helper button such as dictation (P4 interactive; zero DOM change when omitted) */
   voiceSlot?: ReactNode
-  /** v1.2（D-08）：可答审批卡在等回答（见 PiComposerDock.blockedBy） */
+  /** v1.2 (D-08): answerable approval card waiting for response (see PiComposerDock.blockedBy) */
   blockedBy?: "approval" | null
-  /** v1.2（D-02）：键盘开着时的原因，放两层上层首行（13px、secondary、单行截断，在引用 chip 行之上） */
+  /** v1.2 (D-02): reason shown when keyboard is open; placed on the first line of the upper layer (13px, secondary, single-line truncate, above mention chips) */
   topNote?: string
-  /* ---------- P4 可交互（静态态不读） ---------- */
-  /** true = 静态态（画廊截图，和冻结版逐像素一致）；不传时取 PiStaticContext（画廊舞台 = true，#/play 与产品 = false） */
+  /* ---------- P4 interactive (ignored in static mode) ---------- */
+  /** true = static mode (gallery screenshot, pixel-identical to frozen version); defaults to PiStaticContext (gallery stage = true, #/play and product = false) */
   static?: boolean
-  /** 改草稿（给了就受控：输入框的值 = draft；不给时输入框自己记） */
+  /** Draft setter (controlled when provided: input value = draft; otherwise manages internal state) */
   onDraftChange?: (draft: string) => void
-  /** 发送：桌面 Enter（⇧Enter 换行）、点黑圆钮；手机只靠黑圆钮（design §4.2 第 8 条） */
+  /** Send: desktop Enter (⇧Enter newline) or black circle button; mobile uses black circle button only (design section 4.2 item 8) */
   onSend?: () => void
-  /** 停止生成：点黑圆停止（S3）或裸停止图标（S4） */
+  /** Stop generation: black circle stop (S3) or bare stop icon (S4) */
   onStop?: () => void
-  /** + 菜单的内容：桌面放进锚定菜单 PiMenu（PiAttachMenu）；手机键盘开着时放进输入框上方的浮层（PiAttachMenu phone bare） */
+  /** Content of + menu: desktop renders inside anchored PiMenu (PiAttachMenu); mobile with keyboard open renders in popover above input (PiAttachMenu phone bare) */
   plusMenu?: ReactNode
   onPlusOpenChange?: (open: boolean) => void
-  /** 模型菜单的内容（PiModelMenu）：桌面锚定菜单；手机键盘开着时输入框上方的浮层 */
+  /** Content of model menu (PiModelMenu): anchored menu on desktop; popover above input when mobile keyboard is open */
   modelMenu?: ReactNode
   onModelOpenChange?: (open: boolean) => void
   /**
-   * + / 模型由容器开底部 PiSheet（手机键盘收起时，design §4.2 第 7 条），这里只回调 on…OpenChange；默认 = 手机。
-   * 手机传 false（键盘开着）：+ / 模型是输入框上方的浮层（内容 = plusMenu / modelMenu），按下不抢输入框焦点
+   * When true, container opens a bottom PiSheet for + / model (mobile keyboard closed, design section 4.2 item 7) and this only fires on...OpenChange; defaults to phone.
+   * Passing false on mobile (keyboard open) renders + / model as a popover above the input (plusMenu / modelMenu) without stealing focus.
    */
   menusAsSheet?: boolean
-  /** 斜杠菜单：空查询的浏览分组；不给 = 不弹 */
+  /** Slash menu: browse groups for empty query; omitted = disabled */
   slashGroups?: SlashGroup[]
-  /** 选中一条斜杠命令；不给 = 把"/命令 "填进输入框 */
+  /** Select a slash command; omitted = fills "/command " into the input */
   onSlashCommand?: (row: SlashRow) => void
-  /** @ 候选池（本会话出现过的文件）；不给 = 不弹 */
+  /** @ candidate pool (files seen in this session); omitted = disabled */
   mentionPool?: readonly string[]
-  /** 改引用（选中 @ 候选、空输入框里退格删最后一个）；不给时自己记 */
+  /** Update mentions (select @ candidate or backspace last chip on empty input); manages internal state if omitted */
   onMentionsChange?: (paths: string[]) => void
-  /** 点引用 chip 的移除钮（或退格删引用）；不给时退回 onMentionsChange */
+  /** Click remove button on mention chip (or backspace to delete mention); falls back to onMentionsChange if omitted */
   onRemoveMention?: (path: string) => void
-  /** 移除第 i 张待发图 */
+  /** Remove pending image at index i */
   onRemoveImage?: (index: number) => void
-  /** 粘贴截图或拖拽文件到输入框时导入（图片、文本/代码文件等） */
+  /** Import pasted screenshots or dropped files (images, text/code files, etc.) */
   onImportFiles?: (files: readonly File[]) => void
-  /** 拖拽文件到输入框时的可选回调（直接调用方使用；默认走 onImportFiles） */
+  /** Optional callback for files dropped on the input (used by direct callers; defaults to onImportFiles) */
   onDropFiles?: (files: FileList | File[]) => void
-  /** 兼容其它调用方：只传 onAddFiles 时在拖入/粘贴文件后回调 */
+  /** Compat for other callers: invokes onAddFiles on drop/paste when only onAddFiles is supplied */
   onAddFiles?: (files: FileList) => void
   /**
-   * P5 桌面 ↑ / ↓ 提示词历史（design K04）：只在桌面、不在输入法组字、没按修饰键、输入框可输入（不是 S7、不是审批只读）、
-   * 斜杠 / @ 菜单没拦下时回调；返回 true = 已经换了草稿（拦掉默认的移动光标，光标放到末尾）。手机不回调。不给 = 方向键照常
+   * P5 desktop ↑ / ↓ prompt history (design K04): fires only on desktop, outside IME composition, no modifiers, input editable (not S7 or approval-readonly),
+   * and when slash / @ menu didn't intercept; return true = draft replaced (suppresses default caret move and puts caret at end). Never fires on mobile.
    */
   onHistoryKey?: (key: { direction: "older" | "newer"; value: string; selectionStart: number | null; selectionEnd: number | null }) => boolean
 }
 
-/** 静态光标：1px 竖线，跟在文字末尾 */
+/** Static caret: 1px vertical bar following end of text */
 function Caret() {
   return <span aria-hidden data-slot="pi-composer-caret" className="ml-px inline-block h-[1.1em] w-px bg-(--cw-text) align-[-0.18em]" />
 }
@@ -263,17 +264,17 @@ function Caret() {
 const INTERACTIVE_TARGET = "button, a, input, textarea, select, [role='option'], [role='menuitem'], [contenteditable='true']"
 
 /**
- * follow-up composer（design §1.6）：空闲时单行胶囊，聚焦或多行时长成两层。
- * 框内槽位固定：左 +，其右"模型 · 思考级别 ∨"，最右黑圆钮（S4 时其左多一个裸停止图标）。
- * 视觉尺寸：桌面单行 46 / 两层 ≥ 98，圆钮 26；手机单行 52 / 两层 ≥ 92，圆钮 40（点击区 48）、+ 32（点击区 44）。
- * 两层形态的圆角 20 是推断（Cursor 只拍到单行胶囊和空状态大框）。
- * 黑圆钮的状态与名称按 composerBlockOf（pi/model/composerButton.ts）："发送 / 停止 / 发送（不可用）"（§4.7）。
+ * Follow-up composer (design section 1.6): single-line pill when idle, expands to two layers when focused or multiline.
+ * Fixed inner slots: left +, then "model · thinking ∨", right black circle button (plus bare stop icon on its left in S4).
+ * Visual sizes: desktop single 46 / two-layer >= 98, circle 26; mobile single 52 / two-layer >= 92, circle 40 (tap 48), + 32 (tap 44).
+ * 20px radius in two-layer mode is inferred (Cursor frames only show single-line pill and empty-state box).
+ * Black circle state and label follow composerBlockOf (pi/model/composerButton.ts): "Send / Stop / Send (disabled)" (section 4.7).
  *
- * P4 可交互（不是静态态时）：真输入框 textarea（data-cw-id="pi-composer-input"，手机 16px、Enter 换行）；
- * 输入框聚焦时长成两层（单行 / 两层切换时输入框不重建：子元素带 key，焦点和光标都留着）；
- * 斜杠 / @ 菜单挂在输入框上（useComposerAssist）；+ / 模型桌面是锚定菜单（PiCMenu），手机由容器开 sheet。
- * P6.3（design §4.2 第 7 条）：手机键盘开着时 + / 模型是输入框上方的浮层（KeyboardMenu），斜杠 / @ 菜单同一个位置；
- * 这几个浮层都限在顶栏下沿 … composer 上沿 − 8 之间（useMenuRoom）。点击区按邻居间距收窄（TOUCH_44_BOX / SELECTOR，清单 E12）。
+ * P4 interactive (non-static): real textarea (data-cw-id="pi-composer-input", 16px on mobile, Enter for newline);
+ * expands to two layers on focus (children carry keys so textarea isn't remounted and keeps focus/caret);
+ * slash / @ menu attaches to the textarea (useComposerAssist); + / model are anchored menus on desktop (PiCMenu) and sheets via container on mobile.
+ * P6.3 (design section 4.2 item 7): with mobile keyboard open, + / model render as a popover above the input (KeyboardMenu), same spot as slash / @ menu;
+ * all popovers are bounded between topbar bottom and composer top - 8 (useMenuRoom). Tap targets tighten to match neighbor gaps (TOUCH_44_BOX / SELECTOR, checklist E12).
  */
 export function PiFollowUpComposer({
   variant,
@@ -317,7 +318,7 @@ export function PiFollowUpComposer({
   const phone = variant === "phone"
   const sheetMenus = menusAsSheet ?? phone
 
-  /* ---------- 草稿、光标、引用（可交互：受控或自己记；静态态：只读 props） ---------- */
+  /* ---------- Draft, caret, mentions (interactive: controlled or local; static: read-only props) ---------- */
   const [innerDraft, setInnerDraft] = useState(draft)
   const value = isStatic || onDraftChange ? draft : innerDraft
   const [innerMentions, setInnerMentions] = useState(mentions)
@@ -346,23 +347,23 @@ export function PiFollowUpComposer({
 
   const hasContent = value.trim().length > 0 || images.length > 0
   const disabled = state === "S7"
-  // v1.2 D-08：审批禁用不是 S7。输入只读（草稿保留），+ / / / @ 不响应；停止不受影响
+  // v1.2 D-08: approval block is not S7. Input is read-only (draft kept), + / / / @ disabled; stop is unaffected
   const blocked = blockedBy === "approval"
   const block = composerBlockOf(state, blockedBy ?? null, hasContent)
   const btn = block.button
   const canSend = btn.variant === "send" && !btn.disabled
-  // S2 发送中（等回执）：可交互时过了门槛才转圈；静态态（画廊）直接画转圈
+  // S2 sending (awaiting ack): interactive spins only after delay threshold; static (gallery) spins immediately
   const sending = btn.variant === "send" && btn.disabled
   const sendingLate = useLate(!isStatic && sending, SENDING_SPINNER_DELAY)
   const spinning = sending && (isStatic || sendingLate)
   const hint = blocked ? BLOCKED_PLACEHOLDER : (placeholder ?? FOLLOW_UP_PLACEHOLDER)
-  // 非默认短占位（§1.6 的"写好先排队""输入已禁用""发送时载入"）用需要读的灰字（§4.6）
+  // Non-default short placeholders (section 1.6 "Queue while busy", "Input disabled", "Load on send") use readable gray (section 4.6)
   const reasonHint = !value && hint !== FOLLOW_UP_PLACEHOLDER
-  // 手机 S7 和审批禁用：输入不可用，模型选择器没用，隐藏；胶囊仍是单行（§1.6）
+  // Mobile S7 and approval block: input unavailable so model selector is useless; hide it and keep pill single-line (section 1.6)
   const hideModel = phone && block.hideModelOnPhone && modelSlot == null
   const hintColor = reasonHint ? C_SECONDARY : "text-(--cw-text-4)"
 
-  /* ---------- 菜单 ---------- */
+  /* ---------- Menus ---------- */
   const [plusIsOpen, setPlusOpen] = usePiControllableOpen(isStatic ? undefined : plusOpen, onPlusOpenChange)
   const [modelIsOpen, setModelOpen] = usePiControllableOpen(isStatic ? undefined : modelOpen, onModelOpenChange)
   const plusPressed = (isStatic ? plusOpen : plusIsOpen) && !blocked
@@ -379,7 +380,7 @@ export function PiFollowUpComposer({
     mentions: mentionList,
     addMention: (path) => setMentions([...mentionList, path]),
   })
-  // 句子里的 @ 引用：输入框底下垫一层同排版的透明字，只给引用画 pill；滚动跟着输入框
+  // Inline @ mentions: transparent mirror layer beneath textarea draws pills only under mentions; scrolls in sync with textarea
   const inlineMentions = useMemo(() => (isStatic ? [] : inlineMentionRanges(value, mentionPool ?? [])), [isStatic, value, mentionPool])
   const pillsRef = useRef<HTMLDivElement>(null)
   const syncPills = () => {
@@ -390,12 +391,12 @@ export function PiFollowUpComposer({
     under.scrollLeft = el.scrollLeft
   }
   useLayoutEffect(syncPills)
-  // P6.3（design §4.2 第 7 条）：手机键盘开着（menusAsSheet 为假）时 + / 模型是输入框上方的浮层（KeyboardMenu），按下不抢输入框焦点；
-  // 键盘收起回到 sheet（容器开）。桌面照旧是锚定菜单（PiCMenu）
+  // P6.3 (design section 4.2 item 7): with mobile keyboard open (menusAsSheet false), + / model render as a popover above input (KeyboardMenu) without stealing focus;
+  // when keyboard closes, return to container sheet. Desktop stays anchored menu (PiCMenu).
   const popoverMenus = !isStatic && phone && !sheetMenus
   const plusPopover = popoverMenus && !assist.open && plusIsOpen && plusMenu != null && !disabled && !blocked
   const modelPopover = popoverMenus && !assist.open && !plusPopover && modelIsOpen && modelMenu != null && !disabled && !hideModel
-  // 键盘收起（浮层换成 sheet）、或键盘开着时斜杠 / @ 菜单打开（同一个位置）：只关真正开着过的 + / 模型浮层（不误关 sheet）
+  // When keyboard closes (popover -> sheet) or slash / @ menu opens while keyboard is open (same slot): close only + / model popovers that were actually open (never sheets)
   const lastMode = useRef({ popover: popoverMenus, assist: assist.open, plusPopover, modelPopover })
   useEffect(() => {
     const was = lastMode.current
@@ -407,9 +408,9 @@ export function PiFollowUpComposer({
     if (was.modelPopover && modelIsOpen) setModelOpen(false)
   }, [popoverMenus, assist.open, plusPopover, modelPopover, plusIsOpen, modelIsOpen, setPlusOpen, setModelOpen])
 
-  /* ---------- 文字溢出换两层（独立单行探针 + IME / 迟滞防抖动） ---------- */
+  /* ---------- Overflow to two layers (standalone single-line probe + IME / hysteresis anti-jitter) ---------- */
   const rootRef = useRef<HTMLDivElement>(null)
-  // 手机上 composer 上方的浮层（斜杠 / @、键盘开着时的 + / 模型）能用的高度：顶栏下沿 … composer 上沿 − 8
+  // Available height for popovers above mobile composer (slash / @, + / model with keyboard open): topbar bottom to composer top - 8
   const menuRoom = useMenuRoom(rootRef, !isStatic && phone && (assist.open || plusPopover || modelPopover))
   const measureRef = useRef<HTMLSpanElement>(null)
   const composingRef = useRef(false)
@@ -418,9 +419,9 @@ export function PiFollowUpComposer({
   valueRef.current = value
   const [textOverflow, setTextOverflow] = useState(false)
   const contentTwoLayer = value.includes("\n") || images.length > 0 || mentionList.length > 0
-  // 手机一直两层（Cursor 手机端同一做法）：390 宽的单行胶囊放下"模型 · 思考级别"后，占位只剩两个字；
-  // 只有 S7 / 审批禁用（模型选择器隐藏，下层没东西）仍是单行。
-  // 桌面只有在文字真正溢出单行可用宽度、含换行或带附件/引用时才长成两层，点击聚焦不会展开。
+  // Mobile stays two-layer (same as Cursor mobile): on 390px, a single-line pill with "model · thinking" leaves room for only two chars of placeholder;
+  // only S7 / approval block (model selector hidden, empty bottom row) stays single-line.
+  // Desktop expands to two layers only when text overflows single-line width, contains newlines, or has attachments/mentions -- focusing alone never expands.
   const twoLayer = (phone && !hideModel) || layered || contentTwoLayer || (!isStatic && textOverflow)
   const twoLayerRef = useRef(twoLayer)
   twoLayerRef.current = twoLayer
@@ -475,8 +476,8 @@ export function PiFollowUpComposer({
     return () => ro.disconnect()
   }, [isStatic, phone])
 
-  // 桌面 + / 模型锚定菜单和斜杠 / @ 菜单一样浮在框上沿以上 MENU_GAP，不压框边、不盖输入区：
-  // Radix 从触发钮量 sideOffset，所以要加上触发钮上沿到框上沿的距离（两层时钮在下层），打开时量
+  // Desktop + / model anchored menus float MENU_GAP above the box top like slash / @ menus instead of overlapping border or input:
+  // Radix measures sideOffset from the trigger, so add the trigger-top to box-top distance (in two-layer mode the trigger is in the lower row).
   const [triggerDrop, setTriggerDrop] = useState(0)
   const anchoredOpen = !isStatic && !sheetMenus && !popoverMenus && (plusIsOpen || modelIsOpen)
   useLayoutEffect(() => {
@@ -488,7 +489,7 @@ export function PiFollowUpComposer({
     setTriggerDrop((prev) => (prev === next ? prev : next))
   }, [anchoredOpen, plusIsOpen, twoLayer])
 
-  // 两层时输入区随内容长高（最高 132 / 200，超出框内滚动）；单行时一行
+  // Two-layer mode auto-grows with content (max 132 / 200, scrolls inside beyond that); single-line mode stays one row
   useLayoutEffect(() => {
     const el = inputRef.current
     if (isStatic || !el) return
@@ -523,12 +524,12 @@ export function PiFollowUpComposer({
   const showVoiceError = (code: string) => {
     const message =
       code === "not-allowed"
-        ? "麦克风权限未开启"
+        ? t("Microphone permission is off")
         : code === "service-not-allowed"
-          ? "当前设备未安装系统语音服务，可在「设置 › 通用」配置云端语音"
+          ? t("No system speech service installed — configure Cloud STT in Settings › General")
           : code === "no-speech"
-            ? "未检测到语音，请重试"
-            : "语音输入暂不可用"
+            ? t("No speech detected, please try again")
+            : t("Voice input is currently unavailable")
     setVoiceError(message)
     hapticWarning()
     if (voiceErrorTimerRef.current !== null) window.clearTimeout(voiceErrorTimerRef.current)
@@ -577,7 +578,7 @@ export function PiFollowUpComposer({
     ? {}
     : {
         ref: rootRef,
-        // 点框里的空白处 = 聚焦输入框
+        // Clicking blank area inside the box focuses the textarea
         onMouseDown: (event: MouseEvent<HTMLDivElement>) => {
           if ((event.target as HTMLElement).closest(INTERACTIVE_TARGET)) return
           event.preventDefault()
@@ -619,14 +620,14 @@ export function PiFollowUpComposer({
         },
       }
 
-  /* ---------- 部件 ---------- */
-  // 浮层模式（手机键盘开着）：按下 + / 模型不抢输入框的焦点，键盘不收（同黑圆钮）；点一下开关浮层
+  /* ---------- Parts ---------- */
+  // Popover mode (mobile keyboard open): pressing + / model keeps input focus and keyboard open (same as black circle button); clicking toggles popover
   const keepInputFocus = popoverMenus ? { onPointerDown: keepFocus, onMouseDown: keepFocus } : {}
   const plusButton = (
     <RoundIconButton
       variant="plus"
       data-cw-id="pi-composer-plus"
-      aria-label="添加图片、文件或命令"
+      aria-label={t("Add an image, file, or command")}
       aria-haspopup={!isStatic && sheetMenus ? "dialog" : "menu"}
       aria-expanded={plusPressed ? true : false}
       disabled={disabled || blocked}
@@ -649,7 +650,7 @@ export function PiFollowUpComposer({
     <button
       type="button"
       data-cw-id="pi-composer-model"
-      aria-label={model.thinking ? `模型 ${model.name}，思考级别 ${model.thinking}，切换模型` : `模型 ${model.name}，切换模型`}
+      aria-label={model.thinking ? tpl`Model ${model.name}, reasoning level ${model.thinking}, switch model` : tpl`Model ${model.name}, switch model`}
       title={model.thinking ? `${model.name} · ${model.thinking}` : model.name}
       aria-haspopup={!isStatic && sheetMenus ? "dialog" : "menu"}
       aria-expanded={modelPressed ? true : false}
@@ -674,15 +675,15 @@ export function PiFollowUpComposer({
       data-cw-id="pi-composer-model"
       tone="secondary"
       size="md"
-      // P5：模型不支持思考级别时（thinking 为空）只写模型名。思考级别单独一段不收缩：放不下时截模型名，级别一直看得见
+      // P5: omit thinking detail when model doesn't support it (empty thinking). Keep thinking non-shrinking so model name truncates first and level stays visible
       label={model.name}
       detail={model.thinking ? `· ${model.thinking}` : undefined}
-      aria-label={model.thinking ? `模型 ${model.name}，思考级别 ${model.thinking}，切换模型` : `模型 ${model.name}，切换模型`}
+      aria-label={model.thinking ? tpl`Model ${model.name}, reasoning level ${model.thinking}, switch model` : tpl`Model ${model.name}, switch model`}
       aria-haspopup={!isStatic && sheetMenus ? "dialog" : "menu"}
       aria-expanded={modelPressed ? true : false}
       open={modelPressed}
       disabled={disabled}
-      // C6：模型名是用户判断当前模型的唯一可见信息，文字用 --cw-pi-text-secondary（kit secondary 是 --cw-text-3，3.8:1）
+      // C6: model name is the sole visible cue for the active model, so use --cw-pi-text-secondary (kit secondary --cw-text-3 is 3.8:1)
       className={cn("min-w-0", C_SECONDARY_LABEL)}
       onClick={!isStatic && (sheetMenus || popoverMenus || modelMenu == null) ? () => setModelOpen(!modelIsOpen) : undefined}
       {...keepInputFocus}
@@ -701,7 +702,7 @@ export function PiFollowUpComposer({
   const ghostStop = btn.ghostStop ? (
     <GhostIconButton
       data-cw-id="pi-composer-ghost-stop"
-      label="停止生成"
+      label={t("Stop generating")}
       icon={<Square />}
       className={cn(phone && cn(TOUCH_44_BOX, "size-8 [&>svg]:size-5"))}
       onClick={isStatic ? undefined : onStop}
@@ -715,10 +716,10 @@ export function PiFollowUpComposer({
       disabled={btn.disabled && btn.variant !== "send-muted"}
       aria-disabled={btn.disabled || undefined}
       size={phone ? 40 : "md"}
-      icon={spinning ? <PiSpinner size={phone ? 16 : 12} strokeWidth={phone ? 2 : 1.75} label="正在发送" className="text-(--cw-primary-fg)" /> : undefined}
+      icon={spinning ? <PiSpinner size={phone ? 16 : 12} strokeWidth={phone ? 2 : 1.75} label={t("Sending")} className="text-(--cw-primary-fg)" /> : undefined}
       className={cn(
         btn.variant === "send-muted" && SEND_MUTED_STILL,
-        // 转圈时黑圆不再半透明：这时它表示"正在发"，不是"不能点"；悬停也不变色
+        // Keep black circle opaque while spinning: it means "sending", not "disabled"; hover doesn't recolor either
         spinning && "disabled:opacity-100 disabled:hover:bg-(--cw-primary)",
         phone && "relative after:absolute after:inset-[-4px] after:content-['']",
         phone && btn.variant !== "stop" && "[&>svg]:size-[18px]",
@@ -727,7 +728,7 @@ export function PiFollowUpComposer({
       {...(isStatic
         ? {}
         : {
-            // 点发送不抢输入框的焦点（手机：不收键盘，design §4.2 第 6 条）
+            // Tapping send must not steal input focus (mobile: keep keyboard open, design section 4.2 item 6)
             onPointerDown: (event: { preventDefault(): void }) => event.preventDefault(),
             onClick: () => {
               hapticImpact("light")
@@ -738,8 +739,8 @@ export function PiFollowUpComposer({
     />
   )
 
-  // 发送键偏好（Enter / Ctrl+Enter）：与设置页 v2 的 prefs.sendKey 同一决策；
-  // 光标由本组件自己的 pendingCaret 恢复，所以 restoreCaret=false。
+  // Send key preference (Enter / Ctrl+Enter): same decision as settings v2 prefs.sendKey;
+  // caret is restored by this component's pendingCaret, so restoreCaret=false.
   const onComposerEnter = useComposerEnter({
     value,
     setValue: (next, caret) => setDraftValue(next, caret),
@@ -757,7 +758,7 @@ export function PiFollowUpComposer({
     if (event.nativeEvent.isComposing || event.keyCode === 229) return
     const plain = !event.shiftKey && !event.altKey && !event.ctrlKey && !event.metaKey
     const el = event.currentTarget
-    // K04 桌面 ↑ / ↓ 提示词历史：拦不拦（光标在首 / 末行）由容器按 chat/promptHistory.ts 判断；换了草稿就把光标放到末尾
+    // K04 desktop ↑ / ↓ prompt history: container decides whether to intercept (caret on first/last line) via chat/promptHistory.ts; move caret to end on swap
     if ((event.key === "ArrowUp" || event.key === "ArrowDown") && plain && !phone && onHistoryKey && !disabled && !blocked) {
       const handled = onHistoryKey({
         direction: event.key === "ArrowUp" ? "older" : "newer",
@@ -772,7 +773,7 @@ export function PiFollowUpComposer({
         return
       }
     }
-    // 空输入框（光标在最前）里退格：去掉最后一个引用 chip
+    // Backspace at start of empty input removes the last mention chip
     if (event.key === "Backspace" && plain && mentionList.length > 0 && el.selectionStart === 0 && el.selectionEnd === 0) {
       event.preventDefault()
       removeMention(mentionList[mentionList.length - 1]!)
@@ -791,9 +792,9 @@ export function PiFollowUpComposer({
         "min-w-0 break-words whitespace-pre-wrap",
         inputText(variant),
         draft ? "text-(--cw-text)" : hintColor,
-        // 单行胶囊：一般占位截断；手机 S7 的原因占位最多两行（胶囊跟着长高）
+        // Single-line pill: truncate normal placeholders; mobile S7 reason placeholder wraps up to 2 lines (pill grows with it)
         !twoLayer && (hideModel && reasonHint ? "line-clamp-2" : "truncate whitespace-nowrap"),
-        // 输入区上限（INPUT_MAX_HEIGHT：手机 132、桌面 200）只管文字，超出在框内滚动；引用 chip 行和缩略图不算在内
+        // Input max height (INPUT_MAX_HEIGHT: mobile 132, desktop 200) applies to text only; mention chips and thumbnails excluded
         twoLayer && (phone ? "max-h-[132px]" : "max-h-[200px]"),
         twoLayer && "overflow-y-auto [scrollbar-width:none] [&::-webkit-scrollbar]:hidden",
       )}
@@ -812,7 +813,7 @@ export function PiFollowUpComposer({
           className={cn(
             "pointer-events-none absolute inset-0 overflow-hidden text-transparent",
             inputText(variant),
-            // 与输入框同样折行：两层 soft wrap；单行不折、上下各 11 的内距（输入框的负外距让这一层正好盖住它的整个盒子）
+            // Match textarea wrapping: soft wrap in two-layer; single-line unwraps with 11px top/bottom padding (negative margin on input aligns layers)
             twoLayer ? "break-words whitespace-pre-wrap" : "py-[11px] whitespace-pre",
           )}
         >
@@ -847,7 +848,7 @@ export function PiFollowUpComposer({
         }}
         onSelect={(event) => setCaretAt(event.currentTarget.selectionStart ?? 0)}
         onFocus={(event) => {
-          // 草稿可能是外面改的（斜杠命令填进来、"命令…"）：聚焦时按输入框的真实光标对齐一次
+          // Draft may have been updated externally (slash command fill, "command..."): sync caret to real input selection on focus
           setCaretAt(event.currentTarget.selectionStart ?? value.length)
         }}
         onCompositionStart={() => {
@@ -876,11 +877,11 @@ export function PiFollowUpComposer({
         onScroll={syncPills}
         {...assist.inputAria}
         className={cn(
-          // relative：画在 pill 层（absolute）上面
+          // relative: paint above the pill layer (absolute)
           "relative block w-full min-w-0 resize-none border-0 bg-transparent p-0 text-(--cw-text)",
           inputText(variant),
           reasonHint ? "placeholder:text-[color:var(--cw-pi-text-secondary,var(--cw-text-3))]" : "placeholder:text-(--cw-text-4)",
-          // 单行胶囊里输入框只有一行高（22）：上下各补 11 的内距、再用负外距抵掉，点击区 44（§4.4），胶囊高度和文字位置不变
+          // Single-line pill input is only one line high (22): add 11px top/bottom padding offset by negative margin for a 44px tap target (section 4.4) without changing pill height or text position
           twoLayer ? "overflow-y-auto [scrollbar-width:none] [&::-webkit-scrollbar]:hidden" : "-my-[11px] overflow-hidden py-[11px]",
           disabled && "cursor-not-allowed",
         )}
@@ -900,7 +901,7 @@ export function PiFollowUpComposer({
     </div>
   )
 
-  // 子元素都带 key：单行 ↔ 两层切换时 top（里面是输入框）留在原地不重建，焦点和光标不丢
+  // All children carry keys so `top` (containing the textarea) stays mounted across single <-> two-layer switches, preserving focus and caret
   const top = (
     <div
       key="top"
@@ -937,7 +938,7 @@ export function PiFollowUpComposer({
                 </FileChip>
                 <button
                   type="button"
-                  aria-label={`移除 ${name}`}
+                  aria-label={tpl`Remove ${name}`}
                   className={cn(
                     "inline-flex size-4 shrink-0 items-center justify-center rounded-full text-(--cw-link) opacity-70 hover:bg-(--cw-link)/10 hover:opacity-100",
                     phone && CHIP_TOUCH_44,
@@ -959,20 +960,20 @@ export function PiFollowUpComposer({
             <div key={i} className="relative size-12 shrink-0">
               <MediaImage
                 placeholder="screenshot"
-                aria-label={`待发图片 ${i + 1}（${img.mimeType.replace("image/", "")}）`}
+                aria-label={tpl`Queued image ${i + 1} (${img.mimeType.replace("image/", "")})`}
                 className="m-0 size-12 aspect-auto rounded-[10px] border-(--cw-border)"
               >
-                {/* P5：有真实像素时画缩略图；没有（画廊屏、fixture）用占位 */}
+                {/* P5: render thumbnail when real pixels exist; use placeholder otherwise (gallery screens, fixtures) */}
                 {img.src ? <img src={img.src} alt="" className="absolute inset-0 size-full object-cover" /> : undefined}
               </MediaImage>
               <button
                 type="button"
-                aria-label="移除这张图"
+                aria-label={t("Remove this image")}
                 className={cn(
                   "absolute inline-flex size-[18px] items-center justify-center rounded-full bg-(--cw-primary) text-(--cw-primary-fg) shadow-(--cw-shadow-float)",
-                  // 桌面照冻结版式上探 6。手机（P6 清单 E12，编排 10-25 17:44 方案 b）：角标收进缩略图右上角，不上探
-                  // （原来离上一行的引用 chip 只隔 2px）；点击区 44×44 从角标右上角只往左、往下外扩，不伸进 chip 行。
-                  // 不能用 TOUCH_44：它带 relative，会盖掉这里的 absolute
+                  // Desktop matches frozen layout overlapping top by 6. Mobile (P6 checklist E12, option b): badge sits inside top-right corner instead of sticking out
+                  // (previously only 2px from mention chip row above); 44x44 tap target expands left/down only so it never enters the chip row.
+                  // Cannot use TOUCH_44 because its relative would override absolute here.
                   phone ? "top-1 right-1 after:absolute after:top-0 after:right-0 after:size-11 after:content-['']" : "-top-1.5 -right-1.5",
                 )}
                 onClick={isStatic ? undefined : () => onRemoveImage?.(i)}
@@ -986,7 +987,7 @@ export function PiFollowUpComposer({
       {text}
     </div>
   )
-  // 斜杠 / @ 菜单：浮在 composer 上沿（宽 = composer 宽），不占高度；手机再限在顶栏下沿以下（menuRoom）
+  // Slash / @ menu: floats above composer top edge (width = composer width) without taking layout height; mobile caps below topbar (menuRoom)
   const assistMenu = assist.open ? (
     <div key="assist" data-slot="pi-composer-menu-anchor" className={cn("absolute inset-x-0 bottom-full z-(--cw-pi-z-popover) mb-2", MENU_ENTER)}>
       <PiComposerAssistMenu
@@ -998,7 +999,7 @@ export function PiFollowUpComposer({
       />
     </div>
   ) : null
-  // 手机键盘开着时的 + / 模型浮层（同一个位置，和斜杠 / @ 菜单互斥）
+  // + / model popover when mobile keyboard is open (same slot, mutually exclusive with slash / @ menu)
   const keyboardMenu = plusPopover ? (
     <KeyboardMenu key="keyboard-menu" kind="plus" maxHeight={menuRoom} onClose={() => setPlusOpen(false)}>
       {plusMenu}
@@ -1014,8 +1015,8 @@ export function PiFollowUpComposer({
       <button
         type="button"
         data-cw-id="pi-composer-voice"
-        aria-label={voiceActive ? "停止语音输入" : "语音输入"}
-        title={voiceActive ? "停止语音输入" : "语音输入"}
+        aria-label={voiceActive ? t("Stop voice input") : t("Voice input")}
+        title={voiceActive ? t("Stop voice input") : t("Voice input")}
         aria-pressed={voiceActive}
         data-pi-press="sm"
         onPointerDown={keepFocus}
@@ -1128,9 +1129,9 @@ export function PiFollowUpComposer({
             <span className="truncate">{voiceError}</span>
           </div>
         ) : null,
-        // 上层：引用 chip 行 → 待发缩略图 → 文字（文字区最高 132 / 200，超出框内滚动）
+        // Upper layer: mention chips -> pending thumbnails -> text (text max 132 / 200, scrolls inside)
         top,
-        // 下层：+ / 模型 · 思考级别 ∨ …… [裸停止] 黑圆钮
+        // Lower layer: + / model · thinking ∨ ... [bare stop] black circle button
         <div key="bottom" className={cn("mt-auto flex min-w-0 items-center gap-2.5 px-2 pt-2 pb-2", phone && "gap-3 px-2 pb-2")}>
           {plus}
           <div className="flex min-w-0 flex-1 items-center">{modelNode}</div>

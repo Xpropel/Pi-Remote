@@ -1,9 +1,9 @@
 /**
- * 设置页 v2 · radiogroup 方向键（WAI-ARIA radio 惯例）。
+ * Settings v2 · radiogroup arrow navigation (WAI-ARIA radio convention).
  *
- * ← / ↑ 上一个、→ / ↓ 下一个；循环并跳过 disabled 选项。
- * 选中与焦点一起移动；Space 仍走原生 button 的点击（不在这里消费）。
- * 纯函数便于 Node 契约测试，组件只负责把结果 focus / onChange。
+ * Left/Up = previous, Right/Down = next; wraps around and skips disabled options.
+ * Moves selection and focus together; Space still uses native button click (not handled here).
+ * Pure helper for Node contract tests; components simply focus / call onChange with the result.
  */
 
 export type RadioArrowStep = -1 | 0 | 1
@@ -15,8 +15,8 @@ export function radioArrowStep(key: string): RadioArrowStep {
 }
 
 /**
- * 从 current 出发按 step 循环找下一个可用项；current=-1 表示当前没有选中值。
- * 返回 -1 表示没有可用项。
+ * Starting from `current`, wrap by `step` to find the next enabled item (`current=-1` means none selected).
+ * Returns -1 when no enabled items exist.
  */
 export function nextEnabledOptionIndex(
   options: readonly { disabled?: boolean }[],

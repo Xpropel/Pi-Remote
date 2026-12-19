@@ -602,6 +602,6 @@ test("attach.cjs upsert_provider_model preserves omitted baseUrl/input, clears o
   const modalsSrc = fs.readFileSync(path.resolve("ui/src/pi/settings/ConfigModals.tsx"), "utf8");
   assert.match(modalsSrc, /baseUrl\?: string \| null/);
   assert.match(modalsSrc, /input\?: string\[\]/);
-  assert.match(modalsSrc, /接口地址 Base URL（可选覆盖）/);
-  assert.match(modalsSrc, /支持图片输入（Vision）/);
+  assert.match(modalsSrc, /Endpoint Base URL \(optional override\)/);
+  assert.match(modalsSrc, /Supports image input \(Vision\)/);
 });

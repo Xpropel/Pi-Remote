@@ -5,15 +5,15 @@ import { GhostIconButton } from "@/components/kit/controls/GhostIconButton"
 
 export interface SidebarHeaderProps extends ComponentProps<"div"> {
   /**
-   * agents：红黄绿 + 侧栏开关 + 搜索（#1 #3 #5 #6 #7 #9 …）；
-   * empty：红黄绿 + 侧栏开关 + 右端不可用的 ← →（#2 空状态）。
+   * agents: traffic lights + sidebar toggle + search (#1 #3 #5 #6 #7 #9 ...);
+   * empty: traffic lights + sidebar toggle + disabled <- -> at right (#2 empty state).
    */
   variant?: "agents" | "empty"
 }
 
 /**
- * 侧栏顶行，与 TitleBar 同高（--cw-titlebar-h），内容中线距顶 18px（#1：钮心 y 51 − 窗口顶 33）。
- * 横向几何（距窗口左缘，#1 poster s=1.02）：首颗钮心 18、侧栏开关中心 96、搜索中心 123。
+ * Sidebar header row, matching TitleBar height (--cw-titlebar-h), content midline 18px from top (#1: button center y 51 - window top 33).
+ * Horizontal geometry from window left edge (#1 poster s=1.02): first button center 18, sidebar toggle center 96, search center 123.
  */
 export function SidebarHeader({ variant = "agents", className, ...rest }: SidebarHeaderProps) {
   return (

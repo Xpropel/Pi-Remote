@@ -2,9 +2,9 @@ import { createPortal } from "react-dom"
 import { PI_KEYBOARD_H, PI_STAGE, type PiTheme, type PiStageSize } from "./registry"
 
 /**
- * 中性的屏幕键盘占位：只表示被键盘盖住的区域，不画按键（键盘的样子未验证）。
- * portal 到 body、按文档坐标贴在舞台底部（舞台在 (0,0)），层级最高：屏幕里 portal 出去的菜单也会被它盖住，和真机一样。
- * 设计屏舞台（#/pi）和 live 舞台（#/live，P5）共用；P5 前在 PiStage.tsx 里，原样挪出来。
+ * Neutral on-screen keyboard placeholder: only indicates the area covered by the keyboard without drawing keys (keyboard appearance unverified).
+ * Portaled to body and anchored to the bottom of the stage in document coordinates (stage is at (0,0)), with the highest z-index so menus portaled from the screen are covered by it, just like on a real device.
+ * Shared by the design screen stage (#/pi) and live stage (#/live, P5); moved out verbatim from PiStage.tsx before P5.
  */
 export function KeyboardPlaceholder({ viewport, theme }: { viewport: PiStageSize; theme: PiTheme }) {
   const dark = theme === "dark"
@@ -28,8 +28,8 @@ export function KeyboardPlaceholder({ viewport, theme }: { viewport: PiStageSize
         color: dark ? "#b4b4b8" : "#45484d",
       }}
     >
-      <span className="font-medium">屏幕键盘占位</span>
-      <span>高约 {PI_KEYBOARD_H}px（推断/估计）</span>
+      <span className="font-medium">On-screen keyboard placeholder</span>
+      <span>Height ~{PI_KEYBOARD_H}px (inferred/estimated)</span>
     </div>,
     document.body,
   )

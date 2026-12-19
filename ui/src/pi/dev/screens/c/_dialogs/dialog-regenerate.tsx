@@ -5,10 +5,10 @@ import { DIALOG_SESSION_TITLE, DialogStage } from "./_frame"
 export const piScreen: PiScreenMeta = {
   id: "dialog-regenerate",
   area: "c",
-  title: "重新回答（G03，开发屏）",
+  title: "Regenerate (G03, dev screen)",
   themes: ["light", "dark"],
-  states: ["忙时禁用（「pi 正在输出…」）", "执行中（「正在重新回答…」）", "命令失败（按钮行上方红字，弹窗不关）"],
-  notes: "P5 c 线新做，版式推断（design §2 H：PiDialog 确认，360）。命令 regenerate。不进 80 张对图。",
+  states: ["Disabled while busy ('pi is streaming...')", "Running ('Regenerating...')", "Command failed (red text above buttons, dialog stays open)"],
+  notes: "Added in P5 lane c, layout inferred (design §2 H: PiDialog confirm, 360px). Command: regenerate. Excluded from 80 screenshot diffs.",
 }
 
 export default function Screen({ viewport, theme }: PiScreenProps) {

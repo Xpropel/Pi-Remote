@@ -1,4 +1,4 @@
-/** S6 r5：pi-remote 组在线 5 行之后还有待处理行——r-s20 等你确认（确认框 2.5 小时前打开，排第 6）、离线的 s12 回合出错；两行越过 5 行上限照样露出，其余收进「更多 6」。 */
+/** S6 r5: pi-remote group has pending rows beyond the 5 online rows — r-s20 waiting for confirmation (dialog opened 2.5h ago, 6th) and offline s12 turn error; both stay visible past the 5-row cap while the rest collapse into "6 more". */
 import type { RoomInfo, SessionEntry } from "../../../../relay/devices.ts"
 import type { InboxEntry } from "../../../../relay/inbox.ts"
 import { BASE, PI_REMOTE, ROOM_TURN_ENDS, ROOMS, SESSIONS_BY_DEVICE } from "../shared.ts"
@@ -6,7 +6,7 @@ import { MOCK_NOW, type PiLiveFixture } from "../types.ts"
 
 const M = 60_000
 const H = 60 * M
-const TITLE = "发版前跑一遍 npm publish --dry-run"
+const TITLE = "Run npm publish --dry-run before releasing"
 const OPENED = MOCK_NOW - 150 * M
 
 const session: SessionEntry = {
@@ -35,10 +35,10 @@ const room: RoomInfo = {
   lastActivity: OPENED,
   accountId: "acct-dev",
   deviceId: "d-mbp",
-  waiting: [{ dialogId: "dlg-s6-r20", kind: "confirm", title: "允许运行 npm publish --dry-run？", startedAt: OPENED, answerable: true }],
+  waiting: [{ dialogId: "dlg-s6-r20", kind: "confirm", title: "Allow running npm publish --dry-run?", startedAt: OPENED, answerable: true }],
 }
 
-// 别房的「等你回答」只从收件箱账本计（attentionItemsOf），room.waiting 只管状态行：两处都要有
+// "Waiting for you" in other rooms is counted solely from the inbox ledger (attentionItemsOf), while room.waiting drives the status line: populate both
 const ledger: InboxEntry = {
   key: "dialog:r-s20:dlg-s6-r20",
   accountId: "acct-dev",
@@ -47,7 +47,7 @@ const ledger: InboxEntry = {
   kind: "waiting",
   subkind: "dialog",
   dialogKind: "confirm",
-  title: "允许运行 npm publish --dry-run？",
+  title: "Allow running npm publish --dry-run?",
   answerable: true,
   at: OPENED,
 }
@@ -55,7 +55,7 @@ const ledger: InboxEntry = {
 const fixture: PiLiveFixture = {
   id: "s6-pending-past-cap",
   now: MOCK_NOW,
-  note: "组内排序在线优先、再按最近活动，每组 5 行：r-s20 在线但最旧（第 6），s12 离线（第 7）。待处理（等你确认 / 出错）的行不受 5 行上限，「更多」只收其余 6 行。",
+  note: "Within a group, online rows sort first then recent activity, capped at 5 rows: r-s20 is online but oldest (6th), s12 is offline (7th). Pending rows (waiting / error) bypass the 5-row cap; 'more' collapses only the remaining 6 rows.",
   relay: {
     ...BASE,
     rooms: [...ROOMS, room],

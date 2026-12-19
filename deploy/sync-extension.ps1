@@ -1,19 +1,19 @@
-﻿# sync-extension.ps1 —— 把 pi-remote 扩展同步到 pi 的个人扩展目录（本机）
-# 用法： powershell -ExecutionPolicy Bypass -File deploy\sync-extension.ps1
-# 时机：每次改完 extension/pi-remote-sync.ts 都要跑；跑完重启 pi 生效。
-# 和 sync-extension.sh 同口径：目标已经软链/硬链到源码时不动它；先写临时文件再改名，
-# 失败不留半截文件；同步后核对 MD5。
+﻿# sync-extension.ps1 -- sync the pi-remote extension to pi's personal extensions directory (local machine)
+# Usage: powershell -ExecutionPolicy Bypass -File deploy\sync-extension.ps1
+# When to run: after every edit to extension/pi-remote-sync.ts; restart pi for changes to take effect.
+# Matches sync-extension.sh: leaves an existing symlink/hardlink to source untouched; writes to a temp file
+# before renaming so failures never leave a partial file; verifies MD5 after syncing.
 $ErrorActionPreference = "Stop"
 $root = Split-Path -Parent $PSScriptRoot
 $src = Join-Path $root "extension\pi-remote-sync.ts"
-# 和 pi 本身、sync-extension.sh 一样认 PI_CODING_AGENT_DIR，否则同步到的目录 pi 根本不读
+# Honor PI_CODING_AGENT_DIR just like pi itself and sync-extension.sh, otherwise pi will not read the synced directory.
 $agentDir = if ($env:PI_CODING_AGENT_DIR) { $env:PI_CODING_AGENT_DIR } else { Join-Path $env:USERPROFILE ".pi\agent" }
 $dstDir = Join-Path $agentDir "extensions"
 $dst = Join-Path $dstDir "pi-remote-sync.ts"
 
-if (-not (Test-Path -LiteralPath $src -PathType Leaf)) { throw "找不到扩展源码: $src" }
+if (-not (Test-Path -LiteralPath $src -PathType Leaf)) { throw "Extension source not found: $src" }
 
-# 同一个文件（开发时常把扩展软链到源码）：拷贝反而会把链接换成死副本
+# Same file (during development the extension is often symlinked to source): copying would replace the link with a stale copy.
 $srcFull = [System.IO.Path]::GetFullPath($src)
 $dstFull = [System.IO.Path]::GetFullPath($dst)
 $same = $dstFull -eq $srcFull
@@ -34,8 +34,8 @@ if (-not $same -and (Test-Path -LiteralPath $dst)) {
       }
     } catch { }
   }
-  # 硬链接在 Windows PowerShell 5.1 里可能没有 LinkType/Target：用 fsutil 列出同一文件的所有链接名再比。
-  # 普通副本（不是硬链接）fsutil 只会列出它自己，不会误判。
+  # Hardlinks may not expose LinkType/Target in Windows PowerShell 5.1: compare all link names returned by fsutil.
+  # For a regular copy (not a hardlink), fsutil lists only itself, so it will not false-positive.
   if (-not $same -and (Test-Path -LiteralPath $dst -PathType Leaf)) {
     try {
       $links = & fsutil.exe hardlink list $dst 2>$null
@@ -48,19 +48,19 @@ if (-not $same -and (Test-Path -LiteralPath $dst)) {
   }
 }
 if ($same) {
-  Write-Host "OK 扩展已链接到源码，无需同步 -> $dst" -ForegroundColor Green
+  Write-Host "OK extension is already linked to source; no sync needed -> $dst" -ForegroundColor Green
 } else {
-  if (Test-Path -LiteralPath $dst -PathType Container) { throw "目标位置是目录，不能覆盖: $dst" }
+  if (Test-Path -LiteralPath $dst -PathType Container) { throw "Destination is a directory, cannot overwrite: $dst" }
 
   New-Item -ItemType Directory -Path $dstDir -Force | Out-Null
-  # 先写临时文件再改名：pi 正在启动时不会读到写了一半的扩展；中途失败不留半截临时文件
+  # Write to a temp file and rename atomically so a starting pi never reads a half-written extension and failures leave no partial temp file.
   $tmp = "$dst.tmp.$PID"
   try {
     Copy-Item -LiteralPath $src -Destination $tmp -Force
     try {
       Move-Item -LiteralPath $tmp -Destination $dst -Force
     } catch {
-      # 目标是符号链接时 Windows PowerShell 5.1 的 Move-Item -Force 可能拒绝覆盖：换成先删链接再改名
+      # Move-Item -Force in Windows PowerShell 5.1 may refuse to overwrite a symlink target: remove the link first, then rename.
       if (Test-Path -LiteralPath $dst) { Remove-Item -LiteralPath $dst -Force }
       Move-Item -LiteralPath $tmp -Destination $dst -Force
     }
@@ -70,13 +70,13 @@ if ($same) {
 
   $h1 = (Get-FileHash $src -Algorithm MD5).Hash
   $h2 = (Get-FileHash $dst -Algorithm MD5).Hash
-  if ($h1 -ne $h2) { throw "MD5 不一致，同步失败: $h1 vs $h2" }
+  if ($h1 -ne $h2) { throw "MD5 mismatch, sync failed: $h1 vs $h2" }
 
-  Write-Host "OK 扩展已同步 -> $dst" -ForegroundColor Green
+  Write-Host "OK extension synced -> $dst" -ForegroundColor Green
   Write-Host "  md5 = $h1"
 }
 
-# 写入/更新自动上线配置指针 (~/.pi/agent/pi-remote.json)，让用户直接输入 pi 即可自动加载 .env 并后台上线
+# Write/update the auto-attach config pointer (~/.pi/agent/pi-remote.json) so running pi directly loads .env and attaches in the background.
 $profilePath = Join-Path $agentDir "pi-remote.json"
 $autoAttach = $true
 if (Test-Path -LiteralPath $profilePath -PathType Leaf) {
@@ -103,6 +103,6 @@ try {
 } finally {
   if (Test-Path -LiteralPath $profileTmp) { Remove-Item -LiteralPath $profileTmp -Force -ErrorAction SilentlyContinue }
 }
-Write-Host "OK 自动上线配置已更新 -> $profilePath" -ForegroundColor Green
-Write-Host "  现在可在任意终端直接运行 pi 自动上线（无需再手动启动 start-pi.cmd / attach.cmd）。"
-Write-Host "  查看或停止后台窗口：deploy\attach.cmd --status / deploy\attach.cmd --stop"
+Write-Host "OK auto-attach config updated -> $profilePath" -ForegroundColor Green
+Write-Host "  You can now run pi in any terminal to attach automatically (no need to run start-pi.cmd / attach.cmd manually)."
+Write-Host "  Check or stop the background window: deploy\attach.cmd --status / deploy\attach.cmd --stop"

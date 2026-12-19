@@ -1,7 +1,7 @@
-// 定时/心跳排期 relay 集成（设计 D §3）：真起 relay、两条通道真实帧验证——
-// cap 门控、schedule_create/cancel/list 命令面、到点经既有命令通道下发 prompt
-// （cid 对号 + 段位映射）、投递成功/失败的状态迁移与账本联动、离线顺延、重启恢复、
-// remote_message_failed 送达判失败。
+// Scheduled / heartbeat prompts relay integration (design D §3): boots a real relay and validates both channels —
+// capability gating, schedule_create/cancel/list command surface, prompt dispatch (cid + lane mapping),
+// delivery success/failure transitions and inbox ledger updates, offline deferral, restart recovery,
+// and remote_message_failed delivery failure handling.
 "use strict";
 const test = require("node:test");
 const assert = require("node:assert/strict");
@@ -70,7 +70,7 @@ function client(port) {
       return new Promise((resolve, reject) => {
         const w = { pred, resolve, timer: setTimeout(() => {
           waiters.splice(waiters.indexOf(w), 1);
-          reject(new Error(`等待 ${what} 超时；已收到：${frames.map((f) => f.type).join(",")}`));
+          reject(new Error(`Timed out waiting for ${what}; received: ${frames.map((f) => f.type).join(",")}`));
         }, ms) };
         waiters.push(w);
       });
@@ -114,7 +114,7 @@ async function query(v, frame) {
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 const schedUpdateWith = (pred) => (f) => f.type === "schedule_update" && pred(f);
 
-test("cap 门控：未声明 room.schedule 的端 room_list 无 schedules、命令回 unsupported", async (t) => {
+test("cap gating: clients without room.schedule get no schedules in room_list and unsupported on commands", async (t) => {
   const relay = await boot();
   t.after(() => relay.close());
   const ext = await extensionRoom(relay, R1);
@@ -134,7 +134,7 @@ test("cap 门控：未声明 room.schedule 的端 room_list 无 schedules、命�
   assert.deepEqual(roomNew.schedules, []);
 });
 
-test("到点投递：create 回执 → 命令通道下发 prompt（cid/段位对号）→ 成功退休 + schedule_update", async (t) => {
+test("on-time delivery: create ack -> prompt command (cid/lane match) -> retire + schedule_update", async (t) => {
   const relay = await boot();
   t.after(() => relay.close());
   const ext = await extensionRoom(relay, R1);
@@ -142,15 +142,15 @@ test("到点投递：create 回执 → 命令通道下发 prompt（cid/段位对
   const { v } = await viewer(relay, CAPS);
   t.after(() => v.close());
 
-  const ack = await query(v, { type: "schedule_create", roomId: R1, text: "记得交周报", segment: "follow_up", kind: "once", at: Date.now() + 300 });
+  const ack = await query(v, { type: "schedule_create", roomId: R1, text: "Submit weekly report", segment: "follow_up", kind: "once", at: Date.now() + 300 });
   assert.equal(ack.ok, true, JSON.stringify(ack));
   const entry = ack.data;
   assert.match(entry.id, /^sch_[a-z0-9]+$/);
   assert.equal(entry.state, "armed");
 
   const cmd = await ext.type("command", (f) => f.command === "prompt");
-  assert.equal(cmd.args.text, "记得交周报");
-  assert.equal(cmd.args.streamingBehavior, "followUp", "follow_up 段映射为 followUp");
+  assert.equal(cmd.args.text, "Submit weekly report");
+  assert.equal(cmd.args.streamingBehavior, "followUp", "follow_up lane maps to followUp");
   assert.equal(cmd.args.cid, `${entry.id}_1`);
   ext.send({ type: "command_result", room: R1, id: cmd.id, ok: true, data: { disposition: "queued" } });
 
@@ -164,7 +164,7 @@ test("到点投递：create 回执 → 命令通道下发 prompt（cid/段位对
   assert.ok(list.data.schedules.some((s) => s.id === entry.id && s.state === "retired"));
 });
 
-test("清单收敛：回执/更新/清单只带 textPreview+hasText 不带全文；投递仍用全文", async (t) => {
+test("list shape trimming: ack/update/list carry textPreview+hasText without full text; dispatch sends full text", async (t) => {
   const relay = await boot();
   t.after(() => relay.close());
   const ext = await extensionRoom(relay, R1);
@@ -172,32 +172,32 @@ test("清单收敛：回执/更新/清单只带 textPreview+hasText 不带全文
   const { v } = await viewer(relay, CAPS);
   t.after(() => v.close());
 
-  const longText = "定".repeat(100);
+  const longText = "S".repeat(100);
   const ack = await query(v, { type: "schedule_create", roomId: R1, text: longText, segment: "steer", kind: "once", at: Date.now() + 400 });
   assert.equal(ack.ok, true, JSON.stringify(ack));
-  assert.equal("text" in ack.data, false, "create 回执不带正文全文");
-  assert.equal(ack.data.textPreview, "定".repeat(60));
+  assert.equal("text" in ack.data, false, "create ack omits full text");
+  assert.equal(ack.data.textPreview, "S".repeat(60));
   assert.equal(ack.data.hasText, true);
   const entry = ack.data;
 
-  // 投递面走内部条目：命令帧仍带全文（收敛只动观看端清单面）
+  // Dispatch reads the internal entry so the command frame carries full text.
   const cmd = await ext.type("command", (f) => f.command === "prompt" && f.args && f.args.cid === `${entry.id}_1`);
   assert.equal(cmd.args.text, longText);
   ext.send({ type: "command_result", room: R1, id: cmd.id, ok: true, data: { disposition: "queued" } });
 
   const upd = await v.type("schedule_update", schedUpdateWith((f) => f.room === R1 && f.schedules.some((s) => s.id === entry.id && s.state === "retired")));
   const done = upd.schedules.find((s) => s.id === entry.id);
-  assert.equal("text" in done, false, "schedule_update 不带正文全文");
+  assert.equal("text" in done, false, "schedule_update omits full text");
   assert.equal(done.hasText, true);
 
   const list = await query(v, { type: "schedule_list", roomId: R1 });
   const listed = list.data.schedules.find((s) => s.id === entry.id);
-  assert.equal("text" in listed, false, "schedule_list 不带正文全文");
-  assert.equal(listed.textPreview, "定".repeat(60));
+  assert.equal("text" in listed, false, "schedule_list omits full text");
+  assert.equal(listed.textPreview, "S".repeat(60));
   assert.equal(listed.hasText, true);
 });
 
-test("投递失败：命令回执失败 → 条目 failed + 收件箱账本 error 条目（sched:<id>）", async (t) => {
+test("delivery failure: failed command ack marks entry failed and writes inbox error entry (sched:<id>)", async (t) => {
   const relay = await boot();
   t.after(() => relay.close());
   const ext = await extensionRoom(relay, R1);
@@ -205,16 +205,16 @@ test("投递失败：命令回执失败 → 条目 failed + 收件箱账本 erro
   const { v } = await viewer(relay, CAPS);
   t.after(() => v.close());
 
-  const ack = await query(v, { type: "schedule_create", roomId: R1, text: "会失败的一条", segment: "steer", kind: "every", intervalMs: 60000, expireAt: Date.now() + 3600000 });
+  const ack = await query(v, { type: "schedule_create", roomId: R1, text: "Failing job", segment: "steer", kind: "every", intervalMs: 60000, expireAt: Date.now() + 3600000 });
   assert.equal(ack.ok, true);
   const entry = ack.data;
-  // 白盒把首拍拨到现在（集成环境里等不了真实 60 秒）
+  // Advance first tick to now so the test does not wait 60s.
   const stored = relay.schedule.store.get(entry.accountId, entry.id);
   stored.nextAt = Date.now();
 
   const cmd = await ext.type("command", (f) => f.command === "prompt" && f.args && f.args.cid === `${entry.id}_1`);
   assert.equal(cmd.args.streamingBehavior, "steer");
-  ext.send({ type: "command_result", room: R1, id: cmd.id, ok: false, error: "队列已满", code: "busy" });
+  ext.send({ type: "command_result", room: R1, id: cmd.id, ok: false, error: "Queue is full", code: "busy" });
 
   const upd = await v.type("schedule_update", schedUpdateWith((f) => f.schedules.some((s) => s.id === entry.id && s.state === "failed")));
   assert.equal(upd.schedules.find((s) => s.id === entry.id).retireReason, "delivery_failed");
@@ -224,7 +224,7 @@ test("投递失败：命令回执失败 → 条目 failed + 收件箱账本 erro
   assert.equal(errEntry.subkind, "schedule");
 });
 
-test("送达判失败：回执成功后 remote_message_failed 按 cid 停机（every）", async (t) => {
+test("delivery confirmation failure: remote_message_failed stops recurring schedule by cid", async (t) => {
   const relay = await boot();
   t.after(() => relay.close());
   const ext = await extensionRoom(relay, R1);
@@ -232,19 +232,19 @@ test("送达判失败：回执成功后 remote_message_failed 按 cid 停机（e
   const { v } = await viewer(relay, CAPS);
   t.after(() => v.close());
 
-  const ack = await query(v, { type: "schedule_create", roomId: R1, text: "心跳", segment: "steer", kind: "every", intervalMs: 60000 });
+  const ack = await query(v, { type: "schedule_create", roomId: R1, text: "Heartbeat", segment: "steer", kind: "every", intervalMs: 60000 });
   const entry = ack.data;
   relay.schedule.store.get(entry.accountId, entry.id).nextAt = Date.now();
   const cmd = await ext.type("command", (f) => f.command === "prompt" && f.args && f.args.cid === `${entry.id}_1`);
   ext.send({ type: "command_result", room: R1, id: cmd.id, ok: true, data: { disposition: "queued" } });
   await v.type("schedule_update", schedUpdateWith((f) => f.schedules.some((s) => s.id === entry.id && s.firedCount === 1 && s.state === "armed")));
-  // 队列释放时注入失败（会话已换代）：事件带同一 cid
-  ext.send({ type: "event", room: R1, event: { type: "remote_message_failed", cid: `${entry.id}_1`, error: "会话已结束" } });
+  // Injection fails when draining queue (session rotated): event carries same cid.
+  ext.send({ type: "event", room: R1, event: { type: "remote_message_failed", cid: `${entry.id}_1`, error: "Session ended" } });
   const upd = await v.type("schedule_update", schedUpdateWith((f) => f.schedules.some((s) => s.id === entry.id && s.state === "failed")));
   assert.ok(upd);
 });
 
-test("校验与取消：坏参数回 bad_args、无房回 no_room、取消后终态再取消回 not_found", async (t) => {
+test("validation and cancel: bad args -> bad_args, missing room -> no_room, double cancel -> not_found", async (t) => {
   const relay = await boot();
   t.after(() => relay.close());
   const ext = await extensionRoom(relay, R1);
@@ -258,11 +258,11 @@ test("校验与取消：坏参数回 bad_args、无房回 no_room、取消后终
   const past = await query(v, { type: "schedule_create", roomId: R1, text: "x", segment: "steer", kind: "once", at: Date.now() - 60000 });
   assert.equal(past.code, "bad_args");
   const withImage = await query(v, { type: "schedule_create", roomId: R1, text: "x", segment: "steer", kind: "once", at: Date.now() + 60000, images: [{ type: "image", data: "AA==" }] });
-  assert.equal(withImage.code, "bad_args", "一期纯文本");
+  assert.equal(withImage.code, "bad_args", "plain text only in phase 1");
   const noRoom = await query(v, { type: "schedule_create", roomId: "room-nope", text: "x", segment: "steer", kind: "once", at: Date.now() + 60000 });
   assert.equal(noRoom.code, "no_room");
 
-  const ack = await query(v, { type: "schedule_create", roomId: R1, text: "待取消", segment: "steer", kind: "every", intervalMs: 60000 });
+  const ack = await query(v, { type: "schedule_create", roomId: R1, text: "To cancel", segment: "steer", kind: "every", intervalMs: 60000 });
   assert.equal(ack.ok, true);
   const cancel = await query(v, { type: "schedule_cancel", scheduleId: ack.data.id });
   assert.equal(cancel.ok, true);
@@ -273,7 +273,7 @@ test("校验与取消：坏参数回 bad_args、无房回 no_room、取消后终
   assert.equal(again.code, "not_found");
 });
 
-test("离线顺延：房间离线时到点不投、保持 armed；重连注册后补投", async (t) => {
+test("offline deferral: stays armed while room is offline and dispatches after reconnect", async (t) => {
   const relay = await boot();
   t.after(() => relay.close());
   let ext = await extensionRoom(relay, R1);
@@ -281,14 +281,14 @@ test("离线顺延：房间离线时到点不投、保持 armed；重连注册�
   t.after(() => v.close());
   ext.close();
   ext = null;
-  await sleep(300); // 等 relay 把房间标离线
+  await sleep(300); // wait for relay to mark room offline
 
-  const ack = await query(v, { type: "schedule_create", roomId: R1, text: "离线顺延", segment: "steer", kind: "once", at: Date.now() + 200 });
+  const ack = await query(v, { type: "schedule_create", roomId: R1, text: "Deferred", segment: "steer", kind: "once", at: Date.now() + 200 });
   assert.equal(ack.ok, true, JSON.stringify(ack));
-  await sleep(600); // 已过 at，宽限内
+  await sleep(600); // past target time, inside grace window
   const mid = await query(v, { type: "schedule_list", roomId: R1 });
   const midEntry = mid.data.schedules.find((s) => s.id === ack.data.id);
-  assert.equal(midEntry.state, "armed", "宽限内不作废、不投递");
+  assert.equal(midEntry.state, "armed", "stays armed inside grace window");
   assert.equal(midEntry.firedCount, 0);
 
   const ext2 = await extensionRoom(relay, R1);
@@ -298,12 +298,12 @@ test("离线顺延：房间离线时到点不投、保持 armed；重连注册�
   await v.type("schedule_update", schedUpdateWith((f) => f.schedules.some((s) => s.id === ack.data.id && s.state === "retired")));
 });
 
-test("重启恢复：armed 排期跨 relay 重启读回（排期表落盘）", async (t) => {
+test("restart recovery: armed schedules persist across relay restart", async (t) => {
   const dataDir = tmpDir();
   const relay1 = await boot({ dataDir });
   const ext1 = await extensionRoom(relay1, R1);
   const v1 = await viewer(relay1, CAPS);
-  const ack = await query(v1.v, { type: "schedule_create", roomId: R1, text: "跨重启", segment: "follow_up", kind: "every", intervalMs: 60000 });
+  const ack = await query(v1.v, { type: "schedule_create", roomId: R1, text: "Across restart", segment: "follow_up", kind: "every", intervalMs: 60000 });
   assert.equal(ack.ok, true);
   const id = ack.data.id;
   ext1.close();
@@ -316,12 +316,12 @@ test("重启恢复：armed 排期跨 relay 重启读回（排期表落盘）", a
   t.after(() => v2.v.close());
   const list = await query(v2.v, { type: "schedule_list", roomId: R1 });
   const restored = list.data.schedules.find((s) => s.id === id);
-  assert.ok(restored, "重启后排期仍在表上");
+  assert.ok(restored, "schedule remains in table after restart");
   assert.equal(restored.state, "armed");
   assert.equal(restored.kind, "every");
 });
 
-test("schedule_text 按需取文：只回请求端全文；不存在回 not_found", async (t) => {
+test("schedule_text fetches full text on demand and returns not_found for unknown id", async (t) => {
   const relay = await boot();
   t.after(() => relay.close());
   const ext = await extensionRoom(relay, R1);
@@ -329,7 +329,7 @@ test("schedule_text 按需取文：只回请求端全文；不存在回 not_foun
   const { v } = await viewer(relay, CAPS);
   t.after(() => v.close());
 
-  const longText = "定".repeat(100);
+  const longText = "S".repeat(100);
   const ack = await query(v, { type: "schedule_create", roomId: R1, text: longText, segment: "steer", kind: "once", at: Date.now() + 60000 });
   assert.equal(ack.ok, true, JSON.stringify(ack));
   const entry = ack.data;
@@ -337,7 +337,7 @@ test("schedule_text 按需取文：只回请求端全文；不存在回 not_foun
   const got = await query(v, { type: "schedule_text", scheduleId: entry.id });
   assert.equal(got.ok, true, JSON.stringify(got));
   assert.equal(got.data.id, entry.id);
-  assert.equal(got.data.text, longText, "按需帧回全文");
+  assert.equal(got.data.text, longText, "on-demand frame returns full text");
 
   const missing = await query(v, { type: "schedule_text", scheduleId: "sch_0000000000000000" });
   assert.equal(missing.ok, false);

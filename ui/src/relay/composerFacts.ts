@@ -1,7 +1,7 @@
 /**
- * 输入卡的事实（ComposerFacts）由 relay 状态拼出来的唯一口径（P5 c 线，brief 16:45「Not-loaded (lazy) sessions」）。
- * useRelay 和开发画廊 fixture 的 liveRelayOf 共用这一个纯函数，两边算出的 composer 状态一致。deriveComposer 本身不改。
- * node --test 直接加载：只有类型导入（运行时擦除），相对路径带扩展名。
+ * Single rule assembling ComposerFacts from relay state (P5 lane c, brief 16:45 "Not-loaded (lazy) sessions").
+ * Shared by useRelay and dev gallery liveRelayOf fixture so both produce identical composer state. deriveComposer itself is unchanged.
+ * Loaded directly by node --test: type-only imports (erased at runtime), relative paths with extensions.
  */
 import type { ComposerFacts, ComposerFailureFacts } from "../chat/composerMachine.ts"
 import type { SendMode } from "../chat/composerTools.ts"
@@ -9,19 +9,19 @@ import type { SendMode } from "../chat/composerTools.ts"
 export type ComposerFactsInput = {
   draft: string
   authed: boolean
-  /** navigator.onLine：浏览器自己断网时为 false */
+  /** navigator.onLine: false when browser itself is offline */
   browserOnline: boolean
-  /** 当前选中的会话 id；"" = 没有选中会话 */
+  /** Currently selected session id; "" = none */
   roomId: string
-  /** 当前房间在线（room_list / 订阅成功） */
+  /** Current room online (room_list / subscribed) */
   online: boolean
   deviceMode: boolean
   selectedDevice: { name?: string | null; online: boolean } | null
-  /** 只点选、还没载入的会话（useRelay 的 lazySession） */
+  /** Selected but not-yet-loaded session (useRelay lazySession) */
   lazySession: { id: string } | null
   busy: boolean
   sendMode: SendMode
-  /** 已发出一帧、正在等 ack，或者未载入会话正在载入并发送（sendingSend || lazySend） */
+  /** Frame sent and awaiting ack, or not-loaded session loading and sending (sendingSend || lazySend) */
   sending: boolean
   failurePulse: boolean
   lastFailure: ComposerFailureFacts | null
@@ -30,8 +30,8 @@ export type ComposerFactsInput = {
 }
 
 /**
- * 未载入会话（当前 roomId 就是 lazySession）：房间还没订阅所以 online 为 false，但发第一条时会走 lazySend 载入并发送，
- * 不进 outbox。设备在线（或不在设备模式）时按在线算（S1）；设备离线照旧由 deviceOnline 给 S5。
+ * Not-loaded session (current roomId === lazySession): online is false because room is not subscribed, but first send goes via lazySend
+ * without entering outbox. Treat as online (S1) when device is online (or not in device mode); offline device still yields S5 via deviceOnline.
  */
 export function lazyCountsOnline(input: Pick<ComposerFactsInput, "roomId" | "lazySession" | "deviceMode" | "selectedDevice">): boolean {
   if (!input.lazySession || !input.roomId || input.lazySession.id !== input.roomId) return false
@@ -42,8 +42,8 @@ export function composerFactsOf(input: ComposerFactsInput): Omit<ComposerFacts, 
   const roomOnline = input.online || lazyCountsOnline(input)
   return {
     draft: input.draft,
-    // 没有选中会话时 link 本身不算离线：让"先选会话"走发送提示，而不是显示离线占位。
-    // 浏览器断网也按离线（S5）：发送进 outbox，占位与之一致
+    // Do not mark link offline when no session is selected: let "select a session first" show as send notice rather than offline placeholder.
+    // Browser offline also maps to offline (S5): sends enter outbox with matching placeholder
     online: input.authed && input.browserOnline && (input.roomId ? roomOnline : true),
     deviceOnline: input.deviceMode && input.selectedDevice ? input.selectedDevice.online : undefined,
     generating: input.busy,

@@ -1,11 +1,12 @@
 /**
- * Remote control devices ("Pi 远程方": Web / Phone / Tablet / Native App) client helpers
- * & deployment access URL resolution for the v2.2.2 "设备" page and "添加控制设备" QR panel.
+ * Remote control devices ("Pi Remote": Web / Phone / Tablet / Native App) client helpers
+ * & deployment access URL resolution for the v2.2.2 "Devices" page and "Add controller" QR panel.
  *
  * Pure TypeScript (no React runtime dependency) so `node --test` can import directly.
  */
 import { isAndroidNative, isIosNative, isNativeApp, relayHttpBaseFromUrl } from "./relayEndpoint.ts"
 import { localizeServerMessage } from "../i18n/serverMessages.ts"
+import { t, tpl } from "../i18n/index.ts"
 
 export type RemoteControllerCategory = "web" | "phone" | "tablet"
 export type RemoteControllerAppKind = "web" | "android_app" | "ios_app" | "pwa"
@@ -144,9 +145,9 @@ export function detectLocalControllerMeta(env?: {
   else if (/Chrome|CriOS/i.test(ua)) browser = "Chrome"
   else if (/Safari/i.test(ua) && (platform === "macos" || platform === "ios" || platform === "ipados")) browser = "Safari"
 
-  let label = "Web 浏览器"
+  let label = t("Web Browser")
   if (appKind === "ios_app") label = deviceType === "tablet" ? "iPad · iOS App" : "iPhone · iOS App"
-  else if (appKind === "android_app") label = deviceType === "tablet" ? "Android 平板 · App" : "Android 手机 · App"
+  else if (appKind === "android_app") label = deviceType === "tablet" ? t("Android Tablet · App") : t("Android Phone · App")
   else {
     const platName =
       platform === "macos"
@@ -161,14 +162,14 @@ export function detectLocalControllerMeta(env?: {
                 ? "iPhone"
                 : platform === "android"
                   ? deviceType === "tablet"
-                    ? "Android 平板"
-                    : "Android 手机"
+                    ? t("Android Tablet")
+                    : t("Android Phone")
                   : deviceType === "phone"
-                    ? "手机"
+                    ? t("Phone")
                     : deviceType === "tablet"
-                      ? "平板"
+                      ? t("Tablet")
                       : "Web"
-    label = appKind === "pwa" ? `${platName} · PWA` : browser !== "Browser" ? `${platName} · ${browser}` : `${platName} · Web`
+    label = appKind === "pwa" ? `${platName} · PWA` : browser !== "Browser" ? `${platName} · ${browser}` : tpl`${platName} · Web`
   }
 
   const instanceId = env?.instanceId !== undefined ? env.instanceId : readOrCreateInstanceId()
@@ -209,7 +210,7 @@ export function normalizeControllersPayload(msg: Record<string, unknown>): Remot
     const appKind = cleanAppKind(rec.appKind)
     const platform = cleanPlatform(rec.platform)
     const browser = typeof rec.browser === "string" ? rec.browser.trim() : ""
-    const rawLabel = typeof rec.label === "string" && rec.label.trim() ? rec.label.trim() : "Web 浏览器"
+    const rawLabel = typeof rec.label === "string" && rec.label.trim() ? rec.label.trim() : t("Web Browser")
     const label = localizeServerMessage(rawLabel)
     const version = typeof rec.version === "string" ? rec.version.trim() : ""
     const connectedAt = typeof rec.connectedAt === "number" && Number.isFinite(rec.connectedAt) ? rec.connectedAt : 0
@@ -314,7 +315,7 @@ export function buildControllerAccessOptions(
   // 1. Deployment-advertised public / temporary tunnel URL (highest priority for cross-network phone scan)
   if (access?.publicUrl) {
     const isTunnel = /\.trycloudflare\.com$/i.test(new URL(normalizeOriginUrl(access.publicUrl) || "http://x").hostname)
-    push(access.publicUrl, "public", isTunnel ? "临时随机公网域名" : "部署公网地址", "公网")
+    push(access.publicUrl, "public", isTunnel ? t("Temporary random tunnel domain") : t("Deployed public URL"), t("Public"))
   }
 
   // 2. Current active server / page origin if it is NOT loopback (e.g. cloud IP, custom domain, tunnel browser tab)
@@ -326,24 +327,24 @@ export function buildControllerAccessOptions(
     const isPrivateIp = /^https?:\/\/(10\.|192\.168\.|172\.(1[6-9]|2\d|3[01])\.|100\.(6[4-9]|[7-9]\d|1[01]\d|12[0-7])\.)/.test(
       currentCandidate,
     )
-    push(currentCandidate, isPrivateIp ? "lan" : "current", "当前访问地址", isPrivateIp ? "局域网" : "当前")
+    push(currentCandidate, isPrivateIp ? "lan" : "current", t("Current URL"), isPrivateIp ? t("LAN") : t("Current"))
   }
 
   // 3. Deployment-detected LAN IPv4 addresses (same Wi-Fi scan when desktop is on 127.0.0.1)
   for (const lan of access?.lanUrls ?? []) {
-    push(lan, "lan", "局域网地址（同一 Wi-Fi）", "局域网")
+    push(lan, "lan", t("LAN URL (same Wi-Fi)"), t("LAN"))
   }
 
   // 4. Last-resort loopback fallback (UI displays a warning when only loopback is available)
   if (out.length === 0 && currentCandidate) {
-    push(currentCandidate, "loopback", "仅本机回环地址", "本机")
+    push(currentCandidate, "loopback", t("Local loopback only"), t("Local"))
   }
   return out
 }
 
 export type ControllerQrMode = "join" | "app" | "url"
 
-/** Build the exact QR payload string for "添加控制设备" (matches deploy/lib/local-qr.cjs & parseRelayInput). */
+/** Build the exact QR payload string for "Add controller" (matches deploy/lib/local-qr.cjs & parseRelayInput). */
 export function buildControllerJoinPayload(
   rawOrigin: string,
   options: { mode: ControllerQrMode; viewerToken?: string; serverName?: string },

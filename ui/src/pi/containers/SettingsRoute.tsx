@@ -4,6 +4,7 @@ import { settingsThemeOf, type SettingsTheme } from "@/pi/settings/types"
 import type { PiContainerProps } from "./types"
 import { HostDiagContainer } from "./HostDiagContainer"
 import { PairingContainer } from "./PairingContainer"
+import { t } from "../../i18n/index.ts"
 
 const loadDesktopSettings = () => import("@/pi/settings/SettingsPage")
 const loadMobileSettings = () => import("@/pi/settings/mobile/MobileSettingsPage")
@@ -19,20 +20,20 @@ export function preloadSettingsPage(variant: "desktop" | "phone") {
 function SettingsLoadingFallback() {
   return (
     <div className="fixed inset-0 z-(--cw-pi-z-sheet) flex items-center justify-center bg-(--cw-bg)">
-      <PiSpinner size={20} label="加载中…" className="text-(--cw-text-3)" />
+      <PiSpinner size={20} label={t("Loading…")} className="text-(--cw-text-3)" />
     </div>
   )
 }
 
 /**
- * Cursor 宿主的统一设置页 v2 路由（桌面 / 手机共用）。
+ * Unified settings v2 route for Cursor host (shared by desktop / phone).
  *
- * - 桌面：整页覆盖层 SettingsPage（左栏 260 + 11 页），theme 由 CursorApp 传入；
- * - 手机：独立系统 MobileSettingsPage（13 页，单列触控），主题由 mobile 壳自己解析
- *   （读 <html data-pi-theme>），这里补挂配对 / 主机诊断浮层——
- *   设置页是整页推入，手机外壳的 sheet 槽不在这一页（避免「配对新设备」「诊断」点了没反应）。
+ * - Desktop: full-page overlay SettingsPage (left rail 260 + 11 pages), theme passed from CursorApp;
+ * - Phone: standalone MobileSettingsPage (13 pages, single-column touch), theme resolved by mobile shell
+ *   (reads <html data-pi-theme>), mounting pairing / host-diagnostics overlays here --
+ *   settings is a full-page push, outside the phone shell sheet slot (so "Pair new device" / "Diagnostics" still work).
  *
- * 设置页内部实现不改；本文件只做宿主接线。
+ * Settings internals are unchanged; this file handles host wiring only.
  */
 export function SettingsRoute({ p, theme }: { p: PiContainerProps; theme?: SettingsTheme }) {
   if (p.variant === "phone") {
@@ -53,7 +54,7 @@ export function SettingsRoute({ p, theme }: { p: PiContainerProps; theme?: Setti
   )
 }
 
-/** 产品入口由 CursorApp 显式传 theme；开发画廊 / 静态预览没传时读宿主写在 <html> 上的主题，再退系统偏好。 */
+/** Product entry passes theme explicitly from CursorApp; dev gallery / static preview falls back to <html data-pi-theme>, then system preference. */
 function themeFromDocument(): SettingsTheme {
   try {
     return (

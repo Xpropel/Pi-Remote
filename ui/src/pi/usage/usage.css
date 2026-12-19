@@ -1,12 +1,12 @@
 /*
- * P10「使用活动」共享组件样式：**完全自包含**（只读 .pi-usage-root 自己的 --pu-* token；
- * 不依赖 --cw-* 等宿主变量，不写全局元素选择器），深色定稿 + 浅色派生。
- * 视觉：深玻璃底盘 / 骨架由宿主提供 / 衬线数字 / 紫色数据 / 陶土橙仅今天环+峰值。
+ * P10 "Usage Activity" shared component styles: **fully self-contained** (reads only .pi-usage-root's own --pu-* tokens;
+ * no dependency on host vars like --cw-*, no global element selectors); finalized dark + derived light theme.
+ * Visuals: dark glass chassis / frame supplied by host / serif numerals / purple data / terracotta clay only for today ring + peak.
  */
 .pi-usage-root {
   --pu-ink: #ececf1;
   --pu-ink2: #a8a29e;
-  --pu-ink3: #8f8880; /* 深色辅助文字 AA：spec §1.2 备选（#7d766e 3.61–3.99 → #8f8880 ≈5.07） */
+  --pu-ink3: #8f8880; /* dark secondary text AA: spec section 1.2 alternate (#7d766e 3.61-3.99 -> #8f8880 ~= 5.07) */
   --pu-border: rgba(255, 255, 255, 0.075);
   --pu-card: rgba(255, 255, 255, 0.04);
   --pu-card-strong: rgba(255, 255, 255, 0.07);
@@ -66,7 +66,7 @@
   margin: 0;
 }
 
-/* ① 页头：标题 + 两组正交切换 */
+/* 1. Header: title + two orthogonal switch groups */
 .pi-usage-root .pi-usage-head {
   display: flex;
   align-items: flex-end;
@@ -128,7 +128,7 @@
   outline-offset: 1px;
 }
 
-/* ② 汇总卡 ×4 */
+/* 2. Summary cards x4 */
 .pi-usage-root .pi-usage-stats {
   display: grid;
   grid-template-columns: repeat(4, minmax(0, 1fr));
@@ -172,7 +172,7 @@
   font-size: 11.5px;
 }
 
-/* ③ 主图卡 */
+/* 3. Main chart card */
 .pi-usage-root .pi-usage-main {
   padding: 14px 16px 12px;
   margin-bottom: 14px;
@@ -199,7 +199,7 @@
   font-size: 11.5px;
 }
 
-/* 热力图 */
+/* Heatmap */
 .pi-usage-root .pi-usage-heat-scroll {
   position: relative;
   overflow-x: auto;
@@ -312,7 +312,7 @@
 .pi-usage-root .pi-usage-legend-cell[data-level="3"] { background: var(--pu-purple-3); }
 .pi-usage-root .pi-usage-legend-cell[data-level="4"] { background: var(--pu-purple-4); }
 
-/* 周柱 / 累计面积 */
+/* Weekly bars / cumulative area */
 .pi-usage-root .pi-usage-week,
 .pi-usage-root .pi-usage-cum {
   display: flex;
@@ -370,7 +370,7 @@
   vector-effect: non-scaling-stroke;
 }
 
-/* ④ 明细 + 模型分布 */
+/* 4. Details + model distribution */
 .pi-usage-root .pi-usage-detail-grid {
   display: grid;
   grid-template-columns: minmax(0, 1.05fr) minmax(0, 0.95fr);
@@ -403,7 +403,7 @@
   font-weight: 600;
 }
 
-/* 浅色派生（spec v1.1 §1.2）：峰值文字 #b4532f（对比度 4.77），深色仍 #d97757 */
+/* Light derivation (spec v1.1 section 1.2): peak text #b4532f (contrast 4.77); dark stays #d97757 */
 .pi-usage-root[data-theme="light"] .pi-usage-peak {
   color: #b4532f !important;
 }
@@ -475,7 +475,7 @@
   font-variant-numeric: tabular-nums;
 }
 
-/* ⑤ 空/少数据 + 口径小字 */
+/* 5. Empty/sparse data + methodology footnote */
 .pi-usage-root .pi-usage-empty {
   display: flex;
   flex-direction: column;
@@ -495,7 +495,7 @@
   font-size: 12.5px;
 }
 
-/* 校验失败摘要（UI·usage 中-2）：只展示短句，不上技术细节 */
+/* Validation error summary (UI usage med-2): short sentence only, no technical details */
 .pi-usage-root .pi-usage-error {
   margin-top: 6px;
   color: var(--pu-clay);
@@ -510,7 +510,7 @@
   line-height: 17px;
 }
 
-/* 覆盖范围 / 快照时间 / 下限提示（数字口径上下文，弱化但保持可读） */
+/* Coverage / snapshot time / floor note (numeric context, muted yet readable) */
 .pi-usage-root .pi-usage-coverage {
   margin: -4px 0 12px;
   color: var(--pu-ink3);
@@ -520,7 +520,7 @@
   word-break: break-word;
 }
 
-/* ⑥ 420 窄屏：汇总卡两列、明细上下堆叠、热力图横向滚动 */
+/* 6. 420 narrow viewport: 2-column summary cards, stacked details, horizontally scrollable heatmap */
 @media (max-width: 560px) {
   .pi-usage-root .pi-usage-stats {
     grid-template-columns: repeat(2, minmax(0, 1fr));
@@ -549,7 +549,7 @@
 }
 
 
-/* dev-only 预览页容器（不进生产：仅 devPreview.tsx 使用） */
+/* dev-only preview page container (excluded from prod: used only by devPreview.tsx) */
 .pi-usage-devpage {
   min-height: 100vh;
   padding: 28px 24px 40px;
@@ -573,7 +573,7 @@
   background: rgba(255, 255, 255, 0.72);
 }
 
-/* spec v1.3：stale 顶部提示 / 降级重试按钮 */
+/* spec v1.3: stale banner / degraded retry button */
 .pi-usage-root .pi-usage-stale {
   margin-bottom: 10px;
   padding: 6px 10px;
@@ -597,7 +597,7 @@
 }
 
 
-/* design fixture 对图专用统计行（仅 devPreview 传 displayOverrides 时出现；生产不渲染） */
+/* design fixture visual-comparison stats row (shown only when devPreview passes displayOverrides; not rendered in prod) */
 .pi-usage-root .pi-usage-fixture-stats {
   margin: 0 0 6px;
   color: var(--pu-ink2);
@@ -606,7 +606,7 @@
 }
 
 
-/* spec v1.4 Q9：定版 hybrid.html @media(max-width:680px) .page-head h1 = 20px；1440 保持 24px/600 */
+/* spec v1.4 Q9: finalized hybrid.html @media(max-width:680px) .page-head h1 = 20px; 1440 keeps 24px/600 */
 @media (max-width: 680px) {
   .pi-usage-root .pi-usage-title {
     font-size: 20px;
@@ -615,7 +615,7 @@
 }
 
 
-/* spec §3.2：汇总卡小单位（大数字 30/600 + small 14/600 ink2）；label 紫点 */
+/* spec section 3.2: summary card unit (large 30/600 figure + small 14/600 ink2); purple dot before label */
 .pi-usage-root .pi-usage-stat-unit {
   margin-left: 3px;
   color: var(--pu-ink2);

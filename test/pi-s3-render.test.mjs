@@ -1,10 +1,10 @@
 /**
- * PiProse / PiThinkingText 的真渲染测试（react-dom/server 渲染后断言 HTML）：把流式正文的「不闪不跳」落到渲染结果上。
- *  - 不闪：逐字推进的每一个时刻，看得见的字里都没有孤立的标记字符（` ** ~~ [ ] | #）和半截网址；
- *  - 不跳：字只在末尾长（前一刻看得见的字是下一刻的前缀），已经画好的块（除了最后一块）HTML 一字不变，代码框的卡头语言名不改口。
+ * Real render tests for PiProse / PiThinkingText (asserting HTML via react-dom/server): verifies flicker-free and jump-free streaming.
+ *  - No flicker: at every character step, visible text contains no stray markdown tokens (` ** ~~ [ ] | #) or partial URLs.
+ *  - No jump: visible text only grows at the end (previous text is a prefix of next text), completed blocks (all except last) keep identical HTML, and code block headers keep the final language name.
  *
- * 部件是 .tsx、import 走 @/ 别名，node 直接加载不了：用 ui 自带的 rolldown 把入口连同本仓源码打成一个 ESM
- * （npm 包都留作外部，从 ui/node_modules 解析，和这里的 react-dom/server 共用一份 React），写进 ui/node_modules/.cache 再 import。
+ * Components are .tsx and import via @/ aliases, so Node cannot load them directly: bundle with ui's rolldown into ESM
+ * (externalizing npm packages so react-dom/server shares one React instance), write to ui/node_modules/.cache, and import.
  */
 import { after, before, describe, test } from "node:test"
 import assert from "node:assert/strict"
@@ -41,7 +41,7 @@ async function bundleEntry(rel) {
   return file
 }
 
-/* ---------------- 极简 HTML 树（react-dom/server 的输出：属性值里的 < > 都已转义） ---------------- */
+/* ---------------- Minimal HTML tree (react-dom/server escapes < > in attributes) ---------------- */
 
 const VOID = new Set(["br", "hr", "img", "input", "wbr", "col"])
 const decode = (s) => s.replace(/&lt;/g, "<").replace(/&gt;/g, ">").replace(/&quot;/g, '"').replace(/&#x27;/g, "'").replace(/&amp;/g, "&")
@@ -91,7 +91,7 @@ function findAll(n, pred, out = []) {
   for (const c of n.children) findAll(c, pred, out)
   return out
 }
-/** 看得见的字；skip 命中的子树不算（代码框另查） */
+/** Visible text; subtrees matched by skip are excluded (code blocks checked separately) */
 function textOf(n, skip = () => false) {
   if (!isEl(n)) return n
   if (skip(n)) return ""
@@ -100,15 +100,15 @@ function textOf(n, skip = () => false) {
 const part = (name) => (n) => n.attrs["data-pi-part"] === name
 const isCodeBlock = part("code-block")
 
-/** PiProse 的块：<div data-pi-part="prose"><div>{AgentProse}</div></div>，AgentProse 的子元素就是一块块的正文 */
+/** PiProse blocks: <div data-pi-part="prose"><div>{AgentProse}</div></div>; AgentProse's children are the prose blocks */
 function proseBlocks(tree) {
   const prose = find(tree, part("prose"))
   return prose.children[0].children[0].children.filter(isEl)
 }
 
-/** 块开头的块标记（"- " "1." "#" ">" "|"）原样露在字里 = 结构没画出来 */
+/** Block markers ("- ", "1.", "#", ">", "|") left raw at block start mean the structure was not rendered */
 const RAW_BLOCK_START = /^\s*(?:[-+*][ \t]|\d+[.)]|#|>|\|)/
-/** 孤立的行内标记字符、半截链接 / 网址 */
+/** Stray inline markdown tokens or partial links / URLs */
 const RAW_INLINE = /\*\*|~~|`|\[|\]|\]\(|https?:/
 
 let mod
@@ -128,10 +128,10 @@ const proseHtml = (props) => renderToStaticMarkup(React.createElement(mod.PiPros
 const thinkingHtml = (props) => renderToStaticMarkup(React.createElement(mod.PiThinkingText, props))
 
 /**
- * 逐字推进 doc，每一刻都渲染一遍：
- *  - 不闪：看得见的字（代码框除外）没有孤立的标记字符，块开头不露块标记；
- *  - 不跳：看得见的字（去掉空白后）只在末尾长；除了最后一块，前一刻画好的每一块下一刻 HTML 一字不变；块数不减；
- *  - 代码框一出来卡头就是最终的语言名，代码只在末尾长。
+ * Advance doc one character at a time and render at every step:
+ *  - No flicker: visible text (excluding code blocks) has no stray markdown tokens or raw block markers;
+ *  - No jump: visible text (whitespace stripped) only appends; completed blocks keep identical HTML; block count never shrinks;
+ *  - Code block header shows the final language name from its first frame, and code only appends.
  */
 function assertSteadyStream(doc, renderAt, blocksOf) {
   let prevText = ""
@@ -145,9 +145,9 @@ function assertSteadyStream(doc, renderAt, blocksOf) {
     for (const block of blocks) {
       if (isCodeBlock(block)) continue
       const text = textOf(block, (x) => isCodeBlock(x) || x.tag === "code")
-      assert.doesNotMatch(text, RAW_INLINE, `第 ${n} 字时露出了标记：${shown} → ${JSON.stringify(text)}`)
+      assert.doesNotMatch(text, RAW_INLINE, `raw marker leaked at char ${n}: ${shown} -> ${JSON.stringify(text)}`)
       for (const cell of findAll(block, (x) => ["p", "li", "th", "td", "h3", "h4"].includes(x.tag))) {
-        assert.doesNotMatch(textOf(cell, (x) => x.tag === "code"), RAW_BLOCK_START, `第 ${n} 字时块标记露成了字：${shown}`)
+        assert.doesNotMatch(textOf(cell, (x) => x.tag === "code"), RAW_BLOCK_START, `raw block marker leaked at char ${n}: ${shown}`)
       }
     }
     const text = blocks
@@ -155,16 +155,16 @@ function assertSteadyStream(doc, renderAt, blocksOf) {
       .map((b) => textOf(b))
       .join("")
       .replace(/\s+/g, "")
-    assert.ok(text.startsWith(prevText), `第 ${n} 字时字往回跳了：${shown}\n前：${prevText.slice(-30)}\n后：${text.slice(-30)}`)
-    assert.ok(blocks.length >= prevBlocks.length, `第 ${n} 字时块数变少了：${shown}`)
+    assert.ok(text.startsWith(prevText), `text jumped backward at char ${n}: ${shown}\nprev: ${prevText.slice(-30)}\nnext: ${text.slice(-30)}`)
+    assert.ok(blocks.length >= prevBlocks.length, `block count decreased at char ${n}: ${shown}`)
     for (let k = 0; k < prevBlocks.length - 1; k++) {
-      assert.equal(serialize(blocks[k]), serialize(prevBlocks[k]), `第 ${n} 字时第 ${k + 1} 块重画了：${shown}`)
+      assert.equal(serialize(blocks[k]), serialize(prevBlocks[k]), `block ${k + 1} re-rendered at char ${n}: ${shown}`)
     }
     const code = blocks.find(isCodeBlock)
     if (code) {
       labels.add(textOf(find(code, part("code-head"))))
       const body = textOf(code.children[1])
-      assert.ok(body.startsWith(prevCode), `第 ${n} 字时代码往回跳了：${shown}`)
+      assert.ok(body.startsWith(prevCode), `code jumped backward at char ${n}: ${shown}`)
       prevCode = body
     }
     prevText = text
@@ -174,85 +174,85 @@ function assertSteadyStream(doc, renderAt, blocksOf) {
 }
 
 const REPLY = [
-  "改好了，**关键**是 `total()` 漏算了运费，~~旧的写法~~已经删掉。详见 [说明文档](https://example.com/docs/cart) 。",
-  "改动如下：",
-  "- 修了 `cart.ts` 的合计",
-  "- 补了 **两条** 测试",
+  "Fixed it. The **key** is that `total()` missed shipping, and the ~~old approach~~ is gone. See [docs](https://example.com/docs/cart) .",
+  "Changes:",
+  "- Fixed sum in `cart.ts`",
+  "- Added **two** tests",
   "",
-  "## 结论",
+  "## Summary",
   "",
-  "| 文件 | 改动 |",
+  "| File | Change |",
   "| --- | :---: |",
-  "| `cart.ts` | 加上运费 |",
-  "| `cart.test.ts` | 新增 [2 条](https://example.com/t) |",
+  "| `cart.ts` | Add shipping |",
+  "| `cart.test.ts` | Add [2 cases](https://example.com/t) |",
   "",
-  "1. 先跑 `npm test`",
-  "2. 再跑 lint",
+  "1. Run `npm test`",
+  "2. Run lint",
   "",
   "```ts",
   "export const total = (items) => sum(items) + shipping",
   "```",
   "",
-  "都通过了。",
+  "All passed.",
 ].join("\n")
 
-describe("PiProse 流式逐字渲染（react-dom/server）", () => {
-  test("不闪不跳：行内代码、加粗、删除线、链接、列表（紧跟段落）、标题、表格、编号列表、代码块逐字写出来", () => {
+describe("PiProse streaming char-by-char render (react-dom/server)", () => {
+  test("no flicker or jump: inline code, bold, strikethrough, links, list after paragraph, heading, table, ordered list, code block", () => {
     const labels = assertSteadyStream(REPLY, (text) => proseHtml({ markdown: text, streaming: true }), proseBlocks)
-    assert.deepEqual([...labels], ["TypeScript"], "代码框一出来卡头就是最终的语言名")
+    assert.deepEqual([...labels], ["TypeScript"], "code block header shows final language name from frame 1")
   })
 
-  test("写完时的结构：链接、删除线、表格（对齐）、列表、代码框都在", () => {
+  test("final structure: link, strikethrough, table (aligned), lists, and code block are all present", () => {
     const tree = parse(proseHtml({ markdown: REPLY, streaming: true }))
     assert.equal(find(tree, (n) => n.tag === "a")?.attrs.href, "https://example.com/docs/cart")
-    assert.equal(textOf(find(tree, (n) => n.tag === "del")), "旧的写法")
+    assert.equal(textOf(find(tree, (n) => n.tag === "del")), "old approach")
     assert.equal(findAll(tree, (n) => n.tag === "tr").length, 3)
     assert.equal(findAll(tree, (n) => n.tag === "li").length, 4)
     assert.equal(findAll(tree, isCodeBlock).length, 1)
   })
 
-  test("链接：网址写到一半时只画链接文字（不完整的网址不出 href），写够了才是真链接；字的位置一直不动", () => {
+  test("links: incomplete URL renders link text only without href; becomes a real link once complete without shifting text", () => {
     const at = (s) => parse(proseHtml({ markdown: s, streaming: true }))
-    for (const s of ["详见 [说", "详见 [说明]", "详见 [说明](", "详见 [说明](https:/"]) {
+    for (const s of ["See [do", "See [docs]", "See [docs](", "See [docs](https:/"]) {
       const tree = at(s)
-      assert.equal(textOf(tree), s.startsWith("详见 [说明") ? "详见 说明" : "详见 说", s)
+      assert.equal(textOf(tree), s.startsWith("See [docs") ? "See docs" : "See do", s)
       assert.equal(find(tree, (n) => n.tag === "a"), null, s)
     }
-    assert.equal(find(at("详见 [说明](https://e"), (n) => n.tag === "a")?.attrs.href, "https://e")
-    assert.equal(textOf(at("详见 [说明] 和")), "详见 [说明] 和", "] 后面不是 ( 就不是链接，按字面")
+    assert.equal(find(at("See [docs](https://e"), (n) => n.tag === "a")?.attrs.href, "https://e")
+    assert.equal(textOf(at("See [docs] and")), "See [docs] and", "']' not followed by '(' stays literal text")
   })
 
-  test("表格：表头一出来就是表格（分隔行补齐、对齐照留）；只敲了 | 的下一行先不画", () => {
+  test("tables: header renders immediately as table (delimiter row filled, alignment preserved); trailing lone '|' row is hidden", () => {
     const at = (s) => parse(proseHtml({ markdown: s, streaming: true }))
-    for (const s of ["| 文件 | 改", "| 文件 | 改动 |", "| 文件 | 改动 |\n|", "| 文件 | 改动 |\n| --- | :-"]) {
+    for (const s of ["| File | Ch", "| File | Change |", "| File | Change |\n|", "| File | Change |\n| --- | :-"]) {
       const tree = at(s)
       assert.ok(find(tree, (n) => n.tag === "table"), s)
       assert.equal(findAll(tree, (n) => n.tag === "th").length, 2, s)
       assert.equal(findAll(tree, (n) => n.tag === "td").length, 0, s)
     }
-    const rows = at("| 文件 | 改动 |\n| --- | --- |\n| a | b |\n|")
-    assert.equal(findAll(rows, (n) => n.tag === "tr").length, 2, "空行不画")
+    const rows = at("| File | Change |\n| --- | --- |\n| a | b |\n|")
+    assert.equal(findAll(rows, (n) => n.tag === "tr").length, 2, "empty row is not rendered")
   })
 
-  test("围栏头那行没写完不出代码框；一出来卡头就是最终语言名（不在「纯文本」和语言名之间跳）", () => {
+  test("incomplete fence header renders no code block; once complete header shows final language immediately", () => {
     const at = (s) => parse(proseHtml({ markdown: s, streaming: true }))
-    assert.equal(find(at("前言\n\n```pyth"), isCodeBlock), null)
-    const open = find(at("前言\n\n```python\nprint(1"), isCodeBlock)
+    assert.equal(find(at("Intro\n\n```pyth"), isCodeBlock), null)
+    const open = find(at("Intro\n\n```python\nprint(1"), isCodeBlock)
     assert.equal(textOf(find(open, part("code-head"))), "Python")
-    const closed = find(at("前言\n\n```python\nprint(1)\n```\n\n后面"), isCodeBlock)
+    const closed = find(at("Intro\n\n```python\nprint(1)\n```\n\nAfter"), isCodeBlock)
     assert.equal(textOf(find(closed, part("code-head"))), "Python")
   })
 
-  test("停在半路（cut）的回复补闭合；正常结束的回复原样", () => {
-    const cut = parse(proseHtml({ markdown: "结论：**测试都过", cut: true }))
-    assert.equal(textOf(find(cut, (n) => n.tag === "strong")), "测试都过")
-    const done = parse(proseHtml({ markdown: "结论：**测试都过" }))
+  test("cut replies close unclosed formatting; completed replies stay verbatim", () => {
+    const cut = parse(proseHtml({ markdown: "Result: **all tests pass", cut: true }))
+    assert.equal(textOf(find(cut, (n) => n.tag === "strong")), "all tests pass")
+    const done = parse(proseHtml({ markdown: "Result: **all tests pass" }))
     assert.equal(find(done, (n) => n.tag === "strong"), null)
-    assert.match(textOf(done), /\*\*测试都过/)
+    assert.match(textOf(done), /\*\*all tests pass/)
   })
 
-  test("点名折叠的长回复：收起时限高 + 渐隐，下面一颗「Show more」", () => {
-    const tree = parse(proseHtml({ markdown: "一段\n\n两段", fold: { maxHeight: 180 } }))
+  test("explicitly folded long reply clips height with fade and shows a Show more button", () => {
+    const tree = parse(proseHtml({ markdown: "First\n\nSecond", fold: { maxHeight: 180 } }))
     const box = find(tree, (n) => n.attrs["data-pi-fold"] === "clipped")
     assert.match(box.attrs.style, /max-height:180px/)
     assert.match(box.attrs.style, /mask-image:linear-gradient/)
@@ -260,23 +260,23 @@ describe("PiProse 流式逐字渲染（react-dom/server）", () => {
   })
 })
 
-describe("PiThinkingText（思考原文）", () => {
+describe("PiThinkingText", () => {
   const THOUGHT = [
-    "**先看合计**",
-    "`total()` 里没有运费，~~可能是缓存~~不是缓存。参考 [购物车文档](https://example.com/cart)。",
-    "要改的：",
+    "**Check sum first**",
+    "`total()` misses shipping; ~~maybe cache~~ not cache. See [cart docs](https://example.com/cart).",
+    "To change:",
     "- `cart.ts`",
-    "- 测试",
+    "- tests",
   ].join("\n")
   const blocksOf = (tree) => find(tree, part("thinking-text")).children.filter(isEl)
 
-  test("流式逐字渲染同样不闪不跳（弱化的一套外观、同一条管线）", () => {
+  test("streaming char-by-char render is also flicker- and jump-free", () => {
     assertSteadyStream(THOUGHT, (text) => thinkingHtml({ text, streaming: true }), blocksOf)
   })
 
-  test("想完了：超过 12 行的代码段收起（限 12 行 + 渐隐，下面「Expand code (N lines)」）；流式中不收", () => {
+  test("completed thought folds code blocks over 12 lines with fade and Expand code button; stays open while streaming", () => {
     const code = Array.from({ length: 20 }, (_, i) => `line ${i + 1}`).join("\n")
-    const text = `看一下：\n\n\`\`\`js\n${code}\n\`\`\``
+    const text = `Check:\n\n\`\`\`js\n${code}\n\`\`\``
     const done = parse(thinkingHtml({ text, fold: true }))
     const fold = find(done, part("thinking-code-fold"))
     assert.ok(fold)
@@ -288,11 +288,11 @@ describe("PiThinkingText（思考原文）", () => {
     assert.equal(find(live, part("thinking-code-fold")), null)
     assert.equal(find(live, part("thinking-code")).attrs.style, undefined)
     const short = parse(thinkingHtml({ text: "```js\na\nb\n```", fold: true }))
-    assert.equal(find(short, part("thinking-code-fold")), null, "短代码段不收")
+    assert.equal(find(short, part("thinking-code-fold")), null, "short code block does not fold")
   })
 })
 
-describe("终端 / 改动视图的空态", () => {
+describe("Terminal / Changes pane empty states", () => {
   let panes
   before(async () => {
     const terminal = await bundleEntry("src/components/pi/conversation/PiTerminalPane.tsx")
@@ -302,18 +302,18 @@ describe("终端 / 改动视图的空态", () => {
   })
   const render = (Comp, props) => parse(renderToStaticMarkup(React.createElement(Comp, props)))
 
-  test("真没跑过命令 / 没改过文件照旧；会话还没载入时写「会话还没载入」，不说没跑过 / 没改过", () => {
+  test("empty states distinguish no activity yet from session not yet loaded", () => {
     const terminal = (unloaded) => render(panes.PiTerminalPane, { items: [], now: 0, variant: "desktop", unloaded })
     const changes = (unloaded) => render(panes.PiChangesPane, { files: [], total: { added: 0, removed: 0 }, variant: "desktop", unloaded })
-    assert.equal(textOf(terminal(false)), "这个会话还没有运行命令pi 运行命令时，输出会在这里展开")
-    assert.equal(textOf(terminal(true)), "会话还没载入发第一条消息载入后，这里会列出本会话跑过的命令")
+    assert.equal(textOf(terminal(false)), "No commands run in this session yetOutput will expand here while pi runs commands")
+    assert.equal(textOf(terminal(true)), "Session hasn’t loaded yetCommands run in this session will appear here after you send the first message and it loads")
     assert.equal(find(terminal(true), part("terminal-pane")).attrs["data-empty"], "unloaded")
-    assert.equal(textOf(changes(false)), "这个会话还没有编辑文件")
-    assert.equal(textOf(changes(true)), "会话还没载入发第一条消息载入后，这里会列出本会话的编辑记录")
+    assert.equal(textOf(changes(false)), "No files edited in this session yet")
+    assert.equal(textOf(changes(true)), "Session hasn’t loaded yetEdit history for this session will appear here after you send the first message and it loads")
   })
 })
 
-describe("第六轮：被停止的写入 / 编辑卡标「已取消」", () => {
+describe("Round 6: stopped write / edit cards show Cancelled", () => {
   let m
   before(async () => {
     const tools = await bundleEntry("src/components/pi/conversation/tools.ts")
@@ -322,10 +322,10 @@ describe("第六轮：被停止的写入 / 编辑卡标「已取消」", () => {
     m = { ...(await import(pathToFileURL(tools).href)), ...(await import(pathToFileURL(card).href)) }
   })
   const block = (name, input, extra = {}) => ({ kind: "tool", id: name, name, argsText: "", input, outputText: "", state: "input-streaming", ...extra })
-  const write = (extra) => block("write", { path: "USAGE.md", content: "# 用法\n- 第一条" }, extra)
+  const write = (extra) => block("write", { path: "USAGE.md", content: "# Usage\n- first item" }, extra)
   const edit = (outputText) => block("edit", { path: "cart.js", edits: [{ oldText: "  return sum", newText: "  return sum + shipping" }] }, { state: "output-error", outputText })
 
-  test("回合停下的口径：aborted，或 error + AbortSignal 原文；真出错、长度截断、交给工具都不算", () => {
+  test("stoppedEnd matches aborted or AbortSignal error text; real errors, length, and toolUse return false", () => {
     assert.equal(m.stoppedEnd("aborted", undefined), true)
     assert.equal(m.stoppedEnd("error", "The operation was aborted."), true)
     assert.equal(m.stoppedEnd("error", '529 {"type":"overloaded_error"}'), false)
@@ -333,7 +333,7 @@ describe("第六轮：被停止的写入 / 编辑卡标「已取消」", () => {
     assert.equal(m.stoppedEnd("toolUse", undefined), false)
   })
 
-  test("参数写到一半就停了：停下的消息里算已取消，还在写的照旧运行中；执行中被打断（停止样板）算已取消，真失败照旧", () => {
+  test("mid-arg stop becomes aborted while active streaming stays running; aborted execution becomes aborted while real failure stays failed", () => {
     assert.equal(m.streamToolStatus(write(), true), "aborted")
     assert.equal(m.streamToolStatus(write({ state: "input-available" }), true), "aborted")
     assert.equal(m.streamToolStatus(write(), false), "running")
@@ -341,10 +341,10 @@ describe("第六轮：被停止的写入 / 编辑卡标「已取消」", () => {
     assert.equal(m.streamToolStatus(edit("Operation aborted"), false), "aborted")
     assert.equal(m.streamToolStatus(edit("Could not find the exact text in cart.js."), false), "failed")
     const grep = block("grep", { pattern: "TODO" })
-    assert.deepEqual([m.exploreRowOf(grep, true).running, m.exploreRowOf(grep).running], [false, true], "停下的消息里探查行不再转圈")
+    assert.deepEqual([m.exploreRowOf(grep, true).running, m.exploreRowOf(grep).running], [false, true], "stopped explore row stops spinning")
   })
 
-  test("停在参数流里的 write（真实会话：pi 存下 arguments {}）：算已取消，出一行「Wrote file」；知道文件时写文件名", () => {
+  test("write stopped mid-stream (pi stores arguments {}) is aborted and shows Wrote file; known path shows filename", () => {
     const stoppedWrite = block("write", {}, { state: "input-available" })
     assert.equal(m.streamToolStatus(stoppedWrite, true), "aborted")
     assert.equal(m.editsOf(stoppedWrite), undefined)
@@ -352,7 +352,7 @@ describe("第六轮：被停止的写入 / 编辑卡标「已取消」", () => {
     assert.deepEqual(m.diffLineOf(block("edit", { path: "src/cart.js" }), true), { verb: "Editing", detail: "cart.js" })
   })
 
-  test("edit 参数里成对的替换：edits[] 与旧版顶层 oldText / newText；还没写完的那对不算", () => {
+  test("editsOf extracts paired replacements from edits[] and legacy oldText/newText; ignores incomplete pairs", () => {
     assert.deepEqual(m.editsOf(edit("")), [{ oldText: "  return sum", newText: "  return sum + shipping" }])
     assert.deepEqual(m.editsOf(block("edit", { path: "a.js", oldText: "a", newText: "b" })), [{ oldText: "a", newText: "b" }])
     assert.equal(m.editsOf(block("edit", { path: "a.js", edits: [{ oldText: "a" }] })), undefined)
@@ -362,7 +362,7 @@ describe("第六轮：被停止的写入 / 编辑卡标「已取消」", () => {
   const card = (props) => parse(renderToStaticMarkup(React.createElement(m.PiDiffCard, { path: "cart.js", variant: "desktop", ...props })))
   const headOf = (tree) => find(tree, part("diff-card")).children.filter(isEl)[0]
 
-  test("卡头行尾：Cancelled = 灰字、Failed = 红字，平常没有", () => {
+  test("card header trailing status: Cancelled is secondary gray, Failed is error red, absent otherwise", () => {
     const trailing = (props) => headOf(card({ content: "a", ...props })).children.filter(isEl).at(-1)
     assert.equal(textOf(trailing({ cancelled: true })), "Cancelled")
     assert.match(trailing({ cancelled: true }).attrs.class, /--cw-pi-text-secondary/)
@@ -371,7 +371,7 @@ describe("第六轮：被停止的写入 / 编辑卡标「已取消」", () => {
     assert.doesNotMatch(textOf(headOf(card({ content: "a" }))), /Cancelled|Failed/)
   })
 
-  test("tools 英文短语与探索摘要/明细格式", () => {
+  test("tools English phrases and explore summary / detail format", () => {
     assert.equal(m.bashPhrase("date; env | sort"), "Run command")
     assert.equal(m.bashPhrase("npm test"), "Run tests")
     assert.equal(m.bashPhrase("git status"), "Check git status")
@@ -390,14 +390,14 @@ describe("第六轮：被停止的写入 / 编辑卡标「已取消」", () => {
     })
   })
 
-  test("没有 patch 的 edit 卡按 oldText → newText 画出删行 / 增行（计数对得上、不写行号），不再是一行空的「+1」", () => {
+  test("edit card without patch renders removed/added lines from oldText -> newText with blank line numbers", () => {
     const edits = [{ oldText: "  const sum = 0\n  return sum", newText: "  const sum = 0\n  return sum + shipping" }]
     for (const variant of ["desktop", "phone"]) {
       const tree = card({ edits, failed: true, variant })
       assert.equal(textOf(find(tree, (n) => n.attrs["data-slot"] === "diff-stat")), "+1-1")
       const lines = findAll(tree, (n) => n.attrs["data-slot"] === "diff-line").map((n) => [n.attrs["data-kind"], textOf(find(n, (x) => x.attrs["data-slot"] === "diff-code"))])
       assert.deepEqual(lines, [["context", "  const sum = 0"], ["del", "  return sum"], ["add", "  return sum + shipping"]])
-      assert.ok(findAll(tree, (n) => n.attrs["data-slot"] === "diff-lineno").every((n) => textOf(n) === ""), "不知道改在第几行，行号栏留空")
+      assert.ok(findAll(tree, (n) => n.attrs["data-slot"] === "diff-lineno").every((n) => textOf(n) === ""), "line numbers stay blank when line offset is unknown")
     }
   })
 })

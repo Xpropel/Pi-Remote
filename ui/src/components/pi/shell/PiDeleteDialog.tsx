@@ -4,33 +4,34 @@ import { PiButton } from "@/components/pi/shared/PiButton"
 import { PiDialog } from "@/components/pi/shared/PiOverlay"
 import type { PiOverlayControl, PiReturnFocus } from "@/components/pi/shared/layers"
 import type { PiLayout } from "@/components/pi/shared/viewport"
+import { t, tpl } from "../../../i18n/index.ts"
 
 /**
- * 删除确认（G13，plan P5.3；replica 只写在 states 里，起点是 #/play 的 a 线版本）：PiDialog danger，"取消"标 data-pi-autofocus
- * （危险确认的焦点进"取消"）；当前会话不能删（菜单项已禁用）。关闭后焦点回行；行被删了回顶栏标题（[data-pi-focus-fallback]）。
- * 删除失败时弹窗不关，按钮行上方红字。
+ * Delete confirmation (G13, plan P5.3; replica only had states, starting from #/play lane a): PiDialog danger, Cancel marked data-pi-autofocus
+ * (destructive confirm focuses Cancel); active session cannot be deleted (menu item disabled). Returns focus to the row on close, or top bar title ([data-pi-focus-fallback]) if deleted.
+ * Keeps dialog open on failure with red error text above the buttons.
  *
- * 文案照事实写（design §1.9 诚实数据；P9 B，F-R7）：删除动作和 pi 里一样，先在设备上删文件（有 trash 时进废纸篓），
- * 设备确认成功以后 relay 再清掉服务器上的全部副本（名册里的离线房间、正文缓存与房间文件、会话库正文、索引里的旧行）。
- * 三轮写法按能力选：
- *  - relay 有 session.purge、设备有 trash：移到废纸篓，可恢复；服务器记录与副本一起清除；
- *  - relay 有 session.purge、设备没有 trash：直接删文件，删除后不能恢复；服务器记录与副本一起清除；
- *  - 旧 relay（没有 session.purge）：维持 R25 的事实——只删设备上的文件，服务器上的副本不跟着删。
- * 两种新写法都实测过（P9 验收 B），不写「永久删除」这种不准确的词。
+ * Copy states the facts accurately (design §1.9 honest data; P9 B, F-R7): matches pi's delete flow - deletes file on device first (moves to Trash if trash exists),
+ * then after device confirms, relay purges all server copies (offline room in roster, body cache and room file, session DB body, old index row).
+ * Three variants selected by capability:
+ *  - relay has session.purge and device has trash: move to Trash (recoverable); server record and copies purged;
+ *  - relay has session.purge and device lacks trash: delete files directly (unrecoverable); server record and copies purged;
+ *  - legacy relay (no session.purge): R25 behavior - deletes device files only; server copies remain.
+ * Both new variants are verified (P9 acceptance B), avoiding inaccurate phrasing like "permanently delete".
  */
 export interface PiDeleteDialogProps extends PiOverlayControl {
   viewport: PiLayout
-  /** 会话标题 */
+  /** Session title */
   title: string
-  /** 会话所在设备的名字；不知道就写"这台设备" */
+  /** Device name owning the session; falls back to "This device" */
   deviceName?: string
-  /** relay 有 session.purge（删除成功后服务器清副本并广播 session_removed）；缺省 false = 旧 relay */
+  /** relay supports session.purge (server clears copies and broadcasts session_removed after delete); defaults to false (legacy relay) */
   serverPurge?: boolean
-  /** 设备 PATH 里有 trash（删除进废纸篓而不是直接删）；缺省 false */
+  /** Device has trash on PATH (moves to Trash instead of deleting directly); defaults to false */
   trash?: boolean
-  /** 仅从当前浏览器列表移除，不删除设备磁盘文件 */
+  /** Remove from current browser's list only, without deleting device files on disk */
   localOnly?: boolean
-  /** 确认删除：返回 Promise 时按钮显示"删除中…"，失败（reject 一个 Error）时红字写 error.message，弹窗不关 */
+  /** Confirm handler: shows "Deleting..." while Promise is pending; displays error.message in red and stays open on reject */
   onConfirm?: () => void | Promise<void>
   returnFocus?: PiReturnFocus
 }
@@ -47,22 +48,22 @@ export function PiDeleteDialog({ viewport, title, deviceName, serverPurge = fals
     try {
       await onConfirm()
     } catch (e) {
-      setError(e instanceof Error && e.message ? e.message : "删除失败，请重试")
+      setError(e instanceof Error && e.message ? e.message : t("Failed to delete. Please try again."))
       setPending(false)
     }
   }
-  const device = deviceName || "这台设备"
+  const device = deviceName || t("This device")
   const body = !serverPurge
-    ? `「${title}」的会话文件会从 ${device} 上删除，没有回收站。服务器上缓存的副本不会跟着删除。`
+    ? tpl`The session files for “${title}” will be deleted from ${device}. There is no trash. Cached copies on the server will not be deleted.`
     : trash
-      ? `「${title}」会移到 ${device} 的废纸篓，和在 pi 里删除一样。服务器上的记录和副本会一起清除。`
-      : `「${title}」的会话文件会从 ${device} 上删除，这台设备没有废纸篓，删除后不能恢复。服务器上的记录和副本会一起清除。`
+      ? tpl`“${title}” will be moved to ${device}’s Trash, just like deleting it in pi. The server record and copies will also be deleted.`
+      : tpl`The session files for “${title}” will be deleted from ${device}. This device has no Trash, so they cannot be recovered after deletion. The server record and copies will also be deleted.`
   const copy = localOnly
-    ? `「${title}」会从当前浏览器的列表中移除，${device} 上的会话文件与记录会原样保留。`
+    ? tpl`“${title}” will be removed from the current browser’s list. The session files and record on ${device} will remain unchanged.`
     : body
   return (
     <PiDialog
-      title="删除会话"
+      title={t("Delete session")}
       danger
       viewport={viewport}
       width={360}
@@ -72,11 +73,9 @@ export function PiDeleteDialog({ viewport, title, deviceName, serverPurge = fals
       returnFocus={returnFocus}
       footer={
         <>
-          <PiButton kind="outline" variant={variant} className={phone ? "flex-1" : undefined} data-pi-autofocus="" onClick={() => onOpenChange?.(false)}>
-            取消
-          </PiButton>
+          <PiButton kind="outline" variant={variant} className={phone ? "flex-1" : undefined} data-pi-autofocus="" onClick={() => onOpenChange?.(false)}>{t("Cancel")}</PiButton>
           <PiButton variant={variant} className={phone ? "flex-1" : undefined} disabled={pending} data-cw-id="pi-delete-confirm" onClick={() => void confirm()}>
-            {localOnly ? (pending ? "移除中…" : "移除") : pending ? "删除中…" : "删除"}
+            {localOnly ? (pending ? t("Removing…") : t("Remove")) : pending ? t("Deleting…") : t("Delete")}
           </PiButton>
         </>
       }

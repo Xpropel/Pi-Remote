@@ -2,20 +2,20 @@ import type { ComponentProps } from "react"
 import { cn } from "@/lib/utils"
 
 export interface SpinnerProps extends ComponentProps<"span"> {
-  /** 直径（CSS px），默认 12 */
+  /** Diameter (CSS px), default 12 */
   size?: number
-  /** default = --cw-text（#22 框下状态行那颗近黑的）；muted = --cw-status-spinner（侧栏行首运行中，#9 #28） */
+  /** default = --cw-text (near-black one in status row below box, #22); muted = --cw-status-spinner (running indicator in sidebar row, #9 #28) */
   tone?: "default" | "muted"
-  /** 线宽（CSS px），默认 1.5 */
+  /** Stroke width (CSS px), default 1.5 */
   strokeWidth?: number
-  /** 弧长占整圆的比例，默认 0.75（缺口朝左上，#22）；半圆传 0.5 */
+  /** Arc fraction of full circle, default 0.75 (gap at top-left, #22); pass 0.5 for semicircle */
   arc?: number
-  /** 无障碍名称 */
+  /** Accessible name */
   label?: string
 }
 
 /**
- * 弧形加载指示，0.8s 一圈。截图脚本冻结动画后停在起始角度：弧从 12 点顺时针画到 9 点，缺口在左上。
+ * Arc loading indicator, 0.8s per turn. When screenshots freeze animations, it stops at the start angle: arc from 12 to 9 o'clock clockwise, gap at top-left.
  */
 export function Spinner({
   size = 12,
@@ -27,7 +27,7 @@ export function Spinner({
   style,
   ...rest
 }: SpinnerProps) {
-  // viewBox 固定 24，把 CSS 线宽换算成 viewBox 单位
+  // viewBox is fixed at 24; convert CSS stroke width to viewBox units
   const sw = (strokeWidth * 24) / size
   const r = 12 - sw / 2
   const dash = Math.max(0, Math.min(1, arc)) * 100

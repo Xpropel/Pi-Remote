@@ -276,14 +276,14 @@ function extractZipArchive(zipPath, destDir, options = {}) {
   throw new Error("could not extract the device package: " + lastError);
 }
 
-/** TCP 连通性探测：只证明端口可达，不鉴权、不登记设备 */
+/** TCP reachability probe: proves only that the port is reachable; does not authenticate or register the device. */
 function tcpProbe(url, timeoutMs = 4000) {
   return new Promise((resolve) => {
     let target;
     try {
       target = new URL(String(url));
     } catch {
-      resolve({ ok: false, error: "地址格式不对" });
+      resolve({ ok: false, error: "Invalid URL format" });
       return;
     }
     const port = Number(target.port) || (target.protocol === "wss:" || target.protocol === "https:" ? 443 : 80);
@@ -297,12 +297,12 @@ function tcpProbe(url, timeoutMs = 4000) {
     };
     socket.setTimeout(timeoutMs);
     socket.once("connect", () => finish({ ok: true }));
-    socket.once("timeout", () => finish({ ok: false, error: `${timeoutMs}ms 内没有连上` }));
+    socket.once("timeout", () => finish({ ok: false, error: `Did not connect within ${timeoutMs}ms` }));
     socket.once("error", (e) => finish({ ok: false, error: e.code || e.message }));
   });
 }
 
-/** 文件存在、不是目录、可执行（POSIX 查 X_OK；Windows 由调用方按扩展名判断） */
+/** File exists, is not a directory, and is executable (POSIX checks X_OK; Windows callers check extensions). */
 function isExecutableFile(file, platform = HOST_PLATFORM) {
   try {
     const st = fs.statSync(file);
@@ -314,7 +314,7 @@ function isExecutableFile(file, platform = HOST_PLATFORM) {
   }
 }
 
-/** 在 PATH 里按文件名找（Windows 的 node 是 .cmd shim，spawn "pi" 不一定起得来，doctor 要先能看见它） */
+/** Search PATH by filename (on Windows node binaries are .cmd shims; spawn("pi") may fail, so doctor checks explicitly). */
 function findOnPath(names, platform, environ = process.env) {
   const raw = String((environ && (environ.PATH || environ.Path || environ.path)) || "");
   if (!raw) return "";
@@ -329,47 +329,47 @@ function findOnPath(names, platform, environ = process.env) {
 }
 
 /**
- * pi 路径可执行性（doctor 用，纯函数便于单测）：
- *   ""                                  → 没问题
- *   "路径不存在：…"                       → PI_REMOTE_PI_BIN 写错/被卸载
- *   "不是可执行文件：…" / "没有可执行权限" → 目录、脚本没 chmod +x
- *   "Windows 上要指向 .exe / .cmd / …"    → npm 装出来的 pi 是 pi.cmd，不能是 .ps1 / 无扩展名
- * P13 deploy 低-6：以前 doctor 不看这个，路径写错也照样打印 ✓ pi。
+ * pi binary executability check (used by doctor; pure function for unit tests):
+ *   ""                                         -> OK
+ *   "Path does not exist: ..."                 -> PI_REMOTE_PI_BIN is wrong or uninstalled
+ *   "Not an executable file: ..." / no +x bit  -> directory, or script missing chmod +x
+ *   "On Windows, must point to .exe / .cmd ..."-> npm installs pi as pi.cmd, not .ps1 or extensionless
+ * P13 deploy low-6: previously doctor skipped this check and printed checkmarks for broken paths.
  */
 function piBinaryProblem(file, platform = HOST_PLATFORM) {
   const p = String(file || "").trim();
-  if (!p) return "PI_REMOTE_PI_BIN 是空的";
-  if (p === "pi") return ""; // findPiInfo 的 PATH 哨兵：spawn("pi", --version) 已经成功过
+  if (!p) return "PI_REMOTE_PI_BIN is empty";
+  if (p === "pi") return ""; // findPiInfo PATH sentinel: spawn("pi", --version) already succeeded
   let st;
   try {
     st = fs.statSync(p);
   } catch {
-    return `路径不存在：${p}`;
+    return `Path does not exist: ${p}`;
   }
-  if (!st.isFile()) return `不是可执行文件：${p}`;
+  if (!st.isFile()) return `Not an executable file: ${p}`;
   if (platform === "win32") {
     const ext = path.extname(p).toLowerCase();
-    if (![".exe", ".cmd", ".bat", ".com"].includes(ext)) return `Windows 上要指向 .exe / .cmd / .bat / .com：${p}`;
+    if (![".exe", ".cmd", ".bat", ".com"].includes(ext)) return `On Windows, must point to .exe / .cmd / .bat / .com: ${p}`;
     return "";
   }
   try {
     fs.accessSync(p, fs.constants.X_OK);
   } catch {
-    return `没有可执行权限：${p}`;
+    return `Missing execute permission: ${p}`;
   }
   return "";
 }
 
 /**
- * 找 pi：PI_REMOTE_PI_BIN > PATH > 常见安装位置（与 start-pi.sh 的查找顺序一致）。
- * 返回 { path, from }：PATH 命中时 path 是哨兵 "pi"（spawn 已经验证过可执行），doctor 据此区分
- * "用户写死的路径"（必须自己验存在+可执行）和 "PATH 里找到的命令"。
+ * Locate pi: PI_REMOTE_PI_BIN > PATH > common install locations (same order as start-pi.sh).
+ * Returns { path, from }: when matched via PATH, path is the sentinel "pi" (already verified via spawn),
+ * allowing doctor to distinguish an explicit path (must verify existence + execute bit) from a PATH command.
  */
 function findPiInfo(spawnSyncImpl = spawnSync, environ = process.env, platform = HOST_PLATFORM) {
   const fromEnv = String((environ && environ.PI_REMOTE_PI_BIN) || "").trim();
   if (fromEnv) return { path: fromEnv, from: "env" };
   if (platform === "win32") {
-    // npm 全局装出来的是 pi.cmd；CreateProcess 不能直接起批处理，spawn("pi") 常常 EINVAL。
+    // npm global install creates pi.cmd; CreateProcess cannot run batch scripts directly, so spawn("pi") often returns EINVAL.
     const onPath = findOnPath(["pi.exe", "pi.cmd", "pi.bat", "pi"], platform, environ);
     if (onPath) return { path: onPath, from: "PATH" };
   }
@@ -379,7 +379,7 @@ function findPiInfo(spawnSyncImpl = spawnSync, environ = process.env, platform =
   } catch {}
   const home = String((environ && (environ.HOME || environ.USERPROFILE)) || os.homedir());
   const candidates = [
-    // 精简 PATH（launchd / cron）下 nvm 装的 pi 不在 PATH：按 node 版本从新到旧找
+    // Under minimal PATH (launchd / cron), nvm-installed pi is missing from PATH: search node versions newest-first.
     ...nvmNodeBins(home, environ).map((dir) => path.join(dir, "pi")),
     "/opt/homebrew/bin/pi",
     "/usr/local/bin/pi",
@@ -388,13 +388,13 @@ function findPiInfo(spawnSyncImpl = spawnSync, environ = process.env, platform =
   ];
   for (const candidate of candidates) {
     try {
-      if (fs.existsSync(candidate)) return { path: candidate, from: "常见位置" };
+      if (fs.existsSync(candidate)) return { path: candidate, from: "common location" };
     } catch {}
   }
   return null;
 }
 
-/** 兼容旧调用：只要路径字符串（空串 = 没找到） */
+/** Legacy wrapper: returns only the path string (empty string if not found). */
 function findPiBinary(spawnSyncImpl = spawnSync, environ = process.env, platform = HOST_PLATFORM) {
   const info = findPiInfo(spawnSyncImpl, environ, platform);
   return info ? info.path : "";

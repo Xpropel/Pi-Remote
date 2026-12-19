@@ -1,8 +1,8 @@
 /**
- * 手机端设置 · 首页（列表入口）。
+ * Mobile settings · Index page (navigation list).
  *
- * 设计：board-mobile.png 第一张 / m-settings-index.png。三张卡 + 唯一分组标题「移动端」。
- * 12 个入口对应 12 个内容界面；首页自身是第 13 个界面（title=设置）。
+ * Design: board-mobile.png #1 / m-settings-index.png. Three cards + single "Mobile" section header.
+ * 12 entries lead to 12 detail pages; this index is the 13th view (title = Settings).
  */
 import { useEffect, useState } from "react"
 import { ArrowUpCircle, PanelLeft, RotateCw } from "lucide-react"
@@ -22,6 +22,7 @@ import {
   type MobileSettingsDestination,
   type MobileSettingsPageId,
 } from "../types.ts"
+import { t, tpl } from "../../../../i18n/index.ts"
 
 function EntryIcon({ page }: { page: MobileSettingsDestination }) {
   if (page === "interaction") {
@@ -54,10 +55,10 @@ export function MobileIndexPage({ onNavigate }: { onNavigate: (page: MobileSetti
     now,
   })
   const updateTitle = piUpdate.running
-    ? "正在更新 Pi…"
+    ? t("Updating Pi…")
     : updateFailed
-      ? "更新 Pi 失败"
-      : `发现 Pi 新版本 ${piUpdate.update?.latestVersion ?? ""}`
+      ? t("Failed to update Pi")
+      : tpl`New Pi version available: ${piUpdate.update?.latestVersion ?? ""}`
 
   const showRestartCard =
     (restart.pendingRestart ||
@@ -77,7 +78,7 @@ export function MobileIndexPage({ onNavigate }: { onNavigate: (page: MobileSetti
   return (
     <MobilePageBody page="index">
       {showUpdateCard ? (
-        <MobileGroup label="Pi 升级" stacked>
+        <MobileGroup label={t("Pi upgrade")} stacked>
           <MobileCard className="sm-restart-card">
             <div className="sm-restart-card-head">
               <span className="sm-restart-card-title">{updateTitle}</span>
@@ -98,7 +99,7 @@ export function MobileIndexPage({ onNavigate }: { onNavigate: (page: MobileSetti
         </MobileGroup>
       ) : null}
       {showRestartCard ? (
-        <MobileGroup label="运行与重启" stacked>
+        <MobileGroup label={t("Run & restart")} stacked>
           <MobileCard className="sm-restart-card">
             <div className="sm-restart-card-head">
               <span className="sm-restart-card-title">{banner.title}</span>
@@ -140,7 +141,7 @@ export function MobileIndexPage({ onNavigate }: { onNavigate: (page: MobileSetti
         )
       })}
       <p className="sm-note">
-        {native ? "设置仅保存在本机应用中；会话记录仍留在所连设备上。" : "设置只保存在这个浏览器里；会话记录仍留在所连设备上。"}
+        {native ? t("Settings are stored only in this app; transcripts stay on your connected devices.") : t("Settings are stored only in this browser; session history remains on the connected device.")}
       </p>
       <SettingsPiUpdateDialog viewport="phone" piUpdate={piUpdate} />
       <SettingsPiRestartDialog viewport="phone" restart={restart} />

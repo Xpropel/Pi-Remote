@@ -1,15 +1,15 @@
 /**
- * 浮层登记表（PLAN 4.1 / 4.2；design B14、K06 的 Esc 分层）。
+ * Overlay registry (PLAN 4.1 / 4.2; Esc layering for design B14, K06).
  *
- * 每个可交互的菜单 / 浮层在打开时登记、关闭时注销，外壳据此拼 usePiShortcuts 的 escState：
- *   - menuOpen：有 kind = "menu" 的层（锚定菜单、斜杠 / @ 菜单）
- *   - overlayOpen：有 kind = "overlay" 的层（PiDialog、PiSheet、命令面板、灯箱、标题悬停卡）
- * Esc 落到"关菜单 / 关浮层"那一层时，closeTop(kind) 关掉同类里最后打开的那一个。
- * Radix 原语（Dialog、DropdownMenu、ContextMenu、HoverCard）自己在 document 捕获阶段处理 Esc 并 preventDefault，
- * usePiShortcuts 会跳过这些事件；所以登记表对它们只用来挡 ⌘ 快捷键（浮层开着时 ⌘K / ⌘B 等不触发），
- * 对不走 Radix 的层（挂在输入框上的斜杠 / @ 菜单等）才真正负责关闭。
+ * Each interactive menu / overlay registers on open and unregisters on close so the shell can build escState for usePiShortcuts:
+ *   - menuOpen: at least one kind = "menu" layer (anchored menus, slash / @ menus)
+ *   - overlayOpen: at least one kind = "overlay" layer (PiDialog, PiSheet, command palette, lightbox, title hover card)
+ * When Esc reaches "close menu / close overlay", closeTop(kind) closes the most recently opened layer of that kind.
+ * Radix primitives (Dialog, DropdownMenu, ContextMenu, HoverCard) handle Esc in document capture phase and preventDefault,
+ * so usePiShortcuts skips them; for Radix layers the registry only blocks ⌘ shortcuts while open,
+ * while non-Radix layers (slash / @ menus attached to the composer) rely on it to close.
  *
- * 纯逻辑，不依赖 React / DOM（Node 单测直接测）；React 接线在 components/pi/shared/layers.ts（PiLayerProvider、usePiLayer、usePiLayerState）。
+ * Pure logic with no React / DOM dependency (tested directly in Node); React wiring lives in components/pi/shared/layers.ts (PiLayerProvider, usePiLayer, usePiLayerState).
  */
 
 export type PiLayerKind = "menu" | "overlay"
@@ -17,22 +17,22 @@ export type PiLayerKind = "menu" | "overlay"
 export interface PiLayerSnapshot {
   readonly menuOpen: boolean
   readonly overlayOpen: boolean
-  /** 当前登记的层数 */
+  /** Number of currently registered layers */
   readonly count: number
 }
 
 export interface PiLayerHandle {
   readonly id: number
-  /** 注销（重复调用无副作用） */
+  /** Unregister (idempotent) */
   dispose(): void
 }
 
 export interface PiLayerStore {
-  /** 登记一个已经打开的层；close 是 Esc 落到这一层时调用的关闭函数（Radix 层可以不传） */
+  /** Register an open layer; close is called when Esc lands on this layer (optional for Radix layers) */
   open(kind: PiLayerKind, close?: () => void): PiLayerHandle
-  /** 关掉 kind 类里最后打开、且带 close 的那一层；没有可关的返回 false */
+  /** Close the most recently opened layer of `kind` that provides `close`; returns false if none */
   closeTop(kind: PiLayerKind): boolean
-  /** 引用稳定：内容不变时返回同一个对象（给 useSyncExternalStore） */
+  /** Referentially stable: returns the same object when unchanged (for useSyncExternalStore) */
   getSnapshot(): PiLayerSnapshot
   subscribe(listener: () => void): () => void
 }

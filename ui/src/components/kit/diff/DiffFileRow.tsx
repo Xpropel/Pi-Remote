@@ -11,48 +11,48 @@ import type { FileKind, Forced } from "./types"
 export type DiffFileRowVariant = "list" | "card"
 
 export interface DiffFileRowProps extends Omit<ComponentPropsWithoutRef<"div">, "children"> {
-  /** 完整路径，铺开不截断（放不下时才省略号） */
+  /** Full path, expanded without truncation (ellipsizes only when out of space) */
   path: string
-  /** 不填时按扩展名推：.txt → 横线、.ts → "TS"、.tsx → atom、.json → braces、.html → code-xml */
+  /** Inferred from extension if omitted: .txt -> line, .ts -> "TS", .tsx -> atom, .json -> braces, .html -> code-xml */
   fileKind?: FileKind
   fileIcon?: ReactNode
   added?: number
   removed?: number
-  /** 绿字 "New"（新文件，list 变体） */
+  /** Green "New" label (new file, list variant) */
   isNew?: boolean
   /**
-   * list = diffs view 的文件行（#5 #12 #13：右端 New / 撤销 / 勾选）；
-   * card = 云端 PR 卡头（#14 #15：没有 New / 撤销 / 勾选）
+   * list = diffs view file row (#5 #12 #13: trailing New / revert / checkbox);
+   * card = cloud PR card header (#14 #15: no New / revert / checkbox)
    */
   variant?: DiffFileRowVariant
-  /** 路径后的小图标：external = arrow-up-right（默认）；copy = #14；none */
+  /** Small icon after the path: external = arrow-up-right (default); copy = #14; none */
   trailingIcon?: "external" | "copy" | "none"
-  /** DiffStat 位置：inline = 紧跟图标（默认，#12 #13 #14）；end = 右对齐（#15） */
+  /** DiffStat placement: inline = right after icon (default, #12 #13 #14); end = right-aligned (#15) */
   statPlacement?: "inline" | "end"
-  /** 撤销钮 undo-2（list 默认显示） */
+  /** Revert button undo-2 (shown by default in list) */
   revert?: boolean
-  /** 勾选框（list 默认显示；图上只出现未勾态） */
+  /** Checkbox (shown by default in list; only unchecked state appears in refs) */
   checkbox?: boolean
   checked?: boolean
   defaultChecked?: boolean
   onCheckedChange?: (checked: boolean) => void
-  /** 作为 DiffFileSection 的卡头：不画自己的外框（外框由 section 画） */
+  /** When used as DiffFileSection header: omit own border (section draws the outer border) */
   bare?: boolean
-  /** 静态 hover：图标钮的 hover 底（文件行本身没有 hover 证据） */
+  /** Static hover: icon button hover background (file row itself has no hover evidence) */
   forced?: Forced
-  /** 图标钮的无障碍名；不传 = 现在的英文（Open file / Copy path / Revert file / Include file；kit-requests pi b） */
+  /** Accessible names for icon buttons; defaults to existing English (Open file / Copy path / Revert file / Include file; kit-requests pi b) */
   labels?: Partial<Record<"open" | "copy" | "revert" | "include", string>>
-  /** 点行内 trailingIcon（如 ↗ 打开文件）时的回调 */
+  /** Callback when clicking inline trailingIcon (e.g. ↗ open file) */
   onOpen?: () => void
 }
 
 const stop = (e: MouseEvent) => e.stopPropagation()
 
 /**
- * diffs view 的文件行 / PR 文件卡头（specs/ch3 §1.8）。折叠行和展开卡头内容完全相同，区别只是下面接不接 diff。
- * list：白卡 --cw-surface-pane、1px --cw-border、圆角 8；图标 glyph 左 13.7 → 路径 34.5（13px --cw-text）→ 9 后 ↗（16px、--cw-text-4）→ 10 后 DiffStat；
- * 右簇 "New"（12px 绿）→ undo-2 → Checkbox，右内距约 12。
- * ↗ / copy / undo-2 是 GhostIconButton，只有 hover，没有动作（不编对话框）。
+ * Diffs view file row / PR file card header (specs/ch3 §1.8). Collapsed row and expanded header share identical content; only the diff below differs.
+ * list: white card --cw-surface-pane, 1px --cw-border, radius 8; glyph left 13.7 -> path 34.5 (13px --cw-text) -> 9px gap -> ↗ (16px, --cw-text-4) -> 10px gap -> DiffStat;
+ * right cluster: "New" (12px green) -> undo-2 -> Checkbox, right padding ~12.
+ * ↗ / copy / undo-2 are GhostIconButton with hover only and no action (no invented dialogs).
  */
 export function DiffFileRow({
   path,
@@ -88,7 +88,7 @@ export function DiffFileRow({
       className={cn(
         PANE_TEXT,
         "flex items-center pr-3 pl-2.5 whitespace-nowrap",
-        // 行高 35.5（含上下描边）；作卡头时外框归 section，内容高同为 33.5
+        // Row height 35.5 (including top/bottom borders); as card header the section owns the border, content height is likewise 33.5
         bare ? "h-[33.5px]" : "h-[35.5px] rounded-[8px] border border-solid border-(--cw-border) bg-(--cw-surface-pane)",
         className,
       )}

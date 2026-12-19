@@ -1,27 +1,30 @@
 /**
- * pi-remote attach —— 连接窗口（前台命令），Windows / macOS / Linux 共用。
+ * pi-remote attach -- foreground connection window (Windows / macOS / Linux).
  *
- *   node deploy/attach.cjs [项目目录...] [--init]
- *   deploy\attach.cmd（Windows）/ deploy/attach.sh（macOS、Linux）同上
+ *   node deploy/attach.cjs [project-dir...] [--init]
+ *   deploy\attach.cmd (Windows) / deploy/attach.sh (macOS, Linux)
  *
- * 窗口开着：写 ~/.pi/agent/remote-attach.json，连 7001 发 device_register，
- * 响应 harness_start。退出 / 被顶替：删状态文件并断开。已拉起的 pi 不杀——
- * 唯一例外是「系统操作」：用户在设置里主动要求时，才停/重启本窗口账本内拉起的进程。
+ * While open: writes ~/.pi/agent/remote-attach.json, connects to port 7001, sends device_register,
+ * and handles harness_start. On exit / replacement: deletes state file and disconnects.
+ * Already-launched pi processes stay running -- the only exception is system operations
+ * requested explicitly by the user from Settings to stop/restart processes in this window's ledger.
  *
- * 不读模型密钥。连上之后读取本机会话目录（认 PI_CODING_AGENT_SESSION_DIR，缺省 ~/.pi/agent/sessions），
- * 把会话清单和正文摘要交给 relay（只在内存转发）；目录只来自白名单、浏览根目录（P9 C）或本机命令行入参。
- * P9 起还负责：设备级删除会话（trash 优先，反向同步 deleted 文件）、按请求列浏览根目录内的子目录。拉起 pi 时：
- *   Windows  cmd.exe /c start 开新控制台，路径走 argv 数组，不拼 shell 字符串
- *   macOS    默认开 Terminal 新窗口（一次性 .command 脚本，路径全部单引号转义）；可改 tmux
- *   Linux    tmux 后台会话（argv 直接 exec，不经 sh -c）
+ * Does not read model API keys. Reads the local session directory (PI_CODING_AGENT_SESSION_DIR,
+ * default ~/.pi/agent/sessions) and relays manifests and archive summaries (in memory only);
+ * directories come only from the allowlist, browse roots (P9 C), or CLI arguments.
+ * Since P9, also handles device-level session deletion (trash preferred, reverse-syncing deleted files)
+ * and listing subdirectories inside browse roots. When launching pi:
+ *   Windows  cmd.exe /c start in a new console window (argv array, no shell string concatenation)
+ *   macOS    new Terminal window by default (one-shot .command script, single-quoted paths); or tmux
+ *   Linux    tmux background session (direct argv exec, no `sh -c`)
  *
- * 领域拆分模块位于 deploy/lib/：
- *   - config-bridge.cjs      设备级 settings/models/auth/mcp/防休眠读写校验
- *   - attach-env.cjs         平台/路径/白名单/.env/安全护栏/locale/退出码
- *   - attach-keys.cjs        设备身份钥、挑战-签名鉴权、配对与鉴权姿态
- *   - attach-launch.cjs      会话文件发现/回收/封包、tmux/Terminal/Windows 拉起与状态文案
- *   - attach-sysops.cjs      pi 安装探测、更新计划、发布包校验解压与系统探测
- *   - attach-local-mode.cjs  免服务器本地管家、二维码窗口与 doctor/pair/upgrade/link/share 流程
+ * Domain modules under deploy/lib/:
+ *   - config-bridge.cjs      device-level settings/models/auth/mcp/keep-awake read/write validation
+ *   - attach-env.cjs         platform/paths/allowlist/.env/safety guard/locale/exit codes
+ *   - attach-keys.cjs        device identity keys, challenge-response auth, pairing, auth posture
+ *   - attach-launch.cjs      session discovery/deletion/sealing, tmux/Terminal/Windows launch & status
+ *   - attach-sysops.cjs      pi install detection, update plan, release verification & system probes
+ *   - attach-local-mode.cjs  serverless local keeper, QR window, doctor/pair/upgrade/link/share flows
  */
 "use strict";
 
@@ -299,13 +302,13 @@ class AttachController {
     this.relay = options.relay || "";
     this.token = options.token || "";
     this.deviceToken = options.deviceToken || "";
-    /** 设备身份钥（阶段 1）：main() 从钥文件加载后传入；非空且有 deviceId 时窗口走挑战-签名鉴权，不再用令牌 */
+    /** Device identity keys (Phase 1): loaded by main(); enables challenge-response auth instead of tokens. */
     this.deviceKeys = options.deviceKeys || null;
     /** Key file path (Phase 3): lets archive sealing re-read the file so an ACK the extension persisted after this window started is still picked up. */
     this.keyFilePath = options.keyFilePath || "";
-    /** 本次连接 auth 帧带出的 clientNonce：auth_challenge 回来时按它签名；每次 connect 新生成 */
+    /** Per-connection clientNonce sent in auth; signed when auth_challenge arrives. */
     this.pendingClientNonce = "";
-    /** relay 回的鉴权方式：token（设备令牌）/ legacy（共享令牌）；旧 relay 不回为 null */
+    /** Auth mode reported by relay: token (device token) / legacy (shared token); null on older relays. */
     this.authMode = null;
     this.accountId = options.accountId || "admin";
     this.deviceId = options.deviceId || "";
@@ -316,41 +319,41 @@ class AttachController {
     this.terminalApp = options.terminalApp || "Terminal";
     this.scriptDir = options.scriptDir || null;
     /**
-     * Terminal 拉起后等"会话真的上线"的上限。open 返回 0 只代表 Terminal 收下了脚本，
-     * 不代表 pi 起来了：不等这一下，失败时网页要干等 60s 才知道，而且这个目录还会被
-     * 占用标记挡住 10 分钟。0 = 不等待（老行为，测试用）。
+     * Upper bound waiting for a session to appear after launching Terminal/console. Exit code 0 from `open`
+     * only confirms Terminal accepted the script; without waiting, failures stall the web UI for 60s and
+     * leave the directory claimed for 10 min. 0 disables waiting (tests / legacy behavior).
      */
     this.launchWaitMs = options.launchWaitMs != null
       ? Math.max(0, Number(options.launchWaitMs) || 0)
       : this.platform === "win32"
         ? WIN_LAUNCH_WAIT_MS
         : (this.platform === "darwin" && picked.launcher === "terminal" ? TERMINAL_LAUNCH_WAIT_MS : 0);
-    /** 正在等房间上线的拉起请求：{ kind: "cwd"|"session", key, resolve } */
+    /** Pending launch waiters awaiting room arrival: { kind: "cwd"|"session", key, resolve }. */
     this.launchWaiters = new Set();
     this.claimGraceMs = options.claimGraceMs != null ? Math.max(0, Number(options.claimGraceMs) || 0) : TERMINAL_CLAIM_GRACE_MS;
-    /** 软超时后的占用宽限计时器：key -> {timer, claim}；房间上线时取消，关闭窗口时一并清掉 */
+    /** Claim grace timers after soft timeout: key -> {timer, claim}; canceled when room appears or on shutdown. */
     this.claimGraces = new Map();
-    /** macOS 用 caffeinate、Linux 用 systemd-inhibit；缺省关，由 main() 按 .env 打开（测试不会意外起子进程） */
+    /** macOS caffeinate / Linux systemd-inhibit; disabled by default unless enabled by main() from .env. */
     this.keepAwake = options.keepAwake === true && (this.platform === "darwin" || this.platform === "linux");
     this.awakeChild = null;
-    /** 退出码落盘契约：本窗口自己的落盘文件 + 子 pi 的落盘目录（默认家目录，测试可指向沙箱） */
+    /** Exit-code persistence contract: this window's file + child pi dir (defaults to home; injectable in tests). */
     this.env = options.env || process.env;
     this.exitFile = String(options.exitFile != null ? options.exitFile : this.env.PI_REMOTE_EXIT_FILE || "").trim();
     this.exitHome = options.exitHome || os.homedir();
     this._exitCodeWritten = false;
-    /** tmux 客户端 locale 只探一次；undefined = 还没探，空串 = 探过但没有可注入的 UTF-8 locale */
+    /** tmux client locale probed once; undefined = unprobed, "" = no usable UTF-8 locale found. */
     this.tmuxLocale = undefined;
     this._tmuxEnv = null;
     this.projects = Array.isArray(options.projects) ? options.projects.slice() : [];
     /**
-     * P9 C：网页能浏览/能在下面新建会话的根目录。main() 从 loadConfig 传进来；
-     * 直接构造控制器（测试、Linux device.cjs）时缺省为空 = 浏览关闭，绝不意外放开家目录。
+     * P9 C: browse roots allowed for web folder browsing and new sessions. Defaults to [] when
+     * constructing AttachController directly (tests / Linux device.cjs) so home is never exposed accidentally.
      */
     this.browseRoots = Array.isArray(options.browseRoots) ? options.browseRoots.slice(0, BROWSE_ROOTS_MAX) : [];
-    /** P9 B：反向同步状态——上次发出去的会话 id 集合 / 每个 id 的 mtime，以及扫描定时器 */
+    /** P9 B: reverse-sync state -- last published session ids, mtimes, and rescan timer. */
     this.publishedIds = new Set();
     this.publishedMtimes = new Map();
-    /** P1-1：每个会话上次补发正文（session_archive）的时刻；10 分钟内不重复发 */
+    /** P1-1: timestamp of last session_archive send per session id (throttled to 10 min). */
     this.archiveSentAt = new Map();
     this.rescanTimer = null;
     const rescanRaw = Number(options.libraryRescanMs);
@@ -365,25 +368,25 @@ class AttachController {
     this.maxHours = rawMaxHours != null && Number(rawMaxHours) > 0 ? Number(rawMaxHours) : DEFAULT_MAX_HOURS;
     this.startedAt = now;
     this.expiresAt = this.maxHours != null ? now + Math.round(this.maxHours * 3600 * 1000) : null;
-    // viewer 端口可配（--viewer-port / PI_REMOTE_VIEWER_PORT），状态行提示的地址才对得上
+    // Configurable viewer port (--viewer-port / PI_REMOTE_VIEWER_PORT) so status hints stay accurate.
     this.viewerPort = Number(options.viewerPort) > 0 ? Number(options.viewerPort) : (Number(process.env.PI_REMOTE_VIEWER_PORT) > 0 ? Number(process.env.PI_REMOTE_VIEWER_PORT) : 7002);
-    /** 免服务器模式：状态行的 viewer 地址走管家的当前出示源（隧道网址/局域网地址会动态变）；缺省仍按 relay 推导 */
+    /** Serverless mode: viewer URL provider from keeper (tunnel/LAN URL changes dynamically). */
     this.viewerUrlProvider = typeof options.viewerUrlProvider === "function" ? options.viewerUrlProvider : null;
-    /** 窗口关闭时的额外清理（免服务器模式管家回收子进程）；同步发起即可，控制器不等它完成 */
+    /** Extra cleanup hook on shutdown (e.g., local-mode keeper stops child processes). */
     this.onShutdown = typeof options.onShutdown === "function" ? options.onShutdown : null;
     this.startPi = options.startPi || startPiFor(this.platform);
-    /** sessionId 形态拉起的占用记录（按会话 id，不按目录）：id -> { at, tmuxSession? } */
+    /** Claims for sessionId-form launches (keyed by session id, not cwd): id -> { at, tmuxSession? }. */
     this.spawnedBySession = new Map();
     this.spawnImpl = options.spawnImpl || spawn;
-    /** tmux 拉起时查版本、查会话死活用（同步，几毫秒） */
+    /** Synchronous spawn helper for fast tmux version/liveness probes. */
     this.spawnSyncImpl = options.spawnSyncImpl || spawnSync;
     this.tmuxInfo = null;
     this.tmuxSettleMs = options.tmuxSettleMs != null ? Number(options.tmuxSettleMs) : TMUX_SETTLE_MS;
     this.tmuxExitWaitMs = options.tmuxExitWaitMs != null ? Number(options.tmuxExitWaitMs) : TMUX_EXIT_WAIT_MS;
     this.WebSocketImpl = options.WebSocketImpl || null;
     /**
-     * P9 C：sessionId 形态拉起时在**整个会话根目录**里按 id 找文件（含会话头里的 cwd），
-     * 不再只查白名单项目；测试可注入。
+     * P9 C: sessionId-form launches search the entire session root (reading cwd from header)
+     * instead of only allowlisted projects; injectable for tests.
      */
     this.sessionLookup = options.sessionLookup || ((id) => defaultSessionFindAnywhere(id, this.platform));
     this.existsDir = options.existsDir || ((p) => {
@@ -413,7 +416,7 @@ class AttachController {
     this.expiryTimer = null;
     this.livenessTimer = null;
     this.lastTick = 0;
-    /** 本条连接最后一次收到 relay 任何东西（帧、ping、pong）的时刻 */
+    /** Timestamp of the last frame, ping, or pong received from the relay on this socket. */
     this.lastSeen = 0;
     this.closing = false;
     this.booted = false;
@@ -467,7 +470,7 @@ class AttachController {
       deviceId: this.deviceId,
       deviceName: this.deviceName,
       projects: this.projects,
-      // P9 B/C：网页要用 trash 写删除文案、用 browse 判断能不能浏览文件夹
+      // P9 B/C: web UI uses `trash` for delete wording and `browse` to toggle folder browsing.
       trash: hasTrashCommand(this.platform),
       features: CLIENT_CAPS.filter(
         (cap) => cap === "session.files" || cap === "fs.browse" || cap === "device.ops" || cap === "session.file_ops",
@@ -500,12 +503,9 @@ class AttachController {
   }
 
   /**
-   * 清掉上次留下的残留状态文件：pid 已经不在（被 taskkill /F、崩溃、OOM 杀掉，
-   * process 的 exit 钩子根本没跑），或者窗口早就过期了。
-   * 不清的后果不只是"磁盘上多个文件"：ownsStateFile() 对残留永远返回假，
-   * 于是本次既不写状态、退出时也不删——扩展会一直以为窗口开着，会话照样往 relay 镜像，
-   * 而用户看到的是"已关闭"。按需窗口是这个功能的总开关，开关失灵不是小事。
-   * 别的窗口真活着（pid 在，或属于别的用户）时绝不动它的状态。
+   * Remove leftover state files whose PID is gone (crash, OOM, taskkill /F) or whose window already expired.
+   * Otherwise ownsStateFile() stays false and the extension thinks the window is still open.
+   * Never touch a state file belonging to a live window (alive PID or EPERM).
    */
   clearStaleState(now = Date.now()) {
     let cur = null;
@@ -513,11 +513,11 @@ class AttachController {
       if (!fs.existsSync(this.attachFile)) return;
       cur = JSON.parse(fs.readFileSync(this.attachFile, "utf8"));
     } catch {
-      return; // 读不了/解析不了：不当残留处理，交给后面的 existsSync 分支覆盖
+      return; // Unreadable/unparseable: let the overwrite path handle it.
     }
     if (!cur || typeof cur !== "object") return;
     if (Number(cur.pid) === process.pid) return;
-    // 窗口早过期：哪怕 pid 还被系统复用着，也按残留处理
+    // Expired window: treat as stale even if the PID was reused.
     if (cur.expiresAt != null && Number(cur.expiresAt) > 0 && Number(cur.expiresAt) <= now) {
       removeQuiet(this.attachFile);
       return;
@@ -529,7 +529,7 @@ class AttachController {
       process.kill(pid, 0);
       alive = true;
     } catch (e) {
-      alive = !!(e && e.code === "EPERM"); // 进程在但不属于当前用户：也算活着
+      alive = !!(e && e.code === "EPERM"); // Owned by another user: treat as alive.
     }
     if (!alive) removeQuiet(this.attachFile);
   }
@@ -563,7 +563,7 @@ class AttachController {
     this.stdout.write(lines.map((line) => `\x1b[2K${line}`).join("\n") + "\n");
   }
 
-  /** 在不破坏实时状态行的前提下输出多行内容（如异步到达的临时隧道二维码）。 */
+  /** Print multi-line content (e.g., async tunnel QR code) without corrupting the live TTY status lines. */
   printBlock(fn) {
     if (typeof fn !== "function") return;
     const hadTtyStatus = !!(this.statusEnabled && !this.closing && this.stdout && this.stdout.isTTY && this._statusLines > 0);
@@ -579,12 +579,12 @@ class AttachController {
 
   start() {
     if (!this.deviceId) {
-      this.writeOut("缺少 PI_REMOTE_DEVICE_ID。请先运行：" + initHint(this.platform));
+      this.writeOut("Missing PI_REMOTE_DEVICE_ID. Run: " + initHint(this.platform));
       if (this.exit) this.exit(1);
       return;
     }
     if (this.launcherWarning) this.writeOut(this.launcherWarning);
-    // 状态文件等认证通过再写：认证失败/提前退出时磁盘上不留"窗口开着"的假象
+    // Defer writing state file until auth succeeds so failed boots never look "open".
     this.clearStaleState();
     this.armKeepAwake();
     this.armExpiry();
@@ -596,12 +596,12 @@ class AttachController {
   }
 
   /**
-   * macOS：caffeinate -i -w <本进程>；Linux：systemd-inhibit 套一个盯着本进程的 shell。
-   * 两者都只挡空闲睡眠（屏幕照常熄灭、合盖照常睡），attach 退出/被强杀后跟着退出，不留孤儿抑制剂。
+   * macOS: `caffeinate -i -w <pid>`; Linux: `systemd-inhibit` wrapping a watcher shell.
+   * Both block only idle sleep (screen dims and lid close still sleep) and exit automatically with attach.
    */
   armKeepAwake() {
     if (!this.keepAwake || this.awakeChild) return;
-    const fail = (e) => this.writeOut("防休眠没开起来（不影响连接）：" + (e && e.message ? e.message : e));
+    const fail = (e) => this.writeOut("Keep-awake did not start (connection unaffected): " + (e && e.message ? e.message : e));
     let file;
     let args;
     if (this.platform === "linux") {
@@ -637,14 +637,14 @@ class AttachController {
       child.on("exit", (code) => {
         const wasOurs = this.awakeChild === child;
         if (wasOurs) this.awakeChild = null;
-        // 非 0 退出通常是 Linux 上非登录会话没有 polkit 权限：如实说一句，不影响连接
-        if (wasOurs && code) fail(new Error(`${file} 退出码 ${code}`));
+        // Non-zero exit on Linux usually means no polkit permission in a non-login session.
+        if (wasOurs && code) fail(new Error(`${file} exited with code ${code}`));
       });
     }
     this.writeOut(
       this.platform === "linux"
-        ? "防休眠：窗口开着时这台 Linux 设备不会空闲睡眠（.env 设 PI_REMOTE_KEEP_AWAKE=0 关掉）"
-        : "防休眠：窗口开着时这台 Mac 不会空闲睡眠（合盖照常睡；.env 设 PI_REMOTE_KEEP_AWAKE=0 关掉）",
+        ? "Keep-awake: this Linux device will not idle-sleep while the window is open (set PI_REMOTE_KEEP_AWAKE=0 in .env to disable)"
+        : "Keep-awake: this Mac will not idle-sleep while the window is open (closing the lid still sleeps; set PI_REMOTE_KEEP_AWAKE=0 in .env to disable)",
     );
   }
 
@@ -657,7 +657,7 @@ class AttachController {
     } catch {}
   }
 
-  /** 进程无论如何退出，都删掉状态文件。否则扩展还会以为窗口开着。 */
+  /** Always remove the state file on process exit so the extension does not assume the window is open. */
   armProcessExit() {
     if (this._onExit) return;
     this._onExit = () => {
@@ -667,12 +667,12 @@ class AttachController {
     process.on("exit", this._onExit);
   }
 
-  /** 窗口自己的退出码也落盘：tmux 3.4 丢 #{pane_dead_status} 时 device.sh up 还能报出真实原因 */
+  /** Persist this window's own exit code so device.sh can report failures when tmux 3.4 drops #{pane_dead_status}. */
   writeOwnExitCode(code) {
     if (!this.exitFile || this._exitCodeWritten) return;
     if (writeExitCodePath(this.exitFile, code)) {
       this._exitCodeWritten = true;
-      // 进程级兜底钩子看到这个标记就不再写：device.sh down 清掉文件后不会被 exit 钩子重新写回来
+      // Tell the process-level fallback hook not to overwrite after device.sh down cleans up.
       process.__piRemoteExitWritten = true;
     }
   }
@@ -680,8 +680,8 @@ class AttachController {
   armExpiry() {
     if (this.expiresAt == null) return;
     const wait = Math.max(0, this.expiresAt - Date.now());
-    // setTimeout 超过 2^31-1 毫秒会被收成 1 毫秒，窗口会立刻被掐掉。先挂到上限，到点再续。
-    // 不 unref：这是前台窗口，定时器必须撑住事件循环。unref 后 relay 一断进程就退出，状态文件还留着。
+    // setTimeout clamps delays above 2^31-1 ms to 1 ms; chain chunks if longer.
+    // Keep ref'd so the foreground window stays alive across reconnects.
     const delay = Math.min(wait, 0x7fffffff);
     this.expiryTimer = setTimeout(() => {
       this.expiryTimer = null;
@@ -691,7 +691,7 @@ class AttachController {
   }
 
   onExpire() {
-    this.shutdown("窗口已到时间，已断开");
+    this.shutdown("Attach window reached its time limit and disconnected");
   }
 
   armStatus() {
@@ -702,7 +702,7 @@ class AttachController {
 
   bindProcessSignals() {
     if (!this.bindSignals) return;
-    this._onSignal = () => this.shutdown("已断开");
+    this._onSignal = () => this.shutdown("Disconnected");
     process.on("SIGINT", this._onSignal);
     process.on("SIGBREAK", this._onSignal);
     process.on("SIGHUP", this._onSignal);
@@ -739,7 +739,7 @@ class AttachController {
       clearInterval(this.livenessTimer);
       this.livenessTimer = null;
     }
-    // P9 B：窗口关闭/退出时停掉反向同步扫描
+    // P9 B: stop reverse-sync scanning on shutdown.
     this.stopRescan();
     if (this.libraryTimer) {
       clearTimeout(this.libraryTimer);
@@ -756,7 +756,7 @@ class AttachController {
       try {
         WS = require("ws");
       } catch (e) {
-        this.writeOut("无法加载 ws：" + (e && e.message ? e.message : e));
+        this.writeOut("Unable to load ws: " + (e && e.message ? e.message : e));
         this.scheduleReconnect();
         return;
       }
@@ -765,7 +765,7 @@ class AttachController {
     try {
       ws = new WS(this.relay);
     } catch (e) {
-      this.writeOut("连接失败：" + (e && e.message ? e.message : e));
+      this.writeOut("Connection failed: " + (e && e.message ? e.message : e));
       this.scheduleReconnect();
       return;
     }
@@ -841,10 +841,10 @@ class AttachController {
     this.connected = false;
     this.authed = false;
     this.ws = null;
-    // 断线后房间列表立刻失效：不清的话重连前还按旧状态判断"已在运行"
+    // Online rooms are stale immediately on disconnect; clear before reconnecting.
     this.onlineRooms = [];
     if (this.launchWaiters.size) this.abandonLaunchWaiters();
-    // 还没等到 room_list 就断了：兜底定时器不能在断线期间拿空列表去拉起，等下次认证再挂
+    // Cancel pending boot fallback timer until next auth succeeds.
     if (this.bootFallbackTimer) {
       clearTimeout(this.bootFallbackTimer);
       this.bootFallbackTimer = null;
@@ -857,22 +857,22 @@ class AttachController {
     if (this.livenessTimer) return;
     this.lastTick = Date.now();
     this.livenessTimer = setInterval(() => this.checkLiveness(), LIVENESS_TICK_MS);
-    // 无期限窗口没有到期定时器，保持 livenessTimer 撑住事件循环；显式设置了期限时沿用到期定时器撑住进程
+    // Keep livenessTimer ref'd when unlimited; unref only when expiryTimer keeps the loop alive.
     if (this.expiresAt != null && typeof this.livenessTimer.unref === "function") this.livenessTimer.unref();
   }
 
-  /** 每 LIVENESS_TICK_MS 跑一次；返回判定结果给测试看 */
+  /** Runs every LIVENESS_TICK_MS; returns status string for tests. */
   checkLiveness(now = Date.now()) {
     const prev = this.lastTick || now;
     this.lastTick = now;
     if (this.closing || !this.ws || !this.connected) return "idle";
     if (now - prev > LIVENESS_TICK_MS + WAKE_GAP_MS) {
-      this.dropConnection(`定时器晚了 ${Math.round((now - prev) / 1000)}s，像是刚从睡眠中醒来`);
+      this.dropConnection(`timer was ${Math.round((now - prev) / 1000)}s late (likely woke from sleep)`);
       return "wake";
     }
     const silent = now - (this.lastSeen || now);
     if (silent >= SILENCE_DEAD_MS) {
-      this.dropConnection(`${Math.round(silent / 1000)}s 没收到 relay 的任何消息`);
+      this.dropConnection(`no traffic from relay for ${Math.round(silent / 1000)}s`);
       return "dead";
     }
     if (silent >= SILENCE_PING_MS && typeof this.ws.ping === "function") {
@@ -884,11 +884,11 @@ class AttachController {
     return "ok";
   }
 
-  /** 丢掉疑似半开的连接：terminate 不等 close 握手（半开时永远等不到），立刻按断线处理，退避从头算 */
+  /** Drop a suspected half-open socket immediately (terminate skips close handshake) and reset backoff. */
   dropConnection(why) {
     const ws = this.ws;
     if (!ws) return;
-    this.writeOut(`连接没有响应（${why}），重连`);
+    this.writeOut(`Connection unresponsive (${why}); reconnecting`);
     this.ws = null;
     try {
       if (typeof ws.terminate === "function") ws.terminate();
@@ -898,7 +898,7 @@ class AttachController {
     this.onSocketClose();
   }
 
-  /** 设备一上线就读本机 pi 会话目录。失败只记一行，不影响窗口本身。 */
+  /** Scan local pi sessions once connected. Failures log one line without interrupting the window. */
   scheduleLibrary() {
     if (this.libraryTimer) clearTimeout(this.libraryTimer);
     this.libraryTimer = setTimeout(() => {
@@ -907,7 +907,7 @@ class AttachController {
     }, 400);
   }
 
-  /** 本机会话根目录：一律认 PI_CODING_AGENT_SESSION_DIR（与扩展、pi 同一口径，P9 §4.5.2）。 */
+  /** Local session root: honors PI_CODING_AGENT_SESSION_DIR (matches pi and the extension, P9 §4.5.2). */
   sessionRoot() {
     return sessionRootFromEnv();
   }
@@ -954,12 +954,12 @@ class AttachController {
     try {
       files = listSessionFiles(root);
     } catch (e) {
-      this.writeOut("读取本地会话目录失败：" + (e && e.message ? e.message : e));
+      this.writeOut("Failed to read local session directory: " + (e && e.message ? e.message : e));
       return;
     }
     const sessions = [];
     const archives = [];
-    /** P9 B：记住这次发出去的 id 与 mtime，反向扫描据此判断"删了/新出现/改了" */
+    /** P9 B: record emitted ids and mtimes so reverse-sync detects deletions, additions, and edits. */
     const ids = new Set();
     const mtimes = new Map();
     for (const file of files) {
@@ -974,8 +974,8 @@ class AttachController {
           mtimes.set(String(archive.id), fs.statSync(file).mtimeMs);
         } catch {}
       } catch (e) {
-        this.writeOut("跳过会话文件 " + file + "：" + (e && e.message ? e.message : e));
-        // P1-4：读不出正文也要进清单（最小行），否则 relay 对账会误打成"设备已删"。
+        this.writeOut("Skipping session file " + file + ": " + (e && e.message ? e.message : e));
+        // P1-4: keep unreadable files in the manifest as minimal rows so reconciliation doesn't tombstone them.
         if (!fallbackId) continue;
         let mtimeMs = 0;
         try {
@@ -988,7 +988,7 @@ class AttachController {
     }
     this.publishedIds = ids;
     this.publishedMtimes = mtimes;
-    // scope/root：这是 attach 窗口发的设备级全量清单，relay 据此只给 root 下的行打墓碑
+    // scope/root marks this as a device-wide full manifest so relay tombstones only rows under root.
     const sentManifest = this.send({
       type: "session_manifest",
       deviceId: this.deviceId,
@@ -1004,11 +1004,11 @@ class AttachController {
       if (!this.authed) return;
       const archive = archives[index++];
       if (!archive) {
-        this.writeOut("已同步 " + archives.length + " 个本地会话");
+        this.writeOut("Synced " + archives.length + " local session(s)");
         return;
       }
       this.send({ type: "session_archive", deviceId: this.deviceId, session: this.archiveWire(archive) });
-      // P1-1：全量补正文也算"这个会话最近发过正文"，10 分钟内不再重复
+      // P1-1: count full sync toward the 10-minute per-session archive throttle.
       this.archiveSentAt.set(String(archive.id), Date.now());
       setTimeout(step, 30);
     };
@@ -1016,11 +1016,9 @@ class AttachController {
   }
 
   /**
-   * P9 B 反向同步：auth 成功后启动，shutdown 时停。
-   * 每 ${libraryRescanMs}ms 扫一次会话根目录：删掉的发 removed；新出现/改动过的补清单行。
-   * P1-1：**改动只发清单行**（元数据，几十字节）；正文（session_archive，最大约 200KB，
-   * relay 会广播给每个网页）只在两种情况下补：新出现的会话、或当前没有在线房间的会话，
-   * 且同一个会话 10 分钟内最多补一次——在线会话靠房间正文看，不需要再推全文。
+   * P9 B reverse sync: started on auth, stopped on shutdown.
+   * Scans session root every ${libraryRescanMs}ms: emits removed ids and metadata rows for changes.
+   * P1-1: sends full session_archive payloads only for newly seen or offline sessions, at most once per 10 min.
    */
   startRescan() {
     if (this.rescanTimer) return;
@@ -1044,7 +1042,7 @@ class AttachController {
     } catch {
       return;
     }
-    /** 这一次磁盘上有的：文件名里的 id -> { file, mtimeMs } */
+    /** Current files on disk: id from filename -> { file, mtimeMs }. */
     const now = new Map();
     for (const file of files) {
       const id = sessionIdFromFileName(file);
@@ -1064,25 +1062,22 @@ class AttachController {
     const nowAt = Date.now();
     const onlineIds = new Set((this.onlineRooms || []).map((room) => String(room && room.id)));
     for (const [id, info] of now) {
-      // P9 第 2 轮审查 BUG-4：有在线房间的会话由扩展本来就会上报（正文走房间实时流），
-      // 扫描直接跳过——否则正在跑的大会话每 30s 被整份 readFileSync 一遍、解析一遍，解析完却不发。
+      // P9 R2 BUG-4: skip live sessions because the extension streams updates in real time.
       if (onlineIds.has(id)) continue;
       const known = this.publishedIds.has(id);
       if (known && this.publishedMtimes.get(id) === info.mtimeMs) continue;
-      // 先只看 stat 判断有没有变化；确定要发才读正文（上面 mtime 相等已经跳过大多数情况）。
+      // Stat first; read file body only when mtime changed or session is new.
       let archive = null;
       try {
         archive = readArchive(info.file);
       } catch {
-        // 正文暂时读不了（正在写入/权限）：保留已登记状态、不更新 mtime，下一轮再试；
-        // 绝不能在这里把它当"已删"，否则 relay 会清掉服务器副本。
+        // Temporarily unreadable (mid-write/permissions): keep previous state and retry next tick.
         continue;
       }
       if (!archive.id) continue;
       this.publishedIds.add(id);
       this.publishedMtimes.set(id, info.mtimeMs);
-      // 改动 → 只发清单行（元数据），不发正文（P1-1 手机流量）。扫描行去掉 active：
-      // manifestRow 默认 active:false，会把运行中会话在索引里的活动位清掉（BUG-4）。
+      // Drop `active` (manifestRow defaults it to false) so active sessions aren't cleared (BUG-4).
       const row = this.manifestWire(archive);
       delete row.active;
       this.send({
@@ -1099,7 +1094,7 @@ class AttachController {
     }
   }
 
-  /** 告诉 relay 这些会话已经不在了（P9 B）：先从反向同步账本里删掉，再发一条否定清单。 */
+  /** Notify relay that sessions were removed (P9 B): clear local ledger first, then emit `removed`. */
   sendRemoved(ids) {
     const gone = (Array.isArray(ids) ? ids : []).map((id) => String(id)).filter(Boolean);
     if (!gone.length) return;
@@ -1132,28 +1127,26 @@ class AttachController {
   handleMessage(frame) {
     if (!frame || typeof frame.type !== "string") return;
     if (frame.type === "auth_challenge") {
-      // 钥模式才作答：用 DIK 对挑战签名回 auth_response。材料不合口径就别乱回——
-      // 不作答等 relay 的鉴权截止关连接（与扩展同口径），错误会在 auth 失败路径上显形
+      // Only answer in key mode using DIK; if material is missing, let relay timeout and surface auth failure.
       if (this.deviceKeys && this.pendingClientNonce) {
         try {
           this.send({ type: "auth_response", sig: signAuthResponse(this.deviceKeys, this.deviceId, frame.nonce, this.pendingClientNonce) });
         } catch (e) {
-          this.writeOut("鉴权挑战应答失败（本机钥不可用）：" + (e && e.message ? e.message : e));
+          this.writeOut("Auth challenge response failed (local key unusable): " + (e && e.message ? e.message : e));
         }
       }
       return;
     }
     if (frame.type === "auth_result") {
       if (!frame.ok) {
-        const reason = "relay 鉴权失败：" + (frame.error || "token 不正确");
+        const reason = "Relay authentication failed: " + (frame.error || "Incorrect token");
         const repair = frame.code === "device_revoked" || frame.code === "device_mismatch" || ((this.deviceToken || this.deviceKeys) && frame.code === "auth_failed");
-        this.shutdown(repair ? `${reason}。在网页上生成配对码后运行：${pairHint(this.platform)}` : reason, 1);
+        this.shutdown(repair ? `${reason}. Generate a pairing code in the web UI and run: ${pairHint(this.platform)}` : reason, 1);
         return;
       }
       this.authed = true;
       this.authMode = typeof frame.auth === "string" ? frame.auth : null;
-      // 首次认证写状态文件；重连时只在文件不在或仍归本窗口时重写，
-      // 不把别的窗口写下的状态（它的 pid / expiresAt）抢回来
+      // Write state on initial auth; on reconnect only overwrite if missing or owned by this window.
       if (!this.stateWritten || this.ownsStateFile() || !fs.existsSync(this.attachFile)) {
         this.writeState();
         this.stateWritten = true;
@@ -1161,12 +1154,12 @@ class AttachController {
       this.send(this.registerFrame());
       this.paintStatus();
       this.scheduleLibrary();
-      // P9 B：反向同步定时器跟着认证走（shutdown 时停；断线期间 rescanOnce 自己会跳过）
+      // P9 B: reverse-sync timer tracks auth state.
       this.startRescan();
       if (!this.booted) {
         this.booted = true;
-        // 等第一份 room_list 到了再拉起目录/重启组件更新后的 pi：此刻 onlineRooms 还是空的，
-        // 既会把已在跑的 pi 再起一份，也会让组件更新后的重启看不到在线房间并与 bootDirs 竞态。
+        // Wait for the first room_list before launching boot dirs or restarting pis after component update
+        // so we do not duplicate already-running sessions or race bootDirs.
         this.pendingBoot = !!(this.dirs && this.dirs.length);
       }
       if ((this.pendingBoot || this.pendingComponentUpdatePiRestart) && !this.bootFallbackTimer) {
@@ -1185,7 +1178,7 @@ class AttachController {
       return;
     }
     if (frame.type === "device_replaced") {
-      this.shutdown("另一个窗口已开启");
+      this.shutdown("Replaced by another attach window");
       return;
     }
     if (frame.type === "room_list") {
@@ -1204,7 +1197,7 @@ class AttachController {
       return;
     }
     if (frame.type === "command") {
-      // P9 §4.5.3：按命令名分派；不认识的也要回结果，否则 relay 只能白等到超时
+      // P9 §4.5.3: dispatch by command name; always reply to unknown commands so relay doesn't time out.
       const name = String(frame.command || "");
       if (name === "harness_start") return void this.onHarness(frame);
       if (name === "delete_session") return void this.onDeleteSession(frame);
@@ -1239,20 +1232,20 @@ class AttachController {
       if (name === "delete_mcp_server") return void this.onDeleteMcpServer(frame);
       if (name === "get_prevent_sleep") return void this.onGetPreventSleep(frame);
       if (name === "set_prevent_sleep") return void this.onSetPreventSleep(frame);
-      this.reply(frame.id, { ok: false, code: "unknown_command", error: "这台设备的连接窗口不支持 " + name });
+      this.reply(frame.id, { ok: false, code: "unknown_command", error: "This device's attach window does not support " + name });
       return;
     }
     if (frame.type === "error" && frame.code === "unknown_type") {
       if (!this._unknownLogged) {
         this._unknownLogged = true;
-        this.writeOut("relay 尚未识别设备帧（窗口仍保持，待 relay 升级）：" + (frame.message || ""));
+        this.writeOut("Relay does not recognize this device frame yet (window stays open pending relay upgrade): " + (frame.message || ""));
       }
     }
   }
 
   /**
-   * Terminal 拉起后等会话上线。resolve({roomId}) 表示成功；resolve({failed}) 表示失败/超时。
-   * 没有等待上限（或不是 Terminal）时返回 null，保持原来的"立刻 started"。
+   * Wait for a session to appear online after launching Terminal/console.
+   * Resolves {roomId} on success or {failed}/{pending} on error/timeout; null if waiting is disabled.
    */
   armLaunchWaiter(kind, key, timeoutMs, options = {}) {
     if (!(timeoutMs > 0) || !key) return null;
@@ -1268,20 +1261,18 @@ class AttachController {
     });
     timer = setTimeout(() => {
       if (options.timeoutIsFailure) {
-        // Windows 新控制台：start 返回 0 只代表控制台开了，pi 没装/启动失败时房间永远不会上线。
-        // 超时按失败回馈并释放占用，让用户能立刻重试；稍后真上线了仍可在网页看到房间。
-        waiter.resolve({ failed: options.timeoutMessage || `${Math.round(timeoutMs / 1000)} 秒内没看到会话上线` });
+        // Windows console: `start` returning 0 only confirms a window opened. Report failure and release the claim.
+        waiter.resolve({ failed: options.timeoutMessage || `Session did not come online within ${Math.round(timeoutMs / 1000)}s` });
         return;
       }
-      // 软超时：open 已经成功，Terminal 可能只是还没跑起来。绝不删脚本、绝不清占用——
-      // 删了脚本 Terminal 会打不开，清了占用用户重试会起第二份 pi。占用另由 claimGrace 回收。
+      // Soft timeout: `open` succeeded; keep script and claim (reaped by claimGrace).
       waiter.resolve({ pending: true });
     }, timeoutMs);
     this.launchWaiters.add(waiter);
     return { promise, fail: (why) => waiter.resolve({ failed: why }) };
   }
 
-  /** room_list 到了：把对应的等待者兑现成成功，带上房间 id 让网页直接切过去 */
+  /** On room_list arrival, resolve matching launch waiters with their room id. */
   settleLaunchWaiters(online) {
     for (const waiter of [...this.launchWaiters]) {
       const hit = waiter.kind === "session"
@@ -1291,12 +1282,12 @@ class AttachController {
     }
   }
 
-  /** 连接断了/窗口要关了：等不到结果，但也不能删脚本或清占用（pi 可能已经起来） */
+  /** Connection dropped or shutting down: resolve waiters as pending without deleting scripts or claims. */
   abandonLaunchWaiters() {
     for (const waiter of [...this.launchWaiters]) waiter.resolve({ pending: true });
   }
 
-  /** 软超时后 30s 还没看到房间，才释放占用（脚本不删）：目录不会被锁 10 分钟，又给冷启动留了余量 */
+  /** Release claim if the room still has not appeared 30s after soft timeout (script stays intact). */
   scheduleClaimGrace(plan) {
     const sessionKey = plan.sessionId ? String(plan.sessionId) : "";
     const cwdKey = plan.sessionId ? "" : normalizeDir(plan.cwd, this.platform);
@@ -1305,7 +1296,7 @@ class AttachController {
     if (!claim) return;
     const timer = setTimeout(() => {
       this.claimGraces.delete(mapKey);
-      // 身份校验：这期间占用可能已被新一次拉起替换，不能删别人的
+      // Identity check so we never delete a claim created by a newer launch.
       const current = sessionKey ? this.spawnedBySession.get(sessionKey) : this.spawnedByCwd.get(cwdKey);
       if (current !== claim) return;
       if (sessionKey) this.spawnedBySession.delete(sessionKey);
@@ -1313,7 +1304,7 @@ class AttachController {
         this.spawnedByCwd.delete(cwdKey);
         this.seenOnline.delete(cwdKey);
       }
-      this.writeOut(`${Math.round(this.claimGraceMs / 1000)} 秒内没看到会话上线，已释放占用；稍后房间出现仍可正常使用`);
+      this.writeOut(`Session did not come online within ${Math.round(this.claimGraceMs / 1000)}s; released claim (room can still be used if it appears later)`);
     }, this.claimGraceMs);
     if (typeof timer.unref === "function") timer.unref();
     this.claimGraces.set(mapKey, { timer, claim });
@@ -1348,7 +1339,7 @@ class AttachController {
     }
     this.onlineRooms = online;
     if (this.launchWaiters.size) this.settleLaunchWaiters(online);
-    // 房间在宽限期内上线了：取消对应占用的回收计时器（否则 30s 后会把正在用的占用删掉）
+    // Room arrived within grace period: cancel the pending claim-release timer.
     if (this.claimGraces.size) {
       for (const [key, entry] of [...this.claimGraces]) {
         const hit = key.startsWith("session:")
@@ -1382,9 +1373,9 @@ class AttachController {
     }
     for (const dir of this.dirs) {
       const result = await this.launch({ cwd: dir, source: "cli" });
-      if (!result.ok) this.writeOut(result.error || "启动失败：" + displayPathOf(dir));
-      else if (result.status === "already_running") this.writeOut("已在运行，不另起：" + displayPathOf(dir));
-      else this.writeOut("已拉起：" + displayPathOf(dir));
+      if (!result.ok) this.writeOut(result.error || "Launch failed: " + displayPathOf(dir));
+      else if (result.status === "already_running") this.writeOut("Already running (skipped): " + displayPathOf(dir));
+      else this.writeOut("Launched: " + displayPathOf(dir));
     }
   }
 
@@ -1408,8 +1399,8 @@ class AttachController {
   }
 
   /**
-   * command_result 帧。P9 §4.5.4：把 result.data 里的字段并进 frame.data
-   * （删除要带 method、list_dirs 要带 root/entries，只写 ok/status/roomId 不够）。
+   * command_result frame (P9 §4.5.4): merges result.data fields into frame.data
+   * (e.g. `method` for delete, `root`/`entries` for list_dirs).
    */
   reply(id, result) {
     const src = result && typeof result === "object" ? result : {};
@@ -1422,7 +1413,7 @@ class AttachController {
       frame.data = { ...extra, ok: true, status: src.status };
       if (src.roomId) frame.data.roomId = src.roomId;
     } else {
-      frame.error = src.error || "执行失败";
+      frame.error = src.error || "Execution failed";
       if (src.code) frame.code = src.code;
       frame.data = { ...extra, ok: false, error: frame.error };
       if (src.code) frame.data.code = src.code;
@@ -1431,31 +1422,30 @@ class AttachController {
   }
 
   /**
-   * P9 B：设备级删除会话（不经过 pi 进程，项目里没 pi 也能删）。
-   * 原则：网络上传来的路径一律不信，只按 sessionId 在自己的会话根目录里找文件；
-   * realpath 之后必须在 realpath(root) 内（防符号链接逃逸）；动作和 pi 一样（trash 优先）。
+   * P9 B: device-level session deletion (works even when no pi process is running).
+   * Never trusts remote paths: resolves by sessionId under sessionRoot, checks realpath jail,
+   * and deletes like pi (trash preferred).
    */
   async onDeleteSession(frame) {
     const sessionId = String((frame.args && frame.args.sessionId) || "").trim();
     if (!/^[A-Za-z0-9_-]{1,200}$/.test(sessionId)) {
-      return this.reply(frame.id, { ok: false, code: "bad_args", error: "会话 id 不合法" });
+      return this.reply(frame.id, { ok: false, code: "bad_args", error: "Invalid session id" });
     }
-    // 和 pi 一样：正在用的会话不能删（本机在线房间 = 有 pi 开着它）
+    // Same as pi: refuse to delete a currently active session.
     if ((this.onlineRooms || []).some((room) => String(room && room.id) === sessionId)) {
-      return this.reply(frame.id, { ok: false, code: "session_running", error: "会话正在运行，不能删除" });
+      return this.reply(frame.id, { ok: false, code: "session_running", error: "Session is running and can’t be deleted" });
     }
     const root = this.sessionRoot();
     const file = findSessionFileAnywhere(root, sessionId, this.platform);
     if (!file) {
-      // P1-3：relay 会带索引里的 pathHint。提示指向的文件真实存在、文件名对得上这个 id，
-      // 但 realpath 不在会话根目录里（pi 用了自定义会话目录）→ 明确回 session_outside_root，
-      // 不发 removed、不清服务器副本（设备上的文件还在，让用户去 pi 里删）。
+      // P1-3: if relay's pathHint points to a matching real file outside sessionRoot, return
+      // session_outside_root without emitting `removed` so the server keeps its entry.
       const hint = frame.args && typeof frame.args.pathHint === "string" ? frame.args.pathHint.trim() : "";
       if (hint && this.pathHintOutsideRoot(hint, sessionId, root)) {
-        const message = (PROTOCOL.errors.session_outside_root && PROTOCOL.errors.session_outside_root.message) || "这个会话不在设备的会话目录里，请在 pi 里删除";
+        const message = (PROTOCOL.errors.session_outside_root && PROTOCOL.errors.session_outside_root.message) || "This session is not in the device's session directory. Please delete it in pi.";
         return this.reply(frame.id, { ok: false, code: "session_outside_root", error: message });
       }
-      // 真的不在了也算成功（幂等）：顺手让 relay 把服务器上的副本清掉
+      // Already gone (idempotent): notify relay to clean up its copy.
       this.sendRemoved([sessionId]);
       return this.reply(frame.id, { ok: true, status: "already_deleted", data: { method: null } });
     }
@@ -1465,25 +1455,25 @@ class AttachController {
       realFile = fs.realpathSync.native(file);
       realRoot = fs.realpathSync.native(root);
     } catch (e) {
-      return this.reply(frame.id, { ok: false, code: "internal", error: "读取会话路径失败：" + (e && e.message ? e.message : e) });
+      return this.reply(frame.id, { ok: false, code: "internal", error: "Failed to read session path: " + (e && e.message ? e.message : e) });
     }
     if (!insideDir(realFile, realRoot, this.platform)) {
-      return this.reply(frame.id, { ok: false, code: "bad_args", error: "会话路径越界" });
+      return this.reply(frame.id, { ok: false, code: "bad_args", error: "Session path is out of bounds" });
     }
     const response = deleteLikePi(file, this.platform);
     if (!response.ok) return this.reply(frame.id, { ok: false, code: "internal", error: response.error });
-    this.writeOut("已删除会话 " + sessionId + "（" + response.method + "）");
+    this.writeOut("Deleted session " + sessionId + " (" + response.method + ")");
     this.sendRemoved([sessionId]);
     this.reply(frame.id, { ok: true, status: "deleted", data: { method: response.method } });
   }
 
-  /** 解析并校验会话文件落在本设备 sessionRoot 内（先拦越界路径再 stat，最后 realpath 防符号链接逃逸）。 */
+  /** Resolve and validate that a session file sits inside sessionRoot (lexical check, stat, then realpath). */
   resolveSessionFileInRoot(rawPath) {
     const raw = typeof rawPath === "string" ? rawPath.trim() : "";
-    if (!raw) return { ok: false, code: "bad_args", error: "缺少 sessionPath" };
-    if (unsafePath(raw, this.platform)) return { ok: false, code: "bad_args", error: "会话路径包含不允许的字符" };
+    if (!raw) return { ok: false, code: "bad_args", error: "Missing sessionPath" };
+    if (unsafePath(raw, this.platform)) return { ok: false, code: "bad_args", error: "Session path contains disallowed characters" };
     const abs = path.resolve(raw);
-    if (!abs.toLowerCase().endsWith(".jsonl")) return { ok: false, code: "bad_args", error: "只支持 .jsonl 会话文件" };
+    if (!abs.toLowerCase().endsWith(".jsonl")) return { ok: false, code: "bad_args", error: "Only .jsonl session files are supported" };
     const root = this.sessionRoot();
     const rootAbs = path.resolve(root);
     let realRoot;
@@ -1493,29 +1483,29 @@ class AttachController {
       realRoot = rootAbs;
     }
     if (!insideDir(abs, rootAbs, this.platform) && !insideDir(abs, realRoot, this.platform)) {
-      return { ok: false, code: "bad_args", error: "会话路径越界" };
+      return { ok: false, code: "bad_args", error: "Session path is out of bounds" };
     }
     let st;
     try {
       st = fs.statSync(abs);
     } catch (e) {
-      if (e && e.code === "ENOENT") return { ok: false, code: "not_found", error: "会话文件不存在：" + abs };
-      return { ok: false, code: "internal", error: "读取会话文件失败：" + (e && e.message ? e.message : e) };
+      if (e && e.code === "ENOENT") return { ok: false, code: "not_found", error: "Session file not found: " + abs };
+      return { ok: false, code: "internal", error: "Failed to read session file: " + (e && e.message ? e.message : e) };
     }
-    if (!st.isFile()) return { ok: false, code: "bad_args", error: "不是普通会话文件：" + abs };
+    if (!st.isFile()) return { ok: false, code: "bad_args", error: "Not a regular session file: " + abs };
     let realFile;
     try {
       realFile = fs.realpathSync.native(abs);
     } catch (e) {
-      return { ok: false, code: "internal", error: "读取会话路径失败：" + (e && e.message ? e.message : e) };
+      return { ok: false, code: "internal", error: "Failed to read session path: " + (e && e.message ? e.message : e) };
     }
     if (!insideDir(realFile, realRoot, this.platform)) {
-      return { ok: false, code: "bad_args", error: "会话路径越界" };
+      return { ok: false, code: "bad_args", error: "Session path is out of bounds" };
     }
     return { ok: true, file: abs, realFile };
   }
 
-  /** 文件操作改完会话后立刻向 relay 补一条增量清单+正文并调度全量重扫，避免 UI 等 30 秒。 */
+  /** Push an incremental manifest + archive update after file ops and schedule a rescan so the UI updates immediately. */
   pushSessionFileUpdate(res) {
     if (!res) return null;
     const wireSession = res.archive ? this.manifestWire(res.archive) : res.session;
@@ -1551,7 +1541,7 @@ class AttachController {
         .map((v) => String(v).trim()),
     );
     if ((this.onlineRooms || []).some((room) => room && idCandidates.has(String(room.id)))) {
-      return this.reply(frame.id, { ok: false, code: "session_running", error: "会话正在运行，不能直接改名" });
+      return this.reply(frame.id, { ok: false, code: "session_running", error: "Session is running and cannot be renamed directly" });
     }
     let res;
     try {
@@ -1628,8 +1618,8 @@ class AttachController {
   }
 
   /**
-   * P1-3：pathHint 是不是"真实存在、文件名带这个 id、但 realpath 不在会话根目录里"的会话文件。
-   * 只用来判定错误码，绝不按这个路径删任何东西。
+   * P1-3: check whether pathHint points to an existing file matching sessionId outside sessionRoot.
+   * Used solely to choose the error code; never deletes from pathHint.
    */
   pathHintOutsideRoot(hintPath, sessionId, root) {
     if (!hintPath || unsafePath(hintPath, this.platform)) return false;
@@ -1658,35 +1648,35 @@ class AttachController {
   }
 
   /**
-   * P9 C：列出浏览根目录内的子目录（只读目录名，不传文件、不传内容）。
-   * 安全规则（spec §5.3.3 十条）：关闭时 browse_disabled；path 过 unsafePath + 绝对路径；
-   * realpath 后必须落在某个根目录里；不递归；单层 readdir 上限 500。
+   * P9 C: list subdirectories inside browse roots (directory names only, no file contents).
+   * Security rules (spec §5.3.3): disabled -> browse_disabled; unsafePath + absolute check;
+   * realpath must fall within a browse root; non-recursive; capped at 500 entries.
    */
   onListDirs(frame) {
     const args = frame && frame.args && typeof frame.args === "object" ? frame.args : {};
     const roots = this.browseRoots || [];
     if (!roots.length) {
-      return this.reply(frame.id, { ok: false, code: "browse_disabled", error: "这台设备没有开启文件夹浏览" });
+      return this.reply(frame.id, { ok: false, code: "browse_disabled", error: "Folder browsing is not enabled on this device" });
     }
     let target = args.path == null ? "" : String(args.path).trim();
     if (!target) target = roots[0];
     if (unsafePath(target, this.platform)) {
-      return this.reply(frame.id, { ok: false, code: "bad_args", error: "路径包含不允许的字符" });
+      return this.reply(frame.id, { ok: false, code: "bad_args", error: "Path contains disallowed characters" });
     }
     const pApi = pathApi(this.platform);
     if (!pApi.isAbsolute(target)) {
-      return this.reply(frame.id, { ok: false, code: "bad_args", error: "path 必须是绝对路径" });
+      return this.reply(frame.id, { ok: false, code: "bad_args", error: "path must be an absolute path" });
     }
     let real;
     try {
-      // realpathSync.native 才能解开 Windows 的 junction（spec §5.3.2）
+      // realpathSync.native resolves Windows junctions (spec §5.3.2).
       real = fs.realpathSync.native(target);
     } catch (e) {
       return this.replyPathError(frame.id, e);
     }
     const root = matchedRoot(real, roots, this.platform);
     if (!root) {
-      return this.reply(frame.id, { ok: false, code: "fs_outside_root", error: "不在允许浏览的范围内" });
+      return this.reply(frame.id, { ok: false, code: "fs_outside_root", error: "Outside the allowed browsing area" });
     }
     let st;
     try {
@@ -1695,7 +1685,7 @@ class AttachController {
       return this.replyPathError(frame.id, e);
     }
     if (!st.isDirectory()) {
-      return this.reply(frame.id, { ok: false, code: "fs_not_dir", error: "这不是文件夹" });
+      return this.reply(frame.id, { ok: false, code: "fs_not_dir", error: "This is not a folder" });
     }
     const showHidden = args.showHidden === true;
     let dirents = [];
@@ -1716,7 +1706,7 @@ class AttachController {
         continue;
       }
       if (!dirent.isSymbolicLink()) continue;
-      // 符号链接：只有指向"根目录内的目录"才收；path 写链接自己的路径（不是目标路径）
+      // Symlinks are included only when pointing to a directory inside browse roots (path stays the link itself).
       let linked;
       try {
         linked = fs.realpathSync.native(full);
@@ -1749,27 +1739,27 @@ class AttachController {
     });
   }
 
-  /** onListDirs 的读取失败映射：ENOENT/ENOTDIR/EACCES/EPERM 各有协议码。 */
+  /** Map onListDirs filesystem errors to protocol error codes. */
   replyPathError(id, e) {
     const code = e && e.code;
-    if (code === "ENOENT") return this.reply(id, { ok: false, code: "fs_not_found", error: "文件夹不存在" });
-    if (code === "EACCES" || code === "EPERM") return this.reply(id, { ok: false, code: "fs_denied", error: "没有权限读取这个文件夹" });
-    if (code === "ENOTDIR") return this.reply(id, { ok: false, code: "fs_not_dir", error: "这不是文件夹" });
-    return this.reply(id, { ok: false, code: "internal", error: "读取文件夹失败：" + (e && e.message ? e.message : e) });
+    if (code === "ENOENT") return this.reply(id, { ok: false, code: "fs_not_found", error: "Folder doesn't exist" });
+    if (code === "EACCES" || code === "EPERM") return this.reply(id, { ok: false, code: "fs_denied", error: "No permission to read this folder" });
+    if (code === "ENOTDIR") return this.reply(id, { ok: false, code: "fs_not_dir", error: "This is not a folder" });
+    return this.reply(id, { ok: false, code: "internal", error: "Failed to read folder: " + (e && e.message ? e.message : e) });
   }
 
   /**
-   * 设备级只读文件预览（get_file）：供归档/未载入会话或无活跃扩展房间时读取本机文件。
-   * 目录校验（严格监狱）：
-   *   1. 带 sessionId 时用本机真实会话头里的 cwd（且如果同时给了 cwd，必须一致）
-   *   2. 否则带 cwd 时必须通过 launchAllowed（projects 白名单或 browseRoots 内）
-   *   3. 两者都没给时：优先匹配绝对 path 落入的允许根目录，否则退到首个白名单项目目录
+   * Device-level read-only file preview (get_file) for archived/unloaded sessions or when no room is active.
+   * Root selection (strict jail):
+   *   1. With sessionId: use cwd from the real local session header (must match cwd if also provided)
+   *   2. Otherwise with cwd: must pass launchAllowed (projects allowlist or browseRoots)
+   *   3. Neither provided: match an allowed root enclosing absolute path, else fall back to projects[0]
    */
   async onGetFile(frame) {
     const args = frame && frame.args && typeof frame.args === "object" ? frame.args : {};
     const targetPath = typeof args.path === "string" ? args.path.trim() : "";
     if (!targetPath) {
-      return this.reply(frame.id, { ok: false, code: "bad_args", error: "get_file 需要 path" });
+      return this.reply(frame.id, { ok: false, code: "bad_args", error: "get_file requires path" });
     }
     const wantSessionId = typeof args.sessionId === "string" ? args.sessionId.trim() : "";
     const wantCwd = typeof args.cwd === "string" ? args.cwd.trim() : "";
@@ -1784,7 +1774,7 @@ class AttachController {
       }
       if (found && !found.deleted && found.cwd) {
         if (wantCwd && normalizeDir(wantCwd, this.platform) !== normalizeDir(found.cwd, this.platform)) {
-          return this.reply(frame.id, { ok: false, code: "cwd_not_allowed", error: "这个路径不在当前会话目录里" });
+          return this.reply(frame.id, { ok: false, code: "cwd_not_allowed", error: "This path is outside the current session directory" });
         }
         root = String(found.cwd);
       }
@@ -1792,7 +1782,7 @@ class AttachController {
 
     if (!root && wantCwd) {
       if (unsafePath(wantCwd, this.platform) || !this.launchAllowed(wantCwd)) {
-        return this.reply(frame.id, { ok: false, code: "cwd_not_allowed", error: "这个路径不在当前会话目录里" });
+        return this.reply(frame.id, { ok: false, code: "cwd_not_allowed", error: "This path is outside the current session directory" });
       }
       root = wantCwd;
     }
@@ -1811,7 +1801,7 @@ class AttachController {
     }
 
     if (!root) {
-      return this.reply(frame.id, { ok: false, code: "not_ready", error: "当前会话没有工作目录，读不了文件" });
+      return this.reply(frame.id, { ok: false, code: "not_ready", error: "Current session has no working directory; cannot read file" });
     }
 
     try {
@@ -1826,7 +1816,7 @@ class AttachController {
     }
   }
 
-  /** P9 C：远程/本机拉起都认的目录——白名单，或者浏览根目录下面。 */
+  /** P9 C: directories permitted for remote/local launches (allowlist or inside browseRoots). */
   launchAllowed(cwd) {
     if (cwdAllowed(cwd, this.projects, this.platform)) return true;
     if (!this.browseRoots || !this.browseRoots.length) return false;
@@ -1838,8 +1828,8 @@ class AttachController {
   }
 
   /**
-   * source=remote：cwd 必须落在 projects。source=cli：本机入参目录允许不在白名单。
-   * 同目录已有在线房间或本窗口刚拉起的进程 → already_running，不再起第二份。
+   * source=remote: cwd must be allowlisted (or under browseRoots). source=cli: allows unlisted paths.
+   * Returns already_running if an online room or recent launch claim already covers the target.
    */
   async planLaunch({ cwd, sessionId, source }) {
     const parsed = parseHarnessArgs({ cwd, sessionId });
@@ -1850,47 +1840,46 @@ class AttachController {
     let targetCwd = parsed.cwd || "";
     let sessionPath = null;
     if (parsed.sessionId) {
-      // sessionId 形态先按 id 找在线房间：同目录有别的会话在线，不能把用户明确要开的那个顶掉
+      // Check online rooms by sessionId first so another room in the same cwd does not shadow this session.
       const byId = (this.onlineRooms || []).find((r) => String(r && r.id) === String(parsed.sessionId));
       if (byId) return { ok: true, status: "already_running", roomId: String(byId.id) };
       let found = null;
       try {
         found = await this.sessionLookup(parsed.sessionId, this.projects);
       } catch (e) {
-        return { ok: false, code: "spawn_failed", error: "本机启动失败：" + (e && e.message ? e.message : e) };
+        return { ok: false, code: "spawn_failed", error: "Failed to start local device: " + (e && e.message ? e.message : e) };
       }
       if (!found || found.deleted || !found.path) {
-        return { ok: false, code: "session_not_found", error: "这台设备上没有这个会话" };
+        return { ok: false, code: "session_not_found", error: "This session does not exist on this device" };
       }
       targetCwd = found.cwd;
       sessionPath = found.path;
-      // P9 C：会话头里的 cwd 可能来自浏览根目录（白名单外），两边规则要一致
+      // P9 C: session header cwd may reside under browseRoots instead of projects.
       if (!targetCwd || (source !== "cli" && !this.launchAllowed(targetCwd))) {
-        return { ok: false, code: "cwd_not_allowed", error: "该目录不在这台设备的允许列表里" };
+        return { ok: false, code: "cwd_not_allowed", error: "This directory isn't on this device's allowlist" };
       }
     } else if (source !== "cli" && !this.launchAllowed(targetCwd)) {
-      return { ok: false, code: "cwd_not_allowed", error: "该目录不在这台设备的允许列表里" };
+      return { ok: false, code: "cwd_not_allowed", error: "This directory isn't on this device's allowlist" };
     }
     if (!targetCwd || unsafePath(targetCwd, this.platform) || (sessionPath && unsafePath(sessionPath, this.platform))) {
-      return { ok: false, code: "spawn_failed", error: "本机启动失败：路径包含不允许的字符" };
+      return { ok: false, code: "spawn_failed", error: "Failed to start local device: path contains disallowed characters" };
     }
     let resolved;
     try {
       resolved = launchDir(String(targetCwd), this.platform);
     } catch {
-      return { ok: false, code: "spawn_failed", error: "本机启动失败：目录无效" };
+      return { ok: false, code: "spawn_failed", error: "Failed to start local device: invalid directory" };
     }
     if (!this.existsDir(resolved)) {
-      return { ok: false, code: "spawn_failed", error: "本机启动失败：目录不存在" };
+      return { ok: false, code: "spawn_failed", error: "Failed to start local device: directory does not exist" };
     }
-    // 只有 cwd 形态才看"同目录已有在线房间"；sessionId 形态上面已按 id 判断过，
-    // 再按目录匹配会把同目录的别的会话当成"已经在跑"顶掉用户明确要开的那个
+    // Check existing online room by cwd only for cwd-form launches; sessionId-form checked by id above.
     if (!parsed.sessionId) {
       const online = this.findOnline(resolved);
       if (online) return { ok: true, status: "already_running", roomId: online.id ? String(online.id) : null };
     }
     if (parsed.sessionId) {
-      // sessionId 形态只认"这个会话"自己的占用记录：同目录刚拉起别的会话，不能把它判成已在运行
+      // sessionId-form launches track claims per session id so sibling sessions in the same cwd don't collide.
       const sid = String(parsed.sessionId);
       const rec = this.spawnedBySession.get(sid);
       // B-4: an adopted claim tracks a pi verifiably alive in tmux; its age
@@ -1918,8 +1907,7 @@ class AttachController {
         this.seenOnline.delete(key);
       } else {
         const age = Date.now() - (rec.at || 0);
-        // 拉起后 pi 一直没上线（启动失败/被关掉）：超过 SPAWN_CLAIM_MS 放行重试，
-        // 否则这个目录会永久返回 already_running{roomId:null}，谁都打不开。tmux 拉起的能直接查到 pi 已经退了，不用等
+        // Allow retry after SPAWN_CLAIM_MS (or immediately if tmux confirms pi exited) so failed starts do not stick forever.
         if (age < SPAWN_CLAIM_MS && this.claimAlive(rec)) {
           return { ok: true, status: "already_running", roomId: rec.roomId ? rec.roomId : null };
         }
@@ -1931,30 +1919,30 @@ class AttachController {
   }
 
   async launch({ cwd, sessionId, source }) {
-    // 带上协议的 harness_busy：tmux 拉起要等 pi 站稳（约 1.5 秒），撞上的机会比原来多，网页要能按码提示重试
-    if (this.starting) return { ok: false, code: "harness_busy", error: "正在启动另一个会话，请稍候" };
+    // Return harness_busy so the web UI can prompt retry while a tmux launch settles (~1.5s).
+    if (this.starting) return { ok: false, code: "harness_busy", error: "Another session is starting. Please wait." };
     this.starting = true;
     try {
       const plan = await this.planLaunch({ cwd, sessionId, source });
       if (!plan.ok || plan.status !== "spawn") return plan;
-      // Terminal 拉起要等房间真的上线；tmux 等它回话并看 pi 有没有当场退出
+      // Terminal waits for room arrival; tmux waits for new-session and early-exit settle.
       const spawned = await this.spawnPlanned(plan);
-      if (spawned && spawned.failed) return { ok: false, code: "spawn_failed", error: "本机启动失败：" + spawned.failed };
+      if (spawned && spawned.failed) return { ok: false, code: "spawn_failed", error: "Failed to start local device: " + spawned.failed };
       return { ok: true, status: "started", roomId: spawned && spawned.roomId ? spawned.roomId : undefined };
     } catch (e) {
-      return { ok: false, code: "spawn_failed", error: "本机启动失败：" + (e && e.message ? e.message : e) };
+      return { ok: false, code: "spawn_failed", error: "Failed to start local device: " + (e && e.message ? e.message : e) };
     } finally {
       this.starting = false;
     }
   }
 
-  /** 返回 null 表示已拉起；异步拉起返回 Promise<{failed?}|{roomId?}>。 */
+  /** Returns null when launched immediately, or a Promise<{failed?}|{roomId?}> for async launchers. */
   spawnPlanned(plan) {
-    if (!fs.existsSync(this.startPi)) throw new Error("找不到 " + this.startPi);
+    if (!fs.existsSync(this.startPi)) throw new Error("Not found: " + this.startPi);
     let tmux = null;
     if (this.launcher === "tmux") {
       tmux = this.tmux();
-      if (!tmux) throw new Error(`找不到 tmux（${tmuxInstallHint(this.platform)}）`);
+      if (!tmux) throw new Error(`tmux not found (${tmuxInstallHint(this.platform)})`);
     }
     const spec = buildSpawnSpec({
       cwd: plan.cwd,
@@ -1969,17 +1957,17 @@ class AttachController {
       childEnv: this.childEnv,
     });
     if (spec.script) {
-      // wx：同名文件已存在就失败，不顺着别人放的符号链接写
+      // wx: fail if file already exists rather than following a planted symlink.
       fs.writeFileSync(spec.script.path, spec.script.text, { mode: spec.script.mode, flag: "wx" });
     }
     let released = false;
-    // 没拉起来：立刻清掉占用标记，别让后续请求被 already_running 挡住
+    // Clear the claim immediately on failure so subsequent retries aren't blocked by already_running.
     const release = (why) => {
       if (released) return;
       released = true;
-      this.writeOut("启动失败：" + why);
+      this.writeOut("Launch failed: " + why);
       if (spec.script) removeQuiet(spec.script.path);
-      // 失败现场已经读过了（tmuxEarlyExit 先读窗格、再读落盘）；清掉落盘，别让下一次误读旧码
+      // Exit code was already read (tmuxEarlyExit); clean up so a future run cannot read stale state.
       if (spec.exitFile) removeQuiet(spec.exitFile);
       if (spec.pidFile) {
         removeQuiet(spec.pidFile);
@@ -1995,20 +1983,20 @@ class AttachController {
         this.seenOnline.delete(k);
       }
     };
-    // Terminal / Windows 新控制台的拉起命令返回 0 不代表 pi 起来了：先挂好等待者，房间一上线就兑现成功
+    // Terminal / Windows console return 0 before pi starts; arm a waiter to detect room arrival.
     const waiter = (spec.script || this.platform === "win32")
       ? this.armLaunchWaiter(
           plan.sessionId ? "session" : "cwd",
           plan.sessionId ? String(plan.sessionId) : normalizeDir(plan.cwd, this.platform),
           this.launchWaitMs,
           this.platform === "win32"
-            ? { timeoutIsFailure: true, timeoutMessage: `${Math.max(1, Math.round(this.launchWaitMs / 1000))} 秒内没看到会话上线（窗口可能还在启动；若 pi 没装或启动失败，看新控制台里的报错）` }
+            ? { timeoutIsFailure: true, timeoutMessage: `Session did not come online within ${Math.max(1, Math.round(this.launchWaitMs / 1000))}s (window may still be starting; check the new console for errors if pi is missing or failed)` }
             : {},
         )
       : null;
     const child = this.spawnImpl(spec.file, spec.args, spec.options);
     if (child && typeof child.unref === "function") child.unref();
-    // 占用记下 tmux 会话名（或独立窗口 PID 文件）与拉起来源：之后能直接查 pi 还在不在，重启时也保留 cli/remote 权限口径
+    // Record tmux session name (or standalone PID file) and launch source for liveness checks and restarts.
     const claimSource = plan.source || "remote";
     const claim = spec.tmuxSession
       ? { at: Date.now(), tmuxSession: spec.tmuxSession, source: claimSource }
@@ -2027,10 +2015,10 @@ class AttachController {
         release(why);
         if (waiter) waiter.fail(why);
       });
-      // open / cmd 立刻返回：非 0 退出就是没拉起来（找不到 Terminal、start 失败…）
+      // `open` / `cmd` return immediately: non-zero exit means launch failed.
       child.on("exit", (code) => {
         if (!code) return;
-        const why = `${spec.file} 退出码 ${code}`;
+        const why = `${spec.file} exited with code ${code}`;
         release(why);
         if (waiter) waiter.fail(why);
       });
@@ -2043,7 +2031,7 @@ class AttachController {
         }
         if (out && out.pending) {
           this.scheduleClaimGrace(plan);
-          this.writeOut(`Terminal 已打开，但 ${Math.max(1, Math.round(this.launchWaitMs / 1000))} 秒内没看到会话上线；按已启动处理，稍后可在网页上看房间是否出现`);
+          this.writeOut(`Terminal opened, but no session appeared within ${Math.max(1, Math.round(this.launchWaitMs / 1000))}s; treating as started -- check the web UI shortly`);
           return { roomId: null, pending: true };
         }
         return { roomId: out && out.roomId ? out.roomId : null };
@@ -2052,13 +2040,13 @@ class AttachController {
     return null;
   }
 
-  /** tmux 版本只探一次；没找到 tmux 下次再探（装上 tmux 不用重开窗口） */
+  /** Probe tmux version once; if missing, re-probe next time so installing tmux requires no restart. */
   tmux() {
     if (!this.tmuxInfo) this.tmuxInfo = probeTmux(this.spawnSyncImpl);
     return this.tmuxInfo;
   }
 
-  /** tmux 客户端专用环境：非 UTF-8 调用方注入本机存在的 UTF-8 locale，避免 tmux 3.4 把制表符净化成下划线 */
+  /** tmux-client-only env: inject an available UTF-8 locale so tmux 3.4 does not sanitize tabs. */
   tmuxEnv() {
     if (this._tmuxEnv) return this._tmuxEnv;
     if (this.tmuxLocale === undefined) {
@@ -2077,7 +2065,7 @@ class AttachController {
     }
   }
 
-  /** tmux 会话里的 pi 还在吗：会话没了、窗格都已退出（remain-on-exit 留的现场）都算不在；查不了按还在 */
+  /** Check whether pi is still alive inside tmux (missing session or dead panes return false; probe errors return true). */
   tmuxAlive(session) {
     const r = this.tmuxRun(["list-panes", "-s", "-t", "=" + session, "-F", "#{pane_dead}"]);
     if (!r) return true;
@@ -2168,7 +2156,7 @@ class AttachController {
         }
       }
     }
-    if (adopted) this.writeOut(`发现 ${adopted} 个仍在运行的 pi（此前窗口拉起），已认领，不会重复拉起`);
+    if (adopted) this.writeOut(`Found ${adopted} running pi process(es) from a previous attach window; adopted without relaunching`);
     return adopted;
   }
 
@@ -2190,8 +2178,9 @@ class AttachController {
   }
 
   /**
-   * tmux new-session 立刻返回：非 0 就是没开成（会话名冲突、目录没了）。开成了再等 tmuxSettleMs，
-   * pi 当场就退了（找不到 pi、配置坏了）也算启动失败报回去，网页不用干等到超时。兑现为失败原因，成功为 null。
+   * tmux new-session returns immediately: non-zero means it failed (name collision, missing dir).
+   * After success, wait tmuxSettleMs to catch immediate pi exits (missing pi, broken config).
+   * Resolves to a failure reason string, or null on success.
    */
   watchTmuxLaunch(child, session, tmux, release) {
     return new Promise((resolve) => {
@@ -2208,12 +2197,12 @@ class AttachController {
         finish(null);
         return;
       }
-      // tmux 卡住不回话：按已拉起处理
+      // If tmux hangs, treat as started.
       timer = setTimeout(() => finish(null), this.tmuxExitWaitMs);
-      child.on("error", (e) => finish(e && e.code === "ENOENT" ? `找不到 tmux（${tmuxInstallHint(this.platform)}）` : (e && e.message) || String(e)));
+      child.on("error", (e) => finish(e && e.code === "ENOENT" ? `tmux not found (${tmuxInstallHint(this.platform)})` : (e && e.message) || String(e)));
       child.on("exit", (code) => {
         if (code) {
-          finish(`tmux 退出码 ${code}`);
+          finish(`tmux exited with code ${code}`);
           return;
         }
         clearTimeout(timer);
@@ -2222,30 +2211,30 @@ class AttachController {
     });
   }
 
-  /** 刚拉起的 pi 已经退了就返回原因（退出码 + 窗格最后一行）；还在跑、或查不了，返回 null */
+  /** If the newly launched pi already exited, return reason (exit code + last pane line); else null. */
   tmuxEarlyExit(session, tmux) {
     const r = this.tmuxRun(["list-panes", "-s", "-t", "=" + session, "-F", "#{pane_dead} #{pane_dead_status}"]);
     if (!r) return null;
     if (r.status !== 0) {
-      const why = tmux && tmux.keepFailed ? "" : "；tmux 低于 3.2 留不下现场，在本机手动跑 start-pi.sh 看原因";
-      // 会话已经收掉（pi 退得比 remain-on-exit 设置还快）也要读落盘码：这是 tmux 丢窗格字段时的最后兜底
+      const why = tmux && tmux.keepFailed ? "" : "; tmux < 3.2 cannot preserve failed panes -- run start-pi.sh manually to inspect";
+      // Read the persisted exit code even when the session closed before remain-on-exit took effect.
       const code = readExitCode(session, this.exitHome);
-      return `pi 刚起来就退出了（tmux 会话 ${session} 已结束${code == null ? "" : `，退出码 ${code}`}${why}）`;
+      return `pi exited immediately after launch (tmux session ${session} ended${code == null ? "" : `, exit code ${code}`}${why})`;
     }
     const dead = String(r.stdout || "")
       .split("\n")
       .map((line) => line.trim().split(" "))
       .find(([flag]) => flag === "1");
     if (!dead) return null;
-    // tmux 3.4 约四成概率丢 #{pane_dead_status}（按信号退出时也会空）：落盘文件兜底
+    // tmux 3.4 drops #{pane_dead_status} ~40% of the time: fall back to persisted exit file.
     const paneCode = dead[1] == null || dead[1] === "" ? null : dead[1];
     const code = paneCode != null ? paneCode : readExitCode(session, this.exitHome);
-    // 窗格一死，之前的输出常被挤进回滚区：要带上历史（-S）才抓得到
+    // Include scrollback (-S) because earlier output often scrolls off when the pane dies.
     const shot = this.tmuxRun(["capture-pane", "-p", "-J", "-S", "-200", "-t", `=${session}:`]);
-    // 末行是 tmux 自己补的「Pane is dead (status N, 时间)」，跳过它取 pi 的最后一句
+    // Skip tmux's trailing "Pane is dead (status N, ...)" line to keep pi's last output line.
     const lines = shot && shot.status === 0 ? String(shot.stdout || "").split("\n").map((l) => l.trim()) : [];
     const last = lines.filter((l) => l && !/^Pane is dead\b/.test(l)).pop() || "";
-    return `pi 退出了（退出码 ${code == null ? "?" : code}）${last ? "：" + last.slice(0, 160) : ""}。tmux attach -t ${session} 看现场`;
+    return `pi exited (code ${code == null ? "?" : code})${last ? ": " + last.slice(0, 160) : ""}. Run \`tmux attach -t ${session}\` to inspect`;
   }
 
   /* ================= System operations ================= */
@@ -2294,7 +2283,7 @@ class AttachController {
 
   /** Shared guard for every mutating operation: one operation at a time per device. */
   operationBusy(frame) {
-    return this.reply(frame.id, { ok: false, code: "operation_in_progress", error: "这台设备上已有系统操作正在进行" });
+    return this.reply(frame.id, { ok: false, code: "operation_in_progress", error: "A system operation is already running on this device" });
   }
 
   /**
@@ -2538,7 +2527,7 @@ class AttachController {
         },
       });
     } catch (e) {
-      this.reply(frame.id, { ok: false, code: "internal", error: "读取 Pi 更新信息失败：" + (e && e.message ? e.message : e) });
+      this.reply(frame.id, { ok: false, code: "internal", error: "Failed to read Pi update info: " + (e && e.message ? e.message : e) });
     }
   }
 
@@ -2589,7 +2578,7 @@ class AttachController {
       if (e instanceof AttachCommandError) {
         this.reply(frame.id, { ok: false, code: e.code, error: e.message });
       } else {
-        this.reply(frame.id, { ok: false, code: "internal", error: "设备端执行配置命令失败" });
+        this.reply(frame.id, { ok: false, code: "internal", error: "Failed to execute configuration command on device" });
       }
     };
     try {
@@ -2645,9 +2634,9 @@ class AttachController {
         applied: res.applied,
         restartRequired: hasLiveRooms,
         restartReason: hasLiveRooms
-          ? "运行中的 pi 从内存读取设置；写入 settings.json 将在下一次启动 pi 时生效"
-          : "当前无活动 pi 会话，新开启的会话会直接读取本次保存的设置",
-        reloadHint: "新会话生效；已有 pi 进程可在终端执行 /reload 或重启会话",
+          ? "Running pi reads settings from memory; writing settings.json will take effect the next time pi starts"
+          : "No active pi sessions; newly opened sessions will read the saved settings directly",
+        reloadHint: "Takes effect in new sessions; run /reload or restart existing pi sessions in the terminal",
       };
     });
   }
@@ -2873,11 +2862,11 @@ class AttachController {
   async onSetPreventSleep(frame) {
     const args = frame && attachIsObject(frame.args) ? frame.args : {};
     if (typeof args.enabled !== "boolean") {
-      return this.reply(frame.id, { ok: false, code: "bad_args", error: "set_prevent_sleep 需要布尔参数 enabled" });
+      return this.reply(frame.id, { ok: false, code: "bad_args", error: "set_prevent_sleep requires boolean parameter enabled" });
     }
     const supported = this.platform === "darwin" || this.platform === "linux";
     if (!supported) {
-      return this.reply(frame.id, { ok: false, code: "unsupported", error: "当前系统暂不支持防休眠抑制" });
+      return this.reply(frame.id, { ok: false, code: "unsupported", error: "Sleep prevention is not supported on this operating system" });
     }
     this.keepAwake = args.enabled;
     const tool = this.platform === "darwin" ? "caffeinate" : "systemd-inhibit";
@@ -3197,7 +3186,7 @@ class AttachController {
   async onHarnessRestart(frame) {
     if (this.operationStatus.state === "running") return this.operationBusy(frame);
     if (!this.launchedPiTargets().length) {
-      return this.reply(frame.id, { ok: false, code: "no_launched_pi", error: "这台设备上没有由 Pi-Remote 拉起的 Pi" });
+      return this.reply(frame.id, { ok: false, code: "no_launched_pi", error: "No Pi processes launched by Pi-Remote are running on this device" });
     }
     const operationId = this.beginOperation("harness_restart");
     this.reply(frame.id, { ok: true, status: "accepted", data: { accepted: true, operationId } });
@@ -3263,16 +3252,16 @@ class AttachController {
     try {
       info = await this.piUpdateInfo();
     } catch (e) {
-      return this.reply(frame.id, { ok: false, code: "internal", error: "读取 Pi 更新信息失败：" + (e && e.message ? e.message : e) });
+      return this.reply(frame.id, { ok: false, code: "internal", error: "Failed to read Pi update info: " + (e && e.message ? e.message : e) });
     }
     if (info.installMethod !== "npm-global") {
-      return this.reply(frame.id, { ok: false, code: "unsupported_install_method", error: "这台设备上的 Pi 不是通过 npm 全局安装的，无法在这里更新" });
+      return this.reply(frame.id, { ok: false, code: "unsupported_install_method", error: "Pi on this device was not installed globally via npm and cannot be updated here" });
     }
     if (!info.latestVersion) {
-      return this.reply(frame.id, { ok: false, code: "update_check_failed", error: "查不到 Pi 的最新版本：" + (info.checkError || "注册表没有回应") });
+      return this.reply(frame.id, { ok: false, code: "update_check_failed", error: "Unable to check the latest Pi version: " + (info.checkError || "registry did not respond") });
     }
     if (info.latestVersion === info.currentVersion) {
-      return this.reply(frame.id, { ok: false, code: "already_latest", error: "Pi 已是最新版本 " + info.currentVersion });
+      return this.reply(frame.id, { ok: false, code: "already_latest", error: "Pi is already on the latest version " + info.currentVersion });
     }
     const operationId = this.beginOperation("update_pi");
     this.reply(frame.id, { ok: true, status: "accepted", data: { accepted: true, operationId } });
@@ -3333,13 +3322,13 @@ class AttachController {
       return;
     }
     await this.opsDelayImpl(this.opsExitFlushMs);
-    this.shutdown("系统操作：按网页请求重启设备端", OPS_RESTART_EXIT_CODE);
+    this.shutdown("System operation: restarting device per web request", OPS_RESTART_EXIT_CODE);
   }
 
   async onRestartHost(frame) {
     if (this.operationStatus.state === "running") return this.operationBusy(frame);
     if (!this.supervised) {
-      return this.reply(frame.id, { ok: false, code: "not_supervised", error: "这台设备的连接窗口不是由监督脚本拉起的，无法远程重启" });
+      return this.reply(frame.id, { ok: false, code: "not_supervised", error: "This device's attach window is not managed by a supervisor script and cannot restart remotely" });
     }
     const operationId = this.beginOperation("restart_host");
     this.reply(frame.id, { ok: true, status: "accepted", data: { accepted: true, operationId } });
@@ -3477,7 +3466,7 @@ class AttachController {
     // Supervision is validated before anything is downloaded or changed:
     // without a supervising launcher the post-swap restart cannot happen.
     if (!this.supervised) {
-      return this.reply(frame.id, { ok: false, code: "not_supervised", error: "这台设备的连接窗口不是由监督脚本拉起的，无法远程更新组件" });
+      return this.reply(frame.id, { ok: false, code: "not_supervised", error: "This device's attach window is not managed by a supervisor script and cannot update components remotely" });
     }
     const operationId = this.beginOperation("update_components");
     this.reply(frame.id, { ok: true, status: "accepted", data: { accepted: true, operationId } });
@@ -3569,7 +3558,7 @@ class AttachController {
     }
     if (reason) this.writeOut(reason);
     this.writeOwnExitCode(code);
-    // 失败原因要反映到退出码：调用脚本（attach.cmd / 部署）不能把失败当成功
+    // Reflect failures in the exit code so callers (attach.cmd / deploy scripts) detect errors.
     if (this.exit) this.exit(code);
   }
 }
@@ -3604,17 +3593,17 @@ function statusMain(envPath) {
   const attachFile = resolveAttachFile(envPath);
   const info = inspectAttachWindow(attachFile);
   if (!info.running) {
-    console.log("Pi-Remote attach 未运行" + (info.stale ? "（检测到已过期或已退出的残留状态文件）" : ""));
+    console.log("Pi-Remote attach is not running" + (info.stale ? " (stale or expired state file detected)" : ""));
     return 0;
   }
   const st = info.state || {};
-  const modeLabel = st.mode === "auto-background" ? "后台自动运行" : "前台运行";
-  console.log(`Pi-Remote attach 运行中（${modeLabel}）`);
-  console.log(`  PID       : ${st.pid}`);
-  console.log(`  Device ID : ${st.deviceId || "(未知)"}`);
-  console.log(`  Relay     : ${st.relay || "(未知)"}`);
-  if (info.remainingMs != null) console.log(`  剩余时长  : ${formatDurationMs(info.remainingMs)}`);
-  console.log(`  状态文件  : ${attachFile}`);
+  const modeLabel = st.mode === "auto-background" ? "auto-background" : "foreground";
+  console.log(`Pi-Remote attach running (${modeLabel})`);
+  console.log(`  PID        : ${st.pid}`);
+  console.log(`  Device ID  : ${st.deviceId || "(unknown)"}`);
+  console.log(`  Relay      : ${st.relay || "(unknown)"}`);
+  if (info.remainingMs != null) console.log(`  Remaining  : ${formatDurationMs(info.remainingMs)}`);
+  console.log(`  State file : ${attachFile}`);
   return 0;
 }
 
@@ -3623,21 +3612,21 @@ function stopMain(envPath) {
   const info = inspectAttachWindow(attachFile);
   if (!info.running) {
     if (info.stale) removeQuiet(attachFile);
-    console.log("Pi-Remote attach 当前未运行" + (info.stale ? "（已清理残留状态文件）" : ""));
+    console.log("Pi-Remote attach is not currently running" + (info.stale ? " (cleaned up stale state file)" : ""));
     return 0;
   }
   const pid = Number(info.state && info.state.pid);
   try {
     process.kill(pid, "SIGTERM");
-    console.log(`已发送停止信号给 Pi-Remote attach (pid=${pid})`);
+    console.log(`Sent stop signal to Pi-Remote attach (pid=${pid})`);
     return 0;
   } catch (e) {
     if (e && e.code === "ESRCH") {
       removeQuiet(attachFile);
-      console.log("Pi-Remote attach 进程已退出，已清理状态文件");
+      console.log("Pi-Remote attach already exited; cleaned up state file");
       return 0;
     }
-    console.error(`停止 Pi-Remote attach (pid=${pid}) 失败：${e && e.message ? e.message : e}`);
+    console.error(`Failed to stop Pi-Remote attach (pid=${pid}): ${e && e.message ? e.message : e}`);
     return 1;
   }
 }
@@ -3656,13 +3645,13 @@ async function main(argv) {
     printHelp();
     return 0;
   }
-  // ① env 来源显式可配：--env > ATTACH_ENV_FILE > 默认仓库根 .env（默认保留旧行为，但打印来源+风险提示）
+  // env source precedence: --env > ATTACH_ENV_FILE > repo-root .env (prints source and safety hint).
   const envInfo = resolveEnvFile(argv);
   const envPath = envInfo.path;
   if (args.status) return statusMain(envPath);
   if (args.stop) return stopMain(envPath);
   if (envInfo.explicit && !fs.existsSync(envPath)) {
-    console.error("找不到 --env/ATTACH_ENV_FILE 指定的 env 文件：" + envPath);
+    console.error("Env file specified by --env/ATTACH_ENV_FILE not found: " + envPath);
     return 1;
   }
   const attachFile = resolveAttachFile(envPath);
@@ -3674,8 +3663,8 @@ async function main(argv) {
     console.warn = (...p) => bgLogger("[warn]", ...p);
     console.error = (...p) => bgLogger("[error]", ...p);
   }
-  if (envInfo.explicit) console.log(`[attach] env 文件：${envPath}（来源：${envInfo.source}）`);
-  else console.log(`[attach] env 文件：${envPath}（来源：默认仓库根 .env；本地测试请用 --env 或 ATTACH_ENV_FILE 指向独立 env）`);
+  if (envInfo.explicit) console.log(`[attach] env file: ${envPath} (source: ${envInfo.source})`);
+  else console.log(`[attach] env file: ${envPath} (source: default repo-root .env; use --env or ATTACH_ENV_FILE for local tests)`);
   if (args.doctor) return doctorMain(args, envPath);
   if (args.upgradeToKey) {
     const code = await upgradeMain(args, envPath, { enforceSafety: true });
@@ -3695,8 +3684,8 @@ async function main(argv) {
   if (args.share) return shareMain(args, envPath);
   if (args.init) {
     const result = initEnvFile(envPath, { deviceName: macComputerName() });
-    if (result.changed) console.log("已写入 .env：PI_REMOTE_DEVICE_ID=" + result.deviceId);
-    else console.log("PI_REMOTE_DEVICE_ID 已存在，未修改 .env");
+    if (result.changed) console.log("Wrote .env: PI_REMOTE_DEVICE_ID=" + result.deviceId);
+    else console.log("PI_REMOTE_DEVICE_ID already exists; .env unchanged");
     maybeSyncAutoProfile(envPath, envInfo);
     return 0;
   }
@@ -3705,7 +3694,7 @@ async function main(argv) {
   if (args.autoBackground && !config.deviceId && config.relay && config.token && fs.existsSync(envPath)) {
     const initRes = initEnvFile(envPath, { deviceName: macComputerName() });
     if (initRes && initRes.deviceId) {
-      console.log("自动后台启动检测到缺少 PI_REMOTE_DEVICE_ID，已自动初始化：" + initRes.deviceId);
+      console.log("Auto-background startup initialized missing PI_REMOTE_DEVICE_ID: " + initRes.deviceId);
       config = loadConfig(envPath);
     }
   }
@@ -3722,7 +3711,7 @@ async function main(argv) {
   if (args.autoBackground && config.deviceId) {
     const existingWin = inspectAttachWindow(attachFile);
     if (existingWin.running && existingWin.state && existingWin.state.deviceId === config.deviceId) {
-      console.log(`已有存活的 attach 窗口 (pid=${existingWin.state.pid})，后台自动启动直接退出`);
+      console.log(`Live attach window already running (pid=${existingWin.state.pid}); auto-background exiting`);
       return 0;
     }
   }
@@ -3736,31 +3725,31 @@ async function main(argv) {
     (config.deviceId && childEnv.PI_REMOTE_DEVICE_ID !== config.deviceId)
   ) {
     console.error(
-      "配置传播不一致：attach 解析出的 relay/设备编号与要传给 pi 的不一致，已停止启动（否则 pi 会静默连错目标）。relay=" +
-        (childEnv.PI_REMOTE_RELAY || "(空)") +
+      "Config propagation mismatch: relay/deviceId resolved by attach differs from values passed to pi; aborting to prevent silent misbinding. relay=" +
+        (childEnv.PI_REMOTE_RELAY || "(empty)") +
         " deviceId=" +
-        (childEnv.PI_REMOTE_DEVICE_ID || "(空)"),
+        (childEnv.PI_REMOTE_DEVICE_ID || "(empty)"),
     );
     return 1;
   }
   if (!config.deviceId) {
-    console.error("缺少 PI_REMOTE_DEVICE_ID。请先配对：" + pairHint() + "，或扫码链接：" + linkHint() + "（或 " + initHint() + "）");
+    console.error("Missing PI_REMOTE_DEVICE_ID. Pair first: " + pairHint() + ", or QR link: " + linkHint() + " (or " + initHint() + ")");
     return 1;
   }
   if (!config.relay || (!config.token && !config.deviceToken && !hasUsableDeviceKey(envPath, config.deviceId))) {
-    console.error("缺少 PI_REMOTE_RELAY，或 PI_REMOTE_TOKEN 与设备令牌都没配。请先配对：" + pairHint() + "，或扫码链接：" + linkHint());
+    console.error("Missing PI_REMOTE_RELAY, or neither PI_REMOTE_TOKEN nor a device token/key is configured. Pair first: " + pairHint() + ", or QR link: " + linkHint());
     return 1;
   }
   maybeSyncAutoProfile(envPath, envInfo);
-  // ② 本地安全 guard：非 localhost relay 默认直接退出，必须 --allow-remote 显式确认
+  // Local safety guard: reject non-localhost relays unless --allow-remote is passed explicitly.
   const relaySafety = attachRelaySafetyError(config.relay, { allowRemote: args.allowRemote });
   if (relaySafety) {
     console.error(relaySafety);
     return 2;
   }
   if (!isLocalRelayHost(relayHostOf(config.relay) || "")) printRemoteRelayWarning(config.relay, envPath);
-  // 免服务器模式：attach 当管家——先把本机 relay 拉起来并等就绪（控制器写状态文件放行扩展在那之后，
-  // 顺序不能反，否则扩展连空端口白白退避）；--tunnel 按需顺带开公网隧道并自动输出手机扫码二维码。关窗时控制器 shutdown 钩子回收管家。
+  // Serverless mode: start and wait for the local relay before allowing the extension to connect;
+  // with --tunnel, start the public tunnel and print QR codes. Cleaned up via controller onShutdown.
   let keeper = null;
   let qrWin = null;
   let ctl = null;
@@ -3807,7 +3796,7 @@ async function main(argv) {
               serverName,
               urlOnlyQr,
             });
-            if (qrWin) console.log(`本机扫码页（高清二维码 / 可切换 App 直连码）：${qrWin.url}`);
+            if (qrWin) console.log(`Local QR page (high-res QR / App link switch): ${qrWin.url}`);
           }
         });
       },
@@ -3816,8 +3805,8 @@ async function main(argv) {
       const ensured = await keeper.ensureRelay();
       console.log(
         ensured.owned
-          ? "免服务器模式：本地 relay 已由 attach 拉起（关掉这个窗口，整套本地服务就停）"
-          : "免服务器模式：本地 relay 已在运行（不是本窗口拉起的，本窗口不接管它）",
+          ? "Serverless mode: local relay started by attach (stops automatically when this window closes)"
+          : "Serverless mode: local relay is already running (not managed by this window)",
       );
       const lan = keeper.lanInfo();
       localQrState.lanUrl = lan.origin;
@@ -3836,25 +3825,25 @@ async function main(argv) {
         } else {
           printLocalAccessLines(keeper, (line) => console.log(line));
         }
-        if (qrWin) console.log(`本机扫码页（仅 127.0.0.1 可访问，支持一键扫码加入 / App 直连码）：${qrWin.url}`);
+        if (qrWin) console.log(`Local QR page (127.0.0.1 only; one-tap join / App link): ${qrWin.url}`);
       } else {
         printLocalAccessLines(keeper, (line) => console.log(line));
       }
       if (args.tunnel) Promise.resolve(keeper.startTunnel()).catch(() => {});
     } catch (e) {
-      console.error("本地 relay 没能启动：" + (e && e.message ? e.message : e));
+      console.error("Failed to start local relay: " + (e && e.message ? e.message : e));
       if (qrWin) qrWin.close();
       await keeper.stop();
       return 1;
     }
     process.on("exit", () => keeper.killAllSync());
   }
-  // 身份钥（阶段 1）：钥文件在且完好 → 窗口走挑战-签名鉴权；损坏时按设计 §3.1 明示后回退令牌路（不许静默）
+  // Identity key (Phase 1): use challenge-response auth if intact; warn loudly and fall back to token if corrupt.
   let deviceKeys = null;
   try {
     deviceKeys = loadDeviceKeys(deviceKeyFilePath(envPath));
   } catch (e) {
-    console.error("设备钥文件不可用，本次窗口回退令牌鉴权：" + (e && e.message ? e.message : e));
+    console.error("Device key file unavailable; falling back to token auth for this window: " + (e && e.message ? e.message : e));
   }
   ctl = new AttachController({
     relay: config.relay,
@@ -3866,7 +3855,7 @@ async function main(argv) {
     deviceId: config.deviceId,
     deviceName: config.deviceName,
     projects: config.projects,
-    // P9 B/C：会话根目录反扫与文件夹浏览都由 loadConfig 解析后传进控制器
+    // P9 B/C: reverse-sync and folder browsing config from loadConfig.
     browseRoots: config.browseRoots,
     libraryRescanMs: config.libraryRescanMs,
     launcher: config.launcher,
@@ -4062,8 +4051,8 @@ module.exports = {
 };
 
 if (require.main === module) {
-  // 早期失败（缺 .env、参数不对）也会在构造 AttachController 之前退出：进程级落盘兜底一次。
-  // 控制器正常收尾时已经写过同一个文件，这里再写同值无害；--help 之类退出 0 也写 0。
+  // Process-level exit-code fallback for early exits before AttachController is created.
+  // No-op if the controller already wrote the same file; --help writes 0.
   const processExitFile = String(process.env.PI_REMOTE_EXIT_FILE || "").trim();
   if (processExitFile) {
     process.on("exit", () => {

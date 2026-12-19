@@ -11,9 +11,9 @@ import { PI_COPIED_MS } from "./clipboard"
 import { T_ERROR, T_SECONDARY, TOUCH_44_TEXT } from "./styles"
 import type { PiAssistantItem, PiImagePart, PiUserItem } from "@/components/pi/shared/types"
 
-/* ------------------------------------------------------------------ 图片 */
+/* ------------------------------------------------------------------ Images */
 
-/** 手机截图的中性占位（不贴位图）：浅色页面 + 底部键盘区（PiLightbox 也用） */
+/** Neutral placeholder for phone screenshot (no bitmaps): light page + bottom keyboard area (also used by PiLightbox) */
 export function PhoneShotPlaceholder() {
   return (
     <div data-cw-placeholder="media" className="absolute inset-0 flex flex-col bg-(--cw-surface)">
@@ -30,9 +30,9 @@ export function PhoneShotPlaceholder() {
 }
 
 /**
- * 过大占位块（D15）："图片过大未传输（178 KB）· 加载原图"。可交互态（P5.4）：点"加载原图"用 get_image 取原图，
- * 取回来就地换成缩略图；加载中写"正在加载原图…"；失败就地"加载失败 · 重试"（M-04）；超过单帧上限写明无法加载。
- * 没有定位信息（entryId + blockIndex）的图取不了，不放"加载原图"。静态态（画廊）照冻结版画。
+ * Oversized placeholder (D15): "Image too large, not sent (178 KB) · Load original". Interactive (P5.4): clicking "Load original" fetches via get_image
+ * and swaps in the thumbnail; shows "Loading original..." while pending; "Load failed · Retry" on error (M-04); states it cannot load if over the frame limit.
+ * Images without locator fields (entryId + blockIndex) cannot be fetched and omit "Load original". Static gallery mode renders the frozen design.
  */
 function PiImageOmitted({ image }: { image: PiImagePart }) {
   const actions = usePiTranscriptActions()
@@ -83,7 +83,7 @@ function PiImageOmitted({ image }: { image: PiImagePart }) {
       className="flex h-[72px] w-full max-w-[360px] items-center gap-2 rounded-(--cw-radius-card) bg-(--cw-chip-bg) px-3 text-(length:--cw-text-md)"
     >
       <ImageOff aria-hidden size={16} strokeWidth={1.5} className="shrink-0 text-(--cw-text-3)" />
-      {/* 底色是 --cw-chip-bg：secondary 灰在上面只有 4.3:1，这里用 --cw-text-2（§4.6 AA） */}
+      {/* Background is --cw-chip-bg: secondary gray only reaches 4.3:1 contrast there, so use --cw-text-2 (§4.6 AA) */}
       <span className="min-w-0 text-(--cw-text-2)">
         {text}
         {tail}
@@ -92,7 +92,7 @@ function PiImageOmitted({ image }: { image: PiImagePart }) {
   )
 }
 
-/** 一张图：缩略图（圆角细描边）或过大占位（D15）。有像素时画真图（高固定、宽按图片比例），mock 没有像素画中性占位 */
+/** Single image: thumbnail (rounded hairline border) or oversized placeholder (D15). Renders real pixels when present (fixed height, aspect width), neutral placeholder for mocks */
 export function PiImage({ image, height = 160 }: { image: PiImagePart; height?: number }) {
   const actions = usePiTranscriptActions()
   const src = piImageSrcOf(image, actions?.imageLoad?.(image))
@@ -123,9 +123,9 @@ export function PiImage({ image, height = 160 }: { image: PiImagePart; height?: 
 }
 
 /**
- * 图片网格（PiImageGrid；compose from kit: MediaImage）：最多 5 张，一行排开、放不下折行。
- * onOpen（可交互态，P4）：每张缩略图包成按钮，点了打开灯箱（el = 这张图，灯箱关闭后焦点回它）；过大占位不可点（里面有"加载原图"）。
- * 不传 onOpen 时 DOM 和冻结版一样。
+ * Image grid (PiImageGrid; compose from kit: MediaImage): up to 5 images, single row wrapping as needed.
+ * onOpen (interactive, P4): wraps each thumbnail in a button that opens the lightbox (el = clicked image, focus returns on close); oversized placeholders are not clickable (they contain "Load original").
+ * Without onOpen, DOM matches the frozen version.
  */
 export function PiImageGrid({
   images,
@@ -139,7 +139,7 @@ export function PiImageGrid({
   const actions = usePiTranscriptActions()
   if (images.length === 0) return null
   const h = images.length > 1 ? Math.round(height * 0.75) : height
-  // 过大没传的图取回原图后（P5.4）也能点开
+  // Oversized omitted images also become clickable once their original is loaded (P5.4)
   const openable = (img: PiImagePart) => !img.omitted || actions?.imageLoad?.(img)?.phase === "ready"
   return (
     <div data-pi-part="image-grid" className="flex flex-wrap gap-2">
@@ -163,12 +163,12 @@ export function PiImageGrid({
   )
 }
 
-/* ------------------------------------------------------------------ 用户卡 */
+/* ------------------------------------------------------------------ User card */
 
 /**
- * 用户消息（PiUserTurn；compose from kit: UserMessage(card), MediaImage, GhostIconButton）。
- * 同列宽白卡；来自网页（from: "remote"）= 右上灰色手机小图标（推断）；卡下一行投递状态：
- * 发送失败（红字 + 重试）/ 等重连后发送（outbox，灰字）/ 已到设备 · 等待 pi 处理（设备已收下、pi 还没消费）/ 发送中…（ack 超过 200ms 才出现）。送达后不写字。
+ * User message (PiUserTurn; compose from kit: UserMessage(card), MediaImage, GhostIconButton).
+ * Same-width white card; web origin (from: "remote") shows a muted phone icon at top-right (inferred); delivery status line below card:
+ * failed (red + retry) / queued for reconnect (outbox, gray) / delivered to device · awaiting pi (device received, pi has not consumed yet) / sending... (only after 200ms ack delay). Blank once delivered.
  */
 export function PiUserTurn({
   item,
@@ -177,7 +177,7 @@ export function PiUserTurn({
 }: {
   item: PiUserItem
   imageHeight?: number
-  /** 可交互态：点了卡里的一张图（打开灯箱）；不传 = 图不可点 */
+  /** Interactive: click handler for an image in the card (opens lightbox); omit to make images non-clickable */
   onOpenImage?: (images: readonly PiImagePart[], index: number, el: HTMLElement) => void
 }) {
   const remote = item.from === "remote" || item.remote
@@ -248,7 +248,7 @@ export function PiUserTurn({
   }
   return (
     <div data-pi-part="user-turn" className="group" data-status={item.failed ? "failed" : item.outbox ? "outbox" : item.queued ? "queued" : item.status}>
-      {/* 卡下空 12（卡上 16 和回合间 24 折叠）：回合的内容贴着自己的提问 */}
+      {/* 12px below card (16px above card collapses with 24px turn gap): turn content hugs its own prompt */}
       <UserMessage variant="card" align="right" className={cn("max-w-[85%]", status != null ? "mb-1" : "mb-(--cw-space-3)")}>
         <div className={cn(remote && "pr-5")}>
           {item.text && <div className="whitespace-pre-wrap">{item.text}</div>}
@@ -262,7 +262,7 @@ export function PiUserTurn({
             </div>
           )}
         </div>
-        {/* 竖直对齐第一行文字的中线（卡内上距 8 + (行高 − 13) / 2 ≈ 12） */}
+        {/* Vertically centered on the first line of text (8px top padding + (lineHeight - 13) / 2 ~ 12) */}
         {remote && (
           <Smartphone
             aria-label="Sent from web"
@@ -279,12 +279,12 @@ export function PiUserTurn({
   )
 }
 
-/* ------------------------------------------------------------------ 回复操作行 */
+/* ------------------------------------------------------------------ Reply actions row */
 
 /**
- * 回复操作行（PiReplyActions；compose from kit: GhostIconButton；参照 ch5/ReplyActionsRow）：
- * 复制 / ↻ 重新回答（只在最后一条）/ … + 灰字相对时间（不展示模型名与 token 标识）。
- * 手机只在回合最后一条常显（修 U-11）；点击区 44（§4.4）。
+ * Reply actions row (PiReplyActions; compose from kit: GhostIconButton; modeled after ch5/ReplyActionsRow):
+ * Copy / ↻ Regenerate (last reply only) / ... + muted relative time (no model name or token badge).
+ * On phone, always visible only on the last item of a turn (fix U-11); 44px hit target (§4.4).
  */
 /** Compact mobile tap target for reply footer icons: generous vertical reach without overlapping neighbors. */
 const REPLY_TOUCH =
@@ -301,14 +301,14 @@ export function PiReplyActions({
   retry?: boolean
   copied?: boolean
   variant: "desktop" | "phone"
-  /** 可交互态（P5.4）：这一行属于哪条回复（复制回复用） */
+  /** Interactive (P5.4): which reply this row belongs to (for copy action) */
   item?: PiAssistantItem
 }) {
   const phone = variant === "phone"
   const isStatic = usePiStatic()
   const btn = cn(phone && REPLY_TOUCH, "text-(--cw-text-3)")
   const actions = usePiTranscriptActions()
-  // 复制成功后 ✓ 停 1.2 秒（同代码块复制钮）
+  // Keep checkmark visible for 1.2s after copying (same as code block copy button)
   const [copiedNow, setCopiedNow] = useState(false)
   const [forking, setForking] = useState(false)
   const timer = useRef<number | undefined>(undefined)
@@ -344,16 +344,16 @@ export function PiReplyActions({
           void Promise.resolve(forkReply(item)).finally(() => setForking(false))
         }
       : undefined
-  // 桌面：更早回合的操作行悬停 / 聚焦到这一回合时才出现（最后一回合常显；触屏没有悬停，常显）
+  // Desktop: show actions on earlier turns only on hover/focus (last turn stays visible; always visible on touch devices)
   const onHover = !phone && !retry
   return (
     <div
       data-pi-part="reply-actions"
       className={cn(
-        // 左缘往回收 3：钮里 14 的图标和正文左缘对齐（钮 20、图标居中）
+        // Pull left edge in 3px so the 14px icon inside the 20px button aligns with prose left edge
         "mr-(--stream-inset) ml-[calc(var(--stream-inset)_-_3px)] flex items-center gap-1",
         onHover
-          ? // 藏着的行不再撑开回合间距：下边距 −18 和下一回合的 24 折叠成 6，正文到下一张用户卡 6 + 20 + 6 = 32
+          ? // Hidden row does not expand turn spacing: -18px bottom margin collapses with next turn's 24px to 6px, so prose-to-next-card is 6 + 20 + 6 = 32
             cn(
               "mt-(--cw-space-1-5) -mb-[18px] opacity-0 transition-opacity duration-(--pi-motion-in) group-hover/turn:opacity-100 focus-within:opacity-100 [@media(hover:none)]:opacity-100",
               (copied || forking) && "opacity-100",

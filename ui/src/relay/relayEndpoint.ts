@@ -7,6 +7,7 @@
  * app (where there is no same-origin relay host).
  */
 import { normalizePairCodeInput } from "./pairLink.ts"
+import { t } from "../i18n/index.ts"
 
 export const RELAY_SERVERS_STORAGE_KEY = "pi_remote_relay_servers_v1"
 export const RELAY_ACTIVE_URL_KEY = "pi_remote_relay_active_url_v1"
@@ -152,9 +153,9 @@ function extractParamFromQueryOrHash(url: URL, keys: readonly string[]): string 
  */
 export function parseRelayInput(raw: string): ParsedRelayInput | { error: string } {
   const trimmed = String(raw || "").trim()
-  if (!trimmed) return { error: "请输入中转服务器地址" }
+  if (!trimmed) return { error: t("Enter a relay server address") }
   if (/[\u0000-\u001f\u007f\s]/.test(trimmed)) {
-    return { error: "服务器地址不能包含空格或换行" }
+    return { error: t("Server address cannot contain spaces or line breaks") }
   }
 
   // Handle custom app deep link: pi-remote://connect?url=...&token=...&pair=...&name=...
@@ -163,10 +164,10 @@ export function parseRelayInput(raw: string): ParsedRelayInput | { error: string
     try {
       deep = new URL(trimmed)
     } catch {
-      return { error: "链接格式不正确" }
+      return { error: t("Invalid link format") }
     }
     const targetUrl = extractParamFromQueryOrHash(deep, ["url", "relay", "server"])
-    if (!targetUrl) return { error: "链接里缺少服务器地址" }
+    if (!targetUrl) return { error: t("Link is missing a server address") }
     const inner = parseRelayInput(targetUrl)
     if ("error" in inner) return inner
     const token = extractParamFromQueryOrHash(deep, ["token", "t"]) || inner.token
@@ -186,12 +187,12 @@ export function parseRelayInput(raw: string): ParsedRelayInput | { error: string
   if (schemeMatch) {
     const scheme = schemeMatch[1].toLowerCase()
     if (scheme !== "http" && scheme !== "https" && scheme !== "ws" && scheme !== "wss") {
-      return { error: "仅支持 http://、https://、ws:// 或 wss:// 地址" }
+      return { error: t("Only http://, https://, ws://, or wss:// addresses are supported") }
     }
   } else {
     // Reject non-URL schemes like `javascript:alert(1)` or `file:///etc/passwd`
     if (/^[a-zA-Z][a-zA-Z0-9+.-]*:/.test(trimmed) && !/^(\[|[0-9a-zA-Z.-]+:\d{1,5}(\/|$|\?|#))/.test(trimmed)) {
-      return { error: "仅支持 http://、https://、ws:// 或 wss:// 地址" }
+      return { error: t("Only http://, https://, ws://, or wss:// addresses are supported") }
     }
     // Infer protocol: LAN/IP/explicit non-443 port -> ws://, public domain -> wss://
     const hostPortPart = trimmed.split(/[/?#]/, 1)[0]
@@ -208,10 +209,10 @@ export function parseRelayInput(raw: string): ParsedRelayInput | { error: string
   try {
     parsed = new URL(candidate)
   } catch {
-    return { error: "服务器地址格式不正确（示例：192.168.1.10:7002 或 https://relay.example.com）" }
+    return { error: t("Invalid server address (e.g. 192.168.1.10:7002 or https://relay.example.com)") }
   }
   if (!parsed.hostname) {
-    return { error: "服务器地址缺少主机名" }
+    return { error: t("Server address is missing a hostname") }
   }
 
   const wsProto = parsed.protocol === "https:" || parsed.protocol === "wss:" ? "wss:" : "ws:"

@@ -9,13 +9,14 @@ import { roomDeviceId } from "@/relay/devices"
 import { roomTitle } from "@/relay/useRelay"
 import type { PiUiActions } from "@/pi/hooks/usePiUiState"
 import type { PiContainerProps, PiVariant, Relay } from "./types"
+import { t, tpl } from "../../i18n/index.ts"
 
 /*
- * c 线容器共用的 id、取数 hook 和小函数（P5.5；不含 JSX，免得 .tsx 文件同时导出组件和非组件）。
- * 只给 c 线的 Composer / NewSession / CommandPalette / Dialogs / Settings / DisplayOptions 容器用。
+ * Shared IDs, data hooks, and helpers for lane c containers (P5.5; no JSX so .tsx files stay pure for Fast Refresh).
+ * Used only by lane c Composer / NewSession / CommandPalette / Dialogs / Settings / DisplayOptions containers.
  */
 
-/** c 线自己的浮层 id（ui.menu = 桌面锚定菜单 / tray 面板；ui.sheet = 手机 sheet）。arg：模型菜单 = 悬停 / 选中行（静态截图用）；排队 = 要直接编辑的那一条 */
+/** Lane c overlay IDs (ui.menu = desktop anchored menu / tray panel; ui.sheet = phone sheet). arg: model menu = hovered/active row (static shots); queue = entry to edit directly */
 export const C_IDS = {
   plus: "c:plus",
   model: "c:model",
@@ -25,32 +26,32 @@ export const C_IDS = {
   newFolder: "c:new-folder",
   newPlus: "c:new-plus",
   newModel: "c:new-model",
-  /** 手机新会话页的文件夹浏览器（全高 sheet）：放在 ui.sheet 里，手机导航把它当一层，系统返回只关它 */
+  /** Phone new-session folder browser (full-height sheet): hosted in ui.sheet so mobile nav treats it as one layer and back closes only it */
   newBrowse: "c:new-browse",
 } as const
 
 /**
- * 打开排队面板并直接编辑这一条（给对话流里排队气泡的「编辑」用；queueId = remoteQueue 条目的 id）。
- * 桌面开 tray 上方的面板，手机开排队 sheet；ComposerContainer / ComposerSheets 读到 arg 后进入那一条的编辑、聚焦编辑框，再把 arg 去掉。
- * 那一条已经在发 / 不在队里时照常提示「这条已经在发了，改不了」，面板仍打开。
+ * Open queue panel and edit a specific entry directly (used by "Edit" on queued bubbles; queueId = remoteQueue entry id).
+ * Opens tray panel on desktop, queue sheet on phone; ComposerContainer / ComposerSheets read arg, start editing that entry, focus input, then clear arg.
+ * If the entry is already sending / removed, shows "Already sending, cannot edit" and keeps panel open.
  */
 export function openQueueEdit(act: Pick<PiUiActions, "openMenu" | "openSheet">, variant: PiVariant, queueId: string): void {
   if (variant === "phone") act.openSheet({ id: C_IDS.queue, arg: queueId })
   else act.openMenu({ id: C_IDS.queue, arg: queueId })
 }
 
-/** 当前会话已载入（不是只点选的 lazySession） */
+/** Current session is loaded (not a preview-only lazySession) */
 export function sessionLoaded(relay: Pick<Relay, "lazySession" | "roomId">): boolean {
   return !(relay.lazySession && relay.lazySession.id === relay.roomId)
 }
 
-/** 房间连着、已载入：设备命令（get_git_branch、get_commands…）能跑 */
+/** Room connected and loaded: device commands (get_git_branch, get_commands, ...) can run */
 export function commandsReady(relay: Relay): boolean {
   return relay.authed && relay.online && !!relay.roomId && sessionLoaded(relay)
 }
 
-/** relay 的错误 → 一句话（RelayError 的 message 已是中文） */
-export function commandErrorText(error: unknown, fallback = "命令失败"): string {
+/** Convert relay error into a short message (RelayError.message is already localized) */
+export function commandErrorText(error: unknown, fallback = t("Command failed")): string {
   const message = error instanceof Error ? error.message.trim() : ""
   return message || fallback
 }
@@ -64,8 +65,8 @@ export interface PiCommandData {
 }
 
 /**
- * 跑一条只读命令拿回包（照 chat/dialogs.tsx 的 useCommandData）：command 为 null 时不跑；key 变了（换房间 / 换参数）重跑。
- * 卸载后晚到的回包丢掉；参数刚变、新回包还没到时按加载中给（不拿上一份的回包冒充）。
+ * Run a read-only command and return its response (mirrors chat/dialogs.tsx useCommandData): skips when command is null; reruns on key change (room / args).
+ * Ignores late responses after unmount; reports loading while params changed and new response is in flight (never serves stale response).
  */
 export function useRelayCommand(run: Relay["runCommand"], command: string | null, args?: Record<string, unknown>, key = ""): PiCommandData {
   const [state, setState] = useState<{ phase: PiCommandPhase; data: unknown; error: string; sig: string }>(() => ({
@@ -88,7 +89,7 @@ export function useRelayCommand(run: Relay["runCommand"], command: string | null
           if (alive) setState({ phase: "ready", data, error: "", sig })
         },
         (error: unknown) => {
-          if (alive) setState({ phase: "error", data: undefined, error: commandErrorText(error, "读取失败"), sig })
+          if (alive) setState({ phase: "error", data: undefined, error: commandErrorText(error, t("Read failed")), sig })
         },
       )
     return () => {
@@ -102,18 +103,18 @@ export function useRelayCommand(run: Relay["runCommand"], command: string | null
 }
 
 /**
- * 写剪贴板：新界面只有一份，即 b 的 piCopyText（components/pi/conversation/clipboard.ts，口径同旧界面 chat/slash.tsx 的 copyText；
- * 不 import slash.tsx：它会带进旧界面的样式表）。lane-requests/p5-c.md 第 3 条：c 线这里只转出。
+ * Clipboard helper: single implementation in the new UI, piCopyText from lane b (components/pi/conversation/clipboard.ts, matching legacy chat/slash.tsx copyText;
+ * avoids importing slash.tsx which pulls in legacy stylesheets). Re-exported here for lane c per lane-requests/p5-c.md item 3.
  */
 export { piCopyText as copyToClipboard } from "@/components/pi/conversation/clipboard"
 
-/** 当前会话的名字（弹窗标题下的灰字） */
+/** Current session name (muted subtitle under dialog title) */
 export function currentSessionTitle(relay: Pick<Relay, "rooms" | "roomId">): string | null {
   const room = relay.rooms.find((r) => r.id === relay.roomId) ?? null
   return room ? roomTitle(room) : null
 }
 
-/** 当前房间所在的设备 id；没有房间时 null */
+/** Device id owning the current room; null if no room */
 function currentRoomDeviceId(relay: Pick<Relay, "rooms" | "roomId">): string | null {
   const room = relay.rooms.find((r) => r.id === relay.roomId)
   return room ? roomDeviceId(room) : null
@@ -121,7 +122,7 @@ function currentRoomDeviceId(relay: Pick<Relay, "rooms" | "roomId">): string | n
 
 export type DeviceDefaultModelInfo = { provider: string; modelId: string; name: string }
 
-/** 各设备默认模型的名字与元数据（get_available_models 回包的 defaultModel）：null = 回包没带。新会话页靠它，进出页面不必每次都等回包 */
+/** Default model name and metadata per device (defaultModel from get_available_models): null if absent. Used by new-session page to avoid waiting on every visit */
 const deviceDefaultModelNames = new Map<string, string | null>()
 const deviceDefaultModels = new Map<string, DeviceDefaultModelInfo | null>()
 
@@ -156,7 +157,7 @@ function useRememberDeviceDefault(
   return name
 }
 
-/** 当前会话归属的设备 id（未载入会话取 lazySession.deviceId，否则取房间设备或当前选中设备） */
+/** Device id owning the current session (lazySession.deviceId if unloaded, otherwise room device or selected device) */
 function sessionDeviceIdOf(relay: Pick<Relay, "lazySession" | "rooms" | "roomId" | "selectedDeviceId">): string | null {
   if (relay.lazySession && relay.lazySession.id === relay.roomId && relay.lazySession.deviceId) {
     return relay.lazySession.deviceId
@@ -164,7 +165,7 @@ function sessionDeviceIdOf(relay: Pick<Relay, "lazySession" | "rooms" | "roomId"
   return currentRoomDeviceId(relay) ?? (relay.selectedDeviceId || null)
 }
 
-/** 模型表与思考级别（菜单 / sheet 开着时才取；已载入走房间命令，未载入走设备直连） */
+/** Model list and thinking levels (fetched only when menu / sheet opens; room command if loaded, direct device command if unloaded) */
 export function useModelData(relay: Relay, open: boolean) {
   const isStatic = usePiStatic()
   const relayRef = useRef(relay)
@@ -185,7 +186,7 @@ export function useModelData(relay: Relay, open: boolean) {
     if (targetDevice && typeof cur.runDeviceCommand === "function") {
       return cur.runDeviceCommand(targetDevice, command, args)
     }
-    return Promise.reject(new Error("设备未连接"))
+    return Promise.reject(new Error(t("Device not connected")))
   }, [])
   const models = useRelayCommand(runModels, open && mode !== "off" ? "get_available_models" : null, undefined, `${mode}|${relay.roomId}|${deviceId ?? ""}`)
   const levels = useRelayCommand(relay.runCommand, open && mode === "room" ? "get_available_thinking_levels" : null, undefined, `${relay.roomId}|${relay.model}`)
@@ -199,7 +200,7 @@ export function useModelData(relay: Relay, open: boolean) {
     const currentRow = rows.find((r) => r.current)
     return modelThinkingOptionsOf(currentRow?.thinkingLevels)
   }, [levels.phase, levels.data, rows])
-  /** 菜单的读取行：每次打开都重新问，回包到之前是 loading；离线时不冒充「还没有配置任何模型」 */
+  /** Menu loading row: re-queries on every open, loading until response arrives; avoids falsely showing "No models configured" when offline */
   let listPhase: "loading" | "error" | undefined
   let listError = ""
   if (models.phase === "loading" || models.phase === "error") {
@@ -208,21 +209,21 @@ export function useModelData(relay: Relay, open: boolean) {
   } else if (open && !isStatic && mode === "off") {
     listPhase = "error"
     if (!relay.authed || relay.browserOnline === false) {
-      listError = "未连接服务器"
+      listError = t("Server not connected")
     } else if (deviceId) {
       const devName = relay.devices.find((d) => d.id === deviceId)?.name
-      listError = `${devName || "设备"}未连接`
+      listError = tpl`${devName || t("Device")} not connected`
     } else {
-      listError = "先选一个会话或在线设备"
+      listError = t("Select a session or an online device first")
     }
   }
   return { rows, segments, raw: models.data, listPhase, listError, reload: models.reload }
 }
 
 /**
- * 新会话将用的模型 = 那台设备的默认模型（harness_start 不能指定模型，新会话页只读显示，绝不发 set_model / set_thinking_level）。
- * 名字只能从 get_available_models 的回包里读，而命令要经某个房间跑：只在当前房间就在这台设备上时问一次（只读）。
- * 问不到（没有这台设备的房间、回包没带默认模型）返回 null，由页面写「设备默认模型」。
+ * Model used by a new session = that device's default model (harness_start cannot specify a model; new-session page shows read-only, never sends set_model / set_thinking_level).
+ * Name is only available in get_available_models response, which requires a room: queries once (read-only) only when the current room is on this device.
+ * Returns null if unavailable (no room on this device or field missing); page falls back to "Device default model".
  */
 export function useDeviceDefaultModelName(relay: Relay, deviceId: string | null): string | null {
   const relayRef = useRef(relay)
@@ -245,7 +246,7 @@ export function useDeviceDefaultModelName(relay: Relay, deviceId: string | null)
       if (deviceId && typeof cur.runDeviceCommand === "function") {
         return cur.runDeviceCommand(deviceId, command, args)
       }
-      return Promise.reject(new Error("设备离线"))
+      return Promise.reject(new Error(t("Device offline")))
     },
     [deviceId],
   )
@@ -260,7 +261,7 @@ export function useDeviceDefaultModelName(relay: Relay, deviceId: string | null)
   return name ? modelPillName({ model: name }) : null
 }
 
-/** 读取已缓存的设备默认模型（provider + modelId + name），与设置页刚刚保存的 overlay 对齐。 */
+/** Read cached device default model (provider + modelId + name), aligned with any overlay just saved from Settings. */
 export function useDeviceDefaultModel(relay: Relay, deviceId: string | null): DeviceDefaultModelInfo | null {
   const applied = useAppliedDefaultModel(relay, deviceId)
   if (applied) {
@@ -271,7 +272,7 @@ export function useDeviceDefaultModel(relay: Relay, deviceId: string | null): De
   return deviceId ? (deviceDefaultModels.get(deviceId) ?? null) : null
 }
 
-/** composer 里的模型选择器文字：模型名（去掉"Claude "）· 思考级别原值（design：Sonnet 4.5 · medium） */
+/** Composer model picker label: model name (stripping "Claude ") · raw thinking level (design: Sonnet 4.5 · medium) */
 export function modelPillOf(relay: Pick<Relay, "model" | "modelMeta" | "thinkingLevel">): {
   name: string
   thinking: string
@@ -279,14 +280,14 @@ export function modelPillOf(relay: Pick<Relay, "model" | "modelMeta" | "thinking
   modelId?: string
 } {
   return {
-    name: modelPillName(relay) ?? "选择模型",
+    name: modelPillName(relay) ?? t("Select model"),
     thinking: relay.thinkingLevel || "",
     provider: relay.modelMeta?.provider || "",
     modelId: relay.modelMeta?.modelId || relay.model || "",
   }
 }
 
-/** 切模型 / 思考级别：失败时选择器回到原值（选择器读 relay，本来就没改），出 warning 通知 */
+/** Switch model / thinking level: reverts automatically on failure (picker reads relay, unchanged) and raises a warning notice */
 export function useModelActions(relay: Relay) {
   return {
     selectModel: async (key: string, rows: readonly PiModelRow[]): Promise<boolean> => {
@@ -297,7 +298,7 @@ export function useModelActions(relay: Relay) {
         noteSlashCommandUsed("/model")
         return true
       } catch (error: unknown) {
-        relay.notify(`切换模型失败：${commandErrorText(error)}`, "warn")
+        relay.notify(tpl`Failed to switch model: ${commandErrorText(error)}`, "warn")
         return false
       }
     },
@@ -305,15 +306,15 @@ export function useModelActions(relay: Relay) {
       if (!opts?.force && level === relay.thinkingLevel) return
       void relay.runCommand("set_thinking_level", { level }).then(
         () => noteSlashCommandUsed("/thinking"),
-        (error: unknown) => relay.notify(`切换思考级别失败：${commandErrorText(error)}`, "warn"),
+        (error: unknown) => relay.notify(tpl`Failed to switch thinking level: ${commandErrorText(error)}`, "warn"),
       )
     },
   }
 }
 
-/* 旧键 pi_remote_style 里还在生效的三项：P7 B4 挪到 pi/hooks/useLegacyStyle.ts（relay/useRelay.ts、chat/composer/sound.ts 也要用，放在 containers 里会成环），这里照旧转出 */
+/* Three active keys from legacy pi_remote_style: moved to pi/hooks/useLegacyStyle.ts in P7 B4 (shared by relay/useRelay.ts and chat/composer/sound.ts to avoid cycles), re-exported here */
 export { saveLegacyStyle, useLegacyStyle }
-/** 偏好改动 → 写到该写的地方（ui.prefs、旧键 pi_remote_style、relay.sendMode）。设置页和显示选项共用 */
+/** Apply preference changes to their targets (ui.prefs, legacy pi_remote_style, relay.sendMode). Shared by Settings and Display Options */
 export function usePrefsWriter(p: Pick<PiContainerProps, "act" | "relay">) {
   return (patch: Partial<PiSettingsPrefs>) => {
     for (const w of settingsWritesOf(patch)) {
@@ -339,8 +340,8 @@ export function useSettingsPrefs(p: Pick<PiContainerProps, "ui" | "relay">): PiS
 }
 
 /**
- * 新会话页按目标设备只读查询可用模型列表（绝不向已有房间发 set_model / set_thinking_level）。
- * 用户在新会话页选中的模型先暂存在 NewSessionContainer 本地，发送创建新房间后再下发给新房间。
+ * Read-only query of available models for target device on new-session page (never sends set_model / set_thinking_level to an existing room).
+ * User selection is staged locally in NewSessionContainer and applied only after the new room is created.
  */
 export function useDeviceModelData(
   relay: Relay,
@@ -370,7 +371,7 @@ export function useDeviceModelData(
       if (deviceId && typeof cur.runDeviceCommand === "function") {
         return cur.runDeviceCommand(deviceId, command, args)
       }
-      return Promise.reject(new Error("设备未连接"))
+      return Promise.reject(new Error(t("Device not connected")))
     },
     [deviceId],
   )
@@ -406,12 +407,12 @@ export function useDeviceModelData(
   } else if (open && !isStatic && mode === "off") {
     listPhase = "error"
     if (!relay.authed || relay.browserOnline === false) {
-      listError = "未连接服务器"
+      listError = t("Server not connected")
     } else if (deviceId) {
       const devName = relay.devices.find((d) => d.id === deviceId)?.name
-      listError = `${devName || "设备"}未连接`
+      listError = tpl`${devName || t("Device")} not connected`
     } else {
-      listError = "先选一台在线设备"
+      listError = t("Select an online device first")
     }
   }
   return { rows, segments, raw: models.data, listPhase, listError, reload: models.reload }

@@ -3,17 +3,18 @@ import { CircleCheck } from "@/components/kit/icons"
 import { cn } from "@/lib/utils"
 import { T_SECONDARY } from "./styles"
 import type { PiTaskListItem, PiTaskStatus } from "@/components/pi/shared/types"
+import { translate as __piT } from "../../../i18n/index.ts"
 
-const STATUS_TEXT: Record<PiTaskStatus, string> = { completed: "完成", in_progress: "进行中", pending: "待做" }
+const STATUS_TEXT: Record<PiTaskStatus, string> = { completed: __piT("Done"), in_progress: __piT("In progress"), pending: __piT("To do") }
 
-/** 状态图标 14px（同流里卡头、工具行的图标档） */
+/** 14px status icon (matches card headers and tool rows in stream) */
 function TaskIcon({ status }: { status: PiTaskStatus }) {
   if (status === "completed")
     return <CircleCheck aria-hidden size={14} strokeWidth={1.5} className="shrink-0 text-(--cw-text-3)" />
   if (status === "in_progress")
     return (
       <span className="inline-grid size-[14px] shrink-0 place-items-center">
-        <PiSpinner size={12} tone="muted" arc={0.5} label="进行中" />
+        <PiSpinner size={12} tone="muted" arc={0.5} label={__piT("In progress")} />
       </span>
     )
   return (
@@ -23,7 +24,7 @@ function TaskIcon({ status }: { status: PiTaskStatus }) {
   )
 }
 
-/** 任务完成数 / 总数 */
+/** Completed / total task count */
 export function taskProgress(tasks: readonly PiTaskListItem[]) {
   return { done: tasks.filter((t) => t.status === "completed").length, total: tasks.length }
 }
@@ -33,7 +34,7 @@ export interface PiTaskRowsProps {
   variant: "desktop" | "phone"
 }
 
-/** 任务行：状态圈 + 标题 + 行尾灰字状态；当前项加粗（参照 ch5/TaskRow 的排法，文案是 Pi 的） */
+/** Task row: status circle + title + trailing muted status; active item is bold (layout follows ch5/TaskRow, copy is Pi's) */
 export function PiTaskRows({ tasks, variant }: PiTaskRowsProps) {
   const phone = variant === "phone"
   return (
@@ -51,7 +52,7 @@ export function PiTaskRows({ tasks, variant }: PiTaskRowsProps) {
           <span
             className={cn(
               "min-w-0 flex-1 truncate",
-              // 已完成仍是要读的字：secondary 灰（§4.6；B5），比待办的 --cw-text-2 浅一档；再划一道浅线，进行中的那一项更显眼
+              // Completed tasks stay readable: secondary gray (§4.6; B5), one shade lighter than todo --cw-text-2 with subtle strikethrough so active task stands out
               t.status === "completed" && cn(T_SECONDARY, "line-through decoration-(--cw-text-4)"),
               t.status === "in_progress" && "font-(--cw-weight-semibold) text-(--cw-text)",
               t.status === "pending" && "text-(--cw-text-2)",
@@ -72,26 +73,25 @@ export interface PiTaskPanelProps {
 }
 
 /**
- * 任务面板（PiTaskPanel；compose from kit: Spinner；参照 ch3/TodoProgressCard 的头行、ch5/TaskRow 的行）。
- * 桌面：tray 上方的浮层，宽 360，头行"任务 · 2/4 完成"，行无框、靠缩进分层。面板版式整套推断（run-brief ⑦：tray 面板展开态未核实）。
- * 手机用 PiSheet 包 PiTaskRows（屏幕里组装）。
+ * Task panel (PiTaskPanel; compose from kit: Spinner; modeled on ch3/TodoProgressCard header and ch5/TaskRow rows).
+ * Desktop: floating overlay above tray, 360px wide, header "Tasks · 2/4 done", borderless indented rows. Panel layout inferred (run-brief ⑦: expanded tray unverified).
+ * Mobile wraps PiTaskRows inside a PiSheet (assembled by screen).
  */
 export function PiTaskPanel({ tasks, className }: PiTaskPanelProps) {
   const { done, total } = taskProgress(tasks)
   return (
     <section
       data-pi-part="task-panel"
-      aria-label="任务"
+      aria-label={__piT("Tasks")}
       className={cn(
         "w-[360px] rounded-(--cw-radius-popover) border border-(--cw-border) bg-(--cw-surface) p-1.5 shadow-(--cw-shadow-popover)",
         className,
       )}
     >
       <header className="flex h-8 items-center px-2.5 text-(length:--cw-text-md)">
-        <span className="font-(--cw-weight-semibold) text-(--cw-text)">任务</span>
+        <span className="font-(--cw-weight-semibold) text-(--cw-text)">{__piT("Tasks")}</span>
         <span className={cn("ml-1.5", T_SECONDARY)}>
-          · {done}/{total} 完成
-        </span>
+          · {done}/{total}{__piT(" Done")}</span>
       </header>
       <PiTaskRows tasks={tasks} variant="desktop" />
     </section>

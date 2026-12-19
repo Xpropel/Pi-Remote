@@ -1,12 +1,13 @@
 /**
- * 登录后设备选择中心（DeviceHub）的纯函数模型（node --test 可直载）。
- * - 决定产品模式下登录成功 / 初次打开根路径时是否展示设备选择中心；
- * - 汇总每台设备的在线状态、运行中会话数、历史会话数、工作区目录标签与最近会话摘要。
+ * Pure-function model for post-login DeviceHub (directly loadable by node --test).
+ * - Decides whether to show the device picker after login / on initial root open in product mode;
+ * - Summarizes each device's online status, running/past session counts, workspace labels, and latest session title.
  */
 import { piBaseName } from "../../components/pi/shared/format.ts"
 import type { Device, RoomInfo, SessionEntry } from "../../relay/devices.ts"
 import { sortShellDevices } from "../../shell/deviceStripModel.ts"
 import { sidebarSessionsOf, type PiDeviceListedSession } from "./sidebarSource.ts"
+import { t, tpl } from "../../i18n/index.ts"
 
 export const DEVICE_HUB_PICKED_KEY = "pi_remote_hub_picked"
 
@@ -28,7 +29,7 @@ export interface PiDeviceHubCard {
   activityLabel: string
 }
 
-/** URL 查询参数是否自带深链（?session= 或 ?device= 非空）。 */
+/** Whether the URL query contains a deep link (non-empty ?session= or ?device=). */
 export function hasHubDeepLink(search: string): boolean {
   const raw = search.startsWith("?") ? search.slice(1) : search
   if (!raw) return false
@@ -38,7 +39,7 @@ export function hasHubDeepLink(search: string): boolean {
   return Boolean(session || device)
 }
 
-/** 仅在产品模式、非静态舞台、已登录、无深链，且「打开时进入 = 设备选择页」或本标签页尚未挑过设备时自动弹出设备中心。 */
+/** Auto-opens DeviceHub only in product mode, non-static stage, authenticated, no deep link, and either startView="hub" or no device picked yet in this tab. */
 export function shouldAutoOpenDeviceHub(input: {
   isProduct: boolean
   isStatic: boolean
@@ -69,7 +70,7 @@ export function writeDeviceHubPicked(picked: boolean, storage?: Pick<Storage, "s
     if (picked) storage.setItem(DEVICE_HUB_PICKED_KEY, "1")
     else storage.removeItem(DEVICE_HUB_PICKED_KEY)
   } catch {
-    // 无痕或受限存储忽略
+    // Ignore private mode or restricted storage
   }
 }
 
@@ -90,7 +91,7 @@ export function platformLabelOf(platform?: string | null): string {
     case "linux":
       return "Linux"
     default:
-      return "远程主机"
+      return t("Remote host")
   }
 }
 
@@ -111,7 +112,7 @@ function collectFolders(device: Device, sessions: readonly PiDeviceListedSession
   return out.slice(0, 3)
 }
 
-/** 按在线优先、首次连接顺序组装每台设备的展示卡片模型。 */
+/** Build display card models for each device, ordered online-first then by first connection. */
 export function deviceHubCardsOf(input: {
   devices: readonly Device[]
   rooms: readonly RoomInfo[]
@@ -136,14 +137,14 @@ export function deviceHubCardsOf(input: {
     const folders = collectFolders(device, devSessions)
     const activityLabel =
       runningCount > 0
-        ? `${runningCount} 个会话运行中`
+        ? tpl`${runningCount} sessions running`
         : device.online && sessionCount > 0
-          ? `${sessionCount} 个会话 · 随时可用`
+          ? tpl`${sessionCount} sessions · Ready anytime`
           : device.online
-            ? "在线 · 可新建会话"
+            ? t("Online · You can create a new session")
             : sessionCount > 0
-              ? `离线 · ${sessionCount} 个历史会话`
-              : "当前未连接"
+              ? tpl`Offline · ${sessionCount} past sessions`
+              : t("Not currently connected")
     return {
       id: device.id,
       name: device.name,

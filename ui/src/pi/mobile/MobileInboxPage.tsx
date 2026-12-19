@@ -1,19 +1,20 @@
 import { IconClose } from "./icons"
 import { MobileTopBar } from "./MobileTopBar"
 import type { PiSidebarStyle, PiSidebarTheme } from "../sidebar/types.ts"
+import { t, tpl } from "../../i18n/index.ts"
 
 export type MobileInboxKind = "waiting" | "error" | "done"
 
 export interface MobileInboxRow {
   key: string
   title: string
-  /** 状态行（前面带工作区名，共享模型 inboxViewOf 拼好） */
+  /** Status line (prefixed with workspace name, built by shared inboxViewOf model) */
   detail: string
   timeLabel: string
   onOpen: () => void
-  /** 可原地答的确认（只有 confirm 类、账本标了可答的才给） */
+  /** Confirm action answerable inline (only confirm items marked answerable by ledger) */
   confirm?: { busy: boolean; allowLabel: string; denyLabel: string; onAllow: () => void; onDeny: () => void }
-  /** 出错 / 已完成未读可清除；等你回答的不给（账本也会拒） */
+  /** Errors / unread done items can be dismissed; awaiting-answer items cannot (ledger refuses too) */
   onDismiss?: () => void
 }
 
@@ -24,8 +25,8 @@ export interface MobileInboxGroup {
 }
 
 /**
- * 待答推入页（手机版式）：54 顶栏「‹ 待答」+ 按类分组的两行行（同搜索结果行），
- * 行尾清除钮 / 确认行下面一排「拒绝 / 允许」都是 44 触控；宽屏手机布局时随内容列限宽居中。
+ * Pending inbox pushed page (phone layout): 54px top bar "< Pending" + grouped two-line rows (same as search results),
+ * trailing dismiss button / inline "Deny / Allow" row below confirms all use 44px touch targets; constrained and centered on wide phone layout.
  */
 export function MobileInboxPage({
   style,
@@ -48,12 +49,12 @@ export function MobileInboxPage({
       data-pi-theme={theme}
     >
       <div className="pm-list-page pm-inbox-page" data-pi-inbox="">
-        <MobileTopBar variant="page" title="待答" subtitle={total > 0 ? `${total} 项` : undefined} onBack={onBack} />
+        <MobileTopBar variant="page" title={t("Pending")} subtitle={total > 0 ? tpl`${total} items` : undefined} onBack={onBack} />
         <div className="pm-inbox-scroll">
           {total === 0 ? (
             <div className="pm-empty">
-              <p className="pm-empty-title">没有等你处理的事</p>
-              <p className="pm-empty-hint">会话里有提问、出错或完成未读时，会汇总到这里。</p>
+              <p className="pm-empty-title">{t("Nothing waiting for you")}</p>
+              <p className="pm-empty-hint">{t("Questions, errors, and unread completions in sessions are collected here.")}</p>
             </div>
           ) : (
             groups.map((group) =>
@@ -75,7 +76,7 @@ export function MobileInboxPage({
                           <span className="pm-search-row-time">{row.timeLabel}</span>
                         </button>
                         {row.onDismiss ? (
-                          <button type="button" className="pm-icon-btn pm-inbox-dismiss" aria-label={`清除：${row.title}`} title="清除" onClick={row.onDismiss}>
+                          <button type="button" className="pm-icon-btn pm-inbox-dismiss" aria-label={tpl`Clear: ${row.title}`} title={t("Clear")} onClick={row.onDismiss}>
                             <IconClose size={16} />
                           </button>
                         ) : null}

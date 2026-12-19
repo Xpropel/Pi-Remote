@@ -2,14 +2,14 @@ import type { ComponentProps } from "react"
 import { cn } from "@/lib/utils"
 
 export interface KeycapGroupProps extends ComponentProps<"span"> {
-  /** 每颗键帽一个字符，照图顺序："⇧ ⌘ N" → ["⇧", "⌘", "N"]（#4 源图是三颗键帽，文档正文写的 ⌘N 以图为准） */
+  /** One character per keycap in visual order: "⇧ ⌘ N" -> ["⇧", "⌘", "N"] (#4 source image shows three caps; follow the image over body text ⌘N) */
   keys: string[]
 }
 
 /**
- * 方块键帽组（ch1 自有；#4 docsA-agentswindow-1 Actions 面板行尾）。
- * 几何（specs/ch1 §1.11，s 1.15）：每颗 17×17、圆角 4、底 --cw-kbd-bg、11px 字居中、键帽间距 3。
- * 只作显示，不绑定快捷键；单键的淡灰快捷键文字是 kit 的 KbdHint，不画键帽。
+ * Square keycap group (ch1-specific; #4 docsA-agentswindow-1 Actions panel row end).
+ * Geometry (specs/ch1 §1.11, s 1.15): 17x17 each, radius 4, fill --cw-kbd-bg, 11px centered text, 3px gap.
+ * Display only, binds no shortcuts; single-key muted shortcut text uses kit KbdHint without keycaps.
  */
 export function KeycapGroup({ keys, className, ...rest }: KeycapGroupProps) {
   return (

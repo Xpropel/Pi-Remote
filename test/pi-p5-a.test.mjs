@@ -1,6 +1,6 @@
-// P5 a 线（外壳与列表，PLAN 5.3）的视图模型：boot、sessionInfo、sessionMenu、highlightMatch、侧栏数据源（G2 的离线设备注意力）、
-// G3（relay/devices.ts roomRow 的条数 / 时间回落）。纯 Node 测试：模型只 import .ts、相对路径带扩展名，node --test 直接加载。
-// 用 live fixture（ui/src/pi/dev/fixtures/live/*.ts）的原始状态跑真实函数，和 replica 屏对照。
+// View models for P5 lane a (shell & list, PLAN 5.3): boot, sessionInfo, sessionMenu, highlightMatch, sidebar data source (G2 offline device attention),
+// G3 (relay/devices.ts roomRow messageCount/time fallback). Pure Node test: models import only .ts with extensions, loaded directly by node --test.
+// Exercises real functions against live fixture states (ui/src/pi/dev/fixtures/live/*.ts) matching replica screens.
 import test from "node:test"
 import assert from "node:assert/strict"
 import { attentionItemsOf } from "../ui/src/relay/attention.ts"
@@ -37,7 +37,7 @@ function bootOf(r) {
     roomId: r.roomId ?? "",
   }
 }
-/** 容器的注意力口径：attentionItemsOf（入参照 shell/Sidebar.tsx）+ G2 */
+/** Container attention rule: attentionItemsOf (same inputs as shell/Sidebar.tsx) + G2 */
 function attentionOf(r) {
   const items = attentionItemsOf({
     currentRoomId: r.roomId ?? "",
@@ -53,73 +53,73 @@ function attentionOf(r) {
 
 /* ---------------- boot ---------------- */
 
-test("bootViewOf：首次连接 / 没有设备 / 都未连接 / 正常（口径同旧界面 firstDataReady）", async () => {
+test("bootViewOf: initial connect / no devices / all offline / ready (matches legacy firstDataReady)", async () => {
   assert.deepEqual(bootViewOf(bootOf(await load("boot-loading"))), { kind: "connecting" })
   assert.deepEqual(bootViewOf(bootOf(await load("no-devices"))), { kind: "no-devices", pairing: true })
   assert.deepEqual(bootViewOf(bootOf(await load("session-list"))), { kind: "ready" })
-  // 断线重连（连上过）不回到首次连接：列表和流保留最后状态
+  // Reconnecting after having connected never reverts to initial connect: list and stream retain last state
   assert.deepEqual(bootViewOf(bootOf(await load("reconnecting"))), { kind: "ready" })
-  // 没有 token 是登录页，不算首次连接
+  // No token means login page, not initial connect
   assert.deepEqual(bootViewOf(bootOf(await load("login"))), { kind: "ready" })
   const base = bootOf(await load("session-list"))
   assert.deepEqual(bootViewOf({ ...base, roomId: "", devices: base.devices.map((d) => ({ ...d, online: false })) }), { kind: "all-offline", count: 3 })
-  assert.deepEqual(bootViewOf({ ...bootOf(await load("no-devices")), canManageDevices: false }), { kind: "no-devices", pairing: false }, "relay 不支持设备令牌：不给配对")
+  assert.deepEqual(bootViewOf({ ...bootOf(await load("no-devices")), canManageDevices: false }), { kind: "no-devices", pairing: false }, "relay without device tokens: hide pairing")
 })
 
-test("listLoadingOf：首次连接、或清单在拉而手里一行都没有时才画骨架", async () => {
+test("listLoadingOf: draws skeleton only on initial connect or loading with zero rows", async () => {
   assert.equal(listLoadingOf(bootOf(await load("boot-loading"))), true)
   const list = bootOf(await load("session-list"))
   assert.equal(listLoadingOf(list), false)
-  assert.equal(listLoadingOf({ ...list, sessionsLoading: true }), false, "已经有行：刷新时不闪骨架")
+  assert.equal(listLoadingOf({ ...list, sessionsLoading: true }), false, "rows already exist: do not flash skeleton on refresh")
   assert.equal(listLoadingOf({ ...list, sessionsLoading: true, sessionCount: 0 }), true)
 })
 
-test("relayHostOf / connectingText：口径同 useRelay 的 wsUrl", () => {
+test("relayHostOf / connectingText: matches useRelay wsUrl rules", () => {
   assert.equal(relayHostOf(undefined, { host: "relay.example.com", protocol: "https:" }), "relay.example.com")
   assert.equal(relayHostOf("wss://relay.example.com:7002/", { host: "x", protocol: "https:" }), "relay.example.com:7002")
   assert.equal(relayHostOf(undefined, { host: "", protocol: "file:" }), "127.0.0.1:7002")
-  assert.equal(connectingText("relay.example.com"), "正在连接 relay.example.com…")
-  assert.equal(connectingText(""), "正在连接…")
+  assert.equal(connectingText("relay.example.com"), "Connecting to relay.example.com…")
+  assert.equal(connectingText(""), "Connecting…")
 })
 
-/* ---------------- 侧栏数据源（G2）与 G3 ---------------- */
+/* ---------------- Sidebar data source (G2) & G3 ---------------- */
 
-test("G2：每台非选中的离线设备补一条设备未连接，排序同 attention.ts；选中设备的那条不重复", async () => {
+test("G2: adds one device-offline item per unselected offline device using attention.ts ordering; never duplicates selected device", async () => {
   const list = await load("session-list")
   const items = attentionOf(list)
-  // replica 需要处理组 4 行：waiting r-s3（G1，拿不到）、error r-s6、device-offline ThinkPad、done r-s4
+  // Replica attention group has 4 rows: waiting r-s3 (G1, unavailable), error r-s6, device-offline ThinkPad, done r-s4
   assert.deepEqual(items.map((x) => `${x.kind}:${x.key}`), ["error:turn:r-s6:12", "device-offline:device:d-win", "done:turn:r-s4:7"])
   const thinkpad = items[1]
   assert.equal(thinkpad.title, "ThinkPad")
-  assert.equal(thinkpad.roomId, "", "非选中设备没有房间归属")
-  assert.equal(thinkpad.detail, "设备未连接，回电脑打开 attach 后恢复")
-  // 选中的就是离线设备：attention.ts 已经出了那条，不再补
+  assert.equal(thinkpad.roomId, "", "unselected device has no room association")
+  assert.equal(thinkpad.detail, "Device is disconnected; reopen attach on the computer to resume")
+  // Selected device is offline: attention.ts already emitted it, so do not duplicate
   const offline = await load("device-offline")
   const keys = attentionOf(offline).map((x) => x.key)
   assert.equal(keys.filter((k) => k === "device:d-win").length, 1)
-  // 都在线：不补
+  // All online: add nothing
   assert.deepEqual(attentionWithOfflineDevices([], [{ id: "a", name: "A", online: true }]), [])
-  // 未登记设备没有身份，不补
-  assert.deepEqual(attentionWithOfflineDevices([], [{ id: "未登记设备", name: "未登记设备", online: false }]), [])
+  // Unregistered device has no identity: add nothing
+  assert.deepEqual(attentionWithOfflineDevices([], [{ id: "Unregistered device", name: "Unregistered device", online: false }]), [])
 })
 
-test("G2：sidebarGroups 的需要处理组多出 ThinkPad 一行（设备图标、行尾未连接）", async () => {
+test("G2: sidebarGroups attentionRows includes ThinkPad (device icon, trailing Not connected)", async () => {
   const r = await load("session-list")
   const model = sidebarGroups(sidebarSessionsOf(r.devices, r.rooms, r.sessionsByDevice), r.devices, attentionOf(r))
   assert.deepEqual(model.attentionRows.map((x) => `${x.id}:${x.marker}`), ["r-s6:error", "device:d-win:idle", "r-s4:unread"])
-  assert.equal(model.attentionRows[1].trailingText, "未连接")
+  assert.equal(model.attentionRows[1].trailingText, "Not connected")
   assert.equal(model.attentionRows[1].platform, "win32")
 })
 
-test("手机返回键计数：不含当前会话、不含当前设备自己的掉线条目（background-alerts 是 3，replica 4 = 多 G1 的 r-s3）", async () => {
+test("mobile back-button badge count: excludes current session and current device offline item (3 in background-alerts)", async () => {
   const r = await load("background-alerts")
   assert.equal(otherAttentionCount(attentionOf(r), r.roomId, "d-mbp"), 3)
   const off = await load("device-offline")
-  // r-s8 在 ThinkPad 上：ThinkPad 自己的掉线条目不计；剩 r-s6 出错、r-s4 完成
+  // r-s8 is on ThinkPad: ThinkPad's own offline entry is excluded; leaves r-s6 error and r-s4 done
   assert.equal(otherAttentionCount(attentionOf(off), off.roomId, "d-win"), 2)
 })
 
-test("sidebarSessionsOf：逐台 mergeDeviceSessions、带 deviceId；每台设备的会话数", async () => {
+test("sidebarSessionsOf: runs mergeDeviceSessions per device with deviceId attached; computes per-device counts", async () => {
   const r = await load("session-list")
   const sessions = sidebarSessionsOf(r.devices, r.rooms, r.sessionsByDevice)
   assert.equal(sessions.length, 17)
@@ -128,7 +128,7 @@ test("sidebarSessionsOf：逐台 mergeDeviceSessions、带 deviceId；每台设�
   assert.equal(sessions.find((s) => s.id === "r-s8").deviceId, "d-win")
 })
 
-test("G3：房间行的条数 / 时间回落到清单里同 id 的会话和房间的 lastActivity（取较新的）；都没有时仍是 0", async () => {
+test("G3: room row messageCount/time falls back to matching session entry and room lastActivity (whichever is newer); 0 when absent", async () => {
   const r = await load("session-list")
   const rows = mergeDeviceSessions(r.devices[0], r.rooms, r.sessionsByDevice["d-mbp"])
   const s1 = rows.find((x) => x.id === "r-s1")
@@ -137,15 +137,15 @@ test("G3：房间行的条数 / 时间回落到清单里同 id 的会话和房�
   assert.equal(s1.updatedAt, MOCK_NOW - 2 * M)
   const dev = { id: "d1", accountId: "a", name: "PC", platform: "linux", online: true, projects: ["/w"], lastAttachAt: 1, firstSeenAt: 1, windowExpiresAt: null, auth: null, paired: true }
   const room = { id: "s1", label: null, cwd: "/w", online: true, busy: false, viewers: 1, lastActivity: 500, deviceId: "d1" }
-  const sess = { id: "s1", name: "会话", firstMessage: "", path: "/s/s1.jsonl", cwd: "/w", messageCount: 7, sizeBytes: 1, updatedAt: 300, active: true, online: true }
-  assert.deepEqual(mergeDeviceSessions(dev, [room], [sess]).map((x) => [x.messageCount, x.updatedAt]), [[7, 500]], "房间更新：取 lastActivity")
-  assert.deepEqual(mergeDeviceSessions(dev, [room], [{ ...sess, updatedAt: 900 }]).map((x) => [x.messageCount, x.updatedAt]), [[7, 900]], "会话文件更新：取 updatedAt")
-  assert.deepEqual(mergeDeviceSessions(dev, [{ ...room, lastActivity: 0 }], []).map((x) => [x.messageCount, x.updatedAt]), [[0, 0]], "清单里没有、旧 relay 没有 lastActivity：仍是 0")
+  const sess = { id: "s1", name: "Session", firstMessage: "", path: "/s/s1.jsonl", cwd: "/w", messageCount: 7, sizeBytes: 1, updatedAt: 300, active: true, online: true }
+  assert.deepEqual(mergeDeviceSessions(dev, [room], [sess]).map((x) => [x.messageCount, x.updatedAt]), [[7, 500]], "room newer: pick lastActivity")
+  assert.deepEqual(mergeDeviceSessions(dev, [room], [{ ...sess, updatedAt: 900 }]).map((x) => [x.messageCount, x.updatedAt]), [[7, 900]], "session file newer: pick updatedAt")
+  assert.deepEqual(mergeDeviceSessions(dev, [{ ...room, lastActivity: 0 }], []).map((x) => [x.messageCount, x.updatedAt]), [[0, 0]], "absent from list and no lastActivity on legacy relay: stays 0")
 })
 
 /* ---------------- D: same-name live-session disambiguation ---------------- */
 
-test("D（U1 残留）：同 cwd 两个未命名 live 会话按房间 createdAt 的起始时刻消歧", () => {
+test("D (U1 residue): two unnamed live sessions in same cwd disambiguate via room createdAt start time", () => {
   const dev = { id: "d1", accountId: "a", name: "PC", platform: "linux", online: true, projects: ["/w"], lastAttachAt: 1, firstSeenAt: 1, windowExpiresAt: null, auth: null, paired: true }
   const at = (h, m) => new Date(2026, 0, 5, h, m).getTime()
   const room = (id, createdAt) => ({ id, label: null, name: null, firstMessage: null, cwd: "/w/proj", online: true, busy: false, viewers: 1, lastActivity: 500, deviceId: "d1", ...(createdAt ? { createdAt } : {}) })
@@ -153,23 +153,23 @@ test("D（U1 残留）：同 cwd 两个未命名 live 会话按房间 createdAt 
   const two = titles([room("room-a", at(9, 30)), room("room-b", at(14, 5))])
   assert.equal(two.get("room-a"), "proj · 09:30")
   assert.equal(two.get("room-b"), "proj · 14:05")
-  // 同一分钟建房：后缀精确到秒（主控定：不再直接显示 8 位会话编号）
+  // Same minute: suffix includes seconds (no raw 8-char session id)
   const sameMinute = titles([room("room-a", at(9, 30)), room("room-c", at(9, 30) + 30_000)])
   assert.equal(sameMinute.get("room-a"), "proj · 09:30:00")
   assert.equal(sameMinute.get("room-c"), "proj · 09:30:30")
-  // 只有一间：不加后缀
+  // Single room: no suffix
   assert.equal(titles([room("room-a", at(9, 30))]).get("room-a"), "proj")
-  // 旧 relay 不带 createdAt：标题原样（不猜起始时刻）
+  // Legacy relay without createdAt: keep titles verbatim
   const legacy = titles([room("room-a"), room("room-b")])
   assert.equal(legacy.get("room-a"), "proj")
   assert.equal(legacy.get("room-b"), "proj")
-  // 标题不同（一个已命名）：不构成同名组，不消歧
-  const named = titles([room("room-a", at(9, 30)), { ...room("room-b", at(14, 5)), name: "已命名" }])
+  // Distinct titles (one is named): no collision, no disambiguation
+  const named = titles([room("room-a", at(9, 30)), { ...room("room-b", at(14, 5)), name: "Named" }])
   assert.equal(named.get("room-a"), "proj")
-  assert.equal(named.get("room-b"), "已命名")
+  assert.equal(named.get("room-b"), "Named")
 })
 
-test("D：parseRooms 透出 createdAt（合法正数才带，旧帧/坏值不带）", () => {
+test("D: parseRooms exposes createdAt only when it is a valid positive number", () => {
   const [withTs] = parseRooms([{ id: "r1", createdAt: 123_456 }])
   assert.equal(withTs.createdAt, 123_456)
   const [without] = parseRooms([{ id: "r2" }])
@@ -178,25 +178,25 @@ test("D：parseRooms 透出 createdAt（合法正数才带，旧帧/坏值不带
   assert.equal("createdAt" in bad, false)
 })
 
-/* ---------------- 搜索 ---------------- */
+/* ---------------- Search ---------------- */
 
-test("highlightMatch：大小写不敏感、返回原文写法；查询为空或不中时 null", () => {
-  assert.deepEqual(highlightMatch("修复手机键盘收起时输入框跳动", "键盘"), { before: "修复手机", match: "键盘", after: "收起时输入框跳动" })
-  assert.equal(highlightPartOf("Relay 重启后", "relay"), "Relay")
-  assert.equal(highlightPartOf("relay 重启后", "  "), undefined)
-  assert.equal(highlightPartOf("relay 重启后", "键盘"), undefined)
-  assert.equal(highlightPartOf("a.b(c)", ".b("), ".b(", "元字符照原样匹配")
+test("highlightMatch: case-insensitive, preserves original casing; returns null on empty or miss", () => {
+  assert.deepEqual(highlightMatch("Fix composer jump when mobile keyboard dismisses", "keyboard"), { before: "Fix composer jump when mobile ", match: "keyboard", after: " dismisses" })
+  assert.equal(highlightPartOf("After Relay restart", "relay"), "Relay")
+  assert.equal(highlightPartOf("After relay restart", "  "), undefined)
+  assert.equal(highlightPartOf("After relay restart", "keyboard"), undefined)
+  assert.equal(highlightPartOf("a.b(c)", ".b("), ".b(", "metacharacters match literally")
 })
 
-test("session-search：标题匹配（所有设备，本地过滤）= r-s1、r-s10，命中词加粗「键盘」", async () => {
+test("session-search: title match across all devices hits r-s1 and r-s10 with highlighted \"keyboard\"", async () => {
   const r = await load("session-search")
   const sessions = sidebarSessionsOf(r.devices, r.rooms, r.sessionsByDevice)
-  const hits = searchSessions(sessions, "键盘").sort((a, b) => Number(b.online) - Number(a.online) || b.updatedAt - a.updatedAt)
+  const hits = searchSessions(sessions, "keyboard").sort((a, b) => Number(b.online) - Number(a.online) || b.updatedAt - a.updatedAt)
   assert.deepEqual(hits.map((x) => x.id), ["r-s1", "r-s10"])
-  assert.deepEqual(hits.map((x) => highlightPartOf(x.title, "键盘")), ["键盘", "键盘"])
+  assert.deepEqual(hits.map((x) => highlightPartOf(x.title, "keyboard")), ["keyboard", "Keyboard"])
 })
 
-/* ---------------- 会话菜单 ---------------- */
+/* ---------------- Session menu ---------------- */
 
 function menuInput(r, rowId, patch = {}) {
   const sessions = sidebarSessionsOf(r.devices, r.rooms, r.sessionsByDevice)
@@ -212,14 +212,14 @@ function menuInput(r, rowId, patch = {}) {
     deviceMode: r.deviceMode,
     deviceOnline: !!device?.online,
     onSelectedDevice: row.deviceId === r.selectedDeviceId,
-    // 同 SessionMenuContainer（P9 B）：目标运行 → 设备（session.purge+session.files）→ 同目录在线房间 → 原因
+    // Matches SessionMenuContainer (P9 B): running -> device (session.purge+session.files) -> same-cwd online room -> reason
     deleteRoute: sessionDeleteRouteOf(row, r.rooms, r.roomId, device, false),
     ...patch,
   }
 }
 const disabledKeys = (model) => Object.entries(model.items).filter(([, v]) => v.disabled).map(([k]) => k)
 
-test("sessionMenuOf：别的在线会话（r-s4）能打开；改名 / 分叉 / 导出等要先打开它；它正在运行，所以删除禁用（P8 R25）", async () => {
+test("sessionMenuOf: another online session (r-s4) can be opened; rename/fork/export require opening first; running disables delete (P8 R25)", async () => {
   const r = await load("session-menu")
   const model = sessionMenuOf(menuInput(r, "r-s4"))
   assert.equal(model.current, false)
@@ -232,7 +232,7 @@ test("sessionMenuOf：别的在线会话（r-s4）能打开；改名 / 分叉 / 
   assert.equal(model.items.rename.reason, PI_MENU_REASON.openFirst)
 })
 
-test("sessionMenuOf：当前会话不能删、不能再打开；忙时改名 / 分叉 / 克隆 / 压缩禁用并写原因", async () => {
+test("sessionMenuOf: current session cannot be deleted or reopened; busy disables rename/fork/clone/compact with reason", async () => {
   const r = await load("session-menu")
   const cur = sessionMenuOf(menuInput(r, "r-s1"))
   assert.equal(cur.active, true)
@@ -240,71 +240,71 @@ test("sessionMenuOf：当前会话不能删、不能再打开；忙时改名 / �
   assert.equal(cur.items.delete.reason, PI_MENU_REASON.deleteCurrent)
   const busy = sessionMenuOf(menuInput(r, "r-s1", { busy: true }))
   assert.deepEqual(disabledKeys(busy), ["open", "rename", "fork", "clone", "compact", "delete"])
-  assert.equal(busy.items.fork.reason, "pi 正忙，等这一轮结束")
+  assert.equal(busy.items.fork.reason, "pi is busy; wait for this turn to finish")
   const down = sessionMenuOf(menuInput(r, "r-s1", { online: false }))
   assert.equal(down.items.tree.reason, PI_MENU_REASON.hostDown)
 })
 
-test("sessionMenuOf：未载入会话走文件级命令（设备在线、有路径、在选中设备上）；别的设备、离线设备各有原因", async () => {
+test("sessionMenuOf: unloaded sessions use file commands (online, path, selected device); other/offline devices give distinct reasons", async () => {
   const r = await load("session-menu")
   const s12 = sessionMenuOf(menuInput(r, "s12"))
-  assert.equal(s12.items.open.disabled, false, "启用会话")
-  assert.deepEqual(disabledKeys(s12), ["clone", "tree", "compact"], "改名 / 分叉 / 导出走文件级命令；删除发给同目录的当前房间 r-s1")
+  assert.equal(s12.items.open.disabled, false, "enable session")
+  assert.deepEqual(disabledKeys(s12), ["clone", "tree", "compact"], "rename/fork/export use file commands; delete targets same-cwd current room r-s1")
   assert.deepEqual(menuInput(r, "s12").deleteRoute, { running: false, via: "room", roomId: "r-s1" })
   const s7 = sessionMenuOf(menuInput(r, "s7"))
-  assert.equal(s7.items.rename.reason, PI_MENU_REASON.otherDevice, "Mac Studio 不是选中设备")
-  assert.equal(s7.items.delete.reason, PI_MENU_REASON.deleteNoRoom, "Mac Studio 上 infra 目录没有在线房间")
+  assert.equal(s7.items.rename.reason, PI_MENU_REASON.otherDevice, "Mac Studio is not the selected device")
+  assert.equal(s7.items.delete.reason, PI_MENU_REASON.deleteNoRoom, "no online room in infra dir on Mac Studio")
   const s8 = sessionMenuOf(menuInput(r, "r-s8"))
   assert.equal(s8.items.open.reason, PI_MENU_REASON.deviceOffline)
   assert.equal(s8.items.rename.reason, PI_MENU_REASON.deviceOffline)
   const linkDown = sessionMenuOf(menuInput(r, "s12", { authed: false }))
   assert.equal(linkDown.items.rename.reason, PI_MENU_REASON.linkDown)
-  assert.equal(sessionMenuCountText(31), "31 条")
-  assert.equal(sessionMenuCountText(0), null, "清单里没有条数就不写")
+  assert.equal(sessionMenuCountText(31), "31 items")
+  assert.equal(sessionMenuCountText(0), null, "omit when messageCount is 0")
 })
 
-test("sessionMenu 副标题：单设备只留目录名，跨设备保留设备名（v2.1.22 口径，与侧栏同一条规则）", () => {
-  // 跨设备判定：行不在选中设备上 = 跨设备；还没选中设备（无过滤）也算跨设备
-  assert.equal(sessionMenuCrossDeviceOf("dev-a", "dev-a"), false, "行在选中设备上 = 单设备上下文")
-  assert.equal(sessionMenuCrossDeviceOf("dev-b", "dev-a"), true, "行在别的设备上 = 跨设备")
-  assert.equal(sessionMenuCrossDeviceOf("dev-a", null), true, "未选中设备 = 跨设备")
+test("sessionMenu subtitle: directory only on single device, device/directory across devices (v2.1.22 rule matching sidebar)", () => {
+  // Cross-device check: row not on selected device (or no device selected) counts as cross-device
+  assert.equal(sessionMenuCrossDeviceOf("dev-a", "dev-a"), false, "row on selected device = single-device context")
+  assert.equal(sessionMenuCrossDeviceOf("dev-b", "dev-a"), true, "row on another device = cross-device")
+  assert.equal(sessionMenuCrossDeviceOf("dev-a", null), true, "no selected device = cross-device")
   assert.equal(sessionMenuCrossDeviceOf("dev-a", undefined), true)
-  // 单设备打开：副标题只留「目录名 · N 条」
+  // Single device: subtitle keeps "dir · N items" only
   assert.equal(
     sessionMenuSubtitleOf({ deviceName: "MacBook Pro", directoryName: "pi-remote", messageCount: 31, crossDevice: false }),
-    "pi-remote · 31 条",
+    "pi-remote · 31 items",
   )
-  // 跨设备入口打开（待答 / 全局搜索）：保留设备名认目标
+  // Cross-device entry (pending inbox / global search): keeps device name to identify target
   assert.equal(
     sessionMenuSubtitleOf({ deviceName: "MacBook Pro", directoryName: "pi-remote", messageCount: 31, crossDevice: true }),
-    "MacBook Pro/pi-remote · 31 条",
+    "MacBook Pro/pi-remote · 31 items",
   )
-  // 边界：没有条数只写位置；没有目录时单设备为空、跨设备退回设备名；两样都没有就不写副标题
+  // Edge cases: omit count when 0; omit dir when null (device name kept cross-device); null when neither exists
   assert.equal(sessionMenuSubtitleOf({ deviceName: "MacBook Pro", directoryName: "pi-remote", messageCount: 0, crossDevice: false }), "pi-remote")
-  assert.equal(sessionMenuSubtitleOf({ deviceName: "MacBook Pro", directoryName: null, messageCount: 31, crossDevice: false }), "31 条")
-  assert.equal(sessionMenuSubtitleOf({ deviceName: "MacBook Pro", directoryName: null, messageCount: 31, crossDevice: true }), "MacBook Pro · 31 条")
+  assert.equal(sessionMenuSubtitleOf({ deviceName: "MacBook Pro", directoryName: null, messageCount: 31, crossDevice: false }), "31 items")
+  assert.equal(sessionMenuSubtitleOf({ deviceName: "MacBook Pro", directoryName: null, messageCount: 31, crossDevice: true }), "MacBook Pro · 31 items")
   assert.equal(sessionMenuSubtitleOf({ deviceName: "MacBook Pro", directoryName: null, messageCount: 0, crossDevice: false }), null)
 })
 
-/* ---------------- 会话信息 ---------------- */
+/* ---------------- Session info ---------------- */
 
-test("sessionInfo：缓存命中 87%、模型行、get_git_branch 回包（G11：{ branch, repoRoot, detached }）", async () => {
+test("sessionInfo: cache hit 87%, model line, get_git_branch reply (G11: { branch, repoRoot, detached })", async () => {
   const r = await load("session-info")
   assert.equal(cacheHitOf(r.usage.tokens), 87)
   assert.equal(cacheHitOf({ input: 0, cacheRead: 0 }), null)
-  assert.equal(cacheHitOf({ input: 10 }), null, "缺 cacheRead 不猜")
+  assert.equal(cacheHitOf({ input: 10 }), null, "do not guess when cacheRead is missing")
   assert.equal(cacheHitOf(null), null)
   assert.equal(sessionModelLine(r.modelMeta, r.model, r.thinkingLevel), "Claude Sonnet 4.5 · medium")
   assert.equal(sessionModelLine({}, "", "high"), null)
   assert.deepEqual(gitBranchOf(await r.runCommand("get_git_branch")), { branch: "main", detached: false })
   assert.deepEqual(gitBranchOf({ branch: "main", repoRoot: "/Users/dev/code/pi-remote", detached: false }), { branch: "main", detached: false })
-  assert.equal(gitBranchText(gitBranchOf({ branch: "3f2a9c1", repoRoot: "/r", detached: true })), "3f2a9c1（游离）")
-  assert.equal(gitBranchOf({ branch: null, repoRoot: null, detached: false }), null, "不在仓库里：分支行整行不出现")
+  assert.equal(gitBranchText(gitBranchOf({ branch: "3f2a9c1", repoRoot: "/r", detached: true })), "3f2a9c1 (detached)")
+  assert.equal(gitBranchOf({ branch: null, repoRoot: null, detached: false }), null, "outside repo: hide branch row")
   assert.equal(gitBranchOf({ branch: null, repoRoot: null, detached: false, error: "EACCES" }), null)
   assert.equal(gitBranchOf("main"), null)
 })
 
-/* ---------------- B-1 跨设备归属 ---------------- */
+/* ---------------- B-1 cross-device attribution ---------------- */
 
 const B1_FILE = "/home/x/.pi/agent/sessions/--workA--/2026-11-04T10-00-00.000Z_sess-b1.jsonl"
 function b1Device(id, name) {
@@ -314,37 +314,37 @@ function b1Entry(id, path, cwd = "/workA") {
   return { id, name: "DEEPSEED B1", firstMessage: "", path, cwd, messageCount: 4, sizeBytes: 10, updatedAt: 800, active: false, online: false }
 }
 
-test("B-1：同一会话被两台设备认领时只在直播房所在设备下留一行（影子行整行删除）", () => {
-  const devA = b1Device("dev-a", "UI测试机A")
-  const devB = b1Device("dev-b", "UI测试机B")
+test("B-1: session claimed by two devices keeps only the live-room device row (shadow row removed)", () => {
+  const devA = b1Device("dev-a", "UI Test Host A")
+  const devB = b1Device("dev-b", "UI Test Host B")
   const room = { id: "sess-b1", label: null, cwd: "/workA", online: true, busy: false, viewers: 1, lastActivity: 900, deviceId: "dev-a" }
   const sessionsByDevice = {
     "dev-a": [b1Entry("sess-b1", B1_FILE)],
-    // B 的会话库扫描同样看见这个文件（共用会话根），另有自己独占的一条。
+    // Device B's session scan also sees the shared file, plus its own exclusive entry.
     "dev-b": [b1Entry("sess-b1", B1_FILE), b1Entry("sess-b-only", "/home/x/.pi/agent/sessions/--workB--/2026-11-04T09-00-00.000Z_sess-b-only.jsonl", "/workB")],
   }
   const rows = sidebarSessionsOf([devA, devB], [room], sessionsByDevice)
   const claimed = rows.filter((r) => r.id === "sess-b1")
-  assert.equal(claimed.length, 1, "同一会话只剩一行")
-  assert.equal(claimed[0].deviceId, "dev-a", "归直播房所在的 A")
-  assert.equal(claimed[0].openable, true, "留下的就是直播行本身")
-  assert.equal(rows.find((r) => r.id === "sess-b-only").deviceId, "dev-b", "B 独占的会话不受影响")
+  assert.equal(claimed.length, 1, "same session keeps only one row")
+  assert.equal(claimed[0].deviceId, "dev-a", "belongs to device A holding the live room")
+  assert.equal(claimed[0].openable, true, "retained row is the live row itself")
+  assert.equal(rows.find((r) => r.id === "sess-b-only").deviceId, "dev-b", "session exclusive to B is unaffected")
   assert.equal(rows.length, 2)
 })
 
-test("B-1：直播房的 id 写成文件路径时，靠文件名内嵌 id 与另一台的条目对上同一归属键", () => {
-  const devA = b1Device("dev-a", "UI测试机A")
-  const devB = b1Device("dev-b", "UI测试机B")
+test("B-1: live room id written as file path matches the other device's entry via embedded filename id", () => {
+  const devA = b1Device("dev-a", "UI Test Host A")
+  const devB = b1Device("dev-b", "UI Test Host B")
   const room = { id: B1_FILE, label: null, cwd: "/workA", online: true, busy: false, viewers: 1, lastActivity: 900, deviceId: "dev-a" }
   const rows = sidebarSessionsOf([devA, devB], [room], { "dev-a": [], "dev-b": [b1Entry("sess-b1", B1_FILE)] })
-  assert.equal(rows.length, 1, "B 的存储行被删，只剩 A 的直播行")
+  assert.equal(rows.length, 1, "B's stored row is removed, leaving only A's live row")
   assert.equal(rows[0].deviceId, "dev-a")
   assert.equal(rows[0].openable, true)
 })
 
-test("B-1：两台都只有存储行时按传入设备顺序定归属（确定性，不随机）", () => {
-  const devA = b1Device("dev-a", "UI测试机A")
-  const devB = b1Device("dev-b", "UI测试机B")
+test("B-1: when both devices only have stored rows, input device order deterministically picks owner", () => {
+  const devA = b1Device("dev-a", "UI Test Host A")
+  const devB = b1Device("dev-b", "UI Test Host B")
   const sessionsByDevice = { "dev-a": [b1Entry("sess-b1", B1_FILE)], "dev-b": [b1Entry("sess-b1", B1_FILE)] }
   const ab = sidebarSessionsOf([devA, devB], [], sessionsByDevice)
   assert.equal(ab.length, 1)
@@ -354,13 +354,13 @@ test("B-1：两台都只有存储行时按传入设备顺序定归属（确定�
   assert.equal(ba[0].deviceId, "dev-b")
 })
 
-test("B-1：attributeSessionsAcrossDevices 只处理跨设备争议键；同设备同键行、未争议行原样保留", () => {
+test("B-1: attributeSessionsAcrossDevices resolves only cross-device collisions; same-device and uncontested rows stay intact", () => {
   const row = (id, deviceId, extra = {}) => ({ id, title: id, cwd: "/w", online: false, busy: false, viewers: 0, messageCount: 0, updatedAt: 0, openable: false, deviceId, ...extra })
   const rows = [
-    row("sess-x", "dev-b", { path: "/s/2026_x_sess-x.jsonl" }), // 存储行先出现
-    row("sess-x", "dev-a", { online: true, openable: true }), // 直播行后出现，仍胜
+    row("sess-x", "dev-b", { path: "/s/2026_x_sess-x.jsonl" }), // stored row appears first
+    row("sess-x", "dev-a", { online: true, openable: true }), // live row appears later and still wins
     row("sess-y", "dev-a"),
-    row("sess-y", "dev-a", { path: "/s/2026_y_sess-y.jsonl" }), // 同设备同键：两行都留（设备内合并是 merge 的职责）
+    row("sess-y", "dev-a", { path: "/s/2026_y_sess-y.jsonl" }), // same device, same key: keep both (per-device merge owns deduplication)
     row("sess-z", "dev-b"),
   ]
   const out = attributeSessionsAcrossDevices(rows)
@@ -370,9 +370,9 @@ test("B-1：attributeSessionsAcrossDevices 只处理跨设备争议键；同设�
   )
 })
 
-test("B-1：命令面板与侧栏同口径——palette 里同一会话只出现一次且归直播设备", () => {
-  const devA = b1Device("dev-a", "UI测试机A")
-  const devB = b1Device("dev-b", "UI测试机B")
+test("B-1: command palette matches sidebar — same session appears once under live device", () => {
+  const devA = b1Device("dev-a", "UI Test Host A")
+  const devB = b1Device("dev-b", "UI Test Host B")
   const room = { id: "sess-b1", label: null, cwd: "/workA", online: true, busy: false, viewers: 1, lastActivity: 900, deviceId: "dev-a" }
   const sessions = paletteSessionsOf({
     devices: [devA, devB],
@@ -384,5 +384,5 @@ test("B-1：命令面板与侧栏同口径——palette 里同一会话只出现
   const claimed = sessions.filter((s) => s.id === "sess-b1")
   assert.equal(claimed.length, 1)
   assert.equal(claimed[0].deviceId, "dev-a")
-  assert.equal(claimed[0].group, "UI测试机A/workA")
+  assert.equal(claimed[0].group, "UI Test Host A/workA")
 })

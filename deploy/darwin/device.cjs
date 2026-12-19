@@ -1,18 +1,18 @@
 /**
- * pi-remote macOS 设备的日常命令。
+ * Daily commands for a pi-remote macOS device.
  *
- *   deploy/darwin/device.sh <命令> [参数]        等价于 node deploy/darwin/device.cjs …
+ *   deploy/darwin/device.sh <command> [args]    Equivalent to node deploy/darwin/device.cjs ...
  *
- * 连接窗口（deploy/attach.cjs）放在 tmux 会话 pi-remote-attach 里跑：终端关了窗口还在，
- * tmux attach -t pi-remote-attach 能看状态面板。网页「新建/启用」拉起的 pi 由 attach 自己另开
- * tmux 会话（pi-<目录>-<随机>）。只管本机：不改 relay、不读模型密钥；令牌只进本套件的 .env（600），不打印。
+ * The attach window (deploy/attach.cjs) runs inside tmux session pi-remote-attach so it survives closing the terminal;
+ * tmux attach -t pi-remote-attach shows the status panel. Pi instances started from the web UI run in their own
+ * tmux sessions (pi-<dir>-<random>). Local-only: never modifies the relay or reads model keys; tokens are written only to this kit's .env (mode 600) and never printed.
  *
- * 与 Linux 版（deploy/linux/device.cjs）的差异：
- *   - 默认拉起方式写 tmux（Linux 版同），但探测路径和安装提示按 macOS 适配
- *   - superviseSh、deviceSh 指向 deploy/darwin/ 下的对应文件
- *   - pi 查找路径包含 Homebrew 前缀（/opt/homebrew/bin、/usr/local/bin）
- *   - root 拦截保留但不给 adduser 建议（macOS 用户通常不是 root）
- *   - doctor 里 tmux 安装提示走 macOS 口径（brew install tmux）
+ * Differences from the Linux version (deploy/linux/device.cjs):
+ *   - Default launcher is tmux (same as Linux), with probe paths and install hints adapted for macOS
+ *   - superviseSh and deviceSh point to the corresponding files under deploy/darwin/
+ *   - pi lookup paths include Homebrew prefixes (/opt/homebrew/bin, /usr/local/bin)
+ *   - Root check is kept, without an adduser hint (macOS users are rarely root)
+ *   - tmux install hint in doctor uses macOS instructions (brew install tmux)
  */
 "use strict";
 
@@ -22,7 +22,7 @@ const path = require("node:path");
 const crypto = require("node:crypto");
 const { spawnSync } = require("node:child_process");
 const attach = require("../attach.cjs");
-// 显示用路径还原（与 attach.cjs 同一实现）：device.sh 的输出、hint、白名单路径共用
+// Display path restoration (shared with attach.cjs): used for device.sh output, hints, and allowlist paths.
 const displayPathOf = attach.displayPathOf;
 
 const KIT = path.resolve(__dirname, "..", "..");
@@ -67,12 +67,12 @@ function makeContext(options = {}) {
     agentLogDir: options.agentLogDir || path.join(agentHome, "logs"),
     nodeBin: options.nodeBin || process.execPath,
     piFallbacks: options.piFallbacks || piFallbacks(home, env),
-    // tmux 客户端环境由 runTmux 注入 UTF-8 locale；tmux 本身用这个壳（第二参数给 runTmux 传 env）
+    // runTmux injects a UTF-8 locale into the tmux client env; this wrapper executes tmux itself (second arg lets runTmux pass env).
     tmux: options.tmux || ((argv, runOpts) => spawnSync("tmux", argv, { encoding: "utf8", env: (runOpts && runOpts.env) || env, timeout: 10000 })),
-    // 外部系统命令（如 launchctl）执行钩子，供单测注入，避免测试触碰真实 launchd
+    // Hook for external system commands (such as launchctl), injectable in unit tests so tests never touch real launchd.
     runCmd: options.runCmd || null,
     spawnSync: options.spawnSync || null,
-    // 探测本机 UTF-8 locale 用；测试可注入。undefined = 还没探，空串 = 探过但没有（走兼容解析）
+    // Used to probe available UTF-8 locales; injectable in tests. undefined = not probed yet, "" = probed and none found (use fallback parser).
     localeSpawn: options.localeSpawn || spawnSync,
     utf8Locale: options.utf8Locale,
     out: options.out || ((line) => process.stdout.write(line + "\n")),
@@ -86,7 +86,7 @@ function makeContext(options = {}) {
   };
 }
 
-/* ---------- 小工具 ---------- */
+/* ---------- Helpers ---------- */
 
 function isExecutable(targetPath) {
   try {
@@ -120,7 +120,7 @@ function readEnvFile(file) {
   }
 }
 
-/** .env 优先、其次环境变量；.env 里留空的键不盖环境变量（与 start-pi.sh、attach.cjs 同一口径） */
+/** .env takes precedence over process env; empty keys in .env do not override env vars (matches start-pi.sh and attach.cjs). */
 function settings(context) {
   const file = readEnvFile(context.envPath);
   const pick = (key) => {
@@ -159,7 +159,7 @@ function fmtTime(ms) {
 
 function fmtLeft(ms) {
   const min = Math.max(0, Math.floor(ms / 60000));
-  return min >= 60 ? `${Math.floor(min / 60)} 小时 ${min % 60} 分` : `${min} 分`;
+  return min >= 60 ? `${Math.floor(min / 60)}h ${min % 60}m` : `${min}m`;
 }
 
 function md5File(targetPath) {
@@ -177,7 +177,7 @@ function nodeVersionOk(version = process.versions.node) {
 
 function piFallbacks(home, environ = process.env) {
   return [
-    // launchd / cron 的 PATH 不含 nvm：按 node 版本从新到旧找 nvm 全局 bin
+    // launchd / cron omit nvm from PATH: search nvm global bins from newest node version to oldest.
     ...attach.nvmNodeBins(home, environ).map((dir) => path.join(dir, "pi")),
     // Homebrew (Apple Silicon)
     "/opt/homebrew/bin/pi",
@@ -188,7 +188,7 @@ function piFallbacks(home, environ = process.env) {
   ];
 }
 
-/** 找 pi：PI_REMOTE_PI_BIN → PATH → 常见安装位置（Homebrew、npm --prefix ~/.local、~/.npm-global、/usr/local） */
+/** Locate pi: PI_REMOTE_PI_BIN -> PATH -> common install paths (Homebrew, npm --prefix ~/.local, ~/.npm-global, /usr/local). */
 function findPi(context, pinned) {
   if (pinned) return { path: pinned, ok: isExecutable(pinned), from: "PI_REMOTE_PI_BIN" };
   for (const dir of String(context.env.PATH || "").split(path.delimiter)) {
@@ -196,16 +196,16 @@ function findPi(context, pinned) {
     const targetPath = path.join(dir, "pi");
     if (isExecutable(targetPath)) return { path: targetPath, ok: true, from: "PATH" };
   }
-  for (const targetPath of context.piFallbacks) if (isExecutable(targetPath)) return { path: targetPath, ok: true, from: "常见位置" };
+  for (const targetPath of context.piFallbacks) if (isExecutable(targetPath)) return { path: targetPath, ok: true, from: "common locations" };
   return null;
 }
 
 /* ---------- tmux ---------- */
 
 /**
- * tmux 3.4 的格式化输出会按**客户端** locale 净化：LANG=C / LC_ALL=C 时制表符变成下划线，
- * 整行字段塌成一条（会话名、死活、退出码、目录、创建时间全取不到）。本机存在 UTF-8 locale 时
- * 给每次 tmux 调用注入 LANG/LC_ALL；探不到就交给下面的兼容解析（以真实会话名锚定、丢幻影行）。
+ * tmux 3.4 sanitizes formatted output using the **client** locale: under LANG=C / LC_ALL=C, tabs become underscores
+ * and entire rows collapse (breaking session name, dead flag, exit code, cwd, and created time). When a UTF-8 locale
+ * exists on this host, inject LANG/LC_ALL on every tmux call; otherwise fall back to collapsed-row parsing anchored by real session names.
  */
 function tmuxLocale(context) {
   if (context.utf8Locale === undefined) {
@@ -221,7 +221,7 @@ function tmuxEnv(context) {
 }
 
 function runTmux(context, argv) {
-  // 注意：tmux 服务端环境是启动时定死的，但输出净化发生在客户端；给客户端换 locale 就能修好已存在的服务
+  // Note: the tmux server env is fixed at startup, but output sanitization happens in the client; overriding client locale fixes existing servers too.
   const result = context.tmux(argv, { env: tmuxEnv(context) }) || {};
   return {
     status: result.status == null ? -1 : result.status,
@@ -232,7 +232,7 @@ function runTmux(context, argv) {
   };
 }
 
-/** 没装 tmux 返回 null；keepFailed = 支持 remain-on-exit failed（3.2 起）。与 attach.cjs 同一个判断 */
+/** Returns null if tmux is not installed; keepFailed = supports remain-on-exit failed (3.2+). Same check as attach.cjs. */
 function tmuxVersion(context) {
   const info = attach.probeTmux((_file, argv) => context.tmux(argv, { env: tmuxEnv(context) }));
   return info ? { text: info.version, keepFailed: info.keepFailed } : null;
@@ -240,12 +240,12 @@ function tmuxVersion(context) {
 
 const { tmuxArg } = attach;
 
-/** -t 一律用 =名字 精确匹配：否则 tmux 会按前缀把 pi-remote-attach-xxx 这类 pi 会话当成窗口 */
+/** Always pass =name to -t for exact matching: otherwise tmux prefix-matches pi sessions like pi-remote-attach-xxx as the attach window. */
 function hasSession(context, name) {
   return runTmux(context, ["has-session", "-t", "=" + name]).status === 0;
 }
 
-/** 一条 list-panes 输出：正常是制表符分隔；tmux 3.4 非 UTF-8 时是 0_ / 1_1 这种下划线形态 */
+/** Parse one list-panes line: tab-separated normally; underscore-separated like 0_ / 1_1 on tmux 3.4 without UTF-8. */
 function parsePaneRow(line) {
   if (line.includes("\t")) {
     const [dead, status] = line.split("\t");
@@ -275,7 +275,7 @@ function capturePane(context, name, max = 15) {
   return lines.filter((line, index, all) => line || (index > 0 && all[index - 1])).slice(-max);
 }
 
-/** 非 UTF-8 输出里的真实会话名：单独查一次（这个格式没有制表符，不受净化影响） */
+/** Real session names for non-UTF-8 output: queried separately (this format has no tabs so it is unaffected by sanitization). */
 function sessionNames(context) {
   const result = runTmux(context, ["list-sessions", "-F", "#{session_name}"]);
   if (result.status !== 0) return null;
@@ -286,9 +286,9 @@ function sessionNames(context) {
 }
 
 /**
- * 兼容解析：tmux 3.4 在 C locale 下把 \t 净化为 _，行形如
+ * Fallback parser: under C locale tmux 3.4 sanitizes \t to _, producing lines shaped like
  *   <name>_<dead>_<status>_<cwd>_<created>
- * 用真实会话名做锚（取最长匹配），解析不出字段的行按幻影丢弃。
+ * Anchor on real session names (longest match) and discard unparseable phantom lines.
  */
 function parseCollapsedSessionRow(line, names) {
   let name = "";
@@ -301,14 +301,14 @@ function parseCollapsedSessionRow(line, names) {
   return { name, dead: match[1] === "1", status: match[2] === "" ? null : Number(match[2]), cwd: match[3], created: Number(match[4]) * 1000 || 0 };
 }
 
-/** 所有 pi 的 tmux 会话（不含连接窗口）。没有 tmux 服务（一个会话都没有）时是空列表 */
+/** All pi tmux sessions (excluding the attach window). Returns empty list if no tmux server is running. */
 function piSessions(context) {
   const result = runTmux(context, ["list-panes", "-a", "-F", "#{session_name}\t#{pane_dead}\t#{pane_dead_status}\t#{session_path}\t#{session_created}"]);
   if (result.status !== 0) return [];
   const lines = result.stdout.split("\n").filter(Boolean);
   const collapsed = lines.length > 0 && !lines.some((line) => line.includes("\t"));
   const names = collapsed ? sessionNames(context) : null;
-  // 探不到真实会话名就不猜：宁可列表为空，也不能把幻影行当成"运行中"的 pi
+  // Do not guess if real session names cannot be fetched: better to return empty than report phantom lines as running pi instances.
   if (collapsed && !names) return [];
   const byName = new Map();
   for (const line of lines) {
@@ -328,12 +328,12 @@ function piSessions(context) {
     byName.set(row.name, { name: row.name, cwd: row.cwd || "", created: row.created || 0, dead: row.dead, status: row.status });
   }
   const list = [...byName.values()];
-  // 窗格字段丢了（tmux 3.4 约四成 / 按信号退出时必空）再读落盘退出码；窗格有值时以窗格为准
+  // Fall back to persisted exit code when the pane field is missing (~40% on tmux 3.4 / always on signal exit); prefer pane value when present.
   for (const item of list) if (item.dead && item.status == null) item.status = attach.readExitCode(item.name, context.home);
   return list.sort((tokenText, rightRow) => tokenText.created - rightRow.created);
 }
 
-/* ---------- 窗口状态、扩展、relay ---------- */
+/* ---------- Window state, extension, relay ---------- */
 
 function readWindow(context) {
   let raw;
@@ -355,7 +355,7 @@ function readWindow(context) {
   return {
     broken: false,
     pid,
-    // 过期的按残留处理：pid 可能早被系统复用给了别的进程（attach 的 clearStaleState 同样这么判）
+    // Treat expired state as stale: the PID may have been reused by another process (matches attach's clearStaleState).
     alive: (expiresAt == null || expiresAt > context.now()) && pidAlive(pid),
     deviceId: String(stateDoc.deviceId || ""),
     startedAt: Number(stateDoc.startedAt) || 0,
@@ -366,13 +366,13 @@ function readWindow(context) {
 function extensionState(context) {
   const want = md5File(context.extSrc);
   const have = md5File(context.extDst);
-  if (!want) return { synced: false, text: "套件里没有 extension/pi-remote-sync.ts（重新拉一次套件）" };
-  if (!have) return { synced: false, text: `扩展还没装到 ${tilde(context, context.extDst)}：${tilde(context, path.join(context.kit, "deploy", "sync-extension.sh"))}` };
-  if (have !== want) return { synced: false, text: `装着的扩展不是这套件的版本：${tilde(context, path.join(context.kit, "deploy", "sync-extension.sh"))}，再重启 pi` };
-  return { synced: true, text: `扩展已同步（md5 ${want.slice(0, 8)}…）` };
+  if (!want) return { synced: false, text: "Kit is missing extension/pi-remote-sync.ts (re-pull the kit)" };
+  if (!have) return { synced: false, text: `Extension is not installed at ${tilde(context, context.extDst)}: run ${tilde(context, path.join(context.kit, "deploy", "sync-extension.sh"))}` };
+  if (have !== want) return { synced: false, text: `Installed extension does not match this kit version: run ${tilde(context, path.join(context.kit, "deploy", "sync-extension.sh"))}, then restart pi` };
+  return { synced: true, text: `Extension synced (md5 ${want.slice(0, 8)}...)` };
 }
 
-/** relay 的 /healthz 在 viewer 端口上：地址里写了端口就换成 viewer 端口（缺省 7002），没写（wss 反代）就同源 */
+/** relay /healthz lives on the viewer port: replace explicit port with viewer port (default 7002), or keep same-origin for wss reverse proxies. */
 function healthUrl(relay, env) {
   const parsedUrl = new URL(relay);
   parsedUrl.protocol = parsedUrl.protocol === "wss:" ? "https:" : "http:";
@@ -388,19 +388,19 @@ async function relayHealth(context, relay) {
   try {
     url = healthUrl(relay, context.env);
   } catch {
-    return { ok: false, error: "relay 地址不对：" + relay };
+    return { ok: false, error: "Invalid relay URL: " + relay };
   }
   try {
     const response = await fetch(url, { signal: AbortSignal.timeout(3000) });
     if (!response.ok) return { ok: false, url, error: "HTTP " + response.status };
     return { ok: true, url, data: await response.json() };
   } catch (error) {
-    const why = error && error.name === "TimeoutError" ? "3 秒没有回应" : (error && error.cause && (error.cause.code || error.cause.message)) || (error && error.message) || String(error);
+    const why = error && error.name === "TimeoutError" ? "No response after 3s" : (error && error.cause && (error.cause.code || error.cause.message)) || (error && error.message) || String(error);
     return { ok: false, url, error: why };
   }
 }
 
-/** 本机身份钥（阶段 1）：钥文件在且完好才返回钥对象；没有/损坏都返回 null */
+/** Device identity key (stage 1): return key object only if present and intact; return null if missing/corrupt. */
 function deviceKeysOf(context) {
   try {
     return attach.loadDeviceKeys(attach.deviceKeyFilePath(context.envPath, { env: context.env }));
@@ -409,7 +409,7 @@ function deviceKeysOf(context) {
   }
 }
 
-/** 拿 .env 里的身份向 relay 认一次证就断开：不登记窗口，不影响已经连着的窗口和扩展。 */
+/** Authenticate once against the relay using the identity in .env and disconnect: does not register a window or disturb active windows/extensions. */
 function probeAuth(context, config, timeoutMs = 4000) {
   return new Promise((resolve) => {
     let WS = context.WebSocketImpl;
@@ -421,7 +421,7 @@ function probeAuth(context, config, timeoutMs = 4000) {
       }
     }
     if (!WS) {
-      resolve({ ok: false, code: "internal", error: "没有可用的 WebSocket" });
+      resolve({ ok: false, code: "internal", error: "No WebSocket implementation available" });
       return;
     }
     let ws = null;
@@ -435,7 +435,7 @@ function probeAuth(context, config, timeoutMs = 4000) {
       } catch {}
       resolve(result);
     };
-    const timer = setTimeout(() => finish({ ok: false, code: "timeout", error: "relay 没有回应鉴权" }), timeoutMs);
+    const timer = setTimeout(() => finish({ ok: false, code: "timeout", error: "Relay did not respond to auth" }), timeoutMs);
     try {
       ws = new WS(config.relay);
     } catch (error) {
@@ -463,39 +463,39 @@ function probeAuth(context, config, timeoutMs = 4000) {
         try {
           ws.send(JSON.stringify({ type: "auth_response", sig: attach.signAuthResponse(keys, config.deviceId, frame.nonce, keyFrame.clientNonce) }));
         } catch (error) {
-          finish({ ok: false, code: "auth_failed", error: "本机钥签名失败：" + ((error && error.message) || String(error)) });
+          finish({ ok: false, code: "auth_failed", error: "Device key signing failed: " + ((error && error.message) || String(error)) });
         }
         return;
       }
       if (frame.type !== "auth_result") return;
       finish(frame.ok ? { ok: true, auth: frame.auth || null } : { ok: false, code: frame.code || "auth_failed", error: frame.error || "" });
     };
-    const onClose = () => finish({ ok: false, code: "offline", error: "连接被关闭" });
+    const onClose = () => finish({ ok: false, code: "offline", error: "Connection closed" });
     if (typeof ws.on === "function") {
       ws.on("open", onOpen);
       ws.on("message", onMessage);
       ws.on("close", onClose);
-      ws.on("error", (error) => finish({ ok: false, code: "offline", error: (error && (error.code || error.message)) || "连不上" }));
+      ws.on("error", (error) => finish({ ok: false, code: "offline", error: (error && (error.code || error.message)) || "Connection failed" }));
     } else {
       ws.onopen = onOpen;
       ws.onmessage = onMessage;
       ws.onclose = onClose;
-      ws.onerror = () => finish({ ok: false, code: "offline", error: "连不上" });
+      ws.onerror = () => finish({ ok: false, code: "offline", error: "Connection failed" });
     }
   });
 }
 
-/* ---------- 命令 ---------- */
+/* ---------- Commands ---------- */
 
-/** 网页能让这台机器上的 pi 执行命令：root 等于把整台机器（含 relay 的令牌文件）交出去 */
+/** The web UI can ask pi on this machine to execute commands: running as root hands over the whole machine (including relay token files). */
 function blockRoot(context) {
   if (context.uid !== 0) return false;
   if (String(readEnvFile(context.envPath).PI_REMOTE_ALLOW_ROOT || context.env.PI_REMOTE_ALLOW_ROOT || "") === "1") return false;
   context.err(
     [
-      "不要用 root 跑 pi：网页能给它发提示词、让它执行命令，root 等于把整台机器（连同 relay 的令牌）交出去。",
-      "用普通用户运行本命令。",
-      "确实要用 root：在 .env 里写 PI_REMOTE_ALLOW_ROOT=1。",
+      "Do not run pi as root: the web UI can send prompts and run commands, so root hands over the whole machine (including relay tokens).",
+      "Run this command as a regular user.",
+      "If you really must use root, set PI_REMOTE_ALLOW_ROOT=1 in .env.",
     ].join("\n"),
   );
   return true;
@@ -506,12 +506,12 @@ function parseProjects(raw) {
     .split(";")
     .map((sessionRow) => sessionRow.trim())
     .filter(Boolean);
-  if (!list.length) return { error: "--projects 至少给一个目录（多个用 ; 分隔）" };
+  if (!list.length) return { error: "--projects requires at least one directory (separate multiple with ;)" };
   const out = [];
   for (const targetPath of list) {
-    if (/[\0\r\n]/.test(targetPath)) return { error: "白名单路径不能含换行" };
-    if (!path.isAbsolute(targetPath)) return { error: `白名单要写绝对路径：${targetPath}` };
-    if (!isDir(targetPath)) return { error: `目录不存在：${targetPath}` };
+    if (/[\0\r\n]/.test(targetPath)) return { error: "Allowlist paths cannot contain newlines" };
+    if (!path.isAbsolute(targetPath)) return { error: `Allowlist path must be absolute: ${targetPath}` };
+    if (!isDir(targetPath)) return { error: `Directory does not exist: ${targetPath}` };
     out.push(targetPath.length > 1 ? targetPath.replace(/\/+$/, "") : targetPath);
   }
   return { list: out };
@@ -533,11 +533,11 @@ function cmdInit(context, options = {}) {
     projects = parsed.list;
   }
   if (options.relay != null && !validRelay(options.relay)) {
-    context.err("--relay 需要 ws:// 或 wss:// 地址");
+    context.err("--relay requires a ws:// or wss:// URL");
     return 2;
   }
   if (options.name != null && (!String(options.name).trim() || /[\0\r\n]/.test(options.name))) {
-    context.err("--name 不能为空，也不能换行");
+    context.err("--name cannot be empty or contain newlines");
     return 2;
   }
   const fresh = !fs.existsSync(context.envPath);
@@ -551,13 +551,13 @@ function cmdInit(context, options = {}) {
   const vars = {};
   if (options.relay) vars.PI_REMOTE_RELAY = options.relay;
   else if (empty("PI_REMOTE_RELAY")) vars.PI_REMOTE_RELAY = LOOPBACK_RELAY;
-  // 模板里的占位 token 会让扩展拿 change-me 去登录：本机只用配对换来的设备令牌
+  // Clear the template's placeholder token so the extension does not try logging in with change-me: this device uses paired credentials.
   if (String(file.PI_REMOTE_TOKEN || "").trim() === "change-me") vars.PI_REMOTE_TOKEN = "";
   if (fresh) vars.PI_REMOTE_LABEL = "";
   if (options.name) vars.PI_REMOTE_DEVICE_NAME = String(options.name).trim();
   if (projects) vars.PI_REMOTE_PROJECTS = projects.join(";");
   if (empty("PI_REMOTE_LAUNCHER")) vars.PI_REMOTE_LAUNCHER = "tmux";
-  // tmux 拉起的 pi 拿到的 PATH 不一定有 Homebrew 的 bin：找到了就写死绝对路径
+  // tmux-launched pi may not inherit Homebrew bin dirs in PATH: pin the absolute path when found.
   if (empty("PI_REMOTE_PI_BIN")) {
     const pi = findPi(context, "");
     if (pi) vars.PI_REMOTE_PI_BIN = pi.path;
@@ -566,13 +566,13 @@ function cmdInit(context, options = {}) {
   fs.chmodSync(context.envPath, 0o600);
 
   const { config, pick } = settings(context);
-  context.out(`${fresh ? "已生成" : "已补全"} ${tilde(context, context.envPath)}（权限 600）`);
+  context.out(`${fresh ? "Created" : "Updated"} ${tilde(context, context.envPath)} (mode 600)`);
   context.out(`  PI_REMOTE_RELAY       = ${config.relay}`);
   context.out(`  PI_REMOTE_DEVICE_NAME = ${config.deviceName}`);
-  context.out(`  PI_REMOTE_PROJECTS    = ${config.projects.map(displayPathOf).join(";") || "（空：网页上不能新建会话，用 --projects 设）"}`);
-  context.out(`  PI_REMOTE_PI_BIN      = ${displayPathOf(pick("PI_REMOTE_PI_BIN")) || "（没找到 pi：先装 pi，再跑一次 init）"}`);
-  context.out(`  设备凭据              = ${config.deviceToken ? "已配对（设备令牌）" : deviceKeysOf(context) ? "已配对（身份钥）" : "未配对"}`);
-  if (!config.deviceToken && !deviceKeysOf(context)) context.out(`下一步：网页「设备」→「添加设备」拿配对码，然后 ${hint(context, "pair XXXX-XXXX")}`);
+  context.out(`  PI_REMOTE_PROJECTS    = ${config.projects.map(displayPathOf).join(";") || "(empty: cannot create sessions from web UI; set with --projects)"}`);
+  context.out(`  PI_REMOTE_PI_BIN      = ${displayPathOf(pick("PI_REMOTE_PI_BIN")) || "(pi not found: install pi, then re-run init)"}`);
+  context.out(`  Device credentials    = ${config.deviceToken ? "paired (device token)" : deviceKeysOf(context) ? "paired (identity key)" : "unpaired"}`);
+  if (!config.deviceToken && !deviceKeysOf(context)) context.out(`Next: web UI Devices -> Add device to get a pairing code, then run ${hint(context, "pair XXXX-XXXX")}`);
   return 0;
 }
 
@@ -586,7 +586,7 @@ async function cmdPair(context, options = {}) {
     return 2;
   }
   if (options.relay != null && !validRelay(options.relay)) {
-    context.err("--relay 需要 ws:// 或 wss:// 地址");
+    context.err("--relay requires a ws:// or wss:// URL");
     return 2;
   }
   if (!fs.existsSync(context.envPath)) {
@@ -607,8 +607,8 @@ async function cmdPair(context, options = {}) {
     fs.chmodSync(context.envPath, 0o600);
   } catch {}
   if (exitCode) return exitCode;
-  if (hasSession(context, ATTACH_SESSION)) context.out(`连接窗口还拿着旧身份，重开一次：${hint(context, "down")} && ${hint(context, "up")}`);
-  else context.out(`打开连接窗口：${hint(context, "up")}`);
+  if (hasSession(context, ATTACH_SESSION)) context.out(`The attach window is still using the old identity; restart it: ${hint(context, "down")} && ${hint(context, "up")}`);
+  else context.out(`Start the attach window: ${hint(context, "up")}`);
   return 0;
 }
 
@@ -618,17 +618,17 @@ function windowOpen(windowState) {
 
 function describeWindow(context, windowState, inTmux) {
   if (!windowOpen(windowState)) {
-    if (inTmux) return `连接窗口的 tmux 会话 ${ATTACH_SESSION} 在，但还没连上 relay（tmux attach -t ${ATTACH_SESSION} 看状态）`;
-    return windowState ? "连接窗口没开（状态文件是上次残留的，下次 up 会清掉）" : "连接窗口没开";
+    if (inTmux) return `Attach window tmux session ${ATTACH_SESSION} exists, but has not connected to the relay yet (tmux attach -t ${ATTACH_SESSION} to inspect)`;
+    return windowState ? "Attach window is not running (stale state file from a previous run; next up will remove it)" : "Attach window is not running";
   }
-  const where = inTmux ? `tmux 会话 ${ATTACH_SESSION}` : `不在 tmux 里，pid ${windowState.pid}：到它的终端里 Ctrl+C 关闭`;
+  const where = inTmux ? `tmux session ${ATTACH_SESSION}` : `outside tmux, pid ${windowState.pid}: press Ctrl+C in its terminal to stop`;
   if (windowState.expiresAt != null) {
-    return `连接窗口开着（${where}），到 ${fmtTime(windowState.expiresAt)} 自动关闭（还剩 ${fmtLeft(windowState.expiresAt - context.now())}）`;
+    return `Attach window is running (${where}), auto-closing at ${fmtTime(windowState.expiresAt)} (${fmtLeft(windowState.expiresAt - context.now())} left)`;
   }
-  return `连接窗口开着（${where}）`;
+  return `Attach window is running (${where})`;
 }
 
-/** 连接窗口自己的退出码落盘位置；device.sh up 拉起时注入给 attach.cjs */
+/** Exit code file path for the attach window itself; injected into attach.cjs by device.sh up. */
 function attachExitFile(context) {
   return attach.exitCodePath(ATTACH_SESSION, context.home);
 }
@@ -637,24 +637,24 @@ async function waitWindowUp(context, config, before, hours, dirs) {
   const deadline = context.now() + context.upWaitMs;
   for (;;) {
     const windowState = readWindow(context);
-    // attach 认证通过才写状态文件：文件是这次开的（不是开之前就在的那份）、进程活着、设备对得上，才算窗口真的开了
+    // attach writes the state file only after auth succeeds: require a fresh file from this launch, live pid, and matching deviceId.
     const fresh = windowState && (!before || windowState.pid !== before.pid || windowState.startedAt !== before.startedAt);
     if (windowOpen(windowState) && fresh && windowState.deviceId === config.deviceId) {
       if (hours != null && windowState.expiresAt != null) {
-        context.out(`连接窗口已打开（tmux 会话 ${ATTACH_SESSION}），到 ${fmtTime(windowState.expiresAt)} 自动关闭（--max-hours ${hours}）`);
+        context.out(`Attach window opened (tmux session ${ATTACH_SESSION}), auto-closing at ${fmtTime(windowState.expiresAt)} (--max-hours ${hours})`);
       } else {
-        context.out(`连接窗口已打开（tmux 会话 ${ATTACH_SESSION}）`);
+        context.out(`Attach window opened (tmux session ${ATTACH_SESSION})`);
       }
-      if (dirs.length) context.out(`  窗口拿到会话列表后在 tmux 里拉起：${dirs.map((dateValue) => tilde(context, dateValue)).join("  ")}（${hint(context, "sessions")} 查看）`);
-      context.out(`  看状态：tmux attach -t ${ATTACH_SESSION}（Ctrl+B 再按 D 离开，窗口不关）`);
-      context.out(`  关闭：${hint(context, "down")}`);
+      if (dirs.length) context.out(`  Will launch in tmux after receiving the session list: ${dirs.map((dateValue) => tilde(context, dateValue)).join("  ")} (check with ${hint(context, "sessions")})`);
+      context.out(`  Inspect: tmux attach -t ${ATTACH_SESSION} (press Ctrl+B then D to detach without closing)`);
+      context.out(`  Stop: ${hint(context, "down")}`);
       return 0;
     }
     const panes = sessionPanes(context, ATTACH_SESSION);
     if (!panes) {
-      // 会话已经整个收掉时窗格字段也没了：读 attach 自己的落盘码再报
+      // Once the whole session is gone, pane fields vanish too: read attach's persisted exit code before reporting.
       const code = attach.readExitCode(ATTACH_SESSION, context.home);
-      context.err(`连接窗口刚开就退出了${code == null ? "" : `（退出码 ${code}）`}。在前台跑一次看原因：${tilde(context, path.join(context.kit, "deploy", "attach.sh"))}`);
+      context.err(`Attach window exited right after starting${code == null ? "" : ` (exit code ${code})`}. Run it in the foreground to see why: ${tilde(context, path.join(context.kit, "deploy", "attach.sh"))}`);
       removeQuiet(attachExitFile(context));
       return 1;
     }
@@ -662,16 +662,16 @@ async function waitWindowUp(context, config, before, hours, dirs) {
     if (dead) {
       const lines = capturePane(context, ATTACH_SESSION);
       runTmux(context, ["kill-session", "-t", "=" + ATTACH_SESSION]);
-      // 窗格字段优先；tmux 3.4 丢字段时读 attach 自己落盘的退出码
+      // Prefer pane exit status; fall back to attach's persisted exit code when tmux 3.4 drops it.
       const code = dead.status == null ? attach.readExitCode(ATTACH_SESSION, context.home) : dead.status;
-      context.err(`连接窗口退出了（退出码 ${code == null ? "?" : code}）：`);
+      context.err(`Attach window exited (exit code ${code == null ? "?" : code}):`);
       for (const line of lines) context.err("  " + line);
       removeQuiet(attachExitFile(context));
       return 1;
     }
     if (context.now() >= deadline) {
-      context.err(`连接窗口在 tmux 里跑着，但 ${Math.round(context.upWaitMs / 1000)} 秒内没连上 relay（${config.relay}），它会一直重连。`);
-      context.err(`  看状态：tmux attach -t ${ATTACH_SESSION}；relay 体检：${hint(context, "doctor")}`);
+      context.err(`Attach window is running in tmux, but did not connect to the relay (${config.relay}) within ${Math.round(context.upWaitMs / 1000)}s; it will keep retrying.`);
+      context.err(`  Inspect: tmux attach -t ${ATTACH_SESSION}; relay check: ${hint(context, "doctor")}`);
       return 1;
     }
     await context.sleep(100);
@@ -682,53 +682,53 @@ async function cmdUp(context, options = {}) {
   if (blockRoot(context)) return 2;
   const { config } = settings(context);
   if (!config.deviceId || !config.relay || (!config.deviceToken && !config.token && !deviceKeysOf(context))) {
-    context.err(`还没配对：网页「设备」→「添加设备」拿配对码，然后 ${hint(context, "pair XXXX-XXXX")}`);
+    context.err(`Not paired yet: web UI Devices -> Add device to get a pairing code, then run ${hint(context, "pair XXXX-XXXX")}`);
     return 1;
   }
   let hours = DEFAULT_HOURS;
   if (options.maxHours != null) {
     hours = Number(options.maxHours);
     if (!Number.isFinite(hours) || hours <= 0) {
-      context.err("--max-hours 需要正数（小时）");
+      context.err("--max-hours requires a positive number (hours)");
       return 2;
     }
   }
   const dirs = [];
   for (const dateValue of options.dirs || []) {
-    // attach 在套件目录里跑：相对路径要按调用方的目录解开
+    // attach runs inside the kit dir: resolve relative paths against the caller's cwd.
     const abs = path.resolve(context.cwd, dateValue);
     if (/[\0\r\n]/.test(abs) || !isDir(abs)) {
-      context.err("目录不存在：" + abs);
+      context.err("Directory does not exist: " + abs);
       return 2;
     }
     dirs.push(abs);
   }
   const tmuxInfo = tmuxVersion(context);
   if (!tmuxInfo) {
-    context.err("找不到 tmux：" + attach.tmuxInstallHint("darwin"));
+    context.err("tmux not found: " + attach.tmuxInstallHint("darwin"));
     return 1;
   }
   if (hasSession(context, ATTACH_SESSION)) {
     const panes = sessionPanes(context, ATTACH_SESSION) || [];
     if (panes.length && panes.every((targetPath) => targetPath.dead)) {
-      // 上次 up 失败留下的现场（等待期间被 Ctrl+C 打断，没来得及收）：收掉重开
+      // Leftover session from a previous failed up (e.g., interrupted by Ctrl+C during wait): clean up and restart.
       runTmux(context, ["kill-session", "-t", "=" + ATTACH_SESSION]);
       removeQuiet(attachExitFile(context));
     } else {
       context.out(describeWindow(context, readWindow(context), true));
-      if (dirs.length) context.out(`窗口已经开着，目录参数没用上：用 ${hint(context, "start <目录>")} 起 pi，或在网页上新建`);
+      if (dirs.length) context.out(`Attach window is already running, so directory arguments were ignored: use ${hint(context, "start <dir>")} to start pi, or create one in the web UI`);
       return 0;
     }
   }
   const before = readWindow(context);
   if (windowOpen(before)) {
-    // 别处（前台终端）开着的窗口：再开一个会把它顶下线，让用户自己决定
-    context.err(`${describeWindow(context, before, false)}。先关掉它再 up`);
+    // Window running elsewhere (e.g., foreground terminal): starting another would kick it offline, so let the user decide.
+    context.err(`${describeWindow(context, before, false)}. Stop it before running up`);
     return 1;
   }
   const ext = extensionState(context);
   if (!ext.synced) context.out("[warn] " + ext.text);
-  // 窗口自己的退出码也落盘：tmux 3.4 丢 #{pane_dead_status} 时还能报出真实原因
+  // Persist the attach window's own exit code so the real reason is still available when tmux 3.4 drops #{pane_dead_status}.
   const exitFile = attachExitFile(context);
   removeQuiet(exitFile);
   // The window runs under the supervisor loop: attach may ask for a
@@ -743,11 +743,11 @@ async function cmdUp(context, options = {}) {
     "/bin/sh", context.superviseSh,
     context.nodeBin, context.attachCjs, ...remoteFlag, ...maxHoursArgs, ...dirs,
   ].map(tmuxArg);
-  // 窗口当场失败（令牌被撤销、缺配置）时窗格留着，下面把原因抓出来再收掉
+  // Keep the pane alive on immediate failure (e.g., revoked token or missing config) so we can capture the output before closing.
   if (tmuxInfo.keepFailed) tmuxArgs.push(";", "set-option", "-w", "-t", `=${ATTACH_SESSION}:`, "remain-on-exit", "failed");
   const result = runTmux(context, tmuxArgs);
   if (result.status !== 0) {
-    context.err("tmux 没能开会话：" + (result.stderr || "退出码 " + result.status));
+    context.err("tmux failed to start session: " + (result.stderr || "exit code " + result.status));
     return 1;
   }
   return waitWindowUp(context, config, before, hours, dirs);
@@ -757,23 +757,23 @@ async function cmdDown(context) {
   if (!hasSession(context, ATTACH_SESSION)) {
     const windowState = readWindow(context);
     if (windowState && windowState.alive) {
-      context.err(`连接窗口不是 device.sh 开的（pid ${windowState.pid}）：到它的终端里 Ctrl+C，或 kill ${windowState.pid}`);
+      context.err(`Attach window was not started by device.sh (pid ${windowState.pid}): press Ctrl+C in its terminal, or run kill ${windowState.pid}`);
       return 1;
     }
     if (windowState) {
       removeQuiet(context.stateFile);
       removeQuiet(attachExitFile(context));
-      context.out("清掉了上次残留的窗口状态文件");
+      context.out("Removed stale attach window state file from a previous run");
     } else {
       removeQuiet(attachExitFile(context));
     }
-    context.out("连接窗口没有在运行");
+    context.out("Attach window is not running");
     return 0;
   }
-  // kill-session 给窗格进程发 SIGHUP：attach 照 Ctrl+C 的路子收尾（删状态文件、断开）
+  // kill-session sends SIGHUP to the pane process so attach shuts down cleanly like Ctrl+C (removing state file and disconnecting).
   const result = runTmux(context, ["kill-session", "-t", "=" + ATTACH_SESSION]);
   if (result.status !== 0 && hasSession(context, ATTACH_SESSION)) {
-    context.err("tmux 关不掉会话：" + (result.stderr || "退出码 " + result.status));
+    context.err("tmux failed to kill session: " + (result.stderr || "exit code " + result.status));
     return 1;
   }
   const deadline = context.now() + context.downWaitMs;
@@ -783,44 +783,44 @@ async function cmdDown(context) {
     windowState = readWindow(context);
   }
   if (windowState && windowState.alive) {
-    context.err(`窗口进程 ${windowState.pid} 还没退出：kill ${windowState.pid}`);
+    context.err(`Attach window process ${windowState.pid} has not exited yet: kill ${windowState.pid}`);
     return 1;
   }
   if (windowState) removeQuiet(context.stateFile);
   removeQuiet(attachExitFile(context));
-  context.out("连接窗口已关闭：扩展随即断开 relay，已经拉起的 pi 照常运行（" + hint(context, "sessions") + " 查看）");
+  context.out("Attach window stopped: extensions will disconnect from the relay, while already-running pi sessions stay up (check with " + hint(context, "sessions") + ")");
   return 0;
 }
 
 function cmdStart(context, options = {}) {
   if (blockRoot(context)) return 2;
   if (!options.dir) {
-    context.err("用法：" + hint(context, "start <目录> [--session <会话 id 或文件>]"));
+    context.err("Usage: " + hint(context, "start <dir> [--session <session-id-or-file>]"));
     return 2;
   }
   const abs = path.resolve(context.cwd, options.dir);
   if (/[\0\r\n]/.test(abs) || !isDir(abs)) {
-    context.err("目录不存在：" + abs);
+    context.err("Directory does not exist: " + abs);
     return 2;
   }
   if (options.session != null && (!String(options.session).trim() || /[\0\r\n]/.test(options.session))) {
-    context.err("--session 需要会话 id 或会话文件路径");
+    context.err("--session requires a session id or session file path");
     return 2;
   }
   const tmuxInfo = tmuxVersion(context);
   if (!tmuxInfo) {
-    context.err("找不到 tmux：" + attach.tmuxInstallHint("darwin"));
+    context.err("tmux not found: " + attach.tmuxInstallHint("darwin"));
     return 1;
   }
   if (!fs.existsSync(context.startPi)) {
-    context.err("套件里没有 " + context.startPi);
+    context.err("Kit is missing " + context.startPi);
     return 1;
   }
   let cwd = abs;
   try {
     cwd = fs.realpathSync.native(abs);
   } catch {}
-  // 和网页拉起同一个形状（attach.cjs 的 tmux 规则）：会话名、参数转义、失败留现场都一样
+  // Same shape as web-launched sessions (attach.cjs tmux rules): identical session naming, arg escaping, and remain-on-exit behavior.
   const spec = attach.buildSpawnSpec({
     cwd,
     sessionPath: options.session ? String(options.session).trim() : null,
@@ -828,7 +828,7 @@ function cmdStart(context, options = {}) {
     platform: context.platform,
     launcher: "tmux",
     keepFailed: tmuxInfo.keepFailed,
-    // 和网页拉起同一契约：start-pi.sh 把退出码落盘，sessions / clean 读不到窗格字段时回落
+    // Same contract as web-launched sessions: start-pi.sh persists the exit code for sessions/clean fallback when pane fields are missing.
     exitHome: context.home,
     // Same propagation contract as attach-launched pi: the pane gets the kit
     // .env's resolved config, not whatever env the tmux server happened to have.
@@ -837,30 +837,30 @@ function cmdStart(context, options = {}) {
   const name = spec.tmuxSession;
   const result = runTmux(context, spec.args);
   if (result.status !== 0) {
-    context.err("tmux 没能开会话：" + (result.stderr || "退出码 " + result.status));
+    context.err("tmux failed to start session: " + (result.stderr || "exit code " + result.status));
     return 1;
   }
-  context.out(`已在 tmux 会话 ${name} 里起 pi：tmux attach -t ${name}`);
+  context.out(`Started pi in tmux session ${name}: tmux attach -t ${name}`);
   const { config } = settings(context);
-  if (!attach.cwdAllowed(cwd, config.projects, context.platform)) context.out("[warn] 这个目录不在 PI_REMOTE_PROJECTS 里：网页上看得到这份 pi，但不能从网页重新拉起它");
-  if (!windowOpen(readWindow(context))) context.out(`[warn] 连接窗口没开：这份 pi 不会出现在网页上，${hint(context, "up")} 之后才连 relay`);
+  if (!attach.cwdAllowed(cwd, config.projects, context.platform)) context.out("[warn] This directory is not in PI_REMOTE_PROJECTS: the session is visible in the web UI, but cannot be relaunched from it");
+  if (!windowOpen(readWindow(context))) context.out(`[warn] Attach window is not running: this pi will not appear in the web UI until you run ${hint(context, "up")}`);
   return 0;
 }
 
 function sessionLine(context, sessionRow) {
-  const state = sessionRow.dead ? `已退出（退出码 ${sessionRow.status == null ? "?" : sessionRow.status}）` : "运行中";
+  const state = sessionRow.dead ? `exited (exit code ${sessionRow.status == null ? "?" : sessionRow.status})` : "running";
   return `  ${sessionRow.name}  ${tilde(context, sessionRow.cwd)}  ${state}`;
 }
 
 function cmdSessions(context) {
   const list = piSessions(context);
   if (!list.length) {
-    context.out("没有 pi 的 tmux 会话");
+    context.out("No pi tmux sessions");
     return 0;
   }
-  context.out("pi 会话（tmux attach -t <名字> 进去，Ctrl+B 再按 D 离开）：");
+  context.out("pi sessions (tmux attach -t <name> to enter; press Ctrl+B then D to detach):");
   for (const sessionRow of list) context.out(sessionLine(context, sessionRow));
-  if (list.some((sessionRow) => sessionRow.dead)) context.out(`已退出的会话留着现场，看完用 ${hint(context, "clean")} 收掉`);
+  if (list.some((sessionRow) => sessionRow.dead)) context.out(`Exited sessions are kept for inspection; clean them up with ${hint(context, "clean")}`);
   return 0;
 }
 
@@ -870,27 +870,27 @@ function cmdClean(context) {
     runTmux(context, ["kill-session", "-t", "=" + sessionRow.name]);
     attach.removeExitCode(sessionRow.name, context.home);
   }
-  context.out(dead.length ? `收掉了 ${dead.length} 个已退出的 pi 会话：${dead.map((sessionRow) => sessionRow.name).join(" ")}` : "没有已退出的 pi 会话");
+  context.out(dead.length ? `Removed ${dead.length} exited pi session(s): ${dead.map((sessionRow) => sessionRow.name).join(" ")}` : "No exited pi sessions");
   return 0;
 }
 
 async function cmdStatus(context) {
   const { config } = settings(context);
   context.out(describeWindow(context, readWindow(context), hasSession(context, ATTACH_SESSION)));
-  const who = config.deviceId ? `${config.deviceName}（${config.deviceId}）` : `${config.deviceName}（没有设备编号）`;
-  context.out(`设备：${who} · ${config.deviceToken || deviceKeysOf(context) ? "已配对" : "未配对"}`);
+  const who = config.deviceId ? `${config.deviceName} (${config.deviceId})` : `${config.deviceName} (no device ID)`;
+  context.out(`Device: ${who} | ${config.deviceToken || deviceKeysOf(context) ? "paired" : "unpaired"}`);
   const relay = config.relay || LOOPBACK_RELAY;
   const health = await relayHealth(context, relay);
   if (health.ok && health.data) {
     const dateValue = health.data;
-    context.out(`relay：${relay} · proto ${dateValue.proto} · ${dateValue.version || "?"} · 在线设备 ${dateValue.devices ? dateValue.devices.online : "?"} · 在线会话 ${dateValue.rooms ? dateValue.rooms.online : "?"}`);
+    context.out(`Relay: ${relay} | proto ${dateValue.proto} | ${dateValue.version || "?"} | online devices ${dateValue.devices ? dateValue.devices.online : "?"} | online sessions ${dateValue.rooms ? dateValue.rooms.online : "?"}`);
   } else {
-    context.out(`relay：${relay} · 健康检查失败（${health.error}）`);
+    context.out(`Relay: ${relay} | health check failed (${health.error})`);
   }
   const list = piSessions(context);
-  if (!list.length) context.out("pi 会话：无");
+  if (!list.length) context.out("pi sessions: none");
   else {
-    context.out("pi 会话：");
+    context.out("pi sessions:");
     for (const sessionRow of list) context.out(sessionLine(context, sessionRow));
   }
   return 0;
@@ -907,76 +907,76 @@ async function cmdDoctor(context) {
   const { config, pick } = settings(context);
 
   if (context.uid === 0) {
-    if (String(pick("PI_REMOTE_ALLOW_ROOT")) === "1") warn("以 root 运行（PI_REMOTE_ALLOW_ROOT=1）：网页能让 pi 以 root 执行命令");
-    else fail("以 root 运行：不要用 root 跑 pi");
-  } else ok(`运行用户 ${context.user || "uid " + context.uid}`);
+    if (String(pick("PI_REMOTE_ALLOW_ROOT")) === "1") warn("Running as root (PI_REMOTE_ALLOW_ROOT=1): the web UI can let pi run commands as root");
+    else fail("Running as root: do not run pi as root");
+  } else ok(`User: ${context.user || "uid " + context.uid}`);
 
   if (nodeVersionOk()) ok(`node ${process.versions.node}`);
-  else fail(`node ${process.versions.node} 太旧：要 ≥ ${MIN_NODE.join(".")}（扩展用内置 WebSocket）`);
+  else fail(`node ${process.versions.node} is too old: requires >= ${MIN_NODE.join(".")} (extension uses built-in WebSocket)`);
 
   const tmuxInfo = tmuxVersion(context);
-  if (!tmuxInfo) fail("找不到 tmux：" + attach.tmuxInstallHint("darwin"));
-  else if (!tmuxInfo.keepFailed) warn(`${tmuxInfo.text}：低于 3.2，pi 启动失败时 tmux 不保留现场`);
+  if (!tmuxInfo) fail("tmux not found: " + attach.tmuxInstallHint("darwin"));
+  else if (!tmuxInfo.keepFailed) warn(`${tmuxInfo.text}: older than 3.2, so tmux cannot keep panes open when pi fails to start`);
   else ok(tmuxInfo.text);
 
   const pinned = pick("PI_REMOTE_PI_BIN");
   const pi = findPi(context, pinned);
-  if (!pi) fail("找不到 pi：npm i -g --prefix ~/.local @earendil-works/pi-coding-agent，再 " + hint(context, "init"));
+  if (!pi) fail("pi not found: npm i -g --prefix ~/.local @earendil-works/pi-coding-agent, then run " + hint(context, "init"));
   else if (!pi.ok) {
-    // 写错路径和没有执行位是两种排障：一律说「不可执行」会让人以为是权限问题
-    const reason = fs.existsSync(pi.path) ? "没有可执行权限（或不是可执行文件）" : "路径不存在";
+    // Distinguish a missing path from missing exec permission so users do not chase the wrong fix.
+    const reason = fs.existsSync(pi.path) ? "is not executable (missing +x permission or not an executable file)" : "path does not exist";
     fail(`PI_REMOTE_PI_BIN=${pi.path} ${reason}`);
   }
   else {
     const valueText = spawnSync(pi.path, ["--version"], { encoding: "utf8", timeout: 20000, env: { ...context.env, PI_OFFLINE: "1" } });
     const ver = String(valueText.stdout || "").trim().split("\n")[0];
-    if (valueText.status === 0 && ver) ok(`pi ${ver}（${tilde(context, pi.path)}）`);
-    else warn(`pi 在 ${tilde(context, pi.path)}，但 pi --version 没有正常返回`);
-    if (!pinned && pi.from !== "PATH") warn(`pi 不在 PATH 里：${hint(context, "init")} 会把它写进 PI_REMOTE_PI_BIN`);
+    if (valueText.status === 0 && ver) ok(`pi ${ver} (${tilde(context, pi.path)})`);
+    else warn(`pi exists at ${tilde(context, pi.path)}, but pi --version did not exit cleanly`);
+    if (!pinned && pi.from !== "PATH") warn(`pi is not in PATH: ${hint(context, "init")} will record it in PI_REMOTE_PI_BIN`);
   }
 
   try {
     require.resolve("ws", { paths: [path.join(context.kit, "deploy")] });
-    ok("依赖 ws 已装");
+    ok("Dependency ws is installed");
   } catch {
-    fail(`缺依赖 ws：cd ${tilde(context, context.kit)} && npm ci --omit=dev`);
+    fail(`Missing dependency ws: cd ${tilde(context, context.kit)} && npm ci --omit=dev`);
   }
 
-  if (!fs.existsSync(context.envPath)) fail(`没有 ${tilde(context, context.envPath)}：${hint(context, "init --projects <目录>")}`);
+  if (!fs.existsSync(context.envPath)) fail(`Missing ${tilde(context, context.envPath)}: run ${hint(context, "init --projects <dir>")}`);
   else {
     const mode = fs.statSync(context.envPath).mode & 0o777;
-    if (mode & 0o077) warn(`.env 权限 ${mode.toString(8)}：里面有设备令牌，chmod 600 ${tilde(context, context.envPath)}`);
-    else ok(".env 权限 600");
+    if (mode & 0o077) warn(`.env mode is ${mode.toString(8)}: it contains device tokens, run chmod 600 ${tilde(context, context.envPath)}`);
+    else ok(".env mode 600");
     let host = "";
     try {
       host = new URL(config.relay).hostname;
     } catch {}
-    if (!config.relay) fail("PI_REMOTE_RELAY 没配");
-    else if (!validRelay(config.relay) || !host) fail(`PI_REMOTE_RELAY 不对：${config.relay}`);
-    else if (host === "127.0.0.1" || host === "localhost" || host === "::1" || host === "[::1]") ok(`relay ${config.relay}（回环，令牌不出本机）`);
+    if (!config.relay) fail("PI_REMOTE_RELAY is not configured");
+    else if (!validRelay(config.relay) || !host) fail(`Invalid PI_REMOTE_RELAY: ${config.relay}`);
+    else if (host === "127.0.0.1" || host === "localhost" || host === "::1" || host === "[::1]") ok(`relay ${config.relay} (loopback; token stays local)`);
     else ok(`relay ${config.relay}`);
-    if (!config.projects.length) warn(`PI_REMOTE_PROJECTS 是空的：网页上不能新建会话（${hint(context, "init --projects <目录>")}）`);
+    if (!config.projects.length) warn(`PI_REMOTE_PROJECTS is empty: cannot create sessions from web UI (${hint(context, "init --projects <dir>")})`);
     else {
       const missing = config.projects.filter((targetPath) => !isDir(targetPath));
-      if (missing.length) warn("白名单里这些目录不存在：" + missing.map(displayPathOf).join(" "));
-      else ok(`白名单 ${config.projects.length} 个目录`);
+      if (missing.length) warn("These allowlist directories do not exist: " + missing.map(displayPathOf).join(" "));
+      else ok(`Allowlist: ${config.projects.length} director${config.projects.length === 1 ? "y" : "ies"}`);
     }
   }
 
   let paired = false;
   let pairKind = "";
   const devKeys = deviceKeysOf(context);
-  // 与 probeAuth 同优先级：有可用设备身份钥时先走身份钥，再回落设备令牌
+  // Same priority as probeAuth: prefer device identity key when available, otherwise fall back to device token.
   if (config.deviceId && devKeys) {
     paired = true;
     pairKind = "key";
-    ok(`已配对（身份钥）：设备 ${config.deviceId} · 指纹 ${attach.formatFingerprint(attach.keyFingerprint(devKeys.sign.pub))}`);
+    ok(`Paired (identity key): device ${config.deviceId} | fingerprint ${attach.formatFingerprint(attach.keyFingerprint(devKeys.sign.pub))}`);
   } else if (config.deviceId && config.deviceToken) {
     paired = true;
     pairKind = "token";
-    ok(`已配对：设备 ${config.deviceId}`);
-  } else if (config.deviceId && config.token) warn("只有共享令牌（PI_REMOTE_TOKEN），没配对：网页「添加设备」后 " + hint(context, "pair XXXX-XXXX"));
-  else fail("还没配对：网页「设备」→「添加设备」拿配对码，然后 " + hint(context, "pair XXXX-XXXX"));
+    ok(`Paired: device ${config.deviceId}`);
+  } else if (config.deviceId && config.token) warn("Only shared token (PI_REMOTE_TOKEN) is set, not paired: add the device in the web UI, then run " + hint(context, "pair XXXX-XXXX"));
+  else fail("Not paired yet: web UI Devices -> Add device to get a pairing code, then run " + hint(context, "pair XXXX-XXXX"));
 
   const ext = extensionState(context);
   if (ext.synced) ok(ext.text);
@@ -985,51 +985,51 @@ async function cmdDoctor(context) {
   const relay = config.relay || LOOPBACK_RELAY;
   const health = await relayHealth(context, relay);
   if (health.ok && health.data) {
-    if (Number(health.data.proto) >= 4) ok(`relay 健康（proto ${health.data.proto}，${health.data.version || "?"}）`);
-    else fail(`relay 协议版本 ${health.data.proto}：设备令牌要 v4 relay`);
-  } else fail(`relay 健康检查失败：${health.url || relay}（${health.error}）`);
+    if (Number(health.data.proto) >= 4) ok(`relay healthy (proto ${health.data.proto}, ${health.data.version || "?"})`);
+    else fail(`relay protocol version ${health.data.proto}: device tokens require a v4 relay`);
+  } else fail(`relay health check failed: ${health.url || relay} (${health.error})`);
 
   if (paired && health.ok) {
     const tokenText = await probeAuth(context, config);
-    if (tokenText.ok && tokenText.auth === pairKind) ok(pairKind === "key" ? "设备身份钥有效" : "设备令牌有效");
-    else if (tokenText.ok) warn(`relay 按 ${tokenText.auth || "旧"} 方式认了这台设备，不是${pairKind === "key" ? "身份钥" : "设备令牌"}`);
-    else if (tokenText.code === "device_revoked") fail("这台设备在网页上被撤销了：重新配对（" + hint(context, "pair XXXX-XXXX") + "）");
-    else fail(`${pairKind === "key" ? "设备身份钥" : "设备令牌"}没通过（${tokenText.code}${tokenText.error ? "：" + tokenText.error : ""}）：重新配对`);
+    if (tokenText.ok && tokenText.auth === pairKind) ok(pairKind === "key" ? "Device identity key is valid" : "Device token is valid");
+    else if (tokenText.ok) warn(`Relay accepted this device using ${tokenText.auth || "legacy"} auth instead of ${pairKind === "key" ? "identity key" : "device token"}`);
+    else if (tokenText.code === "device_revoked") fail("This device was revoked in the web UI: re-pair (" + hint(context, "pair XXXX-XXXX") + ")");
+    else fail(`${pairKind === "key" ? "Device identity key" : "Device token"} failed (${tokenText.code}${tokenText.error ? ": " + tokenText.error : ""}): re-pair`);
   }
 
   const windowState = readWindow(context);
   const text = describeWindow(context, windowState, tmuxInfo ? hasSession(context, ATTACH_SESSION) : false);
   if (windowOpen(windowState)) ok(text);
-  else warn(`${text}：${hint(context, "up")}`);
+  else warn(`${text}: ${hint(context, "up")}`);
 
-  // macOS 的 tmux 一般装在 brew 里，locale 很少出问题；但如果用户切了 tmux，同样需要检查
+  // On macOS, tmux is typically installed via Homebrew and locales rarely break; still check in case the user switched tmux builds.
   if (tmuxInfo) {
     const locale = attach.currentLocale(context.env);
-    if (attach.localeIsUtf8(locale)) ok(`语言环境 ${locale}`);
+    if (attach.localeIsUtf8(locale)) ok(`Locale: ${locale}`);
     else {
       const injected = tmuxLocale(context);
-      if (injected) warn(`语言环境 ${locale || "未设置"}：tmux 调用已注入 ${injected}（tmux 3.4 在非 UTF-8 下会净化制表符）`);
-      else warn(`语言环境 ${locale || "未设置"}：本机没有可用的 UTF-8 locale，tmux 输出按兼容格式解析（中文可能乱码）；建议 export LANG=en_US.UTF-8`);
+      if (injected) warn(`Locale ${locale || "unset"}: injected ${injected} for tmux calls (tmux 3.4 sanitizes tabs under non-UTF-8 locales)`);
+      else warn(`Locale ${locale || "unset"}: no UTF-8 locale available; using fallback tmux output parser (non-ASCII text may be garbled); consider export LANG=en_US.UTF-8`);
     }
   }
 
-  context.out(fails ? `${fails} 项要处理` : "全部通过");
+  context.out(fails ? `${fails} check(s) need attention` : "All checks passed");
   return fails ? 1 : 0;
 }
 
 function cmdLogs(context, options = {}) {
   const countValue = options.lines == null ? 40 : Number(options.lines);
   if (!Number.isInteger(countValue) || countValue <= 0) {
-    context.err("-n 需要正整数");
+    context.err("-n requires a positive integer");
     return 2;
   }
-  // start-pi.sh 把 .env 导出给 pi：扩展日志的位置以 .env 为准
+  // start-pi.sh exports .env to pi: honor PI_REMOTE_LOG from .env first.
   const file = settings(context).pick("PI_REMOTE_LOG") || context.logFile;
   let text;
   try {
     text = fs.readFileSync(file, "utf8");
   } catch {
-    context.out(`还没有扩展日志（${tilde(context, file)}）：pi 在连接窗口里跑起来后才有`);
+    context.out(`No extension log yet (${tilde(context, file)}): created once pi runs inside the attach window`);
     return 0;
   }
   const lines = text.split("\n");
@@ -1038,7 +1038,7 @@ function cmdLogs(context, options = {}) {
   return 0;
 }
 
-/* ---------- macOS launchd（开机登录后自动常驻） ---------- */
+/* ---------- macOS launchd (start automatically after login) ---------- */
 
 function xmlEscape(value) {
   return String(value == null ? "" : value)
@@ -1057,14 +1057,14 @@ function isValidAgentLabel(label) {
 }
 
 /**
- * LaunchAgent plist 路径：接受 context 对象或 home 路径字符串。
- * 优先取 context.launchAgentsDir（测试可重定向到临时目录，绝不碰真实 ~/Library/LaunchAgents）。
+ * LaunchAgent plist path: accepts a context object or a home path string.
+ * Prefers context.launchAgentsDir so tests can redirect to a temp dir and never touch ~/Library/LaunchAgents.
  */
 function launchAgentPath(homeOrContext, label) {
   const isCtx = homeOrContext && typeof homeOrContext === "object";
   const resolvedLabel = String(label != null ? label : (isCtx && homeOrContext.agentLabel) || DEFAULT_AGENT_LABEL).trim();
   if (!isValidAgentLabel(resolvedLabel)) {
-    throw new UsageError(`--label 不合法（只允许字母、数字和 . _ -，且不能含 ..）：${resolvedLabel}`);
+    throw new UsageError(`Invalid --label (only letters, digits, ., _, - allowed; must not contain ..): ${resolvedLabel}`);
   }
   const dir = isCtx
     ? homeOrContext.launchAgentsDir || path.join(homeOrContext.home || os.homedir(), "Library", "LaunchAgents")
@@ -1072,7 +1072,7 @@ function launchAgentPath(homeOrContext, label) {
   return path.join(dir, `${resolvedLabel}.plist`);
 }
 
-/** 给 launchd 拼一份包含当前 node、nvm、Homebrew、用户本地 bin 与系统路径的 PATH */
+/** Build a PATH for launchd containing current node, nvm, Homebrew, user local bins, and system paths. */
 function buildAgentPathEnv(home, environ = process.env, nodeBin = "") {
   const dirs = [];
   const add = (dir) => {
@@ -1095,19 +1095,19 @@ function buildAgentPathEnv(home, environ = process.env, nodeBin = "") {
 }
 
 /**
- * 生成 macOS LaunchAgent plist XML：
- *   - RunAtLoad = true（登录后执行一次 device.sh up --max-hours <hours>，tmux 会话接管常驻与监督重启）
- *   - 不设 KeepAlive（device.sh up 拉起 tmux 后即退出 0，KeepAlive 会导致 launchd 反复重跑）
- *   - 所有路径与环境变量均经 XML 转义
+ * Generate macOS LaunchAgent plist XML:
+ *   - RunAtLoad = true (runs device.sh up --max-hours <hours> once after login; tmux owns persistence and supervised restarts)
+ *   - KeepAlive omitted (device.sh up exits 0 after launching tmux, so KeepAlive would cause launchd to re-run it repeatedly)
+ *   - All paths and environment values are XML-escaped
  */
 function buildLaunchAgentPlist(options = {}) {
   const label = String(options.label || DEFAULT_AGENT_LABEL).trim();
   if (!isValidAgentLabel(label)) {
-    throw new UsageError(`--label 不合法（只允许字母、数字和 . _ -，且不能含 ..）：${label}`);
+    throw new UsageError(`Invalid --label (only letters, digits, ., _, - allowed; must not contain ..): ${label}`);
   }
   const hours = options.hours == null ? DEFAULT_AGENT_HOURS : Number(options.hours);
   if (!Number.isFinite(hours) || hours <= 0) {
-    throw new UsageError("--hours 需要正数（小时）");
+    throw new UsageError("--hours requires a positive number (hours)");
   }
   const home = String(options.home || os.homedir());
   const env = options.env || process.env;
@@ -1181,35 +1181,35 @@ function runLaunchctl(context, argv) {
 function cmdInstallAgent(context, options = {}) {
   if (blockRoot(context)) return 2;
   if (context.platform !== "darwin") {
-    context.err("install-agent 仅支持 macOS（launchd）");
+    context.err("install-agent is only supported on macOS (launchd)");
     return 1;
   }
   const label = String(options.label != null ? options.label : context.agentLabel || DEFAULT_AGENT_LABEL).trim();
   if (!isValidAgentLabel(label)) {
-    context.err(`--label 不合法（只允许字母、数字和 . _ -，且不能含 ..）：${label}`);
+    context.err(`Invalid --label (only letters, digits, ., _, - allowed; must not contain ..): ${label}`);
     return 2;
   }
   const hours = options.hours == null ? DEFAULT_AGENT_HOURS : Number(options.hours);
   if (!Number.isFinite(hours) || hours <= 0) {
-    context.err("--hours 需要正数（小时）");
+    context.err("--hours requires a positive number (hours)");
     return 2;
   }
   if (!fs.existsSync(context.envPath)) {
-    context.err(`缺少 ${tilde(context, context.envPath)}：先运行 ${hint(context, "init --projects <目录>")} 并 ${hint(context, "pair XXXX-XXXX")}`);
+    context.err(`Missing ${tilde(context, context.envPath)}: first run ${hint(context, "init --projects <dir>")} and ${hint(context, "pair XXXX-XXXX")}`);
     return 1;
   }
   const { config } = settings(context);
   if (!config.deviceId || !config.relay || (!config.deviceToken && !config.token && !deviceKeysOf(context))) {
-    context.err(`还没配对：网页「设备」→「添加设备」拿配对码，然后 ${hint(context, "pair XXXX-XXXX")}`);
+    context.err(`Not paired yet: web UI Devices -> Add device to get a pairing code, then run ${hint(context, "pair XXXX-XXXX")}`);
     return 1;
   }
   const tmuxInfo = tmuxVersion(context);
   if (!tmuxInfo) {
-    context.err("找不到 tmux：" + attach.tmuxInstallHint("darwin"));
+    context.err("tmux not found: " + attach.tmuxInstallHint("darwin"));
     return 1;
   }
   if (!fs.existsSync(context.deviceSh)) {
-    context.err("套件里没有 " + context.deviceSh);
+    context.err("Kit is missing " + context.deviceSh);
     return 1;
   }
 
@@ -1238,88 +1238,88 @@ function cmdInstallAgent(context, options = {}) {
     fs.renameSync(tempPath, plistPath);
   } catch (error) {
     removeQuiet(tempPath);
-    context.err("写入 plist 失败：" + (error && error.message ? error.message : String(error)));
+    context.err("Failed to write plist: " + (error && error.message ? error.message : String(error)));
     return 1;
   }
 
   const domain = launchctlDomain(context);
-  // 先卸载旧实例（未加载时 bootout 返回非 0 属正常，直接忽略）
+  // Unload any prior instance first (non-zero bootout when not loaded is normal; ignore it).
   const outRes = runLaunchctl(context, ["bootout", `${domain}/${label}`]);
   if (outRes.missing) {
-    context.err("找不到 launchctl（仅 macOS 可用）");
+    context.err("launchctl not found (macOS only)");
     return 1;
   }
   const bootRes = runLaunchctl(context, ["bootstrap", domain, plistPath]);
   if (bootRes.missing) {
-    context.err("找不到 launchctl（仅 macOS 可用）");
+    context.err("launchctl not found (macOS only)");
     return 1;
   }
   if (bootRes.status !== 0) {
-    context.err(`launchctl bootstrap 失败（退出码 ${bootRes.status}）：${bootRes.stderr || bootRes.stdout || "未知错误"}`);
+    context.err(`launchctl bootstrap failed (exit code ${bootRes.status}): ${bootRes.stderr || bootRes.stdout || "unknown error"}`);
     return 1;
   }
 
-  context.out(`已安装并启用 macOS LaunchAgent：${label}（开机登录后自动执行 device.sh up --max-hours ${hours}）`);
-  context.out(`  plist：${tilde(context, plistPath)}`);
-  context.out(`  日志：${tilde(context, stdoutPath)} / ${tilde(context, stderrPath)}`);
-  context.out(`  卸载：${hint(context, label === DEFAULT_AGENT_LABEL ? "uninstall-agent" : `uninstall-agent --label ${label}`)}`);
+  context.out(`Installed and enabled macOS LaunchAgent: ${label} (runs device.sh up --max-hours ${hours} on login)`);
+  context.out(`  plist: ${tilde(context, plistPath)}`);
+  context.out(`  logs:  ${tilde(context, stdoutPath)} / ${tilde(context, stderrPath)}`);
+  context.out(`  remove: ${hint(context, label === DEFAULT_AGENT_LABEL ? "uninstall-agent" : `uninstall-agent --label ${label}`)}`);
   return 0;
 }
 
 function cmdUninstallAgent(context, options = {}) {
   if (blockRoot(context)) return 2;
   if (context.platform !== "darwin") {
-    context.err("uninstall-agent 仅支持 macOS（launchd）");
+    context.err("uninstall-agent is only supported on macOS (launchd)");
     return 1;
   }
   const label = String(options.label != null ? options.label : context.agentLabel || DEFAULT_AGENT_LABEL).trim();
   if (!isValidAgentLabel(label)) {
-    context.err(`--label 不合法（只允许字母、数字和 . _ -，且不能含 ..）：${label}`);
+    context.err(`Invalid --label (only letters, digits, ., _, - allowed; must not contain ..): ${label}`);
     return 2;
   }
   const plistPath = launchAgentPath(context, label);
   const domain = launchctlDomain(context);
-  // 忽略未加载错误，保证重复卸载幂等
+  // Ignore not-loaded errors so repeated uninstalls are idempotent.
   runLaunchctl(context, ["bootout", `${domain}/${label}`]);
   const existed = fs.existsSync(plistPath);
   if (existed) {
     try {
       fs.unlinkSync(plistPath);
     } catch (error) {
-      context.err("移除 plist 失败：" + (error && error.message ? error.message : String(error)));
+      context.err("Failed to remove plist: " + (error && error.message ? error.message : String(error)));
       return 1;
     }
-    context.out(`已卸载 macOS LaunchAgent：${label}（已移除 ${tilde(context, plistPath)}）`);
+    context.out(`Uninstalled macOS LaunchAgent: ${label} (removed ${tilde(context, plistPath)})`);
   } else {
-    context.out(`LaunchAgent ${label} 未安装（未找到 ${tilde(context, plistPath)}）`);
+    context.out(`LaunchAgent ${label} is not installed (not found: ${tilde(context, plistPath)})`);
   }
   return 0;
 }
 
-const HELP = `pi-remote macOS 设备（tmux 拉起，监督模式）
+const HELP = `pi-remote macOS device (tmux-launched, supervised mode)
 
-  device.sh init [--projects 目录[;目录…]] [--name 显示名] [--relay ws://…]
-      生成或补全 .env（relay 缺省 ${LOOPBACK_RELAY}；找到的 pi 写进 PI_REMOTE_PI_BIN）
-  device.sh pair XXXX-XXXX [--relay ws://…]
-      用网页「添加设备」给的配对码换这台设备的令牌（写进 .env，不打印）
-  device.sh up [--max-hours <小时>] [项目目录…]
-      在 tmux 会话 ${ATTACH_SESSION} 里打开连接窗口；带目录就顺带各起一份 pi
+  device.sh init [--projects dir[;dir...]] [--name display-name] [--relay ws://...]
+      Create or update .env (relay defaults to ${LOOPBACK_RELAY}; records detected pi in PI_REMOTE_PI_BIN)
+  device.sh pair XXXX-XXXX [--relay ws://...]
+      Exchange a pairing code from web UI Add device for this device's credentials (saved to .env, not printed)
+  device.sh up [--max-hours <hours>] [project-dir...]
+      Open the attach window in tmux session ${ATTACH_SESSION}; optionally start a pi session per directory
   device.sh down
-      关闭连接窗口：扩展断开 relay，已经拉起的 pi 不关
-  device.sh start 目录 [--session 会话id或文件]
-      在新的 tmux 会话里起一份 pi（和网页「新建/启用」同样的拉起方式）
-  device.sh status     窗口、设备、relay、pi 会话一览
-  device.sh sessions   pi 的 tmux 会话（含启动失败留下的现场）
-  device.sh clean      收掉已经退出的 pi 会话
-  device.sh doctor     逐项体检：用户、node、tmux、pi、依赖、.env、配对、扩展、relay
-  device.sh logs [-n 40]   扩展日志末尾
+      Close the attach window: extensions disconnect from relay, running pi sessions stay up
+  device.sh start dir [--session session-id-or-file]
+      Start a pi session in a new tmux session (same launch path as web UI New/Enable)
+  device.sh status     Overview of window, device, relay, and pi sessions
+  device.sh sessions   List pi tmux sessions (including failed launches kept for inspection)
+  device.sh clean      Remove exited pi sessions
+  device.sh doctor     Run checks: user, node, tmux, pi, deps, .env, pairing, extension, relay
+  device.sh logs [-n 40]   Show the tail of the extension log
   device.sh install-agent [--hours ${DEFAULT_AGENT_HOURS}] [--label ${DEFAULT_AGENT_LABEL}]
-      安装 macOS LaunchAgent（开机登录后自动拉起连接窗口并常驻）
+      Install a macOS LaunchAgent (auto-starts the attach window after login)
   device.sh uninstall-agent [--label ${DEFAULT_AGENT_LABEL}]
-      卸载 macOS LaunchAgent 并移除 plist
+      Uninstall the macOS LaunchAgent and remove its plist
 
-看窗口：tmux attach -t ${ATTACH_SESSION}（Ctrl+B 再按 D 离开，窗口不关）
-进某个 pi：tmux attach -t <会话名>（名字见 device.sh sessions）`;
+Attach window: tmux attach -t ${ATTACH_SESSION} (press Ctrl+B then D to detach without closing)
+Attach to pi:  tmux attach -t <session-name> (see device.sh sessions)`;
 
 function parseOpts(argv, spec) {
   const out = { _: [] };
@@ -1333,9 +1333,9 @@ function parseOpts(argv, spec) {
       const eq = tokenText.indexOf("=");
       const flag = eq > 0 ? tokenText.slice(0, eq) : tokenText;
       const key = spec[flag];
-      if (!key) throw new UsageError("未知参数：" + flag);
+      if (!key) throw new UsageError("Unknown argument: " + flag);
       const flagValue = eq > 0 ? tokenText.slice(eq + 1) : argv[++index];
-      if (flagValue === undefined) throw new UsageError(flag + " 需要一个值");
+      if (flagValue === undefined) throw new UsageError(flag + " requires a value");
       out[key] = String(flagValue);
     } else out._.push(tokenText);
   }
@@ -1343,7 +1343,7 @@ function parseOpts(argv, spec) {
 }
 
 function onlyPositional(options, max, usage) {
-  if (options._.length > max) throw new UsageError("多余的参数：" + options._.slice(max).join(" ") + "\n用法：" + usage);
+  if (options._.length > max) throw new UsageError("Extra argument(s): " + options._.slice(max).join(" ") + "\nUsage: " + usage);
 }
 
 async function main(argv, context = makeContext()) {
@@ -1352,12 +1352,12 @@ async function main(argv, context = makeContext()) {
     switch (cmd) {
       case "init": {
         const options = parseOpts(rest, { "--projects": "projects", "--name": "name", "--relay": "relay" });
-        onlyPositional(options, 0, "device.sh init [--projects …] [--name …] [--relay …]");
+        onlyPositional(options, 0, "device.sh init [--projects ...] [--name ...] [--relay ...]");
         return cmdInit(context, options);
       }
       case "pair": {
         const options = parseOpts(rest, { "--relay": "relay" });
-        onlyPositional(options, 1, "device.sh pair XXXX-XXXX [--relay ws://…]");
+        onlyPositional(options, 1, "device.sh pair XXXX-XXXX [--relay ws://...]");
         return await cmdPair(context, { code: options._[0], relay: options.relay });
       }
       case "up": {
@@ -1369,7 +1369,7 @@ async function main(argv, context = makeContext()) {
         return await cmdDown(context);
       case "start": {
         const options = parseOpts(rest, { "--session": "session" });
-        onlyPositional(options, 1, "device.sh start <目录> [--session …]");
+        onlyPositional(options, 1, "device.sh start <dir> [--session ...]");
         return cmdStart(context, { dir: options._[0], session: options.session });
       }
       case "status":
@@ -1407,7 +1407,7 @@ async function main(argv, context = makeContext()) {
         context.out(HELP);
         return 0;
       default:
-        context.err(`未知命令：${cmd}\n\n${HELP}`);
+        context.err(`Unknown command: ${cmd}\n\n${HELP}`);
         return 2;
     }
   } catch (error) {
@@ -1452,7 +1452,7 @@ module.exports = {
 };
 
 if (require.main === module) {
-  // 不直接 process.exit：stdout 是管道时（macOS 上异步）会截掉还没写完的输出
+  // Do not call process.exit directly: piped stdout (async on macOS) can truncate buffered output.
   main(process.argv.slice(2)).then(
     (code) => {
       process.exitCode = code || 0;

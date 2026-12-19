@@ -12,13 +12,14 @@ import { roomActivityAt } from "@/relay/devices"
 import { roomStatusLine } from "@/relay/roomStatus"
 import { A_SESSION_MENU, SessionRowMenu } from "./SessionMenuContainer"
 import { openPiDialog, PI_UI_IDS, type PiContainerProps } from "./types"
+import { t, tpl } from "../../i18n/index.ts"
 
-/** 会话信息：手机点标题出的 sheet（ui.sheet）；桌面静态态（#/live 对图）把标题悬停卡钉开（ui.menu） */
+/** Session info: phone title-tap sheet (ui.sheet); desktop static mode (#/live parity) pins title hover card open (ui.menu). */
 export const A_SESSION_INFO = "a:session-info"
 
 /**
- * get_git_branch（G11：扩展 cmdGetGitBranch 回 { branch, repoRoot, detached }，已对照 extension/pi-remote-sync.ts 核实）。
- * 只在会话已载入、pi 在线时问；换会话、每轮结束后再问一次（本机可能切了分支）。没有结果就是 null（分支行整行不出现）。
+ * `get_git_branch` (G11: extension cmdGetGitBranch returns { branch, repoRoot, detached }, verified against extension/pi-remote-sync.ts).
+ * Queries only when session is loaded and pi is online; re-queries on session switch and after each turn (branch may change locally). Null hides the branch row.
  */
 function useGitBranch(p: PiContainerProps, enabled: boolean): PiGitBranch | null {
   const { relay } = p
@@ -45,7 +46,7 @@ function useGitBranch(p: PiContainerProps, enabled: boolean): PiGitBranch | null
   return ask && got?.room === room ? got.branch : null
 }
 
-/** 当前会话的标题、设备、注意力（顶栏、会话信息、手机会话页顶栏共用） */
+/** Active session title, device, and attention state (shared by top bar, session info, and phone chat top bar). */
 export function useSessionHead(p: PiContainerProps) {
   const { devices, rooms, sessionsByDevice, roomId, dialogs, uiPrompt, turnEnd, roomTurnEnds, selectedDevice } = p.relay
   const data = useMemo(
@@ -60,11 +61,11 @@ export function useSessionHead(p: PiContainerProps) {
   return { data, room, row, device, title, cwd: row?.cwd || room?.cwd || "" }
 }
 
-/** 会话信息卡（桌面悬停卡 / 手机 sheet 里的各行） */
+/** Session info card (rows inside desktop hover card / phone sheet). */
 function InfoCard({ p, head, branch, variant }: { p: PiContainerProps; head: ReturnType<typeof useSessionHead>; branch: PiGitBranch | null; variant: "desktop" | "phone" }) {
   const { relay } = p
-  // 设计 D §2.2：信息卡的状态行与侧栏共用 roomStatusLine；在场房间按"已读"口径不传 lastTurnEnd。
-  // 30 秒 tick 只在卡片打开时活着（组件随浮层挂载），不给全局加计时器。
+  // Design D §2.2: status line shares roomStatusLine with sidebar; omit lastTurnEnd for the active room (considered read).
+  // 30s tick lives only while the card is mounted inside the popover, adding no global timer.
   const now = useNow(30_000)
   const room = head.room
   const statusLine = room
@@ -90,7 +91,7 @@ function InfoCard({ p, head, branch, variant }: { p: PiContainerProps; head: Ret
       cwd={head.cwd}
       model={sessionModelLine(relay.modelMeta, relay.model, relay.thinkingLevel)}
       usage={relay.usage ?? {}}
-      // relay 里房间 id 就是会话 id
+      // In relay, room id equals session id.
       sessionId={relay.roomId}
       statusLine={statusLine}
       onUsage={() => openPiDialog(p, { id: PI_UI_IDS.usage })}
@@ -99,19 +100,19 @@ function InfoCard({ p, head, branch, variant }: { p: PiContainerProps; head: Ret
 }
 
 /**
- * 会话信息（plan §7.1 session-info，a 线）：usage / modelMeta / thinkingLevel / rooms·roomId（cwd、设备）/ runCommand。
- * model/sessionInfo.ts：缓存命中 = cacheRead / (input + cacheRead)、模型行、get_git_branch 回包（G11）；缺数据的行整行不出现。
- * 上下文圆环 / "窗口不可信只写 token 数"在 PiSessionInfoCard 里（contextUsage 的口径）。
+ * Session info (plan §7.1 session-info, lane a): usage / modelMeta / thinkingLevel / rooms & roomId (cwd, device) / runCommand.
+ * model/sessionInfo.ts: cache hit = cacheRead / (input + cacheRead), model line, get_git_branch result (G11); rows without data are omitted.
+ * Context ring / "show token count only when window untrusted" live in PiSessionInfoCard (contextUsage rules).
  *
- * SessionInfoContainer：会话的顶栏。桌面 PiTopBar desktop（标题悬停卡 = 会话信息；右端 "…" = 当前会话的会话菜单 + "复制工作目录"（B04），
- * 分屏钮 = ⌘.）；手机 PiTopBar phone-chat（‹ 返回列表 + 其他会话的注意力计数、点标题开 SessionInfoSheet、… 开会话菜单 sheet）。
- * 没有打开的会话时是空顶栏（不放标题和右端按钮）。
+ * SessionInfoContainer: session top bar. Desktop PiTopBar (title hover card = session info; trailing "..." = session menu + "Copy working directory" (B04),
+ * split button = Cmd+.). Phone PiTopBar phone-chat (back to list + other sessions' attention count, title opens SessionInfoSheet, "..." opens session menu sheet).
+ * Renders an empty top bar when no session is open.
  */
 export function SessionInfoContainer(props: PiContainerProps) {
   const { relay, ui, act, variant } = props
   const isStatic = usePiStatic()
   const head = useSessionHead(props)
-  // 只有桌面的悬停卡要分支（手机在 SessionInfoSheet 打开时再问）；设备离线时问不到（命令通道直接拒）
+  // Only desktop hover card fetches branch immediately (phone queries when SessionInfoSheet opens); skip while device is offline (channel rejects).
   const branch = useGitBranch(props, variant === "desktop" && (!!head.device?.online || !relay.deviceMode))
   if (variant === "phone") {
     return (
@@ -124,7 +125,7 @@ export function SessionInfoContainer(props: PiContainerProps) {
         onTitleClick={relay.roomId ? () => act.openSheet({ id: A_SESSION_INFO }) : undefined}
         actions={
           <PiIconButton
-            label="会话菜单"
+            label={t("Session menu")}
             icon={<Ellipsis />}
             data-pi-session-more=""
             onClick={relay.roomId && head.row ? () => act.openSheet({ id: A_SESSION_MENU, arg: relay.roomId }) : undefined}
@@ -142,20 +143,20 @@ export function SessionInfoContainer(props: PiContainerProps) {
       title={head.title}
       platform={head.device?.platform}
       hoverCard={<InfoCard p={props} head={head} branch={branch} variant="desktop" />}
-      // 静态态：session-info 屏把悬停卡钉开；可交互时由 Radix HoverCard 按悬停开合
+      // Static mode: session-info screen pins hover card open; interactive uses Radix HoverCard on hover.
       {...(isStatic ? { hoverCardOpen: ui.menu?.id === A_SESSION_INFO } : {})}
       paneOpen={paneOpen}
       onTogglePane={act.togglePane}
       actions={
         <>
-          {/* 顶栏 …（B04）：当前会话的会话菜单 + "复制工作目录"；静态态只有这颗钮（同默认的"更多"） */}
-          <PiMenu kind="dropdown" side="bottom" align="end" trigger={<GhostIconButton label="会话菜单" title="会话菜单" aria-haspopup="menu" icon={<Ellipsis />} />}>
+          {/* Top bar "..." (B04): current session menu + "Copy working directory"; static renders button only. */}
+          <PiMenu kind="dropdown" side="bottom" align="end" trigger={<GhostIconButton label={t("Session menu")} title={t("Session menu")} aria-haspopup="menu" icon={<Ellipsis />} />}>
             {head.row ? <SessionRowMenu {...props} rowId={relay.roomId} copyCwd /> : null}
           </PiMenu>
           <GhostIconButton
             data-pi-pane-toggle=""
-            label="右侧面板"
-            title={`右侧面板 ${paneKeys}`}
+            label={t("Right panel")}
+            title={tpl`Right panel ${paneKeys}`}
             icon={<PanelRight />}
             forced={paneOpen ? "pressed" : undefined}
             onClick={act.togglePane}
@@ -168,7 +169,7 @@ export function SessionInfoContainer(props: PiContainerProps) {
 }
 
 /**
- * 手机点标题后的会话信息 sheet（PhoneApp 的 sheet 槽，design B06）：同悬停卡的各行（行高 44）+ 描边"重命名" / 黑色"用量明细"。没开时什么都不画。
+ * Phone session info sheet opened by tapping title (PhoneApp sheet slot, design B06): same rows (44px) + outlined "Rename" / black "Usage details". Hidden when closed.
  */
 export function SessionInfoSheet(props: PiContainerProps) {
   const { relay, ui, act } = props
@@ -178,18 +179,14 @@ export function SessionInfoSheet(props: PiContainerProps) {
   if (!open) return null
   return (
     <PiSheet
-      title="会话信息"
+      title={t("Session info")}
       onOpenChange={(open) => {
         if (!open) act.closeSheet()
       }}
       footer={
         <>
-          <PiButton kind="outline" variant="phone" className="flex-1" onClick={() => openPiDialog(props, { id: PI_UI_IDS.rename, arg: relay.roomId })}>
-            重命名
-          </PiButton>
-          <PiButton variant="phone" className="flex-1" onClick={() => openPiDialog(props, { id: PI_UI_IDS.usage })}>
-            用量明细
-          </PiButton>
+          <PiButton kind="outline" variant="phone" className="flex-1" onClick={() => openPiDialog(props, { id: PI_UI_IDS.rename, arg: relay.roomId })}>{t("Rename")}</PiButton>
+          <PiButton variant="phone" className="flex-1" onClick={() => openPiDialog(props, { id: PI_UI_IDS.usage })}>{t("Usage details")}</PiButton>
         </>
       }
     >

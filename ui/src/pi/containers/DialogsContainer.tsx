@@ -42,13 +42,14 @@ import { commandErrorText, copyToClipboard, currentSessionTitle, useRelayCommand
 import { DisplayOptionsOverlay } from "./DisplayOptionsContainer"
 import { HostDiagContainer } from "./HostDiagContainer"
 import { closePiDialog, PI_UI_IDS, piDialogOf, piLayoutOf, type PiContainerProps, type Relay } from "./types"
+import { t, tpl, getLanguage } from "../../i18n/index.ts"
 
 /**
- * 弹窗家族（plan §7.3 dialog-usage、P5.5，c 线）：usage / lastCompaction / runCommand / renameSessionFile / exportSessionFile / forkSessionFile；
- * 主机诊断（get_host_diag，按设备读）在 ./HostDiagContainer.tsx（P5 第 2 轮）；
- * compactionResult.ts、treeFlatten.ts、usageLine.ts；各弹窗的取数逻辑照 chat/dialogs.tsx（HEAD 版），解析放在 pi/model/dialogsData.ts。
- * 失败时弹窗内红字、弹窗不关（"压缩失败：pi 正忙"放在按钮行上方，M-04）；导出单次 ≤ 512KB。
- * 打开：piDialogOf(p)?.id 是 PI_UI_IDS 里的弹窗家族 id（arg = 会话 id）。桌面在外壳 overlay 槽，手机在 sheet 槽（PiDialog 390 = 全高 sheet）。
+ * Dialog family (plan §7.3 dialog-usage, P5.5, lane c): usage / lastCompaction / runCommand / renameSessionFile / exportSessionFile / forkSessionFile;
+ * host diagnostics (get_host_diag, per device) live in ./HostDiagContainer.tsx (P5 round 2);
+ * compactionResult.ts, treeFlatten.ts, usageLine.ts; fetching mirrors chat/dialogs.tsx (HEAD) with parsing in pi/model/dialogsData.ts.
+ * On failure, shows inline red text and keeps the dialog open (e.g. "Compaction failed: pi is busy" above buttons, M-04); export capped at 512KB per call.
+ * Opening: piDialogOf(p)?.id is one of the PI_UI_IDS family IDs (arg = session id). Desktop mounts in overlay slot, phone in sheet slot (PiDialog 390 = full-height sheet).
  */
 
 /* ======================= Usage dialog (PI_UI_IDS.usage; no fees, per the owner's rule) ======================= */
@@ -63,7 +64,7 @@ function UsageDialogContainer(props: PiContainerProps) {
       usage={relay.usage ?? {}}
       stats={view}
       subtitle={currentSessionTitle(relay)}
-      error={stats.phase === "error" ? `读取失败 · ${stats.error}` : null}
+      error={stats.phase === "error" ? tpl`Read failed · ${stats.error}` : null}
       onRefresh={stats.reload}
       onOpenChange={(next) => {
         if (!next) closePiDialog(props)
@@ -72,22 +73,22 @@ function UsageDialogContainer(props: PiContainerProps) {
   )
 }
 
-/* ======================= 弹窗家族（G03–G18） ======================= */
+/* ======================= Dialog family (G03-G18) ======================= */
 
-/** 会话命令能跑：连着、房间在线、已载入 */
+/** Session command can run when authenticated, room online, and loaded */
 function sessionReady(relay: Relay): boolean {
   return relay.authed && relay.browserOnline && relay.online && !!relay.roomId && !(relay.lazySession && relay.lazySession.id === relay.roomId)
 }
 
-/** 不能跑时写给用户的原因（按钮置灰旁边一行灰字） */
+/** User-facing reason when command cannot run (shown next to disabled button) */
 function sessionBlockedReason(relay: Relay): string | null {
   if (sessionReady(relay)) return null
-  if (relay.lazySession && relay.lazySession.id === relay.roomId) return "会话还没载入：先发一条消息载入，再回来操作"
-  if (!relay.authed || !relay.browserOnline) return "未连接服务器，连上后再试"
-  return "本机未连接，稍后再试"
+  if (relay.lazySession && relay.lazySession.id === relay.roomId) return t("Session not loaded yet: send a message to load it, then come back")
+  if (!relay.authed || !relay.browserOnline) return t("Not connected to the server. Try again once connected")
+  return t("This device is not connected. Try again later")
 }
 
-/** 弹窗的 arg 指向的会话：当前会话，或者（会话菜单打开的）别的、还没载入的会话（带文件路径，冷操作用） */
+/** Target session referenced by dialog arg: current session, or another unloaded session opened from session menu (with file path for cold ops) */
 function targetSessionOf(relay: Relay, arg: string | undefined): { current: boolean; path: string | null; title: string | null } {
   if (!arg || arg === relay.roomId) {
     const lazy = relay.lazySession
@@ -125,13 +126,13 @@ function useDialogShell(props: PiContainerProps) {
   }
 }
 
-/** 确认类（重新回答 G03 / 克隆 G09）：确认 → 命令 → 回执通知、关弹窗；失败红字、弹窗不关 */
+/** Confirmation dialogs (Regenerate G03 / Clone G09): confirm -> command -> toast & close; keep open with red error on failure */
 function ConfirmContainer(props: PiContainerProps & { kind: "regenerate" | "clone" }) {
   const { relay, kind } = props
   const shell = useDialogShell(props)
   const [working, setWorking] = useState(false)
   const [error, setError] = useState<string | null>(null)
-  const offline = shell.target.current ? sessionBlockedReason(relay) : "只能对当前打开的会话操作：先打开它"
+  const offline = shell.target.current ? sessionBlockedReason(relay) : t("You can only operate on the currently open session: open it first")
   const confirm = () => {
     if (working) return
     setWorking(true)
@@ -139,12 +140,12 @@ function ConfirmContainer(props: PiContainerProps & { kind: "regenerate" | "clon
     relay.runCommand(kind).then(
       () => {
         noteSlashCommandUsed(`/${kind}`)
-        relay.notify(kind === "regenerate" ? "正在重新回答" : "已复制当前分支，列表里会出现新会话")
+        relay.notify(kind === "regenerate" ? t("Answering again") : t("Current branch copied. A new session will appear in the list"))
         shell.close()
       },
       (err: unknown) => {
         setWorking(false)
-        setError(`${kind === "regenerate" ? "重新回答" : "克隆"}失败：${commandErrorText(err)}`)
+        setError(tpl`${kind === "regenerate" ? t("Regenerate answer") : t("Clone")} failed: ${commandErrorText(err)}`)
       },
     )
   }
@@ -158,12 +159,12 @@ function ConfirmContainer(props: PiContainerProps & { kind: "regenerate" | "clon
     onConfirm: confirm,
     onOpenChange: shell.onOpenChange,
   }
-  // 能跑时才引原文：没载入的会话要先发一条，重发的就不是现在这条了
+  // Only quote original message when runnable; an unloaded session must send a message first, so it wouldn't resend this one
   if (kind === "regenerate") return <PiRegenerateDialog {...common} resend={offline ? null : regenerateTargetOf(relay.transcript.items)} />
   return <PiCloneDialog {...common} />
 }
 
-/** 压缩（G04）：可选总结要求 → compact（回包要等压缩落定）→ 写前后 token */
+/** Compaction (G04): optional summary instructions -> compact (waits for completion) -> show before/after tokens */
 function CompactContainer(props: PiContainerProps) {
   const { relay } = props
   const shell = useDialogShell(props)
@@ -171,7 +172,7 @@ function CompactContainer(props: PiContainerProps) {
   const [phase, setPhase] = useState<"idle" | "working" | "done">("idle")
   const [result, setResult] = useState("")
   const [error, setError] = useState<string | null>(null)
-  const offline = shell.target.current ? sessionBlockedReason(relay) : "只能压缩当前打开的会话：先打开它"
+  const offline = shell.target.current ? sessionBlockedReason(relay) : t("You can only compact the currently open session: open it first")
   const start = () => {
     if (phase !== "idle") return
     setPhase("working")
@@ -185,7 +186,7 @@ function CompactContainer(props: PiContainerProps) {
       },
       (err: unknown) => {
         setPhase("idle")
-        setError(`压缩失败：${commandErrorText(err)}`)
+        setError(tpl`Compaction failed: ${commandErrorText(err)}`)
       },
     )
   }
@@ -206,7 +207,7 @@ function CompactContainer(props: PiContainerProps) {
   )
 }
 
-/** 分叉（G08）：当前会话从用户消息分叉（原文回填输入框）；会话菜单对未载入会话开它时是冷分叉 */
+/** Fork (G08): branch from a user message in the current session (backfills draft), or cold-fork an unloaded session from the session menu */
 function ForkContainer(props: PiContainerProps) {
   const { relay } = props
   const shell = useDialogShell(props)
@@ -230,19 +231,19 @@ function ForkContainer(props: PiContainerProps) {
             : ""
         if (text.trim()) {
           const merged = mergeForkDraft(beforeDraft, text)
-          // 命令回包和新房订阅谁先到不一定：交给 relay 在真正进了新房间后回填（和旧界面同一个入口）
+          // Command reply and new room subscription can arrive in either order: hand off to relay to backfill once actually inside the new room (same entry as legacy UI)
           relay.restoreDraftAfterSwitch(
             originRoom,
             merged.text,
-            merged.appended ? `${FORK_BACKFILL_COPY}（${FORK_APPEND_HINT}）` : FORK_BACKFILL_COPY,
+            merged.appended ? tpl`${FORK_BACKFILL_COPY} (${FORK_APPEND_HINT})` : FORK_BACKFILL_COPY,
             targetRoomId || undefined,
           )
-        } else relay.notify("已从这条消息分叉，列表里会出现新会话")
+        } else relay.notify(t("Branched from this message. A new session will appear in the list"))
         shell.close()
       },
       (err: unknown) => {
         setPending(null)
-        setError(`分叉失败：${commandErrorText(err)}`)
+        setError(tpl`Branching failed: ${commandErrorText(err)}`)
       },
     )
   }
@@ -256,16 +257,16 @@ function ForkContainer(props: PiContainerProps) {
         noteSlashCommandUsed("/fork")
         const forked = forkedSessionRow(data)
         if (forked) relay.selectListedSession(forked)
-        relay.notify("已分叉为新会话")
+        relay.notify(t("Branched into a new session"))
         shell.close()
       },
       (err: unknown) => {
         setPending(null)
-        setError(`分叉失败：${commandErrorText(err)}`)
+        setError(tpl`Branching failed: ${commandErrorText(err)}`)
       },
     )
   }
-  const blocked = cold ? null : shell.target.current ? sessionBlockedReason(relay) : "只能在打开的会话里从消息分叉"
+  const blocked = cold ? null : shell.target.current ? sessionBlockedReason(relay) : t("You can only branch from a message in an open session")
   return (
     <PiForkDialog
       viewport={shell.viewport}
@@ -285,7 +286,7 @@ function ForkContainer(props: PiContainerProps) {
   )
 }
 
-/** 会话树（G10）：get_tree → flattenTree → 筛选 / 搜索 → navigate_tree */
+/** Session tree (G10): get_tree -> flattenTree -> filter / search -> navigate_tree */
 function TreeContainer(props: PiContainerProps) {
   const { relay } = props
   const shell = useDialogShell(props)
@@ -313,11 +314,11 @@ function TreeContainer(props: PiContainerProps) {
       },
       (err: unknown) => {
         setPending(null)
-        setError(`跳转失败：${commandErrorText(err)}`)
+        setError(tpl`Jump failed: ${commandErrorText(err)}`)
       },
     )
   }
-  const blocked = shell.target.current ? sessionBlockedReason(relay) : "只能看当前打开的会话的树：先打开它"
+  const blocked = shell.target.current ? sessionBlockedReason(relay) : t("You can only view the tree for the currently open session: open it first")
   return (
     <PiTreeDialog
       viewport={shell.viewport}
@@ -342,7 +343,7 @@ function TreeContainer(props: PiContainerProps) {
   )
 }
 
-/** 浏览器下载一段文本（延迟回收对象 URL，部分浏览器同步回收会下载失败） */
+/** Trigger browser text download (delay revoking object URL because synchronous revoke breaks downloads in some browsers) */
 function downloadText(text: string, filename: string, mime: string) {
   const blob = new Blob([text], { type: `${mime};charset=utf-8` })
   const url = URL.createObjectURL(blob)
@@ -355,7 +356,7 @@ function downloadText(text: string, filename: string, mime: string) {
   window.setTimeout(() => URL.revokeObjectURL(url), 10_000)
 }
 
-/** 导出（G12）：当前会话 export_session；未载入会话直接读文件 export_session_file（文本 / JSONL，单次 ≤ 512KB） */
+/** Export (G12): export_session for active session; export_session_file directly for unloaded sessions (text / JSONL, <= 512KB per call) */
 function ExportContainer(props: PiContainerProps) {
   const { relay } = props
   const shell = useDialogShell(props)
@@ -368,7 +369,7 @@ function ExportContainer(props: PiContainerProps) {
   const file = useRelayCommand(coldRun ?? relay.runCommand, coldRun ? (format === "jsonl" ? "export_jsonl" : "export_text") : null, undefined, `${path}|${format}`)
   const res = cold ? file : active
   const view = exportViewOf(res.data)
-  const blocked = cold ? null : shell.target.current ? sessionBlockedReason(relay) : "这个会话没有文件路径，导不出来"
+  const blocked = cold ? null : shell.target.current ? sessionBlockedReason(relay) : t("This session has no file path, so it can't be exported")
   const ext = cold && format === "jsonl" ? "jsonl" : "txt"
   const base = path ? fileBaseName(path).replace(/\.jsonl$/i, "") : "session"
   return (
@@ -381,19 +382,19 @@ function ExportContainer(props: PiContainerProps) {
       text={view.text}
       truncated={view.truncated}
       chars={view.chars}
-      sizeNote={cold && view.text ? `${format === "jsonl" ? "完整 JSONL" : "按这个文件的活动分支转换"}，共 ${bytesLabel(view.bytes ?? 0)} / ${view.text.length.toLocaleString("zh-CN")} 字符` : null}
+      sizeNote={cold && view.text ? tpl`${format === "jsonl" ? t("Full JSONL") : t("Convert using this file's active branch")}, ${bytesLabel(view.bytes ?? 0)} / ${view.text.length.toLocaleString(getLanguage())} characters total` : null}
       ext={ext}
       phase={blocked ? "error" : res.phase === "idle" ? "loading" : res.phase}
       loadError={blocked ?? res.error}
       onRetry={blocked ? undefined : res.reload}
-      onCopy={() => void copyToClipboard(view.text).then((ok) => relay.notify(ok ? "已复制" : "复制失败，请手动选择文本", ok ? "warn" : "bad"))}
+      onCopy={() => void copyToClipboard(view.text).then((ok) => relay.notify(ok ? t("Copied") : t("Copy failed. Please select the text manually"), ok ? "warn" : "bad"))}
       onDownload={() => downloadText(view.text, `${base}.${ext}`, ext === "jsonl" ? "application/x-ndjson" : "text/plain")}
       onOpenChange={shell.onOpenChange}
     />
   )
 }
 
-/** 只读 JSON 类（本机设置 G14）与键值类（当前状态 G17）、系统提示词（G15）：读一条命令、画出来 */
+/** Read-only JSON (host settings G14), key-value (session state G17), and system prompt (G15): fetch one command and render */
 function HostSettingsContainer(props: PiContainerProps) {
   const { relay } = props
   const shell = useDialogShell(props)
@@ -452,7 +453,7 @@ function SessionStateContainer(props: PiContainerProps) {
   )
 }
 
-/** 工具（G16）：get_active_tools + get_all_tools（全表拿不到就只列已启用的）→ 勾选 → set_active_tools */
+/** Tools (G16): get_active_tools + get_all_tools (shows active only if full list fails) -> toggle -> set_active_tools */
 function ToolsContainer(props: PiContainerProps) {
   const { relay } = props
   const shell = useDialogShell(props)
@@ -474,12 +475,12 @@ function ToolsContainer(props: PiContainerProps) {
         noteSlashCommandUsed("/tools")
         const tools = toolNamesOf(data)
         const shown = tools.length || (data && typeof data === "object" && Array.isArray((data as { tools?: unknown }).tools)) ? tools : selected
-        relay.notify(shown.length ? `已启用：${shown.join("、")}` : "已清空启用的工具")
+        relay.notify(shown.length ? tpl`Enabled: ${shown.join(t(","))}` : t("Cleared enabled tools"))
         shell.close()
       },
       (err: unknown) => {
         setWorking(false)
-        setError(`保存失败：${commandErrorText(err)}`)
+        setError(tpl`Save failed: ${commandErrorText(err)}`)
       },
     )
   }
@@ -503,7 +504,7 @@ function ToolsContainer(props: PiContainerProps) {
   )
 }
 
-/** 检视本机信息（G18）：分类页签，每页一条只读命令的 JSON */
+/** Local info inspector (G18): category tabs, each backed by one read-only JSON command */
 function InspectContainer(props: PiContainerProps) {
   const { relay } = props
   const shell = useDialogShell(props)
@@ -519,7 +520,7 @@ function InspectContainer(props: PiContainerProps) {
       pages={INSPECT_PAGES}
       active={active}
       onActiveChange={setActive}
-      note={page.id === "flags" ? "扩展 flag 只能按名字读取；没点名时这里是空的，未注册的名字是 null。" : null}
+      note={page.id === "flags" ? t("Extension flags can only be read by name; if no name is specified, this is empty, and unregistered names are null.") : null}
       json={res.phase === "ready" ? shown.text : ""}
       clipped={shown.clipped}
       phase={blocked ? "error" : res.phase === "idle" ? "loading" : res.phase}
@@ -534,7 +535,7 @@ function InspectContainer(props: PiContainerProps) {
 function DialogBody(props: PiContainerProps) {
   const open = piDialogOf(props)
   if (!open) return null
-  // key：换了弹窗或作用对象就重置弹窗自己的状态（输入、选中、进行中）
+  // key: reset local dialog state (input, selection, pending) whenever dialog id or target changes
   const key = `${open.id}|${open.arg ?? ""}`
   switch (open.id) {
     case PI_UI_IDS.usage:
@@ -570,9 +571,9 @@ export function DialogsContainer(props: PiContainerProps) {
   return (
     <>
       <DialogBody {...props} />
-      {/* 主机诊断（PI_UI_IDS.hostDiag，arg = 设备 id）：设置页的设备行开它（手机设置页是整页，由 SettingsContainer 自己的 sheet 槽放） */}
+      {/* Host diagnostics (PI_UI_IDS.hostDiag, arg = device id): opened from device row in settings (mobile settings renders full-page via SettingsContainer sheet slot) */}
       <HostDiagContainer {...props} />
-      {/* 静态态桌面的显示选项菜单（只在 #/live 截图时画；可交互时由 a 的 PiSidebar optionsMenu 弹出） */}
+      {/* Static desktop display options menu (only rendered in #/live screenshots; interactive mode pops from lane a's PiSidebar optionsMenu) */}
       <DisplayOptionsOverlay {...props} />
     </>
   )

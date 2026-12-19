@@ -1,22 +1,22 @@
 "use strict";
 /**
- * deploy/qrcode.js（vendored qrcode-generator 1.4.4 + Pi-Remote 门面）的编码健全性：
- * 已知字符串的版本/尺寸稳定、定位图案结构正确、多次编码结果一致；
- * SVG / 终端半块两种渲染的形状（viewBox、静区、行宽）符合窗口与终端出示的预期。
+ * Encoding sanity checks for deploy/qrcode.js (vendored qrcode-generator 1.4.4 + Pi-Remote facade):
+ * stable version/size for known strings, valid finder/timing patterns, deterministic repeated encodes;
+ * SVG / terminal half-block output shapes (viewBox, quiet zone, line width) match window and terminal expectations.
  */
 const test = require("node:test");
 const assert = require("node:assert/strict");
 const qr = require("../deploy/qrcode.js");
 
-const SAMPLE = "https://example.com/#pair=K7Q4MX2P"; // 34 字节，Byte 模式 + 纠错 M 应落在版本 3（容量 42）
+const SAMPLE = "https://example.com/#pair=K7Q4MX2P"; // 34 bytes; Byte mode + ECC M lands on version 3 (capacity 42)
 
-test("createQrMatrix：已知字符串版本与尺寸稳定，定位图案结构正确", () => {
+test("createQrMatrix: known string version/size are stable and finder patterns are valid", () => {
   const m = qr.createQrMatrix(SAMPLE);
   assert.equal(m.version, 3);
   assert.equal(m.size, 29); // 17 + 4 * 3
   assert.equal(m.modules.length, 29);
   assert.ok(m.modules.every((row) => row.length === 29 && row.every((v) => typeof v === "boolean")));
-  // 左上定位图案：外框深、内圈浅、核心深；分隔带浅
+  // Top-left finder pattern: dark outer ring, light inner ring, dark center; light separator
   assert.equal(m.modules[0][0], true);
   assert.equal(m.modules[0][6], true);
   assert.equal(m.modules[6][0], true);
@@ -24,16 +24,16 @@ test("createQrMatrix：已知字符串版本与尺寸稳定，定位图案结构
   assert.equal(m.modules[3][3], true);
   assert.equal(m.modules[7][0], false);
   assert.equal(m.modules[0][7], false);
-  // 右上 / 左下定位图案的外角同样为深
+  // Top-right / bottom-left finder outer corners are also dark
   assert.equal(m.modules[0][m.size - 1], true);
   assert.equal(m.modules[m.size - 1][0], true);
-  // 定时图案：第 6 行/列从 (8,6) 起深浅交替
+  // Timing patterns: row/col 6 alternate starting at (8,6)
   assert.equal(m.modules[6][8], true);
   assert.equal(m.modules[6][9], false);
   assert.equal(m.modules[8][6], true);
 });
 
-test("createQrMatrix：同一字符串多次编码结果逐模块一致；不同字符串结果不同", () => {
+test("createQrMatrix: identical input encodes deterministically; different input differs", () => {
   const a = qr.createQrMatrix(SAMPLE);
   const b = qr.createQrMatrix(SAMPLE);
   assert.deepEqual(a.modules, b.modules);
@@ -41,14 +41,15 @@ test("createQrMatrix：同一字符串多次编码结果逐模块一致；不同
   assert.notDeepEqual(c.modules, a.modules);
 });
 
-test("createQrMatrix：UTF-8 文本按字节编码（中文链接不截断成低 8 位）", () => {
-  // 35 个 ASCII + 3 个汉字：按 UTF-8 是 44 字节 → 版本 4（V3-M 容量 42）；
-  // 若按 charCode 低 8 位截断只有 38 字节，会错落到版本 3
-  const m = qr.createQrMatrix("https://example.com/x#pair=K7Q4MX2P设备链");
+test("createQrMatrix: UTF-8 text encodes by byte length (multi-byte chars are not truncated to low 8 bits)", () => {
+  // 35 ASCII bytes + three 3-byte UTF-8 chars ("é"x3 would be 6 bytes; use 3x 3-byte Unicode ellipsis/CJK-free multi-byte U+2603 snowman):
+  // 35 + 3*3 = 44 UTF-8 bytes -> version 4 (V3-M capacity 42);
+  // if truncated to low charCode byte it would be only 38 bytes (wrongly version 3).
+  const m = qr.createQrMatrix("https://example.com/x#pair=K7Q4MX2P\u2603\u2603\u2603");
   assert.equal(m.version, 4);
 });
 
-test("matrixToSvg：viewBox 含 4 模块静区，深色模块合并为 path", () => {
+test("matrixToSvg: viewBox includes 4-module quiet zone; dark modules merge into one path", () => {
   const m = qr.createQrMatrix(SAMPLE);
   const svg = qr.matrixToSvg(m.modules);
   assert.match(svg, /viewBox="0 0 37 37"/); // 29 + 4*2
@@ -59,13 +60,13 @@ test("matrixToSvg：viewBox 含 4 模块静区，深色模块合并为 path", ()
   assert.match(custom, /fill="#ffffff"/);
 });
 
-test("matrixToTerminalLines：半块渲染行数/行宽正确，静区是空白", () => {
+test("matrixToTerminalLines: half-block rendering line count/width correct with blank quiet zone", () => {
   const m = qr.createQrMatrix(SAMPLE);
   const lines = qr.matrixToTerminalLines(m.modules);
   assert.equal(lines.length, 19); // ceil((29 + 8) / 2)
   assert.ok(lines.every((line) => line.length === 37)); // 29 + 4*2
-  assert.equal(lines[0].trim(), "", "第一行应是纯静区");
-  assert.equal(lines[1].trim(), "", "第二行仍在静区内（上下各 4 模块 = 2 字符行）");
-  assert.match(lines[2], /^ {4}█/, "第三行起进入码面，左边是 4 字符静区");
-  assert.ok(lines.some((line) => line.includes("▀") || line.includes("▄")), "半块字符应出现");
+  assert.equal(lines[0].trim(), "", "first line should be pure quiet zone");
+  assert.equal(lines[1].trim(), "", "second line stays inside quiet zone (4 modules top = 2 char rows)");
+  assert.match(lines[2], /^ {4}█/, "third line enters QR matrix with 4-space left quiet zone");
+  assert.ok(lines.some((line) => line.includes("▀") || line.includes("▄")), "half-block chars should appear");
 });

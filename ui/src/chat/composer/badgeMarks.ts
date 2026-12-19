@@ -1,54 +1,54 @@
 /**
- * 标签页标题 / favicon 角标的纯逻辑（P9 修复线 W，review-1 P2-2）。
+ * Pure logic for tab title / favicon badges (P9 fix line W, review-1 P2-2).
  *
- * 从 chat/composer/faviconBadge.ts 拆出来（那个文件 import React，node --test 不能直接加载；
- * 这里零依赖，测试直接加载 .ts）。三种角标：
- *  - done    ：完成，蓝点（--cw-blue 浅色值 #047ABD）
- *  - error   ：回合出错，红圈 + 白色「!」（--cw-pi-error 浅色值 #9C4558）
- *  - waiting ：有任意「等你回答」，蓝圈 + 白色「?」，**优先级最高**（高于完成/出错角标）；
- *              标题前缀由 usePageTitle 写「? 」，本文件的 badgeTitle 也认这个前缀，切换时不产生「? ?」。
+ * Extracted from chat/composer/faviconBadge.ts (which imports React and cannot be loaded directly by node --test;
+ * this module has zero dependencies so tests load the .ts file directly). Three badge kinds:
+ *  - done    : completed, blue dot (--cw-blue light value #047ABD)
+ *  - error   : turn failed, red circle + white "!" (--cw-pi-error light value #9C4558)
+ *  - waiting : any pending "waiting for your response", blue circle + white "?", **highest priority** (overrides done/error);
+ *              the title prefix "? " is written by usePageTitle, and badgeTitle also recognizes it so switching never produces "? ?".
  *
- * favicon 不跟主题，颜色取浅色令牌值（与 P7 B2g 的完成/出错角标同口径）。
+ * Favicons do not follow the theme; colors use light-mode token values (matching P7 B2g done/error badges).
  */
 
-/** 角标的三种形态（waiting 为 P9 修复线 W 新增；标题前缀 / favicon 共用）。 */
+/** Three badge kinds (waiting added in P9 fix line W; shared by title prefix / favicon). */
 export type CompletionBadgeKind = "done" | "error" | "waiting"
 
-/** favicon 角标的颜色：完成与等你回答都是蓝（--cw-blue #047ABD），出错是红（--cw-pi-error #9C4558）。 */
+/** Favicon badge colors: blue for done and waiting (--cw-blue #047ABD), red for error (--cw-pi-error #9C4558). */
 export const BADGE_COLOR: Readonly<Record<CompletionBadgeKind, string>> = { done: "#047ABD", error: "#9C4558", waiting: "#047ABD" }
 
-/** 标题最前面的状态标记（忙碌 ● / 后台跑完 ✓ / 完成角标 ! / 等你回答 ?）。只在最前面去一次，不碰会话名。 */
+/** Leading status marker in the tab title (busy ● / background done ✓ / completion ! / waiting ?). Stripped once at the start without touching the session name. */
 export const TITLE_MARK = /^(?:●|✓|!|\?)\s+/
 
-/** 角标标题前缀。 */
+/** Badge title prefix. */
 export const BADGE_MARK: Readonly<Record<CompletionBadgeKind, string>> = { done: "● ", error: "! ", waiting: "? " }
 
-/** 去掉已有状态前缀；空标题回落到 pi，避免出现只有角标的标签页。 */
+/** Strip any existing status prefix; fall back to "pi" when empty to avoid a badge-only tab. */
 export function stripTitleMark(value: string): string {
   return value.replace(TITLE_MARK, "").trim()
 }
 
-/** 叠角标前先清掉旧前缀，确保重复调用不会叠加（含「? 」→「● 」的互相覆盖）。 */
+/** Clear any old prefix before applying the badge so repeated calls never stack (including "? " -> "● " overwrites). */
 export function badgeTitle(base: string, kind: CompletionBadgeKind): string {
   const clean = stripTitleMark(base) || "pi"
   return `${BADGE_MARK[kind]}${clean}`
 }
 
 /**
- * 优先级（review-1 P2-2）：有「等你回答」时角标就是 waiting，压过完成 / 出错；
- * 没有 waiting 时保持原来的完成 / 出错角标行为（completion 原样返回）。
+ * Priority (review-1 P2-2): any waiting item forces "waiting", overriding done / error;
+ * without waiting, preserve the original done / error completion badge behavior (return completion as-is).
  */
 export function badgeKindOf(input: { waiting?: number; completion: CompletionBadgeKind | null }): CompletionBadgeKind | null {
   return (input.waiting ?? 0) > 0 ? "waiting" : input.completion
 }
 
 /**
- * 在原始 favicon SVG 的右下角画角标；只追加节点，不改原图。
- * 原图是 560×560 viewBox（ui/public/favicon.svg），坐标按同一画布给出。
- *  - done    ：白色描边的蓝点；
- *  - error   ：红圈 + 白色「!」；
- *  - waiting ：蓝圈 + 白色「?」（问号 = 上半圆弧 + 短尾 + 下方圆点，笔画圆头）。
- * color 不传 = BADGE_COLOR[kind]。原图不是合法结尾的 SVG 时原样返回（不伪造）。
+ * Draw a badge at the bottom-right of the original favicon SVG; only appends nodes without mutating the source art.
+ * The source uses a 560x560 viewBox (ui/public/favicon.svg); coordinates match that canvas.
+ *  - done    : blue dot with white stroke;
+ *  - error   : red circle + white "!";
+ *  - waiting : blue circle + white "?" (question mark = upper arc + short stem + dot below, round caps).
+ * Omitting color defaults to BADGE_COLOR[kind]. Returns the source unchanged if it is not a valid closing SVG tag.
  */
 export function completionBadgeSvg(source: string, kind: CompletionBadgeKind, color: string = BADGE_COLOR[kind]): string {
   if (!source || !/<\/svg>\s*$/i.test(source)) return source
@@ -62,7 +62,7 @@ export function completionBadgeSvg(source: string, kind: CompletionBadgeKind, co
   return source.replace(/<\/svg>\s*$/i, `${mark}</svg>`)
 }
 
-/** SVG → data URI（favicon 用）。 */
+/** SVG -> data URI (for favicon). */
 export function svgDataUri(source: string): string {
   return `data:image/svg+xml,${encodeURIComponent(source)}`
 }

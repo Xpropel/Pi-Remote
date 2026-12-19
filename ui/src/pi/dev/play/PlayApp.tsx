@@ -8,10 +8,10 @@ import { PlayCOverlays, PlayCSheets, PlayDock, PlayNewSession, PlaySettings } fr
 import { usePlayUi, type PlayPreset, type PlaySlotProps } from "./state"
 
 /**
- * #/play 的外壳（P4，R2/p4-lanes.md §4）：外壳级状态 + 快捷键接线，内容全部来自三条线各自的 play/<线>.tsx。
- * 快捷键（桌面）：⇧⌘O 新建会话、⌘K 命令面板、⌘B 侧栏 expanded ↔ rail、⌘. 右 pane、⌘, 设置；
- * Esc 分层：菜单 → 浮层 → 停止生成（usePiShellShortcuts，canStop 按 composerBlockOf 算）。
- * 本文件归 p4-base；各线不改它，需要新槽位时写 R2/lane-requests/p4-<线>.md。
+ * Shell for #/play (P4, R2/p4-lanes.md §4): shell-level state + keyboard shortcuts, with all content supplied by each lane's play/<lane>.tsx.
+ * Shortcuts (desktop): Shift+Cmd+O new session, Cmd+K command palette, Cmd+B sidebar expanded <-> rail, Cmd+. right pane, Cmd+, settings;
+ * Esc layering: menu -> overlay -> stop generating (usePiShellShortcuts, canStop derived from composerBlockOf).
+ * Owned by p4-base; individual lanes should not edit this file — request new slots via R2/lane-requests/p4-<lane>.md.
  */
 export function PlayApp({ screen, preset, viewport }: { screen: string; preset: PlayPreset; viewport: PiLayout }) {
   const phone = viewport === "phone"

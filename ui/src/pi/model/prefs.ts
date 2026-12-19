@@ -1,9 +1,9 @@
 /**
- * 新界面的本机偏好与迁移（plan §7.3 settings / quick-settings、design §1.13、§3.5；取代 style/prefs.ts）。纯函数，node --test 直接加载。
- * 读写 localStorage 由 P5 的 hook 做；这里只负责"存的东西 → 合法的偏好"。
- * 偏好是用户设置，不是数据：缺的字段用默认值，这和 §1.9 的"缺数据不填"不冲突。
- * 界面只剩 Cursor 风格一套：旧版本存过的 `ui`（cursor / claude / codex）和旧皮肤的平台标签 `uiPlatformTab` / `deviceByPlatform`
- * 在迁移时按"多余字段"直接丢掉，不报错；版本号不升（升了会把所有人的偏好重置成默认值）。
+ * Local preferences and migration for the new UI (plan §7.3 settings / quick-settings, design §1.13, §3.5; replaces style/prefs.ts). Pure functions, loaded directly by node --test.
+ * P5 hook handles localStorage I/O; this module only converts "stored value -> valid prefs".
+ * Preferences are user settings, not telemetry: missing fields use defaults (does not conflict with §1.9 "never fabricate data").
+ * Only the Cursor UI remains: legacy `ui` (cursor / claude / codex) and platform tabs `uiPlatformTab` / `deviceByPlatform`
+ * are silently dropped as unknown fields during migration without bumping schema version (bumping would reset everyone's prefs).
  */
 import type { PiGrouping } from "./sidebarGroups.ts"
 import type { PiDensity } from "./toolWeight.ts"
@@ -11,31 +11,31 @@ import { PI_MOBILE_NAV_DEFAULT, PI_MOBILE_NAV_MODES, type PiMobileNavMode } from
 import { clampSidebarWidth } from "../sidebar/storage.ts"
 
 export const PI_PREFS_KEY = "pi_remote_pi_prefs"
-/** 旧界面的偏好键（style/prefs.ts 的 styleKey）；只读，用来迁移 */
+/** Legacy UI preference key (style/prefs.ts styleKey); read-only, for migration */
 export const LEGACY_STYLE_KEY = "pi_remote_style"
-/** 旧界面的主题键（index.html 首帧脚本："light" / "dark" = 手动，缺省 = 跟随系统）；只读，主题迁移的来源（P6.4） */
+/** Legacy theme key (index.html boot script: "light" / "dark" = manual, absent = follow system); read-only migration source (P6.4) */
 export const LEGACY_THEME_KEY = "pi-remote.theme"
 export const PI_PREFS_VERSION = 1
 
 export type PiThemePref = "system" | "light" | "dark"
 export type PiDeliveryPref = "steer" | "follow_up"
-/** G2 审批门档位（与桥侧 APPROVAL_GATE_TIERS、relay 转发白名单同值） */
+/** G2 approval gate tiers (matches bridge APPROVAL_GATE_TIERS and relay forwarding allowlist) */
 export type PiApprovalGateTier = "high-risk" | "all-non-readonly" | "list"
 export const PI_APPROVAL_GATE_TIERS: readonly PiApprovalGateTier[] = ["high-risk", "all-non-readonly", "list"]
 
 export type PiPrefs = {
   v: typeof PI_PREFS_VERSION
-  /** 主题：默认跟随系统（§1.11） */
+  /** Theme: defaults to follow system (§1.11) */
   theme: PiThemePref
-  /** 工具显示密度：默认平衡（§1.5） */
+  /** Tool display density: defaults to balanced (§1.5) */
   density: PiDensity
-  /** 列表分组：默认设备与目录（D-07） */
+  /** List grouping: defaults to device + directory (D-07) */
   grouping: PiGrouping
-  /** 默认投递："插入当前回合"（决定 10） */
+  /** Default delivery mode: "steer" (decision 10) */
   delivery: PiDeliveryPref
-  /** 回合结束提示音，默认关 */
+  /** Turn completion sound, default off */
   completionSound: boolean
-  /** 对话框远程应答（O2），默认开（与 ask_user 同口径；无 viewer 在线时桥侧自动回落本机终端，显式关仍生效） */
+  /** Remote dialog answering (O2), default on (same as ask_user; bridge falls back to local terminal when no viewer is online, explicit off still applies) */
   dialogRemoteAnswer: boolean
   /** G1 ask_user tool switch (sent to the bridge via ask_user_switch).
    *  Default ON since the fix wave of 2026-10-30 (ruling D): the device-side
@@ -43,17 +43,17 @@ export type PiPrefs = {
    *  an off default here would mask the device default end to end. A stored
    *  explicit false still wins -- only the fallback changed. */
   askUserEnabled: boolean
-  /** G2 工具执行审批门开关（经 approval_gate_switch 下达桥），默认关 */
+  /** G2 tool execution approval gate toggle (sent to bridge via approval_gate_switch), default off */
   approvalGateEnabled: boolean
-  /** G2 审批门档位（与桥侧 APPROVAL_GATE_TIERS 同值），默认只问高危 */
+  /** G2 approval gate tier (matches bridge APPROVAL_GATE_TIERS), default high-risk only */
   approvalGateTier: PiApprovalGateTier
-  /** P11 侧栏宽度（px，220–360；设备本地，不同步；默认 272） */
+  /** P11 sidebar width (px, 220-360; device-local, unsynced; default 272) */
   sidebarWidth: number
-  /** P11 侧栏折叠态（56px 图标列；设备本地，不同步；默认展开） */
+  /** P11 sidebar collapsed state (56px icon rail; device-local, unsynced; default expanded) */
   sidebarCollapsed: boolean
-  /** P11 移动端导航双模式（默认 list；**唯一走 prefs-sync 的 P11 字段**，跨设备跟随账号） */
+  /** P11 mobile nav mode (default list; **the only P11 field synced via prefs-sync**, follows account across devices) */
   mobileNav: PiMobileNavMode
-  /** P11 工具行常驻搜索框（默认关；设备本地） */
+  /** P11 persistent search input in sidebar tool row (default off; device-local) */
   sidebarPersistentSearch: boolean
 }
 
@@ -95,31 +95,31 @@ function bool(value: unknown, fallback: boolean): boolean {
 
 const THEME_PREFS: readonly PiThemePref[] = ["system", "light", "dark"]
 
-/** 新键内容里的主题（不合法 / 没有 = null） */
+/** Theme inside new key (invalid / missing = null) */
 export function storedThemeOf(stored: unknown): PiThemePref | null {
   const theme = obj(stored)?.theme
   return typeof theme === "string" && (THEME_PREFS as readonly string[]).includes(theme) ? (theme as PiThemePref) : null
 }
 
 /**
- * 主题偏好（P6.4，R2/p6-lanes.md §2.6）：新键 PI_PREFS_KEY 里有合法的 theme 就用它；没有时取旧键 LEGACY_THEME_KEY 的
- * light / dark（旧键只有这两个值，缺省 = 跟随系统）；都没有 = "system"。ui/index.html 的首帧脚本照抄同一条规则（test/pi-p6-a 两边逐条比）。
+ * Theme preference (P6.4, R2/p6-lanes.md §2.6): uses valid theme in PI_PREFS_KEY if present; otherwise reads legacy LEGACY_THEME_KEY
+ * light / dark (legacy key only has these two, absent = follow system); otherwise "system". ui/index.html boot script duplicates this rule (verified by test/pi-p6-a).
  */
 export function piThemePrefOf(stored: unknown, legacyTheme?: unknown): PiThemePref {
   return storedThemeOf(stored) ?? (legacyTheme === "light" || legacyTheme === "dark" ? legacyTheme : "system")
 }
 
-/** 主题偏好 + 系统是不是深色 → 实际主题 */
+/** Theme preference + system dark flag -> resolved theme */
 export function resolvePiTheme(pref: PiThemePref, systemDark: boolean): "light" | "dark" {
   return pref === "system" ? (systemDark ? "dark" : "light") : pref
 }
 
 /**
- * 存储内容 → 偏好。
- * - stored：新键 PI_PREFS_KEY 的内容（JSON 字符串或对象）；字段逐个校验，不合法的回落默认值，多余字段丢掉。
- * - legacy：旧键 pi_remote_style 的内容；只在新键不存在（null / undefined）时用，只搬 completionSound、dialogRemoteAnswer
- *   两个语义不变的开关。旧主题 / 皮肤 / 字体不搬（新界面只有浅色 + 深色，§1.3），旧 queueSend 是"立即发送"的打断方式，不是默认投递，也不搬。
- * - legacyTheme（P6.4）：旧主题键 pi-remote.theme 的内容；新键里没有合法 theme 时按 piThemePrefOf 搬 light / dark。不传 = 不搬（同 P5）。
+ * Stored value -> valid preferences.
+ * - stored: contents of new key PI_PREFS_KEY (JSON string or object); validates each field, falls back to defaults on invalid values, drops extra fields.
+ * - legacy: contents of legacy key pi_remote_style; used only when new key is absent (null / undefined), migrating only completionSound and dialogRemoteAnswer
+ *   (semantics unchanged). Legacy theme / skin / font are dropped (new UI has light + dark only, §1.3); legacy queueSend meant "send immediately" interrupt, not default delivery, so dropped.
+ * - legacyTheme (P6.4): contents of legacy theme key pi-remote.theme; migrates light / dark via piThemePrefOf when new key lacks a valid theme. Omit to skip (same as P5).
  */
 export function migratePiPrefs(stored: unknown, legacy?: unknown, legacyTheme?: unknown): PiPrefs {
   const cur = obj(stored)
@@ -153,17 +153,17 @@ export function migratePiPrefs(stored: unknown, legacy?: unknown, legacyTheme?: 
   }
 }
 
-/** 改一项：分组方式变了时要清掉"更多 N"的展开状态（§3.3），由调用方据此清 usePiUiState.expanded */
+/** Update one preference: changing groupBy requires clearing "Show N more" expansion state (§3.3) in usePiUiState.expanded by caller */
 export function setPiPref<K extends Exclude<keyof PiPrefs, "v">>(prefs: PiPrefs, key: K, value: PiPrefs[K]): { prefs: PiPrefs; clearExpanded: boolean } {
   const next = migratePiPrefs({ ...prefs, [key]: value })
   return { prefs: next, clearExpanded: key === "grouping" && next.grouping !== prefs.grouping }
 }
 
 /**
- * P11 prefs-sync（additive）：`mobileNav` 是唯一同步字段。
- * - 上行：只发 {mobileNav}，不复活 R4-1 外观五字段旧通道；
- * - 下行：校验 list|drawer，坏值返回 null（保留本地值），未知/缺字段=旧 relay；
- * - 宽度/折叠/常驻搜索是设备本地偏好，**不得**进入同步子集。
+ * P11 prefs-sync (additive): `mobileNav` is the sole synced field.
+ * - Upstream: sends only {mobileNav}, never revives the legacy R4-1 five-field appearance channel;
+ * - Downstream: validates list|drawer, returns null on invalid values (preserves local value), unknown/missing field = legacy relay;
+ * - width/collapsed/persistent search are device-local prefs and **must never** enter the synced subset.
  */
 export function mobileNavFromPrefsSubset(raw: unknown): PiMobileNavMode | null {
   const rec = obj(raw)

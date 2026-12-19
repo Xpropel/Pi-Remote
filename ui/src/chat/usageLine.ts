@@ -1,18 +1,18 @@
 import type { Block } from "@/relay/transcript"
 
-/** 只关心判定需要的最小形状；React 组件与单测都能直接用 Item 传进来。 */
+/** Minimal shape needed for the check; both React components and unit tests can pass Item directly. */
 type UsageItem = { blocks: readonly (Block | null | undefined)[]; live?: boolean }
 
 /**
- * token 用量行只在「这一轮助手回复的最后一个有效内容块是文本」时显示。
+ * Show the token usage line only when the last effective content block of an assistant reply is text.
  *
- * pi 每跑一步工具都会落一条独立的 assistant 消息，这些中间消息同样带 usage；
- * 如果每条都渲染，同一轮会在工具卡后出现一次、最终回答后又一次。
- * 这里从尾部跳过空 thinking / 空文本，找到第一个有效块：
- *   - text   → 这是最终回答，显示；
- *   - tool   → 工具调用段（可能前面还有 text），不显示；
- *   - thinking（有内容）→ 没有可展示的最终文本，不显示。
- * 流式中的 live 消息一律不显示，等定稿后再按同一规则判断。
+ * pi emits a separate assistant message after each tool step, and those intermediate messages also carry usage;
+ * rendering every one would show usage after tool cards and again after the final answer.
+ * Walk backwards skipping empty thinking / empty text to find the first effective block:
+ *   - text     -> final answer, show;
+ *   - tool     -> tool-call segment (may follow text), hide;
+ *   - thinking (non-empty) -> no final text to display, hide.
+ * Streaming live messages never show it; evaluate the same rule once finalized.
  */
 export function shouldShowUsage(item: UsageItem): boolean {
   if (item.live) return false

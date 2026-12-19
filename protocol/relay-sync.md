@@ -1,163 +1,161 @@
-# relay 同步/去重契约（v4）
+# relay sync and deduplication contract (v4)
 
-> 本文补齐 `protocol/v4.json` 里只有一句说明、却没有可执行细节的两类契约：
-> **断线同步（sync.v3）** 与 **命令幂等/去重（msg.cid / dedupeKey）**，并写明握手版本与
-> 偏好同步（prefs.sync）的裁决边界。帧名与字段仍以 `v4.json` / `relay/protocol.json` 为准；
-> 本文只定义"同一帧重复/乱序/迟到时两端怎么对齐"，不新增帧类型。
+> This document fills in the executable details for two contracts that only have a one-line summary in `protocol/v4.json`:
+> **reconnect sync (`sync.v3`)** and **command idempotency/deduplication (`msg.cid` / `dedupeKey`)**, along with handshake versioning and
+> preference sync (`prefs.sync`) conflict boundaries. Frame names and fields remain authoritative in `v4.json` / `relay/protocol.json`;
+> this document only defines how both ends align when the same frame is duplicated, out of order, or late, without adding frame types.
 >
-> 改动协议后先跑 `node protocol/sync.cjs`（把 `v4.json` 同步到 relay/extension 副本），
-> 再跑 `test/protocol.test.js`、`test/relay-runtime-hardening.test.js`、`test/prefs-sync.test.mjs`
-> 与 `test/relay-low-fixes.test.js`。
+> After changing the protocol, run `node protocol/sync.cjs` (to sync `v4.json` to the relay and extension copies),
+> then run `test/protocol.test.js`, `test/relay-runtime-hardening.test.js`, `test/prefs-sync.test.mjs`,
+> and `test/relay-low-fixes.test.js`.
 
-## 1. 版本与握手
+## 1. Versions and Handshake
 
-- `v4.json.proto` 是 relay 当前实现的版本，`minProto` 是仍能理解的最低版本（当前 3）。
-- `auth.proto` 缺省：按兼容期旧客户端处理，relay 回自己支持的协议版本，caps 按已知名字过滤。
-  这是既有兼容行为，**不是**"协议版本被静默抬高"。
-- `auth.proto` 显式存在但无法解析为整数、或 `< minProto`：**拒绝握手**，不得按 `minProto`
-  放行。relay 回
-  `{type:"auth_result", ok:false, code:"unsupported", error:"协议版本过低…", proto, minProto}`，
-  随后以 `4003` 关闭连接。viewer/local 两个通道同一口径。
-- `auth.proto > proto`：按本 relay 的 `proto` 说话（向前兼容），客户端按 `auth_result.proto`
-  与 `caps` 降级，不假设 relay 认识未来帧。
-- `caps` 只认 `v4.json.caps` 里登记过的名字；未登记的能力名不进入连接的 caps 集合。
+- `v4.json.proto` is the protocol version currently implemented by the relay; `minProto` is the lowest version it can still understand (currently 3).
+- Missing `auth.proto`: treated as a legacy client during the compatibility period; the relay responds with its supported protocol version and filters `caps` by known names.
+  This is existing compatibility behavior, **not** silently bumping the protocol version.
+- Explicit `auth.proto` that cannot be parsed as an integer, or is `< minProto`: **reject the handshake**; do not accept it as `minProto`. The relay sends
+  `{type:"auth_result", ok:false, code:"unsupported", error:"Protocol version is too low...", proto, minProto}`,
+  and then closes the connection with `4003`. Both the viewer and local channels follow the same rule.
+- `auth.proto > proto`: speak the relay's `proto` (forward compatibility); the client degrades according to `auth_result.proto`
+  and `caps` without assuming the relay recognizes future frames.
+- `caps` only accepts names registered in `v4.json.caps`; unregistered capability names are excluded from the connection's caps set.
 
-## 2. 断线同步（sync.v3）
+## 2. Reconnect Sync (`sync.v3`)
 
-同步的单位是**房间**，锚点是 `{rev, seq}`：
+Sync operates per **room**, anchored by `{rev, seq}`:
 
-| 字段 | 含义 |
+| Field | Meaning |
 |---|---|
-| `rev` | 存储世代/重写代号。存储被重置、全量重写或世代变化时改变；`rev` 对不上 = 增量不可用。 |
-| `seq` | 房间内消息/事件记录的单调序号。只保证同一 `rev` 内递增。 |
-| `epoch` | 扩展侧分支/实例换代计数（`navigate_tree`、终端 `/tree`、扩展实例更替）。`epoch` 变化只用于判断是否要重置存储，**不等于** `rev`。 |
+| `rev` | Storage generation / rewrite identifier. Changes when storage is reset, fully rewritten, or advances a generation; a mismatched `rev` means incremental sync is unusable. |
+| `seq` | Monotonic sequence number for messages/events in a room. Guaranteed to increase only within the same `rev`. |
+| `epoch` | Extension-side branch/instance generation counter (`navigate_tree`, terminal `/tree`, extension instance replacement). An `epoch` change only decides whether to reset storage and does **not** equal `rev`. |
 
-### 2.1 local → relay
+### 2.1 local -> relay
 
-1. 连接后 `room_register`，relay 回 `room_registered{room, epoch, rev, seq, msgCount, firstHash,
-   lastHash, tailHashes}`。这是扩展侧的同步锚点。
-2. 扩展可发 `sync` 做轻量探测，relay 只重发 `room_registered`，不改注册信息。
-3. 扩展用 `snapshot{mode}` 提交正文：
-   - `mode:"append"`：只上传尾部，`base` 必须与存储锚点一致；不一致时 relay 回
-     `snapshot_request{room, reason}`，扩展必须改发全量 `snapshot`（不带 `mode:"append"`）。
-   - 不带 `mode:"append"`：全量快照，relay 按首尾 hash 合并/补种；空全量快照也是权威快照
-     （表示"这个会话确实还没有消息"），会用空快照收掉等待中的 viewer。
-4. 扩展断线重连后先拿 `room_registered` 的 `rev/seq/tailHashes` 判断续传，不得无条件先推全量。
+1. After connecting, send `room_register`; the relay replies with `room_registered{room, epoch, rev, seq, msgCount, firstHash,
+   lastHash, tailHashes}`. This is the extension-side sync anchor.
+2. The extension may send `sync` as a lightweight probe; the relay only resends `room_registered` without modifying registration info.
+3. The extension submits content with `snapshot{mode}`:
+   - `mode:"append"`: uploads only the tail; `base` must match the stored anchor. On mismatch, the relay sends
+     `snapshot_request{room, reason}`, and the extension must resend a full `snapshot` (without `mode:"append"`).
+   - Without `mode:"append"`: full snapshot; the relay merges/seeds using head and tail hashes. An empty full snapshot is also authoritative
+     (meaning "this session genuinely has no messages yet") and completes waiting viewers with an empty snapshot.
+4. After reconnecting, the extension must first inspect `rev/seq/tailHashes` from `room_registered` to decide whether to resume; it must not unconditionally push a full snapshot.
 
-### 2.2 viewer → relay
+### 2.2 viewer -> relay
 
-1. viewer 用 `subscribe{room, since?}` 订阅；`since` 是上次收到的 `{rev, seq}`。
-2. `since.rev` 与当前存储 `rev` 相同且 `since.seq` 可对齐 → relay 回
-   `snapshot{delta:true, baseSeq, messages}` 增量；否则回全量 `snapshot`。
-3. `snapshot` 之后 relay 按固定顺序补缓存态（待发队列、任务清单、进行中工具、自动重试、
-   本机弹窗、扩展状态、compaction）；**客户端不得把 `snapshot` 之后的补发帧当作新消息**
-   重复插入，按 `seq` 去重（无 `seq` 的缓存帧按类型/槽位覆盖）。
-4. 同一 `rev` 内 `seq <= 已收到 seq` 的 `room_event` 直接丢弃；`seq` 跳号才允许触发重订阅。
-5. `rev` 变化 = 存储换代：客户端清掉该房增量基线，按全量 `snapshot` 重建。
+1. The viewer subscribes with `subscribe{room, since?}`; `since` is the last received `{rev, seq}`.
+2. If `since.rev` matches the current stored `rev` and `since.seq` aligns -> the relay replies with
+   `snapshot{delta:true, baseSeq, messages}` (incremental); otherwise it sends a full `snapshot`.
+3. After `snapshot`, the relay replays cached state in a fixed order (pending queues, task list, running tools, auto-retry,
+   host dialogs, extension status, compaction). **Clients must not insert post-snapshot replay frames as duplicate new messages**;
+   deduplicate by `seq` (and overwrite cached frames without `seq` by type/slot).
+4. Within the same `rev`, drop any `room_event` with `seq <= last received seq`; only a gap in `seq` should trigger resubscription.
+5. A change in `rev` means a storage generation reset: the client clears that room's incremental baseline and rebuilds from the full `snapshot`.
 
-### 2.3 对账责任
+### 2.3 Reconciliation Responsibility
 
-- relay 是 `rev/seq` 的权威；客户端只携带自己**最后成功应用**的锚点，不自行推进。
-- 扩展的 `room_registered` 锚点与 relay 的 `rev/seq` 不一致时，以 relay 回包为准，
-  由扩展决定续传/全量；relay 不猜测客户端缺了哪些消息。
+- The relay is authoritative for `rev/seq`; clients only send the anchor they **last successfully applied** and do not advance it on their own.
+- When the extension's `room_registered` anchor disagrees with the relay's `rev/seq`, the relay response wins and the extension decides whether to resume or send a full snapshot; the relay does not guess which messages a client missed.
 
-## 3. 命令幂等与去重（dedupeKey / cid）
+## 3. Command Idempotency and Deduplication (`dedupeKey` / `cid`)
 
-### 3.1 帧与超时
+### 3.1 Frames and Timeouts
 
 ```
-viewer → relay   {type:"command", id, command, args, room? | deviceId?, dedupeKey?}
-relay → viewer   {type:"command_accepted", id, room?, deviceId?, timeoutMs, dedup?}
-relay → local    {type:"command", id:<wireId>, command, args, timeoutMs, room?, deviceId?}
-local → relay    {type:"command_result", id:<wireId>, ok, data? | error?, code?}
-relay → viewer   {type:"ack", id, ok, data? | error?, code?, dedup?}
+viewer -> relay   {type:"command", id, command, args, room? | deviceId?, dedupeKey?}
+relay -> viewer   {type:"command_accepted", id, room?, deviceId?, timeoutMs, dedup?}
+relay -> local    {type:"command", id:<wireId>, command, args, timeoutMs, room?, deviceId?}
+local -> relay    {type:"command_result", id:<wireId>, ok, data? | error?, code?}
+relay -> viewer   {type:"ack", id, ok, data? | error?, code?, dedup?}
 ```
 
-- `command` 的 `id` 是 viewer 的请求号；转发给 local 时 relay 换成一词一用的 `wireId`，
-  `command_result.id` 必须回 `wireId`。
-- relay 是超时的唯一权威：`command_accepted.timeoutMs` 就是 relay 的等待上限（分档见
-  `relay/commands.js` 的 `commandTimeoutMs`）。扩展可用更短的内部预算先回结果，
-  但不能晚于 relay 的 `timeoutMs` 才回。
-- relay 超时回 `ack{ok:false, code:"timeout", retryable:true}`；它只表示"relay 不等了"，
-  不表示设备没执行。relay 不向设备发明"取消"指令（协议目前没有安全的取消帧）。
+- `command.id` is the viewer's request id; when forwarding to local, the relay replaces it with a single-use `wireId`,
+  and `command_result.id` must echo `wireId`.
+- The relay is the sole authority for timeouts: `command_accepted.timeoutMs` is the relay's wait cap (see
+  `commandTimeoutMs` in `relay/commands.js` for tiers). The extension may return early with a shorter internal budget,
+  but must not wait longer than the relay's `timeoutMs` before replying.
+- On timeout, the relay sends `ack{ok:false, code:"timeout", retryable:true}`. This only means "the relay stopped waiting",
+  not that the device didn't execute the command. The relay does not invent a "cancel" command for the device (the protocol currently has no safe cancel frame).
 
-### 3.2 dedupeKey
+### 3.2 `dedupeKey`
 
-- `dedupeKey` 由 viewer 生成，用于**同一逻辑请求的重发**（断线重连、UI 自动重试）。
-- relay 计算实际去重键：
+- `dedupeKey` is generated by the viewer for **retrying the same logical request** (reconnects, automatic UI retries).
+- The relay computes the actual deduplication key as:
 
   ```
   dedupeKey = scope | command | sha1(stableJson(args))[0:16] | client dedupeKey
-  scope     = room.id（按房间寻址）或 deviceId（设备级命令 / harness_start）
+  scope     = room.id (room-addressed) or deviceId (device-level command / harness_start)
   ```
 
-  - 参数用**稳定序列化**（对象键排序、数组保序）后再摘要；参数键序不同视为同一请求。
-  - 键同时绑定 `scope`、`command`、`args` 摘要和客户端 key。**只复用 key 但换了命令/参数
-    不会命中去重**，必须作为新命令执行（防止回放上一个结果）。
-  - 摘要只进日志/Map，不把正文或大 base64 放进键。
+  - Arguments are **canonically serialized** (sorted object keys, array order preserved) before hashing, so different key orders map to the same request.
+  - The key binds `scope`, `command`, the `args` digest, and the client key. **Reusing the same key with a different command or arguments
+    will not hit deduplication** and must execute as a new command (preventing replay of an unrelated prior result).
+  - Only the digest enters logs/Maps; message bodies and large base64 payloads are never placed in the key.
 
-### 3.3 命中语义
+### 3.3 Hit Semantics
 
-| relay 状态 | 收到同 key 重发 | 结果 |
+| Relay state | On retry with same key | Result |
 |---|---|---|
-| 未见过的 key | 正常转发 | 回 `command_accepted`（无 `dedup`），设备执行一次 |
-| 已完成（`done`） | 不转发 | 直接回 `ack`，带 `dedup:true` 与首次结果 |
-| 在飞（未 `done`） | 不重复转发 | 回 `command_accepted`（`dedup:true`），把该 viewer 加入同一批 waiter |
-| 超时但在对账窗口内 | 不重复转发 | 与"在飞"相同；迟到结果仍写入去重表，重发可回放 |
-| 对账窗口结束仍无结果 | 转发 | 视为新请求重新执行（`dedupeTtlMs` 内也可能被裁剪） |
+| Unseen key | Forward normally | Send `command_accepted` (no `dedup`); device executes once |
+| Completed (`done`) | Do not forward | Immediately send `ack` with `dedup:true` and the first result |
+| In flight (not `done`) | Do not forward again | Send `command_accepted` (`dedup:true`) and attach the viewer to the same waiter list |
+| Timed out but within reconcile window | Do not forward again | Same as in flight; late results still populate the dedupe table so retries can replay them |
+| After reconcile window expires with no result | Forward | Treated as a new request and executed again (may also be evicted within `dedupeTtlMs`) |
 
-- 去重表保留 `dedupeTtlMs`（默认 10 分钟），只淘汰**已完成且无等待者**的条目；
-  在飞条目不能被容量挤兑删掉。
-- 结果太大的命令（如读类）不长期留在去重表里，重发会重新执行；客户端应按结果大小
-  自行降低重发频率。
-- 超时后 relay 保留条目的**对账窗口**（`COMMAND_RECONCILE_GRACE_MS`，默认 60 秒）：
-  设备迟到回 `command_result` 时，relay 仍按 `wireId` 收下，执行服务端后置钩子
-  （例如删除会话后的副本清理）并更新去重表；带 key 的请求在窗口内重发能取回该结果。
-  窗口结束后条目才被清理。
+- The dedupe table retains entries for `dedupeTtlMs` (default 10 minutes) and only evicts **completed entries with no waiters**;
+  in-flight entries must never be evicted under capacity pressure.
+- Commands with oversized results (such as reads) are not retained long-term in the dedupe table; retries will execute them again. Clients should
+  throttle retries accordingly based on result size.
+- After timeout, the relay keeps entries open for a **reconciliation window** (`COMMAND_RECONCILE_GRACE_MS`, default 60 seconds):
+  when the device sends a late `command_result`, the relay still accepts it by `wireId`, runs server-side post hooks
+  (such as cleaning up server copies after session deletion), and updates the dedupe table so a retry carrying the key within the window retrieves that result.
+  Entries are only cleaned up once the window closes.
 
-### 3.4 cid 与 dedupeKey 的分工
+### 3.4 Division of Responsibility: `cid` vs `dedupeKey`
 
-- `cid` 属于**消息注入**（`prompt/steer/follow_up`）：扩展用它在回显、送达、失败事件之间对号，
-  不承担"同一条命令只执行一次"的职责。
-- `dedupeKey` 属于**命令通道**：只对 `type:"command"` 生效。消息类命令的幂等靠 `cid`
-  + 扩展侧待发队列；不要把两者混用。
-- 不带 `dedupeKey` 的命令不做跨重发去重：relay 只保证同一次转发内的 waiter 共享结果。
-  需要重发安全的客户端（尤其是删除/改名/切换类）必须带稳定 `dedupeKey`。
+- `cid` belongs to **message injection** (`prompt`/`steer`/`follow_up`): the extension uses it to correlate echo, delivery, and failure events;
+  it is not responsible for ensuring a generic command executes only once.
+- `dedupeKey` belongs to the **command channel**: it applies only to `type:"command"`. Idempotency for message commands relies on `cid`
+  plus the extension-side pending queue; do not mix the two.
+- Commands without `dedupeKey` are not deduplicated across retries: the relay only shares the result among waiters attached to the same forwarded attempt.
+  Clients that need retry safety (especially delete/rename/switch operations) must send a stable `dedupeKey`.
 
-### 3.5 超时/断线的结果归属
+### 3.5 Result Ownership on Timeout / Disconnect
 
-- viewer 断线：命令继续执行；结果留在去重表，重连后同 key 重发可回放（`dedup:true`）。
-- local 断线：所有等待该连接的条目立即失败 `code:"result_unknown"`（命令可能已执行），
-  不让 viewer 干等超时；带 key 的条目从去重表移除，避免把"未知"当成已完成回放。
-- 服务端后置钩子（`onResult`）即使 viewer 不在、relay 已超时，也必须在迟到结果到达时执行。
+- Viewer disconnect: the command keeps running; the result stays in the dedupe table so reconnecting and retrying with the same key replays it (`dedup:true`).
+- Local disconnect: all entries waiting on that connection fail immediately with `code:"result_unknown"` (the command may already have executed)
+  instead of leaving viewers waiting for timeout; keyed entries are removed from the dedupe table so "unknown" is never replayed as a completed result.
+- Server-side post hooks (`onResult`) must still run when a late result arrives, even if the viewer is gone and the relay already timed out.
 
-## 4. 偏好同步（prefs.sync）的裁决边界
+## 4. Preference Sync (`prefs.sync`) Conflict Boundaries
 
-- `prefs_set{subset, baseRev}` 的 `subset` 可以只带变化字段（当前 UI 只上行
-  `{mobileNav}`）。relay 按**字段合并**到当前记录：缺席字段保留原值，不能整份替换清空
-  别端同步的外观字段。
-- `rev` 由 relay 单调 +1，`updatedAt` 用 relay 时钟；客户端时钟不参与裁决。
-- `baseRev` 只用于诊断/日志：落后不拒绝（LWW，到达顺序裁决）。发送端必须以
-  `prefs_saved.rev` 对齐本地，并在收到 `prefs_changed` 时接受对方子集。
-- `auth_result.prefs` 是当前快照（无记录为 `null`）；未声明 `prefs.sync` 的连接不收
-  `prefs_changed`，回包也不带 prefs 字段。
+- `prefs_set{subset, baseRev}` may send only changed fields in `subset` (the current UI only sends
+  `{mobileNav}`). The relay **merges fields** into the current record: omitted fields keep their existing values and must not be wiped
+  by a partial update from another client.
+- `rev` is monotonically incremented by the relay and `updatedAt` uses the relay clock; client clocks do not decide conflicts.
+- `baseRev` is for diagnostics/logging only: stale values are not rejected (LWW, resolved by arrival order). The sender must align local state to
+  `prefs_saved.rev` and accept incoming subsets on `prefs_changed`.
+- `auth_result.prefs` is the current snapshot (`null` when no record exists). Connections that do not declare `prefs.sync` never receive
+  `prefs_changed`, and `auth_result` omits `prefs`.
 
-## 5. usage 刷新的请求号
+## 5. Request IDs for `usage` Refreshes
 
-- `usage_get{deviceId, requestId, force?}` 的 `requestId` 由 viewer 生成；relay 回
-  `usage_snapshot` 时原样带回，多个并发 viewer 各自拿到自己的 `requestId`。
-- relay 向设备发 `usage_refresh{requestId: relayRequestId}`。设备回的 `usage_snapshot`
-  必须带回同一个 `relayRequestId` 才能结案；缺失或不符的快照视为迟到/主动推送，
-  **不结案、不写缓存**（否则一条旧快照会顶掉刚发出的强制刷新）。
-- 没有等待中的刷新时，设备主动推送的 `usage_snapshot` 可以只用于预热 relay 缓存。
-- 等待超时（`usageRequestTimeoutMs`，默认 8 秒）→ 有缓存回 `available:true, stale:true`，
-  无缓存回 `available:false, reason:"timeout"`。
+- The viewer generates `requestId` for `usage_get{deviceId, requestId, force?}`; the relay echoes it verbatim in
+  `usage_snapshot`, so multiple concurrent viewers each receive their own `requestId`.
+- The relay sends `usage_refresh{requestId: relayRequestId}` to the device. The device's `usage_snapshot` reply
+  must echo the same `relayRequestId` to settle the refresh; snapshots with a missing or mismatched id are treated as late/unsolicited pushes
+  and **neither settle the request nor update the cache** (otherwise a stale snapshot could overwrite a freshly triggered forced refresh).
+- When no refresh is pending, unsolicited `usage_snapshot` pushes from the device may be used only to warm the relay cache.
+- On wait timeout (`usageRequestTimeoutMs`, default 8 seconds) -> return `available:true, stale:true` if cached,
+  or `available:false, reason:"timeout"` if not.
 
-## 6. 兼容性检查清单
+## 6. Compatibility Checklist
 
-- [ ] 新帧/新字段只在对方声明对应 cap 时发送；旧端既有字段不剥。
-- [ ] 改 `commandTimeoutMs` 分档时同步本文 §3.1 和 `DOC/50-protocol-delta.md` 的超时表。
-- [ ] 改去重键组成时同步本文 §3.2、`relay/commands.js` 与
-      `test/relay-runtime-hardening.test.js` 的"低-10"用例。
-- [ ] 改 `sync.v3` 的增量/全量判定时同步本文 §2 与 `test/integration-v4.test.mjs`。
-- [ ] 改偏好合并语义时同步本文 §4 与 `test/prefs-sync.test.mjs`。
+- [ ] Send new frames/fields only when the peer declares the corresponding cap; do not strip existing fields from legacy clients.
+- [ ] When changing `commandTimeoutMs` tiers, update §3.1 of this document and the timeout table in `DOC/50-protocol-delta.md`.
+- [ ] When changing dedupe key composition, update §3.2 of this document, `relay/commands.js`, and
+      the "low-10" test case in `test/relay-runtime-hardening.test.js`.
+- [ ] When changing incremental vs full snapshot rules for `sync.v3`, update §2 of this document and `test/integration-v4.test.mjs`.
+- [ ] When changing preference merge semantics, update §4 of this document and `test/prefs-sync.test.mjs`.

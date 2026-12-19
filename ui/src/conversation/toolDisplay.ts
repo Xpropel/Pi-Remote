@@ -1,13 +1,14 @@
 /**
- * 工具卡的“人话”展示模型（纯函数，不依赖 React/DOM）。
+ * Human-readable display model for tool cards (pure functions, no React/DOM).
  *
- * 数据纪律：只消费数据层真实存在的字段。
- *   - 现有四态 preparing / running / succeeded / failed 一一映射，不伪造
- *     queued / waiting_approval / denied / cancelled；
- *   - 退出码 / stderr 只在消息里确实带了 exitCode / stderr 时展示，缺就留空；
- *   - 参数还没流完时不把半截 JSON 当摘要。
+ * Data discipline: only consumes fields that genuinely exist in the data layer.
+ *   - Maps the four existing states preparing / running / succeeded / failed 1:1, never fabricating
+ *     queued / waiting_approval / denied / cancelled;
+ *   - Shows exitCode / stderr only when actually present on the message; leaves empty otherwise;
+ *   - Never treats incomplete streamed JSON args as a summary.
  */
 
+import { t, tpl } from "../i18n/index.ts"
 export type ToolDisplayState = "preparing" | "running" | "succeeded" | "failed"
 
 export type ToolLike = {
@@ -19,30 +20,30 @@ export type ToolLike = {
   errorText?: string
   exitCode?: number
   stderr?: string
-  /** 配置表声明 tasks 的工具才有：从 details 提升的任务清单（transcript 填充）。 */
+  /** Only present on tools declaring tasks in config: task list hoisted from details (populated by transcript). */
   tasks?: readonly { status: string }[]
 }
 
 export type ToolKind = "bash" | "read" | "write" | "edit" | "search" | "list" | "fetch" | "other"
 
 export type ToolHeadline = {
-  /** 动词；fallback 时为空，直接把工具真名当对象。 */
+  /** Verb; null on fallback, displaying the raw tool name directly as object. */
   verb: string | null
   object: string
-  /** 真名回退（未知工具）：对象段用等宽 + tertiary。 */
+  /** Raw-name fallback (unknown tool): object rendered in monospace + tertiary. */
   fallback: boolean
-  /** 弱化态（准备中）：对象段用 tertiary，不抢运行/失败的信号。 */
+  /** Muted state (preparing): object rendered in tertiary so it doesn't compete with running/failed signals. */
   muted: boolean
 }
 
 const VERBS: Record<Exclude<ToolKind, "other">, string> = {
-  bash: "运行",
-  read: "读取",
-  write: "写入",
-  edit: "编辑",
-  search: "搜索",
-  list: "列出",
-  fetch: "抓取",
+  bash: t("Run"),
+  read: t("Read"),
+  write: t("Write"),
+  edit: t("Edit"),
+  search: t("Search"),
+  list: t("List"),
+  fetch: t("Capture"),
 }
 
 const PATH_KEYS = ["path", "file_path", "filePath", "file", "target"] as const
@@ -61,7 +62,7 @@ function stringField(input: Record<string, unknown> | undefined, keys: readonly 
   return undefined
 }
 
-/** 输入参数：优先结构化 input；只有 argsText 完整可解析时才用，绝不拿半截 JSON 当摘要。 */
+/** Input params: prefer structured input; only parse argsText if complete JSON, never summarizing partial JSON. */
 export function toolInputOf(tool: ToolLike): Record<string, unknown> | undefined {
   if (tool.input && Object.keys(tool.input).length) return tool.input
   const text = (tool.argsText || "").trim()
@@ -76,7 +77,7 @@ export function toolInputOf(tool: ToolLike): Record<string, unknown> | undefined
 
 export function toolKind(name: string): ToolKind {
   const value = (name || "").toLowerCase()
-  // MCP 工具名是 server__tool 形式，别被末尾的 list/read 等词误分类。
+  // MCP tool names use server__tool format; don't misclassify by trailing list/read words.
   if (/^mcp[_:]/.test(value)) return "other"
   if (/bash|shell|terminal|exec|command|\brun\b|powershell/.test(value)) return "bash"
   if (/write|create|save|append|mkdir|touch/.test(value)) return "write"
@@ -88,12 +89,12 @@ export function toolKind(name: string): ToolKind {
   return "other"
 }
 
-/** 命令首行：空白折叠、96 字符封顶。 */
+/** First line of command: whitespace collapsed, capped at 96 chars. */
 export function commandSummary(value: string): string {
   return value.replace(/\r\n?/g, "\n").split("\n")[0].replace(/\s+/g, " ").trim().slice(0, 96)
 }
 
-/** 路径中段省略：首两段 + 末段（文件名全段保留）。 */
+/** Middle-truncated path: first two segments + last segment (full filename kept). */
 export function pathSummary(value: string): string {
   const cleaned = value.trim().replace(/\\/g, "/").replace(/\/+$/, "")
   const parts = cleaned.split("/").filter(Boolean)
@@ -101,7 +102,7 @@ export function pathSummary(value: string): string {
   return `${parts.slice(0, 2).join("/")}/…/${parts[parts.length - 1]}`
 }
 
-/** 目录：保留可读尾段，末尾补 `/`。 */
+/** Directory: keep readable trailing segment with trailing `/`. */
 export function directorySummary(value: string): string {
   const cleaned = value.trim().replace(/\\/g, "/")
   if (!cleaned) return ""
@@ -110,7 +111,7 @@ export function directorySummary(value: string): string {
   return shown ? `${shown}/` : "./"
 }
 
-/** URL 的 host + 首段路径，例如 example.com/docs。 */
+/** URL host + first path segment, e.g. example.com/docs. */
 export function urlSummary(value: string): string {
   const text = value.trim()
   try {
@@ -150,13 +151,13 @@ function objectOf(kind: ToolKind, input: Record<string, unknown> | undefined, na
 }
 
 /**
- * 头部“动词 + 对象”文法。入参没到（preparing 且无 input）显示“准备参数…”，
- * 工具类别未知时退回真名（等宽 500 tertiary），真名同时进 title。
+ * Header "verb + object" grammar. Shows "Preparing parameters..." before args arrive (preparing without input);
+ * falls back to raw tool name (mono 500 tertiary, also in title) when category is unknown.
  */
 export function toolHeadline(tool: ToolLike, display: ToolDisplayState = "preparing"): ToolHeadline {
   const input = toolInputOf(tool)
   if (!input && display === "preparing") {
-    return { verb: null, object: "准备参数…", fallback: false, muted: true }
+    return { verb: null, object: t("Preparing parameters…"), fallback: false, muted: true }
   }
   const kind = toolKind(tool.name)
   const verb = kind === "other" ? null : VERBS[kind]
@@ -173,7 +174,7 @@ export type OutputScale = {
   size: string
 }
 
-/** 只数数据层文本：行数按去掉末尾换行后的真实行数，体积按 UTF-8 字节。 */
+/** Counts raw data text only: line count excludes trailing newline, size is UTF-8 bytes. */
 export function outputScale(text: string): OutputScale {
   const normalized = (text || "").replace(/\r\n?/g, "\n")
   const trimmed = normalized.endsWith("\n") ? normalized.slice(0, -1) : normalized
@@ -185,14 +186,14 @@ export function outputScale(text: string): OutputScale {
 
 export type DiffCounts = { additions: number; deletions: number }
 
-/** U-3：工具耗时与 usage 用时统一 m:ss；正数不足 1s 进到 0:01，不显示 0:00。 */
+/** U-3: tool elapsed and usage duration share m:ss format; positive sub-second rounds up to 0:01 instead of 0:00. */
 export function formatElapsed(ms: number): string {
   if (!Number.isFinite(ms) || ms <= 0) return "0:00"
   const seconds = ms < 1000 ? 1 : Math.round(ms / 1000)
   return `${Math.floor(seconds / 60)}:${String(seconds % 60).padStart(2, "0")}`
 }
 
-/** U-3：tokens 紧凑格式，1_000 → 1k、3_200 → 3.2k、12_345 → 12.3k。 */
+/** U-3: compact token count, 1_000 -> 1k, 3_200 -> 3.2k, 12_345 -> 12.3k. */
 export function formatTokenCount(value: number): string {
   if (!Number.isFinite(value) || value <= 0) return ""
   if (value < 1000) return String(Math.round(value))
@@ -203,7 +204,7 @@ export function formatTokenCount(value: number): string {
 
 type SearchHits = { hits: number; files: number }
 
-/** 从 grep/find 的真实输出里数命中；格式对不上就返回 null，退回到输出规模。 */
+/** Count hits from real grep/find output; returns null if format doesn't match (falls back to output scale). */
 export function searchHitsOf(text: string): SearchHits | null {
   const files = new Set<string>()
   let hits = 0
@@ -217,8 +218,8 @@ export function searchHitsOf(text: string): SearchHits | null {
 }
 
 /**
- * 收起态结果摘要。只在成功/失败且卡片收起时调用；没有结构化数据就用输出规模，
- * 空输出显示“无输出”，被拒绝/取消/运行中返回 null（不编造）。
+ * Collapsed result summary. Called only when succeeded/failed and collapsed; uses output scale without structured data,
+ * "No output" for empty output, and null for denied/cancelled/running (never fabricated).
  */
 export function toolResultDigest(
   tool: ToolLike,
@@ -232,13 +233,13 @@ export function toolResultDigest(
   const hasStderr = !!tool.stderr?.trim()
 
   if (display === "failed") {
-    if (exit !== null) return scale.lines ? `退出 ${exit} · ${scale.lines} 行` : `退出 ${exit}`
-    return scale.lines ? `${scale.lines} 行` : null
+    if (exit !== null) return scale.lines ? tpl`Exited ${exit} · ${scale.lines} lines` : tpl`Exited ${exit}`
+    return scale.lines ? tpl`${scale.lines} lines` : null
   }
 
   if (tool.tasks && tool.tasks.length) {
     const done = tool.tasks.filter((task) => task.status === "completed").length
-    return `清单 ${done}/${tool.tasks.length}`
+    return tpl`Manifest ${done}/${tool.tasks.length}`
   }
   const kind = toolKind(tool.name)
   if ((kind === "edit" || kind === "write") && diff) {
@@ -246,19 +247,19 @@ export function toolResultDigest(
   }
   if (kind === "search") {
     const hits = searchHitsOf(text)
-    if (hits) return `${hits.hits} 处 · ${hits.files} 个文件`
+    if (hits) return tpl`${hits.hits} locations · ${hits.files} files`
   }
   if (kind === "bash") {
-    const code = exit !== null && (exit !== 0 || hasStderr) ? `退出 ${exit}` : ""
-    const scaleText = scale.lines ? `${scale.lines} 行 · ${scale.size}` : "无输出"
+    const code = exit !== null && (exit !== 0 || hasStderr) ? tpl`Exited ${exit}` : ""
+    const scaleText = scale.lines ? tpl`${scale.lines} lines · ${scale.size}` : t("No output")
     return code ? `${code} · ${scaleText}` : scaleText
   }
-  if (!scale.lines) return "无输出"
-  if (kind === "read") return `${scale.lines} 行`
-  return `${scale.lines} 行 · ${scale.size}`
+  if (!scale.lines) return t("No output")
+  if (kind === "read") return tpl`${scale.lines} lines`
+  return tpl`${scale.lines} lines · ${scale.size}`
 }
 
-/** 输出按行：保留空行，去掉文件末尾那一个换行。 */
+/** Output split into lines: keeps blank lines, drops the single trailing newline. */
 export function outputLines(text: string): string[] {
   if (!text) return []
   const normalized = text.replace(/\r\n?/g, "\n")
@@ -267,12 +268,12 @@ export function outputLines(text: string): string[] {
   return lines
 }
 
-/** 折叠阈值：>10 行或 >6000 字符（满足其一）。 */
+/** Fold threshold: >10 lines or >6000 chars (either triggers folding). */
 export function outputNeedsFold(text: string): boolean {
   return outputLines(text).length > 10 || (text || "").length > 6000
 }
 
-/** stderr 行级标记：只有数据层提供 stderr 时才标记；合并文本不猜、不染。 */
+/** Per-line stderr marking: only marks when data layer provides stderr; never guesses on merged output. */
 export function stderrLineSet(stderr: string | undefined): Set<string> {
   return new Set(stderr ? outputLines(stderr) : [])
 }

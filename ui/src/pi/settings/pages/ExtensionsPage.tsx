@@ -1,11 +1,11 @@
 /**
- * 设置 › 扩展。
+ * Settings > Extensions.
  *
- *   ● MCP 清单、连接状态、工具曝光档：get_mcp_servers 读、toggle_mcp_server /
- *     upsert_mcp_server / delete_mcp_server 写入所连设备 mcp.json；
- *   ● 技能 / 提示词模板清单与「仅手动调用」标记：get_commands 呈现；
- *   ● 技能斜杠命令总闸：经 settings_set 写 enableSkillCommands；
- *   ◐ 逐条技能开关、模板开关、扩展开关、添加技能 / 模板 / 扩展 / 包：保持只读。
+ *   ● MCP list, connection status, tool exposure level: read via get_mcp_servers, written to device mcp.json via
+ *     toggle_mcp_server / upsert_mcp_server / delete_mcp_server;
+ *   ● Skills / prompt templates list and "manual only" badges: rendered from get_commands;
+ *   ● Skill slash-commands master toggle: writes enableSkillCommands via settings_set;
+ *   ◐ Per-skill toggles, template toggles, extension toggles, add skill / template / extension / package: remain read-only.
  */
 import { useEffect, useMemo, useState, type ReactNode } from "react"
 import { commandErrorText } from "@/pi/containers/cShared"
@@ -69,8 +69,9 @@ import {
 import { SettingsWriteNote } from "./settingsWriteFeedback.tsx"
 import { useSettingsPiRestart } from "./useSettingsPiRestart.tsx"
 import "./extensions.css"
+import { t, tpl } from "../../../i18n/index.ts"
 
-/** 整组同一状态时，徽标挂在分组标题上，组内行不再重复挂（同审批页口径）。 */
+/** When all rows share one status, show the badge on the section title rather than repeating it on every row (matches Approval page). */
 function StatusGroup({
   label,
   tooltip,
@@ -181,26 +182,26 @@ export function ExtensionsPage() {
   const writeDisabled = !writer.canWrite || settingsDoc.phase !== "ready" || writer.saving !== null
 
   const skillsEmpty = !ready
-    ? "连接主机后显示技能清单"
+    ? t("Show skills list after connecting to host")
     : commands.phase === "loading"
-      ? "正在读取技能清单…"
+      ? t("Reading skills list…")
       : commands.phase === "error"
-        ? "技能清单读取失败，可稍后重新打开设置"
-        : "尚未发现技能"
+        ? t("Failed to read skills list. You can reopen settings later.")
+        : t("No skills found yet")
   const promptsEmpty = !ready
-    ? "连接主机后显示提示词模板"
+    ? t("Show prompt templates after connecting to host")
     : commands.phase === "loading"
-      ? "正在读取提示词模板…"
+      ? t("Reading prompt templates…")
       : commands.phase === "error"
-        ? "提示词模板读取失败，可稍后重新打开设置"
-        : "尚未发现提示词模板"
+        ? t("Failed to load prompt templates. Try reopening Settings later.")
+        : t("No prompt templates found")
   const mcpEmpty = !ready
-    ? "连接主机后显示 MCP 服务器"
+    ? t("MCP servers are shown after connecting to a host")
     : mcp.phase === "loading"
-      ? "正在读取 MCP 服务器…"
+      ? t("Loading MCP servers…")
       : mcp.phase === "error"
-        ? "MCP 清单读取失败，可稍后重新打开设置"
-        : "尚未配置 MCP 服务器"
+        ? t("Failed to load the MCP manifest. Try reopening Settings later.")
+        : t("No MCP servers configured")
 
   const markMcpSaved = () => {
     restart.resetFeedback()
@@ -208,7 +209,7 @@ export function ExtensionsPage() {
       id: "mcp",
       tone: "ok",
       text: SETTINGS_WRITE_OK_TEXT,
-      hint: "MCP 配置已写入 mcp.json，重启 Pi 后新的工具与连接配置立即生效",
+      hint: t("MCP configuration has been written to mcp.json. New tools and connection settings take effect immediately after restarting Pi."),
     })
   }
 
@@ -220,11 +221,11 @@ export function ExtensionsPage() {
         setTogglingMcp(null)
         mcp.reload()
         markMcpSaved()
-        act.notify(`已${enabled ? "启用" : "停用"} MCP 服务器「${name}」`)
+        act.notify(t("MCP server “{1}” {0}", [enabled ? t("Enabled") : t("Disabled"), name]))
       },
       (error: unknown) => {
         setTogglingMcp(null)
-        act.notify(`保存失败：${commandErrorText(error)}`, "bad")
+        act.notify(tpl`Save failed: ${commandErrorText(error)}`, "bad")
       },
     )
   }
@@ -234,7 +235,7 @@ export function ExtensionsPage() {
       await settingsRunCommand(relay, "upsert_mcp_server", payload)
       mcp.reload()
       markMcpSaved()
-      act.notify(`已保存 MCP 服务器「${payload.name}」`)
+      act.notify(tpl`Saved MCP server “${payload.name}”`)
     } catch (error) {
       throw new Error(commandErrorText(error))
     }
@@ -245,7 +246,7 @@ export function ExtensionsPage() {
       await settingsRunCommand(relay, "delete_mcp_server", { name })
       mcp.reload()
       markMcpSaved()
-      act.notify(`已删除 MCP 服务器「${name}」`)
+      act.notify(tpl`Deleted MCP server “${name}”`)
     } catch (error) {
       throw new Error(commandErrorText(error))
     }
@@ -270,22 +271,22 @@ export function ExtensionsPage() {
       if (!next) return false
       ok = await writer.save("packages", packagesPatch(next))
     }
-    if (!ok) throw new Error("保存失败，请确认设备在线并查看页面提示")
-    act.notify(`已添加「${source}」，重启 pi 后生效`)
+    if (!ok) throw new Error(t("Save failed. Check that the device is online and see the page message."))
+    act.notify(tpl`Added “${source}”. Takes effect after restarting Pi.`)
     return true
   }
 
   return (
     <div className="settings-page settings-extensions" data-settings-page="extensions">
-      <SettingsPageTitle title="扩展" />
+      <SettingsPageTitle title={t("Extensions")} />
 
-      <StatusGroup label="技能" first>
+      <StatusGroup label={t("Skills")} first>
         <SettingsRow
-          title="技能斜杠命令"
-          tooltip="把技能注册成 /skill:名字 命令；关闭后仍可手动输入调用"
+          title={t("Skill slash commands")}
+          tooltip={t("Register skills as /skill:name commands; when disabled, you can still invoke them by typing them manually")}
         >
           <SettingsSwitch
-            label="技能斜杠命令"
+            label={t("Skill slash commands")}
             checked={skillCommandsEnabled === true}
             disabled={writeDisabled || skillCommandsEnabled === null}
             onChange={(checked) => {
@@ -308,7 +309,7 @@ export function ExtensionsPage() {
                   title={
                     <>
                       {shortName}
-                      {skill.manualOnly ? <span className="settings-ext-tag">仅手动调用</span> : null}
+                      {skill.manualOnly ? <span className="settings-ext-tag">{t("Manual invocation only")}</span> : null}
                     </>
                   }
                   description={skill.description || undefined}
@@ -336,9 +337,7 @@ export function ExtensionsPage() {
                       const next = removeResourceEntry(skillsConfig, row.target)
                       void writer.save("skills", skillsPatch(next))
                     }}
-                  >
-                    移除
-                  </button>
+                  >{t("Remove")}</button>
                   <SettingsSwitch
                     label={row.target}
                     checked={row.enabled}
@@ -354,14 +353,14 @@ export function ExtensionsPage() {
           </>
         )}
         <SettingsActionRow
-          title="添加技能"
+          title={t("Add skill")}
           disabled={writeDisabled}
           onClick={() => setResourceModal("skill")}
         />
       </StatusGroup>
       <SettingsWriteNote feedback={writer.feedback} fallback={writeHint} />
 
-      <StatusGroup label="MCP 服务器" tooltip="连接外部工具与数据源；通过启动命令或服务端点接入">
+      <StatusGroup label={t("MCP servers")} tooltip={t("Connect external tools and data sources via startup commands or service endpoints")}>
         {mcpServers.length === 0 ? (
           <EmptyRow>{mcpEmpty}</EmptyRow>
         ) : (
@@ -382,11 +381,9 @@ export function ExtensionsPage() {
                   className="settings-inline-btn"
                   disabled={!ready || togglingMcp !== null}
                   onClick={() => setMcpModal({ open: true, initial: server })}
-                >
-                  编辑
-                </button>
+                >{t("Edit")}</button>
                 <SettingsSwitch
-                  label={`启用 ${server.name}`}
+                  label={tpl`Enable ${server.name}`}
                   checked={server.enabled}
                   disabled={!ready || togglingMcp !== null}
                   onChange={(checked) => toggleMcp(server.name, checked)}
@@ -396,14 +393,14 @@ export function ExtensionsPage() {
           ))
         )}
         <SettingsActionRow
-          title="添加 MCP 服务器"
+          title={t("Add MCP server")}
           disabled={!ready || togglingMcp !== null}
           onClick={() => setMcpModal({ open: true, initial: null })}
         />
       </StatusGroup>
       <SettingsWriteNote feedback={mcpFeedback} />
 
-      <StatusGroup label="提示词模板">
+      <StatusGroup label={t("Prompt templates")}>
         {prompts.length === 0 && customPrompts.length === 0 ? (
           <EmptyRow>{promptsEmpty}</EmptyRow>
         ) : (
@@ -420,7 +417,7 @@ export function ExtensionsPage() {
                   description={prompt.description || undefined}
                 >
                   <SettingsSwitch
-                    label={`${promptDisplayNameOf(prompt.name)} 启用`}
+                    label={tpl`${promptDisplayNameOf(prompt.name)} enabled`}
                     checked={enabled}
                     disabled={writeDisabled}
                     onChange={(checked) => {
@@ -442,9 +439,7 @@ export function ExtensionsPage() {
                       const next = removeResourceEntry(promptsConfig, row.target)
                       void writer.save("prompts", promptsPatch(next))
                     }}
-                  >
-                    移除
-                  </button>
+                  >{t("Remove")}</button>
                   <SettingsSwitch
                     label={row.target}
                     checked={row.enabled}
@@ -460,15 +455,15 @@ export function ExtensionsPage() {
           </>
         )}
         <SettingsActionRow
-          title="添加模板"
+          title={t("Add prompt")}
           disabled={writeDisabled}
           onClick={() => setResourceModal("prompt")}
         />
       </StatusGroup>
 
-      <StatusGroup label="扩展本体" tooltip="扩展拥有完整系统权限，请仅安装可信来源">
-        <SettingsRow title="pi-remote 远程">
-          <span className="settings-value">内置 · 运行中</span>
+      <StatusGroup label={t("Extension core")} tooltip={t("Extensions have full system permissions. Only install them from trusted sources.")}>
+        <SettingsRow title={t("pi-remote remote")}>
+          <span className="settings-value">{t("Built-in · Running")}</span>
         </SettingsRow>
         {customExtensions.map((row) => (
           <SettingsRow key={`ext-cfg:${row.target}`} title={<span className="settings-ext-mono">{row.target}</span>}>
@@ -481,9 +476,7 @@ export function ExtensionsPage() {
                   const next = removeResourceEntry(extensionsConfig, row.target)
                   void writer.save("extensions", extensionsPatch(next))
                 }}
-              >
-                移除
-              </button>
+              >{t("Remove")}</button>
               <SettingsSwitch
                 label={row.target}
                 checked={row.enabled}
@@ -497,7 +490,7 @@ export function ExtensionsPage() {
           </SettingsRow>
         ))}
         <div className="settings-row settings-row--subhead">
-          <span className="settings-ext-subhead">内置</span>
+          <span className="settings-ext-subhead">{t("Built-in")}</span>
         </div>
         {BUILTIN_EXTENSION_SPECS.map((spec) => {
           const enabled = isResourceEnabled(extensionsConfig, [spec.target, spec.id], spec.defaultEnabled)
@@ -507,7 +500,7 @@ export function ExtensionsPage() {
               title={
                 <>
                   {spec.label}
-                  <span className="settings-ext-tag">内置</span>
+                  <span className="settings-ext-tag">{t("Built-in")}</span>
                 </>
               }
             >
@@ -530,15 +523,15 @@ export function ExtensionsPage() {
           )
         })}
         <SettingsActionRow
-          title="添加扩展"
+          title={t("Add extension")}
           disabled={writeDisabled}
           onClick={() => setResourceModal("extension")}
         />
       </StatusGroup>
 
-      <StatusGroup label="Pi 包" tooltip="从 npm、git 或本地文件夹整包安装扩展、技能与模板">
+      <StatusGroup label={t("Pi packages")} tooltip={t("Install extensions, skills, and templates as a package from npm, git, or a local folder")}>
         {packageRows.length === 0 ? (
-          <EmptyRow>尚未安装任何包</EmptyRow>
+          <EmptyRow>{t("No packages installed")}</EmptyRow>
         ) : (
           packageRows.map((pkg) => (
             <SettingsRow key={pkg.key} title={<span className="settings-ext-mono">{pkg.source}</span>}>
@@ -551,9 +544,7 @@ export function ExtensionsPage() {
                     const next = removePackageEntry(packagesConfig, pkg.index)
                     void writer.save("packages", packagesPatch(next))
                   }}
-                >
-                  移除
-                </button>
+                >{t("Remove")}</button>
                 <SettingsSwitch
                   label={pkg.source}
                   checked={pkg.enabled}
@@ -568,7 +559,7 @@ export function ExtensionsPage() {
           ))
         )}
         <SettingsActionRow
-          title="添加包"
+          title={t("Add package")}
           disabled={writeDisabled}
           onClick={() => setResourceModal("package")}
         />

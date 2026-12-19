@@ -1,6 +1,7 @@
-// P10 usage.activity.v1 relay 帧测试：真实 startRelay + ws 假 extension/viewer（不连真实 pi）。
-// 覆盖：无设备空态、扩展在线刷新+缓存命中+force、并发合并、设备离线 stale、旧扩展 unsupported、
-//       非法快照丢弃（敏感键/超限）、缓存跨 relay 重启、requestId 回带、无 deviceId 空态。
+// P10 usage.activity.v1 relay frame tests: real startRelay + ws fake extension/viewer (no real pi).
+// Covers: no-device empty state, online extension refresh + cache hit + force, concurrent coalescing,
+// offline stale cache, legacy extension unsupported, invalid snapshot drop (sensitive key/oversize),
+// cache across relay restart, requestId echo, and missing deviceId empty state.
 import test from "node:test"
 import assert from "node:assert/strict"
 import fs from "node:fs"
@@ -27,7 +28,7 @@ async function bootRelay(dataDir, extra = {}) {
     flushIntervalMs: 10, perMessageDeflate: false, persistTranscripts: true, ...extra,
   })
 }
-/** 极简 ws 客户端：collect + wait(pred) + send */
+/** Minimal ws client: collect + wait(pred) + send. */
 function client(port) {
   return new Promise((resolve, reject) => {
     const ws = new WebSocket(`ws://127.0.0.1:${port}/`)
@@ -46,7 +47,7 @@ function client(port) {
         const hit = frames.find((f) => !f.__taken && pred(f))
         if (hit) { hit.__taken = true; return Promise.resolve(hit) }
         return new Promise((res, rej) => {
-          const w = { pred, resolve: (m) => { m.__taken = true; res(m) }, timer: setTimeout(() => { waiters.splice(waiters.indexOf(w), 1); rej(new Error(`等待 ${what} 超时；已收 ${frames.map((f) => f.type).join(",")}`)) }, ms) }
+          const w = { pred, resolve: (m) => { m.__taken = true; res(m) }, timer: setTimeout(() => { waiters.splice(waiters.indexOf(w), 1); rej(new Error(`timed out waiting for ${what}; received ${frames.map((f) => f.type).join(",")}`)) }, ms) }
           waiters.push(w)
         })
       },
@@ -56,8 +57,9 @@ function client(port) {
   })
 }
 /**
- * 真实拓扑：**attach 窗口**连接（device_register，只声明 device.features 类能力）+ **extension room 连接**
- * （真实的 usage.activity.v1 声明在 room 连接上）。relay 必须把 usage_refresh 发到 room 连接而不是 attach。
+ * Real topology: **attach window** connection (device_register, declares device.features caps only)
+ * + **extension room connection** (declares usage.activity.v1). Relay must send usage_refresh to
+ * the room connection rather than the attach window.
  */
 async function fakeExtension(relay, { caps = [CAP], onRefresh } = {}) {
   const attach = await client(relay.localPort)
@@ -108,7 +110,7 @@ function snapshotOf(overrides = {}) {
   }
 }
 
-test("relay validateUsageSnapshot：敏感键/超限/坏形状拒绝；合法快照通过", () => {
+test("relay validateUsageSnapshot: rejects sensitive keys, oversize, and bad shapes; accepts valid snapshot", () => {
   assert.equal(validateUsageSnapshot(snapshotOf()).ok, true)
   const withCost = snapshotOf(); withCost.days[0].cost = 0.01
   assert.equal(validateUsageSnapshot(withCost).ok, false)
@@ -120,7 +122,7 @@ test("relay validateUsageSnapshot：敏感键/超限/坏形状拒绝；合法快
   assert.equal(validateUsageSnapshot(tooManyDays).ok, false)
 })
 
-test("无设备：usage_get 回 no_data 空态，不崩", async () => {
+test("no device: usage_get returns no_data empty state without crashing", async () => {
   const dir = mkTemp(); const relay = await bootRelay(dir)
   try {
     const v = await viewer(relay)
@@ -133,7 +135,7 @@ test("无设备：usage_get 回 no_data 空态，不崩", async () => {
   } finally { await relay.close(); fs.rmSync(dir, { recursive: true, force: true }) }
 })
 
-test("扩展在线：usage_get → usage_refresh → 快照回 viewer；缓存命中不再刷新；force 强制刷新；并发合并", async () => {
+test("extension online: usage_get -> usage_refresh -> snapshot to viewer; cache hit skips refresh; force refreshes; concurrent requests coalesce", async () => {
   const dir = mkTemp(); const relay = await bootRelay(dir)
   let refreshCount = 0
   let lastSnapshot = snapshotOf()
@@ -145,33 +147,33 @@ test("扩展在线：usage_get → usage_refresh → 快照回 viewer；缓存�
     assert.equal(first.available, true)
     assert.equal(first.snapshot.summary.totals.tokens, 150)
     assert.equal(refreshCount, 1)
-    // 真实拓扑断言：usage_refresh 必须到 extension room 连接，不能到 attach 窗口
+    // Real topology check: usage_refresh must reach the extension room connection, never the attach window.
     const extClient = relayExtForAssert
-    assert.equal(extClient.attach.frames.filter((f) => f.type === "usage_refresh").length, 0, "attach 窗口不应收到 usage_refresh")
-    assert.equal(extClient.frames.filter((f) => f.type === "usage_refresh").length, 1, "extension room 连接应收到 usage_refresh")
-    // 缓存命中（5min TTL）不再向设备刷新
+    assert.equal(extClient.attach.frames.filter((f) => f.type === "usage_refresh").length, 0, "attach window must not receive usage_refresh")
+    assert.equal(extClient.frames.filter((f) => f.type === "usage_refresh").length, 1, "extension room connection must receive usage_refresh")
+    // Cache hit (5min TTL) does not refresh from the device again.
     v.send({ type: "usage_get", deviceId: DEVICE, requestId: "r2" })
     const second = await v.type("usage_snapshot", (f) => f.requestId === "r2")
     assert.equal(second.available, true)
-    assert.equal(refreshCount, 1, "缓存命中不应触发 usage_refresh")
-    // force 强制刷新
+    assert.equal(refreshCount, 1, "cache hit must not trigger usage_refresh")
+    // force=true bypasses cache.
     lastSnapshot = snapshotOf({ generatedAt: Date.now() + 1 })
     v.send({ type: "usage_get", deviceId: DEVICE, requestId: "r3", force: true })
     await v.type("usage_snapshot", (f) => f.requestId === "r3")
-    assert.equal(refreshCount, 2, "force=true 必须触发刷新")
-    // 两 viewer 并发合并为一次 refresh
+    assert.equal(refreshCount, 2, "force=true must trigger refresh")
+    // Two concurrent viewer requests coalesce into one refresh.
     const v2 = await viewer(relay)
     v.send({ type: "usage_get", deviceId: DEVICE, requestId: "r4", force: true })
     v2.send({ type: "usage_get", deviceId: DEVICE, requestId: "r5", force: true })
     const [f4, f5] = await Promise.all([v.type("usage_snapshot", (f) => f.requestId === "r4"), v2.type("usage_snapshot", (f) => f.requestId === "r5")])
     assert.equal(f4.snapshot.summary.totals.tokens, 150)
     assert.equal(f5.snapshot.summary.totals.tokens, 150)
-    assert.equal(refreshCount, 3, "并发请求合并成一次 refresher")
+    assert.equal(refreshCount, 3, "concurrent requests coalesce into a single refresh")
     v.close(); v2.close()
   } finally { await relay.close(); fs.rmSync(dir, { recursive: true, force: true }) }
 })
 
-test("旧扩展无 cap：viewer 得到 unsupported 空态（不阻塞/不刷新）", async () => {
+test("legacy extension without cap: viewer receives unsupported empty state without blocking or refreshing", async () => {
   const dir = mkTemp(); const relay = await bootRelay(dir)
   let refreshCount = 0
   try {
@@ -186,12 +188,12 @@ test("旧扩展无 cap：viewer 得到 unsupported 空态（不阻塞/不刷新�
   } finally { await relay.close(); fs.rmSync(dir, { recursive: true, force: true }) }
 })
 
-test("设备离线：有缓存回 stale；无缓存回 device_offline；非法快照被丢弃不影响后续合法快照", async () => {
+test("device offline: returns stale cache when present; drops invalid snapshot without affecting subsequent valid snapshot", async () => {
   const dir = mkTemp(); const relay = await bootRelay(dir)
   try {
     const ext = await fakeExtension(relay, {
       onRefresh: (msg, c) => {
-        // 先回一条含 cost 的非法快照，再回合法快照：relay 必须丢弃非法的、接受合法的
+        // Send an invalid snapshot containing cost first, then a valid one: relay must discard invalid and accept valid.
         const bad = snapshotOf(); bad.days[0].cost = 0.01
         c.send({ type: "usage_snapshot", deviceId: DEVICE, requestId: msg.requestId, snapshot: bad })
         setTimeout(() => c.send({ type: "usage_snapshot", deviceId: DEVICE, requestId: msg.requestId, snapshot: snapshotOf() }), 10)
@@ -200,8 +202,7 @@ test("设备离线：有缓存回 stale；无缓存回 device_offline；非法�
     const v = await viewer(relay)
     v.send({ type: "usage_get", deviceId: DEVICE, requestId: "r-bad" })
     const frame = await v.type("usage_snapshot", (f) => f.requestId === "r-bad", 3000).catch(() => null)
-    // 非法快照被丢弃时该请求会等超时；但随后合法快照到达应能被接受（新请求/或同 pending 只认一次）。
-    // 为避免依赖 8s 超时，这里直接验证：非法快照没被缓存、合法快照能返回（再发一次请求）。
+    // When the invalid snapshot is dropped, the request waits for timeout; verify the invalid snapshot was not cached and a valid one succeeds.
     if (!frame) {
       v.send({ type: "usage_get", deviceId: DEVICE, requestId: "r-good", force: true })
       const good = await v.type("usage_snapshot", (f) => f.requestId === "r-good")
@@ -209,16 +210,16 @@ test("设备离线：有缓存回 stale；无缓存回 device_offline；非法�
     }
     ext.close()
     await new Promise((r) => setTimeout(r, 50))
-    // 缓存已在 → 新请求回 stale（设备断开）
+    // Cache is warm -> new request returns stale (device disconnected).
     v.send({ type: "usage_get", deviceId: DEVICE, requestId: "r-stale", force: true })
     const stale = await v.type("usage_snapshot", (f) => f.requestId === "r-stale")
     assert.equal(stale.available, true)
-    assert.equal(stale.stale, true, "设备离线应回缓存 + stale")
+    assert.equal(stale.stale, true, "offline device returns cached snapshot with stale=true")
     v.close()
   } finally { await relay.close(); fs.rmSync(dir, { recursive: true, force: true }) }
 })
 
-test("缓存跨 relay 重启：设备不在新进程名册时仍回 stale 缓存", async () => {
+test("cache survives relay restart: returns stale cache when device is not in the new process roster", async () => {
   const dir = mkTemp()
   const relay = await bootRelay(dir)
   try {
@@ -234,7 +235,7 @@ test("缓存跨 relay 重启：设备不在新进程名册时仍回 stale 缓存
     v2.send({ type: "usage_get", deviceId: DEVICE, requestId: "r-after-restart" })
     const frame = await v2.type("usage_snapshot", (f) => f.requestId === "r-after-restart")
     assert.equal(frame.available, true)
-    assert.equal(frame.stale, true, "缓存在、设备不在名册 → stale")
+    assert.equal(frame.stale, true, "cache warm with device absent from roster -> stale")
     assert.equal(frame.snapshot.summary.totals.tokens, 150)
     v2.close()
   } finally { await relay2.close(); fs.rmSync(dir, { recursive: true, force: true }) }

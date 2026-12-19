@@ -5,34 +5,34 @@ import { KbdHint } from "./KbdHint"
 import { focusRing, type Forced } from "./shared"
 
 /**
- * outline     白底 / 透明底 + 1px 细描边的胶囊（Review、Move to Local、Commit & Push、Plan New Idea、Multitask）
- * solid-black 黑底白字胶囊（Set up Agent Demos，#16）
- * soft-gray   浅灰实底、无边胶囊（视频卡的 Play，#7）
- * badge       小号浅灰圆角徽标、不可点（Local、Draft、Anysphere）
+ * outline     white / transparent bg + 1px hairline border pill (Review, Move to Local, Commit & Push, Plan New Idea, Multitask)
+ * solid-black black bg, white text pill (Set up Agent Demos, #16)
+ * soft-gray   light gray fill, borderless pill (video card Play, #7)
+ * badge       small light gray rounded badge, non-interactive (Local, Draft, Anysphere)
  */
 export type PillVariant = "outline" | "solid-black" | "soft-gray" | "badge"
 
 export interface PillProps extends ComponentProps<"button"> {
   variant?: PillVariant
   /**
-   * outline 的底：surface = 白底（云端动作 pill，#3 #7 #21，默认）；
-   * transparent = 透明底（空状态建议 pill，#16 #17：实测与页面同色）。
+   * outline background: surface = white (cloud action pills, #3 #7 #21, default);
+   * transparent = transparent (empty-state suggestion pills, #16 #17: matches page background).
    */
   fill?: "surface" | "transparent"
-  /** 前置图标（lucide 元素，统一成 14px） */
+  /** Leading icon (lucide element, normalized to 14px) */
   icon?: ReactNode
-  /** 行尾快捷键，例如 '⇧Tab' */
+  /** Trailing shortcut hint, e.g. '⇧Tab' */
   kbd?: string
-  /** 文字后的 DiffStat：+N */
+  /** DiffStat after label: +N */
   added?: number | string
-  /** 文字后的 DiffStat：-M */
+  /** DiffStat after label: -M */
   removed?: number | string
   minusSign?: "-" | "−"
-  /** 文字单行截断（屏幕给定宽度或 max-width 时生效）。#4 的中间截断请直接传截好的原文。 */
+  /** Single-line ellipsis truncation (when width/max-width is constrained). For middle truncation like #4, pass the pre-truncated string. */
   truncate?: boolean
-  /** 浮在正文上的动作 pill：加 --cw-shadow-float */
+  /** Action pill floating over body content: adds --cw-shadow-float */
   elevated?: boolean
-  /** 静态帧里的悬停 / 按下 / 聚焦态 */
+  /** Forced hover / active / focus state for static frames */
   forced?: Forced
 }
 
@@ -46,7 +46,7 @@ const VARIANT: Record<PillVariant, string> = {
     "h-(--cw-pill-h) rounded-(--cw-radius-pill) bg-(--cw-primary) px-3 font-medium text-(--cw-text-on-primary) hover:bg-(--cw-primary)/90 data-[forced=hover]:bg-(--cw-primary)/90 active:bg-(--cw-primary)/80 data-[forced=pressed]:bg-(--cw-primary)/80",
   "soft-gray":
     "h-(--cw-pill-h) rounded-(--cw-radius-pill) bg-(--cw-chip-bg) px-3 font-semibold text-(--cw-text) hover:bg-(--cw-row-selected) data-[forced=hover]:bg-(--cw-row-selected) active:bg-(--cw-border) data-[forced=pressed]:bg-(--cw-border)",
-  // Anysphere 胶囊：圆角 6、左右内距约 6、500（#29）；Local：圆角 6（#5 #12 #13）
+  // Anysphere pill: radius 6, ~6px horizontal padding, weight 500 (#29); Local: radius 6 (#5 #12 #13)
   badge:
     "rounded-[6px] bg-(--cw-chip-bg) px-1.5 py-px text-(length:--cw-text-sm) leading-(--cw-leading-sm) font-medium text-(--cw-text-2)",
 }
@@ -72,7 +72,7 @@ export function Pill({
     VARIANT[variant],
     variant === "outline" && (fill === "surface" ? "bg-(--cw-surface)" : "bg-transparent"),
     variant !== "badge" && focusRing,
-    // 有前置图标时左内距收窄：#16 黑 pill 图标墨迹距左缘约 10px
+    // Narrow left padding when a leading icon is present: icon ink sits ~10px from left edge on #16 black pill
     icon != null && variant !== "badge" && "pl-2",
     icon != null && variant === "badge" && "pl-1",
     elevated && "shadow-(--cw-shadow-float)",
@@ -93,7 +93,7 @@ export function Pill({
   )
 
   if (variant === "badge") {
-    // 徽标不可点：渲染成 span（data-cw-id 等属性照常透传）
+    // Badge is non-interactive: render as span (still forwards data-cw-id etc.)
     return (
       <span data-slot="pill" data-variant={variant} className={cls} {...(rest as ComponentProps<"span">)}>
         {content}

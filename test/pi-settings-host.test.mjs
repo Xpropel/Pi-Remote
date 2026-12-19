@@ -1,10 +1,10 @@
-// Pi-Remote 设置页 v2 · 宿主消费纯逻辑（Node，无浏览器）。
+// Pi-Remote settings v2 · host consumption pure logic (Node, no browser).
 //
-// 守住四类偏好 → 宿主决定的契约：
-//   - privacyMode 是本机偏好（默认 false、逐字段 normalize、存储往返）；
-//   - 默认设备只在「在线 + 当前无选中/当前选中离线 + 未手动选择」时自动选中，且同一 id 只应用一次；
-//   - 通知门控：等待/出错/完成 × 仅页面外/总是 × 声音/角标，隐私模式不带正文；
-//   - 快捷键：偏好键帽 → 事件匹配（修饰键顺序归一）、浏览器保留键、输入框/浮层保护。
+// Pins four preference -> host decision contracts:
+//   - privacyMode is a local preference (default false, normalized per field, storage round-trip);
+//   - default device auto-selects only when online, no current selection (or offline), and not manually picked, once per id;
+//   - notification gates: waiting/error/complete x onlyWhenAway/always x sound/badge; privacy mode omits body;
+//   - shortcuts: preference keycaps -> event match (modifier-order agnostic), browser reserved keys, input/overlay guards.
 import test from "node:test"
 import assert from "node:assert/strict"
 
@@ -15,22 +15,22 @@ const prefsOf = (patch = {}) => model.mergeSettingsPrefs(model.createDefaultSett
 const gateOf = (patch = {}) => host.notificationGateOf(prefsOf(patch))
 const key = (k, mods = {}) => ({ key: k, metaKey: false, ctrlKey: false, altKey: false, shiftKey: false, ...mods })
 
-/* ------------------------------------------------------------------ 本机偏好 */
+/* ------------------------------------------------------------------ Local preferences */
 
-test("privacyMode：默认关闭、逐字段 normalize、存储往返、坏值回落", () => {
+test("privacyMode: defaults off, normalizes per field, round-trips storage, falls back on bad values", () => {
   const defaults = model.createDefaultSettingsPrefs()
   assert.equal(defaults.privacyMode, false)
   assert.equal(model.DEFAULT_SETTINGS_PREFS.privacyMode, false)
 
   const on = model.setSettingsPref(defaults, "privacyMode", true)
   assert.equal(on.privacyMode, true)
-  assert.equal(defaults.privacyMode, false, "纯函数不得原地改入参")
+  assert.equal(defaults.privacyMode, false, "pure function must not mutate input")
 
   const parsed = model.parseSettingsLocal({ v: 1, prefs: { privacyMode: true }, updatedAt: 7 })
   assert.equal(parsed.prefs.privacyMode, true)
-  assert.equal(parsed.prefs.notifyWaiting, true, "其余字段回落默认值")
+  assert.equal(parsed.prefs.notifyWaiting, true, "other fields fall back to defaults")
   assert.equal(model.parseSettingsLocal({ v: 1, prefs: { privacyMode: "yes" } }).prefs.privacyMode, false)
-  assert.equal(model.parseSettingsLocal({ v: 1, prefs: {} }).prefs.privacyMode, false, "旧数据缺字段 = 关闭")
+  assert.equal(model.parseSettingsLocal({ v: 1, prefs: {} }).prefs.privacyMode, false, "missing legacy field defaults off")
 
   const storage = new Map()
   const fake = {
@@ -44,31 +44,31 @@ test("privacyMode：默认关闭、逐字段 normalize、存储往返、坏值�
   assert.equal(host.readPiSettingsPrefs(null).privacyMode, false)
 })
 
-/* ------------------------------------------------------------------ 默认设备 */
+/* ------------------------------------------------------------------ Default device */
 
-test("默认设备：在线 + 无选中 / 选中离线才自动选；手动 / 已应用 / 离线都不动", () => {
+test("default device: auto-selects only when online with no/offline selection; skips when manual, already applied, or offline", () => {
   const devices = [
     { id: "d-mbp", online: true },
     { id: "d-win", online: false },
   ]
   const base = { devices, selectedDeviceId: null, defaultDeviceId: "d-mbp", manual: false, appliedDefaultId: null }
-  assert.equal(host.defaultDevicePickOf(base), "d-mbp", "无选中 → 选默认设备")
-  assert.equal(host.defaultDevicePickOf({ ...base, selectedDeviceId: "d-win" }), "d-mbp", "当前选中离线 → 选默认设备")
-  assert.equal(host.defaultDevicePickOf({ ...base, selectedDeviceId: "d-nope" }), "d-mbp", "当前选中不在名册 → 视为离线")
-  assert.equal(host.defaultDevicePickOf({ ...base, selectedDeviceId: "d-mbp" }), null, "当前选中的就是它 → 不动")
+  assert.equal(host.defaultDevicePickOf(base), "d-mbp", "no selection -> pick default device")
+  assert.equal(host.defaultDevicePickOf({ ...base, selectedDeviceId: "d-win" }), "d-mbp", "current selection offline -> pick default")
+  assert.equal(host.defaultDevicePickOf({ ...base, selectedDeviceId: "d-nope" }), "d-mbp", "current selection missing -> treated as offline")
+  assert.equal(host.defaultDevicePickOf({ ...base, selectedDeviceId: "d-mbp" }), null, "already selected -> no-op")
   assert.equal(
     host.defaultDevicePickOf({ ...base, devices: [...devices, { id: "d-studio", online: true }], selectedDeviceId: "d-studio" }),
     null,
-    "当前选中另一台在线设备 → 不抢用户的选择",
+    "another online device selected -> keep user choice",
   )
-  assert.equal(host.defaultDevicePickOf({ ...base, manual: true }), null, "本会话手动选择过 → 不覆盖")
-  assert.equal(host.defaultDevicePickOf({ ...base, appliedDefaultId: "d-mbp" }), null, "同一个默认设备只应用一次")
-  assert.equal(host.defaultDevicePickOf({ ...base, defaultDeviceId: "" }), null, "未设置默认设备")
-  assert.equal(host.defaultDevicePickOf({ ...base, defaultDeviceId: "d-win" }), null, "默认设备离线")
-  assert.equal(host.defaultDevicePickOf({ ...base, autoConnectDevice: false }), null, "关闭自动连接默认设备时不选")
+  assert.equal(host.defaultDevicePickOf({ ...base, manual: true }), null, "manually chosen this session -> do not override")
+  assert.equal(host.defaultDevicePickOf({ ...base, appliedDefaultId: "d-mbp" }), null, "apply same default device only once")
+  assert.equal(host.defaultDevicePickOf({ ...base, defaultDeviceId: "" }), null, "no default device configured")
+  assert.equal(host.defaultDevicePickOf({ ...base, defaultDeviceId: "d-win" }), null, "default device offline")
+  assert.equal(host.defaultDevicePickOf({ ...base, autoConnectDevice: false }), null, "skipped when auto-connect is disabled")
 })
 
-test("自动归档：autoArchiveCutoffMsOf 与 effectiveSidebarArchivesOf 跳过在线/活跃/置顶/无时间戳会话", () => {
+test("auto-archive: autoArchiveCutoffMsOf and effectiveSidebarArchivesOf skip online/active/pinned/timestamp-less sessions", () => {
   const now = Date.UTC(2026, 10, 15, 0, 0, 0)
   const dayMs = 86_400_000
   assert.equal(host.autoArchiveCutoffMsOf("never", now), null)
@@ -94,9 +94,9 @@ test("自动归档：autoArchiveCutoffMsOf 与 effectiveSidebarArchivesOf 跳过
   assert.deepEqual(archives, ["d::manual", "d::stale"])
 })
 
-/* ------------------------------------------------------------------ 通知 */
+/* ------------------------------------------------------------------ Notifications */
 
-test("通知门控：等待 / 出错 / 完成 × 仅页面外 / 总是 × 声音 / 角标", () => {
+test("notification gates: waiting / error / complete x away-only / always x sound / badge", () => {
   const gate = gateOf()
   assert.deepEqual(gate, {
     waiting: true,
@@ -109,36 +109,36 @@ test("通知门控：等待 / 出错 / 完成 × 仅页面外 / 总是 × 声音
     privacy: false,
   })
 
-  // 系统桌面通知仅在开启且不在页面时发送
+  // System desktop notification sends only when enabled and away
   const sysOn = gateOf({ notifySystem: true })
   assert.equal(sysOn.system, true)
   assert.equal(host.notificationSystemVisible(sysOn, "waiting", true), true)
   assert.equal(host.notificationSystemVisible(sysOn, "waiting", false), false)
   assert.equal(host.notificationSystemVisible(sysOn, "done", true), false)
 
-  // 完成默认关：完成类通知一律不发，等待/出错照旧。
+  // Complete defaults off; waiting and error stay on.
   assert.equal(host.notificationEventOn(gate, "done"), false)
   assert.equal(host.notificationEventOn(gate, "error"), true)
   assert.equal(host.notificationEventOn(gate, "waiting"), true)
 
   const allOn = gateOf({ notifyComplete: true, notifySound: true })
   assert.equal(host.notificationBadgeVisible(allOn, "done", true), true)
-  assert.equal(host.notificationBadgeVisible(allOn, "done", false), false, "仅页面外：在场不弹角标")
-  assert.equal(host.notificationSoundVisible(allOn, "done", false), false, "仅页面外：在场不响")
+  assert.equal(host.notificationBadgeVisible(allOn, "done", false), false, "away-only: no badge while active")
+  assert.equal(host.notificationSoundVisible(allOn, "done", false), false, "away-only: silent while active")
   assert.equal(host.notificationSoundVisible(allOn, "done", true), true)
 
   const always = gateOf({ notifyComplete: true, notifySound: true, notifyOnlyWhenAway: false })
-  assert.equal(host.notificationBadgeVisible(always, "done", false), true, "总是提醒：在场也弹角标")
-  assert.equal(host.notificationSoundVisible(always, "done", false), true, "总是提醒：在场也响")
+  assert.equal(host.notificationBadgeVisible(always, "done", false), true, "always: badge shown while active")
+  assert.equal(host.notificationSoundVisible(always, "done", false), true, "always: plays while active")
   assert.equal(host.notificationAwayOk(always, false), true)
 
   const badgeOff = gateOf({ notifyComplete: true, notifyBadge: false })
-  assert.equal(host.notificationBadgeVisible(badgeOff, "done", true), false, "角标关闭 → 不发标签页提醒")
-  assert.equal(host.titleWaitingCountOf(badgeOff, 3), 0, "角标关闭 → 等待前缀也关闭")
+  assert.equal(host.notificationBadgeVisible(badgeOff, "done", true), false, "badge off -> no tab alert")
+  assert.equal(host.titleWaitingCountOf(badgeOff, 3), 0, "badge off -> waiting prefix off")
   const waitingOff = gateOf({ notifyWaiting: false })
   assert.equal(host.titleWaitingCountOf(waitingOff, 3), 0)
   assert.equal(host.titleWaitingCountOf(allOn, 3), 3)
-  // 「仅页面外」对等待角标同样生效；「总是提醒」才常驻。
+  // Away-only applies to waiting badge as well; always keeps it visible.
   assert.equal(host.notificationBadgeVisible(allOn, "waiting", false), false)
   assert.equal(host.notificationBadgeVisible(gateOf({ notifyOnlyWhenAway: false }), "waiting", false), true)
 
@@ -147,25 +147,25 @@ test("通知门控：等待 / 出错 / 完成 × 仅页面外 / 总是 × 声音
   assert.equal(host.notificationBadgeVisible(errorOff, "error", true), false)
 })
 
-test("隐私模式：标题不带会话正文；应用内提醒始终只有事件类型", () => {
+test("privacy mode: title omits session body; in-app notices carry event type only", () => {
   const normal = gateOf({ notifyComplete: true })
   const privacy = gateOf({ notifyComplete: true, privacyMode: true })
-  assert.equal(host.titleRoomOf("修复登录按钮", normal), "修复登录按钮")
-  assert.equal(host.titleRoomOf("修复登录按钮", privacy), "", "隐私模式下标题不出现正文")
+  assert.equal(host.titleRoomOf("Fix login button", normal), "Fix login button")
+  assert.equal(host.titleRoomOf("Fix login button", privacy), "", "title hides body in privacy mode")
 
   const notice = host.notificationNoticeOf(normal, "done", true)
-  assert.deepEqual(notice, { level: "success", title: "任务完成", dedupeKey: "notify:done", scope: "notify:turn-end" })
-  assert.deepEqual(host.notificationNoticeOf(privacy, "done", true), notice, "隐私模式不改变提醒文案（本来就不带正文）")
-  assert.deepEqual(host.notificationNoticeOf(normal, "error", true), { level: "error", title: "回合出错", dedupeKey: "notify:error", scope: "notify:turn-end" })
-  assert.equal(host.notificationNoticeOf(normal, "done", false), null, "仅页面外：在场不发应用内提醒")
+  assert.deepEqual(notice, { level: "success", title: "Task complete", dedupeKey: "notify:done", scope: "notify:turn-end" })
+  assert.deepEqual(host.notificationNoticeOf(privacy, "done", true), notice, "privacy mode keeps identical notice copy (already body-free)")
+  assert.deepEqual(host.notificationNoticeOf(normal, "error", true), { level: "error", title: "Turn error", dedupeKey: "notify:error", scope: "notify:turn-end" })
+  assert.equal(host.notificationNoticeOf(normal, "done", false), null, "away-only: no in-app notice while active")
   assert.deepEqual(host.notificationNoticeOf(gateOf({ notifyComplete: true, notifyOnlyWhenAway: false }), "done", false), notice)
   assert.equal(host.notificationNoticeOf(gateOf({ notifyComplete: false }), "done", true), null)
   assert.equal(host.notificationNoticeOf(gateOf({ notifyError: false }), "error", true), null)
 })
 
-/* ------------------------------------------------------------------ 快捷键 */
+/* ------------------------------------------------------------------ Shortcuts */
 
-test("快捷键：默认表 16 个动作，偏好键位命中 / 修饰键顺序无关 / 组字与长按跳过", () => {
+test("shortcuts: 16 default actions, custom binding match, modifier-order agnostic, skips IME composing and repeats", () => {
   const defaults = model.defaultSettingsShortcuts()
   const bindings = host.shortcutBindingsOf(defaults)
   assert.equal(bindings.length, 16)
@@ -200,58 +200,58 @@ test("快捷键：默认表 16 个动作，偏好键位命中 / 修饰键顺序�
   assert.equal(host.shortcutHitOf(defaults, key("Escape"), "mac").id, "stopGeneration")
   assert.equal(host.shortcutHitOf(defaults, key("o", { ctrlKey: true }), "other").id, "toggleThinkingBlock")
 
-  // 自定义键位：Ctrl+Alt+N；同一组合的修饰键顺序在存储里不敏感
+  // Custom binding: Ctrl+Alt+N; modifier order in storage is ignored
   const custom = model.mergeSettingsPrefs(prefsOf(), { shortcuts: { ...defaults, newSession: ["⌥", "Ctrl", "N"] } }).shortcuts
   assert.equal(host.shortcutHitOf(custom, key("N", { ctrlKey: true, altKey: true }), "other").id, "newSession")
-  assert.equal(host.shortcutHitOf(custom, key("N", { metaKey: true }), "mac"), null, "旧默认键位已被自定义覆盖（键位表里没有 ⌘N）")
+  assert.equal(host.shortcutHitOf(custom, key("N", { metaKey: true }), "mac"), null, "default binding replaced (no Cmd+N in map)")
 
   assert.equal(host.shortcutHitOf(defaults, key("N", { metaKey: true, isComposing: true }), "mac"), null)
   assert.equal(host.shortcutHitOf(defaults, key("N", { metaKey: true, keyCode: 229 }), "mac"), null)
   assert.equal(host.shortcutHitOf(defaults, key("N", { metaKey: true, repeat: true }), "mac"), null)
-  assert.equal(host.shortcutHitOf(defaults, key("Shift", { shiftKey: true }), "mac"), null, "只按修饰键不触发")
+  assert.equal(host.shortcutHitOf(defaults, key("Shift", { shiftKey: true }), "mac"), null, "modifier-only key never fires")
 })
 
-test("快捷键：浏览器保留键识别与提示文案", () => {
+test("shortcuts: browser reserved key detection and hint text", () => {
   assert.equal(host.browserShortcutConflictOf(["⌘", "N"], "mac"), true)
   assert.equal(host.browserShortcutConflictOf(["Ctrl", "N"], "other"), true)
-  assert.equal(host.browserShortcutConflictOf(["⌘", "N"], "other"), false, "不同平台不串味")
-  assert.equal(host.browserShortcutConflictOf(["Ctrl", "L"], "other"), true, "Ctrl+L = 地址栏")
-  assert.equal(host.browserShortcutConflictOf(["Ctrl", "L"], "mac"), false, "mac 上 Ctrl+L 不是浏览器保留键")
+  assert.equal(host.browserShortcutConflictOf(["⌘", "N"], "other"), false, "platform-scoped")
+  assert.equal(host.browserShortcutConflictOf(["Ctrl", "L"], "other"), true, "Ctrl+L = address bar")
+  assert.equal(host.browserShortcutConflictOf(["Ctrl", "L"], "mac"), false, "Ctrl+L is not browser-reserved on mac")
   assert.equal(host.browserShortcutConflictOf(["Ctrl", "Shift", "N"], "other"), false)
 
   const bindings = host.shortcutBindingsOf(model.defaultSettingsShortcuts())
   const newSession = host.shortcutHitOf(model.defaultSettingsShortcuts(), key("N", { metaKey: true }), "mac")
   assert.equal(newSession.browserConflict, true)
   assert.match(host.browserShortcutHintOf(newSession), /⌘N/)
-  assert.match(host.browserShortcutHintOf(newSession), /设置 › 快捷键/)
-  // 文字键之间用「+」连，mac 符号修饰键贴着写
-  assert.match(host.browserShortcutHintOf({ ...newSession, keys: ["Ctrl", "L"] }), /快捷键 Ctrl\+L 与/)
-  assert.match(host.browserShortcutHintOf({ ...newSession, keys: ["Ctrl", "Shift", "O"] }), /快捷键 Ctrl\+Shift\+O 与/)
-  assert.match(host.browserShortcutHintOf({ ...newSession, keys: ["⇧", "⌘", "O"] }), /快捷键 ⇧⌘O 与/)
+  assert.match(host.browserShortcutHintOf(newSession), /Settings › Shortcuts/)
+  // Text keys join with '+', mac modifier symbols stay compact
+  assert.match(host.browserShortcutHintOf({ ...newSession, keys: ["Ctrl", "L"] }), /Shortcut Ctrl\+L conflicts/)
+  assert.match(host.browserShortcutHintOf({ ...newSession, keys: ["Ctrl", "Shift", "O"] }), /Shortcut Ctrl\+Shift\+O conflicts/)
+  assert.match(host.browserShortcutHintOf({ ...newSession, keys: ["⇧", "⌘", "O"] }), /Shortcut ⇧⌘O conflicts/)
   assert.equal(bindings.find((item) => item.id === "newSession").keys.join(""), "⌘N")
 })
 
-test("快捷键焦点保护：输入框让键、composer 保留 Esc、带强修饰键仍分发", () => {
+test("shortcut focus guard: inputs claim typing keys, composer keeps Esc, strong modifiers still dispatch", () => {
   assert.equal(host.shortcutBlockedByFocus(["Enter"], "composer"), true)
   assert.equal(host.shortcutBlockedByFocus(["⇧", "Enter"], "composer"), true)
-  assert.equal(host.shortcutBlockedByFocus(["Esc"], "composer"), false, "composer 里的 Esc 仍可停止生成")
-  assert.equal(host.shortcutBlockedByFocus(["⇧", "Tab"], "composer"), false, "⇧Tab 是焦点导航键，不产生文字（默认循环思考档）")
-  assert.equal(host.shortcutBlockedByFocus(["⇧", "Tab"], "editable"), true, "普通输入框里的 ⇧Tab 仍归表单焦点导航")
-  assert.equal(host.shortcutBlockedByFocus(["Esc"], "editable"), true, "改名 / 搜索框的 Esc 归输入框")
-  assert.equal(host.shortcutBlockedByFocus(["⌘", "K"], "editable"), false, "⌘ 组合在输入框里仍分发")
+  assert.equal(host.shortcutBlockedByFocus(["Esc"], "composer"), false, "Esc in composer still stops generation")
+  assert.equal(host.shortcutBlockedByFocus(["⇧", "Tab"], "composer"), false, "Shift+Tab does not insert text (cycles thinking level)")
+  assert.equal(host.shortcutBlockedByFocus(["⇧", "Tab"], "editable"), true, "Shift+Tab in plain inputs stays form navigation")
+  assert.equal(host.shortcutBlockedByFocus(["Esc"], "editable"), true, "Esc in rename/search inputs belongs to the input")
+  assert.equal(host.shortcutBlockedByFocus(["⌘", "K"], "editable"), false, "Cmd combos still dispatch inside inputs")
   assert.equal(host.shortcutBlockedByFocus(["Ctrl", "N"], "editable"), false)
   assert.equal(host.shortcutBlockedByFocus(["Enter"], "other"), false)
 })
 
-test("快捷键：菜单 / 弹窗 / 面板 / 设置页打开时不抢键", () => {
+test("shortcuts: yield when menu / dialog / sheet / palette / settings overlay is open", () => {
   const closed = { menu: false, sheet: false, dialog: false, palette: false, settings: false }
   assert.equal(host.shortcutBlockedByOverlay(closed), false)
   for (const field of ["menu", "sheet", "dialog", "palette", "settings"]) {
-    assert.equal(host.shortcutBlockedByOverlay({ ...closed, [field]: true }), true, `${field} 打开时应让键`)
+    assert.equal(host.shortcutBlockedByOverlay({ ...closed, [field]: true }), true, `yields while ${field} is open`)
   }
 })
 
-test("隐私保留时长：retentionCutoffMsOf 与 filterSessionsByRetention 保活不误删", () => {
+test("privacy retention: retentionCutoffMsOf and filterSessionsByRetention keep live/current sessions safe", () => {
   const now = new Date("2026-11-15T12:00:00Z").getTime()
   assert.equal(host.retentionCutoffMsOf("forever", now), null)
   const cutoff30 = host.retentionCutoffMsOf("30d", now)

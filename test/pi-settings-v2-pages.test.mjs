@@ -1,7 +1,7 @@
-// Pi-Remote 设置页 v2 · 第二阶段三页（通用补强 / 模型与会话 / 审批与执行）契约测试。
-// 纯 Node：纯函数直接 import .ts，页面用静态文案守卫（不加载 tsx）。
-// 守卫：设计册 §3/§4/§5 的逐条文案、●/◐/◌ 状态形态、真实命令接线、
-//       页面不写 localStorage / 不写字面色值 / 不再用占位组件。
+// Pi-Remote settings v2 · Phase 2 three-page contract tests (General enhancements / Models & sessions / Approval & execution).
+// Pure Node: pure functions import .ts directly; pages use static copy guards (no tsx loader).
+// Guards: item-by-item copy from design book §3/§4/§5, ●/◐/◌ status states, real command wiring,
+//         pages never access localStorage / never hardcode literal colors / no longer use placeholder components.
 import test from "node:test"
 import assert from "node:assert/strict"
 import fs from "node:fs"
@@ -25,12 +25,12 @@ const MODEL_DATA_SOURCE = read("ui/src/pi/settings/pages/modelData.ts")
 const APPROVAL_DATA_SOURCE = read("ui/src/pi/settings/pages/approvalData.ts")
 
 /* ------------------------------------------------------------------ */
-/* §4 模型与会话                                                        */
+/* §4 Models & sessions                                               */
 /* ------------------------------------------------------------------ */
 
-test("模型页：默认思考等级七档文案与映射（不写死档位，使用英文标签）", () => {
+test("model page: seven default thinking level labels and mapping (no hardcoded levels, English labels)", () => {
   assert.deepEqual([...modelData.MODEL_THINKING_LEVELS], ["off", "minimal", "low", "medium", "high", "xhigh", "max"])
-  assert.equal(modelData.MODEL_THINKING_LEVELS_COPY, "共七档：Off / Minimal / Low / Medium / High / XHigh / Max")
+  assert.equal(modelData.MODEL_THINKING_LEVELS_COPY, "Seven levels: Off / Minimal / Low / Medium / High / XHigh / Max")
   assert.deepEqual(modelData.MODEL_THINKING_LEVEL_LABELS, {
     off: "Off",
     minimal: "Minimal",
@@ -48,7 +48,7 @@ test("模型页：默认思考等级七档文案与映射（不写死档位，�
   assert.equal(modelData.thinkingLevelLabelOf(undefined), null)
 })
 
-test("模型页：get_settings 解析（默认模型 / 默认思考 / hideThinkingBlock / compaction / 每模型档位）", () => {
+test("model page: get_settings parsing (default model / default thinking / hideThinkingBlock / compaction / per-model levels)", () => {
   const empty = modelData.modelSettingsOf(undefined)
   assert.deepEqual(empty, {
     defaultModel: null,
@@ -73,19 +73,19 @@ test("模型页：get_settings 解析（默认模型 / 默认思考 / hideThinki
   assert.equal(view.defaultModel, "step-5-preview")
   assert.equal(view.defaultProvider, "stepfun")
   assert.equal(view.defaultThinkingLevel, "Max")
-  assert.equal(view.showThinking, false, "hideThinkingBlock=true → 显示思考过程关")
+  assert.equal(view.showThinking, false, "hideThinkingBlock=true → showThinking is false")
   assert.equal(view.reserveTokens, 16384)
   assert.equal(view.keepRecentTokens, 20000)
   assert.deepEqual(view.modelThinkingLevels, { "stepfun/step-5-preview": "Max", "stepfun/step-3.7-flash": "High" })
 
-  // 裸设置对象也吃；坏类型不冒充
+  // Also accepts a bare settings object; invalid types do not masquerade as valid values
   const bare = modelData.modelSettingsOf({ defaultThinkingLevel: "medium", compaction: { reserveTokens: -1 } })
   assert.equal(bare.defaultThinkingLevel, "Medium")
   assert.equal(bare.reserveTokens, null)
   assert.equal(bare.showThinking, true)
 })
 
-test("模型页：供应商卡（登录状态 / 接口地址 / 模型可用 / 每模型思考 / 未知名状）", () => {
+test("model page: provider cards (login state / endpoint / model availability / per-model thinking / unknown state)", () => {
   const providers = modelData.providerRowsOf(
     {
       providers: [
@@ -109,7 +109,7 @@ test("模型页：供应商卡（登录状态 / 接口地址 / 模型可用 / �
   assert.deepEqual(providers.map((provider) => provider.id), ["stepfun", "anthropic", "ghost", "extra"])
   assert.deepEqual(providers.map((provider) => provider.state), ["connected", "disconnected", "unknown", "unknown"])
   assert.equal(providers[0].name, "StepFun")
-  assert.equal(providers[0].endpoint, "api.stepfun.com/v1", "接口地址去掉协议与尾斜杠")
+  assert.equal(providers[0].endpoint, "api.stepfun.com/v1", "endpoint strips protocol and trailing slash")
   assert.deepEqual(
     providers[0].models.map((model) => [model.label, model.thinking, model.enabled]),
     [
@@ -117,21 +117,21 @@ test("模型页：供应商卡（登录状态 / 接口地址 / 模型可用 / �
       ["step-3.7-flash", null, false],
     ],
   )
-  assert.equal(providers[1].name, "anthropic", "没有 displayName 用 id，不编名字")
+  assert.equal(providers[1].name, "anthropic", "uses id when displayName is absent; never invents names")
   assert.equal(providers[1].endpoint, null)
-  assert.equal(providers[3].name, "extra", "只出现在模型清单里的供应商也列出")
-  assert.equal(providers[3].models[0].enabled, false, "给了认证可用清单时，不在清单里的模型算不可用")
+  assert.equal(providers[3].name, "extra", "lists providers that only appear in the model list")
+  assert.equal(providers[3].models[0].enabled, false, "when an available list is given, models missing from it are disabled")
   assert.equal(modelData.providerModelOverflowOf(providers[0]), 0)
   assert.equal(modelData.providerModelOverflowOf({ models: new Array(5).fill(null) }), 2)
   assert.equal(modelData.endpointLabelOf("api.stepfun.com/v1/"), "api.stepfun.com/v1")
   assert.equal(modelData.endpointLabelOf(""), null)
 
-  // 回包根本没有 available 字段（老扩展）时不谎报不可用
+  // Older extensions omit the available field; do not falsely report models as unavailable
   const noAvailability = modelData.providerRowsOf(null, { models: [{ provider: "stepfun", id: "step-5-preview" }] })
   assert.equal(noAvailability[0].models[0].enabled, true)
   assert.equal(noAvailability[0].state, "unknown")
 
-  // pi 内置目录有几十个未配置密钥的供应商：默认收起，已连接 / 状态未知的照常列出
+  // pi's built-in catalog has dozens of unconfigured providers: fold by default, keeping connected / unknown visible
   const catalog = ["own", "a", "b", "c", "d", "mystery"].map((id) => ({
     id,
     state: id === "own" ? "connected" : id === "mystery" ? "unknown" : "disconnected",
@@ -140,11 +140,11 @@ test("模型页：供应商卡（登录状态 / 接口地址 / 模型可用 / �
   const fold = modelData.providerFoldOf(catalog, unconfigured)
   assert.deepEqual(fold.primary.map((provider) => provider.id), ["own", "mystery"])
   assert.deepEqual(fold.folded.map((provider) => provider.id), ["a", "b", "c", "d"])
-  assert.equal(modelData.providerFoldOf(catalog.slice(0, 4), unconfigured).folded.length, 0, "未配置的不多时不折叠")
-  assert.equal(modelData.providerFoldOf(catalog.slice(1, 5), unconfigured).primary.length, 4, "一个已配置的都没有时原样列出")
+  assert.equal(modelData.providerFoldOf(catalog.slice(0, 4), unconfigured).folded.length, 0, "do not fold when only a few are unconfigured")
+  assert.equal(modelData.providerFoldOf(catalog.slice(1, 5), unconfigured).primary.length, 4, "list as-is when none are configured")
 })
 
-test("模型页：数值与压缩开关（千分位 / 缺字段回 null）", () => {
+test("model page: numbers and compaction toggle (thousands separator / missing fields return null)", () => {
   assert.equal(modelData.tokenCountLabel(16384), "16,384")
   assert.equal(modelData.tokenCountLabel(20000), "20,000")
   assert.equal(modelData.tokenCountLabel(1234567), "1,234,567")
@@ -159,51 +159,51 @@ test("模型页：数值与压缩开关（千分位 / 缺字段回 null）", () 
     modelData.MODEL_NEW_SESSION_MODES.map((mode) => [mode.value, mode.label]),
     [
       ["agent", "Agent"],
-      ["ask", "仅提问"],
+      ["ask", "Ask only"],
     ],
   )
   assert.equal(modelData.MODEL_NEW_SESSION_DEFAULT, "agent")
 })
 
-test("模型页：设计册 §4 文案逐条在场，◐ 只读 / 刷新接真实命令", () => {
+test("model page: design book §4 copy present item-by-item, no ◐ badges, refresh wired to real commands", () => {
   const source = stripComments(PAGES.model)
   assert.match(source, /data-settings-page="model"/)
-  assert.match(source, /<SettingsPageTitle title="模型与会话" \/>/)
+  assert.match(source, /<SettingsPageTitle title=\{t\("Models & sessions"\)\} \/>/)
 
   const copy = [
-    "默认模型",
-    "默认思考等级",
-    "显示思考过程",
-    "供应商",
-    "添加模型",
-    "添加供应商",
-    "刷新模型目录",
-    "上下文压缩",
-    "自动压缩长对话",
-    "给回复预留",
-    "近期原文保留",
-    "新会话",
-    "默认模式",
-    "新会话自动生成标题",
+    "Default model",
+    "Default thinking level",
+    "Show thinking",
+    "Provider",
+    "Add model",
+    "Add provider",
+    "Refresh model catalog",
+    "Context compaction",
+    "Automatically compact long conversations",
+    "Reserve for replies",
+    "Keep recent original text",
+    "New session",
+    "Default mode",
+    "Automatically generate titles for new sessions",
   ]
-  for (const text of copy) assert.ok(source.includes(text), `模型页缺文案：${text}`)
-  assert.doesNotMatch(source, /官方目录拉取|联网下载/, "刷新只向 pi 重发清单，不声称联网下载")
+  for (const text of copy) assert.ok(source.includes(text), `model page missing copy: ${text}`)
+  assert.doesNotMatch(source, /official catalog|download from/i, "refresh only re-requests the list from pi, without claiming internet download")
 
-  // 默认思考等级行下的七档说明引用同一个常量（不复制粘贴第二份文案）
+  // The seven-level description under default thinking level references the shared constant (no duplicated copy)
   assert.match(source, /MODEL_THINKING_LEVELS_COPY/)
   assert.match(source, /MODEL_NEW_SESSION_MODES/)
   assert.match(source, /tokenBudgetPatch/)
   assert.match(source, /compactionEnabledPatch/)
-  assert.match(MODEL_DATA_SOURCE, /共七档：Off \/ Minimal \/ Low \/ Medium \/ High \/ XHigh \/ Max/)
+  assert.match(MODEL_DATA_SOURCE, /Seven levels: Off \/ Minimal \/ Low \/ Medium \/ High \/ XHigh \/ Max/)
 
-  // 可写项（默认模型 / 思考 / 单模型启用与思考 / 供应商与模型增删改 / 压缩）均已解锁，新会话两项写本机偏好。
+  // Writable items (default model / thinking / per-model enable & thinking / provider & model CRUD / compaction) are unlocked; two new-session options write local prefs.
   const bridge = (source.match(/status="bridge"/g) ?? []).length
-  assert.equal(bridge, 0, `模型页已全部解锁，不应残留 ◐ 徽标（实际 ${bridge}）`)
-  assert.doesNotMatch(source, /<SettingsRow key=\{model\.key\} title=\{<span style=\{MONO\}>\{model\.label\}<\/span>\} status="bridge">/, "模型行不再逐行挂需扩展桥徽章")
-  assert.match(source, /<SettingsRow key=\{model\.key\} title=\{<span style=\{MONO\}>\{model\.label\}<\/span>\}>/, "模型行挂载单模型控制与编辑/删除操作")
-  assert.match(source, /ProviderConfigModal/, "模型页挂载供应商新增/编辑弹窗")
-  assert.match(source, /ModelConfigModal/, "模型页挂载模型新增/编辑弹窗")
-  assert.doesNotMatch(source, /status="reserved"/, "给回复预留 / 近期原文保留已可写，不再是设计预留")
+  assert.equal(bridge, 0, `model page is fully unlocked, no ◐ badges should remain (found ${bridge})`)
+  assert.doesNotMatch(source, /<SettingsRow key=\{model\.key\} title=\{<span style=\{MONO\}>\{model\.label\}<\/span>\} status="bridge">/, "model rows no longer show bridge badges")
+  assert.match(source, /<SettingsRow key=\{model\.key\} title=\{<span style=\{MONO\}>\{model\.label\}<\/span>\}>/, "model rows mount per-model controls and edit/delete actions")
+  assert.match(source, /ProviderConfigModal/, "model page mounts provider add/edit modal")
+  assert.match(source, /ModelConfigModal/, "model page mounts model add/edit modal")
+  assert.doesNotMatch(source, /status="reserved"/, "compaction token budgets are now writable and no longer reserved")
   assert.match(source, /useSettingsDocument/)
   assert.match(source, /useSettingsWriter/)
   assert.match(source, /defaultModelPatch/)
@@ -211,88 +211,88 @@ test("模型页：设计册 §4 文案逐条在场，◐ 只读 / 刷新接真�
   assert.match(source, /hideThinkingBlockPatch/)
   assert.match(source, /act\.setPref\("newSessionMode"/)
   assert.match(source, /act\.setPref\("newSessionAutoTitle"/)
-  assert.doesNotMatch(source, /localStorage/, "页面不得直接读写存储")
+  assert.doesNotMatch(source, /localStorage/, "page must not read/write storage directly")
 
-  // 刷新模型目录：真实重发 get_available_models；loading / error / ready=false 都有状态
-  const refreshRow = source.match(/刷新模型目录[\s\S]{0,260}?\/>/)?.[0] ?? ""
-  assert.match(refreshRow, /reloadAllCatalog/, "刷新按钮必须触发完整目录刷新")
-  assert.match(source, /modelsQuery\.reload\(\)/, "完整目录刷新必须重发 modelsQuery")
-  assert.doesNotMatch(refreshRow, /status="reserved"/, "刷新不再是设计预留")
-  assert.match(refreshRow, /disabled=\{!refreshReady \|\| modelsLoading\}/, "未就绪 / 设备离线 / 读取中禁用")
-  assert.match(source, /setLastModels\(\{ key: targetKey, data: modelsQuery\.data \}\)/, "成功回包要留当前读取目标的快照")
-  assert.match(source, /lastModelsData/, "loading / error 时用快照兜底")
-  assert.match(source, /仍显示上次读取的清单/, "失败要保留旧数据并提示")
-  assert.match(source, /正在读取模型清单/, "loading 要有正在读取文案")
+  // Refresh model catalog: actually re-sends get_available_models; loading / error / ready=false all have states
+  const refreshRow = source.match(/Refresh model catalog[\s\S]{0,260}?\/>/)?.[0] ?? ""
+  assert.match(refreshRow, /reloadAllCatalog/, "refresh button must trigger full catalog reload")
+  assert.match(source, /modelsQuery\.reload\(\)/, "full catalog reload must re-send modelsQuery")
+  assert.doesNotMatch(refreshRow, /status="reserved"/, "refresh is no longer reserved")
+  assert.match(refreshRow, /disabled=\{!refreshReady \|\| modelsLoading\}/, "disabled when not ready / device offline / loading")
+  assert.match(source, /setLastModels\(\{ key: targetKey, data: modelsQuery\.data \}\)/, "successful response snapshots the current target")
+  assert.match(source, /lastModelsData/, "fall back to snapshot during loading / error")
+  assert.match(source, /still showing the last retrieved list/, "preserve old data and show hint on failure")
+  assert.match(source, /Reading model list/, "loading state shows reading copy")
 
-  // 真实命令（附录 A）：get_settings 统一走 useSettingsDocument，仍读供应商 / 模型目录。
+  // Real commands (Appendix A): get_settings goes through useSettingsDocument; still reads provider / model catalog.
   for (const command of ["get_provider_auth", "get_available_models"]) {
-    assert.ok(source.includes(command), `模型页没有接 ${command}`)
+    assert.ok(source.includes(command), `model page is missing ${command}`)
   }
   assert.match(source, /useSettingsDocument/)
   assert.match(source, /settings_set|useSettingsWriter/)
   assert.match(source, /settingsCommandsReady/)
-  assert.doesNotMatch(source, /set_active_tools|set_model|set_thinking_level/, "模型页不写当前会话模型 / 工具")
+  assert.doesNotMatch(source, /set_active_tools|set_model|set_thinking_level/, "model page does not write active session model / tools")
   assert.match(source, /SettingsStatusDot/)
   assert.match(source, /SettingsSwitch/)
   assert.match(source, /SettingsRadioGroup/)
-  assert.doesNotMatch(source, /SettingsPlaceholder/, "占位组件应已退场")
+  assert.doesNotMatch(source, /SettingsPlaceholder/, "placeholder component should be retired")
 })
 
 /* ------------------------------------------------------------------ */
-/* §5 审批与执行                                                        */
+/* §5 Approval & execution                                            */
 /* ------------------------------------------------------------------ */
 
-test("审批页：口径框与权限策略文案来自设计册 §5（无设计预留占位）", () => {
-  assert.match(approvalData.APPROVAL_BRIEF, /pi 没有 Codex 式权限档位/)
-  assert.doesNotMatch(approvalData.APPROVAL_BRIEF, /设计预留/)
-  assert.match(approvalData.APPROVAL_BRIEF, /tool_call 权限门与项目信任/)
+test("approval page: brief and permission policy copy from design book §5 (no reserved placeholders)", () => {
+  assert.match(approvalData.APPROVAL_BRIEF, /pi doesn't have Codex-style permission levels/)
+  assert.doesNotMatch(approvalData.APPROVAL_BRIEF, /design placeholder|reserved/i)
+  assert.match(approvalData.APPROVAL_BRIEF, /tool_call permission gate and project trust/)
 
   assert.deepEqual(
     approvalData.APPROVAL_ASK_OPTIONS.map((option) => [option.label, option.description]),
     [
-      ["逐项询问", "命令与工具调用先经你确认"],
-      ["名单内自动通过", "免审名单里的命令直接执行，其余仍询问"],
-      ["永不询问", "全部直接执行"],
+      ["Ask every time", "Ask for confirmation before commands and tool calls"],
+      ["Auto-approve allowlisted commands", "Run allowlisted commands directly; ask about all others"],
+      ["Never ask", "Run everything directly"],
     ],
   )
-  assert.equal(approvalData.APPROVAL_ASK_OPTIONS[2].note, "风险高，仅建议在可信环境开启")
+  assert.equal(approvalData.APPROVAL_ASK_OPTIONS[2].note, "High risk; only recommended in a trusted environment")
   assert.equal(approvalData.APPROVAL_ASK_DEFAULT, "ask")
 
   assert.deepEqual(
     approvalData.APPROVAL_TRUST_OPTIONS.map((option) => option.label),
-    ["打开新项目时先询问", "总是信任", "从不信任"],
+    ["Ask before opening a new project", "Always trust", "Never trust"],
   )
-  assert.equal(approvalData.APPROVAL_TRUST_NOTE, "项目级配置、扩展与 MCP 服务器都要信任后才加载。")
+  assert.equal(approvalData.APPROVAL_TRUST_NOTE, "Project-level configurations, extensions, and MCP servers are loaded only after being trusted.")
 
   assert.deepEqual(
     approvalData.APPROVAL_SCOPE_OPTIONS.map((option) => [option.label, option.description]),
     [
-      ["仅查看", "只能读取，不能改动"],
-      ["工作区内可改", "可改当前工作区内的文件"],
-      ["完全访问", "可改设备上任意文件"],
+      ["Read-only", "Can read but not make changes"],
+      ["Can edit within workspace", "Can edit files in the current workspace"],
+      ["Full access", "Can modify any file on the device"],
     ],
   )
-  assert.equal(approvalData.APPROVAL_SCOPE_OPTIONS[2].note, "需先在下方解锁")
+  assert.equal(approvalData.APPROVAL_SCOPE_OPTIONS[2].note, "Must be unlocked below first")
   assert.equal(approvalData.APPROVAL_SCOPE_DEFAULT, "workspace")
-  assert.equal(approvalData.APPROVAL_UNLOCK_LABEL, "允许「完全访问」与「永不询问」")
-  assert.equal(approvalData.APPROVAL_UNLOCK_DESCRIPTION, "打开后上面两组的高危档位才可选，防误触")
+  assert.equal(approvalData.APPROVAL_UNLOCK_LABEL, "Allow “Full Access” and “Never Ask”")
+  assert.equal(approvalData.APPROVAL_UNLOCK_DESCRIPTION, "When enabled, the high-risk levels in the two groups above become selectable, to prevent accidental activation")
   assert.deepEqual([...approvalData.APPROVAL_ALLOWLIST], ["git status", "cat *", "npm run test"])
-  assert.equal(approvalData.APPROVAL_ALLOWLIST_NOTE, "名单内命令按上方策略自动通过，仍会记录在会话里。")
-  assert.match(approvalData.APPROVAL_TOOLS_NOTE, /只作用于当前会话/)
-  assert.match(approvalData.APPROVAL_TOOLS_NOTE, /关掉的工具不会递到模型手里，与上面的「能碰什么」是两回事/)
+  assert.equal(approvalData.APPROVAL_ALLOWLIST_NOTE, "Commands on the list are automatically approved according to the policy above, and are still recorded in the session.")
+  assert.match(approvalData.APPROVAL_TOOLS_NOTE, /apply only to the current session/)
+  assert.match(approvalData.APPROVAL_TOOLS_NOTE, /Disabled tools aren't passed to the model; this is separate from “What it can access” above\./)
 })
 
-test("审批页：项目信任只读（get_state.projectTrusted），缺字段不猜", () => {
+test("approval page: project trust is read-only (get_state.projectTrusted); never guesses missing fields", () => {
   assert.equal(approvalData.projectTrustOf({ projectTrusted: true }), "trusted")
   assert.equal(approvalData.projectTrustOf({ projectTrusted: false }), "untrusted")
   assert.equal(approvalData.projectTrustOf({}), "unknown")
   assert.equal(approvalData.projectTrustOf(null), "unknown")
   assert.equal(approvalData.projectTrustOf("trusted"), "unknown")
-  assert.deepEqual(approvalData.APPROVAL_TRUST_STATE_LABELS, { trusted: "已信任", untrusted: "未信任", unknown: "未知" })
+  assert.deepEqual(approvalData.APPROVAL_TRUST_STATE_LABELS, { trusted: "Trusted", untrusted: "Untrusted", unknown: "Unknown" })
   assert.equal(approvalData.APPROVAL_TRUST_DEFAULT, "ask")
 })
 
-test("审批页：可用工具映射真实工具名，切换只动这一项（保留设计稿外工具）", () => {
+test("approval page: available tools map to real tool names; toggling changes only that item (keeps extra tools)", () => {
   const registry = [
     { name: "read" },
     { name: "bash" },
@@ -309,31 +309,31 @@ test("审批页：可用工具映射真实工具名，切换只动这一项（�
   assert.deepEqual(
     view.rows.map((row) => [row.label, row.toolName, row.enabled]),
     [
-      ["读取文件", "read", true],
-      ["运行命令", "bash", true],
-      ["编辑文件", "edit", false],
-      ["写入文件", "write", false],
-      ["搜索文件", "grep", false],
-      ["文件列表", "ls", false],
-      ["脚本工具", "codemode", false],
-      ["工具搜索", "tool_search", false],
+      ["Read file", "read", true],
+      ["Run command", "bash", true],
+      ["Edit file", "edit", false],
+      ["Write file", "write", false],
+      ["Search files", "grep", false],
+      ["File list", "ls", false],
+      ["Script tools", "codemode", false],
+      ["Tool search", "tool_search", false],
     ],
   )
   assert.equal(view.rows[6].mono, true)
-  assert.equal(view.rows[6].note, "默认关")
-  assert.equal(view.rows[7].note, "默认关")
-  assert.deepEqual(view.enabled, ["read", "bash", "extension_tool"], "设计稿八行之外的工具原样保留")
+  assert.equal(view.rows[6].note, "Off by default")
+  assert.equal(view.rows[7].note, "Off by default")
+  assert.deepEqual(view.enabled, ["read", "bash", "extension_tool"], "tools outside the 8 design rows are preserved")
 
-  // 只增删这一项：extension_tool / find 不动
+  // Only add/remove the toggled item: extension_tool / find stay untouched
   assert.deepEqual(approvalData.toggledToolSet(view.enabled, "edit", true), ["read", "bash", "extension_tool", "edit"])
   assert.deepEqual(approvalData.toggledToolSet(view.enabled, "read", false), ["bash", "extension_tool"])
-  assert.deepEqual(approvalData.toggledToolSet(view.enabled, "read", true), view.enabled, "已经开着的工具不重复加入")
+  assert.deepEqual(approvalData.toggledToolSet(view.enabled, "read", true), view.enabled, "already-enabled tool is not duplicated")
 
-  // 注册表没有的工具：该行不可用，不拿别的工具顶替
+  // Tools missing from registry: row is unavailable without substituting another tool
   const partial = approvalData.approvalToolRowsOf({ tools: ["read"] }, { tools: [{ name: "read" }] })
   assert.deepEqual(partial.rows[0], {
     id: "read",
-    label: "读取文件",
+    label: "Read file",
     toolName: "read",
     displayName: "read",
     available: true,
@@ -343,32 +343,32 @@ test("审批页：可用工具映射真实工具名，切换只动这一项（�
   })
   assert.equal(partial.rows[1].available, false)
   assert.equal(partial.rows[1].toolName, null)
-  assert.equal(partial.rows[1].displayName, "bash", "未注册也保留设计稿里的工具名（不拿别的顶替）")
+  assert.equal(partial.rows[1].displayName, "bash", "unregistered tool keeps the design spec name (never substituted)")
   assert.equal(partial.rows[1].enabled, false)
-  assert.equal(partial.rows[6].displayName, "codemode", "「脚本工具 codemode」在离线时也成立")
+  assert.equal(partial.rows[6].displayName, "codemode", "Script tools codemode holds even when offline")
 
-  // set_active_tools 回包（数组缺失 / 空数组都要分清）
+  // set_active_tools response (distinguish missing array vs empty array)
   assert.deepEqual(approvalData.toolsFromResponse({ tools: ["read", "edit"] }, ["read"]), ["read", "edit"])
-  assert.deepEqual(approvalData.toolsFromResponse({ tools: [] }, ["read"]), [], "空数组 = 全部关掉，是合法值")
+  assert.deepEqual(approvalData.toolsFromResponse({ tools: [] }, ["read"]), [], "empty array = all disabled, which is valid")
   assert.deepEqual(approvalData.toolsFromResponse({}, ["read", "bash"]), ["read", "bash"])
 })
 
-test("审批页：五组 + 可用工具逐条在场，无设计预留占位 / ● 真实写桥", () => {
+test("approval page: five groups + available tools present item-by-item, no reserved placeholders / ● live write bridge", () => {
   const source = stripComments(PAGES.approval)
   assert.match(source, /data-settings-page="approval"/)
-  assert.match(source, /<SettingsPageTitle[\s\S]*?title="审批与执行"/)
+  assert.match(source, /<SettingsPageTitle[\s\S]*?title=\{t\("Approval & execution"\)\}/)
 
-  assert.match(source, /tooltip="通过扩展的 tool_call 权限门与项目信任实施执行边界/, "审批与执行页说明收进标题悬停提示")
-  assert.doesNotMatch(source, /role="note"/, "审批页已去除页顶 / 页底废话说明块")
-  for (const label of ["何时询问", "项目信任", "能碰什么", "高危解锁", "免审命令名单", "可用工具"]) {
-    assert.ok(source.includes(label), `审批页缺分组：${label}`)
+  assert.match(source, /tooltip=\{t\("Enforce execution boundaries through the extended tool_call permission gate and project trust/, "approval page explanation lives in the title tooltip")
+  assert.doesNotMatch(source, /role="note"/, "approval page removed redundant top/bottom note blocks")
+  for (const label of ["When to ask", "Project trust", "What can it access?", "High-risk unlock", "Auto-approve command list", "Available tools"]) {
+    assert.ok(source.includes(label), `approval page missing group: ${label}`)
   }
-  for (const copy of ["添加命令", "默认关"]) {
-    assert.ok(source.includes(copy) || APPROVAL_DATA_SOURCE.includes(copy), `审批页缺文案：${copy}`)
+  for (const copy of ["Add command", "Off by default"]) {
+    assert.ok(source.includes(copy) || APPROVAL_DATA_SOURCE.includes(copy), `approval page missing copy: ${copy}`)
   }
-  assert.match(source, /需先在「设备」启用浏览器身份/, "身份提示应指向「设备」页")
-  assert.doesNotMatch(source, /需先在「通用」启用浏览器身份/)
-  assert.doesNotMatch(source, /允许联网|网页搜索|status="reserved"/, "已移除死掉的沙盒预留开关")
+  assert.match(source, /Enable browser identity in “Devices”/, "identity hint should point to the Devices page")
+  assert.doesNotMatch(source, /Enable browser identity in “General”/)
+  assert.doesNotMatch(source, /Allow internet|Web search|status="reserved"/, "removed dead sandbox reserved switches")
   assert.match(source, /APPROVAL_ASK_OPTIONS/)
   assert.match(source, /APPROVAL_TRUST_OPTIONS/)
   assert.match(source, /APPROVAL_SCOPE_OPTIONS/)
@@ -377,76 +377,76 @@ test("审批页：五组 + 可用工具逐条在场，无设计预留占位 / �
   assert.match(source, /APPROVAL_TRUST_NOTE/)
 
   assert.equal((source.match(/status="reserved"/g) ?? []).length, 0)
-  // 项目信任默认已接 settings_set；当前项目状态仍只读；何时询问/范围/高危解锁/免审名单走本地偏好与 set_approval_policy。
+  // Default project trust uses settings_set; current project state stays read-only; ask/scope/unlock/allowlist use local prefs & set_approval_policy.
   assert.match(source, /useSettingsWriter/)
   assert.match(source, /defaultProjectTrustPatch/)
   assert.match(source, /effectiveProjectTrustOf/)
-  assert.doesNotMatch(source, /APPROVAL_TRUST_DEFAULT/, "不再把默认值当成主机真实值")
+  assert.doesNotMatch(source, /APPROVAL_TRUST_DEFAULT/, "never treat the default value as the host's live value")
 
-  // ● 可用工具接真实现成能力：读两条、写一条，改完即存（没有保存按钮）
+  // ● Available tools wired to real capabilities: two reads, one write, save immediately (no Save button)
   for (const command of ["get_active_tools", "get_all_tools", "get_state"]) {
-    assert.ok(source.includes(command), `审批页没有接 ${command}`)
+    assert.ok(source.includes(command), `approval page is missing ${command}`)
   }
   assert.match(source, /set_active_tools/)
   assert.match(source, /toggledToolSet/)
   assert.match(source, /toolsFromResponse/)
   assert.match(source, /act\.notify/)
-  assert.doesNotMatch(source, /保存按钮|取消<\/button>|确定<\/button>/)
-  assert.doesNotMatch(source, /localStorage/, "页面不得直接读写存储")
+  assert.doesNotMatch(source, /save button|Cancel<\/button>|Confirm<\/button>/i)
+  assert.doesNotMatch(source, /localStorage/, "page must not read/write storage directly")
   assert.match(source, /validateAllowlistCommand/)
   assert.match(source, /approvalAllowlist/)
 
-  // 添加命令与免审名单已接入读写
-  assert.match(source, /<SettingsActionRow[\s\S]*?title="添加命令"/)
+  // Add command and allowlist are wired for read/write
+  assert.match(source, /<SettingsActionRow[\s\S]*?title=\{t\("Add command"\)\}/)
   assert.doesNotMatch(source, /SettingsPlaceholder/)
 })
 
 /* ------------------------------------------------------------------ */
-/* §3 通用：补强校对                                                    */
+/* §3 General: enhanced checks                                        */
 /* ------------------------------------------------------------------ */
 
-test("通用页：设计册 §3 文案齐全，○ 即时写本机、◐ 只读、● 接 relay（已移除死麦克风与伪开关）", () => {
+test("general page: design book §3 copy complete, ○ immediate local prefs, ● live relay (dead mic & fake switch removed)", () => {
   const source = stripComments(PAGES.general)
   for (const copy of [
-    "启动与导航",
-    "打开时进入",
-    "上次会话",
-    "新建会话页",
-    "侧边栏常驻搜索框",
-    "界面语言",
-    "发送与会话",
-    "发送消息",
-    "Enter 发送",
-    "Ctrl + Enter 发送",
-    "生成时自动滚到底部",
-    "已完成会话自动归档",
-    "不自动",
-    "7 天后",
-    "30 天后",
-    "插话消息投递",
-    "收尾消息投递",
-    "发送图片前自动缩小",
-    "语音输入",
-    "语音转文字",
-    "听写快捷键",
-    "中转服务器",
-    "连接状态",
-    "服务器地址",
-    "连接诊断",
-    "重新配对",
+    "Startup and navigation",
+    "Open on launch",
+    "Last session",
+    "New session page",
+    "Keep search box visible in sidebar",
+    "Interface language",
+    "Sending and sessions",
+    "Send messages",
+    "Enter to send",
+    "Ctrl + Enter to send",
+    "Automatically scroll to bottom while generating",
+    "Automatically archive completed sessions",
+    "Never",
+    "After 7 days",
+    "After 30 days",
+    "Steering message delivery",
+    "Follow-up message delivery",
+    "Automatically resize images before sending",
+    "Voice input",
+    "Speech-to-text",
+    "Dictation shortcut",
+    "Relay server",
+    "Connection status",
+    "Server address",
+    "Connection diagnostics",
+    "Pair again",
   ]) {
-    assert.ok(source.includes(copy), `通用页缺文案：${copy}`)
+    assert.ok(source.includes(copy), `general page missing copy: ${copy}`)
   }
 
-  // ○ 本机项：即时写偏好（setPref），且经 hooks 持久化
-  assert.ok((source.match(/act\.setPref\(/g) ?? []).length >= 8, "○ 本机项都要即时写偏好")
+  // ○ Local items: write preferences immediately (setPref) and persist via hooks
+  assert.ok((source.match(/act\.setPref\(/g) ?? []).length >= 8, "local items should write preferences immediately")
   assert.match(source, /useSettingsLocalState|prefs\./)
-  assert.doesNotMatch(source, /localStorage/, "页面不得直接读写存储，持久化在 SettingsContext")
+  assert.doesNotMatch(source, /localStorage/, "page must not access storage directly; persistence lives in SettingsContext")
 
-  // 已移除无意义的麦克风硬件选择与永久禁用的自动重连伪开关
-  assert.doesNotMatch(source, /micDevice|enumerateDevices|麦克风|断线后自动重连/)
+  // Removed meaningless microphone hardware picker and permanently disabled auto-reconnect fake switch
+  assert.doesNotMatch(source, /micDevice|enumerateDevices|microphone|auto-reconnect/i)
 
-  // 连接诊断接真实 get_host_diag；三项设备设置走 settings_set。
+  // Connection diagnostics wired to real get_host_diag; three device settings go through settings_set.
   assert.equal((source.match(/status="bridge"/g) ?? []).length, 0)
   assert.match(source, /get_host_diag/)
   assert.match(source, /useSettingsDocument/)
@@ -461,25 +461,25 @@ test("通用页：设计册 §3 文案齐全，○ 即时写本机、◐ 只读�
 })
 
 /* ------------------------------------------------------------------ */
-/* 三页共同口径                                                        */
+/* Shared invariants across all three pages                           */
 /* ------------------------------------------------------------------ */
 
-test("三页共同口径：作用域内、无字面色、无浮层残留、标对页 id", () => {
+test("shared invariants: scoped, no literal colors, no overlay leftovers, correct page ids", () => {
   for (const [page, source] of Object.entries(PAGES)) {
     const clean = stripComments(source)
-    assert.match(clean, new RegExp(`data-settings-page="${page}"`), `${page} 缺页标记`)
-    assert.deepEqual(clean.match(COLOR_RE) ?? [], [], `${page} 不得写死颜色（只用 --st-*）`)
-    assert.doesNotMatch(clean, /from "\.\.\/\.\.\/settings\//, `${page} 不应绕过 barrel`)
-    assert.doesNotMatch(clean, /SettingsPlaceholder/, `${page} 仍是占位组件`)
-    assert.match(clean, /useSettings\(\)/, `${page} 必须从设置上下文取宿主能力`)
-    assert.match(clean, /<SettingsGroup|<ApprovalGroup/, `${page} 必须有分组卡片结构`)
+    assert.match(clean, new RegExp(`data-settings-page="${page}"`), `${page} missing page marker`)
+    assert.deepEqual(clean.match(COLOR_RE) ?? [], [], `${page} must not hardcode colors (use --st-* only)`)
+    assert.doesNotMatch(clean, /from "\.\.\/\.\.\/settings\//, `${page} should not bypass barrel`)
+    assert.doesNotMatch(clean, /SettingsPlaceholder/, `${page} still uses placeholder component`)
+    assert.match(clean, /useSettings\(\)/, `${page} must read host capabilities from settings context`)
+    assert.match(clean, /<SettingsGroup|<ApprovalGroup/, `${page} must use grouped card layout`)
   }
-  // 审批页不得写本机偏好；模型页除“新会话”两项外，其余均走 settings_set / 模型配置写桥
+  // Approval page only writes its own policy prefs; model page only writes the two "New session" local prefs (rest go via settings_set / model config bridge)
   const modelPrefMatches = [...stripComments(PAGES.model).matchAll(/act\.setPref\("([^"]+)"/g)].map((m) => m[1])
   assert.deepEqual(
     modelPrefMatches.filter((k) => k !== "newSessionMode" && k !== "newSessionAutoTitle"),
     [],
-    "模型页除新会话本地偏好外不应写其他 setPref",
+    "model page should not write setPref keys other than new-session local preferences",
   )
   const approvalPrefMatches = [...stripComments(PAGES.approval).matchAll(/act\.setPref\("([^"]+)"/g)].map((m) => m[1])
   assert.deepEqual(
@@ -491,11 +491,11 @@ test("三页共同口径：作用域内、无字面色、无浮层残留、标�
         k !== "approvalAllowlist",
     ),
     [],
-    "审批页除权限门 / 范围 / 高危解锁 / 免审名单本机策略外不应写其他 setPref",
+    "approval page should not write setPref keys other than gate / scope / high-risk unlock / allowlist policy",
   )
 })
 
-test("文案常量集中：模型 / 审批的设计文案集中在可测的 data 模块里", () => {
+test("centralized copy constants: model / approval design copy lives in testable data modules", () => {
   assert.match(MODEL_DATA_SOURCE, /MODEL_THINKING_LEVELS_COPY/)
   assert.match(MODEL_DATA_SOURCE, /MODEL_COMPACTION_DEFAULTS/)
   assert.match(MODEL_DATA_SOURCE, /MODEL_PROVIDER_MODEL_LIMIT = 3/)
@@ -506,7 +506,7 @@ test("文案常量集中：模型 / 审批的设计文案集中在可测的 data
 })
 
 /* ------------------------------------------------------------------ */
-/* §3 通用 · 对话组（问答三开关补进正式设置）                            */
+/* §3 General · Conversation group (three Q&A switches in settings)   */
 /* ------------------------------------------------------------------ */
 
 // The conversation trio used to exist only in the composer settings popover
@@ -516,27 +516,27 @@ test("文案常量集中：模型 / 审批的设计文案集中在可测的 data
 const settingsView = await import("../ui/src/pi/model/settingsView.ts")
 const prefsModel = await import("../ui/src/pi/model/prefs.ts")
 
-test("通用页「对话」组：三开关与审批档位齐全，文案与会话设置弹窗逐字一致", () => {
+test("general page Conversation group: three switches and approval tiers present, matching popover copy verbatim", () => {
   const source = stripComments(PAGES.general)
   for (const copy of [
-    "对话",
-    "允许智能体向我提问",
-    "允许模型调用 ask_user 工具向当前网页发起单选、多选或填空提问。",
-    "在网页上回答电脑上的确认框",
-    "将设备终端弹出的确认框转发到网页端作答；关闭后仅能在设备终端内确认。",
-    "工具执行审批门",
-    "执行受控工具前先暂停并请求你的批准；与终端确认框转发相互独立。",
-    "审批门问哪些工具",
-    "选择「只问名单里的工具」时，具体工具名单由设备端扩展配置维护。",
-    "只问高危操作",
-    "所有非只读操作都问",
-    "只问名单里的工具",
+    "Conversation",
+    "Allow the agent to ask me questions",
+    "Allow the model to use the ask_user tool to ask the current webpage a single-choice, multiple-choice, or free-text question.",
+    "Answer confirmation prompts on your computer from the web",
+    "Forward confirmation dialogs shown in the device terminal to the webpage for a response; when disabled, confirmation is only possible in the device terminal.",
+    "Tool execution approval gate",
+    "Pause and request your approval before running controlled tools; this is independent of forwarding terminal confirmation dialogs.",
+    "Which tools should the approval gate ask about?",
+    "When “Ask only about listed tools” is selected, the specific tool list is managed by the device-side extension configuration.",
+    "Ask only about high-risk actions",
+    "Ask about all non-read-only actions",
+    "Ask only about allowlisted tools",
   ]) {
-    assert.ok(source.includes(copy), `通用页「对话」组缺文案：${copy}`)
+    assert.ok(source.includes(copy), `general page Conversation group missing copy: ${copy}`)
   }
 })
 
-test("通用页「对话」组：与弹窗同一套读写口径（cShared），页面不直碰偏好存储键", () => {
+test("general page Conversation group: shares read/write path (cShared) with popover, never touches storage keys directly", () => {
   const source = stripComments(PAGES.general)
   assert.match(source, /from "@\/pi\/containers\/cShared"/)
   assert.match(source, /useSettingsPrefs\(p\)/)
@@ -550,10 +550,10 @@ test("通用页「对话」组：与弹窗同一套读写口径（cShared），�
   assert.match(source, /writeConversation\(\{ approvalGate: checked \}\)/)
   assert.match(source, /writeConversation\(\{ approvalGateTier: value \}\)/)
   // No direct storage access and no second set of defaults on the page.
-  assert.doesNotMatch(source, /pi_remote_pi_prefs|pi_remote_style/, "页面不得直读偏好键，读写走 cShared 口径")
+  assert.doesNotMatch(source, /pi_remote_pi_prefs|pi_remote_style/, "page must not read preference keys directly; read/write goes through cShared")
 })
 
-test("对话三项口径：默认值不漂移（提问开 / 网页应答开 / 审批门关 / 只问高危），旧键优先", () => {
+test("conversation trio: defaults do not drift (ask on / web answer on / gate off / high-risk only), legacy keys win", () => {
   const view = settingsView.settingsPrefsOf(prefsModel.DEFAULT_PI_PREFS, {}, "steer")
   assert.equal(view.askUser, true)
   assert.equal(view.approvalGate, false)
@@ -566,7 +566,7 @@ test("对话三项口径：默认值不漂移（提问开 / 网页应答开 / �
   assert.equal(overridden.dialogRemote, false)
 })
 
-test("对话三项口径：每一项都双写（新键 PiPrefs + 旧键 legacy），与弹窗写出的形状一致", () => {
+test("conversation trio: dual-writes both PiPrefs and legacy keys, matching popover output shape", () => {
   assert.deepEqual(settingsView.settingsWritesOf({ askUser: false }), [
     { kind: "pref", key: "askUserEnabled", value: false },
     { kind: "legacy", patch: { askUserEnabled: false } },

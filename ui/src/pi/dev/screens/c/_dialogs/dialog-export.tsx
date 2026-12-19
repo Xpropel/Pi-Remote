@@ -5,26 +5,26 @@ import { DIALOG_SESSION_TITLE, DialogStage } from "./_frame"
 export const piScreen: PiScreenMeta = {
   id: "dialog-export",
   area: "c",
-  title: "导出会话（G12，开发屏）",
+  title: "Export session (G12, dev screen)",
   themes: ["light", "dark"],
-  states: ["已载入会话（export_session，只有文本）", "导出已截断（全文字数）", "超过 512KB（读取失败 · 原因）", "还没有可导出的内容"],
-  notes: "P5 c 线新做，版式推断（design §2 H：文本预览 + 复制 / 下载 .txt，≤512KB，560）。这一屏是未载入会话的导出（多一行格式分段）。文本是 mock。不进 80 张对图。",
+  states: ["Loaded session (export_session, text only)", "Export truncated (full char count)", "Over 512KB (read failed · reason)", "Nothing to export yet"],
+  notes: "Added in P5 lane c, layout inferred (design §2 H: text preview + copy / download .txt, <=512KB, 560px). Shows unloaded-session export (adds format segmented control). Mock text. Excluded from 80 screenshot diffs.",
 }
 
 const TEXT = [
-  "# 修复手机键盘收起时输入框跳动",
+  "# Fix composer jump when mobile keyboard closes",
   "",
   "## user",
-  "键盘收起时输入框会跳一下，看一下 useMobileViewport。",
+  "The composer jumps when the keyboard closes — check useMobileViewport.",
   "",
   "## assistant",
-  "visualViewport 的 resize 在收起键盘时先于 scroll 到达，offsetTop 还没归零……",
+  "visualViewport resize fires before scroll while closing the keyboard, so offsetTop hasn't returned to 0 yet...",
 ].join("\n")
 
 export default function Screen({ viewport, theme }: PiScreenProps) {
   return (
     <DialogStage viewport={viewport} theme={theme}>
-      <PiExportDialog static viewport={viewport} subtitle={DIALOG_SESSION_TITLE} cold text={TEXT} sizeNote="按这个文件的活动分支转换，共 38 KB / 12,040 字符" />
+      <PiExportDialog static viewport={viewport} subtitle={DIALOG_SESSION_TITLE} cold text={TEXT} sizeNote="Converted from active branch of this file, 38 KB / 12,040 chars total" />
     </DialogStage>
   )
 }

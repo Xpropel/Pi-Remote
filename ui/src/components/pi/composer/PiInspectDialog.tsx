@@ -4,21 +4,22 @@ import { cn } from "@/lib/utils"
 import { PiDialogNote, PiDialogStatus, PiTextBlock } from "./PiDialogParts"
 import type { PiJsonDialogData } from "./PiHostSettingsDialog"
 import type { PiFamilyDialogProps } from "./PiRegenerateDialog"
+import { t } from "../../../i18n/index.ts"
 
 export interface PiInspectDialogProps extends PiFamilyDialogProps, PiJsonDialogData {
-  /** 分类页签（dialogsData.INSPECT_PAGES：工具全表、Provider 认证、MCP …） */
+  /** Category tabs (dialogsData.INSPECT_PAGES: full tools list, Provider auth, MCP...) */
   pages?: readonly { id: string; label: string }[]
   active?: string
   onActiveChange?: (id: string) => void
-  /** 当前页签的补充说明（扩展 flags 要按名字读） */
+  /** Supplemental note for the active tab (extension flags are read by name) */
   note?: string | null
   onRefresh?: () => void
 }
 
 /**
- * 检视本机信息（G18，design §2 H：PiDialog + 分类页签 + JSON；开发向，入口放在命令面板"检视本机信息"）。
- * 页签用 role=tablist 的一排小按钮（design 写 kit PaneTabBar；它是右 pane 的页签条，带 + / 分屏，这里不合用，推断）。
- * 桌面 PiDialog 560；手机全高 sheet，页签横向滚动。
+ * Local information inspector (G18, design §2 H: PiDialog + category tabs + JSON; developer-oriented, opened via the command palette).
+ * Tabs use a row of pill buttons with role=tablist (design mentions kit PaneTabBar, which is meant for the right pane with + / split controls and does not fit here).
+ * Desktop PiDialog 560; phone full-height sheet with horizontally scrolling tabs.
  */
 export function PiInspectDialog({
   viewport,
@@ -44,7 +45,7 @@ export function PiInspectDialog({
   const current = active ?? pages[0]?.id
   return (
     <PiDialog
-      title="本机信息"
+      title={t("Local information")}
       subtitle={subtitle ?? undefined}
       viewport={viewport}
       width={560}
@@ -53,14 +54,12 @@ export function PiInspectDialog({
       onOpenChange={onOpenChange}
       returnFocus={returnFocus}
       footer={
-        <PiButton kind="outline" variant={v} className={cn(phone && "flex-1")} disabled={phase === "loading"} onClick={isStatic ? undefined : onRefresh}>
-          刷新
-        </PiButton>
+        <PiButton kind="outline" variant={v} className={cn(phone && "flex-1")} disabled={phase === "loading"} onClick={isStatic ? undefined : onRefresh}>{t("Refresh")}</PiButton>
       }
     >
       <div data-slot="pi-inspect-dialog" className="flex flex-col gap-3 pt-1">
-        {/* 手机：页签条横向滚动；页签本身 44 高（§4.4；滚动容器会裁掉 ::after 外扩，所以不用外扩） */}
-        <div role="tablist" aria-label="检视分类" className={cn("flex gap-1.5", phone ? "-mx-4 overflow-x-auto px-4" : "flex-wrap")}>
+        {/* Phone: horizontally scrolling tab bar; tabs are 44px tall (§4.4; scroll container clips ::after expansion, so skip it) */}
+        <div role="tablist" aria-label={t("Inspect categories")} className={cn("flex gap-1.5", phone ? "-mx-4 overflow-x-auto px-4" : "flex-wrap")}>
           {pages.map((p) => {
             const on = p.id === current
             return (
@@ -82,9 +81,9 @@ export function PiInspectDialog({
           })}
         </div>
         {note && <PiDialogNote variant={v}>{note}</PiDialogNote>}
-        <div role="tabpanel" aria-label={pages.find((p) => p.id === current)?.label ?? "检视"}>
+        <div role="tabpanel" aria-label={pages.find((p) => p.id === current)?.label ?? t("Inspect")}>
           <PiDialogStatus variant={v} phase={phase} error={loadError} onRetry={onRetry}>
-            <PiTextBlock variant={v} text={json} clipped={clipped} label="本机信息（JSON）" maxHeight={phone ? 440 : 320} />
+            <PiTextBlock variant={v} text={json} clipped={clipped} label={t("Local information (JSON)")} maxHeight={phone ? 440 : 320} />
           </PiDialogStatus>
         </div>
       </div>

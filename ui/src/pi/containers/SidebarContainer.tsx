@@ -4,11 +4,11 @@ import type { PiContainerProps } from "./types"
 import { CursorUnifiedSidebar } from "./CursorUnifiedSidebar"
 
 /**
- * Cursor 桌面侧栏容器（P11）：产品 active 路径唯一实现 = 共享 UnifiedSidebar（style=cursor，272）。
- * 旧 `components/pi/shared/PiSidebar` 仅保留给 dev 画廊静态屏；手机列表页已由 `MobileNavShell` 托管，
- * 本容器不再有 phone 分支 / PhoneAccountFooter（Cursor 手机壳 phone 分支已删除）。
- * theme = 宿主解析好的主题（切换主题时侧栏同一帧跟着变，不等 <html> 属性写回）。
- * drawer = 平板档的浮层控制（DesktopApp 只在 768–1023 传）：窄栏 / 展开跟它走，不读写桌面偏好。
+ * Cursor desktop sidebar container (P11): sole active product implementation = shared UnifiedSidebar (style=cursor, 272).
+ * Legacy `components/pi/shared/PiSidebar` is kept only for dev gallery static screens; mobile list view is hosted by `MobileNavShell`.
+ * No more phone branch / PhoneAccountFooter here (Cursor mobile shell phone branch was removed).
+ * theme = host-resolved theme (sidebar updates on the same frame without waiting for <html> attribute sync).
+ * drawer = tablet overlay control (DesktopApp passes only at 768-1023): follows drawer state instead of desktop prefs.
  */
 export function SidebarContainer(props: PiContainerProps & { theme?: PiTheme; drawer?: SidebarDrawerControl }) {
   const { theme, drawer, ...p } = props

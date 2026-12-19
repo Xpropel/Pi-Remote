@@ -4,10 +4,10 @@ import { cn } from "@/lib/utils"
 import type { FileKind } from "./types"
 
 /**
- * 文件类型小图标（kit/diff 内部子件，InlineDiffCard 与 DiffFileRow 共用；不进 catalog）。
- * 14px 盒，glyph 9–10（specs/ch3 §1.8）。颜色 tokens.css 里还没有，先用已有 token 兜底：
- * json 金棕（兜底 --cw-orange）、html 橙棕（兜底 --cw-syntax-func → --cw-orange）、
- * ts / tsx 蓝灰 / 青灰（兜底 --cw-syntax-property）、js 黄褐（--cw-file-icon-js，缺省时兜底同 json）、txt 与其他 --cw-icon-fg。
+ * Small file type icon (internal kit/diff part shared by InlineDiffCard and DiffFileRow; not in catalog).
+ * 14px box, glyph 9-10 (specs/ch3 §1.8). Colors are not in tokens.css yet, falling back to existing tokens:
+ * json gold-brown (fallback --cw-orange), html orange-brown (fallback --cw-syntax-func -> --cw-orange),
+ * ts / tsx blue-gray / teal-gray (fallback --cw-syntax-property), js yellow-brown (--cw-file-icon-js, fallback same as json), txt and others --cw-icon-fg.
  */
 const COLOR: Record<FileKind, string> = {
   json: "text-[color:var(--cw-file-icon-json,var(--cw-orange))]",
@@ -33,7 +33,7 @@ export function FileTypeIcon({ kind, className, ...rest }: FileTypeIconProps) {
       {...rest}
     >
       {kind === "ts" || kind === "js" ? (
-        // 文字徽 "TS" / "JS"（9px / 700），#13 #14 的卡头
+        // Text badge "TS" / "JS" (9px / 700), card header in #13 #14
         <span className="font-(family-name:--cw-font-sans) text-[9px] leading-none font-bold tracking-[-0.02em]">{kind === "ts" ? "TS" : "JS"}</span>
       ) : (
         <Glyph kind={kind} />
@@ -50,10 +50,10 @@ function Glyph({ kind }: { kind: Exclude<FileKind, "ts" | "js"> }) {
     case "html":
       return <CodeXml {...props} />
     case "tsx":
-      // React 原子（文档叫"齿轮"，放大看是原子形）
+      // React atom (spec calls it a "gear", zoomed in it's an atom)
       return <Atom {...props} strokeWidth={1.5} />
     case "txt":
-      // 不等长横线 ≡
+      // Unequal horizontal lines ≡
       return <TextAlignStart {...props} strokeWidth={1.5} />
     case "file":
       return <File {...props} strokeWidth={1.5} />

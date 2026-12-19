@@ -1,6 +1,6 @@
 #!/bin/sh
-# pi-remote macOS 设备的命令壳：参数同 node deploy/darwin/device.cjs，device.sh help 看用法。
-# 允许从符号链接调用（例如 ln -s ~/pi-remote/deploy/darwin/device.sh ~/.local/bin/pi-remote）。
+# pi-remote macOS device wrapper: same arguments as node deploy/darwin/device.cjs; run device.sh help for usage.
+# Supports invocation via symlink (e.g., ln -s ~/pi-remote/deploy/darwin/device.sh ~/.local/bin/pi-remote).
 self=$0
 while [ -L "$self" ]; do
   link=$(readlink "$self")
@@ -10,8 +10,8 @@ while [ -L "$self" ]; do
   esac
 done
 
-# nvm 的 node 在 ~/.nvm/versions/node/<版本>/bin；launchd / cron 的 PATH 里没有它。
-# 按版本序取最新（sort -V：macOS coreutils 支持）。
+# nvm installs node under ~/.nvm/versions/node/<version>/bin, which is absent from launchd / cron PATH.
+# Pick the latest version (sort -V is supported by macOS coreutils).
 nvm_bins() {
   for base in "${NVM_DIR:-$HOME/.nvm}/versions/node" "$HOME/.nvm/versions/node"; do
     [ -d "$base" ] || continue
@@ -46,7 +46,7 @@ if [ -z "$node_bin" ]; then
   exit 127
 fi
 
-# launchd / cron 的 PATH 往往只有 /usr/bin:/bin，找不到 Homebrew 的 tmux 或 nvm 里的工具。
+# launchd / cron often set PATH to just /usr/bin:/bin, missing Homebrew tmux and nvm tools.
 prepend_path() {
   [ -d "$1" ] || return 0
   case ":${PATH:-}:" in

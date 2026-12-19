@@ -98,16 +98,16 @@ test("multi-server profile store persists, deduplicates, caps, and deletes clean
   const store = memStorage();
   assert.deepEqual(loadSavedServers(store), []);
 
-  saveServerProfile({ url: "http://192.168.1.5:7002", name: "家里 Mac", token: "tok_a" }, store);
-  saveServerProfile({ url: "https://relay.example.com", name: "云服务器", token: "tok_b" }, store);
+  saveServerProfile({ url: "http://192.168.1.5:7002", name: "Home Mac", token: "tok_a" }, store);
+  saveServerProfile({ url: "https://relay.example.com", name: "Cloud Server", token: "tok_b" }, store);
   // Updating same canonical URL deduplicates and preserves/updates fields
-  saveServerProfile({ url: "ws://192.168.1.5:7002/", name: "客厅 Mac" }, store);
+  saveServerProfile({ url: "ws://192.168.1.5:7002/", name: "Living Room Mac" }, store);
 
   const list = loadSavedServers(store);
   assert.equal(list.length, 2);
   const home = list.find((s) => s.host === "192.168.1.5:7002");
   assert.ok(home);
-  assert.equal(home.name, "客厅 Mac");
+  assert.equal(home.name, "Living Room Mac");
   assert.equal(home.token, "tok_a", "existing saved token must be preserved when omitted");
 
   // Active URL read/write
@@ -259,8 +259,8 @@ test("Android 16 Live Updates / Fluid Cloud produces 4-state English capsules, 3
     }
   };
 
-  assert.equal(sanitizeEnglishLiveText("正在思考 bash 工具", "Thinking"), "bash");
-  assert.equal(sanitizeEnglishLiveText("纯中文标题", "Worked"), "Worked");
+  assert.equal(sanitizeEnglishLiveText("\u6b63\u5728\u601d\u8003 bash \u5de5\u5177", "Thinking"), "bash");
+  assert.equal(sanitizeEnglishLiveText("\u7eaf\u4e2d\u6587\u6807\u9898", "Worked"), "Worked");
   assert.equal(sanitizeCardText("  `npm test` **done** \n ", "Fallback"), "npm test done");
   assert.equal(extractLatestLiveSnippet("Line one\n- **Second line**"), "Second line");
 
@@ -275,7 +275,7 @@ test("Android 16 Live Updates / Fluid Cloud produces 4-state English capsules, 3
     authed: true,
     roomId: "room-1",
     busy: true,
-    activity: "正在输出",
+    activity: "Generating",
     runningToolName: "",
     liveThinkingActive: false,
     dialogsCount: 0,
@@ -293,7 +293,7 @@ test("Android 16 Live Updates / Fluid Cloud produces 4-state English capsules, 3
     authed: true,
     roomId: "",
     busy: true,
-    activity: "正在压缩上下文",
+    activity: "Compacting context",
     runningToolName: "",
     dialogsCount: 0,
     hasUiPrompt: false,
@@ -309,7 +309,7 @@ test("Android 16 Live Updates / Fluid Cloud produces 4-state English capsules, 3
     authed: true,
     roomId: "room-1",
     busy: true,
-    activity: "正在思考",
+    activity: "Thinking",
     runningToolName: "",
     liveThinkingActive: true,
     liveThinkingText: "Step 1: check insets\nStep 2: verify ColorOS 17 card slots",
@@ -360,7 +360,7 @@ test("Android 16 Live Updates / Fluid Cloud produces 4-state English capsules, 3
     busy: true,
     dialogsCount: 0,
     hasUiPrompt: false,
-    rooms: [{ id: "room-1", online: true, busy: true, lastEvent: { type: "tool_start", toolName: "中文工具" } }],
+    rooms: [{ id: "room-1", online: true, busy: true, lastEvent: { type: "tool_start", toolName: "\u4e2d\u6587\u5de5\u5177" } }],
   });
   assert.equal(runningChineseTool.payload.phase, "running");
   assert.equal(runningChineseTool.payload.chip, "Running");
@@ -477,7 +477,7 @@ test("Android 16 Live Updates / Fluid Cloud produces 4-state English capsules, 3
         dialogId: "dlg-gate",
         kind: "select",
         title: "Allow bash? rm -rf dist",
-        options: ["允许一次", "本会话都允许", "拒绝"],
+        options: ["Allow once", "Allow for this session", "Deny"],
       },
     ],
     rooms: [{ id: "room-1", online: true, busy: true }],
@@ -496,7 +496,7 @@ test("Android 16 Live Updates / Fluid Cloud produces 4-state English capsules, 3
       {
         dialogId: "dlg-ask-1",
         kind: "select",
-        title: "你想采用哪种认证方案？",
+        title: "Which auth method do you prefer?",
         options: ["JWT Token", "Session Cookie"],
       },
     ],
@@ -505,8 +505,8 @@ test("Android 16 Live Updates / Fluid Cloud produces 4-state English capsules, 3
   assert.equal(askingSelect.payload.phase, "asking");
   assert.equal(askingSelect.payload.chip, "Asking");
   assert.equal(askingSelect.payload.title, "Question for you");
-  assert.equal(askingSelect.payload.detail, "你想采用哪种认证方案？");
-  assert.equal(askingSelect.payload.liveActivityText, "你想采用哪种认证方案？");
+  assert.equal(askingSelect.payload.detail, "Which auth method do you prefer?");
+  assert.equal(askingSelect.payload.liveActivityText, "Which auth method do you prefer?");
   assertEnglishChip(askingSelect.payload);
 
   const askingInput = deriveLiveUpdatePayload({
@@ -562,14 +562,14 @@ test("Android 16 Live Updates / Fluid Cloud produces 4-state English capsules, 3
         id: "room-bg",
         online: true,
         busy: true,
-        waiting: [{ dialogId: "dlg-bg", kind: "multiselect", title: "选择需要发布的平台" }],
+        waiting: [{ dialogId: "dlg-bg", kind: "multiselect", title: "Select platforms to release" }],
       },
     ],
   });
   assert.equal(askingBgRoom.payload.phase, "asking");
   assert.equal(askingBgRoom.payload.chip, "Asking");
   assert.equal(askingBgRoom.payload.roomId, "room-bg");
-  assert.equal(askingBgRoom.payload.detail, "选择需要发布的平台");
+  assert.equal(askingBgRoom.payload.detail, "Select platforms to release");
 
   // 5. Completed turn emits Worked once and deduplicates on replay
   const done = deriveLiveUpdatePayload({
@@ -760,7 +760,7 @@ test("Android 16 Live Updates / Fluid Cloud produces 4-state English capsules, 3
     path.join(ROOT, "ui", "src", "components", "pi", "composer", "PiComposerDock.tsx"),
     "utf8",
   );
-  assert.match(composerDockTsx, /\\u672a\\u8f7d\\u5165/, "Phone composer dock must suppress lazy-load status note");
+  assert.match(composerDockTsx, /Not loaded; will load when you send the first message/, "Phone composer dock must suppress lazy-load status note");
 
   const statusRowTsx = fs.readFileSync(
     path.join(ROOT, "ui", "src", "components", "pi", "composer", "PiComposerStatusRow.tsx"),
@@ -983,12 +983,12 @@ test("Android native v2.3 optimizations: PiSpeech voice input, PiHaptics linear-
     await new Promise((r) => setTimeout(r, 15));
     assert.equal(startedLang, "zh-CN");
     listeners.get("level")?.({ level: 0.72 });
-    listeners.get("result")?.({ text: "你好", isFinal: false });
-    listeners.get("result")?.({ text: "你好世界", isFinal: true });
+    listeners.get("result")?.({ text: "hello", isFinal: false });
+    listeners.get("result")?.({ text: "hello world", isFinal: true });
     listeners.get("end")?.({});
     assert.deepEqual(levels, [0.72]);
-    assert.equal(interims[0], "你好");
-    assert.deepEqual(finals, ["你好世界"]);
+    assert.equal(interims[0], "hello");
+    assert.deepEqual(finals, ["hello world"]);
     assert.equal(ended, true);
     session.stop();
     assert.equal(stopCount, 1);

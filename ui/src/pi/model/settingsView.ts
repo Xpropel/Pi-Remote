@@ -1,20 +1,20 @@
 /**
- * 设置页与显示选项的偏好口径（plan §7.3 settings / quick-settings、P5.5 c 线；design §1.13、决定 10）。纯函数，node --test 直接加载。
- * 新界面的偏好在 model/prefs.ts（pi_remote_pi_prefs）；有三项真正生效的读者还在旧键 pi_remote_style（style/prefs.ts）里，不改那些 hook：
- *   - 完成提示音：useCompletionSound 响的那一刻现读 loadStyle().completionSound（P5.7 原样复用）；
- *   - 网页回答确认框：useRelay 按 useStylePrefs().dialogRemoteAnswer 下达 dialog_answer_switch；
- *   - G1/G2 开关：useRelay 按旧键里的 askUserEnabled / approvalGateEnabled / approvalGateTier 下达 ask_user_switch / approval_gate_switch（与上一条同路）；
- *   - 排队消息"立即发送"时打断 / 等工具结束：旧键 queueSend（steer = 等当前工具结束，interrupt = 打断）。
- * 所以这三项读旧键（真正生效的值），改的时候新旧两边一起写。忙时默认投递读写 relay.sendMode（输入框下面的选择器同一个值）。
+ * Preference mapping for settings page and display options (plan §7.3 settings / quick-settings, P5.5 lane c; design §1.13, decision 10). Pure functions tested with node --test.
+ * New UI prefs live in model/prefs.ts (pi_remote_pi_prefs); several active readers still use legacy key pi_remote_style (style/prefs.ts) without touching those hooks:
+ *   - Completion sound: useCompletionSound reads loadStyle().completionSound live when playing (reused as-is in P5.7);
+ *   - Remote dialog answers: useRelay sends dialog_answer_switch from useStylePrefs().dialogRemoteAnswer;
+ *   - G1/G2 switches: useRelay sends ask_user_switch / approval_gate_switch from legacy askUserEnabled / approvalGateEnabled / approvalGateTier (same path);
+ *   - Queue "Send now" interrupt vs wait for tool: legacy queueSend (steer = after current tool, interrupt = interrupt).
+ * So these read the legacy key (the live effective value) and write both keys on change. Default busy delivery reads/writes relay.sendMode (same as composer selector).
  */
 import type { PiUiVariant } from "../variants/types.ts"
 import type { PiApprovalGateTier, PiPrefs } from "./prefs.ts"
 
 export type { PiApprovalGateTier }
 
-/** 与 components/pi/composer 的 CPrefs 同形 */
+/** Same shape as CPrefs in components/pi/composer */
 export type PiSettingsPrefs = {
-  /** 界面：只剩 Cursor 一套，恒为 "cursor"（字段留着与 CPrefs 同形；改它不写任何存储） */
+  /** UI variant: only Cursor remains, always "cursor" (kept for CPrefs shape; editing writes nothing) */
   ui: PiUiVariant
   theme: "system" | "light" | "dark"
   fontSize: "small" | "standard" | "large"
@@ -22,17 +22,17 @@ export type PiSettingsPrefs = {
   busyDelivery: "steer" | "follow_up"
   sendNow: "interrupt" | "after_tool"
   dialogRemote: boolean
-  /** G1：允许智能体用 ask_user 工具向我提问（默认关） */
+  /** G1: allow agent to ask the user via ask_user tool (default off) */
   askUser: boolean
-  /** G2：工具执行审批门（默认关；与远程应答开关分开） */
+  /** G2: tool execution approval gate (default off; separate from remote answer toggle) */
   approvalGate: boolean
-  /** G2 审批档位（默认只问高危） */
+  /** G2 approval tier (default: high-risk only) */
   approvalGateTier: PiApprovalGateTier
   sound: boolean
   grouping: "device" | "flat"
 }
 
-/** 旧键里还在生效的项（三项旧的 + G1/G2 两组开关：useRelay 现读旧键下达桥，与 dialogRemoteAnswer 同路） */
+/** Active legacy-key fields (three original items + G1/G2 switches read by useRelay for bridge commands) */
 export type PiLegacyStylePrefs = {
   completionSound?: boolean
   dialogRemoteAnswer?: boolean
@@ -42,7 +42,7 @@ export type PiLegacyStylePrefs = {
   approvalGateTier?: PiApprovalGateTier
 }
 
-/** 字号三档在 model/prefs.ts 里还没有字段（lane-requests/p5-c.md）：先固定显示"标准" */
+/** Font size has no field in model/prefs.ts yet (lane-requests/p5-c.md): fixed to "standard" for now */
 export const PI_FONT_SIZE_DEFAULT = "standard" as const
 
 export function settingsPrefsOf(prefs: PiPrefs, legacy: PiLegacyStylePrefs, sendMode: string | null | undefined): PiSettingsPrefs {
@@ -67,7 +67,7 @@ export type PiSettingsWrite =
   | { kind: "legacy"; patch: PiLegacyStylePrefs }
   | { kind: "sendMode"; value: "steer" | "follow_up" }
 
-/** 一次改动要写到哪里（同一项可能要写两处）；字号没有落点，返回空 */
+/** Targets written for a settings patch (some items write two places); fontSize has no target and produces none */
 export function settingsWritesOf(patch: Partial<PiSettingsPrefs>): PiSettingsWrite[] {
   const out: PiSettingsWrite[] = []
   if (patch.theme) out.push({ kind: "pref", key: "theme", value: patch.theme })

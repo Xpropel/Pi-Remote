@@ -1,9 +1,9 @@
-// 设计令牌（P7 B2d 整份重写，plan §8.3、决定 17）：旧界面的令牌层（style/design-tokens.css、design-theme.ts、index.css、shell.css）删了，
-// 旧的 V1–R4 令牌清单、三主题 / 皮肤、旧首帧脚本行为的用例随之删掉（逐条见 R2/test-rewrite.md）。现在检查新界面的令牌：
-// - ui/src/pi/styles/tokens.css 的 :root 正好 131 个 --cw-* 名字（官方 token 表；P10 移除 2 个 traffic-light 尺寸 token）；
-// - pi-theme.css 深色块只重设浅色已定义的名字（tokens.css / tokens.local.css / pi-theme.css 浅色块），不凭空多出 token；
-// - index.html 的首帧主题脚本（结构；规则逐条在 test/pi-p6-a.test.mjs）。
-// 文件末尾 P2.6 的对比度块（pi contrast）原样保留。
+// Design tokens (P7 B2d full rewrite, plan §8.3, decision 17): the legacy UI token layer (style/design-tokens.css, design-theme.ts, index.css, shell.css) was removed,
+// along with legacy V1-R4 token lists, three-theme/skin, and legacy first-frame script tests (see R2/test-rewrite.md). This now checks the new UI tokens:
+// - ui/src/pi/styles/tokens.css :root defines exactly 131 --cw-* names (official token table; P10 removed 2 traffic-light size tokens);
+// - pi-theme.css dark block only overrides names defined in light (tokens.css / tokens.local.css / pi-theme.css light block), adding none;
+// - index.html first-frame theme script (structure; rule-by-rule vm checks live in test/pi-p6-a.test.mjs).
+// The P2.6 contrast block (pi contrast) at the end of the file is preserved as-is.
 import test, { describe } from "node:test"
 import { readFileSync } from "node:fs"
 import assert from "node:assert/strict"
@@ -14,13 +14,13 @@ const stripComments = (css) => css.replace(/\/\*[\s\S]*?\*\//g, "")
 const piTokensCss = stripComments(readFileSync(new URL("../ui/src/pi/styles/tokens.css", import.meta.url), "utf8"))
 const piTokensLocalCss = stripComments(readFileSync(new URL("../ui/src/pi/styles/tokens.local.css", import.meta.url), "utf8"))
 const piThemeCss = stripComments(readFileSync(new URL("../ui/src/components/pi/shared/pi-theme.css", import.meta.url), "utf8"))
-// 对比度块（文件末尾）用的两个小工具，照原文件
+// Two small helpers used by the contrast block at the end of the file.
 
 function blockAfter(source, marker) {
   const at = source.indexOf(marker)
-  assert.notEqual(at, -1, `缺少选择器 / 指令：${marker}`)
+  assert.notEqual(at, -1, `missing selector / directive: ${marker}`)
   const open = source.indexOf("{", at)
-  assert.notEqual(open, -1, `${marker} 后没有 {`)
+  assert.notEqual(open, -1, `no { after ${marker}`)
   let depth = 0
   for (let k = open; k < source.length; k += 1) {
     const char = source[k]
@@ -30,7 +30,7 @@ function blockAfter(source, marker) {
       if (depth === 0) return source.slice(open + 1, k)
     }
   }
-  throw new Error(`块未闭合：${marker}`)
+  throw new Error(`unclosed block: ${marker}`)
 }
 
 function declarations(source) {
@@ -40,53 +40,53 @@ function declarations(source) {
   while ((match = re.exec(source))) out.set(match[1], match[2].trim())
   return out
 }
-/** 选择器开头为 selector 的第一个块里声明的自定义属性名 */
+/** Custom property names declared inside the first block starting at selector. */
 function namesIn(css, selector) {
   const at = css.indexOf(selector)
-  assert.ok(at >= 0, `找不到 ${selector}`)
+  assert.ok(at >= 0, `cannot find ${selector}`)
   const open = css.indexOf("{", at)
   const close = css.indexOf("}", open)
   return [...css.slice(open + 1, close).matchAll(/(--[\w-]+)\s*:/g)].map((m) => m[1])
 }
-test("新令牌：pi/styles/tokens.css 的 :root 正好 131 个 --cw-* 名字，不重复", () => {
+test("new tokens: pi/styles/tokens.css :root defines exactly 131 unique --cw-* names", () => {
   const names = namesIn(piTokensCss, ":root")
   assert.equal(names.length, 131)
   assert.equal(new Set(names).size, 131)
   assert.deepEqual(names.filter((n) => !n.startsWith("--cw-")), [])
 })
-test("新令牌：pi-theme.css 深色块只重设浅色已定义的名字（同一套 token，浅 / 深各一份值）", () => {
+test("new tokens: pi-theme.css dark block only overrides names defined in light (one token set, light/dark values)", () => {
   const lightNames = new Set([...namesIn(piTokensCss, ":root"), ...namesIn(piTokensLocalCss, ":root"), ...namesIn(piThemeCss, ":root:root[data-pi-theme],")])
   const dark = namesIn(piThemeCss, ':root:root[data-pi-theme="dark"],')
   assert.ok(dark.length > 0)
-  assert.deepEqual(dark.filter((n) => !lightNames.has(n)), [], "深色块里出现了浅色没定义的 token")
-  assert.equal(new Set(dark).size, dark.length, "深色块里同名重复")
+  assert.deepEqual(dark.filter((n) => !lightNames.has(n)), [], "dark block defines a token missing from light")
+  assert.equal(new Set(dark).size, dark.length, "duplicate token name in dark block")
 })
-// P7 B1：index.html 换成新界面的首帧脚本（原 next.html，P6.4）。规则逐条和 pi/model/prefs.ts 比的 vm 用例在 test/pi-p6-a.test.mjs；
-// 这里只钉结构：脚本在 head 里、先于模块入口，读新键 pi_remote_pi_prefs 和旧键 pi-remote.theme（只读迁移），只写 data-pi-theme。
-// 旧脚本的"写 data-theme、旧皮肤 ThemeId 还原"随旧界面下线（决定 1：只剩 data-pi-theme 一套）。
-test("首帧主题：index.html 内联脚本先于模块脚本，读取固定 localStorage 键", () => {
-  assert.match(indexHtml, /<html lang="zh-CN">/)
-  assert.ok(indexHtml.includes('"pi_remote_pi_prefs"'), "首帧脚本读新界面偏好键")
-  assert.ok(indexHtml.includes(`"${THEME_STORAGE_KEY}"`), "旧主题键 pi-remote.theme 只作迁移来源")
+// P7 B1: index.html uses the new UI first-frame script (formerly next.html, P6.4). Rule-by-rule vm parity against pi/model/prefs.ts lives in test/pi-p6-a.test.mjs;
+// here we pin structure only: script is in head before the module entry, reads pi_remote_pi_prefs and legacy pi-remote.theme (read-only migration), writes data-pi-theme only.
+// Legacy "write data-theme / restore ThemeId skin" was removed with the old UI (decision 1: only data-pi-theme remains).
+test("first-frame theme: index.html inline script precedes module entry and reads fixed localStorage keys", () => {
+  assert.match(indexHtml, /<html lang="en">/)
+  assert.ok(indexHtml.includes('"pi_remote_pi_prefs"'), "first-frame script reads new prefs key")
+  assert.ok(indexHtml.includes(`"${THEME_STORAGE_KEY}"`), "legacy pi-remote.theme is read-only migration fallback")
   assert.match(indexHtml, /prefers-color-scheme:\s*dark/)
-  assert.ok(indexHtml.includes(`setAttribute("${THEME_BRIDGE_ATTRIBUTE}"`), "首帧脚本写 data-pi-theme")
-  assert.doesNotMatch(indexHtml, /setAttribute\("data-theme"/, "不再写旧的 data-theme")
+  assert.ok(indexHtml.includes(`setAttribute("${THEME_BRIDGE_ATTRIBUTE}"`), "first-frame script writes data-pi-theme")
+  assert.doesNotMatch(indexHtml, /setAttribute\("data-theme"/, "no longer writes legacy data-theme")
   assert.match(indexHtml, /<meta name="color-scheme" content="light dark" \/>/)
   const scriptAt = indexHtml.indexOf("pi_remote_pi_prefs")
   const headEnd = indexHtml.indexOf("</head>")
   const moduleAt = indexHtml.indexOf('type="module"')
-  assert.ok(scriptAt > 0 && scriptAt < headEnd, "主题脚本必须在 head 内、样式/React 之前")
-  assert.ok(moduleAt > headEnd, "模块入口仍在 body 末尾")
-  assert.match(indexHtml, /<script type="module" src="\/src\/pi\/main\.tsx"><\/script>/, "入口是新界面")
+  assert.ok(scriptAt > 0 && scriptAt < headEnd, "theme script must be inside head before styles/React")
+  assert.ok(moduleAt > headEnd, "module entry remains at end of body")
+  assert.match(indexHtml, /<script type="module" src="\/src\/pi\/main\.tsx"><\/script>/, "entry is the new UI")
 })
 // ---------------------------------------------------------------------------
-// pi contrast（PLAN 2.6；design §4.6 对比度表，v1.2 D-03 / v1.3 R2-D-03）。P7.3 整份重写本文件时保留这个块（plan §8.3）。
-// 读新界面的两份令牌：ui/src/pi/styles/tokens.css（浅色 :root）和 ui/src/components/pi/shared/pi-theme.css
-// （Pi 变量与浅色压深在 `:root:root[data-pi-theme], [data-pi-root]`，深色重设在 `[data-pi-theme="dark"]`）。
-// 三层落在同一个元素（PiRoot 根节点）上，所以按层叠顺序合并后再求 var()，和浏览器的计算结果一致。
-// tokens.local.css 不定义表里的颜色，不读。出错标记"!"的字色写在 PiSidebar.tsx 的类名里，从那里读。
-// 结论照 §4.6：需要读的文字 ≥ 4.5；焦点环、出错标记"!"这类非文字 ≥ 3；表里标"不用"的组合断言确实低于门槛，
-// 防止以后误用时以为达标。每一对同时核对表里写的对比度（两位小数）。
+// pi contrast (PLAN 2.6; design §4.6 contrast table, v1.2 D-03 / v1.3 R2-D-03). Preserved during P7.3 rewrite (plan §8.3).
+// Reads both new UI token sheets: ui/src/pi/styles/tokens.css (light :root) and ui/src/components/pi/shared/pi-theme.css
+// (Pi vars and light darkening in `:root:root[data-pi-theme], [data-pi-root]`, dark overrides in `[data-pi-theme="dark"]`).
+// All three layers land on the same element (PiRoot), so merging in cascade order and resolving var() matches computed browser styles.
+// tokens.local.css defines no colors in this table and is skipped. The error marker "!" text colors are read from PiSidebar.tsx class names.
+// Rules follow §4.6: readable text >= 4.5; non-text like focus ring and error marker "!" >= 3; "avoid" rows assert ratio stays below the threshold
+// to catch accidental future misuse. Every pair also checks the rounded ratio documented in §4.6 (within 0.01).
 const PI_TEXT_MIN = 4.5
 const PI_NON_TEXT_MIN = 3
 const PI_RATIO_TOLERANCE = 0.01
@@ -124,25 +124,25 @@ function piParseColor(value) {
   }
   const rgb = text.match(/^rgba?\(\s*([\d.]+)\s*,\s*([\d.]+)\s*,\s*([\d.]+)\s*(?:,\s*([\d.]+)\s*)?\)$/i)
   if (rgb) return { r: Number(rgb[1]), g: Number(rgb[2]), b: Number(rgb[3]), a: rgb[4] === undefined ? 1 : Number(rgb[4]) }
-  throw new Error(`不认识的颜色：${value}`)
+  throw new Error(`unrecognized color: ${value}`)
 }
 
-// ref：令牌名按 theme 求值；"light:--x" 固定按浅色求（灯箱上的对照行）；"#…"、"rgba(…)" 是字面色。
-// 值里有 var(--x) 时顺着引用往下找（复合值如 `2px solid var(--cw-blue)` 取其中的颜色引用）。
+// ref: token name resolved under theme; "light:--x" always resolves under light (lightbox comparison rows); "#..." / "rgba(...)" are literals.
+// Follows var(--x) references inside compound values such as `2px solid var(--cw-blue)`.
 function piColor(theme, ref, trail = []) {
   if (ref.startsWith("light:")) return piColor("light", ref.slice("light:".length), trail)
   if (!ref.startsWith("--")) return piParseColor(ref)
   const vars = piTheme().vars[theme]
-  assert.ok(vars.has(ref), `${theme} 下缺少令牌 ${ref}`)
+  assert.ok(vars.has(ref), `missing token ${ref} in ${theme}`)
   const value = vars.get(ref)
   const inner = value.match(/var\(\s*(--[a-z0-9-]+)/)
   if (!inner) return piParseColor(value)
-  assert.ok(!trail.includes(inner[1]), `循环引用：${[...trail, ref, inner[1]].join(" → ")}`)
+  assert.ok(!trail.includes(inner[1]), `circular reference: ${[...trail, ref, inner[1]].join(" -> ")}`)
   return piColor(theme, inner[1], [...trail, ref])
 }
 
-// 底色：令牌 / 字面色，或 [上层, 下层]：半透明的上层按 alpha 合成到不透明的下层上，按 8 位取整
-// （§4.6："rgba(0,0,0,.85) 合成到 #F7F7F7 上 = #252525"）。
+// Backdrop: token/literal color, or [top, bottom] composited by alpha onto an opaque backdrop and rounded to 8-bit
+// (§4.6: "rgba(0,0,0,.85) over #F7F7F7 = #252525").
 function piBackdrop(theme, bg) {
   if (Array.isArray(bg)) {
     const [top, bottom] = [piColor(theme, bg[0]), piBackdrop(theme, bg[1])]
@@ -150,7 +150,7 @@ function piBackdrop(theme, bg) {
     return { r: mix(top.r, bottom.r), g: mix(top.g, bottom.g), b: mix(top.b, bottom.b), a: 1 }
   }
   const color = piColor(theme, bg)
-  assert.equal(color.a, 1, `${theme} 下 ${bg} 是半透明色，要写成 [上层, 底色]`)
+  assert.equal(color.a, 1, `${bg} under ${theme} is translucent; write it as [top, bottom]`)
   return color
 }
 
@@ -171,23 +171,23 @@ function piHex({ r, g, b }) {
   return `#${[r, g, b].map((v) => v.toString(16).padStart(2, "0")).join("")}`
 }
 
-// PiRowMarker 的出错标记：红色实心圆 + 居中"!"（design §4.7）。底色令牌和两种主题的字色都从类名里读。
+// PiRowMarker error badge: solid red circle with centered "!" (design §4.7). Reads bg token and both theme text colors from class names.
 function piErrorMarker() {
   const source = readFileSync(new URL("../ui/src/components/pi/shared/PiSidebar.tsx", import.meta.url), "utf8")
   const className = source.match(/className="([^"]*\bbg-\(--cw-pi-error\)[^"]*)"/)?.[1]
-  assert.ok(className, "PiSidebar.tsx 里找不到出错标记的类名（bg-(--cw-pi-error)）")
+  assert.ok(className, "cannot find error marker className (bg-(--cw-pi-error)) in PiSidebar.tsx")
   const classes = className.split(/\s+/)
   const dark = classes.map((name) => name.match(/^in-data-\[pi-theme=dark\]:text-\[(#[0-9a-f]{6})\]$/i)?.[1]).find(Boolean)
-  assert.ok(classes.includes("text-white"), `出错标记浅色字色不是 text-white：${className}`)
-  assert.ok(dark, `出错标记缺少深色字色 in-data-[pi-theme=dark]:text-[#…]：${className}`)
+  assert.ok(classes.includes("text-white"), `error marker light text is not text-white: ${className}`)
+  assert.ok(dark, `error marker missing dark text color in-data-[pi-theme=dark]:text-[#...]: ${className}`)
   return { bg: "--cw-pi-error", light: "#ffffff", dark }
 }
 
-// §4.6 对比度表，一项对应表里一行。verdict：use = 要达到 min 才能用；avoid = 表里标"不用"，断言确实低于 min。
-// pairs：[文字 / 标记色, 底色, 表里写的对比度]。
+// §4.6 contrast table, one entry per row. verdict: use = must meet min; avoid = marked "avoid", must stay below min.
+// pairs: [foreground/marker, backdrop, documented contrast ratio].
 const PI_CONTRAST_TABLE = [
   {
-    row: "secondary #6A6B6D 在 bg / 侧栏 / 卡上",
+    row: "secondary #6A6B6D on bg / sidebar / surface",
     theme: "light",
     verdict: "use",
     min: PI_TEXT_MIN,
@@ -198,7 +198,7 @@ const PI_CONTRAST_TABLE = [
     ],
   },
   {
-    row: "secondary #6A6B6D 在 chip / 选中行上（不用，换 text-2）",
+    row: "secondary #6A6B6D on chip / selected row (avoid, use text-2)",
     theme: "light",
     verdict: "avoid",
     min: PI_TEXT_MIN,
@@ -208,7 +208,7 @@ const PI_CONTRAST_TABLE = [
     ],
   },
   {
-    row: "text-2 #57585A 在 chip / 选中行 / 面板选中 / 面板上",
+    row: "text-2 #57585A on chip / selected row / palette selected / palette",
     theme: "light",
     verdict: "use",
     min: PI_TEXT_MIN,
@@ -220,7 +220,7 @@ const PI_CONTRAST_TABLE = [
     ],
   },
   {
-    row: "深色 secondary #8E8E93 在 bg / 侧栏 / 卡 / 状态行上",
+    row: "dark secondary #8E8E93 on bg / sidebar / surface / status line",
     theme: "dark",
     verdict: "use",
     min: PI_TEXT_MIN,
@@ -232,7 +232,7 @@ const PI_CONTRAST_TABLE = [
     ],
   },
   {
-    row: "深色 secondary #8E8E93 在选中行 / chip 上（不用，换 text-2）",
+    row: "dark secondary #8E8E93 on selected row / chip (avoid, use text-2)",
     theme: "dark",
     verdict: "avoid",
     min: PI_TEXT_MIN,
@@ -242,7 +242,7 @@ const PI_CONTRAST_TABLE = [
     ],
   },
   {
-    row: "深色 text-2 #B4B4B8 在选中行 / chip / 面板选中上",
+    row: "dark text-2 #B4B4B8 on selected row / chip / palette selected",
     theme: "dark",
     verdict: "use",
     min: PI_TEXT_MIN,
@@ -253,14 +253,14 @@ const PI_CONTRAST_TABLE = [
     ],
   },
   {
-    row: "费用警告不用 --cw-orange #B88A2E 作文字",
+    row: "cost warning avoids --cw-orange #B88A2E as text",
     theme: "light",
     verdict: "avoid",
     min: PI_TEXT_MIN,
     pairs: [["--cw-orange", "--cw-surface", 3.08]],
   },
   {
-    row: "费用警告 --cw-pi-warning #8A6516 在卡 / 白 / bg 上",
+    row: "cost warning --cw-pi-warning #8A6516 on surface / white / bg",
     theme: "light",
     verdict: "use",
     min: PI_TEXT_MIN,
@@ -271,7 +271,7 @@ const PI_CONTRAST_TABLE = [
     ],
   },
   {
-    row: "深色费用警告 #D9AE57 在卡 / pane 上",
+    row: "dark cost warning #D9AE57 on surface / pane",
     theme: "dark",
     verdict: "use",
     min: PI_TEXT_MIN,
@@ -281,7 +281,7 @@ const PI_CONTRAST_TABLE = [
     ],
   },
   {
-    row: "思考正文 / 阶段小标题在 bg 上",
+    row: "thinking body / phase label on bg",
     theme: "light",
     verdict: "use",
     min: PI_TEXT_MIN,
@@ -291,7 +291,7 @@ const PI_CONTRAST_TABLE = [
     ],
   },
   {
-    row: "深色思考正文 / 阶段小标题在 bg 上",
+    row: "dark thinking body / phase label on bg",
     theme: "dark",
     verdict: "use",
     min: PI_TEXT_MIN,
@@ -301,14 +301,14 @@ const PI_CONTRAST_TABLE = [
     ],
   },
   {
-    row: "默认占位 --cw-text-4 #A8A8A8 不承载信息（只给\"继续追问…\"）",
+    row: 'default placeholder --cw-text-4 #A8A8A8 carries no critical info (only "Continue asking…")',
     theme: "light",
     verdict: "avoid",
     min: PI_TEXT_MIN,
     pairs: [["--cw-text-4", "--cw-surface", 2.34]],
   },
   {
-    row: "焦点环 --cw-pi-focus-ring（--cw-blue #047ABD）在 bg / 侧栏 / 选中行上（非文字）",
+    row: "focus ring --cw-pi-focus-ring (--cw-blue #047ABD) on bg / sidebar / selected row (non-text)",
     theme: "light",
     verdict: "use",
     min: PI_NON_TEXT_MIN,
@@ -319,7 +319,7 @@ const PI_CONTRAST_TABLE = [
     ],
   },
   {
-    row: "深色焦点环 #3A9BD9 在 bg / 选中行上（非文字）",
+    row: "dark focus ring #3A9BD9 on bg / selected row (non-text)",
     theme: "dark",
     verdict: "use",
     min: PI_NON_TEXT_MIN,
@@ -329,7 +329,7 @@ const PI_CONTRAST_TABLE = [
     ],
   },
   {
-    row: "灯箱文字 --cw-pi-lightbox-fg #B4B4B8 / #FFFFFF，灯箱底合成到浅色页上",
+    row: "lightbox text --cw-pi-lightbox-fg #B4B4B8 / #FFFFFF over light page",
     theme: "light",
     verdict: "use",
     min: PI_TEXT_MIN,
@@ -339,7 +339,7 @@ const PI_CONTRAST_TABLE = [
     ],
   },
   {
-    row: "灯箱文字 --cw-pi-lightbox-fg #B4B4B8 / #FFFFFF，灯箱底合成到深色页上",
+    row: "lightbox text --cw-pi-lightbox-fg #B4B4B8 / #FFFFFF over dark page",
     theme: "dark",
     verdict: "use",
     min: PI_TEXT_MIN,
@@ -349,36 +349,36 @@ const PI_CONTRAST_TABLE = [
     ],
   },
   {
-    // 对照行：灯箱上不跟主题，所以两种页面都拿浅色的 #6A6B6D 来比
-    row: "secondary #6A6B6D 在灯箱底上（不用：灯箱一律用固定色）",
+    // Control row: lightbox ignores theme, so both pages compare against light #6A6B6D.
+    row: "secondary #6A6B6D on lightbox backdrop (avoid: lightbox uses fixed colors)",
     theme: "light",
     verdict: "avoid",
     min: PI_TEXT_MIN,
     pairs: [["--cw-pi-text-secondary", PI_LIGHTBOX_ON_PAGE, 2.87]],
   },
   {
-    row: "secondary #6A6B6D 在灯箱底上，深色页（不用）",
+    row: "secondary #6A6B6D on lightbox backdrop, dark page (avoid)",
     theme: "dark",
     verdict: "avoid",
     min: PI_TEXT_MIN,
     pairs: [["light:--cw-pi-text-secondary", PI_LIGHTBOX_ON_PAGE, 3.87]],
   },
   {
-    row: "出错标记\"!\"：浅色白字在 #9C4558 上（非文字）",
+    row: 'error marker "!": light white text on #9C4558 (non-text)',
     theme: "light",
     verdict: "use",
     min: PI_NON_TEXT_MIN,
     pairs: [["marker:light", "marker:bg", 6.17]],
   },
   {
-    row: "出错标记\"!\"：深色 #161617 在 #E0899B 上（非文字）",
+    row: 'error marker "!": dark #161617 on #E0899B (non-text)',
     theme: "dark",
     verdict: "use",
     min: PI_NON_TEXT_MIN,
     pairs: [["marker:dark", "marker:bg", 7.08]],
   },
   {
-    row: "出错标记\"!\"：深色下不能用白字（只有 2.55）",
+    row: 'error marker "!": dark must not use white text (only 2.55)',
     theme: "dark",
     verdict: "avoid",
     min: PI_NON_TEXT_MIN,
@@ -393,21 +393,21 @@ describe("pi contrast", () => {
   }
 
   for (const { row, theme, verdict, min, pairs } of PI_CONTRAST_TABLE) {
-    test(`${theme === "dark" ? "深色" : "浅色"} · ${row}：${verdict === "use" ? "≥" : "<"} ${min}`, () => {
+    test(`${theme} · ${row}: ${verdict === "use" ? ">=" : "<"} ${min}`, () => {
       for (const [fgRef, bgRef, expected] of pairs) {
         const fg = piColor(theme, resolveMarker(fgRef))
-        assert.equal(fg.a, 1, `${fgRef} 是半透明色`)
+        assert.equal(fg.a, 1, `${fgRef} is translucent`)
         const bg = piBackdrop(theme, Array.isArray(bgRef) ? bgRef : resolveMarker(bgRef))
         const ratio = piContrast(fg, bg)
-        const label = `${fgRef} ${piHex(fg)} / ${Array.isArray(bgRef) ? bgRef.join(" 合成到 ") : bgRef} ${piHex(bg)} = ${ratio.toFixed(3)}`
-        if (verdict === "use") assert.ok(ratio >= min, `${label}，低于 ${min}`)
-        else assert.ok(ratio < min, `${label}，表里标"不用"，却达到了 ${min}`)
-        assert.ok(Math.abs(ratio - expected) <= PI_RATIO_TOLERANCE, `${label}，§4.6 表写的是 ${expected}`)
+        const label = `${fgRef} ${piHex(fg)} / ${Array.isArray(bgRef) ? bgRef.join(" over ") : bgRef} ${piHex(bg)} = ${ratio.toFixed(3)}`
+        if (verdict === "use") assert.ok(ratio >= min, `${label}, below ${min}`)
+        else assert.ok(ratio < min, `${label}, marked "avoid" yet met ${min}`)
+        assert.ok(Math.abs(ratio - expected) <= PI_RATIO_TOLERANCE, `${label}, §4.6 lists ${expected}`)
       }
     })
   }
 
-  test("取值和 §4.6 一致：secondary、费用警告、思考只引用现有令牌、焦点环读 --cw-blue", () => {
+  test("values match §4.6: secondary, warning, thinking references existing tokens, focus ring reads --cw-blue", () => {
     const hex = (theme, ref) => piHex(piColor(theme, ref))
     assert.equal(hex("light", "--cw-pi-text-secondary"), "#6a6b6d")
     assert.equal(hex("dark", "--cw-pi-text-secondary"), "#8e8e93")
@@ -417,20 +417,20 @@ describe("pi contrast", () => {
     assert.equal(hex("dark", "--cw-blue"), "#3a9bd9")
     const { lightBlock, darkBlock } = piTheme()
     assert.equal(lightBlock.get("--cw-pi-focus-ring"), "2px solid var(--cw-blue)")
-    // 思考块：正文 = secondary、阶段 = text-2，浅色、深色都只引用现有令牌，不写死颜色（撤回 fix-a 的 #707070 / #8A8A8F）
+    // Thinking block: body = secondary, phase = text-2; both themes reference existing tokens rather than hardcoded colors.
     for (const block of [lightBlock, darkBlock]) {
       assert.equal(block.get("--cw-thinking-body"), "var(--cw-pi-text-secondary)")
       assert.equal(block.get("--cw-thinking-phase"), "var(--cw-text-2)")
     }
   })
 
-  test("灯箱不跟主题：--cw-pi-lightbox-bg / -fg 只在浅色块定义，深色块不重设", () => {
+  test("lightbox ignores theme: --cw-pi-lightbox-bg / -fg defined only in light block, never overridden in dark", () => {
     const { lightBlock, darkBlock } = piTheme()
     assert.equal(lightBlock.get("--cw-pi-lightbox-bg"), "rgba(0, 0, 0, 0.85)")
     assert.equal(lightBlock.get("--cw-pi-lightbox-fg")?.toLowerCase(), "#b4b4b8")
-    assert.equal(darkBlock.has("--cw-pi-lightbox-bg"), false, "深色块不得重设 --cw-pi-lightbox-bg")
-    assert.equal(darkBlock.has("--cw-pi-lightbox-fg"), false, "深色块不得重设 --cw-pi-lightbox-fg")
-    // 合成底和 §4.6 写的一致：浅色页 #252525、深色页 #030303
+    assert.equal(darkBlock.has("--cw-pi-lightbox-bg"), false, "dark block must not override --cw-pi-lightbox-bg")
+    assert.equal(darkBlock.has("--cw-pi-lightbox-fg"), false, "dark block must not override --cw-pi-lightbox-fg")
+    // Composited backdrops match §4.6: light page #252525, dark page #030303.
     assert.equal(piHex(piBackdrop("light", PI_LIGHTBOX_ON_PAGE)), "#252525")
     assert.equal(piHex(piBackdrop("dark", PI_LIGHTBOX_ON_PAGE)), "#030303")
   })

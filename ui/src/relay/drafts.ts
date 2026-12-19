@@ -1,13 +1,13 @@
-/** 草稿落盘（P3-3 / 体验 N5）：输入框草稿只存本机浏览器 localStorage，零协议改动、不跨端。
+/** Draft persistence (P3-3 / UX N5): composer drafts live only in browser localStorage; zero protocol changes, not cross-device.
  *
- *  - 一把总键存全房间的草稿表：{ [roomKey]: { text, at } }，roomKey = 房间 id（房间即会话身份）；
- *  - 写入由 useRelay 防抖（300ms）+ 切房同步落盘 + beforeunload 冲刷三路保证；
- *  - 配额/条数溢出按 at 最久未用淘汰，绝不动最近使用的；
- *  - 读写本身仍吞异常（隐私模式 / 配额满 / 存储被禁时输入功能不受影响），但**写失败不再静默**：
- *    saveRoomDraft 返回 false，并通过 onDraftPersistFailure 把同一房间的连续失败上报一次（UI 低危 16）。
- *  - 待发图片另存一份会话级 sessionStorage 副本（UI 低危 17）：草稿只存文本，图片若只留内存，
- *    刷新后静默消失、用户可能裸发正文。副本按房间 + 标签页隔离，刷新回来由 composer 恢复，
- *    恢复不了也会明确提示（见 DRAFT_IMAGES_STORAGE_KEY 一组函数）。
+ *  - One master key stores the map for all rooms: { [roomKey]: { text, at } }, roomKey = room id (room is session identity);
+ *  - Writes guaranteed by useRelay debounce (300ms) + sync flush on room switch + beforeunload flush;
+ *  - Quota/count overflow evicts least-recently-used by at, never touching recent entries;
+ *  - Reads/writes still swallow exceptions (typing stays unaffected in private mode / quota full / storage disabled), **write failures are no longer silent**:
+ *    saveRoomDraft returns false and reports consecutive failures for the same room once via onDraftPersistFailure (UI low-16).
+ *  - Pending images keep a separate sessionStorage copy (UI low-17): drafts hold text only; if images lived only in memory,
+ *    they would silently vanish on refresh and users might send bare text. Scoped per room + tab, restored by composer after refresh,
+ *    with explicit notice if restore fails (see DRAFT_IMAGES_STORAGE_KEY helpers).
  */
 
 import { MAX_PENDING_IMAGES, SEND_IMAGE_TOTAL_MAX_CHARS } from "../chat/composerTools.ts"
@@ -17,7 +17,7 @@ export type DraftEntry = { text: string; at: number }
 export type DraftTable = Record<string, DraftEntry>
 
 export const DRAFTS_STORAGE_KEY = "pi_remote_drafts_v1"
-/** 最多保留的房间数与总字数：草稿是短文本，超限只可能来自长期堆积。 */
+/** Max retained rooms and total chars: drafts are short text, so overflow only happens from long accumulation. */
 export const DRAFTS_MAX_ROOMS = 40
 export const DRAFTS_MAX_CHARS = 120_000
 
@@ -59,19 +59,19 @@ function store(): DraftStore {
   return defaultStore
 }
 
-/* ── 落盘失败上报（UI 低危 16） ─────────────────────────────────────────────
- * 以前 saveRoomDraft 把 localStorage 的异常吞掉：配额满 / 隐私模式 / 存储被禁时，用户照常输入、
- * 刷新后整段草稿消失且没有任何提示。数据层在这里把"同一房间的连续失败"上报一次（写到成功为止
- * 不会重复报），由 composer 用现有提示条告知；不改变读写语义，也不打断输入。 */
+/* -- Persist failure reporting (UI low-16) ----------------------------------
+ * Previously saveRoomDraft swallowed localStorage exceptions: when quota filled / private mode / storage disabled, users kept typing
+ * and lost the whole draft on refresh with zero notice. Data layer reports "consecutive failures for the same room" once here (no repeat until
+ * a write succeeds); composer informs via the existing notice bar without altering read/write semantics or interrupting typing. */
 
 export type DraftPersistFailure = { roomKey: string }
 export type DraftPersistFailureListener = (failure: DraftPersistFailure) => void
 
 const persistFailureListeners = new Set<DraftPersistFailureListener>()
-/** 已经报过、还没写成功的房间：连续失败只提示一次 */
+/** Rooms already reported without a subsequent successful write: consecutive failures notify once */
 const failingRooms = new Set<string>()
 
-/** 订阅草稿落盘失败；返回退订函数。回调异常不影响落盘路径。 */
+/** Subscribe to draft persist failures; returns unsubscribe. Callback errors never affect the persist path. */
 export function onDraftPersistFailure(listener: DraftPersistFailureListener): () => void {
   persistFailureListeners.add(listener)
   return () => {
@@ -111,7 +111,7 @@ export function parseDraftTable(raw: string | null): DraftTable {
   }
 }
 
-/** 超限淘汰：从最久未用开始删，直到房间数与总字数都回到限内；只剩一条时不再删。 */
+/** Overflow eviction: delete least-recently-used entries until room count and total chars are within limits; never deletes the last remaining entry. */
 export function pruneDraftTable(table: DraftTable): DraftTable {
   const keys = Object.keys(table)
   if (!keys.length) return table
@@ -131,21 +131,21 @@ export function readDraftTable(s: DraftStore = store()): DraftTable {
   return parseDraftTable(s.get(DRAFTS_STORAGE_KEY))
 }
 
-/** 从一份原始 localStorage 值（如 storage 事件的 newValue）里读某房间草稿；没有返回 ""。 */
+/** Read a room draft from a raw localStorage value (e.g. storage event newValue); returns "" if absent. */
 export function roomDraftFromRaw(raw: string | null, roomKey: string): string {
   if (!roomKey) return ""
   return parseDraftTable(raw)[roomKey]?.text ?? ""
 }
 
-/** 读某房间的落盘草稿；没有返回 ""。 */
+/** Read a room's persisted draft; returns "" if absent. */
 export function readRoomDraft(roomKey: string, s: DraftStore = store()): string {
   if (!roomKey) return ""
   return readDraftTable(s)[roomKey]?.text ?? ""
 }
 
 /**
- * 写某房间的草稿（空文本 = 删除该房条目）。返回是否真的落到存储。
- * 失败不再静默：同一房间的连续失败只上报一次（onDraftPersistFailure）。
+ * Write a room's draft (empty text = delete entry). Returns whether write actually persisted.
+ * Failures are no longer silent: consecutive failures per room are reported once (onDraftPersistFailure).
  */
 export function saveRoomDraft(roomKey: string, text: string, s: DraftStore = store(), now: number = Date.now()): boolean {
   if (!roomKey) return false
@@ -168,11 +168,11 @@ export function saveRoomDraft(roomKey: string, text: string, s: DraftStore = sto
   return ok
 }
 
-/* ── 待发图片的会话级副本（UI 低危 17） ─────────────────────────────────────
- * 图片（base64）不塞进 localStorage 的草稿表：一张图最大 128K 字符、5 张就接近 1MB，
- * 会把本来就宝贵的本地存储挤爆。这里只写 sessionStorage（同一标签页、关页即清），
- * 单槽记录当前房间的待发图片：刷新 / 崩溃恢复后由 composer 调 addPendingImages 恢复。
- * 换房或图片发完时清空，避免隔了很久“复活”一组图。全部读写吞异常，失败返回 false。 */
+/* -- Session-scoped copy of pending images (UI low-17) ----------------------
+ * Images (base64) don't go in the localStorage draft map: one image can be 128K chars and 5 approach 1MB,
+ * crowding out scarce localStorage. Write only to sessionStorage (same tab, cleared on close),
+ * single slot for the current room's pending images: composer calls addPendingImages to restore after refresh / crash.
+ * Cleared on room switch or after send so stale images don't "resurrect" later. All reads/writes swallow errors, returning false on failure. */
 
 export const DRAFT_IMAGES_STORAGE_KEY = "pi_remote_draft_images_v1"
 
@@ -188,13 +188,13 @@ function isRecord(value: unknown): value is Record<string, unknown> {
   return !!value && typeof value === "object" && !Array.isArray(value)
 }
 
-/** 存盘/读盘共用的形状校验：只认 png/jpeg/gif/webp、单张 ≤ SEND_IMAGE_MAX_CHARS、合计预算内，
- *  最多 MAX_PENDING_IMAGES 张；坏条目丢弃而不是硬撑（与其它解析器口径一致）。 */
+/** Shared write/read shape validation: png/jpeg/gif/webp only, each <= SEND_IMAGE_MAX_CHARS, within total budget,
+ *  up to MAX_PENDING_IMAGES images; discard malformed entries instead of forcing through (matching other parsers). */
 function draftImagesOf(value: unknown): SendImage[] {
   if (!Array.isArray(value)) return []
   const images: SendImage[] = []
   let total = 0
-  // 只扫有意义的头部，坏数组不整段遍历
+  // Scan only meaningful prefix; avoid full traversal on corrupt arrays
   for (const raw of value.slice(0, MAX_PENDING_IMAGES * 4)) {
     if (images.length >= MAX_PENDING_IMAGES) break
     if (!isRecord(raw)) continue
@@ -227,7 +227,7 @@ function parseDraftImageRecord(raw: string | null): DraftImageRecord | null {
   }
 }
 
-/** 写本标签页的待发图片副本；没有合法图片 = 清空。返回是否落盘（false 时调用方提示刷新会丢）。 */
+/** Write this tab's pending-image copy; no valid images = clear. Returns whether persisted (caller warns refresh will lose them on false). */
 export function saveDraftImages(roomKey: string, images: readonly SendImage[], s: DraftStore = imageStore(), now: number = Date.now()): boolean {
   if (!roomKey) return false
   const clean = draftImagesOf(images)
@@ -238,7 +238,7 @@ export function saveDraftImages(roomKey: string, images: readonly SendImage[], s
   return s.set(DRAFT_IMAGES_STORAGE_KEY, JSON.stringify({ room: roomKey, images: clean, at: now }))
 }
 
-/** 读本标签页刷新前的待发图片；房间对不上 / 没有 / 坏值返回 []。 */
+/** Read this tab's pending images from before refresh; returns [] on room mismatch / missing / corrupt value. */
 export function readDraftImages(roomKey: string, s: DraftStore = imageStore()): SendImage[] {
   if (!roomKey) return []
   const record = parseDraftImageRecord(s.get(DRAFT_IMAGES_STORAGE_KEY))
@@ -249,49 +249,49 @@ export function clearDraftImages(s: DraftStore = imageStore()): void {
   s.remove(DRAFT_IMAGES_STORAGE_KEY)
 }
 
-/* ── 跨标签页同步（UI 低危：草稿冲突） ──────────────────────────────────────
- * 同一房间可能在两个标签页同时打开。storage 事件把别的标签页刚写入的草稿带过来时：
- *  - 本页没有未落盘编辑（current === base，base = 最近一次与存储对齐的值）→ 采纳远端值；
- *  - 本页正在编辑（current !== base）→ 保留本地输入，交给防抖落盘按最后写入胜出；
- *  - 远端值与本地相同 → 只把 base 对齐，不触发重渲染。
- * 另外，切房/关页的同步落盘只在 current !== base 时写，避免陈旧标签页把另一页
- * 刚改好的草稿冲回旧版本。 */
+/* -- Cross-tab sync (UI low: draft conflict) --------------------------------
+ * Same room may be open in two tabs simultaneously. When a storage event brings a draft written by another tab:
+ *  - No unsaved edits here (current === base, where base = last value synced with storage) -> adopt remote value;
+ *  - Editing here (current !== base) -> keep local input and let debounced write win as last-write-wins;
+ *  - Remote value equals local -> align base only without triggering re-render.
+ * Also, sync flush on room switch / close writes only when current !== base so a stale tab won't overwrite
+ * another tab's newer draft. */
 
 export type RemoteDraftReconcile = {
-  /** true = 采纳远端值（调用方 setDraft） */
+  /** true = adopt remote value (caller calls setDraft) */
   adopt: boolean
   draft: string
-  /** 更新后的"与存储对齐"基线 */
+  /** Updated "synced with storage" baseline */
   base: string
 }
 
-/** 收到别的标签页的草稿变更后，决定是否采纳（纯函数，node --test 直接测）。 */
+/** Decide whether to adopt after receiving another tab's draft change (pure function, tested directly by node --test). */
 export function reconcileRemoteDraft(current: string, base: string, remote: string): RemoteDraftReconcile {
   if (remote === current) return { adopt: false, draft: current, base: remote }
   if (current !== base) return { adopt: false, draft: current, base }
   return { adopt: true, draft: remote, base: remote }
 }
 
-/** 本地草稿与已落盘基线不同才需要写（防陈旧标签页覆盖另一页的新草稿）。 */
+/** Write only when local draft differs from persisted baseline (prevents stale tab from overwriting another tab's newer draft). */
 export function shouldPersistDraft(current: string, base: string): boolean {
   return current !== base
 }
 
-/* ── 新建会话页草稿（UI 低危：切皮肤丢草稿） ────────────────────────────────
- * 新建页（cursor NewSessionContainer）用这一份纯内存草稿：页面卸载、新页挂载时，
- * 未发送的第一条消息不再丢。
- * 与上面按房间落盘的会话草稿分开：新建页还没有房间，不能按 roomKey 存，也不写 localStorage
- * （刷新即清是既有行为）；组件用 useSyncExternalStore 订阅。 */
+/* -- New-session page draft (UI low: losing draft on skin switch) -----------
+ * New-session page (cursor NewSessionContainer) uses this in-memory-only draft: when page unmounts and new page mounts,
+ * the unsent first message is no longer lost.
+ * Separate from room-persisted session drafts above: new-session page has no room yet, so it cannot key by roomKey or write localStorage
+ * (clear on refresh is existing behavior); components subscribe via useSyncExternalStore. */
 
 let newSessionDraft = ""
 const newSessionDraftListeners = new Set<() => void>()
 
-/** 新建会话页当前未发送的草稿（空字符串 = 没有） */
+/** Current unsent draft on the new-session page (empty string = none) */
 export function newSessionDraftOf(): string {
   return newSessionDraft
 }
 
-/** 写新建页草稿；支持函数式更新。值没变不触发订阅。 */
+/** Write new-session page draft; supports functional updates. No-op notifications when value unchanged. */
 export function setNewSessionDraft(next: string | ((prev: string) => string)): void {
   const value = typeof next === "function" ? next(newSessionDraft) : next
   if (value === newSessionDraft) return
@@ -299,7 +299,7 @@ export function setNewSessionDraft(next: string | ((prev: string) => string)): v
   for (const listener of [...newSessionDraftListeners]) listener()
 }
 
-/** 订阅新建页草稿变化（useSyncExternalStore 的 subscribe 参数）。 */
+/** Subscribe to new-session page draft changes (useSyncExternalStore subscribe parameter). */
 export function subscribeNewSessionDraft(listener: () => void): () => void {
   newSessionDraftListeners.add(listener)
   return () => {

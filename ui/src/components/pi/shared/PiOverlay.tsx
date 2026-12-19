@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useId, useLayoutEffect, useMemo, useRef, useState, type CSSProperties, type ReactElement, type ReactNode, type Ref } from "react"
-// 部件里的 Dialog.Title / Dialog.Description / Dialog.Close 也从这里引（radix-ui 包，和 PiOverlay 同一个 Dialog 原语）
+// Dialog.Title / Dialog.Description / Dialog.Close in components are also imported from here (radix-ui package, same Dialog primitive as PiOverlay)
 import { ContextMenu, Dialog, DropdownMenu } from "radix-ui"
 import type { PiLayout } from "@/components/pi/shared/viewport"
 import { cn } from "@/lib/utils"
@@ -19,58 +19,59 @@ import {
   type PiOverlayControl,
   type PiReturnFocus,
 } from "./layers"
+import { t } from "../../../i18n/index.ts"
 
 /*
- * 浮层原语（design §3.1、§4.7；PLAN 4.1 / 4.5）。每个都有两种渲染：
- *   - 静态态（画廊截图，usePiStatic 为 true）：和冻结版逐像素一致，纯 DOM，不接 Radix；
- *   - 可交互：PiSheet / PiDialog 都建在 PiOverlay 上（Radix Dialog：焦点锁、Esc、点遮罩关闭、背后 inert、焦点归还），
- *     PiMenu 用 Radix DropdownMenu / ContextMenu。各线自己的全屏浮层（命令面板、灯箱）也直接用 PiOverlay。
- * 层级只用 pi-theme.css 的 --cw-pi-z-* 五档（R2/p4-lanes.md §2）。
+ * Overlay primitives (design §3.1, §4.7; PLAN 4.1 / 4.5). Each has two render modes:
+ *   - Static (gallery screenshots, usePiStatic is true): pixel-identical to frozen version, plain DOM, no Radix;
+ *   - Interactive: PiSheet / PiDialog build on PiOverlay (Radix Dialog: focus trap, Esc, backdrop click, inert background, focus return);
+ *     PiMenu uses Radix DropdownMenu / ContextMenu. Fullscreen overlays (command palette, lightbox) also use PiOverlay directly.
+ * Z-index uses only the five --cw-pi-z-* tiers in pi-theme.css (R2/p4-lanes.md §2).
  */
 
-/* ======================= 模态层（PiOverlay） ======================= */
+/* ======================= Modal layer (PiOverlay) ======================= */
 
-/** 写在浮层元素上的 data-* 属性 */
+/** data-* attributes written onto the overlay element */
 export type PiDataAttributes = { [key: `data-${string}`]: string | undefined }
 
 export interface PiOverlayProps {
-  /** 受控的打开状态；不传 = 渲染即打开（父组件按条件渲染，在 onOpenChange(false) 时卸掉） */
+  /** Controlled open state; omit = open on render (parent renders conditionally and unmounts on onOpenChange(false)) */
   open?: boolean
   onOpenChange?: (open: boolean) => void
-  /** role="dialog" 的名字：没有 Dialog.Title（可见标题）时必填，例如"命令面板" */
+  /** Accessible name for role="dialog": required when there is no visible Dialog.Title, e.g. "Command palette" */
   label?: string
   /**
-   * 打开时焦点进哪（design §4.7 焦点表）：dialog = [data-pi-autofocus] → 输入框 → 主按钮 [data-pi-primary] → 第一个可聚焦元素；
-   * sheet = 同上但不找主按钮；content = 浮层容器本身（灯箱）。找不到时都落在容器本身。
+   * Initial focus target on open (design §4.7 focus table): dialog = [data-pi-autofocus] -> input -> primary button [data-pi-primary] -> first focusable;
+   * sheet = same without primary button; content = overlay container itself (lightbox). Falls back to the container if none found.
    */
   focus?: "dialog" | "sheet" | "content"
-  /** 关闭后焦点回哪（默认 = 打开前的焦点元素；不在页面上了就回 [data-pi-focus-fallback] 顶栏标题） */
+  /** Focus return target on close (default = previously focused element, falling back to [data-pi-focus-fallback] top bar title) */
   returnFocus?: PiReturnFocus
-  /** true（默认）= portal 到 body，fixed 盖住整个视口；false = 渲染在原位，absolute 盖住最近的定位祖先（PiPhonePage 的 sheet 槽） */
+  /** true (default) = portal to body, fixed over viewport; false = render in place, absolute over nearest positioned ancestor (PiPhonePage sheet slot) */
   portal?: boolean
-  /** 层级：modal（默认，--cw-pi-z-modal）；sheet（--cw-pi-z-sheet，手机 sheet） */
+  /** Layer tier: modal (default, --cw-pi-z-modal); sheet (--cw-pi-z-sheet, phone sheet) */
   tier?: "modal" | "sheet"
-  /** 压暗层 --cw-overlay（默认 true；灯箱自己画底时传 false）。点它 = 关闭 */
+  /** Dimming backdrop --cw-overlay (default true; pass false if lightbox draws its own background). Clicking closes overlay */
   backdrop?: boolean
-  /** 外层（盖满的那一层）的 class / style / data-*，例如居中卡用 "flex items-center justify-center p-10" */
+  /** Class / style / data-* for the outer full-coverage layer, e.g. "flex items-center justify-center p-10" for centered cards */
   layerClassName?: string
   layerStyle?: CSSProperties
   layerData?: PiDataAttributes
   backdropClassName?: string
   backdropData?: PiDataAttributes
-  /** 内容（Radix Dialog.Content，role="dialog" aria-modal）的 class / style / data-* */
+  /** Class / style / data-* for content (Radix Dialog.Content, role="dialog" aria-modal) */
   className?: string
   style?: CSSProperties
   contentData?: PiDataAttributes
-  /** 里面可以用 Radix 的 Dialog.Title / Dialog.Description / Dialog.Close（radix-ui 包的 Dialog） */
+  /** May contain Radix Dialog.Title / Dialog.Description / Dialog.Close (from radix-ui Dialog) */
   children?: ReactNode
 }
 
 /**
- * 可交互的模态层（只有可交互态；静态态由各部件自己画）：Radix Dialog（modal）+ design §4.7 的焦点规则。
- *   - 焦点：打开前记下焦点元素；打开时按 focus 进；Tab 圈在内容里；关闭（Esc / 点遮罩 / Dialog.Close / onOpenChange）后回 returnFocus → 打开前的焦点元素 → 顶栏标题。
- *   - 背后：浮层以外的兄弟节点（沿祖先到 body）加 inert，Radix 另加 aria-hidden。
- *   - 登记为 "overlay" 层：外壳的 ⌘ 快捷键在它开着时不触发；Esc 由 Radix 关（preventDefault，不会再停止生成）。
+ * Interactive modal layer (static mode is drawn by each component): Radix Dialog (modal) + design §4.7 focus rules.
+ *   - Focus: remembers active element before open; moves in per focus prop; traps Tab inside; restores to returnFocus -> previous element -> top bar title on close (Esc / backdrop / Dialog.Close / onOpenChange).
+ *   - Background: marks sibling trees up to body as inert; Radix adds aria-hidden.
+ *   - Registered as "overlay" layer: shell Cmd shortcuts are suppressed while open; Esc closes via Radix (preventDefault stops propagation to generation abort).
  */
 export function PiOverlay({
   open: openProp,
@@ -93,7 +94,7 @@ export function PiOverlay({
 }: PiOverlayProps) {
   const [open, setOpen] = usePiControllableOpen(openProp, onOpenChange, true)
   const { contentRef, onOpenAutoFocus, onCloseAutoFocus } = usePiDialogFocus(open, focus, returnFocus)
-  // callback ref（useState 的 setter）：Radix Portal 挂载后的下一次渲染才把内容放进 body，ref 对象拿不到这个时机
+  // Callback ref (useState setter): Radix Portal mounts content into body on the next render, which a ref object misses
   const [layer, setLayer] = useState<HTMLDivElement | null>(null)
   usePiLayer(open, "overlay", () => setOpen(false))
   usePiInertOthers(layer, open)
@@ -114,7 +115,7 @@ export function PiOverlay({
         ref={contentRef}
         aria-modal="true"
         aria-label={label}
-        // 没有 Dialog.Description 时不要 aria-describedby；有时 Radix 自动接上（radix-ui 1.2 的 concatAriaDescribedby）
+        // Omit aria-describedby when no Dialog.Description exists; Radix attaches it automatically when present (radix-ui 1.2 concatAriaDescribedby)
         aria-describedby={undefined}
         onOpenAutoFocus={onOpenAutoFocus}
         onCloseAutoFocus={onCloseAutoFocus}
@@ -133,36 +134,37 @@ export function PiOverlay({
   )
 }
 
-/* ======================= 手机底部 sheet ======================= */
+/* ======================= Phone bottom sheet ======================= */
 
 export interface PiSheetProps extends PiOverlayControl {
   title?: ReactNode
-  /** 没有可见标题时 role="dialog" 的名字（ui-a11y N6）；有标题时用标题（aria-labelledby），这个不用传 */
+  /** Accessible name for role="dialog" when there is no visible title (ui-a11y N6); unnecessary when title is set (aria-labelledby) */
   label?: string
-  /** 标题下一行灰字 */
+  /** Muted line below the title */
   subtitle?: ReactNode
-  /** auto = 按内容（最高 773）；half = 半高；full = 全高（844 − 47 − 24 = 773） */
+  /** auto = fit content (max 773); half = half height; full = full height (844 - 47 - 24 = 773) */
   size?: "auto" | "half" | "full"
-  /** 拖拽把手 36×5，默认 true */
+  /** Drag handle 36x5, default true */
   handle?: boolean
-  /** 头部右上角关闭钮（手机全高 PiDialog 使用） */
+  /** Top-right close button in header (used by full-height phone PiDialog) */
   closeButton?: boolean
-  /** 贴底的按钮行 */
+  /** Bottom-pinned button row */
   footer?: ReactNode
-  /** 正文区的 class（默认左右 8，给菜单行留 8 + 行内 8 = 16 的页边距） */
+  /** Body class (default horizontal padding 8, aligning with row inner padding 8 for 16px page margins) */
   bodyClassName?: string
   className?: string
   children?: ReactNode
   /**
-   * v1.2（D-05，design §4.3 sheetLayout）：sheet 里的输入框聚焦、键盘开着。sheet 改按可视视口摆：底边贴键盘上沿
-   * （= 根节点底 − --cw-pi-keyboard-h），高度取纯函数 sheetLayout（pi/model/phoneDock.ts）的结果：
-   * min(把手 + 标题 + 内容 + footer, 可视视口高 − 安全区顶 − 24)，full 固定为上限（舞台 508 − 47 − 24 = 437）；
-   * footer 钉在 sheet 底部、紧贴键盘，底部内边距 34 → 8；内容区在 sheet 内滚动，聚焦的输入框 scrollIntoView({ block: "nearest" })；
-   * 结果 < 160 时 compact（不画把手，标题行只留给读屏）；键盘收起回到普通尺寸，不重播转场。键盘占的那块不压暗。
-   * 不传 = 跟 PiRoot 的视口帧（usePiFrame().keyboardOpen：产品里就是 useMobileViewport 的键盘状态）。
+   * v1.2 (D-05, design §4.3 sheetLayout): an input inside the sheet is focused and the keyboard is open.
+   * Positions sheet against the visual viewport: bottom edge flush with keyboard top (= root bottom - --cw-pi-keyboard-h),
+   * height from pure function sheetLayout (pi/model/phoneDock.ts):
+   * min(handle + header + content + footer, vvHeight - safeTop - 24); full stays at the cap (stage 508 - 47 - 24 = 437).
+   * Footer pins to the sheet bottom above the keyboard (paddingBottom 34 -> 8); body scrolls internally and calls scrollIntoView({ block: "nearest" }) on focused input.
+   * Compact mode when result < 160 (hides handle, keeps header sr-only); restores normal sizing on keyboard close without replaying transition. Keyboard area is not dimmed.
+   * Omitted = follows PiRoot viewport frame (usePiFrame().keyboardOpen from useMobileViewport).
    */
   keyboardOpen?: boolean
-  /** 可交互：关闭后焦点回哪（默认 = 打开前的焦点元素，不在了就回顶栏标题） */
+  /** Interactive: focus return target on close (default = previously focused element, else top bar title) */
   returnFocus?: PiReturnFocus
 }
 
@@ -180,7 +182,7 @@ const SHEET_SUBTITLE = "mt-0.5 text-[13px] leading-[18px] text-(--cw-pi-text-sec
 const SHEET_BODY = "min-h-0 flex-1 overflow-y-auto overscroll-contain px-2 [scrollbar-width:none] [&::-webkit-scrollbar]:hidden"
 
 function sheetStyle(size: PiSheetProps["size"], keyboardOpen: boolean): CSSProperties {
-  // 键盘开着时外层底边 = 键盘上沿，所以这里的 100% 就是可视视口高
+  // With keyboard open, outer bottom edge = keyboard top, so 100% here equals visual viewport height
   const maxH = "calc(100% - var(--cw-pi-safe-top) - 24px)"
   return {
     maxHeight: maxH,
@@ -189,7 +191,7 @@ function sheetStyle(size: PiSheetProps["size"], keyboardOpen: boolean): CSSPrope
   }
 }
 
-/** 内容区里内容的自然高度：子元素的上下边界（含外边距）+ 内容区上下内边距；和内容区本身被压到多高无关 */
+/** Natural height of body contents: child vertical bounds (including margins) + body vertical padding, independent of clamped body height */
 function contentHeightOf(body: HTMLElement): number {
   const kids = Array.from(body.children) as HTMLElement[]
   if (kids.length === 0) return body.scrollHeight
@@ -212,9 +214,9 @@ function sameLayout(a: PiSheetLayout | null, b: PiSheetLayout | null) {
 }
 
 /**
- * 可交互 PiSheet 遇到键盘（P6.3，design §4.3）：量把手 + 标题、内容、footer 的高度 → sheetLayout（pi/model/phoneDock.ts，唯一实现）。
- * 随视口帧（visualViewport 的 resize / scroll 经 useMobileViewport → PiRoot）和内容尺寸（ResizeObserver）重算；键盘收起时返回 null。
- * compact 时标题行不在屏幕上，量不到，沿用最近一次量到的高度（不然会在 compact / 非 compact 之间来回跳）。
+ * Keyboard handling for interactive PiSheet (P6.3, design §4.3): measures handle + header, body, and footer -> sheetLayout (pi/model/phoneDock.ts, single source).
+ * Recomputes on viewport frame changes (visualViewport resize/scroll via useMobileViewport -> PiRoot) and content resizes (ResizeObserver); returns null when keyboard is closed.
+ * Reuses the last measured header height while compact because the hidden header can't be measured (prevents compact/non-compact oscillation).
  */
 function useSheetKeyboardLayout(keyboardOpen: boolean, size: PiSheetProps["size"], open: boolean) {
   const frame = usePiFrame()
@@ -237,7 +239,7 @@ function useSheetKeyboardLayout(keyboardOpen: boolean, size: PiSheetProps["size"
       const shown = (handleRef.current?.offsetHeight ?? 0) + (headerRef.current?.offsetHeight ?? 0)
       const headerHeight = compactRef.current ? lastHeader.current : shown
       if (!compactRef.current) lastHeader.current = shown
-      // 没有 footer 时卡片自己留底内边距 8
+      // Reserve 8px bottom padding on card itself when there is no footer
       const footerHeight = footerRef.current ? footerRef.current.offsetHeight : 8
       const next = sheetLayout({ vvHeight, vvOffsetTop, headerHeight, contentHeight: contentHeightOf(body), footerHeight, safeTop, size })
       compactRef.current = !!next?.compact
@@ -249,7 +251,7 @@ function useSheetKeyboardLayout(keyboardOpen: boolean, size: PiSheetProps["size"
       for (const el of [...Array.from(body.children), footerRef.current, headerRef.current]) if (el) ro.observe(el)
     }
     observe()
-    // 内容区里换了子元素（例如排队条目点"编辑"换成输入框）：重新量，并且盯住新的子元素
+    // Child elements replaced inside body (e.g. clicking "Edit" on a queued item swaps in an input): re-measure and observe new children
     const mo = new MutationObserver(() => {
       observe()
       measure()
@@ -260,7 +262,7 @@ function useSheetKeyboardLayout(keyboardOpen: boolean, size: PiSheetProps["size"
       mo.disconnect()
     }
   }, [keyboardOpen, open, size, vvHeight, vvOffsetTop, safeTop])
-  // 聚焦的输入框滚进内容区可见范围（只滚内容区，不滚整页）
+  // Scroll focused input into view within body only (not the whole page)
   useEffect(() => {
     if (!layout) return
     const active = document.activeElement
@@ -270,11 +272,11 @@ function useSheetKeyboardLayout(keyboardOpen: boolean, size: PiSheetProps["size"
 }
 
 /**
- * 手机底部 sheet（design J04、§3.1）：背后 --cw-overlay，上圆角 16，把手 36×5，底部内边距 = 安全区 34。
- * 渲染在屏幕自己的树里（PiPhonePage 的 sheet 槽），绝对定位盖住整页，不 portal（两种态都一样）。
- * `keyboardOpen`：底边改贴键盘上沿，底部内边距 8（§4.3 sheetLayout）。
- * 可交互：Radix Dialog 原语（焦点进第一个输入框 / 第一个可用项、Tab 圈在 sheet 里、Esc / 点遮罩关闭、背后 inert）；
- * 正常动效下从底部滑入 240ms，减少动效时直接出现（useReducedMotion）。
+ * Phone bottom sheet (design J04, §3.1): --cw-overlay scrim, 16px top radius, 36x5 handle, bottom padding = 34px safe area.
+ * Rendered inside the screen tree (PiPhonePage sheet slot), absolutely positioned over the page without a portal (both modes).
+ * `keyboardOpen`: bottom edge snaps to keyboard top, bottom padding 8px (§4.3 sheetLayout).
+ * Interactive: Radix Dialog primitive (focuses first input / first enabled item, traps Tab, closes on Esc / backdrop click, background inert);
+ * slides up 240ms normally, or appears immediately with reduced motion (useReducedMotion).
  */
 export function PiSheet(props: PiSheetProps) {
   const isStatic = usePiStatic(props.static)
@@ -303,7 +305,7 @@ function PiSheetStatic({ title, label, subtitle, size = "auto", handle = true, c
       >
         {handle && <SheetHandle />}
         {(title != null || subtitle != null || closeButton) && (
-          // 标题内缩 16 = 页边距（design §3.1），与正文区默认的 8 + 菜单行 8 对齐
+          // Header inset 16 = page margin (design §3.1), aligned with body default 8 + menu row 8
           <header className={cn("flex shrink-0 items-start gap-3 px-4 pb-2", handle ? "pt-2" : "pt-4")}>
             <div className="min-w-0 flex-1">
               {title != null && (
@@ -315,7 +317,7 @@ function PiSheetStatic({ title, label, subtitle, size = "auto", handle = true, c
             </div>
             {closeButton && (
               <GhostIconButton
-                label="关闭"
+                label={t("Close")}
                 icon={<X />}
                 data-pi-dialog-close=""
                 className="relative -mt-0.5 -mr-1 after:absolute after:-inset-2.5 after:content-['']"
@@ -338,7 +340,7 @@ function SheetHandle({ ref }: { ref?: Ref<HTMLDivElement> }) {
   )
 }
 
-/** keyboard：键盘开着时底内边距 8 放在 footer 自己身上（卡片不再留），footer 底边正好贴键盘上沿（design §4.3） */
+/** keyboard: when keyboard is open, 8px bottom padding moves onto the footer itself (removed from card) so footer sits flush against keyboard top (design §4.3) */
 function SheetFooter({ children, keyboard = false, ref }: { children: ReactNode; keyboard?: boolean; ref?: Ref<HTMLDivElement> }) {
   return (
     <div ref={ref} data-pi-sheet-footer="" className={cn("flex shrink-0 items-center gap-2 px-4 pt-3", keyboard && "pb-2")}>
@@ -438,12 +440,12 @@ function PiSheetInteractive({
   const [kbLayout, handleRef, headerRef, bodyRef, footerRef] = useSheetKeyboardLayout(keyboardOpen, size, open !== false)
   const layout = keyboardOpen ? kbLayout : null
   const compact = !!layout?.compact
-  // 键盘开着：高度取 sheetLayout 的结果（不再由 CSS 的 max-height 推），底内边距 8 挪到 footer 上；动画类名不变，所以不重播转场
+  // Keyboard open: height comes from sheetLayout (no longer CSS max-height), 8px bottom padding moves to footer; animation class stays unchanged so transition won't replay
   const style: CSSProperties = layout
     ? { maxHeight: "none", height: layout.height, paddingBottom: footer != null ? 0 : 8 }
     : sheetStyle(size, keyboardOpen)
   return (
-    // 不 portal：留在 PiPhonePage 的 sheet 槽里，absolute 盖住整页（和静态态同一个位置）
+    // No portal: stays in PiPhonePage sheet slot, absolute over the whole page (same position as static mode)
     <PiOverlay
       open={phase !== "closed"}
       onOpenChange={handleOpenChange}
@@ -482,7 +484,7 @@ function PiSheetInteractive({
     >
       {handle && !compact && <SheetHandle ref={handleRef} />}
       {(title != null || subtitle != null || closeButton) && (
-        // compact：标题行不在屏幕上，但留给读屏（sheet 的名字取自它）
+        // compact: hide header visually but keep it for screen readers (sheet accessible name comes from it)
         <header ref={headerRef} className={compact ? "sr-only" : cn("flex shrink-0 items-start gap-3 px-4 pb-2", handle ? "pt-2" : "pt-4")}>
           <div className="min-w-0 flex-1">
             {title != null && (
@@ -499,7 +501,7 @@ function PiSheetInteractive({
           {closeButton && !compact && (
             <Dialog.Close asChild>
               <GhostIconButton
-                label="关闭"
+                label={t("Close")}
                 icon={<X />}
                 data-pi-dialog-close=""
                 className="relative -mt-0.5 -mr-1 after:absolute after:-inset-2.5 after:content-['']"
@@ -520,25 +522,25 @@ function PiSheetInteractive({
   )
 }
 
-/* ======================= 弹窗（桌面居中卡 / 手机全高 sheet） ======================= */
+/* ======================= Dialog (desktop centered card / phone full-height sheet) ======================= */
 
 export interface PiDialogProps extends PiOverlayControl {
   title: ReactNode
   viewport: PiLayout
-  /** 桌面卡宽，默认 480 */
+  /** Desktop card width, default 480 */
   width?: 360 | 480 | 560
-  /** 底部按钮行（右对齐） */
+  /** Bottom button row (right-aligned) */
   footer?: ReactNode
-  /** 危险操作（删除、撤销）：标题红字。可交互时焦点进 [data-pi-autofocus]（危险确认弹窗请标在"取消"上） */
+  /** Destructive action (delete, revoke): red title. Interactive focus goes to [data-pi-autofocus] (place on Cancel in destructive confirms) */
   danger?: boolean
-  /** 桌面：标题下一行灰字 */
+  /** Desktop: muted line below the title */
   subtitle?: ReactNode
   bodyClassName?: string
   className?: string
   children?: ReactNode
-  /** 可交互：关闭后焦点回哪（默认 = 打开前的焦点元素，不在了就回顶栏标题） */
+  /** Interactive: focus return target on close (default = previously focused element, else top bar title) */
   returnFocus?: PiReturnFocus
-  /** 手机（PiSheet full）：键盘开着（P6.3，design §4.3）；不传 = 跟 PiRoot 的视口帧。桌面不读 */
+  /** Phone (PiSheet full): keyboard open (P6.3, design §4.3); omitted = follows PiRoot viewport frame. Ignored on desktop */
   keyboardOpen?: boolean
 }
 
@@ -547,10 +549,10 @@ const DIALOG_TITLE = "m-0 text-(length:--cw-text-lg) leading-[22px] font-semibol
 const DIALOG_SUBTITLE = "mt-0.5 text-(length:--cw-text-md) leading-[19px] text-(--cw-pi-text-secondary)"
 
 /**
- * 弹窗（design G19）：1440 = 全屏 --cw-overlay 压暗 + 居中白卡（圆角 12、--cw-shadow-palette）；390 = PiSheet(full)。
- * 静态态在 PiDesktopShell 的 overlay 槽里（--cw-pi-z-modal）。可交互时 portal 到 body（fixed、--cw-pi-z-modal，盖住整个应用和
- * 先打开的悬停卡 / 菜单，不会被 sticky 组头之类的层穿透，ui-audit §2.2）：Radix Dialog 焦点锁、Esc / 点遮罩 / × 关闭、背后 inert；
- * 焦点进第一个输入框，没有就进主按钮（PiButton primary），危险确认进 [data-pi-autofocus]。
+ * Dialog (design G19): 1440 = fullscreen --cw-overlay scrim + centered card (radius 12, --cw-shadow-palette); 390 = PiSheet(full).
+ * Static mode sits in PiDesktopShell's overlay slot (--cw-pi-z-modal). Interactive mode portals to body (fixed, --cw-pi-z-modal) to cover the whole app and
+ * any open hover card / menu without bleed-through from sticky headers (ui-audit §2.2): Radix Dialog focus trap, close on Esc / backdrop / X, background inert.
+ * Focuses first input, else primary button (PiButton primary), or [data-pi-autofocus] for destructive confirms.
  */
 export function PiDialog(props: PiDialogProps) {
   const isStatic = usePiStatic(props.static)
@@ -592,7 +594,7 @@ function PiDialogStatic({ title, width = 480, footer, danger = false, subtitle, 
             </h2>
             {subtitle != null && <div className={DIALOG_SUBTITLE}>{subtitle}</div>}
           </div>
-          <GhostIconButton label="关闭" icon={<X />} />
+          <GhostIconButton label={t("Close")} icon={<X />} />
         </header>
         <div className={cn("min-h-0 flex-1 overflow-y-auto px-5 pb-4", bodyClassName)}>{children}</div>
         {footer != null && <footer className="flex shrink-0 items-center justify-end gap-2 px-5 pt-1 pb-4">{footer}</footer>}
@@ -615,7 +617,7 @@ function PiDialogInteractive({
   returnFocus,
 }: PiDialogProps) {
   return (
-    // portal 到 body（fixed、--cw-pi-z-modal）：盖住整个应用和先打开的悬停卡 / 菜单（ui-audit §2.2 的穿透）
+    // Portal to body (fixed, --cw-pi-z-modal): covers the whole app and prior hover cards / menus (ui-audit §2.2 bleed-through)
     <PiOverlay
       open={open}
       onOpenChange={onOpenChange}
@@ -640,7 +642,7 @@ function PiDialogInteractive({
           )}
         </div>
         <Dialog.Close asChild>
-          <GhostIconButton label="关闭" icon={<X />} data-pi-dialog-close="" />
+          <GhostIconButton label={t("Close")} icon={<X />} data-pi-dialog-close="" />
         </Dialog.Close>
       </header>
       <div className={cn("min-h-0 flex-1 overflow-y-auto px-5 pb-4", bodyClassName)}>{children}</div>
@@ -649,16 +651,16 @@ function PiDialogInteractive({
   )
 }
 
-/* ======================= 锚定菜单（会话菜单、+ 菜单、模型 / 设备 / 目录 / 投递菜单、显示选项） ======================= */
+/* ======================= Anchored menus (session menu, + menu, model / device / folder / delivery menus, display options) ======================= */
 
 export interface PiMenuProps extends PiOverlayControl {
-  /** dropdown = 点触发元素打开（行尾 …、+、选择器、滑杆钮）；context = 右键 / 长按触发元素（会话行） */
+  /** dropdown = click trigger to open (row ..., +, pickers, sliders button); context = right-click / long-press trigger (session row) */
   kind?: "dropdown" | "context"
-  /** 触发元素：单个能接 ref 的元素（asChild）。静态态时原样渲染，菜单内容由屏幕自己摆 */
+  /** Trigger element: single ref-forwarding element (asChild). Rendered as-is in static mode while menu content is placed by the screen */
   trigger: ReactElement
-  /** 菜单内容：里面的 MenuSurface 用 usePiMenuSurface() */
+  /** Menu contents: inner MenuSurface uses usePiMenuSurface() */
   children?: ReactNode
-  /** dropdown 的位置（kit MenuSurface 的 Radix 定位参数）；context 跟随指针 */
+  /** Position for dropdown (kit MenuSurface Radix positioning props); context follows pointer */
   side?: PiMenuSurfaceOptions["side"]
   align?: PiMenuSurfaceOptions["align"]
   sideOffset?: number
@@ -666,9 +668,9 @@ export interface PiMenuProps extends PiOverlayControl {
 }
 
 /**
- * 锚定菜单的根（design §4.7 焦点表第 1 行）：Radix DropdownMenu / ContextMenu，非模态（不圈焦点、背后不 inert）。
- * 打开时焦点进第一个可用项（键盘打开）或菜单本身（指针打开），↑↓ 移动、Enter 选中、Esc / 点外面关闭；关闭后焦点回触发元素。
- * 打开期间登记为 "menu" 层（usePiShellShortcuts 据此挡 ⌘ 快捷键）。ContextMenu 没有受控 open：open prop 对它不生效，只回调 onOpenChange。
+ * Root for anchored menus (design §4.7 focus table row 1): Radix DropdownMenu / ContextMenu, non-modal (no focus trap, background not inert).
+ * Moves focus to first enabled item (keyboard) or menu itself (pointer); ArrowUp/Down move, Enter selects, Esc / click outside closes; returns focus to trigger.
+ * Registers as "menu" layer while open (usePiShellShortcuts blocks Cmd shortcuts). ContextMenu does not support controlled open; open prop is ignored and only onOpenChange fires.
  */
 export function PiMenu({
   kind = "dropdown",
@@ -696,7 +698,7 @@ export function PiMenu({
             kind,
             alignOffset,
             loop: true,
-            // 右键打开时触发元素不一定有焦点：焦点丢到 body 时送回触发元素（点了别处的可聚焦元素就不抢）
+            // Trigger may not have focus on right-click: restore it only if focus fell back to body (don't steal from a newly clicked focusable element)
             onCloseAutoFocus: (event) => {
               event.preventDefault()
               const active = document.activeElement
@@ -707,7 +709,7 @@ export function PiMenu({
     [kind, side, align, sideOffset, alignOffset],
   )
   if (isStatic) return trigger
-  // 菜单内容（MenuSurface → Radix Content）自带 Presence：关着时不渲染
+  // Menu content (MenuSurface -> Radix Content) handles its own Presence: unmounted while closed
   const content = <PiMenuSurfaceContext.Provider value={surface}>{children}</PiMenuSurfaceContext.Provider>
   if (kind === "context") {
     return (

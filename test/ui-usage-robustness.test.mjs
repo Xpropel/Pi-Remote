@@ -1,9 +1,9 @@
-// UI·usage 修复回归（纯函数 + 静态接线；不联网、不渲染 React）：
-//  - 负时区（美洲）快照不再被整份拒收（validate 有符号偏移）；
-//  - 「今天」用快照生成时间 + 设备时区偏移派生，不冒充查看端浏览器时区；
-//  - 校验失败不再伪装成「还没有活动」：独立 invalid 原因 + 错误摘要 + 重试入口；
-//  - 日级隔离降级：坏一天只丢那一天，结构错误/敏感键仍整份拒收；
-//  - 低危回归：非法日历日（2/31）/回帧设备核对/覆盖与快照时间可见/8s 超时口径/未认证出口。
+// UI usage hardening regressions (pure functions + static wiring; no network or React):
+//  - Negative timezone offsets (Americas) pass validation (signed offset);
+//  - "Today" derives from snapshot generatedAt + device tz offset rather than viewer browser tz;
+//  - Validation failure uses distinct `invalid` reason with error summary and retry instead of "no activity yet";
+//  - Per-day isolation drops only malformed days while keeping structural/privacy errors fatal;
+//  - Low-risk regressions: invalid calendar dates (2/31), response device check, coverage/snapshot line, 9s timeout, unauth exit.
 import test from "node:test"
 import assert from "node:assert/strict"
 import fs from "node:fs"
@@ -36,7 +36,7 @@ const usageDay = (date, patch = {}) => ({
   ...patch,
 })
 
-/** 三天空快照骨架（summary/coverage/cache 用 piUsageEmptySnapshot 的合法默认值）。 */
+/** Minimal snapshot skeleton using valid piUsageEmptySnapshot defaults for summary/coverage/cache. */
 const snapshotOf = (days, generatedAt = Date.UTC(2026, 9, 27, 4, 0, 0), timezone = { id: "Asia/Shanghai", offsetMinutes: 480 }) => {
   const snapshot = piUsageEmptySnapshot({ deviceId: "dev-usage", generatedAt, timezone })
   snapshot.days = days
@@ -44,40 +44,40 @@ const snapshotOf = (days, generatedAt = Date.UTC(2026, 9, 27, 4, 0, 0), timezone
   return snapshot
 }
 
-test("负时区：美洲 -300 的快照通过校验（与 relay/扩展口径一致）；±14h 边界收、越界拒", () => {
+test("negative timezone: Americas -300 passes validation; +/-14h accepted, outside rejected", () => {
   assert.equal(USAGE_TZ_OFFSET_MAX, 840)
   const ny = piUsageEmptySnapshot({ deviceId: "d-ny", generatedAt: Date.UTC(2026, 9, 28, 2, 0, 0), timezone: { id: "America/New_York", offsetMinutes: -300 } })
   const nyChecked = validateUsageSnapshot(ny)
-  assert.equal(nyChecked.ok, true, nyChecked.ok ? "" : nyChecked.errors.join("；"))
+  assert.equal(nyChecked.ok, true, nyChecked.ok ? "" : nyChecked.errors.join("; "))
   for (const offsetMinutes of [-840, -300, 0, 480, 840]) {
     const snapshot = piUsageEmptySnapshot({ timezone: { id: "tz", offsetMinutes } })
-    assert.equal(validateUsageSnapshot(snapshot).ok, true, `offsetMinutes=${offsetMinutes} 应合法`)
+    assert.equal(validateUsageSnapshot(snapshot).ok, true, `offsetMinutes=${offsetMinutes} should be valid`)
   }
   for (const offsetMinutes of [-841, 841, -300.5, 480.5, Number.NaN, Infinity]) {
     const snapshot = piUsageEmptySnapshot({ timezone: { id: "tz", offsetMinutes } })
-    assert.equal(validateUsageSnapshot(snapshot).ok, false, `offsetMinutes=${offsetMinutes} 应拒收`)
+    assert.equal(validateUsageSnapshot(snapshot).ok, false, `offsetMinutes=${offsetMinutes} should be rejected`)
   }
 })
 
-test("日级隔离降级：坏一天只丢那一天，range 按存活天数重建，其余照常放行", () => {
+test("per-day isolation: drops only malformed day, rebuilds range from survivors, leaves input unmutated", () => {
   const snapshot = snapshotOf([usageDay("2026-10-25"), usageDay("2026-10-26", { tokens: { total: -1, input: 0, output: 0, cacheRead: 0, cacheWrite: 0 } }), usageDay("2026-10-27")])
   const checked = validateUsageSnapshot(snapshot)
   assert.equal(checked.ok, true)
   assert.equal(checked.droppedDays, 1)
   assert.deepEqual(checked.snapshot.days.map((day) => day.date), ["2026-10-25", "2026-10-27"])
-  assert.deepEqual(checked.snapshot.range, { firstDay: "2026-10-25", lastDay: "2026-10-27", days: 2 }, "range 必须与存活天数一致")
+  assert.deepEqual(checked.snapshot.range, { firstDay: "2026-10-25", lastDay: "2026-10-27", days: 2 }, "range must match surviving days")
   assert.equal(checked.warnings.length, 1)
   assert.match(checked.warnings[0], /days\[1\]/)
-  // 原快照不被就地改写（UI 可能还要拿原始快照做诊断）
+  // Original snapshot is never mutated in place
   assert.equal(snapshot.range.days, 3)
 })
 
-test("日级隔离降级：非法日期/缺字段的天各自丢弃；全坏也不升级成整份拒收", () => {
+test("per-day isolation: drops invalid date/missing field days; all-bad still returns ok with empty days", () => {
   const mixedSnapshot = snapshotOf([usageDay("2026-13-40"), usageDay("2026-10-26", { sessions: -2 }), usageDay("2026-10-27")])
-  // range 的日期字段本身必须是合法日期（扩展生成时只可能给合法值）；这里模拟真实范围。
+  // range dates themselves must be valid (extensions emit valid range dates)
   mixedSnapshot.range = { firstDay: "2026-10-26", lastDay: "2026-10-27", days: 2 }
   const mixed = validateUsageSnapshot(mixedSnapshot)
-  assert.equal(mixed.ok, true, mixed.ok ? "" : mixed.errors.join("；"))
+  assert.equal(mixed.ok, true, mixed.ok ? "" : mixed.errors.join("; "))
   assert.equal(mixed.droppedDays, 2)
   assert.deepEqual(mixed.snapshot.days.map((day) => day.date), ["2026-10-27"])
   assert.deepEqual(mixed.snapshot.range, { firstDay: "2026-10-27", lastDay: "2026-10-27", days: 1 })
@@ -89,9 +89,9 @@ test("日级隔离降级：非法日期/缺字段的天各自丢弃；全坏也�
   assert.deepEqual(allBad.snapshot.range, { firstDay: null, lastDay: null, days: 0 })
 })
 
-test("日级隔离只用于单日脏数据：结构错误/敏感键/summary 坏/倒序仍整份拒收", () => {
+test("per-day isolation does not mask structural/privacy errors: cost key, missing summary, unsorted/duplicate days reject whole snapshot", () => {
   const withCostInDay = snapshotOf([usageDay("2026-10-25"), usageDay("2026-10-26", { cost: 0.01 })])
-  assert.equal(validateUsageSnapshot(withCostInDay).ok, false, "日对象里出现敏感键仍按隐私红线整份拒收")
+  assert.equal(validateUsageSnapshot(withCostInDay).ok, false, "sensitive key inside day still rejects whole snapshot")
 
   const noSummary = snapshotOf([usageDay("2026-10-25")])
   delete noSummary.summary
@@ -102,17 +102,17 @@ test("日级隔离只用于单日脏数据：结构错误/敏感键/summary 坏/
   assert.equal(validateUsageSnapshot(daysNotArray).ok, false)
 
   const unsorted = snapshotOf([usageDay("2026-10-26"), usageDay("2026-10-25")])
-  assert.equal(validateUsageSnapshot(unsorted).ok, false, "排序是结构约束，不做任意丢弃")
+  assert.equal(validateUsageSnapshot(unsorted).ok, false, "ordering is a structural invariant")
 
   const duplicated = snapshotOf([usageDay("2026-10-25"), usageDay("2026-10-25")])
   assert.equal(validateUsageSnapshot(duplicated).ok, false)
 
   const rangeMismatch = snapshotOf([usageDay("2026-10-25"), usageDay("2026-10-26")])
   rangeMismatch.range.days = 3
-  assert.equal(validateUsageSnapshot(rangeMismatch).ok, false, "没有坏天时 range 不一致仍是结构错误")
+  assert.equal(validateUsageSnapshot(rangeMismatch).ok, false, "range mismatch with no bad days is structural error")
 })
 
-test("日级告警有上限：400 天全坏也不会产出 400 条文案", () => {
+test("per-day warnings are capped: 120 bad days do not emit 120 warning lines", () => {
   const days = []
   for (let i = 0; i < 120; i += 1) {
     const date = new Date(Date.UTC(2026, 0, 1) + i * 86_400_000).toISOString().slice(0, 10)
@@ -122,99 +122,99 @@ test("日级告警有上限：400 天全坏也不会产出 400 条文案", () =>
   assert.equal(checked.ok, true)
   assert.equal(checked.droppedDays, 120)
   assert.ok(checked.warnings.length <= USAGE_DROPPED_WARNINGS_MAX + 1, `warnings=${checked.warnings.length}`)
-  assert.match(checked.warnings.at(-1), /另有 \d+ 天/)
+  assert.match(checked.warnings.at(-1), /Another \d+ days/)
 })
 
-test("「今天」锚点：用快照生成时间 + 设备偏移（负时区跨日），不用查看端时区", () => {
-  assert.equal(dayKeyInOffset(Date.UTC(2026, 9, 28, 2, 0, 0), -300), "2026-10-27", "UTC 10-28 02:00 = 纽约 10-27 21:00")
-  assert.equal(dayKeyInOffset(Date.UTC(2026, 9, 27, 17, 0, 0), 480), "2026-10-28", "UTC 10-27 17:00 = 上海 10-28 01:00")
+test("today anchor uses snapshot generatedAt + device offset (handles negative-tz day boundary)", () => {
+  assert.equal(dayKeyInOffset(Date.UTC(2026, 9, 28, 2, 0, 0), -300), "2026-10-27", "UTC 10-28 02:00 = NYC 10-27 21:00")
+  assert.equal(dayKeyInOffset(Date.UTC(2026, 9, 27, 17, 0, 0), 480), "2026-10-28", "UTC 10-27 17:00 = Shanghai 10-28 01:00")
   assert.equal(dayKeyInOffset(Date.UTC(2026, 9, 27, 4, 0, 0), 480), "2026-10-27")
 
   const snapshot = snapshotOf([usageDay("2026-10-25"), usageDay("2026-10-26")], Date.UTC(2026, 9, 28, 2, 0, 0), { id: "America/New_York", offsetMinutes: -300 })
-  assert.equal(usageTodayDayKey(snapshot), "2026-10-27", "设备 10-27 生成 → 窗口以 10-27 为今天")
-  // 生成时间换算出的日子早于范围末日（时钟/时区异常）：以末日为锚，不能把数据挡在“今天”之后
+  assert.equal(usageTodayDayKey(snapshot), "2026-10-27", "device generated on 10-27 -> today is 10-27")
+  // Generated time earlier than range.lastDay (clock/tz skew): anchor to lastDay
   assert.equal(
     usageTodayDayKey({ generatedAt: Date.UTC(2026, 9, 20, 2, 0, 0), timezone: { offsetMinutes: -300 }, range: { lastDay: "2026-10-26" } }),
     "2026-10-26",
   )
-  // 生成时间缺失：退到快照范围最后一天
+  // Missing generatedAt: fall back to range.lastDay
   assert.equal(usageTodayDayKey({ range: { lastDay: "2026-10-26" }, days: snapshot.days, timezone: snapshot.timezone }), "2026-10-26")
-  // 都没有才退回查看端本地今天
+  // Missing both: fall back to viewer local today
   assert.equal(usageTodayDayKey(null, new Date(2026, 9, 27, 12).getTime()), todayDayKey(new Date(2026, 9, 27, 12).getTime()))
 })
 
-test("接线：页面用快照派生今天；校验失败走 invalid + 错误摘要 + 重试（静态断言）", () => {
+test("wiring: page derives today from snapshot; validation failure uses invalid + error summary + retry", () => {
   const page = fs.readFileSync(new URL("../ui/src/pi/usage/UsageActivityPage.tsx", import.meta.url), "utf8")
-  assert.match(page, /const todayKey = usageTodayDayKey\(snapshot\)/, "今天必须由快照派生")
-  assert.doesNotMatch(page, /todayDayKey\(\)/, "页面不能再直接用查看端浏览器时区")
-  assert.match(page, /invalid: \{ title: "使用活动数据读取失败"/)
-  assert.match(page, /reason === "invalid" && errorSummary/, "降级分支要渲染错误摘要")
-  assert.match(page, /reason === "timeout" \|\| reason === "invalid"/, "invalid 也要有重试入口")
+  assert.match(page, /const todayKey = usageTodayDayKey\(snapshot\)/, "today must derive from snapshot")
+  assert.doesNotMatch(page, /todayDayKey\(\)/, "page must not call viewer browser todayDayKey()")
+  assert.match(page, /invalid: \{ title: t\("Failed to read usage activity data"\)/)
+  assert.match(page, /reason === "invalid" && errorSummary/, "degraded state renders error summary")
+  assert.match(page, /reason === "timeout" \|\| reason === "invalid"/, "invalid provides retry action")
   assert.match(page, /data-pi-usage-error/)
 
   const hook = fs.readFileSync(new URL("../ui/src/pi/usage/useUsage.ts", import.meta.url), "utf8")
-  assert.match(hook, /setReason\("invalid"\)/, "校验失败必须给独立原因，不能写 no_data")
-  assert.doesNotMatch(hook, /setReason\("no_data"\)\s*\n\s*setError\("数据校验失败/, "校验失败不再伪装成没数据")
+  assert.match(hook, /setReason\("invalid"\)/, "validation failure must set invalid, not no_data")
+  assert.doesNotMatch(hook, /setReason\("no_data"\)\s*\n\s*setError\((?:t\()?"Data validation failed/, "validation failure must not pose as empty data")
   assert.match(hook, /usageErrorSummaryOf\(checked\.errors\)/)
   assert.match(hook, /droppedDays > 0 \? usageErrorSummaryOf\(checked\.warnings, checked\.droppedDays\)/)
-  assert.match(hook, /setError\(checked\.droppedDays > 0/, "日级降级要把摘要留给页面诊断")
+  assert.match(hook, /setError\(checked\.droppedDays > 0/, "per-day drop keeps summary for page diagnostics")
 })
 
-test("低危 25 日期校验：2 月 31 日/非闰年 2 月 29 日不再被 Date.parse 归一化后放行", () => {
-  assert.equal(isUsageDateKey("2024-02-29"), true, "闰年 2 月 29 日合法")
+test("low-risk 25 date validation: rejects 2/31 and non-leap 2/29 instead of normalizing via Date.parse", () => {
+  assert.equal(isUsageDateKey("2024-02-29"), true, "leap year 2/29 is valid")
   for (const bad of ["2026-02-29", "2026-02-31", "2026-04-31", "2026-13-01", "2026-00-10", "2026-1-01", "2026-02-31T00:00:00Z"]) {
-    assert.equal(isUsageDateKey(bad), false, `${bad} 必须非法`)
-    assert.equal(isValidDayKey(bad), false, `format.isValidDayKey(${bad}) 必须非法`)
+    assert.equal(isUsageDateKey(bad), false, `${bad} must be invalid`)
+    assert.equal(isValidDayKey(bad), false, `format.isValidDayKey(${bad}) must be invalid`)
   }
-  // 校验层：坏日期只丢该天（日级隔离），不会让整份快照失效或进入后续计算
+  // Validator isolates invalid day without discarding valid snapshot
   const badDay = snapshotOf([usageDay("2026-02-31")])
   badDay.range = { firstDay: "2026-02-28", lastDay: "2026-02-28", days: 1 }
   const checked = validateUsageSnapshot(badDay)
-  assert.equal(checked.ok, true, checked.ok ? "" : checked.errors.join("；"))
+  assert.equal(checked.ok, true, checked.ok ? "" : checked.errors.join("; "))
   assert.equal(checked.droppedDays, 1)
   assert.deepEqual(checked.snapshot.days, [])
   assert.deepEqual(checked.snapshot.range, { firstDay: null, lastDay: null, days: 0 })
-  // range 日期本身非法仍是结构错误（整份拒收）
+  // Invalid range date remains a fatal structural error
   const badRange = snapshotOf([usageDay("2026-03-01")])
   badRange.range.firstDay = "2026-02-31"
   assert.equal(validateUsageSnapshot(badRange).ok, false)
-  // 后续计算不再把 2 月 31 日静默换成 3 月 3 日
+  // Date helpers must not silently roll 2/31 into 3/3
   assert.equal(addDaysToDayKey("2026-02-31", 1), "2026-02-31")
   assert.ok(Number.isNaN(dayKeyDiff("2026-02-31", "2026-03-03")))
   assert.ok(Number.isNaN(weekdayOfDayKey("2026-02-31")))
 })
 
-test("低危 22 回帧设备核对：显式 deviceId 不一致必须拒绝；旧 relay 漏字段按 requestId 兼容", () => {
+test("low-risk 22 response device check: rejects mismatched deviceId; legacy missing deviceId stays compatible", () => {
   assert.equal(usageFrameDeviceMatches({ deviceId: "dev-a" }, "dev-a"), true)
   assert.equal(usageFrameDeviceMatches({ deviceId: " dev-a " }, "dev-a"), true)
-  assert.equal(usageFrameDeviceMatches({ deviceId: "dev-b" }, "dev-a"), false, "回错设备不能展示")
-  assert.equal(usageFrameDeviceMatches({}, "dev-a"), true, "旧 relay 漏 deviceId：保持兼容")
-  assert.equal(usageFrameDeviceMatches({ deviceId: "  " }, "dev-a"), true, "空白等同缺省")
-  assert.equal(usageFrameDeviceMatches({ deviceId: "dev-a" }, "  "), false, "没有请求设备时不匹配")
+  assert.equal(usageFrameDeviceMatches({ deviceId: "dev-b" }, "dev-a"), false, "wrong device must not render")
+  assert.equal(usageFrameDeviceMatches({}, "dev-a"), true, "legacy relay omitting deviceId stays compatible")
+  assert.equal(usageFrameDeviceMatches({ deviceId: "  " }, "dev-a"), true, "blank treated as missing")
+  assert.equal(usageFrameDeviceMatches({ deviceId: "dev-a" }, "  "), false, "missing requested device does not match")
   const hook = fs.readFileSync(new URL("../ui/src/pi/usage/useUsage.ts", import.meta.url), "utf8")
-  assert.match(hook, /usageFrameDeviceMatches\(frame, target\)/, "hook 必须在展示前核对回帧设备")
-  assert.match(hook, /响应设备与请求设备不一致/)
+  assert.match(hook, /usageFrameDeviceMatches\(frame, target\)/, "hook validates response device before displaying")
+  assert.match(hook, /Response device does not match requested device/)
 })
 
-test("低危 23 覆盖/快照时间可见：范围 + 设备时区快照时刻 + 截断/跳过的下限提示", () => {
+test("low-risk 23 coverage/snapshot line: range + device-time snapshot + truncation lower-bound hint", () => {
   const snapshot = snapshotOf([usageDay("2026-10-25"), usageDay("2026-10-26")], Date.UTC(2026, 9, 27, 4, 0, 0), { id: "Asia/Shanghai", offsetMinutes: 480 })
   snapshot.coverage.truncated = true
   snapshot.coverage.skippedFiles = 3
-  assert.equal(snapshotMomentLabel(snapshot), "2026-10-27 12:00", "generatedAt 按设备时区（+480）换算")
+  assert.equal(snapshotMomentLabel(snapshot), "2026-10-27 12:00", "generatedAt converted using device tz (+480)")
   assert.equal(snapshotMomentLabel({ generatedAt: Date.UTC(2026, 9, 28, 2, 0, 0), timezone: { offsetMinutes: -300 } }), "2026-10-27 21:00")
   assert.equal(snapshotMomentLabel(null), null)
   const text = usageCoverageText(snapshot)
-  assert.match(text, /数据覆盖 2026-10-25 ~ 2026-10-26（2 天有记录）/)
-  assert.match(text, /快照 2026-10-27 12:00（设备时间）/)
-  assert.match(text, /扫描已截断/)
-  assert.match(text, /数字可能只是下限/)
+  assert.match(text, /Data coverage: 2026-10-25 ~ 2026-10-26 \(2 days with records\)/)
+  assert.match(text, /Snapshot 2026-10-27 12:00 \(device time\)/)
+  assert.match(text, /Scan truncated/)
+  assert.match(text, /numbers may be lower bounds only/)
   assert.equal(usageCoverageText(null), null)
 
-  // 未来日期混入（低危 26 的可见告警）：范围末日晚于设备今天
+  // Future dates included (low-risk 26 visible warning): range end later than device today
   const future = snapshotOf([usageDay("2026-10-26"), usageDay("2026-10-28")], Date.UTC(2026, 9, 27, 4, 0, 0), { id: "Asia/Shanghai", offsetMinutes: 480 })
-  assert.match(usageCoverageText(future), /数据含晚于设备今天的日期，统计可能偏高/)
+  assert.match(usageCoverageText(future), /Data includes dates later than today on the device; stats may be inflated/)
 
-  // 页面必须把这一行渲染出来（不是只存在 helper 里）
+  // Page renders this line (not just defined in helper)
   const page = fs.readFileSync(new URL("../ui/src/pi/usage/UsageActivityPage.tsx", import.meta.url), "utf8")
   assert.match(page, /usageCoverageText\(snapshot\)/)
   assert.match(page, /data-pi-usage-coverage/)
@@ -222,22 +222,22 @@ test("低危 23 覆盖/快照时间可见：范围 + 设备时区快照时刻 + 
   assert.match(css, /\.pi-usage-root \.pi-usage-coverage/)
 })
 
-test("低危 24 超时口径：viewer 上限由协议 8s 派生（9s），hook 不再等 12s 硬编码", () => {
+test("low-risk 24 timeout: viewer cap derives from 8s protocol (9s), no hardcoded 12s", () => {
   assert.equal(USAGE_REQUEST_TIMEOUT_MS, 8000)
   assert.equal(USAGE_VIEWER_TIMEOUT_MS, USAGE_REQUEST_TIMEOUT_MS + 1000)
   assert.ok(USAGE_VIEWER_TIMEOUT_MS < 12_000)
   const hook = fs.readFileSync(new URL("../ui/src/pi/usage/useUsage.ts", import.meta.url), "utf8")
-  assert.match(hook, /USAGE_VIEWER_TIMEOUT_MS/, "hook 必须用共享超时常量")
-  assert.doesNotMatch(hook, /12_?000/, "hook 不得再出现 12s 硬编码")
-  assert.match(hook, /读取超时（\$\{Math\.round\(USAGE_VIEWER_TIMEOUT_MS \/ 1000\)\} 秒）/)
+  assert.match(hook, /USAGE_VIEWER_TIMEOUT_MS/, "hook must use shared timeout constant")
+  assert.doesNotMatch(hook, /12_?000/, "hook must not hardcode 12s")
+  assert.match(hook, /Read timed out \(\$\{Math\.round\(USAGE_VIEWER_TIMEOUT_MS \/ 1000\)\} seconds\)/)
 })
 
-test("低危 27 未认证不再无限 loading：等待上限到点收口成可重试的 timeout，认证恢复后自动重跑", () => {
+test("low-risk 27 unauthenticated never spins forever: resolves to retryable timeout and reruns after auth", () => {
   const hook = fs.readFileSync(new URL("../ui/src/pi/usage/useUsage.ts", import.meta.url), "utf8")
-  assert.match(hook, /authed === false[\s\S]*?setTimeout\([\s\S]*?USAGE_VIEWER_TIMEOUT_MS[\s\S]*?setLoading\(false\)[\s\S]*?setReason\("timeout"\)/, "未认证分支必须有超时出口")
-  assert.match(hook, /等待 relay 认证超时/)
-  assert.match(hook, /clearTimeout\(authTimer\)/, "认证恢复/卸载要清掉等待定时器")
-  // 页面给 timeout 的重试入口（既有接线，防回退）
+  assert.match(hook, /authed === false[\s\S]*?setTimeout\([\s\S]*?USAGE_VIEWER_TIMEOUT_MS[\s\S]*?setLoading\(false\)[\s\S]*?setReason\("timeout"\)/, "unauth branch has timeout exit")
+  assert.match(hook, /Timed out waiting for relay authentication/)
+  assert.match(hook, /clearTimeout\(authTimer\)/, "clears timer on auth recovery or unmount")
+  // Page offers retry for timeout (existing wiring guard)
   const page = fs.readFileSync(new URL("../ui/src/pi/usage/UsageActivityPage.tsx", import.meta.url), "utf8")
   assert.match(page, /reason === "timeout" \|\| reason === "invalid"/)
 })

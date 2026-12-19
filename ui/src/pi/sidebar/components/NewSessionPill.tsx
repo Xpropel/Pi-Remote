@@ -1,7 +1,8 @@
 import { SendIcon } from "./icons"
+import { t } from "../../../i18n/index.ts"
 
-/** P11-SIDE-04 新会话行（32px、圆角 8、padding 0 10、gap 9）；悬停 / 聚焦时行尾露出快捷键。 */
-export function NewSessionPill({ label = "新会话", shortcut, onClick }: { label?: string; shortcut?: string; onClick?: () => void }) {
+/** P11-SIDE-04 new session row (32px, radius 8, padding 0 10, gap 9); reveals shortcut on hover / focus. */
+export function NewSessionPill({ label = t("New session"), shortcut, onClick }: { label?: string; shortcut?: string; onClick?: () => void }) {
   return (
     <button type="button" className="sb-newpill" data-p11-surface="P11-SIDE-04" onClick={onClick}>
       <SendIcon />

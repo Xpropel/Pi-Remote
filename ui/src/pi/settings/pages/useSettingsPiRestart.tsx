@@ -1,9 +1,9 @@
 /**
- * 设置 › Pi 重启 · React hook 与共享确认弹窗。
+ * Settings > Pi restart -- React hook and shared confirmation dialog.
  *
- * 复用系统操作 `harness_restart` + `get_operation_status` / `get_host_diag` 轮询协议，
- * 在模块级维护按设备隔离的运行状态，确保同一时间各设置入口（左栏、页内提示条、
- * 通用、模型与会话）看到一致的「重启中 / 已生效 / 失败」状态且只跑一条轮询器。
+ * Reuses the system-ops `harness_restart` + `get_operation_status` / `get_host_diag` polling protocol,
+ * keeping per-device state at module scope so all settings entry points (sidebar, inline notes,
+ * general, model & session) see a consistent restarting / succeeded / failed state with a single poller.
  */
 import { useCallback, useEffect, useRef, useState, useSyncExternalStore } from "react"
 import { notifySettingsPiRestarted, useSettingsPendingRestart } from "./settingsWriteHooks.ts"
@@ -23,6 +23,7 @@ import {
   type OperationStatus,
   type OperationStatusBaseline,
 } from "./systemOpsLogic.ts"
+import { t } from "../../../i18n/index.ts"
 
 const POLL_MS = 2000
 const MAX_WAIT_MS = 90_000
@@ -103,7 +104,7 @@ function startPoller({
     setEntry(deviceId, { phase, error, startedAt })
     if (phase === "succeeded") {
       notifySettingsPiRestarted(deviceId, roomId)
-      latestNotify?.("Pi 已重启，已保存的设置已生效")
+      latestNotify?.(t("Pi has restarted. Saved settings are now in effect"))
     } else if (error) {
       latestNotify?.(error, "bad")
     }
@@ -128,14 +129,14 @@ function startPoller({
       try {
         nextStatus = operationStatusReplyOf(await runDevice(deviceId, "get_operation_status"))
       } catch {
-        // 设备重启或短暂离线阶段可能无响应，走下方 host_diag 回退或等下一轮。
+        // Device may be unresponsive during restart or brief disconnect; fall back to host_diag below or retry next tick.
       }
       if (!nextStatus && !cancelled) {
         try {
           const diag = systemOpsDiagOf(await runDevice(deviceId, "get_host_diag"))
           if (diag) nextStatus = diag.operationStatus
         } catch {
-          // 预期中的重启断连窗口，等待下一轮。
+          // Expected restart disconnect window; wait for next tick.
         }
       }
       if (cancelled || !nextStatus) return
@@ -155,7 +156,7 @@ function startPoller({
         return
       }
       if (nextStatus.state === "failed") {
-        finish("failed", nextStatus.error || nextStatus.detail || "重启 Pi 失败")
+        finish("failed", nextStatus.error || nextStatus.detail || t("Failed to restart Pi"))
       }
     } finally {
       inFlight = false
@@ -203,7 +204,7 @@ export function useSettingsPiRestart(
   const entry = entryFor(target.deviceId)
   const [confirmOpen, setConfirmOpen] = useState(false)
 
-  // 一旦在成功之后又有新的未生效写入（pendingRestart 由 false 变成 true），清理上次的「已重启」态。
+  // Clear prior "succeeded" state once another write becomes pending restart (pendingRestart flips false -> true).
   const prevPendingRef = useRef(pendingRestart)
   useEffect(() => {
     if (!prevPendingRef.current && pendingRestart && target.deviceId) {
@@ -225,7 +226,7 @@ export function useSettingsPiRestart(
     const currentTarget = settingsPiRestartTargetOf(currentRelay)
     const deviceId = currentTarget.deviceId
     if (!deviceId || !currentTarget.canRestart || typeof currentRelay?.runDeviceCommand !== "function") {
-      throw new Error(currentTarget.reason || "当前无法重启 Pi")
+      throw new Error(currentTarget.reason || t("Pi cannot be restarted right now"))
     }
     let baseline: OperationStatusBaseline | null = lastHostStatuses.get(deviceId) ?? null
     try {

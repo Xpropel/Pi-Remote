@@ -1,6 +1,6 @@
 /**
- * 设置 › 数据与隐私 · 页面级样式。
- * 危险动作只用状态色 token 调暗红灰，不在页面里写死颜色。
+ * Settings > Data & privacy page-specific styles.
+ * Danger action mixes status token with text token -- no hardcoded colors.
  */
 
 .settings-privacy-danger .settings-row-title {

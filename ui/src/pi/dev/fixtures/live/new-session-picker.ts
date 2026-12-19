@@ -1,11 +1,11 @@
-/** c/new-session-picker：新建会话的目录选择打开：只能选 MacBook Pro 的 projects；「最近」按会话 updatedAt。 */
+/** c/new-session-picker: directory picker for new session is open; only MacBook Pro projects are selectable; "Recent" is ordered by session updatedAt. */
 import { BASE } from "../shared.ts"
 import { MOCK_NOW, type PiLiveFixture } from "../types.ts"
 
 const fixture: PiLiveFixture = {
   id: "new-session-picker",
   now: MOCK_NOW,
-  note: "选择器开着是界面状态。「最近」由容器从 sessionsByDevice 的 updatedAt 排出来，不是 relay 字段。",
+  note: "Picker open state is UI state. \"Recent\" is sorted by the container from sessionsByDevice updatedAt, not a relay field.",
   relay: {
     ...BASE,
     roomId: "",

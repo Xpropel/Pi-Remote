@@ -20,6 +20,7 @@ import { parseContentKeyGrantMsg, parseContentKeyRequestMsg } from "./relayFrame
 import type { Notice, ViewerListWaiter } from "./relayTypes.ts"
 import type { Transcript } from "./transcript.ts"
 import type { ViewerIdentityCore } from "./viewerIdentity.ts"
+import { t } from "../i18n/index.ts"
 
 /** Handle `auth_challenge` during viewer key authentication. */
 export function handleAuthChallengeFrame(args: {
@@ -52,7 +53,7 @@ export function handleAuthChallengeFrame(args: {
       keyAuthBlockedFpRef.current = core.snapshot().keyFp
       syncIdentityState()
     }
-    setAuthError("观看端密钥签名失败，已停止本次密钥登录（不会改用令牌回退）")
+    setAuthError(t("Viewer key signature failed. This key login attempt has been stopped (will not fall back to token)."))
     try {
       ws.close()
     } catch {
@@ -80,7 +81,7 @@ export function handleContentKeyGrantFrame(args: {
     syncIdentityState()
     if (!accepted) return
     drainAllDeferred()
-    setNotice({ text: "已收到账号内容钥（ACK）：本机现在持有内容钥。", tone: "warn" })
+    setNotice({ text: t("Account content key received (ACK): this device now holds the content key."), tone: "warn" })
     const fp = core.ackFpFor(core.accountId())
     if (fp && wsRef.current === ws) sendAckReport(fp)
   })
@@ -131,7 +132,7 @@ export async function fetchHistoryWindow(
     try {
       const data = await runCommand("get_entries", { limit: lim })
       const parsed = parseEntriesResult(data)
-      if (!parsed) throw new RelayError("bad_args", "get_entries 回包形状不对，无法补拉")
+      if (!parsed) throw new RelayError("bad_args", t("get_entries response has an unexpected shape; unable to fetch missing entries"))
       return parsed
     } catch (error) {
       if (errorCode(error) === "payload_too_large" && lim > 64 && tries < 3) {
@@ -151,7 +152,7 @@ export async function discoverHistoryAnchor(args: {
   remember: (page: EntriesResult) => void
 }): Promise<{ cursor: { entryId: string; index: number }; chain: ChainEntry[] } | null> {
   const head = headFingerprints(args.items)
-  if (!head.length) throw new RelayError("bad_args", "当前转录没有可对齐的历史条目")
+  if (!head.length) throw new RelayError("bad_args", t("No historical entries available to align with the current transcript"))
   let limit = HISTORY_DISCOVERY_START
   for (let round = 0; round < 6; round += 1) {
     const page = await args.fetchWindow(limit)
@@ -162,9 +163,9 @@ export async function discoverHistoryAnchor(args: {
     const hit = findAnchor(seg, head)
     if (hit) return { cursor: { entryId: hit.id, index: hit.index }, chain: seg }
     if (windowStartOf(page) <= 0) {
-      throw new RelayError("bad_args", "转录与本机会话条目对不齐（可能刚切换过分支），重开会话后再试")
+      throw new RelayError("bad_args", t("Transcript entries don't align with local session entries (possibly due to a recent branch switch). Reopen the session and try again"))
     }
     limit *= 2
   }
-  throw new RelayError("bad_args", "历史太长，暂时定位不到已加载的开头，重开会话后再试")
+  throw new RelayError("bad_args", t("History is too long to locate the loaded beginning for now. Reopen the session and try again."))
 }

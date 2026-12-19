@@ -1,7 +1,7 @@
-// Pi-Remote 手机端设置 · 独立系统契约测试（纯 Node，无浏览器）。
-// 守卫：13 页 IA / 首页 12 入口 / 单列触控与安全区 / 26 周热力图 / 交互页默认列表与 mobileNav 接线 /
-//       外观四组（无界面风格、内容列宽与字体）/ ○ 本机项持久化 / ◐◌ 只读与设计预留标注 / 浅深同源 token /
-//       桌面外壳未被手机端改动。
+// Pi-Remote mobile settings: standalone system contract test (pure Node, no browser).
+// Guards: 13-page IA / 12 index entries / single-column touch & safe areas / 26-week heatmap / interaction default list & mobileNav wiring /
+//         4 appearance groups (no UI style, width, or font) / local persistence / read-only & reserved markings / shared tokens /
+//         desktop shell untouched by mobile settings.
 import test from "node:test"
 import assert from "node:assert/strict"
 import fs from "node:fs"
@@ -44,7 +44,7 @@ const approvalPage = readMobile("pages/ApprovalPage.tsx")
 const mobileDevicesPage = readMobile("pages/DevicesPage.tsx")
 const mobileAboutPage = readMobile("pages/AboutPage.tsx")
 
-test("13 个界面：首页 + 11 页同名内容 + 交互；顺序 / 文案 / 入口完整", () => {
+test("13 pages: index + 11 desktop-equivalent pages + interaction; order / labels / entries complete", () => {
   assert.deepEqual(
     [...types.MOBILE_SETTINGS_PAGE_IDS],
     [
@@ -65,15 +65,15 @@ test("13 个界面：首页 + 11 页同名内容 + 交互；顺序 / 文案 / �
   )
   assert.equal(types.MOBILE_SETTINGS_PAGE_IDS.length, 13)
   assert.equal(new Set(types.MOBILE_SETTINGS_PAGE_IDS).size, 13)
-  assert.equal(types.MOBILE_SETTINGS_PAGE_LABELS.index, "设置")
-  assert.equal(types.MOBILE_SETTINGS_PAGE_LABELS.interaction, "交互")
+  assert.equal(types.MOBILE_SETTINGS_PAGE_LABELS.index, "Settings")
+  assert.equal(types.MOBILE_SETTINGS_PAGE_LABELS.interaction, "Interaction")
   for (const id of settingsTypes.SETTINGS_PAGE_IDS) {
-    assert.equal(types.MOBILE_SETTINGS_PAGE_LABELS[id], settingsTypes.SETTINGS_PAGE_META[id].label, `${id} 与桌面同名`)
+    assert.equal(types.MOBILE_SETTINGS_PAGE_LABELS[id], settingsTypes.SETTINGS_PAGE_META[id].label, `${id} matches desktop label`)
   }
   assert.equal(types.MOBILE_INDEX_ENTRIES.length, 12)
   assert.equal(new Set(types.MOBILE_INDEX_ENTRIES).size, 12)
   assert.deepEqual([...types.MOBILE_INDEX_ENTRIES].sort(), [...settingsTypes.SETTINGS_PAGE_IDS, "interaction"].sort())
-  assert.equal(types.MOBILE_INDEX_GROUPS[0].label, "移动端")
+  assert.equal(types.MOBILE_INDEX_GROUPS[0].label, "Mobile")
   assert.deepEqual(types.MOBILE_INDEX_GROUPS[0].entries, ["interaction"])
   assert.equal(types.mobilePageIdOf("nope"), "index")
   assert.equal(types.mobilePageIdOf("usage"), "usage")
@@ -82,7 +82,7 @@ test("13 个界面：首页 + 11 页同名内容 + 交互；顺序 / 文案 / �
   assert.equal(types.mobileContentPageOf("general"), "general")
 })
 
-test("手机几何：单列全宽、触控 ≥44、安全区、26 周热力图", () => {
+test("mobile geometry: single-column full width, >=44px touch targets, safe areas, 26-week heatmap", () => {
   assert.deepEqual(types.MOBILE_SETTINGS_METRICS, {
     singleColumn: true,
     touchMin: 44,
@@ -97,26 +97,26 @@ test("手机几何：单列全宽、触控 ≥44、安全区、26 周热力图",
   assert.match(css, /--sm-touch:\s*44px/)
   assert.match(css, /min-height:\s*var\(--sm-touch\)/)
   assert.match(css, /min-height:\s*calc\(var\(--sm-topbar-h\) \+ env\(safe-area-inset-top/)
-  // 分段控件：命中区 44，视觉内胆仍按设计（透明 border + 负 margin，不抬高整条控件的节奏）。
+  // Segmented control: 44px hit target with transparent border + negative margin to keep visual height compact.
   assert.match(
     css,
     /\[data-pi-settings-mobile\] \.sm-segment \{[\s\S]*?min-height:\s*var\(--sm-touch\)[\s\S]*?margin-block:\s*-3px[\s\S]*?border:\s*3px solid transparent/,
-    ".sm-segment 命中区必须补到 44",
+    ".sm-segment hit target must reach 44px",
   )
   assert.match(
     css,
     /\.sm-segmented--compact \.sm-segment \{[\s\S]*?min-height:\s*var\(--sm-touch\)/,
-    "compact 分段控件命中区也必须 44",
+    "compact segmented control hit target must also reach 44px",
   )
   assert.match(css, /env\(safe-area-inset-bottom/)
   assert.match(css, /max-width:\s*none/)
-  assert.equal(types.MOBILE_SETTINGS_COPY.heatmapWeeksNote, "按屏幕宽度显示近 26 周")
+  assert.equal(types.MOBILE_SETTINGS_COPY.heatmapWeeksNote, "Show the last 26 weeks, depending on screen width")
   assert.match(usagePage, /heatmapWeekDates\(todayKey,\s*26\)|MOBILE_SETTINGS_METRICS\.heatmapWeeks/)
-  assert.doesNotMatch(usagePage, /sm-heat-foot/, "手机端使用活动已移除热力图底部说明废话")
-  assert.ok(!/52\s*\*\s*7|52 周/.test(usagePage), "手机端不画 52 周")
+  assert.doesNotMatch(usagePage, /sm-heat-foot/, "heatmap footer note removed on mobile usage")
+  assert.ok(!/52\s*\*\s*7|52 weeks/i.test(usagePage), "mobile never draws 52 weeks")
 })
 
-test("26 周日历：26 列 × 7 行、周日开头、含今天与未来格", () => {
+test("26-week calendar: 26x7 grid starting Sunday, includes today and rest of week", () => {
   const weeks = model.heatmapWeekDates("2026-10-27", 26)
   assert.equal(weeks.length, 26)
   assert.equal(weeks.every((week) => week.length === 7), true)
@@ -130,13 +130,13 @@ test("26 周日历：26 列 × 7 行、周日开头、含今天与未来格", ()
   assert.equal(days[days.length - 1], "2026-10-31")
   assert.equal(model.addDayKeys("2026-02-28", 1), "2026-03-01")
   assert.equal(model.weekdayOf("2026-02-31"), Number.NaN)
-  assert.equal(model.heatmapWeekDates("bad-date").length, 26, "坏锚点回落今天，不崩")
+  assert.equal(model.heatmapWeekDates("bad-date").length, 26, "invalid anchor falls back to today without crashing")
 })
 
-test("主机清单解析：供应商 / MCP / 命令（仅手动调用）/ get_settings 宽容读取", () => {
+test("host manifest parsing: providers / MCP / manual-only commands / permissive get_settings", () => {
   assert.equal(model.authSourceLabelOf("models_json_key"), "models.json")
-  assert.equal(model.authSourceLabelOf("environment"), "环境变量")
-  assert.equal(model.authSourceLabelOf("api_key"), "api_key", "没见过的来源原样显示，不编")
+  assert.equal(model.authSourceLabelOf("environment"), "Environment variables")
+  assert.equal(model.authSourceLabelOf("api_key"), "api_key", "unknown source displayed verbatim")
   assert.deepEqual(model.providersOf({ providers: [{ id: "stepfun", displayName: "StepFun", configured: true, models: 2, authSource: "api_key" }] }), [
     { id: "stepfun", name: "StepFun", connected: true, configured: true, models: 2, authSource: "api_key" },
   ])
@@ -150,13 +150,13 @@ test("主机清单解析：供应商 / MCP / 命令（仅手动调用）/ get_se
   const commands = model.commandsOf(
     {
       commands: [
-        { name: "review", description: "审查", source: "skill", sourceInfo: { disableModelInvocation: true } },
-        { name: "summarize", description: "总结", source: "prompt" },
+        { name: "review", description: "Review", source: "skill", sourceInfo: { disableModelInvocation: true } },
+        { name: "summarize", description: "Summarize", source: "prompt" },
       ],
     },
     "skill",
   )
-  assert.deepEqual(commands, [{ name: "review", description: "审查", source: "skill", manualOnly: true }])
+  assert.deepEqual(commands, [{ name: "review", description: "Review", source: "skill", manualOnly: true }])
   assert.equal(model.commandsOf({ commands: [{ name: "review", source: "prompt" }] }, "prompt").length, 1)
   const settings = model.hostSettingsOf({ settings: { compaction: { enabled: false }, enableSkillCommands: true } })
   assert.equal(model.settingBool(settings, ["compaction.enabled"], true), false)
@@ -173,10 +173,10 @@ test("主机清单解析：供应商 / MCP / 命令（仅手动调用）/ get_se
   assert.equal(model.availableModelCountOf({ models: [{}, {}] }), 2)
   assert.equal(model.availableModelCountOf(null), 0)
   assert.equal(model.cacheSizeLabel(2048), "2 KB")
-  assert.equal(model.connectionLabel({ authed: true, browserOnline: true }), "已连接")
+  assert.equal(model.connectionLabel({ authed: true, browserOnline: true }), "Connected")
 })
 
-test("13 页均有导出与外壳挂载；首页 → 内容页 / 内容页 → 首页 / 退出回原会话", () => {
+test("all 13 pages exported and mounted in shell; index <-> content <-> exit to session", () => {
   const pageFiles = {
     GeneralPage: "general",
     ModelPage: "model",
@@ -193,9 +193,9 @@ test("13 页均有导出与外壳挂载；首页 → 内容页 / 内容页 → �
   }
   for (const [component, id] of Object.entries(pageFiles)) {
     const source = readMobile(`pages/${component}.tsx`)
-    assert.match(source, new RegExp(`export function ${component}\\(`), `${component} 缺导出`)
-    assert.ok(source.includes(id), `${component} 缺页 id`)
-    assert.ok(shell.includes(component), `外壳未挂载 ${component}`)
+    assert.match(source, new RegExp(`export function ${component}\\(`), `${component} missing export`)
+    assert.ok(source.includes(id), `${component} missing page id`)
+    assert.ok(shell.includes(component), `shell missing ${component}`)
   }
   assert.ok(shell.includes("MobileIndexPage"))
   assert.ok(indexPage.includes("MOBILE_INDEX_GROUPS"))
@@ -212,7 +212,7 @@ test("13 页均有导出与外壳挂载；首页 → 内容页 / 内容页 → �
   assert.match(shell, /useSettingsLocalState/)
 })
 
-test("交互页：默认列表式、接 ui.prefs.mobileNav、即时写宿主偏好、文案逐字", () => {
+test("interaction page: defaults to list, binds ui.prefs.mobileNav, writes host pref immediately", () => {
   assert.equal(types.MOBILE_NAV_DEFAULT, "list")
   assert.deepEqual([...types.MOBILE_NAV_MODES], ["list", "drawer"])
   assert.match(interactionPage, /p\.ui\.prefs\.mobileNav/)
@@ -224,61 +224,58 @@ test("交互页：默认列表式、接 ui.prefs.mobileNav、即时写宿主偏�
   assert.match(interactionPage, /role="radiogroup"/)
 })
 
-test("外观：四组、去掉界面风格 / 内容列宽 / 字体 / 密度，明暗 / 字号 / 动态效果即时持久化", () => {
+test("appearance page: 4 groups, no UI style/width/font/density, immediate theme/accent/size/motion persistence", () => {
   const groups = appearancePage.match(/<MobileGroup/g) ?? []
-  assert.equal(groups.length, 4, "手机外观只保留四组")
-  assert.doesNotMatch(appearanceCode, /界面风格|appearanceStyle|setUiVariant|IDENTITY_ACCENT|onPreviewStyle/, "界面风格选择已移除")
-  assert.equal((appearancePage.match(/<MobileGroup label="明暗"/g) ?? []).length, 1)
-  assert.equal((appearancePage.match(/<MobileGroup label="强调色"/g) ?? []).length, 1)
-  assert.equal((appearancePage.match(/<MobileGroup label="字号"/g) ?? []).length, 1)
-  assert.equal((appearancePage.match(/<MobileGroup label="动态效果"/g) ?? []).length, 1)
-  assert.doesNotMatch(appearanceCode, /内容列宽|界面字体|等宽字体|uiFont|monoFont|contentWidth/)
+  assert.equal(groups.length, 4, "mobile appearance keeps exactly 4 groups")
+  assert.doesNotMatch(appearanceCode, /appearanceStyle|setUiVariant|IDENTITY_ACCENT|onPreviewStyle/, "UI style picker removed")
+  assert.equal((appearancePage.match(/<MobileGroup label=\{t\("Light \/ dark"\)\}/g) ?? []).length, 1)
+  assert.equal((appearancePage.match(/<MobileGroup label=\{t\("Accent color"\)\}/g) ?? []).length, 1)
+  assert.equal((appearancePage.match(/<MobileGroup label=\{t\("Font size"\)\}/g) ?? []).length, 1)
+  assert.equal((appearancePage.match(/<MobileGroup label=\{t\("Animations"\)\}/g) ?? []).length, 1)
+  assert.doesNotMatch(appearanceCode, /uiFont|monoFont|contentWidth/)
   for (const key of ["fontSize", "reducedMotion"]) {
-    assert.ok(appearancePage.includes(`setPref("${key}"`), `外观缺 ${key} 的即时写入`)
+    assert.ok(appearancePage.includes(`setPref("${key}"`), `appearance missing immediate write for ${key}`)
   }
   assert.match(appearancePage, /const themePref = p\.ui\.prefs\.theme/)
   assert.match(appearancePage, /value=\{themePref\}/)
   assert.match(appearancePage, /setPref\("appearanceTheme"/)
-  assert.match(appearancePage, /p\.act\.setPref\("theme"/, "明暗立即换宿主主题")
-  assert.match(appearancePage, /act\.setPref\("accent", accent\)/, "强调色即时写本机偏好")
+  assert.match(appearancePage, /p\.act\.setPref\("theme"/, "theme switches host immediately")
+  assert.match(appearancePage, /act\.setPref\("accent", accent\)/, "accent writes local pref immediately")
   assert.ok(appearancePage.includes("SETTINGS_ACCENTS"))
   assert.ok(appearancePage.includes("ACCENT_SWATCH"))
   assert.ok(appearancePage.includes("onPreviewTheme"))
 })
 
-test("○ 本机项即时持久化；◐ / ◌ 只读与标注；● 接真实 relay / 主机能力", () => {
-  // 隐私模式与宿主消费的其它本机偏好一样，直接写 prefs.privacyMode（不是 settings_set）。
-  assert.match(privacyPage, /<MobileSwitchRow[\s\S]*?title="隐私模式"[\s\S]*?checked=\{prefs\.privacyMode\}/)
+test("local items persist immediately; no dead bridge/reserved markings; real relay/host wiring", () => {
+  // Privacy mode writes prefs.privacyMode locally (never settings_set).
+  assert.match(privacyPage, /<MobileSwitchRow[\s\S]*?title=\{t\("Privacy mode"\)\}[\s\S]*?checked=\{prefs\.privacyMode\}/)
   assert.match(privacyPage, /act\.setPref\("privacyMode"/)
-  assert.match(privacyPage, /仅本机显示脱敏，不改设备数据/)
-  assert.doesNotMatch(privacyPage, /隐私模式（设计预留）|status="reserved"/)
-  assert.doesNotMatch(privacyPage, /writer\.save\("privacyMode"/, "隐私模式不得走 settings_set 写桥")
-  // ○：通用 / 通知 / 快捷键 / 隐私 / 外观 / 设备 / 使用活动都走 act.setPref。
+  assert.match(privacyPage, /Redacts display on this device only; does not modify device data/)
+  assert.doesNotMatch(privacyPage, /status="reserved"/)
+  assert.doesNotMatch(privacyPage, /writer\.save\("privacyMode"/, "privacy mode must not go through settings_set")
+  // Local writes across pages.
   const setPrefCount = (mobileText.match(/act\.setPref\(/g) ?? []).length
-  assert.ok(setPrefCount >= 20, `本机项写入过少：${setPrefCount}`)
+  assert.ok(setPrefCount >= 20, `too few local pref writes: ${setPrefCount}`)
   for (const source of [generalPage, privacyPage, usagePage, appearancePage]) {
-    assert.ok(source.includes("act.setPref("), "本地页必须即时写偏好")
+    assert.ok(source.includes("act.setPref("), "local page must write prefs directly")
   }
-  // 存储契约仍由共享 model 提供（本机 localStorage）。
   assert.equal(settingsModel.SETTINGS_STORAGE_KEY, "pi_remote_pi_settings_v2")
 
-  // ◐ / ◌：已移除死掉的「设计预留」开关（审批联网/搜索与设备常驻托盘）。
   assert.equal((mobileText.match(/status="bridge"/g) ?? []).length, 0)
   assert.equal((mobileText.match(/status="reserved"/g) ?? []).length, 0)
   assert.match(readMobile("atoms.tsx"), /SettingsStatusBadge/)
   assert.ok(mobileText.includes("settingsItemInert"))
   assert.ok(mobileText.includes("inert={inert"))
 
-  // settings_set 写桥：五个内容页都接 useSettingsWriter，值从 get_settings 读，不写本机偏好。
+  // settings_set write bridge: all 5 host pages use useSettingsWriter / useSettingsDocument.
   for (const page of ["GeneralPage.tsx", "ModelPage.tsx", "PrivacyPage.tsx", "ExtensionsPage.tsx", "ApprovalPage.tsx"]) {
     const source = readMobile(`pages/${page}`)
-    assert.ok(source.includes("useSettingsWriter"), `${page} 缺 settings_set 写桥`)
-    assert.ok(source.includes("useSettingsDocument"), `${page} 值必须从 get_settings 读`)
-    assert.ok(source.includes("MobileSettingsWriteNote"), `${page} 缺保存 / 失败提示`)
+    assert.ok(source.includes("useSettingsWriter"), `${page} missing useSettingsWriter`)
+    assert.ok(source.includes("useSettingsDocument"), `${page} missing useSettingsDocument`)
+    assert.ok(source.includes("MobileSettingsWriteNote"), `${page} missing write note`)
     assert.doesNotMatch(source, /setPref\("(steeringMode|followUpMode|enableInstallTelemetry|enableSkillCommands|defaultProjectTrust|defaultModel|defaultThinkingLevel|hideThinkingBlock|compaction)/)
   }
 
-  // ●：真实 relay / 命令。
   assert.ok(readMobile("pages/GeneralPage.tsx").includes("relay.serverName"))
   assert.ok(readMobile("pages/GeneralPage.tsx").includes("act.openPairing"))
   assert.match(generalPage, /useSettingsPrefs\(p\)/)
@@ -287,18 +284,18 @@ test("○ 本机项即时持久化；◐ / ◌ 只读与标注；● 接真实 r
   assert.match(generalPage, /writeConversation\(\{ dialogRemote: checked \}\)/)
   assert.match(generalPage, /writeConversation\(\{ approvalGate: checked \}\)/)
   assert.match(generalPage, /writeConversation\(\{ approvalGateTier: value \}\)/)
-  assert.doesNotMatch(generalPage, /麦克风|断线后自动重连/)
+  assert.doesNotMatch(generalPage, /microphone|auto-reconnect/i)
   assert.ok(readMobile("pages/DevicesPage.tsx").includes("relay.devices"))
   assert.ok(readMobile("pages/ApprovalPage.tsx").includes("set_active_tools"))
   assert.ok(readMobile("pages/ApprovalPage.tsx").includes("get_active_tools"))
-  assert.match(approvalPage, /需先在「设备」启用浏览器身份/)
-  assert.doesNotMatch(approvalPage, /需先在「通用」启用浏览器身份/)
+  assert.match(approvalPage, /Enable browser identity in “Devices”/)
+  assert.doesNotMatch(approvalPage, /Enable browser identity in “General”/)
   assert.ok(readMobile("pages/ModelPage.tsx").includes("get_provider_auth"))
   assert.ok(readMobile("pages/ExtensionsPage.tsx").includes("get_mcp_servers"))
   assert.ok(usagePage.includes("useUsageActivity"))
   assert.ok(readMobile("pages/AboutPage.tsx").includes("serverDisplayName"))
   assert.match(mobileAboutPage, /OPEN_SOURCE_LICENSES/)
-  assert.doesNotMatch(mobileAboutPage, /本仓库为个人项目|仅供本人使用/)
+  assert.doesNotMatch(mobileAboutPage, /personal project|for personal use only/i)
   assert.ok(readMobile("pages/PrivacyPage.tsx").includes("buildDataExport"))
   assert.match(privacyPage, /runCommand\("export_session"\)/)
   assert.ok(readMobile("pages/PrivacyPage.tsx").includes("parseSettingsImport"))
@@ -306,36 +303,40 @@ test("○ 本机项即时持久化；◐ / ◌ 只读与标注；● 接真实 r
   assert.ok(readMobile("pages/PrivacyPage.tsx").includes("clearCacheStorage"))
 })
 
-test("手机数据真实性：模型 / 扩展 / 审批不再用设计示例兜底，模型刷新接真命令", () => {
-  // 模型：默认模型只认 get_settings（经 useSettingsDocument）；供应商/模型新增编辑接真实弹窗与配置命令
+test("mobile data authenticity: model / extensions / approval drop fake fallbacks and refresh via real RPC", () => {
   assert.match(modelPage, /useSettingsDocument/)
   assert.match(modelPage, /get_models_config/)
   assert.match(modelPage, /get_available_models/)
   assert.match(modelPage, /modelsQuery\.reload/)
-  assert.doesNotMatch(modelPage, /重新向设备读取模型清单/, "空闲刷新模型清单说明已精简移除")
+  assert.doesNotMatch(modelPage, /Re-read model list from device/i, "idle refresh copy trimmed")
   assert.match(modelPage, /setLastModels\(\{ key: targetKey, data: modelsQuery\.data \}\)/)
   assert.match(modelPage, /ProviderConfigModal/)
   assert.match(modelPage, /ModelConfigModal/)
-  assert.match(modelPage, /仍显示上次读取的清单/)
+  assert.match(modelPage, /still showing the last retrieved list/)
   assert.match(modelPage, /disabled=\{!ready \|\| modelsLoading\}/)
   assert.doesNotMatch(modelPage.replace(/\/\*[\s\S]*?\*\//g, ""), /relay\.modelMeta|relay\.thinkingLevel|claude-sonnet-4-5/)
   assert.doesNotMatch(modelPage.replace(/\/\*[\s\S]*?\*\//g, ""), /fallbackModel|currentThinking/)
 
-  // 扩展：主机无回包时显示空态 / 连接提示，不列固定技能 / MCP / 模板
   assert.doesNotMatch(mobileText, /SKILL_FALLBACK|MCP_FALLBACK|PROMPT_FALLBACK/)
-  for (const text of ["连接主机后显示技能清单", "连接主机后显示 MCP 服务器", "连接主机后显示提示词模板", "尚未发现技能", "尚未配置 MCP 服务器", "尚未发现提示词模板"]) {
-    assert.ok(extensionsPage.includes(text), `扩展页缺空态文案：${text}`)
+  for (const text of [
+    "Show skills list after connecting to host",
+    "MCP servers are shown after connecting to a host",
+    "Show prompt templates after connecting to host",
+    "No skills found yet",
+    "No MCP servers configured",
+    "No prompt templates found",
+  ]) {
+    assert.ok(extensionsPage.includes(text), `extensions page missing empty copy: ${text}`)
   }
 
-  // 审批：没有工具表时不摆 8 个设计示例工具；未打开会话且可写时改默认可用工具 defaultTools
   assert.doesNotMatch(mobileText, /FALLBACK_TOOLS|FALLBACK_ACTIVE/)
-  assert.match(approvalPage, /连接主机后显示可用工具/)
-  assert.match(approvalPage, /可用工具读取失败/)
+  assert.match(approvalPage, /Available tools will appear after connecting to a host/)
+  assert.match(approvalPage, /Failed to load available tools/)
   assert.match(approvalPage, /hostRows\.length > 0 && roomReady/)
   assert.match(approvalPage, /approvalDefaultToolRowsOf/)
 })
 
-test("手机设备 / 关于：延迟、测试连接、默认设备、pi 版本、诊断导出、检查更新", () => {
+test("mobile devices / about: latency, test connection, default device, pi version, diagnostics export, update check", () => {
   assert.match(mobileDevicesPage, /deviceLatencyTextOf\(device\.latencyMs\)/)
   assert.match(mobileDevicesPage, /DEVICE_RTT_SCOPE/)
   assert.match(mobileDevicesPage, /deviceRoundTripTextOf/)
@@ -343,12 +344,12 @@ test("手机设备 / 关于：延迟、测试连接、默认设备、pi 版本�
   assert.match(mobileDevicesPage, /runCommand\("get_state"\)/)
   assert.match(mobileDevicesPage, /defaultDeviceId/)
   assert.match(mobileDevicesPage, /act\.setPref\("defaultDeviceId"/)
-  assert.match(mobileDevicesPage, /默认设备/)
+  assert.match(mobileDevicesPage, /Default device/)
   assert.match(mobileDevicesPage, /device\.bridgeOnline === false \? "waiting" : "online"/)
   assert.match(mobileDevicesPage, /!selected && canRevoke\(device\)/)
-  assert.match(mobileDevicesPage, /再点一次移除/)
+  assert.match(mobileDevicesPage, /Click again to remove/)
   assert.match(mobileDevicesPage, /relay\.revokeDevice/)
-  assert.doesNotMatch(mobileDevicesPage, /data-sources?|暂无数据源或接口/)
+  assert.doesNotMatch(mobileDevicesPage, /data-sources?/)
 
   assert.match(mobileAboutPage, /get_host_diag/)
   assert.match(mobileAboutPage, /normalizeHostDiag/)
@@ -358,71 +359,62 @@ test("手机设备 / 关于：延迟、测试连接、默认设备、pi 版本�
   assert.match(mobileAboutPage, /CLIENT_VERSION/)
 })
 
-test("样式作用域 / 浅深 token / display 字体范围 / 无旧偏好键与窗口控制", () => {
-  // 所有规则都在 [data-pi-settings-mobile] 下；正文单列，不出现 260/692 桌面几何。
-  assert.doesNotMatch(css, /(^|\n)\.sm-[a-z-]+\s*\{/, "存在未作用域化的 .sm- 规则")
+test("style scoping / light-dark tokens / display font scope / no legacy pref keys or window controls", () => {
+  assert.doesNotMatch(css, /(^|\n)\.sm-[a-z-]+\s*\{/, "unscoped .sm- rule found")
   assert.ok(!css.includes("--st-rail-w"))
   assert.ok(!css.includes("--st-content-w"))
   assert.match(css, /--st-font-display/)
-  assert.equal((css.match(/var\(--st-font-display\)/g) ?? []).length, 2, "display 字体只给顶栏标题与分组标题")
+  assert.equal((css.match(/var\(--st-font-display\)/g) ?? []).length, 2, "display font reserved for top bar title and group headers")
   assert.match(css, /--st-font-sans/)
-  // 颜色只用 token；唯一例外是使用活动的陶土色。
   const colors = css.match(/#[0-9a-fA-F]{3,8}\b|rgba?\([^)]*\)/g) ?? []
-  assert.deepEqual(colors, ["#d97757"], "mobile.css 只允许设计册的陶土色")
+  assert.deepEqual(colors, ["#d97757"], "mobile.css allows only the terracotta usage accent")
   assert.match(tokensImported(), /\.\/tokens\.css|\.\.\/tokens\.css/)
-  assert.ok(fs.existsSync(path.join(ROOT, `ui/src/pi/settings/tokens.css`)), "浅深 token 与桌面同源")
-  assert.ok(css.includes("var(--st-"), "应消费 --st-*")
-  assert.doesNotMatch(mobileText, /pi_remote_pi_prefs|PI_PREFS_KEY/, "手机端设置不得读写旧偏好键")
-  assert.doesNotMatch(mobileText, /traffic[-_ ]?light|红绿灯|window-controls?/i)
+  assert.ok(fs.existsSync(path.join(ROOT, `ui/src/pi/settings/tokens.css`)), "shares tokens.css with desktop")
+  assert.ok(css.includes("var(--st-"), "must consume --st-*")
+  assert.doesNotMatch(mobileText, /pi_remote_pi_prefs|PI_PREFS_KEY/, "mobile settings must not touch legacy pref key")
+  assert.doesNotMatch(mobileText, /traffic[-_ ]?light|window-controls?/i)
 })
 
 function tokensImported() {
   return shell
 }
 
-test("设备页有观看端身份入口（C-D2）：与桌面共用身份桥 / 状态口径 / 备份模块", () => {
+test("mobile devices page mounts viewer identity (C-D2), sharing bridge / state model / backup with desktop", () => {
   const section = readMobile("pages/IdentitySection.tsx")
-  // 设备页在「我的设备」之后挂载，与桌面设备页同一位置。
   assert.match(mobileDevicesPage, /import \{ MobileIdentitySection \} from "\.\/IdentitySection\.tsx"/)
   assert.match(mobileDevicesPage, /<MobileIdentitySection \/>/)
   assert.ok(
-    mobileDevicesPage.indexOf("<MobileIdentitySection />") > mobileDevicesPage.indexOf('label="我的设备"'),
-    "身份区应在设备名册之后",
+    mobileDevicesPage.indexOf("<MobileIdentitySection />") > mobileDevicesPage.indexOf('label={t("My devices")}'),
+    "identity section mounts after device list",
   )
 
-  // 同一接缝：身份桥是设置面到身份核心的唯一入口；本区不得直碰核心 / IndexedDB / 密钥生成。
   assert.match(section, /loadIdentityBridge/)
   assert.match(section, /from "\.\.\/\.\.\/pages\/identityApi\.ts"/)
   assert.doesNotMatch(section, /@\/relay\/viewerIdentity|createViewerIdentityCore|indexedDB|generateKeyPair/)
 
-  // 同一状态口径：状态由共享 identityLogic 塑形，五态与桌面逐一对应。
   assert.match(section, /identityStateViewOf\(await active\.getState\(\)\)/)
   for (const phase of ["none", "not-registered", "waiting-ack", "ready"]) {
-    assert.ok(section.includes(`"${phase}"`), `身份区缺状态 ${phase}`)
+    assert.ok(section.includes(`"${phase}"`), `identity section missing phase ${phase}`)
   }
   assert.match(section, /data-sm-identity=\{phase\}/)
-  // 未启用：启用入口 + 必读警告 + 理解勾选后才可确认（与桌面同一启用纪律）。
-  assert.match(section, /启用观看端身份/)
+  assert.match(section, /Enable viewer identity/)
   assert.match(section, /IDENTITY_UNRECOVERABLE_WARNING/)
   assert.match(section, /disabled=\{!enableAcked \|\| busy !== null\}/)
   assert.match(section, /await bridge\.enable\(\)/)
-  // 已启用态的细节与桌面同口径：双指纹、备份状态、登记失败与等钥文案都走共享文案函数。
   assert.match(section, /formatFingerprintText\(view\?\.keyFp\)/)
   assert.match(section, /formatFingerprintText\(view\?\.ackFp\)/)
   assert.match(section, /backupStatusTextOf/)
   assert.match(section, /registrationErrorTextOf\(view\)/)
   assert.match(section, /IDENTITY_WAITING_ACK_TEXT/)
-  // 恢复动作齐全：重新登记 / 忘记本机身份都经桥，不另开通道。
-  assert.match(section, /重新登记/)
-  assert.match(section, /忘记本机身份/)
+  assert.match(section, /Register again/)
+  assert.match(section, /Forget local identity/)
   assert.match(section, /bridge\?\.forget/)
   assert.match(section, /await bridge\.forget\(\)/)
-  // 身份信号变化时重读（启用会重连密钥登录、ACK 可能迟到送达），与桌面同一纪律。
   assert.match(section, /identitySignal/)
   assert.match(section, /p\.relay\.viewerIdentity/)
 })
 
-test("设备页身份区：口令备份导出 / 导入与观看端名册同桌面共用模块", () => {
+test("mobile identity section: passphrase backup export/import and viewer roster share desktop modules", () => {
   const section = readMobile("pages/IdentitySection.tsx")
   assert.match(section, /from "\.\.\/\.\.\/pages\/identityBackup\.ts"/)
   assert.match(section, /createIdentityBackup/)
@@ -431,31 +423,28 @@ test("设备页身份区：口令备份导出 / 导入与观看端名册同桌�
   assert.match(section, /await bridge\.importAck\(opened\.ack\)/)
   assert.match(section, /downloadTextFile/)
   assert.match(section, /type="file"/)
-  // 名册：共享塑形 + 自身行标记 + 撤销经桥。
   assert.match(section, /authorizedViewerRowsOf/)
   assert.match(section, /isSelfViewerRow/)
-  assert.match(section, /当前浏览器/)
+  assert.match(section, /Current browser/)
   assert.match(section, /data-sm-viewer=\{row\.viewerId\}/)
   assert.match(section, /await bridge\.revokeViewer\(revokeTarget\.viewerId\)/)
-  // 面板挂点齐备（自动化与真机点检共用）。
   for (const panel of ["enable", "forget", "export", "import", "revoke"]) {
-    assert.ok(section.includes(`data-sm-identity-panel="${panel}"`), `身份区缺面板 ${panel}`)
+    assert.ok(section.includes(`data-sm-identity-panel="${panel}"`), `identity section missing panel ${panel}`)
   }
-  // 样式：身份类名都在作用域内定义。
   for (const cls of [".sm-identity-block", ".sm-identity-fp", ".sm-identity-panel", ".sm-identity-input", ".sm-identity-check"]) {
-    assert.ok(css.includes(`[data-pi-settings-mobile] ${cls}`), `mobile.css 缺 ${cls} 的作用域规则`)
+    assert.ok(css.includes(`[data-pi-settings-mobile] ${cls}`), `mobile.css missing scoped rule for ${cls}`)
   }
 })
 
-test("桌面外壳未被手机端改动（手机端只落 settings/mobile/**）", () => {
+test("desktop shell untouched by mobile settings (scoped under settings/mobile/**)", () => {
   const desktopShell = read("ui/src/pi/settings/SettingsPage.tsx")
   assert.ok(desktopShell.includes("settings-rail"))
   assert.ok(desktopShell.includes("SETTINGS_PAGES.map"))
   assert.ok(!desktopShell.includes("MobileSettingsPage"))
   assert.ok(!desktopShell.includes("settings-mobile"))
-  assert.ok(!read("ui/src/pi/settings/index.ts").includes("MobileSettingsPage"), "桌面包不混入手机端入口")
-  assert.ok(!shell.includes("../SettingsPage"), "手机外壳不反向依赖桌面外壳")
-  assert.ok(!shell.includes("../pages/"), "手机外壳不依赖桌面页面")
+  assert.ok(!read("ui/src/pi/settings/index.ts").includes("MobileSettingsPage"), "desktop barrel omits mobile entry")
+  assert.ok(!shell.includes("../SettingsPage"), "mobile shell does not depend on desktop shell")
+  assert.ok(!shell.includes("../pages/"), "mobile shell does not depend on desktop pages")
   assert.equal(fs.existsSync(path.join(MOBILE_DIR, "index.ts")), true)
   const barrel = readMobile("index.ts")
   assert.match(barrel, /export \{ MobileSettingsPage, MobileSettingsPage as default \}/)

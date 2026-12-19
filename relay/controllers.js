@@ -1,17 +1,19 @@
 "use strict";
 /**
- * relay/controllers.js —— 远程控制端（Pi 远程方：Web / 手机 / 平板 / 原生 App）在线名册与部署访问源。
+ * relay/controllers.js -- Online roster and deployment access origins for remote controllers (Web / Phone / Tablet / native App).
  *
- * 职责（v2.2.2）：
- *   1. 从 auth 握手的 `client` 字段与 HTTP `User-Agent` 归一化每个在线 viewer 连接的控制端画像
- *      （category: web | phone | tablet；appKind: web | android_app | ios_app | pwa；platform / browser / label），
- *      绝不暴露 IP、原始 User-Agent、viewerToken 或 adminToken。
- *   2. 汇总当前在线控制端列表与分类计数 `{ total, web, phone, tablet }`，按接收连接标出 `self: true/false`。
- *   3. 汇总部署端的可达访问地址（`publicUrl`：配置项/实时 Cloudflare 随机隧道/本机存活隧道记录；
- *      `lanUrls`：本机局域网 IPv4 候选，自动过滤 198.18.0.0/15 代理 TUN 假 IP 与回环地址），
- *      供网页/App「设备 › 远程控制设备 › 添加控制设备」生成可跨设备扫码加入的二维码。
+ * Responsibilities (v2.2.2):
+ *   1. Normalize each online viewer connection's controller profile from the auth handshake `client`
+ *      field and HTTP `User-Agent` (category: web | phone | tablet; appKind: web | android_app | ios_app | pwa;
+ *      platform / browser / label), never exposing IP, raw User-Agent, viewerToken, or adminToken.
+ *   2. Aggregate the current online controller list and category counts `{ total, web, phone, tablet }`,
+ *      marking `self: true/false` per recipient socket.
+ *   3. Aggregate reachable deployment origins (`publicUrl`: configured / live Cloudflare ephemeral tunnel /
+ *      local active tunnel state file; `lanUrls`: local IPv4 candidates excluding 198.18.0.0/15 proxy TUN
+ *      fake IPs and loopback) for the Devices > Remote Controllers > Add Controller QR code.
  *
- * 本模块完全自包含于 `relay/`，不依赖 `deploy/`，云服务器只部署 `relay/*.js` 亦可直接运行。
+ * Self-contained under `relay/` with no dependency on `deploy/`, so cloud deployments shipping only
+ * `relay/*.js` work out of the box.
  */
 const fs = require("node:fs");
 const os = require("node:os");
@@ -33,7 +35,7 @@ function cleanShortText(raw, maxLen = 48) {
   return raw.replace(/[\u0000-\u001f\u007f]/g, "").trim().slice(0, maxLen);
 }
 
-/** 规范化公开/局域网访问基址：只允许 http/https，补齐末尾斜杠并剔除 query/hash。 */
+/** Normalize public/LAN access origins: http/https only, ensure trailing slash, strip query/hash. */
 function normalizeAccessOrigin(raw) {
   const trimmed = cleanShortText(raw, 256);
   if (!trimmed) return "";
@@ -49,7 +51,7 @@ function normalizeAccessOrigin(raw) {
   return `${parsed.protocol}//${parsed.host}${cleanPath}`;
 }
 
-/** 从 HTTP User-Agent 解析控制端分类、系统与浏览器（旧客户端不传扩展 client 字段时的服务端兜底）。 */
+/** Parse controller category, OS, and browser from HTTP User-Agent (server fallback for older clients omitting `client`). */
 function parseControllerFromUa(userAgent) {
   const ua = String(userAgent || "");
   let category = "web";
@@ -91,9 +93,9 @@ function platformDisplayName(platform, category) {
   if (platform === "linux") return "Linux";
   if (platform === "ipados") return "iPad";
   if (platform === "ios") return category === "tablet" ? "iPad" : "iPhone";
-  if (platform === "android") return category === "tablet" ? "Android 平板" : "Android 手机";
-  if (category === "phone") return "手机";
-  if (category === "tablet") return "平板";
+  if (platform === "android") return category === "tablet" ? "Android Tablet" : "Android Phone";
+  if (category === "phone") return "Phone";
+  if (category === "tablet") return "Tablet";
   return "Web";
 }
 
@@ -118,16 +120,16 @@ function normalizeDeclaredPlatform(raw) {
 
 function defaultControllerLabel({ category, appKind, platform, browser }) {
   if (appKind === "ios_app") return category === "tablet" ? "iPad · iOS App" : "iPhone · iOS App";
-  if (appKind === "android_app") return category === "tablet" ? "Android 平板 · App" : "Android 手机 · App";
+  if (appKind === "android_app") return category === "tablet" ? "Android Tablet · App" : "Android Phone · App";
   const plat = platformDisplayName(platform, category);
   if (appKind === "pwa") return `${plat} · PWA`;
   if (browser && browser !== "Browser" && browser !== plat) return `${plat} · ${browser}`;
-  return plat === "Web" ? "Web 浏览器" : `${plat} · Web`;
+  return plat === "Web" ? "Web Browser" : `${plat} · Web`;
 }
 
 /**
- * 结合客户端握手 `client` 字段与 HTTP `User-Agent`，生成单条在线控制端元数据。
- * 只保留展示必需的白名单字段，不保存 IP 或完整 UA 字符串。
+ * Combine the handshake `client` object and HTTP `User-Agent` to build a single controller entry.
+ * Keeps only whitelisted display fields; never stores IPs or raw UA strings.
  */
 function createControllerMeta(clientHello, userAgent, options = {}) {
   const fromUa = parseControllerFromUa(userAgent);
@@ -157,7 +159,7 @@ function createControllerMeta(clientHello, userAgent, options = {}) {
   return { id, instanceId, category, appKind, platform, browser, label, version, connectedAt };
 }
 
-/** 生成当前在线控制端快照与分类汇总；为每条接收连接标出 `self`。 */
+/** Build the current online controllers snapshot and category counts, flagging `self` per recipient socket. */
 function buildControllersSnapshot(viewers, selfSocket) {
   const items = [];
   const counts = { total: 0, web: 0, phone: 0, tablet: 0 };
@@ -201,7 +203,7 @@ function pidAlive(pid) {
   }
 }
 
-/** 探测本机免服务器模式 `attach --tunnel` 正在运行的临时随机域名（验证 PID 存活）。 */
+/** Probe the active ephemeral tunnel URL for local serverless `attach --tunnel` mode (verifying PID liveness). */
 function readActiveLocalTunnelUrl(viewerPort, deps = {}) {
   const env = deps.env || process.env;
   const agentDir = String((env && env.PI_CODING_AGENT_DIR) || "").trim() || path.join(os.homedir(), ".pi", "agent");
@@ -218,7 +220,7 @@ function readActiveLocalTunnelUrl(viewerPort, deps = {}) {
   }
 }
 
-/** 探测本机可用局域网 IPv4 地址，排除回环、link-local 与代理 TUN 假 IP（198.18.0.0/15），物理网卡优先。 */
+/** Probe usable local LAN IPv4 addresses, excluding loopback, link-local, and proxy TUN fake IPs (198.18.0.0/15); physical interfaces rank first. */
 function detectLanUrls(viewerPort, deps = {}) {
   const port = Number(viewerPort) || 7002;
   let interfaces = {};
@@ -251,7 +253,7 @@ function detectLanUrls(viewerPort, deps = {}) {
   return candidates.slice(0, 5).map((c) => `http://${c.addr}:${port}/`);
 }
 
-/** 汇总部署端当前可达的访问源（公网/临时随机域名 + 局域网地址），供「添加控制设备」生成二维码。 */
+/** Aggregate reachable deployment access origins (public/tunnel URL + LAN URLs) for the Add Controller QR code. */
 function resolveDeploymentAccess(config, relayContext, deps = {}) {
   const viewerPort = Number(deps.viewerPort || (relayContext && relayContext.viewerPort) || (config && config.viewerPort)) || 7002;
   const livePublic = normalizeAccessOrigin(relayContext && relayContext.publicUrl);
@@ -263,7 +265,7 @@ function resolveDeploymentAccess(config, relayContext, deps = {}) {
   return { publicUrl, lanUrls, viewerPort, serverName };
 }
 
-/** 合并同 tick 多次连接变更，向声明 `viewer.controllers` 或订阅过名册的控制端广播最新列表。 */
+/** Coalesce multiple connection changes in the same tick and broadcast the latest roster to controllers declaring `viewer.controllers` or subscribed. */
 function createControllersBroadcaster(rooms, config, relayContext, deps = {}) {
   let scheduled = false;
   return function broadcastControllers() {

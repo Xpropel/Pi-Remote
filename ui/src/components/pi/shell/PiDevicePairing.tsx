@@ -6,26 +6,27 @@ import { Check, KeyRound } from "@/components/kit/icons"
 import { PiButton, PiCopyField, PiPlatformIcon, piAgo, piClock, piDuration, type PiDevice } from "@/components/pi/shared"
 import { A_PAIR_HINT, aFormatPairCode, aPairCommands } from "./pairing"
 import { ASectionLabel, ATextButton, ATokenInput } from "./parts"
+import { t, tpl } from "../../../i18n/index.ts"
 
-/** 已登记设备的第二行灰字（照 relay/devices.ts deviceAuthState 的口径） */
+/** Muted second line for registered devices (matches relay/devices.ts deviceAuthState) */
 export function aDeviceRosterText(device: PiDevice, now: number): string {
   return aDeviceRosterParts(device, now).join(" · ")
 }
 
-/** 同上，分段返回：手机上按段折行（不在「允许目录」中间断开） */
+/** Same content split into segments so mobile wraps at segment boundaries (never mid-label) */
 export function aDeviceRosterParts(device: PiDevice, now: number): string[] {
   const parts: string[] = []
   if (device.online) {
-    parts.push("在线")
-    if (device.auth === "token") parts.push("设备令牌")
-    else if (device.auth === "legacy") parts.push("旧令牌连接")
-    if (device.windowExpiresAt) parts.push(`窗口剩余 ${piDuration(device.windowExpiresAt - now)}`)
+    parts.push(t("Online"))
+    if (device.auth === "token") parts.push(t("Device token"))
+    else if (device.auth === "legacy") parts.push(t("Legacy token connection"))
+    if (device.windowExpiresAt) parts.push(tpl`${piDuration(device.windowExpiresAt - now)} remaining in window`)
   } else {
     const ago = piAgo(device.lastAttachAt, now)
-    parts.push(ago ? `未连接 · ${ago}在线` : "未连接")
-    parts.push(device.paired ? "已配对" : "未配对")
+    parts.push(ago ? tpl`Disconnected · ${ago} online` : t("Not connected"))
+    parts.push(device.paired ? t("Paired") : t("Not paired"))
   }
-  parts.push(`${device.projects.length} 个允许目录`)
+  parts.push(tpl`${device.projects.length} allowed directories`)
   return parts
 }
 
@@ -38,65 +39,65 @@ function Section({ title, children, phone, className }: { title: ReactNode; chil
   )
 }
 
-/** P5：管理员令牌一段（可交互）。不传 = 画廊口径"已保存在这个浏览器 · 更换" */
+/** P5: admin token section (interactive). Defaults to gallery copy "Saved in this browser · Change" */
 export interface PiPairingAdmin {
-  /** 已保存（adminTokenReady）：显示"已保存在这个浏览器 · 更换" */
+  /** Saved (adminTokenReady): shows "Saved in this browser · Change" */
   saved: boolean
-  /** 正在输入（没保存过，或点了"更换"） */
+  /** Currently editing (not saved yet, or user clicked "Change") */
   editing: boolean
   value: string
   onChange: (value: string) => void
   onEdit: () => void
   onSave: () => void
-  /** 改到一半不改了（只在已保存时有） */
+  /** Cancel editing (present only when a token is already saved) */
   onCancel?: () => void
-  /** 只保存在本机浏览器的说明（ADMIN_TOKEN_COPY.hint）；没保存时后接"需要管理员令牌…" */
+  /** Browser-only storage note (ADMIN_TOKEN_COPY.hint); followed by "Admin token required..." when unset */
   hint: string
   required: string
 }
 
-/** P5：配对码一段（可交互）。不传 = 画廊口径（码有效、等新设备） */
+/** P5: pairing code section (interactive). Defaults to gallery copy (active code, waiting for device) */
 export interface PiPairingFlow {
   creating: boolean
-  /** 生成配对码之后新配上的设备名（newlyPaired）：换成"✓ <名字> 已配对"和重启提示 */
+  /** Name of device newly paired after generating this code (newlyPaired): switches to "✓ <name> paired" and restart hint */
   pairedName?: string | null
-  /** 配对成功后的说明（relay/devices.ts COPY.pairDone） */
+  /** Post-pairing message (relay/devices.ts COPY.pairDone) */
   pairedHint: string
-  /** 配对码过期的说明（COPY.pairExpired） */
+  /** Expired pairing code message (COPY.pairExpired) */
   expiredText: string
-  /** 生成 / 重新生成 / 再添加一台 */
+  /** Generate / Regenerate / Add another */
   onGenerate: () => void
-  /** 生成 / 撤销失败的红字（adminTokenErrorText 的结果） */
+  /** Red error text for generate / revoke failures (result of adminTokenErrorText) */
   error?: string | null
 }
 
-/** P5：撤销（可交互）。不传 = 每台设备行尾都有红字"撤销"（画廊口径） */
+/** P5: revoke controls (interactive). Defaults to gallery copy (red "Revoke" on every device row) */
 export interface PiPairingRevoke {
-  /** 第一次点过、等确认的设备 */
+  /** Device armed after first click, awaiting confirmation */
   armedId: string | null
-  /** 正在撤销的设备 */
+  /** Device currently being revoked */
   busyId: string | null
-  /** canRevoke(device) 为 false 的不出按钮（未登记设备、没有令牌可作废） */
+  /** Hide button when canRevoke(device) is false (unregistered legacy device, no token to revoke) */
   canRevoke: (device: PiDevice) => boolean
-  /** 没有管理员令牌：按钮禁用 */
+  /** No admin token: disable button */
   disabled: boolean
-  /** 点"撤销"：第一次武装，第二次真的撤 */
+  /** Click "Revoke": first click arms, second click executes revoke */
   onRevoke: (device: PiDevice) => void
-  /** 武装时行下的说明（COPY.revokeExplain） */
+  /** Inline hint below armed row (COPY.revokeExplain) */
   explain: string
 }
 
 export interface PiDevicePairingProps {
   variant: "desktop" | "phone"
   devices: PiDevice[]
-  /** pair_create 回包：8 位码 + 到期时刻；null = 还没生成（P5：出"生成配对码"） */
+  /** pair_create reply: 8-char code + expiry timestamp; null = not generated yet (P5: show "Generate pairing code") */
   pair: { code: string; expiresAt: number } | null
   now: number
-  /** 当前选中的命令页签 */
+  /** Currently selected command tab */
   commandPlatform?: "unix" | "windows"
-  /** P4（可交互，放进可交互 PiDialog 时）：切换命令页签。不传 = 静态（点页签不变） */
+  /** P4 (interactive inside interactive PiDialog): switch command tab. Omit for static mode */
   onCommandPlatformChange?: (platform: "unix" | "windows") => void
-  /** P5（PairingContainer）：三段的可交互态，见上面三个类型 */
+  /** P5 (PairingContainer): interactive state for all three sections above */
   admin?: PiPairingAdmin
   flow?: PiPairingFlow
   revoke?: PiPairingRevoke
@@ -104,11 +105,11 @@ export interface PiDevicePairingProps {
 }
 
 /**
- * 设备与配对（design C05；compose from kit: PaneTabBar（命令切换）、Spinner；+ PiCopyField、PiPlatformIcon、文字按钮）。
- * 放进 PiDialog（桌面 560 / 手机全高 sheet）。管理员令牌行 → 配对码（等宽大字 + 倒计时 + 重新生成）→ 命令页签 + 复制框
- * → 等新设备出现 → 已登记的设备（撤销红字，两步确认）。推断：Cursor 没有对应界面。
- * P5：admin / flow / revoke 三组 prop 接上真实动作（PairingContainer）：令牌为空时输入框 + 禁用、未生成 / 过期 / 配对成功、撤销武装。
- * 都不传时就是画廊屏的样子（L1 不变）。管理员令牌只在输入框里，不进日志。
+ * Devices & Pairing (design C05; compose from kit: PaneTabBar (command switch), Spinner; + PiCopyField, PiPlatformIcon, text buttons).
+ * Rendered inside PiDialog (desktop 560 / mobile full-height sheet). Admin token row -> pairing code (large mono + countdown + regenerate) -> command tabs + copy field
+ * -> waiting for new device -> registered devices (red revoke with two-step confirm). Inferred: no Cursor equivalent.
+ * P5: admin / flow / revoke props wire live actions (PairingContainer): input when empty, ungenerated / expired / paired states, revoke arming.
+ * Omitting them renders the gallery frame (L1 unchanged). Admin token stays in the input only and is never logged.
  */
 export function PiDevicePairing({
   variant,
@@ -126,12 +127,12 @@ export function PiDevicePairing({
   const adminReady = admin ? admin.saved && !admin.editing : true
   const expired = !!pair && pair.expiresAt - now <= 0
   const activeStep = flow?.pairedName ? 3 : pair && !expired ? 2 : adminReady ? 1 : 0
-  const stepItems = ["验证令牌", "生成配对码", "电脑端配对"]
+  const stepItems = [t("Verify token"), t("Generate pairing code"), t("Pair host")]
   return (
     <div data-pi-device-pairing="" className={cn("flex flex-col", className)}>
       {/* 3-step visual Step Indicator for device pairing flow */}
       <ol
-        aria-label="配对步骤"
+        aria-label={t("Pairing steps")}
         data-pi-step-indicator=""
         className="m-0 mb-3 flex list-none items-center gap-1.5 rounded-[12px] bg-(--cw-chip-bg)/70 px-3 py-2 p-0"
       >
@@ -165,69 +166,62 @@ export function PiDevicePairing({
           )
         })}
       </ol>
-      <Section title="管理员令牌" phone={phone} className="pt-0">
+      <Section title={t("Admin token")} phone={phone} className="pt-0">
         {admin && (admin.editing || !admin.saved) ? (
           <div data-pi-admin-token="" className="flex flex-col gap-1.5">
             <div className="flex min-w-0 items-center gap-2">
               <ATokenInput
-                label="管理员令牌"
-                placeholder="输入管理员令牌"
+                label={t("Admin token")}
+                placeholder={t("Enter admin token")}
                 value={admin.value}
                 onValueChange={admin.onChange}
-                revealLabel="显示令牌"
-                hideLabel="隐藏令牌"
+                revealLabel={t("Show token")}
+                hideLabel={t("Hide token")}
                 autoComplete="off"
                 scale={phone ? "lg" : "md"}
                 className="min-w-0 flex-1"
               />
-              <ATextButton tone="link" touch={phone} disabled={!admin.value.trim()} onClick={admin.onSave}>
-                保存
-              </ATextButton>
+              <ATextButton tone="link" touch={phone} disabled={!admin.value.trim()} onClick={admin.onSave}>{t("Save")}</ATextButton>
               {admin.saved && admin.onCancel ? (
-                <ATextButton touch={phone} onClick={admin.onCancel}>
-                  取消
-                </ATextButton>
+                <ATextButton touch={phone} onClick={admin.onCancel}>{t("Cancel")}</ATextButton>
               ) : null}
             </div>
             <p className="m-0 text-(length:--cw-text-sm) leading-(--cw-leading-sm) text-(--cw-pi-text-secondary)">
               {admin.hint}
-              {admin.saved ? "" : `${admin.required}。`}
+              {admin.saved ? "" : tpl`${admin.required}.`}
             </p>
           </div>
         ) : (
           <div className={cn("flex min-w-0 items-center gap-2 text-(length:--cw-text-md) text-(--cw-text-2)", phone && "min-h-11")}>
             <KeyRound aria-hidden size={phone ? 18 : 14} strokeWidth={1.5} className="shrink-0 text-(--cw-text-3)" />
-            <span className="min-w-0 truncate">已保存在这个浏览器</span>
+            <span className="min-w-0 truncate">{t("Saved in this browser")}</span>
             <span aria-hidden className="text-(--cw-text-4)">·</span>
-            <ATextButton tone="link" touch={phone} className="-ml-1" onClick={admin?.onEdit}>
-              更换
-            </ATextButton>
+            <ATextButton tone="link" touch={phone} className="-ml-1" onClick={admin?.onEdit}>{t("Change")}</ATextButton>
           </div>
         )}
       </Section>
       <div aria-hidden className="h-px bg-(--cw-divider-soft)" />
-      <Section title="配对新设备" phone={phone}>
+      <Section title={t("Pair a new device")} phone={phone}>
         {flow?.pairedName ? (
           <div data-pi-pair-done="" role="status" className="flex flex-col gap-1">
             <div className="flex items-center gap-1.5 text-(length:--cw-text-md) font-medium text-(--cw-text)">
               <Check aria-hidden size={phone ? 18 : 16} strokeWidth={2} className="text-(--cw-blue)" />
-              {flow.pairedName} 已配对
-            </div>
+              {flow.pairedName}{t(" Paired")}</div>
             <p className="m-0 text-(length:--cw-text-sm) leading-(--cw-leading-sm) text-(--cw-pi-text-secondary)">{flow.pairedHint}</p>
             <ATextButton tone="link" touch={phone} disabled={!adminReady || flow.creating} className="-ml-1.5 self-start" onClick={flow.onGenerate}>
-              {flow.creating ? "正在生成…" : "再添加一台"}
+              {flow.creating ? t("Generating…") : t("Add another")}
             </ATextButton>
           </div>
         ) : !pair ? (
           <div data-pi-pair-idle="" className="flex flex-col items-start gap-2">
-            <p className="m-0 text-(length:--cw-text-md) leading-[19px] text-(--cw-text-2)">先在这里生成一次性配对码，再到要添加的电脑上运行配对命令。</p>
+            <p className="m-0 text-(length:--cw-text-md) leading-[19px] text-(--cw-text-2)">{t("Generate a one-time pairing code here, then run the pairing command on the computer you want to add.")}</p>
             <PiButton variant={variant} disabled={!adminReady || !!flow?.creating} onClick={flow?.onGenerate}>
-              {flow?.creating ? "正在生成…" : "生成配对码"}
+              {flow?.creating ? t("Generating…") : t("Generate pairing code")}
             </PiButton>
           </div>
         ) : (
           <>
-            {/* 桌面：码 · 倒计时 · 重新生成 一行；手机放不下三段：4+4 分格字块独立一行，倒计时与「重新生成」在下一行 */}
+            {/* Desktop: code · countdown · regenerate on one row; mobile wraps into 4+4 code blocks above countdown and "Regenerate" */}
             <div className={cn(phone ? "flex flex-col gap-2" : "flex flex-wrap items-center gap-x-3 gap-y-1.5")}>
               <code
                 data-pi-pair-code=""
@@ -258,24 +252,22 @@ export function PiDevicePairing({
                   )}
               </code>
               <div className={phone ? "-mt-0.5 flex items-center gap-2" : "contents"}>
-                {/* 倒计时不进 live region（每秒变，design §4.7：倒计时不播报） */}
+                {/* Keep countdown outside live region (ticks every second; design §4.7 forbids announcing countdowns) */}
                 <span className={cn("text-(length:--cw-text-md) tabular-nums", expired ? "text-(--cw-pi-error)" : "text-(--cw-pi-text-secondary)")}>
-                  {expired && flow ? flow.expiredText : `${piClock(pair.expiresAt - now)} 后过期`}
+                  {expired && flow ? flow.expiredText : tpl`Expires in ${piClock(pair.expiresAt - now)}`}
                 </span>
                 <ATextButton tone="link" touch={phone} className="-ml-1.5" disabled={flow ? !adminReady || flow.creating : undefined} onClick={flow?.onGenerate}>
-                  {flow?.creating ? "正在生成…" : "重新生成"}
+                  {flow?.creating ? t("Generating…") : t("Regenerate")}
                 </ATextButton>
               </div>
             </div>
             {expired && flow ? null : (
               <>
                 <p className="mt-1 mb-3 text-(length:--cw-text-sm) leading-(--cw-leading-sm) text-(--cw-pi-text-secondary)">{A_PAIR_HINT}</p>
-                <ASectionLabel className="mb-1.5">在要添加的电脑上运行</ASectionLabel>
+                <ASectionLabel className="mb-1.5">{t("Run on the computer you want to add")}</ASectionLabel>
                 <PairCommands phone={phone} code={pair.code} platform={commandPlatform} onCommandPlatformChange={onCommandPlatformChange} />
                 <div className="mt-3 flex items-center gap-2 text-(length:--cw-text-md) text-(--cw-pi-text-secondary)">
-                  <PiSpinner size={phone ? 14 : 12} tone="muted" label="等新设备出现" />
-                  等新设备出现…
-                </div>
+                  <PiSpinner size={phone ? 14 : 12} tone="muted" label={t("Wait for the new device to appear")} />{t("Waiting for the new device to appear…")}</div>
               </>
             )}
           </>
@@ -287,7 +279,7 @@ export function PiDevicePairing({
         ) : null}
       </Section>
       <div aria-hidden className="h-px bg-(--cw-divider-soft)" />
-      <Section title={`已登记的设备 ${devices.length}`} phone={phone} className="pb-0">
+      <Section title={tpl`Registered devices ${devices.length}`} phone={phone} className="pb-0">
         <ul className="m-0 flex list-none flex-col p-0">
           {devices.map((device) => {
             const armed = revoke?.armedId === device.id
@@ -297,7 +289,7 @@ export function PiDevicePairing({
                   <PiPlatformIcon platform={device.platform} size={phone ? 20 : 16} className="text-(--cw-icon-fg)" />
                   <span className="flex min-w-0 flex-1 flex-col">
                     <span className="truncate text-(length:--cw-text-md) leading-(--cw-leading-tight) text-(--cw-text)">{device.name}</span>
-                    {/* 手机上状态行可折成两行（窗口剩余、允许目录数都要看得到），桌面一行截断 */}
+                    {/* Allow status line to wrap to two lines on mobile (window remaining + allowed dirs); truncate to one line on desktop */}
                     <span
                       className={cn(
                         "text-(length:--cw-text-sm) leading-(--cw-leading-sm) text-(--cw-pi-text-secondary)",
@@ -324,7 +316,7 @@ export function PiDevicePairing({
                       disabled={revoke ? revoke.disabled || (revoke.busyId != null && revoke.busyId !== device.id) : undefined}
                       onClick={revoke ? () => revoke.onRevoke(device) : undefined}
                     >
-                      {revoke?.busyId === device.id ? "撤销中…" : armed ? "再点一次撤销" : "撤销"}
+                      {revoke?.busyId === device.id ? t("Revoking…") : armed ? t("Click revoke again") : t("Revoke")}
                     </ATextButton>
                   ) : null}
                 </div>
@@ -340,7 +332,7 @@ export function PiDevicePairing({
   )
 }
 
-/** 命令页签 + 复制框（macOS / Linux 用 attach.sh，Windows 用 attach.cjs；同 relay/devices.ts pairCommands） */
+/** Command tabs + copy field (macOS / Linux use attach.sh, Windows uses attach.cjs; matches relay/devices.ts pairCommands) */
 function PairCommands({
   phone,
   code,

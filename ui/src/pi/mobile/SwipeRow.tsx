@@ -1,14 +1,15 @@
 import { useEffect, useRef, useState, type PointerEvent as ReactPointerEvent } from "react"
 import { PI_SIDEBAR_COPY, type PiSidebarSession } from "../sidebar/types.ts"
 import { IconArchive, IconDot, IconPin, IconUnarchive } from "./icons"
+import { t, tpl } from "../../i18n/index.ts"
 
 const SWIPE_WIDTH = 148
 const OPEN = -SWIPE_WIDTH
 const LONG_PRESS_MS = 480
 
 /**
- * P11-MOB-07/08 列表会话行（60 两行）+ 左滑操作层（148 = 两钮各 74×60）。
- * 数据/动作来自 PiSidebarData/Actions；pin/archive 由宿主 action 处理（arch storage 本机状态）。
+ * P11-MOB-07/08 session list row (60px two-line) + left-swipe action tray (148 = two buttons, 74x60 each).
+ * Data/actions come from PiSidebarData/Actions; pin/archive handled by host action (local arch storage state).
  */
 export function SwipeRow({
   session,
@@ -30,8 +31,8 @@ export function SwipeRow({
   const clickSuppress = useRef(false)
   const open = offset <= OPEN / 2
   const tone = session.status.tone
-  const pinLabel = session.pinned ? "取消置顶" : "置顶"
-  const archiveLabel = session.archived ? "取消归档" : "归档"
+  const pinLabel = session.pinned ? t("Unpin") : t("Pin")
+  const archiveLabel = session.archived ? t("Unarchive") : t("Archive")
 
   useEffect(() => () => {
     if (longPress.current != null) window.clearTimeout(longPress.current)
@@ -70,7 +71,7 @@ export function SwipeRow({
         <button
           type="button"
           className="pm-swipe-btn pm-swipe-pin"
-          aria-label={`${pinLabel}：${session.title}`}
+          aria-label={tpl`${pinLabel}: ${session.title}`}
           title={PI_SIDEBAR_COPY.pinTitle}
           tabIndex={open ? 0 : -1}
           onClick={() => {
@@ -84,7 +85,7 @@ export function SwipeRow({
         <button
           type="button"
           className="pm-swipe-btn pm-swipe-archive"
-          aria-label={`${archiveLabel}：${session.title}`}
+          aria-label={tpl`${archiveLabel}: ${session.title}`}
           title={PI_SIDEBAR_COPY.archiveTitle}
           tabIndex={open ? 0 : -1}
           onClick={() => {
@@ -147,7 +148,7 @@ export function SwipeRow({
         }}
         role="button"
         tabIndex={0}
-        aria-label={`${session.title}${session.dateTimeLabel ? ` · ${session.dateTimeLabel}` : ""}${session.summary ? `：${session.summary}` : ""}`}
+        aria-label={`${session.title}${session.dateTimeLabel ? ` · ${session.dateTimeLabel}` : ""}${session.summary ? tpl`: ${session.summary}` : ""}`}
         onKeyDown={(event) => {
           if (event.key === "Enter" || event.key === " ") {
             event.preventDefault()

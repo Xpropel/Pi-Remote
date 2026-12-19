@@ -8,29 +8,30 @@ import { filterMentions, mentionDir, mentionLabel } from "./options"
 import type { SlashGroup } from "./types"
 import { C_SECONDARY, menuRowH, rowText, type CVariant } from "./styles"
 import { mentionRowId, slashRowId, type ComposerAssist } from "./useComposerAssist"
+import { translate as __piT } from "../../../i18n/index.ts"
 
-/* ------------------------------------------------------------------ 基座 */
+/* ------------------------------------------------------------------ Base */
 
 export interface PiComposerMenuProps extends ComponentProps<"div"> {
   variant: CVariant
-  /** 菜单头一行灰字（@ 菜单的说明） */
+  /** Single muted header line (description for @ menu) */
   header?: ReactNode
-  /** 脚注一行灰字 */
+  /** Single muted footer line */
   footer?: ReactNode
-  /** 列表区最高（CSS px）：桌面 360，手机键盘开着时按可视视口限 ≈ 300 */
+  /** Max list height (CSS px): 360 on desktop, capped ~300 on mobile while keyboard is open */
   maxHeight?: number
 }
 
 /**
- * composer 上沿的浮动菜单（/、@、+ 共用的基座）：kit MenuSurface 白卡 + 分组小标题 + 行。
- * 宽度由外层给（/ 和 @ = composer 宽；+ = 280）。列表区超出 maxHeight 时在卡内滚动。
- * P4：放在 PiMenu 里（+ 菜单）时 MenuSurface 就是 Radix 下拉菜单的内容（usePiMenuSurface），其余（/、@、静态态）是 static。
- * compose from kit: MenuSurface, MenuLabel, MenuSeparator；行是自己排的两段文字（命令名黑 + 说明灰）。
+ * Floating menu anchored above the composer (shared base for /, @, +): kit MenuSurface card + group labels + rows.
+ * Width is set by caller (/ and @ = composer width; + = 280). Scrolls internally beyond maxHeight.
+ * P4: inside PiMenu (+ menu), MenuSurface is the Radix dropdown Content (usePiMenuSurface); otherwise (/, @, static) it is static.
+ * compose from kit: MenuSurface, MenuLabel, MenuSeparator; rows lay out command name (primary) + description (muted).
  */
 export function PiComposerMenu({ variant, header, footer, maxHeight, className, children, ...rest }: PiComposerMenuProps) {
   const phone = variant === "phone"
   const surface = usePiMenuSurface()
-  // role=listbox（/、@ 菜单，R2-C-m2）：listbox 里只放 group / option，头尾灰字改作 aria-describedby 的说明
+  // role=listbox (/, @ menus, R2-C-m2): keep only group/option inside listbox; wire header/footer muted text via aria-describedby
   const listbox = rest.role === "listbox"
   const base = useId()
   const headerId = `${base}-header`
@@ -91,18 +92,18 @@ export interface PiMenuRowProps extends Omit<ComponentProps<"div">, "children"> 
   icon?: ReactNode
   name: ReactNode
   desc?: ReactNode
-  /** desc 放第二行（+ 菜单、手机目录行） */
+  /** Place desc on a second line (+ menu, mobile folder rows) */
   twoLine?: boolean
   trailing?: ReactNode
   highlighted?: boolean
   disabled?: boolean
-  /** 主文字等宽（命令名不用等宽；路径用） */
+  /** Monospace primary text (not for command names; used for paths) */
   mono?: boolean
 }
 
 /**
- * 菜单行：图标 + 主文字（黑）+ 说明（灰，同行或第二行）+ 行尾。桌面行高 32、手机 48。
- * P4：作为 Radix Item 的子元素（asChild）时 Radix 写 data-highlighted（键盘 / 指针选中），同一个底色。
+ * Menu row: icon + primary text + description (inline or second line) + trailing slot. Row height 32 desktop, 48 mobile.
+ * P4: when rendered as Radix Item child (asChild), Radix sets data-highlighted (keyboard/pointer selection) using the same fill.
  */
 export function PiMenuRow({ variant, icon, name, desc, twoLine, trailing, highlighted, disabled, mono, className, ...rest }: PiMenuRowProps) {
   const t = rowText(variant)
@@ -155,25 +156,25 @@ export function PiMenuRow({ variant, icon, name, desc, twoLine, trailing, highli
 
 function GroupTitle({ variant, children }: { variant: CVariant; children: ReactNode }) {
   return (
-    // 组名要读（§4.6，R2-C-m1）：菜单底 --cw-surface 上 secondary 浅 / 深都 ≥ 4.5。组名由 role=group 的 aria-label 读出，这里对读屏隐藏
+    // Group label contrast (§4.6, R2-C-m1): secondary on --cw-surface is >= 4.5 in both light/dark. Announced by role=group aria-label, hidden from SR here
     <MenuLabel aria-hidden className={cn(C_SECONDARY, variant === "phone" ? "h-8 px-3 text-[13px]" : "h-7 px-2")}>
       {children}
     </MenuLabel>
   )
 }
 
-/** 可交互的 listbox 行（/、@ 菜单）：指针移过 = 选中行跟着走；按下不抢输入框的焦点；点 = 选中 */
+/** Interactive listbox row (/, @ menus): pointer move tracks active row; mousedown keeps input focus; click selects */
 interface ListboxRowHandlers {
-  /** 可交互：选中行（扁平下标）。不给 = 静态态（选中行是第一行 / activeKey） */
+  /** Interactive: active row flat index. Omit for static mode (active row is first / activeKey) */
   activeIndex?: number
   onActiveChange?: (index: number) => void
   onPick?: (index: number) => void
   /**
-   * aria-activedescendant 写在哪：self（默认，静态态）= listbox 自己；input = 宿主输入框
-   * （可交互时焦点留在输入框，design §4.7 焦点表"斜杠 / @ 菜单"），listbox 不再写也不可聚焦
+   * Where aria-activedescendant lives: self (default, static) = listbox itself; input = host input
+   * (keeps focus on the input when interactive per design §4.7 focus table "slash / @ menu"), listbox becomes unfocusable.
    */
   activeHost?: "self" | "input"
-  /** 行 id 的前缀（输入框的 aria-activedescendant 要指向行 id 时由宿主给；不给时用自己的 useId） */
+  /** Row id prefix (provided by host when input aria-activedescendant references row ids; otherwise uses own useId) */
   listId?: string
 }
 
@@ -188,24 +189,24 @@ function rowHandlers(h: ListboxRowHandlers, index: number) {
   }
 }
 
-/* ------------------------------------------------------------- 斜杠命令 */
+/* ------------------------------------------------------------- Slash commands */
 
 export interface PiSlashMenuProps extends Omit<PiComposerMenuProps, "children">, ListboxRowHandlers {
-  /** 空查询浏览分组（常用 / 内置 / 本机资源；产品里由 slashParse.ts groupSlashBrowse 给）；组名为空串 = 平铺（前缀过滤的结果） */
+  /** Browse groups for empty query (Frequent / Built-in / Local resources from slashParse.ts groupSlashBrowse); empty group name = flat prefix-filtered list */
   groups: SlashGroup[]
-  /** 选中行的 key（默认第一行；静态态用） */
+  /** Active row key (defaults to first row; used in static mode) */
   activeKey?: string
 }
 
 /**
- * 斜杠命令菜单（E09）：空查询分组浏览 常用 / 内置 / 本机资源，第一行选中；有查询时平铺（不分组），没有匹配写"没有这个命令"。
- * 分组与排序照 ui/src/chat/slashParse.ts groupSlashBrowse（常用按 slashUsage 计数取行）。
+ * Slash command menu (E09): empty query shows Frequent / Built-in / Local groups with row 0 active; non-empty query renders flat list, or "No matching command".
+ * Grouping and sorting follow ui/src/chat/slashParse.ts groupSlashBrowse (Frequent ordered by slashUsage counts).
  */
 export function PiSlashMenu({ variant, groups, activeKey, activeIndex, onActiveChange, onPick, activeHost = "self", listId, ...rest }: PiSlashMenuProps) {
   const handlers: ListboxRowHandlers = { activeIndex, onActiveChange, onPick }
   const flat = groups.flatMap((g) => g.rows)
   const first = activeIndex !== undefined ? flat[activeIndex]?.key : (activeKey ?? groups[0]?.rows[0]?.key)
-  // §4.7：↑↓ 选中行用 aria-activedescendant 标出（静态态写在菜单上；可交互时写在输入框上，见 activeHost）
+  // §4.7: announce ↑↓ selection via aria-activedescendant (on menu when static; on input when interactive, see activeHost)
   const auto = useId()
   const base = listId ?? auto
   const rowId = (key: string) => slashRowId(base, key)
@@ -233,17 +234,15 @@ export function PiSlashMenu({ variant, groups, activeKey, activeIndex, onActiveC
       id={listId}
       data-cw-id="pi-slash-menu"
       role="listbox"
-      aria-label="斜杠命令"
+      aria-label={__piT("Slash commands")}
       aria-activedescendant={self && first ? rowId(first) : undefined}
       tabIndex={self ? -1 : undefined}
       {...rest}
     >
       {flat.length === 0 ? (
-        <div role="option" aria-selected={false} aria-disabled className={cn("px-3 py-2", rowText(variant).sub, C_SECONDARY)}>
-          没有这个命令
-        </div>
+        <div role="option" aria-selected={false} aria-disabled className={cn("px-3 py-2", rowText(variant).sub, C_SECONDARY)}>{__piT("Unknown command")}</div>
       ) : groups.length === 1 && groups[0]!.title === "" ? (
-        // 前缀过滤的结果：平铺，不画组名
+        // Prefix-filtered results: flat list with no group headers
         flat.map(row)
       ) : (
         groups.map((g, gi) => (
@@ -257,7 +256,7 @@ export function PiSlashMenu({ variant, groups, activeKey, activeIndex, onActiveC
   )
 }
 
-/* ------------------------------------------------------------------- @ 引用 */
+/* ------------------------------------------------------------------- @ mentions */
 
 function fileKindOf(path: string): FileKind {
   const ext = path.split(".").pop()?.toLowerCase() ?? ""
@@ -269,7 +268,7 @@ function fileKindOf(path: string): FileKind {
   return "file"
 }
 
-/** 文件名里命中查询的那段加粗（不区分大小写） */
+/** Bold the matching substring in the filename (case-insensitive) */
 function Highlight({ text, query }: { text: string; query: string }) {
   const i = query ? text.toLowerCase().indexOf(query.toLowerCase()) : -1
   if (i < 0) return <>{text}</>
@@ -285,11 +284,11 @@ function Highlight({ text, query }: { text: string; query: string }) {
 export interface PiMentionMenuProps extends Omit<PiComposerMenuProps, "children">, ListboxRowHandlers {
   pool: readonly string[]
   query: string
-  /** 已选的引用（不再出现在候选里） */
+  /** Already selected mentions (excluded from candidates) */
   selected?: readonly string[]
 }
 
-/** @ 引用菜单（E08）：候选 = 本会话出现过的文件；排序 文件名开头 > 包含 > 路径包含（ui/src/chat/composer/mention.ts） */
+/** @ mention menu (E08): candidates = files seen in this session; ranked filename prefix > contains > path contains (ui/src/chat/composer/mention.ts) */
 export function PiMentionMenu({ variant, pool, query, selected = [], activeIndex, onActiveChange, onPick, activeHost = "self", listId, ...rest }: PiMentionMenuProps) {
   const handlers: ListboxRowHandlers = { activeIndex, onActiveChange, onPick }
   const rows = filterMentions(pool, query, selected)
@@ -304,15 +303,13 @@ export function PiMentionMenu({ variant, pool, query, selected = [], activeIndex
       id={listId}
       data-cw-id="pi-mention-menu"
       role="listbox"
-      aria-label="引用文件"
+      aria-label={__piT("Reference file")}
       aria-activedescendant={self && rows.length > 0 ? rowId(active) : undefined}
       tabIndex={self ? -1 : undefined}
       {...rest}
     >
       {rows.length === 0 ? (
-        <div role="option" aria-selected={false} aria-disabled className={cn("px-3 py-2", rowText(variant).sub, C_SECONDARY)}>
-          没有匹配文件
-        </div>
+        <div role="option" aria-selected={false} aria-disabled className={cn("px-3 py-2", rowText(variant).sub, C_SECONDARY)}>{__piT("No matching files")}</div>
       ) : (
         rows.map((path, i) => (
           <PiMenuRow
@@ -334,8 +331,8 @@ export function PiMentionMenu({ variant, pool, query, selected = [], activeIndex
 }
 
 /**
- * 可交互 composer 的斜杠 / @ 菜单（P4）：按 useComposerAssist 的状态画 PiSlashMenu / PiMentionMenu，
- * 行 id 用宿主给的 listId（输入框的 aria-activedescendant 指向它们）。关着时什么都不画。
+ * Interactive composer slash / @ menu (P4): renders PiSlashMenu / PiMentionMenu from useComposerAssist state,
+ * using host listId for row ids (targeted by input aria-activedescendant). Renders nothing when closed.
  */
 export function PiComposerAssistMenu({
   assist,
@@ -364,31 +361,31 @@ export function PiComposerAssistMenu({
   return <PiMentionMenu {...common} pool={pool ?? []} query={assist.trigger.query} selected={selected} />
 }
 
-/* ---------------------------------------------------------------- + 菜单 */
+/* ---------------------------------------------------------------- + menu */
 
 export type PiAttachPick = "image" | "text" | "commands" | "usage"
 
 export interface PiAttachMenuProps extends Omit<PiComposerMenuProps, "children"> {
-  /** 未载入会话："命令…"禁用 */
+  /** Disable "Commands..." when no session is loaded */
   commandsDisabled?: boolean
-  /** 作为 sheet 内容时不画卡（PiSheet 自己是卡） */
+  /** Omit card chrome when rendered inside a sheet (PiSheet is already a card) */
   bare?: boolean
-  /** P4 可交互：选中一项（放在 PiMenu 里时 Radix 选中后自己关菜单；sheet 里由调用方关 sheet） */
+  /** P4 interactive: item picked (Radix closes dropdown automatically in PiMenu; caller closes sheet otherwise) */
   onPick?: (key: PiAttachPick) => void
 }
 
 const ATTACH_ROWS = [
-  { key: "image", icon: <ImageIcon />, name: "图片…" },
-  { key: "text", icon: <FileText />, name: "文本文件…" },
+  { key: "image", icon: <ImageIcon />, name: __piT("Images…") },
+  { key: "text", icon: <FileText />, name: __piT("Text files…") },
 ] as const
 
 /** "+" menu (E05 E06 E07): image... / text file... -- commands... / usage -- footnote. (Fees are not shown anywhere, per the owner's rule.) */
 export function PiAttachMenu({ variant, commandsDisabled, bare, onPick, className, ...rest }: PiAttachMenuProps) {
-  // + 菜单是锚定菜单（design §4.7）：打开时焦点进第一个可用项，↑↓ 让焦点在 menuitem 之间移动（N7，和 R2-C-m2 同一条），
-  // 不用 aria-activedescendant（指向 menuitem 时读屏不报选中）。行和 kit MenuItem 一样 tabIndex=-1：可以聚焦、不进 Tab 序列；
-  // 禁用行不聚焦。浮层第一行的 data-highlighted = 打开后焦点所在的行（静态画廊不真的聚焦）；sheet（bare）没有键盘选中行。
-  // P4：放在 PiMenu 里时每行是 Radix DropdownMenu.Item（asChild），焦点真的在行之间移动、Enter 选中、选中后 Radix 关菜单；
-  // sheet 里（bare）给了 onPick 时行可以 Tab 到、点 / Enter / 空格选中。
+  // + menu is an anchored menu (design §4.7): focus enters the first enabled item on open, ↑↓ moves focus across menuitems (N7, same as R2-C-m2),
+  // avoiding aria-activedescendant (screen readers skip selection announcements on menuitem). Rows use tabIndex=-1 like kit MenuItem: focusable, out of Tab order;
+  // disabled rows are unfocusable. First floating row gets data-highlighted as the initial focus marker (static gallery doesn't focus); sheet (bare) has no keyboard highlight.
+  // P4: inside PiMenu each row is a Radix DropdownMenu.Item (asChild) so focus moves between rows, Enter selects, and Radix dismisses on pick;
+  // in sheet (bare) with onPick, rows are Tab-reachable and activated by click / Enter / Space.
   const radix = usePiMenuSurface().kind === "dropdown"
   const sheetPick = bare && onPick != null
   const item = (key: PiAttachPick, node: ReactNode, disabled?: boolean) => {
@@ -438,19 +435,19 @@ export function PiAttachMenu({ variant, commandsDisabled, bare, onPick, classNam
           tabIndex={commandsDisabled ? undefined : -1}
           variant={variant}
           icon={<SquareSlash />}
-          name="命令…"
+          name={__piT("Commands…")}
           disabled={commandsDisabled}
           trailing="/"
           {...pickProps("commands", commandsDisabled)}
         />,
         commandsDisabled,
       )}
-      {item("usage", <PiMenuRow key="usage" tabIndex={-1} variant={variant} icon={<ChartColumn />} name="用量" {...pickProps("usage")} />)}
+      {item("usage", <PiMenuRow key="usage" tabIndex={-1} variant={variant} icon={<ChartColumn />} name={__piT("Usage")} {...pickProps("usage")} />)}
     </>
   )
   if (bare) {
     return (
-      <div data-slot="pi-attach-menu" data-cw-id="pi-attach-menu" role="menu" aria-label="添加" className={cn("flex flex-col", className)}>
+      <div data-slot="pi-attach-menu" data-cw-id="pi-attach-menu" role="menu" aria-label={__piT("Add")} className={cn("flex flex-col", className)}>
         {body}
       </div>
     )
@@ -459,7 +456,7 @@ export function PiAttachMenu({ variant, commandsDisabled, bare, onPick, classNam
     <PiComposerMenu
       variant={variant}
       data-cw-id="pi-attach-menu"
-      aria-label="添加"
+      aria-label={__piT("Add")}
       className={className}
       {...rest}
     >

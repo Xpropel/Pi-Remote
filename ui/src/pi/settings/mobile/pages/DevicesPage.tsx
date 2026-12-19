@@ -1,15 +1,15 @@
 /**
- * 手机端设置 · 设备（移动压缩版）。
+ * Mobile Settings · Devices (compact mobile layout).
  *
- *   ● 设备名册 / 在线状态：relay.devices 现成；配对开配对浮层，移除走二次确认 + relay.revokeDevice；
- *   ● 延迟：relay 心跳下发的 devices[].latencyMs；在线且有样本显示「延迟 <整数>ms」，否则「延迟 —」；
- *   ● 测试连接：点击时真的发一次命令往返（当前会话 get_state，其他在线设备 get_host_diag），
- *     显示「设备 ↔ 服务器 · xx ms」；设备离线时禁用；
- *   ● 设为默认：纯本机偏好 defaultDeviceId，刷新后保持，不改设备侧配置；
- *   ● 系统操作：设备行「系统操作」点进单设备系统操作页（SystemOpsPage，与桌面
- *     展开区共用 useSystemOps / systemOpsLogic），返回行回设备列表；
- *   ○ 新会话自动连上默认设备：本机偏好，即时生效；
- *   ● 阻止设备睡眠：走设备级 get_prevent_sleep / set_prevent_sleep 命令。
+ *   ● Device roster / online state: from relay.devices; pairing opens pairing overlay, revoke uses double confirm + relay.revokeDevice;
+ *   ● Latency: devices[].latencyMs from relay heartbeat; shows "Latency <int>ms" when online with sample, otherwise "Latency —";
+ *   ● Test connection: sends a real round-trip command (get_state on current session, get_host_diag on other online devices),
+ *     displays "Device ↔ Server · xx ms"; disabled when offline;
+ *   ● Set default: local-only defaultDeviceId preference, persists across refresh without modifying device config;
+ *   ● System ops: "System operations" row navigates into single-device SystemOpsPage (shares useSystemOps / systemOpsLogic
+ *     with desktop expanded panel), back returns to device list;
+ *   ○ Auto-connect new sessions to default device: local preference, takes effect immediately;
+ *   ● Prevent sleep: uses device-level get_prevent_sleep / set_prevent_sleep commands.
  *   Viewer identity + authorized viewers: MobileIdentitySection, mounted
  *     between the device roster and the plaintext-room groups (same slot as
  *     the desktop devices page); it shares the desktop identity bridge.
@@ -47,8 +47,9 @@ import {
 import { MobileIdentitySection } from "./IdentitySection.tsx"
 import { MobileSystemOpsPage } from "./SystemOpsPage.tsx"
 import { MobileRemoteControllersSection } from "../../pages/RemoteControllersSection.tsx"
+import { t, tpl } from "../../../../i18n/index.ts"
 
-/** 测试连接的计时起点；浏览器有 performance 就用单调时钟。 */
+/** Timer origin for connection test; uses monotonic performance clock when available. */
 function nowMs(): number {
   return typeof performance !== "undefined" ? performance.now() : Date.now()
 }
@@ -63,19 +64,19 @@ function clockLabel(timestamp: number, now = Date.now()): string {
   const yesterday = new Date(now - 86_400_000)
   const sameDay = (a: Date, b: Date) => a.getFullYear() === b.getFullYear() && a.getMonth() === b.getMonth() && a.getDate() === b.getDate()
   const time = `${pad(date.getHours())}:${pad(date.getMinutes())}`
-  if (sameDay(date, today)) return `今天 ${time}`
-  if (sameDay(date, yesterday)) return `昨天 ${time}`
-  return `${date.getMonth() + 1}月${date.getDate()}日 ${time}`
+  if (sameDay(date, today)) return tpl`Today ${time}`
+  if (sameDay(date, yesterday)) return tpl`Yesterday ${time}`
+  return tpl`${date.getMonth() + 1}/${date.getDate()} ${time}`
 }
 
 const REVOKE_ARM_MS = 3000
 
 function deviceMetaOf(device: Device): string {
   if (!device.online) {
-    const last = device.lastAttachAt ? ` · 上次在线 ${clockLabel(device.lastAttachAt)}` : ""
-    return `离线${last}`
+    const last = device.lastAttachAt ? tpl` · Last online ${clockLabel(device.lastAttachAt)}` : ""
+    return tpl`Offline for ${last}`
   }
-  const status = device.bridgeOnline === false ? "仅远程窗口在线" : "在线"
+  const status = device.bridgeOnline === false ? t("Online in remote window only") : t("Online")
   return `${status} · ${deviceLatencyTextOf(device.latencyMs)}`
 }
 
@@ -93,15 +94,15 @@ function MobilePreventSleepRow() {
   const query = useHostCommand(relay, "get_prevent_sleep", ready, deviceKey)
   const sleep = usePreventSleepToggle(relay, ready, query)
   const sleepDesc =
-    sleep.description === "在被控设备上生效，长任务过夜跑不会被系统睡眠打断" ? undefined : sleep.description
+    sleep.description === t("Applies on the controlled device; long-running tasks can run overnight without being interrupted by system sleep") ? undefined : sleep.description
   return (
     <MobileRow
-      title="长任务运行时阻止设备睡眠"
-      tooltip="在被控设备上生效；开启后长任务过夜运行不会被系统睡眠打断"
+      title={t("Prevent the device from sleeping while long-running tasks run")}
+      tooltip={t("Applies on the controlled device; when enabled, long-running tasks can run overnight without being interrupted by system sleep")}
       description={sleepDesc}
     >
       <MobileSwitch
-        label="长任务运行时阻止设备睡眠"
+        label={t("Prevent the device from sleeping while long-running tasks run")}
         checked={sleep.checked}
         disabled={sleep.disabled}
         onChange={(next) => {
@@ -129,7 +130,7 @@ export function DevicesPage() {
     return () => window.clearTimeout(timer)
   }, [armed])
 
-  /** 第一次点只武装，第二次才真的 device_revoke；缺令牌时转去配对弹窗填写。 */
+  /** First tap arms revoke, second actually calls device_revoke; opens pairing dialog if token is missing. */
   const revoke = (device: Device) => {
     if (revoking) return
     if (armed !== device.id) {
@@ -139,12 +140,12 @@ export function DevicesPage() {
     }
     if (!relay.canManageDevices) {
       setArmed(null)
-      act.notify("当前服务端不支持撤销设备（需要协议 v4）", "warn")
+      act.notify(t("The current server does not support device revocation (requires protocol v4)"), "warn")
       return
     }
     if (!adminTokenReady(relay.adminToken)) {
       setArmed(null)
-      act.notify("需要管理员令牌才能撤销设备，请先在配对里填写", "warn")
+      act.notify(t("An administrator token is required to revoke devices. Please enter it under Pairing first."), "warn")
       act.openPairing()
       return
     }
@@ -155,7 +156,7 @@ export function DevicesPage() {
         setArmed(null)
         setRevoking(null)
         hapticSuccess()
-        relay.pushNotice({ level: "success", title: `已撤销「${deviceNameOf(device)}」，它要重新配对才能再连` })
+        relay.pushNotice({ level: "success", title: tpl`Revoked “${deviceNameOf(device)}”. It must be paired again before it can reconnect` })
       },
       (error: unknown) => {
         setRevoking(null)
@@ -168,7 +169,7 @@ export function DevicesPage() {
     if (prefs.defaultDeviceId === device.id) return
     hapticSuccess()
     act.setPref("defaultDeviceId", device.id)
-    act.notify(`已将「${deviceNameOf(device)}」设为本机默认设备`)
+    act.notify(tpl`Set “${deviceNameOf(device)}” as the default device on this machine`)
   }
 
   // Phase 4 T-1: plaintext rooms grouped by the relay's encReason (same
@@ -202,7 +203,7 @@ export function DevicesPage() {
     else focusDevice(room.deviceId)
   }
 
-  /** 真的等一次命令回包再算往返；离线设备不发。 */
+  /** Waits for an actual command response to measure round-trip time; skips offline devices. */
   const probeDevice = (device: Device) => {
     if (!device.online || probingId) return
     const current = device.id === relay.selectedDeviceId
@@ -222,7 +223,7 @@ export function DevicesPage() {
     } else if (runDeviceCommand) {
       command = runDeviceCommand(device.id, "get_host_diag")
     } else {
-      setProbes((prev) => ({ ...prev, [device.id]: { phase: "error", text: "当前版本没有可用的设备命令" } }))
+      setProbes((prev) => ({ ...prev, [device.id]: { phase: "error", text: t("No device commands are available in the current version") } }))
       return
     }
     setProbingId(device.id)
@@ -236,8 +237,8 @@ export function DevicesPage() {
       },
       (error: unknown) => {
         const hint =
-          errorCode(error) === "device_no_active_session" ? "先在左侧打开一个会话再测" : deviceErrorText(error)
-        setProbes((prev) => ({ ...prev, [device.id]: { phase: "error", text: `测试失败：${hint}` } }))
+          errorCode(error) === "device_no_active_session" ? t("Open a session on the left first, then test") : deviceErrorText(error)
+        setProbes((prev) => ({ ...prev, [device.id]: { phase: "error", text: tpl`Test failed: ${hint}` } }))
         setProbingId(null)
       },
     )
@@ -253,13 +254,13 @@ export function DevicesPage() {
   return (
     <MobilePageBody page="devices">
       <MobileGroup
-        label="我的设备"
-        tooltip={`延迟来自设备心跳（${DEVICE_RTT_SCOPE}）；「测试连接」会发一次只读命令实测往返耗时；「设为默认」只保存在本机浏览器，不改设备侧配置。`}
+        label={t("My devices")}
+        tooltip={tpl`Latency is based on device heartbeats (${DEVICE_RTT_SCOPE}); “Test connection” sends a read-only command to measure round-trip time; “Set as default” is saved only in this browser and does not change device-side settings.`}
         stacked
       >
         {devices.length === 0 ? (
           <MobileCard>
-            <MobileEmpty title="还没有设备" body="在另一台设备上打开 Pi-Remote 完成配对后，名册会出现在这里。" />
+            <MobileEmpty title={t("No devices yet")} body={t("Open Pi-Remote on another device and complete pairing to see it listed here.")} />
           </MobileCard>
         ) : (
           <MobileCard>
@@ -267,19 +268,19 @@ export function DevicesPage() {
               const selected = device.id === relay.selectedDeviceId
               const isDefault = prefs.defaultDeviceId === device.id
               const probe = probes[device.id]
-              const removeLabel = revoking === device.id ? "撤销中…" : armed === device.id ? "再点一次移除" : "移除"
+              const removeLabel = revoking === device.id ? t("Revoking…") : armed === device.id ? t("Click again to remove") : t("Remove")
               return (
                 <div key={device.id} className="sm-device" data-settings-device={device.id}>
                   <div className="sm-device-head">
                     <SettingsStatusDot tone={device.online ? (device.bridgeOnline === false ? "waiting" : "online") : "offline"} />
                     <span className="sm-device-name">{device.name}</span>
-                    {selected ? <MobileTag>当前设备</MobileTag> : null}
-                    {isDefault ? <MobileTag>默认设备</MobileTag> : null}
-                    {device.paired ? <MobileTag>已配对</MobileTag> : null}
+                    {selected ? <MobileTag>{t("Current device")}</MobileTag> : null}
+                    {isDefault ? <MobileTag>{t("Default device")}</MobileTag> : null}
+                    {device.paired ? <MobileTag>{t("Paired")}</MobileTag> : null}
                   </div>
                   <div className="sm-device-meta pi-tabular">
                     <span>{deviceMetaOf(device)}</span>
-                    {probe?.phase === "probing" ? <span className="sm-device-probe">正在测试连接…</span> : null}
+                    {probe?.phase === "probing" ? <span className="sm-device-probe">{t("Testing connection…")}</span> : null}
                     {probe?.phase === "ready" ? (
                       <span className="sm-device-probe pi-tabular" data-device-probe="ready">
                         {DEVICE_RTT_SCOPE} · {deviceRoundTripTextOf(probe.ms)}
@@ -296,44 +297,38 @@ export function DevicesPage() {
                       type="button"
                       className="sm-device-action"
                       disabled={!device.online || probingId === device.id}
-                      title={device.online ? "向设备发一次只读命令，测到回包为止" : "设备离线，无法测试连接"}
+                      title={device.online ? t("Send a read-only command to the device and measure the time until a response is received") : t("Device is offline; unable to test connection")}
                       onClick={() => {
                         hapticSelection()
                         probeDevice(device)
                       }}
                     >
-                      {probingId === device.id ? "测试中…" : "测试连接"}
+                      {probingId === device.id ? t("Testing…") : t("Test connection")}
                     </button>
                     <button
                       type="button"
                       className="sm-device-action"
                       disabled={!device.online}
-                      title={device.online ? "查看这台设备上 pi、扩展与运行环境的诊断信息" : "设备离线，无法诊断"}
+                      title={device.online ? t("View diagnostic information about pi, extensions, and the runtime environment on this device") : t("Device is offline; unable to run diagnostics")}
                       onClick={() => {
                         hapticSelection()
                         act.openHostDiag(device.id)
                       }}
-                    >
-                      诊断
-                    </button>
+                    >{t("Diagnostics")}</button>
                     <button
                       type="button"
                       className="sm-device-action"
                       disabled={!device.online}
-                      title={device.online ? "版本、更新 Pi、重启 Pi、重启设备端、更新设备端组件" : "设备离线，无法执行系统操作"}
+                      title={device.online ? t("Version, update Pi, restart Pi, restart device service, update device components") : t("Device is offline; unable to perform system operations")}
                       onClick={() => {
                         hapticSelection()
                         setOpsDeviceId(device.id)
                       }}
-                    >
-                      系统操作
-                    </button>
+                    >{t("System operations")}</button>
                     {isDefault ? (
-                      <span className="sm-device-default">已设为默认</span>
+                      <span className="sm-device-default">{t("Default set")}</span>
                     ) : (
-                      <button type="button" className="sm-device-action" onClick={() => makeDefault(device)}>
-                        设为默认
-                      </button>
+                      <button type="button" className="sm-device-action" onClick={() => makeDefault(device)}>{t("Set as default")}</button>
                     )}
                     {!selected && canRevoke(device) ? (
                       <button
@@ -352,7 +347,7 @@ export function DevicesPage() {
           </MobileCard>
         )}
         <MobileCard>
-          <MobileActionRow title="添加设备" description="配对新的电脑 / 服务器作为 Pi 运行主机" onClick={act.openPairing} />
+          <MobileActionRow title={t("Add device")} description={t("Pair a new computer or server as a Pi host device")} onClick={act.openPairing} />
         </MobileCard>
       </MobileGroup>
 
@@ -361,14 +356,14 @@ export function DevicesPage() {
       <MobileIdentitySection />
 
       {plaintextGroups.length ? (
-        <MobileGroup label="未加密会话" stacked>
+        <MobileGroup label={t("Unencrypted sessions")} stacked>
           <MobileCard>
-            <div className="sm-plaintext-intro">以下会话的正文没有加密、在中转服务器上以明文保存。按成因分组，处理入口在每行右侧。</div>
+            <div className="sm-plaintext-intro">{t("The contents of the following sessions are not encrypted and are stored in plain text on the relay server. They are grouped by cause; the action for each is on the right side of its row.")}</div>
             {plaintextGroups.map((group) => (
               <div key={group.key} className="sm-plaintext-group">
                 <div className="sm-plaintext-class">
                   {group.key === "unknown" ? ENC_FALLBACK_LABEL : ENC_REASON_LABELS[group.key]}
-                  <span className="sm-plaintext-count">{group.rooms.length} 个会话</span>
+                  <span className="sm-plaintext-count">{group.rooms.length}{t(" sessions")}</span>
                 </div>
                 {group.rooms.map((room) => {
                   const host = room.deviceId ? deviceById.get(room.deviceId) : undefined
@@ -377,7 +372,7 @@ export function DevicesPage() {
                       <div className="sm-plaintext-meta">
                         <span className="sm-plaintext-title">{plaintextRoomTitleOf(room)}</span>
                         <span className="sm-plaintext-sub">
-                          {host ? deviceNameOf(host) : "原设备已不在名册"}
+                          {host ? deviceNameOf(host) : t("Original device is no longer in the device list")}
                           {room.cwd ? ` · ${room.cwd}` : ""}
                         </span>
                       </div>
@@ -395,7 +390,7 @@ export function DevicesPage() {
         </MobileGroup>
       ) : null}
 
-      <MobileGroup label="主机行为">
+      <MobileGroup label={t("Host behavior")}>
         <MobilePreventSleepRow />
         <MobileSwitchRowLocal checked={prefs.autoConnectDevice} onChange={(checked) => act.setPref("autoConnectDevice", checked)} />
       </MobileGroup>
@@ -403,11 +398,11 @@ export function DevicesPage() {
   )
 }
 
-/** 避免把长标题折叠成一行；单独抽出来只为让分组读起来紧凑。 */
+/** Prevents long headings from collapsing awkwardly; extracted to keep group JSX compact. */
 function MobileSwitchRowLocal({ checked, onChange }: { checked: boolean; onChange: (checked: boolean) => void }) {
   return (
-    <MobileRow title="新会话自动连上默认设备">
-      <MobileSwitch label="新会话自动连上默认设备" checked={checked} onChange={onChange} />
+    <MobileRow title={t("Automatically connect new sessions to the default device")}>
+      <MobileSwitch label={t("Automatically connect new sessions to the default device")} checked={checked} onChange={onChange} />
     </MobileRow>
   )
 }

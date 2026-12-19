@@ -1,22 +1,23 @@
 /**
- * 模型菜单与思考级别（plan §7.3 model-menu、P5.5 c 线；取数口径照 chat/dialogs.tsx 的 ModelDialog / ThinkingDialog，HEAD 版）。
- * 纯函数，node --test 直接加载。数据来自 get_available_models / get_available_thinking_levels 的回包，缺字段就不写（design §1.9）。
- * 费用说明（G12）用 costNoteOf，旧版 pi 没有 tiers 时不出现。
+ * Model menu and thinking levels (plan §7.3 model-menu, P5.5 line c; mirrors HEAD chat/dialogs.tsx ModelDialog / ThinkingDialog).
+ * Pure functions, loaded directly by node --test. Driven by get_available_models / get_available_thinking_levels replies; omit missing fields (design §1.9).
+ * Cost note (G12) comes from costNoteOf; omitted on older pi without tiers.
  */
 import { costNoteOf } from "./costNote.ts"
+import { t, tpl } from "../../i18n/index.ts"
 
-/** 菜单的一行（形状同 components/pi/composer 的 CModel） */
+/** Single menu row (matches components/pi/composer CModel) */
 export type PiModelRow = {
   key: string
   provider: string
   modelId: string
   name: string
-  /** 规格："200k · 可发图片" / "128k"；回包没有窗口和输入类型时为 "" */
+  /** Spec: "200k · Images" / "128k"; "" when reply lacks context window and input types */
   spec: string
   current?: boolean
-  /** provider 没配置（在 models 里、不在 available 里）：灰字"未配置"，不可选 */
+  /** Unconfigured provider (in models, not in available): muted "Not configured", unselectable */
   unconfigured?: boolean
-  /** 输入分档的费用说明（G12）："输入超过 200k 时单价翻倍" */
+  /** Tiered input cost note (G12): e.g. "2x rate above 200k input" */
   costNote?: string
   /** Context window in tokens, when the reply carries it (redesign: variant grouping and the facts line) */
   contextWindow?: number
@@ -32,21 +33,21 @@ export type PiModelRow = {
   fast?: boolean
 }
 
-/** 当前模型：useRelay 的 model（模型 id 或名字）+ modelMeta（provider / modelId / name） */
+/** Current model: useRelay model (id or name) + modelMeta (provider / modelId / name) */
 export type PiCurrentModel = { model?: string | null; modelMeta?: { provider?: string; modelId?: string; name?: string } | null }
 
 function isRecord(value: unknown): value is Record<string, unknown> {
   return !!value && typeof value === "object" && !Array.isArray(value)
 }
 
-/** 窗口 token 数的短写："200k"、"1M"、"1.05M"、"128k" */
+/** Compact context window string: "200k", "1M", "1.05M", "128k" */
 export function contextWindowLabel(n: number): string {
   if (n < 1000) return String(Math.round(n))
   if (n < 1_000_000) return `${Math.round((n / 1000) * 10) / 10}k`
   return `${Math.round((n / 1_000_000) * 100) / 100}M`
 }
 
-/** 菜单行与参数卡用的大写紧凑窗口标签："128K"、"200K"、"300K"、"1M"、"1.05M" */
+/** Uppercase compact window badge for menu rows and spec cards: "128K", "200K", "300K", "1M", "1.05M" */
 export function contextWindowBadge(n: number): string {
   if (n < 1000) return String(Math.round(n))
   if (n < 1_000_000) return `${Math.round((n / 1000) * 10) / 10}K`
@@ -56,7 +57,7 @@ export function contextWindowBadge(n: number): string {
 function specOf(item: Record<string, unknown>): string {
   const parts: string[] = []
   if (typeof item.contextWindow === "number" && Number.isFinite(item.contextWindow) && item.contextWindow > 0) parts.push(contextWindowLabel(item.contextWindow))
-  if (Array.isArray(item.input) && item.input.includes("image")) parts.push("可发图片")
+  if (Array.isArray(item.input) && item.input.includes("image")) parts.push(t("Image sending supported"))
   return parts.join(" · ")
 }
 
@@ -72,10 +73,10 @@ function isCurrent(provider: string, modelId: string, name: string, current: PiC
 }
 
 /**
- * get_available_models 回包 → 菜单行。回包是 `{ models: 全部, available: 已配置 }`（chat/dialogs.tsx 的读法）：
- * 列出全部 models（顺序照回包），available 非空时不在其中的标"未配置"；只有一张表时按那张表列、不标。
- * 已配置的排在前面、未配置的接在后面（各自保持回包顺序）：真实 pi 1.3 的 models 是整份内置目录（一千多个），
- * 用户配了的那几个按回包顺序排在最末，要滚过上千行灰字才看得到当前模型（lane-real F-R3；design model-menu 的 mock 也是未配置在后）。
+ * get_available_models reply -> menu rows. Shape is `{ models: all, available: configured }` (chat/dialogs.tsx):
+ * list all models in reply order; when available is non-empty, mark models outside it as unconfigured; single-list replies list unmarked.
+ * Sort configured first and unconfigured after (preserving relative order): real pi 1.3 ships 1000+ built-in models
+ * with user-configured ones at the tail, otherwise requiring scrolling past a thousand muted rows (lane-real F-R3; matches design model-menu mock).
  */
 const THINKING_ORDER = ["off", "minimal", "low", "medium", "high", "xhigh", "max"]
 
@@ -349,9 +350,9 @@ export function modelThinkingOptionsOf(levels: readonly string[] | undefined): {
  */
 export function modelFactsLineOf(row: { contextWindow?: number; supportsImage?: boolean; reasoning?: boolean; spec?: string }): string {
   const parts: string[] = []
-  if (typeof row.contextWindow === "number" && row.contextWindow > 0) parts.push(`上下文 ${contextWindowLabel(row.contextWindow)}`)
-  if (row.supportsImage) parts.push("支持图片输入")
-  if (row.reasoning) parts.push("支持思考")
+  if (typeof row.contextWindow === "number" && row.contextWindow > 0) parts.push(tpl`Context ${contextWindowLabel(row.contextWindow)}`)
+  if (row.supportsImage) parts.push(t("Image input supported"))
+  if (row.reasoning) parts.push(t("Thinking supported"))
   if (parts.length) return parts.join(" · ")
   return row.spec ?? ""
 }
@@ -386,7 +387,7 @@ export function modelMenuListOf<T extends { unconfigured?: boolean }>(
   if (unconfigured <= PI_MODEL_MENU_UNCONFIGURED_MAX) return { list: [...rows], hiddenUnconfigured: 0 }
   return { list: rows.filter((r) => !r.unconfigured), hiddenUnconfigured: unconfigured }
 }
-/** 思考级别的英文标签（Off / Minimal / Low / Medium / High / XHigh / Max）；不认识的档位原样显示，不猜 */
+/** English thinking-level label (Off / Minimal / Low / Medium / High / XHigh / Max); unknown levels pass through verbatim */
 const THINKING_LABEL: Record<string, string> = {
   off: "Off",
   minimal: "Minimal",
@@ -401,7 +402,7 @@ export function thinkingLevelZh(level: string): string {
   return THINKING_LABEL[level.trim().toLowerCase()] ?? level
 }
 
-/** get_available_thinking_levels 回包（{ levels: string[] } 或 {id|name|level}[]）→ 分段控件的档位 */
+/** get_available_thinking_levels reply ({ levels: string[] } or {id|name|level}[]) -> segmented control levels */
 export function thinkingSegmentsOf(data: unknown): { value: string; label: string }[] {
   if (!isRecord(data) || !Array.isArray(data.levels)) return []
   const out: { value: string; label: string }[] = []
@@ -412,7 +413,7 @@ export function thinkingSegmentsOf(data: unknown): { value: string; label: strin
   return out
 }
 
-/** composer 里模型选择器的名字：去掉"Claude "前缀（design：Sonnet 4.5）；没有模型时 null */
+/** Model selector label in composer: strip "Claude " prefix (design: Sonnet 4.5); null when no model */
 export function modelPillName(current: PiCurrentModel): string | null {
   const name = (current.modelMeta?.name || current.modelMeta?.modelId || current.model || "").trim()
   if (!name) return null
@@ -420,26 +421,27 @@ export function modelPillName(current: PiCurrentModel): string | null {
 }
 
 /**
- * 桌面模型说明卡（ch4/ModelExplainerCard）的数据：标题、窗口、费用说明（两行）、provider/modelId。
- * 介绍一行（tagline）pi 没有来源，留空（§1.9）。费用说明拆在"时"后面成两行；没有说明就不出费用段。
+ * Desktop ModelExplainerCard data: title, context window, two-line cost note, provider/modelId.
+ * Tagline has no pi source so stays empty (§1.9). Splits cost note into two lines after threshold phrase; omits cost section when absent.
  */
 export function modelExplainerOf(row: PiModelRow, contextWindow?: number | null): { title: string; tagline: string[]; context?: string; cost?: string[]; version: string[] } {
   const out: { title: string; tagline: string[]; context?: string; cost?: string[]; version: string[] } = { title: row.name, tagline: [], version: [row.key] }
   // Facts only (redesign section 2.4): window size plus the capabilities the row
   // actually carries; fields the data does not carry add nothing.
   const facts: string[] = []
-  if (typeof contextWindow === "number" && contextWindow > 0) facts.push(`上下文窗口 ${contextWindowLabel(contextWindow)}`)
-  if (row.supportsImage) facts.push("支持图片输入")
-  if (row.reasoning) facts.push("支持思考")
+  if (typeof contextWindow === "number" && contextWindow > 0) facts.push(tpl`Context window ${contextWindowLabel(contextWindow)}`)
+  if (row.supportsImage) facts.push(t("Image input supported"))
+  if (row.reasoning) facts.push(t("Thinking supported"))
   if (facts.length) out.context = facts.join(" · ")
   if (row.costNote) {
-    const i = row.costNote.indexOf(/* i18n-ignore: Chinese sentence delimiter, not an hour label */ "时")
-    out.cost = i > 0 && i < row.costNote.length - 1 ? [row.costNote.slice(0, i + 1), row.costNote.slice(i + 1)] : [row.costNote]
+    const i = row.costNote.indexOf(" when ")
+    if (i > 0) out.cost = [row.costNote.slice(0, i), row.costNote.slice(i + 1)]
+    else out.cost = [row.costNote]
   }
   return out
 }
 
-/** 回包里某个模型的窗口（说明卡用）；没有就是 null */
+/** Context window of a specific model from the reply (for explainer card); null if absent */
 export function modelContextWindowOf(data: unknown, key: string): number | null {
   const rec = isRecord(data) ? data : {}
   const list = [...(Array.isArray(rec.models) ? rec.models : []), ...(Array.isArray(rec.available) ? rec.available : [])]

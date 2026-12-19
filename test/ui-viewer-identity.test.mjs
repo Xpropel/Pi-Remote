@@ -206,7 +206,7 @@ test("forget wipes identity and ACK from memory and storage", async () => {
 test("enable refused: a rejected registration stays unregistered and keeps the failure code", async () => {
   const store = memoryIdentityStore()
   const core = await createViewerIdentityCore(testPlatform(store))
-  const refused = Object.assign(new Error("需要管理员验证"), { code: "admin_required" })
+  const refused = Object.assign(new Error("Admin verification required"), { code: "admin_required" })
   const refusingTransport = {
     sendAdminCommand: async () => {
       throw refused

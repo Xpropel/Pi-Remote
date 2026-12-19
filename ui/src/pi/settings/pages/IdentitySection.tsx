@@ -59,6 +59,7 @@ import {
 } from "./identityLogic"
 import { loadIdentityBridge, type IdentityBridge } from "./identityApi"
 import { lastOnlineTextOf } from "./devicesLogic"
+import { t, tpl } from "../../../i18n/index.ts"
 
 type PanelKind = "none" | "enable" | "export" | "import" | "forget"
 
@@ -73,19 +74,19 @@ function errorTextOf(error: unknown): string {
   if (error instanceof IdentityBackupError) {
     switch (error.code) {
       case "open_failed":
-        return "口令不正确，或备份文件已损坏。"
+        return t("Incorrect password, or the backup file is corrupted.")
       case "bad_format":
-        return "这不是有效的身份备份文件。"
+        return t("This is not a valid identity backup file.")
       case "unsupported_version":
-        return "这份备份的版本不受当前版本支持。"
+        return t("This backup is from a version that is not supported by the current version.")
       case "bad_params":
-        return "备份参数异常，文件可能已损坏。"
+        return t("Invalid backup parameters; the file may be corrupted.")
       case "weak_passphrase":
-        return `口令至少需要 ${BACKUP_PASSPHRASE_MIN_LENGTH} 个字符。`
+        return tpl`Password must be at least ${BACKUP_PASSPHRASE_MIN_LENGTH} characters.`
       case "no_webcrypto":
-        return "当前浏览器没有可用的 WebCrypto，无法处理备份。"
+        return t("WebCrypto is unavailable in this browser, so the backup cannot be processed.")
       default:
-        return "备份处理失败。"
+        return t("Backup processing failed.")
     }
   }
   return error instanceof Error ? error.message : String(error)
@@ -182,9 +183,9 @@ export function IdentitySection() {
       setEnableAcked(false)
       setJustEnabled(true)
       await refresh(bridge)
-      act.notify("观看端身份已启用，本浏览器以后用密钥登录")
+      act.notify(t("Viewer identity enabled. This browser will use a key to sign in from now on."))
     } catch (error) {
-      act.notify(`启用失败：${errorTextOf(error)}`, "bad")
+      act.notify(tpl`Enable failed: ${errorTextOf(error)}`, "bad")
     } finally {
       setBusy(null)
     }
@@ -199,11 +200,11 @@ export function IdentitySection() {
     if (!bridge || busy) return
     setExportError(null)
     if (exportPass.length < BACKUP_PASSPHRASE_MIN_LENGTH) {
-      setExportError(`口令至少需要 ${BACKUP_PASSPHRASE_MIN_LENGTH} 个字符。`)
+      setExportError(tpl`Password must be at least ${BACKUP_PASSPHRASE_MIN_LENGTH} characters.`)
       return
     }
     if (exportPass !== exportPass2) {
-      setExportError("两次输入的口令不一致。")
+      setExportError(t("The passwords do not match."))
       return
     }
     setBusy("export")
@@ -211,7 +212,7 @@ export function IdentitySection() {
     try {
       ack = await bridge.exportAck()
       if (!ack) {
-        setExportError("本机还没有内容钥，暂时无法创建备份。")
+        setExportError(t("This device has no content key yet, so a backup cannot be created."))
         return
       }
       const pkg = await createIdentityBackup({
@@ -222,7 +223,7 @@ export function IdentitySection() {
       const day = new Date(pkg.createdAt).toISOString().slice(0, 10)
       const ok = downloadTextFile(`pi-remote-identity-backup-${day}.json`, serializeIdentityBackup(pkg))
       if (!ok) {
-        setExportError("浏览器没有放行下载，请检查下载设置后重试。")
+        setExportError(t("The browser blocked the download. Check your download settings and try again."))
         return
       }
       await bridge.markBackedUp(pkg.createdAt)
@@ -231,7 +232,7 @@ export function IdentitySection() {
       setPanel("none")
       setJustEnabled(false)
       await refresh(bridge)
-      act.notify("口令备份已生成并下载，请把文件与口令分开保管")
+      act.notify(t("Password-protected backup created and downloaded. Store the file and password separately."))
     } catch (error) {
       setExportError(errorTextOf(error))
     } finally {
@@ -274,7 +275,7 @@ export function IdentitySection() {
       setImportName(null)
       setPanel("none")
       await refresh(bridge)
-      act.notify("内容钥已从备份恢复")
+      act.notify(t("Content key restored from backup"))
     } catch (error) {
       setImportError(errorTextOf(error))
     } finally {
@@ -293,9 +294,9 @@ export function IdentitySection() {
       setPanel("none")
       setJustEnabled(false)
       await refresh(bridge)
-      act.notify("已忘记本机身份，本机密钥与内容钥副本已清除")
+      act.notify(t("Local identity forgotten. Local key and content key copies cleared."))
     } catch (error) {
-      act.notify(`忘记本机身份失败：${errorTextOf(error)}`, "bad")
+      act.notify(tpl`Failed to forget local identity: ${errorTextOf(error)}`, "bad")
     } finally {
       setBusy(null)
     }
@@ -311,9 +312,9 @@ export function IdentitySection() {
       await bridge.revokeViewer(revokeTarget.viewerId)
       setRevokeTarget(null)
       await refreshRoster(bridge)
-      act.notify(`已撤销观看端「${revokeTarget.name}」的登录资格`)
+      act.notify(tpl`Sign-in access revoked for viewer “${revokeTarget.name}”`)
     } catch (error) {
-      act.notify(`撤销失败：${errorTextOf(error)}`, "bad")
+      act.notify(tpl`Revocation failed: ${errorTextOf(error)}`, "bad")
     } finally {
       setBusy(null)
     }
@@ -323,36 +324,34 @@ export function IdentitySection() {
 
   return (
     <>
-      <SettingsGroup label="观看端身份" tooltip={IDENTITY_PHASE_NOTE}>
+      <SettingsGroup label={t("Viewer identity")} tooltip={IDENTITY_PHASE_NOTE}>
         {phase === "loading" ? (
           <div className="settings-row">
-            <span className="settings-device-empty">正在读取本机身份状态…</span>
+            <span className="settings-device-empty">{t("Reading local identity status…")}</span>
           </div>
         ) : null}
 
         {phase === "unavailable" ? (
           <div className="settings-row">
-            <span className="settings-device-empty">本版本尚未接通身份核心，这里不会假装可用；升级到带身份核心的版本后即可启用。</span>
+            <span className="settings-device-empty">{t("Identity core is not connected in this version. This feature is not available yet; upgrade to a version with identity core to enable it.")}</span>
           </div>
         ) : null}
 
         {stateError ? (
           <div className="settings-row">
-            <span className="settings-identity-error">读取身份状态失败：{stateError}</span>
+            <span className="settings-identity-error">{t("Failed to read identity status:")}{stateError}</span>
           </div>
         ) : null}
 
         {phase === "none" ? (
           <>
-            <SettingsRow title="本机观看端身份" tooltip={IDENTITY_ENABLE_INTRO}>
+            <SettingsRow title={t("Local viewer identity")} tooltip={IDENTITY_ENABLE_INTRO}>
               <button
                 type="button"
                 className="settings-device-action"
                 disabled={busy !== null || view?.webCryptoSupported === false}
                 onClick={() => setPanel(panel === "enable" ? "none" : "enable")}
-              >
-                启用观看端身份
-              </button>
+              >{t("Enable viewer identity")}</button>
             </SettingsRow>
             {view?.webCryptoSupported === false ? <SettingsNote>{IDENTITY_INSECURE_CONTEXT_NOTE}</SettingsNote> : null}
             {view?.webCryptoSupported !== false && panel === "enable" ? (
@@ -360,19 +359,17 @@ export function IdentitySection() {
                 <p className="settings-identity-warning">{IDENTITY_UNRECOVERABLE_WARNING}</p>
                 <label className="settings-identity-check">
                   <input type="checkbox" checked={enableAcked} onChange={(event) => setEnableAcked(event.target.checked)} />
-                  <span>我已理解：没有口令备份、持钥设备又全部丢失时，历史记录无法恢复。</span>
+                  <span>{t("I understand: without a password-protected backup, if all devices holding the key are lost, history cannot be recovered.")}</span>
                 </label>
                 <div className="settings-identity-actions">
-                  <button type="button" className="settings-device-action" onClick={() => setPanel("none")}>
-                    再想想
-                  </button>
+                  <button type="button" className="settings-device-action" onClick={() => setPanel("none")}>{t("Think again")}</button>
                   <button
                     type="button"
                     className="settings-device-action is-danger"
                     disabled={!enableAcked || busy !== null}
                     onClick={() => void enableIdentity()}
                   >
-                    {busy === "enable" ? "正在生成密钥…" : "确认启用"}
+                    {busy === "enable" ? t("Generating keys…") : t("Confirm enable")}
                   </button>
                 </div>
               </div>
@@ -387,14 +384,14 @@ export function IdentitySection() {
                 <ShieldCheck size={19} strokeWidth={1.7} />
               </span>
               <span className="settings-device-meta">
-                <span className="settings-device-name">本机观看端身份</span>
+                <span className="settings-device-name">{t("Local viewer identity")}</span>
                 <span className="settings-device-status">
-                  <span>身份指纹</span>
+                  <span>{t("Identity fingerprint")}</span>
                   <span className="settings-identity-fp">{formatFingerprintText(view?.keyFp)}</span>
                 </span>
                 {phase === "ready" ? (
                   <span className="settings-device-status">
-                    <span>内容钥指纹</span>
+                    <span>{t("Content key fingerprint")}</span>
                     <span className="settings-identity-fp">{formatFingerprintText(view?.ackFp)}</span>
                     {/* The separator belongs to the backup status after it:
                         keep both in one unbreakable flex item so a wrap
@@ -404,7 +401,7 @@ export function IdentitySection() {
                     <span className="settings-identity-backup">
                       <span className="settings-device-sep">·</span>
                       <span>{backupStatusTextOf(view as IdentityStateView)}</span>
-                      {view?.backedUpAt ? <span>（{lastOnlineTextOf(view.backedUpAt, now)}）</span> : null}
+                      {view?.backedUpAt ? <span>{t("(")}{lastOnlineTextOf(view.backedUpAt, now)}{t(")")}</span> : null}
                     </span>
                   </span>
                 ) : null}
@@ -420,7 +417,7 @@ export function IdentitySection() {
                     disabled={busy !== null}
                     onClick={() => void enableIdentity()}
                   >
-                    {busy === "enable" ? "正在登记…" : "重新登记"}
+                    {busy === "enable" ? t("Registering…") : t("Register again")}
                   </button>
                 ) : null}
                 {phase === "ready" ? (
@@ -429,18 +426,14 @@ export function IdentitySection() {
                     className="settings-device-action"
                     disabled={busy !== null}
                     onClick={() => setPanel(panel === "export" ? "none" : "export")}
-                  >
-                    导出备份
-                  </button>
+                  >{t("Export backup")}</button>
                 ) : null}
                 <button
                   type="button"
                   className="settings-device-action"
                   disabled={busy !== null}
                   onClick={() => setPanel(panel === "import" ? "none" : "import")}
-                >
-                  导入备份
-                </button>
+                >{t("Import backup")}</button>
                 {/* Forget is offered in every live phase, ready included:
                     the shared confirmation panel below carries the
                     ACK-loss warning, so the ready state needs no weaker
@@ -450,11 +443,9 @@ export function IdentitySection() {
                     type="button"
                     className="settings-device-action"
                     disabled={busy !== null || !bridge?.forget}
-                    title={bridge?.forget ? undefined : "当前连接不支持忘记本机身份"}
+                    title={bridge?.forget ? undefined : t("This connection does not support forgetting the local identity")}
                     onClick={() => setPanel(panel === "forget" ? "none" : "forget")}
-                  >
-                    忘记本机身份
-                  </button>
+                  >{t("Forget local identity")}</button>
                 ) : null}
               </span>
             </div>
@@ -476,23 +467,17 @@ export function IdentitySection() {
 
             {panel === "forget" ? (
               <div className="settings-identity-panel" data-settings-identity-panel="forget">
-                <p>
-                  忘记本机身份会清掉这个浏览器里的身份密钥和内容钥副本，回到未启用状态；之后可以重新启用，生成一副全新的密钥。
-                </p>
-                <p className="settings-identity-warning">
-                  注意：如果这把内容钥没有别的副本（口令备份，或其它持有它的设备），用它加密过的历史将无法再解开。中转服务名册里若有本机的登记行，不受本操作影响，需要时在下方名册里另行撤销。
-                </p>
+                <p>{t("Forgetting the local identity will remove the identity key and content key copy from this browser, returning it to the disabled state. You can then enable it again to generate a completely new key pair.")}</p>
+                <p className="settings-identity-warning">{t("Note: If there are no other copies of this content key (a password-protected backup or another device holding it), history encrypted with it can no longer be decrypted. If the relay service roster contains a registration for this device, this action will not affect it; revoke it separately in the roster below if needed.")}</p>
                 <div className="settings-identity-actions">
-                  <button type="button" className="settings-device-action" onClick={() => setPanel("none")}>
-                    取消
-                  </button>
+                  <button type="button" className="settings-device-action" onClick={() => setPanel("none")}>{t("Cancel")}</button>
                   <button
                     type="button"
                     className="settings-device-action is-danger"
                     disabled={busy !== null || !bridge?.forget}
                     onClick={() => void runForget()}
                   >
-                    {busy === "forget" ? "正在清除…" : "确认忘记本机身份"}
+                    {busy === "forget" ? t("Clearing…") : t("Confirm forgetting local identity")}
                   </button>
                 </div>
               </div>
@@ -502,23 +487,17 @@ export function IdentitySection() {
               <div className="settings-identity-panel" data-settings-identity-panel="backup-recommendation">
                 <p>{IDENTITY_BACKUP_RECOMMENDATION}</p>
                 <div className="settings-identity-actions">
-                  <button type="button" className="settings-device-action" onClick={() => setJustEnabled(false)}>
-                    稍后再说
-                  </button>
-                  <button type="button" className="settings-device-action" onClick={() => setPanel("export")}>
-                    现在创建口令备份
-                  </button>
+                  <button type="button" className="settings-device-action" onClick={() => setJustEnabled(false)}>{t("Maybe later")}</button>
+                  <button type="button" className="settings-device-action" onClick={() => setPanel("export")}>{t("Create a password-protected backup now")}</button>
                 </div>
               </div>
             ) : null}
 
             {panel === "export" && phase === "ready" ? (
               <div className="settings-identity-panel" data-settings-identity-panel="export">
-                <p>
-                  给备份设一个口令。备份文件里只有被口令加密过的内容钥；没有这个口令，谁拿到文件也解不开。口令本身不会被保存或发送到任何地方。
-                </p>
+                <p>{t("Set a password for the backup. The backup file contains only the content key, encrypted with this password; nobody who gets the file can decrypt it without the password. The password itself will not be saved or sent anywhere.")}</p>
                 <label className="settings-identity-field">
-                  <span>备份口令（至少 {BACKUP_PASSPHRASE_MIN_LENGTH} 个字符）</span>
+                  <span>{t("Backup password (at least ")}{BACKUP_PASSPHRASE_MIN_LENGTH}{t(" characters)")}</span>
                   <input
                     type="password"
                     autoComplete="new-password"
@@ -527,7 +506,7 @@ export function IdentitySection() {
                   />
                 </label>
                 <label className="settings-identity-field">
-                  <span>再输入一次</span>
+                  <span>{t("Enter again")}</span>
                   <input
                     type="password"
                     autoComplete="new-password"
@@ -537,16 +516,14 @@ export function IdentitySection() {
                 </label>
                 {exportError ? <p className="settings-identity-error">{exportError}</p> : null}
                 <div className="settings-identity-actions">
-                  <button type="button" className="settings-device-action" onClick={() => setPanel("none")}>
-                    取消
-                  </button>
+                  <button type="button" className="settings-device-action" onClick={() => setPanel("none")}>{t("Cancel")}</button>
                   <button
                     type="button"
                     className="settings-device-action"
                     disabled={busy !== null}
                     onClick={() => void runExport()}
                   >
-                    {busy === "export" ? "正在生成…" : "生成并下载备份"}
+                    {busy === "export" ? t("Generating…") : t("Generate and download backup")}
                   </button>
                 </div>
               </div>
@@ -554,21 +531,17 @@ export function IdentitySection() {
 
             {panel === "import" ? (
               <div className="settings-identity-panel" data-settings-identity-panel="import">
-                <p>
-                  选择一份身份备份文件并输入当时设的口令，内容钥会恢复到本机。恢复成功后，本机与备份对应的内容钥指纹一致。
-                  {phase === "ready" ? "注意：本机现在已有内容钥，导入会覆盖它。" : ""}
+                <p>{t("Select an identity backup file and enter the password you set for it. The content key will be restored to this device. After a successful restore, the content key fingerprints on this device and in the backup will match.")}{phase === "ready" ? t("Note: This device already has a content key. Importing will replace it.") : ""}
                 </p>
                 <div className="settings-identity-actions is-start">
-                  <button type="button" className="settings-device-action" onClick={() => fileInput.current?.click()}>
-                    选择备份文件
-                  </button>
+                  <button type="button" className="settings-device-action" onClick={() => fileInput.current?.click()}>{t("Choose backup file")}</button>
                   {importName ? <span className="settings-identity-file-name">{importName}</span> : null}
                   {importPkg ? (
-                    <span className="settings-identity-fp">内容钥指纹 {formatFingerprintText(importPkg.ackFp)}</span>
+                    <span className="settings-identity-fp">{t("Content key fingerprint ")}{formatFingerprintText(importPkg.ackFp)}</span>
                   ) : null}
                 </div>
                 <label className="settings-identity-field">
-                  <span>备份口令</span>
+                  <span>{t("Backup password")}</span>
                   <input
                     type="password"
                     autoComplete="off"
@@ -578,16 +551,14 @@ export function IdentitySection() {
                 </label>
                 {importError ? <p className="settings-identity-error">{importError}</p> : null}
                 <div className="settings-identity-actions">
-                  <button type="button" className="settings-device-action" onClick={() => setPanel("none")}>
-                    取消
-                  </button>
+                  <button type="button" className="settings-device-action" onClick={() => setPanel("none")}>{t("Cancel")}</button>
                   <button
                     type="button"
                     className="settings-device-action"
                     disabled={!importPkg || !importPass || busy !== null}
                     onClick={() => void runImport()}
                   >
-                    {busy === "import" ? "正在恢复…" : "导入并恢复内容钥"}
+                    {busy === "import" ? t("Restoring…") : t("Import and restore content key")}
                   </button>
                 </div>
                 <input
@@ -609,12 +580,12 @@ export function IdentitySection() {
       </SettingsGroup>
 
       <SettingsGroup
-        label="已授权观看端"
-        tooltip="观看端名册只登记公钥（公开数据），私钥与内容钥永远不会发给中转服务。"
+        label={t("Authorized viewers")}
+        tooltip={t("The viewer registry only stores public keys (public data). Private keys and content keys are never sent to the relay.")}
       >
         {roster.phase === "loading" ? (
           <div className="settings-row">
-            <span className="settings-device-empty">正在读取观看端名册…</span>
+            <span className="settings-device-empty">{t("Reading viewer registry…")}</span>
           </div>
         ) : null}
         {roster.phase === "unsupported" ? (
@@ -629,12 +600,12 @@ export function IdentitySection() {
         ) : null}
         {roster.phase === "error" ? (
           <div className="settings-row">
-            <span className="settings-identity-error">读取观看端名册失败：{roster.text}</span>
+            <span className="settings-identity-error">{t("Failed to read viewer registry:")}{roster.text}</span>
           </div>
         ) : null}
         {roster.phase === "ready" && roster.rows.length === 0 ? (
           <div className="settings-row">
-            <span className="settings-device-empty">还没有登记过观看端身份</span>
+            <span className="settings-device-empty">{t("No viewer identities have been registered yet")}</span>
           </div>
         ) : null}
         {roster.phase === "ready"
@@ -648,7 +619,7 @@ export function IdentitySection() {
                   <span className="settings-device-meta">
                     <span className="settings-device-name">
                       {row.name}
-                      {self ? <span className="settings-device-default">当前浏览器</span> : null}
+                      {self ? <span className="settings-device-default">{t("Current browser")}</span> : null}
                     </span>
                     <span className="settings-device-status">
                       <span>{viewerStatusTextOf(row, now)}</span>
@@ -662,11 +633,9 @@ export function IdentitySection() {
                         type="button"
                         className="settings-device-action is-danger"
                         disabled={busy !== null || !bridge?.revokeViewer}
-                        title={bridge?.revokeViewer ? undefined : "当前连接不支持撤销观看端"}
+                        title={bridge?.revokeViewer ? undefined : t("The current connection does not support revoking viewers")}
                         onClick={() => setRevokeTarget(row)}
-                      >
-                        撤销
-                      </button>
+                      >{t("Revoke")}</button>
                     ) : null}
                   </span>
                 </div>
@@ -675,21 +644,17 @@ export function IdentitySection() {
           : null}
         {revokeTarget ? (
           <div className="settings-identity-panel" data-settings-identity-panel="revoke">
-            <p>
-              确认撤销观看端「{revokeTarget.name}」？撤销后它无法再登录本账号。
-            </p>
+            <p>{t("Revoke viewer “")}{revokeTarget.name}{t("”? It will no longer be able to log in to this account.")}</p>
             <p className="settings-identity-warning">{VIEWER_REVOKE_ACK_NOTICE}</p>
             <div className="settings-identity-actions">
-              <button type="button" className="settings-device-action" onClick={() => setRevokeTarget(null)}>
-                取消
-              </button>
+              <button type="button" className="settings-device-action" onClick={() => setRevokeTarget(null)}>{t("Cancel")}</button>
               <button
                 type="button"
                 className="settings-device-action is-danger"
                 disabled={busy !== null}
                 onClick={() => void runRevoke()}
               >
-                {busy === "revoke" ? "正在撤销…" : "确认撤销"}
+                {busy === "revoke" ? t("Revoking…") : t("Confirm revocation")}
               </button>
             </div>
           </div>

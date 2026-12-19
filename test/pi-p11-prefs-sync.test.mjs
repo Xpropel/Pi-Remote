@@ -1,7 +1,7 @@
-// P11 B0：prefs 增量 + mobileNav prefs-sync（additive）测试。
-// 覆盖：PiPrefs 迁移默认/非法/clamp（不升版本）；cleanPrefsSubset 白名单 additive/枚举/旧字段兼容；
-// 真 relay 双 viewer 跨设备同步（A 改 drawer → B 读到 → B 改 list → A 收到广播）；宽度/折叠不进同步子集；
-// serverName additive（auth_result + healthz，旧 relay 缺失时 UI fallback 由 pi-p11-framework 覆盖）。
+// P11 B0: prefs additions + mobileNav prefs-sync (additive) tests.
+// Covers: PiPrefs migration defaults/invalid/clamp (version unchanged); cleanPrefsSubset allowlist/enums/legacy compatibility;
+// live relay cross-device sync (A sets drawer -> B reads -> B sets list -> A receives broadcast); width/collapsed excluded from sync subset;
+// serverName additive (auth_result + healthz; UI fallback when missing covered in pi-p11-framework).
 import test from "node:test"
 import assert from "node:assert/strict"
 import fs from "node:fs"
@@ -46,7 +46,7 @@ function viewerClient(port) {
         const hit = frames.find((f) => !f.__taken && pred(f))
         if (hit) { hit.__taken = true; return Promise.resolve(hit) }
         return new Promise((res, rej) => {
-          const w = { pred, resolve: (m) => { m.__taken = true; res(m) }, timer: setTimeout(() => { waiters.splice(waiters.indexOf(w), 1); rej(new Error(`等待 ${what} 超时`)) }, ms) }
+          const w = { pred, resolve: (m) => { m.__taken = true; res(m) }, timer: setTimeout(() => { waiters.splice(waiters.indexOf(w), 1); rej(new Error(`Timed out waiting for ${what}`)) }, ms) }
           waiters.push(w)
         })
       },
@@ -63,7 +63,7 @@ async function viewerAuth(relay) {
   return v
 }
 
-test("PiPrefs 增量：默认 list/272/展开/常驻搜索关；非法回落；clamp 宽度；不升版本", () => {
+test("PiPrefs additions: defaults list/272/expanded/persistent-search-off; invalid fallbacks; width clamp; version unchanged", () => {
   assert.equal(prefs.PI_PREFS_VERSION, 1)
   const d = prefs.migratePiPrefs(null)
   assert.equal(d.mobileNav, "list")
@@ -87,17 +87,17 @@ test("PiPrefs 增量：默认 list/272/展开/常驻搜索关；非法回落；c
   assert.equal(prefs.mobileNavFromPrefsSubset({}), null)
 })
 
-test("relay cleanPrefsSubset（additive）：mobileNav 枚举放行、旧字段兼容、未知字段丢弃", () => {
+test("relay cleanPrefsSubset (additive): allows mobileNav enum, keeps legacy fields, drops unknown fields", () => {
   assert.deepEqual(cleanPrefsSubset({ mobileNav: "drawer" }), { mobileNav: "drawer" })
   assert.deepEqual(cleanPrefsSubset({ mobileNav: "list" }), { mobileNav: "list" })
   assert.equal(cleanPrefsSubset({ mobileNav: "drawer2" }), null)
   assert.equal(cleanPrefsSubset({ mobileNav: 1 }), null)
-  assert.deepEqual(cleanPrefsSubset({ theme: "night", mobileNav: "list" }), { theme: "night", mobileNav: "list" }, "旧外观字段兼容")
-  assert.deepEqual(cleanPrefsSubset({ theme: "night", sidebarWidth: 300, sidebarCollapsed: true, faces: "x" }), { theme: "night" }, "本设备字段/未知字段不入同步")
-  assert.deepEqual(cleanPrefsSubset({ sidebarWidth: 300 }), null, "只有设备本地字段 → 无合法同步字段")
+  assert.deepEqual(cleanPrefsSubset({ theme: "night", mobileNav: "list" }), { theme: "night", mobileNav: "list" }, "legacy appearance field stays compatible")
+  assert.deepEqual(cleanPrefsSubset({ theme: "night", sidebarWidth: 300, sidebarCollapsed: true, faces: "x" }), { theme: "night" }, "device-local and unknown fields are excluded from sync")
+  assert.deepEqual(cleanPrefsSubset({ sidebarWidth: 300 }), null, "device-local fields only yields null")
 })
 
-test("真 relay 跨设备：A 改 drawer → B 认证快照读到；B 改 list → A 收到 prefs_changed 广播", async () => {
+test("live relay cross-device sync: A sets drawer -> B reads snapshot; B sets list -> A receives prefs_changed", async () => {
   const dir = mkTemp()
   const relay = await bootRelay(dir)
   try {
@@ -105,14 +105,14 @@ test("真 relay 跨设备：A 改 drawer → B 认证快照读到；B 改 list �
     a.send({ type: "prefs_set", subset: { mobileNav: "drawer" } })
     const saved = await a.type("prefs_saved")
     assert.ok(saved.rev >= 1)
-    // B 设备（另一个 viewer 连接）认证即读到账号级快照
+    // Device B (another viewer connection) receives the account snapshot on auth.
     const b = await viewerAuth(relay)
     assert.equal(b.frames.find((f) => f.type === "auth_result").prefs.subset.mobileNav, "drawer")
-    // B 改回 list → A 收到广播（发送端不收回声，A 是另一 socket）
+    // B switches back to list -> A receives broadcast (sender gets no echo).
     b.send({ type: "prefs_set", subset: { mobileNav: "list" } })
     const changed = await a.type("prefs_changed")
     assert.equal(changed.subset.mobileNav, "list")
-    // B 断线重连（同账号）仍能从存储恢复
+    // Reconnecting viewer restores the latest persisted value.
     b.close()
     const c = await viewerAuth(relay)
     assert.equal(c.frames.find((f) => f.type === "auth_result").prefs.subset.mobileNav, "list")
@@ -123,25 +123,25 @@ test("真 relay 跨设备：A 改 drawer → B 认证快照读到；B 改 list �
   }
 })
 
-test("serverName additive：auth_result 仅非空携带；healthz 带；旧 relay 缺失时 serverInfo 不报错", async () => {
+test("serverName additive: auth_result sends only when non-empty; healthz includes it; missing field handled cleanly", async () => {
   assert.deepEqual(serverInfo({ proto: 4, caps: [] }), { proto: 4, caps: [] })
-  assert.equal(serverInfo({ proto: 4, caps: [], serverName: "上海中转" }).serverName, "上海中转")
+  assert.equal(serverInfo({ proto: 4, caps: [], serverName: "Shanghai Relay" }).serverName, "Shanghai Relay")
   assert.equal(serverInfo({ proto: 4, caps: [], serverName: "   " }).serverName, undefined)
   assert.equal(serverInfo({ proto: 4, caps: [], serverName: "x".repeat(100) }).serverName.length, 64)
   const dir = mkTemp()
-  const relay = await bootRelay(dir, { serverName: "上海中转" })
+  const relay = await bootRelay(dir, { serverName: "Shanghai Relay" })
   try {
     const v = await viewerAuth(relay)
-    assert.equal(v.frames.find((f) => f.type === "auth_result").serverName, "上海中转")
+    assert.equal(v.frames.find((f) => f.type === "auth_result").serverName, "Shanghai Relay")
     const res = await fetch(`http://127.0.0.1:${relay.viewerPort}/healthz`)
     const body = await res.json()
-    assert.equal(body.serverName, "上海中转")
+    assert.equal(body.serverName, "Shanghai Relay")
     v.close()
   } finally {
     await relay.close()
     fs.rmSync(dir, { recursive: true, force: true })
   }
-  // 未配置 serverName：auth_result 不带字段（客户端回退 hostname）
+  // No serverName configured: auth_result omits the field (client falls back to hostname).
   const dir2 = mkTemp()
   const relay2 = await bootRelay(dir2)
   try {
@@ -155,12 +155,12 @@ test("serverName additive：auth_result 仅非空携带；healthz 带；旧 rela
 })
 
 
-test("mobileNav 采用逻辑：只在服务端值变化时采用，不得把用户刚改的本地值打回旧服务端值", () => {
+test("mobileNav adoption logic: only adopts on server value change so local toggles never revert to stale server state", () => {
   const fs = require("node:fs")
   const path = require("node:path")
   const src = fs.readFileSync(path.join(process.cwd(), "ui/src/pi/PiApp.tsx"), "utf8")
-  assert.match(src, /lastAdoptedNav/, "需要记录已采用的服务端值（防止本地点击被旧快照回滚）")
-  assert.match(src, /localNavRef\.current = ui\.prefs\.mobileNav/, "采用 effect 用 ref 读本地当前值，避免把 mobileNav 放进依赖")
-  assert.match(src, /if \(!syncedNav \|\| syncedNav === lastAdoptedNav\.current\) return/, "服务端值未变化时不重复采用")
-  assert.doesNotMatch(src, /\}, \[syncedNav, ui\.prefs\.mobileNav, act\]\)/, "采用 effect 不得依赖本地 mobileNav（否则用户点击后立即回滚）")
+  assert.match(src, /lastAdoptedNav/, "tracks last adopted server value to avoid reverting local clicks")
+  assert.match(src, /localNavRef\.current = ui\.prefs\.mobileNav/, "reads current local value via ref instead of adding mobileNav to deps")
+  assert.match(src, /if \(!syncedNav \|\| syncedNav === lastAdoptedNav\.current\) return/, "does not re-adopt unchanged server value")
+  assert.doesNotMatch(src, /\}, \[syncedNav, ui\.prefs\.mobileNav, act\]\)/, "adoption effect must not depend on local mobileNav")
 })

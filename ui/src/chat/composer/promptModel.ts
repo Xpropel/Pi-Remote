@@ -1,14 +1,15 @@
 /**
- * 本机弹窗等待（ui_prompt）、对话框内容卡（dialog_open / close，O1 / O2）、扩展状态快照（ext_status）的纯归约与文案。
- * P7 B2g：从 chat/composer/PromptWaiting.tsx 原样挪出（函数体、类型一字不改），relay/useRelay.ts 改从这里 import；
- * PromptWaiting.tsx 只 import 后转出，B3c 删它时不影响 useRelay 和测试。纯函数，node --test 直接加载。
+ * Pure reducers and copy for local prompt waiting (ui_prompt), dialog content cards (dialog_open / close, O1 / O2), and extension status snapshots (ext_status).
+ * P7 B2g: moved verbatim from chat/composer/PromptWaiting.tsx (function bodies and types unchanged); relay/useRelay.ts imports from here.
+ * PromptWaiting.tsx only imports and re-exports, so removing it in B3c does not affect useRelay or tests. Pure functions loaded directly by node --test.
  */
+import { t, tpl } from "../../i18n/index.ts"
 export type UiPrompt = {
-  /** 事件里的 kind，没有就留空；不补猜类型。 */
+  /** kind from the event; leave empty if absent rather than guessing. */
   kind: string
-  /** 事件里的 title（relay 已截到 120 字），没有就留空；不编造弹窗文案。 */
+  /** title from the event (already truncated to 120 chars by relay); leave empty if absent rather than inventing prompt copy. */
   title: string
-  /** 第一次看到同一个弹窗的本地时刻（同 kind/title 的重放不重置计时）。 */
+  /** Local timestamp when this prompt was first seen (replays with the same kind/title do not reset the timer). */
   startedAt: number
 }
 
@@ -23,10 +24,10 @@ function textField(value: unknown): string {
 }
 
 /**
- * ui_prompt_start / ui_prompt_end 的事件归约。
- *  - end 立即清空；
- *  - start 建立或更新；同一 kind/title 的重放（重连补发）保留 startedAt，换弹窗才重新计时；
- *  - 未知事件原样返回，空 start 也只表示“有弹窗”，不补任何内容。
+ * Reducer for ui_prompt_start / ui_prompt_end events.
+ *  - end clears immediately;
+ *  - start creates or updates; replaying the same kind/title (reconnect backfill) keeps startedAt, and a different prompt restarts the timer;
+ *  - unknown events return as-is; an empty start only indicates "prompt active" without filling in placeholder content.
  */
 export function uiPromptAfterEvent(current: UiPrompt | null, event: UiPromptEvent, now: number): UiPrompt | null {
   if (!event || typeof event !== "object") return current
@@ -38,28 +39,28 @@ export function uiPromptAfterEvent(current: UiPrompt | null, event: UiPromptEven
   return { kind, title, startedAt }
 }
 
-/* ---------------- 对话框观察（O1）：dialog_open/close 与 ext_status 的归约 ---------------- */
+/* ---------------- Dialog observation (O1): reducers for dialog_open/close and ext_status ---------------- */
 
 export type DialogCard = {
   dialogId: string
-  /** select / confirm / input / editor / multiselect（custom 不会被捕获，见定版不做清单）。 */
+  /** select / confirm / input / editor / multiselect (custom is not captured per the finalized out-of-scope list). */
   kind: string
   title?: string
   options?: string[]
-  /** 选项总数（选项被协议上限截断时才有，> options.length）。 */
+  /** Total option count (present only when options are truncated by the protocol limit, > options.length). */
   optionsTotal?: number
-  /** 多选（multiselect）的最少选择数（桥侧组帧已钳制；缺失按 1）。 */
+  /** Minimum selections for multiselect (clamped on the bridge when framing; defaults to 1 if omitted). */
   minSelect?: number
-  /** 多选（multiselect）的最多选择数（缺失按选项总数）。 */
+  /** Maximum selections for multiselect (defaults to total options if omitted). */
   maxSelect?: number
   message?: string
   placeholder?: string
   prefill?: string
-  /** 宿主给的超时（毫秒）：有它才有真 deadline 倒计时，没有就只显示已等待。 */
+  /** Host-provided timeout (ms): shows a real deadline countdown when present, otherwise elapsed wait time only. */
   timeout?: number
-  /** 帧内 startedAt（扩展捕获时刻）：多端计时统一以它为锚，不用本地到达时刻。 */
+  /** Frame startedAt (capture time in extension): shared timing anchor across clients instead of local arrival time. */
   startedAt: number
-  /** O2 接管中的 dialog（dialog_open.answerable）：网页端可直接应答；观察态（undefined）只读。 */
+  /** O2 takeover dialog (dialog_open.answerable): web clients can answer directly; observation mode (undefined) is read-only. */
   answerable?: boolean
   /**
    * (b+) this dialog arrived sealed (textEnc) and was opened here:
@@ -108,7 +109,7 @@ function rawText(value: unknown): string {
   return typeof value === "string" ? value : ""
 }
 
-/** dialog_open 帧 → 内容卡。无 dialogId/kind 的坏帧不建卡（返回 null，归约保留上一帧）。 */
+/** dialog_open frame -> content card. Malformed frames missing dialogId/kind do not create a card (returns null; reducer keeps previous state). */
 export function normalizeDialogCard(event: DialogEvent, now: number): DialogCard | null {
   const dialogId = textField(event.dialogId)
   const kind = textField(event.kind)
@@ -152,16 +153,16 @@ export function normalizeDialogCard(event: DialogEvent, now: number): DialogCard
   return card
 }
 
-/** 应答动作（一期决策面）：allow = Allow once / confirm 的确认；submit 带值（选项原文、输入文本）；
- * deny 带可选理由 — 理由只给人看，不回传模型（定版）。
- * 多选（G3）走 submit + values 数组（选项原文集合，与 value 互斥）。 */
+/** Answer action (phase 1 decision surface): allow = Allow once / confirm acknowledgement; submit carries a value (raw option or input text);
+ * deny carries an optional reason -- human-visible only, never sent back to the model (finalized).
+ * multiselect (G3) uses submit + values array (set of raw options, mutually exclusive with value). */
 export type DialogAnswer = { action: "allow" | "submit" | "deny"; value?: string; values?: string[]; note?: string }
 
-/** 应答发送结果：ok 已被桥接受；gone 弹窗已被处理（他端先答/已关闭）；error 发送层失败（可重试）。 */
+/** Answer send result: ok = accepted by bridge; gone = already handled (answered elsewhere / closed); error = transport failure (retryable). */
 export type DialogAnswerResult = "ok" | "gone" | "error"
 
-/** 已拒绝回执：dialog_close{reason:"denied"} 的呈现载体。独立于 dialogs 列表 —
- * 卡片关闭即从 waiting 消失，回执只留「已拒绝 + 理由原文」给人看，可手动关掉。 */
+/** Denied receipt: presentation carrier for dialog_close{reason:"denied"}. Independent of the dialogs list --
+ * the card leaves waiting on close, and the receipt keeps only "denied + raw reason" for the user to read and dismiss manually. */
 export type DialogReceipt = {
   dialogId: string
   kind: string
@@ -170,8 +171,8 @@ export type DialogReceipt = {
   at: number
 }
 
-/** dialog_close 事件 → 拒绝回执：仅 reason==="denied" 产出，其余关闭（answered/timeout/aborted）不留回执。
- * kind/标题从被关的卡片取（close 事件本身不带）。 */
+/** dialog_close event -> denial receipt: produced only when reason==="denied"; other close reasons (answered/timeout/aborted) leave no receipt.
+ * kind/title are taken from the closed card (the close event itself omits them). */
 export function dialogReceiptOf(event: DialogEvent, card: DialogCard | undefined, now = Date.now()): DialogReceipt | null {
   if (!event || typeof event !== "object" || event.type !== "dialog_close") return null
   if (event.reason !== "denied") return null
@@ -185,9 +186,9 @@ export function dialogReceiptOf(event: DialogEvent, card: DialogCard | undefined
 }
 
 /**
- * dialog_open / dialog_close 的多槽归约。
- *  - open 按 dialogId 建卡或原位更新（重连补发同 id 不新增、不动 startedAt——帧里带着）；
- *  - close 按 dialogId 摘卡；未知 id / 坏帧 / 无关事件原样返回同一引用。
+ * Multi-slot reducer for dialog_open / dialog_close.
+ *  - open creates or updates in place by dialogId (reconnect backfill with the same id does not duplicate or touch startedAt -- carried in the frame);
+ *  - close removes by dialogId; unknown id / malformed frame / unrelated event returns the same reference.
  */
 export function dialogsAfterEvent(current: DialogCard[], event: DialogEvent, now = Date.now()): DialogCard[] {
   if (!event || typeof event !== "object") return current
@@ -246,7 +247,7 @@ export type ExtStatusSnapshot = {
   widgets: ExtStatusWidget[]
   title: string | null
   working: Record<string, unknown> | null
-  /** tap 健康度：{ state: "ok" | "failed" | "off" }；failed 时 UI 回退信号模式并给出提示。 */
+  /** tap health: { state: "ok" | "failed" | "off" }; when failed, the UI falls back to signal mode and shows a notice. */
   tap: { state: string } | null
   /** Device-side switch truth (remote answer, approval gate, ask_user); null on older bridges. */
   switches: ExtStatusSwitches | null
@@ -264,7 +265,7 @@ export type ExtStatusEvent = {
   at?: unknown
 }
 
-/** ext_status 全量快照归约：坏帧（statuses 不是对象）保留上一份，不清空。 */
+/** Full ext_status snapshot reducer: malformed frames (statuses is not an object) keep the previous snapshot instead of clearing. */
 export function extStatusAfterEvent(current: ExtStatusSnapshot | null, event: ExtStatusEvent): ExtStatusSnapshot | null {
   if (!event || typeof event !== "object" || event.type !== "ext_status") return current
   if (!event.statuses || typeof event.statuses !== "object" || Array.isArray(event.statuses)) return current
@@ -298,27 +299,27 @@ export function extStatusAfterEvent(current: ExtStatusSnapshot | null, event: Ex
 }
 
 const DIALOG_KIND_LABELS: Record<string, string> = {
-  select: "选择",
-  confirm: "确认",
-  input: "输入",
-  editor: "编辑",
-  custom: "自定义",
+  select: t("Select"),
+  confirm: t("Confirm"),
+  input: t("Input"),
+  editor: t("Edit"),
+  custom: t("Custom"),
 }
 
 export function dialogKindLabel(kind: string): string {
-  return DIALOG_KIND_LABELS[kind] || kind || "弹窗"
+  return DIALOG_KIND_LABELS[kind] || kind || t("Popup")
 }
 
 
-/** 单个 dialog 的计时文案：有 timeout 显示真剩余，没有显示已等待（锚点都是帧内 startedAt）。 */
+/** Timing copy for a single dialog: shows real remaining time when timeout is set, otherwise elapsed wait time (both anchored to frame startedAt). */
 export function formatDialogTiming(dialog: DialogCard, now: number): string {
   if (typeof dialog.timeout === "number" && dialog.timeout > 0) {
-    return `剩余 ${formatPromptWait(Math.max(0, dialog.startedAt + dialog.timeout - now))}`
+    return tpl`${formatPromptWait(Math.max(0, dialog.startedAt + dialog.timeout - now))} remaining`
   }
-  return `已等待 ${formatPromptWait(now - dialog.startedAt)}`
+  return tpl`Waited ${formatPromptWait(now - dialog.startedAt)}`
 }
 
-/** 等待时长：秒级 tick；超过一小时才带小时，避免 390 宽的状态条被撑开。 */
+/** Wait duration: ticks per second; shows hours only past one hour so the 390px status bar does not stretch. */
 export function formatPromptWait(ms: number): string {
   const total = Math.max(0, Math.floor(ms / 1000))
   const hours = Math.floor(total / 3600)

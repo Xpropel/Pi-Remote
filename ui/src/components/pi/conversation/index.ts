@@ -1,4 +1,4 @@
-// b 区对外出口（design §6.4）。跨区导出件：PiTranscript（a、c 用）、PiApprovalCard。画廊 mock 在开发画廊的 fixtures/gallery/b.ts。
+// Public exports for section b (design §6.4). Cross-section exports: PiTranscript (used by a, c), PiApprovalCard. Gallery mocks live in dev gallery fixtures/gallery/b.ts.
 // import { PiTranscript } from "@/components/pi/conversation"
 export * from "./PiTranscript"
 export * from "./PiApprovalCard"

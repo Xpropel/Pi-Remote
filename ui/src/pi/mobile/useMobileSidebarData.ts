@@ -42,6 +42,7 @@ import { useNow } from "@/pi/hooks/useNow"
 import { usePiSettingsPrefs } from "@/pi/hooks/usePiSettingsPrefs"
 import { effectiveSidebarArchivesOf, filterSessionsByRetention } from "@/pi/model/settingsHost"
 import { publishSidebarLocal, subscribeSidebarLocal } from "../sidebar/useSidebarLocal.ts"
+import { translate as __piT } from "../../i18n/index.ts"
 
 export interface MobileSidebarDataInput {
   style: PiSidebarStyle
@@ -49,7 +50,7 @@ export interface MobileSidebarDataInput {
   search?: PiSidebarSearchState
   localPages?: PiSidebarLocalPage[]
   deviceMenuOpen?: boolean
-  /** 归档视图：列表只剩本机归档的行，组全部展开（同桌面侧栏） */
+  /** Archive view: list only locally archived rows with all groups expanded (matches desktop sidebar) */
   archiveView?: boolean
 }
 
@@ -74,9 +75,9 @@ function markerStatus(marker: string) {
 }
 
 /**
- * B3 宿主适配：relay（VariantAppProps，纯读字段）→ arch PiSidebarData。
- * 数据行仍走既有 sidebarSource/sidebarGroups 纯函数（不另写数据层），pin/archive/文件夹折叠走 arch storage 本机状态。
- * 账号维度用 relay 服务器名（不是用户名）；scope = 服务器::设备，换设备/清缓存不同步，诚实提示由 action 弹。
+ * B3 host adapter: relay (VariantAppProps, read-only fields) -> arch PiSidebarData.
+ * Rows still flow through existing sidebarSource/sidebarGroups pure functions (no parallel data layer); pin/archive/folder collapse live in arch storage local state.
+ * Account key uses the relay server name (not username); scope = server::device (switching devices or clearing storage does not sync; actions show honest notices).
  */
 export function useMobileSidebarData(p: VariantAppProps, input: MobileSidebarDataInput) {
   const { relay } = p
@@ -115,7 +116,7 @@ export function useMobileSidebarData(p: VariantAppProps, input: MobileSidebarDat
     try {
       window.localStorage.setItem(PI_SIDEBAR_LOCAL_STORAGE_KEY, serializeSidebarLocalState(next))
     } catch {
-      // 存量/隐私模式失败：本会话内仍可用（不假装已持久化）
+      // Quota/private-mode write failure: remains usable in-session without pretending it persisted
     }
     publishSidebarLocal(next)
   }, [])
@@ -153,14 +154,14 @@ export function useMobileSidebarData(p: VariantAppProps, input: MobileSidebarDat
       [...base.devices].map((device) => ({ id: device.id, name: device.name, online: device.online, platform: device.platform, current: device.id === relay.selectedDeviceId })),
       relay.selectedDeviceId ?? null,
     )
-    // 搜索页按这份数据筛：开着时不截行，「更多 N」里收起的会话也搜得到（列表 / 抽屉这时被搜索页盖住）
+    // Search page filters from this data: uncap row limits while open so sessions hidden behind "More N" stay searchable (list/drawer are covered)
     const uncapped = input.search?.open ? { maxRows: Number.POSITIVE_INFINITY } : {}
     // Same scoping as the desktop sidebar: the list belongs to the
     // selected device — only its folders, headers without the device
     // prefix. No selection yet -> no filter.
     const legacy = sidebarGroups(sessions, base.devices, base.attention, { grouping: p.ui.prefs.grouping, filter: relay.selectedDeviceId ?? null, expanded: p.ui.expanded, ...uncapped })
     const sessionOf = new Map(sessions.map((session) => [session.id, session]))
-    // 设计 D §2.2：一行实时状态（roomStatusLine）的输入面——房间事实按 id 索引、未读落定按 roomId 索引
+    // Design D §2.2: inputs for one-line live status (roomStatusLine) -- rooms indexed by id, unread turn ends by roomId
     const roomById = new Map(relay.rooms.map((r) => [r.id, r]))
     const turnEndByRoom = new Map(relay.roomTurnEnds.map((t) => [t.roomId, t]))
     const groups: PiSidebarGroup[] = (legacy.groups as unknown as GroupBuild[]).map((group: GroupBuild) => {
@@ -174,7 +175,7 @@ export function useMobileSidebarData(p: VariantAppProps, input: MobileSidebarDat
         const listed = sessionOf.get(row.id)
         const dev = base.devices.find((d) => d.id === (row.deviceId ?? deviceId))
         const key = sidebarSessionKeyOf(row.deviceId ?? deviceId, row.id)
-        // 状态行随本容器的 30 秒 tick（useNow）与名册广播一起重算（设计 D §2.2 不加新计时器）
+        // Status line recomputes with this container's 30s useNow tick and roster broadcasts (no extra timer per design D §2.2)
         const status = sessionStatusLineOf({ room: roomById.get(row.id), session: listed, turnEnd: turnEndByRoom.get(row.id), now })
         return {
           key,
@@ -186,9 +187,9 @@ export function useMobileSidebarData(p: VariantAppProps, input: MobileSidebarDat
           // live rows keep the relative label.
           timeLabel: row.trailingText ?? (listed && !listed.online ? storedTimeLabel(now, row.at) : relativeTimeLabel(now, row.at)),
           dateTimeLabel: fullTimeLabel(row.at),
-          // 设计 D §2.4 第四层：两行制第二行承载状态全句（waiting/running/error/done/offline）；
-          // 空闲态让位给原来的副标题（路径/设备），不拿"空闲"挤掉信息——状态优先只对有信息量的态生效；
-          // 没有副标题时才写「空闲 · N 分钟前」，第二行不留空
+          // Design D §2.4 layer 4: line 2 holds the full status sentence (waiting/running/error/done/offline);
+          // idle yields to the subtitle (path/device) so "idle" never displaces useful info;
+          // fall back to status.text only when no subtitle exists so line 2 is never blank
           summary: status.tone === "idle" ? (row.subtitle || status.text) : status.text,
           statusLine: status.text,
           cwd: listed?.cwd ?? cwd,
@@ -216,7 +217,7 @@ export function useMobileSidebarData(p: VariantAppProps, input: MobileSidebarDat
         expanded: group.expanded,
       }
     })
-    // 只数名册里还在的会话：已删掉的会话留在归档表里不算，免得入口写着有、点进去是空的
+    // Count only sessions still present in the roster so deleted archived entries do not show a phantom count
     const archivedCount = groups.reduce((count, group) => count + group.sessions.filter((session) => session.archived).length, 0)
     const overlaid = sidebarGroupsWithOverlay({ groups, pins: scopeState.pins, archives: effectiveArchives, archiveView, folders: scopeState.folders })
     const shownGroups = overlaid.filter((group) => group.sessions.length > 0 || group.kind === "pinned" || (!archiveView && group.kind === "workspace" && Boolean(group.cwd)))
@@ -226,7 +227,7 @@ export function useMobileSidebarData(p: VariantAppProps, input: MobileSidebarDat
       theme: input.theme,
       serverName: sidebarIdentityNameOf(relay.serverName, relay.relayDisplayHost || (typeof location === "undefined" ? "" : location.host)),
       serverUrl: undefined,
-      online: relay.status === "已连接",
+      online: relay.status === __piT("Connected"),
       devices: sortedDevices.map((device: PiSidebarDevice) => ({ ...device, current: device.id === relay.selectedDeviceId })),
       selectedDeviceId: relay.selectedDeviceId ?? null,
       deviceMenuOpen: input.deviceMenuOpen,
@@ -235,10 +236,10 @@ export function useMobileSidebarData(p: VariantAppProps, input: MobileSidebarDat
       // never renders the inbox row on any phone shell.
       inboxCount: base.attention.filter((item) => item.kind === "waiting" || item.kind === "error" || item.kind === "done").length,
       localPages: input.localPages,
-      newSessionLabel: "新会话",
+      newSessionLabel: __piT("New session"),
       width: clampSidebarWidth(p.ui.prefs.sidebarWidth),
       collapsed: p.ui.prefs.sidebarCollapsed,
-      // 搜索结果同桌面一份规则（sidebarSearchSessionsOf：searchSessions 命中、分组区顺序）
+      // Search results share the desktop rule (sidebarSearchSessionsOf: searchSessions matching in group order)
       search: search.open && search.query.trim() ? { ...search, results: sidebarSearchSessionsOf(shownGroups, search.query, (session) => sessionOf.get(session.id)?.firstMessage) } : search,
       now,
     } satisfies PiSidebarData
@@ -248,16 +249,16 @@ export function useMobileSidebarData(p: VariantAppProps, input: MobileSidebarDat
   const toggleArchive = useCallback((key: string) => persist(toggleSidebarArchive(local, scope, key)), [local, persist, scope])
   const toggleGroup = useCallback((groupId: string) => {
     const current = sidebarScopeStateOf(local, scope)
-    // 按界面上的折叠态翻（待处理自动展开的组没存过值）；归档视图里组总是展开，仍按存的值翻
+    // Toggle against displayed collapse state (attention-expanded groups have no stored value); archive view keeps all groups expanded so toggle stored state
     const shown = archiveView ? undefined : data.groups.find((group) => group.id === groupId && group.kind === "workspace")
     const next = setSidebarFolderCollapsed(local, scope, groupId, shown ? !shown.collapsed : !(current.folders[groupId] ?? true))
     persist(next)
   }, [archiveView, data.groups, local, persist, scope])
-  /** 一次写多组（各写各的会互相覆盖，只剩最后一组生效） */
+  /** Update multiple groups atomically (separate writes would overwrite each other, keeping only the last) */
   const setGroupsCollapsed = useCallback((groupIds: readonly string[], collapsed: boolean) => {
     persist(groupIds.reduce((state, groupId) => setSidebarFolderCollapsed(state, scope, groupId, collapsed), local))
   }, [local, persist, scope])
-  // 新会话常落在默认折叠的组里：当前会话所在的组没手动开合过就记成展开（同桌面 useSidebarLocalState.revealFolder），开合过的不动
+  // New sessions often land in collapsed groups: auto-expand if never manually toggled (matches useSidebarLocalState.revealFolder)
   const revealFolder = useCallback((groupId: string) => {
     if (sidebarScopeStateOf(local, scope).folders[groupId] !== undefined) return
     persist(setSidebarFolderCollapsed(local, scope, groupId, false))
@@ -267,14 +268,14 @@ export function useMobileSidebarData(p: VariantAppProps, input: MobileSidebarDat
   const toggleExpanded = useCallback((groupId: string) => p.act.toggleExpanded(groupId), [p.act])
   const clearLocal = useCallback(() => persist(clearSidebarScope(local, scope)), [local, persist, scope])
   useEffect(() => {
-    // 首次进入时把旧版本坏数据落成空（parse 已处理，这里只保证存储 key 存在）
+    // Ensure storage key exists on first visit (parse already drops corrupt legacy data)
     if (typeof window === "undefined") return
     try {
       if (window.localStorage.getItem(PI_SIDEBAR_LOCAL_STORAGE_KEY) == null) {
         window.localStorage.setItem(PI_SIDEBAR_LOCAL_STORAGE_KEY, serializeSidebarLocalState(emptySidebarLocalState()))
       }
     } catch {
-      // 忽略
+      // Ignore
     }
   }, [])
   return {

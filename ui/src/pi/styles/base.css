@@ -1,4 +1,4 @@
-/* 基础样式：系统 UI 字体栈（帧里是 macOS SF Pro，见 tokens.md「字体判定」）、灰阶抗锯齿、页面底色 */
+/* Base styles: system UI font stack (macOS SF Pro in frames, see tokens.md "font verdict"), grayscale antialiasing, page background */
 @layer base {
   html,
   body,
@@ -29,8 +29,8 @@
 }
 
 /*
- * R5 P1：产品根用行内 height: 100dvh（PiHeadlessRoot）；不支持 dvh 的旧浏览器会丢弃该声明 → 根高度退化成内容高，
- * 窗口下方出现空白。这里补 100vh 兜底（只在产品模式、非键盘态生效；键盘态由 headless 行内几何接管）。
+ * R5 P1: product root uses inline height: 100dvh (PiHeadlessRoot); older browsers lacking dvh drop it -> root collapses to content height,
+ * leaving blank space below window. Add 100vh fallback here (product mode and non-keyboard state only; headless inline geometry manages keyboard state).
  */
 @supports not (height: 100dvh) {
   [data-pi-root][data-pi-mode="product"]:not([data-pi-keyboard]) {

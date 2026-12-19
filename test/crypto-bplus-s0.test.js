@@ -554,21 +554,21 @@ test("plaintext dialog_open: every surface behaves exactly as before (no titleEn
 
   c.send({
     type: "event", room: ROOM,
-    event: { type: "dialog_open", dialogId: "dlg-p1", kind: "select", title: "选一个", options: ["甲", "乙"], startedAt: 7, answerable: true },
+    event: { type: "dialog_open", dialogId: "dlg-p1", kind: "select", title: "Pick one", options: ["A", "B"], startedAt: 7, answerable: true },
   });
   for (const { v } of [full, nocap]) {
     const f = await v.wait(isOpenFor("dlg-p1"), 3000, "plaintext open");
-    assert.equal(f.event.title, "选一个");
-    assert.deepEqual(f.event.options, ["甲", "乙"]);
+    assert.equal(f.event.title, "Pick one");
+    assert.deepEqual(f.event.options, ["A", "B"]);
     assert.ok(!("textEnc" in f.event) && !("titleEnc" in f.event));
   }
   const w = await full.v.wait(waitingFor(ROOM, "dlg-p1"), 3000, "plaintext waiting");
   const entry = w.waiting.find((x) => x.dialogId === "dlg-p1");
-  assert.equal(entry.title, "选一个");
+  assert.equal(entry.title, "Pick one");
   assert.ok(!("titleEnc" in entry));
   const up = await full.v.wait(inboxUpsertFor("dialog:room-bplus-1:dlg-p1"), 3000, "plaintext inbox upsert");
   const ie = up.upserts.find((e) => e.key === "dialog:room-bplus-1:dlg-p1");
-  assert.equal(ie.title, "选一个");
+  assert.equal(ie.title, "Pick one");
   assert.ok(!("titleEnc" in ie));
   // The cap-less legacy viewer still gets its auth and room list untouched.
   assert.equal(legacy.auth.ok, true);

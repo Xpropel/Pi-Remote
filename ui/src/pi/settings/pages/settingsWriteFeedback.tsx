@@ -1,10 +1,10 @@
 /**
- * 设置 › 写桥反馈（桌面 / 手机共用文案与结构）。
+ * Settings > write bridge feedback (shared copy and structure for desktop / phone).
  *
- * 成功：`已保存，重启 pi 后生效`，`reloadHint` 放在可展开的「说明」里；
- * 失败：回滚由 useSettingsWriter 负责，这里只负责如实显示原因（需更新扩展 / 需设备在线 / 未写入）。
- * 没有反馈时的常驻说明分三种：读取中 / 只读原因 / 已写入待重启（不是只读）。
- * 语气写在 data-settings-write-feedback 上，底色与图标色由桌面 .settings-note、手机 .sm-note 各自按 --st-* 定义。
+ * Success: "Saved; restart pi to take effect", with `reloadHint` inside expandable "Notes";
+ * Failure: rollback is handled by useSettingsWriter; this component only displays the honest reason (extension update needed / device offline / not written).
+ * Persistent fallback copy when idle has 3 modes: loading / read-only reason / saved pending restart (not read-only).
+ * Tone is set via data-settings-write-feedback; desktop .settings-note and phone .sm-note style colors via --st-*.
  */
 import { useEffect, useState, type ReactNode } from "react"
 import { CircleAlert, CircleCheck, Info, LoaderCircle, Lock, RotateCw, TriangleAlert, type LucideIcon } from "lucide-react"
@@ -17,6 +17,7 @@ import {
 } from "./settingsWrite.ts"
 import type { SettingsWriteFeedback } from "./settingsWriteHooks.ts"
 import { SettingsPiRestartDialog, useSettingsPiRestart } from "./useSettingsPiRestart.tsx"
+import { t } from "../../../i18n/index.ts"
 
 type NoteTone = SettingsWriteFeedback["tone"] | "pending" | "readonly" | "loading"
 type NotePrefix = "settings-note" | "sm-note"
@@ -53,7 +54,7 @@ function FeedbackBody({ feedback, prefix }: { feedback: SettingsWriteFeedback; p
       {feedback.detail ? <span className={`${prefix}-detail`}> · {feedback.detail}</span> : null}
       {feedback.hint ? (
         <details className={`${prefix}-details`}>
-          <summary>说明</summary>
+          <summary>{t("Notes")}</summary>
           <span>{feedback.hint}</span>
         </details>
       ) : null}
@@ -92,7 +93,7 @@ function WriteNote({
     tone = "loading"
     content = (
       <div className={`${prefix}-restart-row`}>
-        <span>正在重启 Pi，完成后已保存的设置将自动生效…</span>
+        <span>{t("Restarting Pi. Saved settings will take effect automatically when complete…")}</span>
         <button
           type="button"
           className={`${prefix}-action`}
@@ -100,7 +101,7 @@ function WriteNote({
           disabled
         >
           <RotateCw size={12} strokeWidth={2} aria-hidden="true" />
-          <span>重启中…</span>
+          <span>{t("Restarting…")}</span>
         </button>
       </div>
     )
@@ -115,8 +116,7 @@ function WriteNote({
           <div className={`${prefix}-restart-copy`}>
             <FeedbackBody feedback={feedback} prefix={prefix} />
             {showAction && restart.phase === "failed" ? (
-              <div className={`${prefix}-restart-error`}>
-                重启 Pi 失败：{restart.error || "请在「设备 › 系统操作」检查状态"}
+              <div className={`${prefix}-restart-error`}>{t("Failed to restart Pi:")}{restart.error || t("Check the status under “Device › System Operations”")}
               </div>
             ) : !restart.target.canRestart && showAction && restart.target.reason ? (
               <div className={`${prefix}-restart-reason`}>{restart.target.reason}</div>
@@ -135,7 +135,7 @@ function WriteNote({
               }}
             >
               <RotateCw size={12} strokeWidth={2} aria-hidden="true" />
-              <span>{restart.running ? "重启中…" : restart.phase === "failed" ? "重试重启" : "重启 Pi"}</span>
+              <span>{restart.running ? t("Restarting…") : restart.phase === "failed" ? t("Retry restart") : t("Restart Pi")}</span>
             </button>
           ) : null}
         </div>
@@ -151,10 +151,9 @@ function WriteNote({
     content = (
       <div className={`${prefix}-restart-row`}>
         <div className={`${prefix}-restart-copy`}>
-          <span>{restart.running ? "正在重启 Pi，完成后已保存的设置将自动生效…" : fallback}</span>
+          <span>{restart.running ? t("Restarting Pi. Saved settings will take effect automatically when complete…") : fallback}</span>
           {showAction && restart.phase === "failed" ? (
-            <div className={`${prefix}-restart-error`}>
-              重启 Pi 失败：{restart.error || "请在「设备 › 系统操作」检查状态"}
+            <div className={`${prefix}-restart-error`}>{t("Failed to restart Pi:")}{restart.error || t("Check the status under “Device › System Operations”")}
             </div>
           ) : !restart.target.canRestart && showAction && restart.target.reason ? (
             <div className={`${prefix}-restart-reason`}>{restart.target.reason}</div>
@@ -173,7 +172,7 @@ function WriteNote({
             }}
           >
             <RotateCw size={12} strokeWidth={2} aria-hidden="true" />
-            <span>{restart.running ? "重启中…" : restart.phase === "failed" ? "重试重启" : "重启 Pi"}</span>
+            <span>{restart.running ? t("Restarting…") : restart.phase === "failed" ? t("Retry restart") : t("Restart Pi")}</span>
           </button>
         ) : null}
       </div>
@@ -198,7 +197,7 @@ export function SettingsWriteNote({
   fallback,
 }: {
   feedback: SettingsWriteFeedback | null
-  /** 读不到设置时的只读原因，或「已写入待重启」常驻说明；有反馈时让位给反馈。 */
+  /** Read-only reason when settings cannot be loaded, or persistent "pending restart" notice; hidden while feedback is active. */
   fallback?: string | null
 }) {
   return <WriteNote prefix="settings-note" viewport="desktop" feedback={feedback} fallback={fallback} />

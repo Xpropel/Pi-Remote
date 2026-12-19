@@ -1,4 +1,4 @@
-/** 会话树复制正文。不改入参，不收预览、书签和工具参数。 */
+/** Copy text extractor for session tree entries. Does not mutate input; excludes previews, bookmarks, and tool arguments. */
 
 function isPlainObject(value: unknown): value is Record<string, unknown> {
   if (value === null || typeof value !== "object" || Array.isArray(value)) return false
@@ -6,7 +6,7 @@ function isPlainObject(value: unknown): value is Record<string, unknown> {
   return proto === Object.prototype || proto === null
 }
 
-/** 字符串整段留下；数组只按顺序拼接文本块。思考块和工具调用没有 type=text，自然跳过。 */
+/** Keep strings intact; for arrays, concatenate text blocks in order. Thinking blocks and tool calls lack type=text and are skipped naturally. */
 function extractText(content: unknown): string | null | undefined {
   if (typeof content === "string") return content
   if (content === null || content === undefined) return content
@@ -25,8 +25,8 @@ function kept(text: unknown): string | null {
 }
 
 /**
- * 自己有 content 才抽取。拼出来是 ""、null 或 undefined，且角色是 assistant、errorMessage 是字符串时，改用 errorMessage。
- * 没有 content 这个键时不用 errorMessage。
+ * Extract only when the object has its own content key. If the result is "", null, or undefined, role is assistant, and errorMessage is a string, fall back to errorMessage.
+ * Do not use errorMessage when the content key is absent.
  */
 function contentCopy(host: Record<string, unknown>): string | null {
   if (!Object.hasOwn(host, "content")) return null

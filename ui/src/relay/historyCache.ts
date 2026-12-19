@@ -1,36 +1,33 @@
 /**
- * 历史补拉的客户端窗口缓存（UI·relay 中-5）：纯逻辑，不依赖 React / DOM。
+ * Client-side window cache for history backfill (UI relay M-5): pure logic, no React / DOM.
  *
- * `get_entries({ limit })` 只能取**尾部窗口**，且 total 随会话增长；旧实现每点一次
- * 「加载更早」都重新请求一个覆盖到游标的整段尾窗（游标越旧 limit 越大，已加载的
- * 新段被反复下载+重新解析，整段补完是平方量级）。本模块把每次拿到的尾窗按全局下标
- * 合并成一份连续缓存：
- *  - 窗口重叠段按 entryId/下标复用原对象（不重新构造/解析）；
- *  - 只有缓存盖不住目标起点时才需要再请求，且请求窗口向前多留 margin，
- *    接下来若干页都命中缓存，不再发命令；
- *  - total 回退（存储重置）或 leafId 改变（换分支）时重建，绝不拿旧分支的条目拼页；
- *  - 超过上限从最旧一端裁剪（更早的历史仍可重新拉取）。
+ * `get_entries({ limit })` only fetches a **tail window** while total grows with the session; previously every
+ * "load earlier" click refetched the entire tail from cursor to end (O(n^2) downloads and parses). This module merges
+ * each tail window into one contiguous cache keyed by global index:
+ *  - Reuses existing entry objects across overlapping indices when entryId matches;
+ *  - Only fetches when the cache doesn't cover the requested start, adding a margin ahead so subsequent pages hit cache;
+ *  - Rebuilds on total shrink (storage reset) or seam mismatch (branch switch);
+ *  - Trims from the oldest end when exceeding maxEntries (still refetchable on demand).
  *
- * 下标口径与 history.ts 一致：窗口起点 = total - entries.length，条目只在尾部追加、
- * 旧条目下标不漂移。
+ * Index convention matches history.ts: window start = total - entries.length; entries append only at the tail.
  */
 import type { EntriesResult, RawEntry } from "./history.ts"
 
-/** 缓存最多保留的原始条目数（足够覆盖一次补拉的多页窗口；更早的按需重拉）。 */
+/** Maximum raw entries retained in cache (older history can still be refetched). */
 export const HISTORY_CACHE_MAX_ENTRIES = 16384
-/** 每次真正发请求时，在目标起点之前多留的条目数：一页 60 条，384 条 ≈ 6 页不用再请求。 */
+/** Extra entries fetched ahead of the requested start: at 60/page, 384 ~= 6 cached pages. */
 export const HISTORY_CACHE_FETCH_MARGIN = 384
 
 export type HistoryCache = {
-  /** 缓存归属房间；换房必须重建，不能跨房拼页。 */
+  /** Owning room id; rebuilds on room switch. */
   room: string
-  /** 已知全量条目数（尾窗 total）。 */
+  /** Known total entry count (tail window total). */
   total: number
   leafId: string | null
-  /** entries[0] 的全局下标；entries 是 [startIndex, total) 的连续段。 */
+  /** Global index of entries[0]; entries spans contiguous range [startIndex, total). */
   startIndex: number
   entries: RawEntry[]
-  /** entryId → 全局下标（按 entryId 复用/定位）。 */
+  /** entryId -> global index (for lookup / reuse). */
   indexById: Map<string, number>
 }
 
@@ -56,13 +53,12 @@ function parentId(entry: RawEntry | undefined): string {
 }
 
 /**
- * 把一份尾窗合并进缓存，返回新缓存（不改入参）。
- * 合并后只保留**从 total-1 往回连续**的一段：中间有洞就说明这段历史拿不到，
- * 更旧的缓存条目不能跳洞拼接（否则会把不属于当前分支/顺序的条目当成一页）。
+ * Merge a tail window into the cache, returning a new cache without mutating input.
+ * Keeps only the **contiguous suffix ending at total - 1**: gaps prevent splicing older entries across branches.
  *
- * 换分支（fork/回写）识别：leafId 会随每次追加前移，不能单凭它重建；改为检查窗口接缝——
- * 重叠下标上 entryId 必须一致，无重叠时新窗首条的 parentId 必须指向缓存最后一条。
- * 对不上就重建，避免把旧分支的条目缝到新分支前面。
+ * Branch-switch detection (fork/rewrite): checks the seam instead of leafId alone -
+ * overlapping indices must match entryId, and adjacent appends must have parentId === last cached entryId.
+ * Rebuilds on mismatch so old-branch entries are never spliced before a new branch.
  */
 export function mergeHistoryWindow(
   cache: HistoryCache | null,
@@ -73,12 +69,12 @@ export function mergeHistoryWindow(
   const total = Math.max(0, Math.trunc(Number(result.total) || 0))
   const rawEntries = Array.isArray(result.entries) ? result.entries : []
   const resultStart = Math.max(0, total - rawEntries.length)
-  // 换房 / total 回退（存储被重置）：旧缓存不可信，整份重建。
+  // Room switch / total shrink (storage reset): discard old cache and rebuild.
   let rebuild = !cache || cache.room !== room || total < cache.total
   const byIndex = new Map<number, RawEntry>()
   if (!rebuild && cache) {
     for (let i = 0; i < cache.entries.length; i += 1) byIndex.set(cache.startIndex + i, cache.entries[i])
-    // 接缝校验：重叠下标必须同一 entryId；紧邻扩展时新窗首条必须挂在缓存最后一条后面。
+    // Seam check: overlapping indices must share entryId; contiguous extension must link parentId to last cached id.
     for (let i = 0; i < rawEntries.length && !rebuild; i += 1) {
       const index = resultStart + i
       if (index < cache.startIndex || index >= cache.total) continue
@@ -93,7 +89,7 @@ export function mergeHistoryWindow(
       if (lastId && parent && parent !== lastId) rebuild = true
     }
   }
-  // 接缝对不上：丢掉已经拷进来的旧窗口，只信本次回包（否则旧分支条目会被缝在新窗口前面）。
+  // Seam mismatch: clear copied old entries and trust only the new response.
   if (rebuild) byIndex.clear()
   for (let i = 0; i < rawEntries.length; i += 1) {
     const index = resultStart + i
@@ -103,14 +99,13 @@ export function mergeHistoryWindow(
       continue
     }
     const prev = byIndex.get(index)
-    // 同一全局下标、同一 entryId 的条目在 pi 里是追加写、不可变：直接复用缓存对象，
-    // 只有 entryId 对不上（分支被重写/窗口错位）才用新回包覆盖。
+    // Same global index and entryId are append-only / immutable in pi: reuse cached object unless entryId differs.
     const prevId = entryId(prev)
     const nextId = entryId(next)
     if (prev !== undefined && prevId && nextId && prevId === nextId) continue
     byIndex.set(index, next)
   }
-  // 从最新一条往回找连续段；若最新一条缺失（空回包）就得到空窗口。
+  // Walk backwards from latest entry to find contiguous suffix; empty response yields empty window.
   let start = total
   while (start > 0 && byIndex.has(start - 1)) start -= 1
   const max = Math.max(1, Math.trunc(maxEntries))
@@ -123,7 +118,7 @@ export function mergeHistoryWindow(
   return indexCache({ room, total, leafId: result.leafId ?? null, startIndex: start, entries })
 }
 
-/** 缓存是否覆盖 [fromIndex, total)（fromIndex 会先夹到 0）。 */
+/** Whether cache covers [fromIndex, total) (clamping fromIndex to >= 0). */
 export function historyCacheCovers(cache: HistoryCache | null, fromIndex: number): boolean {
   if (!cache || cache.total <= 0) return false
   const start = Math.max(0, Math.trunc(Number.isFinite(fromIndex) ? fromIndex : 0))
@@ -131,9 +126,8 @@ export function historyCacheCovers(cache: HistoryCache | null, fromIndex: number
 }
 
 /**
- * 从缓存切出以 fromIndex 为起点的尾窗（供 chainInWindow / slicePageBefore 使用）；
- * 缓存不够旧时从缓存最旧处开始（调用方可用 historyCacheCovers 判断是否需要补拉）。
- * 空缓存/非法起点返回 null。
+ * Slice a tail window starting at fromIndex from the cache (for chainInWindow / slicePageBefore).
+ * Clamps to oldest cached entry if cache doesn't reach back far enough; returns null on empty cache / invalid start.
  */
 export function historyWindowFrom(cache: HistoryCache | null, fromIndex = 0): EntriesResult | null {
   if (!cache || cache.total <= 0 || !cache.entries.length) return null
@@ -143,7 +137,7 @@ export function historyWindowFrom(cache: HistoryCache | null, fromIndex = 0): En
   return { entries: cache.entries.slice(start - cache.startIndex), total: cache.total, leafId: cache.leafId }
 }
 
-/** 缓存里是否已有某个 entryId（诊断/测试用；分页仍以窗口下标为准）。 */
+/** Whether an entryId is currently in the cache (for diagnostics/tests; paging still uses indices). */
 export function historyCacheHas(cache: HistoryCache | null, entryId: string): boolean {
   return !!cache && !!entryId && cache.indexById.has(entryId)
 }

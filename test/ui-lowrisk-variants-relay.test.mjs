@@ -1,10 +1,10 @@
-// UI 低危 1–13（容器 / relay 草稿、outbox、注意力线）的最小回归：
-// 1) 被删会话信号过期不再误弹新建页；2) 报错屏深色不再整屏刷白；6) 新建页草稿走共享 store；
-// （3–5 只针对已移除的 Claude / Codex 皮肤，随皮肤一并删除）
-// 7) 重同步定时器带房间标记；8) 草稿跨标签页同步（P12 已修，这里只钉接线）；9) outbox 回放认领分自他；
-// 10) 只增登记表封顶（含缓慢泄漏的 terminalHistoryIds）；11) 重复 message_start 去重；
-// 12) 主 effect 卸载清定时器；13) queue-sync 不再每帧全表扫转录。
-// 纯函数直接 import；接线 / 样式类用源码口径断言（node --test 直接跑 .ts）。
+// Minimal regression tests for UI low-risk items 1-13 (container/relay drafts, outbox, attention):
+// 1) expired purged-session signal does not reopen New Session; 2) error boundary stays dark; 6) New Session draft uses shared store;
+// (3-5 targeted removed Claude/Codex skins)
+// 7) resync timer tracks room; 8) cross-tab draft sync wiring; 9) outbox replay claim ownership;
+// 10) capped grow-only sets (including terminalHistoryIds); 11) duplicate message_start dedupe;
+// 12) main effect unmount clears timers; 13) queue-sync avoids scanning transcript every frame.
+// Pure functions imported directly; wiring asserted via source (node --test strips .ts natively).
 import test, { describe } from "node:test"
 import assert from "node:assert/strict"
 import fs from "node:fs"
@@ -27,57 +27,57 @@ import {
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..")
 const read = (rel) => fs.readFileSync(path.join(ROOT, rel), "utf8")
 
-/* ------------------------------------------------------------------ 1. 被删会话信号 */
+/* ------------------------------------------------------------------ 1. purged session signal */
 
-describe("1) 被删会话信号：过期信号只记账、不误弹新建页", () => {
+describe("1) purged session signal: stale signals are consumed without reopening New Session", () => {
   const purge = { id: "gone", at: 10 }
   const decision = (patch = {}) => purgeSignalDecision({ purge, handledAt: 0, roomId: "", view: "session", ...patch })
 
-  test("本意场景：roomId 已清、还在会话视图 → 进新建页", () => {
+  test("primary case: roomId cleared while in session view -> navigate", () => {
     assert.equal(decision(), "navigate")
   })
-  test("用户已离开会话视图（设置 / 新建页）→ 消费掉，不再事后抢界面", () => {
+  test("user already left session view (settings / new) -> consume", () => {
     assert.equal(decision({ view: "settings" }), "consume")
     assert.equal(decision({ view: "new" }), "consume")
   })
-  test("用户已打开另一个会话 → 消费掉；roomId 仍是被删的房间 → 等 clearRoom", () => {
+  test("user switched to another room -> consume; still on purged room -> wait for clearRoom", () => {
     assert.equal(decision({ roomId: "other" }), "consume")
     assert.equal(decision({ roomId: "gone" }), "wait")
   })
-  test("没有新信号 / 已处理过 → idle", () => {
+  test("no new signal / already handled -> idle", () => {
     assert.equal(purgeSignalDecision({ purge: null, handledAt: 0, roomId: "", view: "session" }), "idle")
     assert.equal(decision({ handledAt: 10 }), "idle")
   })
-  test("PiAppBody 先消费过期信号、再走原导航 effect（原有守卫保留）", () => {
+  test("PiAppBody consumes stale signal before running navigation effect", () => {
     const src = read("ui/src/pi/containers/PiAppBody.tsx")
     assert.match(src, /purgeSignalDecision\(/)
     assert.match(src, /if \(decision === "consume"\) handledPurgeAt\.current = purge\.at/)
     assert.match(src, /if \(!purge \|\| purge\.at === handledPurgeAt\.current\) return/)
     assert.match(src, /if \(relay\.roomId\) return/)
     assert.match(src, /if \(ui\.view !== "session"\) return/)
-    // 消费 effect 必须声明在导航 effect 之前（同一次渲染按声明顺序跑）
+    // Consume effect must be declared before navigation effect (runs in declaration order)
     assert.ok(src.indexOf("purgeSignalDecision(") < src.indexOf("act.newSession()"))
   })
 })
 
-/* ------------------------------------------------------------------ 2. 加载 / 报错屏主题 */
+/* ------------------------------------------------------------------ 2. loading / error boundary theme */
 
-describe("2) 报错屏：深色模式不再整屏浅色", () => {
+describe("2) error boundary: stays dark in dark mode", () => {
   const doc = (theme) => ({ documentElement: { getAttribute: (name) => (name === "data-pi-theme" ? theme : null) } })
   const storage = (value) => ({ getItem: (key) => (key === "pi_remote_pi_prefs" ? value : null) })
 
-  test("优先读 <html data-pi-theme>（根卸载空窗期也拿得到旧主题）", () => {
+  test("prefers <html data-pi-theme> (still readable while root unmounts)", () => {
     assert.equal(variantFallbackTheme(doc("dark"), null, false), "dark")
     assert.equal(variantFallbackTheme(doc("light"), storage(JSON.stringify({ v: 1, theme: "dark" })), true), "light")
   })
-  test("属性被 PiRoot 清掉时回落到 prefs（新键 → 旧键 → 系统）", () => {
+  test("falls back to prefs (new key -> legacy key -> system) when attribute is cleared", () => {
     assert.equal(variantFallbackTheme(doc(null), storage(JSON.stringify({ v: 1, theme: "dark" })), false), "dark")
-    assert.equal(variantFallbackTheme(doc(null), storage("{bad json"), true), "dark", "坏 JSON 跟随系统")
+    assert.equal(variantFallbackTheme(doc(null), storage("{bad json"), true), "dark", "bad JSON follows system")
     assert.equal(variantFallbackTheme(doc(null), storage("null"), false), "light")
     const legacy = { getItem: (key) => (key === "pi-remote.theme" ? "dark" : null) }
-    assert.equal(variantFallbackTheme(doc(null), legacy, false), "dark", "旧主题键仍可迁移")
+    assert.equal(variantFallbackTheme(doc(null), legacy, false), "dark", "legacy theme key still migrates")
   })
-  test("错误屏自己的根带 data-pi-root + data-pi-theme（共享深色 token 落到本地）", () => {
+  test("error screen root sets data-pi-root + data-pi-theme", () => {
     const boundary = read("ui/src/pi/PiVariantBoundary.tsx")
     assert.match(boundary, /data-pi-root=""/)
     assert.match(boundary, /data-pi-theme=\{theme\}/)
@@ -85,48 +85,48 @@ describe("2) 报错屏：深色模式不再整屏浅色", () => {
   })
 })
 
-/* ------------------------------------------------------------------ 6. 新建页草稿 */
+/* ------------------------------------------------------------------ 6. New Session draft */
 
-describe("6) 新建页未发送草稿走共享 store", () => {
-  test("共享 store：读 / 写 / 订阅 / 函数式更新 / 同值不通知", () => {
+describe("6) New Session unsent draft uses shared store", () => {
+  test("shared store: read / write / subscribe / functional update / dedupe same value", () => {
     setNewSessionDraft("")
     let hits = 0
     const off = subscribeNewSessionDraft(() => {
       hits += 1
     })
-    setNewSessionDraft("给新会话的第一条")
-    assert.equal(newSessionDraftOf(), "给新会话的第一条")
+    setNewSessionDraft("First message for new session")
+    assert.equal(newSessionDraftOf(), "First message for new session")
     assert.equal(hits, 1)
-    setNewSessionDraft("给新会话的第一条")
-    assert.equal(hits, 1, "值没变不触发重渲染")
-    setNewSessionDraft((prev) => `${prev} + 补充`)
-    assert.equal(newSessionDraftOf(), "给新会话的第一条 + 补充")
+    setNewSessionDraft("First message for new session")
+    assert.equal(hits, 1, "unchanged value does not notify")
+    setNewSessionDraft((prev) => `${prev} + extra`)
+    assert.equal(newSessionDraftOf(), "First message for new session + extra")
     assert.equal(hits, 2)
     off()
     setNewSessionDraft("")
-    assert.equal(hits, 2, "取消订阅后不再通知")
+    assert.equal(hits, 2, "no notifications after unsubscribe")
   })
-  test("新建页从 @/relay/drafts 读共享草稿", () => {
+  test("NewSessionContainer reads shared draft from @/relay/drafts", () => {
     for (const file of ["ui/src/pi/containers/NewSessionContainer.tsx"]) {
       const src = read(file)
-      assert.match(src, /from "@\/relay\/drafts"/, `${file} 要 import 共享草稿 store`)
-      assert.match(src, /useSyncExternalStore\(subscribeNewSessionDraft, newSessionDraftOf, newSessionDraftOf\)/, `${file} 要用共享快照`)
-      assert.doesNotMatch(src, /const \[draft, setDraft\] = useState/, `${file} 不能再各自 useState`)
+      assert.match(src, /from "@\/relay\/drafts"/, `${file} must import shared draft store`)
+      assert.match(src, /useSyncExternalStore\(subscribeNewSessionDraft, newSessionDraftOf, newSessionDraftOf\)/, `${file} must use shared snapshot`)
+      assert.doesNotMatch(src, /const \[draft, setDraft\] = useState/, `${file} must not keep local draft state`)
     }
   })
 })
 
-/* ------------------------------------------------------------------ 7. 重同步房间标记 */
+/* ------------------------------------------------------------------ 7. resync room tag */
 
-describe("7) 重同步定时器带房间标记，换房不再替新房多发订阅", () => {
+describe("7) resync timer tracks room id so switching rooms does not subscribe wrong room", () => {
   const src = read("ui/src/relay/useRelay.ts")
-  test("pendingResync 记录房间；sendResync 校验房间仍是当前房", () => {
+  test("pendingResync records room; sendResync verifies room is still current", () => {
     assert.match(src, /const pendingResyncRef = useRef<\{ since: boolean; room: string \} \| null>\(null\)/)
     assert.match(src, /const sendResync = useCallback\(\(since: boolean, room: string = roomRef\.current\) => \{/)
     assert.match(src, /if \(!id \|\| roomRef\.current !== id\) return/)
     assert.match(src, /pendingResyncRef\.current = \{ since, room: id \}/)
   })
-  test("定时器回调、auth_result 补发、换房清标记都按房间对号", () => {
+  test("timer callback, auth_result flush, and room-switch reset all check room id", () => {
     assert.match(src, /if \(roomRef\.current !== room\) return\s*\n\s*sendResync\(since, room\)/)
     assert.match(src, /sendResync\(pendingResync\.since, pendingResync\.room\)/)
     assert.match(src, /pendingResyncRef\.current && pendingResyncRef\.current\.room !== id/)
@@ -134,89 +134,89 @@ describe("7) 重同步定时器带房间标记，换房不再替新房多发订�
   })
 })
 
-/* ------------------------------------------------------------------ 8. 草稿跨标签页（P12 verified） */
+/* ------------------------------------------------------------------ 8. cross-tab drafts (P12 verified) */
 
-describe("8) 草稿跨标签页同步：P12 已修，接线仍在", () => {
+describe("8) cross-tab draft sync wiring remains intact", () => {
   const src = read("ui/src/relay/useRelay.ts")
-  test("storage 事件按草稿键同步、用基线防覆盖；落盘带 shouldPersistDraft 闸门", () => {
+  test("storage event syncs draft key with baseline reconciliation", () => {
     assert.match(src, /window\.addEventListener\("storage", onStorage\)/)
     assert.match(src, /event\.key === DRAFTS_STORAGE_KEY/)
     assert.match(src, /roomDraftFromRaw\(event\.newValue, key\)/)
     assert.match(src, /reconcileRemoteDraft\(draftRef\.current, draftBaseRef\.current, remote\)/)
   })
-  test("草稿键没被本次改动挪走（只加不改）", () => {
+  test("draft storage key unchanged", () => {
     assert.equal(DRAFTS_STORAGE_KEY, "pi_remote_drafts_v1")
   })
 })
 
-/* ------------------------------------------------------------------ 9. outbox 认领归属 */
+/* ------------------------------------------------------------------ 9. outbox claim ownership */
 
-describe("9) outbox 回放认领：跨标签页分得清自他", () => {
-  const enqueue = outboxReducer(EMPTY_OUTBOX, { type: "enqueue", roomId: "r1", cid: "c1", dedupeKey: "d1", text: "排队的一条", at: 1 })
+describe("9) outbox replay claim distinguishes owner tabs", () => {
+  const enqueue = outboxReducer(EMPTY_OUTBOX, { type: "enqueue", roomId: "r1", cid: "c1", dedupeKey: "d1", text: "Queued item", at: 1 })
   const claimedA = outboxReducer(enqueue, { type: "replay", roomId: "r1", cid: "c1", owner: "tab-A" })
   const entryOf = (state) => outboxOf(state, "r1")[0]
 
-  test("认领写入 claim；认领者可判别", () => {
+  test("replay writes claim and identifies owner", () => {
     assert.equal(entryOf(claimedA).status, "replaying")
     assert.equal(entryOf(claimedA).claim, "tab-A")
     assert.equal(outboxClaimedBy(claimedA, "r1", "c1", "tab-A"), true)
     assert.equal(outboxClaimedBy(claimedA, "r1", "c1", "tab-B"), false)
   })
-  test("别的标签页既不能再认领、也不能用 sent/fail/requeue 改这条", () => {
+  test("other tabs cannot re-claim or mutate via sent/fail/requeue", () => {
     assert.equal(outboxReducer(claimedA, { type: "replay", roomId: "r1", cid: "c1", owner: "tab-B" }), claimedA)
     assert.equal(outboxReducer(claimedA, { type: "sent", roomId: "r1", cid: "c1", owner: "tab-B" }), claimedA)
     assert.equal(outboxReducer(claimedA, { type: "fail", roomId: "r1", cid: "c1", error: "x", owner: "tab-B" }), claimedA)
     assert.equal(outboxReducer(claimedA, { type: "requeue", roomId: "r1", cid: "c1", owner: "tab-B" }), claimedA)
   })
-  test("认领者自己的结果照常生效；载入 recover 清掉 claim", () => {
+  test("owner outcome applies normally; recover clears claim", () => {
     assert.equal(entryOf(outboxReducer(claimedA, { type: "sent", roomId: "r1", cid: "c1", owner: "tab-A" })), undefined)
-    const recovered = outboxReducer(claimedA, { type: "recover", error: "页面在回放途中关掉了" })
+    const recovered = outboxReducer(claimedA, { type: "recover", error: "Page closed during replay" })
     assert.equal(entryOf(recovered).status, "failed")
     assert.equal(entryOf(recovered).claim, undefined)
     assert.equal(entryOf(recovered).unknown, true)
   })
-  test("持久化往返保留 claim；旧格式（无 claim）仍能解析", () => {
+  test("persistence preserves claim; legacy format without claim still parses", () => {
     const roundtrip = parseOutbox(serializeOutbox(claimedA))
     assert.equal(entryOf(roundtrip).claim, "tab-A")
-    const legacy = parseOutbox(JSON.stringify({ v: 1, rooms: { r1: [{ cid: "c1", dedupeKey: "d1", text: "旧条目", at: 1, status: "replaying" }] } }))
+    const legacy = parseOutbox(JSON.stringify({ v: 1, rooms: { r1: [{ cid: "c1", dedupeKey: "d1", text: "Legacy entry", at: 1, status: "replaying" }] } }))
     assert.equal(entryOf(legacy).status, "replaying")
     assert.equal(entryOf(legacy).claim, undefined)
   })
-  test("认领 id 每个标签页各自生成、两次不同", () => {
+  test("newOutboxOwner generates distinct ids per call", () => {
     const a = newOutboxOwner()
     const b = newOutboxOwner()
     assert.ok(a && b && a !== b)
   })
 })
 
-/* ------------------------------------------------------------------ 10. 只增登记表 */
+/* ------------------------------------------------------------------ 10. capped grow-only sets */
 
-describe("10) 只增登记表封顶（其中 terminalHistoryIds 是缓慢泄漏路径）", () => {
+describe("10) grow-only registries are capped (including terminalHistoryIds)", () => {
   const src = read("ui/src/relay/useRelay.ts")
-  test("terminalHistoryIds / knownRoomIds / suppressStartedRooms 按上限丢最旧", () => {
+  test("terminalHistoryIds / knownRoomIds / suppressStartedRooms evict oldest over cap", () => {
     assert.match(src, /capGrowingSet\(terminalHistoryIdsRef\.current, TERMINAL_HISTORY_IDS_MAX\)/)
     assert.match(src, /capGrowingSet\(knownRoomIds\.current, KNOWN_ROOM_IDS_MAX\)/)
     assert.match(src, /capGrowingSet\(suppressStartedRoomsRef\.current, SUPPRESSED_STARTED_ROOMS_MAX\)/)
     assert.match(src, /while \(set\.size > max\)/)
   })
-  test("resolvedArmingAt 在启动取消 / 超时时一并清理（不再只增）", () => {
-    // 例外只有名册成功结案（keepResolved）且回执还没到：标记留给回执认领，见 pi-s3-cards 第六轮
+  test("resolvedArmingAt is cleaned up on start cancel / timeout", () => {
+    // Only exception: roster resolved (keepResolved) before ack arrives; see pi-s3-cards round 6
     assert.match(src, /const at = pendingWatchRef\.current\[deviceId\]\?\.at \?\? armingRef\.current\[deviceId\]\?\.at\s*\n\s*if \(at !== undefined && !\(keepResolved && armingRef\.current\[deviceId\]\?\.at === at\)\) resolvedArmingAt\.current\.delete\(at\)/)
     assert.match(src, /resolvedArmingAt\.current\.delete\(pending\.at\)/)
   })
-  test("purgedSessions 不封顶的理由写在源码（B1 过滤要求页面生命周期内完整）", () => {
-    assert.match(src, /purgedSessionsRef 不封顶/)
+  test("source documents why purgedSessions is unbounded (B1 requires lifetime completeness)", () => {
+    assert.match(src, /purgedSessionsRef is unbounded/)
   })
 })
 
-/* ------------------------------------------------------------------ 11. 重复 message_start */
+/* ------------------------------------------------------------------ 11. duplicate message_start */
 
-describe("11) 重复 message_start 不留下幽灵气泡", () => {
+describe("11) duplicate message_start does not create ghost bubbles", () => {
   const src = read("ui/src/relay/useRelay.ts")
-  test("起始帧先过 messageStartSeen 再 dispatch", () => {
+  test("message_start passes messageStartSeen before dispatch", () => {
     assert.match(src, /const started = \(event\.message \|\| \{\}\) as AgentMessage\s*\n(?:\s*\/\/[^\n]*\n)+\s*if \(started\.role === "assistant" && messageStartSeen\(started\)\) break\s*\n\s*dispatch\(\{ type: "message-start", message: started \}\)/)
   })
-  test("去重按 timestamp + model，保留最近 50 条；换房清空", () => {
+  test("dedupes by timestamp + model (keeps latest 50), cleared on room switch", () => {
     assert.match(src, /const lastMessageStartsRef = useRef<Array<\{ stamp: number; model: string; at: number \}>>\(\[\]\)/)
     assert.match(src, /recent\.some\(\(entry\) => entry\.stamp === stamp && entry\.model === model/)
     assert.match(src, /if \(recent\.length > 50\) recent\.splice\(0, recent\.length - 50\)/)
@@ -224,33 +224,33 @@ describe("11) 重复 message_start 不留下幽灵气泡", () => {
   })
 })
 
-/* ------------------------------------------------------------------ 12. 主 effect 卸载 */
+/* ------------------------------------------------------------------ 12. main effect unmount */
 
-describe("12) 主 effect 卸载时清掉定时器", () => {
+describe("12) main effect clears timers on unmount", () => {
   const src = read("ui/src/relay/useRelay.ts")
-  test("cleanup 清惰性发送 / 发送 ack / 会话补拉定时器", () => {
-    assert.match(src, /主 effect 卸载：惰性发送 \/ 发送 ack \/ 会话清单补拉的定时器一并清掉/)
+  test("cleanup clears lazy send / send ack / session refresh timers", () => {
+    assert.match(src, /Main effect unmount: clear lazy send \/ send ack \/ session refresh timers/)
     assert.match(src, /clearLazyTimers\(\)\s*\n\s*clearSendAckTimer\(\)\s*\n\s*for \(const timer of sessionRefreshTimersRef\.current\) window\.clearTimeout\(timer\)/)
   })
-  test("会话补拉 setTimeout 登记到集合，触发后自删", () => {
+  test("session refresh setTimeout registered in set and removes itself when fired", () => {
     assert.match(src, /sessionRefreshTimersRef\.current\.delete\(timer\)/)
     assert.match(src, /sessionRefreshTimersRef\.current\.add\(timer\)/)
   })
 })
 
-/* ------------------------------------------------------------------ 13. queue-sync 全表扫 */
+/* ------------------------------------------------------------------ 13. queue-sync scan guard */
 
-describe("13) queue-sync 只在本页乐观气泡命中时进 reducer", () => {
+describe("13) queue-sync dispatches only when matching local optimistic bubble exists", () => {
   const src = read("ui/src/relay/useRelay.ts")
-  test("先按本地 cid + 变化签名判断，不再无条件 dispatch queue-sync", () => {
+  test("checks local cid + signature before dispatching queue-sync", () => {
     assert.match(src, /const localEchoCidsRef = useRef\(new Set<string>\(\)\)/)
     assert.match(src, /const hasLocalQueueCid = useCallback\(/)
     assert.match(src, /const lastQueueSyncRef = useRef\(new Map<string, string>\(\)\)/)
     assert.match(src, /lastQueueSyncRef\.current\.get\(item\.cid\) === signature/)
-    assert.equal((src.match(/if \(hasLocalQueueCid\(next\.items\)\) dispatch\(\{ type: "queue-sync"/g) ?? []).length, 2, "remote_queue_state 与 queue_get 两处都要先判")
-    assert.equal((src.match(/dispatch\(\{ type: "queue-sync"/g) ?? []).length, 2, "不能有无条件 dispatch")
+    assert.equal((src.match(/if \(hasLocalQueueCid\(next\.items\)\) dispatch\(\{ type: "queue-sync"/g) ?? []).length, 2, "both remote_queue_state and queue_get must check first")
+    assert.equal((src.match(/dispatch\(\{ type: "queue-sync"/g) ?? []).length, 2, "no unconditional dispatch")
   })
-  test("每个 echo 气泡的 cid 都记进集合（send / 回放 / 惰性 / 排队）", () => {
+  test("every echo bubble cid is recorded (send / replay / lazy / queued)", () => {
     assert.equal((src.match(/noteLocalEchoCid\(/g) ?? []).length >= 4, true)
   })
 })

@@ -8,20 +8,20 @@ import { PiPhonePage, PiRoot, PiTopBar } from "@/components/pi/shared"
 export const piScreen: PiScreenMeta = {
   id: "new-session",
   area: "c",
-  title: "新建会话",
+  title: "New session",
   themes: ["light", "dark"],
   states: [
-    "还没选目录（「选择目录 ∨」，发送不可点）",
-    "只有一台设备（不出现设备段）",
-    "启动中（框下「正在 MacBook Pro 上启动 pi… 12s」，输入锁定、草稿保留）",
-    "启动失败（框下红字：device_offline / cwd_not_allowed / session_not_found / spawn_failed / 超时 + 「重试」）",
-    "设备离线（设备段「ThinkPad · 未连接」，发送禁用并写原因）",
-    "设备在线但没有会话（预选这台设备和它的第一个目录，用户直接写第一条）",
-    "会话为空时选择器只读（设备 / 目录只显示文字，去掉 ∨，不可点）",
-    "P9 C：设备有浏览根目录（新 attach）→「打开文件夹…」可用；旧 attach「需要更新」、没开浏览「没有开启文件夹浏览」、设备离线「设备未连接」三种置灰原因",
+    "No folder selected yet (\"Select folder ∨\", send disabled)",
+    "Single device (hides device selector)",
+    "Starting (\"Starting pi on MacBook Pro… 12s\" below box; input locked, draft preserved)",
+    "Start failed (red text below box: device_offline / cwd_not_allowed / session_not_found / spawn_failed / timeout + \"Retry\")",
+    "Device offline (device segment \"ThinkPad · offline\", send disabled with reason)",
+    "Device online with no sessions (preselects device and its first project so user can type immediately)",
+    "Read-only selector when sessions list is empty (plain text device / folder, hides ∨)",
+    "P9 C: device with browse root (newer attach) enables \"Open folder…\"; disabled reasons: \"Update required\" (old attach), \"Folder browsing disabled\", \"Device offline\"",
   ],
   notes:
-    "C06 D22。先选目录、写第一条，发送时才启动 pi（待用户确认 12）。选择器 = 文字 + ∨ 不画框（empty-state-composer）；建议 pill 用 ch4/SuggestionPills（三个统一描边，文案来自现有空会话建议）。输入框空 → 黑圆钮是浅灰 send-muted（hunt-og-render#9 口径）。深色整套推断。P9 C：文件夹选择器的两级菜单见 c/new-session-picker，浏览器见开发屏 _folder/folder-browser。",
+    "C06 D22. Pick folder and write first message; pi starts only on send (awaiting user confirmation 12). Selectors use borderless text + ∨ (empty-state-composer); suggestion pills reuse ch4/SuggestionPills (3 outlined pills from existing empty-state suggestions). Empty input renders muted send circle (hunt-og-render#9). Dark theme inferred. P9 C: 2-level folder menu in c/new-session-picker; browser in _folder/folder-browser.",
 }
 
 function Composer({ variant }: { variant: "desktop" | "phone" }) {
@@ -46,7 +46,7 @@ export default function Screen({ viewport, theme }: PiScreenProps) {
     <PiRoot viewport={viewport} theme={theme} keyboard={piScreen.keyboard}>
       {phone ? (
         <PiPhonePage
-          topBar={<PiTopBar variant="phone-page" title="新会话" />}
+          topBar={<PiTopBar variant="phone-page" title="New session" />}
           contentClassName="h-full"
           dock={
             <div className="px-4 pt-2 pb-2">

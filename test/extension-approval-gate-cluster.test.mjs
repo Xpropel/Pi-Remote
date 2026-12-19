@@ -1,6 +1,6 @@
 // Approval-gate cluster fixes (2026-11-05):
 //  1) the block reason distinguishes explicit refusal / bridge timeout /
-//     cancelled instead of always claiming "用户拒绝了该工具调用";
+//     cancelled instead of always claiming the user denied the tool call;
 //  2) the local (terminal) approval prompt runs through the A-1 safe
 //     selector, so typing a message can no longer approve by accident;
 //  3) ext_status carries the device-side switch state (switches), and a
@@ -34,10 +34,10 @@ function gateBridge() {
 
 /* ---------------- approvalBlockReason (pure) ---------------- */
 
-test("审批门文案矩阵：只有明确拒绝才称「用户拒绝」", () => {
-  assert.equal(ext.approvalBlockReason("拒绝", "answered"), REJECTED, "本机选中「拒绝」")
-  assert.equal(ext.approvalBlockReason("拒绝", "local"), REJECTED)
-  assert.equal(ext.approvalBlockReason(undefined, "denied"), REJECTED, "远程 deny 动作（含带理由拒绝）")
+test("approval gate copy matrix: only explicit denial reports user denial", () => {
+  assert.equal(ext.approvalBlockReason("Deny", "answered"), REJECTED, "local pick 'Deny'")
+  assert.equal(ext.approvalBlockReason("Deny", "local"), REJECTED)
+  assert.equal(ext.approvalBlockReason(undefined, "denied"), REJECTED, "remote deny action (including deny with note)")
   const timeout = ext.approvalBlockReason(undefined, "timeout")
   assert.match(timeout, /timed out/, "bridge timeout must be distinct from denial")
   assert.match(timeout, /nobody responded/)
@@ -52,7 +52,7 @@ test("审批门文案矩阵：只有明确拒绝才称「用户拒绝」", () =>
 
 /* ---------------- local path (no remote hold) ---------------- */
 
-test("审批门本机路径：选中「拒绝」= 用户拒绝；Esc 取消 = 未完成（不再冒充拒绝）", async () => {
+test("approval gate local path: picking Deny = user denied; Esc cancel = not completed (not reported as denial)", async () => {
   const b = gateBridge()
   const denyUi = { select: async (title, options) => options[2], confirm: async () => true, input: async () => "x" }
   const blocked = await b.checkToolCallApproval(EVENT, { hasUI: true, mode: "rpc", ui: denyUi })
@@ -67,7 +67,7 @@ test("审批门本机路径：选中「拒绝」= 用户拒绝；Esc 取消 = �
   b.clearTimers()
 })
 
-test("审批门本机路径：允许一次放行；本会话都允许后同工具不再问", async () => {
+test("approval gate local path: Allow once proceeds; Allow for this session skips prompting again for same tool", async () => {
   const b = gateBridge()
   let asks = 0
   const sessionUi = { select: async (title, options) => {
@@ -78,7 +78,7 @@ test("审批门本机路径：允许一次放行；本会话都允许后同工�
   }, confirm: async () => true, input: async () => "x" }
   assert.equal(await b.checkToolCallApproval(EVENT, { hasUI: true, mode: "rpc", ui: sessionUi }), undefined)
   assert.equal(await b.checkToolCallApproval(EVENT, { hasUI: true, mode: "rpc", ui: sessionUi }), undefined)
-  assert.equal(asks, 1, "本会话都允许只问一次")
+  assert.equal(asks, 1, "Allow for this session prompts only once")
   b.clearTimers()
 })
 
@@ -123,25 +123,25 @@ test("terminal approval renders English prompts, choices and keyboard help", asy
   b.clearTimers()
 })
 
-test("审批门终端路径：打字 + 回车绝不误批（A-1 语义），Esc 后按未完成拦截", async () => {
+test("approval gate terminal path: typing + Enter never approves accidentally (A-1); Esc blocks as not completed", async () => {
   const b = gateBridge()
   const m = manualUi()
   const p = b.checkToolCallApproval(EVENT, { hasUI: true, mode: "tui", ui: m.ui })
   let done = false
   void p.then(() => { done = true })
-  m.feed("这是一条新消息，不是批准")
+  m.feed("this is a new message, not an approval")
   m.feed("\r")
   await new Promise((r) => setTimeout(r, 20))
-  assert.equal(done, false, "打了字再回车：审批不落定、更不许误批为「允许一次」")
-  m.feed("\x1b") // Esc 取消
+  assert.equal(done, false, "typing then Enter must not settle approval or approve 'Allow once'")
+  m.feed("\x1b") // Esc cancels
   const out = await p
   assert.equal(out.block, true)
   assert.match(out.reason, /not completed/)
-  assert.deepEqual(m.calls, ["custom"], "终端只用安全选择器，不回宿主 select")
+  assert.deepEqual(m.calls, ["custom"], "terminal uses only the safe selector, never host select")
   b.clearTimers()
 })
 
-test("审批门终端路径：方向键明选「拒绝」= 用户拒绝；空缓冲回车选高亮（允许一次）放行", async () => {
+test("approval gate terminal path: arrow keys picking Deny = user denied; empty buffer Enter picks Allow once", async () => {
   const b = gateBridge()
   const m1 = manualUi()
   const p1 = b.checkToolCallApproval(EVENT, { hasUI: true, mode: "tui", ui: m1.ui })
@@ -155,7 +155,7 @@ test("审批门终端路径：方向键明选「拒绝」= 用户拒绝；空缓
   const m2 = manualUi()
   const p2 = b.checkToolCallApproval(EVENT, { hasUI: true, mode: "tui", ui: m2.ui })
   m2.feed("\r")
-  assert.equal(await p2, undefined, "高亮停在「允许一次」、空缓冲回车 = 明示批准")
+  assert.equal(await p2, undefined, "Enter on highlighted 'Allow once' with empty buffer explicitly approves")
   b.clearTimers()
 })
 
@@ -191,39 +191,39 @@ async function armHeld(b) {
   await b.handle({ type: "dialog_gate", hasViewers: true })
 }
 
-test("审批门持留路径：远程 deny = 用户拒绝；提交「拒绝」选项同口径；本机零弹窗", async () => {
+test("approval gate held path: remote deny = user denied; submitting Deny matches; zero local popups", async () => {
   const { b, ui, calls } = heldBridge()
   await armHeld(b)
   const ctx = { hasUI: true, mode: "tui", ui }
 
   const p1 = b.checkToolCallApproval(EVENT, ctx)
-  assert.ok(b.dialogActiveId, "审批被持留等远程裁决")
-  assert.equal(calls.length, 0, "持留时本机不弹窗")
-  b.noteDialogAnswer({ aid: "a1", dialogId: b.dialogActiveId, action: "deny", note: "先别删" })
+  assert.ok(b.dialogActiveId, "approval held awaiting remote verdict")
+  assert.equal(calls.length, 0, "no local popup while held")
+  b.noteDialogAnswer({ aid: "a1", dialogId: b.dialogActiveId, action: "deny", note: "do not delete yet" })
   const denied = await p1
   assert.equal(denied.block, true)
   assert.equal(denied.reason, REJECTED)
 
   const p2 = b.checkToolCallApproval(EVENT, ctx)
-  b.noteDialogAnswer({ aid: "a2", dialogId: b.dialogActiveId, action: "submit", value: "拒绝" })
+  b.noteDialogAnswer({ aid: "a2", dialogId: b.dialogActiveId, action: "submit", value: "Deny" })
   const denied2 = await p2
   assert.equal(denied2.block, true)
   assert.equal(denied2.reason, REJECTED)
 
   const p3 = b.checkToolCallApproval(EVENT, ctx)
-  b.noteDialogAnswer({ aid: "a3", dialogId: b.dialogActiveId, action: "submit", value: "允许一次" })
+  b.noteDialogAnswer({ aid: "a3", dialogId: b.dialogActiveId, action: "submit", value: "Allow once" })
   assert.equal(await p3, undefined)
   b.uninstallDialogTap()
   b.clearTimers()
 })
 
-test("审批门持留路径：桥侧超时落定 = 超时无人应答，不是用户拒绝", async () => {
+test("approval gate held path: bridge timeout settles as timed out without response, not user denial", async () => {
   const { b, ui } = heldBridge()
   await armHeld(b)
   const p = b.checkToolCallApproval(EVENT, { hasUI: true, mode: "tui", ui })
   const entry = [...b.dialogHeld.values()][0]
-  assert.ok(entry, "持留条目在册")
-  // 与 activateHeldDialog 里裁决计时器完全相同的调用（120 秒计时器本体不适合在测试里真等）
+  assert.ok(entry, "held entry registered")
+  // Same call used by the verdict timer in activateHeldDialog (avoid waiting 120s in tests)
   b.settleHeldDialog(entry, undefined, "timeout")
   const out = await p
   assert.equal(out.block, true)
@@ -233,7 +233,7 @@ test("审批门持留路径：桥侧超时落定 = 超时无人应答，不是�
   b.clearTimers()
 })
 
-test("审批门持留路径：会话拆除（cancel 收尾）= 确认未完成", async () => {
+test("approval gate held path: session teardown (cancel) settles as not completed", async () => {
   const { b, ui } = heldBridge()
   await armHeld(b)
   const p = b.checkToolCallApproval(EVENT, { hasUI: true, mode: "tui", ui })
@@ -247,7 +247,7 @@ test("审批门持留路径：会话拆除（cancel 收尾）= 确认未完成",
 
 /* ---------------- ext_status switch state ---------------- */
 
-test("ext_status 带设备侧开关真值；开关变化补发新快照", async () => {
+test("ext_status carries device-side switch state and re-emits when switches change", async () => {
   const b = new ext.Bridge()
   const frames = []
   b.emitEvent = (ev) => frames.push(ev)
@@ -258,21 +258,21 @@ test("ext_status 带设备侧开关真值；开关变化补发新快照", async 
 
   await b.handle({ type: "approval_gate_switch", enabled: true, tier: "list" })
   const afterGate = frames.filter((f) => f.type === "ext_status").at(-1)
-  assert.deepEqual(afterGate.switches.approvalGate, { enabled: true, tier: "list" }, "审批门下达后补发新真值")
+  assert.deepEqual(afterGate.switches.approvalGate, { enabled: true, tier: "list" }, "re-emits truth after approval gate switch")
 
   await b.handle({ type: "dialog_answer_switch", enabled: false })
   const afterAnswer = frames.filter((f) => f.type === "ext_status").at(-1)
-  assert.equal(afterAnswer.switches.dialogRemoteAnswer, false, "远程应答关闭后补发新真值")
+  assert.equal(afterAnswer.switches.dialogRemoteAnswer, false, "re-emits truth after remote answer disabled")
 
   await b.handle({ type: "ask_user_switch", enabled: false })
   const afterAsk = frames.filter((f) => f.type === "ext_status").at(-1)
-  assert.equal(afterAsk.switches.askUserEnabled, false, "ask_user 下达后补发新真值")
+  assert.equal(afterAsk.switches.askUserEnabled, false, "re-emits truth after ask_user switch")
   b.clearTimers()
 })
 
 /* ---------------- dispatch -> hold -> card frame (round 2) ---------------- */
 
-test("审批门下达链（第 2 轮）: approval_gate_switch 开门后高危调用被持留且 dialog_open 帧发往观看端；观看端批准放行", async () => {
+test("approval gate dispatch chain (round 2): approval_gate_switch enables hold + dialog_open; viewer approval proceeds", async () => {
   const { b, ui, frames, calls } = heldBridge()
   // heldBridge arms the gate via gateBridge(); disarm it explicitly so
   // the test starts from the device-side OFF state the live check saw.
@@ -283,31 +283,31 @@ test("审批门下达链（第 2 轮）: approval_gate_switch 开门后高危调
   // Gate OFF at the device: the same high-risk call runs free -- no
   // hold, no card (this is what the live bash call did while the
   // settings page showed a local ON).
-  assert.equal(await b.checkToolCallApproval(EVENT, ctx), undefined, "设备门关：不持留")
-  assert.equal(frames.filter((f) => f.type === "dialog_open").length, 0, "设备门关：无审批卡帧")
+  assert.equal(await b.checkToolCallApproval(EVENT, ctx), undefined, "device gate OFF: not held")
+  assert.equal(frames.filter((f) => f.type === "dialog_open").length, 0, "device gate OFF: no approval card frame")
 
   // The viewer's explicit toggle arrives as the switch frame; the
   // bridge flips and re-reports, which is what viewers adopt.
   await b.handle({ type: "approval_gate_switch", enabled: true, tier: "high-risk" })
   const status = frames.filter((f) => f.type === "ext_status").at(-1)
-  assert.equal(status.switches.approvalGate.enabled, true, "下达后 ext_status 报告门已开")
+  assert.equal(status.switches.approvalGate.enabled, true, "ext_status reports gate ON after switch")
 
   const p = b.checkToolCallApproval(EVENT, ctx)
-  assert.ok(b.dialogActiveId, "设备门开：高危调用被持留")
+  assert.ok(b.dialogActiveId, "device gate ON: high-risk call is held")
   const open = frames.filter((f) => f.type === "dialog_open").at(-1)
-  assert.ok(open, "持留同时 dialog_open 帧已发出（卡片到达观看端的路径）")
-  assert.equal(open.dialogId, b.dialogActiveId, "卡片帧与持留条目是同一 dialog")
-  assert.equal(calls.length, 0, "持留时本机终端不弹窗")
+  assert.ok(open, "dialog_open emitted while held (card delivery path to viewers)")
+  assert.equal(open.dialogId, b.dialogActiveId, "card frame matches held dialog id")
+  assert.equal(calls.length, 0, "no local terminal popup while held")
 
-  b.noteDialogAnswer({ aid: "g1", dialogId: b.dialogActiveId, action: "submit", value: "允许一次" })
-  assert.equal(await p, undefined, "观看端批准后放行执行")
+  b.noteDialogAnswer({ aid: "g1", dialogId: b.dialogActiveId, action: "submit", value: "Allow once" })
+  assert.equal(await p, undefined, "viewer approval allows execution")
   b.uninstallDialogTap()
   b.clearTimers()
 })
 
 /* ---------------- ext_status delivery re-arm (round 3) ---------------- */
 
-test("ext_status 送达再武装：注册完成补发全量快照；relay 索取帧应答当前真值；别房索取不理", async () => {
+test("ext_status delivery re-arm: registration sends full snapshot; request replies current truth; ignores other rooms", async () => {
   const b = new ext.Bridge()
   const frames = []
   b.emitEvent = (ev) => frames.push(ev)
@@ -318,7 +318,7 @@ test("ext_status 送达再武装：注册完成补发全量快照；relay 索取
   // never emit again (the live failure behind VERIFY2 item 3).
   await b.handle({ type: "room_registered", room: "r", msgCount: 0, rev: null, seq: 0 })
   const onRegister = frames.filter((f) => f.type === "ext_status")
-  assert.equal(onRegister.length, 1, "room_registered 后恰补发一份 ext_status")
+  assert.equal(onRegister.length, 1, "emits one ext_status right after room_registered")
   assert.deepEqual(onRegister[0].switches, { dialogRemoteAnswer: true, approvalGate: { enabled: false, tier: "high-risk" }, askUserEnabled: true })
 
   // The relay asks when its per-room cache is empty: answer with the
@@ -329,11 +329,11 @@ test("ext_status 送达再武装：注册完成补发全量快照；relay 索取
   const before = frames.filter((f) => f.type === "ext_status").length
   await b.handle({ type: "ext_status_request", room: "r" })
   const after = frames.filter((f) => f.type === "ext_status")
-  assert.equal(after.length, before + 1, "索取帧恰应答一份")
-  assert.deepEqual(after.at(-1).switches.approvalGate, { enabled: true, tier: "list" }, "应答带当前真值，不是注册时的旧值")
+  assert.equal(after.length, before + 1, "ext_status_request emits exactly one reply")
+  assert.deepEqual(after.at(-1).switches.approvalGate, { enabled: true, tier: "list" }, "reply carries current state, not registration snapshot")
 
   // A request naming another room is not ours to answer.
   await b.handle({ type: "ext_status_request", room: "other-room" })
-  assert.equal(frames.filter((f) => f.type === "ext_status").length, before + 1, "别房索取不补发")
+  assert.equal(frames.filter((f) => f.type === "ext_status").length, before + 1, "other-room request is ignored")
   b.clearTimers()
 })

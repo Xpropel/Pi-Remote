@@ -1,8 +1,8 @@
 "use strict";
 /**
- * local 通道（7001）未认证帧：与 viewer 的 pre-auth 用例对等。
- * 除 pair 外，认证前收到任何帧都只回 auth_result(auth_failed) 并 4003 关闭；
- * 这里逐类发业务帧，并断言 relay 内部没有订阅、命令、消息、房间、设备等副作用。
+ * Unauthenticated frames on the local channel (7001), mirroring viewer pre-auth tests.
+ * Except for `pair`, any frame received before auth replies only with auth_result(auth_failed) and closes with 4003;
+ * sends each class of business frame and asserts no subscribe/command/message/room/device side effects inside the relay.
  */
 const test = require("node:test");
 const assert = require("node:assert/strict");
@@ -78,7 +78,7 @@ function client(port) {
           resolve,
           timer: setTimeout(() => {
             waiters.splice(waiters.indexOf(w), 1);
-            reject(new Error(`等待 ${what} 超时；已收到：${frames.map((f) => f.__raw || f.type).join(",")}`));
+            reject(new Error(`Timed out waiting for ${what}; received: ${frames.map((f) => f.__raw || f.type).join(",")}`));
           }, ms),
         };
         w.timer.unref();
@@ -97,7 +97,7 @@ function client(port) {
   return api;
 }
 
-/** 未认证连接发一帧：只允许得到 auth_failed，随后 4003 关闭，且没有任何业务响应 */
+/** Send one unauthenticated frame: only auth_failed followed by close 4003 is allowed, with zero business responses */
 async function preauthLocalFrame(relay, frame) {
   const c = client(relay.localPort);
   try {
@@ -108,7 +108,7 @@ async function preauthLocalFrame(relay, frame) {
     assert.equal(r.ok, false, JSON.stringify(frame));
     assert.equal(r.code, "auth_failed", JSON.stringify(frame));
     assert.equal(await closed, 4003, JSON.stringify(frame));
-    assert.deepEqual(c.frames.map((f) => f.type), ["auth_result"], "未认证帧不能换来任何业务响应");
+    assert.deepEqual(c.frames.map((f) => f.type), ["auth_result"], "unauthenticated frame must not elicit any business response");
   } finally {
     c.close();
   }
@@ -126,7 +126,7 @@ async function registeredLocal(relay) {
   return c;
 }
 
-test("local 未认证先发业务帧：auth_failed + 4003，不产生订阅/命令/消息/房间/设备副作用", async (t) => {
+test("local unauthenticated business frames: auth_failed + 4003 with no subscribe/command/message/room/device side effects", async (t) => {
   const dataDir = tmpDir();
   const relay = await boot(dataDir);
   t.after(() => relay.close());
@@ -134,9 +134,9 @@ test("local 未认证先发业务帧：auth_failed + 4003，不产生订阅/命�
   t.after(() => legit.close());
 
   const room = relay.rooms.peek(ROOM);
-  assert.ok(room, "先注册一个真实房间，攻击帧才有明确的目标");
+  assert.ok(room, "register a real room first so attack frames have an explicit target");
   const localConn = room.local;
-  assert.ok(localConn, "房间应绑定真实本机连接");
+  assert.ok(localConn, "room should bind the real local connection");
   const framesBefore = legit.frames.length;
 
   const attacks = [
@@ -151,32 +151,32 @@ test("local 未认证先发业务帧：auth_failed + 4003，不产生订阅/命�
   ];
   for (const frame of attacks) await preauthLocalFrame(relay, frame);
 
-  // 再等一轮 setImmediate：即使有漏网的广播/延迟副作用，也在这里暴露
+  // Wait one more setImmediate turn so any stray broadcast or deferred side effect surfaces here
   await new Promise((resolve) => setImmediate(resolve));
 
-  assert.equal(room.viewers.size, 0, "未认证 subscribe 不能把连接加进观看者");
+  assert.equal(room.viewers.size, 0, "unauthenticated subscribe must not add connection to viewers");
   assert.equal(relay.rooms.viewers.size, 0);
-  assert.equal(relay.rooms.peek(ATTACK_ROOM), null, "未认证 room_register 不能建房间");
-  assert.equal(relay.rooms.map.size, 1, "房间表里只应有真实注册的那个房间");
+  assert.equal(relay.rooms.peek(ATTACK_ROOM), null, "unauthenticated room_register must not create a room");
+  assert.equal(relay.rooms.map.size, 1, "room map should contain only the legitimately registered room");
   assert.equal(relay.store.exists(ATTACK_ROOM), false);
   assert.equal(fs.existsSync(path.join(dataDir, `${ATTACK_ROOM}.jsonl`)), false);
-  assert.equal(relay.devices.size, 0, "未认证 device_register 不能进设备名册");
-  assert.equal(relay.rooms.commandWaiters.size, 0, "未认证 command 不能被转发并挂起");
+  assert.equal(relay.devices.size, 0, "unauthenticated device_register must not add a device");
+  assert.equal(relay.rooms.commandWaiters.size, 0, "unauthenticated command must not be forwarded or pending");
   assert.equal(relay.rooms.dedupe.size, 0);
   assert.equal(relay.rooms.viewerQueries.size, 0);
 
   const info = relay.store.info(ROOM);
-  assert.equal(info.seq, 0, "未认证 event 不能写入存储");
+  assert.equal(info.seq, 0, "unauthenticated event must not write to store");
   assert.equal(info.msgCount, 0);
 
   const received = legit.frames.slice(framesBefore);
   for (const type of ["command", "message", "abort", "event"]) {
-    assert.equal(received.some((f) => f.type === type), false, `本机不应收到未认证连接发来的 ${type}`);
+    assert.equal(received.some((f) => f.type === type), false, `local must not receive unauthenticated ${type}`);
   }
-  assert.equal(room.local, localConn, "真实本机连接不能被未认证帧挤掉");
+  assert.equal(room.local, localConn, "real local connection must not be displaced by unauthenticated frames");
   assert.equal(room.online, true);
 
-  // 攻击之后 relay 仍然正常：viewer 能认证，房间列表里真实房间仍在线
+  // Relay remains healthy after the attack: viewer can auth and still sees the real room online
   const viewer = client(relay.viewerPort);
   t.after(() => viewer.close());
   await viewer.opened;

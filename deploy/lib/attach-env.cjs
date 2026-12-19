@@ -18,39 +18,39 @@ const PROTOCOL = require("../../protocol/v4.json");
 const ATTACH_VERSION = "4.0.0";
 
 /**
- * attach 声明的能力位（随 auth 帧发出；relay 据此算 devices[].features）：
- *   session.files     P9 B：按 sessionId 在设备整个会话根目录里删除会话文件
- *   fs.browse         P9 C：列出浏览根目录内的子目录（只读目录名，不传文件内容）
+ * Capabilities declared by attach (sent in the auth frame; relay computes devices[].features from them):
+ *   session.files     P9 B: delete session files by sessionId anywhere in the device session root
+ *   fs.browse         P9 C: list subdirectories inside browse roots (directory names only, no file contents)
  *   device.ops        System operations: device-level restart / update commands
- *   session.file_ops  设备级未载入会话文件操作（跨项目目录 / 无活动房间也可执行改名/导出/冷分叉）
+ *   session.file_ops  Device-level unloaded session file operations (rename/export/cold fork without an active room)
  */
 const CLIENT_CAPS = ["err.v4", "device.token", "session.files", "fs.browse", "device.ops", "session.file_ops"];
 const PAIR_TIMEOUT_MS = 15000;
-/** 反向同步扫描本机会话目录的间隔（P9 B）：默认 30s，PI_REMOTE_LIBRARY_RESCAN_MS 可改，下限 5s */
+/** Interval for reverse-sync scanning of the local session directory (P9 B): default 30s, PI_REMOTE_LIBRARY_RESCAN_MS, min 5s. */
 const LIBRARY_RESCAN_MS = 30000;
 const LIBRARY_RESCAN_MIN_MS = 5000;
 /**
- * P1-1：反向同步时"同一会话 10 分钟内最多补发一次正文"（session_archive 最大约 200KB，
- * relay 会广播给每个网页；在线会话每轮都在写文件，不能每次 mtime 变化都重发全文）。
+ * P1-1: During reverse sync, re-send a session's full body (session_archive, up to ~200 KB,
+ * broadcast to every viewer by relay) at most once every 10 minutes per session.
  */
 const ARCHIVE_RESEND_MS = 10 * 60 * 1000;
-/** 目录浏览上限（与 protocol/v4.json 的 limits 同源；读不到时退回缺省值） */
+/** Directory browse limits (mirrors protocol/v4.json limits; falls back to defaults if absent). */
 const DIR_LIST_MAX = Number(PROTOCOL.limits && PROTOCOL.limits.dirListMax) || 500;
 const DIR_NAME_MAX = Number(PROTOCOL.limits && PROTOCOL.limits.dirNameMax) || 255;
 const BROWSE_ROOTS_MAX = Number(PROTOCOL.limits && PROTOCOL.limits.browseRootsMax) || 8;
-/** 目录名里的控制字符：不上报、不展示 */
+/** Control characters in directory names are neither reported nor displayed. */
 const CONTROL_CHARS = /[\u0000-\u001f\u007f]/;
-/** tmux new-session 正常几十毫秒就回话；卡住时按已拉起处理，不拖过 relay 的 harness_start 超时（10s） */
+/** tmux new-session normally returns in tens of ms; if stuck, treat as started so we stay within relay's 10s harness_start timeout. */
 const TMUX_EXIT_WAIT_MS = 5000;
-/** tmux 开成之后再等这么久，看 pi 是不是当场就退了（找不到 pi、配置坏了） */
+/** Grace period after tmux starts to catch immediate pi exits (missing pi, broken config). */
 const TMUX_SETTLE_MS = 1500;
-/** macOS Terminal 拉起后等会话上线：实测冷启动约 2s，留足余量又不超过 relay 的 10s 受理超时 */
+/** Wait after launching macOS Terminal: cold start takes ~2s; leaves headroom under relay's 10s timeout. */
 const TERMINAL_LAUNCH_WAIT_MS = 4000;
-/** Windows 新控制台拉起后等会话上线：cmd 的 start 立刻返回，失败（pi 没装、配置坏了）只能靠这段等待发现 */
+/** Wait after opening a new Windows console: `cmd /c start` returns immediately, so failures are detected here. */
 const WIN_LAUNCH_WAIT_MS = 6000;
-/** 软超时后占用再保留这么久：给 Terminal / 新控制台冷启动留时间，又不把目录锁 10 分钟 */
+/** Extra claim grace after soft timeout: gives Terminal / console cold start room without locking a directory for 10 min. */
 const TERMINAL_CLAIM_GRACE_MS = 30000;
-/** tmux 3.4 在非 UTF-8 locale 下把格式化输出里的制表符净化成下划线；优先注入这几个 locale 规避 */
+/** tmux 3.4 sanitizes tabs to underscores under non-UTF-8 locales; inject one of these locales to avoid it. */
 const PREFERRED_UTF8_LOCALES = ["C.UTF-8", "en_US.UTF-8"];
 const START_PI_WIN = path.join(DEPLOY_DIR, "start-pi.cmd");
 const START_PI_POSIX = path.join(DEPLOY_DIR, "start-pi.sh");
@@ -59,25 +59,26 @@ const RECONNECT_MIN = 1000;
 const RECONNECT_MAX = 20000;
 const STATUS_MS = 5000;
 /**
- * 合盖睡眠、换 Wi‑Fi 后 socket 成了半开连接：relay 90s 就判设备离线，这边却收不到 close，终端一直显示「设备已连接」。
- * 每 LIVENESS_TICK_MS 看一次：定时器晚到 WAKE_GAP_MS 以上 = 刚睡醒，直接重连；relay 每 30s ping 一次，
- * SILENCE_PING_MS 没收到任何东西就自己 ping，SILENCE_DEAD_MS 还没动静就判死重连。
+ * After sleep or a Wi-Fi switch, sockets can become half-open: relay marks the device offline after 90s
+ * while this side never sees `close` and keeps showing "Device connected".
+ * Every LIVENESS_TICK_MS: if the timer is late by WAKE_GAP_MS+, assume wake from sleep and reconnect;
+ * relay pings every 30s, so send our own ping after SILENCE_PING_MS and drop/reconnect after SILENCE_DEAD_MS.
  */
 const LIVENESS_TICK_MS = 10000;
 const WAKE_GAP_MS = 30000;
 const SILENCE_PING_MS = 30000;
 const SILENCE_DEAD_MS = 75000;
 
-/** cmd.exe 会再次解析 start 的参数；这些字符不进入 argv。 */
+/** cmd.exe re-parses arguments passed to `start`; reject these characters from argv. */
 const UNSAFE_PATH = /[\0\r\n"&|<>^%]/;
-/** POSIX 上路径只进 argv 或单引号字符串，只拦控制字符。 */
+/** On POSIX, paths go only into argv or single-quoted strings; reject control characters only. */
 const UNSAFE_PATH_POSIX = /[\0\r\n]/;
 
 function unsafePath(p, platform = HOST_PLATFORM) {
   return (platform === "win32" ? UNSAFE_PATH : UNSAFE_PATH_POSIX).test(String(p));
 }
 
-/** 设备平台标识（device_register.platform）：win32→windows、darwin→macos，其余沿用 Node 的叫法（linux…）。 */
+/** Device platform identifier (device_register.platform): win32->windows, darwin->macos, otherwise Node's name (linux...). */
 function platformId(platform = HOST_PLATFORM) {
   if (platform === "win32") return "windows";
   if (platform === "darwin") return "macos";
@@ -92,16 +93,16 @@ function defaultDeviceName(platform = HOST_PLATFORM) {
 }
 
 /**
- * 窗口开着时挡住空闲睡眠：macOS 用 `caffeinate -i`，Linux 用 `systemd-inhibit`。
- * 睡过去 relay 连接就断了，网页上这台设备和它的会话全部离线。缺省开，PI_REMOTE_KEEP_AWAKE=0 / false / off / no 关掉；
- * Windows 没有对等机制，不管。
+ * Prevent idle sleep while the attach window is open: `caffeinate -i` on macOS, `systemd-inhibit` on Linux.
+ * Sleeping drops the relay connection and marks the device offline. Enabled by default;
+ * disable with PI_REMOTE_KEEP_AWAKE=0 / false / off / no. No equivalent on Windows.
  */
 function keepAwakeWanted(value, platform = HOST_PLATFORM) {
   if (platform !== "darwin" && platform !== "linux") return false;
   return !/^(0|false|off|no)$/i.test(String(value == null ? "" : value).trim());
 }
 
-/** doctor 顶栏用：darwin → macOS，win32 → Windows，linux → Linux；不认识的也按首字母大写（不能是 "linux" 这种小写） */
+/** Used in doctor header: darwin -> macOS, win32 -> Windows, linux -> Linux; capitalize unknowns. */
 function platformLabel(platform = HOST_PLATFORM) {
   if (platform === "win32") return "Windows";
   if (platform === "darwin") return "macOS";
@@ -111,14 +112,13 @@ function platformLabel(platform = HOST_PLATFORM) {
 }
 
 /**
- * tmux 安装提示：按平台/发行版给对应的包管理器。
- * P13 deploy 低-1：Linux 上不能给 macOS 的 brew 提示（Ubuntu 云镜像用 apt、Fedora 用 dnf、Arch 用 pacman…），
- * 探测不到包管理器时给一条同时含 apt / dnf 的兜底，不猜用户的发行版。
+ * tmux install hint tailored to the platform/distro package manager.
+ * P13 deploy low-1: do not suggest Homebrew on Linux; fall back to apt/dnf when undetected.
  */
-const TMUX_INSTALL_FALLBACK = "用发行版的包管理器安装 tmux（Ubuntu/Debian：sudo apt install -y tmux；Fedora/RHEL：sudo dnf install -y tmux）";
+const TMUX_INSTALL_FALLBACK = "Install tmux with your distro's package manager (Ubuntu/Debian: sudo apt install -y tmux; Fedora/RHEL: sudo dnf install -y tmux)";
 function tmuxInstallHint(platform = HOST_PLATFORM, deps = {}) {
-  if (platform === "win32") return "Windows 不需要 tmux（用新控制台拉起）";
-  if (platform === "darwin") return "macOS 可 brew install tmux";
+  if (platform === "win32") return "tmux is not needed on Windows (launches in a new console)";
+  if (platform === "darwin") return "On macOS, run: brew install tmux";
   const exists = typeof deps.exists === "function" ? deps.exists : (p) => {
     try {
       return fs.existsSync(p);
@@ -127,14 +127,14 @@ function tmuxInstallHint(platform = HOST_PLATFORM, deps = {}) {
     }
   };
   const managers = [
-    ["/usr/bin/apt-get", "Ubuntu/Debian：sudo apt install -y tmux"],
-    ["/usr/bin/apt", "Ubuntu/Debian：sudo apt install -y tmux"],
-    ["/usr/bin/dnf", "Fedora/RHEL：sudo dnf install -y tmux"],
-    ["/usr/bin/yum", "CentOS/RHEL：sudo yum install -y tmux"],
-    ["/usr/bin/pacman", "Arch：sudo pacman -S --noconfirm tmux"],
-    ["/usr/bin/zypper", "openSUSE：sudo zypper install -y tmux"],
-    ["/sbin/apk", "Alpine：sudo apk add tmux"],
-    ["/usr/bin/apk", "Alpine：sudo apk add tmux"],
+    ["/usr/bin/apt-get", "Ubuntu/Debian: sudo apt install -y tmux"],
+    ["/usr/bin/apt", "Ubuntu/Debian: sudo apt install -y tmux"],
+    ["/usr/bin/dnf", "Fedora/RHEL: sudo dnf install -y tmux"],
+    ["/usr/bin/yum", "CentOS/RHEL: sudo yum install -y tmux"],
+    ["/usr/bin/pacman", "Arch: sudo pacman -S --noconfirm tmux"],
+    ["/usr/bin/zypper", "openSUSE: sudo zypper install -y tmux"],
+    ["/sbin/apk", "Alpine: sudo apk add tmux"],
+    ["/usr/bin/apk", "Alpine: sudo apk add tmux"],
   ];
   for (const [file, hint] of managers) {
     if (exists(file)) return hint;
@@ -142,7 +142,7 @@ function tmuxInstallHint(platform = HOST_PLATFORM, deps = {}) {
   return TMUX_INSTALL_FALLBACK;
 }
 
-/** 当前生效的 locale（LC_ALL > LC_CTYPE > LANG，与 libc 的优先级一致） */
+/** Active locale (LC_ALL > LC_CTYPE > LANG, matching libc precedence). */
 function currentLocale(environ = process.env) {
   return String((environ && (environ.LC_ALL || environ.LC_CTYPE || environ.LANG)) || "").trim();
 }
@@ -151,7 +151,7 @@ function localeIsUtf8(value) {
   return /utf-?8/i.test(String(value || ""));
 }
 
-/** `locale -a` 的名字是 C.utf8 / en_US.utf8；注入时统一写成 glibc 认识的 C.UTF-8 / en_US.UTF-8。 */
+/** `locale -a` prints C.utf8 / en_US.utf8; normalize to glibc's C.UTF-8 / en_US.UTF-8 when injecting. */
 function canonicalLocaleName(name) {
   const s = String(name || "").trim();
   if (!s) return "";
@@ -164,8 +164,8 @@ function canonicalLocaleName(name) {
 }
 
 /**
- * 本机真实存在的 UTF-8 locale：先 `locale -a`，优先 C.UTF-8 / en_US.UTF-8，再按名字取第一个。
- * 探不到返回空串（调用方走兼容解析，绝不瞎注入一个不存在的 locale）。
+ * First UTF-8 locale installed locally (via `locale -a`), preferring C.UTF-8 / en_US.UTF-8.
+ * Returns "" if none is found (never inject a nonexistent locale).
  */
 function availableUtf8Locale(spawnSyncImpl = spawnSync, environ = process.env, platform = HOST_PLATFORM) {
   if (platform === "win32") return "";
@@ -188,20 +188,20 @@ function availableUtf8Locale(spawnSyncImpl = spawnSync, environ = process.env, p
   return names[0];
 }
 
-/** 当前 locale 不是 UTF-8 时给 tmux 客户端注入的 locale；已经是 UTF-8 或探不到时返回空串 */
+/** Locale to inject for tmux clients when the current locale is not UTF-8; "" if already UTF-8 or unavailable. */
 function tmuxLocaleOverride(spawnSyncImpl = spawnSync, environ = process.env, platform = HOST_PLATFORM) {
   if (platform === "win32") return "";
   if (localeIsUtf8(currentLocale(environ))) return "";
   return availableUtf8Locale(spawnSyncImpl, environ, platform);
 }
 
-/** tmux 客户端专用环境：只改 LANG/LC_ALL，不动当前进程、也不动 pi 子进程的环境 */
+/** tmux-client-only env: overrides LANG/LC_ALL without altering this process or launched pi processes. */
 function tmuxEnvWithLocale(environ, locale) {
   if (!locale) return environ;
   return { ...environ, LANG: locale, LC_ALL: locale };
 }
 
-/** nvm 的 node 版本目录：~/.nvm/versions/node/v22.23.4/bin（也认 NVM_DIR），按版本从新到旧 */
+/** nvm Node bin directories (~/.nvm/versions/node/v22.23.4/bin; also honors NVM_DIR), newest first. */
 function compareNodeVersions(a, b) {
   for (let i = 0; i < 3; i += 1) if (a[i] !== b[i]) return b[i] - a[i];
   return 0;
@@ -239,7 +239,7 @@ function nvmNodeBins(home = os.homedir(), environ = process.env) {
   return found.map((item) => item.dir);
 }
 
-/** 退出码落盘契约：<home>/.pi/agent/pi-remote-exit/<安全名>-<hash>.code；会话名不进路径拼接，避免穿越 */
+/** Exit-code file contract: <home>/.pi/agent/pi-remote-exit/<safe>-<hash>.code (avoids path traversal). */
 function exitCodeDir(home = os.homedir()) {
   return path.join(home, ".pi", "agent", "pi-remote-exit");
 }
@@ -251,7 +251,7 @@ function exitCodePath(session, home = os.homedir()) {
   return path.join(exitCodeDir(home), `${safe}-${hash}.code`);
 }
 
-/** 写退出码；目录不存在就建（0700）。返回是否写成功，调用方不能因为写不了就改变退出码 */
+/** Write exit code (creating dir with 0700 if missing). Returns success flag; callers must not change exit code on failure. */
 function writeExitCodePath(file, code) {
   const n = Number(code);
   if (!file || !Number.isInteger(n)) return false;
@@ -284,7 +284,7 @@ function removeExitCode(session, home = os.homedir()) {
   } catch {}
 }
 
-/** 独立窗口（Windows 控制台 / macOS Terminal）拉起 pi 的 PID 落盘路径，供重启时安全发停机信号。 */
+/** PID file path for pi launched in a standalone window (Windows console / macOS Terminal) for safe restarts. */
 function pidFilePath(launchId, home = os.homedir()) {
   const name = String(launchId || "pi");
   const safe = name.replace(/[^A-Za-z0-9._-]+/g, "_").replace(/^\.+/, "_").slice(0, 48) || "pi";
@@ -323,7 +323,7 @@ function writeStopSignalFile(pidFile, pid) {
   }
 }
 
-/** Windows 与 macOS（APFS 默认）路径不分大小写；Linux 区分。 */
+/** Windows and macOS (default APFS) paths are case-insensitive; Linux is case-sensitive. */
 function caseInsensitivePaths(platform = HOST_PLATFORM) {
   return platform === "win32" || platform === "darwin";
 }
@@ -343,8 +343,8 @@ function initHint(platform = HOST_PLATFORM) {
 }
 
 /**
- * 绝对路径。本机 POSIX 上再解开符号链接：pi 报上来的 cwd 是 getcwd() 给的真实路径
- * （macOS 的 /tmp 是 /private/tmp，大小写也以磁盘为准），白名单写的可能是链接或别的大小写。
+ * Absolute path. On local POSIX, resolve symlinks because pi reports getcwd()'s real path
+ * (e.g. /tmp is /private/tmp on macOS), while allowlists may use symlinks or different casing.
  */
 function realDir(p, platform = HOST_PLATFORM) {
   let resolved = pathApi(platform).resolve(String(p));
@@ -357,8 +357,8 @@ function realDir(p, platform = HOST_PLATFORM) {
 }
 
 /**
- * 拉起 pi 用的目录写法：realDir（反斜杠、去尾分隔符）之外 Windows 盘符大写。
- * path.win32.resolve 保留输入的小写盘符，pi 会把 d:\x 原样写进会话头、房间 cwd 和会话目录名。
+ * Directory format used when launching pi: realDir plus uppercase Windows drive letters.
+ * path.win32.resolve preserves lowercase drive letters, which pi would write verbatim into session headers and room cwds.
  */
 function launchDir(p, platform = HOST_PLATFORM) {
   const resolved = realDir(p, platform);
@@ -394,10 +394,9 @@ function cwdAllowed(cwd, projects, platform = HOST_PLATFORM) {
 }
 
 /**
- * P2-4：浏览根目录的解析。POSIX 上 realDir 已经解过符号链接；win32 上 realDir 只做
- * path.win32.resolve、**不解析真实路径**，而浏览目标是用 fs.realpathSync.native 解析的。
- * 根目录本身是 junction 时两边会不一致、被误判成「不在允许范围」，所以 win32 上再解一次。
- * deps 仅用于纯函数测试（注入 realpathNative / isDir），生产调用不传。
+ * P2-4: Resolve a browse root. POSIX realDir already resolves symlinks; on win32 realDir only calls
+ * path.win32.resolve without resolving junctions, whereas browse targets use fs.realpathSync.native.
+ * Resolve junctions on win32 too so root comparisons match. `deps` is for unit-test injection only.
  */
 function resolveBrowseRoot(item, platform = HOST_PLATFORM, deps = {}) {
   const realpathNative = deps.realpathNative || ((p) => fs.realpathSync.native(p));
@@ -416,10 +415,10 @@ function resolveBrowseRoot(item, platform = HOST_PLATFORM, deps = {}) {
 }
 
 /**
- * PI_REMOTE_BROWSE_ROOTS（P9 C）：网页能浏览、能在下面新建会话的根目录。
- *   空值        → [os.homedir()]（不写这一项时，缺省只放自己的家目录）
- *   off/0/false → []（关闭浏览；网页上「打开文件夹…」置灰）
- *   其它        → 按 ; 拆开；每项 realDir 解析成绝对路径，丢掉不存在/不是目录的，最多 8 个
+ * PI_REMOTE_BROWSE_ROOTS (P9 C): roots the web UI may browse and create sessions under.
+ *   empty       -> [os.homedir()] (defaults to the user's home directory)
+ *   off/0/false -> [] (disable folder browsing)
+ *   other       -> semicolon-separated list; each resolved via realDir, filtered to existing dirs, max 8
  */
 function parseBrowseRoots(value, platform = HOST_PLATFORM, deps = {}) {
   const isDir = deps.isDir || isDirSafe;
@@ -448,12 +447,12 @@ function parseBrowseRoots(value, platform = HOST_PLATFORM, deps = {}) {
   return out;
 }
 
-/** Windows 上是 UNC 路径（\\server\share）？ */
+/** True if p is a Windows UNC path (\\server\share). */
 function isUncPath(p, platform = HOST_PLATFORM) {
   return platform === "win32" && /^[\\/]{2}[^\\/]/.test(String(p || ""));
 }
 
-/** 路径比较键：先 normalizeDir（realDir + 去掉末尾分隔符），Windows 盘符统一大写。"" = 不安全路径。 */
+/** Path comparison key: normalizeDir (realDir + strip trailing slash) with uppercase Windows drive letter. "" if unsafe. */
 function rootCompareKey(p, platform = HOST_PLATFORM) {
   let key = normalizeDir(p, platform);
   if (!key) return "";
@@ -461,7 +460,7 @@ function rootCompareKey(p, platform = HOST_PLATFORM) {
   return key;
 }
 
-/** 返回 p 落在哪个根目录里（原样返回该根目录字符串）；不在任何根目录里返回 null。 */
+/** Return the root string containing p, or null if outside all roots. */
 function matchedRoot(p, roots, platform = HOST_PLATFORM) {
   const target = rootCompareKey(p, platform);
   if (!target) return null;
@@ -470,7 +469,7 @@ function matchedRoot(p, roots, platform = HOST_PLATFORM) {
   for (const root of roots || []) {
     const base = rootCompareKey(root, platform);
     if (!base) continue;
-    // UNC 路径只认 UNC 根目录：普通盘符根目录不能把它当子目录放进来
+    // UNC paths only match UNC roots: drive-letter roots cannot contain UNC paths.
     if (targetUnc && !isUncPath(base, platform)) continue;
     if (target === base) return root;
     if (target.startsWith(base + sep)) return root;
@@ -479,24 +478,24 @@ function matchedRoot(p, roots, platform = HOST_PLATFORM) {
 }
 
 /**
- * p 是否等于某个浏览根目录、或在它下面（P9 C）。
- * 按 normalizeDir 之后的路径比（大小写按平台：Windows/macOS 不分大小写；Windows 盘符统一大写）。
+ * True if p equals or sits inside one of the browse roots (P9 C).
+ * Compared via normalizeDir (case-insensitive on Windows/macOS, uppercase drive letter on Windows).
  */
 function insideRoots(p, roots, platform = HOST_PLATFORM) {
   return matchedRoot(p, roots, platform) !== null;
 }
 
-/** 配对码：忽略大小写、空格和连字符；只认协议字母表（去掉了 0/O/1/I） */
+/** Pairing code normalization: ignores case, spaces, and hyphens; enforces protocol alphabet (excludes 0/O/1/I). */
 function normalizePairCode(raw) {
   const code = String(raw == null ? "" : raw).toUpperCase().replace(/[\s-]+/g, "");
   const { pairCodeLength, pairCodeAlphabet } = PROTOCOL.limits;
   if (code.length !== pairCodeLength || [...code].some((ch) => !pairCodeAlphabet.includes(ch))) {
-    throw new Error(`配对码应为 ${pairCodeLength} 位（形如 XXXX-XXXX），只含 ${pairCodeAlphabet}`);
+    throw new Error(`Pairing code must be ${pairCodeLength} characters (e.g. XXXX-XXXX) using only ${pairCodeAlphabet}`);
   }
   return code;
 }
 
-/** 配对码的展示形态：裸码按一半分组（8 位 → XXXX-XXXX），与 relay 的 formatPairCode 同口径 */
+/** Display form of a pairing code: split in half with a hyphen (e.g. XXXX-XXXX), matching relay formatPairCode. */
 function formatPairCode(code) {
   const raw = String(code == null ? "" : code).toUpperCase().replace(/[\s-]+/g, "");
   const len = Number(PROTOCOL.limits && PROTOCOL.limits.pairCodeLength) || 8;
@@ -528,36 +527,36 @@ function parseArgs(argv) {
     else if (a === "--no-browser") out.noBrowser = true;
     else if (a === "--relay" || a.startsWith("--relay=")) {
       const raw = String(a.startsWith("--relay=") ? a.slice("--relay=".length) : args[++i] ?? "").trim();
-      if (!/^wss?:\/\/\S+$/.test(raw)) throw new Error("--relay 需要 ws:// 或 wss:// 地址");
+      if (!/^wss?:\/\/\S+$/.test(raw)) throw new Error("--relay requires a ws:// or wss:// URL");
       out.relay = raw;
     }
     else if (a === "--allow-remote") out.allowRemote = true;
     else if (a === "--env" || a.startsWith("--env=")) {
       const raw = a.startsWith("--env=") ? a.slice("--env=".length) : args[++i] == null ? "" : args[i];
       const file = String(raw == null ? "" : raw).trim();
-      if (!file) throw new Error("--env 需要 env 文件路径");
+      if (!file) throw new Error("--env requires an env file path");
       out.env = file;
     }
     else if (a === "--project" || a.startsWith("--project=")) {
       const raw = a.startsWith("--project=") ? a.slice("--project=".length) : args[++i] == null ? "" : args[i];
       const dir = String(raw == null ? "" : raw).trim();
-      if (!dir) throw new Error("--project 需要目录路径");
+      if (!dir) throw new Error("--project requires a directory path");
       out.extraProjects.push(dir);
     }
-    else if (a === "--headless") throw new Error("本期不支持 --headless");
+    else if (a === "--headless") throw new Error("--headless is not supported in this version");
     else if (a === "--max-hours" || a.startsWith("--max-hours=")) {
       const raw = a.startsWith("--max-hours=") ? a.slice("--max-hours=".length) : args[++i];
       const v = Number(raw);
-      if (!Number.isFinite(v) || v <= 0) throw new Error("--max-hours 需要正数（小时）");
+      if (!Number.isFinite(v) || v <= 0) throw new Error("--max-hours requires a positive number of hours");
       out.maxHours = v;
       out.maxHoursExplicit = true;
     } else if (a === "--viewer-port" || a.startsWith("--viewer-port=")) {
       const raw = a.startsWith("--viewer-port=") ? a.slice("--viewer-port=".length) : args[++i];
       const v = Number(raw);
-      if (!Number.isFinite(v) || v <= 0 || v > 65535) throw new Error("--viewer-port 需要 1-65535 的端口");
+      if (!Number.isFinite(v) || v <= 0 || v > 65535) throw new Error("--viewer-port requires a port between 1 and 65535");
       out.viewerPort = v;
     } else if (a.startsWith("-")) {
-      throw new Error("未知参数：" + a);
+      throw new Error("Unknown argument: " + a);
     } else {
       out.dirs.push(a);
     }
@@ -587,13 +586,13 @@ function parseEnv(text) {
 }
 
 /**
- * 本地真实测试安全 guard（Round 1 事故后的硬规则）：
- * - `deploy/attach.cjs` 默认读仓库根 `.env`（可能含生产 relay/token）。本地真实测试**禁止**直接运行它；
- *   只能用 127.0.0.1 relay + 临时 data + 独立 env（`--env <file>` 或 `ATTACH_ENV_FILE`）。
- * - 下列纯函数不联网、不读文件，供 main / pair / doctor 与单测复用。
+ * Safety guard for local live tests (hard rule after Round 1 incident):
+ * - `deploy/attach.cjs` defaults to the repo-root `.env` (which may hold a production relay/token).
+ *   Never run it directly in local tests; use a 127.0.0.1 relay + temp data + isolated env (`--env <file>` or `ATTACH_ENV_FILE`).
+ * - Pure helpers below do no network or disk IO; shared by main / pair / doctor and unit tests.
  */
 
-/** relay host 是否本地：localhost / 127.0.0.0/8 / ::1 */
+/** Whether relay host is local: localhost / 127.0.0.0/8 / ::1. */
 function isLocalRelayHost(host) {
   const h = String(host == null ? "" : host).trim().toLowerCase().replace(/^\[|\]$/g, "");
   if (!h) return false;
@@ -606,7 +605,7 @@ function isLocalRelayHost(host) {
   return octets[0] === 127;
 }
 
-/** relay URL → host（非法 URL 返回 null） */
+/** relay URL -> host (returns null for invalid URLs). */
 function relayHostOf(relayUrl) {
   try {
     return new URL(String(relayUrl == null ? "" : relayUrl)).hostname;
@@ -616,8 +615,8 @@ function relayHostOf(relayUrl) {
 }
 
 /**
- * 解析 env 文件路径：`--env <file>` > `ATTACH_ENV_FILE` > 默认仓库根 `.env`。
- * 返回 { path, source, explicit }；只算路径，不读文件、不联网。
+ * Resolve env file path: `--env <file>` > `ATTACH_ENV_FILE` > repo-root `.env`.
+ * Returns { path, source, explicit } without reading files or touching the network.
  */
 function resolveEnvFile(argv = [], environ = process.env, root = ROOT) {
   const args = Array.isArray(argv) ? argv : [];
@@ -632,33 +631,33 @@ function resolveEnvFile(argv = [], environ = process.env, root = ROOT) {
   const fromVar = String((environ && environ.ATTACH_ENV_FILE) || "").trim();
   if (fromCli) return { path: path.resolve(fromCli), source: "--env", explicit: true };
   if (fromVar) return { path: path.resolve(fromVar), source: "ATTACH_ENV_FILE", explicit: true };
-  return { path: path.join(root, ".env"), source: "默认根 .env", explicit: false };
+  return { path: path.join(root, ".env"), source: "default root .env", explicit: false };
 }
 
 /**
- * 非本地 relay 且未 `--allow-remote` → 返回阻止原因（字符串）；本地 / 显式允许 → null。
- * 纯函数：测试用它验证 guard，不会真实连接。
+ * Non-local relay without `--allow-remote` -> returns block reason string; local / allowed -> null.
+ * Pure function used by tests to verify the guard without connecting.
  */
 function attachRelaySafetyError(relayUrl, options = {}) {
   const host = relayHostOf(relayUrl);
-  if (!host) return "relay 地址无法解析：" + String(relayUrl == null ? "" : relayUrl);
+  if (!host) return "Unable to parse relay URL: " + String(relayUrl == null ? "" : relayUrl);
   if (isLocalRelayHost(host)) return null;
   if (options.allowRemote) return null;
   return [
-    "⛔ 检测到非本地 relay：host=" + host + "（可能连接生产 relay / 读取生产令牌）。",
-    "本地真实测试只允许 127.0.0.1 / localhost / ::1；",
-    "如确需连远端（部署/冒烟），显式加 --allow-remote 重新运行；",
-    "本地测试请用 --env <独立 env 文件>（或 ATTACH_ENV_FILE）指向临时 data 的 relay。",
+    "⛔ Non-local relay detected: host=" + host + " (may connect to a production relay or read production tokens).",
+    "Local live tests only allow 127.0.0.1 / localhost / ::1.",
+    "If you intentionally need a remote relay (deploy/smoke test), re-run with --allow-remote.",
+    "For local testing, use --env <isolated env file> (or ATTACH_ENV_FILE) pointing to a temporary relay.",
   ].join("\n");
 }
 
-/** 远端 relay 已显式放行：醒目警告（不退出） */
+/** Remote relay explicitly allowed: print a prominent warning (do not exit). */
 function printRemoteRelayWarning(relayUrl, envPath) {
-  console.warn("⚠️  [attach] 正在连接非本地 relay：" + String(relayUrl));
-  console.warn("⚠️  [attach] env 文件：" + envPath + "；确认这是显式部署/冒烟目标，不是本地真实测试。");
+  console.warn("⚠️  [attach] Connecting to non-local relay: " + String(relayUrl));
+  console.warn("⚠️  [attach] env file: " + envPath + "; confirm this is an intentional deploy/smoke target, not a local test.");
 }
 
-/** 文件里任一非空设备编号都算已配置。后面的空赋值不会把它清掉（与 start-pi.cmd 一致）。 */
+/** Any non-empty device ID in the file counts as configured; later empty assignments do not clear it (matches start-pi.cmd). */
 function deviceIdInText(text) {
   let found = "";
   const src = String(text || "").replace(/^\uFEFF/, "");
@@ -705,11 +704,11 @@ function loadConfig(envPath, environ = process.env, platform = HOST_PLATFORM) {
     launcher: pick("PI_REMOTE_LAUNCHER"),
     terminalApp: pick("PI_REMOTE_TERMINAL_APP"),
     keepAwake: keepAwakeWanted(pick("PI_REMOTE_KEEP_AWAKE"), platform),
-    // P9 C：网页能浏览/能在下面新建会话的根目录（空 = 家目录；off/0/false = 关闭）
+    // P9 C: browse roots allowed for web folder browsing and new sessions (empty = home dir; off/0/false = disabled).
     browseRoots: parseBrowseRoots(pick("PI_REMOTE_BROWSE_ROOTS"), platform),
-    // P9 B：反向同步扫描间隔（空 = 30s；控制器里再夹下限 5s）
+    // P9 B: reverse-sync scan interval (empty = 30s; controller clamps minimum to 5s).
     libraryRescanMs: pick("PI_REMOTE_LIBRARY_RESCAN_MS"),
-    // 空 = 用平台缺省（macOS Terminal 4000ms、Windows 新控制台 6000ms，其余不等）；0 = 显式关掉等待
+    // Empty = platform default (macOS Terminal 4000ms, Windows console 6000ms, others 0); 0 disables wait explicitly.
     launchWaitMs: pick("PI_REMOTE_LAUNCH_WAIT_MS"),
   };
 }
@@ -751,8 +750,8 @@ function defaultAttachFile(environ = process.env) {
 }
 
 /**
- * 钥文件路径解析：显式入参 > 环境变量 > .env 文件里的 PI_REMOTE_DEVICE_KEY_FILE > .env 同目录缺省名。
- * attach 落盘时只写绝对路径；手写相对路径按 .env 所在目录解析，不许随 cwd 漂移。
+ * Key file path resolution: explicit option > env var > PI_REMOTE_DEVICE_KEY_FILE in .env > default beside .env.
+ * attach writes absolute paths; relative paths in .env resolve against .env's directory (never cwd).
  */
 function deviceKeyFilePath(envPath, options = {}) {
   if (options.keyFilePath) return path.resolve(String(options.keyFilePath));
@@ -835,21 +834,21 @@ function piChildEnv(envPath, environ = process.env) {
 }
 
 /**
- * .env 里有共享令牌或设备令牌：统一 0600。
- * 收紧失败时直接报错，不能留下同机其他用户可读的令牌文件。
+ * .env contains shared or device tokens: enforce mode 0600.
+ * Fail loudly if chmod fails rather than leaving tokens readable by other local users.
  */
 function restrictEnvFileMode(envPath) {
   try {
     fs.chmodSync(envPath, 0o600);
   } catch (e) {
-    throw new Error(`无法把 ${envPath} 的权限收紧到 0600（里面有令牌）：${e && e.message ? e.message : e}`);
+    throw new Error(`Unable to restrict permissions of ${envPath} to 0600 (contains tokens): ${e && e.message ? e.message : e}`);
   }
 }
 
 /**
- * 没配 deviceId 时追加 .env 片段（uuid + 显示名 + 缺省账户/relay）。
- * 文件里已有非空编号，或环境变量里已有编号，则原文件不动，不另生成一个。
- * 无论新建还是追加，落盘后都收紧到 0600（里面可能有共享令牌）。
+ * Append a snippet (uuid + display name + default account/relay) when deviceId is unset.
+ * Leaves the file untouched if a non-empty deviceId exists in the file or env.
+ * Enforces mode 0600 whether creating or updating (file may hold shared tokens).
  */
 function initEnvFile(envPath, options = {}) {
   const environ = options.env || process.env;
@@ -857,7 +856,7 @@ function initEnvFile(envPath, options = {}) {
   const uuid = options.uuid || crypto.randomUUID();
   let text = "";
   if (fs.existsSync(envPath)) {
-    // 已有 .env 可能带着 0644：--init 时顺手收紧，早退分支也不漏
+    // Tighten permissions on existing .env (may be 0644) even on early return.
     restrictEnvFileMode(envPath);
     text = fs.readFileSync(envPath, "utf8").replace(/^\uFEFF/, "");
   }
@@ -876,15 +875,15 @@ function initEnvFile(envPath, options = {}) {
   const prefix = text && !text.endsWith("\n") ? "\n" : "";
   const block = `${prefix}\n# pi-remote attach --init\n${lines.join("\n")}\n`;
   fs.mkdirSync(path.dirname(envPath), { recursive: true });
-  // 新建时就用 0600（appendFileSync 在文件不存在时按 mode 创建），追加后统一再 chmod 一次
+  // Create with mode 0600 and re-apply chmod after append.
   fs.appendFileSync(envPath, block, { encoding: "utf8", mode: 0o600 });
   restrictEnvFileMode(envPath);
   return { changed: true, deviceId: uuid };
 }
 
 /**
- * 把若干键写进 .env：已有的（非注释）行就地替换，没有的追加到末尾。保留原文件的换行风格（Windows 上是 CRLF）。
- * 里面有令牌，所以不沿用旧权限：新建和改写都统一 0600。
+ * Write keys into .env: replace existing non-comment lines in place, append new ones.
+ * Preserves line endings (CRLF on Windows) and forces mode 0600 atomically.
  */
 function writeEnvVars(envPath, vars) {
   let text = "";
@@ -966,25 +965,25 @@ function removeEnvVars(envPath, keysToRemove) {
 }
 
 function pairHint(platform = HOST_PLATFORM) {
-  return platform === "win32" ? "node deploy\\attach.cjs --pair <配对码>" : "deploy/attach.sh --pair <配对码>";
+  return platform === "win32" ? "node deploy\\attach.cjs --pair <code>" : "deploy/attach.sh --pair <code>";
 }
 
-/** 扫码链接命令：与 pairHint 并列的第二条配对路径（pi 运行端出示二维码，手机确认） */
+/** QR link command: alternative pairing flow where this host displays a QR code and the phone confirms. */
 function linkHint(platform = HOST_PLATFORM) {
   return platform === "win32" ? "node deploy\\attach.cjs --link" : "deploy/attach.sh --link";
 }
 
-/** 本机自检命令：启动失败时要指给用户看的那条 */
+/** Local diagnostic command shown on startup errors. */
 function doctorHint(platform = HOST_PLATFORM) {
   return platform === "win32" ? "node deploy\\attach.cjs --doctor" : "deploy/attach.sh --doctor";
 }
 
-/** 令牌→钥一键升级命令：doctor 的姿态段与升级流互相指路用 */
+/** One-command token-to-key upgrade hint shared by doctor and the upgrade flow. */
 function upgradeHint(platform = HOST_PLATFORM) {
-  return platform === "win32" ? "node deploy\\attach.cjs --upgrade-to-key <配对码>" : "deploy/attach.sh --upgrade-to-key <配对码>";
+  return platform === "win32" ? "node deploy\\attach.cjs --upgrade-to-key <code>" : "deploy/attach.sh --upgrade-to-key <code>";
 }
 
-/** macOS 的电脑名：默认设备名用 "Mac" 时，两台 Mac 在名册里分不出来 */
+/** macOS ComputerName so two Macs can be distinguished instead of both appearing as "Mac". */
 function macComputerName(spawnSyncImpl = spawnSync) {
   if (process.platform !== "darwin") return "";
   try {
@@ -1088,43 +1087,43 @@ function inspectAttachWindow(attachFile, now = Date.now(), alive = attachPidAliv
 }
 
 function launcherText(platform = HOST_PLATFORM) {
-  if (platform === "win32") return "新控制台";
-  if (platform === "darwin") return "Terminal 新窗口；.env 设 PI_REMOTE_LAUNCHER=tmux 则开 tmux 后台会话";
-  return "tmux 后台会话，tmux attach 可接管";
+  if (platform === "win32") return "new console window";
+  if (platform === "darwin") return "new Terminal window; set PI_REMOTE_LAUNCHER=tmux in .env to use tmux background sessions";
+  return "tmux background session (run `tmux attach` to take over)";
 }
 
 function printHelp() {
-  console.log(`pi-remote attach [项目目录...] [--init]
-pi-remote attach --pair XXXX-XXXX [--relay ws://<服务器>:7001]
-pi-remote attach --upgrade-to-key XXXX-XXXX [--relay ws://<服务器>:7001]
-pi-remote attach --link [--relay ws://<服务器>:7001]
+  console.log(`pi-remote attach [project-dir...] [--init]
+pi-remote attach --pair XXXX-XXXX [--relay ws://<server>:7001]
+pi-remote attach --upgrade-to-key XXXX-XXXX [--relay ws://<server>:7001]
+pi-remote attach --link [--relay ws://<server>:7001]
 pi-remote attach --share
 pi-remote attach --doctor
 
-开一个连接窗口：登记本机设备，窗口内扩展才连 relay。
-  --pair        用网页上「添加或管理设备」给的配对码换这台电脑自己的设备令牌，写进 .env 后退出
-  --upgrade-to-key 已用设备令牌配对的电脑改走身份钥：拿一枚新配对码运行，登记公钥并当场作废旧令牌（已是钥模式会直接说明，不做更改）
-  --link        在本机出示二维码与对照码，手机扫码确认后把设备令牌写进 .env 后退出（relay 需支持扫码链接；太旧时改用 --pair）
-  --share       免服务器模式：拉起本机 relay 并开公网隧道，出示局域网 + 随机域名一键扫码二维码（支持浏览器与手机 App），不配对
-  --tunnel      连接窗口 / --link 时顺带开 Cloudflare 临时公网隧道，拿到随机域名后自动打印手机一键加入二维码并启动本机扫码页（仅免服务器模式）
-  --qr          免服务器模式开连接窗口时在终端打印局域网扫码二维码，并自动打开本机 127.0.0.1 高清扫码页（可与 --tunnel 同用）
-  --url-only-qr 二维码仅包含访问网址，不内嵌查看端令牌（适合投屏或公开分享；文本地址永不回显明文令牌）
-  --no-browser  --qr / --share 模式下不自动打开本机浏览器，只在终端打印本机扫码页网址与字符二维码
-  --relay       配对时使用的 relay 地址（.env 还没配 PI_REMOTE_RELAY 时用）
-  --env <file>  显式指定 env 文件（默认仓库根 .env；也可用 ATTACH_ENV_FILE）
-                本地真实测试必须用独立 env + 127.0.0.1 relay，禁止连生产
-  --allow-remote 允许连接非 localhost relay（默认拒绝；部署/冒烟才用，需显式确认）
-  --init        尚未配置 PI_REMOTE_DEVICE_ID 时写入 .env 片段，已有则不动
-  --doctor      本机自检（只读）：node / pi / 扩展 / .env / relay 端口 / 连接窗口 / 拉起方式
-  --status      查看当前连接窗口（含后台自动拉起窗口）的运行状态
-  --stop        停止当前运行中的连接窗口（适合关闭由 pi 自动后台拉起的窗口）
-  --auto-background 后台静默运行（由 pi 扩展自动调用；已有存活窗口时直接退出）
-  --project <dir> 额外登记项目目录到白名单，但不自动拉起新 pi 窗口
-  --max-hours   （可选）窗口最长小时数，默认不限时；仅在显式指定时到点断开
-  --viewer-port viewer 端口（默认 7002；也可用 PI_REMOTE_VIEWER_PORT），状态行提示用
-无目录参数时只开窗口；带目录则在每个目录拉起一份 pi（${launcherText()}）。
-Ctrl+C / 关终端即断开。已经拉起的 pi 不会被关掉。${
-    HOST_PLATFORM === "darwin" ? "\n窗口开着时这台 Mac 不会空闲睡眠（合盖照常睡；.env 设 PI_REMOTE_KEEP_AWAKE=0 关掉）。" : ""
+Open a connection window: registers this device so the extension connects to the relay while open.
+  --pair            Exchange a pairing code from the web UI ("Add or manage devices") for a device token, save to .env, and exit
+  --upgrade-to-key  Upgrade a token-paired device to identity keys using a new pairing code; registers the public key and revokes the old token
+  --link            Display a QR code and pairing code locally; after approval on mobile, saves credentials to .env and exits (use --pair if the relay is older)
+  --share           Serverless mode: start the local relay and a public tunnel, display LAN + random-domain QR codes (browser and mobile App), without pairing
+  --tunnel          Also start a temporary Cloudflare public tunnel during attach / --link, print mobile join QR codes, and open the local QR page (serverless mode only)
+  --qr              In serverless mode, print a LAN QR code in the terminal and open the local 127.0.0.1 QR page (can be combined with --tunnel)
+  --url-only-qr     Embed only the URL in QR codes without the viewer token (for screen sharing or public display; plain text never prints the token)
+  --no-browser      Do not open the local browser automatically in --qr / --share mode; print the local QR page URL and terminal QR code only
+  --relay           Relay URL to use when pairing (if PI_REMOTE_RELAY is not set in .env yet)
+  --env <file>      Explicitly specify the env file (default: repo-root .env; or set ATTACH_ENV_FILE)
+                    Local live tests must use an isolated env + 127.0.0.1 relay, never production
+  --allow-remote    Allow connecting to a non-localhost relay (rejected by default; explicit confirmation for deploy/smoke tests)
+  --init            Write a .env snippet if PI_REMOTE_DEVICE_ID is not yet configured (no-op if already set)
+  --doctor          Local diagnostics (read-only): node / pi / extension / .env / relay port / attach window / launcher
+  --status          Show status of the current attach window (including auto-background windows)
+  --stop            Stop the running attach window (useful for closing auto-background windows)
+  --auto-background Run silently in the background (invoked automatically by the pi extension; exits if already running)
+  --project <dir>   Add a project directory to the allowlist without launching a new pi window
+  --max-hours       (Optional) maximum window duration in hours; unlimited by default unless explicitly specified
+  --viewer-port     Viewer port (default 7002; or set PI_REMOTE_VIEWER_PORT), used for the status line hint
+Without directory arguments, only opens the window. With directory arguments, launches one pi per directory (${launcherText()}).
+Press Ctrl+C or close the terminal to disconnect. Already-launched pi processes stay running.${
+    HOST_PLATFORM === "darwin" ? "\nWhile the window is open, this Mac will not idle-sleep (closing the lid still sleeps; set PI_REMOTE_KEEP_AWAKE=0 in .env to disable)." : ""
   }`);
 }
 

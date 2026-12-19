@@ -22,30 +22,31 @@ import { C_IDS, commandErrorText, useDeviceDefaultModel, useDeviceDefaultModelNa
 import { SheetHost } from "./ComposerContainer"
 import { PairingContainer } from "./PairingContainer"
 import { openPiDialog, PI_UI_IDS, type PiContainerProps, type Relay } from "./types"
+import { t, tpl } from "../../i18n/index.ts"
 
 /**
- * 新建会话（plan §7.3 new-session / new-session-picker，c 线）：devices / selectedDevice / createSession / pendingStart；
- * cwdInProjects、pickDefaultDevice、HARNESS_START_TIMEOUT_MS（model/newSession.ts）。
- * 选目录、写第一条、发送时才启动 pi（决定 12）：发送 → 选中设备 → createSession(cwd) → 新房间出现并连上 → 把第一条发出去 → 回到会话视图。
- * 启动中框下"正在 <设备> 上启动 pi… Ns"、输入锁定；启动失败红字 + "重试"，草稿保留。
- * 同目录已有会话在运行（already_running）：切到那个会话、草稿放进它的输入框不发，不算启动失败（联动测试 10）。设备在线但没有会话时预选这台设备和第一个目录（M-04）。
- * 选中的目录已有在线会话时（runningRoomOf，同一口径），框下先写「这个目录已有会话在运行，发送后会进入它」，旁边「打开那个会话」直接过去（草稿留在本页）。
- * 设备菜单 / 目录选择器的"配对新设备…"开 a 的配对：openPiDialog(p, { id: PI_UI_IDS.pairing })。
- * 桌面放在外壳正文（ui.view === "new"），手机是整页（自己的 PiPhonePage 和 sheet 槽）。
- * 草稿、选中的设备 / 目录、启动进度放在本文件的模块级小 store 里：桌面 / 手机切换、离开再回来都还在（刷新即清）。
- * 没手选时的预选在这次进页期间冻结（auto）：房间上下线、最近顺序变了也不在用户眼前换目录。
+ * New session (plan section 7.3 new-session / new-session-picker, lane c): devices / selectedDevice / createSession / pendingStart;
+ * cwdInProjects, pickDefaultDevice, HARNESS_START_TIMEOUT_MS (model/newSession.ts).
+ * Starts pi only when sending the first message (decision 12): send -> select device -> createSession(cwd) -> new room connects -> send first message -> open session view.
+ * While starting, shows "Starting pi on <device>... Ns" below box with input locked; on failure shows red text + "Retry", preserving draft.
+ * If a session already runs in the same folder (already_running): switch to it and place draft in its input without sending; not counted as start failure (integration test 10). Preselects online device + first folder when no sessions exist (M-04).
+ * When the selected folder already has an online session (runningRoomOf, same rule), shows a note below with "Open that session" (keeps draft on this page).
+ * "Pair a new device..." in device menu / folder picker opens lane a pairing: openPiDialog(p, { id: PI_UI_IDS.pairing }).
+ * Desktop renders inside shell body (ui.view === "new"); mobile is a full page with its own PiPhonePage and sheet slot.
+ * Draft, selected device/folder, and start progress live in this module's small store so desktop/mobile switches and revisits preserve them (cleared on reload).
+ * Auto-preselection freezes for the duration of the visit (auto) so room online/offline churn doesn't swap folders under the user.
  */
 
-/** 空会话建议（design c/new-session 的三颗；点一颗 = 填进输入框）。三颗是并列的示例，一律描边，不突出哪一颗 */
+/** Empty-session suggestions (three pills from design c/new-session; clicking fills input). Equal parallel examples, all outlined with none emphasized */
 const SUGGESTIONS = [
-  { key: "tests", label: "看看测试为什么失败" },
-  { key: "explain", label: "解释这个目录的结构" },
-  { key: "todo", label: "列出代码里的 TODO" },
+  { key: "tests", label: t("Find out why the tests failed") },
+  { key: "explain", label: t("Explain this directory's structure") },
+  { key: "todo", label: t("List TODOs in the code") },
 ]
 
 type ChosenNewModel = { provider: string; modelId: string; name: string; thinkingLevels?: string[] }
 
-/** phase existing：同目录已有会话（already_running），roomId = 那个会话的房间。
+/** phase existing: a session already runs in this folder (already_running), roomId = that room.
  *  knownRoomIds (F3): every room id that existed when the start was issued.
  *  The start phase may only treat a room change as "the new room is ready"
  *  when the room is NOT in this set -- a switch to a pre-existing room is
@@ -63,11 +64,11 @@ type Starting = {
   defaultModel?: ChosenNewModel | null
   thinking?: string | null
 }
-/** `draft` 只是旧 store 形状的兼容字段：真正的草稿源是 @/relay/drafts 的共享 store（切皮肤保留），
- *  经 setStore({ draft }) 写入时同步过去；读取一律用 useSyncExternalStore 的共享快照。
- *  browsing：桌面的文件夹浏览器开着（手机的在 ui.sheet = C_IDS.newBrowse）。
- *  auto：没手选时这次进页冻结的预选，离开页面清掉。
- *  model / thinking：新会话页本地暂存的目标模型与思考等级；绝不向当前已有房间下发，只在创建新房间后发送首条消息前应用。 */
+/** `draft` is kept only for legacy store shape compat: real draft source is the shared @/relay/drafts store (survives skin switches),
+ *  synced via setStore({ draft }) writes; reads always use the useSyncExternalStore snapshot.
+ *  browsing: desktop folder browser is open (mobile uses ui.sheet = C_IDS.newBrowse).
+ *  auto: frozen preselection for this visit when not manually chosen; cleared on leave.
+ *  model / thinking: locally staged target model and thinking level; never sent to any existing room, applied only after creating the new room before sending the first message. */
 type NewState = {
   deviceId: string | null
   folder: string | null
@@ -80,7 +81,7 @@ type NewState = {
   auto: { deviceId: string; folder: string | null } | null
 }
 
-// 开发热更新会重跑本模块（它还导出 presetNewSession，不是 Fast Refresh 边界），store 记在 import.meta.hot.data 里接着用；产品构建没有 hot
+// HMR re-runs this module (it also exports presetNewSession, not a Fast Refresh boundary); persist store on import.meta.hot.data in dev (absent in prod builds)
 let store: NewState = {
   deviceId: null,
   folder: null,
@@ -111,19 +112,19 @@ function firstLineTitleOf(text: string): string {
 }
 
 let activeRelayRoomId = ""
-/** 记录宿主当前活跃会话房间 id；延迟发送后如用户已切到别的会话则不再向原队列发初始化命令 */
+/** Tracks the host's active room id; skips sending deferred init commands if the user already switched to another session */
 export function syncActiveRelayRoom(roomId: string) {
   activeRelayRoomId = roomId
 }
 
-/** 侧栏组头"+"（在这个目录新建会话，m6）：预选这一组的设备和目录，草稿留着；正在启动时不改（启动的是已经选好的那一组） */
+/** Sidebar group header "+" (new session in this folder, m6): preselects this group's device and folder, keeps draft; no-ops while starting */
 export function presetNewSession(deviceId: string, folder: string) {
   if (store.starting) return
   const deviceChanged = store.deviceId !== deviceId
   setStore({ deviceId, folder, error: null })
   if (deviceChanged) setStore({ model: null, thinking: null })
 }
-/** 顶栏「新会话」清掉上一次工作区组头+或页内选择留下的锁定，按当前默认设备与项目重选 */
+/** Topbar "New session" clears any lock from workspace group "+" or prior in-page choice, re-picking default device and project */
 export function resetNewSessionSelection() {
   if (store.starting) return
   setStore({ deviceId: null, folder: null, model: null, thinking: null, auto: null, error: null, browsing: false })
@@ -141,10 +142,10 @@ function useNewState(): NewState {
   )
 }
 
-/** 当前要用的设备与目录（没手选过就用这次进页冻结的预选，还没冻结就用实时预选；目录不在设备允许的范围里时换成第一个） */
+/** Active device and folder (uses frozen auto-preselection when unchosen, or live provisional before freezing; falls back to first allowed folder if out of scope) */
 function useSelection(relay: Relay, state: NewState) {
   const prefs = usePiSettingsPrefs()
-  // 点选了未载入的会话时，relay.rooms 里它那间是合成房间（online 只表示设备在线，lazyRoomFromRow），不算「在跑」
+  // When an unloaded session is clicked, its entry in relay.rooms is synthetic (online means device online only, lazyRoomFromRow), not "running"
   const lazyId = relay.lazySession?.id
   const liveRooms = useMemo(() => (lazyId ? relay.rooms.filter((room) => room.id !== lazyId) : relay.rooms), [relay.rooms, lazyId])
   const preferredDeviceId = useMemo(() => {
@@ -166,11 +167,11 @@ function useSelection(relay: Relay, state: NewState) {
   const provisionalFolder = folderForDevice(device, state.folder ?? auto?.folder ?? provisional.folder)
   const missing = useMissingFolders(relay, device, provisionalFolder)
   const defaults = missing.size ? newSessionDefaultsOf(defaultsInput, missing) : provisional
-  // 冻结的目录证实不存在：放开它，按排除后的预选重算（NewComposer 随后重新冻结）
+  // Frozen folder proven missing: release it and recompute from filtered defaults (NewComposer re-freezes afterward)
   const autoFolder = auto?.folder && !missing.has(auto.folder) ? auto.folder : null
   const folder = missing.size ? folderForDevice(device, state.folder ?? autoFolder ?? defaults.folder, missing) : provisionalFolder
   const sessions = device ? (relay.sessionsByDevice[device.id] ?? []) : []
-  // P9 C：这台设备自己的文件夹——最近用过的、白名单 + 最近（去重）、作用域说法、能不能打开浏览器
+  // P9 C: folders scoped to this device -- recent, allowlist + recent (deduped), scope label, and browse capability
   const recent = device ? recentFoldersOf(sessions, device, 5, missing) : []
   const knownFolders = device ? knownFoldersOf(device, sessions, missing) : []
   const scopeLabel = device ? deviceScopeLabel(device, relay.devices) : ""
@@ -178,8 +179,8 @@ function useSelection(relay: Relay, state: NewState) {
   return { device, folder, recent, knownFolders, scopeLabel, browse, liveRooms }
 }
 
-/** 启动流程：选设备 → createSession → 等新房间 → 发第一条 → 回会话视图；失败 / 超时写原因（草稿保留） */
-/** 启动后"既没在启动、也没换房间"持续这么久 = createSession 当场失败（原因在 relay.notice）；新房间连不上时最多等这么久再发（进 outbox） */
+/** Start flow: select device -> createSession -> wait for new room -> send first message -> open session view; writes reason on fail/timeout (draft kept) */
+/** Time spent neither starting nor switching rooms before treating createSession as failed immediately (reason in relay.notice); max wait before queueing first message to outbox */
 const START_IDLE_FAIL_MS = 600
 const SEND_WAIT_MS = 3000
 
@@ -189,7 +190,7 @@ function useStartFlow(p: PiContainerProps, state: NewState) {
   const piSettingsRef = useRef(piSettings)
   piSettingsRef.current = piSettings
   const s = state.starting
-  // 用时间点而不是每次重新计时：relay 每次更新都会重跑 effect，计时器不能因此一直被推后
+  // Track wall-clock deadlines rather than resetting timers on every render: relay updates re-run this effect and must not push the deadline forward
   const idleSince = useRef<number | null>(null)
   const sendBy = useRef<number | null>(null)
   useEffect(() => {
@@ -198,15 +199,15 @@ function useStartFlow(p: PiContainerProps, state: NewState) {
       sendBy.current = null
       return
     }
-    // store.starting !== s：这一步已经被上一次 effect 推进过了（StrictMode 双跑 / 重渲），不重复启动、不重复发送
+    // store.starting !== s: already advanced by a prior effect run (StrictMode double-invoke / re-render); don't double-start or double-send
     if (store.starting !== s) return
     if (s.phase === "select") {
       if (relay.selectedDeviceId === s.deviceId) {
         const next: Starting = { ...s, phase: "start", at: Date.now() }
         setStore({ starting: next })
         void relay.createSession(s.cwd).then((result) => {
-          // 同目录已有会话在运行（already_running）：useRelay 已切到它并提示"已切换到它…"。不算启动失败，第一条也不发（联动测试 10）。
-          // 回包和切房在同一个任务里，先于下一次渲染，所以 start 阶段不会先把"换了房间"当成新房间去发
+          // Existing session in same folder (already_running): useRelay already switched and notified. Not a start failure; don't send first message (integration test 10).
+          // Reply and room switch happen in the same task before next render, so start phase won't mistake it for a new room.
           if (store.starting === next && result?.ok && result.alreadyRunning && result.roomId) {
             idleSince.current = null
             setStore({ starting: { ...next, phase: "existing", roomId: result.roomId } })
@@ -216,9 +217,9 @@ function useStartFlow(p: PiContainerProps, state: NewState) {
       return
     }
     if (s.phase === "existing") {
-      // 回到那个已有会话：草稿原样放进它的输入框（它自己已有草稿就接在后面，不覆盖），不发送
+      // Return to that existing session: place draft verbatim in its input (append if it already has a draft, never overwrite), without sending
       if (s.roomId && relay.roomId !== s.roomId) {
-        // 平常 useRelay 已经切过去了；没切（例如被别的打开动作压掉）就补切一次，只试一次
+        // Normally useRelay already switched; if not (e.g. preempted by another open action), retry once
         relay.selectRoom(s.roomId)
         setStore({ starting: { ...s, roomId: undefined } })
         return
@@ -255,7 +256,7 @@ function useStartFlow(p: PiContainerProps, state: NewState) {
       const since = idleSince.current ?? (idleSince.current = Date.now())
       const fail = () => {
         idleSince.current = null
-        const reason = relay.notice?.tone === "bad" && relay.notice.text ? relay.notice.text : "启动失败"
+        const reason = relay.notice?.tone === "bad" && relay.notice.text ? relay.notice.text : t("Failed to start")
         setStore({ starting: null, error: reason })
       }
       const left = START_IDLE_FAIL_MS - (Date.now() - since)
@@ -266,7 +267,7 @@ function useStartFlow(p: PiContainerProps, state: NewState) {
       const timer = window.setTimeout(fail, left)
       return () => window.clearTimeout(timer)
     }
-    // send：新房间连上就发；一直连不上也发（进 outbox，连上后按顺序发）
+    // send: send as soon as new room connects; also send after timeout (goes to outbox in order once connected)
     const send = () => {
       sendBy.current = null
       if (store.starting !== s) return
@@ -291,7 +292,7 @@ function useStartFlow(p: PiContainerProps, state: NewState) {
               await relay.runCommand("set_model", { provider: chosenModel.provider, modelId: chosenModel.modelId })
               modelApplied = true
             } catch (err) {
-              if (explicitModel) relay.notify(`切换模型失败：${commandErrorText(err)}`, "warn")
+              if (explicitModel) relay.notify(tpl`Failed to switch model: ${commandErrorText(err)}`, "warn")
             }
           }
           if (chosenThinking) {
@@ -299,7 +300,7 @@ function useStartFlow(p: PiContainerProps, state: NewState) {
               await relay.runCommand("set_thinking_level", { level: chosenThinking })
               thinkingApplied = true
             } catch (err) {
-              relay.notify(`切换思考级别失败：${commandErrorText(err)}`, "warn")
+              relay.notify(tpl`Failed to switch thinking level: ${commandErrorText(err)}`, "warn")
             }
           }
           if (askMode) {
@@ -314,7 +315,9 @@ function useStartFlow(p: PiContainerProps, state: NewState) {
             void relay.runCommand("set_session_name", { name: autoTitle }).catch(() => {})
           }
         }
-        const promptText = askMode && !askApplied ? `[仅提问，不改文件]\n\n${s.text}` : s.text
+        const promptText = askMode && !askApplied ? tpl`[Ask only; don't modify files]
+
+${s.text}` : s.text
         await relay.sendText(promptText)
         if (!relay.online && targetRoomId && (askMode || autoTitle || !modelApplied || !thinkingApplied)) {
           const runWhenReady = async (command: string, args: Record<string, unknown>) => {
@@ -356,10 +359,10 @@ function useStartFlow(p: PiContainerProps, state: NewState) {
     const timer = window.setTimeout(send, left)
     return () => window.clearTimeout(timer)
   }, [s, relay, act])
-  // 超时：pi 没有起来
+  // Timeout: pi did not start
   useEffect(() => {
     if (!s || s.phase !== "start") return
-    const timer = window.setTimeout(() => setStore({ starting: null, error: "启动超时：pi 没有起来，可以重试" }), HARNESS_START_TIMEOUT_MS + 5000)
+    const timer = window.setTimeout(() => setStore({ starting: null, error: t("Startup timed out: pi didn't start. You can retry") }), HARNESS_START_TIMEOUT_MS + 5000)
     return () => window.clearTimeout(timer)
   }, [s])
 }
@@ -438,7 +441,7 @@ function NewComposer(p: PiContainerProps & { onPickAttach?: (pick: PiAttachPick)
   const draft = useSyncExternalStore(subscribeNewSessionDraft, newSessionDraftOf, newSessionDraftOf)
   const { device, folder, recent, knownFolders, scopeLabel, browse, liveRooms } = useSelection(relay, state)
   useStartFlow(p, state)
-  // 没手选时把这次进页看到的预选定下来；这台设备的会话清单还没到时先不定（免得定成家目录）
+  // Freeze preselection seen on visit when not manually chosen; wait until this device's session list arrives (avoid freezing to home dir)
   const sessionsKnown = !!device && relay.sessionsByDevice[device.id] !== undefined
   useEffect(() => {
     if (isStatic || state.deviceId || state.folder || !device || !sessionsKnown) return
@@ -477,7 +480,7 @@ function NewComposer(p: PiContainerProps & { onPickAttach?: (pick: PiAttachPick)
     } else if (id) act.openMenu({ id })
     else act.closeMenu()
   }
-  // 默认显示目标设备的默认模型；用户点选目标模型后仅暂存在本地 NewState，创建新房间后再应用（绝不改动已有会话）
+  // Default to target device's default model; manual selection stays local in NewState and applies only after creating the new room (never alters existing sessions)
   const defaultModelName = useDeviceDefaultModelName(relay, device?.id ?? null) ?? EMPTY_MODEL_FALLBACK
   const defaultModel = useDeviceDefaultModel(relay, device?.id ?? null)
   const modelName = state.model
@@ -489,7 +492,7 @@ function NewComposer(p: PiContainerProps & { onPickAttach?: (pick: PiAttachPick)
     if (!next) return
     setStore({ deviceId: id, folder: folderForDevice(next, state.folder ?? folder), model: null, thinking: null, error: null, browsing: false })
   }
-  const pair = <MenuItem onSelect={() => openPiDialog(p, { id: PI_UI_IDS.pairing })}>配对新设备…</MenuItem>
+  const pair = <MenuItem onSelect={() => openPiDialog(p, { id: PI_UI_IDS.pairing })}>{t("Pair a new device…")}</MenuItem>
   const start = () => {
     const text = draft.trim()
     if (!device || !folder || !text || !device.online || starting) return
@@ -510,28 +513,26 @@ function NewComposer(p: PiContainerProps & { onPickAttach?: (pick: PiAttachPick)
     })
     if (relay.selectedDeviceId !== device.id) relay.selectDevice(device.id)
   }
-  // 选目录时就说：同目录已有在线会话（already_running 同一口径），发送不另起 pi，而是进那个会话、草稿放进它的输入框
+  // Warn as soon as folder is picked: if an online session already exists there (same rule as already_running), sending enters it and puts draft in its input
   const runningRoom = !isStatic && !starting && !state.error && device?.online && folder ? runningRoomOf(liveRooms, device.id, folder) : null
   const openRunning = (roomId: string) => {
     if (device && device.id !== relay.selectedDeviceId) relay.selectDevice(device.id)
     relay.selectRoom(roomId)
     act.openSession()
   }
-  // 框下：启动中 / 失败 + 重试 / 设备离线的原因 / 目录已有会话在运行；桌面再放建议 pill（前三种时不放）
+  // Below composer: starting / failed + retry / offline reason / already-running note; desktop adds suggestion pills (omitted in the first three states)
   let note: ReactNode = null
   if (starting) {
     note = (
       <p role="status" className="m-0 px-1 text-(length:--cw-text-sm) text-[color:var(--cw-pi-text-secondary,var(--cw-text-3))]">
-        {startingText(relay.devices.find((d) => d.id === starting.deviceId)?.name ?? "设备", starting.at, now)}
+        {startingText(relay.devices.find((d) => d.id === starting.deviceId)?.name ?? t("Device"), starting.at, now)}
       </p>
     )
   } else if (state.error) {
     note = (
       <p role="alert" className="m-0 flex items-center gap-2 px-1 text-(length:--cw-text-sm) text-[color:var(--cw-pi-error,var(--cw-red))]">
         <span className="min-w-0 truncate">{state.error}</span>
-        <button type="button" className="shrink-0 font-(--cw-weight-medium) underline" onClick={start}>
-          重试
-        </button>
+        <button type="button" className="shrink-0 font-(--cw-weight-medium) underline" onClick={start}>{t("Retry")}</button>
       </p>
     )
   } else if (device && !device.online) {
@@ -539,15 +540,13 @@ function NewComposer(p: PiContainerProps & { onPickAttach?: (pick: PiAttachPick)
   } else if (runningRoom) {
     note = (
       <p data-cw-id="pi-new-running" className="m-0 flex flex-wrap items-baseline gap-x-2 gap-y-1 px-1 text-(length:--cw-text-sm) text-[color:var(--cw-pi-text-secondary,var(--cw-text-3))]">
-        <span role="status">这个目录已有会话在运行，发送后会进入它</span>
+        <span role="status">{t("A session is already running in this directory. Your message will go to it")}</span>
         <button
           type="button"
           data-cw-id="pi-new-open-running"
           className={cn("shrink-0 cursor-pointer text-(--cw-link) underline-offset-2 hover:underline", phone && TOUCH_44_DOWN)}
           onClick={() => openRunning(runningRoom.id)}
-        >
-          打开那个会话
-        </button>
+        >{t("Open that session")}</button>
       </p>
     )
   }
@@ -558,7 +557,7 @@ function NewComposer(p: PiContainerProps & { onPickAttach?: (pick: PiAttachPick)
   }
   const pills = phone ? undefined : <SuggestionPills data-cw-id="pi-new-suggestions" items={SUGGESTIONS} onClick={isStatic ? undefined : pickSuggestion} />
   const below = runningRoom && pills ? <div className="flex min-w-0 flex-col gap-3">{note}{pills}</div> : (note ?? pills)
-  // P9 C：文件夹菜单 / 浏览器都只看这台设备自己的文件夹（scopeLabel = 「在这台 Mac 上」）
+  // P9 C: folder menu / browser show only this device's folders (scopeLabel = "On this Mac")
   const folderPicker = (v: "desktop" | "phone") =>
     device ? (
       <PiFolderPicker
@@ -575,7 +574,7 @@ function NewComposer(p: PiContainerProps & { onPickAttach?: (pick: PiAttachPick)
         onSelect={(path) => setStore({ folder: path, error: null })}
       />
     ) : null
-  // 浏览器：桌面 PiDialog（portal 到 body，从 composer 里开没关系）；手机在 NewSheets 的 sheet 槽里画
+  // Browser: desktop PiDialog (portal to body, fine inside composer); mobile renders in NewSheets sheet slot
   const browser = !phone && device && state.browsing ? (
     <PiFolderBrowser
       viewport="desktop"
@@ -586,7 +585,7 @@ function NewComposer(p: PiContainerProps & { onPickAttach?: (pick: PiAttachPick)
       onOpenChange={(open) => {
         if (!open) setStore({ browsing: false })
       }}
-      // 打开它的「打开文件夹…」菜单行已经随菜单关掉了，关闭后回到文件夹按钮
+      // The "Open folder..." menu item closed with the menu, so return focus to the folder button
       returnFocus={() => document.querySelector<HTMLElement>('[data-cw-id="pi-new-folder"]')}
       onPick={(path) => setStore({ folder: path, error: null, browsing: false })}
     />
@@ -603,11 +602,11 @@ function NewComposer(p: PiContainerProps & { onPickAttach?: (pick: PiAttachPick)
         onSend={start}
         open={isStatic ? (open === "device" || open === "folder" ? open : null) : open}
         onOpenChange={onOpenChange}
-        // 静态态：打开中的选择器下方垂下的菜单（桌面）；可交互时由锚定菜单画
+        // Static mode: dropdown hanging under open selector (desktop); interactive mode renders anchored menu
         menu={isStatic && !phone && open === "folder" ? folderPicker("desktop") : undefined}
         deviceMenu={
           phone ? undefined : (
-            <PiDeviceMenu devices={relay.devices} counts={counts} value={device?.id} title="运行在" now={now} onSelect={selectDevice} footer={pair} />
+            <PiDeviceMenu devices={relay.devices} counts={counts} value={device?.id} title={t("Running in")} now={now} onSelect={selectDevice} footer={pair} />
           )
         }
         folderMenu={phone ? undefined : folderPicker("desktop")}
@@ -626,7 +625,7 @@ function NewComposer(p: PiContainerProps & { onPickAttach?: (pick: PiAttachPick)
   )
 }
 
-/** 新建会话页手机的 sheet（设备、目录、+；模型只读，没有 sheet） */
+/** Mobile sheets on the new-session page (device, folder, +; model is read-only so no sheet) */
 function NewSheets(p: PiContainerProps & { onPickAttach?: (pick: PiAttachPick) => void }) {
   const { relay, ui, act } = p
   const now = useNow(1000)
@@ -638,12 +637,12 @@ function NewSheets(p: PiContainerProps & { onPickAttach?: (pick: PiAttachPick) =
     if (!open) close()
   }
   const byCwId = (cw: string) => () => document.querySelector<HTMLElement>(`[data-cw-id="${cw}"]`)
-  // P9 C：浏览器是手机上的全高 sheet，从「打开文件夹…」进来；取消 / × 回到文件夹 sheet。
-  // 它就是 ui.sheet（C_IDS.newBrowse）：手机导航把它算作一层，系统返回只关它；离开页面也不会留着、下次进来自己弹出
+  // P9 C: browser is a full-height mobile sheet entered from "Open folder..."; cancel / x returns to folder sheet.
+  // Tracked as ui.sheet (C_IDS.newBrowse) so mobile back closes only it and leaving the page won't leave it stuck open.
   const closeBrowser = (open: boolean) => {
     if (!open) act.openSheet({ id: C_IDS.newFolder })
   }
-  // PiFolderPicker 的「打开文件夹…」先调 onBrowse、紧接着调宿主的 close：换成浏览器 sheet 时跳过这一次 close
+  // PiFolderPicker's "Open folder..." calls onBrowse then immediately calls host close: skip that single close when switching to browser sheet
   const keepSheet = useRef(false)
   const closeFolder = () => {
     if (keepSheet.current) keepSheet.current = false
@@ -675,7 +674,7 @@ function NewSheets(p: PiContainerProps & { onPickAttach?: (pick: PiAttachPick) =
   }
   if (id === C_IDS.newDevice) {
     return (
-      <PiSheet title="运行在" bodyClassName="px-2" onOpenChange={onOpenChange} returnFocus={byCwId("pi-new-device")}>
+      <PiSheet title={t("Running in")} bodyClassName="px-2" onOpenChange={onOpenChange} returnFocus={byCwId("pi-new-device")}>
         <PiDeviceMenu
           devices={relay.devices}
           counts={sessionCountsOf(relay.sessionsByDevice, relay.devices)}
@@ -687,14 +686,14 @@ function NewSheets(p: PiContainerProps & { onPickAttach?: (pick: PiAttachPick) =
             setStore({ deviceId: next, folder: folderForDevice(d, state.folder ?? folder), model: null, thinking: null, error: null, browsing: false })
             close()
           }}
-          footer={<MenuItem onSelect={() => openPiDialog(p, { id: PI_UI_IDS.pairing })}>配对新设备…</MenuItem>}
+          footer={<MenuItem onSelect={() => openPiDialog(p, { id: PI_UI_IDS.pairing })}>{t("Pair a new device…")}</MenuItem>}
         />
       </PiSheet>
     )
   }
   if (id === C_IDS.newFolder && device) {
     return (
-      <PiSheet title="选择文件夹" bodyClassName="px-4" onOpenChange={onOpenChange} returnFocus={byCwId("pi-new-folder")}>
+      <PiSheet title={t("Select folder")} bodyClassName="px-4" onOpenChange={onOpenChange} returnFocus={byCwId("pi-new-folder")}>
         <SheetHost close={closeFolder}>
           <PiFolderPicker
             variant="phone"
@@ -715,7 +714,7 @@ function NewSheets(p: PiContainerProps & { onPickAttach?: (pick: PiAttachPick) =
   }
   if (id === C_IDS.newModel) {
     return (
-      <PiSheet title="模型与思考" bodyClassName="px-4" onOpenChange={onOpenChange} returnFocus={byCwId("pi-new-model")}>
+      <PiSheet title={t("Model & thinking")} bodyClassName="px-4" onOpenChange={onOpenChange} returnFocus={byCwId("pi-new-model")}>
         <SheetHost close={close}>
           <NewModelMenu relay={relay} act={act} deviceId={device?.id ?? null} variant="phone" open state={state} />
         </SheetHost>
@@ -724,7 +723,7 @@ function NewSheets(p: PiContainerProps & { onPickAttach?: (pick: PiAttachPick) =
   }
   if (id === C_IDS.newPlus) {
     return (
-      <PiSheet title="添加" bodyClassName="px-2" onOpenChange={onOpenChange} returnFocus={byCwId("pi-new-plus")}>
+      <PiSheet title={t("Add")} bodyClassName="px-2" onOpenChange={onOpenChange} returnFocus={byCwId("pi-new-plus")}>
         <PiAttachMenu
           variant="phone"
           bare
@@ -751,7 +750,7 @@ export function NewSessionContainer(props: PiContainerProps) {
       textInputRef.current?.click()
       return
     }
-    relay.notify(pick === "image" ? "新会话的第一条先发文字；图片请在会话开始后再加" : "新会话开始后再查看命令或用量", "warn")
+    relay.notify(pick === "image" ? t("Send text as the first message in a new session; add images after the session starts") : t("View commands or usage after the new session starts"), "warn")
   }
   const textInput = (
     <input
@@ -764,7 +763,7 @@ export function NewSessionContainer(props: PiContainerProps) {
         event.currentTarget.value = ""
         if (!file) return
         if (file.size > TEXT_FILE_MAX_BYTES) {
-          relay.notify(`${file.name} 超过 64 KB，未插入`, "warn")
+          relay.notify(tpl`${file.name} exceeds 64 KB and wasn’t inserted`, "warn")
           return
         }
         void file.arrayBuffer().then((buffer) => {
@@ -779,7 +778,7 @@ export function NewSessionContainer(props: PiContainerProps) {
             return
           }
           setNewSessionDraft(inserted.text)
-          if (inserted.truncated) relay.notify(`${file.name} 太长，截掉了 ${inserted.omittedChars} 字`, "warn")
+          if (inserted.truncated) relay.notify(tpl`${file.name} is too long; truncated ${inserted.omittedChars} characters`, "warn")
         })
       }}
     />
@@ -787,7 +786,7 @@ export function NewSessionContainer(props: PiContainerProps) {
   if (variant === "phone") {
     return (
       <PiPhonePage
-        topBar={<PiTopBar variant="phone-page" title="新会话" onBack={() => act.openSession()} />}
+        topBar={<PiTopBar variant="phone-page" title={t("New session")} onBack={() => act.openSession()} />}
         contentClassName="h-full"
         dock={
           <div className="px-4 pt-2 pb-2">
@@ -797,7 +796,7 @@ export function NewSessionContainer(props: PiContainerProps) {
         sheet={
           <>
             <NewSheets {...props} onPickAttach={onPickAttach} />
-            {/* 新建会话在手机上是整页（不在 PhoneApp 的共用 sheet 槽里）：设备菜单的"配对新设备…"要的 a 的配对 sheet 放在本页 */}
+            {/* New session is a full page on mobile (outside PhoneApp's shared sheet slot): host lane a's pairing sheet here for "Pair a new device..." */}
             <PairingContainer {...props} />
             {textInput}
           </>
@@ -808,12 +807,8 @@ export function NewSessionContainer(props: PiContainerProps) {
             <div className="flex size-14 items-center justify-center rounded-[18px] border border-(--cw-border) bg-(--cw-surface) shadow-(--cw-shadow-card)">
               <PiMark size={32} />
             </div>
-            <h2 className="mt-4 mb-0 text-[18px] leading-[24px] font-semibold tracking-[-0.015em] text-(--cw-text)">
-              开始新会话
-            </h2>
-            <p className="mt-1 mb-0 max-w-[240px] text-(length:--cw-text-sm) leading-[19px] text-(--cw-pi-text-secondary)">
-              在下方选择设备与工作目录，或直接点选常用提示词开始。
-            </p>
+            <h2 className="mt-4 mb-0 text-[18px] leading-[24px] font-semibold tracking-[-0.015em] text-(--cw-text)">{t("Start a new session")}</h2>
+            <p className="mt-1 mb-0 max-w-[240px] text-(length:--cw-text-sm) leading-[19px] text-(--cw-pi-text-secondary)">{t("Pick a device and workspace below, or tap a prompt to begin.")}</p>
           </div>
           <SuggestionPills
             data-cw-id="pi-new-suggestions"

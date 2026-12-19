@@ -1,14 +1,14 @@
 /**
- * 错误兜底屏（PiVariantBoundary）的主题。
+ * Theme resolution for the error fallback screen (PiVariantBoundary).
  *
- * 渲染出错后 PiRoot 会卸载，它的 cleanup 把 `<html data-pi-theme>` 清掉；兜底屏是整屏覆盖层、不在 PiRoot 里，
- * 只有 `--cw-bg`（`:root` 的浅色值）可读 → 深色模式下会整屏刷白。
+ * When rendering throws, PiRoot unmounts and its cleanup clears `<html data-pi-theme>`; the fallback sits outside PiRoot
+ * where only `--cw-bg` (`:root` light value) is defined -> dark mode would flash solid white.
  *
- * 这里按与首帧脚本 / usePiTheme 相同的规则取当前实际主题：
- *  1. 优先 `<html data-pi-theme>`（就在同一轮 render 里读，仍能读到旧根被删前的值）；
- *  2. 属性已被清掉时读 prefs（新键 → 旧键）并跟随系统；
- *  3. 最后 `prefers-color-scheme` 兜底。
- * 纯函数，可传假 doc / storage 做 node 测试；结果只用于兜底屏自己的 data-pi-theme。
+ * Follows the same rules as the boot script and usePiTheme:
+ *  1. Prefer `<html data-pi-theme>` (readable in the same render pass before old root cleanup);
+ *  2. If cleared, read prefs (new key -> legacy key) and follow system;
+ *  3. Fall back to `prefers-color-scheme`.
+ * Pure function testable in Node with mock doc / storage; result sets only the fallback screen's own data-pi-theme.
  */
 import type { PiTheme } from "../../components/pi/shared/viewport.ts"
 import { LEGACY_THEME_KEY, PI_PREFS_KEY, piThemePrefOf, resolvePiTheme } from "../model/prefs.ts"
@@ -38,7 +38,7 @@ function storedPref(storage: StorageLike): ReturnType<typeof piThemePrefOf> {
   }
 }
 
-/** 兜底屏当前应使用的实际主题（light / dark）。 */
+/** Resolved theme for the fallback screen (light / dark). */
 export function variantFallbackTheme(
   doc: DocLike = typeof document !== "undefined" ? document : null,
   storage: StorageLike = browserStorage(),

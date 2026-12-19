@@ -24,10 +24,10 @@ import {
 export const piScreen: PiScreenMeta = {
   id: "quick-settings",
   area: "c",
-  title: "显示选项",
-  states: ["筛选生效（左栏顶部 chip「只看 MacBook Pro ×」，组头只写目录名）"],
+  title: "Display options",
+  states: ["Filtered (top sidebar chip \"MacBook Pro only ×\", group headers show folder name only)"],
   notes:
-    "K01 C03 H06（待用户确认 6）。快捷设置不回到顶栏【测试 quick-settings】，改由账户区右端的滑杆图标打开（hunt-fullwindow-poster#9 只有图标，打开后的内容整套推断）：分组方式 → 主题 → 工具显示 → 全部设置…。桌面从滑杆上方弹出、宽 260、左缘对齐左栏；手机 = 列表页 + PiSheet，行 48。",
+    "K01 C03 H06 (awaiting user confirmation 6). Quick settings moved off the top bar to the sliders icon at the right end of the account footer (hunt-fullwindow-poster#9 shows icon only; menu contents inferred): Grouping -> Theme -> Tool display -> All settings…. Desktop opens above sliders at 260px wide aligned with sidebar left edge; phone = list page + PiSheet with 48px rows.",
 }
 
 export default function Screen({ viewport, theme }: PiScreenProps) {
@@ -41,7 +41,7 @@ export default function Screen({ viewport, theme }: PiScreenProps) {
           footer={<PiAccountFooter link={link} variant="phone" pressed="options" />}
           scrollTop={0}
           sheet={
-            <PiSheet static title="显示选项" bodyClassName="px-2">
+            <PiSheet static title="Display options" bodyClassName="px-2">
               <PiDisplayOptions static variant="phone" bare prefs={C_PREFS} />
             </PiSheet>
           }
@@ -68,7 +68,7 @@ export default function Screen({ viewport, theme }: PiScreenProps) {
         dock={dock}
         footerPressed="options"
         overlay={
-          // 不是模态：没有压暗；浮层贴在账户区（高 52）上方 4px
+          // Non-modal: no backdrop dim; popover sits 4px above the 52px footer
           <div className="pointer-events-none absolute inset-0">
             <div className="pointer-events-auto absolute bottom-[56px] left-2">
               <PiDisplayOptions static variant="desktop" prefs={C_PREFS} />

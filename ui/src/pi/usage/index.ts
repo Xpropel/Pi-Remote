@@ -1,4 +1,4 @@
-/** P10「使用活动」共享出口（契约 + 真实数据 hook + 页面组件；本文件无副作用）。 */
+/** P10 "Usage Activity" shared barrel (contract + live data hook + page component; side-effect free). */
 export * from "./types"
 export * from "./validate"
 export * from "./format"

@@ -1,17 +1,17 @@
 /**
- * 设置页 v2 · 颜色令牌（Cursor 风格浅 / 深两套）。
+ * Settings v2 · color tokens (Cursor light / dark).
  *
- * 唯一来源：统一左侧边栏定版令牌（ui/src/pi/sidebar/tokens.css 的 Cursor 浅 / 深两块）。
- * 这里只把同一批值映射成语义名 --st-*，不另起颜色；其余派生色一律 color-mix。
- * 映射：页面 = --sb-main-bg，左栏 = --sb-bg，强调 = --sb-run，焦点 = --sb-focus，其余同名。
+ * Single source: unified left sidebar tokens (Cursor light / dark blocks in ui/src/pi/sidebar/tokens.css).
+ * Maps those exact values to semantic --st-* names with no new colors; derived colors use color-mix only.
+ * Mapping: page = --sb-main-bg, rail = --sb-bg, accent = --sb-run, focus = --sb-focus; others keep names.
  *
- * 作用域：[data-pi-settings] + [data-pi-settings-style="cursor"] + [data-pi-theme]。
- * 同时支持「根自带主题属性」和「祖先主题属性」两种挂载方式：根选择器 (0,3,0) 始终
- * 优先；祖先选择器用 :where() 把主题属性降到 (0,2,0)，并统一按「浅色块在前、深色块在后」
- * 排列，避免祖先主题（gallery 舞台固定 light）反压设置根刚切换的 data-pi-theme。
+ * Scope: [data-pi-settings] + [data-pi-settings-style="cursor"] + [data-pi-theme].
+ * Supports both self-themed root and ancestor-themed mounts: root selector (0,3,0) always wins;
+ * ancestor selector lowers theme attr via :where() to (0,2,0) with light before dark so an ancestor
+ * (gallery stage fixed to light) cannot override a freshly toggled data-pi-theme on the settings root.
  */
 
-/* ---------------- 几何与字体（浅 / 深共用） ---------------- */
+/* ---------------- Geometry & typography (shared light / dark) ---------------- */
 [data-pi-settings] {
   --st-rail-w: 260px;
   --st-nav-h: 30px;
@@ -31,23 +31,23 @@
   --st-font-mono: ui-monospace, "SF Mono", Menlo, Consolas, "Noto Sans CJK SC", monospace;
   --st-font-display: var(--st-font-sans);
 
-  /* 卡片是页面底上一层极浅的墨色；深色只能提亮 2%，否则 text-4 对卡底跌破 4.5:1。 */
+  /* Card adds a faint ink layer over page bg; dark mode lifts by only 2% so text-4 on card stays >= 4.5:1. */
   --st-card-bg: color-mix(in srgb, var(--st-text-1) 3%, var(--st-page-bg));
   --st-card-border: var(--st-menu-border);
-  /* 卡内行之间的分隔线：用墨色叠透明，深色卡底上也看得见（--st-border 在深色卡底上几乎消失）。 */
+  /* Row dividers inside cards: translucent ink overlay so lines stay visible on dark cards (--st-border nearly vanishes there). */
   --st-divider: color-mix(in srgb, var(--st-text-1) 8%, transparent);
   --st-row-hover-bg: color-mix(in srgb, var(--st-text-1) 4%, transparent);
   --st-field-bg: var(--st-menu-bg);
-  /* 浮起的小面（分段选中项、键帽、轻提示）：浅色是白底，深色要比卡片亮一档才像「浮起」。 */
+  /* Raised surfaces (segmented active item, keycaps, subtle chips): white in light mode, lifted one shade above card in dark mode. */
   --st-raised-bg: var(--st-menu-bg);
-  /* 下拉 / 按钮 / 输入框：白底细边，悬停加深一档边线。 */
+  /* Selects / buttons / inputs: white fill with hairline border; border darkens one step on hover. */
   --st-control-bg: var(--st-menu-bg);
   --st-control-border: color-mix(in srgb, var(--st-text-1) 15%, transparent);
   --st-control-border-hover: color-mix(in srgb, var(--st-text-1) 26%, transparent);
   --st-control-hover-bg: color-mix(in srgb, var(--st-text-1) 3%, var(--st-menu-bg));
-  /* 单选圈：未选中也要 ≥3:1 才认得出是控件。 */
+  /* Radio circle: unchecked must still hit >=3:1 so it reads as a control. */
   --st-radio-ring: color-mix(in srgb, var(--st-text-1) 50%, transparent);
-  /* 禁用：不叠透明度，改用「更浅的轨道 / 圈 + 可读文字」，值仍一眼看得出。 */
+  /* Disabled: avoid opacity dimming; use lighter track/ring + readable text so values remain legible. */
   --st-disabled-fg: var(--st-text-4);
   --st-disabled-ring: color-mix(in srgb, var(--st-text-1) 22%, transparent);
   --st-disabled-fill: color-mix(in srgb, var(--st-text-1) 38%, var(--st-card-bg));
@@ -63,24 +63,24 @@
   --st-switch-on-disabled: color-mix(in srgb, var(--st-switch-on) 34%, var(--st-card-bg));
   --st-switch-off-disabled: color-mix(in srgb, var(--st-text-1) 13%, var(--st-card-bg));
   --st-switch-knob-disabled: color-mix(in srgb, var(--st-switch-knob) 80%, var(--st-card-bg));
-  /* 按钮 / 导航行的键盘焦点环：与全局 pi-theme、侧栏同一支蓝。 */
+  /* Keyboard focus ring for buttons / nav rows: same blue as global pi-theme and sidebar. */
   --st-focus-ring: var(--st-focus);
-  /* A11Y-02：select / 滑杆的键盘焦点环走中性色（不用浏览器蓝 / 品牌蓝），对卡底 ≥3:1。 */
+  /* A11Y-02: neutral focus ring for select / slider (no browser or brand blue), >=3:1 against card. */
   --st-field-focus-ring: color-mix(in srgb, var(--st-text-1) 72%, var(--st-menu-bg));
-  /* 滑杆填充与开关一样走中性墨色；强调色只留给数据图表与状态点。 */
+  /* Slider fill uses neutral ink like switches; accent color is reserved for charts and status dots. */
   --st-accent-strong: var(--st-accent);
   --st-slider-accent: var(--st-text-1);
   --st-slider-track: color-mix(in srgb, var(--st-text-1) 14%, transparent);
-  /* 徽标文字：等待色压深一档，浅色卡底上 ≥4.5:1（深色下自动变亮）。 */
+  /* Badge text: darken waiting tone slightly for >=4.5:1 on light cards (auto-brightens in dark mode). */
   --st-badge-bridge-fg: color-mix(in srgb, var(--st-wait) 80%, var(--st-text-1));
   --st-badge-bridge-bg: color-mix(in srgb, var(--st-wait) 14%, transparent);
   --st-badge-reserved-bg: var(--st-tile-bg);
-  /* 说明条（只读 / 读取中 / 待重启 / 成功 / 失败）：底色只是状态色的一层薄雾。 */
+  /* Notice banners (read-only / loading / pending restart / success / error): light tint wash of the status color. */
   --st-notice-bg: color-mix(in srgb, var(--st-text-1) 4%, transparent);
   --st-notice-warn-bg: color-mix(in srgb, var(--st-wait) 10%, transparent);
   --st-notice-bad-bg: color-mix(in srgb, var(--st-error) 9%, transparent);
   --st-notice-ok-bg: color-mix(in srgb, var(--st-online) 9%, transparent);
-  /* 阴影墨色：浅色取正文墨，深色取左栏底（正文墨在深色下是浅色，会把阴影变成一圈亮光）。 */
+  /* Shadow ink: body ink in light mode, rail bg in dark mode (light body ink would turn shadows into bright halos in dark mode). */
   --st-shadow-ink: var(--st-text-1);
   --st-card-shadow: none;
   --st-raised-shadow: 0 1px 2px color-mix(in srgb, var(--st-shadow-ink) 12%, transparent), 0 0 0 1px color-mix(in srgb, var(--st-shadow-ink) 6%, transparent);
@@ -88,7 +88,7 @@
   --st-float-shadow: 0 10px 28px color-mix(in srgb, var(--st-shadow-ink) 14%, transparent), 0 2px 6px color-mix(in srgb, var(--st-shadow-ink) 8%, transparent);
 }
 
-/* ---------------- Cursor 浅 ---------------- */
+/* ---------------- Cursor light ---------------- */
 [data-pi-settings][data-pi-settings-style="cursor"][data-pi-theme="light"],
 :where([data-pi-theme="light"]) [data-pi-settings][data-pi-settings-style="cursor"] {
   --st-page-bg: #fdfdfd;
@@ -116,7 +116,7 @@
   --st-focus: #047abd;
 }
 
-/* ---------------- Cursor 深 ---------------- */
+/* ---------------- Cursor dark ---------------- */
 [data-pi-settings][data-pi-settings-style="cursor"][data-pi-theme="dark"],
 :where([data-pi-theme="dark"]) [data-pi-settings][data-pi-settings-style="cursor"] {
   --st-page-bg: #222224;

@@ -12,16 +12,16 @@ export function bridgeApplyRelayCaps(bridge: any, msg: any) {
   }
   bridge.relayCaps = new Set(msg.caps.map((c: any) => String(c)));
   bridge.relayAuth = typeof msg.auth === "string" ? msg.auth : null;
-  // 能力明说了就不用再猜：sync.v3 → 直接走轻量 sync；没有 room.label 就一直用整包 room_register 改名
+  // Explicit caps remove the need to guess: sync.v3 -> use lightweight sync directly; without room.label, always rename with full room_register
   if (bridge.relayCaps.has("sync.v3")) bridge.relayV3 = true;
   bridge.noRoomLabel = !bridge.relayCaps.has("room.label");
-  if (bridge.relayAuth === "legacy" && hasDeviceTokenOf(process.env)) log("relay 没接受设备令牌，按共享令牌登录了（检查 PI_REMOTE_DEVICE_ID / PI_REMOTE_DEVICE_TOKEN）");
+  if (bridge.relayAuth === "legacy" && hasDeviceTokenOf(process.env)) log("relay did not accept the device token and logged in with the shared token instead (check PI_REMOTE_DEVICE_ID / PI_REMOTE_DEVICE_TOKEN)");
 }
 
-/** 钥鉴权成功后的 ACK 自持对账（加密阶段 1，§3.2）：已持有 → 记 ackFp 并与
- *  auth_result.ackFp 对账（不一致只告警，key_mismatch 的正式警告帧归 relay）；
- *  未持有 → 每条连接至多发一次 content_key_request，等在线持钥端经 grant 交付。
- *  本阶段 ACK 只自持不用（正文加密在阶段 3），但持有状态必须日志可查。 */
+/** ACK self-custody reconciliation after key auth succeeds (encryption phase 1, section 3.2):
+ *  if held -> record ackFp and compare with auth_result.ackFp (warn only on mismatch; formal key_mismatch frame belongs to relay);
+ *  if missing -> send content_key_request at most once per connection and wait for an online key holder to grant it.
+ *  In this phase the ACK is only held (body encryption is in phase 3), but custody state must be visible in logs. */
 export function bridgeNoteKeyAuthed(bridge: any, msg: any) {
   const key = bridge.deviceKey;
   if (!key) return;
@@ -29,16 +29,16 @@ export function bridgeNoteKeyAuthed(bridge: any, msg: any) {
   const ack = heldContentKey(key, accountId);
   if (ack) {
     const fp = contentKeyFingerprint(ack);
-    log("钥鉴权成功，本账号 ACK 已持有（ackFp " + fp + "）");
+    log("Key auth succeeded; account ACK is held (ackFp " + fp + ")");
     if (typeof msg.ackFp === "string" && msg.ackFp && msg.ackFp !== fp) {
-      log("警告：relay 侧 ackFp（" + msg.ackFp + "）与本机 ACK 指纹（" + fp + "）不一致，各端内容钥可能已分叉，需重新交付或轮换");
+      log("Warning: relay ackFp (" + msg.ackFp + ") does not match local ACK fingerprint (" + fp + "); clients' content keys may have diverged and require re-delivery or rotation");
     }
     bridge.reportAckFp();
     return;
   }
   if (bridge.ackRequestSent) return;
   bridge.ackRequestSent = true;
-  log("钥鉴权成功，本账号尚无 ACK，已发 content_key_request 等待在线持钥端交付");
+  log("Key auth succeeded; no ACK held for this account yet, sent content_key_request to wait for an online key holder");
   bridge.send({ type: "content_key_request", want: accountId }, { essential: true });
 }
 
@@ -60,19 +60,20 @@ export function bridgeReportAckFp(bridge: any) {
   if (bridge.ackReportedFp === fp) return;
   bridge.ackReportedFp = fp;
   bridge.send({ type: "ack_report", ackFp: fp }, { essential: true });
-  log("已向 relay 上报本账号 ACK 指纹（ackFp " + fp + "），供各端内容钥对账");
+  log("Reported account ACK fingerprint to relay (ackFp " + fp + ") for cross-client reconciliation");
 }
 
-/** 收到 ACK 交付（content_key_grant）：只收指名给本机指纹的；交付方指纹与 box 公钥
- *  随帧带来（from / fromBoxPub，relay 转发时盖戳），缺一即无法解包、丢弃并记日志。
- *  解出后按 R-1 双钥安装规则存回钥文件（installContentKeyInKeyFile）：旧式交付覆盖
- *  现钥槽但被覆盖的钥降入旧钥槽；purpose:"rotation" 的交付只在 supersedes 命中
- *  本机现钥时才切换，未命中只暂存旧槽并上报分歧。写失败时钥只留内存并告警。 */
+/** Handle incoming ACK grant (content_key_grant): accept only grants addressed to this device's fingerprint.
+ *  The granter's fingerprint and box public key ride on the frame (from / fromBoxPub, stamped by relay on forward);
+ *  if either is missing, unwrapping is impossible so drop and log. After unwrapping, persist into the key file per R-1
+ *  dual-key rules (installContentKeyInKeyFile): legacy grants replace the current slot and demote the old key to prev;
+ *  purpose:"rotation" grants switch only if supersedes matches the current local key, otherwise stash into prev and report mismatch.
+ *  On write failure, keep the key in memory only and warn. */
 export function bridgeAcceptContentKeyGrant(bridge: any, msg: any) {
   const key = bridge.deviceKey;
   if (!key) return;
   if (typeof msg.to === "string" && msg.to && msg.to !== key.keyFp) {
-    log("收到指名给其他设备（to " + msg.to + "）的 content_key_grant，已忽略");
+    log("Received content_key_grant addressed to another device (to " + msg.to + "); ignored");
     return;
   }
   const granterFp = typeof msg.from === "string" ? msg.from : "";
@@ -84,13 +85,13 @@ export function bridgeAcceptContentKeyGrant(bridge: any, msg: any) {
         ? msg.from.boxPub
         : "";
   if (!granterFp || !granterBoxPub) {
-    log("content_key_grant 缺交付方指纹或 box 公钥，无法解包，已丢弃");
+    log("content_key_grant is missing granter fingerprint or box public key; cannot unwrap, dropped");
     return;
   }
   const accountId = deviceIdentity(process.env, bridge.platform).accountId;
   const ack = unwrapAckGrant(key, accountId, msg, granterFp, granterBoxPub);
   if (!ack) {
-    log("content_key_grant 解包失败（账号/指纹上下文对不上或密文被篡改），已丢弃");
+    log("Failed to unwrap content_key_grant (account/fingerprint context mismatch or tampered ciphertext); dropped");
     return;
   }
   const heldBefore = heldContentKey(key, accountId);
@@ -105,17 +106,17 @@ export function bridgeAcceptContentKeyGrant(bridge: any, msg: any) {
     // the previous slot, and the divergence goes through the existing
     // key_mismatch presentation for manual resolution (design 1.3).
     bridge.noteKeyMismatch(
-      "收到轮换交付（ackFp " + install.fp + "，supersedes " + (typeof msg.supersedes === "string" && msg.supersedes ? msg.supersedes : "（缺失）") +
-        "）与本机现钥（ackFp " + String(heldBeforeFp) + "）对不上：未切换现钥，新钥仅暂存入旧钥槽" +
-        (install.saved ? "" : "；且钥文件写回失败，暂存只在本进程内存中"),
+      "Received rotation grant (ackFp " + install.fp + ", supersedes " + (typeof msg.supersedes === "string" && msg.supersedes ? msg.supersedes : "(missing)") +
+        ") does not match current local key (ackFp " + String(heldBeforeFp) + "): kept current key and stashed incoming key in previous slot" +
+        (install.saved ? "" : "; key file write-back also failed, so it is held in memory only"),
     );
   } else if (install.action === "noop") {
-    log("收到本账号 ACK 交付（ackFp " + install.fp + "），与本机现钥相同，无需变更");
+    log("Received account ACK grant (ackFp " + install.fp + ") identical to current local key; no change needed");
   } else {
     log(
-      "已收到本账号 ACK（ackFp " + install.fp + "）" +
-        (install.demotedFp ? "，被覆盖的旧钥（ackFp " + install.demotedFp + "）已降入旧钥槽" : "") +
-        (install.saved ? "并存入钥文件" : "；警告：钥文件写回失败，ACK 只在本进程内存中持有，重启后需重新交付"),
+      "Received account ACK (ackFp " + install.fp + ")" +
+        (install.demotedFp ? ", demoted previous key (ackFp " + install.demotedFp + ") to previous slot" : "") +
+        (install.saved ? " and saved to key file" : "; warning: failed to save key file, ACK is held in memory only and will need re-delivery after restart"),
     );
   }
   // A grant is the one mid-connection event that can create or replace the
@@ -143,30 +144,30 @@ export function bridgeAnswerContentKeyRequest(bridge: any, msg: any) {
   if (!key) return;
   const accountId = deviceIdentity(process.env, bridge.platform).accountId;
   if (typeof msg.accountId !== "string" || msg.accountId !== accountId) {
-    log("收到 content_key_request 但 accountId 对不上（帧：" + String(msg.accountId || "") + "，本机：" + accountId + "），已忽略");
+    log("Received content_key_request with mismatched accountId (frame: " + String(msg.accountId || "") + ", local: " + accountId + "); ignored");
     return;
   }
   const requesterFp = typeof msg.from === "string" ? msg.from : "";
   const requesterBoxPub = typeof msg.fromBoxPub === "string" ? msg.fromBoxPub : "";
   if (!/^[0-9a-f]{16}$/.test(requesterFp) || !requesterBoxPub || requesterFp === key.keyFp) {
-    log("content_key_request 缺合法的请求方指纹/box 公钥（或指名本机自己），已忽略");
+    log("content_key_request is missing a valid requester fingerprint/box public key (or targets this device); ignored");
     return;
   }
   const ack = heldContentKey(key, accountId);
   if (!ack) {
-    log("收到 " + requesterFp + " 的 content_key_request，但本机未持有本账号 ACK，无法交付（不作答）");
+    log("Received content_key_request from " + requesterFp + ", but this device does not hold the account ACK (no reply)");
     return;
   }
   const ackFp = contentKeyFingerprint(ack);
   if (bridge.ackGrantsAnswered.get(requesterFp) === ackFp) return;
   const grant = wrapAckGrant(key, accountId, ack, requesterFp, requesterBoxPub);
   if (!grant) {
-    log("为 " + requesterFp + " 包裹 ACK 失败（请求方 box 公钥不可用），未交付");
+    log("Failed to wrap ACK for " + requesterFp + " (requester box public key unavailable); not delivered");
     return;
   }
   bridge.send({ type: "content_key_grant", to: grant.to, nonce: grant.nonce, ct: grant.ct }, { essential: true });
   bridge.ackGrantsAnswered.set(requesterFp, ackFp);
-  log("已应答 " + requesterFp + " 的 content_key_request，ACK 已包裹交付（ackFp " + ackFp + "）");
+  log("Answered content_key_request from " + requesterFp + "; wrapped ACK delivered (ackFp " + ackFp + ")");
 }
 
 /** React to a key_mismatch warning (design section 3.5): the relay found this
@@ -176,9 +177,9 @@ export function bridgeAnswerContentKeyRequest(bridge: any, msg: any) {
  *  trusted end or a deliberate ACK rotation by the user. */
 export function bridgeNoteKeyMismatch(bridge: any, detail: string) {
   log(
-    "警告 key_mismatch：relay 报告本账号各端内容钥指纹不一致" +
-      (detail ? "（" + detail + "）" : "") +
-      "；本机未自动改动任何钥，请从可信端重新交付 ACK，或由用户执行 ACK 轮换",
+    "Warning key_mismatch: relay reports content key fingerprints differ across clients on this account" +
+      (detail ? " (" + detail + ")" : "") +
+      "; no keys were modified automatically. Re-deliver the ACK from a trusted client or perform a manual ACK rotation.",
   );
 }
 
@@ -251,7 +252,7 @@ export function bridgeEnsureRoomKey(bridge: any, roomId: string): any {
       }
     }
     if (!rck && !bridge.keyStaleRooms.has(roomId)) {
-      log("房间", roomId, "本地保存的 rckWrap 无法用当前 ACK 解开（ACK 可能已轮换或被覆盖）");
+      log("Room", roomId, "local rckWrap could not be opened with current ACK (ACK may have rotated or been overwritten)");
     }
   }
   if (!rck) {
@@ -265,7 +266,7 @@ export function bridgeEnsureRoomKey(bridge: any, roomId: string): any {
     rckWrap = wrapRoomKey(cur.ack, rck);
     rckFp = cur.fp;
     if (key && key.filePath && !storeRoomKeyInKeyFile(key, roomId, rckWrap)) {
-      log("警告：房间", roomId, "的 rckWrap 写回钥文件失败，RCK 只在本进程内存中持有，重启后需靠 relay 房间 meta 恢复");
+      log("Warning: failed to persist rckWrap for room", roomId, "to key file; RCK is held in memory only and must be recovered from relay room meta after restart");
     }
   }
   const entry = { rck, ackFp: rckFp, rckWrap };
@@ -285,7 +286,7 @@ export function bridgeEnsureRoomKey(bridge: any, roomId: string): any {
 export function bridgeNoteRoomKeyStale(bridge: any, roomId: string) {
   if (!bridge.keyStaleRooms.has(roomId)) {
     bridge.keyStaleRooms.add(roomId);
-    log("错误：房间", roomId, "已有内容钥包裹（本机钥文件或 relay 房间 meta），但当前 ACK 解不开——已进入 key_stale 状态：停止发送正文，且禁止重新生成房间钥（造钥并改声明会让该房全部加密历史永久不可解）；将向在线持钥端索取当前内容钥");
+    log("Error: room", roomId, "already has a content key wrap (local key file or relay room meta) that the current ACK cannot open; entered key_stale state: stopping body sends and refusing to mint a new room key (minting and rewriting meta would make encrypted history permanently unreadable). Requesting current content key from online holders.");
   }
   if (bridge.activeShell && bridge.activeShell.roomId === roomId && !bridge.activeShell.encrypted) {
     bridge.closeActiveShell("room_encrypted");
@@ -294,7 +295,7 @@ export function bridgeNoteRoomKeyStale(bridge: any, roomId: string) {
   bridge.staleKeyRequestsSent.add(roomId);
   const accountId = deviceIdentity(process.env, bridge.platform).accountId;
   bridge.send({ type: "content_key_request", want: accountId }, { essential: true });
-  log("房间", roomId, "处于 key_stale，已发 content_key_request 向在线持钥端索取当前内容钥");
+  log("Room", roomId, "is in key_stale state; sent content_key_request to ask online key holders for the current content key");
 }
 
 /** A room leaves key_stale once real key material for it is in hand
@@ -302,7 +303,7 @@ export function bridgeNoteRoomKeyStale(bridge: any, roomId: string) {
 export function bridgeClearRoomKeyStale(bridge: any, roomId: string) {
   if (!bridge.keyStaleRooms.delete(roomId)) return;
   bridge.staleKeyRequestsSent.delete(roomId);
-  log("房间", roomId, "已取得可用房间钥，退出 key_stale 状态");
+  log("Room", roomId, "acquired a usable room key and exited key_stale state");
 }
 
 /** Adopt a relay-carried rckWrap for a room we hold no key for (room meta
@@ -381,7 +382,7 @@ export function bridgeNoteRoomCrypto(bridge: any, msg: any): boolean {
           : typeof msg.ackFp === "string"
             ? msg.ackFp
             : null;
-    if (bridge.adoptRoomWrap(room, wrap, ackFpHint)) log("已从 relay 房间 meta 恢复本房 RCK（ackFp", bridge.roomKeyCache.get(room).ackFp + "）");
+    if (bridge.adoptRoomWrap(room, wrap, ackFpHint)) log("Recovered room RCK from relay room meta (ackFp", bridge.roomKeyCache.get(room).ackFp + ")");
   }
   const relayEnc =
     msg.enc === 1 || msg.enc === true || (msg.meta && (msg.meta.enc === 1 || msg.meta.enc === true)) || !!wrap;
@@ -415,7 +416,7 @@ export function bridgeNoteRoomCrypto(bridge: any, msg: any): boolean {
   // snapshot (seedOrMerge makes the duplicate content a no-op).
   if (bridge.migrationPending && bridge.migrationPending.roomId === room && !bridge.migrationTrailerSent) {
     if (n === bridge.migrationPending.msgCount) {
-      log("迁移校验重提：relay 加密世代条数已与迁移账目一致（", n, "条），重发带校验尾的快照");
+      log("Migration verification re-offer: relay encrypted generation count matches migration ledger (", n, "items); resending snapshot with verification trailer");
       bridge.pushSnapshot("migration-verify");
       return true;
     }
@@ -438,26 +439,26 @@ export function bridgeMaybeMigrateRoom(bridge: any, room: string): boolean {
     // cannot be seeded from this connection. It migrates when its own
     // session's pi next connects (design section 5 keeps it plaintext
     // and labelled until then).
-    log("房间", room, "有明文存量待迁移，将在该会话的 pi 下次连接时迁移");
+    log("Room", room, "has plaintext history pending migration; it will migrate when that session's pi next connects");
     return false;
   }
   if (bridge.migrationPending && bridge.migrationPending.roomId === room) return false;
   if (!bridge.contentReady()) {
-    log("房间", room, "有明文存量，但当前未持有 ACK 或 relay 未声明 crypto.content，本轮不迁移");
+    log("Room", room, "has plaintext history, but no ACK is held or relay did not declare crypto.content; skipping migration this round");
     return false;
   }
   if (bridge.busy || bridge.pendingDelta || bridge.pendingTools.size || bridge.pendingDeliveries.length) {
-    log("房间", room, "有明文存量待迁移，但当前有实时写入在飞，本轮跳过（空闲后的注册/探测会重试）");
+    log("Room", room, "has plaintext history pending migration, but live writes are in flight; skipping this round (idle registration/probe will retry)");
     return false;
   }
   const L = bridge.mirror();
   if (!L) {
-    log("房间", room, "迁移跳过：本机镜像不可用");
+    log("Room", room, "migration skipped: local mirror unavailable");
     return false;
   }
   const entry = bridge.ensureRoomKey(room);
   if (!entry) {
-    log("房间", room, "迁移跳过：无 ACK 可生成房间钥");
+    log("Room", room, "migration skipped: no ACK available to create room key");
     return false;
   }
   const envs = L.map((m) => sealBody(entry.rck, shrinkImagesWithBudget(m)));
@@ -468,8 +469,8 @@ export function bridgeMaybeMigrateRoom(bridge: any, room: string): boolean {
     bridge.closeActiveShell("room_encrypted");
   }
   log(
-    "开始迁移房间", room, "的明文存量：", envs.length,
-    "条将加密为新世代（msgCount " + envs.length + "，lastHash " + lastHash + "），relay 校验通过前保留明文世代",
+    "Starting plaintext history migration for room", room + ":", envs.length,
+    "items will be encrypted into a new generation (msgCount " + envs.length + ", lastHash " + lastHash + "); plaintext generation is kept until relay verification passes",
   );
   bridge.bumpEpoch("crypto-migration");
   return true;
@@ -489,18 +490,18 @@ export function bridgeMaybeContentBecameReady(bridge: any) {
   for (const [roomId, entry] of bridge.roomKeyCache) {
     if (entry.ackFp !== fp) {
       if (bridge.relayEncRooms.has(roomId)) {
-        log("房间", roomId, "已在 relay 登记为加密房间（ackFp", entry.ackFp + "），保留既有 rckWrap，不随新 ACK 改写注册声明");
+        log("Room", roomId, "is already registered as encrypted on relay (ackFp", entry.ackFp + "); keeping existing rckWrap without rewriting registration meta for new ACK");
         continue;
       }
       const wrapped = wrapRoomKey(ack, entry.rck);
       if (!wrapped) {
-        log("警告：房间", roomId, "的 rckWrap 按新 ACK 重新包裹失败，保留既有包裹");
+        log("Warning: failed to re-wrap rckWrap for room", roomId, "under new ACK; keeping existing wrap");
         continue;
       }
       entry.rckWrap = wrapped;
       entry.ackFp = fp;
       if (key && key.filePath) storeRoomKeyInKeyFile(key, roomId, wrapped);
-      log("房间", roomId, "的 rckWrap 已按新 ACK 重新包裹（ackFp", fp + "）");
+      log("Re-wrapped rckWrap for room", roomId, "under new ACK (ackFp", fp + ")");
     }
   }
   if (bridge.roomId && bridge.isRoomEncrypted(bridge.roomId) && bridge.activeShell && bridge.activeShell.roomId === bridge.roomId && !bridge.activeShell.encrypted) {

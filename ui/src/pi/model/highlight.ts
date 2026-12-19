@@ -1,23 +1,24 @@
 /**
- * 代码高亮（PLAN 4.4、D12）：kit tokenizer 不支持的语言走 shiki，颜色一律是 `--cw-syntax-*` 的 CSS 变量。
+ * Syntax highlighting (PLAN 4.4, D12): languages unsupported by the kit tokenizer use shiki; all colors are `--cw-syntax-*` CSS variables.
  *
- * 分流（highlightRouteOf）：
- * - kit：ts / tsx / js / jsx / json / html（含 typescript、mjs 等别名）。仍走 kit 的 tokenizeLines + SyntaxTokens，
- *   和画廊 L1 像素一致；本文件不碰这条路。
- * - plain：空、text、plaintext 等。直接渲染纯文本。
- * - shiki：其余语言（python、bash、go …）。调 highlightToLines；shiki 不认识的语言返回 null，调用方按纯文本渲染。
+ * Routing (highlightRouteOf):
+ * - kit: ts / tsx / js / jsx / json / html (plus aliases such as typescript, mjs). Still uses kit's tokenizeLines + SyntaxTokens
+ *   for pixel parity with gallery L1; untouched by this file.
+ * - plain: empty, text, plaintext, etc. Rendered as plain text.
+ * - shiki: all other languages (python, bash, go...). Calls highlightToLines; returns null for unknown languages so caller falls back to plain text.
  *
- * 懒加载：写法参照 components/ui/code-block.tsx（只读，不改它），但 shiki 本身也用动态 import()，
- * 所以产品入口（index.html）的主 chunk 不静态引入 shiki；语言包、主题、正则引擎由 shiki 的 bundledLanguages 按需再拆 chunk。
+ * Lazy loading: modeled on components/ui/code-block.tsx (read-only), except shiki itself is loaded via dynamic import()
+ * so the product entry chunk (index.html) does not statically bundle shiki; grammars, theme, and regex engine split into on-demand chunks.
  *
- * 主题：PI_SYNTAX_THEME 的每个颜色都是 CSS 变量字符串（shiki 原样写进 token.color），取值与 kit 的 SYNTAX_COLOR
- * 共用一份，深浅主题跟着 pi-theme.css 对 `--cw-syntax-*` 的重设变，不需要重新高亮。
- * 没命中任何规则的记号用默认前景色，toHighlightLines 把它转成 color = undefined（继承容器字色，等同 kit 的 plain）。
+ * Theme: every color in PI_SYNTAX_THEME is a CSS variable string (shiki copies it straight to token.color), sharing SYNTAX_COLOR with kit
+ * so light/dark changes follow pi-theme.css overrides of `--cw-syntax-*` without re-highlighting.
+ * Tokens matching no rule get the default foreground, which toHighlightLines maps to color = undefined (inherits container text, matching kit plain).
  *
- * test/*.test.mjs 用 node 直接跑 .ts 源文件，所以相对导入带扩展名、只用类型导入 shiki。
+ * test/*.test.mjs runs .ts source directly in Node, so relative imports keep extensions and shiki is type-only imported.
  */
 import type { BundledLanguage, ThemeRegistration, ThemedToken } from "shiki"
 import { SYNTAX_COLOR, type SyntaxKind, type SyntaxLang } from "../../components/kit/diff/syntax.ts"
+import { t } from "../../i18n/index.ts"
 
 export type HighlightRoute =
   | { via: "kit"; lang: Exclude<SyntaxLang, "text"> }
@@ -26,14 +27,14 @@ export type HighlightRoute =
 
 export interface HighlightToken {
   text: string
-  /** CSS 颜色值，总是 `var(--cw-syntax-*…)`；undefined = 继承容器字色 */
+  /** CSS color value, always `var(--cw-syntax-*...)`; undefined = inherit container text color */
   color?: string
   italic?: boolean
 }
 
 export type HighlightLine = HighlightToken[]
 
-/** kit tokenizer 支持的 6 种语言及别名 */
+/** 6 languages and aliases supported by kit tokenizer */
 const KIT_LANGS: Record<string, Exclude<SyntaxLang, "text">> = {
   ts: "ts",
   typescript: "ts",
@@ -52,7 +53,7 @@ const KIT_LANGS: Record<string, Exclude<SyntaxLang, "text">> = {
 
 const PLAIN_LANGS = new Set(["", "text", "txt", "plain", "plaintext"])
 
-/** 常见别名统一成 shiki 的主名，便于缓存和展示；其余原样交给 shiki（它自己也认很多别名） */
+/** Normalize common aliases to canonical shiki names for caching and display; others pass straight to shiki */
 const SHIKI_ALIASES: Record<string, string> = {
   py: "python",
   python3: "python",
@@ -67,7 +68,7 @@ const SHIKI_ALIASES: Record<string, string> = {
   md: "markdown",
 }
 
-/** 语言名 → 走哪条路。大小写、首尾空白不敏感；markdown 围栏的 "py title=a.py" 只取第一个词。 */
+/** Language name -> route. Case- and whitespace-insensitive; markdown fences like "py title=a.py" take the first word only. */
 export function highlightRouteOf(lang: string | null | undefined): HighlightRoute {
   const name = (lang ?? "").trim().split(/\s+/)[0].toLowerCase()
   if (PLAIN_LANGS.has(name)) return { via: "plain" }
@@ -76,7 +77,7 @@ export function highlightRouteOf(lang: string | null | undefined): HighlightRout
   return { via: "shiki", lang: SHIKI_ALIASES[name] ?? name }
 }
 
-/** 没有扩展名、靠文件名认语言的几个常见文件 */
+/** Common extensionless files identified by filename */
 const NAME_LANGS: Record<string, string> = {
   dockerfile: "docker",
   makefile: "make",
@@ -86,8 +87,8 @@ const NAME_LANGS: Record<string, string> = {
 }
 
 /**
- * 文件路径 → 语言名（交给 highlightRouteOf）。给 PiFilePane 用：kit 的 langOf 只认 6 种，其余都成了 text。
- * 结果是扩展名本身（shiki 认 py / go / sh / rs 等扩展名式别名），没有扩展名时返回 "text"。
+ * File path -> language name (for highlightRouteOf). Used by PiFilePane because kit langOf only knows 6 languages and treats the rest as text.
+ * Returns the extension itself (shiki recognizes py / go / sh / rs aliases), or "text" when extensionless.
  */
 export function highlightLangOfPath(path: string): string {
   const base = (path.split(/[\\/]/).pop() ?? "").toLowerCase()
@@ -99,8 +100,8 @@ export function highlightLangOfPath(path: string): string {
 }
 
 /**
- * 语言 → 文件视图右上角"3 KB · Python"里的显示名（PLAN 4.4）。键是 highlightRouteOf 归一后的名字（kit 的 6 种 + shiki 主名）；
- * kit 那几种和 PiFilePane 原来按 mime 查的写法一致（TypeScript、TypeScript JSX…），所以画廊里 .ts 文件的显示不变。
+ * Language -> display label shown in file view top-right "3 KB · Python" (PLAN 4.4). Keys are normalized highlightRouteOf names (6 kit + canonical shiki);
+ * kit labels match PiFilePane's prior mime lookup (TypeScript, TypeScript JSX...) so gallery .ts output is unchanged.
  */
 const LANG_LABELS: Record<string, string> = {
   ts: "TypeScript",
@@ -140,14 +141,14 @@ const LANG_LABELS: Record<string, string> = {
   powershell: "PowerShell",
 }
 
-/** 语言名 → 显示名；plain 一类写"纯文本"；表里没有的返回 null（调用方退回 mime） */
+/** Language name -> display label; plain variants return "Plain text"; unknown returns null (caller falls back to mime) */
 export function highlightLabelOf(lang: string | null | undefined): string | null {
   const route = highlightRouteOf(lang)
-  if (route.via === "plain") return "纯文本"
+  if (route.via === "plain") return t("Plain text")
   return LANG_LABELS[route.lang] ?? null
 }
 
-/** 文件视图按 mime 认语言（get_file 回的 mime）；这几种太笼统，交给扩展名判断 */
+/** Language lookup by mime for file view (from get_file); these are too generic so defer to extension */
 const MIME_LABELS: Record<string, string> = {
   "text/typescript": "TypeScript",
   "text/tsx": "TypeScript JSX",
@@ -159,20 +160,20 @@ const MIME_LABELS: Record<string, string> = {
 const GENERIC_MIMES = new Set(["", "text/plain", "application/octet-stream"])
 
 /**
- * 文件视图右上角的语言名：具体的 mime 先按表查（画廊 mock 的 text/typescript → TypeScript，和原来一样）；
- * mime 笼统（text/plain 等）或表里没有时按扩展名（highlightLangOfPath → highlightLabelOf）；都认不出就原样写 mime。
+ * Language label at top-right of file view: specific mimes hit the table first (gallery mock text/typescript -> TypeScript);
+ * generic or unknown mimes fall back to extension (highlightLangOfPath -> highlightLabelOf), then raw mime.
  */
 export function fileLangLabelOf(mime: string, path: string): string {
   const byMime = GENERIC_MIMES.has(mime) ? undefined : MIME_LABELS[mime]
-  return byMime ?? highlightLabelOf(highlightLangOfPath(path)) ?? (mime || "纯文本")
+  return byMime ?? highlightLabelOf(highlightLangOfPath(path)) ?? (mime || t("Plain text"))
 }
 
-/** 默认前景色：没命中规则的记号会是这个值，toHighlightLines 再把它换成 undefined */
+/** Default foreground: unmatched tokens get this value and toHighlightLines converts it to undefined */
 export const PI_SYNTAX_FOREGROUND = "var(--cw-text)"
 
 const c = (kind: SyntaxKind) => SYNTAX_COLOR[kind] as string
 
-/** TextMate scope → 颜色。shiki 按 scope 的具体程度选规则（越长越优先），与数组顺序无关。 */
+/** TextMate scope -> color. shiki picks rules by scope specificity (longer wins), independent of array order. */
 const SCOPE_RULES: { scope: string[]; kind: SyntaxKind; italic?: boolean }[] = [
   { scope: ["comment", "punctuation.definition.comment"], kind: "comment", italic: true },
   {
@@ -224,7 +225,7 @@ const SCOPE_RULES: { scope: string[]; kind: SyntaxKind; italic?: boolean }[] = [
   { scope: ["entity.other.attribute-name", "meta.decorator", "entity.name.function.decorator"], kind: "attr" },
 ]
 
-/** 读 `--cw-syntax-*` 的 shiki 主题；type 写 light 只影响 shiki 内部默认值，实际颜色全来自 CSS 变量 */
+/** shiki theme reading `--cw-syntax-*`; type "light" affects only shiki internals since all colors come from CSS variables */
 export const PI_SYNTAX_THEME: ThemeRegistration = {
   name: "pi-cw-syntax",
   type: "light",
@@ -241,15 +242,15 @@ export const PI_SYNTAX_THEME: ThemeRegistration = {
   ],
 }
 
-/** shiki 记号里本文件用到的字段 */
+/** Subset of shiki token fields used by this file */
 export type ShikiTokenLike = Pick<ThemedToken, "content"> & Partial<Pick<ThemedToken, "color" | "fontStyle">>
 
 /** shiki FontStyle.Italic */
 const FONT_ITALIC = 1
 
 /**
- * shiki 的记号行 → HighlightLine：默认前景色换成 undefined；斜体位转成 italic；相邻同样式的记号合并。
- * 纯函数，Node 单测直接测。
+ * shiki token lines -> HighlightLine: default foreground becomes undefined; italic bit becomes italic; adjacent same-style tokens merge.
+ * Pure function, directly unit-tested in Node.
  */
 export function toHighlightLines(
   lines: readonly (readonly ShikiTokenLike[])[],
@@ -275,7 +276,7 @@ export function toHighlightLines(
 type ShikiModule = typeof import("shiki")
 let shikiModule: Promise<ShikiModule> | null = null
 
-/** shiki 只在第一次需要时加载；加载失败时清掉缓存，下次再试 */
+/** Load shiki lazily on first use; clear cache on failure so later calls can retry */
 export function loadShiki(): Promise<ShikiModule> {
   if (!shikiModule) {
     shikiModule = import("shiki").catch((error: unknown) => {
@@ -287,9 +288,9 @@ export function loadShiki(): Promise<ShikiModule> {
 }
 
 /**
- * 代码 + 语言 → 带 CSS 变量颜色的记号行（行数 = 按 "\n" 切开的行数，\r\n 视同 \n）。
- * 走 shiki，不看分流：调用方先用 highlightRouteOf 判断，kit / plain 的语言不必调用这里。
- * 语言不认识、shiki 加载失败时返回 null，调用方渲染纯文本。
+ * Code + lang -> token lines colored with CSS variables (line count matches "\n" splits; \r\n normalized to \n).
+ * Always uses shiki without routing: callers should check highlightRouteOf first so kit/plain languages skip this.
+ * Returns null for unknown languages or shiki load failures so callers render plain text.
  */
 export async function highlightToLines(code: string, lang: string): Promise<HighlightLine[] | null> {
   const route = highlightRouteOf(lang)

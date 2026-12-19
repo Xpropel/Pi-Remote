@@ -1,11 +1,11 @@
 /**
- * 手机端设置 · 模型与会话（移动压缩版）。
+ * Mobile settings · Models & Sessions (compact phone layout).
  *
- *   ● 默认模型 / 默认思考等级 / 显示思考过程 / enabledModels / modelThinkingLevels / compaction.*：
- *     经 settings_set 写全局 settings.json（有会话走房间命令，无会话走设备直连命令）；
- *   ● 供应商与自定义模型（get_models_config / upsert_model_provider / delete_model_provider /
- *     upsert_provider_model / delete_provider_model）：直写所连设备 models.json / auth.json；
- *   ○ 新会话默认模式与自动标题：本机偏好（立即生效并持久化）。
+ *   * Default model / default thinking level / show thinking / enabledModels / modelThinkingLevels / compaction.*:
+ *     writes global settings.json via `settings_set` (room command if session open, else direct device command);
+ *   * Providers & custom models (`get_models_config` / `upsert_model_provider` / `delete_model_provider` /
+ *     `upsert_provider_model` / `delete_provider_model`): writes connected device models.json / auth.json directly;
+ *   o New-session default mode & auto-title: local preferences (applied immediately and persisted).
  */
 import { useEffect, useMemo, useState } from "react"
 import { Plus, RefreshCw } from "lucide-react"
@@ -80,6 +80,7 @@ import {
   MobileSwitch,
   MobileSwitchRow,
 } from "../atoms.tsx"
+import { t, tpl } from "../../../../i18n/index.ts"
 
 const NEW_SESSION_MODES = MODEL_NEW_SESSION_MODES.map((m) => ({ value: m.value, label: m.label }))
 
@@ -91,7 +92,7 @@ function tokenOptions(current: number | null): { value: string; label: string }[
   const options = [...values]
     .sort((left, right) => left - right)
     .map((value) => ({ value: String(value), label: tokenCountLabel(value) }))
-  if (current === null) options.unshift({ value: "", label: "未设置" })
+  if (current === null) options.unshift({ value: "", label: t("Not set") })
   return options
 }
 
@@ -138,7 +139,7 @@ export function ModelPage() {
   const reserveTokens = effectiveSettingsIntOf(settingsDoc.data, writer.applied, "compaction.reserveTokens")
   const keepRecentTokens = effectiveSettingsIntOf(settingsDoc.data, writer.applied, "compaction.keepRecentTokens")
 
-  // 刷新时保留上一次成功读到的模型清单（loading / error 不把旧数据清空）。
+  // Preserve the previous successful model list while refreshing (loading / error do not clear stale data).
   const [lastModels, setLastModels] = useState<{ key: string; data: unknown } | null>(null)
   useEffect(() => {
     if (modelsQuery.phase === "ready") setLastModels({ key: targetKey, data: modelsQuery.data })
@@ -192,17 +193,17 @@ export function ModelPage() {
   )
   const modelGroups = useMemo(() => defaultModelGroupsOf(providers, defaultModelKey ?? ""), [providers, defaultModelKey])
   const emptyModelLabel = !ready
-    ? "未连上主机"
+    ? t("Not connected to host")
     : modelsQuery.phase === "loading" || (!providersSettled && !providersFailed)
-      ? "正在读取已配置模型…"
+      ? t("Reading configured models…")
       : providersFailed
-        ? "读不到可选模型"
-        : "暂无已配置模型（请先在下方配置供应商）"
+        ? t("Could not read available models")
+        : t("No configured models yet (configure a provider below first)")
   const modelOptions = modelChoices.length
-    ? [...(defaultModelKey ? [] : [{ value: "", label: "未设置（按 pi 兜底）" }])]
+    ? [...(defaultModelKey ? [] : [{ value: "", label: t("Not set (fall back to pi)") }])]
     : [{ value: "", label: emptyModelLabel }]
   const thinkingOptions = [
-    { value: "", label: "未设置（按模型兜底）" },
+    { value: "", label: t("Not set (fall back to model)") },
     ...MODEL_THINKING_LEVELS.map((level) => ({ value: level, label: ChineseThinking(level) })),
   ]
   const modelFeedback = settingsFeedbackFor(writer.feedback, MODEL_WRITE_IDS)
@@ -222,27 +223,27 @@ export function ModelPage() {
   const modelCount = modelChoices.length
   const modelsLoading = modelsQuery.phase === "loading"
   const modelsValue = modelsLoading
-    ? "正在读取…"
+    ? t("Reading…")
     : lastModelsData != null
       ? modelCount > 0
-        ? `${modelCount} 个可用模型`
-        : "暂无可用模型"
+        ? tpl`${modelCount} available models`
+        : t("No available models")
       : undefined
   const refreshHint = !ready
-    ? "连接主机后可重新读取模型清单"
+    ? t("Reconnect to the host to reload the model list")
     : modelsLoading
-      ? "正在读取模型清单…"
+      ? t("Reading model list…")
       : modelsQuery.phase === "error"
-        ? `读取失败：${modelsQuery.error}${lastModelsData != null ? "；仍显示上次读取的清单" : ""}`
+        ? tpl`Failed to read: ${modelsQuery.error}${lastModelsData != null ? t("; still showing the last retrieved list") : ""}`
         : undefined
 
   const providersEmpty = !ready
-    ? "未连上主机，读不到供应商与登录状态"
+    ? t("Not connected to host; cannot read providers or login status")
     : providersQuery.phase === "loading" || modelsConfigQuery.phase === "loading"
-      ? "正在读取供应商与登录状态…"
+      ? t("Reading providers and login status…")
       : providersQuery.phase === "error" && modelsConfigQuery.phase === "error"
-        ? "读不到供应商与登录状态（命令不可用）"
-        : "本机没有已配置的供应商"
+        ? t("Could not read providers or login status (command unavailable)")
+        : t("No providers configured locally")
 
   const reloadAllCatalog = () => {
     providersQuery.reload()
@@ -263,12 +264,12 @@ export function ModelPage() {
     try {
       const res = (await settingsRunCommand(relay, "fetch_provider_models", { provider: provider.id })) as FetchedProviderModelsResult | undefined
       if (!res || !Array.isArray(res.models)) {
-        act.notify("未能读取到供应商模型列表，请稍后重试", "bad")
+        act.notify(t("Could not fetch the provider's model list. Please try again later."), "bad")
         return
       }
       setFetchModal({ open: true, providerLabel: provider.name || provider.id, result: res })
     } catch (error) {
-      act.notify(`拉取「${provider.name}」模型失败：${commandErrorText(error)}`, "bad")
+      act.notify(tpl`Failed to fetch models for "${provider.name}": ${commandErrorText(error)}`, "bad")
     } finally {
       setFetchingProviderId(null)
     }
@@ -284,7 +285,7 @@ export function ModelPage() {
         if (typeof res?.added === "number") added = res.added
       } catch (err) {
         const msg = commandErrorText(err)
-        if (/unknown_command|不支持/i.test(msg)) {
+        if (/unknown_command|unsupported|not supported/i.test(msg)) {
           for (const model of models) {
             await settingsRunCommand(relay, "upsert_provider_model", { provider: providerId, model })
           }
@@ -293,7 +294,7 @@ export function ModelPage() {
         }
       }
       reloadAllCatalog()
-      act.notify(added > 0 ? `已为「${fetchModal.providerLabel || providerId}」导入 ${added} 个模型` : `「${fetchModal.providerLabel || providerId}」所选模型已存在，已保留原配置`)
+      act.notify(added > 0 ? t("Imported {1} models for \"{0}\"", [fetchModal.providerLabel || providerId, added]) : tpl`Selected models for "${fetchModal.providerLabel || providerId}" already exist; existing settings were kept`)
     } catch (error) {
       throw new Error(commandErrorText(error))
     }
@@ -303,7 +304,7 @@ export function ModelPage() {
     try {
       await settingsRunCommand(relay, "upsert_model_provider", payload)
       reloadAllCatalog()
-      act.notify(`已保存供应商「${payload.id}」`)
+      act.notify(tpl`Saved provider “${payload.id}”`)
     } catch (error) {
       throw new Error(commandErrorText(error))
     }
@@ -313,8 +314,8 @@ export function ModelPage() {
     try {
       const res = (await settingsRunCommand(relay, "delete_model_provider", { id: providerId })) as { deleted?: boolean } | undefined
       reloadAllCatalog()
-      if (res?.deleted === false) act.notify("该供应商来自环境变量或内置目录，无法从配置文件删除", "warn")
-      else act.notify(`已删除供应商「${providerId}」`)
+      if (res?.deleted === false) act.notify(t("This provider comes from an environment variable or built-in directory and cannot be deleted from the config file"), "warn")
+      else act.notify(tpl`Deleted provider “${providerId}”`)
     } catch (error) {
       throw new Error(commandErrorText(error))
     }
@@ -324,7 +325,7 @@ export function ModelPage() {
     try {
       await settingsRunCommand(relay, "upsert_provider_model", payload)
       reloadAllCatalog()
-      act.notify(`已保存模型「${payload.model.id}」`)
+      act.notify(tpl`Saved model “${payload.model.id}”`)
     } catch (error) {
       throw new Error(commandErrorText(error))
     }
@@ -334,7 +335,7 @@ export function ModelPage() {
     try {
       await settingsRunCommand(relay, "delete_provider_model", { provider: providerId, modelId })
       reloadAllCatalog()
-      act.notify(`已删除模型「${modelId}」`)
+      act.notify(tpl`Deleted model “${modelId}”`)
     } catch (error) {
       throw new Error(commandErrorText(error))
     }
@@ -342,10 +343,10 @@ export function ModelPage() {
 
   return (
     <MobilePageBody page="model">
-      <MobileGroup label="默认模型">
+      <MobileGroup label={t("Default model")}>
         <MobileSelect
-          label="默认模型"
-          tooltip="成对写入设备 settings.json 的 defaultProvider 与 defaultModel，仅对新建会话生效。"
+          label={t("Default model")}
+          tooltip={t("Written together to the device’s settings.json as defaultProvider and defaultModel; only applies to new sessions.")}
           value={defaultModelKey ?? ""}
           options={modelOptions}
           groups={modelChoices.length ? modelGroups : undefined}
@@ -360,7 +361,7 @@ export function ModelPage() {
           }}
         />
         <MobileSelect
-          label="默认思考等级"
+          label={t("Default thinking level")}
           tooltip={MODEL_THINKING_LEVELS_COPY}
           value={thinking ?? ""}
           options={thinkingOptions}
@@ -370,8 +371,8 @@ export function ModelPage() {
           }}
         />
         <MobileSwitchRow
-          title="显示思考过程"
-          tooltip="控制是否在对话流中展示模型的推理思考块；修改后需重启 Pi 生效。"
+          title={t("Show thinking")}
+          tooltip={t("Controls whether the model’s reasoning blocks are displayed in the conversation stream; restart Pi for changes to take effect.")}
           checked={hideThinking === false}
           disabled={writeDisabled || hideThinking === null}
           onChange={(checked) => {
@@ -382,26 +383,26 @@ export function ModelPage() {
       <MobileSettingsWriteNote feedback={modelFeedback} fallback={topWriteHint} />
 
       <MobileGroup
-        label="供应商"
+        label={t("Provider")}
         stacked
         headerActions={
           <>
             <MobileActionButton
-              title="添加供应商"
+              title={t("Add provider")}
               leading={<Plus size={14} strokeWidth={2} aria-hidden="true" />}
               disabled={!ready}
               onClick={() => setProviderModal({ open: true, initial: null })}
             />
             <MobileActionButton
-              title="刷新模型目录"
+              title={t("Refresh model catalog")}
               label={modelsValue}
               hint={refreshHint}
               disabled={!ready || modelsLoading}
               onClick={reloadAllCatalog}
             />
             <MobileActionButton
-              title="重启 Pi"
-              label={restart.running ? "重启中…" : restartBanner.buttonLabel}
+              title={t("Restart Pi")}
+              label={restart.running ? t("Restarting…") : restartBanner.buttonLabel}
               hint={restartBanner.description}
               disabled={restartBanner.buttonDisabled}
               onClick={restart.requestRestart}
@@ -411,15 +412,15 @@ export function ModelPage() {
       >
         {providers.length === 0 ? (
           <MobileCard>
-            <MobileEmpty title="供应商清单" body={providersEmpty} />
+            <MobileEmpty title={t("Provider list")} body={providersEmpty} />
           </MobileCard>
         ) : (
           <>
             {visibleProviders.length === 0 ? (
               <MobileCard>
                 <MobileEmpty
-                  title="尚未配置模型供应商"
-                  body="点击上方「添加供应商」配置自定义接口，或展开内置供应商填入 API 密钥"
+                  title={t("No model providers configured yet")}
+                  body={t("Click \"Add provider\" above for a custom endpoint, or expand a built-in provider to enter an API key")}
                 />
               </MobileCard>
             ) : null}
@@ -433,13 +434,13 @@ export function ModelPage() {
                         <span className="sm-provider-head">
                           <ProviderIcon provider={provider.id} model={provider.name} size={17} style={{ color: "var(--st-text-1)" }} />
                           <span className="sm-provider-name">{provider.name}</span>
-                          <MobileStatusLine tone="offline">未连接</MobileStatusLine>
+                          <MobileStatusLine tone="offline">{t("Not connected")}</MobileStatusLine>
                         </span>
                       }
                       description={
-                        `${provider.endpoint ? `${provider.endpoint} · ` : ""}未配置密钥${provider.models.length > 0 ? ` · 内置 ${provider.models.length} 个模型` : ""}`
+                        tpl`${provider.endpoint ? `${provider.endpoint} · ` : ""}no key configured${provider.models.length > 0 ? tpl` · ${provider.models.length} built-in models` : ""}`
                       }
-                      value="配置"
+                      value={t("Configure")}
                       disabled={!ready}
                       onClick={() =>
                         setProviderModal({
@@ -470,26 +471,26 @@ export function ModelPage() {
                         <ProviderIcon provider={provider.id} model={provider.name} size={17} style={{ color: "var(--st-text-1)" }} />
                         <span className="sm-provider-name">{provider.name}</span>
                         <MobileStatusLine tone={provider.state === "connected" ? "online" : "offline"}>
-                          {provider.state === "connected" ? "已连接" : provider.state === "disconnected" ? "未连接" : "状态未知"}
+                          {provider.state === "connected" ? t("Connected") : provider.state === "disconnected" ? t("Not connected") : t("Status unknown")}
                         </MobileStatusLine>
                       </span>
                     }
                     description={
-                      `${provider.endpoint ? `${provider.endpoint} · ` : ""}${provider.configured ? "密钥已配置" : "未配置密钥"}`
+                      `${provider.endpoint ? `${provider.endpoint} · ` : ""}${provider.configured ? t("Key configured") : t("No key configured")}`
                     }
                   >
                     <span className="sm-provider-actions">
                       <MobileActionButton
-                        title="拉取模型"
-                        label={fetchingProviderId === provider.id ? "正在拉取…" : undefined}
-                        hint="由宿主机请求该供应商接口查询可用模型列表"
+                        title={t("Fetch models")}
+                        label={fetchingProviderId === provider.id ? t("Fetching…") : undefined}
+                        hint={t("Request the provider endpoint from the host machine to list available models")}
                         leading={<RefreshCw size={13} strokeWidth={2} aria-hidden="true" />}
                         disabled={!ready || fetchingProviderId !== null}
                         onClick={() => void handleFetchProviderModels(provider)}
                       />
                       <MobileActionButton
-                        title="添加模型"
-                        hint="添加该供应商下的模型 ID"
+                        title={t("Add model")}
+                        hint={t("Add a model ID under this provider")}
                         leading={<Plus size={14} strokeWidth={2} aria-hidden="true" />}
                         disabled={!ready}
                         onClick={() =>
@@ -502,7 +503,7 @@ export function ModelPage() {
                         }
                       />
                       <MobileActionButton
-                        title="配置"
+                        title={t("Configure")}
                         disabled={!ready}
                         onClick={() =>
                           setProviderModal({
@@ -521,7 +522,7 @@ export function ModelPage() {
                     </span>
                   </MobileRow>
                   {provider.models.length === 0 && !modelsLoading && modelsConfigQuery.phase !== "loading" ? (
-                    <MobileRow title="尚未添加模型" description="点击上方「拉取模型」或「添加模型」填入模型 ID 后即可使用" />
+                    <MobileRow title={t("No models added yet")} description={t("Tap “Fetch models” or “Add model” above to add a model ID to get started")} />
                   ) : null}
                   {shown.map((model) => {
                     const perModelLevel = effectiveThinkingMap[model.key] ?? ""
@@ -537,7 +538,7 @@ export function ModelPage() {
                         description={
                           <span className="sm-inline-controls">
                             <select
-                              aria-label={`${model.label} 思考等级`}
+                              aria-label={tpl`${model.label} thinking levels`}
                               className="sm-inline-select"
                               value={perModelLevel}
                               disabled={writeDisabled}
@@ -568,15 +569,13 @@ export function ModelPage() {
                                     initial: model.customModel ?? null,
                                   })
                                 }
-                              >
-                                编辑
-                              </button>
+                              >{t("Edit")}</button>
                             ) : null}
                           </span>
                         }
                       >
                         <MobileSwitch
-                          label={`启用 ${model.label}`}
+                          label={tpl`Enable ${model.label}`}
                           checked={model.enabled}
                           disabled={writeDisabled}
                           onChange={(checked) => {
@@ -590,7 +589,7 @@ export function ModelPage() {
                   {overflow > 0 ? (
                     <MobileActionBar>
                       <MobileActionButton
-                        title={isExpanded ? "收起模型列表" : `展开另外 ${overflow} 个模型`}
+                        title={isExpanded ? t("Collapse model list") : tpl`Expand ${overflow} more models`}
                         ariaExpanded={isExpanded}
                         onClick={() =>
                           setExpandedProviders((prev) => ({
@@ -609,8 +608,8 @@ export function ModelPage() {
         {providerFold.folded.length > 0 ? (
           <MobileCard>
             <MobileActionRow
-              title={providersExpanded ? "收起未配置的供应商" : `另有 ${providerFold.folded.length} 个未配置的供应商`}
-              value={providersExpanded ? "收起" : "展开"}
+              title={providersExpanded ? t("Collapse unconfigured providers") : tpl`${providerFold.folded.length} more unconfigured providers`}
+              value={providersExpanded ? t("Collapse") : t("Expand")}
               onClick={() => setProvidersExpanded((open) => !open)}
             />
           </MobileCard>
@@ -620,16 +619,16 @@ export function ModelPage() {
       <MobileSettingsWriteNote
         feedback={providerFeedback}
         fallback={
-          restartBanner.title !== "重启 Pi"
+          restartBanner.title !== t("Restart Pi")
             ? `${restartBanner.title} · ${restartBanner.description}`
             : refreshHint
         }
       />
 
-      <MobileGroup label="上下文压缩">
+      <MobileGroup label={t("Context compaction")}>
         <MobileSwitchRow
-          title="自动压缩长对话"
-          tooltip="上下文接近模型窗口上限时，自动将早期历史消息归纳为摘要以释放窗口空间。"
+          title={t("Automatically compact long conversations")}
+          tooltip={t("When the context approaches the model’s window limit, early messages are automatically summarized to free up context space.")}
           checked={autoCompaction === true}
           disabled={writeDisabled || autoCompaction === null}
           onChange={(checked) => {
@@ -637,8 +636,8 @@ export function ModelPage() {
           }}
         />
         <MobileSelect
-          label="给回复预留"
-          tooltip="触发上下文压缩时为模型下一轮输出与工具调用预留的安全缓冲 Token 数（上下文超「窗口上限 − 预留值」即触发压缩）。"
+          label={t("Reserve for replies")}
+          tooltip={t("The safety buffer in tokens reserved for the model’s next output and tool calls when context compaction is triggered (compaction starts when context exceeds “window limit − reserve”).")}
           value={reserveTokens === null ? "" : String(reserveTokens)}
           options={tokenOptions(reserveTokens)}
           disabled={writeDisabled}
@@ -647,8 +646,8 @@ export function ModelPage() {
           }}
         />
         <MobileSelect
-          label="近期原文保留"
-          tooltip="执行上下文压缩时在末尾完整保留最近多少 Token 的原始对话不参与摘要，避免丢失近期细节。"
+          label={t("Keep recent original text")}
+          tooltip={t("When compacting the execution context, preserve the most recent number of raw conversation tokens in full at the end, excluding them from the summary to avoid losing recent details.")}
           value={keepRecentTokens === null ? "" : String(keepRecentTokens)}
           options={tokenOptions(keepRecentTokens)}
           disabled={writeDisabled}
@@ -659,29 +658,29 @@ export function ModelPage() {
       </MobileGroup>
       <MobileSettingsWriteNote feedback={compactionFeedback} />
 
-      <MobileGroup label="新会话">
+      <MobileGroup label={t("New session")}>
         <MobileField
-          title="默认模式"
-          tooltip="选择「仅提问」时，会在新会话发送首条消息时自动切换为只读工具集。"
+          title={t("Default mode")}
+          tooltip={t("When “Ask Only” is selected, automatically switch to the read-only toolset when sending the first message in a new session.")}
           value={prefs.newSessionMode}
           options={NEW_SESSION_MODES}
           onChange={(value) => act.setPref("newSessionMode", value)}
         />
         <MobileSwitchRow
-          title="新会话自动生成标题"
+          title={t("Automatically generate titles for new sessions")}
           checked={prefs.newSessionAutoTitle}
           onChange={(checked) => act.setPref("newSessionAutoTitle", checked)}
         />
       </MobileGroup>
 
       {settingsDoc.phase === "error" && settingsDoc.error ? (
-        <MobileNote>设置读取失败：{settingsDoc.error}</MobileNote>
+        <MobileNote>{t("Failed to load settings:")}{settingsDoc.error}</MobileNote>
       ) : null}
       {providersQuery.phase === "error" && providersQuery.error ? (
-        <MobileNote>供应商读取失败：{providersQuery.error}</MobileNote>
+        <MobileNote>{t("Failed to load providers:")}{providersQuery.error}</MobileNote>
       ) : null}
       {modelsQuery.phase === "error" && modelsQuery.error && lastModelsData == null ? (
-        <MobileNote>模型目录读取失败：{modelsQuery.error}</MobileNote>
+        <MobileNote>{t("Failed to load model catalog:")}{modelsQuery.error}</MobileNote>
       ) : null}
 
       <ProviderConfigModal
@@ -716,7 +715,7 @@ export function ModelPage() {
   )
 }
 
-/** 七档英文名（与 pi 的 level id 对齐；不认识的档位原样显示）。 */
+/** English labels for the 7 levels (aligned with pi level IDs; unknown levels display verbatim). */
 function ChineseThinking(level: string): string {
   return thinkingLevelZh(level)
 }

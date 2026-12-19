@@ -1,8 +1,9 @@
 /**
- * 任务清单（task_list_state 事件）的纯解析与进度归纳。
- * P7 B2g：从 chat/composer/TaskListCard.tsx 原样挪出（函数体、类型一字不改），relay/useRelay.ts 改从这里 import；
- * TaskListCard.tsx 只 import 后转出，B3c 删它时不影响 useRelay 和测试。纯函数，node --test 直接加载。
+ * Pure parsing and progress summary for the task list (`task_list_state` event).
+ * P7 B2g: moved verbatim from chat/composer/TaskListCard.tsx (unchanged logic and types); relay/useRelay.ts imports from here.
+ * TaskListCard.tsx only re-exports it so removing it in B3c does not affect useRelay or tests. Pure functions, directly loadable via node --test.
  */
+import { t } from "../../i18n/index.ts"
 export type TaskStatus = "pending" | "in_progress" | "completed"
 
 export type TaskListItem = {
@@ -12,7 +13,7 @@ export type TaskListItem = {
   activeForm?: string
 }
 
-/** 全部完成后临时展开的时长：够看清收尾，又不长期占输入区高度。 */
+/** How long the list stays temporarily expanded after all tasks complete: long enough to see the wrap-up without keeping composer height occupied. */
 export const TASK_LIST_AUTO_COLLAPSE_MS = 1500
 
 const TASK_STATUSES: readonly TaskStatus[] = ["pending", "in_progress", "completed"]
@@ -22,11 +23,11 @@ function isTaskStatus(value: unknown): value is TaskStatus {
 }
 
 /**
- * 解析 task_list_state 事件载荷。
- *  - `tasks` 不是数组：返回 null（忽略这一帧，保留当前状态）；
- *  - `tasks: []`：返回空数组（契约里的“清空”语义）；
- *  - 单条缺 id/content/status 或状态非法：跳过该条，不补默认值；
- *  - 非空数组一条都认不出：返回 null（坏帧），不清空当前清单。
+ * Parse a `task_list_state` event payload.
+ *  - `tasks` is not an array: return null (ignore this frame and keep current state);
+ *  - `tasks: []`: return an empty array (contract "clear" semantics);
+ *  - item missing id/content/status or invalid status: skip it without filling defaults;
+ *  - non-empty array with zero valid items: return null (bad frame) instead of clearing the list.
  */
 export function parseTaskListEvent(event: unknown): TaskListItem[] | null {
   if (!event || typeof event !== "object") return null
@@ -45,11 +46,11 @@ export function parseTaskListEvent(event: unknown): TaskListItem[] | null {
     const activeForm = typeof row.activeForm === "string" ? row.activeForm.trim() : ""
     tasks.push(activeForm ? { id, content, status, activeForm } : { id, content, status })
   }
-  // 非空数组却一条都认不出：当坏帧忽略，不能用一次解析失败把现有清单清空。
+  // Non-empty array with zero recognized items: treat as a bad frame so a parse failure never clears the existing list.
   return raw.length && !tasks.length ? null : tasks
 }
 
-/** 事件归约：合法帧替换，非法帧原样保留，空数组清空。 */
+/** Event reducer: valid frame replaces, invalid frame preserves current state, empty array clears. */
 export function taskListAfterEvent(current: TaskListItem[], event: unknown): TaskListItem[] {
   return parseTaskListEvent(event) ?? current
 }
@@ -63,8 +64,8 @@ export type TaskSummary = {
 }
 
 /**
- * 当前项：优先 in_progress（有 activeForm 用 activeForm），没有进行项就指向第一条待办；
- * 全部完成时显示“全部完成”。计数只数 true 的 completed，不把进行项算作完成。
+ * Current item: prefer in_progress (use activeForm if present), otherwise the first pending item;
+ * when all are done, show "All done". Count only true completed items, never in_progress.
  */
 export function summarizeTasks(tasks: readonly TaskListItem[]): TaskSummary {
   let completed = 0
@@ -79,7 +80,7 @@ export function summarizeTasks(tasks: readonly TaskListItem[]): TaskSummary {
   const allComplete = total > 0 && completed === total
   const current = active ?? firstPending
   const currentLabel = allComplete
-    ? "全部完成"
+    ? t("All done")
     : current
       ? current.status === "in_progress"
         ? current.activeForm || current.content

@@ -1,134 +1,128 @@
 /**
- * 注意力聚合（P3-6 / 第 2 轮 R2-4）：把"需要用户处理"的信号聚成一份待处理清单。
+ * Attention aggregation (P3-6 / round 2 R2-4): collects signals requiring user action into one pending list.
  *
- * 分工（同源不同面，不另立第二套计数）：
- *  - 标题 / favicon 角标（chat/composer/faviconBadge）与完成提示音（sound）消费的是
- *    relay.turnEnd 这个瞬时信号：只管当前房间、只在页面不在场时出声 / 上标；
- *  - Toast（notices）是瞬时消息面，来了又走——它自己就是一个呈现面，不进清单，
- *    免得同一件事在两个地方各挂一份；
- *  - 本模块是"待处理清单"：只收还挂着没处理完的状态（未决 dialog、别房回合结果、
- *    选中设备掉线）。纯派生、无自有状态：信号消失，条目自动不在清单里。
+ * Separation of concerns (same source, different surfaces; no duplicate counters):
+ *  - Title / favicon badge (chat/composer/faviconBadge) and completion sound consume the transient
+ *    relay.turnEnd signal: active room only, only fires while the page is away;
+ *  - Toast (notices) is a transient message surface that comes and goes on its own, excluded from the list
+ *    so one event isn't listed in two places;
+ *  - This module is the pending list: only unresolved states (open dialogs, other-room turn results,
+ *    selected device offline). Purely derived with no internal state: once a signal clears, the item drops out.
  *
- * 数据只消费 useRelay 已经暴露的状态切片（dialogs / uiPrompt / turnEnd /
- * roomTurnEnds / rooms / selectedDevice），不新增轮询。跨房回合结果有两个
- * 同源信号：当前房的 turnEnd（与角标 / 提示音同一个信号源）与
- * roomTurnEnds——useRelay 用本文件末尾的 RoomTurnTracker 在帧被房间过滤丢弃
- * 之前，从 room_list 的各房 busy 边沿与别房事件帧里记下的 per-room 落定记录
- * （B-1 补链：否则别房帧整帧被丢、turnEnd 又只由当前房产生，别房 done/error
- * 在真实链路里永远到不了这里）。追踪器是纯内存的实时边沿引擎，刷新即失；
- * 第 3 轮 R3-1 起另有 relay 回合摘要作恢复通道：room_list 条目的 lastTurnEnd
- * 与 room_attention 帧经本文件末尾的 seedRoomTurnEnds 种回追踪器（只补空缺、
- * 先到为准），刷新/重连后别房落定条目得以恢复。
+ * Reads only existing useRelay slices (dialogs / uiPrompt / turnEnd / roomTurnEnds / rooms / selectedDevice)
+ * with no extra polling. Cross-room turn results share two sources: current-room turnEnd and roomTurnEnds
+ * (populated by RoomTurnTracker below before room filtering drops frames, from room_list busy edges and
+ * other-room event frames; B-1 fix). The tracker is in-memory and clears on reload; since R3-1, relay turn
+ * summaries (room_list lastTurnEnd and room_attention frames) seed it via seedRoomTurnEnds (fill gaps /
+ * earliest wins), restoring settled entries after reload/reconnect.
  *
- * 本文件全部是纯函数：输入状态快照 → 条目列表。UI 只渲染，点击只做导航
- * （selectRoom / selectDevice），导航本身就是"已处理"的表达：done / error 条目
- * 只对非当前房间生成（P3-6 口径"当前房间的变化不产生未读"），切进房间即消失；
- * waiting 条目随 dialog_close 收缩 dialogs 自动消失；设备条目随设备恢复在线消失。
+ * Pure functions only: state snapshot -> item list. UI only renders and navigates (selectRoom / selectDevice);
+ * navigation itself expresses "handled" (done/error only appear for non-current rooms per P3-6, waiting clears on
+ * dialog_close, device-offline clears on reconnect).
  */
-// test/*.test.mjs 用 node 直接跑 .ts 源文件，相对导入必须带扩展名
+// test/*.test.mjs runs .ts files directly under Node, so relative imports need extensions
 import { roomDeviceId, type Device, type RoomInfo } from "./devices.ts"
 import { sessionTitleOf } from "./titleText.ts"
 import type { InboxEntry } from "./inbox.ts"
+import { t, tpl } from "../i18n/index.ts"
 
-/** 未决 dialog 的最小形状（与 PromptWaiting 的 DialogCard 结构兼容，只取聚合用到的字段）。 */
+/** Minimal unresolved dialog shape (compatible with PromptWaiting DialogCard). */
 export type AttentionDialog = {
   dialogId: string
   kind: string
   title?: string
   startedAt: number
-  /** O2 应答面：true = 这个网页能直接答；false / 缺失 = 只能在电脑上答（旧 relay / 未接管）。 */
+  /** O2 answer surface: true = answerable here; false/missing = computer only (legacy relay / observer). */
   answerable?: boolean
 }
 
-/** 旧 ui_prompt 等待信号的最小形状（与 useRelay 的 uiPrompt 结构兼容）。 */
+/** Minimal legacy ui_prompt waiting signal shape (compatible with useRelay uiPrompt). */
 export type AttentionUiPrompt = { kind: string; title: string; startedAt: number }
 
-/** 回合结束信号的最小形状（与 useRelay 的 TurnEnd 结构兼容，与角标 / 提示音同源）。 */
+/** Minimal turn-end signal shape (compatible with useRelay TurnEnd; shared with badge / sound). */
 export type AttentionTurnEnd = { seq: number; at: number; roomId: string; error: boolean }
 
 export type AttentionSnapshot = {
-  /** 当前打开的房间 id；未选会话时为 "" */
+  /** Currently open room id; "" when no session is selected */
   currentRoomId: string
-  /** 房间名册（relay.rooms）：条目标题与设备归属的来源 */
+  /** Room roster (relay.rooms): source for titles and owning devices */
   rooms: readonly RoomInfo[]
-  /** 当前房间的未决 dialog（relay.dialogs）；关掉一个就少一个 */
+  /** Unresolved dialogs in the current room (relay.dialogs) */
   dialogs: readonly AttentionDialog[]
-  /** 旧等待信号（relay.uiPrompt）；dialogs 非空时与 dialog 条目是同一件事，不再单独成条 */
+  /** Legacy waiting signal (relay.uiPrompt); skipped when dialogs is non-empty to avoid double counting */
   uiPrompt: AttentionUiPrompt | null
-  /** 最近一次回合结束（relay.turnEnd）；只对非当前房间成条 */
+  /** Latest turn end (relay.turnEnd); only produces entries for non-current rooms */
   turnEnd: AttentionTurnEnd | null
-  /** 别房回合结束记录（relay.roomTurnEnds，per-room 边沿追踪的落定结果）；只对非当前房间成条 */
+  /** Other-room turn ends (relay.roomTurnEnds from per-room edge tracking); only non-current rooms */
   roomTurnEnds?: readonly AttentionTurnEnd[]
   /**
-   * 收件箱账本切片（设计 D §1，relay.inbox）：给了就以账本为别房 waiting 的唯一来源
-   * （取代 1b 的 room.waiting 摘要拼装）；turn 条目不在这里成条——它们经 useRelay 的
-   * inboxTurnSeedsOf 种回 RoomTurnTracker 后走第 3 段同一出口，保证计数恒等。
-   * 缺省（旧 relay / 未声明 room.inbox）时 1b 走原摘要路径，行为与账本落地前一致。
+   * Inbox ledger slice (design D §1, relay.inbox): when present, serves as the sole source for other-room waiting entries
+   * (replacing 1b room.waiting summaries). Turn entries don't emit directly here - useRelay seeds them into RoomTurnTracker
+   * via inboxTurnSeedsOf so counts stay identical. Falls back to room.waiting on legacy relays lacking room.inbox.
    */
   inbox?: readonly InboxEntry[]
-  /** 选中设备（relay.selectedDevice）；未连接时成一条设备待处理 */
+  /** Selected device (relay.selectedDevice); emits a device-offline item when disconnected */
   selectedDevice: Pick<Device, "id" | "name" | "online"> | null
 }
 
 export type AttentionKind = "waiting" | "error" | "done" | "device-offline"
 
 export type AttentionItem = {
-  /** 稳定键：同一信号源永远同一个键（dialog:<id> / prompt:<roomId> / turn:<roomId>:<seq> / device:<id>） */
+  /** Stable key per signal source: dialog:<id> / prompt:<roomId> / turn:<roomId>:<seq> / device:<id> */
   key: string
   kind: AttentionKind
-  /** 点击跳转的目标房间；没有房间归属时为 "" */
+  /** Navigation target room id; "" if none */
   roomId: string
-  /** 归属设备（房间的 deviceId 或掉线设备本身）；未知时为 null */
+  /** Owning device id (room's deviceId or offline device itself); null if unknown */
   deviceId: string | null
-  /** dialog 条目带 dialogId，供定位对应卡片；其余为 null */
+  /** Dialog id for locating the card on dialog items; null otherwise */
   dialogId: string | null
-  /** 一行标题：会话名或设备名 */
+  /** Single-line title: session name or device name */
   title: string
-  /** 一行说明：等什么 / 出了什么事 */
+  /** Single-line description: what's waiting or what happened */
   detail: string
-  /** 信号时刻：同级排序（先来先排）与相对时间展示用；设备条目没有时刻语义，恒 0 */
+  /** Signal timestamp for FIFO tie-breaking and relative time; always 0 for device items */
   at: number
   /**
-   * P9 A：这个网页能不能直接答这条 waiting（其它房间的 room.dialogs 摘要按 relay 的
-   * dialog.respond cap 给）。false = 只能在电脑上答；缺失 = 旧 relay / 无应答面信息。
+   * P9 A: whether this web client can answer this waiting item directly (from relay dialog.respond cap).
+   * false = computer only; absent = legacy relay / no answerability info.
    */
   answerable?: boolean
 }
 
-/** 清单排序：等应答的最急，其次出错、设备掉线，最后完成未读；同级按信号时刻先后。 */
+/** Sort priority: waiting > error > device-offline > done-unread; ties break chronologically. */
 const KIND_PRIORITY: Record<AttentionKind, number> = { waiting: 0, error: 1, "device-offline": 2, done: 3 }
 
-/** 会话标题：同一出口 sessionTitleOf（会话名 → 首条消息 → 工作区名）；没有房间时写「会话」。 */
+/** Room title via shared sessionTitleOf (name -> first message -> workspace), or "Sessions" when missing. */
 export function attentionRoomTitle(room: RoomInfo | null | undefined): string {
-  return room ? sessionTitleOf(room) : "会话"
+  return room ? sessionTitleOf(room) : t("Sessions")
 }
 
-/** dialog 没有标题时的等待文案（按种类给一句人话；未知种类回落通用句）。 */
+/** Waiting text when a dialog has no title (human-readable by kind, generic fallback). */
 function dialogWaitingText(kind: string): string {
   switch (kind) {
     case "select":
-      return "等你选择"
+      return t("Waiting for your selection")
     case "multiselect":
-      return "等你多选"
+      return t("Waiting for you to select multiple")
     case "confirm":
-      return "等你确认"
+      return t("Waiting for your confirmation")
     case "input":
     case "editor":
-      return "等你输入"
+      return t("Waiting for your input")
     default:
-      return "有弹窗等你回答"
+      return t("A popup is waiting for your response")
   }
 }
 
-/** 状态快照 → 待处理清单。这是全 UI 唯一的注意力派生出口，计数只数它的长度。 */
+/** Snapshot -> pending list. Sole attention derivation across the UI; counts only read its length. */
 export function attentionItemsOf(snapshot: AttentionSnapshot): AttentionItem[] {
   const items: AttentionItem[] = []
   const roomsById = new Map(snapshot.rooms.map((room) => [room.id, room]))
   const currentRoom = snapshot.currentRoomId ? roomsById.get(snapshot.currentRoomId) : undefined
   const currentDeviceId = currentRoom?.deviceId ?? snapshot.selectedDevice?.id ?? null
 
-  // 1) 未决 dialog（当前房间，O1 多槽）：一个 dialog 一条；dialog_close 后 dialogs
-  //    收缩，条目自动消失（任意 reason 关闭都一样，归约层只留未决的）。
+  // 1) Unresolved dialogs (current room, O1 multi-slot): one entry per dialog; shrinks automatically on dialog_close.
   for (const dialog of snapshot.dialogs) {
     if (!dialog.dialogId) continue
     items.push({
@@ -140,14 +134,13 @@ export function attentionItemsOf(snapshot: AttentionSnapshot): AttentionItem[] {
       deviceId: currentDeviceId,
       dialogId: dialog.dialogId,
       title: attentionRoomTitle(currentRoom),
-      detail: dialog.title ? `等你回答：${dialog.title}` : dialogWaitingText(dialog.kind),
+      detail: dialog.title ? tpl`Waiting for your response: ${dialog.title}` : dialogWaitingText(dialog.kind),
       at: dialog.startedAt,
       ...(typeof dialog.answerable === "boolean" ? { answerable: dialog.answerable } : {}),
     })
   }
 
-  // 2) 旧 ui_prompt 等待信号：只在没有 dialog 条目时兜底——两者说的是同一件
-  //    "本机有弹窗在等"，双计会把一件待处理显示成两件。
+  // 2) Legacy ui_prompt signal: fallback only when dialogs is empty so the same popup isn't double-counted.
   if (snapshot.dialogs.length === 0 && snapshot.uiPrompt && snapshot.currentRoomId) {
     items.push({
       key: `prompt:${snapshot.currentRoomId}`,
@@ -156,16 +149,14 @@ export function attentionItemsOf(snapshot: AttentionSnapshot): AttentionItem[] {
       deviceId: currentDeviceId,
       dialogId: null,
       title: attentionRoomTitle(currentRoom),
-      detail: snapshot.uiPrompt.title || "有弹窗等你回答",
+      detail: snapshot.uiPrompt.title || t("A popup is waiting for your response"),
       at: snapshot.uiPrompt.startedAt,
     })
   }
 
-  // 1b) 其它房间的未决 dialog。当前房间只用实时的 dialogs，避免同一件事被实时面和
-  //     摘要/账本面各记一次（与第 2 步 uiPrompt 去重同一条纪律）。
-  //     设计 D §1 起：快照带 inbox 切片时，别房 waiting 只从账本取（账本是 relay 侧唯一
-  //     事实源，跨刷新/重启都在）；当前房的账本条目跳过（实时 dialogs 已成条，硬规则）。
-  //     无切片（旧 relay）回落 P9 A 的 room.waiting 摘要拼装，行为与账本落地前一致。
+  // 1b) Unresolved dialogs in other rooms. The current room uses live dialogs only to avoid double counting.
+  //     Design D §1: when snapshot.inbox is provided, read other-room waiting solely from the ledger (persists across reloads);
+  //     otherwise fall back to P9 A room.waiting summaries for legacy relays.
   const seen = new Set(items.map((item) => item.key))
   if (snapshot.inbox !== undefined) {
     for (const entry of snapshot.inbox) {
@@ -197,7 +188,7 @@ export function attentionItemsOf(snapshot: AttentionSnapshot): AttentionItem[] {
           deviceId,
           dialogId: null,
           title: attentionRoomTitle(room),
-          detail: entry.title || "有弹窗等你回答",
+          detail: entry.title || t("A popup is waiting for your response"),
           at: entry.at,
           answerable: false,
         })
@@ -217,12 +208,12 @@ export function attentionItemsOf(snapshot: AttentionSnapshot): AttentionItem[] {
         deviceId,
         dialogId: waiting.dialogId,
         title: attentionRoomTitle(room),
-        detail: waiting.title || "有弹窗等你回答",
+        detail: waiting.title || t("A popup is waiting for your response"),
         at: waiting.startedAt,
         answerable: waiting.answerable === true,
       })
     }
-    // 旧的单槽 ui_prompt 兜底只在 waiting 为空时有意义（协议字段规则）。
+    // Legacy single-slot ui_prompt fallback only applies when waiting is empty (protocol rule).
     if (!(room.waiting?.length) && room.waitingPrompt) {
       items.push({
         key: `prompt:${room.id}`,
@@ -231,19 +222,16 @@ export function attentionItemsOf(snapshot: AttentionSnapshot): AttentionItem[] {
         deviceId,
         dialogId: null,
         title: attentionRoomTitle(room),
-        detail: room.waitingPrompt.title || "有弹窗等你回答",
+        detail: room.waitingPrompt.title || t("A popup is waiting for your response"),
         at: room.waitingPrompt.at,
         answerable: false,
       })
     }
   }
 
-  // 3) 别房回合结果：当前房间不产生未读（回合就在眼前，P3-6 口径）；切进目标
-  //    房间后 roomId 与 currentRoomId 相同，条目自动消失——"进房即清"在这里是
-  //    纯派生的等价式（归约层进房时另有 forgetRoomTurnEnd 防离开后旧记录复活）。
-  //    两个来源按房间合并：per-room 边沿记录 roomTurnEnds 是别房的主来源；
-  //    turnEnd 与角标 / 提示音同源、只由当前房产生，落到这里时至多是同房残留，
-  //    同房冲突时以它为准（它带当前房的权威错误判定）。
+  // 3) Other-room turn results: current room never creates unread items (P3-6); entering a room drops its entry
+  //    (reducer also calls forgetRoomTurnEnd so stale records can't resurrect on leave).
+  //    Merge roomTurnEnds (primary source for other rooms) with turnEnd (authoritative for current-room edge).
   const otherEnds = new Map<string, AttentionTurnEnd>()
   for (const end of snapshot.roomTurnEnds ?? []) {
     if (end && end.roomId) otherEnds.set(end.roomId, end)
@@ -259,14 +247,13 @@ export function attentionItemsOf(snapshot: AttentionSnapshot): AttentionItem[] {
       deviceId: room?.deviceId ?? null,
       dialogId: null,
       title: attentionRoomTitle(room),
-      detail: end.error ? "回合出错了，还没看" : "回合已完成，还没看",
+      detail: end.error ? t("Turn errored, not yet viewed") : t("Turn completed, not yet viewed"),
       at: end.at,
     })
   }
 
-  // 4) 选中设备掉线：整台设备失联，要回电脑打开 attach 才恢复，属于"需要用户
-  //    动手"的待处理；恢复在线即自动消失。会话个体的结束不进清单——那是常态
-  //    （侧栏状态点与状态文案已呈现），进清单会把正常结束误报成待处理。
+  // 4) Selected device offline: requires reopening attach on the computer; clears automatically on reconnect.
+  //    Individual session exits are normal state (shown in sidebar dots/labels) and don't enter this list.
   const device = snapshot.selectedDevice
   if (device && !device.online) {
     items.push({
@@ -275,8 +262,8 @@ export function attentionItemsOf(snapshot: AttentionSnapshot): AttentionItem[] {
       roomId: snapshot.currentRoomId,
       deviceId: device.id,
       dialogId: null,
-      title: device.name || "设备",
-      detail: "设备未连接，回电脑打开 attach 后恢复",
+      title: device.name || t("Device"),
+      detail: t("Device is disconnected; reopen attach on the computer to resume"),
       at: 0,
     })
   }
@@ -286,20 +273,20 @@ export function attentionItemsOf(snapshot: AttentionSnapshot): AttentionItem[] {
   )
 }
 
-/** 待处理总数：计数只此一个出口（清单长度），任何表面都不要再自算一份。 */
+/** Total pending count: single export (list length) so no surface computes its own. */
 export function attentionCountOf(items: readonly AttentionItem[]): number {
   return items.length
 }
 
 /**
- * 等你回答的条数（P9 修复线 W，review-1 P2-2）：标签页标题「? 」与 favicon 蓝色问号圈的输入。
- * 与清单同一派生出口（attentionItemsOf），含当前房 dialog、别房 waiting / waitingPrompt。
+ * Waiting-for-you count (P9 fix lane W, review-1 P2-2): input for tab title "? " and favicon blue question-mark badge.
+ * Shares the same derivation as the list (attentionItemsOf), covering current-room dialogs and other-room waiting/waitingPrompt.
  */
 export function attentionWaitingCountOf(items: readonly AttentionItem[]): number {
   return items.filter((item) => item.kind === "waiting").length
 }
 
-/** 按设备聚合待处理数（通用口径 helper）；deviceId 未知的条目不计入任何设备。呈现层计数统一走 attentionCountOf（B-3）。 */
+/** Aggregate pending count per device (items with unknown deviceId are excluded). UI totals use attentionCountOf (B-3). */
 export function attentionCountByDevice(items: readonly AttentionItem[]): Map<string, number> {
   const counts = new Map<string, number>()
   for (const item of items) {
@@ -310,38 +297,30 @@ export function attentionCountByDevice(items: readonly AttentionItem[]): Map<str
 }
 
 /**
- * 某房间最要紧的一条（侧栏会话行状态点用）：清单已按优先级排序，取首个命中即可。
- * 设备掉线条目不落行（它的 roomId 只是顺带指向当前房，设备状态在分组头呈现）。
+ * Most urgent item for a room (sidebar session row status dot): list is already priority-sorted, so take the first hit.
+ * Excludes device-offline items (their roomId only points to the active room; device status renders in group headers).
  */
 export function attentionForRoom(items: readonly AttentionItem[], roomId: string): AttentionItem | null {
   if (!roomId) return null
   return items.find((item) => item.roomId === roomId && item.kind !== "device-offline") ?? null
 }
 
-/* ── 别房回合边沿追踪（B-1 补链） ──────────────────────────────────────────
- * 别房回合结束在真实链路里原本无路可走：别房事件帧在 useRelay 的房间过滤处
- * 整帧丢弃，turnEnd 又只由当前房的 finishTurn 产生。本追踪器由 useRelay 在
- * 帧被丢弃之前喂养，信号只有两个，都不需要新协议帧：
- *  - room_list 的各房 busy 边沿（侧栏本来就靠它显示别房运行点， relay 在
- *    busy 变化时会广播新名册）：busy true→false 即一回合落定；
- *  - 别房 room_event 帧（若到达）：agent_start 记升沿、message_end 的终局
- *    stopReason / message_update 的 error 先行记下错误，agent_settled 记落沿。
- * 落定记录只进 ends 表；错误判定与当前房同口径（终局 error / errorMessage /
- * 流错误算 error；aborted 是本机主动中断，不算完成、不产记录）。
- * 记录生命周期：新回合开始（升沿）作废旧记录；进房（subscribe）由归约层
- * forgetRoomTurnEnd 清掉，防离开后复活；房间下线不伪造完成、连记录一并撤；
- * 纯内存——刷新即失这一条自第 3 轮 R3-1 起由 relay 回合摘要收口：刷新后
- * useRelay 拿 room_list / room_attention 的摘要经 seedRoomTurnEnds 把落定
- * 记录种回来（见文件末尾种子一节），R2-4 申报的"刷新不恢复"边界正式关闭。
+/* ── Other-room turn edge tracking (B-1 fix) ────────────────────────────────
+ * Other-room frames are normally dropped by useRelay's room filter, so turnEnd only fires for the active room.
+ * useRelay feeds this tracker before filtering, using two existing signals (no new protocol frames):
+ *  - room_list busy edges (relay broadcasts on busy changes): true -> false settles a turn;
+ *  - other-room room_event frames (when received): agent_start rises, message_end/message_update record error, agent_settled settles.
+ * Aborted turns produce no entry. New turns clear stale records; entering a room clears via forgetRoomTurnEnd;
+ * offline rooms drop baselines and records. Since R3-1, relay turn summaries (seedRoomTurnEnds) restore state after reload.
  */
 export type RoomTurnTracker = {
-  /** 各房最近一次观察到的 busy（边沿基准）；从没见过的房间不在表里 */
+  /** Last observed busy state per room (edge baseline); unseen rooms are absent */
   busy: ReadonlyMap<string, boolean>
-  /** 正在跑的回合里先行观察到的错误（等落沿时并入记录） */
+  /** Errors seen during an active turn (merged when settling) */
   errored: ReadonlySet<string>
-  /** 正在跑的回合被中断（落沿不产记录） */
+  /** Active turns marked aborted (no entry emitted on settle) */
   aborted: ReadonlySet<string>
-  /** 已落定的别房回合结束记录（roomId → 记录） */
+  /** Settled other-room turn records (roomId -> entry) */
   ends: ReadonlyMap<string, AttentionTurnEnd>
   seq: number
 }
@@ -358,7 +337,7 @@ export function emptyRoomTurnTracker(): RoomTurnTracker {
   return { busy: new Map(), errored: new Set(), aborted: new Set(), ends: new Map(), seq: 0 }
 }
 
-/** 追踪器当前的落定记录列表（喂 AttentionSnapshot.roomTurnEnds 用）。 */
+/** List of settled records from the tracker (feeds AttentionSnapshot.roomTurnEnds). */
 export function roomTurnEndsOf(tracker: RoomTurnTracker): AttentionTurnEnd[] {
   return [...tracker.ends.values()]
 }
@@ -373,7 +352,7 @@ function draftOf(tracker: RoomTurnTracker): RoomTurnDraft {
   }
 }
 
-/** 升沿：新回合开始——旧落定记录与上一回合的错误/中断标记一并作废。 */
+/** Rising edge: new turn begins - drop stale settled record and previous error/abort flags. */
 function rise(draft: RoomTurnDraft, roomId: string) {
   draft.busy.set(roomId, true)
   draft.errored.delete(roomId)
@@ -381,7 +360,7 @@ function rise(draft: RoomTurnDraft, roomId: string) {
   draft.ends.delete(roomId)
 }
 
-/** 落沿：一回合结束——当前房的回合不归这里管（finishTurn/turnEnd 负责），中断不产记录。 */
+/** Falling edge: turn settles - skip current room (handled by finishTurn/turnEnd) and aborted turns. */
 function settle(draft: RoomTurnDraft, roomId: string, currentRoomId: string, now: number) {
   draft.busy.set(roomId, false)
   const error = draft.errored.has(roomId)
@@ -394,9 +373,8 @@ function settle(draft: RoomTurnDraft, roomId: string, currentRoomId: string, now
 }
 
 /**
- * 喂一份新的房间名册（room_list / auth_result 的全量列表）：逐房比对 busy 边沿。
- * 第一次见到的房间只立基准、不伪造边沿（"刚打开页面时它就是闲的"不等于"刚跑完")；
- * 名册里消失的房间连基准与记录一并清掉。
+ * Feed a full room roster (room_list / auth_result) and diff busy edges per room.
+ * First-seen rooms only set a baseline (no synthetic edge); vanished rooms drop baseline and records.
  */
 export function trackRoomListEdges(
   tracker: RoomTurnTracker,
@@ -412,7 +390,7 @@ export function trackRoomListEdges(
     const prev = draft.busy.get(room.id)
     if (prev === undefined) draft.busy.set(room.id, room.busy)
     else if (prev && !room.busy) {
-      // relay 说这一轮是用户停止的：与 aborted 同口径，落沿不产记录
+      // relay marked this turn stopped by user: treat like aborted (no entry on settle)
       if (room.turnStopped === true) draft.aborted.add(room.id)
       settle(draft, room.id, currentRoomId, now)
     } else if (!prev && room.busy) rise(draft, room.id)
@@ -427,18 +405,18 @@ export function trackRoomListEdges(
   return draft
 }
 
-/** 别房事件帧的最小形状（与 useRelay 的 room_event.event 兼容，只取边沿判定用到的字段）。 */
+/** Minimal shape for an other-room event frame (compatible with useRelay room_event.event). */
 export type RoomTurnEvent = {
   type?: string
   message?: { role?: string; stopReason?: string; errorMessage?: string }
   assistantMessageEvent?: { type?: string }
-  /** 新扩展在用户停止后给这一轮的收尾事件打的标（另有一帧 turn_stopped 先到） */
+  /** Marker set by newer extensions on the closing event after user stop (preceded by turn_stopped) */
   stopped?: boolean
 }
 
 /**
- * 喂一帧别房事件（useRelay 在房间过滤丢弃整帧之前调用）：只记边沿与错误，
- * 不消费内容。当前房的事件不走这里（调用方已按 roomId 分流）。
+ * Feed one other-room event frame (called before useRelay's room filter drops it): tracks edges and errors only.
+ * Current-room events never pass through here.
  */
 export function trackRoomEventEdge(
   tracker: RoomTurnTracker,
@@ -448,7 +426,7 @@ export function trackRoomEventEdge(
   now = Date.now(),
 ): RoomTurnTracker {
   if (!roomId || roomId === currentRoomId || !event || typeof event !== "object") return tracker
-  // 停止信号：之后的余波（再起一个 turn、以 error 收尾）都不算，落沿按中断处理
+  // Stop signal: trailing follow-up turns / error endings don't count; settle as aborted
   if ((event.type === "turn_stopped" || event.stopped === true) && !tracker.aborted.has(roomId)) {
     const draft = draftOf(tracker)
     draft.aborted.add(roomId)
@@ -498,7 +476,7 @@ export function trackRoomEventEdge(
   }
 }
 
-/** 房间下线：不伪造完成（下线不是跑完），基准落回 false、未决标记与旧记录一并撤掉。 */
+/** Room went offline: do not fabricate completion; reset baseline and drop pending flags/records. */
 export function trackRoomOfflineEdge(tracker: RoomTurnTracker, roomId: string): RoomTurnTracker {
   if (!roomId) return tracker
   if (tracker.busy.get(roomId) === undefined && !tracker.ends.has(roomId) && !tracker.errored.has(roomId) && !tracker.aborted.has(roomId)) {
@@ -512,7 +490,7 @@ export function trackRoomOfflineEdge(tracker: RoomTurnTracker, roomId: string): 
   return draft
 }
 
-/** 进房即清：用户已经走进这个房间，它的"还没看"记录没有存在意义（防离开后复活）。 */
+/** Clear on enter: once the user enters the room, drop its unread record so it won't resurrect on leave. */
 export function forgetRoomTurnEnd(tracker: RoomTurnTracker, roomId: string): RoomTurnTracker {
   if (!roomId || !tracker.ends.has(roomId)) return tracker
   const draft = draftOf(tracker)
@@ -520,25 +498,18 @@ export function forgetRoomTurnEnd(tracker: RoomTurnTracker, roomId: string): Roo
   return draft
 }
 
-/* ── relay 回合摘要种子（R3-1 恢复通道） ────────────────────────────────────
- * 追踪器只记"在场时"的边沿；页面刷新/重连后它一片空白，别房在离场期间落定
- * 的回合无从补记。relay 侧按房维护同一份落定摘要（lastTurnEnd，随 room_list
- * 条目下发、变化时另有 room_attention 帧广播），useRelay 在名册归约与帧到达
- * 时把摘要经这里种回追踪器。合并规则（UI·relay 中-3 修正「先到为准」）：
- *  - 按 roomId 与既有记录合并，**按时刻比新旧**：同一回合经实时边沿与种子两路
- *    到达时保留先到者（at 相同不翻案）；种子时刻更晚（断线期间同一房又跑完一
- *    回合）时覆盖旧记录——否则新回合的出错会被旧的「已完成」永久盖住；
- *  - 追踪器为空（刚刷新）时种子直接落定——这正是恢复的主场景；
- *  - 当前房间不种：与 settle 的当前房口径一致（身处该房不算"还没看"，也防
- *    离开该房后陈旧种子复活成条）；
- *  - 摘要被清（进房已读 / 新回合活动）的传播不走种子：清理由 relay 广播的
- *    room_attention{null} 经 forgetRoomTurnEnd 落地、本地进房同路，名册种子
- *    里缺席只是"无可种"，不作删除依据（名册可能比追踪器旧一拍）。 */
+/* ── relay turn-summary seeds (R3-1 recovery channel) ────────────────────────
+ * The tracker only observes live edges; relay maintains lastTurnEnd per room (sent in room_list and room_attention)
+ * so useRelay can seed missed turns back after reload/reconnect. Merge rule (UI relay M-3, timestamp wins):
+ *  - Compare timestamps per roomId: keep existing record on ties (first arrival wins), overwrite only if seed is newer;
+ *  - Empty tracker (fresh reload) accepts seeds directly;
+ *  - Skip currentRoomId (matches settle semantics);
+ *  - Clears arrive via room_attention{null} -> forgetRoomTurnEnd; absence from roster is not treated as deletion. */
 
-/** relay 回合摘要种子的最小形状（room_list 条目 lastTurnEnd / room_attention 帧的载荷）。 */
+/** Minimal shape for a relay turn-summary seed (room_list lastTurnEnd / room_attention payload). */
 export type RoomTurnSeed = { roomId: string; kind: "done" | "error"; at: number }
 
-/** 一条原始摘要的清洗：kind 只认 done/error；at 不是有限数时记 0（relay 恒发真实时刻，0 只兜坏帧）。 */
+/** Sanitize a raw summary: kind must be done/error; non-finite `at` falls back to 0. */
 function cleanSeed(roomId: unknown, rec: unknown): RoomTurnSeed | null {
   if (typeof roomId !== "string" || !roomId || !rec || typeof rec !== "object") return null
   const kind = (rec as { kind?: unknown }).kind
@@ -548,8 +519,8 @@ function cleanSeed(roomId: unknown, rec: unknown): RoomTurnSeed | null {
 }
 
 /**
- * 从 room_list 的原始房间条目里提炼种子（条目形状 {id, lastTurnEnd}）。
- * 旧 relay 无 lastTurnEnd 字段时返回空数组——行为退回第 2 轮的纯边沿记账。
+ * Extract seeds from raw room_list entries ({id, lastTurnEnd}).
+ * Returns [] for legacy relays without lastTurnEnd (pure edge tracking).
  */
 export function roomTurnSeedsOf(rawRooms: unknown): RoomTurnSeed[] {
   if (!Array.isArray(rawRooms)) return []
@@ -562,7 +533,7 @@ export function roomTurnSeedsOf(rawRooms: unknown): RoomTurnSeed[] {
   return seeds
 }
 
-/** 单帧 room_attention 的载荷提炼：lastTurnEnd 为 null 是"已清"信号（种子为空、由调用方走 forget 路径）；形状不合法返回 null 表示整帧不认。 */
+/** Extract payload from a room_attention frame: lastTurnEnd === null signals clear (seed: null); invalid shape returns null. */
 export function roomAttentionSeedOf(roomId: unknown, lastTurnEnd: unknown): { roomId: string; seed: RoomTurnSeed | null } | null {
   if (typeof roomId !== "string" || !roomId) return null
   if (lastTurnEnd === null) return { roomId, seed: null }
@@ -571,8 +542,8 @@ export function roomAttentionSeedOf(roomId: unknown, lastTurnEnd: unknown): { ro
 }
 
 /**
- * 把一批种子并入追踪器：按 roomId 合并、**按时刻比新旧**（种子更晚时覆盖旧记录；相同或更旧不翻案），
- * 当前房跳过；一条都没改到追踪器时原样返回入参（引用不变，归约层不会无谓触发渲染）。
+ * Merge seeds into tracker by roomId using timestamps (strictly newer seed overwrites; ties/older skipped).
+ * Skips currentRoomId; returns the exact input reference when unchanged to avoid needless rerenders.
  */
 export function seedRoomTurnEnds(
   tracker: RoomTurnTracker,
@@ -584,7 +555,7 @@ export function seedRoomTurnEnds(
     if (!seed || !seed.roomId || seed.roomId === currentRoomId) continue
     if (seed.kind !== "done" && seed.kind !== "error") continue
     const prev = (draft ?? tracker).ends.get(seed.roomId)
-    // 先到者/相同时刻胜出；只有 relay 明确给了更晚的落定时刻才覆盖（断线期间的第二回合）。
+    // First arrival / equal timestamp wins; overwrite only when relay provides a strictly newer settle time.
     if (prev && prev.at >= seed.at) continue
     if (!draft) draft = draftOf(tracker)
     draft.seq += 1

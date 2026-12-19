@@ -1,11 +1,11 @@
 /**
- * 桌面壳的纯展示逻辑（不依赖 React / DOM），供 Sidebar / TopBar / 单测共用。
+ * Pure display logic for the desktop shell (no React / DOM), shared by Sidebar / TopBar / tests.
  *
- * 数据原则：只读 relay 真实字段。ListedSession 没有“最后一条消息预览”，
- * 所以副标题只显示 cwd；没有 updatedAt 时再回落到房间的 lastActivity，
- * 两者都没有就留空，绝不编造时间或预览。
+ * Data discipline: reads real relay fields only. ListedSession has no last-message preview,
+ * so subtitles show cwd only; updatedAt falls back to room lastActivity, or stays empty when neither exists.
  */
 import type { DesktopBreakpoint } from "./breakpoints.ts"
+import { t, tpl } from "../i18n/index.ts"
 
 export type SidebarMode = "expanded" | "rail"
 
@@ -23,12 +23,12 @@ export type RoomLike = {
   lastActivity: number
 }
 
-/** md（1024–1279）默认 rail；lg 以上默认展开。 */
+/** md (1024-1279) defaults to rail; lg+ defaults to expanded. */
 export function sidebarDefault(bp: DesktopBreakpoint): SidebarMode {
   return bp === "md" ? "rail" : "expanded"
 }
 
-/** 与壳内布局变量一致的侧栏宽度（仅用于测试 / 可访问性文案，不参与布局计算）。 */
+/** Sidebar width matching layout CSS vars (for tests / a11y labels only, not layout calculation). */
 export function sidebarWidth(bp: DesktopBreakpoint, mode: SidebarMode): number {
   if (mode === "rail") return 48
   return bp === "md" ? 240 : 256
@@ -47,9 +47,9 @@ function startOfDay(date: Date): number {
 }
 
 /**
- * 会话时间的四档格式（§2.5.3）：
- * 今天 → HH:mm；昨天 → 昨天 HH:mm；今年 → M月d日；跨年 → yyyy/M/d。
- * 没有真实时间（0 / NaN / 负数）时返回空串。
+ * Four-tier session timestamp format (§2.5.3):
+ * today -> HH:mm; yesterday -> Yesterday HH:mm; this year -> M/d; prior years -> yyyy/M/d.
+ * Returns "" when no valid timestamp exists (0 / NaN / negative).
  */
 export function sessionTimeLabel(updatedAt: number, now = Date.now()): string {
   if (!Number.isFinite(updatedAt) || updatedAt <= 0) return ""
@@ -58,17 +58,17 @@ export function sessionTimeLabel(updatedAt: number, now = Date.now()): string {
   if (!Number.isFinite(then.getTime()) || !Number.isFinite(current.getTime())) return ""
   const dayDelta = Math.round((startOfDay(current) - startOfDay(then)) / 86_400_000)
   if (dayDelta <= 0) return hhmm(then)
-  if (dayDelta === 1) return `昨天 ${hhmm(then)}`
-  if (then.getFullYear() === current.getFullYear()) return `${then.getMonth() + 1}月${then.getDate()}日`
+  if (dayDelta === 1) return tpl`Yesterday ${hhmm(then)}`
+  if (then.getFullYear() === current.getFullYear()) return tpl`${then.getMonth() + 1}/${then.getDate()}`
   return `${then.getFullYear()}/${then.getMonth() + 1}/${then.getDate()}`
 }
 
-/** 副标题降级：只显示会话工作目录；没有就留空（不用 firstMessage 冒充最后一条）。 */
+/** Subtitle fallback: cwd only; empty when missing (never impersonates last message with firstMessage). */
 export function sessionPreview(row: Pick<SessionRowLike, "cwd">): string {
   return row.cwd || ""
 }
 
-/** 活动房间的 row.updatedAt 由 mergeDeviceSessions 置 0，用 relay 真实 lastActivity 补时间。 */
+/** Active rooms have updatedAt zeroed by mergeDeviceSessions; fill from relay lastActivity. */
 export function sessionActivityAt(row: Pick<SessionRowLike, "id" | "updatedAt">, rooms: readonly RoomLike[]): number {
   if (Number.isFinite(row.updatedAt) && row.updatedAt > 0) return row.updatedAt
   const room = rooms.find((item) => item.id === row.id)
@@ -77,15 +77,15 @@ export function sessionActivityAt(row: Pick<SessionRowLike, "id" | "updatedAt">,
 
 export type LinkState = "connected" | "reconnecting" | "offline"
 
-/** §2.7.2：断线 30s 仍未恢复，胶囊/状态点从“重连中”转“离线”。 */
+/** §2.7.2: after 30s disconnected, pill/dot degrades from "Reconnecting" to "Offline". */
 export const LINK_DEGRADE_MS = 30_000
-/** §2.7.2：恢复瞬间整条转绿，1.6s 后以 200ms 收起。 */
+/** §2.7.2: turns green on recovery, then fades out in 200ms after 1.6s. */
 export const LINK_RECOVERED_MS = 1_600
 export const LINK_RECOVERED_FADE_MS = 200
 
 /**
- * 链路终态映射：不直接渲染 relay.status 的过程文案。
- * 30s 降级与恢复态由 useLinkState 叠加；这里只做即时三态。
+ * Link state mapping (avoids rendering raw relay.status prose).
+ * useLinkState layers the 30s degradation and recovery states on top; this returns immediate three-state status.
  */
 export function linkStateOf(input: { authed: boolean; everConnected: boolean; retryAt: number | null }): LinkState {
   if (input.authed) return "connected"
@@ -93,19 +93,19 @@ export function linkStateOf(input: { authed: boolean; everConnected: boolean; re
   return "offline"
 }
 
-/** 叠加“断线已持续多久”后的展示态；只把重连中降级为离线，不把首次连接误判为离线。 */
+/** Apply outage duration: degrades only "reconnecting" to "offline" (never flags initial connect as offline). */
 export function degradedLinkState(state: LinkState, downForMs: number): LinkState {
   if (state !== "reconnecting") return state
   return Number.isFinite(downForMs) && downForMs >= LINK_DEGRADE_MS ? "offline" : "reconnecting"
 }
 
 export function linkLabel(state: LinkState): string {
-  if (state === "connected") return "已连接"
-  if (state === "reconnecting") return "重连中"
-  return "离线"
+  if (state === "connected") return t("Connected")
+  if (state === "reconnecting") return t("Reconnecting")
+  return t("Offline")
 }
 
-/** 连接状态点的颜色由 CSS 令牌决定，这里只给稳定语义。 */
+/** Status dot color is owned by CSS tokens; returns stable semantic tone only. */
 export function linkTone(state: LinkState): "ok" | "warn" | "muted" {
   return state === "connected" ? "ok" : state === "reconnecting" ? "warn" : "muted"
 }

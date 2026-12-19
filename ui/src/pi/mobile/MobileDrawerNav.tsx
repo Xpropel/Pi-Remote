@@ -6,15 +6,16 @@ import { IconArchive, IconChevronDown, IconFolder, IconInbox, IconMonitor, IconP
 import { LongPressCard } from "./LongPressCard"
 import { MobileDeviceMenu, useMobileDeviceMenu } from "./MobileListHome"
 import type { PiMobileNavProps } from "./types.ts"
+import { t, tpl } from "../../i18n/index.ts"
 
 /** Exit duration of the drawer closing phase; the enter in mobile.css
  * (.pm-drawer / .pm-drawer-mask) runs the same 240ms on --pi-ease-sheet. */
 const DRAWER_CLOSE_MS = 240
 
 /**
- * P11-MOB-02/03 抽屉式侧栏：宽 clamp(屏宽−68, 288, 340)、全高贴左、遮罩 z20<抽屉 z30。
- * 内部：头 54（Pi-Remote + 搜索）/ 设备行 48 / 新会话 48（左对齐）/ 朴素行 44 / 分区 26 / 工作区 40 / 会话 48 / 身份行 48+安全段 30。
- * onSearch 由外壳给：它要先把抽屉直接关掉再开搜索页（搜索页替换整页，抽屉的关闭动画来不及回报）。
+ * P11-MOB-02/03 drawer sidebar: width clamp(vw - 68, 288, 340), full height left-docked, scrim z20 < drawer z30.
+ * Contents: header 54 (Pi-Remote + search) / device row 48 / new session 48 (left-aligned) / plain row 44 / section 26 / workspace 40 / session 48 / identity row 48 + safe area 30.
+ * onSearch is supplied by shell: it closes the drawer immediately before opening search (search replaces whole page before drawer close animation finishes).
  */
 export function MobileDrawerNav({
   mode,
@@ -95,8 +96,8 @@ export function MobileDrawerNav({
     },
     [],
   )
-  // a11y：打开时焦点入内 + Tab 循环 + Esc 关闭并恢复聚焦；遮罩点击关闭由按钮承担
-  // （焦点在关闭开始时即归还，和旧行为一致：旧版在父级 open 翻 false 的同一刻清理）
+  // a11y: trap focus inside + Tab loop + Esc dismiss with focus restore on open; scrim button handles backdrop click
+  // (focus returns at close start, matching legacy behavior that cleans up the instant parent open turns false)
   useEffect(() => {
     if (!interactive) return
     const previous = document.activeElement instanceof HTMLElement ? document.activeElement : null
@@ -140,12 +141,12 @@ export function MobileDrawerNav({
   if (phase === "closed") return null
   return (
     <div className="pm-drawer-layer" data-pi-mobile-mode={mode} data-pi-mobile-surface="P11-MOB-02" data-closing={phase === "closing" ? "" : undefined}>
-      <button type="button" className="pm-drawer-mask" aria-label="关闭侧栏" onClick={beginClose} />
-      <aside ref={asideRef} className="pm-drawer" role="dialog" aria-modal="true" aria-label="侧栏" data-pi-mobile-surface="P11-MOB-03">
+      <button type="button" className="pm-drawer-mask" aria-label={t("Close sidebar")} onClick={beginClose} />
+      <aside ref={asideRef} className="pm-drawer" role="dialog" aria-modal="true" aria-label={t("Sidebar")} data-pi-mobile-surface="P11-MOB-03">
         <div className="pm-drawer-head">
           <span className="pm-topbar-title">Pi-Remote</span>
           {onSearch ? (
-            <button type="button" className="pm-icon-btn" aria-label="搜索" onClick={onSearch}>
+            <button type="button" className="pm-icon-btn" aria-label={t("Search")} onClick={onSearch}>
               <IconSearch size={20} />
             </button>
           ) : null}
@@ -158,12 +159,12 @@ export function MobileDrawerNav({
               className="pm-drawer-device"
               aria-expanded={dev.open}
               aria-haspopup="menu"
-              aria-label={`切换设备：当前 ${dev.activeDevice?.name ?? "本机"}`}
+              aria-label={tpl`Switch device: current ${dev.activeDevice?.name ?? t("Local")}`}
               onClick={() => dev.toggle(!dev.open)}
             >
               <IconMonitor size={19} />
-              <span className="pm-device-name">{dev.activeDevice?.name ?? "本机"}</span>
-              <span className="pm-online-dot" data-online={dev.online ? "" : undefined} aria-label={dev.online ? "在线" : "离线"} />
+              <span className="pm-device-name">{dev.activeDevice?.name ?? t("Local")}</span>
+              <span className="pm-online-dot" data-online={dev.online ? "" : undefined} aria-label={dev.online ? t("Online") : t("Offline")} />
               <IconChevronDown size={15} className="pm-device-chevron" />
             </button>
             {dev.open ? (
@@ -179,22 +180,20 @@ export function MobileDrawerNav({
           </div>
           <button type="button" className="pm-drawer-new" onClick={() => { actions.newSession(); beginClose() }}>
             <IconSend size={17} />
-            {data.newSessionLabel ?? "新会话"}
+            {data.newSessionLabel ?? t("New session")}
           </button>
-          <nav className="pm-drawer-naive" aria-label="侧栏导航">
+          <nav className="pm-drawer-naive" aria-label={t("Sidebar navigation")}>
             {showInbox ? (
               <button
                 type="button"
                 className="pm-drawer-naive-row"
-                aria-label={inboxCount > 0 ? `待答，${inboxCount} 项待处理` : undefined}
+                aria-label={inboxCount > 0 ? tpl`Awaiting response, ${inboxCount} items pending` : undefined}
                 onClick={() => {
                   actions.openInbox?.()
                   beginClose()
                 }}
               >
-                <IconInbox size={17} />
-                待答
-                {inboxCount > 0 ? (
+                <IconInbox size={17} />{t("Pending")}{inboxCount > 0 ? (
                   <span className="pm-nav-badge" aria-hidden>
                     {inboxCount > 99 ? "99+" : inboxCount}
                   </span>
@@ -209,9 +208,7 @@ export function MobileDrawerNav({
               title={PI_SIDEBAR_COPY.archiveTitle}
               onClick={() => actions.togglePlainRow?.("archive")}
             >
-              <IconArchive size={17} />
-              归档
-            </button>
+              <IconArchive size={17} />{t("Archive")}</button>
             {(data.localPages ?? []).map((page) => (
               <button
                 key={page.id}
@@ -239,13 +236,11 @@ export function MobileDrawerNav({
               ))}
             </section>
           ) : null}
-          <section className="pm-drawer-section" aria-label={archiveView ? "已归档" : "工作区"}>
+          <section className="pm-drawer-section" aria-label={archiveView ? t("Archived") : t("Workspace")}>
             <div className="pm-drawer-section-head">
-              <span>{archiveView ? "已归档" : "工作区"}</span>
+              <span>{archiveView ? t("Archived") : t("Workspace")}</span>
               {archiveView ? (
-                <button type="button" className="pm-section-action" onClick={() => actions.togglePlainRow?.("archive")}>
-                  返回
-                </button>
+                <button type="button" className="pm-section-action" onClick={() => actions.togglePlainRow?.("archive")}>{t("Back")}</button>
               ) : null}
             </div>
             {archiveView && workspaceGroups.length === 0 ? (
@@ -272,14 +267,11 @@ export function MobileDrawerNav({
                     : null}
                   {/* D-3: rows past the per-group cap need a visible way in. */}
                   {!group.collapsed && actions.toggleExpanded && group.more != null && group.more > 0 ? (
-                    <button type="button" className="pm-group-more" onClick={() => actions.toggleExpanded?.(group.id)}>
-                      更多 {group.more}
+                    <button type="button" className="pm-group-more" onClick={() => actions.toggleExpanded?.(group.id)}>{t("More ")}{group.more}
                     </button>
                   ) : null}
                   {!group.collapsed && actions.toggleExpanded && group.expanded ? (
-                    <button type="button" className="pm-group-more" onClick={() => actions.toggleExpanded?.(group.id)}>
-                      收起
-                    </button>
+                    <button type="button" className="pm-group-more" onClick={() => actions.toggleExpanded?.(group.id)}>{t("Collapse")}</button>
                   ) : null}
                 </div>
               )
@@ -294,7 +286,7 @@ export function MobileDrawerNav({
           <span className="pm-identity-text" title={data.serverUrl ?? data.serverName}>
             <span className="pm-identity-name">{data.serverName || "Pi-Remote"}</span>
           </span>
-          <button type="button" className="pm-icon-btn" aria-label="设置" onClick={() => { actions.openSettings(); beginClose() }}>
+          <button type="button" className="pm-icon-btn" aria-label={t("Settings")} onClick={() => { actions.openSettings(); beginClose() }}>
             <IconSettings size={20} />
           </button>
         </div>
@@ -363,7 +355,7 @@ function DrawerSessionRow({
         data-pi-row-key={session.id}
         data-selected={selected ? "" : undefined}
         aria-haspopup="dialog"
-        aria-label={`${session.title}${session.dateTimeLabel ? ` · ${session.dateTimeLabel}` : ""}（长按或 Shift+F10 打开操作卡）`}
+        aria-label={tpl`${session.title}${session.dateTimeLabel ? ` · ${session.dateTimeLabel}` : ""} (long-press or press Shift+F10 to open the action card)`}
         onClick={() => onOpen(session.key)}
         onClickCapture={(event) => {
           if (!suppressClickRef.current) return
@@ -417,5 +409,5 @@ function DrawerSessionRow({
   )
 }
 
-/** spec 7.1 建议名别名 */
+/** Suggested alias from spec 7.1 */
 export const DrawerNav = MobileDrawerNav

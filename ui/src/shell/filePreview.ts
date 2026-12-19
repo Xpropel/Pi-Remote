@@ -1,17 +1,17 @@
 /**
- * 聊天里的文件路径判定与解析：Markdown 行内代码、Markdown 链接、正文裸路径与工具卡共用，
- * 避免命令 / URL / 普通标识符误判（新界面 PiProse / PaneContainer 用）。
+ * File path detection and parsing in chat: shared across Markdown inline code, Markdown links, bare prose paths, and tool cards
+ * to avoid false positives on commands / URLs / plain identifiers (used by PiProse / PaneContainer).
  *
- * P7 B3a：旧界面"点路径 → 右侧 Agent Window 文件 tab"的 openFilePreview、兼容导出 useFilePreviewRequest / FilePreviewRequest
- * 随 shell/agentWindow.ts、旧 Inspector 一起删了；新界面点文件开 PaneContainer 的文件页（读取仍走本机 get_file，cwd 监狱在后端）。
+ * P7 B3a: legacy openFilePreview / useFilePreviewRequest / FilePreviewRequest (right-side Agent Window file tab) were removed
+ * with shell/agentWindow.ts and legacy Inspector; new UI opens PaneContainer's file pane (reads via `get_file`, cwd jail on backend).
  */
 
 export interface FileTarget {
-  /** 去掉行号/协议后的文件路径（交给 get_file） */
+  /** File path stripped of line numbers / protocol (passed to `get_file`). */
   path: string
-  /** 1-based 起始行号（可选） */
+  /** 1-based start line (optional). */
   line?: number
-  /** 1-based 结束行号（可选，始终 > line） */
+  /** 1-based end line (optional, always > line). */
   endLine?: number
 }
 
@@ -19,7 +19,7 @@ export type BareFileRefSegment =
   | { kind: "text"; text: string }
   | { kind: "file"; raw: string; target: FileTarget }
 
-/** 行内代码与正文裸路径里可识别的文件扩展名。只用于判断“像不像文件”，不限制 get_file。 */
+/** File extensions recognized inside inline code and bare prose paths. Only decides "looks like a file"; does not restrict `get_file`. */
 const FILE_EXTENSIONS = new Set([
   "ts",
   "tsx",
@@ -200,7 +200,7 @@ const FILE_EXTENSIONS = new Set([
   "pptx",
 ])
 
-/** 没有扩展名、但几乎总是文件的常见名字（小写比较）。 */
+/** Common extensionless filenames (lowercase comparison). */
 const KNOWN_FILENAMES = new Set([
   "makefile",
   "gnumakefile",
@@ -237,7 +237,7 @@ const KNOWN_FILENAMES = new Set([
   "notice",
 ])
 
-/** 无扩展名的 dotfile 白名单；.map / .toString 这类成员访问不会被当成文件。 */
+/** Extensionless dotfile allowlist; avoids matching member accesses like `.map` / `.toString`. */
 const KNOWN_DOTFILES = new Set([
   ".gitignore",
   ".gitattributes",
@@ -262,8 +262,8 @@ const KNOWN_DOTFILES = new Set([
 ])
 
 /**
- * 行号后缀：支持 `:12`、`:12:5`、`:12-20`、`:12:5-20:10`、`#L12`、`#L12-L20`、`#L12-20`、`#L12C5-L20C10`。
- * 行号只影响代码视图定位与高亮，get_file 需要的是纯路径。
+ * Line suffixes: supports `:12`, `:12:5`, `:12-20`, `:12:5-20:10`, `#L12`, `#L12-L20`, `#L12-20`, `#L12C5-L20C10`.
+ * Line numbers only control code-view jump/highlight; `get_file` receives the bare path.
  */
 const LINE_SUFFIX = /(?::(\d+)(?::\d+)?(?:-(\d+)(?::\d+)?)?|#L(\d+)(?:C\d+)?(?:-L?(\d+)(?:C\d+)?)?)$/i
 const HASH_LINE_ONLY = /^#L(\d+)(?:C\d+)?(?:-L?(\d+)(?:C\d+)?)?$/i
@@ -314,7 +314,7 @@ function safeDecodeURIComponent(value: string): string | null {
   }
 }
 
-/** 解码 `file:///...` 或 `file://localhost/...`；拒绝远端 UNC 主机。 */
+/** Decode `file:///...` or `file://localhost/...`; reject remote UNC hosts. */
 function decodeFileUri(raw: string): string | null {
   const match = /^file:\/\/([^/?#]*)(\/[^?#]*)/i.exec(raw)
   if (!match) return null
@@ -322,12 +322,12 @@ function decodeFileUri(raw: string): string | null {
   if (host && host !== "localhost") return null
   const decoded = safeDecodeURIComponent(match[2])
   if (!decoded) return null
-  // Windows 盘符 URI：`file:///D:/pi-myself/AGENTS.md` → `D:/pi-myself/AGENTS.md`
+  // Windows drive-letter URI: `file:///D:/pi-myself/AGENTS.md` -> `D:/pi-myself/AGENTS.md`.
   if (/^\/[a-z]:\//i.test(decoded)) return decoded.slice(1)
   return decoded
 }
 
-/** 把文件路径和可选行号范围编码成规范字符串（供 ui.file / openFile 传递）。 */
+/** Encode file path and optional line range into canonical string (for `ui.file` / `openFile`). */
 export function formatFileTarget(path: string, line?: number, endLine?: number): string {
   const clean = path.trim()
   if (!clean) return ""
@@ -339,7 +339,7 @@ export function formatFileTarget(path: string, line?: number, endLine?: number):
   return `${clean}#L${start}`
 }
 
-/** 去掉包裹引号与 `:12` / `:12-20` / `#L12-L20` 行号，得到可交给 get_file 的路径。 */
+/** Strip wrapping quotes and `:12` / `:12-20` / `#L12-L20` suffixes to get a path suitable for `get_file`. */
 export function normalizeFileTarget(value: unknown): string {
   if (typeof value !== "string") return ""
   const text = unwrapQuotes(value)
@@ -347,8 +347,8 @@ export function normalizeFileTarget(value: unknown): string {
 }
 
 /**
- * 工具卡的结构化 path：只挡空串、换行与 URL，不要求扩展名（后端可能读无扩展名文件）。
- * 允许空格——工具参数里的路径是可信结构，不是一段自然语言。
+ * Structured `path` from tool cards: reject only empty strings, newlines, and URLs; allow extensionless files.
+ * Spaces are allowed because tool parameters are structured input, not natural language.
  */
 export function filePathTarget(value: unknown): string | null {
   const text = normalizeFileTarget(value)
@@ -358,7 +358,7 @@ export function filePathTarget(value: unknown): string | null {
   return text
 }
 
-/** 解析路径 + 可选行号范围（支持 `foo.ts:10-20`、`foo.ts#L10-L20`、`file:///...#L10`）。 */
+/** Parse path + optional line range (supports `foo.ts:10-20`, `foo.ts#L10-L20`, `file:///...#L10`). */
 export function parseFileTarget(value: unknown): FileTarget | null {
   if (typeof value !== "string") return null
   const unwrapped = unwrapQuotes(value)
@@ -384,9 +384,9 @@ function startsWithDomainSegment(path: string): boolean {
 }
 
 /**
- * Markdown 行内代码里的路径判定：
- *  - 有白名单扩展名（可带目录）或常见无扩展名文件；
- *  - 拒绝 URL、命令行、通配符、普通标识符与纯版本号。
+ * Path detection inside Markdown inline code:
+ *  - Has allowlisted extension (optionally with directory) or common extensionless filename;
+ *  - Rejects URLs, shell commands, wildcards, plain identifiers, and bare version strings.
  */
 export function looksLikeFilePath(value: string, options?: { allowSpaces?: boolean }): boolean {
   const text = filePathTarget(value)
@@ -411,11 +411,11 @@ export function looksLikeFilePath(value: string, options?: { allowSpaces?: boole
 }
 
 /**
- * Markdown 链接的本地文件目标解析：
- *  - 支持 `file:///abs/path#L10-L20`、`file:///D:/dir/a.md#L5`
- *  - 支持相对路径 `./README.md`、`extension/src/bridge.ts#L10-L20`、`docs/my%20note.md`
- *  - 支持本地绝对路径 `/Users/a/foo.ts`、`D:/pi-myself/AGENTS.md`
- *  - 严格拒绝 `http(s):` / `mailto:` / `javascript:` / `data:` / `//host/...` 等协议或外部 URL
+ * Resolve local file targets from Markdown links:
+ *  - Supports `file:///abs/path#L10-L20`, `file:///D:/dir/a.md#L5`
+ *  - Supports relative `./README.md`, `extension/src/bridge.ts#L10-L20`, `docs/my%20note.md`
+ *  - Supports absolute `/Users/a/foo.ts`, `D:/pi-myself/AGENTS.md`
+ *  - Strictly rejects `http(s):` / `mailto:` / `javascript:` / `data:` / `//host/...` protocols and external URLs
  */
 export function parseFileLinkTarget(href: string | undefined): FileTarget | null {
   const raw = (href ?? "").trim()
@@ -438,7 +438,7 @@ export function parseFileLinkTarget(href: string | undefined): FileTarget | null
     return line != null ? { path: cleanPath, line, ...(endLine != null ? { endLine } : {}) } : { path: cleanPath }
   }
 
-  // 显式外部协议（http://, https://, javascript:, data:, mailto: 等）一律放手；Windows 盘符 `D:/` 与裸文件名 `app.ts:10` 放行
+  // Skip explicit external schemes (http://, https://, javascript:, data:, mailto:, etc.); allow Windows drive `D:/` and bare filenames `app.ts:10`.
   if (URL_PREFIX.test(beforeHash)) return null
 
   const queryIdx = beforeHash.indexOf("?")
@@ -460,8 +460,8 @@ const BARE_REF_SCAN =
 const TRAILING_PUNCT = /[.,;:!?]+$/
 
 /**
- * 切分回复正文里未加反引号的裸文件路径（必须含 `/` 或 `\` 或 `file://` 前缀，避免误伤 `Node.js` / `v2.2.0`）。
- * 跳过 URL（http/https/mailto/git@）并自动剥离尾随中英文标点。
+ * Split un-backticked bare file paths in prose (must include `/`, `\`, or `file://` to avoid matching `Node.js` / `v2.2.0`).
+ * Skips URLs (http/https/mailto/git@) and strips trailing CJK/ASCII punctuation.
  */
 export function splitBareFileRefs(text: string): BareFileRefSegment[] {
   if (!text || (!text.includes("/") && !text.includes("\\"))) return [{ kind: "text", text }]
@@ -472,15 +472,15 @@ export function splitBareFileRefs(text: string): BareFileRefSegment[] {
   while ((match = BARE_REF_SCAN.exec(text)) !== null) {
     const rawMatched = match[0]
     const start = match.index
-    // URL 分支整体跳过，不拆它的路径尾巴
+    // Skip entire URL match without splitting its path tail.
     if (/^(?:https?:\/\/|mailto:|ftp:\/\/|ssh:\/\/|git@)/i.test(rawMatched)) continue
-    // 紧挨在字母/数字/下划线/@ 后面（例如 `foo/bar` 里的半截、或 `user@host/file.ts`）或 `://` 后面不切
+    // Do not split immediately after [A-Za-z0-9_@] (e.g. inside `foo/bar` or `user@host/file.ts`) or after `://`.
     if (start > 0) {
       const prev = text[start - 1]
       if (/[A-Za-z0-9_@]/.test(prev)) continue
       if (start >= 3 && text.slice(start - 3, start) === "://") continue
     }
-    // 去掉尾随句号/逗号/冒号等标点（但保留有效行号后缀 `:12` / `:12-20`）
+    // Trim trailing periods/commas/colons while keeping valid line suffixes like `:12` / `:12-20`.
     let candidate = rawMatched
     while (candidate.length > 0 && TRAILING_PUNCT.test(candidate)) {
       const next = candidate.replace(TRAILING_PUNCT, "")
@@ -517,7 +517,7 @@ function isAbsoluteFilePath(path: string): boolean {
   return path.startsWith("/") || WINDOWS_DRIVE_PREFIX.test(path)
 }
 
-/** 解析在预览 Markdown 文件内点击的相对链接（仅对 `./` 与 `../` 按当前文件所在目录拼接）。 */
+/** Resolve relative links clicked inside a previewed Markdown file (`./` and `../` only, joined against current file directory). */
 export function resolveRelativeFilePath(baseFilePath: string, rawTarget: string): string {
   const parsed = parseFileTarget(rawTarget)
   if (!parsed) return rawTarget
@@ -581,8 +581,8 @@ function toolPathsFromItems(items: readonly FileRefItemLike[]): string[] {
 }
 
 /**
- * 在当前会话的工具调用记录里反查短文件名 / 后缀路径（如 `PiApprovalCard.tsx` → `ui/src/.../PiApprovalCard.tsx`）。
- * 显式相对 `./` / `../` 或绝对路径保持原样；命中时保留原行号范围。
+ * Resolve short filenames / suffix paths against tool-call paths in the current session (e.g. `PiApprovalCard.tsx` -> `ui/src/.../PiApprovalCard.tsx`).
+ * Explicit relative (`./`, `../`) and absolute paths stay unchanged; preserves original line range on match.
  */
 export function resolveFileRefFromItems(rawTarget: string, items: readonly FileRefItemLike[]): string {
   const parsed = parseFileTarget(rawTarget)
@@ -593,18 +593,18 @@ export function resolveFileRefFromItems(rawTarget: string, items: readonly FileR
   }
   const candidates = toolPathsFromItems(items)
   if (candidates.length === 0) return formatFileTarget(parsed.path, parsed.line, parsed.endLine)
-  // 1. 精确命中（完全一致）
+  // 1. Exact match.
   for (const cand of candidates) {
     const normCand = normalizeSlash(cand).replace(/^(?:\.\/)+/, "")
     if (normCand === normReq) return formatFileTarget(cand, parsed.line, parsed.endLine)
   }
-  // 2. 大小写敏感后缀命中（优先最近一次工具调用触碰的文件）
+  // 2. Case-sensitive suffix match (prefer most recently touched file).
   const suffix = `/${normReq}`
   for (const cand of candidates) {
     const normCand = normalizeSlash(cand).replace(/^(?:\.\/)+/, "")
     if (normCand.endsWith(suffix)) return formatFileTarget(cand, parsed.line, parsed.endLine)
   }
-  // 3. 大小写不敏感后缀兜底（Windows 路径常见）
+  // 3. Case-insensitive suffix fallback (common on Windows paths).
   const suffixLower = suffix.toLowerCase()
   const reqLower = normReq.toLowerCase()
   for (const cand of candidates) {

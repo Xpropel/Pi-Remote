@@ -1,6 +1,6 @@
-// P8 8.1b：正文搜索按房间并发（编排 10-25 22:20 决定，F-R6 的延伸）。
-// 目标选择（每个 cwd 一个在线房间，没有在线房间才按设备）和结果合并（按会话文件路径去重、部分结果）都是纯函数，这里直接测；
-// 最后两条是源码口径：useRelay 的接线、SearchContainer 把部分结果写出来。
+// P8 8.1b: concurrent per-room body search fan-out (extension of F-R6).
+// Target selection (one online room per cwd; device fallback only when none online) and result merging
+// (dedupe by session path, partial results) are pure functions tested directly here, plus source wiring checks.
 import test, { describe } from "node:test"
 import assert from "node:assert/strict"
 import fs from "node:fs"
@@ -18,8 +18,8 @@ const T1 = { kind: "room", roomId: "r1", cwd: "/tmp/proj" }
 const T2 = { kind: "room", roomId: "r2", cwd: "/tmp/proj2" }
 const T3 = { kind: "room", roomId: "r3", cwd: "/tmp/proj3" }
 
-describe("目标选择 bodySearchTargetsOf", () => {
-  test("每个不同的 cwd 选一个在线房间；同组取最近活动的；离线房间、别的设备的房间不算", () => {
+describe("target selection bodySearchTargetsOf", () => {
+  test("picks one online room per distinct cwd (most recently active); ignores offline and other devices", () => {
     const rooms = [
       room("a1", "/tmp/proj", 100),
       room("a2", "/tmp/proj", 300),
@@ -32,20 +32,20 @@ describe("目标选择 bodySearchTargetsOf", () => {
       { kind: "room", roomId: "b1", cwd: "/tmp/proj2" },
     ])
   })
-  test("打开的房间在它那组优先（即使不是最近活动的），并且排在最前；其余按最近活动新到旧", () => {
+  test("open room wins within its cwd group and sorts first; others sort by lastActivity descending", () => {
     const rooms = [room("a1", "/tmp/proj", 100), room("a2", "/tmp/proj", 300), room("b1", "/tmp/proj2", 500), room("c1", "/tmp/proj3", 50)]
     assert.deepEqual(
       bodySearchTargetsOf("mac", rooms, "a1").map((t) => t.roomId),
       ["a1", "b1", "c1"],
     )
-    // 打开的房间离线时不算，那一组照常取在线里最近活动的
+    // Offline open room is ignored; group still picks its most active online room.
     const offlineOpen = [room("a1", "/tmp/proj", 100, { online: false }), room("a2", "/tmp/proj", 300)]
     assert.deepEqual(bodySearchTargetsOf("mac", offlineOpen, "a1").map((t) => t.roomId), ["a2"])
   })
-  test("lastActivity 一样时取列表里更靠后的（同 pickEntryRoom）", () => {
+  test("equal lastActivity picks the later entry (matches pickEntryRoom)", () => {
     assert.deepEqual(bodySearchTargetsOf("mac", [room("x", "/p", 0), room("y", "/p", 0)]).map((t) => t.roomId), ["y"])
   })
-  test("同一个目录按设备平台判（pathKeyOf）：末尾斜杠都不计；macOS 不分大小写、反斜杠是普通字符；Linux 区分大小写；Windows / 平台未知两种斜杠等价且不分大小写", () => {
+  test("directory equality respects device platform via pathKeyOf", () => {
     const rooms = [room("a", "/tmp/proj", 1), room("b", "/tmp/proj/", 2), room("c", "\\tmp\\proj", 3), room("d", "/tmp/Proj", 4)]
     const targets = (platform) => bodySearchTargetsOf("mac", rooms, null, platform).map((t) => [t.roomId, t.cwd])
     assert.deepEqual(targets("macos"), [
@@ -58,28 +58,28 @@ describe("目标选择 bodySearchTargetsOf", () => {
       ["b", "/tmp/proj/"],
     ])
     assert.deepEqual(targets("windows"), [["d", "/tmp/Proj"]])
-    assert.deepEqual(targets(undefined), [["d", "/tmp/Proj"]], "旧设备没报平台：沿用最宽松的口径")
+    assert.deepEqual(targets(undefined), [["d", "/tmp/Proj"]], "unknown platform uses lenient matching")
   })
-  test("没有 cwd 的房间（旧扩展）不知道扫哪个目录，各算一个目标", () => {
+  test("rooms without cwd (legacy extension) each become their own target", () => {
     const rooms = [room("n1", null, 1), room("n2", null, 2)]
     assert.deepEqual(bodySearchTargetsOf("mac", rooms), [
       { kind: "room", roomId: "n2", cwd: "" },
       { kind: "room", roomId: "n1", cwd: "" },
     ])
   })
-  test("这台设备一个在线房间都没有：只回按设备寻址的目标（原来的退路）", () => {
+  test("falls back to device-addressed target when device has no online rooms", () => {
     assert.deepEqual(bodySearchTargetsOf("mac", []), [{ kind: "device", deviceId: "mac" }])
     assert.deepEqual(bodySearchTargetsOf("mac", [room("off", "/p", 1, { online: false }), room("l", "/p", 1, { deviceId: "linux" })]), [{ kind: "device", deviceId: "mac" }])
   })
-  test("没登记设备的房间按 roomDeviceId 归到未登记设备（同侧栏的归属口径）", () => {
+  test("rooms without deviceId map to UNREGISTERED_DEVICE_ID via roomDeviceId", () => {
     const legacy = { id: "old", cwd: "/p", lastActivity: 1, online: true }
     assert.deepEqual(bodySearchTargetsOf(UNREGISTERED_DEVICE_ID, [legacy]), [{ kind: "room", roomId: "old", cwd: "/p" }])
     assert.deepEqual(bodySearchTargetsOf("mac", [legacy]), [{ kind: "device", deviceId: "mac" }])
   })
 })
 
-describe("结果合并 mergeBodySearchReplies", () => {
-  test("两个项目的命中合在一起，按 mtime 新到旧；已扫 / 总数相加；任一页没扫完就算截断", () => {
+describe("result merging mergeBodySearchReplies", () => {
+  test("merges hits sorted by mtime desc, sums scanned/total, marks truncated if any page truncated", () => {
     const merged = mergeBodySearchReplies("STG", [
       ok(T1, page([hit("/s/proj/a.jsonl", 10), hit("/s/proj/b.jsonl", 30)], { scannedFiles: 2, totalFiles: 2 })),
       ok(T2, page([hit("/s/proj2/c.jsonl", 20)], { truncated: true, scannedFiles: 5, totalFiles: 9 })),
@@ -90,25 +90,25 @@ describe("结果合并 mergeBodySearchReplies", () => {
     assert.equal(merged.page.totalFiles, 11)
     assert.equal(merged.page.truncated, true)
     assert.equal(merged.page.query, "STG")
-    assert.equal(merged.page.unanswered, undefined, "都回了就不是部分结果")
-    assert.equal(bodySearchTruncatedText(merged.page), "已扫 7/11 个会话文件，结果可能不全")
+    assert.equal(merged.page.unanswered, undefined, "no unanswered when every target replied")
+    assert.equal(bodySearchTruncatedText(merged.page), "Scanned 7/11 session files; results may be incomplete")
   })
-  test("同一个会话文件被两个目标回了：按路径去重（斜杠统一），留命中条数多的；一样多留 mtime 新的，再一样留先到的", () => {
+  test("dedupes identical session paths across targets by matchCount, mtime, then arrival order", () => {
     const merged = mergeBodySearchReplies("STG", [
-      ok(T1, page([hit("/s/x.jsonl", 10, 1, { title: "少" }), hit("/s/y.jsonl", 10, 2, { title: "先到" }), hit("/s/z.jsonl", 5, 1, { title: "旧" })])),
-      ok(T2, page([hit("\\s\\x.jsonl", 10, 3, { title: "多" }), hit("/s/y.jsonl", 10, 2, { title: "后到" }), hit("/s/z.jsonl", 8, 1, { title: "新" })])),
+      ok(T1, page([hit("/s/x.jsonl", 10, 1, { title: "Fewer" }), hit("/s/y.jsonl", 10, 2, { title: "First" }), hit("/s/z.jsonl", 5, 1, { title: "Old" })])),
+      ok(T2, page([hit("\\s\\x.jsonl", 10, 3, { title: "More" }), hit("/s/y.jsonl", 10, 2, { title: "Later" }), hit("/s/z.jsonl", 8, 1, { title: "New" })])),
     ])
     assert.equal(merged.page.results.length, 3)
     const title = (path) => merged.page.results.find((h) => h.session.replace(/\\/g, "/") === path).title
-    assert.equal(title("/s/x.jsonl"), "多")
-    assert.equal(title("/s/y.jsonl"), "先到")
-    assert.equal(title("/s/z.jsonl"), "新")
+    assert.equal(title("/s/x.jsonl"), "More")
+    assert.equal(title("/s/y.jsonl"), "First")
+    assert.equal(title("/s/z.jsonl"), "New")
   })
-  test("有房间超时：结果照常合并，页上带 unanswered（项目目录 + 错误码），文案写「部分结果」", () => {
+  test("timed-out rooms produce partial results with unanswered metadata", () => {
     const merged = mergeBodySearchReplies("STG", [
       ok(T1, page([hit("/s/a.jsonl", 1)])),
-      bad(T2, new RelayError("timeout", "命令超时")),
-      bad(T3, new RelayError("result_unknown", "命令没有回应")),
+      bad(T2, new RelayError("timeout", "Command timed out")),
+      bad(T3, new RelayError("result_unknown", "No response from command")),
     ])
     assert.equal(merged.ok, true)
     assert.equal(merged.page.results.length, 1)
@@ -116,34 +116,34 @@ describe("结果合并 mergeBodySearchReplies", () => {
       { cwd: "/tmp/proj2", code: "timeout" },
       { cwd: "/tmp/proj3", code: "result_unknown" },
     ])
-    assert.equal(bodySearchPartialText(merged.page), "部分结果：proj2、proj3 没有及时回应")
+    assert.equal(bodySearchPartialText(merged.page), "Partial results: proj2,proj3 No response in time")
   })
-  test("回包形状不对的目标按失败算（bad_reply），不硬撑", () => {
+  test("malformed target reply counts as bad_reply failure", () => {
     const merged = mergeBodySearchReplies("STG", [ok(T1, page([hit("/s/a.jsonl", 1)])), ok(T2, { nope: true })])
     assert.deepEqual(merged.page.unanswered, [{ cwd: "/tmp/proj2", code: "bad_reply" }])
-    assert.equal(bodySearchPartialText(merged.page), "部分结果：proj2 搜索失败")
+    assert.equal(bodySearchPartialText(merged.page), "Partial results: proj2 Search failed")
   })
-  test("全部失败：返回第一个失败的原错误（协议码保留，SearchContainer 照码出文案）", () => {
-    const first = new RelayError("timeout", "命令超时")
-    const merged = mergeBodySearchReplies("STG", [bad(T1, first), bad(T2, new RelayError("no_room", "会话不存在"))])
+  test("all failed returns the first error preserving protocol code", () => {
+    const first = new RelayError("timeout", "Command timed out")
+    const merged = mergeBodySearchReplies("STG", [bad(T1, first), bad(T2, new RelayError("no_room", "Session not found"))])
     assert.equal(merged.ok, false)
     assert.equal(merged.error, first)
-    assert.equal(bodySearchErrorText(merged.error.code, merged.error.message), "搜索超时，宿主没有及时回应，请重试")
+    assert.equal(bodySearchErrorText(merged.error.code, merged.error.message), "Search timed out. The host did not respond in time. Please try again.")
     const shapes = mergeBodySearchReplies("STG", [ok(T1, null)])
     assert.equal(shapes.ok, false)
     assert.equal(shapes.error.code, "bad_reply")
-    assert.equal(bodySearchErrorText(shapes.error.code, shapes.error.message), "正文搜索回包形状不对，请重试")
+    assert.equal(bodySearchErrorText(shapes.error.code, shapes.error.message), "Unexpected response format for message search. Please try again")
   })
-  test("合并页过一遍 bodySearchPageOf（SearchContainer 的归一）以后，部分结果还在；单个扩展回包没有这个字段", () => {
-    const merged = mergeBodySearchReplies("STG", [ok(T1, page([hit("/s/a.jsonl", 1)])), bad(T2, new RelayError("unsupported", "不支持"))])
+  test("bodySearchPageOf preserves unanswered on merged pages and omits it on single replies", () => {
+    const merged = mergeBodySearchReplies("STG", [ok(T1, page([hit("/s/a.jsonl", 1)])), bad(T2, new RelayError("unsupported", "Unsupported"))])
     const again = bodySearchPageOf(JSON.parse(JSON.stringify(merged.page)))
     assert.deepEqual(again.unanswered, [{ cwd: "/tmp/proj2", code: "unsupported" }])
-    assert.equal(bodySearchPartialText(again), "部分结果：proj2 的扩展不支持正文搜索")
+    assert.equal(bodySearchPartialText(again), "Partial results: proj2 does not support content search")
     const single = bodySearchPageOf(page([hit("/s/a.jsonl", 1)]))
     assert.equal("unanswered" in single, false)
     assert.equal(bodySearchPartialText(single), null)
   })
-  test("几种原因混在一起时分开写；没有 cwd 的目标写「一个项目」", () => {
+  test("mixed reasons format separately; missing cwd labels as 'One project'", () => {
     const text = bodySearchPartialText(
       page([], {
         unanswered: [
@@ -153,22 +153,22 @@ describe("结果合并 mergeBodySearchReplies", () => {
         ],
       }),
     )
-    assert.equal(text, "部分结果：api、web 没有及时回应；一个项目 搜索失败")
+    assert.equal(text, "Partial results: api,web No response in time; One project Search failed")
   })
 })
 
-describe("接线（源码口径）", () => {
-  test("useRelay.searchSessionBodies：选目标 → 没有房间目标按设备 → 有就按房间并发、合并，全部失败抛第一个错", () => {
+describe("wiring (source checks)", () => {
+  test("useRelay.searchSessionBodies selects targets, fans out by room, merges, and throws first error when all fail", () => {
     const src = read("relay/useRelay.ts")
     const at = src.indexOf("const searchSessionBodies = useCallback(")
     const fn = src.slice(at, src.indexOf("const sessionNameForPath", at))
-    assert.match(fn, /const platform = devicePlatformOf\(devicesRef\.current, deviceId\)/, "同目录、同文件按设备平台判")
-    assert.match(fn, /bodySearchTargetsOf\(deviceId, authedRef\.current \? roomsRef\.current : \[\], roomRef\.current, platform\)/, "连接没认证时不按房间发")
+    assert.match(fn, /const platform = devicePlatformOf\(devicesRef\.current, deviceId\)/, "uses device platform for path matching")
+    assert.match(fn, /bodySearchTargetsOf\(deviceId, authedRef\.current \? roomsRef\.current : \[\], roomRef\.current, platform\)/, "skips room targets when unauthenticated")
     assert.match(fn, /Promise\.allSettled\(\s*roomTargets\.map\(\(target\) => channel\.command\(target\.roomId, "search_session_bodies", \{ query \}/)
     assert.match(fn, /mergeBodySearchReplies\(\s*query,/)
     assert.match(fn, /if \(!merged\.ok\) throw merged\.error\s*return merged\.page/)
   })
-  test("SearchContainer 在内容匹配的说明里写出部分结果（role=status，和截断说明并列）", () => {
+  test("SearchContainer renders partial result summary with role=status", () => {
     const src = read("pi/containers/SearchContainer.tsx")
     assert.match(src, /const partial = bodySearchPartialText\(body\.page\)/)
     assert.match(src, /truncated \|\| partial \|\| bodyRows\.length === 0/)

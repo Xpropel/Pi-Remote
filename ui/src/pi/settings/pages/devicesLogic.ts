@@ -1,11 +1,12 @@
 /**
- * 设置 › 设备 · 纯展示逻辑（无 React / 无 DOM，node --test 直载）。
+ * Settings > Devices · pure display logic (no React / no DOM; directly loadable via node --test).
  *
- * 只做名册字段的文案化：在线 / 离线、上次在线时间、平台、心跳延迟。
- * 延迟来自 relay 的 keepalive ping/pong（devices[].latencyMs）；没有样本 / 离线 / 旧 relay
- * 一律显示「延迟 —」，本文件不生成假延迟，也不拿当前会话或上次连接的值外推。
+ * Formats roster fields only: online/offline, last seen, platform, heartbeat latency.
+ * Latency comes from relay keepalive ping/pong (`devices[].latencyMs`); missing sample / offline / old relay
+ * always renders "Latency -", never fabricating latency or extrapolating from prior connections.
  */
 import type { RoomEncReason } from "../../../relay/devices.ts"
+import { t, tpl } from "../../../i18n/index.ts"
 
 export type DevicePlatformKind = "mac" | "windows" | "linux" | "other"
 
@@ -18,22 +19,22 @@ export interface DeviceLike {
   latencyMs?: number | null
 }
 
-/** 「测试连接」的往返口径：浏览器发设备命令，经 relay 到设备再回来，不是单纯的 relay HTTP 延迟。 */
-export const DEVICE_RTT_SCOPE = "设备 ↔ 服务器"
+/** "Test connection" round-trip scope: browser -> relay -> device -> back, not raw relay HTTP latency. */
+export const DEVICE_RTT_SCOPE = t("Device ↔ server")
 
-/** 设备心跳延迟：在线且 relay 给过样本才显示整数毫秒，否则「延迟 —」。 */
+/** Device heartbeat latency: integer ms when online with a relay sample, else "Latency -". */
 export function deviceLatencyTextOf(latencyMs: number | null | undefined): string {
-  if (typeof latencyMs !== "number" || !Number.isFinite(latencyMs) || latencyMs < 0) return "延迟 —"
-  return `延迟 ${Math.round(latencyMs)}ms`
+  if (typeof latencyMs !== "number" || !Number.isFinite(latencyMs) || latencyMs < 0) return t("Latency —")
+  return tpl`Latency ${Math.round(latencyMs)}ms`
 }
 
-/** 一次「测试连接」往返的显示值；负数 / 非有限值按 0 处理（performance 时钟异常时也不写负延迟）。 */
+/** Display value for one "Test connection" RTT; clamp negative/non-finite values to 0 (guards odd performance clock skew). */
 export function deviceRoundTripTextOf(ms: number | null | undefined): string {
   const value = typeof ms === "number" && Number.isFinite(ms) ? Math.max(0, Math.round(ms)) : 0
   return `${value} ms`
 }
 
-/** relay 已把 darwin / win32 归一成 macos / windows；这里兼容老数据与大小写。 */
+/** Relay normalizes darwin/win32 to macos/windows; handle legacy values and casing here. */
 export function devicePlatformKindOf(platform: string | null | undefined): DevicePlatformKind {
   const value = (platform ?? "").trim().toLowerCase()
   if (value === "macos" || value === "darwin" || value === "mac") return "mac"
@@ -42,13 +43,13 @@ export function devicePlatformKindOf(platform: string | null | undefined): Devic
   return "other"
 }
 
-/** 平台显示名；未知平台不硬猜，显示 relay 原值（空则「设备」）。 */
+/** Platform display name; unknown platforms show raw relay value verbatim (or "Device" if empty). */
 export function platformLabelOf(platform: string | null | undefined): string {
   const kind = devicePlatformKindOf(platform)
   if (kind === "mac") return "macOS"
   if (kind === "windows") return "Windows"
   if (kind === "linux") return "Linux"
-  return (platform ?? "").trim() || "设备"
+  return (platform ?? "").trim() || t("Device")
 }
 
 export function deviceNameOf(device: DeviceLike): string {
@@ -66,8 +67,8 @@ function startOfDay(value: number): number {
 }
 
 /**
- * 上次在线：今天 / 昨天 / 月日 / 年月日 + HH:mm。
- * 无效时间返回空串，页面据此只写「离线」，不编时间。
+ * Last seen: today / yesterday / M-D / YYYY-M-D + HH:mm.
+ * Invalid timestamps return empty string so callers display "Offline" only without inventing a time.
  */
 export function lastOnlineTextOf(at: number | null | undefined, now: number): string {
   if (typeof at !== "number" || !Number.isFinite(at) || at <= 0 || !Number.isFinite(now)) return ""
@@ -76,10 +77,10 @@ export function lastOnlineTextOf(at: number | null | undefined, now: number): st
   if (Number.isNaN(date.getTime())) return ""
   const time = `${pad2(date.getHours())}:${pad2(date.getMinutes())}`
   const days = Math.round((startOfDay(now) - startOfDay(at)) / 86_400_000)
-  if (days === 0) return `今天 ${time}`
-  if (days === 1) return `昨天 ${time}`
-  if (date.getFullYear() === current.getFullYear()) return `${date.getMonth() + 1}月${date.getDate()}日 ${time}`
-  return `${date.getFullYear()}年${date.getMonth() + 1}月${date.getDate()}日 ${time}`
+  if (days === 0) return tpl`Today ${time}`
+  if (days === 1) return tpl`Yesterday ${time}`
+  if (date.getFullYear() === current.getFullYear()) return tpl`${date.getMonth() + 1}/${date.getDate()} ${time}`
+  return tpl`${date.getFullYear()}-${date.getMonth() + 1}-${date.getDate()} ${time}`
 }
 
 /* ---------------- Phase 4 T-1: plaintext-room list (settings > devices) ---------------- */
@@ -108,9 +109,9 @@ export interface PlaintextRoomGroup {
 
 /** The bound actions' button copy (phase-4 design 2.5, verbatim where the design quotes one). */
 export const PLAINTEXT_ACTION_LABELS: Record<PlaintextRoomAction, string> = {
-  upgrade_device: "去升级这台设备",
-  view_backlog: "查看迁移积压",
-  orphan_disposal: "按孤儿房处置",
+  upgrade_device: t("Upgrade this device"),
+  view_backlog: t("View migration backlog"),
+  orphan_disposal: t("Handle as an orphan room"),
 }
 
 const PLAINTEXT_GROUP_ORDER: Array<{ key: PlaintextRoomGroup["key"]; action: PlaintextRoomAction | null }> = [
@@ -160,16 +161,16 @@ export function plaintextRoomTitleOf(room: PlaintextRoomLike): string {
   return room.id.slice(0, 8)
 }
 
-/** 设备行状态：`在线 · 当前设备` / `离线 · 上次在线 昨天 21:40`。 */
+/** Device row status: e.g. `Online · Current device` / `Offline · Last seen yesterday 21:40`. */
 export function deviceStatusTextOf(device: DeviceLike, current: boolean, now: number): string {
   if (device.online === true) {
     // Attach window connected but no pi bridge (extension) authenticated:
     // the device cannot mirror or deliver anything, so it must not read as
     // plainly online (A3-F1). Old relays omit bridgeOnline; only an explicit
     // false is the degraded state.
-    if (device.bridgeOnline === false) return current ? "仅远程窗口在线 · 当前设备" : "仅远程窗口在线"
-    return current ? "在线 · 当前设备" : "在线"
+    if (device.bridgeOnline === false) return current ? t("Online only in remote window · Current device") : t("Online in remote window only")
+    return current ? t("Online · Current device") : t("Online")
   }
   const last = lastOnlineTextOf(device.lastAttachAt, now)
-  return last ? `离线 · 上次在线 ${last}` : "离线"
+  return last ? tpl`Offline · Last online ${last}` : t("Offline")
 }

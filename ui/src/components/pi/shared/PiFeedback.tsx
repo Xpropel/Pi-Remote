@@ -5,63 +5,64 @@ import { usePiMotion } from "@/pi/hooks/useReducedMotion"
 import { hapticSuccess } from "@/platform/haptics"
 import { PiSpinner } from "./PiSpinner"
 import { Check, CircleAlert, CircleCheck, Info, TriangleAlert, X } from "@/components/kit/icons"
+import { t, tpl } from "../../../i18n/index.ts"
 
-/* ======================= 连接状态行 ======================= */
+/* ======================= Connection Status Line ======================= */
 
 export interface PiStatusLineProps {
   /**
-   * waiting = 断了、等下一次重连（倒计时）；reconnecting = 正在重连；offline = 断开满 30 秒（"已断开"）；
-   * restored = 刚恢复（"已重新连接"，产品里 1 秒后淡出）
+   * waiting = disconnected, awaiting next reconnect (countdown); reconnecting = attempting reconnect; offline = disconnected >= 30s ("Disconnected");
+   * restored = just reconnected ("Reconnected", fades out after 1s in product)
    */
   state: "waiting" | "reconnecting" | "offline" | "restored"
-  /** waiting：距下一次重连的秒数 */
+  /** waiting: seconds until next reconnect attempt */
   seconds?: number
-  /** 第几次重连（只进无障碍标签） */
+  /** Reconnect attempt number (accessibility label only) */
   attempt?: number
-  /** 第一次就连不上（LinkView.first）：文案改成"连不上服务器，N 秒后重试" */
+  /** Failed on first connect (LinkView.first): copy changes to "Unable to connect to server; retrying in N seconds" */
   first?: boolean
   /**
-   * P4.5：到时该消失了（"已重新连接"停留时间到）。正常动效下淡出（容器在淡出后卸掉它）；
-   * 减少动效时直接不渲染（design §4.7「"已重新连接"等淡出改成到时直接消失」）
+   * P4.5: ready to dismiss ("Reconnected" dwell finished). Fades out under normal motion (container unmounts afterward);
+   * hidden immediately under reduced motion (design section 4.7: "Reconnected" fade replaced by instant removal).
    */
   leaving?: boolean
-  /** 点"立即重连" */
+  /** Click "Reconnect now" */
   onReconnect?: () => void
   className?: string
 }
 
 /**
- * 顶栏下的连接状态行（design §5、A03 / A04 / K02）：只在异常时出现，正常态不画任何标记。
- * 高 --cw-pi-status-line-h（桌面 32、手机 36），底 --cw-pi-status-line-bg，字 --cw-pi-text-secondary；"立即重连"点击区 44（手机）。推断。
- * 读屏（design §4.7，P4.5）：整行是 role="status"，但播报的只是一段视觉隐藏的文字，它只在 state / first 变化时更新——
- * 倒计时秒数不进 live region，"4 秒后重连"只在进入 waiting 时读一次；屏幕上的秒数照常每秒变（对读屏隐藏）。
+ * Connection status line beneath the topbar (design section 5, A03 / A04 / K02): shown only when abnormal, renders nothing when healthy.
+ * Height --cw-pi-status-line-h (desktop 32, mobile 36), bg --cw-pi-status-line-bg, text --cw-pi-text-secondary; "Reconnect now" tap target 44 on mobile. Inferred.
+ * Screen readers (design section 4.7, P4.5): role="status" announces only visually hidden text updated on state / first changes --
+ * countdown seconds stay out of the live region so "reconnecting in 4 seconds" is read once when entering waiting; visible seconds still tick (aria-hidden).
  */
 export function PiStatusLine({ state, seconds = 0, attempt, first = false, leaving = false, onReconnect, className }: PiStatusLineProps) {
   const { fadeOut } = usePiMotion()
   let lead: ReactNode
   let text: string
-  let action: string | null = "立即重连"
+  let action: string | null = t("Reconnect now")
   switch (state) {
     case "waiting":
       lead = <AgentStatusMarker variant="hollow-circle" />
-      text = first ? `连不上服务器，${seconds} 秒后重试` : `与服务器断开，${seconds} 秒后重连`
+      text = first ? tpl`Unable to connect to server; retrying in ${seconds} seconds` : tpl`Disconnected from server; reconnecting in ${seconds} seconds`
       break
     case "reconnecting":
-      lead = <PiSpinner size={12} tone="muted" label="正在重连" />
-      text = "正在重连…"
+      lead = <PiSpinner size={12} tone="muted" label={t("Reconnecting")} />
+      text = t("Reconnecting…")
       action = null
       break
     case "offline":
       lead = <AgentStatusMarker variant="hollow-circle" />
-      text = "已断开"
+      text = t("Disconnected")
       break
     case "restored":
       lead = <Check aria-hidden size={14} strokeWidth={2} className="text-(--cw-blue)" />
-      text = "已重新连接"
+      text = t("Reconnected")
       action = null
       break
   }
-  // 播报文字只在进入新状态时取一次（React 文档的"根据上一次渲染调整 state"写法），倒计时变化不更新它
+  // Capture announcement text once per state transition (React "adjusting state during render" pattern); countdown ticks won't update it
   const announceKey = `${state}:${first ? 1 : 0}`
   const [announced, setAnnounced] = useState({ key: announceKey, text })
   if (announced.key !== announceKey) setAnnounced({ key: announceKey, text })
@@ -72,14 +73,14 @@ export function PiStatusLine({ state, seconds = 0, attempt, first = false, leavi
       data-pi-status-line={state}
       data-leaving={leaving ? "" : undefined}
       className={cn(
-        // 视觉审查第 1 轮（A6）：底色 = chip 灰（#E6E6E6），secondary 在上面只有 4.3:1 → 正文用 --cw-text-2（5.7）；链接 --cw-link 已在 pi-theme 压深（4.9）
+        // Visual review round 1 (A6): bg = chip gray (#E6E6E6), where secondary is only 4.3:1 -> body uses --cw-text-2 (5.7); --cw-link is darkened in pi-theme (4.9)
         "flex h-(--cw-pi-status-line-h) shrink-0 items-center justify-center gap-2 bg-(--cw-pi-status-line-bg) px-4 text-(length:--cw-text-md) leading-(--cw-leading-tight) text-(--cw-text-2)",
         leaving && "opacity-0 transition-opacity duration-300",
         className,
       )}
     >
-      {/* 绝对定位的视觉隐藏文字不参与 flex 排版，图不变 */}
-      <span className="sr-only">{attempt ? `${announced.text}（第 ${attempt} 次重连）` : announced.text}</span>
+      {/* Absolutely positioned sr-only text stays out of flex layout so visual geometry is unchanged */}
+      <span className="sr-only">{attempt ? tpl`${announced.text} (reconnect attempt ${attempt})` : announced.text}</span>
       <span aria-hidden className="flex size-4 shrink-0 items-center justify-center">
         {lead}
       </span>
@@ -87,7 +88,7 @@ export function PiStatusLine({ state, seconds = 0, attempt, first = false, leavi
         {text}
       </span>
       {action && (
-        // 点击区 44 高（-my-3 py-3）比状态行（手机 36）高，抬到 raised 层让它不被顶栏 / 流区盖住（design §4.4）
+        // 44px tap target (-my-3 py-3) exceeds status line (mobile 36); raise z-index so topbar / transcript won't cover it (design section 4.4)
         <InlineLink
           className="relative z-(--cw-pi-z-raised) -my-3 inline-flex shrink-0 items-center py-3 font-medium"
           href="#reconnect"
@@ -100,7 +101,7 @@ export function PiStatusLine({ state, seconds = 0, attempt, first = false, leavi
   )
 }
 
-/* ======================= 通知卡 ======================= */
+/* ======================= Notice Card ======================= */
 
 export interface PiNoticeAction {
   label: string
@@ -112,18 +113,18 @@ export interface PiNoticeCardProps {
   title: string
   body?: string
   actions?: PiNoticeAction[]
-  /** 后面还排着几条通知（右上灰字 "+N"） */
+  /** Number of notices queued behind this one (top-right gray "+N") */
   count?: number
-  /** 同 key 合并的次数（标题后灰字 "×N"） */
+  /** Merge count for the same key (gray "xN" after title) */
   merged?: number
-  /** desktop = 宽 420、文字按钮高 28（默认）；phone = 整宽，文字按钮与 × 的点击区 44（design §4.4） */
+  /** desktop = width 420, text button height 28 (default); phone = full width, text button and close tap targets 44 (design section 4.4) */
   variant?: "desktop" | "phone"
-  /** 整宽（父容器给宽度）；不传时 phone 整宽、desktop 420 */
+  /** Full width (parent supplies width); defaults to full width on phone, 420 on desktop */
   fullWidth?: boolean
   className?: string
-  /** 可交互（P5）：点了第 index 个文字按钮；不传 = 按钮不挂回调（画廊屏，DOM 不变） */
+  /** Interactive (P5): clicked text button at index; omitted = buttons have no handler (gallery, DOM unchanged) */
   onAction?: (index: number) => void
-  /** 可交互（P5）：点了 ×；不传 = 不挂回调 */
+  /** Interactive (P5): clicked close x; omitted = no handler */
   onDismiss?: () => void
 }
 
@@ -135,8 +136,8 @@ const NOTICE_ICON = {
 } as const
 
 /**
- * 通知卡（design F10）：白卡 + 浮层阴影；图标 + 标题 + 正文 + 文字按钮 + ×，右上 "+N"。
- * 颜色只给状态：warning 黑三角、error 红圈、success 蓝勾、info 灰 i。推断（Cursor 帧里没有通知卡）。
+ * Notice card (design F10): white card + popover shadow; icon + title + body + text actions + close x, top-right "+N".
+ * Color encodes status only: warning black triangle, error red circle, success blue check, info gray i. Inferred (no notice cards in Cursor frames).
  */
 export function PiNoticeCard({
   level,
@@ -155,13 +156,13 @@ export function PiNoticeCard({
   const wide = fullWidth ?? phone
   return (
     <div
-      // design §4.7：只有 error 用 alert（assertive），info / success / warning 用 status（polite）
+      // design section 4.7: only error uses alert (assertive); info / success / warning use status (polite)
       role={level === "error" ? "alert" : "status"}
       data-pi-notice={level}
       data-variant={variant}
       className={cn(
         "relative flex gap-3 rounded-(--cw-radius-card) bg-(--cw-surface) text-left shadow-(--cw-shadow-popover)",
-        // 手机：44 高的文字按钮自带上下留白，所以有按钮时底边距收到 4
+        // Mobile: 44px text buttons carry vertical padding, so tighten bottom padding to 4 when actions exist
         phone && actions.length > 0 ? "pt-3 pr-3 pb-1 pl-3.5" : "py-3 pr-3 pl-3.5",
         wide ? "w-full" : "w-[420px] max-w-full",
         className,
@@ -170,7 +171,7 @@ export function PiNoticeCard({
       <span className="mt-0.5 flex size-4 shrink-0 items-center justify-center">{NOTICE_ICON[level]}</span>
       <div className="flex min-w-0 flex-1 flex-col">
         <div className={cn("flex items-baseline gap-1.5", phone ? "pr-[76px]" : "pr-14")}>
-          {/* 只有一句话的通知不加粗到 semibold：一行粗字在浮层里太抢 */}
+          {/* Single-line notices stop at medium instead of semibold: a bold floating line is too loud */}
           <span className={cn("text-(length:--cw-text-base) leading-[20px] text-(--cw-text)", body ? "font-semibold" : "font-medium")}>{title}</span>
           {merged ? <span className="text-(length:--cw-text-sm) text-(--cw-pi-text-secondary)">×{merged}</span> : null}
         </div>
@@ -202,7 +203,7 @@ export function PiNoticeCard({
         ) : null}
         <GhostIconButton
           size="sm"
-          label="关闭通知"
+          label={t("Dismiss notification")}
           icon={<X />}
           onClick={onDismiss}
           className={phone ? "size-11 rounded-full [&>svg]:size-4" : undefined}
@@ -212,7 +213,7 @@ export function PiNoticeCard({
   )
 }
 
-/* ======================= 居中状态块 ======================= */
+/* ======================= Centered State Block ======================= */
 
 export interface PiCenteredStateProps {
   icon?: ReactNode
@@ -220,16 +221,16 @@ export interface PiCenteredStateProps {
   title: ReactNode
   body?: ReactNode
   actions?: ReactNode
-  /** 动作行的 class（手机整宽竖排时传 "w-full"） */
+  /** Class for action row (pass "w-full" for full-width stacked buttons on mobile) */
   actionsClassName?: string
   className?: string
 }
 
-/** 居中的空 / 加载 / 错误块（design A06、J08、清单·错误边界） */
+/** Centered empty / loading / error block (design A06, J08, checklist error boundary) */
 export function PiCenteredState({ icon, spinner, title, body, actions, actionsClassName, className }: PiCenteredStateProps) {
   return (
     <div data-pi-centered="" className={cn("flex flex-col items-center px-6 text-center", className)}>
-      {spinner ? <PiSpinner size={18} tone="muted" label="正在加载" className="mb-3" /> : null}
+      {spinner ? <PiSpinner size={18} tone="muted" label={t("Loading")} className="mb-3" /> : null}
       {icon != null ? <div className="mb-4 flex items-center justify-center">{icon}</div> : null}
       <div className="text-(length:--cw-text-lg) leading-[22px] font-semibold text-(--cw-text)">{title}</div>
       {body != null ? (
@@ -242,7 +243,7 @@ export function PiCenteredState({ icon, spinner, title, body, actions, actionsCl
   )
 }
 
-/* ======================= 跨区占位 ======================= */
+/* ======================= Cross-Area Placeholder ======================= */
 
 export interface PiSlotProps {
   label: string
@@ -250,7 +251,7 @@ export interface PiSlotProps {
   className?: string
 }
 
-/** 别区导出件还没到时的中性占位（design §6.6）：虚线框 + "待 b 区交付：PiTranscript"。终版截图里不能出现 */
+/** Neutral placeholder for pending cross-area exports (design section 6.6): dashed border + label. Must not appear in final screenshots */
 export function PiSlot({ label, height, className }: PiSlotProps) {
   return (
     <div
@@ -266,7 +267,7 @@ export function PiSlot({ label, height, className }: PiSlotProps) {
   )
 }
 
-/* ======================= 可撤销轻提示（Undo Toast） ======================= */
+/* ======================= Undo Toast ======================= */
 
 export interface PiUndoToastProps {
   message: string
@@ -283,7 +284,7 @@ export interface PiUndoToastProps {
  */
 export function PiUndoToast({
   message,
-  undoLabel = "撤销",
+  undoLabel = t("Revoke"),
   durationMs = 4000,
   onUndo,
   onDismiss,
@@ -320,7 +321,7 @@ export function PiUndoToast({
           >
             {undoLabel}
           </button>
-          <GhostIconButton size="sm" label="关闭" icon={<X />} onClick={onDismiss} />
+          <GhostIconButton size="sm" label={t("Close")} icon={<X />} onClick={onDismiss} />
         </div>
       </div>
       <div aria-hidden className="h-[2px] w-full bg-(--cw-divider-soft)">

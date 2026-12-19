@@ -1,11 +1,11 @@
-/** b/task-panel：r-s1 运行中，task_list_state 4 项（2 完成 / 1 进行中 / 1 待做）→ tray「任务 2/4」选中、面板打开。 */
+/** b/task-panel: r-s1 running, task_list_state has 4 items (2 completed / 1 in progress / 1 pending) -> tray "Tasks 2/4" selected, panel open. */
 import { STREAMING } from "../shared.ts"
 import { MOCK_NOW, type PiLiveFixture } from "../types.ts"
 
 const fixture: PiLiveFixture = {
   id: "task-panel",
   now: MOCK_NOW,
-  note: "面板开着、pill 选中是界面状态（usePiUiState），不在 relay 里。",
+  note: "Panel open state and selected pill are UI state (usePiUiState), not in relay.",
   relay: { ...STREAMING },
 }
 export default fixture

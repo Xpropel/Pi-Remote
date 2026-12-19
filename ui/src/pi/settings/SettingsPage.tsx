@@ -1,14 +1,14 @@
 /**
- * 桌面设置页 v2 外壳。
+ * Desktop Settings v2 shell.
  *
- * 结构照设计册第 1 节：
- *   左栏 260（「设置」标题 / 返回会话 / 11 页签，行高 30、图标 15）
- *   → 内容列 692 水平居中（使用活动 880）
- *   → 右上为页面内容；无窗口控制按钮。
+ * Structure follows design book section 1:
+ *   Left rail 260 ("Settings" heading / Back to session / 11 tabs, row height 30, icon 15)
+ *   -> Content column 692 centered (880 for Usage activity)
+ *   -> Top-right renders page content; no window control buttons.
  *
- * 入口：宿主渲染 <SettingsPage p={...} />（设置是全页覆盖层，关闭/返回 = p.act.openSession()）。
- * theme 可由宿主显式传入；不传时跟随当前文档主题。
- * 第二阶段页面不要改这个文件：改对应 pages/*.tsx 即可。
+ * Entry: host renders <SettingsPage p={...} /> (full-page overlay; close/back = p.act.openSession()).
+ * Host may pass `theme` explicitly; otherwise follows current document theme.
+ * Phase-2 pages must not edit this file; edit the corresponding pages/*.tsx instead.
  */
 import { useCallback, useMemo, useRef, useState, type ComponentType } from "react"
 import { ArrowUpCircle, RotateCw } from "lucide-react"
@@ -45,6 +45,7 @@ import { ShortcutsPage } from "./pages/ShortcutsPage"
 import { UsagePage } from "./pages/UsagePage"
 import "./tokens.css"
 import "./settings.css"
+import { t, tpl } from "../../i18n/index.ts"
 
 const PAGE_COMPONENTS: Record<SettingsPageId, ComponentType> = {
   general: GeneralPage,
@@ -73,15 +74,15 @@ function themeFromDocument(): SettingsTheme {
 
 export interface SettingsPageProps {
   p: PiContainerProps
-  /** 实际明暗；不传读 <html data-pi-theme>，再退系统偏好。 */
+  /** Resolved theme; falls back to <html data-pi-theme>, then system preference. */
   theme?: SettingsTheme
-  /** 受控当前页；不传用内部状态。 */
+  /** Controlled active page; uses internal state when omitted. */
   page?: SettingsPageId
-  /** 初次打开的页（仅非受控时使用），默认「通用」。 */
+  /** Initial page (uncontrolled mode only), defaults to "General". */
   initialPage?: SettingsPageId
-  /** 切页通知（受控 / 非受控都会调用）。 */
+  /** Page change callback (invoked in both controlled and uncontrolled modes). */
   onPageChange?: (page: SettingsPageId) => void
-  /** 自定义返回；默认 p.act.openSession()（回原会话，不新建）。 */
+  /** Custom back handler; defaults to p.act.openSession() (returns to previous session without creating a new one). */
   onBack?: () => void
 }
 
@@ -115,7 +116,7 @@ export function SettingsPage({ p, theme, page, initialPage, onPageChange, onBack
   const [prefs, prefActions] = useSettingsLocalState({
     onPersistError: (next, prev) => {
       showToast(
-        next.language !== prev.language ? "无法保存语言设置，请允许浏览器存储。" : "无法保存设置，请允许浏览器存储。",
+        next.language !== prev.language ? t("Unable to save language. Allow browser storage and try again.") : t("Unable to save settings. Please allow browser storage."),
         "bad",
       )
     },
@@ -149,8 +150,8 @@ export function SettingsPage({ p, theme, page, initialPage, onPageChange, onBack
   )
 
   const rootRef = useRef<HTMLDivElement | null>(null)
-  // 对话框语义（A11Y-01）：打开聚焦导航首项、Tab 在设置内循环、Esc 回原会话、关闭还焦点给触发器。
-  // 设置里再开的配对 / 诊断 / 菜单更高一层：piDialogOf / DOM 检测到它们时不抢 Esc。
+  // Dialog semantics (A11Y-01): focus first nav item on open, trap Tab inside Settings, Esc returns to session, restore focus to trigger on close.
+  // Nested pairing / diagnostics / menu dialogs sit above Settings: yield Esc when detected via piDialogOf / DOM.
   useSettingsDialogFocus({
     rootRef,
     initialFocusSelector: ".settings-nav-item",
@@ -174,19 +175,19 @@ export function SettingsPage({ p, theme, page, initialPage, onPageChange, onBack
         ref={rootRef}
         className="settings-root"
         data-pi-settings=""
-        // 恒为 cursor：tokens.css 的颜色块与 settings.css 的焦点环选择器按这个属性命中（去掉会改变优先级）
+        // Always "cursor": color blocks in tokens.css and focus rings in settings.css match this attribute (removing alters specificity)
         data-pi-settings-style="cursor"
         data-pi-theme={activeTheme}
         data-pi-settings-page={activePage}
         role="dialog"
         aria-modal="true"
-        aria-label="设置"
+        aria-label={t("Settings")}
         tabIndex={-1}
       >
-        <aside className="settings-rail" aria-label="设置导航">
-          <div className="settings-rail-title">设置</div>
+        <aside className="settings-rail" aria-label={t("Settings navigation")}>
+          <div className="settings-rail-title">{t("Settings")}</div>
           <SettingsBackButton onClick={act.back} />
-          <nav className="settings-nav" aria-label="设置页面">
+          <nav className="settings-nav" aria-label={t("Settings page")}>
             {SETTINGS_PAGES.map((entry) => {
               const current = entry.id === activePage
               return (
@@ -243,10 +244,10 @@ function SettingsRailRestart() {
   })
   const updateTone = updateFailed ? "bad" : "warn"
   const updateTitle = piUpdate.running
-    ? "正在更新 Pi…"
+    ? t("Updating Pi…")
     : updateFailed
-      ? "更新 Pi 失败"
-      : `发现 Pi 新版本 ${piUpdate.update?.latestVersion ?? ""}`
+      ? t("Failed to update Pi")
+      : tpl`New Pi version available: ${piUpdate.update?.latestVersion ?? ""}`
 
   const banner = settingsPiRestartBannerOf({
     pendingRestart: restart.pendingRestart,

@@ -1,13 +1,13 @@
 /**
- * shiki 高亮的 React 接线（带跨挂载缓存；UI 低危 19）。
+ * React hook for shiki highlighting with cross-mount cache (UI low-19).
  *
- * 与 ui/src/pi/hooks/useHighlightLines.ts 的行为差别只在"结果从哪来"：
- *  - 命中缓存时**首次渲染**就返回着色行（翻页回来不再先闪纯文本）；
- *  - 未命中时仍按 code/lang 绑定结果，旧结果不会串到新代码上；
- *  - 并发挂载同一块共用一次着色（highlightCache 的 in-flight 去重）。
+ * Differs from ui/src/pi/hooks/useHighlightLines.ts only in where results come from:
+ *  - On cache hit, returns highlighted lines on the **first render** (no plain-text flash when scrolling back);
+ *  - On cache miss, still binds result to code/lang so stale results never leak onto new code;
+ *  - Concurrent mounts of the same block share one highlight pass (in-flight dedup in highlightCache).
  *
- * 语言不认识 / 加载失败仍是 null（调用方渲染纯文本），且不写缓存，下次还能重试。
- * 单块超过缓存上限时结果只留在本次挂载的 state 里（照样显示，只是下次要重着色）。
+ * Unknown languages / load failures still return null (plain text) and are not cached so retries remain possible.
+ * Blocks exceeding cache cap stay in local state for the current mount only.
  */
 import { useEffect, useState } from "react"
 import type { HighlightLine } from "@/pi/model/highlight"

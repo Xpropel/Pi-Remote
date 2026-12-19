@@ -19,6 +19,7 @@ import { pairLookupFrame } from "./protocol.ts"
 import { safeStore } from "./relayHelpers.ts"
 import { PROBE_TIMEOUT_MS, type Notice, type RelayQueryWaiter } from "./relayTypes.ts"
 import { viewerIdentity as viewerIdentityFacade, type ViewerIdentityCore } from "./viewerIdentity.ts"
+import { t } from "../i18n/index.ts"
 
 export interface UseRelayConnectionOpsArgs {
   wsRef: MutableRefObject<WebSocket | null>
@@ -104,7 +105,7 @@ export function useRelayConnectionOps(args: UseRelayConnectionOpsArgs) {
   const sendQuery = useCallback(
     (frame: Record<string, unknown>) => {
       const ws = wsRef.current
-      if (!ws || ws.readyState !== WebSocket.OPEN) return Promise.reject(new RelayError("offline", "连接不可用"))
+      if (!ws || ws.readyState !== WebSocket.OPEN) return Promise.reject(new RelayError("offline", t("Connection unavailable")))
       const id = "q" + (++querySeq.current) + "_" + Math.random().toString(36).slice(2, 8)
       return new Promise<Record<string, unknown>>((resolve, reject) => {
         const timer = window.setTimeout(() => {
@@ -117,7 +118,7 @@ export function useRelayConnectionOps(args: UseRelayConnectionOpsArgs) {
         } catch {
           window.clearTimeout(timer)
           queriesRef.current.delete(id)
-          reject(new RelayError("offline", "发送失败"))
+          reject(new RelayError("offline", t("Send failed")))
         }
       })
     },
@@ -134,7 +135,7 @@ export function useRelayConnectionOps(args: UseRelayConnectionOpsArgs) {
         authedRef.current = false
         setAuthed(false)
         channel.disconnected()
-        rejectQueries(new RelayError("offline", "连接已断开"))
+        rejectQueries(new RelayError("offline", t("Connection disconnected")))
       }
       backoffRef.current = 1000
       connectRef.current()
@@ -164,7 +165,7 @@ export function useRelayConnectionOps(args: UseRelayConnectionOpsArgs) {
     (value: string) => {
       const next = value.trim()
       if (!next) {
-        setAuthError("请输入 viewerToken")
+        setAuthError(t("Enter viewerToken"))
         return
       }
       safeStore.set("pi_remote_viewer_token", next)
@@ -179,14 +180,14 @@ export function useRelayConnectionOps(args: UseRelayConnectionOpsArgs) {
   const checkSwitchedRoom = useCallback(
     async (roomId: string, sessionFile: string) => {
       try {
-        const state = (await channel.command(roomId, "get_state", {}, "校验超时")) as { sessionFile?: string } | null
+        const state = (await channel.command(roomId, "get_state", {}, t("Verification timed out"))) as { sessionFile?: string } | null
         const actual = state && state.sessionFile ? String(state.sessionFile).replace(/\\/g, "/") : ""
         expectedSessionFile.current = null
         expectedRoomId.current = null
         const switchedRoom = roomsRef.current.find((room) => room.id === roomId)
         const platform = switchedRoom ? devicePlatformOf(devicesRef.current, roomDeviceId(switchedRoom)) : undefined
         if (actual && !samePath(actual, sessionFile, platform)) {
-          setNotice({ text: "切换后的会话与预期不一致，请从左侧列表确认要看哪个。", tone: "warn" })
+          setNotice({ text: t("The switched session doesn't match expectations. Confirm which session to view in the list on the left."), tone: "warn" })
         }
       } catch {
         expectedSessionFile.current = null
@@ -198,7 +199,7 @@ export function useRelayConnectionOps(args: UseRelayConnectionOpsArgs) {
 
   const lookupPairLink = useCallback(
     async (code: string): Promise<PairLookupInfo> => {
-      const data = await channel.raw(pairLookupFrame(code), "没有收到回应，请重试")
+      const data = await channel.raw(pairLookupFrame(code), t("No response received. Please try again."))
       const info = parsePairLookup(data)
       pairLookupStashRef.current = { code, info }
       return info

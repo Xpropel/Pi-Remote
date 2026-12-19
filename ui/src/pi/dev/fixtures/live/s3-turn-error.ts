@@ -1,6 +1,6 @@
 /**
- * s3/turn-error：最后一轮以出错结束。出错行写人话"这一轮出错了：模型服务繁忙（529）"，灰字「详情 ›」点开是排好版的错误体，
- * 「重新回答」只挂在这一轮（上一轮成功的回复不挂）；回合以出错结束，所以中途失败的终端卡保持展开。
+ * s3/turn-error: last turn ended with an error. Error line displays human-readable text ("This turn failed: model service busy (529)") with muted "Details ›" expanding the formatted error payload;
+ * "Regenerate" only attaches to this turn (not the prior succeeded turn); because the turn ended in error, the mid-turn failed terminal card stays expanded.
  */
 import type { Block, Item } from "../../../../relay/transcript.ts"
 import { BASE, tool, transcriptOf } from "../shared.ts"
@@ -18,8 +18,8 @@ function assistant(key: string, at: number, durationMs: number, stopReason: stri
 }
 
 const FAILED = [
-  `✔ 普通价格 (0.4ms)`,
-  `✖ 千分位 (0.6ms)`,
+  `✔ regular price (0.4ms)`,
+  `✖ thousands separator (0.6ms)`,
   `  AssertionError [ERR_ASSERTION]: Expected values to be strictly equal:`,
   `  + '¥12345.00'`,
   `  - '¥12,345.00'`,
@@ -31,16 +31,16 @@ const FAILED = [
 ].join("\n")
 
 const ITEMS: Item[] = [
-  { kind: "user", key: "u-s3e-1", text: "format.js 是干什么的？", images: [], timestamp: T0, from: "remote", status: "delivered" },
-  assistant("a-s3e-2", T0 + 2 * S, 6 * S, "stop", [{ kind: "text", text: "`format.js` 只有一个 `formatPrice(cents)`：把整数分格式化成 `¥12.30` 这样的价格字符串。" }], {
+  { kind: "user", key: "u-s3e-1", text: "What does format.js do?", images: [], timestamp: T0, from: "remote", status: "delivered" },
+  assistant("a-s3e-2", T0 + 2 * S, 6 * S, "stop", [{ kind: "text", text: "`format.js` only exports `formatPrice(cents)`: formats integer cents into a price string like `¥12.30`." }], {
     usage: { totalTokens: 3_100 },
   }),
-  { kind: "user", key: "u-s3e-3", text: "把 format.js 里的 TODO 实现了，跑测试", images: [], timestamp: T1, from: "remote", status: "delivered" },
+  { kind: "user", key: "u-s3e-3", text: "Implement the TODO in format.js and run the tests", images: [], timestamp: T1, from: "remote", status: "delivered" },
   assistant("a-s3e-4", T1 + 2 * S, 4 * S, "toolUse", [
-    { kind: "text", text: "先跑一遍测试看现状：" },
+    { kind: "text", text: "Run the tests first to check the current state:" },
     tool("t-s3e-test", "bash", { command: "node --test format.test.js" }, FAILED, { state: "output-error" }),
   ]),
-  assistant("a-s3e-5", T1 + 8 * S, 2 * S, "toolUse", [tool("t-s3e-read", "read", { path: "format.js" }, "function formatPrice(cents) {\n  // TODO: 千分位\n}\n")]),
+  assistant("a-s3e-5", T1 + 8 * S, 2 * S, "toolUse", [tool("t-s3e-read", "read", { path: "format.js" }, "function formatPrice(cents) {\n  // TODO: thousands separator\n}\n")]),
   assistant("a-s3e-6", T1 + 12 * S, 1 * S, "error", [], {
     errorMessage:
       '529 {"type":"error","error":{"type":"overloaded_error","message":"Overloaded"},"request_id":"req_011CV8x2k7QmZbN3pTfHw4Ye"}',
@@ -50,7 +50,7 @@ const ITEMS: Item[] = [
 const fixture: PiLiveFixture = {
   id: "s3-turn-error",
   now: MOCK_NOW,
-  note: "S3 第三轮：最后一轮以 529 出错结束：人话出错行 + 详情（排好版的错误体）+ 重新回答只挂这一轮；出错结束所以失败卡展开。",
+  note: "S3 round 3: final turn ends with 529 error: human-readable error line + details (formatted body) + regenerate only on this turn; failed card stays expanded because the turn errored.",
   relay: {
     ...BASE,
     transcript: transcriptOf(ITEMS),

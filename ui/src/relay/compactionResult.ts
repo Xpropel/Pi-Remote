@@ -1,9 +1,10 @@
-/** Compact 量化呈现的纯逻辑（R3-3 第 2 项）：从 compact 命令回包 / compaction_end 事件里
- *  提取 tokensBefore / estimatedTokensAfter 并拼成一行量化文案。
+/** Pure logic for quantitative compaction display (R3-3 item 2): extract tokensBefore / estimatedTokensAfter
+ *  from compact command replies / compaction_end events and join into one quantitative line.
  *
- *  诚实口径：任一值缺失就省略对应段，绝不编造、绝不用 contextUsage 的当前值冒充压缩后值。
+ *  Honest convention: omit any missing segment; never fabricate or pass off current contextUsage as post-compaction value.
  */
 
+import { tpl, getLanguage } from "../i18n/index.ts"
 export type CompactionNumbers = {
   tokensBefore?: number
   estimatedTokensAfter?: number
@@ -13,11 +14,11 @@ function finiteCount(value: unknown): number | undefined {
   return typeof value === "number" && Number.isFinite(value) && value >= 0 ? value : undefined
 }
 
-/** 从任意回包/事件对象里提取量化数值；两个都缺 → null（无量化可呈）。 */
+/** Extract numeric values from any reply/event object; both missing -> null (nothing quantitative to show). */
 export function compactionNumbersOf(data: unknown): CompactionNumbers | null {
   if (!data || typeof data !== "object") return null
   const rec = data as Record<string, unknown>
-  // compaction_end 事件把结果放在 result 里；compact 命令回包是平铺的。两处都认。
+  // compaction_end puts the result under result; compact command reply is flat. Handle both.
   const nested = rec.result && typeof rec.result === "object" ? (rec.result as Record<string, unknown>) : null
   const before = finiteCount(rec.tokensBefore) ?? (nested ? finiteCount(nested.tokensBefore) : undefined)
   const after = finiteCount(rec.estimatedTokensAfter) ?? (nested ? finiteCount(nested.estimatedTokensAfter) : undefined)
@@ -29,11 +30,11 @@ export function compactionNumbersOf(data: unknown): CompactionNumbers | null {
 }
 
 export function formatTokenCount(value: number): string {
-  return Math.round(value).toLocaleString("zh-CN")
+  return Math.round(value).toLocaleString(getLanguage())
 }
 
-/** 量化文案：两值齐 → "已压缩：约 X tokens → Y tokens，省约 Z tokens（约 P%）"；
- *  只剩一段就只呈那一段；无值 → 空串（呈现层回退无量文案）。 */
+/** Quantitative copy: both present -> "Compacted: ~X -> Y tokens, saved ~Z tokens (~P%)";
+ *  only one present -> show that segment only; neither -> empty string (layer falls back to non-quantitative copy). */
 export function compactionResultText(numbers: CompactionNumbers | null): string {
   if (!numbers) return ""
   const before = numbers.tokensBefore
@@ -42,11 +43,11 @@ export function compactionResultText(numbers: CompactionNumbers | null): string 
     const saved = before - after
     if (saved > 0 && before > 0) {
       const pct = Math.round((saved / before) * 100)
-      return `已压缩：约 ${formatTokenCount(before)} tokens → ${formatTokenCount(after)} tokens，省约 ${formatTokenCount(saved)} tokens（约 ${pct}%）`
+      return tpl`Compacted: ~${formatTokenCount(before)} tokens → ${formatTokenCount(after)} tokens, saving ~${formatTokenCount(saved)} tokens (~${pct}%)`
     }
-    return `已压缩：约 ${formatTokenCount(before)} tokens → ${formatTokenCount(after)} tokens`
+    return tpl`Compacted: ~${formatTokenCount(before)} tokens → ${formatTokenCount(after)} tokens`
   }
-  if (before != null) return `已压缩：压缩前约 ${formatTokenCount(before)} tokens`
-  if (after != null) return `已压缩：压缩后约 ${formatTokenCount(after)} tokens`
+  if (before != null) return tpl`Compacted: ~${formatTokenCount(before)} tokens before compaction`
+  if (after != null) return tpl`Compacted: ~${formatTokenCount(after)} tokens after compaction`
   return ""
 }

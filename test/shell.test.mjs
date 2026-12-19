@@ -1,7 +1,7 @@
-// 第 2 章 P0 桌面壳：断点 / 侧栏两档 / 会话项降级 / 令牌消费 / 源码守卫。
-// P7 B2a（决定 17）：旧桌面壳（shell/*.tsx、shell.css、agent-window.css、inspectorModel / skeletonModel / agentWindow）删了，
-// 读它们源码 / CSS 的用例删掉；保留的模型（breakpoints、shellModel、searchModel、deviceStripModel、connectionChip、useLinkState）照旧；
-// 布局尺寸改读 pi-theme.css，⌘K 改查新界面的快捷键表与 PiSidebar。逐条清单见 R2/test-rewrite.md。
+// Chapter 2 P0 desktop shell: breakpoints, two-tier sidebar, session row fallbacks, tokens, source guards.
+// Legacy desktop shell files were removed in P7 B2a; retained models (breakpoints, shellModel,
+// searchModel, deviceStripModel, connectionChip, useLinkState) remain tested here, layout dimensions
+// are read from pi-theme.css, and Cmd+K checks shortcuts.ts and PiSidebar.
 import test from "node:test"
 import { readFileSync } from "node:fs"
 import assert from "node:assert/strict"
@@ -38,7 +38,7 @@ const source = (path) => readFileSync(new URL(path, import.meta.url), "utf8")
 const useRelayTs = source("../ui/src/relay/useRelay.ts")
 const useLinkStateTs = source("../ui/src/shell/useLinkState.ts")
 
-test("桌面壳断点：768 / 1024 / 1280 / 1600 / 1920 边界", () => {
+test("desktop shell breakpoints: 768 / 1024 / 1280 / 1600 / 1920 boundaries", () => {
   assert.deepEqual([...BREAKPOINTS], [768, 1024, 1280, 1600, 1920])
   assert.equal(bpOf(0), "xs")
   assert.equal(bpOf(767), "xs")
@@ -51,7 +51,7 @@ test("桌面壳断点：768 / 1024 / 1280 / 1600 / 1920 边界", () => {
   assert.equal(bpOf(1600), "xl")
   assert.equal(bpOf(1919), "xl")
   assert.equal(bpOf(1920), "2xl")
-  // P11 迁移：产品布局断点 1024 → 768（≤767 移动 / ≥768 桌面）
+  // P11 migration: product layout breakpoint 1024 -> 768 (<=767 mobile / >=768 desktop)
   assert.equal(PI_LAYOUT_BREAKPOINT, 768)
   assert.equal(isDesktop(767), false)
   assert.equal(isDesktop(768), true)
@@ -62,7 +62,7 @@ test("桌面壳断点：768 / 1024 / 1280 / 1600 / 1920 边界", () => {
 })
 
 
-test("侧栏两档：md 默认 rail，lg+ 默认 expanded；宽度 240 / 256 / 48", () => {
+test("sidebar two modes: md defaults to rail, lg+ defaults to expanded; widths 240 / 256 / 48", () => {
   assert.equal(sidebarDefault("md"), "rail")
   assert.equal(sidebarDefault("lg"), "expanded")
   assert.equal(sidebarDefault("xl"), "expanded")
@@ -74,17 +74,17 @@ test("侧栏两档：md 默认 rail，lg+ 默认 expanded；宽度 240 / 256 / 4
   assert.equal(sidebarWidth("2xl", "expanded"), 256)
 })
 
-test("会话时间四档：今天 HH:mm / 昨天 HH:mm / 今年 M月d日 / 跨年 yyyy/M/d", () => {
+test("session timestamp tiers: HH:mm today, Yesterday HH:mm, M/d this year, yyyy/M/d prior years", () => {
   const now = new Date(2026, 9, 22, 14, 30).getTime()
   assert.equal(sessionTimeLabel(new Date(2026, 9, 22, 9, 5).getTime(), now), "09:05")
-  assert.equal(sessionTimeLabel(new Date(2026, 9, 21, 23, 59).getTime(), now), "昨天 23:59")
-  assert.equal(sessionTimeLabel(new Date(2026, 7, 3, 12, 0).getTime(), now), "8月3日")
+  assert.equal(sessionTimeLabel(new Date(2026, 9, 21, 23, 59).getTime(), now), "Yesterday 23:59")
+  assert.equal(sessionTimeLabel(new Date(2026, 7, 3, 12, 0).getTime(), now), "8/3")
   assert.equal(sessionTimeLabel(new Date(2025, 11, 31, 12, 0).getTime(), now), "2025/12/31")
   assert.equal(sessionTimeLabel(0, now), "")
   assert.equal(sessionTimeLabel(Number.NaN, now), "")
 })
 
-test("会话副标题只降级到 cwd，活动时间回落到房间 lastActivity，不伪造", () => {
+test("session preview falls back only to cwd; activity time falls back to room lastActivity without inventing values", () => {
   assert.equal(sessionPreview({ cwd: "/Users/user/CLI/Pi-Remote" }), "/Users/user/CLI/Pi-Remote")
   assert.equal(sessionPreview({ cwd: "" }), "")
   const rooms = [{ id: "room-1", lastActivity: 1_700_000_000_000 }]
@@ -93,17 +93,17 @@ test("会话副标题只降级到 cwd，活动时间回落到房间 lastActivity
   assert.equal(sessionActivityAt({ id: "gone", updatedAt: 0 }, rooms), 0)
 })
 
-test("链路三态：authed / 曾经连上 / 无记录；文案与颜色语义分开", () => {
+test("link three states: authed / everConnected / never; labels separate from color semantics", () => {
   assert.equal(linkStateOf({ authed: true, everConnected: false, retryAt: null }), "connected")
   assert.equal(linkStateOf({ authed: false, everConnected: true, retryAt: 123 }), "reconnecting")
   assert.equal(linkStateOf({ authed: false, everConnected: false, retryAt: 123 }), "reconnecting")
   assert.equal(linkStateOf({ authed: false, everConnected: false, retryAt: null }), "offline")
-  assert.equal(linkLabel("connected"), "已连接")
-  assert.equal(linkLabel("reconnecting"), "重连中")
-  assert.equal(linkLabel("offline"), "离线")
+  assert.equal(linkLabel("connected"), "Connected")
+  assert.equal(linkLabel("reconnecting"), "Reconnecting")
+  assert.equal(linkLabel("offline"), "Offline")
 })
 
-test("设备行：在线优先、组内首次连接从早到晚，上限 6 + N，当前设备不置顶", () => {
+test("device strip: online first, ascending firstSeenAt within group, cap 6 + N, selected device not pinned", () => {
   const device = (id, online, firstSeenAt = null, lastAttachAt = null) => ({
     id,
     accountId: "a",
@@ -112,7 +112,7 @@ test("设备行：在线优先、组内首次连接从早到晚，上限 6 + N�
     online,
     projects: [],
     firstSeenAt,
-    // 故意与 firstSeenAt 反向：排序若还看最近活跃，结果会完全不同。
+    // Intentionally opposite of firstSeenAt so sorting by lastAttachAt would fail
     lastAttachAt,
     windowExpiresAt: null,
     auth: "token",
@@ -130,27 +130,27 @@ test("设备行：在线优先、组内首次连接从早到晚，上限 6 + N�
   ]
   const ordered = ["d0", "d1", "d2", "d3", "d4", "d5", "d6", "d7"]
   assert.equal(SHELL_DEVICE_LIMIT, 6)
-  assert.deepEqual(sortShellDevices(devices).map((row) => row.id), ordered, "在线在前，同组按首次连接升序")
+  assert.deepEqual(sortShellDevices(devices).map((row) => row.id), ordered, "online first, ascending firstSeenAt within group")
 
   const fallback = shellDeviceSelection(devices, null)
   assert.deepEqual(fallback.visible.map((row) => row.id), ordered.slice(0, 6))
   assert.equal(fallback.overflow, 2)
   assert.equal(fallback.current, null)
 
-  // 选中第 7 台（d7）不能把它挪到第 1 槽：正常留在 overflow，前 6 槽顺序不变。
+  // Selecting d7 must not move it into slot 1; it stays in overflow
   const picked = shellDeviceSelection(devices, "d7")
   assert.equal(picked.current?.id, "d7")
   assert.deepEqual(picked.visible.map((row) => row.id), ordered.slice(0, 6))
-  assert.equal(picked.visible.some((row) => row.id === "d7"), false, "当前设备不在前 6 时正常溢出")
+  assert.equal(picked.visible.some((row) => row.id === "d7"), false, "selected device outside top 6 stays in overflow")
   assert.equal(picked.overflow, 2)
 
-  // 选中前排设备也只改高亮，不改变槽位顺序。
+  // Selecting an early device only changes highlight, not slot order
   const early = shellDeviceSelection(devices, "d2")
   assert.equal(early.visible[0].id, "d0")
-  assert.deepEqual(early.visible.map((row) => row.id), picked.visible.map((row) => row.id), "点击只改 selected，不重排")
+  assert.deepEqual(early.visible.map((row) => row.id), picked.visible.map((row) => row.id), "click changes selected only, never reorders")
 })
 
-test("设备排序：在线优先，老数据回退 lastAttachAt，缺失时间排最后，同刻稳定", () => {
+test("device sorting: online first, fallback to lastAttachAt, missing times last, deterministic ties", () => {
   const device = (id, online, firstSeenAt = null, lastAttachAt = null) => ({
     id,
     accountId: "a",
@@ -165,35 +165,35 @@ test("设备排序：在线优先，老数据回退 lastAttachAt，缺失时间�
     paired: true,
   })
   const mixed = [device("offline-first", false, 1), device("online-late", true, 999)]
-  assert.deepEqual(sortShellDevices(mixed).map((row) => row.id), ["online-late", "offline-first"], "在线优先于更早的离线设备")
+  assert.deepEqual(sortShellDevices(mixed).map((row) => row.id), ["online-late", "offline-first"], "online ranks ahead of earlier offline device")
 
-  // 老 relay / 老索引没有 firstSeenAt：回退 lastAttachAt；两边都没有就排最后，不伪造 now。
+  // Legacy relay/index lacking firstSeenAt falls back to lastAttachAt; missing both ranks last
   const legacy = [
     device("legacy-new", true, null, 900),
     device("legacy-old", true, null, 100),
     device("unknown", true, null, null),
     device("legacy-mid", true, null, 500),
   ]
-  assert.equal(deviceFirstSeenAt(legacy[0]), 900, "老数据回退 lastAttachAt")
-  assert.equal(deviceFirstSeenAt(legacy[2]), 0, "无时间不伪造")
+  assert.equal(deviceFirstSeenAt(legacy[0]), 900, "legacy data falls back to lastAttachAt")
+  assert.equal(deviceFirstSeenAt(legacy[2]), 0, "missing timestamp never fabricated")
   assert.deepEqual(sortShellDevices(legacy).map((row) => row.id), ["legacy-old", "legacy-mid", "legacy-new", "unknown"])
 
-  // 同一首次连接时间用名称 / id 固定次序，且不改原数组。
+  // Equal firstSeenAt breaks ties deterministically without mutating input array
   const tied = [device("b", true, 7), device("a", true, 7), device("c", true, 7)]
   const before = tied.map((row) => row.id)
   const first = sortShellDevices(tied).map((row) => row.id)
   assert.deepEqual(first, ["a", "b", "c"])
-  assert.deepEqual(sortShellDevices(tied).map((row) => row.id), first, "重复排序结果稳定")
-  assert.deepEqual(tied.map((row) => row.id), before, "排序不能改原数组")
+  assert.deepEqual(sortShellDevices(tied).map((row) => row.id), first, "repeated sorts are stable")
+  assert.deepEqual(tied.map((row) => row.id), before, "sort must not mutate input")
 })
 
-test("Device 解析：firstSeenAt 来自 relay；老 relay 缺字段时保留 null 供排序回退", () => {
+test("Device parsing: firstSeenAt comes from relay; stays null when omitted by legacy relay", () => {
   const [parsed] = devicesFromRoomList([{ id: "d1", online: true, firstSeenAt: 42, lastAttachAt: 99 }], [])
   assert.equal(parsed.firstSeenAt, 42)
   assert.equal(deviceFirstSeenAt(parsed), 42)
   const [legacy] = devicesFromRoomList([{ id: "old", online: true, lastAttachAt: 99 }], [])
-  assert.equal(legacy.firstSeenAt, null, "老 relay 不下发就保持 null，不补 now")
-  assert.equal(deviceFirstSeenAt(legacy), 99, "排序回退 lastAttachAt")
+  assert.equal(legacy.firstSeenAt, null, "legacy relay omission stays null instead of defaulting to now")
+  assert.equal(deviceFirstSeenAt(legacy), 99, "sorting falls back to lastAttachAt")
 })
 
 
@@ -210,43 +210,43 @@ test("Device 解析：firstSeenAt 来自 relay；老 relay 缺字段时保留 nu
 
 
 
-test("搜索：标题 / cwd / 首消息大小写不敏感，中文子串；没有末条预览字段就不匹配预览", () => {
+test("search: case-insensitive match on title, cwd, and firstMessage; ignores absent last-preview field", () => {
   assert.equal(SEARCH_DEBOUNCE_MS, 120)
   const rows = [
-    { id: "a", title: "桌面壳统一布局", cwd: "/Users/user/CLI/Pi-Remote", firstMessage: "先把布局对齐" },
-    { id: "b", title: "Review PR #481", cwd: "/Users/user/work/web", firstMessage: "帮我看看这个 PR" },
-    { id: "c", title: "整理设计令牌", cwd: "/Users/user/CLI/Pi-Remote/docs", firstMessage: "首条消息里提到象牙塔" },
+    { id: "a", title: "Desktop shell unified layout", cwd: "/Users/user/CLI/Pi-Remote", firstMessage: "Align the layout first" },
+    { id: "b", title: "Review PR #481", cwd: "/Users/user/work/web", firstMessage: "Please review this PR" },
+    { id: "c", title: "Organize design tokens", cwd: "/Users/user/CLI/Pi-Remote/docs", firstMessage: "First message mentions ivorytower" },
   ]
   assert.deepEqual(searchSessions(rows, "pr #481").map((row) => row.id), ["b"])
   assert.deepEqual(searchSessions(rows, "PI-REMOTE").map((row) => row.id), ["a", "c"])
-  assert.deepEqual(searchSessions(rows, "令牌").map((row) => row.id), ["c"])
+  assert.deepEqual(searchSessions(rows, "tokens").map((row) => row.id), ["c"])
   assert.deepEqual(searchSessions(rows, "docs").map((row) => row.id), ["c"])
-  assert.deepEqual(searchSessions(rows, "最后一条消息").map((row) => row.id), [])
-  // R4-2：firstMessage 是现成协议字段，进本地匹配面（与标题/cwd 并列、独立断言）
-  assert.deepEqual(searchSessions(rows, "象牙塔").map((row) => row.id), ["c"], "只出现在首消息里的词也能命中")
-  assert.deepEqual(searchSessions(rows, "看看这个").map((row) => row.id), ["b"], "首消息子串命中")
+  assert.deepEqual(searchSessions(rows, "last message text").map((row) => row.id), [])
+  // R4-2: firstMessage is part of the local search surface
+  assert.deepEqual(searchSessions(rows, "ivorytower").map((row) => row.id), ["c"], "matches words only present in firstMessage")
+  assert.deepEqual(searchSessions(rows, "review this").map((row) => row.id), ["b"], "matches substring in firstMessage")
   assert.deepEqual(searchSessions(rows, "").map((row) => row.id), ["a", "b", "c"])
   assert.deepEqual(searchSessions(rows, "   ").map((row) => row.id), ["a", "b", "c"])
-  assert.equal(rows.length, 3, "过滤不能改原数组")
-  assert.equal(searchCountLabel(5), "找到 5 个会话")
+  assert.equal(rows.length, 3, "filter must not mutate input array")
+  assert.equal(searchCountLabel(5), "Found 5 sessions")
 })
 
-test("正文搜索：回包归一形状、截断诚实态、失败三态文案分开（R4-2）", () => {
+test("body search: response normalization, honest truncation, distinct error states (R4-2)", () => {
   const proto = JSON.parse(source("../protocol/v4.json"))
-  assert.equal(BODY_SEARCH_QUERY_MIN, proto.limits.bodySearchQueryMin, "UI 镜像与协议 limits 同值")
+  assert.equal(BODY_SEARCH_QUERY_MIN, proto.limits.bodySearchQueryMin, "UI mirrors protocol limits")
   assert.equal(BODY_SEARCH_QUERY_MAX, proto.limits.bodySearchQueryMax)
 
   const page = bodySearchPageOf({
-    query: "紫水晶",
+    query: "amethyst",
     results: [
       {
         session: "/s/one.jsonl",
         id: "one",
-        title: "会话一",
+        title: "Session One",
         cwd: "/work",
         mtime: 123,
         matchCount: 3,
-        snippets: [{ text: "前面 紫水晶 后面", entryId: "e1" }, { text: "无 id 片段" }, { bad: true }, "junk"],
+        snippets: [{ text: "before amethyst after", entryId: "e1" }, { text: "snippet without id" }, { bad: true }, "junk"],
       },
       { session: "", id: "ghost" },
       "junk",
@@ -255,50 +255,49 @@ test("正文搜索：回包归一形状、截断诚实态、失败三态文案�
     scannedFiles: 7,
     totalFiles: 12,
   })
-  assert.equal(page.query, "紫水晶")
-  assert.equal(page.results.length, 1, "形状不对的条目丢弃，不硬撑假数据")
+  assert.equal(page.query, "amethyst")
+  assert.equal(page.results.length, 1, "malformed entries are dropped")
   assert.equal(page.results[0].id, "one")
   assert.equal(page.results[0].matchCount, 3)
   assert.deepEqual(page.results[0].snippets, [
-    { text: "前面 紫水晶 后面", entryId: "e1" },
-    { text: "无 id 片段" },
+    { text: "before amethyst after", entryId: "e1" },
+    { text: "snippet without id" },
   ])
   assert.equal(page.truncated, true)
-  assert.equal(bodySearchTruncatedText(page), "已扫 7/12 个会话文件，结果可能不全")
+  assert.equal(bodySearchTruncatedText(page), "Scanned 7/12 session files; results may be incomplete")
   assert.equal(bodySearchPageOf(null), null)
   assert.equal(bodySearchPageOf({ query: "x" }), null)
   assert.equal(bodySearchPageOf({ query: "x", results: "nope" }), null)
 
-  // 失败三态必须分开说：离线 / 无活动会话 / 超时，互不冒充
-  const offline = bodySearchErrorText("device_offline", "设备未连接")
-  const noSession = bodySearchErrorText("device_no_active_session", "没有在跑的会话")
-  const timeout = bodySearchErrorText("timeout", "超时")
-  assert.match(offline, /未连接/)
-  assert.match(noSession, /没有在运行的会话/)
-  assert.match(timeout, /超时/)
+  // Three failure states stay distinct: offline / no active session / timeout
+  const offline = bodySearchErrorText("device_offline", "Device not connected")
+  const noSession = bodySearchErrorText("device_no_active_session", "No running session")
+  const timeout = bodySearchErrorText("timeout", "Timed out")
+  assert.match(offline, /not connected/i)
+  assert.match(noSession, /No session is running/i)
+  assert.match(timeout, /timed out/i)
   assert.notEqual(offline, noSession)
   assert.notEqual(offline, timeout)
   assert.notEqual(noSession, timeout)
-  assert.equal(bodySearchErrorText("result_unknown", "命令没有回应"), timeout, "通道丢失与超时同态")
-  assert.match(bodySearchErrorText("server_error", "服务端原文"), /服务端原文/, "未知码回退服务端原文")
+  assert.equal(bodySearchErrorText("result_unknown", "No response"), timeout, "lost channel maps to timeout copy")
+  assert.match(bodySearchErrorText("server_error", "Server raw text"), /Server raw text/, "unknown code falls back to server message")
 })
 
-test("正文搜索接线守卫：命令经 useRelay 接缝、片段只走文本高亮不拼 HTML（R4-2）", () => {
+test("body search wiring guard: routes through useRelay seam, highlights as plain text without HTML injection (R4-2)", () => {
   const useRelayTs = source("../ui/src/relay/useRelay.ts")
-  assert.match(useRelayTs, /searchSessionBodies/, "useRelay 暴露正文搜索接缝")
-  assert.match(useRelayTs, /runDeviceCommand\(deviceId, "search_session_bodies", \{ query \}\)/, "走既有设备命令通道")
-  // P7 B2a：侧栏正文搜索区改查新界面的 SearchContainer（旧 shell/Sidebar.tsx 删了）
+  assert.match(useRelayTs, /searchSessionBodies/, "useRelay exposes searchSessionBodies seam")
+  assert.match(useRelayTs, /runDeviceCommand\(deviceId, "search_session_bodies", \{ query \}\)/, "uses device command channel")
   const searchContainer = source("../ui/src/pi/containers/SearchContainer.tsx")
-  assert.match(searchContainer, /const searchBodies = relay\.searchSessionBodies\b/, "正文搜索走 useRelay 的接缝")
-  assert.equal(searchContainer.includes("dangerouslySetInnerHTML"), false, "片段绝不以 HTML 注入")
+  assert.match(searchContainer, /const searchBodies = relay\.searchSessionBodies\b/, "body search calls useRelay seam")
+  assert.equal(searchContainer.includes("dangerouslySetInnerHTML"), false, "snippets must never inject HTML")
 })
 
-test("搜索高亮：命中片段用 --mark，不改原文字色字重", () => {
-  assert.deepEqual(highlightParts("桌面壳统一布局", ""), [{ text: "桌面壳统一布局", hit: false }])
-  assert.deepEqual(highlightParts("桌面壳统一布局", "壳"), [
-    { text: "桌面", hit: false },
-    { text: "壳", hit: true },
-    { text: "统一布局", hit: false },
+test("search highlighting: marks matched spans without altering original casing", () => {
+  assert.deepEqual(highlightParts("Desktop shell layout", ""), [{ text: "Desktop shell layout", hit: false }])
+  assert.deepEqual(highlightParts("Desktop shell layout", "shell"), [
+    { text: "Desktop ", hit: false },
+    { text: "shell", hit: true },
+    { text: " layout", hit: false },
   ])
   assert.deepEqual(highlightParts("Review PR #481", "pr"), [
     { text: "Review ", hit: false },
@@ -312,7 +311,7 @@ test("搜索高亮：命中片段用 --mark，不改原文字色字重", () => {
   assert.deepEqual(highlightParts("", "x"), [])
 })
 
-test("链路 30s 降级与恢复时长", () => {
+test("link 30s degradation and recovery durations", () => {
   assert.equal(LINK_DEGRADE_MS, 30_000)
   assert.equal(LINK_RECOVERED_MS, 1_600)
   assert.equal(degradedLinkState("connected", 99_000), "connected")
@@ -322,102 +321,102 @@ test("链路 30s 降级与恢复时长", () => {
 })
 
 
-test("connectionChip 6 态：label / tone / breathing / shape；第 1 次重连不伪造次数", () => {
+test("connectionChip 6 states: label / tone / breathing / shape; first reconnect does not fabricate attempt count", () => {
   const now = 1_000_000
   const base = { authed: true, everConnected: true, retryAt: null, now }
 
   const connecting = connectionChip({ ...base, authed: false, everConnected: false })
   assert.deepEqual(
     [connecting.state, connecting.label, connecting.tone, connecting.breathing],
-    ["connecting", "连接中…", "info", true],
+    ["connecting", "Connecting…", "info", true],
   )
 
   const reconnecting = connectionChip({ ...base, authed: false, retryAt: now + 5_000, retryCount: 1 })
   assert.deepEqual(
     [reconnecting.state, reconnecting.label, reconnecting.tone, reconnecting.breathing],
-    ["reconnecting", "重连中…", "warning", true],
+    ["reconnecting", "Reconnecting…", "warning", true],
   )
-  assert.equal(reconnecting.countdownSeconds, null, "第 1 次重连不显示倒计时")
-  assert.doesNotMatch(reconnecting.label, /第\s*1\s*次|·\s*\d+s/, "没有真实重试序号时不伪造第 n 次")
+  assert.equal(reconnecting.countdownSeconds, null, "first reconnect hides countdown")
+  assert.doesNotMatch(reconnecting.label, /Attempt\s*1|·\s*\d+s/, "never fabricate attempt number")
 
-  // U-7：拨号 / 鉴权中 retryAt 会被清空，但这不是「已断开」。
+  // U-7: dialing / authenticating clears retryAt, but is not Disconnected
   const dialing = connectionChip({ ...base, authed: false, retryAt: null, trying: true, retryCount: 2, downFor: 5_000 })
   assert.deepEqual(
     [dialing.state, dialing.label, dialing.tone, dialing.countdownSeconds, dialing.breathing],
-    ["reconnecting", "重连中…", "warning", null, true],
+    ["reconnecting", "Reconnecting…", "warning", null, true],
   )
-  assert.equal(dialing.retryCount, 2, "尝试中仍保留真实重试序号")
+  assert.equal(dialing.retryCount, 2, "preserves real retry count while attempting")
 
   const connected = connectionChip(base)
   assert.deepEqual(
     [connected.state, connected.label, connected.tone, connected.breathing],
-    ["connected", "已连接", "success", false],
+    ["connected", "Connected", "success", false],
   )
 
   const offline = connectionChip({ ...base, authed: false })
   assert.deepEqual(
     [offline.state, offline.label, offline.tone, offline.shape, offline.breathing],
-    ["offline", "已断开", "error", "ring", false],
+    ["offline", "Disconnected", "error", "ring", false],
   )
 
   const deviceOffline = connectionChip({ ...base, device: { name: "MacBook Pro", online: false } })
   assert.deepEqual(
     [deviceOffline.state, deviceOffline.label, deviceOffline.tone],
-    ["device-offline", "MacBook Pro 离线", "muted"],
+    ["device-offline", "MacBook Pro offline", "muted"],
   )
 
   const busy = connectionChip({ ...base, busy: true })
   assert.deepEqual(
     [busy.state, busy.label, busy.tone, busy.breathing],
-    ["device-busy", "运行中", "warning", false],
+    ["device-busy", "Running", "warning", false],
   )
 
   const states = new Set([connecting, reconnecting, connected, offline, deviceOffline, busy].map((chip) => chip.state))
   assert.deepEqual([...states].sort(), ["connected", "connecting", "device-busy", "device-offline", "offline", "reconnecting"])
 })
 
-test("connectionChip 30s 降级：重连超时转已断开，首次连接不误判，期间仍可重连", () => {
+test("connectionChip 30s degradation: transitions to disconnected on timeout, never on initial connect", () => {
   const now = 1_000_000
   const base = { authed: false, everConnected: true, retryAt: now + 5_000, now }
   assert.equal(CONNECTION_OFFLINE_AFTER_MS, 30_000)
-  assert.equal(CONNECTION_OFFLINE_AFTER_MS, LINK_DEGRADE_MS, "chip 与链路降级同一时长")
+  assert.equal(CONNECTION_OFFLINE_AFTER_MS, LINK_DEGRADE_MS, "chip matches link degradation threshold")
 
   const within = connectionChip({ ...base, downFor: 29_999 })
-  assert.deepEqual([within.state, within.label, within.tone], ["reconnecting", "重连中…", "warning"])
+  assert.deepEqual([within.state, within.label, within.tone], ["reconnecting", "Reconnecting…", "warning"])
 
   const timedOut = connectionChip({ ...base, downFor: 30_000, offlineAfter: CONNECTION_OFFLINE_AFTER_MS })
   assert.deepEqual(
     [timedOut.state, timedOut.label, timedOut.tone, timedOut.shape, timedOut.breathing, timedOut.countdownSeconds],
-    ["offline", "已断开", "error", "ring", false, null],
+    ["offline", "Disconnected", "error", "ring", false, null],
   )
 
-  // 自定义阈值只影响降级点；重连按钮由连接页提供，不因降级被禁用。
+  // Custom threshold shifts only the downgrade point; reconnect button remains usable
   assert.equal(connectionChip({ ...base, downFor: 5_000, offlineAfter: 5_000 }).state, "offline")
   assert.equal(connectionChip({ ...base, downFor: 4_999, offlineAfter: 5_000 }).state, "reconnecting")
 
-  // 首次连接没有“曾经连上”的事实：即使等待很久也只显示连接中，不伪造断开。
+  // First connect has no prior session: stays in connecting even after long wait
   const firstConnect = connectionChip({ authed: false, everConnected: false, retryAt: now + 5_000, now, downFor: 60_000 })
   assert.equal(firstConnect.state, "connecting")
 
-  // 30s 仍是降级硬线：即使正在尝试重连，超过阈值也以「已断开」呈现。
+  // 30s hard cutoff applies even while actively retrying
   assert.equal(connectionChip({ ...base, trying: true, downFor: 30_000 }).state, "offline")
 })
 
-test("U-5/U-6：useLinkState 有 1s tick；useRelay 暴露真实 retryCount / trying", () => {
-  assert.match(useLinkStateTs, /window\.setInterval\(\(\) => setNow\(Date\.now\(\)\), 1000\)/, "断线期间 1s tick")
+test("U-5/U-6: useLinkState ticks every 1s; useRelay exposes real retryCount / trying", () => {
+  assert.match(useLinkStateTs, /window\.setInterval\(\(\) => setNow\(Date\.now\(\)\), 1000\)/, "1s tick while disconnected")
   assert.match(useRelayTs, /const \[retryCount, setRetryCount\] = useState\(0\)/)
-  assert.match(useRelayTs, /setRetryCount\(\(count\) => count \+ 1\)/, "每次非主动断开累加真实重试序号")
+  assert.match(useRelayTs, /setRetryCount\(\(count\) => count \+ 1\)/, "increments real retry count on unexpected disconnect")
   assert.match(useRelayTs, /const \[trying, setTrying\] = useState\(false\)/)
-  assert.match(useRelayTs, /setTrying\(true\)/, "拨号 / 鉴权期间 trying=true")
-  assert.match(useRelayTs, /setRetryCount\(0\)[\s\S]{0,40}setTrying\(false\)/, "认证成功归零")
-  assert.match(useRelayTs, /\n    retryCount,\n    \/\*\* 正在拨号/, "Relay 导出真实 retryCount / trying")
+  assert.match(useRelayTs, /setTrying\(true\)/, "trying=true while dialing/authenticating")
+  assert.match(useRelayTs, /setRetryCount\(0\)[\s\S]{0,40}setTrying\(false\)/, "resets on auth success")
+  assert.match(useRelayTs, /\n    retryCount,\n    \/\*\* Dialing/, "Relay exports real retryCount / trying")
 })
-test("设备条模型源码：仍标出当前设备，当前设备不固定第 1 槽（原「壳源码」用例里读保留文件的两条）", () => {
+test("deviceStripModel source: marks selected device without pinning it to slot 1", () => {
   const deviceModelTs = source("../ui/src/shell/deviceStripModel.ts")
-  assert.match(deviceModelTs, /selectedId/, "设备条仍标出当前设备")
-  assert.doesNotMatch(deviceModelTs, /visible = current \? \[current/, "当前设备不再固定第 1 槽")
+  assert.match(deviceModelTs, /selectedId/, "device strip highlights selected device")
+  assert.doesNotMatch(deviceModelTs, /visible = current \? \[current/, "selected device is no longer pinned to slot 1")
 })
-test("布局尺寸改读新界面 pi-theme.css：侧栏 256 / rail 48 / pane 460 / 阅读列 768 / 顶栏 44 / 触控 44（P7 B2a，原壳 CSS 用例）", () => {
+test("layout dimensions read from pi-theme.css: sidebar 256 / rail 48 / pane 460 / chat 768 / topbar 44 / touch 44", () => {
   const piTheme = source("../ui/src/components/pi/shared/pi-theme.css")
   assert.match(piTheme, /--cw-pi-sidebar-w:\s*256px;/)
   assert.match(piTheme, /--cw-pi-rail-w:\s*48px;/)
@@ -426,10 +425,10 @@ test("布局尺寸改读新界面 pi-theme.css：侧栏 256 / rail 48 / pane 460
   assert.match(piTheme, /--cw-pi-topbar-h:\s*44px;/)
   assert.match(piTheme, /--cw-pi-touch:\s*44px;/)
 })
-test("⌘K 只打开命令面板，侧栏搜索行不带 kbd（D-01；P7 B2a，原 useShortcuts / SidebarSearch 用例）", () => {
+test("Cmd+K opens only the command palette; PiSidebar search row omits kbd badge (D-01)", () => {
   const shortcuts = source("../ui/src/pi/model/shortcuts.ts")
   const piSidebar = source("../ui/src/components/pi/shared/PiSidebar.tsx")
   assert.match(shortcuts, /"command-palette": \{ mac: "⌘K", other: "Ctrl\+K" \}/)
   assert.match(shortcuts, /if \(key === "k" \|\| code === "KeyK"\) return "command-palette"/)
-  assert.equal(piSidebar.includes('kbd="⌘K"'), false, "侧栏搜索行不带 ⌘K 键帽")
+  assert.equal(piSidebar.includes('kbd="⌘K"'), false, "sidebar search row omits Cmd+K keycap")
 })

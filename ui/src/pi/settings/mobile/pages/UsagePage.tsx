@@ -1,12 +1,12 @@
 /**
- * 手机端设置 · 使用活动（移动压缩版）。
+ * Mobile settings · Usage activity (compact mobile edition).
  *
- * 数据源：`useUsageActivity` → relay `usage_get` / `usage_snapshot`（usage.activity.v1），
- * 不在本页造数；无数据 / 离线 / 旧端 / 超时按诚实空态显示。
+ * Data source: `useUsageActivity` -> relay `usage_get` / `usage_snapshot` (usage.activity.v1),
+ * never fabricated locally; empty / offline / legacy / timeout show honest empty states.
  *
- * 指标 / 查看方式沿用设置偏好（○，本机即存）。
- * 热力图只取近 26 周（设计册「变体与手机端」），卡内小字注明「按屏幕宽度显示近 26 周」；
- * 供应商用量额度卡无数据源 → ◌ 设计预留。
+ * Metric / view follow local settings prefs.
+ * Heatmap shows the last 26 weeks (design spec mobile section);
+ * provider quota card has no data source -> design placeholder.
  */
 import { useMemo, useState } from "react"
 import {
@@ -36,29 +36,30 @@ import {
   MobileSegmented,
   MobileStatCard,
 } from "../atoms.tsx"
+import { t, tpl } from "../../../../i18n/index.ts"
 
 const METRIC_OPTIONS = [
-  { value: "messages", label: "消息数" },
+  { value: "messages", label: t("Message count") },
   { value: "tokens", label: "Token" },
-  { value: "sessions", label: "会话数" },
+  { value: "sessions", label: t("Session count") },
 ] as const
 
 const RANGE_OPTIONS = [
-  { value: "daily", label: "每天" },
-  { value: "weekly", label: "每周" },
-  { value: "cumulative", label: "累计" },
+  { value: "daily", label: t("Daily") },
+  { value: "weekly", label: t("Weekly") },
+  { value: "cumulative", label: t("Total") },
 ] as const
 
-const ACTIVITY_LABEL: Record<string, string> = { tokens: "Token 活动", messages: "消息活动", sessions: "会话活动" }
-const WEEKDAY_LABEL = ["周日", "周一", "周二", "周三", "周四", "周五", "周六"]
+const ACTIVITY_LABEL: Record<string, string> = { tokens: t("Token activity"), messages: t("Message activity"), sessions: t("Session activity") }
+const WEEKDAY_LABEL = [t("Sunday"), t("Monday"), t("Tuesday"), t("Wednesday"), t("Thursday"), t("Friday"), t("Saturday")]
 
 const REASON_COPY: Record<string, { title: string; body: string }> = {
-  unsupported: { title: "使用活动数据不可用", body: "当前 pi 扩展 / relay 版本不支持使用活动数据，升级后即可查看。" },
-  no_data: { title: "还没有使用活动", body: "开始和 pi 对话后，这里会出现你的使用活动。" },
-  device_offline: { title: "设备离线，暂无可展示数据", body: "设备当前不在线，且没有可用缓存；连接恢复后会自动更新。" },
-  timeout: { title: "读取超时", body: "读取本机使用数据超时，可稍后重试。" },
-  stale: { title: "数据可能不是最新", body: "展示的是 relay 缓存数据，设备恢复连接后会自动更新。" },
-  invalid: { title: "使用活动数据读取失败", body: "设备上报的聚合数据没有通过校验，已拒绝展示。" },
+  unsupported: { title: t("Usage activity data unavailable"), body: t("The current pi extension / relay version doesn't support usage activity data. Upgrade to view it.") },
+  no_data: { title: t("No usage activity yet"), body: t("Your usage activity will appear here once you start chatting with pi.") },
+  device_offline: { title: t("Device offline; no data to display"), body: t("The device is currently offline, and no cached data is available. It will update automatically when the connection is restored.") },
+  timeout: { title: t("Read timed out"), body: t("Timed out reading local usage data. Please try again later.") },
+  stale: { title: t("Data may not be up to date"), body: t("Showing relay cached data. It will update automatically when the device reconnects.") },
+  invalid: { title: t("Failed to read usage activity data"), body: t("The aggregated data reported by the device failed validation and was not displayed.") },
 }
 
 function metricValueOf(day: UsageDay, metric: string): number {
@@ -71,7 +72,7 @@ function formatDayHuman(dayKey: string): string {
   const parts = dayKey.split("-").map(Number)
   if (parts.length !== 3 || parts.some((value) => !Number.isFinite(value))) return dayKey
   const weekday = WEEKDAY_LABEL[weekdayOfDayKey(dayKey)]
-  return `${parts[1]}月${parts[2]}日 · ${weekday}`
+  return tpl`${parts[1]}/${parts[2]} · ${weekday}`
 }
 
 function sumDays(days: readonly UsageDay[], metric: string): number {
@@ -84,7 +85,7 @@ function previousWindow(days: readonly UsageDay[], todayKey: string): UsageDay[]
   return days.filter((day) => day.date >= start && day.date <= end)
 }
 
-/** 周聚合：从今天所在周的周日往前 8 周。 */
+/** Weekly aggregation: 8 weeks back from the Sunday of today's week. */
 function weeklyBuckets(days: readonly UsageDay[], todayKey: string, metric: string): { label: string; value: number }[] {
   const currentSunday = addDaysToDayKey(todayKey, -weekdayOfDayKey(todayKey))
   const buckets: { label: string; value: number }[] = []
@@ -114,8 +115,8 @@ function Heatmap({ snapshot, metric }: { snapshot: UsageSnapshotV1; metric: stri
               const future = date > todayKey
               const level = future ? 0 : scale.bucketOf(value)
               const label = future
-                ? `${date} · 未到`
-                : `${formatDayHuman(date)} · ${metric === "messages" ? `${formatCount(value)} 条` : metric === "sessions" ? `${formatCount(value)} 次` : formatTokenCount(value)}`
+                ? tpl`${date} · not reached`
+                : `${formatDayHuman(date)} · ${metric === "messages" ? tpl`${formatCount(value)} items` : metric === "sessions" ? tpl`${formatCount(value)} times` : formatTokenCount(value)}`
               return (
                 <span
                   key={date}
@@ -208,12 +209,12 @@ export function UsagePage() {
   const otherTokens = models.slice(3).reduce((sum, row) => sum + row.tokens, 0)
   const cumulative = snapshot ? sumDays(snapshot.days, metric) : 0
   const reason = usage.reason ? REASON_COPY[usage.reason] : null
-  // 设备离线 / relay 缓存时明确标缓存态并锁定分段，避免把旧数据当成实时数据继续切。
+  // When device is offline or showing relay cache, mark cached state and lock segments so stale data isn't mistaken for live.
   const deviceOffline = settingsDeviceOfflineOf(relay)
   const offlineCache = deviceOffline || usage.stale || usage.reason === "device_offline"
   const offlineText = deviceOffline
-    ? "设备离线，显示上次缓存的数据（可能不是最新）；统计指标 / 查看方式已锁定，连接恢复后自动更新。"
-    : "数据可能不是最新（relay 缓存）；统计指标 / 查看方式已锁定，设备恢复连接后自动更新。"
+    ? t("Device offline; showing the last cached data (may not be up to date). Metrics / view options are locked and will update automatically when the connection is restored.")
+    : t("Data may not be up to date (relay cache); metrics / view options are locked and will update automatically when the device reconnects.")
 
   const retry = () => {
     setRetrying(true)
@@ -225,14 +226,14 @@ export function UsagePage() {
     <MobilePageBody page="usage">
       <MobileCard className="sm-usage-controls">
         <MobileSegmented
-          label="统计指标"
+          label={t("Metric")}
           value={metric}
           options={METRIC_OPTIONS}
           disabled={offlineCache}
           onChange={(value) => act.setPref("usageMetric", value)}
         />
         <MobileSegmented
-          label="查看方式"
+          label={t("View")}
           value={range}
           options={RANGE_OPTIONS}
           disabled={offlineCache}
@@ -246,7 +247,7 @@ export function UsagePage() {
           <div className="sm-stats sm-stats--bento">
             <div className="sm-stat sm-stat--hero">
               <div className="sm-stat-head">
-                <span className="sm-stat-label">Token 总量</span>
+                <span className="sm-stat-label">{t("Total tokens")}</span>
                 {tokenDelta?.show ? (
                   <span className={`sm-delta sm-delta--${tokenDelta.dir}`}>{tokenDelta.text}</span>
                 ) : null}
@@ -254,43 +255,43 @@ export function UsagePage() {
               <div className="sm-stat-hero-body">
                 <div>
                   <div className="sm-stat-number">{formatTokenCount(totals?.tokens ?? 0)}</div>
-                  <div className="sm-stat-aside">较前 30 天</div>
+                  <div className="sm-stat-aside">{t("Compared with the previous 30 days")}</div>
                 </div>
                 <UsageSparkline days={snapshot.days} todayKey={todayKey} metric={metric} />
               </div>
             </div>
             <MobileStatCard
-              label="发送消息数"
+              label={t("Messages sent")}
               value={formatCount(totals?.messagesUser ?? 0)}
-              unit="条"
+              unit={t("items")}
               delta={messageDelta?.show ? { text: messageDelta.text, dir: messageDelta.dir } : undefined}
-              aside="较前 30 天"
+              aside={t("Compared with the previous 30 days")}
             />
-            <MobileStatCard label="活跃天数" value={activeDays} unit="/ 30 天" aside={`占 ${activeRatio}%`} />
+            <MobileStatCard label={t("Active days")} value={activeDays} unit={t("/ 30 days")} aside={tpl`${activeRatio}%`} />
             <MobileStatCard
-              label="最长连续使用"
+              label={t("Longest streak")}
               value={snapshot.summary.streaks.longest}
-              unit="天"
-              aside={`连续 ${snapshot.summary.streaks.current} 天`}
+              unit={t("days")}
+              aside={tpl`${snapshot.summary.streaks.current}-day streak`}
             />
           </div>
 
           <MobileGroup
-            label="本月用量 · 供应商"
-            tooltip="本地月度 Token 提醒阈值，仅保存在当前浏览器，不限制实际模型调用。"
+            label={t("Monthly usage · provider")}
+            tooltip={t("Local monthly token alert threshold, stored only in the current browser. It does not limit actual model calls.")}
             stacked
           >
             <MobileCard>
               <MobileRow
-                title={`${quotaSummary.monthLabel}已用 · ${formatTokenCount(quotaSummary.monthTokens)} Token`}
+                title={tpl`${quotaSummary.monthLabel} used · ${formatTokenCount(quotaSummary.monthTokens)} tokens`}
                 description={
                   quotaSummary.budgetTokens > 0
-                    ? `预算 ${formatTokenCount(quotaSummary.budgetTokens)} Token（${formatPercent(quotaSummary.usageRatio ?? 0)}）· ${quotaSummary.resetLabel}`
-                    : `${quotaSummary.activeDays} 个活跃日 · ${quotaSummary.resetLabel}`
+                    ? tpl`Budget: ${formatTokenCount(quotaSummary.budgetTokens)} tokens (${formatPercent(quotaSummary.usageRatio ?? 0)}) · ${quotaSummary.resetLabel}`
+                    : tpl`${quotaSummary.activeDays} active days · ${quotaSummary.resetLabel}`
                 }
               >
                 <span className="sm-value">
-                  {quotaSummary.budgetTokens > 0 ? formatPercent(quotaSummary.usageRatio ?? 0) : "未设上限"}
+                  {quotaSummary.budgetTokens > 0 ? formatPercent(quotaSummary.usageRatio ?? 0) : t("No limit set")}
                 </span>
               </MobileRow>
               <div className="sm-models">
@@ -314,7 +315,7 @@ export function UsagePage() {
                   </span>
                 </div>
                 <MobileSegmented
-                  label="月度 Token 预算"
+                  label={t("Monthly token budget")}
                   value={String(prefs.monthlyTokenBudget)}
                   options={MONTHLY_BUDGET_PRESETS.map((preset) => ({
                     value: String(preset),
@@ -335,7 +336,7 @@ export function UsagePage() {
             </MobileCard>
           </MobileGroup>
 
-          <MobileGroup label={ACTIVITY_LABEL[metric] ?? "Token 活动"} stacked>
+          <MobileGroup label={ACTIVITY_LABEL[metric] ?? t("Token activity")} stacked>
             <MobileCard>
               {range === "daily" ? (
                 <Heatmap snapshot={snapshot} metric={metric} />
@@ -343,27 +344,27 @@ export function UsagePage() {
                 <WeeklyBars days={snapshot.days} todayKey={todayKey} metric={metric} />
               ) : (
                 <div className="sm-cumulative">
-                  <div className="sm-cumulative-label">累计总量</div>
+                  <div className="sm-cumulative-label">{t("Total")}</div>
                   <div className="sm-cumulative-value">
                     {metric === "tokens" ? formatTokenCount(cumulative) : formatCount(cumulative)}
                   </div>
                   <div className="sm-cumulative-aside">
-                    {snapshot.range.firstDay ?? snapshot.days[0]?.date ?? "—"} 至 {snapshot.range.lastDay ?? todayKey}
+                    {snapshot.range.firstDay ?? snapshot.days[0]?.date ?? "—"}{t(" to ")}{snapshot.range.lastDay ?? todayKey}
                   </div>
                 </div>
               )}
             </MobileCard>
           </MobileGroup>
 
-          <MobileGroup label="明细">
-            <MobileRow title="最活跃的一天">
+          <MobileGroup label={t("Details")}>
+            <MobileRow title={t("Most active day")}>
               <span className="sm-value">
                 {snapshot.summary.peaks.messages
-                  ? `${formatDayHuman(snapshot.summary.peaks.messages.date)} · ${formatCount(snapshot.summary.peaks.messages.value)} 条`
+                  ? tpl`${formatDayHuman(snapshot.summary.peaks.messages.date)} · ${formatCount(snapshot.summary.peaks.messages.value)} messages`
                   : "—"}
               </span>
             </MobileRow>
-            <MobileRow title="单日 Token 峰值">
+            <MobileRow title={t("Daily token peak")}>
               <span className="sm-value">
                 {snapshot.summary.peaks.tokens ? (
                   <>
@@ -376,16 +377,16 @@ export function UsagePage() {
               </span>
             </MobileRow>
             <MobileRow
-              title="平均每日消息"
-              tooltip="仅按近 30 天内有消息记录的活跃日折算平均值。"
+              title={t("Average daily messages")}
+              tooltip={t("Average calculated only across active days with messages in the last 30 days.")}
             >
               <span className="sm-value">
-                {activeDays > 0 ? `${formatCount((totals?.messagesUser ?? 0) / activeDays)} 条 · 近 30 天` : "—"}
+                {activeDays > 0 ? tpl`${formatCount((totals?.messagesUser ?? 0) / activeDays)} messages · last 30 days` : "—"}
               </span>
             </MobileRow>
             {models.length > 0 ? (
               <div className="sm-models">
-                <div className="sm-models-title">按模型分布 · 近 30 天</div>
+                <div className="sm-models-title">{t("By model · last 30 days")}</div>
                 {modelTotal > 0 ? (
                   <div className="sm-segbar" data-pi-segmented-bar="">
                     <div className="sm-segbar-track">
@@ -416,7 +417,7 @@ export function UsagePage() {
                       {otherTokens > 0 ? (
                         <span className="sm-segbar-item">
                           <span className="sm-segbar-dot" data-rank="other" />
-                          <span>其他模型</span>
+                          <span>{t("Other models")}</span>
                           <span>{`${Math.round((otherTokens / modelTotal) * 100)}%`}</span>
                         </span>
                       ) : null}
@@ -437,7 +438,7 @@ export function UsagePage() {
                 ))}
                 {otherTokens > 0 || models.length > 3 ? (
                   <div className="sm-model-row">
-                    <span className="sm-model-name">其他模型</span>
+                    <span className="sm-model-name">{t("Other models")}</span>
                     <span className="sm-model-track">
                       <span
                         className="sm-model-fill"
@@ -456,17 +457,17 @@ export function UsagePage() {
         <MobileGroup stacked>
           <MobileCard>
             <MobileEmpty
-              title={usage.loading ? "正在读取使用活动…" : reason?.title ?? "正在读取使用活动…"}
-              body={usage.loading ? "从设备上的 pi 会话记录聚合，稍等片刻。" : reason?.body ?? "从设备上的 pi 会话记录聚合。"}
+              title={usage.loading ? t("Reading usage activity…") : reason?.title ?? t("Reading usage activity…")}
+              body={usage.loading ? t("Aggregating from pi session records on the device. Please wait.") : reason?.body ?? t("Aggregated from pi session records on the device.")}
             />
             {!usage.loading ? (
-              <MobileActionRow title={retrying ? "正在重试…" : "重新读取"} onClick={retry} />
+              <MobileActionRow title={retrying ? t("Retrying…") : t("Read again")} onClick={retry} />
             ) : null}
           </MobileCard>
         </MobileGroup>
       )}
 
-      {usage.error && !usage.loading ? <MobileNote>读取提示：{usage.error}</MobileNote> : null}
+      {usage.error && !usage.loading ? <MobileNote>{t("Reading tips:")}{usage.error}</MobileNote> : null}
     </MobilePageBody>
   )
 }

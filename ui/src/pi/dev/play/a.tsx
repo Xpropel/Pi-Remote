@@ -1,10 +1,10 @@
 /*
- * a 线的可交互件（#/play，R2/p4-lanes.md §4、§6 a 线）：左栏 / 手机列表（会话菜单、标题搜索、"更多 N"）、顶栏（悬停卡、手机点标题 / …）、
- * a 区的手机 sheet（会话信息、会话菜单、改名、删除、设备与配对）与桌面弹窗（改名、删除确认、设备与配对）。
- * 只用画廊数据，不接 relay（P5 换成真实容器）。PlayApp.tsx 只认下面这几个导出。
+ * Interactive widgets for lane a (#/play, R2/p4-lanes.md §4, §6 lane a): sidebar / phone list (session menu, title search, "N more"), top bar (hover card, phone title / ...),
+ * lane-a phone sheets (session info, session menu, rename, delete, devices & pairing) and desktop dialogs (rename, delete confirmation, devices & pairing).
+ * Gallery data only, no relay (replaced by real containers in P5). PlayApp.tsx only imports the exports below.
  *
- * a 线自己的状态（搜索词、展开的组、改名 / 删除、菜单作用的那一行）放在本文件的小 store 里：PlayApp 把 a 的几个槽位
- * （左栏、顶栏、sheet、弹窗）分开渲染，它们要共用这一份。外壳状态只用 ui.sheet / ui.dialog 记"开着哪个"（id 见下）。
+ * Lane-a local state (search query, expanded groups, renames / deletes, menu target row) lives in this file's small store because PlayApp renders
+ * lane-a slots (sidebar, top bar, sheets, dialogs) separately and they must share it. Shell state only stores which id is open in ui.sheet / ui.dialog.
  */
 import { useEffect, useState, useSyncExternalStore, type KeyboardEvent } from "react"
 import { cn } from "@/lib/utils"
@@ -55,33 +55,33 @@ import {
 import { C_SHEET_DISPLAY_OPTIONS, PlayDisplayOptionsMenu } from "./c"
 import type { PlayActions, PlaySlotProps, PlayUi } from "./state"
 
-/* ======================= sheet / 弹窗 id（ui.sheet：手机；ui.dialog：桌面） ======================= */
+/* ======================= sheet / dialog ids (ui.sheet: phone; ui.dialog: desktop) ======================= */
 
-/** 手机点标题：会话信息（design B06） */
+/** Phone title tap: session info (design B06) */
 export const A_SHEET_SESSION_INFO = "a:session-info"
-/** 手机长按行 / 对话页顶栏 …：会话菜单（design J07） */
+/** Phone row long-press / chat top bar ...: session menu (design J07) */
 export const A_SESSION_MENU = "a:session-menu"
-/** 改名（G11）：桌面 PiDialog，手机全高 sheet */
+/** Rename (G11): desktop PiDialog, phone full-height sheet */
 export const A_RENAME = "a:rename"
-/** 删除确认（G13）：危险 PiDialog，焦点进"取消" */
+/** Delete confirmation (G13): danger PiDialog, initial focus on Cancel */
 export const A_DELETE = "a:delete"
-/** 设备与配对（C05）：桌面 PiDialog 560，手机全高 sheet。别的线（设置页"配对新设备…"）用 act.openDialog / openSheet 打开它 */
+/** Devices & pairing (C05): desktop PiDialog 560px, phone full-height sheet. Other lanes (settings "Pair new device...") open it via act.openDialog / openSheet */
 export const A_PAIRING = "a:pairing"
 
-/* ======================= a 线的小 store ======================= */
+/* ======================= lane-a store ======================= */
 
 interface AState {
-  /** 按哪个起始状态初始化的（ui.screen） */
+  /** Initial screen id used to seed this store (ui.screen) */
   screen: string | null
-  /** 标题搜索的查询词；null = 没在搜 */
+  /** Title search query; null = not searching */
   query: string | null
-  /** 已展开"更多 N"的组 key */
+  /** Group keys whose "N more" row is expanded */
   expanded: string[]
-  /** 改过名的会话 */
+  /** Renamed sessions */
   titles: Record<string, string>
-  /** 删掉的会话 */
+  /** Deleted sessions */
   deleted: string[]
-  /** 菜单 / 改名 / 删除作用的会话，以及关闭后焦点回哪（选择器：行、手机顶栏 …、手机标题） */
+  /** Session targeted by menu / rename / delete, plus selector to restore focus on close (row, phone top bar ..., phone title) */
   target: { id: string; returnTo: string } | null
 }
 
@@ -101,15 +101,15 @@ function setA(patch: Partial<AState> | ((cur: AState) => Partial<AState>)) {
   for (const listener of aListeners) listener()
 }
 
-/** 行在列表里的选择器（key = PiSidebar 的 data-pi-row-key：需要处理组里是 "attention:<id>"） */
+/** Row selector inside the sidebar list (key = PiSidebar data-pi-row-key: Needs Attention rows use "attention:<id>") */
 const rowSel = (key: string) => `[data-pi-sidebar] [data-pi-row-key="${key}"]`
 const SEARCH_ROW = '[data-pi-sidebar] [data-pi-nav="search"]'
 const SEARCH_INPUT = "[data-pi-search-field] input"
-const PHONE_SEARCH_BTN = '[data-pi-topbar="phone-list"] button[aria-label="搜索会话"]'
+const PHONE_SEARCH_BTN = '[data-pi-topbar="phone-list"] button[aria-label="Search sessions"]'
 const PHONE_MORE = '[data-pi-topbar="phone-chat"] [data-pi-session-more]'
 const PHONE_TITLE = '[data-pi-topbar="phone-chat"] [data-pi-focus-fallback]'
 
-/** a 线自己的起始数据（外壳的那部分在 presets-a.ts）：搜索屏带着查询词，会话菜单屏的目标是 r-s4 */
+/** Lane-a initial seed (shell portion lives in presets-a.ts): search screen starts with query, session-menu targets r-s4 */
 function initialA(screen: string): AState {
   return {
     ...EMPTY,
@@ -121,8 +121,8 @@ function initialA(screen: string): AState {
 
 function useA(screen: string): AState {
   const a = useSyncExternalStore(subscribe, snapshot, snapshot)
-  // 挂载后按起始状态初始化一次（几个槽位谁先跑谁做，其余看到 screen 已对上就跳过）。
-  // 同一页里 ui.screen 不变（usePlayUi 只在挂载时取）；ui-interact 每条用例开新页
+  // Initialize once on mount for the active preset (first slot to run initializes; others see screen matches and skip).
+  // ui.screen is fixed for the page lifetime (usePlayUi reads it only on mount); ui-interact opens a fresh page per case
   useEffect(() => {
     if (aState.screen !== screen) setA(initialA(screen))
   }, [screen])
@@ -130,12 +130,12 @@ function useA(screen: string): AState {
 }
 
 const pick = (selector: string) => document.querySelector<HTMLElement>(selector)
-/** 弹窗 / sheet 关闭后焦点回 store 里记的元素；它不在了（行被删）由 PiOverlay 兜底回顶栏标题 */
+/** Restore focus to the element saved in store on dialog / sheet close; if removed (row deleted), PiOverlay falls back to the top bar title */
 const returnToTarget: PiReturnFocus = () => (aState.target ? pick(aState.target.returnTo) : null)
-/** 下一帧把焦点放到 selector（等 React 换完 DOM） */
+/** Focus selector on next animation frame (after React commits DOM changes) */
 const focusSoon = (selector: string) => requestAnimationFrame(() => pick(selector)?.focus())
 
-/* ======================= 数据（画廊 mock + 改名 / 删除） ======================= */
+/* ======================= Data (gallery mock + renames / deletes) ======================= */
 
 function sessionsOf(a: AState): PiMockSession[] {
   return MOCK_SESSIONS.filter((x) => !a.deleted.includes(x.id)).map((x) => (a.titles[x.id] ? { ...x, title: a.titles[x.id] } : x))
@@ -153,7 +153,7 @@ function titleOf(id: string, a: AState): string {
   return a.titles[id] ?? sessionOf(id)?.title ?? id
 }
 
-/** 会话菜单要的字段；当前会话不可删（design G13），pi 正忙时会话操作禁用 */
+/** Fields required by session menu; active session cannot be deleted (design G13), actions disabled while pi is busy */
 function menuSessionOf(id: string, a: AState, ui: PlayUi): PiSessionMenuSession | null {
   const s = sessionOf(id)
   if (!s || a.deleted.includes(id)) return null
@@ -189,7 +189,7 @@ function infoCard(roomId: string, variant: "desktop" | "phone", a: AState) {
   )
 }
 
-/** 标题搜索（本地过滤标题 / 首条消息，顺序同列表：在线在前、再按最近活动）。正文搜索（search_session_bodies）归 P5 */
+/** Title search (local filter over title / firstMessage, same sort as list: online first, then recent activity). Body search (search_session_bodies) belongs to P5 */
 function titleMatches(query: string, a: AState): PiSessionRowData[] {
   const q = query.trim()
   if (!q) return []
@@ -201,11 +201,11 @@ function titleMatches(query: string, a: AState): PiSessionRowData[] {
     .map((x) => ({ ...piSessionRow(x, MOCK_NOW, attention), highlight: q }))
 }
 
-/* ======================= 动作 ======================= */
+/* ======================= Actions ======================= */
 
 function enterSearch() {
   setA((cur) => ({ query: cur.query ?? "" }))
-  // 已经在搜：点"搜索"行 / 搜索钮只把焦点送回输入框（刚进来时 autoFocus 管）
+  // Already searching: clicking Search row / button returns focus to input (autoFocus handles initial entry)
   focusSoon(SEARCH_INPUT)
 }
 
@@ -224,8 +224,8 @@ function openPhoneMenu(id: string, returnTo: string, act: PlayActions) {
 }
 
 /**
- * 会话菜单选中一项。桌面菜单由 Radix 自己关（焦点回行 / …）；手机先关会话菜单 sheet 再开下一个。
- * 改名 / 删除开 a 区的弹窗（手机是 sheet），关闭后焦点回 returnTo（行没了就回顶栏标题）。
+ * Session menu item selected. Desktop menu closes itself via Radix (focus returns to row / ...); phone closes session menu sheet before opening the next one.
+ * Rename / delete open lane-a dialogs (sheets on phone), restoring focus to returnTo on close (falls back to top bar title if row was deleted).
  */
 function onMenuAction(action: PiSessionMenuAction, id: string, returnTo: string, variant: "desktop" | "phone", act: PlayActions) {
   const phone = variant === "phone"
@@ -244,22 +244,22 @@ function onMenuAction(action: PiSessionMenuAction, id: string, returnTo: string,
       else act.openDialog(A_DELETE)
       return
     case "copy-id":
-      // 没有剪贴板权限（file://、无头浏览器）时什么都不做
+      // No-op without clipboard permission (file://, headless browser)
       void navigator.clipboard?.writeText(sessionOf(id)?.sessionId ?? id).catch(() => undefined)
       return
     default:
-      // 分叉 / 克隆 / 导出 / 新标签页 / 会话树 / 压缩：弹窗与命令不在 a 线（P5 接 relay），这里只关菜单
+      // Fork / clone / export / new tab / session tree / compact: dialogs and commands live outside lane a (wired to relay in P5); just close menu
       return
   }
 }
 
-/* ======================= 槽位：左栏 / 手机列表 ======================= */
+/* ======================= Slot: sidebar / phone list ======================= */
 
 function SearchBody({ a, act, variant, selectedId }: { a: AState; act: PlayActions; variant: "desktop" | "phone"; selectedId?: string }) {
   const phone = variant === "phone"
   const query = a.query ?? ""
   const rows = titleMatches(query, a)
-  const sections: PiSearchSection[] = rows.length ? [{ key: "title", label: `标题匹配 ${rows.length}`, rows }] : []
+  const sections: PiSearchSection[] = rows.length ? [{ key: "title", label: `Title matches ${rows.length}`, rows }] : []
   const open = (row: PiSessionRowData) => {
     exitSearch(null)
     act.openSession(row.id)
@@ -280,10 +280,10 @@ function SearchBody({ a, act, variant, selectedId }: { a: AState; act: PlayActio
       {sections.length > 0 ? (
         <PiSearchResults variant={variant} sections={sections} selectedId={selectedId} onOpenRow={open} />
       ) : query.trim() ? (
-        // 无结果（design session-search states）
+        // No results (design session-search states)
         <div data-pi-search-empty="" className={cn("flex flex-col items-start gap-1", phone ? "px-2 pt-4" : "px-1.5 pt-3")}>
           <p className={cn("m-0 text-(--cw-pi-text-secondary)", phone ? "text-[15px] leading-5" : "text-(length:--cw-text-sm) leading-(--cw-leading-sm)")}>
-            没有匹配的会话
+            No matching sessions
           </p>
           <ATextButton
             tone="link"
@@ -291,11 +291,11 @@ function SearchBody({ a, act, variant, selectedId }: { a: AState; act: PlayActio
             className="-ml-1.5"
             onClick={() => {
               setA({ query: "" })
-              // 这一块随之消失：焦点送回输入框接着输
+              // This block unmounts on clear: return focus to input for continued typing
               focusSoon(SEARCH_INPUT)
             }}
           >
-            清空搜索
+            Clear search
           </ATextButton>
         </div>
       ) : null}
@@ -303,7 +303,7 @@ function SearchBody({ a, act, variant, selectedId }: { a: AState; act: PlayActio
   )
 }
 
-/** 桌面左栏（expanded / rail，跟 ⌘B）/ 手机列表页正文 */
+/** Desktop sidebar (expanded / rail, toggled by Cmd+B) / phone list page body */
 export function PlaySidebar({ ui, act, variant }: PlaySlotProps) {
   const a = useA(ui.screen)
   const phone = variant === "phone"
@@ -325,16 +325,16 @@ export function PlaySidebar({ ui, act, variant }: PlaySlotProps) {
       devices={MOCK_DEVICES}
       onNewSession={act.newSession}
       onSearch={() => {
-        // rail 上点搜索：先展开左栏
+        // Clicking search while collapsed to rail expands the sidebar first
         if (!phone && ui.sidebar === "rail") act.toggleSidebar()
         enterSearch()
       }}
       onToggleSidebar={act.toggleSidebar}
       onOpenSettings={act.openSettings}
-      // 账户区滑杆 → 显示选项（内容归 c 线；手机在 PlayPhoneFooter 开 sheet）
+      // Account-area sliders -> display options (content owned by lane c; phone opens a sheet from PlayPhoneFooter)
       optionsMenu={phone ? undefined : <PlayDisplayOptionsMenu ui={ui} act={act} variant="desktop" />}
       onOpenSession={(row) => {
-        // "设备未连接"条目不是会话
+        // "Device not connected" entries are not sessions
         if (row.platform == null) act.openSession(row.id)
       }}
       rowMenu={
@@ -358,7 +358,7 @@ export function PlaySidebar({ ui, act, variant }: PlaySlotProps) {
   )
 }
 
-/** 手机列表页的账户栏（搜索时没有，同 session-search 390） */
+/** Phone list page account footer (omitted during search, matching session-search 390) */
 export function PlayPhoneFooter({ ui, act }: PlaySlotProps) {
   const a = useA(ui.screen)
   if (a.query != null) return null
@@ -373,12 +373,12 @@ export function PlayPhoneFooter({ ui, act }: PlaySlotProps) {
   )
 }
 
-/* ======================= 槽位：顶栏 ======================= */
+/* ======================= Slot: top bar ======================= */
 
-/** 顶栏：桌面 = 标题 + 悬停卡（Radix HoverCard）+ 分屏钮（= ⌘.）；手机列表（搜索钮 → 搜索框 + 取消）/ 对话页（‹、点标题、…） */
+/** Top bar: desktop = title + hover card (Radix HoverCard) + split pane button (= Cmd+.); phone list (search button -> input + cancel) / chat page (<, title tap, ...) */
 export function PlayTopBar({ ui, act, variant }: PlaySlotProps) {
   const a = useA(ui.screen)
-  // session-info 起始状态：悬停卡一打开就开着（之后照常跟悬停）
+  // session-info initial state: hover card opens immediately (follows hover normally afterward)
   const [card, setCard] = useState(ui.screen === "session-info")
   const h = head(ui.roomId, a)
   if (variant === "desktop") {
@@ -411,7 +411,7 @@ export function PlayTopBar({ ui, act, variant }: PlaySlotProps) {
                 onEscape={() => exitSearch(PHONE_SEARCH_BTN)}
               />
               <ATextButton touch className="text-[16px] text-(--cw-text)" onClick={() => exitSearch(PHONE_SEARCH_BTN)}>
-                取消
+                Cancel
               </ATextButton>
             </>
           }
@@ -428,13 +428,13 @@ export function PlayTopBar({ ui, act, variant }: PlaySlotProps) {
       backCount={piOtherAttentionCount(ui.roomId, attentionOf(a), h.device?.id)}
       onBack={() => act.setPhonePage("list")}
       onTitleClick={() => act.openSheet(A_SHEET_SESSION_INFO)}
-      // 顶栏 …：当前会话的会话菜单 sheet（design B04 / J07；"复制工作目录"一项未出图，P5 接）
-      actions={<PiIconButton label="会话菜单" icon={<Ellipsis />} data-pi-session-more="" onClick={() => openPhoneMenu(ui.roomId, PHONE_MORE, act)} />}
+      // Top bar ...: session menu sheet for current session (design B04 / J07; "Copy working directory" omitted in mock, wired in P5)
+      actions={<PiIconButton label="Session menu" icon={<Ellipsis />} data-pi-session-more="" onClick={() => openPhoneMenu(ui.roomId, PHONE_MORE, act)} />}
     />
   )
 }
 
-/* ======================= 改名 / 删除 / 配对（桌面弹窗、手机 sheet 共用） ======================= */
+/* ======================= Rename / delete / pairing (shared by desktop dialog and phone sheet) ======================= */
 
 const FIELD =
   "h-(--cw-pi-field-h) w-full min-w-0 rounded-(--cw-radius-input) border border-solid border-(--cw-border-strong) bg-(--cw-surface) px-2.5 text-(--cw-text) outline-none"
@@ -443,7 +443,7 @@ function viewportOf(variant: "desktop" | "phone") {
   return variant
 }
 
-/** 改名（G11）：输入 + 黑色"保存"，去空白后非空才能保存；Enter = 保存。焦点进输入框，关闭后回行 */
+/** Rename (G11): input + primary Save button, enabled only when trimmed value is non-empty; Enter saves. Focuses input, restores to row on close */
 function RenameDialog({ variant, title, onSave, onClose }: { variant: "desktop" | "phone"; title: string; onSave: (title: string) => void; onClose: () => void }) {
   const [value, setValue] = useState(title)
   const phone = variant === "phone"
@@ -453,7 +453,7 @@ function RenameDialog({ variant, title, onSave, onClose }: { variant: "desktop" 
   }
   return (
     <PiDialog
-      title="重命名会话"
+      title="Rename session"
       viewport={viewportOf(variant)}
       width={360}
       returnFocus={returnToTarget}
@@ -463,17 +463,17 @@ function RenameDialog({ variant, title, onSave, onClose }: { variant: "desktop" 
       footer={
         <>
           <PiButton kind="outline" variant={variant} className={phone ? "flex-1" : undefined} onClick={onClose}>
-            取消
+            Cancel
           </PiButton>
           <PiButton variant={variant} className={phone ? "flex-1" : undefined} disabled={!next} data-cw-id="pi-rename-save" onClick={save}>
-            保存
+            Save
           </PiButton>
         </>
       }
     >
       <input
         data-cw-id="pi-rename-input"
-        aria-label="会话名称"
+        aria-label="Session name"
         value={value}
         spellCheck={false}
         onChange={(event) => setValue(event.target.value)}
@@ -489,14 +489,14 @@ function RenameDialog({ variant, title, onSave, onClose }: { variant: "desktop" 
   )
 }
 
-/** 删除确认（G13）：危险弹窗，焦点进"取消"；删掉后行不在了，焦点回顶栏标题 */
+/** Delete confirmation (G13): danger dialog with initial focus on Cancel; after deletion row is gone so focus falls back to top bar title */
 function DeleteDialog({ variant, id, a, onDelete, onClose }: { variant: "desktop" | "phone"; id: string; a: AState; onDelete: () => void; onClose: () => void }) {
   const phone = variant === "phone"
   const device = mockDevice(sessionOf(id)?.deviceId)
-  const deviceName = device?.name ?? "这台设备"
+  const deviceName = device?.name ?? "this device"
   return (
     <PiDialog
-      title="删除会话"
+      title="Delete session"
       danger
       viewport={viewportOf(variant)}
       width={360}
@@ -507,29 +507,29 @@ function DeleteDialog({ variant, id, a, onDelete, onClose }: { variant: "desktop
       footer={
         <>
           <PiButton kind="outline" variant={variant} className={phone ? "flex-1" : undefined} data-pi-autofocus="" onClick={onClose}>
-            取消
+            Cancel
           </PiButton>
           <PiButton variant={variant} className={phone ? "flex-1" : undefined} data-cw-id="pi-delete-confirm" onClick={onDelete}>
-            删除
+            Delete
           </PiButton>
         </>
       }
     >
       <p className={cn("m-0 text-(--cw-text-2)", phone ? "text-[15px] leading-[22px]" : "text-(length:--cw-text-md) leading-[19px]")}>
-        {/* P9 B：画廊按新 relay（session.purge）+ 设备有 trash 的写法；旧 relay / 无 trash 的两种在 PiDeleteDialog 里 */}
-        「{titleOf(id, a)}」会移到 {deviceName} 的废纸篓，和在 pi 里删除一样。服务器上的记录和副本会一起清除。
+        {/* P9 B: gallery uses the new relay (session.purge) + device-with-trash copy; legacy relay / no-trash variants live in PiDeleteDialog */}
+        "{titleOf(id, a)}" will be moved to Trash on {deviceName}, just like deleting in pi. Server records and copies will be cleared as well.
       </p>
     </PiDialog>
   )
 }
 
-/** 设备与配对（C05）放进可交互 PiDialog：焦点进"完成"（主按钮），命令页签可切换 */
+/** Devices & pairing (C05) inside an interactive PiDialog: initial focus on Done (primary button), command platform tabs switchable */
 function PairingDialog({ variant, onClose }: { variant: "desktop" | "phone"; onClose: () => void }) {
   const [platform, setPlatform] = useState<"unix" | "windows">("unix")
   const phone = variant === "phone"
   return (
     <PiDialog
-      title="设备与配对"
+      title="Devices & pairing"
       viewport={viewportOf(variant)}
       width={560}
       onOpenChange={(open) => {
@@ -537,7 +537,7 @@ function PairingDialog({ variant, onClose }: { variant: "desktop" | "phone"; onC
       }}
       footer={
         <PiButton variant={variant} className={phone ? "w-full" : undefined} onClick={onClose}>
-          完成
+          Done
         </PiButton>
       }
     >
@@ -563,16 +563,16 @@ function deleteTarget() {
   if (id) setA((cur) => ({ deleted: cur.deleted.includes(id) ? cur.deleted : [...cur.deleted, id] }))
 }
 
-/* ======================= 槽位：手机 sheet / 桌面弹窗 ======================= */
+/* ======================= Slot: phone sheets / desktop dialogs ======================= */
 
-/** a 区的手机 sheet：会话信息（点标题）、会话菜单（长按 / 顶栏 …）、改名、删除确认、设备与配对 */
+/** Lane-a phone sheets: session info (title tap), session menu (long press / top bar ...), rename, delete confirmation, devices & pairing */
 export function PlayASheets({ ui, act }: PlaySlotProps) {
   const a = useA(ui.screen)
   const target = a.target
   if (ui.sheet === A_SHEET_SESSION_INFO) {
     return (
       <PiSheet
-        title="会话信息"
+        title="Session info"
         onOpenChange={(open) => {
           if (!open) act.closeSheet()
         }}
@@ -587,10 +587,10 @@ export function PlayASheets({ ui, act }: PlaySlotProps) {
                 act.openSheet(A_RENAME)
               }}
             >
-              重命名
+              Rename
             </PiButton>
             <PiButton variant="phone" className="flex-1" onClick={act.closeSheet}>
-              用量明细
+              Usage details
             </PiButton>
           </>
         }
@@ -606,7 +606,7 @@ export function PlayASheets({ ui, act }: PlaySlotProps) {
     return (
       <PiSheet
         title={session.title}
-        subtitle={`${mockDevice(s.deviceId)?.name ?? ""}/${piBaseName(s.cwd)} · ${session.messageCount} 条`}
+        subtitle={`${mockDevice(s.deviceId)?.name ?? ""}/${piBaseName(s.cwd)} · ${session.messageCount} msgs`}
         returnFocus={returnToTarget}
         onOpenChange={(open) => {
           if (!open) act.closeSheet()
@@ -647,7 +647,7 @@ export function PlayASheets({ ui, act }: PlaySlotProps) {
   return null
 }
 
-/** a 区的桌面弹窗：改名、删除确认、设备与配对（portal 到 body，--cw-pi-z-modal）；关着时什么都不渲染 */
+/** Lane-a desktop dialogs: rename, delete confirmation, devices & pairing (portaled to body, --cw-pi-z-modal); renders nothing when closed */
 export function PlayADialogs({ ui, act }: PlaySlotProps) {
   const a = useA(ui.screen)
   const target = a.target

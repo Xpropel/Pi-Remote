@@ -286,14 +286,14 @@ export function startVoiceRecognition(options: {
 }
 
 /* -------------------------------------------------------------------------- */
-/* 统一 16kHz 16-bit Mono PCM WAV 录音与编码（供中转端云端 STT 使用）          */
+/* Unified 16kHz 16-bit Mono PCM WAV recording & encoding (for relay cloud STT) */
 /* -------------------------------------------------------------------------- */
 
 const TARGET_STT_SAMPLE_RATE = 16000
 const DEFAULT_MAX_RECORDING_MS = 90_000
 const MIN_RECORDING_MS = 250
 
-/** 线性插值降采样到目标采样率（默认 16kHz），纯计算无 DOM 依赖。 */
+/** Linear-interpolation downsample to target sample rate (default 16kHz); pure math, no DOM dependency. */
 export function downsamplePcm(samples: Float32Array, inputRate: number, targetRate = TARGET_STT_SAMPLE_RATE): Float32Array {
   if (!samples.length || !Number.isFinite(inputRate) || inputRate <= 0 || inputRate <= targetRate) {
     return samples
@@ -312,7 +312,7 @@ export function downsamplePcm(samples: Float32Array, inputRate: number, targetRa
   return out
 }
 
-/** 将 [-1, 1] Float32 PCM 编码为标准 16-bit mono RIFF/WAVE 字节数组（全供应商通用）。 */
+/** Encode [-1, 1] Float32 PCM as standard 16-bit mono RIFF/WAVE bytes (provider-agnostic). */
 export function encodePcm16Wav(samples: Float32Array, sampleRate = TARGET_STT_SAMPLE_RATE): Uint8Array {
   const dataBytes = samples.length * 2
   const buffer = new ArrayBuffer(44 + dataBytes)
@@ -350,7 +350,7 @@ function getAudioContextCtor(): (new (opts?: AudioContextOptions) => AudioContex
   return w.AudioContext || w.webkitAudioContext || null
 }
 
-/** 浏览器安全上下文检查（HTTPS / localhost / 原生 App 为 true；公网纯 HTTP 为 false）。 */
+/** Browser secure-context check (true on HTTPS / localhost / native app; false on public plain HTTP). */
 export function isAudioSecureContext(): boolean {
   if (typeof window === "undefined") return true
   if (isIosNative() || isAndroidNative()) return true

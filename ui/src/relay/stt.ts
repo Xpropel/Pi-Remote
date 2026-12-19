@@ -1,15 +1,16 @@
 /**
- * 中转端语音转文字（STT）统一客户端接口。
+ * Unified relay speech-to-text (STT) client interface.
  *
- * 纯 TypeScript（零 React 依赖），供 Web 端、iOS App 与 Android App 共用：
- * - GET    /api/stt/config      读取当前已脱敏的语音模型供应商列表与默认供应商
- * - PUT    /api/stt/config      切换默认供应商或新增 / 修改供应商（密钥仅发往中转端）
- * - DELETE /api/stt/config/:id  删除自定义供应商或清除内置供应商已保存密钥
- * - POST   /api/stt/test        发送标准 16kHz WAV 样本实测上游接口连通性与延迟
- * - POST   /api/stt/transcribe  上传音频二进制（推荐 audio/wav）并返回识别文字
+ * Pure TypeScript (zero React deps), shared by Web, iOS App, and Android App:
+ * - GET    /api/stt/config      fetch redacted speech provider list and active default
+ * - PUT    /api/stt/config      switch default provider or add/update provider (keys go only to relay)
+ * - DELETE /api/stt/config/:id  delete custom provider or clear saved key for a built-in provider
+ * - POST   /api/stt/test        send a standard 16kHz WAV sample to test upstream connectivity and latency
+ * - POST   /api/stt/transcribe  upload audio bytes (audio/wav recommended) and return recognized text
  */
 import { readActiveRelayUrl, relayHttpBaseFromUrl } from "./relayEndpoint.ts"
 import { localizeServerMessage } from "../i18n/serverMessages.ts"
+import { t, tpl } from "../i18n/index.ts"
 
 export type SttProtocol = "dashscope_chat_audio" | "deepseek_asr" | "openai_whisper"
 
@@ -128,8 +129,8 @@ export function notifySttConfigChanged(config: SttConfigSnapshot, cacheParams?: 
 }
 
 /**
- * 解析当前中转服务器的 HTTP(S) 基地址（无尾斜杠）。
- * 优先使用传入的 relayUrl 或已保存的自定义服务器地址，其次退回当前 Web 同源 origin。
+ * Resolve the current relay server HTTP(S) base URL (no trailing slash).
+ * Prefers the supplied relayUrl or saved custom server address, falling back to same-origin Web location.origin.
  */
 export function resolveSttHttpBase(relayUrl?: string | null): string {
   const fromRelay = relayHttpBaseFromUrl(String(relayUrl || readActiveRelayUrl() || ""))
@@ -158,7 +159,7 @@ async function parseJsonResponse<T>(res: Response): Promise<T> {
   if (!res.ok || (parsed && parsed.ok === false)) {
     const rawErr =
       (parsed && typeof parsed.error === "string" && parsed.error.trim()) || ""
-    const errMsg = rawErr ? localizeServerMessage(rawErr) : `请求失败（HTTP ${res.status}）`
+    const errMsg = rawErr ? localizeServerMessage(rawErr) : tpl`Request failed (HTTP ${res.status})`
     throw new Error(errMsg)
   }
   return (parsed ?? {}) as T
@@ -199,7 +200,7 @@ function normalizeConfigSnapshot(raw: Record<string, unknown>): SttConfigSnapsho
 
 export async function fetchSttConfig(params: SttAuthParams): Promise<SttConfigSnapshot> {
   const base = resolveSttHttpBase(params.relayUrl)
-  if (!base) throw new Error("尚未配置中转服务器地址")
+  if (!base) throw new Error(t("Relay server address is not configured"))
   const fn = params.fetchImpl ?? fetch
   const res = await fn(`${base}/api/stt/config`, {
     method: "GET",
@@ -221,7 +222,7 @@ export async function saveSttConfig(
   },
 ): Promise<SttConfigSnapshot> {
   const base = resolveSttHttpBase(params.relayUrl)
-  if (!base) throw new Error("尚未配置中转服务器地址")
+  if (!base) throw new Error(t("Relay server address is not configured"))
   const fn = params.fetchImpl ?? fetch
   const payload: Record<string, unknown> = {}
   if (typeof params.activeProviderId === "string") payload.activeProviderId = params.activeProviderId
@@ -243,7 +244,7 @@ export async function saveSttConfig(
 
 export async function deleteSttProvider(params: SttAuthParams & { id: string }): Promise<SttConfigSnapshot> {
   const base = resolveSttHttpBase(params.relayUrl)
-  if (!base) throw new Error("尚未配置中转服务器地址")
+  if (!base) throw new Error(t("Relay server address is not configured"))
   const fn = params.fetchImpl ?? fetch
   const res = await fn(`${base}/api/stt/config/${encodeURIComponent(params.id)}`, {
     method: "DELETE",
@@ -259,7 +260,7 @@ export async function deleteSttProvider(params: SttAuthParams & { id: string }):
 
 export async function testSttProvider(params: SttAuthParams & { payload?: SttTestRequest }): Promise<SttTestResult> {
   const base = resolveSttHttpBase(params.relayUrl)
-  if (!base) throw new Error("尚未配置中转服务器地址")
+  if (!base) throw new Error(t("Relay server address is not configured"))
   const fn = params.fetchImpl ?? fetch
   const res = await fn(`${base}/api/stt/test`, {
     method: "POST",
@@ -283,7 +284,7 @@ export async function transcribeAudioViaRelay(
   },
 ): Promise<SttTranscribeResult> {
   const base = resolveSttHttpBase(params.relayUrl)
-  if (!base) throw new Error("尚未配置中转服务器地址")
+  if (!base) throw new Error(t("Relay server address is not configured"))
   const fn = params.fetchImpl ?? fetch
 
   const query = new URLSearchParams()
@@ -315,7 +316,7 @@ export async function transcribeAudioViaRelay(
 }
 
 export function sttProtocolLabelOf(protocol: SttProtocol): string {
-  if (protocol === "dashscope_chat_audio") return "阿里云百炼 / Chat Audio"
+  if (protocol === "dashscope_chat_audio") return t("Alibaba Cloud DashScope / Chat Audio")
   if (protocol === "deepseek_asr") return "DeepSeek ASR"
-  return "OpenAI Whisper 兼容"
+  return t("OpenAI Whisper compatible")
 }

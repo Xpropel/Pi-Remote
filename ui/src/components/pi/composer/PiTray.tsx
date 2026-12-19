@@ -5,45 +5,45 @@ import { usePiStatic } from "@/components/pi/shared/layers"
 import { cn } from "@/lib/utils"
 import type { CVariant } from "./styles"
 
-/** 功能 tray 的一颗 pill（design §6.4 PiTrayItem，跨区契约：只许加可选字段） */
+/** One pill in the feature tray (design section 6.4 PiTrayItem, cross-area contract: optional fields only) */
 export interface PiTrayItem {
   kind: "tasks" | "subagents" | "queue" | "terminal" | "changes"
-  /** pill 文字："Tasks 2/4"、"Subagent 1"、"Queued 2"、"Scheduled 1"、"Queued 2 · Scheduled 1"、"Queued 1 · Reconnecting"、"Terminal 1" */
+  /** Pill text: "Tasks 2/4", "Subagent 1", "Queued 2", "Scheduled 1", "Queued 2 · Scheduled 1", "Queued 1 · Reconnecting", "Terminal 1" */
   label: string
   /** Native tooltip (title attr): says what clicking the pill does (F4 --
    *  the queue pill gave no hint it was clickable at all). */
   title?: string
-  /** 行首半圆 spinner（终端运行中） */
+  /** Leading semicircle spinner (terminal running) */
   running?: boolean
-  /** 改动 pill 的 +N / −M（Review +54 −5 的版式，full-window-idle-cloud#7） */
+  /** +N / -M on changes pill (same layout as Review +54 -5, full-window-idle-cloud#7) */
   added?: number
   removed?: number
-  /** 对应面板打开：选中态（浅灰底 + 深字，推断） */
+  /** Corresponding panel open: active state (light-gray fill + dark text, inferred) */
   active?: boolean
 }
 
 export interface PiTrayProps extends Omit<ComponentProps<"div">, "children"> {
   variant: CVariant
   items: PiTrayItem[]
-  /** 最右的圆形描边"回到底部"钮（只在用户上滑后出现，hunt-og-render#8） */
+  /** Rightmost circular outlined "scroll to bottom" button (shown only after scrolling up, hunt-og-render#8) */
   scrollDown?: boolean
-  /** 回到底部钮旁的新消息计数（"3 条新消息"，推断） */
+  /** New-message count beside the scroll-to-bottom button (e.g. "3 new", inferred) */
   newCount?: number
-  /** P4：true = 静态态；不传时取 PiStaticContext */
+  /** P4: true = static mode; defaults to PiStaticContext */
   static?: boolean
-  /** P4：点 pill（任务 / 排队开关 tray 上方的面板，终端 / 改动开右 pane） */
+  /** P4: pill click (tasks/queue toggle panel above tray; terminal/changes open right pane) */
   onItemClick?: (kind: PiTrayItem["kind"]) => void
-  /** P4：点"回到底部" */
+  /** P4: click "scroll to bottom" */
   onScrollDown?: () => void
 }
 
-/** 点开的是 tray 上方的面板（任务、排队）：pill 是展开钮（aria-expanded）；终端、改动开的是 pane（aria-pressed） */
+/** Opens a panel above the tray (tasks, queue): pill is a disclosure trigger (aria-expanded); terminal and changes open a pane (aria-pressed) */
 const PANEL_KINDS: ReadonlySet<PiTrayItem["kind"]> = new Set(["tasks", "queue"])
 
 /**
- * 功能 tray（design §1.7，规则 5）：一排 pill，点开才出面板；pill 只在有内容时出现。
- * 桌面行高 36、pill 30；手机行高 44、pill 32（上下外扩成 44 点击区），横排可左右滑。
- * compose from kit: ActionPillRow 的排法（这里自己排，因为回到底部钮要推到最右）、Pill、Spinner、DiffStat、RoundIconButton(scroll-down)。
+ * Feature tray (design section 1.7, rule 5): a row of pills opening panels on demand; pills appear only when non-empty.
+ * Desktop row 36 / pill 30; mobile row 44 / pill 32 (expanded vertically to 44 tap target), horizontally scrollable.
+ * Composed from kit: ActionPillRow layout (arranged here to push scroll-to-bottom right), Pill, Spinner, DiffStat, RoundIconButton(scroll-down).
  */
 export function PiTray({ variant, items, scrollDown, newCount, static: staticProp, onItemClick, onScrollDown, className, ...rest }: PiTrayProps) {
   const isStatic = usePiStatic(staticProp)
@@ -58,7 +58,7 @@ export function PiTray({ variant, items, scrollDown, newCount, static: staticPro
       <div
         className={cn(
           "flex min-w-0 flex-1 items-center gap-2",
-          // 滚动容器撑满 tray 的 44 高（self-stretch）：overflow-x-auto 也会裁 y，容器只有 32 高时 pill 上下外扩的点击区被裁掉
+          // Scroll container fills full 44px tray height (self-stretch): overflow-x-auto also clips y, cutting off expanded tap targets if container were only 32px tall
           phone && "-mx-4 self-stretch overflow-x-auto px-4 [scrollbar-width:none] [&::-webkit-scrollbar]:hidden",
         )}
       >
@@ -75,7 +75,7 @@ export function PiTray({ variant, items, scrollDown, newCount, static: staticPro
             icon={item.running ? <PiSpinner size={phone ? 14 : 12} arc={0.5} tone="muted" label="Running" /> : undefined}
             className={cn(
               "shrink-0",
-              // 点击区 44：absolute 的 ::after 以内边距盒为准，pill 有 1px 描边，所以上下外扩 7（= 6 + 描边 1）
+              // 44px tap target: absolute ::after measures from padding box and pill has 1px border, so expand 7px vertically (= 6 + 1px border)
               phone ? "relative h-8 px-3.5 text-[14px] after:absolute after:inset-x-0 after:-inset-y-[7px] after:content-['']" : "h-[30px]",
               // Panel-toggle pills are buttons: give them a visibly stronger
               // hover border so they read as clickable (F4).

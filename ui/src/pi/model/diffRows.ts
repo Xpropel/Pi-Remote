@@ -1,18 +1,18 @@
 /**
- * edit / write 工具 → diff 行（design §1.5 修 K10、§10）。纯函数，node --test 直接加载。
- * 数据优先取 patch（工具块上由 transcript 从 edit 的 details.patch 提升，G5；unified diff，口径同 replica b/patch.ts parsePatch：
- * 着色只看行首 + / −，不信 hunk 计数）；patch 被截断（patchTruncated）时照样用，结果带 truncated，计数只是下限；
- * 没有 patch 时用 args：edit 的 oldText / newText（或 edits[]），write 的 content（新文件，全是增行）。
- * 行结构与 kit DiffLine 同形；args 推出的 edit 行没有文件行号（不知道改在文件哪里），n 为 null，不编。
+ * edit / write tools -> diff rows (design §1.5 fix K10, §10). Pure functions, loaded directly by node --test.
+ * Prefers patch (hoisted by transcript from edit details.patch, G5; unified diff, same logic as replica b/patch.ts parsePatch:
+ * coloring checks leading + / -, ignores hunk counts); truncated patches still render with `truncated: true` so counts are lower bounds;
+ * falls back to args when patch is absent: edit oldText / newText (or edits[]), write content (new file, all additions).
+ * Row shape matches kit DiffLine; arg-derived edit rows have unknown file line numbers, so n is null (never fabricated).
  */
 
 export type PiDiffLine = { kind: "add" | "del" | "context"; n: number | null; text: string }
 export type PiDiffRows = { rows: PiDiffLine[]; added: number; removed: number; source: "patch" | "args"; truncated?: true }
-/** 改动数据：工具块上提升出来的 patch 字段（transcript Block 的 patch / patchTruncated） */
+/** Patch data: hoisted patch fields on tool block (transcript Block patch / patchTruncated) */
 export type PiPatchSource = { patch?: unknown; patchTruncated?: unknown }
 
 const HUNK = /^@@ -(\d+)(?:,(\d+))? \+(\d+)(?:,(\d+))? @@/
-/** LCS 的格子上限；超过就退化成"全删 + 全增"，免得大文件卡住界面 */
+/** LCS cell cap; falls back to "all del + all add" past limit so large files do not stall UI */
 const LCS_CELLS = 250_000
 
 function str(v: unknown): string | null {
@@ -23,7 +23,7 @@ function count(rows: PiDiffLine[], source: PiDiffRows["source"]): PiDiffRows {
   return { rows, added: rows.filter((r) => r.kind === "add").length, removed: rows.filter((r) => r.kind === "del").length, source }
 }
 
-/** unified diff 文本 → 行（文件头、"\ No newline" 跳过）；没有任何 hunk 时返回 null */
+/** Unified diff text -> rows (skips file headers and "\ No newline"); returns null when no hunks exist */
 export function rowsFromPatch(patch: string): PiDiffRows | null {
   const rows: PiDiffLine[] = []
   let inHunk = false
@@ -46,7 +46,7 @@ export function rowsFromPatch(patch: string): PiDiffRows | null {
     } else if (raw.startsWith("-")) {
       rows.push({ kind: "del", n: o++, text: raw.slice(1) })
     } else if (raw.startsWith(" ") || raw === "") {
-      // 空 context 行有些工具会去掉行首空格；超出 hunk 计数的末尾空串丢掉
+      // Some tools strip leading space from blank context lines; drop trailing empty string past hunk count
       if (raw === "" && newLeft <= 0) continue
       rows.push({ kind: "context", n: n++, text: raw.slice(1) })
       o++
@@ -61,7 +61,7 @@ function splitLines(text: string): string[] {
   return text.replace(/\n$/, "").split("\n")
 }
 
-/** 两段文字的行级 diff（LCS，先删后增）；没有文件行号 */
+/** Line-level diff between two strings (LCS, deletions before additions); no file line numbers */
 function lineDiff(before: string, after: string): PiDiffLine[] {
   const a = splitLines(before)
   const b = splitLines(after)
@@ -97,8 +97,8 @@ function lineDiff(before: string, after: string): PiDiffLine[] {
 }
 
 /**
- * args（工具入参）+ 工具块上的 patch → diff 行。取不到任何改动数据时返回 null（整卡不出现）。
- * 有能解析的 patch 就用 patch；没有（旧版 pi / write / 坏 patch）回落到 args 推算。
+ * Tool args + hoisted block patch -> diff rows. Returns null if no change data is available (card stays hidden).
+ * Uses parseable patch when present; otherwise falls back to deriving from args (old pi / write / corrupt patch).
  */
 export function diffRowsFromEdit(args: Record<string, unknown> | null | undefined, source: PiPatchSource | null | undefined): PiDiffRows | null {
   const patch = str(source?.patch)

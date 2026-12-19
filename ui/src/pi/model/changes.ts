@@ -1,11 +1,11 @@
 /**
- * 改动视图的数据（design §3.4 changes-pane、§1.7 改动 pill、§10）。纯函数，node --test 直接加载。
- * 只根据本会话的 edit / write 工具记录，不是 git 状态（版头文案由部件写）。推不出改动的工具调用整行不出现。
+ * Data for the Changes view (design §3.4 changes-pane, §1.7 changes pill, §10). Pure functions, directly loadable with node --test.
+ * Derived solely from this session edit / write tool records, not git status (header copy explains this). Tool calls without derivable diffs are omitted.
  */
 import type { Item } from "../../relay/transcript.ts"
 import { diffRowsFromEdit, type PiDiffLine } from "./diffRows.ts"
 
-/** truncated：有一次编辑的 patch 被截断（G5，200k 字上限），计数只是下限 */
+/** truncated: at least one edit patch was truncated (G5, 200k-char cap), so counts are lower bounds */
 export type PiChangedFile = { path: string; added: number; removed: number; rows: PiDiffLine[]; edits: number; truncated?: true }
 export type PiSessionChanges = { files: PiChangedFile[]; added: number; removed: number }
 
@@ -17,9 +17,9 @@ function pathOf(input: Record<string, unknown> | undefined): string | null {
 }
 
 /**
- * 会话条目 → 按文件汇总的改动（文件顺序 = 第一次改到它的顺序；同一文件多次编辑的行依次接上）。
- * 只算成功的工具调用（output-available）；没有路径或推不出 diff 的跳过。一个文件都没有时返回 null。
- * 工具块上有 patch（transcript 从 edit 的 details.patch 提升，G5）时优先用它，带文件行号；没有时回落到入参推算。
+ * Session entries → per-file aggregated changes (file order = first edit order; repeated edits to the same file append rows in order).
+ * Counts only successful tool calls (output-available); skips entries without a path or derivable diff. Returns null if no files changed.
+ * Prefers patch on the tool block (promoted from edit details.patch by transcript, G5) with real line numbers; otherwise falls back to deriving from args.
  */
 export function changesOfSession(items: readonly Item[] | null | undefined): PiSessionChanges | null {
   if (!items) return null

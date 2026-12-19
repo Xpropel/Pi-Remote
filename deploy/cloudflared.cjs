@@ -1,25 +1,27 @@
 "use strict";
 /**
- * cloudflared 托管 —— 免服务器（本地）模式的公网隧道（Cloudflare quick tunnel）。
+ * cloudflared manager -- public quick tunnel (Cloudflare quick tunnel) for serverless (local) mode.
  *
- * 职责只有三件：找到/下载 cloudflared 二进制、按写死的安全参数拉起 quick tunnel、
- * 把这次的 *.trycloudflare.com 网址抓出来交给调用方出示，并在结束时回收进程（组）。
+ * Responsibilities (3 total): find/download the cloudflared binary, launch the quick tunnel with
+ * hardcoded safe arguments, extract the generated *.trycloudflare.com URL for the caller to display,
+ * and reap the process (group) on exit.
  *
- * 安全铁规（设计 §3/§5，本模块是执行点）：
- *   - 隧道目标写死 http://127.0.0.1:<viewerPort>，全模块只允许这一个源；
- *     本地通道端口（localPort）永不进隧道——buildTunnelArgs 在 viewerPort === localPort 时直接抛错，
- *     verifyTunnelArgsSafe 供 doctor 对运行中记录的参数再核对一遍。
- *   - 二进制来源：PI_REMOTE_CLOUDFLARED_BIN 显式指定 > 系统 PATH 已装 > 本地缓存 >
- *     官方 GitHub Release 钉死版本下载；下载与缓存都必须过 SHA256 校验（下表），对不上就删、就报错，
- *     绝不执行没验过的二进制。
- *   - 子进程用专属隔离 HOME 拉起：用户 ~/.cloudflared 里若有 named tunnel 的 config.yaml，
- *     quick tunnel 会拒绝运行（官方已知行为）；隔离后与用户现网配置互不干扰。
- *   - quick tunnel 网址每次启动都会变：本模块不承诺稳定性，调用方必须每次重新出示。
+ * Security invariants (design §3/§5, enforced here):
+ *   - Tunnel target is hardcoded to http://127.0.0.1:<viewerPort> (the single allowed origin).
+ *     The local channel port (localPort) is never tunneled -- buildTunnelArgs throws if
+ *     viewerPort === localPort, and verifyTunnelArgsSafe lets doctor re-verify recorded args.
+ *   - Binary resolution order: explicit PI_REMOTE_CLOUDFLARED_BIN > system PATH > local cache >
+ *     pinned official GitHub Release download. Both downloaded and cached binaries must pass
+ *     SHA256 verification (table below); mismatches are deleted and rejected without executing.
+ *   - Child runs with an isolated HOME: if ~/.cloudflared has a named tunnel config.yaml,
+ *     quick tunnel refuses to run (known upstream behavior); isolation avoids conflicts.
+ *   - Quick tunnel URLs change on every start; callers must display the new URL each time.
  *
- * 钉死版本与校验表来源：https://github.com/cloudflare/cloudflared/releases/tag/2026.10.4
- *   （2026-10-26 发布；各资产 sha256 取自 GitHub Release API 的 asset digest 字段，
- *    2026-10-28 核对，且 linux-amd64 已实下载复核哈希一致。升级版本时整表一起换，不要只改版本号。）
- * darwin 官方只发 .tgz（内含单个 cloudflared 二进制）：下载验的是压缩包哈希，解压用系统 tar。
+ * Pinned version and checksum table source: https://github.com/cloudflare/cloudflared/releases/tag/2026.10.4
+ *   (Released 2026-10-26; sha256 values taken from the GitHub Release API asset digest field,
+ *    verified 2026-10-28, with linux-amd64 re-checked after download. Update the whole table when upgrading.)
+ * macOS releases ship as .tgz (containing a single cloudflared binary): the archive hash is verified,
+ * and extraction uses the system tar binary.
  */
 
 const fs = require("node:fs");
@@ -36,7 +38,7 @@ const HOST_PLATFORM = process.platform;
 const CLOUDFLARED_VERSION = "2026.10.4";
 const RELEASE_BASE = `https://github.com/cloudflare/cloudflared/releases/download/${CLOUDFLARED_VERSION}`;
 
-/** 平台-架构 → 官方资产。键：`${platform}-${arch}`（Node 的 process.platform / process.arch）。 */
+/** Platform-arch -> official asset map. Key: `${platform}-${arch}` (Node process.platform / process.arch). */
 const RELEASE_ASSETS = {
   "linux-x64": { file: "cloudflared-linux-amd64", sha256: "ae5e8add7884b0531d66bbca4570d1de491ff6da51e4ebe7eb160cdf241d9e42" },
   "linux-arm64": { file: "cloudflared-linux-arm64", sha256: "2b7203b4fb0ba28a0c1e12f8855ce2c25f76d266a8d5edafac5540b6812acff6" },
@@ -48,7 +50,7 @@ const RELEASE_ASSETS = {
   "win32-ia32": { file: "cloudflared-windows-386.exe", sha256: "6d38146a071184959adde89c299e87132d89777ee5318dcb066e6fac861ec63c" },
 };
 
-/* ---------------- 纯函数：资产 / 参数 / 网址解析 ---------------- */
+/* ---------------- Pure helpers: asset / args / URL parsing ---------------- */
 
 function releaseAsset(platform = HOST_PLATFORM, arch = process.arch, table = RELEASE_ASSETS) {
   return table[`${platform}-${arch}`] || null;
@@ -63,61 +65,61 @@ function validPort(port) {
 }
 
 /**
- * 拼 cloudflared 参数（纯函数，可单测断言）：目标写死回环 viewer 端口这一个源；
- * viewerPort 与 localPort 相同 = 配置事故（会把本地通道推出公网），直接抛错不许拉起。
- * --metrics 给独立回环端口：调用方轮询它的 /ready 核对隧道真就绪，不靠日志猜。
+ * Build cloudflared args (pure function for unit tests): target is hardcoded to the loopback viewer port;
+ * viewerPort === localPort is a misconfiguration (would expose the local channel), so throw immediately.
+ * --metrics uses a separate loopback port so callers can poll /ready instead of guessing from logs.
  */
 function buildTunnelArgs({ viewerPort, localPort, metricsPort } = {}) {
   const viewerPortNumber = Number(viewerPort);
   const localPortNumber = Number(localPort);
   const metricsPortNumber = Number(metricsPort);
-  if (!validPort(viewerPortNumber)) throw new Error("buildTunnelArgs：viewerPort 不是合法端口：" + viewerPort);
-  if (!validPort(localPortNumber)) throw new Error("buildTunnelArgs：localPort 不是合法端口：" + localPort);
-  if (!validPort(metricsPortNumber)) throw new Error("buildTunnelArgs：metricsPort 不是合法端口：" + metricsPort);
+  if (!validPort(viewerPortNumber)) throw new Error("buildTunnelArgs: viewerPort is not a valid port: " + viewerPort);
+  if (!validPort(localPortNumber)) throw new Error("buildTunnelArgs: localPort is not a valid port: " + localPort);
+  if (!validPort(metricsPortNumber)) throw new Error("buildTunnelArgs: metricsPort is not a valid port: " + metricsPort);
   if (viewerPortNumber === localPortNumber) {
-    throw new Error(`隧道目标端口（${viewerPortNumber}）与本地通道端口相同：本地通道永不进隧道，已拒绝拉起隧道`);
+    throw new Error(`Tunnel target port (${viewerPortNumber}) matches the local channel port; refusing to expose the local channel over a tunnel`);
   }
   return ["tunnel", "--url", `http://127.0.0.1:${viewerPortNumber}`, "--no-autoupdate", "--metrics", `127.0.0.1:${metricsPortNumber}`];
 }
 
 /**
- * 核对一组参数是不是本模块会拼出来的那种安全参数（doctor §5.3 用：对 attach 记录的
- * 运行中隧道参数再验一遍）。安全返回 ""，有问题返回原因字符串。
+ * Verify that an argument list matches the safe shape produced by this module
+ * (used by doctor §5.3 to double-check recorded tunnel args). Returns "" if safe, or a reason string.
  */
 function verifyTunnelArgsSafe(tunnelArgs, { viewerPort, localPort } = {}) {
   const list = Array.isArray(tunnelArgs) ? tunnelArgs.map(String) : [];
   const viewerPortNumber = Number(viewerPort);
   const localPortNumber = Number(localPort);
-  if (!validPort(viewerPortNumber) || !validPort(localPortNumber)) return "端口配置不合法，无法核对隧道参数";
-  if (viewerPortNumber === localPortNumber) return `viewer 端口与本地通道端口相同（${viewerPortNumber}），本身就是事故配置`;
-  if (list[0] !== "tunnel") return "参数不是 tunnel 子命令";
+  if (!validPort(viewerPortNumber) || !validPort(localPortNumber)) return "Invalid port configuration; unable to verify tunnel arguments";
+  if (viewerPortNumber === localPortNumber) return `viewer port matches local channel port (${viewerPortNumber}), which is an unsafe configuration`;
+  if (list[0] !== "tunnel") return "Arguments do not start with the tunnel subcommand";
   const urlIndexes = [];
   for (let index = 0; index < list.length; index++) {
     if (list[index] === "--url") urlIndexes.push(index);
-    if (/^https?:\/\//i.test(list[index]) && list[index - 1] !== "--url") return `参数里混入了 --url 以外的网址：${list[index]}`;
+    if (/^https?:\/\//i.test(list[index]) && list[index - 1] !== "--url") return `Unexpected URL outside --url argument: ${list[index]}`;
   }
-  if (urlIndexes.length !== 1) return `--url 应当恰好一个，实际 ${urlIndexes.length} 个`;
+  if (urlIndexes.length !== 1) return `Expected exactly one --url argument, got ${urlIndexes.length}`;
   const target = list[urlIndexes[0] + 1] || "";
   let parsed;
   try {
     parsed = new URL(target);
   } catch {
-    return `--url 目标无法解析：${target}`;
+    return `Unable to parse --url target: ${target}`;
   }
-  if (parsed.protocol !== "http:") return `--url 目标协议不是 http：${target}`;
-  if (parsed.hostname !== "127.0.0.1") return `--url 目标不是回环地址：${target}（隧道只许指向本机回环）`;
-  if (Number(parsed.port) !== viewerPortNumber) return `--url 目标端口是 ${parsed.port || "(缺省)"}，不是 viewer 端口 ${viewerPortNumber}`;
-  if (Number(parsed.port) === localPortNumber) return `--url 目标正是本地通道端口 ${localPortNumber}：本地通道进了隧道`;
+  if (parsed.protocol !== "http:") return `--url target protocol is not http: ${target}`;
+  if (parsed.hostname !== "127.0.0.1") return `--url target is not a loopback address: ${target} (tunnel must only target localhost)`;
+  if (Number(parsed.port) !== viewerPortNumber) return `--url target port is ${parsed.port || "(default)"}, not viewer port ${viewerPortNumber}`;
+  if (Number(parsed.port) === localPortNumber) return `--url target is the local channel port ${localPortNumber}; refusing to tunnel the local channel`;
   return "";
 }
 
-/** 从 cloudflared 的输出文本里提取 quick tunnel 网址（纯函数）。抓不到返回 null。 */
+/** Extract the quick tunnel URL from cloudflared output text (pure). Returns null if not found. */
 function extractTunnelUrl(text) {
   const match = String(text == null ? "" : text).match(/https:\/\/[a-z0-9][a-z0-9-]*\.trycloudflare\.com/i);
   return match ? match[0] : null;
 }
 
-/* ---------------- 二进制解析：env > PATH > 缓存 > 下载 ---------------- */
+/* ---------------- Binary resolution: env > PATH > cache > download ---------------- */
 
 function defaultCacheDir(environ = process.env) {
   const fromEnv = String((environ && environ.PI_REMOTE_CLOUDFLARED_DIR) || "").trim();
@@ -140,7 +142,7 @@ function isExecutableFile(file, platform = HOST_PLATFORM) {
   }
 }
 
-/** 在 PATH 里按文件名找可执行文件（口径与 attach.findOnPath 一致，这里独立一份保持模块自足） */
+/** Search PATH for an executable (same logic as attach.findOnPath, duplicated here to keep this module self-contained). */
 function findOnPath(names, platform = HOST_PLATFORM, environ = process.env) {
   const raw = String((environ && (environ.PATH || environ.Path || environ.path)) || "");
   if (!raw) return "";
@@ -176,7 +178,7 @@ function probeVersion(bin, spawnSyncImpl = spawnSync) {
   }
 }
 
-/** 默认下载实现：https 跟随重定向（GitHub Release 先 302 到资产域），流式落到目标文件。 */
+/** Default download helper: HTTPS with redirect following (GitHub Releases 302 to asset host), streamed to dest. */
 function downloadHttps(url, dest) {
   return new Promise((resolve, reject) => {
     const attempt = (current, redirectsLeft) => {
@@ -185,7 +187,7 @@ function downloadHttps(url, dest) {
         if (status >= 300 && status < 400 && response.headers.location) {
           response.resume();
           if (redirectsLeft <= 0) {
-            reject(new Error("下载重定向次数过多：" + url));
+            reject(new Error("Too many redirects while downloading: " + url));
             return;
           }
           attempt(new URL(response.headers.location, current).toString(), redirectsLeft - 1);
@@ -193,7 +195,7 @@ function downloadHttps(url, dest) {
         }
         if (status !== 200) {
           response.resume();
-          reject(new Error(`下载失败（HTTP ${status}）：${url}`));
+          reject(new Error(`Download failed (HTTP ${status}): ${url}`));
           return;
         }
         const file = fs.createWriteStream(dest);
@@ -202,28 +204,28 @@ function downloadHttps(url, dest) {
         file.on("error", reject);
       });
       request.on("error", reject);
-      request.setTimeout(120000, () => request.destroy(new Error("下载超时：" + url)));
+      request.setTimeout(120000, () => request.destroy(new Error("Download timed out: " + url)));
     };
     attempt(url, 5);
   });
 }
 
-/** tar 解压 .tgz（darwin 资产）到目录，返回解出的 cloudflared 路径。系统 tar 在三平台都自带。 */
+/** Extract a .tgz archive (macOS asset) via system tar and return the extracted cloudflared path. */
 function extractTgzBinary(tgzPath, destDir, spawnSyncImpl = spawnSync) {
   fs.mkdirSync(destDir, { recursive: true });
   const tarResult = spawnSyncImpl("tar", ["-xzf", tgzPath, "-C", destDir], { encoding: "utf8", timeout: 60000, windowsHide: true });
   if (!tarResult || tarResult.error || tarResult.status !== 0) {
-    throw new Error("解压 cloudflared 压缩包失败：" + ((tarResult && (tarResult.stderr || tarResult.error)) || "tar 不可用"));
+    throw new Error("Failed to extract cloudflared archive: " + ((tarResult && (tarResult.stderr || tarResult.error)) || "tar unavailable"));
   }
   const bin = path.join(destDir, "cloudflared");
-  if (!fs.existsSync(bin)) throw new Error("压缩包里没有 cloudflared 二进制");
+  if (!fs.existsSync(bin)) throw new Error("Archive does not contain a cloudflared binary");
   return bin;
 }
 
 /**
- * 解析 cloudflared 二进制。返回 { bin, source, version }：
- *   source: "env"（PI_REMOTE_CLOUDFLARED_BIN 指定）| "path"（系统已装）| "cache"（此前下载且验过）| "download"（本次下载）
- * 找不到且不许下载 / 不支持的平台 / 校验失败 → 抛带人话的 Error。
+ * Resolve the cloudflared binary. Returns { bin, source, version }:
+ *   source: "env" (PI_REMOTE_CLOUDFLARED_BIN) | "path" (system install) | "cache" (verified cache) | "download" (freshly downloaded)
+ * Throws a clear Error if unavailable, downloads are disallowed, platform is unsupported, or verification fails.
  */
 async function resolveCloudflared(options = {}) {
   const platform = options.platform || HOST_PLATFORM;
@@ -238,7 +240,7 @@ async function resolveCloudflared(options = {}) {
 
   const fromEnv = String((environ && environ.PI_REMOTE_CLOUDFLARED_BIN) || "").trim();
   if (fromEnv) {
-    if (!isExecutableFile(fromEnv, platform)) throw new Error(`PI_REMOTE_CLOUDFLARED_BIN 指向的文件不存在或不可执行：${fromEnv}`);
+    if (!isExecutableFile(fromEnv, platform)) throw new Error(`PI_REMOTE_CLOUDFLARED_BIN does not exist or is not executable: ${fromEnv}`);
     return { bin: fromEnv, source: "env", version: probeVersion(fromEnv, spawnSyncImpl) || "unknown" };
   }
 
@@ -246,14 +248,14 @@ async function resolveCloudflared(options = {}) {
   if (onPath) {
     const pathVersion = probeVersion(onPath, spawnSyncImpl);
     if (pathVersion) return { bin: onPath, source: "path", version: pathVersion };
-    log(`PATH 上的 cloudflared 无法运行（${onPath}），改用缓存/下载`);
+    log(`cloudflared on PATH failed to run (${onPath}); falling back to cache/download`);
   }
 
   const asset = releaseAsset(platform, arch, table);
   const cached = cachedBinaryPath(cacheDir, platform, version);
   const sidecar = `${cached}.sha256`;
   if (fs.existsSync(cached)) {
-    if (!asset) throw new Error(`缓存里有 cloudflared 但当前平台（${platform}-${arch}）不在钉死校验表内，拒绝使用`);
+    if (!asset) throw new Error(`Cached cloudflared exists, but platform (${platform}-${arch}) is not in the pinned checksum table; refusing to use it`);
     const digest = await sha256File(cached);
     let cacheValid = false;
     if (asset.archive === "tgz") {
@@ -278,7 +280,7 @@ async function resolveCloudflared(options = {}) {
       }
       return { bin: cached, source: "cache", version };
     }
-    log("缓存的 cloudflared 哈希对不上钉死表，删掉重新下载");
+    log("Cached cloudflared hash does not match the pinned checksum table; deleting and re-downloading");
     try {
       fs.unlinkSync(cached);
     } catch {}
@@ -288,22 +290,22 @@ async function resolveCloudflared(options = {}) {
   }
 
   if (!allowDownload) {
-    throw new Error("cloudflared 还没装（PATH 与缓存都没有），且本次不许下载");
+    throw new Error("cloudflared is not installed (not found on PATH or in cache) and downloads are disabled");
   }
   if (!asset) {
-    throw new Error(`暂不支持在 ${platform}-${arch} 上自动下载 cloudflared；请手动安装后重试（或用 PI_REMOTE_CLOUDFLARED_BIN 指定）`);
+    throw new Error(`Automatic cloudflared download is not supported on ${platform}-${arch}; install it manually and retry (or set PI_REMOTE_CLOUDFLARED_BIN)`);
   }
   const url = options.downloadBase ? `${options.downloadBase}/${asset.file}` : releaseDownloadUrl(asset);
   const downloadImpl = options.downloadImpl || downloadHttps;
   const extractImpl = options.extractImpl || extractTgzBinary;
   fs.mkdirSync(path.dirname(cached), { recursive: true });
   const tempPath = `${cached}.download-${process.pid}`;
-  log(`正在下载 cloudflared ${version}（${asset.file}，约 ${asset.archive ? "20" : "40"}MB，来自官方 GitHub Release）…`);
+  log(`Downloading cloudflared ${version} (${asset.file}, ~${asset.archive ? "20" : "40"} MB from official GitHub Release)...`);
   try {
     await downloadImpl(url, tempPath);
     const digest = await sha256File(tempPath);
     if (digest !== asset.sha256) {
-      throw new Error(`下载的 cloudflared 哈希校验失败（期望 ${asset.sha256.slice(0, 12)}…，实际 ${digest.slice(0, 12)}…），已丢弃；请检查网络后重试`);
+      throw new Error(`Downloaded cloudflared checksum mismatch (expected ${asset.sha256.slice(0, 12)}..., got ${digest.slice(0, 12)}...); discarded. Check your network and retry`);
     }
     let finalTmp = tempPath;
     if (asset.archive === "tgz") {
@@ -335,11 +337,11 @@ async function resolveCloudflared(options = {}) {
       fs.chmodSync(cached, 0o755);
     } catch {}
   }
-  if (!isExecutableFile(cached, platform)) throw new Error("cloudflared 下载完成但不可执行：" + cached);
+  if (!isExecutableFile(cached, platform)) throw new Error("cloudflared downloaded but is not executable: " + cached);
   return { bin: cached, source: "download", version };
 }
 
-/* ---------------- 隧道生命周期 ---------------- */
+/* ---------------- Tunnel lifecycle ---------------- */
 
 function pickFreePort() {
   return new Promise((resolve, reject) => {
@@ -352,7 +354,7 @@ function pickFreePort() {
   });
 }
 
-/** 默认就绪探针：GET /ready，200 才算隧道连接已建立（cloudflared metrics 端点语义） */
+/** Default readiness probe: GET /ready returns 200 once the tunnel connection is established. */
 function probeReady(metricsPort, timeoutMs = 1500) {
   return new Promise((resolve) => {
     const request = http.get({ host: "127.0.0.1", port: metricsPort, path: "/ready", timeout: timeoutMs }, (response) => {
@@ -380,7 +382,7 @@ function killChildTree(child, signal, options = {}) {
     } catch {}
     return;
   }
-  // POSIX：startTunnel 以 detached 拉起，子进程是进程组组长；负 pid 连组一起收，避免留孤儿
+  // POSIX: startTunnel spawns detached so the child leads its own process group; negative pid kills the group.
   try {
     killImpl(-child.pid, signal);
     return;
@@ -414,11 +416,11 @@ function waitChildExit(child, timeoutMs) {
 }
 
 /**
- * 拉起 quick tunnel。返回句柄：
+ * Start a quick tunnel. Returns a handle:
  *   { args, metricsPort, url(), state(), ready: Promise<{url}>, stop(): Promise<void>, child }
- * state: "starting" → "ready" | "failed"（异常退出/就绪超时） | "stopped"（stop 后或被回收）。
- * 网址出现（日志里抓到）与就绪（/ready 200）是两步：onUrl 在抓到网址时先行回调（出示可以先走），
- * ready 在探针确认后 resolve。子进程异常退出时 onExit 回调，调用方据此回落出示源。
+ * state: "starting" -> "ready" | "failed" (unexpected exit/timeout) | "stopped" (after stop).
+ * URL discovery (from logs) and readiness (/ready 200) are separate steps: onUrl fires as soon as
+ * the URL appears, and ready resolves once the probe succeeds. onExit fires on unexpected exit.
  */
 function startTunnel(options = {}) {
   const platform = options.platform || HOST_PLATFORM;
@@ -439,7 +441,7 @@ function startTunnel(options = {}) {
     readyResolve = resolve;
     readyReject = reject;
   });
-  // 调用方可能只用回调不用 ready：挂一个空 catch 防未处理拒绝刷屏，await ready 的人照样能拿到结果
+  // Callers may use callbacks without awaiting ready; attach a no-op catch to avoid unhandled rejections.
   ready.catch(() => {});
 
   const tailLines = [];
@@ -466,7 +468,7 @@ function startTunnel(options = {}) {
       pollTimer = null;
       const wasStarting = state === "starting";
       if (state === "starting" || state === "ready") state = "stopped";
-      if (wasStarting) readyReject(new Error("cloudflared 隧道已停止"));
+      if (wasStarting) readyReject(new Error("cloudflared tunnel stopped"));
       if (!child) return;
       killChildTree(child, "SIGTERM", { platform, spawnSyncImpl: options.spawnSyncImpl, killImpl: options.killImpl });
       const exited = await waitChildExit(child, 2500);
@@ -482,7 +484,7 @@ function startTunnel(options = {}) {
       const metricsPort = options.metricsPort != null ? Number(options.metricsPort) : await pickFreePort();
       if (stopped) return;
       const tunnelArgs = buildTunnelArgs({ viewerPort: options.viewerPort, localPort: options.localPort, metricsPort });
-      // handle.args 是对外契约字段名（attach/doctor 与测试都读它），保持 args
+      // handle.args is part of the public contract (read by attach/doctor and tests); keep the name `args`.
       handle.args = tunnelArgs;
       handle.metricsPort = metricsPort;
       const home = options.home || path.join(defaultCacheDir(environ), "tunnel-home");
@@ -523,7 +525,7 @@ function startTunnel(options = {}) {
         pollTimer = null;
         if (state === "starting") {
           state = "failed";
-          readyReject(new Error("cloudflared 启动失败：" + (spawnError && spawnError.message ? spawnError.message : spawnError)));
+          readyReject(new Error("Failed to start cloudflared: " + (spawnError && spawnError.message ? spawnError.message : spawnError)));
         }
       });
       child.on("exit", (code, signal) => {
@@ -533,7 +535,7 @@ function startTunnel(options = {}) {
         const was = state;
         state = "failed";
         if (was === "starting") {
-          readyReject(new Error(`cloudflared 在隧道就绪前退出（code ${code}${signal ? " signal " + signal : ""}）：\n${tailText()}`));
+          readyReject(new Error(`cloudflared exited before the tunnel was ready (code ${code}${signal ? " signal " + signal : ""}):\n${tailText()}`));
         }
         if (typeof options.onExit === "function") {
           try {
@@ -580,14 +582,14 @@ function startTunnel(options = {}) {
           state = "failed";
           if (pollTimer) clearInterval(pollTimer);
           pollTimer = null;
-          const why = ok ? "还没收到隧道网址" : "metrics /ready 一直没通";
-          readyReject(new Error(`隧道 ${Math.round(readyTimeoutMs / 1000)}s 内没就绪（${why}）：\n${tailText()}`));
-          // 就绪超时的隧道留着也没用：回收掉，调用方按失败回落局域网
+          const why = ok ? "tunnel URL not received yet" : "metrics /ready did not succeed";
+          readyReject(new Error(`Tunnel was not ready within ${Math.round(readyTimeoutMs / 1000)}s (${why}):\n${tailText()}`));
+          // Reap timed-out tunnels so the caller can fall back to LAN cleanly.
           handle.stop();
         }
       }, pollMs);
-      // 不 unref：轮询一响就要把 ready 定下来（或按超时失败），是正确性依赖。unref 之后
-      // 进程手里没有别的引用时会在第一次轮询前退出，隧道永远停在 starting。
+      // Do not unref: polling resolves or times out `ready`, so it is required for correctness.
+      // Unreffing would let the process exit before the first poll, leaving the tunnel stuck in "starting".
     } catch (spawnError) {
       state = "failed";
       readyReject(spawnError);

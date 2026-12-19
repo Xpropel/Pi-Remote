@@ -1,26 +1,27 @@
 /**
- * a 区画廊 mock（P3.3 从 components/pi/shell/mock.ts 搬来；引用 ./shared 的 id 与 MOCK_NOW）。形状照 ui/src 的真实类型：
- * - 正文搜索：shell/searchModel.ts 的 BodySearchPage / BodySearchHit
- * - 配对：pair_create 回包（显示用的 formatPairCode / pairCommands / attachCommand 在 components/pi/shell/pairing.ts）
- * - 通知：chat/noticeCore（level / title / body / actions）
+ * Section A gallery mock (moved from components/pi/shell/mock.ts in P3.3; reuses ids and MOCK_NOW from ./shared).
+ * Shapes match real types in ui/src:
+ * - Body search: BodySearchPage / BodySearchHit from shell/searchModel.ts
+ * - Pairing: pair_create response (display helpers formatPairCode / pairCommands / attachCommand live in components/pi/shell/pairing.ts)
+ * - Notice: chat/noticeCore (level / title / body / actions)
  */
 import { MOCK_NOW, MOCK_SESSIONS, type PiMockSession } from "./shared"
 
 const s = 1000
 const m = 60 * s
 
-/* ---------------- 搜索（session-search） ---------------- */
+/* ---------------- Search (session-search) ---------------- */
 
-export const A_SEARCH_QUERY = "键盘"
+export const A_SEARCH_QUERY = "keyboard"
 
-/** 标题匹配：本地过滤（标题 / 首条消息包含查询词），顺序同列表 */
+/** Title matches: local filter (title / first message contains query), same order as the list */
 export function aTitleMatches(query: string = A_SEARCH_QUERY): PiMockSession[] {
-  return MOCK_SESSIONS.filter((x) => x.title.includes(query) || (x.firstMessage ?? "").includes(query)).sort(
+  return MOCK_SESSIONS.filter((x) => x.title.toLowerCase().includes(query.toLowerCase()) || (x.firstMessage ?? "").toLowerCase().includes(query.toLowerCase())).sort(
     (a, b) => Number(b.online) - Number(a.online) || b.updatedAt - a.updatedAt,
   )
 }
 
-/** search_session_bodies 回包（BodySearchPage）。在 MacBook Pro 上搜，扫完 13 个会话文件 */
+/** search_session_bodies response (BodySearchPage). Searched on MacBook Pro across 13 session files */
 export interface ABodySearchHit {
   session: string
   id: string
@@ -44,20 +45,20 @@ export const A_BODY_SEARCH: ABodySearchPage = {
     {
       session: "/Users/dev/.pi/agent/sessions/--Users-dev-code-pi-remote--/2026-10-24T02-21-07_a83d0c52.jsonl",
       id: "r-s2",
-      title: "relay 重启后提示结果未知",
+      title: "Show unknown-result notice after relay restart",
       cwd: "/Users/dev/code/pi-remote",
       mtime: MOCK_NOW - 20 * s,
       matchCount: 1,
-      snippets: [{ text: "…键盘收起后重连横幅…", entryId: "e-41" }],
+      snippets: [{ text: "…reconnect banner after keyboard dismisses…", entryId: "e-41" }],
     },
     {
       session: "/Users/dev/.pi/agent/sessions/--Users-dev-code-notes-app--/2026-10-24T05-03-44_6a1f8c3d.jsonl",
       id: "r-s5",
-      title: "日记页加离线缓存",
+      title: "Add offline cache to journal page",
       cwd: "/Users/dev/code/notes-app",
       mtime: MOCK_NOW - 5 * 60 * m,
       matchCount: 2,
-      snippets: [{ text: "…iOS 键盘弹出时工具栏…", entryId: "e-12" }, { text: "…键盘遮住了保存按钮…", entryId: "e-19" }],
+      snippets: [{ text: "…toolbar when iOS keyboard opens…", entryId: "e-12" }, { text: "…keyboard covers the save button…", entryId: "e-19" }],
     },
   ],
   truncated: false,
@@ -65,23 +66,23 @@ export const A_BODY_SEARCH: ABodySearchPage = {
   totalFiles: 13,
 }
 
-/* ---------------- 配对（device-pairing） ---------------- */
+/* ---------------- Pairing (device-pairing) ---------------- */
 
-/** pair_create 回包：8 位码（formatPairCode 显示成 XXXX-XXXX），10 分钟有效，此刻剩 9:12 */
+/** pair_create response: 8-char code (formatPairCode displays XXXX-XXXX), valid 10 minutes, 9:12 remaining */
 export const A_PAIR = { code: "K7Q4MX2P", expiresAt: MOCK_NOW + 9 * m + 12 * s }
 
-/* ---------------- 断线与 outbox（reconnecting） ---------------- */
+/* ---------------- Disconnect & outbox (reconnecting) ---------------- */
 
-/** 本页 outbox（§1.12，待用户确认 5）：离线时发的一条，按会话存 localStorage，带 cid */
-export const A_OUTBOX = [{ cid: "w1k2c9f0", roomId: "r-s1", text: "顺便看看横屏的时候是不是也跳", at: MOCK_NOW - 20 * s }]
+/** Outbox for this page (section 1.12, awaiting user confirmation 5): one message sent offline, stored per session in localStorage with cid */
+export const A_OUTBOX = [{ cid: "w1k2c9f0", roomId: "r-s1", text: "Also check if it jumps in landscape mode", at: MOCK_NOW - 20 * s }]
 
-/* ---------------- 通知（background-alerts） ---------------- */
+/* ---------------- Notice (background-alerts) ---------------- */
 
-/** 从后台回来：relay 重启过（boot 变了），一条有副作用的命令结果未知；后面还排着 2 条 */
+/** Returned from background: relay restarted (boot changed), a command with side effects has an unknown result; 2 more queued behind it */
 export const A_NOTICE = {
   level: "warning" as const,
-  title: "刚才的操作结果未知",
-  body: "服务器重启过，「压缩上下文」可能没有执行。请先看看会话再操作。",
-  actions: [{ label: "查看会话", primary: true }, { label: "知道了" }],
+  title: "Previous action outcome unknown",
+  body: "The server restarted, so \"Compact context\" may not have run. Check the session before acting again.",
+  actions: [{ label: "View session", primary: true }, { label: "Got it" }],
   count: 2,
 }

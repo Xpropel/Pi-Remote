@@ -385,7 +385,7 @@ export function bridgeCloseActiveShell(bridge: any, reason = "closed") {
       s.proc.once("close", () => clearTimeout(killer));
     }
   } catch {}
-  log("关闭交互终端:", s.id, reason);
+  log("Closing interactive shell:", s.id, reason);
 }
 
 export function bridgeCmdShellOpen(bridge: any, args: any) {

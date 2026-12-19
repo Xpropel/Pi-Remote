@@ -1,12 +1,13 @@
 import type { RemoteQueueItem } from "./remoteQueue"
 import { toolRenderConfigFor } from "../chat/tools/toolConfigs.ts"
+import { t, tpl } from "../i18n/index.ts"
 
-/** 图片可寻址位置：get_image {entryId, blockIndex} 的口径，blockIndex 是条目原始 content 下标。 */
+/** Addressable image coordinates matching get_image {entryId, blockIndex}, where blockIndex is the raw content index. */
 export type ImageAddress = { entryId: string; blockIndex: number }
 
-/** 图片块。omitted = 扩展/relay 因体积过大没有传输原图，只保留 mime 与原始字节数。
- *  投影/历史能真实定位到会话条目时，块上会带 entryId + blockIndex（用于按需补拉原图）；
- *  定位信息不全就不带，UI 也不猜。 */
+/** Image block. omitted = extension/relay withheld the full image due to size, keeping only mime and byte count.
+ *  Includes entryId + blockIndex when projection/history can genuinely locate the entry (for on-demand fetch);
+ *  omitted when incomplete so the UI never guesses. */
 export type ImagePart = {
   data: string
   mimeType: string
@@ -14,7 +15,7 @@ export type ImagePart = {
   bytes?: number
 } & Partial<ImageAddress>
 
-/** 桌面发送附图：base64 字符数上限，与扩展/relay 的 128KB 降级阈值相同。超过就不发送。 */
+/** Max base64 length for desktop attached images, matching the 128KB extension/relay downgrade threshold. Larger images are rejected. */
 export const SEND_IMAGE_MAX_CHARS = 131072
 
 const SEND_IMAGE_MIME: Record<string, string> = {
@@ -25,23 +26,23 @@ const SEND_IMAGE_MIME: Record<string, string> = {
   "image/webp": "image/webp",
 }
 
-/** 只接受 png、jpeg、gif、webp。image/jpg 按 jpeg。 */
+/** Accepts only png, jpeg, gif, and webp (image/jpg normalizes to jpeg). */
 export function normalizeSendImageMime(type: string): string | null {
   return SEND_IMAGE_MIME[type.toLowerCase()] ?? null
 }
 
 export type SendImage = { data: string; mimeType: string }
 
-/** 输入条上的那一张图能不能随 prompt/steer 发出。发不了时 reason 说明原因，图本身仍留在输入条。 */
+/** Validate whether an attached image can be sent with prompt/steer; sets reason on rejection while leaving the image in the composer. */
 export function prepareSendImage(image: SendImage | null | undefined): { image: SendImage | null; reason: string } {
   if (!image) return { image: null, reason: "" }
-  if (!image.data) return { image: null, reason: "这张图没有内容，没有发送" }
+  if (!image.data) return { image: null, reason: t("This image is empty and was not sent") }
   const mimeType = normalizeSendImageMime(image.mimeType)
-  if (!mimeType) return { image: null, reason: "只接受 png、jpeg、gif、webp" }
+  if (!mimeType) return { image: null, reason: t("Only png, jpeg, gif, and webp are accepted") }
   if (image.data.length > SEND_IMAGE_MAX_CHARS) {
     return {
       image: null,
-      reason: `这张图的 base64 有 ${image.data.length} 个字符，超过 ${SEND_IMAGE_MAX_CHARS}，没有发送`,
+      reason: tpl`This image's base64 data is ${image.data.length} characters, exceeding the limit of ${SEND_IMAGE_MAX_CHARS}. Not sent`,
     }
   }
   return { image: { data: image.data, mimeType }, reason: "" }
@@ -52,27 +53,27 @@ export type ToolState =
   | "input-available"
   | "output-available"
   | "output-error"
-  /** 以下四态由未来数据源提供；只有数据真的出现时才映射，不从缺失字段推断。 */
+  /** The four states below are reserved for future data sources; mapped only when genuinely present, never inferred. */
   | "queued"
   | "waiting_approval"
   | "denied"
   | "cancelled"
 
-/** 工具结果里提升出来的一等展示字段（由 toolConfigs 的 fields 清单驱动提取）。 */
+/** First-class display fields promoted from tool results (driven by toolConfigs `fields`). */
 export type ToolTaskEntry = {
   id: string
   content: string
   status: "pending" | "in_progress" | "completed"
 }
 
-/** 未被提升的 details 键的通用呈现条目：值已压成短摘要，绝不塞原始大对象。 */
+/** Generic key-value entry for unpromoted details keys: short summary only, never raw large objects. */
 export type ToolDetailEntry = { key: string; value: string }
 
 /**
- * 结果性质推导（只认 pi 自己的样板文本，只在失败结果上做）：
- * denied = 结果文本以 “Tool execution was blocked” 开头（扩展拦截/用户拒绝）；
- * timeout = 文本以 “Command timed out after N seconds” 结尾（与扩展 termStatus 同一原文）。
- * 其余失败一律不贴标签，保持普通 failed。
+ * Tool outcome inference (matches pi boilerplate only, on failed results only):
+ * denied = starts with "Tool execution was blocked" (extension block / user denial);
+ * timeout = ends with "Command timed out after N seconds" (matches extension termStatus).
+ * All other failures stay unlabeled as plain failed.
  */
 export type ToolOutcome = "denied" | "timeout"
 
@@ -89,36 +90,34 @@ export type Block =
       images?: ImagePart[]
       state: ToolState
       errorText?: string
-      /** 展示字段：只在消息确实带退出码时出现（不猜）。 */
+      /** Display field: present only when the message includes an exit code (never guessed). */
       exitCode?: number
-      /** 展示字段：数据层能分流 stderr 时才出现；合并文本不猜、不染。 */
+      /** Display field: present only when stderr is separated at the data layer; merged output is never guessed or tinted. */
       stderr?: string
-      /** 展示字段：配置表声明 tasks 的工具（todo 类）才从 details 提升任务清单。 */
+      /** Display field: promoted task list for tools declaring `tasks` (todo tools). */
       tasks?: ToolTaskEntry[]
-      /** 展示字段：配置表声明 patch 的工具（edit 类）才从 details 提升 unified diff 原文（G5）；超过上限按整行截断。 */
+      /** Display field: raw unified diff promoted from details for tools declaring `patch` (edit, G5); truncated on line boundaries above limit. */
       patch?: string
-      /** 展示字段：与 patch 同来源，新文件里第一处改动的行号（pi EditToolDetails.firstChangedLine）。 */
+      /** Display field: line number of the first change in the new file (pi EditToolDetails.firstChangedLine). */
       firstChangedLine?: number
-      /** patch 超过 TOOL_PATCH_MAX_CHARS 被截断时才出现；截断后的计数只是下限。 */
+      /** Present only when patch exceeded TOOL_PATCH_MAX_CHARS and was truncated; counts are a lower bound. */
       patchTruncated?: true
-      /** 展示字段：未被提升的 details 键的通用键值摘要（上限条数，值已截断）。 */
+      /** Display field: generic key-value summary of unpromoted details keys (bounded count and value length). */
       detailEntries?: ToolDetailEntry[]
-      /** 展示字段：结果性质（拒绝/超时），只在样板文本命中时出现。 */
+      /** Display field: outcome kind (denied/timeout), set only when boilerplate matches. */
       outcome?: ToolOutcome
     }
 
 /**
- * 工具卡的展示态。数据层可能出现 8 种 state：
+ * Tool card display state. Data layer may carry 8 states:
  *   input-streaming / input-available / output-available / output-error
  *   queued / waiting_approval / denied / cancelled
  *
- * 前四种是既有数据，映射保持原样（准备中 / 运行中 / 成功 / 失败）。后四种在
- * 协议与事件里目前都还没有来源，UI 只做一一映射，绝不根据缺失字段猜成
- * queued / 审批 / 拒绝 / 取消；没有数据时仍按原来的四态展示。
+ * The first 4 map existing data as before (preparing / running / succeeded / failed). The last 4 have
+ * no protocol source yet and are mapped 1:1 without ever inferring them from missing fields.
  *
- * input-streaming 期间参数可能还没到（argsText 为空、input 未定义），这时是
- * “准备中”；一旦拿到参数（toolcall_end 或 tool_execution_start 的 input），
- * 就按“运行中”展示。input-available 是参数已就绪、等待/正在执行。
+ * During input-streaming, args may not have arrived yet (empty argsText, undefined input) -> "preparing";
+ * once input arrives (toolcall_end or tool_execution_start input), display as "running". input-available means ready/executing.
  */
 export type ToolDisplayState =
   | "preparing"
@@ -131,8 +130,8 @@ export type ToolDisplayState =
   | "cancelled"
 
 export function toolDisplayState(tool: Extract<Block, { kind: "tool" }>): ToolDisplayState {
-  // denied 有两个来源：数据层直接给 denied 态（下方 switch），或失败结果的
-  // 文本命中 pi 的拦截样板（outcome 推导）。后者只认样板原文，不从缺失字段猜。
+  // Two sources for denied: explicit denied state (switch below), or failed output matching
+  // pi's block boilerplate (derived outcome). Never inferred from missing fields.
   if (tool.outcome === "denied" && tool.state === "output-error") return "denied"
   switch (tool.state) {
     case "output-error":
@@ -152,13 +151,13 @@ export function toolDisplayState(tool: Extract<Block, { kind: "tool" }>): ToolDi
     case "input-streaming":
       return tool.input ? "running" : "preparing"
     default:
-      // 旧 relay 可能给空 / 未知 state：保持既有降级，不新增猜测分支。
+      // Older relays may emit empty / unknown state: preserve existing fallback without guessing.
       return tool.input ? "running" : "preparing"
   }
 }
 
-/** 思考块是否仍在该消息的“活动尾部”。历史 thinking 不能跟着 live 常亮：
- *  只有它是最后一个有内容的块、且消息本身仍在流式时才算进行中。 */
+/** Whether a thinking block is still at the active tail of a live message.
+ *  Historical thinking blocks stay inert; only the last non-empty block of a streaming message is live. */
 export function isLiveThinking(blocks: Block[], index: number, live: boolean | undefined): boolean {
   if (!live) return false
   for (let k = index + 1; k < blocks.length; k += 1) {
@@ -172,7 +171,7 @@ export function isLiveThinking(blocks: Block[], index: number, live: boolean | u
   return !!current && current.kind === "thinking" && !!current.text.trim()
 }
 
-/** 正文尾部是否是正在流式生成的文本：只有最后一个非空块是 text 时才给光标。 */
+/** Whether the message tail is actively streaming text: show cursor only when the last non-empty block is text. */
 export function isLiveText(blocks: Block[], index: number, live: boolean | undefined): boolean {
   if (!live) return false
   for (let k = index + 1; k < blocks.length; k += 1) {
@@ -191,10 +190,9 @@ export type Usage = {
   cost?: { total?: number }
 }
 
-/** 乐观气泡的投递进度（v4 按 cid 对号，DOC/71 §3）：发送中 → 已回显（扩展收到）→ 已送达（进了 pi）。失败看 failed。
- *  awaiting（B-3/B-2 round 2）：设备已经收下消息、但还排在 pi 前面没被消费
- *  （发送命令回包 disposition=queued，或本端在 crypto-required 房间里根本
- *  收不到任何房间信号）——不是还在路上，不许再冒充"发送中"。 */
+/** Delivery progress of an optimistic bubble (v4 keyed by cid, DOC/71 §3): sending -> echoed (extension received) -> delivered (entered pi). Errors set `failed`.
+ *  awaiting (B-3/B-2 round 2): device accepted the message, still queued ahead of pi
+ *  (command reply disposition=queued, or viewer in a crypto-required room with no event channel) -- never pretend it is still "sending". */
 export type SendStatus = "sending" | "awaiting" | "echoed" | "delivered"
 
 export type UserItem = {
@@ -202,7 +200,7 @@ export type UserItem = {
   key: string
   text: string
   images: ImagePart[]
-  /** relay/扩展消息上的毫秒时间戳；没有就留空，TimeDivider 不伪造 */
+  /** Millisecond timestamp from relay/extension; omitted when absent so TimeDivider never fabricates one */
   timestamp?: number
   echo?: string
   remote?: boolean
@@ -228,11 +226,11 @@ export type Item =
       stopReason?: string
       errorMessage?: string
       live?: boolean
-      /** 消息开始时间（message.timestamp，pi 记录的是请求开始时刻）。 */
+      /** Message start time (message.timestamp: request start time recorded by pi). */
       startedAt?: number
-      /** 消息结束时间：只有真实 durationMs 时才由 startedAt + durationMs 得出。 */
+      /** Message end time: computed as startedAt + durationMs only when a real durationMs exists. */
       endedAt?: number
-      /** pi 的 AssistantMessage.durationMs；历史消息缺失时保持 undefined。 */
+      /** pi's AssistantMessage.durationMs; undefined when absent on historical messages. */
       durationMs?: number
       timestamp?: number
     }
@@ -242,7 +240,7 @@ export type Item =
 
 export type ItemGroupRole = "user" | "assistant" | "system"
 
-/** 消息组是间距与 TimeDivider 的单位；组内 item 顺序保持原样。 */
+/** Message group unit for spacing and TimeDivider; preserves item order inside each group. */
 export type ItemGroup = {
   key: string
   role: ItemGroupRole
@@ -250,8 +248,8 @@ export type ItemGroup = {
 }
 
 /**
- * 同角色连续消息并组。summary 是系统注脚：每条独立成组、不跟随相邻
- * assistant/user；bash/custom 属于工具/自定义输出，跟 assistant 同组。
+ * Group consecutive messages of the same role. `summary` is a system footnote that always stands alone;
+ * `bash`/`custom` belong to tool/custom output and merge with `assistant`.
  */
 export function groupItems(items: Item[]): ItemGroup[] {
   const groups: ItemGroup[] = []
@@ -271,13 +269,13 @@ export function groupItems(items: Item[]): ItemGroup[] {
   return groups
 }
 
-/** 组内第一条有时间戳的消息；历史缺失时返回 undefined。 */
+/** First timestamped message in group; undefined if missing in history. */
 export function groupStartAt(group: ItemGroup): number | undefined {
   for (const item of group.items) if (typeof item.timestamp === "number" && Number.isFinite(item.timestamp)) return item.timestamp
   return undefined
 }
 
-/** 组内最后一条有时间戳的消息；用于跨组 30 分钟/跨日判断。 */
+/** Last timestamped message in group; used for 30-min / cross-day dividers. */
 export function groupEndAt(group: ItemGroup): number | undefined {
   for (let k = group.items.length - 1; k >= 0; k -= 1) {
     const item = group.items[k]
@@ -296,10 +294,10 @@ function localDayKey(value: number): string {
 }
 
 /**
- * 相邻两组之间要不要插时间分隔条：
- *   - 下一组没有时间戳：不画（P0 不做“伪造的今天”）；
- *   - 上一组没有时间戳（会话第一组/恢复后）：画 resume 型；
- *   - 跨自然日优先 day；同一天间隔 ≥30 分钟才是 time。
+ * Whether to insert a time divider between adjacent groups:
+ *   - Next group lacks timestamp: none (never fabricate "today");
+ *   - Previous group lacks timestamp (session start / resume): resume divider;
+ *   - Different calendar day prefers `day`; same day gap >= 30 min emits `time`.
  */
 export function dividerFor(previous: number | undefined, next: number | undefined): DividerKind {
   if (typeof next !== "number" || !Number.isFinite(next)) return null
@@ -315,21 +313,21 @@ function pad2(value: number): string {
 }
 
 /**
- * 时间分隔条文案：今天 HH:mm / 昨天 HH:mm / 同年 M月d日 HH:mm /
- * 跨年 yyyy年M月d日 HH:mm。只显示时间点，不显示“30 分钟前”。
+ * Time divider copy: Today HH:mm / Yesterday HH:mm / M/D HH:mm / YYYY-M-D HH:mm.
+ * Displays clock timestamps only, never relative strings like "30 min ago".
  */
 export function formatDivider(timestamp: number, now = Date.now()): string {
   const date = new Date(timestamp)
   const current = new Date(now)
   const time = `${pad2(date.getHours())}:${pad2(date.getMinutes())}`
   const dayKey = localDayKey(timestamp)
-  if (dayKey === localDayKey(now)) return `今天 ${time}`
+  if (dayKey === localDayKey(now)) return tpl`Today ${time}`
   const yesterday = new Date(now)
   yesterday.setHours(0, 0, 0, 0)
   yesterday.setDate(yesterday.getDate() - 1)
-  if (dayKey === localDayKey(yesterday.getTime())) return `昨天 ${time}`
-  if (date.getFullYear() === current.getFullYear()) return `${date.getMonth() + 1}月${date.getDate()}日 ${time}`
-  return `${date.getFullYear()}年${date.getMonth() + 1}月${date.getDate()}日 ${time}`
+  if (dayKey === localDayKey(yesterday.getTime())) return tpl`Yesterday ${time}`
+  if (date.getFullYear() === current.getFullYear()) return tpl`${date.getMonth() + 1}/${date.getDate()} ${time}`
+  return tpl`${date.getFullYear()}-${date.getMonth() + 1}-${date.getDate()} ${time}`
 }
 
 export type AgentMessage = {
@@ -349,7 +347,7 @@ export type AgentMessage = {
   exitCode?: number
   cancelled?: boolean
   customType?: string
-  /** 仅 assistant：pi 记录的本次请求耗时；缺失 = 老消息，不补。 */
+  /** assistant only: request duration recorded by pi; undefined for older messages. */
   durationMs?: number
   [key: string]: unknown
 }
@@ -380,16 +378,14 @@ export type Transcript = {
   pendingTools: Record<string, ToolPatch>
 }
 
-/** 体积估算跟着 state 对象走，不往公开的 Transcript 形状里加字段（fixture/测试都按旧字面量构造） */
+/** Track estimated byte size alongside the state object without adding fields to the public Transcript shape (fixtures use old literals). */
 const stateBytes = new WeakMap<Transcript, number>()
 
 /*
- * 补拉账（R2-5 / 第 2 轮审查 B-6）：与字节账同范式挂在 state 对象上。
- * head = 当前头部有多少条是 prepend 并入的补拉页；trimmed = 累计被 trimTranscript
- * 从头部吃掉的补拉条数。prepend 只增 head、trim 只减 head 增 trimmed；
- * useRelay 盯 trimmed 的变化：一旦增长，说明刚补的页被后续动作静默裁掉，
- * 而补拉游标已越过该段——必须作废游标、下次从当前头部重新对齐把该段补回来，
- * 绝不留无提示的中间空洞。
+ * Backfill ledger (R2-5 / round 2 review B-6): attached to state via WeakMap like byte accounting.
+ * head = how many leading items came from prepended backfill pages; trimmed = cumulative prepended items dropped
+ * from the head by trimTranscript. prepend increments head, trim decreases head and increases trimmed;
+ * useRelay watches trimmed growth to invalidate the cursor past that segment and re-fetch cleanly without silent gaps.
  */
 type BackfillMark = { head: number; trimmed: number }
 const stateBackfill = new WeakMap<Transcript, BackfillMark>()
@@ -402,7 +398,7 @@ function setBackfill(state: Transcript, mark: BackfillMark): void {
   stateBackfill.set(state, mark)
 }
 
-/** 补拉账只读出口（useRelay 的 trim 接缝与测试用）：head=头部现存补拉条数，trimmed=累计被 trim 吃掉的补拉条数。 */
+/** Read-only backfill ledger accessor (for useRelay trim seam and tests): head = current leading backfilled count, trimmed = cumulative trimmed count. */
 export function backfillInfoOf(state: Transcript): BackfillMark {
   return { ...backfillOf(state) }
 }
@@ -426,7 +422,7 @@ export type AssistantEvent = {
   delta?: string
   content?: string
   id?: string
-  /** 部分 relay/事件源把工具 id 放在 toolCallId（toolcall_delta 常见只带 contentIndex） */
+  /** Some relay/event sources put the tool id in toolCallId (toolcall_delta often carries only contentIndex) */
   toolCallId?: string
   toolName?: string
   toolCall?: { id?: string; name?: string; arguments?: unknown }
@@ -437,71 +433,67 @@ export type AssistantEvent = {
 export type TranscriptAction =
   | { type: "reset" }
   | { type: "snapshot"; messages: AgentMessage[] }
-  /** 增量快照（断线重连 / 扩展补尾部）：按顺序追加已定稿消息 */
+  /** Incremental snapshot (reconnect / extension tail catch-up): append settled messages in order */
   | { type: "append"; messages: AgentMessage[] }
-  /** 历史补拉（R2-5）：更旧的一片定稿消息前置并入；游标/锚点口径在 relay/history.ts */
+  /** History backfill (R2-5): prepend an older slice of settled messages; cursor/anchor defined in relay/history.ts */
   | { type: "prepend"; messages: AgentMessage[] }
   | { type: "message-start"; message: AgentMessage }
   | { type: "message-update"; event: AssistantEvent }
-  /** useRelay 把 50ms 内的流式事件合成一批：整段 items 只复制一次，而不是每个 delta 一次 */
+  /** useRelay batches streaming events within 50ms so items is copied once instead of per delta */
   | { type: "message-update-batch"; events: AssistantEvent[] }
   | { type: "message-end"; message: AgentMessage }
   | { type: "tool"; id: string; patch: ToolPatch }
   | { type: "bash-delta"; delta: string }
   /**
-   * useRelay 把 50ms 内的 bash 输出增量合成一批（UI·perf 中-3）：整段 items 只复制一次、
-   * 输出只拼接一次，而不是每帧一次。语义与逐条 bash-delta 完全一致（顺序拼接）。
+   * useRelay batches bash output deltas within 50ms (UI perf M-3): copies items and concatenates once per batch,
+   * equivalent to applying individual bash-delta actions in order.
    */
   | { type: "bash-delta-batch"; deltas: string[] }
-  /** 带 cid（relay 有 msg.cid 能力）时按 cid 对号；不带时退回旧的按文本对号。images 只出现在本地乐观气泡上，不带则和原来一样 */
+  /** Match by cid when relay supports msg.cid; else fall back to text matching. images only appear on local optimistic bubbles */
   | { type: "echo"; text: string; cid?: string; images?: ImagePart[] }
   | { type: "remote"; text: string; cid?: string }
   | { type: "remote-failed"; text: string; error: string; cid?: string }
-  /** 扩展确认这条消息真正进了 pi */
+  /** Extension confirmed this message actually entered pi */
   | { type: "delivered"; cid: string }
-  /** 设备在发送命令回包里明说这条先排队（disposition=queued），或本端对这个
-   *  房间没有任何观察通道（crypto-required，未订阅成功）：气泡从"发送中"
-   *  推进到 awaiting——设备已收下、等 pi 处理。只认还在 sending 的气泡，
-   *  回显/送达已先到时这条迟到的回包口径不再改状态。 */
+  /** Device reply reported queued (disposition=queued), or this viewer has no event channel (crypto-required room):
+   *  advance from "sending" to awaiting (accepted by device, waiting for pi). Applies only to sending bubbles so late replies never regress echo/delivered. */
   | { type: "send-queued"; cid: string }
-  /** 网页自己的发送命令失败：还在发送中的气泡 drop=true 时摘掉（草稿已退回），否则标失败；已回显的说明消息到了本机，不动 */
+  /** Local send command failed: remove sending bubble if drop=true (draft restored), else mark failed; echoed bubbles already reached the device and stay untouched */
   | { type: "send-failed"; cid: string; error: string; drop: boolean }
-  /** 重发前摘掉原来那条失败气泡 */
+  /** Drop previous failed bubble before resending */
   | { type: "drop"; key: string }
-  /** 远程待发状态整帧：按 cid 把编辑后的正文/失败状态同步到本地乐观气泡 */
+  /** Full remote pending-queue frame: sync edited text / failure state onto matching local optimistic bubbles by cid */
   | { type: "queue-sync"; items: RemoteQueueItem[] }
-  /** 远程待发被取消：撤掉还没注入的本地乐观气泡（已送达的绝不删） */
+  /** Remote pending item cancelled: remove uninjected local optimistic bubble (never delete delivered ones) */
   | { type: "queue-drop"; cid: string }
   | { type: "settle" }
 
-/** 乐观气泡（echo / remote 回显）总在尾部附近被真实消息取代：只回看这么多条，保证每条消息 O(1) */
+/** Optimistic bubbles (echo / remote) are always replaced near the tail; scan only this window to keep processing O(1) */
 const ECHO_WINDOW = 50
 
 /*
- * 长会话状态上限。渲染层每次只挂 300 条（parts.tsx 的 TRANSCRIPT_PAGE），
- * 10k 条约等于 33 屏历史，足够回看；更早的完整历史仍在 pi 的本机会话文件里。
- * 条数留到 10k 而不是更小，是为了兼容现有契约测试「1 万条消息的快照重建」。
- * 字节上限主要防大工具输出 / 图片把网页内存撑爆（base64 按 UTF-16 约 2 字节/字符估算）。
+ * Long-session state caps. Renderer mounts 300 items at a time (TRANSCRIPT_PAGE in parts.tsx);
+ * 10k items ~= 33 screens, with full older history still in pi's local session file.
+ * Kept at 10k to stay compatible with the existing 10k-message snapshot contract test.
+ * Byte cap prevents huge tool output / images from exhausting browser memory (~2 bytes/char for UTF-16 base64).
  */
 export const TRANSCRIPT_MAX_ITEMS = 10_000
 export const TRANSCRIPT_MAX_BYTES = 8 * 1024 * 1024
 /*
- * 补拉（prepend）的额外额度（UI·perf 中-4）：用户每点一次「加载更早」都会往头部并入一页，
- * 而 prepend 分支刻意不跑常规 trim（否则刚补的那页立刻被裁掉）。没有硬顶时，静止的历史会话
- * 连点下去能把转录推到条数/字节上限之外且不自收敛。这里给补拉留一档额外额度：总量涨到
- * TRANSCRIPT_BACKFILL_MAX_* 就在头部回收（回收走 trimTranscript，补拉账 trimmed 照记，
- * useRelay 会作废越过该段的游标，被吃掉的段仍可重新补拉），于是内存有上界、功能不丢。
+ * Extra headroom for backfill (prepend) (UI perf M-4): each "Load earlier" click prepends a page,
+ * and prepend skips the normal trim (which would immediately drop what was just loaded). Without a hard ceiling,
+ * repeated clicks could grow memory unboundedly. Above TRANSCRIPT_BACKFILL_MAX_*, trimTranscript evicts from the head
+ * while recording trimmed count so useRelay invalidates the cursor and evicted pages remain re-fetchable.
  */
 export const TRANSCRIPT_BACKFILL_MAX_ITEMS = TRANSCRIPT_MAX_ITEMS + 3_000
 export const TRANSCRIPT_BACKFILL_MAX_BYTES = TRANSCRIPT_MAX_BYTES + 4 * 1024 * 1024
 /**
- * bash 输出现场的单条上限（字符，只留尾部 = 最新输出，UI·perf 中-3）。
- * bash 条目在 trimTranscript 里被当作“现场”保护，单条输出不封顶时它会一路长过全局字节上限，
- * 全局上限就永远收不回来；封顶后单条输出有确定上界，全局账才收敛。
+ * Per-item cap for live bash output (chars, keeping tail = newest output, UI perf M-3).
+ * bash items are protected as "live" in trimTranscript, so an uncapped bash output would bypass the global byte cap forever.
  */
 export const BASH_OUTPUT_MAX_CHARS = 200_000
 
-/** 输出只留尾部（最新几行）：超长时切掉头部，长度恒定不超过 BASH_OUTPUT_MAX_CHARS */
+/** Keep only the tail (newest lines) of bash output, bounded to BASH_OUTPUT_MAX_CHARS */
 export function bashOutputTail(output: string): string {
   return output.length > BASH_OUTPUT_MAX_CHARS ? output.slice(output.length - BASH_OUTPUT_MAX_CHARS) : output
 }
@@ -513,24 +505,21 @@ function isRecord(value: unknown): value is Record<string, unknown> {
 const EXIT_CODE_KEYS = ["exitCode", "exit_code", "code"] as const
 const STDERR_KEYS = ["stderr", "standardError"] as const
 const TASK_LIST_KEYS = ["tasks", "todos"] as const
-/** edit 的 details.patch 单条上限（字符）：超出按整行截断并标 patchTruncated（G5，protocol-followups §3）。 */
+/** Per-entry char cap for edit details.patch: truncates on line boundary and sets patchTruncated (G5, protocol-followups §3). */
 export const TOOL_PATCH_MAX_CHARS = 200_000
-/** 通用 details 呈现的条数/值长上限：防大对象灌进转录（体积上限另有 TRANSCRIPT_MAX_BYTES 兜底）。 */
+/** Count / value-length caps for generic details entries (overall size is also capped by TRANSCRIPT_MAX_BYTES). */
 const DETAIL_ENTRY_LIMIT = 12
 const DETAIL_VALUE_LIMIT = 160
 /*
- * 快照解析器的条数上限（UI 低危 18）：textOf / imagesOf / blocksFromContent / toolTasksOf 都直接吃
- * 快照消息里的数组，原来没有上限，一个异常大的消息（或恶意回包）会在 trimTranscript 之前就把
- * 整段内容展开/拼接一遍，内存与耗时都无界。同仓其它解析器都按条数截断（DIR_LIST_MAX、
- * remoteQueue 的 200 / 16），这里补齐同一口径：只取前 N 条，跳过而不是伪造。
- * 数值按“远大于真实消息”取：2000 个内容块、64 张图、500 条任务，正常会话碰不到；
- * 真超了也只丢尾部（快照最终另有 TRANSCRIPT_MAX_ITEMS/BYTES 兜底）。
+ * Snapshot parser item caps (UI low-18): textOf / imagesOf / blocksFromContent / toolTasksOf consume snapshot arrays directly
+ * before trimTranscript runs; without caps, a malformed oversized message would consume unbounded memory and time.
+ * Mirrors other repo caps (DIR_LIST_MAX, remoteQueue 200/16): keep the first N items and drop only the tail.
  */
 export const SNAPSHOT_CONTENT_BLOCKS_MAX = 2_000
 export const SNAPSHOT_IMAGES_MAX = 64
 export const SNAPSHOT_TASKS_MAX = 500
 
-/** 任务状态归一：与扩展 taskListFromDetails 的口径一致（同义词 + done/completed 布尔）。 */
+/** Normalize task status to match extension taskListFromDetails (synonyms + done/completed booleans). */
 function toolTaskStatusOf(raw: Record<string, unknown>): ToolTaskEntry["status"] {
   const value = raw.status
   if (typeof value === "string") {
@@ -544,8 +533,8 @@ function toolTaskStatusOf(raw: Record<string, unknown>): ToolTaskEntry["status"]
   return "pending"
 }
 
-/** 从候选记录里提升任务清单：认 tasks / todos 数组；一条都认不出（且非空）时当没找到。
- *  条数封顶 SNAPSHOT_TASKS_MAX，异常大的清单不整份展开进任务面板。 */
+/** Promote task list from candidate records (tasks / todos arrays); treat empty unrecognized lists as absent.
+ *  Capped at SNAPSHOT_TASKS_MAX so oversized lists never expand unboundedly into the task panel. */
 function toolTasksOf(candidates: Record<string, unknown>[]): ToolTaskEntry[] | undefined {
   for (const record of candidates) {
     for (const key of TASK_LIST_KEYS) {
@@ -576,21 +565,20 @@ function toolTasksOf(candidates: Record<string, unknown>[]): ToolTaskEntry[] | u
   return undefined
 }
 
-/** 通用 details 值摘要：只给人看的短文本，对象/数组只报规模，不展开。 */
+/** Short human-readable summary for generic details values; objects/arrays report size only without expanding. */
 function detailValueSummary(value: unknown): string {
   if (typeof value === "string") return value.length > DETAIL_VALUE_LIMIT ? `${value.slice(0, DETAIL_VALUE_LIMIT)}…` : value
   if (typeof value === "number" || typeof value === "boolean") return String(value)
   if (value === null) return "null"
-  if (Array.isArray(value)) return `共 ${value.length} 项`
-  if (isRecord(value)) return `共 ${Object.keys(value).length} 个字段`
+  if (Array.isArray(value)) return tpl`${value.length} items total`
+  if (isRecord(value)) return tpl`${Object.keys(value).length} fields total`
   return ""
 }
 
 /**
- * 未被提升的 details 键 → 通用键值条目。合并扫描全部候选记录（顺序即优先级：
- * details → structuredContent → details.structuredContent，同名键先到先得），
- * 否则两记录并存时后一记录的独有键会漏出通用区。已提升的键不重复出现，
- * 上限与值摘要口径不变。
+ * Unpromoted details keys -> generic key-value entries. Scans all candidate records in priority order:
+ * details -> structuredContent -> details.structuredContent (first seen wins) so unique keys on later records are kept.
+ * Promoted keys are skipped; count and value caps still apply.
  */
 function toolDetailEntriesOf(records: readonly (Record<string, unknown> | undefined)[], lifted: ReadonlySet<string>): ToolDetailEntry[] | undefined {
   const entries: ToolDetailEntry[] = []
@@ -612,7 +600,7 @@ function toolDetailEntriesOf(records: readonly (Record<string, unknown> | undefi
   return entries.length ? entries : undefined
 }
 
-/** pi 自己的样板文本（只锚定首/尾，不做全文模糊匹配）：拦截样板在结果开头，超时样板在结尾。 */
+/** pi's own boilerplate (anchored at start/end only, no substring guessing): denied at start, timeout at end. */
 const DENIED_RESULT_PREFIX = /^\s*Tool execution was blocked\b/
 const TIMEOUT_RESULT_SUFFIX = /Command timed out after \d+(?:\.\d+)? seconds\s*$/
 
@@ -635,11 +623,9 @@ export type ToolDisplayFields = {
 }
 
 /**
- * 工具结果的展示字段生产者（表驱动）：提取哪些结构化字段由
- * chat/tools/toolConfigs.ts 里该工具的 fields 清单决定（exitCode/stderr 是
- * 既有口径，tasks / patch 只给声明过的工具）；未被提升的 details 键在 genericDetails
- * 开启时走通用键值摘要，一个键都不丢。全部字段只读消息里真实存在的数据，
- * 缺失就留空，UI 不猜、不染色。
+ * Table-driven display-field producer for tool results: which structured fields to extract comes from
+ * `fields` in chat/tools/toolConfigs.ts (exitCode/stderr default; tasks/patch only where declared);
+ * unpromoted details keys fall back to genericDetails key-value summaries. Never guesses or tints missing data.
  */
 function toolDisplayFieldsOf(message: AgentMessage, outputText: string): ToolDisplayFields {
   const candidates: Record<string, unknown>[] = []
@@ -683,12 +669,12 @@ function toolDisplayFieldsOf(message: AgentMessage, outputText: string): ToolDis
     }
   }
   if (config.fields.includes("patch")) {
-    // pi EditToolDetails：patch（标准 unified diff）+ firstChangedLine；不是字符串的 patch 不认，留给通用区
+    // pi EditToolDetails: patch (standard unified diff) + firstChangedLine; ignore non-string patch (falls through to generic details)
     for (const value of candidates) {
       const patch = value.patch
       if (typeof patch !== "string" || !patch) continue
       if (patch.length > TOOL_PATCH_MAX_CHARS) {
-        // 截在最后一个完整行之后，免得半行被当成代码行
+        // Cut after the last complete newline so no partial line renders as code
         const cut = patch.slice(0, TOOL_PATCH_MAX_CHARS)
         const end = cut.lastIndexOf("\n")
         fields.patch = end > 0 ? cut.slice(0, end + 1) : cut
@@ -714,7 +700,7 @@ function toolDisplayFieldsOf(message: AgentMessage, outputText: string): ToolDis
   return fields
 }
 
-/** 消息时间戳：relay/扩展发毫秒数；少量旧数据可能是 ISO 字符串。非法值当没有。 */
+/** Message timestamp: ms from relay/extension (or ISO string in legacy data); invalid values return undefined. */
 function stampOf(value: unknown): number | undefined {
   if (typeof value === "number" && Number.isFinite(value) && value > 0) return value
   if (typeof value === "string") {
@@ -724,23 +710,23 @@ function stampOf(value: unknown): number | undefined {
   return undefined
 }
 
-/** 助手耗时：只接受真实的正有限毫秒数；0 / 负 / 缺失都当没有，不补。 */
+/** Assistant duration: positive finite ms only; 0 / negative / missing return undefined. */
 export function durationOf(value: unknown): number | undefined {
   return typeof value === "number" && Number.isFinite(value) && value > 0 ? value : undefined
 }
 
-/** usage 行的用时文案（`5.3s`）；没有真实耗时时返回 null，调用方不渲染。 */
+/** Duration label for usage line (`5.3s`); null when missing so caller hides it. */
 export function formatUsageDuration(durationMs: unknown): string | null {
   const value = durationOf(durationMs)
   if (value == null) return null
-  // 十分之一秒精度；整秒不拖 .0（5s / 5.3s）。
+  // Tenths-of-a-second precision; drop trailing .0 for whole seconds (5s / 5.3s).
   const seconds = Math.round(value / 100) / 10
   return `${seconds}s`
 }
 
 /**
- * 从图片块上读可寻址字段。只接受真实的 entryId + 非负整数 blockIndex（数字或数字字符串），
- * 缺一个、类型不对、负数/小数都返回 null——绝不按数组位置或消息内容猜。
+ * Read addressable coordinates from an image block. Accepts only real entryId + non-negative integer blockIndex (number or numeric string);
+ * returns null if missing, mistyped, negative, or fractional -- never guesses from array index.
  */
 export function imageAddressOf(value: unknown): ImageAddress | null {
   if (!isRecord(value)) return null
@@ -752,7 +738,7 @@ export function imageAddressOf(value: unknown): ImageAddress | null {
   return { entryId, blockIndex }
 }
 
-/** 消息 content 里的正文块 → 文本；只扫前 SNAPSHOT_CONTENT_BLOCKS_MAX 个块（快照解析条数上限）。 */
+/** Text blocks in message content -> text; scans at most SNAPSHOT_CONTENT_BLOCKS_MAX blocks. */
 export function textOf(content: unknown): string {
   if (typeof content === "string") return content
   if (!Array.isArray(content)) return ""
@@ -766,7 +752,7 @@ export function textOf(content: unknown): string {
   return parts.join("\n")
 }
 
-/** 消息 content 里的图片块 → ImagePart；单条消息最多 SNAPSHOT_IMAGES_MAX 张、最多扫 SNAPSHOT_CONTENT_BLOCKS_MAX 个块。 */
+/** Image blocks in message content -> ImagePart[]; max SNAPSHOT_IMAGES_MAX images and SNAPSHOT_CONTENT_BLOCKS_MAX blocks scanned. */
 export function imagesOf(content: unknown): ImagePart[] {
   if (!Array.isArray(content)) return []
   const images: ImagePart[] = []
@@ -779,7 +765,7 @@ export function imagesOf(content: unknown): ImagePart[] {
     const address = imageAddressOf(block)
     if (block.omitted === true) {
       const bytes = typeof block.omittedBytes === "number" ? block.omittedBytes : undefined
-      // omitted 占位也保留定位字段与 mime/字节数：能补拉就补拉，补不了就老实显示占位。
+      // Keep coordinates + mime/bytes on omitted placeholders so the UI can fetch if possible or show an honest placeholder.
       images.push({ data: "", mimeType: block.mimeType, omitted: true, bytes, ...(address ?? {}) })
       continue
     }
@@ -790,12 +776,11 @@ export function imagesOf(content: unknown): ImagePart[] {
 }
 
 /*
- * 每个 action 只复制一次 items 数组（draft），之后的修改都在 draft 上就地进行。
- * 每条消息都复制整个数组的话，快照重建是 O(n²)，会话越长订阅/重连越卡。
+ * Copy the items array (draft) once per action and mutate in place afterward.
+ * Copying per message would make snapshot rebuild O(n^2) and lag on reconnect.
  *
- * 流式 delta 不再每个都走这里：useRelay 把 50ms 内的事件合成一次 message-update-batch，
- * 一次 batch 只复制一次数组（且只复制引用，旧 item 对象原样共享）。状态另有条数/字节上限，
- * 因此单次复制成本有固定上界，长会话不会随历史无限变慢。
+ * Streaming deltas batch within 50ms in useRelay into message-update-batch, copying the array once
+ * per batch (sharing unchanged item refs). Together with item/byte caps, copy cost stays bounded.
  */
 type Draft = Transcript
 
@@ -806,7 +791,7 @@ function stringBytes(value: unknown): number {
   return typeof value === "string" ? value.length * 2 : 0
 }
 
-/** 工具 input 的估算按对象缓存：流式 delta 反复估同一条 item 时不重复遍历整份参数 */
+/** Cache tool input size estimates per object to avoid re-walking unchanged args across streaming deltas */
 const inputByteEstimates = new WeakMap<object, number>()
 
 function estimateInputBytes(value: unknown, depth = 0): number {
@@ -827,7 +812,7 @@ function estimateInputBytes(value: unknown, depth = 0): number {
   return bytes
 }
 
-/** 粗估一条 item 的常驻体积。只读字符串 length（O(1)）和块数，不对内容做 JSON.stringify。 */
+/** Roughly estimate resident bytes of an item using string lengths (O(1)) and block counts, without JSON.stringify. */
 export function estimateItemBytes(item: Item): number {
   let bytes = ITEM_OVERHEAD_BYTES
   if (item.kind === "user") {
@@ -863,7 +848,7 @@ export function estimateItemBytes(item: Item): number {
 function estimatedBytesOf(state: Transcript): number {
   const cached = stateBytes.get(state)
   if (cached !== undefined) return cached
-  // 外部按旧字面量构造的 Transcript（fixture）没有计数：第一次用时扫一遍并挂在 state 上
+  // External fixtures constructed from legacy literals lack cached count: scan once and attach to state
   let bytes = 0
   for (const item of state.items) bytes += estimateItemBytes(item)
   stateBytes.set(state, bytes)
@@ -910,15 +895,15 @@ function indexOfKey(items: Item[], key: string | null): number {
 }
 
 /*
- * 从头部裁到条数/字节上限内。永远保留尾部（最新消息、live 流式项、bash 输出现场），
- * 并顺手丢掉已经被裁掉的工具卡对应的 pendingTools，避免旧会话的补丁在尾部复活。
- * 只在 action 收尾调用；流式 delta 期间 O(1) 判断（计数在 WeakMap 里增量维护）。
- * 上限可调：补拉（prepend）走更高的一档额度（UI·perf 中-4）。
+ * Trim from the head down to item/byte caps while preserving the tail (newest messages, live item, active bash output)
+ * and dropping pendingTools for evicted tool cards so stale patches never resurrect.
+ * Runs only at the end of an action; O(1) check during streaming deltas via incremental WeakMap totals.
+ * Caps are configurable so prepend backfill can use a higher ceiling (UI perf M-4).
  */
 function trimTranscript(d: Draft, itemsMax: number = TRANSCRIPT_MAX_ITEMS, bytesMax: number = TRANSCRIPT_MAX_BYTES): void {
   const items = d.items
   if (!items.length) return
-  // live 气泡和 bash 输出现场都可能在尾部之外（例如流式回答前的 !cmd）：谁更靠前就保护谁
+  // Both the live bubble and active bash output may sit before the tail (e.g. !cmd before a streaming reply): protect the earlier one
   let protectedAt = Number.POSITIVE_INFINITY
   for (const at of [indexOfKey(items, d.liveKey), indexOfKey(items, d.bashKey)]) {
     if (at >= 0 && at < protectedAt) protectedAt = at
@@ -929,7 +914,7 @@ function trimTranscript(d: Draft, itemsMax: number = TRANSCRIPT_MAX_ITEMS, bytes
   if (total > bytesMax) {
     let remaining = total
     let k = 0
-    // 至少保留最后一条、且不越过 live/bash：单条工具输出/图片本身超限时没有别的办法
+    // Always keep at least the last item and never cross live/bash (no choice if a single image/output exceeds cap)
     while (k < items.length - 1 && k < protectedAt && remaining > bytesMax) {
       remaining -= estimateItemBytes(items[k])
       k += 1
@@ -955,8 +940,8 @@ function trimTranscript(d: Draft, itemsMax: number = TRANSCRIPT_MAX_ITEMS, bytes
   if (pending) d.pendingTools = pending
   items.splice(0, remove)
   setEstimatedBytes(d, total - removedBytes)
-  // 补拉账：头部 remove 条里属于补拉页的部分记进 trimmed（第 2 轮审查 B-6）——
-  // useRelay 据此作废已越过该段的补拉游标，让被吃段可重新补拉，不留静默空洞。
+  // Backfill ledger: record how many removed leading items belonged to backfill pages (round 2 review B-6)
+  // so useRelay invalidates the cursor past that segment and keeps it re-fetchable with no silent gap.
   const mark = backfillOf(d)
   if (mark.head > 0) {
     const eaten = Math.min(remove, mark.head)
@@ -964,7 +949,7 @@ function trimTranscript(d: Draft, itemsMax: number = TRANSCRIPT_MAX_ITEMS, bytes
   }
 }
 
-/** 带 cid 的帧每条消息只有几个，全表从尾部找：排队很久的消息可能已经被几十条工具卡压到窗口外 */
+/** Scan all items from the tail for a cid (long-queued messages may have been pushed behind dozens of tool cards) */
 function indexOfCid(items: Item[], cid: string): number {
   for (let k = items.length - 1; k >= 0; k -= 1) {
     const item = items[k]
@@ -977,7 +962,7 @@ function echoedStatus(item: UserItem): SendStatus {
   return item.status === "delivered" ? "delivered" : "echoed"
 }
 
-/** 助手消息 content → 可渲染块；只扫前 SNAPSHOT_CONTENT_BLOCKS_MAX 个块（快照解析条数上限）。 */
+/** Assistant content -> renderable blocks; scans at most SNAPSHOT_CONTENT_BLOCKS_MAX blocks. */
 function blocksFromContent(content: unknown, pending: Record<string, ToolPatch>): Block[] {
   const list = Array.isArray(content) ? content : typeof content === "string" ? [{ type: "text", text: content }] : []
   const blocks: Block[] = []
@@ -1028,7 +1013,7 @@ function assistantItem(pending: Record<string, ToolPatch>, message: AgentMessage
     stopReason: message.stopReason,
     errorMessage: message.errorMessage,
     live,
-    // start/end 都是展示字段：start 取 pi 的请求开始时间，end 只在 duration 真实存在时相加。
+    // start/end are display fields: start is pi's request start time; end is added only when real durationMs exists.
     startedAt: timestamp,
     endedAt: timestamp != null && durationMs != null ? timestamp + durationMs : undefined,
     durationMs,
@@ -1048,8 +1033,8 @@ function appendSettled(d: Draft, message: AgentMessage): void {
     let remote = message.remote === true
     const cid = remote && typeof message.cid === "string" ? message.cid : ""
     if (cid) {
-      // relay 存储里还没被取代的远程回显（v4 带 cid）：并进同 cid 的乐观气泡；
-      // 没有就按回显气泡放，等 pi 的 user 消息来取代
+      // Unreplaced remote echo stored in relay (v4 with cid): merge into matching optimistic bubble,
+      // or insert as echoed bubble until pi's user message replaces it
       const at = indexOfCid(items, cid)
       const item = at >= 0 ? items[at] : undefined
       if (item && item.kind === "user") {
@@ -1059,8 +1044,8 @@ function appendSettled(d: Draft, message: AgentMessage): void {
       addItem(d, { kind: "user", key: issueKey(d, "r"), text: raw, images, echo: text, remote: true, from: "remote", cid, status: "echoed", timestamp })
       return
     }
-    // pi 的 user 消息取代同文本的乐观气泡：同文本有多条时先进先出取最早一条，失败的不算（DOC/71 §3）。
-    // 按 echo 字段是否存在判乐观气泡，不能按真值：纯图片气泡的 echo 是空串，按真值判永远取代不掉、会与正文并存
+    // pi's user message replaces a matching optimistic bubble FIFO (excluding failed ones, DOC/71 §3).
+    // Check `echo !== undefined` instead of truthiness: image-only bubbles have echo === "" and would otherwise never be replaced
     for (let k = Math.max(0, items.length - ECHO_WINDOW); k < items.length; k += 1) {
       const item = items[k]
       if (item.kind === "user" && item.echo !== undefined && !item.failed && item.echo.trim() === text) {
@@ -1070,7 +1055,7 @@ function appendSettled(d: Draft, message: AgentMessage): void {
       }
     }
     const last = items[items.length - 1]
-    // 只并旧快照里的远程记录（不带 echo）；乐观气泡（失败的、别的 cid 的）不能被并掉
+    // Merge only legacy snapshot remote records (no echo); never merge optimistic bubbles (failed or other cid)
     if (
       last &&
       last.kind === "user" &&
@@ -1118,12 +1103,12 @@ function appendSettled(d: Draft, message: AgentMessage): void {
   }
   if (message.role === "bashExecution") {
     const failed = !!message.cancelled || (typeof message.exitCode === "number" && message.exitCode !== 0)
-    const label = message.cancelled ? "已取消" : typeof message.exitCode === "number" ? `退出 ${message.exitCode}` : failed ? "出错" : "完成"
+    const label = message.cancelled ? t("Canceled") : typeof message.exitCode === "number" ? tpl`Exited ${message.exitCode}` : failed ? t("Error") : t("Done")
     const command = message.command || ""
-    // 落定的输出同样按尾部封顶（UI·perf 中-3）：否则流式期间封了顶，定稿又把整份塞回来
+    // Cap settled output to tail too (UI perf M-3) so finalization doesn't re-introduce unbounded output
     const output = bashOutputTail(message.output || "")
-    // 流式 "输出" 气泡（bash-delta）在这里被正式结果**取代**（同 key 同位），
-    // 否则同一条 !cmd 会显示两遍，且 bashKey 一直指着旧气泡，下一条命令的输出会接进它
+    // Replace the streaming output bubble (bash-delta) in place so !cmd doesn't appear twice
+    // and bashKey doesn't stay pointing at an old bubble for the next command
     const at = d.bashKey ? indexOfKey(items, d.bashKey) : -1
     d.bashKey = null
     if (at >= 0 && items[at].kind === "bash") {
@@ -1137,7 +1122,7 @@ function appendSettled(d: Draft, message: AgentMessage): void {
     addItem(d, {
       kind: "summary",
       key: issueKey(d, "s"),
-      title: message.role === "compactionSummary" ? "已折叠早期对话" : "分支摘要",
+      title: message.role === "compactionSummary" ? t("Earlier conversation collapsed") : t("Branch summary"),
       text: message.summary || "",
       timestamp: stampOf(message.timestamp),
     })
@@ -1147,7 +1132,7 @@ function appendSettled(d: Draft, message: AgentMessage): void {
     addItem(d, {
       kind: "custom",
       key: issueKey(d, "c"),
-      label: message.customType === "remote-bash" ? "命令输出" : message.customType || "custom",
+      label: message.customType === "remote-bash" ? t("Command output") : message.customType || "custom",
       text: textOf(message.content),
       timestamp: stampOf(message.timestamp),
     })
@@ -1155,7 +1140,7 @@ function appendSettled(d: Draft, message: AgentMessage): void {
   }
   const text = textOf(message.content) || message.summary || ""
   if (!text) return
-  addItem(d, { kind: "custom", key: issueKey(d, "n"), label: message.role || "消息", text, timestamp: stampOf(message.timestamp) })
+  addItem(d, { kind: "custom", key: issueKey(d, "n"), label: message.role || t("Message"), text, timestamp: stampOf(message.timestamp) })
 }
 
 function patchTool(d: Draft, id: string, patch: ToolPatch): void {
@@ -1188,11 +1173,11 @@ function patchTool(d: Draft, id: string, patch: ToolPatch): void {
     })
     return
   }
-  // 存一份：在飞的助手消息定稿时 blocks 会从 message.content 重建，工具状态要从这里补回。
-  // 工具名到了才写：空名（模型开始调用时还没报名字）不能盖掉已知的名字
+  // Cache patch: finalizing rebuilds blocks from message.content, so tool state must be restored from here.
+  // Keep existing name if patch.name is empty (model hasn't reported the tool name yet)
   const known = d.pendingTools[id]
   d.pendingTools = { ...d.pendingTools, [id]: { ...known, ...patch, name: patch.name || known?.name || "" } }
-  // 工具卡几乎总在最后一两条助手消息里：从尾部找，找到即停
+  // Tool cards are almost always in the last 1-2 assistant messages: scan backward and stop on match
   for (let k = items.length - 1; k >= 0; k -= 1) {
     const item = items[k]
     if (item.kind !== "assistant") continue
@@ -1250,10 +1235,9 @@ function patchTool(d: Draft, id: string, patch: ToolPatch): void {
   })
 }
 
-/** 工具块定位：contentIndex 是助手消息内容槽位（流式事件的主键），id/toolCallId 是工具调用 id。
- *  两者都有时要求互相印证（槽位里必须是同一个工具，或该槽位的工具还没拿到 id）；
- *  只有一个时按那一个找；都没有、或都对不上就返回 -1 —— 调用方必须安全忽略，
- *  绝不能退回"最后一个工具块"，否则并行工具调用的参数会串卡。 */
+/** Locate a tool block: contentIndex is the content slot (primary streaming key), id/toolCallId is the tool call id.
+ *  When both exist they must agree (same tool or slot has no id yet); when only one exists, match by it.
+ *  Return -1 if neither matches so caller ignores safely -- never fall back to the last tool block (would cross parallel calls). */
 function toolBlockIndex(blocks: Block[], event: AssistantEvent): number {
   const id =
     typeof event.id === "string" && event.id
@@ -1267,7 +1251,7 @@ function toolBlockIndex(blocks: Block[], event: AssistantEvent): number {
     const block = blocks[idx]
     if (block && block.kind === "tool" && (!id || !block.id || block.id === id)) return idx
   }
-  // 没有 contentIndex，或槽位不是工具块/槽位 id 与事件 id 冲突：只有明确 id 时才按 id 找
+  // No contentIndex, or slot is not a tool / id conflicts: fall back to id scan only when id is explicit
   if (id) {
     for (let k = blocks.length - 1; k >= 0; k -= 1) {
       const block = blocks[k]
@@ -1277,7 +1261,7 @@ function toolBlockIndex(blocks: Block[], event: AssistantEvent): number {
   return -1
 }
 
-/** 把一个流式事件应用到 draft 里的 live item；返回 false 表示这一帧该被安全忽略。 */
+/** Apply one streaming event to the live item in draft; returns false if the frame should be safely ignored. */
 function applyLiveEvent(d: Draft, event: AssistantEvent): boolean {
   if (!d.liveKey || !event.type) return false
   const at = indexOfKey(d.items, d.liveKey)
@@ -1321,10 +1305,10 @@ function applyLiveEvent(d: Draft, event: AssistantEvent): boolean {
       outcome: saved?.outcome,
     }
   } else if (event.type === "toolcall_delta") {
-    // 按 contentIndex/id 精确定位：并行工具调用的参数流会交错，找"最后一个工具块"必然串卡
+    // Match strictly by contentIndex/id: parallel tool arg streams interleave, so "last tool block" would cross cards
     const index = toolBlockIndex(blocks, event)
     const tool = index >= 0 ? blocks[index] : undefined
-    // 没有匹配（start 还没到 / contentIndex 对不上 / 工具块已被定稿清掉）：丢弃这一帧
+    // No match (start not arrived / contentIndex mismatch / block finalized): drop this frame
     if (!tool || tool.kind !== "tool") return false
     const argsText = tool.argsText + (event.delta || "")
     blocks[index] = { ...tool, argsText, state: tool.state === "output-available" || tool.state === "output-error" ? tool.state : "input-streaming" }
@@ -1357,7 +1341,7 @@ function updateLive(state: Transcript, event: AssistantEvent): Transcript {
   return d
 }
 
-/** 一批流式事件只创建一次 draft、只复制一次 items（每帧本身仍是不可变对象，memo 才能继续生效）。 */
+/** Create one draft and copy items once per streaming batch (items remain immutable for memoization). */
 function updateLiveBatch(state: Transcript, events: AssistantEvent[]): Transcript {
   if (!state.liveKey || !events.length) return state
   const d = draftOf(state)
@@ -1368,7 +1352,7 @@ function updateLiveBatch(state: Transcript, events: AssistantEvent[]): Transcrip
   return d
 }
 
-/** 定稿后清理已落进 blocks 的待定工具（只看尾部：工具卡都在最近几条助手消息里） */
+/** After finalization, prune pendingTools already materialized into blocks (scan tail only) */
 function prunePending(d: Draft): void {
   const ids = Object.keys(d.pendingTools)
   if (!ids.length) return
@@ -1385,8 +1369,8 @@ function prunePending(d: Draft): void {
 }
 
 /**
- * bash 输出增量落进流尾的“输出”气泡（同一条 !cmd 的现场）。逐条 delta 与合批一起走这里：
- * 输出按尾部封顶（UI·perf 中-3），单条再长也不会把全局条数/字节账撑过上限。
+ * Append bash output delta to the live tail output bubble (same !cmd). Single deltas and batches share this path;
+ * output is tail-capped (UI perf M-3) so long outputs stay within global limits.
  */
 function appendBashOutput(state: Transcript, delta: string): Transcript {
   if (!delta) return state
@@ -1399,7 +1383,7 @@ function appendBashOutput(state: Transcript, delta: string): Transcript {
     return d
   }
   const key = issueKey(d, "sh")
-  addItem(d, { kind: "bash", key, command: "", output: bashOutputTail(delta), label: "输出" })
+  addItem(d, { kind: "bash", key, command: "", output: bashOutputTail(delta), label: t("Output") })
   d.bashKey = key
   trimTranscript(d)
   return d
@@ -1412,14 +1396,13 @@ export function reduceTranscript(state: Transcript, action: TranscriptAction): T
     case "snapshot": {
       const d = emptyTranscript()
       for (const message of action.messages) appendSettled(d, message)
-      // 换房/重连 = 全新会话：待定工具卡必须一起清，否则旧会话的 pendingTools 会越攒越多
+      // Room switch / reconnect = fresh session: clear pendingTools so old entries never accumulate
       d.pendingTools = {}
-      // 先裁到上限内，再识别尾部 pending 气泡；裁剪永远保留最后一条，不会把 live 删掉
+      // Trim first, then detect tail pending bubble; trimming always keeps the last item so live isn't dropped
       trimTranscript(d)
-      // 本机正在输出时订阅/重连：pi 的内存 branch 含 stopReason:"pending" 的在飞助手消息
-      // （docs/message-types.md：pending = 流式中的部分消息，不落 JSONL），必须把它标成 live
-      // 气泡——否则后续 message_update 被 updateLive 全部丢弃（没有打字机），message_end 又会
-      // 因 liveKey 为空追加第二条同内容气泡，同一张回答渲染两遍。
+      // Subscribing/reconnecting mid-generation: pi's in-memory branch includes a stopReason:"pending" assistant message
+      // (docs/message-types.md: partial streaming message not yet written to JSONL). Mark it live so subsequent
+      // message_update deltas stream instead of dropping and message_end won't duplicate the bubble.
       const last = d.items[d.items.length - 1]
       if (last && last.kind === "assistant" && last.stopReason === "pending") {
         setItem(d, d.items.length - 1, { ...last, live: true })
@@ -1429,7 +1412,7 @@ export function reduceTranscript(state: Transcript, action: TranscriptAction): T
     }
     case "append": {
       if (!action.messages.length) return state
-      // 断线期间在飞的助手消息若已定稿，会作为增量里的第一条 assistant 取代 live 气泡
+      // An in-flight assistant reply that finalized while disconnected arrives as the first assistant item and replaces the live bubble
       const d = draftOf(state)
       for (const message of action.messages) appendSettled(d, message)
       prunePending(d)
@@ -1442,8 +1425,8 @@ export function reduceTranscript(state: Transcript, action: TranscriptAction): T
       const mainItems = d.items
       const liveKey = d.liveKey
       const bashKey = d.bashKey
-      // 在空数组上按快照同路把这一片建出来，再整段前置：issueKey 共用 d.seq 不撞键；
-      // live / bash 现场指针先摘下再装回，免得片内助手/命令消息误伤在飞状态。
+      // Build the prepended slice on an empty array via appendSettled, then prepend in one piece: shares d.seq to avoid key collisions;
+      // detach and restore live/bash pointers so historical messages never clobber in-flight state.
       d.items = []
       d.liveKey = null
       d.bashKey = null
@@ -1452,21 +1435,18 @@ export function reduceTranscript(state: Transcript, action: TranscriptAction): T
       d.items = [...pageItems, ...mainItems]
       d.liveKey = liveKey
       d.bashKey = bashKey
-      // 补拉账：新并入的这一片记到头部账上，供 trim 吃页时对账（B-6）
+      // Backfill ledger: record prepended items on head count for trim reconciliation (B-6)
       const mark = backfillOf(d)
       setBackfill(d, { head: mark.head + pageItems.length, trimmed: mark.trimmed })
-      // 字节账走增量：建这一片时 addItem/setItem 已经在主账上加了片内条目（d.items 曾经是空数组，
-      // 片内每个增删都按 delta 记进了同一个计数），这里不必再全量扫一遍（UI·perf 中-4）。
-      // 不跑常规 trim：补拉是用户显式加载，常规上限会把刚补的页立刻裁掉。
-      // 但要有硬顶（UI·perf 中-4）：连点「加载更早」把总量推过补拉额度时，在头部回收。
-      // 回收走 trimTranscript，补拉账 trimmed 照记 → useRelay 作废越过该段的游标，
-      // 用户再点「加载更早」还能重新补回来，内存因此有上界而历史不静默丢。
+      // Byte count updated incrementally during addItem/setItem (no full rescan needed, UI perf M-4).
+      // Skip regular trim so explicitly loaded pages aren't dropped immediately, but enforce the higher backfill cap
+      // (UI perf M-4) so repeated "Load earlier" clicks evict from head and invalidate cursors cleanly.
       trimTranscript(d, TRANSCRIPT_BACKFILL_MAX_ITEMS, TRANSCRIPT_BACKFILL_MAX_BYTES)
       return d
     }
     case "settle": {
       if (!state.liveKey) {
-        // 没有活动气泡时也可能残留 pendingTools（工具调用被中断）：一并清掉
+        // Stale pendingTools may remain even without an active bubble (interrupted tool call): clear them too
         if (!Object.keys(state.pendingTools).length) return state
         const next: Transcript = { ...state, pendingTools: {} }
         setBackfill(next, { ...backfillOf(state) })
@@ -1510,7 +1490,7 @@ export function reduceTranscript(state: Transcript, action: TranscriptAction): T
     case "bash-delta":
       return appendBashOutput(state, action.delta)
     case "bash-delta-batch": {
-      // 一整批只创建一次 draft、只拼接一次输出（与逐条 bash-delta 等价）
+      // Single draft and single concatenation per batch (equivalent to sequential bash-delta actions)
       let out = ""
       for (const delta of action.deltas) if (delta) out += delta
       return out ? appendBashOutput(state, out) : state
@@ -1520,7 +1500,7 @@ export function reduceTranscript(state: Transcript, action: TranscriptAction): T
       if (!text && !action.images?.length) return state
       const images = action.images?.length ? action.images : []
       if (action.cid) {
-        // 按 cid 对号：同样内容连发两条就是两个气泡
+        // Match by cid: two consecutive sends with identical text produce two bubbles
         if (indexOfCid(state.items, action.cid) >= 0) return state
         const d = draftOf(state)
         addItem(d, { kind: "user", key: issueKey(d, "e"), text, images, echo: text, from: "local", cid: action.cid, status: "sending" })
@@ -1542,17 +1522,17 @@ export function reduceTranscript(state: Transcript, action: TranscriptAction): T
         const at = indexOfCid(state.items, action.cid)
         const item = at >= 0 ? state.items[at] : undefined
         if (item && item.kind === "user") {
-          // 按 cid 对上已有气泡时，帧本身无文本也有效：纯图片消息 text 为空、
-          // 图片在气泡上，这里只需把它落成已回显
+          // When matched by cid, an empty-text frame is still valid: image-only bubbles carry images on the bubble,
+          // so simply mark it echoed here
           const d = draftOf(state)
           setItem(d, at, { ...item, remote: true, from: item.from ?? "remote", failed: undefined, status: echoedStatus(item) })
           trimTranscript(d)
           return d
         }
-        // 没有可对号的气泡且帧无文本：帧不带图片数据，没有可呈现的内容，
-        // 丢弃等 pi 的 settled 消息带图落地，避免造无文本无图的幽灵气泡
+        // No matching bubble and frame has no text: frame carries no image bytes, so drop it and wait for pi's
+        // settled message with images to avoid creating a blank ghost bubble
         if (!text) return state
-        // 别的网页发的，或者自己的气泡被全量快照冲掉了
+        // Sent from another tab, or own optimistic bubble was wiped by a full snapshot
         const d = draftOf(state)
         addItem(d, { kind: "user", key: issueKey(d, "r"), text, images: [], echo: text, remote: true, from: "remote", cid: action.cid, status: "echoed" })
         trimTranscript(d)
@@ -1577,7 +1557,7 @@ export function reduceTranscript(state: Transcript, action: TranscriptAction): T
     }
     case "remote-failed": {
       const text = action.text.trim()
-      const error = action.error || "发送失败"
+      const error = action.error || t("Send failed")
       if (action.cid) {
         const at = indexOfCid(state.items, action.cid)
         const item = at >= 0 ? state.items[at] : undefined
@@ -1609,7 +1589,7 @@ export function reduceTranscript(state: Transcript, action: TranscriptAction): T
       return d
     }
     case "delivered": {
-      // 送达确认可能晚于 pi 的 user 消息：气泡已被取代就什么都不用做
+      // Delivery confirmation may trail pi's user message: no-op if the bubble was already replaced
       const at = indexOfCid(state.items, action.cid)
       const item = at >= 0 ? state.items[at] : undefined
       if (!item || item.kind !== "user" || item.status === "delivered") return state
@@ -1632,7 +1612,7 @@ export function reduceTranscript(state: Transcript, action: TranscriptAction): T
       return d
     }
     case "queue-sync": {
-      // 只更新已有乐观气泡：别人发的远程消息没有本地 cid，等注入时的 remote 回显再出现。
+      // Update existing optimistic bubbles only: other clients' remote messages lack local cid and appear on remote echo at injection time.
       const byCid = new Map<string, RemoteQueueItem>()
       for (const item of action.items) if (item.cid) byCid.set(item.cid, item)
       if (!byCid.size) return state
@@ -1642,7 +1622,7 @@ export function reduceTranscript(state: Transcript, action: TranscriptAction): T
         if (item.kind !== "user" || !item.cid) continue
         const queued = byCid.get(item.cid)
         if (!queued) continue
-        const failed = queued.status === "failed" ? queued.error || "注入失败" : undefined
+        const failed = queued.status === "failed" ? queued.error || t("Injection failed") : undefined
         const text = queued.text || item.text
         // A pending entry holding this cid is the same fact the send
         // command reports as disposition=queued: advance the bubble to
@@ -1661,7 +1641,7 @@ export function reduceTranscript(state: Transcript, action: TranscriptAction): T
     case "queue-drop": {
       const at = indexOfCid(state.items, action.cid)
       const item = at >= 0 ? state.items[at] : undefined
-      // 已送达/已注入的气泡属于会话正文，不能因为一次取消命令误删。
+      // Delivered/injected bubbles belong to session history; never delete them on cancel.
       if (!item || item.kind !== "user" || item.status === "delivered") return state
       const d = draftOf(state)
       removeItemAt(d, at)
@@ -1671,12 +1651,12 @@ export function reduceTranscript(state: Transcript, action: TranscriptAction): T
     case "send-failed": {
       const at = indexOfCid(state.items, action.cid)
       const item = at >= 0 ? state.items[at] : undefined
-      // awaiting 也认：回包先说 queued、随后结果丢失（result_unknown）时，
-      // 气泡不能永远停在"设备已收下"上冒充没事——按失败落定，正文保留。
+      // Also accept awaiting: if reply said queued and later timed out (result_unknown),
+      // settle as failed (keeping text) instead of leaving it stuck on "accepted by device".
       if (!item || item.kind !== "user" || (item.status !== "sending" && item.status !== "awaiting")) return state
       const d = draftOf(state)
       if (action.drop) removeItemAt(d, at)
-      else setItem(d, at, { ...item, failed: action.error || "发送失败" })
+      else setItem(d, at, { ...item, failed: action.error || t("Send failed") })
       trimTranscript(d)
       return d
     }
@@ -1693,28 +1673,27 @@ export function reduceTranscript(state: Transcript, action: TranscriptAction): T
   }
 }
 
-/* ---------------- viewer 传输层竞态守卫 ----------------
- * 这些判断不依赖 React/浏览器全局，放在纯模块里（而不是 useRelay.ts）才能被
- * node --test 直接 import 覆盖；transcript.ts 仍然不引入任何 UI 依赖。
+/* ---------------- viewer transport race guards ----------------
+ * Kept free of React/browser globals in this pure module (rather than useRelay.ts) so
+ * node --test can import and cover them directly without pulling UI deps into transcript.ts.
  */
 
-/** socket 代际守卫：connect() 换代后，旧 socket 的迟到帧必须整帧丢弃，
- *  否则旧连接上的 room_event 会被当成当前连接的事件再 dispatch 一次（流式翻倍/串房）。
- *  onclose 已有同一守卫，onmessage 入口同样需要。只接受文本（JSON）帧。 */
+/** Socket generation guard: after connect() bumps generation, discard late frames from old sockets
+ *  so stale room_event frames never double-dispatch or cross rooms (matches onclose guard). Text (JSON) frames only. */
 export function acceptSocketFrame(frameGen: number, currentGen: number, data: unknown): data is string {
   return frameGen === currentGen && typeof data === "string"
 }
 
-/** 普通发送失败时退回草稿：只有输入框仍为空、或仍是这条发送文本时才回填；
- *  失败在飞期间用户新打的字必须原样保留（不能被失败回滚覆盖）。 */
+/** Restore draft on normal send failure only if composer is empty or still holds the sent text;
+ *  preserve anything the user typed while the failed send was in flight. */
 export function draftAfterSendFailure(current: string, sent: string): string {
   if (!current.trim()) return sent
   if (current.trim() === sent.trim()) return sent
   return current
 }
 
-/** 每台设备独立的 get_sessions 请求序号：同一设备只允许最新一次请求落地，
- *  并发拉取别的设备时互不作废（只接受 (deviceId, ticket) 都匹配的响应）。 */
+/** Per-device get_sessions request tickets: only the latest request per device may apply,
+ *  without invalidating concurrent fetches for other devices (accepts only matching (deviceId, ticket)). */
 export type DeviceRequestTickets = {
   issue(deviceId: string): number
   isCurrent(deviceId: string, ticket: number): boolean

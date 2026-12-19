@@ -1,10 +1,11 @@
 import { useEffect, useMemo, useRef, useState, type ReactNode } from "react"
 import { FolderClosedIcon, SearchIcon } from "./icons"
 import type { PiSessionTone, PiSidebarActions, PiSidebarData, PiSidebarSearchResult } from "../types"
+import { t, tpl } from "../../../i18n/index.ts"
 
 type Option = { id: string; run: () => void }
 
-/** 命中词加粗（不加底色）；query 已是小写 */
+/** Bold matched substring without background fill; query is already lowercased */
 function highlight(label: string, query: string): ReactNode {
   if (!query) return label
   return label.split(new RegExp(`(${query.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")})`, "ig")).map((part, index) =>
@@ -13,12 +14,12 @@ function highlight(label: string, query: string): ReactNode {
 }
 
 /**
- * P11-SIDE-14：侧栏搜索（盖住整条侧栏的搜索态，不是居中浮窗）。
- * P1 修复：共享核基于 PiSidebarData 本地过滤（会话标题/工作区名/cwd），不依赖宿主生成 results；
- * 最多 20 条，无匹配显示「没有匹配」。选中走 actions.selectSession；工作区结果展开该组并回到列表。
- * ↑↓ 在全部结果间移动（aria-activedescendant），Enter 打开，Esc 关闭。
- * A-3：宿主另给 data.search.body 时在本地结果下加「正文匹配 · 设备名」组（命中走
- * actions.selectBodyHit）；正文只搜选中设备的明文会话，加密房间由中继排除并写进 note。
+ * P11-SIDE-14: sidebar search (full-sidebar search overlay, not a centered modal).
+ * P1 fix: filters PiSidebarData locally (title / workspace / cwd) without requiring host-supplied results;
+ * capped at 20 items with empty state. Selecting calls actions.selectSession; workspace hits expand that group and close search.
+ * ArrowUp/Down move across all results (aria-activedescendant), Enter opens, Esc closes.
+ * A-3: when host supplies data.search.body, adds a "Body matches · <device>" section below local results
+ * (hits call actions.selectBodyHit); relay searches plaintext sessions on selected device only and notes excluded encrypted rooms.
  */
 export function SidebarSearchOverlay({ data, actions }: { data: PiSidebarData; actions: PiSidebarActions }) {
   const query = data.search.query.trim().toLowerCase()
@@ -69,7 +70,7 @@ export function SidebarSearchOverlay({ data, actions }: { data: PiSidebarData; a
       },
     })),
   ]
-  // 换关键词时高亮回到第一项（按 query 记，不用 effect 回写）
+  // Reset highlight to first item when query changes (tracked by query, no effect needed)
   const [activeState, setActiveState] = useState({ query, index: 0 })
   const active = activeState.query === query ? activeState.index : 0
   const setActive = (next: number | ((index: number) => number)) =>
@@ -99,7 +100,7 @@ export function SidebarSearchOverlay({ data, actions }: { data: PiSidebarData; a
       data-p11-surface="P11-SIDE-14"
       role="dialog"
       aria-modal="true"
-      aria-label="搜索会话"
+      aria-label={t("Search sessions")}
       onKeyDown={(event) => {
         if (event.key === "Escape") {
           event.stopPropagation()
@@ -113,8 +114,8 @@ export function SidebarSearchOverlay({ data, actions }: { data: PiSidebarData; a
           <input
             autoFocus
             value={data.search.query}
-            placeholder="搜索会话、工作区…"
-            aria-label="搜索会话"
+            placeholder={t("Search sessions, workspaces…")}
+            aria-label={t("Search sessions")}
             role="combobox"
             aria-expanded={options.length > 0}
             aria-controls={options.length > 0 ? "sb-search-list" : undefined}
@@ -136,20 +137,20 @@ export function SidebarSearchOverlay({ data, actions }: { data: PiSidebarData; a
             }}
           />
         </label>
-        <button type="button" className="sb-search-close" onClick={actions.closeSearch} aria-label="关闭搜索" title="关闭搜索">
+        <button type="button" className="sb-search-close" onClick={actions.closeSearch} aria-label={t("Close search")} title={t("Close search")}>
           <kbd className="sb-kbd">Esc</kbd>
         </button>
       </div>
       <div className="sb-search-body" ref={listRef}>
         {query === "" ? (
-          <p className="sb-search-empty">输入关键词，搜索会话标题、工作区和目录</p>
+          <p className="sb-search-empty">{t("Enter keywords to search session titles, workspaces, and directories")}</p>
         ) : (
           <>
             {options.length > 0 ? (
-              <div id="sb-search-list" role="listbox" aria-label="搜索结果">
+              <div id="sb-search-list" role="listbox" aria-label={t("Search results")}>
                 {sessions.length > 0 ? (
-                  <div className="sb-search-section" role="group" aria-label="会话">
-                    <p className="sb-search-bodyhead" aria-hidden>会话</p>
+                  <div className="sb-search-section" role="group" aria-label={t("Sessions")}>
+                    <p className="sb-search-bodyhead" aria-hidden>{t("Sessions")}</p>
                     {sessions.map((result) => (
                       <div key={`${result.kind}:${result.id}`} className="sb-search-result" {...optionProps(`sb-search-s-${result.id}`, () => openResult(result))}>
                         <span className="sb-search-marker" aria-hidden data-tone={toneOf.get(result.id) ?? "idle"} />
@@ -162,8 +163,8 @@ export function SidebarSearchOverlay({ data, actions }: { data: PiSidebarData; a
                   </div>
                 ) : null}
                 {workspaces.length > 0 ? (
-                  <div className="sb-search-section" role="group" aria-label="工作区">
-                    <p className="sb-search-bodyhead" aria-hidden>工作区</p>
+                  <div className="sb-search-section" role="group" aria-label={t("Workspace")}>
+                    <p className="sb-search-bodyhead" aria-hidden>{t("Workspace")}</p>
                     {workspaces.map((result) => (
                       <div key={`${result.kind}:${result.id}`} className="sb-search-result" {...optionProps(`sb-search-w-${result.id}`, () => openResult(result))}>
                         <FolderClosedIcon size={14} />
@@ -176,8 +177,8 @@ export function SidebarSearchOverlay({ data, actions }: { data: PiSidebarData; a
                   </div>
                 ) : null}
                 {body && body.hits.length > 0 ? (
-                  <div className="sb-search-section" role="group" aria-label="正文匹配">
-                    <p className="sb-search-bodyhead" aria-hidden>{`正文匹配${body.deviceName ? ` · ${body.deviceName}` : ""}`}</p>
+                  <div className="sb-search-section" role="group" aria-label={t("Body matches")}>
+                    <p className="sb-search-bodyhead" aria-hidden>{tpl`Body matches ${body.deviceName ? ` · ${body.deviceName}` : ""}`}</p>
                     {body.hits.map((hit) => (
                       <div
                         key={hit.id}
@@ -190,7 +191,7 @@ export function SidebarSearchOverlay({ data, actions }: { data: PiSidebarData; a
                         <span className="sb-search-marker" aria-hidden data-tone="idle" />
                         <span className="sb-search-result-text">
                           <span className="sb-search-result-label">{hit.label}</span>
-                          <span className="sb-search-result-detail">{`${hit.snippet ? `${hit.snippet} · ` : ""}命中 ${hit.matchCount} 条`}</span>
+                          <span className="sb-search-result-detail">{tpl`${hit.snippet ? `${hit.snippet} · ` : ""} found ${hit.matchCount} matches`}</span>
                         </span>
                       </div>
                     ))}
@@ -198,8 +199,8 @@ export function SidebarSearchOverlay({ data, actions }: { data: PiSidebarData; a
                 ) : null}
               </div>
             ) : null}
-            {results.length === 0 && !body ? <p className="sb-search-empty">没有匹配「{data.search.query.trim()}」的会话或工作区</p> : null}
-            {body && body.hits.length === 0 ? <p className="sb-search-bodyhead">{`正文匹配${body.deviceName ? ` · ${body.deviceName}` : ""}`}</p> : null}
+            {results.length === 0 && !body ? <p className="sb-search-empty">{t("No sessions or workspaces match “")}{data.search.query.trim()}{t("”")}</p> : null}
+            {body && body.hits.length === 0 ? <p className="sb-search-bodyhead">{tpl`Body matches ${body.deviceName ? ` · ${body.deviceName}` : ""}`}</p> : null}
             {body?.note ? (
               <p className="sb-search-note" data-phase={body.phase} role="status">
                 {body.note}

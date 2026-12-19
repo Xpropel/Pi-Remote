@@ -1,13 +1,13 @@
 /**
- * 设置页 v2 统一入口。
+ * Unified entry point for Settings v2.
  *
- * 第一阶段冻结：
- *   - 页面 id / 元数据 / 偏好类型 / 状态口径 → types.ts
- *   - 本机存储与纯函数 → model.ts
- *   - Provider / useSettings / 本地 store → SettingsContext.tsx
- *   - 共享原子组件 → ui.tsx
- *   - 桌面外壳 → SettingsPage.tsx
- * 第二阶段页面从各自 pages/*.tsx 实现，不修改外壳与接口。
+ * Phase 1 frozen:
+ *   - Page ids / metadata / pref types / status contract -> types.ts
+ *   - Local storage & pure helpers -> model.ts
+ *   - Provider / useSettings / local store -> SettingsContext.tsx
+ *   - Shared atomic components -> ui.tsx
+ *   - Desktop shell -> SettingsPage.tsx
+ * Phase 2 implements each page under pages/*.tsx without modifying shell or interfaces.
  */
 export * from "./types.ts"
 export * from "./model.ts"

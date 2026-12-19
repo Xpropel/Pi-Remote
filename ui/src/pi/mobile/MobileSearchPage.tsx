@@ -3,11 +3,12 @@ import { searchSessions } from "@/shell/searchModel"
 import type { PiSidebarSession } from "../sidebar/types.ts"
 import { IconBack, IconClose, IconDot, IconSearch } from "./icons"
 import type { PiMobileNavProps } from "./types.ts"
+import { t, tpl } from "../../i18n/index.ts"
 
-/** P11-MOB-11 全屏搜索（列表式从首页顶栏进、抽屉式从抽屉头进）：输入即筛。搜索词由 actions.setSearchQuery 上抛。
- *  会话结果照宿主给的 data.search.results（同桌面：searchSessions 命中标题 / 工作目录 / 首条消息，分组区顺序）；没给时本地按标题 / 工作目录筛。
- *  A-3：宿主另给 data.search.body 时在本地结果下加「正文匹配 · 设备名」组（命中走 actions.selectBodyHit）；
- *  正文只搜选中设备的明文会话，加密房间由中继排除并写进 note。 */
+/** P11-MOB-11 full-screen search (opened from list home top bar or drawer header): filters as you type. Query is sent up via actions.setSearchQuery.
+ *  Session results follow host-supplied data.search.results (matching desktop: searchSessions on title / cwd / firstMessage in group order), falling back to local searchSessions.
+ *  A-3: when host supplies data.search.body, adds a "Body matches · <device>" section below local results (hits invoke actions.selectBodyHit);
+ *  body search covers plaintext sessions on the selected device only; encrypted rooms are excluded by relay and noted. */
 export function MobileSearchPage({ data, actions, onOpenSession }: PiMobileNavProps) {
   const [localQuery, setLocalQuery] = useState(data.search.query)
   const query = data.search.query || localQuery
@@ -38,7 +39,7 @@ export function MobileSearchPage({ data, actions, onOpenSession }: PiMobileNavPr
   return (
     <div className="pm-search-page" data-pi-mobile-surface="P11-MOB-11">
       <header className="pm-topbar pm-search-bar">
-        <button type="button" className="pm-icon-btn" aria-label="关闭搜索" onClick={close}>
+        <button type="button" className="pm-icon-btn" aria-label={t("Close search")} onClick={close}>
           <IconBack size={20} />
         </button>
         <label className="pm-search-field">
@@ -49,12 +50,12 @@ export function MobileSearchPage({ data, actions, onOpenSession }: PiMobileNavPr
             type="search"
             enterKeyHint="search"
             className="pm-search-input"
-            placeholder="搜索会话"
-            aria-label="搜索会话"
+            placeholder={t("Search sessions")}
+            aria-label={t("Search sessions")}
             value={query}
             onChange={(event) => setQuery(event.target.value)}
             onKeyDown={(event) => {
-              // 输入即筛，回车只是收起键盘把结果让出来
+              // Filtering is live; Enter only dismisses the keyboard to reveal results
               if (event.key === "Enter" && !event.nativeEvent.isComposing) {
                 event.preventDefault()
                 event.currentTarget.blur()
@@ -65,7 +66,7 @@ export function MobileSearchPage({ data, actions, onOpenSession }: PiMobileNavPr
             <button
               type="button"
               className="pm-search-clear"
-              aria-label="清除搜索"
+              aria-label={t("Clear search")}
               onClick={() => {
                 setQuery("")
                 inputRef.current?.focus()
@@ -78,7 +79,7 @@ export function MobileSearchPage({ data, actions, onOpenSession }: PiMobileNavPr
       </header>
       <div className="pm-search-results">
         {sessions.length === 0 && !data.search.body ? (
-          <p className="pm-home-note">{query ? "没有匹配的会话" : "还没有会话"}</p>
+          <p className="pm-home-note">{query ? t("No matching sessions") : t("No sessions yet")}</p>
         ) : (
           <>
             {sessions.map((session) => (
@@ -103,7 +104,7 @@ export function MobileSearchPage({ data, actions, onOpenSession }: PiMobileNavPr
             ))}
             {data.search.body ? (
               <>
-                <p className="pm-search-bodyhead">{`正文匹配${data.search.body.deviceName ? ` · ${data.search.body.deviceName}` : ""}`}</p>
+                <p className="pm-search-bodyhead">{tpl`Body matches ${data.search.body.deviceName ? ` · ${data.search.body.deviceName}` : ""}`}</p>
                 {data.search.body.hits.map((hit) => (
                   <button
                     key={hit.id}
@@ -118,7 +119,7 @@ export function MobileSearchPage({ data, actions, onOpenSession }: PiMobileNavPr
                       <span className="pm-search-row-title">{hit.label}</span>
                       {hit.snippet ? <span className="pm-search-row-summary">{hit.snippet}</span> : null}
                     </span>
-                    <span className="pm-search-row-time">{`命中 ${hit.matchCount} 条`}</span>
+                    <span className="pm-search-row-time">{tpl`${hit.matchCount} results`}</span>
                   </button>
                 ))}
                 {data.search.body.note ? <p className="pm-home-note">{data.search.body.note}</p> : null}

@@ -11,28 +11,29 @@ import { piCopyText, PI_COPIED_MS } from "./clipboard"
 import { CARD, CARD_DIVIDER, CARD_GAP, CARD_HEAD, CARD_HEAD_H, CARD_HEAD_H_PHONE, CARD_PEEK, PiCardFoot, PiCardPeekFade } from "./PiCard"
 import { contentToRows, editsToLines, patchLines } from "./patch"
 import { T_ERROR, T_SECONDARY } from "./styles"
+import { t } from "../../../i18n/index.ts"
 
 export interface PiDiffCardProps {
-  /** 文件路径（卡头只显示文件名，title 给完整路径） */
+  /** File path (card header shows basename only; title holds full path) */
   path: string
-  /** edit 工具的 details.patch（unified diff） */
+  /** edit tool's details.patch (unified diff) */
   patch?: string
-  /** write 工具的 input.content（新文件，全绿） */
+  /** write tool's input.content (new file, all added lines) */
   content?: string
-  /** edit 没有 patch 时（失败、被停止、参数还在写）参数里的替换：画出它要改的行，不写行号 */
+  /** Replacements from edit arguments when no patch is present (failed, stopped, streaming args): shows intended lines without line numbers */
   edits?: readonly { oldText: string; newText: string }[]
   variant: "desktop" | "phone"
-  /** 收起时露出的行数（默认 6，design §3.4 conversation："6 行 + 底部 chevron"） */
+  /** Visible row count when collapsed (default 6, design §3.4 conversation: "6 lines + bottom chevron") */
   collapsedRows?: number
   defaultOpen?: boolean
-  /** 编辑失败（工具 output-error）：卡头行尾红字"未生效" */
+  /** Edit failed (tool output-error): red "Failed" label at the right end of the header */
   failed?: boolean
-  /** 停止回合时被打断 / 参数写到一半就停了：卡头行尾灰字"已取消"（卡里是它当时要写的内容，没有写进文件） */
+  /** Interrupted on stop / streaming stopped mid-args: gray "Cancelled" label at header end (shows intended content, not written to disk) */
   cancelled?: boolean
   className?: string
 }
 
-/** 文件扩展名 → kit 分词器的语言 */
+/** File extension -> kit tokenizer language */
 export function langOf(path: string): SyntaxLang {
   const p = path.toLowerCase()
   if (p.endsWith(".tsx")) return "tsx"
@@ -44,7 +45,7 @@ export function langOf(path: string): SyntaxLang {
   return "text"
 }
 
-/** 手机：行号栏收窄到 36，代码按字符软换行（同 PiChangesPane 的 PHONE_DIFF），续行留在代码列里 */
+/** Phone: narrow line-number gutter to 36 and soft-wrap code by character (matches PHONE_DIFF in PiChangesPane); wrapped lines stay in the code column */
 const PHONE_GUTTER = { ["--cw-diff-gutter-w" as string]: "36px", ["--cw-diff-lineno-pad" as string]: "8px", ["--cw-diff-code-pad" as string]: "8px" }
 
 function writeLines(content: string) {
@@ -53,10 +54,10 @@ function writeLines(content: string) {
 }
 
 /**
- * 流内 diff 卡（PiDiffCard；D12 / K10：数据取 details.patch，write 取 input.content；compose from kit: FileTypeIcon, DiffStat, UnifiedDiff）。
- * 卡的几何见 PiCard：卡头图标 + 文件名 + 绿 +N 红 −N，成对红绿行、词级高亮，列变窄时长行软换行。
- * 收起时从第一处改动的前一行开始露 collapsedRows 整行，再多露一截渐隐；展开箭头在卡底单独一条（桌面 24、手机 32 + 44 点击区），
- * 渐隐和箭头都不压在最后一行代码上。手机多一列行号（design §3.4："diff 卡在手机上软换行、保留行号"）。
+ * Inline diff card (PiDiffCard; D12 / K10: uses details.patch for edit and input.content for write; composed from kit FileTypeIcon, DiffStat, UnifiedDiff).
+ * Geometry matches PiCard: icon + filename + green +N red -N header, paired add/remove rows with word-level highlights, soft-wrapping when narrow.
+ * When collapsed, shows collapsedRows full rows starting from the line before the first change plus a peek fade; expand chevron sits on its own footer bar (desktop 24, phone 32 + 44 hit target)
+ * so neither the fade nor chevron overlaps the last line of code. Phone includes line numbers (design §3.4: "diff cards soft-wrap with line numbers on phone").
  */
 export function PiDiffCard({ path, patch, content, edits, variant, collapsedRows = 6, defaultOpen, failed, cancelled, className }: PiDiffCardProps) {
   const isStatic = usePiStatic()
@@ -72,7 +73,7 @@ export function PiDiffCard({ path, patch, content, edits, variant, collapsedRows
   const [copied, setCopied] = useState(false)
   const copyPayload = patch ?? content ?? ""
   const displayPath = !isStatic && !phone && path.includes("/") ? middleTruncateText(path, 42) : piBaseName(path)
-  // 只多出一行时直接全露，不为一行出展开条
+  // Show all rows when only one extra line overflows instead of rendering an expand bar for a single line
   const overflowing = rows.length > collapsedRows + 1
   const clipped = overflowing && !open
   const firstChange = rows.findIndex((r) => r.kind !== "context")
@@ -88,8 +89,8 @@ export function PiDiffCard({ path, patch, content, edits, variant, collapsedRows
             {actions.openFile && (
               <button
                 type="button"
-                aria-label="打开完整文件"
-                title="打开完整文件"
+                aria-label={t("Open full file")}
+                title={t("Open full file")}
                 data-pi-press="sm"
                 onClick={() => {
                   hapticSelection()
@@ -103,8 +104,8 @@ export function PiDiffCard({ path, patch, content, edits, variant, collapsedRows
             {copyPayload && (
               <button
                 type="button"
-                aria-label={copied ? "已复制补丁" : "复制补丁"}
-                title={copied ? "已复制补丁" : "复制补丁"}
+                aria-label={copied ? t("Patch copied") : t("Copy patch")}
+                title={copied ? t("Patch copied") : t("Copy patch")}
                 data-pi-press="sm"
                 onClick={() => {
                   void piCopyText(copyPayload).then((ok) => {

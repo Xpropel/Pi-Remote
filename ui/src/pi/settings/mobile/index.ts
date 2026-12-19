@@ -1,13 +1,13 @@
 /**
- * 手机端设置 · 统一入口（独立系统）。
+ * Mobile Settings unified entry (standalone system).
  *
- * 宿主（手机外壳 / 设置容器）只挂 <MobileSettingsPage p={p} />，例如：
+ * Host (mobile shell / settings container) mounts only <MobileSettingsPage p={p} />, e.g.:
  *   if (ui.view === "settings") return <MobileSettingsPage p={p} />;
- * 需要固定明暗时传 theme；需要深链时传 page / onPageChange。
- * 首页返回默认调用 p.act.openSession()，回到原会话（不新建）。
+ * Pass `theme` to pin light/dark; pass `page` / `onPageChange` for deep linking.
+ * Back from index defaults to p.act.openSession(), returning to the previous session (without creating a new one).
  *
- * 本阶段按任务边界只新增 mobile/**，没有改 PhoneApp / 桌面 SettingsPage；
- * 宿主接线由 Lead 在手机设置路由处完成。
+ * Scoped to adding mobile/** only without altering PhoneApp or desktop SettingsPage;
+ * host wiring happens in the mobile settings route.
  */
 import "./mobile.css"
 

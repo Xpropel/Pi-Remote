@@ -3,16 +3,16 @@ import { cn } from "@/lib/utils"
 import { Button } from "@/components/kit"
 
 export interface PiButtonProps extends ComponentProps<"button"> {
-  /** primary = 黑色主按钮（kit Button solid-black）；outline = 白底细描边、黑字的次要动作（kit Button outline，字重照 dialog-usage 用常规） */
+  /** primary = dark primary button (kit Button solid-black); outline = white subtle-border secondary action (kit Button outline, regular weight per dialog-usage) */
   kind?: "primary" | "outline"
-  /** desktop = 32 高、圆角 --cw-radius-button；phone = 44 高（= --cw-pi-touch）、圆角 10。默认 desktop */
+  /** desktop = 32px height, radius --cw-radius-button; phone = 44px height (= --cw-pi-touch), radius 10. Default desktop */
   variant?: "desktop" | "phone"
 }
 
 /**
- * 弹窗 / sheet 底部的矩形按钮（PiDialog、PiSheet 的 footer 槽）。kit Button 的 size="lg"（32 高、左右 14）+ variant solid-black / outline
- * （kit-requests pi c2；原先 c 区 COutlineButton / CPrimaryButton 各写一份）。三区共用一套：手机 44 高、圆角 10，字号跟 --cw-text-md
- * （桌面 13 / 手机 15）。宽度由使用方给（手机常用 flex-1 / w-full）。
+ * Rectangular button in dialog / sheet footers (PiDialog, PiSheet footer slot). kit Button size="lg" (32px height, 14px px) + variant solid-black / outline
+ * (kit-requests pi c2; previously duplicated as COutlineButton / CPrimaryButton in area c). Shared across areas: phone 44px height, radius 10, font size tracks --cw-text-md
+ * (desktop 13 / phone 15). Caller controls width (commonly flex-1 / w-full on phone).
  */
 export function PiButton({ kind = "primary", variant = "desktop", className, type = "button", ...rest }: PiButtonProps) {
   const phone = variant === "phone"
@@ -21,7 +21,7 @@ export function PiButton({ kind = "primary", variant = "desktop", className, typ
       variant={kind === "primary" ? "solid-black" : "outline"}
       size="lg"
       type={type}
-      // P4.5：弹窗打开时没有输入框就把焦点给主按钮（PiDialog 的 piInitialFocusOf 认这个标记）
+      // P4.5: focus the primary button when a dialog opens with no input (piInitialFocusOf in PiDialog checks this attribute)
       data-pi-primary={kind === "primary" ? "" : undefined}
       className={cn(kind === "outline" && "font-normal", phone && "h-11 rounded-[10px]", className)}
       {...rest}

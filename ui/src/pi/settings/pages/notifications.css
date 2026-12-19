@@ -1,7 +1,7 @@
 /**
- * 设置 › 通知 · 页面级样式（只消费 tokens.css 的 --st-*）。
- * 提醒条件用整行单选（设计稿 .ropt），其余开关行走共享组件。
- * 单选是 <button>：规则挂在 .settings-root 下，才压得过壳的按钮复位（padding: 0）。
+ * Settings > Notifications · page styles (consumes --st-* from tokens.css only).
+ * Alert conditions use full-row radios (mockup .ropt); remaining switches use shared components.
+ * Radios are <button>: scoped under .settings-root to override the shell button reset (padding: 0).
  */
 
 .settings-notify-radios {

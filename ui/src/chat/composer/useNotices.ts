@@ -1,9 +1,9 @@
-/** 第 5 章通知栈的 React 外壳：全局单例 + 响应式可见上限。
+/** React wrapper for the ch5 notification stack: global singleton + responsive max-visible cap.
  *
- *  生命周期/合并/顶替/优先级/ttl 全部由 noticeCore.ts 的纯 reducer 决定；
- *  存储与到期定时器在 noticeStore.ts（所有页面共享）。这里只做：
- *  - useSyncExternalStore 订阅
- *  - 桌面 / 移动都 1 张的 set-max-visible（V2；保留响应式入口给后续调整）
+ *  Lifecycle/merging/replacement/priority/ttl are all decided by the pure reducer in noticeCore.ts;
+ *  storage and expiry timers live in noticeStore.ts (shared across pages). This only handles:
+ *  - useSyncExternalStore subscription
+ *  - set-max-visible of 1 on both desktop and mobile (V2; keeps responsive entry point for future tuning)
  */
 
 import { useEffect, useRef, useSyncExternalStore } from "react"
@@ -24,14 +24,14 @@ function useNarrow() {
   return useSyncExternalStore(subscribeNarrow, narrowSnapshot, () => false)
 }
 
-/** 任意组件都可订阅；只有 useNotices 会设置 1 张上限（App 里始终挂着一份）。 */
+/** Any component can subscribe; only useNotices sets the cap of 1 (always mounted once in App). */
 export function useNoticeSnapshot() {
   return useSyncExternalStore(subscribeNotices, getNoticeSnapshot, getNoticeSnapshot)
 }
 
 export function useNotices(): NoticesApi {
   const state = useNoticeSnapshot()
-  // 桌面和移动端都是 1 张：保留窄屏订阅只为兼容旧的调用形状，不再改上限。
+  // Both desktop and mobile show 1 toast: keep narrow-screen subscription only for backward-compatible call shape; cap no longer changes.
   useNarrow()
   const lastMax = useRef<number | null>(null)
 

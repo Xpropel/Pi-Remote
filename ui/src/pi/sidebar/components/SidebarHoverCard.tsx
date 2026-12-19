@@ -5,9 +5,9 @@ import type { PiSidebarSession, PiSidebarStyle, PiSidebarTheme } from "../types"
 
 export type SidebarHoverAnchor = { rowTop: number; rowBottom: number; sidebarRight: number }
 
-/** P11-SIDE-10：悬停信息卡（264 宽、圆角 10）。
- * 浮层方案：createPortal 到 body + position:fixed + z-index 1000，锚定悬停行：
- * 默认卡片左边 = 侧栏右缘 + 8px、顶边与行顶对齐；视口右侧/底部不足时向左/向上收，避免被主区或裁剪祖先裁掉。
+/** P11-SIDE-10: hover info card (264px wide, radius 10).
+ * Overlay strategy: createPortal + position:fixed + z-index 1000 anchored to hovered row.
+ * Defaults to sidebarRight + 8px aligned to row top; flips left/up near viewport edges to prevent clipping.
  */
 export function SidebarHoverCard({
   session,
@@ -39,7 +39,7 @@ export function SidebarHoverCard({
     setPos({ left, top })
   }, [anchor])
   if (typeof document === "undefined") return null
-  // 浮层挂到 .sb-root 内（而非 body）：避免 .sb-scroll 横向裁剪，同时继承 --sb-* token
+  // Portal into .sb-root (not body): escapes .sb-scroll clipping while still inheriting --sb-* tokens
   const container = document.querySelector("[data-pi-sidebar]") ?? document.body
   const tone = session.status.tone
   return createPortal(
@@ -56,7 +56,7 @@ export function SidebarHoverCard({
       onMouseLeave={onMouseLeave}
     >
       <p className="sb-bubble-title">{session.title}</p>
-      {/* 设计 D §2.4 第三层：状态全句（roomStatusLine 输出，宿主按会话填）；没填时非空闲会话退回状态短句 */}
+      {/* Design D §2.4 tier 3: full status sentence (from roomStatusLine); falls back to short label for non-idle sessions */}
       {session.statusLine || tone !== "idle" ? (
         <p className="sb-bubble-status" data-tone={tone}>
           <span className="sb-bubble-dot" aria-hidden />

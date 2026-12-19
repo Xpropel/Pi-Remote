@@ -5,18 +5,18 @@ import * as crypto from "node:crypto";
 import { fileURLToPath } from "node:url";
 import { RemoteError } from "./constants";
 
-/* ================= 设置写桥（settings_set） =================
+/* ================= Settings write bridge (settings_set) =================
  *
- * pi 1.3 的扩展 API 只有只读 `pi.getSettings()`；运行中的 SettingsManager 把设置缓存在内存里，
- * 扩展拿不到它的 setter，也没有事件上下文的 reload。即便经 pi 的 jiti alias import 到公开的
- * SettingsManager 类，也只能 create 出第二个实例（改不到宿主实例）。所以写桥只做两件事：
- *   1. 把**白名单字段**合并进 `~/.pi/agent/settings.json`（或 PI_CODING_AGENT_DIR 指定的 agentDir）；
- *   2. 诚实返回 restartRequired——运行中的进程不会热更新。
- * 研究证据、白名单、写后生效条件见 DOC/76-settings-write-bridge.md。
+ * pi 1.3's extension API exposes only read-only `pi.getSettings()`; the running SettingsManager caches settings in memory,
+ * without a setter or event-ctx reload. Importing SettingsManager via jiti alias only creates a separate instance.
+ * So this write bridge does two things:
+ *   1. Merge **allowlisted fields** into `~/.pi/agent/settings.json` (or agentDir from PI_CODING_AGENT_DIR);
+ *   2. Honestly return restartRequired — the running process does not hot-reload.
+ * See DOC/76-settings-write-bridge.md for details.
  *
- * 纪律：只写全局 agentDir，不碰项目本地 `.pi/settings.json`；不返回路径、完整设置或任何密钥；
- * 只接受白名单字段（未知字段 bad_args）；现有 JSON 解析失败/顶层不是对象/嵌套容器不是对象时
- * 一律拒绝，绝不覆盖原文件。原子写：同目录 .tmp → fsync → chmod 0600 → rename。 */
+ * Rules: write global agentDir only (never project-local `.pi/settings.json`); never return paths, full settings, or secrets;
+ * reject unknown fields with bad_args; refuse to overwrite invalid JSON or non-object containers.
+ * Atomic write: same-dir .tmp -> fsync -> chmod 0600 -> rename. */
 export const SETTINGS_THINKING_LEVELS = ["off", "minimal", "low", "medium", "high", "xhigh", "max"];
 
 const SETTINGS_DEFAULT_PROJECT_TRUST = ["ask", "always", "never"];
@@ -60,7 +60,7 @@ function settingsIsObject(v: any): boolean {
   return v !== null && typeof v === "object" && !Array.isArray(v);
 }
 
-/** agentDir 解析：PI_CODING_AGENT_DIR 优先，否则 ~/.pi/agent。不把绝对路径回传远端。 */
+/** Resolve agentDir: PI_CODING_AGENT_DIR takes precedence, otherwise ~/.pi/agent. Never return absolute paths remotely. */
 export function settingsAgentDir(env: any = process.env, home: string = os.homedir()): string {
   const raw = String((env && env.PI_CODING_AGENT_DIR) || "").trim();
   let dir: string;
@@ -71,14 +71,13 @@ export function settingsAgentDir(env: any = process.env, home: string = os.homed
     else if (/^file:\/\//i.test(raw)) dir = fileURLToPath(raw);
     else dir = path.resolve(raw);
   } catch {
-    // 不把 env 里的路径/URL 回传；调用方只需要知道“目录配置无法解析”
-    throw new RemoteError("internal", "无法解析设置目录（检查 PI_CODING_AGENT_DIR）");
+    // Do not echo the path/URL from env back to the caller
+    throw new RemoteError("internal", "Unable to resolve settings directory (check PI_CODING_AGENT_DIR)");
   }
   return dir;
 }
 
-/** 全局设置文件路径。与 pi 的 getAgentDir() 同口径：PI_CODING_AGENT_DIR 优先，否则 ~/.pi/agent。
- *  home 可注入，测试用；生产传默认值。不读项目本地设置。 */
+/** Global settings file path (matches pi's getAgentDir()). Injectable home for tests; never reads project-local settings. */
 export function settingsFilePath(env: any = process.env, home: string = os.homedir()): string {
   return path.join(settingsAgentDir(env, home), "settings.json");
 }
@@ -95,27 +94,27 @@ export function mcpFilePath(env: any = process.env, home: string = os.homedir())
   return path.join(settingsAgentDir(env, home), "mcp.json");
 }
 
-/** IO 失败只回错误码，不回 fs 错误里的绝对路径（避免把用户目录带到远端）。 */
+/** On I/O failure return only the error code, never raw fs paths. */
 function settingsIoFailure(action: string, e: any): never {
   const code = e && typeof e.code === "string" && /^[A-Z0-9_]+$/.test(e.code) ? e.code : "";
-  throw new RemoteError("internal", action + (code ? "（" + code + "）" : ""));
+  throw new RemoteError("internal", action + (code ? " (" + code + ")" : ""));
 }
 
 function settingsBadArg(field: string, detail: string): never {
-  throw new RemoteError("bad_args", "设置 " + field + " " + detail);
+  throw new RemoteError("bad_args", "Setting " + field + " " + detail);
 }
 
 function validateStringList(field: string, value: any, limit: number, maxLen: number): string[] {
-  if (!Array.isArray(value)) settingsBadArg(field, "必须是字符串数组或 null");
-  if (value.length > limit) settingsBadArg(field, "条目过多（上限 " + limit + "）");
+  if (!Array.isArray(value)) settingsBadArg(field, "must be a string array or null");
+  if (value.length > limit) settingsBadArg(field, "too many entries (limit: " + limit + ")");
   const seen = new Set<string>();
   const out: string[] = [];
   for (const item of value) {
-    if (typeof item !== "string") settingsBadArg(field, "数组项必须是字符串");
+    if (typeof item !== "string") settingsBadArg(field, "array items must be strings");
     const text = item.trim();
-    if (!text) settingsBadArg(field, "数组项不能为空");
-    if (text.length > maxLen) settingsBadArg(field, "数组项过长（上限 " + maxLen + " 字符）");
-    if (/[\u0000-\u001f\u007f]/.test(text)) settingsBadArg(field, "数组项不能包含控制字符");
+    if (!text) settingsBadArg(field, "array items cannot be empty");
+    if (text.length > maxLen) settingsBadArg(field, "array item is too long (limit: " + maxLen + " chars)");
+    if (/[\u0000-\u001f\u007f]/.test(text)) settingsBadArg(field, "array items cannot contain control characters");
     if (!seen.has(text)) {
       seen.add(text);
       out.push(text);
@@ -124,13 +123,13 @@ function validateStringList(field: string, value: any, limit: number, maxLen: nu
   return out;
 }
 
-/** 单个白名单字段的类型/范围校验。值与 pi settings-schema 对齐。 */
+/** Type/range validation for a single allowlisted field, matching pi's settings schema. */
 function validateSettingValue(field: string, value: any): any {
   switch (field) {
     case "steeringMode":
     case "followUpMode":
       if (typeof value !== "string" || SETTINGS_DELIVERY_MODES.indexOf(value) < 0) {
-        settingsBadArg(field, "只能是 one-at-a-time 或 all");
+        settingsBadArg(field, "must be one-at-a-time or all");
       }
       return value;
     case "compaction.enabled":
@@ -139,32 +138,32 @@ function validateSettingValue(field: string, value: any): any {
     case "enableSkillCommands":
     case "images.blockImages":
     case "images.autoResize":
-      if (typeof value !== "boolean") settingsBadArg(field, "必须是布尔值");
+      if (typeof value !== "boolean") settingsBadArg(field, "must be a boolean");
       return value;
     case "compaction.reserveTokens":
     case "compaction.keepRecentTokens":
       if (typeof value !== "number" || !Number.isSafeInteger(value) || value < 0) {
-        settingsBadArg(field, "必须是非负安全整数");
+        settingsBadArg(field, "must be a non-negative safe integer");
       }
       return value;
     case "defaultProjectTrust":
       if (typeof value !== "string" || SETTINGS_DEFAULT_PROJECT_TRUST.indexOf(value) < 0) {
-        settingsBadArg(field, "只能是 ask、always 或 never");
+        settingsBadArg(field, "must be ask, always, or never");
       }
       return value;
     case "defaultThinkingLevel":
       if (value === null) return null;
       if (typeof value !== "string" || SETTINGS_THINKING_LEVELS.indexOf(value) < 0) {
-        settingsBadArg(field, "不是 pi 合法档位（" + SETTINGS_THINKING_LEVELS.join("/") + "）");
+        settingsBadArg(field, "is not a valid pi level (" + SETTINGS_THINKING_LEVELS.join("/") + ")");
       }
       return value;
     case "defaultModel":
     case "defaultProvider": {
-      if (typeof value !== "string") settingsBadArg(field, "必须是字符串");
+      if (typeof value !== "string") settingsBadArg(field, "must be a string");
       const text = value.trim();
-      if (!text) settingsBadArg(field, "不能为空");
-      if (text.length > SETTINGS_STRING_MAX) settingsBadArg(field, "过长（上限 " + SETTINGS_STRING_MAX + " 字符）");
-      if (/[\u0000-\u001f\u007f]/.test(text)) settingsBadArg(field, "不能包含控制字符");
+      if (!text) settingsBadArg(field, "cannot be empty");
+      if (text.length > SETTINGS_STRING_MAX) settingsBadArg(field, "is too long (limit: " + SETTINGS_STRING_MAX + " chars)");
+      if (/[\u0000-\u001f\u007f]/.test(text)) settingsBadArg(field, "cannot contain control characters");
       return text;
     }
     case "enabledModels":
@@ -180,31 +179,31 @@ function validateSettingValue(field: string, value: any): any {
     }
     case "packages": {
       if (value === null) return null;
-      if (!Array.isArray(value)) settingsBadArg(field, "必须是数组或 null");
-      if (value.length > 200) settingsBadArg(field, "条目过多（上限 200）");
+      if (!Array.isArray(value)) settingsBadArg(field, "must be an array or null");
+      if (value.length > 200) settingsBadArg(field, "too many entries (limit: 200)");
       const seenSources = new Set<string>();
       const out: any[] = [];
       for (const item of value) {
         if (typeof item === "string") {
           const text = item.trim();
-          if (!text) settingsBadArg(field, "包来源不能为空");
-          if (text.length > SETTINGS_RESOURCE_STRING_MAX) settingsBadArg(field, "包来源过长（上限 " + SETTINGS_RESOURCE_STRING_MAX + " 字符）");
-          if (/[\u0000-\u001f\u007f]/.test(text)) settingsBadArg(field, "包来源不能包含控制字符");
+          if (!text) settingsBadArg(field, "package source cannot be empty");
+          if (text.length > SETTINGS_RESOURCE_STRING_MAX) settingsBadArg(field, "package source is too long (limit: " + SETTINGS_RESOURCE_STRING_MAX + " chars)");
+          if (/[\u0000-\u001f\u007f]/.test(text)) settingsBadArg(field, "package source cannot contain control characters");
           if (!seenSources.has(text)) {
             seenSources.add(text);
             out.push(text);
           }
           continue;
         }
-        if (!settingsIsObject(item)) settingsBadArg(field, "数组项必须是字符串或对象");
+        if (!settingsIsObject(item)) settingsBadArg(field, "array items must be strings or objects");
         for (const k of Object.keys(item)) {
-          if (SETTINGS_FORBIDDEN_KEYS.has(k)) settingsBadArg(field, "包含禁用键名");
+          if (SETTINGS_FORBIDDEN_KEYS.has(k)) settingsBadArg(field, "contains a forbidden key");
         }
-        if (typeof item.source !== "string") settingsBadArg(field, "对象项必须包含字符串 source");
+        if (typeof item.source !== "string") settingsBadArg(field, "object items must include a string source");
         const src = item.source.trim();
-        if (!src) settingsBadArg(field, "包 source 不能为空");
-        if (src.length > SETTINGS_RESOURCE_STRING_MAX) settingsBadArg(field, "包 source 过长（上限 " + SETTINGS_RESOURCE_STRING_MAX + " 字符）");
-        if (/[\u0000-\u001f\u007f]/.test(src)) settingsBadArg(field, "包 source 不能包含控制字符");
+        if (!src) settingsBadArg(field, "package source cannot be empty");
+        if (src.length > SETTINGS_RESOURCE_STRING_MAX) settingsBadArg(field, "package source is too long (limit: " + SETTINGS_RESOURCE_STRING_MAX + " chars)");
+        if (/[\u0000-\u001f\u007f]/.test(src)) settingsBadArg(field, "package source cannot contain control characters");
         const normalizedObj: Record<string, any> = { source: src };
         for (const fk of PACKAGE_FILTER_KEYS) {
           if (item[fk] !== undefined) {
@@ -220,54 +219,54 @@ function validateSettingValue(field: string, value: any): any {
     }
     case "modelThinkingLevels": {
       if (value === null) return null;
-      if (!settingsIsObject(value)) settingsBadArg(field, "必须是对象或 null");
+      if (!settingsIsObject(value)) settingsBadArg(field, "must be an object or null");
       const keys = Object.keys(value);
-      if (keys.length > 200) settingsBadArg(field, "条目过多（上限 200）");
+      if (keys.length > 200) settingsBadArg(field, "too many entries (limit: 200)");
       const out: Record<string, string> = {};
       for (const rawKey of keys) {
-        if (SETTINGS_FORBIDDEN_KEYS.has(rawKey)) settingsBadArg(field, "包含禁用键名");
+        if (SETTINGS_FORBIDDEN_KEYS.has(rawKey)) settingsBadArg(field, "contains a forbidden key");
         const k = String(rawKey).trim();
         if (!k || k.length > SETTINGS_STRING_MAX || /[\u0000-\u001f\u007f]/.test(k)) {
-          settingsBadArg(field, "模型键不合法");
+          settingsBadArg(field, "invalid model key");
         }
         const lvl = value[rawKey];
         if (lvl === null || lvl === undefined) continue;
         if (typeof lvl !== "string" || SETTINGS_THINKING_LEVELS.indexOf(lvl) < 0) {
-          settingsBadArg(field, "思考档位不合法（" + SETTINGS_THINKING_LEVELS.join("/") + "）");
+          settingsBadArg(field, "invalid thinking level (" + SETTINGS_THINKING_LEVELS.join("/") + ")");
         }
         out[k] = lvl;
       }
       return out;
     }
     default:
-      return settingsBadArg(field, "不在写桥白名单");
+      return settingsBadArg(field, "is not in the write bridge allowlist");
   }
 }
 
-/** 校验补丁并归一成「点号扁平键」→ 值。支持嵌套（compaction/images 对象）与点号扁平两种写法；
- *  未知字段、重复字段、空补丁、model/provider 不成对一律 bad_args。 */
+/** Validate patch and flatten to dotted keys. Accepts nested (compaction/images) and dotted forms;
+ *  rejects unknown/duplicate keys, empty patches, and unpaired defaultModel/defaultProvider with bad_args. */
 export function validateSettingsPatch(patch: any): Record<string, any> {
-  if (!settingsIsObject(patch)) throw new RemoteError("bad_args", "settings_set 需要 settings 对象");
+  if (!settingsIsObject(patch)) throw new RemoteError("bad_args", "settings_set requires a settings object");
   const keys = Object.keys(patch);
-  if (!keys.length) throw new RemoteError("bad_args", "settings_set 至少要有一个设置项");
+  if (!keys.length) throw new RemoteError("bad_args", "settings_set requires at least one setting");
   if (keys.length > SETTINGS_PATCH_MAX_FIELDS) {
-    throw new RemoteError("bad_args", "settings_set 一次最多 " + SETTINGS_PATCH_MAX_FIELDS + " 个设置项");
+    throw new RemoteError("bad_args", "settings_set accepts up to " + SETTINGS_PATCH_MAX_FIELDS + " settings at a time");
   }
   const out: Record<string, any> = Object.create(null);
   const add = (field: string, value: any) => {
-    if (Object.prototype.hasOwnProperty.call(out, field)) settingsBadArg(field, "重复出现");
+    if (Object.prototype.hasOwnProperty.call(out, field)) settingsBadArg(field, "is duplicated");
     out[field] = validateSettingValue(field, value);
   };
   for (const key of keys) {
-    if (SETTINGS_FORBIDDEN_KEYS.has(key)) settingsBadArg(key, "不是允许的设置名");
+    if (SETTINGS_FORBIDDEN_KEYS.has(key)) settingsBadArg(key, "is not an allowed setting name");
     if (Object.prototype.hasOwnProperty.call(SETTINGS_NESTED_FIELDS, key)) {
       const nested = patch[key];
-      if (!settingsIsObject(nested)) settingsBadArg(key, "必须是对象");
+      if (!settingsIsObject(nested)) settingsBadArg(key, "must be an object");
       const subKeys = Object.keys(nested);
-      if (!subKeys.length) settingsBadArg(key, "不能是空对象");
+      if (!subKeys.length) settingsBadArg(key, "cannot be an empty object");
       for (const sub of subKeys) {
         if (SETTINGS_FORBIDDEN_KEYS.has(sub) || !SETTINGS_NESTED_FIELDS[key].has(sub)) {
-          settingsBadArg(key + "." + sub, "不在写桥白名单");
+          settingsBadArg(key + "." + sub, "is not in the write bridge allowlist");
         }
         add(key + "." + sub, nested[sub]);
       }
@@ -277,35 +276,34 @@ export function validateSettingsPatch(patch: any): Record<string, any> {
       const parts = key.split(".");
       if (parts.length !== 2 || !Object.prototype.hasOwnProperty.call(SETTINGS_NESTED_FIELDS, parts[0]) ||
           !SETTINGS_NESTED_FIELDS[parts[0]].has(parts[1])) {
-        settingsBadArg(key, "不在写桥白名单");
+        settingsBadArg(key, "is not in the write bridge allowlist");
       }
       add(key, patch[key]);
       continue;
     }
-    if (!SETTINGS_TOP_LEVEL_FIELDS.has(key)) settingsBadArg(key, "不在写桥白名单");
+    if (!SETTINGS_TOP_LEVEL_FIELDS.has(key)) settingsBadArg(key, "is not in the write bridge allowlist");
     add(key, patch[key]);
   }
   const hasModel = Object.prototype.hasOwnProperty.call(out, "defaultModel");
   const hasProvider = Object.prototype.hasOwnProperty.call(out, "defaultProvider");
   if (hasModel !== hasProvider) {
-    throw new RemoteError("bad_args", "defaultModel 与 defaultProvider 必须成对提供（只改一个会留下不匹配的默认模型）");
+    throw new RemoteError("bad_args", "defaultModel and defaultProvider must be provided together (changing only one leaves a mismatched default model)");
   }
   return out;
 }
 
-/** 从命令参数取补丁：优先 args.settings（协议推荐），兼容 args.patch 与直接平铺；
- *  两种 wrapper 同时出现时明确拒绝，避免歧义。 */
+/** Extract patch from command args: prefer args.settings, accept args.patch or flat args; reject passing both wrappers. */
 export function settingsPatchFromArgs(args: any): any {
-  if (!settingsIsObject(args)) throw new RemoteError("bad_args", "settings_set 需要 settings 对象");
+  if (!settingsIsObject(args)) throw new RemoteError("bad_args", "settings_set requires a settings object");
   const hasSettings = Object.prototype.hasOwnProperty.call(args, "settings");
   const hasPatch = Object.prototype.hasOwnProperty.call(args, "patch");
-  if (hasSettings && hasPatch) throw new RemoteError("bad_args", "settings_set 不能同时带 settings 与 patch");
+  if (hasSettings && hasPatch) throw new RemoteError("bad_args", "settings_set cannot include both settings and patch");
   if (hasSettings) {
-    if (!settingsIsObject(args.settings)) throw new RemoteError("bad_args", "settings_set 的 settings 必须是对象");
+    if (!settingsIsObject(args.settings)) throw new RemoteError("bad_args", "settings_set settings must be an object");
     return args.settings;
   }
   if (hasPatch) {
-    if (!settingsIsObject(args.patch)) throw new RemoteError("bad_args", "settings_set 的 patch 必须是对象");
+    if (!settingsIsObject(args.patch)) throw new RemoteError("bad_args", "settings_set patch must be an object");
     return args.patch;
   }
   return args;
@@ -317,20 +315,20 @@ export function safeReadJsonObjectFile(filePath: string, fileLabel: string = "se
     st = fsImpl.lstatSync(filePath);
   } catch (e: any) {
     if (e && e.code === "ENOENT") return { data: {}, existed: false };
-    settingsIoFailure("读取" + (fileLabel === "settings.json" ? "设置文件" : " " + fileLabel + " ") + "失败", e);
+    settingsIoFailure("Failed to read " + (fileLabel === "settings.json" ? "settings file" : fileLabel), e);
   }
   if (typeof st.isSymbolicLink === "function" && st.isSymbolicLink()) {
-    throw new RemoteError("internal", fileLabel + " 是符号链接；为不替换链接，写桥本次不写入（可改为普通文件或手动修改）");
+    throw new RemoteError("internal", fileLabel + " is a symlink; write bridge skipped writing to avoid replacing the link (convert to a regular file or edit manually)");
   }
-  if (!st.isFile()) throw new RemoteError("internal", fileLabel + " 不是普通文件；写桥本次不写入");
+  if (!st.isFile()) throw new RemoteError("internal", fileLabel + " is not a regular file; write bridge skipped writing");
   if (Number(st.size) > SETTINGS_FILE_MAX_BYTES) {
-    throw new RemoteError("internal", fileLabel + " 过大（" + st.size + " 字节）；写桥本次不写入");
+    throw new RemoteError("internal", fileLabel + " is too large (" + st.size + " bytes); write bridge skipped writing");
   }
   let text: string;
   try {
     text = fsImpl.readFileSync(filePath, "utf8");
   } catch (e: any) {
-    settingsIoFailure("读取" + (fileLabel === "settings.json" ? "设置文件" : " " + fileLabel + " ") + "失败", e);
+    settingsIoFailure("Failed to read " + (fileLabel === "settings.json" ? "settings file" : fileLabel), e);
   }
   const body = String(text || "").replace(/^\uFEFF/, "");
   if (!body.trim()) return { data: {}, existed: true };
@@ -338,22 +336,21 @@ export function safeReadJsonObjectFile(filePath: string, fileLabel: string = "se
   try {
     parsed = JSON.parse(body);
   } catch {
-    throw new RemoteError("internal", "现有 " + fileLabel + " 不是合法 JSON；为不破坏原文件，本次未写入");
+    throw new RemoteError("internal", "Existing " + fileLabel + " is not valid JSON; skipped writing to avoid corrupting the original file");
   }
   if (!settingsIsObject(parsed)) {
-    throw new RemoteError("internal", "现有 " + fileLabel + " 顶层不是对象；为不破坏原文件，本次未写入");
+    throw new RemoteError("internal", "Top-level value of existing " + fileLabel + " is not an object; skipped writing to avoid corrupting the original file");
   }
   return { data: parsed, existed: true };
 }
 
-/** 读取现有全局设置。文件不存在 = {}；空文件 = {}；坏 JSON / 顶层非对象 / 符号链接 / 非普通文件
- *  一律报错拒绝（宁可写不进去，也不能把用户的设置文件冲掉）。 */
+/** Read existing global settings (missing or empty -> {}). Rejects invalid JSON, non-objects, symlinks, and special files. */
 export function settingsReadFile(filePath: string, fsImpl: any = fs): { settings: any; existed: boolean } {
   const res = safeReadJsonObjectFile(filePath, "settings.json", fsImpl);
   return { settings: res.data, existed: res.existed };
 }
 
-/** 把扁平补丁合并进现有设置：保留文件里其它键和未知嵌套键（如 modelOverrides），只改白名单命中项。 */
+/** Merge flattened patch into existing settings, preserving unrelated keys and unknown nested keys (e.g. modelOverrides). */
 export function settingsApplyPatch(base: any, patch: Record<string, any>): any {
   const next: any = { ...(settingsIsObject(base) ? base : {}) };
   for (const field of Object.keys(patch)) {
@@ -372,20 +369,20 @@ export function settingsApplyPatch(base: any, patch: Record<string, any>): any {
     const current = next[parent];
     if (current === undefined) next[parent] = { [child]: value };
     else if (settingsIsObject(current)) next[parent] = { ...current, [child]: value };
-    else throw new RemoteError("internal", "现有 settings.json 的 " + parent + " 不是对象；为不破坏原文件，本次未写入");
+    else throw new RemoteError("internal", "Existing settings.json field " + parent + " is not an object; skipped writing to avoid corrupting the original file");
   }
   return next;
 }
 
-/** 原子写：同目录随机 .tmp（wx、0600）→ write → fsync → close → chmod 0600 → rename。
- *  任一环节失败都清理 tmp、原文件保持不变。最后 best-effort fsync 目录（Windows 上忽略失败）。 */
+/** Atomic write: same-dir random .tmp (wx, 0600) -> write -> fsync -> close -> chmod 0600 -> rename.
+ *  Cleans up tmp on failure leaving the original intact. Best-effort directory fsync (ignored on Windows). */
 export function settingsAtomicWrite(filePath: string, settings: any, fsImpl: any = fs): { bytes: number } {
   const dir = path.dirname(filePath);
   const json = JSON.stringify(settings, null, 2) + "\n";
   try {
     fsImpl.mkdirSync(dir, { recursive: true, mode: 0o700 });
   } catch (e: any) {
-    settingsIoFailure("创建设置目录失败", e);
+    settingsIoFailure("Failed to create settings directory", e);
   }
   const tmp = path.join(dir, "." + path.basename(filePath) + ".tmp-" + process.pid + "-" + crypto.randomBytes(6).toString("hex"));
   let fd: any = null;
@@ -395,7 +392,7 @@ export function settingsAtomicWrite(filePath: string, settings: any, fsImpl: any
     fsImpl.fsyncSync(fd);
     fsImpl.closeSync(fd);
     fd = null;
-    // umask 可能把 openSync 的 0600 改掉；chmod 保证最终就是 0600（比 pi 自己的 writeFileSync 更严）。
+    // umask may relax openSync's 0600; explicit chmod guarantees final mode 0600.
     fsImpl.chmodSync(tmp, 0o600);
     fsImpl.renameSync(tmp, filePath);
   } catch (e: any) {
@@ -404,7 +401,7 @@ export function settingsAtomicWrite(filePath: string, settings: any, fsImpl: any
     }
     try { fsImpl.unlinkSync(tmp); } catch {}
     if (e instanceof RemoteError) throw e;
-    settingsIoFailure("写入设置失败，原文件未改动", e);
+    settingsIoFailure("Failed to write settings; original file was not modified", e);
   }
   try {
     const dfd = fsImpl.openSync(dir, "r");
@@ -413,7 +410,7 @@ export function settingsAtomicWrite(filePath: string, settings: any, fsImpl: any
   return { bytes: Buffer.byteLength(json, "utf8") };
 }
 
-/** 读 → 校验 → 合并 → 原子写。返回 applied（点号扁平）供命令回包；不返回路径/完整设置。 */
+/** Read -> validate -> merge -> atomic write. Returns flattened applied map without paths or full settings. */
 export function settingsWritePatch(filePath: string, rawPatch: any, options: { fs?: any } = {}): { applied: Record<string, any>; existed: boolean; bytes: number } {
   const fsImpl = options.fs || fs;
   const patch = validateSettingsPatch(rawPatch);
@@ -425,32 +422,32 @@ export function settingsWritePatch(filePath: string, rawPatch: any, options: { f
   return { applied, existed: current.existed, bytes: info.bytes };
 }
 
-/* ================= 模型/Provider 与 MCP 配置读写（models.json / auth.json / mcp.json） ================= */
+/* ================= Model/Provider and MCP config read/write (models.json / auth.json / mcp.json) ================= */
 function safeConfigId(raw: any, label: string, maxLen: number = 120): string {
-  if (typeof raw !== "string") throw new RemoteError("bad_args", label + " 必须是字符串");
+  if (typeof raw !== "string") throw new RemoteError("bad_args", label + " must be a string");
   const text = raw.trim();
-  if (!text) throw new RemoteError("bad_args", label + " 不能为空");
-  if (text.length > maxLen) throw new RemoteError("bad_args", label + " 过长（上限 " + maxLen + " 字符）");
+  if (!text) throw new RemoteError("bad_args", label + " cannot be empty");
+  if (text.length > maxLen) throw new RemoteError("bad_args", label + " is too long (limit: " + maxLen + " chars)");
   if (/[\u0000-\u001f\u007f]/.test(text) || SETTINGS_FORBIDDEN_KEYS.has(text)) {
-    throw new RemoteError("bad_args", label + " 包含非法字符");
+    throw new RemoteError("bad_args", label + " contains invalid characters");
   }
   return text;
 }
 
 function safeHttpUrl(raw: any, label: string): string {
-  if (typeof raw !== "string") throw new RemoteError("bad_args", label + " 必须是字符串");
+  if (typeof raw !== "string") throw new RemoteError("bad_args", label + " must be a string");
   const text = raw.trim();
   if (!text || text.length > 1000 || /[\u0000-\u001f\u007f]/.test(text)) {
-    throw new RemoteError("bad_args", label + " 格式不合法");
+    throw new RemoteError("bad_args", label + " has an invalid format");
   }
   let parsed: URL;
   try {
     parsed = new URL(text);
   } catch {
-    throw new RemoteError("bad_args", label + " 不是合法 URL");
+    throw new RemoteError("bad_args", label + " is not a valid URL");
   }
   if (parsed.protocol !== "http:" && parsed.protocol !== "https:") {
-    throw new RemoteError("bad_args", label + " 仅支持 http/https 协议");
+    throw new RemoteError("bad_args", label + " only supports http/https");
   }
   return text;
 }
@@ -473,12 +470,12 @@ function maskApiKeyInfo(raw: any, sourceIfSet: "models.json" | "auth.json"): { h
     return { hasApiKey: true, apiKeyHint: text, apiKeySource: "env" };
   }
   if (text.startsWith("!")) {
-    return { hasApiKey: true, apiKeyHint: "命令解析", apiKeySource: sourceIfSet };
+    return { hasApiKey: true, apiKeyHint: "Resolved via command", apiKeySource: sourceIfSet };
   }
   const tail = text.length >= 8 ? text.slice(-4) : "";
   return {
     hasApiKey: true,
-    apiKeyHint: tail ? "已配置（****" + tail + "）" : "已配置",
+    apiKeyHint: tail ? "Configured (****" + tail + ")" : "Configured",
     apiKeySource: sourceIfSet,
   };
 }
@@ -496,7 +493,7 @@ function redactModelConfigEntry(m: any): any {
   return out;
 }
 
-/** 安全读取 models.json 与 auth.json 的脱敏投影，绝不返回明文密钥或请求头值。 */
+/** Safely read redacted projections of models.json and auth.json; never returns plaintext keys or header values. */
 export function modelsReadConfig(env: any = process.env, home: string = os.homedir(), fsImpl: any = fs): { providers: any[] } {
   const modelsData = safeReadJsonObjectFile(modelsFilePath(env, home), "models.json", fsImpl).data;
   const authData = safeReadJsonObjectFile(authFilePath(env, home), "auth.json", fsImpl).data;
@@ -534,7 +531,7 @@ export function modelsReadConfig(env: any = process.env, home: string = os.homed
 }
 
 export function upsertModelProviderConfig(args: any, env: any = process.env, home: string = os.homedir(), fsImpl: any = fs): { ok: true; id: string } {
-  if (!settingsIsObject(args)) throw new RemoteError("bad_args", "upsert_model_provider 需要对象参数");
+  if (!settingsIsObject(args)) throw new RemoteError("bad_args", "upsert_model_provider requires an object argument");
   const id = safeConfigId(args.id, "Provider ID", 120);
   const modelsPath = modelsFilePath(env, home);
   const authPath = authFilePath(env, home);
@@ -551,12 +548,12 @@ export function upsertModelProviderConfig(args: any, env: any = process.env, hom
   const clearApiKey = args.clearApiKey === true;
   const rawApiKey = typeof args.apiKey === "string" ? args.apiKey.trim() : "";
   if (rawApiKey && (rawApiKey.length > 2000 || /[\u0000-\u001f\u007f]/.test(rawApiKey))) {
-    throw new RemoteError("bad_args", "API Key 格式不合法");
+    throw new RemoteError("bad_args", "Invalid API Key format");
   }
 
   const nextBaseUrl = hasBaseUrl ? (typeof args.baseUrl === "string" && args.baseUrl.trim() ? safeHttpUrl(args.baseUrl, "baseUrl") : "") : undefined;
-  const nextApi = hasApi ? (typeof args.api === "string" && args.api.trim() ? safeConfigId(args.api, "API 协议", 80) : "") : undefined;
-  const nextName = hasName ? (typeof args.name === "string" && args.name.trim() ? safeConfigId(args.name, "Provider 名称", 120) : "") : undefined;
+  const nextApi = hasApi ? (typeof args.api === "string" && args.api.trim() ? safeConfigId(args.api, "API protocol", 80) : "") : undefined;
+  const nextName = hasName ? (typeof args.name === "string" && args.name.trim() ? safeConfigId(args.name, "Provider name", 120) : "") : undefined;
 
   const writeToModelsJson = !!(existing || nextBaseUrl || nextApi || nextName || hasAuthHeader || args.storage === "models");
 
@@ -598,14 +595,14 @@ export function upsertModelProviderConfig(args: any, env: any = process.env, hom
       nextAuth[id] = { type: "api_key", key: rawApiKey };
       settingsAtomicWrite(authPath, nextAuth, fsImpl);
     } else {
-      throw new RemoteError("bad_args", "请提供 Base URL 或 API Key");
+      throw new RemoteError("bad_args", "Please provide a Base URL or API Key");
     }
   }
   return { ok: true, id };
 }
 
 export function deleteModelProviderConfig(args: any, env: any = process.env, home: string = os.homedir(), fsImpl: any = fs): { ok: true; id: string; deleted: boolean } {
-  if (!settingsIsObject(args)) throw new RemoteError("bad_args", "delete_model_provider 需要对象参数");
+  if (!settingsIsObject(args)) throw new RemoteError("bad_args", "delete_model_provider requires an object argument");
   const id = safeConfigId(args.id, "Provider ID", 120);
   const modelsPath = modelsFilePath(env, home);
   const authPath = authFilePath(env, home);
@@ -628,21 +625,21 @@ export function deleteModelProviderConfig(args: any, env: any = process.env, hom
 }
 
 function validateModelDefinitionInput(raw: any): any {
-  if (!settingsIsObject(raw)) throw new RemoteError("bad_args", "model 必须是对象");
-  const id = safeConfigId(raw.id, "模型 ID", 160);
+  if (!settingsIsObject(raw)) throw new RemoteError("bad_args", "model must be an object");
+  const id = safeConfigId(raw.id, "Model ID", 160);
   const out: any = { id };
-  if (typeof raw.name === "string" && raw.name.trim()) out.name = safeConfigId(raw.name, "模型名称", 160);
-  if (typeof raw.api === "string" && raw.api.trim()) out.api = safeConfigId(raw.api, "模型 API", 80);
-  if (typeof raw.baseUrl === "string" && raw.baseUrl.trim()) out.baseUrl = safeHttpUrl(raw.baseUrl, "模型 baseUrl");
+  if (typeof raw.name === "string" && raw.name.trim()) out.name = safeConfigId(raw.name, "Model name", 160);
+  if (typeof raw.api === "string" && raw.api.trim()) out.api = safeConfigId(raw.api, "Model API", 80);
+  if (typeof raw.baseUrl === "string" && raw.baseUrl.trim()) out.baseUrl = safeHttpUrl(raw.baseUrl, "Model baseUrl");
   if (typeof raw.reasoning === "boolean") out.reasoning = raw.reasoning;
   if (raw.contextWindow !== undefined && raw.contextWindow !== null) {
     const cw = Number(raw.contextWindow);
-    if (!Number.isSafeInteger(cw) || cw <= 0 || cw > 10_000_000) throw new RemoteError("bad_args", "contextWindow 必须是正整数");
+    if (!Number.isSafeInteger(cw) || cw <= 0 || cw > 10_000_000) throw new RemoteError("bad_args", "contextWindow must be a positive integer");
     out.contextWindow = cw;
   }
   if (raw.maxTokens !== undefined && raw.maxTokens !== null) {
     const mt = Number(raw.maxTokens);
-    if (!Number.isSafeInteger(mt) || mt <= 0 || mt > 2_000_000) throw new RemoteError("bad_args", "maxTokens 必须是正整数");
+    if (!Number.isSafeInteger(mt) || mt <= 0 || mt > 2_000_000) throw new RemoteError("bad_args", "maxTokens must be a positive integer");
     out.maxTokens = mt;
   }
   if (Array.isArray(raw.input)) {
@@ -653,10 +650,10 @@ function validateModelDefinitionInput(raw: any): any {
 }
 
 export function upsertProviderModelConfig(args: any, env: any = process.env, home: string = os.homedir(), fsImpl: any = fs): { ok: true; provider: string; modelId: string } {
-  if (!settingsIsObject(args)) throw new RemoteError("bad_args", "upsert_provider_model 需要对象参数");
+  if (!settingsIsObject(args)) throw new RemoteError("bad_args", "upsert_provider_model requires an object argument");
   const provider = safeConfigId(args.provider, "Provider ID", 120);
   const model = validateModelDefinitionInput(args.model);
-  const originalId = typeof args.originalId === "string" && args.originalId.trim() ? safeConfigId(args.originalId, "原模型 ID", 160) : model.id;
+  const originalId = typeof args.originalId === "string" && args.originalId.trim() ? safeConfigId(args.originalId, "Original model ID", 160) : model.id;
 
   const modelsPath = modelsFilePath(env, home);
   const modelsRead = safeReadJsonObjectFile(modelsPath, "models.json", fsImpl);
@@ -692,9 +689,9 @@ export function upsertProviderModelConfig(args: any, env: any = process.env, hom
 
 export function upsertProviderModelsConfig(args: any, env: any = process.env, home: string = os.homedir(), fsImpl: any = fs): { ok: true; provider: string; added: number; existing: number; total: number } {
   if (!settingsIsObject(args) || !Array.isArray(args.models) || args.models.length === 0) {
-    throw new RemoteError("bad_args", "upsert_provider_models 需要 provider 与非空 models 数组");
+    throw new RemoteError("bad_args", "upsert_provider_models requires provider and a non-empty models array");
   }
-  if (args.models.length > 200) throw new RemoteError("bad_args", "单次最多批量导入 200 个模型");
+  if (args.models.length > 200) throw new RemoteError("bad_args", "You can batch-import up to 200 models at a time");
   const provider = safeConfigId(args.provider, "Provider ID", 120);
   const incoming: any[] = [];
   const seenIds = new Set<string>();
@@ -858,7 +855,7 @@ async function readResponseTextCapped(res: any, maxBytes: number): Promise<strin
       total += value.byteLength;
       if (total > maxBytes) {
         try { await reader.cancel(); } catch {}
-        throw new RemoteError("internal", "上游模型列表响应过大（超过 4 MB）");
+        throw new RemoteError("internal", "Upstream model list response is too large (exceeds 4 MB)");
       }
       chunks.push(Buffer.from(value));
     }
@@ -866,7 +863,7 @@ async function readResponseTextCapped(res: any, maxBytes: number): Promise<strin
   }
   const text = await res.text();
   if (Buffer.byteLength(text, "utf8") > maxBytes) {
-    throw new RemoteError("internal", "上游模型列表响应过大（超过 4 MB）");
+    throw new RemoteError("internal", "Upstream model list response is too large (exceeds 4 MB)");
   }
   return text;
 }
@@ -878,11 +875,11 @@ export async function fetchProviderModelsConfig(
   fsImpl: any = fs,
   opts: { fetch?: any; timeoutMs?: number } = {},
 ): Promise<{ ok: true; provider: string; endpoint: string; protocol: string; models: any[]; totalFound: number; truncated: boolean; existingIds: string[] }> {
-  if (!settingsIsObject(args)) throw new RemoteError("bad_args", "fetch_provider_models 需要对象参数");
+  if (!settingsIsObject(args)) throw new RemoteError("bad_args", "fetch_provider_models requires an object argument");
   const provider = safeConfigId(args.provider ?? args.id, "Provider ID", 120);
   const fetchImpl = opts.fetch || (globalThis as any).fetch;
   if (typeof fetchImpl !== "function") {
-    throw new RemoteError("internal", "当前 Node 运行时不支持 fetch");
+    throw new RemoteError("internal", "The current Node runtime does not support fetch");
   }
   const modelsData = safeReadJsonObjectFile(modelsFilePath(env, home), "models.json", fsImpl).data;
   const authData = safeReadJsonObjectFile(authFilePath(env, home), "auth.json", fsImpl).data;
@@ -897,7 +894,7 @@ export async function fetchProviderModelsConfig(
       ? cfg.baseUrl.trim()
       : builtin ? builtin.baseUrl : "";
   if (!baseUrlRaw) {
-    throw new RemoteError("bad_args", "该供应商未配置接口地址（Base URL），请先配置接口地址后再拉取模型");
+    throw new RemoteError("bad_args", "This provider has no Base URL configured. Configure the Base URL before fetching models.");
   }
   const baseUrl = safeHttpUrl(baseUrlRaw, "baseUrl").replace(/\/+$/, "");
 
@@ -1005,22 +1002,22 @@ export async function fetchProviderModelsConfig(
       clearTimeout(timer);
       const isAbort = e && (e.name === "AbortError" || e.code === "ABORT_ERR");
       lastErrorMsg = isAbort
-        ? "请求供应商模型列表超时，请检查宿主机网络或接口地址"
-        : "无法连接到供应商接口，请检查宿主机网络与 Base URL";
+        ? "Request for provider model list timed out. Check host network connectivity or the Base URL."
+        : "Unable to connect to the provider endpoint. Check host network connectivity and the Base URL.";
       continue;
     }
     try {
       lastStatus = Number(res.status) || 0;
       if (lastStatus === 404 || lastStatus === 405) {
-        lastErrorMsg = `该供应商接口未提供模型列表端点（HTTP ${lastStatus}），请使用「添加模型」手动录入`;
+        lastErrorMsg = `This provider endpoint does not expose a model list endpoint (HTTP ${lastStatus}). Use "Add model" to enter models manually.`;
         continue;
       }
       if (lastStatus === 401 || lastStatus === 403) {
-        lastErrorMsg = `供应商鉴权失败（HTTP ${lastStatus}），请检查 API Key 或鉴权方式`;
+        lastErrorMsg = `Provider authentication failed (HTTP ${lastStatus}). Check your API Key or authentication method.`;
         continue;
       }
       if (!res.ok) {
-        lastErrorMsg = `供应商返回错误（HTTP ${lastStatus}），无法拉取模型列表`;
+        lastErrorMsg = `Provider returned an error (HTTP ${lastStatus}); unable to fetch model list`;
         break;
       }
       const text = await readResponseTextCapped(res, EXT_FETCH_MODELS_MAX_BYTES);
@@ -1029,12 +1026,12 @@ export async function fetchProviderModelsConfig(
         json = JSON.parse(text);
       } catch {
         gotNonJson = true;
-        lastErrorMsg = "供应商返回了非 JSON 响应，请检查 Base URL 是否指向 API 根路径";
+        lastErrorMsg = "Provider returned a non-JSON response. Check whether the Base URL points to the API root.";
         continue;
       }
       const parsed = parseFetchedProviderModels(json, cand.protocol);
       if (!parsed) {
-        lastErrorMsg = "供应商返回了无法识别的模型列表结构";
+        lastErrorMsg = "Provider returned an unrecognized model list format";
         continue;
       }
       const existingIds = Array.isArray(cfg.models)
@@ -1060,13 +1057,13 @@ export async function fetchProviderModelsConfig(
   if (lastStatus === 404 || lastStatus === 405) {
     throw new RemoteError("unsupported", lastErrorMsg);
   }
-  throw new RemoteError(gotNonJson ? "bad_args" : "internal", lastErrorMsg || "拉取供应商模型列表失败");
+  throw new RemoteError(gotNonJson ? "bad_args" : "internal", lastErrorMsg || "Failed to fetch provider models");
 }
 
 export function deleteProviderModelConfig(args: any, env: any = process.env, home: string = os.homedir(), fsImpl: any = fs): { ok: true; provider: string; modelId: string; deleted: boolean } {
-  if (!settingsIsObject(args)) throw new RemoteError("bad_args", "delete_provider_model 需要对象参数");
+  if (!settingsIsObject(args)) throw new RemoteError("bad_args", "delete_provider_model requires an object argument");
   const provider = safeConfigId(args.provider, "Provider ID", 120);
-  const modelId = safeConfigId(args.modelId, "模型 ID", 160);
+  const modelId = safeConfigId(args.modelId, "Model ID", 160);
   const modelsPath = modelsFilePath(env, home);
   const modelsRead = safeReadJsonObjectFile(modelsPath, "models.json", fsImpl);
   const providers = settingsIsObject(modelsRead.data.providers) ? modelsRead.data.providers : null;
@@ -1082,15 +1079,15 @@ export function deleteProviderModelConfig(args: any, env: any = process.env, hom
 }
 
 function validateStringMap(raw: any, label: string): Record<string, string> {
-  if (!settingsIsObject(raw)) throw new RemoteError("bad_args", label + " 必须是键值对对象");
+  if (!settingsIsObject(raw)) throw new RemoteError("bad_args", label + " must be a key-value object");
   const keys = Object.keys(raw);
-  if (keys.length > 64) throw new RemoteError("bad_args", label + " 键值过多");
+  if (keys.length > 64) throw new RemoteError("bad_args", label + " has too many keys");
   const out: Record<string, string> = {};
   for (const k of keys) {
-    const key = safeConfigId(k, label + " 键名", 120);
+    const key = safeConfigId(k, label + " key name", 120);
     const val = raw[k];
     if (typeof val !== "string" || val.length > 2000 || /[\u0000-\u001f\u007f]/.test(val)) {
-      throw new RemoteError("bad_args", label + " 值不合法");
+      throw new RemoteError("bad_args", label + " has an invalid value");
     }
     out[key] = val;
   }
@@ -1138,10 +1135,10 @@ export function mcpReadConfigList(env: any = process.env, home: string = os.home
 }
 
 export function upsertMcpServerConfig(args: any, env: any = process.env, home: string = os.homedir(), fsImpl: any = fs): { ok: true; name: string } {
-  if (!settingsIsObject(args)) throw new RemoteError("bad_args", "upsert_mcp_server 需要对象参数");
-  const name = safeConfigId(args.name, "MCP 名称", 120);
+  if (!settingsIsObject(args)) throw new RemoteError("bad_args", "upsert_mcp_server requires an object argument");
+  const name = safeConfigId(args.name, "MCP name", 120);
   const originalName = typeof args.originalName === "string" && args.originalName.trim()
-    ? safeConfigId(args.originalName, "原 MCP 名称", 120)
+    ? safeConfigId(args.originalName, "Original MCP name", 120)
     : name;
   const mcpPath = mcpFilePath(env, home);
   const read = safeReadJsonObjectFile(mcpPath, "mcp.json", fsImpl);
@@ -1151,27 +1148,27 @@ export function upsertMcpServerConfig(args: any, env: any = process.env, home: s
 
   let transport = typeof args.transport === "string" ? args.transport.trim().toLowerCase() : "";
   if (!transport) transport = args.url ? "http" : args.command ? "stdio" : (existing.url ? "http" : "stdio");
-  if (!MCP_VALID_TRANSPORTS.has(transport)) throw new RemoteError("bad_args", "MCP transport 只能是 stdio、http 或 sse");
+  if (!MCP_VALID_TRANSPORTS.has(transport)) throw new RemoteError("bad_args", "MCP transport must be stdio, http, or sse");
 
   const nextEntry: any = { ...existing, transport };
   if (transport === "stdio") {
     const cmdRaw = Object.prototype.hasOwnProperty.call(args, "command") ? args.command : existing.command;
     if (typeof cmdRaw !== "string" || !cmdRaw.trim() || cmdRaw.trim().length > 500 || /[\u0000-\u001f\u007f]/.test(cmdRaw)) {
-      throw new RemoteError("bad_args", "stdio 类型 MCP 需要合法 command");
+      throw new RemoteError("bad_args", "stdio MCP servers require a valid command");
     }
     nextEntry.command = cmdRaw.trim();
     if (Object.prototype.hasOwnProperty.call(args, "args")) {
       if (Array.isArray(args.args)) {
         nextEntry.args = args.args.slice(0, 64).map((a: any) => {
           if (typeof a !== "string" || a.length > 1000 || /[\u0000-\u001f\u007f]/.test(a)) {
-            throw new RemoteError("bad_args", "MCP args 项不合法");
+            throw new RemoteError("bad_args", "Invalid MCP args entry");
           }
           return a;
         });
       } else if (args.args == null) {
         delete nextEntry.args;
       } else {
-        throw new RemoteError("bad_args", "MCP args 必须是字符串数组");
+        throw new RemoteError("bad_args", "MCP args must be an array of strings");
       }
     }
     delete nextEntry.url;
@@ -1183,7 +1180,7 @@ export function upsertMcpServerConfig(args: any, env: any = process.env, home: s
   }
 
   if (Object.prototype.hasOwnProperty.call(args, "enabled")) {
-    if (typeof args.enabled !== "boolean") throw new RemoteError("bad_args", "enabled 必须是布尔值");
+    if (typeof args.enabled !== "boolean") throw new RemoteError("bad_args", "enabled must be a boolean");
     nextEntry.enabled = args.enabled;
   } else if (nextEntry.enabled === undefined) {
     nextEntry.enabled = true;
@@ -1191,7 +1188,7 @@ export function upsertMcpServerConfig(args: any, env: any = process.env, home: s
   if (Object.prototype.hasOwnProperty.call(args, "exposure")) {
     const exp = String(args.exposure || "").trim();
     if (exp) {
-      if (!MCP_VALID_EXPOSURES.has(exp)) throw new RemoteError("bad_args", "exposure 不合法");
+      if (!MCP_VALID_EXPOSURES.has(exp)) throw new RemoteError("bad_args", "Invalid exposure");
       nextEntry.exposure = exp;
     } else {
       delete nextEntry.exposure;
@@ -1206,7 +1203,7 @@ export function upsertMcpServerConfig(args: any, env: any = process.env, home: s
     if (args.timeout === null || args.timeout === "") delete nextEntry.timeout;
     else {
       const t = Number(args.timeout);
-      if (!Number.isSafeInteger(t) || t < 100 || t > 600000) throw new RemoteError("bad_args", "timeout 需为 100~600000 整数");
+      if (!Number.isSafeInteger(t) || t < 100 || t > 600000) throw new RemoteError("bad_args", "timeout must be an integer between 100 and 600000");
       nextEntry.timeout = t;
     }
   }
@@ -1227,14 +1224,14 @@ export function upsertMcpServerConfig(args: any, env: any = process.env, home: s
 }
 
 export function toggleMcpServerConfig(args: any, env: any = process.env, home: string = os.homedir(), fsImpl: any = fs): { ok: true; name: string; enabled: boolean } {
-  if (!settingsIsObject(args)) throw new RemoteError("bad_args", "toggle_mcp_server 需要对象参数");
-  const name = safeConfigId(args.name, "MCP 名称", 120);
-  if (typeof args.enabled !== "boolean") throw new RemoteError("bad_args", "enabled 必须是布尔值");
+  if (!settingsIsObject(args)) throw new RemoteError("bad_args", "toggle_mcp_server requires an object argument");
+  const name = safeConfigId(args.name, "MCP name", 120);
+  if (typeof args.enabled !== "boolean") throw new RemoteError("bad_args", "enabled must be a boolean");
   const mcpPath = mcpFilePath(env, home);
   const read = safeReadJsonObjectFile(mcpPath, "mcp.json", fsImpl);
   const servers = settingsIsObject(read.data.mcpServers) ? { ...read.data.mcpServers } : {};
   if (!settingsIsObject(servers[name])) {
-    throw new RemoteError("not_found", "mcp.json 中不存在该 MCP 服务");
+    throw new RemoteError("not_found", "This MCP server does not exist in mcp.json");
   }
   servers[name] = { ...servers[name], enabled: args.enabled };
   settingsAtomicWrite(mcpPath, { ...read.data, mcpServers: servers }, fsImpl);
@@ -1242,8 +1239,8 @@ export function toggleMcpServerConfig(args: any, env: any = process.env, home: s
 }
 
 export function deleteMcpServerConfig(args: any, env: any = process.env, home: string = os.homedir(), fsImpl: any = fs): { ok: true; name: string; deleted: boolean } {
-  if (!settingsIsObject(args)) throw new RemoteError("bad_args", "delete_mcp_server 需要对象参数");
-  const name = safeConfigId(args.name, "MCP 名称", 120);
+  if (!settingsIsObject(args)) throw new RemoteError("bad_args", "delete_mcp_server requires an object argument");
+  const name = safeConfigId(args.name, "MCP name", 120);
   const mcpPath = mcpFilePath(env, home);
   const read = safeReadJsonObjectFile(mcpPath, "mcp.json", fsImpl);
   if (!settingsIsObject(read.data.mcpServers) || !Object.prototype.hasOwnProperty.call(read.data.mcpServers, name)) {

@@ -1,9 +1,9 @@
 /**
- * 收件箱账本的 UI 侧形状与纯函数（设计 D §1.5）：relay 账本（room.inbox cap）下发的
- * 条目只含元数据（房 / 对话 id / 种类 / 一句标题 / 时刻），正文面（options/message/
- * prefill）协议上就不存在。本文件只做三件事：清洗入站条目、把增量帧并入本地副本、
- * 把 turn 条目提炼成 RoomTurnTracker 的种子——计数与清单派生仍唯一走 attention.ts，
- * 这里不许出现第二套计数。
+ * UI-side shapes and pure functions for the inbox ledger (design D §1.5): entries pushed by the relay ledger (room.inbox cap)
+ * contain metadata only (room / dialog id / kind / short title / timestamp); body fields (options/message/
+ * prefill) don't exist in the protocol. This file only does three things: sanitize inbound entries, merge incremental frames into local copy,
+ * and extract turn entries as seeds for RoomTurnTracker -- count and list derivation still go solely through attention.ts;
+ * no second count implementation is allowed here.
  */
 import type { RoomTurnSeed } from "./attention.ts"
 import { TITLE_ENC_MAX_CHARS } from "./devices.ts"
@@ -12,22 +12,22 @@ export type InboxKind = "waiting" | "error" | "done"
 export type InboxSubkind = "dialog" | "prompt" | "ask" | "turn" | "schedule"
 
 export type InboxEntry = {
-  /** 稳定键，与 attention 条目键同格式：dialog:<id> / prompt:<roomId>:<at> / turn:<roomId>:<at> / ask:<id> / sched:<id> */
+  /** Stable key matching attention entry format: dialog:<id> / prompt:<roomId>:<at> / turn:<roomId>:<at> / ask:<id> / sched:<id> */
   key: string
   accountId: string
   roomId: string
   deviceId: string | null
   kind: InboxKind
   subkind: InboxSubkind
-  /** dialog/prompt 条目的对话种类（confirm/select/input/editor…），ask 条目可缺省 */
+  /** Dialog kind for dialog/prompt entries (confirm/select/input/editor...); optional for ask entries */
   dialogKind?: string
-  /** 一句标题（≤120 字，协议面摘要）；turn 条目恒无 */
+  /** Short title (<=120 chars, protocol summary); always omitted for turn entries */
   title?: string
   /** (b+) sealed title: a bare ct string under the account ACK. Opened
    *  by the title pass in useRelay and substituted into `title` before
    *  exposure; unopenable entries stay title-less (kind copy). */
   titleEnc?: string
-  /** dialog 条目：当前任一连接声明了 dialog.respond 时为 true（可远程答） */
+  /** dialog entries: true when any connected client declares dialog.respond (remotely answerable) */
   answerable?: boolean
   at: number
 }
@@ -58,7 +58,7 @@ function cleanEntry(raw: unknown): InboxEntry | null {
   return entry
 }
 
-/** auth_result / room_list 附带的账本快照清洗（旧 relay 无此字段 → 空数组，行为回落既有面）。 */
+/** Sanitize ledger snapshot attached to auth_result / room_list (older relay without field -> empty array, falling back to existing behavior). */
 export function parseInboxEntries(raw: unknown): InboxEntry[] {
   if (!Array.isArray(raw)) return []
   const out: InboxEntry[] = []
@@ -76,7 +76,7 @@ function sameEntry(a: InboxEntry, b: InboxEntry): boolean {
     a.answerable === b.answerable && a.at === b.at
 }
 
-/** inbox_update 增量并入：upserts 按 key 覆盖、removed 按 key 删；无实际变化时原样返回入参（引用不变）。 */
+/** Merge inbox_update delta: upserts overwrite by key, removed deletes by key; returns input verbatim if nothing changed (same ref). */
 export function applyInboxUpdate(
   entries: readonly InboxEntry[],
   upserts: readonly InboxEntry[],
@@ -97,7 +97,7 @@ export function applyInboxUpdate(
   return [...byKey.values()].sort((a, b) => a.at - b.at)
 }
 
-/** turn 条目 → 追踪器种子：账本只补追踪器空缺（先到为准在 seedRoomTurnEnds 里裁决）。 */
+/** turn entries -> tracker seeds: ledger fills tracker gaps only (first-arrival wins is resolved in seedRoomTurnEnds). */
 export function inboxTurnSeedsOf(entries: readonly InboxEntry[]): RoomTurnSeed[] {
   const seeds: RoomTurnSeed[] = []
   for (const entry of entries) {
@@ -108,7 +108,7 @@ export function inboxTurnSeedsOf(entries: readonly InboxEntry[]): RoomTurnSeed[]
   return seeds
 }
 
-/** dialog 条目的 dialogId（key 形如 dialog:<roomId>:<dialogId>，取最后一段）；非 dialog 条目返回 null。 */
+/** dialogId of a dialog entry (key form dialog:<roomId>:<dialogId>, last segment); returns null for non-dialog entries. */
 export function inboxDialogIdOf(entry: InboxEntry): string | null {
   if (entry.subkind !== "dialog") return null
   return entry.key.startsWith("dialog:") ? entry.key.slice(entry.key.lastIndexOf(":") + 1) : null

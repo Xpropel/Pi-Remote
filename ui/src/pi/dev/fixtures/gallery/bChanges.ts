@@ -1,5 +1,6 @@
 /**
- * r-s1 会话的编辑记录与由它推出的数字：流内 diff 卡、改动视图、tray"改动 +N −M"、git diff --stat 的输出都从这里算。
+ * Edit records for session r-s1 and numbers derived from them: inline diff cards, changes view,
+ * tray "Changes +N −M", and git diff --stat output are all computed from here.
  */
 import {
   CONVERSATION_PATCH,
@@ -15,12 +16,12 @@ import { contentToRows, hunksToRows, parsePatch, unifiedPatch } from "@/componen
 import type { DiffRow } from "@/components/kit"
 import type { PiEditRecord } from "@/components/pi/shared/types"
 
-/** 第一次编辑（更早的回合）：加 focused 判定 */
+/** First edit (earlier turn): add focused check */
 export const EDIT_VIEWPORT_1 = unifiedPatch(VIEWPORT_PATH, VIEWPORT_V0, VIEWPORT_V1)
-/** 第二次编辑（CONVO_DONE 这一回合）：收起判定改成两步 */
+/** Second edit (CONVO_DONE turn): split collapse check into two steps */
 export const EDIT_VIEWPORT_2 = unifiedPatch(VIEWPORT_PATH, VIEWPORT_V1, VIEWPORT_V2)
 
-/** 本会话的 edit / write 记录（按先后） */
+/** Edit / write records in this session (in chronological order) */
 export const EDIT_RECORDS: PiEditRecord[] = [
   { toolCallId: "toolu_01W3n8", tool: "write", path: KEYBOARD_TEST_PATH, patch: "" },
   { toolCallId: "toolu_01Kp2q", tool: "edit", path: VIEWPORT_PATH, patch: EDIT_VIEWPORT_1 },
@@ -33,13 +34,13 @@ export interface ChangedFile {
   added: number
   removed: number
   isNew: boolean
-  /** 本会话里编辑了几次 */
+  /** Number of edits made in this session */
   edits: number
-  /** 改动视图里的 unified diff（含"N 行未改动"折叠条） */
+  /** Unified diff in the changes view (including "N unchanged lines" fold rows) */
   rows: DiffRow[]
 }
 
-/** 改动视图的文件行（按路径排序；同一文件多次编辑合成一份，与 git 的口径不同：只看本会话的编辑记录） */
+/** File rows for the changes view (sorted by path; multiple edits to the same file are merged, unlike git: only considers this session's edits) */
 export const CHANGED_FILES: ChangedFile[] = (() => {
   const viewport = parsePatch(unifiedPatch(VIEWPORT_PATH, VIEWPORT_V0, VIEWPORT_V2))
   const conversation = parsePatch(CONVERSATION_PATCH)
@@ -71,7 +72,7 @@ export const CHANGES_TOTAL = CHANGED_FILES.reduce(
   { added: 0, removed: 0 },
 )
 
-/** `git diff --stat` 的输出（与上面的数字同源；会话开始时工作区是干净的） */
+/** Output of `git diff --stat` (same source as the numbers above; workspace was clean when the session started) */
 export const GIT_DIFF_STAT = (() => {
   const sorted = [...CHANGED_FILES].sort((a, b) => a.path.localeCompare(b.path))
   const w = Math.max(...sorted.map((f) => f.path.length))
@@ -85,6 +86,6 @@ export const GIT_DIFF_STAT = (() => {
   return lines.join("\n")
 })()
 
-/** read 读到的内容（v1，带不带行号由工具决定；这里给原文） */
+/** Content returned by read (v1; line numbers are added by the tool if needed; raw text here) */
 export const VIEWPORT_V1_TEXT = VIEWPORT_V1.join("\n") + "\n"
 export const VIEWPORT_V2_TEXT = VIEWPORT_V2.join("\n") + "\n"

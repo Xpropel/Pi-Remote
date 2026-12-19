@@ -1,6 +1,6 @@
 /**
- * 设置 › 关于 · 页面级样式。
- * 身份块、信息面板、动作行只消费 --st-*；面板的行高、分隔线、悬停与共享卡片保持一致。
+ * Settings > About - page styles.
+ * Identity block, info panel, and action rows consume --st-* only; row heights, dividers, and hover match shared cards.
  */
 
 .settings-about-ident {
@@ -100,7 +100,7 @@
   color: var(--st-text-3);
 }
 
-/* 面板裁掉了圆角外的内容，整行按钮的焦点环收进行内（压过 pi-theme 的外环规则）。 */
+/* Panel clips outside its border radius, so tuck full-row button focus rings inside (overriding pi-theme's outer ring). */
 [data-pi-settings][data-pi-settings-style][data-pi-theme] .settings-about-row--action:focus-visible {
   outline-offset: -2px;
 }

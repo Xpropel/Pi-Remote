@@ -1,4 +1,4 @@
-/** P11 移动框架自用图标（独立于任何变体组件；stroke 1.8、round，桌面册同源路径语义） */
+/** P11 mobile shell icons (independent of any variant components; stroke 1.8, round, matching desktop path semantics) */
 import type { SVGProps } from "react"
 
 type IconProps = SVGProps<SVGSVGElement> & { size?: number }

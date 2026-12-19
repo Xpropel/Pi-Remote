@@ -12,22 +12,22 @@ import { PiRoot } from "@/components/pi/shared"
 export const piScreen: PiScreenMeta = {
   id: "file-pane",
   area: "b",
-  title: "文件视图",
+  title: "File pane",
   states: [
-    "手动打开（B09：顶部「打开文件…」输入行）",
-    "加载中",
-    "找不到（「找不到这个文件 · ENOENT」）",
-    "截断（「只显示前 256 KB」）",
-    "二进制（「二进制文件，不能预览 · 下载」）",
-    "图片（MediaImage）",
+    "Manual open (B09: top 'Open file...' input row)",
+    "Loading",
+    "Not found ('File not found · ENOENT')",
+    "Truncated ('Showing first 256 KB only')",
+    "Binary ('Binary file cannot be previewed · Download')",
+    "Image (MediaImage)",
   ],
   notes:
-    "B09 B11 K11。从流里点 FileChip 打开 ui/src/mobile/useMobileViewport.ts（get_file 结果，内容 = 两次编辑之后的版本，与改动视图同源）。面包屑 + 「大小 · 语言」+ 下载；代码区行号浅灰、低饱和高亮、无 minimap / LSP / blame。面包屑按 kit 组合，不用 ch5/FileBreadcrumbs（它写死了大纲 / 文件内搜索 / 后退 / 前进四个钮，Pi 没有这些功能）。手机代码软换行、保留行号（推断）；手机工具行钉在顶栏下（PiPhonePage.subHeader，M-10）。文件大小按 mock 文本实际字节算。",
+    "B09 B11 K11. Opened ui/src/mobile/useMobileViewport.ts via FileChip click in stream (get_file result, post-two-edits version matching changes pane). Breadcrumbs + 'size · language' + download; code shows muted line numbers, low-saturation syntax highlight, no minimap / LSP / blame. Breadcrumbs composed from kit rather than ch5/FileBreadcrumbs (which hardcodes outline / in-file find / back / forward buttons Pi lacks). Phone soft-wraps code with line numbers (inferred); toolbar pins below top bar via PiPhonePage.subHeader (M-10). File size matches actual byte count of mock text.",
 }
 
 export default function Screen({ viewport, theme }: PiScreenProps) {
   const phone = viewport === "phone"
-  // 手机：面包屑 + 「大小 · 语言」钉在顶栏下（PiPhonePage.subHeader，M-10），pane 不再自带
+  // Phone: breadcrumbs + 'size · language' pinned under top bar (PiPhonePage.subHeader, M-10); pane omits its own toolbar
   const pane = <PiFilePane file={FILE_RESULT} variant={phone ? "phone" : "desktop"} toolbar={!phone} />
   return (
     <PiRoot viewport={viewport} theme={theme} keyboard={piScreen.keyboard}>

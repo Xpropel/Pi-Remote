@@ -1,7 +1,7 @@
 /**
- * fixture → 容器看到的 relay（plan P5.2）。fixture 只写 relay 的原始字段；useRelay 在内部 memo 里派生的字段
- * 照 useRelay.ts 的同一口径（第 3440–3482 行附近）用真实函数补齐，免得每份 fixture 手抄一份算好的值。
- * LiveRoute（P5）用 makeFakeRelay(liveRelayOf(fixture))。node --test 直接加载：相对导入带 .ts 扩展名。
+ * fixture -> relay as seen by containers (plan P5.2). Fixtures only specify raw relay fields; fields derived inside useRelay's memo
+ * are populated via real functions matching useRelay.ts (around lines 3440–3482), so fixtures don't duplicate computed values.
+ * LiveRoute (P5) calls makeFakeRelay(liveRelayOf(fixture)). Loaded directly by node --test: relative imports carry .ts extensions.
  */
 import { deriveComposer } from "../../../chat/composerMachine.ts"
 import { composerFactsOf } from "../../../relay/composerFacts.ts"
@@ -10,15 +10,15 @@ import { lazyRoomFromRow, withLazyRoom } from "../../../relay/lazySession.ts"
 import type { PiLiveFixture, Relay } from "./types.ts"
 
 export type LiveRelayOptions = {
-  /** 手机：deriveComposer 的占位不出现键名（useComposerMobile 的结果） */
+  /** Mobile: omit key names from deriveComposer placeholders (matches useComposerMobile output) */
   mobile?: boolean
 }
 
 /**
- * 补齐的字段：selectedDevice、listedSessions、pendingStart、rooms（并入未载入会话的合成房间）、composer、retryReady、
- * outbox（fixture.outbox → relay.outbox 的 OutboxEntry 形状）。
- * fixture 自己写了的派生字段不覆盖（只有确实要钉住某个值的屏才这么做，并在 note 里说明）。
- * useRelay 内部的 sendingSend / failurePulse / lastFailure 不在 Relay 上，fixture 表达不了，按 false / null 算。
+ * Derived fields populated: selectedDevice, listedSessions, pendingStart, rooms (merging the synthetic room for an unloaded session), composer, retryReady,
+ * outbox (fixture.outbox -> OutboxEntry shape on relay.outbox).
+ * Derived fields explicitly provided by the fixture are not overwritten (only screens that intentionally pin a value do this, documented in note).
+ * useRelay's internal sendingSend / failurePulse / lastFailure aren't on Relay and can't be expressed by fixtures, so they default to false / null.
  */
 export function liveRelayOf(fixture: PiLiveFixture, options: LiveRelayOptions = {}): Partial<Relay> {
   const raw = fixture.relay
@@ -36,7 +36,7 @@ export function liveRelayOf(fixture: PiLiveFixture, options: LiveRelayOptions = 
   const deviceMode = raw.deviceMode ?? false
   const pendingImages = raw.pendingImages ?? []
   const pendingFiles = raw.pendingFiles ?? []
-  // 和 useRelay 同一个口径（relay/composerFacts.ts，P5 c 线）：sendingSend / failurePulse / lastFailure 不在 Relay 上，按 false / null 算
+  // Same contract as useRelay (relay/composerFacts.ts, P5 lane c): sendingSend / failurePulse / lastFailure aren't on Relay, treated as false / null
   const composer = deriveComposer({
     ...composerFactsOf({
       draft: raw.draft ?? "",
@@ -58,7 +58,7 @@ export function liveRelayOf(fixture: PiLiveFixture, options: LiveRelayOptions = 
     mobile: options.mobile ?? false,
   })
   const retryReady = authed && online && !!roomId && !lazySession && !raw.lazySend && (!deviceMode || !!selectedDevice?.online)
-  // P5.6 合并后 relay 自己带 outbox（当前会话的 OutboxEntry）：fixture.outbox 补成同样的形状，容器只读 relay.outbox（p5-base）
+  // After P5.6 merge, relay carries outbox directly (OutboxEntry list for the current session): map fixture.outbox to the same shape so containers only read relay.outbox (p5-base)
   const outbox = (fixture.outbox ?? []).map((item) => ({ ...item, dedupeKey: `fixture-${item.cid}`, roomId, at: fixture.now }))
   return {
     selectedDevice,

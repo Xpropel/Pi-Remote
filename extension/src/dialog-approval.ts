@@ -3,21 +3,20 @@ import * as path from "node:path";
 import * as os from "node:os";
 import { PROTOCOL } from "./constants";
 
-/* ---------------- 对话框观察（O1：dialog_open/close、ext_status、ext_notify） ----------------
- * 机制（pi 源码查实，审查 TUI 章 §三 N2）：全部扩展共用同一个 uiContext 对象，
- * ctx.ui 是返回它的 getter，方法在调用时按属性查找——把该对象上的 dialog 与
- * fire-and-forget 方法 wrap 一层（捕获入参 → 原样透传原方法），即可被动观测。
- * 这依赖 pi 的实现细节而非文档 API，因此三件纪律是硬验收（定版说明第一部分 §1）：
- *  ①自检：ui_prompt_start 到达而 tap 未捕获到对应调用 → 判失效、回退信号模式（UI 只剩
- *    ui_prompt 等待条，即今天的行为）、Host 诊断 tap 字段可见；
- *  ②fail-open：捕获逻辑全包 try，绝不影响原方法的调用、返回值与抛出；
- *  ③本机零感知：不延迟、不改返回值、不改本机任何呈现。
- * wrap 只做一次并打标记（TAP_TAG）：模块重求值/换会话时新 Bridge 通过 tapSink 接管
- * 已 wrap 的方法，不叠第二层。宿主重设 context（ui 对象换了）时在 ui_prompt_start
- * 的自检路径里自愈重装。
- * 截断口径全部取 PROTOCOL.limits（协议登记值），不在代码里另立数字。 */
+/* ---------------- Dialog observation (O1: dialog_open/close, ext_status, ext_notify) ----------------
+ * Mechanism (verified in pi source, TUI review §3 N2): all extensions share the same uiContext object,
+ * ctx.ui is a getter returning it, and methods are resolved by property lookup at call time. Wrapping
+ * dialog and fire-and-forget methods on that object (capture args -> pass through) allows passive observation.
+ * Because this relies on pi internals rather than documented APIs, three rules are mandatory:
+ *  1) Self-check: if ui_prompt_start arrives without a tap capture, mark tap degraded and fall back to signal
+ *     mode (UI shows only the ui_prompt waiting bar); expose tap status in host diagnostics.
+ *  2) Fail-open: all capture logic is wrapped in try/catch and never affects calls, return values, or throws.
+ *  3) Zero local impact: no delay, no altered return values, no changes to local rendering.
+ * Wrap once and mark with TAP_TAG: on module reload or session switch, the new Bridge takes over via tapSink
+ * without double-wrapping. If the host swaps the ui object, self-check reinstalls the tap.
+ * All truncation limits come from PROTOCOL.limits rather than hardcoded numbers. */
 
-/** tap 出口：永远指向当前活跃的 Bridge。已 wrap 方法的闭包只认它，不绑旧实例。 */
+/** Tap sink: always points to the currently active Bridge. Wrapped method closures never pin old instances. */
 export const tapSink: { bridge: any } = { bridge: null };
 
 export const TAP_TAG = "__piRemoteTapV1";
@@ -28,7 +27,7 @@ export function dialogText(value: any, max: number): string | undefined {
   return typeof value === "string" ? value.slice(0, max) : undefined;
 }
 
-/** select 选项封顶：最多 dialogOptionsMax 项、每项 dialogOptionChars 字；被截时带 optionsTotal 总数。 */
+/** Cap select options: at most dialogOptionsMax items, each dialogOptionChars chars; includes optionsTotal when truncated. */
 export function capDialogOptions(value: any): { options: string[]; optionsTotal?: number } {
   if (!Array.isArray(value)) return { options: [] };
   const all = value.map((v) => String(v ?? "").slice(0, PROTOCOL.limits.dialogOptionChars));
@@ -37,7 +36,7 @@ export function capDialogOptions(value: any): { options: string[]; optionsTotal?
   return out;
 }
 
-/** 四种 dialog 的入参 → dialog_open 帧（观察形态）。字段口径见 protocol/v4.json 的 dialog.observe。 */
+/** Convert dialog args -> dialog_open frame (observation form). Field rules: protocol/v4.json dialog.observe. */
 export function buildDialogOpen(kind: string, args: any[], dialogId: string, startedAt: number): any {
   const ev: any = { type: "dialog_open", dialogId, kind, startedAt };
   const title = dialogText(args[0], PROTOCOL.limits.dialogTitleMax);
@@ -66,8 +65,8 @@ export function buildDialogOpen(kind: string, args: any[], dialogId: string, sta
     }
   }
   if (kind === "multiselect") {
-    // 多选的选择数区间随帧下发（卡面计数与确认按钮可用性靠它）：组帧时按选项数钳制一遍，
-    // 与桥侧裁决（dialogAnswerValue）同口径，消费端不必再猜缺省值
+    // Send the selection count range on the frame (used for UI counter and confirm button state),
+    // clamped identically to bridge-side validation (dialogAnswerValue) so clients need not guess defaults.
     const range = multiSelectRange(Array.isArray(args[1]) ? args[1].length : 0, args[2]?.minSelect, args[2]?.maxSelect);
     ev.minSelect = range.min;
     ev.maxSelect = range.max;
@@ -84,32 +83,32 @@ export function buildDialogOpen(kind: string, args: any[], dialogId: string, sta
   return ev;
 }
 
-/* ---------------- G1 ask_user 工具 / G2 工具审批门（design-ask-cards.md §3/§4） ----------------
- * 两者都是 dialog 的「生产者」：只调 ctx.ui 四种原生 dialog，全部流量走既有 tap 管道
- * （O1 观察 / O2 接管 / fail-open），本节不新增任何帧、不改协议。
- * G3 多选（§5 路线 B）是唯一例外：pi 无多选 dialog，ask_user 的 multi 形态由桥直接向
- * dialog 子系统登记 kind=multiselect 的持留 dialog（协议增量只有 dialog.multiselect
- * 一个 cap + dialog_answer 的 values 字段），本机兜底仍只用既有 confirm 拼装。
+/* ---------------- G1 ask_user tool / G2 tool approval gate (design-ask-cards.md §3/§4) ----------------
+ * Both produce dialogs by calling the four native ctx.ui methods, so traffic flows through the existing tap
+ * pipeline (O1 observe / O2 takeover / fail-open) with no extra protocol frames.
+ * G3 multi-select (§5 route B) is the single exception: pi has no native multi-select dialog, so ask_user's
+ * multi mode registers a held kind=multiselect dialog directly on the bridge (protocol addition: dialog.multiselect
+ * cap + dialog_answer.values); local fallback composes sequential confirm prompts.
  * Switch defaults: ask_user ON (2026-10-30 ruling; PI_REMOTE_ASK_USER=0 opts
  * out), approval gate OFF (PI_REMOTE_APPROVAL_GATE=1 opts in). State lives in
  * bridge memory only (same discipline as dialogRemoteAnswer; a restart
  * returns to these defaults) and changes at runtime via ask_user_switch /
  * approval_gate_switch frames.
- * 审批门是本节唯一的 fail-closed 点：需要问而问不到（超时/取消/拒绝/无 UI）一律 block，
- * 那是审批语义本身（§7），其余路径维持 fail-open 红线。 */
+ * The approval gate is the only fail-closed point here: if approval cannot be obtained
+ * (timeout/cancel/deny/no UI), block the call (§7). Other paths remain fail-open. */
 
 export const ASK_USER_TOOL_NAME = "ask_user";
 
-export const ASK_FREE_TEXT_SENTINEL = "其他（自己输入）…";
+export const ASK_FREE_TEXT_SENTINEL = "Other (type your own)...";
 
-export const ASK_UNANSWERED_TEXT = "用户未作答（取消或超时）。请自行做出合理假设继续，并在回复中声明该假设。";
+export const ASK_UNANSWERED_TEXT = "The user did not answer (cancelled or timed out). Make a reasonable assumption to continue and state that assumption in your reply.";
 
-// Stable wire values: local labels are English, answers keep these protocol IDs.
-export const APPROVAL_CHOICE_ONCE = "允许一次";
+// Pure English wire protocol IDs (no legacy Chinese compatibility).
+export const APPROVAL_CHOICE_ONCE = "Allow once";
 
-export const APPROVAL_CHOICE_SESSION = "本会话都允许";
+export const APPROVAL_CHOICE_SESSION = "Allow for this session";
 
-export const APPROVAL_CHOICE_DENY = "拒绝";
+export const APPROVAL_CHOICE_DENY = "Deny";
 
 export const APPROVAL_GATE_TIERS = ["high-risk", "all-non-readonly", "list"];
 
@@ -123,51 +122,50 @@ export const APPROVAL_WORKSPACE_WRITE_TOOLS = new Set(["edit", "edit_file", "wri
 
 const APPROVAL_COMPOUND_SHELL_RE = /(?:&&|\|\||[;|`<>]|\$\(|&)/;
 
-/** ask_user 的参数 schema（手写 JSON Schema，与本文件零依赖口径一致；pi 按 TypeBox 结构校验）。 */
+/** JSON Schema for ask_user parameters (handwritten to stay zero-dependency; pi validates against TypeBox shape). */
 export const ASK_USER_PARAMETERS: any = {
   type: "object",
   properties: {
-    question: { type: "string", description: "要问用户的问题（一句话，建议 ≤120 字，会原样显示为对话框标题）" },
-    options: { type: "array", items: { type: "string" }, description: "可选项（2-20 项，每项 ≤80 字）。给出 options 即单选提问；不给则为自由文本提问" },
-    recommended: { type: "number", description: "推荐项下标（0 起）。只加「（推荐）」标记，不预选" },
-    allowFreeText: { type: "boolean", description: "单选时是否在末尾加「其他（自己输入）…」供用户自己输入（默认 true）" },
-    multi: { type: "boolean", description: "true 时 options 为多选提问（可勾选多项后统一提交）。与 kind:\"confirm\" 互斥；多选不支持「其他（自己输入）…」自由项" },
-    minSelect: { type: "number", description: "多选最少选几项（缺省 1；传 0 表示可以一项都不选）" },
-    maxSelect: { type: "number", description: "多选最多选几项（缺省为选项总数）" },
-    kind: { type: "string", enum: ["confirm"], description: "传 \"confirm\" 时为二元确认提问（忽略 options），detail 作为确认说明" },
-    detail: { type: "string", description: "confirm 提问的说明文本" },
-    placeholder: { type: "string", description: "自由文本输入框的占位提示" },
-    timeoutSec: { type: "number", description: "等待作答的超时秒数（10-600）。复杂问题可给更长；缺省走 120 秒兜底" },
+    question: { type: "string", description: "The question to ask the user (single sentence, ideally <= 120 chars; shown verbatim as the dialog title)" },
+    options: { type: "array", items: { type: "string" }, description: "Selectable options (2-20 items, each <= 80 chars). Provide options for choice questions; omit for free-text input" },
+    recommended: { type: "number", description: "0-based index of the recommended option. Adds the \" (Recommended)\" suffix without pre-selecting" },
+    allowFreeText: { type: "boolean", description: "For single-select, append \"Other (type your own)...\" for custom input (default true)" },
+    multi: { type: "boolean", description: "When true, options render as a multi-select question (pick multiple items and submit together). Mutually exclusive with kind:\"confirm\"; free-text option is not supported in multi-select" },
+    minSelect: { type: "number", description: "Minimum selections required in multi-select (default 1; pass 0 to allow selecting none)" },
+    maxSelect: { type: "number", description: "Maximum selections allowed in multi-select (default: number of options)" },
+    kind: { type: "string", enum: ["confirm"], description: "Pass \"confirm\" for a binary confirmation prompt (ignores options); detail serves as the description" },
+    detail: { type: "string", description: "Description text for kind:\"confirm\" prompts" },
+    placeholder: { type: "string", description: "Placeholder text for free-text input" },
+    timeoutSec: { type: "number", description: "Response timeout in seconds (10-600). Use longer values for complex questions; defaults to 120 seconds" },
   },
   required: ["question"],
 };
 
-/** timeoutSec → dialog 的 opts.timeout（毫秒）：钳制 10-600 秒，非法/缺省回 undefined（走协议兜底）。 */
+/** timeoutSec -> dialog opts.timeout (ms): clamped to 10-600s; invalid/omitted returns undefined (uses protocol default). */
 export function askTimeoutMs(timeoutSec: any): number | undefined {
   if (typeof timeoutSec !== "number" || !Number.isFinite(timeoutSec)) return undefined;
   return Math.min(600, Math.max(10, Math.round(timeoutSec))) * 1000;
 }
 
-/** options 校验（§3.1）：超限直接拒绝让模型改问法，不静默截断——截断选项会改变语义。 */
+/** Validate options (§3.1): reject out-of-range inputs so the model rephrases instead of silently truncating semantics. */
 export function validateAskOptions(options: any): { ok: true; options: string[] } | { ok: false; error: string } {
   const max = PROTOCOL.limits.dialogOptionsMax;
   const chars = PROTOCOL.limits.dialogOptionChars;
-  if (!Array.isArray(options)) return { ok: false, error: "ask_user 的 options 必须是字符串数组。请重新提问。" };
-  if (options.length < 2) return { ok: false, error: `ask_user 的 options 至少需要 2 项（当前 ${options.length} 项）。请补足选项，或改用自由文本提问（不传 options）。` };
-  if (options.length > max) return { ok: false, error: `ask_user 的 options 最多 ${max} 项（当前 ${options.length} 项）。请精简选项后重新提问。` };
+  if (!Array.isArray(options)) return { ok: false, error: "ask_user options must be an array of strings. Please ask again." };
+  if (options.length < 2) return { ok: false, error: `ask_user options require at least 2 items (got ${options.length}). Add more options or omit options for free-text input.` };
+  if (options.length > max) return { ok: false, error: `ask_user options allow at most ${max} items (got ${options.length}). Trim the options and ask again.` };
   const out: string[] = [];
   for (const o of options) {
-    if (typeof o !== "string" || !o) return { ok: false, error: "ask_user 的 options 必须是非空字符串数组。请重新提问。" };
-    if (o.length > chars) return { ok: false, error: `ask_user 的选项「${o.slice(0, 20)}…」超过 ${chars} 字上限。请缩短选项文案后重新提问。` };
+    if (typeof o !== "string" || !o) return { ok: false, error: "ask_user options must be an array of non-empty strings. Please ask again." };
+    if (o.length > chars) return { ok: false, error: `ask_user option "${o.slice(0, 20)}..." exceeds the ${chars}-char limit. Shorten the option text and ask again.` };
     out.push(o);
   }
   return { ok: true, options: out };
 }
 
-/** 展示用选项组装：推荐项加「（推荐）」标记（只标记不预选，§3.1）；末尾按需加哨兵自由项。
- *  标记后总长不许超 dialogOptionChars——超了先截正文再加标记，否则远程帧截断会让
- *  应答值与原始选项对不上（dialogAnswerValue 按原文校验）。选项已满 dialogOptionsMax 时
- *  不再加哨兵（帧里放不下，远程端看不见）。 */
+/** Build display options: append " (Recommended)" to the recommended item (marked only, never pre-selected) and optionally
+ *  append the free-text sentinel. Total length must not exceed dialogOptionChars (truncate base text before appending marker
+ *  so remote frames do not mismatch dialogAnswerValue). Do not append the sentinel when options are already at dialogOptionsMax. */
 export function prepareAskOptions(options: string[], recommended: number, allowFreeText: boolean): { display: string[]; recAt: number; sentinelAt: number } {
   const max = PROTOCOL.limits.dialogOptionsMax;
   const chars = PROTOCOL.limits.dialogOptionChars;
@@ -175,7 +173,7 @@ export function prepareAskOptions(options: string[], recommended: number, allowF
   let recAt = -1;
   if (Number.isInteger(recommended) && recommended >= 0 && recommended < display.length) {
     recAt = recommended;
-    const marker = "（推荐）";
+    const marker = " (Recommended)";
     const base = display[recAt];
     display[recAt] = (base.length + marker.length > chars ? base.slice(0, Math.max(0, chars - marker.length)) : base) + marker;
   }
@@ -348,8 +346,8 @@ export function askSelectComponentFactory(title: string, display: string[], opts
     }
     if (timeoutMs) {
       timer = setTimeout(() => settle(undefined), timeoutMs);
-      // 不 unref：超时一到就要 settle 掉宿主弹窗，unref 会让进程在定时器触发前退出。
-      // 倒计时 tick 只是重绘，仍然可以 unref。
+      // Do not unref: the timeout must settle the host dialog; unref would let the process exit before it fires.
+      // The countdown tick only triggers redraws and can remain unref'd.
       // Keep the countdown in the title roughly current.
       tick = setInterval(() => { try { if (tui && typeof tui.requestRender === "function") tui.requestRender(); } catch {} }, 1000);
       if (tick && typeof tick.unref === "function") tick.unref();
@@ -396,8 +394,8 @@ export function askSelectComponentFactory(title: string, display: string[], opts
   };
 }
 
-/** 多选的选择数区间（§5）：minSelect 缺省 1、maxSelect 缺省选项总数；两者钳进
- *  [0, 选项数] 且 min ≤ max。组帧（buildDialogOpen）、桥侧裁决、本机兜底共用同一口径。 */
+/** Multi-select selection count range (§5): minSelect defaults to 1, maxSelect defaults to optionCount;
+ *  both clamp into [0, optionCount] with min <= max. Shared by buildDialogOpen, bridge validation, and local fallback. */
 export function multiSelectRange(optionCount: number, minSelect?: any, maxSelect?: any): { min: number; max: number } {
   const total = Number.isFinite(optionCount) && optionCount > 0 ? Math.floor(optionCount) : 0;
   let min = Number.isInteger(minSelect) ? minSelect : 1;
@@ -407,9 +405,9 @@ export function multiSelectRange(optionCount: number, minSelect?: any, maxSelect
   return { min, max };
 }
 
-/** 多选应答校验（§5）：values 必须为字符串数组；不在选项表内的伪造值过滤掉、重复值去重
- *  （按提交顺序保留）；过滤后的项数不满足 [min, max] 回 { ok:false }——桥侧据此回
- *  bad_args 且不落定（卡留在原地改选重交），本机兜底产出同理按未作答收口。 */
+/** Validate multi-select response (§5): values must be a string array; unknown entries are dropped and duplicates
+ *  deduplicated (preserving submission order). Returns { ok: false } if the filtered count is outside [min, max],
+ *  causing the bridge to reply bad_args without settling the dialog. */
 export function validateMultiValues(options: string[], values: any, min: number, max: number): { ok: true; values: string[] } | { ok: false } {
   if (!Array.isArray(values)) return { ok: false };
   const allowed = new Set(options);
@@ -425,15 +423,15 @@ export function validateMultiValues(options: string[], values: any, min: number,
 }
 
 export function askResultOk(answer: string, kind: string): any {
-  return { content: [{ type: "text", text: `用户回答：${answer}` }], details: { answer, cancelled: false, kind } };
+  return { content: [{ type: "text", text: `User answered: ${answer}` }], details: { answer, cancelled: false, kind } };
 }
 
-/** 多选的规范结果（§3.3 的多选形态）：content 为顿号连接的全文，details 同时带
- *  answers 数组（逐项）与 answer 连接串（与单值形态同名字段，方便渲染/重建共用）。 */
+/** Canonical multi-select result (§3.3): content joins answers with ", "; details carries both
+ *  answers (array) and answer (joined string, matching single-value results for shared renderers). */
 export function askResultMultiOk(answers: string[]): any {
-  const joined = answers.join("、");
+  const joined = answers.join(", ");
   return {
-    content: [{ type: "text", text: answers.length ? `用户回答：${joined}` : "用户回答：（未选择任何项）" }],
+    content: [{ type: "text", text: answers.length ? `User answered: ${joined}` : "User answered: (no options selected)" }],
     details: { answer: joined, answers, cancelled: false, kind: "multiselect" },
   };
 }
@@ -448,7 +446,7 @@ export function askResultError(message: string): any {
   return { content: [{ type: "text", text: message }], details: { cancelled: false, error: true }, isError: true };
 }
 
-/** 判断单条 bash 命令是否命中免审名单。包含换行或复合/重定向/子壳元字符的命令一律拒绝免审。 */
+/** Check whether a single bash command matches the auto-allow list. Commands with newlines or compound/redirection/subshell metacharacters are rejected. */
 export function approvalCommandMatchesAllowlist(command: string, allowlist: readonly string[]): boolean {
   if (typeof command !== "string" || !Array.isArray(allowlist) || allowlist.length === 0) return false;
   const trimmedEnd = command.replace(/[\r\n]+$/, "");
@@ -471,8 +469,9 @@ export function approvalCommandMatchesAllowlist(command: string, allowlist: read
   return false;
 }
 
-/** 解析真实路径（含尚未创建的子路径与悬空符号链接）：逐级上溯到最近存在的祖先并解开符号链接，
- *  防止工作区内符号链接指向 /etc 或 ~/.ssh 等越界位置绕过 workspace 边界检查。符号链接循环返回 null（fail-closed）。 */
+/** Resolve a real path (including non-existent child segments and dangling symlinks): walk up to the nearest existing
+ *  ancestor and expand symlinks so workspace symlinks pointing at /etc or ~/.ssh cannot bypass boundary checks.
+ *  Returns null on symlink loops (fail-closed). */
 function resolveRealOrAncestor(p: string, maxLinks = 40): string | null {
   let cur = path.resolve(p);
   let remaining = maxLinks;
@@ -508,7 +507,7 @@ function resolveRealOrAncestor(p: string, maxLinks = 40): string | null {
   return null;
 }
 
-/** 判断目标路径是否落在工作区根目录内（展开 ~ 并解析真实路径与符号链接，准确识别越界写入）。 */
+/** Check whether targetPath stays inside rootDir (expands ~ and resolves symlinks to catch out-of-bounds writes). */
 export function approvalPathWithinRoot(targetPath: string, rootDir: string): boolean {
   if (typeof targetPath !== "string" || typeof rootDir !== "string") return false;
   const raw = targetPath.trim();
@@ -526,9 +525,9 @@ export function approvalPathWithinRoot(targetPath: string, rootDir: string): boo
   return rel === "" || (!rel.startsWith("..") && !path.isAbsolute(rel));
 }
 
-/** 审批门策略判定（§4.2 三档）：返回 true = 需要弹窗确认。
- *  high-risk（建议默认）：destructive 问；readOnly 放行；hints 缺失/未知按「非只读、可能破坏」问。
- *  all-non-readonly：非 readOnly 一律问。list：名单命中才问，hints 不参与。 */
+/** Approval gate policy (§4.2): returns true if confirmation is required.
+ *  high-risk (default): prompt on destructive or unknown hints; allow readOnly.
+ *  all-non-readonly: prompt on everything except readOnly. list: prompt only for names in list (ignores hints). */
 export function approvalGateDecision(tier: string, toolName: string, annotations: any, list: string[]): boolean {
   if (tier === "list") return Array.isArray(list) && list.includes(toolName);
   const readOnly = !!annotations && annotations.readOnlyHint === true;
@@ -539,7 +538,7 @@ export function approvalGateDecision(tier: string, toolName: string, annotations
   return true;
 }
 
-/** 审批卡入参摘要（§4.3，只供人看、不回模型）：bash 取命令首行，write/edit 取路径，其余 JSON 截断。 */
+/** Summary of tool input for the approval card (§4.3, human-facing only): bash/powershell command, write/edit path, or truncated JSON. */
 export function approvalSummary(toolName: string, input: any): string {
   const max = PROTOCOL.limits.dialogTextMax;
   try {
@@ -574,9 +573,9 @@ export function approvalBlockReason(picked: any, settleReason: string): string {
   return "Pi-Remote approval gate: confirmation was not completed (cancelled or interrupted). This tool call was blocked.";
 }
 
-/** dialog 方法的 wrap：O2 接管判定 → 命中则桥持 promise 等远程裁决；否则 O1 观察路径
- * （捕获 → 原样透传 → settle 时发 dialog_close，原 promise 本体返回，不换对象）。
- * 接管判定全包 try：任何异常都落回透传（fail-open 红线，定版说明第一部分 §2）。 */
+/** Wrap a dialog method: check O2 takeover first (hold promise awaiting remote decision); otherwise run O1 observation
+ *  (capture -> pass through -> emit dialog_close on settle, returning the original promise unchanged).
+ *  Takeover checks are wrapped in try/catch and fall back to pass-through (fail-open). */
 export function makeDialogMethod(ui: any, orig: any, kind: string): any {
   const wrapped: any = function (...args: any[]) {
     const bridge = tapSink.bridge;
@@ -611,7 +610,7 @@ export function makeDialogMethod(ui: any, orig: any, kind: string): any {
   return wrapped;
 }
 
-/** fire-and-forget 方法的 wrap：先捕获、再原样透传，返回值不动。 */
+/** Wrap a fire-and-forget UI method: capture args first, then pass through unchanged. */
 export function makeObserveMethod(ui: any, orig: any, name: string): any {
   const wrapped: any = function (...args: any[]) {
     try { if (tapSink.bridge) tapSink.bridge.noteUiObserve(name, args); } catch {}

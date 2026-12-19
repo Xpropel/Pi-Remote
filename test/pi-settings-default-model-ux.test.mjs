@@ -296,7 +296,7 @@ test("Mobile modelChoicesOf, modelGroupsOf, and availableModelCountOf prefer ava
 test("ConfigModals defaults new provider API to openai-completions and PiModelMenu exposes configure entry", () => {
   const configModalsSrc = read("ui/src/pi/settings/ConfigModals.tsx")
   assert.match(configModalsSrc, /"openai-completions"/)
-  assert.match(configModalsSrc, /自动\s*\/\s*默认（仅内置供应商适用）/)
+  assert.match(configModalsSrc, /Auto\s*\/\s*Default \(for built-in providers only\)/)
 
   const modelMenuSrc = read("ui/src/components/pi/composer/PiModelMenu.tsx")
   assert.match(modelMenuSrc, /data-cw-id="pi-model-configure"/)

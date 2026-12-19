@@ -72,35 +72,36 @@ import {
 } from "./cShared"
 import { TaskPanelContainer } from "./TaskPanelContainer"
 import { openPiDialog, PI_UI_IDS, type PiContainerProps, type PiSessionExtras, type Relay } from "./types"
+import { t, tpl } from "../../i18n/index.ts"
 
 /**
- * composer（plan §7.3 composer-keyboard / slash-menu / mention-menu / attach-menu / model-menu / queue-panel、P5.5，c 线）。
- * 数据：draft / setDraft、composer（deriveComposer 经 useComposerUi，不改）、pendingImages / pendingFiles、sendText、abort、model / thinkingLevel…
- * - 黑圆钮、只读、菜单开关：PiComposerDock 内部按 composerBlockOf(state, ui.blockedBy) 算；占位与原因：composerReasonOf（经 model/composerView.ts，D14）。
- * - tray：trayItemsOf({ …, outbox: relay.outbox, linkOk, deviceOnline })；排队面板 queueSectionsOf(remoteQueue, localQueue, relay.outbox, linkOk, deviceOnline)。
- * - status.extra = extStatus.statuses（最多 2 段、每段 24 字，状态行截）；status.context 只在 trusted 且 ≥ 70% 时出预警环（状态行判断）。
- * 跨线（R2/p5-lanes.md §2）：approval 槽放 b 的 ApprovalContainer（没卡时它不画，dock 的外框 empty:hidden）；
- * panel 槽在 ui.menu?.id === PI_UI_IDS.tasks 时放 b 的 TaskPanelContainer；"回到底部"用 b 的 useTranscriptStick()；
- * extras（a 给）：statusTrailing → dock 的 statusTrailing，statusCopy → status.copy。
- * 静态态（#/live 截图）：PiMenu / 输入框里的菜单不画，按画廊屏的摆法由这里静态画出来（p4-lanes §1.3）。
+ * composer (plan §7.3 composer-keyboard / slash-menu / mention-menu / attach-menu / model-menu / queue-panel, P5.5, lane c).
+ * Data: draft / setDraft, composer (deriveComposer via useComposerUi, unchanged), pendingImages / pendingFiles, sendText, abort, model / thinkingLevel...
+ * - Black circle button, read-only, menu toggles: PiComposerDock computes via composerBlockOf(state, ui.blockedBy); placeholder and reason: composerReasonOf (via model/composerView.ts, D14).
+ * - tray: trayItemsOf({ ..., outbox: relay.outbox, linkOk, deviceOnline }); queue panel queueSectionsOf(remoteQueue, localQueue, relay.outbox, linkOk, deviceOnline).
+ * - status.extra = extStatus.statuses (max 2 segments, 24 chars each, truncated by status row); status.context shows warning ring only when trusted and >= 70% (in status row).
+ * Cross-lane (R2/p5-lanes.md §2): approval slot mounts lane b ApprovalContainer (renders nothing when empty, outer dock frame empty:hidden);
+ * panel slot mounts lane b TaskPanelContainer when ui.menu?.id === PI_UI_IDS.tasks; "Scroll to bottom" uses lane b useTranscriptStick();
+ * extras (from lane a): statusTrailing → dock statusTrailing, statusCopy → status.copy.
+ * Static mode (#/live screenshots): omit PiMenu / in-input menus; render statically per gallery layout (p4-lanes §1.3).
  */
 
-/* ======================= 共用的取数（id、useRelayCommand、模型数据在 ./cShared.ts） ======================= */
+/* ======================= Shared data hooks (ids, useRelayCommand, model data in ./cShared.ts) ======================= */
 
-/** get_git_branch 的 branch（扩展回包 { branch, repoRoot, detached }，G11 已对照扩展代码）；没有就是 null */
+/** branch from get_git_branch (extension returns { branch, repoRoot, detached }, verified in G11); null if absent */
 function useGitBranch(relay: Relay): string | null {
   const res = useRelayCommand(relay.runCommand, commandsReady(relay) ? "get_git_branch" : null, undefined, relay.roomId)
   const data = res.data as { branch?: unknown } | undefined
   return res.phase === "ready" && typeof data?.branch === "string" && data.branch ? data.branch : null
 }
 
-/** 本机资源命令（get_commands）：进房间取一次，失败就是空清单（/xxx 照普通文本发，不误执行） */
+/** Local resource commands (get_commands): fetched once on entering room; empty list on failure (/xxx sends as plain text) */
 function useSlashResources(relay: Relay): ResourceCommand[] {
   const res = useRelayCommand(relay.runCommand, commandsReady(relay) ? "get_commands" : null, undefined, `${relay.roomId}|${relay.selectionNonce}`)
   return useMemo(() => (res.phase === "ready" ? parseResourceCommands(res.data) : []), [res.phase, res.data])
 }
 
-/** 斜杠常用组的顺序（本机 localStorage 的使用计数；别的标签页 / 实例记账后同步） */
+/** Ordering for Frequent group in slash menu (localStorage usage counts; synced across tabs/instances) */
 function useSlashUsageOrder(): string[] {
   const [usage, setUsage] = useState(() => loadSlashUsage())
   useEffect(() => {
@@ -118,7 +119,7 @@ function useSlashUsageOrder(): string[] {
   return useMemo(() => frequentSlashNames(usage, SLASH_USAGE_MAX_ENTRIES), [usage])
 }
 
-/** 模型菜单的内容（dock 和新建会话共用）。静态态：hoverKey = ui 的 arg（截图里悬停的那一行），说明卡照画廊屏摆 */
+/** Model menu content (shared by dock and new session). Static: hoverKey = ui.arg (hovered row in screenshot), explainer matches gallery */
 export function ModelMenuContent({
   relay,
   variant,
@@ -140,7 +141,7 @@ export function ModelMenuContent({
     const row = data.rows.find((m) => m.key === key)
     if (!row) return null
     const ex = modelExplainerOf(row, modelContextWindowOf(data.raw, key))
-    // 只有费用说明的模型才出卡（design：全产品唯一的橙色只出在这里与手机行内）；费用一行用 Pi 的警告橙
+    // Only models with a cost note show the card (design: sole orange accent across product, here and inline on phone); cost line uses Pi warning orange
     if (!ex.cost) return null
     return <ModelExplainerCard data-cw-id="pi-model-explainer" explainer={ex} className={C_EXPLAINER_ORANGE} />
   }
@@ -191,7 +192,7 @@ export function ModelMenuContent({
   )
 }
 
-/** S2 超过 200ms 还没 ack：框下写"发送中…"（design §1.6） */
+/** S2 waiting > 200ms without ack: show "Sending..." below box (design §1.6) */
 function useSlowAck(active: boolean): boolean {
   const [slow, setSlow] = useState(false)
   useEffect(() => {
@@ -199,7 +200,7 @@ function useSlowAck(active: boolean): boolean {
     const timer = window.setTimeout(() => setSlow(true), PI_SLOW_ACK_MS)
     return () => {
       window.clearTimeout(timer)
-      // 下一次发送重新计时
+      // Reset timer for next send
       setSlow(false)
     }
   }, [active])
@@ -207,9 +208,9 @@ function useSlowAck(active: boolean): boolean {
 }
 
 /**
- * 桌面 ↑ / ↓ 提示词历史（design K04，PLAN §7.3 composer-keyboard；口径照旧界面 style/faces.tsx 的 ComposerBody，纯函数在 model/promptRecall.ts）。
- * 浏览状态放 ref（按键时读写，不触发重画）；换会话、历史变了（发出了新的一条）、草稿被改成别的（用户改字、斜杠命令 / 分叉回填）就退出浏览。
- * 手机不接（容器不传回调）。
+ * Desktop ↑ / ↓ prompt history (design K04, PLAN §7.3 composer-keyboard; mirrors legacy style/faces.tsx ComposerBody, pure logic in model/promptRecall.ts).
+ * Browse state lives in a ref (read/written on keydown, no re-render); exits on room change, history update (new send), or draft edit (typing, slash/fork fill).
+ * Disabled on phone (container passes no callbacks).
  */
 function usePromptRecall(relay: Relay): (key: PromptRecallKey) => boolean {
   const recall = useRef<PromptRecall>(PROMPT_RECALL_IDLE)
@@ -232,7 +233,7 @@ function usePromptRecall(relay: Relay): (key: PromptRecallKey) => boolean {
   }
 }
 
-/** 连接口径：浏览器自己断网时按"重连中"（pageLinkView，账户区和连接状态行同一个函数；tray 与原因同口径：linkOk = authed && browserOnline） */
+/** Link status: treat browser offline as "reconnecting" (pageLinkView, shared by account area and status line; linkOk = authed && browserOnline) */
 function linkOf(relay: Relay, now: number) {
   return pageLinkView(relay, now)
 }
@@ -243,7 +244,7 @@ function deviceOf(relay: Relay): { name: string; online: boolean; platform?: str
     : null
 }
 
-/** 排队面板的三段 → PiQueuePanel 的 remote / host / outbox */
+/** Three queue panel sections → PiQueuePanel remote / host / outbox */
 function queuePanelData(relay: Relay, sections: PiQueueSection[]) {
   const local = sections.find((s) => s.kind === "local")
   const host: { steering: CHostMessage[]; followUp: CHostMessage[] } = { steering: [], followUp: [] }
@@ -266,42 +267,42 @@ function queuePanelData(relay: Relay, sections: PiQueueSection[]) {
 type QueueEditing = { id: string; text: string; base: string | undefined; phase: "loading" | "ready" | "saving"; conflict?: boolean; note?: string | null }
 
 /**
- * 排队面板（桌面 tray 上方 / 手机半高 sheet 共用）的数据与动作。编辑照 chat/composer/RemoteQueueCard.tsx 的口径：
- * 被截断的条目先拉全文（拉不到就只读并说明）；保存带 baseHash（乐观并发），扩展回 queue_conflict 时保留编辑稿、
- * 写"这条刚在别处改过"，给「用我的」（拿最新指纹再存，用户明确选的覆盖）/「用新的」（换成最新全文再改）。
+ * Data and actions for queue panel (shared by desktop tray popover / phone half-sheet). Edit mirrors chat/composer/RemoteQueueCard.tsx:
+ * fetch full text for truncated items first (read-only + note if fetch fails); save sends baseHash (optimistic concurrency); on queue_conflict keep draft,
+ * show "Modified elsewhere", offer "Use mine" (overwrite with latest hash explicitly chosen by user) / "Use latest" (replace with latest text).
  */
 function useQueue(relay: Relay) {
-  // 排队"立即发送"打断 / 等工具结束：旧键 queueSend（P7 偏好迁移前一直读它，口径见 model/legacyStyle.ts）
+  // Queue "Send now" interrupt / wait-for-tool: legacy key queueSend (read until P7 pref migration, see model/legacyStyle.ts)
   const legacy = useLegacyStyle()
   const [editing, setEditing] = useState<QueueEditing | null>(null)
   const linkOk = relay.authed && relay.browserOnline
   const deviceOnline = deviceOf(relay)?.online ?? true
   const sections = queueSectionsOf(relay.remoteQueue.items, relay.queue, relay.outbox, linkOk, deviceOnline)
   const data = queuePanelData(relay, sections)
-  const fail = (error: unknown) => relay.notify(commandErrorText(error, "排队操作失败"), "bad")
+  const fail = (error: unknown) => relay.notify(commandErrorText(error, t("Queue operation failed")), "bad")
   const patch = (id: string, next: Partial<QueueEditing> | null) =>
     setEditing((cur) => (!cur || cur.id !== id ? cur : next === null ? null : { ...cur, ...next }))
   const fetchFull = (id: string) => relay.queueFetchFullText(id)
-  // "立即发送"按 id 的在飞锁（UI·perf 中-6）：连点只下发一帧，上一帧有结果（或失败）后才解锁。
+  // Per-id in-flight lock for "Send now" (UI perf M-6): rapid clicks send only one frame until previous resolves/fails.
   // F4: the in-transcript queued-bubble actions share this same lock instance.
   const sendNowLock = sharedSendNowLock
-  // 条目离开 pending（被注入 / 发了 / 失败 / 别处取消）：编辑稿已经无落点，作废并明确告知，
-  // 不让它静默消失（UI·perf 中-6：可编辑检查原来只在打开编辑器时查一次）
+  // Item left pending (injected / sent / failed / cancelled elsewhere): discard edit draft and notify explicitly,
+  // never let it silently vanish (UI perf M-6: editability was previously checked only when opening editor)
   const editingId = editing?.id ?? null
   const remoteItems = relay.remoteQueue.items
   const notify = relay.notify
   const editInvalid = editingId == null ? null : queueEditInvalidationOf(remoteItems, editingId)
   useEffect(() => {
     if (editingId == null || editInvalid == null) return
-    // 外部帧（remote_queue_state）→ 本地编辑状态：只能靠 effect 同步；提示也不能在渲染里发
+    // External frame (remote_queue_state) → local edit state: must sync in effect; avoid firing notices during render
     // eslint-disable-next-line react/set-state-in-effect
     setEditing(null)
-    notify(editInvalid === "sent" ? "这条已经发出去了，编辑稿没有保存" : "这条已经不在队列里，编辑稿没有保存", "warn")
+    notify(editInvalid === "sent" ? t("This message has already been sent; the edited draft was not saved") : t("This message is no longer in the queue; the edited draft was not saved"), "warn")
   }, [editingId, editInvalid, notify])
   const beginEdit = (id: string) => {
     const item = relay.remoteQueue.items.find((i) => i.id === id)
     if (!item || !canMutateRemoteQueueItem(item)) {
-      relay.notify("这条已经在发了，改不了", "warn")
+      relay.notify(t("This message is already being sent and can’t be edited"), "warn")
       return
     }
     if (!item.truncated) {
@@ -313,7 +314,7 @@ function useQueue(relay: Relay) {
       ({ text, textHash }) => patch(id, { text, base: textHash ?? item.textHash, phase: "ready" }),
       (error: unknown) => {
         patch(id, null)
-        relay.notify(errorCode(error) === "payload_too_large" ? "内容过长，请在电脑上看全文" : "全文拉取失败，可以再点一次编辑重试", "warn")
+        relay.notify(errorCode(error) === "payload_too_large" ? t("Content is too long. View the full text on your computer") : t("Failed to fetch the full text. Click Edit again to retry"), "warn")
       },
     )
   }
@@ -321,7 +322,7 @@ function useQueue(relay: Relay) {
     if (!editing || editing.phase !== "ready") return
     const { id, text } = editing
     if (!text.trim()) {
-      patch(id, { note: "待发消息不能为空" })
+      patch(id, { note: t("Queued message cannot be empty") })
       return
     }
     patch(id, { phase: "saving", note: null, conflict: false })
@@ -329,8 +330,8 @@ function useQueue(relay: Relay) {
       () => patch(id, null),
       (error: unknown) =>
         errorCode(error) === "queue_conflict"
-          ? patch(id, { phase: "ready", conflict: true, note: "这条刚在别处改过" })
-          : patch(id, { phase: "ready", note: commandErrorText(error, "保存失败") }),
+          ? patch(id, { phase: "ready", conflict: true, note: t("This message was just edited elsewhere") })
+          : patch(id, { phase: "ready", note: commandErrorText(error, t("Failed to save")) }),
     )
   }
   const resolve = (choice: "mine" | "theirs") => {
@@ -341,18 +342,18 @@ function useQueue(relay: Relay) {
       ({ text, textHash }) => {
         if (choice === "theirs") patch(id, { text, base: textHash, phase: "ready" })
         else {
-          // 用我的：用户看到冲突后明确选择覆盖；拿最新指纹当基线再存一次
+          // Use mine: user saw the conflict and explicitly chose to overwrite; re-save against latest hash
           setEditing((cur) => (cur && cur.id === id ? { ...cur, base: textHash, phase: "ready" } : cur))
           window.setTimeout(() => save(textHash), 0)
         }
       },
-      (error: unknown) => patch(id, { phase: "ready", note: commandErrorText(error, "拉取最新内容失败") }),
+      (error: unknown) => patch(id, { phase: "ready", note: commandErrorText(error, t("Failed to fetch the latest content")) }),
     )
   }
   return {
     ...data,
-    // 定时段（D-§3）：当前房排期清单 + 创建/取消；armed 条数计入面板计数——只剩
-    // 定时项时排队面板也要打得开（两处渲染点都以 count > 0 为门）。
+    // Schedule section (D-§3): current room schedule list + create/cancel; armed count joins panel count -- panel must open
+    // even when only scheduled items remain (both render gates check count > 0).
     schedules: relay.schedules,
     onScheduleCancel: (id: string) => {
       void relay.cancelSchedule(id).catch(fail)
@@ -373,8 +374,8 @@ function useQueue(relay: Relay) {
     onEditResolve: resolve,
     onAction: (id: string, action: "send-now" | "edit" | "cancel") => {
       if (action === "cancel") void relay.queueCancel(id).catch(fail)
-      // "立即发送"按设置里的"排队消息立即发送时"（旧键 queueSend：打断当前操作 / 等当前工具结束）。
-      // 同一 id 在飞时忽略重复点击：连点两下不再发两帧（UI·perf 中-6）
+      // "Send now" follows "When sending queued message immediately" setting (legacy queueSend: interrupt / wait for current tool).
+      // Ignore duplicate clicks while the same id is in flight (UI perf M-6)
       else if (action === "send-now") {
         if (!sendNowLock.begin(id)) return
         void relay.queueSendNow(id, legacy.queueSend === "interrupt").then(
@@ -391,8 +392,8 @@ function useQueue(relay: Relay) {
 }
 
 /**
- * 「编辑第 N 条」的请求（openQueueEdit 带来的 arg = 条目 id）：进入那一条的编辑，再把 arg 去掉——
- * 不去掉的话同一条取消后再点一次，arg 没变就进不去了。
+ * "Edit item N" request (arg = item id from openQueueEdit): enter editing for that item, then clear arg --
+ * otherwise cancelling and re-clicking the same item would not re-trigger because arg stayed unchanged.
  */
 function useQueueEditRequest(arg: string | undefined, queue: Pick<ReturnType<typeof useQueue>, "editing" | "beginEdit">, dropArg: () => void) {
   const latest = useRef({ queue, dropArg })
@@ -407,14 +408,14 @@ function useQueueEditRequest(arg: string | undefined, queue: Pick<ReturnType<typ
   }, [arg])
 }
 
-/** 草稿里没有 @ 时的候选池：同一个空数组，避免每次渲染造新引用（UI·perf 中-2） */
+/** Empty candidate pool when draft has no @: stable empty array avoids allocating a new ref per render (UI perf M-2) */
 const EMPTY_MENTION_POOL: string[] = []
 
-/* ======================= 斜杠命令的执行 ======================= */
+/* ======================= Slash command execution ======================= */
 
 const BUILTIN_ROWS = slashBuiltinRows(SLASH_BUILTINS_COPY)
 const BUILTIN_NAMES = new Set(BUILTIN_ROWS.map((r) => r.key))
-/** 选中后要打开的弹窗（G03–G18） */
+/** Dialog to open after selection (G03-G18) */
 const SLASH_DIALOG: Record<string, string> = {
   regenerate: PI_UI_IDS.regenerate,
   session: PI_UI_IDS.sessionState,
@@ -440,7 +441,7 @@ function useSlashCommands(p: PiContainerProps, resources: ResourceCommand[]) {
   }
   const execResource = async (command: ResourceCommand, arg: string | null) => {
     if (!command.executable) {
-      relay.notify(`/${command.name} 不能从网页执行${command.description ? " · " + command.description : ""}`, "bad")
+      relay.notify(tpl`/${command.name} cannot be run from the web: ${command.description ? " · " + command.description : ""}`, "bad")
       return
     }
     const text = resourceCommandText(command.name, arg)
@@ -449,9 +450,9 @@ function useSlashCommands(p: PiContainerProps, resources: ResourceCommand[]) {
       await relay.runCommand("prompt", resourceExecArgs(text, { busy: relay.busy, followUp: relay.sendMode === "follow_up" }))
       noteSlashCommandUsed(command.name)
       relay.setDraft("")
-      relay.notify(`已执行 /${command.name}`)
+      relay.notify(tpl`Executed /${command.name}`)
     } catch (error) {
-      relay.notify(commandErrorText(error, "命令执行失败"), "bad")
+      relay.notify(commandErrorText(error, t("Command execution failed")), "bad")
     }
   }
   const runRow = (row: SlashRow) => {
@@ -487,7 +488,7 @@ function useSlashCommands(p: PiContainerProps, resources: ResourceCommand[]) {
         async (data) => {
           const text = data && typeof data === "object" ? String((data as { text?: unknown }).text || "") : ""
           const copied = text ? await copyToClipboard(text) : false
-          relay.notify(copied ? "已复制上一条回答" : text ? "复制失败：浏览器不允许剪贴板（需要 HTTPS 或本机打开）" : "还没有回答可以复制", copied ? "warn" : "bad")
+          relay.notify(copied ? t("Copied the previous response") : text ? t("Copy failed: The browser doesn’t allow clipboard access (requires HTTPS or opening locally)") : t("No response to copy yet"), copied ? "warn" : "bad")
         },
         (error: unknown) => relay.notify(commandErrorText(error), "bad"),
       )
@@ -499,7 +500,7 @@ function useSlashCommands(p: PiContainerProps, resources: ResourceCommand[]) {
       openPiDialog(p, { id: dialog, arg: relay.roomId })
     }
   }
-  /** 发送前看一眼：内置斜杠命令与资源命令在这里执行，未知 /xxx 照普通消息发 */
+  /** Check before send: run built-in slash and resource commands here; send unknown /xxx as plain text */
   const trySend = (): boolean => {
     const parsed = parseSlashDetailed(relay.draft.trim())
     if (!parsed) return false
@@ -507,7 +508,7 @@ function useSlashCommands(p: PiContainerProps, resources: ResourceCommand[]) {
     if (parsed.name === "name" || parsed.name === "rename") {
       if (!arg) {
         if (!relay.roomId) {
-          relay.notify("先打开一个会话", "warn")
+          relay.notify(t("Open a session first"), "warn")
           return true
         }
         clear()
@@ -519,14 +520,14 @@ function useSlashCommands(p: PiContainerProps, resources: ResourceCommand[]) {
         () => {
           noteSlashCommandUsed("/name")
           relay.setDraft("")
-          relay.notify("已修改会话名")
+          relay.notify(t("Session name changed"))
         },
         (error: unknown) => relay.notify(commandErrorText(error), "bad"),
       )
       return true
     }
-    // design G02「/thinking 带参数直切保留」（旧界面 chat/slash.tsx 的 applyWrittenThinking / applyWrittenModel）：
-    // 写了档位 / 模型就直接切，不当成聊天消息发给模型（lane-real F-R5）
+    // design G02 "keep direct /thinking switch with argument" (legacy chat/slash.tsx applyWrittenThinking / applyWrittenModel):
+    // switch tier / model directly instead of sending as a chat message (lane-real F-R5)
     if (parsed.name === "thinking" && arg) {
       void relay.runCommand("get_available_thinking_levels").then(
         async (data) => {
@@ -534,14 +535,14 @@ function useSlashCommands(p: PiContainerProps, resources: ResourceCommand[]) {
           const level = matchThinkingLevel(levels, arg)
           if (!level) {
             const names = levels.filter((x): x is string => typeof x === "string" && x.length > 0)
-            relay.notify(names.length ? `没有这个思考级别。可选：${names.join("、")}` : "当前模型没有可选的思考级别", "bad")
+            relay.notify(names.length ? tpl`Unknown reasoning level. Options: ${names.join(t(","))}` : t("No reasoning levels available for the current model"), "bad")
             return
           }
           await relay.runCommand("set_thinking_level", { level })
           noteSlashCommandUsed("/thinking")
           relay.setDraft("")
         },
-      ).catch((error: unknown) => relay.notify(commandErrorText(error, "切换思考级别失败"), "bad"))
+      ).catch((error: unknown) => relay.notify(commandErrorText(error, t("Failed to switch reasoning level")), "bad"))
       return true
     }
     if (parsed.name === "model" && arg) {
@@ -558,12 +559,12 @@ function useSlashCommands(p: PiContainerProps, resources: ResourceCommand[]) {
           await relay.runCommand("set_model", { provider: matched.provider, modelId: matched.modelId })
           noteSlashCommandUsed("/model")
         },
-      ).catch((error: unknown) => relay.notify(commandErrorText(error, "切换模型失败"), "bad"))
+      ).catch((error: unknown) => relay.notify(commandErrorText(error, t("Failed to switch model")), "bad"))
       return true
     }
     if (parsed.name === "follow") {
       if (!arg) {
-        relay.notify("用法：/follow <补充消息>", "warn")
+        relay.notify(t("Usage: /follow <additional message>"), "warn")
         return true
       }
       const attachedFiles = [...relay.pendingFiles]
@@ -573,7 +574,7 @@ function useSlashCommands(p: PiContainerProps, resources: ResourceCommand[]) {
           noteSlashCommandUsed("/follow")
           relay.setDraft("")
           if (attachedFiles.length) relay.clearPendingFiles()
-          relay.notify("已排到这轮结束之后")
+          relay.notify(t("Queued to run after this turn ends"))
         },
         (error: unknown) => relay.notify(commandErrorText(error), "bad"),
       )
@@ -588,16 +589,16 @@ function useSlashCommands(p: PiContainerProps, resources: ResourceCommand[]) {
       }
       const prevDraft = relay.draft
       relay.setDraft("")
-      relay.notify("正在压缩上下文…")
+      relay.notify(t("Compacting context…"))
       void relay.runCommand("compact", { customInstructions: arg }).then(
         (data) => {
           noteSlashCommandUsed("/compact")
           const summary = compactionResultText(compactionNumbersOf(data))
-          relay.notify(summary || "上下文压缩完成")
+          relay.notify(summary || t("Context compaction complete"))
         },
         (error: unknown) => {
           if (!draftRef.current.trim()) relay.setDraft(prevDraft)
-          relay.notify(`压缩失败：${commandErrorText(error)}`, "bad")
+          relay.notify(tpl`Compaction failed: ${commandErrorText(error)}`, "bad")
         },
       )
       return true
@@ -621,7 +622,7 @@ function useSlashCommands(p: PiContainerProps, resources: ResourceCommand[]) {
   return { runRow, trySend }
 }
 
-/* ======================= + 菜单（图片 / 文本文件 / 命令 / 用量） ======================= */
+/* ======================= + menu (images / text files / commands / usage) ======================= */
 
 const DROP_TEXT_FILE_MAX_BYTES = 200 * 1024
 const DROP_TEXT_MIMES = new Set([
@@ -697,10 +698,10 @@ function useAttach(p: PiContainerProps) {
   const importImages = (files: readonly File[]) => {
     if (!files.length) return
     if (blockImages) {
-      relay.notify("已在「数据与隐私」中开启禁止发送图片", "warn")
+      relay.notify(t("Disabled image sending in “Data & Privacy”"), "warn")
       return
     }
-    // 压缩 / 额度 / 被拒的提示照旧界面的同一套口径（./cImages.ts；不 import chat/toolbar.tsx：它带旧界面的全局样式表）
+    // Compression / quota / rejection notices match legacy rules (./cImages.ts; do not import chat/toolbar.tsx which pulls global legacy CSS)
     void importImageFiles(relay, files)
   }
   const importFiles = (files: readonly File[]) => {
@@ -735,18 +736,18 @@ function useAttach(p: PiContainerProps) {
           }
           nextDraft = inserted.text
           relay.setDraft(nextDraft)
-          if (inserted.truncated) relay.notify(`${file.name} 太长，截掉了 ${inserted.omittedChars} 字`, "warn")
+          if (inserted.truncated) relay.notify(tpl`${file.name} is too long; truncated ${inserted.omittedChars} characters`, "warn")
         }
       })()
     }
     if (rejected > 0) {
-      relay.notify("不支持的文件类型或体积超过 200 KB", "warn")
+      relay.notify(t("Unsupported file type or file is over 200 KB"), "warn")
     }
   }
   const pick = (key: PiAttachPick) => {
     if (key === "image") {
       if (blockImages) {
-        relay.notify("已在「数据与隐私」中开启禁止发送图片", "warn")
+        relay.notify(t("Disabled image sending in “Data & Privacy”"), "warn")
         return
       }
       imageInput.current?.click()
@@ -756,7 +757,7 @@ function useAttach(p: PiContainerProps) {
         p.act.setPaletteOpen(true)
         return
       }
-      // "命令…" = 在输入框里打 /（斜杠菜单由输入内容打开）
+      // "Commands..." = type / in the input (slash menu opens from input content)
       relay.setDraft("/")
       window.setTimeout(() => document.querySelector<HTMLElement>('[data-cw-id="pi-composer-input"]')?.focus({ preventScroll: true }), 30)
     } else openPiDialog(p, { id: PI_UI_IDS.usage, arg: relay.roomId })
@@ -785,7 +786,7 @@ function useAttach(p: PiContainerProps) {
           event.currentTarget.value = ""
           if (!file) return
           if (file.size > TEXT_FILE_MAX_BYTES) {
-            relay.notify(`${file.name} 超过 64 KB，未插入`, "warn")
+            relay.notify(tpl`${file.name} exceeds 64 KB and wasn’t inserted`, "warn")
             return
           }
           void file.arrayBuffer().then((buffer) => {
@@ -800,7 +801,7 @@ function useAttach(p: PiContainerProps) {
               return
             }
             relay.setDraft(inserted.text)
-            if (inserted.truncated) relay.notify(`${file.name} 太长，截掉了 ${inserted.omittedChars} 字`, "warn")
+            if (inserted.truncated) relay.notify(tpl`${file.name} is too long; truncated ${inserted.omittedChars} characters`, "warn")
           })
         }}
       />
@@ -856,12 +857,12 @@ export function ComposerContainer(props: PiContainerProps & { extras?: PiSession
     copy: extras?.statusCopy,
     turnError,
   })
-  // 手机会话页顶栏的副标题已经写了设备名（PhoneApp → MobileNavShell 的 sessionSubtitle），框下状态行不再重复；分支照旧
+  // Phone session header subtitle already shows device name (PhoneApp → MobileNavShell sessionSubtitle); omit duplicate under box, keep branch
   const status = phone && !isStatic && view.status.device ? { ...view.status, device: undefined } : view.status
 
   /* ---------- tray ---------- */
   const items = relay.transcript.items
-  // 改动数（保留增量缓存契约；改动统计已在顶部悬浮栏中直达）
+  // Change count (keeps incremental cache contract; change stats are directly accessible in top floating bar)
   const [changesCache] = useState(createChangesCache)
   const changes = useMemo(() => changesOfSessionCached(items, changesCache), [items, changesCache])
   const liveOnline = linkOk && (device?.online ?? true)
@@ -933,7 +934,7 @@ export function ComposerContainer(props: PiContainerProps & { extras?: PiSession
       return
     }
     if (kind !== "terminal" && kind !== "changes") return
-    // 终端 / 改动：桌面开关右 pane；手机进推入页（PhoneApp 按 ui.pane 换整页）
+    // Terminal / Changes: desktop toggles right pane; phone pushes page (PhoneApp switches whole page by ui.pane)
     if (phone) act.setPane(kind)
     else act.setPane(ui.pane === kind ? null : kind)
   }
@@ -961,7 +962,7 @@ export function ComposerContainer(props: PiContainerProps & { extras?: PiSession
       />
     ) : undefined
 
-  /* ---------- 草稿、引用、图片 ---------- */
+  /* ---------- Draft, references, images ---------- */
   const draft = relay.draft
   const mentions = relay.pendingFiles.map((f) => f.path)
   const images: CImage[] = relay.pendingImages.map((img) => ({
@@ -983,19 +984,19 @@ export function ComposerContainer(props: PiContainerProps & { extras?: PiSession
   }
   const roomId = relay.roomId
 
-  // UI 低危 16：草稿落盘失败（配额满 / 存储被禁）不再彻底静默；数据层同一房间的连续失败只报一次。
+  // UI low-risk 16: draft persistence failure (quota / storage disabled) is no longer completely silent; data layer reports consecutive failures per room once.
   const notify = relay.notify
   useEffect(
     () =>
       onDraftPersistFailure((failure) => {
         if (failure.roomKey !== roomId) return
-        notify("草稿存不进浏览器（存储已满或被禁用），刷新后这段输入会丢", "warn")
+        notify(t("Couldn’t save draft in browser (storage full or disabled). This input will be lost when you refresh"), "warn")
       }),
     [roomId, notify],
   )
 
-  // UI 低危 17：草稿只存文本，待发图片刷新就丢。挂载/换房时先恢复本标签页刷新前的那一组；
-  // 恢复不了或只恢复一部分就明确说，避免用户以为图还在、裸发正文。
+  // UI low-risk 17: draft stores text only, so pending images vanish on reload. On mount/room switch restore the batch saved before reload in this tab;
+  // report explicitly if restore fails or is partial so the user does not unknowingly send bare text.
   const restoredImagesFor = useRef<string | null>(null)
   useEffect(() => {
     if (!roomId || isStatic || restoredImagesFor.current === roomId) return
@@ -1004,12 +1005,12 @@ export function ComposerContainer(props: PiContainerProps & { extras?: PiSession
     if (!saved.length || relay.pendingImages.length > 0) return
     const accepted = relay.addPendingImages(saved)
     if (accepted < saved.length) {
-      notify(`刷新前的 ${saved.length} 张待发图片只恢复了 ${accepted} 张，请重新添加其余的`, "warn")
+      notify(t("Only {1} of the {0} pending images from before refresh were restored. Please add the rest again", [saved.length, accepted]), "warn")
     }
   }, [roomId, isStatic, relay, notify])
 
-  // 图片一变就写一份会话级副本（同一标签页刷新/崩溃可恢复）；没有图就清掉，已发出的不会复活。
-  // 写失败（存储被禁）也明说，不再静默。
+  // Persist a session-scoped copy whenever images change (survives reload/crash in this tab); clear when empty so sent images never revive.
+  // Also report write failure (storage disabled) explicitly instead of staying silent.
   const imagePersistWarned = useRef(false)
   const pendingImages = relay.pendingImages
   useEffect(() => {
@@ -1024,13 +1025,13 @@ export function ComposerContainer(props: PiContainerProps & { extras?: PiSession
     }
     if (imagePersistWarned.current) return
     imagePersistWarned.current = true
-    notify("待发图片存不进浏览器（存储已满或被禁用），刷新后会丢", "warn")
+    notify(t("Couldn’t save pending images in browser (storage full or disabled). They’ll be lost when you refresh"), "warn")
   }, [roomId, isStatic, pendingImages, notify])
 
-  // 候选池 = 本会话工具入参里的路径 + 文件视图读过的文件（mention.ts，按会话分槽），合并后上限 20
-  // UI·perf 中-2：@ 候选只在草稿里真有 @ 时才扫历史（@ 菜单也只在这时可能弹出）。
-  // 否则流式期间每 50ms 都要把上万条历史从头扫一遍；草稿里没有 @ 时返回空池，菜单本来就打不开，行为不变。
-  // 会话目录里的文件用相对路径（mentionPathsIn）：菜单、句子里的 @、chip 和发出去的都是同一个写法
+  // Candidate pool = paths from session tool args + files read in file viewer (mention.ts, bucketed by room), merged and capped at 20
+  // UI perf M-2: scan history for @ candidates only when draft actually contains @ (the only time the @ menu can open).
+  // Otherwise streaming scans tens of thousands of history items every 50ms; returning empty when no @ preserves identical behavior.
+  // Files inside session cwd use relative paths (mentionPathsIn): menu, inline @, chip, and sent text all match
   const poolWanted = isStatic || draft.includes("@")
   const sessionRoom = relay.rooms.find((r) => r.id === roomId)
   const sessionLazy = relay.lazySession?.id === roomId ? relay.lazySession : null
@@ -1045,9 +1046,9 @@ export function ComposerContainer(props: PiContainerProps & { extras?: PiSession
   )
   const slashGroups: SlashGroup[] = useMemo(() => slashBrowseGroupsOf(BUILTIN_ROWS, resources, usageOrder), [resources, usageOrder])
 
-  /* ---------- 菜单（桌面锚定菜单 / 手机 sheet；手机键盘开着时 + / 模型是输入框上方的浮层） ---------- */
-  // P6.3（design §4.2 第 7 条）：手机键盘开着时 + / 模型不开 sheet（会被键盘挡住、或一打开就收掉键盘），
-  // 记在 ui.menu 里、由 PiFollowUpComposer 画成浮层；键盘收起时浮层由 composer 关掉，再点就是 sheet
+  /* ---------- Menus (desktop anchored menu / phone sheet; when phone keyboard is open, + / model open as popover above input) ---------- */
+  // P6.3 (design §4.2 rule 7): when phone keyboard is open, + / model do not open a sheet (keyboard would block it or dismiss itself),
+  // instead record in ui.menu and draw as popover in PiFollowUpComposer; composer closes it when keyboard dismisses, next tap opens sheet
   const sheetMenus = phone && !keyboardOpen
   const sheetOpen = ui.sheet != null
   const isOpen = (id: string) => (phone ? (sheetOpen ? sheetId === id : menuId === id) : menuId === id)
@@ -1065,7 +1066,7 @@ export function ComposerContainer(props: PiContainerProps & { extras?: PiSession
   }
   let staticMenu: ReactNode
   if (isStatic) {
-    // 静态态：输入框里的 / @ 菜单按草稿画；+ / 模型按 ui.menu 画（手机的在 ComposerSheets）
+    // Static: in-input / @ menus render from draft; + / model render from ui.menu (phone ones live in ComposerSheets)
     const trigger = composerTriggerOf(draft, draft.length, { slash: true, mention: true, mentionCount: mentions.length })
     if (trigger?.kind === "slash") {
       staticMenu = <PiSlashMenu variant={variant} groups={slashMenuGroups(slashGroups, trigger.query)} maxHeight={phone ? 288 : 360} />
@@ -1074,7 +1075,7 @@ export function ComposerContainer(props: PiContainerProps & { extras?: PiSession
     } else if (!phone && plusOpen) {
       staticMenu = <PiAttachMenu variant="desktop" className="w-[280px]" commandsDisabled={!loaded} />
     } else if (!phone && modelOpen) {
-      // 菜单右缘对齐模型选择器右缘（composer 右内距 10 + 圆钮 26 + 间距 10 = 46，同画廊屏）
+      // Right edge of menu aligns with right edge of model selector (composer right padding 10 + circle 26 + gap 10 = 46, matching gallery)
       staticMenu = (
         <div className="flex justify-end pr-[46px]">
           <ModelMenuContent relay={relay} variant="desktop" data={modelData} hoverKey={ui.menu?.arg} isStatic />
@@ -1170,10 +1171,10 @@ export function ComposerContainer(props: PiContainerProps & { extras?: PiSession
     if (hold.slideCancel) {
       hapticWarning()
       dictation.abort()
-      notify("已取消语音输入")
+      notify(t("Voice input canceled"))
       return
     }
-    // 按住超过 260ms 松开即立即转文字（按住说话）；轻点一下则保持录音，再点结束
+    // Release after holding > 260ms to transcribe immediately (push-to-talk); quick tap keeps recording until tapped again
     if (Date.now() - hold.downAt >= 260) {
       hapticSelection()
       dictation.stop()
@@ -1223,11 +1224,9 @@ export function ComposerContainer(props: PiContainerProps & { extras?: PiSession
       >
         {dictation.transcribing ? (
           <>
-            <PiSpinner size={12} label="正在语音转文字" />
+            <PiSpinner size={12} label={t("Transcribing speech")} />
             <span className="truncate font-medium text-(--cw-text)">
-              {dictation.providerName ? `${dictation.providerName} · ` : ""}
-              正在识别语音…
-            </span>
+              {dictation.providerName ? `${dictation.providerName} · ` : ""}{t("Transcribing audio…")}</span>
           </>
         ) : (
           <>
@@ -1247,16 +1246,16 @@ export function ComposerContainer(props: PiContainerProps & { extras?: PiSession
             </span>
             <span className="font-mono font-semibold tabular-nums text-(--cw-text)">{voiceTimerLabel}</span>
             <span className={voiceSlideCancel ? "truncate font-medium text-(--cw-pi-warning)" : "truncate text-(--cw-text-2)"}>
-              {voiceSlideCancel ? "松开取消语音输入" : "松开转文字 · 上滑取消"}
+              {voiceSlideCancel ? t("Release to cancel voice input") : t("Release to transcribe · Slide up to cancel")}
             </span>
             {!voiceHolding && (
               <button
                 type="button"
-                aria-label="取消语音输入"
+                aria-label={t("Cancel voice input")}
                 onClick={() => {
                   hapticWarning()
                   dictation.abort()
-                  notify("已取消语音输入")
+                  notify(t("Voice input canceled"))
                 }}
                 className="inline-flex size-5 shrink-0 items-center justify-center rounded-full text-(--cw-text-3) hover:bg-(--cw-row-hover) hover:text-(--cw-text)"
               >
@@ -1305,33 +1304,33 @@ export function ComposerContainer(props: PiContainerProps & { extras?: PiSession
               data-stt-mode={dictation.mode}
               label={
                 dictation.transcribing
-                  ? "正在语音转文字"
+                  ? t("Transcribing speech")
                   : dictation.listening
                     ? voiceSlideCancel
-                      ? "松开取消语音输入"
-                      : "停止语音听写"
+                      ? t("Release to cancel voice input")
+                      : t("Stop voice dictation")
                     : dictation.mode === "relay"
-                      ? "按住说话"
-                      : "语音听写"
+                      ? t("Hold to talk")
+                      : t("Voice dictation")
               }
               aria-pressed={dictation.listening}
               disabled={dictation.transcribing}
               title={
                 dictation.transcribing
-                  ? "正在识别语音…"
+                  ? t("Transcribing audio…")
                   : dictation.listening
                     ? dictation.mode === "relay"
                       ? voiceSlideCancel
-                        ? "松开取消语音输入"
-                        : `录音中 ${Math.max(1, Math.round(dictation.recordingMs / 1000))}s · 松开转文字，上滑取消`
-                      : "点击或按快捷键停止语音听写"
+                        ? t("Release to cancel voice input")
+                        : tpl`Recording ${Math.max(1, Math.round(dictation.recordingMs / 1000))}s · Release to transcribe, slide up to cancel`
+                      : t("Click or press the shortcut to stop voice dictation")
                     : dictation.mode === "relay"
-                      ? `按住说话或轻点录音（${dictation.providerName || "云端语音"}${settingsPrefs.dictationShortcut ? ` · ${settingsPrefs.dictationShortcut}` : ""}）`
-                      : `语音听写（${settingsPrefs.dictationShortcut || "快捷键"}）`
+                      ? tpl`Hold to talk or tap to record (${dictation.providerName || t("Cloud STT")}${settingsPrefs.dictationShortcut ? ` · ${settingsPrefs.dictationShortcut}` : ""})`
+                      : tpl`Voice dictation (${settingsPrefs.dictationShortcut || t("Keyboard shortcuts")})`
               }
               icon={
                 dictation.transcribing ? (
-                  <PiSpinner size={14} label="正在语音转文字" />
+                  <PiSpinner size={14} label={t("Transcribing speech")} />
                 ) : dictation.listening ? (
                   voiceSlideCancel ? (
                     <MicOff className="text-(--cw-pi-warning)" />
@@ -1409,7 +1408,7 @@ export function ComposerContainer(props: PiContainerProps & { extras?: PiSession
           dictation.abort()
           if (slash.trySend()) return
           if (attach.blockImages && relay.pendingImages.length > 0) {
-            relay.notify("已在「数据与隐私」中开启禁止发送图片", "warn")
+            relay.notify(t("Disabled image sending in “Data & Privacy”"), "warn")
             return
           }
           void relay.sendText()
@@ -1421,9 +1420,9 @@ export function ComposerContainer(props: PiContainerProps & { extras?: PiSession
   )
 }
 
-/* ======================= 手机 sheet ======================= */
+/* ======================= Phone sheets ======================= */
 
-/** 把 PiMenuCloseContext 交给 sheet 里的菜单内容：listbox 行（模型、目录）选中后关 sheet */
+/** Pass PiMenuCloseContext to menu content in sheet: listbox rows (model, folder) close sheet on selection */
 export function SheetHost({ close, children }: { close: () => void; children: ReactNode }) {
   return <PiMenuCloseContext.Provider value={close}>{children}</PiMenuCloseContext.Provider>
 }
@@ -1431,8 +1430,8 @@ export function SheetHost({ close, children }: { close: () => void; children: Re
 const byCwId = (id: string) => () => document.querySelector<HTMLElement>(`[data-cw-id="${id}"]`)
 
 /**
- * composer 在手机上的 sheet（PhoneApp 的 sheet 槽）：+ 菜单、模型与思考级别、投递、排队。没开时什么都不画。
- * 任务 sheet 归 b（TaskPanelContainer，PI_UI_IDS.tasks）。
+ * Composer sheets on phone (PhoneApp sheet slot): + menu, model & thinking level, delivery, queue. Renders nothing when closed.
+ * Task sheet belongs to lane b (TaskPanelContainer, PI_UI_IDS.tasks).
  */
 export function ComposerSheets(p: PiContainerProps) {
   const { relay, ui, act } = p
@@ -1463,7 +1462,7 @@ export function ComposerSheets(p: PiContainerProps) {
   let sheet: ReactNode = null
   if (sheetId === C_IDS.plus) {
     sheet = (
-      <PiSheet title="添加" bodyClassName="px-2" onOpenChange={onOpenChange} returnFocus={byCwId("pi-composer-plus")}>
+      <PiSheet title={t("Add")} bodyClassName="px-2" onOpenChange={onOpenChange} returnFocus={byCwId("pi-composer-plus")}>
         <PiAttachMenu
           variant="phone"
           bare
@@ -1477,7 +1476,7 @@ export function ComposerSheets(p: PiContainerProps) {
     )
   } else if (sheetId === C_IDS.model) {
     sheet = (
-      <PiSheet title="模型" bodyClassName="px-4" onOpenChange={onOpenChange} returnFocus={byCwId("pi-composer-model")}>
+      <PiSheet title={t("Model")} bodyClassName="px-4" onOpenChange={onOpenChange} returnFocus={byCwId("pi-composer-model")}>
         <SheetHost close={close}>
           <ModelMenuContent
             relay={relay}
@@ -1491,7 +1490,7 @@ export function ComposerSheets(p: PiContainerProps) {
     )
   } else if (sheetId === C_IDS.delivery) {
     sheet = (
-      <PiSheet title="pi 忙的时候发消息" bodyClassName="px-2" onOpenChange={onOpenChange} returnFocus={byCwId("pi-delivery")}>
+      <PiSheet title={t("When pi is busy, send message")} bodyClassName="px-2" onOpenChange={onOpenChange} returnFocus={byCwId("pi-delivery")}>
         <PiDeliveryOptions
           variant="phone"
           bare
@@ -1504,12 +1503,12 @@ export function ComposerSheets(p: PiContainerProps) {
       </PiSheet>
     )
   } else if (sheetId === C_IDS.queue && hasQueuePanelItems) {
-    // P6.3（design §4.3）：编辑一条待发消息时"保存 / 取消"放进 sheet 的 footer，键盘开着时钉在键盘上沿
+    // P6.3 (design §4.3): while editing a queued message, place "Save / Cancel" in sheet footer pinned above keyboard when open
     const editing = queue.editing
     sheet = (
       <PiSheet
-        title="排队"
-        subtitle={queue.count > 0 ? `${queue.count} 条在等` : undefined}
+        title={t("Queue")}
+        subtitle={queue.count > 0 ? tpl`${queue.count} waiting` : undefined}
         size="half"
         bodyClassName="px-4"
         onOpenChange={onOpenChange}

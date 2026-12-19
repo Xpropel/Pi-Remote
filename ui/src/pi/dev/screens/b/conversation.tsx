@@ -9,19 +9,19 @@ import { PiRoot } from "@/components/pi/shared"
 export const piScreen: PiScreenMeta = {
   id: "conversation",
   area: "b",
-  title: "对话 · 已完成",
+  title: "Conversation · completed",
   themes: ["light", "dark"],
   states: [
-    "回复操作行悬停",
-    "代码复制成功（✓ 1.2 秒）",
-    "点图打开 PiLightbox（版式见 §2 D15，开发屏 b/_lightbox：#/pi/lightbox）",
-    "取原图失败（过大占位块里「加载失败 · 重试」，M-04）",
-    "密度 精简 / 详细",
-    "扩展 statuses（K08，经 status.extra：状态行右侧灰字，最多 2 段、每段 ≤ 24 字；手机有 note 时不显示）",
-    "重新回答确认（G03）",
+    "Reply action bar hover",
+    "Code copy succeeded (checkmark 1.2s)",
+    "Tap image to open PiLightbox (layout in §2 D15, dev screen b/_lightbox: #/pi/lightbox)",
+    "Original image load failed (inside oversized placeholder: 'Failed to load · Retry', M-04)",
+    "Density compact / detailed",
+    "Extension statuses (K08, via status.extra: trailing muted text on status row, up to 2 segments <=24 chars each; hidden on phone when note is set)",
+    "Regenerate confirmation (G03)",
   ],
   notes:
-    "D03–D05 D08–D12 D14 D15 D17 D20 K10。r-s1 最后一个回合：用户卡（来自网页的手机小图标、1 张截图）→ 用时 → 思考 6 秒 → 查看了 3 个文件，搜索 2 次 → 读取 → 正文 → diff 卡（details.patch）→ 终端卡 → 收尾正文 → 操作行。推断：终端卡人话短语按命令查表（pi 的 bash 没有描述字段）、diff 卡 chevron 常显、手机 diff 卡带行号软换行。",
+    "D03–D05 D08–D12 D14 D15 D17 D20 K10. Final turn of r-s1: user card (phone icon for web origin, 1 screenshot) -> duration -> thinking 6s -> viewed 3 files, searched twice -> read -> prose -> diff card (details.patch) -> terminal card -> closing prose -> action bar. Inferred: friendly terminal summary looked up from command table (pi bash has no description field), always-visible diff chevron, numbered soft-wrap on phone diff cards.",
 }
 
 export default function Screen({ viewport, theme }: PiScreenProps) {

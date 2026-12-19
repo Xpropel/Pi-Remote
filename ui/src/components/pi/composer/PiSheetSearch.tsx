@@ -3,8 +3,8 @@ import { Search } from "@/components/kit/icons"
 import { cn } from "@/lib/utils"
 
 /**
- * 手机 sheet 顶部的搜索框（模型、文件夹选择同一种，和命令面板手机版同一版式）：44 高的浅灰圆角底 + 放大镜，
- * 16px 字防 iOS 聚焦放大；聚焦提示是内圈 1px 中性描边（文本输入不用蓝色外环）。
+ * Search box at the top of mobile sheets (shared by model/folder pickers, same layout as mobile command palette): 44px light-gray rounded fill + magnifier,
+ * 16px font to prevent iOS focus zoom; focus indicator is a 1px inset neutral ring (no blue outer ring on text inputs).
  */
 export function PiSheetSearch({ className, ...rest }: Omit<ComponentProps<"input">, "type">) {
   return (

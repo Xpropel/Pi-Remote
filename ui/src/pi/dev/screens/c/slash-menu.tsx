@@ -9,16 +9,16 @@ import { PiRoot } from "@/components/pi/shared"
 export const piScreen: PiScreenMeta = {
   id: "slash-menu",
   area: "c",
-  title: "斜杠命令",
+  title: "Slash commands",
   keyboard: true,
   states: [
-    "前缀过滤（「/co」→ /compact、/copy、/clone、/commands，平铺不分组）",
-    "带参数（「/model 」→ 模型列表子菜单）",
-    "执行回执",
-    "无匹配（「没有这个命令」）",
+    "Prefix filter (\"/co\" -> /compact, /copy, /clone, /commands, flat ungrouped)",
+    "With arguments (\"/model \" -> model list submenu)",
+    "Execution receipt",
+    "No matches (\"No matching command\")",
   ],
   notes:
-    "E09。输入「/」、空查询分组浏览、第一行选中：常用（按 slashUsage 计数：/compact /model /fork）→ 内置（slash.tsx COMMANDS 其余 16 条，说明照抄）→ 本机资源（get_commands 的 1 个模板 + 1 个技能，名字是 mock）。分组规则照 slashParse.ts groupSlashBrowse（产品里内置主组没有组名、资源组叫「资源命令」，这里按 design 写「内置」「本机资源」）。手机键盘开着：菜单浮在 composer 上方、限在可视视口内（最高 288），行 48；桌面最高 360，行 32。",
+    "E09. Typing \"/\" opens grouped browse view with first row selected: Frequent (by slashUsage count: /compact /model /fork) -> Built-in (remaining 16 commands from slash.tsx COMMANDS) -> Local resources (1 mocked template + 1 skill from get_commands). Grouping follows groupSlashBrowse in slashParse.ts (production omits heading for built-ins and labels resources \"Resource commands\"; design uses \"Built-in\" and \"Local resources\"). Phone keyboard open: menu floats above composer within visual viewport (max 288, 48px rows); desktop max 360, 32px rows.",
 }
 
 export default function Screen({ viewport, theme }: PiScreenProps) {

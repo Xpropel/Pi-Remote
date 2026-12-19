@@ -6,18 +6,18 @@ import { PiRoot } from "@/components/pi/shared"
 export const piScreen: PiScreenMeta = {
   id: "session-list",
   area: "a",
-  title: "会话列表（首页）",
+  title: "Session list (home)",
   themes: ["light", "dark"],
   states: [
-    "rail 态（B02：宽 48，只留新建、搜索和一列行首标记）",
-    "筛选生效（顶部 chip「只看 MacBook Pro ×」，组头只写目录名）",
-    "超过 200 条（列表末尾灰字「只列出最近 200 个会话」）",
-    "筛选后为空",
-    "展开更多 N（v1.2 M-08：点「… 更多 7」就地展开本组全部 12 行，末行换成「收起」，同样 44 高；展开状态按组记在 usePiUiState，切换分组方式时清空；手机同样处理。piSessionGroups({ expanded: [\"d-mbp:/Users/dev/code/pi-remote\"] })）",
-    "不分组（v1.2 D-07，显示选项里选「不分组（按最近活动）」：需要处理组仍在最上；其余会话按 updatedAt 倒序一个列表，没有组头、不折叠「更多」、不出文件夹行，200 条上限不变；每行两行（桌面 46、手机 64），第二行「设备名/目录名」，离线行只淡标记、第二行「ThinkPad/game-tools · 未连接」；设备筛选照常生效。PiSidebar grouping=\"flat\" + piSessionGroups({ grouping: \"flat\" })）",
+    "rail mode (B02: 48px wide, keeping only New, Search, and a column of leading markers)",
+    "Filtered (top chip \"MacBook Pro only ×\", group header shows directory name only)",
+    "Over 200 items (muted footer \"Showing most recent 200 sessions\")",
+    "Empty after filter",
+    "Expand more N (v1.2 M-08: click \"… 7 more\" to expand all 12 rows inline; last row becomes \"Show less\" at 44px height; tracked per group in usePiUiState and cleared when grouping changes; same on phone. piSessionGroups({ expanded: [\"d-mbp:/Users/dev/code/pi-remote\"] }))",
+    "Flat / ungrouped (v1.2 D-07: choose \"Flat (recent activity)\" in Display options: Needs-attention stays on top; remaining sessions sorted by updatedAt desc without headers, fold rows, or folder rows, still capped at 200; two-line rows (46 desktop, 64 phone) with \"Device/folder\" on line 2, offline rows dim marker only and show \"ThinkPad/game-tools · offline\"; device filter still applies. PiSidebar grouping=\"flat\" + piSessionGroups({ grouping: \"flat\" }))",
   ],
   notes:
-    "C07 C08 C09 C01 B01 B02 J01 J02 J03 K12。全部设备合进一个列表，按「设备/目录」分组，每组最多 5 行 + 更多；需要处理组在最上（等你回答 / 出错 / 设备未连接 / 完成未读）。桌面当前 r-s1、悬停 r-s2（行尾时间换成 …）。主区 = b 的 PiTranscript（CONVO_SHORT）+ c 的 PiComposerDock。推断：蓝色问号圈、红点、组头 36、手机列表无选中行。",
+    "C07 C08 C09 C01 B01 B02 J01 J02 J03 K12. All devices merged into one list grouped by Device/folder, up to 5 rows + more per group; Needs-attention on top (waiting / error / device offline / unread done). Desktop selects r-s1 and hovers r-s2 (trailing time turns into …). Main area = b's PiTranscript (CONVO_SHORT) + c's PiComposerDock. Inferred: blue question ring, red dot, 36px group header, no selected row on phone list.",
 }
 
 export default function Screen({ viewport, theme }: PiScreenProps) {

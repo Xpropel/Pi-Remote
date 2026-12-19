@@ -2,6 +2,7 @@ import { useEffect, useState, type RefObject } from "react"
 import { Check, Copy, Quote } from "@/components/kit/icons"
 import { hapticSelection, hapticSuccess } from "@/platform/haptics"
 import { piCopyText } from "./clipboard"
+import { t } from "../../../i18n/index.ts"
 
 export interface PiSelectionToolbarProps {
   containerRef: RefObject<HTMLElement | null>
@@ -17,7 +18,7 @@ interface SelectionAnchor {
 
 /**
  * Desktop floating selection toolbar (`Selection Toolbar`).
- * Appears smoothly above text highlighted inside the transcript with "引用追问" & "复制".
+ * Appears smoothly above text highlighted inside the transcript with "Quote & follow up" & "Copy".
  */
 export function PiSelectionToolbar({ containerRef, onQuote, disabled = false }: PiSelectionToolbarProps) {
   const [anchor, setAnchor] = useState<SelectionAnchor | null>(null)
@@ -78,7 +79,7 @@ export function PiSelectionToolbar({ containerRef, onQuote, disabled = false }: 
   return (
     <div
       role="toolbar"
-      aria-label="选中文本操作"
+      aria-label={t("Selected text actions")}
       data-pi-selection-toolbar=""
       className="pi-anim-panel pi-elev-3 fixed z-(--cw-pi-z-popover) flex -translate-x-1/2 items-center gap-0.5 rounded-full border border-(--cw-border-strong) bg-(--cw-primary) px-1.5 py-1 text-(--cw-primary-fg)"
       style={{ top: `${anchor.top}px`, left: `${anchor.left}px` }}
@@ -97,7 +98,7 @@ export function PiSelectionToolbar({ containerRef, onQuote, disabled = false }: 
           className="inline-flex h-7 items-center gap-1.5 rounded-full px-2.5 text-(length:--cw-text-xs) font-medium transition hover:opacity-85"
         >
           <Quote size={12} strokeWidth={2} aria-hidden />
-          <span>引用追问</span>
+          <span>{t("Quote in follow-up")}</span>
         </button>
       )}
       <button
@@ -114,7 +115,7 @@ export function PiSelectionToolbar({ containerRef, onQuote, disabled = false }: 
         className="inline-flex h-7 items-center gap-1.5 rounded-full px-2.5 text-(length:--cw-text-xs) font-medium transition hover:opacity-85"
       >
         {copied ? <Check size={12} strokeWidth={2.2} aria-hidden /> : <Copy size={12} strokeWidth={2} aria-hidden />}
-        <span>{copied ? "已复制" : "复制"}</span>
+        <span>{copied ? t("Copied") : t("Copy")}</span>
       </button>
     </div>
   )

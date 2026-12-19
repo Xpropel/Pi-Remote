@@ -1,6 +1,6 @@
 #!/bin/sh
-# pi-remote Linux 设备（服务器式，tmux 拉起）的命令壳：参数同 node deploy/linux/device.cjs，device.sh help 看用法。
-# 允许从符号链接调用（例如 ln -s ~/pi-remote/deploy/linux/device.sh ~/.local/bin/pi-remote）。
+# pi-remote Linux device (server-style, tmux-launched) wrapper: same arguments as node deploy/linux/device.cjs; run device.sh help for usage.
+# Supports invocation via symlink (e.g., ln -s ~/pi-remote/deploy/linux/device.sh ~/.local/bin/pi-remote).
 self=$0
 while [ -L "$self" ]; do
   link=$(readlink "$self")
@@ -10,8 +10,8 @@ while [ -L "$self" ]; do
   esac
 done
 
-# nvm 的 node 在 ~/.nvm/versions/node/<版本>/bin；cron / systemd / 精简 PATH 里没有它。
-# 按版本序取最新（sort -V：Ubuntu coreutils 与 macOS 都支持）。
+# nvm installs node under ~/.nvm/versions/node/<version>/bin, which is absent from cron / systemd / minimal PATH.
+# Pick the latest version (sort -V is supported by both Ubuntu coreutils and macOS).
 nvm_bins() {
   for base in "${NVM_DIR:-$HOME/.nvm}/versions/node" "$HOME/.nvm/versions/node"; do
     [ -d "$base" ] || continue

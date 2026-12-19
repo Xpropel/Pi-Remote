@@ -18,6 +18,7 @@ import {
 import { ROOM_KEY_WAIT_MS, type RoomCryptoEntry, type RoomCryptoStatus } from "./relayTypes.ts"
 import { rememberSessionArchive, type ArchiveSession } from "./sessionArchive.ts"
 import type { ViewerIdentityCore, ViewerIdentityState } from "./viewerIdentity.ts"
+import { t } from "../i18n/index.ts"
 
 export interface UseRelayCryptoArgs {
   roomKeyCacheRef: MutableRefObject<RoomKeyCache>
@@ -119,7 +120,7 @@ export function useRelayCrypto(args: UseRelayCryptoArgs) {
       fileCappedNotifiedRef.current.add(roomId)
       pushNotice({
         level: "error",
-        title: "本会话已达中继保存上限，新消息不再保存到中继；实时对话不受影响，已保存的历史仍可读。",
+        title: t("This session has reached the relay's storage limit. New messages will no longer be saved to the relay; live conversation is unaffected, and saved history remains readable."),
         scope: `room:${roomId}`,
         dedupeKey: `file-capped:${roomId}`,
         sticky: true,

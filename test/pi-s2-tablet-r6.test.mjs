@@ -1,6 +1,7 @@
-// S2 第六轮 · 平板档右侧面板：浮层最多盖住正文一半（--cw-pi-pane-float-max-w）；点正文空处收起（按钮 / 链接 / 通知卡不算，
-// 触屏等 click 再收、滑动不收）；Esc 收起（菜单 / 浮层开着时让它们先关；不登记 overlay 层，免得挡住 ⌘ 快捷键）；
-// 收起时焦点掉到 body 就回顶栏的「右侧面板」钮。接线看源码。
+// S2 round 6 - tablet right panel: floating overlay covers at most half the main content (--cw-pi-pane-float-max-w);
+// clicking empty content closes it (buttons / links / notice cards excluded; touch waits for click so scrolling doesn't close it);
+// Esc closes it (menus / overlays close first; does not register an overlay layer so Cmd shortcuts still work);
+// if focus falls to body on close, return focus to the top-bar "Right panel" button. Wiring checked via source.
 import test, { describe } from "node:test"
 import assert from "node:assert/strict"
 import fs from "node:fs"
@@ -11,7 +12,7 @@ const code = (s) => s.replace(/\/\*[\s\S]*?\*\//g, "").replace(/(^|[^:])\/\/.*$/
 describe("PiDesktopShell", () => {
   const shell = code(read("src/components/pi/shared/PiShell.tsx"))
 
-  test("宽度：平板档取 pane 宽与正文一半的较小者，通知卡的右边界跟着它；桌面档不变", () => {
+  test("width: tablet uses min(pane width, half main content) and notice card right edge follows; desktop unchanged", () => {
     assert.match(
       shell,
       /const paneFloatW = `min\(\$\{paneWidth != null \? `\$\{paneWidth\}px` : "var\(--cw-pi-pane-w\)"\}, var\(--cw-pi-pane-float-max-w\)\)`/,
@@ -24,7 +25,7 @@ describe("PiDesktopShell", () => {
     )
   })
 
-  test("点外面：只在平板档、pane 开着、侧栏浮层没开时监听；只认正文 / 窄栏，控件与通知卡不算", () => {
+  test("outside click: active only on tablet with pane open and sidebar overlay closed; only main / rail count, excluding controls and notice cards", () => {
     assert.match(shell, /const paneDismissable = paneOpen && tablet && !drawerOpen && onPaneDismiss != null/)
     assert.match(shell, /root\.addEventListener\("pointerdown", onPointerDown, true\)/)
     assert.match(
@@ -38,7 +39,7 @@ describe("PiDesktopShell", () => {
     }
   })
 
-  test("触屏 / 笔：等 click 真来了再收（滑动正文不收）；下一次按下先作废上一次的等待", () => {
+  test("touch / pen: wait for click before closing (so scrolling doesn't close); next pointerdown cancels pending tap", () => {
     assert.match(shell, /if \(event\.pointerType === "mouse"\) \{\s*dismissPane\.current\?\.\(\)\s*return\s*\}/)
     assert.match(shell, /root\.addEventListener\("click", pendingTap, \{ capture: true, once: true \}\)/)
     assert.match(shell, /const onPointerDown = \(event: PointerEvent\) => \{\s*dropPendingTap\(\)/)
@@ -49,12 +50,12 @@ describe("PiDesktopShell", () => {
 describe("DesktopApp", () => {
   const app = code(read("src/pi/containers/DesktopApp.tsx"))
 
-  test("点外面收起 = act.setPane(null)", () => {
+  test("outside click dismiss calls act.setPane(null)", () => {
     assert.match(app, /const closePane = useCallback\(\(\) => act\.setPane\(null\), \[act\]\)/)
     assert.match(app, /onSidebarOverlayClose=\{closeDrawer\}\s+onPaneDismiss=\{closePane\}/)
   })
 
-  test("Esc：只在 pane 浮着、没有菜单 / 浮层开着时收；不登记 overlay 层；赶在外壳快捷键（window）之前处理", () => {
+  test("Esc: closes only while pane floats with no menu / overlay open; does not register overlay layer; runs before shell shortcuts (window)", () => {
     assert.match(app, /const paneFloating = tablet && session && ready && !!ui\.pane/)
     assert.match(app, /const layerOpen = layers\.menuOpen \|\| layers\.overlayOpen/)
     assert.match(app, /if \(!paneFloating \|\| layerOpen\) return/)
@@ -69,16 +70,16 @@ describe("DesktopApp", () => {
     assert.match(shortcuts, /if \(event\.defaultPrevented\) return/)
   })
 
-  test("收起时焦点掉到 body：回顶栏的「右侧面板」钮（产品顶栏和默认顶栏都打了标记）", () => {
+  test("focus fallback to body on close returns focus to the top-bar Right panel button (both product and default top bars carry the attribute)", () => {
     assert.match(
       app,
       /if \(!was \|\| paneFloating \|\| \(document\.activeElement \?\? document\.body\) !== document\.body\) return\s*document\.querySelector<HTMLElement>\("\[data-pi-pane-toggle\]"\)\?\.focus\(\)/,
     )
-    assert.match(read("src/pi/containers/SessionInfoContainer.tsx"), /<GhostIconButton\s+data-pi-pane-toggle=""\s+label="右侧面板"/)
-    assert.match(read("src/components/pi/shared/PiTopBar.tsx"), /<GhostIconButton\s+data-pi-pane-toggle=""\s+label="右侧面板"/)
+    assert.match(read("src/pi/containers/SessionInfoContainer.tsx"), /<GhostIconButton\s+data-pi-pane-toggle=""\s+label=\{t\("Right panel"\)\}/)
+    assert.match(read("src/components/pi/shared/PiTopBar.tsx"), /<GhostIconButton\s+data-pi-pane-toggle=""\s+label=\{t\("Right panel"\)\}/)
   })
 })
 
-test("README：平板档右侧面板最多盖住正文一半，点正文空处或 Esc 收起", () => {
-  assert.match(read("README.md"), /右侧面板（改动 \/ 终端 \/ 文件）也浮在正文上，不挤压对话列，最多盖住正文的一半，点正文空处或按 Esc 收起/)
+test("README: tablet right panel covers at most half the content area and closes on clicking empty space or pressing Esc", () => {
+  assert.match(read("README.md"), /the right panel \(changes \/ terminal \/ files\) also floats over the main content without squeezing the conversation column, covering at most half the content area, and closes on clicking empty content area or pressing Esc/)
 })

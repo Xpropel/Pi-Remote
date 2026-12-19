@@ -1,5 +1,6 @@
-/** 会话树展开（纯函数，不依赖 React，便于单测）。 */
+/** Session tree flattening (pure function, no React dependency, easy to unit test). */
 
+import { t } from "../i18n/index.ts"
 function isRecord(value: unknown): value is Record<string, unknown> {
   return !!value && typeof value === "object" && !Array.isArray(value)
 }
@@ -9,32 +10,32 @@ export type FlatNode = {
   label: string
   depth: number
   current: boolean
-  /** entry.type，只给筛选用 */
+  /** entry.type, used only for filtering */
   entryType: string
-  /** 轻量条目的 role；完整条目退回 message.role */
+  /** Role of the lightweight entry; full entries fall back to message.role */
   role: string
-  /** 节点自身 label 不是 undefined（书签）。空字符串也算有书签 */
+  /** Node has its own non-undefined label (bookmark). An empty string still counts as bookmarked */
   bookmarked: boolean
-  /** 书签、preview、type、role、id 拼成的小写文本 */
+  /** Lowercased concatenation of bookmark, preview, type, role, and id */
   search: string
 }
 
 export type TreeFilterMode = "default" | "no-tools" | "user-only" | "labeled-only" | "all"
 
-/** 跳转方式：与 pi 终端 /tree 的 “Summarize branch?” 对应。默认直接跳转（终端首个选项也是 No summary）。 */
+/** Navigation mode: mirrors pi terminal /tree "Summarize branch?". Defaults to direct jump (terminal first option is also No summary). */
 export type TreeJumpMode = "direct" | "summarize"
 export const DEFAULT_TREE_JUMP_MODE: TreeJumpMode = "direct"
 export const TREE_JUMP_MODES: readonly { id: TreeJumpMode; label: string }[] = [
-  { id: "direct", label: "直接跳转" },
-  { id: "summarize", label: "跳转并总结" },
+  { id: "direct", label: t("Jump directly") },
+  { id: "summarize", label: t("Jump and summarize") },
 ]
 
-/** navigate_tree 参数：只有明确选“跳转并总结”才带 summarize:true，不伪造上游没有的字段。 */
+/** navigate_tree args: only include summarize:true when explicitly choosing "jump and summarize"; never fabricate upstream fields. */
 export function treeJumpArgs(mode: TreeJumpMode, targetId: string): { targetId: string; summarize?: true } {
   return mode === "summarize" ? { targetId, summarize: true } : { targetId }
 }
 
-/** 默认视图藏掉的记账/设置类条目。usage 在五种模式里另外一律隐藏。 */
+/** Bookkeeping/config entries hidden in the default view. usage is additionally hidden across all five modes. */
 const DEFAULT_HIDDEN = new Set(["label", "context_edit", "custom", "model_change", "thinking_level_change", "session_info"])
 
 function entryRole(entry: Record<string, unknown>): string {
@@ -44,18 +45,18 @@ function entryRole(entry: Record<string, unknown>): string {
 }
 
 function passesMode(node: FlatNode, mode: TreeFilterMode): boolean {
-  // 五种模式都不显示 usage，当前叶也不加回来
+  // Hide usage in all five modes; do not even restore it when it is the current leaf
   if (node.entryType === "usage") return false
   if (mode === "all") return true
   if (mode === "user-only") return node.entryType === "message" && node.role === "user"
   if (mode === "labeled-only") return node.bookmarked
   if (DEFAULT_HIDDEN.has(node.entryType)) return false
-  // 不要工具 = 默认再去掉 toolResult。只有工具调用的 assistant 仍保留
+  // No tools = also omit toolResult from default. Assistant messages with only tool calls remain
   if (mode === "no-tools" && node.entryType === "message" && node.role === "toolResult") return false
   return true
 }
 
-/** 在已展开的树上筛选。不改 id、标题、缩进和 current，也不再向本机要一次树。 */
+/** Filter over an already flattened tree. Preserves id, title, indent, and current without re-fetching from the host. */
 export function filterTree(nodes: FlatNode[], mode: TreeFilterMode, query: string): FlatNode[] {
   const words = query.toLowerCase().split(/\s+/).filter(Boolean)
   return nodes.filter((node) => {
@@ -64,7 +65,7 @@ export function filterTree(nodes: FlatNode[], mode: TreeFilterMode, query: strin
   })
 }
 
-/** 迭代展开（原来是递归）：pi 把线性对话存成层层嵌套的树，长会话会爆栈。 */
+/** Iterative flatten (formerly recursive): pi stores linear chats as deeply nested trees, which can overflow the stack on long sessions. */
 export function flattenTree(value: unknown, leafId: string): FlatNode[] {
   const out: FlatNode[] = []
   const stack: { node: unknown; depth: number }[] = [{ node: value, depth: 0 }]
@@ -77,7 +78,7 @@ export function flattenTree(value: unknown, leafId: string): FlatNode[] {
     if (!isRecord(node)) continue
     const entry = isRecord(node.entry) ? node.entry : null
     const id = entry && typeof entry.id === "string" ? entry.id : ""
-    const label = String(node.label || (entry && (entry.preview || entry.type || entry.role)) || "节点").replace(/\s+/g, " ").trim().slice(0, 80)
+    const label = String(node.label || (entry && (entry.preview || entry.type || entry.role)) || t("Node")).replace(/\s+/g, " ").trim().slice(0, 80)
     if (id) {
       const entryType = entry && typeof entry.type === "string" ? entry.type : ""
       const role = entry ? entryRole(entry) : ""
@@ -85,7 +86,7 @@ export function flattenTree(value: unknown, leafId: string): FlatNode[] {
       const preview = entry && typeof entry.preview === "string" ? entry.preview : ""
       out.push({
         id,
-        label: label || "节点",
+        label: label || t("Node"),
         depth,
         current: id === leafId,
         entryType,
@@ -95,7 +96,7 @@ export function flattenTree(value: unknown, leafId: string): FlatNode[] {
       })
     }
     if (Array.isArray(node.children)) {
-      // 只有分叉处才加一级缩进：pi 把线性对话存成一层套一层的树，按层数缩进会变成越来越深的台阶
+      // Only increase indent at branch points: pi nests linear messages deeply, so indenting by raw depth creates runaway stairs
       const childDepth = node.children.length > 1 ? depth + 1 : depth
       for (let i = node.children.length - 1; i >= 0; i -= 1) stack.push({ node: node.children[i], depth: childDepth })
     }

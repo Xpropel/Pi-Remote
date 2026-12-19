@@ -19,6 +19,7 @@
  */
 import { base64ToBytes, bytesToBase64 } from "./viewerIdentity.ts"
 import type { AgentMessage, AssistantEvent } from "./transcript.ts"
+import { t } from "../i18n/index.ts"
 
 export interface ContentEnvelope {
   enc: 1
@@ -256,8 +257,8 @@ export class RoomKeyCache {
 }
 
 /** Placeholder copy for an entry that cannot be decrypted (design 4.1). */
-export const UNDECRYPTABLE_LABEL = "无法解密"
-export const UNDECRYPTABLE_TEXT = "这条消息无法解密（内容钥不匹配或密文损坏）"
+export const UNDECRYPTABLE_LABEL = t("Unable to decrypt")
+export const UNDECRYPTABLE_TEXT = t("This message couldn't be decrypted (content key mismatch or ciphertext corrupted)")
 
 /**
  * Placeholder copy for an entry that was never even attempted: the room
@@ -267,8 +268,8 @@ export const UNDECRYPTABLE_TEXT = "这条消息无法解密（内容钥不匹配
  * entries that fail to open while the room key IS present; a missing
  * key must read as "locked, waiting for a key", never as damage.
  */
-export const KEY_MISSING_LABEL = "已加密"
-export const KEY_MISSING_TEXT = "这条消息已加密，本机还没有能打开它的内容钥"
+export const KEY_MISSING_LABEL = t("Encrypted")
+export const KEY_MISSING_TEXT = t("This message is encrypted; this device doesn't have a content key to open it yet")
 
 /** The message a not-yet-keyed envelope degrades to (same shapes as undecryptableMessage). */
 export function keyMissingMessage(role?: string): AgentMessage {

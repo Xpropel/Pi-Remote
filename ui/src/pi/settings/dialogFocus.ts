@@ -1,15 +1,13 @@
 /**
- * 设置页 v2 · 对话框焦点管理（桌面 / 手机共用）。
+ * Settings v2 · dialog focus management (shared by desktop and phone).
  *
- * 设置是整页覆盖层，但对键盘与读屏来说是模态对话框：
- *   - 打开时把焦点移进设置（桌面：导航首项；手机：返回键），关闭时还给触发器；
- *   - Tab / Shift+Tab 在设置内循环，不逃到背景侧栏 / 输入框；
- *   - Esc 关闭（桌面直接回原会话；手机沿用首页 → 退出的分层返回）；
- *   - 设置里再打开的配对 / 诊断 / 菜单是更高一层：它们开着时焦点循环与 Esc 都让给它们，
- *     避免一次 Esc 连关两层。
+ * Settings is a full-page overlay that behaves as a modal dialog for keyboard and screen reader users:
+ *   - Moves focus inside on open (desktop: first nav item; phone: back button) and restores to trigger on close;
+ *   - Traps Tab / Shift+Tab inside settings so focus cannot escape to background sidebar or composer;
+ *   - Closes on Esc (desktop returns to session; phone follows index -> exit hierarchy);
+ *   - Nested pairing / diagnostics / menu overlays take precedence so Esc and Tab yield to them instead of closing two layers.
  *
- * 只操作 DOM 焦点，不读业务数据；触发器按 aria-label 记忆，手机设置退出时
- * 顶栏按钮会重挂载，仍能把焦点还回同一入口。
+ * DOM focus only, no business logic; triggers are remembered by aria-label so focus restores cleanly when the phone top bar remounts on exit.
  */
 import { translate } from "@/i18n"
 import { useEffect, useLayoutEffect, useRef } from "react"
@@ -18,7 +16,7 @@ export interface SettingsRootRef {
   readonly current: HTMLElement | null
 }
 
-/** 原生可聚焦控件；[tabindex="-1"]（页标题等程序化焦点）不参与 Tab 循环。 */
+/** Natively focusable controls; [tabindex="-1"] (programmatic focus targets like headings) are excluded from Tab order. */
 export const SETTINGS_FOCUSABLE_SELECTOR = [
   "a[href]",
   "button:not([disabled])",
@@ -28,7 +26,7 @@ export const SETTINGS_FOCUSABLE_SELECTOR = [
   '[tabindex]:not([tabindex="-1"])',
 ].join(",")
 
-/** 在设置根内真正能按 Tab 到、且看得见的元素；inert 子树整棵排除。 */
+/** Visible, Tab-reachable elements within settings root; excludes entire inert subtrees. */
 export function focusableWithin(root: HTMLElement | null): HTMLElement[] {
   if (!root) return []
   const nodes = root.querySelectorAll<HTMLElement>(SETTINGS_FOCUSABLE_SELECTOR)
@@ -46,8 +44,8 @@ export function focusableWithin(root: HTMLElement | null): HTMLElement[] {
 }
 
 /**
- * 设置之上还开着的浮层：配对 / 诊断 / 命令面板 / 菜单。
- * 设置根自身也是 role=dialog，必须排除；其余看得见的模态或菜单都算「更高一层」。
+ * Overlays stacked above settings: pairing / diagnostics / command palette / menus.
+ * Settings root itself has role=dialog and must be excluded; any other visible modal or menu counts as a higher layer.
  */
 export function hasOpenNestedOverlay(root: HTMLElement | null): boolean {
   if (typeof document === "undefined") return false
@@ -55,14 +53,14 @@ export function hasOpenNestedOverlay(root: HTMLElement | null): boolean {
     '[role="dialog"][aria-modal="true"], [role="menu"], [role="listbox"], [data-pi-dialog]',
   )
   for (const node of nodes) {
-    // 只排除设置根自身；设置内部再开的浮层（如果有）同样算更高一层。
+    // Exclude only the settings root itself; nested overlays opened inside settings still count as higher layers.
     if (node === root) continue
     if (node.getClientRects().length > 0) return true
   }
   return false
 }
 
-/** 关闭后找触发器：原元素还在就用它；手机顶栏会重挂载，则按 aria-label 找回同一入口。 */
+/** Find trigger on close: reuse connected element if visible, otherwise match aria-label after mobile top bar remounts. */
 export function restoreTriggerOf(trigger: HTMLElement | null): HTMLElement | null {
   if (trigger && trigger.isConnected) {
     const rect = trigger.getBoundingClientRect()
@@ -82,13 +80,13 @@ export function restoreTriggerOf(trigger: HTMLElement | null): HTMLElement | nul
 }
 
 /**
- * 关闭后设置入口重新挂载（手机列表顶栏）时按 aria-label 找回来。
- * 打开设置的那一下可能已经把列表卸载掉、activeElement 掉到 body，此时没有 trigger 可记，
- * 但退出时入口会在同一个视图里重新出现。
+ * Re-find the settings entry button when the mobile list top bar remounts on exit.
+ * Opening settings may unmount the list and drop activeElement to body (leaving no trigger ref),
+ * but the entry button reappears in the same view on exit.
  */
 export function visibleSettingsTrigger(): HTMLElement | null {
   if (typeof document === "undefined") return null
-  const candidates = document.querySelectorAll<HTMLElement>(`button[aria-label^="${translate("设置")}"], [role="button"][aria-label^="${translate("设置")}"]`)
+  const candidates = document.querySelectorAll<HTMLElement>(`button[aria-label^="${translate("Settings")}"], [role="button"][aria-label^="${translate("Settings")}"]`)
   for (const candidate of candidates) {
     if (candidate.closest("[data-pi-settings]")) continue
     const style = window.getComputedStyle(candidate)
@@ -100,8 +98,8 @@ export function visibleSettingsTrigger(): HTMLElement | null {
 }
 
 /**
- * 触发器已随视图卸载（手机从列表进设置、退出回会话时列表顶栏不再挂载）时的兜底：
- * 把焦点交给当前视图第一个可见控件，而不是掉回 body。
+ * Fallback when the trigger unmounted with its view (e.g. entering from phone list and exiting to session):
+ * focus the first visible control outside settings instead of dropping to body.
  */
 export function firstFocusableOutsideSettings(): HTMLElement | null {
   if (typeof document === "undefined") return null
@@ -119,11 +117,11 @@ export function firstFocusableOutsideSettings(): HTMLElement | null {
 
 export interface SettingsDialogFocusOptions {
   rootRef: SettingsRootRef
-  /** 打开后先聚焦谁；不传则设置内第一个可聚焦元素，再退设置根。 */
+  /** Initial focus target on open; defaults to first focusable inside settings, then settings root. */
   initialFocusSelector?: string
-  /** Esc / 返回动作（桌面 = 回原会话；手机 = 首页或退出）。 */
+  /** Esc / back action (desktop = return to session; phone = index or exit). */
   onEscape: () => void
-  /** 额外拦截 Esc（例如宿主自己的浮层状态）；与 DOM 浮层检测取并集。 */
+  /** Extra Esc guard (e.g. host overlay state), unioned with DOM overlay detection. */
   escapeBlocked?: () => boolean
 }
 
@@ -139,13 +137,13 @@ export function useSettingsDialogFocus({
   blockedRef.current = escapeBlocked
   const restoreFrame = useRef(0)
   const returnFocus = useRef<HTMLElement | null>(null)
-  /** 捕获阶段先判断这一下 Esc 是不是给设置之上的浮层（有些浮层关自己时不 preventDefault）。 */
+  /** Track in capture phase whether Esc belongs to a higher overlay (some overlays close without preventDefault). */
   const escapeClaimed = useRef(false)
 
   useLayoutEffect(() => {
     const root = rootRef.current
     if (!root) return
-    // StrictMode 会 setup → cleanup → setup：第二次 setup 取消第一次 cleanup 排的还原帧。
+    // StrictMode runs setup -> cleanup -> setup: cancel the restore frame scheduled by the first cleanup.
     cancelAnimationFrame(restoreFrame.current)
     const active = document.activeElement
     if (active instanceof HTMLElement && active !== document.body && !root.contains(active)) {
@@ -157,7 +155,7 @@ export function useSettingsDialogFocus({
       root
     first.focus({ preventScroll: true })
     return () => {
-      // 等宿主把视图切回去再还原：手机顶栏 / 桌面侧栏入口可能同一帧重挂载。
+      // Wait one frame for host view switch so mobile top bar / desktop sidebar triggers have remounted.
       restoreFrame.current = window.requestAnimationFrame(() => {
         const target =
           restoreTriggerOf(returnFocus.current) ?? visibleSettingsTrigger() ?? firstFocusableOutsideSettings()
@@ -169,15 +167,13 @@ export function useSettingsDialogFocus({
   useEffect(() => {
     const root = rootRef.current
     if (!root) return
-    // 捕获阶段判定「按下时是否真有更高一层浮层」，并让设置在最上层时自己消费 Esc：
-    //   - 有的对话框在自己的 onKeyDown 里关自己但不 preventDefault，等冒泡到 window 时
-    //     DOM 已经没了；必须在捕获阶段记账。
-    //   - 外壳也可能在 window 冒泡层响应 Esc；如果设置不先
-    //     stopPropagation，就会一次 Esc 连退两层。设置是当前最上层，捕获阶段截住它。
+    // Decide in capture phase whether a higher overlay is open, and consume Esc here when settings is on top:
+    //   - Some dialogs close in onKeyDown without preventDefault, leaving the DOM gone by the time window bubble runs.
+    //   - Outer shells may also listen on window bubble; without stopPropagation, one Esc would close two layers.
     const onKeyDownCapture = (event: KeyboardEvent) => {
       if (event.key !== "Escape") return
       const target = event.target instanceof Element ? event.target : null
-      // 快捷键录制 / 输入法组字：Esc 属于控件本身，不关设置。
+      // Shortcut capture / IME composition: Esc belongs to the control itself, don't close settings.
       if (target?.closest('.settings-keycap-capture[aria-pressed="true"]') || event.isComposing) {
         escapeClaimed.current = true
         return
@@ -186,19 +182,19 @@ export function useSettingsDialogFocus({
       escapeClaimed.current = claimed
       if (claimed || event.defaultPrevented) return
       event.preventDefault()
-      // 阻止手机壳 / 桌面壳在 window 冒泡层再执行一次「退出设置」。
+      // Prevent mobile / desktop shell bubble listeners from closing settings a second time.
       event.stopPropagation()
       escapeRef.current()
     }
     const onKeyDown = (event: KeyboardEvent) => {
       if (event.key === "Escape") {
-        // 正常路径在捕获阶段已经处理（并 stopPropagation）；这里只清掉本次记账，
-        // 防止更高一层浮层关掉后，冒泡阶段再关设置。
+        // Normal path already handled Esc in capture phase (and stopped propagation); just clear the flag
+        // so closing a higher overlay doesn't also close settings in bubble phase.
         escapeClaimed.current = false
         return
       }
       if (event.key !== "Tab") return
-      // 更高一层浮层自己管焦点（Radix 对话框有自己的陷阱）。
+      // Higher overlays manage their own focus (Radix dialogs trap focus internally).
       if (hasOpenNestedOverlay(root)) return
       const focusables = focusableWithin(root)
       if (focusables.length === 0) {
@@ -209,14 +205,14 @@ export function useSettingsDialogFocus({
       const active = document.activeElement as HTMLElement | null
       const index = active ? focusables.indexOf(active) : -1
       if (event.shiftKey) {
-        // 首项（或焦点已不在设置内）再 Shift+Tab → 末项。
+        // Shift+Tab from first item (or outside settings) wraps to last item.
         if (index <= 0) {
           event.preventDefault()
           focusables[focusables.length - 1].focus({ preventScroll: true })
         }
         return
       }
-      // 末项（或焦点已不在设置内）再 Tab → 首项。
+      // Tab from last item (or outside settings) wraps to first item.
       if (index === -1 || index === focusables.length - 1) {
         event.preventDefault()
         focusables[0].focus({ preventScroll: true })

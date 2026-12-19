@@ -4,58 +4,59 @@ import { GhostIconButton, TitleBar } from "@/components/kit"
 import { ChevronLeft, Ellipsis, PanelRight, Plus, Search, SquareTerminal } from "@/components/kit/icons"
 import { PiIconButton, PiMark, PiPlatformIcon } from "./PiMark"
 import { usePiControllableOpen, usePiLayer, usePiStatic } from "./layers"
+import { t, tpl } from "../../../i18n/index.ts"
 
 export interface PiTopBarProps {
   /**
-   * desktop：主区顶栏 44（kit TitleBar variant=main）；phone-list：列表页（PiMark + Pi-Remote，右侧搜索 / 新建）；
-   * phone-chat：对话页（‹ 返回 + 计数、居中标题 + 设备图标、…）；phone-page：推入页（‹ + 页名）。
+   * desktop: main top bar 44px (kit TitleBar variant=main); phone-list: list page (PiMark + Pi-Remote, search / new on right);
+   * phone-chat: chat page (< back + count, centered title + device icon, ...); phone-page: pushed page (< + page title).
    */
   variant: "desktop" | "phone-list" | "phone-chat" | "phone-page"
-  /** 会话标题 / 页名（phone-page 可传 TextSelector 等节点） */
+  /** Session title / page name (phone-page may pass nodes such as TextSelector) */
   title?: ReactNode
-  /** 标题后的设备小图标（Device.platform） */
+  /** Small device icon after title (Device.platform) */
   platform?: string
-  /** phone-chat：返回键旁的蓝色计数（其他会话的注意力条数），0 / 不传 = 不显示 */
+  /** phone-chat: blue count beside back button (other sessions needing attention); 0 or omitted = hidden */
   backCount?: number
-  /** desktop：标题悬停卡（PiSessionInfoCard） */
+  /** desktop: title hover card (PiSessionInfoCard) */
   hoverCard?: ReactNode
-  /** desktop：悬停卡打开。静态态 = 静态打开（session-info 屏）；可交互时给了就受控，不给就由 Radix HoverCard 按悬停开合 */
+  /** desktop: hover card open state. Static = statically open (session-info screen); interactive = controlled if provided, else Radix HoverCard hover */
   hoverCardOpen?: boolean
-  /** desktop：悬停卡开合（可交互） */
+  /** desktop: hover card open change callback (interactive) */
   onHoverCardOpenChange?: (open: boolean) => void
-  /** desktop：右 pane 打开（分屏钮呈按下态） */
+  /** desktop: right pane open (split button pressed state) */
   paneOpen?: boolean
-  /** desktop：点分屏钮（= ⌘.） */
+  /** desktop: toggle split pane (= Cmd+.) */
   onTogglePane?: () => void
-  /** 右端动作，替换默认按钮 */
+  /** Right-side actions, replacing default buttons */
   actions?: ReactNode
-  /** desktop：false = 不要右端动作槽（主区没有会话时的空顶栏；kit TitleBar showActions） */
+  /** desktop: false omits right-side action slot (empty top bar with no session; kit TitleBar showActions) */
   showActions?: boolean
-  /** phone-list：整条换成搜索框（session-search 屏） */
+  /** phone-list: replace entire bar with search input (session-search screen) */
   search?: ReactNode
-  /** phone-list：点搜索 / 新建 */
+  /** phone-list: search / new session handlers */
   onSearch?: () => void
   onNewSession?: () => void
-  /** phone-chat / phone-page：点 ‹ */
+  /** phone-chat / phone-page: back button click */
   onBack?: () => void
-  /** phone-chat：点标题（打开会话信息 sheet，design B06）。可交互时标题渲染成按钮 */
+  /** phone-chat: title click (opens session info sheet, design B06). Renders title as a button in interactive mode */
   onTitleClick?: () => void
-  /** phone-chat：打开面板与工具（Shell / 终端 / 改动 / 文件） */
+  /** phone-chat: open panels and tools (Shell / Terminal / Changes / Files) */
   onOpenPane?: () => void
-  /** P4 契约：静态态（画廊截图）。不传时取 PiStaticContext */
+  /** P4 contract: static mode (gallery screenshots). Defaults to PiStaticContext */
   static?: boolean
   className?: string
 }
 
 /**
- * phone-chat / phone-page 的返回键：‹ + 可选蓝色计数，点击区 48 高。
- * 计数不播报，写进名称（design §4.7）：phone-chat"返回会话列表，3 个会话需要处理"；phone-page"返回"。
+ * Back button for phone-chat / phone-page: ‹ + optional blue count, 48px hit height.
+ * Count is folded into the accessible label (design §4.7): phone-chat "Back to session list, 3 sessions need attention"; phone-page "Back".
  */
 function BackButton({ count, toList = false, onClick }: { count?: number; toList?: boolean; onClick?: () => void }) {
   return (
     <button
       type="button"
-      aria-label={toList ? (count ? `返回会话列表，${count} 个会话需要处理` : "返回会话列表") : "返回"}
+      aria-label={toList ? (count ? tpl`Back to session list, ${count} sessions need attention` : t("Back to session list")) : t("Back")}
       data-pi-back=""
       onClick={onClick}
       className="inline-flex h-12 min-w-12 shrink-0 items-center rounded-full pr-2 pl-1.5 text-(--cw-text) outline-none select-none"
@@ -71,24 +72,24 @@ function BackButton({ count, toList = false, onClick }: { count?: number; toList
 }
 
 /**
- * 可交互时给标题加焦点兜底标记（design §4.7：弹窗 / sheet 的触发元素不在了，焦点回顶栏标题）。
- * tabIndex -1：只能被程序聚焦，不进 Tab 顺序。静态态不加，DOM 与冻结版一致。
+ * Adds focus fallback attributes to the title in interactive mode (design §4.7: when a dialog/sheet trigger vanishes, focus returns to top bar title).
+ * tabIndex -1 allows programmatic focus without entering Tab order. Omitted in static mode so DOM matches the frozen version.
  */
 function fallbackProps(interactive: boolean) {
   return interactive
     ? {
         "data-pi-focus-fallback": "",
         tabIndex: -1,
-        // 焦点被送回这里（弹窗关了、触发元素没了）时不要顺带弹出标题悬停卡：Radix HoverCard.Trigger 的 onFocus 会跳过已 preventDefault 的事件
+        // Avoid popping the title hover card when focus returns here (dialog closed and trigger gone): Radix HoverCard.Trigger skips prevented events
         onFocus: (event: FocusEvent) => event.preventDefault(),
       }
     : {}
 }
 
 /**
- * 顶栏（design §6.3）。桌面用 kit TitleBar（标题胶囊 + 悬停卡 + 右端 … / 分屏），高改成 44；
- * 手机三种形态 compose from kit GhostIconButton（点击区 48×48，design §4.4）。
- * 可交互（P4.1）：桌面标题悬停卡 = TitleBar 的 Radix HoverCard（打开期间登记为 overlay 层，Esc 由 Radix 关）；手机点标题回调 onTitleClick。
+ * Top bar (design §6.3). Desktop uses kit TitleBar (title capsule + hover card + ... / split pane), height 44px;
+ * three phone variants compose from kit GhostIconButton (48x48 hit target, design §4.4).
+ * Interactive (P4.1): desktop title hover card uses TitleBar's Radix HoverCard (registered as overlay layer, Esc closes via Radix); phone title click calls onTitleClick.
  */
 export function PiTopBar({
   variant,
@@ -132,17 +133,17 @@ export function PiTopBar({
         titleMaxWidth={560}
         hoverCard={hoverCard}
         {...(isStatic ? { hoverCardOpen } : { hoverCardOpen: cardOpen, onHoverCardOpenChange: setCardOpen })}
-        // 悬停卡距标题 6（design §3.3 session-info；kit 默认 10，kit-requests pi a3）
+        // Hover card sits 6px from title (design §3.3 session-info; kit default 10, kit-requests pi a3)
         hoverCardOffset={6}
         showActions={showActions}
         actions={
           actions ?? (
             <>
-              <GhostIconButton label="会话菜单" title="会话菜单" icon={<Ellipsis />} />
+              <GhostIconButton label={t("Session menu")} title={t("Session menu")} icon={<Ellipsis />} />
               <GhostIconButton
                 data-pi-pane-toggle=""
-                label="右侧面板"
-                title="右侧面板"
+                label={t("Right panel")}
+                title={t("Right panel")}
                 icon={<PanelRight />}
                 forced={paneOpen ? "pressed" : undefined}
                 onClick={onTogglePane}
@@ -175,8 +176,8 @@ export function PiTopBar({
         <span className="ml-auto flex items-center">
           {actions ?? (
             <>
-              <PiIconButton label="搜索会话" icon={<Search />} onClick={onSearch} />
-              <PiIconButton label="新建会话" icon={<Plus />} onClick={onNewSession} />
+              <PiIconButton label={t("Search sessions")} icon={<Search />} onClick={onSearch} />
+              <PiIconButton label={t("New session")} icon={<Plus />} onClick={onNewSession} />
             </>
           )}
         </span>
@@ -193,8 +194,8 @@ export function PiTopBar({
         </span>
         <span className="flex min-w-0 items-center justify-center">
           {interactive && onTitleClick ? (
-            // 点标题出会话信息 sheet（design B06）；按钮本身就能被程序聚焦，兜底标记直接挂在它上面。
-            // 点击区高 44（design §4.4）：按钮 h-11 竖向居中，字的位置和静态态一样；截断放在里面的 span 上
+            // Title tap opens session info sheet (design B06); button is programmatically focusable, so fallback attribute lives directly on it.
+            // Hit height 44px (design §4.4): h-11 vertically centered matches static text position; truncation lives on the inner span
             <button
               type="button"
               aria-haspopup="dialog"
@@ -217,13 +218,13 @@ export function PiTopBar({
               {onOpenPane && (
                 <PiIconButton
                   data-cw-id="pi-topbar-pane"
-                  label="面板与工具"
-                  title="打开 Shell / 改动 / 文件"
+                  label={t("Panels & tools")}
+                  title={t("Open Shell / Changes / Files")}
                   icon={<SquareTerminal />}
                   onClick={onOpenPane}
                 />
               )}
-              <PiIconButton label="会话菜单" icon={<Ellipsis />} />
+              <PiIconButton label={t("Session menu")} icon={<Ellipsis />} />
             </>
           )}
         </span>

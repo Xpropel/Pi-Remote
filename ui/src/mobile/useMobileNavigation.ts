@@ -2,9 +2,9 @@ import { useCallback, useEffect, useRef, useState } from "react"
 import { mobileRouteUrl, parseMobileRoute, routeSession, type MobileRoute } from "./model"
 
 type OverlayOptions = {
-  /** 当前打开的弹层数：UiProvider 的 dialog stack + 移动壳自己的 Sheet/菜单。 */
+  /** Count of currently open overlays: UiProvider dialog stack + mobile shell Sheet/menu. */
   overlayCount: number
-  /** 按层级从高到低关闭一层（dialog → 菜单 → Sheet）。 */
+  /** Close one layer from highest to lowest (dialog → menu → Sheet). */
   closeTopOverlay: () => void
 }
 
@@ -29,13 +29,13 @@ function currentUrl(route: MobileRoute): string {
 }
 
 /**
- * 第 3 章 §3.1.1 的 L0/L1 导航栈。
+ * Chapter 3 §3.1.1 L0/L1 navigation stack.
  *
- * - 列表是根；从列表打开会话 pushState，已在对话页换会话 replaceState；返回用浏览器回退，不自己造第二套栈。
- * - 深链首次进入时先把当前历史项改写成 index，再 push conversation，
- *   所以刷新/分享后按一次返回一定回到对应设备的列表，不会直接退出站点。
- * - 弹层打开时压一条同 URL 的哨兵；popstate 先关最上层，再回列表，最后才退出。
- * - URL 只写 device/session 两个 query，其他 query 原样保留。
+ * - List is root; opening a session from list calls pushState, switching on conversation page calls replaceState; back uses browser history, no second stack.
+ * - On deep-link initial entry, rewrite current history entry as index first, then push conversation,
+ *   so after refresh/share pressing back once returns to that device list instead of exiting the site.
+ * - Opening an overlay pushes a same-URL sentinel; popstate closes top layer first, then returns to list, then exits.
+ * - URL writes only device/session query params; preserve all other params verbatim.
  */
 export function useMobileNavigation({ overlayCount, closeTopOverlay }: OverlayOptions): MobileNavigation {
   const [route, setRoute] = useState<MobileRoute>(() => parseMobileRoute(location.search))
@@ -46,7 +46,7 @@ export function useMobileNavigation({ overlayCount, closeTopOverlay }: OverlayOp
   const ignorePopRef = useRef(0)
   const poppedRef = useRef(false)
   const initRef = useRef(false)
-  /** 转场期间锁第二次路由（350ms 超时保护，§3.1.4）。 */
+  /** Lock second navigation during transition (350ms timeout guard, §3.1.4). */
   const routeLockRef = useRef(0)
 
   useEffect(() => {
@@ -66,7 +66,7 @@ export function useMobileNavigation({ overlayCount, closeTopOverlay }: OverlayOp
     setRoute((prev) => (routeSession(prev) === routeSession(next) && prev.screen === next.screen && prev.deviceId === next.deviceId ? prev : next))
   }, [])
 
-  // 首次挂载：把历史栈整理成 [index, conversation?]。
+  // First mount: normalize history stack to [index, conversation?].
   useEffect(() => {
     if (initRef.current) return
     initRef.current = true
@@ -91,7 +91,7 @@ export function useMobileNavigation({ overlayCount, closeTopOverlay }: OverlayOp
         return
       }
       if (overlayRef.current > 0) {
-        // 用户按返回：关闭最上层，保留当前路由。
+        // User pressed back: close top overlay, keep current route.
         poppedRef.current = true
         closeRef.current()
         return
@@ -102,7 +102,7 @@ export function useMobileNavigation({ overlayCount, closeTopOverlay }: OverlayOp
     return () => window.removeEventListener("popstate", onPop)
   }, [applyRoute])
 
-  // 每个弹层对应一条哨兵；关闭按钮主动关层时把它消费掉，避免留下空历史项。
+  // One sentinel per overlay; consume it when a close button dismisses a layer so no empty history entry lingers.
   useEffect(() => {
     const prev = prevOverlayRef.current
     prevOverlayRef.current = overlayCount
@@ -134,10 +134,10 @@ export function useMobileNavigation({ overlayCount, closeTopOverlay }: OverlayOp
       const next: MobileRoute = { screen: "conversation", sessionId, ...(deviceId ? { deviceId } : {}) }
       const saved = state()
       if (saved.__piMobile === "conversation" && !saved.__piMobileLayer) {
-        // 已在对话项上换会话（抽屉、命令面板、新会话起好）：原地换掉，栈仍是 [index, conversation]，返回一次就回列表。
+        // Switching sessions while already on conversation entry (drawer, command palette, newly started session): replace in place so stack stays [index, conversation].
         window.history.replaceState({ __piMobile: "conversation" }, "", currentUrl(next))
       } else {
-        // 让即将成为「下层」的列表历史项也带上设备，返回后刷新仍停在同一台设备。
+        // Stamp device onto the list entry about to become the lower layer so refresh after back stays on the same device.
         window.history.replaceState({ __piMobile: "index" }, "", currentUrl({ screen: "index", deviceId }))
         window.history.pushState({ __piMobile: "conversation" }, "", currentUrl(next))
       }

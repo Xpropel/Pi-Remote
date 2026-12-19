@@ -24,16 +24,16 @@ import { PiRoot, PiTopBar } from "@/components/pi/shared"
 export const piScreen: PiScreenMeta = {
   id: "session-search",
   area: "a",
-  title: "搜索会话",
+  title: "Session search",
   states: [
-    "无结果（「没有匹配的会话」+「清空搜索」）",
-    "正文搜索中（Spinner +「正在 MacBook Pro 上搜索…」）",
-    "正文搜索出错（设备未连接 / 没有在运行的会话 / 超时 / 扩展不支持，四种文案 + 重新搜索）",
-    "截断（「已扫 50/120 个会话文件，结果可能不全」）",
-    "查询不足 2 字（只做标题过滤，不出现「在正文中搜索」）",
+    "No results (\"No matching sessions\" + \"Clear search\")",
+    "Body search running (Spinner + \"Searching on MacBook Pro…\")",
+    "Body search error (device offline / no running session / timeout / unsupported extension + Retry)",
+    "Truncated (\"Scanned 50/120 session files; results may be incomplete\")",
+    "Query under 2 chars (title filter only; hides \"Search inside messages\")",
   ],
   notes:
-    "C10 C11。查询「键盘」：标题匹配 2（本地过滤标题 / 首条消息）+ 已点过「在正文中搜索」的内容匹配 2（search_session_bodies，在 MacBook Pro 上搜，扫完 13 个会话文件）。命中词加粗、不用底色。推断：搜索框做成白底细描边框（design 写 MenuSearch 样式：无框 + 下分隔线；放在侧栏灰底上不易辨认）、内容匹配行两行（标题 + 片段）+ 行尾「命中 N 条」。",
+    "C10 C11. Query \"keyboard\": 2 title matches (local filter on title / first message) + 2 content matches after clicking \"Search inside messages\" (search_session_bodies on MacBook Pro across 13 session files). Matched terms are bolded with no background highlight. Inferred: white bordered search input (design specifies borderless MenuSearch with bottom divider, which lacked contrast on the gray sidebar) and 2-line body match rows (title + snippet) with trailing \"N matches\".",
 }
 
 function sections(): PiSearchSection[] {
@@ -46,12 +46,12 @@ function sections(): PiSearchSection[] {
       ...base,
       subtitle: hit.snippets[0]?.text ?? "",
       highlight: A_SEARCH_QUERY,
-      trailingText: `命中 ${hit.matchCount} 条`,
+      trailingText: `${hit.matchCount} ${hit.matchCount === 1 ? "match" : "matches"}`,
     }
   })
   return [
-    { key: "title", label: `标题匹配 ${titles.length}`, rows: titles },
-    { key: "body", label: `内容匹配 ${bodies.length}${device ? ` · ${device.name}` : ""}`, rows: bodies },
+    { key: "title", label: `Title matches ${titles.length}`, rows: titles },
+    { key: "body", label: `Content matches ${bodies.length}${device ? ` · ${device.name}` : ""}`, rows: bodies },
   ]
 }
 
@@ -70,7 +70,7 @@ export default function Screen({ viewport, theme }: PiScreenProps) {
                 <>
                   <ASearchField variant="phone" value={A_SEARCH_QUERY} />
                   <ATextButton touch className="text-[16px] text-(--cw-text)">
-                    取消
+                    Cancel
                   </ATextButton>
                 </>
               }

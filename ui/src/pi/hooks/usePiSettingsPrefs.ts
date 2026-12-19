@@ -1,13 +1,13 @@
 /**
- * 设置页 v2 · 宿主读取本机偏好（React 接线）。
+ * Settings page v2 · host reader for local preferences (React wiring).
  *
- * 设置页把 `pi_remote_pi_settings_v2` 写在 localStorage；设置页与宿主不在同一份 React
- * 状态里，所以宿主用「同标签页事件 + storage 事件 + 交互事件 + 轻量轮询」观察同一份键：
- *   - 同标签页：设置页写完立即派发 SETTINGS_PREFS_EVENT，宿主同步回读（隐私 / 发送键当帧生效）；
- *   - 跨标签页：storage 事件；
- *   - 兜底：1 秒轮询一次（只比较原始字符串，没变就不 setState）。
+ * Settings page writes `pi_remote_pi_settings_v2` to localStorage; settings page and host live in separate React
+ * trees, so the host observes the same key via "same-tab event + storage event + interaction events + light polling":
+ *   - Same tab: settings dispatches SETTINGS_PREFS_EVENT right after write; host reads synchronously (privacy / send key take effect this frame);
+ *   - Cross tab: storage event;
+ *   - Fallback: 1s polling (compares raw string only, skips setState if unchanged).
  *
- * 只读不写：宿主绝不修改设置页的偏好对象；默认值 / 坏值校验统一走 settings/model.ts。
+ * Read-only: host never mutates the settings preference object; defaults / bad-value validation live in settings/model.ts.
  */
 import { useCallback, useEffect, useLayoutEffect, useRef, useState } from "react"
 import { readPiSettingsPrefs } from "../model/settingsHost.ts"
@@ -42,9 +42,9 @@ function snapshotOf(storage: SettingsStorage | null): PrefsSnapshot {
 }
 
 export interface UsePiSettingsPrefsOptions {
-  /** 测试 / 预览可注入；不传用 window.localStorage。 */
+  /** Injectable for tests / previews; defaults to window.localStorage. */
   storage?: SettingsStorage | null
-  /** 轮询间隔（ms）；0 = 不轮询（跨标签页 / 交互事件仍生效）。 */
+  /** Polling interval (ms); 0 = disable polling (cross-tab / interaction events still work). */
   pollMs?: number
 }
 
@@ -70,7 +70,7 @@ export function usePiSettingsPrefs(options: UsePiSettingsPrefsOptions = {}): Set
     document.addEventListener("keydown", refresh, true)
     document.addEventListener("input", refresh, true)
     document.addEventListener("change", refresh, true)
-    // 设置页写完存储后立即广播：不必等轮询，隐私属性 / 发送键在点击当帧换用新偏好。
+    // Broadcast immediately after settings writes storage: no need to wait for poll; privacy attrs / send key switch in the same frame.
     window.addEventListener(SETTINGS_PREFS_EVENT, refresh)
     window.addEventListener("storage", refresh)
     window.addEventListener("focus", refresh)

@@ -1,12 +1,12 @@
 import type { Item } from "../../../relay/transcript.ts"
 
-/** 重新回答会重发的那条用户消息：text 为空 = 只有图片（扩展会拒绝，图片本来也不重发） */
+/** User message resent by regenerate: empty text means image-only (extension rejects it; images are never resent) */
 export interface PiRegenerateTarget {
   text: string
   images: number
 }
 
-/** 和扩展 cmdRegenerate 取同一条：最后一条已交给 pi 的用户消息；发送失败、还在发、排队等注入的都不算 */
+/** Matches extension cmdRegenerate: last user message already delivered to pi; failed, sending, or queued messages do not count */
 export function regenerateTargetOf(items: readonly Item[]): PiRegenerateTarget | null {
   for (let i = items.length - 1; i >= 0; i -= 1) {
     const item = items[i]

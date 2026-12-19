@@ -13,6 +13,7 @@ import {
   type ScheduleCreateInput,
   type ScheduleEntry,
 } from "./schedule.ts"
+import { t } from "../i18n/index.ts"
 
 export interface UseRelayDialogsAndSchedulesArgs {
   roomRef: MutableRefObject<string>
@@ -54,7 +55,7 @@ export function useRelayDialogsAndSchedules(args: UseRelayDialogsAndSchedulesArg
     (room: string, dialogId: string, answer: DialogAnswer): Promise<DialogAnswerResult> => {
       if (!room) return Promise.resolve("error")
       const fail = (): DialogAnswerResult => {
-        pushNotice({ level: "error", title: "答案发送失败，请重试" })
+        pushNotice({ level: "error", title: t("Failed to send answer. Please try again") })
         return "error"
       }
       const run = async (): Promise<DialogAnswerResult> => {
@@ -71,7 +72,7 @@ export function useRelayDialogsAndSchedules(args: UseRelayDialogsAndSchedulesArg
           () => "ok" as const,
           (error: unknown) => {
             if (errorCode(error) === "dialog_gone") {
-              pushNotice({ level: "info", title: "这个弹窗已被处理" })
+              pushNotice({ level: "info", title: t("This dialog has already been handled") })
               return "gone" as const
             }
             return fail()
@@ -102,7 +103,7 @@ export function useRelayDialogsAndSchedules(args: UseRelayDialogsAndSchedulesArg
   const createSchedule = useCallback(
     (input: ScheduleCreateInput): Promise<ScheduleEntry | null> => {
       const room = roomRef.current
-      if (!room) return Promise.reject(new RelayError("no_room", "还没有打开的会话"))
+      if (!room) return Promise.reject(new RelayError("no_room", t("No session is open")))
       return sendQuery({ type: "schedule_create", roomId: room, ...input }).then((msg) => {
         const entries = parseScheduleEntries([msg.data])
         return entries[0] ?? null

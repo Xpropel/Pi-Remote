@@ -4,13 +4,13 @@ import { GhostIconButton, type GhostIconButtonProps } from "@/components/kit"
 import { LaptopMinimal, Monitor, Server, type IconComponent } from "@/components/kit/icons"
 
 export interface PiMarkProps {
-  /** 边长（CSS px），默认 20 */
+  /** Side length (CSS px), default 20 */
   size?: number
   className?: string
 }
 
 /**
- * 单色品牌标（design K 清单·品牌标志）：圆角方块 + π。浅色黑块白 π，深色反白（跟 --cw-primary / --cw-primary-fg 走）。推断。
+ * Monochrome brand mark (design checklist K brand logo): rounded square + π. Dark-on-light inverted in dark mode via --cw-primary / --cw-primary-fg. Inferred.
  */
 export function PiMark({ size = 20, className }: PiMarkProps) {
   const glyph = Math.round(size * 0.64)
@@ -35,7 +35,7 @@ export function PiMark({ size = 20, className }: PiMarkProps) {
   )
 }
 
-/** 设备平台 → 图标：darwin / macos → 笔记本；win32 / windows → 显示器；linux → 服务器；其他 → 显示器 */
+/** Device platform -> icon: darwin / macos -> laptop; win32 / windows -> monitor; linux -> server; other -> monitor */
 export function piPlatformIconOf(platform: string | null | undefined): IconComponent {
   const key = (platform || "").trim().toLowerCase()
   if (key === "darwin" || key === "macos" || key === "mac") return LaptopMinimal
@@ -45,7 +45,7 @@ export function piPlatformIconOf(platform: string | null | undefined): IconCompo
 
 export interface PiPlatformIconProps {
   platform: string
-  /** 默认 14 */
+  /** Default 14 */
   size?: number
   className?: string
 }
@@ -56,13 +56,13 @@ export function PiPlatformIcon({ platform, size = 14, className }: PiPlatformIco
 }
 
 export interface PiIconButtonProps extends Omit<GhostIconButtonProps, "label"> {
-  /** 中文无障碍名称（必填，写进 aria-label；design §4.7 v1.2 D-04） */
+  /** Accessible label (required, written to aria-label; design §4.7 v1.2 D-04) */
   label: string
-  /** 图标右上角的小角标（例如数字） */
+  /** Small badge at top-right of the icon (e.g. count) */
   badge?: ReactNode
 }
 
-/** 手机上的图标钮：视觉 20px 图标，点击区 48×48（design §4.4）。基于 kit GhostIconButton */
+/** Phone icon button: 20px icon, 48x48 hit target (design §4.4). Built on kit GhostIconButton */
 export function PiIconButton({ badge, className, ...rest }: PiIconButtonProps) {
   return (
     <span className="relative inline-flex shrink-0">

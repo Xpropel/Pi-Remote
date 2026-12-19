@@ -1,16 +1,16 @@
-/** a/reconnecting：和服务器断开，等第 3 次重连（4 秒后）；离线时发的一条进了本页 outbox。列表和流保留最后状态。 */
+/** a/reconnecting: disconnected from server, waiting for retry #3 (in 4s); one message sent offline is in the local outbox. List and stream preserve last state. */
 import { BASE } from "../shared.ts"
 import { MOCK_NOW, type PiLiveFixture } from "../types.ts"
 
 const fixture: PiLiveFixture = {
   id: "reconnecting",
   now: MOCK_NOW,
-  note: "replica 的 dock 标 S5，但输入框是空的；真实状态机 S5 要有内容，空框断线是 S0（占位与原因照样由 composerReasonOf 给）。",
-  outbox: [{ cid: "w1k2c9f0", text: "顺便看看横屏的时候是不是也跳", status: "queued" }],
+  note: "Replica's dock is labeled S5 even though the input is empty; the real state machine requires content for S5, so an empty disconnected box is S0 (placeholder and reason still come from composerReasonOf).",
+  outbox: [{ cid: "w1k2c9f0", text: "Also check if it jumps in landscape mode", status: "queued" }],
   relay: {
     ...BASE,
     authed: false,
-    status: "未连接",
+    status: "Disconnected",
     everConnected: true,
     retryAt: MOCK_NOW + 4000,
     retryCount: 3,

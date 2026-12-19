@@ -1,7 +1,7 @@
 /**
- * 消息操作行的纯模型：复制内容与可用动作。
- * 只承认已有能力（复制 / 失败重试 / 打开图片）；删除、引用、朗读等
- * 没有协议或命令来源的动作永远不出现在这里。
+ * Pure model for message action rows: copy payload and available actions.
+ * Only exposes real capabilities (copy / retry failed / open images); actions with no protocol or command backing
+ * (delete, quote, read aloud, etc.) never appear here.
  */
 
 export type CopyKind = "markdown" | "plain"
@@ -19,11 +19,11 @@ export type MessageActionInput = {
   canRetry?: boolean
   hasImages?: boolean
   hasPlainDifference?: boolean
-  /** 空回复/纯图片消息没有可复制正文时，不显示复制假按钮。 */
+  /** Hide fake copy buttons when an empty or image-only message has no copyable text. */
   hasContent?: boolean
 }
 
-/** 助手消息复制的是 Markdown 原文：按出现顺序取文本块，以空行拼接。 */
+/** Assistant copy payload is raw Markdown: concatenate text blocks in order separated by blank lines. */
 export function assistantMarkdown(blocks: readonly MessageBlockLike[]): string {
   return blocks
     .filter((block) => block.kind === "text" && typeof block.text === "string" && block.text.trim().length > 0)
@@ -33,8 +33,8 @@ export function assistantMarkdown(blocks: readonly MessageBlockLike[]): string {
 }
 
 /**
- * 把 Markdown 粗略降级为纯文本（复制纯文本用）。只去标记，不改写词句；
- * 代码围栏去掉 ``` 但保留代码，链接保留文字与 URL。
+ * Roughly downgrade Markdown to plain text (for copy-as-plain-text). Strips syntax without rewording;
+ * removes ``` fences while keeping code, preserves link text and URL.
  */
 export function markdownToPlainText(markdown: string): string {
   let text = markdown.replace(/\r\n?/g, "\n")
@@ -56,7 +56,7 @@ export function markdownToPlainText(markdown: string): string {
   return text.trim()
 }
 
-/** 消息级复制值：用户 = 原文；助手 = 文本块 Markdown / 其纯文本降级。 */
+/** Message copy payload: user = raw text; assistant = text block Markdown / plain-text downgrade. */
 export function messageCopyValues(kind: "user" | "assistant", content: string | readonly MessageBlockLike[]): {
   markdown: string
   plain: string
@@ -70,8 +70,8 @@ export function messageCopyValues(kind: "user" | "assistant", content: string | 
 }
 
 /**
- * 可用动作白名单。流式中不出操作行；没有失败/图片/纯文本差异时
- * 对应动作不出现，不占用位置、不置灰假按钮。
+ * Allowlist of available actions. Hidden while streaming; actions without error / image / plain-text difference
+ * are omitted instead of reserving space or showing disabled placeholders.
  */
 export function messageActionKinds(input: MessageActionInput): MessageActionKind[] {
   if (input.live) return []

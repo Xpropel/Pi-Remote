@@ -1,16 +1,16 @@
 /**
- * 网页删掉的会话（P8 R25，编排 10-26 00:40）。纯函数，node --test 直接加载；storage 由调用方传入（拿不到 localStorage 时传 null，等于不记）。
- * - 为什么：relay 把会话的离线房间留在名册里，直到房间被驱逐（rooms.evictIdle：离线、没人看、最近活动超过 roomIdleEvictMs，默认 6 小时）；
- *   会话文件删掉、索引打了墓碑也不会把它移出名册。mergeDeviceSessions 又把「没进索引的离线房间」当可回看的行，
- *   于是删掉的会话会以 pi 的标签回到侧栏（远程 R25 复验 B / C）。
- * - 做法：删除成功后在 localStorage 记下会话 id，每条 6 小时后过期（读的时候顺带清掉过期的）。同一个浏览器的所有标签页读同一份记录，
- *   和 P6 的偏好一样各页一致。名册里这些 id 的离线房间去掉；在线房间一律不隐藏（有 pi 正开着它）；
- *   本页正打开的那个房间也留着（别的标签页删了它时，这一页的正文不突然消失，离开以后下一份名册再去掉）。
- * - 管不到的：别的设备（例如手机）没有这份记录，6 小时内仍会看到这一行。真正的修法在 relay（R2/protocol-followups.md「P5 追加」F-R7）。
+ * Sessions deleted from web UI (P8 R25, orch 10-26 00:40). Pure functions, directly loadable with node --test; storage injected (pass null if unavailable).
+ * - Why: relay keeps offline rooms in roster until evicted (rooms.evictIdle: offline, no viewers, idle > roomIdleEvictMs, default 6h);
+ *   deleting the session file and tombstoning the index does not remove it from roster. mergeDeviceSessions also shows unindexed offline rooms as viewable,
+ *   so deleted sessions return to the sidebar under the pi label (remote R25 re-check B / C).
+ * - Approach: record deleted session id in localStorage after success, expiring after 6h (pruned on read). Shared across all tabs in the same browser
+ *   like P6 prefs. Hide offline rooms matching these ids in roster; never hide online rooms (pi has them open);
+ *   also keep the room currently open in this tab (so deleting from another tab does not yank content mid-view; pruned on next roster after leaving).
+ * - Limitation: other devices (e.g. phone) lack this record and still see the row for 6h. True fix belongs in relay (R2/protocol-followups.md "P5 add-on" F-R7).
  */
 export const DELETED_SESSIONS_KEY = "pi_remote_deleted_sessions"
 export const DELETED_SESSION_TTL_MS = 6 * 60 * 60 * 1000
-/** 「仅从本页列表移除」的长效保留期（1 年）。 */
+/** Long retention for "remove from this list only" (1 year). */
 export const HIDDEN_SESSION_TTL_MS = 365 * 24 * 60 * 60 * 1000
 
 export type DeletedSessionsStorage = {
@@ -24,11 +24,11 @@ function write(storage: DeletedSessionsStorage, live: ReadonlyMap<string, number
     if (live.size) storage.setItem(DELETED_SESSIONS_KEY, JSON.stringify(Object.fromEntries(live)))
     else storage.removeItem(DELETED_SESSIONS_KEY)
   } catch {
-    // 隐私模式 / 配额满：记不下就算了，最多是这一行在侧栏里多留一会儿
+    // Private mode / quota full: ignore write failure; at worst the row lingers slightly longer in sidebar
   }
 }
 
-/** 读出还没过期的记录（会话 id → 过期时刻）。过期的、坏的条目顺带清掉并写回；全清掉了就删掉这个键 */
+/** Read non-expired records (session id → expiry ms). Prune expired/invalid entries and rewrite; delete key if empty */
 export function readDeletedSessions(storage: DeletedSessionsStorage | null, now: number): Map<string, number> {
   const live = new Map<string, number>()
   if (!storage) return live
@@ -56,7 +56,7 @@ export function readDeletedSessions(storage: DeletedSessionsStorage | null, now:
   return live
 }
 
-/** 记下刚删掉的会话（ttl 之后过期，默认 6 小时）；返回记下以后还有效的全部记录 */
+/** Record a just-deleted session (expires after ttl, default 6h); return all still-valid records */
 export function rememberDeletedSession(storage: DeletedSessionsStorage | null, id: string, now: number, ttl: number = DELETED_SESSION_TTL_MS): Map<string, number> {
   const live = readDeletedSessions(storage, now)
   if (!id) return live
@@ -66,9 +66,9 @@ export function rememberDeletedSession(storage: DeletedSessionsStorage | null, i
 }
 
 /**
- * 会话清单（get_sessions 的结果）去掉删掉的会话：relay 的索引已经打了墓碑，新拉的清单本来就没有它；
- * 这里管的是别的标签页手里还没刷新的旧清单（storage 事件时过一遍），和删完马上拉到的、索引还没更新的那一份。
- * 没有要去掉的就原样返回同一个数组。
+ * Remove deleted sessions from session list (get_sessions): relay index is tombstoned so fresh lists omit them;
+ * this covers stale lists in other tabs (filtered on storage event) and immediate refetches before index updates.
+ * Return the same array reference if nothing is removed.
  */
 export function withoutDeletedSessions<T extends { id: string }>(sessions: T[], deleted: { has(id: string): boolean; readonly size: number }): T[] {
   if (!deleted.size) return sessions
@@ -77,8 +77,8 @@ export function withoutDeletedSessions<T extends { id: string }>(sessions: T[], 
 }
 
 /**
- * 名册去掉删掉的会话的离线房间：在线的、本页正打开的（keepId）一律留着。
- * 没有要去掉的就原样返回同一个数组（调用方据此判断要不要 setRooms）。
+ * Remove deleted sessions offline rooms from roster: always keep online rooms and the open room (keepId).
+ * Return the same array reference if nothing is removed (callers use it to skip setRooms).
  */
 export function withoutDeletedRooms<T extends { id: string; online: boolean }>(
   rooms: T[],

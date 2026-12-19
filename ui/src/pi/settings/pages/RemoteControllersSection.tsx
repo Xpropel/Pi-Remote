@@ -1,7 +1,7 @@
 /**
- * 设置 › 设备 · 远程控制设备区（Pi 远程方：Web / 手机 / 平板）与「添加控制设备」扫码分享面板。
- * Desktop 与 Mobile DevicesPage 共用同一数据面（relay.remoteControllers）与二维码生成逻辑。
- * 全组件严格不写十六进制 / rgb 字面色值，全部消费 --st-* 令牌与命名色。
+ * Settings > Devices · Remote controller devices (Pi remotes: Web / mobile / tablet) and "Add controller" QR share panel.
+ * Desktop and Mobile DevicesPage share the same data surface (relay.remoteControllers) and QR generation logic.
+ * Strictly avoid hex / rgb color literals in the whole component; consume --st-* tokens and named colors only.
  */
 import { useEffect, useMemo, useState } from "react"
 import { Check, ChevronRight, Copy, Download, Globe, QrCode, RefreshCw, Smartphone, Tablet, X } from "lucide-react"
@@ -26,6 +26,7 @@ import { useSettings } from "../SettingsContext"
 import { SettingsGroup, SettingsStatusDot } from "../ui"
 import { lastOnlineTextOf } from "./devicesLogic"
 import { MobileActionRow, MobileCard, MobileGroup, MobileTag } from "../mobile/atoms"
+import { t, tpl } from "../../../i18n/index.ts"
 
 function ControllerGlyph({ category, size = 18 }: { category: RemoteControllerCategory; size?: number }) {
   const Icon = category === "phone" ? Smartphone : category === "tablet" ? Tablet : Globe
@@ -40,8 +41,8 @@ function appKindLabelOf(appKind: RemoteControllerAppKind): string {
 }
 
 function categoryLabelOf(category: RemoteControllerCategory): string {
-  if (category === "phone") return "手机"
-  if (category === "tablet") return "平板"
+  if (category === "phone") return t("Phone")
+  if (category === "tablet") return t("Tablet")
   return "Web"
 }
 
@@ -180,10 +181,10 @@ function ControllerQrPanel({
       if (ok) {
         hapticSuccess()
         setCopiedKind(kind)
-        onNotify(kind === "url" ? "已复制纯访问地址" : mode === "app" ? "已复制 App 直连链接" : "已复制一键加入链接")
+        onNotify(kind === "url" ? t("Copied plain URL") : mode === "app" ? t("Copied App deep link") : t("Copied one-tap join link"))
         window.setTimeout(() => setCopiedKind((cur) => (cur === kind ? null : cur)), 1800)
       } else {
-        onNotify("复制失败，请手动复制地址")
+        onNotify(t("Copy failed, please copy the URL manually"))
       }
     })
   }
@@ -194,7 +195,7 @@ function ControllerQrPanel({
     void renderQrToPngBlob(qrPayload, 640)
       .then(async (blob) => {
         if (!blob) {
-          onNotify("生成二维码图片失败")
+          onNotify(t("Failed to generate QR code image"))
           return
         }
         if (isAndroidNative()) {
@@ -205,8 +206,8 @@ function ControllerQrPanel({
             encoding: "base64",
             data: base64,
           })
-          if (res?.saved) onNotify("已保存二维码图片，可直接分享给手机扫码")
-          else onNotify("生成二维码图片失败")
+          if (res?.saved) onNotify(t("Saved QR code image — ready to share and scan on mobile"))
+          else onNotify(t("Failed to generate QR code image"))
           return
         }
         const url = URL.createObjectURL(blob)
@@ -217,7 +218,7 @@ function ControllerQrPanel({
         anchor.click()
         document.body.removeChild(anchor)
         window.setTimeout(() => URL.revokeObjectURL(url), 1000)
-        onNotify("已保存二维码图片，可直接分享给手机扫码")
+        onNotify(t("Saved QR code image — ready to share and scan on mobile"))
       })
       .finally(() => setSavingPng(false))
   }
@@ -228,15 +229,13 @@ function ControllerQrPanel({
     <div className={`${clsPrefix} pi-anim-panel`} data-controller-qr-panel="">
       <div className={`${clsPrefix}-head`}>
         <div className={`${clsPrefix}-title-wrap`}>
-          <span className={`${clsPrefix}-title`}>扫码添加控制设备</span>
-          <span className={`${clsPrefix}-sub`}>
-            用另一台手机、平板或浏览器的相机 / Pi-Remote App 扫码即可快速加入
-          </span>
+          <span className={`${clsPrefix}-title`}>{t("Scan QR to add controller device")}</span>
+          <span className={`${clsPrefix}-sub`}>{t("Scan with another phone, tablet, or browser camera / Pi-Remote App to join quickly")}</span>
         </div>
         <button
           type="button"
           className={`${clsPrefix}-close`}
-          aria-label="关闭二维码面板"
+          aria-label={t("Close QR panel")}
           onClick={() => {
             hapticSelection()
             onClose()
@@ -246,29 +245,29 @@ function ControllerQrPanel({
         </button>
       </div>
 
-      {/* 模式切换：共享滑块分段控件（一键扫码加入 / App 直连码 / 仅网址） */}
+      {/* Mode toggle: shared sliding segmented control (One-tap QR join / App direct code / URL only) */}
       <div className={`${clsPrefix}-modes`}>
         <PiSegmentedControl
-          ariaLabel="二维码类型"
+          ariaLabel={t("QR code type")}
           value={mode}
           onChange={setMode}
           fullWidth={variant === "mobile"}
           options={
             hasToken
               ? [
-                  { value: "join", label: "一键扫码加入" },
-                  { value: "app", label: "App 直连码" },
-                  { value: "url", label: "仅网址" },
+                  { value: "join", label: t("One-scan join") },
+                  { value: "app", label: t("App deep link") },
+                  { value: "url", label: t("URL only") },
                 ]
               : [
-                  { value: "app", label: "App 直连码" },
-                  { value: "url", label: "仅网址" },
+                  { value: "app", label: t("App deep link") },
+                  { value: "url", label: t("URL only") },
                 ]
           }
         />
       </div>
 
-      {/* 访问地址选择（由部署端下发公网/临时域名与局域网 IP） */}
+      {/* Access URL selector (public/temporary domain and LAN IP delivered by deployment) */}
       {options.length > 0 ? (
         <div className={`${clsPrefix}-sources`}>
           {options.map((opt) => {
@@ -299,8 +298,8 @@ function ControllerQrPanel({
               setCustomOpen((prev) => !prev)
             }}
           >
-            <span className={`${clsPrefix}-source-badge`}>自定义</span>
-            <span className={`${clsPrefix}-source-url`}>填入临时穿透域名</span>
+            <span className={`${clsPrefix}-source-badge`}>{t("Custom")}</span>
+            <span className={`${clsPrefix}-source-url`}>{t("Enter temporary tunnel URL")}</span>
           </button>
         </div>
       ) : null}
@@ -312,29 +311,27 @@ function ControllerQrPanel({
             inputMode="url"
             value={customInput}
             onChange={(e) => setCustomInput(e.target.value)}
-            placeholder="https://xxxx.trycloudflare.com 或 https://xxxx.cpolar.top"
-            aria-label="自定义公网或临时随机域名"
+            placeholder={t("https://xxxx.trycloudflare.com or https://xxxx.cpolar.top")}
+            aria-label={t("Custom public or temporary tunnel URL")}
             className={`${clsPrefix}-custom-input`}
           />
           {customInput.trim() && !customNormalized ? (
-            <span className={`${clsPrefix}-warn`}>请输入以 http:// 或 https:// 开头的完整地址</span>
+            <span className={`${clsPrefix}-warn`}>{t("Enter a full URL starting with http:// or https://")}</span>
           ) : null}
         </div>
       ) : null}
 
       {onlyLoopback ? (
-        <div className={`${clsPrefix}-warn`}>
-          当前仅检测到本机回环地址，其他设备无法直接访问。请在部署端开启临时随机隧道（--tunnel）或使用局域网 IP，或在上方点击「自定义」填入穿透域名。
-        </div>
+        <div className={`${clsPrefix}-warn`}>{t("Only a local loopback address was detected, which other devices cannot reach. Enable a temporary tunnel (--tunnel) on the host, use a LAN IP, or click Custom above to enter your tunnel URL.")}</div>
       ) : null}
 
-      {/* 二维码主体 */}
+      {/* QR code body */}
       <div className={`${clsPrefix}-body`}>
         <div className={`${clsPrefix}-card`}>
           {qrDataUrl ? (
-            <img src={qrDataUrl} alt="添加控制设备二维码" className={`${clsPrefix}-img`} />
+            <img src={qrDataUrl} alt={t("Add controller device QR code")} className={`${clsPrefix}-img`} />
           ) : (
-            <div className={`${clsPrefix}-empty`}>暂无可用访问地址</div>
+            <div className={`${clsPrefix}-empty`}>{t("No reachable URL available")}</div>
           )}
         </div>
         {activeOrigin ? <div className={`${clsPrefix}-url`}>{activeOrigin}</div> : null}
@@ -348,31 +345,31 @@ function ControllerQrPanel({
             {copiedKind === "payload" ? <Check size={14} strokeWidth={2} aria-hidden="true" /> : <Copy size={14} strokeWidth={1.8} aria-hidden="true" />}
             <span>
               {copiedKind === "payload"
-                ? "已复制"
+                ? t("Copied")
                 : mode === "url"
-                  ? "复制访问地址"
+                  ? t("Copy URL")
                   : mode === "app"
-                    ? "复制 App 直连链接"
-                    : "复制一键加入链接"}
+                    ? t("Copy App link")
+                    : t("Copy join link")}
             </span>
           </button>
           {mode !== "url" ? (
             <button type="button" className={`${clsPrefix}-btn`} disabled={!activeOrigin} onClick={() => copyPayload("url")}>
               {copiedKind === "url" ? <Check size={14} strokeWidth={2} aria-hidden="true" /> : <Copy size={14} strokeWidth={1.8} aria-hidden="true" />}
-              <span>{copiedKind === "url" ? "已复制" : "仅复制网址"}</span>
+              <span>{copiedKind === "url" ? t("Copied") : t("Copy URL only")}</span>
             </button>
           ) : null}
           <button type="button" className={`${clsPrefix}-btn`} disabled={!qrDataUrl || savingPng} onClick={downloadQrImage}>
             <Download size={14} strokeWidth={1.8} aria-hidden="true" />
-            <span>{savingPng ? "保存中…" : "保存二维码"}</span>
+            <span>{savingPng ? t("Saving…") : t("Save QR")}</span>
           </button>
         </div>
         <p className={`${clsPrefix}-note`}>
           {mode === "join"
-            ? "一键加入码通过 #t= 片段传递查看端令牌（不经过代理日志），请仅分享给信任的本人设备。"
+            ? t("The one-scan join QR passes the viewer token via the #t= fragment (never sent to proxy logs). Share only with your own trusted devices.")
             : mode === "app"
-              ? "原生 App 直连码（pi-remote://）可直接唤起已安装的 Android / iOS Pi-Remote App 并自动填入连接配置。"
-              : "当前二维码仅包含访问地址（不含查看端令牌），扫码后需在新设备上手动输入查看端令牌。"}
+              ? t("The native App QR (pi-remote://) opens the installed Android / iOS Pi-Remote App directly and fills the connection settings.")
+              : t("This QR contains only the server URL (no viewer token). Enter the viewer token manually on the new device after scanning.")}
         </p>
       </div>
     </div>
@@ -380,9 +377,9 @@ function ControllerQrPanel({
 }
 
 function controllerStatusLine(ctrl: RemoteController, now: number): string {
-  const parts = ["在线", categoryLabelOf(ctrl.category)]
+  const parts = [t("Online"), categoryLabelOf(ctrl.category)]
   const connected = lastOnlineTextOf(ctrl.connectedAt, now)
-  if (connected) parts.push(`接入于 ${connected}`)
+  if (connected) parts.push(tpl`Connected ${connected}`)
   return parts.join(" · ")
 }
 
@@ -394,22 +391,22 @@ export function DesktopRemoteControllersSection() {
 
   return (
     <SettingsGroup
-      label="远程控制设备"
-      tooltip="展示当前连接到中转服务器的远程控制端（Web 浏览器、手机、平板与原生 App）；点击「添加控制设备」可生成二维码扫码或分享加入。"
+      label={t("Remote control devices")}
+      tooltip={t("Shows remote control clients currently connected to the relay (Web browsers, phones, tablets, and native apps). Click Add controller device to generate a QR code to scan or share.")}
     >
       <div className="settings-ctrl-summary" data-remote-controllers-summary="">
         <div className="settings-ctrl-pills">
           <span className="settings-ctrl-pill">
             <Globe size={13} strokeWidth={1.8} aria-hidden="true" />
-            <span>{`${state.counts.web} 个 Web`}</span>
+            <span>{tpl`${state.counts.web} Web`}</span>
           </span>
           <span className="settings-ctrl-pill">
             <Smartphone size={13} strokeWidth={1.8} aria-hidden="true" />
-            <span>{`${state.counts.phone} 台手机`}</span>
+            <span>{tpl`${state.counts.phone} Phone`}</span>
           </span>
           <span className="settings-ctrl-pill">
             <Tablet size={13} strokeWidth={1.8} aria-hidden="true" />
-            <span>{`${state.counts.tablet} 台平板`}</span>
+            <span>{tpl`${state.counts.tablet} Tablet`}</span>
           </span>
         </div>
         <button
@@ -417,22 +414,20 @@ export function DesktopRemoteControllersSection() {
           className="settings-device-action"
           disabled={refreshing}
           onClick={refresh}
-          title="重新同步当前在线的远程控制端与部署访问地址"
+          title={t("Refresh currently online remote controllers and deployment access URLs")}
         >
           <RefreshCw size={12} strokeWidth={2} aria-hidden="true" />
-          <span className="settings-ctrl-refresh-text">{refreshing ? "刷新中…" : "刷新"}</span>
+          <span className="settings-ctrl-refresh-text">{refreshing ? t("Refreshing…") : t("Refresh")}</span>
         </button>
       </div>
 
       {!state.supported ? (
-        <div className="settings-ctrl-legacy-hint">
-          当前中转服务器暂未升级到 v2.2.2，仅展示本机信息；升级部署端 relay 后可实时查看所有在线 Web / 手机 / 平板设备。
-        </div>
+        <div className="settings-ctrl-legacy-hint">{t("This relay server has not been upgraded to v2.2.2 yet, so only this device is shown. Upgrade the deployed relay to see all online Web, phone, and tablet controllers in real time.")}</div>
       ) : null}
 
       {state.controllers.length === 0 ? (
         <div className="settings-row">
-          <span className="settings-device-empty">暂无在线远程控制设备</span>
+          <span className="settings-device-empty">{t("No online remote control devices")}</span>
         </div>
       ) : (
         state.controllers.map((ctrl) => (
@@ -443,7 +438,7 @@ export function DesktopRemoteControllersSection() {
             <span className="settings-device-meta">
               <span className="settings-device-name">
                 <span>{ctrl.label}</span>
-                {ctrl.self ? <span className="settings-device-default">当前本机</span> : null}
+                {ctrl.self ? <span className="settings-device-default">{t("This device")}</span> : null}
                 <span className="settings-ctrl-tag">{appKindLabelOf(ctrl.appKind)}</span>
               </span>
               <span className="settings-device-status">
@@ -466,8 +461,8 @@ export function DesktopRemoteControllersSection() {
           <QrCode size={17} strokeWidth={1.8} />
         </span>
         <span className="settings-device-meta">
-          <span className="settings-device-name">添加控制设备</span>
-          <span className="settings-device-add-desc">生成二维码供手机、平板或网页扫码 / 分享加入</span>
+          <span className="settings-device-name">{t("Add controller device")}</span>
+          <span className="settings-device-add-desc">{t("Generate a QR code for phones, tablets, or browsers to scan or share")}</span>
         </span>
         <ChevronRight
           size={15}
@@ -499,26 +494,24 @@ export function MobileRemoteControllersSection() {
 
   return (
     <MobileGroup
-      label="远程控制设备"
-      tooltip="展示当前连接到中转服务器的远程控制端（Web、手机、平板与原生 App）；点击「添加控制设备」可生成二维码扫码或分享加入。"
+      label={t("Remote control devices")}
+      tooltip={t("Shows remote controllers currently connected to the relay (Web, phone, tablet, and native apps). Tap Add controller device to generate a QR code to scan or share.")}
       stacked
     >
       <MobileCard>
         <div className="sm-ctrl-summary" data-remote-controllers-summary="">
           <div className="sm-ctrl-pills">
-            <span className="sm-ctrl-pill">{`${state.counts.web} 个 Web`}</span>
-            <span className="sm-ctrl-pill">{`${state.counts.phone} 台手机`}</span>
-            <span className="sm-ctrl-pill">{`${state.counts.tablet} 台平板`}</span>
+            <span className="sm-ctrl-pill">{tpl`${state.counts.web} Web`}</span>
+            <span className="sm-ctrl-pill">{tpl`${state.counts.phone} Phone`}</span>
+            <span className="sm-ctrl-pill">{tpl`${state.counts.tablet} Tablet`}</span>
           </div>
           <button type="button" className="sm-device-action" disabled={refreshing} onClick={refresh}>
-            {refreshing ? "刷新中…" : "刷新"}
+            {refreshing ? t("Refreshing…") : t("Refresh")}
           </button>
         </div>
 
         {!state.supported ? (
-          <div className="sm-ctrl-legacy-hint">
-            当前中转服务器暂未升级到 v2.2.2，仅展示本机信息；升级部署端 relay 后可实时查看所有在线控制端。
-          </div>
+          <div className="sm-ctrl-legacy-hint">{t("This relay server has not been upgraded to v2.2.2 yet, so only this device is shown. Upgrade the deployed relay to see all online controllers in real time.")}</div>
         ) : null}
 
         {state.controllers.map((ctrl) => (
@@ -526,7 +519,7 @@ export function MobileRemoteControllersSection() {
             <div className="sm-device-head">
               <SettingsStatusDot tone="online" />
               <span className="sm-device-name">{ctrl.label}</span>
-              {ctrl.self ? <MobileTag>当前本机</MobileTag> : null}
+              {ctrl.self ? <MobileTag>{t("This device")}</MobileTag> : null}
               <MobileTag>{appKindLabelOf(ctrl.appKind)}</MobileTag>
             </div>
             <div className="sm-device-meta">
@@ -538,8 +531,8 @@ export function MobileRemoteControllersSection() {
 
       <MobileCard>
         <MobileActionRow
-          title="添加控制设备"
-          description="生成二维码供手机、平板或网页扫码加入"
+          title={t("Add controller device")}
+          description={t("Generate a QR code for phones, tablets, or browsers to scan and join")}
           onClick={() => setQrOpen((prev) => !prev)}
         />
         {qrOpen ? (

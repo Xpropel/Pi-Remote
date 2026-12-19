@@ -1,5 +1,6 @@
-// G1 ask_user / G2 审批门的工厂级测试（design-ask-cards.md §3/§4）。
-// 本文件单独设非空 TOKEN：extension.test.mjs 里 TOKEN 为空、工厂会按「未配置」提前返回，测不到注册面。
+// Factory-level tests for G1 ask_user / G2 approval gate (design-ask-cards.md §3/§4).
+// This file sets a non-empty TOKEN separately: extension.test.mjs uses an empty TOKEN, where the
+// factory returns early as "unconfigured", so the registration surface cannot be tested there.
 import test from "node:test"
 import assert from "node:assert/strict"
 import { createJiti } from "jiti"
@@ -29,11 +30,11 @@ function fakePi(toolInfos = []) {
   return { pi, registered, handlers }
 }
 
-test("工厂注册：ask_user 为 model-only 且默认不激活；execute 经定义直达 Bridge", async () => {
+test("Factory registration: ask_user is model-only and inactive by default; execute reaches Bridge directly", async () => {
   const { pi, registered } = fakePi()
   ext.default(pi)
   const def = registered.find((d) => d.name === "ask_user")
-  assert.ok(def, "ask_user 已注册")
+  assert.ok(def, "ask_user registered")
   assert.equal(def.exposure, "model-only")
   assert.equal(def.defaultActive, false)
   assert.deepEqual(def.parameters.required, ["question"])
@@ -42,22 +43,22 @@ test("工厂注册：ask_user 为 model-only 且默认不激活；execute 经定
     confirm: async () => true,
     input: async () => "x",
   }
-  const r = await def.execute("tc-1", { question: "q", options: ["甲", "乙"], allowFreeText: false }, undefined, undefined, { hasUI: true, ui })
-  assert.equal(r.details.answer, "甲")
+  const r = await def.execute("tc-1", { question: "q", options: ["A", "B"], allowFreeText: false }, undefined, undefined, { hasUI: true, ui })
+  assert.equal(r.details.answer, "A")
 })
 
-test("工厂注册：tool_call 审批 handler 在 FORWARD 转发之前注册，默认关时零行为", async () => {
+test("Factory registration: tool_call approval handler registers before FORWARD handler and is a no-op when disabled", async () => {
   const { pi, handlers } = fakePi([{ name: "bash", annotations: { destructiveHint: true } }])
   ext.default(pi)
   const list = handlers.get("tool_call") || []
-  assert.ok(list.length >= 1, "tool_call handler 已注册")
-  const gateHandler = list[0] // 工厂顺序：审批 handler 先于 FORWARD_EVENTS 的转发 handler
-  const ui = { select: async () => { throw new Error("默认关不许弹窗") }, confirm: async () => true, input: async () => "x" }
+  assert.ok(list.length >= 1, "tool_call handler registered")
+  const gateHandler = list[0] // Factory order: approval handler precedes FORWARD_EVENTS forwarding handler
+  const ui = { select: async () => { throw new Error("must not open a dialog when disabled by default") }, confirm: async () => true, input: async () => "x" }
   const out = await gateHandler({ type: "tool_call", toolName: "bash", input: { command: "rm -rf /" } }, { hasUI: true, ui })
-  assert.equal(out, undefined, "默认关：高危调用直接放行")
+  assert.equal(out, undefined, "disabled by default: high-risk call passes through")
 })
 
-test("工厂注册：env 开启审批门后，handler 经 ctx.ui 弹窗并按答复裁决", async () => {
+test("Factory registration: when env enables approval gate, handler prompts via ctx.ui and decides by reply", async () => {
   process.env.PI_REMOTE_APPROVAL_GATE = "1"
   try {
     const { pi, handlers } = fakePi([{ name: "bash", annotations: { destructiveHint: true } }])
@@ -74,7 +75,7 @@ test("工厂注册：env 开启审批门后，handler 经 ctx.ui 弹窗并按答
   }
 })
 
-test("Bridge 开关初始值读 env：ask/gate/tier/tools 名单", () => {
+test("Bridge initial switch values read from env: ask/gate/tier/tools list", () => {
   process.env.PI_REMOTE_ASK_USER = "1"
   process.env.PI_REMOTE_APPROVAL_GATE = "1"
   process.env.PI_REMOTE_APPROVAL_GATE_TIER = "list"
@@ -102,7 +103,7 @@ test("Bridge 开关初始值读 env：ask/gate/tier/tools 名单", () => {
   plain.clearTimers()
 })
 
-test("Bridge 初始值：PI_REMOTE_ASK_USER=0 / PI_REMOTE_DIALOG_REMOTE_ANSWER=0 显式退出默认开", () => {
+test("Bridge initial values: PI_REMOTE_ASK_USER=0 / PI_REMOTE_DIALOG_REMOTE_ANSWER=0 explicitly opt out of default on", () => {
   process.env.PI_REMOTE_ASK_USER = "0"
   process.env.PI_REMOTE_DIALOG_REMOTE_ANSWER = "0"
   try {
@@ -116,7 +117,7 @@ test("Bridge 初始值：PI_REMOTE_ASK_USER=0 / PI_REMOTE_DIALOG_REMOTE_ANSWER=0
   }
 })
 
-test("默认配置下 ask_user 在会话绑定时进入 active set；开关关掉即移除", () => {
+test("By default ask_user enters active set on session bind and is removed when toggled off", () => {
   let active = ["read", "bash", "edit", "write"]
   const b = new ext.Bridge()
   b.pi = {
@@ -126,11 +127,11 @@ test("默认配置下 ask_user 在会话绑定时进入 active set；开关关�
   }
   try {
     b.syncAskUserActivation()
-    assert.deepEqual(active, ["read", "bash", "edit", "write", "ask_user"], "默认开：ask_user 应被加进 active set")
+    assert.deepEqual(active, ["read", "bash", "edit", "write", "ask_user"], "default on: ask_user should be added to active set")
     b.setAskUserEnabled(false)
-    assert.deepEqual(active, ["read", "bash", "edit", "write"], "开关关闭：ask_user 应被移出 active set")
+    assert.deepEqual(active, ["read", "bash", "edit", "write"], "switched off: ask_user should be removed from active set")
     b.setAskUserEnabled(true)
-    assert.deepEqual(active, ["read", "bash", "edit", "write", "ask_user"], "开关重开：ask_user 应回到 active set")
+    assert.deepEqual(active, ["read", "bash", "edit", "write", "ask_user"], "switched back on: ask_user should return to active set")
   } finally {
     b.pi = null
     b.clearTimers()

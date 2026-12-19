@@ -20,6 +20,7 @@ import { piPlatformOf, type PiPlatform } from "@/pi/model/shortcuts"
 import type { PaletteCommand, PaletteSession } from "./types"
 import { C_SECONDARY, type CVariant } from "./styles"
 import { useListNav } from "./useListNav"
+import { t, tpl } from "../../../i18n/index.ts"
 
 const ICON: Record<PaletteCommand["icon"], ReactNode> = {
   new: <AgentPlaneIcon />,
@@ -33,7 +34,7 @@ const ICON: Record<PaletteCommand["icon"], ReactNode> = {
   settings: <Settings />,
 }
 
-/** 命令面板执行的一行：命令（PaletteCommand.key）、会话（PaletteSession.id）或正文命中（A-3） */
+/** A row executed from the command palette: command (PaletteCommand.key), session (PaletteSession.id), or body hit (A-3) */
 export type PiPaletteRun = { kind: "command"; key: string } | { kind: "session"; id: string } | { kind: "bodyHit"; id: string }
 
 /** One body-search hit row in the palette (A-3): title + first snippet + hit count. */
@@ -59,25 +60,25 @@ export interface PiPaletteBodySection {
 
 export interface PiCommandPaletteProps extends PiOverlayControl {
   variant: CVariant
-  /** 命令组（新建会话、切换侧栏…；键帽只写浏览器里真能触发的） */
+  /** Command group (new session, toggle sidebar...; keycaps list only shortcuts that actually work in the browser) */
   commands: PaletteCommand[]
-  /** 会话组：最近的会话（标题、行首标记、"设备名/目录名"） */
+  /** Session group: recent sessions (title, leading marker, "device/directory") */
   sessions: PaletteSession[]
-  /** 选中行（默认第一行"新建会话"；静态态用） */
+  /** Active row (defaults to the first "New session" row; used for static state) */
   activeKey?: string
-  /** 离线：命令行禁用并写原因（states） */
+  /** Offline: disable command rows and show the reason (states) */
   offline?: boolean
-  /** P5：离线时"命令"组标题下的一行灰字原因（不给 = 不写） */
+  /** P5: muted reason line below the Commands header while offline (omit to hide) */
   offlineReason?: string
-  /** P5：没有查询时会话组只列前 N 个（design：最近 4 个）；有查询时在全部 sessions 里搜。不给 = 全列 */
+  /** P5: show only the first N sessions when query is empty (design: 4 recent); search all sessions when querying. Omit to list all */
   recentLimit?: number
-  /** A-3：正文匹配组（宿主按查询在选中设备上搜正文后给；不给 = 没有正文组） */
+  /** A-3: body-match group (supplied by host after searching body text on the selected device; omit to hide) */
   body?: PiPaletteBodySection
-  /** A-3：查询变化通知宿主（宿主据此跑正文搜索；部件内部过滤仍用本地查询） */
+  /** A-3: notify host on query changes (used to run body search; internal filtering still uses local query) */
   onQueryChange?: (query: string) => void
-  /** P4 可交互：执行一行（Enter / 点）。执行后关不关由调用方定（通常 onOpenChange(false) 再执行） */
+  /** P4 interactive: execute a row (Enter / click). Caller decides whether to close afterward (usually onOpenChange(false) then run) */
   onRun?: (row: PiPaletteRun) => void
-  /** P4 可交互：关闭后焦点回哪（默认 = 打开前的焦点元素，design §4.7 焦点表"命令面板"） */
+  /** P4 interactive: focus target on close (defaults to element focused before opening, design §4.7 "command palette") */
   returnFocus?: PiReturnFocus
 }
 
@@ -86,12 +87,12 @@ interface RowProps {
   variant: CVariant
   icon: ReactNode
   label: ReactNode
-  /** 第二行灰字（手机会话行的组名：放行尾会把标题挤得太短） */
+  /** Second-line muted label (group name on phone session rows, avoiding squeezing the title) */
   subtitle?: ReactNode
   trailing?: ReactNode
   active?: boolean
   disabled?: boolean
-  /** P4 可交互：指针移过 = 选中行跟着走；按下不抢搜索框的焦点；点 = 执行 */
+  /** P4 interactive: hover moves active row; mousedown keeps focus on search input; click executes */
   onPointerMove?: () => void
   onClick?: () => void
 }
@@ -144,7 +145,7 @@ function GroupTitle({ variant, children }: { variant: CVariant; children: ReactN
     <div
       role="presentation"
       className={cn(
-        // 组名要读：手机 --cw-pi-text-secondary 在 sheet 白底 5.2:1；桌面面板底更深（secondary 只有 4.47:1），用 --cw-text-2
+        // Group title readability: --cw-pi-text-secondary is 5.2:1 on phone white sheet; desktop panel bg is darker (secondary is 4.47:1), so use --cw-text-2
         "flex shrink-0 items-center select-none",
         variant === "phone" ? C_SECONDARY : "text-(--cw-text-2)",
         variant === "phone" ? "h-8 px-4 text-[13px]" : "h-6 px-[19px] text-(length:--cw-text-sm)",
@@ -155,16 +156,16 @@ function GroupTitle({ variant, children }: { variant: CVariant; children: ReactN
   )
 }
 
-/** 行尾键帽（只写浏览器里真能触发的键，单一来源 PI_SHORTCUT_KEYS；静态画廊按 mac 画，和冻结版一致） */
+/** Trailing keycaps (only shortcuts that trigger in the browser; single source PI_SHORTCUT_KEYS; static gallery renders mac to match frozen baseline) */
 function keysOf(c: PaletteCommand, platform: PiPlatform): string[] | undefined {
   return paletteKeysOf(c.key, platform) ?? c.keys
 }
 
-/** 键帽按字宽撑开：kit 键帽是 17×17 的方块，只放得下 ⌘ ⇧ 这种单字；Windows / Linux 的 Ctrl、Shift 会溢出叠在一起 */
+/** Let keycaps grow to fit text: kit keycaps are 17x17 squares fit only for single glyphs like ⌘/⇧; Windows/Linux Ctrl and Shift would overflow and overlap */
 const KEYCAPS_FIT = "[&>kbd]:w-auto [&>kbd]:min-w-[17px] [&>kbd]:px-[4px]"
 
-/** 列表本体（桌面卡与手机 sheet 共用；静态态） */
-/** 离线原因：命令组标题下一行灰字 */
+/** List body (shared by desktop card and phone sheet; static state) */
+/** Offline reason: muted line below the Commands group header */
 function OfflineReason({ variant, children }: { variant: CVariant; children: ReactNode }) {
   return (
     <div role="note" className={cn("flex shrink-0 items-center", variant === "phone" ? "min-h-8 px-4 text-[13px]" : "min-h-6 px-[19px] text-(length:--cw-text-sm)", C_SECONDARY)}>
@@ -173,7 +174,7 @@ function OfflineReason({ variant, children }: { variant: CVariant; children: Rea
   )
 }
 
-/** 正文匹配组的一行状态文字（搜索中 / 出错 / 部分结果等；与会话行的排版口径分开） */
+/** Status line for the body-match group (searching / error / partial results, etc.; styled separately from session rows) */
 function BodyNote({ variant, children }: { variant: CVariant; children: ReactNode }) {
   return (
     <div className={cn("flex shrink-0 items-center", variant === "phone" ? "min-h-8 px-4 text-[13px]" : "min-h-6 px-[19px] text-(length:--cw-text-sm)", C_SECONDARY)}>
@@ -186,12 +187,12 @@ function PaletteList({ variant, commands, sessions: allSessions, activeKey, offl
   const phone = variant === "phone"
   const active = activeKey ?? commands[0]?.key
   const sessions = recentLimit != null ? allSessions.slice(0, recentLimit) : allSessions
-  // §4.7：↑↓ 选中行用 aria-activedescendant 标出（可交互时写在搜索框上，这里静态态由 listbox 承载）
+  // §4.7: mark the active row with aria-activedescendant (on the input when interactive; on the listbox here in static mode)
   const base = useId()
   const rowId = (key: string) => `${base}-palette-${key}`
   return (
-    <div role="listbox" aria-label="命令与会话" aria-activedescendant={active ? rowId(active) : undefined} tabIndex={-1} className="flex flex-col">
-      <GroupTitle variant={variant}>命令</GroupTitle>
+    <div role="listbox" aria-label={t("Commands and sessions")} aria-activedescendant={active ? rowId(active) : undefined} tabIndex={-1} className="flex flex-col">
+      <GroupTitle variant={variant}>{t("Commands")}</GroupTitle>
       {offline && offlineReason && <OfflineReason variant={variant}>{offlineReason}</OfflineReason>}
       {commands.map((c) => {
         const keys = keysOf(c, "mac")
@@ -209,7 +210,7 @@ function PaletteList({ variant, commands, sessions: allSessions, activeKey, offl
         )
       })}
       <div className={phone ? "mt-2" : "mt-[9px]"}>
-        <GroupTitle variant={variant}>会话</GroupTitle>
+        <GroupTitle variant={variant}>{t("Sessions")}</GroupTitle>
         {sessions.map((s) => (
           <Row
             key={s.id}
@@ -220,7 +221,7 @@ function PaletteList({ variant, commands, sessions: allSessions, activeKey, offl
             active={s.id === active}
             subtitle={phone ? s.group : undefined}
             trailing={
-              // 面板底 --cw-palette-bg 上 secondary 只有 4.47，桌面用 --cw-text-2（§4.6 D-03，R2-C-01）
+              // secondary is only 4.47 on --cw-palette-bg; desktop uses --cw-text-2 (§4.6 D-03, R2-C-01)
               phone ? undefined : <span className="truncate text-(length:--cw-text-sm) text-(--cw-text-2)">{s.group}</span>
             }
           />
@@ -238,7 +239,7 @@ function PaletteList({ variant, commands, sessions: allSessions, activeKey, offl
               label={hit.title}
               active={`body-${hit.id}` === active}
               subtitle={hit.snippet || undefined}
-              trailing={phone ? undefined : <span className="truncate text-(length:--cw-text-sm) text-(--cw-text-2)">{`${hit.group} · 命中 ${hit.matchCount} 条`}</span>}
+              trailing={phone ? undefined : <span className="truncate text-(length:--cw-text-sm) text-(--cw-text-2)">{tpl`${hit.group} · ${hit.matchCount} matches`}</span>}
             />
           ))}
           {body.note ? <BodyNote variant={variant}>{body.note}</BodyNote> : null}
@@ -249,12 +250,12 @@ function PaletteList({ variant, commands, sessions: allSessions, activeKey, offl
 }
 
 /**
- * 命令面板（G01 G07 B14）：⌘K 打开。搜索行（左侧灰 pill"命令 ×"）→"命令"组（行尾键帽，只写浏览器里真能触发的键）
- * →"会话"组（最近 4 个，行首状态标记 + 行尾灰字组名）→ 底部快捷键说明。
- * 桌面：全屏压暗，卡宽 680、距顶 120、圆角 16、--cw-palette-bg（版式参照 ch1/ActionsPalette，Pi 要"命令 / 会话"两组，自组）。
- * 手机：全高 PiSheet，搜索框在顶，行 48，不显示键帽和快捷键行（手机没有这些键）。
- * P4 可交互（design §4.7 焦点表"命令面板"）：桌面是 PiOverlay（焦点进搜索框、圈在面板里、Esc 只关面板、关闭回打开前的焦点），
- * ↑↓ 用搜索框的 aria-activedescendant 标出选中行（跳过禁用行）、Enter 执行；手机是全高 PiSheet，"取消"关闭。
+ * Command palette (G01 G07 B14): opened via ⌘K. Search row (left gray pill "Commands x") -> "Commands" group (trailing keycaps for browser-supported shortcuts)
+ * -> "Sessions" group (4 recent, leading status marker + trailing muted group) -> bottom shortcut hints.
+ * Desktop: dimmed backdrop, 680px card, top 120px, radius 16, --cw-palette-bg (layout modeled on ch1/ActionsPalette, custom two-group split for Pi).
+ * Phone: full-height PiSheet, top search input, 48px rows, no keycaps or shortcut footer.
+ * P4 interactive (design §4.7 focus table "command palette"): desktop uses PiOverlay (focus enters input, trapped, Esc closes only palette, restores prior focus),
+ * up/down sets aria-activedescendant (skipping disabled rows), Enter runs; phone uses full-height PiSheet closed by Cancel.
  */
 export function PiCommandPalette(props: PiCommandPaletteProps) {
   const isStatic = usePiStatic(props.static)
@@ -263,11 +264,11 @@ export function PiCommandPalette(props: PiCommandPaletteProps) {
   if (open === false) return null
   if (variant === "phone") {
     return (
-      <PiSheet static size="full" label="命令面板" bodyClassName="px-2 pb-2">
+      <PiSheet static size="full" label={t("Command palette")} bodyClassName="px-2 pb-2">
         <div className="mx-2 mb-2 flex h-11 shrink-0 items-center gap-2 rounded-[14px] bg-(--cw-chip-bg) px-3 text-[16px] text-(--cw-text-4)">
           <Search aria-hidden strokeWidth={1.5} className="size-[18px] shrink-0" />
-          <span className="min-w-0 flex-1 truncate">搜索命令和会话…</span>
-          <span className="text-[15px] text-(--cw-text-2)">取消</span>
+          <span className="min-w-0 flex-1 truncate">{t("Search commands and sessions…")}</span>
+          <span className="text-[15px] text-(--cw-text-2)">{t("Cancel")}</span>
         </div>
         <PaletteList {...props} />
       </PiSheet>
@@ -276,10 +277,10 @@ export function PiCommandPalette(props: PiCommandPaletteProps) {
   return (
     <div data-slot="pi-command-palette" className="absolute inset-0 z-(--cw-pi-z-modal)">
       <div aria-hidden className="absolute inset-0 bg-(--cw-overlay)" />
-      <div role="dialog" aria-modal="true" aria-label="命令面板" className={PALETTE_CARD}>
+      <div role="dialog" aria-modal="true" aria-label={t("Command palette")} className={PALETTE_CARD}>
         <div className="flex h-12 items-center border-b border-solid border-(--cw-border) px-4">
           <Search aria-hidden strokeWidth={1.5} className="mr-2.5 size-4 shrink-0 text-(--cw-text-4)" />
-          <span className="min-w-0 flex-1 truncate text-[17px] leading-none text-(--cw-text-4)">搜索命令和会话…</span>
+          <span className="min-w-0 flex-1 truncate text-[17px] leading-none text-(--cw-text-4)">{t("Search commands and sessions…")}</span>
         </div>
         <div className="pt-2 pb-2">
           <PaletteList {...props} />
@@ -292,7 +293,7 @@ export function PiCommandPalette(props: PiCommandPaletteProps) {
 const PALETTE_CARD =
   "absolute top-[120px] left-1/2 w-(--cw-palette-w) -translate-x-1/2 overflow-hidden rounded-(--cw-radius-palette) bg-(--cw-palette-bg) shadow-(--cw-shadow-palette)"
 
-/** 可交互的面板：搜索过滤、↑↓ / Enter，桌面 PiOverlay、手机全高 PiSheet */
+/** Interactive palette: search filtering, up/down / Enter, desktop PiOverlay, phone full-height PiSheet */
 function PaletteInteractive({ variant, commands, sessions, offline, offlineReason, recentLimit, body, onQueryChange, open, onOpenChange, onRun, returnFocus }: PiCommandPaletteProps) {
   const phone = variant === "phone"
   const base = useId()
@@ -301,7 +302,7 @@ function PaletteInteractive({ variant, commands, sessions, offline, offlineReaso
   const [query, setQuery] = useState("")
   const [platform] = useState(() => piPlatformOf(typeof navigator === "undefined" ? null : navigator))
   const shownCommands = commands.filter((c) => paletteMatches(query, c.label))
-  // 没有查询：最近 recentLimit 个；有查询：在全部会话里搜
+  // Empty query: recentLimit most recent; non-empty query: search across all sessions
   const shownSessions = query.trim() || recentLimit == null ? sessions.filter((s) => paletteMatches(query, s.title, s.group)) : sessions.slice(0, recentLimit)
   const shownBodyHits = body?.hits ?? []
   const rows: { id: string; run: PiPaletteRun; disabled: boolean }[] = [
@@ -333,12 +334,12 @@ function PaletteInteractive({ variant, commands, sessions, offline, offlineReaso
     <input
       type="text"
       role="combobox"
-      aria-label="搜索命令和会话"
+      aria-label={t("Search commands and sessions")}
       aria-expanded="true"
       aria-controls={listId}
       aria-autocomplete="list"
       aria-activedescendant={activeRow?.id}
-      placeholder="搜索命令和会话…"
+      placeholder={t("Search commands and sessions…")}
       autoComplete="off"
       spellCheck={false}
       value={query}
@@ -349,18 +350,18 @@ function PaletteInteractive({ variant, commands, sessions, offline, offlineReaso
       }}
       onKeyDown={onKeyDown}
       className={cn(
-        // 撑满搜索行的高（手机 44、桌面 48）：点击区 ≥ 44（§4.4）
+        // Fill search row height (phone 44, desktop 48) for >= 44px hit target (§4.4)
         "min-w-0 flex-1 self-stretch border-0 bg-transparent p-0 text-(--cw-text) outline-none placeholder:text-(--cw-text-4)",
         phone ? "text-[16px]" : "text-[17px] leading-none",
       )}
     />
   )
   const list = (
-    <div role="listbox" id={listId} aria-label="命令与会话" className="flex flex-col">
+    <div role="listbox" id={listId} aria-label={t("Commands and sessions")} className="flex flex-col">
       {rows.length === 0 && !body && (
-        <div className={cn("px-4 py-2", phone ? "text-[15px]" : "text-(length:--cw-text-md)", C_SECONDARY)}>没有匹配的命令或会话</div>
+        <div className={cn("px-4 py-2", phone ? "text-[15px]" : "text-(length:--cw-text-md)", C_SECONDARY)}>{t("No matching commands or sessions")}</div>
       )}
-      {shownCommands.length > 0 && <GroupTitle variant={variant}>命令</GroupTitle>}
+      {shownCommands.length > 0 && <GroupTitle variant={variant}>{t("Commands")}</GroupTitle>}
       {shownCommands.length > 0 && offline && offlineReason && <OfflineReason variant={variant}>{offlineReason}</OfflineReason>}
       {shownCommands.map((c, i) => {
         const keys = keysOf(c, platform)
@@ -380,7 +381,7 @@ function PaletteInteractive({ variant, commands, sessions, offline, offlineReaso
       })}
       {shownSessions.length > 0 && (
         <div className={shownCommands.length > 0 ? (phone ? "mt-2" : "mt-[9px]") : undefined}>
-          <GroupTitle variant={variant}>会话</GroupTitle>
+          <GroupTitle variant={variant}>{t("Sessions")}</GroupTitle>
           {shownSessions.map((s, j) => {
             const i = shownCommands.length + j
             return (
@@ -413,7 +414,7 @@ function PaletteInteractive({ variant, commands, sessions, offline, offlineReaso
                 label={hit.title}
                 active={i === nav.active}
                 subtitle={hit.snippet || undefined}
-                trailing={phone ? undefined : <span className="truncate text-(length:--cw-text-sm) text-(--cw-text-2)">{`${hit.group} · 命中 ${hit.matchCount} 条`}</span>}
+                trailing={phone ? undefined : <span className="truncate text-(length:--cw-text-sm) text-(--cw-text-2)">{tpl`${hit.group} · ${hit.matchCount} matches`}</span>}
                 {...rowEvents(i)}
               />
             )
@@ -425,14 +426,12 @@ function PaletteInteractive({ variant, commands, sessions, offline, offlineReaso
   )
   if (phone) {
     return (
-      <PiSheet open={open} onOpenChange={onOpenChange} returnFocus={returnFocus} size="full" label="命令面板" bodyClassName="px-2 pb-2">
+      <PiSheet open={open} onOpenChange={onOpenChange} returnFocus={returnFocus} size="full" label={t("Command palette")} bodyClassName="px-2 pb-2">
         <div className="mx-2 mb-2 flex h-11 shrink-0 items-center gap-2 rounded-[14px] bg-(--cw-chip-bg) px-3">
           <Search aria-hidden strokeWidth={1.5} className="size-[18px] shrink-0 text-(--cw-text-4)" />
           {input}
           <Dialog.Close asChild>
-            <button type="button" className="relative text-[15px] text-(--cw-text-2) after:absolute after:-inset-x-2 after:-inset-y-3 after:content-['']">
-              取消
-            </button>
+            <button type="button" className="relative text-[15px] text-(--cw-text-2) after:absolute after:-inset-x-2 after:-inset-y-3 after:content-['']">{t("Cancel")}</button>
           </Dialog.Close>
         </div>
         {list}
@@ -444,7 +443,7 @@ function PaletteInteractive({ variant, commands, sessions, offline, offlineReaso
       open={open}
       onOpenChange={onOpenChange}
       returnFocus={returnFocus}
-      label="命令面板"
+      label={t("Command palette")}
       focus="dialog"
       layerData={{ "data-slot": "pi-command-palette" }}
       className={PALETTE_CARD}

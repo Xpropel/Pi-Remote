@@ -1,17 +1,18 @@
-/** 输入卡底部工具栏的纯逻辑：投递方式、图片预算、模型显示、文本文件读取与插入。
- *  不依赖 React / 浏览器全局（TextDecoder 除外，Node 与浏览器都有），可直接单测。 */
+/** Pure logic for composer footer toolbar: delivery mode, image budget, model display, text file reading and insertion.
+ *  No React / browser globals (except TextDecoder, available in both Node and browsers); directly unit-testable. */
 
 import { prepareSendImage, type SendImage } from "../relay/transcript.ts"
+import { t, tpl } from "../i18n/index.ts"
 
 export const COMPOSER_MAX_CHARS = 8000
 export const TEXT_FILE_MAX_BYTES = 64 * 1024
 export const SEND_IMAGE_MAX_CHARS = 131072
-/** 输入条最多同时挂 5 张图；与 S0–S7 的 attachmentMaxCount 默认值一致。 */
+/** Max 5 pending images on the input bar; matches S0-S7 attachmentMaxCount default. */
 export const MAX_PENDING_IMAGES = 5
-/** 图片合计预算（base64 字符）。viewer 单帧上限 256KB，留出正文与 JSON 封装的空间；
- *  超过它的图片不再加入输入条，发送时也会明确告诉用户哪几张没发。 */
+/** Total image budget (base64 chars). Viewer single-frame limit is 256KB, leaving room for body and JSON overhead;
+ *  images exceeding it are not added, and send explicitly reports which ones were dropped. */
 export const SEND_IMAGE_TOTAL_MAX_CHARS = 192 * 1024
-/** 小于这个额度的图片不再压缩：缩到看不清也没有发送价值，直接明确拒绝。 */
+/** Do not compress images below this budget: shrinking past legibility is not worth sending, so reject explicitly. */
 export const MIN_IMAGE_BUDGET_CHARS = 4096
 export const SEND_MODE_KEY = "pi_remote_send_mode"
 
@@ -20,33 +21,33 @@ export type SendCommand = "prompt" | "steer" | "follow_up"
 
 export const SEND_MODES: readonly SendMode[] = ["auto", "steer", "follow_up"]
 
-/** 存进 localStorage 的值只认三个真实投递方式；旧值/脏值一律回到自动。 */
+/** Only accept the three real delivery modes from localStorage; legacy/invalid values fall back to auto. */
 export function parseSendMode(value: unknown): SendMode {
   return value === "steer" || value === "follow_up" ? value : "auto"
 }
 
 export function sendModeLabel(mode: SendMode): string {
-  if (mode === "steer") return "插入当前回合"
-  if (mode === "follow_up") return "排队"
-  return "自动"
+  if (mode === "steer") return t("Insert into current turn")
+  if (mode === "follow_up") return t("Queue")
+  return t("Automatic")
 }
 
 export function sendModeShortLabel(mode: SendMode): string {
-  if (mode === "steer") return "当前回合"
-  if (mode === "follow_up") return "排队"
-  return "自动"
+  if (mode === "steer") return t("Current turn")
+  if (mode === "follow_up") return t("Queue")
+  return t("Automatic")
 }
 
 export function sendModeNote(mode: SendMode): string {
-  if (mode === "steer") return "steer：当前工具结束后插入；空闲时按普通消息立即发送"
-  if (mode === "follow_up") return "follow_up：等当前回合完全结束后投递；空闲时按普通消息立即发送"
-  return "忙时插入当前回合，空闲时直接发送"
+  if (mode === "steer") return t("steer: insert after the current tool finishes; when idle, send immediately as a regular message")
+  if (mode === "follow_up") return t("follow_up: deliver after the current turn is completely finished; when idle, send immediately as a regular message")
+  return t("Insert into the current turn when busy; send immediately when idle")
 }
 
 export type DeliveryPlan = { command: SendCommand; idleFallback: boolean }
 
-/** 空闲时 prompt/steer/follow_up 都只会开一个新回合（pi 忽略空闲时的 deliverAs），
- *  所以这里明确回落 prompt，不假装“排队”。忙碌时按用户选择走 steer / follow_up。 */
+/** When idle, prompt/steer/follow_up all start a new turn (pi ignores deliverAs when idle),
+ *  so fall back explicitly to prompt instead of pretending to queue. When busy, follow user steer / follow_up choice. */
 export function deliveryPlan(mode: SendMode, busy: boolean): DeliveryPlan {
   if (!busy) return { command: "prompt", idleFallback: mode !== "auto" }
   if (mode === "follow_up") return { command: "follow_up", idleFallback: false }
@@ -55,7 +56,7 @@ export function deliveryPlan(mode: SendMode, busy: boolean): DeliveryPlan {
 
 export type SizedImage = { data: string }
 
-/** 已挂图片的 base64 字符数合计（不把 data URL 前缀算进去，与扩展/relay 的口径一致）。 */
+/** Total base64 character count of pending images (excludes data URL prefix, matching extension/relay). */
 export function imageCharsTotal(images: readonly SizedImage[] | null | undefined): number {
   if (!images?.length) return 0
   let total = 0
@@ -63,15 +64,15 @@ export function imageCharsTotal(images: readonly SizedImage[] | null | undefined
   return total
 }
 
-/** 本次还能接收几张图。 */
+/** How many more images can still be accepted. */
 export function remainingImageSlots(count: number, maxCount = MAX_PENDING_IMAGES): number {
   return Math.max(0, Math.floor(maxCount) - Math.max(0, Math.floor(count)))
 }
 
 /**
- * 一批新图的单张预算：先保证整批都塞得进合计上限，再受单图 128K 上限约束。
- * 例：一次选 5 张时每张约 38K；只选 1 张时最多可用到 128K。
- * 返回值可能小于 MIN_IMAGE_BUDGET_CHARS，调用方应明确拒绝而不是硬塞。
+ * Per-image budget for a new batch: first ensure the whole batch fits the total budget, then cap at 128K per image.
+ * E.g. 5 images at once get ~38K each; 1 image gets up to 128K.
+ * May return less than MIN_IMAGE_BUDGET_CHARS; callers should reject explicitly instead of squeezing.
  */
 export function imageBudgetFor(
   totalChars: number,
@@ -88,8 +89,8 @@ export function imageBudgetFor(
 export type PlannedSendImages = { images: SendImage[] | undefined; notice: string }
 
 /**
- * 发送前的图片筛选：单张超限/格式不对只丢这一张，合计超预算只丢放不下的那几张。
- * 返回值里没有正文——调用方照常用原有 text 发送，**绝不因为一张坏图拦下整条消息**。
+ * Pre-send image filtering: an oversized/invalid image drops only itself; exceeding total budget drops only what cannot fit.
+ * Body text is not returned -- caller sends original text as usual, **never block the whole message for one bad image**.
  */
 export function planSendImages(
   attached: readonly SendImage[],
@@ -105,7 +106,7 @@ export function planSendImages(
       continue
     }
     if (total + prepared.image.data.length > maxTotal) {
-      rejected.push(`图片合计超过 ${Math.round(maxTotal / 1024)}K 字符，这一张没有发送`)
+      rejected.push(tpl`Images exceed ${Math.round(maxTotal / 1024)}K characters in total; this image wasn’t sent`)
       continue
     }
     accepted.push(prepared.image)
@@ -118,7 +119,7 @@ export function planSendImages(
     notice:
       rejected.length === 1
         ? rejected[0]
-        : `有 ${rejected.length} 张图未随消息发送：${rejected.slice(0, 3).join("；")}${rejected.length > 3 ? "…" : ""}`,
+        : tpl`${rejected.length} images were not sent with the message: ${rejected.slice(0, 3).join(t("; "))}${rejected.length > 3 ? "…" : ""}`,
   }
 }
 
@@ -128,8 +129,8 @@ function nonEmpty(value: unknown): string {
   return typeof value === "string" && value.trim() ? value.trim() : ""
 }
 
-/** 从 pi 的 Model 对象、事件里的 model 对象或 assistant 消息里取模型身份。
- *  assistant 消息的 model 字段是模型 id；modelId/id 也是 id；name 只作显示名。 */
+/** Extract model identity from a pi Model object, event model object, or assistant message.
+ *  assistant message model field is the model id; modelId/id are also ids; name is display name only. */
 export function modelMetaFrom(value: unknown, fallbackId?: string): ModelMeta | null {
   if (!value || typeof value !== "object") {
     const id = nonEmpty(fallbackId)
@@ -147,7 +148,7 @@ export function modelMetaFrom(value: unknown, fallbackId?: string): ModelMeta | 
   return out
 }
 
-/** 模型切换后旧名字不能盖在新模型上；同一个模型则保留 get_state 带回来的显示名。 */
+/** After switching models, the old name must not overwrite the new model; for the same model, keep the display name from get_state. */
 export function mergeModelMeta(prev: ModelMeta, next: ModelMeta | null): ModelMeta {
   if (!next) return prev
   const changed = !!prev.modelId && !!next.modelId && prev.modelId !== next.modelId
@@ -157,12 +158,12 @@ export function mergeModelMeta(prev: ModelMeta, next: ModelMeta | null): ModelMe
   return merged
 }
 
-/** 优先 modelId（如 step-5-preview）；没有 modelId 才回落显示名。 */
+/** Prefer modelId (e.g. step-5-preview); fall back to display name only when modelId is absent. */
 export function modelLabel(meta: ModelMeta | null | undefined, fallback?: string | null): string {
-  return nonEmpty(meta?.modelId) || nonEmpty(meta?.name) || nonEmpty(fallback) || "模型"
+  return nonEmpty(meta?.modelId) || nonEmpty(meta?.name) || nonEmpty(fallback) || t("Model")
 }
 
-/** 完整 provider/modelId 给 tooltip；缺一半时不拼半截。 */
+/** Full provider/modelId for tooltip; do not join half when one side is missing. */
 export function modelTitle(meta: ModelMeta | null | undefined, fallback?: string | null): string {
   const provider = nonEmpty(meta?.provider)
   const modelId = nonEmpty(meta?.modelId)
@@ -173,21 +174,21 @@ export function modelTitle(meta: ModelMeta | null | undefined, fallback?: string
 
 export type TextDecodeResult = { ok: true; text: string } | { ok: false; reason: string }
 
-/** 只接受 UTF-8 文本：NUL 字节按二进制拒绝；非法 UTF-8 用 fatal 解码拒绝。
- *  UTF-8 BOM 去掉；空文件不插入。 */
+/** Accept UTF-8 text only: reject NUL bytes as binary; reject invalid UTF-8 via fatal decode.
+ *  Strip UTF-8 BOM; do not insert empty files. */
 export function decodeTextFile(bytes: Uint8Array): TextDecodeResult {
-  if (!bytes.length) return { ok: false, reason: "文件是空的，没有可插入的文本" }
+  if (!bytes.length) return { ok: false, reason: t("File is empty; no text to insert") }
   for (let i = 0; i < Math.min(bytes.length, 8192); i += 1) {
-    if (bytes[i] === 0) return { ok: false, reason: "这是二进制文件，不是 UTF-8 文本，未插入" }
+    if (bytes[i] === 0) return { ok: false, reason: t("This is a binary file, not UTF-8 text; not inserted") }
   }
   let text: string
   try {
     text = new TextDecoder("utf-8", { fatal: true }).decode(bytes)
   } catch {
-    return { ok: false, reason: "文件不是合法的 UTF-8 文本，未插入" }
+    return { ok: false, reason: t("File is not valid UTF-8 text; not inserted") }
   }
   if (text.charCodeAt(0) === 0xfeff) text = text.slice(1)
-  if (!text.trim()) return { ok: false, reason: "文件只有空白字符，没有可插入的文本" }
+  if (!text.trim()) return { ok: false, reason: t("File contains only whitespace; no text to insert") }
   return { ok: true, text: text.replace(/\r\n/g, "\n").replace(/\r/g, "\n") }
 }
 
@@ -213,7 +214,7 @@ function safeFileName(name: string): string {
   return (name || "file.txt").replace(/[\r\n`]/g, " ").replace(/\s+/g, " ").trim() || "file.txt"
 }
 
-/** 不切断代理对（emoji 等），截断时少一个字而不是半个。 */
+/** Do not split surrogate pairs (emoji, etc.); drop one full code point rather than half. */
 function cutAt(text: string, length: number): string {
   if (length <= 0) return ""
   if (length >= text.length) return text
@@ -224,9 +225,9 @@ function cutAt(text: string, length: number): string {
 }
 
 /**
- * 把文本文件变成带文件名的 fenced block 追加到输入框，并守住 8000 字上限。
- * 超出可用字数的部分截断（尾部留一个 …），由调用方提示截断了多少字；不会把 textarea 撑爆。
- * 输入框连 fence 头都放不下时直接拒绝，返回原因。
+ * Append a text file to the composer as a named fenced block while enforcing the 8000-char limit.
+ * Truncate overflow (ending with "...") and let caller report how many chars were cut without blowing up the textarea.
+ * Reject with reason if even the fence header does not fit.
  */
 export function insertFileBlock(
   draft: string,
@@ -237,7 +238,7 @@ export function insertFileBlock(
   const base = typeof draft === "string" ? draft : ""
   const name = safeFileName(fileName)
   const body = typeof content === "string" ? content : ""
-  if (!body.trim()) return { ok: false, reason: "文件只有空白字符，没有可插入的文本" }
+  if (!body.trim()) return { ok: false, reason: t("File contains only whitespace; no text to insert") }
   const fence = fenceFor(body)
   const prefix = base ? (base.endsWith("\n") ? "\n" : "\n\n") : ""
   const head = `${fence}${name}\n`
@@ -245,20 +246,20 @@ export function insertFileBlock(
   const overhead = base.length + prefix.length + head.length + tail.length
   const room = maxChars - overhead
   if (room <= 1) {
-    return { ok: false, reason: `输入框已接近 ${maxChars} 字上限，放不下文件内容，未插入` }
+    return { ok: false, reason: tpl`Input is close to the ${maxChars}-character limit; there isn’t enough room for the file contents, so they weren’t inserted` }
   }
   const truncated = body.length > room
-  // 留一个字给截断标记
+  // Reserve one char for the truncation marker
   const budget = truncated ? room - 1 : room
   const kept = cutAt(body, Math.max(0, budget))
   if (!kept) {
-    return { ok: false, reason: `输入框已接近 ${maxChars} 字上限，放不下文件内容，未插入` }
+    return { ok: false, reason: tpl`Input is close to the ${maxChars}-character limit; there isn’t enough room for the file contents, so they weren’t inserted` }
   }
   const marker = truncated ? "…" : ""
   const text = `${base}${prefix}${head}${kept}${marker}${tail}`
   if (text.length > maxChars) {
-    // 防御性兜底：上述预算在数学上不会再超，真超了宁可拒绝也不撑爆输入框
-    return { ok: false, reason: `输入框已接近 ${maxChars} 字上限，放不下文件内容，未插入` }
+    // Defensive fallback: math above should prevent overflow, but refuse rather than blow up the input if it happens
+    return { ok: false, reason: tpl`Input is close to the ${maxChars}-character limit; there isn’t enough room for the file contents, so they weren’t inserted` }
   }
   return {
     ok: true,

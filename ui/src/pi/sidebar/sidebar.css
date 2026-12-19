@@ -1,9 +1,9 @@
 /*
- * P11 统一桌面侧栏 —— 布局与状态（对齐 Cursor 3 Agents Window：13px 字、30px 行、8px 圆角行底、15/16px 线性图标）。
- * 颜色只引用 `--sb-*`（值在 tokens.css，本文件不定义颜色值）；所有组件规则统一加 `.sb-root ` 前缀，压过变体 button reset。
- * 横向对齐线：行左 10px 起是 15px 图标列（中心 17.5），文字一律从行内 34px 起；会话行的状态点居中在图标列上。
- * 本文件被测试按「选择器 + 左花括号」逐条解析：注释里不写花括号，也不写 at 规则（关键帧在 pi-theme.css）。
- * 键盘焦点：全局外环在滚动区里会被裁，滚动区内的行改用内收的环。
+ * P11 unified desktop sidebar -- layout and states (aligned with Cursor 3 Agents Window: 13px text, 30px row, 8px rounded row bg, 15/16px line icons).
+ * Colors reference `--sb-*` only (values in tokens.css; no color values defined here); all rules prefix `.sb-root ` to override variant button resets.
+ * Horizontal alignment: 15px icon column starts 10px from row left (center 17.5); text always starts at 34px inside row; session status dot centers on icon column.
+ * Parsed by tests per selector + opening brace: keep braces and at-rules out of comments (keyframes live in pi-theme.css).
+ * Keyboard focus: global outer ring gets clipped inside scroll regions, so rows inside scroll areas use an inset ring.
  */
 .sb-root, .sb-root *, .sb-root *::before, .sb-root *::after {
   box-sizing: border-box;
@@ -24,7 +24,7 @@
   background: var(--sb-bg, transparent);
   border-right: 1px solid var(--sb-border, transparent);
   font-family: var(--sb-font-sans, -apple-system, BlinkMacSystemFont, "PingFang SC", sans-serif);
-  /* 字号 / 密度偏好（pi-theme.css 第 5 节在 <html> 上给）：会话、工作区、分组行的字号与行高跟着走 */
+  /* Font size / density prefs (set on <html> by pi-theme.css section 5): session, workspace, and group row sizes/heights follow */
   font-size: var(--sb-font-size, 13px);
   line-height: var(--sb-line-height, 18px);
   backdrop-filter: var(--sb-backdrop, none);
@@ -33,7 +33,7 @@
   min-width: 56px;
   max-width: 56px;
 }
-/* 工具行：44px，与主区顶栏同高，左右留白与主内容区对齐 */
+/* Tool row: 44px, same height as main top bar, horizontal padding aligned with main content area */
 .sb-root .sb-toolrow {
   display: flex;
   flex: none;
@@ -64,7 +64,7 @@
 .sb-root .sb-iconbtn:active { background: var(--sb-selected-bg, transparent); }
 .sb-root .sb-iconbtn-weak { color: var(--sb-icon, currentColor); }
 
-/* 设备选择器 */
+/* Device picker */
 .sb-root .sb-devwrap { position: relative; flex: none; margin: 0 0 6px; }
 .sb-root .sb-devrow {
   display: flex;
@@ -139,7 +139,7 @@
 .sb-root .sb-devmenu-sep { height: 1px; margin: 4px 0; background: var(--cw-pi-menu-divider, var(--sb-menu-divider, transparent)); }
 .sb-root .sb-devmenu-add { color: var(--sb-t2, currentColor); }
 
-/* 新会话 */
+/* New session */
 .sb-root .sb-searchbar {
   display: flex;
   flex: none;
@@ -207,7 +207,7 @@
 .sb-root .sb-newpill:hover .sb-newpill-kbd,
 .sb-root .sb-newpill:focus-visible .sb-newpill-kbd { opacity: 1; }
 
-/* 列表区 */
+/* List area */
 .sb-root .sb-body {
   display: flex;
   flex: 1;
@@ -250,7 +250,7 @@
 .sb-root .sb-plainrow[data-active] { background: var(--sb-selected-bg, transparent); color: var(--sb-t1, currentColor); }
 .sb-root .sb-plainrow[data-active] > svg { color: var(--sb-t1, currentColor); }
 .sb-root .sb-plainrow-label { flex: 1; min-width: 0; overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }
-/* 待答行角标（设计 D §1）：计数只出宿主给的 inboxCount（attention 单一出口），组件不自算 */
+/* Inbox row badge (design D §1): count comes solely from host inboxCount (single attention exit); component never computes it */
 .sb-root .sb-plainrow-badge {
   flex: none;
   min-width: 18px;
@@ -279,7 +279,7 @@
 .sb-root .sb-localpages { display: flex; flex-direction: column; gap: 1px; margin-top: 6px; }
 .sb-root .sb-localpage-icon { display: inline-flex; flex: none; justify-content: center; width: 15px; color: var(--sb-icon, currentColor); }
 
-/* 分区标题（工作区 / 已归档）：组间间距显著大于组内行距 */
+/* Section headers (Workspaces / Archived): gap between groups significantly larger than intra-group row spacing */
 .sb-root .sb-grouphead {
   display: flex;
   align-items: center;
@@ -327,7 +327,7 @@
 .sb-root .sb-empty-title { margin: 0; color: var(--sb-t3, currentColor); font-size: 13px; line-height: 18px; }
 .sb-root .sb-empty-hint { margin: 2px 0 0; color: var(--sb-t4, currentColor); font-size: 12px; line-height: 16px; }
 
-/* 工作区行（文件夹两态）；折叠时把组内最需要注意的状态挂在行尾 */
+/* Workspace row (two folder states); when collapsed, hangs the group's most notable status at row end */
 .sb-root .sb-groupsection { display: flex; flex-direction: column; gap: 2px; }
 .sb-root .sb-wsrow {
   display: flex;
@@ -426,7 +426,7 @@
 }
 .sb-root .sb-groupmore:hover { background: var(--sb-hover-bg, transparent); color: var(--sb-t1, currentColor); }
 
-/* 会话行 */
+/* Session row */
 .sb-root .sb-rowwrap { position: relative; }
 .sb-root .sb-row {
   position: relative;
@@ -444,7 +444,7 @@
 .sb-root .sb-row[data-active] .sb-row-title { font-weight: 500; }
 .sb-root .sb-row[data-active] .sb-row-title,
 .sb-root .sb-row:hover .sb-row-title { color: var(--sb-t1, currentColor); }
-/* 右键菜单作用的那一行（打开中 / 静态对图）：行底 + 1px 强调描边 */
+/* Row targeted by context menu (open / static comparison): row bg + 1px accent border */
 .sb-root .sb-row[data-state="open"],
 .sb-root .sb-row[data-context-target] { background: var(--sb-hover-bg, transparent); box-shadow: inset 0 0 0 1px var(--sb-focus, currentColor); }
 .sb-root .sb-row-main {
@@ -466,7 +466,7 @@
 }
 .sb-root .sb-scroll .sb-row .sb-row-main:focus-visible { outline: none; }
 .sb-root .sb-row:has(.sb-row-main:focus-visible) { box-shadow: inset 0 0 0 2px var(--sb-focus, currentColor); }
-/* 状态点：中心落在图标列 17.5，右缘 + gap 让标题从 34 起（与工作区名同一条线） */
+/* Status dot: center lands on icon column 17.5; right edge + gap starts title at 34 (aligned with workspace name) */
 .sb-root .sb-marker {
   width: 6px;
   height: 6px;
@@ -523,7 +523,7 @@
   line-height: 16px;
   white-space: nowrap;
 }
-/* 行尾：平时是时间；悬停 / 键盘聚焦 / 菜单打开时换成 图钉 · 归档 · …（隐藏时宽 0 但仍可 Tab 进入） */
+/* Row end: time by default; on hover / keyboard focus / open menu swaps to pin · archive · ... (width 0 when hidden but still Tab-reachable) */
 .sb-root .sb-row-right { display: flex; flex: none; align-items: center; height: 100%; padding: 0 4px 0 6px; }
 .sb-root .sb-row-time {
   min-width: 24px;
@@ -562,7 +562,7 @@
 .sb-root .sb-row-action[data-state="open"] { background: var(--sb-hover-bg, transparent); color: var(--sb-hover-icon, currentColor); }
 .sb-root .sb-scroll .sb-row .sb-row-action:focus-visible { outline-offset: -2px; }
 
-/* 滚动区内的行：键盘焦点环内收，免得被滚动容器裁掉 */
+/* Rows inside scroll area: inset keyboard focus ring so scroll container doesn't clip it */
 .sb-root .sb-body .sb-scroll .sb-plainrow:focus-visible { outline-offset: -2px; }
 .sb-root .sb-body .sb-scroll .sb-wsrow:focus-visible { outline-offset: -2px; }
 .sb-root .sb-body .sb-scroll .sb-wsrow-main:focus-visible { outline-offset: -2px; }
@@ -571,7 +571,7 @@
 .sb-root .sb-body .sb-scroll .sb-grouphead-btn:focus-visible { outline-offset: -2px; }
 .sb-root .sb-body .sb-scroll .sb-grouphead-text:focus-visible { outline-offset: -2px; }
 
-/* 悬停卡（portal 进 .sb-root，position:fixed 不受滚动区裁剪） */
+/* Hover card (portaled into .sb-root; position:fixed avoids scroll-area clipping) */
 .sb-root .sb-bubble {
   position: fixed;
   z-index: 1000;
@@ -611,7 +611,7 @@
 [data-pi-sidebar] .sb-bubble-sub > svg { flex: none; color: var(--sb-bubble-icon, currentColor); }
 [data-pi-sidebar] .sb-bubble-line > span,
 [data-pi-sidebar] .sb-bubble-sub > span { min-width: 0; overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }
-/* 底部身份行；折叠成窄栏时只留齿轮 */
+/* Bottom identity row; leaves only the gear when collapsed to narrow rail */
 .sb-root .sb-identity { flex: none; padding: 6px 12px 10px; }
 .sb-root .sb-identity-row { display: flex; align-items: center; gap: 9px; height: 36px; padding: 0 2px 0 8px; }
 .sb-root .sb-identity-tile {
@@ -657,7 +657,7 @@
 .sb-root[data-sb-collapsed] .sb-identity-state,
 .sb-root[data-sb-collapsed] .sb-identity-options { display: none; }
 
-/* 拖宽把手：悬停稍等再亮一条强调色细线，拖动 / 键盘聚焦时立即亮 */
+/* Resize handle: slight hover delay before lighting a thin accent line; lights immediately on drag / keyboard focus */
 .sb-root .sb-resize {
   position: absolute;
   top: 0;
@@ -683,7 +683,7 @@
 .sb-root .sb-resize:focus-visible::after { background: var(--sb-focus, currentColor); transition-delay: 0ms; }
 .sb-root[data-pi-sidebar] .sb-resize[role="separator"]:focus-visible { outline: none; }
 
-/* 搜索：盖住整条侧栏的搜索态（输入框占工具行的位置） */
+/* Search: full-sidebar search overlay (input takes tool row slot) */
 .sb-root .sb-search {
   position: absolute;
   inset: 0;
@@ -708,7 +708,7 @@
   box-shadow: inset 0 0 0 1px var(--sb-menu-border, transparent);
   color: var(--sb-icon, currentColor);
 }
-/* v1.4：搜索输入聚焦用 1px 中性内描边，不用蓝色 outline（聚焦提示落在字段外框上） */
+/* v1.4: search input focus uses a 1px neutral inset border, no blue outline (focus cue stays on field outer frame) */
 .sb-root .sb-search-input:focus-within { box-shadow: inset 0 0 0 1px var(--sb-t4, currentColor); }
 .sb-root .sb-search-input input {
   flex: 1;
@@ -762,5 +762,5 @@
 .sb-root .sb-search-note { margin: 6px 10px 0; color: var(--sb-t4, currentColor); font-size: 12px; line-height: 16px; }
 .sb-root .sb-search-empty { margin: 10px 10px 0; font-size: 12px; line-height: 16px; }
 
-/* a11y：弱字不用 --sb-ink3（装饰 token），搜索空态用 t3 保证 ≥4.5 */
+/* a11y: muted text avoids --sb-ink3 (decorative token); search empty state uses t3 for >=4.5 */
 .sb-root .sb-search-empty { color: var(--sb-t3, currentColor); }

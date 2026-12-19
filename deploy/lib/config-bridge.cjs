@@ -70,22 +70,22 @@ function attachReadJsonObjectFile(filePath, fileLabel) {
     st = fs.lstatSync(filePath);
   } catch (e) {
     if (e && e.code === "ENOENT") return { data: {}, existed: false };
-    throw new AttachCommandError("internal", `读取 ${fileLabel} 失败`);
+    throw new AttachCommandError("internal", `Failed to read ${fileLabel}`);
   }
   if (typeof st.isSymbolicLink === "function" && st.isSymbolicLink()) {
-    throw new AttachCommandError("internal", `${fileLabel} 是符号链接；为不替换链接，本次未写入`);
+    throw new AttachCommandError("internal", `${fileLabel} is a symlink; skipped writing to avoid replacing the link`);
   }
   if (!st.isFile()) {
-    throw new AttachCommandError("internal", `${fileLabel} 不是普通文件；本次未写入`);
+    throw new AttachCommandError("internal", `${fileLabel} is not a regular file; skipped writing`);
   }
   if (Number(st.size) > 1024 * 1024) {
-    throw new AttachCommandError("internal", `${fileLabel} 过大；本次未写入`);
+    throw new AttachCommandError("internal", `${fileLabel} is too large; skipped writing`);
   }
   let text;
   try {
     text = fs.readFileSync(filePath, "utf8");
   } catch {
-    throw new AttachCommandError("internal", `读取 ${fileLabel} 失败`);
+    throw new AttachCommandError("internal", `Failed to read ${fileLabel}`);
   }
   const body = String(text || "").replace(/^\uFEFF/, "");
   if (!body.trim()) return { data: {}, existed: true };
@@ -93,10 +93,10 @@ function attachReadJsonObjectFile(filePath, fileLabel) {
   try {
     parsed = JSON.parse(body);
   } catch {
-    throw new AttachCommandError("internal", `现有 ${fileLabel} 不是合法 JSON；为不破坏原文件，本次未写入`);
+    throw new AttachCommandError("internal", `Existing ${fileLabel} is not valid JSON; skipped writing to avoid corrupting the original file`);
   }
   if (!attachIsObject(parsed)) {
-    throw new AttachCommandError("internal", `现有 ${fileLabel} 顶层不是对象；本次未写入`);
+    throw new AttachCommandError("internal", `Top-level value of existing ${fileLabel} is not an object; skipped writing`);
   }
   return { data: parsed, existed: true };
 }
@@ -107,7 +107,7 @@ function attachAtomicWrite0600(filePath, obj) {
   try {
     fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
   } catch {
-    throw new AttachCommandError("internal", "创建配置目录失败");
+    throw new AttachCommandError("internal", "Failed to create configuration directory");
   }
   const tmp = path.join(dir, `.${path.basename(filePath)}.tmp-${process.pid}-${crypto.randomBytes(6).toString("hex")}`);
   let fd = null;
@@ -122,7 +122,7 @@ function attachAtomicWrite0600(filePath, obj) {
   } catch {
     if (fd !== null) { try { fs.closeSync(fd); } catch {} }
     try { fs.unlinkSync(tmp); } catch {}
-    throw new AttachCommandError("internal", "写入配置失败，原文件未改动");
+    throw new AttachCommandError("internal", "Failed to write configuration; original file was not modified");
   }
   try {
     const dfd = fs.openSync(dir, "r");
@@ -147,24 +147,24 @@ function attachRedactDeep(v) {
 }
 
 function attachSafeId(raw, label, maxLen = 120) {
-  if (typeof raw !== "string") throw new AttachCommandError("bad_args", `${label} 必须是字符串`);
+  if (typeof raw !== "string") throw new AttachCommandError("bad_args", `${label} must be a string`);
   const text = raw.trim();
   if (!text || text.length > maxLen || /[\u0000-\u001f\u007f]/.test(text) || ATTACH_FORBIDDEN_KEYS.has(text)) {
-    throw new AttachCommandError("bad_args", `${label} 不合法`);
+    throw new AttachCommandError("bad_args", `${label} is invalid`);
   }
   return text;
 }
 
 function attachSafeUrl(raw, label) {
-  if (typeof raw !== "string") throw new AttachCommandError("bad_args", `${label} 必须是字符串`);
+  if (typeof raw !== "string") throw new AttachCommandError("bad_args", `${label} must be a string`);
   const text = raw.trim();
   if (!text || text.length > 1000 || /[\u0000-\u001f\u007f]/.test(text)) {
-    throw new AttachCommandError("bad_args", `${label} 格式不合法`);
+    throw new AttachCommandError("bad_args", `${label} has an invalid format`);
   }
   let parsed;
-  try { parsed = new URL(text); } catch { throw new AttachCommandError("bad_args", `${label} 不是合法 URL`); }
+  try { parsed = new URL(text); } catch { throw new AttachCommandError("bad_args", `${label} is not a valid URL`); }
   if (parsed.protocol !== "http:" && parsed.protocol !== "https:") {
-    throw new AttachCommandError("bad_args", `${label} 仅支持 http/https`);
+    throw new AttachCommandError("bad_args", `${label} only supports http/https`);
   }
   return text;
 }
@@ -179,12 +179,12 @@ function attachRedactUrl(raw) {
 }
 
 function attachValidateStringList(field, value, limit, maxLen) {
-  if (!Array.isArray(value)) throw new AttachCommandError("bad_args", `设置 ${field} 必须是数组或 null`);
-  if (value.length > limit) throw new AttachCommandError("bad_args", `设置 ${field} 条目过多`);
+  if (!Array.isArray(value)) throw new AttachCommandError("bad_args", `Setting ${field} must be an array or null`);
+  if (value.length > limit) throw new AttachCommandError("bad_args", `Setting ${field} has too many entries`);
   const out = [];
   const seen = new Set();
   for (const item of value) {
-    const clean = attachSafeId(item, `${field} 项`, maxLen);
+    const clean = attachSafeId(item, `${field} item`, maxLen);
     if (!seen.has(clean)) { seen.add(clean); out.push(clean); }
   }
   return out;
@@ -195,7 +195,7 @@ function attachValidateSetting(field, value) {
     case "steeringMode":
     case "followUpMode":
       if (typeof value !== "string" || !ATTACH_SETTINGS_DELIVERY.includes(value)) {
-        throw new AttachCommandError("bad_args", `设置 ${field} 只能是 one-at-a-time 或 all`);
+        throw new AttachCommandError("bad_args", `Setting ${field} must be one-at-a-time or all`);
       }
       return value;
     case "compaction.enabled":
@@ -204,28 +204,28 @@ function attachValidateSetting(field, value) {
     case "enableSkillCommands":
     case "images.blockImages":
     case "images.autoResize":
-      if (typeof value !== "boolean") throw new AttachCommandError("bad_args", `设置 ${field} 必须是布尔值`);
+      if (typeof value !== "boolean") throw new AttachCommandError("bad_args", `Setting ${field} must be a boolean`);
       return value;
     case "compaction.reserveTokens":
     case "compaction.keepRecentTokens":
       if (typeof value !== "number" || !Number.isSafeInteger(value) || value < 0) {
-        throw new AttachCommandError("bad_args", `设置 ${field} 必须是非负安全整数`);
+        throw new AttachCommandError("bad_args", `Setting ${field} must be a non-negative safe integer`);
       }
       return value;
     case "defaultProjectTrust":
       if (typeof value !== "string" || !ATTACH_SETTINGS_TRUST.includes(value)) {
-        throw new AttachCommandError("bad_args", "设置 defaultProjectTrust 只能是 ask、always 或 never");
+        throw new AttachCommandError("bad_args", "Setting defaultProjectTrust must be ask, always, or never");
       }
       return value;
     case "defaultThinkingLevel":
       if (value === null) return null;
       if (typeof value !== "string" || !ATTACH_SETTINGS_THINKING_LEVELS.includes(value)) {
-        throw new AttachCommandError("bad_args", "设置 defaultThinkingLevel 不合法");
+        throw new AttachCommandError("bad_args", "Setting defaultThinkingLevel is invalid");
       }
       return value;
     case "defaultModel":
     case "defaultProvider":
-      return attachSafeId(value, `设置 ${field}`, 200);
+      return attachSafeId(value, `Setting ${field}`, 200);
     case "enabledModels":
     case "defaultTools": {
       if (value === null) return null;
@@ -239,19 +239,19 @@ function attachValidateSetting(field, value) {
     }
     case "packages": {
       if (value === null) return null;
-      if (!Array.isArray(value)) throw new AttachCommandError("bad_args", "设置 packages 必须是数组或 null");
-      if (value.length > 200) throw new AttachCommandError("bad_args", "设置 packages 条目过多");
+      if (!Array.isArray(value)) throw new AttachCommandError("bad_args", "Setting packages must be an array or null");
+      if (value.length > 200) throw new AttachCommandError("bad_args", "Setting packages has too many entries");
       const out = [];
       const seen = new Set();
       for (const item of value) {
         if (typeof item === "string") {
-          const clean = attachSafeId(item, "packages 项", 500);
+          const clean = attachSafeId(item, "packages item", 500);
           if (!seen.has(clean)) { seen.add(clean); out.push(clean); }
           continue;
         }
-        if (!attachIsObject(item)) throw new AttachCommandError("bad_args", "设置 packages 项必须是字符串或对象");
+        if (!attachIsObject(item)) throw new AttachCommandError("bad_args", "Setting packages array items must be strings or objects");
         for (const k of Object.keys(item)) {
-          if (ATTACH_FORBIDDEN_KEYS.has(k)) throw new AttachCommandError("bad_args", "设置 packages 包含禁用键名");
+          if (ATTACH_FORBIDDEN_KEYS.has(k)) throw new AttachCommandError("bad_args", "Setting packages contains a forbidden key");
         }
         const src = attachSafeId(item.source, "packages.source", 500);
         const normalizedObj = { source: src };
@@ -264,37 +264,37 @@ function attachValidateSetting(field, value) {
     }
     case "modelThinkingLevels": {
       if (value === null) return null;
-      if (!attachIsObject(value)) throw new AttachCommandError("bad_args", "设置 modelThinkingLevels 必须是对象或 null");
+      if (!attachIsObject(value)) throw new AttachCommandError("bad_args", "Setting modelThinkingLevels must be an object or null");
       const out = {};
       const keys = Object.keys(value);
-      if (keys.length > 200) throw new AttachCommandError("bad_args", "modelThinkingLevels 条目过多");
+      if (keys.length > 200) throw new AttachCommandError("bad_args", "modelThinkingLevels has too many entries");
       for (const k of keys) {
-        const cleanKey = attachSafeId(k, "模型键", 200);
+        const cleanKey = attachSafeId(k, "model key", 200);
         const lvl = value[k];
         if (lvl === null || lvl === undefined) continue;
         if (typeof lvl !== "string" || !ATTACH_SETTINGS_THINKING_LEVELS.includes(lvl)) {
-          throw new AttachCommandError("bad_args", "modelThinkingLevels 档位不合法");
+          throw new AttachCommandError("bad_args", "modelThinkingLevels level is invalid");
         }
         out[cleanKey] = lvl;
       }
       return out;
     }
     default:
-      throw new AttachCommandError("bad_args", `设置 ${field} 不在写桥白名单`);
+      throw new AttachCommandError("bad_args", `Setting ${field} is not in the write bridge allowlist`);
   }
 }
 
 function attachSettingsPatchFromArgs(args) {
-  if (!attachIsObject(args)) throw new AttachCommandError("bad_args", "settings_set 需要对象参数");
+  if (!attachIsObject(args)) throw new AttachCommandError("bad_args", "settings_set requires an object argument");
   const hasS = Object.prototype.hasOwnProperty.call(args, "settings");
   const hasP = Object.prototype.hasOwnProperty.call(args, "patch");
-  if (hasS && hasP) throw new AttachCommandError("bad_args", "settings_set 不能同时带 settings 与 patch");
+  if (hasS && hasP) throw new AttachCommandError("bad_args", "settings_set cannot include both settings and patch");
   if (hasS) {
-    if (!attachIsObject(args.settings)) throw new AttachCommandError("bad_args", "settings 必须是对象");
+    if (!attachIsObject(args.settings)) throw new AttachCommandError("bad_args", "settings must be an object");
     return args.settings;
   }
   if (hasP) {
-    if (!attachIsObject(args.patch)) throw new AttachCommandError("bad_args", "patch 必须是对象");
+    if (!attachIsObject(args.patch)) throw new AttachCommandError("bad_args", "patch must be an object");
     return args.patch;
   }
   return args;
@@ -303,21 +303,21 @@ function attachSettingsPatchFromArgs(args) {
 function attachWriteSettingsPatch(agentDir, args) {
   const rawPatch = attachSettingsPatchFromArgs(args);
   const keys = Object.keys(rawPatch);
-  if (!keys.length) throw new AttachCommandError("bad_args", "settings_set 至少要有一个设置项");
-  if (keys.length > 32) throw new AttachCommandError("bad_args", "settings_set 单次设置项过多");
+  if (!keys.length) throw new AttachCommandError("bad_args", "settings_set requires at least one setting");
+  if (keys.length > 32) throw new AttachCommandError("bad_args", "settings_set has too many settings");
   const flat = Object.create(null);
   const put = (field, val) => {
-    if (Object.prototype.hasOwnProperty.call(flat, field)) throw new AttachCommandError("bad_args", `设置 ${field} 重复出现`);
+    if (Object.prototype.hasOwnProperty.call(flat, field)) throw new AttachCommandError("bad_args", `Setting ${field} is duplicated`);
     flat[field] = attachValidateSetting(field, val);
   };
   for (const key of keys) {
-    if (ATTACH_FORBIDDEN_KEYS.has(key)) throw new AttachCommandError("bad_args", `设置 ${key} 不合法`);
+    if (ATTACH_FORBIDDEN_KEYS.has(key)) throw new AttachCommandError("bad_args", `Setting ${key} is invalid`);
     if (Object.prototype.hasOwnProperty.call(ATTACH_SETTINGS_NESTED, key)) {
       const sub = rawPatch[key];
-      if (!attachIsObject(sub) || !Object.keys(sub).length) throw new AttachCommandError("bad_args", `设置 ${key} 必须是非空对象`);
+      if (!attachIsObject(sub) || !Object.keys(sub).length) throw new AttachCommandError("bad_args", `Setting ${key} must be a non-empty object`);
       for (const sKey of Object.keys(sub)) {
         if (ATTACH_FORBIDDEN_KEYS.has(sKey) || !ATTACH_SETTINGS_NESTED[key].has(sKey)) {
-          throw new AttachCommandError("bad_args", `设置 ${key}.${sKey} 不在写桥白名单`);
+          throw new AttachCommandError("bad_args", `Setting ${key}.${sKey} is not in the write bridge allowlist`);
         }
         put(`${key}.${sKey}`, sub[sKey]);
       }
@@ -326,16 +326,16 @@ function attachWriteSettingsPatch(agentDir, args) {
     if (key.includes(".")) {
       const parts = key.split(".");
       if (parts.length !== 2 || !Object.prototype.hasOwnProperty.call(ATTACH_SETTINGS_NESTED, parts[0]) || !ATTACH_SETTINGS_NESTED[parts[0]].has(parts[1])) {
-        throw new AttachCommandError("bad_args", `设置 ${key} 不在写桥白名单`);
+        throw new AttachCommandError("bad_args", `Setting ${key} is not in the write bridge allowlist`);
       }
       put(key, rawPatch[key]);
       continue;
     }
-    if (!ATTACH_SETTINGS_TOP_LEVEL.has(key)) throw new AttachCommandError("bad_args", `设置 ${key} 不在写桥白名单`);
+    if (!ATTACH_SETTINGS_TOP_LEVEL.has(key)) throw new AttachCommandError("bad_args", `Setting ${key} is not in the write bridge allowlist`);
     put(key, rawPatch[key]);
   }
   if (Object.prototype.hasOwnProperty.call(flat, "defaultModel") !== Object.prototype.hasOwnProperty.call(flat, "defaultProvider")) {
-    throw new AttachCommandError("bad_args", "defaultModel 与 defaultProvider 必须成对提供");
+    throw new AttachCommandError("bad_args", "defaultModel and defaultProvider must be provided together");
   }
   const filePath = path.join(agentDir, "settings.json");
   const cur = attachReadJsonObjectFile(filePath, "settings.json").data;
@@ -352,7 +352,7 @@ function attachWriteSettingsPatch(agentDir, args) {
       const currParent = next[parent];
       if (currParent === undefined) next[parent] = { [child]: val };
       else if (attachIsObject(currParent)) next[parent] = { ...currParent, [child]: val };
-      else throw new AttachCommandError("internal", `现有 settings.json 的 ${parent} 不是对象；本次未写入`);
+      else throw new AttachCommandError("internal", `Existing settings.json field ${parent} is not an object; skipped writing`);
     }
   }
   attachAtomicWrite0600(filePath, next);
@@ -365,9 +365,9 @@ function attachMaskApiKey(raw, source) {
   if (typeof raw !== "string" || !raw.trim()) return { hasApiKey: false, apiKeySource: "none" };
   const text = raw.trim();
   if (/^\$[A-Za-z_][A-Za-z0-9_]*$/.test(text)) return { hasApiKey: true, apiKeyHint: text, apiKeySource: "env" };
-  if (text.startsWith("!")) return { hasApiKey: true, apiKeyHint: "命令解析", apiKeySource: source };
+  if (text.startsWith("!")) return { hasApiKey: true, apiKeyHint: "Resolved via command", apiKeySource: source };
   const tail = text.length >= 8 ? text.slice(-4) : "";
-  return { hasApiKey: true, apiKeyHint: tail ? `已配置（****${tail}）` : "已配置", apiKeySource: source };
+  return { hasApiKey: true, apiKeyHint: tail ? `Configured (****${tail})` : "Configured", apiKeySource: source };
 }
 
 function attachModelsReadConfig(agentDir) {
@@ -545,7 +545,7 @@ function attachGetProviderAuthFallback(agentDir) {
 }
 
 function attachUpsertModelProvider(agentDir, args) {
-  if (!attachIsObject(args)) throw new AttachCommandError("bad_args", "upsert_model_provider 需要对象参数");
+  if (!attachIsObject(args)) throw new AttachCommandError("bad_args", "upsert_model_provider requires an object argument");
   const id = attachSafeId(args.id, "Provider ID", 120);
   const modelsPath = path.join(agentDir, "models.json");
   const authPath = path.join(agentDir, "auth.json");
@@ -561,11 +561,11 @@ function attachUpsertModelProvider(agentDir, args) {
   const clearApiKey = args.clearApiKey === true;
   const rawApiKey = typeof args.apiKey === "string" ? args.apiKey.trim() : "";
   if (rawApiKey && (rawApiKey.length > 2000 || /[\u0000-\u001f\u007f]/.test(rawApiKey))) {
-    throw new AttachCommandError("bad_args", "API Key 格式不合法");
+    throw new AttachCommandError("bad_args", "Invalid API Key format");
   }
   const nextBaseUrl = hasBaseUrl ? (typeof args.baseUrl === "string" && args.baseUrl.trim() ? attachSafeUrl(args.baseUrl, "baseUrl") : "") : undefined;
-  const nextApi = hasApi ? (typeof args.api === "string" && args.api.trim() ? attachSafeId(args.api, "API 协议", 80) : "") : undefined;
-  const nextName = hasName ? (typeof args.name === "string" && args.name.trim() ? attachSafeId(args.name, "Provider 名称", 120) : "") : undefined;
+  const nextApi = hasApi ? (typeof args.api === "string" && args.api.trim() ? attachSafeId(args.api, "API protocol", 80) : "") : undefined;
+  const nextName = hasName ? (typeof args.name === "string" && args.name.trim() ? attachSafeId(args.name, "Provider name", 120) : "") : undefined;
   const writeToModelsJson = !!(existing || nextBaseUrl || nextApi || nextName || hasAuthHeader || args.storage === "models");
 
   if (writeToModelsJson) {
@@ -588,13 +588,13 @@ function attachUpsertModelProvider(agentDir, args) {
     const nextAuth = { ...authData };
     if (clearApiKey) { delete nextAuth[id]; attachAtomicWrite0600(authPath, nextAuth); }
     else if (rawApiKey) { nextAuth[id] = { type: "api_key", key: rawApiKey }; attachAtomicWrite0600(authPath, nextAuth); }
-    else throw new AttachCommandError("bad_args", "请提供 Base URL 或 API Key");
+    else throw new AttachCommandError("bad_args", "Please provide a Base URL or API Key");
   }
   return { ok: true, id };
 }
 
 function attachDeleteModelProvider(agentDir, args) {
-  if (!attachIsObject(args)) throw new AttachCommandError("bad_args", "delete_model_provider 需要对象参数");
+  if (!attachIsObject(args)) throw new AttachCommandError("bad_args", "delete_model_provider requires an object argument");
   const id = attachSafeId(args.id, "Provider ID", 120);
   const modelsPath = path.join(agentDir, "models.json");
   const authPath = path.join(agentDir, "auth.json");
@@ -617,20 +617,20 @@ function attachDeleteModelProvider(agentDir, args) {
 }
 
 function attachValidateModelDefinition(rawM) {
-  if (!attachIsObject(rawM)) throw new AttachCommandError("bad_args", "model 必须是对象");
-  const model = { id: attachSafeId(rawM.id, "模型 ID", 160) };
-  if (typeof rawM.name === "string" && rawM.name.trim()) model.name = attachSafeId(rawM.name, "模型名称", 160);
-  if (typeof rawM.api === "string" && rawM.api.trim()) model.api = attachSafeId(rawM.api, "模型 API", 80);
-  if (typeof rawM.baseUrl === "string" && rawM.baseUrl.trim()) model.baseUrl = attachSafeUrl(rawM.baseUrl, "模型 baseUrl");
+  if (!attachIsObject(rawM)) throw new AttachCommandError("bad_args", "model must be an object");
+  const model = { id: attachSafeId(rawM.id, "Model ID", 160) };
+  if (typeof rawM.name === "string" && rawM.name.trim()) model.name = attachSafeId(rawM.name, "Model name", 160);
+  if (typeof rawM.api === "string" && rawM.api.trim()) model.api = attachSafeId(rawM.api, "Model API", 80);
+  if (typeof rawM.baseUrl === "string" && rawM.baseUrl.trim()) model.baseUrl = attachSafeUrl(rawM.baseUrl, "Model baseUrl");
   if (typeof rawM.reasoning === "boolean") model.reasoning = rawM.reasoning;
   if (rawM.contextWindow !== undefined && rawM.contextWindow !== null) {
     const cw = Number(rawM.contextWindow);
-    if (!Number.isSafeInteger(cw) || cw <= 0 || cw > 10_000_000) throw new AttachCommandError("bad_args", "contextWindow 不合法");
+    if (!Number.isSafeInteger(cw) || cw <= 0 || cw > 10_000_000) throw new AttachCommandError("bad_args", "Invalid contextWindow");
     model.contextWindow = cw;
   }
   if (rawM.maxTokens !== undefined && rawM.maxTokens !== null) {
     const mt = Number(rawM.maxTokens);
-    if (!Number.isSafeInteger(mt) || mt <= 0 || mt > 2_000_000) throw new AttachCommandError("bad_args", "maxTokens 不合法");
+    if (!Number.isSafeInteger(mt) || mt <= 0 || mt > 2_000_000) throw new AttachCommandError("bad_args", "Invalid maxTokens");
     model.maxTokens = mt;
   }
   if (Array.isArray(rawM.input)) {
@@ -641,11 +641,11 @@ function attachValidateModelDefinition(rawM) {
 }
 
 function attachUpsertProviderModel(agentDir, args) {
-  if (!attachIsObject(args) || !attachIsObject(args.model)) throw new AttachCommandError("bad_args", "upsert_provider_model 参数不合法");
+  if (!attachIsObject(args) || !attachIsObject(args.model)) throw new AttachCommandError("bad_args", "Invalid upsert_provider_model arguments");
   const provider = attachSafeId(args.provider, "Provider ID", 120);
   const rawM = args.model;
   const model = attachValidateModelDefinition(rawM);
-  const originalId = typeof args.originalId === "string" && args.originalId.trim() ? attachSafeId(args.originalId, "原模型 ID", 160) : model.id;
+  const originalId = typeof args.originalId === "string" && args.originalId.trim() ? attachSafeId(args.originalId, "Original model ID", 160) : model.id;
   const modelsPath = path.join(agentDir, "models.json");
   const modelsData = { ...attachReadJsonObjectFile(modelsPath, "models.json").data };
   const providers = attachIsObject(modelsData.providers) ? { ...modelsData.providers } : {};
@@ -674,9 +674,9 @@ function attachUpsertProviderModel(agentDir, args) {
 
 function attachUpsertProviderModels(agentDir, args) {
   if (!attachIsObject(args) || !Array.isArray(args.models) || args.models.length === 0) {
-    throw new AttachCommandError("bad_args", "upsert_provider_models 需要 provider 与非空 models 数组");
+    throw new AttachCommandError("bad_args", "upsert_provider_models requires provider and a non-empty models array");
   }
-  if (args.models.length > 200) throw new AttachCommandError("bad_args", "单次最多批量导入 200 个模型");
+  if (args.models.length > 200) throw new AttachCommandError("bad_args", "You can batch-import up to 200 models at a time");
   const provider = attachSafeId(args.provider, "Provider ID", 120);
   const incoming = [];
   const seenIds = new Set();
@@ -839,7 +839,7 @@ async function attachReadResponseTextCapped(res, maxBytes) {
       total += value.byteLength;
       if (total > maxBytes) {
         try { await reader.cancel(); } catch {}
-        throw new AttachCommandError("internal", "上游模型列表响应过大（超过 4 MB）");
+        throw new AttachCommandError("internal", "Upstream model list response is too large (exceeds 4 MB)");
       }
       chunks.push(Buffer.from(value));
     }
@@ -847,18 +847,18 @@ async function attachReadResponseTextCapped(res, maxBytes) {
   }
   const text = await res.text();
   if (Buffer.byteLength(text, "utf8") > maxBytes) {
-    throw new AttachCommandError("internal", "上游模型列表响应过大（超过 4 MB）");
+    throw new AttachCommandError("internal", "Upstream model list response is too large (exceeds 4 MB)");
   }
   return text;
 }
 
 async function attachFetchProviderModels(agentDir, args, opts = {}) {
-  if (!attachIsObject(args)) throw new AttachCommandError("bad_args", "fetch_provider_models 需要对象参数");
+  if (!attachIsObject(args)) throw new AttachCommandError("bad_args", "fetch_provider_models requires an object argument");
   const provider = attachSafeId(args.provider ?? args.id, "Provider ID", 120);
   const env = opts.env || process.env;
   const fetchImpl = opts.fetch || globalThis.fetch;
   if (typeof fetchImpl !== "function") {
-    throw new AttachCommandError("internal", "当前 Node 运行时不支持 fetch");
+    throw new AttachCommandError("internal", "The current Node runtime does not support fetch");
   }
   const modelsData = attachReadJsonObjectFile(path.join(agentDir, "models.json"), "models.json").data;
   const authData = attachReadJsonObjectFile(path.join(agentDir, "auth.json"), "auth.json").data;
@@ -873,7 +873,7 @@ async function attachFetchProviderModels(agentDir, args, opts = {}) {
       ? cfg.baseUrl.trim()
       : builtin ? builtin.baseUrl : "";
   if (!baseUrlRaw) {
-    throw new AttachCommandError("bad_args", "该供应商未配置接口地址（Base URL），请先配置接口地址后再拉取模型");
+    throw new AttachCommandError("bad_args", "This provider has no Base URL configured. Configure the Base URL before fetching models.");
   }
   const baseUrl = attachSafeUrl(baseUrlRaw, "baseUrl").replace(/\/+$/, "");
 
@@ -981,22 +981,22 @@ async function attachFetchProviderModels(agentDir, args, opts = {}) {
       clearTimeout(timer);
       const isAbort = e && (e.name === "AbortError" || e.code === "ABORT_ERR");
       lastErrorMsg = isAbort
-        ? "请求供应商模型列表超时，请检查宿主机网络或接口地址"
-        : "无法连接到供应商接口，请检查宿主机网络与 Base URL";
+        ? "Request for provider model list timed out. Check host network connectivity or the Base URL."
+        : "Unable to connect to the provider endpoint. Check host network connectivity and the Base URL.";
       continue;
     }
     try {
       lastStatus = Number(res.status) || 0;
       if (lastStatus === 404 || lastStatus === 405) {
-        lastErrorMsg = `该供应商接口未提供模型列表端点（HTTP ${lastStatus}），请使用「添加模型」手动录入`;
+        lastErrorMsg = `This provider endpoint does not expose a model list endpoint (HTTP ${lastStatus}). Use "Add model" to enter models manually.`;
         continue;
       }
       if (lastStatus === 401 || lastStatus === 403) {
-        lastErrorMsg = `供应商鉴权失败（HTTP ${lastStatus}），请检查 API Key 或鉴权方式`;
+        lastErrorMsg = `Provider authentication failed (HTTP ${lastStatus}). Check your API Key or authentication method.`;
         continue;
       }
       if (!res.ok) {
-        lastErrorMsg = `供应商返回错误（HTTP ${lastStatus}），无法拉取模型列表`;
+        lastErrorMsg = `Provider returned an error (HTTP ${lastStatus}); unable to fetch model list`;
         break;
       }
       const text = await attachReadResponseTextCapped(res, FETCH_PROVIDER_MODELS_MAX_BYTES);
@@ -1005,12 +1005,12 @@ async function attachFetchProviderModels(agentDir, args, opts = {}) {
         json = JSON.parse(text);
       } catch {
         gotNonJson = true;
-        lastErrorMsg = "供应商返回了非 JSON 响应，请检查 Base URL 是否指向 API 根路径";
+        lastErrorMsg = "Provider returned a non-JSON response. Check whether the Base URL points to the API root.";
         continue;
       }
       const parsed = attachParseFetchedModelList(json, cand.protocol);
       if (!parsed) {
-        lastErrorMsg = "供应商返回了无法识别的模型列表结构";
+        lastErrorMsg = "Provider returned an unrecognized model list format";
         continue;
       }
       const existingIds = Array.isArray(cfg.models)
@@ -1036,13 +1036,13 @@ async function attachFetchProviderModels(agentDir, args, opts = {}) {
   if (lastStatus === 404 || lastStatus === 405) {
     throw new AttachCommandError("unsupported", lastErrorMsg);
   }
-  throw new AttachCommandError(gotNonJson ? "bad_args" : "internal", lastErrorMsg || "拉取供应商模型列表失败");
+  throw new AttachCommandError(gotNonJson ? "bad_args" : "internal", lastErrorMsg || "Failed to fetch provider models");
 }
 
 function attachDeleteProviderModel(agentDir, args) {
-  if (!attachIsObject(args)) throw new AttachCommandError("bad_args", "delete_provider_model 需要对象参数");
+  if (!attachIsObject(args)) throw new AttachCommandError("bad_args", "delete_provider_model requires an object argument");
   const provider = attachSafeId(args.provider, "Provider ID", 120);
-  const modelId = attachSafeId(args.modelId, "模型 ID", 160);
+  const modelId = attachSafeId(args.modelId, "Model ID", 160);
   const modelsPath = path.join(agentDir, "models.json");
   const modelsData = attachReadJsonObjectFile(modelsPath, "models.json").data;
   const providers = attachIsObject(modelsData.providers) ? modelsData.providers : null;
@@ -1094,15 +1094,15 @@ function attachMcpReadConfigList(agentDir) {
 }
 
 function attachValidateStringMap(raw, label) {
-  if (!attachIsObject(raw)) throw new AttachCommandError("bad_args", `${label} 必须是对象`);
+  if (!attachIsObject(raw)) throw new AttachCommandError("bad_args", `${label} must be an object`);
   const keys = Object.keys(raw);
-  if (keys.length > 64) throw new AttachCommandError("bad_args", `${label} 键过多`);
+  if (keys.length > 64) throw new AttachCommandError("bad_args", `${label} has too many keys`);
   const out = {};
   for (const k of keys) {
-    const cleanKey = attachSafeId(k, `${label} 键`, 120);
+    const cleanKey = attachSafeId(k, `${label} key`, 120);
     const val = raw[k];
     if (typeof val !== "string" || val.length > 2000 || /[\u0000-\u001f\u007f]/.test(val)) {
-      throw new AttachCommandError("bad_args", `${label} 值不合法`);
+      throw new AttachCommandError("bad_args", `${label} has an invalid value`);
     }
     out[cleanKey] = val;
   }
@@ -1110,31 +1110,31 @@ function attachValidateStringMap(raw, label) {
 }
 
 function attachUpsertMcpServer(agentDir, args) {
-  if (!attachIsObject(args)) throw new AttachCommandError("bad_args", "upsert_mcp_server 需要对象参数");
-  const name = attachSafeId(args.name, "MCP 名称", 120);
-  const originalName = typeof args.originalName === "string" && args.originalName.trim() ? attachSafeId(args.originalName, "原 MCP 名称", 120) : name;
+  if (!attachIsObject(args)) throw new AttachCommandError("bad_args", "upsert_mcp_server requires an object argument");
+  const name = attachSafeId(args.name, "MCP name", 120);
+  const originalName = typeof args.originalName === "string" && args.originalName.trim() ? attachSafeId(args.originalName, "Original MCP name", 120) : name;
   const mcpPath = path.join(agentDir, "mcp.json");
   const root = { ...attachReadJsonObjectFile(mcpPath, "mcp.json").data };
   const servers = attachIsObject(root.mcpServers) ? { ...root.mcpServers } : {};
   const existing = attachIsObject(servers[originalName]) ? { ...servers[originalName] } : {};
   let transport = typeof args.transport === "string" ? args.transport.trim().toLowerCase() : "";
   if (!transport) transport = args.url ? "http" : args.command ? "stdio" : (existing.url ? "http" : "stdio");
-  if (!ATTACH_MCP_TRANSPORTS.has(transport)) throw new AttachCommandError("bad_args", "MCP transport 只能是 stdio、http 或 sse");
+  if (!ATTACH_MCP_TRANSPORTS.has(transport)) throw new AttachCommandError("bad_args", "MCP transport must be stdio, http, or sse");
   const nextEntry = { ...existing, transport };
   if (transport === "stdio") {
     const cmd = Object.prototype.hasOwnProperty.call(args, "command") ? args.command : existing.command;
     if (typeof cmd !== "string" || !cmd.trim() || cmd.trim().length > 500 || /[\u0000-\u001f\u007f]/.test(cmd)) {
-      throw new AttachCommandError("bad_args", "stdio 类型 MCP 需要合法 command");
+      throw new AttachCommandError("bad_args", "stdio MCP servers require a valid command");
     }
     nextEntry.command = cmd.trim();
     if (Object.prototype.hasOwnProperty.call(args, "args")) {
       if (Array.isArray(args.args)) {
         nextEntry.args = args.args.slice(0, 64).map((a) => {
-          if (typeof a !== "string" || a.length > 1000 || /[\u0000-\u001f\u007f]/.test(a)) throw new AttachCommandError("bad_args", "MCP args 不合法");
+          if (typeof a !== "string" || a.length > 1000 || /[\u0000-\u001f\u007f]/.test(a)) throw new AttachCommandError("bad_args", "Invalid MCP args");
           return a;
         });
       } else if (args.args == null) delete nextEntry.args;
-      else throw new AttachCommandError("bad_args", "MCP args 必须是字符串数组");
+      else throw new AttachCommandError("bad_args", "MCP args must be an array of strings");
     }
     delete nextEntry.url;
   } else {
@@ -1144,13 +1144,13 @@ function attachUpsertMcpServer(agentDir, args) {
     delete nextEntry.args;
   }
   if (Object.prototype.hasOwnProperty.call(args, "enabled")) {
-    if (typeof args.enabled !== "boolean") throw new AttachCommandError("bad_args", "enabled 必须是布尔值");
+    if (typeof args.enabled !== "boolean") throw new AttachCommandError("bad_args", "enabled must be a boolean");
     nextEntry.enabled = args.enabled;
   } else if (nextEntry.enabled === undefined) nextEntry.enabled = true;
   if (Object.prototype.hasOwnProperty.call(args, "exposure")) {
     const exp = String(args.exposure || "").trim();
     if (exp) {
-      if (!ATTACH_MCP_EXPOSURES.has(exp)) throw new AttachCommandError("bad_args", "exposure 不合法");
+      if (!ATTACH_MCP_EXPOSURES.has(exp)) throw new AttachCommandError("bad_args", "Invalid exposure");
       nextEntry.exposure = exp;
     } else delete nextEntry.exposure;
   }
@@ -1163,7 +1163,7 @@ function attachUpsertMcpServer(agentDir, args) {
     if (args.timeout === null || args.timeout === "") delete nextEntry.timeout;
     else {
       const t = Number(args.timeout);
-      if (!Number.isSafeInteger(t) || t < 100 || t > 600000) throw new AttachCommandError("bad_args", "timeout 需为 100~600000 整数");
+      if (!Number.isSafeInteger(t) || t < 100 || t > 600000) throw new AttachCommandError("bad_args", "timeout must be an integer between 100 and 600000");
       nextEntry.timeout = t;
     }
   }
@@ -1179,21 +1179,21 @@ function attachUpsertMcpServer(agentDir, args) {
 }
 
 function attachToggleMcpServer(agentDir, args) {
-  if (!attachIsObject(args)) throw new AttachCommandError("bad_args", "toggle_mcp_server 需要对象参数");
-  const name = attachSafeId(args.name, "MCP 名称", 120);
-  if (typeof args.enabled !== "boolean") throw new AttachCommandError("bad_args", "enabled 必须是布尔值");
+  if (!attachIsObject(args)) throw new AttachCommandError("bad_args", "toggle_mcp_server requires an object argument");
+  const name = attachSafeId(args.name, "MCP name", 120);
+  if (typeof args.enabled !== "boolean") throw new AttachCommandError("bad_args", "enabled must be a boolean");
   const mcpPath = path.join(agentDir, "mcp.json");
   const data = attachReadJsonObjectFile(mcpPath, "mcp.json").data;
   const servers = attachIsObject(data.mcpServers) ? { ...data.mcpServers } : {};
-  if (!attachIsObject(servers[name])) throw new AttachCommandError("not_found", "mcp.json 中不存在该 MCP 服务");
+  if (!attachIsObject(servers[name])) throw new AttachCommandError("not_found", "This MCP server does not exist in mcp.json");
   servers[name] = { ...servers[name], enabled: args.enabled };
   attachAtomicWrite0600(mcpPath, { ...data, mcpServers: servers });
   return { ok: true, name, enabled: args.enabled };
 }
 
 function attachDeleteMcpServer(agentDir, args) {
-  if (!attachIsObject(args)) throw new AttachCommandError("bad_args", "delete_mcp_server 需要对象参数");
-  const name = attachSafeId(args.name, "MCP 名称", 120);
+  if (!attachIsObject(args)) throw new AttachCommandError("bad_args", "delete_mcp_server requires an object argument");
+  const name = attachSafeId(args.name, "MCP name", 120);
   const mcpPath = path.join(agentDir, "mcp.json");
   const data = attachReadJsonObjectFile(mcpPath, "mcp.json").data;
   if (!attachIsObject(data.mcpServers) || !Object.prototype.hasOwnProperty.call(data.mcpServers, name)) {

@@ -377,7 +377,7 @@ test("E2E: plain pi profile auto-spawns attach --auto-background, brings device 
     { env: { ...process.env, PI_CODING_AGENT_DIR: agentDir }, encoding: "utf8", timeout: 8000 },
   );
   assert.equal(statusRun.status, 0);
-  assert.match(statusRun.stdout, /后台自动运行/);
+  assert.match(statusRun.stdout, /auto-background/);
 
   // Verify --stop cleanly stops the background attach and device goes offline
   const stopRun = spawnSync(

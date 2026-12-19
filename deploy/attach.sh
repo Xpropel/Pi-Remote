@@ -1,6 +1,6 @@
 #!/bin/sh
-# pi-remote attach（macOS / Linux 壳；Windows 用 attach.cmd）：参数同 node deploy/attach.cjs
-# 软链到 PATH 里也能用：顺着链接找回 deploy/。PATH 里没有 node（launchd、cron 拉起）时再试 Homebrew 与 /usr/local。
+# pi-remote attach wrapper (macOS / Linux; Windows uses attach.cmd): same arguments as node deploy/attach.cjs
+# Works when symlinked into PATH: follows symlinks back to deploy/. Falls back to Homebrew and /usr/local if node is not in PATH (e.g., launched via launchd or cron).
 self=$0
 while [ -L "$self" ]; do
   link=$(readlink "$self")
@@ -11,8 +11,8 @@ while [ -L "$self" ]; do
 done
 dir=$(cd "$(dirname "$self")" && pwd) || exit 1
 
-# nvm 的 node 在 ~/.nvm/versions/node/<版本>/bin；launchd / cron / systemd 的 PATH 里没有它。
-# 按版本序取最新（sort -V：Ubuntu coreutils 与 macOS 都支持）。
+# nvm installs node under ~/.nvm/versions/node/<version>/bin, which is absent from launchd / cron / systemd PATH.
+# Pick the latest version (sort -V is supported by both Ubuntu coreutils and macOS).
 nvm_bins() {
   for base in "${NVM_DIR:-$HOME/.nvm}/versions/node" "$HOME/.nvm/versions/node"; do
     [ -d "$base" ] || continue

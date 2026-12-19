@@ -3,60 +3,60 @@ import type { PiUi, PiUiActions, PiUiOverlay } from "@/pi/hooks/usePiUiState"
 import type { Relay } from "@/relay/useRelay"
 
 /*
- * 容器的公共契约（plan §7.0、P5.3–5.5；p5-base 定，R2/p5-lanes.md §2）。
- * 数据怎么流：useRelay() 只在 PiApp 里调一次 → 容器从 relay 里取自己那一片 → pi/model 的纯函数 → 部件的 props。部件不认识 relay（D10）。
- * 本文件归 p5-base：各线只读；要改写 R2/lane-requests/p5-<线>.md。
+ * Shared container contract (plan §7.0, P5.3-5.5; defined by p5-base, R2/p5-lanes.md §2).
+ * Data flow: `useRelay()` is called once in PiApp -> containers read their slice -> pure functions in pi/model -> widget props. Widgets stay relay-agnostic (D10).
+ * Owned by p5-base: read-only to lanes; propose edits in R2/lane-requests/p5-<lane>.md.
  */
 
 export type { Relay }
 
 export type PiVariant = "desktop" | "phone"
 
-/** PiAppBody 交给 DesktopApp / PhoneApp 的 */
+/** Props handed from PiAppBody to DesktopApp / PhoneApp. */
 export interface PiAppProps {
   relay: Relay
   ui: PiUi
   act: PiUiActions
-  /** 手机键盘开着（产品：P6.1 接 useMobileViewport；开发画廊 #/live：屏幕的 keyboard 标记）。桌面恒为 false */
+  /** Phone keyboard open (production: P6.1 useMobileViewport; gallery #/live: screen keyboard flag). Always false on desktop. */
   keyboardOpen: boolean
 }
 
-/** 所有容器收到的 props */
+/** Props received by all containers. */
 export interface PiContainerProps extends PiAppProps {
   variant: PiVariant
 }
 
 /**
- * 外壳（a 线，DeviceOfflineContainer）按设备 / 房间状态算好、交给对话流（b）和 composer（c）的附加内容。
- * 例：设备离线时流顶"ThinkPad 未连接，只能看历史"、桌面状态行右端的 attach 命令复制框、手机状态行下的整宽复制框。
+ * Extra chrome computed by lane a (DeviceOfflineContainer) from device/room state for transcript (b) and composer (c).
+ * Example: offline top notice "ThinkPad disconnected, history only", desktop attach copy box, phone full-width copy box under status row.
  */
 export interface PiSessionExtras {
-  /** 对话流顶部的说明行（PiTranscript 的 topLine） */
+  /** Notice line at the top of transcript (PiTranscript topLine). */
   topLine?: ReactNode
-  /** composer 状态行右端（PiComposerDock 的 statusTrailing，桌面） */
+  /** Trailing slot in composer status row (PiComposerDock statusTrailing, desktop). */
   statusTrailing?: ReactNode
-  /** composer 状态行下的整宽复制框（PiStatusRowData.copy，手机） */
+  /** Full-width copy field below composer status row (PiStatusRowData.copy, phone). */
   statusCopy?: string
 }
 
 /**
- * 跨线打开的浮层 id（PiUi 的 menu / sheet / dialog）。只在一条线里用的 id 写在那条线自己的文件里，带线名前缀。
- * 弹窗类的约定：桌面 act.openDialog、手机 act.openSheet（PiDialog 在 390 下就是全高 sheet，要放进 PiPhonePage 的 sheet 槽），
- * 用下面的 openPiDialog / piDialogOf / closePiDialog，不用自己分支。arg = 作用的对象（会话 id 等）。
+ * Cross-lane overlay IDs (PiUi menu / sheet / dialog). Lane-private IDs live in that lane's own file with a lane prefix.
+ * Dialog convention: desktop act.openDialog, phone act.openSheet (PiDialog renders as a full-height sheet at 390 inside PiPhonePage's sheet slot);
+ * use openPiDialog / piDialogOf / closePiDialog below without branching. `arg` holds the target (session id, etc.).
  */
 export const PI_UI_IDS = {
-  /** 改名 / 删除确认（a：SessionMenuContainer）。c 的命令面板可以开 */
+  /** Rename / delete confirmation (a: SessionMenuContainer); also opened by c's command palette. */
   rename: "a:rename",
   delete: "a:delete",
-  /** 定时消息列表弹层（a：SessionMenuContainer，设计 D §3.7 房级管理）。会话菜单的"定时消息（N）"开它 */
+  /** Scheduled messages list modal (a: SessionMenuContainer, design D §3.7 room management). Opened from session menu "Scheduled messages (N)". */
   schedules: "a:schedules",
-  /** 设备与配对（a：PairingContainer）。c 的设置页、设备菜单里的"配对新设备…"开它 */
+  /** Devices & pairing (a: PairingContainer). Opened by settings / device menu "Pair new device...". */
   pairing: "a:pairing",
-  /** 任务面板（b：TaskPanelContainer）。c 的 tray "任务 n/m"：桌面 act.openMenu（dock 的 panel 槽），手机 act.openSheet */
+  /** Tasks panel (b: TaskPanelContainer). Opened from tray "Tasks n/m": desktop act.openMenu (dock panel slot), phone act.openSheet. */
   tasks: "b:tasks",
-  /** 显示选项（c：DisplayOptionsContainer）。桌面是 PiSidebar 的 optionsMenu（锚定菜单，不走 id）；手机 a 的账户栏滑杆 act.openSheet 它 */
+  /** Display options (c: DisplayOptionsContainer). Desktop uses PiSidebar optionsMenu (anchored, no id); phone footer sliders open this sheet. */
   displayOptions: "c:display-options",
-  /** 弹窗家族（c：DialogsContainer，plan 5.5、design §2 H）。a 的会话菜单、c 的斜杠命令 / 命令面板都能开 */
+  /** Dialog family (c: DialogsContainer, plan 5.5, design §2 H). Opened by session menu, slash commands, or command palette. */
   usage: "c:usage",
   regenerate: "c:regenerate",
   compact: "c:compact",
@@ -69,20 +69,20 @@ export const PI_UI_IDS = {
   tools: "c:tools",
   sessionState: "c:session-state",
   inspect: "c:inspect",
-  /** 主机诊断（c：HostDiagContainer，design B07「设置 › 设备 › 某台 › 诊断」）：arg = 设备 id。设置页的设备行开它 */
+  /** Host diagnostics (c: HostDiagContainer, design B07 "Settings > Devices > device > Diagnostics"): arg = device id. Opened from device row in settings. */
   hostDiag: "c:host-diag",
 } as const
 
-/** 部件的 viewport（布局）：PiVariant 的取值就是 PiLayout，换算统一在 shared/viewport.ts */
+/** Widget viewport layout: PiVariant maps directly to PiLayout via shared/viewport.ts. */
 export { piLayoutOf } from "@/components/pi/shared/viewport"
 
-/** 开一个弹窗类浮层：桌面 dialog 槽，手机 sheet 槽 */
+/** Open a dialog-class overlay: desktop dialog slot, phone sheet slot. */
 export function openPiDialog(p: Pick<PiContainerProps, "act" | "variant">, overlay: PiUiOverlay): void {
   if (p.variant === "phone") p.act.openSheet(overlay)
   else p.act.openDialog(overlay)
 }
 
-/** 当前开着的弹窗类浮层（桌面读 dialog，手机读 sheet） */
+/** Currently open dialog-class overlay (reads dialog on desktop, sheet on phone). */
 export function piDialogOf(p: Pick<PiContainerProps, "ui" | "variant">): PiUiOverlay | null {
   return p.variant === "phone" ? p.ui.sheet : p.ui.dialog
 }

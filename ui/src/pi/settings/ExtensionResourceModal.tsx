@@ -1,10 +1,11 @@
 /**
- * 添加资源弹窗：用于设置 › 扩展（添加技能 / 提示词模板 / 扩展 / Pi 包）。
- * 复用 SettingsModal 与 `.settings-modal-*` 样式，不引入任何色值字面量。
+ * Add-resource modal for Settings > Extensions (skill / prompt template / extension / Pi package).
+ * Reuses SettingsModal and `.settings-modal-*` classes with no hardcoded color literals.
  */
 import { useEffect, useState, type FormEvent } from "react"
 import { SettingsModal } from "./ConfigModals.tsx"
 import type { ExtensionResourceKind } from "./pages/extensionsLogic.ts"
+import { t } from "../../i18n/index.ts"
 
 const RESOURCE_META: Record<
   ExtensionResourceKind,
@@ -18,46 +19,46 @@ const RESOURCE_META: Record<
   }
 > = {
   skill: {
-    title: "添加技能",
-    subtitle: "写入设备 settings.json 的 skills 清单",
-    fieldLabel: "技能路径或匹配规则 *",
-    placeholder: "~/.pi/skills/my-skill 或 ./skills/review",
-    hint: "支持本地目录、SKILL.md 文件路径或 glob 匹配模式。",
-    emptyError: "请输入技能路径或匹配规则",
+    title: t("Add skill"),
+    subtitle: t("Writes to the skills list in the device's settings.json"),
+    fieldLabel: t("Skill path or matching pattern *"),
+    placeholder: t("~/.pi/skills/my-skill or ./skills/review"),
+    hint: t("Supports local directories, SKILL.md file paths, or glob patterns."),
+    emptyError: t("Enter a skill path or matching pattern"),
   },
   prompt: {
-    title: "添加模板",
-    subtitle: "写入设备 settings.json 的 prompts 清单",
-    fieldLabel: "模板路径或匹配规则 *",
+    title: t("Add prompt"),
+    subtitle: t("Writes to the prompts list in the device's settings.json"),
+    fieldLabel: t("Prompt path or matching pattern *"),
     placeholder: "~/.pi/prompts/review.md",
-    hint: "模板文件名即斜杠命令名，支持 .md 文件、目录或 glob 模式。",
-    emptyError: "请输入模板路径或匹配规则",
+    hint: t("The prompt filename becomes the slash command name. Supports .md files, directories, or glob patterns."),
+    emptyError: t("Enter a prompt path or matching pattern"),
   },
   extension: {
-    title: "添加扩展",
-    subtitle: "写入设备 settings.json 的 extensions 清单",
-    fieldLabel: "扩展路径或来源 *",
-    placeholder: "~/.pi/extensions/my-ext.ts 或 npm:@scope/pi-ext",
-    hint: "扩展拥有完整系统权限，请仅添加可信来源。",
-    emptyError: "请输入扩展路径或来源",
+    title: t("Add extension"),
+    subtitle: t("Writes to the extensions list in the device's settings.json"),
+    fieldLabel: t("Extension path or source *"),
+    placeholder: t("~/.pi/extensions/my-ext.ts or npm:@scope/pi-ext"),
+    hint: t("Extensions have full system permissions. Only add trusted sources."),
+    emptyError: t("Enter an extension path or source"),
   },
   package: {
-    title: "添加 Pi 包",
-    subtitle: "写入设备 settings.json 的 packages 清单",
-    fieldLabel: "包来源（npm / git / 本地路径）*",
-    placeholder: "npm:@scope/pi-package 或 git:https://github.com/...",
-    hint: "整包导入扩展、技能与模板，保存后重启 pi 安装并生效。",
-    emptyError: "请输入包来源（npm: / git: / 本地路径）",
+    title: t("Add Pi package"),
+    subtitle: t("Writes to the packages list in the device's settings.json"),
+    fieldLabel: t("Package source (npm / git / local path)*"),
+    placeholder: t("npm:@scope/pi-package or git:https://github.com/..."),
+    hint: t("Imports extensions, skills, and prompts from the entire package. Restart pi after saving to install and apply."),
+    emptyError: t("Enter a package source (npm: / git: / local path)"),
   },
 }
 
 function validateResourceInput(raw: string, emptyError: string): { ok: true; value: string } | { ok: false; error: string } {
   const value = raw.trim()
   if (!value) return { ok: false, error: emptyError }
-  if (value.length > 400) return { ok: false, error: "路径或来源过长（最多 400 个字符）" }
+  if (value.length > 400) return { ok: false, error: t("Path or source is too long (max. 400 characters)") }
   for (const ch of value) {
     const code = ch.codePointAt(0) ?? 0
-    if (code < 0x20 || code === 0x7f) return { ok: false, error: "不能包含换行或控制字符" }
+    if (code < 0x20 || code === 0x7f) return { ok: false, error: t("Cannot contain newlines or control characters") }
   }
   return { ok: true, value }
 }
@@ -97,7 +98,7 @@ export function ExtensionResourceModal({ open, kind, onClose, onAdd }: Extension
       const ok = await onAdd(kind, checked.value)
       if (ok !== false) onClose()
     } catch (err: unknown) {
-      setError(err instanceof Error && err.message ? err.message : "保存失败")
+      setError(err instanceof Error && err.message ? err.message : t("Failed to save"))
     } finally {
       setSaving(false)
     }
@@ -129,11 +130,9 @@ export function ExtensionResourceModal({ open, kind, onClose, onAdd }: Extension
 
         <div className="settings-modal-foot">
           <span className="settings-modal-spacer" />
-          <button type="button" className="settings-modal-btn settings-modal-btn--ghost" disabled={saving} onClick={onClose}>
-            取消
-          </button>
+          <button type="button" className="settings-modal-btn settings-modal-btn--ghost" disabled={saving} onClick={onClose}>{t("Cancel")}</button>
           <button type="submit" className="settings-modal-btn settings-modal-btn--primary" disabled={saving}>
-            {saving ? "保存中…" : "添加"}
+            {saving ? t("Saving…") : t("Add")}
           </button>
         </div>
       </form>

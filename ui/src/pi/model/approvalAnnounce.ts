@@ -1,24 +1,25 @@
 /**
- * "等你回答"审批卡的读屏播报（design §4.7 实时区域；PLAN 4.5）。纯函数，Node 单测直接测（test/pi-p4-b.test.mjs）。
+ * Screen-reader announcements for "waiting for your answer" approval cards (design §4.7 live regions; PLAN 4.5). Pure functions tested directly in Node (test/pi-p4-b.test.mjs).
  *
- * 规则：
- * - 卡出现时播报一次"pi 在等你回答：<标题>，<问题>"（polite；工具审批卡是"pi 在等你批准：…"）；剩余时间不逐秒播报。
- * - 剩 10 秒时再播报一次"还剩 10 秒"（秒数向上取整：时钟一秒一跳，第一次跳进 10 秒内时可能是 9.6 秒）。
- * - 卡出现时就已经不到 10 秒：两句并成一次播报，不再单独报"还剩 N 秒"。
- * - 换了一张卡（dialogId 变了）：重新播报，10 秒提醒也重新算。
- * - 卡不在可答态（已超时 / 别处已答 / 已拒绝，PiApprovalCard 收成一行回执）：不动，回执自己就是 role="status"。
- * PiApprovalCard 先挂一个空的 live region、再把这里算出的文字填进去，读屏才会把它当成变化读出来。
+ * Rules:
+ * - When a card appears, announce once: "pi is waiting for your answer: <title>, <question>" (polite; "approval" for tool approvals); never tick remaining time every second.
+ * - At 10s left, announce once more: "10 seconds remaining" (rounded up, since the 1s tick may land on 9.6s).
+ * - If a card appears with <= 10s left, combine both into one announcement and skip the separate warning.
+ * - On a new card (different dialogId), reset announcements and the 10s warning.
+ * - Once inactive (timed out / answered elsewhere / denied, collapsed to a receipt row), leave unchanged; the receipt itself has role="status".
+ * PiApprovalCard mounts an empty live region first and fills in this text later so screen readers detect the change.
  */
 
-/** 剩这么多毫秒时再播报一次 */
+/** Warn again when this many milliseconds remain */
+import { t, tpl } from "../../i18n/index.ts"
 export const APPROVAL_WARN_MS = 10_000
 
 export interface ApprovalAnnounceState {
-  /** 已经播报过的卡；null = 还没播报过 */
+  /** Card already announced; null = none yet */
   dialogId: string | null
-  /** live region 里的文字 */
+  /** Text inside the live region */
   text: string
-  /** 这张卡的"还剩 N 秒"报过了没有 */
+  /** Whether the "N seconds remaining" warning has fired for this card */
   warned: boolean
 }
 
@@ -26,34 +27,34 @@ export const APPROVAL_ANNOUNCE_IDLE: ApprovalAnnounceState = Object.freeze({ dia
 
 export interface ApprovalAnnounceInput {
   dialogId: string
-  /** 可答态（open / sending / failed） */
+  /** Answerable state (open / sending / failed) */
   active: boolean
   /** approvalQuestionOf(dialog) */
   question: string
-  /** 剩余毫秒；没有超时（只显示"已等 …"）时为 null */
+  /** Remaining milliseconds; null when there is no timeout (elapsed wait only) */
   remainingMs: number | null
-  /** 工具审批卡（dialogIsApproval）：说"等你批准"；提问 / 弹窗说"等你回答" */
+  /** Tool approval card (dialogIsApproval): announces "approval"; questions/dialogs announce "answer" */
   approval?: boolean
 }
 
-/** 卡头之后读的那句：标题和问题用"，"连起来；都没有时为空串 */
+/** Text spoken after the card header: joins title and message with ", "; empty when neither is set */
 export function approvalQuestionOf(dialog: { title?: string; message?: string }): string {
-  return [dialog.title, dialog.message].filter((s): s is string => !!s && s.trim() !== "").join("，")
+  return [dialog.title, dialog.message].filter((s): s is string => !!s && s.trim() !== "").join(t(", "))
 }
 
 const secondsLeft = (ms: number) => Math.max(1, Math.ceil(ms / 1000))
 const inWarnWindow = (ms: number | null): ms is number => ms != null && ms > 0 && ms <= APPROVAL_WARN_MS
 
-/** 下一个播报状态；没有变化时原样返回 prev（调用方据此判断要不要更新 live region） */
+/** Next announcement state; returns prev unchanged when nothing updates (caller uses reference equality to decide whether to update the live region) */
 export function approvalAnnounceStep(prev: ApprovalAnnounceState, input: ApprovalAnnounceInput): ApprovalAnnounceState {
   if (!input.active) return prev
   const { dialogId, question, remainingMs } = input
   if (prev.dialogId !== dialogId) {
-    const waiting = input.approval ? "pi 在等你批准" : "pi 在等你回答"
-    const head = question ? `${waiting}：${question}` : waiting
-    if (inWarnWindow(remainingMs)) return { dialogId, text: `${head}。还剩 ${secondsLeft(remainingMs)} 秒`, warned: true }
+    const waiting = input.approval ? t("pi is waiting for your approval") : t("pi is waiting for your answer")
+    const head = question ? tpl`${waiting}: ${question}` : waiting
+    if (inWarnWindow(remainingMs)) return { dialogId, text: tpl`${head}. ${secondsLeft(remainingMs)} seconds remaining`, warned: true }
     return { dialogId, text: head, warned: false }
   }
-  if (!prev.warned && inWarnWindow(remainingMs)) return { dialogId, text: `还剩 ${secondsLeft(remainingMs)} 秒`, warned: true }
+  if (!prev.warned && inWarnWindow(remainingMs)) return { dialogId, text: tpl`${secondsLeft(remainingMs)} seconds remaining`, warned: true }
   return prev
 }

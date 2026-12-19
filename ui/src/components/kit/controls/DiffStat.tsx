@@ -2,18 +2,18 @@ import type { ComponentProps } from "react"
 import { cn } from "@/lib/utils"
 
 export interface DiffStatProps extends ComponentProps<"span"> {
-  /** 增行数，渲染为绿色 "+N"；不填就不显示 */
+  /** Added line count, rendered as green "+N"; omitted when unset */
   added?: number | string
-  /** 删行数，渲染为红色 "-M"；不填就不显示（"只有 +N" 的态） */
+  /** Deleted line count, rendered as red "-M"; omitted when unset ("+N only" state) */
   removed?: number | string
   /**
-   * 减号字形。#3 #5 #7 的图上是短横（specs/ch1 按图写 "-"，默认）；
-   * #6 #21 的规格写作 "−"（U+2212），需要时传 "−"。
+   * Minus glyph. Screenshots #3 #5 #7 show a hyphen (specs/ch1 uses "-", default);
+   * specs #6 #21 write "−" (U+2212); pass "−" when needed.
    */
   minusSign?: "-" | "−"
 }
 
-/** "+N" 绿 / "-M" 红。字号、字重继承所在行。 */
+/** "+N" green / "-M" red. Font size and weight inherit from the enclosing line. */
 export function DiffStat({ added, removed, minusSign = "-", className, ...rest }: DiffStatProps) {
   return (
     <span

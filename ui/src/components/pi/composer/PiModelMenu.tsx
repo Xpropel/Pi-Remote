@@ -41,6 +41,7 @@ import {
   type CVariant,
 } from "./styles"
 import { useListNav } from "./useListNav"
+import { translate as __piT, tpl } from "../../../i18n/index.ts"
 
 /**
  * A menu row as the menu sees it: CModel plus the per-model fields the bridge
@@ -76,7 +77,7 @@ export function PiThinkingSegments({ variant, levels, value, onValueChange, clas
   return (
     <div
       role="radiogroup"
-      aria-label="思考级别"
+      aria-label={__piT("Reasoning level")}
       data-pi-thinking-segments=""
       className={cn(
         SEGMENT_TRACK,
@@ -153,13 +154,13 @@ export interface PiModelMenuProps extends Omit<ComponentProps<"div">, "children"
   /** Empty-state action: jump to the settings page model section (redesign section 7) */
   onConfigureModels?: () => void
   /**
-   * 模型列表还在读 / 读失败（菜单每次打开都重新问设备）：列表空着时显示读取行，不冒充「还没有配置任何模型」。
-   * 不传 = 已就绪
+   * Model list still loading / failed (menu re-queries device on every open): show a loading row when empty instead of pretending "no models configured".
+   * Omitted = ready
    */
   listPhase?: "loading" | "error"
-  /** listPhase = error 时的原因 */
+  /** Reason when listPhase = error */
   listError?: string
-  /** listPhase = error 时的"重试" */
+  /** "Retry" handler when listPhase = error */
   onRetry?: () => void
 }
 
@@ -197,12 +198,12 @@ const MENU_MAX_H = "max-h-(--radix-dropdown-menu-content-available-height)"
 const LIST_SCROLL = "relative min-h-0 max-h-[360px] overflow-y-auto overscroll-contain [scrollbar-width:thin]"
 /** Fixed tail column of a model row (redesign section 3): holds either the current-row check or the Edit affordance */
 const TAIL = "flex w-9 shrink-0 items-center justify-end"
-/** 参数面板的单选行：和菜单行同高、同圆角、同一种悬停底 */
+/** Radio row in parameter panel: same height, radius, and hover background as menu rows */
 const PARAM_ROW = cn(
   "flex min-h-7 w-full items-center rounded-[var(--cw-menu-item-radius,6px)] px-2 text-left text-(length:--cw-text-md) text-(--cw-text)",
   MENU_ROW_HL_HOVER,
 )
-/** 手机参数页的单选行（44 高、行间细线，和模型列表同一种分隔线） */
+/** Radio row in phone parameter page (44px tall, hairline divider matching model list) */
 const SHEET_OPTION_ROW = cn("flex min-h-[44px] items-center gap-3 border-b border-solid px-1 py-2 text-left last:border-b-0", MENU_DIVIDER_BORDER)
 
 /**
@@ -332,7 +333,7 @@ function ModelTail({ current, showEdit, onEdit, interactive }: { current?: boole
           <button
             type="button"
             data-slot="pi-model-edit"
-            aria-label="编辑模型参数"
+            aria-label={__piT("Edit model parameters")}
             className="rounded px-1 py-0.5 text-(length:--cw-text-sm) text-(--cw-text-2) hover:text-(--cw-text)"
             onMouseDown={(event) => {
               event.preventDefault()
@@ -342,11 +343,9 @@ function ModelTail({ current, showEdit, onEdit, interactive }: { current?: boole
               event.stopPropagation()
               onEdit?.()
             }}
-          >
-            编辑
-          </button>
+          >{__piT("Edit")}</button>
         ) : (
-          <span className="px-1 py-0.5 text-(length:--cw-text-sm) text-(--cw-text-2)">编辑</span>
+          <span className="px-1 py-0.5 text-(length:--cw-text-sm) text-(--cw-text-2)">{__piT("Edit")}</span>
         )
       ) : current ? (
         <Check aria-hidden strokeWidth={1.5} className="size-(--cw-icon-size-sm) text-(--cw-icon-fg)" />
@@ -355,24 +354,20 @@ function ModelTail({ current, showEdit, onEdit, interactive }: { current?: boole
   )
 }
 
-/** 列表还没到（转圈 + 灰字）/ 读失败（红字 + 重试）：占空态的位置 */
+/** List not arrived yet (spinner + gray text) / load failed (red text + Retry): takes the empty-state slot */
 function ModelListStatus({ phase, error, onRetry, phone }: { phase: "loading" | "error"; error?: string; onRetry?: () => void; phone: boolean }) {
   const box = cn("flex items-center", phone ? "min-h-[52px] px-1 text-[13px] leading-[18px]" : "min-h-7 px-2 text-(length:--cw-text-sm)")
   if (phase === "loading") {
     return (
       <div data-slot="pi-model-status" data-phase="loading" className={cn(box, "gap-2", C_SECONDARY)}>
-        <PiSpinner className="size-3.5" label="正在读取模型" />
-        正在读取模型…
-      </div>
+        <PiSpinner className="size-3.5" label={__piT("Loading models")} />{__piT("Loading models…")}</div>
     )
   }
   return (
     <div data-slot="pi-model-status" data-phase="error" role="alert" className={cn(box, "flex-wrap gap-x-2", C_ERROR)}>
-      <span className="min-w-0">读取模型失败{error ? ` · ${error}` : ""}</span>
+      <span className="min-w-0">{__piT("Failed to load models")}{error ? ` · ${error}` : ""}</span>
       {onRetry && (
-        <button type="button" onClick={onRetry} className={cn("shrink-0 font-(--cw-weight-medium) underline", phone && TOUCH_44)}>
-          重试
-        </button>
+        <button type="button" onClick={onRetry} className={cn("shrink-0 font-(--cw-weight-medium) underline", phone && TOUCH_44)}>{__piT("Retry")}</button>
       )}
     </div>
   )
@@ -383,22 +378,18 @@ function ModelEmptyState({ query, onConfigureModels }: { query?: string; onConfi
   if (query?.trim()) {
     return (
       <div className="flex flex-col items-start gap-1.5 px-2 py-2">
-        <div className={cn("text-(length:--cw-text-sm)", C_SECONDARY)}>没有匹配的模型</div>
+        <div className={cn("text-(length:--cw-text-sm)", C_SECONDARY)}>{__piT("No matching models")}</div>
         {onConfigureModels && (
-          <button type="button" className={cn("text-(length:--cw-text-sm) underline underline-offset-2", C_SECONDARY, "hover:text-(--cw-text)")} onClick={onConfigureModels}>
-            管理供应商与模型…
-          </button>
+          <button type="button" className={cn("text-(length:--cw-text-sm) underline underline-offset-2", C_SECONDARY, "hover:text-(--cw-text)")} onClick={onConfigureModels}>{__piT("Manage providers and models…")}</button>
         )}
       </div>
     )
   }
   return (
     <div className="flex flex-col items-start gap-2 px-2 py-4">
-      <span className={cn("text-(length:--cw-text-sm)", C_SECONDARY)}>这台设备还没有配置任何模型</span>
+      <span className={cn("text-(length:--cw-text-sm)", C_SECONDARY)}>{__piT("No models configured on this device yet")}</span>
       {onConfigureModels && (
-        <button type="button" className="rounded-full bg-(--cw-text) px-3 py-1 text-(length:--cw-text-sm) text-(--cw-surface)" onClick={onConfigureModels}>
-          去配置模型
-        </button>
+        <button type="button" className="rounded-full bg-(--cw-text) px-3 py-1 text-(length:--cw-text-sm) text-(--cw-surface)" onClick={onConfigureModels}>{__piT("Configure models")}</button>
       )}
     </div>
   )
@@ -432,7 +423,7 @@ function ModelParamsPanel({
     <div
       data-slot="pi-model-params"
       role="group"
-      aria-label={`${entry.displayName ?? row.name} 的参数`}
+      aria-label={tpl`Parameters for ${entry.displayName ?? row.name}`}
       onKeyDown={(event) => {
         if (event.key === "Escape" || event.key === "ArrowLeft") {
           event.preventDefault()
@@ -444,7 +435,7 @@ function ModelParamsPanel({
     >
       {showContext && (
         <>
-          <MenuLabel className={C_SECONDARY}>上下文</MenuLabel>
+          <MenuLabel className={C_SECONDARY}>{__piT("Context")}</MenuLabel>
           {entry.hasContextVariants ? (
             entry.variants.map((variant) => {
               const checked = variant.current || variant.key === row.key
@@ -487,7 +478,7 @@ function ModelParamsPanel({
       )}
       {section.kind === "options" && (
         <>
-          <MenuLabel className={C_SECONDARY}>思考强度</MenuLabel>
+          <MenuLabel className={C_SECONDARY}>{__piT("Thinking effort")}</MenuLabel>
           {section.options.map((option) => {
             const checked = option.value === activeThinking
             return (
@@ -513,14 +504,14 @@ function ModelParamsPanel({
       )}
       {section.kind === "unknown" && (
         <>
-          <MenuLabel className={C_SECONDARY}>思考强度</MenuLabel>
-          <div className={cn("px-2 py-1 text-(length:--cw-text-sm)", C_SECONDARY)}>切换到该模型后可调</div>
+          <MenuLabel className={C_SECONDARY}>{__piT("Thinking effort")}</MenuLabel>
+          <div className={cn("px-2 py-1 text-(length:--cw-text-sm)", C_SECONDARY)}>{__piT("Adjustable after switching to this model")}</div>
         </>
       )}
       {showFast && (
         <>
           {(showContext || showThinking) && <MenuSeparator />}
-          <MenuLabel className={C_SECONDARY}>选项</MenuLabel>
+          <MenuLabel className={C_SECONDARY}>{__piT("Option")}</MenuLabel>
           <button
             type="button"
             role="switch"
@@ -550,7 +541,7 @@ function ModelParamsPanel({
           </button>
         </>
       )}
-      {section.kind === "none" && !showContext && !showFast && <div className={cn("px-2 py-1 text-(length:--cw-text-sm)", C_SECONDARY)}>这个模型没有可调的参数</div>}
+      {section.kind === "none" && !showContext && !showFast && <div className={cn("px-2 py-1 text-(length:--cw-text-sm)", C_SECONDARY)}>{__piT("This model has no configurable parameters")}</div>}
     </div>
   )
 }
@@ -636,14 +627,12 @@ function ModelMenuStatic({
       data-slot="pi-model-menu"
       data-cw-id="pi-model-menu"
       role="group"
-      aria-label="模型"
+      aria-label={__piT("Model")}
       className={cn("w-[300px]", className)}
       {...div}
     >
-      <MenuSearch placeholder="搜索模型…" aria-label="搜索模型" />
-      <MenuLabel id={rowId("label")} className={C_SECONDARY}>
-        模型
-      </MenuLabel>
+      <MenuSearch placeholder={__piT("Search models…")} aria-label={__piT("Search models")} />
+      <MenuLabel id={rowId("label")} className={C_SECONDARY}>{__piT("Model")}</MenuLabel>
       {/* R2-C-m2: the model list is a listbox, activedescendant points at the row with aria-selected=true; the current model (check) also uses aria-checked */}
       {entries.length === 0 ? (
         <ModelEmptyState onConfigureModels={onConfigureModels} />
@@ -812,7 +801,7 @@ function ModelMenuInteractive({
   useLayoutEffect(() => {
     const scroller = scrollRef.current
     const row = scrollTargetId ? document.getElementById(scrollTargetId)?.parentElement : null
-    // 列表还没到时先不消耗这次滚动，等行出来再滚到当前模型
+    // Do not consume this scroll while the list is still loading; wait until rows render before scrolling to the current model
     if (!reveal.current || !scroller || !row) return
     reveal.current = false
     if (row.offsetTop < scroller.scrollTop) scroller.scrollTop = row.offsetTop
@@ -883,15 +872,15 @@ function ModelMenuInteractive({
       data-slot="pi-model-menu"
       data-cw-id="pi-model-menu"
       role="group"
-      aria-label="模型"
+      aria-label={__piT("Model")}
       className={cn("relative w-[328px]", MENU_MAX_H, className)}
       {...div}
     >
       <MenuPresenceReset onClose={resetTransientState} />
       <MenuSearch
         ref={searchRef}
-        placeholder="搜索模型…"
-        aria-label="搜索模型"
+        placeholder={__piT("Search models…")}
+        aria-label={__piT("Search models")}
         role="combobox"
         aria-expanded="true"
         aria-controls={listId}
@@ -916,9 +905,7 @@ function ModelMenuInteractive({
         )
       ) : (
         <>
-          <MenuLabel id={labelId} className={C_SECONDARY}>
-            模型
-          </MenuLabel>
+          <MenuLabel id={labelId} className={C_SECONDARY}>{__piT("Model")}</MenuLabel>
           <div
             ref={scrollRef}
             data-slot="pi-model-list-scroll"
@@ -1002,7 +989,7 @@ function ModelMenuInteractive({
                   close?.()
                 }}
               >
-                <MenuItemContent label="管理供应商与模型…" checked={false} weak dim={false} forcedOn={false} />
+                <MenuItemContent label={__piT("Manage providers and models…")} checked={false} weak dim={false} forcedOn={false} />
               </button>
             </>
           )}
@@ -1110,12 +1097,12 @@ function ModelSheetList({
     const activeThinking = effectiveThinkingOf(pageEntry, thinking)
     const showFast = Boolean(pageEntry.hasFastOption && pageEntry.fastToggleKey)
     return (
-      <div data-slot="pi-model-menu" data-cw-id="pi-model-menu" role="group" aria-label="模型参数" className={cn("flex flex-col", className)} {...div}>
+      <div data-slot="pi-model-menu" data-cw-id="pi-model-menu" role="group" aria-label={__piT("Model parameters")} className={cn("flex flex-col", className)} {...div}>
         <div className="flex min-h-11 items-center gap-1 pb-1">
           <button
             type="button"
             data-cw-id="pi-model-sheet-back"
-            aria-label="返回模型列表"
+            aria-label={__piT("Back to model list")}
             className={cn("-ml-1.5 inline-flex size-9 shrink-0 items-center justify-center rounded-full text-(--cw-icon-fg)", TOUCH_44_BOX, MENU_ROW_HL_HOVER)}
             onClick={() => {
               hapticSelection()
@@ -1131,7 +1118,7 @@ function ModelSheetList({
         {row.costNote && <div className={cn("px-1 pb-2", t.sub, C_WARNING)}>{row.costNote}</div>}
         {showContext && (
           <>
-            <div className={cn("mt-2 px-1 pb-1", t.sub, C_SECONDARY)}>上下文</div>
+            <div className={cn("mt-2 px-1 pb-1", t.sub, C_SECONDARY)}>{__piT("Context")}</div>
             {pageEntry.hasContextVariants ? (
               pageEntry.variants.map((variantRow) => (
                 <button
@@ -1154,7 +1141,7 @@ function ModelSheetList({
         )}
         {section.kind === "options" && (
           <>
-            <div className={cn("mt-4 px-1 pb-1", t.sub, C_SECONDARY)}>思考强度</div>
+            <div className={cn("mt-4 px-1 pb-1", t.sub, C_SECONDARY)}>{__piT("Thinking effort")}</div>
             {section.options.map((option) => (
               <button
                 key={option.value}
@@ -1170,13 +1157,13 @@ function ModelSheetList({
         )}
         {section.kind === "unknown" && (
           <>
-            <div className={cn("mt-4 px-1 pb-1", t.sub, C_SECONDARY)}>思考强度</div>
-            <div className={cn("px-1 py-2", t.sub, C_SECONDARY)}>切换到该模型后可调</div>
+            <div className={cn("mt-4 px-1 pb-1", t.sub, C_SECONDARY)}>{__piT("Thinking effort")}</div>
+            <div className={cn("px-1 py-2", t.sub, C_SECONDARY)}>{__piT("Adjustable after switching to this model")}</div>
           </>
         )}
         {showFast && (
           <>
-            <div className={cn("mt-4 px-1 pb-1", t.sub, C_SECONDARY)}>选项</div>
+            <div className={cn("mt-4 px-1 pb-1", t.sub, C_SECONDARY)}>{__piT("Option")}</div>
             <button
               type="button"
               role="switch"
@@ -1209,12 +1196,12 @@ function ModelSheetList({
             </button>
           </>
         )}
-        {section.kind === "none" && !showContext && !showFast && <div className={cn("px-1 py-2", t.sub, C_SECONDARY)}>这个模型没有可调的参数</div>}
+        {section.kind === "none" && !showContext && !showFast && <div className={cn("px-1 py-2", t.sub, C_SECONDARY)}>{__piT("This model has no configurable parameters")}</div>}
       </div>
     )
   }
   return (
-    <div data-slot="pi-model-menu" data-cw-id="pi-model-menu" role="group" aria-label="模型" className={cn("flex flex-col", className)} {...div}>
+    <div data-slot="pi-model-menu" data-cw-id="pi-model-menu" role="group" aria-label={__piT("Model")} className={cn("flex flex-col", className)} {...div}>
       <div
         className="mb-2"
         onPointerDown={(event) => event.stopPropagation()}
@@ -1222,8 +1209,8 @@ function ModelSheetList({
         onClick={(event) => event.stopPropagation()}
       >
         <PiSheetSearch
-          placeholder="搜索模型…"
-          aria-label="搜索模型"
+          placeholder={__piT("Search models…")}
+          aria-label={__piT("Search models")}
           value={query}
           onChange={(event) => {
             setQuery(event.currentTarget.value)
@@ -1239,7 +1226,7 @@ function ModelSheetList({
           onMouseDown={(event) => event.stopPropagation()}
         >
           <div className={cn("flex items-center justify-between px-1", t.sub, C_SECONDARY)}>
-            <span>思考强度</span>
+            <span>{__piT("Thinking effort")}</span>
           </div>
           <PiThinkingSegments
             variant={variant}
@@ -1258,9 +1245,7 @@ function ModelSheetList({
         )
       ) : (
         <>
-          <div id={rowId("label")} className={cn("mt-3 px-1 pb-1", t.sub, C_SECONDARY)}>
-            模型
-          </div>
+          <div id={rowId("label")} className={cn("mt-3 px-1 pb-1", t.sub, C_SECONDARY)}>{__piT("Model")}</div>
           {/* R2-C-m2: the model list is a listbox, activedescendant points at the row with aria-selected=true (screen readers say "selected"); the current model also uses aria-checked */}
           <div
             role="listbox"
@@ -1322,20 +1307,16 @@ function ModelSheetList({
                       <button
                         type="button"
                         data-slot="pi-model-edit"
-                        aria-label={`编辑 ${row.name} 的参数`}
+                        aria-label={tpl`Edit parameters for ${row.name}`}
                         className={cn(t.main, TOUCH_44, "shrink-0 px-2 py-1 text-(--cw-text-2)")}
                         onClick={(event: MouseEvent<HTMLButtonElement>) => {
                           event.stopPropagation()
                           hapticSelection()
                           setPageKey(entry.key)
                         }}
-                      >
-                        编辑
-                      </button>
+                      >{__piT("Edit")}</button>
                     ) : (
-                      <span data-slot="pi-model-edit" className={cn(t.main, "shrink-0 px-2 py-1 text-(--cw-text-2)")}>
-                        编辑
-                      </span>
+                      <span data-slot="pi-model-edit" className={cn(t.main, "shrink-0 px-2 py-1 text-(--cw-text-2)")}>{__piT("Edit")}</span>
                     )
                   ) : isCurrent ? (
                     <Check aria-hidden strokeWidth={1.75} className="size-5 shrink-0 text-(--cw-icon-fg)" />
@@ -1360,7 +1341,7 @@ function ModelSheetList({
                 close?.()
               }}
             >
-              <span>管理供应商与模型…</span>
+              <span>{__piT("Manage providers and models…")}</span>
             </button>
           )}
         </>

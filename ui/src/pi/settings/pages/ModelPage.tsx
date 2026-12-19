@@ -1,11 +1,11 @@
 /**
- * 设置 › 模型与会话。
+ * Settings > Model & Session.
  *
- *   ● 默认模型、默认思考等级、显示思考过程、enabledModels、modelThinkingLevels、compaction.*：
- *     经 settings_set 写全局 settings.json（有会话走房间命令，无会话走设备直连命令）；
- *   ● 供应商与自定义模型（get_models_config / upsert_model_provider / delete_model_provider /
- *     upsert_provider_model / delete_provider_model）：直写所连设备 models.json / auth.json；
- *   ○ 新会话默认模式、新会话自动生成标题：本机偏好（立即持久化并在新建会话首条消息生效）。
+ *   ● Default model, default thinking level, show thinking, enabledModels, modelThinkingLevels, compaction.*:
+ *     written to global settings.json via settings_set (room command with session, direct device command without);
+ *   ● Providers and custom models (get_models_config / upsert_model_provider / delete_model_provider /
+ *     upsert_provider_model / delete_provider_model): written directly to connected device models.json / auth.json;
+ *   ○ New session default mode, auto-generate title for new sessions: local preferences (persisted immediately, applied on first message of new session).
  */
 import { Fragment, useEffect, useMemo, useState, type CSSProperties } from "react"
 import { ChevronDown, Plus, RefreshCw } from "lucide-react"
@@ -81,8 +81,9 @@ import {
   type UpsertProviderPayload,
 } from "../ui"
 import "./model.css"
+import { t, tpl } from "../../../i18n/index.ts"
 
-/** 模型名 / 数值用等宽（设计稿 .mono：12.5px、字距 -0.01em）。 */
+/** Monospace for model names / numeric values (design .mono: 12.5px, tracking -0.01em). */
 const MONO: CSSProperties = { fontFamily: "var(--st-font-mono)", fontSize: 12.5, letterSpacing: "-0.01em" }
 
 const NEW_SESSION_OPTIONS = MODEL_NEW_SESSION_MODES.map((mode) => ({ value: mode.value, label: mode.label }))
@@ -91,9 +92,9 @@ const THINKING_OPTIONS = MODEL_THINKING_LEVELS.map((level) => ({
   value: level,
   label: MODEL_THINKING_LEVEL_LABELS[level],
 }))
-const THINKING_UNSET = { value: "", label: "未设置（按模型兜底）" } as const
+const THINKING_UNSET = { value: "", label: t("Not set (fall back to model)") } as const
 
-/** 压缩预算常用档位；当前值不在档位里时补一项，避免选择框显示为空。 */
+/** Common compaction budget presets; append current value when absent so the select never renders blank. */
 const TOKEN_PRESETS = [0, 4096, 8192, 16384, 24576, 32768, 49152, 65536, 131072] as const
 
 function tokenOptions(current: number | null): { value: string; label: string }[] {
@@ -102,7 +103,7 @@ function tokenOptions(current: number | null): { value: string; label: string }[
   const options = [...values]
     .sort((left, right) => left - right)
     .map((value) => ({ value: String(value), label: tokenCountLabel(value) }))
-  if (current === null) options.unshift({ value: "", label: "未设置" })
+  if (current === null) options.unshift({ value: "", label: t("Not set") })
   return options
 }
 
@@ -111,9 +112,9 @@ const PROVIDER_WRITE_IDS = ["enabledModels", "modelThinkingLevels"] as const
 const COMPACTION_WRITE_IDS = ["compaction.enabled", "compaction.reserveTokens", "compaction.keepRecentTokens"] as const
 
 function providerStateText(provider: ProviderRow): string {
-  if (provider.state === "connected") return "已连接"
-  if (provider.state === "disconnected") return "未连接"
-  return "状态未知"
+  if (provider.state === "connected") return t("Connected")
+  if (provider.state === "disconnected") return t("Not connected")
+  return t("Status unknown")
 }
 
 function providerStateTone(provider: ProviderRow): "online" | "offline" {
@@ -121,9 +122,9 @@ function providerStateTone(provider: ProviderRow): "online" | "offline" {
 }
 
 function providerKeyText(provider: ProviderRow): string {
-  if (provider.configured === true) return "密钥已配置"
-  if (provider.configured === false) return "密钥未配置"
-  return "密钥状态未知"
+  if (provider.configured === true) return t("Key configured")
+  if (provider.configured === false) return t("API key not configured")
+  return t("API key status unknown")
 }
 
 function ProviderTitle({ provider }: { provider: ProviderRow }) {
@@ -142,8 +143,7 @@ function ProviderMeta({ provider }: { provider: ProviderRow }) {
   return (
     <>
       {provider.endpoint ? (
-        <>
-          接口地址 <span style={MONO}>{provider.endpoint}</span> ·{" "}
+        <>{t("API endpoint ")}<span style={MONO}>{provider.endpoint}</span> ·{" "}
         </>
       ) : null}
       {providerKeyText(provider)}
@@ -165,7 +165,7 @@ export function ModelPage() {
   const modelsQuery = useSettingsCommand(relay, "get_available_models", ready, targetKey)
   const modelsConfigQuery = useSettingsCommand(relay, "get_models_config", ready, targetKey)
 
-  // 刷新时保留上一次成功读到的模型清单（loading / error 不把旧数据清空）。
+  // Keep last successfully fetched model list while refreshing (loading / error does not clear previous data).
   const [lastModels, setLastModels] = useState<{ key: string; data: unknown } | null>(null)
   useEffect(() => {
     if (modelsQuery.phase === "ready") setLastModels({ key: targetKey, data: modelsQuery.data })
@@ -174,13 +174,13 @@ export function ModelPage() {
   const modelsData = modelsQuery.phase === "ready" ? modelsQuery.data : lastModelsData
   const modelsLoading = modelsQuery.phase === "loading"
   const modelsHint = deviceOffline
-    ? "设备离线，无法刷新模型目录；设备恢复连接后可重新读取"
+    ? t("Device is offline, so the model catalog can't be refreshed; try again when the device reconnects")
     : !ready
-      ? "连接主机后可重新读取模型清单"
+      ? t("Reconnect to the host to reload the model list")
       : modelsLoading
-        ? "正在读取模型清单…"
+        ? t("Reading model list…")
         : modelsQuery.phase === "error"
-          ? `读取失败：${modelsQuery.error}${lastModelsData != null ? "；仍显示上次读取的清单" : ""}`
+          ? tpl`Failed to read: ${modelsQuery.error}${lastModelsData != null ? t("; still showing the last retrieved list") : ""}`
           : undefined
 
   const configuredEnabledModels = useMemo(
@@ -228,7 +228,7 @@ export function ModelPage() {
 
   const visibleProviders = providersExpanded ? [...providerFold.primary, ...providerFold.folded] : providerFold.primary
 
-  // 写侧：值优先用本次保存成功的 applied（不回读旧 get_settings）。
+  // Write side: prefer applied returned by the latest successful save (do not re-read stale get_settings).
   const writeHint = readOnlyHintOf(settingsDoc, writer)
   const busy = writer.saving !== null
   const writeDisabled = !writer.canWrite || settingsDoc.phase !== "ready" || busy
@@ -259,14 +259,14 @@ export function ModelPage() {
   )
   const modelGroups = useMemo(() => defaultModelGroupsOf(providers, defaultModelKey), [providers, defaultModelKey])
   const emptyModelOptionLabel = !ready
-    ? "未连上主机"
+    ? t("Not connected to host")
     : modelsLoading || (!providersSettled && !providersFailed)
-      ? "正在读取已配置模型…"
+      ? t("Reading configured models…")
       : providersFailed
-        ? "读不到可选模型"
-        : "暂无已配置模型（请先在下方配置供应商）"
+        ? t("Could not read available models")
+        : t("No configured models yet (configure a provider below first)")
   const defaultModelOptions = modelChoices.length
-    ? [...(defaultModelKey ? [] : [{ value: "", label: "未设置（按 pi 兜底）" }])]
+    ? [...(defaultModelKey ? [] : [{ value: "", label: t("Not set (fall back to pi)") }])]
     : [{ value: "", label: emptyModelOptionLabel }]
   const defaultModelFeedback = settingsFeedbackFor(writer.feedback, DEFAULT_MODEL_WRITE_IDS)
   const providerFeedback = settingsFeedbackFor(writer.feedback, PROVIDER_WRITE_IDS)
@@ -283,13 +283,13 @@ export function ModelPage() {
   })
 
   const noProviderHint = !ready
-    ? "未连上主机，读不到供应商与登录状态"
+    ? t("Not connected to host; cannot read providers or login status")
     : providersFailed && providers.length === 0
-      ? "读不到供应商与登录状态（命令不可用）"
+      ? t("Could not read providers or login status (command unavailable)")
       : !providersSettled
-        ? "正在读取供应商与登录状态…"
+        ? t("Reading providers and login status…")
         : providers.length === 0
-          ? "本机没有已配置的供应商"
+          ? t("No providers configured locally")
           : ""
 
   const reloadAllCatalog = () => {
@@ -311,12 +311,12 @@ export function ModelPage() {
     try {
       const res = (await settingsRunCommand(relay, "fetch_provider_models", { provider: provider.id })) as FetchedProviderModelsResult | undefined
       if (!res || !Array.isArray(res.models)) {
-        act.notify("未能读取到供应商模型列表，请稍后重试", "bad")
+        act.notify(t("Could not fetch the provider's model list. Please try again later."), "bad")
         return
       }
       setFetchModal({ open: true, providerLabel: provider.name || provider.id, result: res })
     } catch (error) {
-      act.notify(`拉取「${provider.name}」模型失败：${commandErrorText(error)}`, "bad")
+      act.notify(tpl`Failed to fetch models for "${provider.name}": ${commandErrorText(error)}`, "bad")
     } finally {
       setFetchingProviderId(null)
     }
@@ -332,7 +332,7 @@ export function ModelPage() {
         if (typeof res?.added === "number") added = res.added
       } catch (err) {
         const msg = commandErrorText(err)
-        if (/unknown_command|不支持/i.test(msg)) {
+        if (/unknown_command|unsupported|not supported/i.test(msg)) {
           for (const model of models) {
             await settingsRunCommand(relay, "upsert_provider_model", { provider: providerId, model })
           }
@@ -341,7 +341,7 @@ export function ModelPage() {
         }
       }
       reloadAllCatalog()
-      act.notify(added > 0 ? `已为「${fetchModal.providerLabel || providerId}」导入 ${added} 个模型` : `「${fetchModal.providerLabel || providerId}」所选模型已存在，已保留原配置`)
+      act.notify(added > 0 ? t("Imported {1} models for \"{0}\"", [fetchModal.providerLabel || providerId, added]) : tpl`Selected models for "${fetchModal.providerLabel || providerId}" already exist; existing settings were kept`)
     } catch (error) {
       throw new Error(commandErrorText(error))
     }
@@ -351,7 +351,7 @@ export function ModelPage() {
     try {
       await settingsRunCommand(relay, "upsert_model_provider", payload)
       reloadAllCatalog()
-      act.notify(`已保存供应商「${payload.id}」`)
+      act.notify(tpl`Saved provider “${payload.id}”`)
     } catch (error) {
       throw new Error(commandErrorText(error))
     }
@@ -361,8 +361,8 @@ export function ModelPage() {
     try {
       const res = (await settingsRunCommand(relay, "delete_model_provider", { id: providerId })) as { deleted?: boolean } | undefined
       reloadAllCatalog()
-      if (res?.deleted === false) act.notify("该供应商来自环境变量或内置目录，无法从配置文件删除", "warn")
-      else act.notify(`已删除供应商「${providerId}」`)
+      if (res?.deleted === false) act.notify(t("This provider comes from an environment variable or built-in directory and cannot be deleted from the config file"), "warn")
+      else act.notify(tpl`Deleted provider “${providerId}”`)
     } catch (error) {
       throw new Error(commandErrorText(error))
     }
@@ -372,7 +372,7 @@ export function ModelPage() {
     try {
       await settingsRunCommand(relay, "upsert_provider_model", payload)
       reloadAllCatalog()
-      act.notify(`已保存模型「${payload.model.id}」`)
+      act.notify(tpl`Saved model “${payload.model.id}”`)
     } catch (error) {
       throw new Error(commandErrorText(error))
     }
@@ -382,7 +382,7 @@ export function ModelPage() {
     try {
       await settingsRunCommand(relay, "delete_provider_model", { provider: providerId, modelId })
       reloadAllCatalog()
-      act.notify(`已删除模型「${modelId}」`)
+      act.notify(tpl`Deleted model “${modelId}”`)
     } catch (error) {
       throw new Error(commandErrorText(error))
     }
@@ -390,13 +390,13 @@ export function ModelPage() {
 
   return (
     <div className="settings-page" data-settings-page="model">
-      <SettingsPageTitle title="模型与会话" />
+      <SettingsPageTitle title={t("Models & sessions")} />
 
-      {/* 组 1：默认模型 */}
-      <SettingsGroup label="默认模型" first>
+      {/* Group 1: Default model */}
+      <SettingsGroup label={t("Default model")} first>
         <SettingsSelect
-          label="默认模型"
-          tooltip="成对写入设备 settings.json 的 defaultProvider 与 defaultModel，仅对新建会话生效。"
+          label={t("Default model")}
+          tooltip={t("Written together to the device’s settings.json as defaultProvider and defaultModel; only applies to new sessions.")}
           value={defaultModelKey}
           options={defaultModelOptions}
           groups={modelChoices.length ? modelGroups : undefined}
@@ -411,7 +411,7 @@ export function ModelPage() {
           }}
         />
         <SettingsSelect
-          label="默认思考等级"
+          label={t("Default thinking level")}
           tooltip={MODEL_THINKING_LEVELS_COPY}
           value={thinking ?? ""}
           options={[THINKING_UNSET, ...THINKING_OPTIONS]}
@@ -421,11 +421,11 @@ export function ModelPage() {
           }}
         />
         <SettingsRow
-          title="显示思考过程"
-          tooltip="控制是否在对话流中展示模型的推理思考块；修改后需重启 Pi 生效。"
+          title={t("Show thinking")}
+          tooltip={t("Controls whether the model’s reasoning blocks are displayed in the conversation stream; restart Pi for changes to take effect.")}
         >
           <SettingsSwitch
-            label="显示思考过程"
+            label={t("Show thinking")}
             checked={hideThinking === false}
             disabled={writeDisabled || hideThinking === null}
             onChange={(checked) => {
@@ -436,27 +436,27 @@ export function ModelPage() {
       </SettingsGroup>
       <SettingsWriteNote feedback={defaultModelFeedback} fallback={topWriteHint} />
 
-      {/* 组 2：供应商与模型管理 */}
+      {/* Group 2: Provider and model management */}
       <SettingsGroup
-        label="供应商"
+        label={t("Provider")}
         headerActions={
           <>
             <SettingsActionButton
-              title="添加供应商"
+              title={t("Add provider")}
               leading={<Plus size={13} strokeWidth={1.8} aria-hidden="true" />}
               disabled={!ready}
               onClick={() => setProviderModal({ open: true, initial: null })}
             />
             <SettingsActionButton
-              title="刷新模型目录"
-              label={modelsLoading ? "正在读取…" : undefined}
+              title={t("Refresh model catalog")}
+              label={modelsLoading ? t("Reading…") : undefined}
               hint={modelsHint}
               disabled={!refreshReady || modelsLoading}
               onClick={reloadAllCatalog}
             />
             <SettingsActionButton
-              title="重启 Pi"
-              label={restart.running ? "重启中…" : restartBanner.buttonLabel}
+              title={t("Restart Pi")}
+              label={restart.running ? t("Restarting…") : restartBanner.buttonLabel}
               hint={restartBanner.description}
               disabled={restartBanner.buttonDisabled}
               onClick={restart.requestRestart}
@@ -465,15 +465,15 @@ export function ModelPage() {
         }
       >
         {providers.length === 0 ? (
-          <SettingsRow title="供应商清单" description={noProviderHint} status="existing">
+          <SettingsRow title={t("Provider list")} description={noProviderHint} status="existing">
             <span className="settings-value">—</span>
           </SettingsRow>
         ) : (
           <>
             {visibleProviders.length === 0 ? (
               <SettingsRow
-                title="尚未配置模型供应商"
-                description="点击上方「添加供应商」配置自定义接口，或展开内置目录填入 API 密钥"
+                title={t("No model providers configured yet")}
+                description={t("Click \"Add provider\" above for a custom endpoint, or expand the built-in catalog to enter an API key")}
               />
             ) : null}
             {visibleProviders.map((provider) => {
@@ -486,11 +486,11 @@ export function ModelPage() {
                     description={
                       <>
                         <ProviderMeta provider={provider} />
-                        {provider.models.length > 0 ? ` · 内置 ${provider.models.length} 个模型` : null}
+                        {provider.models.length > 0 ? tpl` · ${provider.models.length} built-in models` : null}
                       </>
                     }
                     disabled={!ready}
-                    value="配置"
+                    value={t("Configure")}
                     onClick={() =>
                       setProviderModal({
                         open: true,
@@ -519,15 +519,15 @@ export function ModelPage() {
                   >
                     <span className="settings-model-provider-actions">
                       <SettingsActionButton
-                        title="拉取模型"
-                        label={fetchingProviderId === provider.id ? "正在拉取…" : undefined}
-                        hint="由宿主机请求该供应商接口查询可用模型列表"
+                        title={t("Fetch models")}
+                        label={fetchingProviderId === provider.id ? t("Fetching…") : undefined}
+                        hint={t("Request the provider endpoint from the host machine to list available models")}
                         leading={<RefreshCw size={12} strokeWidth={2} aria-hidden="true" />}
                         disabled={!refreshReady || fetchingProviderId !== null}
                         onClick={() => void handleFetchProviderModels(provider)}
                       />
                       <SettingsActionButton
-                        title="添加模型"
+                        title={t("Add model")}
                         leading={<Plus size={13} strokeWidth={2} aria-hidden="true" />}
                         disabled={!ready}
                         onClick={() =>
@@ -540,7 +540,7 @@ export function ModelPage() {
                         }
                       />
                       <SettingsActionButton
-                        title="配置"
+                        title={t("Configure")}
                         disabled={!ready}
                         onClick={() =>
                           setProviderModal({
@@ -560,8 +560,8 @@ export function ModelPage() {
                   </SettingsRow>
                   {provider.models.length === 0 && !modelsLoading && modelsConfigQuery.phase !== "loading" ? (
                     <SettingsRow
-                      title="尚未添加模型"
-                      description="点击上方「拉取模型」或「添加模型」填入模型 ID（如 deepseek-chat、gpt-4o）后即可在对话与默认模型中使用"
+                      title={t("No models added yet")}
+                      description={t("Click “Fetch models” or “Add model” above to add a model ID (e.g. deepseek-chat, gpt-4o) for chats and default model selection")}
                     />
                   ) : null}
                   {shown.map((model) => {
@@ -571,7 +571,7 @@ export function ModelPage() {
                         <span className="settings-model-row-controls">
                           <span className="settings-select-wrap">
                             <select
-                              aria-label={`${model.label} 思考等级`}
+                              aria-label={tpl`${model.label} thinking levels`}
                               className="settings-inline-select"
                               value={perModelLevel}
                               disabled={writeDisabled}
@@ -604,12 +604,10 @@ export function ModelPage() {
                                   initial: model.customModel ?? null,
                                 })
                               }
-                            >
-                              编辑
-                            </button>
+                            >{t("Edit")}</button>
                           ) : null}
                           <SettingsSwitch
-                            label={`启用 ${model.label}`}
+                            label={tpl`Enable ${model.label}`}
                             checked={model.enabled}
                             disabled={writeDisabled}
                             onChange={(checked) => {
@@ -624,8 +622,8 @@ export function ModelPage() {
                   {overflow > 0 ? (
                     <SettingsActionBar>
                       <SettingsActionButton
-                        title={isExpanded ? "收起模型列表" : `展开另外 ${overflow} 个模型`}
-                        hint={isExpanded ? undefined : `共 ${provider.models.length} 个模型，点击查看并逐个配置`}
+                        title={isExpanded ? t("Collapse model list") : tpl`Expand ${overflow} more models`}
+                        hint={isExpanded ? undefined : tpl`${provider.models.length} models total; click to view and configure them individually`}
                         ariaExpanded={isExpanded}
                         onClick={() =>
                           setExpandedProviders((prev) => ({
@@ -643,8 +641,8 @@ export function ModelPage() {
         )}
         {providerFold.folded.length > 0 ? (
           <SettingsActionRow
-            title={providersExpanded ? "收起未配置的供应商" : `另有 ${providerFold.folded.length} 个未配置的供应商`}
-            value={providersExpanded ? "收起" : "展开"}
+            title={providersExpanded ? t("Collapse unconfigured providers") : tpl`${providerFold.folded.length} more unconfigured providers`}
+            value={providersExpanded ? t("Collapse") : t("Expand")}
             onClick={() => setProvidersExpanded((open) => !open)}
           />
         ) : null}
@@ -652,21 +650,21 @@ export function ModelPage() {
       <SettingsWriteNote
         feedback={providerFeedback}
         fallback={
-          restartBanner.title !== "重启 Pi"
+          restartBanner.title !== t("Restart Pi")
             ? `${restartBanner.title} · ${restartBanner.description}`
             : modelsHint
         }
       />
       <SettingsPiRestartDialog viewport="desktop" restart={restart} />
 
-      {/* 组 3：上下文压缩（写 compaction.*） */}
-      <SettingsGroup label="上下文压缩">
+      {/* Group 3: Context compaction (writes compaction.*) */}
+      <SettingsGroup label={t("Context compaction")}>
         <SettingsRow
-          title="自动压缩长对话"
-          tooltip="上下文接近模型窗口上限时，自动将早期历史消息归纳为摘要以释放窗口空间。"
+          title={t("Automatically compact long conversations")}
+          tooltip={t("When the context approaches the model’s window limit, early messages are automatically summarized to free up context space.")}
         >
           <SettingsSwitch
-            label="自动压缩长对话"
+            label={t("Automatically compact long conversations")}
             checked={compactionEnabled === true}
             disabled={writeDisabled || compactionEnabled === null}
             onChange={(checked) => {
@@ -675,8 +673,8 @@ export function ModelPage() {
           />
         </SettingsRow>
         <SettingsSelect
-          label="给回复预留"
-          tooltip="触发上下文压缩时为模型下一轮输出与工具调用预留的安全缓冲 Token 数（上下文超「窗口上限 − 预留值」即触发压缩）。"
+          label={t("Reserve for replies")}
+          tooltip={t("The safety buffer in tokens reserved for the model’s next output and tool calls when context compaction is triggered (compaction starts when context exceeds “window limit − reserve”).")}
           value={reserveTokens === null ? "" : String(reserveTokens)}
           options={tokenOptions(reserveTokens)}
           disabled={writeDisabled}
@@ -685,8 +683,8 @@ export function ModelPage() {
           }}
         />
         <SettingsSelect
-          label="近期原文保留"
-          tooltip="执行上下文压缩时在末尾完整保留最近多少 Token 的原始对话不参与摘要，避免丢失近期细节。"
+          label={t("Keep recent original text")}
+          tooltip={t("When compacting the execution context, preserve the most recent number of raw conversation tokens in full at the end, excluding them from the summary to avoid losing recent details.")}
           value={keepRecentTokens === null ? "" : String(keepRecentTokens)}
           options={tokenOptions(keepRecentTokens)}
           disabled={writeDisabled}
@@ -697,18 +695,18 @@ export function ModelPage() {
       </SettingsGroup>
       <SettingsWriteNote feedback={compactionFeedback} />
 
-      {/* 组 4：新会话（本机偏好，写入 localStorage 并应用于新建会话首条消息） */}
-      <SettingsGroup label="新会话">
+      {/* Group 4: New session (local preference, saved to localStorage and applied on first message of new session) */}
+      <SettingsGroup label={t("New session")}>
         <SettingsRadioGroup
-          label="默认模式"
-          tooltip="选择「仅提问」时，会在新会话发送首条消息时自动切换为只读工具集。"
+          label={t("Default mode")}
+          tooltip={t("When “Ask Only” is selected, automatically switch to the read-only toolset when sending the first message in a new session.")}
           value={prefs.newSessionMode}
           options={NEW_SESSION_OPTIONS}
           onChange={(value) => act.setPref("newSessionMode", value)}
         />
-        <SettingsRow title="新会话自动生成标题">
+        <SettingsRow title={t("Automatically generate titles for new sessions")}>
           <SettingsSwitch
-            label="新会话自动生成标题"
+            label={t("Automatically generate titles for new sessions")}
             checked={prefs.newSessionAutoTitle}
             onChange={(checked) => act.setPref("newSessionAutoTitle", checked)}
           />

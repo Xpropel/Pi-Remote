@@ -156,25 +156,25 @@ test("identity state shaping: keys without a confirmed registration are the not-
 
 test("not-registered copy: states the refusal reason and the admin-token recovery path", () => {
   const refused = identityStateViewOf({ viewerId: "v-1", registered: false, lastError: "admin_required" })
-  assert.match(registrationErrorTextOf(refused), /管理员凭据未通过/)
+  assert.match(registrationErrorTextOf(refused), /admin credentials were not accepted/)
   const other = identityStateViewOf({ viewerId: "v-1", registered: false, lastError: "relay_down" })
   assert.match(registrationErrorTextOf(other), /relay_down/)
   const silent = identityStateViewOf({ viewerId: "v-1", registered: false })
   assert.equal(registrationErrorTextOf(silent), "")
   const waiting = identityStateViewOf({ viewerId: "v-1", registered: true })
   assert.equal(registrationErrorTextOf(waiting), "", "the reason line only renders in the not-registered state")
-  assert.match(IDENTITY_NOT_REGISTERED_TEXT, /还没有在中转服务登记成功/)
-  assert.match(IDENTITY_NOT_REGISTERED_TEXT, /管理员令牌/)
-  assert.match(IDENTITY_NOT_REGISTERED_TEXT, /添加设备/)
-  assert.match(IDENTITY_NOT_REGISTERED_TEXT, /重新登记/)
-  assert.match(IDENTITY_NOT_REGISTERED_TEXT, /忘记本机身份/)
+  assert.match(IDENTITY_NOT_REGISTERED_TEXT, /registration with the relay service has not succeeded/)
+  assert.match(IDENTITY_NOT_REGISTERED_TEXT, /admin token/)
+  assert.match(IDENTITY_NOT_REGISTERED_TEXT, /Add device/)
+  assert.match(IDENTITY_NOT_REGISTERED_TEXT, /Re-register/)
+  assert.match(IDENTITY_NOT_REGISTERED_TEXT, /Forget this device's identity/)
 })
 
 test("identity state shaping: backup status text follows the phase", () => {
   const notBackedUp = identityStateViewOf({ viewerId: "v-1", ackFp: "aaaaaaaabbbbbbbb", registered: true })
-  assert.match(backupStatusTextOf(notBackedUp), /尚未备份/)
+  assert.match(backupStatusTextOf(notBackedUp), /Not backed up/)
   const backedUp = identityStateViewOf({ viewerId: "v-1", ackFp: "aaaaaaaabbbbbbbb", backedUp: true, registered: true })
-  assert.match(backupStatusTextOf(backedUp), /已建口令备份/)
+  assert.match(backupStatusTextOf(backedUp), /Passphrase backup created/)
   const waiting = identityStateViewOf({ viewerId: "v-1", registered: true })
   assert.equal(backupStatusTextOf(waiting), "")
 })
@@ -182,9 +182,9 @@ test("identity state shaping: backup status text follows the phase", () => {
 test("authorized viewers: row shaping, wrapping shapes, revoked sorting", () => {
   const rows = authorizedViewerRowsOf({
     viewers: [
-      { viewerId: "v-old", name: "旧浏览器", createdAt: 1000, revokedAt: 2000 },
-      { viewerId: "v-admin", name: "主浏览器", admin: true, createdAt: 3000, signFp: "3f9ac41d77b002e5" },
-      { name: "没有 id 的行" },
+      { viewerId: "v-old", name: "Old browser", createdAt: 1000, revokedAt: 2000 },
+      { viewerId: "v-admin", name: "Primary browser", admin: true, createdAt: 3000, signFp: "3f9ac41d77b002e5" },
+      { name: "Row without id" },
       { viewerId: "v-plain", createdAt: 2500 },
     ],
   })
@@ -199,16 +199,16 @@ test("authorized viewers: row shaping, wrapping shapes, revoked sorting", () => 
 
   assert.deepEqual(authorizedViewerRowsOf([{ viewerId: "v-1" }]).length, 1)
   assert.deepEqual(authorizedViewerRowsOf(null), [])
-  assert.equal(authorizedViewerRowOf({ name: "无 id" }), null)
+  assert.equal(authorizedViewerRowOf({ name: "No id" }), null)
 })
 
 test("authorized viewers: status text and self detection", () => {
   const now = 1761715200000
   const admin = authorizedViewerRowOf({ viewerId: "v-1", admin: true, createdAt: now - 60_000 })
-  assert.match(viewerStatusTextOf(admin, now), /可管理/)
-  assert.match(viewerStatusTextOf(admin, now), /登记于/)
+  assert.match(viewerStatusTextOf(admin, now), /Manageable/)
+  assert.match(viewerStatusTextOf(admin, now), /Registered/)
   const revoked = authorizedViewerRowOf({ viewerId: "v-2", revokedAt: now - 1000 })
-  assert.match(viewerStatusTextOf(revoked, now), /已撤销/)
+  assert.match(viewerStatusTextOf(revoked, now), /Revoked/)
 
   const view = identityStateViewOf({ viewerId: "v-1", registered: true })
   assert.equal(isSelfViewerRow(admin, view), true)
@@ -216,9 +216,9 @@ test("authorized viewers: status text and self detection", () => {
 })
 
 test("authorized viewers: a non-admin refusal is a permission note, not a read failure", () => {
-  assert.equal(viewerRosterAdminOnlyOf(new Error("需要管理员令牌")), true, "relay refusal text arrives without a code")
+  assert.equal(viewerRosterAdminOnlyOf(new Error("Admin token required")), true, "relay refusal text arrives without a code")
   assert.equal(viewerRosterAdminOnlyOf(Object.assign(new Error("x"), { code: "admin_required" })), true)
-  assert.equal(viewerRosterAdminOnlyOf(new Error("读取观看端名册超时")), false)
+  assert.equal(viewerRosterAdminOnlyOf(new Error("Timed out reading viewer roster")), false)
   assert.equal(viewerRosterAdminOnlyOf(null), false)
 })
 
@@ -230,28 +230,28 @@ test("fingerprint display groups hex in fours and dashes when missing", () => {
 })
 
 test("mandatory honesty copy: unrecoverable-history warning is not softened", () => {
-  assert.match(IDENTITY_UNRECOVERABLE_WARNING, /永久无法恢复/)
-  assert.match(IDENTITY_UNRECOVERABLE_WARNING, /管理员令牌都救不回来/)
-  assert.match(IDENTITY_UNRECOVERABLE_WARNING, /解不开内容钥/)
-  assert.match(IDENTITY_UNRECOVERABLE_WARNING, /口令备份/)
+  assert.match(IDENTITY_UNRECOVERABLE_WARNING, /permanently unrecoverable/)
+  assert.match(IDENTITY_UNRECOVERABLE_WARNING, /admin token can't restore it/)
+  assert.match(IDENTITY_UNRECOVERABLE_WARNING, /cannot unlock the content key/)
+  assert.match(IDENTITY_UNRECOVERABLE_WARNING, /passphrase backup/)
 })
 
 test("mandatory honesty copy: revoke notice admits the ACK copy stays valid", () => {
-  assert.match(VIEWER_REVOKE_ACK_NOTICE, /不会失效/)
-  assert.match(VIEWER_REVOKE_ACK_NOTICE, /轮换/)
-  assert.match(VIEWER_REVOKE_ACK_NOTICE, /不会假装/)
+  assert.match(VIEWER_REVOKE_ACK_NOTICE, /does not invalidate/)
+  assert.match(VIEWER_REVOKE_ACK_NOTICE, /rotate/)
+  assert.match(VIEWER_REVOKE_ACK_NOTICE, /will not pretend/)
 })
 
 test("mandatory honesty copy: waiting state and phase note stay truthful", () => {
-  assert.match(IDENTITY_WAITING_ACK_TEXT, /本机身份已登记/)
-  assert.match(IDENTITY_WAITING_ACK_TEXT, /内容钥（ACK）/)
+  assert.match(IDENTITY_WAITING_ACK_TEXT, /identity is registered/)
+  assert.match(IDENTITY_WAITING_ACK_TEXT, /content key \(ACK\)/)
   // Phase 3 ships body encryption: the note must say bodies are encrypted
   // end to end, and stay honest about tier-b (metadata and dialog text
   // still cross the relay in plaintext). The stale Phase-2 claim that
   // bodies are not encrypted yet must never come back.
-  assert.match(IDENTITY_PHASE_NOTE, /正文已启用端到端加密/)
-  assert.match(IDENTITY_PHASE_NOTE, /密文/)
-  assert.match(IDENTITY_PHASE_NOTE, /元数据/)
-  assert.match(IDENTITY_PHASE_NOTE, /明文/)
-  assert.doesNotMatch(IDENTITY_PHASE_NOTE, /仍未加密/)
+  assert.match(IDENTITY_PHASE_NOTE, /end-to-end encrypted/)
+  assert.match(IDENTITY_PHASE_NOTE, /ciphertext/)
+  assert.match(IDENTITY_PHASE_NOTE, /metadata/)
+  assert.match(IDENTITY_PHASE_NOTE, /plaintext/)
+  assert.doesNotMatch(IDENTITY_PHASE_NOTE, /not encrypted yet/)
 })

@@ -1,5 +1,5 @@
-// P4 a 线（会话菜单、会话行、标题搜索、"更多 N"、改名 / 删除 / 配对弹窗）的源码契约检查（R2/p4-lanes.md §1、§2、§6 a 线）。
-// 交互行为本身（菜单开合、焦点进出、Esc、长按、搜索）在 #/play 上由 R2/tools/ui-interact.mjs 的 interact-cases/p4-a.mjs 验，不在这里。
+// Source contract checks for P4 lane a (session menu, session rows, title search, "More N", rename / delete / pairing dialogs) (R2/p4-lanes.md §1, §2, §6 lane a).
+// Interactive behavior itself (menu open/close, focus management, Esc, long-press, search) is verified on #/play by R2/tools/ui-interact.mjs interact-cases/p4-a.mjs.
 import test, { describe } from "node:test"
 import assert from "node:assert/strict"
 import fs from "node:fs"
@@ -8,9 +8,9 @@ import { fileURLToPath } from "node:url"
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..")
 const read = (p) => fs.readFileSync(path.join(ROOT, p), "utf8")
-/** 去掉 /* *\/ 和 // 注释 */
+/** Strip /* *\/ and // comments */
 const code = (s) => s.replace(/\/\*[\s\S]*?\*\//g, "").replace(/(^|[^:"'`\\])\/\/.*$/gm, "$1")
-/** 从 start 标记起到 end 标记前的一段（先切再去注释） */
+/** Slice from start marker to before end marker (slice first, then strip comments) */
 function section(file, start, end) {
   const raw = read(file)
   const i = raw.indexOf(start)
@@ -23,21 +23,21 @@ const MENU = "ui/src/components/pi/shell/PiSessionMenu.tsx"
 const SIDEBAR = "ui/src/components/pi/shared/PiSidebar.tsx"
 const PLAY_A = "ui/src/pi/dev/play/a.tsx"
 
-describe("P4 a 线：会话菜单（PiSessionMenu）", () => {
-  test("是菜单内容：props 收 PiOverlayControl 的 static，MenuSurface 展开 usePiMenuSurface()，行用 onSelect", () => {
+describe("P4 lane a: session menu (PiSessionMenu)", () => {
+  test("menu content: accepts PiOverlayControl static prop, spreads usePiMenuSurface() on MenuSurface, rows use onSelect", () => {
     const src = code(read(MENU))
     assert.match(src, /export interface PiSessionMenuProps extends Pick<PiOverlayControl, "static">/)
     assert.match(src, /const isStatic = usePiStatic\(staticProp\)/)
     assert.match(src, /const context = usePiMenuSurface\(\)/)
-    // 静态态一律 static surface（画廊截图不受外面的 PiMenu 影响）
+    // Static mode always uses static surface (gallery screenshots unaffected by outer PiMenu)
     assert.match(src, /const surface = isStatic \? undefined : context/)
     assert.match(src, /<MenuSurface\s+\{\.\.\.surface\}/)
     assert.match(src, /onSelect=\{onSelect && \(\(\) => onSelect\(item\.key\)\)\}/)
-    // 十个菜单项都能回调（data-pi-menu-item 与 onSelect 的值同一套 key）
+    // All ten menu items invoke callback (data-pi-menu-item and onSelect share the same keys)
     for (const key of ["open", "rename", "fork", "clone", "export", "tab", "tree", "compact", "copy-id", "delete"]) assert.match(src, new RegExp(`key: "${key}"`), key)
   })
 
-  test("手机 sheet 里（surface 是 static、可交互）：首个可用项进 Tab 顺序，↑↓ / Home / End / Enter / 空格由 onSheetMenuKeyDown 处理", () => {
+  test("inside phone sheet (static interactive surface): first enabled item enters Tab order; Up/Down/Home/End/Enter/Space handled by onSheetMenuKeyDown", () => {
     const src = code(read(MENU))
     assert.match(src, /const keyboard = !isStatic && context\.kind === "static"/)
     assert.match(src, /onKeyDown=\{keyboard \? onSheetMenuKeyDown : undefined\}/)
@@ -47,7 +47,7 @@ describe("P4 a 线：会话菜单（PiSessionMenu）", () => {
     assert.match(keys, /event\.preventDefault\(\)/)
   })
 
-  test("画廊屏 session-menu 的两处 PiSessionMenu 都传 static", () => {
+  test("gallery screen session-menu passes static to both PiSessionMenu instances", () => {
     const src = code(read("ui/src/pi/dev/screens/a/session-menu.tsx"))
     const uses = [...src.matchAll(/<PiSessionMenu\b[^>]*>/g)].map((m) => m[0])
     assert.equal(uses.length, 2)
@@ -55,24 +55,24 @@ describe("P4 a 线：会话菜单（PiSessionMenu）", () => {
   })
 })
 
-describe("P4 a 线：会话行与左栏（PiSidebar）", () => {
-  test("PiSessionRow：可交互时右键 = PiMenu context、行尾 … = PiMenu dropdown；静态态不接（事件原样透传）", () => {
-    const row = section(SIDEBAR, "export function PiSessionRow(", "/* ======================= 账户区")
+describe("P4 lane a: session row and sidebar (PiSidebar)", () => {
+  test("PiSessionRow: interactive uses PiMenu context on right-click and dropdown on trailing ...; static passes events through", () => {
+    const row = section(SIDEBAR, "export function PiSessionRow(", "/* ======================= Account Footer")
     assert.match(row, /const isStatic = usePiStatic\(staticProp\)/)
     assert.match(row, /const withMenu = !isStatic && !phone && menu != null/)
     assert.match(row, /<PiMenu kind="dropdown" trigger=\{dots\}[^>]*onOpenChange=\{onDotsOpenChange\}>/)
-    // 下拉关上时先留住 …（Radix 在 setTimeout 里把焦点送回它），之后焦点不在行里再收起
+    // Keep ... visible on dropdown close (Radix restores focus in setTimeout), then collapse once focus leaves row
     assert.match(row, /const onDotsOpenChange = \(open: boolean\) => \{[\s\S]*?setKeyFocus\(true\)[\s\S]*?settle\(/)
     assert.match(row, /<PiMenu kind="context" trigger=\{rowEl\} onOpenChange=\{setContextOpen\}>/)
     assert.match(row, /const handlers = isStatic\s*\?\s*\{ onClick, onKeyDown, onFocus, onBlur, onContextMenu, onPointerDown, onPointerMove, onPointerUp, onPointerCancel \}/)
-    // 菜单开着时 … 留着、右键的目标行保持选中底；键盘焦点在行上时 … 也出来
+    // Keep ... visible while menu is open and selected highlight on context target; keyboard focus also reveals ...
     assert.match(row, /const hover = !phone && \(hovered \|\| forced === "hover" \|\| \(!isStatic && \(keyFocus \|\| dotsOpen\)\)\)/)
     assert.match(row, /const context = forced === "context" \|\| \(withMenu && contextOpen\)/)
-    // Enter / 空格只认行本身（… 上的归下拉菜单）
+    // Enter / Space only handles the row itself (dropdown owns ...)
     assert.match(row, /event\.target !== event\.currentTarget/)
   })
 
-  test("手机长按：触屏 500ms 计时（鼠标走 contextmenu），开出 sheet 后吞掉抬手补发的 mousedown / mouseup / click", () => {
+  test("phone long press: 500ms touch timer (mouse uses contextmenu), swallows follow-up mousedown/mouseup/click after opening sheet", () => {
     const lp = section(SIDEBAR, "const LONG_PRESS_MS", "function Highlighted")
     assert.match(lp, /const LONG_PRESS_MS = 500/)
     assert.match(lp, /event\.pointerType === "mouse"\) return/)
@@ -81,15 +81,15 @@ describe("P4 a 线：会话行与左栏（PiSidebar）", () => {
     assert.match(lp, /if \(fired\.current\) \{\s*fired\.current = false\s*swallowNextClick\(\)/)
   })
 
-  test("会话行的可访问名 = 标题，标记 label，时间全称（行首标记与行尾时间 aria-hidden）", () => {
-    const name = section(SIDEBAR, "function piSessionRowName", "/** 焦点是键盘带来的")
+  test("session row accessible name joins title, marker label, and trailing time (leading marker and trailing time are aria-hidden)", () => {
+    const name = section(SIDEBAR, "function piSessionRowName", "/** Whether focus came from keyboard")
     assert.match(name, /row\.trailingText \?\? row\.timeLabel/)
-    assert.match(name, /join\("，"\)/)
-    const row = section(SIDEBAR, "export function PiSessionRow(", "/* ======================= 账户区")
+    assert.match(name, /join\(__piT\(", "\)\)/)
+    const row = section(SIDEBAR, "export function PiSessionRow(", "/* ======================= Account Footer")
     assert.match(row, /aria-label=\{piSessionRowName\(row\)\}/)
   })
 
-  test("PiSidebar：行回调只在可交互时传下去；data-pi-row-key 区分需要处理组里的同一会话", () => {
+  test("PiSidebar: row callbacks passed only when interactive; data-pi-row-key disambiguates the same session under Needs Attention", () => {
     const groups = section(SIDEBAR, "function SidebarGroups(", "const KBD_TEXT_3")
     assert.match(groups, /\.\.\.\(isStatic\s*\?\s*\{\}\s*:\s*\{\s*"data-pi-row-key": target,/)
     assert.match(groups, /menu: rowMenu\?\.\(row, target\)/)
@@ -98,34 +98,34 @@ describe("P4 a 线：会话行与左栏（PiSidebar）", () => {
     assert.match(sidebar, /const isStatic = usePiStatic\(staticProp\)/)
   })
 
-  test("「更多 N」/「收起」是同一个开关：onToggleMore(group.key)、aria-expanded false / true", () => {
+  test("\"More N\" / \"Collapse\" share one toggle: onToggleMore(group.key), aria-expanded false / true", () => {
     const groups = section(SIDEBAR, "function SidebarGroups(", "const KBD_TEXT_3")
-    const more = groups.slice(groups.indexOf("label={`更多 ${group.more}`}") - 200, groups.indexOf("label={`更多 ${group.more}`}") + 300)
+    const more = groups.slice(groups.indexOf("label={tpl`More ${group.more}`}") - 200, groups.indexOf("label={tpl`More ${group.more}`}") + 300)
     assert.match(more, /aria-expanded=\{false\}/)
     assert.match(more, /onClick=\{toggle\(group\.key\)\}/)
-    const fold = groups.slice(groups.indexOf('label="收起"') - 200, groups.indexOf('label="收起"') + 200)
+    const fold = groups.slice(groups.indexOf('label={__piT("Collapse")}') - 200, groups.indexOf('label={__piT("Collapse")}') + 200)
     assert.match(fold, /aria-expanded\b/)
     assert.match(fold, /onClick=\{toggle\(group\.key\)\}/)
     assert.equal((groups.match(/key="more-toggle"/g) ?? []).length, 2)
     assert.match(groups, /const toggle = \(groupKey: string\) => \(!isStatic && onToggleMore \? \(\) => onToggleMore\(groupKey\) : undefined\)/)
   })
 
-  test("搜索行：data-pi-nav=\"search\"，仍然没有 kbd（⌘K 只开命令面板，D-01）", () => {
+  test("search row: data-pi-nav=\"search\" still has no kbd (Cmd+K opens command palette only, D-01)", () => {
     const src = code(read(SIDEBAR))
     const tag = src.match(/<SidebarNavRow data-pi-nav="search"[^>]*\/>/)
-    assert.ok(tag, "搜索行")
+    assert.ok(tag, "search row")
     assert.doesNotMatch(tag[0], /\bkbd=/)
   })
 
-  test("层级：a 线文件里不写 z 数字，外扩点击区用 --cw-pi-z-raised（R2/p4-lanes.md §2）", () => {
+  test("layering: lane-a files do not use raw numeric z-index; expanded hit areas use --cw-pi-z-raised (R2/p4-lanes.md §2)", () => {
     const files = [SIDEBAR, ...fs.readdirSync(path.join(ROOT, "ui/src/components/pi/shell")).filter((f) => f.endsWith(".tsx")).map((f) => `ui/src/components/pi/shell/${f}`), PLAY_A]
     for (const file of files) assert.doesNotMatch(code(read(file)), /\bz-(?:\d+|\[\d+\])(?![\w-])/, file)
     assert.equal((code(read(SIDEBAR)).match(/z-\(--cw-pi-z-raised\)/g) ?? []).length, 3)
   })
 })
 
-describe("P4 a 线：搜索框、配对、#/play 的弹窗", () => {
-  test("ASearchField：可交互时受控、Esc = 退出搜索（preventDefault）、× 清空后焦点留在输入框；静态态仍是 defaultValue", () => {
+describe("P4 lane a: search field, pairing, #/play dialogs", () => {
+  test("ASearchField: controlled when interactive, Esc exits search (preventDefault), clear keeps focus in input; static stays defaultValue", () => {
     const field = section("ui/src/components/pi/shell/parts.tsx", "export function ASearchField(", "export interface AAnchoredProps")
     assert.match(field, /const live = !isStatic && onValueChange != null/)
     assert.match(field, /:\s*\{ defaultValue: value \}/)
@@ -134,26 +134,26 @@ describe("P4 a 线：搜索框、配对、#/play 的弹窗", () => {
     assert.match(field, /inputRef\.current\?\.focus\(\)/)
   })
 
-  test("PiDevicePairing：命令页签可切换（onCommandPlatformChange），不传时 PaneTabBar 没有回调", () => {
+  test("PiDevicePairing: command platform tabs switchable via onCommandPlatformChange; PaneTabBar has no callback when omitted", () => {
     const src = code(read("ui/src/components/pi/shell/PiDevicePairing.tsx"))
     assert.match(src, /onSelectedIdChange=\{onCommandPlatformChange && \(/)
   })
 
-  test("#/play 的 a 区弹窗：改名进输入框、Enter 保存；删除是 danger、「取消」带 data-pi-autofocus；关闭后焦点回记下的行", () => {
-    const rename = section(PLAY_A, "function RenameDialog(", "/** 删除确认")
+  test("#/play lane-a dialogs: rename focuses input and Enter saves; delete is danger with Cancel marked data-pi-autofocus; focus returns to remembered row", () => {
+    const rename = section(PLAY_A, "function RenameDialog(", "/** Delete confirmation")
     assert.match(rename, /<PiDialog\b/)
     assert.match(rename, /returnFocus=\{returnToTarget\}/)
     assert.match(rename, /disabled=\{!next\}/)
     assert.match(rename, /event\.key !== "Enter" \|\| event\.nativeEvent\.isComposing/)
-    const del = section(PLAY_A, "function DeleteDialog(", "/** 设备与配对")
-    assert.match(del, /<PiDialog\s+title="删除会话"\s+danger\b/)
+    const del = section(PLAY_A, "function DeleteDialog(", "/** Devices & pairing")
+    assert.match(del, /<PiDialog\s+title="Delete session"\s+danger\b/)
     assert.match(del, /returnFocus=\{returnToTarget\}/)
-    assert.match(del, /data-pi-autofocus=""[^>]*>\s*取消/)
+    assert.match(del, /data-pi-autofocus=""[^>]*>\s*Cancel/)
     const play = code(read(PLAY_A))
     for (const id of ["A_SHEET_SESSION_INFO", "A_SESSION_MENU", "A_RENAME", "A_DELETE", "A_PAIRING"]) assert.match(play, new RegExp(`export const ${id} = "a:`), id)
   })
 
-  test("presets-a：a 线的起始状态都是已知 id，sheet / 弹窗用 a 的常量", () => {
+  test("presets-a: lane-a initial states use known ids, and sheet/dialog use lane-a constants", () => {
     const src = code(read("ui/src/pi/dev/play/presets-a.ts"))
     for (const id of ["session-search", "session-menu", "session-info", "device-pairing"]) assert.match(src, new RegExp(`"${id}":`), id)
     assert.match(src, /sheet: A_SESSION_MENU/)

@@ -1,4 +1,4 @@
-/** 把 relay 事实折成 ComposerUi 的唯一 Hook。组件不再自己拼 canSend / canType。 */
+/** The single hook that folds relay facts into ComposerUi. Components no longer assemble canSend / canType manually. */
 
 import { useMemo, useSyncExternalStore } from "react"
 import { usePhoneClass } from "@/chat/phoneClass"
@@ -14,8 +14,8 @@ function narrowSnapshot() {
   return window.matchMedia("(max-width: 767.98px)").matches
 }
 
-/** 移动端占位永远不出现 Enter 键名。
- *  App 的 .phone 覆盖 <1024 的手机页 + /m；媒体查询兜底 768 以下的窄窗（组件库/独立预览）。 */
+/** Mobile placeholders never show the Enter key name.
+ *  App's .phone covers <1024 phone pages + /m; the media query covers narrow viewports below 768 (storybook/standalone preview). */
 export function useComposerMobile(): boolean {
   const phone = usePhoneClass()
   const narrow = useSyncExternalStore(subscribeNarrow, narrowSnapshot, () => false)

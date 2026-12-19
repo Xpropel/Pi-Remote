@@ -143,18 +143,18 @@ function fakeRelaySocket(reply) {
   return { FakeWS, seen };
 }
 
-test("removeEnvVars：整行删除目标键，注释/其他键/CRLF 不动，缺键无操作", () => {
+test("removeEnvVars: deletes target key lines while preserving comments/other keys/CRLF; missing key is a no-op", () => {
   const dir = tmpDir();
   const file = path.join(dir, ".env");
-  fs.writeFileSync(file, "# PI_REMOTE_DEVICE_TOKEN 只是注释\r\nPI_REMOTE_RELAY=ws://a:7001\r\nPI_REMOTE_DEVICE_TOKEN=secret\r\nPI_REMOTE_DEVICE_ID=d1\r\n", "utf8");
+  fs.writeFileSync(file, "# PI_REMOTE_DEVICE_TOKEN is just a comment\r\nPI_REMOTE_RELAY=ws://a:7001\r\nPI_REMOTE_DEVICE_TOKEN=secret\r\nPI_REMOTE_DEVICE_ID=d1\r\n", "utf8");
   attach.removeEnvVars(file, ["PI_REMOTE_DEVICE_TOKEN"]);
-  assert.equal(fs.readFileSync(file, "utf8"), "# PI_REMOTE_DEVICE_TOKEN 只是注释\r\nPI_REMOTE_RELAY=ws://a:7001\r\nPI_REMOTE_DEVICE_ID=d1\r\n");
+  assert.equal(fs.readFileSync(file, "utf8"), "# PI_REMOTE_DEVICE_TOKEN is just a comment\r\nPI_REMOTE_RELAY=ws://a:7001\r\nPI_REMOTE_DEVICE_ID=d1\r\n");
   attach.removeEnvVars(file, ["PI_REMOTE_DEVICE_TOKEN"]);
-  assert.equal(fs.readFileSync(file, "utf8"), "# PI_REMOTE_DEVICE_TOKEN 只是注释\r\nPI_REMOTE_RELAY=ws://a:7001\r\nPI_REMOTE_DEVICE_ID=d1\r\n", "重复删除无副作用");
+  assert.equal(fs.readFileSync(file, "utf8"), "# PI_REMOTE_DEVICE_TOKEN is just a comment\r\nPI_REMOTE_RELAY=ws://a:7001\r\nPI_REMOTE_DEVICE_ID=d1\r\n", "repeated deletion has no side effects");
   if (process.platform !== "win32") assert.equal((fs.statSync(file).mode & 0o777).toString(8), "600");
 });
 
-test("deviceKeyState：missing / ok / unregistered / mismatch / corrupt 五态", () => {
+test("deviceKeyState: missing / ok / unregistered / mismatch / corrupt states", () => {
   const dir = tmpDir();
   const envPath = path.join(dir, ".env");
   assert.equal(attach.deviceKeyState(envPath, { env: {}, deviceId: "d1" }).state, "missing");
@@ -175,7 +175,7 @@ test("deviceKeyState：missing / ok / unregistered / mismatch / corrupt 五态",
   assert.equal(attach.deviceKeyState(badPath, { env: {}, deviceId: "d1" }).state, "corrupt");
 });
 
-test("authPostureOf：姿态矩阵（钥优先、残存令牌、升级资格、阻挡态）", () => {
+test("authPostureOf: posture matrix (key preferred, leftover token, upgrade eligibility, blockers)", () => {
   assert.deepEqual(attach.authPostureOf({ deviceId: "d1", deviceToken: "t", keyState: "ok" }), { mode: "key", upgrade: "not-needed", leftoverToken: true });
   assert.deepEqual(attach.authPostureOf({ deviceId: "d1", keyState: "ok" }), { mode: "key", upgrade: "not-needed", leftoverToken: false });
   assert.deepEqual(attach.authPostureOf({ deviceId: "d1", deviceToken: "t", keyState: "missing" }), { mode: "token", upgrade: "eligible", leftoverToken: false });
@@ -187,7 +187,7 @@ test("authPostureOf：姿态矩阵（钥优先、残存令牌、升级资格、�
   assert.equal(attach.authPostureOf({ deviceId: "d1", deviceToken: "t", keyState: "corrupt" }).upgrade, "blocked-corrupt");
 });
 
-test("probeKeyAuth：真实 relay 按 key 认对钥、拒错钥", async (t) => {
+test("probeKeyAuth: real relay accepts matching key and rejects wrong key", async (t) => {
   const relay = await boot();
   t.after(() => relay.close());
   const relayUrl = `ws://127.0.0.1:${relay.localPort}`;
@@ -213,10 +213,10 @@ test("probeKeyAuth：真实 relay 按 key 认对钥、拒错钥", async (t) => {
   assert.deepEqual({ ok: good.ok, auth: good.auth }, { ok: true, auth: "key" });
 
   const wrong = await attach.probeKeyAuth({ relay: relayUrl, deviceId: cfg.deviceId, keys: attach.generateDeviceKeys(cfg.deviceId), WebSocketImpl: WebSocket, timeoutMs: 4000 });
-  assert.equal(wrong.ok, false, "另一把钥签的应答必须被 relay 拒");
+  assert.equal(wrong.ok, false, "response signed by a different key must be rejected by relay");
 });
 
-test("--upgrade-to-key 与真实 relay：令牌设备一条命令升钥，旧令牌随即失效", async (t) => {
+test("--upgrade-to-key against real relay: token device upgrades in one command and old token is revoked", async (t) => {
   const relay = await boot();
   t.after(() => relay.close());
   const relayUrl = `ws://127.0.0.1:${relay.localPort}`;
@@ -253,18 +253,18 @@ test("--upgrade-to-key 与真实 relay：令牌设备一条命令升钥，旧令
   });
   const outText = logs.join("\n");
   assert.equal(rc, 0, errs.join("\n") + "\n" + outText);
-  assert.match(outText, /升级完成/);
+  assert.match(outText, /Upgrade complete/);
   assert.match(outText, /auth=key/);
-  assert.ok(!outText.includes(oldToken), "旧令牌不许出现在输出里");
+  assert.ok(!outText.includes(oldToken), "old token must not appear in output");
 
   const text = fs.readFileSync(envPath, "utf8");
-  assert.ok(!text.includes("PI_REMOTE_DEVICE_TOKEN="), "令牌行整行删除，不是写空");
+  assert.ok(!text.includes("PI_REMOTE_DEVICE_TOKEN="), "token line removed completely, not blanked");
   const cfg = attach.loadConfig(envPath, {});
-  assert.equal(cfg.deviceId, deviceId, "设备编号不变");
+  assert.equal(cfg.deviceId, deviceId, "deviceId unchanged");
   assert.equal(cfg.deviceToken, "");
   const keys = attach.loadDeviceKeys(path.join(dir, "pi-remote-device.key.json"));
-  assert.equal(keys.deviceId, deviceId, "钥文件回填了设备编号");
-  assert.ok(!outText.includes(keys.sign.priv), "私钥不许出现在输出里");
+  assert.equal(keys.deviceId, deviceId, "key file records deviceId");
+  assert.ok(!outText.includes(keys.sign.priv), "private key must not appear in output");
 
   // The revoked token must now be refused by the relay itself.
   const ac = client(relay.localPort);
@@ -272,11 +272,11 @@ test("--upgrade-to-key 与真实 relay：令牌设备一条命令升钥，旧令
   await ac.opened;
   ac.send({ type: "auth", role: "local", proto: 4, deviceId, deviceToken: oldToken });
   const auth = await ac.type("auth_result");
-  assert.equal(auth.ok, false, "已作废的旧令牌必须被 relay 拒");
+  assert.equal(auth.ok, false, "revoked old token must be rejected by relay");
   ac.close();
 });
 
-test("--upgrade-to-key 对旧 relay：探测到未登记钥即中止，设备不掉线、文案明示", async () => {
+test("--upgrade-to-key against old relay: aborts on unregistered key, keeps device online with explicit message", async () => {
   const dir = tmpDir();
   const envPath = path.join(dir, ".env");
   fs.writeFileSync(envPath, "PI_REMOTE_RELAY=ws://relay:7001\nPI_REMOTE_DEVICE_ID=dev-old-1\nPI_REMOTE_DEVICE_TOKEN=old-token-1\n", "utf8");
@@ -297,17 +297,17 @@ test("--upgrade-to-key 对旧 relay：探测到未登记钥即中止，设备不
   });
   assert.equal(rc, 1);
   const errText = errs.join("\n");
-  assert.match(errText, /relay 版本太旧/);
-  assert.match(errText, /升级未完成/);
-  assert.doesNotMatch(logs.join("\n"), /升级完成/);
-  assert.ok(seen[0].keys && seen[0].keys.pop, "升级配对帧带 keys+pop");
-  assert.equal(seen[0].deviceToken, "old-token-1", "升级配对帧出示旧令牌过防接管校验");
+  assert.match(errText, /Relay version is too old/);
+  assert.match(errText, /upgrade did not complete/);
+  assert.doesNotMatch(logs.join("\n"), /Upgrade complete/);
+  assert.ok(seen[0].keys && seen[0].keys.pop, "upgrade pair frame carries keys+pop");
+  assert.equal(seen[0].deviceToken, "old-token-1", "upgrade pair frame presents old token for takeover check");
   const cfg = attach.loadConfig(envPath, {});
-  assert.equal(cfg.deviceToken, "brand-new-token", "旧 relay 新签的令牌照常落盘，设备不掉线");
-  assert.ok(fs.existsSync(path.join(dir, "pi-remote-device.key.json")), "钥文件保留，供 relay 升级后重试");
+  assert.equal(cfg.deviceToken, "brand-new-token", "token issued by old relay is persisted so device stays online");
+  assert.ok(fs.existsSync(path.join(dir, "pi-remote-device.key.json")), "key file kept for retry after relay upgrade");
 });
 
-test("--upgrade-to-key 前置：已是钥模式直接说明，并顺带清理残存令牌行", async () => {
+test("--upgrade-to-key precondition: already in key mode reports status and cleans leftover token line", async () => {
   const dir = tmpDir();
   const envPath = path.join(dir, ".env");
   attach.ensureDeviceKeys(envPath, { env: {}, deviceId: "d1" });
@@ -320,11 +320,11 @@ test("--upgrade-to-key 前置：已是钥模式直接说明，并顺带清理残
     writeErr: (l) => logs.push(l),
   });
   assert.equal(rc, 0, logs.join("\n"));
-  assert.match(logs.join("\n"), /已是钥模式/);
-  assert.ok(!fs.readFileSync(envPath, "utf8").includes("PI_REMOTE_DEVICE_TOKEN="), "残存令牌行被删");
+  assert.match(logs.join("\n"), /Already in key mode/);
+  assert.ok(!fs.readFileSync(envPath, "utf8").includes("PI_REMOTE_DEVICE_TOKEN="), "leftover token line removed");
 });
 
-test("--upgrade-to-key 前置：钥文件属于别台设备时拒绝，.env 与钥文件都不动", async () => {
+test("--upgrade-to-key precondition: rejects key file belonging to another device without modifying files", async () => {
   const dir = tmpDir();
   const envPath = path.join(dir, ".env");
   const keyFile = attach.deviceKeyFilePath(envPath, { env: {} });
@@ -340,12 +340,12 @@ test("--upgrade-to-key 前置：钥文件属于别台设备时拒绝，.env 与�
     writeErr: (l) => errs.push(l),
   });
   assert.equal(rc, 1);
-  assert.match(errs.join("\n"), /属于另一台设备/);
-  assert.equal(fs.readFileSync(envPath, "utf8"), envText, ".env 原样");
-  assert.equal(fs.readFileSync(keyFile, "utf8"), keyText, "钥文件原样");
+  assert.match(errs.join("\n"), /belongs to another device/);
+  assert.equal(fs.readFileSync(envPath, "utf8"), envText, ".env unchanged");
+  assert.equal(fs.readFileSync(keyFile, "utf8"), keyText, "key file unchanged");
 });
 
-test("--upgrade-to-key 前置：没有设备令牌可出示时拒绝并给替代路径", async () => {
+test("--upgrade-to-key precondition: rejects missing device token and prints alternative", async () => {
   const dir = tmpDir();
   const envPath = path.join(dir, ".env");
   fs.writeFileSync(envPath, "PI_REMOTE_RELAY=ws://127.0.0.1:1\nPI_REMOTE_DEVICE_ID=d1\n", "utf8");
@@ -357,10 +357,10 @@ test("--upgrade-to-key 前置：没有设备令牌可出示时拒绝并给替代
     writeErr: (l) => errs.push(l),
   });
   assert.equal(rc, 1);
-  assert.match(errs.join("\n"), /没有设备令牌可供出示/);
+  assert.match(errs.join("\n"), /No device token found/);
 });
 
-test("--upgrade-to-key 前置：钥文件损坏时响亮报错，不静默退回令牌路", async () => {
+test("--upgrade-to-key precondition: fails loudly on corrupted key file instead of falling back to token", async () => {
   const dir = tmpDir();
   const envPath = path.join(dir, ".env");
   fs.writeFileSync(attach.deviceKeyFilePath(envPath, { env: {} }), "{broken", "utf8");
@@ -373,10 +373,10 @@ test("--upgrade-to-key 前置：钥文件损坏时响亮报错，不静默退回
     writeErr: (l) => errs.push(l),
   });
   assert.equal(rc, 1);
-  assert.match(errs.join("\n"), /损坏/);
+  assert.match(errs.join("\n"), /corrupt|invalid|parse|broken/i);
 });
 
-test("--pair 自动识别升级情形：出示过旧令牌且钥登记成功时点明已顺带升级", async () => {
+test("--pair auto-detects upgrade: notes token->key upgrade when old token was presented and key registered", async () => {
   const dir = tmpDir();
   const envPath = path.join(dir, ".env");
   fs.writeFileSync(envPath, "PI_REMOTE_RELAY=ws://relay:7001\nPI_REMOTE_DEVICE_TOKEN=stale-token\n", "utf8");
@@ -392,8 +392,8 @@ test("--pair 自动识别升级情形：出示过旧令牌且钥登记成功时�
     writeErr: (l) => lines.push(l),
   });
   assert.equal(code, 0, lines.join("\n"));
-  assert.match(lines.join("\n"), /已顺带完成令牌→钥升级/);
-  assert.ok(!fs.readFileSync(envPath, "utf8").includes("PI_REMOTE_DEVICE_TOKEN="), "令牌行整行删除");
+  assert.match(lines.join("\n"), /upgraded to key mode/);
+  assert.ok(!fs.readFileSync(envPath, "utf8").includes("PI_REMOTE_DEVICE_TOKEN="), "token line deleted completely");
 });
 
 function doctorFixture(t, envText, extra) {
@@ -418,28 +418,28 @@ async function runDoctor(envPath, dir) {
   return lines.join("\n");
 }
 
-test("--doctor 姿态段：令牌设备显示令牌鉴权 + 一条命令升级资格", async (t) => {
+test("--doctor posture section: token device shows token auth and one-command upgrade eligibility", async (t) => {
   const { dir, envPath } = doctorFixture(t, "PI_REMOTE_RELAY=ws://127.0.0.1:7001\nPI_REMOTE_DEVICE_ID=d1\nPI_REMOTE_DEVICE_TOKEN=tok\nPI_REMOTE_LAUNCHER=tmux\n");
   const text = await runDoctor(envPath, dir);
-  assert.match(text, /令牌鉴权（auth=token）/);
-  assert.match(text, /升级到钥模式.*--upgrade-to-key/);
+  assert.match(text, /Token auth \(auth=token\)/);
+  assert.match(text, /Upgrade to key mode.*--upgrade-to-key/);
 });
 
-test("--doctor 姿态段：钥设备带残存令牌行时，姿态为钥鉴权且点名残存令牌", async (t) => {
+test("--doctor posture section: key device with leftover token shows key auth and flags leftover token", async (t) => {
   const { dir, envPath } = doctorFixture(t, "PI_REMOTE_RELAY=ws://127.0.0.1:7001\nPI_REMOTE_DEVICE_ID=d1\nPI_REMOTE_DEVICE_TOKEN=leftover\nPI_REMOTE_LAUNCHER=tmux\n", (d, p) => {
     attach.ensureDeviceKeys(p, { env: {}, deviceId: "d1" });
   });
   const text = await runDoctor(envPath, dir);
-  assert.match(text, /钥鉴权（auth=key）/);
-  assert.match(text, /残存令牌/);
-  assert.match(text, /已是钥模式，无需升级/);
+  assert.match(text, /Key auth \(auth=key\)/);
+  assert.match(text, /Leftover token/);
+  assert.match(text, /Already using key mode/);
 });
 
-test("--doctor 姿态段：钥文件属于别台设备时点名归属且升级被挡", async (t) => {
+test("--doctor posture section: key file owned by another device flags mismatch and blocks upgrade", async (t) => {
   const { dir, envPath } = doctorFixture(t, "PI_REMOTE_RELAY=ws://127.0.0.1:7001\nPI_REMOTE_DEVICE_ID=d1\nPI_REMOTE_DEVICE_TOKEN=tok\nPI_REMOTE_LAUNCHER=tmux\n", (d, p) => {
     attach.writeDeviceKeyFile(attach.deviceKeyFilePath(p, { env: {} }), attach.generateDeviceKeys("other-device"));
   });
   const text = await runDoctor(envPath, dir);
-  assert.match(text, /钥文件属于另一台设备/);
-  assert.match(text, /升级到钥模式.*被钥文件归属挡住/);
+  assert.match(text, /Key file belongs to another device/);
+  assert.match(text, /Upgrade to key mode.*Blocked by key file mismatch/);
 });

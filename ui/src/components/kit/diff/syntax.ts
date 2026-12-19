@@ -1,18 +1,18 @@
 /**
- * SyntaxHighlight 的分词器：小型手写扫描器（plan §1 决策 7：不用 shiki）。
- * 支持 ts / tsx / js / jsx / json / html；整段扫描后按 "\n" 切成行，块注释、模板字符串、JSX 可跨行。
+ * Tokenizer for SyntaxHighlight: small handwritten scanner (plan section 1 decision 7: no shiki).
+ * Supports ts / tsx / js / jsx / json / html; scans the full snippet then splits on "\n" so block comments, template strings, and JSX can span lines.
  *
- * 配色（specs/ch3 §0.4；context / add / del 行字色相同，只有底色不同）：
- * - keyword：import from const type as readonly undefined true …
- * - string：字符串；JSON 的键与值；HTML 属性值
- * - ident：标识符、类型名；TS 的标点与数字也用它
- * - func：函数 / 方法名（标识符后紧跟 "("）
- * - tag / attr：HTML 标签名与尖括号 / HTML 属性名
- * - comment：注释（斜体）
- * - text：HTML 文本、JSON 的冒号逗号（--cw-text）
- * - jsx-attr / jsx-text：JSX 属性名 / JSX 文本（specs/ch5 §3.3 I：属性名同标识符色，文本橄榄棕，估计）
- * tokens.css 还没有的色名用 var(名, 已有 token) 兜底：--cw-syntax-func、--cw-syntax-comment、--cw-syntax-punct、
- * --cw-syntax-number、--cw-syntax-jsx-attr、--cw-syntax-jsx-text（建议值见 kit-parallel/diff.md）。
+ * Palette (specs/ch3 section 0.4; context / add / del lines share text colors and differ only in background):
+ * - keyword: import from const type as readonly undefined true ...
+ * - string: string literals; JSON keys and values; HTML attribute values
+ * - ident: identifiers and type names; also used for TS punctuation and numbers
+ * - func: function / method names (identifier followed immediately by "(")
+ * - tag / attr: HTML tag names and angle brackets / HTML attribute names
+ * - comment: comments (italic)
+ * - text: HTML text, JSON colons and commas (--cw-text)
+ * - jsx-attr / jsx-text: JSX attribute names / JSX text (specs/ch5 section 3.3 I: attrs match ident, text olive brown, est.)
+ * Colors not yet in tokens.css fall back via var(name, existing token): --cw-syntax-func, --cw-syntax-comment, --cw-syntax-punct,
+ * --cw-syntax-number, --cw-syntax-jsx-attr, --cw-syntax-jsx-text (suggested values in kit-parallel/diff.md).
  */
 
 export type SyntaxLang = "ts" | "tsx" | "js" | "jsx" | "json" | "html" | "text"
@@ -39,7 +39,7 @@ export interface SyntaxToken {
 
 export type SyntaxLine = SyntaxToken[]
 
-/** 每类记号的字色（CSS 值，全部引用 --cw-* 变量）；plain = 继承 */
+/** Text color per token kind (CSS value, all referencing --cw-* variables); plain = inherit */
 export const SYNTAX_COLOR: Record<SyntaxKind, string | undefined> = {
   plain: undefined,
   text: "var(--cw-text)",
@@ -65,16 +65,16 @@ const KEYWORDS = new Set([
   "var", "void", "while", "yield",
 ])
 
-/** 字面量关键字：后面跟 ":" 时仍是关键字（三元 `? true : false`） */
+/** Literal keywords: stay keywords even when followed by ":" (ternary `? true : false`) */
 const LITERAL_KEYWORDS = new Set(["true", "false", "null", "undefined", "this", "default", "case"])
 
-/** 上下文关键字：后面跟 = , ) ; ] } . 时当普通标识符（`const type = …`） */
+/** Contextual keywords: treated as identifiers when followed by = , ) ; ] } . (`const type = ...`) */
 const CONTEXTUAL_KEYWORDS = new Set([
   "abstract", "as", "async", "declare", "from", "keyof", "module", "namespace", "of", "override",
   "readonly", "satisfies", "type",
 ])
 
-/** 前一个记号是这些关键字时，"<" 开始 JSX */
+/** When the previous token is one of these keywords, "<" starts JSX */
 const JSX_AFTER_KEYWORDS = new Set(["return", "default", "yield", "await", "case", "else", "do", "in", "of"])
 
 const ID_START = /[A-Za-z_$]/
@@ -83,15 +83,15 @@ const SPACE = /[ \t\r\n]/
 const OPERATOR = /[=+\-*/%&|^!~<>?:.@#]/
 const NUMBER = /^(?:0[xXbBoO][\da-fA-F_]+n?|\d[\d_]*(?:\.[\d_]+)?(?:[eE][+-]?\d+)?n?|\.\d[\d_]*(?:[eE][+-]?\d+)?)/
 
-// JSDoc 续行（以 "*" 开头的行，或块注释的收尾行）：diff 段落常从块注释中间开始，块注释的起点在折叠区里（#14 第 557 行）
+// JSDoc continuation (line starting with "*" or closing a block comment): diff hunks often start mid-comment with the opening inside a collapsed region (#14 line 557)
 const COMMENT_CONTINUATION = /^\s*\*(?:\s|\/|$)/
 
 export interface TokenizeOptions {
-  /** 从块注释中间开始扫描；不填时按首行是否像 JSDoc 续行自动判断（只对 ts/tsx/js/jsx） */
+  /** Start scanning inside a block comment; if omitted, auto-detect from whether the first line looks like a JSDoc continuation (ts/tsx/js/jsx only) */
   startInComment?: boolean
 }
 
-/** 把多行代码分词；返回与 lines 等长的行数组 */
+/** Tokenize multiple lines of code; returns an array with the same length as lines */
 export function tokenizeLines(lines: readonly string[], lang: SyntaxLang, options: TokenizeOptions = {}): SyntaxLine[] {
   if (lines.length === 0) return []
   const src = lines.join("\n")
@@ -120,7 +120,7 @@ export function tokenizeLines(lines: readonly string[], lang: SyntaxLang, option
   return out.slice(0, lines.length)
 }
 
-/** 一段代码（可含换行）分词 */
+/** Tokenize a code snippet (may contain newlines) */
 export function tokenize(code: string, lang: SyntaxLang, options?: TokenizeOptions): SyntaxLine[] {
   return tokenizeLines(code.split("\n"), lang, options)
 }
@@ -146,7 +146,7 @@ function scanScript(src: string, jsx: boolean, startInComment: boolean): SyntaxT
   const out: SyntaxToken[] = []
   const n = src.length
   let i = 0
-  /** 最近一个有意义的记号（不含空白与注释），用来判断 "<" 是否开始 JSX、"." 之后是否成员 */
+  /** Last meaningful token (excluding whitespace and comments), used to tell if "<" starts JSX or "." introduces a member */
   let prev: SyntaxToken | undefined
 
   const push = (kind: SyntaxKind, text: string) => {
@@ -223,7 +223,7 @@ function scanScript(src: string, jsx: boolean, startInComment: boolean): SyntaxT
     i = j
   }
 
-  /** 扫普通代码；stopAtBrace = 在 JSX 的 {…} 里，遇到未配对的 "}" 就返回（不吃掉它） */
+  /** Scan normal code; stopAtBrace = inside JSX {...}, return on an unmatched "}" without consuming it */
   const scanCode = (stopAtBrace: boolean) => {
     let depth = 0
     while (i < n) {
@@ -266,7 +266,7 @@ function scanScript(src: string, jsx: boolean, startInComment: boolean): SyntaxT
     }
   }
 
-  /** JSX 属性里的 {…} 或子节点里的 {…} */
+  /** `{...}` inside a JSX attribute or child */
   const scanBraceExpr = () => {
     push("punct", "{")
     i++
@@ -277,7 +277,7 @@ function scanScript(src: string, jsx: boolean, startInComment: boolean): SyntaxT
     }
   }
 
-  /** 从 "<" 开始扫一个 JSX 元素，到它结束（自闭合或对应的闭合标签） */
+  /** Scan one JSX element from "<" to its end (self-closing or matching closing tag) */
   const scanJsxElement = () => {
     if (src[i + 1] === ">") {
       push("tag", "<>")
@@ -320,7 +320,7 @@ function scanScript(src: string, jsx: boolean, startInComment: boolean): SyntaxT
     }
   }
 
-  /** JSX 子节点：文本、{…}、嵌套元素，直到闭合标签 */
+  /** JSX children: text, {...}, nested elements, until the closing tag */
   const scanJsxChildren = () => {
     while (i < n) {
       const c = src[i]
@@ -349,7 +349,7 @@ function scanScript(src: string, jsx: boolean, startInComment: boolean): SyntaxT
     }
   }
 
-  /** 文本里的空白记成 plain，其余记成 kind */
+  /** Emit whitespace runs as plain and everything else as kind */
   const pushMixed = (text: string, kind: SyntaxKind) => {
     for (const part of text.split(/(\s+)/)) {
       if (part) push(/^\s+$/.test(part) ? "plain" : kind, part)
@@ -364,7 +364,7 @@ function scanScript(src: string, jsx: boolean, startInComment: boolean): SyntaxT
   }
   while (i < n) {
     scanCode(false)
-    // scanCode(false) 只在扫完时返回；防御性推进，避免意外死循环
+    // scanCode(false) only returns at EOF; advance defensively to prevent accidental infinite loops
     if (i < n) {
       push("punct", src[i])
       i++
@@ -434,7 +434,7 @@ function scanHtml(src: string): SyntaxToken[] {
       while (j < n && /[\w:-]/.test(src[j])) j++
       push("tag", src.slice(i, j))
       i = j
-      // 属性，直到 ">" 或 "/>"
+      // Attributes, until ">" or "/>"
       while (i < n) {
         const a = src[i]
         if (SPACE.test(a)) {
@@ -468,7 +468,7 @@ function scanHtml(src: string): SyntaxToken[] {
       }
       continue
     }
-    // 文本：到下一个 "<"
+    // Text: up to the next "<"
     let j = i + 1
     while (j < n && src[j] !== "<") j++
     for (const part of src.slice(i, j).split(/(\s+)/)) {
@@ -479,7 +479,7 @@ function scanHtml(src: string): SyntaxToken[] {
   return out
 }
 
-/** 词级高亮：把 DiffMark（下标或子串）换成排好序、不重叠的 [起, 止) */
+/** Word-level highlights: convert DiffMark (index ranges or substrings) into sorted, non-overlapping [start, end) ranges */
 export function resolveMarks(text: string, marks: readonly (readonly [number, number] | string)[]): [number, number][] {
   const ranges: [number, number][] = []
   for (const m of marks) {

@@ -1,11 +1,11 @@
 import { marked, type Tokens } from "marked"
 
 /**
- * 流式 Markdown 的纯函数部分：只做“切稳定前缀 / 解析尾部”，不碰 React。
+ * Pure core of streaming Markdown: only "split stable prefix / parse tail", no React.
  *
- * 稳定前缀 = 最后一个**不在代码围栏内**的空行之前的内容。GFM 表格的行与行之间
- * 不能有空行（空行会结束表格），所以按空行切分天然不会切进表格；围栏代码里的
- * 空行则必须跳过，否则会把一个代码块劈成两半。
+ * Stable prefix = content before the last blank line **outside a code fence**. GFM tables cannot
+ * contain blank lines between rows (a blank line ends the table), so splitting on blank lines never splits a table;
+ * blank lines inside fenced code must be skipped or a code block would be cleaved in half.
  */
 
 export type StreamingSplit = {
@@ -22,9 +22,9 @@ export type StreamingTable = {
 export type StreamingTailNode =
   | { kind: "markdown"; raw: string }
   | { kind: "table"; table: StreamingTable }
-  /** 已闭合代码块：交给正常 Markdown；caret 不能塞进代码文本里。 */
+  /** Closed code block: hand off to normal Markdown; caret must not be injected into code text. */
   | { kind: "code"; raw: string }
-  /** 已开围栏、还没等到闭合线：先按纯文本显示，闭合后再交给正常 Markdown。 */
+  /** Open fence awaiting closing line: render as plain text first, hand off to normal Markdown once closed. */
   | { kind: "open-code"; raw: string; text: string; lang?: string }
   | { kind: "space" }
 
@@ -52,12 +52,12 @@ function isQuoteLine(line: string) {
   return /^\s{0,3}>/.test(line)
 }
 
-/** CommonMark 的围栏可以缩进 0–3 格；4 格是缩进代码，不是围栏。 */
+/** CommonMark fences may be indented 0-3 spaces; 4 spaces is indented code, not a fence. */
 function openFence(line: string): Fence | null {
   const match = /^ {0,3}(`{3,}|~{3,})(.*)$/.exec(line)
   if (!match) return null
   const marker = match[1]
-  // 反引号围栏的 info string 里不能再出现反引号。
+  // Backtick fence info string cannot contain additional backticks.
   if (marker[0] === "`" && match[2].includes("`")) return null
   return { char: marker[0] as Fence["char"], length: marker.length }
 }
@@ -82,9 +82,9 @@ function nextNonBlank(lines: string[], index: number) {
 }
 
 /**
- * 这个空行能不能当前缀边界。
- * 列表项之间、引用块之间、缩进代码内部的空行都要躲开：宁可少切一块，
- * 也不要让流式期间出现“编号从 1 重新开始”或代码块被拆开。
+ * Whether this blank line may serve as a prefix boundary.
+ * Avoid blank lines between list items, blockquotes, or inside indented code: better to split less
+ * than cause "numbering restarts at 1" or split code blocks during streaming.
  */
 function canSplitAtBlank(lines: string[], index: number) {
   const previous = previousNonBlank(lines, index)
@@ -94,8 +94,8 @@ function canSplitAtBlank(lines: string[], index: number) {
 
   const previousIndent = indentOf(previous)
   const nextIndent = indentOf(next)
-  // 两边都缩进：大概率是列表项里的围栏代码 / 缩进代码。宁可把这一块留在活动尾部，
-  // 也不要在空行处切开一个 2 空格缩进的嵌套 fence。
+  // Both sides indented: likely fenced/indented code inside a list item. Better to keep this chunk in the active tail
+  // than split a 2-space-indented nested fence across a blank line.
   if (previousIndent >= 2 && nextIndent >= 2) return false
   if (nextIndent >= 4) return false
   if (previousIndent >= 4) return false
@@ -105,8 +105,8 @@ function canSplitAtBlank(lines: string[], index: number) {
 }
 
 /**
- * 把已经流出来的文本切成“稳定前缀 + 活动尾部”。
- * 只扫描行和围栏状态，不对全文跑 marked.lexer；前缀字符串不变时调用方可以整段 memoize。
+ * Split streamed text into "stable prefix + active tail".
+ * Scans only lines and fence state without running marked.lexer on the full text; callers can memoize while prefix is unchanged.
  */
 export function splitStreamingMarkdown(text: string): StreamingSplit {
   if (!text) return { prefix: "", tail: "" }
@@ -120,12 +120,12 @@ export function splitStreamingMarkdown(text: string): StreamingSplit {
 
   let fence: Fence | null = null
   let splitAt = -1
-  // "a\n" 的 split("\n") 末尾会多出一个空串，它只是行尾换行，不是空行。
-  // 不跳过它的话，每个以换行结尾的 delta 都会把整段内容推进前缀，前缀会逐个 delta 重新 lexer。
+  // split("\n") on "a\n" leaves a trailing empty string that is just a line ending, not a blank line.
+  // Without skipping it, every newline-terminated delta would advance the prefix and re-lex the whole prefix per delta.
   const syntheticLastLine = text.endsWith("\n") ? lines.length - 1 : -1
   for (let index = 0; index < lines.length; index += 1) {
     if (index === syntheticLastLine) break
-    // Windows 文本可能是 CRLF：判定按去掉 \r 的内容，偏移仍按原始长度算。
+    // Windows text may be CRLF: check content without \r, advance offset by original length.
     const line = lines[index].replace(/\r$/, "")
     if (fence) {
       if (closesFence(line, fence)) fence = null
@@ -134,7 +134,7 @@ export function splitStreamingMarkdown(text: string): StreamingSplit {
       if (opening) {
         fence = opening
       } else if (isBlank(line) && canSplitAtBlank(lines, index)) {
-        // 前缀包含这个空行的换行：下一段从空行之后开始，避免尾部内容粘在空行上。
+        // Include the blank line newline in the prefix so the next segment starts right after it without sticking.
         splitAt = offsets[index] + lines[index].length + (index < lines.length - 1 ? 1 : 0)
       }
     }
@@ -144,7 +144,7 @@ export function splitStreamingMarkdown(text: string): StreamingSplit {
   return { prefix: text.slice(0, splitAt), tail: text.slice(splitAt) }
 }
 
-/** 已闭合的围栏代码块返回 true；缩进代码块也算“已闭合”。 */
+/** Returns true for closed fenced code blocks; indented code blocks also count as "closed". */
 export function isFenceClosed(raw: string): boolean {
   const lines = raw.split("\n").map((line) => line.replace(/\r$/, ""))
   if (lines.length && lines[lines.length - 1] === "") lines.pop()
@@ -156,8 +156,8 @@ export function isFenceClosed(raw: string): boolean {
 }
 
 /**
- * 只解析活动尾部（通常就是最后一段），表格在分隔线完整后由 marked 识别为 table。
- * 未闭合围栏保留为 open-code，交给调用方按纯文本渲染，避免半截代码块闪错结构。
+ * Parse only the active tail (usually the last paragraph); marked recognizes tables once the separator line is complete.
+ * Unclosed fences stay as open-code for plain-text rendering so half-finished code blocks do not flash broken structure.
  */
 export function parseStreamingTail(tail: string): StreamingTailNode[] {
   if (!tail) return []
@@ -176,7 +176,7 @@ export function parseStreamingTail(tail: string): StreamingTailNode[] {
   })
 }
 
-/** 给测试和调试用：在不渲染 React 的情况下确认某段文本会不会被当成 GFM 表格。 */
+/** For tests and debugging: verify whether text parses as a GFM table without rendering React. */
 export function parseStreamingTable(tail: string): StreamingTable | null {
   const node = parseStreamingTail(tail).find((item) => item.kind === "table")
   return node && node.kind === "table" ? node.table : null

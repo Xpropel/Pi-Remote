@@ -5,12 +5,14 @@ import { StringDecoder } from "node:string_decoder";
 import { log } from "./diag";
 
 /* ================================================================================================
- * P10「使用活动」聚合（usage.activity.v1）
+ * P10 Usage Activity Aggregation (usage.activity.v1)
  *
- * 数据源：本机 pi 会话日志 `PI_CODING_AGENT_DIR|~/.pi/agent` + `/sessions/<project>/<session>.jsonl`（一个会话一个文件）。
- * 只读、只上聚合计数：**不读/不传 cost，不带正文/标题/cwd**；relay 侧缓存聚合快照（见 p10-usage-data-plan.md）。
- * 增量缓存：`<agentDir>/usage-days.json`（按文件 mtime+size 命中；时区/版本变化全量重扫）。
- * 本扩展单文件安装 → 类型镜像 ui/src/pi/usage/types.ts，由 test/usage-contract.test.mjs 防漂移。
+ * Data source: local pi session logs at `PI_CODING_AGENT_DIR|~/.pi/agent` + `/sessions/<project>/<session>.jsonl`
+ * (one file per session).
+ * Read-only, aggregate counts only: never reads/sends cost, body text, titles, or cwd.
+ * The relay caches the aggregated snapshot (see p10-usage-data-plan.md).
+ * Incremental cache: `<agentDir>/usage-days.json` (keyed by file mtime+size; timezone/version change triggers full rescan).
+ * Single-file extension install -> types mirrored in ui/src/pi/usage/types.ts, guarded by test/usage-contract.test.mjs.
  * ============================================================================================== */
 
 export const USAGE_ACTIVITY_VERSION = "usage.activity.v1";
@@ -47,7 +49,7 @@ type UsageTimezoneShape = { id: string; offsetMinutes: number };
 
 type UsageContribution = {
   days: Record<string, { tokens: UsageTokensShape; messages: UsageMessagesShape; sessions: number }>;
-  /** date -> modelKey -> tokens（只保留近 USAGE_DAYS_MAX 天，供 30 天分布合并） */
+  /** date -> modelKey -> tokens (kept only for the last USAGE_DAYS_MAX days for 30-day breakdown merging) */
   models: Record<string, Record<string, number>>;
 };
 
@@ -74,7 +76,7 @@ export const usageAddDays = (dayKey: string, delta: number): string => {
   return `${t.getUTCFullYear()}-${String(t.getUTCMonth() + 1).padStart(2, "0")}-${String(t.getUTCDate()).padStart(2, "0")}`;
 };
 
-/** 设备本地时区（IANA + 采样偏移；分天按本地时区） */
+/** Local device timezone (IANA ID + sampled offset; days are bucketed in local timezone) */
 export function usageTimezone(): UsageTimezoneShape {
   let id = "local";
   try { id = Intl.DateTimeFormat().resolvedOptions().timeZone || "local"; } catch {}
@@ -97,10 +99,10 @@ const usageYield = (): Promise<void> => new Promise((resolve) => setImmediate(re
 type UsageContributionResult = { contribution: UsageContribution; errors: number; sessions: number; firstDay: string | null };
 
 /**
- * 增量聚合器：逐行 push，不在内存里攒整份 rows/文件文本。
- * 口径：message.role=user/assistant 才计消息；assistant.usage 计 token；session header 计会话日；
- * 其他条目（system/toolResult/model_change/compaction/branchSummary/custom…）忽略。
- * usageContributionOfRows / usageContributionOfText / usageContributionOfFile 共用这一份实现。
+ * Incremental aggregator: accepts rows one by one without buffering all rows or file text in memory.
+ * Rules: only message.role=user/assistant counts toward messages; assistant.usage counts tokens;
+ * session header counts a session day; other entries (system/toolResult/model_change/compaction/branchSummary/custom...) are ignored.
+ * Shared by usageContributionOfRows / usageContributionOfText / usageContributionOfFile.
  */
 function usageAggregator(timezone: UsageTimezoneShape = usageTimezone()) {
   const contribution: UsageContribution = { days: {}, models: {} };
@@ -157,7 +159,7 @@ function usageAggregator(timezone: UsageTimezoneShape = usageTimezone()) {
     }
   };
   const finish = (): UsageContributionResult => {
-    // 没有 session header 的旧文件：首个消息日补记一个会话，保证"一个文件 = 一个会话"口径
+    // Legacy files without a session header: credit one session on the first message day to keep "one file = one session".
     if (sessions === 0) {
       const first = Object.keys(contribution.days).sort()[0];
       if (first) addSession(first);
@@ -167,14 +169,14 @@ function usageAggregator(timezone: UsageTimezoneShape = usageTimezone()) {
   return { push, finish };
 }
 
-/** 解析单个会话 jsonl 文本的聚合贡献（测试直调；内部按行喂增量聚合器）。 */
+/** Aggregate contribution from parsed rows of a single session jsonl (called directly by tests). */
 export function usageContributionOfRows(rows: readonly any[], timezone: UsageTimezoneShape = usageTimezone()): UsageContributionResult {
   const agg = usageAggregator(timezone);
   for (const row of rows) agg.push(row);
   return agg.finish();
 }
 
-/** 文本入口：行为与 usageContributionOfRows 完全一致；每解析若干行让出一次事件循环。 */
+/** Text entry point: identical semantics to usageContributionOfRows, yielding to the event loop periodically. */
 export async function usageContributionOfText(text: string, timezone: UsageTimezoneShape = usageTimezone()): Promise<UsageContributionResult> {
   const agg = usageAggregator(timezone);
   let errors = 0;
@@ -189,8 +191,8 @@ export async function usageContributionOfText(text: string, timezone: UsageTimez
   return { ...parsed, errors: parsed.errors + errors };
 }
 
-/** 文件入口（usage 扫描用）：按块流式切行并增量聚合，不再把整份会话文件读成 string + rows。
- *  逐行语义与 usageContributionOfText 一致（含空行跳过、\r 原样交给 JSON.parse、末行无换行照常解析）。 */
+/** File entry point (used by usage scan): streams chunks, splits lines, and aggregates incrementally without loading the whole file.
+ *  Line-by-line semantics match usageContributionOfText (skips empty lines, passes \r straight to JSON.parse, handles last line without newline). */
 async function usageContributionOfFile(file: string, timezone: UsageTimezoneShape = usageTimezone()): Promise<UsageContributionResult> {
   const agg = usageAggregator(timezone);
   let errors = 0;
@@ -215,7 +217,7 @@ async function usageContributionOfFile(file: string, timezone: UsageTimezoneShap
         if (lines % USAGE_PARSE_YIELD_LINES === 0) await usageYield();
       }
     }
-    // 文件末尾：解码器残余 + 没有换行收尾的最后一行
+    // End of file: flush decoder remainder + final line with no trailing newline.
     pending += decoder.end();
     feed(pending);
   } finally {
@@ -239,7 +241,7 @@ const usageMergeContribution = (into: UsageContribution, from: UsageContribution
   }
 };
 
-/** 会话根目录（与 pi 本体一致：PI_CODING_AGENT_DIR 可覆盖） */
+/** Sessions root directory (matches pi: overridable via PI_CODING_AGENT_DIR) */
 export function usageSessionsRoot(env: any = process.env): string {
   const agentDir = String((env && env.PI_CODING_AGENT_DIR) || "").trim() || path.join(os.homedir(), ".pi", "agent");
   return path.join(agentDir, "sessions");
@@ -253,8 +255,8 @@ export function usageCachePath(env: any = process.env): string {
 function usageWalkJsonl(root: string, maxFiles: number): { files: string[]; truncated: boolean } {
   const files: string[] = [];
   let truncated = false;
-  // 只有真的还有下一个 .jsonl 没装下才标 truncated：旧实现在文件数达到上限后，
-  // 只要同目录还剩任意条目（日志/子目录等非 jsonl）就误标「遍历超限」。
+  // Mark truncated only if another .jsonl actually remains after hitting maxFiles;
+  // the old code falsely marked truncated whenever any non-jsonl entry remained in the directory.
   const walk = (dir: string): boolean => {
     let entries: any[] = [];
     try { entries = fs.readdirSync(dir, { withFileTypes: true }); } catch { return false; }
@@ -295,7 +297,7 @@ function usageWriteCache(cachePath: string, cache: UsageCacheFileShape): void {
   try {
     const json = JSON.stringify(cache);
     if (Buffer.byteLength(json, "utf8") > USAGE_CACHE_MAX_BYTES) {
-      // 太大就只留 fingerprint（下次全量重扫），避免缓存无限膨胀
+      // If too large, write only an empty shell (forces full rescan next time) to prevent unbounded cache growth.
       fs.mkdirSync(path.dirname(cachePath), { recursive: true });
       const slim = { v: USAGE_CACHE_VERSION, generatedAt: cache.generatedAt, timezone: cache.timezone, files: {} as any };
       const tmp = `${cachePath}.${process.pid}.tmp`;
@@ -307,19 +309,19 @@ function usageWriteCache(cachePath: string, cache: UsageCacheFileShape): void {
     const tmp = `${cachePath}.${process.pid}.tmp`;
     fs.writeFileSync(tmp, json, { encoding: "utf8", mode: 0o600 });
     fs.renameSync(tmp, cachePath);
-  } catch (e: any) { try { log("usage 缓存写入失败（忽略）:", e?.message); } catch {} }
+  } catch (e: any) { try { log("usage cache write failed (ignored):", e?.message); } catch {} }
 }
 
 /**
- * 某本地日是否「活跃」：有任意活动（会话 / 用户消息 / assistant 回复）。
- * 口径必须与 summary.totals.activeDays、streak 完全一致——真实数据里会话 header 只落在开始日，
- * 后续几天"只有消息、没有新会话"也是活跃日；只按 sessions>0 会把连续 streak 切断（R9 bug）。
+ * Whether a local day counts as active (any session / user message / assistant reply).
+ * Must match summary.totals.activeDays and streaks: session headers only appear on the start day,
+ * so subsequent days with messages and no new session still count as active (otherwise streaks break).
  */
 function usageDayIsActive(bucket: { sessions: number; messages: { user: number; assistant: number } }): boolean {
   return bucket.sessions > 0 || bucket.messages.user > 0 || bucket.messages.assistant > 0;
 }
 
-/** 由合并后的日数据生成快照（近 30 天 totals + 全期 streak/峰值 + 近 30 天模型分布） */
+/** Build a snapshot from merged daily contributions (30-day totals + all-time streak/peaks + 30-day model breakdown). */
 export function usageSnapshotFromContributions(
   merged: UsageContribution,
   meta: { files: number; parsedFiles: number; cacheHitFiles: number; skippedFiles: number; errors: number; truncated: boolean; scanMs: number; cacheHit: boolean; generatedFrom: "incremental" | "full"; timezone: UsageTimezoneShape; deviceId?: string; now: number; daysCapped?: boolean },
@@ -347,7 +349,7 @@ export function usageSnapshotFromContributions(
     }
     if (bucket.sessions > 0) allTimeActive += 1;
   }
-  // streak：全期最长；current 以今天（无今天数据则昨天）为准往回数
+  // Streaks: longest across the full window; current counts backward from today (or yesterday if today has no activity).
   const activeSet = new Set(dates.filter((d) => usageDayIsActive(merged.days[d])));
   let longest = 0, run = 0, prev = "";
   for (const date of [...activeSet].sort()) {
@@ -358,7 +360,7 @@ export function usageSnapshotFromContributions(
   let current = 0;
   let cursor = activeSet.has(today) ? today : usageAddDays(today, -1);
   while (activeSet.has(cursor)) { current += 1; cursor = usageAddDays(cursor, -1); }
-  // peaks（快照覆盖窗口内）：tokens = 单日 totalTokens 峰；messages = 单日 **user 消息数**峰（不叠加 assistant）
+  // Peaks (within the snapshot window): tokens = daily totalTokens peak; messages = daily user message peak (excluding assistant).
   let peakTokens: UsagePeakShape = null, peakMessages: UsagePeakShape = null;
   for (const day of days) {
     if (!peakTokens || day.tokens.total > peakTokens.value) peakTokens = { date: day.date, value: day.tokens.total };
@@ -392,8 +394,8 @@ export function usageSnapshotFromContributions(
 }
 
 /**
- * 扫描 + 聚合（extension 收到 usage_refresh 时调用；也可被测试直接调用）。
- * @returns snapshot（usage.activity.v1）与诊断信息；永不抛出（出错回空快照 + errors 计数）。
+ * Scan and aggregate (called when the extension receives usage_refresh, or directly by tests).
+ * @returns snapshot (usage.activity.v1) and diagnostics; never throws (returns an empty snapshot with errors count on failure).
  */
 export async function usageScanSnapshot(options: any = {}): Promise<any> {
   const now = Number(options.now) || Date.now();
@@ -418,8 +420,8 @@ export async function usageScanSnapshot(options: any = {}): Promise<any> {
       let st: any;
       try { st = fs.statSync(file); } catch { skippedFiles += 1; continue; }
       if (!st.isFile()) continue;
-      // 超过单文件上限仍跳过（避免一次刷新被超大文件拖死），但必须让 coverage.truncated 诚实：
-      // 旧实现只 +skippedFiles、truncated 仍为 false，等于把整份会话静默漏掉。
+      // Still skip files above maxFileBytes (so one refresh cannot stall on huge files),
+      // but honestly set coverage.truncated instead of silently dropping the session.
       if (st.size > maxFileBytes) { skippedFiles += 1; truncated = true; continue; }
       const cached = cache && cache.files[rel];
       if (cached && cached.mtimeMs === st.mtimeMs && cached.size === st.size) {
@@ -431,7 +433,7 @@ export async function usageScanSnapshot(options: any = {}): Promise<any> {
       parsedFiles += 1;
       let parsed: any;
       try {
-        // 流式解析：大文件不再先 readFileSync 成整份 string 再 split/rows（低-1 内存尖峰）。
+        // Streaming parse avoids readFileSync of large files into a single string + rows array.
         parsed = await usageContributionOfFile(file, timezone);
       } catch { skippedFiles += 1; continue; }
       errors += parsed.errors;
@@ -448,7 +450,7 @@ export async function usageScanSnapshot(options: any = {}): Promise<any> {
     });
     return { snapshot, diagnostics: { files, parsedFiles, cacheHitFiles, skippedFiles, errors, truncated, scanMs: Date.now() - started, cacheHit } };
   } catch (e: any) {
-    try { log("usage 扫描失败（回空快照）:", e?.message); } catch {}
+    try { log("usage scan failed (returning empty snapshot):", e?.message); } catch {}
     const empty = usageSnapshotFromContributions({ days: {}, models: {} }, {
       files, parsedFiles, cacheHitFiles, skippedFiles, errors: errors + 1, truncated,
       scanMs: Date.now() - started, cacheHit: false, generatedFrom: "full", timezone, deviceId: options.deviceId, now,
@@ -457,7 +459,7 @@ export async function usageScanSnapshot(options: any = {}): Promise<any> {
   }
 }
 
-/** 空快照（与 shared 的 piUsageEmptySnapshot 同形状；relay 降级/无数据用） */
+/** Empty snapshot (same shape as shared piUsageEmptySnapshot; used for relay fallback / no data). */
 export function usageEmptySnapshot(options: any = {}): any {
   const now = Number(options.now) || Date.now();
   const timezone = options.timezone || usageTimezone();

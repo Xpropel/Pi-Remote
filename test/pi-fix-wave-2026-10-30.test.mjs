@@ -129,10 +129,10 @@ test("F4: queued bubbles render queue actions", () => {
 
 test("F5: no fee display remains on any usage surface", () => {
   const dialog = read("ui/src/components/pi/composer/PiUsageDialog.tsx")
-  assert.doesNotMatch(dialog, /费用/)
+  assert.doesNotMatch(dialog, /label=\{__piT\(".*(Cost|Fee)/i)
   assert.doesNotMatch(dialog, /costByModel/)
-  assert.match(dialog, /缓存命中/)
-  assert.doesNotMatch(read("ui/src/components/pi/composer/PiComposerMenu.tsx"), /用量与费用/)
+  assert.match(dialog, /Cache hit/)
+  assert.doesNotMatch(read("ui/src/components/pi/composer/PiComposerMenu.tsx"), /Usage and cost|Usage & cost/i)
   const infoCard = read("ui/src/components/pi/shell/PiSessionInfoCard.tsx")
   assert.doesNotMatch(infoCard, /"cost"/)
 })
@@ -159,7 +159,7 @@ test("F7: defaultModelGroupsOf groups configured providers and excludes unconfig
 
   // Passing a stored currentKey under an unconfigured provider keeps ONLY that stored option.
   const storedUnconfigured = modelData.defaultModelGroupsOf(providers, "openai/c")
-  assert.deepEqual(storedUnconfigured.map((group) => group.label), ["OpenAI（当前已存 · 未配置凭据）", "StepFun"])
+  assert.deepEqual(storedUnconfigured.map((group) => group.label), ["OpenAI (currently saved · credentials not configured)", "StepFun"])
   assert.deepEqual(storedUnconfigured[0].options.map((option) => option.value), ["openai/c"])
   assert.deepEqual(storedUnconfigured[1].options.map((option) => option.value), ["stepfun/a", "stepfun/b"])
 
@@ -198,14 +198,14 @@ test("F7: both selects render optgroup headers", () => {
 
 test("A3-F2: the viewer-list read waits out the identity reconnect instead of failing instantly", () => {
   const relay = read("ui/src/relay/useRelay.ts")
-  assert.match(relay, /密钥登录被中转服务拒绝，无法读取观看端名册/)
-  assert.match(relay, /浏览器处于离线状态，无法读取观看端名册/)
+  assert.match(relay, /Key login was rejected by the relay service\. Unable to read the viewer roster/)
+  assert.match(relay, /Browser is offline\. Unable to read the viewer roster/)
 })
 
 test("A3-F3: waiting-for-ACK copy is honest and the devices section re-reads on identity changes", () => {
   const logic = read("ui/src/pi/settings/pages/identityLogic.ts")
-  assert.doesNotMatch(logic, /保持连接稍候即可/)
-  assert.match(logic, /送达时间不确定/)
+  assert.doesNotMatch(logic, /just keep connected and wait/i)
+  assert.match(logic, /delivery time is uncertain/)
   assert.match(read("ui/src/relay/useRelay.ts"), /ackAskAtRef/)
   assert.match(read("ui/src/pi/settings/pages/IdentitySection.tsx"), /identitySignal/)
 })
@@ -222,13 +222,13 @@ test("inbox view model: groups in waiting/error/done order, empty groups dropped
   ])
   assert.deepEqual(groups.map((group) => group.kind), ["waiting", "done"])
   assert.equal(groups[0].entries.length, 2)
-  assert.equal(inboxView.inboxDetailOf(inboxEntry({})), "等你回答")
-  assert.equal(inboxView.inboxDetailOf(inboxEntry({ kind: "done", subkind: "turn" })), "回合已完成，还没看")
+  assert.equal(inboxView.inboxDetailOf(inboxEntry({})), "Waiting for your response")
+  assert.equal(inboxView.inboxDetailOf(inboxEntry({ kind: "done", subkind: "turn" })), "Turn completed, not yet viewed")
 })
 
 test("inbox view model: only live answerable confirm dialogs can be answered in place", () => {
   const confirm = inboxEntry({ key: "dialog:d9", subkind: "dialog", dialogKind: "confirm", answerable: true })
-  assert.deepEqual(inboxView.inboxConfirmAnswerOf(confirm), { dialogId: "d9", allowLabel: "允许", denyLabel: "拒绝" })
+  assert.deepEqual(inboxView.inboxConfirmAnswerOf(confirm), { dialogId: "d9", allowLabel: "Allow", denyLabel: "Deny" })
   assert.equal(inboxView.inboxConfirmAnswerOf(inboxEntry({ key: "dialog:d9", subkind: "dialog", dialogKind: "confirm", answerable: false })), null)
   assert.equal(inboxView.inboxConfirmAnswerOf(inboxEntry({ key: "dialog:d9", subkind: "dialog", dialogKind: "select", answerable: true })), null)
   assert.equal(inboxView.inboxConfirmAnswerOf(inboxEntry({})), null, "ask entries jump into the room -- the ledger has no payload")
@@ -255,12 +255,12 @@ test("item 10 (cross-stream): the UI ask_user defaults agree with the device-sid
 test("identity ready state: re-register and forget actions are offered alongside export/import", () => {
   const section = read("ui/src/pi/settings/pages/IdentitySection.tsx")
   // Re-register reuses the enable/registration handler in both states.
-  assert.match(section, /phase === "not-registered" \|\| phase === "ready" \? \([\s\S]*?重新登记/)
+  assert.match(section, /phase === "not-registered" \|\| phase === "ready" \? \([\s\S]*?Register again/)
   // Forget is offered in the ready state too, gated on the bridge capability.
-  assert.match(section, /phase === "not-registered" \|\| phase === "waiting-ack" \|\| phase === "ready" \? \([\s\S]*?忘记本机身份/)
+  assert.match(section, /phase === "not-registered" \|\| phase === "waiting-ack" \|\| phase === "ready" \? \([\s\S]*?Forget local identity/)
   // Forgetting from any state still goes through the shared confirmation
   // panel, whose copy warns that an unbacked-up ACK copy is lost.
-  assert.match(section, /data-settings-identity-panel="forget"[\s\S]*?用它加密过的历史将无法再解开[\s\S]*?确认忘记本机身份/)
+  assert.match(section, /data-settings-identity-panel="forget"[\s\S]*?history encrypted with it can no longer be decrypted[\s\S]*?Confirm forgetting local identity/)
 })
 
 test("inbox surface: desktop and phone route the inbox view and feed the sidebar row", () => {

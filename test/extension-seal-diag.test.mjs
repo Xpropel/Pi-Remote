@@ -52,7 +52,7 @@ function loadKey(data) {
 const logText = () => { try { return fs.readFileSync(LOG_PATH, "utf8") } catch { return "" } }
 const countLines = (needle) => logText().split("\n").filter((l) => l.includes(needle)).length
 
-test("D-5：加载期校验——contentKeys 非 32 字节条目记为元数据（账号/槽位/字节数），不致命、无钥值", () => {
+test("D-5: load-time validation records non-32-byte contentKeys entries as metadata (account/slot/bytes), non-fatal and without key values", () => {
   const data = makeKeyData()
   data.contentKeys = { admin: Buffer.alloc(16).toString("base64"), other: crypto.randomBytes(32).toString("base64") }
   data.contentKeysPrev = { admin: "!!!" }
@@ -62,44 +62,44 @@ test("D-5：加载期校验——contentKeys 非 32 字节条目记为元数据�
   const prev = key.invalidContentKeys.find((b) => b.slot === "prev")
   assert.deepEqual(cur, { account: "admin", slot: "current", bytes: 16 })
   assert.equal(prev.account, "admin")
-  assert.equal(prev.bytes, -1, "解不出的条目 bytes 记 -1")
-  // 坏条目视同未持有（既有口径不变）；好条目照常可用。
+  assert.equal(prev.bytes, -1, "undecodable entries record bytes as -1")
+  // Bad entries count as not held (unchanged contract); good entries stay usable.
   assert.equal(ext.heldContentKey(key, "admin"), null)
   assert.equal(ext.heldContentKey(key, "other").length, 32)
-  // 诊断元数据里绝不含钥值本身。
+  // Diagnostic metadata must never include the key value itself.
   assert.ok(!JSON.stringify(key.invalidContentKeys).includes(data.contentKeys.admin))
 })
 
-test("D-5：合法钥文件 invalidContentKeys 为空数组", () => {
+test("D-5: valid key file has empty invalidContentKeys array", () => {
   const data = makeKeyData()
   data.contentKeys = { admin: crypto.randomBytes(32).toString("base64") }
   const { key } = loadKey(data)
   assert.deepEqual(key.invalidContentKeys, [])
 })
 
-test("D-5：start() 加载坏钥时一次性响亮报错，get_host_diag 的 seal 段持续可见", () => {
+test("D-5: start() logs one loud error for an invalid key, and get_host_diag seal block stays visible", () => {
   const data = makeKeyData()
   data.contentKeys = { admin: Buffer.alloc(16).toString("base64") }
   const { file } = loadKey(data)
-  const before = countLines("设备钥文件的内容钥无效")
+  const before = countLines("Invalid content key in device key file")
   process.env.PI_REMOTE_DEVICE_KEY_FILE = file
   try {
     const bridge = new ext.Bridge()
     bridge.start()
-    assert.match(bridge.sealKeyFault || "", /内容钥无效/, "故障状态应立在 Bridge 上")
-    assert.match(bridge.sealKeyFault || "", /16 字节/)
-    assert.equal(countLines("设备钥文件的内容钥无效"), before + 1, "错误级日志恰好一条")
+    assert.match(bridge.sealKeyFault || "", /Invalid content key/, "fault state should be latched on Bridge")
+    assert.match(bridge.sealKeyFault || "", /16 bytes/)
+    assert.equal(countLines("Invalid content key in device key file"), before + 1, "exactly one error-level log line")
     const diag = bridge.cmdGetHostDiag()
     assert.equal(diag.seal.dialogKey, "invalid")
     assert.deepEqual(diag.seal.invalid, [{ account: "admin", slot: "current", bytes: 16 }])
-    assert.match(diag.seal.fault, /内容钥无效/)
-    assert.ok(!JSON.stringify(diag.seal).includes(data.contentKeys.admin), "诊断面不带钥值")
+    assert.match(diag.seal.fault, /Invalid content key/)
+    assert.ok(!JSON.stringify(diag.seal).includes(data.contentKeys.admin), "diagnostics must not leak key values")
   } finally {
     delete process.env.PI_REMOTE_DEVICE_KEY_FILE
   }
 })
 
-test("D-5：健康钥的 get_host_diag seal 段为 ok", () => {
+test("D-5: healthy key reports ok in get_host_diag seal block", () => {
   const data = makeKeyData()
   data.contentKeys = { admin: crypto.randomBytes(32).toString("base64") }
   const { key } = loadKey(data)
@@ -137,13 +137,13 @@ function sealBridge(roomId = "room-seal-diag") {
 }
 const eventsOf = (sent, type) => sent.filter((f) => f.type === "event" && f.event && f.event.type === type)
 
-test("D-5：运行时密封失败只响亮报一次、其余只计数；恢复后故障清除并留一条恢复日志", async () => {
+test("D-5: runtime seal failures log loudly once and count repeats; recovery clears fault with one log line", async () => {
   const { bridge, sent, roomId } = sealBridge()
   const entry = bridge.ensureRoomKey(roomId)
   const goodRck = entry.rck
   entry.rck = Buffer.alloc(3)
   bridge.accountAck = () => Buffer.alloc(3)
-  const loudBefore = countLines("错误：对话文本密封失败")
+  const loudBefore = countLines("Error: Failed to seal dialog text")
   try {
     const p = bridge.beginDialog("select", ["Q1", ["a", "b"], {}], () => {})
     bridge.emitEvent({ type: "ui_prompt_start", reason: "ui_prompt", kind: "select", title: "T1" })
@@ -151,43 +151,43 @@ test("D-5：运行时密封失败只响亮报一次、其余只计数；恢复�
     const ev = eventsOf(sent, "dialog_open")[0].event
     bridge.noteDialogAnswer({ aid: "d5-0", dialogId: ev.dialogId, action: "deny" })
     await p
-    assert.ok(bridge.sealFailures >= 3, `多次失败应累计计数（实际 ${bridge.sealFailures}）`)
+    assert.ok(bridge.sealFailures >= 3, `multiple failures should accumulate (got ${bridge.sealFailures})`)
     assert.equal(bridge.sealLastError, "Invalid key length")
-    assert.match(bridge.sealKeyFault || "", /密封失败/)
-    assert.equal(countLines("错误：对话文本密封失败"), loudBefore + 1, "同一故障期只响亮报一次，不逐条刷屏")
-    assert.equal(countLines("dialog text seal failed; sending a textless frame"), 0, "旧的逐条英文刷屏行不再产生")
+    assert.match(bridge.sealKeyFault || "", /Failed to seal dialog text/)
+    assert.equal(countLines("Error: Failed to seal dialog text"), loudBefore + 1, "log loudly once per fault episode without spamming")
+    assert.equal(countLines("dialog text seal failed; sending a textless frame"), 0, "legacy per-message spam line is no longer emitted")
     const diag = bridge.cmdGetHostDiag()
-    assert.equal(diag.seal.dialogKey, "ok", "钥文件本身合法——这是运行时故障，不是文件故障")
+    assert.equal(diag.seal.dialogKey, "ok", "key file itself is valid; this is a runtime fault")
     assert.ok(diag.seal.failures >= 3)
     assert.equal(diag.seal.lastError, "Invalid key length")
   } finally {
     entry.rck = goodRck
     delete bridge.accountAck
   }
-  const recoveredBefore = countLines("对话文本密封已恢复正常")
+  const recoveredBefore = countLines("Dialog text sealing recovered")
   const p2 = bridge.beginDialog("input", ["Q2", ""], () => {})
   const ev2 = eventsOf(sent, "dialog_open").at(-1).event
-  assert.ok(ev2.textEnc, "恢复后密封照常工作")
-  assert.equal(bridge.sealKeyFault, null, "运行时故障在恢复后清除")
-  assert.equal(countLines("对话文本密封已恢复正常"), recoveredBefore + 1, "恢复留一条日志")
+  assert.ok(ev2.textEnc, "sealing resumes normally after recovery")
+  assert.equal(bridge.sealKeyFault, null, "runtime fault clears on recovery")
+  assert.equal(countLines("Dialog text sealing recovered"), recoveredBefore + 1, "one recovery log line emitted")
   bridge.noteDialogAnswer({ aid: "d5-1", dialogId: ev2.dialogId, action: "submit", value: "ok" })
   assert.equal(await p2, "ok")
 })
 
-test("D-5：密封应答解不开时计入 seal 失败面（拒绝口径不变：bad_args、对话框仍可答）", async () => {
+test("D-5: undecryptable sealed answer increments seal failure count (reject contract unchanged: bad_args, dialog stays answerable)", async () => {
   const { bridge, sent, roomId } = sealBridge()
   const entry = bridge.ensureRoomKey(roomId)
   const p = bridge.beginDialog("input", ["Say", ""], () => {})
   const id = eventsOf(sent, "dialog_open")[0].event.dialogId
   const before = bridge.sealFailures
-  // 用另一把 RCK 封的应答：本房钥解不开（等同钥不对/已轮换的现场形态）。
+  // Answer sealed under a different RCK: room key cannot open it (simulates wrong/rotated key).
   const foreign = ext.encryptTextCt(crypto.randomBytes(32), "nope")
   bridge.noteDialogAnswer({ aid: "d5-2", dialogId: id, action: "submit", valueEnc: { enc: 1, ct: foreign } })
-  assert.equal(bridge.sealFailures, before + 1, "解不开的密封应答应计入失败面")
+  assert.equal(bridge.sealFailures, before + 1, "undecryptable sealed answer should count as a seal failure")
   const results = sent.filter((f) => f.type === "dialog_answer_result")
   assert.equal(results.at(-1).ok, false)
   assert.equal(results.at(-1).code, "bad_args")
-  // 对话框仍可答：再用本房钥正确应答应成功。
+  // Dialog remains answerable: answering with the room key succeeds.
   bridge.noteDialogAnswer({ aid: "d5-3", dialogId: id, action: "submit", valueEnc: { enc: 1, ct: ext.encryptTextCt(entry.rck, "yes") } })
   assert.equal(await p, "yes")
 })

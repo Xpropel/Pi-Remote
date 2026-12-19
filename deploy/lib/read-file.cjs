@@ -1,9 +1,9 @@
 /**
- * 设备级只读文件读取（与 extension/src/diag.ts 的 readFileInRoot 同契约）。
- * 供 deploy/attach.cjs 在归档/未载入会话或无活跃扩展房间时响应 get_file 命令：
- *   - 严格路径监狱：相对/绝对路径和符号链接都不能逃出允许的 root
- *   - 相对路径 ENOENT 时在 root 内做有界后缀反查，并在回包附带 resolvedPath
- *   - 文本最多 5 MB（UTF-8 边界安全截断），图片最多 5 MB（base64），拒绝目录与二进制
+ * Device-level read-only file access (same contract as `readFileInRoot` in `extension/src/diag.ts`).
+ * Used by `deploy/attach.cjs` to handle `get_file` for archived/unloaded sessions or when no active extension room exists:
+ *   - Strict path jail: relative/absolute paths and symlinks cannot escape the allowed root
+ *   - On ENOENT for relative paths, runs a bounded suffix lookup inside root and includes `resolvedPath` in the response
+ *   - Text up to 5 MB (UTF-8 boundary-safe truncation), images up to 5 MB (base64); rejects directories and binary files
  */
 "use strict";
 
@@ -78,10 +78,10 @@ function mimeForFile(name) {
 
 function fileAccessError(e) {
   const c = e && e.code;
-  if (c === "ENOENT" || c === "ENOTDIR") return new FileReadError("not_found", "找不到这个文件");
-  if (c === "EACCES" || c === "EPERM") return new FileReadError("unsupported", "没有权限读取这个文件");
-  if (c === "ELOOP") return new FileReadError("unsupported", "符号链接循环，无法读取这个文件");
-  return new FileReadError("internal", "读取文件失败：" + String((e && e.message) || e));
+  if (c === "ENOENT" || c === "ENOTDIR") return new FileReadError("not_found", "File not found");
+  if (c === "EACCES" || c === "EPERM") return new FileReadError("unsupported", "Permission denied when reading this file");
+  if (c === "ELOOP") return new FileReadError("unsupported", "Symlink loop; unable to read this file");
+  return new FileReadError("internal", "Failed to read file: " + String((e && e.message) || e));
 }
 
 function findFileBySuffixInRoot(rootReal, requested, platform) {
@@ -154,11 +154,11 @@ function resolveRootReal(wantRoot, platform) {
 }
 
 function resolveFileInRoot(root, requested, platform = process.platform) {
-  if (typeof requested !== "string" || !requested.trim()) throw new FileReadError("bad_args", "get_file 需要 path");
-  if (requested.indexOf("\0") >= 0) throw new FileReadError("bad_args", "path 含非法字符");
-  if (requested.length > 4096) throw new FileReadError("bad_args", "path 过长");
+  if (typeof requested !== "string" || !requested.trim()) throw new FileReadError("bad_args", "get_file requires path");
+  if (requested.indexOf("\0") >= 0) throw new FileReadError("bad_args", "path contains invalid characters");
+  if (requested.length > 4096) throw new FileReadError("bad_args", "path is too long");
   const wantRoot = String(root || "");
-  if (!wantRoot.trim()) throw new FileReadError("not_ready", "当前会话没有 cwd，无法限定文件范围");
+  if (!wantRoot.trim()) throw new FileReadError("not_ready", "Current session has no cwd; cannot restrict file scope");
   const rootReal = resolveRootReal(wantRoot, platform);
   const pa = pathApiFor(platform);
   const candidate = pa.isAbsolute(requested) ? pa.resolve(requested) : pa.resolve(rootReal, requested);
@@ -167,14 +167,14 @@ function resolveFileInRoot(root, requested, platform = process.platform) {
   try {
     real = fs.realpathSync(candidate);
   } catch (e) {
-    if (!lexicalInside) throw new FileReadError("cwd_not_allowed", "路径越界：只能读取当前会话目录内的文件");
+    if (!lexicalInside) throw new FileReadError("cwd_not_allowed", "Path out of bounds: only files inside the current session directory can be read");
     if (e && e.code === "ENOENT" && !pa.isAbsolute(requested)) {
       const found = findFileBySuffixInRoot(rootReal, requested, platform);
       if (found) return found;
     }
     throw fileAccessError(e);
   }
-  if (!pathWithin(rootReal, real, platform)) throw new FileReadError("cwd_not_allowed", "路径越界：符号链接指向当前会话目录之外");
+  if (!pathWithin(rootReal, real, platform)) throw new FileReadError("cwd_not_allowed", "Path out of bounds: symlink points outside the current session directory");
   return real;
 }
 
@@ -224,14 +224,14 @@ function readFileInRoot(root, requested, platform = process.platform) {
   }
   try {
     const st = fs.fstatSync(fd);
-    if (!st.isFile()) throw new FileReadError("unsupported", "只能读取普通文件（目录、管道、设备文件不支持）");
+    if (!st.isFile()) throw new FileReadError("unsupported", "Only regular files can be read (directories, pipes, and device files are not supported)");
     const size = Number(st.size);
-    if (!Number.isFinite(size) || size < 0) throw new FileReadError("internal", "文件大小读不出来");
+    if (!Number.isFinite(size) || size < 0) throw new FileReadError("internal", "Unable to determine file size");
     const name = path.basename(real);
     const info = mimeForFile(name);
     if (info.kind === "image") {
       if (size > FILE_MAX_BYTES) {
-        throw new FileReadError("payload_too_large", `图片过大（${size} 字节，上限 ${FILE_MAX_BYTES} 字节），不返回截断的图片`);
+        throw new FileReadError("payload_too_large", `Image is too large (${size} bytes, limit ${FILE_MAX_BYTES} bytes); refusing to return a truncated image`);
       }
       const buf = readFdBytes(fd, size);
       return {
@@ -245,10 +245,10 @@ function readFileInRoot(root, requested, platform = process.platform) {
       };
     }
     const buf = readFdBytes(fd, Math.min(size, FILE_MAX_BYTES));
-    if (buf.includes(0)) throw new FileReadError("unsupported", "二进制文件不支持预览（只支持 UTF-8 文本与 png/jpeg/gif/webp 图片）");
+    if (buf.includes(0)) throw new FileReadError("unsupported", "Binary files cannot be previewed (only UTF-8 text and png/jpeg/gif/webp images are supported)");
     const truncated = size > buf.length;
     const data = decodeUtf8Prefix(buf, truncated);
-    if (data == null) throw new FileReadError("unsupported", "不是 UTF-8 文本文件，二进制不支持预览");
+    if (data == null) throw new FileReadError("unsupported", "Not a UTF-8 text file; binary preview is not supported");
     return {
       name,
       mimeType: info.mimeType,

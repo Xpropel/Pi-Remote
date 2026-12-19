@@ -7,30 +7,30 @@ import { subId } from "./util"
 
 export interface UserMessageProps extends ComponentPropsWithoutRef<"div"> {
   /**
-   * card：白卡 + 1px 描边 + 极轻投影（#3 #6 #7 #9 #14 #15 #21 #25 #27 #28）；
-   * bubble：无描边、只靠柔和投影浮在底色上（#1 吸顶气泡与 "Can we fix it?"；plan 里叫 gray-bubble）。
+   * card: white card + 1px border + faint shadow (#3 #6 #7 #9 #14 #15 #21 #25 #27 #28);
+   * bubble: borderless, floating on a soft shadow (#1 sticky bubble and "Can we fix it?"; called gray-bubble in the plan).
    */
   variant?: "card" | "bubble"
-  /** stretch：撑满列宽（agent 对话）；right：按内容收缩并靠右（ch5 Projects #23 #24） */
+  /** stretch: fill column width (agent chat); right: shrink to content and align right (ch5 Projects #23 #24) */
   align?: "stretch" | "right"
-  /** 末行右端的撤销图标 undo-2（#1 #4 #5 #28） */
+  /** Undo icon (undo-2) at the right end of the last line (#1 #4 #5 #28) */
   undo?: boolean
   onUndo?: () => void
-  /** 单行紧凑：超出截断（#7 "Record a demo"、#9 单行消息） */
+  /** Compact single line: truncate overflow (#7 "Record a demo", #9 single-line message) */
   compact?: boolean
-  /** 卡底约 24px 渐隐截断（#4）。卡高由屏幕给（style.height / className） */
+  /** Fade-out truncation over bottom ~24px (#4). Card height comes from screen (style.height / className) */
   fade?: boolean
-  /** 吸顶（#1 #5 #28 首条消息）：true = top 0，数字 = top 偏移（CSS px） */
+  /** Sticky top (#1 #5 #28 first message): true = top 0, number = top offset (CSS px) */
   sticky?: boolean | number
-  /** 静态复现撤销图标的悬停/按下态 */
+  /** Statically reproduce hover/pressed state on the undo icon */
   forced?: Forced
-  /** bubble 外再加一圈 1px --cw-divider-soft 细边（Projects #23 #24，kit-requests ch5 #12）；card 自带描边，不受影响 */
+  /** Adds an extra 1px --cw-divider-soft ring around bubble (Projects #23 #24, kit-requests ch5 #12); card already has a border so unaffected */
   outline?: boolean
 }
 
 /**
- * 用户消息。children 是消息内容（ch5 可在里面放 ImageAttachment / QuoteChip）。
- * 撤销按钮的 data-cw-id = 根节点 data-cw-id + "-undo"。
+ * User message. children hold message content (ch5 may place ImageAttachment / QuoteChip inside).
+ * Undo button data-cw-id = root data-cw-id + "-undo".
  */
 export function UserMessage({
   variant = "card",
@@ -54,7 +54,7 @@ export function UserMessage({
       className={cn(
         STREAM_TEXT,
         STREAM_FG,
-        // 最小高 38 + 内容竖直居中（base 比对 #1：单行气泡 "Can we fix it?" 高 38、文字上距 8.5；两行吸顶气泡 54 = 42 + 6×2）
+        // Min height 38 + vertical center (base compare #1: single-line "Can we fix it?" is 38 tall with 8.5 top padding; two-line sticky bubble is 54 = 42 + 6*2)
         "relative my-(--cw-space-4) flex min-h-[38px] flex-col justify-center rounded-(--cw-radius-bubble) bg-(--cw-user-bubble)",
         variant === "card"
           ? "border border-(--cw-border) shadow-(--cw-shadow-composer)"

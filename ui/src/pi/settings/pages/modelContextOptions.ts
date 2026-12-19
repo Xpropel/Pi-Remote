@@ -6,12 +6,13 @@
  *      (provider, id), exact id across official providers, or normalized base model id.
  *   2. Curated official model-family caps (fallback when Pi's catalog is unavailable or a proxy
  *      alias / brand-new model ID is not yet in the host's bundled catalog).
- *   3. Custom mode: when no official spec matches, offers clean common presets PLUS a "自定义…"
+ *   3. Custom mode: when no official spec matches, offers clean common presets PLUS a "Custom..."
  *      option that reveals manual numeric entry.
  *
  * Pure TypeScript module (zero React / DOM imports) so Node tests load it directly.
  */
 
+import { t, tpl } from "../../../i18n/index.ts"
 export interface CatalogModelSpec {
   provider: string
   id: string
@@ -315,7 +316,7 @@ export function resolveModelContextOptions(input: {
 }): ModelTokenOptionPlan {
   const { modelId, providerId, catalogModels, currentValue } = input
   const spec = matchOfficialSpec(modelId, providerId, catalogModels)
-  const options: TokenPresetOption[] = [{ value: "", label: "跟随默认" }]
+  const options: TokenPresetOption[] = [{ value: "", label: t("Use default") }]
 
   if (spec && spec.contextMax != null) {
     const { steps, maxToken } = dedupeNearSteps(spec.contextVariants, STANDARD_CONTEXT_LADDER, spec.contextMax, currentValue)
@@ -323,14 +324,14 @@ export function resolveModelContextOptions(input: {
       const short = formatTokenPresetLabel(tokens)
       options.push({
         value: String(tokens),
-        label: tokens === maxToken ? `${short}（官方上限）` : short,
+        label: tokens === maxToken ? tpl`${short} (official max)` : short,
         tokens,
       })
     }
     if (typeof currentValue === "number" && currentValue > 0 && !options.some((o) => o.tokens === currentValue)) {
       options.push({
         value: String(currentValue),
-        label: `${formatTokenPresetLabel(currentValue)}（当前值）`,
+        label: tpl`${formatTokenPresetLabel(currentValue)} (current)`,
         tokens: currentValue,
       })
     }
@@ -350,7 +351,7 @@ export function resolveModelContextOptions(input: {
       tokens,
     })
   }
-  options.push({ value: CUSTOM_TOKEN_SENTINEL, label: "自定义…" })
+  options.push({ value: CUSTOM_TOKEN_SENTINEL, label: t("Custom…") })
   return {
     source: "custom",
     officialMax: null,
@@ -372,7 +373,7 @@ export function resolveModelOutputOptions(input: {
 }): ModelTokenOptionPlan {
   const { modelId, providerId, catalogModels, currentValue } = input
   const spec = matchOfficialSpec(modelId, providerId, catalogModels)
-  const options: TokenPresetOption[] = [{ value: "", label: "跟随默认" }]
+  const options: TokenPresetOption[] = [{ value: "", label: t("Use default") }]
 
   if (spec && spec.outputMax != null) {
     const { steps, maxToken } = dedupeNearSteps([spec.outputMax], STANDARD_OUTPUT_LADDER, spec.outputMax, currentValue)
@@ -380,14 +381,14 @@ export function resolveModelOutputOptions(input: {
       const short = formatTokenPresetLabel(tokens)
       options.push({
         value: String(tokens),
-        label: tokens === maxToken ? `${short}（官方上限）` : short,
+        label: tokens === maxToken ? tpl`${short} (official max)` : short,
         tokens,
       })
     }
     if (typeof currentValue === "number" && currentValue > 0 && !options.some((o) => o.tokens === currentValue)) {
       options.push({
         value: String(currentValue),
-        label: `${formatTokenPresetLabel(currentValue)}（当前值）`,
+        label: tpl`${formatTokenPresetLabel(currentValue)} (current)`,
         tokens: currentValue,
       })
     }
@@ -407,7 +408,7 @@ export function resolveModelOutputOptions(input: {
       tokens,
     })
   }
-  options.push({ value: CUSTOM_TOKEN_SENTINEL, label: "自定义…" })
+  options.push({ value: CUSTOM_TOKEN_SENTINEL, label: t("Custom…") })
   return {
     source: "custom",
     officialMax: null,

@@ -489,7 +489,7 @@ function attachCardMeta(
   }
 }
 
-const APPROVAL_TITLE_RE = /^(?:Allow\s+\S+(?:\s+outside the workspace)?\?|允许(?:向工作区外)?执行\s+\S+？)/i
+const APPROVAL_TITLE_RE = /^Allow\s+\S+(?:\s+outside the workspace)?\?/i
 
 function isAskUserToolName(raw: string | null | undefined): boolean {
   const s = (raw || "").trim().toLowerCase()

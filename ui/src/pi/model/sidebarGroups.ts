@@ -1,32 +1,33 @@
 /**
- * 侧栏分组（design §1.2、§3.3 session-list、§10；v1.2 D-07 / M-08，v1.3 R2-M-09）。产品的分组逻辑只有这一份：
- * P3 起 adapters.ts 的 piSessionGroups 在两者重叠处委托给这里。纯函数，node --test 直接加载。
+ * Sidebar grouping (design §1.2, §3.3 session-list, §10; v1.2 D-07 / M-08, v1.3 R2-M-09). Single source of truth for product grouping:
+ * since P3, piSessionGroups in adapters.ts delegates here where they overlap. Pure functions loaded directly by node --test.
  */
 import { attentionForRoom, type AttentionItem } from "../../relay/attention.ts"
 import { baseName, pathKeyOf, type Device, type ListedSession } from "../../relay/devices.ts"
 import { rowMarkerOf, type PiRowMarkerKind } from "./rowMarker.ts"
+import { t, tpl } from "../../i18n/index.ts"
 
 export type PiGrouping = "device" | "flat"
 
-/** 侧栏要的会话：ListedSession 加上所属设备（容器按设备拼好传进来）。 */
+/** Session needed by sidebar: ListedSession plus owning device (assembled per device by container). */
 export type PiSidebarSession = Pick<ListedSession, "id" | "title" | "cwd" | "online" | "busy" | "updatedAt" | "openable"> & {
   deviceId: string
 }
-/** 设备按显示顺序传入（容器先用 sortShellDevices 排好）。 */
+/** Devices passed in display order (sorted beforehand by sortShellDevices in container). */
 export type PiSidebarDevice = Pick<Device, "id" | "name" | "online" | "projects" | "platform">
 
-/** 一行会话；字段名与 components/pi/shared/types.ts 的 PiSessionRowData 对齐（time 由容器用 piRelativeTime(at, now) 填）。 */
+/** One session row; field names align with PiSessionRowData in components/pi/shared/types.ts (time filled by container via piRelativeTime(at, now)). */
 export type PiSidebarRow = {
   id: string
   title: string
   marker: PiRowMarkerKind
-  /** 行尾时间的原始时间戳；没有（0 / 缺失）就不带，行尾不显示时间（§1.9） */
+  /** Raw timestamp for trailing time; omitted when absent (0 / missing) so trailing time is hidden (§1.9) */
   at?: number
   deviceId?: string
   dimmed?: boolean
   subtitle?: string
   trailingText?: string
-  /** 行尾文字的语气（P9 A，D1）：attention = 用 --cw-pi-attention 上色（「等你回答」）。 */
+  /** Tone of trailing text (P9 A, D1): attention = colored with --cw-pi-attention ("Needs reply"). */
   trailingTone?: "attention"
   platform?: string
 }
@@ -45,22 +46,22 @@ export type PiSidebarGroup = {
 }
 
 export type PiSidebarModel = {
-  /** 需要处理组的行（放在最上面，两种模式都有） */
+  /** Needs-attention group rows (placed at top in both modes) */
   attentionRows: PiSidebarRow[]
   groups: PiSidebarGroup[]
-  /** flat 模式超过上限被截掉了：末尾灰字"只列出最近 200 个会话" */
+  /** flat mode truncated past cap: trailing gray note "Showing latest 200 sessions" */
   truncated: boolean
 }
 
 export type PiSidebarOptions = {
-  /** 设备筛选（设备 id）；null = 全部设备 */
+  /** Device filter (device id); null = all devices */
   filter?: string | null
   grouping?: PiGrouping
-  /** 已展开"更多 N"的组 key（`${deviceId}:${cwd}`）；flat 模式忽略 */
+  /** Group keys expanded past "More N" (`${deviceId}:${cwd}`); ignored in flat mode */
   expanded?: readonly string[]
-  /** device 模式每组露几行（默认 5） */
+  /** Visible rows per group in device mode (default 5) */
   maxRows?: number
-  /** flat 模式的上限（默认 200） */
+  /** Row cap in flat mode (default 200) */
   limit?: number
 }
 
@@ -69,8 +70,8 @@ export const PI_GROUP_ROWS = 5
 export const PI_FLAT_LIMIT = 200
 
 /**
- * device 模式的组头文字（v1.3 R2-M-09：去掉 grouping 参数）："设备名/目录名"；只有一台设备或已筛选到一台时只写目录名。
- * flat 模式的行副标题直接复用它。目录名取不到时：短写返回 null，长写只写设备名。
+ * Group header text in device mode (v1.3 R2-M-09: removed grouping param): "Device/Dir"; Dir only when single device or filtered to one.
+ * Reused directly as row subtitle in flat mode. When dir name is missing: short form returns null, long form returns device name only.
  */
 export function groupHeaderOf(deviceCount: number, filter: string | null | undefined, device: Pick<Device, "name">, cwd: string): string | null {
   const dir = cwd ? baseName(cwd) : ""
@@ -79,17 +80,17 @@ export function groupHeaderOf(deviceCount: number, filter: string | null | undef
   return dir ? `${device.name}/${dir}` : device.name
 }
 
-/** 组 key：与 usePiUiState 里存的 expanded 同一写法 */
+/** Group key: same format as expanded stored in usePiUiState */
 export function sidebarGroupKey(deviceId: string, cwd: string): string {
   return `${deviceId}:${cwd}`
 }
 
 /**
- * 等你回答的行尾文案（P9 A，D1）：默认「等你回答」；这条 waiting 的网页不能直接答
- * （只能回电脑上答）时写「等你在电脑上回答」。
+ * Trailing copy for waiting-for-reply rows (P9 A, D1): defaults to "Needs reply"; when this waiting item cannot be answered on web
+ * (desktop only), shows "Reply on computer".
  */
 export function waitingTrailingText(answerable: boolean | undefined): string {
-  return answerable === false ? "等你在电脑上回答" : "等你回答"
+  return answerable === false ? t("Waiting for your reply on the computer") : t("Waiting for your response")
 }
 
 function rowOf(session: PiSidebarSession, device: PiSidebarDevice, attention: readonly AttentionItem[]): PiSidebarRow {
@@ -104,20 +105,20 @@ function rowOf(session: PiSidebarSession, device: PiSidebarDevice, attention: re
     row.trailingText = waitingTrailingText(item.answerable)
     row.trailingTone = "attention"
   } else if (item?.kind === "error") {
-    // 设计 D §2.4 第二层：waiting 之外，error 行的行尾时间位也让位给状态词；完整时间进悬停气泡
-    row.trailingText = "出错了"
+    // Design D §2.4 tier 2: besides waiting, error rows also yield trailing time slot to status word; full timestamp goes in hover tooltip
+    row.trailingText = t("Something went wrong")
   }
   if (session.updatedAt > 0) row.at = session.updatedAt
   if (!device.online) row.dimmed = true
   return row
 }
 
-/** 需要处理组：每条注意力一行；waiting 行尾「等你回答」/「等你在电脑上回答」，设备掉线行尾"未连接"。 */
+/** Needs-attention group: one row per attention item; waiting shows "Needs reply" / "Reply on computer", disconnected device shows "Disconnected". */
 function attentionRowsOf(attention: readonly AttentionItem[], devices: readonly PiSidebarDevice[]): PiSidebarRow[] {
   return attention.map((item) => {
     if (item.kind === "device-offline") {
       const device = devices.find((x) => x.id === item.deviceId)
-      const row: PiSidebarRow = { id: item.key, title: item.title, marker: "idle", trailingText: "未连接" }
+      const row: PiSidebarRow = { id: item.key, title: item.title, marker: "idle", trailingText: t("Not connected") }
       if (device?.platform) row.platform = device.platform
       if (item.deviceId) row.deviceId = item.deviceId
       return row
@@ -128,8 +129,8 @@ function attentionRowsOf(attention: readonly AttentionItem[], devices: readonly 
       row.trailingText = waitingTrailingText(item.answerable)
       row.trailingTone = "attention"
     } else if (item.kind === "error") {
-      // 设计 D §2.4 第二层：error 行的行尾时间位让位给状态词；完整时间进悬停气泡
-      row.trailingText = "出错了"
+      // Design D §2.4 tier 2: error rows also yield trailing time slot to status word; full timestamp goes in hover tooltip
+      row.trailingText = t("Something went wrong")
     }
     if (item.at > 0) row.at = item.at
     if (item.deviceId) row.deviceId = item.deviceId
@@ -138,8 +139,8 @@ function attentionRowsOf(attention: readonly AttentionItem[], devices: readonly 
 }
 
 /**
- * 收起的组露哪些行：前 maxRows 行，加上排在后面的待处理行（等你回答 / 出错，同组自动展开的口径），保持原顺序；
- * 其余进「更多 N」。否则待处理行落在第 maxRows 行之后时，组自动展开了也看不到它。
+ * Rows shown in a collapsed group: first maxRows rows, plus trailing pending rows (needs reply / error, matching auto-expand rules) in original order;
+ * remainder goes into "More N". Otherwise a pending row past maxRows would stay hidden even after auto-expanding.
  */
 export function cappedGroupRows<T extends { id: string }>(sorted: readonly T[], maxRows: number, attention: readonly AttentionItem[]): T[] {
   if (sorted.length <= maxRows) return [...sorted]
@@ -151,13 +152,13 @@ export function cappedGroupRows<T extends { id: string }>(sorted: readonly T[], 
 }
 
 /**
- * 会话 → 侧栏模型。
- * - device：按（设备, cwd）分组，设备照传入顺序、目录照 projects 顺序（会话里多出来的目录接在后面）；
- *   组内在线在前、再按 updatedAt 新到旧；每组露 maxRows 行（排在后面的待处理行也露，见 cappedGroupRows）+ more；
- *   expanded 里的组出全部行（末行由 PiSidebar 渲染"收起"）；
- *   没有会话的目录是文件夹行；设备离线整组 offline、行 dimmed。
- * - flat：一个按 updatedAt 倒序的列表，不折叠、不出文件夹行，上限 limit；行带 subtitle（groupHeaderOf，离线接" · 未连接"）。
- * 设备不在 devices 里的会话不出现（没有设备就没有归属，不猜）。
+ * Sessions -> sidebar model.
+ * - device: grouped by (device, cwd), devices in input order, dirs in projects order (extra session dirs appended);
+ *   within each group online first then updatedAt desc; shows maxRows (plus trailing pending rows, see cappedGroupRows) + more;
+ *   groups in expanded show all rows (last row rendered as "Collapse" by PiSidebar);
+ *   empty dirs become folder rows; offline devices dim the whole group (offline, rows dimmed).
+ * - flat: single list sorted by updatedAt desc, no folding, no folder rows, capped at limit; rows carry subtitle (groupHeaderOf, appending " · Disconnected" when offline).
+ * Sessions whose device is not in devices are omitted (no device means no owner; never guess).
  */
 export function sidebarGroups(
   sessions: readonly PiSidebarSession[],
@@ -179,17 +180,17 @@ export function sidebarGroups(
     const rows = all.slice(0, limit).map(({ session, device }) => {
       const row = rowOf(session, device, attention)
       const where = groupHeaderOf(shown.length, filter, device, session.cwd)
-      if (where) row.subtitle = device.online ? where : `${where} · 未连接`
+      if (where) row.subtitle = device.online ? where : tpl`${where} · Disconnected`
       return row
     })
     const groups: PiSidebarGroup[] = rows.length ? [{ key: PI_FLAT_GROUP_KEY, label: "", deviceId: filter ?? "", cwd: "", rows, flat: true }] : []
     return { attentionRows, groups, truncated: all.length > limit }
   }
 
-  // 长会话列表（R4 性能）：只扫一遍把 session 按 device+cwd 分桶，并且按出现顺序记下「不在 projects 里的 cwd」，
-  // 之后按设备/目录顺序组装。原实现是 设备×目录×会话 的重复 filter（2000 会话 / 20 设备≈9.5ms，展开≈18.6ms），
-  // 这里是 O(sessions + groups)。
-  // 同一目录的不同写法（D:/x、D:\x、d:\x）按设备平台归成一组（pathKeyOf），组的 cwd / key 用白名单里的写法，不在白名单时用最先出现的写法。
+  // Large session lists (R4 perf): bucket sessions by device+cwd in one pass and record "cwds not in projects" in appearance order,
+  // then assemble in device/dir order. Previously repeated filter over device*dir*sessions (2000 sessions / 20 devices ≈ 9.5ms, expand ≈ 18.6ms);
+  // now O(sessions + groups).
+  // Different spellings of the same dir (D:/x, D:\x, d:\x) merge by device platform (pathKeyOf); group cwd / key use allowlisted spelling, or first seen if absent.
   const platformOf = new Map(devices.map((device) => [device.id, device.platform]))
   const folderOf = (deviceId: string, cwd: string) => `${deviceId}\u0000${pathKeyOf(cwd, platformOf.get(deviceId))}`
   const byKey = new Map<string, PiSidebarSession[]>()

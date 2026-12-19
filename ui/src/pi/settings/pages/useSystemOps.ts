@@ -39,6 +39,7 @@ import {
   type RoomBusyLike,
   type SystemOpsDiag,
 } from "./systemOpsLogic.ts"
+import { t } from "../../../i18n/index.ts"
 
 export interface SystemOpsRelayLike {
   roomId?: string | null
@@ -108,7 +109,7 @@ export function useSystemOps(relay: SystemOpsRelayLike, device: SystemOpsDeviceL
         setUpdateCheckError(null)
       } else {
         setUpdate(null)
-        setUpdateCheckError("设备没有返回版本信息")
+        setUpdateCheckError(t("Device did not return version information"))
       }
     } catch (error) {
       if (!aliveRef.current) return
@@ -148,7 +149,7 @@ export function useSystemOps(relay: SystemOpsRelayLike, device: SystemOpsDeviceL
       }
       if (initial) {
         setLoadPhase("error")
-        setLoadError(diagResult.status === "rejected" ? hostDiagErrorText(diagResult.reason) : "没有可展示的设备数据")
+        setLoadError(diagResult.status === "rejected" ? hostDiagErrorText(diagResult.reason) : t("No device data to display"))
       }
     },
     [runCommand, fetchUpdate],

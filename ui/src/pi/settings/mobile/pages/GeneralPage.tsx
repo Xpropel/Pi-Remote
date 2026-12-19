@@ -1,14 +1,14 @@
 /**
- * 手机端设置 · 通用（桌面定稿第 3 节的移动压缩版）。
+ * Mobile settings · General (compact mobile version of desktop section 3).
  *
- * 口径与桌面 GeneralPage 一致：
- *   ○ 本机项即时写 pi_remote_pi_settings_v2（打开时进入 / 常驻搜索 / 发送键 / 自动滚底 /
- *     自动归档 / 语音 / 听写键）；
- *   ● 插话投递 / 收尾投递 / 图片自动缩小：设备端 pi 设置，经 settings_set 写全局 settings.json；
- *     保存后需重启 pi 生效，成功提示带 reloadHint；不支持 / 离线时保持只读；
- *   ● 对话（提问 / 确认框转发 / 审批门）：与桌面同走 cShared 读写口径；
- *   ● 连接状态 / 服务器地址 / 连接诊断 / 重新配对：接真实 relay（重新配对接现有配对流程）。
- *   ◌ 本页无预留项。
+ * Contract matches desktop GeneralPage:
+ *   ○ Local items write immediately to pi_remote_pi_settings_v2 (open destination / persistent search / send key /
+ *     auto-scroll / auto-archive / voice / dictation key);
+ *   ● Steering / follow-up / auto-resize images: device-side pi settings written to global settings.json via settings_set;
+ *     requires pi restart (success notice includes reloadHint); stays read-only when unsupported/offline;
+ *   ● Conversation (ask_user / dialog forwarding / approval gate): shares cShared read/write contract with desktop;
+ *   ● Connection status / server URL / diagnostics / re-pair: backed by real relay (re-pair opens existing pairing flow).
+ *   ◌ No reserved items on this page.
  */
 import { useState } from "react"
 import { LANGUAGE_LABELS, SUPPORTED_LANGUAGES } from "../../../../i18n/locale.ts"
@@ -53,33 +53,34 @@ import {
   MobileSwitchRow,
   MobileValue,
 } from "../atoms.tsx"
+import { t, tpl } from "../../../../i18n/index.ts"
 
 const START_VIEW_OPTIONS = [
-  { value: "last", label: "上次会话" },
-  { value: "list", label: "会话列表" },
-  { value: "hub", label: "设备选择" },
+  { value: "last", label: t("Last session") },
+  { value: "list", label: t("Session list") },
+  { value: "hub", label: t("Devices") },
 ] as const satisfies readonly { value: SettingsStartView; label: string }[]
 
 const SEND_KEY_OPTIONS = [
-  { value: "enter", label: "Enter 发送" },
+  { value: "enter", label: t("Enter to send") },
   { value: "ctrl-enter", label: "Ctrl+Enter" },
 ] as const satisfies readonly { value: SettingsSendKey; label: string }[]
 
 const AUTO_ARCHIVE_OPTIONS = [
-  { value: "never", label: "不自动" },
-  { value: "7d", label: "7 天后" },
-  { value: "30d", label: "30 天后" },
+  { value: "never", label: t("Never") },
+  { value: "7d", label: t("After 7 days") },
+  { value: "30d", label: t("After 30 days") },
 ] as const
 
 const DELIVERY_OPTIONS = [
-  { value: "one-at-a-time", label: "逐条发送" },
-  { value: "all", label: "全部一起" },
+  { value: "one-at-a-time", label: t("Send one at a time") },
+  { value: "all", label: t("Send all together") },
 ] as const satisfies readonly { value: SettingsDeliveryMode; label: string }[]
 
 const APPROVAL_TIER_OPTIONS = [
-  { value: "high-risk", title: "只问高危操作" },
-  { value: "all-non-readonly", title: "所有非只读操作都问" },
-  { value: "list", title: "只问名单里的工具" },
+  { value: "high-risk", title: t("Ask only about high-risk actions") },
+  { value: "all-non-readonly", title: t("Ask about all non-read-only actions") },
+  { value: "list", title: t("Ask only about allowlisted tools") },
 ] as const satisfies readonly { value: PiApprovalGateTier; title: string }[]
 
 function serverAddress(relayUrl?: string): string {
@@ -114,12 +115,12 @@ export function GeneralPage() {
   const native = isNativeApp()
   const connected = relay.authed && relay.browserOnline
   const connectionText = connected
-    ? `已连接 · ${serverDisplayName(relay.serverName, hostname(relay.relayUrl))}`
+    ? tpl`Connected · ${serverDisplayName(relay.serverName, hostname(relay.relayUrl))}`
     : relay.browserOnline
-      ? "未连接"
+      ? t("Not connected")
       : native
-        ? "网络已断开"
-        : "浏览器离线"
+        ? t("Network offline")
+        : t("Browser offline")
   const dictationKeys = prefs.dictationShortcut.split(/\s+\+\s+/).filter(Boolean)
   const writeHint = readOnlyHintOf(settingsDoc, writer)
   const writeDisabled = !writer.canWrite || settingsDoc.phase !== "ready" || writer.saving !== null
@@ -136,7 +137,7 @@ export function GeneralPage() {
       if (settingsCommandsReady(relay) && relay.browserOnline) {
         await settingsRunCommand(relay, "get_host_diag")
         const ms = Math.max(1, Math.round((typeof performance !== "undefined" ? performance.now() : Date.now()) - started))
-        const text = `设备与中转连通 · ${ms} ms`
+        const text = tpl`Device and relay connected · ${ms} ms`
         setDiag({ phase: "ok", text })
         act.notify(text)
         return
@@ -146,63 +147,63 @@ export function GeneralPage() {
       const res = await fetch(probeUrl, { method: httpBase ? "GET" : "HEAD", cache: "no-store" })
       if (!res.ok) throw new Error(`HTTP ${res.status}`)
       const ms = Math.max(1, Math.round((typeof performance !== "undefined" ? performance.now() : Date.now()) - started))
-      const text = `中转服务器连通 · ${ms} ms`
+      const text = tpl`Relay server connected · ${ms} ms`
       setDiag({ phase: "ok", text })
       act.notify(text)
     } catch (error) {
       const msg = commandErrorText(error)
-      setDiag({ phase: "error", text: `诊断失败：${msg}` })
-      act.notify(`连接诊断失败：${msg}`, "bad")
+      setDiag({ phase: "error", text: tpl`Diagnostics failed: ${msg}` })
+      act.notify(tpl`Connection diagnostics failed: ${msg}`, "bad")
     }
   }
 
   return (
     <MobilePageBody page="general">
-      <MobileGroup label="启动与导航">
+      <MobileGroup label={t("Startup and navigation")}>
         <MobileField
-          title="打开时进入"
+          title={t("Open on launch")}
           value={prefs.startView}
           options={START_VIEW_OPTIONS}
           onChange={(value) => act.setPref("startView", value)}
         />
         {!native && (
           <MobileSwitchRow
-            title="侧边栏常驻搜索框"
+            title={t("Keep search box visible in sidebar")}
             checked={prefs.sidebarPersistentSearch}
             onChange={(checked) => act.setPref("sidebarPersistentSearch", checked)}
           />
         )}
         <MobileSelect
-          label="界面语言"
+          label={t("Interface language")}
           value={prefs.language}
           options={SUPPORTED_LANGUAGES.map((language) => ({ value: language, label: LANGUAGE_LABELS[language] }))}
           onChange={(value) => act.setPref("language", value)}
         />
       </MobileGroup>
 
-      <MobileGroup label="发送与会话">
+      <MobileGroup label={t("Sending and sessions")}>
         {!native && (
           <MobileField
-            title="发送消息"
+            title={t("Send messages")}
             value={prefs.sendKey}
             options={SEND_KEY_OPTIONS}
             onChange={(value) => act.setPref("sendKey", value)}
           />
         )}
         <MobileSwitchRow
-          title="生成时自动滚到底部"
+          title={t("Automatically scroll to bottom while generating")}
           checked={prefs.autoScroll}
           onChange={(checked) => act.setPref("autoScroll", checked)}
         />
         <MobileSelect
-          label="已完成会话自动归档"
+          label={t("Automatically archive completed sessions")}
           value={prefs.autoArchive}
           options={AUTO_ARCHIVE_OPTIONS}
           onChange={(value) => act.setPref("autoArchive", value)}
         />
         <MobileField
-          title="插话消息投递"
-          tooltip="模型生成期间发送新消息时的投递策略（逐条插入或合并发送）；写入设备 settings.json，重启 Pi 后生效。"
+          title={t("Steering message delivery")}
+          tooltip={t("Delivery strategy for new messages sent while the model is generating (insert one at a time or merge and send); written to the device's settings.json and takes effect after restarting Pi.")}
           value={steering ?? undefined}
           options={DELIVERY_OPTIONS}
           disabled={writeDisabled}
@@ -211,8 +212,8 @@ export function GeneralPage() {
           }}
         />
         <MobileField
-          title="收尾消息投递"
-          tooltip="模型本轮生成结束后排队消息的投递策略；写入设备 settings.json，重启 Pi 后生效。"
+          title={t("Follow-up message delivery")}
+          tooltip={t("Delivery strategy for queued messages after the model finishes generating this turn; written to the device's settings.json and takes effect after restarting Pi.")}
           value={followUp ?? undefined}
           options={DELIVERY_OPTIONS}
           disabled={writeDisabled}
@@ -221,8 +222,8 @@ export function GeneralPage() {
           }}
         />
         <MobileSwitchRow
-          title="发送图片前自动缩小"
-          tooltip="发送前将超尺寸图片等比压缩至 2000px 以内以降低上下文占用；写入设备 settings.json，重启 Pi 后生效。"
+          title={t("Automatically resize images before sending")}
+          tooltip={t("Before sending, proportionally compress oversized images to within 2000px to reduce context usage; written to the device's settings.json and takes effect after restarting Pi.")}
           checked={autoResize === true}
           disabled={writeDisabled || autoResize === null}
           onChange={(checked) => {
@@ -233,29 +234,29 @@ export function GeneralPage() {
       <MobileSettingsWriteNote feedback={writer.feedback} fallback={writeHint} />
 
       <MobileGroup
-        label="对话"
+        label={t("Conversation")}
         description={
           identityRequired
-            ? "这三项开关归设备所有。当前观看端没有可用的身份，读不到设备上的真实状态；本机保存的值不是设备状态，所以不在这里显示。"
+            ? t("These three toggles are device-owned. The current viewer has no available identity and cannot read the actual settings on the device. Values saved locally do not reflect the device's state, so they are not shown here.")
             : undefined
         }
       >
         {identityRequired ? (
           <MobileActionRow
-            title="启用观看端身份"
-            description="启用后，这里会显示并修改设备上的真实开关状态"
+            title={t("Enable viewer identity")}
+            description={t("When enabled, this will show and let you change the actual toggle states on the device")}
             onClick={() => setPage("devices")}
           />
         ) : null}
         <MobileRow
-          title="允许智能体向我提问"
-          tooltip="允许模型调用 ask_user 工具向当前网页发起单选、多选或填空提问。"
+          title={t("Allow the agent to ask me questions")}
+          tooltip={t("Allow the model to use the ask_user tool to ask the current webpage a single-choice, multiple-choice, or free-text question.")}
         >
           {identityRequired ? (
-            <MobileValue>需先启用身份</MobileValue>
+            <MobileValue>{t("Enable identity first")}</MobileValue>
           ) : (
             <MobileSwitch
-              label="允许智能体向我提问"
+              label={t("Allow the agent to ask me questions")}
               checked={conversation.askUser}
               disabled={switchesPending}
               onChange={(checked) => writeConversation({ askUser: checked })}
@@ -263,14 +264,14 @@ export function GeneralPage() {
           )}
         </MobileRow>
         <MobileRow
-          title={native ? "在手机上回答电脑上的确认框" : "在网页上回答电脑上的确认框"}
-          tooltip="将设备终端弹出的确认框转发到移动端作答；关闭后仅能在设备终端内确认。"
+          title={native ? t("Answer desktop prompts on this phone") : t("Answer confirmation prompts on your computer from the web")}
+          tooltip={t("Forward terminal confirmation prompts to mobile; when off, confirm directly on the host.")}
         >
           {identityRequired ? (
-            <MobileValue>需先启用身份</MobileValue>
+            <MobileValue>{t("Enable identity first")}</MobileValue>
           ) : (
             <MobileSwitch
-              label={native ? "在手机上回答电脑上的确认框" : "在网页上回答电脑上的确认框"}
+              label={native ? t("Answer desktop prompts on this phone") : t("Answer confirmation prompts on your computer from the web")}
               checked={conversation.dialogRemote}
               disabled={switchesPending}
               onChange={(checked) => writeConversation({ dialogRemote: checked })}
@@ -278,14 +279,14 @@ export function GeneralPage() {
           )}
         </MobileRow>
         <MobileRow
-          title="工具执行审批门"
-          tooltip="执行受控工具前先暂停并请求你的批准；与终端确认框转发相互独立。"
+          title={t("Tool execution approval gate")}
+          tooltip={t("Pause and request your approval before running controlled tools; this is independent of forwarding terminal confirmation dialogs.")}
         >
           {identityRequired ? (
-            <MobileValue>需先启用身份</MobileValue>
+            <MobileValue>{t("Enable identity first")}</MobileValue>
           ) : (
             <MobileSwitch
-              label="工具执行审批门"
+              label={t("Tool execution approval gate")}
               checked={conversation.approvalGate}
               disabled={switchesPending}
               onChange={(checked) => writeConversation({ approvalGate: checked })}
@@ -294,18 +295,18 @@ export function GeneralPage() {
         </MobileRow>
         {identityRequired ? (
           <MobileRow
-            title="审批门问哪些工具"
-            tooltip="选择「只问名单里的工具」时，具体工具名单由设备端扩展配置维护。"
+            title={t("Which tools should the approval gate ask about?")}
+            tooltip={t("When “Ask only about listed tools” is selected, the specific tool list is managed by the device-side extension configuration.")}
           >
-            <MobileValue>需先启用身份</MobileValue>
+            <MobileValue>{t("Enable identity first")}</MobileValue>
           </MobileRow>
         ) : (
           <MobileField
-            title="审批门问哪些工具"
-            tooltip="选择「只问名单里的工具」时，具体工具名单由设备端扩展配置维护。"
+            title={t("Which tools should the approval gate ask about?")}
+            tooltip={t("When “Ask only about listed tools” is selected, the specific tool list is managed by the device-side extension configuration.")}
           >
             <MobileOptionList
-              label="审批门问哪些工具"
+              label={t("Which tools should the approval gate ask about?")}
               disabled={switchesPending}
               value={conversation.approvalGateTier}
               options={APPROVAL_TIER_OPTIONS}
@@ -315,16 +316,16 @@ export function GeneralPage() {
         )}
       </MobileGroup>
 
-      <MobileGroup label="语音输入">
+      <MobileGroup label={t("Voice input")}>
         <MobileSwitchRow
-          title="语音转文字"
+          title={t("Speech-to-text")}
           checked={prefs.speechToText}
           onChange={(checked) => act.setPref("speechToText", checked)}
         />
         {!native && (
-          <MobileRow title="听写快捷键">
+          <MobileRow title={t("Dictation shortcut")}>
             <SettingsShortcutCapture
-              label="听写快捷键"
+              label={t("Dictation shortcut")}
               keys={dictationKeys}
               onChange={(keys) => act.setPref("dictationShortcut", keys.join(" + "))}
             />
@@ -333,27 +334,27 @@ export function GeneralPage() {
         <MobileSttSettingsRows />
       </MobileGroup>
 
-      <MobileGroup label="中转服务器">
-        <MobileRow title="连接状态">
+      <MobileGroup label={t("Relay server")}>
+        <MobileRow title={t("Connection status")}>
           <MobileStatusLine tone={connected ? "online" : "offline"}>{connectionText}</MobileStatusLine>
         </MobileRow>
-        <MobileReadOnlyRow title="服务器地址" value={serverAddress(relay.relayUrl)} />
+        <MobileReadOnlyRow title={t("Server address")} value={serverAddress(relay.relayUrl)} />
         <MobileActionBar
-          title="连接与配对"
+          title={t("Connection & pairing")}
           description={diag.text}
         >
           <MobileActionButton
-            title="连接诊断"
-            label={diag.phase === "probing" ? "检测中…" : diag.phase === "ok" ? "重新诊断" : "连接诊断"}
+            title={t("Connection diagnostics")}
+            label={diag.phase === "probing" ? t("Checking…") : diag.phase === "ok" ? t("Run diagnostics again") : t("Connection diagnostics")}
             disabled={diag.phase === "probing"}
             onClick={() => {
               void runDiag()
             }}
           />
-          <MobileActionButton title="重新配对" onClick={act.openPairing} />
+          <MobileActionButton title={t("Pair again")} onClick={act.openPairing} />
           <MobileActionButton
-            title="切换服务器"
-            label="切换服务器"
+            title={t("Switch server")}
+            label={t("Switch server")}
             onClick={() => {
               relay.logout()
             }}
@@ -395,8 +396,8 @@ function MobileGeneralRestartGroup({
     unsupportedReason: restart.target.reason,
   })
   const description = piUpdate.running
-    ? "正在更新 Pi，更新完成后会自动重启"
-    : banner.title !== "重启 Pi"
+    ? t("Updating Pi. It will restart automatically when the update is complete.")
+    : banner.title !== t("Restart Pi")
       ? `${banner.title} · ${banner.description}`
       : banner.description
   const barSummary =
@@ -408,28 +409,28 @@ function MobileGeneralRestartGroup({
 
   return (
     <>
-      <MobileGroup label="运行与重启">
+      <MobileGroup label={t("Run & restart")}>
         <MobileActionBar description={barSummary}>
           <MobileActionButton
-            title="更新 Pi"
-            label={updateRow.canUpdate ? updateRow.actionLabel : piUpdate.checking ? "检查中…" : piUpdate.running ? "更新中…" : "检查更新"}
+            title={t("Update Pi")}
+            label={updateRow.canUpdate ? updateRow.actionLabel : piUpdate.checking ? t("Checking…") : piUpdate.running ? t("Updating…") : t("Check for updates")}
             tone={updateRow.canUpdate ? "primary" : "default"}
             hint={updateRow.description}
             disabled={updateRow.disabled}
             onClick={() => piUpdate.triggerPrimaryAction(restart.running)}
           />
           <MobileActionButton
-            title="重启 Pi"
-            label={restart.running ? "重启中…" : banner.buttonLabel}
+            title={t("Restart Pi")}
+            label={restart.running ? t("Restarting…") : banner.buttonLabel}
             tone={restart.pendingRestart ? "primary" : "default"}
             hint={description}
             disabled={banner.buttonDisabled || piUpdate.running}
             onClick={restart.requestRestart}
           />
           <MobileActionButton
-            title="设备端更新与系统操作"
-            label="系统操作"
-            hint="查看 Pi / 扩展 / Attach 版本矩阵，或执行重启设备端、更新设备端组件"
+            title={t("Device updates and system operations")}
+            label={t("System operations")}
+            hint={t("View the Pi / extension / Attach version matrix, or restart the device-side service or update device-side components")}
             onClick={onOpenDevices}
           />
         </MobileActionBar>

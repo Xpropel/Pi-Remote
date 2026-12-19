@@ -1,13 +1,13 @@
 /**
- * 手机端设置 · 数据与隐私（移动压缩版）。
+ * Mobile settings - Data & Privacy (compact mobile layout).
  *
- *   ○ 隐私模式：本机偏好（prefs.privacyMode），只影响本机渲染层脱敏，不改设备数据；
- *   ● 匿名安装统计 / 禁止发送图片：经 settings_set 写全局 settings.json；
- *   ◐ 数据存放 / 删除会话时同步删记录：继续只读（写桥白名单没有对应键）；
- *   ○ 本机记录保留 / 导出 / 导入 / 清除本机缓存：浏览器侧实现，改完即存。
+ *   o Privacy mode: local pref (prefs.privacyMode), redacts only local render layer, never touches device data;
+ *   * Anonymous install telemetry / Block images: writes global settings.json via settings_set;
+ *   ~ Data location / Delete records with session: still read-only (not in write-bridge allowlist);
+ *   o Local history retention / Export / Import / Clear local cache: browser-side, saves immediately.
  *
- * 导出文件含本机设置、会话索引（只留 id / 标题 / 时间 / 设备 / 在线态）与当前已载入会话正文（如有）；
- * 导入只接受设置文件（信封或裸偏好），校验后合并。
+ * Export includes local settings, session index (id / title / time / device / online only), and currently loaded session body (if any);
+ * import accepts settings files only (envelope or bare prefs), validated then merged.
  */
 import { useRef, useState, type ChangeEvent } from "react"
 import { exportViewOf } from "@/pi/model/dialogsData"
@@ -38,6 +38,7 @@ import {
   MobileSegmented,
   MobileSwitchRow,
 } from "../atoms.tsx"
+import { t, tpl } from "../../../../i18n/index.ts"
 
 const RETENTION_OPTIONS = SETTINGS_RETENTION.map((value) => ({ value, label: SETTINGS_RETENTION_LABELS[value] })) as readonly {
   value: SettingsRetention
@@ -85,7 +86,7 @@ export function PrivacyPage() {
         sessionText = view.text
         sessionTruncated = view.truncated
       } catch {
-        // 会话正文导出失败不影响设置 + 会话索引导出；不把错误原文塞进界面。
+        // Session body export failure does not block settings + session index export; keep raw error text out of UI.
       }
     }
     const exported = buildDataExport({
@@ -98,13 +99,13 @@ export function PrivacyPage() {
     const ok = downloadTextFile(exported.fileName, exported.text, exported.mime)
     setExporting(false)
     if (!ok) {
-      act.notify("导出失败：浏览器不支持下载", "bad")
+      act.notify(t("Export failed: browser does not support downloads"), "bad")
       return
     }
     act.notify(
       sessionText
-        ? `已导出我的数据（${exported.sessionCount} 个会话）`
-        : `已导出设置与会话索引（${exported.sessionCount} 个会话，当前会话正文未导出）`,
+        ? tpl`My data exported (${exported.sessionCount} sessions)`
+        : tpl`Settings and session index exported (${exported.sessionCount} sessions; current session content not exported)`,
     )
   }
 
@@ -116,29 +117,29 @@ export function PrivacyPage() {
       (text) => {
         const parsed = parseSettingsImport(text)
         if (!parsed.ok) {
-          act.notify(`导入失败：${parsed.error}`, "bad")
+          act.notify(tpl`Import failed: ${parsed.error}`, "bad")
           return
         }
         act.mergePrefs(parsed.prefs)
         p.act.setPref("theme", parsed.prefs.appearanceTheme)
-        act.notify("已导入设置")
+        act.notify(t("Settings imported"))
       },
-      () => act.notify("导入失败：无法读取文件", "bad"),
+      () => act.notify(t("Import failed: could not read file"), "bad"),
     )
   }
 
   return (
     <MobilePageBody page="privacy">
-      <MobileGroup label="隐私">
+      <MobileGroup label={t("Privacy")}>
         <MobileSwitchRow
-          title="隐私模式"
-          tooltip="仅本机显示脱敏，不改设备数据；只模糊本机界面里的会话标题与摘要，也不同步到其它设备"
+          title={t("Privacy mode")}
+          tooltip={t("Redacts display on this device only; does not modify device data. Only blurs session titles and summaries in the local interface, and does not sync to other devices.")}
           checked={prefs.privacyMode}
           onChange={(checked) => act.setPref("privacyMode", checked)}
         />
         <MobileSwitchRow
-          title="匿名安装统计"
-          tooltip="pi 默认开启：匿名上报安装与更新统计，与会话内容无关"
+          title={t("Anonymous installation statistics")}
+          tooltip={t("Enabled by default in Pi: anonymously report installation and update statistics, unrelated to session content")}
           checked={telemetry === true}
           disabled={writeDisabled || telemetry === null}
           onChange={(checked) => {
@@ -146,7 +147,7 @@ export function PrivacyPage() {
           }}
         />
         <MobileSwitchRow
-          title="禁止发送图片"
+          title={t("Disallow image sending")}
           checked={blockImages === true}
           disabled={writeDisabled}
           onChange={(checked) => {
@@ -156,60 +157,58 @@ export function PrivacyPage() {
       </MobileGroup>
       <MobileSettingsWriteNote feedback={writer.feedback} fallback={writeHint} />
 
-      <MobileGroup label="数据存放" tooltip="Pi-Remote 仅把设备会话镜像到本浏览器，中转服务器不保存会话内容">
-        <MobileReadOnlyRow title="会话记录" value="所连设备本机" />
+      <MobileGroup label={t("Data storage")} tooltip={t("Pi-Remote only mirrors device sessions to this browser; the relay server does not store session content")}>
+        <MobileReadOnlyRow title={t("Session history")} value={t("On the connected device")} />
       </MobileGroup>
 
-      <MobileGroup label="保留">
+      <MobileGroup label={t("Retention")}>
         <div className="sm-pad">
           <div className="sm-field-title">
-            <SettingsHoverTitle tooltip="本机索引按此保留并立即生效；设备侧旧会话记录自动清理需扩展桥支持">
-              本机记录保留
-            </SettingsHoverTitle>
+            <SettingsHoverTitle tooltip={t("The local index is retained according to this setting, which takes effect immediately. Automatic cleanup of old session history on the device requires extension bridge support.")}>{t("Local history retention")}</SettingsHoverTitle>
           </div>
           <MobileSegmented
-            label="本机记录保留"
+            label={t("Local history retention")}
             value={prefs.retention}
             options={RETENTION_OPTIONS}
             onChange={(value) => act.setPref("retention", value)}
           />
         </div>
         <MobileSwitchRow
-          title="删除会话时同步删记录"
-          tooltip="开启时同时删除设备上的会话文件；关闭后仅在本机浏览器隐藏（防止同步回流）"
+          title={t("Also delete history when deleting a session")}
+          tooltip={t("When enabled, also delete session files on the device; when disabled, hide them only in this local browser (to prevent them from reappearing through sync)")}
           checked={prefs.syncDeleteSession}
           onChange={(checked) => act.setPref("syncDeleteSession", checked)}
         />
       </MobileGroup>
 
-      <MobileGroup label="我的数据">
+      <MobileGroup label={t("My data")}>
         <MobileActionBar
-          title="我的数据与本机缓存"
-          tooltip="导出含设置与会话索引，不含正文与路径；清除缓存不影响设备原始记录"
+          title={t("My data and local cache")}
+          tooltip={t("Exports include settings and the session index, but not content or paths; clearing the cache does not affect original records on the device")}
         >
           <MobileActionButton
-            title="导出我的数据"
-            label={exporting ? "导出中…" : undefined}
-            hint="打包设置、会话索引与当前会话为一个文件"
+            title={t("Export my data")}
+            label={exporting ? t("Exporting…") : undefined}
+            hint={t("Bundle settings, the session index, and the current session into one file")}
             disabled={exporting}
             onClick={() => {
               void exportData()
             }}
           />
           <MobileActionButton
-            title="导入设置"
-            hint="从文件导入设置与偏好"
+            title={t("Import settings")}
+            hint={t("Import settings and preferences from a file")}
             onClick={() => fileRef.current?.click()}
           />
           <MobileActionButton
-            title="清除本机缓存与索引"
-            label="清除缓存"
-            hint="不删除设备上的原始会话记录"
+            title={t("Clear local cache and index")}
+            label={t("Clear cache")}
+            hint={t("Does not delete original session history on the device")}
             tone="danger"
             onClick={() => {
               const cleared = clearCacheStorage(window.localStorage, window.sessionStorage)
               void clearBrowserCaches().then((browserCleared) => {
-                act.notify(cleared || browserCleared ? "已清除本机缓存与索引" : "本机缓存已经是空的")
+                act.notify(cleared || browserCleared ? t("Local cache and index cleared") : t("Local cache is already empty"))
               })
             }}
           />
@@ -221,7 +220,7 @@ export function PrivacyPage() {
         type="file"
         accept="application/json,.json"
         className="sm-visually-hidden"
-        aria-label="选择设置文件"
+        aria-label={t("Select settings file")}
         onChange={importFile}
       />
     </MobilePageBody>

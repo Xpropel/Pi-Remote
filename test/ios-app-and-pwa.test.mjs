@@ -408,8 +408,8 @@ test("iOS Dynamic Island ActivityKit plugin, WidgetKit extension, keyboard resum
     "utf8",
   );
   assert.match(notifPage, /PiLiveIslandPreview/);
-  assert.match(notifPage, /灵动岛 \/ 实时活动/);
-  assert.match(notifPage, /测试灵动岛/);
+  assert.match(notifPage, /Dynamic Island \/ Live Activities/);
+  assert.match(notifPage, /Test Dynamic Island/);
 
   // Reactive in-app live capsule store preserves 3-node task lines, progress, and readable Unicode card text
   // while keeping compact chip strictly ASCII English
@@ -423,10 +423,10 @@ test("iOS Dynamic Island ActivityKit plugin, WidgetKit extension, keyboard resum
 
     publishLiveCapsule({
       phase: "working",
-      chip: "Working 中文",
+      chip: "Working —✓",
       title: "Working · 1/3",
-      detail: "✓ 检查中继\n▸ 更新灵动岛卡片\n○ 真机验证",
-      taskLines: ["✓ 检查中继", "▸ 更新灵动岛卡片", "○ 真机验证"],
+      detail: "✓ Check relay\n▸ Update Dynamic Island card\n○ Verify on device",
+      taskLines: ["✓ Check relay", "▸ Update Dynamic Island card", "○ Verify on device"],
       progress: 45,
       taskCompleted: 1,
       taskTotal: 3,
@@ -437,7 +437,7 @@ test("iOS Dynamic Island ActivityKit plugin, WidgetKit extension, keyboard resum
     assert.equal(snap.phase, "working");
     assert.equal(snap.chip, "Working");
     assert.equal(snap.title, "Working · 1/3");
-    assert.deepEqual(snap.taskLines, ["✓ 检查中继", "▸ 更新灵动岛卡片", "○ 真机验证"]);
+    assert.deepEqual(snap.taskLines, ["✓ Check relay", "▸ Update Dynamic Island card", "○ Verify on device"]);
     assert.equal(snap.progress, 45);
     assert.equal(snap.taskCompleted, 1);
     assert.equal(snap.taskTotal, 3);

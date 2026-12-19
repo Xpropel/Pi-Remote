@@ -9,31 +9,32 @@ import type { CHostMessage } from "./types"
 import type { PiRemoteQueueItem, PiRemoteQueueState } from "@/components/pi/shared/types"
 import { scheduleDisplayText, scheduleSourceLabel, scheduleStatusLine, type ScheduleCreateInput, type ScheduleEntry } from "@/relay/schedule"
 import { C_ERROR, C_SECONDARY, rowText, TOUCH_44, type CVariant } from "./styles"
+import { translate as __piT, tpl } from "../../../i18n/index.ts"
 
 export interface PiQueuePanelProps extends Omit<ComponentProps<"div">, "children"> {
   variant: CVariant
-  /** remote_queue_state（网页发的，可编辑 / 取消 / 立即发送） */
+  /** `remote_queue_state` (sent from web; editable / cancellable / send now). */
   remote: PiRemoteQueueState
-  /** 本机终端的 queue_update（只读；元素是 AgentMessage） */
+  /** Local terminal `queue_update` (read-only; elements are AgentMessage). */
   host: { steering: CHostMessage[]; followUp: CHostMessage[] }
-  /** 相对时间基准（"40 秒前"） */
+  /** Relative time anchor (e.g. "40s ago"). */
   now: number
-  /** 作为 PiSheet 内容（手机）：不画卡 */
+  /** Rendered inside a PiSheet (phone): omit outer card chrome. */
   bare?: boolean
-  /** P4：true = 静态态；不传时取 PiStaticContext */
+  /** P4: true = static mode; defaults to PiStaticContext. */
   static?: boolean
-  /** P4 可交互：远程待发行的"立即发送 / 编辑 / 取消" */
+  /** P4 interactive: "Send now / Edit / Cancel" actions for remote pending rows. */
   onAction?: (id: string, action: PiQueueAction) => void
   /**
-   * P5（D-06，决定 5）：本页 outbox 段，排在最前（queueSectionsOf 的第一段）。title = "本页待发 · 等重连" / "本页待发"。
-   * 每行"取消"（正在发的置灰）；回放失败的行红字"发送失败"+"重试 · 取消"；unknown = 可能已送达。不给 = 不出这一段（画廊屏）。
+   * P5 (D-06, decision 5): local outbox section placed first (first section of `queueSectionsOf`), titled "Pending locally · waiting to reconnect" / "Pending locally".
+   * Each row has "Cancel" (disabled while sending); failed replays show red "Send failed" + "Retry · Cancel"; unknown = may already be delivered. Omitted = hide section (gallery).
    */
   outbox?: { title: string; items: PiQueueOutboxItem[] } | null
-  /** P5 可交互：outbox 行的"取消 / 重试"（按 cid） */
+  /** P5 interactive: outbox row "Cancel / Retry" actions (keyed by cid). */
   onOutboxAction?: (cid: string, action: "cancel" | "retry") => void
   /**
-   * P5：正在就地编辑的远程待发行（design states「编辑中」「冲突」）。loading = 被截断的条目先拉全文；
-   * conflict = 保存时扩展回 queue_conflict（这条刚在别处改过）：编辑稿保留，给「用我的 / 用新的」。note = 行内红字。
+   * P5: remote pending row currently being edited inline (design states "editing", "conflict"). `loading` = fetching full text for a truncated item;
+   * `conflict` = extension returned `queue_conflict` on save (modified elsewhere): keep draft and offer "Use mine / Use new". `note` = inline red error text.
    */
   editing?: { id: string; text: string; phase: "loading" | "ready" | "saving"; conflict?: boolean; note?: string | null } | null
   onEditChange?: (text: string) => void
@@ -41,28 +42,28 @@ export interface PiQueuePanelProps extends Omit<ComponentProps<"div">, "children
   onEditCancel?: () => void
   onEditResolve?: (choice: "mine" | "theirs") => void
   /**
-   * P6.3（design §4.3）：编辑行的"保存 / 取消"由宿主放进 PiSheet 的 footer（PiQueueEditFooter：键盘开着时钉在键盘上沿），
-   * 这里不再画行内的那一排。手机 sheet 用；桌面浮层不传
+   * P6.3 (design §4.3): on phone sheets, "Save / Cancel" for the edit row are placed by the host in PiSheet footer (PiQueueEditFooter, pinned above keyboard),
+   * so the inline row buttons are omitted here. Used by phone sheet; unset on desktop popover.
    */
   editFooter?: boolean
   /**
-   * 定时排期（设计 D §3.7）：当前房的排期清单（armed + 保留期内终态），与 pending
-   * 排队卡同一列成段。不给 = 不出定时段（画廊屏 / 旧 relay）。
+   * Scheduled messages (design D §3.7): room schedule list (armed + retained terminal items), rendered in the same column as the pending
+   * queue card. Omitted = hide section (gallery / old relay).
    */
   schedules?: ScheduleEntry[]
-  /** 可交互：取消一条 armed 排期（排期不可原地编辑，改 = 取消重建） */
+  /** Interactive: cancel an armed schedule (schedules cannot be edited in place; change = cancel and recreate). */
   onScheduleCancel?: (id: string) => void
-  /** 可交互：新建排期；段位由 scheduleSegment 带入（跟随当前发送行为选择） */
+  /** Interactive: create a schedule; segment comes from `scheduleSegment` (tracks current composer delivery mode). */
   onScheduleCreate?: (input: ScheduleCreateInput) => Promise<unknown>
-  /** 新建排期的段位：跟随 composer 当前的发送行为（steer / follow_up） */
+  /** Segment for new schedules: follows current composer delivery mode (steer / follow_up). */
   scheduleSegment?: "steer" | "follow_up"
 }
 
 export type PiQueueAction = "send-now" | "edit" | "cancel"
 
 /**
- * 手机排队 sheet 编辑一条待发消息时的 footer（P6.3，design §4.3「footer（保存 / 取消等）钉在 sheet 底部、紧贴键盘上沿」）：
- * 和改名弹窗同一排法（取消描边、保存黑底，各占一半）。拉全文和保存中时"保存"不可点，保存中"取消"也不可点。
+ * Footer for editing a queued message inside the phone queue sheet (P6.3, design §4.3 "footer pinned to sheet bottom above keyboard"):
+ * same layout as rename dialog (outlined Cancel, solid black Save, split 50/50). Save disabled while loading/saving; Cancel also disabled while saving.
  */
 export function PiQueueEditFooter({
   phase,
@@ -76,38 +77,36 @@ export function PiQueueEditFooter({
   const saving = phase === "saving"
   return (
     <>
-      <PiButton kind="outline" variant="phone" className="flex-1" disabled={saving} data-cw-id="pi-queue-edit-cancel" onClick={onCancel}>
-        取消
-      </PiButton>
+      <PiButton kind="outline" variant="phone" className="flex-1" disabled={saving} data-cw-id="pi-queue-edit-cancel" onClick={onCancel}>{__piT("Cancel")}</PiButton>
       <PiButton variant="phone" className="flex-1" disabled={phase !== "ready"} data-cw-id="pi-queue-edit-save" onClick={onSave}>
-        {saving ? "保存中…" : "保存"}
+        {saving ? __piT("Saving…") : __piT("Save")}
       </PiButton>
     </>
   )
 }
 
-/** outbox 段的一行（P5.6 OutboxEntry 的子集） */
+/** One row in the outbox section (subset of P5.6 OutboxEntry). */
 export interface PiQueueOutboxItem {
   cid: string
   text: string
   status: "queued" | "replaying" | "awaiting" | "failed"
   at?: number
-  /** awaiting 的交出时刻（B-3）：已到设备、等 pi 确认 */
+  /** Handoff timestamp when awaiting (B-3): reached device, waiting for pi ack. */
   handedAt?: number
   error?: string
-  /** 发出后没等到结果：可能已经送达 */
+  /** Sent without receiving a result: may already be delivered. */
   unknown?: boolean
 }
 
-/** outbox 回放失败、结果未知时的说明（P5 c 线定的文案） */
-export const OUTBOX_UNKNOWN_TEXT = "可能已送达，先看会话"
+/** Note shown when outbox replay fails with an unknown delivery result (P5 lane c copy). */
+export const OUTBOX_UNKNOWN_TEXT = __piT("May have been delivered; check the session first")
 
-/** 来源文案：web → 网页；其余照原值（推断：relay 只下发 source 字符串） */
+/** Source label: "web" -> localized Web label; otherwise keep raw value (relay sends source string only). */
 function sourceLabel(source: string): string {
-  return source === "web" ? "网页" : source
+  return source === "web" ? __piT("Web") : source
 }
 
-/** datetime-local 输入框的本地时刻串（YYYY-MM-DDTHH:mm） */
+/** Local timestamp string for `<input type="datetime-local">` (YYYY-MM-DDTHH:mm). */
 function toLocalInputValue(at: number): string {
   const d = new Date(at)
   const pad = (n: number) => String(n).padStart(2, "0")
@@ -117,9 +116,9 @@ function toLocalInputValue(at: number): string {
 const SCHEDULE_INTERVAL_CHIPS = [5, 10, 20, 30, 60]
 
 /**
- * 新建定时表单（设计 D §3.7）：一次/每隔两式；每隔式带额度提示（每次触发都是真实
- * 发送）；段位不在这里选——跟随 composer 当前发送行为，表单里只读展示。
- * 高级项（触发上限 / 总到期）默认收起一行输入，留空 = 不限 / 24 小时。
+ * New schedule form (design D §3.7): one-shot / interval modes; interval mode notes quota usage (every trigger is a real
+ * send); segment is read-only here and tracks the current composer delivery mode.
+ * Advanced fields (max runs / expiry) start collapsed as one row; blank = unlimited / 24h.
  */
 function ScheduleCreateForm({
   variant,
@@ -157,21 +156,21 @@ function ScheduleCreateForm({
     if (saving) return
     const body = text.trim()
     if (!body) {
-      setError("先写要定时发送的内容")
+      setError(__piT("Enter the content to schedule first"))
       return
     }
     const input: ScheduleCreateInput = { text: body, segment, kind }
     if (kind === "once") {
       const at = new Date(when).getTime()
       if (!Number.isFinite(at) || at <= Date.now()) {
-        setError("目标时刻要选在未来")
+        setError(__piT("Select a time in the future"))
         return
       }
       input.at = at
     } else {
       const m = customMinutes.trim() ? Number(customMinutes) : minutes
       if (!Number.isFinite(m) || m < 1) {
-        setError("间隔至少 1 分钟")
+        setError(__piT("Interval must be at least 1 minute"))
         return
       }
       input.intervalMs = Math.round(m) * 60000
@@ -179,7 +178,7 @@ function ScheduleCreateForm({
     if (maxFires.trim()) {
       const n = Number(maxFires)
       if (!Number.isSafeInteger(n) || n < 1) {
-        setError("触发上限要是正整数")
+        setError(__piT("Trigger limit must be a positive integer"))
         return
       }
       input.maxFires = n
@@ -187,7 +186,7 @@ function ScheduleCreateForm({
     if (expireHours.trim()) {
       const h = Number(expireHours)
       if (!Number.isFinite(h) || h <= 0) {
-        setError("到期小时数要大于 0")
+        setError(__piT("Expiration hours must be greater than 0"))
         return
       }
       input.expireAt = Date.now() + h * 60 * 60 * 1000
@@ -198,7 +197,7 @@ function ScheduleCreateForm({
       () => onClose(),
       (e: unknown) => {
         setSaving(false)
-        setError(e instanceof Error && e.message ? e.message : "创建失败，请重试")
+        setError(e instanceof Error && e.message ? e.message : __piT("Creation failed. Please try again"))
       },
     )
   }
@@ -206,28 +205,28 @@ function ScheduleCreateForm({
     <div data-slot="pi-schedule-form" className="flex min-w-0 flex-col gap-2 py-2">
       <textarea
         data-cw-id="pi-schedule-text"
-        aria-label="定时发送的内容"
+        aria-label={__piT("Scheduled message content")}
         rows={phone ? 3 : 2}
         value={text}
         maxLength={100000}
-        placeholder="到时要发送的消息"
+        placeholder={__piT("Message to send when due")}
         onChange={(event) => setText(event.currentTarget.value)}
         className={cn("w-full resize-none", inputCls)}
       />
       <div className={cn("flex flex-wrap items-center gap-2", t.sub)}>
         <PiSegmentedControl
-          ariaLabel="定时类型"
+          ariaLabel={__piT("Schedule type")}
           value={kind}
           onChange={setKind}
           options={[
-            { value: "once", label: "一次" },
-            { value: "every", label: "每隔一段时间" },
+            { value: "once", label: __piT("Once") },
+            { value: "every", label: __piT("At intervals") },
           ]}
         />
-        <span className={cn("ml-auto", C_SECONDARY)}>{segment === "follow_up" ? "回合结束后发送" : "插入当前回合"}</span>
+        <span className={cn("ml-auto", C_SECONDARY)}>{segment === "follow_up" ? __piT("Send after the turn ends") : __piT("Insert into current turn")}</span>
       </div>
       {kind === "once" ? (
-        <input type="datetime-local" aria-label="目标时刻" value={when} onChange={(event) => setWhen(event.currentTarget.value)} className={cn("pi-tabular w-full", inputCls)} />
+        <input type="datetime-local" aria-label={__piT("Scheduled time")} value={when} onChange={(event) => setWhen(event.currentTarget.value)} className={cn("pi-tabular w-full", inputCls)} />
       ) : (
         <>
           <div className={cn("flex flex-wrap items-center gap-1.5", t.sub)}>
@@ -242,51 +241,50 @@ function ScheduleCreateForm({
                   setCustomMinutes("")
                 }}
               >
-                {m} 分钟
-              </button>
+                {m}{__piT(" Minutes")}</button>
             ))}
             <span className="inline-flex items-center rounded-[8px] border border-solid border-(--cw-border) bg-(--cw-surface) pr-2 focus-within:border-(--cw-pi-field-focus-border)">
               <input
-                aria-label="自定义间隔（分钟）"
+                aria-label={__piT("Custom interval (minutes)")}
                 inputMode="numeric"
-                placeholder="自定义"
+                placeholder={__piT("Custom")}
                 value={customMinutes}
                 onChange={(event) => setCustomMinutes(event.currentTarget.value)}
                 className={cn("pi-tabular w-[64px] border-0 bg-transparent px-2 py-1.5 text-(--cw-text) outline-none", phone ? "text-[16px] leading-[22px]" : t.main)}
               />
-              <span className={cn("shrink-0 text-(length:--cw-text-xs)", C_SECONDARY)}>分钟</span>
+              <span className={cn("shrink-0 text-(length:--cw-text-xs)", C_SECONDARY)}>{__piT("Minutes")}</span>
             </span>
           </div>
-          <span className={cn(t.sub, C_SECONDARY)}>每次触发都是一次真实发送，会消耗模型额度。</span>
+          <span className={cn(t.sub, C_SECONDARY)}>{__piT("Each trigger sends a real message and uses model quota.")}</span>
         </>
       )}
       <div className={cn("flex flex-wrap items-center gap-2.5", t.sub)}>
         <label className="inline-flex items-center gap-1.5">
-          <span className={C_SECONDARY}>最多触发</span>
+          <span className={C_SECONDARY}>{__piT("Maximum triggers")}</span>
           <span className="inline-flex items-center rounded-[8px] border border-solid border-(--cw-border) bg-(--cw-surface) pr-2 focus-within:border-(--cw-pi-field-focus-border)">
             <input
-              aria-label="最多触发次数"
+              aria-label={__piT("Maximum number of triggers")}
               inputMode="numeric"
-              placeholder="不限"
+              placeholder={__piT("Unlimited")}
               value={maxFires}
               onChange={(event) => setMaxFires(event.currentTarget.value)}
               className={cn("pi-tabular w-[56px] border-0 bg-transparent px-2 py-1.5 text-(--cw-text) outline-none", phone ? "text-[16px] leading-[22px]" : t.main)}
             />
-            <span className={cn("shrink-0 text-(length:--cw-text-xs)", C_SECONDARY)}>次</span>
+            <span className={cn("shrink-0 text-(length:--cw-text-xs)", C_SECONDARY)}>{__piT("times")}</span>
           </span>
         </label>
         <label className="inline-flex items-center gap-1.5">
-          <span className={C_SECONDARY}>到期</span>
+          <span className={C_SECONDARY}>{__piT("Expires")}</span>
           <span className="inline-flex items-center rounded-[8px] border border-solid border-(--cw-border) bg-(--cw-surface) pr-2 focus-within:border-(--cw-pi-field-focus-border)">
             <input
-              aria-label="到期小时数"
+              aria-label={__piT("Expiration hours")}
               inputMode="numeric"
               placeholder="24"
               value={expireHours}
               onChange={(event) => setExpireHours(event.currentTarget.value)}
               className={cn("pi-tabular w-[56px] border-0 bg-transparent px-2 py-1.5 text-(--cw-text) outline-none", phone ? "text-[16px] leading-[22px]" : t.main)}
             />
-            <span className={cn("shrink-0 text-(length:--cw-text-xs)", C_SECONDARY)}>小时</span>
+            <span className={cn("shrink-0 text-(length:--cw-text-xs)", C_SECONDARY)}>{__piT("hours")}</span>
           </span>
         </label>
       </div>
@@ -296,21 +294,19 @@ function ScheduleCreateForm({
         </span>
       )}
       <div className={cn("flex justify-end gap-2", phone ? "pt-1" : "pt-0.5")}>
-        <PiButton kind="outline" variant={variant} className={phone ? "flex-1" : FORM_BUTTON} disabled={saving} onClick={onClose}>
-          收起
-        </PiButton>
+        <PiButton kind="outline" variant={variant} className={phone ? "flex-1" : FORM_BUTTON} disabled={saving} onClick={onClose}>{__piT("Collapse")}</PiButton>
         <PiButton variant={variant} className={phone ? "flex-1" : FORM_BUTTON} disabled={saving} onClick={submit}>
-          {saving ? "创建中…" : "创建定时"}
+          {saving ? __piT("Creating…") : __piT("Create schedule")}
         </PiButton>
       </div>
     </div>
   )
 }
 
-/** 面板里的表单按钮（新建定时、就地编辑）：比弹窗底部的按钮矮一档，跟 13px 的行字配 */
+/** Form buttons inside the panel (new schedule, inline edit): one step shorter than dialog footer buttons to fit 13px rows. */
 const FORM_BUTTON = "h-7 px-3"
 
-/** 桌面行尾的小图标钮：24 见方、悬停才出底色；名字给读屏（aria-label），悬停提示给鼠标（title） */
+/** Small desktop trailing icon button: 24px square, background on hover; aria-label for screen readers, title for hover tooltip. */
 function IconAction({ icon: Icon, label, title, disabled, onClick }: { icon: LucideIcon; label: string; title?: string; disabled?: boolean; onClick?: () => void }) {
   return (
     <button
@@ -329,7 +325,7 @@ function IconAction({ icon: Icon, label, title, disabled, onClick }: { icon: Luc
   )
 }
 
-/** 文字钮：手机的行内动作（没有悬停提示，光给图标不够直白；点击区 44），桌面只用在冲突提示的「用我的 / 用新的」 */
+/** Text button: inline actions on phone (no hover tooltip; 44px hit target); on desktop used only for "Use mine / Use new" conflict actions. */
 function TextButton({
   variant,
   children,
@@ -363,7 +359,7 @@ function TextButton({
   )
 }
 
-/** outbox 行的动作：等着的"取消"、正在发的"取消"置灰、失败的"重试 / 取消"；awaiting 已在设备手里，本页取消不了（同置灰） */
+/** Outbox row actions: queued "Cancel", sending "Cancel" disabled, failed "Retry / Cancel"; awaiting is already on the device and cannot be cancelled locally (disabled). */
 function OutboxActions({ variant, item, on }: { variant: CVariant; item: PiQueueOutboxItem; on?: (action: "cancel" | "retry") => void }) {
   const replaying = item.status === "replaying" || item.status === "awaiting"
   const retry = on && (() => on("retry"))
@@ -371,21 +367,17 @@ function OutboxActions({ variant, item, on }: { variant: CVariant; item: PiQueue
   if (variant !== "phone") {
     return (
       <span className="inline-flex shrink-0 items-center gap-0.5">
-        {item.status === "failed" && <IconAction icon={RotateCcw} label={`重试：${item.text}`} title="重试" onClick={retry} />}
-        <IconAction icon={X} label={`取消：${item.text}`} title={replaying ? "正在发送，取消不了" : "取消"} disabled={replaying} onClick={cancel} />
+        {item.status === "failed" && <IconAction icon={RotateCcw} label={tpl`Retry: ${item.text}`} title={__piT("Retry")} onClick={retry} />}
+        <IconAction icon={X} label={tpl`Cancel: ${item.text}`} title={replaying ? __piT("Sending; cannot cancel") : __piT("Cancel")} disabled={replaying} onClick={cancel} />
       </span>
     )
   }
   return (
     <span className="inline-flex shrink-0 items-center gap-1">
       {item.status === "failed" && (
-        <TextButton variant={variant} strong label={`重试：${item.text}`} onClick={retry}>
-          重试
-        </TextButton>
+        <TextButton variant={variant} strong label={tpl`Retry: ${item.text}`} onClick={retry}>{__piT("Retry")}</TextButton>
       )}
-      <TextButton variant={variant} disabled={replaying} label={`取消：${item.text}`} onClick={cancel}>
-        取消
-      </TextButton>
+      <TextButton variant={variant} disabled={replaying} label={tpl`Cancel: ${item.text}`} onClick={cancel}>{__piT("Cancel")}</TextButton>
     </span>
   )
 }
@@ -394,32 +386,26 @@ function Actions({ variant, on }: { variant: CVariant; on?: (action: PiQueueActi
   if (variant !== "phone") {
     return (
       <span className="inline-flex shrink-0 items-center gap-0.5">
-        <IconAction icon={ArrowUp} label="立即发送" onClick={on && (() => on("send-now"))} />
-        <IconAction icon={Pencil} label="编辑" onClick={on && (() => on("edit"))} />
-        <IconAction icon={X} label="取消" onClick={on && (() => on("cancel"))} />
+        <IconAction icon={ArrowUp} label={__piT("Send now")} onClick={on && (() => on("send-now"))} />
+        <IconAction icon={Pencil} label={__piT("Edit")} onClick={on && (() => on("edit"))} />
+        <IconAction icon={X} label={__piT("Cancel")} onClick={on && (() => on("cancel"))} />
       </span>
     )
   }
   return (
     <span className="inline-flex shrink-0 items-center gap-1">
-      <TextButton variant={variant} strong onClick={on && (() => on("send-now"))}>
-        立即发送
-      </TextButton>
-      <TextButton variant={variant} onClick={on && (() => on("edit"))}>
-        编辑
-      </TextButton>
-      <TextButton variant={variant} onClick={on && (() => on("cancel"))}>
-        取消
-      </TextButton>
+      <TextButton variant={variant} strong onClick={on && (() => on("send-now"))}>{__piT("Send now")}</TextButton>
+      <TextButton variant={variant} onClick={on && (() => on("edit"))}>{__piT("Edit")}</TextButton>
+      <TextButton variant={variant} onClick={on && (() => on("cancel"))}>{__piT("Cancel")}</TextButton>
     </span>
   )
 }
 
 /**
- * 排队面板（F08 F09；排队消息编辑 / 取消属未核实项，版式推断）：
- * 段一"网页发的"（remote_queue_state：pending 行 = 正文一行截断 + 灰字"投递方式 · 来源 · 时间" + 文字按钮；injected 只剩灰字"已插入"），
- * 段二"终端里排的 · 只读"（queue_update）。
- * 桌面是 tray 上方的浮层（宽 360）；手机是半高 PiSheet 的内容，文字按钮点击区 44、换到第二行右对齐。
+ * Queue panel (F08 F09; editing/cancelling queued messages is unverified, layout inferred):
+ * Section 1 "Sent from web" (`remote_queue_state`: pending row = single-line truncated text + gray "mode · source · time" + text actions; injected shows gray "Injected"),
+ * Section 2 "Queued in terminal · read-only" (`queue_update`).
+ * Desktop renders as a popover above the tray (360px wide); phone renders inside a half-height PiSheet with 44px right-aligned wrapped action buttons.
  */
 export function PiQueuePanel({
   variant,
@@ -452,8 +438,8 @@ export function PiQueuePanel({
   const scheduleItems = schedules ?? []
   const armedSchedules = scheduleItems.filter((s) => s.state === "armed").length
   const [scheduleFormOpen, setScheduleFormOpen] = useState(false)
-  // 进入一条的编辑（面板里的「编辑」、对话流里排队气泡的「编辑」）或全文拉到、保存失败回来：焦点放进编辑框、光标在末尾
-  // （点下去的「编辑」钮已经换成编辑框，不放的话焦点掉到 body）
+  // Entering edit mode (panel "Edit" or transcript queued-bubble "Edit"), finishing full-text load, or returning after save error: focus editor and place caret at end
+  // (the clicked "Edit" button was replaced by the editor, so without this focus falls back to body).
   const editRef = useRef<HTMLTextAreaElement>(null)
   const editReadyId = !isStatic && editing?.phase === "ready" ? editing.id : null
   useEffect(() => {
@@ -464,7 +450,7 @@ export function PiQueuePanel({
   }, [editReadyId])
   const pending = remote.items.filter((i) => i.status === "pending").length + host.steering.length + host.followUp.length + outboxItems.length + armedSchedules
   const rowY = phone ? "py-2" : "py-1.5"
-  // 段名是灰色小字；不是第一段时上面先画一条细线（和菜单分隔线同一种，桌面卡里贯穿卡宽）
+  // Section headers are small gray text; non-first sections get a hairline divider above (same as menu separators, spanning card width on desktop).
   const sectionHead = (label: ReactNode, first: boolean) => (
     <>
       {!first && <div aria-hidden className={cn("mt-1.5 mb-1 h-px shrink-0", MENU_DIVIDER_BG, !bare && "-mx-4")} />}
@@ -478,19 +464,19 @@ export function PiQueuePanel({
       ? item.unknown
         ? OUTBOX_UNKNOWN_TEXT
         : item.error
-          ? `发送失败 · ${item.error}`
-          : "发送失败"
+          ? tpl`Send failed · ${item.error}`
+          : __piT("Send failed")
       : item.status === "replaying"
-        ? "正在发送…"
+        ? __piT("Sending…")
         : item.status === "awaiting"
           ? item.handedAt != null
-            ? `已到设备 · 等待 pi 处理（${agoText(item.handedAt, now)}交出）`
-            : "已到设备 · 等待 pi 处理"
+            ? tpl`Delivered to device · Waiting for pi to process (${agoText(item.handedAt, now)} yielded)`
+            : __piT("Delivered to device · Waiting for pi to process")
           : item.at != null
-            ? `${agoText(item.at, now)} · 连上后按顺序发送`
-            : "连上后按顺序发送"
+            ? tpl`${agoText(item.at, now)} · Will send in order when connected`
+            : __piT("Will send in order when connected")
     return (
-      // 行的 key 不用 cid：重试会换新 cid（等同重新发一条），用 cid 当 key 行会重建、焦点丢掉；按在队里的位置
+      // Do not key rows by cid: retry assigns a new cid (like re-sending), which would remount the row and lose focus; key by queue position.
       <div key={`outbox-${index}`} data-slot="pi-queue-outbox-row" data-status={item.status} className={cn("flex min-w-0 flex-col gap-0.5", rowY)}>
         <div className="flex min-w-0 items-center gap-3">
           <span className={cn("min-w-0 flex-1 truncate text-(--cw-text)", t.main)}>{item.text}</span>
@@ -510,25 +496,23 @@ export function PiQueuePanel({
       return (
         <div key={item.id} className={cn("flex min-w-0 items-center gap-2", rowY, t.sub)}>
           <span className={cn("min-w-0 truncate", C_SECONDARY)}>{item.text}</span>
-          <span className={cn("ml-auto shrink-0", C_SECONDARY)}>已插入</span>
+          <span className={cn("ml-auto shrink-0", C_SECONDARY)}>{__piT("Inserted")}</span>
         </div>
       )
     }
-    // 定时投递的条目带 sch_<id>_<拍号> 的 cid：来源标注换成「来自定时 · 第 N 次」（§3.7）
+    // Items delivered by a schedule carry cid `sch_<id>_<tick>`: swap source label to "From schedule · #N" (§3.7).
     const meta = `${DELIVERY_LABEL[item.segment]} · ${scheduleSourceLabel(item.cid) ?? sourceLabel(item.source)} · ${agoText(item.at, now)}`
     if (!isStatic && editing?.id === item.id) {
       const busy = editing.phase !== "ready"
       return (
         <div key={item.id} data-slot="pi-queue-editing" className="flex min-w-0 flex-col gap-1.5 py-2">
           {editing.phase === "loading" ? (
-            <span role="status" className={cn(t.sub, C_SECONDARY)}>
-              正在拉取全文…
-            </span>
+            <span role="status" className={cn(t.sub, C_SECONDARY)}>{__piT("Fetching full text…")}</span>
           ) : (
             <textarea
               ref={editRef}
               data-cw-id="pi-queue-edit"
-              aria-label="编辑排队的消息"
+              aria-label={__piT("Edit queued message")}
               rows={phone ? 3 : 2}
               value={editing.text}
               disabled={editing.phase === "saving"}
@@ -544,12 +528,8 @@ export function PiQueuePanel({
               <span className="mr-1">{editing.note}</span>
               {editing.conflict && onEditResolve && (
                 <>
-                  <TextButton variant={variant} strong onClick={() => onEditResolve("mine")}>
-                    用我的
-                  </TextButton>
-                  <TextButton variant={variant} onClick={() => onEditResolve("theirs")}>
-                    用新的
-                  </TextButton>
+                  <TextButton variant={variant} strong onClick={() => onEditResolve("mine")}>{__piT("Use mine")}</TextButton>
+                  <TextButton variant={variant} onClick={() => onEditResolve("theirs")}>{__piT("Use new")}</TextButton>
                 </>
               )}
             </span>
@@ -562,19 +542,17 @@ export function PiQueuePanel({
                 className={phone ? "flex-1" : FORM_BUTTON}
                 disabled={editing.phase === "saving"}
                 onClick={editing.phase === "saving" ? undefined : onEditCancel}
-              >
-                取消
-              </PiButton>
+              >{__piT("Cancel")}</PiButton>
               <PiButton variant={variant} className={phone ? "flex-1" : FORM_BUTTON} disabled={busy} onClick={busy ? undefined : onEditSave}>
-                {editing.phase === "saving" ? "保存中…" : "保存"}
+                {editing.phase === "saving" ? __piT("Saving…") : __piT("Save")}
               </PiButton>
             </div>
           )}
         </div>
       )
     }
-    // UI·perf 中-6：failed 是终态（扩展已经不会再注入它），不渲染「立即发送 / 编辑 / 取消」这一排——
-    // 那排按钮点下去只会回一句"这条已经在发了，改不了"。失败行只留正文和原因。
+    // UI perf med-6: `failed` is terminal (extension will not inject it), so omit "Send now / Edit / Cancel" --
+    // clicking them would only say "already sending, cannot edit". Show text and reason only.
     const actionable = item.status === "pending"
     return (
       <div key={item.id} className={cn("flex min-w-0 flex-col gap-0.5", rowY)}>
@@ -583,7 +561,7 @@ export function PiQueuePanel({
           {!phone && actionable && <Actions variant={variant} on={actionsOf(item.id)} />}
         </div>
         <span className={cn(t.sub, item.status === "failed" ? C_ERROR : C_SECONDARY)}>
-          {item.status === "failed" ? `发送失败 · ${item.error ?? "重试"}` : meta}
+          {item.status === "failed" ? tpl`Send failed · ${item.error ?? __piT("Retry")}` : meta}
         </span>
         {phone && actionable && (
           <div className={cn("-mr-2 flex justify-end", t.sub)}>
@@ -594,15 +572,15 @@ export function PiQueuePanel({
     )
   }
   const hostRows = [
-    ...host.steering.map((m, i) => ({ key: `s${i}`, text: hostMessageText(m), meta: "插入当前回合" })),
-    ...host.followUp.map((m, i) => ({ key: `f${i}`, text: hostMessageText(m), meta: "回合结束后发送" })),
+    ...host.steering.map((m, i) => ({ key: `s${i}`, text: hostMessageText(m), meta: __piT("Insert into current turn") })),
+    ...host.followUp.map((m, i) => ({ key: `f${i}`, text: hostMessageText(m), meta: __piT("Send after the turn ends") })),
   ]
   const body = (
     <>
       {!bare && (
         <div className={cn("flex items-center justify-between pb-1", t.main)}>
-          <span className="font-(--cw-weight-semibold) text-(--cw-text)">排队</span>
-          <span className={cn(t.sub, C_SECONDARY)}>{pending} 条在等</span>
+          <span className="font-(--cw-weight-semibold) text-(--cw-text)">{__piT("Queue")}</span>
+          <span className={cn(t.sub, C_SECONDARY)}>{pending}{__piT(" waiting")}</span>
         </div>
       )}
       {outboxItems.length > 0 && (
@@ -611,16 +589,16 @@ export function PiQueuePanel({
           <div className="flex flex-col">{outboxItems.map(outboxRow)}</div>
         </>
       )}
-      {/* 空段不出（queueSectionsOf）；不是第一段时段头上加分隔线 */}
+      {/* Empty sections are omitted (`queueSectionsOf`); non-first sections add a divider above the header. */}
       {remote.items.length > 0 && (
         <>
-          {sectionHead("网页发的", outboxItems.length === 0)}
+          {sectionHead(__piT("Sent from web"), outboxItems.length === 0)}
           <div className="flex flex-col">{remote.items.map(remoteRow)}</div>
         </>
       )}
       {hostRows.length > 0 && (
         <>
-          {sectionHead("终端里排的 · 只读", outboxItems.length === 0 && remote.items.length === 0)}
+          {sectionHead(__piT("Queued in terminal · Read-only"), outboxItems.length === 0 && remote.items.length === 0)}
           <div className="flex flex-col">
             {hostRows.map((r) => (
               <div key={r.key} className={cn("flex min-w-0 flex-col gap-0.5", rowY)}>
@@ -631,25 +609,23 @@ export function PiQueuePanel({
           </div>
         </>
       )}
-      {/* 定时段（D-§3.7）：与排队卡同一列；armed 可取消（不可原地编辑，改 = 取消重建），终态只报结局 */}
+      {/* Scheduled section (D-§3.7): same column as queue card; armed can be cancelled (no in-place edit; change = cancel and recreate), terminal shows outcome only. */}
       {schedules !== undefined && (scheduleItems.length > 0 || (!isStatic && onScheduleCreate)) && (
         <>
-          {sectionHead("定时", outboxItems.length === 0 && remote.items.length === 0 && hostRows.length === 0)}
+          {sectionHead(__piT("Scheduled"), outboxItems.length === 0 && remote.items.length === 0 && hostRows.length === 0)}
           <div className="flex flex-col">
             {scheduleItems.map((s) => (
               <div key={s.id} data-slot="pi-schedule-row" data-state={s.state} className={cn("flex min-w-0 flex-col gap-0.5", rowY)}>
                 <div className="flex min-w-0 items-center gap-3">
                   <span className={cn("min-w-0 flex-1 truncate text-(--cw-text)", t.main)}>{scheduleDisplayText(s)}</span>
                   {!phone && s.state === "armed" && !isStatic && onScheduleCancel && (
-                    <IconAction icon={X} label={`取消定时：${scheduleDisplayText(s)}`} title="取消定时" onClick={() => onScheduleCancel(s.id)} />
+                    <IconAction icon={X} label={tpl`Cancel schedule: ${scheduleDisplayText(s)}`} title={__piT("Cancel schedule")} onClick={() => onScheduleCancel(s.id)} />
                   )}
                 </div>
                 <span className={cn(t.sub, s.state === "failed" ? C_ERROR : C_SECONDARY)}>{scheduleStatusLine(s, now)}</span>
                 {phone && s.state === "armed" && !isStatic && onScheduleCancel && (
                   <div className={cn("-mr-2 flex justify-end", t.sub)}>
-                    <TextButton variant={variant} label={`取消定时：${scheduleDisplayText(s)}`} onClick={() => onScheduleCancel(s.id)}>
-                      取消
-                    </TextButton>
+                    <TextButton variant={variant} label={tpl`Cancel schedule: ${scheduleDisplayText(s)}`} onClick={() => onScheduleCancel(s.id)}>{__piT("Cancel")}</TextButton>
                   </div>
                 )}
               </div>
@@ -670,9 +646,7 @@ export function PiQueuePanel({
                 )}
                 onClick={() => setScheduleFormOpen(true)}
               >
-                <Plus aria-hidden strokeWidth={1.5} className="size-[15px] shrink-0 text-(--cw-icon-fg)" />
-                定时发送…
-              </button>
+                <Plus aria-hidden strokeWidth={1.5} className="size-[15px] shrink-0 text-(--cw-icon-fg)" />{__piT("Scheduling…")}</button>
             ))}
         </>
       )}
@@ -690,8 +664,8 @@ export function PiQueuePanel({
       data-slot="pi-queue-panel"
       data-cw-id="pi-queue-panel"
       elevation="popover"
-      aria-label="排队"
-      // P4 可交互：tray 上方的非模态面板，读屏当作一个区域（静态态照冻结版是 MenuSurface 的 role=menu）
+      aria-label={__piT("Queue")}
+      // P4 interactive: non-modal popover above the tray exposed as a region (static mode keeps MenuSurface role=menu).
       {...(isStatic ? {} : { role: "region" })}
       className={cn("w-[360px] px-4 pt-3 pb-3 select-text", className)}
       {...rest}

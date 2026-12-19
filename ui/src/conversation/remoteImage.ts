@@ -1,11 +1,12 @@
 /**
- * 按需补拉被 omit 的图片（纯逻辑，不依赖 React/DOM）。
+ * On-demand fetching for omitted images (pure logic, no React/DOM dependency).
  *
- * 定位只认扩展投影写出的 entryId + blockIndex：两者都必须是真实值，缺一个就返回 null，
- * 不发命令、不按消息文本或图片体积猜位置。get_image 的后端口径是
- * {entryId, blockIndex}，blockIndex 是条目原始 content 的下标。
+ * Locators strictly require extension-provided `entryId + blockIndex`: if either is missing, return null
+ * without sending commands or guessing by text/size. Backend `get_image` expects
+ * `{entryId, blockIndex}`, where `blockIndex` is the raw content array index.
  */
 import { imageAddressOf } from "../relay/transcript.ts"
+import { t, tpl } from "../i18n/index.ts"
 
 export type RemoteImageRef = { entryId: string; blockIndex: number }
 
@@ -14,14 +15,14 @@ export type RemoteImageLookup = {
   blockIndex?: unknown
 }
 
-/** 图片块/ImagePart 是否带完整定位。 */
+/** Whether an image block/ImagePart carries a complete locator. */
 export function remoteImageRef(image: RemoteImageLookup | null | undefined): RemoteImageRef | null {
   return imageAddressOf(image)
 }
 
 export type RemoteImagePhase = "idle" | "loading" | "ready" | "compressed" | "error"
 
-/** 一次按需加载的可展示状态。ready 的 src 是 data URL；compressed 永远没有 src（不伪造原图）。 */
+/** Displayable state for an on-demand fetch. `ready` carries a data URL; `compressed` never has `src` (never fake the original image). */
 export type RemoteImageState = {
   phase: RemoteImagePhase
   src?: string
@@ -30,9 +31,9 @@ export type RemoteImageState = {
   error?: string
 }
 
-export const REMOTE_IMAGE_LOAD = "点击加载原图"
-export const REMOTE_IMAGE_LOADING = "正在加载原图…"
-export const REMOTE_IMAGE_RETRY = "重试"
+export const REMOTE_IMAGE_LOAD = t("Click to load original image")
+export const REMOTE_IMAGE_LOADING = t("Loading original image…")
+export const REMOTE_IMAGE_RETRY = t("Retry")
 
 export function formatRemoteImageBytes(bytes: number | undefined): string {
   if (typeof bytes !== "number" || !Number.isFinite(bytes) || bytes <= 0) return ""
@@ -40,10 +41,10 @@ export function formatRemoteImageBytes(bytes: number | undefined): string {
   return `${Math.max(1, Math.round(bytes / 1024))} KB`
 }
 
-/** 超限压缩占位说明：明确说“无法加载”，不把空数据包装成图片。 */
+/** Oversized-compression placeholder message: explicitly states it cannot be loaded rather than wrapping empty data as an image. */
 export function compressedImageText(bytes?: number): string {
   const size = formatRemoteImageBytes(bytes)
-  return `原图${size ? `（${size}）` : ""}超过网页端单帧上限，无法加载；请在本机查看`
+  return tpl`Original image ${size ? tpl` (${size})` : ""} exceeds the web client's single-frame limit and can't be loaded; view it locally`
 }
 
 export function dataUrlFor(mimeType: string, data: string): string {
@@ -58,9 +59,9 @@ function payloadBytes(value: unknown): number | undefined {
   return typeof value === "number" && Number.isFinite(value) && value >= 0 ? Math.floor(value) : undefined
 }
 
-/** get_image 成功回包 → 展示状态。compressed/空 data 一律走“无法加载”，绝不拼 data URL。 */
+/** Map a successful `get_image` response to display state. Compressed or empty data always returns unavailable; never builds a fake data URL. */
 export function imagePayloadState(payload: unknown): RemoteImageState {
-  if (!payload || typeof payload !== "object") return { phase: "error", error: "原图回包不是有效数据" }
+  if (!payload || typeof payload !== "object") return { phase: "error", error: t("The original image response isn't valid data") }
   const record = payload as Record<string, unknown>
   const mimeType = isImageMime(record.mimeType) ? record.mimeType : undefined
   const bytes = payloadBytes(record.bytes)
@@ -68,33 +69,33 @@ export function imagePayloadState(payload: unknown): RemoteImageState {
     return { phase: "compressed", mimeType, bytes, error: compressedImageText(bytes) }
   }
   if (record.omitted === true) {
-    // 后端标了 omitted 但没标 compressed：同样没有原图数据，给出中性说明，不伪造。
-    return { phase: "error", error: "原图没有随回包返回；请在本机查看" }
+    // Backend flagged omitted without compressed: still no original bytes, so show a neutral unavailable note.
+    return { phase: "error", error: t("The original image wasn't included in the response; view it locally") }
   }
   if (typeof record.data === "string" && record.data.length > 0 && mimeType) {
     return { phase: "ready", src: dataUrlFor(mimeType, record.data), mimeType, bytes }
   }
-  return { phase: "error", error: "原图数据为空或格式不对" }
+  return { phase: "error", error: t("The original image data is empty or in an invalid format") }
 }
 
 const IMAGE_ERROR_COPY: Record<string, string> = {
-  payload_too_large: "原图超过网页端单帧上限，无法加载；请在本机查看",
-  too_large: "原图超过网页端单帧上限，无法加载；请在本机查看",
-  not_found: "本机会话里找不到这张原图了（可能已被压缩或清理）",
-  bad_args: "图片定位信息无效，无法加载",
-  bad_payload: "原图数据不完整，无法显示",
-  device_offline: "设备未连接：原图暂时无法加载",
-  offline: "连接已断开：重连后再加载原图",
-  no_room: "先选择一个会话，再加载原图",
-  room_offline: "这个会话已结束，原图暂时无法加载",
-  not_loaded: "这个会话还没载入：先发送一条消息载入会话",
-  unknown_command: "当前后台版本不支持按需加载原图，请更新扩展",
-  unknown_type: "当前后台版本不支持按需加载原图，请更新扩展",
-  unsupported: "当前后台版本不支持按需加载原图，请更新扩展",
-  timeout: "加载原图超时，请重试",
-  result_unknown: "没有收到原图回包，命令可能仍在执行：请重试",
-  closed: "连接已关闭：重连后再加载原图",
-  internal: "本机读取原图失败，请稍后重试",
+  payload_too_large: t("The original image exceeds the web client's single-frame limit and can't be loaded; view it locally"),
+  too_large: t("The original image exceeds the web client's single-frame limit and can't be loaded; view it locally"),
+  not_found: t("This original image can't be found in the local session anymore (it may have been compressed or cleaned up)"),
+  bad_args: t("Invalid image location information; unable to load"),
+  bad_payload: t("The original image data is incomplete and can't be displayed"),
+  device_offline: t("Device not connected: original image can't be loaded right now"),
+  offline: t("Connection disconnected: reconnect and then load the original image"),
+  no_room: t("Select a session before loading the original image"),
+  room_offline: t("This session has ended; the original image can't be loaded right now"),
+  not_loaded: t("This session hasn't been loaded yet: send a message first to load the session"),
+  unknown_command: t("The current backend version doesn't support on-demand loading of original images; please update the extension"),
+  unknown_type: t("The current backend version doesn't support on-demand loading of original images; please update the extension"),
+  unsupported: t("The current backend version doesn't support on-demand loading of original images; please update the extension"),
+  timeout: t("Timed out loading original image; please try again"),
+  result_unknown: t("No response containing the original image was received; the command may still be running. Please try again"),
+  closed: t("Connection closed: reconnect and then load the original image"),
+  internal: t("Failed to read the original image locally; please try again later"),
 }
 
 function errorCodeOf(error: unknown): string {
@@ -103,20 +104,20 @@ function errorCodeOf(error: unknown): string {
   return typeof code === "string" ? code : ""
 }
 
-/** 加载失败 → 可读文案。known code 用固定文案；未知错误优先用错误自带 message。 */
+/** Map load failure to readable copy. Known codes use fixed messages; unknown errors prefer the error's own message. */
 export function imageLoadErrorText(error: unknown): string {
   const code = errorCodeOf(error)
   const message = error instanceof Error ? error.message.trim() : ""
   if (code && IMAGE_ERROR_COPY[code]) return IMAGE_ERROR_COPY[code]
   if (message) return message
-  return "加载原图失败，请重试"
+  return t("Failed to load original image; please try again")
 }
 
 export type RemoteImageLoader = (ref: RemoteImageRef) => Promise<unknown>
 
 let activeLoader: RemoteImageLoader | null = null
 
-/** 由 useRelay 注册当前会话的 get_image 通道；返回注销函数，卸载后不再指向旧 relay。 */
+/** Registers the active session's `get_image` transport from useRelay; returns an unregister fn so unmounts release the old relay. */
 export function setRemoteImageLoader(loader: RemoteImageLoader | null): () => void {
   if (!loader) {
     activeLoader = null
@@ -132,12 +133,12 @@ export function getRemoteImageLoader(): RemoteImageLoader | null {
   return activeLoader
 }
 
-/** 执行一次按需加载。永不 reject：失败折成 error 态，Lightbox 只负责显示。 */
+/** Perform one on-demand fetch. Never rejects: failures fold into error state for Lightbox to display. */
 export async function loadRemoteImage(
   ref: RemoteImageRef,
   loader: RemoteImageLoader | null = activeLoader,
 ): Promise<RemoteImageState> {
-  if (!loader) return { phase: "error", error: "还没有连上会话，原图暂时无法加载" }
+  if (!loader) return { phase: "error", error: t("Not connected to a session yet; the original image can't be loaded right now") }
   try {
     const payload = await loader(ref)
     return imagePayloadState(payload)
@@ -146,7 +147,7 @@ export async function loadRemoteImage(
   }
 }
 
-/** get_image 命令参数：显式只带 entryId/blockIndex，不夹带其他字段。 */
+/** `get_image` command params: explicitly include only entryId/blockIndex with no extra fields. */
 export function remoteImageCommandArgs(ref: RemoteImageRef): { entryId: string; blockIndex: number } {
   return { entryId: ref.entryId, blockIndex: ref.blockIndex }
 }

@@ -1,11 +1,12 @@
 /**
- * edit 工具的 details.patch（unified diff 文本）→ kit UnifiedDiff 的行（修 K10：patch 进 diff 卡）。
- * - 行号一列：context / add 写新文件行号，del 写旧文件行号（kit DiffLine 约定）。
- * - 着色只看行首 + / −，不信 hunk 头里的计数（修 U-10：计数不准也照样着色）。
- * - 词级高亮：一段连续删行紧跟一段连续增行时逐行配对，按词求公共前后缀，中间不同的部分标出；
- *   整行都不同（差异超过 70%）时不标，免得满行色块（推断，与常见 diff 工具的做法一致）。
+ * edit tool details.patch (unified diff text) -> kit UnifiedDiff rows (fix K10: patch in diff card).
+ * - Single line-number column: context / add use new-file line numbers, del uses old-file line numbers (kit DiffLine convention).
+ * - Coloring checks only leading + / -, ignoring hunk header counts (fix U-10: accurate coloring even when counts are off).
+ * - Word-level highlight: pairs consecutive deleted lines with following added lines, finds common word prefix/suffix, and highlights the changed middle;
+ *   skips highlight when lines differ by more than 70% to avoid solid blocks (inferred, standard diff tool behavior).
  */
 import type { DiffFold, DiffLine, DiffRow } from "@/components/kit"
+import { tpl } from "../../../i18n/index.ts"
 
 export interface PatchHunk {
   oldStart: number
@@ -45,7 +46,7 @@ export function parsePatch(patch: string): ParsedPatch {
       n = cur.newStart
       continue
     }
-    // 文件头（diff / index / --- / +++）和 "\ No newline at end of file" 不是代码行
+    // File headers (diff / index / --- / +++) and "\ No newline at end of file" are not code lines
     if (!cur || raw.startsWith("\\")) continue
     const tag = raw[0]
     if (tag === "+") {
@@ -55,7 +56,7 @@ export function parsePatch(patch: string): ParsedPatch {
       cur.lines.push({ kind: "del", n: o++, text: raw.slice(1) })
       removed++
     } else if (tag === " " || raw === "") {
-      // 空的 context 行有些工具会去掉行首空格；补拉的末尾空串也落在这里，超出 hunk 计数时丢弃
+      // Some tools strip leading space from blank context lines; trailing empty split strings also land here and are dropped past hunk count
       const used = cur.lines.filter((l) => l.kind !== "del").length
       if (raw === "" && used >= cur.newLines) continue
       cur.lines.push({ kind: "context", n: n++, text: raw.slice(1) })
@@ -66,18 +67,18 @@ export function parsePatch(patch: string): ParsedPatch {
   return { hunks, added, removed }
 }
 
-/** write 新文件：全部是增行 */
+/** write new file: all lines are additions */
 export function contentToRows(content: string): DiffLine[] {
   const lines = content.replace(/\n$/, "").split("\n")
   return lines.map((text, i) => ({ kind: "add" as const, n: i + 1, text }))
 }
 
-/** 行级 LCS 的格数上限：超过就不配对（整段删行 + 整段增行），免得一次大替换在每次渲染里建一张大表 */
+/** Cell cap for line-level LCS: skip pairing (emit del block then add block) past limit to avoid allocating huge tables on large replacements */
 const EDIT_LCS_MAX = 250_000
 
 /**
- * edit 没有 details.patch 时（失败、被停止、参数还在写）：按参数里的 oldText → newText 画出它要改的行。
- * 不知道改在文件第几行，所以不写行号。
+ * Fallback when edit has no details.patch (failed, stopped, or args still streaming): render intended oldText -> newText changes from args.
+ * File line numbers are unknown, so omitted.
  */
 export function editsToLines(edits: readonly { oldText: string; newText: string }[]): { rows: DiffLine[]; added: number; removed: number } {
   const rows: DiffLine[] = []
@@ -100,14 +101,14 @@ export function editsToLines(edits: readonly { oldText: string; newText: string 
 }
 
 /**
- * 多个 hunk 拼成一份行表，hunk 之间、第一个 hunk 之前、（给了 totalNew 时）最后一个 hunk 之后插入"N 行未改动"折叠条。
- * 行数全部由 hunk 头和新文件总行数算出，不另填。
+ * Merge multiple hunks into one row list, inserting "N unmodified lines" fold bars between hunks, before the first hunk, and (when totalNew is given) after the last hunk.
+ * All line counts are derived strictly from hunk headers and totalNew.
  */
 export function hunksToRows(hunks: readonly PatchHunk[], fold?: Partial<DiffFold>, totalNew?: number): DiffRow[] {
   const rows: DiffRow[] = []
   let next = 1
   const sorted = [...hunks].sort((a, b) => a.newStart - b.newStart)
-  const bar = (count: number): DiffFold => ({ kind: "fold", count, label: `${count} 行未改动`, ...fold })
+  const bar = (count: number): DiffFold => ({ kind: "fold", count, label: tpl`${count} unchanged lines`, ...fold })
   for (const hunk of sorted) {
     const gap = hunk.newStart - next
     if (gap > 0) rows.push(bar(gap))
@@ -119,8 +120,8 @@ export function hunksToRows(hunks: readonly PatchHunk[], fold?: Partial<DiffFold
 }
 
 /**
- * 两个版本的文件 → unified patch 文本（LCS 行级 diff，上下文 3 行）。mock 用它从同一份文件内容推出
- * edit 的 details.patch、改动视图的汇总 diff 和 read 的输出，保证几个屏幕上的行号、计数彼此一致。
+ * Two file versions -> unified patch text (LCS line-level diff, 3 lines of context). Mocks derive edit details.patch,
+ * changes summary diff, and read output from the same content so line numbers and counts stay consistent across screens.
  */
 export function unifiedPatch(path: string, a: readonly string[], b: readonly string[], context = 3): string {
   const n = a.length
@@ -137,7 +138,7 @@ export function unifiedPatch(path: string, a: readonly string[], b: readonly str
     else if (j >= m || (i < n && L[i + 1][j] >= L[i][j + 1])) ops.push({ t: "-", text: a[i], o: ++i, n: j })
     else ops.push({ t: "+", text: b[j], o: i, n: ++j })
   }
-  // 一段改动里先删后增（与 git 的输出一致）
+  // Emit deletions before additions within a hunk (matches git output)
   for (let s = 0; s < ops.length; ) {
     if (ops[s].t === " ") {
       s++
@@ -173,13 +174,13 @@ export function unifiedPatch(path: string, a: readonly string[], b: readonly str
   return out.join("\n") + "\n"
 }
 
-/** 只要代码行（流内 diff 卡：没有折叠条） */
+/** Code lines only (inline diff card: no fold bars) */
 export function patchLines(patch: string): { rows: DiffLine[]; added: number; removed: number } {
   const p = parsePatch(patch)
   return { rows: p.hunks.flatMap((h) => h.lines), added: p.added, removed: p.removed }
 }
 
-/* ------------------------------------------------------------------ 词级高亮 */
+/* ------------------------------------------------------------------ Word-level highlight */
 
 const WORD = /(\s+|[A-Za-z0-9_$]+|[^\sA-Za-z0-9_$])/g
 
@@ -222,7 +223,7 @@ function diffMarks(a: string, b: string): [Range | null, Range | null] {
     const start = w.slice(0, pre).join("").length
     const end = w.join("").length - w.slice(w.length - suf).join("").length
     if (end <= start) return null
-    // 只差行首缩进时不标
+    // Do not highlight when only leading indentation differs
     if (w.slice(pre, w.length - suf).join("").trim() === "") return null
     return [start, end]
   }

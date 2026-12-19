@@ -9,39 +9,40 @@ import { turnEndAnnouncement } from "@/pi/model/composerInput"
 import { DELIVERY_LABEL } from "./options"
 import { PiCMenu } from "./PiCMenu"
 import { C_ERROR, C_SECONDARY, menuRowH, ROW_FOCUS, rowText, TOUCH_44_DOWN, type CVariant } from "./styles"
+import { translate as __piT, tpl } from "../../../i18n/index.ts"
 
-/** 框下状态行的数据（design §6.4 PiStatusRowData，跨区契约：只许加可选字段） */
+/** Data for the status row below the composer (design §6.4 PiStatusRowData, cross-lane contract: optional fields only) */
 export interface PiStatusRowData {
   /** Device segment: fixed English platform label ("This Mac" / "This PC" / "This Linux", produced by composerViewOf from the device platform; the concrete device name is only its fallback for an unknown platform) */
   device?: string
-  /** git 分支（get_git_branch，有才显示；null = 没有） */
+  /** Git branch (get_git_branch, shown when present; null = none) */
   branch?: string | null
-  /** 忙时投递方式选择器（只在运行中出现，E04） */
+  /** Busy delivery mode selector (only shown while running, E04) */
   delivery?: "steer" | "follow_up" | null
-  /** 行尾小 Spinner（运行中） */
+  /** Small trailing Spinner (while running) */
   running?: boolean
-  /** 上下文占用：≥70% 才在行尾出预警环（E13，待用户确认 8） */
+  /** Context usage: show warning ring at trailing edge only when >= 70% (E13, pending confirmation 8) */
   context?: { percent: number; trusted: boolean } | null
-  /** 一段说明文字："ThinkPad 未连接 · 在电脑上运行 attach"、"未载入"、"太长了，最多 100000 字" */
+  /** Explanatory note: "ThinkPad disconnected · run attach on desktop", "Not loaded", "Too long, max 100000 chars" */
   note?: string
   tone?: "default" | "warn" | "error"
   /**
-   * v1.3（R2-M-11，design §4.7）：原因段是不是 live region，缺省 true。false = 只作视觉、不设 role="status"
-   * （PiStatusLine 显示时连接状态由它播报，这里不重复）。样式不变。
+   * v1.3 (R2-M-11, design §4.7): whether the note segment is a live region, default true. false = visual only, no role="status"
+   * (PiStatusLine announces connection state when visible, avoiding duplicate announcements). Style unchanged.
    */
   live?: boolean
-  /** 可复制的命令（attach 命令等）：状态行下面另起一行 PiCopyField */
+  /** Copyable command (attach command, etc.): renders a PiCopyField row below the status row */
   copy?: string
-  /** v1.2（K08）扩展 statuses：最多 2 段、每段最多 24 字，状态行右侧灰字；手机上有 note 时不显示 */
+  /** v1.2 (K08) extension statuses: max 2 segments, 24 chars each, gray text on right; hidden on phone when note is present */
   extra?: string[]
-  /** P4（design §4.7）：上一个回合以出错结束。回合结束播报区据此读"这一轮出错了"（否则"回合已完成"） */
+  /** P4 (design §4.7): previous turn ended with an error. Turn announcer reads "This turn failed" (otherwise "Turn complete") */
   turnError?: boolean
 }
 
-/** 上下文预警环的阈值（E13：现有 contextUsage.ts 的口径，≥70% 才常显） */
+/** Context warning ring threshold (E13: contextUsage.ts rule, always visible at >= 70%) */
 export const CONTEXT_WARN_PERCENT = 70
 
-/** K08 扩展 statuses 的上限：最多 2 段、每段最多 24 字（超出截断加"…"） */
+/** K08 extension statuses cap: max 2 segments, 24 chars each (truncate with "..." beyond) */
 export const STATUS_EXTRA_MAX = 2
 export const STATUS_EXTRA_CHARS = 24
 export function statusExtraOf(extra: string[] | undefined): string[] {
@@ -58,23 +59,23 @@ export function statusExtraOf(extra: string[] | undefined): string[] {
 export interface PiComposerStatusRowProps extends Omit<ComponentProps<"div">, "children"> {
   variant: CVariant
   status: PiStatusRowData
-  /** 行尾附加内容 */
+  /** Trailing extra content */
   trailing?: ReactNode
-  /** P4：true = 静态态；不传时取 PiStaticContext */
+  /** P4: true = static mode; defaults to PiStaticContext */
   static?: boolean
-  /** P4：改投递方式（投递选择器的菜单） */
+  /** P4: change delivery mode (delivery selector menu) */
   onDeliveryChange?: (value: "steer" | "follow_up") => void
-  /** P4：投递菜单受控的打开状态（手机由容器开 sheet：只回调这里） */
+  /** P4: controlled open state for delivery menu (phone opens sheet in container: callback only) */
   deliveryOpen?: boolean
   onDeliveryOpenChange?: (open: boolean) => void
 }
 
 /**
- * composer 框下的状态行（design §1.6、§5）：左投递方式选择器 → 设备 · 分支 → 说明；右端预警环 / Spinner。
- * 桌面高 28、手机高 32。投递选择器 = PiDeliveryMenu 的触发器（文字 + ∨，不画框）。
- * 有 copy 时下面另起一行 PiCopyField（shared）。
- * 参照 ch4/ComposerStatusRow 的排法（图标 + 灰字、段间 12），文案与段落是 Pi 自己的。
- * 实时区域（§4.7）：原因段按 status.live 设 role="status"；回合结束的播报区是 PiTurnAnnouncer（dock 常驻挂一个）。
+ * Status row below composer (design §1.6, §5): left delivery selector → device · branch → note; right warning ring / Spinner.
+ * Desktop height 28, phone height 32. Delivery selector = PiDeliveryMenu trigger (text + ∨, no box).
+ * Renders PiCopyField (shared) on a new line below when copy is set.
+ * Mirrors ch4/ComposerStatusRow layout (icon + gray text, 12px gaps) with Pi own copy and segments.
+ * Live regions (§4.7): note sets role="status" per status.live; turn-end announcer is PiTurnAnnouncer (always mounted in dock).
  */
 export function PiComposerStatusRow({
   variant,
@@ -91,10 +92,10 @@ export function PiComposerStatusRow({
   const phone = variant === "phone"
   const text = phone ? "text-[13px]" : "text-(length:--cw-text-sm)"
   const { delivery, running, note, tone = "default", context, copy, live = true } = status
-  // §1.6 D-02：手机有原因时只写原因，不写设备 / 分支；桌面写"原因 · 设备 · 分支"
+  // §1.6 D-02: phone with note shows only note (no device / branch); desktop shows "note · device · branch"
   const device = phone && note ? undefined : status.device
   const branch = phone && note ? undefined : status.branch
-  // K08：扩展 statuses 最多 2 段、每段最多 24 字；手机上有原因时不显示
+  // K08: extension statuses max 2 segments, 24 chars each; hidden on phone when note is present
   const extra = phone && note ? [] : statusExtraOf(status.extra)
   const ring =
     context != null && context.trusted && context.percent >= CONTEXT_WARN_PERCENT ? (
@@ -155,7 +156,7 @@ export function PiComposerStatusRow({
         </span>
       )}
       {extra.length > 0 && (
-        // 排在右侧；宽度不够时 extra 先截断（设备 · 分支在左侧优先），单段 span 才能 truncate
+        // Right-aligned; when narrow, extra truncates first (device · branch on left takes priority); single span enables truncate
         <span
           data-slot="pi-composer-status-extra"
           className={cn("ml-auto min-w-0 shrink-[4] truncate whitespace-nowrap", C_SECONDARY)}
@@ -166,7 +167,7 @@ export function PiComposerStatusRow({
       <span className={cn("inline-flex shrink-0 items-center gap-2", extra.length === 0 && "ml-auto")}>
         {trailing}
         {ring}
-        {running && <PiSpinner size={phone ? 14 : 12} label="运行中" />}
+        {running && <PiSpinner size={phone ? 14 : 12} label={__piT("Running")} />}
       </span>
     </div>
   )
@@ -180,9 +181,9 @@ export function PiComposerStatusRow({
 }
 
 /**
- * 回合结束的播报区（design §4.7，P4）：一个常驻、视觉隐藏的 polite 区，和原因段分开、不受 status.live 影响。
- * running 从 true 变成 false 时读一次"回合已完成"（error 时"这一轮出错了"）；下一个回合开始时清空，同一句下次也会再读。
- * 流式正文、运行行、倒计时都不进这里。静态画廊不挂（冻结版没有回合结束事件）。
+ * Turn-end announcer (design §4.7, P4): persistent, visually hidden polite region, separate from note and unaffected by status.live.
+ * Announces once when running flips true → false ("Turn complete", or "This turn failed" on error); clears on next turn start so repeats still announce.
+ * Streaming text, running rows, and countdowns do not go here. Not mounted in static gallery (no turn-end events).
  */
 export function PiTurnAnnouncer({ running, error = false }: { running: boolean; error?: boolean }) {
   const [text, setText] = useState("")
@@ -202,15 +203,15 @@ export function PiTurnAnnouncer({ running, error = false }: { running: boolean; 
 export interface PiDeliveryMenuProps extends Omit<ComponentProps<"button">, "value">, PiOverlayControl {
   variant: CVariant
   value: "steer" | "follow_up"
-  /** P4：选中一项（插入当前回合 / 等这轮结束） */
+  /** P4: select an item (interrupt current turn / wait for turn to finish) */
   onValueChange?: (value: "steer" | "follow_up") => void
 }
 
 /**
- * 投递方式选择器（E04）：运行中时状态行左端的"插入当前回合 ∨ / 等这轮结束 ∨"。
- * 打开后的两项菜单（插入当前回合 / 等这轮结束）没有出图（states）；位置借 Cursor 框下环境选择器（§8）。
- * 静态态：只画选择器（open = 画成打开态）。可交互：桌面是锚定菜单（PiCMenu + PiDeliveryOptions）；
- * 手机由容器开 sheet（点选择器只回调 onOpenChange(true)，sheet 里放 PiDeliveryOptions bare）。
+ * Delivery mode selector (E04): shown at left of status row while running ("Insert into turn ∨ / Wait for turn ∨").
+ * Opened 2-item menu has no screenshot (states); placement borrows Cursor environment selector below box (§8).
+ * Static: renders selector only (open = drawn open). Interactive: anchored menu on desktop (PiCMenu + PiDeliveryOptions);
+ * phone opens sheet in container (clicking only calls onOpenChange(true) with bare PiDeliveryOptions inside).
  */
 export function PiDeliveryMenu({ variant, value, open, onOpenChange, static: staticProp, onValueChange, className, onClick, ...rest }: PiDeliveryMenuProps) {
   const isStatic = usePiStatic(staticProp)
@@ -221,10 +222,10 @@ export function PiDeliveryMenu({ variant, value, open, onOpenChange, static: sta
       tone="secondary"
       size={phone ? "md" : "sm"}
       label={DELIVERY_LABEL[value]}
-      aria-label={`投递方式：${DELIVERY_LABEL[value]}，切换`}
+      aria-label={tpl`Delivery mode: ${DELIVERY_LABEL[value]}, toggle`}
       aria-haspopup={!isStatic && phone ? "dialog" : "menu"}
       open={isStatic ? open : phone ? open : undefined}
-      // 手机：点击区只向下外扩（P6.3，design §4.4 M-11：上沿离 composer 胶囊 ≥ 8，不压它的点击区）
+      // Phone: extend hit area downward only (P6.3, design §4.4 M-11: top edge stays >= 8px below composer pill)
       className={cn("shrink-0", C_SECONDARY, phone && TOUCH_44_DOWN, className)}
       onClick={!isStatic && phone ? () => onOpenChange?.(!open) : onClick}
       {...rest}
@@ -239,8 +240,8 @@ export function PiDeliveryMenu({ variant, value, open, onOpenChange, static: sta
 }
 
 /**
- * 投递菜单的两项（P4）：放在 PiMenu 里是 Radix 下拉菜单（↑↓ 焦点在行间移动、Enter 选中、选中后关）；
- * bare（手机 sheet 的内容）时是两行可点的单选行，选中后由调用方关 sheet。
+ * Two delivery menu items (P4): inside PiMenu they render as Radix dropdown items (↑↓ move focus, Enter selects and closes);
+ * bare (phone sheet content) renders two clickable radio rows; caller closes the sheet on selection.
  */
 export function PiDeliveryOptions({
   variant,
@@ -258,7 +259,7 @@ export function PiDeliveryOptions({
   if (bare) {
     const t = rowText(variant)
     return (
-      <div data-slot="pi-delivery-menu" role="menu" aria-label="投递方式" className="flex flex-col">
+      <div data-slot="pi-delivery-menu" role="menu" aria-label={__piT("Delivery mode")} className="flex flex-col">
         {options.map((v) => (
           <button
             key={v}
@@ -282,7 +283,7 @@ export function PiDeliveryOptions({
     )
   }
   return (
-    <MenuSurface {...surface} data-slot="pi-delivery-menu" aria-label="投递方式" className="w-[200px]">
+    <MenuSurface {...surface} data-slot="pi-delivery-menu" aria-label={__piT("Delivery mode")} className="w-[200px]">
       {options.map((v) => (
         <MenuItem key={v} role="menuitemradio" aria-checked={v === value} checked={v === value} onSelect={() => onValueChange?.(v)}>
           {DELIVERY_LABEL[v]}

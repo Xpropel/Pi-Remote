@@ -1,8 +1,8 @@
-// 设置页 v2 · 第 5 轮修复回归（纯 Node，不启动浏览器）：
-//   1. MULTI-01 跨标签页按字段 merge：A 改外观、B 改无关项都保留；快捷键按动作合并；
-//   2. storage 事件同步（源码接线）与不再整包写回；
-//   3. OFFLINE-01 / OFFLINE-02：设备离线时使用活动标缓存态并锁定分段、模型刷新禁用且有原因；
-//   4. LAYOUT-01 / VIS-01：长字符串断行、添加设备行的盒内溢出修正。
+// Settings v2 · Round 5 regression fixes (pure Node, no browser):
+//   1. MULTI-01 cross-tab per-field merge: tab A changes appearance, tab B changes unrelated pref, both persist; shortcuts merge per action;
+//   2. storage event sync (source wiring) without full-object overwrite;
+//   3. OFFLINE-01 / OFFLINE-02: usage shows cached state and locks segments when offline; model refresh is disabled with reason;
+//   4. LAYOUT-01 / VIS-01: long-string wrapping and add-device row containment.
 import test from "node:test"
 import assert from "node:assert/strict"
 import fs from "node:fs"
@@ -25,21 +25,21 @@ function memoryStorage() {
 }
 
 /* ------------------------------------------------------------------ */
-/* MULTI-01 按字段 merge                                                */
+/* MULTI-01 per-field merge                                           */
 /* ------------------------------------------------------------------ */
 
-test("MULTI-01 两个标签页改不同字段：后写的 patch 不覆盖先写字段", () => {
+test("MULTI-01 two tabs editing different fields: later patch does not overwrite earlier field", () => {
   const storage = memoryStorage()
-  // A：切浅色（只改 appearanceTheme）
+  // A: switch to light (appearanceTheme only)
   const afterA = model.patchSettingsLocal(storage, { appearanceTheme: "light" })
   assert.equal(afterA.appearanceTheme, "light")
 
-  // B：改无关的减少动态效果（B 的内存里 appearanceTheme 仍是旧值，但只提交自己的 patch）
+  // B: change unrelated reducedMotion (B still holds stale appearanceTheme in memory, submits only its own patch)
   const afterB = model.patchSettingsLocal(storage, { reducedMotion: true })
   assert.equal(afterB.reducedMotion, true)
-  assert.equal(afterB.appearanceTheme, "light", "B 的无关写入把 A 的 appearanceTheme 回退了")
+  assert.equal(afterB.appearanceTheme, "light", "unrelated write from B reverted A's appearanceTheme")
 
-  // 第三个标签页再改别的字段也不影响前两项
+  // Third tab changing other fields preserves the first two
   const afterC = model.patchSettingsLocal(storage, { notifySound: true, usageRange: "weekly" })
   assert.equal(afterC.notifySound, true)
   assert.equal(afterC.usageRange, "weekly")
@@ -50,18 +50,18 @@ test("MULTI-01 两个标签页改不同字段：后写的 patch 不覆盖先写�
   assert.equal(JSON.parse(storage.getItem(model.SETTINGS_STORAGE_KEY)).v, model.SETTINGS_STORAGE_VERSION)
 })
 
-test("MULTI-01 快捷键按动作合并：A/B 各改一个动作都保留", () => {
+test("MULTI-01 shortcuts merge per action: edits from A and B both persist", () => {
   const defaults = model.createDefaultSettingsPrefs()
   const latest = { ...defaults.shortcuts, newSession: ["Ctrl", "N"] }
-  // B 页面的 prefs 里还是默认表（过期），本次只改了 globalSearch。
+  // Tab B still has defaults (stale) and only changed globalSearch.
   const nextFromB = { ...defaults.shortcuts, globalSearch: ["Ctrl", "K"] }
   const merged = model.mergeSettingsShortcuts(defaults.shortcuts, latest, nextFromB)
-  assert.deepEqual(merged.newSession, ["Ctrl", "N"], "B 的过期整表把 A 改的 newSession 盖回去了")
+  assert.deepEqual(merged.newSession, ["Ctrl", "N"], "stale table from B overwrote A's newSession")
   assert.deepEqual(merged.globalSearch, ["Ctrl", "K"])
-  assert.deepEqual(merged.archiveSession, defaults.shortcuts.archiveSession, "未改动作保持最新存储值")
+  assert.deepEqual(merged.archiveSession, defaults.shortcuts.archiveSession, "unchanged action keeps latest stored value")
 })
 
-test("MULTI-01 恢复默认是显式整份替换（不是 merge）", () => {
+test("MULTI-01 reset defaults performs explicit full replacement (not merge)", () => {
   const storage = memoryStorage()
   model.patchSettingsLocal(storage, { appearanceTheme: "light", reducedMotion: true, defaultDeviceId: "d-x" })
   const reset = model.replaceSettingsLocal(storage, model.resetSettingsPrefs())
@@ -71,7 +71,7 @@ test("MULTI-01 恢复默认是显式整份替换（不是 merge）", () => {
   assert.deepEqual(model.loadSettingsLocal(storage).prefs, reset)
 })
 
-test("MULTI-01 settingsPrefsEqual 逐字段（含快捷键动作）", () => {
+test("MULTI-01 settingsPrefsEqual checks every field including shortcut actions", () => {
   const base = model.createDefaultSettingsPrefs()
   assert.equal(model.settingsPrefsEqual(base, model.createDefaultSettingsPrefs()), true)
   assert.equal(model.settingsPrefsEqual(base, model.setSettingsPref(base, "appearanceTheme", "light")), false)
@@ -79,29 +79,29 @@ test("MULTI-01 settingsPrefsEqual 逐字段（含快捷键动作）", () => {
   assert.equal(
     model.settingsPrefsEqual(base, model.mergeSettingsPrefs(base, { shortcuts: { ...base.shortcuts, newSession: ["Ctrl", "N"] } })),
     false,
-    "快捷键动作变化要能被 storage 同步识别",
+    "shortcut action changes must be detected by storage sync",
   )
   const sameShortcuts = model.mergeSettingsPrefs(base, { shortcuts: { ...base.shortcuts } })
   assert.equal(model.settingsPrefsEqual(base, sameShortcuts), true)
 })
 
-test("MULTI-01 设置 Context：读最新存储再写、监听 storage、不再整包覆盖", () => {
+test("MULTI-01 SettingsContext: reads latest storage before writing, listens to storage, never writes stale full object", () => {
   const source = read("ui/src/pi/settings/SettingsContext.tsx")
-  assert.match(source, /loadSettingsLocal\(target\(\)\)\.prefs/, "写入前未读最新存储")
-  assert.match(source, /mergeSettingsPrefs\(latest, effective\)/, "未把本次 patch 合并到最新偏好")
-  assert.match(source, /mergeSettingsShortcuts\(/, "快捷键未按动作合并")
-  assert.match(source, /window\.addEventListener\("storage", onStorage\)/, "缺少跨标签页 storage 同步")
-  assert.match(source, /settingsPrefsEqual\(latest, latestPrefs\.current\)/, "storage 同步未做值比较")
-  assert.match(source, /window\.dispatchEvent\(new Event\(SETTINGS_PREFS_EVENT\)\)/, "写入后未当帧广播")
-  assert.doesNotMatch(source, /setPrefs\(\(current\) => setSettingsPref\(current/, "仍在用旧 state 整包写回")
-  assert.doesNotMatch(source, /useEffect\(\(\) => \{\s*saveSettingsLocal\(target\(\), prefs\)/, "不能每次渲染都把整个 prefs 写回")
+  assert.match(source, /loadSettingsLocal\(target\(\)\)\.prefs/, "must read latest storage before write")
+  assert.match(source, /mergeSettingsPrefs\(latest, effective\)/, "must merge patch onto latest prefs")
+  assert.match(source, /mergeSettingsShortcuts\(/, "shortcuts must merge per action")
+  assert.match(source, /window\.addEventListener\("storage", onStorage\)/, "missing cross-tab storage sync")
+  assert.match(source, /settingsPrefsEqual\(latest, latestPrefs\.current\)/, "storage sync must compare values")
+  assert.match(source, /window\.dispatchEvent\(new Event\(SETTINGS_PREFS_EVENT\)\)/, "must broadcast in same frame after write")
+  assert.doesNotMatch(source, /setPrefs\(\(current\) => setSettingsPref\(current/, "must not write back stale state")
+  assert.doesNotMatch(source, /useEffect\(\(\) => \{\s*saveSettingsLocal\(target\(\), prefs\)/, "must not write whole prefs on every render")
 })
 
 /* ------------------------------------------------------------------ */
-/* 设备离线判断                                                        */
+/* device offline detection                                           */
 /* ------------------------------------------------------------------ */
 
-test("设备离线只看 relay 的 devices / selectedDevice.online 字段", () => {
+test("device offline checks only relay devices / selectedDevice.online fields", () => {
   assert.equal(
     model.settingsDeviceOfflineOf({ deviceMode: true, selectedDevice: { online: false }, selectedDeviceId: "d-win" }),
     true,
@@ -115,42 +115,42 @@ test("设备离线只看 relay 的 devices / selectedDevice.online 字段", () =
       devices: [{ id: "d-win", online: false }],
     }),
     true,
-    "selectedDevice 缺失时要回落 devices 名册",
+    "must fall back to devices roster when selectedDevice is missing",
   )
-  assert.equal(model.settingsDeviceOfflineOf({ deviceMode: true, selectedDevice: null, devices: [] }), false, "没有设备不算离线")
-  assert.equal(model.settingsDeviceOfflineOf({ deviceMode: false, selectedDevice: { online: false } }), false, "非设备模式不门控")
+  assert.equal(model.settingsDeviceOfflineOf({ deviceMode: true, selectedDevice: null, devices: [] }), false, "no devices is not offline")
+  assert.equal(model.settingsDeviceOfflineOf({ deviceMode: false, selectedDevice: { online: false } }), false, "no gating outside device mode")
 })
 
 /* ------------------------------------------------------------------ */
-/* OFFLINE-01 / OFFLINE-02                                             */
+/* OFFLINE-01 / OFFLINE-02                                            */
 /* ------------------------------------------------------------------ */
 
-test("OFFLINE-01 使用活动：设备离线 / relay 缓存时明示缓存态并锁定分段", () => {
+test("OFFLINE-01 Usage: marks cached state and locks segmented controls when device offline or relay cached", () => {
   const page = read("ui/src/pi/settings/pages/UsagePage.tsx")
   assert.match(page, /settingsDeviceOfflineOf\(relay\)/)
   assert.match(page, /const offlineCache = deviceOffline \|\| usage\.stale \|\| usage\.reason === "device_offline"/)
-  assert.match(page, /disabled=\{offlineCache\}/, "统计指标 / 查看方式未在缓存态禁用")
-  assert.match(page, /data-settings-usage-offline=/, "缺少可测的缓存态标记")
-  assert.match(page, /设备离线，显示上次缓存的数据（可能不是最新）/)
-  assert.match(page, /统计指标 \/ 查看方式已锁定/)
+  assert.match(page, /disabled=\{offlineCache\}/, "metric / view toggles must be disabled in cache mode")
+  assert.match(page, /data-settings-usage-offline=/, "missing testable offline cache marker")
+  assert.match(page, /Device offline; showing the last cached data \(may not be up to date\)/)
+  assert.match(page, /Metrics \/ view options are locked/)
 
   const mobile = read("ui/src/pi/settings/mobile/pages/UsagePage.tsx")
   assert.match(mobile, /disabled=\{offlineCache\}/)
-  assert.match(mobile, /设备离线，显示上次缓存的数据（可能不是最新）/)
+  assert.match(mobile, /Device offline; showing the last cached data \(may not be up to date\)/)
 })
 
-test("OFFLINE-02 模型页：设备离线时刷新模型目录禁用并写明原因", () => {
+test("OFFLINE-02 ModelPage: disables model catalog refresh when device is offline with reason", () => {
   const page = read("ui/src/pi/settings/pages/ModelPage.tsx")
   assert.match(page, /const deviceOffline = settingsDeviceOfflineOf\(relay\)/)
-  assert.match(page, /disabled=\{!refreshReady \|\| modelsLoading\}/, "刷新模型目录仍可在离线时点击")
-  assert.match(page, /设备离线，无法刷新模型目录；设备恢复连接后可重新读取/, "缺少离线原因")
+  assert.match(page, /disabled=\{!refreshReady \|\| modelsLoading\}/, "refresh button must stay disabled when offline")
+  assert.match(page, /Device is offline, so the model catalog can't be refreshed; try again when the device reconnects/, "missing offline reason")
 })
 
 /* ------------------------------------------------------------------ */
-/* LAYOUT-01 / VIS-01                                                  */
+/* LAYOUT-01 / VIS-01                                                 */
 /* ------------------------------------------------------------------ */
 
-test("LAYOUT-01 长 URL / 长字符串在页盒内断行", () => {
+test("LAYOUT-01 long URLs / strings wrap inside page box", () => {
   const css = read("ui/src/pi/settings/settings.css")
   assert.match(css, /\.settings-page \{[^}]*overflow-wrap: anywhere/s)
   assert.match(css, /\.settings-page \{[^}]*word-break: break-word/s)
@@ -162,9 +162,9 @@ test("LAYOUT-01 长 URL / 长字符串在页盒内断行", () => {
   assert.match(css, /\.settings-row-title-text \{[^}]*overflow-wrap: anywhere/s)
 })
 
-test("VIS-01 添加设备行不再越出页盒", () => {
+test("VIS-01 add-device row stays contained within page box", () => {
   const devices = read("ui/src/pi/settings/pages/devices.css")
-  // 页面作用域（0,2,0）压过外壳 `.settings-root button`（0,1,1）；width/margin 必须一起生效。
+  // Page scope (0,2,0) overrides shell `.settings-root button` (0,1,1); width and margin must apply together.
   assert.match(devices, /\.settings-devices \.settings-device-add \{[^}]*width: calc\(100% \+ 32px\)/s)
   assert.match(devices, /\.settings-devices \.settings-device-add \{[^}]*margin: 0 -16px/s)
   assert.doesNotMatch(devices, /^\.settings-device-add \{\n  display: flex;[\s\S]*?width: calc\(100% \+ 32px\)/m)

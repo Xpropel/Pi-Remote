@@ -1,7 +1,7 @@
 /**
- * s3/terminal-ended：命令几分钟前就跑完了、页面重开过（relay 只补回 60 秒内结束的命令），右侧终端视图打开。
- * terminalItems 是空的：终端视图从对话里的三张命令卡重建历史（terminalModel 的 terminalSessionItems），
- * 失败那条照流里的卡写「失败 · 退出 1」；重建的条目没有起止时刻，不写耗时。第四轮这里还是空态「都已结束」。
+ * s3/terminal-ended: commands finished minutes ago and the page reloaded (relay only restores commands that ended within the last 60s); right-hand terminal pane is open.
+ * terminalItems is empty: the terminal pane reconstructs history from the three command cards in the transcript (terminalSessionItems in terminalModel);
+ * the failed entry matches the card label "Failed · exit 1"; reconstructed entries lack start/end timestamps so no duration is shown. In round 4 this still showed the empty state "All finished".
  */
 import type { Block, Item } from "../../../../relay/transcript.ts"
 import { BASE, tool, transcriptOf } from "../shared.ts"
@@ -28,36 +28,36 @@ function assistant(key: string, at: number, durationMs: number, stopReason: stri
 }
 
 const FAILED = [
-  `✔ 加入购物车 (0.5ms)`,
-  `✖ 合计金额 (0.4ms)`,
+  `✔ Add to cart (0.5ms)`,
+  `✖ Total amount (0.4ms)`,
   `  AssertionError [ERR_ASSERTION]: Expected values to be strictly equal:`,
   `  + 29.9`,
   `  - 30`,
-  `✔ 空购物车 (0.1ms)`,
+  `✔ Empty cart (0.1ms)`,
   `ℹ tests 3`,
   `ℹ pass 2`,
   `ℹ fail 1`,
 ].join("\n")
-const PASSED = [`✔ 加入购物车 (0.5ms)`, `✔ 合计金额 (0.2ms)`, `✔ 空购物车 (0.1ms)`, `ℹ tests 3`, `ℹ pass 3`, `ℹ fail 0`, ``].join("\n")
+const PASSED = [`✔ Add to cart (0.5ms)`, `✔ Total amount (0.2ms)`, `✔ Empty cart (0.1ms)`, `ℹ tests 3`, `ℹ pass 3`, `ℹ fail 0`, ``].join("\n")
 
 const ITEMS: Item[] = [
-  { kind: "user", key: "u-s3t-1", text: "跑一下测试和 lint", images: [], timestamp: T0, from: "remote", status: "delivered" },
+  { kind: "user", key: "u-s3t-1", text: "Run tests and lint", images: [], timestamp: T0, from: "remote", status: "delivered" },
   assistant("a-s3t-2", T0 + 2 * S, 5 * S, "toolUse", [
-    { kind: "text", text: "先跑测试：" },
+    { kind: "text", text: "Running tests first:" },
     tool("t-s3t-test1", "bash", { command: "node --test" }, `${FAILED}\n\nCommand exited with code 1`, { state: "output-error" }),
   ]),
   assistant("a-s3t-3", T0 + 9 * S, 4 * S, "toolUse", [
-    { kind: "text", text: "合计金额少了运费，`total()` 里加上再跑：" },
+    { kind: "text", text: "Total amount missed shipping — adding it in `total()` and rerunning:" },
     tool("t-s3t-test2", "bash", { command: "node --test" }, PASSED),
   ]),
   assistant("a-s3t-4", T0 + 15 * S, 3 * S, "toolUse", [tool("t-s3t-lint", "bash", { command: "npx eslint ." }, "")]),
-  assistant("a-s3t-5", T0 + 20 * S, 4 * S, "stop", [{ kind: "text", text: "修好了：3 个测试都通过，lint 也没有报错。" }], 4_200),
+  assistant("a-s3t-5", T0 + 20 * S, 4 * S, "stop", [{ kind: "text", text: "Fixed: all 3 tests pass and lint is clean." }], 4_200),
 ]
 
 const fixture: PiLiveFixture = {
   id: "s3-terminal-ended",
   now: MOCK_NOW,
-  note: "S3 第五轮：命令早已结束、页面重开后 terminalItems 为空；终端视图从对话里的命令卡重建出 3 条（失败那条写退出码，不写耗时）。",
+  note: "S3 round 5: commands ended long ago and terminalItems is empty after reload; terminal pane reconstructs 3 entries from transcript command cards (exit code shown on failure, no duration).",
   relay: {
     ...BASE,
     transcript: transcriptOf(ITEMS),

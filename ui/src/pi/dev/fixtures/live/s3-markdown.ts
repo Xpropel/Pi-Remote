@@ -1,8 +1,8 @@
 /**
- * s3/markdown：r-s1 换成一个 markdown 丰富的已完成回合，给对话流的正文排版和卡片几何对图。
- * 回合里有：思考、探索（grep + read）、跑失败的终端卡（输出末尾带 pi 的 "Command exited with code 1"）、跑通的终端卡；
- * 收尾正文 = 标题、嵌套列表（三层）、长表格（8 行 4 列、格里有行内代码）、带语言 / 不带语言的代码块、两段引用、链接、长 URL。
- * 形状照真实会话（D:\pi-e2e\s3 里 DeepSeek 的回答）改写，内容是虚构的示例项目。
+ * s3/markdown: replaces r-s1 with a markdown-rich completed turn for verifying prose typography and card geometry in the conversation stream.
+ * Turn contains: thinking, exploration (grep + read), a failed terminal card (ending with pi's "Command exited with code 1"), and a passing terminal card;
+ * final message = headings, nested list (3 levels), long table (8 rows x 4 columns with inline code), fenced code blocks (with and without language), two blockquote paragraphs, links, and a long URL.
+ * Shape modeled after a real session (DeepSeek output in D:\pi-e2e\s3) using a fictional sample project.
  */
 import type { Block, Item } from "../../../../relay/transcript.ts"
 import { BASE, tool, transcriptOf } from "../shared.ts"
@@ -29,7 +29,7 @@ function assistant(key: string, at: number, durationMs: number, stopReason: stri
 }
 
 const FORMAT_JS = [
-  `// 把分（整数）格式化成 "¥12.30" 这样的字符串`,
+  `// Format integer cents as a currency string such as "¥12.30"`,
   `function formatPrice(cents) {`,
   `  const sign = cents < 0 ? "-" : ""`,
   `  const abs = Math.abs(cents)`,
@@ -43,9 +43,9 @@ const FORMAT_JS = [
 ].join("\n")
 
 const FAILED_RUN = [
-  `✔ 普通价格 (0.4ms)`,
-  `✔ 负数 (0.1ms)`,
-  `✖ 千分位 (0.6ms)`,
+  `✔ regular price (0.4ms)`,
+  `✔ negative number (0.1ms)`,
+  `✖ thousands separator (0.6ms)`,
   `  AssertionError [ERR_ASSERTION]: Expected values to be strictly equal:`,
   `  + actual - expected`,
   ``,
@@ -58,42 +58,42 @@ const FAILED_RUN = [
   `Command exited with code 1`,
 ].join("\n")
 
-const PASSED_RUN = [`✔ 普通价格 (0.4ms)`, `✔ 负数 (0.1ms)`, `✔ 千分位 (0.2ms)`, `ℹ tests 3`, `ℹ pass 3`, `ℹ fail 0`, ``].join("\n")
+const PASSED_RUN = [`✔ regular price (0.4ms)`, `✔ negative number (0.1ms)`, `✔ thousands separator (0.2ms)`, `ℹ tests 3`, `ℹ pass 3`, `ℹ fail 0`, ``].join("\n")
 
-const EXPLAIN = `## formatPrice 是怎么工作的
+const EXPLAIN = `## How formatPrice works
 
-把**以分为单位的整数**格式化成人民币字符串：负数加 \`-\`，整数部分每三位一个逗号，分补齐两位。思路和 [Intl.NumberFormat](https://developer.mozilla.org/zh-CN/docs/Web/JavaScript/Reference/Global_Objects/Intl/NumberFormat) 的 \`currency\` 样式一致，但不依赖运行环境的区域设置。
+Formats an **integer amount in cents** as a CNY string: adds \`-\` for negatives, inserts a comma every three digits in the integer part, and zero-pads cents to two digits. Follows the same idea as [Intl.NumberFormat](https://developer.mozilla.org/en-US/docs/Web/JavaScript/Reference/Global_Objects/Intl/NumberFormat) with \`currency\` style, without depending on runtime locale settings.
 
-### 处理步骤
+### Steps
 
-1. **取符号**：\`cents < 0\` 时记下 \`-\`，后面一律用绝对值计算。
-   - 例：\`-1230\` → 符号 \`-\`，绝对值 \`1230\`
-   - 符号放在 \`¥\` 前面（\`-¥12.30\`），和财务报表一致
-2. **拆整数与分**：全程整数运算，不碰浮点。
+1. **Extract sign**: when \`cents < 0\`, record \`-\` and compute everything else on the absolute value.
+   - Example: \`-1230\` → sign \`-\`, abs \`1230\`
+   - Sign goes before \`¥\` (\`-¥12.30\`), matching financial statements
+2. **Split whole units and cents**: pure integer math with no floating-point arithmetic.
    - \`yuan = Math.floor(abs / 100)\`
-   - \`fen = abs % 100\`，再补齐两位：
+   - \`fen = abs % 100\`, padded to two digits:
      - \`5\` → \`05\`
      - \`50\` → \`50\`
-3. **加千分位**：正则 \`\\B(?=(\\d{3})+(?!\\d))\` 从个位往左每三位插一个逗号。
+3. **Add thousands separators**: regex \`\\B(?=(\\d{3})+(?!\\d))\` inserts a comma every three digits from right to left.
 
-### 规则一览
+### Rules summary
 
-| 场景 | 输入（分） | 输出 | 说明 |
+| Case | Input (cents) | Output | Notes |
 | --- | --- | --- | --- |
-| 普通价格 | \`1230\` | \`¥12.30\` | 分补齐两位 |
-| 零 | \`0\` | \`¥0.00\` | 不写成 \`¥0\` |
-| 负数 | \`-1230\` | \`-¥12.30\` | 符号在货币符号前面 |
-| 千分位 | \`1234500\` | \`¥12,345.00\` | 每三位一个逗号 |
-| 百万级 | \`123456789\` | \`¥1,234,567.89\` | 逗号可以有好几个 |
-| 一分钱 | \`1\` | \`¥0.01\` | 整数部分补 \`0\` |
-| 非整数 | \`12.5\` | 抛 \`TypeError\` | 调用方必须先取整，免得把浮点误差藏起来 |
-| 超大值 | \`Number.MAX_SAFE_INTEGER\` | \`¥90,071,992,547,409.91\` | 超过安全整数时结果不可信，调用方自己校验 |
+| Regular price | \`1230\` | \`¥12.30\` | Cents padded to two digits |
+| Zero | \`0\` | \`¥0.00\` | Not formatted as \`¥0\` |
+| Negative | \`-1230\` | \`-¥12.30\` | Sign precedes currency symbol |
+| Thousands | \`1234500\` | \`¥12,345.00\` | Comma every three digits |
+| Millions | \`123456789\` | \`¥1,234,567.89\` | Supports multiple commas |
+| One cent | \`1\` | \`¥0.01\` | Whole part defaults to \`0\` |
+| Non-integer | \`12.5\` | throws \`TypeError\` | Caller must round first to avoid hiding float error |
+| Huge value | \`Number.MAX_SAFE_INTEGER\` | \`¥90,071,992,547,409.91\` | Unreliable past safe integer range; validate upstream |
 
-### 核心代码
+### Core code
 
 \`\`\`ts
 export function formatPrice(cents: number): string {
-  if (!Number.isInteger(cents)) throw new TypeError(\`cents 必须是整数：\${cents}\`)
+  if (!Number.isInteger(cents)) throw new TypeError(\`cents must be an integer: \${cents}\`)
   const sign = cents < 0 ? "-" : ""
   const abs = Math.abs(cents)
   const yuan = String(Math.floor(abs / 100)).replace(/\\B(?=(\\d{3})+(?!\\d))/g, ",")
@@ -102,43 +102,43 @@ export function formatPrice(cents: number): string {
 }
 \`\`\`
 
-测试的最后几行（原样贴出，没标语言）：
+Last few lines of test output (verbatim, no language tag):
 
 \`\`\`
-✔ 千分位 (0.2ms)
+✔ thousands separator (0.2ms)
 ℹ tests 3
 ℹ pass 3
 ℹ fail 0
 \`\`\`
 
-> 千分位对所有 ≥ 4 位的整数部分生效（如 \`¥5,000.00\`），已经覆盖注释里「超过一万」的要求。
+> Thousands separators apply to any integer part with ≥ 4 digits (e.g. \`¥5,000.00\`), covering the "over ten thousand" note in the comment.
 >
-> 只想在一万以上加逗号的话，正则改用后行断言，见 [MDN：断言](https://developer.mozilla.org/zh-CN/docs/Web/JavaScript/Guide/Regular_expressions/Assertions)。
+> If you only want commas above 10,000, use a lookbehind assertion instead; see [MDN: Assertions](https://developer.mozilla.org/en-US/docs/Web/JavaScript/Guide/Regular_expressions/Assertions).
 
-命令行跑法见 https://nodejs.org/api/test.html#running-tests-from-the-command-line ，CI 里加 \`--test-reporter=spec\` 更好读。`
+For CLI usage see https://nodejs.org/api/test.html#running-tests-from-the-command-line — pass \`--test-reporter=spec\` in CI for cleaner output.`
 
 const ITEMS: Item[] = [
   {
     kind: "user",
     key: "u-s3-1",
-    text: "补上 format.js 的千分位，跑测试；最后用标题、嵌套列表、表格、代码块和引用解释 formatPrice。",
+    text: "Add thousands separators to format.js, run the tests, and explain formatPrice using headings, nested lists, a table, code blocks, and blockquotes.",
     images: [],
     timestamp: T0,
     from: "remote",
     status: "delivered",
   },
   assistant("a-s3-2", T0 + 2 * S, 5 * S, "toolUse", [
-    { kind: "thinking", text: "**先找到定义和测试**\n\n要改 formatPrice，先 grep 出定义和用到它的测试，再读源码。" },
+    { kind: "thinking", text: "**Locate definition and tests**\n\nTo update formatPrice, grep for its definition and test call sites first, then read the source file." },
     tool("t-s3-grep", "grep", { pattern: "formatPrice", path: "." }, `format.js:2:function formatPrice(cents) {\nformat.test.js:3:const { formatPrice } = require("./format")\n`),
     tool("t-s3-read", "read", { path: "format.js" }, FORMAT_JS),
   ], 2_100),
   assistant("a-s3-3", T0 + 8 * S, 4 * S, "toolUse", [
-    { kind: "text", text: "源码里还没有千分位。先跑一遍测试看失败在哪：" },
+    { kind: "text", text: "The source doesn't add thousands separators yet. Run the tests first to see where it fails:" },
     tool("t-s3-test1", "bash", { command: "cd D:/pi-e2e/s3 && node --test 2>&1" }, FAILED_RUN, { state: "output-error" }),
   ], 3_400),
   assistant("a-s3-4", T0 + 14 * S, 6 * S, "toolUse", [
-    { kind: "thinking", text: "千分位那条失败：整数部分没加逗号。用正则从个位往左每三位插一个逗号，改完再跑。" },
-    { kind: "text", text: "加上千分位后再跑：" },
+    { kind: "thinking", text: "The thousands separator test failed because the integer part has no commas. Insert a comma every three digits from the right with regex and re-run." },
+    { kind: "text", text: "After adding thousands separators, re-run the tests:" },
     tool("t-s3-test2", "bash", { command: "cd D:/pi-e2e/s3 && node --test 2>&1" }, PASSED_RUN),
   ], 4_200),
   assistant("a-s3-5", T0 + 22 * S, 18 * S, "stop", [{ kind: "text", text: EXPLAIN }], 9_800),
@@ -147,7 +147,7 @@ const ITEMS: Item[] = [
 const fixture: PiLiveFixture = {
   id: "s3-markdown",
   now: MOCK_NOW,
-  note: "S3 第二轮：markdown 丰富的已完成回合（标题、三层嵌套列表、8 行长表格、ts / 无语言代码块、引用、链接、长 URL）；失败的终端卡按最近回合的规则展开。",
+  note: "S3 round 2: markdown-rich completed turn (headings, 3-level nested list, 8-row table, ts / plain code blocks, blockquotes, links, long URL); failed terminal card expands per latest-turn rule.",
   relay: {
     ...BASE,
     transcript: transcriptOf(ITEMS),

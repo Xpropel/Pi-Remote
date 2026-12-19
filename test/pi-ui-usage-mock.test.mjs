@@ -1,11 +1,11 @@
-// P10.3「使用活动」mock 工装单测（task-27 M1）：
-// 1. 四组 fixture 必须通过 arch `usage.activity.v1` 契约校验（`validateUsageSnapshot`）；
-// 2. 确定性：重复构建 deepEqual、无 Math.random/Date.now/wall clock；
-// 3. normal：设计样张数字（自洽口径）+ 展示串与共享 `format.ts` 完全一致；
-// 4. 模型 68/24/8、热力图长尾分档、今天格与最活跃日 tooltip 数据；
-// 5. empty / sparse / longtail 边界（0 值、数据积累中、9 天占 80%、前 4 + 其他合并）；
-// 6. 静态 JSON 快照（`.agents/.../usage-fixtures/`）与生成器一致、无敏感字段；
-// 7. 正式代码不 import fixture JSON；package.json 已注册本测试。
+// P10.3 "Usage activity" mock fixture unit tests (task-27 M1):
+// 1. All fixture groups must pass arch `usage.activity.v1` contract validation (`validateUsageSnapshot`);
+// 2. Determinism: repeated builds are deepEqual, no Math.random/Date.now/wall clock;
+// 3. design/realistic: sample numbers + display strings match shared `format.ts`;
+// 4. Models 68/24/8, heatmap long-tail buckets, today cell and most-active day tooltip data;
+// 5. empty / short / longtail boundaries (zeros, accumulating data, 9 days = 80%, top 4 + other);
+// 6. Static JSON snapshots (`.agents/.../usage-fixtures/`) match generator with no sensitive keys;
+// 7. Production code never imports fixture JSON; package.json registers this test.
 import test from "node:test"
 import assert from "node:assert/strict"
 import fs from "node:fs"
@@ -66,12 +66,12 @@ const collectForbidden = (value, hits = []) => {
   return hits
 }
 
-test("五组 fixture 均通过 usage.activity.v1 契约校验", () => {
+test("all five fixtures pass usage.activity.v1 contract validation", () => {
   assert.deepEqual(PI_UI_USAGE_FIXTURE_IDS, ["design", "realistic", "short", "empty", "longtail"])
   for (const id of PI_UI_USAGE_FIXTURE_IDS) {
     const snapshot = PI_UI_USAGE_FIXTURES[id]
     const result = validateUsageSnapshot(snapshot)
-    assert.equal(result.ok, true, `${id} 校验失败：${result.ok ? "" : result.errors.join("；")}`)
+    assert.equal(result.ok, true, `${id} validation failed: ${result.ok ? "" : result.errors.join("; ")}`)
     assert.equal(snapshot.v, "usage.activity.v1")
     assert.equal(snapshot.generatedAt, PI_UI_USAGE_MOCK_GENERATED_AT)
     assert.equal(snapshot.deviceId, PI_UI_USAGE_MOCK_DEVICE_ID)
@@ -85,18 +85,18 @@ test("五组 fixture 均通过 usage.activity.v1 契约校验", () => {
   }
 })
 
-test("fixture 确定性：重复构建 deepEqual，且生成器无 wall clock/随机", () => {
+test("fixture determinism: repeated builds are deepEqual and generator has no wall clock/randomness", () => {
   const first = piUiUsageFixtures()
   const second = piUiUsageFixtures()
   assert.deepEqual(first, second)
   assert.equal(JSON.stringify(first), JSON.stringify(second))
   for (const id of PI_UI_USAGE_FIXTURE_IDS) assert.deepEqual(PI_UI_USAGE_FIXTURES[id], first[id])
   const genSource = fs.readFileSync(path.join(ROOT, "ui/src/pi/dev/usage/generate.ts"), "utf8")
-  assert.equal(/Math\.random\s*\(/.test(genSource), false, "generate.ts 不得用 Math.random()")
-  assert.equal(/Date\.now\s*\(/.test(genSource), false, "generate.ts 不得用 Date.now()（固定 generatedAt）")
+  assert.equal(/Math\.random\s*\(/.test(genSource), false, "generate.ts must not use Math.random()")
+  assert.equal(/Date\.now\s*\(/.test(genSource), false, "generate.ts must not use Date.now() (fixed generatedAt)")
 })
 
-test("design：设计对图样张（严格保留样张数字，显式非自洽）", () => {
+test("design: visual-diff mockup sample (preserves target numbers, explicitly non-self-consistent)", () => {
   const snapshot = PI_UI_USAGE_FIXTURES.design
   const meta = piUiUsageFixtureMeta().design
   assert.equal(meta.valid, true)
@@ -104,7 +104,7 @@ test("design：设计对图样张（严格保留样张数字，显式非自洽�
   assert.deepEqual(snapshot.range, { firstDay: PI_UI_USAGE_MOCK_YEAR_START, lastDay: PI_UI_USAGE_MOCK_TODAY, days: 365 })
   assert.deepEqual(piUiUsageLast30Of(snapshot), { tokens: 12_600_000, messagesUser: 3_214, sessions: 97, activeDays: 24 })
   assert.deepEqual(piUiUsagePrev30Of(snapshot), { tokens: 9_130_435, messagesUser: 2_870, sessions: 8, activeDays: 8 })
-  // 非自洽样张：前 30 天显式提到 9.13M ⇒ days 全年 = 23.5M；设计稿全年 18.9M 只保留在 designTargets
+  // Non-self-consistent sample: prior 30d pinned to 9.13M -> annual days sum = 23.5M; design 18.9M kept in designTargets
   assert.equal(piUiUsageYearTokensOf(snapshot), 23_530_435)
   assert.equal(meta.display.tokenDelta, "↑38%")
   assert.deepEqual(meta.designTargets, {
@@ -112,23 +112,23 @@ test("design：设计对图样张（严格保留样张数字，显式非自洽�
     yearTokens: 18_900_000,
     monthShareText: "67%",
     peakTokensText: "214K",
-    note: "设计稿目标值（非自洽）：对图/验证引用该组；days 派生年度=23.5M/月占 54%，属样张口径差异。",
+    note: "Design mockup targets (non-self-consistent): referenced by visual diff/verification; daily-derived totals are 23.5M / Oct 54%.",
   })
   assert.deepEqual(snapshot.summary.streaks, { current: 6, longest: 9 })
   assert.equal(piUiUsageMonthTokensOf(snapshot, "2026-10"), 12_600_000)
-  // 设计样张：峰值显式覆盖为 214K（日数据真实峰值 1.3M —— 对图样张非自洽，见 README）
+  // Design sample: peak explicitly overridden to 214K (true daily peak is 1.3M)
   assert.deepEqual(snapshot.summary.peaks.tokens, { date: "2026-10-19", value: 214_000 })
   assert.deepEqual(snapshot.summary.peaks.messages, { date: "2026-10-22", value: 412 })
   const actualPeak = Math.max(...snapshot.days.map((day) => day.tokens.total))
-  assert.ok(actualPeak > snapshot.summary.peaks.tokens.value, "design 允许 summary.peaks 覆盖日数据（非自洽样张）")
+  assert.ok(actualPeak > snapshot.summary.peaks.tokens.value, "design allows summary.peaks to override daily values")
   const today = snapshot.days.find((day) => day.date === PI_UI_USAGE_MOCK_TODAY)
-  assert.ok(today && today.sessions > 0, "normal 必须包含活跃的今天")
-  // 今天在近 30 天窗口内
+  assert.ok(today && today.sessions > 0, "design must include an active today")
+  // Today is inside the last 30 days window
   assert.ok(meta.last30.activeDays === 24)
 })
 
 
-test("realistic：自洽数据（窗口/峰值/全年/前 30 天互证，用于 e2e 与数据正确性）", () => {
+test("realistic: self-consistent data (windows / peaks / year / prior 30d agree)", () => {
   const snapshot = PI_UI_USAGE_FIXTURES.realistic
   const meta = piUiUsageFixtureMeta().realistic
   assert.equal(meta.valid, true)
@@ -140,27 +140,27 @@ test("realistic：自洽数据（窗口/峰值/全年/前 30 天互证，用于 
   assert.deepEqual(meta.last30, last30)
   assert.equal(piUiUsageYearTokensOf(snapshot), 18_900_000)
   assert.equal(piUiUsageMonthTokensOf(snapshot, "2026-10"), 12_600_000)
-  assert.ok(piUiUsageYearTokensOf(snapshot) > last30.tokens + prev30.tokens, "全年必须 ≥ 近30天+前30天")
-  assert.ok(last30.tokens >= Math.max(...snapshot.days.map((day) => day.tokens.total)), "近 30 天总量必须 ≥ 单日峰值")
+  assert.ok(piUiUsageYearTokensOf(snapshot) > last30.tokens + prev30.tokens, "annual total must exceed last 30d + prior 30d")
+  assert.ok(last30.tokens >= Math.max(...snapshot.days.map((day) => day.tokens.total)), "last 30d total must be >= daily peak")
   const actualPeakTokens = Math.max(...snapshot.days.map((day) => day.tokens.total))
   const actualPeakMessages = Math.max(...snapshot.days.map((day) => day.messages.user))
   assert.deepEqual(snapshot.summary.peaks.tokens, { date: "2026-10-19", value: actualPeakTokens })
   assert.deepEqual(snapshot.summary.peaks.messages, { date: "2026-10-22", value: actualPeakMessages })
   assert.equal(actualPeakMessages, 412)
-  // design 与 realistic 仅差：前 30 天窗口 token 被设计稿覆盖为 9.13M（其余日数据一致）
+  // design differs from realistic only in the prior-30d window tokens overridden to 9.13M
   const prevWindow = new Set(dayKeyRange(addDaysToDayKey(PI_UI_USAGE_MOCK_TODAY, -59), addDaysToDayKey(PI_UI_USAGE_MOCK_TODAY, -30)))
   const designDays = PI_UI_USAGE_FIXTURES.design.days
   assert.equal(designDays.length, snapshot.days.length)
   snapshot.days.forEach((day, index) => {
     const other = designDays[index]
     assert.equal(other.date, day.date)
-    if (!prevWindow.has(day.date)) assert.deepEqual(other, day, `${day.date} 除 design 前 30 天外应与 realistic 一致`)
+    if (!prevWindow.has(day.date)) assert.deepEqual(other, day, `${day.date} should match realistic outside design prior-30d`)
   })
   assert.equal(meta.display.tokenDelta, "↑180%")
   assert.equal(meta.display.peakTokens?.text, "1.3M")
 })
 
-test("design：卡片/环比/页脚展示串与 format.ts 一致（峰值 214K）", () => {
+test("design: card/delta/footer display strings match format.ts (peak 214K)", () => {
   const meta = piUiUsageFixtureMeta().design
   assert.equal(meta.display.tokens, "12.6M")
   assert.equal(meta.display.messagesUser, "3,214")
@@ -168,24 +168,24 @@ test("design：卡片/环比/页脚展示串与 format.ts 一致（峰值 214K�
   assert.deepEqual(meta.display.streak, { current: 6, longest: 9 })
   assert.equal(meta.display.tokenDelta, "↑38%")
   assert.equal(meta.display.messageDelta, "↑12%")
-  assert.equal(meta.display.yearTokens, "23.5M") // days 派生；设计稿 18.9M 见 designTargets
+  assert.equal(meta.display.yearTokens, "23.5M") // derived from days; mockup target 18.9M is in designTargets
   assert.equal(meta.display.monthTokens, "12.6M")
-  assert.equal(meta.display.monthShare, "54%") // days 派生；设计稿 67% 见 designTargets
+  assert.equal(meta.display.monthShare, "54%") // derived from days; mockup target 67% is in designTargets
   assert.equal(meta.display.peakTokens?.date, "2026-10-19")
   assert.equal(meta.display.peakTokens?.dayLabel, formatUsageDayLabel("2026-10-19"))
   assert.equal(meta.display.peakTokens?.text, "214K")
   assert.equal(meta.display.mostActiveMessages?.value, 412)
   assert.equal(meta.display.mostActiveMessages?.text, "412")
   assert.equal(meta.display.mostActiveMessages?.sessions, 17)
-  assert.equal(formatUsageDayLabel("2026-10-22"), "10月22日 · 周四")
-  // 与 format.ts 直接一致（防 UI 与 mock 各自格式化漂移）
+  assert.equal(formatUsageDayLabel("2026-10-22"), "10/22 · Thu")
+  // Matches format.ts directly (guards against drift between UI and mock formatting)
   assert.equal(meta.display.tokens, formatTokenCount(meta.last30.tokens))
   assert.equal(meta.display.messagesUser, formatCount(meta.last30.messagesUser))
   assert.equal(meta.display.tokenDelta, usageDeltaOf(meta.last30.tokens, meta.prev30?.tokens ?? 0).text)
   assert.equal(meta.display.messageDelta, usageDeltaOf(meta.last30.messagesUser, meta.prev30?.messagesUser ?? 0).text)
 })
 
-test("design：最活跃日 tooltip 数据（86.4K / 412 条 / 17 次）+ 模型 68/24/8 + 长尾分档", () => {
+test("design: most-active day tooltip (86.4K / 412 msgs / 17 sessions) + models 68/24/8 + long-tail buckets", () => {
   const snapshot = PI_UI_USAGE_FIXTURES.design
   const day = snapshot.days.find((entry) => entry.date === "2026-10-22")
   assert.ok(day)
@@ -202,7 +202,7 @@ test("design：最活跃日 tooltip 数据（86.4K / 412 条 / 17 次）+ 模型
     ],
   )
   assert.equal(snapshot.summary.models.reduce((sum, row) => sum + row.tokens, 0), 12_600_000)
-  // 热力图分档：365 格 = 82 个有量日 + 283 个空白；today 有量、落 1–4 档
+  // Heatmap buckets: 365 days = 82 active + 283 empty; today is in level 1-4
   assert.equal(meta.heatmap.positiveDays, 82)
   assert.equal(meta.heatmap.levels[0], 283)
   assert.equal(meta.heatmap.levels.reduce((sum, count) => sum + count, 0), 365)
@@ -210,7 +210,7 @@ test("design：最活跃日 tooltip 数据（86.4K / 412 条 / 17 次）+ 模型
   assert.equal(piUiUsageFixtureDayKeys(snapshot).length, 365)
 })
 
-test("empty：空态快照不报错，零值/空数组/null 齐全", () => {
+test("empty: snapshot has zeros, empty arrays, and nulls without throwing", () => {
   const snapshot = PI_UI_USAGE_FIXTURES.empty
   const meta = piUiUsageFixtureMeta().empty
   assert.equal(meta.valid, true)
@@ -225,7 +225,7 @@ test("empty：空态快照不报错，零值/空数组/null 齐全", () => {
   assert.equal(meta.prev30, null)
   assert.equal(meta.display.tokens, "0")
   assert.equal(meta.display.messagesUser, "0")
-  assert.equal(meta.display.tokenDelta, "数据积累中")
+  assert.equal(meta.display.tokenDelta, "Accumulating data")
   assert.equal(meta.display.monthShare, "0%")
   assert.deepEqual(meta.heatmap.levels, [0, 0, 0, 0, 0])
   const scale = heatmapScaleOf([], 5)
@@ -233,7 +233,7 @@ test("empty：空态快照不报错，零值/空数组/null 齐全", () => {
   assert.equal(scale.bucketOf(0), 0)
 })
 
-test("short：<30 天 → 数据积累中 + 当前连续 3 天 + 12 天窗口", () => {
+test("short: <30 days shows Accumulating data, 3-day current streak, 12-day window", () => {
   const snapshot = PI_UI_USAGE_FIXTURES.short
   const meta = piUiUsageFixtureMeta().short
   assert.equal(meta.valid, true)
@@ -241,11 +241,11 @@ test("short：<30 天 → 数据积累中 + 当前连续 3 天 + 12 天窗口", 
   assert.equal(snapshot.range.days, 12)
   assert.equal(snapshot.range.lastDay, PI_UI_USAGE_MOCK_TODAY)
   assert.equal(meta.prev30, null)
-  assert.equal(meta.display.tokenDelta, "数据积累中")
-  assert.equal(meta.display.messageDelta, "数据积累中")
+  assert.equal(meta.display.tokenDelta, "Accumulating data")
+  assert.equal(meta.display.messageDelta, "Accumulating data")
   assert.deepEqual(snapshot.summary.streaks, { current: 3, longest: 4 })
   assert.equal(meta.display.activeDays, "12")
-  // 日期严格升序且在最近 14 天内
+  // Dates strictly ascending within last 14 days
   const dates = snapshot.days.map((day) => day.date)
   assert.deepEqual(dates, [...dates].sort())
   assert.equal(new Set(dates).size, dates.length)
@@ -253,7 +253,7 @@ test("short：<30 天 → 数据积累中 + 当前连续 3 天 + 12 天窗口", 
   assert.ok(today && today.sessions > 0)
 })
 
-test("longtail：9 个高峰日占 80% 总量 + 前 4 + 其他合并", () => {
+test("longtail: 9 peak days hold 80% of total + top 4 + Other models merged", () => {
   const snapshot = PI_UI_USAGE_FIXTURES.longtail
   const meta = piUiUsageFixtureMeta().longtail
   assert.equal(meta.valid, true)
@@ -261,26 +261,26 @@ test("longtail：9 个高峰日占 80% 总量 + 前 4 + 其他合并", () => {
   const heavy = snapshot.days.filter((day) => day.tokens.total === 1_680_000)
   assert.equal(heavy.length, 9)
   assert.equal(piUiUsageYearTokensOf(snapshot), 18_900_000)
-  assert.equal(meta.heatmap.positiveDays, 129) // 120 低用量日 + 9 高峰日
+  assert.equal(meta.heatmap.positiveDays, 129) // 120 low-usage days + 9 peak days
   assert.equal(meta.heatmap.levels[0], 236)
   const scale = heatmapScaleOf(snapshot.days.map((day) => day.tokens.total), 5)
-  for (const day of heavy) assert.equal(scale.bucketOf(day.tokens.total), 4, `${day.date} 应为最高档`)
+  for (const day of heavy) assert.equal(scale.bucketOf(day.tokens.total), 4, `${day.date} should be in top bucket`)
   const display = piUiUsageModelDisplayRows(snapshot.summary.models, 4)
   assert.equal(snapshot.summary.models.length, 8)
-  assert.equal(display.length, 5) // 前 4 + 其他
+  assert.equal(display.length, 5) // top 4 + other
   assert.deepEqual(display.map((row) => row.pctText ?? "").length, 5)
   const other = display[display.length - 1]
   assert.equal(other.other, true)
-  assert.equal(other.label, "其他模型")
+  assert.equal(other.label, "Other models")
   assert.deepEqual(display.slice(0, 4).map((row) => Math.round(row.share * 100)), [68, 24, 4, 2])
   assert.equal(Math.round(other.share * 100), 2)
 })
 
 
-test("error / unavailable 状态 fixture：available=false + 五 reason + capabilityMissing", () => {
+test("error / unavailable state fixtures: available=false + 5 reasons + capabilityMissing", () => {
   assert.deepEqual(PI_UI_USAGE_STATE_IDS, ["error", "unavailable"])
   assert.deepEqual(PI_UI_USAGE_UNAVAILABLE_REASONS, ["no_data", "device_offline", "unsupported", "timeout", "stale"])
-  assert.deepEqual(PI_UI_USAGE_STATES.error, { kind: "error", id: "error", message: "使用活动数据拉取失败", retryable: true })
+  assert.deepEqual(PI_UI_USAGE_STATES.error, { kind: "error", id: "error", message: "Failed to load usage activity data", retryable: true })
   for (const reason of PI_UI_USAGE_UNAVAILABLE_REASONS) {
     const state = PI_UI_USAGE_STATES.unavailable[reason]
     assert.equal(state.kind, "unavailable")
@@ -297,46 +297,46 @@ test("error / unavailable 状态 fixture：available=false + 五 reason + capabi
   assert.equal(errorMeta.reason, null)
 })
 
-test("realistic 覆盖跨年、首尾不完整周；日期工具覆盖闰日（2024-02-29）", () => {
+test("realistic spans year boundary with partial first/last weeks; date helpers handle leap day (2024-02-29)", () => {
   const snapshot = PI_UI_USAGE_FIXTURES.realistic
   const dates = new Set(snapshot.days.map((day) => day.date))
-  assert.ok(dates.has("2025-12-31") && dates.has("2026-01-01"), "必须跨年")
+  assert.ok(dates.has("2025-12-31") && dates.has("2026-01-01"), "must span year boundary")
   assert.ok(dates.has(PI_UI_USAGE_MOCK_YEAR_START) && dates.has(PI_UI_USAGE_MOCK_TODAY))
   const firstWeekday = new Date(`${PI_UI_USAGE_MOCK_YEAR_START}T00:00:00Z`).getUTCDay()
   const lastWeekday = new Date(`${PI_UI_USAGE_MOCK_TODAY}T00:00:00Z`).getUTCDay()
-  assert.notEqual(firstWeekday, 1, "首日不是周一 → 首周不完整")
-  assert.notEqual(lastWeekday, 0, "末日不是周日 → 末周不完整")
+  assert.notEqual(firstWeekday, 1, "first day is not Monday -> partial first week")
+  assert.notEqual(lastWeekday, 0, "last day is not Sunday -> partial last week")
   const leap = dayKeyRange("2024-02-28", "2024-03-01")
   assert.deepEqual(leap, ["2024-02-28", "2024-02-29", "2024-03-01"])
   assert.equal(addDaysToDayKey("2024-02-28", 1), "2024-02-29")
   assert.equal(dayKeyDiff("2024-02-28", "2024-03-01"), 2)
 })
 
-test("静态 JSON 快照与生成器一致、无敏感字段（本地验收必须存在）", (t) => {
+test("static JSON snapshots match generator with no sensitive fields (when present locally)", (t) => {
   if (!fs.existsSync(FIXTURES_DIR)) {
-    t.skip(`未找到 ${FIXTURES_DIR}；先跑 node 开发工具（未随公开仓提供）`)
+    t.skip(`${FIXTURES_DIR} not found; generated by dev tooling not included in public repo`)
     return
   }
   const readme = fs.readFileSync(path.join(FIXTURES_DIR, "README.md"), "utf8")
   assert.match(readme, /usage\.activity\.v1/)
   for (const id of PI_UI_USAGE_FIXTURE_IDS) {
     const file = path.join(FIXTURES_DIR, `${id}.json`)
-    assert.ok(fs.existsSync(file), `缺 ${id}.json`)
+    assert.ok(fs.existsSync(file), `missing ${id}.json`)
     const raw = fs.readFileSync(file, "utf8")
     const parsed = JSON.parse(raw)
-    assert.deepEqual(parsed, PI_UI_USAGE_FIXTURES[id], `${id}.json 与生成器输出不一致（重跑 gen-usage-fixtures.mjs）`)
+    assert.deepEqual(parsed, PI_UI_USAGE_FIXTURES[id], `${id}.json differs from generator (rerun gen-usage-fixtures.mjs)`)
     assert.deepEqual(collectForbidden(parsed), [])
     assert.equal(validateUsageSnapshot(parsed).ok, true)
   }
   const statesFile = path.join(FIXTURES_DIR, "states.json")
-  assert.ok(fs.existsSync(statesFile), "缺 states.json")
+  assert.ok(fs.existsSync(statesFile), "missing states.json")
   const states = JSON.parse(fs.readFileSync(statesFile, "utf8"))
   assert.equal(states.error.kind, "error")
   assert.deepEqual(states.unavailable.map((state) => state.reason), [...PI_UI_USAGE_UNAVAILABLE_REASONS])
   assert.deepEqual(collectForbidden(states), [])
 })
 
-test("正式代码不 import usage-fixtures JSON（dev-only 生成器才是唯一数据源）", () => {
+test("production code does not import usage-fixtures JSON (dev-only generator is the single source)", () => {
   const offenders = []
   const walk = (dir) => {
     for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
@@ -355,7 +355,7 @@ test("正式代码不 import usage-fixtures JSON（dev-only 生成器才是唯�
 })
 
 
-test("生产隔离：变体/设置页不引用 dev fixture 与 dev overrides；页面组件不引用 pi/dev", () => {
+test("production isolation: variants/settings do not reference dev fixtures or overrides; pi/usage does not import pi/dev", () => {
   const offenders = []
   const walk = (dir, forbidden) => {
     for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
@@ -364,7 +364,7 @@ test("生产隔离：变体/设置页不引用 dev fixture 与 dev overrides；�
         if (entry.name === "node_modules" || entry.name === "dist") continue
         walk(file, forbidden)
       } else if (/\.(ts|tsx)$/.test(entry.name)) {
-        // 只扫代码（去掉注释，避免文档注释里的 dev 说明误报）
+        // Scan code only (strip comments to avoid false positives in doc comments)
         const source = fs.readFileSync(file, "utf8").replace(/\/\*[\s\S]*?\*\//g, "").replace(/\/\/.*$/gm, "")
         for (const pattern of forbidden) {
           if (pattern.test(source)) offenders.push({ file: path.relative(ROOT, file), term: String(pattern) })
@@ -372,9 +372,9 @@ test("生产隔离：变体/设置页不引用 dev fixture 与 dev overrides；�
       }
     }
   }
-  // 1) 产品界面（生产挂载）不得引用 mock fixture / dev overrides / dev preview
+  // 1) Product variants must not reference mock fixtures / dev overrides / dev preview
   walk(path.join(ROOT, "ui/src/pi/variants"), [/PI_UI_USAGE_FIXTURES/, /designTargets/, /displayOverrides/, /previewState/, /previewReason/, /devPreview/, /usage-fixtures/])
-  // 2) Settings 挂载的 <UsageActivityPage> 标签不得传 dev 专用 props
+  // 2) Settings-mounted <UsageActivityPage> must not pass dev-only props
   const mountChecks = []
   for (const file of ["ui/src/components/pi/composer/PiSettingsPage.tsx", "ui/src/pi/settings/pages/UsagePage.tsx", "ui/src/pi/settings/mobile/pages/UsagePage.tsx"]) {
     const full = path.join(ROOT, file)
@@ -384,21 +384,21 @@ test("生产隔离：变体/设置页不引用 dev fixture 与 dev overrides；�
       if (/snapshot=|displayOverrides=|previewState=|previewReason=/.test(match)) mountChecks.push({ file, tag: match.replace(/\s+/g, " ").slice(0, 160) })
     }
   }
-  // 3) 产品共享页（@/pi/usage）不得 import dev mock / fixture
+  // 3) Shared product usage module (@/pi/usage) must not import dev mock / fixtures
   walk(path.join(ROOT, "ui/src/pi/usage"), [/pi\/dev\/usage/, /PI_UI_USAGE_FIXTURES/, /designTargets/, /usage-fixtures/, /devPreview/])
   assert.deepEqual(offenders, [])
   assert.deepEqual(mountChecks, [])
 })
 
-test("package.json 已注册本测试（npm test 覆盖）", () => {
+test("package.json registers this test (covered by npm test)", () => {
   const pkg = JSON.parse(fs.readFileSync(path.join(ROOT, "package.json"), "utf8"))
   assert.ok(pkg.scripts.test.includes("test/pi-ui-usage-mock.test.mjs"))
 })
 
-test("fixture 选择回退与 meta 一致性", () => {
+test("fixture lookup fallbacks and meta consistency", () => {
   assert.equal(piUiUsageFixtureOf("nope").id, "realistic")
-  assert.equal(piUiUsageFixtureOf("normal").id, "realistic", "旧称 normal = realistic")
-  assert.equal(piUiUsageFixtureOf("sparse").id, "short", "旧称 sparse = short")
+  assert.equal(piUiUsageFixtureOf("normal").id, "realistic", "legacy alias normal = realistic")
+  assert.equal(piUiUsageFixtureOf("sparse").id, "short", "legacy alias sparse = short")
   assert.equal(piUiUsageFixtureOf("empty").snapshot.days.length, 0)
   assert.equal(piUiUsageFixtureMetaOf("empty").display.tokens, "0")
   const metas = piUiUsageFixtureMeta()

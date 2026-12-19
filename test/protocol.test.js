@@ -1,4 +1,4 @@
-// 协议唯一事实源 protocol/v4.json：副本不过期、错误码表形状正确。
+// Single source of truth protocol/v4.json: copies stay in sync and error code table shape is valid.
 const test = require("node:test");
 const assert = require("node:assert/strict");
 const fs = require("node:fs");
@@ -10,7 +10,7 @@ const { BEGIN, END } = require("../protocol/sync.cjs");
 
 const ROOT = path.join(__dirname, "..");
 
-/** 复制一份可独立运行的 sync.cjs + 事实源/副本，供标记损坏场景使用（不碰真实仓库文件） */
+/** Copy a standalone sync.cjs + source-of-truth/copies for corrupted-marker tests (never touches real repo files) */
 function syncFixture(t) {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), "pi-protocol-sync-"));
   t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
@@ -30,45 +30,45 @@ function syncFixture(t) {
   return { dir, script, ext, relayCopy };
 }
 
-test("relay/protocol.json 与扩展 PROTOCOL 块和 protocol/v4.json 一致（不一致就跑 node protocol/sync.cjs）", () => {
+test("relay/protocol.json and extension PROTOCOL block match protocol/v4.json (run node protocol/sync.cjs if out of sync)", () => {
   const r = spawnSync(process.execPath, [path.join(__dirname, "..", "protocol", "sync.cjs"), "--check"], { encoding: "utf8" });
   assert.equal(r.status, 0, r.stderr);
 });
 
-test("低-11：PROTOCOL 块标记缺失/损坏时 --check 退出非 0 并报错，不静默通过", (t) => {
+test("Low-11: --check exits non-zero with error when PROTOCOL block markers are missing or corrupted", (t) => {
   const { script, ext, relayCopy } = syncFixture(t);
   const run = (args = []) => spawnSync(process.execPath, [script, ...args], { encoding: "utf8" });
 
   const clean = run(["--check"]);
-  assert.equal(clean.status, 0, "夹具基线应通过：" + clean.stderr);
+  assert.equal(clean.status, 0, "fixture baseline should pass: " + clean.stderr);
   const good = fs.readFileSync(ext, "utf8");
 
   const cases = [
-    ["缺少 BEGIN", good.replace(BEGIN, "// head marker removed")],
-    ["缺少 END", good.replace(END, "// tail marker removed")],
-    ["两个标记都缺", good.replace(BEGIN, "// head marker removed").replace(END, "// tail marker removed")],
-    ["END 在 BEGIN 之前", END + "\n" + good.replace(END, "// tail marker removed")],
-    ["BEGIN 重复", good.replace(BEGIN, BEGIN + "\n" + BEGIN)],
-    ["END 重复", good.replace(END, END + "\n" + END)],
+    ["missing BEGIN", good.replace(BEGIN, "// head marker removed")],
+    ["missing END", good.replace(END, "// tail marker removed")],
+    ["both markers missing", good.replace(BEGIN, "// head marker removed").replace(END, "// tail marker removed")],
+    ["END before BEGIN", END + "\n" + good.replace(END, "// tail marker removed")],
+    ["duplicate BEGIN", good.replace(BEGIN, BEGIN + "\n" + BEGIN)],
+    ["duplicate END", good.replace(END, END + "\n" + END)],
   ];
   for (const [name, damaged] of cases) {
     fs.writeFileSync(ext, damaged);
     const r = run(["--check"]);
-    assert.notEqual(r.status, 0, `${name} 时 --check 必须非 0，不能假绿`);
-    assert.match(r.stderr, /协议同步失败|PROTOCOL|标记/, `${name} 必须报错，实际 stderr：${r.stderr}`);
+    assert.notEqual(r.status, 0, `${name}: --check must exit non-zero instead of silently passing`);
+    assert.match(r.stderr, /Protocol sync failed|PROTOCOL|marker/, `${name} must report an error; actual stderr: ${r.stderr}`);
   }
 
-  // 写入模式同样不能静默跳过；plan() 在任一写盘之前抛错，不能先写一半
+  // Write mode must not silently skip either: plan() throws before any disk write so nothing is partially written
   fs.writeFileSync(relayCopy, "{}\n");
   const before = fs.readFileSync(ext, "utf8");
   const w = run();
-  assert.notEqual(w.status, 0, "标记损坏时写入模式也必须失败");
-  assert.match(w.stderr, /协议同步失败/);
-  assert.equal(fs.readFileSync(ext, "utf8"), before, "标记损坏时不能改写扩展");
-  assert.equal(fs.readFileSync(relayCopy, "utf8"), "{}\n", "标记损坏时不能先写一半 relay 副本");
+  assert.notEqual(w.status, 0, "write mode must also fail when markers are corrupted");
+  assert.match(w.stderr, /Protocol sync failed/);
+  assert.equal(fs.readFileSync(ext, "utf8"), before, "must not rewrite extension when markers are corrupted");
+  assert.equal(fs.readFileSync(relayCopy, "utf8"), "{}\n", "must not partially write relay copy when markers are corrupted");
 });
 
-test("错误码表：每个码都有文案和是否可重试；版本与上限齐全", () => {
+test("error code table: every code has message and retryable flag; versions and limits are complete", () => {
   assert.equal(proto.proto, 4);
   assert.ok(proto.minProto <= proto.proto);
   for (const [code, def] of Object.entries(proto.errors)) {
@@ -81,5 +81,5 @@ test("错误码表：每个码都有文案和是否可重试；版本与上限�
     assert.ok(key in proto.limits, key);
   }
   assert.equal(new Set(proto.limits.pairCodeAlphabet).size, proto.limits.pairCodeAlphabet.length);
-  assert.doesNotMatch(proto.limits.pairCodeAlphabet, /[01IO]/, "配对码不用容易看错的字符");
+  assert.doesNotMatch(proto.limits.pairCodeAlphabet, /[01IO]/, "pairing code avoids visually ambiguous characters");
 });

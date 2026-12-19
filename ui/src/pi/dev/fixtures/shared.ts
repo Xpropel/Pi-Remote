@@ -1,9 +1,9 @@
 /**
- * live fixture 共用的原始数据（plan P5.2）：形状是 relay 的真实类型（RoomInfo / Device / SessionEntry / Item …），
- * 值照 R/replica/src/components/pi/{shared,a,b,c}/mock*.ts 抄（id、标题、时间都按 MOCK_NOW 算，§1.9 可追溯）。
- * 这里不放任何算好的界面行：分组、标记、tray、占位都由真实函数从这些字段算。
- * relay 不下发的字段（思考的 observedMs、图片宽高比、正文 prose）一律不写，缺口记在 R2/logs/side-fixtures/report.md。
- * edit 的 details.patch 已经随 toolResult 下发、由 transcript 提升到工具块（G5 前端修，R2/logs/side-g5g12/report.md），这里照真实形状写上。
+ * Shared raw data for live fixtures (plan P5.2): matches real relay types (RoomInfo / Device / SessionEntry / Item …),
+ * with values copied from R/replica/src/components/pi/{shared,a,b,c}/mock*.ts (ids, titles, and timestamps computed from MOCK_NOW, traceable per §1.9).
+ * No precomputed UI rows live here: groups, markers, tray, and placeholders are computed by real functions from these fields.
+ * Fields not emitted by relay (thinking observedMs, image aspect ratio, prose AST) are omitted; gaps are recorded in R2/logs/side-fixtures/report.md.
+ * edit's details.patch is already sent with toolResult and promoted to the tool block by transcript (frontend fix G5, R2/logs/side-g5g12/report.md), so it is included in its real shape here.
  */
 import type { TaskListItem } from "../../../chat/composer/taskList.ts"
 import type { DialogCard } from "../../../chat/composer/promptModel.ts"
@@ -20,7 +20,7 @@ const H = 60 * M
 const D = 24 * H
 const NOW = MOCK_NOW
 
-/* ---------------- 设备（room_list.devices；replica shared/mock.ts MOCK_DEVICES） ---------------- */
+/* ---------------- Devices (room_list.devices; replica shared/mock.ts MOCK_DEVICES) ---------------- */
 
 export const MBP: Device = {
   id: "d-mbp",
@@ -29,14 +29,14 @@ export const MBP: Device = {
   platform: "darwin",
   online: true,
   projects: ["/Users/dev/code/pi-remote", "/Users/dev/code/notes-app", "/Users/dev/code/dotfiles"],
-  // P9 C：新 attach 上报的浏览根目录（默认是设备用户的家目录）
+  // P9 C: browse root reported by newer attach (defaults to the device user's home directory)
   browseRoots: ["/Users/dev"],
   lastAttachAt: NOW - 3 * H,
   firstSeenAt: NOW - 52 * D,
   windowExpiresAt: NOW + 5 * H + 12 * M,
   auth: "token",
   paired: true,
-  // 设备心跳 RTT 样本（relay ping/pong 平滑后的整数毫秒）
+  // Device heartbeat RTT sample (smoothed integer ms from relay ping/pong)
   latencyMs: 38,
 }
 export const STUDIO: Device = {
@@ -71,7 +71,7 @@ export const THINKPAD: Device = {
 }
 export const DEVICES: Device[] = [MBP, STUDIO, THINKPAD]
 
-/* ---------------- 会话（session_list，按设备；replica MOCK_SESSIONS） ---------------- */
+/* ---------------- Sessions (session_list, per device; replica MOCK_SESSIONS) ---------------- */
 
 export const PI_REMOTE = "/Users/dev/code/pi-remote"
 export const NOTES = "/Users/dev/code/notes-app"
@@ -81,25 +81,25 @@ export const GAME = "C:\\Users\\dev\\src\\game-tools"
 
 type MockSession = { id: string; deviceId: string; cwd: string; title: string; online: boolean; busy?: boolean; messageCount: number; updatedAt: number }
 
-/** 17 个会话；online = 房间在线。replica 另有 sessionId（UUID），relay 里房间 id 就是会话 id，这里只有一个 id。 */
+/** 17 sessions; online = room is online. Replica has a separate sessionId (UUID), whereas relay uses room id as session id, so only one id is stored here. */
 const SESSIONS: MockSession[] = [
-  { id: "r-s1", deviceId: "d-mbp", cwd: PI_REMOTE, title: "修复手机键盘收起时输入框跳动", online: true, messageCount: 48, updatedAt: NOW - 2 * M },
-  { id: "r-s2", deviceId: "d-mbp", cwd: PI_REMOTE, title: "relay 重启后提示结果未知", online: true, busy: true, messageCount: 17, updatedAt: NOW - 20 * S },
-  { id: "r-s3", deviceId: "d-mbp", cwd: PI_REMOTE, title: "给 history-backfill 补测试", online: true, messageCount: 9, updatedAt: NOW - 1 * M },
-  { id: "r-s4", deviceId: "d-mbp", cwd: PI_REMOTE, title: "整理 README 的配对步骤", online: true, messageCount: 31, updatedAt: NOW - 14 * M },
-  { id: "r-s10", deviceId: "d-mbp", cwd: PI_REMOTE, title: "键盘问题 · 分叉", online: true, messageCount: 52, updatedAt: NOW - 1 * H },
-  { id: "s12", deviceId: "d-mbp", cwd: PI_REMOTE, title: "设备令牌轮换的文案", online: false, messageCount: 23, updatedAt: NOW - 6 * H },
-  { id: "s13", deviceId: "d-mbp", cwd: PI_REMOTE, title: "排队面板的冲突提示", online: false, messageCount: 36, updatedAt: NOW - 19 * H },
-  { id: "s14", deviceId: "d-mbp", cwd: PI_REMOTE, title: "命令面板加会话搜索", online: false, messageCount: 44, updatedAt: NOW - 2 * D },
-  { id: "s15", deviceId: "d-mbp", cwd: PI_REMOTE, title: "终端输出软换行", online: false, messageCount: 15, updatedAt: NOW - 3 * D },
-  { id: "s16", deviceId: "d-mbp", cwd: PI_REMOTE, title: "diff 卡读 details.patch", online: false, messageCount: 28, updatedAt: NOW - 4 * D },
-  { id: "s17", deviceId: "d-mbp", cwd: PI_REMOTE, title: "配对码倒计时", online: false, messageCount: 12, updatedAt: NOW - 5 * D },
-  { id: "s18", deviceId: "d-mbp", cwd: PI_REMOTE, title: "升级 vite 8", online: false, messageCount: 57, updatedAt: NOW - 6 * D },
-  { id: "r-s5", deviceId: "d-mbp", cwd: NOTES, title: "日记页加离线缓存", online: true, messageCount: 22, updatedAt: NOW - 5 * H },
-  { id: "r-s6", deviceId: "d-studio", cwd: BILLING, title: "退款对账脚本报错", online: true, messageCount: 14, updatedAt: NOW - 38 * M },
-  { id: "r-s11", deviceId: "d-studio", cwd: BILLING, title: "账单导出改成流式", online: true, messageCount: 40, updatedAt: NOW - 3 * H },
-  { id: "s7", deviceId: "d-studio", cwd: INFRA, title: "升级 nginx 配置", online: false, messageCount: 64, updatedAt: NOW - 1 * D },
-  { id: "r-s8", deviceId: "d-win", cwd: GAME, title: "地图编辑器导出 bug", online: false, messageCount: 27, updatedAt: NOW - 27 * H },
+  { id: "r-s1", deviceId: "d-mbp", cwd: PI_REMOTE, title: "Fix composer jump when mobile keyboard dismisses", online: true, messageCount: 48, updatedAt: NOW - 2 * M },
+  { id: "r-s2", deviceId: "d-mbp", cwd: PI_REMOTE, title: "Show unknown-result notice after relay restart", online: true, busy: true, messageCount: 17, updatedAt: NOW - 20 * S },
+  { id: "r-s3", deviceId: "d-mbp", cwd: PI_REMOTE, title: "Add tests for history-backfill", online: true, messageCount: 9, updatedAt: NOW - 1 * M },
+  { id: "r-s4", deviceId: "d-mbp", cwd: PI_REMOTE, title: "Tidy up pairing steps in README", online: true, messageCount: 31, updatedAt: NOW - 14 * M },
+  { id: "r-s10", deviceId: "d-mbp", cwd: PI_REMOTE, title: "Keyboard issue · Fork", online: true, messageCount: 52, updatedAt: NOW - 1 * H },
+  { id: "s12", deviceId: "d-mbp", cwd: PI_REMOTE, title: "Copy for device token rotation", online: false, messageCount: 23, updatedAt: NOW - 6 * H },
+  { id: "s13", deviceId: "d-mbp", cwd: PI_REMOTE, title: "Conflict hint in queue panel", online: false, messageCount: 36, updatedAt: NOW - 19 * H },
+  { id: "s14", deviceId: "d-mbp", cwd: PI_REMOTE, title: "Add session search to command palette", online: false, messageCount: 44, updatedAt: NOW - 2 * D },
+  { id: "s15", deviceId: "d-mbp", cwd: PI_REMOTE, title: "Soft-wrap terminal output", online: false, messageCount: 15, updatedAt: NOW - 3 * D },
+  { id: "s16", deviceId: "d-mbp", cwd: PI_REMOTE, title: "Read details.patch in diff card", online: false, messageCount: 28, updatedAt: NOW - 4 * D },
+  { id: "s17", deviceId: "d-mbp", cwd: PI_REMOTE, title: "Pairing code countdown", online: false, messageCount: 12, updatedAt: NOW - 5 * D },
+  { id: "s18", deviceId: "d-mbp", cwd: PI_REMOTE, title: "Upgrade to Vite 8", online: false, messageCount: 57, updatedAt: NOW - 6 * D },
+  { id: "r-s5", deviceId: "d-mbp", cwd: NOTES, title: "Add offline cache to journal page", online: true, messageCount: 22, updatedAt: NOW - 5 * H },
+  { id: "r-s6", deviceId: "d-studio", cwd: BILLING, title: "Refund reconciliation script error", online: true, messageCount: 14, updatedAt: NOW - 38 * M },
+  { id: "r-s11", deviceId: "d-studio", cwd: BILLING, title: "Stream billing exports", online: true, messageCount: 40, updatedAt: NOW - 3 * H },
+  { id: "s7", deviceId: "d-studio", cwd: INFRA, title: "Upgrade nginx config", online: false, messageCount: 64, updatedAt: NOW - 1 * D },
+  { id: "r-s8", deviceId: "d-win", cwd: GAME, title: "Map editor export bug", online: false, messageCount: 27, updatedAt: NOW - 27 * H },
 ]
 
 function entryOf(x: MockSession): SessionEntry {
@@ -110,7 +110,7 @@ function entryOf(x: MockSession): SessionEntry {
     path: `/Users/dev/.pi/agent/sessions/${x.id}.jsonl`,
     cwd: x.cwd,
     messageCount: x.messageCount,
-    // 会话文件大小：mock 没有来源，界面也不显示；照 parseSession 缺值时的 0
+    // Session file size: mock has no source and UI does not display it; matches parseSession's default 0
     sizeBytes: 0,
     updatedAt: x.updatedAt,
     active: x.online,
@@ -119,12 +119,12 @@ function entryOf(x: MockSession): SessionEntry {
   }
 }
 
-/** sessionsByDevice（get_sessions / session_list 的结果，按设备） */
+/** sessionsByDevice (result of get_sessions / session_list, keyed by device) */
 export const SESSIONS_BY_DEVICE: Record<string, SessionEntry[]> = Object.fromEntries(
   DEVICES.map((d) => [d.id, SESSIONS.filter((x) => x.deviceId === d.id).map(entryOf)]),
 )
 
-/** room_list.rooms：只有在线会话有房间；busy 来自房间（replica MOCK_ROOMS） */
+/** room_list.rooms: only online sessions have rooms; busy comes from the room (replica MOCK_ROOMS) */
 export const ROOMS: RoomInfo[] = SESSIONS.filter((x) => x.online).map((x) => ({
   id: x.id,
   label: null,
@@ -144,20 +144,20 @@ export function roomsWith(patch: Record<string, Partial<RoomInfo>>): RoomInfo[] 
 }
 
 /**
- * 别房回合结束（roomTurnEnds，room_list / room_attention 种回的落定记录）：
- * r-s6 出错（seq 12，38 分钟前）、r-s4 完成（seq 7，14 分钟前）。replica MOCK_ATTENTION 的另两条（r-s3 等你回答、ThinkPad 掉线）
- * relay 只对当前房间 / 选中设备产出，见报告的缺口 G1 / G2。
+ * Other-room turn ends (roomTurnEnds, settled records seeded by room_list / room_attention):
+ * r-s6 errored (seq 12, 38m ago), r-s4 completed (seq 7, 14m ago). The other two entries in replica MOCK_ATTENTION
+ * (r-s3 waiting for answer, ThinkPad offline) are only emitted for the active room / selected device; see gaps G1 / G2 in the report.
  */
 export const ROOM_TURN_ENDS = [
   { seq: 12, at: NOW - 38 * M, roomId: "r-s6", error: true },
   { seq: 7, at: NOW - 14 * M, roomId: "r-s4", error: false },
 ]
 
-/* ---------------- 模型与用量（replica shared/mock.ts） ---------------- */
+/* ---------------- Models & usage (replica shared/mock.ts) ---------------- */
 
 export const MODEL_META = { provider: "anthropic", modelId: "claude-sonnet-4-5", name: "Claude Sonnet 4.5" }
 export const THINKING_LEVEL = "medium"
-/** r-s1 的 usage_state；缓存命中 = cacheRead / (input + cacheRead) = 87% */
+/** usage_state for r-s1; cache hit = cacheRead / (input + cacheRead) = 87% */
 export const USAGE: NonNullable<Relay["usage"]> = {
   tokens: { input: 182340, output: 24410, cacheRead: 1203300, cacheWrite: 40220, total: 1450270 },
   cost: 3.84,
@@ -165,7 +165,7 @@ export const USAGE: NonNullable<Relay["usage"]> = {
   contextUsage: { tokens: 61800, contextWindow: 200000, percent: 30.9 },
 }
 
-/* ---------------- 转录（transcript.items；replica b/mockConvo.ts、mockOther.ts） ---------------- */
+/* ---------------- Transcript (transcript.items; replica b/mockConvo.ts, mockOther.ts) ---------------- */
 
 const MODEL = "claude-sonnet-4-5"
 export const VIEWPORT_PATH = "ui/src/mobile/useMobileViewport.ts"
@@ -202,24 +202,24 @@ export const KEYBOARD_TEST_CONTENT = [
   `import { test } from "node:test"`,
   `import { KEYBOARD_CLOSE_DELTA, keyboardLikelyOpen } from "../ui/src/mobile/useMobileViewport.ts"`,
   ``,
-  `test("键盘弹出：高度差 > 120 且比例 < 0.82", () => {`,
+  `test("keyboard open: height delta > 120 and ratio < 0.82", () => {`,
   `  assert.equal(keyboardLikelyOpen(844, 508), true)`,
   `  assert.equal(keyboardLikelyOpen(844, 760), false)`,
   `})`,
   ``,
-  `test("收起阈值是 48", () => {`,
+  `test("collapse threshold is 48", () => {`,
   `  assert.equal(KEYBOARD_CLOSE_DELTA, 48)`,
   `})`,
   ``,
 ].join("\n")
 
 /*
- * edit 工具结果的 details.patch（G5：transcript 把它提升到工具块的 patch / firstChangedLine）。
- * viewport 两次：用 pi 1.3.0 自己的 generateUnifiedPatch（edit-diff.js，context 4、只有 ---/+++ 文件头）
- * 从 replica b/mockFiles.ts 的 VIEWPORT_V0 → V1 → V2 生成，firstChangedLine 同 pi 的 generateDiffString。
- * MobileConversation 一次：replica 手写的 CONVERSATION_PATCH（只有这一段，没有整文件），文件头改成 pi 的写法。
- * 三段合计 viewport +16 −6、MobileConversation +4 −3，加上 write 的 +12 就是 replica 的 +32 −9。
- * 入参（oldText / newText）照 replica mockConvo 原样保留，是 patch 的节选。
+ * details.patch on edit tool results (G5: transcript promotes it to patch / firstChangedLine on the tool block).
+ * Two viewport edits: generated with pi 1.3.0's generateUnifiedPatch (edit-diff.js, context 4, ---/+++ headers only)
+ * from replica b/mockFiles.ts VIEWPORT_V0 -> V1 -> V2; firstChangedLine matches pi's generateDiffString.
+ * One MobileConversation edit: replica's hand-written CONVERSATION_PATCH (snippet only, no full file), with pi-style headers.
+ * Combined: viewport +16 −6, MobileConversation +4 −3, plus write +12 = replica's +32 −9.
+ * Tool inputs (oldText / newText) are preserved from replica mockConvo as excerpts of the patch.
  */
 export const VIEWPORT_PATCH_1 = [
   `--- ${VIEWPORT_PATH}`,
@@ -276,7 +276,7 @@ export const VIEWPORT_PATCH_2 = [
   "         return",
   "       }",
   "-      if (delta < KEYBOARD_CLOSE_DELTA) {",
-  "+      // 收起分两步：高度差回落后，还要等 offsetTop 回到 0 再判定",
+  "+      // Two-step collapse: after height delta drops, wait for offsetTop to return to 0",
   "+      if (delta < KEYBOARD_CLOSE_DELTA && offsetTop <= 1) {",
   "         clearClose()",
   "         closeTimer.current = window.setTimeout(() => {",
@@ -287,7 +287,7 @@ export const VIEWPORT_PATCH_2 = [
   "         return",
   "       }",
   "-      setState({ height, offsetTop, keyboardOpen: state.keyboardOpen })",
-  "+      // 去抖期间沿用上一次的位置，只更新高度和偏移",
+  "+      // Keep previous state during debounce, updating only height and offset",
   "+      setState((prev) => ({ ...prev, height, offsetTop }))",
   "     }",
   " ",
@@ -305,7 +305,7 @@ export const CONVERSATION_PATCH = [
   "-  const dockStyle = keyboardOpen",
   "-    ? { transform: `translateY(${viewport.offsetTop}px)` }",
   "-    : undefined",
-  "+  // 键盘开着时按可视视口贴底；收起后清掉平移，避免残留一帧",
+  "+  // Pin to visual viewport while keyboard is open; clear transform on close to avoid a leftover frame",
   "+  const dockStyle: CSSProperties = keyboardOpen",
   "+    ? { height: viewport.height, transform: `translateY(${viewport.offsetTop}px)` }",
   '+    : { transform: "none" }',
@@ -315,9 +315,9 @@ export const CONVERSATION_PATCH = [
   "",
 ].join("\n")
 
-/** r-s1 更早的回合：replica EDIT_RECORDS 的前三次编辑（write 新测试、viewport 第一次、MobileConversation 一次） */
+/** Earlier turn in r-s1: first three edits of replica EDIT_RECORDS (write new test, first viewport edit, MobileConversation edit) */
 export const CONVO_EARLIER: Item[] = [
-  { kind: "user", key: "u-r1-30", text: "先补一个键盘判定的测试，再让 dock 跟着可视视口走。", images: [], timestamp: NOW - 26 * M, from: "remote", status: "delivered" },
+  { kind: "user", key: "u-r1-30", text: "First add a test for keyboard detection, then pin the dock to the visual viewport.", images: [], timestamp: NOW - 26 * M, from: "remote", status: "delivered" },
   assistant("a-r1-31", NOW - 26 * M + 2 * S, 48 * S, "stop", [
     tool("toolu_01W3n8", "write", { path: KEYBOARD_TEST_PATH, content: KEYBOARD_TEST_CONTENT }, `Wrote 12 lines to ${KEYBOARD_TEST_PATH}`),
     tool(
@@ -344,12 +344,12 @@ export const CONVO_EARLIER: Item[] = [
         path: CONVERSATION_PATH,
         oldText: "  const dockStyle = keyboardOpen\n    ? { transform: `translateY(${viewport.offsetTop}px)` }\n    : undefined",
         newText:
-          "  // 键盘开着时按可视视口贴底；收起后清掉平移，避免残留一帧\n  const dockStyle: CSSProperties = keyboardOpen\n    ? { height: viewport.height, transform: `translateY(${viewport.offsetTop}px)` }\n    : { transform: \"none\" }",
+          "  // Pin to visual viewport while keyboard is open; clear transform on close to avoid a leftover frame\n  const dockStyle: CSSProperties = keyboardOpen\n    ? { height: viewport.height, transform: `translateY(${viewport.offsetTop}px)` }\n    : { transform: \"none\" }",
       },
       `Successfully replaced text in ${CONVERSATION_PATH}.`,
       { patch: CONVERSATION_PATCH, firstChangedLine: 64 },
     ),
-    { kind: "text", text: "测试和 dock 的贴底都改好了。" },
+    { kind: "text", text: "The test and dock pinning changes are in place." },
   ]),
 ]
 
@@ -357,22 +357,22 @@ const TEST_OUTPUT = [
   "> pi-remote-ui@0.9.0 test",
   "> node scripts/test.mjs mobile",
   "",
-  "✔ 键盘弹出：高度差 > 120 且比例 < 0.82 (0.8ms)",
-  "✔ 收起要等 offsetTop 回到 0 (1.1ms)",
-  "✔ 去抖 120ms 内保持 dock 位置 (121.4ms)",
+  "✔ keyboard open: height delta > 120 and ratio < 0.82 (0.8ms)",
+  "✔ collapse waits until offsetTop returns to 0 (1.1ms)",
+  "✔ holds dock position during 120ms debounce (121.4ms)",
   "ℹ tests 23",
   "ℹ pass 23",
   "ℹ fail 0",
   "ℹ duration_ms 812.5",
 ].join("\n")
 
-/** r-s1 最后一个已完成回合（replica CONVO_DONE）：用户卡带 1 张网页截图 → 思考 → 2 grep + find + read → 正文 → edit → bash → 收尾 */
+/** Last completed turn in r-s1 (replica CONVO_DONE): user card with 1 web screenshot -> thinking -> 2 grep + find + read -> text -> edit -> bash -> summary */
 export const CONVO_DONE: Item[] = [
   {
     kind: "user",
     key: "u-r1-46",
-    text: "手机上键盘收起时输入框会跳一下，帮我看看 useMobileViewport 的判定。",
-    // 原图没有随快照下发（omitted），按 entryId + blockIndex 用 get_image 取；fixture 不带像素
+    text: "On mobile, the input box jumps when the keyboard dismisses. Can you check the logic in useMobileViewport?",
+    // Full image omitted from snapshot; fetched via get_image by entryId + blockIndex; fixture carries no pixels
     images: [{ data: "", mimeType: "image/png", omitted: true, bytes: 182_400, entryId: "u-r1-46", blockIndex: 1 }],
     timestamp: NOW - 259 * S,
     from: "remote",
@@ -385,7 +385,7 @@ export const CONVO_DONE: Item[] = [
     21 * S,
     "toolUse",
     [
-      { kind: "thinking", text: "**定位收起时的跳动**\n\n用户说收起键盘时输入框会跳一下。先找 visualViewport 的监听和收起判定，看是不是去抖之前就把 dock 放回了底部。" },
+      { kind: "thinking", text: "**Pinpointing the jump on dismiss**\n\nThe user reports the input box jumps when dismissing the keyboard. Let's look for the visualViewport listener and collapse check to see if the dock resets to the bottom before the debounce finishes." },
       tool("toolu_01Gr1a", "grep", { pattern: "visualViewport", path: "ui/src" }, "ui/src/mobile/useMobileViewport.ts:18\nui/src/mobile/useMobileViewport.ts:39\nui/src/mobile/MobileConversation.tsx:64"),
       tool("toolu_01Gr1b", "grep", { pattern: "KEYBOARD_CLOSE", path: "ui/src" }, "ui/src/mobile/useMobileViewport.ts:6\nui/src/mobile/useMobileViewport.ts:7"),
       tool("toolu_01Fd1c", "find", { pattern: "*Viewport*", path: "ui/src" }, "ui/src/mobile/useMobileViewport.ts\nui/src/mobile/MobileViewportProvider.tsx\nui/src/mobile/viewportModel.ts"),
@@ -401,7 +401,7 @@ export const CONVO_DONE: Item[] = [
     [
       {
         kind: "text",
-        text: "收起判定只看了高度差，没等 `visualViewport.offsetTop` 回落：iOS 收键盘时高度先恢复、偏移后归零，中间这一帧 dock 被放回底部又被顶上去，所以会跳一下。改成两步：\n\n1. 高度差回落后，再等 `offsetTop` 回到 0 才判定收起；\n2. 去抖期间沿用上一次的位置，只更新高度和偏移。",
+        text: "The collapse check only looked at height delta without waiting for `visualViewport.offsetTop` to settle: on iOS dismissal, height recovers before offset returns to 0, so the dock briefly drops to the bottom and gets pushed back up for a frame. Split it into two steps:\n\n1. After the height delta drops, wait for `offsetTop` to return to 0 before marking collapsed;\n2. During debounce, keep the previous position and only update height and offset.",
       },
       tool(
         "toolu_01Hd5v",
@@ -422,14 +422,14 @@ export const CONVO_DONE: Item[] = [
     [
       {
         kind: "text",
-        text: `## 改动\n\n- \`${VIEWPORT_PATH}\`：收起判定加上 \`offsetTop <= 1\`，等偏移回到 0 再去抖\n- 去抖期间改用函数式 \`setState\`，不再读到旧的 \`state\`\n- 超时回调里改读 \`vv.height\` / \`vv.offsetTop\` 的最新值\n\n## 测试\n\n- ✅ \`npm test -- mobile\`：23 个用例全部通过`,
+        text: `## Changes\n\n- \`${VIEWPORT_PATH}\`: require \`offsetTop <= 1\` in the collapse check so debounce waits for offset to return to 0\n- Use functional \`setState\` during debounce to avoid reading stale \`state\`\n- Read the latest \`vv.height\` / \`vv.offsetTop\` values inside the timeout callback\n\n## Tests\n\n- ✅ \`npm test -- mobile\`: all 23 tests passed`,
       },
     ],
     29_600,
   ),
 ]
 
-/** r-s1 全部条目（更早回合 + 最后完成的回合） */
+/** All items for r-s1 (earlier turn + last completed turn) */
 export const R1_ITEMS: Item[] = [...CONVO_EARLIER, ...CONVO_DONE]
 
 export const LIVE_TEST_ID = "toolu_01Tt9k"
@@ -443,34 +443,34 @@ const GIT_DIFF_STAT = [
 ].join("\n")
 const LIVE_TEST_OUTPUT = [
   "> pi-remote-ui@0.9.0 test",
-  "> node scripts/test.mjs mobile --grep 横屏",
+  "> node scripts/test.mjs mobile --grep landscape",
   "",
-  "▶ 横屏键盘",
-  "  ✔ 横屏弹出键盘时 vv.height ≈ 320 仍判定为打开 (0.9ms)",
-  "  ✔ 横屏收起后 offsetTop 回到 0 (1.2ms)",
-  "  ✔ composer 贴住键盘上沿 (2.4ms)",
-  "  ▶ 旋转回竖屏后重新计算 dock 高度",
-  "    · 等待 visualViewport resize…",
+  "▶ landscape keyboard",
+  "  ✔ vv.height ≈ 320 still counts as open in landscape (0.9ms)",
+  "  ✔ offsetTop returns to 0 after landscape dismiss (1.2ms)",
+  "  ✔ composer stays anchored to top edge of keyboard (2.4ms)",
+  "  ▶ recalculates dock height after rotating back to portrait",
+  "    · waiting for visualViewport resize…",
 ].join("\n")
 const LINT_STDOUT = "> pi-remote-ui@0.9.0 lint\n> eslint ui/src test"
 const LINT_STDERR = "ui/src/mobile/MobileConversation.tsx:61:9  error  'dockRef' is assigned a value but never used  @typescript-eslint/no-unused-vars\n✖ 1 problem (1 error, 0 warnings)"
 
-/** 接在 CONVO_DONE 后的运行中回合（replica CONVO_LIVE）：a-r1-52 是 live 消息，最后一条 bash 还在跑 */
+/** In-progress turn appended after CONVO_DONE (replica CONVO_LIVE): a-r1-52 is a live message and the last bash call is still running */
 export const CONVO_LIVE: Item[] = [
-  { kind: "user", key: "u-r1-50", text: "顺便把横屏也测一下，键盘弹出时 composer 要贴住。", images: [], timestamp: NOW - 42 * S, from: "remote", cid: "c-9a3m7", status: "delivered" },
+  { kind: "user", key: "u-r1-50", text: "Also test landscape mode and make sure the composer stays pinned when the keyboard opens.", images: [], timestamp: NOW - 42 * S, from: "remote", cid: "c-9a3m7", status: "delivered" },
   assistant(
     "a-r1-51",
     NOW - 41 * S,
     9 * S,
     "toolUse",
     [
-      { kind: "thinking", text: "**确认横屏下的可视视口**\n\n横屏时 visualViewport.height 只有 320 左右，0.82 的比例判定可能误报。先看 MobileConversation 怎么用 offsetTop 摆 dock，再跑一遍横屏用例；调用方交给 explorer 去梳理。" },
+      { kind: "thinking", text: "**Checking visual viewport in landscape**\n\nIn landscape, visualViewport.height is only around 320, so the 0.82 ratio check might trigger false positives. Let's check how MobileConversation positions the dock with offsetTop, then run the landscape tests; delegate caller tracing to explorer." },
       tool("toolu_01Td2a", "todo", {
         todos: [
-          { content: "确认横屏下 visualViewport 的取值", status: "in_progress" },
-          { content: "看 MobileConversation 怎么摆 dock", status: "pending" },
-          { content: "跑横屏用例", status: "pending" },
-          { content: "补横屏键盘贴底的测试", status: "pending" },
+          { content: "Check visualViewport values in landscape", status: "in_progress" },
+          { content: "Inspect how MobileConversation positions the dock", status: "pending" },
+          { content: "Run landscape tests", status: "pending" },
+          { content: "Add landscape keyboard-anchor test", status: "pending" },
         ],
       }),
       tool("toolu_01Rd2b", "read", { path: CONVERSATION_PATH, offset: 40, limit: 79 }, "…"),
@@ -485,40 +485,40 @@ export const CONVO_LIVE: Item[] = [
     timestamp: NOW - 32 * S,
     live: true,
     blocks: [
-      { kind: "text", text: "横屏时 dock 用的也是 `offsetTop`，判定本身没问题。先看看改动、跑一下 lint 和横屏用例：" },
+      { kind: "text", text: "The dock also uses `offsetTop` in landscape, so the check itself is fine. Let's inspect the diff, run lint, and run the landscape tests:" },
       tool(LIVE_DIFF_ID, "bash", { command: "git diff --stat" }, GIT_DIFF_STAT, { exitCode: 0 }),
       tool(LIVE_LINT_ID, "bash", { command: "npm run lint" }, LINT_STDOUT, { state: "output-error", exitCode: 1, stderr: LINT_STDERR }),
-      tool(LIVE_TEST_ID, "bash", { command: "npm test -- mobile --grep 横屏" }, LIVE_TEST_OUTPUT, { state: "input-available" }),
+      tool(LIVE_TEST_ID, "bash", { command: "npm test -- mobile --grep landscape" }, LIVE_TEST_OUTPUT, { state: "input-available" }),
     ],
   },
 ]
 
-/** 运行中的 r-s1（conversation-streaming / task-panel / terminal-pane / queue-panel） */
+/** Running r-s1 (shared by conversation-streaming / task-panel / terminal-pane / queue-panel) */
 export const R1_STREAMING_ITEMS: Item[] = [...R1_ITEMS, ...CONVO_LIVE]
 
-/** terminalItems（与 CONVO_LIVE 的 3 条 bash 同源；replica TERMINALS） */
+/** terminalItems (same source as the 3 bash calls in CONVO_LIVE; replica TERMINALS) */
 export const TERMINALS: TerminalItem[] = [
   { id: LIVE_DIFF_ID, toolName: "bash", command: "git diff --stat", startedAt: NOW - 30 * S, endedAt: NOW - 30 * S + 400, durationMs: 400, state: "succeeded", exitCode: 0, output: GIT_DIFF_STAT, outputTruncated: false, inferredEnd: false },
   { id: LIVE_LINT_ID, toolName: "bash", command: "npm run lint", startedAt: NOW - 29_500, endedAt: NOW - 25 * S, durationMs: 4_500, state: "failed", exitCode: 1, output: LINT_STDOUT, stderr: LINT_STDERR, outputTruncated: false, inferredEnd: false },
-  { id: LIVE_TEST_ID, toolName: "bash", command: "npm test -- mobile --grep 横屏", startedAt: NOW - 25 * S, endedAt: null, durationMs: null, state: "running", output: LIVE_TEST_OUTPUT, outputTruncated: false, inferredEnd: false },
+  { id: LIVE_TEST_ID, toolName: "bash", command: "npm test -- mobile --grep landscape", startedAt: NOW - 25 * S, endedAt: null, durationMs: null, state: "running", output: LIVE_TEST_OUTPUT, outputTruncated: false, inferredEnd: false },
 ]
 
-/** task_list_state（replica TASKS：2 完成 / 1 进行中 / 1 待做） */
+/** task_list_state (replica TASKS: 2 completed / 1 in progress / 1 pending) */
 export const TASKS: TaskListItem[] = [
-  { id: "t1", content: "确认横屏下 visualViewport 的取值", status: "completed" },
-  { id: "t2", content: "看 MobileConversation 怎么摆 dock", status: "completed" },
-  { id: "t3", content: "跑横屏用例", status: "in_progress", activeForm: "正在跑横屏用例" },
-  { id: "t4", content: "补横屏键盘贴底的测试", status: "pending" },
+  { id: "t1", content: "Check visualViewport values in landscape", status: "completed" },
+  { id: "t2", content: "Inspect how MobileConversation positions the dock", status: "completed" },
+  { id: "t3", content: "Run landscape tests", status: "in_progress", activeForm: "Running landscape tests" },
+  { id: "t4", content: "Add landscape keyboard-anchor test", status: "pending" },
 ]
 
-/** agent_state（replica LIVE_SUBAGENTS）：目前产品里没有生产者，fixture 照 AgentEntry 形状写一条 */
+/** agent_state (replica LIVE_SUBAGENTS): currently has no producer in the product; fixture matches AgentEntry shape */
 export const AGENTS: AgentEntry[] = [
   {
     id: "ag-1",
     seq: 1,
     name: "explorer",
     status: "running",
-    task: "梳理 useMobileViewport 的调用方",
+    task: "Trace callers of useMobileViewport",
     description: "",
     startedAt: NOW - 36 * S,
     endedAt: null,
@@ -532,33 +532,33 @@ export const AGENTS: AgentEntry[] = [
   },
 ]
 
-/** remote_queue_state（replica C_REMOTE_QUEUE）：q1 等这轮结束、q2 已插入当前回合 */
+/** remote_queue_state (replica C_REMOTE_QUEUE): q1 waits for this turn to end, q2 is already injected into the current turn */
 export const REMOTE_QUEUE: RemoteQueueState = {
   rev: 12,
   items: [
-    { id: "q1", segment: "follow_up", source: "web", text: "测完把 README 里的键盘说明也补上", images: [], status: "pending", at: NOW - 40 * S },
-    { id: "q2", segment: "steer", source: "web", text: "先别动 shell.css", images: [], status: "injected", at: NOW - 38 * S, injectedAt: NOW - 32 * S },
+    { id: "q1", segment: "follow_up", source: "web", text: "After testing, also add the keyboard note to README", images: [], status: "pending", at: NOW - 40 * S },
+    { id: "q2", segment: "steer", source: "web", text: "Don't touch shell.css yet", images: [], status: "injected", at: NOW - 38 * S, injectedAt: NOW - 32 * S },
   ],
 }
-/** queue_update（本机终端里排的，只读；replica C_HOST_QUEUE） */
+/** queue_update (queued in the local terminal, read-only; replica C_HOST_QUEUE) */
 export const HOST_QUEUE: Relay["queue"] = {
   steering: [],
-  followUp: [{ role: "user", content: [{ type: "text", text: "跑一下 lint" }], timestamp: NOW - 25 * S }],
+  followUp: [{ role: "user", content: [{ type: "text", text: "Run lint" }], timestamp: NOW - 25 * S }],
 }
 
-/* ---------------- r-s3：等你回答（replica mockOther APPROVAL_DIALOG / CONVO_APPROVAL） ---------------- */
+/* ---------------- r-s3: waiting for your answer (replica mockOther APPROVAL_DIALOG / CONVO_APPROVAL) ---------------- */
 
 export const BACKFILL_TEST = [
   `import assert from "node:assert/strict"`,
   `import { test } from "node:test"`,
   `import { planBackfill } from "../ui/src/relay/history.ts"`,
   ``,
-  `test("截断：只补到渲染窗的上沿", () => {`,
+  `test("truncated: fills only up to the top edge of the render window", () => {`,
   `  const plan = planBackfill({ loaded: 300, total: 420, window: 300 })`,
   `  assert.deepEqual(plan, { from: 0, count: 120, truncated: true })`,
   `})`,
   ``,
-  `test("到顶：没有更早的消息时不再请求", () => {`,
+  `test("reached top: stops requesting when no earlier messages exist", () => {`,
   `  assert.equal(planBackfill({ loaded: 42, total: 42, window: 300 }), null)`,
   `})`,
   ``,
@@ -567,22 +567,22 @@ export const BACKFILL_TEST = [
 export const APPROVAL_DIALOG: DialogCard = {
   dialogId: "dlg-7f3",
   kind: "select",
-  title: "允许 pi 运行这条命令吗？",
+  title: "Allow pi to run this command?",
   message: "npm test -- history-backfill",
-  options: ["允许一次", "这个会话里都允许", "拒绝"],
+  options: ["Allow once", "Allow for this session", "Deny"],
   timeout: 120_000,
   startedAt: NOW - 38 * S,
   answerable: true,
 }
 
 export const CONVO_APPROVAL: Item[] = [
-  { kind: "user", key: "u-r3-6", text: "给 history-backfill 补几个测试，覆盖截断和补拉到顶两种情况。", images: [], timestamp: NOW - 190 * S, from: "remote", status: "delivered" },
+  { kind: "user", key: "u-r3-6", text: "Add a few tests for history-backfill covering both truncation and reaching the top.", images: [], timestamp: NOW - 190 * S, from: "remote", status: "delivered" },
   assistant("a-r3-7", NOW - 188 * S, 14 * S, "toolUse", [
-    { kind: "thinking", text: "先读 history.ts 里的补拉规划函数，确认截断和到顶分别返回什么。" },
+    { kind: "thinking", text: "Read the backfill planner in history.ts first to verify what truncation and top-of-history return." },
     tool("toolu_02Rd1a", "read", { path: "ui/src/relay/history.ts", offset: 1, limit: 160 }, "…"),
   ], 12_800),
   assistant("a-r3-8", NOW - 172 * S, 30 * S, "toolUse", [
-    { kind: "text", text: "两种情况都能在 `planBackfill` 里直接构造，写成一个新测试文件：" },
+    { kind: "text", text: "Both cases can be built directly on `planBackfill`; write a new test file:" },
     tool("toolu_02Wr1b", "write", { path: "test/history-backfill.test.mjs", content: BACKFILL_TEST }, "Wrote 12 lines to test/history-backfill.test.mjs"),
   ], 15_300),
   {
@@ -593,19 +593,19 @@ export const CONVO_APPROVAL: Item[] = [
     timestamp: NOW - 41 * S,
     live: true,
     blocks: [
-      { kind: "text", text: "跑一下这个文件：" },
-      // 现在的协议里被确认框挡住的工具块停在 input-available（显示成运行中）；replica 画的 waiting_approval 没有数据源（缺口 G6）
+      { kind: "text", text: "Run this file:" },
+      // In the current protocol a tool block paused by an approval dialog stays in input-available (shown as running); replica's waiting_approval has no data source (gap G6)
       tool("toolu_02Bs1c", "bash", { command: "npm test -- history-backfill" }, "", { state: "input-available" }),
     ],
   },
 ]
 
-/* ---------------- r-s6：对话里的错误（replica CONVO_ERRORS） ---------------- */
+/* ---------------- r-s6: errors inside the conversation (replica CONVO_ERRORS) ---------------- */
 
 export const CONVO_ERRORS: Item[] = [
-  { kind: "user", key: "u-r6-9", text: "跑一下对账脚本，对一下 9 月的退款。", images: [], timestamp: NOW - 44 * M, from: "remote", status: "delivered" },
+  { kind: "user", key: "u-r6-9", text: "Run the reconciliation script to check September refunds.", images: [], timestamp: NOW - 44 * M, from: "remote", status: "delivered" },
   assistant("a-r6-10", NOW - 44 * M + 2 * S, 6 * S, "toolUse", [
-    { kind: "text", text: "先跑对账脚本：" },
+    { kind: "text", text: "Run the reconciliation script first:" },
     tool("toolu_03Bs1a", "bash", { command: "node scripts/reconcile.mjs --month 2026-09" }, "Reconciling refunds for 2026-09…\nConnecting to postgres://127.0.0.1:5432/billing", {
       state: "output-error",
       exitCode: 1,
@@ -613,33 +613,33 @@ export const CONVO_ERRORS: Item[] = [
     }),
   ], 9_400),
   assistant("a-r6-11", NOW - 43 * M, 8 * S, "toolUse", [
-    { kind: "text", text: "本机的 Postgres 没起来。先清掉上次导出的临时文件，再直接跑一遍检查 SQL：" },
-    tool("toolu_03Bs1b", "bash", { command: "rm -rf tmp/exports" }, "Tool execution was blocked: 用户拒绝了这条命令", { state: "output-error", outcome: "denied" }),
+    { kind: "text", text: "Local Postgres isn't running. Clear the previous temp export files, then run the check SQL directly:" },
+    tool("toolu_03Bs1b", "bash", { command: "rm -rf tmp/exports" }, "Tool execution was blocked: User denied this command", { state: "output-error", outcome: "denied" }),
     tool("toolu_03Bs1c", "bash", { command: "psql -f checks.sql", timeout: 120 }, "Command timed out after 120 seconds", { state: "output-error", outcome: "timeout" }),
   ], 10_900),
-  // replica 在这里有一条"自动重试 3/3 都没成功"收据（kind: "receipt"）：relay 的 Item 没有这一类（缺口 G8）
+  // Replica includes an "Auto-retry 3/3 failed" receipt here (kind: "receipt"); relay Item has no such kind (gap G8)
   { kind: "assistant", key: "a-r6-13", model: MODEL, startedAt: NOW - 38 * M - 12 * S, durationMs: 2 * S, endedAt: NOW - 38 * M - 10 * S, timestamp: NOW - 38 * M - 12 * S, stopReason: "error", errorMessage: "overloaded_error", blocks: [] },
-  { kind: "user", key: "u-r6-14", text: "数据库起来了，再试一次", images: [], timestamp: NOW - 37 * M, from: "remote", cid: "c-2b7q0", status: "sending", failed: "ack timeout" },
+  { kind: "user", key: "u-r6-14", text: "Database is up now, try again", images: [], timestamp: NOW - 37 * M, from: "remote", cid: "c-2b7q0", status: "sending", failed: "ack timeout" },
 ]
 
-/* ---------------- r-s8：离线设备上的最后快照（replica CONVO_OFFLINE） ---------------- */
+/* ---------------- r-s8: last snapshot on an offline device (replica CONVO_OFFLINE) ---------------- */
 
 export const CONVO_OFFLINE: Item[] = [
-  { kind: "user", key: "u-r8-24", text: "导出地图时 tiles 的坐标偏了半格，看一下 exporter。", images: [], timestamp: NOW - 27 * H - 6 * M, from: "local" },
+  { kind: "user", key: "u-r8-24", text: "Tile coordinates are off by half a cell when exporting the map; check the exporter.", images: [], timestamp: NOW - 27 * H - 6 * M, from: "local" },
   assistant("a-r8-25", NOW - 27 * H - 5 * M, 48 * S, "stop", [
-    { kind: "thinking", text: "坐标偏半格，多半是像素中心和格子左上角混用了。" },
+    { kind: "thinking", text: "A half-cell offset usually means mixing up pixel centers and tile top-left corners." },
     tool("toolu_05Rd1a", "read", { path: "src/export/tiles.ts", offset: 1, limit: 140 }, "…"),
-    { kind: "text", text: "找到了：`toTileCoord` 用的是像素中心，导出时又加了半格偏移。" },
+    { kind: "text", text: "Found it: `toTileCoord` uses the pixel center, and export adds another half-cell offset." },
   ], 14_200),
 ]
 
-/* ---------------- 连接基线 ---------------- */
+/* ---------------- Connection baseline ---------------- */
 
-/** 已连上、看着 MacBook Pro 上 r-s1 的基线（多数屏在它上面改几项） */
+/** Connected baseline viewing r-s1 on MacBook Pro (most screens override a few fields on top of this) */
 export const BASE: Partial<Relay> = {
   token: "fixture-viewer-token",
   authed: true,
-  status: "已连接",
+  status: "Connected",
   everConnected: true,
   retryAt: null,
   retryCount: 0,
@@ -681,22 +681,22 @@ export const BASE: Partial<Relay> = {
   remoteQueue: { rev: 0, items: [] },
 }
 
-/** r-s1 运行中（conversation-streaming / task-panel / terminal-pane / queue-panel 共用）：回合在跑、最后一条 bash 还没结束 */
+/** r-s1 running (shared by conversation-streaming / task-panel / terminal-pane / queue-panel): turn is active, last bash call hasn't finished */
 export const STREAMING: Partial<Relay> = {
   ...BASE,
   busy: true,
   rooms: roomsWith({ "r-s1": { busy: true, lastActivity: NOW - 25 * S } }),
-  activity: "正在运行 npm test -- mobile --grep 横屏",
+  activity: "Running npm test -- mobile --grep landscape",
   transcript: transcriptOf(R1_STREAMING_ITEMS, "a-r1-52"),
   taskList: TASKS,
   terminalItems: TERMINALS,
   agentState: AGENTS,
 }
 
-/** runCommand 的回包表：命令名 → 回包；没写的命令按 relay 的 unknown_command 拒绝 */
+/** Response table for runCommand: command name -> payload; unlisted commands reject with relay's unknown_command */
 export function commandTable(table: Record<string, unknown>): Relay["runCommand"] {
   return async (command: string) => {
     if (command in table) return table[command]
-    throw Object.assign(new Error(`fixture 没有 ${command} 的回包`), { code: "unknown_command" })
+    throw Object.assign(new Error(`No fixture response for ${command}`), { code: "unknown_command" })
   }
 }

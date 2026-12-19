@@ -1,6 +1,6 @@
 import type { SVGProps } from "react"
 
-/** P11 图标（路径按桌面册 §4/§6 定稿原文；stroke 1.8 round）。size 有默认值，调用方传入的 size 优先。 */
+/** P11 icons (paths verbatim from desktop doc §4/§6; stroke 1.8 round). Caller size overrides default. */
 type IconProps = SVGProps<SVGSVGElement> & { size?: number }
 
 const base = ({ size = 15, ...rest }: IconProps) => ({
@@ -59,7 +59,7 @@ export const FolderOpenIcon = (p: IconProps) => (
     <path d="m6 14 1.5-2.9A2 2 0 0 1 9.24 10H20a2 2 0 0 1 1.94 2.5l-1.54 6a2 2 0 0 1-1.95 1.5H4a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h3.9a2 2 0 0 1 1.69.9l.81 1.2a2 2 0 0 0 1.67.9H18a2 2 0 0 1 2 2v2" />
   </svg>
 )
-/** 图钉：内部 rotate(45°)（斜置），路径按定稿原文。 */
+/** Pin: inner rotate(45deg) (tilted), path verbatim from design doc. */
 export const PinIcon = (p: IconProps) => (
   <svg {...base({ size: 15, ...p })}>
     <g transform="rotate(45 12 12)">
@@ -76,7 +76,7 @@ export const ArchiveIcon = (p: IconProps) => (
     <path d="M10 12h4" />
   </svg>
 )
-/** 取消归档：归档盒 + 向上箭头 */
+/** Unarchive: archive box + upward arrow */
 export const UnarchiveIcon = (p: IconProps) => (
   <svg {...base({ size: 15, ...p })}>
     <rect x="3" y="4" width="18" height="4" rx="1" />
@@ -84,7 +84,7 @@ export const UnarchiveIcon = (p: IconProps) => (
     <path d="m9.5 14.5 2.5-2.5 2.5 2.5M12 12v8.5" />
   </svg>
 )
-/** 待答（收件盒） */
+/** Pending (inbox) */
 export const InboxIcon = (p: IconProps) => (
   <svg {...base({ size: 15, ...p })}>
     <path d="M21 12.5h-5.2l-1.6 2.6H9.8l-1.6-2.6H3" />

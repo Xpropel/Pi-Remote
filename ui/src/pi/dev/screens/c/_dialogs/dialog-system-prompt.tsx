@@ -5,10 +5,10 @@ import { DIALOG_SESSION_TITLE, DialogStage } from "./_frame"
 export const piScreen: PiScreenMeta = {
   id: "dialog-system-prompt",
   area: "c",
-  title: "系统提示词（G15，开发屏）",
+  title: "System prompt (G15, dev)",
   themes: ["light", "dark"],
-  states: ["不支持读取（只写原因）", "加载中", "读取失败 · 重试"],
-  notes: "P5 c 线新做，版式推断（design §2 H：全文 + 字数 + 截断标记，560）。提示词是 mock，这一屏画的是截断的样子。不进 80 张对图。",
+  states: ["Unsupported (shows reason only)", "Loading", "Load failed · Retry"],
+  notes: "Added in P5 track c; layout inferred (design §2 H: full text + char count + truncation badge, 560). Mocked prompt showing the truncated state. Excluded from 80 screenshot diffs.",
 }
 
 const PROMPT = [

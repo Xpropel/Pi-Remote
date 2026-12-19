@@ -1,12 +1,12 @@
 /**
- * 设置页 v2 · 共享原子组件。
+ * Settings v2 shared primitive components.
  *
- * 所有视觉类名以 `settings-` 开头，颜色只消费 tokens.css 的 `--st-*`。
- * 状态口径（设计册第 2 节）：
- *   ● existing / ○ local：正常可操作；local 的持久化由 useSettings() 的 act 负责。
- *   ◐ bridge：只读形态 + 「需扩展桥」徽标，写入控件禁用。
- *   ◌ reserved：不可用形态 + 「设计预留」徽标。
- * 这里不读 relay、不读 storage，也不决定业务文案。
+ * Visual class names start with `settings-` and consume only `--st-*` from tokens.css.
+ * Status legend (design spec §2):
+ *   existing / local: interactive; local persistence is handled by `act` from useSettings().
+ *   bridge: read-only presentation + "Bridge required" badge, write controls disabled.
+ *   reserved: unavailable presentation + "Design placeholder" badge.
+ * Reads no relay or storage and defines no business copy.
  */
 import {
   useCallback,
@@ -43,6 +43,7 @@ import {
   type SettingsPageId,
 } from "./types.ts"
 import { nextEnabledOptionIndex, radioArrowStep } from "./radioNav.ts"
+import { t, tpl } from "../../i18n/index.ts"
 
 const ICONS: Record<SettingsIconName, LucideIcon> = {
   SlidersHorizontal,
@@ -64,8 +65,8 @@ export function SettingsIcon({ name, size = 15 }: { name: SettingsIconName; size
 }
 
 /**
- * 单选组的方向键：←/↑ 上一项、→/↓ 下一项（循环、跳过 disabled），选中与焦点一起移动。
- * Space 不拦，仍走 button 的原生点击；inert 组直接不响应。
+ * Arrow-key navigation for radio groups: Left/Up previous, Right/Down next (wraps, skips disabled), moving focus and selection together.
+ * Space stays unhandled for native button activation; inert groups ignore keys.
  */
 function handleRadioArrow<T extends string>(
   event: ReactKeyboardEvent<HTMLElement>,
@@ -94,8 +95,8 @@ interface TooltipCoords {
 }
 
 /**
- * 标题 1.5s 悬停解释气泡：只在真实鼠标悬停超过 `SETTINGS_TITLE_TOOLTIP_DELAY_MS` 时出现，
- * 移出、按下、滚动或按 Esc 时立刻清除；无 `tooltip` 时零额外包裹与监听。
+ * 1.5s hover tooltip for titles: appears only after hovering longer than `SETTINGS_TITLE_TOOLTIP_DELAY_MS`,
+ * clearing immediately on leave, pointerdown, scroll, or Esc; zero extra wrapper/listeners when `tooltip` is absent.
  */
 export function SettingsHoverTitle({
   children,
@@ -184,7 +185,7 @@ export function SettingsHoverTitle({
 }
 
 /* ------------------------------------------------------------------ */
-/* 结构                                                                */
+/* Structure                                                           */
 /* ------------------------------------------------------------------ */
 
 export function SettingsPageTitle({ title, note, tooltip }: { title: string; note?: ReactNode; tooltip?: string }) {
@@ -237,8 +238,8 @@ export function SettingsNote({ children }: { children: ReactNode }) {
   return <p className="settings-note">{children}</p>
 }
 
-/** 返回按钮（左栏「返回会话」）；href 语义由宿主决定，这里只发 onClick。 */
-export function SettingsBackButton({ label = "返回会话", onClick }: { label?: string; onClick: () => void }) {
+/** Back button ("Return to session" in left rail); caller owns navigation via onClick. */
+export function SettingsBackButton({ label = t("Return to session"), onClick }: { label?: string; onClick: () => void }) {
   return (
     <button type="button" className="settings-back" onClick={onClick}>
       <ChevronLeft size={13} strokeWidth={2} aria-hidden="true" className="settings-back-icon" />
@@ -248,7 +249,7 @@ export function SettingsBackButton({ label = "返回会话", onClick }: { label?
 }
 
 /* ------------------------------------------------------------------ */
-/* 状态徽标                                                            */
+/* Status badge                                                        */
 /* ------------------------------------------------------------------ */
 
 export function SettingsStatusBadge({ status }: { status?: SettingsItemStatus }) {
@@ -293,7 +294,7 @@ function RowCopy({
 }
 
 /* ------------------------------------------------------------------ */
-/* 行                                                                  */
+/* Rows                                                                */
 /* ------------------------------------------------------------------ */
 
 export interface SettingsRowProps {
@@ -306,7 +307,7 @@ export interface SettingsRowProps {
   className?: string
 }
 
-/** 标准行：左标题 / 说明，右控件。◐ / ◌ 行自动算 inert 并加徽标。 */
+/** Standard row: title/description on left, controls on right. bridge/reserved rows are auto-marked inert with a badge. */
 export function SettingsRow({ title, description, tooltip, status, disabled, children, className }: SettingsRowProps) {
   const inert = settingsItemInert(status, disabled)
   return (
@@ -326,7 +327,7 @@ export function SettingsRow({ title, description, tooltip, status, disabled, chi
   )
 }
 
-/** 只读信息行：供 ◐（默认需扩展桥）与 ● 的展示态直接使用。 */
+/** Read-only info row for bridge (default) and existing display states. */
 export function SettingsReadOnlyRow({
   title,
   description,
@@ -347,7 +348,7 @@ export function SettingsReadOnlyRow({
   )
 }
 
-/** 整行动作（chevron）：用于「重新配对」「连接诊断」等入口。 */
+/** Full-row action with chevron (e.g. Re-pair, Connection diagnostics). */
 export function SettingsActionRow({
   title,
   description,
@@ -399,7 +400,7 @@ export interface SettingsActionButtonProps {
   onClick?: () => void
 }
 
-/** 紧凑横向动作按钮：用于多按钮工具行 / 栏内并排操作，避免单个按钮独占一整行。 */
+/** Compact horizontal action button for multi-button toolbars / side-by-side row actions. */
 export function SettingsActionButton({
   title,
   label,
@@ -435,7 +436,7 @@ export function SettingsActionButton({
   )
 }
 
-/** 精简多按钮操作行：左文右按钮组（或纯紧凑横向按钮条），让多项关联操作并排收纳。 */
+/** Compact multi-button action row: copy on left, button group on right (or button-only strip). */
 export function SettingsActionBar({
   title,
   description,
@@ -473,7 +474,7 @@ export function SettingsActionBar({
 }
 
 /* ------------------------------------------------------------------ */
-/* 表单控件                                                            */
+/* Form controls                                                       */
 /* ------------------------------------------------------------------ */
 
 export function SettingsSwitch({
@@ -484,7 +485,7 @@ export function SettingsSwitch({
 }: {
   checked: boolean
   onChange?: (checked: boolean) => void
-  /** 可访问名称；视觉名称在行标题里。 */
+  /** Accessible label; visual label sits in the row title. */
   label: string
   disabled?: boolean
 }) {
@@ -631,7 +632,7 @@ export function SettingsSegmented<T extends string>({
   onChange,
   disabled,
 }: {
-  /** 控件可访问名称；视觉分组标题常由 SettingsGroup 提供。 */
+  /** Accessible label for the control; visual heading is usually provided by SettingsGroup. */
   label: string
   value: T
   options: readonly (SettingsOption<T> & { icon?: SettingsIconName })[]
@@ -791,7 +792,7 @@ export function SettingsSlider({
 export interface SettingsColorOption {
   value: string
   label: string
-  /** 调用方传 token 或设计册指定色值；本组件不改色。 */
+  /** Token or design-specified color value passed by caller; rendered as-is. */
   color: string
 }
 
@@ -819,7 +820,7 @@ export function SettingsColorDots({
     <span
       className="settings-color-dots"
       role="radiogroup"
-      aria-label={label ?? "颜色"}
+      aria-label={label ?? t("Color")}
       onKeyDown={(event) => handleRadioArrow(event, options, value, inert, onChange)}
     >
       {options.map((option) => {
@@ -854,7 +855,7 @@ export function SettingsColorDots({
 }
 
 /* ------------------------------------------------------------------ */
-/* 键帽 / 快捷键录制                                                    */
+/* Keycaps / shortcut recording                                        */
 /* ------------------------------------------------------------------ */
 
 const MODIFIER_KEYS = new Set(["Shift", "Control", "Alt", "Meta", "OS"])
@@ -909,8 +910,8 @@ export function SettingsKeycaps({ keys }: { keys: readonly string[] }) {
 }
 
 /**
- * 点一下开始录制，再按组合键替换；Esc 也按字面记录（不再取消），
- * 取消录制点自身 / 失焦即可。事件不冒泡给设置页或宿主快捷键层。
+ * Click to start recording, then press a chord to replace; Esc is recorded literally (not cancel);
+ * click again or blur to cancel. Events stop propagating to settings or host shortcut layers.
  */
 export function SettingsShortcutCapture({
   label,
@@ -928,7 +929,7 @@ export function SettingsShortcutCapture({
     <button
       type="button"
       className={recording ? "settings-keycap-capture is-recording" : "settings-keycap-capture"}
-      aria-label={recording ? "按下新的快捷键组合" : `${label}，点击改键`}
+      aria-label={recording ? t("Press a new keyboard shortcut") : tpl`${label}, click to change keybinding`}
       aria-pressed={recording}
       disabled={disabled}
       onClick={() => {
@@ -949,13 +950,13 @@ export function SettingsShortcutCapture({
         setRecording(false)
       }}
     >
-      {recording ? <span className="settings-keycap-recording">按下新键…</span> : <SettingsKeycaps keys={keys} />}
+      {recording ? <span className="settings-keycap-recording">{t("Press a new key…")}</span> : <SettingsKeycaps keys={keys} />}
     </button>
   )
 }
 
 /* ------------------------------------------------------------------ */
-/* 元信息                                                              */
+/* Meta                                                                */
 /* ------------------------------------------------------------------ */
 
 export function SettingsStatusDot({ tone }: { tone: "online" | "offline" | "waiting" | "error" }) {
@@ -967,8 +968,8 @@ export function SettingsPlaceholder({ page }: { page: SettingsPageId }) {
   return (
     <div className="settings-page settings-placeholder" data-settings-placeholder={page}>
       <SettingsPageTitle title={meta.label} />
-      <SettingsGroup label="施工状态" first>
-        <SettingsRow title="本页骨架已就位" description="内容按设计稿在后续阶段实现，已预留组件、状态与持久化接口。" />
+      <SettingsGroup label={t("Implementation status")} first>
+        <SettingsRow title={t("This page's skeleton is in place")} description={t("Content will be implemented in later stages according to the design. Components, state, and persistence interfaces are already in place.")} />
       </SettingsGroup>
     </div>
   )

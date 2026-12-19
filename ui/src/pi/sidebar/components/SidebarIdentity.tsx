@@ -1,15 +1,16 @@
 import { useEffect, useRef, useState, type ReactNode } from "react"
 import { PiMenu } from "@/components/pi/shared"
 import { FilterIcon, GearIcon, ServerIcon } from "./icons"
+import { t, tpl } from "../../../i18n/index.ts"
 
 /**
- * 显示选项钮（筛选 / 分组 / 主题）：从钮上方弹出，左缘对齐侧栏左缘 + 8（同画廊屏 c/quick-settings）。
- * 偏移在打开时按钮在侧栏里的位置量出来；打开期间是按下态。
+ * Display options button (filter / group / theme): opens above the button, left edge aligned to sidebar left + 8 (matches gallery c/quick-settings).
+ * Offset is measured from the button's position in the sidebar on open; button stays pressed while open.
  */
 function OptionsButton({ menu, pressed }: { menu: ReactNode; pressed?: boolean }) {
   const ref = useRef<HTMLButtonElement>(null)
   const [open, setOpen] = useState(false)
-  // 菜单内容只在打开期间挂载（里面有每秒刷新的时钟），关后留到退出动画播完
+  // Mount menu content only while open (contains a 1s ticking clock); keep mounted until exit animation finishes
   const [mounted, setMounted] = useState(false)
   const [alignOffset, setAlignOffset] = useState(0)
   useEffect(() => {
@@ -36,8 +37,8 @@ function OptionsButton({ menu, pressed }: { menu: ReactNode; pressed?: boolean }
           type="button"
           className="sb-iconbtn sb-iconbtn-weak sb-identity-options"
           data-pressed={open || pressed ? "" : undefined}
-          aria-label="显示选项"
-          title="显示选项"
+          aria-label={t("Display options")}
+          title={t("Display options")}
         >
           <FilterIcon size={16} />
         </button>
@@ -48,7 +49,7 @@ function OptionsButton({ menu, pressed }: { menu: ReactNode; pressed?: boolean }
   )
 }
 
-/** P11-SIDE-11：底部身份行（中转服务器名 + 显示选项 + 右锚齿轮）；serverName 由宿主/model 归纳。折叠成窄栏时只留齿轮。 */
+/** P11-SIDE-11: bottom identity row (relay server name + display options + right-aligned gear); serverName derived by host/model. Collapses to gear only in narrow rail. */
 export function SidebarIdentity({
   serverName,
   serverUrl,
@@ -63,9 +64,9 @@ export function SidebarIdentity({
   online: boolean
   settingsShortcut?: string
   onSettings: () => void
-  /** 显示选项菜单内容（不给就不出这颗钮） */
+  /** Display options menu content (button hidden if omitted) */
   optionsMenu?: ReactNode
-  /** 静态对图：显示选项菜单开着 */
+  /** Static visual match: display options menu open */
   optionsPressed?: boolean
 }) {
   return (
@@ -75,13 +76,13 @@ export function SidebarIdentity({
           <ServerIcon />
         </span>
         <span className="sb-identity-name" title={serverUrl || serverName}>{serverName}</span>
-        {online ? null : <span className="sb-identity-state">未连接</span>}
+        {online ? null : <span className="sb-identity-state">{t("Not connected")}</span>}
         {optionsMenu != null ? <OptionsButton menu={optionsMenu} pressed={optionsPressed} /> : null}
         <button
           type="button"
           className="sb-iconbtn sb-iconbtn-weak sb-identity-gear"
-          aria-label="设置"
-          title={settingsShortcut ? `设置（${settingsShortcut}）` : "设置"}
+          aria-label={t("Settings")}
+          title={settingsShortcut ? tpl`Settings (${settingsShortcut})` : t("Settings")}
           onClick={onSettings}
         >
           <GearIcon size={16} />

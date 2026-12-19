@@ -1,8 +1,8 @@
 /**
- * 设置页内轻提示的状态（桌面 / 手机共用）；渲染见 toast.tsx。
+ * State for in-page settings toast (shared by desktop and phone); rendered in toast.tsx.
  *
- * 设置是盖住整个外壳的全屏层：宿主的通知槽、状态行和输入框状态行都在它下面，
- * act.notify 的结果（设为默认、导出、清缓存、写入失败等）必须在设置页里自己露出来。
+ * Settings is a fullscreen overlay above host notice slots, status bars, and composer status row,
+ * so `act.notify` feedback (set default, export, clear cache, write error, etc.) must surface inside settings itself.
  */
 import { useCallback, useEffect, useRef, useState } from "react"
 
@@ -17,7 +17,7 @@ export interface SettingsToastState {
 
 const SHOW_MS = 3200
 const SHOW_BAD_MS = 5200
-/** 与退场动效时长一致（motion：进 160ms / 出 120ms）。 */
+/** Matches exit animation duration (motion: enter 160ms / exit 120ms). */
 const LEAVE_MS = 120
 
 export function useSettingsToast(): {

@@ -3,8 +3,8 @@ import { PiAppBody } from "@/pi/containers/PiAppBody"
 import type { VariantAppProps } from "../types"
 
 /**
- * 界面入口：PiRoot + PiLayerProvider + PiAppBody。
- * 根节点的 data-pi-ui="cursor"（经 PiRoot 的 ui 参数写）不能去掉：pi-theme.css 的产品模式宽度规则按它命中。
+ * UI entry: PiRoot + PiLayerProvider + PiAppBody.
+ * Root data-pi-ui="cursor" (set via PiRoot's `ui` prop) must remain: product-mode width rules in pi-theme.css match it.
  */
 export function CursorApp(props: VariantAppProps) {
   const { relay, ui, act, keyboardOpen, theme, layout, device } = props

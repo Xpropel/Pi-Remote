@@ -1,10 +1,10 @@
 /**
- * 手机端设置 · 设备 · 系统操作（从设备列表点进的单设备页）。
+ * Mobile Settings · Devices · System operations (per-device page opened from device list).
  *
- * 与桌面展开区同一套状态与口径（useSystemOps / systemOpsLogic），只是布局按
- * 手机原子重排：返回行 → 版本块 → 结果行 → 四个操作行。整页按 device.ops
- * 能力位门控；离线显示离线说明——操作进行中除外（重启类操作会让设备中途
- * 离线，页面要留着报结果）。确认弹窗走 PiDialog 的 phone sheet 形态。
+ * Shares state and semantics with the desktop expanded panel (useSystemOps / systemOpsLogic), rearranged for
+ * mobile atoms: back row -> version block -> result row -> four action rows. Entire page is gated by device.ops
+ * capability; shows offline notice when offline, except while an operation is in flight (restarts temporarily
+ * disconnect the device and the page stays mounted to report outcome). Confirm dialog uses PiDialog phone sheet.
  */
 import { ChevronLeft } from "lucide-react"
 import type { Device } from "@/relay/devices"
@@ -25,6 +25,7 @@ import {
 import { SystemOpsConfirm } from "../../pages/SystemOpsConfirm.tsx"
 import { useSystemOps, type SystemOpsRelayLike } from "../../pages/useSystemOps.ts"
 import { MobileCard, MobileGroup, MobileNote, MobilePageBody } from "../atoms.tsx"
+import { t, tpl } from "../../../../i18n/index.ts"
 
 export interface MobileSystemOpsPageProps {
   relay: SystemOpsRelayLike
@@ -61,15 +62,13 @@ export function MobileSystemOpsPage({ relay, device, rooms, onBack }: MobileSyst
   } else if (!deviceOpsSupportedOf(device)) {
     content = <MobileNote>{SYSTEM_OPS_UNSUPPORTED_TEXT}</MobileNote>
   } else if (ops.loadPhase === "loading") {
-    content = <MobileNote>正在读取设备信息…</MobileNote>
+    content = <MobileNote>{t("Reading device information…")}</MobileNote>
   } else if (ops.loadPhase === "error" || !ops.diag) {
     content = (
       <>
-        <p className="sm-ops-note is-error">{ops.loadError || "读取设备信息失败"}</p>
+        <p className="sm-ops-note is-error">{ops.loadError || t("Failed to read device information")}</p>
         <div className="sm-ops-actions">
-          <button type="button" className="sm-device-action" onClick={ops.reload}>
-            重试
-          </button>
+          <button type="button" className="sm-device-action" onClick={ops.reload}>{t("Retry")}</button>
         </div>
       </>
     )
@@ -116,9 +115,7 @@ export function MobileSystemOpsPage({ relay, device, rooms, onBack }: MobileSyst
               <span>{compactSystemOpLabelOf(row)}</span>
             </button>
           ))}
-          <button type="button" className="sm-device-action sm-ops-refresh" disabled={running} onClick={ops.reload}>
-            刷新
-          </button>
+          <button type="button" className="sm-device-action sm-ops-refresh" disabled={running} onClick={ops.reload}>{t("Refresh")}</button>
         </div>
         {summary.runningRow ? (
           <div className="sm-ops-foot">
@@ -129,7 +126,7 @@ export function MobileSystemOpsPage({ relay, device, rooms, onBack }: MobileSyst
           </div>
         ) : summary.failedRow ? (
           <div className="sm-op-error">
-            {summary.failedRow.title}：{summary.failedRow.errorText || summary.failedRow.description}
+            {summary.failedRow.title}{t(":")}{summary.failedRow.errorText || summary.failedRow.description}
           </div>
         ) : summary.okText || summary.warnText || summary.mutedText ? (
           <div className="sm-ops-foot">
@@ -145,10 +142,8 @@ export function MobileSystemOpsPage({ relay, device, rooms, onBack }: MobileSyst
   return (
     <MobilePageBody page="devices-ops">
       <button type="button" className="sm-ops-back" onClick={onBack}>
-        <ChevronLeft size={16} strokeWidth={2} aria-hidden="true" />
-        设备
-      </button>
-      <MobileGroup label={`系统操作 · ${name}`} stacked>
+        <ChevronLeft size={16} strokeWidth={2} aria-hidden="true" />{t("Device")}</button>
+      <MobileGroup label={tpl`System action · ${name}`} stacked>
         <MobileCard>{content}</MobileCard>
       </MobileGroup>
       {confirmDialog}

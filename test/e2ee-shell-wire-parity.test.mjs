@@ -46,10 +46,10 @@ test("Host encryptTextCt <-> UI WebCrypto shellCrypto interoperate bidirectional
   const wrongWebKey = await importWebRck(wrongRck);
 
   // 1. Host shell_open bufferEnc -> UI decryptShellOpenBuffer
-  const scrollback = "\x1b[32muser@host\x1b[0m:~/proj$ echo 你好🚀\r\n你好🚀\r\n";
+  const scrollback = "\x1b[32muser@host\x1b[0m:~/proj$ echo \u4f60\u597d\u{1F680}\r\n\u4f60\u597d\u{1F680}\r\n";
   const bufferEnc = extCrypto.encryptTextCt(rck, scrollback);
   assert.equal(typeof bufferEnc, "string");
-  assert.ok(!bufferEnc.includes("你好"), "ciphertext must not contain plaintext");
+  assert.ok(!bufferEnc.includes("\u4f60\u597d"), "ciphertext must not contain plaintext");
 
   const opened = await decryptShellOpenBuffer(webKey, { enc: 1, buffer: "", bufferEnc });
   assert.deepEqual(opened, { ok: true, text: scrollback });
@@ -58,7 +58,7 @@ test("Host encryptTextCt <-> UI WebCrypto shellCrypto interoperate bidirectional
   assert.deepEqual(openedWrong, { ok: false, text: "" });
 
   // 2. Host shell_output { enc: 1, ct } -> UI decryptShellOutputEvent
-  const chunk = "\x1b[1;34msrc/\x1b[0m  README.md  中文文件.txt\r\n";
+  const chunk = "\x1b[1;34msrc/\x1b[0m  README.md  \u4e2d\u6587\u6587\u4ef6.txt\r\n";
   const outCt = extCrypto.encryptTextCt(rck, chunk);
   const decOut = await decryptShellOutputEvent(webKey, {
     type: "shell_output",
@@ -86,7 +86,7 @@ test("Host encryptTextCt <-> UI WebCrypto shellCrypto interoperate bidirectional
   assert.equal(badOut.failures, 1);
 
   // 3. UI sealShellInputArgs -> Host decryptTextCt (control keys, arrows, UTF-8 paste)
-  const inputs = ["ls -la\r", "\x03", "\x1b[A", "\t", "echo '加密终端 🔐'\n"];
+  const inputs = ["ls -la\r", "\x03", "\x1b[A", "\t", "echo '\u52a0\u5bc6\u7ec8\u7aef \u{1F510}'\n"];
   for (const text of inputs) {
     const sealed = await sealShellInputArgs(webKey, "sh_abc123", text);
     assert.ok(sealed, "UI must seal shell_input");

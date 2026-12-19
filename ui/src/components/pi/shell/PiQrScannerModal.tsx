@@ -3,6 +3,7 @@ import { Camera, Image as ImageIcon, X } from "lucide-react"
 import { PiSheet } from "@/components/pi/shared"
 import { cn } from "@/lib/utils"
 import { createBarcodeDetector, loadJsQr, type JsQrDecodeFn } from "./qrImageDecode"
+import { t } from "../../../i18n/index.ts"
 
 export interface PiQrSourceSheetProps {
   open: boolean
@@ -13,7 +14,7 @@ export interface PiQrSourceSheetProps {
 }
 
 /**
- * Concise bottom choice sheet shown when tapping "扫码填入".
+ * Concise bottom choice sheet shown when tapping "Scan QR to fill".
  * Lets the user pick between live camera scanning or decoding a QR code
  * from an album photo/screenshot without triggering any camera permission prompt.
  */
@@ -28,7 +29,7 @@ export function PiQrSourceSheet({
     <PiSheet
       open={open}
       onOpenChange={onOpenChange}
-      title="选择扫码方式"
+      title={t("Choose QR scan method")}
       className="sm:mx-auto sm:w-full sm:max-w-[440px]"
       bodyClassName="px-4 pt-1 pb-2"
     >
@@ -44,8 +45,8 @@ export function PiQrSourceSheet({
             <Camera size={19} strokeWidth={1.8} aria-hidden />
           </span>
           <span className="min-w-0 flex-1">
-            <span className="block text-[15px] leading-[20px] font-semibold text-(--cw-text)">摄像头扫码</span>
-            <span className="mt-0.5 block text-[12px] leading-[17px] text-(--cw-text-3)">实时对准电脑端连接二维码识别</span>
+            <span className="block text-[15px] leading-[20px] font-semibold text-(--cw-text)">{t("Scan with camera")}</span>
+            <span className="mt-0.5 block text-[12px] leading-[17px] text-(--cw-text-3)">{t("Point camera at the desktop connection QR code")}</span>
           </span>
         </button>
 
@@ -60,9 +61,9 @@ export function PiQrSourceSheet({
             <ImageIcon size={19} strokeWidth={1.8} aria-hidden />
           </span>
           <span className="min-w-0 flex-1">
-            <span className="block text-[15px] leading-[20px] font-semibold text-(--cw-text)">从相册选择图片</span>
+            <span className="block text-[15px] leading-[20px] font-semibold text-(--cw-text)">{t("Choose image from album")}</span>
             <span className="mt-0.5 block text-[12px] leading-[17px] text-(--cw-text-3)">
-              {busy ? "识别中…" : "识别相册或截图中的二维码，无需相机权限"}
+              {busy ? t("Scanning…") : t("Decode a QR code from photos or screenshots without camera permission")}
             </span>
           </span>
         </button>
@@ -72,9 +73,7 @@ export function PiQrSourceSheet({
           data-cw-id="pi-qr-source-cancel"
           onClick={() => onOpenChange(false)}
           className="mt-1 flex h-11 w-full items-center justify-center rounded-[12px] text-[15px] font-medium text-(--cw-text-2) transition active:bg-(--cw-row-hover)"
-        >
-          取消
-        </button>
+        >{t("Cancel")}</button>
       </div>
     </PiSheet>
   )
@@ -135,7 +134,7 @@ export function PiQrScannerModal({ open, onClose, onDetected, onPickPhoto }: PiQ
       setStarting(true)
       if (typeof navigator === "undefined" || !navigator.mediaDevices?.getUserMedia) {
         setStarting(false)
-        setError("当前环境不支持调用摄像头扫码，请改用粘贴链接。")
+        setError(t("Camera QR scanning is unavailable here; paste a link instead."))
         return
       }
       try {
@@ -146,7 +145,7 @@ export function PiQrScannerModal({ open, onClose, onDetected, onPickPhoto }: PiQ
       } catch {
         if (!disposed) {
           setStarting(false)
-          setError("未能打开摄像头，请检查相机权限或改用粘贴链接。")
+          setError(t("Could not open camera; check camera permissions or paste a link instead."))
         }
         return
       }
@@ -227,7 +226,7 @@ export function PiQrScannerModal({ open, onClose, onDetected, onPickPhoto }: PiQ
     <div
       role="dialog"
       aria-modal="true"
-      aria-label="扫描二维码"
+      aria-label={t("Scan QR code")}
       data-cw-id="pi-qr-scanner-modal"
       className="fixed inset-0 z-(--cw-pi-z-modal) flex flex-col bg-(--cw-pi-scanner-bg) text-white"
     >
@@ -237,12 +236,12 @@ export function PiQrScannerModal({ open, onClose, onDetected, onPickPhoto }: PiQ
       >
         <div className="flex items-center gap-2 text-[16px] font-semibold tracking-[-0.01em] text-white">
           <Camera size={18} strokeWidth={1.8} aria-hidden className="text-white/80" />
-          <span>扫描二维码</span>
+          <span>{t("Scan QR code")}</span>
         </div>
         <button
           type="button"
           data-cw-id="pi-qr-scanner-close"
-          aria-label="关闭扫码"
+          aria-label={t("Close scanner")}
           onClick={onClose}
           className="inline-flex size-9 items-center justify-center rounded-full border border-white/15 bg-white/10 text-white backdrop-blur-md transition active:scale-95 active:bg-white/20"
         >
@@ -264,7 +263,7 @@ export function PiQrScannerModal({ open, onClose, onDetected, onPickPhoto }: PiQ
                 className="mt-5 inline-flex h-11 w-full items-center justify-center gap-2 rounded-full bg-white px-5 text-[15px] font-semibold text-(--cw-pi-scanner-btn-fg) transition active:scale-[0.98]"
               >
                 <ImageIcon size={17} strokeWidth={2} aria-hidden />
-                <span>从相册选择图片</span>
+                <span>{t("Choose image from album")}</span>
               </button>
             )}
             <button
@@ -276,9 +275,7 @@ export function PiQrScannerModal({ open, onClose, onDetected, onPickPhoto }: PiQ
                   ? "mt-2.5 border border-white/15 bg-white/10 text-white"
                   : "mt-5 bg-white text-(--cw-pi-scanner-btn-fg)",
               )}
-            >
-              返回手动输入
-            </button>
+            >{t("Enter manually")}</button>
           </div>
         ) : (
           <>
@@ -297,13 +294,11 @@ export function PiQrScannerModal({ open, onClose, onDetected, onPickPhoto }: PiQ
               {starting && (
                 <div className="absolute inset-0 flex flex-col items-center justify-center gap-2 text-[14px] text-white/70">
                   <Camera size={24} strokeWidth={1.6} aria-hidden className="animate-pulse text-white/60" />
-                  <span>正在打开摄像头…</span>
+                  <span>{t("Opening camera…")}</span>
                 </div>
               )}
             </div>
-            <p className="mt-5 max-w-[260px] text-center text-[13px] leading-[19px] text-white/65">
-              对准电脑端 Pi-Remote 出示的连接二维码，自动识别服务器地址与令牌。
-            </p>
+            <p className="mt-5 max-w-[260px] text-center text-[13px] leading-[19px] text-white/65">{t("Point at the connection QR code shown by Pi-Remote to fill server and token automatically.")}</p>
             {onPickPhoto && (
               <button
                 type="button"
@@ -312,7 +307,7 @@ export function PiQrScannerModal({ open, onClose, onDetected, onPickPhoto }: PiQ
                 className="mt-5 inline-flex h-10 items-center justify-center gap-2 rounded-full border border-white/15 bg-white/10 px-5 text-[14px] font-medium text-white backdrop-blur-md transition active:scale-[0.98] active:bg-white/20"
               >
                 <ImageIcon size={16} strokeWidth={1.9} aria-hidden />
-                <span>从相册选择图片</span>
+                <span>{t("Choose image from album")}</span>
               </button>
             )}
           </>

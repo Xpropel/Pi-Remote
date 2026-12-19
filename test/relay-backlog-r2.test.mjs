@@ -1,5 +1,6 @@
-// 第二轮 relay / 扩展积压（S8）：停止信号转发、时间列与状态行同源、同分钟重名后缀、pi 版本上报、
-// 名册拒绝错误码、工具名占位。扩展用 jiti 加载（同 extension.test.mjs），relay 起真 WS，网页数据层直接跑 .ts。
+// Round 2 relay / extension backlog (S8): stop-signal forwarding, shared timestamp/status source,
+// same-minute duplicate suffixes, pi version reporting, viewer roster refusal codes, and tool name placeholder.
+// Loads extension via jiti (matching extension.test.mjs), starts real WS relay, and runs web data layer .ts directly.
 import test, { after } from "node:test"
 import assert from "node:assert/strict"
 import { createJiti } from "jiti"
@@ -40,16 +41,16 @@ function bridgeWithSink() {
   return { b, events }
 }
 
-/* ---------------- 1. 停止信号：扩展 ---------------- */
+/* ---------------- 1. Stop signal: extension ---------------- */
 
-test("停止信号（扩展）：远端停止先发 turn_stopped，这一轮的收尾事件带 stopped:true，新一轮 agent_start 才清", async () => {
+test("stop signal (extension): remote stop emits turn_stopped first, closing events carry stopped:true, cleared on next agent_start", async () => {
   const { b, events } = bridgeWithSink()
   let idle = false
   b.ctx = { isIdle: () => idle, abort: () => { idle = true } }
   b.forward({ type: "agent_start" })
   b.busy = true
   await b.cmdAbort()
-  // pi 的余波：被停的助手消息落成 aborted，随后又起一个 turn、以「请求被中断」收尾
+  // pi aftermath: stopped assistant message lands as aborted, followed by a turn ending in "Request was aborted"
   b.forward({ type: "message_end", message: assistant("aborted") })
   b.forward({ type: "turn_start" })
   b.forward({ type: "message_update", assistantMessageEvent: { type: "error", reason: "error", error: assistant("error", { errorMessage: "Request was aborted" }) } })
@@ -61,19 +62,19 @@ test("停止信号（扩展）：远端停止先发 turn_stopped，这一轮的�
   assert.equal(out[1].source, "remote")
   assert.equal(typeof out[1].at, "number")
   for (const e of out.slice(2)) {
-    if (e.type === "turn_start") assert.equal(e.stopped, undefined, "非收尾事件不打标")
-    else assert.equal(e.stopped, true, `${e.type} 要带 stopped`)
+    if (e.type === "turn_start") assert.equal(e.stopped, undefined, "non-closing events are not tagged")
+    else assert.equal(e.stopped, true, `${e.type} must carry stopped`)
   }
-  assert.equal(out.filter((e) => e.type === "turn_stopped").length, 1, "随后的 aborted 不再重复发 turn_stopped")
+  assert.equal(out.filter((e) => e.type === "turn_stopped").length, 1, "subsequent aborted does not emit duplicate turn_stopped")
 
   b.forward({ type: "agent_start" })
   b.forward({ type: "message_end", message: assistant("stop") })
   b.forward({ type: "agent_settled" })
   const next = events().slice(out.length)
-  assert.deepEqual(next.map((e) => [e.type, e.stopped]), [["agent_start", undefined], ["message_end", undefined], ["agent_settled", undefined]], "新一轮不再带停止标")
+  assert.deepEqual(next.map((e) => [e.type, e.stopped]), [["agent_start", undefined], ["message_end", undefined], ["agent_settled", undefined]], "new turn has no stop flag")
 })
 
-test("停止信号（扩展）：本机中断（终端 Esc）落成 aborted 后补发 turn_stopped(local)，余波同样打标", () => {
+test("stop signal (extension): local interrupt (terminal Esc) emits turn_stopped(local) after aborted and tags aftermath", () => {
   const { b, events } = bridgeWithSink()
   b.ctx = { isIdle: () => false }
   b.forward({ type: "agent_start" })
@@ -83,13 +84,13 @@ test("停止信号（扩展）：本机中断（终端 Esc）落成 aborted 后�
   b.forward({ type: "agent_settled" })
   const out = events()
   assert.deepEqual(out.map((e) => e.type), ["agent_start", "message_end", "turn_stopped", "turn_start", "message_end", "agent_settled"])
-  assert.equal(out[1].stopped, undefined, "aborted 本身就是停止的证据")
+  assert.equal(out[1].stopped, undefined, "aborted itself is proof of stopping")
   assert.equal(out[2].source, "local")
   assert.equal(out[4].stopped, true)
   assert.equal(out[5].stopped, true)
 })
 
-test("停止信号（扩展）：空闲时停止不发 turn_stopped；raw abort 帧与 abort 命令同口径", async () => {
+test("stop signal (extension): aborting while idle emits no turn_stopped; raw abort frame matches abort command", async () => {
   const idle = bridgeWithSink()
   idle.b.ctx = { isIdle: () => true, abort: () => {} }
   await idle.b.cmdAbort()
@@ -102,9 +103,9 @@ test("停止信号（扩展）：空闲时停止不发 turn_stopped；raw abort 
   assert.equal(raw.b.turnStopped, true)
 })
 
-/* ---------------- 4. pi 版本：扩展 ---------------- */
+/* ---------------- 4. pi version: extension ---------------- */
 
-test("pi 版本：单文件 pi（argv[1] 是内嵌虚拟路径）从可执行文件旁的 package.json 读出；注册帧与诊断同源", async (t) => {
+test("pi version: single-file pi reads package.json beside executable; roomPayload and get_host_diag agree", async (t) => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), "pi-exe-"))
   t.after(() => fs.rmSync(root, { recursive: true, force: true }))
   fs.writeFileSync(path.join(root, "package.json"), JSON.stringify({ name: "@earendil-works/pi-coding-agent", version: "7.7.7" }))
@@ -112,17 +113,17 @@ test("pi 版本：单文件 pi（argv[1] 是内嵌虚拟路径）从可执行文
   fs.writeFileSync(exe, "")
   assert.equal(ext.readPiVersion("B:/~BUN/root/pi.js", exe), "7.7.7")
   fs.writeFileSync(path.join(root, "package.json"), JSON.stringify({ name: "not-pi", version: "1.0.0" }))
-  assert.notEqual(ext.readPiVersion("B:/~BUN/root/pi.js", exe), "7.7.7", "别的包不认")
+  assert.notEqual(ext.readPiVersion("B:/~BUN/root/pi.js", exe), "7.7.7", "ignores other packages")
 
   const b = new ext.Bridge()
   b.roomId = "r"
   const payload = b.roomPayload()
   const diag = await b.executeCommand("get_host_diag", {})
-  if (diag.piVersion) assert.equal(payload.piVersion, diag.piVersion, "注册帧与 get_host_diag 报同一个版本")
-  else assert.equal("piVersion" in payload, false, "读不到版本时注册帧不带这个字段")
+  if (diag.piVersion) assert.equal(payload.piVersion, diag.piVersion, "roomPayload and get_host_diag report identical version")
+  else assert.equal("piVersion" in payload, false, "omits piVersion when unreadable")
 })
 
-/* ---------------- relay：真 WS ---------------- */
+/* ---------------- relay: real WS ---------------- */
 
 const LOCAL_TOKEN = "local-token-backlog-r2-0001"
 const VIEWER_TOKEN = "viewer-token-backlog-r2-01"
@@ -181,7 +182,7 @@ function client(port) {
           resolve,
           timer: setTimeout(() => {
             waiters.splice(waiters.indexOf(w), 1)
-            reject(new Error(`等待 ${what} 超时；已收到：${frames.map((f) => f.type).join(",")}`))
+            reject(new Error(`timed out waiting for ${what}; received: ${frames.map((f) => f.type).join(",")}`))
           }, ms),
         }
         waiters.push(w)
@@ -217,12 +218,12 @@ async function viewer(relay) {
 }
 
 const entryOf = (frame, id) => frame.rooms.find((r) => r.id === id)
-/** 之前收到的帧都不再参与匹配（登录时的初始名册也是 busy:false） */
+/** Mark previously received frames so they don't satisfy later waits (initial roster also has busy:false). */
 const skipSeen = (c) => {
   for (const f of c.frames) f.__taken = true
 }
 
-test("停止信号（relay）：room_state / 名册 / 订阅 / 快照都说这一轮是停止的，既不记完成也不记出错；新一轮照常", async (t) => {
+test("stop signal (relay): room_state, roster, subscribe, and snapshot report turnStopped without done/error; next turn proceeds normally", async (t) => {
   const ROOM = "room-stop-1"
   const relay = await boot()
   t.after(() => relay.close())
@@ -250,27 +251,27 @@ test("停止信号（relay）：room_state / 名册 / 订阅 / 快照都说这�
   ev({ type: "agent_settled", stopped: true })
   c.send({ type: "state", room: ROOM, busy: false })
 
-  assert.equal((await v.type("room_event", (f) => f.event.type === "turn_stopped")).event.source, "remote", "turn_stopped 原样转给订阅端")
+  assert.equal((await v.type("room_event", (f) => f.event.type === "turn_stopped")).event.source, "remote", "turn_stopped forwarded verbatim")
   const state = await v.type("room_state", (f) => f.busy === false)
   assert.equal(state.turnStopped, true)
   const fall = await side.type("room_list", (f) => entryOf(f, ROOM)?.busy === false)
-  assert.equal(entryOf(fall, ROOM).turnStopped, true, "busy 变化会广播名册，条目带 turnStopped")
-  assert.equal(entryOf(fall, ROOM).lastTurnEnd, null, "停止的回合不记完成/出错摘要")
+  assert.equal(entryOf(fall, ROOM).turnStopped, true, "busy transition broadcasts roster with turnStopped")
+  assert.equal(entryOf(fall, ROOM).lastTurnEnd, null, "stopped turn records no done/error summary")
   tracker = trackRoomListEdges(tracker, parseRooms(fall.rooms), "elsewhere")
-  assert.deepEqual(roomTurnEndsOf(tracker), [], "网页追踪器吃同一份名册：落沿不产记录")
+  assert.deepEqual(roomTurnEndsOf(tracker), [], "web tracker consumes same roster and emits no turn-end record")
 
   const late = await viewer(relay)
   t.after(() => late.close())
   late.send({ type: "subscribe", room: ROOM })
-  assert.equal((await late.type("subscribed")).turnStopped, true, "重连/后到的端从订阅确认就知道是停止")
+  assert.equal((await late.type("subscribed")).turnStopped, true, "late/reconnecting client learns stopped state from subscribed ack")
   assert.equal((await late.type("snapshot")).turnStopped, true)
-  assert.equal(side.frames.some((f) => f.type === "room_attention" && f.room === ROOM && f.lastTurnEnd), false, "没有任何完成/出错摘要广播")
+  assert.equal(side.frames.some((f) => f.type === "room_attention" && f.room === ROOM && f.lastTurnEnd), false, "no done/error attention broadcast")
 
   skipSeen(side)
   ev({ type: "agent_start" })
   c.send({ type: "state", room: ROOM, busy: true })
   const again = await side.type("room_list", (f) => entryOf(f, ROOM)?.busy === true)
-  assert.equal(entryOf(again, ROOM).turnStopped, undefined, "新一轮运行清掉停止标")
+  assert.equal(entryOf(again, ROOM).turnStopped, undefined, "new run clears turnStopped")
   ev({ type: "message_end", message: assistant("stop") })
   ev({ type: "agent_settled" })
   c.send({ type: "state", room: ROOM, busy: false })
@@ -278,7 +279,7 @@ test("停止信号（relay）：room_state / 名册 / 订阅 / 快照都说这�
   assert.equal(done.lastTurnEnd.kind, "done")
 })
 
-test("时间列（relay）：eventAt 只随 pi 事件走，观看/订阅只动 lastActivity；busy 真变化才广播名册", async (t) => {
+test("time column (relay): eventAt tracks pi events only while subscribe updates lastActivity; roster broadcasts only when busy changes", async (t) => {
   const ROOM = "room-time-1"
   const relay = await boot()
   t.after(() => relay.close())
@@ -289,20 +290,20 @@ test("时间列（relay）：eventAt 只随 pi 事件走，观看/订阅只动 l
 
   v.send({ type: "list_rooms" })
   const first = entryOf(await v.type("room_list"), ROOM)
-  assert.equal(first.eventAt, 0, "注册不算有意义的事件")
+  assert.equal(first.eventAt, 0, "registration is not a meaningful event")
 
   await new Promise((resolve) => setTimeout(resolve, 15))
   v.send({ type: "subscribe", room: ROOM })
   await v.type("snapshot")
   v.send({ type: "list_rooms" })
   const viewed = entryOf(await v.type("room_list", (f) => entryOf(f, ROOM)?.lastActivity > first.lastActivity), ROOM)
-  assert.equal(viewed.eventAt, 0, "订阅刷新了 lastActivity，但不动 eventAt")
+  assert.equal(viewed.eventAt, 0, "subscribe refreshes lastActivity without changing eventAt")
 
   const before = Date.now()
   c.send({ type: "event", room: ROOM, event: { type: "message_end", message: { role: "user", content: "hi", timestamp: 1 } } })
   c.send({ type: "state", room: ROOM, busy: true })
   const busy = entryOf(await v.type("room_list", (f) => entryOf(f, ROOM)?.busy === true), ROOM)
-  assert.ok(busy.eventAt >= before, "pi 事件刷新 eventAt；busy 变化自己就会推名册")
+  assert.ok(busy.eventAt >= before, "pi event refreshes eventAt; busy change pushes roster")
 
   const count = () => v.frames.filter((f) => f.type === "room_list").length
   const seen = count()
@@ -310,10 +311,10 @@ test("时间列（relay）：eventAt 只随 pi 事件走，观看/订阅只动 l
   c.send({ type: "event", room: ROOM, event: { type: "queue_update", steering: [], followUp: [] } })
   await v.type("room_event", (f) => f.event.type === "queue_update")
   await new Promise((resolve) => setTimeout(resolve, 30))
-  assert.equal(count(), seen, "busy 没变不重复广播")
+  assert.equal(count(), seen, "unchanged busy state does not re-broadcast")
 })
 
-test("pi 版本（relay）：注册帧的 piVersion 进名册；坏值 / 旧扩展不带", async (t) => {
+test("pi version (relay): valid piVersion reaches roster; invalid values and legacy extensions omit it", async (t) => {
   const relay = await boot()
   t.after(() => relay.close())
   const good = await local(relay, { id: "room-ver-1", piVersion: " 1.4.0 " })
@@ -329,10 +330,10 @@ test("pi 版本（relay）：注册帧的 piVersion 进名册；坏值 / 旧扩�
   assert.equal(entryOf(list, "room-ver-1").piVersion, "1.4.0")
   assert.equal("piVersion" in entryOf(list, "room-ver-2"), false)
   assert.equal("piVersion" in entryOf(list, "room-ver-3"), false)
-  assert.equal(parseRooms(list.rooms).find((r) => r.id === "room-ver-1").piVersion, "1.4.0", "网页端解析出来")
+  assert.equal(parseRooms(list.rooms).find((r) => r.id === "room-ver-1").piVersion, "1.4.0", "parsed by web client")
 })
 
-test("名册拒绝（relay）：普通观看端读名册得到 ok:false + code admin_required", async (t) => {
+test("roster refusal (relay): regular viewer receives ok:false with code admin_required", async (t) => {
   const relay = await boot()
   t.after(() => relay.close())
   const v = await viewer(relay)
@@ -343,9 +344,9 @@ test("名册拒绝（relay）：普通观看端读名册得到 ok:false + code a
   assert.equal(ack.code, "admin_required")
 })
 
-/* ---------------- 网页数据层 ---------------- */
+/* ---------------- Web data layer ---------------- */
 
-test("停止信号（网页追踪器）：别房 turn_stopped / stopped:true / 名册 turnStopped 都不产完成或出错记录；新一轮照常", () => {
+test("stop signal (web tracker): other-room turn_stopped / stopped:true / roster turnStopped produce no done or error record", () => {
   const cur = "room-current"
   let tr = trackRoomListEdges(emptyRoomTurnTracker(), [{ id: "r1", busy: false }], cur, 1)
   tr = trackRoomEventEdge(tr, "r1", { type: "agent_start" }, cur, 2)
@@ -355,25 +356,25 @@ test("停止信号（网页追踪器）：别房 turn_stopped / stopped:true / �
   tr = trackRoomEventEdge(tr, "r1", { type: "agent_settled", stopped: true }, cur, 6)
   assert.deepEqual(roomTurnEndsOf(tr), [])
 
-  // 只收到带标的收尾事件（turn_stopped 那帧丢了）也一样
+  // Tagged closing event alone (when turn_stopped frame was dropped) behaves the same
   tr = trackRoomEventEdge(tr, "r1", { type: "agent_start" }, cur, 7)
   tr = trackRoomEventEdge(tr, "r1", { type: "message_update", assistantMessageEvent: { type: "error" }, stopped: true }, cur, 8)
   tr = trackRoomEventEdge(tr, "r1", { type: "agent_settled", stopped: true }, cur, 9)
   assert.deepEqual(roomTurnEndsOf(tr), [])
 
-  // 新一轮没有停止：照常记出错
+  // Next unstopped turn records error normally
   tr = trackRoomEventEdge(tr, "r1", { type: "agent_start" }, cur, 10)
   tr = trackRoomEventEdge(tr, "r1", { type: "message_end", message: { role: "assistant", stopReason: "error" } }, cur, 11)
   tr = trackRoomEventEdge(tr, "r1", { type: "agent_settled" }, cur, 12)
   assert.deepEqual(roomTurnEndsOf(tr).map((e) => [e.roomId, e.error]), [["r1", true]])
 
-  // 名册边沿：relay 说停止 → 不记；旧 relay（不带字段）→ 照旧记完成
+  // Roster edge: turnStopped suppresses record; legacy relay records completion
   let roster = trackRoomListEdges(emptyRoomTurnTracker(), [{ id: "r2", busy: true }, { id: "r3", busy: true }], cur, 1)
   roster = trackRoomListEdges(roster, [{ id: "r2", busy: false, turnStopped: true }, { id: "r3", busy: false }], cur, 2)
   assert.deepEqual(roomTurnEndsOf(roster).map((e) => [e.roomId, e.error]), [["r3", false]])
 })
 
-test("停止信号（网页 useRelay 接线）：turn_stopped / stopped:true 与本端按停止同一处理；订阅、快照、room_state、名册带 turnStopped 时不补报", () => {
+test("stop signal (useRelay wiring): turn_stopped / stopped:true match local stop; subscribed, snapshot, room_state, roster suppress reports", () => {
   const relay = src("../ui/src/relay/useRelay.ts")
   const handleAt = relay.indexOf("const handleEvent = useCallback(")
   const head = relay.slice(handleAt, relay.indexOf('case "message_start": {', handleAt))
@@ -383,36 +384,36 @@ test("停止信号（网页 useRelay 接线）：turn_stopped / stopped:true 与
     const body = relay.slice(at, relay.indexOf("finishTurn()", at))
     assert.match(body, /msg\.turnStopped === true\) \{\s+stopRequestedRef\.current = true/, anchor)
   }
-  assert.match(relay, /if \(msg\.turnStopped === true \|\| \(!msg\.busy && owesSignal && lastAssistantMessageStopped\(messages\)\)\) \{\s+stopRequestedRef\.current = true/, "快照：relay 标或旧 relay 的 aborted 终版消息")
-  assert.match(relay, /if \(!current\.busy\) \{\s+if \(current\.turnStopped === true\) \{\s+stopRequestedRef\.current = true/, "当前房的名册落沿")
+  assert.match(relay, /if \(msg\.turnStopped === true \|\| \(!msg\.busy && owesSignal && lastAssistantMessageStopped\(messages\)\)\) \{\s+stopRequestedRef\.current = true/, "snapshot: relay flag or legacy aborted last message")
+  assert.match(relay, /if \(!current\.busy\) \{\s+if \(current\.turnStopped === true\) \{\s+stopRequestedRef\.current = true/, "current-room roster falling edge")
   assert.match(relay, /export function lastAssistantMessageStopped\(messages: readonly AgentMessage\[\]\): boolean \{[\s\S]{0,220}return message\.stopReason === "aborted"/)
 })
 
-test("时间列与状态行同源：新 relay 用 eventAt（观看/改名/重启不刷新）；还没见过事件用会话文件时间；旧 relay 维持原口径", () => {
+test("time column and status line share source: new relay uses eventAt; fallback to session file before first event; legacy keeps max", () => {
   const M = 60_000
   const NOW = Date.UTC(2026, 10, 13, 8, 0, 0)
   const dev = { id: "d1", accountId: "a", name: "PC", platform: "linux", online: true, projects: ["/w"], browseRoots: [], lastAttachAt: 1, firstSeenAt: 1, windowExpiresAt: null, auth: null, paired: true }
   const room = { id: "s1", label: null, cwd: "/w", online: true, busy: false, viewers: 1, lastActivity: NOW - 4 * M, eventAt: NOW - 31 * M, deviceId: "d1" }
-  const sess = { id: "s1", name: "会话", firstMessage: "", path: "/s/s1.jsonl", cwd: "/w", messageCount: 7, sizeBytes: 1, updatedAt: NOW - 35 * M, active: true, online: true }
+  const sess = { id: "s1", name: "Session", firstMessage: "", path: "/s/s1.jsonl", cwd: "/w", messageCount: 7, sizeBytes: 1, updatedAt: NOW - 35 * M, active: true, online: true }
 
   const [row] = mergeDeviceSessions(dev, [room], [sess])
-  assert.equal(row.updatedAt, NOW - 31 * M, "观看刷新的 lastActivity（4 分钟前）不进时间列")
-  assert.equal(mergeDeviceSessions(dev, [room], [{ ...sess, updatedAt: NOW - 2 * M }])[0].updatedAt, NOW - 31 * M, "会话文件被改名/重启写盘带新也不跟")
-  assert.equal(sessionStatusLineOf({ room, session: row, turnEnd: null, now: NOW }).text, "空闲 · 31 分钟前")
-  assert.equal(sessionStatusLineOf({ room, session: row, turnEnd: { seq: 1, at: NOW - 31 * M, roomId: "s1", error: false }, now: NOW }).text, "已完成 · 31 分钟前")
-  assert.equal(sessionStatusLineOf({ room, session: null, turnEnd: null, now: NOW }).text, "空闲 · 31 分钟前", "没有清单行时直接取房间的同一时刻")
+  assert.equal(row.updatedAt, NOW - 31 * M, "lastActivity refreshed by viewing (4m ago) stays out of time column")
+  assert.equal(mergeDeviceSessions(dev, [room], [{ ...sess, updatedAt: NOW - 2 * M }])[0].updatedAt, NOW - 31 * M, "file mtime bumped by rename/restart does not override")
+  assert.equal(sessionStatusLineOf({ room, session: row, turnEnd: null, now: NOW }).text, "Idle · 31 minutes ago")
+  assert.equal(sessionStatusLineOf({ room, session: row, turnEnd: { seq: 1, at: NOW - 31 * M, roomId: "s1", error: false }, now: NOW }).text, "Completed · 31 minutes ago")
+  assert.equal(sessionStatusLineOf({ room, session: null, turnEnd: null, now: NOW }).text, "Idle · 31 minutes ago", "uses room timestamp directly when list row is absent")
 
-  assert.equal(mergeDeviceSessions(dev, [{ ...room, eventAt: 0 }], [sess])[0].updatedAt, NOW - 35 * M, "relay 刚启动还没见过事件：用会话文件时间，不用 lastActivity")
+  assert.equal(mergeDeviceSessions(dev, [{ ...room, eventAt: 0 }], [sess])[0].updatedAt, NOW - 35 * M, "fresh relay with no events yet uses file mtime, not lastActivity")
   const { eventAt: _eventAt, ...legacyRoom } = room
   assert.equal(roomActivityAt(legacyRoom), NOW - 4 * M)
-  assert.equal(mergeDeviceSessions(dev, [legacyRoom], [sess])[0].updatedAt, NOW - 4 * M, "旧 relay：max(文件时间, lastActivity) 不变")
+  assert.equal(mergeDeviceSessions(dev, [legacyRoom], [sess])[0].updatedAt, NOW - 4 * M, "legacy relay keeps max(fileTime, lastActivity)")
 
   const [parsed] = parseRooms([{ id: "s1", eventAt: 123, lastActivity: 456 }])
   assert.equal(parsed.eventAt, 123)
-  assert.equal("eventAt" in parseRooms([{ id: "s2", lastActivity: 456 }])[0], false, "旧 relay 不带就不出现")
+  assert.equal("eventAt" in parseRooms([{ id: "s2", lastActivity: 456 }])[0], false, "omitted when legacy relay lacks eventAt")
 })
 
-test("同分钟重名后缀：同分钟用 · HH:MM:SS，同一秒再加 id 末尾短码；不再出现 8 位会话编号", () => {
+test("same-minute duplicate suffix: · HH:MM:SS for same minute, short id suffix for same second; no 8-char id prefix", () => {
   const dev = { id: "d1", accountId: "a", name: "PC", platform: "linux", online: true, projects: ["/w"], browseRoots: [], lastAttachAt: 1, firstSeenAt: 1, windowExpiresAt: null, auth: null, paired: true }
   const at = (m, s) => new Date(2026, 0, 5, 9, m, s).getTime()
   const room = (id, createdAt) => ({ id, label: null, name: null, firstMessage: null, cwd: "/w/proj", online: true, busy: false, viewers: 1, lastActivity: 500, deviceId: "d1", createdAt })
@@ -422,50 +423,50 @@ test("同分钟重名后缀：同分钟用 · HH:MM:SS，同一秒再加 id 末�
   assert.equal(titles.get(ids[1]), "proj · 09:30:15 · ab02")
   assert.equal(titles.get(ids[2]), "proj · 09:30:40")
   assert.equal(titles.get(ids[3]), "proj · 09:31")
-  assert.ok([...titles.values()].every((title) => !title.includes("01a1d0d8")), "8 位编号不再出现")
+  assert.ok([...titles.values()].every((title) => !title.includes("01a1d0d8")), "8-char id prefix never appears")
 
-  // 末尾 4 位也撞：加长到能分开
+  // Trailing 4 chars collide too: extend until distinct
   const twins = ["x-aaaa1234", "x-bbbb1234"]
   const wide = new Map(mergeDeviceSessions(dev, twins.map((id) => room(id, at(30, 15))), []).map((x) => [x.id, x.title]))
   assert.equal(wide.get(twins[0]), "proj · 09:30:15 · a1234")
   assert.equal(wide.get(twins[1]), "proj · 09:30:15 · b1234")
 })
 
-test("pi 版本（网页）：名册条目的 piVersion 解析出来（去空白、限长），缺省不出现", () => {
+test("pi version (web): parses trimmed bounded piVersion from roster entries and omits when absent", () => {
   const [withVersion, without] = parseRooms([{ id: "r1", piVersion: " 1.4.0 " }, { id: "r2" }])
   assert.equal(withVersion.piVersion, "1.4.0")
   assert.equal("piVersion" in without, false)
 })
 
-test("名册拒绝（网页）：relay 带了错误码就保留成 RelayError，设置页先按码判断「仅管理员可见」", () => {
+test("roster refusal (web): preserves error code as RelayError so settings checks admin_required first", () => {
   const coded = viewerListRefusal("Admin credentials required", "admin_required")
   assert.equal(coded.code, "admin_required")
   assert.equal(coded.message, "Admin credentials required")
-  assert.equal(viewerRosterAdminOnlyOf(coded), true, "文案换了也按错误码认")
-  const plain = viewerListRefusal("连接已断开")
+  assert.equal(viewerRosterAdminOnlyOf(coded), true, "matches error code regardless of message text")
+  const plain = viewerListRefusal("Connection disconnected")
   assert.equal("code" in plain, false)
   assert.equal(viewerRosterAdminOnlyOf(plain), false)
 })
 
-test("工具名占位：模型开始调用工具时没报名字就留空（不写 \"tool\"），名字到达后补上；空名不盖掉已知名字", () => {
+test("tool name placeholder: stays empty until reported (never \"tool\") and empty updates never overwrite a known name", () => {
   const toolBlocks = (s) => s.items.flatMap((item) => (item.kind === "assistant" ? item.blocks : [])).filter((b) => b.kind === "tool")
   let s = reduceTranscript(emptyTranscript(), { type: "message-start", message: { role: "assistant", content: [] } })
   s = reduceTranscript(s, { type: "message-update", event: { type: "toolcall_start", contentIndex: 0 } })
-  assert.equal(toolBlocks(s)[0].name, "", "名字没到：不写占位")
+  assert.equal(toolBlocks(s)[0].name, "", "no placeholder before name arrives")
   s = reduceTranscript(s, { type: "message-update", event: { type: "toolcall_delta", contentIndex: 0, delta: '{"command":"ls"}' } })
   s = reduceTranscript(s, { type: "message-update", event: { type: "toolcall_end", contentIndex: 0, toolCall: { id: "t1", name: "bash", arguments: { command: "ls" } } } })
-  assert.equal(toolBlocks(s)[0].name, "bash", "名字到了就更新")
+  assert.equal(toolBlocks(s)[0].name, "bash", "updates once name arrives")
 
-  // 执行事件先到、不带名字：同样留空；之后带名字的更新补上；再来的空名不盖掉
+  // Execution event arrives first without a name: stays empty, fills in when reported, ignores later empty name
   let r = reduceTranscript(emptyTranscript(), { type: "tool", id: "t2", patch: { name: "", state: "input-streaming" } })
   assert.equal(toolBlocks(r)[0].name, "")
   r = reduceTranscript(r, { type: "tool", id: "t2", patch: { name: "read", outputText: "a" } })
   r = reduceTranscript(r, { type: "tool", id: "t2", patch: { name: "", outputText: "ab" } })
   assert.equal(toolBlocks(r)[0].name, "read")
   r = reduceTranscript(r, { type: "message-end", message: { role: "assistant", stopReason: "toolUse", content: [{ type: "toolCall", id: "t2", name: "", arguments: { path: "a" } }] } })
-  assert.equal(toolBlocks(r).at(-1).name, "read", "定稿消息没带名字时用已知名字，不退回占位")
+  assert.equal(toolBlocks(r).at(-1).name, "read", "final message without name preserves known name instead of placeholder")
 
-  assert.doesNotMatch(src("../ui/src/relay/transcript.ts"), /\|\| "tool"/, "数据层不再写占位名")
+  assert.doesNotMatch(src("../ui/src/relay/transcript.ts"), /\|\| "tool"/, "data layer emits no placeholder name")
   assert.doesNotMatch(src("../ui/src/relay/useRelay.ts"), /toolName \|\| "tool"/)
-  assert.match(src("../ui/src/components/pi/conversation/tools.ts"), /return !b\.name \|\| \(b\.name === "tool" && b\.input == null\) \? null : b\.name/, "界面把空名当「还没报名字」")
+  assert.match(src("../ui/src/components/pi/conversation/tools.ts"), /return !b\.name \|\| \(b\.name === "tool" && b\.input == null\) \? null : b\.name/, "UI treats empty name as unreported")
 })

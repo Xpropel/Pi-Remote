@@ -1,10 +1,10 @@
 /**
- * 设置 › 通用 › 云端语音识别（STT）供应商配置（桌面 / 手机共用）。
+ * Settings > General > Cloud speech-to-text (STT) provider config (shared desktop / phone).
  *
- * - 密钥统一保存在中转服务器（data/accounts/<account>/stt.json，0600 权限），本页仅展示脱敏提示；
- * - 默认内置阿里云百炼与 DeepSeek 语音两个供应商，同时支持用户自行添加 OpenAI Whisper 兼容 /
- *   Chat Audio / DeepSeek ASR 等自定义语音识别供应商；
- * - 全部颜色消费 --st-* token，不出现字面色值，不直写 localStorage。
+ * - Keys are stored centrally on the relay server (data/accounts/<account>/stt.json, 0600); this page shows masked hints only;
+ * - Built-in defaults for Alibaba Cloud Bailian and DeepSeek Speech, plus custom OpenAI Whisper-compatible /
+ *   Chat Audio / DeepSeek ASR providers;
+ * - All colors consume --st-* tokens; no literal color values, no direct localStorage writes.
  */
 import { useCallback, useEffect, useMemo, useState, type CSSProperties, type FormEvent } from "react"
 import { Plus, RefreshCw } from "lucide-react"
@@ -37,6 +37,7 @@ import {
   MobileRow,
   MobileSelect,
 } from "../mobile/atoms"
+import { t, tpl } from "../../../i18n/index.ts"
 
 const MONO: CSSProperties = { fontFamily: "var(--st-font-mono)", fontSize: 12.5, letterSpacing: "-0.01em" }
 const INLINE_ACTIONS: CSSProperties = { display: "inline-flex", flexWrap: "wrap", alignItems: "center", justifyContent: "flex-end", gap: 6 }
@@ -47,19 +48,19 @@ const CUSTOM_MODEL_VALUE = "__custom_model__"
 const PROTOCOL_OPTIONS: readonly { value: SttProtocol; label: string; placeholderUrl: string; placeholderModel: string }[] = [
   {
     value: "openai_whisper",
-    label: "OpenAI Whisper 兼容（/audio/transcriptions）",
+    label: t("OpenAI Whisper compatible (/audio/transcriptions)"),
     placeholderUrl: "https://api.openai.com/v1",
     placeholderModel: "whisper-1",
   },
   {
     value: "dashscope_chat_audio",
-    label: "阿里云百炼 / Chat Audio（/chat/completions）",
+    label: t("Alibaba Cloud DashScope / Chat Audio (/chat/completions)"),
     placeholderUrl: "https://dashscope.aliyuncs.com/compatible-mode/v1",
     placeholderModel: "qwen3.8-omni-flash",
   },
   {
     value: "deepseek_asr",
-    label: "DeepSeek ASR（/tools/asr）",
+    label: t("DeepSeek ASR (/tools/asr)"),
     placeholderUrl: "https://api.deepseek.com/v1",
     placeholderModel: "deepseek-asr",
   },
@@ -68,7 +69,7 @@ const PROTOCOL_OPTIONS: readonly { value: SttProtocol; label: string; placeholde
 function errorTextOf(err: unknown): string {
   if (err instanceof Error && err.message.trim()) return localizeServerMessage(err.message.trim())
   if (typeof err === "string" && err.trim()) return localizeServerMessage(err.trim())
-  return "操作失败，请稍后重试"
+  return t("Operation failed. Please try again later")
 }
 
 function endpointHostOf(url: string): string {
@@ -126,9 +127,9 @@ function useSttSettingsState() {
       const next = await saveSttConfig({ relayUrl: relay.relayUrl, token: relay.token, activeProviderId: providerId })
       setConfig(next)
       const picked = next.providers.find((item) => item.id === next.activeProviderId)
-      act.notify(picked ? `已切换语音识别供应商为 ${picked.name}` : "已更新默认语音识别供应商")
+      act.notify(picked ? tpl`Switched speech recognition provider to ${picked.name}` : t("Updated default speech recognition provider"))
     } catch (err) {
-      act.notify(`切换失败：${errorTextOf(err)}`, "bad")
+      act.notify(tpl`Failed to switch: ${errorTextOf(err)}`, "bad")
     } finally {
       setSavingActive(false)
     }
@@ -143,20 +144,20 @@ function useSttSettingsState() {
         token: relay.token,
         payload: { providerId: provider.id },
       })
-      const note = `接口正常 · ${result.latencyMs} ms`
+      const note = tpl`Endpoint healthy · ${result.latencyMs} ms`
       setTestNotes((prev) => ({ ...prev, [provider.id]: note }))
-      act.notify(`${provider.name}（${result.model}）${note}`)
+      act.notify(tpl`${provider.name} (${result.model})${note}`)
     } catch (err) {
       const msg = errorTextOf(err)
-      setTestNotes((prev) => ({ ...prev, [provider.id]: `测试失败：${msg}` }))
-      act.notify(`${provider.name}测试失败：${msg}`, "bad")
+      setTestNotes((prev) => ({ ...prev, [provider.id]: tpl`Test failed: ${msg}` }))
+      act.notify(tpl`${provider.name} test failed: ${msg}`, "bad")
     } finally {
       setTestingId(null)
     }
   }
 
   const saveProvider = async (payload: SttUpsertProviderInput, setActive: boolean) => {
-    if (!relay.token) throw new Error("未连接到中转服务器")
+    if (!relay.token) throw new Error(t("Not connected to relay server"))
     const next = await saveSttConfig({
       relayUrl: relay.relayUrl,
       token: relay.token,
@@ -164,14 +165,14 @@ function useSttSettingsState() {
       setActive,
     })
     setConfig(next)
-    act.notify(`已保存语音识别供应商「${payload.name || payload.id}」`)
+    act.notify(tpl`Saved speech recognition provider “${payload.name || payload.id}”`)
   }
 
   const removeProvider = async (id: string) => {
-    if (!relay.token) throw new Error("未连接到中转服务器")
+    if (!relay.token) throw new Error(t("Not connected to relay server"))
     const next = await deleteSttProvider({ relayUrl: relay.relayUrl, token: relay.token, id })
     setConfig(next)
-    act.notify("已删除语音识别供应商")
+    act.notify(t("Deleted speech recognition provider"))
   }
 
   const testDraft = async (payload: {
@@ -183,7 +184,7 @@ function useSttSettingsState() {
     prompt?: string
     apiKey?: string
   }) => {
-    if (!relay.token) throw new Error("未连接到中转服务器")
+    if (!relay.token) throw new Error(t("Not connected to relay server"))
     return testSttProvider({ relayUrl: relay.relayUrl, token: relay.token, payload })
   }
 
@@ -191,7 +192,7 @@ function useSttSettingsState() {
     const list = config?.providers ?? []
     return list.map((item) => ({
       value: item.id,
-      label: item.hasApiKey ? `${item.name} · ${item.model}` : `${item.name}（未配置密钥）`,
+      label: item.hasApiKey ? `${item.name} · ${item.model}` : tpl`${item.name} (API key not set)`,
     }))
   }, [config])
 
@@ -221,7 +222,7 @@ function ProviderTitle({ provider, isActive }: { provider: SttProviderSummary; i
       <span>{provider.name}</span>
       <span style={STATE_TEXT}>
         <SettingsStatusDot tone={provider.hasApiKey ? "online" : "offline"} />
-        {provider.hasApiKey ? (isActive ? "当前使用" : "已配置") : "未配置"}
+        {provider.hasApiKey ? (isActive ? t("Active") : t("Configured")) : t("Not configured")}
       </span>
     </span>
   )
@@ -235,11 +236,11 @@ function ProviderDescription({ provider, testNote }: { provider: SttProviderSumm
       <span style={MONO}>{endpointHostOf(provider.baseUrl)}</span>
       {provider.hasApiKey && provider.apiKeyHint ? (
         <>
-          {" · 密钥 "}
+          {t(" · Key ")}
           <span style={MONO}>{provider.apiKeyHint}</span>
         </>
       ) : (
-        " · 未配置 API 密钥"
+        t(" · API key not set")
       )}
       {testNote ? ` · ${testNote}` : ""}
     </>
@@ -334,15 +335,15 @@ function SttProviderModal({
     const trimmedId = id.trim().toLowerCase()
     const trimmedUrl = baseUrl.trim()
     if (!trimmedId || !/^[a-z0-9][a-z0-9_-]{0,47}$/.test(trimmedId)) {
-      setError("供应商 ID 须以小写字母或数字开头，仅允许小写字母、数字、-、_")
+      setError(t("Provider ID must start with a lowercase letter or digit and use only a-z, 0-9, -, _"))
       return
     }
     if (!trimmedUrl) {
-      setError("请填写接口地址（Base URL）")
+      setError(t("Enter the endpoint Base URL"))
       return
     }
     if (!effectiveModel && protocol !== "deepseek_asr") {
-      setError("请填写语音识别模型名称")
+      setError(t("Enter the speech recognition model name"))
       return
     }
     setError(null)
@@ -377,14 +378,14 @@ function SttProviderModal({
     try {
       const res = await onTest({
         providerId: isEdit ? provider?.id : undefined,
-        name: name.trim() || id.trim() || "自定义供应商",
+        name: name.trim() || id.trim() || t("Custom provider"),
         protocol,
         baseUrl: baseUrl.trim(),
         model: effectiveModel || (protocol === "deepseek_asr" ? "deepseek-asr" : ""),
         prompt: prompt.trim(),
         ...(apiKey.trim() ? { apiKey: apiKey.trim() } : {}),
       })
-      setTestFeedback(`测试通过（${res.model} · ${res.latencyMs} ms）`)
+      setTestFeedback(tpl`Test passed (${res.model} · ${res.latencyMs} ms)`)
     } catch (err) {
       setError(errorTextOf(err))
     } finally {
@@ -414,11 +415,11 @@ function SttProviderModal({
   return (
     <SettingsModal
       open={open}
-      title={isEdit ? `配置语音供应商 · ${provider?.name}` : "添加自定义语音供应商"}
+      title={isEdit ? tpl`Configure speech provider · ${provider?.name}` : t("Add custom speech provider")}
       subtitle={
         isEdit
-          ? "密钥仅保存在中转服务器（0600 权限），留空密钥将保持原值不变。"
-          : "预留支持任意 OpenAI Whisper 兼容、Chat Audio 或 DeepSeek ASR 接口。"
+          ? t("API keys are stored only on the relay server (0600); leave blank to keep the existing key.")
+          : t("Supports any OpenAI Whisper-compatible, Chat Audio, or DeepSeek ASR endpoint.")
       }
       busy={busy}
       onClose={onClose}
@@ -437,13 +438,13 @@ function SttProviderModal({
           ) : null}
 
           <label className="settings-modal-field">
-            <span className="settings-modal-label">供应商 ID *</span>
+            <span className="settings-modal-label">{t("Provider ID *")}</span>
             <input
               type="text"
               className="settings-modal-input settings-modal-mono"
               value={id}
               onChange={(e) => setId(e.target.value)}
-              placeholder="例如 siliconflow、groq、local-whisper"
+              placeholder={t("e.g. siliconflow, groq, local-whisper")}
               readOnly={isEdit}
               disabled={busy}
               autoComplete="off"
@@ -452,19 +453,19 @@ function SttProviderModal({
           </label>
 
           <label className="settings-modal-field">
-            <span className="settings-modal-label">显示名称</span>
+            <span className="settings-modal-label">{t("Display name")}</span>
             <input
               type="text"
               className="settings-modal-input"
               value={name}
               onChange={(e) => setName(e.target.value)}
-              placeholder="例如 SiliconFlow 语音"
+              placeholder={t("e.g. SiliconFlow Speech")}
               disabled={busy}
             />
           </label>
 
           <label className="settings-modal-field">
-            <span className="settings-modal-label">接口协议</span>
+            <span className="settings-modal-label">{t("API protocol")}</span>
             <select
               className="settings-modal-select"
               value={protocol}
@@ -480,7 +481,7 @@ function SttProviderModal({
           </label>
 
           <label className="settings-modal-field">
-            <span className="settings-modal-label">接口地址（Base URL）*</span>
+            <span className="settings-modal-label">{t("Base URL *")}</span>
             <input
               type="url"
               className="settings-modal-input settings-modal-mono"
@@ -496,7 +497,7 @@ function SttProviderModal({
           {presetModels.length > 0 ? (
             <>
               <label className="settings-modal-field">
-                <span className="settings-modal-label">语音模型</span>
+                <span className="settings-modal-label">{t("Speech model")}</span>
                 <select
                   className="settings-modal-select settings-modal-mono"
                   value={modelSelect}
@@ -508,12 +509,12 @@ function SttProviderModal({
                       {m}
                     </option>
                   ))}
-                  <option value={CUSTOM_MODEL_VALUE}>自定义模型名称…</option>
+                  <option value={CUSTOM_MODEL_VALUE}>{t("Custom model name…")}</option>
                 </select>
               </label>
               {modelSelect === CUSTOM_MODEL_VALUE ? (
                 <label className="settings-modal-field">
-                  <span className="settings-modal-label">自定义模型 ID *</span>
+                  <span className="settings-modal-label">{t("Custom model ID *")}</span>
                   <input
                     type="text"
                     className="settings-modal-input settings-modal-mono"
@@ -529,7 +530,7 @@ function SttProviderModal({
             </>
           ) : (
             <label className="settings-modal-field">
-              <span className="settings-modal-label">语音模型名称 *</span>
+              <span className="settings-modal-label">{t("Speech model name *")}</span>
               <input
                 type="text"
                 className="settings-modal-input settings-modal-mono"
@@ -544,7 +545,7 @@ function SttProviderModal({
           )}
 
           <label className="settings-modal-field">
-            <span className="settings-modal-label">API 密钥</span>
+            <span className="settings-modal-label">{t("API key")}</span>
             <input
               type="password"
               className="settings-modal-input settings-modal-mono"
@@ -553,14 +554,13 @@ function SttProviderModal({
                 setApiKey(e.target.value)
                 if (e.target.value.trim()) setClearApiKey(false)
               }}
-              placeholder={provider?.hasApiKey ? "已配置密钥（留空保持不变）" : "sk-..."}
+              placeholder={provider?.hasApiKey ? t("Configured key (leave blank to keep unchanged)") : "sk-..."}
               disabled={busy}
               autoComplete="new-password"
             />
             {provider?.hasApiKey && provider.apiKeyHint ? (
-              <span className="settings-modal-hint">
-                已保存密钥：{provider.apiKeyHint}
-                {provider.keySource === "env" ? "（来自环境变量）" : ""}
+              <span className="settings-modal-hint">{t("Saved key: ")}{provider.apiKeyHint}
+                {provider.keySource === "env" ? t(" (from environment variable)") : ""}
               </span>
             ) : null}
           </label>
@@ -573,19 +573,19 @@ function SttProviderModal({
                 onChange={(e) => setClearApiKey(e.target.checked)}
                 disabled={busy || apiKey.trim().length > 0}
               />
-              <span>清除已保存的 API 密钥</span>
+              <span>{t("Clear saved API key")}</span>
             </label>
           ) : null}
 
           {protocol !== "deepseek_asr" ? (
             <label className="settings-modal-field">
-              <span className="settings-modal-label">识别提示词（可选）</span>
+              <span className="settings-modal-label">{t("Recognition prompt (optional)")}</span>
               <input
                 type="text"
                 className="settings-modal-input"
                 value={prompt}
                 onChange={(e) => setPrompt(e.target.value)}
-                placeholder="例如：保留中英文编程术语与标点"
+                placeholder={t("e.g. Preserve technical terms and punctuation")}
                 disabled={busy}
               />
             </label>
@@ -598,7 +598,7 @@ function SttProviderModal({
               onChange={(e) => setSetActive(e.target.checked)}
               disabled={busy}
             />
-            <span>保存后设为当前默认语音识别供应商</span>
+            <span>{t("Set as default speech recognition provider after saving")}</span>
           </label>
         </div>
 
@@ -610,7 +610,7 @@ function SttProviderModal({
               disabled={busy}
               onClick={() => void handleDelete()}
             >
-              {deleting ? "删除中…" : confirmDelete ? "确认删除？" : "删除供应商"}
+              {deleting ? t("Deleting…") : confirmDelete ? t("Confirm delete?") : t("Delete provider")}
             </button>
           ) : null}
           <button
@@ -619,14 +619,12 @@ function SttProviderModal({
             disabled={busy}
             onClick={() => void handleTest()}
           >
-            {testing ? "测试中…" : "测试接口"}
+            {testing ? t("Testing…") : t("Test endpoint")}
           </button>
           <span className="settings-modal-spacer" />
-          <button type="button" className="settings-modal-btn settings-modal-btn--ghost" disabled={busy} onClick={onClose}>
-            取消
-          </button>
+          <button type="button" className="settings-modal-btn settings-modal-btn--ghost" disabled={busy} onClick={onClose}>{t("Cancel")}</button>
           <button type="submit" className="settings-modal-btn settings-modal-btn--primary" disabled={busy}>
-            {saving ? "保存中…" : "保存"}
+            {saving ? t("Saving…") : t("Save")}
           </button>
         </div>
       </form>
@@ -634,7 +632,7 @@ function SttProviderModal({
   )
 }
 
-/** 桌面端设置 › 通用 › 语音输入 内的云端语音模型供应商配置行。 */
+/** Cloud speech provider config row inside Desktop Settings > General > Voice input. */
 export function DesktopSttSettingsRows() {
   const stt = useSttSettingsState()
   const providers = stt.config?.providers ?? []
@@ -642,18 +640,18 @@ export function DesktopSttSettingsRows() {
   return (
     <>
       <SettingsSelect
-        label="云端语音识别供应商"
+        label={t("Cloud speech recognition provider")}
         description={
           !stt.ready
-            ? "连接中转服务器后可配置云端语音识别（Web 与 App 共用）"
+            ? t("Connect to the relay server to configure cloud speech recognition (shared by Web and App)")
             : stt.error
-              ? `读取失败：${stt.error}`
+              ? tpl`Failed to load: ${stt.error}`
               : stt.config?.configured
-                ? "录音经中转服务器调用所选语音模型转文字，密钥不暴露给客户端"
-                : "尚未配置语音供应商密钥；点击下方「配置」填写 API 密钥即可启用"
+                ? t("Audio is transcribed through the relay server using the selected provider without exposing API keys")
+                : t("No speech provider API key configured yet; click Configure below to enable")
         }
         value={stt.config?.activeProviderId ?? ""}
-        options={stt.selectOptions.length > 0 ? stt.selectOptions : [{ value: "", label: stt.loading ? "读取中…" : "未连接" }]}
+        options={stt.selectOptions.length > 0 ? stt.selectOptions : [{ value: "", label: stt.loading ? t("Loading…") : t("Not connected") }]}
         disabled={!stt.ready || stt.loading || stt.savingActive || stt.selectOptions.length === 0}
         onChange={(value) => {
           if (value) void stt.selectActive(value)
@@ -671,14 +669,14 @@ export function DesktopSttSettingsRows() {
           >
             <span style={INLINE_ACTIONS}>
               <SettingsActionButton
-                title={`测试 ${provider.name}`}
-                label={testing ? "测试中…" : "测试"}
+                title={tpl`Test ${provider.name}`}
+                label={testing ? t("Testing…") : t("Test")}
                 disabled={!stt.ready || !provider.hasApiKey || Boolean(stt.testingId)}
                 onClick={() => void stt.runTest(provider)}
               />
               <SettingsActionButton
-                title={`配置 ${provider.name}`}
-                label="配置"
+                title={tpl`Configure ${provider.name}`}
+                label={t("Configure")}
                 disabled={!stt.ready}
                 onClick={() => stt.setModal({ open: true, provider })}
               />
@@ -687,17 +685,17 @@ export function DesktopSttSettingsRows() {
         )
       })}
 
-      <SettingsActionBar title="语音模型供应商">
+      <SettingsActionBar title={t("Speech model providers")}>
         <SettingsActionButton
-          title="添加自定义语音供应商"
-          label="添加自定义供应商"
+          title={t("Add custom speech provider")}
+          label={t("Add custom provider")}
           leading={<Plus size={14} strokeWidth={2} aria-hidden="true" />}
           disabled={!stt.ready}
           onClick={() => stt.setModal({ open: true, provider: null })}
         />
         <SettingsActionButton
-          title="刷新语音供应商配置"
-          label={stt.loading ? "刷新中…" : "刷新"}
+          title={t("Refresh speech providers")}
+          label={stt.loading ? t("Refreshing…") : t("Refresh")}
           leading={<RefreshCw size={13} strokeWidth={2} aria-hidden="true" />}
           disabled={!stt.ready || stt.loading}
           onClick={() => void stt.reload()}
@@ -717,7 +715,7 @@ export function DesktopSttSettingsRows() {
   )
 }
 
-/** 手机端设置 › 通用 › 语音输入 内的云端语音模型供应商配置行。 */
+/** Cloud speech provider config row inside Mobile Settings > General > Voice input. */
 export function MobileSttSettingsRows() {
   const stt = useSttSettingsState()
   const providers = stt.config?.providers ?? []
@@ -725,10 +723,10 @@ export function MobileSttSettingsRows() {
   return (
     <>
       <MobileSelect
-        label="云端语音识别供应商"
-        tooltip="录音经中转服务器调用所选语音模型转文字，密钥仅保存在中转端，Web 与 App 共用配置。"
+        label={t("Cloud speech recognition provider")}
+        tooltip={t("Audio is transcribed via the relay server; API keys stay on the relay and are shared by Web and App.")}
         value={stt.config?.activeProviderId ?? ""}
-        options={stt.selectOptions.length > 0 ? stt.selectOptions : [{ value: "", label: stt.loading ? "读取中…" : "未连接" }]}
+        options={stt.selectOptions.length > 0 ? stt.selectOptions : [{ value: "", label: stt.loading ? t("Loading…") : t("Not connected") }]}
         disabled={!stt.ready || stt.loading || stt.savingActive || stt.selectOptions.length === 0}
         onChange={(value) => {
           if (value) void stt.selectActive(value)
@@ -746,14 +744,14 @@ export function MobileSttSettingsRows() {
           >
             <span style={INLINE_ACTIONS}>
               <MobileActionButton
-                title={`测试 ${provider.name}`}
-                label={testing ? "测试中…" : "测试"}
+                title={tpl`Test ${provider.name}`}
+                label={testing ? t("Testing…") : t("Test")}
                 disabled={!stt.ready || !provider.hasApiKey || Boolean(stt.testingId)}
                 onClick={() => void stt.runTest(provider)}
               />
               <MobileActionButton
-                title={`配置 ${provider.name}`}
-                label="配置"
+                title={tpl`Configure ${provider.name}`}
+                label={t("Configure")}
                 disabled={!stt.ready}
                 onClick={() => stt.setModal({ open: true, provider })}
               />
@@ -762,16 +760,16 @@ export function MobileSttSettingsRows() {
         )
       })}
 
-      <MobileActionBar title="语音模型供应商">
+      <MobileActionBar title={t("Speech model providers")}>
         <MobileActionButton
-          title="添加自定义语音供应商"
-          label="添加自定义供应商"
+          title={t("Add custom speech provider")}
+          label={t("Add custom provider")}
           disabled={!stt.ready}
           onClick={() => stt.setModal({ open: true, provider: null })}
         />
         <MobileActionButton
-          title="刷新语音供应商配置"
-          label={stt.loading ? "刷新中…" : "刷新"}
+          title={t("Refresh speech providers")}
+          label={stt.loading ? t("Refreshing…") : t("Refresh")}
           disabled={!stt.ready || stt.loading}
           onClick={() => void stt.reload()}
         />

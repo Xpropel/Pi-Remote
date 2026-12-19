@@ -1,16 +1,16 @@
-# DOC：设计文档
+# DOC: Design Documents
 
-本目录是 pi-remote 的架构与设计说明，记录各模块为什么这样设计、接口怎么约定。
+This directory holds architecture and design documentation for pi-remote, recording why each module is designed the way it is and how its interfaces are structured.
 
-它不是接口契约本身——契约以 `protocol/` 与 `readyUI/data-interface.md` 为准；也不是部署手册——部署见 `deploy/README.md`。
+It is not the wire contract itself — the contract is defined in `protocol/` and `readyUI/data-interface.md` — and it is not a deployment manual — see `deploy/README.md` for deployment steps.
 
-| 文件 | 内容 |
+| File | Contents |
 |---|---|
-| `10-relay-backend.md` | relay 应用逻辑：设备窗口、会话清单、命令路由 |
-| `20-local-device.md` | 本地设备端：连接命令、扩展窗口门控与清单上报（Windows / macOS / Linux） |
-| `30-server-ops.md` | 云服务器部署与运维设计 |
-| `50-protocol-delta.md` | 协议增量：设备 / 连接窗口 / 会话清单的帧与状态机（已并入 data-interface v3.1，本文保留设计背景） |
-| `71-protocol-v4.md` | 协议 v4：握手、错误码、消息 id、设备令牌 |
-| `76-settings-write-bridge.md` | 设置写桥 `settings_set` 的设计与实现说明 |
-| `device-harness.md` | 多设备与远程打开 pi 的总体设计 |
-| `session-registry.md` | 会话登记：服务端索引层设计 |
+| `10-relay-backend.md` | Relay application logic: device window, session manifest, command routing |
+| `20-local-device.md` | Local device side: connect command, extension window gate, and manifest reporting (Windows / macOS / Linux) |
+| `30-server-ops.md` | Cloud server deployment and operations design |
+| `50-protocol-delta.md` | Protocol delta: frames and state machines for devices / connection window / session manifest (merged into data-interface v3.1; kept for design background) |
+| `71-protocol-v4.md` | Protocol v4: handshake, error codes, message IDs, device tokens |
+| `76-settings-write-bridge.md` | Design and implementation notes for the `settings_set` settings write bridge |
+| `device-harness.md` | Overall design for multi-device support and launching pi remotely |
+| `session-registry.md` | Session registry: server-side index layer design |

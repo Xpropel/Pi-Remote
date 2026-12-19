@@ -1,4 +1,4 @@
-export const SUPPORTED_LANGUAGES = ["zh-CN", "en", "ja", "ko", "es", "fr"] as const
+export const SUPPORTED_LANGUAGES = ["en", "zh-CN", "ja", "ko", "es", "fr"] as const
 export type Language = (typeof SUPPORTED_LANGUAGES)[number]
 export const LANGUAGE_LABELS: Record<Language, string> = { "zh-CN": "简体中文", en: "English", ja: "日本語", ko: "한국어", es: "Español", fr: "Français" }
 export const LANGUAGE_STORAGE_KEY = "pi_remote_pi_settings_v2"

@@ -1,5 +1,6 @@
-// 扩展里不依赖 pi 运行时的纯函数：指纹、镜像映射、事件投影、图片/大帧降级。
-// 扩展是 TS + CommonJS require 混写，用 jiti 加载（pi 自己也是这么加载扩展的）。
+// Pure extension functions that do not depend on the pi runtime: hashing, mirror mapping,
+// event projection, image/large-frame degradation.
+// The extension mixes TS + CommonJS require, loaded with jiti (the same way pi loads it).
 import test, { after } from "node:test"
 import assert from "node:assert/strict"
 import { createRequire } from "node:module"
@@ -10,10 +11,10 @@ import path from "node:path"
 
 const require = createRequire(import.meta.url)
 const store = require("../relay/store.js")
-// 日志进系统临时目录（Windows 上 "/tmp" 会落到当前盘根目录 D:\tmp），跑完删掉
+// Log to system temp dir (on Windows "/tmp" resolves to D:\tmp on the current drive); clean up afterwards.
 const LOG_PATH = path.join(os.tmpdir(), `pi-remote-extension-test-${process.pid}.log`)
 process.env.PI_REMOTE_LOG = LOG_PATH
-// 窗口状态文件指向一个不存在的临时路径：不读用户真实的 ~/.pi/agent/remote-attach.json
+// Point attach state file at a nonexistent temp path so tests never read the user's real ~/.pi/agent/remote-attach.json.
 process.env.PI_REMOTE_ATTACH_FILE = path.join(os.tmpdir(), `pi-remote-attach-test-${process.pid}-missing.json`)
 after(() => {
   for (const f of [LOG_PATH, LOG_PATH + ".old"]) fs.rmSync(f, { force: true })
@@ -24,22 +25,22 @@ const ext = await jiti.import(new URL("../extension/pi-remote-sync.ts", import.m
 
 const bigPng = "A".repeat(300 * 1024)
 
-test("hashOf 与 relay/store 逐字一致（append 对齐的前提）", () => {
+test("hashOf matches relay/store byte-for-byte (prerequisite for append alignment)", () => {
   const samples = [
-    { role: "user", content: [{ type: "text", text: "你好" }], timestamp: 1700000000000 },
-    { role: "user", content: "纯字符串内容", timestamp: 5 },
+    { role: "user", content: [{ type: "text", text: "hello" }], timestamp: 1700000000000 },
+    { role: "user", content: "plain string content", timestamp: 5 },
     { role: "assistant", content: [{ type: "text", text: "a" }, { type: "toolCall", id: "t", name: "bash", arguments: {} }], timestamp: 7 },
     { role: "toolResult", toolCallId: "t", content: [{ type: "text", text: "out" }], timestamp: 8 },
     { role: "bashExecution", command: "ls", output: "a\nb", exitCode: 0, timestamp: 9 },
     { role: "custom", customType: "remote-bash", content: [{ type: "text", text: "x" }], timestamp: 10 },
-    { role: "compactionSummary", summary: "摘要", timestamp: 11 },
-    { role: "branchSummary", summary: "分支", timestamp: 12 },
-    { role: "user", content: [{ type: "text", text: "长".repeat(5000) }], timestamp: 13 },
+    { role: "compactionSummary", summary: "summary", timestamp: 11 },
+    { role: "branchSummary", summary: "branch", timestamp: 12 },
+    { role: "user", content: [{ type: "text", text: "x".repeat(5000) }], timestamp: 13 },
   ]
   for (const m of samples) assert.equal(ext.hashOf(m), store.hashOf(m), JSON.stringify(m).slice(0, 80))
 })
 
-test("mirrorMessages：完整分支路径（含 custom/摘要/压缩），排除 system", () => {
+test("mirrorMessages: keeps full branch path (including custom/summary/compaction), excludes system", () => {
   const out = ext.mirrorMessages([
     { type: "message", message: { role: "user", content: "q" } },
     { type: "message", message: { role: "system", content: "s" } },
@@ -51,7 +52,7 @@ test("mirrorMessages：完整分支路径（含 custom/摘要/压缩），排除
   assert.deepEqual(out.map((m) => m.role), ["user", "custom", "branchSummary", "compactionSummary"])
 })
 
-test("projectEvent：turn_end 不带 O(会话) 的上下文，消息里的大图换成结构化占位且不改原对象", () => {
+test("projectEvent: turn_end omits O(session) context and replaces large images without mutating source objects", () => {
   const image = { type: "image", mimeType: "image/png", data: bigPng }
   const message = { role: "assistant", content: [{ type: "text", text: "hi" }] }
   const event = {
@@ -62,15 +63,15 @@ test("projectEvent：turn_end 不带 O(会话) 的上下文，消息里的大图
   }
   const projected = ext.projectEvent(event)
   const size = JSON.stringify(projected).length
-  assert.ok(size < 4096, `投影后 ${size} 字节`)
+  assert.ok(size < 4096, `projected size ${size} bytes`)
   const shrunk = projected.toolResults[0].content[0]
   assert.equal(shrunk.omitted, true)
   assert.equal(shrunk.data, "")
   assert.equal(shrunk.omittedBytes, Math.floor((bigPng.length * 3) / 4))
-  assert.equal(image.data, bigPng, "原对象（会话条目的活引用）不能被改写")
+  assert.equal(image.data, bigPng, "source object (live session reference) must not be mutated")
 })
 
-test("projectEvent：tool_execution_end 从 result.structuredContent 抄 exit_code/wall_time_seconds，不改原事件", () => {
+test("projectEvent: tool_execution_end copies exit_code/wall_time_seconds from structuredContent without mutating source", () => {
   const event = {
     type: "tool_execution_end",
     toolCallId: "t-1",
@@ -85,10 +86,10 @@ test("projectEvent：tool_execution_end 从 result.structuredContent 抄 exit_co
   const out = ext.projectEvent(event)
   assert.equal(out.exit_code, 2)
   assert.equal(out.wall_time_seconds, 1.5)
-  assert.equal(out.termStatus, undefined, "普通失败不写 termStatus")
-  assert.equal(event.exit_code, undefined, "原事件（会话条目活引用）不能被加字段")
+  assert.equal(out.termStatus, undefined, "normal failure does not set termStatus")
+  assert.equal(event.exit_code, undefined, "source event (live session reference) must not gain fields")
   assert.equal(event.wall_time_seconds, undefined)
-  // 事件顶层也带 structuredContent 的形态同样认（不依赖具体载荷层数）
+  // Top-level structuredContent is also recognized regardless of nesting depth.
   const top = ext.projectEvent({
     type: "tool_execution_end",
     toolCallId: "t-2",
@@ -101,7 +102,7 @@ test("projectEvent：tool_execution_end 从 result.structuredContent 抄 exit_co
   assert.equal(top.termStatus, undefined)
 })
 
-test("projectEvent：end 文本末尾命中超时/abort 后缀才写 termStatus，非结尾与普通输出不写", () => {
+test("projectEvent: sets termStatus only on trailing timeout/abort suffix of errored end text", () => {
   const end = (text, extra = {}) =>
     ext.projectEvent({
       type: "tool_execution_end",
@@ -115,11 +116,11 @@ test("projectEvent：end 文本末尾命中超时/abort 后缀才写 termStatus�
   assert.equal(end("out\n\nCommand timed out after 1.5 seconds\n").termStatus, "timeout")
   assert.equal(end("out\n\nCommand aborted").termStatus, "aborted")
   assert.equal(end("out\n\nCommand aborted\n").termStatus, "aborted")
-  assert.equal(end("Command aborted\nmore output").termStatus, undefined, "只认文本末尾")
+  assert.equal(end("Command aborted\nmore output").termStatus, undefined, "matches trailing suffix only")
   assert.equal(end("done").termStatus, undefined)
-  assert.equal(end("", { isError: false }).termStatus, undefined, "没有后缀就不伪造")
-  assert.equal(end("Command aborted", { isError: false }).termStatus, undefined, "成功输出带同样文本也不能误判成取消")
-  // 非有限的结构化字段不抄
+  assert.equal(end("", { isError: false }).termStatus, undefined, "never fabricate without suffix")
+  assert.equal(end("Command aborted", { isError: false }).termStatus, undefined, "successful output with matching text is not aborted")
+  // Non-finite structured fields are ignored.
   const bad = ext.projectEvent({
     type: "tool_execution_end",
     toolCallId: "t-3",
@@ -131,11 +132,11 @@ test("projectEvent：end 文本末尾命中超时/abort 后缀才写 termStatus�
   assert.equal("wall_time_seconds" in bad, false)
 })
 
-test("Bridge：实时 message_end 的 omit 图片在持久化后补真实 entryId/blockIndex，后续事件仍排在其后", async () => {
+test("Bridge: live message_end fills real entryId/blockIndex on omitted image after persistence, preserving order", async () => {
   const b = new ext.Bridge()
   b.roomId = "A"
   b.connected = true
-  b.authed = true; // business sends are gated on auth_result ok; simulate an authenticated connection
+  b.authed = true // business sends are gated on auth_result ok; simulate an authenticated connection
   const sent = []
   b.ws = { bufferedAmount: 0, send(s) { sent.push(JSON.parse(s)) }, close() {} }
   const branch = []
@@ -143,37 +144,37 @@ test("Bridge：实时 message_end 的 omit 图片在持久化后补真实 entryI
   const original = "A".repeat(300 * 1024)
   const message = {
     role: "user",
-    content: [{ type: "text", text: "看图" }, { type: "image", mimeType: "image/png", data: original }],
+    content: [{ type: "text", text: "see image" }, { type: "image", mimeType: "image/png", data: original }],
     timestamp: 1,
   }
   b.forward({ type: "message_end", message })
   b.forward({ type: "turn_end", message: { role: "assistant", content: [] } })
-  assert.equal(sent.filter((f) => f.type === "event").length, 0, "持久化前不抢发带不上地址的帧，后续事件一起排队")
+  assert.equal(sent.filter((f) => f.type === "event").length, 0, "do not emit unaddressable frame before persistence; subsequent events queue behind it")
 
-  // pi 的 appendMessage 存的是同一个 message 对象；回读 branch 才能拿到真实条目 id。
+  // pi appendMessage stores the same message object reference; reading branch returns the real entry id.
   branch.push({ id: "e9", type: "message", parentId: null, message })
   await new Promise((resolve) => setImmediate(resolve))
   const events = sent.filter((f) => f.type === "event").map((f) => f.event)
-  assert.deepEqual(events.map((e) => e.type), ["message_end", "turn_end"], "顺序不变")
+  assert.deepEqual(events.map((e) => e.type), ["message_end", "turn_end"], "order preserved")
   const block = events[0].message.content[1]
   assert.equal(block.entryId, "e9")
-  assert.equal(block.blockIndex, 1, "blockIndex 是条目原始 content 下标，不是投影后数组里数出来的")
-  assert.equal(block.data, "", "投影占位仍不携带原图数据")
+  assert.equal(block.blockIndex, 1, "blockIndex is the original content index, not counted after projection")
+  assert.equal(block.data, "", "projected placeholder still omits image data")
   assert.equal(block.omitted, true)
-  assert.equal(message.content[1].entryId, undefined, "不能改写 pi 的活消息对象")
+  assert.equal(message.content[1].entryId, undefined, "must not mutate pi's live message object")
   assert.equal(message.content[1].data, original)
 })
 
-test("Bridge：实时 message_end 找不到持久化条目时不猜地址，仍按原顺序原样发出", async () => {
+test("Bridge: live message_end does not guess address when persisted entry is missing and still emits in order", async () => {
   const b = new ext.Bridge()
   b.roomId = "A"
   b.connected = true
-  b.authed = true;
+  b.authed = true
   const sent = []
   b.ws = { bufferedAmount: 0, send(s) { sent.push(JSON.parse(s)) }, close() {} }
   b.ctx = {
     sessionManager: {
-      getBranch: () => [{ id: "other", type: "message", message: { role: "user", content: "别的", timestamp: 2 } }],
+      getBranch: () => [{ id: "other", type: "message", message: { role: "user", content: "other", timestamp: 2 } }],
     },
   }
   const message = { role: "user", content: [{ type: "image", mimeType: "image/png", data: "A".repeat(300 * 1024) }], timestamp: 1 }
@@ -182,16 +183,16 @@ test("Bridge：实时 message_end 找不到持久化条目时不猜地址，仍�
   await new Promise((resolve) => setTimeout(resolve, 150))
   const events = sent.filter((f) => f.type === "event").map((f) => f.event)
   assert.deepEqual(events.map((e) => e.type), ["message_end", "turn_end"])
-  assert.equal(events[0].message.content[0].entryId, undefined, "定位不到就绝不猜")
+  assert.equal(events[0].message.content[0].entryId, undefined, "never guess when entry cannot be located")
   assert.equal(events[0].message.content[0].blockIndex, undefined)
-  assert.equal(events[0].message.content[0].data, "", "省略的数据仍保持占位")
+  assert.equal(events[0].message.content[0].data, "", "omitted data remains placeholder")
 })
 
-test("Bridge：没有 sessionManager 时 message_end 同步转发，不引入等待窗", () => {
+test("Bridge: forwards message_end synchronously without sessionManager (no wait window)", () => {
   const b = new ext.Bridge()
   b.roomId = "A"
   b.connected = true
-  b.authed = true;
+  b.authed = true
   const sent = []
   b.ws = { bufferedAmount: 0, send(s) { sent.push(JSON.parse(s)) }, close() {} }
   const message = { role: "user", content: [{ type: "image", mimeType: "image/png", data: "A".repeat(300 * 1024) }], timestamp: 1 }
@@ -201,7 +202,7 @@ test("Bridge：没有 sessionManager 时 message_end 同步转发，不引入等
   assert.equal(events[0].message.content[0].entryId, undefined)
 })
 
-test("oversizeFallback：end 帧降级仍保留 exit_code/wall_time_seconds/termStatus", () => {
+test("oversizeFallback: preserves exit_code/wall_time_seconds/termStatus when downgrading end frame", () => {
   const out = ext.oversizeFallback(
     { type: "event", room: "r", event: { type: "tool_execution_end", toolCallId: "t-1", toolName: "bash", isError: true, exit_code: 124, wall_time_seconds: 30, termStatus: "timeout" } },
     20 * 1048576,
@@ -212,11 +213,11 @@ test("oversizeFallback：end 帧降级仍保留 exit_code/wall_time_seconds/term
   assert.equal(out.event.termStatus, "timeout")
 })
 
-test("Bridge：tool_execution_end 转发帧带终端胶囊字段，且随事件发出", () => {
+test("Bridge: forwarded tool_execution_end carries terminal capsule fields", () => {
   const b = new ext.Bridge()
   b.roomId = "A"
   b.connected = true
-  b.authed = true;
+  b.authed = true
   const sent = []
   b.ws = { bufferedAmount: 0, send(s) { sent.push(JSON.parse(s)) }, close() {} }
   b.forward({
@@ -236,24 +237,24 @@ test("Bridge：tool_execution_end 转发帧带终端胶囊字段，且随事件�
   assert.equal(end.event.exit_code, 124)
   assert.equal(end.event.wall_time_seconds, 30)
   assert.equal(end.event.termStatus, "timeout")
-  assert.equal(typeof end.event.result, "object", "原有 result 字段不动")
+  assert.equal(typeof end.event.result, "object", "original result field untouched")
 })
 
-test("shrinkDeep：小图原样保留并返回原引用", () => {
+test("shrinkDeep: small image passes through unchanged by reference", () => {
   const small = { role: "user", content: [{ type: "image", mimeType: "image/png", data: "AAAA" }] }
   assert.equal(ext.shrinkDeep(small), small)
 })
 
-test("mergeableDelta：只合并纯 delta 帧", () => {
+test("mergeableDelta: merges only pure delta frames", () => {
   assert.equal(ext.mergeableDelta({ type: "message_update", assistantMessageEvent: { type: "text_delta", contentIndex: 0, delta: "a" } }), true)
   assert.equal(ext.mergeableDelta({ type: "message_update", assistantMessageEvent: { type: "text_delta", contentIndex: 0, delta: "a", partial: {} } }), false)
   assert.equal(ext.mergeableDelta({ type: "message_update", assistantMessageEvent: { type: "toolcall_end" } }), false)
 })
 
-test("oversizeFallback：命令结果改报错、消息截断长字符串（头部保留 ⇒ 指纹不变）、其余事件只留类型", () => {
+test("oversizeFallback: command_result becomes error, message truncates long strings preserving hash, other events keep type only", () => {
   const cmd = ext.oversizeFallback({ type: "command_result", room: "r", id: "w1", ok: true, data: {} }, 20 * 1048576)
   assert.equal(cmd.ok, false)
-  assert.match(cmd.error, /结果过大/)
+  assert.match(cmd.error, /Result is too large/)
 
   const longText = "x".repeat(600 * 1024)
   const message = { role: "toolResult", content: [{ type: "text", text: longText }], timestamp: 1 }
@@ -266,20 +267,20 @@ test("oversizeFallback：命令结果改报错、消息截断长字符串（头�
   assert.deepEqual(other.event, { type: "tool_execution_update", omitted: true, bytes: 20 * 1048576 })
 })
 
-test("deliveryKey：空白归一、截前 500 字", () => {
+test("deliveryKey: normalizes whitespace and caps at 500 chars", () => {
   assert.equal(ext.deliveryKey("  a \n\t b  "), "a b")
   assert.equal(ext.deliveryKey("y".repeat(800)).length, 500)
 })
 
-test("deliveryMatches：相等或 pi 追加的 [Image 提示才算同一条，短消息不能当更长消息的前缀", () => {
+test("deliveryMatches: matches exact text or pi-appended [Image hint only, not longer prefixes", () => {
   const hint = ext.deliveryKey("ok\n\n[Image: original 100x100, displayed at 50x50. Multiply coordinates by 2.00 to map to original image.]")
   assert.equal(ext.deliveryMatches("ok", hint), true)
   assert.equal(ext.deliveryMatches("ok", ext.deliveryKey("ok")), true)
-  assert.equal(ext.deliveryMatches("ok", ext.deliveryKey("ok, 我来处理")), false)
+  assert.equal(ext.deliveryMatches("ok", ext.deliveryKey("ok, I will handle it")), false)
   assert.equal(ext.deliveryMatches("ok", ext.deliveryKey("ok sure")), false)
 })
 
-test("alignTail：同首尾的另一段不能当成已同步，tailHashes 对上才认", () => {
+test("alignTail: identical head/tail segment must not match as synced unless tailHashes match", () => {
   const b = new ext.Bridge()
   const custom = (text) => ({ role: "custom", customType: "remote-bash", content: text, timestamp: 1 })
   const user = (text, ts) => ({ role: "user", content: text, timestamp: ts })
@@ -290,15 +291,15 @@ test("alignTail：同首尾的另一段不能当成已同步，tailHashes 对上
     lastHash: ext.hashOf(L[4]),
     tailHashes: [ext.hashOf(L[2]), ext.hashOf(L[3]), ext.hashOf(L[4])],
   }
-  assert.equal(b.alignTail(L, { ...info, tailHashes: undefined }), 2, "只看首尾会命中前面那段同内容 custom")
+  assert.equal(b.alignTail(L, { ...info, tailHashes: undefined }), 2, "checking head/tail alone matches the earlier custom segment")
   assert.equal(b.alignTail(L, info), 4)
 })
 
-test("超过 50 条未确认送达时最早一条记失败；会话关闭也记失败", () => {
+test("fails oldest pending delivery beyond 50 and fails pending deliveries on stop", () => {
   const b = new ext.Bridge()
   b.roomId = "A"
   b.connected = true
-  b.authed = true;
+  b.authed = true
   const sent = []
   b.ws = { bufferedAmount: 0, send(s) { sent.push(JSON.parse(s)) }, close() {} }
   for (let i = 0; i < 51; i++) b.watchDelivery("m" + i)
@@ -313,17 +314,17 @@ test("超过 50 条未确认送达时最早一条记失败；会话关闭也记�
   assert.equal(b.pendingDeliveries.length, 0)
 })
 
-test("送达确认不误伤；换会话时未送达的记失败；排队命令在切走后不再执行", async () => {
+test("delivery confirmation avoids false positives; session switch fails pending deliveries and skips queued commands", async () => {
   const b = new ext.Bridge()
   b.roomId = "A"
   b.connected = true
-  b.authed = true;
+  b.authed = true
   const sent = []
   b.ws = { bufferedAmount: 0, send(s) { sent.push(JSON.parse(s)) } }
   b.ctx = { sessionManager: { getEntries() { return [] }, getBranch() { return [] } } }
 
   b.watchDelivery("ok")
-  b.trackDelivery({ type: "message_end", message: { role: "user", content: "ok, 我来处理" } })
+  b.trackDelivery({ type: "message_end", message: { role: "user", content: "ok, I will handle it" } })
   assert.equal(b.pendingDeliveries.length, 1)
   b.trackDelivery({ type: "message_end", message: { role: "user", content: "ok\n\n[Image: original 100x100, displayed at 50x50.]" } })
   assert.equal(b.pendingDeliveries.length, 0)
@@ -356,19 +357,19 @@ test("送达确认不误伤；换会话时未送达的记失败；排队命令�
   assert.deepEqual(calls.map((c) => c.command), ["slow"])
   const r2 = sent.find((m) => m.type === "command_result" && m.id === "2")
   assert.equal(r2.ok, false)
-  assert.match(r2.error, /已切换/)
+  assert.match(r2.error, /Target session changed/)
 })
 
-/* ---- 第二轮审查修复的回归用例 ---- */
+/* ---- Round 2 review regression cases ---- */
 
-test("redactDeep：privateKey / jwt / sessionKey / authToken 一样打码，计数类不受影响", () => {
+test("redactDeep: redacts privateKey / jwt / sessionKey / authToken while sparing counts and author", () => {
   const out = ext.redactDeep({
     privateKey: "-----BEGIN",
     jwt: "eyJhbGci",
     sessionKey: "sk-1",
     authToken: "at-1",
     refreshToken: "rt-1",
-    author: "张三",
+    author: "Alice",
     maxTokens: 100,
   })
   assert.equal(out.privateKey, "***")
@@ -376,11 +377,11 @@ test("redactDeep：privateKey / jwt / sessionKey / authToken 一样打码，计�
   assert.equal(out.sessionKey, "***")
   assert.equal(out.authToken, "***")
   assert.equal(out.refreshToken, "***")
-  assert.equal(out.author, "张三", "author 不该被 auth 误伤")
+  assert.equal(out.author, "Alice", "author must not be caught by auth pattern")
   assert.equal(out.maxTokens, 100)
 })
 
-test("oversizeFallback：超大事件降级时保留 toolCallId，UI 工具卡不会永远转圈", () => {
+test("oversizeFallback: preserves toolCallId on oversized events so UI tool cards do not spin forever", () => {
   const ev = { type: "event", room: "r", event: { type: "tool_execution_end", toolCallId: "t-1", toolName: "bash", isError: false, args: { x: "y".repeat(100) } } }
   const out = ext.oversizeFallback(ev, 20 * 1024 * 1024)
   assert.equal(out.event.omitted, true)
@@ -389,19 +390,19 @@ test("oversizeFallback：超大事件降级时保留 toolCallId，UI 工具卡�
   assert.equal(out.event.isError, false)
 })
 
-test("oversizeFallback：超大命令结果仍然明确报错，不静默丢", () => {
+test("oversizeFallback: oversized command_result explicitly errors instead of dropping silently", () => {
   const out = ext.oversizeFallback({ type: "command_result", room: "r", id: "c1", ok: true, data: { big: 1 } }, 20 * 1024 * 1024)
   assert.equal(out.ok, false)
   assert.equal(out.id, "c1")
-  assert.equal(out.code, "payload_too_large", "err.v4：降级失败回包必须带协议码")
+  assert.equal(out.code, "payload_too_large", "err.v4: degraded failure reply must include protocol code")
   assert.ok(out.code in ext.PROTOCOL.errors)
-  assert.match(out.error, /结果过大/)
+  assert.match(out.error, /Result is too large/)
 })
 
-test("命令结果序列化失败（循环引用）也带 code=internal", () => {
+test("command_result serialization failure (circular reference) returns code=internal", () => {
   const b = new ext.Bridge()
   b.connected = true
-  b.authed = true;
+  b.authed = true
   const sent = []
   b.ws = { bufferedAmount: 0, send(s) { sent.push(JSON.parse(s)) }, close() {} }
   const loop = { type: "command_result", room: "r", id: "c-loop", ok: true }
@@ -413,50 +414,50 @@ test("命令结果序列化失败（循环引用）也带 code=internal", () => 
   assert.equal(sent[0].code, "internal")
 })
 
-test("背压：关键帧超过硬上限不再硬塞，断开并按退避重连；软上限内关键帧照发", () => {
+test("backpressure: drops essential frames past hard cap and reconnects; sends them below hard cap", () => {
   const b = new ext.Bridge()
   b.roomId = "r"
   b.connected = true
-  b.authed = true;
+  b.authed = true
   b.gateOpen = () => true
   const sent = []
   let closed = 0
   b.ws = { bufferedAmount: 5 * 1024 * 1024, send(s) { sent.push(JSON.parse(s)) }, close() { closed += 1 } }
   try {
-    assert.equal(b.send({ type: "state", room: "r", busy: false }, { essential: true }), true, "5MB 积压仍在硬上限内")
-    assert.equal(sent.length, 1, "关键帧不能因为软上限被丢")
-    assert.equal(b.send({ type: "event", room: "r", event: { type: "message_update", assistantMessageEvent: { type: "text_delta", contentIndex: 0, delta: "x" } } }), false, "可丢帧仍按 4MB 软上限丢")
+    assert.equal(b.send({ type: "state", room: "r", busy: false }, { essential: true }), true, "5MB backlog is still within hard cap")
+    assert.equal(sent.length, 1, "essential frames must not drop at soft cap")
+    assert.equal(b.send({ type: "event", room: "r", event: { type: "message_update", assistantMessageEvent: { type: "text_delta", contentIndex: 0, delta: "x" } } }), false, "droppable frames still drop at 4MB soft cap")
     assert.equal(sent.length, 1)
 
     b.ws.bufferedAmount = ext.Bridge.SEND_BACKLOG_MAX_BYTES + 1
-    assert.equal(b.send({ type: "state", room: "r", busy: true }, { essential: true }), false, "超过硬上限不再硬发")
+    assert.equal(b.send({ type: "state", room: "r", busy: true }, { essential: true }), false, "stops force-sending past hard cap")
     assert.equal(sent.length, 1)
-    assert.equal(closed, 1, "旧连接关掉")
+    assert.equal(closed, 1, "closes stale socket")
     assert.equal(b.ws, null)
-    assert.ok(b.reconnectTimer, "按退避重连；重新认证后再从 1s 开始")
+    assert.ok(b.reconnectTimer, "schedules reconnect with backoff")
   } finally {
     if (b.reconnectTimer) { clearTimeout(b.reconnectTimer); b.reconnectTimer = null }
     b.closing = true
   }
 })
 
-test("流式草稿：text/thinking delta 单条与合并都按字符上限截断并计数", () => {
+test("streaming deltas: caps single and merged text/thinking deltas and tracks truncated chars", () => {
   const b = new ext.Bridge()
   b.roomId = "r"
   b.connected = true
-  b.authed = true;
+  b.authed = true
   const sent = []
   b.ws = { bufferedAmount: 0, send(s) { sent.push(JSON.parse(s)) }, close() {} }
   const cap = ext.STREAM_DELTA_MAX_CHARS
-  assert.ok(cap > 0 && cap <= 1024 * 1024, "上限要有界且不过分小")
+  assert.ok(cap > 0 && cap <= 1024 * 1024, "cap should be bounded and reasonable")
 
-  // 单条超大 text delta
+  // Single oversized text delta
   b.emitEvent({ type: "message_update", usage: {}, assistantMessageEvent: { type: "text_delta", contentIndex: 0, delta: "x".repeat(cap + 100) } })
   b.flushPending()
   assert.equal(sent.at(-1).event.assistantMessageEvent.delta.length, cap)
   assert.equal(b.streamTruncatedChars, 100)
 
-  // 多条合并：只保留剩余额度，超出部分丢弃并计数
+  // Merged deltas: keep remaining quota, drop and count excess
   sent.length = 0
   b.emitEvent({ type: "message_update", assistantMessageEvent: { type: "text_delta", contentIndex: 0, delta: "y".repeat(cap - 5) } })
   b.emitEvent({ type: "message_update", assistantMessageEvent: { type: "text_delta", contentIndex: 0, delta: "z".repeat(50) } })
@@ -464,7 +465,7 @@ test("流式草稿：text/thinking delta 单条与合并都按字符上限截断
   assert.equal(sent.at(-1).event.assistantMessageEvent.delta.length, cap)
   assert.equal(b.streamTruncatedChars, 145)
 
-  // thinking delta 同样受限
+  // thinking delta shares the same cap
   sent.length = 0
   b.emitEvent({ type: "message_update", assistantMessageEvent: { type: "thinking_delta", contentIndex: 1, delta: "t".repeat(cap + 7) } })
   b.flushPending()
@@ -472,41 +473,41 @@ test("流式草稿：text/thinking delta 单条与合并都按字符上限截断
   assert.equal(b.streamTruncatedChars, 152)
 })
 
-test("连接窗口提示：缺 attach 文件 / 缺 deviceId / 设备不符都有醒目文案，过期不刷屏", () => {
+test("attachGateHint: prominent warnings for missing file / missing deviceId / mismatch; silent on expiry", () => {
   const file = path.join(os.tmpdir(), "pi-remote-attach-hint.json")
   const missing = ext.attachGateHint({ reason: "missing" }, {}, file)
-  assert.match(missing, /警告/)
-  assert.match(missing, /连接窗口文件不存在/)
+  assert.match(missing, /Warning/)
+  assert.match(missing, /attach window file not found/)
   assert.match(missing, /PI_REMOTE_DEVICE_ID/)
   assert.match(missing, /PI_REMOTE_ALWAYS_ONLINE/)
   const noDevice = ext.attachGateHint({ reason: "device" }, {}, file)
-  assert.match(noDevice, /缺少 PI_REMOTE_DEVICE_ID/)
+  assert.match(noDevice, /missing PI_REMOTE_DEVICE_ID/)
   const mismatch = ext.attachGateHint({ reason: "device" }, { PI_REMOTE_DEVICE_ID: "dev-1" }, file)
   assert.match(mismatch, /dev-1/)
-  assert.match(mismatch, /不一致/)
+  assert.match(mismatch, /does not match/)
   assert.equal(ext.attachGateHint({ reason: "expired" }, {}, file), null)
 
-  // 真实入口要把提示写进日志（窗口文件的路径由测试环境固定为不存在）
+  // Real entry point writes hint to the log (test env points attach file at a missing path).
   const b = new ext.Bridge()
   b.gateOpen = () => false
   b.evaluateGate("test")
-  assert.match(fs.readFileSync(LOG_PATH, "utf8"), /警告：连接窗口文件不存在/)
+  assert.match(fs.readFileSync(LOG_PATH, "utf8"), /Warning: attach window file not found/)
 })
 
-test("公网 ws:// 警告：回环/加密地址不警告，非回环明文地址警告但不拒绝连接", () => {
+test("public ws:// warning: quiet for loopback/wss, warns without refusing non-loopback plaintext", () => {
   for (const url of ["ws://127.0.0.1:7001", "ws://127.8.9.10:7001", "ws://localhost:7001", "ws://[::1]:7001", "wss://relay.example.com"]) {
     assert.equal(ext.insecureRelayWarning(url), null, url)
   }
   for (const url of ["ws://relay.example.com:7001", "ws://192.168.1.10:7001"]) {
     const warn = ext.insecureRelayWarning(url)
-    assert.match(warn, /警告/)
+    assert.match(warn, /Warning/)
     assert.match(warn, /wss:\/\//)
-    assert.match(warn, /明文/)
+    assert.match(warn, /plaintext/)
   }
   assert.equal(ext.insecureRelayWarning("not a url"), null)
 })
 
-test("list_sessions 的 only 走路径监狱：../ 越界返回空，不读会话目录以外的文件", async () => {
+test("list_sessions only enforces path jail: ../ escapes return empty without reading outside files", async () => {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), "pi-only-"))
   const inside = path.join(dir, "2026-01-01T00-00-00-000Z_s1.jsonl")
   fs.writeFileSync(inside, '{"type":"session","id":"s1"}\n', "utf8")
@@ -515,20 +516,19 @@ test("list_sessions 的 only 走路径监狱：../ 越界返回空，不读会�
   const b = new ext.Bridge()
   b.ctx = { sessionManager: { getSessionDir: () => dir, sessionFile: inside, getBranch: () => [], getEntries: () => [] } }
   b.ws = { bufferedAmount: 0, send() {} }
-  // 只认 fs 回退路径：把官方 SessionManager 之路关掉（测试里没有真 pi 包）
+  // Exercises fs fallback path (no real pi package in test).
   const ok = await b.executeCommand("list_sessions", { only: "2026-01-01T00-00-00-000Z_s1.jsonl" })
   assert.equal(ok.sessions.length, 1)
   const escaped = await b.executeCommand("list_sessions", { only: "../pi-only-secret.jsonl" })
-  assert.deepEqual(escaped.sessions, [], "越界必须返回空，而不是把文件内容读回来")
+  assert.deepEqual(escaped.sessions, [], "traversal must return empty instead of reading outside files")
   const abs = await b.executeCommand("list_sessions", { only: outside })
-  assert.deepEqual(abs.sessions, [], "绝对路径越界同样返回空")
+  assert.deepEqual(abs.sessions, [], "absolute path escape must also return empty")
   fs.rmSync(dir, { recursive: true, force: true })
   fs.rmSync(outside, { force: true })
 })
 
-test("认证失败：任何重连入口（onclose / 5 秒窗口轮询 / scheduleReconnect / connect）都不再建连", () => {
-  // 用假 WebSocket 计数：原来的用例只调 scheduleReconnect，且 gateOpen 在测试里本来就是 false，
-  // 所以 bug（evaluateGate 每 5 秒直接 connect）照样通过。这里让窗口"开着"，逐个入口验证。
+test("auth failure: no reconnect entry (onclose / 5s poll / scheduleReconnect / connect) opens a new socket", () => {
+  // Fake WebSocket counter with gateOpen=true to verify every entry point individually.
   const RealWS = globalThis.WebSocket
   let opened = 0
   globalThis.WebSocket = class {
@@ -543,24 +543,24 @@ test("认证失败：任何重连入口（onclose / 5 秒窗口轮询 / schedule
     b.ws = { bufferedAmount: 0, send() {}, close() {} }
     b.connected = true
     b.authed = true
-    b.handle({ type: "auth_result", ok: false, error: "token 不正确" })
+    b.handle({ type: "auth_result", ok: false, error: "Invalid token" })
     assert.equal(b.authed, false)
     assert.equal(b.authFailed, true)
-    // relay 随后关掉连接：模拟 onclose 之后的状态
+    // Simulate relay closing the socket (post-onclose state).
     b.ws = null
     b.connected = false
     b.evaluateGate("expiry")
     b.evaluateGate("watch")
     b.scheduleReconnect()
     b.connect()
-    assert.equal(opened, 0, "鉴权失败后不能再建连")
-    assert.equal(b.reconnectTimer, null, "鉴权失败后不能排重连")
-    // 对照：没有鉴权失败时，同一个 evaluateGate 入口会建连（证明上面的断言能抓住 bug）
+    assert.equal(opened, 0, "must not reconnect after auth failure")
+    assert.equal(b.reconnectTimer, null, "must not schedule reconnect timer after auth failure")
+    // Control: without auth failure the same evaluateGate call does connect.
     const c = new ext.Bridge()
     c.gateOpen = () => true
     c.started = true
     c.evaluateGate("expiry")
-    assert.equal(opened, 1, "正常情况下窗口开着就要连")
+    assert.equal(opened, 1, "healthy bridge connects when gate is open")
     c.closing = true
     c.ws = null
     c.clearTimers()
@@ -569,28 +569,28 @@ test("认证失败：任何重连入口（onclose / 5 秒窗口轮询 / schedule
   }
 })
 
-test("日志轮转：超过 5MB 时转成 .old，且同一进程内可以多次轮转", () => {
+test("log rotation: rotates to .old past 5MB and rotates repeatedly within the same process", () => {
   for (let round = 0; round < 2; round++) {
     fs.writeFileSync(ext.LOG_FILE, Buffer.alloc(ext.LOG_ROTATE_BYTES + 1, 0x61))
     fs.rmSync(ext.LOG_FILE + ".old", { force: true })
     for (let i = 0; i < ext.LOG_CHECK_EVERY; i++) ext.log("rotation-test", i)
-    assert.ok(fs.existsSync(ext.LOG_FILE + ".old"), `第 ${round + 1} 次超限应轮转出 .old`)
-    assert.ok(fs.statSync(ext.LOG_FILE).size < ext.LOG_ROTATE_BYTES, "轮转后当前日志从小文件重新开始")
+    assert.ok(fs.existsSync(ext.LOG_FILE + ".old"), `rotation ${round + 1} should create .old`)
+    assert.ok(fs.statSync(ext.LOG_FILE).size < ext.LOG_ROTATE_BYTES, "current log resets to a small file after rotation")
   }
 })
 
-test("attach 状态文件：窗口进程已不存在（被强杀）时按关闭处理；没有 pid 的旧文件保持原行为", () => {
+test("attach state file: treats dead pid as closed while keeping legacy files without pid working", () => {
   const env = { PI_REMOTE_DEVICE_ID: "dev-1" }
   const now = Date.now()
   const state = (pid) => JSON.stringify({ deviceId: "dev-1", expiresAt: now + 60000, ...(pid == null ? {} : { pid }) })
-  assert.equal(ext.evaluateAttachWindow(state(process.pid), env, now).ok, true, "活着的窗口进程放行")
-  assert.equal(ext.evaluateAttachWindow(state(4242), env, now, () => false).reason, "dead", "进程不在了要关闭")
-  assert.equal(ext.evaluateAttachWindow(state(null), env, now).ok, true, "旧文件没有 pid 不受影响")
+  assert.equal(ext.evaluateAttachWindow(state(process.pid), env, now).ok, true, "live window process stays open")
+  assert.equal(ext.evaluateAttachWindow(state(4242), env, now, () => false).reason, "dead", "dead process closes gate")
+  assert.equal(ext.evaluateAttachWindow(state(null), env, now).ok, true, "legacy file without pid still works")
   assert.equal(ext.pidAlive(process.pid), true)
   assert.equal(ext.pidAlive(0), false)
 })
 
-test("送达观察：同步注入失败只移除本次登记的那一条，同文本的另一条照常等待", () => {
+test("delivery watch: synchronous inject failure removes only the newly registered entry", () => {
   const b = new ext.Bridge()
   b.ws = { bufferedAmount: 0, send() {}, close() {} }
   b.cannotPrompt = () => null
@@ -598,41 +598,41 @@ test("送达观察：同步注入失败只移除本次登记的那一条，同�
   b.echoRemote = () => {}
   let calls = 0
   b.pi = { sendUserMessage() { calls += 1; if (calls === 2) throw new Error("boom") } }
-  b.deliverText("同一句话", "steer")
+  b.deliverText("same message", "steer")
   const first = b.pendingDeliveries[0]
-  assert.throws(() => b.deliverText("同一句话", "steer"), /boom/)
-  assert.equal(b.pendingDeliveries.length, 1, "失败的那条被移除")
-  assert.equal(b.pendingDeliveries[0], first, "留下的必须是第一次登记的那条")
+  assert.throws(() => b.deliverText("same message", "steer"), /boom/)
+  assert.equal(b.pendingDeliveries.length, 1, "failed entry is removed")
+  assert.equal(b.pendingDeliveries[0], first, "first registered entry remains")
   for (const p of b.pendingDeliveries.splice(0)) clearTimeout(p.timer)
 })
 
-test("旧 relay 不认 room_label：退回 room_register，之后改名直接走 room_register", () => {
+test("legacy relay without room_label: falls back to room_register for future renames", () => {
   const b = new ext.Bridge()
   const sent = []
   b.send = (frame) => sent.push(frame)
   b.roomId = "r1"
-  b.roomPayload = () => ({ id: "r1", label: "新名字" })
-  b.handle({ type: "error", code: "unknown_type", message: "未知消息类型：room_label" })
+  b.roomPayload = () => ({ id: "r1", label: "New Name" })
+  b.handle({ type: "error", code: "unknown_type", message: "Unknown message type: room_label" })
   assert.equal(b.noRoomLabel, true)
   assert.equal(sent.at(-1).type, "room_register")
 })
 
-test("taskListFromDetails：todo 工具 details 归一化（text/done → content/status，空数组=清空）", () => {
+test("taskListFromDetails: normalizes todo tool details (text/done -> content/status; empty array clears)", () => {
   assert.deepEqual(
     ext.taskListFromDetails({
       action: "list",
       todos: [
-        { id: 1, text: "改后端", done: false },
-        { id: 2, text: "跑测试", done: true, activeForm: "跑测试中" },
+        { id: 1, text: "Update backend", done: false },
+        { id: 2, text: "Run tests", done: true, activeForm: "Running tests" },
       ],
       nextId: 3,
     }),
     [
-      { id: "1", content: "改后端", status: "pending" },
-      { id: "2", content: "跑测试", status: "completed", activeForm: "跑测试中" },
+      { id: "1", content: "Update backend", status: "pending" },
+      { id: "2", content: "Run tests", status: "completed", activeForm: "Running tests" },
     ],
   )
-  // Claude 风格 tasks：content/status/activeForm 原样保留，未知状态按 pending，缺 id 用序号
+  // Claude-style tasks keep content/status/activeForm; unknown status -> pending; missing id uses index.
   assert.deepEqual(
     ext.taskListFromDetails({
       tasks: [
@@ -649,11 +649,11 @@ test("taskListFromDetails：todo 工具 details 归一化（text/done → conten
   )
   assert.deepEqual(ext.taskListFromDetails({ todos: [] }), [])
   assert.equal(ext.taskListFromDetails({ todos: "bad" }), null)
-  assert.equal(ext.taskListFromDetails({ todos: [{}] }), null, "非空但一条都认不出时不发半截/清空")
+  assert.equal(ext.taskListFromDetails({ todos: [{}] }), null, "non-empty array with zero recognized items emits null")
   assert.equal(ext.taskListFromDetails(null), null)
 })
 
-test("taskListFromPlanEntry：plan-mode custom entry（step/text/completed）归一化成同一契约", () => {
+test("taskListFromPlanEntry: normalizes plan-mode custom entry (step/text/completed) to the same contract", () => {
   const got = ext.taskListFromPlanEntry({
     type: "custom",
     customType: "plan-mode",
@@ -662,21 +662,21 @@ test("taskListFromPlanEntry：plan-mode custom entry（step/text/completed）归
       enabled: true,
       executing: true,
       todos: [
-        { step: 1, text: "改后端", completed: true },
-        { step: 2, text: "补测试", completed: false },
+        { step: 1, text: "Update backend", completed: true },
+        { step: 2, text: "Add tests", completed: false },
       ],
     },
   })
   assert.deepEqual(got.tasks, [
-    { id: "1", content: "改后端", status: "completed" },
-    { id: "2", content: "补测试", status: "pending" },
+    { id: "1", content: "Update backend", status: "completed" },
+    { id: "2", content: "Add tests", status: "pending" },
   ])
   assert.equal(got.at, Date.parse("2026-10-22T00:00:00.000Z"))
   assert.deepEqual(ext.taskListFromPlanEntry({ type: "custom", customType: "plan-mode", data: { todos: [] } }).tasks, [])
   assert.equal(ext.taskListFromPlanEntry({ type: "custom", customType: "other", data: { todos: [{ step: 1, text: "x" }] } }), null)
 })
 
-test("taskListFromBranch：取当前分支最后一份 todo 结果 / plan entry，后出现者覆盖", () => {
+test("taskListFromBranch: returns latest todo result or plan entry on the active branch", () => {
   const todo = (ts, details) => ({
     type: "message",
     message: { role: "toolResult", toolName: "todo", toolCallId: "t" + ts, details, timestamp: ts },
@@ -684,14 +684,14 @@ test("taskListFromBranch：取当前分支最后一份 todo 结果 / plan entry�
   const plan = (ts, todos) => ({ type: "custom", customType: "plan-mode", timestamp: ts, data: { todos } })
   assert.deepEqual(
     ext.taskListFromBranch([
-      todo(10, { todos: [{ id: 1, text: "旧", done: false }] }),
-      plan(20, [{ step: 1, text: "新计划", completed: true }]),
+      todo(10, { todos: [{ id: 1, text: "Old", done: false }] }),
+      plan(20, [{ step: 1, text: "New plan", completed: true }]),
     ]),
-    { type: "task_list_state", tasks: [{ id: "1", content: "新计划", status: "completed" }], source: "plan", at: 20 },
+    { type: "task_list_state", tasks: [{ id: "1", content: "New plan", status: "completed" }], source: "plan", at: 20 },
   )
   assert.deepEqual(
     ext.taskListFromBranch([
-      plan(20, [{ step: 1, text: "旧计划", completed: true }]),
+      plan(20, [{ step: 1, text: "Old plan", completed: true }]),
       todo(30, { todos: [] }),
     ]),
     { type: "task_list_state", tasks: [], source: "todo", at: 30 },
@@ -700,47 +700,47 @@ test("taskListFromBranch：取当前分支最后一份 todo 结果 / plan entry�
   assert.equal(ext.taskListFromBranch(null), null)
 })
 
-test("Bridge：todo 工具结束/plan entry 落盘时发 task_list_state，非 todo 与嵌套调用不发", () => {
+test("Bridge: emits task_list_state on todo completion and plan entry append; ignores non-todo and nested calls", () => {
   const b = new ext.Bridge()
   b.roomId = "A"
   b.connected = true
-  b.authed = true;
+  b.authed = true
   const sent = []
   b.ws = { bufferedAmount: 0, send(s) { sent.push(JSON.parse(s)) }, close() {} }
   b.forward({
     type: "tool_execution_end",
     toolCallId: "t1",
     toolName: "todo",
-    result: { content: [], details: { todos: [{ id: 1, text: "改后端", done: false }] } },
+    result: { content: [], details: { todos: [{ id: 1, text: "Update backend", done: false }] } },
   })
   const live = sent.filter((m) => m.type === "event" && m.event.type === "task_list_state")
   assert.equal(live.length, 1)
-  assert.deepEqual(live[0].event.tasks, [{ id: "1", content: "改后端", status: "pending" }])
+  assert.deepEqual(live[0].event.tasks, [{ id: "1", content: "Update backend", status: "pending" }])
   assert.equal(live[0].event.source, "todo")
   assert.equal(typeof live[0].event.at, "number")
 
-  // 非 todo 工具 / 嵌套调用不改主分支清单
+  // Non-todo tools and nested calls do not alter the main branch task list.
   const mark = sent.length
   b.forward({ type: "tool_execution_end", toolCallId: "t2", toolName: "bash", result: { content: [], details: {} } })
   b.forward({ type: "tool_execution_end", toolCallId: "p/1", parentToolCallId: "p", toolName: "todo", result: { content: [], details: { todos: [] } } })
   assert.equal(sent.slice(mark).some((m) => m.type === "event" && m.event.type === "task_list_state"), false)
 
-  // plan-mode entry 落盘：即时发，timeline 用 entry 时间
+  // Appended plan-mode entry emits immediately using the entry timestamp.
   b.forward({
     type: "entry_appended",
-    entry: { type: "custom", customType: "plan-mode", timestamp: 7, data: { todos: [{ step: 1, text: "补测试", completed: false }] } },
+    entry: { type: "custom", customType: "plan-mode", timestamp: 7, data: { todos: [{ step: 1, text: "Add tests", completed: false }] } },
   })
   const plan = sent.filter((m) => m.type === "event" && m.event.type === "task_list_state").at(-1)
-  assert.deepEqual(plan.event.tasks, [{ id: "1", content: "补测试", status: "pending" }])
+  assert.deepEqual(plan.event.tasks, [{ id: "1", content: "Add tests", status: "pending" }])
   assert.equal(plan.event.source, "plan")
   assert.equal(plan.event.at, 7)
 })
 
-test("Bridge：快照/对齐后补发分支清单（空清单也发），快照帧在先且清单不带 seq/rev", () => {
+test("Bridge: emits branch task_list_state (even empty) after snapshot without seq/rev", () => {
   const b = new ext.Bridge()
   b.roomId = "A"
   b.connected = true
-  b.authed = true;
+  b.authed = true
   const sent = []
   b.ws = { bufferedAmount: 0, send(s) { sent.push(JSON.parse(s)) }, close() {} }
   b.ctx = {
@@ -756,14 +756,14 @@ test("Bridge：快照/对齐后补发分支清单（空清单也发），快照�
   b.syncSnapshot({ msgCount: 0 })
   assert.equal(sent[0].type, "snapshot")
   const state = sent.find((m) => m.type === "event" && m.event.type === "task_list_state")
-  assert.ok(state, "快照后要补清单")
+  assert.ok(state, "task_list_state must follow snapshot")
   assert.deepEqual(state.event, { type: "task_list_state", tasks: [], source: "todo", at: 5 })
   assert.equal(state.seq, undefined)
   assert.equal(state.rev, undefined)
 })
 
 
-/* ---- get_file：当前会话 cwd 路径监狱、mime/编码、大小与二进制 ---- */
+/* ---- get_file: cwd path jail, MIME/encoding, size limit, binary rejection ---- */
 
 function tempDir(t, prefix = "pi-file-") {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), prefix))
@@ -777,10 +777,10 @@ function bridgeAt(cwd) {
   return b
 }
 
-test("get_file：相对/绝对路径都按会话 cwd 解析，文本 utf8、JSON/图片 MIME 正确", async (t) => {
+test("get_file: resolves relative/absolute paths under cwd with correct utf8/JSON/image MIME", async (t) => {
   const dir = tempDir(t)
   fs.mkdirSync(path.join(dir, "docs"))
-  fs.writeFileSync(path.join(dir, "hello.txt"), "hello 世界\n", "utf8")
+  fs.writeFileSync(path.join(dir, "hello.txt"), "hello world\n", "utf8")
   fs.writeFileSync(path.join(dir, "docs", "a.json"), '{"a":1}', "utf8")
   fs.writeFileSync(path.join(dir, "empty.txt"), "", "utf8")
   const png = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0x00, 0x01])
@@ -791,9 +791,9 @@ test("get_file：相对/绝对路径都按会话 cwd 解析，文本 utf8、JSON
   assert.deepEqual(text, {
     name: "hello.txt",
     mimeType: "text/plain",
-    size: Buffer.byteLength("hello 世界\n"),
+    size: Buffer.byteLength("hello world\n"),
     encoding: "utf8",
-    data: "hello 世界\n",
+    data: "hello world\n",
     truncated: false,
   })
 
@@ -819,7 +819,7 @@ test("get_file：相对/绝对路径都按会话 cwd 解析，文本 utf8、JSON
   })
 })
 
-test("get_file：..、绝对路径、符号链接逃逸都被路径监狱挡住；目录/二进制/非 UTF-8 明确报码", async (t) => {
+test("get_file: blocks .., absolute, and symlink escapes; rejects directories, binary, and invalid UTF-8 with explicit codes", async (t) => {
   const dir = tempDir(t)
   const outside = path.join(os.tmpdir(), `pi-file-secret-${process.pid}-${Date.now()}.txt`)
   fs.writeFileSync(outside, "SECRET-SHOULD-NOT-LEAK", "utf8")
@@ -839,7 +839,7 @@ test("get_file：..、绝对路径、符号链接逃逸都被路径监狱挡住�
     const link = path.join(dir, "escape.txt")
     fs.symlinkSync(outside, link)
     await assert.rejects(b.executeCommand("get_file", { path: "escape.txt" }), (e) => e.code === "cwd_not_allowed")
-    // 指向 cwd 内部的符号链接不算逃逸
+    // Symlink staying inside cwd is allowed.
     const insideLink = path.join(dir, "inside-link.txt")
     fs.symlinkSync(path.join(dir, "sub", "ok.txt"), insideLink)
     const inside = await b.executeCommand("get_file", { path: "inside-link.txt" })
@@ -856,32 +856,33 @@ test("get_file：..、绝对路径、符号链接逃逸都被路径监狱挡住�
   await assert.rejects(b.executeCommand("get_file", { path: "a\0b" }), (e) => e.code === "bad_args")
 })
 
-test("get_file：超过 5MB 的文本截断并标 truncated，图片明确报 payload_too_large；UTF-8 边界不返回半个字符", async (t) => {
+test("get_file: truncates >5MB text cleanly on UTF-8 boundaries and rejects >5MB images with payload_too_large", async (t) => {
   const dir = tempDir(t)
   const b = bridgeAt(dir)
   const max = ext.FILE_MAX_BYTES
 
   fs.writeFileSync(path.join(dir, "big.txt"), Buffer.alloc(max + 1, 0x61))
   const big = await b.executeCommand("get_file", { path: "big.txt" })
-  assert.equal(big.size, max + 1, "size 是文件真实大小")
+  assert.equal(big.size, max + 1, "size reports actual file size")
   assert.equal(big.truncated, true)
   assert.equal(big.encoding, "utf8")
-  assert.equal(big.data.length, max, "文本只回前 5MB")
+  assert.equal(big.data.length, max, "text returns only the first 5MB")
   assert.equal(big.data, "a".repeat(max))
 
-  const boundary = Buffer.concat([Buffer.alloc(max - 1, 0x61), Buffer.from("你", "utf8")])
+  // Place a 3-byte UTF-8 character across the truncation boundary.
+  const boundary = Buffer.concat([Buffer.alloc(max - 1, 0x61), Buffer.from("\u4f60", "utf8")])
   fs.writeFileSync(path.join(dir, "boundary.txt"), boundary)
   const cut = await b.executeCommand("get_file", { path: "boundary.txt" })
   assert.equal(cut.truncated, true)
-  assert.equal(cut.data, "a".repeat(max - 1), "截断处半个汉字要裁掉，不能出现替换字符")
+  assert.equal(cut.data, "a".repeat(max - 1), "partial multi-byte character must be trimmed rather than emit replacement char")
 
   fs.writeFileSync(path.join(dir, "big.png"), Buffer.alloc(max + 1, 0x00))
   await assert.rejects(b.executeCommand("get_file", { path: "big.png" }), (e) => e.code === "payload_too_large")
 })
 
-/* ---- get_host_diag：形状、attach 判定、错误环、日志脱敏 ---- */
+/* ---- get_host_diag: shape, attach check, error ring, log redaction ---- */
 
-test("get_host_diag：字段齐全、attach 沿用窗口判定、错误环带 code、logTail 脱敏且只留 100 行", async (t) => {
+test("get_host_diag: returns full shape, attach verdict, error codes, and redacted 100-line logTail", async (t) => {
   const dir = tempDir(t, "pi-diag-")
   const attachFile = path.join(dir, "remote-attach.json")
   const previous = {
@@ -906,7 +907,7 @@ test("get_host_diag：字段齐全、attach 沿用窗口判定、错误环带 co
   process.env.PI_REMOTE_TOKEN = secret
   const b = new ext.Bridge()
   b.connected = true
-  b.authed = true;
+  b.authed = true
   b.roomId = "diag-room"
   const sent = []
   b.ws = { bufferedAmount: 0, send: (s) => sent.push(JSON.parse(s)), close() {} }
@@ -931,7 +932,7 @@ test("get_host_diag：字段齐全、attach 沿用窗口判定、错误环带 co
   assert.deepEqual(diag.seal.invalid, [])
   assert.equal(diag.seal.fault, null)
   assert.equal(diag.seal.failures, 0)
-  assert.equal(diag.tap.state, "off", "未装 tap 的桥如实报 off")
+  assert.equal(diag.tap.state, "off", "uninstalled tap reports off")
   assert.equal(diag.tap.captures, 0)
   assert.equal(diag.tap.open, 0)
   assert.equal(diag.attach.active, true)
@@ -939,45 +940,45 @@ test("get_host_diag：字段齐全、attach 沿用窗口判定、错误环带 co
   assert.equal(diag.attach.expiresAt, expiresAt)
   assert.ok(Array.isArray(diag.recentErrors))
   assert.ok(diag.recentErrors.length <= ext.DIAG_ERROR_MAX)
-  assert.ok(diag.recentErrors.some((e) => e.code === "unknown_command" && /未知命令/.test(e.message)))
+  assert.ok(diag.recentErrors.some((e) => e.code === "unknown_command" && /Unknown command/.test(e.message)))
   for (const e of diag.recentErrors) {
     assert.equal(typeof e.at, "number")
     assert.equal(typeof e.message, "string")
   }
   assert.ok(diag.logTail.length <= ext.LOG_TAIL_LINES)
-  assert.ok(diag.logTail.some((line) => /tail-marker-119/.test(line)), "尾部 100 行要包含最后写的那条")
+  assert.ok(diag.logTail.some((line) => /tail-marker-119/.test(line)), "tail 100 lines must include latest entry")
   const all = JSON.stringify(diag)
-  assert.equal(all.includes(secret), false, "日志/错误环里绝不能出现真实 token")
-  assert.equal(all.includes("another-secret-value"), false, "key=value 形态的密钥要打码")
+  assert.equal(all.includes(secret), false, "real token must never appear in logs or error ring")
+  assert.equal(all.includes("another-secret-value"), false, "key=value secret must be redacted")
   assert.match(diag.logTail.find((line) => /deviceToken=/.test(line)) || "", /deviceToken=\*\*\*/)
 
-  // 环形缓冲上限 20：超出后丢最旧的，保留最新的
+  // Ring buffer caps at 20: drops oldest and retains newest entries.
   for (let i = 0; i < 25; i++) ext.recordDiagError("ring-" + i)
   const ring = await b.executeCommand("get_host_diag", {})
   assert.equal(ring.recentErrors.length, ext.DIAG_ERROR_MAX)
   assert.equal(ring.recentErrors.at(-1).message, "ring-24")
   assert.equal(ring.recentErrors.some((e) => e.message === "ring-0"), false)
 
-  // 窗口文件不存在时 active=false，但仍返回固定形状
+  // Missing attach file reports active=false while keeping the fixed shape.
   process.env.PI_REMOTE_ATTACH_FILE = path.join(dir, "missing-attach.json")
   const absent = await b.executeCommand("get_host_diag", {})
   assert.equal(absent.attach.active, false)
   assert.equal("expiresAt" in absent.attach, false)
 })
 
-test("readPiVersion：从 pi 包 package.json 只读版本，不执行外部命令", (t) => {
+test("readPiVersion: reads version solely from pi package.json without spawning external commands", (t) => {
   const root = tempDir(t, "pi-pkg-")
   fs.mkdirSync(path.join(root, "dist", "bundle"), { recursive: true })
   fs.writeFileSync(path.join(root, "package.json"), JSON.stringify({ name: "@earendil-works/pi-coding-agent", version: "9.9.9" }))
   const cli = path.join(root, "dist", "bundle", "cli.js")
   fs.writeFileSync(cli, "")
   assert.equal(ext.readPiVersion(cli), "9.9.9")
-  // 同名包之外的 package.json 不认（真实环境里也可能另外找到 pi，断言不是伪造的 9.9.9）
+  // Ignores package.json belonging to unrelated packages (real env may resolve another pi, so check !== 9.9.9).
   fs.writeFileSync(path.join(root, "package.json"), JSON.stringify({ name: "not-pi", version: "1.0.0" }))
   assert.notEqual(ext.readPiVersion(cli), "9.9.9")
 })
 
-/* ---- get_image：按 entryId + blockIndex 从会话条目读原图（绕过投影 shrink） ---- */
+/* ---- get_image: read original image from session entry by entryId + blockIndex ---- */
 
 function imageBridge(entries) {
   const b = new ext.Bridge()
@@ -985,18 +986,18 @@ function imageBridge(entries) {
   return b
 }
 
-test("get_image：读原图绕过投影 shrink；文本块/越界/缺条目/坏参数明确报码", async () => {
+test("get_image: reads original image bypassing projection shrink; rejects text/out-of-bounds/missing/bad args", async () => {
   const original = "A".repeat(200 * 1024)
   const entries = {
-    e1: { id: "e1", type: "message", message: { role: "user", content: [{ type: "text", text: "看图" }, { type: "image", mimeType: "image/png", data: original }] } },
+    e1: { id: "e1", type: "message", message: { role: "user", content: [{ type: "text", text: "see image" }, { type: "image", mimeType: "image/png", data: original }] } },
     e2: { id: "e2", type: "custom_message", content: [{ type: "image", mimeType: "image/webp", data: "BBBB" }] },
-    e3: { id: "e3", type: "message", message: { role: "user", content: [{ type: "text", text: "没有图" }] } },
+    e3: { id: "e3", type: "message", message: { role: "user", content: [{ type: "text", text: "no image" }] } },
     e4: { id: "e4", type: "message", message: { role: "user", content: [{ type: "image", mimeType: "image/png", data: "" }] } },
-    e5: { id: "e5", type: "custom", content: "不是内容块数组" },
+    e5: { id: "e5", type: "custom", content: "not a content block array" },
   }
   const b = imageBridge(entries)
 
-  // get_entry 走投影：大图被换成占位；get_image 读同一活条目必须拿到完整原图
+  // get_entry projects big images to placeholders; get_image returns the full original from the live entry.
   const projected = await b.executeCommand("get_entry", { entryId: "e1" })
   assert.equal(projected.entry.message.content[1].data.length, 0)
   assert.equal(projected.entry.message.content[1].omitted, true)
@@ -1010,7 +1011,7 @@ test("get_image：读原图绕过投影 shrink；文本块/越界/缺条目/坏�
     compressed: false,
   })
 
-  // 字符串下标同样接受；custom_message 的 entry.content 也可寻址
+  // Numeric string index is accepted; custom_message entry.content is addressable.
   assert.equal((await b.executeCommand("get_image", { entryId: "e1", blockIndex: "1" })).data, original)
   assert.equal((await b.executeCommand("get_image", { entryId: "e2", blockIndex: 0 })).data, "BBBB")
 
@@ -1026,7 +1027,7 @@ test("get_image：读原图绕过投影 shrink；文本块/越界/缺条目/坏�
   await assert.rejects(b.executeCommand("get_image", { entryId: "e5", blockIndex: 0 }), (e) => e.code === "not_found")
 })
 
-test("get_image：超过单帧回图上限退化为 compressed 占位，不伪造原图数据", async () => {
+test("get_image: degrades to compressed placeholder above single-frame limit without fabricating data", async () => {
   const huge = "A".repeat(ext.IMAGE_RETURN_MAX_CHARS + 1)
   const entries = {
     big: { id: "big", type: "message", message: { role: "toolResult", content: [{ type: "image", mimeType: "image/jpeg", data: huge }] } },
@@ -1045,7 +1046,7 @@ test("get_image：超过单帧回图上限退化为 compressed 占位，不伪�
   })
 })
 
-test("get_image：getEntry 缺失时回退 byId，仍读不到就 not_found", async () => {
+test("get_image: falls back to byId when getEntry is missing; returns not_found if still absent", async () => {
   const b = new ext.Bridge()
   b.ctx = { sessionManager: { byId: { get: (id) => (id === "only-by-id" ? { id, type: "message", message: { content: [{ type: "image", mimeType: "image/gif", data: "R0lG" }] } } : null) } } }
   const out = await b.executeCommand("get_image", { entryId: "only-by-id", blockIndex: 0 })
@@ -1054,7 +1055,7 @@ test("get_image：getEntry 缺失时回退 byId，仍读不到就 not_found", as
   await assert.rejects(b.executeCommand("get_image", { entryId: "nope", blockIndex: 0 }), (e) => e.code === "not_found")
 })
 
-/* ---------------- 对话框观察 tap（O1） ---------------- */
+/* ---------------- Dialog observation tap (O1) ---------------- */
 
 function tapBridge() {
   const b = new ext.Bridge()
@@ -1080,73 +1081,73 @@ function tapBridge() {
   return { b, ui, frames, calls }
 }
 
-test("dialog tap：四种 dialog 原样透传 + dialog_open/close 成对发出", async () => {
+test("dialog tap: passes through all four dialog types and emits paired dialog_open/close", async () => {
   const { b, ui, frames, calls } = tapBridge()
   const originalSelect = ui.select
   b.installDialogTap()
   assert.equal(b.tapState, "ok")
-  assert.notEqual(ui.select, originalSelect, "方法已被 wrap")
+  assert.notEqual(ui.select, originalSelect, "method is wrapped")
 
-  const picked = await ui.select("选一个", ["甲", "乙"])
-  assert.equal(picked, "甲", "返回值与原方法一致（本机零感知）")
-  assert.deepEqual(calls[0], ["select", "选一个", ["甲", "乙"]], "原方法入参原样")
+  const picked = await ui.select("Pick one", ["Alpha", "Beta"])
+  assert.equal(picked, "Alpha", "return value matches original method")
+  assert.deepEqual(calls[0], ["select", "Pick one", ["Alpha", "Beta"]], "original args forwarded intact")
 
   const open = frames.find((f) => f.type === "dialog_open")
-  assert.ok(open, "dialog_open 已发")
+  assert.ok(open, "dialog_open emitted")
   assert.equal(open.kind, "select")
-  assert.equal(open.title, "选一个")
-  assert.deepEqual(open.options, ["甲", "乙"])
+  assert.equal(open.title, "Pick one")
+  assert.deepEqual(open.options, ["Alpha", "Beta"])
   assert.equal(typeof open.dialogId, "string")
   assert.equal(typeof open.startedAt, "number")
   const close = frames.find((f) => f.type === "dialog_close")
-  assert.ok(close, "落定后 dialog_close 已发")
+  assert.ok(close, "dialog_close emitted after settling")
   assert.equal(close.dialogId, open.dialogId)
   assert.equal(close.outcome, "resolved")
   assert.equal(b.tapOpenDialogs.size, 0)
 
-  await ui.confirm("标题", "正文")
+  await ui.confirm("Title", "Body")
   const confirmOpen = frames.filter((f) => f.type === "dialog_open").at(-1)
   assert.equal(confirmOpen.kind, "confirm")
-  assert.equal(confirmOpen.message, "正文")
-  await ui.input("标题", "提示语")
+  assert.equal(confirmOpen.message, "Body")
+  await ui.input("Title", "Placeholder")
   const inputOpen = frames.filter((f) => f.type === "dialog_open").at(-1)
   assert.equal(inputOpen.kind, "input")
-  assert.equal(inputOpen.placeholder, "提示语")
-  await ui.editor("标题", "预填")
+  assert.equal(inputOpen.placeholder, "Placeholder")
+  await ui.editor("Title", "Prefill")
   const editorOpen = frames.filter((f) => f.type === "dialog_open").at(-1)
   assert.equal(editorOpen.kind, "editor")
-  assert.equal(editorOpen.prefill, "预填")
+  assert.equal(editorOpen.prefill, "Prefill")
   b.uninstallDialogTap()
-  assert.equal(ui.select, originalSelect, "会话关闭还原原方法")
+  assert.equal(ui.select, originalSelect, "restores original method on uninstall")
 })
 
-test("dialog tap：截断口径走协议 limits（选项数/字数、标题）", async () => {
+test("dialog tap: truncates options and title per protocol limits", async () => {
   const { b, ui, frames } = tapBridge()
   b.installDialogTap()
-  const options = Array.from({ length: 25 }, (_, i) => `选项${i}-` + "长".repeat(100))
-  await ui.select("标".repeat(200), options, { timeout: 30000 })
+  const options = Array.from({ length: 25 }, (_, i) => `option-${i}-` + "x".repeat(100))
+  await ui.select("T".repeat(200), options, { timeout: 30000 })
   const open = frames.find((f) => f.type === "dialog_open")
   assert.equal(open.options.length, ext.PROTOCOL.limits.dialogOptionsMax)
   assert.ok(open.options.every((o) => o.length <= ext.PROTOCOL.limits.dialogOptionChars))
   assert.equal(open.optionsTotal, 25)
   assert.equal(open.title.length, ext.PROTOCOL.limits.dialogTitleMax)
-  assert.equal(open.timeout, 30000, "timeout 有限正数才带")
+  assert.equal(open.timeout, 30000, "positive finite timeout is forwarded")
   b.uninstallDialogTap()
 })
 
-test("dialog tap：notify 立帧、setStatus/setWidget 维护快照表", () => {
+test("dialog tap: emits notify frames and maintains status/widget snapshots", () => {
   const { b, ui, frames, calls } = tapBridge()
   b.installDialogTap()
-  ui.notify("部署完成", "warning")
+  ui.notify("Deploy complete", "warning")
   const notify = frames.find((f) => f.type === "ext_notify")
   assert.ok(notify)
-  assert.equal(notify.message, "部署完成")
+  assert.equal(notify.message, "Deploy complete")
   assert.equal(notify.level, "warning")
 
   frames.length = 0
-  b.notifyRemote("正文内容")
-  assert.equal(frames.some((f) => f.type === "ext_notify"), false, "远程消息 TUI 提示不镜像成网页 toast")
-  assert.ok(calls.some((call) => call[0] === "notify" && String(call[1]).startsWith("📱 远程消息")), "本机 TUI 仍提示")
+  b.notifyRemote("body text")
+  assert.equal(frames.some((f) => f.type === "ext_notify"), false, "remote-message TUI notice is not mirrored as web toast")
+  assert.ok(calls.some((call) => call[0] === "notify" && String(call[1]).startsWith("📱 Remote message:")), "local TUI still notifies")
 
   frames.length = 0
   ui.setStatus("branch", "main")
@@ -1155,69 +1156,69 @@ test("dialog tap：notify 立帧、setStatus/setWidget 维护快照表", () => {
   assert.deepEqual(status.tap, { state: "ok" })
   ui.setStatus("branch", undefined)
   status = frames.filter((f) => f.type === "ext_status").at(-1)
-  assert.deepEqual(status.statuses, {}, "空文本删 key")
+  assert.deepEqual(status.statuses, {}, "undefined clears key")
 
-  ui.setWidget("w1", ["第一行", "第二行"], { placement: "belowEditor" })
+  ui.setWidget("w1", ["line one", "line two"], { placement: "belowEditor" })
   status = frames.filter((f) => f.type === "ext_status").at(-1)
-  assert.deepEqual(status.widgets, [{ key: "w1", lines: ["第一行", "第二行"], placement: "belowEditor" }])
+  assert.deepEqual(status.widgets, [{ key: "w1", lines: ["line one", "line two"], placement: "belowEditor" }])
   ui.setWidget("w2", () => ({}))
   status = frames.filter((f) => f.type === "ext_status").at(-1)
-  assert.deepEqual(status.widgets.find((w) => w.key === "w2"), { key: "w2", factory: true }, "工厂形态只记事实")
+  assert.deepEqual(status.widgets.find((w) => w.key === "w2"), { key: "w2", factory: true }, "factory widget records fact only")
   ui.setWidget("w1", undefined)
   status = frames.filter((f) => f.type === "ext_status").at(-1)
-  assert.equal(status.widgets.some((w) => w.key === "w1"), false, "undefined 删 widget")
+  assert.equal(status.widgets.some((w) => w.key === "w1"), false, "undefined deletes widget")
   b.uninstallDialogTap()
 })
 
-test("dialog tap：自检——dialog 类 ui_prompt_start 连续两次未命中判失效，custom 不计", () => {
+test("dialog tap: self-check fails after 2 consecutive missed dialog ui_prompt_start signals; custom ignored", () => {
   const { b } = tapBridge()
   b.installDialogTap()
   assert.equal(b.tapState, "ok")
   b.noteUiPromptSignal({ type: "ui_prompt_start", kind: "custom" })
-  assert.equal(b.tapMissed, 0, "custom 不捕获是设计内，不计未命中")
+  assert.equal(b.tapMissed, 0, "custom is intentionally uncaptured and does not count as a miss")
   b.noteUiPromptSignal({ type: "ui_prompt_start", kind: "select" })
-  assert.equal(b.tapState, "ok", "一次未命中还不判死")
+  assert.equal(b.tapState, "ok", "single miss does not fail tap")
   b.noteUiPromptSignal({ type: "ui_prompt_start", kind: "select" })
-  assert.equal(b.tapState, "failed", "连续两次未命中 → 回退信号模式")
+  assert.equal(b.tapState, "failed", "two consecutive misses fall back to signal mode")
   b.uninstallDialogTap()
 })
 
-test("dialog tap：fail-open——捕获侧异常不影响原方法；无 UI 不装", async () => {
+test("dialog tap: fail-open when observer throws; skips installation without UI", async () => {
   const { b, ui } = tapBridge()
   b.installDialogTap()
-  b.emitEvent = () => { throw new Error("发送通道炸了") }
-  const picked = await ui.select("选一个", ["甲"])
-  assert.equal(picked, "甲", "emitEvent 抛错也被吞，原方法照常")
+  b.emitEvent = () => { throw new Error("emit channel exploded") }
+  const picked = await ui.select("Pick one", ["Alpha"])
+  assert.equal(picked, "Alpha", "emitEvent throw is swallowed; original method succeeds")
   b.uninstallDialogTap()
 
   const headless = new ext.Bridge()
   headless.roomId = "r"
   headless.ctx = { hasUI: false, ui: { select: async () => "x" } }
   headless.installDialogTap()
-  assert.equal(headless.tapState, "off", "无 UI 环境不装 tap")
+  assert.equal(headless.tapState, "off", "no tap installed when hasUI=false")
 })
 
-test("dialog tap：纯函数 buildDialogOpen / capDialogOptions", () => {
-  const ev = ext.buildDialogOpen("select", ["题", ["a", "b"], { timeout: 5000 }], "dlg-1", 123)
-  assert.deepEqual(ev, { type: "dialog_open", dialogId: "dlg-1", kind: "select", startedAt: 123, title: "题", timeout: 5000, options: ["a", "b"] })
-  const bad = ext.buildDialogOpen("confirm", ["题", "文", { timeout: -1 }], "dlg-2", 5)
-  assert.equal("timeout" in bad, false, "非正 timeout 不带")
-  const capped = ext.capDialogOptions("不是数组")
+test("dialog tap: pure buildDialogOpen / capDialogOptions helpers", () => {
+  const ev = ext.buildDialogOpen("select", ["Title", ["a", "b"], { timeout: 5000 }], "dlg-1", 123)
+  assert.deepEqual(ev, { type: "dialog_open", dialogId: "dlg-1", kind: "select", startedAt: 123, title: "Title", timeout: 5000, options: ["a", "b"] })
+  const bad = ext.buildDialogOpen("confirm", ["Title", "Body", { timeout: -1 }], "dlg-2", 5)
+  assert.equal("timeout" in bad, false, "non-positive timeout is omitted")
+  const capped = ext.capDialogOptions("not an array")
   assert.deepEqual(capped, { options: [] })
   // Approval-gate select: the full command after the prompt's newline is
   // split into message; the title keeps only the question line.
-  const gate = ext.buildDialogOpen("select", ["允许执行 bash？ rm -rf build\nrm -rf build\nnpm run build", ["允许一次", "本会话都允许", "拒绝"]], "dlg-3", 7)
-  assert.equal(gate.title, "允许执行 bash？ rm -rf build")
+  const gate = ext.buildDialogOpen("select", ["Allow bash? rm -rf build\nrm -rf build\nnpm run build", ["Allow once", "Allow for this session", "Deny"]], "dlg-3", 7)
+  assert.equal(gate.title, "Allow bash? rm -rf build")
   assert.equal(gate.message, "rm -rf build\nnpm run build")
   // A non-approval select with a newline in its prompt is NOT split.
-  const plain = ext.buildDialogOpen("select", ["第一行\n第二行", ["a", "b"]], "dlg-4", 8)
-  assert.equal(plain.title, "第一行\n第二行")
+  const plain = ext.buildDialogOpen("select", ["line 1\nline 2", ["a", "b"]], "dlg-4", 8)
+  assert.equal(plain.title, "line 1\nline 2")
   assert.equal("message" in plain, false)
 })
 
-/* ---------------- 对话框应答接管（O2） ---------------- */
+/* ---------------- Dialog answer takeover (O2) ---------------- */
 
-/** O2 脚手架：tapBridge + 收集桥→relay 的 send 帧（应答回执走这条路）。 */
+/** O2 helper: tapBridge + collector for bridge->relay send frames (answer receipts travel here). */
 function o2Bridge() {
   const ctx = tapBridge()
   const sent = []
@@ -1241,44 +1242,44 @@ function lastResult(sent) {
   return sent.filter((f) => f.type === "dialog_answer_result").at(-1)
 }
 
-test("O2 接管：门控任一不满足 → 原样透传本机弹窗（开关关 / 无 viewer / tap 失效）", async () => {
-  // 开关显式关（默认开，用户可在设置关闭或以 PI_REMOTE_DIALOG_REMOTE_ANSWER=0 退出）
+test("O2 takeover: passes through to local dialog when any gate is off (switch / no viewer / failed tap)", async () => {
+  // Switch explicitly off (defaults on; users opt out via settings or PI_REMOTE_DIALOG_REMOTE_ANSWER=0).
   {
     const { b, ui, calls } = o2Bridge()
     b.installDialogTap()
     await b.handle({ type: "dialog_answer_switch", enabled: false })
     await b.handle({ type: "dialog_gate", hasViewers: true })
-    assert.equal(await ui.confirm("题", "文"), true)
-    assert.equal(calls.length, 1, "开关关：原方法被调用（本机弹窗）")
+    assert.equal(await ui.confirm("Title", "Body"), true)
+    assert.equal(calls.length, 1, "switch off invokes local dialog")
     b.uninstallDialogTap()
   }
-  // 开关开但无 viewer 在线
+  // Switch on, no viewer connected.
   {
     const { b, ui, calls } = o2Bridge()
     b.installDialogTap()
     await b.handle({ type: "dialog_answer_switch", enabled: true })
-    assert.equal(await ui.confirm("题", "文"), true)
-    assert.equal(calls.length, 1, "无 viewer：自动透传")
+    assert.equal(await ui.confirm("Title", "Body"), true)
+    assert.equal(calls.length, 1, "no viewers passes through automatically")
     b.uninstallDialogTap()
   }
-  // 门控全开但 tap 自检已判失效
+  // Gates on, tap self-check failed.
   {
     const { b, ui, calls } = o2Bridge()
     await armTakeover(b)
     b.tapState = "failed"
-    assert.equal(await ui.confirm("题", "文"), true)
-    assert.equal(calls.length, 1, "tap 失效：整体退回透传")
+    assert.equal(await ui.confirm("Title", "Body"), true)
+    assert.equal(calls.length, 1, "failed tap falls back to local dialog")
     b.uninstallDialogTap()
   }
 })
 
-test("O2 接管：confirm 远程 Allow → true；open 带 answerable，本机原方法零调用", async () => {
+test("O2 takeover: remote Allow on confirm resolves true, sets answerable, and skips local call", async () => {
   const { b, ui, frames, calls, sent } = o2Bridge()
   await armTakeover(b)
-  const p = ui.confirm("继续吗", "正文")
-  assert.equal(calls.length, 0, "接管时本机不弹窗")
+  const p = ui.confirm("Continue?", "Details")
+  assert.equal(calls.length, 0, "no local popup while taken over")
   const open = lastOpen(frames)
-  assert.equal(open.answerable, true, "dialog_open 带 answerable:true（通知文案分段靠它）")
+  assert.equal(open.answerable, true, "dialog_open carries answerable:true")
   await b.handle({ type: "dialog_answer", room: "r", dialogId: open.dialogId, action: "allow", aid: "a1" })
   assert.equal(await p, true)
   assert.deepEqual(lastResult(sent), { type: "dialog_answer_result", aid: "a1", dialogId: open.dialogId, ok: true })
@@ -1288,68 +1289,68 @@ test("O2 接管：confirm 远程 Allow → true；open 带 answerable，本机�
   b.uninstallDialogTap()
 })
 
-test("O2 接管：Deny 带理由 → resolve 取消值，理由只进 close 广播、绝不进 resolve 值", async () => {
+test("O2 takeover: Deny with note resolves cancel value; note goes only in close broadcast", async () => {
   const { b, ui, frames } = o2Bridge()
   await armTakeover(b)
-  const p = ui.confirm("删库吗", "不可恢复")
+  const p = ui.confirm("Drop database?", "Irreversible")
   const open = lastOpen(frames)
-  await b.handle({ type: "dialog_answer", room: "r", dialogId: open.dialogId, action: "deny", note: "先备份再说", aid: "a1" })
+  await b.handle({ type: "dialog_answer", room: "r", dialogId: open.dialogId, action: "deny", note: "Back up first", aid: "a1" })
   const value = await p
-  assert.equal(value, false, "confirm 取消语义 = false")
-  assert.equal(typeof value, "boolean", "resolve 值里没有理由的容身处")
+  assert.equal(value, false, "confirm cancel value = false")
+  assert.equal(typeof value, "boolean", "note never enters the resolved value")
   const close = lastClose(frames)
   assert.equal(close.reason, "denied")
-  assert.equal(close.note, "先备份再说", "理由随 close 广播给各端呈现")
+  assert.equal(close.note, "Back up first", "note broadcasts with close event")
   b.uninstallDialogTap()
 })
 
-test("O2 接管：select/input/editor 提交按原语义 resolve；非法选项回 bad_args 且 dialog 仍可答", async () => {
+test("O2 takeover: select/input/editor resolve with native semantics; invalid option returns bad_args keeping dialog open", async () => {
   const { b, ui, frames, sent } = o2Bridge()
   await armTakeover(b)
 
-  const pSel = ui.select("选一个", ["甲", "乙"])
+  const pSel = ui.select("Pick one", ["Alpha", "Beta"])
   const selOpen = lastOpen(frames)
-  await b.handle({ type: "dialog_answer", room: "r", dialogId: selOpen.dialogId, action: "submit", value: "丙", aid: "a1" })
-  assert.deepEqual(lastResult(sent), { type: "dialog_answer_result", aid: "a1", dialogId: selOpen.dialogId, ok: false, code: "bad_args" }, "不在原选项内的值不合法")
-  await b.handle({ type: "dialog_answer", room: "r", dialogId: selOpen.dialogId, action: "submit", value: "乙", aid: "a2" })
-  assert.equal(await pSel, "乙", "select 提交 resolve 为选项原文")
+  await b.handle({ type: "dialog_answer", room: "r", dialogId: selOpen.dialogId, action: "submit", value: "Gamma", aid: "a1" })
+  assert.deepEqual(lastResult(sent), { type: "dialog_answer_result", aid: "a1", dialogId: selOpen.dialogId, ok: false, code: "bad_args" }, "value outside options is rejected")
+  await b.handle({ type: "dialog_answer", room: "r", dialogId: selOpen.dialogId, action: "submit", value: "Beta", aid: "a2" })
+  assert.equal(await pSel, "Beta", "select resolves verbatim option text")
 
-  const pIn = ui.input("名字", "提示")
+  const pIn = ui.input("Name", "Hint")
   const inOpen = lastOpen(frames)
-  await b.handle({ type: "dialog_answer", room: "r", dialogId: inOpen.dialogId, action: "submit", value: "小明", aid: "a3" })
-  assert.equal(await pIn, "小明")
+  await b.handle({ type: "dialog_answer", room: "r", dialogId: inOpen.dialogId, action: "submit", value: "Alice", aid: "a3" })
+  assert.equal(await pIn, "Alice")
 
-  const pEd = ui.editor("改文案", "原文")
+  const pEd = ui.editor("Edit text", "Original")
   const edOpen = lastOpen(frames)
   await b.handle({ type: "dialog_answer", room: "r", dialogId: edOpen.dialogId, action: "deny", aid: "a4" })
-  assert.equal(await pEd, undefined, "editor 取消语义 = undefined")
+  assert.equal(await pEd, undefined, "editor cancel value = undefined")
   b.uninstallDialogTap()
 })
 
-test("O2 接管：双端同答先到为准，第二答回 dialog_gone；未知 id 同样 gone", async () => {
+test("O2 takeover: first answer wins; duplicate and unknown dialogIds return dialog_gone", async () => {
   const { b, ui, frames, sent } = o2Bridge()
   await armTakeover(b)
-  const p = ui.confirm("题", "文")
+  const p = ui.confirm("Title", "Body")
   const open = lastOpen(frames)
   await b.handle({ type: "dialog_answer", room: "r", dialogId: open.dialogId, action: "allow", aid: "first" })
   assert.equal(await p, true)
   await b.handle({ type: "dialog_answer", room: "r", dialogId: open.dialogId, action: "deny", aid: "second" })
-  assert.deepEqual(lastResult(sent), { type: "dialog_answer_result", aid: "second", dialogId: open.dialogId, ok: false, code: "dialog_gone" }, "迟到答案回 gone")
+  assert.deepEqual(lastResult(sent), { type: "dialog_answer_result", aid: "second", dialogId: open.dialogId, ok: false, code: "dialog_gone" }, "late answer returns gone")
   await b.handle({ type: "dialog_answer", room: "r", dialogId: "dlg-nope", action: "allow", aid: "third" })
   assert.equal(lastResult(sent).code, "dialog_gone")
   b.uninstallDialogTap()
 })
 
-test("O2 接管：无自带 timeout → 桥侧兜底超时按取消 resolve + close reason timeout（短值注入）", async () => {
+test("O2 takeover: fallback bridge timeout cancels and closes with reason=timeout", async () => {
   const { b, ui, frames } = o2Bridge()
   await armTakeover(b)
   const saved = ext.PROTOCOL.limits.dialogAnswerTimeoutMs
   ext.PROTOCOL.limits.dialogAnswerTimeoutMs = 30
   try {
-    const p = ui.confirm("题", "文")
+    const p = ui.confirm("Title", "Body")
     const open = lastOpen(frames)
-    assert.equal(open.timeout, 30, "open 帧 timeout 取桥侧有效时限，前端倒计时同源")
-    assert.equal(await p, false, "超时按取消 resolve")
+    assert.equal(open.timeout, 30, "open timeout mirrors effective bridge limit")
+    assert.equal(await p, false, "timeout resolves as cancel")
     assert.equal(lastClose(frames).reason, "timeout")
   } finally {
     ext.PROTOCOL.limits.dialogAnswerTimeoutMs = saved
@@ -1357,91 +1358,91 @@ test("O2 接管：无自带 timeout → 桥侧兜底超时按取消 resolve + cl
   b.uninstallDialogTap()
 })
 
-test("O2 接管：opts.timeout 优先于桥侧兜底；abort 立即按取消落定、其后答案作废", async () => {
+test("O2 takeover: opts.timeout overrides fallback; abort cancels immediately and invalidates late answers", async () => {
   const { b, ui, frames, sent } = o2Bridge()
   await armTakeover(b)
   const ac = new AbortController()
-  const p = ui.confirm("题", "文", { timeout: 60000, signal: ac.signal })
+  const p = ui.confirm("Title", "Body", { timeout: 60000, signal: ac.signal })
   const open = lastOpen(frames)
-  assert.equal(open.timeout, 60000, "宿主 timeout 原样透出")
+  assert.equal(open.timeout, 60000, "host timeout forwarded intact")
   ac.abort()
   assert.equal(await p, false)
   assert.equal(lastClose(frames).reason, "aborted")
   await b.handle({ type: "dialog_answer", room: "r", dialogId: open.dialogId, action: "allow", aid: "late" })
-  assert.equal(lastResult(sent).code, "dialog_gone", "abort 后答案作废")
+  assert.equal(lastResult(sent).code, "dialog_gone", "answer after abort is rejected")
   b.uninstallDialogTap()
 })
 
-test("O2 接管：嵌套 dialog 按调用顺序排队，前一个落定后才点亮下一个", async () => {
+test("O2 takeover: nested dialogs queue in order and illuminate the next after settling", async () => {
   const { b, ui, frames, sent } = o2Bridge()
   await armTakeover(b)
-  const p1 = ui.confirm("第一", "文")
-  const p2 = ui.confirm("第二", "文")
+  const p1 = ui.confirm("First", "Body")
+  const p2 = ui.confirm("Second", "Body")
   const opens = frames.filter((f) => f.type === "dialog_open")
-  assert.equal(opens.length, 1, "同一时刻只点亮一个可答 dialog")
-  // 排队中的 dialog 还答不了（未点亮）：回 gone
+  assert.equal(opens.length, 1, "only one answerable dialog is open at a time")
+  // Queued dialog cannot be answered yet.
   await b.handle({ type: "dialog_answer", room: "r", dialogId: "whatever", action: "allow", aid: "q0" })
   assert.equal(lastResult(sent).code, "dialog_gone")
   await b.handle({ type: "dialog_answer", room: "r", dialogId: opens[0].dialogId, action: "allow", aid: "q1" })
   assert.equal(await p1, true)
   const opens2 = frames.filter((f) => f.type === "dialog_open")
-  assert.equal(opens2.length, 2, "前一个落定后第二个按序点亮")
+  assert.equal(opens2.length, 2, "second dialog opens once the first settles")
   await b.handle({ type: "dialog_answer", room: "r", dialogId: opens2[1].dialogId, action: "deny", aid: "q2" })
   assert.equal(await p2, false)
   b.uninstallDialogTap()
 })
 
-test("O2 接管：连接断开（socketGone）→ 持留 dialog 交回本机弹窗，不卡死", async () => {
+test("O2 takeover: socketGone hands held dialog back to local UI without hanging", async () => {
   const { b, ui, frames, calls } = o2Bridge()
   await armTakeover(b)
-  const p = ui.confirm("题", "文")
-  assert.equal(calls.length, 0, "断开前仍在接管")
+  const p = ui.confirm("Title", "Body")
+  assert.equal(calls.length, 0, "still taken over before disconnect")
   assert.equal(lastOpen(frames).answerable, true)
   b.socketGone()
-  assert.equal(await p, true, "落回本机弹窗、由原方法 resolve（假 ui 返回 true）")
-  assert.equal(calls.length, 1, "原方法被调用")
+  assert.equal(await p, true, "falls back to local UI and resolves via original method")
+  assert.equal(calls.length, 1, "original method invoked")
   const observeOpen = frames.filter((f) => f.type === "dialog_open").at(-1)
-  assert.equal(observeOpen.answerable, undefined, "交回本机走观察形态 open（无 answerable）")
+  assert.equal(observeOpen.answerable, undefined, "handback emits observation-only open")
   assert.equal(lastClose(frames).outcome, "resolved")
   b.uninstallDialogTap()
 })
 
-test("O2 接管：会话关闭（uninstall）→ 持留 dialog 按取消落定，不留挂起 promise", async () => {
+test("O2 takeover: uninstall resolves held dialog as cancel with no hanging promise", async () => {
   const { b, ui } = o2Bridge()
   await armTakeover(b)
-  const p = ui.confirm("题", "文")
+  const p = ui.confirm("Title", "Body")
   b.uninstallDialogTap()
-  assert.equal(await p, false, "拆卸时按取消 resolve")
+  assert.equal(await p, false, "uninstall resolves as cancel")
 })
 
-test("O2 接管：viewer 全离场（dialog_gate 翻假）→ 持留 dialog 立即交回本机，不等超时（发现 A-1）", async () => {
+test("O2 takeover: dialog_gate false hands held dialog back to local UI immediately (finding A-1)", async () => {
   const { b, ui, frames, calls } = o2Bridge()
   await armTakeover(b)
-  const p = ui.confirm("题", "文")
-  assert.equal(calls.length, 0, "接管中：本机未弹窗")
+  const p = ui.confirm("Title", "Body")
+  assert.equal(calls.length, 0, "no local popup while taken over")
   await b.handle({ type: "dialog_gate", hasViewers: false })
-  assert.equal(calls.length, 1, "门控翻假当场调起原方法交回本机")
-  assert.equal(await p, true, "由本机原方法 resolve，不等桥侧超时")
-  assert.equal(lastOpen(frames).answerable, undefined, "交回走观察形态 open（无 answerable）")
+  assert.equal(calls.length, 1, "hands back immediately when viewers leave")
+  assert.equal(await p, true, "resolved by local UI without waiting for bridge timeout")
+  assert.equal(lastOpen(frames).answerable, undefined, "handback emits observation-only open")
   assert.equal(lastClose(frames).outcome, "resolved")
-  // 门控已假：后续 dialog 直接透传本机
-  assert.equal(await ui.confirm("题二", "文"), true)
-  assert.equal(calls.length, 2, "门控假后新 dialog 原样透传")
+  // Subsequent dialogs pass through directly while gate is false.
+  assert.equal(await ui.confirm("Title 2", "Body"), true)
+  assert.equal(calls.length, 2, "subsequent dialog passes through")
   b.uninstallDialogTap()
 })
 
-test("O2 接管：开关关闭（dialog_answer_switch）→ 持留 dialog 立即交回本机，不等超时（发现 A-1）", async () => {
+test("O2 takeover: dialog_answer_switch false hands held dialog back immediately (finding A-1)", async () => {
   const { b, ui, calls } = o2Bridge()
   await armTakeover(b)
-  const p = ui.confirm("题", "文")
-  assert.equal(calls.length, 0, "接管中：本机未弹窗")
+  const p = ui.confirm("Title", "Body")
+  assert.equal(calls.length, 0, "no local popup while taken over")
   await b.handle({ type: "dialog_answer_switch", enabled: false })
-  assert.equal(calls.length, 1, "关开关当场调起原方法交回本机")
-  assert.equal(await p, true, "由本机原方法 resolve，不等桥侧超时")
+  assert.equal(calls.length, 1, "hands back immediately when switch turns off")
+  assert.equal(await p, true, "resolved by local UI without waiting for bridge timeout")
   b.uninstallDialogTap()
 })
 
-/** 本机 dialog 可控落定的脚手架：confirm 原方法返回手动 resolve 的 promise（装 tap 前替换）。 */
+/** Helper whose original confirm returns manually resolvable promises (installed before tap). */
 function deferredConfirmBridge() {
   const ctx = o2Bridge()
   const resolvers = []
@@ -1452,52 +1453,52 @@ function deferredConfirmBridge() {
   return { ...ctx, resolvers }
 }
 
-test("O2 交回本机：多个持留 dialog 串行调起，前一个落定才起下一个（发现 A-4）", async () => {
+test("O2 handback: multiple held dialogs invoke local UI serially (finding A-4)", async () => {
   const { b, ui, calls, resolvers } = deferredConfirmBridge()
   await armTakeover(b)
-  const p1 = ui.confirm("第一", "文")
-  const p2 = ui.confirm("第二", "文")
-  assert.equal(calls.length, 0, "接管中两个都未调原方法")
+  const p1 = ui.confirm("First", "Body")
+  const p2 = ui.confirm("Second", "Body")
+  assert.equal(calls.length, 0, "neither invoked locally while taken over")
   b.socketGone()
-  assert.equal(calls.length, 1, "交回串行：同 tick 只调起第一个原方法，不并发弹窗")
+  assert.equal(calls.length, 1, "only first local dialog opens on handback tick")
   resolvers[0](true)
   assert.equal(await p1, true)
   await new Promise((r) => setImmediate(r))
-  assert.equal(calls.length, 2, "第一个在本机落定后才调起第二个")
+  assert.equal(calls.length, 2, "second opens only after first settles locally")
   resolvers[1](false)
   assert.equal(await p2, false)
   b.uninstallDialogTap()
 })
 
-test("O2 断线交回：重连 sync 后重发观察形态 open（startedAt 沿用原值），本机落定后不再重发（发现 A-5）", async () => {
+test("O2 disconnect handback: reconnect re-emits observation open keeping startedAt; stops after settle (finding A-5)", async () => {
   const { b, ui, frames, calls, resolvers } = deferredConfirmBridge()
   await armTakeover(b)
-  const p = ui.confirm("题", "文")
+  const p = ui.confirm("Title", "Body")
   const held = lastOpen(frames)
   assert.equal(held.answerable, true)
   b.socketGone()
-  assert.equal(calls.length, 1, "断线已交回本机、原方法挂起待本机处理")
-  // 桥重连：room_registered → sync 完成后应重发该 dialog 的观察形态 open
+  assert.equal(calls.length, 1, "handed back to local UI and awaiting local resolution")
+  // On reconnect room_registered -> sync re-emits observation-only open.
   frames.length = 0
   await b.handle({ type: "room_registered", room: "r", msgCount: 0 })
   const resent = frames.filter((f) => f.type === "dialog_open")
-  assert.equal(resent.length, 1, "重连后恰重发一条 open")
-  assert.equal(resent[0].dialogId, held.dialogId, "同一 dialogId（relay 按 id 回槽）")
-  assert.equal(resent[0].startedAt, held.startedAt, "startedAt 沿用原值，时限不重算")
-  assert.equal(resent[0].answerable, undefined, "观察形态：无 answerable")
-  // 本机落定 → close 成对发出、登记销账；再重连不重发幽灵卡
+  assert.equal(resent.length, 1, "exactly one open re-emitted after reconnect")
+  assert.equal(resent[0].dialogId, held.dialogId, "keeps same dialogId")
+  assert.equal(resent[0].startedAt, held.startedAt, "preserves original startedAt")
+  assert.equal(resent[0].answerable, undefined, "observation-only open omits answerable")
+  // Once settled locally, close fires and future reconnects do not re-emit a ghost card.
   resolvers[0](true)
   assert.equal(await p, true)
   assert.equal(lastClose(frames).dialogId, held.dialogId)
   frames.length = 0
   await b.handle({ type: "room_registered", room: "r", msgCount: 0 })
-  assert.equal(frames.filter((f) => f.type === "dialog_open").length, 0, "已落定的 dialog 不再重发")
+  assert.equal(frames.filter((f) => f.type === "dialog_open").length, 0, "settled dialog is not re-emitted")
   b.uninstallDialogTap()
 })
 
-/* ---- 第三轮审查修复的回归用例：帧兜底 / 鉴权截止 / 命令串行 ---- */
+/* ---- Round 3 review regressions: frame guard / auth deadline / command serialization ---- */
 
-test("帧处理顶层兜底：handle 同步抛错或异步拒绝都只丢该帧，不冒泡、后续帧照常处理", () => {
+test("top-level frame guard: sync throw or async rejection from handle only drops that frame", () => {
   const RealWS = globalThis.WebSocket
   const instances = []
   globalThis.WebSocket = class {
@@ -1511,21 +1512,21 @@ test("帧处理顶层兜底：handle 同步抛错或异步拒绝都只丢该帧�
     b.connect()
     const ws = instances[0]
     ws.onopen()
-    assert.ok(b.authTimer, "onopen 后鉴权截止已挂上")
+    assert.ok(b.authTimer, "auth deadline armed on open")
     const origHandle = b.handle.bind(b)
     let calls = 0
     b.handle = (msg) => {
       calls += 1
-      if (msg.type === "boom") throw new Error("畸形帧炸了")
-      if (msg.type === "boom_async") return Promise.reject(new Error("异步处理炸了"))
+      if (msg.type === "boom") throw new Error("malformed frame exploded")
+      if (msg.type === "boom_async") return Promise.reject(new Error("async handler exploded"))
       return origHandle(msg)
     }
-    assert.doesNotThrow(() => ws.onmessage({ data: JSON.stringify({ type: "boom" }) }), "同步异常不能冒泡进 ws 事件分发")
-    assert.doesNotThrow(() => ws.onmessage({ data: JSON.stringify({ type: "boom_async" }) }), "异步拒绝也要被兜住（未处理拒绝会让本测试进程失败）")
+    assert.doesNotThrow(() => ws.onmessage({ data: JSON.stringify({ type: "boom" }) }), "sync error must not bubble out of onmessage")
+    assert.doesNotThrow(() => ws.onmessage({ data: JSON.stringify({ type: "boom_async" }) }), "async rejection must also be caught")
     ws.onmessage({ data: JSON.stringify({ type: "auth_result", ok: true, proto: 4, caps: ["sync.v3"] }) })
     assert.equal(calls, 3)
-    assert.equal(b.authed, true, "炸帧之后正常帧照常处理")
-    assert.equal(b.authTimer, null, "鉴权成功后截止定时器已清")
+    assert.equal(b.authed, true, "subsequent valid frame processes normally")
+    assert.equal(b.authTimer, null, "auth deadline cleared after successful auth")
     b.closing = true
     b.clearTimers()
   } finally {
@@ -1533,7 +1534,7 @@ test("帧处理顶层兜底：handle 同步抛错或异步拒绝都只丢该帧�
   }
 })
 
-test("鉴权截止：relay 不回 auth_result 时关连接并走既有重连，不再永久挂住", (t) => {
+test("auth deadline: closes socket and schedules reconnect when relay never replies auth_result", (t) => {
   const RealWS = globalThis.WebSocket
   const instances = []
   globalThis.WebSocket = class {
@@ -1548,17 +1549,17 @@ test("鉴权截止：relay 不回 auth_result 时关连接并走既有重连，�
     b.connect()
     const ws = instances[0]
     ws.onopen()
-    assert.ok(b.authTimer, "onopen 后鉴权截止已挂上")
+    assert.ok(b.authTimer, "auth deadline armed on open")
     t.mock.timers.tick(14999)
-    assert.equal(ws.closed, false, "截止前不能误关")
+    assert.equal(ws.closed, false, "must not close before deadline")
     t.mock.timers.tick(1)
-    assert.equal(ws.closed, true, "15 秒未收到鉴权结果应关掉这条 socket")
+    assert.equal(ws.closed, true, "closes socket after 15s without auth_result")
     assert.equal(b.authTimer, null)
-    assert.equal(b.ws, null, "onclose 已接管收尾（socketGone）")
+    assert.equal(b.ws, null, "onclose cleaned up via socketGone")
     assert.equal(b.connected, false)
-    assert.ok(b.reconnectTimer, "已按既有退避安排重连")
+    assert.ok(b.reconnectTimer, "reconnect scheduled with backoff")
     t.mock.timers.tick(1000)
-    assert.equal(instances.length, 2, "退避到点后真的建了新连接")
+    assert.equal(instances.length, 2, "opens a new socket when backoff expires")
     b.closing = true
     b.ws = null
     b.clearTimers()
@@ -1568,12 +1569,12 @@ test("鉴权截止：relay 不回 auth_result 时关连接并走既有重连，�
   }
 })
 
-test("命令超时只超时回包：串行队列等底层命令真正结束才放行下一条，且结果只回一次", async () => {
+test("command timeout replies once while serial queue waits for underlying command to settle", async () => {
   const b = new ext.Bridge()
   const sent = []
   b.ws = { bufferedAmount: 0, send(s) { sent.push(JSON.parse(s)) } }
   b.connected = true
-  b.authed = true;
+  b.authed = true
   b.roomId = "A"
   const calls = []
   let releaseFirst
@@ -1583,34 +1584,34 @@ test("命令超时只超时回包：串行队列等底层命令真正结束才�
     if (command === "slow") await firstGate
     return { ok: true }
   }
-  // 第一条预算 1000ms（timeoutMs 2500 − 1500），但本体被 gate 挂住迟迟不结束
+  // First command budget is 1000ms (timeoutMs 2500 - 1500), held open by gate.
   b.runCommand({ id: "1", room: "A", command: "slow", args: {}, timeoutMs: 2500 })
   b.runCommand({ id: "2", room: "A", command: "set_session_name", args: { name: "x" }, timeoutMs: 30000 })
   const results = (id) => sent.filter((m) => m.type === "command_result" && m.id === id)
   const deadline = Date.now() + 3000
   while (!results("1").length && Date.now() < deadline) await new Promise((r) => setTimeout(r, 10))
   const r1 = results("1")[0]
-  assert.ok(r1, "第一条应已超时回包")
+  assert.ok(r1, "first command should have timed out")
   assert.equal(r1.ok, false)
   assert.equal(r1.code, "timeout")
   await new Promise((r) => setTimeout(r, 50))
-  assert.deepEqual(calls, ["slow"], "第一条本体未结束前，第二条绝不能开始执行")
+  assert.deepEqual(calls, ["slow"], "second command must not run before first settles")
   releaseFirst()
   const deadline2 = Date.now() + 2000
   while (!results("2").length && Date.now() < deadline2) await new Promise((r) => setTimeout(r, 10))
-  assert.deepEqual(calls, ["slow", "set_session_name"], "本体结束后队列才放行第二条")
+  assert.deepEqual(calls, ["slow", "set_session_name"], "second command runs after first settles")
   assert.equal(results("2")[0].ok, true)
   await new Promise((r) => setTimeout(r, 50))
-  assert.equal(results("1").length, 1, "本体迟到 settle 不能给第一条补发第二次结果")
+  assert.equal(results("1").length, 1, "late settle must not emit a duplicate result for first command")
   b.clearTimers()
 })
 
-test("排队超时语义不变：轮到执行时已过截止的命令不执行、回 queue_timeout", async () => {
+test("queue timeout semantics: command past deadline when dequeued is skipped with queue_timeout", async () => {
   const b = new ext.Bridge()
   const sent = []
   b.ws = { bufferedAmount: 0, send(s) { sent.push(JSON.parse(s)) } }
   b.connected = true
-  b.authed = true;
+  b.authed = true
   b.roomId = "A"
   const calls = []
   let releaseFirst
@@ -1622,144 +1623,144 @@ test("排队超时语义不变：轮到执行时已过截止的命令不执行�
   }
   b.runCommand({ id: "1", room: "A", command: "slow", args: {}, timeoutMs: 30000 })
   b.runCommand({ id: "2", room: "A", command: "set_session_name", args: { name: "x" }, timeoutMs: 2500 })
-  // 第二条的截止（约 1000ms）先于第一条本体结束到来
+  // Second command deadline (~1000ms) expires before first completes.
   await new Promise((r) => setTimeout(r, 1150))
   releaseFirst()
   const results = (id) => sent.filter((m) => m.type === "command_result" && m.id === id)
   const deadline = Date.now() + 2000
   while (!results("2").length && Date.now() < deadline) await new Promise((r) => setTimeout(r, 10))
-  assert.equal(results("1")[0].ok, true, "第一条放行后正常完成")
+  assert.equal(results("1")[0].ok, true, "first command completes normally")
   const r2 = results("2")[0]
-  assert.ok(r2, "第二条应有回包")
+  assert.ok(r2, "second command emits reply")
   assert.equal(r2.ok, false)
   assert.equal(r2.code, "queue_timeout")
-  assert.deepEqual(calls, ["slow"], "过截止的命令不能被执行")
+  assert.deepEqual(calls, ["slow"], "expired queued command must not execute")
   b.clearTimers()
 })
 
-/* ---------------- G1 ask_user 工具（design-ask-cards.md §3） ---------------- */
+/* ---------------- G1 ask_user tool (design-ask-cards.md §3) ---------------- */
 
 function askUi(behavior = {}) {
   const calls = []
   const ui = {
     select: async (title, options, opts) => { calls.push(["select", title, options, opts]); return behavior.select ? behavior.select(options) : options[0] },
     confirm: async (title, message, opts) => { calls.push(["confirm", title, message, opts]); return behavior.confirm ? behavior.confirm() : true },
-    input: async (title, placeholder, opts) => { calls.push(["input", title, placeholder, opts]); return behavior.input ? behavior.input() : "自由文本" },
+    input: async (title, placeholder, opts) => { calls.push(["input", title, placeholder, opts]); return behavior.input ? behavior.input() : "free text" },
   }
   return { ui, calls }
 }
 
-test("G1 ask：select 基本映射 + 哨兵项在列，选中即答案", async () => {
+test("G1 ask: basic select mapping includes free-text sentinel and returns picked answer", async () => {
   const b = new ext.Bridge()
   const { ui, calls } = askUi({ select: (options) => options[1] })
-  const r = await b.executeAskUser({ question: "选哪个？", options: ["甲", "乙"] }, { hasUI: true, ui })
+  const r = await b.executeAskUser({ question: "Which one?", options: ["Alpha", "Beta"] }, { hasUI: true, ui })
   assert.equal(calls[0][0], "select")
-  assert.equal(calls[0][1], "选哪个？")
-  assert.deepEqual(calls[0][2], ["甲", "乙", ext.ASK_FREE_TEXT_SENTINEL], "默认带哨兵自由项")
-  assert.equal(r.content[0].text, "用户回答：乙")
-  assert.deepEqual(r.details, { answer: "乙", cancelled: false, kind: "select" })
+  assert.equal(calls[0][1], "Which one?")
+  assert.deepEqual(calls[0][2], ["Alpha", "Beta", ext.ASK_FREE_TEXT_SENTINEL], "includes free-text sentinel by default")
+  assert.equal(r.content[0].text, "User answered: Beta")
+  assert.deepEqual(r.details, { answer: "Beta", cancelled: false, kind: "select" })
 })
 
-test("G1 ask：推荐项只加标记不预选，选中后答案还原原文", async () => {
+test("G1 ask: recommended item gets suffix without pre-selection; answer strips suffix", async () => {
   const b = new ext.Bridge()
   const { ui, calls } = askUi({ select: (options) => options[1] })
-  const r = await b.executeAskUser({ question: "q", options: ["甲", "乙"], recommended: 1, allowFreeText: false }, { hasUI: true, ui })
-  assert.deepEqual(calls[0][2], ["甲", "乙（推荐）"])
-  assert.equal(r.details.answer, "乙", "回给模型的答案不带标记")
+  const r = await b.executeAskUser({ question: "q", options: ["Alpha", "Beta"], recommended: 1, allowFreeText: false }, { hasUI: true, ui })
+  assert.deepEqual(calls[0][2], ["Alpha", "Beta (Recommended)"])
+  assert.equal(r.details.answer, "Beta", "answer returned to model omits marker")
 })
 
-test("G1 ask：哨兵二段——选中哨兵紧接 input，二段文本为答案；二段取消整问取消", async () => {
+test("G1 ask: two-stage sentinel flow select -> input; cancelling stage 2 cancels whole question", async () => {
   const b = new ext.Bridge()
-  const ok = askUi({ select: (options) => options.at(-1), input: () => "我的答案" })
-  const r1 = await b.executeAskUser({ question: "q", options: ["甲", "乙"] }, { hasUI: true, ui: ok.ui })
-  assert.deepEqual(ok.calls.map((c) => c[0]), ["select", "input"], "两段顺序 select→input")
-  assert.equal(r1.details.answer, "我的答案")
+  const ok = askUi({ select: (options) => options.at(-1), input: () => "My answer" })
+  const r1 = await b.executeAskUser({ question: "q", options: ["Alpha", "Beta"] }, { hasUI: true, ui: ok.ui })
+  assert.deepEqual(ok.calls.map((c) => c[0]), ["select", "input"], "two-stage order select->input")
+  assert.equal(r1.details.answer, "My answer")
   assert.equal(r1.details.kind, "select+input")
 
   const cancel = askUi({ select: (options) => options.at(-1), input: () => undefined })
-  const r2 = await b.executeAskUser({ question: "q", options: ["甲", "乙"] }, { hasUI: true, ui: cancel.ui })
+  const r2 = await b.executeAskUser({ question: "q", options: ["Alpha", "Beta"] }, { hasUI: true, ui: cancel.ui })
   assert.equal(r2.details.cancelled, true)
   assert.equal(r2.content[0].text, ext.ASK_UNANSWERED_TEXT)
 })
 
-test("G1 ask：自由文本 input；取消/空白规范化为未作答且不抛错", async () => {
+test("G1 ask: free-text input normalizes cancel/blank to unanswered without throwing", async () => {
   const b = new ext.Bridge()
-  const t = askUi({ input: () => "一句话" })
-  const r1 = await b.executeAskUser({ question: "说点什么" }, { hasUI: true, ui: t.ui })
-  assert.equal(r1.details.answer, "一句话")
+  const t = askUi({ input: () => "One line" })
+  const r1 = await b.executeAskUser({ question: "Say something" }, { hasUI: true, ui: t.ui })
+  assert.equal(r1.details.answer, "One line")
   assert.equal(r1.details.kind, "input")
   for (const ret of [undefined, "", "   "]) {
     const c = askUi({ input: () => ret })
     const r = await b.executeAskUser({ question: "q" }, { hasUI: true, ui: c.ui })
-    assert.equal(r.details.cancelled, true, `input 回 ${JSON.stringify(ret)} 应判未作答`)
+    assert.equal(r.details.cancelled, true, `input returning ${JSON.stringify(ret)} counts as unanswered`)
     assert.equal(r.content[0].text, ext.ASK_UNANSWERED_TEXT)
   }
-  // select 超时/取消（undefined）同样规范化
+  // select timeout/cancel (undefined) normalizes the same way.
   const s = askUi({ select: () => undefined })
-  const r2 = await b.executeAskUser({ question: "q", options: ["甲", "乙"] }, { hasUI: true, ui: s.ui })
+  const r2 = await b.executeAskUser({ question: "q", options: ["Alpha", "Beta"] }, { hasUI: true, ui: s.ui })
   assert.equal(r2.details.cancelled, true)
 })
 
-test("G1 ask：confirm 二元型——true/false 映射是/否，false 不是取消", async () => {
+test("G1 ask: binary confirm maps true/false to Yes/No where false is not cancel", async () => {
   const b = new ext.Bridge()
   const y = askUi({ confirm: () => true })
-  const r1 = await b.executeAskUser({ question: "继续吗？", kind: "confirm", detail: "会删文件" }, { hasUI: true, ui: y.ui })
+  const r1 = await b.executeAskUser({ question: "Continue?", kind: "confirm", detail: "Will delete files" }, { hasUI: true, ui: y.ui })
   assert.equal(y.calls[0][0], "confirm")
-  assert.equal(y.calls[0][2], "会删文件")
-  assert.equal(r1.details.answer, "是")
+  assert.equal(y.calls[0][2], "Will delete files")
+  assert.equal(r1.details.answer, "Yes")
   const n = askUi({ confirm: () => false })
-  const r2 = await b.executeAskUser({ question: "继续吗？", kind: "confirm" }, { hasUI: true, ui: n.ui })
-  assert.equal(r2.details.answer, "否")
+  const r2 = await b.executeAskUser({ question: "Continue?", kind: "confirm" }, { hasUI: true, ui: n.ui })
+  assert.equal(r2.details.answer, "No")
   assert.equal(r2.details.cancelled, false)
 })
 
-test("G1 ask：无 UI 立即回未作答（no_ui），不调任何 dialog", async () => {
+test("G1 ask: no UI immediately returns unanswered (no_ui) without calling any dialog", async () => {
   const b = new ext.Bridge()
-  const boom = { select: async () => { throw new Error("不应被调用") }, confirm: async () => { throw new Error("不应被调用") }, input: async () => { throw new Error("不应被调用") } }
-  const r = await b.executeAskUser({ question: "q", options: ["甲", "乙"] }, { hasUI: false, ui: boom })
+  const boom = { select: async () => { throw new Error("must not be called") }, confirm: async () => { throw new Error("must not be called") }, input: async () => { throw new Error("must not be called") } }
+  const r = await b.executeAskUser({ question: "q", options: ["Alpha", "Beta"] }, { hasUI: false, ui: boom })
   assert.equal(r.details.cancelled, true)
   assert.equal(r.details.reason, "no_ui")
 })
 
-test("G1 ask：options 超限拒绝且不调 dialog；question 空拒绝；dialog 抛错收口未作答", async () => {
+test("G1 ask: rejects invalid options/blank question without calling dialog; dialog throw resolves unanswered", async () => {
   const b = new ext.Bridge()
   const { ui, calls } = askUi()
-  const many = await b.executeAskUser({ question: "q", options: Array.from({ length: 21 }, (_, i) => "项" + i) }, { hasUI: true, ui })
+  const many = await b.executeAskUser({ question: "q", options: Array.from({ length: 21 }, (_, i) => "item-" + i) }, { hasUI: true, ui })
   assert.equal(many.isError, true)
-  const long = await b.executeAskUser({ question: "q", options: ["好", "x".repeat(81)] }, { hasUI: true, ui })
+  const long = await b.executeAskUser({ question: "q", options: ["ok", "x".repeat(81)] }, { hasUI: true, ui })
   assert.equal(long.isError, true)
-  const one = await b.executeAskUser({ question: "q", options: ["只有一个"] }, { hasUI: true, ui })
+  const one = await b.executeAskUser({ question: "q", options: ["only one"] }, { hasUI: true, ui })
   assert.equal(one.isError, true)
   const empty = await b.executeAskUser({ question: "  " }, { hasUI: true, ui })
   assert.equal(empty.isError, true)
-  assert.equal(calls.length, 0, "校验失败一律不调 dialog")
-  const throwing = { select: async () => { throw new Error("ui 炸了") }, confirm: async () => true, input: async () => "x" }
-  const r = await b.executeAskUser({ question: "q", options: ["甲", "乙"] }, { hasUI: true, ui: throwing })
-  assert.equal(r.details.cancelled, true, "dialog 异常按未作答收口，不向上抛")
+  assert.equal(calls.length, 0, "validation failures never invoke dialogs")
+  const throwing = { select: async () => { throw new Error("ui exploded") }, confirm: async () => true, input: async () => "x" }
+  const r = await b.executeAskUser({ question: "q", options: ["Alpha", "Beta"] }, { hasUI: true, ui: throwing })
+  assert.equal(r.details.cancelled, true, "dialog error settles as unanswered without throwing")
 })
 
-test("G1 ask：timeoutSec 钳制 10-600 秒映射 opts.timeout", async () => {
+test("G1 ask: clamps timeoutSec to 10-600s for opts.timeout", async () => {
   const b = new ext.Bridge()
   const seen = []
   const ui = { select: async (t, o, opts) => { seen.push(opts && opts.timeout); return o[0] }, confirm: async () => true, input: async () => "x" }
-  await b.executeAskUser({ question: "q", options: ["甲", "乙"], timeoutSec: 5 }, { hasUI: true, ui })
-  await b.executeAskUser({ question: "q", options: ["甲", "乙"], timeoutSec: 9999 }, { hasUI: true, ui })
-  await b.executeAskUser({ question: "q", options: ["甲", "乙"] }, { hasUI: true, ui })
+  await b.executeAskUser({ question: "q", options: ["Alpha", "Beta"], timeoutSec: 5 }, { hasUI: true, ui })
+  await b.executeAskUser({ question: "q", options: ["Alpha", "Beta"], timeoutSec: 9999 }, { hasUI: true, ui })
+  await b.executeAskUser({ question: "q", options: ["Alpha", "Beta"] }, { hasUI: true, ui })
   assert.deepEqual(seen, [10000, 600000, undefined])
 })
 
-test("G1 ask：经 tap 管道发出 dialog_open/close（O1 集成）", async () => {
+test("G1 ask: emits dialog_open/close through tap pipeline (O1 integration)", async () => {
   const { b, ui, frames } = tapBridge()
   b.installDialogTap()
-  const r = await b.executeAskUser({ question: "选一个", options: ["甲", "乙"], allowFreeText: false }, { hasUI: true, ui })
-  assert.equal(r.details.answer, "甲")
+  const r = await b.executeAskUser({ question: "Pick one", options: ["Alpha", "Beta"], allowFreeText: false }, { hasUI: true, ui })
+  assert.equal(r.details.answer, "Alpha")
   const open = frames.find((f) => f.type === "dialog_open")
-  assert.ok(open, "dialog_open 已发")
+  assert.ok(open, "dialog_open emitted")
   assert.equal(open.kind, "select")
-  assert.ok(frames.some((f) => f.type === "dialog_close" && f.dialogId === open.dialogId), "dialog_close 成对")
+  assert.ok(frames.some((f) => f.type === "dialog_close" && f.dialogId === open.dialogId), "paired dialog_close emitted")
 })
 
-test("G1 ask：同名冲突——别家 ask_user 在场时 ours 保持未激活；自家在场正常激活", async () => {
+test("G1 ask: name conflict keeps ours inactive when foreign ask_user exists; activates our own", async () => {
   const b = new ext.Bridge()
   let activeTools = []
   b.pi = {
@@ -1769,7 +1770,7 @@ test("G1 ask：同名冲突——别家 ask_user 在场时 ours 保持未激活�
   }
   assert.equal(b.foreignAskUserPresent(), true)
   b.setAskUserEnabled(true)
-  assert.deepEqual(activeTools, [], "冲突时不许把 ours 塞进 active set")
+  assert.deepEqual(activeTools, [], "must not activate ours when conflicting")
 
   const b2 = new ext.Bridge()
   let active2 = ["bash"]
@@ -1782,111 +1783,111 @@ test("G1 ask：同名冲突——别家 ask_user 在场时 ours 保持未激活�
   b2.setAskUserEnabled(true)
   assert.deepEqual(active2, ["bash", "ask_user"])
   b2.setAskUserEnabled(false)
-  assert.deepEqual(active2, ["bash"], "关开关同步移出 active set")
+  assert.deepEqual(active2, ["bash"], "disabling removes ask_user from active set")
 })
 
-/* ---------------- G3 多选（design-ask-cards.md §5 路线 B） ---------------- */
+/* ---------------- G3 multi-select (design-ask-cards.md §5 route B) ---------------- */
 
-test("G3 多选：multiSelectRange 缺省与钳制", () => {
-  assert.deepEqual(ext.multiSelectRange(4), { min: 1, max: 4 }, "缺省 min=1、max=选项数")
+test("G3 multi-select: multiSelectRange defaults and clamping", () => {
+  assert.deepEqual(ext.multiSelectRange(4), { min: 1, max: 4 }, "defaults min=1, max=optionCount")
   assert.deepEqual(ext.multiSelectRange(4, 0, 2), { min: 0, max: 2 })
-  assert.deepEqual(ext.multiSelectRange(4, 3, 2), { min: 3, max: 3 }, "min>max 时 max 抬到 min")
-  assert.deepEqual(ext.multiSelectRange(4, 9, 99), { min: 4, max: 4 }, "越界钳进选项数")
+  assert.deepEqual(ext.multiSelectRange(4, 3, 2), { min: 3, max: 3 }, "raises max to min when min > max")
+  assert.deepEqual(ext.multiSelectRange(4, 9, 99), { min: 4, max: 4 }, "clamps into optionCount")
   assert.deepEqual(ext.multiSelectRange(0), { min: 0, max: 0 })
-  assert.deepEqual(ext.multiSelectRange(4, 1.5, "x"), { min: 1, max: 4 }, "非整数回落缺省")
+  assert.deepEqual(ext.multiSelectRange(4, 1.5, "x"), { min: 1, max: 4 }, "non-integers fall back to defaults")
 })
 
-test("G3 多选：validateMultiValues 过滤伪造、去重、min/max 裁决", () => {
-  const opts = ["甲", "乙", "丙"]
-  assert.deepEqual(ext.validateMultiValues(opts, ["乙", "甲"], 1, 3), { ok: true, values: ["乙", "甲"] }, "保持提交顺序")
-  assert.deepEqual(ext.validateMultiValues(opts, ["甲", "丁", "甲", 42], 1, 3), { ok: true, values: ["甲"] }, "伪造值与重复值、非字符串一并滤掉")
-  assert.equal(ext.validateMultiValues(opts, [], 1, 3).ok, false, "空选不满足 min=1")
-  assert.deepEqual(ext.validateMultiValues(opts, [], 0, 3), { ok: true, values: [] }, "min=0 时空选合法")
-  assert.equal(ext.validateMultiValues(opts, ["甲", "乙", "丙"], 1, 2).ok, false, "超 max 不合法")
-  assert.equal(ext.validateMultiValues(opts, "甲", 1, 3).ok, false, "非数组不合法")
+test("G3 multi-select: validateMultiValues filters invalid/duplicate entries and enforces min/max", () => {
+  const opts = ["Alpha", "Beta", "Gamma"]
+  assert.deepEqual(ext.validateMultiValues(opts, ["Beta", "Alpha"], 1, 3), { ok: true, values: ["Beta", "Alpha"] }, "preserves submission order")
+  assert.deepEqual(ext.validateMultiValues(opts, ["Alpha", "Delta", "Alpha", 42], 1, 3), { ok: true, values: ["Alpha"] }, "filters invalid, duplicate, and non-string entries")
+  assert.equal(ext.validateMultiValues(opts, [], 1, 3).ok, false, "empty selection fails min=1")
+  assert.deepEqual(ext.validateMultiValues(opts, [], 0, 3), { ok: true, values: [] }, "empty selection passes min=0")
+  assert.equal(ext.validateMultiValues(opts, ["Alpha", "Beta", "Gamma"], 1, 2).ok, false, "exceeding max fails")
+  assert.equal(ext.validateMultiValues(opts, "Alpha", 1, 3).ok, false, "non-array fails")
 })
 
-test("G3 多选：本机兜底逐项 confirm——选中项成 answers，推荐项还原原文", async () => {
+test("G3 multi-select: local confirm fallback builds answers and strips recommended suffix", async () => {
   const b = new ext.Bridge()
   const asked = []
   const ui = {
-    select: async () => { throw new Error("多选不该调 select") },
+    select: async () => { throw new Error("multi-select must not call select") },
     confirm: async (title, message) => {
-      const m = /选择「(.+)」？/.exec(message)
+      const m = /Select "(.+)"\?/.exec(message)
       asked.push(m[1])
-      return m[1].startsWith("甲") || m[1].startsWith("丙")
+      return m[1].startsWith("Alpha") || m[1].startsWith("Gamma")
     },
     input: async () => "x",
   }
-  const r = await b.executeAskUser({ question: "选哪些？", options: ["甲", "乙", "丙"], multi: true, recommended: 0 }, { hasUI: true, ui })
-  assert.deepEqual(asked, ["甲（推荐）", "乙", "丙"], "逐项问展示选项（含推荐标记，与单选同口径）")
-  assert.deepEqual(r.details.answers, ["甲", "丙"], "答案还原原文（去推荐标记）")
-  assert.equal(r.details.answer, "甲、丙")
+  const r = await b.executeAskUser({ question: "Which ones?", options: ["Alpha", "Beta", "Gamma"], multi: true, recommended: 0 }, { hasUI: true, ui })
+  assert.deepEqual(asked, ["Alpha (Recommended)", "Beta", "Gamma"], "asks each display label with recommended marker")
+  assert.deepEqual(r.details.answers, ["Alpha", "Gamma"], "answers restore raw text without marker")
+  assert.equal(r.details.answer, "Alpha, Gamma")
   assert.equal(r.details.kind, "multiselect")
   assert.equal(r.details.cancelled, false)
-  assert.equal(r.content[0].text, "用户回答：甲、丙")
+  assert.equal(r.content[0].text, "User answered: Alpha, Gamma")
 })
 
-test("G3 多选：兜底达 maxSelect 即停问；空选且 min=1 按未作答；min=0 空选合法", async () => {
+test("G3 multi-select: fallback stops at maxSelect; empty fails min=1 but passes min=0", async () => {
   const b = new ext.Bridge()
   let count = 0
   const uiAll = { select: async () => "x", confirm: async () => { count++; return true }, input: async () => "x" }
-  const r1 = await b.executeAskUser({ question: "q", options: ["甲", "乙", "丙", "丁"], multi: true, maxSelect: 2 }, { hasUI: true, ui: uiAll })
-  assert.equal(count, 2, "选满 maxSelect 后不再逐项问")
-  assert.deepEqual(r1.details.answers, ["甲", "乙"])
+  const r1 = await b.executeAskUser({ question: "q", options: ["Alpha", "Beta", "Gamma", "Delta"], multi: true, maxSelect: 2 }, { hasUI: true, ui: uiAll })
+  assert.equal(count, 2, "stops asking once maxSelect is reached")
+  assert.deepEqual(r1.details.answers, ["Alpha", "Beta"])
 
   const uiNone = { select: async () => "x", confirm: async () => false, input: async () => "x" }
-  const r2 = await b.executeAskUser({ question: "q", options: ["甲", "乙"], multi: true }, { hasUI: true, ui: uiNone })
-  assert.equal(r2.details.cancelled, true, "空选不满足缺省 min=1 → 未作答")
+  const r2 = await b.executeAskUser({ question: "q", options: ["Alpha", "Beta"], multi: true }, { hasUI: true, ui: uiNone })
+  assert.equal(r2.details.cancelled, true, "empty selection fails default min=1 -> unanswered")
   assert.equal(r2.content[0].text, ext.ASK_UNANSWERED_TEXT)
 
-  const r3 = await b.executeAskUser({ question: "q", options: ["甲", "乙"], multi: true, minSelect: 0 }, { hasUI: true, ui: uiNone })
-  assert.equal(r3.details.cancelled, false, "minSelect=0 时空选是合法答案")
+  const r3 = await b.executeAskUser({ question: "q", options: ["Alpha", "Beta"], multi: true, minSelect: 0 }, { hasUI: true, ui: uiNone })
+  assert.equal(r3.details.cancelled, false, "minSelect=0 allows empty selection")
   assert.deepEqual(r3.details.answers, [])
 })
 
-test("G3 多选：O2 接管往返——open 带 kind/min/max/answerable，values 过滤去重后 resolve", async () => {
+test("G3 multi-select: O2 takeover round-trip carries kind/min/max/answerable and deduplicates values", async () => {
   const { b, ui, frames, calls, sent } = o2Bridge()
   await armTakeover(b)
-  const p = b.executeAskUser({ question: "选哪些？", options: ["甲", "乙", "丙"], multi: true, minSelect: 1, maxSelect: 2 }, { hasUI: true, ui })
+  const p = b.executeAskUser({ question: "Which ones?", options: ["Alpha", "Beta", "Gamma"], multi: true, minSelect: 1, maxSelect: 2 }, { hasUI: true, ui })
   const open = lastOpen(frames)
   assert.equal(open.kind, "multiselect")
   assert.equal(open.answerable, true)
-  assert.deepEqual(open.options, ["甲", "乙", "丙"])
+  assert.deepEqual(open.options, ["Alpha", "Beta", "Gamma"])
   assert.equal(open.minSelect, 1)
   assert.equal(open.maxSelect, 2)
-  assert.equal(calls.length, 0, "接管时本机零弹窗（兜底不触发）")
-  await b.handle({ type: "dialog_answer", room: "r", dialogId: open.dialogId, action: "submit", values: ["丙", "甲", "丁", "丙"], aid: "m1" })
+  assert.equal(calls.length, 0, "no local popup while taken over")
+  await b.handle({ type: "dialog_answer", room: "r", dialogId: open.dialogId, action: "submit", values: ["Gamma", "Alpha", "Delta", "Gamma"], aid: "m1" })
   assert.deepEqual(lastResult(sent), { type: "dialog_answer_result", aid: "m1", dialogId: open.dialogId, ok: true })
   const r = await p
-  assert.deepEqual(r.details.answers, ["丙", "甲"], "伪造值过滤、重复去重，顺序按提交")
+  assert.deepEqual(r.details.answers, ["Gamma", "Alpha"], "invalid filtered, duplicates removed, submission order kept")
   assert.equal(lastClose(frames).reason, "answered")
   b.uninstallDialogTap()
 })
 
-test("G3 多选：不满足 min/max 的应答回 bad_args 且不落定，改选后可正常提交", async () => {
+test("G3 multi-select: out-of-range answers return bad_args without settling until valid submission", async () => {
   const { b, ui, frames, sent } = o2Bridge()
   await armTakeover(b)
-  const p = b.executeAskUser({ question: "q", options: ["甲", "乙", "丙"], multi: true, minSelect: 2, maxSelect: 2 }, { hasUI: true, ui })
+  const p = b.executeAskUser({ question: "q", options: ["Alpha", "Beta", "Gamma"], multi: true, minSelect: 2, maxSelect: 2 }, { hasUI: true, ui })
   const open = lastOpen(frames)
-  await b.handle({ type: "dialog_answer", room: "r", dialogId: open.dialogId, action: "submit", values: ["甲"], aid: "b1" })
-  assert.deepEqual(lastResult(sent), { type: "dialog_answer_result", aid: "b1", dialogId: open.dialogId, ok: false, code: "bad_args" }, "少于 minSelect 不落定")
-  await b.handle({ type: "dialog_answer", room: "r", dialogId: open.dialogId, action: "submit", values: ["甲", "乙", "丙"], aid: "b2" })
-  assert.equal(lastResult(sent).code, "bad_args", "超过 maxSelect 同样不落定")
-  await b.handle({ type: "dialog_answer", room: "r", dialogId: open.dialogId, action: "submit", value: "甲", aid: "b3" })
-  assert.equal(lastResult(sent).code, "bad_args", "单值 value 不是多选应答形状")
-  await b.handle({ type: "dialog_answer", room: "r", dialogId: open.dialogId, action: "submit", values: ["乙", "丙"], aid: "b4" })
+  await b.handle({ type: "dialog_answer", room: "r", dialogId: open.dialogId, action: "submit", values: ["Alpha"], aid: "b1" })
+  assert.deepEqual(lastResult(sent), { type: "dialog_answer_result", aid: "b1", dialogId: open.dialogId, ok: false, code: "bad_args" }, "below minSelect does not settle")
+  await b.handle({ type: "dialog_answer", room: "r", dialogId: open.dialogId, action: "submit", values: ["Alpha", "Beta", "Gamma"], aid: "b2" })
+  assert.equal(lastResult(sent).code, "bad_args", "above maxSelect does not settle")
+  await b.handle({ type: "dialog_answer", room: "r", dialogId: open.dialogId, action: "submit", value: "Alpha", aid: "b3" })
+  assert.equal(lastResult(sent).code, "bad_args", "scalar value is invalid for multiselect")
+  await b.handle({ type: "dialog_answer", room: "r", dialogId: open.dialogId, action: "submit", values: ["Beta", "Gamma"], aid: "b4" })
   assert.equal(lastResult(sent).ok, true)
   const r = await p
-  assert.deepEqual(r.details.answers, ["乙", "丙"])
+  assert.deepEqual(r.details.answers, ["Beta", "Gamma"])
   b.uninstallDialogTap()
 })
 
-test("G3 多选：远程拒绝（deny）与桥侧超时都规范化为未作答", async () => {
+test("G3 multi-select: remote deny and bridge timeout normalize to unanswered", async () => {
   {
     const { b, ui, frames } = o2Bridge()
     await armTakeover(b)
-    const p = b.executeAskUser({ question: "q", options: ["甲", "乙"], multi: true }, { hasUI: true, ui })
+    const p = b.executeAskUser({ question: "q", options: ["Alpha", "Beta"], multi: true }, { hasUI: true, ui })
     const open = lastOpen(frames)
     await b.handle({ type: "dialog_answer", room: "r", dialogId: open.dialogId, action: "deny", aid: "d1" })
     const r = await p
@@ -1900,9 +1901,9 @@ test("G3 多选：远程拒绝（deny）与桥侧超时都规范化为未作答"
     const saved = ext.PROTOCOL.limits.dialogAnswerTimeoutMs
     ext.PROTOCOL.limits.dialogAnswerTimeoutMs = 30
     try {
-      const p = b.executeAskUser({ question: "q", options: ["甲", "乙"], multi: true }, { hasUI: true, ui })
+      const p = b.executeAskUser({ question: "q", options: ["Alpha", "Beta"], multi: true }, { hasUI: true, ui })
       const r = await p
-      assert.equal(r.details.cancelled, true, "超时按未作答")
+      assert.equal(r.details.cancelled, true, "timeout counts as unanswered")
       assert.equal(lastClose(frames).reason, "timeout")
     } finally {
       ext.PROTOCOL.limits.dialogAnswerTimeoutMs = saved
@@ -1911,39 +1912,39 @@ test("G3 多选：远程拒绝（deny）与桥侧超时都规范化为未作答"
   }
 })
 
-test("G3 多选：接管中途门控失效 → 交回本机兜底（逐项 confirm）完成", async () => {
+test("G3 multi-select: gate drop mid-takeover falls back to sequential local confirms", async () => {
   const { b, ui, frames, calls } = o2Bridge()
   await armTakeover(b)
-  const p = b.executeAskUser({ question: "q", options: ["甲", "乙"], multi: true }, { hasUI: true, ui })
+  const p = b.executeAskUser({ question: "q", options: ["Alpha", "Beta"], multi: true }, { hasUI: true, ui })
   const open = lastOpen(frames)
   assert.equal(open.kind, "multiselect")
   await b.handle({ type: "dialog_gate", hasViewers: false })
   const r = await p
-  assert.deepEqual(r.details.answers, ["甲", "乙"], "兜底 confirm 替身恒 true、两项全选")
-  assert.ok(calls.some((c) => c[0] === "confirm"), "兜底走了本机 confirm 序列")
+  assert.deepEqual(r.details.answers, ["Alpha", "Beta"], "stub confirm always returns true so both select")
+  assert.ok(calls.some((c) => c[0] === "confirm"), "fallback used local confirm sequence")
   b.uninstallDialogTap()
 })
 
-/* ---------------- G2 工具审批门（design-ask-cards.md §4） ---------------- */
+/* ---------------- G2 tool approval gate (design-ask-cards.md §4) ---------------- */
 
-test("G2 审批：策略纯函数三档矩阵", () => {
+test("G2 approval: pure policy matrix across all three tiers", () => {
   const D = ext.approvalGateDecision
-  // high-risk（默认档）
+  // high-risk (default tier)
   assert.equal(D("high-risk", "bash", { destructiveHint: true }, []), true)
   assert.equal(D("high-risk", "read", { readOnlyHint: true }, []), false)
-  assert.equal(D("high-risk", "bash", {}, []), true, "hints 缺失按未知问")
+  assert.equal(D("high-risk", "bash", {}, []), true, "missing hints conservatively prompt")
   assert.equal(D("high-risk", "bash", undefined, []), true)
-  assert.equal(D("high-risk", "bash", { readOnlyHint: true, destructiveHint: true }, []), true, "双 hint 矛盾时保守问")
+  assert.equal(D("high-risk", "bash", { readOnlyHint: true, destructiveHint: true }, []), true, "conflicting hints conservatively prompt")
   // all-non-readonly
   assert.equal(D("all-non-readonly", "read", { readOnlyHint: true }, []), false)
   assert.equal(D("all-non-readonly", "write", { readOnlyHint: false }, []), true)
   assert.equal(D("all-non-readonly", "bash", undefined, []), true)
-  // list：名单命中才问，hints 不参与
+  // list: matches allowlist only; ignores hints
   assert.equal(D("list", "bash", { readOnlyHint: true }, ["bash"]), true)
   assert.equal(D("list", "write", { destructiveHint: true }, ["bash"]), false)
 })
 
-test("G2 审批：摘要纯函数——bash 首行 / write 路径 / 其余 JSON 截断", () => {
+test("G2 approval: summary keeps full bash command, write/edit path, and truncates other JSON", () => {
   assert.equal(ext.approvalSummary("bash", { command: "rm -rf build\nnpm run build" }), "rm -rf build\nnpm run build", "bash summary keeps the full multi-line command")
   assert.equal(ext.approvalSummary("write", { path: "/tmp/a.txt", content: "x" }), "/tmp/a.txt")
   assert.equal(ext.approvalSummary("edit", { path: "/tmp/b.txt" }), "/tmp/b.txt")
@@ -1966,20 +1967,20 @@ function gateBridge(toolInfos, selectBehavior) {
 const DESTRUCTIVE_BASH = [{ name: "bash", annotations: { destructiveHint: true } }, { name: "read", annotations: { readOnlyHint: true } }]
 const bashEvent = { type: "tool_call", toolName: "bash", input: { command: "rm -rf build" } }
 
-test("G2 审批：默认关——高危调用零行为变化（不问、不拦）", async () => {
+test("G2 approval: disabled by default with zero change to high-risk calls", async () => {
   const b = new ext.Bridge()
-  assert.equal(b.approvalGateEnabled, false, "默认关")
+  assert.equal(b.approvalGateEnabled, false, "disabled by default")
   b.pi = { getAllTools: () => DESTRUCTIVE_BASH }
   const { ui, calls } = askUi()
   assert.equal(await b.checkToolCallApproval(bashEvent, { hasUI: true, ui }), undefined)
   assert.equal(calls.length, 0)
 })
 
-test("G2 审批：开启后——允许一次放行 / 拒绝 block / 超时未答 fail-closed", async () => {
+test("G2 approval: enabled allows once / blocks deny / fails closed on timeout", async () => {
   const once = gateBridge(DESTRUCTIVE_BASH, () => ext.APPROVAL_CHOICE_ONCE)
   assert.equal(await once.b.checkToolCallApproval(bashEvent, { hasUI: true, ui: once.ui }), undefined)
-  assert.match(once.calls[0][0], /bash/, "卡面标题带工具名")
-  assert.match(once.calls[0][0], /rm -rf build/, "卡面标题带入参摘要")
+  assert.match(once.calls[0][0], /bash/, "title includes tool name")
+  assert.match(once.calls[0][0], /rm -rf build/, "title includes input summary")
   assert.deepEqual(once.calls[0][1], ["Allow once", "Allow for this session", "Deny"], "English terminal labels preserve the wire choices")
 
   const deny = gateBridge(DESTRUCTIVE_BASH, () => ext.APPROVAL_CHOICE_DENY)
@@ -1989,22 +1990,22 @@ test("G2 审批：开启后——允许一次放行 / 拒绝 block / 超时未�
 
   const silent = gateBridge(DESTRUCTIVE_BASH, () => undefined)
   const timedOut = await silent.b.checkToolCallApproval(bashEvent, { hasUI: true, ui: silent.ui })
-  assert.equal(timedOut.block, true, "超时/取消 = fail-closed")
+  assert.equal(timedOut.block, true, "timeout/cancel fails closed")
 })
 
-test("G2 审批：本会话都允许——同工具不再问，换工具仍问；只读工具不问", async () => {
+test("G2 approval: allow for this session skips repeated prompts for same tool and skips readOnly tools", async () => {
   const g = gateBridge(DESTRUCTIVE_BASH, () => ext.APPROVAL_CHOICE_SESSION)
   assert.equal(await g.b.checkToolCallApproval(bashEvent, { hasUI: true, ui: g.ui }), undefined)
   assert.equal(await g.b.checkToolCallApproval(bashEvent, { hasUI: true, ui: g.ui }), undefined)
-  assert.equal(g.calls.length, 1, "第二次同工具免问")
+  assert.equal(g.calls.length, 1, "second call to same tool is auto-allowed")
   assert.equal(await g.b.checkToolCallApproval({ type: "tool_call", toolName: "read", input: { path: "/x" } }, { hasUI: true, ui: g.ui }), undefined)
-  assert.equal(g.calls.length, 1, "readOnly 工具不问")
+  assert.equal(g.calls.length, 1, "readOnly tool does not prompt")
 })
 
-test("G2 审批：ask_user 自身豁免；无 UI 时 fail-closed；名单制只问名单内", async () => {
+test("G2 approval: exempts ask_user, fails closed without UI, and list tier prompts listed tools only", async () => {
   const g = gateBridge([{ name: "ask_user", annotations: {} }, ...DESTRUCTIVE_BASH], () => ext.APPROVAL_CHOICE_ONCE)
   assert.equal(await g.b.checkToolCallApproval({ type: "tool_call", toolName: "ask_user", input: {} }, { hasUI: true, ui: g.ui }), undefined)
-  assert.equal(g.calls.length, 0, "ask_user 不套审批")
+  assert.equal(g.calls.length, 0, "ask_user bypasses approval")
 
   const noUi = await g.b.checkToolCallApproval(bashEvent, { hasUI: false, ui: g.ui })
   assert.equal(noUi.block, true)
@@ -2013,11 +2014,11 @@ test("G2 审批：ask_user 自身豁免；无 UI 时 fail-closed；名单制只�
   const list = gateBridge(DESTRUCTIVE_BASH, () => ext.APPROVAL_CHOICE_DENY)
   list.b.approvalGateTier = "list"
   list.b.approvalGateList = ["bash"]
-  assert.equal((await list.b.checkToolCallApproval(bashEvent, { hasUI: true, ui: list.ui })).block, true, "名单内要问（此处答拒绝）")
-  assert.equal(await list.b.checkToolCallApproval({ type: "tool_call", toolName: "read", input: {} }, { hasUI: true, ui: list.ui }), undefined, "名单外不问")
+  assert.equal((await list.b.checkToolCallApproval(bashEvent, { hasUI: true, ui: list.ui })).block, true, "listed tool prompts (and is denied here)")
+  assert.equal(await list.b.checkToolCallApproval({ type: "tool_call", toolName: "read", input: {} }, { hasUI: true, ui: list.ui }), undefined, "unlisted tool passes")
 })
 
-test("G2 审批：换会话清「本会话都允许」白名单", async () => {
+test("G2 approval: switching session clears session allowlist", async () => {
   const b = new ext.Bridge()
   b.roomId = "sess-1"
   b.approvalSessionAllow.add("bash")

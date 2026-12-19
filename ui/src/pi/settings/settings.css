@@ -1,12 +1,12 @@
 /**
- * 设置页 v2 · 组件样式。
+ * Settings v2 · component styles.
  *
- * 布局 / 字号 / 边框 / 圆角来自设计册第 3、7、9 页（左栏 260、页签 30、图标 15；
- * 内容列 692 居中、使用活动 880）。颜色一律用 tokens.css 的 --st-*，本文件不出现字面色值。
+ * Layout / type / borders / radii follow design book pages 3, 7, and 9 (left rail 260, tab 30, icon 15;
+ * content column 692 centered, usage activity 880). All colors use tokens.css --st-* with no literal colors here.
  *
- * 特异性：壳的复位 `.settings-root button / select …` 是 (0,1,1)，会吃掉单类组件规则里的
- * padding / background / color；按钮与表单控件上的组件样式一律挂在 .settings-root 下（(0,2,0)）。
- * 手机外壳也加载本文件，但它的根不是 .settings-root，挂在 .settings-root 下的规则不会波及手机。
+ * Specificity: the shell reset `.settings-root button / select ...` is (0,1,1) and overrides single-class
+ * padding / background / color; scope button and form control styles under .settings-root (0,2,0).
+ * The mobile shell loads this file too, but its root is not .settings-root, so these rules do not leak to mobile.
  */
 
 [data-pi-settings],
@@ -27,7 +27,7 @@
 .settings-root {
   position: fixed;
   inset: 0;
-  /* 与宿主通知槽同档、在 DOM 里排在它前面：连接类通知仍浮在设置之上；配对 / 诊断（sheet / modal 档）照旧盖住设置。 */
+  /* Same z-index tier as host notices and placed earlier in DOM: connection notices stay above settings; pairing / diagnostics (sheet / modal tier) still cover settings. */
   z-index: var(--cw-pi-z-popover);
   display: flex;
   align-items: stretch;
@@ -75,16 +75,16 @@
   outline-offset: 2px;
 }
 
-/* 设置根只作程序化焦点兜底（内容为空 / 全部 inert 时），大矩形不画环。 */
+/* Settings root is only a programmatic focus fallback (empty / all inert); don't draw a ring around the whole rectangle. */
 [data-pi-settings]:focus-visible {
   outline: none;
 }
 
-/* A11Y-02：select / 滑杆在 :focus-visible 下必须有自己的可见焦点环。
- * pi-theme 的文本输入规则实际命中 :root:root[data-pi-theme] :is(input, textarea, select):focus-visible
- * （(0,4,1)，且晚于本文件加载），只加一个 .class 压不过；这里用设置根自己的三个属性 +
- * 控件类 + 焦点伪类 (0,5,0) 提高特异性。颜色用中性 --st-field-focus-ring（非浏览器蓝 / 品牌蓝），
- * 2px outline + offset 2px。 */
+/* A11Y-02: select / slider must show their own focus ring on :focus-visible.
+ * pi-theme's text-input rule matches :root:root[data-pi-theme] :is(input, textarea, select):focus-visible
+ * ((0,4,1), loaded later), which a single .class cannot beat; boost specificity with three settings root attributes +
+ * control class + :focus-visible (0,5,0). Uses neutral --st-field-focus-ring (not browser/brand blue),
+ * 2px outline + 2px offset. */
 [data-pi-settings][data-pi-settings-style][data-pi-theme] .settings-select:focus-visible,
 [data-pi-settings][data-pi-settings-style][data-pi-theme] .settings-inline-select:focus-visible,
 [data-pi-settings][data-pi-settings-style][data-pi-theme] .settings-slider:focus-visible {
@@ -92,7 +92,7 @@
   outline-offset: 2px;
 }
 
-/* 卡内通栏的整行按钮：外环会压到卡片描边和相邻行，收进行内。同样要压过 pi-theme 的 (0,4,0) 外环规则。 */
+/* Full-bleed row button inside a card: keep the focus ring inset so it doesn't collide with card borders or neighbor rows (also overrides pi-theme (0,4,0)). */
 [data-pi-settings][data-pi-settings-style][data-pi-theme] .settings-card > .settings-row--action:focus-visible {
   outline-offset: -2px;
 }
@@ -102,7 +102,7 @@
   flex: none;
 }
 
-/* ---------------- 左栏 ---------------- */
+/* ---------------- Left rail ---------------- */
 
 .settings-rail {
   width: var(--st-rail-w);
@@ -203,7 +203,7 @@
   color: var(--st-text-1);
 }
 
-/* ---------------- 右栏与内容列 ---------------- */
+/* ---------------- Right pane & content column ---------------- */
 
 .settings-main {
   flex: 1;
@@ -211,7 +211,7 @@
   overflow-y: auto;
   padding: 24px 34px 56px;
   background: transparent;
-  /* 切页时有无滚动条不应让内容列左右跳。 */
+  /* Prevent horizontal shift when switching between scrolling and non-scrolling pages. */
   scrollbar-gutter: stable;
   scrollbar-width: thin;
   scrollbar-color: var(--st-disabled-ring) transparent;
@@ -229,8 +229,8 @@
 
 .settings-page {
   min-width: 0;
-  /* 844×390 横屏 / 200% 缩放下，供应商接口地址等长 URL 没有空格：
-     只在必须断行时按字符拆开，避免撑宽内容列造成右侧裁切（LAYOUT-01）。 */
+  /* In 844x390 landscape / 200% zoom, long unbreakable strings like provider URLs
+     should wrap by character only when required to avoid right-side clipping (LAYOUT-01). */
   overflow-wrap: anywhere;
   word-break: break-word;
   animation: pi-fade-in var(--pi-motion-in) var(--pi-ease-out) both;
@@ -301,7 +301,7 @@
   gap: 6px;
 }
 
-/* 没有分组标题的卡片也要和上一块拉开。 */
+/* Keep spacing above cards that have no group label. */
 .settings-group > .settings-card:first-child {
   margin-top: 16px;
 }
@@ -325,7 +325,7 @@
   box-shadow: var(--st-card-shadow);
 }
 
-/* 卡内每一行通栏：分隔线、悬停底铺满卡宽，左右 16 的留白由行自己补回（与设备页「添加设备」同一做法）。 */
+/* Full-bleed rows inside a card: dividers and hover fills span the card width; rows restore the 16px horizontal padding (matches "Add device"). */
 .settings-root .settings-card > * {
   width: calc(100% + 32px);
   max-width: none;
@@ -349,7 +349,7 @@
   corner-shape: squircle;
 }
 
-/* ---------------- 行 ---------------- */
+/* ---------------- Rows ---------------- */
 
 .settings-row {
   display: flex;
@@ -368,13 +368,13 @@
   padding-block: 12px;
 }
 
-/* 卡内的说明行 / 空态行：不撑到标准行高。 */
+/* Note / empty rows inside a card don't expand to the standard row height. */
 .settings-row--note {
   min-height: 0;
   padding-block: 11px;
 }
 
-/* 卡内小标题（如「内置」）：贴着下面那组行，中间不画分隔线。 */
+/* Card subhead (e.g. "Built-in"): hugs the group of rows below with no divider between them. */
 .settings-row--subhead {
   min-height: 0;
   padding-block: 14px 2px;
@@ -441,7 +441,7 @@
   white-space: nowrap;
 }
 
-/* ◐ / ◌ 行：标题降一档；控件各自画禁用态，不再整块叠透明度（值仍要一眼读得出）。 */
+/* Disabled/partial row: dim title one step; controls render their own disabled states instead of stacking container opacity so values remain legible. */
 .settings-row[data-settings-inert="true"] .settings-row-title {
   color: var(--st-text-2);
 }
@@ -493,7 +493,7 @@
   background: var(--st-idle);
 }
 
-/* ---------------- 状态徽标 ---------------- */
+/* ---------------- Status badges ---------------- */
 
 .settings-badge {
   display: inline-flex;
@@ -517,20 +517,20 @@
 }
 
 .settings-badge--reserved {
-  /* 徽标是 11px 小字，且坐在 --st-tile-bg 上；用深一档的 text-3 保 ≥4.5:1。 */
+  /* Badge is 11px text over --st-tile-bg; use darker text-3 to maintain >= 4.5:1 contrast. */
   color: var(--st-text-3);
   background: var(--st-badge-reserved-bg);
   border-color: var(--st-divider);
 }
 
-/* 组标题右侧挂徽标（整组同一状态时，徽标挂在组标题上）。 */
+/* Group-level badge placed right of the group heading when all items share a state. */
 .settings-group-label--badge {
   display: flex;
   align-items: center;
   gap: 8px;
 }
 
-/* 页首口径框：如实说明本页哪些是真机制、哪些只是预留。 */
+/* Top-of-page scope note honestly summarizing what is real vs placeholder. */
 .settings-callout {
   display: flex;
   align-items: flex-start;
@@ -566,7 +566,7 @@
   min-width: 0;
 }
 
-/* 行尾弱签（「默认关」「内置」）：比状态徽标更轻，只描边。 */
+/* Subtle trailing tag ("Default off", "Built-in"): lighter than status badges, outline only. */
 .settings-tag {
   display: inline-flex;
   align-items: center;
@@ -582,7 +582,7 @@
   white-space: nowrap;
 }
 
-/* ---------------- 按钮 ---------------- */
+/* ---------------- Buttons ---------------- */
 
 .settings-root .settings-button {
   display: inline-flex;
@@ -671,10 +671,10 @@
   color: var(--st-disabled-fg);
 }
 
-/* ---------------- 开关 ---------------- */
+/* ---------------- Switch ---------------- */
 
-/* 壳的 .settings-root button 复位（(0,1,1)）会把组件的 background:none；开关没有
- * 页面级复位时必须自己提高一级（A11Y-04：浅 / 深所有页面的轨道都要有颜色）。 */
+/* Shell reset `.settings-root button` (0,1,1) sets background:none; raise specificity
+ * so switch tracks retain their color on both light and dark pages (A11Y-04). */
 .settings-root .settings-switch {
   position: relative;
   width: 36px;
@@ -712,7 +712,7 @@
   background: var(--st-switch-knob-on);
 }
 
-/* 禁用：轨道换浅一档（开 / 关仍分得清、旋钮位置照常），不叠透明度。 */
+/* Disabled: lighter track (on/off remain distinguishable, thumb position unchanged), no stacked opacity. */
 .settings-root .settings-switch:disabled,
 .settings-root .settings-row[data-settings-inert="true"] .settings-switch {
   background: var(--st-switch-off-disabled);
@@ -733,7 +733,7 @@
   background: color-mix(in srgb, var(--st-switch-knob-on) 85%, var(--st-card-bg));
 }
 
-/* ---------------- 单选 ---------------- */
+/* ---------------- Radio ---------------- */
 
 .settings-radio-group {
   display: flex;
@@ -801,7 +801,7 @@
   opacity: 1;
 }
 
-/* 禁用：未选项退成浅圈 + 弱一档文字；已选项保留实心（浅一档），当前值仍一眼可读。 */
+/* Disabled: muted empty ring + dimmed text for unselected; softer solid fill for selected so current choice stays readable. */
 .settings-root .settings-radio:disabled,
 .settings-root .settings-inline-option:disabled {
   color: var(--st-disabled-fg);
@@ -824,12 +824,12 @@
   background: var(--st-disabled-fill);
 }
 
-/* 没有行标题的单选组（审批页「整组一项」）不再顶出一截空白。 */
+/* Radio group without a row title (e.g. approval page single-group card) avoids extra top gap. */
 .settings-radio-group:first-child {
   margin-top: 0;
 }
 
-/* 选项自带说明的纵排单选：圈对齐首行，说明在标题下方。 */
+/* Vertical radio option with description: align ring to first line, description beneath label. */
 .settings-root .settings-radio--multiline {
   align-items: flex-start;
   padding-block: 5px;
@@ -894,7 +894,7 @@
   height: 5px;
 }
 
-/* ---------------- 分段 ---------------- */
+/* ---------------- Segmented control ---------------- */
 
 .settings-segmented {
   display: inline-flex;
@@ -948,7 +948,7 @@
   box-shadow: inset 0 0 0 1px var(--st-divider);
 }
 
-/* ---------------- 下拉 ---------------- */
+/* ---------------- Select ---------------- */
 
 .settings-select-wrap {
   position: relative;
@@ -996,7 +996,7 @@
   pointer-events: none;
 }
 
-/* 禁用：去掉底色、边线变浅，值本身仍用 text-3（读得出当前选的是什么）。 */
+/* Disabled: drop fill, lighten border, keep value in text-3 so the selected option stays readable. */
 .settings-root .settings-select:disabled {
   border-color: var(--st-disabled-ring);
   background: transparent;
@@ -1008,7 +1008,7 @@
   color: var(--st-disabled-ring);
 }
 
-/* ---------------- 滑杆 ---------------- */
+/* ---------------- Slider ---------------- */
 
 .settings-slider-row {
   display: flex;
@@ -1091,7 +1091,7 @@
   color: var(--st-text-3);
 }
 
-/* ---------------- 颜色点 ---------------- */
+/* ---------------- Color dots ---------------- */
 
 .settings-color-dots {
   --settings-dot-gap: var(--st-page-bg);
@@ -1136,7 +1136,7 @@
   white-space: nowrap;
 }
 
-/* ---------------- 键帽 ---------------- */
+/* ---------------- Keycaps ---------------- */
 
 .settings-keycaps {
   display: inline-flex;
@@ -1202,7 +1202,7 @@
   color: var(--st-text-3);
 }
 
-/* ---------------- 页脚说明与状态条 ---------------- */
+/* ---------------- Footer notes & status bar ---------------- */
 
 .settings-note {
   margin: 10px 2px 0;
@@ -1211,7 +1211,7 @@
   line-height: 1.5;
 }
 
-/* 写桥结果 / 只读原因 / 读取中 / 待重启：图标 + 文字，底色是状态色的一层薄雾。 */
+/* Write-bridge result / read-only reason / loading / pending restart: icon + text on a subtle tint of the status color. */
 .settings-note[data-settings-write-feedback] {
   display: flex;
   align-items: flex-start;
@@ -1287,7 +1287,7 @@
   min-height: 64px;
 }
 
-/* ---------------- 行内紧凑控件（模型 / MCP 行内操作） ---------------- */
+/* ---------------- Inline compact controls (models / MCP inline actions) ---------------- */
 
 .settings-root .settings-inline-btn {
   display: inline-flex;
@@ -1351,7 +1351,7 @@
   cursor: not-allowed;
 }
 
-/* ---------------- 配置弹窗（供应商 / 模型 / MCP） ---------------- */
+/* ---------------- Config dialogs (providers / models / MCP) ---------------- */
 
 .settings-modal-backdrop {
   position: fixed;
@@ -1738,7 +1738,7 @@
   color: var(--st-error);
 }
 
-/* ---------------- 轻提示（act.notify） ---------------- */
+/* ---------------- Toast (act.notify) ---------------- */
 
 .settings-toast-region {
   position: absolute;
@@ -1787,7 +1787,7 @@
   color: var(--st-error);
 }
 
-/* ---------------- 宽屏收口 ---------------- */
+/* ---------------- Wide-screen cap ---------------- */
 
 @media (max-width: 1100px) {
   .settings-main {
@@ -1824,7 +1824,7 @@
   background: var(--st-control-border-hover);
 }
 
-/* 内联「重启 Pi」按钮与左栏待重启提醒卡（只消费 --st-* 与 squircle）。 */
+/* Inline "Restart Pi" button and left-rail pending-restart reminder card (consumes --st-* and squircle only). */
 .settings-note-restart-row {
   display: flex;
   flex-wrap: wrap;

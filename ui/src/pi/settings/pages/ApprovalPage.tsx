@@ -1,12 +1,12 @@
 /**
- * 设置 › 审批与执行（设计册第 5 节，v3 定稿）。
+ * Settings > Approval & Execution (design book section 5, v3 final).
  *
- * 落地状态：
- *   ● 何时询问 / 能碰什么（活动范围）/ 高危解锁 / 免审命令名单：实时同步到当前会话（set_approval_policy）；
- *   ● 项目信任默认：经 settings_set 写 defaultProjectTrust（先询问 / 总是信任 / 从不信任）；
- *     当前项目信任状态读 get_state.projectTrusted，两者分开显示；
- *   ● 可用工具：get_active_tools + get_all_tools 读、set_active_tools 写，改完即存，
- *     **作用域 = 当前会话**；无会话时可写设备默认 defaultTools。
+ * Implementation status:
+ *   ● When to ask / Scope / High-risk unlock / Exempt commands: synced live to current session (set_approval_policy);
+ *   ● Default project trust: writes defaultProjectTrust via settings_set (ask first / always trust / never trust);
+ *     current project trust status reads get_state.projectTrusted and renders separately;
+ *   ● Available tools: reads get_active_tools + get_all_tools, writes set_active_tools immediately on change,
+ *     **scoped to current session**; edits device default defaultTools when no session is open.
  */
 import { useMemo, useState, type ReactNode } from "react"
 import { X } from "lucide-react"
@@ -49,8 +49,9 @@ import {
   SettingsStatusBadge,
   SettingsSwitch,
 } from "../ui"
+import { t, tpl } from "../../../i18n/index.ts"
 
-/** 组标题带状态徽标（SettingsGroup 不支持徽标；这里用同一套 class 局部实现）。 */
+/** Group header with status badge (SettingsGroup has no badge slot; local helper reusing its classes). */
 function ApprovalGroup({
   label,
   tooltip,
@@ -88,8 +89,8 @@ interface ChoiceOption {
 }
 
 /**
- * 带说明的纵排单选（设计稿 .ropt.d）。整组是 ◐ / ◌ 时由 status 统一降级；
- * 复用 .settings-radio / .settings-radio-ring，只在本页补多行排版。
+ * Vertical radio option with description (design .ropt.d). Dimmed uniformly by `status` when group is ◐ / ◌;
+ * reuses .settings-radio / .settings-radio-ring, adding only multi-line layout here.
  */
 function ChoiceGroup({
   label,
@@ -149,7 +150,7 @@ function ChoiceGroup({
   )
 }
 
-/** 行尾弱签（设计稿 .tag：「默认关」）。 */
+/** Subtle trailing tag (design .tag: "Off by default"). */
 function TagChip({ children }: { children: ReactNode }) {
   return <span className="settings-tag">{children}</span>
 }
@@ -196,7 +197,7 @@ export function ApprovalPage() {
   )
   const trust = projectTrustOf(stateQuery.data)
 
-  // 即时生效：先乐观更新，写失败回滚并提示；键不变 = 同一份主机清单。
+  // Immediate effect: optimistic update, rollback and toast on write failure; unchanged key = same host list.
   const [pending, setPending] = useState<{ key: string; tools: string[] } | null>(null)
   const [saving, setSaving] = useState<string | null>(null)
   const [addingCommand, setAddingCommand] = useState(false)
@@ -278,7 +279,7 @@ export function ApprovalPage() {
         (error: unknown) => {
           setPending(null)
           setSaving(null)
-          act.notify(`保存失败：${commandErrorText(error)}`, "bad")
+          act.notify(tpl`Save failed: ${commandErrorText(error)}`, "bad")
         },
       )
       return
@@ -289,32 +290,32 @@ export function ApprovalPage() {
   }
 
   const defaultTrust = effectiveProjectTrustOf(settingsDoc.data, writer.applied)
-  const defaultTrustLabel = APPROVAL_TRUST_OPTIONS.find((option) => option.value === defaultTrust)?.label ?? "未知"
+  const defaultTrustLabel = APPROVAL_TRUST_OPTIONS.find((option) => option.value === defaultTrust)?.label ?? t("Unknown")
   const writeHint = readOnlyHintOf(settingsDoc, writer)
   const trustWriteDisabled = !writer.canWrite || settingsDoc.phase !== "ready" || writer.saving !== null
-  const trustNote = `当前项目：${APPROVAL_TRUST_STATE_LABELS[trust]} · 新项目默认策略：${defaultTrustLabel}`
+  const trustNote = tpl`Current project: ${APPROVAL_TRUST_STATE_LABELS[trust]} · New project default policy: ${defaultTrustLabel}`
   const askNote = identityRequired
-    ? "需先在「设备」启用浏览器身份，才能远程切换审批门开关。"
+    ? t("Enable browser identity in “Devices” before you can remotely toggle the approval gate.")
     : switchesPending
-      ? "正在与设备同步当前会话审批门状态…"
+      ? t("Syncing the current session’s approval gate status with the device…")
       : undefined
 
   return (
     <div className="settings-page" data-settings-page="approval">
       <SettingsPageTitle
-        title="审批与执行"
-        tooltip="通过扩展的 tool_call 权限门与项目信任实施执行边界；何时询问、范围与免审名单实时同步到当前会话。"
+        title={t("Approval & execution")}
+        tooltip={t("Enforce execution boundaries through the extended tool_call permission gate and project trust; when to ask, scope, and the approval-free list stay in sync with the current session in real time.")}
       />
 
-      {/* ● 何时询问（实时联动审批门开关 + 免审名单标志） */}
+      {/* ● When to ask (live-synced with approval gate toggle + exempt list flag) */}
       <ApprovalGroup
-        label="何时询问"
-        tooltip="实时控制当前会话工具调用的拦截策略；切换至「永不询问」需先开启下方高危解锁。"
+        label={t("When to ask")}
+        tooltip={t("Controls the approval policy for tool calls in the current session in real time. To switch to “Never ask,” first enable the high-risk unlock below.")}
         first
         note={askNote}
       >
         <ChoiceGroup
-          label="何时询问"
+          label={t("When to ask")}
           value={askMode}
           options={askOptions}
           disabled={askSwitchDisabled}
@@ -322,10 +323,10 @@ export function ApprovalPage() {
         />
       </ApprovalGroup>
 
-      {/* ● 项目信任默认策略（写 defaultProjectTrust）；当前项目状态仍只读 */}
-      <ApprovalGroup label="项目信任" tooltip={APPROVAL_TRUST_NOTE} note={trustNote}>
+      {/* ● Default project trust policy (writes defaultProjectTrust); current project state remains read-only */}
+      <ApprovalGroup label={t("Project trust")} tooltip={APPROVAL_TRUST_NOTE} note={trustNote}>
         <ChoiceGroup
-          label="项目信任"
+          label={t("Project trust")}
           value={defaultTrust ?? ""}
           options={APPROVAL_TRUST_OPTIONS}
           disabled={trustWriteDisabled}
@@ -336,13 +337,13 @@ export function ApprovalPage() {
       </ApprovalGroup>
       <SettingsWriteNote feedback={writer.feedback} fallback={writeHint} />
 
-      {/* ● 活动范围实时联动 set_approval_policy */}
+      {/* ● Activity scope live-synced with set_approval_policy */}
       <ApprovalGroup
-        label="能碰什么"
-        tooltip="限制当前会话允许读写的文件范围；切换至「完全访问」需先开启下方高危解锁。"
+        label={t("What can it access?")}
+        tooltip={t("Restrict which files the current session can read and write. To switch to “Full access,” first enable the high-risk unlock below.")}
       >
         <ChoiceGroup
-          label="能碰什么"
+          label={t("What can it access?")}
           value={effectiveScope}
           options={scopeOptions}
           onChange={(value) => {
@@ -353,11 +354,11 @@ export function ApprovalPage() {
         />
       </ApprovalGroup>
 
-      {/* ● 高危解锁 */}
-      <ApprovalGroup label="高危解锁">
+      {/* ● High-risk unlock */}
+      <ApprovalGroup label={t("High-risk unlock")}>
         <SettingsRow
           title={APPROVAL_UNLOCK_LABEL}
-          tooltip="防误触安全锁：开启后才允许在上方选择「完全访问」或「永不询问」高危档位。"
+          tooltip={t("Accidental-tap safety lock: Enable this to allow selecting the high-risk “Full Access” or “Never Ask” options above.")}
         >
           <SettingsSwitch
             label={APPROVAL_UNLOCK_LABEL}
@@ -367,20 +368,20 @@ export function ApprovalPage() {
         </SettingsRow>
       </ApprovalGroup>
 
-      {/* ● 免审命令名单 */}
+      {/* ● Exempt commands list */}
       <ApprovalGroup
-        label="免审命令名单"
-        tooltip="上方选择「名单内自动通过」时匹配的命令直接放行；仅支持单条命令或通配前缀，禁止管道与串接符。"
+        label={t("Auto-approve command list")}
+        tooltip={t("When “Auto-approve commands on the list” is selected above, matching commands are allowed directly; only single commands or wildcard prefixes are supported. Pipes and command chaining are prohibited.")}
       >
         {prefs.approvalAllowlist.length === 0 ? (
-          <SettingsRow title="尚未添加免审命令" description="仅在上方选「名单内自动通过」时生效" />
+          <SettingsRow title={t("No auto-approve commands added yet")} description={t("Only takes effect when “Auto-approve commands on the list” is selected above")} />
         ) : (
           prefs.approvalAllowlist.map((command) => (
             <SettingsRow key={command} title={<span className="settings-mono">{command}</span>}>
               <button
                 type="button"
                 className="settings-inline-btn"
-                aria-label={`移除 ${command}`}
+                aria-label={tpl`Remove ${command}`}
                 onClick={() =>
                   act.setPref(
                     "approvalAllowlist",
@@ -411,13 +412,11 @@ export function ApprovalPage() {
                     submitAddCommand()
                   }
                 }}
-                placeholder="例如 git status 或 npm run test"
-                aria-label="新增免审命令"
+                placeholder={t("For example, git status or npm run test")}
+                aria-label={t("Add auto-approve command")}
                 autoFocus
               />
-              <button type="button" className="settings-inline-btn" onClick={submitAddCommand}>
-                添加
-              </button>
+              <button type="button" className="settings-inline-btn" onClick={submitAddCommand}>{t("Add")}</button>
               <button
                 type="button"
                 className="settings-inline-btn"
@@ -426,15 +425,13 @@ export function ApprovalPage() {
                   setNewCommand("")
                   setCommandError(null)
                 }}
-              >
-                关闭
-              </button>
+              >{t("Close")}</button>
             </div>
             {commandError ? <p className="settings-row-description">{commandError}</p> : null}
           </div>
         ) : (
           <SettingsActionRow
-            title="添加命令"
+            title={t("Add command")}
             onClick={() => {
               setAddingCommand(true)
               setCommandError(null)
@@ -443,14 +440,14 @@ export function ApprovalPage() {
         )}
       </ApprovalGroup>
 
-      {/* ● 可用工具：打开会话改当前会话；未打开会话时改新会话默认 defaultTools */}
+      {/* ● Available tools: edits current session when open, otherwise device default defaultTools */}
       <ApprovalGroup
-        label="可用工具"
+        label={t("Available tools")}
         tooltip={
           canEditRoomTools
             ? APPROVAL_TOOLS_NOTE
             : canEditDefaultTools
-              ? "当前未打开会话，开关将写入设备默认可用工具（defaultTools）；仅对新会话生效。"
+              ? t("No session is currently open. The toggle will update the device's default available tools (defaultTools); it only applies to new sessions.")
               : APPROVAL_TOOLS_NOTE
         }
       >
@@ -459,15 +456,15 @@ export function ApprovalPage() {
           const lock = canEditRoomTools
             ? saving !== null || !row.available
             : !canEditDefaultTools || !row.available
-          const scopeLabel = canEditRoomTools ? "当前会话" : "新会话默认"
+          const scopeLabel = canEditRoomTools ? t("Current session") : t("Default for new sessions")
           return (
             <SettingsRow
               key={row.id}
               title={<ToolTitle row={row} />}
-              description={canEditRoomTools && !row.available ? "本机未注册这个工具" : undefined}
+              description={canEditRoomTools && !row.available ? t("This tool is not registered on this device") : undefined}
             >
               <SettingsSwitch
-                label={`${row.label}（${scopeLabel}）`}
+                label={tpl`${row.label} (${scopeLabel})`}
                 checked={on}
                 disabled={lock}
                 onChange={() => toggleTool(row)}

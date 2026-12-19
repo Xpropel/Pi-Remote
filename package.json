@@ -2,7 +2,7 @@
   "name": "pi-remote",
   "version": "2.3.0",
   "private": true,
-  "description": "pi 多端同步：本机 pi 终端的实时镜像与远程消息注入（扩展 + 双端口中转服务器）",
+  "description": "Multi-device sync for the pi terminal: live mirroring and remote message injection (extension + dual-port relay server)",
   "type": "commonjs",
   "engines": {
     "node": ">=22.18.0"

@@ -78,7 +78,7 @@ const asstMsg = (text) => ({
 
 test("envelope: Node-sealed snapshot envelope decrypts in the module (extension -> viewer direction)", async () => {
   const key = await webKey(RCK)
-  const message = asstMsg("你好，世界")
+  const message = asstMsg("Hello, world")
   const envelope = nodeEnvelope(RCK, message)
   assert.equal(isContentEnvelope(envelope), true)
   const opened = await decryptEnvelopeJson(key, envelope.ct)
@@ -90,7 +90,7 @@ test("envelope: WebCrypto-sealed ct opens under Node crypto (viewer construction
   // raw subtle encryption here: nonce12 || ct || tag16, base64.
   const key = await subtle.importKey("raw", new Uint8Array(RCK), { name: "AES-GCM" }, false, ["encrypt"])
   const nonce = globalThis.crypto.getRandomValues(new Uint8Array(12))
-  const message = { role: "user", content: "问题", timestamp: 2 }
+  const message = { role: "user", content: "question", timestamp: 2 }
   const sealed = new Uint8Array(await subtle.encrypt({ name: "AES-GCM", iv: nonce }, key, new TextEncoder().encode(JSON.stringify(message))))
   const ct = Buffer.concat([Buffer.from(nonce), Buffer.from(sealed)]).toString("base64")
   const opened = JSON.parse(nodeOpen(RCK, ct).toString("utf8"))
@@ -133,13 +133,13 @@ function liveText(state) {
 test("streaming: sealed deltas decrypt and reassemble; message_end envelope is authoritative", async () => {
   const key = await webKey(RCK)
   const empty = { ...asstMsg(""), content: [], stopReason: "pending" }
-  const full = asstMsg("你好，世界")
+  const full = asstMsg("Hello, world")
   const wire = [
     { type: "message_start", message: nodeEnvelope(RCK, empty) },
     // delta carried as a bare ct string
-    { type: "message_update", assistantMessageEvent: { type: "text_delta", contentIndex: 0, ct: nodeSeal(RCK, Buffer.from("你好，", "utf8")) } },
+    { type: "message_update", assistantMessageEvent: { type: "text_delta", contentIndex: 0, ct: nodeSeal(RCK, Buffer.from("Hello, ", "utf8")) } },
     // delta carried as an envelope JSON string
-    { type: "message_update", assistantMessageEvent: { type: "text_delta", contentIndex: 0, delta: JSON.stringify({ enc: 1, role: "assistant", h: "", ct: nodeSeal(RCK, Buffer.from("世界", "utf8")) }) } },
+    { type: "message_update", assistantMessageEvent: { type: "text_delta", contentIndex: 0, delta: JSON.stringify({ enc: 1, role: "assistant", h: "", ct: nodeSeal(RCK, Buffer.from("world", "utf8")) }) } },
     { type: "message_end", message: nodeEnvelope(RCK, full) },
   ]
   let state = emptyTranscript()
@@ -150,10 +150,10 @@ test("streaming: sealed deltas decrypt and reassemble; message_end envelope is a
     state = dispatchEvent(state, event)
     if (frame.type === "message_update" && frame.assistantMessageEvent.ct) {
       // After the first delta the live bubble already shows decrypted text.
-      assert.equal(liveText(state), "你好，")
+      assert.equal(liveText(state), "Hello, ")
     }
   }
-  assert.equal(liveText(state), "你好，世界")
+  assert.equal(liveText(state), "Hello, world")
 })
 
 test("streaming: a corrupted delta is dropped (counted), message_end still settles the text", async () => {
@@ -168,25 +168,25 @@ test("streaming: a corrupted delta is dropped (counted), message_end still settl
   })
   assert.equal(bad.drop, true)
   assert.equal(bad.failures, 1, "a dropped delta is still counted, never silent")
-  const end = await decryptRoomEvent(key, { type: "message_end", message: nodeEnvelope(RCK, asstMsg("最终文本")) })
+  const end = await decryptRoomEvent(key, { type: "message_end", message: nodeEnvelope(RCK, asstMsg("final text")) })
   state = dispatchEvent(state, end.event)
-  assert.equal(liveText(state), "最终文本")
+  assert.equal(liveText(state), "final text")
 })
 
 test("snapshot: failures become in-place placeholders and are counted; plaintext passes through", async () => {
   const key = await webKey(RCK)
-  const plainUser = { role: "user", content: "明文问题", timestamp: 1 }
-  const good = nodeEnvelope(RCK, asstMsg("答案"))
-  const bad = nodeEnvelope(WRONG_ACK, asstMsg("解不开"))
-  const sealedUser = nodeEnvelope(RCK, { role: "user", content: "秘密提问", timestamp: 2 })
+  const plainUser = { role: "user", content: "plaintext question", timestamp: 1 }
+  const good = nodeEnvelope(RCK, asstMsg("answer"))
+  const bad = nodeEnvelope(WRONG_ACK, asstMsg("undecryptable"))
+  const sealedUser = nodeEnvelope(RCK, { role: "user", content: "secret question", timestamp: 2 })
   const { messages, failures } = await decryptSnapshotMessages(key, [plainUser, good, bad, sealedUser])
   assert.equal(failures, 1)
   assert.equal(messages[0], plainUser, "plaintext element passes through untouched")
-  assert.equal(messages[1].content[0].text, "答案")
+  assert.equal(messages[1].content[0].text, "answer")
   // Position preserved, role preserved, honest placeholder body.
   assert.equal(messages[2].role, "assistant")
   assert.deepEqual(messages[2].content, [{ type: "text", text: UNDECRYPTABLE_TEXT }])
-  assert.equal(messages[3].content, "秘密提问")
+  assert.equal(messages[3].content, "secret question")
   // The decrypted list renders through the transcript with the placeholder in place.
   const state = reduceTranscript(emptyTranscript(), { type: "snapshot", messages })
   assert.equal(state.items.length, 4)
@@ -197,7 +197,7 @@ test("snapshot: failures become in-place placeholders and are counted; plaintext
 test("snapshot: with no room key every envelope becomes a LOCKED placeholder (never ciphertext, never blank, never 'corrupt')", async () => {
   const { messages, failures } = await decryptSnapshotMessages(null, [
     nodeEnvelope(RCK, asstMsg("a")),
-    { role: "user", content: "明文", timestamp: 1 },
+    { role: "user", content: "plaintext", timestamp: 1 },
     nodeEnvelope(RCK, { role: "user", content: "b", timestamp: 2 }),
   ])
   assert.equal(failures, 2)
@@ -206,12 +206,12 @@ test("snapshot: with no room key every envelope becomes a LOCKED placeholder (ne
   // say "locked, no key yet", not claim a key mismatch / corruption --
   // that wording is reserved for failures under a present key.
   assert.deepEqual(messages[0].content, [{ type: "text", text: KEY_MISSING_TEXT }])
-  assert.equal(messages[1].content, "明文")
+  assert.equal(messages[1].content, "plaintext")
   assert.equal(messages[2].content, KEY_MISSING_TEXT)
 })
 
 test("room event: with no room key the placeholder is the locked copy; with a key the corrupt copy", async () => {
-  const envelope = nodeEnvelope(RCK, asstMsg("秘密"))
+  const envelope = nodeEnvelope(RCK, asstMsg("secret"))
   const noKey = await decryptRoomEvent(null, { type: "message_end", message: envelope })
   assert.equal(noKey.failures, 1)
   assert.deepEqual(noKey.event.message.content, [{ type: "text", text: KEY_MISSING_TEXT }])
@@ -220,7 +220,7 @@ test("room event: with no room key the placeholder is the locked copy; with a ke
   assert.deepEqual(wrongKey.event.message.content, [{ type: "text", text: UNDECRYPTABLE_TEXT }])
   const noKeyText = await decryptRoomEvent(null, { type: "remote_message", text: envelope })
   assert.equal(noKeyText.event.text, KEY_MISSING_TEXT)
-  assert.equal(KEY_MISSING_LABEL, "已加密")
+  assert.equal(KEY_MISSING_LABEL, "Encrypted")
 })
 
 test("snapshot: a remote-echo envelope (sealed bare prompt text) decrypts to the plaintext echo record, not a failure", async () => {
@@ -233,27 +233,27 @@ test("snapshot: a remote-echo envelope (sealed bare prompt text) decrypts to the
     remote: true,
     timestamp: 99,
     h: "ab".repeat(32),
-    ct: nodeSeal(RCK, Buffer.from("请把我刚才让你记的暗号再原样说一遍。", "utf8")),
+    ct: nodeSeal(RCK, Buffer.from("Please repeat the passphrase I just asked you to remember verbatim.", "utf8")),
     cid: "cid-echo-1",
   }
-  const stored = nodeEnvelope(RCK, { role: "user", content: "请把我刚才让你记的暗号再原样说一遍。", timestamp: 100 })
+  const stored = nodeEnvelope(RCK, { role: "user", content: "Please repeat the passphrase I just asked you to remember verbatim.", timestamp: 100 })
   const { messages, failures } = await decryptSnapshotMessages(key, [echo, stored])
   assert.equal(failures, 0, "an authentic echo is readable, never counted as a failure")
   // Same shape the plaintext snapshot carries for an echo (remoteJson).
   assert.deepEqual(messages[0], {
     role: "user",
     remote: true,
-    content: [{ type: "text", text: "请把我刚才让你记的暗号再原样说一遍。" }],
+    content: [{ type: "text", text: "Please repeat the passphrase I just asked you to remember verbatim." }],
     timestamp: 99,
     cid: "cid-echo-1",
   })
-  assert.equal(messages[1].content, "请把我刚才让你记的暗号再原样说一遍。", "the real stored message still decrypts as JSON")
+  assert.equal(messages[1].content, "Please repeat the passphrase I just asked you to remember verbatim.", "the real stored message still decrypts as JSON")
   // Through the transcript the echo lands as a remote user bubble the
   // real message can supersede by cid, exactly like the plaintext path.
   const state = reduceTranscript(emptyTranscript(), { type: "snapshot", messages })
   const echoItem = state.items.find((item) => item.kind === "user")
   assert.ok(echoItem)
-  assert.equal(echoItem.text, "请把我刚才让你记的暗号再原样说一遍。")
+  assert.equal(echoItem.text, "Please repeat the passphrase I just asked you to remember verbatim.")
   assert.equal(echoItem.remote, true)
 })
 
@@ -273,7 +273,7 @@ test("snapshot: a corrupt echo ct still counts as a failure; non-JSON text under
     remote: true,
     timestamp: 7,
     h: "ef".repeat(32),
-    ct: nodeSeal(WRONG_ACK, Buffer.from("解不开的回显", "utf8")),
+    ct: nodeSeal(WRONG_ACK, Buffer.from("unopenable echo", "utf8")),
     cid: "cid-echo-2",
   }
   const toolText = { enc: 1, role: "toolResult", h: "ef".repeat(32), ct: nodeSeal(RCK, Buffer.from("plain tool text, not JSON", "utf8")) }
@@ -299,9 +299,9 @@ test("placeholder shapes: user keeps a string body, toolResult degrades to a lab
 
 test("firstMessage: ACK-level text envelope decrypts; a per-ct preview cache serves repeats without re-decrypting", async () => {
   const ackKey = await webKey(ACK)
-  const ctA = nodeSeal(ACK, Buffer.from("第一条消息预览", "utf8"))
-  const ctB = nodeSeal(ACK, Buffer.from("另一个会话的预览", "utf8"))
-  assert.equal(await decryptCtText(ackKey, ctA), "第一条消息预览")
+  const ctA = nodeSeal(ACK, Buffer.from("first message preview", "utf8"))
+  const ctB = nodeSeal(ACK, Buffer.from("another session preview", "utf8"))
+  assert.equal(await decryptCtText(ackKey, ctA), "first message preview")
   assert.equal(await decryptCtText(await webKey(WRONG_ACK), ctA), null, "wrong ACK opens nothing")
   // Mirror of the useRelay preview cache contract: keyed by ct, filled once.
   const cache = new Map()
@@ -313,24 +313,24 @@ test("firstMessage: ACK-level text envelope decrypts; a per-ct preview cache ser
     }
     return cache.get(ct)
   }
-  assert.equal(await previewOf(ctA), "第一条消息预览")
-  assert.equal(await previewOf(ctA), "第一条消息预览")
-  assert.equal(await previewOf(ctB), "另一个会话的预览")
+  assert.equal(await previewOf(ctA), "first message preview")
+  assert.equal(await previewOf(ctA), "first message preview")
+  assert.equal(await previewOf(ctB), "another session preview")
   assert.equal(decrypts, 2, "each ct decrypts once; repeats hit the cache")
 })
 
 test("roster: parseRooms carries enc flags and envelope previews; listed rows inherit enc", () => {
-  const preview = { enc: 1, role: "user", h: "", ct: nodeSeal(ACK, Buffer.from("预览", "utf8")) }
+  const preview = { enc: 1, role: "user", h: "", ct: nodeSeal(ACK, Buffer.from("preview", "utf8")) }
   const rooms = parseRooms([
     { id: "r-enc", deviceId: "d1", online: true, enc: 1, firstMessage: preview },
-    { id: "r-plain", deviceId: "d1", online: true, enc: 0, firstMessage: "明文预览" },
+    { id: "r-plain", deviceId: "d1", online: true, enc: 0, firstMessage: "plaintext preview" },
     { id: "r-old", deviceId: "d1", online: true },
   ])
   assert.equal(rooms[0].enc, true)
   assert.equal(rooms[0].firstMessageEnc, preview.ct)
   assert.equal(rooms[0].firstMessage, null, "ciphertext never poses as the preview text")
   assert.equal(rooms[1].enc, false)
-  assert.equal(rooms[1].firstMessage, "明文预览")
+  assert.equal(rooms[1].firstMessage, "plaintext preview")
   assert.equal(rooms[1].firstMessageEnc, undefined)
   assert.equal(rooms[2].enc, undefined, "an old relay that says nothing leaves enc unknown")
   const device = { id: "d1", name: "D", online: true }
@@ -352,7 +352,7 @@ test("search: enc-room unsupported is relabelled encrypted, in the headline and 
   ])
   assert.equal(allEnc.ok, false)
   assert.equal(errorCode(allEnc.error), "encrypted")
-  assert.equal(bodySearchErrorText("encrypted", ""), "该房间已加密，无法在中转侧搜索")
+  assert.equal(bodySearchErrorText("encrypted", ""), "This room is encrypted; it can't be searched from the relay")
   const page = {
     query: "q",
     results: [],
@@ -366,14 +366,14 @@ test("search: enc-room unsupported is relabelled encrypted, in the headline and 
   ])
   assert.equal(mixed.ok, true)
   assert.equal(mixed.page.unanswered[0].code, "encrypted")
-  assert.match(bodySearchPartialText(mixed.page), /已加密，无法在中转侧搜索/)
+  assert.match(bodySearchPartialText(mixed.page), /Encrypted; cannot search on the relay side/)
   // A plaintext room's unsupported keeps the old-device wording and code.
   const plain = mergeBodySearchReplies("q", [
     { target: { kind: "room", roomId: "r3", cwd: "/p", enc: false }, ok: false, error: new RelayError("unsupported", "unsupported") },
   ])
   assert.equal(plain.ok, false)
   assert.equal(errorCode(plain.error), "unsupported")
-  assert.equal(bodySearchErrorText("unsupported", ""), "这台设备的扩展版本不支持正文搜索")
+  assert.equal(bodySearchErrorText("unsupported", ""), "This device's extension version does not support content search")
 })
 
 test("keyInfo extraction: snapshotKeyInfoOf returns the frame's keyInfo verbatim, null for anything unusable", () => {
@@ -403,7 +403,7 @@ test("regression: a roster-pre-flagged enc room still notes its snapshot keyInfo
   //   -> processEncSnapshot decrypts with that key.
   const ackFp = "84bdcc7be95038de"
   const rckWrap = nodeSeal(ACK, RCK)
-  const sealed = nodeEnvelope(RCK, asstMsg("暗号 ZEBRA216"))
+  const sealed = nodeEnvelope(RCK, asstMsg("codeword ZEBRA216"))
   const snapshot = { type: "snapshot", room: "room-enc", enc: 1, keyInfo: { ackFp, rckWrap }, messages: [sealed] }
 
   // Roster state before the snapshot arrives: enc flagged, keyInfo absent.
@@ -420,7 +420,7 @@ test("regression: a roster-pre-flagged enc room still notes its snapshot keyInfo
   assert.ok(key, "awaitRoomKey's unwrap step must resolve a working room key")
   const { messages, failures } = await decryptSnapshotMessages(key, snapshot.messages)
   assert.equal(failures, 0)
-  assert.equal(messages[0].content[0].text, "暗号 ZEBRA216")
+  assert.equal(messages[0].content[0].text, "codeword ZEBRA216")
 
   // The pre-fix outcome for the same room, for contrast: keyInfo never
   // noted -> no key -> every envelope degrades to a placeholder.
@@ -439,12 +439,12 @@ test("B-2: delivery receipts are keyless-safe; anything carrying a sealed field 
   // the text and carries the keyed hash instead.
   assert.equal(isKeylessDeliveryReceipt({ type: "remote_message_delivered", cid: "c-1", at: 3 }), true)
   assert.equal(
-    isKeylessDeliveryReceipt({ type: "remote_message_failed", enc: 1, h: "ab".repeat(32), code: "timeout", error: "pi 没有接收这条消息", cid: "c-1", at: 3 }),
+    isKeylessDeliveryReceipt({ type: "remote_message_failed", enc: 1, h: "ab".repeat(32), code: "timeout", error: "pi did not accept this message", cid: "c-1", at: 3 }),
     true,
   )
   // The plaintext failure form (legacy bridge / plaintext room) carries
   // the text as a plain string -- still nothing for a key to open.
-  assert.equal(isKeylessDeliveryReceipt({ type: "remote_message_failed", text: "你好", error: "发送失败", cid: "c-2", at: 3 }), true)
+  assert.equal(isKeylessDeliveryReceipt({ type: "remote_message_failed", text: "hello", error: "Send failed", cid: "c-2", at: 3 }), true)
   // The echo itself is content: it stays behind the grant.
   assert.equal(isKeylessDeliveryReceipt({ type: "remote_message", enc: 1, ct: "AAAA", h: "ab".repeat(32), cid: "c-1", at: 3 }), false)
   assert.equal(isKeylessDeliveryReceipt({ type: "message_end", message: { role: "user", content: "x" } }), false)
@@ -464,18 +464,18 @@ test("B-2: a receipt passes the keyless decrypt pass untouched, and the reducer 
   assert.equal(out.drop, false)
   assert.equal(out.event, delivered, "no envelope fields: the event object is passed through by reference")
   // The settle chain the gate feeds: local echo bubble (sending) ->
-  // delivered action -> status delivered (the "发送中…" label clears).
+  // delivered action -> status delivered (the "Sending..." label clears).
   let state = emptyTranscript()
-  state = reduceTranscript(state, { type: "echo", text: "DEEPB2 你好", cid: "c-b2" })
+  state = reduceTranscript(state, { type: "echo", text: "DEEPB2 hello", cid: "c-b2" })
   assert.equal(state.items[0].status, "sending")
   state = reduceTranscript(state, { type: "delivered", cid: "c-b2" })
   assert.equal(state.items[0].status, "delivered")
   // Same for a failure receipt: the bubble lands on the failure state,
   // never back on "sending".
   let failed = emptyTranscript()
-  failed = reduceTranscript(failed, { type: "echo", text: "DEEPB2 第二条", cid: "c-b3" })
-  failed = reduceTranscript(failed, { type: "remote-failed", text: "DEEPB2 第二条", error: "pi 没有接收这条消息", cid: "c-b3" })
-  assert.equal(failed.items[0].failed, "pi 没有接收这条消息")
+  failed = reduceTranscript(failed, { type: "echo", text: "DEEPB2 second", cid: "c-b3" })
+  failed = reduceTranscript(failed, { type: "remote-failed", text: "DEEPB2 second", error: "pi did not accept this message", cid: "c-b3" })
+  assert.equal(failed.items[0].failed, "pi did not accept this message")
   // Wiring: the waiting-ack hold in processEncRoomEvent must consult the
   // predicate -- without that call the receipts still pile up behind a
   // grant that may never come.

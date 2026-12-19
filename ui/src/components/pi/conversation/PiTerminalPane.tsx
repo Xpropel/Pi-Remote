@@ -6,25 +6,26 @@ import { piDuration } from "@/components/pi/shared/format"
 import { PiTerminalCard, type PiTerminalStatus } from "./PiTerminalCard"
 import { T_SECONDARY, TOUCH_44 } from "./styles"
 import type { PiTerminalItem } from "@/components/pi/shared/types"
+import { translate as __piT, tpl } from "../../../i18n/index.ts"
 
 export interface PiTerminalPaneProps {
   items: readonly PiTerminalItem[]
   now: number
   variant: "desktop" | "phone"
-  /** 展开的命令 id（默认：运行中的那条） */
+  /** Expanded command IDs (default: currently running command) */
   openIds?: readonly string[]
-  /** 行号开关（桌面默认开，手机默认关） */
+  /** Line-number toggle (on by default on desktop, off on phone) */
   lineNumbers?: boolean
-  /** 画不画自带的工具行（默认画）；手机推入页传 false，改把 PiTerminalToolbar 放进 PiPhonePage.subHeader（M-10） */
+  /** Whether to render the built-in toolbar (default true); phone push page passes false and places PiTerminalToolbar in PiPhonePage.subHeader (M-10) */
   toolbar?: boolean
-  /** 可交互（P5.4）：自带工具行的三个钮 */
+  /** Interactive (P5.4): three actions on the built-in toolbar */
   actions?: PiTerminalActions
-  /** 会话还没载入（只点选了本机记录）：本机记录不带工具调用，列表空着不等于没跑过命令 */
+  /** Session not yet loaded (only local record selected): local records lack tool calls, so an empty list doesn't mean no commands ran */
   unloaded?: boolean
   className?: string
 }
 
-/** 结束后的耗时："0.4s"、"4.5s"、"1m 12s"；运行中 = 已用时 */
+/** Duration after completion: "0.4s", "4.5s", "1m 12s"; while running, elapsed time */
 function elapsedOf(t: PiTerminalItem, now: number): string | undefined {
   if (t.state === "running") return t.startedAt != null ? piDuration(now - t.startedAt, { zero: true }) : undefined
   const ms = t.durationMs ?? (t.startedAt != null && t.endedAt != null ? t.endedAt - t.startedAt : null)
@@ -36,14 +37,14 @@ function elapsedOf(t: PiTerminalItem, now: number): string | undefined {
 export interface PiTerminalToolbarProps {
   items: readonly PiTerminalItem[]
   variant: "desktop" | "phone"
-  /** 行号开关当前是否开着 */
+  /** Whether line numbers are currently enabled */
   lineNumbers: boolean
-  /** 可交互（P5.4）：工具行三个钮。不传 = 只展示（画廊） */
+  /** Interactive (P5.4): three toolbar actions. Omitted = display-only (gallery) */
   actions?: PiTerminalActions
   className?: string
 }
 
-/** 终端视图工具行的钮（容器给） */
+/** Toolbar actions for the terminal view (provided by container) */
 export interface PiTerminalActions {
   onToggleLineNumbers?: () => void
   onCopyOutput?: () => void
@@ -52,8 +53,8 @@ export interface PiTerminalActions {
 }
 
 /**
- * 终端视图的工具行（PiTerminalToolbar；compose from kit: GhostIconButton）："本会话 3 条命令 · 1 条在运行"+ 行号 / 复制 / 跳到最新。
- * 桌面由 PiTerminalPane 自己画；手机推入页放进 PiPhonePage.subHeader，钉在顶栏下、不随输出滚走（M-10）。
+ * Terminal view toolbar (PiTerminalToolbar; composed from kit GhostIconButton): "This session N commands · M running" + line numbers / copy / jump to latest.
+ * Desktop renders it inside PiTerminalPane; phone push page places it in PiPhonePage.subHeader, pinned under the top bar (M-10).
  */
 export function PiTerminalToolbar({ items, variant, lineNumbers, actions, className }: PiTerminalToolbarProps) {
   const phone = variant === "phone"
@@ -63,24 +64,23 @@ export function PiTerminalToolbar({ items, variant, lineNumbers, actions, classN
       data-pi-part="terminal-toolbar"
       className={cn(
         "flex shrink-0 items-center gap-1 border-b border-(--cw-divider) bg-(--cw-bg)",
-        // 手机：三个图标中心相距 52，最右一个离屏幕边 22（点击区 44×44 不出屏、相邻隔 8；§4.4；B3、R2-B-m5）
+        // Phone: icon centers spaced 52px apart, rightmost icon 22px from screen edge (44x44 hit targets stay onscreen with 8px gap; §4.4, B3, R2-B-m5)
         phone ? "h-11 gap-7 pr-2.5 pl-4" : "h-9 pr-2 pl-3.5",
         className,
       )}
     >
-      <span className={cn("min-w-0 flex-1 truncate text-(length:--cw-text-sm)", T_SECONDARY)}>
-        本会话 {items.length} 条命令{running > 0 ? ` · ${running} 条在运行` : ""}
+      <span className={cn("min-w-0 flex-1 truncate text-(length:--cw-text-sm)", T_SECONDARY)}>{__piT("This session ")}{items.length}{__piT(" commands")}{running > 0 ? tpl` · ${running} running` : ""}
       </span>
       <GhostIconButton
-        label={lineNumbers ? "隐藏行号" : "显示行号"}
+        label={lineNumbers ? __piT("Hide line numbers") : __piT("Show line numbers")}
         aria-pressed={lineNumbers}
         icon={<ListOrdered />}
         forced={lineNumbers ? "pressed" : undefined}
         className={cn(phone && TOUCH_44)}
         onClick={actions?.onToggleLineNumbers}
       />
-      <GhostIconButton label="复制输出" icon={<Copy />} className={cn(phone && TOUCH_44)} onClick={actions?.onCopyOutput} />
-      <GhostIconButton label="跳到最新" icon={<ArrowDownToLine />} className={cn(phone && TOUCH_44)} onClick={actions?.onJumpLatest} />
+      <GhostIconButton label={__piT("Copy output")} icon={<Copy />} className={cn(phone && TOUCH_44)} onClick={actions?.onCopyOutput} />
+      <GhostIconButton label={__piT("Jump to latest")} icon={<ArrowDownToLine />} className={cn(phone && TOUCH_44)} onClick={actions?.onJumpLatest} />
       {actions?.onOpenShell && (
         <GhostIconButton
           data-cw-id="pi-terminal-open-shell"
@@ -96,11 +96,11 @@ export function PiTerminalToolbar({ items, variant, lineNumbers, actions, classN
 }
 
 /**
- * 终端视图（PiTerminalPane；compose from kit: GhostIconButton；卡片是 PiTerminalCard）。
- * 本会话跑过的命令按先后排，运行中的在最下面、展开并跟随（§1.8：流内卡默认收起，这里是唯一展开输出的地方）。
- * 列哪些由容器定：本会话跑过的命令（页面重开后也从对话里的命令卡重建，不按保留期移出），所以空态只给真没跑过命令的会话；
- * 没载入的会话没有命令卡可重建，空态写"载入后才有"。
- * 从命令卡重建的条目没有起止时刻，卡上不写耗时。整套运行 / 成功 / 失败卡态推断（run-brief ⑦）。
+ * Terminal view (PiTerminalPane; composed from kit GhostIconButton and PiTerminalCard).
+ * Commands run in this session are listed chronologically, with the running one at the bottom expanded and followed (§1.8: inline cards collapse by default; this is the one place output expands).
+ * Items are decided by the container from session commands (rebuilt from command cards on reload without retention expiry), so the empty state only shows when no commands ran;
+ * unloaded sessions have no command cards to rebuild from and show "available after loading".
+ * Entries rebuilt from command cards have no start/end timestamps, so no elapsed time is shown. Running/success/failed states are inferred (run-brief ⑦).
  */
 export function PiTerminalPane({ items, now, variant, openIds, lineNumbers, toolbar = true, actions, unloaded, className }: PiTerminalPaneProps) {
   const phone = variant === "phone"
@@ -129,9 +129,9 @@ export function PiTerminalPane({ items, now, variant, openIds, lineNumbers, tool
         data-empty={unloaded ? "unloaded" : ""}
         className={cn("flex min-h-0 flex-1 flex-col items-center justify-center px-6 text-center", className)}
       >
-        <div className="text-(length:--cw-text-md) text-(--cw-text-2)">{unloaded ? "会话还没载入" : "这个会话还没有运行命令"}</div>
+        <div className="text-(length:--cw-text-md) text-(--cw-text-2)">{unloaded ? __piT("Session hasn’t loaded yet") : __piT("No commands run in this session yet")}</div>
         <div className={cn("mt-1 text-(length:--cw-text-sm)", T_SECONDARY)}>
-          {unloaded ? "发第一条消息载入后，这里会列出本会话跑过的命令" : "pi 运行命令时，输出会在这里展开"}
+          {unloaded ? __piT("Commands run in this session will appear here after you send the first message and it loads") : __piT("Output will expand here while pi runs commands")}
         </div>
       </div>
     )

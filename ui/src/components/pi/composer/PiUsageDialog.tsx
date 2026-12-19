@@ -14,6 +14,7 @@ import {
 import { MENU_DIVIDER_BORDER } from "@/components/kit"
 import { cn } from "@/lib/utils"
 import { C_ERROR, C_SECONDARY } from "./styles"
+import { translate as __piT, tpl } from "../../../i18n/index.ts"
 
 function Stat({ label, value, sub }: { label: string; value: string; sub?: string }) {
   return (
@@ -48,15 +49,15 @@ function Section({ title, children }: { title: string; children: ReactNode }) {
 export interface PiUsageDialogProps extends PiOverlayControl {
   viewport: PiLayout
   usage: PiUsageState
-  /** get_session_stats 的计数字段（data-interface §4.11.2）；P5：null = 还没回来或读失败（三格的计数写"—"） */
+  /** Count fields from get_session_stats (data-interface §4.11.2); P5: null = pending or failed (three cells show "—") */
   stats: { userMessages: number; assistantMessages: number; toolCalls: number; toolResults: number; totalMessages: number } | null
-  /** P4 可交互："刷新"（重新拉 get_session_stats / usage_state） */
+  /** P4 interactive: "Refresh" (re-fetch get_session_stats / usage_state) */
   onRefresh?: () => void
-  /** P4 可交互：关闭后焦点回哪（默认 = 打开前的焦点元素） */
+  /** P4 interactive: where focus returns after close (default = element focused before opening) */
   returnFocus?: PiReturnFocus
-  /** P5：标题下一行灰字（会话名）；不传或 null = 不写（画廊屏自己传示例会话名） */
+  /** P5: gray subtitle line under title (session name); omitted or null = hidden (gallery passes a sample session name) */
   subtitle?: ReactNode | null
-  /** P5：读取失败的说明：按钮行上方一行红字（design states「读取失败 · 重试」），弹窗不关 */
+  /** P5: load failure message shown in red above button row (design states "Load failed · Retry"); dialog stays open */
   error?: string | null
 }
 
@@ -97,23 +98,19 @@ export function PiUsageDialog({
   const footer = (
     <>
       {error && (
-        // 失败时弹窗不关：按钮行上方一行红字（M-04）；按钮照常可点
+        // Keep dialog open on failure: red text line above button row (M-04); buttons stay clickable
         <p role="alert" data-slot="pi-dialog-error" className={cn("m-0 mr-auto min-w-0 self-center truncate text-(length:--cw-text-sm)", C_ERROR)}>
           {error}
         </p>
       )}
-      <PiButton kind="outline" variant={phone ? "phone" : "desktop"} className={cn(phone && "flex-1")} onClick={isStatic ? undefined : onRefresh}>
-        刷新
-      </PiButton>
-      <PiButton variant={phone ? "phone" : "desktop"} className={cn(phone && "flex-1")} onClick={isStatic ? undefined : () => onOpenChange?.(false)}>
-        完成
-      </PiButton>
+      <PiButton kind="outline" variant={phone ? "phone" : "desktop"} className={cn(phone && "flex-1")} onClick={isStatic ? undefined : onRefresh}>{__piT("Refresh")}</PiButton>
+      <PiButton variant={phone ? "phone" : "desktop"} className={cn(phone && "flex-1")} onClick={isStatic ? undefined : () => onOpenChange?.(false)}>{__piT("Done")}</PiButton>
     </>
   )
   const count = (n: number | undefined) => (n != null ? String(n) : "—")
   return (
     <PiDialog
-      title="用量"
+      title={__piT("Usage")}
       subtitle={subtitle ?? undefined}
       viewport={viewport}
       width={480}
@@ -125,16 +122,16 @@ export function PiUsageDialog({
     >
       <div data-slot="pi-usage-dialog" className={cn("flex flex-col pt-1", phone && "[&_.min-h-8]:min-h-11")}>
         <div className="flex gap-2">
-          <Stat label="消息" value={count(stats?.totalMessages)} sub={stats ? `你 ${stats.userMessages} · pi ${stats.assistantMessages}` : undefined} />
-          <Stat label="工具调用" value={count(stats?.toolCalls)} sub={stats ? `结果 ${stats.toolResults}` : undefined} />
-          <Stat label="缓存命中" value={hit != null ? `${hit}%` : "—"} sub={t.cacheRead != null ? `缓存读取 ${piTokens(t.cacheRead)}` : undefined} />
+          <Stat label={__piT("Message")} value={count(stats?.totalMessages)} sub={stats ? tpl`You ${stats.userMessages} · pi ${stats.assistantMessages}` : undefined} />
+          <Stat label={__piT("Tool call")} value={count(stats?.toolCalls)} sub={stats ? tpl`Result ${stats.toolResults}` : undefined} />
+          <Stat label={__piT("Cache hit")} value={hit != null ? `${hit}%` : "—"} sub={t.cacheRead != null ? tpl`Cache read ${piTokens(t.cacheRead)}` : undefined} />
         </div>
-        <Section title="上下文">
+        <Section title={__piT("Context")}>
           <div className="flex min-h-11 items-center gap-3">
             <PiContextRing percent={percent} trusted={trusted} tokens={ctx?.tokens} size={28} />
             <span className="text-(length:--cw-text-md) text-(--cw-text) tabular-nums">
               {trusted && ctx?.tokens != null && ctx.contextWindow != null
-                ? `${piTokens(ctx.tokens)} / ${piTokens(ctx.contextWindow)}（${piPercent(percent ?? 0)}%）`
+                ? tpl`${piTokens(ctx.tokens)} / ${piTokens(ctx.contextWindow)} (${piPercent(percent ?? 0)}%)`
                 : ctx?.tokens != null
                   ? `${piTokens(ctx.tokens)} tokens`
                   : "—"}
@@ -142,11 +139,11 @@ export function PiUsageDialog({
           </div>
         </Section>
         <Section title="Token">
-          <KV label="输入" value={t.input != null ? piTokens(t.input) : "—"} />
-          <KV label="输出" value={t.output != null ? piTokens(t.output) : "—"} />
-          <KV label="缓存读取" value={t.cacheRead != null ? piTokens(t.cacheRead) : "—"} />
-          <KV label="缓存写入" value={t.cacheWrite != null ? piTokens(t.cacheWrite) : "—"} />
-          <KV label="合计" value={t.total != null ? piTokens(t.total) : "—"} />
+          <KV label={__piT("Input")} value={t.input != null ? piTokens(t.input) : "—"} />
+          <KV label={__piT("Output")} value={t.output != null ? piTokens(t.output) : "—"} />
+          <KV label={__piT("Cache read")} value={t.cacheRead != null ? piTokens(t.cacheRead) : "—"} />
+          <KV label={__piT("Cache write")} value={t.cacheWrite != null ? piTokens(t.cacheWrite) : "—"} />
+          <KV label={__piT("Total")} value={t.total != null ? piTokens(t.total) : "—"} />
         </Section>
       </div>
     </PiDialog>

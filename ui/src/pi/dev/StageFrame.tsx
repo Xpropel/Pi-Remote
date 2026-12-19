@@ -1,16 +1,16 @@
 /**
- * 开发画廊「对图舞台」外框（R5 P1 修复，仅 dev 工装，不进产品包）。
+ * Dev gallery "diff stage" frame (R5 P1 fix, dev tooling only, excluded from product bundle).
  *
- * 背景：`#/pi` `#/play` `#/p4` `#/live` 的对图舞台固定 1440×900 / 390×844（设计规格的 CSS 像素）。
- * 浏览器窗口放大时，舞台不随窗口变宽 → 周围出现大片空白；用户误以为是产品响应式坏了。
- * 这里只改「舞台怎么展示」：窗口比舞台大时把舞台居中、加中性网格背景 + 尺寸/用途标注 + 提示；
- * 窗口正好等于舞台尺寸时（截图线 1440×900 / 390×844）**不显示任何外框/标注**，保证对图产物与原来逐像素一致。
- * 产品 UI 是响应式的，走 `index.html`（dev server `/`），与本舞台无关。
+ * Background: `#/pi` `#/play` `#/p4` `#/live` diff stages are fixed at 1440×900 / 390×844 (design spec CSS pixels).
+ * When the browser window grows larger, the stage does not widen -> large blank margins appear around it, misleading users into thinking product responsiveness broke.
+ * This only changes how the stage is presented: when the window is larger than the stage, center the stage with a neutral dot grid + size/purpose badge + hint bar;
+ * when the window matches the stage size exactly (screenshot lines 1440×900 / 390×844), **no frame/labels are shown**, keeping diff output pixel-identical.
+ * The product UI is responsive via `index.html` (dev server `/`), unrelated to this stage.
  */
 import { useSyncExternalStore, type ReactNode } from "react"
 import { PI_STAGE, type PiStageSize } from "./registry"
 
-const STAGE_NOTE = "非产品响应式"
+const STAGE_NOTE = "Not responsive product UI"
 
 function vpLabelOf(vp: string | null | undefined): string {
   return vp && vp in PI_STAGE ? vp : "1440x900"
@@ -25,7 +25,7 @@ function viewportSize(): number {
   return window.innerWidth * 100000 + window.innerHeight
 }
 
-/** 舞台外框：窗口大于舞台（任一方向多 1px）才显示背景/标注；正好等于舞台时渲染成原来的裸舞台。 */
+/** Stage frame: only shows background/labels when the window is larger than the stage (by at least 1px in either axis); renders bare stage when exact match. */
 export function PiDevStageFrame({ vp, children }: { vp: string | null | undefined; children: ReactNode }) {
   const label = vpLabelOf(vp)
   const size = PI_STAGE[label as PiStageSize]
@@ -33,7 +33,7 @@ export function PiDevStageFrame({ vp, children }: { vp: string | null | undefine
   const winW = Math.floor(vpCode / 100000)
   const winH = vpCode % 100000
   const hasViewport = vpCode !== 0
-  // 正好等于舞台尺寸（截图线 1440×900 / 390×844）→ 原样裸舞台，保证对图逐像素不变
+  // Exact match to stage dimensions (screenshot lines 1440×900 / 390×844) -> bare stage so diffs stay pixel-identical
   const chromeShown = hasViewport && (winW !== size.width || winH !== size.height)
   const fits = hasViewport && winW >= size.width && winH >= size.height
   return (
@@ -63,15 +63,15 @@ export function PiDevStageFrame({ vp, children }: { vp: string | null | undefine
             data-pi-stage-chrome="size"
             className="pointer-events-none fixed top-4 right-4 z-50 rounded-md bg-neutral-900/85 px-3 py-1.5 font-mono text-[12px] leading-4 text-white shadow-lg"
           >
-            对图舞台 {size.width}×{size.height} · {STAGE_NOTE}
+            Diff stage {size.width}×{size.height} · {STAGE_NOTE}
           </div>
           <div
             data-pi-stage-chrome="hint"
             className="pointer-events-none fixed inset-x-0 bottom-0 z-50 bg-neutral-900/80 px-4 py-2 text-center text-[12px] leading-4 text-white"
           >
-            这里是对图工装：舞台固定 {size.width}×{size.height}（设计规格 CSS 像素），窗口放大时的空白 = 舞台外围背景。
+            Diff tooling only: stage is fixed at {size.width}×{size.height} (design spec CSS pixels); surrounding space is stage backdrop.
             <span className="mx-1 opacity-60">·</span>
-            产品 UI 是响应式的，请开 <span className="font-mono">index.html</span>（dev server <span className="font-mono">/</span>）。
+            Product UI is responsive — open <span className="font-mono">index.html</span> (dev server <span className="font-mono">/</span>).
           </div>
         </>
       ) : null}

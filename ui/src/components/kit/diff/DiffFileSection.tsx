@@ -27,26 +27,26 @@ type RowProps = Pick<
 >
 
 export interface DiffFileSectionProps extends RowProps, Omit<ComponentPropsWithoutRef<"div">, "children"> {
-  /** list = diffs view（#5 #12 #13）；card = 云端 PR 卡堆（#14 #15） */
+  /** list = diffs view (#5 #12 #13); card = cloud PR card stack (#14 #15) */
   variant?: DiffFileRowVariant
-  /** diff 本体（行与折叠条） */
+  /** Diff body (lines and fold bars) */
   rows: readonly DiffRow[]
   lang?: SyntaxLang
-  /** 受控展开 */
+  /** Controlled expanded state */
   open?: boolean
-  /** 非受控初值，默认 true（帧里的文件卡都是展开的；#12 第 1 个文件用 false） */
+  /** Uncontrolled initial state, default true (file cards in frames start expanded; #12 file 1 uses false) */
   defaultOpen?: boolean
   onOpenChange?: (open: boolean) => void
-  /** 透传给 UnifiedDiff（hoverMarker、style 覆盖列宽变量等） */
+  /** Passed through to UnifiedDiff (hoverMarker, style overrides for column width vars, etc.) */
   diffProps?: Omit<UnifiedDiffProps, "rows" | "lang">
-  /** 卡头的额外 class。各帧实测卡头高不同（#15 33.6、#14 36.3、#13 37.3），屏幕可写 "h-[36px]" 微调 */
+  /** Extra classes for the card header. Measured header heights vary per frame (#15 33.6, #14 36.3, #13 37.3); screens can pass "h-[36px]" to tune */
   headerClassName?: string
 }
 
 /**
- * 文件行 + unified diff（specs/ch3 §1.8）。点卡头展开 / 收起；收起后只剩文件行，和 DiffFileRow 一模一样。
- * 卡头里的 ↗ / 撤销 / 勾选各管各的，点它们不触发展开。
- * 外框：白卡 --cw-surface-pane、1px --cw-border、圆角 8（估计）；展开时卡头下 1px --cw-divider 接 diff。
+ * File row + unified diff (specs/ch3 §1.8). Click the header to expand/collapse; when collapsed only the file row remains, matching DiffFileRow.
+ * The header's ↗ / undo / checkbox act independently and do not toggle expansion.
+ * Outer frame: white card --cw-surface-pane, 1px --cw-border, radius 8 (estimated); when expanded, a 1px --cw-divider separates header and diff.
  */
 export function DiffFileSection({
   variant = "list",

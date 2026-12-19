@@ -9,44 +9,45 @@ import { homeShort } from "@/pi/model/newSession"
 import { usePiMenuClose } from "./menuClose"
 import { PiSheetSearch } from "./PiSheetSearch"
 import { C_SECONDARY, ROW_FOCUS, type CVariant } from "./styles"
+import { t, tpl } from "../../../i18n/index.ts"
 
 export interface PiFolderPickerProps extends Omit<ComponentProps<"div">, "children" | "onSelect"> {
   variant: CVariant
-  /** 工作区那一行的说法：「在这台 Mac 上」/「在 MacBook Pro 上」（newSession.deviceScopeLabel） */
+  /** Workspace row phrasing: "on this Mac" / "on MacBook Pro" (newSession.deviceScopeLabel) */
   scopeLabel: string
-  /** 设备平台（darwin / macos / win32 / windows / linux…）：工作区行的平台图标 + 二级搜索框文案 */
+  /** Device platform (darwin / macos / win32 / windows / linux...): workspace row icon + submenu search placeholder */
   platform: string
-  /** 这台设备最近用过的文件夹（完整路径，按会话 updatedAt） */
+  /** Folders recently used on this device (full paths, ordered by session updatedAt) */
   recent: string[]
-  /** 二级菜单的文件夹列表：白名单目录 + 最近用过的，去重（folderBrowser.knownFoldersOf） */
+  /** Submenu folder list: allowlisted dirs + recent dirs, deduplicated (folderBrowser.knownFoldersOf) */
   knownFolders: string[]
-  /** 能不能打开文件夹浏览器（设备在线、attach 支持 fs.browse、浏览根目录非空） */
+  /** Whether the folder browser can open (device online, attach supports fs.browse, browseRoots non-empty) */
   canBrowse: boolean
-  /** canBrowse=false 时「打开文件夹…」置灰的原因（spec §5.1-6 的三种文案） */
+  /** Reason "Open folder..." is disabled when canBrowse=false (three messages from spec §5.1-6) */
   browseReason?: string | null
-  /** 显示用：把浏览根目录前缀写成 `~/`（设备的 Device.browseRoots）；不给就显示完整路径 */
+  /** Display helper: shorten browse root prefix to "~/" (device.browseRoots); shows full path if omitted */
   homeRoots?: string[]
-  /** 当前选中的文件夹（完整路径）；「最近」组里打勾 */
+  /** Currently selected folder (full path); checked in "Recent" group */
   value?: string
-  /** true = 静态态；不传时取 PiStaticContext */
+  /** true = static mode; defaults to PiStaticContext */
   static?: boolean
-  /** 选中一个文件夹（完整路径）。桌面菜单自己关；手机 sheet 由宿主关（PiMenuCloseContext） */
+  /** Select a folder (full path). Desktop menu dismisses itself; host dismisses mobile sheet (PiMenuCloseContext) */
   onSelect?: (path: string) => void
-  /** 「打开文件夹…」：宿主打开 PiFolderBrowser */
+  /** "Open folder...": host opens PiFolderBrowser */
   onBrowse?: () => void
-  /** 两个搜索框的输入变化都上报（本地过滤不受它影响；留作宿主埋点 / 断言用） */
+  /** Report input changes from both search fields (does not affect local filtering; reserved for telemetry/assertions) */
   onSearch?: (query: string) => void
-  /** 静态态：桌面二级菜单默认展开 / 手机默认停在这一页（画廊截图用） */
+  /** Static mode: expand desktop submenu / start mobile sheet on page 2 by default (for gallery screenshots) */
   initialPage?: "root" | "folders"
 }
 
-/** 平台名的中文写法（二级搜索框文案「搜索这台 Mac…」；认不出来就写「这台设备」） */
+/** Friendly platform name (for submenu search placeholder "Search this Mac..."; falls back to "this device") */
 function platformScopeName(platform: string): string {
   const key = (platform || "").trim().toLowerCase()
   if (key === "macos" || key === "darwin" || key === "mac") return "Mac"
   if (key === "windows" || key === "win32" || key === "win") return "Windows"
   if (key === "linux") return "Linux"
-  return "设备"
+  return t("Device")
 }
 
 const PHONE_ROW = cn("flex min-h-[52px] w-full items-center gap-3 border-b border-solid px-1 text-left last:border-b-0", MENU_DIVIDER_BORDER, ROW_FOCUS)
@@ -55,13 +56,13 @@ const GROUP_LABEL = "pt-1 pb-1 text-[13px] leading-[18px]"
 const EMPTY_NOTE = "px-2 py-1.5 text-(length:--cw-text-sm) leading-(--cw-leading-sm)"
 
 /**
- * 文件夹选择（P9 C，spec §5.1-2 / §5.5）：先选设备，再只列这台设备的文件夹——两个层级、不混设备。
- * 顶层 = 搜索框「搜索文件夹…」→「最近」（这台设备最近用过的目录，`~/` 开头，当前项打勾）→ 分隔线 →
- * 「工作区」组一行（平台图标 + scopeLabel，接二级菜单）。
- * 二级 = 搜索框「搜索这台 Mac…」→ 文件夹列表（白名单 + 最近，去重）→ 分隔线 →「打开文件夹…」
- * （FolderOpen；canBrowse=false 时置灰并在行下写原因）。
- * compose from kit: MenuSurface / MenuSearch / MenuLabel / MenuItem / MenuSeparator / Submenu，参照 replica 的 kit RepoPicker（图 18）。
- * 桌面是可交互菜单 / 静态帧（画廊）两种形态；手机在 PiSheet 里一页一页往下走，二级页顶部有返回箭头，行高 52。
+ * Folder picker (P9 C, spec §5.1-2 / §5.5): pick device first, then list only that device's folders -- two levels, never mixed.
+ * Top level = search "Search folders..." -> "Recent" (recent dirs on this device, "~/" prefix, current checked) -> divider ->
+ * "Workspace" row (platform icon + scopeLabel, opens submenu).
+ * Submenu = search "Search this Mac..." -> folder list (allowlisted + recent, deduped) -> divider -> "Open folder..."
+ * (FolderOpen; disabled with reason underneath when canBrowse=false).
+ * compose from kit: MenuSurface / MenuSearch / MenuLabel / MenuItem / MenuSeparator / Submenu, modeled on replica kit RepoPicker (fig 18).
+ * Supports interactive/static desktop menu modes; mobile drills page-by-page inside PiSheet with a back arrow and 52px rows.
  */
 export function PiFolderPicker(props: PiFolderPickerProps) {
   const {
@@ -83,11 +84,11 @@ export function PiFolderPicker(props: PiFolderPickerProps) {
     ...rest
   } = props
   const isStatic = usePiStatic(staticProp)
-  // 桌面菜单的行为层（static / Radix dropdown）；手机 sheet 里不用，但 hook 要在所有 return 之前调
+  // Desktop menu behavior layer (static / Radix dropdown); unused in mobile sheet, called before early returns
   const menuSurface = usePiMenuSurface()
   const close = usePiMenuClose()
   const scopeName = platformScopeName(platform)
-  const searchPlaceholder = `搜索这台 ${scopeName}…`
+  const searchPlaceholder = tpl`Search this ${scopeName}…`
   const [query, setQuery] = useState("")
   const [subQuery, setSubQuery] = useState("")
   const [page, setPage] = useState<"root" | "folders">(initialPage === "folders" ? "folders" : "root")
@@ -111,12 +112,12 @@ export function PiFolderPicker(props: PiFolderPickerProps) {
   }
   const recentShown = filterFolders(query, recent)
   const knownShown = filterFolders(subQuery, knownFolders)
-  const emptyRecent = query.trim() ? "没有匹配的文件夹" : "这台设备上还没有用过文件夹"
-  const emptyKnown = subQuery.trim() ? "没有匹配的文件夹" : "这台设备上没有已知的文件夹"
+  const emptyRecent = query.trim() ? t("No matching folders") : t("No folders have been used on this device yet")
+  const emptyKnown = subQuery.trim() ? t("No matching folders") : t("No known folders on this device")
 
   /**
-   * 桌面：MenuSurface（静态 div / Radix 下拉由所在 MenuSurface 决定）+ 从「工作区」行接出的 Submenu。
-   * 有搜索框的锚定菜单打开时焦点进搜索框（design §4.7 焦点表），静态态不抢焦点。
+   * Desktop: MenuSurface (static div or Radix dropdown determined by parent MenuSurface) + Submenu attached to "Workspace" row.
+   * Anchored menus with search focus the input on open (design §4.7 focus table); static mode skips autofocus.
    */
   const focusSearch = (event: Event) => {
     event.preventDefault()
@@ -130,18 +131,18 @@ export function PiFolderPicker(props: PiFolderPickerProps) {
         onOpenAutoFocus={isStatic ? undefined : focusSearch}
         data-slot="pi-folder-picker"
         data-cw-id="pi-folder-picker"
-        aria-label="选择文件夹"
+        aria-label={t("Select folder")}
         className={cn("w-[300px]", className)}
         {...rest}
       >
         <MenuSearch
           ref={searchRef}
-          placeholder="搜索文件夹…"
-          aria-label="搜索文件夹"
+          placeholder={t("Search folders…")}
+          aria-label={t("Search folders")}
           value={query}
           onValueChange={changeQuery}
         />
-        <MenuLabel className={C_SECONDARY}>最近</MenuLabel>
+        <MenuLabel className={C_SECONDARY}>{t("Recent")}</MenuLabel>
         {recentShown.length === 0 ? (
           <div data-slot="pi-folder-empty" className={cn(EMPTY_NOTE, C_SECONDARY)}>
             {emptyRecent}
@@ -161,7 +162,7 @@ export function PiFolderPicker(props: PiFolderPickerProps) {
           ))
         )}
         <MenuSeparator />
-        <MenuLabel className={C_SECONDARY}>工作区</MenuLabel>
+        <MenuLabel className={C_SECONDARY}>{t("Workspace")}</MenuLabel>
         <Submenu
           data-cw-id="pi-folder-workspace"
           icon={<PiPlatformIcon platform={platform} size={16} className="text-(--cw-icon-fg)" />}
@@ -173,7 +174,7 @@ export function PiFolderPicker(props: PiFolderPickerProps) {
         >
           <MenuSearch
             placeholder={searchPlaceholder}
-            aria-label={`搜索这台 ${scopeName}`}
+            aria-label={tpl`Search this ${scopeName}`}
             value={subQuery}
             onValueChange={changeSubQuery}
           />
@@ -196,16 +197,14 @@ export function PiFolderPicker(props: PiFolderPickerProps) {
             ))
           )}
           <MenuSeparator />
-          <MenuItem data-cw-id="pi-folder-browse" icon={<FolderOpen />} disabled={!canBrowse} onSelect={browse}>
-            打开文件夹…
-          </MenuItem>
+          <MenuItem data-cw-id="pi-folder-browse" icon={<FolderOpen />} disabled={!canBrowse} onSelect={browse}>{t("Open folder…")}</MenuItem>
           {!canBrowse && browseReason ? <BrowseReason>{browseReason}</BrowseReason> : null}
         </Submenu>
       </MenuSurface>
     )
   }
 
-  // 手机：sheet 里两页（最近 / 工作区），二级页顶部返回箭头；行高 52（spec §5.1-7）
+  // Mobile: two pages inside sheet (Recent / Workspace), back arrow on subpage header; 52px rows (spec §5.1-7)
   const phoneRows = page === "root" ? recentShown : knownShown
   return (
     <div
@@ -227,14 +226,14 @@ export function PiFolderPicker(props: PiFolderPickerProps) {
         </button>
       )}
       <PhoneSearch
-        placeholder={page === "root" ? "搜索文件夹…" : searchPlaceholder}
-        ariaLabel={page === "root" ? "搜索文件夹" : `搜索这台${scopeName}`}
+        placeholder={page === "root" ? t("Search folders…") : searchPlaceholder}
+        ariaLabel={page === "root" ? t("Search folders") : tpl`Search this ${scopeName}`}
         isStatic={isStatic}
         value={page === "root" ? query : subQuery}
         onValueChange={page === "root" ? changeQuery : changeSubQuery}
       />
-      {page === "root" && <div className={cn(GROUP_LABEL, C_SECONDARY)}>最近</div>}
-      <div role="menu" aria-label="文件夹" className="flex flex-col">
+      {page === "root" && <div className={cn(GROUP_LABEL, C_SECONDARY)}>{t("Recent")}</div>}
+      <div role="menu" aria-label={t("Folder")} className="flex flex-col">
         {phoneRows.length === 0 ? (
           <div data-slot="pi-folder-empty" className={cn(EMPTY_NOTE, C_SECONDARY)}>
             {page === "root" ? emptyRecent : emptyKnown}
@@ -259,7 +258,7 @@ export function PiFolderPicker(props: PiFolderPickerProps) {
         {page === "root" ? (
           <>
             <div aria-hidden className={PHONE_DIVIDER} />
-            <div className={cn(GROUP_LABEL, C_SECONDARY)}>工作区</div>
+            <div className={cn(GROUP_LABEL, C_SECONDARY)}>{t("Workspace")}</div>
             <button
               type="button"
               data-cw-id="pi-folder-workspace"
@@ -282,7 +281,7 @@ export function PiFolderPicker(props: PiFolderPickerProps) {
               className={cn(PHONE_ROW, "disabled:text-(--cw-text-4)")}
             >
               <FolderOpen aria-hidden strokeWidth={1.5} className="size-5 shrink-0" />
-              <span className={cn("min-w-0 flex-1 truncate text-[15px] leading-[20px]", canBrowse ? "text-(--cw-text)" : "text-(--cw-text-4)")}>打开文件夹…</span>
+              <span className={cn("min-w-0 flex-1 truncate text-[15px] leading-[20px]", canBrowse ? "text-(--cw-text)" : "text-(--cw-text-4)")}>{t("Open folder…")}</span>
             </button>
             {!canBrowse && browseReason ? <BrowseReason>{browseReason}</BrowseReason> : null}
           </>
@@ -292,7 +291,7 @@ export function PiFolderPicker(props: PiFolderPickerProps) {
   )
 }
 
-/** canBrowse=false 的原因：写在「打开文件夹…」行下面（灰字、可换行） */
+/** Reason canBrowse=false: rendered beneath "Open folder..." (muted, wrapping allowed) */
 function BrowseReason({ children }: { children: ReactNode }) {
   return (
     <div
@@ -313,7 +312,7 @@ interface PhoneSearchProps {
   onValueChange: (value: string) => void
 }
 
-/** 手机 sheet 顶部的搜索行（交互 = 16px 真输入框，防 iOS 聚焦放大；静态 = 同一版式的占位行） */
+/** Mobile sheet top search row (interactive = 16px real input to prevent iOS zoom; static = matching placeholder row) */
 function PhoneSearch({ placeholder, ariaLabel, isStatic, value, onValueChange }: PhoneSearchProps) {
   if (isStatic) {
     return (

@@ -1,9 +1,9 @@
-// P11 mock 工装（task-37 M1）单测：
-// 1. 数据字典/场景/六套预设完整、确定性（无 wall clock/随机）；
-// 2. PiSidebarData 契约形状（设备/工作区/会话/状态/摘要/时间/身份位）；
-// 3. 纯 reducer：pin/archive/group/device/width/collapse/search；
-// 4. 生产隔离：产品代码不 import dev fixture、不出现 P11_DEV_ 标记、Settings 挂载不注入 dev 数据；
-// 5. package.json 注册本测试 + gallery e2e 工装存在。
+// P11 mock harness (task-37 M1) unit tests:
+// 1. Data dictionary / scenarios / presets are complete and deterministic (no wall clock / random);
+// 2. PiSidebarData contract shape (device / workspace / session / status / summary / time / identity);
+// 3. Pure reducers: pin / archive / group / device / width / collapse / search;
+// 4. Production isolation: product code does not import dev fixtures, P11_DEV_ markers, or dev data in Settings;
+// 5. package.json registers this test + gallery e2e harness exists.
 import test from "node:test"
 import assert from "node:assert/strict"
 import fs from "node:fs"
@@ -41,7 +41,7 @@ const ROOT = path.resolve(HERE, "..")
 const params = (query = "") => p11PreviewParamsOf(new URLSearchParams(query))
 const base = () => p11SidebarDataOf(params("skin=cursor&theme=dark&scenario=base-expanded"))
 
-test("场景表与两套 gallery 预设", () => {
+test("scenario table and two gallery presets", () => {
   assert.ok(P11_DESKTOP_SCENARIOS.length >= 12)
   assert.ok(P11_MOBILE_SCENARIOS.length >= 8)
   assert.equal(new Set(P11_DESKTOP_SCENARIOS.map((scenario) => scenario.id)).size, P11_DESKTOP_SCENARIOS.length)
@@ -55,32 +55,32 @@ test("场景表与两套 gallery 预设", () => {
   }
 })
 
-test("base 数据字典：设备/身份/工作区/状态/摘要/时间逐字", () => {
+test("base data dictionary: exact device / identity / workspace / status / summary / time values", () => {
   const data = base()
   assert.equal(data.width, SIDEBAR_WIDTH_DEFAULT)
   assert.equal(data.collapsed, false)
   assert.equal(data.serverName, P11_DEV_SERVER_NAME)
   assert.equal(data.now, P11_DEV_NOW)
   assert.equal(data.devices.length, 2)
-  assert.deepEqual(data.devices.map((device) => device.name), ["MacBook Pro", "Windows 电脑"])
+  assert.deepEqual(data.devices.map((device) => device.name), ["MacBook Pro", "Windows PC"])
   assert.equal(data.selectedDeviceId, P11_DEV_DEVICE_ID)
   assert.equal(data.groups.length, 3)
-  assert.deepEqual(data.groups.map((group) => group.label), ["Pi-Remote", "LLM 论文", "杂项"])
+  assert.deepEqual(data.groups.map((group) => group.label), ["Pi-Remote", "LLM Papers", "Misc"])
   const sessions = data.groups.flatMap((group) => group.sessions)
   assert.equal(sessions.length, P11_DEV_SESSION_SPECS.length)
   assert.deepEqual(sessions.map((session) => session.status.tone), ["running", "waiting", "error", "running", "idle", "error"])
   assert.equal(sessions.filter((session) => session.selected).length, 1)
-  assert.equal(sessions.find((session) => session.selected)?.title, "修复 relay 重连掉线")
+  assert.equal(sessions.find((session) => session.selected)?.title, "Fix relay reconnect drop")
   const waiting = sessions.find((session) => session.status.tone === "waiting")
   assert.equal(waiting?.timeLabel, "12m")
-  assert.equal(waiting?.summary, "等你确认部署方案")
-  assert.equal(sessions.find((session) => session.id === "deploy-perm")?.summary, "构建失败：权限不足")
+  assert.equal(waiting?.summary, "Waiting for deploy plan confirmation")
+  assert.equal(sessions.find((session) => session.id === "deploy-perm")?.summary, "Build failed: permission denied")
   assert.equal(sessions.find((session) => session.id === "relay-reconnect")?.repo, "your-org/Pi-Remote")
   assert.equal(sessions.find((session) => session.id === "relay-reconnect")?.cwd, "~/CLI/Pi-Remote")
   assert.equal(sessions.find((session) => session.id === "relay-reconnect")?.deviceName, "MacBook Pro")
 })
 
-test("确定性：重复构建 deepEqual，无 wall clock", () => {
+test("determinism: repeated builds are deepEqual with no wall clock", () => {
   assert.deepEqual(base(), base())
   assert.equal(JSON.stringify(base()), JSON.stringify(base()))
   const source = fs.readFileSync(path.join(ROOT, "ui/src/pi/dev/sidebar/fixtures.ts"), "utf8").replace(/\/\*[\s\S]*?\*\//g, "").replace(/\/\/.*$/gm, "")
@@ -88,7 +88,7 @@ test("确定性：重复构建 deepEqual，无 wall clock", () => {
   assert.equal(/Date\.now\s*\(/.test(source), false)
 })
 
-test("场景：devices-3 / pin-archive / busy-many / empty / long-titles / menu / search / folders", () => {
+test("scenarios: devices-3 / pin-archive / busy-many / empty / long-titles / menu / search / folders", () => {
   const three = p11SidebarDataOf(params("scenario=devices-3"))
   assert.equal(three.devices.length, 3)
   assert.equal(three.devices[2].online, false)
@@ -112,20 +112,20 @@ test("场景：devices-3 / pin-archive / busy-many / empty / long-titles / menu 
   assert.ok(identity.serverName.length > P11_DEV_SERVER_NAME.length)
 })
 
-test("纯 reducer：选中 / pin / archive / group / device / width / collapse / search", () => {
+test("pure reducers: select / pin / archive / group / device / width / collapse / search", () => {
   const start = base()
   const selectedKey = start.groups[1].sessions[0].key
   const selected = p11SelectSession(start, selectedKey)
   assert.equal(selected.groups.flatMap((group) => group.sessions).filter((session) => session.selected).length, 1)
   assert.equal(selected.groups[1].sessions[0].selected, true)
-  // pin：进入置顶分区，再取消回原组
+  // pin: moves into pinned section, toggling again returns to original group
   const pinned = p11TogglePin(start, selectedKey)
   assert.equal(pinned.groups[0].kind, "pinned")
   assert.equal(pinned.groups[0].sessions[0].key, selectedKey)
   const unpinned = p11TogglePin(pinned, selectedKey)
-  assert.equal(unpinned.groups.some((group) => group.kind === "pinned"), false) // 唯一置顶被取消 → 分区消失
-  assert.equal(unpinned.groups.flatMap((group) => group.sessions).some((session) => session.key === selectedKey), true) // 回原组
-  // archive：行消失
+  assert.equal(unpinned.groups.some((group) => group.kind === "pinned"), false) // removing sole pin hides pinned section
+  assert.equal(unpinned.groups.flatMap((group) => group.sessions).some((session) => session.key === selectedKey), true) // back in original group
+  // archive: row disappears
   const archived = p11ToggleArchive(start, selectedKey)
   assert.equal(archived.groups.flatMap((group) => group.sessions).some((session) => session.key === selectedKey), false)
   const grouped = p11ToggleGroup(start, "pi")
@@ -143,7 +143,7 @@ test("纯 reducer：选中 / pin / archive / group / device / width / collapse /
   assert.equal(p11CloseSearch(search).search.open, false)
   const filtered = p11SetSearchQuery(search, "relay")
   assert.ok((filtered.search.results ?? []).every((row) => row.label.includes("relay")))
-  // actions 绑定 reducer（预览交互路径）
+  // actions bound to reducers (preview interaction path)
   let state = start
   const actions = p11DevActions((updater) => { state = updater(state) })
   actions.toggleGroup("pi")
@@ -152,7 +152,7 @@ test("纯 reducer：选中 / pin / archive / group / device / width / collapse /
   assert.equal(state.width, 220)
 })
 
-test("移动数据：抽屉/列表共用数据、摘要/时间/A11y 文案来源", () => {
+test("mobile data: drawer/list share data, summary/time/a11y text sources", () => {
   const list = p11MobileDataOf(p11PreviewParamsOf(new URLSearchParams("surface=mobile&scenario=list-base&mode=list&page=list")))
   assert.equal(list.groups.length, 3)
   const sessions = list.groups.flatMap((group) => group.sessions)
@@ -163,7 +163,7 @@ test("移动数据：抽屉/列表共用数据、摘要/时间/A11y 文案来源
   assert.deepEqual(drawer.groups.map((group) => group.label), list.groups.map((group) => group.label))
 })
 
-test("生产隔离：产品代码不 import dev fixture/标记", () => {
+test("production isolation: product code does not import dev fixtures or markers", () => {
   const offenders = []
   const walk = (dir) => {
     for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
@@ -181,7 +181,7 @@ test("生产隔离：产品代码不 import dev fixture/标记", () => {
   assert.deepEqual(offenders, [])
 })
 
-test("package.json 注册本测试", () => {
+test("package.json registers this test", () => {
   const pkg = JSON.parse(fs.readFileSync(path.join(ROOT, "package.json"), "utf8"))
   assert.ok(pkg.scripts.test.includes("test/pi-p11-mock.test.mjs"))
 })

@@ -4,12 +4,12 @@ import { APPROVAL_CHOICE_DENY, APPROVAL_CHOICE_ONCE, APPROVAL_CHOICE_SESSION, AP
 import type { ApprovalPolicyScope } from "./dialog-approval";
 import { decryptTextCt, encryptAckText, encryptTextCt } from "./crypto";
 
-/* ---------------- 对话框观察 tap（O1）：安装 / 捕获 / 自检 / 还原 ---------------- */
+/* ---------------- Dialog observation tap (O1): install / capture / self-check / restore ---------------- */
 
-/** 在 session_start（bindSession 尾部）与自检自愈路径调用：把当前 ctx.ui 上的
- *  dialog 四方法与 fire-and-forget 全族 wrap 一层。已带 TAP_TAG 的方法直接接管
- *  （wrap 只做一次，闭包经 tapSink 找当前 Bridge）。本机无 UI（hasUI=false）不装。
- *  装不上（赋值不生效等）→ tapState=failed，UI 侧自动回退 ui_prompt 信号模式。 */
+/** Called on session_start (end of bindSession) and self-heal paths: wraps the 4 dialog methods and the
+ *  fire-and-forget observe family on ctx.ui. Methods already carrying TAP_TAG are taken over directly
+ *  (wrapped once; closures locate the active Bridge via tapSink). Skipped when hasUI=false.
+ *  If wrapping fails (e.g. non-writable property), tapState=failed and UI falls back to ui_prompt signal mode. */
 export function bridgeInstallDialogTap(bridge: any) {
   try {
     const ctx: any = bridge.ctx;
@@ -41,25 +41,25 @@ export function bridgeInstallDialogTap(bridge: any) {
       if (bridge.tapState !== "ok") {
         bridge.tapState = "ok";
         bridge.tapMissed = 0;
-        log("dialog tap 已安装（观察模式：弹窗内容可见）");
+        log("dialog tap installed (observe mode: dialog contents visible)");
         bridge.emitExtStatus();
       }
     } else if (bridge.tapState === "ok") {
       bridge.tapState = "failed";
-      log("dialog tap 安装不完整，已回退信号模式");
+      log("dialog tap installation incomplete; fell back to signal mode");
       bridge.emitExtStatus();
     }
   } catch (e: any) {
-    log("dialog tap 安装失败（已忽略，本机不受影响）:", e?.message);
+    log("dialog tap installation failed (ignored; local UI unaffected):", e?.message);
   }
 }
 
-/** 会话关闭时还原被 wrap 的方法（仍是 tapSink 属主才做，避免拆掉新 Bridge 接管的 wrap）。 */
+/** Restore wrapped methods on session close (only if still tapSink owner, to avoid stripping a newer Bridge's wrap). */
 export function bridgeUninstallDialogTap(bridge: any) {
-  // 接管持留的 dialog 先按取消落定：会话正在拆，不调原方法、不留挂起 promise（与属主无关，先于还原）
+  // Cancel held dialogs first: session is tearing down, do not call original methods or leave dangling promises (runs regardless of ownership)
   try { bridge.releaseAllHeldDialogs("cancel"); } catch {}
   try { if (bridge.reclaimableLocalDialogs) bridge.reclaimableLocalDialogs.clear(); } catch {}
-  bridge.localOpenDialogs.clear(); // 已交回本机的登记随会话关闭一并作废（发现 A-5）
+  bridge.localOpenDialogs.clear(); // Clear entries handed back to local along with session close (finding A-5)
   try {
     if (tapSink.bridge !== bridge) return;
     tapSink.bridge = null;
@@ -75,7 +75,7 @@ export function bridgeUninstallDialogTap(bridge: any) {
   } catch {}
 }
 
-/** dialog 方法被调用（wrap 内同步执行）：组 dialog_open 帧并登记在开表。返回 dialogId。 */
+/** Dialog method invoked (runs synchronously in wrap): build dialog_open frame and register in open map. Returns dialogId. */
 export function bridgeNoteDialogCapture(bridge: any, kind: string, args: any[]): string | null {
   try {
     const id = `dlg-${++bridge.tapSeq}`;
@@ -84,7 +84,7 @@ export function bridgeNoteDialogCapture(bridge: any, kind: string, args: any[]):
     bridge.tapCaptures += 1;
     bridge.tapMissed = 0;
     bridge.tapLastCaptureAt = startedAt;
-    if (bridge.tapState === "failed") bridge.tapState = "ok"; // 捕获恢复 = 自愈
+    if (bridge.tapState === "failed") bridge.tapState = "ok"; // Capture recovery = self-heal
     bridge.emitEvent(buildDialogOpen(kind, args, id, startedAt));
     return id;
   } catch {
@@ -92,32 +92,33 @@ export function bridgeNoteDialogCapture(bridge: any, kind: string, args: any[]):
   }
 }
 
-/** dialog 的 promise 落定（wrap 内挂的 then 回调）：发 dialog_close 并销账。 */
+/** Dialog promise settled (via then hook in wrap): emit dialog_close and clear tracking. */
 export function bridgeNoteDialogClosed(bridge: any, dialogId: string, outcome: string) {
   try {
-    bridge.localOpenDialogs.delete(dialogId); // 交回本机的登记同步销账（发现 A-5）
+    bridge.localOpenDialogs.delete(dialogId); // Clear local-release tracking as well (finding A-5)
     if (!bridge.tapOpenDialogs.delete(dialogId)) return;
     bridge.emitEvent({ type: "dialog_close", dialogId, outcome, at: Date.now() });
   } catch {}
 }
 
-/* ---------------- 对话框应答接管（O2）：持留 / 裁决 / 落回 ----------------
- * 语义定版（定版说明第一部分 §2）：接管不是竞速——门控（开关 AND viewer 在线）全真时
- * 不调原方法、桥持 promise 等远程裁决；任一不成立走 O1 透传，与今天逐字一致。
- * fail-open 红线：tap 自检失效整体退回透传；连接断开把持留 dialog 交回本机弹窗；
- * 任何路径都不许让调用方的 promise 永久挂起或无声消失。 */
+/* ---------------- Remote dialog answer takeover (O2): hold / decide / fall back ----------------
+ * Design semantics (part 1 section 2): takeover is not a race — when the gate (switch AND viewer online) holds,
+ * skip calling the local method and hold the promise for remote resolution; otherwise pass through like O1.
+ * Fail-open invariant: tap self-check failure falls back to passthrough; disconnect hands held dialogs back to local;
+ * no path may leave the caller's promise hanging forever or silently dropped. */
 
-/** 按 pi 原语义的"取消"返回值：confirm 回 false，其余回 undefined。 */
+/** pi's native cancel return value: false for confirm, undefined for all others. */
 export function bridgeDialogCancelValue(bridge: any, kind: string): any {
   return kind === "confirm" ? false : undefined;
 }
 
-/** 直连远程应答门控（ask_user / 审批门）：不依赖本机 ctx.ui tap 包装，只要开关开、有 viewer 在线且已注册房间即可接管。 */
+/** Direct remote-answer gate (ask_user / approval gate): does not depend on ctx.ui tap wrapping; active when switch is on, viewers are online, and a room is registered. */
 export function bridgeCanRemoteAnswerDirect(bridge: any): boolean {
   return !!(bridge.dialogAnswerEnabled && bridge.dialogGateHasViewers && bridge.roomId);
 }
 
-/** 门控翻真（viewer 回到房间、刷新重连，或在只读卡上点“开启网页回答”）时，把正在本机终端等待的可回收 ask_user 弹窗无缝升级为远程可答卡。 */
+/** When the gate flips true (viewer returns, reconnects, or clicks "Enable web answering" on a read-only card),
+ *  seamlessly promote waiting reclaimable local ask_user dialogs into remote answerable cards. */
 export function bridgeReclaimLocalDialogs(bridge: any) {
   if (!bridge.canRemoteAnswerDirect()) return;
   if (!bridge.reclaimableLocalDialogs || !bridge.reclaimableLocalDialogs.size) return;
@@ -126,11 +127,10 @@ export function bridgeReclaimLocalDialogs(bridge: any) {
   }
 }
 
-/** dialog 调用入口（wrap 内同步执行）：门控全真返回桥持的 promise，否则返回 null 落回透传。
- *  接管的 dialog 按调用顺序排队，同一时刻只一个处于可应答态（与本机单焦点对齐）。
- *  onSettle（可选）在该 dialog 唯一落定时恰好回调一次、带落定原因
- *  （answered / denied / timeout / aborted / local）：resolve 值本身装不下原因，
- *  需要按原因区分后续文案的生产者（如审批门）靠它分辨「用户拒绝」与「无人应答」。 */
+/** Dialog entry point (runs synchronously inside wrap): returns a held promise when gated on, else null to fall through.
+ *  Held dialogs queue in FIFO order with at most one active (matching single-focus local UI).
+ *  Optional onSettle fires exactly once with the settle reason (answered / denied / timeout / aborted / local)
+ *  so producers like the approval gate can distinguish explicit refusal from no response. */
 export function bridgeBeginDialog(
   bridge: any,
   kind: string,
@@ -140,11 +140,11 @@ export function bridgeBeginDialog(
   beginOpts?: { directRemote?: boolean; allowFreeText?: boolean },
 ): Promise<any> | null {
   if (!bridge.dialogAnswerEnabled || !bridge.dialogGateHasViewers) return null;
-  if (!beginOpts?.directRemote && bridge.tapState !== "ok") return null; // 自检失效 → O2 tap 透传整体退回本机；直连生产者不依赖 tap
+  if (!beginOpts?.directRemote && bridge.tapState !== "ok") return null; // Failed self-check falls back to local for O2 tap; direct producers don't rely on tap
   if (!bridge.roomId) return null;
   const opts = kind !== "editor" && args[2] && typeof args[2] === "object" ? args[2] : null;
   const signal = opts ? opts.signal : null;
-  if (signal && signal.aborted) return null; // 已中止的调用落回原方法，按 pi 原语义处理
+  if (signal && signal.aborted) return null; // Already-aborted call falls through to original method per pi semantics
   const id = `dlg-${++bridge.tapSeq}`;
   let resolveFn: (value: any) => void = () => {};
   let rejectFn: (err: any) => void = () => {};
@@ -173,8 +173,8 @@ export function bridgeBeginDialog(
   return promise;
 }
 
-/** 排队首个 dialog 点亮为可应答态：登记进 tap 在开表（与 O1 捕获同一本账，
- *  自检新鲜度与 Host 诊断 open 数都认它），发带 answerable 的 dialog_open，起裁决计时。 */
+/** Activate the head queued dialog as answerable: track it in tapOpenDialogs (same ledger as O1 captures for
+ *  self-check freshness and Host diag open count), emit dialog_open with answerable:true, and start the timeout timer. */
 export function bridgeActivateHeldDialog(bridge: any, entry: any) {
   entry.active = true;
   bridge.dialogActiveId = entry.id;
@@ -185,8 +185,8 @@ export function bridgeActivateHeldDialog(bridge: any, entry: any) {
   bridge.tapLastCaptureAt = entry.startedAt;
   const open = buildDialogOpen(entry.kind, entry.args, entry.id, entry.startedAt);
   open.answerable = true;
-  // 超时由桥裁决：opts.timeout 优先（已在 open 帧里），没有就用协议登记的桥侧上限；
-  // 兜底值写回帧里——观看端倒计时与重连补发后的剩余时限（startedAt+timeout 重算）同源
+  // Timeout is enforced by the bridge: opts.timeout wins, otherwise use protocol's bridge cap;
+  // write the fallback back onto the frame so viewer countdowns and reconnect remaining-time math share one source.
   const limit = (PROTOCOL.limits as any).dialogAnswerTimeoutMs;
   const ms = typeof open.timeout === "number" && open.timeout > 0
     ? open.timeout
@@ -196,8 +196,8 @@ export function bridgeActivateHeldDialog(bridge: any, entry: any) {
   entry.timer = setTimeout(() => {
     try { bridge.settleHeldDialog(entry, bridge.dialogCancelValue(entry.kind), "timeout"); } catch {}
   }, ms);
-  // 不 unref：这个定时器一响就要 resolve 掉宿主那个 promise，是正确性依赖而不是保洁定时器。
-  // unref 之后事件循环一空进程就退，持留 dialog 永远不落定（与 attach.cjs 前台窗口定时器同一条教训）。
+  // Do NOT unref: this timer resolves the host's held promise and is required for correctness, not housekeeping.
+  // Unref'ing it would let an otherwise idle process exit with a permanently unsettled dialog.
 }
 
 export function bridgeActivateNextHeldDialog(bridge: any) {
@@ -222,8 +222,8 @@ export function bridgeFireDialogSettle(bridge: any, entry: any, reason: string) 
   }
 }
 
-/** 持留 dialog 的唯一落定出口：resolve + （点亮过的）发 dialog_close{reason,note?} + 点亮下一个。
- *  note 只进 close 帧供广播呈现，绝不进 resolve 值（pi 值域装不下，定版明文）。 */
+/** Single settle exit for held dialogs: resolve + (if activated) emit dialog_close{reason,note?} + activate next.
+ *  note rides only in the close frame for broadcast display, never in the resolved value. */
 export function bridgeSettleHeldDialog(bridge: any, entry: any, value: any, reason: string, note?: string, noteEnc?: string) {
   if (entry.settled) return;
   entry.settled = true;
@@ -252,7 +252,7 @@ export function bridgeSettleHeldDialog(bridge: any, entry: any, value: any, reas
   if (wasActive) bridge.activateNextHeldDialog();
 }
 
-/** 排队中的 dialog 被 abort：从未点亮过，不发任何帧，静默按取消 resolve。 */
+/** Queued dialog aborted before activation: emit no frame and silently resolve with cancel value. */
 export function bridgeDropQueuedDialog(bridge: any, entry: any) {
   if (entry.settled) return;
   entry.settled = true;
@@ -267,7 +267,7 @@ export function bridgeDropQueuedDialog(bridge: any, entry: any) {
   entry.resolve(bridge.dialogCancelValue(entry.kind));
 }
 
-/** 远程答案 → resolve 值（与 pi 原语义逐字对齐）。形状不合法回 { ok:false }。 */
+/** Map remote answer to resolve value matching pi semantics. Returns { ok:false } for invalid shapes. */
 export function bridgeDialogAnswerValue(bridge: any, entry: any, msg: any): { ok: boolean; value?: any } {
   const action = typeof msg.action === "string" ? msg.action : "";
   if (action === "deny") return { ok: true, value: bridge.dialogCancelValue(entry.kind) };
@@ -275,8 +275,7 @@ export function bridgeDialogAnswerValue(bridge: any, entry: any, msg: any): { ok
     return action === "allow" ? { ok: true, value: true } : { ok: false };
   }
   if (entry.kind === "multiselect") {
-    // 多选（G3）：应答带 values 数组（与 value 互斥）；按选项表过滤伪造值、去重并按
-    // min/maxSelect 裁决，不满足回 bad_args 不落定——resolve 值域为 string[]
+    // Multiselect (G3): answer carries a values array (mutually exclusive with value); filter forged options, dedupe, and enforce min/maxSelect (bad_args leaves dialog unsettled).
     if (action !== "submit") return { ok: false };
     const options = Array.isArray(entry.args[1]) ? entry.args[1].map((v: any) => String(v ?? "")) : [];
     const mopts = entry.args[2] && typeof entry.args[2] === "object" ? entry.args[2] : {};
@@ -290,7 +289,7 @@ export function bridgeDialogAnswerValue(bridge: any, entry: any, msg: any): { ok
   if (entry.kind === "select") {
     const options = Array.isArray(entry.args[1]) ? entry.args[1].map((v: any) => String(v ?? "")) : [];
     if (options.includes(value)) return { ok: true, value };
-    // 允许自由输入的 ask_user 单选：支持网页端在保留选项列表的同时直接提交自定义回答（一步完成，无需销毁选项切二段弹窗）
+    // Free-text-enabled ask_user single select: allow web clients to submit custom answers directly without a second input dialog
     if (entry.allowFreeText && value.trim()) {
       return { ok: true, value: { __askLocalFreeText: value.trim() } };
     }
@@ -327,10 +326,10 @@ export function bridgeSealKeyFileInvalid(bridge: any): boolean {
 export function bridgeNoteSealKeyFileFault(bridge: any) {
   if (!bridge.sealKeyFileInvalid()) return;
   const bad = bridge.deviceKey.invalidContentKeys as { account: string; slot: string; bytes: number }[];
-  const parts = bad.map((b) => "账号 " + b.account + " 的" + (b.slot === "prev" ? "上一把" : "当前") + "内容钥" + (b.bytes < 0 ? "无法 base64 解码" : "解码后 " + b.bytes + " 字节（应为 32 字节）"));
-  bridge.sealKeyFault = "设备钥文件的内容钥无效：" + parts.join("；");
+  const parts = bad.map((b) => "account " + b.account + " " + (b.slot === "prev" ? "previous" : "current") + " content key " + (b.bytes < 0 ? "cannot be base64-decoded" : "decoded to " + b.bytes + " bytes (expected 32 bytes)"));
+  bridge.sealKeyFault = "Invalid content key in device key file: " + parts.join("; ");
   bridge.sealFaultAnnounced = true;
-  log("错误：" + bridge.sealKeyFault + "。受影响账号的对话文本无法密封：加密房间的对话框只显示结构、没有正文（fail-closed，不会发明文）。请重新配对或重生成设备钥文件后重启扩展；诊断见 get_host_diag 的 seal 段。");
+  log("Error: " + bridge.sealKeyFault + ". Dialog text for affected accounts cannot be sealed: dialogs in encrypted rooms will show structure only with no body (fail-closed; never sends plaintext). Re-pair or regenerate the device key file and restart the extension; see the seal section of get_host_diag.");
   try { recordDiagError(bridge.sealKeyFault); } catch {}
 }
 
@@ -345,11 +344,11 @@ export function bridgeNoteSealFailure(bridge: any, what: string, err?: any) {
   const detail = err instanceof Error ? err.message : err ? String(err) : "";
   if (detail) bridge.sealLastError = detail;
   if (!bridge.sealKeyFault) {
-    bridge.sealKeyFault = "对话文本密封失败（" + what + "）" + (detail ? "：" + detail : "");
+    bridge.sealKeyFault = "Failed to seal dialog text (" + what + ")" + (detail ? ": " + detail : "");
   }
   if (!bridge.sealFaultAnnounced) {
     bridge.sealFaultAnnounced = true;
-    log("错误：对话文本密封失败（" + what + "）：" + (detail || "未知错误") + "。加密房间的对话框将只显示结构、没有正文（fail-closed，不会发明文）；请检查设备钥文件的内容钥，或重新配对/重生成设备钥后重启扩展。后续失败只计数不再逐条刷日志，诊断见 get_host_diag 的 seal 段。");
+    log("Error: Failed to seal dialog text (" + what + "): " + (detail || "Unknown error") + ". Dialogs in encrypted rooms will show structure only with no body (fail-closed; never sends plaintext). Check content keys in the device key file, or re-pair/regenerate the device key and restart the extension. Subsequent failures only increment the counter; see the seal section of get_host_diag.");
     try { recordDiagError(bridge.sealKeyFault); } catch {}
   }
 }
@@ -359,7 +358,7 @@ export function bridgeNoteSealFailure(bridge: any, what: string, err?: any) {
  *  sealKeyFileInvalid), so only runtime faults clear here. */
 export function bridgeNoteSealSuccess(bridge: any) {
   if (bridge.sealFaultAnnounced && !bridge.sealKeyFileInvalid()) {
-    log("对话文本密封已恢复正常");
+    log("Dialog text sealing recovered");
     bridge.sealKeyFault = null;
   }
   if (!bridge.sealKeyFileInvalid()) bridge.sealFaultAnnounced = false;
@@ -481,9 +480,9 @@ export function bridgeOpenSealedAnswer(bridge: any, msg: any): { ok: boolean; ms
   return { ok: true, msg: out };
 }
 
-/** relay 转来的 dialog_answer（先答广播）：只有当前可应答的那一个能被 resolve；
- *  迟到 / 排队中 / 未知 id 一律回 dialog_gone；形状不合法回 bad_args（dialog 仍可答）。
- *  回执统一走 dialog_answer_result 帧（aid 对号）。 */
+/** Handle dialog_answer forwarded by relay (first answer wins): only the currently active dialog can be resolved;
+ *  late / queued / unknown ids reply dialog_gone; invalid shapes reply bad_args (dialog remains answerable).
+ *  Acknowledgements go out as dialog_answer_result frames matched by aid. */
 export function bridgeNoteDialogAnswer(bridge: any, msg: any) {
   const aid = typeof msg.aid === "string" ? msg.aid : "";
   const dialogId = typeof msg.dialogId === "string" ? msg.dialogId : "";
@@ -535,10 +534,10 @@ export function bridgeNoteDialogAnswer(bridge: any, msg: any) {
   }
 }
 
-/* ---------------- G1 ask_user：开关 / 激活 / 执行 ---------------- */
+/* ---------------- G1 ask_user: switch / activation / execution ---------------- */
 
-/** 是否有「别家」同名 ask_user 工具已注册（pi-ask 等）：有则按二选一口径 ours 保持未激活（§3.4）。
- *  只能凭 sourceInfo.path 判定：路径缺失时无法证明是别家，按自家处理（不误伤）。 */
+/** Check whether another extension already registered an ask_user tool (e.g. pi-ask): if so, keep ours inactive (section 3.4).
+ *  Decided only via sourceInfo.path; if missing, treat as ours to avoid false suppression. */
 export function bridgeForeignAskUserPresent(bridge: any): boolean {
   try {
     const all = bridge.pi && typeof bridge.pi.getAllTools === "function" ? bridge.pi.getAllTools() : [];
@@ -551,7 +550,7 @@ export function bridgeForeignAskUserPresent(bridge: any): boolean {
   } catch { return false; }
 }
 
-/** 按当前意图（开关 AND 无冲突 AND 注册成功）把 ask_user 同步进/出 active set。幂等，处处兜底。 */
+/** Sync ask_user into/out of active tools according to switch, conflict check, and registration status. Idempotent. */
 export function bridgeSyncAskUserActivation(bridge: any) {
   const pi = bridge.pi;
   if (!pi || typeof pi.getActiveTools !== "function" || typeof pi.setActiveTools !== "function") return;
@@ -567,22 +566,22 @@ export function bridgeSyncAskUserActivation(bridge: any) {
   if (bridge.foreignAskUserPresent()) {
     if (!bridge._askConflictLogged) {
       bridge._askConflictLogged = true;
-      log("检测到其他扩展已注册同名 ask_user 工具：按二选一口径，本扩展的 ask_user 保持未激活（如需改用本扩展的，请先停用对方）");
+      log("Detected another extension registering ask_user: keeping this extension's ask_user inactive (disable the other extension to use ours)");
     }
     if (has) remove();
     return;
   }
   if (!has) {
-    try { pi.setActiveTools([...active, ASK_USER_TOOL_NAME]); } catch (e: any) { log("激活 ask_user 失败:", e?.message); }
+    try { pi.setActiveTools([...active, ASK_USER_TOOL_NAME]); } catch (e: any) { log("Failed to activate ask_user:", e?.message); }
   }
 }
 
-/** ask_user 开关下达（ask_user_switch 帧）：仅内存，重启回默认（env 初始值）。 */
+/** Apply ask_user switch (ask_user_switch frame): in-memory only, resets to env default on restart. */
 export function bridgeSetAskUserEnabled(bridge: any, enabled: boolean) {
   const on = enabled === true;
   if (on !== bridge.askUserEnabled) {
     bridge.askUserEnabled = on;
-    log("ask_user 工具:", on ? "开" : "关");
+    log("ask_user tool:", on ? "on" : "off");
     // The device truth changed: re-emit the snapshot so viewers align
     // their switch display with the device (same rule as setApprovalGate).
     try { bridge.emitExtStatus(); } catch {}
@@ -604,9 +603,9 @@ function remainingAskOpts(opts: any, deadline: number, reclaimCount: number): an
   return next;
 }
 
-/** 运行一次可回收的本机 dialog：挂上子 AbortController 并向 bridge.reclaimableLocalDialogs 登记；
- *  若等待期间 viewer 回到房间或开启网页回答，bridgeReclaimLocalDialogs 会中止本机选择器，
- *  本函数仅在「确认是回收中止且未收到真实回答」时返回 ASK_RECLAIM，由外层无缝切回远程持留。 */
+/** Run a reclaimable local dialog: attach a child AbortController and register with bridge.reclaimableLocalDialogs.
+ *  If a viewer returns or enables web answering during the wait, bridgeReclaimLocalDialogs aborts the local picker;
+ *  returns ASK_RECLAIM only when canceled for promotion with no real answer so the outer loop seamlessly switches back to remote hold. */
 async function runReclaimableLocal(
   bridge: any,
   curOpts: any,
@@ -650,12 +649,12 @@ async function runReclaimableLocal(
   }
 }
 
-/** ask_user 工具本体（§3.2/§3.3）：所有题型统一走直连远程持留 + 本机回退（含无 UI 远程作答与热回收），
- *  取消/超时/异常一律规范化为「未作答」结果，绝不抛错（抛错会让模型误判工具故障而重试）。 */
+/** ask_user tool body (sections 3.2/3.3): routes all question types through direct remote hold + local fallback (including headless remote answering and hot reclaim).
+ *  Cancel/timeout/error always normalize to an unanswered result and never throw (throwing makes models misdiagnose a tool failure and retry). */
 export async function bridgeExecuteAskUser(bridge: any, params: any, ctx: any, signal?: any): Promise<any> {
   const p = params && typeof params === "object" ? params : {};
   const question = typeof p.question === "string" ? p.question.trim() : "";
-  if (!question) return askResultError("ask_user 需要非空的 question 参数。请重新提问。");
+  if (!question) return askResultError("ask_user requires a non-empty question parameter. Please ask again.");
   const hasUi = !!(ctx && ctx.hasUI !== false && ctx.ui);
   if (!hasUi && !bridge.canRemoteAnswerDirect()) return askResultUnanswered("no_ui");
   const ui = hasUi ? ctx.ui : null;
@@ -667,7 +666,7 @@ export async function bridgeExecuteAskUser(bridge: any, params: any, ctx: any, s
   try {
     if (p.kind === "confirm") {
       const ok = await bridge.askConfirmHeldOrLocal(ui, title, typeof p.detail === "string" ? p.detail : "", opts);
-      return askResultOk(ok ? "是" : "否", "confirm");
+      return askResultOk(ok ? "Yes" : "No", "confirm");
     }
     if (Array.isArray(p.options) && p.options.length) {
       const v = validateAskOptions(p.options);
@@ -678,24 +677,24 @@ export async function bridgeExecuteAskUser(bridge: any, params: any, ctx: any, s
       if (picked === undefined) return askResultUnanswered();
       if (isAskLocalFreeText(picked)) return askResultOk(picked.__askLocalFreeText, "select+input");
       if (sentinelAt >= 0 && picked === display[sentinelAt]) {
-        // 哨兵自由项：紧接二段 input；二段取消/空白 = 整问取消，不再发第三段
+        // Sentinel free-text option: follow with a second-stage input; cancel/blank cancels the whole question
         const text = await bridge.askInputHeldOrLocal(ui, title, typeof p.placeholder === "string" ? p.placeholder : undefined, opts);
         if (typeof text !== "string" || !text.trim()) return askResultUnanswered();
         return askResultOk(text, "select+input");
       }
-      // 推荐项被选中时把答案还原成选项原文（去掉「（推荐）」标记）
+      // Restore raw option text (strip "(Recommended)" marker) when the recommended option is picked
       return askResultOk(recAt >= 0 && picked === display[recAt] ? v.options[recAt] : picked, "select");
     }
     const text = await bridge.askInputHeldOrLocal(ui, title, typeof p.placeholder === "string" ? p.placeholder : undefined, opts);
     if (typeof text !== "string" || !text.trim()) return askResultUnanswered();
     return askResultOk(text, "input");
   } catch (e: any) {
-    log("ask_user dialog 异常（按未作答处理）:", e?.message);
+    log("ask_user dialog error (treated as unanswered):", e?.message);
     return askResultUnanswered();
   }
 }
 
-/** ask_user 二元确认的应答通道：直连 beginDialog（支持无 UI 远程作答），回落本机原 confirm（避免重复捕获）。 */
+/** Confirmation channel for ask_user: direct beginDialog (supports headless remote answering), falling back to original local confirm (avoids double capture). */
 export async function bridgeAskConfirmHeldOrLocal(bridge: any, ui: any, title: string, detail: string, opts: any): Promise<boolean> {
   const localConfirm = () => {
     if (!ui) return Promise.resolve(false);
@@ -718,7 +717,7 @@ export async function bridgeAskConfirmHeldOrLocal(bridge: any, ui: any, title: s
   }
 }
 
-/** ask_user 自由文本的应答通道（单问及哨兵二段共用）：直连 beginDialog + 可回收本机回退。 */
+/** Free-text input channel for ask_user (shared by direct prompts and sentinel second stage): direct beginDialog + reclaimable local fallback. */
 export async function bridgeAskInputHeldOrLocal(bridge: any, ui: any, title: string, placeholder: string | undefined, opts: any): Promise<any> {
   const deadline = opts && typeof opts.timeout === "number" && opts.timeout > 0 ? Date.now() + opts.timeout : 0;
   for (let reclaims = 0; reclaims <= MAX_ASK_RECLAIMS; reclaims++) {
@@ -755,10 +754,9 @@ export async function bridgeAskInputHeldOrLocal(bridge: any, ui: any, title: str
   return undefined;
 }
 
-/** ask_user 单选的应答通道（A-1）：与多选同构——先向 dialog 子系统登记持留
- *  （门控全真时由远程裁决，resolve 值仍是展示选项，远程选哨兵后的二段 input
- *  流程不变）；不接管时本机渲染走 askSelectLocal（带可回收 AbortSignal），
- *  若等待期间 viewer 回到房间或开启网页回答则无缝升级回远程可答卡。 */
+/** Single-select channel for ask_user (A-1): mirrors multiselect — register held dialog first
+ *  (when gated on, resolved remotely and sentinel still triggers second-stage input);
+ *  otherwise render locally via askSelectLocal (with reclaimable AbortSignal) so returning viewers promote it seamlessly. */
 export async function bridgeAskSelectHeldOrLocal(bridge: any, ui: any, ctx: any, title: string, display: string[], opts: any, allowFreeText: boolean): Promise<any> {
   const deadline = opts && typeof opts.timeout === "number" && opts.timeout > 0 ? Date.now() + opts.timeout : 0;
   for (let reclaims = 0; reclaims <= MAX_ASK_RECLAIMS; reclaims++) {
@@ -794,12 +792,9 @@ export async function bridgeAskSelectHeldOrLocal(bridge: any, ui: any, ctx: any,
   return undefined;
 }
 
-/** ask_user 单选的本机（终端）渲染（A-1）：宿主能展示自定义组件时（TUI 模式
- *  且 ui.custom 可用）用安全选择器——打字进缓冲、回车只在缓冲为空时确认高亮项，
- *  不再把用户顺手输入的消息吞掉并误答第一项。其余环境（RPC 模式、旧宿主）
- *  回退宿主原 select（优先 tap 保存的原函数，与 dialog 交回本机时 release 调的
- *  是同一个本体），行为与此前逐字一致。自定义组件若被宿主无声吞掉（promise
- *  落定但组件从未 settle），不伪造成取消——同样回退宿主 select，问题保持可答。 */
+/** Local terminal renderer for ask_user single-select (A-1): uses the safe custom picker when TUI + ui.custom are available —
+ *  typing goes into a buffer and Enter confirms only when the buffer is empty, avoiding accidental selection of the first option.
+ *  Falls back to the host's original select elsewhere (or if the host silently swallows ui.custom without settling). */
 export async function bridgeAskSelectLocal(bridge: any, ui: any, ctx: any, title: string, display: string[], opts: any, allowFreeText: boolean): Promise<any> {
   const canCustom = !!ctx && (ctx as any).mode === "tui" && !!ui && typeof ui.custom === "function";
   if (canCustom) {
@@ -809,9 +804,9 @@ export async function bridgeAskSelectLocal(bridge: any, ui: any, ctx: any, title
       const result = await ui.custom((tui: any, theme: any, kb: any, done: (v: any) => void) =>
         factory(tui, theme, kb, (v: any) => { doneCalled = true; done(v); }));
       if (doneCalled) return result;
-      log("ask_user 本机自定义选择器未生效（宿主未展示），回退宿主选择器");
+      log("ask_user custom local picker did not render (host skipped it); falling back to host select");
     } catch (e: any) {
-      log("ask_user 本机自定义选择器异常，回退宿主选择器:", e?.message);
+      log("ask_user custom local picker threw; falling back to host select:", e?.message);
     }
   }
   const orig = bridge.tapOriginals.get("select");
@@ -819,13 +814,10 @@ export async function bridgeAskSelectLocal(bridge: any, ui: any, ctx: any, title
   return ui.select(title, display, opts);
 }
 
-/** ask_user 多选形态（§5 路线 B）：pi 没有多选 dialog、custom() 远程不可传输——由桥
- *  直接向 dialog 子系统登记一个 kind=multiselect 的持留 dialog（beginDialog 的持留 /
- *  单活队列 / 超时 / settle 机器全复用，resolve 值域扩为 string[]）。
- *  门控不满足时 beginDialog 回 null、或接管中途门控失效被交回本机时（release），都走
- *  本机兜底 askMultiLocalFallback。应答回来的是「展示选项」（含推荐标记），在此按位还原
- *  成选项原文再交模型，与单选的还原口径一致。取消/超时/产出不满足 minSelect 一律
- *  规范化为未作答，与 G1 同语义、绝不抛错。 */
+/** Multi-select mode for ask_user (section 5 route B): pi has no native multi-select dialog and custom() isn't transportable,
+ *  so register a kind=multiselect held dialog (reusing hold/queue/timeout/settle with string[] resolve domain).
+ *  Falls back to askMultiLocalFallback when ungated or released back to local; restores raw option labels from display strings.
+ *  Cancel/timeout/below-minSelect always normalize to unanswered without throwing. */
 export async function bridgeExecuteAskMulti(bridge: any, title: string, options: string[], p: any, ui: any, opts: any): Promise<any> {
   const { display, recAt } = prepareAskOptions(options, typeof p.recommended === "number" ? p.recommended : -1, false);
   const range = multiSelectRange(display.length, p.minSelect, p.maxSelect);
@@ -838,7 +830,7 @@ export async function bridgeExecuteAskMulti(bridge: any, title: string, options:
     const held = bridge.beginDialog("multiselect", [title, display, mopts], release, undefined, { directRemote: true });
     picked = held ? await held : await release();
   } catch (e: any) {
-    log("ask_user 多选 dialog 异常（按未作答处理）:", e?.message);
+    log("ask_user multiselect dialog error (treated as unanswered):", e?.message);
     return askResultUnanswered();
   }
   if (!Array.isArray(picked)) return askResultUnanswered();
@@ -848,28 +840,24 @@ export async function bridgeExecuteAskMulti(bridge: any, title: string, options:
   return askResultMultiOk(answers);
 }
 
-/** 多选本机兜底（§5）：逐项 confirm 序列——每项问一次「选择「X」？」，达到 maxSelect
- *  即停（后面的自动不选）。选 confirm 序列而不是 ctx.ui.custom()：custom 的组件契约
- *  依赖 TUI 组件模型、本文件零依赖口径下无可传输实现，且 RPC 形态下 custom 直接回
- *  undefined；confirm 是既有四种 dialog 之一，本机/RPC 都可用，还顺带走 tap 管道。
- *  confirm 的 false 无法区分「不选」与「取消/超时」（pi 语义即如此），从宽按不选处理、
- *  序列继续；最终产出由 executeAskMulti 按 minSelect 复核，不满足按未作答收口。
- *  返回展示选项数组（与远程 resolve 同值域）。 */
+/** Local fallback for multi-select (section 5): sequential confirm prompts asking `Select "<option>"?` until maxSelect is reached.
+ *  Uses confirm instead of custom() so it works in both TUI and RPC modes and flows through tap; false cannot distinguish decline
+ *  from cancel/timeout, so it treats false as skip and validates minSelect at the end. Returns display option strings. */
 export async function bridgeAskMultiLocalFallback(bridge: any, ui: any, title: string, display: string[], max: number, opts: any): Promise<string[]> {
   if (!ui || typeof ui.confirm !== "function") return [];
   const picked: string[] = [];
   for (const option of display) {
     if (picked.length >= max) break;
     let yes = false;
-    try { yes = (await ui.confirm(title, `选择「${option}」？`, opts)) === true; } catch { yes = false; }
+    try { yes = (await ui.confirm(title, `Select "${option}"?`, opts)) === true; } catch { yes = false; }
     if (yes) picked.push(option);
   }
   return picked;
 }
 
-/* ---------------- G2 工具审批门：开关 / 裁决 ---------------- */
+/* ---------------- G2 Tool approval gate: switch / decision ---------------- */
 
-/** 审批门开关下达（approval_gate_switch 帧）：仅内存；tier/tools 只在合法时更新。 */
+/** Apply approval gate switch (approval_gate_switch frame): in-memory only; update tier/tools only when valid. */
 export function bridgeSetApprovalGate(bridge: any, cfg: any) {
   if (!cfg || typeof cfg !== "object") return;
   let changed = false;
@@ -886,37 +874,37 @@ export function bridgeSetApprovalGate(bridge: any, cfg: any) {
     changed = true;
   }
   if (changed) {
-    log("工具审批门:", bridge.approvalGateEnabled ? `开（策略 ${bridge.approvalGateTier}）` : "关");
-    // 设备侧真值变了：补发 ext_status，观看端的开关显示按设备对齐
+    log("Tool approval gate:", bridge.approvalGateEnabled ? `on (tier ${bridge.approvalGateTier})` : "off");
+    // Device-side truth changed: re-emit ext_status so viewers align their toggles with the device
     try { bridge.emitExtStatus(); } catch {}
   }
 }
 
-/** 读取或更新当前房间的扩展侧审批策略（执行范围 + bash 免审名单）。 */
+/** Read or update extension-side approval policy for the current room (execution scope + bash allowlist). */
 export function bridgeGetApprovalPolicy(bridge: any) {
   return { scope: bridge.approvalScope, allowlist: [...bridge.approvalCommandAllowlist] };
 }
 
 export function bridgeSetApprovalPolicy(bridge: any, args: any) {
   if (!args || typeof args !== "object" || Array.isArray(args)) {
-    throw new RemoteError("bad_args", "set_approval_policy 需要对象参数");
+    throw new RemoteError("bad_args", "set_approval_policy requires an object argument");
   }
   if (args.scope !== undefined) {
     if (typeof args.scope !== "string" || !(APPROVAL_SCOPES as readonly string[]).includes(args.scope)) {
-      throw new RemoteError("bad_args", "approval scope 只能是 read-only、workspace 或 full");
+      throw new RemoteError("bad_args", "approval scope must be read-only, workspace, or full");
     }
     bridge.approvalScope = args.scope as ApprovalPolicyScope;
   }
   if (args.allowlist !== undefined) {
-    if (!Array.isArray(args.allowlist)) throw new RemoteError("bad_args", "allowlist 必须是字符串数组");
-    if (args.allowlist.length > 64) throw new RemoteError("bad_args", "allowlist 条目过多（上限 64）");
+    if (!Array.isArray(args.allowlist)) throw new RemoteError("bad_args", "allowlist must be an array of strings");
+    if (args.allowlist.length > 64) throw new RemoteError("bad_args", "Too many allowlist entries (limit: 64)");
     const out: string[] = [];
     const seen = new Set<string>();
     for (const rawItem of args.allowlist) {
-      if (typeof rawItem !== "string") throw new RemoteError("bad_args", "allowlist 每项必须是字符串");
+      if (typeof rawItem !== "string") throw new RemoteError("bad_args", "Each allowlist entry must be a string");
       const text = rawItem.trim();
       if (!text || text.length > 160 || /[\u0000-\u001f\u007f]/.test(text)) {
-        throw new RemoteError("bad_args", "allowlist 命令不合法（需 1-160 字符且不含控制字符）");
+        throw new RemoteError("bad_args", "Invalid allowlist command (must be 1-160 characters with no control characters)");
       }
       if (!seen.has(text)) {
         seen.add(text);
@@ -925,13 +913,13 @@ export function bridgeSetApprovalPolicy(bridge: any, args: any) {
     }
     bridge.approvalCommandAllowlist = out;
   }
-  log("审批策略:", `scope=${bridge.approvalScope}`, `allowlist=${bridge.approvalCommandAllowlist.length}`);
+  log("Approval policy:", `scope=${bridge.approvalScope}`, `allowlist=${bridge.approvalCommandAllowlist.length}`);
   return { ok: true, scope: bridge.approvalScope, allowlist: [...bridge.approvalCommandAllowlist] };
 }
 
-/** tool_call 审批裁决（§4）：放行回 undefined，拦截回 { block:true, reason }。
- *  本方法不吞异常——弹窗/宿主异常向上抛，由 pi 按 fail-safe block 处理（审批语义）。
- *  ask_user 自身豁免：它是向用户提问的工具，再套一层审批只会把提问变成审批题。 */
+/** tool_call approval verdict (section 4): return undefined to allow, or { block:true, reason } to block.
+ *  Does not swallow exceptions — dialog/host errors bubble up so pi fails safe (block).
+ *  ask_user itself is exempt so prompting the user never triggers an approval prompt. */
 export async function bridgeCheckToolCallApproval(bridge: any, event: any, ctx: any): Promise<any> {
   const toolName = event && typeof event.toolName === "string" ? event.toolName : "";
   if (!toolName || toolName === ASK_USER_TOOL_NAME) return undefined;
@@ -966,7 +954,7 @@ export async function bridgeCheckToolCallApproval(bridge: any, event: any, ctx: 
     }
   }
   if (!ctx || ctx.hasUI === false || !ctx.ui || typeof ctx.ui.select !== "function") {
-    // 需要问而无界面可问：fail-closed（§7 审批语义），不许静默放行
+    // Must ask, but no UI available: fail-closed (section 7 approval semantics), never silently allow
     log("Approval gate: no confirmation UI available; blocking tool call:", toolName);
     return {
       block: true,
@@ -999,15 +987,10 @@ export async function bridgeCheckToolCallApproval(bridge: any, event: any, ctx: 
   return { block: true, reason: approvalBlockReason(picked, settleReason) };
 }
 
-/** 审批确认的应答通道（与 ask_user 单选同构）：先向 dialog 子系统登记
- *  持留——门控全真时由远程裁决（resolve 值仍是三个选项之一、或远程
- *  deny/超时落定的取消值 undefined）；不接管时本机渲染走 askSelectLocal
- *  的安全选择器（A-1 状态机，allowFreeText=false：打字只进缓冲、回车
- *  绝不确认高亮项，杜绝终端顺手打字误批「允许一次」）。此前这里直调
- *  ctx.ui.select：靠 tap 的 wrap 才进得了持留，wrap 不在的 ctx 上则
- *  观察/接管全无；且落回本机时用的是宿主选择器（吞字 + 回车确认）。
- *  返回 settleReason 供 approvalBlockReason 区分拒绝/超时/取消——
- *  本机落定的 reason 为 "local"，细节看 picked 本身。 */
+/** Approval confirmation channel (same shape as ask_user single-select): register held dialog first —
+ *  when gated on, resolved remotely (one of the three choices or undefined on deny/timeout);
+ *  otherwise render locally using askSelectLocal's safe picker (allowFreeText=false so stray typing never approves "Allow once").
+ *  Returns settleReason so approvalBlockReason distinguishes refusal/timeout/cancel ("local" when resolved locally). */
 export async function bridgeApprovalSelectHeldOrLocal(bridge: any, ctx: any, title: string): Promise<{ picked: any; settleReason: string }> {
   const ui = ctx.ui;
   const choices = [APPROVAL_CHOICE_ONCE, APPROVAL_CHOICE_SESSION, APPROVAL_CHOICE_DENY];
@@ -1038,11 +1021,10 @@ export async function bridgeApprovalSelectHeldOrLocal(bridge: any, ctx: any, tit
   }
 }
 
-/** fail-open 落回本机：把一个持留 dialog 交还原方法在本机弹出。
- *  点亮过的先补发一条观察形态 dialog_open（去掉 answerable，卡面转只读）；排队中的从未
- *  点亮，不发 open——但两者都在此登记进 localOpenDialogs 并补进在开表，落定统一走
- *  noteDialogClosed 发 close 销账（发现 A-5：断线重连后靠登记重发 open，close 与之成对）。
- *  onDone 在本机落定后回调一次（串行链推进用，发现 A-4）；已落定的 entry 立即回调。 */
+/** Fail-open fallback to local: hand a held dialog back to its original local method.
+ *  If it was active, emit an observe-only dialog_open (without answerable, turning the card read-only).
+ *  Both active and queued entries register in localOpenDialogs and tapOpenDialogs so close pairs cleanly (finding A-5).
+ *  onDone fires once the local prompt settles (for serial chaining, finding A-4), or immediately if already settled. */
 export function bridgeReleaseHeldDialogToLocal(bridge: any, entry: any, onDone?: () => void) {
   const done = () => { if (onDone) { try { onDone(); } catch {} } };
   if (entry.settled) { done(); return; }
@@ -1057,9 +1039,8 @@ export function bridgeReleaseHeldDialogToLocal(bridge: any, entry: any, onDone?:
   if (qi >= 0) bridge.dialogHeldQueue.splice(qi, 1);
   if (bridge.dialogActiveId === entry.id) bridge.dialogActiveId = null;
   const wasActive = entry.active;
-  // 登记"已交回本机仍在开"：active 的沿用点亮时的 startedAt（时限不重算）；
-  // 排队中的以交回此刻为起点（本机真正弹出在这一刻）。在开表同补——落定发 close、
-  // 自检与 Host 诊断的 open 计数都认同一本账，与 O1 捕获的本机 dialog 同口径。
+  // Track as handed back and still open locally: active entries retain original startedAt; queued entries start now.
+  // Also ensure presence in tapOpenDialogs so close frames, self-checks, and host diagnostics share one ledger.
   const localStartedAt = wasActive && entry.startedAt ? entry.startedAt : Date.now();
   bridge.localOpenDialogs.set(entry.id, { kind: entry.kind, args: entry.args, startedAt: localStartedAt });
   if (!bridge.tapOpenDialogs.has(entry.id)) bridge.tapOpenDialogs.set(entry.id, localStartedAt);
@@ -1091,9 +1072,8 @@ export function bridgeReleaseHeldDialogToLocal(bridge: any, entry: any, onDone?:
   } catch { bridge.fireDialogSettle(entry, "local"); entry.resolve(result); done(); }
 }
 
-/** 交回本机的串行泵（发现 A-4）：同一时刻只调起一个原方法，前一个在本机落定后
- *  才放下一个——避免同 tick 多个本机弹窗并发（远程侧的单焦点语义在本机交回侧同样成立）。
- *  多路触发（断线 / 门控翻假 / 开关关）共用同一条链，后到者只入队不另起并发链。 */
+/** Serial pump for releasing dialogs to local (finding A-4): launch one original method at a time,
+ *  advancing only after it settles locally (preserving single-focus semantics across disconnect / gate-off / switch-off). */
 export function bridgePumpLocalReleases(bridge: any) {
   if (bridge.dialogLocalReleaseBusy) return;
   const entry = bridge.dialogLocalReleaseQueue.shift();
@@ -1110,8 +1090,8 @@ export function bridgePumpLocalReleases(bridge: any) {
   }
 }
 
-/** 全部持留 dialog 的收尾：mode=local 交回本机弹窗（连接断开时用，接管承诺断了的唯一诚实出路）；
- *  mode=cancel 直接按取消 resolve（会话关闭时用，不调原方法、不留挂起 promise）。 */
+/** Finalize all held dialogs: mode="local" hands them back to local UI (on disconnect);
+ *  mode="cancel" immediately resolves with the cancel value (on session close, without calling original methods). */
 export function bridgeReleaseAllHeldDialogs(bridge: any, mode: "local" | "cancel") {
   if (mode === "cancel") {
     bridge.dialogLocalReleaseQueue = [];
@@ -1130,30 +1110,28 @@ export function bridgeReleaseAllHeldDialogs(bridge: any, mode: "local" | "cancel
   bridge.pumpLocalReleases();
 }
 
-/** 重连 sync 完成后重发"已交回本机仍在开"的 dialog 的观察形态 dialog_open（发现 A-5）：
- *  断线时 relay 已清槽并广播 gone，不重发则等待卡 / 注意力对这些 dialog 断粮；
- *  startedAt 沿用登记原值，剩余时限由消费端按 startedAt + timeout 重算、不重新计时。
- *  调用点在 room_registered 的 sync 之后——排在快照帧后面发，不被 relay 清槽/对齐冲掉。 */
+/** After reconnect sync finishes, republish observe-only dialog_open frames for dialogs still open locally (finding A-5).
+ *  Preserves original startedAt so remaining timeouts aren't reset; sent after snapshot sync so relay doesn't wipe them. */
 export function bridgeRepublishLocalDialogs(bridge: any) {
   try {
     if (!bridge.localOpenDialogs.size) return;
     for (const [id, info] of [...bridge.localOpenDialogs]) {
-      // 在开表里已不在 = 本机其实已落定（close 销账漏网时兜底），不重发幽灵卡
+      // No longer in tapOpenDialogs means it already settled locally (guard against missed close); skip ghost cards
       if (!bridge.tapOpenDialogs.has(id)) { bridge.localOpenDialogs.delete(id); continue; }
       try { bridge.emitEvent(buildDialogOpen(info.kind, info.args, id, info.startedAt)); } catch {}
     }
   } catch {}
 }
 
-/** fire-and-forget 方法被调用（wrap 内同步执行）：notify 立帧，状态类先更新自建表再发全量快照。 */
+/** Fire-and-forget method observed (runs synchronously in wrap): notify emits directly; status methods update local map then emit snapshot. */
 export function bridgeNoteUiObserve(bridge: any, name: string, args: any[]) {
   try {
     if (name === "notify") {
       const raw = typeof args[0] === "string" ? args[0] : "";
       const message = raw.slice(0, PROTOCOL.limits.extNotifyMax);
       if (!message) return;
-      // 远程消息注入时 TUI 的“📱 远程消息…”只是本机提示，不再镜像成网页右下角 toast。
-      if (raw.startsWith("📱 远程消息")) return;
+      // Local TUI hint for injected remote messages ("📱 Remote message...") should not be mirrored as a web toast.
+      if (raw.startsWith("📱 Remote message")) return;
       const level = typeof args[1] === "string" ? args[1] : null;
       bridge.emitEvent({ type: "ext_notify", message, level, at: Date.now() });
       return;
@@ -1176,7 +1154,7 @@ export function bridgeNoteUiObserve(bridge: any, name: string, args: any[]) {
         if (placement) widget.placement = placement;
         bridge.extWidgets.set(key, widget);
       } else {
-        // 工厂形态不可序列化：只记"被调用/被设置"这一事实（定版口径）
+        // Factory widgets aren't serializable: record only that one was set
         const widget: any = { key, factory: true };
         if (placement) widget.placement = placement;
         bridge.extWidgets.set(key, widget);
@@ -1199,10 +1177,9 @@ export function bridgeNoteUiObserve(bridge: any, name: string, args: any[]) {
   } catch {}
 }
 
-/** ext_status 全量快照（与 task_list_state 同范式：relay 按房间缓存、晚订阅补发）。
- *  switches 是设备侧开关的当前真值（远程应答 + 审批门）：这两个开关归设备所有，
- *  观看端连上时按它对齐显示、只在用户显式改动时才下达新值（useRelay 的口径），
- *  不再各端拿本地存值互相覆盖。值变化时由各 setter/帧处理处补发一份快照。
+/** Full ext_status snapshot (same pattern as task_list_state: cached per room by relay for late subscribers).
+ *  switches holds device-owned truth (remote dialog answer + approval gate): viewers align display on connect and
+ *  send changes only on explicit user toggle. Re-emitted on setter/frame updates.
  *  askUserEnabled rides in the same block under the same device-ownership rule.
  *  Delivery is re-armed at two lifecycle points, because the relay cache
  *  is the only source a late subscriber ever sees: once when room
@@ -1229,10 +1206,10 @@ export function bridgeEmitExtStatus(bridge: any) {
   });
 }
 
-/** 自检 + 自愈（forward 收到 ui_prompt_start/end 时调用，入参是原始事件）：
- *  - dialog 类 start 到达而最近 3 秒无捕获、无在开 dialog → 记一次未命中；连续 2 次判失效；
- *  - 宿主重设 context（ui 对象变了）或 tap 不在 ok 态 → 节流重装。
- *  custom 类 start 不捕获是设计内（内容不可序列化），不计未命中。 */
+/** Self-check + self-heal (called by forward on ui_prompt_start/end with the raw event):
+ *  - dialog-kind start arriving with no capture in the last 3s and no open dialog counts a miss; 2 consecutive misses mark tap failed.
+ *  - host replacing context (new ui object) or tap off triggers a throttled reinstall.
+ *  custom-kind starts are unserializable by design and do not count as misses. */
 export function bridgeNoteUiPromptSignal(bridge: any, event: any) {
   try {
     if (!event || event.type !== "ui_prompt_start") return;
@@ -1244,8 +1221,8 @@ export function bridgeNoteUiPromptSignal(bridge: any, event: any) {
         if (bridge.tapMissed >= 2) {
           bridge.tapMissed = 0;
           bridge.tapState = "failed";
-          log("dialog tap 自检失败：ui_prompt_start 未被捕获，已回退信号模式");
-          try { recordDiagError("dialog tap 自检失败，已回退信号模式（弹窗内容不可见）"); } catch {}
+          log("dialog tap self-check failed: ui_prompt_start was not captured; fell back to signal mode");
+          try { recordDiagError("dialog tap self-check failed; fell back to signal mode (dialog contents hidden)"); } catch {}
           bridge.emitExtStatus();
         }
       }
@@ -1255,9 +1232,8 @@ export function bridgeNoteUiPromptSignal(bridge: any, event: any) {
       let ui: any = null;
       try { ui = bridge.ctx && bridge.ctx.ui; } catch {}
       if (ui) {
-        // 自愈只处理真失效形态：context 对象被换掉 / 还没装 / 方法上的 wrap 标记被宿主
-        // 替换掉了。同一对象上自检判 failed 不靠重装恢复（重装同样的 wrap 没用、还会把
-        // failed 状态抖回 ok）——恢复靠下一次真实捕获（noteDialogCapture 会翻回 ok）。
+        // Self-heal only real breakages: replaced ui object, not yet installed, or wrap tags stripped by host.
+        // Do not reinstall on the same object when self-check failed (would only flap state back to ok); wait for a real capture to recover.
         const untagged = ["select", "confirm", "input", "editor"].some(
           (name) => typeof ui[name] === "function" && !(ui[name] as any)[TAP_TAG],
         );

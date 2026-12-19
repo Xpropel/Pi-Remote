@@ -1,10 +1,10 @@
 /**
- * 手机端设置 · 扩展（移动压缩版）。
+ * Mobile Settings · Extensions (compact mobile layout).
  *
- *   ● 技能总闸：经 settings_set 写 enableSkillCommands；
- *   ● MCP 服务器：get_mcp_servers 读、toggle_mcp_server / upsert_mcp_server / delete_mcp_server 写入 mcp.json；
- *   ◐ 逐条技能 / 模板开关 / 扩展本体与内置扩展 / 添加资源：继续只读 +「需扩展桥」；
- *   ● 技能清单、「仅手动调用」标记、提示词模板清单：只读呈现，不改写。
+ *   ● Skills master switch: writes enableSkillCommands via settings_set;
+ *   ● MCP servers: reads via get_mcp_servers, writes mcp.json via toggle_mcp_server / upsert_mcp_server / delete_mcp_server;
+ *   ◐ Per-skill / template toggles / extensions & built-ins / add resource: remain read-only + "Requires extension bridge";
+ *   ● Skills list, "manual only" badge, prompt templates list: read-only display.
  */
 import { useEffect, useMemo, useState } from "react"
 import { commandErrorText } from "@/pi/containers/cShared"
@@ -69,12 +69,13 @@ import {
   MobileSwitchRow,
   MobileTag,
 } from "../atoms.tsx"
+import { t, tpl } from "../../../../i18n/index.ts"
 
-/** 主机 get_commands 给的是命令 id；设计稿展示的是中文技能名（认得的才映射，认不得原样）。 */
+/** Host get_commands returns command IDs; design mock shows localized skill names (maps known IDs, keeps unknown verbatim). */
 const SKILL_LABEL: Record<string, string> = {
-  "code-review": "代码审查",
-  literature: "文献检索",
-  "web-fetch": "网页抓取",
+  "code-review": t("Code review"),
+  literature: t("Literature search"),
+  "web-fetch": t("Web scraping"),
 }
 
 export function ExtensionsPage() {
@@ -183,26 +184,26 @@ export function ExtensionsPage() {
     }
   })
   const skillsEmpty = !ready
-    ? "连接主机后显示技能清单"
+    ? t("Show skills list after connecting to host")
     : commandsQuery.phase === "loading"
-      ? "正在读取技能清单…"
+      ? t("Reading skills list…")
       : commandsQuery.phase === "error"
-        ? "技能清单读取失败，可稍后重新打开设置"
-        : "尚未发现技能"
+        ? t("Failed to read skills list. You can reopen settings later.")
+        : t("No skills found yet")
   const promptsEmpty = !ready
-    ? "连接主机后显示提示词模板"
+    ? t("Show prompt templates after connecting to host")
     : commandsQuery.phase === "loading"
-      ? "正在读取提示词模板…"
+      ? t("Reading prompt templates…")
       : commandsQuery.phase === "error"
-        ? "提示词模板读取失败，可稍后重新打开设置"
-        : "尚未发现提示词模板"
+        ? t("Failed to load prompt templates. Try reopening Settings later.")
+        : t("No prompt templates found")
   const mcpEmpty = !ready
-    ? "连接主机后显示 MCP 服务器"
+    ? t("MCP servers are shown after connecting to a host")
     : mcpQuery.phase === "loading"
-      ? "正在读取 MCP 服务器…"
+      ? t("Loading MCP servers…")
       : mcpQuery.phase === "error"
-        ? "MCP 清单读取失败，可稍后重新打开设置"
-        : "尚未配置 MCP 服务器"
+        ? t("Failed to load the MCP manifest. Try reopening Settings later.")
+        : t("No MCP servers configured")
 
   const markMcpSaved = () => {
     restart.resetFeedback()
@@ -210,7 +211,7 @@ export function ExtensionsPage() {
       id: "mcp",
       tone: "ok",
       text: SETTINGS_WRITE_OK_TEXT,
-      hint: "MCP 配置已写入 mcp.json，重启 Pi 后新的工具与连接配置立即生效",
+      hint: t("MCP configuration has been written to mcp.json. New tools and connection settings take effect immediately after restarting Pi."),
     })
   }
 
@@ -222,11 +223,11 @@ export function ExtensionsPage() {
         setTogglingMcp(null)
         mcpQuery.reload()
         markMcpSaved()
-        act.notify(`已${enabled ? "启用" : "停用"} MCP 服务器「${name}」`)
+        act.notify(t("MCP server “{1}” {0}", [enabled ? t("Enabled") : t("Disabled"), name]))
       },
       (error: unknown) => {
         setTogglingMcp(null)
-        act.notify(`保存失败：${commandErrorText(error)}`, "bad")
+        act.notify(tpl`Save failed: ${commandErrorText(error)}`, "bad")
       },
     )
   }
@@ -236,7 +237,7 @@ export function ExtensionsPage() {
       await settingsRunCommand(relay, "upsert_mcp_server", payload)
       mcpQuery.reload()
       markMcpSaved()
-      act.notify(`已保存 MCP 服务器「${payload.name}」`)
+      act.notify(tpl`Saved MCP server “${payload.name}”`)
     } catch (error) {
       throw new Error(commandErrorText(error))
     }
@@ -247,7 +248,7 @@ export function ExtensionsPage() {
       await settingsRunCommand(relay, "delete_mcp_server", { name })
       mcpQuery.reload()
       markMcpSaved()
-      act.notify(`已删除 MCP 服务器「${name}」`)
+      act.notify(tpl`Deleted MCP server “${name}”`)
     } catch (error) {
       throw new Error(commandErrorText(error))
     }
@@ -272,17 +273,17 @@ export function ExtensionsPage() {
       if (!next) return false
       ok = await writer.save("packages", packagesPatch(next))
     }
-    if (!ok) throw new Error("保存失败，请确认设备在线并查看页面提示")
-    act.notify(`已添加「${source}」，重启 pi 后生效`)
+    if (!ok) throw new Error(t("Save failed. Check that the device is online and see the page message."))
+    act.notify(tpl`Added “${source}”. Takes effect after restarting Pi.`)
     return true
   }
 
   return (
     <MobilePageBody page="extensions">
-      <MobileGroup label="技能">
+      <MobileGroup label={t("Skills")}>
         <MobileSwitchRow
-          title="技能斜杠命令"
-          tooltip="把技能注册成 /skill:名字 命令；关闭后仍可手动输入调用"
+          title={t("Skill slash commands")}
+          tooltip={t("Register skills as /skill:name commands; when disabled, you can still invoke them by typing them manually")}
           checked={skillGate === true}
           disabled={writeDisabled || skillGate === null}
           onChange={(checked) => {
@@ -290,7 +291,7 @@ export function ExtensionsPage() {
           }}
         />
         {skills.length === 0 && customSkills.length === 0 ? (
-          <MobileEmpty title="技能清单" body={skillsEmpty} />
+          <MobileEmpty title={t("Skill list")} body={skillsEmpty} />
         ) : (
           <>
             {skills.map((skill) => (
@@ -299,7 +300,7 @@ export function ExtensionsPage() {
                 title={
                   <>
                     {skill.name}
-                    {skill.manualOnly ? <MobileTag>仅手动调用</MobileTag> : null}
+                    {skill.manualOnly ? <MobileTag>{t("Manual invocation only")}</MobileTag> : null}
                   </>
                 }
                 description={skill.description}
@@ -329,9 +330,7 @@ export function ExtensionsPage() {
                         const next = removeResourceEntry(skillsConfig, row.target)
                         void writer.save("skills", skillsPatch(next))
                       }}
-                    >
-                      移除
-                    </button>
+                    >{t("Remove")}</button>
                   </span>
                 }
               >
@@ -349,15 +348,15 @@ export function ExtensionsPage() {
           </>
         )}
         <MobileActionRow
-          title="添加技能"
+          title={t("Add skill")}
           disabled={writeDisabled}
           onClick={() => setResourceModal("skill")}
         />
       </MobileGroup>
 
-      <MobileGroup label="MCP 服务器" tooltip="连接外部工具与数据源；通过启动命令或服务端点接入">
+      <MobileGroup label={t("MCP servers")} tooltip={t("Connect external tools and data sources via startup commands or service endpoints")}>
         {mcpServers.length === 0 ? (
-          <MobileEmpty title="MCP 服务器" body={mcpEmpty} />
+          <MobileEmpty title={t("MCP servers")} body={mcpEmpty} />
         ) : (
           mcpServers.map((server) => (
             <MobileRow
@@ -371,14 +370,12 @@ export function ExtensionsPage() {
                     className="sm-inline-btn"
                     disabled={!ready || togglingMcp !== null}
                     onClick={() => setMcpModal({ open: true, initial: server })}
-                  >
-                    编辑
-                  </button>
+                  >{t("Edit")}</button>
                 </span>
               }
             >
               <MobileSwitch
-                label={`启用 ${server.name}`}
+                label={tpl`Enable ${server.name}`}
                 checked={server.enabled}
                 disabled={!ready || togglingMcp !== null}
                 onChange={(checked) => toggleMcp(server.name, checked)}
@@ -387,16 +384,16 @@ export function ExtensionsPage() {
           ))
         )}
         <MobileActionRow
-          title="添加 MCP 服务器"
+          title={t("Add MCP server")}
           disabled={!ready || togglingMcp !== null}
           onClick={() => setMcpModal({ open: true, initial: null })}
         />
       </MobileGroup>
       <MobileSettingsWriteNote feedback={mcpFeedback} />
 
-      <MobileGroup label="提示词模板">
+      <MobileGroup label={t("Prompt templates")}>
         {prompts.length === 0 && customPrompts.length === 0 ? (
-          <MobileEmpty title="提示词模板" body={promptsEmpty} />
+          <MobileEmpty title={t("Prompt templates")} body={promptsEmpty} />
         ) : (
           <>
             {prompts.map((prompt) => (
@@ -426,9 +423,7 @@ export function ExtensionsPage() {
                         const next = removeResourceEntry(promptsConfig, row.target)
                         void writer.save("prompts", promptsPatch(next))
                       }}
-                    >
-                      移除
-                    </button>
+                    >{t("Remove")}</button>
                   </span>
                 }
               >
@@ -446,15 +441,15 @@ export function ExtensionsPage() {
           </>
         )}
         <MobileActionRow
-          title="添加模板"
+          title={t("Add prompt")}
           disabled={writeDisabled}
           onClick={() => setResourceModal("prompt")}
         />
       </MobileGroup>
 
-      <MobileGroup label="扩展本体" tooltip="扩展拥有完整系统权限，请仅安装可信来源">
-        <MobileRow title="pi-remote 远程" status="existing">
-          <span className="sm-value">内置</span>
+      <MobileGroup label={t("Extension core")} tooltip={t("Extensions have full system permissions. Only install them from trusted sources.")}>
+        <MobileRow title={t("pi-remote remote")} status="existing">
+          <span className="sm-value">{t("Built-in")}</span>
         </MobileRow>
         {customExtensions.map((row) => (
           <MobileRow
@@ -470,9 +465,7 @@ export function ExtensionsPage() {
                     const next = removeResourceEntry(extensionsConfig, row.target)
                     void writer.save("extensions", extensionsPatch(next))
                   }}
-                >
-                  移除
-                </button>
+                >{t("Remove")}</button>
               </span>
             }
           >
@@ -495,7 +488,7 @@ export function ExtensionsPage() {
               title={
                 <>
                   {spec.label}
-                  <MobileTag>内置</MobileTag>
+                  <MobileTag>{t("Built-in")}</MobileTag>
                 </>
               }
             >
@@ -518,15 +511,15 @@ export function ExtensionsPage() {
           )
         })}
         <MobileActionRow
-          title="添加扩展"
+          title={t("Add extension")}
           disabled={writeDisabled}
           onClick={() => setResourceModal("extension")}
         />
       </MobileGroup>
 
-      <MobileGroup label="Pi 包" tooltip="从 npm、git 或本地文件夹整包安装扩展、技能与模板">
+      <MobileGroup label={t("Pi packages")} tooltip={t("Install extensions, skills, and templates as a package from npm, git, or a local folder")}>
         {packageRows.length === 0 ? (
-          <MobileEmpty title="Pi 包" body="尚未安装任何包（从 npm、git 或本地文件夹整包安装）" />
+          <MobileEmpty title={t("Pi packages")} body={t("No packages installed (install a package from npm, git, or a local folder)")} />
         ) : (
           packageRows.map((pkg) => (
             <MobileRow
@@ -542,9 +535,7 @@ export function ExtensionsPage() {
                       const next = removePackageEntry(packagesConfig, pkg.index)
                       void writer.save("packages", packagesPatch(next))
                     }}
-                  >
-                    移除
-                  </button>
+                  >{t("Remove")}</button>
                 </span>
               }
             >
@@ -561,7 +552,7 @@ export function ExtensionsPage() {
           ))
         )}
         <MobileActionRow
-          title="添加包"
+          title={t("Add package")}
           disabled={writeDisabled}
           onClick={() => setResourceModal("package")}
         />

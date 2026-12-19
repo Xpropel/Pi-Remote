@@ -1,35 +1,36 @@
 /**
- * composer 输入框与命令面板的纯逻辑（P4 c 线：PLAN 4.1 / 4.2 / 4.5；design E08 E09 G01、§1.10、§4.7）。
- * 不依赖 React / DOM，node --test 直接加载（test/pi-p4-c.test.mjs）。React 接线在 components/pi/composer/useComposerAssist.ts。
+ * Pure logic for composer input and command palette (P4 lane c: PLAN 4.1 / 4.2 / 4.5; design E08 E09 G01, §1.10, §4.7).
+ * No React / DOM; loadable directly with node --test (test/pi-p4-c.test.mjs). React wiring lives in components/pi/composer/useComposerAssist.ts.
  *
- * - composerTriggerOf：输入内容 + 光标 → 该弹斜杠菜单还是 @ 菜单（或都不弹）。
- * - slashMenuGroups：斜杠菜单的分组（空查询 = 浏览分组；有查询 = 前缀匹配、平铺不分组）。
- * - nextOptionIndex：↑↓ / Home / End 在可选行之间移动（跳过禁用行、到头绕回）。
- * - removeMentionQuery：选中 @ 候选时从草稿里去掉 "@查询"。
- * - paletteKeysOf / paletteCommandDisabled / paletteMatches：命令面板的键帽（单一来源 PI_SHORTCUT_KEYS）、离线禁用、过滤。
- * - turnEndAnnouncement：回合结束时状态区播报一次的文字。
+ * - composerTriggerOf: input + cursor → slash menu, @ menu, or neither.
+ * - slashMenuGroups: slash menu grouping (empty query = browse groups; non-empty = prefix match, flat ungrouped).
+ * - nextOptionIndex: ↑↓ / Home / End navigation across enabled rows (skipping disabled, wrapping at ends).
+ * - removeMentionQuery: remove "@query" from draft when picking an @ candidate.
+ * - paletteKeysOf / paletteCommandDisabled / paletteMatches: command palette keycaps (sole source PI_SHORTCUT_KEYS), offline disabling, filtering.
+ * - turnEndAnnouncement: text announced once in status region when a turn ends.
  */
 import { MAX_PENDING_FILES, parseMentionTrigger } from "../../chat/composer/mention.ts"
 import { PI_SHORTCUT_KEYS, type PiModShortcut, type PiPlatform } from "./shortcuts.ts"
+import { translate as __piT } from "../../i18n/index.ts"
 
-/* ======================= 斜杠 / @ 触发 ======================= */
+/* ======================= Slash / @ triggers ======================= */
 
 export type PiComposerTrigger = { kind: "slash"; query: string } | { kind: "mention"; start: number; query: string }
 
 export interface PiComposerTriggerOptions {
-  /** 有没有斜杠菜单（没给命令表时不弹） */
+  /** Whether slash menu exists (suppress if no command list) */
   slash?: boolean
-  /** 有没有 @ 菜单（没给候选池时不弹） */
+  /** Whether @ menu exists (suppress if no candidate pool) */
   mention?: boolean
-  /** 已经挂上的引用数：满 MAX_PENDING_FILES（10）个时不再弹 @ 候选（design mention-menu states） */
+  /** Already-attached reference count: stop opening @ candidates once MAX_PENDING_FILES (10) is reached (design mention-menu states) */
   mentionCount?: number
 }
 
 /**
- * 输入框内容 + 光标位置 → 该弹哪个菜单：
- *   - 斜杠：整段输入以 / 开头、还在打命令名（没出现空白）（slashParse.ts 的口径：只认开头的 /；和光标位置无关，整段就是命令名）；
- *   - @：光标前未闭合的 @token（chat/composer/mention.ts parseMentionTrigger：行首 / 空白 / 非 ASCII 之后的 @ 才算）。
- * 斜杠优先；都不是返回 null。
+ * Input content + cursor offset → which menu to open:
+ *   - Slash: whole input starts with / and is still typing command name (no whitespace) (slashParse.ts rule: leading / only, independent of cursor);
+ *   - @: unclosed @token before cursor (chat/composer/mention.ts parseMentionTrigger: @ after line start / whitespace / non-ASCII).
+ * Slash wins; returns null if neither.
  */
 export function composerTriggerOf(draft: string, caret: number, options: PiComposerTriggerOptions = {}): PiComposerTrigger | null {
   const { slash = true, mention = true, mentionCount = 0 } = options
@@ -44,23 +45,23 @@ export function composerTriggerOf(draft: string, caret: number, options: PiCompo
   return null
 }
 
-/** 菜单的"签名"：同一个触发、同一个查询 = 同一个菜单（选中行在签名变化时回到第一行；Esc 关掉后签名不变就不再弹） */
+/** Menu "signature": same trigger + same query = same menu (reset selected row on signature change; after Esc, do not reopen while signature is unchanged) */
 export function triggerSignature(trigger: PiComposerTrigger | null): string {
   if (!trigger) return ""
   return trigger.kind === "slash" ? `/${trigger.query}` : `@${trigger.start}:${trigger.query}`
 }
 
-/* ======================= 斜杠菜单的分组 ======================= */
+/* ======================= Slash menu grouping ======================= */
 
 export interface PiSlashRowLike {
   key: string
-  /** 命令名，带 /（"/compact"） */
+  /** Command name with leading / ("/compact") */
   name: string
 }
 
 /**
- * 斜杠菜单显示哪些行（design slash-menu：空查询分组浏览 常用 / 内置 / 本机资源；"/co" → /compact、/copy、/clone、/commands 平铺不分组）。
- * 有查询时按命令名前缀匹配（不区分大小写，不含 /），保持浏览顺序、同 key 去重，组名为空串（菜单不画组名）；没有匹配返回 []。
+ * Rows shown by slash menu (design slash-menu: empty query browses Frequent / Built-in / Local resources; "/co" → /compact, /copy, /clone, /commands flat ungrouped).
+ * Non-empty query prefix-matches command name (case-insensitive, excluding /), preserves browse order, deduplicates by key, empty group name (no heading); returns [] if no match.
  */
 export function slashMenuGroups<R extends PiSlashRowLike>(groups: readonly { title: string; rows: readonly R[] }[], query: string): { title: string; rows: R[] }[] {
   const q = query.toLowerCase()
@@ -79,13 +80,13 @@ export function slashMenuGroups<R extends PiSlashRowLike>(groups: readonly { tit
   return rows.length > 0 ? [{ title: "", rows }] : []
 }
 
-/* ======================= ↑↓ 选中行 ======================= */
+/* ======================= ↑↓ active row ======================= */
 
 export type PiListKey = "ArrowDown" | "ArrowUp" | "Home" | "End"
 
 /**
- * 列表里的选中行怎么动（aria-activedescendant 的宿主用）：只停在 enabled 的行；↓ / ↑ 到头绕回；Home / End 到第一个 / 最后一个可选行。
- * current 不是可选行（-1 或禁用行）时，↓ / Home 到第一个可选行，↑ / End 到最后一个。没有可选行返回 -1。
+ * Active row movement (for aria-activedescendant host): stops only on enabled rows; ↓ / ↑ wrap at ends; Home / End jump to first / last enabled row.
+ * If current is not selectable (-1 or disabled), ↓ / Home go to first enabled row, ↑ / End go to last. Returns -1 if no enabled rows.
  */
 export function nextOptionIndex(enabled: readonly boolean[], current: number, key: PiListKey): number {
   const ok = enabled.map((e, i) => (e ? i : -1)).filter((i) => i >= 0)
@@ -100,24 +101,24 @@ export function nextOptionIndex(enabled: readonly boolean[], current: number, ke
   return ok[(at - 1 + ok.length) % ok.length]!
 }
 
-/** 有效的选中行：wanted 是可选行就用它，否则第一个可选行（没有就 -1） */
+/** Effective active row: use wanted if selectable, otherwise first enabled row (-1 if none) */
 export function activeOptionIndex(enabled: readonly boolean[], wanted: number): number {
   if (wanted >= 0 && wanted < enabled.length && enabled[wanted]) return wanted
   return enabled.findIndex((e) => e)
 }
 
-/* ======================= @ 引用 ======================= */
+/* ======================= @ references ======================= */
 
-/** 选中 @ 候选：从草稿里删掉 [start, caret) 这段 "@查询"，光标落在原来 @ 的位置 */
+/** Pick an @ candidate: remove [start, caret) ("@query") from draft and place caret at the original @ position */
 export function removeMentionQuery(draft: string, start: number, caret: number): { draft: string; caret: number } {
   const s = Math.max(0, Math.min(start, draft.length))
   const e = Math.max(s, Math.min(caret, draft.length))
   return { draft: draft.slice(0, s) + draft.slice(e), caret: s }
 }
 
-/* ======================= 命令面板 ======================= */
+/* ======================= Command palette ======================= */
 
-/** 命令面板里哪些命令带快捷键（其余命令不写键帽，design G01：只写浏览器里真能触发的键） */
+/** Which command palette commands carry shortcuts (others show no keycaps, design G01: show only keys actually triggerable in browser) */
 const PALETTE_SHORTCUT: Readonly<Record<string, PiModShortcut>> = {
   new: "new-session",
   sidebar: "toggle-sidebar",
@@ -126,8 +127,8 @@ const PALETTE_SHORTCUT: Readonly<Record<string, PiModShortcut>> = {
 }
 
 /**
- * 命令面板行尾的键帽：取 shortcuts.ts 的 PI_SHORTCUT_KEYS（键位与文案只有一个来源）。
- * mac 拆成单字（"⇧⌘O" → ⇧ ⌘ O），其他平台按 "+" 拆（"Ctrl+Shift+O" → Ctrl Shift O）。没有快捷键的命令返回 undefined。
+ * Trailing keycaps in command palette: read from shortcuts.ts PI_SHORTCUT_KEYS (single source of bindings and labels).
+ * On mac split single symbols ("Shift+Cmd+O" glyphs → Shift Cmd O); on other platforms split on "+" ("Ctrl+Shift+O" → Ctrl Shift O). undefined if no shortcut.
  */
 export function paletteKeysOf(commandKey: string, platform: PiPlatform): string[] | undefined {
   const action = PALETTE_SHORTCUT[commandKey]
@@ -136,27 +137,27 @@ export function paletteKeysOf(commandKey: string, platform: PiPlatform): string[
   return platform === "mac" ? Array.from(text) : text.split("+")
 }
 
-/** 离线时命令行禁用（design command-palette states）：设置、切换侧栏、开关右 pane 不需要连接，照常可用 */
+/** Commands disabled while offline (design command-palette states): settings, toggle sidebar, and toggle right pane need no connection and stay enabled */
 export function paletteCommandDisabled(commandKey: string, offline: boolean): boolean {
   return offline && commandKey !== "settings" && commandKey !== "sidebar" && commandKey !== "pane"
 }
 
-/** 命令面板的过滤：查询为空全留；否则文字里包含查询（不区分大小写，查询两头空白去掉） */
+/** Command palette filter: empty query keeps all; otherwise case-insensitive substring match (trimmed query) */
 export function paletteMatches(query: string, ...texts: (string | undefined)[]): boolean {
   const q = query.trim().toLowerCase()
   if (!q) return true
   return texts.some((t) => t != null && t.toLowerCase().includes(q))
 }
 
-/* ======================= 回合结束播报 ======================= */
+/* ======================= Turn-end announcement ======================= */
 
-/** 回合结束播报的两句（design §4.7：状态区一个常驻、视觉隐藏的 polite 区，回合结束时读一次） */
-export const TURN_DONE_TEXT = "回合已完成"
-export const TURN_ERROR_TEXT = "这一轮出错了"
+/** Two turn-end announcement sentences (design §4.7: persistent visually hidden polite region announced once when turn ends) */
+export const TURN_DONE_TEXT = __piT("Turn completed")
+export const TURN_ERROR_TEXT = __piT("This turn encountered an error")
 
 /**
- * 回合从"在跑"变成"不在跑"时返回要播报的一句（error 时"这一轮出错了"，否则"回合已完成"）；
- * 回合开始时返回 ""（清空，下一次同样的句子也能再读）；其余时刻返回 null（保持原文不动）。
+ * Sentence to announce when a turn transitions running → not running ("This turn failed" on error, otherwise "Turn complete");
+ * returns "" on turn start (clears so identical text re-announces next time); returns null otherwise (leave unchanged).
  */
 export function turnEndAnnouncement(wasRunning: boolean | null, running: boolean, error = false): string | null {
   if (wasRunning === null) return null

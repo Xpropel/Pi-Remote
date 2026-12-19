@@ -5,14 +5,14 @@ export type KbdHintSize = "xs" | "sm" | "md"
 export type KbdHintTone = "faint" | "muted"
 
 export interface KbdHintProps extends ComponentProps<"span"> {
-  /** 快捷键原文，字符之间不加空格：'⌘N'、'⌘D'、'⇧⌘E'、'⇧Tab'。也可以直接写 children。 */
+  /** Raw shortcut text without spaces between characters: '⌘N', '⌘D', '⇧⌘E', '⇧Tab'. Or pass children directly. */
   keys?: string
   /**
-   * 字号：xs 11px（侧栏 New Agent 的 ⌘N，#1）、sm 12px（菜单行尾 ⌘D / ⇧⌘E，#5）、
-   * md 13px（建议 pill 里的 ⇧Tab，#16 #17）。不填时继承所在行字号。
+   * Font size: xs 11px (sidebar New Agent ⌘N, #1), sm 12px (menu row trailing ⌘D / ⇧⌘E, #5),
+   * md 13px (suggestion pill ⇧Tab, #16 #17). Inherits the row font size when omitted.
    */
   size?: KbdHintSize
-  /** faint = --cw-text-4（侧栏、pill，默认）；muted = --cw-text-3（菜单行尾快捷键） */
+  /** faint = --cw-text-4 (sidebar, pill; default); muted = --cw-text-3 (menu row trailing shortcut) */
   tone?: KbdHintTone
 }
 
@@ -22,7 +22,7 @@ const SIZE: Record<KbdHintSize, string> = {
   md: "text-(length:--cw-text-md)",
 }
 
-/** 淡灰快捷键文字。用 SF Pro 自带的 ⌘ ⇧ 字形，不画键帽（键帽组是 ch1 的 KeycapGroup）。 */
+/** Muted shortcut text using SF Pro's built-in ⌘ ⇧ glyphs without keycaps (keycaps are KeycapGroup in ch1). */
 export function KbdHint({ keys, size, tone = "faint", className, children, ...rest }: KbdHintProps) {
   return (
     <span

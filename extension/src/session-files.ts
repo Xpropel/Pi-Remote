@@ -5,8 +5,8 @@ import { canonicalCwd, caseInsensitivePaths, clipFirstMessage, realDir } from ".
 
 function toEpoch(v: any): number {
   if (typeof v === "number" && Number.isFinite(v)) return v < 1e12 ? Math.round(v * 1000) : Math.round(v);
-  // SessionManager.list 的 created/modified 是 Date 对象，不是字符串：
-  // 以前只认 number/string，清单里所有会话的 updatedAt 都变成 0，排序和“最近会话”全失效。
+  // SessionManager.list returns Date objects for created/modified, not strings:
+  // previously only number/string were handled, leaving updatedAt as 0 and breaking sorting / recent sessions.
   if (v instanceof Date) {
     const t = v.getTime();
     return Number.isFinite(t) ? t : 0;
@@ -20,7 +20,7 @@ function toEpoch(v: any): number {
   return 0;
 }
 
-/** 当前 cwd 加上 PI_REMOTE_PROJECTS，去重。清单以这些目录的 SessionManager.list 为准。 */
+/** Current cwd plus PI_REMOTE_PROJECTS, deduplicated. The manifest reflects SessionManager.list for these directories. */
 export function manifestProjectDirs(cwd: any, env: any = process.env, platform: string = process.platform) {
   const parts = String((env && env.PI_REMOTE_PROJECTS) || "")
     .split(";")
@@ -32,7 +32,7 @@ export function manifestProjectDirs(cwd: any, env: any = process.env, platform: 
   for (const p of parts) {
     let resolved = p;
     try {
-      // 符号链接要解开：pi 按真实路径给会话目录起名，白名单写链接时 SessionManager.list 会扑空
+      // Resolve symlinks: pi names session directories by real path, so an allowlisted symlink misses in SessionManager.list.
       resolved = realDir(p, platform);
     } catch {}
     const key = caseInsensitivePaths(platform) ? resolved.toLowerCase() : resolved;
@@ -43,7 +43,7 @@ export function manifestProjectDirs(cwd: any, env: any = process.env, platform: 
   return out;
 }
 
-/** 父会话路径归一：SessionInfo 叫 parentSessionPath、文件头/清单行叫 parentSession，两口径同值。 */
+/** Normalize parent session path: SessionInfo uses parentSessionPath while headers/manifest rows use parentSession. */
 export function sessionParentPathOf(raw: any): string | null {
   const value = raw && (raw.parentSession ?? raw.parentSessionPath);
   return typeof value === "string" && value ? value.replace(/\\/g, "/") : null;
@@ -83,22 +83,22 @@ export function normalizeSessionEntry(raw: any, cwd: any, platform: string = pro
     id,
     path: filePath.replace(/\\/g, "/"),
     name: raw.name ? String(raw.name) : null,
-    // 与房间注册、attach 上报同一写法（D:\x）；不能改成正斜杠，名册会多出 D:/x 一种写法
+    // Match the canonical format used by room_register and attach (D:\x); switching to forward slashes creates duplicate D:/x entries in the roster.
     cwd: canonicalCwd(raw.cwd || cwd || "", platform),
     firstMessage: clipFirstMessage(raw.firstMessage),
     messageCount: Number.isFinite(messageCount) ? messageCount : 0,
     sizeBytes,
     createdAt: toEpoch(raw.createdAt ?? raw.created),
     updatedAt: toEpoch(raw.updatedAt ?? raw.modified ?? raw.updated),
-    // fork 谱系（R3-3 第 3 项）：父会话文件路径。数据源已核实——pi 的 SessionHeader.parentSession
-    // 与 SessionManager.list 的 SessionInfo.parentSessionPath 同值同义，都是 fork 时写下的父路径。
+    // Fork lineage (R3-3 item 3): parent session file path. Both pi's SessionHeader.parentSession
+    // and SessionManager.list's SessionInfo.parentSessionPath carry the same parent path written on fork.
     parentSession: sessionParentPathOf(raw),
     ...(lastModel ? { lastModel } : {}),
     ...(lastThinkingLevel ? { lastThinkingLevel } : {}),
   };
 }
 
-/** 全量或增量清单帧。超过 maxBatch 时只留 updatedAt 最新的一批，并标 truncated。 */
+/** Full or incremental manifest frame. When exceeding maxBatch, keeps the newest entries by updatedAt and marks truncated. */
 export function buildSessionManifest(opts: any) {
   const now = Number(opts && opts.now) || Date.now();
   const activeId = opts && opts.activeId != null ? String(opts.activeId) : "";
@@ -128,8 +128,8 @@ export function buildSessionManifest(opts: any) {
   if (rows.length > maxBatch) {
     sessions = rows.slice(0, maxBatch);
     truncated = true;
-    // 截断也要保住活动会话那一行：否则 >200 会话时全量帧里可能一个 active 都没有，
-    // 手机端「现在开着哪个」直接丢（用末尾位置换，不要打乱 updatedAt 倒序）
+    // Preserve the active session row even when truncated: otherwise with >200 sessions the full frame could lack an active entry
+    // and lose the "currently open" marker on mobile (replace the tail slot to keep updatedAt descending order).
     const active = activeId ? rows.find((r: any) => r.id === activeId) : null;
     if (active && !sessions.some((r: any) => r.id === active.id)) {
       sessions = [...sessions.slice(0, Math.max(0, maxBatch - 1)), active];
@@ -156,7 +156,7 @@ export function sessionIdFromPath(p: any) {
   return base;
 }
 
-/** 只读会话文件第一行头，取出 session id。读失败则退回文件名。 */
+/** Read only the first header line of a session file to extract the session id. Falls back to the filename on failure. */
 export function sessionIdFromFile(p: string) {
   let fd: any = null;
   try {
@@ -184,10 +184,10 @@ export async function defaultSessionLister(cwd: string) {
   return (await SM.list(cwd)) || [];
 }
 
-/** ================= 未载入会话的文件级操作（不需要活动房间） =================
- *  改名/导出/冷 fork 都只碰目标 .jsonl：路径先过 jailSessionPath，再按文件自身解析。
- *  改名与冷 fork 是**纯文件实现**，不依赖 pi 包；大文件逐块流式扫描/写出，内存上限是
- *  “单行字节数”，不会把整份会话读进内存。损坏行、越界路径、权限错误仍然明确报错。 */
+/** ================= File-level operations on unloaded sessions (no active room required) =================
+ *  Rename, export, and cold fork touch only the target .jsonl: the path passes jailSessionPath first, then is parsed directly.
+ *  Rename and cold fork are pure file implementations with no pi package dependency; large files are streamed in chunks
+ *  so memory is bounded by a single line rather than the whole file. Corrupted lines, out-of-bounds paths, and permission errors still fail explicitly. */
 export const SESSION_FILE_EXPORT_DEFAULT_BYTES = 512 * 1024;
 
 export const SESSION_FILE_EXPORT_MAX_BYTES = 2 * 1024 * 1024;
@@ -196,7 +196,7 @@ export const SESSION_FILE_TEXT_READ_MAX_BYTES = 8 * 1024 * 1024;
 
 const SESSION_FILE_SCAN_CHUNK = 256 * 1024;
 
-/** 单行上限：一行可能含 base64 图片，允许远大于 8MB，但不能无界。 */
+/** Single-line cap: a line may contain a base64 image, so allow well over 8 MB without being unbounded. */
 const SESSION_FILE_LINE_MAX_BYTES = 64 * 1024 * 1024;
 
 export const SESSION_INFO_NAME_MAX = 200;
@@ -208,23 +208,23 @@ export function formatBytes(n: number): string {
   return v + " B";
 }
 
-/** fs 错误 → 带真实原因的 RemoteError。没有权限不能伪装成“文件不存在”。 */
+/** Convert fs errors to RemoteError with the real cause. Permission errors must not masquerade as "file not found". */
 export function sessionFileError(e: any, action: string): RemoteError {
   if (e instanceof RemoteError) return e;
   const code = e && typeof e.code === "string" ? e.code : "";
-  const detail = String((e && e.message) || e || "未知错误");
-  if (code === "ENOENT") return new RemoteError("not_found", action + "失败：文件不存在（" + detail + "）");
-  if (code === "EACCES" || code === "EPERM") return new RemoteError("internal", action + "失败：没有权限（" + detail + "）");
-  if (code === "EISDIR") return new RemoteError("bad_args", action + "失败：目标是目录");
-  return new RemoteError("internal", action + "失败：" + detail);
+  const detail = String((e && e.message) || e || "Unknown error");
+  if (code === "ENOENT") return new RemoteError("not_found", action + " failed: file not found (" + detail + ")");
+  if (code === "EACCES" || code === "EPERM") return new RemoteError("internal", action + " failed: permission denied (" + detail + ")");
+  if (code === "EISDIR") return new RemoteError("bad_args", action + " failed: target is a directory");
+  return new RemoteError("internal", action + " failed: " + detail);
 }
 
-/** 严格读取会话文件：每条非空行都必须是 JSON 对象，且要有合法 session 头。
- *  与 pi 的宽容加载不同：改名/冷 fork 写回时不能把损坏行留在新文件里，所以这里先明确报错。 */
+/** Strictly read a session file: every non-empty line must be a JSON object, starting with a valid session header.
+ *  Unlike pi's lenient loader, rename/cold fork must not copy corrupted lines into the new file, so fail explicitly here. */
 export function readSessionFileStrict(p: string, action: string): { text: string; header: any; entries: any[] } {
   let st: any;
   try { st = fs.statSync(p); } catch (e: any) { throw sessionFileError(e, action); }
-  if (!st.isFile()) throw new RemoteError("bad_args", action + "失败：不是普通文件");
+  if (!st.isFile()) throw new RemoteError("bad_args", action + " failed: not a regular file");
   let text = "";
   try { text = fs.readFileSync(p, "utf8"); } catch (e: any) { throw sessionFileError(e, action); }
   const lines = text.split(/\r?\n/);
@@ -232,21 +232,21 @@ export function readSessionFileStrict(p: string, action: string): { text: string
   for (let i = 0; i < lines.length; i += 1) {
     if (!lines[i].trim()) continue;
     let entry: any;
-    try { entry = JSON.parse(lines[i]); } catch { throw new RemoteError("internal", action + "失败：会话文件第 " + (i + 1) + " 行不是合法 JSON（文件可能损坏）"); }
+    try { entry = JSON.parse(lines[i]); } catch { throw new RemoteError("internal", action + " failed: line " + (i + 1) + " of the session file is not valid JSON (file may be corrupted)"); }
     if (!entry || typeof entry !== "object" || Array.isArray(entry)) {
-      throw new RemoteError("internal", action + "失败：会话文件第 " + (i + 1) + " 行不是 pi 会话条目（文件可能损坏）");
+      throw new RemoteError("internal", action + " failed: line " + (i + 1) + " of the session file is not a pi session entry (file may be corrupted)");
     }
     parsed.push(entry);
   }
-  // pi 会话文件的第一条非空行必须是 session 头；后面再出现“session”条目按普通损坏数据拒绝。
+  // The first non-empty line of a pi session file must be the session header; later "session" entries are rejected as corruption.
   const header = parsed.length ? parsed[0] : null;
   if (!header || header.type !== "session" || typeof header.id !== "string" || !header.id) {
-    throw new RemoteError("internal", action + "失败：不是有效的 pi 会话文件（缺少 session 头）");
+    throw new RemoteError("internal", action + " failed: not a valid pi session file (missing session header)");
   }
   return { text, header, entries: parsed.slice(1) };
 }
 
-/** 流式扫描得到的条目元数据。只保留定位/链信息，不缓存正文；大文件的内存与正文大小无关。 */
+/** Entry metadata gathered by streaming scan. Keeps only offsets and chain links without caching bodies, so memory does not scale with message size. */
 export type SessionEntryMeta = {
   id: string;
   parentId: string | null;
@@ -269,14 +269,14 @@ export type SessionFileScan = {
   labels: Map<string, { label: string; timestamp?: string }> | null;
 };
 
-/** 严格流式扫描会话文件：逐块读、逐行 JSON 解析，不把整份文件读进内存。
- *  - 每条非空行必须是 JSON 对象；第一行必须是合法 session 头；后面的 session 头视为损坏。
- *  - entries=true 时额外建 id→元数据 索引与 label 表（冷 fork 用），正文仍不驻留。
- *  - 损坏/超长行/IO 错误都明确报 error；调用方不会拿到半份结果去写文件。 */
+/** Strictly scan a session file as a stream: reads chunks and parses JSON line by line without loading the whole file.
+ *  - Every non-empty line must be a JSON object; the first line must be a valid session header; later session headers are treated as corruption.
+ *  - When entries=true, also builds the id -> metadata index and label map (for cold fork), still without retaining body text.
+ *  - Corrupted/oversized lines and IO errors throw explicitly so callers never write partial output. */
 export function scanSessionFile(p: string, action: string, opts: { entries?: boolean } = {}): SessionFileScan {
   let st: any;
   try { st = fs.statSync(p); } catch (e: any) { throw sessionFileError(e, action); }
-  if (!st.isFile()) throw new RemoteError("bad_args", action + "失败：不是普通文件");
+  if (!st.isFile()) throw new RemoteError("bad_args", action + " failed: not a regular file");
   const byId = opts.entries ? new Map<string, SessionEntryMeta>() : null;
   const labels = opts.entries ? new Map<string, { label: string; timestamp?: string }>() : null;
   let header: any = null;
@@ -288,30 +288,30 @@ export function scanSessionFile(p: string, action: string, opts: { entries?: boo
 
   const lineTooLarge = (n: number) => new RemoteError(
     "internal",
-    action + "失败：会话文件第 " + n + " 行超过单行上限 " + formatBytes(SESSION_FILE_LINE_MAX_BYTES) + "（文件可能损坏）",
+    action + " failed: line " + n + " of the session file exceeds the single-line limit of " + formatBytes(SESSION_FILE_LINE_MAX_BYTES) + " (file may be corrupted)",
   );
   const handleLine = (buf: Buffer, offset: number, length: number) => {
     lineNo += 1;
     if (length > SESSION_FILE_LINE_MAX_BYTES) throw lineTooLarge(lineNo);
     let text = buf.toString("utf8");
     if (lineNo === 1) text = text.replace(/^\uFEFF/, "");
-    if (!text.trim()) return; // 空行不影响行号/头校验
+    if (!text.trim()) return; // Blank lines do not affect line numbers or header validation.
     let entry: any;
     try { entry = JSON.parse(text); } catch {
-      throw new RemoteError("internal", action + "失败：会话文件第 " + lineNo + " 行不是合法 JSON（文件可能损坏）");
+      throw new RemoteError("internal", action + " failed: line " + lineNo + " of the session file is not valid JSON (file may be corrupted)");
     }
     if (!entry || typeof entry !== "object" || Array.isArray(entry)) {
-      throw new RemoteError("internal", action + "失败：会话文件第 " + lineNo + " 行不是 pi 会话条目（文件可能损坏）");
+      throw new RemoteError("internal", action + " failed: line " + lineNo + " of the session file is not a pi session entry (file may be corrupted)");
     }
     if (!header) {
       if (entry.type !== "session" || typeof entry.id !== "string" || !entry.id) {
-        throw new RemoteError("internal", action + "失败：不是有效的 pi 会话文件（缺少 session 头）");
+        throw new RemoteError("internal", action + " failed: not a valid pi session file (missing session header)");
       }
       header = entry;
       return;
     }
     if (entry.type === "session") {
-      throw new RemoteError("internal", action + "失败：会话文件第 " + lineNo + " 行重复出现 session 头（文件可能损坏）");
+      throw new RemoteError("internal", action + " failed: duplicate session header on line " + lineNo + " of the session file (file may be corrupted)");
     }
     entryCount += 1;
     if (entry.type === "message") messageCount += 1;
@@ -391,7 +391,7 @@ export function scanSessionFile(p: string, action: string, opts: { entries?: boo
   } finally {
     if (fd !== null) { try { fs.closeSync(fd); } catch {} }
   }
-  if (!header) throw new RemoteError("internal", action + "失败：不是有效的 pi 会话文件（缺少 session 头）");
+  if (!header) throw new RemoteError("internal", action + " failed: not a valid pi session file (missing session header)");
   return {
     header,
     size: st.size,
@@ -405,18 +405,18 @@ export function scanSessionFile(p: string, action: string, opts: { entries?: boo
   };
 }
 
-/** 大文件写入：Node 的 writeSync 可能短写，必须循环到写满；按 UTF-8 Buffer 写，避免重复编码。 */
+/** Write helper for large files: Node's writeSync may perform short writes, so loop until complete using a UTF-8 Buffer to avoid re-encoding. */
 export function writeAllSync(fd: any, text: string): void {
   const buf = Buffer.from(text, "utf8");
   let off = 0;
   while (off < buf.length) {
     const n = fs.writeSync(fd, buf, off, buf.length - off);
-    if (!n) throw new Error("写入返回 0 字节");
+    if (!n) throw new Error("Write returned 0 bytes");
     off += n;
   }
 }
 
-/** 按偏移读满一行；源文件在读的过程中被截断时返回 false（调用方按“已变化”报错）。 */
+/** Read a full line by offset; returns null if the source file was truncated mid-read so the caller can report it as changed. */
 export function readAllSync(fd: any, length: number, position: number): Buffer | null {
   const buf = Buffer.alloc(length);
   let off = 0;
@@ -428,22 +428,22 @@ export function readAllSync(fd: any, length: number, position: number): Buffer |
   return buf;
 }
 
-/** 只读会话文件第一行（session 头），用于校验刚写出的 fork 结果；不读整份文件。 */
+/** Read only the first line (session header) to validate a newly written fork without reading the entire file. */
 export function readSessionHeaderLine(p: string, action: string): any {
   let fd: any = null;
   try {
     fd = fs.openSync(p, "r");
     const buf = Buffer.alloc(256 * 1024);
     const n = fs.readSync(fd, buf, 0, buf.length, 0);
-    if (!n) throw new RemoteError("internal", action + "失败：新会话文件为空");
+    if (!n) throw new RemoteError("internal", action + " failed: new session file is empty");
     const nl = buf.subarray(0, n).indexOf(0x0a);
     const line = buf.subarray(0, nl >= 0 ? nl : n).toString("utf8").replace(/^\uFEFF/, "");
     let header: any;
     try { header = JSON.parse(line); } catch {
-      throw new RemoteError("internal", action + "失败：新会话文件头不是合法 JSON");
+      throw new RemoteError("internal", action + " failed: new session file header is not valid JSON");
     }
     if (!header || header.type !== "session" || typeof header.id !== "string" || !header.id) {
-      throw new RemoteError("internal", action + "失败：新会话文件缺少 session 头");
+      throw new RemoteError("internal", action + " failed: new session file is missing session header");
     }
     return header;
   } catch (e: any) {
@@ -453,7 +453,7 @@ export function readSessionHeaderLine(p: string, action: string): any {
   }
 }
 
-/** 流式索引里到指定节点（缺省为活动叶）的路径（root → target）；坏 parent 链只保留能走到的部分。 */
+/** Path in the streaming index to the specified node (default: active leaf) from root -> target; broken parent chains keep only the reachable portion. */
 export function pathFromScan(scan: SessionFileScan, leafId?: string | null): SessionEntryMeta[] {
   const byId = scan.byId;
   const startId = leafId !== undefined ? leafId : scan.lastId;
@@ -471,12 +471,12 @@ export function pathFromScan(scan: SessionFileScan, leafId?: string | null): Ses
   return out.reverse();
 }
 
-/** 流式索引里的活动叶路径（root → leaf）；坏 parent 链只保留能走到的部分。 */
+/** Active leaf path in the streaming index (root -> leaf); broken parent chains keep only the reachable portion. */
 export function activeSessionPathFromScan(scan: SessionFileScan): SessionEntryMeta[] {
   return pathFromScan(scan, scan.lastId);
 }
 
-/** 当前活动叶路径（root → leaf）；坏 parent 链只保留能走到的部分。 */
+/** Current active leaf path (root -> leaf); broken parent chains keep only the reachable portion. */
 function activeSessionPath(entries: any[]): any[] {
   const byId = new Map<string, any>();
   for (const e of entries) if (e && typeof e.id === "string") byId.set(e.id, e);
@@ -498,7 +498,7 @@ function contentTextOf(message: any): string {
   return c.filter((b: any) => b && b.type === "text").map((b: any) => String(b.text || "")).join("\n");
 }
 
-/** 没有 pi 包时的文本导出兜底：格式与 pi 的 serializeConversation 接近，只用于旧环境/测试。 */
+/** Fallback text export when the pi package is unavailable: approximates pi's serializeConversation for legacy environments/tests. */
 export function fallbackConversationText(entries: any[]): string {
   const parts: string[] = [];
   for (const entry of activeSessionPath(entries)) {

@@ -10,48 +10,48 @@ import {
 import { cn } from "@/lib/utils"
 
 export interface ChatColumnThumb {
-  /** 滑块顶边，相对对话区顶（CSS px） */
+  /** Thumb top edge relative to top of conversation area (CSS px) */
   top: number
-  /** 滑块高（CSS px） */
+  /** Thumb height (CSS px) */
   height: number
 }
 
 export interface ChatColumnProps extends Omit<ComponentPropsWithoutRef<"div">, "children"> {
   /**
-   * centered：右 pane 关闭，列在主区里居中限宽（--cw-content-max-w；#1 #3 #6 #7 #9 #21）；
-   * pane：右 pane 打开时的窄列，只留左右 16 的边距（#4 #5 #12 #14 #15 #25–#28）；
-   * coordinator：Projects 协调者对话，无边距、正文不内缩（#23 #24），位置由屏幕给。
+   * centered: right pane closed, column centered with max width in main area (--cw-content-max-w; #1 #3 #6 #7 #9 #21);
+   * pane: narrow column when right pane is open, 16px horizontal padding only (#4 #5 #12 #14 #15 #25-#28);
+   * coordinator: Projects coordinator conversation, no margin or prose inset (#23 #24), positioned by the screen.
    */
   layout?: "centered" | "pane" | "coordinator"
   children?: ReactNode
-  /** 吸顶区：首条用户消息（#1 #5 #28）、TodoProgressCard（#12）；正文从它下面滚过 */
+  /** Sticky header: first user message (#1 #5 #28), TodoProgressCard (#12); prose scrolls underneath */
   header?: ReactNode
-  /** 浮在流底部、composer 上方的一行：ActionPillRow、scroll-down 圆钮（#1 #3 #6 #7 #14 #21 #23 #25） */
+  /** Row floating at bottom of stream above composer: ActionPillRow, scroll-down button (#1 #3 #6 #7 #14 #21 #23 #25) */
   above?: ReactNode
-  /** composer 插槽 */
+  /** composer slot */
   footer?: ReactNode
-  /** 底部渐隐：true = 48px，数字 = 渐隐长度（CSS px），false = 关 */
+  /** Bottom fade: true = 48px, number = fade length (CSS px), false = off */
   fade?: boolean | number
-  /** 覆盖 centered 的限宽（CSS px 或 CSS 长度） */
+  /** Override centered max width (CSS px or CSS length) */
   maxWidth?: number | string
-  /** agent 正文相对用户消息的左右内缩（默认 --cw-space-2 = 8；coordinator 默认 0） */
+  /** Horizontal inset of agent prose relative to user message (default --cw-space-2 = 8; coordinator default 0) */
   inset?: number | string
-  /** 初始滚动位置（CSS px）或 "bottom"；静态帧用它复现"正文已滚到吸顶气泡下面" */
+  /** Initial scroll offset (CSS px) or "bottom"; used by static frames to reproduce prose scrolled under sticky bubble */
   scrollTop?: number | "bottom"
-  /** overlay 细滚动条：true = 按真实滚动计算；对象 = 静态滑块（帧里量到的位置） */
+  /** Overlay thin scrollbar: true = live scroll calculation; object = static thumb (measured frame position) */
   scrollbar?: boolean | ChatColumnThumb
-  /** 加在内容盒上的 class（覆盖上下内边距等） */
+  /** Extra class on the content box (override vertical padding etc.) */
   contentClassName?: string
-  /** 列左右外边距（CSS px 或长度），同时作用于滚动区、above、footer；默认 --cw-space-4 = 16（coordinator 无边距；kit-requests pi b） */
+  /** Horizontal column gutter (CSS px or length), applied to scroller, above, and footer; default --cw-space-4 = 16 (none for coordinator; kit-requests pi b) */
   gutter?: number | string
-  /** 首块上方的内距（无吸顶区时在内容盒上、有吸顶区时在吸顶区上），默认 --cw-space-2-5 = 10（#7 6.6、#9 7.1、#28 7.1；kit-requests ch2 #7、ch5 #17） */
+  /** Top padding above first block (on content box without header, on header otherwise); default --cw-space-2-5 = 10 (#7 6.6, #9 7.1, #28 7.1; kit-requests ch2 #7, ch5 #17) */
   topInset?: number | string
 }
 
 /**
- * 对话列：滚动的消息流 + 吸顶区 + 底部浮层（pill 行）+ composer 插槽 + 渐隐 + overlay 滚动条。
- * 根节点填满父容器（h-full），宽高由屏幕给；背景透明，底色来自主区。
- * 原生滚动条隐藏，滑块用 --cw-scrollbar-thumb / --cw-scrollbar-w（tokens.local.css，#1 实测 8 源 px 灰条）代替。
+ * Conversation column: scrolling message stream + sticky header + floating above slot (pill row) + composer slot + fade + overlay scrollbar.
+ * Root fills its parent (h-full); width/height come from the screen; transparent background inherits from the main area.
+ * Native scrollbar is hidden and replaced with --cw-scrollbar-thumb / --cw-scrollbar-w (tokens.local.css, measured 8 source px gray bar in #1).
  */
 export function ChatColumn({
   layout = "centered",
@@ -82,7 +82,7 @@ export function ChatColumn({
   const boxStyle: CSSProperties | undefined = maxWidth !== undefined ? { maxWidth } : undefined
   const insetValue = inset ?? (layout === "coordinator" ? 0 : "var(--cw-space-2)")
   const fadeLen = fade === false ? null : fade === true ? "calc(var(--cw-space-8) + var(--cw-space-4))" : `${fade}px`
-  // 遮罩只管透明度：底边留 15% 可见（#1 "What was broken" 约 35% 不透明、#14 pill 旁的正文仍隐约可见）
+  // Mask controls opacity only: keep 15% visible at bottom edge (#1 "What was broken" ~35% opaque, #14 prose beside pill stays faintly visible)
   const mask = fadeLen ? `linear-gradient(to top, rgb(0 0 0 / 0.15), black ${fadeLen})` : undefined
   const thumb = typeof scrollbar === "object" ? scrollbar : liveThumb
 
@@ -153,7 +153,7 @@ export function ChatColumn({
   )
 }
 
-/** 按真实滚动算 overlay 滑块位置；内容不超出时不画 */
+/** Compute overlay thumb position from real scroll state; hidden when content fits */
 function useScrollThumb(
   scrollerRef: RefObject<HTMLDivElement | null>,
   contentRef: RefObject<HTMLDivElement | null>,
@@ -189,7 +189,7 @@ function useScrollThumb(
   return thumb
 }
 
-/** 首次布局时设置滚动位置；"bottom" 在内容尺寸变化（字体加载）后继续贴底 */
+/** Set initial scroll position on first layout; "bottom" keeps sticking to bottom across content resizes (e.g. font load) */
 function useInitialScroll(
   scrollerRef: RefObject<HTMLDivElement | null>,
   contentRef: RefObject<HTMLDivElement | null>,
@@ -204,7 +204,7 @@ function useInitialScroll(
     apply()
     const ro = new ResizeObserver(apply)
     if (contentRef.current) ro.observe(contentRef.current)
-    // 只在内容尺寸变化时重放；用户手动滚动后不再强拉
+    // Re-apply only on content resize; stop forcing scroll after user manually scrolls
     const stop = () => ro.disconnect()
     el.addEventListener("wheel", stop, { passive: true, once: true })
     el.addEventListener("touchstart", stop, { passive: true, once: true })

@@ -102,11 +102,11 @@ describe("relayHelpers pure utilities", () => {
   })
 
   test("session row, attachment acceptance, and record/set helpers", () => {
-    assert.match(lostMessageFor("compact"), /压缩/)
-    assert.match(lostMessageFor("regenerate"), /重新生成/)
-    assert.match(lostMessageFor("fork"), /会话列表/)
-    assert.match(lostMessageFor("navigate_tree"), /当前分支/)
-    assert.match(lostMessageFor("prompt"), /消息可能已经送达/)
+    assert.match(lostMessageFor("compact"), /Compaction/)
+    assert.match(lostMessageFor("regenerate"), /Regeneration/)
+    assert.match(lostMessageFor("fork"), /session list/)
+    assert.match(lostMessageFor("navigate_tree"), /current branch/)
+    assert.match(lostMessageFor("prompt"), /message may have been delivered/)
 
     const row = sessionFileRow({ id: "s1", path: "/p/s1.jsonl", name: "alpha", cwd: "/p", updatedAt: 100 })
     assert.equal(row?.id, "s1")
@@ -172,7 +172,7 @@ describe("relayHelpers pure utilities", () => {
       },
       { id: "s1", cwd: "/w/proj", online: false, busy: false, viewers: 0 },
     )
-    assert.equal(hl, "待载入 · proj · Mac")
+    assert.equal(hl, "Pending load · proj · Mac")
   })
 })
 
@@ -323,7 +323,7 @@ describe("relayFrameParsers pure frame normalizers", () => {
 describe("E2EE PTY shell crypto roundtrip & strict chunk ordering", () => {
   test("sealShellInputArgs seals control bytes, ANSI escapes, and UTF-8 with no plaintext data", async () => {
     const rck = await makeAesKey()
-    const samples = ["ls -la\r", "\x03", "\x1b[A", "echo 你好 🚀\n"]
+    const samples = ["ls -la\r", "\x03", "\x1b[A", "echo \u4f60\u597d \u{1F680}\n"]
     for (const sample of samples) {
       const args = await sealShellInputArgs(rck, "sh-1", sample, subtle)
       assert.ok(args)
@@ -463,12 +463,12 @@ describe("Mobile PTY touch accessory bar key sequences & sticky Ctrl", () => {
     assert.equal(ctrlByteOf("["), "\x1b")
     assert.equal(ctrlByteOf(" "), "\x00")
     assert.equal(ctrlByteOf("?"), "\x7f")
-    assert.equal(ctrlByteOf("中"), null)
+    assert.equal(ctrlByteOf("\u4e2d"), null)
 
     assert.deepEqual(applyStickyCtrl("c"), { out: "\x03", transformed: true })
     assert.deepEqual(applyStickyCtrl("d"), { out: "\x04", transformed: true })
     assert.deepEqual(applyStickyCtrl("lfoo"), { out: "\x0cfoo", transformed: true })
-    assert.deepEqual(applyStickyCtrl("你好"), { out: "你好", transformed: false })
+    assert.deepEqual(applyStickyCtrl("\u4f60\u597d"), { out: "\u4f60\u597d", transformed: false })
     assert.deepEqual(applyStickyCtrl(""), { out: "", transformed: false })
   })
 })
@@ -530,7 +530,7 @@ describe("Modularization, export parity, E2EE shell wiring, and Vite 8 polish", 
     assert.match(src, /decryptShellText/)
   })
 
-  test("PiShellPane and PaneContainer wire E2EE shell, mobile touch bar, and Chinese localization", () => {
+  test("PiShellPane and PaneContainer wire E2EE shell, mobile touch bar, and i18n t() calls", () => {
     const pane = read("ui/src/components/pi/conversation/PiShellPane.tsx")
     assert.match(pane, /data-cw-id="pi-shell-touch-bar"/)
     assert.match(pane, /data-cw-id="pi-shell-key-ctrl"/)
@@ -542,10 +542,10 @@ describe("Modularization, export parity, E2EE shell wiring, and Vite 8 polish", 
     assert.match(pane, /res\.bufferEnc/)
     assert.match(pane, /runCommand\("shell_input", \{ shellId: sid, enc: 1, ct \}\)/)
     assert.match(pane, /navigator\.clipboard\?\.readText/)
-    assert.match(pane, /粘贴/)
-    // Hardcoded English UI strings removed
-    for (const legacy of ["Session not loaded", "Device offline", "Starting shell…", "Send Ctrl+C", "Clear terminal", "Restart shell"]) {
-      assert.equal(pane.includes(legacy), false, `legacy English string should be localized: ${legacy}`)
+    assert.match(pane, /paste/i)
+    // User-facing strings are wrapped in t() under English-first i18n
+    for (const label of ["Session not loaded", "Device offline", "Starting shell…", "Send Ctrl+C", "Clear terminal", "Restart shell"]) {
+      assert.equal(pane.includes(`t("${label}")`), true, `UI string should be wrapped in t(): ${label}`)
     }
 
     const container = read("ui/src/pi/containers/PaneContainer.tsx")

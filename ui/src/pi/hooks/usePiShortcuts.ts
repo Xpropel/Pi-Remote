@@ -1,14 +1,13 @@
 /**
- * Pi 新界面的桌面快捷键 hook（PLAN 4.2）。键位与规则全在 `pi/model/shortcuts.ts`，这里只做接线：
- * 在 window 上听 keydown（冒泡阶段），把事件交给 piShortcutOf / escTargetOf，再调用传入的回调。
+ * Desktop keyboard shortcut hook for the new Pi UI (PLAN 4.2). Bindings and rules live in `pi/model/shortcuts.ts`; this hook only wires them up:
+ * listens to window keydown (bubble phase), dispatches via piShortcutOf / escTargetOf, and invokes provided callbacks.
  *
- * - 不依赖任何具体组件：动作全部通过回调传入；某个回调没传时，对应按键不拦截（不 preventDefault），
- *   浏览器默认行为保持不变。
- * - 冒泡阶段 + 跳过 defaultPrevented：Radix 的 Dialog / DropdownMenu 在 document 捕获阶段处理 Esc 并
- *   preventDefault，它们先关自己，这里不会再关一层或顺手停止生成。不走 Radix 的受控菜单（斜杠 / @ 等）
- *   如果自己在 onKeyDown 里处理了 Esc，也请 preventDefault；没处理的由 escState.menuOpen → onCloseMenu 兜住。
- * - 手机不挂：调用方在桌面布局下传 enabled = true。
- * - 旧界面的 shell/useShortcuts.ts 不动（P7.3 再删）。
+ * - Component-agnostic: actions arrive as callbacks; omitted callbacks do not intercept or preventDefault, preserving browser defaults.
+ * - Bubble phase + skip defaultPrevented: Radix Dialog / DropdownMenu handle Esc in document capture phase and preventDefault,
+ *   so they close themselves first without closing another layer or aborting generation. Non-Radix controlled menus (slash / @)
+ *   should also preventDefault if they handle Esc; otherwise escState.menuOpen -> onCloseMenu catches it.
+ * - Not attached on phone: callers pass enabled = true on desktop layout.
+ * - Legacy shell/useShortcuts.ts is untouched (removed in P7.3).
  */
 import { useEffect, useLayoutEffect, useRef } from "react"
 import {
@@ -23,7 +22,7 @@ import {
 export interface PiShortcutHandlers {
   /** ⇧⌘O */
   onNewSession?: () => void
-  /** ⌘K：只开命令面板（D-01） */
+  /** ⌘K: opens command palette only (D-01) */
   onCommandPalette?: () => void
   /** ⌘B */
   onToggleSidebar?: () => void
@@ -31,21 +30,21 @@ export interface PiShortcutHandlers {
   onTogglePane?: () => void
   /** ⌘, */
   onOpenSettings?: () => void
-  /** Esc 第 1 层 */
+  /** Esc layer 1 */
   onCloseMenu?: () => void
-  /** Esc 第 2 层 */
+  /** Esc layer 2 */
   onCloseOverlay?: () => void
-  /** Esc 第 3 层（K06） */
+  /** Esc layer 3 (K06) */
   onStop?: () => void
 }
 
 export interface UsePiShortcutsOptions extends PiShortcutHandlers {
   enabled: boolean
-  /** 当前的菜单 / 浮层 / 可停止状态；焦点位置由 hook 按 event.target 算 */
+  /** Current menu / overlay / stoppable state; focus kind is derived from event.target */
   escState: Omit<PiEscState, "focus">
-  /** 默认按 navigator 判断 */
+  /** Defaults to navigator detection */
   platform?: PiPlatform
-  /** 判断元素是否属于 composer；默认认 PiFollowUpComposer / PiEmptyComposer 的 data-slot */
+  /** Predicate for composer elements; defaults to data-slot of PiFollowUpComposer / PiEmptyComposer */
   isComposerElement?: (element: Element) => boolean
 }
 
@@ -64,13 +63,13 @@ function hasXtermAncestor(node: unknown): boolean {
   return typeof el.closest === "function" && Boolean(el.closest(".xterm"))
 }
 
-/** 目标元素或当前焦点是否在交互式终端（.xterm）内。 */
+/** Whether the event target or active element is inside an interactive terminal (.xterm). */
 export function isXtermTarget(target: EventTarget | null): boolean {
   if (hasXtermAncestor(target)) return true
   return typeof document !== "undefined" && hasXtermAncestor(document.activeElement)
 }
 
-/** 焦点元素是否可输入（input / textarea / select / contenteditable）。只用鸭子类型，方便 Node 单测。 */
+/** Whether the focused element accepts text input (input / textarea / select / contenteditable). Duck-typed for Node unit tests. */
 export function isEditableTarget(target: unknown): boolean {
   if (!target || typeof target !== "object") return false
   const element = target as ElementLike
@@ -84,7 +83,7 @@ function defaultIsComposer(element: Element): boolean {
   return !!(element as ElementLike).closest?.(COMPOSER_SELECTOR)
 }
 
-/** 焦点位置分三类，给 escTargetOf 用。 */
+/** Classify focus into 3 buckets for escTargetOf. */
 export function focusKindOf(
   target: unknown,
   isComposerElement: (element: Element) => boolean = defaultIsComposer,
@@ -95,7 +94,7 @@ export function focusKindOf(
 
 export function usePiShortcuts(options: UsePiShortcutsOptions): void {
   const latest = useRef(options)
-  // 每次提交后同步最新的回调与状态；按键总发生在提交之后，读到的总是最新值
+  // Sync latest callbacks and state after every commit; key events always arrive after commit
   useLayoutEffect(() => {
     latest.current = options
   })
@@ -109,7 +108,7 @@ export function usePiShortcuts(options: UsePiShortcutsOptions): void {
       if (event.defaultPrevented) return
       const current = latest.current
       const inXterm = isXtermTarget(event.target)
-      // 焦点在 .xterm 内时：不抢占 Ctrl 组合键（如 Ctrl+B tmux 前缀、Ctrl+K 删行、Ctrl+. 等 shell/emacs 热键）
+      // Inside .xterm: do not steal Ctrl shortcuts (tmux Ctrl+B prefix, Ctrl+K kill line, Ctrl+., and other shell/emacs bindings)
       if (inXterm && event.ctrlKey && !event.metaKey && !event.altKey) return
       const action = piShortcutOf(
         {
@@ -129,7 +128,7 @@ export function usePiShortcuts(options: UsePiShortcutsOptions): void {
 
       let handler: (() => void) | undefined
       if (action === "escape") {
-        // 焦点在 .xterm 内且没有菜单 / 浮层打开时，让 Escape 落到 vim / htop / readline，不顺手中止生成
+        // Inside .xterm with no menu/overlay open, let Escape pass through to vim/htop/readline instead of aborting generation
         if (inXterm && !current.escState.menuOpen && !current.escState.overlayOpen) return
         const target = escTargetOf({
           ...current.escState,

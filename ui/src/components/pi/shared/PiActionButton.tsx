@@ -3,6 +3,7 @@ import { cn } from "@/lib/utils"
 import { ChevronDown } from "@/components/kit/icons"
 import { hapticImpact, hapticSelection } from "@/platform/haptics"
 import { PiSpinner } from "./PiSpinner"
+import { t } from "../../../i18n/index.ts"
 
 export type PiActionButtonTier = "primary" | "secondary" | "ghost" | "destructive"
 
@@ -24,7 +25,7 @@ export function PiActionButton({
   tier = "secondary",
   size = "md",
   loading = false,
-  loadingLabel = "处理中",
+  loadingLabel = t("Working"),
   icon,
   children,
   disabled,
@@ -111,7 +112,7 @@ export function PiSplitButton({
   loading = false,
   tier = "primary",
   size = "sm",
-  menuAriaLabel = "更多选项",
+  menuAriaLabel = t("More options"),
   menuPlacement = "down",
   className,
 }: PiSplitButtonProps) {

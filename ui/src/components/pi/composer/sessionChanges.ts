@@ -1,35 +1,35 @@
-// 相对导入（带 .ts）是刻意的：本模块是纯逻辑，node --test 直接加载（同 pi/model/** / relay/transcript.ts 的做法）；
-// 类型导入同理，运行时会被类型剥离擦掉。
+// Relative imports (with .ts) are intentional: pure logic loaded directly by node --test (same convention as pi/model/** and relay/transcript.ts);
+// type imports follow the same pattern and are stripped at runtime.
 import { diffRowsFromEdit, type PiDiffRows } from "../../../pi/model/diffRows.ts"
 import type { PiChangedFile, PiSessionChanges } from "@/pi/model/changes"
 import type { Block, Item } from "@/relay/transcript"
 
 /**
- * 会话改动（tray 上的「改动 +N −M」、改动 pane 的汇总）的**增量**派生（UI·perf 中-2）。
+ * **Incremental** derivation of session changes (tray "Changes +N -M" and Changes pane summary; UI perf M-2).
  *
- * 口径与 pi/model/changes.ts 的 `changesOfSession` 完全一致（权威定义在那边：只算成功的 edit / write / multi_edit、
- * 有路径、推得出 diff 的；同一文件多次编辑依次接上；工具块上的 patch 优先）。这里只多一层缓存：
+ * Matches `changesOfSession` in pi/model/changes.ts verbatim (authoritative definition there: only successful edit / write / multi_edit
+ * with a path and derivable diff; multiple edits to the same file chain sequentially; block patch takes priority). Adds one cache layer:
  *
- * - 每条工具块的 diff 结果按**工具调用 id** 缓存，签名 = 状态 + input 对象身份 + patch 长度 + patchTruncated；
- *   流式时 items 每 50ms 换一次引用、还在长的那条助手消息连 blocks 都是新的，但已落定编辑的签名不变 →
- *   不再重跑行级 diff（旧实现每帧对每个历史 edit 重跑一次 LCS，长会话就卡在这儿）。
- * - 缓存只增不减会有上界：超过 PI_CHANGES_CACHE_MAX 条直接清空（会话里的编辑调用远达不到这个量级）。
+ * - Each tool block's diff is cached by **tool call id**, keyed on status + input object identity + patch length + patchTruncated;
+ *   during streaming `items` gets a new reference every 50ms and even blocks on the growing assistant message change, while settled edit signatures stay stable ->
+ *   avoids rerunning line-level diff (the old path reran LCS on every historical edit each frame, stalling long sessions).
+ * - Bounded cache size: clears completely past PI_CHANGES_CACHE_MAX entries (edit calls per session stay well below that).
  *
- * 纯逻辑，不碰 React：容器用 `useRef(createChangesCache())` 持有，测试直接对照 `changesOfSession`。
+ * Pure logic, no React: container holds it via `useRef(createChangesCache())`, tests cross-check against `changesOfSession`.
  */
 export type PiChangesCache = {
-  /** 工具调用 id → 该块的 diff 结果 */
+  /** Tool call id -> diff result for that block */
   blocks: Map<string, { sig: string; diff: PiDiffRows | null }>
-  /** 给 input 对象分身份用的 WeakMap（对象身份不变 = 参数没变） */
+  /** WeakMap assigning stable identity to input objects (same reference = unchanged args) */
   inputs: WeakMap<object, number>
   nextInputId: number
-  /** 真正重跑 diff 的次数（测试用来确认“没变就不重算”） */
+  /** Number of actual diff recomputations (tests verify unchanged blocks do not recompute) */
   computes: number
-  /** 签名命中、直接复用缓存的次数 */
+  /** Cache hits reusing previous diff directly */
   hits: number
 }
 
-/** 缓存条数上限：超过就整体清空（编辑类工具调用在单个会话里数量很小） */
+/** Cache entry cap: clears entirely when exceeded (edit tool calls in a single session are far smaller) */
 export const PI_CHANGES_CACHE_MAX = 2048
 
 const EDIT_TOOLS = new Set(["edit", "write", "multi_edit"])
@@ -52,7 +52,7 @@ function inputIdOf(cache: PiChangesCache, input: Record<string, unknown> | null 
   return cache.nextInputId
 }
 
-/** 这条工具块的 diff 会不会变：状态、入参对象、patch 长度（patch 只在工具结束时整段到达一次） */
+/** Whether a tool block's diff can change: status, input object ref, patch length (patch arrives once in full on tool end) */
 function signatureOf(cache: PiChangesCache, block: Extract<Block, { kind: "tool" }>): string {
   const patch = typeof block.patch === "string" ? block.patch : ""
   return `${block.state}\u0000${inputIdOf(cache, block.input)}\u0000${patch.length}\u0000${block.patchTruncated === true ? 1 : 0}`
@@ -75,8 +75,8 @@ function diffOf(cache: PiChangesCache, block: Extract<Block, { kind: "tool" }>):
 }
 
 /**
- * 与 `changesOfSession` 同口径的增量版：返回形状、文件顺序、计数、truncated 标记全部一致。
- * 一条改动都没有时返回 null（整块 pill 不出现）。
+ * Incremental equivalent of `changesOfSession`: identical return shape, file order, counts, and truncated flag.
+ * Returns null when there are no changes (pill stays hidden).
  */
 export function changesOfSessionCached(items: readonly Item[] | null | undefined, cache: PiChangesCache): PiSessionChanges | null {
   if (!items) return null

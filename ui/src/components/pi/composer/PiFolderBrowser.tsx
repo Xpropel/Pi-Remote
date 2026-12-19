@@ -15,24 +15,25 @@ import {
 } from "@/pi/model/folderBrowser"
 import type { PiLayout } from "@/components/pi/shared/viewport"
 import { C_SECONDARY, ROW_FOCUS, type CVariant } from "./styles"
+import { t, tpl } from "../../../i18n/index.ts"
 
 export interface PiFolderBrowserProps extends PiOverlayControl {
   viewport: PiLayout
-  /** 设备作用域的说法（newSession.deviceScopeLabel，「在这台 Mac 上」）：标题「在这台 Mac 上选择文件夹」 */
+  /** Device scope phrasing (newSession.deviceScopeLabel, e.g. "on this Mac"): title "Choose folder on this Mac" */
   scopeLabel: string
-  /** 打开时的起点（当前选中的文件夹）；不在浏览根目录里或为空 = attach 用第一个根目录（默认家目录） */
+  /** Starting path on open (currently selected folder); empty or outside browseRoots makes attach use the first root (default home dir) */
   initialPath?: string | null
-  /** 真实数据：容器注入 relay.listDirs 的绑定版。进入目录 / 切「显示隐藏文件夹」/ 重试时调用；画廊静态态不传 */
+  /** Live data: container injects bound relay.listDirs. Called on enter / toggle "Show hidden folders" / retry; omitted in static gallery */
   listDirs?: (path?: string, showHidden?: boolean) => Promise<DirListResult>
-  /** 画廊 / 截图用：直接画这份快照（没有 listDirs 时只画它） */
+  /** Gallery / screenshots: render this snapshot directly (used when listDirs is absent) */
   snapshot?: FolderBrowserState | null
-  /** 关闭后焦点回哪（默认 = 打开前的焦点元素） */
+  /** Focus target after close (default = element focused before open) */
   returnFocus?: PiReturnFocus
-  /** 「在这里新建会话」：选中当前目录 */
+  /** "New session here": select the current directory */
   onPick?: (path: string) => void
 }
 
-/** list_dirs 失败 → 中文原因（优先用协议错误码的文案表，其次用 relay/attach 带回的话） */
+/** list_dirs failure -> localized reason (prefers protocol error code table, falls back to relay/attach message) */
 function errorTextOf(error: unknown): string {
   const rec = error && typeof error === "object" ? (error as { code?: unknown; message?: unknown }) : {}
   const code = typeof rec.code === "string" ? rec.code : ""
@@ -49,11 +50,11 @@ const DESKTOP_ROW = "min-h-8 text-(length:--cw-text-md) leading-(--cw-leading-ti
 const PHONE_ROW = cn("min-h-[52px] border-b border-solid px-1 text-[15px] leading-[20px] last:border-b-0", MENU_DIVIDER_BORDER)
 
 /**
- * 文件夹浏览器（P9 C，spec §5.5）：桌面是 PiDialog（标题「在这台 Mac 上选择文件夹」），手机是全高 PiSheet。
- * 内容：面包屑（每段可点）→「上一级」→ 子文件夹列表 →「显示隐藏文件夹」开关（kit Switch）；
- * 底部从左到右：当前路径（中间截断）、「取消」、「在这里新建会话」。
- * 四种状态：加载中 / 出错（红字 + 重试）/ 空（这个文件夹里没有子文件夹）/ 截断（只显示前 500 个）。
- * 部件只收 props：真实取数由容器注入 listDirs（relay.listDirs，命令 list_dirs）；画廊传 snapshot 静态画。
+ * Folder browser (P9 C, spec §5.5): desktop PiDialog (title "Choose folder on <device>"), mobile full-height PiSheet.
+ * Content: clickable breadcrumbs -> "Parent folder" -> subfolder list -> "Show hidden folders" switch (kit Switch);
+ * Footer left-to-right: current path (middle-truncated), "Cancel", "New session here".
+ * Four states: loading / error (red text + retry) / empty (no subfolders) / truncated (first 500 only).
+ * Props-only component: container injects listDirs (relay.listDirs, command list_dirs); gallery passes snapshot statically.
  */
 export function PiFolderBrowser({
   viewport,
@@ -76,7 +77,7 @@ export function PiFolderBrowser({
   const startedRef = useRef(false)
   const bodyRef = useRef<HTMLDivElement>(null)
   const listRef = useRef<HTMLDivElement>(null)
-  /** 这次读目录是谁发起的：读完后焦点落到哪由它决定（见下方 effect）；null = 不接管焦点 */
+  /** Who initiated this directory read: determines where focus lands after load (see effect below); null = leave focus alone */
   const settleRef = useRef<{ from: Element | null } | null>(null)
 
   const load = useCallback(
@@ -105,7 +106,7 @@ export function PiFolderBrowser({
     [listDirs],
   )
 
-  // 打开时读一次起点目录（静态态 / 画廊不取数）
+  // Load starting directory once on open (skip in static/gallery mode)
   useEffect(() => {
     if (startedRef.current || isStatic || !listDirs) return
     startedRef.current = true
@@ -116,9 +117,11 @@ export function PiFolderBrowser({
   const current = state ?? emptyFolderBrowserState({ loading: !isStatic })
 
   /*
-   * 焦点跟着目录走：打开时列表还没到，焦点先落在列表区（data-pi-autofocus，不落在底部的「显示隐藏文件夹」开关上）；
-   * 点中的子文件夹 / 面包屑 / 重试钮在读目录时被卸掉或置灰，焦点掉回弹窗容器或 body。
-   * 读完后焦点若还"无处可去"（含仍停在列表区）：回到发起的元素（还在且可用，如「上一级」），否则第一个子文件夹 →「上一级」→ 重试钮。用户读的过程中自己挪了焦点就不动。
+   * Keep focus anchored while navigating directories: before initial load finishes, focus lands on the list container
+   * (data-pi-autofocus, avoiding the bottom "Show hidden folders" switch). Clicked subfolders/breadcrumbs/retry unmounting or
+   * disabling drops focus to the dialog or body. After load, if focus is stranded (including still on the list container),
+   * return it to the initiator (if still enabled, e.g. "Parent folder"), else first subfolder -> "Parent folder" -> retry.
+   * If the user moved focus manually while loading, leave it alone.
    */
   useEffect(() => {
     const settle = settleRef.current
@@ -171,17 +174,13 @@ export function PiFolderBrowser({
       >
         {current.path ? middleEllipsis(current.path, phone ? 30 : 52) : "…"}
       </span>
-      <PiButton kind="outline" variant={v} onClick={isStatic ? undefined : () => onOpenChange?.(false)}>
-        取消
-      </PiButton>
-      <PiButton variant={v} disabled={!current.path || current.loading} onClick={isStatic ? undefined : pick}>
-        在这里新建会话
-      </PiButton>
+      <PiButton kind="outline" variant={v} onClick={isStatic ? undefined : () => onOpenChange?.(false)}>{t("Cancel")}</PiButton>
+      <PiButton variant={v} disabled={!current.path || current.loading} onClick={isStatic ? undefined : pick}>{t("Start a new session here")}</PiButton>
     </>
   )
   return (
     <PiDialog
-      title={`${scopeLabel}选择文件夹`}
+      title={tpl`${scopeLabel} Select folder`}
       viewport={viewport}
       width={560}
       static={isStatic}
@@ -192,7 +191,7 @@ export function PiFolderBrowser({
     >
       <div ref={bodyRef} data-slot="pi-folder-browser" data-state={current.loading ? "loading" : current.error ? "error" : "ready"} className="flex flex-col gap-3 pt-1">
         <div className="flex min-w-0 flex-col gap-1">
-          <nav aria-label="目录路径" className="flex min-w-0 items-center overflow-x-auto [scrollbar-width:none] [&::-webkit-scrollbar]:hidden">
+          <nav aria-label={t("Directory path")} className="flex min-w-0 items-center overflow-x-auto [scrollbar-width:none] [&::-webkit-scrollbar]:hidden">
             {crumbs.map((crumb, index) => {
               const last = index === crumbs.length - 1
               return (
@@ -225,12 +224,12 @@ export function PiFolderBrowser({
             className={cn(LIST_ROW, phone ? PHONE_ROW : DESKTOP_ROW)}
           >
             <CornerLeftUp aria-hidden strokeWidth={1.5} className="size-4 shrink-0 text-(--cw-icon-fg)" />
-            <span className="min-w-0 flex-1 truncate">上一级</span>
+            <span className="min-w-0 flex-1 truncate">{t("Up one level")}</span>
           </button>
           <div
             ref={listRef}
             role="group"
-            aria-label="文件夹列表"
+            aria-label={t("Folder list")}
             aria-busy={current.loading || undefined}
             tabIndex={isStatic ? undefined : -1}
             data-pi-autofocus={isStatic ? undefined : ""}
@@ -244,11 +243,9 @@ export function PiFolderBrowser({
               onRetry={retry}
             >
               {current.entries.length === 0 ? (
-                <p data-slot="pi-folder-browser-empty" className={cn("m-0 flex min-h-11 items-center", phone ? "text-[15px]" : "text-(length:--cw-text-md)", C_SECONDARY)}>
-                  这个文件夹里没有子文件夹
-                </p>
+                <p data-slot="pi-folder-browser-empty" className={cn("m-0 flex min-h-11 items-center", phone ? "text-[15px]" : "text-(length:--cw-text-md)", C_SECONDARY)}>{t("No subfolders in this folder")}</p>
               ) : (
-                <div role="listbox" aria-label="子文件夹" className="flex min-w-0 flex-col">
+                <div role="listbox" aria-label={t("Subfolders")} className="flex min-w-0 flex-col">
                   {current.entries.map((entry) => (
                     <button
                       key={entry.path}
@@ -265,16 +262,14 @@ export function PiFolderBrowser({
                 </div>
               )}
               {current.truncated && (
-                <p data-slot="pi-folder-browser-truncated" className={cn("m-0 text-(length:--cw-text-sm) leading-(--cw-leading-sm)", C_SECONDARY)}>
-                  只显示前 {DIR_LIST_MAX} 个
-                </p>
+                <p data-slot="pi-folder-browser-truncated" className={cn("m-0 text-(length:--cw-text-sm) leading-(--cw-leading-sm)", C_SECONDARY)}>{t("Show only the first ")}{DIR_LIST_MAX}{t(" items")}</p>
               )}
             </PiDialogStatus>
           </div>
         </div>
         <div className={cn("flex min-h-11 items-center justify-between gap-3 border-t border-solid pt-2", MENU_DIVIDER_BORDER)}>
-          <span className={cn("text-(length:--cw-text-sm) leading-(--cw-leading-sm)", C_SECONDARY)}>显示隐藏文件夹</span>
-          <Switch checked={current.showHidden} onCheckedChange={isStatic ? undefined : toggleHidden} aria-label="显示隐藏文件夹" />
+          <span className={cn("text-(length:--cw-text-sm) leading-(--cw-leading-sm)", C_SECONDARY)}>{t("Show hidden folders")}</span>
+          <Switch checked={current.showHidden} onCheckedChange={isStatic ? undefined : toggleHidden} aria-label={t("Show hidden folders")} />
         </div>
       </div>
     </PiDialog>

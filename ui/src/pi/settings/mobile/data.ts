@@ -1,8 +1,8 @@
 /**
- * 手机端设置 · 主机只读命令 hook（页面共用）。
+ * Mobile settings · host read-only command hook (shared across pages).
  *
- * 优先走当前在线房间，无开放房间时回落到选中/在线设备的 attach 通道。
- * 未认证或设备离线时保持 idle 且不发命令。
+ * Prefers the active online room, falling back to the attach channel on the selected/online device when no room is open.
+ * Stays idle without dispatching commands while unauthenticated or offline.
  */
 import { useCallback, useEffect, useRef, useState } from "react"
 import {
@@ -11,6 +11,7 @@ import {
   settingsRunCommand,
   type SettingsRelayLike,
 } from "../pages/settingsWrite.ts"
+import { t } from "../../../i18n/index.ts"
 
 export type HostCommandPhase = "idle" | "loading" | "ready" | "error"
 
@@ -21,19 +22,19 @@ export interface HostCommandState<T = unknown> {
   reload: () => void
 }
 
-/** 设置 / 主机只读命令是否可跑（支持活跃房间 + attach 设备级回落）。 */
+/** Whether settings / host read-only commands can run (active room + attach device fallback). */
 export function hostCommandsReady(relay: SettingsRelayLike, command?: string): boolean {
   return settingsCommandsReady(relay, command)
 }
 
 function commandErrorText(error: unknown): string {
   const message = error instanceof Error ? error.message.trim() : ""
-  return message || "读取失败"
+  return message || t("Read failed")
 }
 
 /**
- * 跑一条只读命令。`enabled=false` 时保持 idle 且不发命令；
- * 卸载后晚到的回包丢弃。`key` 变化（换会话/设备）会重跑。
+ * Run a single read-only command. Stays idle when `enabled=false`;
+ * discards late responses after unmount; re-runs when `key` (session/device) changes.
  */
 export function useHostCommand(
   relay: SettingsRelayLike | null | undefined,

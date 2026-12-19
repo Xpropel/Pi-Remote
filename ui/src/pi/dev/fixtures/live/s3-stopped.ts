@@ -1,7 +1,8 @@
 /**
- * s3/stopped：上一轮回复写到半截被停止，最后停在行内代码中间（"关键是这一行：`total(items"）：补上闭合，画成 chip，不露出孤立的反引号。
- * 那一轮的思考是 Markdown（阶段标题、行内代码、代码段、要点）：弱化、紧凑的一套外观。
- * 现在这一轮还在想，思考原文流式到一半、同样停在行内代码中间（"`discount"）：活动尾部先补上闭合，字到齐前就是 chip。
+ * s3/stopped: previous reply was stopped mid-stream inside inline code ("The key line is: `total(items"):
+ * auto-closes the backtick so it renders as a chip instead of leaking a stray backtick.
+ * That turn's thinking uses Markdown (heading, inline code, code block, bullets) with muted compact styling.
+ * The current turn is still thinking and likewise stops mid-inline-code ("`discount"): the live tail closes it before the remaining tokens arrive.
  */
 import type { Block, Item } from "../../../../relay/transcript.ts"
 import { BASE, roomsWith, tool, transcriptOf } from "../shared.ts"
@@ -28,56 +29,56 @@ const CART_JS = [
 ].join("\n")
 
 const THINKING_DONE = [
-  "**读 cart.js**",
+  "**Read cart.js**",
   "",
-  "`total` 用 `reduce` 求和，每项是 `price * qty`，最后减去折扣：",
+  "`total` sums with `reduce` using `price * qty` for each item, then subtracts the discount:",
   "",
   "```js",
   "const sum = items.reduce((s, i) => s + i.price * i.qty, 0)",
   "return sum - discount",
   "```",
   "",
-  "要注意的边界：",
+  "Edge cases to watch:",
   "",
-  "- 空数组时 `reduce` 有初始值 0，不会抛错",
-  "- `discount` 没有校验，**负数会让合计变大**",
+  "- On an empty array, `reduce` starts at 0 and won't throw",
+  "- `discount` is not validated, so **a negative value increases the total**",
 ].join("\n")
 
 const REPLY_STOPPED = [
-  "`total()` 分两步算：",
+  "`total()` runs in two steps:",
   "",
-  "1. 每一项算 `price * qty`，用 `reduce` 加起来（初始值 0，空购物车得 0）；",
-  "2. 减去 `discount`。",
+  "1. Computes `price * qty` for each item and sums with `reduce` (initial value 0, so empty cart returns 0);",
+  "2. Subtracts `discount`.",
   "",
-  "关键是这一行：`total(items",
+  "The key line is: `total(items",
 ].join("\n")
 
 const THINKING_LIVE = [
-  "**核对测试**",
+  "**Check tests**",
   "",
-  "要确认两件事：",
+  "Two things to confirm:",
   "",
-  "1. `cart.test.js` 有没有覆盖空购物车",
-  "2. 折扣为负数时 `total` 会不会变大",
+  "1. Does `cart.test.js` cover an empty cart",
+  "2. Does `total` grow larger when discount is negative",
   "",
-  "先搜一下测试里有没有 `discount",
+  "Let's grep the tests for `discount",
 ].join("\n")
 
 const ITEMS: Item[] = [
-  { kind: "user", key: "u-s3s-1", text: "cart.js 的 total 是怎么算的？", images: [], timestamp: T0, from: "remote", status: "delivered" },
+  { kind: "user", key: "u-s3s-1", text: "How does total in cart.js calculate the sum?", images: [], timestamp: T0, from: "remote", status: "delivered" },
   assistant("a-s3s-2", T0 + 2 * S, 3 * S, "toolUse", [
     { kind: "thinking", text: THINKING_DONE },
     tool("t-s3s-read", "read", { path: "cart.js" }, CART_JS),
   ]),
   assistant("a-s3s-3", T0 + 6 * S, 7 * S, "aborted", [{ kind: "text", text: REPLY_STOPPED }]),
-  { kind: "user", key: "u-s3s-4", text: "接着说，顺便看看测试有没有覆盖", images: [], timestamp: T1, from: "remote", status: "delivered" },
+  { kind: "user", key: "u-s3s-4", text: "Continue, and check whether the tests cover those cases", images: [], timestamp: T1, from: "remote", status: "delivered" },
   { kind: "assistant", key: "a-s3s-5", model: MODEL, startedAt: T1 + S, timestamp: T1 + S, live: true, blocks: [{ kind: "thinking", text: THINKING_LIVE }] },
 ]
 
 const fixture: PiLiveFixture = {
   id: "s3-stopped",
   now: MOCK_NOW,
-  note: "S3 第四轮：停止生成的回复停在行内代码中间（补上闭合，不露孤立反引号）；思考原文按 Markdown 画，流式中的思考尾部同样先补闭合。",
+  note: "S3 round 4: aborted reply stops inside inline code (auto-closed so no stray backtick shows); thinking renders as Markdown and live thinking tail is likewise auto-closed.",
   relay: {
     ...BASE,
     busy: true,

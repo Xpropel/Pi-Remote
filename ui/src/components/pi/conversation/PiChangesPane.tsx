@@ -4,18 +4,19 @@ import { cn } from "@/lib/utils"
 import { hapticSelection } from "@/platform/haptics"
 import { langOf } from "./PiDiffCard"
 import { T_ERROR, T_SECONDARY, TOUCH_44_CHILD_BUTTON } from "./styles"
+import { t, tpl } from "../../../i18n/index.ts"
 
 export interface PiChangedFile {
   path: string
   added: number
   removed: number
   isNew: boolean
-  /** 本会话里编辑了几次 */
+  /** Number of edits made in this session */
   edits: number
   rows: DiffRow[]
-  /** 最后一次编辑没生效（工具 output-error） */
+  /** Last edit did not apply (tool output-error) */
   failed?: boolean
-  /** P5.4（G5）：有一次编辑的 patch 超过 200k 字被截断，计数只是下限 */
+  /** P5.4 (G5): an edit patch exceeded 200k chars and was truncated; counts are a lower bound */
   truncated?: boolean
 }
 
@@ -23,18 +24,18 @@ export interface PiChangesPaneProps {
   files: readonly PiChangedFile[]
   total: { added: number; removed: number }
   variant: "desktop" | "phone"
-  /** 展开的文件（默认第一个） */
+  /** Initially expanded file (defaults to first) */
   openPaths?: readonly string[]
-  /** 会话还没载入（只点选了本机记录）：本机记录不带编辑记录，列表空着不等于没改过文件 */
+  /** Session not loaded yet (only local record selected): local records lack edit history, so an empty list does not mean no edits */
   unloaded?: boolean
-  /** 点文件行右上角打开按钮（↗）时的回调 */
+  /** Callback when clicking the open button (↗) at the top-right of a file row */
   onOpenFile?: (path: string) => void
   className?: string
 }
 
 /**
- * 手机：diff 行软换行（kit UnifiedDiff wrap），续行留在代码列里；行号栏收窄（推断）。
- * 手机按字符断行（break-all，冻结版的折行），kit wrap 默认是 overflow-wrap:anywhere（先在空格处断）
+ * Mobile: soft-wrap diff lines (kit UnifiedDiff wrap) so continuations stay in the code column; narrowed line-number gutter (inferred).
+ * Mobile breaks mid-character (break-all, frozen-version wrapping); kit wrap defaults to overflow-wrap:anywhere (breaks at spaces first)
  */
 const PHONE_DIFF = {
   wrap: true,
@@ -46,17 +47,17 @@ const PHONE_DIFF = {
   },
 }
 
-/** 桌面：pane 只有 460 宽，长行软换行（续行留在代码列里，与手机一致），不再被代码列硬切（B1）。行号栏照 Cursor */
+/** Desktop: pane is only 460px wide, so soft-wrap long lines (continuations stay in code column, matching mobile) instead of hard clipping (B1). Gutter matches Cursor */
 const DESKTOP_DIFF = { wrap: true }
-/** 未改动折叠条的"30 行未改动"是要读的灰字：底是 --cw-diff-unmodified-bg（浅 #EAEAEA），secondary 只有 4.43，用 --cw-text-2（R2-B-02） */
-/** kit 图标钮的中文名（原先由 kitLabels.ts 在 DOM 上替换英文 aria-label） */
-const ROW_LABELS = { toggle: "改动文件列表" }
-const FILE_LABELS = { open: "打开文件", copy: "复制路径" }
+/** Fold bar "30 unmodified lines" is readable gray text: over --cw-diff-unmodified-bg (light #EAEAEA), secondary is only 4.43, so use --cw-text-2 (R2-B-02) */
+/** Localized names for kit icon buttons (previously replaced English aria-labels in DOM via kitLabels.ts) */
+const ROW_LABELS = { toggle: t("List of changed files") }
+const FILE_LABELS = { open: t("Open file"), copy: t("Copy path") }
 const UNMODIFIED_SECONDARY = "[&_[data-slot=unmodified-lines-bar]]:text-(--cw-text-2)"
 /**
- * 改动视图（PiChangesPane；compose from kit: DiffStat, ChangesSummaryRow, DiffFileRow, DiffFileSection, UnifiedDiff, UnmodifiedLinesBar）。
- * Cursor diffs view 的同一语法（规则 7）：三级统计 → 文件行 → 单列 unified diff（一列行号）+ 未改动折叠条。
- * 数据来自本会话的 edit / write 记录，不是 git 状态；所以没有勾选框、撤销、Commit & Push（§8）。
+ * Changes view (PiChangesPane; composed from kit: DiffStat, ChangesSummaryRow, DiffFileRow, DiffFileSection, UnifiedDiff, UnmodifiedLinesBar).
+ * Same grammar as Cursor diffs view (rule 7): three-tier summary -> file row -> single-column unified diff (one gutter) + unmodified fold bar.
+ * Data comes from this session's edit / write records, not git status; so there are no checkboxes, undo, or Commit & Push (§8).
  */
 export function PiChangesPane({ files, total, variant, openPaths, unloaded, onOpenFile, className }: PiChangesPaneProps) {
   const phone = variant === "phone"
@@ -72,14 +73,12 @@ export function PiChangesPane({ files, total, variant, openPaths, unloaded, onOp
     setToggled(nextMap)
   }
   if (files.length === 0) {
-    // 没有改动（design changes-pane states）：本会话还没有成功的 edit / write；没载入的会话还看不到编辑记录
+    // No changes (design changes-pane states): no successful edit / write yet in this session; unloaded sessions cannot show edit history yet
     return (
       <div data-pi-part="changes-pane" data-empty={unloaded ? "unloaded" : ""} className={cn("flex min-h-0 flex-1 flex-col items-center justify-center px-6", className)}>
-        <div className="text-(length:--cw-text-md) text-(--cw-text-2)">{unloaded ? "会话还没载入" : "这个会话还没有编辑文件"}</div>
+        <div className="text-(length:--cw-text-md) text-(--cw-text-2)">{unloaded ? t("Session hasn’t loaded yet") : t("No files edited in this session yet")}</div>
         {unloaded && (
-          <div className={cn("mt-1 text-(length:--cw-text-sm) leading-(--cw-leading-sm)", T_SECONDARY)}>
-            发第一条消息载入后，这里会列出本会话的编辑记录
-          </div>
+          <div className={cn("mt-1 text-(length:--cw-text-sm) leading-(--cw-leading-sm)", T_SECONDARY)}>{t("Edit history for this session will appear here after you send the first message and it loads")}</div>
         )}
       </div>
     )
@@ -95,16 +94,16 @@ export function PiChangesPane({ files, total, variant, openPaths, unloaded, onOp
       </div>
       <ChangesSummaryRow
         variant="uncommitted"
-        label={`${files.length} 个文件改动`}
+        label={tpl`${files.length} file changes`}
         added={total.added}
         removed={total.removed}
         open={allOpen}
         onToggle={toggleAll}
         revert={false}
         checkbox={false}
-        // kit 图标钮的中文名（§4.7 D-04；kit-requests pi b6）
+        // Localized names for kit icon buttons (§4.7 D-04; kit-requests pi b6)
         labels={ROW_LABELS}
-        // 手机：Toggle changes 视觉 12，点击区 44×44（§4.4；B3）
+        // Mobile: Toggle changes visual 12, hit area 44x44 (§4.4; B3)
         className={cn("shrink-0 border-t border-(--cw-divider)", phone ? cn("h-11 pr-4 pl-4", TOUCH_44_CHILD_BUTTON) : "pr-3.5")}
       />
       <div
@@ -136,7 +135,7 @@ export function PiChangesPane({ files, total, variant, openPaths, unloaded, onOp
                 onOpenFile(f.path)
               } : undefined}
               labels={FILE_LABELS}
-              // 手机：文件行高 44，Open file ↗ 视觉 16、点击区 44×44（B3）
+              // Mobile: file row height 44, Open file ↗ visual 16, hit area 44x44 (B3)
               headerClassName={phone ? cn("h-11", TOUCH_44_CHILD_BUTTON) : undefined}
               diffProps={phone ? PHONE_DIFF : DESKTOP_DIFF}
             />
@@ -173,12 +172,10 @@ export function PiChangesPane({ files, total, variant, openPaths, unloaded, onOp
           ),
         )}
         {files.some((f) => f.failed) && (
-          <div className={cn("px-1 text-(length:--cw-text-sm)", T_ERROR)}>有编辑未生效，以文件当前内容为准</div>
+          <div className={cn("px-1 text-(length:--cw-text-sm)", T_ERROR)}>{t("Some edits have not taken effect; the current file contents are shown")}</div>
         )}
         {files.some((f) => f.truncated) && (
-          <div data-pi-part="changes-truncated" className={cn("px-1 text-(length:--cw-text-sm)", T_SECONDARY)}>
-            有的改动太长（超过 200k 字），只显示了前面一段，计数比实际少
-          </div>
+          <div data-pi-part="changes-truncated" className={cn("px-1 text-(length:--cw-text-sm)", T_SECONDARY)}>{t("Some changes are too long (over 200k characters), so only the beginning is shown; the count is lower than the actual number")}</div>
         )}
       </div>
     </div>

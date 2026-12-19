@@ -8,33 +8,33 @@ import type { DiffLine, DiffLineKind, DiffRow } from "./types"
 import { UnmodifiedLinesBar } from "./UnmodifiedLinesBar"
 
 export interface UnifiedDiffProps extends Omit<ComponentPropsWithoutRef<"div">, "children"> {
-  /** 行与折叠条，自上而下 */
+  /** Lines and fold bars, top to bottom */
   rows: readonly DiffRow[]
   lang?: SyntaxLang
-  /** 行号栏（diffs view / PR 卡）；流内卡 InlineDiffCard 关掉 */
+  /** Line number gutter (diffs view / PR card); disabled in inline card InlineDiffCard */
   lineNumbers?: boolean
   /**
-   * 真实 hover 时在行号栏右端出现蓝色 "+"（#15，推断：hover 任一行都出现）。
-   * 静态帧里某一行用 DiffLine.forced = "hover" 固定显示，与本开关无关。
+   * Shows a blue "+" on the right edge of the line-number gutter on real hover (#15, inferred for any hovered row).
+   * Static frames pin a row via DiffLine.forced = "hover", independent of this switch.
    */
   hoverMarker?: boolean
-  /** 软换行：长行在代码列内折行，续行留在代码列（默认 false = 不折行、超出截掉，现状；kit-requests pi b） */
+  /** Soft wrap: wrap long lines within the code column with continuations aligned inside it (default false = nowrap, clip overflow; kit-requests pi b) */
   wrap?: boolean
 }
 
-/** 增 / 删行底色铺满整行 */
+/** Add/delete row background fills the entire row */
 const ROW_BG: Record<DiffLineKind, string | undefined> = {
   context: undefined,
   add: "bg-(--cw-diff-add-bg)",
   del: "bg-(--cw-diff-del-bg)",
 }
-/** 行首 2px 竖条 */
+/** Leading 2px vertical bar */
 const BAR_BG: Record<DiffLineKind, string | undefined> = {
   context: undefined,
   add: "bg-(--cw-diff-add-bar)",
   del: "bg-(--cw-diff-del-bar)",
 }
-/** 行号栏：add 行比代码区浅一档；del 行按 del 底色；context 与卡底同色 */
+/** Gutter: add rows are lighter than code; del rows use del background; context matches card background */
 const GUTTER: Record<DiffLineKind, string> = {
   context: "text-(--cw-diff-lineno)",
   add: "bg-(--cw-diff-add-gutter-bg) text-[color:var(--cw-diff-lineno-add,var(--cw-green))]",
@@ -47,10 +47,10 @@ const WORD_BG: Record<DiffLineKind, string | undefined> = {
 }
 
 /**
- * unified 单列 diff（specs/ch3 §1.3）。列结构（距 diff 左缘）：行首竖条 0–2（只在 add/del 行）、
- * 行号栏 0–45（行号右对齐于 35）、代码第 0 列 58.5。行高 21，等宽 13px，不折行（超出右缘截掉）。
- * 行号只有一列：context / add 行是新文件号，del 行是旧文件号。
- * 不做 split 并排与 hunk 级接受 / 拒绝（run-brief ⑦ 未核实）。
+ * Single-column unified diff (specs/ch3 §1.3). Columns (from diff left edge): leading bar 0-2 (add/del only),
+ * gutter 0-45 (line numbers right-aligned at 35), code column 0 at 58.5. Row height 21, monospace 13px, nowrap (clipped at right).
+ * Single line-number column: context/add use new file number, del uses old file number.
+ * No side-by-side split view or hunk-level accept/reject (unverified in run-brief ⑦).
  */
 export function UnifiedDiff({
   rows,
@@ -98,7 +98,7 @@ export function UnifiedDiff({
   )
 }
 
-/** 每段（两条折叠条之间）单独分词：折叠区里的代码看不到，状态不跨段 */
+/** Tokenize each segment (between two fold bars) independently: folded code is hidden so state does not cross segments */
 function tokenizeRows(rows: readonly DiffRow[], lang: SyntaxLang): (SyntaxLine | undefined)[] {
   const out: (SyntaxLine | undefined)[] = new Array(rows.length)
   let start = 0
@@ -168,7 +168,7 @@ function DiffLineRow({ line, tokens, lineNumbers, hoverMarker, wrap, id }: DiffL
           aria-hidden
           data-slot="diff-hover-marker"
           className={cn(
-            // 方块左缘 = 行号右缘再左移 2（压住行号最后一位），约 18×18、圆角 3、白色 plus 12px（specs/ch3 §1.3）
+            // Marker left edge = gutter right edge minus 2 (overlapping last digit), ~18x18, radius 3, white 12px plus (specs/ch3 §1.3)
             "pointer-events-none absolute top-1/2 left-[calc(var(--cw-diff-gutter-w,45px)_-_var(--cw-diff-lineno-pad,10px)_-_2px)] z-[2] size-[18px] -translate-y-1/2 place-items-center rounded-[3px]",
             "bg-[color:var(--cw-diff-hover-marker,var(--cw-blue))] text-(--cw-primary-fg)",
             forcedHover ? "grid" : "hidden group-hover/line:grid",

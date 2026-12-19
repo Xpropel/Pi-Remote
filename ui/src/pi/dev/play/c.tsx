@@ -1,12 +1,12 @@
 /*
- * c 线的可交互件（#/play，R2/p4-lanes.md §4）：dock（composer、tray、框下状态行）、新建会话页、设置页、c 区的 sheet 与全屏浮层。
- * 归 c 线：真输入框、/ @ 菜单、+ / 模型 / 投递 / 设备 / 目录菜单（桌面锚定菜单、手机 sheet）、命令面板（⌘K / 斜杠 /commands）、
- * tray 面板（排队、任务）、用量弹窗、显示选项、设置页都接在这里。PlayApp.tsx 只认 PlayDock / PlayNewSession / PlaySettings /
- * PlayCSheets / PlayCOverlays 这几个导出；PlayDisplayOptionsMenu + C_SHEET_DISPLAY_OPTIONS 给 a 线的账户区滑杆用（lane-requests/p4-c.md）。
+ * Track c interactive widgets (#/play, R2/p4-lanes.md §4): dock (composer, tray, status line), new-session page, settings page, section C sheets and overlays.
+ * Owned by track c: real input, / @ menus, + / model / delivery / device / folder menus (desktop anchored menu, phone sheet), command palette (⌘K / slash /commands),
+ * tray panels (queue, tasks), usage dialog, display options, and settings page. PlayApp.tsx only imports PlayDock / PlayNewSession / PlaySettings /
+ * PlayCSheets / PlayCOverlays; PlayDisplayOptionsMenu + C_SHEET_DISPLAY_OPTIONS are exported for track a's account footer sliders (lane-requests/p4-c.md).
  *
- * c 线自己的状态（草稿、引用、模型、投递、偏好、新建会话的设备 / 目录、tray 面板、用量弹窗）放在本文件的小 store 里：
- * PlayDock、PlayCSheets、PlayCOverlays 由 PlayApp 摆在不同的槽位，没有共同的 c 线祖先。按起始状态 id 分开（换路由就重置）。
- * 外壳状态（视图、回合在跑、手机当前 sheet、命令面板开合）照旧走 ui / act。
+ * Track c's own state (draft, mentions, model, delivery, prefs, new-session device / folder, tray panel, usage dialog) lives in this file's small store:
+ * PlayDock, PlayCSheets, and PlayCOverlays sit in separate slots in PlayApp with no shared track-c ancestor. Keyed by preset id (resets on route change).
+ * Shell state (view, running, active phone sheet, command palette open state) still goes through ui / act.
  */
 import { useRef, useSyncExternalStore, type ReactNode } from "react"
 import { MenuItem } from "@/components/kit"
@@ -60,45 +60,45 @@ import { PlayApproval, PlayStickTray } from "./b"
 import { B_SHEET_TASKS } from "./presets-b"
 import type { PlaySlotProps } from "./state"
 
-/* ======================= sheet / 浮层 id（带线名前缀，act.openSheet 用） ======================= */
+/* ======================= sheet / overlay ids (prefixed with track name, used by act.openSheet) ======================= */
 
 export const C_SHEET_ATTACH = "c:attach"
 export const C_SHEET_MODEL = "c:model"
 export const C_SHEET_DELIVERY = "c:delivery"
 export const C_SHEET_QUEUE = "c:queue"
-/** 显示选项（手机列表页账户区滑杆 → act.openSheet(C_SHEET_DISPLAY_OPTIONS)，a 线接入口） */
+/** Display options (phone list page footer sliders -> act.openSheet(C_SHEET_DISPLAY_OPTIONS), wired by track a) */
 export const C_SHEET_DISPLAY_OPTIONS = "c:display-options"
-/** 新建会话页的四个 sheet：c:new-device / c:new-folder / c:new-plus / c:new-model */
+/** Four sheets on the new-session page: c:new-device / c:new-folder / c:new-plus / c:new-model */
 const NEW_SHEET_PREFIX = "c:new-"
 
-/* ======================= c 线的小 store ======================= */
+/* ======================= track c store ======================= */
 
 interface CPlayState {
   draft: string
   mentions: string[]
   images: CImage[]
-  /** 当前模型（C_MODELS 的 key） */
+  /** Active model (key in C_MODELS) */
   model: string
   thinking: string
   delivery: "steer" | "follow_up"
   prefs: CPrefs
-  /** 新建会话：设备 id、目录（完整路径）、草稿、桌面开着的菜单 */
+  /** New session: device id, folder (full path), draft, open desktop menu */
   device: string
   folder: string
   newDraft: string
   newMenu: PiEmptyMenu | null
-  /** P9 C：文件夹浏览器开着（桌面 PiDialog / 手机全高 sheet） */
+  /** P9 C: folder browser open (desktop PiDialog / phone full-height sheet) */
   browsing: boolean
-  /** 桌面 dock 的 + / 模型菜单 */
+  /** Desktop dock + / model menus */
   plus: boolean
   modelMenu: boolean
-  /** 桌面 tray 上方的面板 */
+  /** Panel above desktop tray */
   panel: "queue" | "tasks" | null
-  /** 用量弹窗；关闭后焦点回哪（data-cw-id，不给 = 打开前的焦点） */
+  /** Usage dialog; focus return target on close (data-cw-id; omitted = prior focus) */
   usage: boolean
   usageReturn: string | null
   queue: PiRemoteQueueState
-  /** 最近一次 c 线动作（写在 dock 的 data-pi-play-c-last 上，给人看、给用例断言） */
+  /** Last track-c action (reflected on dock's data-pi-play-c-last for inspection and test assertions) */
   last: string | null
 }
 
@@ -154,10 +154,10 @@ function useCPlay(screen: string): [CPlayState, (patch: CPatch) => void] {
   return [state, (patch) => writeState(screen, patch)]
 }
 
-/* ======================= 小工具 ======================= */
+/* ======================= Helpers ======================= */
 
 const SLASH_GROUPS = slashBrowseGroups()
-/** 带参数的命令：选中后把"/命令 "填进输入框，等用户接着写；其余命令选中即执行 */
+/** Commands taking arguments: selecting inserts "/cmd " into the input for the user to finish; others execute immediately */
 const SLASH_WITH_ARG = new Set(["model", "thinking", "name", "follow"])
 const GEMINI = "google/gemini-2.5-pro"
 
@@ -167,7 +167,7 @@ const focusLater = (id: string) => window.setTimeout(() => byCwId(id)()?.focus({
 function modelsOf(key: string) {
   return C_MODELS.map((m) => ({ ...m, current: m.key === key }))
 }
-/** composer 里的模型名：去掉厂商前缀（和 C_MODEL_LABEL 的"Sonnet 4.5"一个写法） */
+/** Short model label in composer: strips vendor prefix (matching "Sonnet 4.5" in C_MODEL_LABEL) */
 function modelLabel(key: string): string {
   const m = C_MODELS.find((x) => x.key === key)
   return (m?.name ?? key).replace(/^Claude /, "")
@@ -179,7 +179,7 @@ function baseName(path: string): string {
   return path.split(/[\\/]+/).filter(Boolean).pop() ?? path
 }
 
-/* P9 C：新建会话的文件夹菜单 / 浏览器（#/play 的假设备）：mock 一台新 attach——浏览根目录 = 设备用户的家目录 */
+/* P9 C: folder menu / browser for new session (fake device on #/play): mocks a newer attach whose browse root is the user's home directory */
 const PLAY_HOME = "/Users/dev"
 const PLAY_DIR_TREE: Record<string, { name: string; path: string }[]> = {
   "/Users/dev": [
@@ -208,7 +208,7 @@ const PLAY_DIR_TREE: Record<string, { name: string; path: string }[]> = {
   ],
 }
 
-/** list_dirs 的 mock：只认 PLAY_DIR_TREE 里的目录；隐藏目录按 showHidden 过滤 */
+/** Mock list_dirs: recognizes directories in PLAY_DIR_TREE only; filters dotfiles when showHidden is false */
 async function playListDirs(path?: string, showHidden?: boolean) {
   const dir = path || PLAY_HOME
   const entries = (PLAY_DIR_TREE[dir] ?? []).filter((entry) => showHidden === true || !entry.name.startsWith("."))
@@ -216,7 +216,7 @@ async function playListDirs(path?: string, showHidden?: boolean) {
   return { root: PLAY_HOME, path: dir, parent, entries, truncated: false }
 }
 
-/** 这台 mock 设备的文件夹数据：白名单 + 最近（去重）；浏览能力按在线 / 离线降级 */
+/** Folder data for this mock device: allowlist + recent (deduped); browsing degrades when offline */
 function playFolderData(device: (typeof MOCK_DEVICES)[number]) {
   const knownFolders = [...device.projects]
   for (const path of RECENT_FOLDERS) if (device.projects.some((p) => path.startsWith(p)) && !knownFolders.includes(path)) knownFolders.push(path)
@@ -229,12 +229,12 @@ function playFolderData(device: (typeof MOCK_DEVICES)[number]) {
   }
 }
 
-/** 把 PiMenuCloseContext 交给 sheet 里的菜单内容：listbox 行（模型、目录）选中后关 sheet */
+/** Provides PiMenuCloseContext to menu content inside a sheet so picking a listbox row (model, folder) closes the sheet */
 function SheetHost({ close, children }: { close: () => void; children: ReactNode }) {
   return <PiMenuCloseContext.Provider value={close}>{children}</PiMenuCloseContext.Provider>
 }
 
-/** 桌面模型菜单的内容（dock 和新建会话共用） */
+/** Desktop model menu content (shared by dock and new session) */
 function ModelMenuContent({ c, set, variant }: { c: CPlayState; set: (patch: CPatch) => void; variant: "desktop" | "phone" }) {
   return (
     <PiModelMenu
@@ -246,7 +246,7 @@ function ModelMenuContent({ c, set, variant }: { c: CPlayState; set: (patch: CPa
       onThinkingChange={(thinking) => set({ thinking })}
       explainerFor={(key) =>
         key === GEMINI ? (
-          // 费用一行用 Pi 的警告橙（--cw-orange 在白底只有 3.1:1），和 c/model-menu 屏同一个写法
+          // Pricing row uses Pi warning amber (--cw-orange is only 3.1:1 on white), matching screen c/model-menu
           <ModelExplainerCard data-cw-id="pi-model-explainer" explainer={GEMINI_EXPLAINER} className="[--cw-orange:var(--cw-pi-warning,#8A6516)]" />
         ) : null
       }
@@ -254,7 +254,7 @@ function ModelMenuContent({ c, set, variant }: { c: CPlayState; set: (patch: CPa
   )
 }
 
-/** + 菜单选中一项（dock 用） */
+/** Handles picking an item in the + menu (used by dock) */
 function useAttachPick(screen: string, set: (patch: CPatch) => void) {
   const imageInput = useRef<HTMLInputElement>(null)
   const textInput = useRef<HTMLInputElement>(null)
@@ -262,7 +262,7 @@ function useAttachPick(screen: string, set: (patch: CPatch) => void) {
     if (key === "image") imageInput.current?.click()
     else if (key === "text") textInput.current?.click()
     else if (key === "commands") {
-      // "命令…" = 在输入框里打 /（斜杠菜单由输入内容打开）
+      // "Commands…" types / into the input (slash menu opens from input content)
       set({ draft: "/", last: "attach:commands" })
       focusLater("pi-composer-input")
     } else set({ usage: true, usageReturn: "pi-composer-plus", last: "attach:usage" })
@@ -303,7 +303,7 @@ function useAttachPick(screen: string, set: (patch: CPatch) => void) {
 
 /* ======================= dock ======================= */
 
-/** 会话视图的 dock：回合在跑 = S3 / S4（黑圆停止或发送 + 裸停止，Esc 第 3 层停止它），否则 S0 / S1 */
+/** Session dock: running = S3 / S4 (filled stop/send circle + bare stop, Esc layer 3 stops it), otherwise S0 / S1 */
 export function PlayDock({ ui, act, variant }: PlaySlotProps) {
   const [c, set] = useCPlay(ui.screen)
   const phone = variant === "phone"
@@ -311,16 +311,16 @@ export function PlayDock({ ui, act, variant }: PlaySlotProps) {
   const hasContent = c.draft.trim().length > 0 || c.images.length > 0
   const state = ui.running ? (hasContent ? "S4" : "S3") : hasContent ? "S1" : "S0"
   const queueN = queueCount(c.queue)
-  // b 线的 approval-waiting：审批卡在 dock 里（PlayApproval），输入只读、原因写在框下状态行（同画廊屏 b/approval-waiting）
+  // Track b's approval-waiting: approval card sits inside dock (PlayApproval), input is read-only with reason under the box (matching gallery screen b/approval-waiting)
   const approval = ui.screen === "approval-waiting"
   const tray: PiTrayItem[] = approval
     ? [{ ...TRAY_CHANGES, active: !phone && ui.pane === "changes" }]
     : ui.running
     ? [
-        // 手机的任务 sheet 归 b 线（PlayBSheets，B_SHEET_TASKS）；桌面 tray 上方的任务浮层在这里
+        // Phone task sheet belongs to track b (PlayBSheets, B_SHEET_TASKS); desktop task popover above tray lives here
         { ...TRAY_TASKS, active: phone ? ui.sheet === B_SHEET_TASKS : c.panel === "tasks" },
         ...(ui.screen === "queue-panel" && queueN > 0
-          ? [{ kind: "queue" as const, label: `排队 ${queueN}`, active: phone ? ui.sheet === C_SHEET_QUEUE : c.panel === "queue" }]
+          ? [{ kind: "queue" as const, label: `Queue ${queueN}`, active: phone ? ui.sheet === C_SHEET_QUEUE : c.panel === "queue" }]
           : []),
         { ...TRAY_TERMINAL, active: !phone && ui.pane === "terminal" },
         { ...TRAY_CHANGES, active: !phone && ui.pane === "changes" },
@@ -334,7 +334,7 @@ export function PlayDock({ ui, act, variant }: PlaySlotProps) {
       return
     }
     if (kind !== "terminal" && kind !== "changes") return
-    // 终端 / 改动：开关右 pane（手机的推入页归 b 线）
+    // Terminal / Changes: toggle right pane (phone pushed page belongs to track b)
     if (!phone) act.setPane(ui.pane === kind ? null : kind)
   }
   const runSlash = (row: SlashRow) => {
@@ -351,7 +351,7 @@ export function PlayDock({ ui, act, variant }: PlaySlotProps) {
   const sheetToggle = (id: string) => (open: boolean) => (open ? act.openSheet(id) : act.closeSheet())
   return (
     <>
-      {/* b 线的吸底状态（D21）：对话流离开底部时 tray 右端出"回到底部"钮和新消息数，点了贴回底部 */}
+      {/* Track b stick state (D21): when transcript scrolls off bottom, tray shows "Scroll to bottom" button and new message count */}
       <PlayStickTray>
         {(stick) => (
           <PiComposerDock
@@ -388,7 +388,7 @@ export function PlayDock({ ui, act, variant }: PlaySlotProps) {
             onPanelClose={() => set({ panel: null })}
             status={
               approval
-                ? { device: "MacBook Pro", branch: "main", note: "先回答上面的问题", tone: "warn" }
+                ? { device: "MacBook Pro", branch: "main", note: "Answer the question above first", tone: "warn" }
                 : ui.running
                   ? { device: "MacBook Pro", branch: "main", delivery: c.delivery, running: true }
                   : { device: "MacBook Pro", branch: "main" }
@@ -415,7 +415,7 @@ export function PlayDock({ ui, act, variant }: PlaySlotProps) {
   )
 }
 
-/* ======================= 新建会话 ======================= */
+/* ======================= New session ======================= */
 
 function NewComposer({ ui, act, variant }: PlaySlotProps) {
   const [c, set] = useCPlay(ui.screen)
@@ -426,7 +426,7 @@ function NewComposer({ ui, act, variant }: PlaySlotProps) {
   const selectDevice = (id: string) => {
     const next = MOCK_DEVICES.find((d) => d.id === id)
     if (!next) return
-    // 换了设备：目录不在它允许的目录里时换成它的第一个目录
+    // Switched device: fall back to its first project if current folder is outside its allowed list
     set((cur) => ({ device: id, folder: next.projects.includes(cur.folder) ? cur.folder : (next.projects[0] ?? ""), last: `device:${id}` }))
   }
   return (
@@ -438,7 +438,7 @@ function NewComposer({ ui, act, variant }: PlaySlotProps) {
       model={{ name: modelLabel(c.model), thinking: c.thinking }}
       draft={c.newDraft}
       onDraftChange={(newDraft) => set({ newDraft })}
-      // 发送时才启动 pi（待用户确认 12）：这里直接进会话视图
+      // pi starts only on send (awaiting user confirmation 12): jump straight to session view here
       onSend={() => {
         set({ newDraft: "", last: "new:send" })
         act.openSession()
@@ -451,10 +451,10 @@ function NewComposer({ ui, act, variant }: PlaySlotProps) {
             devices={MOCK_DEVICES}
             counts={mockSessionCounts()}
             value={device.id}
-            title="运行在"
+            title="Run on"
             now={MOCK_NOW}
             onSelect={selectDevice}
-            footer={<MenuItem onSelect={() => set({ last: "device:pair" })}>配对新设备…</MenuItem>}
+            footer={<MenuItem onSelect={() => set({ last: "device:pair" })}>Pair new device…</MenuItem>}
           />
         )
       }
@@ -481,7 +481,7 @@ function NewComposer({ ui, act, variant }: PlaySlotProps) {
   )
 }
 
-/** 新建会话页手机的四个 sheet（设备、目录、+、模型） */
+/** Four phone sheets on the new-session page (device, folder, +, model) */
 function NewSheets({ ui, act }: PlaySlotProps) {
   const [c, set] = useCPlay(ui.screen)
   const device = MOCK_DEVICES.find((d) => d.id === c.device) ?? MOCK_DEVICES[0]!
@@ -510,7 +510,7 @@ function NewSheets({ ui, act }: PlaySlotProps) {
   }
   if (which === "device") {
     return (
-      <PiSheet title="运行在" bodyClassName="px-2" onOpenChange={onOpenChange} returnFocus={byCwId("pi-new-device")}>
+      <PiSheet title="Run on" bodyClassName="px-2" onOpenChange={onOpenChange} returnFocus={byCwId("pi-new-device")}>
         <PiDeviceMenu
           devices={MOCK_DEVICES}
           counts={mockSessionCounts()}
@@ -528,7 +528,7 @@ function NewSheets({ ui, act }: PlaySlotProps) {
   }
   if (which === "folder") {
     return (
-      <PiSheet title="选择文件夹" bodyClassName="px-4" onOpenChange={onOpenChange} returnFocus={byCwId("pi-new-folder")}>
+      <PiSheet title="Select folder" bodyClassName="px-4" onOpenChange={onOpenChange} returnFocus={byCwId("pi-new-folder")}>
         <SheetHost close={close}>
           <PiFolderPicker
             variant="phone"
@@ -552,7 +552,7 @@ function NewSheets({ ui, act }: PlaySlotProps) {
   }
   if (which === "plus") {
     return (
-      <PiSheet title="添加" bodyClassName="px-2" onOpenChange={onOpenChange} returnFocus={byCwId("pi-new-plus")}>
+      <PiSheet title="Add" bodyClassName="px-2" onOpenChange={onOpenChange} returnFocus={byCwId("pi-new-plus")}>
         <PiAttachMenu
           variant="phone"
           bare
@@ -567,7 +567,7 @@ function NewSheets({ ui, act }: PlaySlotProps) {
   }
   if (which === "model") {
     return (
-      <PiSheet title="模型与思考" bodyClassName="px-4" onOpenChange={onOpenChange} returnFocus={byCwId("pi-new-model")}>
+      <PiSheet title="Model & thinking" bodyClassName="px-4" onOpenChange={onOpenChange} returnFocus={byCwId("pi-new-model")}>
         <SheetHost close={close}>
           <ModelMenuContent c={c} set={set} variant="phone" />
         </SheetHost>
@@ -577,13 +577,13 @@ function NewSheets({ ui, act }: PlaySlotProps) {
   return null
 }
 
-/** 新建会话（⇧⌘O）：桌面 = 主区正文；手机 = 整页 */
+/** New session (⇧⌘O): desktop = main area body; phone = full page */
 export function PlayNewSession(p: PlaySlotProps) {
   const { act, variant } = p
   if (variant === "phone") {
     return (
       <PiPhonePage
-        topBar={<PiTopBar variant="phone-page" title="新会话" onBack={() => act.openSession()} />}
+        topBar={<PiTopBar variant="phone-page" title="New session" onBack={() => act.openSession()} />}
         contentClassName="h-full"
         dock={
           <div className="px-4 pt-2 pb-2">
@@ -612,9 +612,9 @@ export function PlayNewSession(p: PlaySlotProps) {
   )
 }
 
-/* ======================= 设置 ======================= */
+/* ======================= Settings ======================= */
 
-/** 设置（⌘,）：桌面 = 主区正文；手机 = 整页。偏好改在 c 线 store 里（P5 换成 prefs.ts） */
+/** Settings (⌘,): desktop = main area body; phone = full page. Prefs live in track c store (replaced by prefs.ts in P5) */
 export function PlaySettings({ ui, act, variant }: PlaySlotProps) {
   const [c, set] = useCPlay(ui.screen)
   const page = (
@@ -630,7 +630,7 @@ export function PlaySettings({ ui, act, variant }: PlaySlotProps) {
   )
   if (variant === "phone") {
     return (
-      <PiPhonePage topBar={<PiTopBar variant="phone-page" title="设置" onBack={() => act.openSession()} />} scrollTop={0}>
+      <PiPhonePage topBar={<PiTopBar variant="phone-page" title="Settings" onBack={() => act.openSession()} />} scrollTop={0}>
         {page}
       </PiPhonePage>
     )
@@ -638,9 +638,9 @@ export function PlaySettings({ ui, act, variant }: PlaySlotProps) {
   return <div data-pi-play-c-last={c.last ?? undefined} className="contents">{page}</div>
 }
 
-/* ======================= 命令面板、用量、显示选项 ======================= */
+/* ======================= Command palette, usage, display options ======================= */
 
-/** 命令面板（桌面 ⌘K；手机由斜杠 /commands 打开）：执行一行 = 先关面板，再做外壳动作 */
+/** Command palette (desktop ⌘K; phone via slash /commands): running a row closes the palette then executes the shell action */
 function PlayPalette({ ui, act, variant }: PlaySlotProps) {
   const [, set] = useCPlay(ui.screen)
   const close = () => act.setPaletteOpen(false)
@@ -679,7 +679,7 @@ function PlayUsage({ ui, variant }: PlaySlotProps) {
       viewport={variant}
       usage={MOCK_USAGE}
       stats={C_STATS}
-      subtitle="修复手机键盘收起时输入框跳动"
+      subtitle="Fix composer jump when mobile keyboard dismisses"
       returnFocus={c.usageReturn ? byCwId(c.usageReturn) : undefined}
       onOpenChange={(open) => {
         if (!open) set({ usage: false, usageReturn: null })
@@ -689,7 +689,7 @@ function PlayUsage({ ui, variant }: PlaySlotProps) {
   )
 }
 
-/** 显示选项的内容（桌面放进账户区滑杆的锚定菜单；入口在 a 线的 PiAccountFooter，见 lane-requests/p4-c.md） */
+/** Display options content (anchored menu on desktop footer sliders; entry point lives in track a's PiAccountFooter, see lane-requests/p4-c.md) */
 export function PlayDisplayOptionsMenu({ ui, act, variant }: PlaySlotProps) {
   const [c, set] = useCPlay(ui.screen)
   return (
@@ -706,7 +706,7 @@ export function PlayDisplayOptionsMenu({ ui, act, variant }: PlaySlotProps) {
   )
 }
 
-/** c 区的手机 sheet：+ 菜单、模型、投递、排队、显示选项、命令面板（全高）、用量（全高）。任务 sheet 归 b 线（PlayBSheets，B_SHEET_TASKS） */
+/** Section C phone sheets: + menu, model, delivery, queue, display options, command palette (full-height), usage (full-height). Task sheet belongs to track b (PlayBSheets, B_SHEET_TASKS) */
 export function PlayCSheets(p: PlaySlotProps) {
   const { ui, act } = p
   const [c, set] = useCPlay(ui.screen)
@@ -718,7 +718,7 @@ export function PlayCSheets(p: PlaySlotProps) {
   return (
     <>
       {ui.sheet === C_SHEET_ATTACH && (
-        <PiSheet title="添加" bodyClassName="px-2" onOpenChange={onOpenChange} returnFocus={byCwId("pi-composer-plus")}>
+        <PiSheet title="Add" bodyClassName="px-2" onOpenChange={onOpenChange} returnFocus={byCwId("pi-composer-plus")}>
           <PiAttachMenu
             variant="phone"
             bare
@@ -730,14 +730,14 @@ export function PlayCSheets(p: PlaySlotProps) {
         </PiSheet>
       )}
       {ui.sheet === C_SHEET_MODEL && (
-        <PiSheet title="模型与思考" bodyClassName="px-4" onOpenChange={onOpenChange} returnFocus={byCwId("pi-composer-model")}>
+        <PiSheet title="Model & thinking" bodyClassName="px-4" onOpenChange={onOpenChange} returnFocus={byCwId("pi-composer-model")}>
           <SheetHost close={close}>
             <ModelMenuContent c={c} set={set} variant="phone" />
           </SheetHost>
         </PiSheet>
       )}
       {ui.sheet === C_SHEET_DELIVERY && (
-        <PiSheet title="pi 忙的时候发消息" bodyClassName="px-2" onOpenChange={onOpenChange} returnFocus={byCwId("pi-delivery")}>
+        <PiSheet title="Sending while pi is busy" bodyClassName="px-2" onOpenChange={onOpenChange} returnFocus={byCwId("pi-delivery")}>
           <PiDeliveryOptions
             variant="phone"
             bare
@@ -751,8 +751,8 @@ export function PlayCSheets(p: PlaySlotProps) {
       )}
       {ui.sheet === C_SHEET_QUEUE && (
         <PiSheet
-          title="排队"
-          subtitle={`${queueCount(c.queue)} 条在等`}
+          title="Queue"
+          subtitle={`${queueCount(c.queue)} waiting`}
           size="half"
           bodyClassName="px-4"
           onOpenChange={onOpenChange}
@@ -773,7 +773,7 @@ export function PlayCSheets(p: PlaySlotProps) {
         </PiSheet>
       )}
       {ui.sheet === C_SHEET_DISPLAY_OPTIONS && (
-        <PiSheet title="显示选项" bodyClassName="px-2" onOpenChange={onOpenChange}>
+        <PiSheet title="Display options" bodyClassName="px-2" onOpenChange={onOpenChange}>
           <PlayDisplayOptionsMenu {...p} variant="phone" />
         </PiSheet>
       )}
@@ -785,8 +785,8 @@ export function PlayCSheets(p: PlaySlotProps) {
 }
 
 /**
- * c 区的全屏浮层（桌面）：命令面板（⌘K 打开，PiOverlay：自己登记为 overlay 层，Esc 由 Radix 关、不会停止生成）、用量弹窗（PiDialog）。
- * 两个都 portal 到 body，overlay 槽保持空（empty:hidden，不挡点击）。
+ * Section C full-screen overlays (desktop): command palette (opened via ⌘K, PiOverlay registers itself as an overlay layer so Esc closes via Radix without stopping generation), usage dialog (PiDialog).
+ * Both portal to body; the overlay slot stays empty (empty:hidden, doesn't block clicks).
  */
 export function PlayCOverlays(p: PlaySlotProps) {
   const [c, set] = useCPlay(p.ui.screen)

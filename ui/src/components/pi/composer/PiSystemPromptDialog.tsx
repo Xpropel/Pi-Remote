@@ -1,11 +1,12 @@
 import { PiDialog, usePiStatic } from "@/components/pi/shared"
 import { PiDialogNote, PiDialogStatus, PiTextBlock, type PiDialogPhase } from "./PiDialogParts"
 import type { PiFamilyDialogProps } from "./PiRegenerateDialog"
+import { t, tpl, getLanguage } from "../../../i18n/index.ts"
 
 export interface PiSystemPromptDialogProps extends PiFamilyDialogProps {
-  /** prompt = 全文（可能截断）；reason = 读不到时的原因（不支持 / 没返回） */
+  /** prompt = full text (possibly truncated); reason = why it could not be read (unsupported / missing) */
   view?: { kind: "prompt"; text: string; truncated: boolean; chars: number | null } | { kind: "reason"; text: string }
-  /** 字数（截断时是全文字数） */
+  /** Character count (full length even when truncated) */
   chars?: number | null
   phase?: PiDialogPhase
   loadError?: string | null
@@ -13,8 +14,8 @@ export interface PiSystemPromptDialogProps extends PiFamilyDialogProps {
 }
 
 /**
- * 系统提示词（G15，design §2 H：PiDialog + 等宽全文；全文 + 字数 + 截断标记）。get_system_prompt 的回包，只读。
- * 桌面 PiDialog 560；手机全高 sheet。版式推断。
+ * System prompt (G15, design §2 H: PiDialog + monospace full text + character count + truncation flag). Read-only response from get_system_prompt.
+ * Desktop PiDialog 560; phone full-height sheet. Layout inferred.
  */
 export function PiSystemPromptDialog({ viewport, open, onOpenChange, static: staticProp, returnFocus, subtitle, view, chars, phase = "ready", loadError, onRetry }: PiSystemPromptDialogProps) {
   const isStatic = usePiStatic(staticProp)
@@ -22,7 +23,7 @@ export function PiSystemPromptDialog({ viewport, open, onOpenChange, static: sta
   const v = phone ? "phone" : "desktop"
   return (
     <PiDialog
-      title="系统提示词"
+      title={t("System prompt")}
       subtitle={subtitle ?? undefined}
       viewport={viewport}
       width={560}
@@ -41,11 +42,11 @@ export function PiSystemPromptDialog({ viewport, open, onOpenChange, static: sta
             <>
               {(chars != null || view.truncated) && (
                 <PiDialogNote variant={v}>
-                  {chars != null ? `共 ${chars.toLocaleString("zh-CN")} 字` : ""}
-                  {view.truncated ? `${chars != null ? " · " : ""}已截断` : ""}
+                  {chars != null ? tpl`${chars.toLocaleString(getLanguage())} characters total` : ""}
+                  {view.truncated ? tpl`${chars != null ? " · " : ""} truncated` : ""}
                 </PiDialogNote>
               )}
-              <PiTextBlock variant={v} text={view.text} label="系统提示词全文" maxHeight={phone ? 480 : 380} />
+              <PiTextBlock variant={v} text={view.text} label={t("Full system prompt")} maxHeight={phone ? 480 : 380} />
             </>
           ) : null}
         </PiDialogStatus>

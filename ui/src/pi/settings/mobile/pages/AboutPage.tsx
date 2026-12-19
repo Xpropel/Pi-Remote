@@ -1,13 +1,13 @@
 /**
- * 手机端设置 · 关于（移动压缩版）。
+ * Mobile Settings - About (compact mobile layout).
  *
- *   ○ 身份块 / 应用版本位 / 本机缓存与清理 / 开源许可：本地呈现与本地动作；
- *   ◐ 中继版本：握手信息可读（不做写入）；
- *   ● pi 版本：设备在线时读 get_host_diag.piVersion，离线 / 不支持显示 —；
- *   ● 导出诊断信息：客户端下载 JSON（host diag + 中继 / 设备 / 版本），白名单字段；
- *   ● 检查更新：客户端请求 GitHub Releases 列表比较版本；没有 Release 时 200 + []，失败说明 CSP / 网络原因，不假装最新。
+ *   (o) Identity block / app version / local cache & clear / open-source licenses: local display and actions;
+ *   (half) Relay version: read from handshake info (read-only);
+ *   (*) pi version: reads get_host_diag.piVersion when device is online, "—" when offline/unsupported;
+ *   (*) Export diagnostics: downloads JSON (host diag + relay / device / versions), allowlisted fields only;
+ *   (*) Check for updates: queries GitHub Releases list and compares versions; handles 200 + [] when no release exists and explains CSP/network errors without faking up-to-date.
  *
- * 身份位只显示中转服务器名（serverDisplayName），不出现用户本名。
+ * Identity displays only the relay server name (serverDisplayName), never the user's real name.
  */
 import { useEffect, useState } from "react"
 import { PiMark } from "@/components/pi/shared"
@@ -45,6 +45,7 @@ import {
   MobileReadOnlyRow,
   MobileRow,
 } from "../atoms.tsx"
+import { t } from "../../../../i18n/index.ts"
 
 function hostname(): string {
   try {
@@ -112,7 +113,7 @@ export function AboutPage() {
     }
   }, [])
 
-  // pi 版本只认 get_host_diag；未显式选设备时按同一目标解析规则锚定到在线设备。
+  // pi version comes strictly from get_host_diag; resolve an online device with the same target rule when none is explicitly selected.
   const resolvedTarget = resolveSettingsPiRestartDevice(relay)
   const selectedDevice = resolvedTarget ? (relay.devices.find((device) => device.id === resolvedTarget.id) ?? null) : null
   const diagDeviceId = selectedDevice?.online ? selectedDevice.id : null
@@ -164,7 +165,7 @@ export function AboutPage() {
     const cleared = clearCacheStorage(localStore(), sessionStore())
     void clearBrowserCaches().then(() => {
       setCacheBytes(measureCacheBytes(localStore(), sessionStore()))
-      act.notify(cleared ? "已清理本机缓存" : "本机缓存已经是空的")
+      act.notify(cleared ? t("Local cache cleared") : t("Local cache is already empty"))
     })
   }
 
@@ -173,7 +174,7 @@ export function AboutPage() {
   const exportDiagnostics = async () => {
     if (exporting) return
     setExporting(true)
-    // 诊断文件尽量带上刚读到的 host diag；首屏还没回来时点导出，先补读一次。
+    // Include freshly fetched host diag when possible; if initial load hasn't arrived yet, fetch it once before exporting.
     let hostDiag = effectiveDiag
     if (!hostDiag && diagDeviceId) {
       const command = runDeviceCommand
@@ -208,13 +209,13 @@ export function AboutPage() {
     })
     const ok = downloadTextFile(file.fileName, file.text, file.mime)
     setExporting(false)
-    act.notify(ok ? "已导出诊断信息（不含令牌与会话正文）" : "无法下载诊断文件", ok ? undefined : "warn")
+    act.notify(ok ? t("Diagnostic info exported (excluding tokens and session contents)") : t("Could not download diagnostic file"), ok ? undefined : "warn")
   }
 
   const checkUpdate = async () => {
     if (checkingUpdate) return
     setCheckingUpdate(true)
-    setUpdateText("正在检查 GitHub Releases…")
+    setUpdateText(t("Checking GitHub Releases…"))
     const result = await checkLatestRelease(CLIENT_VERSION)
     setCheckingUpdate(false)
     setUpdateText(result.text)
@@ -239,8 +240,8 @@ export function AboutPage() {
     unsupportedReason: restart.target.reason,
   })
   const restartDescription = piUpdate.running
-    ? "正在更新 Pi，更新完成后会自动重启"
-    : restartBanner.title !== "重启 Pi"
+    ? t("Updating Pi. It will restart automatically when the update is complete.")
+    : restartBanner.title !== t("Restart Pi")
       ? `${restartBanner.title} · ${restartBanner.description}`
       : restartBanner.description
 
@@ -255,41 +256,41 @@ export function AboutPage() {
         </span>
       </MobileCard>
 
-      <MobileGroup label="信息">
-        <MobileRow title="应用版本">
+      <MobileGroup label={t("Info")}>
+        <MobileRow title={t("App version")}>
           <span className="sm-value">{CLIENT_VERSION}</span>
         </MobileRow>
-        <MobileRow title="中转服务器">
+        <MobileRow title={t("Relay server")}>
           <span className="sm-value">{serverDisplayName(relay.serverName, hostname())}</span>
         </MobileRow>
-        <MobileRow title="中继版本">
+        <MobileRow title={t("Relay version")}>
           <span className="sm-value">{relayVersion}</span>
         </MobileRow>
-        <MobileRow title="pi 版本">
-          <span className="sm-value">{!diagDeviceId ? "—" : diagPhase === "loading" && !piUpdate.update?.currentVersion ? "读取中…" : piVersion}</span>
+        <MobileRow title={t("Pi version")}>
+          <span className="sm-value">{!diagDeviceId ? "—" : diagPhase === "loading" && !piUpdate.update?.currentVersion ? t("Loading…") : piVersion}</span>
         </MobileRow>
       </MobileGroup>
 
-      <MobileGroup label="设备运行与升级">
+      <MobileGroup label={t("Device operation and updates")}>
         <MobileActionBar description={restartDescription}>
           <MobileActionButton
-            title="更新 Pi"
+            title={t("Update Pi")}
             label={updateRow.actionLabel}
             hint={updateRow.description}
             disabled={updateRow.disabled}
             onClick={() => piUpdate.triggerPrimaryAction(restart.running)}
           />
           <MobileActionButton
-            title="重启 Pi"
-            label={restart.running ? "重启中…" : restartBanner.buttonLabel}
+            title={t("Restart Pi")}
+            label={restart.running ? t("Restarting…") : restartBanner.buttonLabel}
             hint={restartDescription}
             disabled={restartBanner.buttonDisabled || piUpdate.running}
             onClick={restart.requestRestart}
           />
           <MobileActionButton
-            title="设备端更新与系统操作"
-            label="系统操作"
-            hint="前往「设备」查看完整版本矩阵，或执行重启设备端、更新设备端组件"
+            title={t("Device updates and system operations")}
+            label={t("System operations")}
+            hint={t("Go to “Devices” to view the full version matrix, restart the device, or update device components")}
             onClick={() => setPage("devices")}
           />
         </MobileActionBar>
@@ -297,38 +298,38 @@ export function AboutPage() {
       <SettingsPiUpdateDialog viewport="phone" piUpdate={piUpdate} />
       <SettingsPiRestartDialog viewport="phone" restart={restart} />
 
-      <MobileGroup label="数据">
-        <MobileRow title="本机缓存" tooltip="清理后只移除本机浏览器缓存，不影响设备上的会话记录">
+      <MobileGroup label={t("Data")}>
+        <MobileRow title={t("Local cache")} tooltip={t("Clearing only removes this browser’s local cache and does not affect session records on the device")}>
           <span className="sm-value">{cacheLabel}</span>
           <button type="button" className="sm-clear-button" onClick={clearCache}>
-            {armedClear ? "再点清理" : "清理"}
+            {armedClear ? t("Click clear again") : t("Clear")}
           </button>
         </MobileRow>
       </MobileGroup>
 
-      <MobileGroup label="支持" tooltip="可导出脱敏诊断 JSON（不含令牌与会话正文）、检查 GitHub 新版本或查看开源许可">
+      <MobileGroup label={t("Support")} tooltip={t("Export a redacted diagnostic JSON (excluding tokens and session content), check GitHub for new versions, or view open-source licenses")}>
         <MobileActionBar description={updateText || undefined}>
           <MobileActionButton
-            title="导出诊断信息"
-            label={exporting ? "导出中…" : "导出诊断信息"}
-            hint="下载 JSON：主机诊断 + 中继 / 设备 / 版本；不含令牌与会话正文"
+            title={t("Export diagnostics")}
+            label={exporting ? t("Exporting…") : t("Export diagnostics")}
+            hint={t("Download JSON: host diagnostics + relay / device / versions; excludes tokens and session content")}
             disabled={exporting}
             onClick={() => {
               void exportDiagnostics()
             }}
           />
           <MobileActionButton
-            title="检查更新"
-            label={checkingUpdate ? "检查中…" : "检查更新"}
-            hint="从 GitHub Releases 读取最新版本并与当前版本比较"
+            title={t("Check for updates")}
+            label={checkingUpdate ? t("Checking…") : t("Check for updates")}
+            hint={t("Fetch the latest version from GitHub Releases and compare it with the current version")}
             disabled={checkingUpdate}
             onClick={() => {
               void checkUpdate()
             }}
           />
           <MobileActionButton
-            title="开源许可"
-            label={licensesOpen ? "收起许可" : "开源许可"}
+            title={t("Open-source licenses")}
+            label={licensesOpen ? t("Collapse licenses") : t("Open-source licenses")}
             ariaExpanded={licensesOpen}
             onClick={() => setLicensesOpen((open) => !open)}
           />
@@ -336,7 +337,7 @@ export function AboutPage() {
       </MobileGroup>
 
       {licensesOpen ? (
-        <MobileGroup label="开源许可">
+        <MobileGroup label={t("Open-source licenses")}>
           {OPEN_SOURCE_LICENSES.map((item) => (
             <MobileReadOnlyRow key={item.name} title={item.name} value={item.license} />
           ))}

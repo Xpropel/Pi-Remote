@@ -1,10 +1,10 @@
 /**
- * s3/stopped-write：被停止的写入 / 编辑卡。
- * - 第一轮：write 的参数还在流时用户停止。pi 存下的消息 stopReason "aborted"，工具调用的 arguments 是 {}（半截参数被丢掉，
- *   真实会话 D:\pi-e2e\s3 里的原样）：没有文件名也没有内容可画，出一行「写入文件 · 已取消」，不出空的 diff 卡。
- * - 第二轮：第一次 edit 真失败（oldText 对不上，pi 的原文），卡头红字「未生效」；换写法再改时用户停止，
- *   结果是 pi 的停止样板 "Operation aborted"，随后的模型调用记成 error + AbortSignal 原文：卡头灰字「已取消」。
- *   两张 edit 卡都没有 details.patch，卡里按参数的 oldText → newText 画出要改的行（不写行号）。
+ * s3/stopped-write: stopped write / edit cards.
+ * - Turn 1: user stopped while `write` arguments were still streaming. pi saved the message with stopReason "aborted" and tool call arguments {} (partial args dropped,
+ *   verbatim from real session D:\pi-e2e\s3): neither filename nor content to draw, so render a single line "Write file · Cancelled" instead of an empty diff card.
+ * - Turn 2: first `edit` genuinely failed (oldText mismatch, verbatim pi error), header shows red "Not applied"; while retrying with a broader match the user stopped,
+ *   returning pi's abort boilerplate "Operation aborted", followed by an error + AbortSignal message: header shows muted "Cancelled".
+ *   Neither edit card has details.patch, so the card draws changed lines from oldText -> newText in arguments (without line numbers).
  */
 import type { Block, Item } from "../../../../relay/transcript.ts"
 import { BASE, tool, transcriptOf } from "../shared.ts"
@@ -22,12 +22,12 @@ function assistant(key: string, at: number, durationMs: number, stopReason: stri
 }
 
 const ITEMS: Item[] = [
-  { kind: "user", key: "u-s3w-1", text: "把 README 里的用法整理成 USAGE.md", images: [], timestamp: T0, from: "remote", status: "delivered" },
+  { kind: "user", key: "u-s3w-1", text: "Extract the usage section from README into USAGE.md", images: [], timestamp: T0, from: "remote", status: "delivered" },
   assistant("a-s3w-2", T0 + 2 * S, 9 * S, "aborted", [
-    { kind: "thinking", text: "README 里有三段用法，整理成一个 USAGE.md：先写合计，再写折扣。" },
+    { kind: "thinking", text: "README has three usage sections; organize them into USAGE.md starting with subtotal, then discounts." },
     tool("t-s3w-write", "write", {}, "", { state: "input-available" }),
   ]),
-  { kind: "user", key: "u-s3w-3", text: "先别写文档了，给 total 加上运费参数 shipping", images: [], timestamp: T1, from: "remote", status: "delivered" },
+  { kind: "user", key: "u-s3w-3", text: "Hold off on docs — add a shipping parameter to total", images: [], timestamp: T1, from: "remote", status: "delivered" },
   assistant("a-s3w-4", T1 + 2 * S, 4 * S, "toolUse", [
     tool(
       "t-s3w-edit-1",
@@ -38,7 +38,7 @@ const ITEMS: Item[] = [
     ),
   ]),
   assistant("a-s3w-5", T1 + 7 * S, 5 * S, "toolUse", [
-    { kind: "text", text: "缩进对不上，连函数签名一起改：" },
+    { kind: "text", text: "Indentation didn't match — updating the function signature together:" },
     tool(
       "t-s3w-edit-2",
       "edit",
@@ -62,7 +62,7 @@ const ITEMS: Item[] = [
 const fixture: PiLiveFixture = {
   id: "s3-stopped-write",
   now: MOCK_NOW,
-  note: "S3 第六轮：被停止的写入 / 编辑标灰字「已取消」（参数流里停下、参数被 pi 丢掉的 write 出一行；执行中被打断的 edit 是卡），真失败的 edit 照旧红字「未生效」；没有 patch 的 edit 卡按参数画出要改的行。",
+  note: "S3 round 6: stopped writes/edits show muted 'Cancelled' (a write aborted mid-stream with dropped args renders a single row; an edit interrupted during execution renders a card), while genuine edit failures stay red 'Not applied'; edit cards without a patch draw changed lines from arguments.",
   relay: {
     ...BASE,
     transcript: transcriptOf(ITEMS),

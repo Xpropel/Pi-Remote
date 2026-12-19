@@ -8,23 +8,24 @@ import { useCachedHighlightLines } from "./useCachedHighlightLines"
 import { piCopyText, PI_COPIED_MS } from "./clipboard"
 import { CARD, CARD_DIVIDER, CARD_GAP, CARD_HEAD, CARD_HEAD_H, CARD_PEEK, PiCardFoot, PiCardPeekFade } from "./PiCard"
 import { T_SECONDARY } from "./styles"
+import { translate as __piT } from "../../../i18n/index.ts"
 
 export interface PiCodeBlockProps {
   code: string
   /**
-   * 围栏语言（PLAN 4.4、D12）：kit 分词器认的 6 种（ts / tsx / js / jsx / json / html 及别名）照旧走 kit；
-   * 其余（python、bash、go…）走 shiki，按需加载，回来之前和不认识的语言按纯文本；"plain" / 空 = 不高亮。
+   * Fence language (PLAN 4.4, D12): the 6 languages known by kit tokenizer (ts/tsx/js/jsx/json/html + aliases) stay on kit;
+   * others (python, bash, go...) lazy-load shiki and render plain text until loaded or unknown; "plain" / empty = no highlighting.
    */
   lang?: string
-  /** 超过这么多行时收起：底部渐隐 + 居中 chevron（D07，默认 12） */
+  /** Collapse when exceeding this line count: bottom fade + centered chevron (D07, default 12). */
   foldAfter?: number
-  /** 静态复现"已复制"（✓ 1.2 秒） */
+  /** Statically reproduce "Copied" state (check for 1.2s). */
   copied?: boolean
-  /** P4：静态态（画廊截图）。不传时取 PiStaticProvider；静态态下复制钮不加 44 点击区外扩（见 COPY_HIT_44） */
+  /** P4: static mode (gallery screenshots). Defaults to PiStaticProvider; skips 44px hit-target expansion on copy button (see COPY_HIT_44). */
   static?: boolean
   /**
-   * 流式中、围栏还没闭合：不走 shiki（异步着色每来一批字都要重来，结果回来前是纯文本，会在纯文本和着色之间闪），
-   * 闭合后再着色；kit 认得的语言照常同步高亮，卡头的语言名照写
+   * Streaming with an unclosed fence: skip shiki (async re-highlighting per chunk flickers between plain and highlighted),
+   * highlight after closing; kit-known languages still highlight synchronously and header keeps the language label.
    */
   streaming?: boolean
   className?: string
@@ -34,16 +35,16 @@ const PLAIN_CODE =
   "block font-(family-name:--cw-font-mono) text-(length:--cw-text-code-block) leading-(--cw-leading-code) whitespace-pre text-[color:var(--cw-pi-stream-fg,var(--cw-text))]"
 
 /**
- * 复制钮视觉 20×20，点击区 44×44（§4.4）：看不见的 ::after 从钮的右上角往左下铺 44×44（不居中外扩：卡是 overflow-hidden，居中会被裁掉 6px）。
- * 只在可交互态加：钮多出这块溢出后，Chrome 栅格化钮里的图标会差 1 级（实测 session-archived 1440 有 6 个像素 Δ=1），
- * 静态态（画廊）要和冻结版逐像素一样，而且截图本来就点不了。
+ * Copy button is 20x20 visually with a 44x44 hit target (§4.4): invisible ::after extends down-left from the top-right corner (not centered, since card is overflow-hidden and would clip 6px).
+ * Added only in interactive mode: the overflow shifts Chrome's icon rasterization by 1 level (session-archived 1440 had 6 pixels off by delta=1),
+ * while static gallery mode must match frozen screenshots pixel-for-pixel.
  */
 const COPY_HIT_44 = "after:absolute after:top-0 after:right-0 after:size-11 after:content-['']"
 
-/** 代码的横滚区（O-R3）：复制钮在卡头里，代码区左右各留 12，第一行的长注释、横滚时的每一行都不会钻到钮下面 */
+/** Horizontal scroll wrapper for code (O-R3): keeps 12px side padding so first-line comments and scrolled lines do not slip under the header copy button. */
 const CODE_SCROLL = "overflow-x-auto py-2 px-3 [scrollbar-width:thin]"
 
-/** shiki 的一行记号：颜色是 `var(--cw-syntax-*)`（深浅主题跟着 CSS 变量变），没有颜色的继承容器字色 */
+/** One shiki token line: colors use `var(--cw-syntax-*)` (tracks light/dark theme vars); uncolored tokens inherit container text color. */
 export function PiHighlightTokens({ line }: { line: HighlightLine }) {
   return (
     <>
@@ -61,9 +62,9 @@ export function PiHighlightTokens({ line }: { line: HighlightLine }) {
 }
 
 /**
- * 回复里的围栏代码块（D07；compose from kit: SyntaxHighlight, GhostIconButton）。
- * 卡的几何同 diff 卡、终端卡（PiCard）：卡头 = 语言名 + 复制钮；超过 12 行收起，展开箭头在卡底单独一条（推断）。
- * 代码不折行，横向滚动（手机也一样，保持原样排版）。
+ * Fenced code block inside replies (D07; composed from kit SyntaxHighlight and GhostIconButton).
+ * Card geometry matches diff and terminal cards (PiCard): header = language label + copy button; collapses past 12 lines with expand chevron strip at bottom (inferred).
+ * Code never wraps and scrolls horizontally (on phone too, preserving exact layout).
  */
 export function PiCodeBlock({ code, lang = "plain", foldAfter = 12, copied: copiedProp, static: staticProp, streaming, className }: PiCodeBlockProps) {
   const isStatic = usePiStatic(staticProp)
@@ -75,7 +76,7 @@ export function PiCodeBlock({ code, lang = "plain", foldAfter = 12, copied: copi
   const text = lines.join("\n")
   const viaShiki = route.via === "shiki" && !streaming
   const shiki = useCachedHighlightLines(viaShiki ? text : null, viaShiki ? route.lang : null)
-  // 可交互态：复制钮真的写剪贴板（P5.4，P4 交接），成功后 ✓ 停 1.2 秒；静态态只看 copied prop
+  // Interactive: copy writes to clipboard (P5.4, P4 handoff) with checkmark for 1.2s; static reads `copied` prop only.
   const [copiedNow, setCopiedNow] = useState(false)
   const timer = useRef<number | undefined>(undefined)
   useEffect(() => () => window.clearTimeout(timer.current), [])
@@ -90,9 +91,9 @@ export function PiCodeBlock({ code, lang = "plain", foldAfter = 12, copied: copi
           timer.current = window.setTimeout(() => setCopiedNow(false), PI_COPIED_MS)
         })
       }
-  // 卡头的语言名：认得的写显示名（TypeScript、Shell…），认不得的照写围栏原文；没写语言的写 "Plain text"，卡头不空着
+  // Header language label: display name for known langs (TypeScript, Shell...), raw fence string for unknown, "Plain text" when omitted so header is never empty.
   const label = highlightLabelOf(lang) ?? lang
-  const shownLabel = label === "纯文本" ? "Plain text" : label
+  const shownLabel = label === __piT("Plain text") ? "Plain text" : label
   return (
     <div data-pi-part="code-block" data-lang={route.via === "plain" ? undefined : route.lang} className={cn("group/code", CARD, CARD_GAP, className)}>
       <div data-pi-part="code-head" className={cn(CARD_HEAD, CARD_DIVIDER, CARD_HEAD_H, "pl-3 in-data-[pi-layout=phone]:h-9")}>

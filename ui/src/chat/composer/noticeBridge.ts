@@ -1,19 +1,20 @@
-/** 旧 `Notice` 单槽 → 第 5 章通知栈 V2 的过渡分流（纯逻辑，可单测）。
+/** Transition routing from legacy single-slot `Notice` to chapter 5 notice stack V2 (pure logic, unit-testable).
  *
- *  只按稳定 code 分通道，**绝不按 title/body 文案猜类别**：
- *  - connectivity → 连接状态片
- *  - progress / compaction / summarization / truncated / lazy-send → 输入区状态行
- *  - 其余 → noticeCore 通知栈（槽位准入在 noticeCore 里再兜一层）
+ *  Route strictly by stable code; **never guess category from title/body text**:
+ *  - connectivity -> connection status chip
+ *  - progress / compaction / summarization / truncated / lazy-send -> composer status line
+ *  - everything else -> noticeCore notice stack (slot admission is double-checked inside noticeCore)
  *
- *  这样既有调用点的文案不用改，改文案也不会改变生命周期。
+ *  That way existing call-site copy doesn't need to change, and copy changes won't alter lifecycle.
  */
 
 import { NOTICE_CONNECTIVITY_CODES, NOTICE_PROGRESS_CODES, type NoticeInput } from "../noticeCore.ts"
 import { httpStatusOf, TURN_ERROR_TEXT, turnErrorKindOf } from "../../pi/model/turnError.ts"
+import { t, tpl } from "../../i18n/index.ts"
 
 export type NoticeChannel = "connectivity" | "progress" | "stack"
 
-/** 规范 5.5 的过渡通道：这些过场提示留在 StatusLine，不进通知栈。 */
+/** Spec 5.5 transition channel: these transient notices stay in StatusLine instead of the notice stack. */
 export const PROGRESS_NOTICE_CODES = NOTICE_PROGRESS_CODES
 
 const PROGRESS = new Set<string>(PROGRESS_NOTICE_CODES)
@@ -29,18 +30,18 @@ export function noticeChannel(codes?: readonly string[] | null): NoticeChannel {
 
 export type LegacyNoticeTone = "warn" | "bad"
 
-/** 旧 tone → noticeCore level：bad=error（12s），warn=warning（8s）。 */
+/** Legacy tone -> noticeCore level: bad=error (12s), warn=warning (8s). */
 export function noticeLevelForTone(tone: LegacyNoticeTone): "warning" | "error" {
   return tone === "bad" ? "error" : "warning"
 }
 
-/** 断线期间推出的提示（命令被拒「连接不可用」等）归这个 scope：同 scope 新的顶掉旧的，重新连上整体撤回。 */
+/** Notices pushed while disconnected (e.g. command rejected "connection unavailable") share this scope: newer replaces older in the same scope, and reconnecting retracts them all. */
 export const NOTICE_LINK_DOWN_SCOPE = "link-down"
 
 /**
- * 旧 setNotice 进栈的入参。旧调用点没有稳定 code：同级 + 原文完全相同 = 同一提示连发，
- * 用它当合并键（×n 计数，不多占一格队列）；不做任何模糊匹配或类别推断。
- * 调用方自带 scope 时照用；否则断线期间推的归 link-down。context 原样带上（noticeCore N9）。
+ * Stack input for legacy setNotice. Legacy call sites lack stable codes: same level + exact same text = repeated emission of the same notice,
+ * used as the merge key (xN counter instead of taking another queue slot); no fuzzy matching or category inference.
+ * Respects caller-supplied scope; otherwise notices pushed while disconnected fall under link-down. Preserves context verbatim (noticeCore N9).
  */
 export function legacyNoticeInput(
   notice: { text: string; tone: LegacyNoticeTone; scope?: string; context?: string },
@@ -56,27 +57,27 @@ export function legacyNoticeInput(
   }
 }
 
-/** pi 自动重试的提示共用一个 scope：下一次尝试、成功、放弃都顶掉上一张，不排成一串。 */
+/** Notices for pi automatic retries share one scope: next attempt, success, or give-up replaces the previous card instead of queueing a chain. */
 export const AUTO_RETRY_NOTICE_SCOPE = "auto-retry"
 
 type AutoRetryNotice = { text: string; tone: LegacyNoticeTone; codes?: ["progress"]; scope?: string }
-/** pi 的事件帧原样传进来（字段都是 unknown，这里自己验） */
+/** Raw pi event frame passed through (fields are unknown and validated here) */
 type RetryEvent = Readonly<Record<string, unknown>>
 
-/** 模型服务报错的人话，与流里出错行（turnErrorOf）同一套认法：「模型服务繁忙（529）」；认不出返回 null。 */
+/** Human-readable model service error, using the same detection as stream error rows (turnErrorOf): e.g. "Model service busy (529)"; returns null if unrecognized. */
 function modelErrorReasonOf(errorMessage: unknown): string | null {
   const raw = typeof errorMessage === "string" ? errorMessage.trim() : ""
   const kind = turnErrorKindOf(raw)
   if (!kind) return null
   const status = httpStatusOf(raw)
-  return `${TURN_ERROR_TEXT[kind]}${status != null ? `（${status}）` : ""}`
+  return `${TURN_ERROR_TEXT[kind]}${status != null ? tpl` (${status})` : ""}`
 }
 
 /**
- * 重试原因的人话：认不出写「模型服务报错」——原文（常是英文或 JSON）不进提示，出错行的「详情」里有。
+ * Human-readable retry reason: falls back to "Model service error" when unrecognized -- raw text (often English or JSON) stays out of the notice and remains in the error row's "Details".
  */
 export function autoRetryReasonOf(errorMessage: unknown): string {
-  return modelErrorReasonOf(errorMessage) ?? "模型服务报错"
+  return modelErrorReasonOf(errorMessage) ?? t("Model service error")
 }
 
 function countOf(value: unknown): number | null {
@@ -84,47 +85,47 @@ function countOf(value: unknown): number | null {
   return Number.isInteger(n) && n > 0 ? n : null
 }
 
-/** auto_retry_start → 「模型服务繁忙（529），正在重试（1/3）」；没带错误原文时只是输入区状态行的过场。 */
+/** auto_retry_start -> "Model service busy (529), retrying (1/3)"; without raw error text it is just a transient composer status line hint. */
 export function autoRetryStartNotice(event: RetryEvent): AutoRetryNotice {
-  if (!event.errorMessage) return { text: "正在重试", tone: "warn", codes: ["progress"] }
+  if (!event.errorMessage) return { text: t("Retrying"), tone: "warn", codes: ["progress"] }
   const attempt = countOf(event.attempt)
   const max = countOf(event.maxAttempts)
-  const count = attempt && max ? `（${attempt}/${max}）` : ""
-  return { text: `${autoRetryReasonOf(event.errorMessage)}，正在重试${count}`, tone: "warn", scope: AUTO_RETRY_NOTICE_SCOPE }
+  const count = attempt && max ? tpl` (${attempt}/${max})` : ""
+  return { text: tpl`${autoRetryReasonOf(event.errorMessage)}, retrying${count}`, tone: "warn", scope: AUTO_RETRY_NOTICE_SCOPE }
 }
 
-/** pi 在等待间隔里被停止时的 finalError */
+/** finalError emitted when pi is stopped during the retry wait interval */
 const RETRY_CANCELLED = /^retry (?:was )?cancell?ed\.?$/i
 
-/** auto_retry_end → 成功 / 被停止 / 「重试 3 次仍未成功：模型服务繁忙（529）」。 */
+/** auto_retry_end -> success / stopped / "Failed after 3 retries: Model service busy (529)". */
 export function autoRetryEndNotice(event: RetryEvent): AutoRetryNotice {
-  if (event.success) return { text: "重试已成功", tone: "warn", scope: AUTO_RETRY_NOTICE_SCOPE }
+  if (event.success) return { text: t("Retry succeeded"), tone: "warn", scope: AUTO_RETRY_NOTICE_SCOPE }
   const raw = typeof event.finalError === "string" ? event.finalError.trim() : ""
-  if (RETRY_CANCELLED.test(raw)) return { text: "已停止重试", tone: "warn", scope: AUTO_RETRY_NOTICE_SCOPE }
+  if (RETRY_CANCELLED.test(raw)) return { text: t("Stopped retrying"), tone: "warn", scope: AUTO_RETRY_NOTICE_SCOPE }
   const attempt = countOf(event.attempt)
-  const head = attempt ? `重试 ${attempt} 次仍未成功` : "自动重试没有成功"
-  return { text: raw ? `${head}：${autoRetryReasonOf(raw)}` : head, tone: "bad", scope: AUTO_RETRY_NOTICE_SCOPE }
+  const head = attempt ? tpl`Failed after ${attempt} retries` : t("Automatic retry failed")
+  return { text: raw ? tpl`${head}: ${autoRetryReasonOf(raw)}` : head, tone: "bad", scope: AUTO_RETRY_NOTICE_SCOPE }
 }
 
-/** pi 压缩失败的 errorMessage 前缀（手动 / 阈值自动 / 溢出恢复），冒号后面才是原因 */
+/** Prefixes on pi compaction failure errorMessage (manual / threshold auto / overflow recovery); the reason follows the colon */
 const COMPACTION_FAILED_PREFIX = /^(?:(?:auto-)?compaction|context overflow recovery) failed:\s*/i
-/** pi 自己写死的几种压缩结果（不是模型服务出错），单独写人话 */
+/** Hardcoded pi compaction outcomes (not model service errors), with dedicated user-facing copy */
 const COMPACTION_OUTCOMES: readonly (readonly [RegExp, string, LegacyNoticeTone])[] = [
-  [/^already compacted\b/i, "上下文刚压缩过，没有新内容可压缩", "warn"],
-  [/^nothing to compact\b/i, "会话还很短，不需要压缩", "warn"],
-  [/^(?:auto-)?compaction cancell?ed\b/i, "上下文压缩已中止", "warn"],
-  [/^context overflow recovery failed after\b/i, "压缩后上下文仍超出模型上限，可换用上下文更大的模型", "bad"],
-  [/^truncated response recovery failed\b/i, "回复被截断，压缩后重试仍没有恢复", "bad"],
+  [/^already compacted\b/i, t("Context was just compacted; nothing new to compact"), "warn"],
+  [/^nothing to compact\b/i, t("Session is still short; no compaction needed"), "warn"],
+  [/^(?:auto-)?compaction cancell?ed\b/i, t("Context compaction aborted"), "warn"],
+  [/^context overflow recovery failed after\b/i, t("Context still exceeds the model's limit after compaction. Try a model with a larger context window"), "bad"],
+  [/^truncated response recovery failed\b/i, t("Reply was truncated and did not recover after retrying with compaction"), "bad"],
 ]
 
 /**
- * compaction_end 出错时的提示，原始 errorMessage 不进提示：pi 自己的几种结果单独写；
- * 其余与回合出错同一套认法——「上下文压缩失败：模型服务繁忙（529）」，认不出只写「上下文压缩失败」。
+ * Notice for compaction_end failures; raw errorMessage stays out of the notice: pi's own outcomes get dedicated copy,
+ * and the rest use the same detection as turn errors -- "Context compaction failed: Model service busy (529)", or just "Context compaction failed" if unrecognized.
  */
 export function compactionErrorNotice(errorMessage: unknown): { text: string; tone: LegacyNoticeTone } {
   const raw = typeof errorMessage === "string" ? errorMessage.trim() : ""
   const reason = raw.replace(COMPACTION_FAILED_PREFIX, "")
   for (const [pattern, text, tone] of COMPACTION_OUTCOMES) if (pattern.test(reason)) return { text, tone }
   const said = modelErrorReasonOf(reason)
-  return { text: said ? `上下文压缩失败：${said}` : "上下文压缩失败", tone: "bad" }
+  return { text: said ? tpl`Context compaction failed: ${said}` : t("Context compaction failed"), tone: "bad" }
 }

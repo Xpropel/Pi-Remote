@@ -1,20 +1,21 @@
 /**
- * 第 3 章移动端 P0 的纯逻辑层（不依赖 React / DOM，可在 Node 里直接单测）。
+ * Pure logic layer for Chapter 3 mobile P0 (zero React / DOM deps, directly testable in Node).
  *
- * 这里只放「会同时被路由、视口和 CSS 消费的尺寸/状态」：
- * - 断点口径：桌面壳从 1024 开始；< 1024 由移动壳接管，其中 < 768 是手机尺寸。
- * - 路由口径：/m 与普通路径共用 ?device=&session= 查询参数（服务端对无扩展名
- *   路径有 SPA 回退，query 最不挑部署方式）。
- * - 尺寸口径：52 顶栏、48 设备栏、52 会话行、页面边距四档（布局 V2 定版）。
- * - 文案口径：SessionMeta 只允许 5 种状态；时间只用真实 updatedAt/lastActivity。
+ * Holds only dimensions/state shared across routing, viewport, and CSS:
+ * - Breakpoints: desktop shell starts at 1024; < 1024 uses mobile shell (< 768 is phone width).
+ * - Routing: /m and regular paths share ?device=&session= query params (server SPA fallback covers
+ *   extensionless paths, so query params are the most deployment-agnostic).
+ * - Dimensions: 52 top bar, 48 device bar, 52 session row, four page padding tiers (layout v2 final).
+ * - Copy: SessionMeta allows only 5 statuses; timestamps use only real updatedAt/lastActivity.
  */
 
-/** 桌面壳起点：与 design-tokens 的 --bp-md、shell/breakpoints 保持一致。 */
+/** Desktop shell threshold: matches --bp-md in design-tokens and shell/breakpoints. */
+import { t, tpl, getLanguage } from "../i18n/index.ts"
 export const MOBILE_SHELL_MAX = 1023
-/** 手机尺寸起点：第 3 章「CSS 宽度小于 768」。 */
+/** Phone width threshold: Chapter 3 "CSS width < 768". */
 export const PHONE_MAX = 767
 
-/** 桌面壳和移动壳的分界（< 1024 都是移动壳，768–1023 用 tablet 内容列）。 */
+/** Desktop vs mobile shell boundary (< 1024 uses mobile shell; 768-1023 uses tablet content column). */
 export function isMobileShellWidth(width: number): boolean {
   return Number.isFinite(width) && width <= MOBILE_SHELL_MAX
 }
@@ -23,7 +24,7 @@ export function isPhoneWidth(width: number): boolean {
   return Number.isFinite(width) && width <= PHONE_MAX
 }
 
-/** §3.8 页面边距四档：320–359:12 / 360–430:16 / 431–600:20 / 601+:24。 */
+/** §3.8 four page padding tiers: 320-359:12 / 360-430:16 / 431-600:20 / 601+:24. */
 export function pagePadding(width: number): number {
   if (!Number.isFinite(width) || width < 360) return 12
   if (width <= 430) return 16
@@ -31,12 +32,12 @@ export function pagePadding(width: number): number {
   return 24
 }
 
-/** 内容列最大宽度；矮屏横屏放宽到 760（§3.2.4）。 */
+/** Max content column width; widens to 760 in short landscape (§3.2.4). */
 export function contentMaxWidth(height: number): number {
   return height <= 480 ? 760 : 720
 }
 
-/** 该内容列是否生效（<=600 全宽，不设上限）。 */
+/** Whether content column cap applies (<=600 is full width, uncapped). */
 export function usesContentMax(width: number): boolean {
   return width > 600
 }
@@ -49,17 +50,17 @@ export function isShortHeight(height: number): boolean {
   return Number.isFinite(height) && height <= 480
 }
 
-/** 顶栏内容行：布局 V2 固定 52（触控命中区需要，短高度不再降档）。 */
+/** Top bar content height: fixed at 52 in layout v2 (touch targets forbid shrinking on short screens). */
 export function topBarHeight(_height: number): number {
   return 52
 }
 
-/** 设备上下文条：布局 V2 固定 48。 */
+/** Device context bar: fixed at 48 in layout v2. */
 export function deviceBarHeight(_height: number): number {
   return 48
 }
 
-/** 会话行最小高度：布局 V2 固定 52（标题 14/19 + 副文 12/17 + 7×2 内边距）。 */
+/** Minimum session row height: fixed at 52 in layout v2 (title 14/19 + subtitle 12/17 + 7x2 padding). */
 export function sessionRowHeight(_height: number): number {
   return 52
 }
@@ -72,7 +73,7 @@ function clean(value: string | null): string {
   return (value || "").trim()
 }
 
-/** 从 location.search 解析；没有 session 就是列表。 */
+/** Parse location.search; no session means list view. */
 export function parseMobileRoute(search: string): MobileRoute {
   const params = new URLSearchParams(search)
   const sessionId = clean(params.get("session"))
@@ -82,8 +83,8 @@ export function parseMobileRoute(search: string): MobileRoute {
 }
 
 /**
- * 生成路由 URL：保留调用方已有的其他 query，只写/删 device、session。
- * 列表页保留 device（刷新后仍回到同一台设备），对话页同时写 session。
+ * Build route URL: preserves unrelated query params and updates/removes only device and session.
+ * List view keeps device (so refresh returns to the same device); chat view writes both device and session.
  */
 export function mobileRouteUrl(pathname: string, search: string, hash: string, route: MobileRoute): string {
   const params = new URLSearchParams(search)
@@ -99,8 +100,8 @@ export function routeSession(route: MobileRoute): string {
   return route.screen === "conversation" ? route.sessionId : ""
 }
 
-/** SessionMeta 只允许这 5 种文案（§3.1.3），不把「运行中/待载入」等内部词漏到顶栏。 */
-export type MobileStatus = "已连接" | "正在连接" | "已断开" | "正在输出" | "等待设备上线"
+/** SessionMeta allows only these 5 localized labels so internal terms never leak to the top bar. */
+export type MobileStatus = string
 
 export type MobileStatusInput = {
   online: boolean
@@ -112,65 +113,65 @@ export type MobileStatusInput = {
 }
 
 export function mobileStatusText(input: MobileStatusInput): MobileStatus {
-  if (input.hasDevice && input.deviceOnline === false) return "等待设备上线"
-  if (input.roomDown) return "已断开"
-  if (!input.online) return input.everConnected ? "已断开" : "正在连接"
-  if (input.busy) return "正在输出"
-  return "已连接"
+  if (input.hasDevice && input.deviceOnline === false) return t("Waiting for device to come online")
+  if (input.roomDown) return t("Disconnected")
+  if (!input.online) return input.everConnected ? t("Disconnected") : t("Connecting")
+  if (input.busy) return t("Outputting")
+  return t("Connected")
 }
 
 export type StatusTone = "ok" | "warn" | "bad"
 
 export function mobileStatusTone(status: MobileStatus): StatusTone {
-  if (status === "已连接" || status === "正在输出") return "ok"
-  if (status === "正在连接") return "warn"
+  if (status === t("Connected") || status === t("Outputting")) return "ok"
+  if (status === t("Connecting")) return "warn"
   return "bad"
 }
 
-/** SessionMeta 的「设备名 · 状态」格式；设备名缺失时用「本机」。 */
+/** SessionMeta "device · status" format; falls back to "Local" when the device name is missing. */
 export function mobileMetaText(deviceName: string | null | undefined, status: MobileStatus): string {
-  return `${clean(deviceName || "") || "本机"} · ${status}`
+  return `${clean(deviceName || "") || t("Local")} · ${status}`
 }
 
-/** 设备栏第二行：状态 + 会话数（§3.7.1）。 */
+/** Second line of the device row: connection status and session count. */
 export function deviceContextText(online: boolean, sessionCount: number): string {
-  return `${online ? "已连接" : "未连接"} · ${sessionCount} 个会话`
+  return tpl`${online ? t("Connected") : t("Not connected")} · ${sessionCount} sessions`
 }
 
-/** 首页设备栏的会话数：设备模式用当前设备名册，本机模式用打开中的房间数。 */
+/** Home device bar session count: device roster in device mode, open rooms in local mode. */
 export function deviceSessionCount(deviceMode: boolean, listedCount: number, roomCount: number): number {
   return deviceMode ? listedCount : roomCount
 }
 
 /**
- * 会话行右侧时间：只消费真实的 updatedAt / lastActivity，缺失时返回空串。
- * 与桌面 sidebar 的 relativeTime 同文案，但保持独立纯函数，避免移动层 import
- * parts.tsx（源码测试禁止 parts.tsx 出现 relativeTime）。
+ * Trailing timestamp on session row: uses only real updatedAt / lastActivity; returns empty string when absent.
+ * Matches desktop sidebar relativeTime copy but stays a standalone pure fn so the mobile layer avoids importing
+ * parts.tsx (source test forbids relativeTime in parts.tsx).
  */
 export function mobileSessionTime(ts: number | null | undefined, now = Date.now()): string {
   const at = Number(ts) || 0
   if (!at) return ""
   const diff = now - at
-  if (diff < 60_000) return "刚刚"
-  if (diff < 3_600_000) return `${Math.floor(diff / 60_000)} 分钟前`
-  if (diff < 86_400_000) return `${Math.floor(diff / 3_600_000)} 小时前`
-  if (diff < 7 * 86_400_000) return `${Math.floor(diff / 86_400_000)} 天前`
+  if (diff < 60_000) return t("Just now")
+  if (diff < 3_600_000) return tpl`${Math.floor(diff / 60_000)} minutes ago`
+  if (diff < 86_400_000) return tpl`${Math.floor(diff / 3_600_000)} hours ago`
+  if (diff < 7 * 86_400_000) return tpl`${Math.floor(diff / 86_400_000)} days ago`
   const date = new Date(at)
-  return `${date.getMonth() + 1} 月 ${date.getDate()} 日`
+  return tpl`${date.getMonth() + 1}/${date.getDate()}`
 }
 
-/** 路由层判定：应该把当前页面当成列表还是对话。 */
+/** Routing check: treat current page as list or conversation. */
 export function routeIsConversation(route: MobileRoute): route is Extract<MobileRoute, { screen: "conversation" }> {
   return route.screen === "conversation"
 }
 
-/** 可见高度 < 560 时，P1 的 Sheet/Peek 与 Half 合并；P0 先留出判定函数给测试。 */
+/** When visible height < 560, P1 Sheet/Peek merges with Half; P0 reserves the predicate for tests. */
 export function sheetMiddleHeight(height: number): number {
   return height < 560 ? 0.64 : 0.56
 }
 
 
-/** 设备切换弹层排序：当前设备固定第 1 位，其余在线优先、最近上线其次。 */
+/** Device switcher sheet ordering: current device pinned first, then online, then most recently seen. */
 export type SwitcherDevice = {
   id: string
   name: string
@@ -185,7 +186,7 @@ export function sortDevicesForSwitcher<T extends SwitcherDevice>(devices: readon
     if (online) return online
     const recent = (Number(b.lastAttachAt) || 0) - (Number(a.lastAttachAt) || 0)
     if (recent) return recent
-    return a.name.localeCompare(b.name, "zh-Hans-CN") || a.id.localeCompare(b.id)
+    return a.name.localeCompare(b.name, getLanguage()) || a.id.localeCompare(b.id)
   })
   return current ? [current, ...rest] : rest
 }

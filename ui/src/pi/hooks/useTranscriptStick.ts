@@ -1,15 +1,15 @@
 import { useSyncExternalStore } from "react"
 
 /*
- * 对话流的吸底状态（b 线实现；c 线的 ComposerContainer 读它画 tray 的"回到底部"钮和新消息计数，D21）。
- * 照 #/play 的 PlayStickTray：TranscriptContainer 把 PiTranscript 的 onStickChange 报进这个模块级 store（piTranscriptStick.report），
- * 并把 PiTranscript 的 ref 登记在这里（piTranscriptStick.handle）；onScrollDown 调它的 scrollToBottom。一页只有一个对话流。
- * 返回值的形状是跨线契约（R2/p5-lanes.md §2），b 线只改实现。
+ * Stick-to-bottom state for the transcript (implemented by lane b; ComposerContainer in lane c reads it for the tray "Scroll to bottom" button and new count, D21).
+ * Mirrors PlayStickTray in #/play: TranscriptContainer reports PiTranscript's onStickChange into this module store (piTranscriptStick.report)
+ * and registers PiTranscript's ref (piTranscriptStick.handle); onScrollDown calls its scrollToBottom. One transcript per page.
+ * Return shape is a cross-lane contract (R2/p5-lanes.md section 2); lane b changes implementation only.
  */
 export interface PiTranscriptStick {
-  /** 已上滑离开底部：tray 出"回到底部" */
+  /** Scrolled away from bottom: tray shows "Scroll to bottom" */
   scrollDown: boolean
-  /** 离开底部后新来的消息数 */
+  /** Number of new messages arrived while away from bottom */
   newCount: number
   onScrollDown: () => void
 }
@@ -20,20 +20,20 @@ const AT_BOTTOM: StickState = { atBottom: true, newCount: 0 }
 let state: StickState = AT_BOTTOM
 const subs = new Set<() => void>()
 
-/** PiTranscript 的命令（ref 拿到的 PiTranscriptHandle，形状只要 scrollToBottom） */
+/** Imperative handle for PiTranscript (subset of PiTranscriptHandle needing only scrollToBottom) */
 type StickHandle = { scrollToBottom: () => void }
 
-/** TranscriptContainer 用：报吸底状态、登记 ref、卸载时复位 */
+/** Used by TranscriptContainer: report stick state, register ref, reset on unmount */
 export const piTranscriptStick = {
-  /** PiTranscript 的 onStickChange（挂载时先报一次；状态没变不通知） */
+  /** PiTranscript onStickChange (reports once on mount; skips notifying if unchanged) */
   report(next: StickState): void {
     if (next.atBottom === state.atBottom && next.newCount === state.newCount) return
     state = next.atBottom && next.newCount === 0 ? AT_BOTTOM : { atBottom: next.atBottom, newCount: next.newCount }
     for (const f of subs) f()
   },
-  /** PiTranscript 的 ref（React 19 的 ref 回调：挂上给 handle，卸掉给 null） */
+  /** PiTranscript ref (React 19 ref callback: handle on mount, null on unmount) */
   handle: { current: null as StickHandle | null },
-  /** 对话流卸掉（换页、关会话）：复位成"在底部"，免得 tray 留着上一页的"回到底部" */
+  /** Transcript unmounted (route/session switch): reset to bottom so tray won't keep a stale "Scroll to bottom" button */
   reset(): void {
     piTranscriptStick.report(AT_BOTTOM)
   },

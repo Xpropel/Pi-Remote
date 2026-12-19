@@ -1,4 +1,4 @@
-// 扩展的窗口门控、room_register 设备字段、session_manifest、resend_snapshot。
+// Extension attach-window gating, room_register device fields, session_manifest, and resend_snapshot.
 import test from "node:test";
 import assert from "node:assert/strict";
 import fs from "node:fs";
@@ -36,7 +36,7 @@ function silence(bridge) {
   }
 }
 
-test("deviceIdentity：account 缺省 admin，有 deviceId 才带上", () => {
+test("deviceIdentity: account defaults to admin; deviceId included only when set", () => {
   delete process.env.PI_REMOTE_ACCOUNT;
   delete process.env.PI_REMOTE_DEVICE_ID;
   delete process.env.PI_REMOTE_DEVICE_NAME;
@@ -51,17 +51,17 @@ test("deviceIdentity：account 缺省 admin，有 deviceId 才带上", () => {
   );
   process.env.PI_REMOTE_ACCOUNT = "";
   process.env.PI_REMOTE_DEVICE_ID = "dev-9";
-  process.env.PI_REMOTE_DEVICE_NAME = "台式";
+  process.env.PI_REMOTE_DEVICE_NAME = "Desktop";
   const named = ext.deviceIdentity(process.env, "darwin");
   assert.equal(named.accountId, "admin");
   assert.equal(named.deviceId, "dev-9");
-  assert.equal(named.deviceName, "台式");
+  assert.equal(named.deviceName, "Desktop");
   assert.equal(named.platform, "macos");
   delete process.env.PI_REMOTE_DEVICE_ID;
   delete process.env.PI_REMOTE_DEVICE_NAME;
 });
 
-test("平台标识与 attach 的 device_register 一致；路径大小写规则按平台", async () => {
+test("platform identifier matches attach device_register; path case rules follow platform", async () => {
   const require = (await import("node:module")).createRequire(import.meta.url);
   const attach = require("../deploy/attach.cjs");
   for (const platform of ["win32", "darwin", "linux", "freebsd"]) {
@@ -73,7 +73,7 @@ test("平台标识与 attach 的 device_register 一致；路径大小写规则�
   assert.equal(ext.samePath("/home/A/s.jsonl", "/home/a/s.jsonl", "linux"), false);
 });
 
-test("evaluateAttachWindow：缺文件、坏 JSON、过期、设备不符都关闭；ALWAYS_ONLINE 放行", () => {
+test("evaluateAttachWindow: missing/bad JSON/expired/device mismatch close gate; ALWAYS_ONLINE bypasses", () => {
   const env = { PI_REMOTE_DEVICE_ID: "dev-1" };
   const now = 5_000;
   assert.deepEqual(ext.evaluateAttachWindow(null, env, now), { ok: false, reason: "missing" });
@@ -87,9 +87,9 @@ test("evaluateAttachWindow：缺文件、坏 JSON、过期、设备不符都关�
   assert.equal(ext.evaluateAttachWindow(null, { PI_REMOTE_ALWAYS_ONLINE: "1" }, now).ok, true);
 });
 
-test("normalizeSessionEntry：SessionManager.list 的 Date 时间要转成毫秒，不能落成 0", () => {
-  // pi 的 SessionManager.list 返回 { created: Date, modified: Date }。以前 toEpoch 只认
-  // number/string，真机上所有会话的 updatedAt/createdAt 都是 0，清单排序和“最近会话”全失效。
+test("normalizeSessionEntry converts SessionManager.list Date timestamps to ms instead of 0", () => {
+  // pi's SessionManager.list returns { created: Date, modified: Date }. Previously toEpoch handled only
+  // number/string, turning real timestamps into 0 and breaking sorting.
   const row = ext.normalizeSessionEntry(
     {
       id: "abc",
@@ -103,27 +103,27 @@ test("normalizeSessionEntry：SessionManager.list 的 Date 时间要转成毫秒
   );
   assert.equal(row.createdAt, Date.parse("2026-10-21T13:42:33.417Z"));
   assert.equal(row.updatedAt, Date.parse("2026-10-21T13:43:36.025Z"));
-  // 字符串和秒级时间戳的老路径不能回归
+  // Legacy string and epoch-seconds paths must not regress
   assert.equal(ext.normalizeSessionEntry({ id: "s", created: "2026-10-21T00:00:00Z" }, "/x").createdAt, Date.parse("2026-10-21T00:00:00Z"));
   assert.equal(ext.normalizeSessionEntry({ id: "n", updatedAt: 1792590000 }, "/x").updatedAt, 1792590000000);
 });
 
-test("fork 谱系（R3-3）：normalizeSessionEntry 透传 parentSession（双口径），清单帧带字段", () => {
-  // SessionManager.list 口径：parentSessionPath
+test("fork lineage (R3-3): normalizeSessionEntry forwards parentSession from both fields and manifest carries it", () => {
+  // SessionManager.list field: parentSessionPath
   const fromList = ext.normalizeSessionEntry(
     { id: "kid", path: "/tmp/x/kid.jsonl", cwd: "/w", parentSessionPath: "C:\\s\\parent.jsonl", messageCount: 1 },
     "/w",
   );
   assert.equal(fromList.parentSession, "C:/s/parent.jsonl");
-  // 文件头/清单行口径：parentSession
+  // Header/manifest field: parentSession
   const fromHeader = ext.normalizeSessionEntry(
     { id: "kid2", path: "/tmp/x/kid2.jsonl", cwd: "/w", parentSession: "/s/parent.jsonl", messageCount: 1 },
     "/w",
   );
   assert.equal(fromHeader.parentSession, "/s/parent.jsonl");
-  // 非 fork 会话：null，不编造
+  // Non-fork session stays null
   assert.equal(ext.normalizeSessionEntry({ id: "solo", path: "/tmp/x/s.jsonl" }, "/w").parentSession, null);
-  // 清单帧行带字段
+  // Manifest frame rows carry parentSession
   const frame = ext.buildSessionManifest({
     deviceId: "dev-1",
     sessions: [
@@ -138,11 +138,11 @@ test("fork 谱系（R3-3）：normalizeSessionEntry 透传 parentSession（双�
   assert.equal(frame.sessions.find((s) => s.id === "solo").parentSession, null);
 });
 
-test("buildSessionManifest：全量按 updatedAt 倒序，超过 200 截断，活动位只打在当前会话", () => {
+test("buildSessionManifest: sorts full list by updatedAt desc, truncates above 200, marks only activeId", () => {
   const sessions = Array.from({ length: 201 }, (_, i) => ({
     id: "s" + i,
     path: "C:/s/" + i + ".jsonl",
-    name: i === 200 ? "当前" : null,
+    name: i === 200 ? "Current" : null,
     cwd: "D:/work/app",
     firstMessage: "hello",
     messageCount: i,
@@ -171,7 +171,7 @@ test("buildSessionManifest：全量按 updatedAt 倒序，超过 200 截断，�
   assert.equal(frame.sessions[1].active, false);
   assert.equal(frame.sessions[199].id, "s1");
   assert.deepEqual(frame.removed, ["gone"]);
-  const body = "正文".repeat(400);
+  const body = "body ".repeat(200);
   const preview = ext.buildSessionManifest({
     deviceId: "dev-1",
     sessions: [{ id: "s", firstMessage: body, updatedAt: 2, messageCount: 9 }],
@@ -193,7 +193,7 @@ test("buildSessionManifest：全量按 updatedAt 倒序，超过 200 截断，�
   assert.equal(exact.sessions.length, 200);
 });
 
-test("sessionId 从文件头读取，失败时用文件名里最后一个下划线后的 id", () => {
+test("sessionId reads from file header and falls back to trailing underscore segment of filename", () => {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), "pi-sid-"));
   const file = path.join(dir, "2026-01-01T00-00-00-000Z_01a11921-ca94-71eb-acbb-d943e7096fd1.jsonl");
   fs.writeFileSync(file, '{"type":"session","id":"01a11921-ca94-71eb-acbb-d943e7096fd1","cwd":"D:\\\\work"}\n{"type":"message"}\n', "utf8");
@@ -202,7 +202,7 @@ test("sessionId 从文件头读取，失败时用文件名里最后一个下划�
   assert.equal(ext.sessionIdFromPath("C:/sessions/plain.jsonl"), "plain");
 });
 
-test("连上后 room_register 带账户和设备，第一次绑定发全量清单，换会话发增量", async () => {
+test("room_register carries account/device; first bind sends full manifest and switching sends delta", async () => {
   process.env.PI_REMOTE_DEVICE_ID = "dev-1";
   delete process.env.PI_REMOTE_ACCOUNT;
   delete process.env.PI_REMOTE_DEVICE_NAME;
@@ -214,8 +214,8 @@ test("连上后 room_register 带账户和设备，第一次绑定发全量清�
   bridge.authed = true; // sends are gated on auth_result ok; simulate an authenticated connection
   bridge.ws = fakeWs(sent);
   bridge.sessionLister = async () => [
-    { id: "B", path: "C:/B.jsonl", name: "旧名", firstMessage: "a", created: "2026-01-01T00:00:00.000Z", modified: "2026-01-02T00:00:00.000Z", messageCount: 2, size: 11, deleted: false },
-    { id: "C", path: "C:/C.jsonl", name: "新", firstMessage: "b", created: "2026-01-01T00:00:00.000Z", modified: "2026-01-03T00:00:00.000Z", messageCount: 5, sizeBytes: 22 },
+    { id: "B", path: "C:/B.jsonl", name: "Old name", firstMessage: "a", created: "2026-01-01T00:00:00.000Z", modified: "2026-01-02T00:00:00.000Z", messageCount: 2, size: 11, deleted: false },
+    { id: "C", path: "C:/C.jsonl", name: "New", firstMessage: "b", created: "2026-01-01T00:00:00.000Z", modified: "2026-01-03T00:00:00.000Z", messageCount: 5, sizeBytes: 22 },
     { id: "gone", path: "C:/gone.jsonl", modified: Date.now(), deleted: true, messageCount: 1 },
   ];
   try {
@@ -225,7 +225,7 @@ test("连上后 room_register 带账户和设备，第一次绑定发全量清�
         sessionId: "B",
         cwd: "D:\\work\\app",
         getSessionName() {
-          return "清单名";
+          return "List name";
         },
         getBranch() {
           return [];
@@ -246,7 +246,7 @@ test("连上后 room_register 带账户和设备，第一次绑定发全量清�
     assert.equal(full.deviceId, "dev-1");
     assert.deepEqual(full.sessions.map((row) => row.id), ["C", "B"]);
     assert.equal(full.sessions.find((row) => row.id === "B").active, true);
-    assert.equal(full.sessions.find((row) => row.id === "B").name, "清单名");
+    assert.equal(full.sessions.find((row) => row.id === "B").name, "List name");
     assert.equal(full.sessions.find((row) => row.id === "C").active, false);
     assert.equal(full.sessions.find((row) => row.id === "B").messageCount, 2);
     assert.equal(full.sessions.find((row) => row.id === "B").sizeBytes, 11);
@@ -260,7 +260,7 @@ test("连上后 room_register 带账户和设备，第一次绑定发全量清�
         sessionId: "C",
         cwd: "D:\\work\\app",
         getSessionName() {
-          return "新";
+          return "New";
         },
         getBranch() {
           return [];
@@ -281,7 +281,7 @@ test("连上后 room_register 带账户和设备，第一次绑定发全量清�
   }
 });
 
-test("删除发墓碑；agent_settled 60 秒内不重复上报", async () => {
+test("delete emits tombstone; agent_settled throttles activity manifest for 60s", async () => {
   process.env.PI_REMOTE_DEVICE_ID = "dev-1";
   const sent = [];
   const bridge = new ext.Bridge();
@@ -317,7 +317,7 @@ test("删除发墓碑；agent_settled 60 秒内不重复上报", async () => {
   }
 });
 
-test("resend_snapshot 立刻重推当前房间快照，房间不符则忽略", () => {
+test("resend_snapshot immediately pushes current room snapshot and ignores other rooms", () => {
   const sent = [];
   const bridge = new ext.Bridge();
   bridge.roomId = "room-1";
@@ -336,7 +336,7 @@ test("resend_snapshot 立刻重推当前房间快照，房间不符则忽略", (
   assert.equal(sent[0].type, "snapshot");
   assert.equal(sent[0].room, "room-1");
   assert.equal(sent[0].messages.length, 1);
-  // P1 §6：同一时刻补一份远程待发状态，relay 重启/缓存丢失后新观众也能恢复
+  // P1 §6: also emit remote_queue_state so new viewers recover after relay restart/cache miss
   assert.equal(sent[1].type, "event");
   assert.equal(sent[1].event.type, "remote_queue_state");
   assert.deepEqual(sent[1].event.items, []);
@@ -344,7 +344,7 @@ test("resend_snapshot 立刻重推当前房间快照，房间不符则忽略", (
   assert.equal(sent.length, 2);
 });
 
-test("没有 deviceId 的 room_register 不带 deviceId，account 仍是 admin", () => {
+test("room_register without deviceId omits deviceId and defaults account to admin", () => {
   delete process.env.PI_REMOTE_DEVICE_ID;
   delete process.env.PI_REMOTE_ACCOUNT;
   const bridge = new ext.Bridge();
@@ -361,11 +361,11 @@ test("没有 deviceId 的 room_register 不带 deviceId，account 仍是 admin",
   const mac = bridge.roomPayload();
   assert.equal(mac.platform, "macos");
   assert.equal(mac.deviceName, "Mac");
-  assert.equal(mac.label, "Pi-Remote", "没有会话名时用目录名，设备标签（PI_REMOTE_LABEL）不进房间 label");
-  assert.equal(mac.sessionName, null, "未命名会话单列 sessionName: null");
+  assert.equal(mac.label, "Pi-Remote", "uses directory name when unnamed; PI_REMOTE_LABEL never enters room label");
+  assert.equal(mac.sessionName, null, "unnamed session explicitly sets sessionName: null");
 });
 
-test("状态文件到期后即使还在磁盘上也会断开", async () => {
+test("expired attach state file disconnects even while still on disk", async () => {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), "pi-expire-"));
   const file = path.join(dir, "remote-attach.json");
   process.env.PI_REMOTE_ATTACH_FILE = file;
@@ -384,8 +384,7 @@ test("状态文件到期后即使还在磁盘上也会断开", async () => {
     bridge.armAttachWatch();
     bridge.evaluateGate("start");
     assert.equal(connects, 1);
-    // 截止线 6.5s（R2-6 放宽 + 2026-10-22）：原 4s 短于产品 5s 兜底轮询周期，
-    // 到期断开靠轮询发现时必然偶发超时——已裁决为纯时序 flake，只放宽时限，断言语义不变。
+    // Deadline 6.5s (widened past the 5s fallback polling interval to avoid timing flakes).
     const deadline = expiresAt + 6500;
     while (bridge.connected && Date.now() < deadline) {
       await new Promise((resolve) => setTimeout(resolve, 20));
@@ -401,7 +400,7 @@ test("状态文件到期后即使还在磁盘上也会断开", async () => {
   }
 });
 
-test("握手完成时窗口已关则不发出认证", async () => {
+test("does not send auth if attach window closes before handshake finishes", async () => {
   const orig = globalThis.WebSocket;
   let openGate = true;
   const sent = [];
@@ -435,7 +434,7 @@ test("握手完成时窗口已关则不发出认证", async () => {
   }
 });
 
-test("窗口关闭时断开且不再重连；窗口打开才连接", () => {
+test("disconnects and stops reconnecting when gate closes; connects when gate opens", () => {
   const bridge = new ext.Bridge();
   let connects = 0;
   bridge.connect = () => {
@@ -469,7 +468,7 @@ test("窗口关闭时断开且不再重连；窗口打开才连接", () => {
   assert.equal(bridge.reconnectTimer, null);
 });
 
-test("状态文件出现后才连接，删除后立刻断开", async () => {
+test("connects only after attach file appears and disconnects immediately on unlink", async () => {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), "pi-gate-"));
   const file = path.join(dir, "remote-attach.json");
   process.env.PI_REMOTE_ATTACH_FILE = file;
@@ -491,7 +490,7 @@ test("状态文件出现后才连接，删除后立刻断开", async () => {
     bridge.evaluateGate("start");
     assert.equal(connects, 0);
     fs.writeFileSync(file, JSON.stringify({ deviceId: "dev-1", accountId: "admin", expiresAt: Date.now() + 60_000 }));
-    // fs.watch 在 macOS 负载高时偶发晚于 2s：窗口放宽到 6s，避免把环境抖动当成回归
+    // fs.watch on loaded macOS can occasionally lag past 2s; keep 6s window to avoid flaky failures
     const opened = Date.now() + 6000;
     while (connects < 1 && Date.now() < opened) {
       await new Promise((resolve) => setTimeout(resolve, 50));
@@ -512,7 +511,7 @@ test("状态文件出现后才连接，删除后立刻断开", async () => {
   }
 });
 
-test("buildSessionManifest：活动会话不在最新 200 条里时，截断也要把它保住", () => {
+test("buildSessionManifest preserves active session even when older than top 200", () => {
   const sessions = Array.from({ length: 201 }, (_, i) => ({
     id: "s" + i,
     cwd: "D:/work/app",
@@ -521,7 +520,7 @@ test("buildSessionManifest：活动会话不在最新 200 条里时，截断也�
     createdAt: 1,
     updatedAt: i + 1,
   }));
-  // s0 是最旧的（updatedAt=1），正常会被 200 条截断切掉；它是当前会话，必须在
+  // s0 is oldest (updatedAt=1) and would normally be truncated past 200; activeId must retain it
   const frame = ext.buildSessionManifest({
     deviceId: "dev-1",
     sessions,
@@ -532,12 +531,12 @@ test("buildSessionManifest：活动会话不在最新 200 条里时，截断也�
   });
   assert.equal(frame.truncated, true);
   assert.equal(frame.sessions.length, 200);
-  assert.equal(frame.sessions.filter((row) => row.id === "s0").length, 1, "活动会话不能被截断切掉");
+  assert.equal(frame.sessions.filter((row) => row.id === "s0").length, 1, "active session must not be truncated");
   assert.equal(frame.sessions.find((row) => row.id === "s0").active, true);
-  assert.equal(frame.sessions[0].id, "s200", "倒序不被破坏");
+  assert.equal(frame.sessions[0].id, "s200", "descending order preserved");
 });
 
-test("redactDeep：accessKey / signingKey / passphrase 一样打码，计数类设置不受影响", () => {
+test("redactDeep masks accessKey / signingKey / passphrase without touching numeric limits", () => {
   const out = ext.redactDeep({
     accessKey: "ak-1",
     accessKeyId: "akid-2",
@@ -557,23 +556,23 @@ test("redactDeep：accessKey / signingKey / passphrase 一样打码，计数类�
   assert.equal(out.nested.reserveTokens, 7);
 });
 
-test("syntheticSession：查不到的非活动会话不再造假行；活动会话仍从实时状态生成", () => {
+test("syntheticSession returns null for unknown inactive sessions and builds row for active session", () => {
   process.env.PI_REMOTE_DEVICE_ID = "dev-1";
   delete process.env.PI_REMOTE_PROJECTS;
   const bridge = new ext.Bridge();
   bridge.roomId = "live";
   bridge.cwd = "D:\\work\\app";
-  bridge.sessionName = "现在";
+  bridge.sessionName = "Current";
   bridge.ctx = { sessionManager: { getSessionFile: () => "D:\\work\\live.jsonl", getBranch: () => [] } };
   silence(bridge);
-  assert.equal(bridge.syntheticSession("unknown"), null, "白名单外/已删的会话不能造 messageCount:0 的假行");
+  assert.equal(bridge.syntheticSession("unknown"), null, "must not fabricate messageCount:0 row for missing/deleted session");
   const live = bridge.syntheticSession("live");
   assert.equal(live.id, "live");
-  assert.equal(live.name, "现在");
+  assert.equal(live.name, "Current");
   assert.equal(live.path, "D:/work/live.jsonl");
 });
 
-test("bashCwdAllowed：只放行会话目录 / 已登记项目（含子目录），别的一律拒绝", () => {
+test("bashCwdAllowed permits only session cwd / registered projects (and subdirectories)", () => {
   process.env.PI_REMOTE_DEVICE_ID = "dev-1";
   process.env.PI_REMOTE_PROJECTS = "D:\\work\\other";
   const bridge = new ext.Bridge();
@@ -581,25 +580,25 @@ test("bashCwdAllowed：只放行会话目录 / 已登记项目（含子目录）
   bridge.cwd = "D:\\work\\app";
   silence(bridge);
   assert.equal(bridge.bashCwdAllowed("D:\\work\\app"), true);
-  assert.equal(bridge.bashCwdAllowed("d:/work/app/"), true, "大小写与末尾斜杠不计");
-  assert.equal(bridge.bashCwdAllowed("D:\\work\\app\\src"), true, "子目录允许");
+  assert.equal(bridge.bashCwdAllowed("d:/work/app/"), true, "case and trailing slash ignored");
+  assert.equal(bridge.bashCwdAllowed("D:\\work\\app\\src"), true, "subdirectory allowed");
   assert.equal(bridge.bashCwdAllowed("D:\\work\\other"), true);
   assert.equal(bridge.bashCwdAllowed("D:\\work\\elsewhere"), false);
-  assert.equal(bridge.bashCwdAllowed("D:\\work\\application"), false, "前缀相同的兄弟目录不算子目录");
+  assert.equal(bridge.bashCwdAllowed("D:\\work\\application"), false, "same-prefix sibling is not a subdirectory");
   assert.equal(bridge.bashCwdAllowed(""), false);
 
   process.env.PI_REMOTE_PROJECTS = "/srv/Other";
   bridge.platform = "linux";
   bridge.cwd = "/srv/App";
   assert.equal(bridge.bashCwdAllowed("/srv/App/src"), true);
-  assert.equal(bridge.bashCwdAllowed("/srv/app"), false, "Linux 区分大小写");
+  assert.equal(bridge.bashCwdAllowed("/srv/app"), false, "Linux is case-sensitive");
   assert.equal(bridge.bashCwdAllowed("/srv/Other/"), true);
   bridge.platform = "darwin";
-  assert.equal(bridge.bashCwdAllowed("/srv/app/src"), true, "macOS 不分大小写");
+  assert.equal(bridge.bashCwdAllowed("/srv/app/src"), true, "macOS is case-insensitive");
   delete process.env.PI_REMOTE_PROJECTS;
 });
 
-test("bashCwdAllowed：本机 POSIX 上按真实路径比，项目里指向外面的符号链接不能当跳板", { skip: process.platform === "win32" }, () => {
+test("bashCwdAllowed compares real paths on POSIX so outward symlinks cannot escape", { skip: process.platform === "win32" }, () => {
   const root = fs.realpathSync.native(fs.mkdtempSync(path.join(os.tmpdir(), "pi-bashcwd-")));
   const project = path.join(root, "project");
   const outside = path.join(root, "outside");
@@ -611,12 +610,12 @@ test("bashCwdAllowed：本机 POSIX 上按真实路径比，项目里指向外�
   const bridge = new ext.Bridge();
   bridge.cwd = project;
   silence(bridge);
-  assert.equal(bridge.bashCwdAllowed(path.join(project, "escape")), false, "链接指向项目外");
-  assert.equal(bridge.bashCwdAllowed(path.join(root, "alias")), true, "链接指回项目本身");
+  assert.equal(bridge.bashCwdAllowed(path.join(project, "escape")), false, "symlink points outside project");
+  assert.equal(bridge.bashCwdAllowed(path.join(root, "alias")), true, "symlink resolves back into project");
   assert.equal(bridge.bashCwdAllowed(project), true);
 });
 
-test("jailSessionPath：盘符/目录大小写不同不算越界，真越界仍拒绝", () => {
+test("jailSessionPath accepts drive-letter/case variation and rejects out-of-bounds paths", () => {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), "pi-jail-"));
   const file = path.join(dir, "2026-01-01T00-00-00-000Z_abc.jsonl");
   fs.writeFileSync(file, "{}\n", "utf8");
@@ -625,12 +624,12 @@ test("jailSessionPath：盘符/目录大小写不同不算越界，真越界仍�
   assert.equal(bridge.jailSessionPath(file), file);
   if (process.platform === "win32") {
     const lower = file.charAt(0).toLowerCase() + file.slice(1);
-    assert.equal(bridge.jailSessionPath(lower), lower, "盘符小写是同一路径");
+    assert.equal(bridge.jailSessionPath(lower), lower, "lowercase drive letter resolves to same path");
   }
-  assert.throws(() => bridge.jailSessionPath(path.join(os.tmpdir(), "nope.jsonl")), /越界|不存在/);
+  assert.throws(() => bridge.jailSessionPath(path.join(os.tmpdir(), "nope.jsonl")), /out of bounds|not found/);
 });
 
-/** 假全局 WebSocket：记下每条 socket 发出的帧，构造后下一拍触发 onopen */
+/** Fake global WebSocket that records outgoing frames and fires onopen on next microtask */
 function fakeSocketClass(sockets) {
   return class {
     constructor() {
@@ -664,7 +663,7 @@ async function livenessBridge(sockets) {
   return { bridge, ws };
 }
 
-test("扩展存活检测：定时器晚到 30s 以上 = 刚睡醒，丢掉旧连接（先摘回调）立刻重连", async () => {
+test("extension liveness: timer delayed >30s implies sleep wake, drops old socket and reconnects immediately", async () => {
   const origWS = globalThis.WebSocket;
   const realNow = Date.now;
   const sockets = [];
@@ -678,10 +677,10 @@ test("扩展存活检测：定时器晚到 30s 以上 = 刚睡醒，丢掉旧连
     assert.equal(bridge.checkLiveness(), "ok");
     now += 45_000;
     assert.equal(bridge.checkLiveness(), "wake");
-    assert.equal(ws.closed, 1, "旧连接关掉");
-    assert.equal(ws.onmessage, null, "旧 socket 的回调摘掉，迟到的帧和 close 不会再进来");
+    assert.equal(ws.closed, 1, "old connection closed");
+    assert.equal(ws.onmessage, null, "detaches old socket callbacks so late frames/close are ignored");
     assert.equal(ws.onclose, null);
-    assert.equal(sockets.length, 2, "不等退避，立刻另起一条");
+    assert.equal(sockets.length, 2, "reconnects immediately without waiting for backoff");
     await new Promise((resolve) => setTimeout(resolve, 0));
     assert.equal(bridge.ws, sockets[1]);
     assert.equal(bridge.connected, true);
@@ -694,7 +693,7 @@ test("扩展存活检测：定时器晚到 30s 以上 = 刚睡醒，丢掉旧连
   }
 });
 
-test("扩展存活检测：空闲 60s 没收到 relay 帧就发 sync 探活，有回音算活着，20s 没回音就重连；未确认房间/忙时不探", async () => {
+test("extension liveness: sends sync probe after 60s idle, reconnects if no reply in 20s; skips when unconfirmed/busy", async () => {
   const origWS = globalThis.WebSocket;
   const realNow = Date.now;
   const sockets = [];
@@ -709,26 +708,26 @@ test("扩展存活检测：空闲 60s 没收到 relay 帧就发 sync 探活，�
   try {
     bridge.lastTick = now;
     bridge.roomId = "r1";
-    for (let i = 0; i < 7; i++) assert.equal(tick(10_000), "ok", "relay 还没确认这个房间归本连接：sync 不会回包，不能拿来探");
+    for (let i = 0; i < 7; i++) assert.equal(tick(10_000), "ok", "must not probe before relay confirms room ownership");
 
     ws.deliver({ type: "room_registered", room: "r1", msgCount: 0 });
     assert.equal(bridge.confirmedRoom, "r1");
     bridge.busy = true;
-    for (let i = 0; i < 7; i++) assert.equal(tick(10_000), "ok", "忙时不探");
+    for (let i = 0; i < 7; i++) assert.equal(tick(10_000), "ok", "must not probe while busy");
     bridge.busy = false;
-    assert.equal(tick(10_000), "probe", "一空闲就补探：上次收到 relay 的帧已经是 80s 前");
+    assert.equal(tick(10_000), "probe", "probes once idle past 60s since last relay frame");
     assert.deepEqual(ws.sent[ws.sent.length - 1], { type: "sync", room: "r1" });
     assert.equal(tick(10_000), "probing");
     ws.deliver({ type: "room_registered", room: "r1", msgCount: 0 });
-    assert.equal(tick(10_000), "ok", "有回音就算活着");
+    assert.equal(tick(10_000), "ok", "reply confirms connection is alive");
 
     for (let i = 0; i < 4; i++) assert.equal(tick(10_000), "ok");
-    assert.equal(tick(10_000), "probe", "又空闲满 60s，再探一次");
+    assert.equal(tick(10_000), "probe", "probes again after another 60s idle");
     assert.equal(tick(10_000), "probing");
     assert.equal(tick(10_000), "dead");
     assert.equal(ws.closed, 1);
-    assert.equal(sockets.length, 2, "判死后立刻重连");
-    assert.equal(bridge.confirmedRoom, null, "新连接要重新确认房间");
+    assert.equal(sockets.length, 2, "reconnects immediately once declared dead");
+    assert.equal(bridge.confirmedRoom, null, "new connection must re-confirm room");
   } finally {
     Date.now = realNow;
     globalThis.WebSocket = origWS;
@@ -737,7 +736,7 @@ test("扩展存活检测：空闲 60s 没收到 relay 帧就发 sync 探活，�
   }
 });
 
-test("扩展存活检测：没连上时不判；旧 relay 没声明 sync.v3 时只做睡醒检测，不发探活", async () => {
+test("extension liveness: idle when disconnected; legacy relay without sync.v3 only runs wake check", async () => {
   const origWS = globalThis.WebSocket;
   const realNow = Date.now;
   const sockets = [];
@@ -748,7 +747,7 @@ test("扩展存活检测：没连上时不判；旧 relay 没声明 sync.v3 时�
   try {
     bridge.lastTick = now;
     now += 120_000;
-    assert.equal(bridge.checkLiveness(), "idle", "没有连接");
+    assert.equal(bridge.checkLiveness(), "idle", "no active connection");
     bridge.gateOpen = () => true;
     bridge.connect();
     await new Promise((resolve) => setTimeout(resolve, 0));
@@ -759,7 +758,7 @@ test("扩展存活检测：没连上时不判；旧 relay 没声明 sync.v3 时�
     bridge.lastTick = now;
     for (let i = 0; i < 12; i++) {
       now += 10_000;
-      assert.equal(bridge.checkLiveness(), "ok", "旧 relay（没声明 sync.v3）不发 sync");
+      assert.equal(bridge.checkLiveness(), "ok", "legacy relay without sync.v3 must not send sync");
     }
     assert.equal(ws.sent.some((f) => f.type === "sync"), false);
   } finally {
@@ -770,7 +769,7 @@ test("扩展存活检测：没连上时不判；旧 relay 没声明 sync.v3 时�
   }
 });
 
-test("退避只在认证成功后重置：onopen 与窗口轮询不清零；未回 auth 就断开按退避翻倍", async () => {
+test("backoff resets only after auth succeeds: onopen and gate poll leave it intact; early close doubles", async () => {
   const origWS = globalThis.WebSocket;
   const origAttach = process.env.PI_REMOTE_ATTACH_FILE;
   const sockets = [];
@@ -783,23 +782,23 @@ test("退避只在认证成功后重置：onopen 与窗口轮询不清零；未�
     bridge.connect();
     await new Promise((resolve) => setTimeout(resolve, 0));
     assert.equal(sockets.length, 1);
-    assert.equal(bridge.backoff, 16000, "onopen 时还没认证，不能先把退避清零");
+    assert.equal(bridge.backoff, 16000, "onopen is not authenticated yet; must not reset backoff");
     assert.equal(bridge.connected, true);
 
-    // 对端握手成功后立刻断开，且从未回 auth_result：模拟报告里的“握手成功即断开”
+    // Peer closes right after handshake without returning auth_result
     assert.equal(typeof sockets[0].onclose, "function");
     sockets[0].onclose();
     assert.equal(bridge.connected, false);
-    assert.equal(bridge.backoff, 20000, "按 16s 等待后翻倍到 20s 上限，而不是回到 1s");
+    assert.equal(bridge.backoff, 20000, "doubles from 16s to 20s cap instead of resetting to 1s");
     const timer = bridge.reconnectTimer;
-    assert.ok(timer, "已安排退避重连");
+    assert.ok(timer, "reconnect timer scheduled");
 
-    // 5 秒窗口轮询不能把等待中的退避清掉重来
+    // 5s gate poll must not clear or reset pending backoff
     bridge.evaluateGate("expiry");
     assert.equal(bridge.reconnectTimer, timer);
     assert.equal(bridge.backoff, 20000);
 
-    // 认证成功后才清零
+    // Resets only after auth_result ok
     clearTimeout(bridge.reconnectTimer);
     bridge.reconnectTimer = null;
     bridge.connect();

@@ -3,20 +3,20 @@ import { cn } from "@/lib/utils"
 import { STREAM_INSET, STREAM_LINE_GAP, STREAM_TEXT } from "./styles"
 
 export interface ToolLineProps extends Omit<ComponentPropsWithoutRef<"div">, "children"> {
-  /** 动词："Read"、"Explored"、"Grep"、"Processed"、进行中的 "Exploring" */
+  /** Verb: "Read", "Explored", "Grep", "Processed", or in-progress "Exploring" */
   verb: ReactNode
-  /** 宾语："app.js L1-92"、"1 file, 1 search"、"screen recording" */
+  /** Object: "app.js L1-92", "1 file, 1 search", "screen recording" */
   detail?: ReactNode
   /**
-   * default：动词深（--cw-text-2）+ 宾语浅（--cw-text-3）（#8 #10 #28）；
-   * reverse：动词浅 + 宾语深（只在 #6 渲染样机的 "Grep streaming + tool-call interleave"）。
+   * default: darker verb (--cw-text-2) + lighter object (--cw-text-3) (#8 #10 #28);
+   * reverse: lighter verb + darker object (only #6 mockup "Grep streaming + tool-call interleave").
    */
   tone?: "default" | "reverse"
-  /** 进行中（#28 "Exploring"）。帧里没有动效证据，只加 data-state/aria-busy，不画动画。 */
+  /** In-progress (#28 "Exploring"). No motion evidence in frames; sets data-state/aria-busy only, no animation. */
   running?: boolean
 }
 
-/** 轻工具行：一行两档灰，无图标无框（run-brief ⑥：light = one gray line）。 */
+/** Lightweight tool line: one line in two shades of gray, no icon or border (run-brief #6: light = one gray line). */
 export function ToolLine({ verb, detail, tone = "default", running, className, ...rest }: ToolLineProps) {
   const strong = "text-(--cw-text-2)"
   const muted = "text-(--cw-text-3)"

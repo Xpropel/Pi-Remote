@@ -6,10 +6,10 @@ import { DialogStage } from "./_frame"
 export const piScreen: PiScreenMeta = {
   id: "dialog-inspect",
   area: "c",
-  title: "检视本机信息（G18，开发屏）",
+  title: "Inspect host info (G18, dev)",
   themes: ["light", "dark"],
-  states: ["扩展 flags（多一行说明）", "加载中", "读取失败 · 重试"],
-  notes: "P5 c 线新做，版式推断（design §2 H：分类页签 + JSON，560；入口在命令面板「检视本机信息」）。这一屏选的是「Provider 认证」，内容是 mock。不进 80 张对图。",
+  states: ["Extension flags (extra description line)", "Loading", "Load failed · Retry"],
+  notes: "Added in P5 track c; layout inferred (design §2 H: category tabs + JSON, 560; opened from command palette \"Inspect host info\"). Shows mocked \"Provider auth\" tab. Excluded from 80 screenshot diffs.",
 }
 
 const AUTH = {

@@ -8,44 +8,45 @@ import { useComposerEnter } from "@/pi/headless/useComposerEnter"
 import { cn } from "@/lib/utils"
 import { PiCMenu } from "./PiCMenu"
 import { inputText, SEND_MUTED_STILL, TOUCH_44, type CVariant } from "./styles"
+import { t, tpl } from "../../../i18n/index.ts"
 
-/** 空状态 composer 里能打开的菜单 */
+/** Menus that can be opened in the empty-state composer */
 export type PiEmptyMenu = "device" | "folder" | "plus" | "model"
 
 export interface PiEmptyComposerProps extends Omit<ComponentProps<"div">, "children"> {
   variant: CVariant
-  /** 设备段：名称 + platform（darwin → 笔记本、win32 → 显示器、linux → 服务器）；null = 只有一台设备，不出现设备段 */
+  /** Device segment: name + platform (darwin → laptop, win32 → monitor, linux → server); null = single device, omit segment */
   device?: { name: string; platform: string; offline?: boolean } | null
-  /** 目录段：目录名；null = 还没选目录（"选择目录 ∨"，发送不可点） */
+  /** Folder segment: folder name; null = not chosen yet ("Select folder ∨", send disabled) */
   folder?: string | null
-  /** 哪个选择器呈打开态（静态态：只认 device / folder，menu 垂在它下面；可交互：受控的打开菜单，配 onOpenChange） */
+  /** Which selector appears open (static: device / folder only, menu drops below; interactive: controlled open menu with onOpenChange) */
   open?: PiEmptyMenu | null
-  /** 新会话将用的模型（默认显示设备默认模型，支持在新会话页点击选择目标模型，发送创建新房间后生效） */
+  /** Model for the new session (defaults to device default; clickable on new-session page, takes effect once room is created on send) */
   model: { name: string; thinking: string }
-  /** 模型名下面的一句说明 */
+  /** One-line note below the model name */
   modelNote?: string
   draft?: string
   placeholder?: string
-  /** 框下内容（建议 pill；或启动中 / 失败的说明） */
+  /** Content below the box (suggestion pills; or starting / error notice) */
   below?: ReactNode
-  /** 静态态：打开中的选择器下方垂下的菜单（桌面：PiFolderPicker / PiDeviceMenu），绝对定位、不占高度 */
+  /** Static: menu hanging below the open selector (desktop: PiFolderPicker / PiDeviceMenu), absolutely positioned without taking height */
   menu?: ReactNode
-  /* ---------- P4 可交互（静态态不读） ---------- */
-  /** true = 静态态；不传时取 PiStaticContext */
+  /* ---------- P4 interactive (ignored in static mode) ---------- */
+  /** true = static mode; defaults to PiStaticContext */
   static?: boolean
   onDraftChange?: (draft: string) => void
-  /** 发送第一条（发送时才启动 pi，待用户确认 12）：桌面 Enter（⇧Enter 换行）、点黑圆钮；手机只靠黑圆钮 */
+  /** Send first message (starts pi only on send, pending confirmation 12): desktop Enter (Shift+Enter newline) or black circle button; phone uses button only */
   onSend?: () => void
-  /** 打开 / 关掉某个菜单（不给时自己记） */
+  /** Open / close a menu (manages own state if omitted) */
   onOpenChange?: (open: PiEmptyMenu | null) => void
-  /** 桌面锚定菜单的内容（PiDeviceMenu、PiFolderPicker、PiAttachMenu、PiModelMenu）；手机由容器开 sheet，只回调 onOpenChange */
+  /** Desktop anchored menu content (PiDeviceMenu, PiFolderPicker, PiAttachMenu, PiModelMenu); phone opens sheet in container via onOpenChange */
   deviceMenu?: ReactNode
   folderMenu?: ReactNode
   plusMenu?: ReactNode
   modelMenu?: ReactNode
-  /** 菜单由容器开底部 sheet（默认 = 手机） */
+  /** Menu opens in a bottom sheet owned by container (default = phone) */
   menusAsSheet?: boolean
-  /** 第一条已发出、正在启动 pi：黑圆钮换成转圈，不能再点 */
+  /** First message sent, starting pi: swap black circle button to spinner and disable */
   sending?: boolean
 }
 
@@ -55,31 +56,31 @@ function platformIcon(platform: string) {
   return <Laptop />
 }
 
-/** 新会话的第一条只能是文字任务：这里没有斜杠 / @ 菜单（会话起来后的追问框才有），占位不提它们 */
-export const EMPTY_PLACEHOLDER = "要 pi 做什么？"
+/** First message of a new session can only be plain text: no slash / @ menu here (available after session starts in follow-up composer) */
+export const EMPTY_PLACEHOLDER = t("What should pi do?")
 
-/** 新会话空白页快捷建议提示词（Suggested Prompts） */
+/** Quick suggested prompts on the blank new-session page */
 const SUGGESTED_PROMPTS = [
-  "检查当前工作区改动",
-  "总结最近提交",
-  "跑一次测试并定位失败",
-  "梳理当前项目目录结构",
+  t("Review current workspace changes"),
+  t("Summarize recent commits"),
+  t("Run tests and diagnose failures"),
+  t("Map out the project structure"),
 ] as const
 
-/** 拿不到设备默认模型的名字时写这个 */
-export const EMPTY_MODEL_FALLBACK = "设备默认模型"
+/** Fallback when device default model name is unavailable */
+export const EMPTY_MODEL_FALLBACK = t("Device default model")
 export const EMPTY_MODEL_NOTE = ""
 
-/** 框下沿和往下开的菜单之间的间距（同 follow-up composer 上方浮层的 8） */
+/** Gap between box bottom edge and downward-opening menu (same 8px as follow-up composer upward popover) */
 const MENU_GAP = 8
 
 /**
- * 空状态 composer（design §1.6，empty-state-composer、full-window-empty-state#6–#8）：
- * 框上是选择器（文字 + ∨，不画框，段间只有空隙），中间是大输入框（圆角 10、最少 98 高），框内底行 + / 模型 …… 黑圆钮，框下建议 pill。
- * 先选目录、写第一条，发送时才启动 pi（待用户确认 12）。
- * compose from kit: TextSelector, RoundIconButton；参照 kit Composer(empty)（它的圆钮没有 send-muted 态，所以不直接用）。
- * P4 可交互：真输入框（data-cw-id="pi-new-input"，手机 16px、Enter 换行），设备 / 目录 / + 在桌面是锚定菜单（PiCMenu），
- * 手机由容器开 sheet；输入框在 data-slot="pi-empty-composer" 里（外壳的 Esc 分层据此认 composer 焦点）。
+ * Empty-state composer (design §1.6, empty-state-composer, full-window-empty-state#6-#8):
+ * selectors above box (text + ∨, borderless, spaced), large input in middle (radius 10, min height 98), footer row + / model ... black circle button, suggestion pills below.
+ * Pick folder and write first message first; pi starts only on send (pending confirmation 12).
+ * Composed from kit: TextSelector, RoundIconButton; mirrors kit Composer(empty) (its circle button lacks send-muted, so not used directly).
+ * P4 interactive: real textarea (data-cw-id="pi-new-input", 16px on phone, Enter inserts newline); device / folder / + use anchored PiCMenu on desktop,
+ * container sheet on phone; input sits inside data-slot="pi-empty-composer" (shell Esc layering uses this to recognize composer focus).
  */
 export function PiEmptyComposer({
   variant,
@@ -118,7 +119,7 @@ export function PiEmptyComposer({
   const inputRef = useRef<HTMLTextAreaElement>(null)
   const boxRef = useRef<HTMLDivElement>(null)
 
-  // 输入区随内容长高（最高 132 / 200，超出框内滚动）
+  // Auto-grow input with content (max 132 / 200, then scroll inside box)
   useLayoutEffect(() => {
     const el = inputRef.current
     if (isStatic || !el) return
@@ -126,8 +127,8 @@ export function PiEmptyComposer({
     el.style.height = `${el.scrollHeight}px`
   }, [isStatic, value])
 
-  // 框内底行的 + / 模型菜单往下开，落在框下沿以下 MENU_GAP，不盖住正在写的字：
-  // Radix 从触发钮量 sideOffset，所以要加上触发钮下沿到框下沿的距离，打开时量
+  // Footer + / model menus open downward at MENU_GAP below the box bottom edge so they do not cover text being typed:
+  // Radix measures sideOffset from the trigger bottom, so add trigger-bottom to box-bottom distance on open
   const [triggerRise, setTriggerRise] = useState(0)
   const bottomMenuKind = !isStatic && !sheetMenus && (current === "plus" || current === "model") ? current : null
   useLayoutEffect(() => {
@@ -146,7 +147,7 @@ export function PiEmptyComposer({
         {menu}
       </div>
     ) : null
-  /** 可交互：桌面包一层锚定菜单；手机（sheet）点一下只回调 */
+  /** Interactive: wrap in anchored menu on desktop; on phone (sheet) tap only invokes callback */
   const withMenu = (which: PiEmptyMenu, trigger: ReactElement, content: ReactNode, side: "top" | "bottom", align: "start" | "end", sideOffset = 6) =>
     isStatic || sheetMenus || content == null ? (
       trigger
@@ -158,7 +159,7 @@ export function PiEmptyComposer({
   const sheetClick = (which: PiEmptyMenu, content: ReactNode) =>
     isStatic || (!sheetMenus && content != null) ? undefined : () => setOpen(current === which ? null : which)
 
-  // 发送键偏好（Enter / Ctrl+Enter）与设置页 v2 同一决策；手机 Enter 仍换行。
+  // Send-key preference (Enter / Ctrl+Enter) shares settings v2 decision; phone Enter still inserts newline.
   const onKeyDown = useComposerEnter({
     value,
     setValue: (next) => (onDraftChange ? onDraftChange(next) : setInnerDraft(next)),
@@ -177,7 +178,7 @@ export function PiEmptyComposer({
               <TextSelector
                 data-cw-id="pi-new-device"
                 icon={platformIcon(device.platform)}
-                label={device.offline ? `${device.name} · 未连接` : device.name}
+                label={device.offline ? tpl`${device.name} · Disconnected` : device.name}
                 size={selectorSize}
                 open={isStatic ? open === "device" : current === "device"}
                 aria-haspopup={!isStatic && sheetMenus ? "dialog" : undefined}
@@ -197,7 +198,7 @@ export function PiEmptyComposer({
             <TextSelector
               data-cw-id="pi-new-folder"
               icon={<Folder />}
-              label={folder ?? "选择目录"}
+              label={folder ?? t("Select directory")}
               size={selectorSize}
               open={isStatic ? open === "folder" : current === "folder"}
               aria-haspopup={!isStatic && sheetMenus ? "dialog" : undefined}
@@ -259,7 +260,7 @@ export function PiEmptyComposer({
             <RoundIconButton
               variant="plus"
               data-cw-id="pi-new-plus"
-              aria-label="添加图片、文件或命令"
+              aria-label={t("Add an image, file, or command")}
               aria-haspopup={!isStatic && sheetMenus ? "dialog" : "menu"}
               size={phone ? 32 : "md"}
               className={cn(phone && TOUCH_44, phone && "[&>svg]:size-[18px]")}
@@ -279,7 +280,7 @@ export function PiEmptyComposer({
                 label={modelLabel}
                 size={selectorSize}
                 open={current === "model"}
-                aria-label={`选择新会话模型：${modelLabel}`}
+                aria-label={tpl`Select model for new session: ${modelLabel}`}
                 aria-haspopup={sheetMenus ? "dialog" : "menu"}
                 className={cn("min-w-0", phone && TOUCH_44)}
                 onClick={sheetClick("model", modelMenu)}
@@ -292,7 +293,7 @@ export function PiEmptyComposer({
           ) : (
             <div data-cw-id="pi-new-model" data-slot="pi-new-model" className="flex min-w-0 flex-col leading-(--cw-leading-tight)">
               <span className={cn("truncate text-(--cw-text-2)", phone ? "text-(length:--cw-text-base)" : "text-(length:--cw-text-md)")}>
-                <span className="sr-only">新会话使用的模型：</span>
+                <span className="sr-only">{t("Model for new sessions:")}</span>
                 {modelLabel}
               </span>
               {modelNote ? <span className={cn("truncate text-(--cw-text-3)", phone ? "text-(length:--cw-text-sm)" : "text-(length:--cw-text-xs)")}>{modelNote}</span> : null}
@@ -301,10 +302,10 @@ export function PiEmptyComposer({
           <RoundIconButton
             variant={canSend || sending ? "send" : "send-muted"}
             data-cw-id={sending ? "pi-new-sending" : canSend ? "pi-new-send" : "pi-new-send-muted"}
-            aria-label={sending ? "正在启动 pi" : canSend ? "发送" : "发送（不可用）"}
+            aria-label={sending ? t("Starting pi") : canSend ? t("Send") : t("Send (unavailable)")}
             aria-disabled={!canSend || undefined}
             size={phone ? 40 : "md"}
-            icon={sending ? <PiSpinner size={phone ? 16 : 12} strokeWidth={phone ? 2 : 1.75} label="正在启动 pi" className="text-(--cw-primary-fg)" /> : undefined}
+            icon={sending ? <PiSpinner size={phone ? 16 : 12} strokeWidth={phone ? 2 : 1.75} label={t("Starting pi")} className="text-(--cw-primary-fg)" /> : undefined}
             className={cn(
               "ml-auto",
               !canSend && !sending && SEND_MUTED_STILL,

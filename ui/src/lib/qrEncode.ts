@@ -1,5 +1,5 @@
 /**
- * Pure TypeScript QR code encoder for Web & Mobile App UI ("添加控制设备" QR share modal).
+ * Pure TypeScript QR code encoder for Web & Mobile App UI ("Add controller device" QR share modal).
  * Uses vendored MIT qrcode-generator 1.4.4 (`qrEncodeCore.js`) with UTF-8 byte encoding,
  * zero external network calls, and pure named SVG colors ("white"/"black") so dark/light
  * themes never reduce scanner contrast and no hex color literals enter TSX.

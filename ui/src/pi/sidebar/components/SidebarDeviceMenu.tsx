@@ -1,8 +1,9 @@
 import { useEffect, useRef, useState } from "react"
 import { CheckIcon, ChevronDownIcon, MonitorIcon, PlusIcon } from "./icons"
 import type { PiSidebarActions, PiSidebarData } from "../types"
+import { t, tpl } from "../../../i18n/index.ts"
 
-/** P11-SIDE-02/03：设备选择器收起行（32px）+ 展开菜单（30px 行、与收起行同宽、下 4px 锚定）。 */
+/** P11-SIDE-02/03: collapsed device picker row (32px) + dropdown menu (30px rows, matched width, anchored 4px below). */
 export function SidebarDeviceMenu({ data, actions }: { data: PiSidebarData; actions: PiSidebarActions }) {
   const [internalOpen, setInternalOpen] = useState(false)
   const open = data.deviceMenuOpen ?? internalOpen
@@ -25,7 +26,7 @@ export function SidebarDeviceMenu({ data, actions }: { data: PiSidebarData; acti
     if (!open) return
     const menu = menuRef.current
     ;(menu?.querySelector<HTMLButtonElement>('[role="menuitem"][data-selected]') ?? menu?.querySelector<HTMLButtonElement>('[role="menuitem"]'))?.focus()
-    // 点菜单外任何地方都收起（不抢焦点，落点自己拿焦点）
+    // Close on any outside press (without stealing focus from the clicked target).
     const onPointerDown = (event: PointerEvent) => {
       if (event.target instanceof Node && wrapRef.current?.contains(event.target)) return
       toggleRef.current(false)
@@ -39,13 +40,13 @@ export function SidebarDeviceMenu({ data, actions }: { data: PiSidebarData; acti
       <div className="sb-devwrap">
         <div className="sb-devrow sb-devrow-empty" data-p11-surface="P11-SIDE-02">
           <MonitorIcon />
-          <span className="sb-devname">{data.online ? "还没有设备" : "未连接"}</span>
+          <span className="sb-devname">{data.online ? t("No devices yet") : t("Not connected")}</span>
         </div>
       </div>
     )
   }
   const reachable = data.online && current.online
-  const stateLabel = !data.online ? "未连接服务器" : current.online ? "在线" : "离线"
+  const stateLabel = !data.online ? t("Server not connected") : current.online ? t("Online") : t("Offline")
   return (
     <div className="sb-devwrap" ref={wrapRef}>
       <button
@@ -55,8 +56,8 @@ export function SidebarDeviceMenu({ data, actions }: { data: PiSidebarData; acti
         data-p11-surface="P11-SIDE-02"
         aria-haspopup="menu"
         aria-expanded={open}
-        aria-label={`设备：${current.name}，${stateLabel}`}
-        title={`切换设备（当前：${current.name}）`}
+        aria-label={tpl`Device: ${current.name}, ${stateLabel}`}
+        title={tpl`Switch device (current: ${current.name})`}
         onClick={() => toggle()}
       >
         <MonitorIcon />
@@ -68,7 +69,7 @@ export function SidebarDeviceMenu({ data, actions }: { data: PiSidebarData; acti
         <div
           ref={menuRef}
           className="sb-devmenu"
-          aria-label="选择设备"
+          aria-label={t("Select device")}
           data-p11-surface="P11-SIDE-03"
           role="menu"
           onKeyDown={(event) => {
@@ -90,7 +91,7 @@ export function SidebarDeviceMenu({ data, actions }: { data: PiSidebarData; acti
             items[next]?.focus()
           }}
         >
-          <p className="sb-devmenu-head" aria-hidden>设备</p>
+          <p className="sb-devmenu-head" aria-hidden>{t("Device")}</p>
           {data.devices.map((device) => {
             const selected = device.id === data.selectedDeviceId
             const online = data.online && device.online
@@ -111,7 +112,7 @@ export function SidebarDeviceMenu({ data, actions }: { data: PiSidebarData; acti
                 <span className="sb-devmenu-name">{device.name}</span>
                 <span className="sb-devmenu-status">
                   <span className="sb-online" data-online={online ? "" : undefined} aria-hidden />
-                  {device.statusLabel ?? (online ? "在线" : "离线")}
+                  {device.statusLabel ?? (online ? t("Online") : t("Offline"))}
                 </span>
                 <span className="sb-devmenu-check" aria-hidden>{selected ? <CheckIcon size={14} /> : null}</span>
               </button>
@@ -129,7 +130,7 @@ export function SidebarDeviceMenu({ data, actions }: { data: PiSidebarData; acti
               }}
             >
               <MonitorIcon />
-              <span className="sb-devmenu-name">设备中心…</span>
+              <span className="sb-devmenu-name">{t("Device Center…")}</span>
             </button>
           ) : null}
           {actions.addDevice ? (
@@ -143,7 +144,7 @@ export function SidebarDeviceMenu({ data, actions }: { data: PiSidebarData; acti
               }}
             >
               <PlusIcon />
-              <span className="sb-devmenu-name">添加设备…</span>
+              <span className="sb-devmenu-name">{t("Add device…")}</span>
             </button>
           ) : null}
         </div>

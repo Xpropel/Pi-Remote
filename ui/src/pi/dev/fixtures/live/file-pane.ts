@@ -1,4 +1,4 @@
-/** b/file-pane：从流里点 FileChip 打开 ui/src/mobile/useMobileViewport.ts（get_file 的结果）。 */
+/** b/file-pane: opens ui/src/mobile/useMobileViewport.ts from a FileChip click in the stream (get_file result). */
 import { BASE } from "../shared.ts"
 import { MOCK_NOW, type PiLiveFixture } from "../types.ts"
 
@@ -22,12 +22,12 @@ const TEXT = [
   `      const height = vv.height`,
   `      const offsetTop = vv.offsetTop`,
   `      const delta = window.innerHeight - height`,
-  `      // 收起分两步：高度差回落后，还要等 offsetTop 回到 0 再判定`,
+  `      // Two-step close: after the height delta settles, wait until offsetTop returns to 0`,
   `      if (delta < KEYBOARD_CLOSE_DELTA && offsetTop <= 1) {`,
   `        setState({ height: vv.height, offsetTop: vv.offsetTop, keyboardOpen: false })`,
   `        return`,
   `      }`,
-  `      // 去抖期间沿用上一次的位置，只更新高度和偏移`,
+  `      // Keep the previous open state during debounce; only update height and offset`,
   `      setState((prev) => ({ ...prev, height, offsetTop }))`,
   `    }`,
   `    vv.addEventListener("resize", update)`,
@@ -39,9 +39,9 @@ const TEXT = [
 ].join("\n")
 
 /**
- * get_file 回包，照扩展的真实契约（G10，P5.4 对照 extension/pi-remote-sync.ts 的 readFileInRoot 核实）：
- * { name, mimeType, size, encoding: "utf8" | "base64", data, truncated }；.ts 文件扩展给的 mimeType 是 text/plain（语言名由界面按扩展名认）。
- * path / text 两个字段不是契约里的，只给 test/pi-fixtures.test.mjs 现有的 b/file-pane 断言用（R2/lane-requests/p5-b.md 请 p5-code 改断言后删掉）。
+ * get_file response matching the extension's real contract (G10, verified in P5.4 against readFileInRoot in extension/pi-remote-sync.ts):
+ * { name, mimeType, size, encoding: "utf8" | "base64", data, truncated }; the extension returns text/plain for .ts files (UI infers language from extension).
+ * The path / text fields are not part of the contract and only exist for the existing b/file-pane assertion in test/pi-fixtures.test.mjs (R2/lane-requests/p5-b.md asks p5-code to update and remove them).
  */
 export const FILE_RESULT = {
   name: "useMobileViewport.ts",
@@ -55,7 +55,7 @@ export const FILE_RESULT = {
 const fixture: PiLiveFixture = {
   id: "file-pane",
   now: MOCK_NOW,
-  note: "文件正文比 replica 的 VIEWPORT_V2 短（只取关键段）；大小按这段文字的实际字节算。回包字段照扩展的 get_file 契约（G10）。",
+  note: "File body is shorter than replica's VIEWPORT_V2 (key excerpt only); size matches the actual byte length of this text. Response fields match the extension's get_file contract (G10).",
   relay: {
     ...BASE,
     getFile: async () => FILE_RESULT,

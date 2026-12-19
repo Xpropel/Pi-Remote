@@ -10,6 +10,7 @@ import {
 } from "../../shell/searchModel.ts"
 import { paletteBodyHitsOf, type PiPaletteBodyHit } from "../model/palette.ts"
 import { openSessionRow, type PiDeviceListedSession } from "../model/sidebarSource.ts"
+import { t, tpl } from "../../i18n/index.ts"
 
 /**
  * Body search for the live search surfaces (command palettes, sidebar search
@@ -75,7 +76,7 @@ export function useBodySearch(relay: BodySearchRelay, query: string, active: boo
             deviceId,
             state: page
               ? { phase: "done", query: trimmed, page }
-              : { phase: "error", query: trimmed, text: "正文搜索回包形状不对，请重试" },
+              : { phase: "error", query: trimmed, text: t("Unexpected response format for message search. Please try again") },
           })
         },
         (error) => {
@@ -112,11 +113,11 @@ export function useBodySearch(relay: BodySearchRelay, query: string, active: boo
 export function bodySearchNoteOf(state: BodySearchUiState, shownHitCount: number): string | null {
   if (state.phase !== "done") return null
   const notes: string[] = []
-  if (shownHitCount === 0) notes.push(state.page.results.length ? "正文命中的会话已在上面列出" : `正文里没有找到「${state.query}」`)
+  if (shownHitCount === 0) notes.push(state.page.results.length ? t("Sessions with body matches are listed above") : tpl`No “${state.query}” found in the message body`)
   const partial = bodySearchPartialText(state.page)
   if (partial) notes.push(partial)
   if (state.page.truncated) notes.push(bodySearchTruncatedText(state.page))
-  return notes.length ? notes.join("；") : null
+  return notes.length ? notes.join(t("; ")) : null
 }
 
 /** One display-ready body hit for the sidebar search overlay. */
@@ -159,7 +160,7 @@ export function sidebarBodyBlockOf(search: BodySearch, titleMatched: readonly { 
   const { state, deviceId, deviceName } = search
   if (state.phase === "idle" || deviceId == null) return undefined
   if (state.phase === "searching") {
-    return { deviceName, phase: "searching", hits: [], note: deviceName ? `正在 ${deviceName} 上搜索正文…` : "正在搜索正文…" }
+    return { deviceName, phase: "searching", hits: [], note: deviceName ? tpl`Searching the body on ${deviceName}…` : t("Searching the body…") }
   }
   if (state.phase === "error") return { deviceName, phase: "error", hits: [], note: state.text }
   const hits = paletteHitsOf(search, titleMatched)

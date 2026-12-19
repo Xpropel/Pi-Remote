@@ -25,6 +25,7 @@
  *   so no ACK can ever be delivered to it.
  */
 import { lastOnlineTextOf } from "./devicesLogic.ts"
+import { t, tpl } from "../../../i18n/index.ts"
 
 /* ------------------------------------------------------------------ */
 /* User-facing copy (product language: Chinese).                       */
@@ -32,59 +33,59 @@ import { lastOnlineTextOf } from "./devicesLogic.ts"
 
 /** Plain-language explanation shown before the user enables viewer identity. */
 export const IDENTITY_ENABLE_INTRO =
-  "启用后，这个浏览器会生成一副专属的身份密钥：登录中转服务时用私钥签名证明身份，不再只靠一串谁拿到都能用的令牌。私钥由浏览器托管、不可导出，任何脚本都读不到它的字节；每个浏览器各有一副，互不通用。"
+  t("When enabled, this browser will generate a unique identity key pair: when signing in to the relay service, it proves its identity by signing with the private key, rather than relying only on a token that anyone who obtains it can use. The private key is managed by the browser and cannot be exported; no script can read its bytes. Each browser has its own key pair, which cannot be shared.")
 
 /** Mandatory warning shown in the enable confirmation step, before keys exist. */
 export const IDENTITY_UNRECOVERABLE_WARNING =
-  "务必先想清楚：如果所有持有内容钥的设备都丢失、这个浏览器的站点数据又被清空、同时你没有口令备份，那么历史记录将永久无法恢复——中转服务器和管理员令牌都救不回来。管理员令牌只能恢复接入（重新配对、撤销），它解不开内容钥。所以强烈建议：启用之后立刻创建一份口令备份，并把备份文件和口令分开保管。"
+  t("Think this through carefully: if all devices holding the content key are lost, this browser's site data is cleared, and you don't have a passphrase backup, your history will be permanently unrecoverable—the relay server and admin token can't restore it. The admin token can only restore access (re-pair or revoke); it cannot unlock the content key. So we strongly recommend creating a passphrase backup immediately after enabling this, and storing the backup file and passphrase separately.")
 
 /** Strong backup prompt shown immediately after identity is enabled. */
 export const IDENTITY_BACKUP_RECOMMENDATION =
-  "身份已启用。现在就创建一份口令备份：将来浏览器数据丢失时，凭备份文件 + 口令就能把内容钥找回来；没有备份，就只能指望还有别的持钥设备在线交付。"
+  t("Identity enabled. Create a passphrase backup now: if your browser data is lost later, you can recover the content key using the backup file and passphrase. Without a backup, you'll have to rely on another device that holds the key coming online to deliver it.")
 
 /** State copy while the identity exists but no content key has been delivered yet. */
 export const IDENTITY_WAITING_ACK_TEXT =
-  "本机身份已登记，但还没有拿到账号内容钥（ACK）。持钥设备在线时，系统会自动向它请求交付，但送达时间不确定，可能要等上一会儿；长时间没到，可以打开任意一个加密房间再触发一次请求，或在下方导入一份口令备份，直接恢复内容钥。"
+  t("This device's identity is registered, but it hasn't received the account content key (ACK) yet. When a device holding the key is online, the system will automatically request delivery from it, but delivery time is uncertain and may take a while. If it doesn't arrive after a long time, open any encrypted room to trigger another request, or import a passphrase backup below to restore the content key directly.")
 
 /** Honest notice attached to the viewer revoke confirmation. */
 export const VIEWER_REVOKE_ACK_NOTICE =
-  "注意：撤销只是让这个观看端无法再登录，它手里已经拿到的内容钥副本不会失效——撤销前包裹好的房间钥，它仍然解得开。想真正除名，必须再轮换账号内容钥（ACK 轮换）；这里先如实说明，本页不会假装撤销等于密码学除名。"
+  t("Note: revoking only prevents this viewer from signing in again. It does not invalidate any copies of the content key it has already received—it can still decrypt room keys wrapped before revocation. To truly remove it, you must also rotate the account content key (ACK rotation). To be clear, this page will not pretend that revocation is the same as cryptographic removal.")
 
 /** Phase-3 note: identity plus body encryption, with the tier-b caveats. */
 export const IDENTITY_PHASE_NOTE =
-  "设备与观看端都用密钥证明身份，对话正文已启用端到端加密：中转服务只能转发和保存密文，解不开正文。需要如实说明的是，本阶段的加密只覆盖正文——会话元数据（标题、时间等）和问答弹窗的文本仍会以明文经过中转服务。"
+  t("Devices and viewers prove their identities using keys, and conversation messages are end-to-end encrypted: the relay service can only forward and store ciphertext, not decrypt the messages. To be clear, at this stage encryption covers message contents only—session metadata (such as titles and times) and the text in question-and-answer pop-ups still pass through the relay service in plaintext.")
 
 /**
  * Error copy for keys that exist locally but are NOT registered with the
  * relay: the registration was refused or never completed, so this viewer
  * has no roster row -- it cannot key-auth, and no ACK delivery can ever
  * reach it. Registration is an admin operation: it needs the admin token
- * saved through the pairing dialog (the "添加设备" flow on this page).
+ * saved through the pairing dialog (the "Add device" flow on this page).
  */
 export const IDENTITY_NOT_REGISTERED_TEXT =
-  "本机身份密钥已经生成，但还没有在中转服务登记成功，因此现在还不能用密钥登录，也收不到内容钥（ACK）——请不要只是等待，登记不成功时 ACK 永远不会送达。登记需要管理员凭据：请先在本页「添加设备」的配对对话框里保存管理员令牌，再点下方「重新登记」。实在不行，也可以「忘记本机身份」清掉这副密钥，从头再来。"
+  t("This device's identity key has been generated, but registration with the relay service has not succeeded. You cannot sign in with the key or receive the content key (ACK) yet—please don't just wait; the ACK will never be delivered unless registration succeeds. Registration requires admin credentials: first save the admin token in the pairing dialog under “Add device” on this page, then click “Re-register” below. If all else fails, you can also click “Forget this device's identity” to clear this key pair and start over.")
 
 /** One-line refusal reason for the not-registered state, from the core's lastError code. */
 export function registrationErrorTextOf(view: IdentityStateView): string {
   if (view.phase !== "not-registered" || !view.lastError) return ""
-  if (view.lastError === "admin_required") return "上次登记被中转服务拒绝：管理员凭据未通过（多半是还没保存管理员令牌，或令牌不对）。"
-  return `上次登记没有成功（${view.lastError}）。`
+  if (view.lastError === "admin_required") return t("The relay service rejected the last registration attempt: admin credentials were not accepted (most likely because the admin token hasn't been saved or is incorrect).")
+  return tpl`The last registration attempt failed (${view.lastError}).`
 }
 
 /** Roster unavailable note (old relay or identity core not wired up yet). */
-export const VIEWERS_UNSUPPORTED_TEXT = "当前连接没有提供观看端名册（旧版中转服务，或身份核心尚未接通），这里不会假装列出名单。"
+export const VIEWERS_UNSUPPORTED_TEXT = t("The current connection did not provide a viewer roster (legacy relay service, or identity core not yet connected); this page will not pretend to list one.")
 
-/** 名册只对管理员开放：普通观看端被拒是预期结果，不当读取失败。 */
-export const VIEWERS_ADMIN_ONLY_TEXT = "只有管理员能查看已授权的观看端名单。"
+/** Roster is admin-only: denial for regular viewers is expected, not a load failure. */
+export const VIEWERS_ADMIN_ONLY_TEXT = t("Only admins can view the list of authorized viewers.")
 
-/** HTTP 非安全上下文下 WebCrypto 不可用时的温和提示（禁用生成密钥而不报错）。 */
+/** Gentle notice when WebCrypto is unavailable in insecure HTTP context (disables key generation without erroring). */
 export const IDENTITY_INSECURE_CONTEXT_NOTE =
-  "当前通过非安全上下文（HTTP）访问，浏览器已禁用 WebCrypto 密钥接口；请改用 HTTPS 或 localhost 访问后再启用观看端身份。"
+  t("You are accessing this page over an insecure context (HTTP), so the browser has disabled the WebCrypto key API. Switch to HTTPS or localhost before enabling viewer identity.")
 
-/** 中转的拒绝只经名册通道带回文案（「需要管理员令牌」），没有错误码可认，所以两种都认。 */
+/** Relay denial carries only a text message on the roster channel with no guaranteed error code, so accept either form. */
 export function viewerRosterAdminOnlyOf(error: unknown): boolean {
   if (error && typeof error === "object" && (error as { code?: unknown }).code === "admin_required") return true
-  return error instanceof Error && /需要管理员|admin(?:istrator)? required/i.test(error.message)
+  return error instanceof Error && /admin(?:istrator)?(?: token)? required/i.test(error.message)
 }
 
 /* ------------------------------------------------------------------ */
@@ -175,7 +176,7 @@ export function identityStateViewOf(raw: unknown): IdentityStateView {
 /** One-line backup status for the identity card. */
 export function backupStatusTextOf(view: IdentityStateView): string {
   if (view.phase !== "ready") return ""
-  return view.backedUp ? "已建口令备份" : "尚未备份（建议立即创建）"
+  return view.backedUp ? t("Passphrase backup created") : t("Not backed up (creation recommended now)")
 }
 
 /* ------------------------------------------------------------------ */
@@ -246,11 +247,11 @@ export function authorizedViewerRowsOf(raw: unknown): AuthorizedViewerRow[] {
 /** Roster row status: revoked / admin / plain member, plus registration time. */
 export function viewerStatusTextOf(row: AuthorizedViewerRow, now: number): string {
   const parts: string[] = []
-  if (row.revoked) parts.push("已撤销")
-  else if (row.admin) parts.push("可管理")
-  else parts.push("已授权")
+  if (row.revoked) parts.push(t("Revoked"))
+  else if (row.admin) parts.push(t("Manageable"))
+  else parts.push(t("Authorized"))
   const created = row.createdAt ? lastOnlineTextOf(row.createdAt, now) : ""
-  if (created) parts.push(`登记于 ${created}`)
+  if (created) parts.push(tpl`Registered ${created}`)
   return parts.join(" · ")
 }
 

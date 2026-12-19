@@ -1,7 +1,7 @@
 /**
- * Cursor 宿主 → P11 统一侧栏适配（B2 收口；arch 联调落地）：
- * relay → PiSidebarData/Actions；宽度/折叠走 PiPrefs（272 / 220–360 / 56），pin/archive/文件夹折叠走 arch storage；
- * 视觉由 UnifiedSidebar 按 style="cursor" × data-pi-theme 的六套 --sb-* 渲染。旧 PiSidebar 仅保留给手机列表/静态态。
+ * Cursor host -> P11 unified sidebar adapter (B2 wrap-up; arch integration):
+ * relay -> PiSidebarData/Actions; width/collapse go through PiPrefs (272 / 220-360 / 56), pin/archive/folder collapse go through arch storage;
+ * visuals are rendered by UnifiedSidebar using the six style="cursor" x data-pi-theme --sb-* palettes. Legacy PiSidebar stays only for mobile list / static views.
  */
 import { useEffect, useMemo, useState } from "react"
 import { MenuItem, MenuSeparator, MenuSurface } from "@/components/kit"
@@ -43,6 +43,7 @@ import { searchSessions } from "@/shell/searchModel"
 import { DisplayOptionsContainer } from "./DisplayOptionsContainer"
 import { A_SESSION_MENU, SessionRowMenu } from "./SessionMenuContainer"
 import { PI_UI_IDS, type PiContainerProps } from "./types"
+import { translate as __piT, tpl } from "../../i18n/index.ts"
 
 const TICK_MS = 30_000
 const RENAME_FIELD_CLASS =
@@ -63,21 +64,21 @@ function WorkspaceMenuSurface({
 }) {
   const surface = usePiMenuSurface()
   return (
-    <MenuSurface {...surface} aria-label={`${group.label} 工作区操作`} elevation="menu" className="w-[184px]">
-      <MenuItem onSelect={() => onNewSession(group)}>在此目录新建会话</MenuItem>
-      <MenuItem onSelect={() => onRename(group)}>重命名工作区…</MenuItem>
-      {group.customLabel ? <MenuItem onSelect={() => onResetName(group)}>恢复默认名称</MenuItem> : null}
+    <MenuSurface {...surface} aria-label={tpl`${group.label} workspace actions`} elevation="menu" className="w-[184px]">
+      <MenuItem onSelect={() => onNewSession(group)}>{__piT("New session in this directory")}</MenuItem>
+      <MenuItem onSelect={() => onRename(group)}>{__piT("Rename workspace…")}</MenuItem>
+      {group.customLabel ? <MenuItem onSelect={() => onResetName(group)}>{__piT("Restore default name")}</MenuItem> : null}
       {group.cwd ? (
         <>
           <MenuSeparator />
-          <MenuItem onSelect={() => onCopyCwd(group)}>复制目录路径</MenuItem>
+          <MenuItem onSelect={() => onCopyCwd(group)}>{__piT("Copy directory path")}</MenuItem>
         </>
       ) : null}
     </MenuSurface>
   )
 }
 
-/** 宿主没传主题时的兜底：读 <html data-pi-theme>（根节点在 layout effect 里才写，所以优先用宿主传下来的值） */
+/** Fallback when host doesn't pass theme: read <html data-pi-theme> (written in layout effect, so prefer host prop) */
 function themeOf(): "dark" | "light" {
   return typeof document !== "undefined" && document.documentElement.dataset.piTheme === "light" ? "light" : "dark"
 }
@@ -101,16 +102,16 @@ function formatShortcutLabel(keys: readonly string[] | undefined, fallback: stri
 
 export function CursorUnifiedSidebar({ p, theme, drawer }: { p: PiContainerProps; theme?: PiTheme; drawer?: SidebarDrawerControl }) {
   const { relay, ui, act } = p
-  // 平板档：窄栏 / 展开只跟浮层走（drawer），桌面偏好 sidebarCollapsed 不读不写
+  // Tablet tier: rail / expanded follows the drawer only; never read or write desktop sidebarCollapsed pref
   const collapsed = drawer ? !drawer.open : ui.prefs.sidebarCollapsed
   const now = useNow(TICK_MS)
   const isStatic = usePiStatic()
   const [deviceMenuOpen, setDeviceMenuOpen] = useState(false)
   const [renameGroup, setRenameGroup] = useState<PiSidebarGroup | null>(null)
   const [renameDraft, setRenameDraft] = useState("")
-  // 归档视图只是侧栏自己的列表切换（本机归档），不进路由
+  // Archive view is just the sidebar's own local list toggle (local archives), not a route
   const [archiveView, setArchiveView] = useState(false)
-  // 静态态（#/live 对图）摆出来的会话菜单作用在哪一行：那一行所在的组要展开，行作为菜单锚点
+  // Row targeted by the static-mode (#/live visual comparison) session menu: expand its group and anchor the menu on that row
   const menuTargetId = isStatic && ui.menu?.id === A_SESSION_MENU ? ui.menu.arg : undefined
   const resolvedTheme = theme ?? themeOf()
   const account = relay.serverName || "local"
@@ -118,7 +119,7 @@ export function CursorUnifiedSidebar({ p, theme, drawer }: { p: PiContainerProps
   const localStore = useSidebarLocalState(account, deviceId)
   const scopeState = localStore.scopeState
   const settingsPrefs = usePiSettingsPrefs()
-  // 正文搜索（A-3）：侧栏搜索打开时在选中设备上搜正文，结果进 data.search.body
+  // Body search (A-3): search message bodies on the selected device while sidebar search is open; hits feed data.search.body
   const bodySearch = useBodySearch(relay, ui.search ?? "", ui.search != null)
 
   const data = useMemo<PiSidebarData>(() => {
@@ -155,10 +156,10 @@ export function CursorUnifiedSidebar({ p, theme, drawer }: { p: PiContainerProps
       relay.selectedDeviceId ?? null,
     )
     const sessionIds = new Map(sessions.map((s) => [s.id, s]))
-    // 设计 D §2.2：一行实时状态（roomStatusLine）的输入面——房间事实按 id 索引、未读落定按 roomId 索引
+    // Design D section 2.2: inputs for single-line live status (roomStatusLine) -- rooms indexed by id, unread turn ends by roomId
     const roomById = new Map(relay.rooms.map((r) => [r.id, r]))
     const turnEndByRoom = new Map(relay.roomTurnEnds.map((t) => [t.roomId, t]))
-    // 搜索时不截行：收在「更多 N」里的会话也要能被搜到
+    // Don't cap rows while searching so sessions folded behind "More N" stay searchable
     const uncapped = ui.search != null ? { maxRows: Number.POSITIVE_INFINITY } : {}
     // The sidebar belongs to the selected device: only its folders are
     // listed, and group headers drop the device-name prefix (the device
@@ -170,13 +171,13 @@ export function CursorUnifiedSidebar({ p, theme, drawer }: { p: PiContainerProps
       const isFlat = group.flat === true
       const defaultLabel = isFlat ? "" : group.label || sidebarWorkspaceLabel(cwd)
       const customName = !isFlat ? localStore.workspaceName(group.key) : undefined
-      // 归档视图里组全部展开（归档列表通常很短）；静态菜单的目标行所在组也展开
+      // Expand all groups in archive view (typically short); also expand the group containing the static menu target row
       const collapsed = !isFlat && !archiveView && scopeState.folders[group.key] !== false && !group.rows.some((row) => row.id === menuTargetId)
       const sessions: PiSidebarSession[] = group.rows.map((row) => {
         const session = sessionIds.get(row.id)
         const devId = row.deviceId ?? deviceId
         const key = sidebarSessionKeyOf(devId, row.id)
-        // 状态行随本容器的 30 秒 tick（useNow）与名册广播一起重算（设计 D §2.2 不加新计时器）
+        // Status line recomputes with this container's 30s tick (useNow) and roster broadcasts (design D section 2.2 adds no new timer)
         const status = sessionStatusLineOf({ room: roomById.get(row.id), session, turnEnd: turnEndByRoom.get(row.id), now })
         return {
           key, id: row.id, title: row.title,
@@ -187,7 +188,7 @@ export function CursorUnifiedSidebar({ p, theme, drawer }: { p: PiContainerProps
           timeLabel: row.trailingText ?? (session && !session.online ? storedTimeLabel(now, row.at) : relativeTimeLabel(now, row.at)),
           dateTimeLabel: fullTimeLabel(row.at),
           summary: row.subtitle ?? "",
-          // 悬停气泡加行用状态全句（设计 D §2.4 第三层）
+          // Extra hover-card line with full status sentence (design D section 2.4 layer 3)
           statusLine: status.text,
           cwd: session?.cwd ?? cwd,
           deviceName: base.devices.find((d) => d.id === devId)?.name ?? "",
@@ -215,12 +216,12 @@ export function CursorUnifiedSidebar({ p, theme, drawer }: { p: PiContainerProps
       }
     })
     const overlaid = sidebarGroupsWithOverlay({ groups, pins: scopeState.pins, archives: effectiveArchives, archiveView, folders: scopeState.folders })
-    // 正文匹配块（A-3）：标题已命中的会话不重复列；状态行照 searchModel 诚实文案
+    // Body match section (A-3): omit sessions already matched by title; status text follows searchModel honest copy
     const bodyBlock = ((): PiSidebarData["search"]["body"] => {
       const { state, deviceId: bodyDeviceId, deviceName } = bodySearch
       if (state.phase === "idle" || bodyDeviceId == null) return undefined
       if (state.phase === "searching") {
-        return { deviceName, phase: "searching", hits: [], note: deviceName ? `正在 ${deviceName} 上搜索正文…` : "正在搜索正文…" }
+        return { deviceName, phase: "searching", hits: [], note: deviceName ? tpl`Searching the body on ${deviceName}…` : __piT("Searching the body…") }
       }
       if (state.phase === "error") return { deviceName, phase: "error", hits: [], note: state.text }
       const query = (ui.search ?? "").trim()
@@ -236,24 +237,24 @@ export function CursorUnifiedSidebar({ p, theme, drawer }: { p: PiContainerProps
     return {
       style: "cursor", theme: resolvedTheme,
       serverName: sidebarIdentityNameOf(relay.serverName, relay.relayDisplayHost || (typeof location === "undefined" ? "" : location.hostname)),
-      // 服务器连接态（relay.online 是当前会话的 pi 在线，不是这个）
-      online: relay.status === "已连接",
+      // Server connection state (relay.online is current session's pi connection, not this)
+      online: relay.status === __piT("Connected"),
       devices,
       selectedDeviceId: relay.selectedDeviceId ?? null,
       deviceMenuOpen,
       groups: overlaid.filter((g) => g.sessions.length > 0 || g.kind === "pinned" || (!archiveView && g.kind === "workspace" && Boolean(g.cwd))),
-      newSessionLabel: "新会话",
+      newSessionLabel: __piT("New session"),
       width: clampSidebarWidth(ui.prefs.sidebarWidth),
       collapsed,
       search: { open: ui.search != null, query: ui.search ?? "", body: bodyBlock },
-      // 待答角标（设计 D §1）：只数 attention 清单里的 waiting+error+done——与账本 pending
-      // 数恒等，计数唯一出口仍是 attentionItemsOf，设备掉线条不入此数。
+      // Inbox badge (design D section 1): counts only waiting+error+done in attention list -- identical to ledger pending
+      // count via the sole export attentionItemsOf; device-offline lines are excluded.
       inboxCount: base.attention.filter((item) => item.kind === "waiting" || item.kind === "error" || item.kind === "done").length,
       now,
     }
   }, [relay, ui.prefs.grouping, ui.prefs.sidebarWidth, collapsed, ui.expanded, ui.search, scopeState, localStore.workspaceName, settingsPrefs.autoArchive, settingsPrefs.retention, now, deviceMenuOpen, account, deviceId, bodySearch, resolvedTheme, archiveView, menuTargetId])
 
-  // 新会话常落在默认折叠的组里，选中行看不见：当前会话所在的组没手动开合过就展开它
+  // New sessions often land in a collapsed default group where the selected row is hidden: expand it if never manually toggled
   const currentGroupId = data.groups.find((g) => g.kind === "workspace" && g.sessions.some((s) => s.selected))?.id
   const revealFolder = localStore.revealFolder
   useEffect(() => {
@@ -293,7 +294,7 @@ export function CursorUnifiedSidebar({ p, theme, drawer }: { p: PiContainerProps
     }
   }
 
-  // 平板档浮层里点了去处（会话、新会话、设置、待答）就先收起浮层
+  // Close tablet drawer first when navigating to a destination (session, new session, settings, inbox)
   const leave =
     <A extends unknown[]>(run: (...args: A) => void) =>
     (...args: A) => {
@@ -318,7 +319,7 @@ export function CursorUnifiedSidebar({ p, theme, drawer }: { p: PiContainerProps
     openDeviceHub: leave(() => act.openDeviceHub()),
     togglePin: localStore.togglePin,
     toggleArchive: localStore.toggleArchive,
-    // 按界面上的折叠态翻：待处理自动展开的组没存过值
+    // Flip based on visible collapse state: groups auto-expanded for pending items have no stored value
     toggleGroup: (groupId) => localStore.toggleFolder(groupId, archiveView ? undefined : data.groups.find((g) => g.id === groupId && g.kind === "workspace")?.collapsed),
     toggleExpanded: (groupId) => act.toggleExpanded(groupId),
     openSearch: () => act.setSearch(ui.search ?? ""),
@@ -329,7 +330,7 @@ export function CursorUnifiedSidebar({ p, theme, drawer }: { p: PiContainerProps
     openArchiveView: () => setArchiveView((open) => !open),
     resize: (width) => act.setPref("sidebarWidth", clampSidebarWidth(width)),
     toggleCollapse: drawer ? drawer.toggle : () => act.setPref("sidebarCollapsed", !ui.prefs.sidebarCollapsed),
-    // 没有浏览历史：只在离开会话视图时给一个「返回」回到当前会话；不画做同一件事的前进键
+    // No browse history: show "Back" only when away from session view to return to active session; no duplicate forward button
     back: ui.view === "session" ? undefined : leave(() => act.openSession()),
   }
   const shortcuts = useMemo(() => {
@@ -356,8 +357,8 @@ export function CursorUnifiedSidebar({ p, theme, drawer }: { p: PiContainerProps
         <button
           type="button"
           className="sb-iconbtn sb-wsact"
-          aria-label={`${group.label} 工作区菜单`}
-          title="工作区操作"
+          aria-label={tpl`${group.label} workspace menu`}
+          title={__piT("Workspace actions")}
           onClick={(event) => event.stopPropagation()}
         >
           <MoreVerticalIcon />
@@ -375,7 +376,7 @@ export function CursorUnifiedSidebar({ p, theme, drawer }: { p: PiContainerProps
         onCopyCwd={(g) => {
           if (!g.cwd) return
           void piCopyText(g.cwd).then((ok) => {
-            if (ok) relay.pushNotice({ level: "info", title: "已复制目录路径", dedupeKey: "sidebar.copy-cwd" })
+            if (ok) relay.pushNotice({ level: "info", title: __piT("Directory path copied"), dedupeKey: "sidebar.copy-cwd" })
           })
         }}
       />
@@ -402,7 +403,7 @@ export function CursorUnifiedSidebar({ p, theme, drawer }: { p: PiContainerProps
       {renameGroup ? (
         <PiDialog
           key={renameGroup.id}
-          title="重命名工作区"
+          title={__piT("Rename workspace")}
           viewport="desktop"
           width={360}
           open
@@ -411,17 +412,13 @@ export function CursorUnifiedSidebar({ p, theme, drawer }: { p: PiContainerProps
           }}
           footer={
             <>
-              <PiButton kind="outline" variant="desktop" onClick={() => setRenameGroup(null)}>
-                取消
-              </PiButton>
-              <PiButton variant="desktop" disabled={!renameDraft.trim()} onClick={saveWorkspaceRename}>
-                保存
-              </PiButton>
+              <PiButton kind="outline" variant="desktop" onClick={() => setRenameGroup(null)}>{__piT("Cancel")}</PiButton>
+              <PiButton variant="desktop" disabled={!renameDraft.trim()} onClick={saveWorkspaceRename}>{__piT("Save")}</PiButton>
             </>
           }
         >
           <input
-            aria-label="工作区名称"
+            aria-label={__piT("Workspace name")}
             autoFocus
             value={renameDraft}
             placeholder={renameGroup.defaultLabel || renameGroup.label}

@@ -1,7 +1,7 @@
 "use strict";
 /**
- * relay/web.js 静态服务：入口、资源、404、路径穿越、Content-Type、HEAD、缓存头。
- * 全部走真实 viewer 端口（http.createServer → makeServeWeb），断言当前实现，不臆造新行为。
+ * relay/web.js static serving: entry HTML, assets, 404, path traversal, Content-Type, HEAD, cache headers.
+ * Exercises the real viewer port (http.createServer -> makeServeWeb) and asserts current behavior.
  */
 const { test, before, after } = require("node:test");
 const assert = require("node:assert/strict");
@@ -28,7 +28,7 @@ function write(rel, content) {
   return file;
 }
 
-/** 直接发原始路径（http.request 不做路径归一化；服务端 new URL + decodeURIComponent 才是被测路径） */
+/** Send raw path directly (http.request skips path normalization so server new URL + decodeURIComponent is tested) */
 function request(pathname, method = "GET") {
   return new Promise((resolve, reject) => {
     const req = http.request(
@@ -61,7 +61,7 @@ before(async () => {
   write("app.webmanifest", "{\"name\":\"pi\"}");
   write("data.json", "{\"ok\":true}");
   write("notes.txt", "plain text");
-  // webRoot 外面的文件：路径穿越若成功就会读到它
+  // File outside webRoot: path traversal would expose this if vulnerable
   fs.writeFileSync(path.join(base, "secret.txt"), "TOP-SECRET");
 
   relay = await startRelay({
@@ -86,23 +86,23 @@ after(async () => {
   }
 });
 
-test("GET / 与 /index.html：200 HTML、入口 no-cache；无扩展路径回退 index", async () => {
+test("GET / and /index.html: 200 HTML, no-cache on entry; extensionless routes fall back to index", async () => {
   for (const pathname of ["/", "/index.html", "/room/session-1"]) {
     const r = await request(pathname);
     assert.equal(r.status, 200, pathname);
     assert.equal(r.headers["content-type"], "text/html; charset=utf-8", pathname);
-    assert.equal(r.headers["cache-control"], "no-cache", pathname + " 入口不能长缓存");
+    assert.equal(r.headers["cache-control"], "no-cache", pathname + " entry HTML must not be long-cached");
     assert.equal(r.body, INDEX, pathname);
   }
 
-  // 目录路径没有扩展名：现有实现 readFile 失败后回退 index.html（不是目录列表）
+  // Extensionless directory path falls back to index.html (not a directory listing)
   const dir = await request("/assets");
   assert.equal(dir.status, 200);
   assert.equal(dir.headers["content-type"], "text/html; charset=utf-8");
   assert.equal(dir.body, INDEX);
 });
 
-test("静态资源 200 与 Content-Type 映射：已知扩展名按表，未知扩展名 octet-stream", async () => {
+test("static assets 200 and Content-Type mapping: known extensions by table, unknown as octet-stream", async () => {
   const cases = [
     ["/assets/plain.js", "text/javascript; charset=utf-8"],
     ["/assets/site.css", "text/css; charset=utf-8"],
@@ -118,19 +118,19 @@ test("静态资源 200 与 Content-Type 映射：已知扩展名按表，未知�
     const r = await request(pathname);
     assert.equal(r.status, 200, pathname);
     assert.equal(r.headers["content-type"], type, pathname);
-    assert.equal(r.headers["cache-control"], "no-cache", pathname + " 未带内容 hash 只能 no-cache");
+    assert.equal(r.headers["cache-control"], "no-cache", pathname + " unhashed asset must be no-cache");
   }
   assert.equal((await request("/notes.txt")).body, "plain text");
 });
 
-test("缓存头：带内容 hash 的 /assets 产物 immutable；hash 太短/普通资源 no-cache", async () => {
+test("cache headers: content-hashed /assets outputs are immutable; short hash or plain assets are no-cache", async () => {
   for (const pathname of ["/assets/app-abcdef12.js", "/assets/app-abcdef12.js?v=42", "/assets/deep/app-abcdef12.js"]) {
     const r = await request(pathname);
     assert.equal(r.status, 200, pathname);
     assert.equal(r.headers["cache-control"], "public, max-age=31536000, immutable", pathname);
   }
 
-  // 现有规则：/assets/ 且文件名尾部 hash ≥6 位才 immutable；5 位不算
+  // Rule: /assets/ with trailing hash >=6 chars gets immutable; 5 chars does not
   for (const pathname of ["/assets/app-abcde.css", "/assets/plain.js", "/notes.txt", "/", "/room/session-1"]) {
     const r = await request(pathname);
     assert.equal(r.status, 200, pathname);
@@ -138,7 +138,7 @@ test("缓存头：带内容 hash 的 /assets 产物 immutable；hash 太短/普�
   }
 });
 
-test("HEAD：和 GET 同状态/头，但没有正文", async () => {
+test("HEAD: matches GET status/headers with empty body", async () => {
   const index = await request("/", "HEAD");
   assert.equal(index.status, 200);
   assert.equal(index.headers["content-type"], "text/html; charset=utf-8");
@@ -157,23 +157,23 @@ test("HEAD：和 GET 同状态/头，但没有正文", async () => {
   assert.equal(missing.body, "");
 });
 
-test("不存在文件：带扩展名 404，无扩展名回退 index；不存在的目录同样回退", async () => {
+test("missing files: 404 with extension, SPA fallback without extension (including missing directories)", async () => {
   for (const pathname of ["/missing.js", "/assets/missing.css", "/missing.png"]) {
     const r = await request(pathname);
     assert.equal(r.status, 404, pathname);
     assert.equal(r.headers["content-type"], "text/plain; charset=utf-8", pathname);
     assert.equal(r.body, "not found", pathname);
-    assert.equal(r.headers["cache-control"], undefined, pathname + " 404 不带缓存头");
+    assert.equal(r.headers["cache-control"], undefined, pathname + " 404 must not carry cache headers");
   }
   for (const pathname of ["/missing", "/missing/deep/route"]) {
     const r = await request(pathname);
     assert.equal(r.status, 200, pathname);
-    assert.equal(r.body, INDEX, pathname + " 无扩展名走 SPA 回退");
+    assert.equal(r.body, INDEX, pathname + " extensionless path falls back to SPA index");
   }
 });
 
-test("路径穿越/编码穿越：%2f 与 %5c 越界 403；%00 与坏转义 400；一律读不到 webRoot 外的文件", async () => {
-  // 编码后的 ../ 不会被 new URL 归一化，decode 后交给 path.join 越界 → 403
+test("path traversal and encoded traversal: %2f/%5c escape -> 403; %00 and bad escapes -> 400; never reads outside webRoot", async () => {
+  // Encoded ../ survives new URL normalization; after decode, path.join escapes webRoot -> 403
   for (const pathname of [
     "/..%2fsecret.txt",
     "/%2e%2e%2fsecret.txt",
@@ -183,20 +183,20 @@ test("路径穿越/编码穿越：%2f 与 %5c 越界 403；%00 与坏转义 400�
     const r = await request(pathname);
     assert.equal(r.status, 403, pathname);
     assert.equal(r.body, "403", pathname);
-    assert.equal(r.body.includes("TOP-SECRET"), false, pathname + " 不能泄露父目录文件");
+    assert.equal(r.body.includes("TOP-SECRET"), false, pathname + " must not leak parent file");
   }
 
-  // 原始 ../ 会被 WHATWG URL 归一化成根内路径：读不到就是 404，而不是把父目录文件发出去
+  // Raw ../ is normalized inside root by WHATWG URL -> 404 rather than leaking parent file
   const rawDot = await request("/../secret.txt");
   assert.equal(rawDot.status, 404);
   assert.equal(rawDot.body.includes("TOP-SECRET"), false);
 
-  // 双重编码只解一层，落成 webRoot 内的字面文件名 → 404
+  // Double encoding decodes once into a literal filename inside webRoot -> 404
   const double = await request("/%252e%252e%252fsecret.txt");
   assert.equal(double.status, 404);
   assert.equal(double.body.includes("TOP-SECRET"), false);
 
-  // NUL 与非法百分号转义在进 fs 之前就被挡下（否则同步异常会挂住请求）
+  // NUL bytes and malformed percent-escapes are rejected before hitting fs
   for (const pathname of ["/%00", "/%E0%A4%A"]) {
     const r = await request(pathname);
     assert.equal(r.status, 400, pathname);
@@ -204,18 +204,18 @@ test("路径穿越/编码穿越：%2f 与 %5c 越界 403；%00 与坏转义 400�
   }
 });
 
-test("只接受 GET/HEAD：其余方法 405 + Allow，不落到静态文件", async () => {
+test("GET/HEAD only: other methods return 405 with Allow and never hit static files", async () => {
   for (const method of ["POST", "PUT", "DELETE"]) {
     const r = await request("/", method);
     assert.equal(r.status, 405, method);
     assert.equal(r.headers.allow, "GET, HEAD", method);
     assert.equal(r.body, "", method);
   }
-  // /healthz 只有 GET/HEAD 被 viewer.js 截获，POST 仍走静态服务 → 405
+  // /healthz only intercepts GET/HEAD in viewer.js; POST still hits static handler -> 405
   assert.equal((await request("/healthz", "POST")).status, 405);
 });
 
-test("GET /healthz：JSON、no-store；HEAD 无正文（既有行为回归）", async () => {
+test("GET /healthz: JSON, no-store; HEAD has empty body", async () => {
   const r = await request("/healthz");
   assert.equal(r.status, 200);
   assert.equal(r.headers["content-type"], "application/json; charset=utf-8");
@@ -237,16 +237,16 @@ test("GET /healthz：JSON、no-store；HEAD 无正文（既有行为回归）", 
   assert.equal(head.body, "");
 });
 
-test("读取错误：ENOENT 仍 404/回退，其它读错误（ELOOP）500 且记日志", async (t) => {
-  // 自指符号链接：stat 返回 ELOOP（不是 ENOENT），用来模拟权限/IO 类读失败
+test("read errors: ENOENT stays 404/fallback; other errors (ELOOP) return 500 and log", async (t) => {
+  // Self-referencing symlink triggers ELOOP (not ENOENT) to simulate permission/IO read failures
   const loop = path.join(webRoot, "broken.js");
   try {
     fs.symlinkSync("broken.js", loop);
   } catch {
-    t.skip("当前平台不允许创建测试用符号链接");
+    t.skip("current platform does not permit creating test symlinks");
     return;
   }
-  // 目录带扩展名：沿用旧 readFile(EISDIR) 口径是 404，不升级成 500
+  // Directory with extension preserves existing readFile(EISDIR) behavior -> 404, not 500
   fs.mkdirSync(path.join(webRoot, "bundle.js"));
   assert.equal((await request("/bundle.js")).status, 404);
 
@@ -258,10 +258,10 @@ test("读取错误：ENOENT 仍 404/回退，其它读错误（ELOOP）500 且�
   const r = await request("/broken.js");
   assert.equal(r.status, 500);
   assert.equal(r.body, "500");
-  assert.equal(r.headers["cache-control"], undefined, "错误响应不能带静态资源缓存头");
+  assert.equal(r.headers["cache-control"], undefined, "error responses must not carry static cache headers");
   assert.ok(
-    logged.some((args) => args.some((a) => String(a).includes("静态资源读取失败"))),
-    "非 ENOENT 读错误必须进日志，不能静默 404",
+    logged.some((args) => args.some((a) => String(a).includes("static asset read failed"))),
+    "non-ENOENT read errors must be logged instead of silently returning 404",
   );
 
   const head = await request("/broken.js", "HEAD");
@@ -269,11 +269,11 @@ test("读取错误：ENOENT 仍 404/回退，其它读错误（ELOOP）500 且�
   assert.equal(head.body, "");
 });
 
-test("静态文件用流式发送：不再整份 fs.readFile 进内存", async (t) => {
+test("static files are streamed instead of buffered via fs.readFile", async (t) => {
   const readFile = t.mock.method(fs, "readFile");
   const r = await request("/assets/plain.js");
   assert.equal(r.status, 200);
   assert.equal(r.body, "console.log(2);\n");
   const underRoot = readFile.mock.calls.filter((c) => String(c.arguments[0] || "").startsWith(webRoot));
-  assert.deepEqual(underRoot, [], "静态文件内容应由 createReadStream 流式发送");
+  assert.deepEqual(underRoot, [], "static assets should be streamed with createReadStream");
 });

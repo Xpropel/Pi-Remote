@@ -1,4 +1,4 @@
-// Pi-Remote 设置页 · Pi 重启体验闭环测试（纯 Node：直载 .ts 纯逻辑 + 页面接线静态守卫）。
+// Pi-Remote Settings · Pi restart UX loop tests (pure Node: loads .ts logic directly + static page wiring guards).
 import test from "node:test"
 import assert from "node:assert/strict"
 import fs from "node:fs"
@@ -12,7 +12,7 @@ const restartLogic = await import("../ui/src/pi/settings/pages/settingsPiRestart
 const writeLogic = await import("../ui/src/pi/settings/pages/settingsWrite.ts")
 const opsLogic = await import("../ui/src/pi/settings/pages/systemOpsLogic.ts")
 
-test("settingsPiRestart：解析目标设备与能力门控（显式设备 / 回退设备 / 离线 / 无 device.ops）", () => {
+test("settingsPiRestart: resolves target device and capability gate (explicit / fallback / offline / missing device.ops)", () => {
   const noopRun = async () => ({})
   const macOnline = {
     id: "dev-mac",
@@ -36,7 +36,7 @@ test("settingsPiRestart：解析目标设备与能力门控（显式设备 / 回
     features: [],
   }
 
-  // 显式选中的离线设备不会被静默跳到别的在线设备
+  // Explicitly selected offline device is never silently redirected to another online device
   const selectedOffline = restartLogic.settingsPiRestartTargetOf({
     selectedDeviceId: "dev-linux",
     devices: [macOnline, linuxOffline],
@@ -48,7 +48,7 @@ test("settingsPiRestart：解析目标设备与能力门控（显式设备 / 回
   assert.equal(selectedOffline.canRestart, false)
   assert.equal(selectedOffline.reason, opsLogic.SYSTEM_OPS_OFFLINE_TEXT)
 
-  // 未选设备时，若唯一在线设备具备 device.ops，自动选中它，并统计运行中会话占用
+  // When no device is selected, auto-select sole online device supporting device.ops and collect busy room state
   const fallbackOnline = restartLogic.settingsPiRestartTargetOf({
     selectedDeviceId: null,
     devices: [macOnline, linuxOffline],
@@ -62,7 +62,7 @@ test("settingsPiRestart：解析目标设备与能力门控（显式设备 / 回
   assert.equal(fallbackOnline.reason, "")
   assert.deepEqual(fallbackOnline.busy, { generating: true, pendingDialog: false })
 
-  // 缺少 device.ops 时给出明确升级提示
+  // Missing device.ops produces explicit upgrade hint
   const noOps = restartLogic.settingsPiRestartTargetOf({
     selectedDeviceId: "dev-legacy",
     devices: [legacyOnline],
@@ -73,7 +73,7 @@ test("settingsPiRestart：解析目标设备与能力门控（显式设备 / 回
   assert.equal(noOps.canRestart, false)
   assert.equal(noOps.reason, opsLogic.SYSTEM_OPS_UNSUPPORTED_TEXT)
 
-  // 浏览器离线时禁止重启
+  // Browser offline disables restart
   const browserOffline = restartLogic.settingsPiRestartTargetOf({
     selectedDeviceId: "dev-mac",
     devices: [macOnline],
@@ -82,10 +82,10 @@ test("settingsPiRestart：解析目标设备与能力门控（显式设备 / 回
     runDeviceCommand: noopRun,
   })
   assert.equal(browserOffline.canRestart, false)
-  assert.match(browserOffline.reason, /浏览器离线/)
+  assert.match(browserOffline.reason, /Browser is offline/)
 })
 
-test("settingsPiRestart：各阶段横幅与按钮状态文案", () => {
+test("settingsPiRestart: banner and button copy for each phase", () => {
   const pending = restartLogic.settingsPiRestartBannerOf({
     pendingRestart: true,
     phase: "idle",
@@ -93,8 +93,8 @@ test("settingsPiRestart：各阶段横幅与按钮状态文案", () => {
     unsupportedReason: "",
   })
   assert.equal(pending.tone, "warn")
-  assert.equal(pending.title, "有设置待重启 Pi 生效")
-  assert.equal(pending.buttonLabel, "重启 Pi")
+  assert.equal(pending.title, "Settings are pending a Pi restart to take effect")
+  assert.equal(pending.buttonLabel, "Restart Pi")
   assert.equal(pending.buttonDisabled, false)
 
   const running = restartLogic.settingsPiRestartBannerOf({
@@ -104,8 +104,8 @@ test("settingsPiRestart：各阶段横幅与按钮状态文案", () => {
     unsupportedReason: "",
   })
   assert.equal(running.buttonDisabled, true)
-  assert.equal(running.title, "正在重启 Pi…")
-  assert.equal(running.buttonLabel, "重启中…")
+  assert.equal(running.title, "Restarting Pi…")
+  assert.equal(running.buttonLabel, "Restarting…")
 
   const succeeded = restartLogic.settingsPiRestartBannerOf({
     pendingRestart: false,
@@ -124,11 +124,11 @@ test("settingsPiRestart：各阶段横幅与按钮状态文案", () => {
     unsupportedReason: "",
   })
   assert.equal(failed.tone, "bad")
-  assert.equal(failed.buttonLabel, "重试重启")
+  assert.equal(failed.buttonLabel, "Retry restart")
   assert.equal(failed.description, "tmux exited")
 })
 
-test("设置页重启 Pi 闭环接线：Context / Hooks / 反馈条 / 左栏 / 各配置页 / 设备页", () => {
+test("settings Restart Pi loop wiring: Context / Hooks / feedback bar / rail / config pages / devices page", () => {
   const contextSrc = read("ui/src/pi/settings/SettingsContext.tsx")
   assert.match(contextSrc, /export function useOptionalSettings/)
 
@@ -155,18 +155,18 @@ test("设置页重启 Pi 闭环接线：Context / Hooks / 反馈条 / 左栏 / �
   const generalSrc = read("ui/src/pi/settings/pages/GeneralPage.tsx")
   const mobileGeneralSrc = read("ui/src/pi/settings/mobile/pages/GeneralPage.tsx")
   for (const src of [generalSrc, mobileGeneralSrc]) {
-    assert.match(src, /label="运行与重启"/)
-    assert.match(src, /title="重启 Pi"/)
+    assert.match(src, /label=\{t\("Run & restart"\)\}/)
+    assert.match(src, /title=\{t\("Restart Pi"\)\}/)
     assert.match(src, /SettingsPiRestartDialog/)
   }
 
   const modelSrc = read("ui/src/pi/settings/pages/ModelPage.tsx")
   const mobileModelSrc = read("ui/src/pi/settings/mobile/pages/ModelPage.tsx")
   for (const src of [modelSrc, mobileModelSrc]) {
-    assert.match(src, /title="重启 Pi"/)
+    assert.match(src, /title=\{t\("Restart Pi"\)\}/)
     assert.match(src, /topWriteHint/)
     assert.match(src, /!modelsLoading && modelsConfigQuery\.phase !== "loading"/)
-    assert.ok(src.indexOf('title="刷新模型目录"') < src.indexOf('title="重启 Pi"'))
+    assert.ok(src.indexOf('title={t("Refresh model catalog")}') < src.indexOf('title={t("Restart Pi")}'))
   }
 
   const extSrc = read("ui/src/pi/settings/pages/ExtensionsPage.tsx")

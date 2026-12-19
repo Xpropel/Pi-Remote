@@ -1,12 +1,13 @@
-/** 斜杠命令草稿解析（纯函数，不依赖 React，便于单测）。 */
+/** Slash command draft parsing (pure functions, no React dependency, unit-test friendly). */
 
+import { t } from "../i18n/index.ts"
 export function withoutSlash(draft: string) {
   return draft.replace(/^\/[^\s]*(?:\s[\s\S]*)?$/, "").trimEnd()
 }
 
 /**
- * 保留原始大小写的解析结果。命令名除了字母/连字符，还要认 `skill:name`（冒号）、
- * 模板名里的数字/下划线/点：pi 的命令名就是按空格切开的整段，不能只认 `[a-zA-Z-]`。
+ * Parsed result preserving original casing. Besides letters/hyphens, command names allow `skill:name` (colon)
+ * and digits/underscores/dots in template names: pi command names are the entire whitespace-delimited token, not just `[a-zA-Z-]`.
  */
 export function parseSlashDetailed(draft: string) {
   const match = /^\/([^\s]*)(?:\s([\s\S]*))?$/.exec(draft)
@@ -15,21 +16,21 @@ export function parseSlashDetailed(draft: string) {
 }
 
 /**
- * 只认**整段输入开头**的 /：正文中间出现的 "/tools 命令的作用" 是普通文本；
- * 多行消息的最后一行以 / 开头（比如引用一段命令说明）也不能被当成命令执行、把前面的正文吞掉。
+ * Only match `/` at the **start of the entire input**: `"/tools command usage"` in the middle of prose is plain text;
+ * a final line starting with `/` in a multiline message (e.g. quoting command docs) must not execute as a command and swallow prior text.
  */
 export function parseSlash(draft: string) {
   const parsed = parseSlashDetailed(draft)
   return parsed ? { name: parsed.name, arg: parsed.arg } : null
 }
 
-/** Fork 成功后输入框里的提示：新分支保留被分叉的这条消息，改完再发就是接在它后面。 */
-export const FORK_BACKFILL_COPY = "这条消息已回到输入框，修改后发送即从新分支继续"
-export const FORK_APPEND_HINT = "已有草稿，已换行追加到末尾"
+/** Composer hint after a successful fork: the new branch retains the forked message; edit and send to continue from it. */
+export const FORK_BACKFILL_COPY = t("This message has been moved back to the input box; edit and send it to continue from a new branch")
+export const FORK_APPEND_HINT = t("Existing draft; added on a new line at the end")
 
 /**
- * Fork 回填：空草稿直接放原文；已有草稿不覆盖，换行追加。
- * 返回值里的 appended 用来决定是否提示“已追加”。
+ * Fork prefill: put text directly into an empty draft; append on a new line if a draft already exists.
+ * `appended` in the return value controls whether to show an "appended" hint.
  */
 export function mergeForkDraft(current: string, incoming: string): { text: string; appended: boolean } {
   const draft = typeof current === "string" ? current : ""
@@ -39,7 +40,7 @@ export function mergeForkDraft(current: string, incoming: string): { text: strin
   return { text: draft + (draft.endsWith("\n") ? "" : "\n") + text, appended: true }
 }
 
-/** get_commands 清单里可执行的资源命令（扩展命令 / 提示词模板 / 技能）。 */
+/** Executable resource commands from `get_commands` (extension commands / prompt templates / skills). */
 export type ResourceCommand = {
   name: string
   description: string
@@ -50,19 +51,19 @@ export type ResourceCommand = {
 const RESOURCE_SOURCES = new Set(["extension", "prompt", "skill"])
 
 export function resourceSourceLabel(source: string): string {
-  if (source === "extension") return "扩展命令"
-  if (source === "prompt") return "模板"
-  if (source === "skill") return "技能"
-  return source || "资源"
+  if (source === "extension") return t("Extension commands")
+  if (source === "prompt") return t("Templates")
+  if (source === "skill") return t("Skills")
+  return source || t("Resources")
 }
 
-/** 内置命令不在 get_commands 里；source=builtin（或 kind=builtin）即使出现也只当说明，不执行。 */
+/** Built-in commands are not in `get_commands`; even if source=builtin (or kind=builtin) appears, treat as info only and do not execute. */
 export function isExecutableResource(source: unknown, kind?: unknown): boolean {
   if (typeof kind === "string" && kind.trim().toLowerCase() === "builtin") return false
   return typeof source === "string" && RESOURCE_SOURCES.has(source.trim().toLowerCase())
 }
 
-/** 把 get_commands 回包整理成菜单可用的清单：去重、去掉脏条目，保留原始大小写。 */
+/** Normalize a `get_commands` response into a menu-ready list: deduplicate, drop malformed entries, and preserve original casing. */
 export function parseResourceCommands(data: unknown): ResourceCommand[] {
   const raw =
     data && typeof data === "object" && Array.isArray((data as { commands?: unknown }).commands)
@@ -80,7 +81,7 @@ export function parseResourceCommands(data: unknown): ResourceCommand[] {
     seen.add(key)
     const source = typeof rec.source === "string" ? rec.source.trim().toLowerCase() : ""
     const kind = typeof rec.kind === "string" ? rec.kind.trim().toLowerCase() : ""
-    // 内置命令不在 get_commands 的清单语义里；即使旧/新本机混进来，也不建执行行。
+    // Built-in commands are outside `get_commands` semantics; skip even if an old/new host mixes them in.
     if (source === "builtin" || kind === "builtin") continue
     out.push({
       name,
@@ -93,8 +94,8 @@ export function parseResourceCommands(data: unknown): ResourceCommand[] {
 }
 
 /**
- * 整段命令名命中清单（先区分大小写，再忽略大小写回退）。
- * 只认整名：`/review extra` 的 name 是 review；前缀不算，未知名返回 null，普通正文不误触。
+ * Exact command name match in the list (case-sensitive first, then case-insensitive fallback).
+ * Full name only: `/review extra` has name `review`; prefixes do not match, unknown names return null, and normal prose never triggers.
  */
 export function matchResourceCommand(commands: readonly ResourceCommand[] | unknown, rawName: unknown): ResourceCommand | null {
   if (!Array.isArray(commands) || typeof rawName !== "string") return null
@@ -107,7 +108,7 @@ export function matchResourceCommand(commands: readonly ResourceCommand[] | unkn
   return list.find((item) => item && item.name.toLowerCase() === folded) ?? null
 }
 
-/** 执行时用清单里的规范名字（pi 区分大小写），参数原文保留（引号、$1 等都交给本机展开）。 */
+/** Execute using the canonical list name (pi is case-sensitive); keep args verbatim (quotes, $1, etc. are expanded by the host). */
 export function resourceCommandText(name: unknown, arg: unknown): string {
   const clean = typeof name === "string" ? name.trim().replace(/^\/+/, "") : ""
   if (!clean) return ""
@@ -116,9 +117,9 @@ export function resourceCommandText(name: unknown, arg: unknown): string {
 }
 
 /**
- * 资源命令的执行帧参数：走 prompt 命令注入并要求 pi 展开模板/技能（expandPromptTemplates）。
- * 只有明确选中清单里的命令才会走到这里；普通正文永远不带这个开关。
- * 忙时按输入卡的投递方式排队，扩展不认识该参数时会按 steer 处理。
+ * Frame params for resource command execution: sent via `prompt` asking pi to expand templates/skills (`expandPromptTemplates`).
+ * Only explicitly selected list commands reach this path; plain prose never sets this flag.
+ * While busy, queues per the composer delivery mode; extensions that do not recognize this param treat it as `steer`.
  */
 export function resourceExecArgs(text: string, options?: { busy?: boolean; followUp?: boolean }): Record<string, unknown> {
   const args: Record<string, unknown> = { message: text, expandPromptTemplates: true }
@@ -127,8 +128,8 @@ export function resourceExecArgs(text: string, options?: { busy?: boolean; follo
 }
 
 /**
- * 思考级别整段匹配。written 先 trim；只和 levels 里的非空字符串比，不区分大小写。
- * 命中返回列表里的原字符串（同时命中取第一项）。前缀不算，没有命中返回 null。
+ * Exact thinking-level match. Trim `written`; compare case-insensitively only against non-empty strings in `levels`.
+ * Returns the original string from the list on match (first item if tied). Prefixes do not match; returns null on miss.
  */
 export function matchThinkingLevel(levels: unknown, written: unknown): string | null {
   if (typeof written !== "string" || !Array.isArray(levels)) return null
@@ -159,12 +160,12 @@ function modelIdentity(item: unknown): ModelIdentity | null {
 }
 
 /**
- * 模型整段匹配。written 先 trim；空或 models 不是数组返回 null。
- * 只认对象项：provider 为非空字符串，模型 id 用非空 modelId，否则非空 id。
- * 比较不区分大小写，命中返回该项原来的 provider 和模型 id。名字和前缀都不算。
- * 先比整段 provider/模型 id：一条返回，多于一条返回 null 且不再比裸 id。
- * 零条且 written 含 / 时只在第一个 / 切开，两侧 trim 后都非空再分别比；一条返回，多于一条返回 null。
- * 再比裸模型 id 与整段 written：一条返回，否则 null。
+ * Exact model match. Trim `written`; return null if empty or `models` is not an array.
+ * Only object entries count: non-empty string `provider`, model id from non-empty `modelId` else non-empty `id`.
+ * Comparison is case-insensitive; returns original `provider` and model id. Display names and prefixes do not match.
+ * First compare full `provider/modelId`: return if unique, return null (without checking bare id) if >1 match.
+ * If 0 matches and `written` contains `/`, split on the first `/` only, trim both sides, require both non-empty, and compare separately; return if unique, null if >1.
+ * Finally compare bare model id against full `written`: return if unique, else null.
  */
 export function matchExactModel(models: unknown, written: unknown): { provider: string; modelId: string } | null {
   if (typeof written !== "string" || !Array.isArray(models)) return null
@@ -208,7 +209,7 @@ function isSearchBoundary(ch: string): boolean {
   return /\s/.test(ch) || ch === "-" || ch === "_" || ch === "." || ch === "/" || ch === ":"
 }
 
-/** 小写词在小写文本里从左到右做子序列：indexOf 只取上一处之后的第一处。命中返回分数，否则 null。 */
+/** Left-to-right subsequence match of a lowercase term in lowercase text: indexOf takes the first match after the previous one. Returns score or null. */
 function scoreModelWord(haystack: string, word: string): number | null {
   if (!word || word.length > haystack.length) return null
   let from = 0
@@ -234,10 +235,10 @@ function scoreModelWord(haystack: string, word: string): number | null {
   return score
 }
 
-export const SLASH_GROUP_FREQUENT = "常用"
-export const SLASH_GROUP_RESOURCES = "资源命令"
+export const SLASH_GROUP_FREQUENT = t("Common")
+export const SLASH_GROUP_RESOURCES = t("Resource commands")
 
-/** 空查询浏览时的一组菜单行；title 为 null 的组不渲染组标题（内置命令主组）。 */
+/** A menu section for empty-query browsing; sections with title === null render no header (primary built-in group). */
 export type SlashBrowseGroup<T> = { title: string | null; rows: T[] }
 
 function slashRowKey(name: string): string {
@@ -245,12 +246,12 @@ function slashRowKey(name: string): string {
 }
 
 /**
- * 空查询浏览分组（P3-5）：把内置命令行与资源命令行为「常用 / 内置 / 资源命令」三组。
- *  - 常用：按 usageOrder（已按频次/最近排好序的命令名）依次取行，内置与资源混合，
- *    取到的行从原组摘走不重复出现；组内上限 frequentLimit；无命中整组不出。
- *  - 内置优先口径与正文匹配一致：与内置同名的资源命令不进行（资源组与常用组都跳过）。
- *  - 资源组带来源组标题「资源命令」；内置主组无标题，与改造前的平铺观感衔接。
- * usageOrder 里当前清单不存在的名（别房资源、已删命令）静默跳过。
+ * Empty-query browsing groups (P3-5): split built-in and resource commands into "Frequent / Built-in / Resource commands".
+ *  - Frequent: pick rows in `usageOrder` (sorted by frequency/recency), mixing built-in and resource commands;
+ *    pulled rows are removed from their original group to avoid duplicates; capped at `frequentLimit`; omitted if empty.
+ *  - Built-in precedence matches prose matching: resource commands colliding with built-in names are excluded from both resource and frequent groups.
+ *  - Resource group carries the "Resource commands" header; built-in primary group has no header to preserve the flat look.
+ * Names in `usageOrder` absent from the current list (other rooms, deleted commands) are silently skipped.
  */
 export function groupSlashBrowse<T extends { name: string }>(
   builtins: readonly T[],
@@ -290,7 +291,7 @@ export function groupSlashBrowse<T extends { name: string }>(
   return groups
 }
 
-/** 整词是字母后接数字，或数字后接字母时，对调这两段。 */
+/** Swap halves when a whole token is letters followed by digits, or digits followed by letters. */
 function swapAlphaNumWord(word: string): string | null {
   const lettersThenDigits = /^([a-z]+)(\d+)$/.exec(word)
   if (lettersThenDigits) return lettersThenDigits[2] + lettersThenDigits[1]
@@ -310,9 +311,9 @@ function scoreModelQueryWord(haystack: string, word: string): number | null {
 }
 
 /**
- * 按选择器搜索词过滤模型。query 不是字符串、trim 后为空，或按空白和 / 切开没有词时，按原顺序返回。
- * 搜索文本是「provider provider/模型 id provider 模型 id」，显示名非空再追加。
- * 每个词都要匹配；低分在前，同分保持原相对顺序。
+ * Filter models by picker search query. Returns original order if `query` is not a string, empty after trim, or yields no tokens split by whitespace/`/`.
+ * Search text is "provider provider/modelId provider modelId", appending display name if non-empty.
+ * Every token must match; lower score sorts first, ties preserve original order.
  */
 export function filterModelsBySelectorQuery<T>(models: readonly T[] | unknown, query: unknown): T[] {
   if (!Array.isArray(models)) return []

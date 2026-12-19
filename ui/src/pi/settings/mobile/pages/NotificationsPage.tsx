@@ -1,9 +1,9 @@
 /**
- * 手机端设置 · 通知（整页 ○ 纯本地；未读角标按 ◐ 只读）。
+ * Mobile settings · Notifications (whole page is local; unread badge is read-only).
  *
- * 提醒时机 / 提醒条件 / 提示音：浏览器侧实现，改完即写本机偏好。
- * Android 16+ / ColorOS 16+ 原生应用内提供「流体云 / 实时活动」控制与预览；
- * iOS 16.1+ 原生应用内提供「灵动岛 / 实时活动」控制、实时效果预览与系统权限直达入口。
+ * Timing / condition / sound: browser-side prefs persisted locally immediately.
+ * Android 16+ / ColorOS 16+ native apps provide Fluid Cloud / Live Updates controls and preview;
+ * iOS 16.1+ native apps provide Dynamic Island / Live Activities controls, live preview, and system settings link.
  */
 import { useCallback, useEffect, useState } from "react"
 import { isAndroidNative, isIosNative } from "@/relay/relayEndpoint"
@@ -32,10 +32,11 @@ import {
   MobileStatusLine,
   MobileSwitch,
 } from "../atoms.tsx"
+import { t } from "../../../../i18n/index.ts"
 
 const CONDITION_OPTIONS = [
-  { value: "away", title: "仅当我不在页面时" },
-  { value: "always", title: "总是提醒" },
+  { value: "away", title: t("Only when I’m away from the page") },
+  { value: "always", title: t("Always remind me") },
 ] as const
 
 export function NotificationsPage() {
@@ -88,7 +89,7 @@ export function NotificationsPage() {
       const res = await androidLiveUpdateRequestBatteryOptimization()
       refreshLiveStatus()
       if (res.alreadyIgnoring) {
-        act.notify("已允许后台持续运行")
+        act.notify(t("Background keep-alive is already enabled"))
       }
     })()
   }
@@ -100,25 +101,25 @@ export function NotificationsPage() {
       const perm = await androidLiveUpdateRequestPermission()
       if (android && perm && !perm.granted) {
         setDemoRunning(false)
-        act.notify("请先在系统设置中开启通知权限", "warn")
+        act.notify(t("Enable notification permission in system settings first"), "warn")
         return
       }
       const res = await androidLiveUpdateRunDemo()
       refreshLiveStatus()
       if (ios) {
         if (res.ok) {
-          act.notify("已触发灵动岛四阶段演示（Working → Thinking → Running → Worked）")
+          act.notify(t("Dynamic Island 4-stage preview started (Working → Thinking → Running → Worked)"))
         } else {
-          act.notify("已启动应用内灵动胶囊演示；若未上岛请点「开启灵动岛权限」")
+          act.notify(t("In-app live capsule preview started; tap \"Enable Live Activities\" for Dynamic Island"))
         }
       } else if (res.ok) {
         act.notify(
           res.canPostPromoted
-            ? "已触发流体云五阶段演示（Working → Thinking → Running → Asking → Worked）"
-            : "已发送实时进度通知；若未上岛请点「开启流体云权限」",
+            ? t("Fluid Cloud 5-stage preview started (Working → Thinking → Running → Asking → Worked)")
+            : t("Live notification sent; tap \"Enable Live Updates\" if not shown in capsule"),
         )
       } else {
-        act.notify("无法启动实时活动演示，请检查通知权限", "warn")
+        act.notify(t("Could not start live preview; check notification permission"), "warn")
       }
       window.setTimeout(() => setDemoRunning(false), 12500)
     })()
@@ -132,12 +133,12 @@ export function NotificationsPage() {
     if (nativeMobile) {
       void nativeRequestNotificationPermission().then((ok) => {
         if (ok) act.setPref("notifySystem", true)
-        else act.notify("未授予系统通知权限", "warn")
+        else act.notify(t("System notification permission not granted"), "warn")
       })
       return
     }
     if (typeof Notification === "undefined") {
-      act.notify("当前浏览器不支持系统通知", "warn")
+      act.notify(t("This browser doesn’t support system notifications"), "warn")
       return
     }
     if (Notification.permission === "granted") {
@@ -145,32 +146,32 @@ export function NotificationsPage() {
       return
     }
     if (Notification.permission === "denied") {
-      act.notify("浏览器已拦截系统通知，请在站点权限中开启", "warn")
+      act.notify(t("The browser has blocked system notifications. Enable them in site permissions."), "warn")
       return
     }
     void Notification.requestPermission().then((perm) => {
       if (perm === "granted") act.setPref("notifySystem", true)
-      else act.notify("未授予系统通知权限", "warn")
+      else act.notify(t("System notification permission not granted"), "warn")
     })
   }
 
   const liveStatusText = ios
     ? !liveStatus
-      ? "检测中…"
+      ? t("Checking…")
       : liveStatus.canPostPromoted
-        ? "已就绪 · 支持灵动岛上岛"
+        ? t("Ready · Dynamic Island active")
         : liveStatus.supported
-          ? "需在系统设置开启实时活动"
-          : "应用内灵动胶囊模式"
+          ? t("Enable Live Updates in system settings")
+          : t("In-app live capsule mode")
     : !liveStatus
-      ? "检测中…"
+      ? t("Checking…")
       : !liveStatus.notificationGranted
-        ? "未开启通知权限"
+        ? t("Notification permission off")
         : liveStatus.supported
           ? liveStatus.canPostPromoted
-            ? "已就绪 · 支持流体云上岛"
-            : "需在系统设置开启实时活动"
-          : "状态栏实时进度模式"
+            ? t("Ready · Live Updates active")
+            : t("Enable Live Updates in system settings")
+          : t("Standard live progress notification")
 
   const liveReady = ios
     ? Boolean(!liveStatus || liveStatus.canPostPromoted || !liveStatus.supported)
@@ -179,47 +180,47 @@ export function NotificationsPage() {
   return (
     <MobilePageBody page="notifications">
       {nativeMobile ? (
-        <MobileGroup label={ios ? "灵动岛 / 实时活动" : "流体云 / 实时活动"}>
+        <MobileGroup label={ios ? t("Dynamic Island / Live Activities") : t("Fluid Cloud / Live Updates")}>
           <PiLiveIslandPreview platform={ios ? "ios" : "android"} />
           <MobileRow
-            title={ios ? "灵动岛与锁屏实时活动" : "状态栏实时胶囊"}
-            tooltip="对话运行时以全英文胶囊显示 Working / Thinking / Running / Asking，展开可看任务进度、实时思考或模型提问，完成后显示 Worked"
+            title={ios ? t("Dynamic Island & Lock Screen") : t("Live status capsule")}
+            tooltip={t("Shows Working / Thinking / Running / Asking in the capsule, task progress, live thinking, or model questions in the card, and Worked when finished")}
           >
             <MobileSwitch
-              label={ios ? "灵动岛与锁屏实时活动" : "状态栏实时胶囊"}
+              label={ios ? t("Dynamic Island & Lock Screen") : t("Live status capsule")}
               checked={liveEnabled}
               onChange={toggleLiveUpdate}
             />
           </MobileRow>
-          <MobileRow title="系统授权状态">
+          <MobileRow title={t("System permission")}>
             <MobileStatusLine tone={liveReady ? "online" : "offline"}>{liveStatusText}</MobileStatusLine>
           </MobileRow>
           {android && liveStatus ? (
             <MobileRow
-              title="后台保活状态"
-              tooltip="允许后台运行可防止 ColorOS 切后台 5 秒后冻结动画与完成回调"
+              title={t("Background keep-alive")}
+              tooltip={t("Allowing background activity prevents ColorOS from pausing live animations after 5s in background")}
             >
               <MobileStatusLine tone={liveStatus.ignoringBatteryOptimizations ? "online" : "offline"}>
-                {liveStatus.ignoringBatteryOptimizations ? "已开启 · 切后台持续动画" : "建议开启 · 防止切后台暂停"}
+                {liveStatus.ignoringBatteryOptimizations ? t("Enabled · Animates smoothly in background") : t("Recommended · Prevents background freeze")}
               </MobileStatusLine>
             </MobileRow>
           ) : null}
           <MobileActionBar>
             <MobileActionButton
-              title={ios ? "开启灵动岛权限" : "开启流体云权限"}
-              label={ios ? "开启灵动岛权限" : "开启流体云权限"}
+              title={ios ? t("Enable Live Activities") : t("Enable Live Updates")}
+              label={ios ? t("Enable Live Activities") : t("Enable Live Updates")}
               onClick={handleOpenLiveSettings}
             />
             {android && liveStatus && !liveStatus.ignoringBatteryOptimizations ? (
               <MobileActionButton
-                title="允许后台保活"
-                label="允许后台保活"
+                title={t("Allow Background")}
+                label={t("Allow Background")}
                 onClick={handleRequestBatteryKeepAlive}
               />
             ) : null}
             <MobileActionButton
-              title={ios ? "测试灵动岛" : "测试流体云"}
-              label={demoRunning ? "演示中…" : ios ? "测试灵动岛" : "测试流体云"}
+              title={ios ? t("Test Dynamic Island") : t("Test Live Capsule")}
+              label={demoRunning ? t("Running demo…") : ios ? t("Test Dynamic Island") : t("Test Live Capsule")}
               disabled={demoRunning}
               onClick={handleTestLiveUpdate}
             />
@@ -227,33 +228,33 @@ export function NotificationsPage() {
         </MobileGroup>
       ) : null}
 
-      <MobileGroup label="提醒时机">
-        <MobileRow title="等你回答时">
+      <MobileGroup label={t("When to remind")}>
+        <MobileRow title={t("When waiting for your response")}>
           <MobileSwitch
-            label="等你回答时提醒"
+            label={t("Remind me when waiting for your response")}
             checked={prefs.notifyWaiting}
             onChange={(checked) => act.setPref("notifyWaiting", checked)}
           />
         </MobileRow>
-        <MobileRow title="出错时">
+        <MobileRow title={t("On error")}>
           <MobileSwitch
-            label="出错时提醒"
+            label={t("Remind me on error")}
             checked={prefs.notifyError}
             onChange={(checked) => act.setPref("notifyError", checked)}
           />
         </MobileRow>
-        <MobileRow title="任务完成时">
+        <MobileRow title={t("When task is complete")}>
           <MobileSwitch
-            label="任务完成时提醒"
+            label={t("Remind me when the task is complete")}
             checked={prefs.notifyComplete}
             onChange={(checked) => act.setPref("notifyComplete", checked)}
           />
         </MobileRow>
       </MobileGroup>
 
-      <MobileGroup label="提醒条件">
+      <MobileGroup label={t("Reminder conditions")}>
         <MobileOptionList
-          label="提醒条件"
+          label={t("Reminder conditions")}
           marker="radio"
           value={prefs.notifyOnlyWhenAway ? "away" : "always"}
           options={CONDITION_OPTIONS}
@@ -261,21 +262,21 @@ export function NotificationsPage() {
         />
       </MobileGroup>
 
-      <MobileGroup label="方式">
-        <MobileRow title="提示音">
+      <MobileGroup label={t("Method")}>
+        <MobileRow title={t("Notification sound")}>
           <MobileSwitch
-            label="提示音"
+            label={t("Notification sound")}
             checked={prefs.notifySound}
             onChange={(checked) => act.setPref("notifySound", checked)}
           />
         </MobileRow>
-        <MobileRow title="未读角标">
-          <MobileSwitch label="未读角标" checked={prefs.notifyBadge} onChange={(checked) => act.setPref("notifyBadge", checked)} />
+        <MobileRow title={t("Unread badge")}>
+          <MobileSwitch label={t("Unread badge")} checked={prefs.notifyBadge} onChange={(checked) => act.setPref("notifyBadge", checked)} />
         </MobileRow>
-        <MobileRow title="系统桌面通知" tooltip="离开页面时通过浏览器发送系统通知（不含对话正文）">
-          <MobileSwitch label="系统桌面通知" checked={prefs.notifySystem} onChange={toggleSystemNotify} />
+        <MobileRow title={t("System desktop notification")} tooltip={t("Send system notifications through the browser when you leave the page (does not include conversation content)")}>
+          <MobileSwitch label={t("System desktop notification")} checked={prefs.notifySystem} onChange={toggleSystemNotify} />
         </MobileRow>
-        <MobileReadOnlyRow title="当前方式" value={prefs.notifySystem ? "应用内提醒 + 系统通知" : "应用内提醒"} />
+        <MobileReadOnlyRow title={t("Current method")} value={prefs.notifySystem ? t("In-app reminders + system notifications") : t("In-app reminders")} />
       </MobileGroup>
     </MobilePageBody>
   )

@@ -1,11 +1,11 @@
 /**
- * 镜像同步状态机（不依赖 React，便于单测）。
+ * Mirror sync state machine (no React dependency for easy unit testing).
  *
- * relay 存储给每条落盘记录（message_end / remote_message）分配递增 seq，存储被重置时换新 rev。
- *  - 全量快照：{rev, seq, messages}
- *  - 增量快照：{delta:true, rev, baseSeq, seq, messages}——断线重连带 since 的回复，或扩展补尾部后的广播
- *  - room_event：落盘的事件带 {seq, rev}，流式事件不带
- * viewer 记住 {rev, seq}：重复帧丢弃，缺口带 since 补增量，rev 变了要全量。
+ * Relay storage assigns increasing seq numbers to persisted records (message_end / remote_message), rotating rev on reset.
+ *  - Full snapshot: {rev, seq, messages}
+ *  - Delta snapshot: {delta:true, rev, baseSeq, seq, messages} (reconnect reply with `since`, or tail-fill broadcast)
+ *  - room_event: persisted events carry {seq, rev}; streaming events do not
+ * Viewer tracks {rev, seq}: ignores duplicates, requests delta with `since` on gaps, requests full on rev change.
  */
 
 export type SyncState = { room: string; rev: string | null; seq: number }
@@ -30,9 +30,8 @@ export function snapshotStep(
   const seq = num(frame.seq)
   const seqKnown = typeof frame.seq === "number" && Number.isFinite(frame.seq)
   if (frame.delta !== true) {
-    // 全量快照同样是"某世代的某个 seq"：迟到的旧全量（同世代、seq 小于现值）必须整帧忽略，
-    // 否则会把已经应用的增量打回去——序号倒退、正文重复出现（UI·relay 中-2）。
-    // 无 rev 的旧 relay / 没带 seq 的帧没有可比世代，按原口径整份接受。
+    // Full snapshots also belong to a specific (rev, seq): ignore late stale full frames (same rev, lower seq)
+    // so already-applied deltas aren't rolled back (UI relay M-2). Legacy frames without rev/seq are accepted as before.
     if (rev !== null && sync.rev === rev && seqKnown && seq < sync.seq) return { action: "ignore", next: sync }
     return { action: "full", next: { room: sync.room, rev, seq } }
   }
@@ -48,7 +47,7 @@ export function eventStep(sync: SyncState, seqValue: unknown, revValue: unknown)
   if (!seq) return { action: "apply", next: sync }
   const rev = str(revValue)
   if (rev && rev !== sync.rev) {
-    // 房间存储刚被创建（订阅时还没有任何记录）：第一条记录直接接上
+    // Room storage was just created (empty on subscribe): attach directly to the first record
     if (!sync.rev && sync.seq === 0 && seq === 1) return { action: "apply", next: { ...sync, rev, seq } }
     return { action: "resync-full", next: sync }
   }

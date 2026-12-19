@@ -39,8 +39,8 @@ function readSource(relPath) {
   return fs.readFileSync(path.join(ROOT, relPath), "utf8")
 }
 
-describe("ui/src/shell/filePreview.ts：文件引用解析与正文裸路径识别", () => {
-  test("parseFileTarget / formatFileTarget 支持单行、行列、行范围和 file:// URI", () => {
+describe("ui/src/shell/filePreview.ts: file reference parsing and bare path detection", () => {
+  test("parseFileTarget / formatFileTarget support line, line:col, range, and file:// URIs", () => {
     assert.deepEqual(parseFileTarget("extension/src/bridge.ts"), { path: "extension/src/bridge.ts" })
     assert.deepEqual(parseFileTarget("extension/src/bridge.ts:12"), { path: "extension/src/bridge.ts", line: 12 })
     assert.deepEqual(parseFileTarget("extension/src/bridge.ts:12:5"), { path: "extension/src/bridge.ts", line: 12 })
@@ -58,7 +58,7 @@ describe("ui/src/shell/filePreview.ts：文件引用解析与正文裸路径识�
     assert.equal(formatFileTarget("extension/src/bridge.ts"), "extension/src/bridge.ts")
   })
 
-  test("looksLikeFilePath 覆盖常见扩展名与无扩展名，排除 URL/版本/域名", () => {
+  test("looksLikeFilePath covers common extensions and extensionless names while rejecting URLs/versions/domains", () => {
     for (const ok of [
       "sessions/abc.jsonl",
       "deploy/attach.cjs:1185-1219",
@@ -71,7 +71,7 @@ describe("ui/src/shell/filePreview.ts：文件引用解析与正文裸路径识�
       ".env.local",
       "Dockerfile",
     ]) {
-      assert.equal(looksLikeFilePath(ok), true, `应识别为文件: ${ok}`)
+      assert.equal(looksLikeFilePath(ok), true, `should match file: ${ok}`)
     }
     for (const bad of [
       "https://github.com/Xpropel/Pi-Remote/blob/main/README.md",
@@ -82,11 +82,11 @@ describe("ui/src/shell/filePreview.ts：文件引用解析与正文裸路径识�
       "--allow-remote",
       "plainIdentifier",
     ]) {
-      assert.equal(looksLikeFilePath(bad), false, `不应识别为文件: ${bad}`)
+      assert.equal(looksLikeFilePath(bad), false, `should not match file: ${bad}`)
     }
   })
 
-  test("parseFileLinkTarget 识别本地 Markdown 链接与 file:// URI，严格挡住危险协议与外链", () => {
+  test("parseFileLinkTarget accepts local Markdown links and file:// URIs while blocking unsafe schemes and external links", () => {
     assert.deepEqual(parseFileLinkTarget("file:///Users/a/CLI/Pi-Remote/README.md#L10-L20"), {
       path: "/Users/a/CLI/Pi-Remote/README.md",
       line: 10,
@@ -130,36 +130,36 @@ describe("ui/src/shell/filePreview.ts：文件引用解析与正文裸路径识�
       "file://evil.example/share/a.txt",
       "www.example.com/a.md",
     ]) {
-      assert.equal(parseFileLinkTarget(bad), null, `不应解析为本地文件链接: ${bad}`)
+      assert.equal(parseFileLinkTarget(bad), null, `should not parse as local file link: ${bad}`)
     }
   })
 
-  test("splitBareFileRefs 在中英文正文中精准切出裸文件路径，不误伤 URL/库名/版本号", () => {
-    const segs = splitBareFileRefs("已更新 extension/src/bridge.ts:160-170，并创建 D:/pi-myself/AGENTS.md（新建）。")
+  test("splitBareFileRefs extracts bare file paths from prose with punctuation without touching URLs/libraries/versions", () => {
+    const segs = splitBareFileRefs("Updated extension/src/bridge.ts:160-170, and created D:/pi-myself/AGENTS.md (new).")
     const files = segs.filter((s) => s.kind === "file")
     assert.equal(files.length, 2)
     assert.deepEqual(files[0].target, { path: "extension/src/bridge.ts", line: 160, endLine: 170 })
     assert.deepEqual(files[1].target, { path: "D:/pi-myself/AGENTS.md" })
-    assert.equal(segs.map((s) => (s.kind === "text" ? s.text : s.raw)).join(""), "已更新 extension/src/bridge.ts:160-170，并创建 D:/pi-myself/AGENTS.md（新建）。")
+    assert.equal(segs.map((s) => (s.kind === "text" ? s.text : s.raw)).join(""), "Updated extension/src/bridge.ts:160-170, and created D:/pi-myself/AGENTS.md (new).")
 
-    // URL 后紧接中文逗号与裸路径：URL 保持纯文本，后面的本地路径照样可点
-    const mixed = splitBareFileRefs("详见 https://github.com/Xpropel/Pi-Remote/blob/main/README.md，本地在 deploy/attach.cjs:1190。")
+    // Full-width comma & period boundary after URL: URL stays plain text while local path remains clickable
+    const mixed = splitBareFileRefs("See https://github.com/Xpropel/Pi-Remote/blob/main/README.md\uff0c local copy at deploy/attach.cjs:1190\u3002")
     const mixedFiles = mixed.filter((s) => s.kind === "file")
     assert.equal(mixedFiles.length, 1)
     assert.deepEqual(mixedFiles[0].target, { path: "deploy/attach.cjs", line: 1190 })
 
-    // 不误伤常见库名、版本号、斜杠词组与 user@host
+    // Does not falsely match library names, version numbers, slash phrases, or user@host
     for (const plain of [
-      "使用 Node.js v22.23.4 和 React.tsx 渲染",
-      "支持 read/edit/write 与 HTTP/1.1 协议",
-      "推送到 user@host/repo/file.ts",
+      "Rendered with Node.js v22.23.4 and React.tsx",
+      "Supports read/edit/write and HTTP/1.1 protocol",
+      "Push to user@host/repo/file.ts",
     ]) {
       const out = splitBareFileRefs(plain)
-      assert.equal(out.filter((s) => s.kind === "file").length, 0, `不应切出文件: ${plain}`)
+      assert.equal(out.filter((s) => s.kind === "file").length, 0, `should not match file: ${plain}`)
     }
   })
 
-  test("resolveRelativeFilePath 与 resolveFileRefFromItems 正确解析相对路径与短文件名", () => {
+  test("resolveRelativeFilePath and resolveFileRefFromItems resolve relative paths and short filenames", () => {
     assert.equal(resolveRelativeFilePath("docs/guide/intro.md", "../api.md#L12-L20"), "docs/api.md#L12-L20")
     assert.equal(resolveRelativeFilePath("AGENTS.md", "./README.md"), "README.md")
     assert.equal(resolveRelativeFilePath("docs/guide/intro.md", "extension/src/bridge.ts#L5"), "extension/src/bridge.ts#L5")
@@ -179,14 +179,14 @@ describe("ui/src/shell/filePreview.ts：文件引用解析与正文裸路径识�
       "ui/src/components/pi/conversation/PiApprovalCard.tsx#L40-L55",
     )
     assert.equal(resolveFileRefFromItems("bridge-dialog.ts:18", items), "extension/src/bridge-dialog.ts#L18")
-    // 显式 ./ 相对路径或绝对路径不改写
+    // Explicit ./ relative or absolute paths are left unchanged
     assert.equal(resolveFileRefFromItems("./PiApprovalCard.tsx#L1", items), "./PiApprovalCard.tsx#L1")
     assert.equal(resolveFileRefFromItems("/abs/PiApprovalCard.tsx", items), "/abs/PiApprovalCard.tsx")
   })
 })
 
-describe("model/filePayload.ts：支持可选 resolvedPath", () => {
-  test("直达回包不凭空多出 resolvedPath；后缀反查回包保留 resolvedPath", () => {
+describe("model/filePayload.ts: supports optional resolvedPath", () => {
+  test("direct replies omit resolvedPath; suffix-lookup replies preserve resolvedPath", () => {
     const direct = filePayloadOf({ name: "a.ts", mimeType: "text/plain", size: 5, encoding: "utf8", data: "hello", truncated: false })
     assert.equal("resolvedPath" in direct, false)
 
@@ -203,8 +203,8 @@ describe("model/filePayload.ts：支持可选 resolvedPath", () => {
   })
 })
 
-describe("扩展 + attach.cjs：cwd 内后缀反查与归档会话设备级 get_file", () => {
-  test("extension readFileInRoot：直达保持原契约，ENOENT 后缀反查附带 resolvedPath 且不穿透符号链接/node_modules", (t) => {
+describe("extension + attach.cjs: cwd suffix lookup and device-level get_file for archived sessions", () => {
+  test("extension readFileInRoot: direct path keeps contract; ENOENT suffix lookup adds resolvedPath and blocks symlinks/node_modules", (t) => {
     const root = tmpDir("pi-ext-file-")
     const outside = tmpDir("pi-ext-out-")
     t.after(() => {
@@ -232,13 +232,13 @@ describe("扩展 + attach.cjs：cwd 内后缀反查与归档会话设备级 get_
     const byPartial = ext.readFileInRoot(root, "src/PiFilePane.tsx")
     assert.equal(byPartial.resolvedPath, "ui/src/PiFilePane.tsx")
 
-    // node_modules 跳过，逃逸符号链接绝不返回
+    // Skips node_modules and never follows escaping symlinks
     assert.throws(() => ext.readFileInRoot(root, "hidden.ts"), (e) => e.code === "not_found")
     assert.throws(() => ext.readFileInRoot(root, "escape.txt"), (e) => e.code === "not_found" || e.code === "cwd_not_allowed")
     assert.throws(() => ext.readFileInRoot(root, "../secret.txt"), (e) => e.code === "cwd_not_allowed")
   })
 
-  test("deploy/lib/read-file.cjs 与 attach.cjs onGetFile：支持白名单 cwd、sessionId 归档目录与严格越界拒绝", async (t) => {
+  test("deploy/lib/read-file.cjs and attach.cjs onGetFile: allowlisted cwd, archived sessionId dir, and strict rejection", async (t) => {
     const projectDir = tmpDir("pi-proj-")
     const archivedDir = tmpDir("pi-arch-")
     const forbiddenDir = tmpDir("pi-forbid-")
@@ -280,35 +280,35 @@ describe("扩展 + attach.cjs：cwd 内后缀反查与归档会话设备级 get_
       return true
     }
 
-    // 1. 允许项目目录 + 后缀反查
+    // 1. Allowed project dir + suffix lookup
     await ctl.onGetFile({ id: "r1", type: "command", command: "get_file", args: { path: "app.ts", cwd: projectDir } })
     assert.equal(replies.at(-1).ok, true)
     assert.equal(replies.at(-1).data.resolvedPath, "src/app.ts")
     assert.equal(replies.at(-1).data.data, "console.log(1)\n")
 
-    // 2. 归档会话 sessionId 校验（目录虽不在 projects，但与真实会话头一致 → 允许）
+    // 2. Archived sessionId check (outside projects but matches real session header -> allowed)
     await ctl.onGetFile({ id: "r2", type: "command", command: "get_file", args: { path: "AGENTS.md", cwd: archivedDir, sessionId: "sess-archived" } })
     assert.equal(replies.at(-1).ok, true)
     assert.equal(replies.at(-1).data.data, "# Agent Rules\n")
 
-    // 3. 伪造 cwd 与 sessionId 不一致 → 拒绝 cwd_not_allowed
+    // 3. Forged cwd mismatched with sessionId -> cwd_not_allowed
     await ctl.onGetFile({ id: "r3", type: "command", command: "get_file", args: { path: "secret.txt", cwd: forbiddenDir, sessionId: "sess-archived" } })
     assert.equal(replies.at(-1).ok, false)
     assert.equal(replies.at(-1).code, "cwd_not_allowed")
 
-    // 4. 未授权目录直接读取 → 拒绝 cwd_not_allowed
+    // 4. Unauthorized directory read -> cwd_not_allowed
     await ctl.onGetFile({ id: "r4", type: "command", command: "get_file", args: { path: "secret.txt", cwd: forbiddenDir } })
     assert.equal(replies.at(-1).ok, false)
     assert.equal(replies.at(-1).code, "cwd_not_allowed")
 
-    // 5. 路径穿越 → 拒绝 cwd_not_allowed
+    // 5. Path traversal -> cwd_not_allowed
     await ctl.onGetFile({ id: "r5", type: "command", command: "get_file", args: { path: "../secret.txt", cwd: projectDir } })
     assert.equal(replies.at(-1).ok, false)
     assert.equal(replies.at(-1).code, "cwd_not_allowed")
   })
 })
 
-describe("relay/viewer.js：带 cwd/sessionId 的 get_file 精准路由", () => {
+describe("relay/viewer.js: cwd/sessionId-aware get_file routing", () => {
   function wsClient(port) {
     const ws = new WebSocket(`ws://127.0.0.1:${port}`)
     const queue = []
@@ -349,7 +349,7 @@ describe("relay/viewer.js：带 cwd/sessionId 的 get_file 精准路由", () => 
     }
   }
 
-  test("活动房间在项目 A 时，针对项目 B 的 get_file 直达 attach 设备连接而非误发给项目 A", async (t) => {
+  test("when room A is active, get_file for project B routes directly to attach instead of room A", async (t) => {
     const dataDir = tmpDir("pi-relay-file-")
     t.after(() => fs.rmSync(dataDir, { recursive: true, force: true }))
     const LOCAL_TOK = "test-local-token-file-refs"
@@ -396,7 +396,7 @@ describe("relay/viewer.js：带 cwd/sessionId 的 get_file 精准路由", () => 
     viewerConn.send({ type: "auth", role: "viewer", token: VIEWER_TOK })
     await viewerConn.wait((f) => f.type === "auth_result")
 
-    // 1. 请求 /work/b 的文件（没有对应在线房间）→ 应路由给 attachConn，绝不落到 room-a
+    // 1. Request file in /work/b (no online room) -> routes to attachConn, never room-a
     viewerConn.send({
       type: "command",
       id: "gf-b",
@@ -411,7 +411,7 @@ describe("relay/viewer.js：带 cwd/sessionId 的 get_file 精准路由", () => 
     assert.equal(ackB.ok, true)
     assert.equal(ackB.data.data, "ok")
 
-    // 2. 请求 /work/a 的文件（有同 cwd 在线房间 room-a）→ 优先路由给 roomConn
+    // 2. Request file in /work/a (matching online room-a) -> prefers roomConn
     viewerConn.send({
       type: "command",
       id: "gf-a",
@@ -428,8 +428,8 @@ describe("relay/viewer.js：带 cwd/sessionId 的 get_file 精准路由", () => 
   })
 })
 
-describe("UI 接线契约：PiProse / PiFilePane / PaneContainer / TranscriptContainer / useRelay", () => {
-  test("PiProse 支持 Markdown 本地文件链接、行号范围与裸路径芯片，思考块不受影响", () => {
+describe("UI wiring contracts: PiProse / PiFilePane / PaneContainer / TranscriptContainer / useRelay", () => {
+  test("PiProse supports local Markdown file links, line ranges, and bare path chips without touching thinking blocks", () => {
     const prose = readSource("ui/src/components/pi/conversation/PiProse.tsx")
     assert.match(prose, /parseFileLinkTarget/)
     assert.match(prose, /splitBareFileRefs/)
@@ -439,7 +439,7 @@ describe("UI 接线契约：PiProse / PiFilePane / PaneContainer / TranscriptCon
     assert.doesNotMatch(thinking, /allowFile|linkifyBareFileChildren|PiFileChip/)
   })
 
-  test("PiFilePane / PaneContainer / TranscriptContainer / useRelay 接线完整", () => {
+  test("PiFilePane / PaneContainer / TranscriptContainer / useRelay wiring is complete", () => {
     const pane = readSource("ui/src/components/pi/conversation/PiFilePane.tsx")
     assert.match(pane, /data-pi-line=\{lineNo\}/)
     assert.match(pane, /data-highlighted=\{highlighted \? "true" : undefined\}/)
@@ -473,8 +473,8 @@ describe("UI 接线契约：PiProse / PiFilePane / PaneContainer / TranscriptCon
   })
 })
 
-describe("中转 5 分钟临时内存缓存与自动预上传（relay/fileCache.js + extension/src/file-prefetch.ts）", () => {
-  test("EphemeralFileCache：默认 5 分钟固定 TTL，支持别名/绝对路径命中、作用域隔离、越界拒绝与写后失效", () => {
+describe("relay 5-minute ephemeral file cache and auto-prefetch (relay/fileCache.js + extension/src/file-prefetch.ts)", () => {
+  test("EphemeralFileCache: fixed 5-minute TTL, alias/abs hits, scope isolation, traversal block, and invalidation", () => {
     assert.equal(DEFAULT_FILE_CACHE_TTL_MS, 5 * 60 * 1000)
     let clock = 1000
     const cache = new EphemeralFileCache({
@@ -496,7 +496,7 @@ describe("中转 5 分钟临时内存缓存与自动预上传（relay/fileCache.
       true,
     )
 
-    // 4 分 59 秒内：短文件名、相对路径、绝对路径均命中
+    // Within 4m59s: short name, relative path, and absolute path all hit
     clock += 4 * 60 * 1000 + 59 * 1000
     const byShort = cache.get(scopeA, "read-file.cjs")
     assert.equal(byShort.data, "module.exports")
@@ -507,17 +507,17 @@ describe("中转 5 分钟临时内存缓存与自动预上传（relay/fileCache.
     const byAbs = cache.get(scopeA, "D:/pi-myself/deploy/lib/read-file.cjs")
     assert.equal(byAbs.data, "module.exports")
 
-    // 作用域隔离 & 越界路径绝不命中缓存
+    // Scope isolation & traversal paths never hit cache
     assert.equal(cache.get(scopeB, "read-file.cjs"), null)
     assert.equal(cache.get(scopeA, "../pi-myself/deploy/lib/read-file.cjs"), null)
 
-    // 满 5 分钟（不因上面读取而续期）：立即过期并释放内存
+    // After 5m (reads do not renew TTL): expires and frees memory immediately
     clock += 1000
     assert.equal(cache.get(scopeA, "read-file.cjs"), null)
     assert.equal(cache.stats().count, 0)
     assert.equal(cache.stats().totalBytes, 0)
 
-    // 写后失效：立即清除
+    // Write invalidation clears immediately
     assert.equal(
       cache.put(scopeA, {
         path: "AGENTS.md",
@@ -530,7 +530,7 @@ describe("中转 5 分钟临时内存缓存与自动预上传（relay/fileCache.
     cache.dispose()
   })
 
-  test("relay 端到端：file_cache_put 5 分钟内秒回不惊动本机；过期后立即回拉并回填；forceRefresh 与 invalidate 生效", async (t) => {
+  test("relay e2e: file_cache_put serves hits within TTL without bothering host; refetches on expiry; forceRefresh & invalidate work", async (t) => {
     const dataDir = tmpDir("pi-relay-cache-")
     t.after(() => fs.rmSync(dataDir, { recursive: true, force: true }))
     const LOCAL_TOK = "test-local-token-file-cache"
@@ -597,7 +597,7 @@ describe("中转 5 分钟临时内存缓存与自动预上传（relay/fileCache.
     viewerConn.send({ type: "auth", role: "viewer", token: VIEWER_TOK })
     await viewerConn.wait((f) => f.type === "auth_result")
 
-    // 1. 模型引用文件自动预上传（file_cache_put）
+    // 1. Auto-prefetch file referenced by model (file_cache_put)
     localConn.send({
       type: "file_cache_put",
       room: "room-cache",
@@ -607,14 +607,14 @@ describe("中转 5 分钟临时内存缓存与自动预上传（relay/fileCache.
     })
     await new Promise((r) => setTimeout(r, 20))
 
-    // 2. TTL 内点击文件 → 直接命中中转内存缓存，不发命令给本机
+    // 2. Hit within TTL -> served from relay cache without querying host
     viewerConn.send({ type: "command", id: "c-hit-1", room: "room-cache", command: "get_file", args: { path: "AGENTS.md" } })
     const ackHit = await viewerConn.wait((f) => f.type === "ack" && f.id === "c-hit-1")
     assert.equal(ackHit.ok, true)
     assert.equal(ackHit.data.data, "# cached")
-    assert.equal(localConn.popMatching((f) => f.type === "command" && f.command === "get_file"), null, "命中缓存不应向本机发 get_file")
+    assert.equal(localConn.popMatching((f) => f.type === "command" && f.command === "get_file"), null, "cache hit must not forward get_file to host")
 
-    // 3. 超过 TTL 后点击 → 立即实时向本机拉取，拉取后回填临时缓存
+    // 3. Past TTL -> pulls live from host and backfills cache
     await new Promise((r) => setTimeout(r, 110))
     viewerConn.send({ type: "command", id: "c-miss-2", room: "room-cache", command: "get_file", args: { path: "AGENTS.md" } })
     const pullFwd = await localConn.wait((f) => f.type === "command" && f.command === "get_file")
@@ -629,7 +629,7 @@ describe("中转 5 分钟临时内存缓存与自动预上传（relay/fileCache.
     assert.equal(ackMiss.ok, true)
     assert.equal(ackMiss.data.data, "# fresh")
 
-    // 4. 刚回拉写入缓存，立刻再点命中新版本；带 forceRefresh: true 时强制穿透缓存
+    // 4. Subsequent click hits refreshed entry; forceRefresh: true bypasses cache
     viewerConn.send({ type: "command", id: "c-hit-3", room: "room-cache", command: "get_file", args: { path: "AGENTS.md" } })
     const ackHit2 = await viewerConn.wait((f) => f.type === "ack" && f.id === "c-hit-3")
     assert.equal(ackHit2.data.data, "# fresh")
@@ -647,13 +647,13 @@ describe("中转 5 分钟临时内存缓存与自动预上传（relay/fileCache.
     const ackForce = await viewerConn.wait((f) => f.type === "ack" && f.id === "c-force-4")
     assert.equal(ackForce.data.data, "# forced!")
 
-    // 5. file_cache_invalidate 立即清除缓存
+    // 5. file_cache_invalidate immediately clears cache
     localConn.send({ type: "file_cache_invalidate", room: "room-cache", cwd: "/work/demo", paths: ["AGENTS.md"] })
     await new Promise((r) => setTimeout(r, 20))
     assert.equal(relay.fileCache.stats().count, 0)
   })
 
-  test("extension file-prefetch：回复结束自动提取并上传引用文件、跳过超大/加密/越界文件、write/edit 后失效", async (t) => {
+  test("extension file-prefetch: extracts and uploads referenced files, skips oversized/encrypted/escaping files, invalidates on write/edit", async (t) => {
     const dir = tmpDir("pi-prefetch-")
     t.after(() => fs.rmSync(dir, { recursive: true, force: true }))
     fs.mkdirSync(path.join(dir, "src"), { recursive: true })
@@ -662,7 +662,7 @@ describe("中转 5 分钟临时内存缓存与自动预上传（relay/fileCache.
     fs.writeFileSync(path.join(dir, "huge.txt"), "x".repeat(600 * 1024), "utf8")
 
     const extracted = ext.extractFileRefsFromText(
-      "已更新 [AGENTS.md](./AGENTS.md#L1-L3)、`app.ts:1` 和 src/app.ts，跳过 https://example.com/a.ts。\n```ts\nconst x = 'ignored/in/fence.ts'\n```",
+      "Updated [AGENTS.md](./AGENTS.md#L1-L3), `app.ts:1`, and src/app.ts, skipping https://example.com/a.ts.\n```ts\nconst x = 'ignored/in/fence.ts'\n```",
     )
     assert.deepEqual(extracted, ["./AGENTS.md", "app.ts", "src/app.ts"])
 
@@ -682,35 +682,35 @@ describe("中转 5 分钟临时内存缓存与自动预上传（relay/fileCache.
     ext.bridgePrefetchMessageFiles(bridge, {
       role: "assistant",
       content: [
-        { type: "thinking", text: "思考里提到的 huge.txt 不应触发上传" },
-        { type: "text", text: "请看 `AGENTS.md`、`app.ts`、`huge.txt` 和 `../outside.txt`。" },
+        { type: "thinking", text: "huge.txt mentioned in thinking must not trigger upload" },
+        { type: "text", text: "See `AGENTS.md`, `app.ts`, `huge.txt`, and `../outside.txt`." },
       ],
     })
     await new Promise((r) => setTimeout(r, 150))
 
     const puts = sent.filter((f) => f.type === "file_cache_put")
-    assert.equal(puts.length, 2, "只上传 cwd 内且 <=512KB 的两个文件（跳过 huge.txt 与 ../outside.txt）")
+    assert.equal(puts.length, 2, "uploads only the two files inside cwd and <=512KB (skips huge.txt and ../outside.txt)")
     assert.equal(puts[0].path, "AGENTS.md")
     assert.equal(puts[0].file.data, "# rules\n")
     assert.equal(puts[1].path, "app.ts")
     assert.equal(puts[1].resolvedPath, "src/app.ts")
 
-    // 短时内再次引用同一未改动文件：去重不重复上传
-    ext.bridgePrefetchMessageFiles(bridge, { role: "assistant", content: [{ type: "text", text: "再看 `AGENTS.md`" }] })
+    // Re-referencing same unchanged file shortly after deduplicates without re-uploading
+    ext.bridgePrefetchMessageFiles(bridge, { role: "assistant", content: [{ type: "text", text: "Again `AGENTS.md`" }] })
     await new Promise((r) => setTimeout(r, 60))
     assert.equal(sent.filter((f) => f.type === "file_cache_put").length, 2)
 
-    // write/edit 工具完成后：发出 file_cache_invalidate 并清空本地去重项
+    // After write/edit tool finishes: emits file_cache_invalidate and clears dedup entry
     ext.bridgeInvalidateFileCacheForTool(bridge, { toolName: "edit", args: { path: "AGENTS.md" }, isError: false })
     const inv = sent.filter((f) => f.type === "file_cache_invalidate")
     assert.equal(inv.length, 1)
     assert.deepEqual(inv[0].paths, ["AGENTS.md"])
 
-    // 加密房间绝不预上传明文
+    // Encrypted rooms never prefetch plaintext
     const encSent = []
     ext.bridgePrefetchMessageFiles(
       { ...bridge, contentReady: () => true, send: (f) => encSent.push(f) },
-      { role: "assistant", content: [{ type: "text", text: "看 `AGENTS.md`" }] },
+      { role: "assistant", content: [{ type: "text", text: "See `AGENTS.md`" }] },
     )
     await new Promise((r) => setTimeout(r, 60))
     assert.equal(encSent.length, 0)

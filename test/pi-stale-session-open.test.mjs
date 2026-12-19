@@ -31,14 +31,14 @@ const { sidebarRowForKey, openSessionRow } = sidebarSource
 
 // The device as re-registered (online) and its superseded registration
 // (still in the roster as an offline entry, its old sessions still listed).
-const newDevice = { id: "dev-new", name: "UI测试机B", online: true, platform: "linux" }
-const oldDevice = { id: "dev-old", name: "UI测试机B", online: false, platform: "linux" }
+const newDevice = { id: "dev-new", name: "UI Test Machine B", online: true, platform: "linux" }
+const oldDevice = { id: "dev-old", name: "UI Test Machine B", online: false, platform: "linux" }
 const devices = [newDevice, oldDevice]
 
 const staleEntry = {
   id: "sess-stale",
   name: "",
-  firstMessage: "请运行命令 echo TO-OLD",
+  firstMessage: "Please run command echo TO-OLD",
   path: "/home/user/.pi/agent/sessions/old.jsonl",
   cwd: "/work/old",
   messageCount: 3,

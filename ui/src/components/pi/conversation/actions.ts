@@ -3,24 +3,24 @@ import { dataUrlFor } from "@/conversation/remoteImage"
 import type { PiAssistantItem, PiImagePart, PiUserItem } from "@/components/pi/shared/types"
 
 /*
- * 对话流里各处点击的去处（P5.4，可交互态）：PiTranscript 收到 actions prop 后放进这个 context，
- * 叶子部件（PiProse 的文件 chip、用户卡的"重试"、操作行、过大图占位、回合出错的"重新回答"）各取所需。
- * 静态态（画廊）不传 actions：叶子部件拿到 null，不挂任何回调，DOM 和冻结版一样。部件不认识 relay（D10），回调由容器给。
+ * Click handlers for interactive elements in the transcript (P5.4): PiTranscript places `actions` in this context,
+ * and leaf widgets (PiProse file chips, user card retry, action row, oversized image placeholder, error retry) read what they need.
+ * Static mode (gallery) omits `actions`: leaves get null, attach no listeners, and preserve frozen DOM. Widgets stay relay-agnostic (D10).
  */
 
-/** 一张图的按需加载状态（get_image；口径同 conversation/remoteImage.ts 的 RemoteImageState） */
+/** On-demand loading state for one image (`get_image`; mirrors RemoteImageState in conversation/remoteImage.ts). */
 export type PiImageLoad = {
   phase: "idle" | "loading" | "ready" | "compressed" | "error"
-  /** ready 时的 data URL */
+  /** Data URL when ready. */
   src?: string
-  /** compressed / error 的说明 */
+  /** Explanation for compressed / error state. */
   error?: string
 }
 
 export interface PiTranscriptActions {
-  /** 正文里的文件（FileChip / 像路径的行内代码）：打开文件视图 */
+  /** File reference inside prose (FileChip / path-like inline code): open file pane. */
   openFile?: (path: string) => void
-  /** 用户卡"发送失败 · 重试" */
+  /** User card "Send failed · Retry". */
   retrySend?: (item: PiUserItem) => void
   /** Queued-bubble actions (F4): the item is a remote-queue entry still
    *  waiting to be injected (item.queued / item.queueId). Send-now and
@@ -29,28 +29,28 @@ export interface PiTranscriptActions {
   queueSendNow?: (item: PiUserItem) => void
   queueCancel?: (item: PiUserItem) => void
   queueEdit?: (item: PiUserItem) => void
-  /** 回合出错的"重新回答"、操作行的 ↻ */
+  /** Error-turn "Regenerate" and action-row retry icon. */
   regenerate?: () => void
-  /** 操作行的"复制回复"：resolve true = 已复制（✓ 1.5 秒） */
+  /** Action-row "Copy reply": resolve true = copied (checkmark for 1.5s). */
   copyReply?: (item: PiAssistantItem) => Promise<boolean>
-  /** 操作行的"Fork"：从该条助手回复所在回合分支出新会话 */
+  /** Action-row "Fork": fork a new session from this assistant reply's turn. */
   forkReply?: (item: PiAssistantItem) => Promise<void> | void
-  /** 过大占位块的"加载原图" / 失败后的"重试" */
+  /** Oversized placeholder "Load image" / "Retry" after failure. */
   loadImage?: (image: PiImagePart) => void
-  /** 某张图的按需加载状态；没有加载过返回 undefined */
+  /** On-demand load state for an image; undefined if not requested yet. */
   imageLoad?: (image: PiImagePart) => PiImageLoad | undefined
-  /** 桌面划词浮条「引用追问」：将选中的回复片段作为引用填入输入框 */
+  /** Desktop selection toolbar "Quote & follow up": insert selected reply snippet into composer as a quote. */
   quoteSelection?: (text: string) => void
 }
 
 export const PiTranscriptActionsContext = createContext<PiTranscriptActions | null>(null)
 
-/** 叶子部件取回调；静态态 / 不在对话流里时是 null */
+/** Read transcript callbacks inside leaf widgets; null in static mode or outside a transcript. */
 export function usePiTranscriptActions(): PiTranscriptActions | null {
   return useContext(PiTranscriptActionsContext)
 }
 
-/** 这张图能直接显示的地址：随消息带了像素（data）就用它；过大没传的图按需取到原图后用取回来的；都没有（mock 的中性占位）返回 undefined */
+/** Directly displayable image URL: inline `data` if present, otherwise on-demand fetched URL; undefined for neutral mock placeholders. */
 export function piImageSrcOf(image: PiImagePart, loaded?: PiImageLoad): string | undefined {
   if (image.data) return dataUrlFor(image.mimeType, image.data)
   return loaded?.phase === "ready" ? loaded.src : undefined

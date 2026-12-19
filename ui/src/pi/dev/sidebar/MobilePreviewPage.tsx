@@ -1,11 +1,11 @@
 /**
- * P11 移动双模式 dev 预览（task-37 M1，dev-only）。
- * 数据同 `PiSidebarData`（与桌面共享），壳为共享 MobileNavShell / MobileNavSetting。
+ * P11 mobile dual-mode dev preview (task-37 M1, dev-only).
+ * Shares `PiSidebarData` with desktop using the shared MobileNavShell / MobileNavSetting.
  *
- * URL 参数（search/hash 均可）：
- * - `mode=list|drawer`、`page=list|session`、`drawerOpen=1`
+ * URL params (search or hash):
+ * - `mode=list|drawer`, `page=list|session`, `drawerOpen=1`
  * - `scenario=drawer-base|drawer-long|list-base|list-long|list-swipe|settings-nav|search|empty|longpress`
- * - `theme=dark|light`、`pref=list|drawer`（settings-nav 默认值）
+ * - `theme=dark|light`, `pref=list|drawer` (default for settings-nav)
  */
 import { useEffect, useMemo, useState } from "react"
 import { MobileNavSetting, MobileNavShell } from "@/pi/mobile"
@@ -22,7 +22,7 @@ function SessionPlaceholder() {
   )
 }
 
-/** 设置项「移动端交互 UI」两卡（P11-MOB-10；独立整页预览） */
+/** Two cards for the "Mobile navigation UI" setting (P11-MOB-10; standalone full-page preview) */
 export function MobileSettingsPreview({ params }: { params: P11PreviewParams }) {
   const [value, setValue] = useState<"list" | "drawer">(params.settingValue)
   return (
@@ -32,8 +32,8 @@ export function MobileSettingsPreview({ params }: { params: P11PreviewParams }) 
       data-p11-preview-preset={`${params.style}-${params.theme}`}
       style={{ minHeight: "100vh", padding: "18px 14px 30px", background: params.theme === "dark" ? "#0e0e10" : "#f3f1ea" }}
     >
-      <p style={{ margin: "0 0 10px", fontSize: 13, opacity: 0.7 }}>设置</p>
-      <p style={{ margin: "18px 0 10px", fontSize: 13, fontWeight: 600 }}>移动端</p>
+      <p style={{ margin: "0 0 10px", fontSize: 13, opacity: 0.7 }}>Settings</p>
+      <p style={{ margin: "18px 0 10px", fontSize: 13, fontWeight: 600 }}>Mobile</p>
       <MobileNavSetting value={value} onChange={setValue} />
     </div>
   )

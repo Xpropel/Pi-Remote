@@ -1,16 +1,17 @@
-/** 连接与会话状态的展示口径（纯逻辑，不依赖 React）：头部状态行、标签页标题、断线横幅共用一份。
- *  三种断开分开叫（DOC/40 §10）：网页和服务器断了叫「断开 / 重连中」，设备没开 attach 叫「未连接」，
- *  会话没在跑叫「已结束」；面向用户不写「离线」。 */
-// test/ui-sync.test.mjs 用 node 直接跑 .ts 源文件，相对导入必须带扩展名
+/** Display semantics for connection and session state (pure logic, no React): shared by header status line, tab title, and disconnect banner.
+ *  Keep three disconnect states distinct (DOC/40 §10): web-to-server = "Disconnected / Reconnecting", device without attach = "Not connected",
+ *  stopped session = "Ended"; never show "Offline" to users. */
+// test/ui-sync.test.mjs runs .ts sources directly in Node, so relative imports must include extensions
 import { baseName } from "./devices.ts"
 import type { AttentionKind } from "./attention.ts"
+import { t, tpl } from "../i18n/index.ts"
 
 export type LinkInput = {
   token: string
   authed: boolean
-  /** 这个 token 连上过一次：之后再断开算"重连"，没连上过算"连不上" */
+  /** Token has connected once before: subsequent disconnects count as "reconnecting", otherwise "can't connect" */
   everConnected: boolean
-  /** 排定的下一次重连时刻；正在连或已连上时为 null */
+  /** Scheduled next reconnect timestamp; null while connecting or connected */
   retryAt: number | null
 }
 
@@ -20,7 +21,7 @@ export type LinkView =
   | { kind: "waiting"; seconds: number; first: boolean }
   | { kind: "reconnecting" }
 
-/** ok = 已连上（或在登录页）；first = 第一次连接中；waiting = 断了、等下一次重连；reconnecting = 断了、正在重连 */
+/** ok = connected (or on login screen); first = initial connect; waiting = disconnected awaiting retry; reconnecting = disconnected actively retrying */
 export function linkView(input: LinkInput, now: number): LinkView {
   if (!input.token || input.authed) return { kind: "ok" }
   if (input.retryAt != null) return { kind: "waiting", seconds: Math.max(0, Math.ceil((input.retryAt - now) / 1000)), first: !input.everConnected }
@@ -28,27 +29,27 @@ export function linkView(input: LinkInput, now: number): LinkView {
 }
 
 /**
- * 页面上各处共用的连接口径（账户区第二行、连接状态行、输入框原因、tray）：浏览器自己报断网（navigator.onLine=false）时
- * 按"重连中"，不等 socket 的 close。真实断网时 WebSocket 要等心跳判死（PING_INTERVAL_MS 25s，最长约 50s）才 close，
- * 只看 authed 的地方会在这段时间里一直写"已连接"，和输入框的"未连接服务器"对不上（联动测试 L16）。
+ * Shared connection semantics across UI (account line 2, connection status, composer reason, tray): when browser reports navigator.onLine=false,
+ * treat as "reconnecting" immediately instead of waiting for socket close. On real network loss WebSocket waits for heartbeat timeout (PING_INTERVAL_MS 25s, up to ~50s),
+ * so authed-only checks would still claim "Connected" while composer says "Server disconnected" (integration test L16).
  */
 export function pageLinkView(input: LinkInput & { browserOnline: boolean }, now: number): LinkView {
   return input.browserOnline ? linkView(input, now) : { kind: "reconnecting" }
 }
 
-/** 第一次连接（还没连上过、也没在等重试）才显示加载条；断线重连归横幅管，两者不同时出现 */
+/** Show loading bar only during initial connect (never connected, not awaiting retry); reconnect belongs to banner, never both */
 export function firstConnecting(input: LinkInput): boolean {
   return linkView(input, 0).kind === "first"
 }
 
 export function linkBannerText(view: LinkView): string {
-  if (view.kind === "waiting") return view.first ? `连不上服务器，${view.seconds} 秒后重试` : `和服务器的连接断了，${view.seconds} 秒后重连`
-  if (view.kind === "reconnecting") return "正在重新连接服务器…"
+  if (view.kind === "waiting") return view.first ? tpl`Unable to connect to server; retrying in ${view.seconds} seconds` : tpl`Connection to server lost. Reconnecting in ${view.seconds} seconds`
+  if (view.kind === "reconnecting") return t("Reconnecting to server…")
   return ""
 }
 
 export function roomStatusText(room: { online: boolean; busy: boolean }): string {
-  return room.online ? (room.busy ? "运行中" : "在线") : "已结束"
+  return room.online ? (room.busy ? t("Running") : t("Online")) : t("Ended")
 }
 
 export type HeaderInput = {
@@ -56,19 +57,19 @@ export type HeaderInput = {
   authed: boolean
   everConnected: boolean
   online: boolean
-  /** 本机 pi 掉线已确认；刚掉线、还在换会话的过渡期里不写「已结束」，免得闪一下 */
+  /** Local pi disconnect confirmed; omit "Ended" during the brief transition right after disconnect/switch to avoid flicker */
   roomDown: boolean
   busy: boolean
-  /** 名册生效时选中的设备；没有名册（旧 relay）时为 null */
+  /** Selected device when roster is active; null when no roster (old relay) */
   device: { name: string; online: boolean } | null
 }
 
-/** 头部状态行：只留连接状态、目录、设备；模型/档位/用量在输入框上下分区展示。 */
+/** Header status line: shows connection status, directory, and device only; model/level/usage live above/below composer. */
 export function headerMeta(input: HeaderInput): string[] {
   const status = !input.authed
-    ? input.everConnected ? "服务器已断开" : "连接中"
+    ? input.everConnected ? t("Server disconnected") : t("Connecting")
     : input.device && !input.device.online
-      ? "设备未连接"
+      ? t("Device not connected")
       : input.room && (input.online || input.roomDown)
         ? roomStatusText(input)
         : ""
@@ -76,23 +77,23 @@ export function headerMeta(input: HeaderInput): string[] {
 }
 
 export type TitleInput = {
-  /** 当前会话名；没选会话时为空串 */
+  /** Current session name; empty string when none selected */
   room: string
   busy: boolean
-  /** 页面在后台时这一轮跑完了，用户还没回来看 */
+  /** Turn finished while tab was in background and user hasn't returned yet */
   unseenDone: boolean
-  /** 连上过、现在断了 */
+  /** Previously connected, now disconnected */
   linkLost: boolean
   /**
-   * P9 修复线 W（review-1 P2-2）：有任意「等你回答」（attentionItemsOf 里 kind==="waiting"，
-   * 含别房 waiting / waitingPrompt）。标题前缀「? 」优先于「● 」（运行中）和「✓」。
+   * P9 fix line W (review-1 P2-2): any pending "waiting for your response" (kind==="waiting" in attentionItemsOf,
+   * including waiting / waitingPrompt in other rooms). Title prefix "? " overrides "● " (running) and "✓".
    */
   waiting?: boolean
 }
 
 export type TitleTrack = { busy: boolean; roomId: string; unseen: boolean }
 
-/** 「后台跑完」标记：同一会话从运行中变成空闲、页面又在后台时打上；重新运行或换了会话就清掉（回到页面也清，见 usePageTitle） */
+/** "Background done" flag: set when same session transitions running -> idle while hidden; cleared on re-run or session switch (also on tab focus, see usePageTitle) */
 export function nextUnseen(prev: TitleTrack, next: { busy: boolean; roomId: string; hidden: boolean }): boolean {
   if (next.roomId !== prev.roomId || next.busy) return false
   if (prev.busy && next.hidden) return true
@@ -100,48 +101,47 @@ export function nextUnseen(prev: TitleTrack, next: { busy: boolean; roomId: stri
 }
 
 /**
- * 标签页标题：标记放最前，标签页很窄时也能看到。
- * 优先级（review-1 P2-2）：已断开 > 等你回答「? 」> 运行中「● 」> 后台完成「✓」。
- * 「等你回答」压过运行中与完成标记（连接断开仍排最前，断了的时候网页也答不了）。
+ * Tab title: prefix comes first so it stays visible on narrow tabs.
+ * Priority (review-1 P2-2): disconnected > waiting "? " > running "● " > background done "✓".
+ * Waiting overrides running and done (disconnect still stays first since web can't reply while disconnected).
  */
 export function pageTitle(input: TitleInput): string {
   const base = input.room ? `${input.room} · pi` : "pi"
-  if (input.linkLost) return `已断开 · ${base}`
+  if (input.linkLost) return tpl`Disconnected · ${base}`
   if (input.waiting) return `? ${base}`
   if (input.busy) return `● ${base}`
   if (input.unseenDone) return `✓ ${base}`
   return base
 }
 
-/* ---------------- 注意力状态点语义（P3-6）：侧栏会话行与待处理清单共用一份 ---------------- */
+/* ---------------- Attention dot semantics (P3-6): shared by sidebar rows and pending list ---------------- */
 
 export type AttentionDotTone = "success" | "warning" | "danger" | "muted"
 export type AttentionDot = { tone: AttentionDotTone; pulse: boolean; label: string }
 
 /**
- * 状态点语义表（纯函数，与 linkView 等呈现函数分工：linkView 管连接面，本表管
- * "这个会话现在要不要人管"）。优先级：注意力条目 > 运行中 > 在线 / 已结束。
- * tone 只是语义名，落色由 CSS 按语义色 token 处理；形状只有实心点，pulse 决定
- * 是否呼吸——呈现细节不进逻辑。行上的运行中由既有 spinner 呈现，与本表的
- * success + pulse 是同一语义的两种载体（行内空间只够一个指示位）。
+ * Attention dot semantic table (pure function; separates concerns from linkView: linkView owns connectivity, this table owns
+ * "does this session need attention"). Priority: attention item > running > online / ended.
+ * tone is a semantic name mapped to CSS tokens; dot is always solid, pulse controls breathing -- no presentation details here.
+ * Running rows render with the existing spinner, matching success + pulse (only one indicator slot per row).
  */
 export function attentionDotOf(input: {
-  /** attentionForRoom 的结果；device-offline 不落行，但清单条目也查本表取点 */
+  /** attentionForRoom result; device-offline never attaches to a row, but pending items also query this table for dots */
   item: { kind: AttentionKind } | null
   busy: boolean
   online: boolean
 }): AttentionDot {
   switch (input.item?.kind) {
     case "waiting":
-      return { tone: "warning", pulse: true, label: "等你回答" }
+      return { tone: "warning", pulse: true, label: t("Waiting for your response") }
     case "error":
-      return { tone: "danger", pulse: false, label: "回合出错了" }
+      return { tone: "danger", pulse: false, label: t("Turn failed") }
     case "done":
-      return { tone: "success", pulse: false, label: "已完成，还没看" }
+      return { tone: "success", pulse: false, label: t("Completed, unread") }
     case "device-offline":
-      return { tone: "danger", pulse: false, label: "设备未连接" }
+      return { tone: "danger", pulse: false, label: t("Device not connected") }
   }
-  if (input.busy) return { tone: "success", pulse: true, label: "运行中" }
-  if (!input.online) return { tone: "muted", pulse: false, label: "已结束" }
-  return { tone: "success", pulse: false, label: "在线" }
+  if (input.busy) return { tone: "success", pulse: true, label: t("Running") }
+  if (!input.online) return { tone: "muted", pulse: false, label: t("Ended") }
+  return { tone: "success", pulse: false, label: t("Online") }
 }

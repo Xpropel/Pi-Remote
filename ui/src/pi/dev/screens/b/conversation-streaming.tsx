@@ -18,20 +18,20 @@ import { PiRoot } from "@/components/pi/shared"
 export const piScreen: PiScreenMeta = {
   id: "conversation-streaming",
   area: "b",
-  title: "对话 · 运行中",
+  title: "Conversation · Running",
   themes: ["light", "dark"],
   states: [
-    "S4（已输入：黑圆 ↑ + 左侧裸方块停止）",
-    "用户上滑（tray 右端回到底部钮，带「3 条新消息」）",
-    "压缩中（流内「正在压缩上下文…」+ Spinner）",
-    "自动重试中（「自动重试 2/3 · 5 秒后」）",
-    "没有 agent_state（不出现 subagent 行）",
-    "Esc 停止（K06）",
-    "思考中（live：「思考中 ∨」+ 阶段小标题 + 正文，见说明）",
-    "正文流式（与完成态外观相同，无光标竖条）",
+    "S4 (draft present: black circle ↑ + bare stop square on left)",
+    "Scrolled up (scroll-to-bottom button on right of tray with \"3 new messages\")",
+    "Compacting (inline \"Compacting context…\" + Spinner)",
+    "Auto-retrying (\"Auto-retry 2/3 · in 5s\")",
+    "No agent_state (subagent row hidden)",
+    "Esc to stop (K06)",
+    "Thinking (live: \"Thinking ∨\" + step heading + body, see notes)",
+    "Streaming text (matches final appearance, no blinking caret)",
   ],
   notes:
-    "D06 D10 D13 D21 F01 F03 F04 B13 E03 E04。取「工具执行中」这一刻：pi 执行工具时模型不在生成，所以思考块已结束（思考 5 秒）但运行中保持展开（推断），终端卡运行中、只露最后 4 行；正文写在 bash 之前。subagent 行来自 agent_state（mock 1 条，startedAt NOW−36s）。终端卡状态整套推断（run-brief ⑦）。",
+    "D06 D10 D13 D21 F01 F03 F04 B13 E03 E04. Captures mid-tool execution: while pi runs a tool the model is paused, so thinking is finished (Thought 5s) but stays expanded while running (inferred); terminal card is running and shows the last 4 lines; text precedes bash. Subagent row comes from agent_state (1 mock entry, startedAt NOW−36s). Terminal card states inferred (run-brief ⑦).",
 }
 
 export default function Screen({ viewport, theme }: PiScreenProps) {

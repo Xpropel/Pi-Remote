@@ -431,20 +431,20 @@ test("darwin install-agent: guards (root, missing .env, unpaired, missing tmux, 
   // 1. Root rejected
   const rootRun = makeDarwinCtx(box, { uid: 0 });
   assert.equal(await darwinDevice.main(["install-agent"], rootRun.ctx), 2);
-  assert.match(rootRun.errText(), /不要用 root/);
+  assert.match(rootRun.errText(), /Do not run pi as root/);
   assert.equal(rootRun.launchctlCalls.length, 0);
 
   // 2. Missing .env rejected
   const noEnv = makeDarwinCtx(box);
   assert.equal(await darwinDevice.main(["install-agent"], noEnv.ctx), 1);
-  assert.match(noEnv.errText(), /缺少 .*\.env/);
+  assert.match(noEnv.errText(), /Missing .*\.env/);
   assert.equal(noEnv.launchctlCalls.length, 0);
 
   // 3. Unpaired .env rejected
   fs.writeFileSync(box.envPath, "PI_REMOTE_RELAY=ws://127.0.0.1:7001\n", { mode: 0o600 });
   const unpaired = makeDarwinCtx(box);
   assert.equal(await darwinDevice.main(["install-agent"], unpaired.ctx), 1);
-  assert.match(unpaired.errText(), /还没配对/);
+  assert.match(unpaired.errText(), /Not paired yet/);
   assert.equal(unpaired.launchctlCalls.length, 0);
 
   // 4. Missing tmux rejected
@@ -490,7 +490,7 @@ test("darwin install-agent & uninstall-agent: launchctl bootout -> bootstrap ord
     { cmd: "launchctl", argv: ["bootout", "gui/501/com.pi-remote.test"] },
     { cmd: "launchctl", argv: ["bootstrap", "gui/501", expectedPlist] },
   ]);
-  assert.match(install.text(), /已安装并启用 macOS LaunchAgent：com\.pi-remote\.test/);
+  assert.match(install.text(), /Installed and enabled macOS LaunchAgent: com\.pi-remote\.test/);
 
   // Also verify injection via context.spawnSync + bootstrap failure reporting
   const failBoot = makeDarwinCtx(box, {
@@ -498,7 +498,7 @@ test("darwin install-agent & uninstall-agent: launchctl bootout -> bootstrap ord
     onLaunchctl: (_cmd, argv) => (argv[0] === "bootstrap" ? { status: 5, stderr: "Bootstrap failed: 5: Input/output error" } : { status: 0 }),
   });
   assert.equal(await darwinDevice.main(["install-agent", "--label", "com.pi-remote.test"], failBoot.ctx), 1);
-  assert.match(failBoot.errText(), /launchctl bootstrap 失败/);
+  assert.match(failBoot.errText(), /launchctl bootstrap failed/);
 
   // Uninstall removes plist and calls bootout
   const uninstall = makeDarwinCtx(box, {
@@ -510,14 +510,14 @@ test("darwin install-agent & uninstall-agent: launchctl bootout -> bootstrap ord
     { cmd: "launchctl", argv: ["bootout", "gui/501/com.pi-remote.test"] },
   ]);
   assert.equal(fs.existsSync(expectedPlist), false, "plist must be removed on uninstall");
-  assert.match(uninstall.text(), /已卸载 macOS LaunchAgent：com\.pi-remote\.test/);
+  assert.match(uninstall.text(), /Uninstalled macOS LaunchAgent: com\.pi-remote\.test/);
 
   // Second uninstall is idempotent even when launchctl bootout reports not-loaded error
   const uninstallAgain = makeDarwinCtx(box, {
     onLaunchctl: () => ({ status: 113, stderr: "Could not find specified service" }),
   });
   assert.equal(await darwinDevice.main(["uninstall-agent", "--label", "com.pi-remote.test"], uninstallAgain.ctx), 0);
-  assert.match(uninstallAgain.text(), /未安装/);
+  assert.match(uninstallAgain.text(), /not installed/);
 
   // Help documents install-agent and uninstall-agent
   const helpRun = makeDarwinCtx(box);

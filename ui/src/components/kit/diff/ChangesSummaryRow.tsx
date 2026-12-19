@@ -6,40 +6,41 @@ import { ChevronDown, List, Undo2 } from "@/components/kit/icons"
 import { cn } from "@/lib/utils"
 import { PANE_TEXT, subId } from "./shared"
 import type { Forced } from "./types"
+import { tpl } from "../../../i18n/index.ts"
 
 export interface ChangesSummaryRowProps extends Omit<ComponentPropsWithoutRef<"div">, "children"> {
   /**
-   * uncommitted = diffs view 的组头 "N Uncommitted Changes ∨ +a -b" + 撤销 + 勾选（#5 #12 #13）；
-   * pr = PR 的 "N Files Changed +a -b"，没有 ∨、撤销、勾选（#4 #14 #15）
+   * uncommitted = diffs view header "N Uncommitted Changes v +a -b" + revert + checkbox (#5 #12 #13);
+   * pr = PR "N Files Changed +a -b" without chevron, revert, or checkbox (#4 #14 #15)
    */
   variant?: "uncommitted" | "pr"
-  /** 文件数；label 不填时拼成 "N Uncommitted Changes" / "N Files Changed" */
+  /** File count; when `label` is omitted, formats as "N Uncommitted Changes" / "N Files Changed". */
   count?: number
   label?: ReactNode
   added?: number
   removed?: number
-  /** 组头 ∨（uncommitted 默认显示）。点它收起整组属于推断，组件只给 onToggle 回调 */
+  /** Header chevron (shown by default for uncommitted). Collapsing on click is inferred; component only exposes onToggle. */
   chevron?: boolean
   onToggle?: () => void
-  /** 整组是否展开：写到 ∨ 按钮的 aria-expanded（kit-requests ch3 #13）；不传 = 不写（现状） */
+  /** Whether the group is expanded: written to aria-expanded on the chevron button (kit-requests ch3 #13); omitted = attribute not set. */
   open?: boolean
-  /** ∨ 按钮的 aria-controls（被收起 / 展开的列表 id） */
+  /** aria-controls for the chevron button (id of the collapsible list). */
   controlsId?: string
-  /** 撤销钮（uncommitted 默认显示） */
+  /** Revert button (shown by default for uncommitted). */
   revert?: boolean
-  /** 整组勾选框（uncommitted 默认显示） */
+  /** Group checkbox (shown by default for uncommitted). */
   checkbox?: boolean
   checked?: boolean | "indeterminate"
   defaultChecked?: boolean
   onCheckedChange?: (checked: boolean) => void
   forced?: Forced
-  /** 图标钮的无障碍名；不传 = "Toggle changes" / "Revert all" / "Include all"（kit-requests pi b6） */
+  /** Accessible labels for icon buttons; defaults to "Toggle changes" / "Revert all" / "Include all" (kit-requests pi b6). */
   labels?: Partial<Record<"toggle" | "revert" | "include", string>>
 }
 
 /**
- * pane 里的分组汇总行（specs/ch3 §1.7）：行高 37，下边 1px --cw-divider。
- * list 14px（--cw-icon-fg）→ 文字 13px --cw-text-2 → ∨ 12px（--cw-text-4）→ DiffStat 13px；右端 undo-2（--cw-text-2）+ Checkbox。
+ * Group summary row inside a pane (specs/ch3 §1.7): height 37, bottom border 1px --cw-divider.
+ * list 14px (--cw-icon-fg) -> label 13px --cw-text-2 -> chevron 12px (--cw-text-4) -> DiffStat 13px; trailing undo-2 (--cw-text-2) + Checkbox.
  */
 export function ChangesSummaryRow({
   variant = "uncommitted",
@@ -62,7 +63,7 @@ export function ChangesSummaryRow({
   ...rest
 }: ChangesSummaryRowProps) {
   const local = variant === "uncommitted"
-  const text = label ?? (count != null ? `${count} ${local ? "Uncommitted Changes" : "Files Changed"}` : null)
+  const text = label ?? (count != null ? tpl`${count} ${local ? "Uncommitted Changes" : "Files Changed"}` : null)
   const showChevron = chevron ?? local
   const showRevert = revert ?? local
   const showCheckbox = checkbox ?? local

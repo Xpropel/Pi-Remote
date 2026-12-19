@@ -5,14 +5,14 @@ import { piRootGeometry, type PiRootGeometry } from "./geometry"
 import { usePiPrivacy } from "./privacyContext"
 
 /**
- * Headless 根（P2.5）：把 PiRoot 里**与视觉无关**的产品布局逻辑抽出来，供 cursor 界面（PiRoot）复用：
- * - 产品模式：根节点 fixed 铺满窗口、高 100dvh（不支持 dvh 的浏览器由调用方 CSS 的 100vh 兜底），键盘开着时平移到 visualViewport.offsetTop；
- * - 舞台模式（开发画廊）：根节点 absolute inset-0 铺满舞台；
- * - 安全区顶实测：一个高 = env(safe-area-inset-top) 的隐形探针 + ResizeObserver（转屏重量）；
- * - 几何 / 键盘计算见 ./geometry.ts（纯函数）；`data-pi-theme` / `data-pi-layout` / `data-pi-mode` 镜像到 `<html>`；
- * - 通过 PiFrameContext 交出视口帧（PiFrame），供「手机 dock / sheet 让位 / 贴底滚动」这类纯行为读。
+ * Headless root (P2.5): extracts **visually agnostic** product layout logic from PiRoot for reuse by the cursor UI (PiRoot):
+ * - Product mode: fixed full-viewport root, 100dvh height (caller CSS provides 100vh fallback), shifts to visualViewport.offsetTop while keyboard is open;
+ * - Stage mode (dev gallery): absolute inset-0 filling the stage;
+ * - Measured top safe area: invisible probe with height = env(safe-area-inset-top) + ResizeObserver (remeasures on rotation);
+ * - Geometry / keyboard math lives in ./geometry.ts (pure functions); mirrors `data-pi-theme` / `data-pi-layout` / `data-pi-mode` onto `<html>`;
+ * - Exposes viewport frame (PiFrame) via PiFrameContext for pure behaviors (phone dock, sheet inset, stick-to-bottom).
  *
- * 本模块**没有任何视觉**：不加 className、不定义 token、不引 CSS。用法（调用方自己写根 DOM 的类名 / 样式）：
+ * **Zero visual styling**: no className, no tokens, no CSS imports. Usage (caller provides its own root DOM classes / styles):
  *
  * ```tsx
  * import { PiHeadlessRoot } from "@/pi/headless"
@@ -20,28 +20,28 @@ import { usePiPrivacy } from "./privacyContext"
  * export function CursorShell({ relay, ui, act, layout, theme, device, keyboardOpen }: VariantAppProps) {
  *   return (
  *     <PiHeadlessRoot ui="cursor" viewport={layout} theme={theme} keyboard={keyboardOpen} device={device} className="cursor-root">
- *       …自己的 DOM / CSS…
+ *       ...custom DOM / CSS...
  *     </PiHeadlessRoot>
  *   )
  * }
  * ```
  *
- * 组件内部会调 usePiRootGeometry（探针 + 几何）；cursor 的 PiRoot 已经算过一次，可把 `geometry` / `probeRef` 传进来复用，
- * 组件不会重复渲染探针、重复测量（内部 hook 的 ref 不挂到元素上，空跑一次 effect，代价可忽略）。
+ * Calls usePiRootGeometry internally (probe + geometry); cursor PiRoot already computes it once and may pass `geometry` / `probeRef` to reuse
+ * without rendering a duplicate probe or remeasuring (internal hook ref stays detached, one no-op effect).
  */
 
 export interface PiHeadlessRootOptions {
   viewport: PiLayout
   theme: PiTheme
-  /** 舞台屏幕的键盘标记（只在手机布局生效）；产品模式读 device.keyboard */
+  /** Keyboard flag for stage screens (phone layout only); product mode reads device.keyboard */
   keyboard?: boolean
-  /** 产品模式视口帧；不给 = 舞台模式（开发画廊） */
+  /** Viewport frame in product mode; omit for stage mode (dev gallery) */
   device?: PiDeviceFrame
 }
 
 /**
- * 产品模式实测安全区顶 + 根节点几何。纯行为 hook：不返回 JSX、不碰 className/style。
- * 探针元素由调用方（PiHeadlessRoot 或 cursor 的 PiRoot）渲染，ref 与 style 见 PiHeadlessRoot 的 `data-pi-safe-probe`。
+ * Measured top safe area + root geometry in product mode. Pure behavior hook: returns no JSX and touches no className/style.
+ * Caller (PiHeadlessRoot or cursor PiRoot) renders the probe element; see `data-pi-safe-probe` in PiHeadlessRoot for ref and style.
  */
 export function usePiRootGeometry(options: PiHeadlessRootOptions): { geometry: PiRootGeometry; probeRef: RefObject<HTMLDivElement | null> } {
   const { viewport, theme, keyboard = false, device } = options
@@ -62,15 +62,15 @@ export function usePiRootGeometry(options: PiHeadlessRootOptions): { geometry: P
 }
 
 export interface PiHeadlessRootProps extends PiHeadlessRootOptions {
-  /** 根节点的变体标记（写 data-pi-ui；cursor 现有界面 = "cursor"） */
+  /** Variant marker on root node (sets data-pi-ui; existing cursor UI = "cursor") */
   ui?: string
-  /** 已算好的几何（cursor PiRoot 传，避免二次测量）；不传 = 组件内部自己算 */
+  /** Precomputed geometry (passed by cursor PiRoot to avoid double measurement); omit to compute internally */
   geometry?: PiRootGeometry
-  /** 与 geometry 配对的探针 ref；不传 = 组件内部自己建 */
+  /** Probe ref paired with geometry; omit to create internally */
   probeRef?: RefObject<HTMLDivElement | null>
   /** Visual class names (the shell's own CSS / Tailwind; headless itself emits no class names) */
   className?: string
-  /** 额外内联样式（cursor 用它传 --cw-pi-* 变量；变体一般不用） */
+  /** Extra inline styles (cursor uses it for --cw-pi-* vars; other variants rarely need it) */
   style?: CSSProperties
   children?: ReactNode
 }
@@ -81,10 +81,10 @@ export function PiHeadlessRoot(props: PiHeadlessRootProps) {
   const geometry = presetGeometry ?? internal.geometry
   const probeRef = presetProbeRef ?? internal.probeRef
   const product = geometry.product
-  // 隐私模式（P13 宿主消费线）：设置页只写本机偏好，宿主根写 data-pi-privacy；脱敏由 CSS 做，数据不动。
+  // Privacy mode (P13 host consumer): Settings writes only local pref, host root sets data-pi-privacy; redaction is CSS-only, data stays untouched.
   const privacy = usePiPrivacy()
-  // data-pi-theme / data-pi-layout / data-pi-mode / data-pi-privacy 镜像到 <html>（portal 出去的浮层 / 侧栏气泡也跟着变）；
-  // 卸载时只清自己设的值
+  // Mirror data-pi-theme / data-pi-layout / data-pi-mode / data-pi-privacy onto <html> (so portals and sidebar hover cards follow);
+  // cleanup clears only attributes set by this instance
   useLayoutEffect(() => {
     const el = document.documentElement
     el.setAttribute("data-pi-theme", theme)
@@ -99,8 +99,8 @@ export function PiHeadlessRoot(props: PiHeadlessRootProps) {
       if (el.getAttribute("data-pi-privacy") === "on") el.removeAttribute("data-pi-privacy")
     }
   }, [theme, viewport, product, privacy])
-  // 产品模式：fixed 铺满 + 100dvh（不支持 dvh 的浏览器由调用方 CSS 的 100vh 兜底）；键盘开着时平移到可视视口顶、底边贴布局视口底。
-  // 舞台模式：absolute inset-0 铺满舞台（画廊舞台 position: relative）。
+  // Product mode: fixed full-viewport + 100dvh (caller CSS provides 100vh fallback); shifts to visualViewport top and anchors bottom to layout viewport bottom when keyboard is open.
+  // Stage mode: absolute inset-0 filling stage (gallery stage is position: relative).
   const rootStyle: CSSProperties = {
     ...(product
       ? {

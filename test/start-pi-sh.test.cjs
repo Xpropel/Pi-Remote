@@ -1,7 +1,8 @@
-// macOS / Linux 三个 .sh 壳的测试。start-pi.sh：.env 解析规则与 start-pi.cmd、attach.cjs 对齐（引号、键名空格、
-// 值首尾空格、注释、BOM、CRLF、特殊字符），值绝不被 shell 展开，参数原样传给 pi，退出码透传；PATH 里没有 node、
-// 脚本被软链时也能起。attach.sh / sync-extension.sh：软链、找 node、扩展同步。
-// 用 PATH 上的假 pi / 假 node 代替真的；用 /bin/bash 跑，覆盖 macOS 自带的 bash 3.2。
+// Tests for the three macOS / Linux .sh wrappers. start-pi.sh: .env parsing aligned with start-pi.cmd and attach.cjs
+// (quotes, spaces around keys, trimmed value edges, comments, BOM, CRLF, special characters); values are never shell-expanded;
+// args are passed verbatim to pi; exit code is forwarded; works even when node is missing from PATH or the script is symlinked.
+// attach.sh / sync-extension.sh: symlinks, locating node, and extension sync.
+// Uses fake pi / fake node on PATH; runs via /bin/bash to cover macOS bundled bash 3.2.
 const test = require("node:test");
 const assert = require("node:assert/strict");
 const fs = require("node:fs");
@@ -12,13 +13,14 @@ const attach = require("../deploy/attach.cjs");
 
 const SRC = path.join(__dirname, "..", "deploy", "start-pi.sh");
 const KEYS = ["PI_REMOTE_RELAY", "PI_REMOTE_TOKEN", "PI_REMOTE_LABEL", "PI_REMOTE_DEVICE_NAME", "PI_REMOTE_DEVICE_ID", "PI_SPACED", "PI_EQ", "PI_REMOTE_EMPTY", "PI_DOLLAR", "PI_SQ", "PI_LAST"];
+const DEVICE_NAME_UTF8 = "\u6211\u7684\u7535\u8111";
 
 const ENV_LINES = [
-  "\uFEFF# 注释行",
+  "\uFEFF# comment line",
   "PI_REMOTE_RELAY=ws://127.0.0.1:7001",
   'PI_REMOTE_TOKEN="tok-123!"',
   "PI_REMOTE_LABEL = a&b|c>d!e ",
-  'PI_REMOTE_DEVICE_NAME="我的电脑"',
+  `PI_REMOTE_DEVICE_NAME="${DEVICE_NAME_UTF8}"`,
   "PI_REMOTE_DEVICE_ID = dev-9 ",
   "PI_SPACED = a b c ",
   "PI_EQ=x=y",
@@ -26,7 +28,7 @@ const ENV_LINES = [
   "PI_DOLLAR=$HOME `id` $(id) ${PATH}",
   "PI_SQ=' single q '",
   "BAD KEY=1",
-  "   # 缩进的注释",
+  "   # indented comment",
   "PI_LAST=no-newline",
 ];
 
@@ -69,29 +71,29 @@ function run(lineEnd) {
 }
 
 for (const [name, lineEnd] of [["LF", "\n"], ["CRLF", "\r\n"]]) {
-  test(`start-pi.sh（.env 用 ${name}）：去引号/去空格、值不展开、空值不覆盖、参数与退出码原样`, { skip: process.platform === "win32" && "start-pi.sh 只在 macOS / Linux 上跑" }, () => {
+  test(`start-pi.sh (.env with ${name}): unquotes/trims, never expands values, skips empty values, preserves args and exit code`, { skip: process.platform === "win32" && "start-pi.sh only runs on macOS / Linux" }, () => {
     const { r, seen, work } = run(lineEnd);
-    assert.ok(seen, "假 pi 必须被调用\n" + r.stdout + r.stderr);
-    assert.equal(r.stderr.trim(), "", "stderr 必须干净\n" + r.stderr);
+    assert.ok(seen, "fake pi must be invoked\n" + r.stdout + r.stderr);
+    assert.equal(r.stderr.trim(), "", "stderr must be clean\n" + r.stderr);
     assert.equal(seen.env.PI_REMOTE_RELAY, "ws://127.0.0.1:7001");
-    assert.equal(seen.env.PI_REMOTE_TOKEN, "tok-123!", "值去引号，! 保留");
-    assert.equal(seen.env.PI_REMOTE_LABEL, "a&b|c>d!e", "键名去尾随空格、值去首尾空格，& | > ! 不被执行也不丢");
-    assert.equal(seen.env.PI_REMOTE_DEVICE_NAME, "我的电脑", "UTF-8 中文值原样");
-    assert.equal(seen.env.PI_REMOTE_DEVICE_ID, "dev-9", "两侧都有空格也能解析");
-    assert.equal(seen.env.PI_SPACED, "a b c", "值内部空格保留");
-    assert.equal(seen.env.PI_EQ, "x=y", "值里的 = 保留");
-    assert.equal(seen.env.PI_REMOTE_EMPTY, null, ".env 里留空的键不覆盖（不设置）");
-    assert.equal(seen.env.PI_DOLLAR, "$HOME `id` $(id) ${PATH}", "值绝不被 shell 展开或执行");
-    assert.equal(seen.env.PI_SQ, "single q", "单引号也去掉一对");
-    assert.equal(seen.env.PI_LAST, "no-newline", "最后一行没有换行也要读到");
-    assert.deepEqual(seen.argv, ["--flag", "fix it!", "x", "p&q", "$HOME"], "参数原样传给 pi");
-    assert.equal(seen.cwd, work, "在调用方目录里起 pi");
+    assert.equal(seen.env.PI_REMOTE_TOKEN, "tok-123!", "quotes stripped, ! preserved");
+    assert.equal(seen.env.PI_REMOTE_LABEL, "a&b|c>d!e", "trailing space trimmed from key, edges trimmed from value, & | > ! neither executed nor dropped");
+    assert.equal(seen.env.PI_REMOTE_DEVICE_NAME, DEVICE_NAME_UTF8, "UTF-8 CJK value passed through verbatim");
+    assert.equal(seen.env.PI_REMOTE_DEVICE_ID, "dev-9", "spaces on both sides still parse");
+    assert.equal(seen.env.PI_SPACED, "a b c", "internal spaces in value preserved");
+    assert.equal(seen.env.PI_EQ, "x=y", "= inside value preserved");
+    assert.equal(seen.env.PI_REMOTE_EMPTY, null, "empty key in .env is not set");
+    assert.equal(seen.env.PI_DOLLAR, "$HOME `id` $(id) ${PATH}", "value is never expanded or executed by the shell");
+    assert.equal(seen.env.PI_SQ, "single q", "a single pair of single quotes is stripped");
+    assert.equal(seen.env.PI_LAST, "no-newline", "last line without trailing newline is still read");
+    assert.deepEqual(seen.argv, ["--flag", "fix it!", "x", "p&q", "$HOME"], "args forwarded verbatim to pi");
+    assert.equal(seen.cwd, work, "pi starts in the caller's cwd");
     assert.match(r.stdout, /relay=ws:\/\/127\.0\.0\.1:7001/);
-    assert.equal(r.status, 3, "pi 的退出码透传");
+    assert.equal(r.status, 3, "pi exit code is forwarded");
   });
 }
 
-test("start-pi.sh 与 attach.cjs 对同一份 .env 解析结果一致", { skip: process.platform === "win32" }, () => {
+test("start-pi.sh and attach.cjs parse the same .env identically", { skip: process.platform === "win32" }, () => {
   const { r, seen } = run("\r\n");
   assert.ok(seen, r.stderr);
   const parsed = attach.parseEnv(ENV_LINES.join("\n"));
@@ -101,10 +103,10 @@ test("start-pi.sh 与 attach.cjs 对同一份 .env 解析结果一致", { skip: 
   }
 });
 
-test("start-pi.sh 是 LF 换行、可执行；PI_REMOTE_PI_BIN 指向不存在的文件时退出码 127", { skip: process.platform === "win32" }, () => {
+test("start-pi.sh uses LF endings and is executable; exits 127 when PI_REMOTE_PI_BIN points to a missing file", { skip: process.platform === "win32" }, () => {
   const text = fs.readFileSync(SRC, "utf8");
-  assert.equal(text.includes("\r"), false, "CRLF 会让 bash 报 $'\\r': command not found");
-  assert.ok(fs.statSync(SRC).mode & 0o111, "要有可执行位");
+  assert.equal(text.includes("\r"), false, "CRLF causes bash to report $'\\r': command not found");
+  assert.ok(fs.statSync(SRC).mode & 0o111, "must have executable bit");
   const root = fs.mkdtempSync(path.join(os.tmpdir(), "pi-startsh-nopi-"));
   try {
     fs.mkdirSync(path.join(root, "deploy"));
@@ -122,7 +124,7 @@ test("start-pi.sh 是 LF 换行、可执行；PI_REMOTE_PI_BIN 指向不存在�
   }
 });
 
-/** 假 node：把收到的参数和 PATH 记下来。pi 写成 #!/usr/bin/env node，和 npm / Homebrew 装出来的一样 */
+/** Fake node: records received PATH and args. pi uses #!/usr/bin/env node, matching npm / Homebrew installs. */
 function fakeNodePair(dir, out) {
   fs.mkdirSync(dir, { recursive: true });
   const node = path.join(dir, "node");
@@ -132,7 +134,7 @@ function fakeNodePair(dir, out) {
   return { node, pi };
 }
 
-test("start-pi.sh：PATH 里没有 node（tmux / launchd 拉起）也能起 pi——pi 同目录的 node 放到 PATH 最前", { skip: process.platform === "win32" }, () => {
+test("start-pi.sh: starts pi even when node is missing from PATH (tmux / launchd) by prepending pi's dir", { skip: process.platform === "win32" }, () => {
   const root = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "pi-startsh-node-")));
   try {
     fs.mkdirSync(path.join(root, "deploy"));
@@ -145,7 +147,7 @@ test("start-pi.sh：PATH 里没有 node（tmux / launchd 拉起）也能起 pi�
       env: { HOME: root, PATH: "/usr/bin:/bin" },
       encoding: "utf8",
     });
-    assert.equal(r.status, 5, "退出码来自 pi 同目录的 node\n" + r.stderr);
+    assert.equal(r.status, 5, "exit code comes from the node sibling next to pi\n" + r.stderr);
     const [seenPath, script, arg] = fs.readFileSync(out, "utf8").split("\n");
     assert.equal(seenPath, `${path.join(root, "brew bin")}:/usr/bin:/bin`);
     assert.deepEqual([script, arg], [pi, "--version"]);
@@ -154,7 +156,7 @@ test("start-pi.sh：PATH 里没有 node（tmux / launchd 拉起）也能起 pi�
   }
 });
 
-test("start-pi.sh：PI_REMOTE_PI_ENV_FILE 指向 --env 文件时读那一份，仓库根 .env 的值不掺和（F2）", { skip: process.platform === "win32" }, () => {
+test("start-pi.sh: reads PI_REMOTE_PI_ENV_FILE instead of mixing in repo root .env (F2)", { skip: process.platform === "win32" }, () => {
   const root = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "pi-startsh-alt-")));
   try {
     fs.mkdirSync(path.join(root, "deploy"), { recursive: true });
@@ -187,7 +189,7 @@ test("start-pi.sh：PI_REMOTE_PI_ENV_FILE 指向 --env 文件时读那一份，�
   }
 });
 
-test("start-pi.sh 被软链到别处也能找到自己的 .env", { skip: process.platform === "win32" }, () => {
+test("start-pi.sh finds its own .env when invoked via a symlink", { skip: process.platform === "win32" }, () => {
   const root = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "pi-startsh-link-")));
   try {
     fs.mkdirSync(path.join(root, "repo", "deploy"), { recursive: true });
@@ -205,7 +207,7 @@ test("start-pi.sh 被软链到别处也能找到自己的 .env", { skip: process
   }
 });
 
-test("start-pi.sh：PI_REMOTE_EXIT_FILE 注入时，正常退出 / 找不到 pi / 被信号打断都落盘退出码", { skip: process.platform === "win32" }, () => {
+test("start-pi.sh: with PI_REMOTE_EXIT_FILE set, writes exit code for normal exit, missing pi, and signal termination", { skip: process.platform === "win32" }, () => {
   const root = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "pi-startsh-exit-")));
   const deploy = path.join(root, "deploy");
   const exitFile = path.join(root, "agent", "pi-remote-exit", "s.code");
@@ -225,26 +227,26 @@ test("start-pi.sh：PI_REMOTE_EXIT_FILE 注入时，正常退出 / 找不到 pi 
 
     let r = run();
     assert.equal(r.status, 42, r.stderr);
-    assert.equal(fs.readFileSync(exitFile, "utf8").trim(), "42", "正常退出落盘");
+    assert.equal(fs.readFileSync(exitFile, "utf8").trim(), "42", "normal exit code persisted");
 
     fs.writeFileSync(path.join(root, ".env"), `PI_REMOTE_PI_BIN=${path.join(root, "no-such-pi")}\n`, "utf8");
     fs.rmSync(exitFile);
     r = run();
     assert.equal(r.status, 127);
-    assert.equal(fs.readFileSync(exitFile, "utf8").trim(), "127", "找不到 pi 也落盘");
+    assert.equal(fs.readFileSync(exitFile, "utf8").trim(), "127", "missing pi exit code persisted");
 
     fs.writeFileSync(pi, "#!/bin/bash\nkill -TERM $$\n", { mode: 0o755 });
     fs.writeFileSync(path.join(root, ".env"), `PI_REMOTE_PI_BIN=${pi}\n`, "utf8");
     fs.rmSync(exitFile);
     r = run();
-    assert.equal(r.status, 143, "pi 按信号退出时 shell 拿到的状态");
-    assert.equal(fs.readFileSync(exitFile, "utf8").trim(), "143", "信号退出也落盘");
+    assert.equal(r.status, 143, "shell status when pi exits on SIGTERM");
+    assert.equal(fs.readFileSync(exitFile, "utf8").trim(), "143", "signal exit code persisted");
   } finally {
     fs.rmSync(root, { recursive: true, force: true });
   }
 });
 
-test("start-pi.sh：PATH 里没有 pi 时从 ~/.nvm/versions/node/*/bin 按版本序取最新", { skip: process.platform === "win32" }, () => {
+test("start-pi.sh: picks latest ~/.nvm/versions/node/*/bin by semver when pi is absent from PATH", { skip: process.platform === "win32" }, () => {
   const root = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "pi-startsh-nvm-")));
   const home = path.join(root, "home");
   const out = path.join(root, "nvm-seen.txt");
@@ -265,7 +267,7 @@ test("start-pi.sh：PATH 里没有 pi 时从 ~/.nvm/versions/node/*/bin 按版�
       encoding: "utf8",
     });
     assert.equal(r.status, 0, r.stderr);
-    assert.equal(fs.readFileSync(out, "utf8").trim(), "new", "按版本号而不是字典序取最新");
+    assert.equal(fs.readFileSync(out, "utf8").trim(), "new", "picks highest version number rather than lexicographical order");
   } finally {
     fs.rmSync(root, { recursive: true, force: true });
   }
@@ -273,7 +275,7 @@ test("start-pi.sh：PATH 里没有 pi 时从 ~/.nvm/versions/node/*/bin 按版�
 
 const ATTACH_SH = path.join(__dirname, "..", "deploy", "attach.sh");
 
-test("attach.sh：经软链调用也找得到 attach.cjs，参数原样交给 node", { skip: process.platform === "win32" }, () => {
+test("attach.sh: locates attach.cjs via symlink and passes args verbatim to node", { skip: process.platform === "win32" }, () => {
   const root = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "pi-attachsh-")));
   try {
     const out = path.join(root, "node-seen.txt");
@@ -288,13 +290,13 @@ test("attach.sh：经软链调用也找得到 attach.cjs，参数原样交给 no
     const seen = fs.readFileSync(out, "utf8").split("\n");
     assert.deepEqual(seen.slice(1, 5), [fs.realpathSync(path.join(__dirname, "..", "deploy", "attach.cjs")), "--pair", "ABCD-EFGH", "a b"]);
     assert.equal(fs.readFileSync(ATTACH_SH, "utf8").includes("\r"), false);
-    assert.ok(fs.statSync(ATTACH_SH).mode & 0o111, "要有可执行位");
+    assert.ok(fs.statSync(ATTACH_SH).mode & 0o111, "must have executable bit");
   } finally {
     fs.rmSync(root, { recursive: true, force: true });
   }
 });
 
-test("attach.sh：PATH 里没有 node 时从 ~/.nvm/versions/node/*/bin 按版本序取最新", { skip: process.platform === "win32" }, () => {
+test("attach.sh: picks latest ~/.nvm/versions/node/*/bin by semver when node is absent from PATH", { skip: process.platform === "win32" }, () => {
   const root = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "pi-attachsh-nvm-")));
   try {
     const home = path.join(root, "home");
@@ -306,12 +308,12 @@ test("attach.sh：PATH 里没有 node 时从 ~/.nvm/versions/node/*/bin 按版�
     };
     mk("v9.1.0", "old");
     mk("v22.23.4", "new");
-    // 只保留 shell 脚本自己要用的工具，PATH 里没有 node（模拟 launchd / cron）
+    // Keep only the tools the shell script itself uses, with no node on PATH (simulates launchd / cron).
     const tools = path.join(root, "tools");
     fs.mkdirSync(tools);
     for (const name of ["readlink", "dirname", "awk", "sort", "tail"]) {
       const src = [`/usr/bin/${name}`, `/bin/${name}`].find((p) => fs.existsSync(p));
-      assert.ok(src, "测试机缺少 " + name);
+      assert.ok(src, "test machine missing " + name);
       fs.symlinkSync(src, path.join(tools, name));
     }
     const r = spawnSync("/bin/sh", [ATTACH_SH, "--pair", "ABCD-EFGH"], {
@@ -320,7 +322,7 @@ test("attach.sh：PATH 里没有 node 时从 ~/.nvm/versions/node/*/bin 按版�
     });
     assert.equal(r.status, 5, r.stderr);
     const seen = fs.readFileSync(out, "utf8").trim().split("\n");
-    assert.equal(seen[0], "new", "按版本号而不是字典序取最新");
+    assert.equal(seen[0], "new", "picks highest version number rather than lexicographical order");
     assert.equal(seen[1], path.join(__dirname, "..", "deploy", "attach.cjs"));
     assert.deepEqual(seen.slice(2), ["--pair", "ABCD-EFGH"]);
   } finally {
@@ -331,7 +333,7 @@ test("attach.sh：PATH 里没有 node 时从 ~/.nvm/versions/node/*/bin 按版�
 const SYNC_SH = path.join(__dirname, "..", "deploy", "sync-extension.sh");
 const EXT_SRC = path.join(__dirname, "..", "extension", "pi-remote-sync.ts");
 
-test("sync-extension.sh：拷到 PI_CODING_AGENT_DIR/extensions 并校验；已软链到源码时不动；失败不留临时文件", { skip: process.platform === "win32" }, () => {
+test("sync-extension.sh: copies to PI_CODING_AGENT_DIR/extensions and verifies; preserves symlink to source; leaves no temp file on failure", { skip: process.platform === "win32" }, () => {
   const root = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "pi-syncsh-")));
   const run = () => spawnSync("/bin/bash", [SYNC_SH], { env: { ...process.env, PI_CODING_AGENT_DIR: path.join(root, "agent") }, encoding: "utf8" });
   const extDir = path.join(root, "agent", "extensions");
@@ -339,15 +341,15 @@ test("sync-extension.sh：拷到 PI_CODING_AGENT_DIR/extensions 并校验；已�
   try {
     const first = run();
     assert.equal(first.status, 0, first.stderr);
-    assert.match(first.stdout, /OK 扩展已同步/);
+    assert.match(first.stdout, /OK extension synced/);
     assert.equal(fs.readFileSync(dst, "utf8"), fs.readFileSync(EXT_SRC, "utf8"));
 
     fs.rmSync(dst);
     fs.symlinkSync(EXT_SRC, dst);
     const linked = run();
     assert.equal(linked.status, 0, linked.stderr);
-    assert.match(linked.stdout, /已链接到源码/);
-    assert.equal(fs.lstatSync(dst).isSymbolicLink(), true, "开发用的软链不能被换成副本");
+    assert.match(linked.stdout, /already linked to source/);
+    assert.equal(fs.lstatSync(dst).isSymbolicLink(), true, "dev symlink must not be replaced by a copy");
 
     fs.rmSync(dst);
     fs.chmodSync(extDir, 0o555);
@@ -355,7 +357,7 @@ test("sync-extension.sh：拷到 PI_CODING_AGENT_DIR/extensions 并校验；已�
     fs.chmodSync(extDir, 0o755);
     if (process.getuid && process.getuid() !== 0) {
       assert.notEqual(denied.status, 0);
-      assert.deepEqual(fs.readdirSync(extDir), [], "失败后目录里不留半截文件");
+      assert.deepEqual(fs.readdirSync(extDir), [], "no partial temp files left after failure");
     }
   } finally {
     try { fs.chmodSync(extDir, 0o755); } catch {}

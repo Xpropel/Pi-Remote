@@ -1,26 +1,26 @@
 /**
- * b 区 mock：r-s1 会话里被编辑的文件。useMobileViewport.ts 写了三个版本（v0 原样 → v1 第一次编辑 → v2 第二次编辑），
- * edit 的 details.patch、改动视图的汇总 diff、read 的输出、文件视图的内容都从这三版推出来，行号和计数彼此一致（§1.9）。
+ * Area b mock: files edited in session r-s1. useMobileViewport.ts has three versions (v0 original -> v1 first edit -> v2 second edit);
+ * edit details.patch, the changes pane summary diff, read output, and file pane content are all derived from these three versions so line numbers and counts stay consistent (§1.9).
  */
 
 export const VIEWPORT_PATH = "ui/src/mobile/useMobileViewport.ts"
 export const CONVERSATION_PATH = "ui/src/mobile/MobileConversation.tsx"
 export const KEYBOARD_TEST_PATH = "test/mobile-keyboard.test.mjs"
 
-/** v2：两次编辑之后（文件视图显示的就是这一版） */
+/** v2: after both edits (this is the version shown in the file pane) */
 export const VIEWPORT_V2: string[] = [
   `import { useEffect, useRef, useState } from "react"`,
   ``,
-  `/** 键盘判定阈值，与 test/mobile.test.mjs 对齐。 */`,
+  `/** Keyboard detection thresholds, aligned with test/mobile.test.mjs. */`,
   `export const KEYBOARD_MIN_DELTA = 120`,
   `export const KEYBOARD_MAX_RATIO = 0.82`,
   `export const KEYBOARD_CLOSE_DELTA = 48`,
   `export const KEYBOARD_CLOSE_DEBOUNCE_MS = 120`,
   ``,
   `export type MobileViewport = {`,
-  `  /** 可视视口高度（visualViewport.height，没有时退回 innerHeight） */`,
+  `  /** Visual viewport height (visualViewport.height, falling back to innerHeight) */`,
   `  height: number`,
-  `  /** 可视视口相对布局视口的上偏移（iOS 键盘弹出时会变） */`,
+  `  /** Visual viewport top offset relative to the layout viewport (changes on iOS when the keyboard opens) */`,
   `  offsetTop: number`,
   `  keyboardOpen: boolean`,
   `}`,
@@ -64,7 +64,7 @@ export const VIEWPORT_V2: string[] = [
   `        setState({ height, offsetTop, keyboardOpen: true })`,
   `        return`,
   `      }`,
-  `      // 收起分两步：高度差回落后，还要等 offsetTop 回到 0 再判定`,
+  `      // Two-step close: after the height delta settles, wait until offsetTop returns to 0`,
   `      if (delta < KEYBOARD_CLOSE_DELTA && offsetTop <= 1) {`,
   `        clearClose()`,
   `        closeTimer.current = window.setTimeout(() => {`,
@@ -73,7 +73,7 @@ export const VIEWPORT_V2: string[] = [
   `        }, KEYBOARD_CLOSE_DEBOUNCE_MS)`,
   `        return`,
   `      }`,
-  `      // 去抖期间沿用上一次的位置，只更新高度和偏移`,
+  `      // Keep the previous open state during debounce; only update height and offset`,
   `      setState((prev) => ({ ...prev, height, offsetTop }))`,
   `    }`,
   ``,
@@ -105,19 +105,19 @@ export const VIEWPORT_V2: string[] = [
   `}`,
 ]
 
-/** 把 lines 里从 from（含）起、与 match 相同的连续行换成 insert；找不到就抛错（mock 写错了立刻暴露） */
+/** Replace contiguous lines matching `match` in `lines` with `insert`; throw if not found (surfaces bad mock edits immediately) */
 function swap(lines: readonly string[], match: readonly string[], insert: readonly string[]): string[] {
   for (let i = 0; i + match.length <= lines.length; i++) {
     if (match.every((l, k) => lines[i + k] === l)) return [...lines.slice(0, i), ...insert, ...lines.slice(i + match.length)]
   }
-  throw new Error(`mockFiles: 找不到要替换的行：${match[0]}`)
+  throw new Error(`mockFiles: line to replace not found: ${match[0]}`)
 }
 
-/** v1：第一次编辑之后、第二次编辑之前（CONVO_DONE 里 read 读到的就是这一版） */
+/** v1: after first edit, before second edit (version read in CONVO_DONE) */
 export const VIEWPORT_V1: string[] = (() => {
   let v = swap(
     VIEWPORT_V2,
-    [`      // 收起分两步：高度差回落后，还要等 offsetTop 回到 0 再判定`, `      if (delta < KEYBOARD_CLOSE_DELTA && offsetTop <= 1) {`],
+    [`      // Two-step close: after the height delta settles, wait until offsetTop returns to 0`, `      if (delta < KEYBOARD_CLOSE_DELTA && offsetTop <= 1) {`],
     [`      if (delta < KEYBOARD_CLOSE_DELTA) {`],
   )
   v = swap(
@@ -127,13 +127,13 @@ export const VIEWPORT_V1: string[] = (() => {
   )
   v = swap(
     v,
-    [`      // 去抖期间沿用上一次的位置，只更新高度和偏移`, `      setState((prev) => ({ ...prev, height, offsetTop }))`],
+    [`      // Keep the previous open state during debounce; only update height and offset`, `      setState((prev) => ({ ...prev, height, offsetTop }))`],
     [`      setState({ height, offsetTop, keyboardOpen: state.keyboardOpen })`],
   )
   return v
 })()
 
-/** v0：会话开始前的样子 */
+/** v0: before the session started */
 export const VIEWPORT_V0: string[] = (() => {
   let v = swap(VIEWPORT_V1, [`  const focused = useRef(false)`], [])
   v = swap(
@@ -159,7 +159,7 @@ export const VIEWPORT_V0: string[] = (() => {
   return v
 })()
 
-/** MobileConversation.tsx 的一次编辑（手写的 unified patch；行号是该文件里的真实位置口径） */
+/** One edit to MobileConversation.tsx (hand-written unified patch; line numbers match real positions in that file) */
 export const CONVERSATION_PATCH = [
   `--- a/${CONVERSATION_PATH}`,
   `+++ b/${CONVERSATION_PATH}`,
@@ -170,7 +170,7 @@ export const CONVERSATION_PATCH = [
   "-  const dockStyle = keyboardOpen",
   "-    ? { transform: `translateY(${viewport.offsetTop}px)` }",
   "-    : undefined",
-  "+  // 键盘开着时按可视视口贴底；收起后清掉平移，避免残留一帧",
+  "+  // Pin to the visual viewport bottom while the keyboard is open; clear transform on close to avoid a stale frame",
   "+  const dockStyle: CSSProperties = keyboardOpen",
   "+    ? { height: viewport.height, transform: `translateY(${viewport.offsetTop}px)` }",
   `+    : { transform: "none" }`,
@@ -180,24 +180,24 @@ export const CONVERSATION_PATCH = [
   ``,
 ].join("\n")
 
-/** write 写出的新测试文件 */
+/** New test file created by `write` */
 export const KEYBOARD_TEST_CONTENT = [
   `import assert from "node:assert/strict"`,
   `import { test } from "node:test"`,
   `import { KEYBOARD_CLOSE_DELTA, keyboardLikelyOpen } from "../ui/src/mobile/useMobileViewport.ts"`,
   ``,
-  `test("键盘弹出：高度差 > 120 且比例 < 0.82", () => {`,
+  `test("keyboard open: delta > 120 and ratio < 0.82", () => {`,
   `  assert.equal(keyboardLikelyOpen(844, 508), true)`,
   `  assert.equal(keyboardLikelyOpen(844, 760), false)`,
   `})`,
   ``,
-  `test("收起阈值是 48", () => {`,
+  `test("close threshold is 48", () => {`,
   `  assert.equal(KEYBOARD_CLOSE_DELTA, 48)`,
   `})`,
   ``,
 ].join("\n")
 
-/** nginx 配置（session-archived 的代码块，14 行） */
+/** nginx config (code block in session-archived, 14 lines) */
 export const NGINX_CONF = [
   `server {`,
   `    listen 443 ssl;`,

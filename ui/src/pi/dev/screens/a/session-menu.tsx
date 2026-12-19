@@ -8,17 +8,17 @@ import { mockDevice, mockSession } from "@/pi/dev/fixtures/gallery/shared"
 export const piScreen: PiScreenMeta = {
   id: "session-menu",
   area: "a",
-  title: "会话菜单",
+  title: "Session menu",
   states: [
-    "未载入会话（首项「启用会话」，「从消息分叉…」换成「分叉会话（未载入）…」）",
-    "忙时禁用项（灰字，悬停 tooltip 写原因：pi 正忙，等这一轮结束）",
-    "删除武装（「再点一次删除」）",
-    "改名弹窗（G11：PiDialog 输入 + 黑色「保存」，去空白后非空）",
-    "改名输入框聚焦、键盘弹出（手机 PiDialog = PiSheet keyboardOpen，按 §4.3 sheetLayout（pi/model/phoneDock.ts）贴可视视口：sheet 高 ≤ 508 − 47 − 24 = 437，「保存 / 取消」钉在键盘上沿，底部内边距 8，内容区内滚动；桌面无键盘，不变）",
-    "删除确认（G13：PiDialog 危险确认；当前会话不可删，菜单项禁用）",
+    "Unloaded session (first item \"Enable session\"; \"Fork from message…\" becomes \"Fork session (unloaded)…\")",
+    "Disabled items while busy (muted text, hover tooltip explains: pi is busy, wait for turn to finish)",
+    "Delete armed (\"Click again to delete\")",
+    "Rename dialog (G11: PiDialog input + black \"Save\", non-empty after trim)",
+    "Rename input focused with keyboard open (phone PiDialog = PiSheet keyboardOpen, anchored to visual viewport per §4.3 sheetLayout in pi/model/phoneDock.ts: height ≤ 508 − 47 − 24 = 437, \"Save / Cancel\" pinned above keyboard, 8px bottom padding, inner scroll; desktop unaffected)",
+    "Delete confirmation (G13: PiDialog destructive confirm; disabled for active session)",
   ],
   notes:
-    "C12 B04 G11 G13 J07。对 r-s4「整理 README 的配对步骤」打开：桌面右键（行保持选中底，菜单从指针处展开，宽 240）；手机长按 → 列表压暗 + PiSheet（头部两行，行 48，红字删除在最后，没有「在新标签页打开」）。顶栏 … 打开的是同一组项 + 「复制工作目录」（B04，未出图）。推断：菜单项图标。",
+    "C12 B04 G11 G13 J07. Opened for r-s4 \"Tidy up pairing steps in README\": desktop right-click (row stays highlighted, menu opens at cursor, 240px wide); phone long-press -> dimmed list + PiSheet (2-line header, 48px rows, red Delete last, no \"Open in new tab\"). Top bar … opens the same items + \"Copy working directory\" (B04, not captured). Inferred: menu item icons.",
 }
 
 const ROOM = "r-s4"
@@ -46,7 +46,7 @@ export default function Screen({ viewport, theme }: PiScreenProps) {
         <APhoneList
           contextId={ROOM}
           sheet={
-            <PiSheet static title={session.title} subtitle={`${device?.name ?? ""}/${piBaseName(s?.cwd ?? "")} · ${session.messageCount} 条`}>
+            <PiSheet static title={session.title} subtitle={`${device?.name ?? ""}/${piBaseName(s?.cwd ?? "")} · ${session.messageCount} messages`}>
               <PiSessionMenu static variant="phone" session={session} />
             </PiSheet>
           }

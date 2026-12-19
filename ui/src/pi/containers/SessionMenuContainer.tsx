@@ -9,8 +9,9 @@ import { openSessionRow, sidebarDataOf, type PiDeviceListedSession, type PiSideb
 import { deviceErrorText, type Device } from "@/relay/devices"
 import { scheduleDisplayText, scheduleStatusLine } from "@/relay/schedule"
 import { closePiDialog, openPiDialog, PI_UI_IDS, piDialogOf, piLayoutOf, type PiContainerProps } from "./types"
+import { translate as __piT, tpl } from "../../i18n/index.ts"
 
-/** 手机长按 / 对话页顶栏 … 的会话菜单 sheet（ui.sheet）；桌面静态态（#/live 对图）摆右键菜单（ui.menu）。arg = 会话 id */
+/** Session menu sheet for phone long-press / chat top bar ... (ui.sheet), or desktop static context menu for #/live (ui.menu). arg = session id */
 export const A_SESSION_MENU = "a:session-menu"
 
 interface MenuTarget {
@@ -18,21 +19,21 @@ interface MenuTarget {
   device: Device | undefined
   model: PiSessionMenuModel
   session: PiSessionMenuSession
-  /** 删除路由（P9 B）：目标正在运行 / 发设备（session.purge + session.files）/ 发同目录在线房间 / 都不可用带原因 */
+  /** Delete route (P9 B): target busy / send to device (session.purge + session.files) / send to online room in same cwd / unavailable with reason */
   deleteRoute: PiSessionDeleteRoute
   /** Cross-device context (row not on the selected device): sheet subtitle and delete copy keep the device name; single-device drops it */
   crossDevice: boolean
-  /** 定时消息（D-§3.7）：这一房 armed 排期数；relay 未声明 room.schedule 时为 undefined（菜单不出此项） */
+  /** Scheduled messages (D-§3.7): count of armed schedules for this room; undefined when relay lacks room.schedule (menu hides item) */
   scheduleCount?: number
 }
 
-/** 菜单作用的那一行 → PiSessionMenu 的 session / state（规则在 model/sessionMenu.ts，照 chat/sessionMenu.tsx） */
+/** Maps a target row to PiSessionMenu's session / state (rules live in model/sessionMenu.ts, mirroring chat/sessionMenu.tsx) */
 function targetOf(p: PiContainerProps, data: PiSidebarData, rowId: string | undefined, syncDeleteSession = true): MenuTarget | null {
   const { relay } = p
   const row = rowId ? data.sessions.find((x) => x.id === rowId) : undefined
   if (!row) return null
   const device = data.devices.find((d) => d.id === row.deviceId)
-  // P9 B：relay 声明了 session.purge 才能走设备级删除（服务器会清副本并广播 session_removed）
+  // P9 B: device-level delete requires relay session.purge capability (server clears copies and broadcasts session_removed)
   const serverPurge = relay.serverCaps.includes("session.purge")
   const deleteRoute = sessionDeleteRouteOf(row, relay.rooms, relay.roomId, device, serverPurge)
   const isLazySelected = relay.lazySession?.id === row.id
@@ -52,7 +53,7 @@ function targetOf(p: PiContainerProps, data: PiSidebarData, rowId: string | unde
     syncDeleteSession,
     deleteRoute,
   })
-  // 定时消息计数（D-§3.7）：排期副本按房间分桶（relay.schedulesByRoom），只数 armed
+  // Scheduled message count (D-§3.7): schedules bucketed by room (relay.schedulesByRoom), armed only
   const scheduleCount = relay.serverCaps.includes("room.schedule")
     ? (relay.schedulesByRoom[effectiveRow.id] ?? []).filter((s) => s.state === "armed").length
     : undefined
@@ -66,7 +67,7 @@ function targetOf(p: PiContainerProps, data: PiSidebarData, rowId: string | unde
     session: {
       title: effectiveRow.title,
       messageCount: effectiveRow.messageCount,
-      // relay 里房间 id 就是会话 id（"复制会话 ID" 复制的就是它）
+      // In relay, room id equals session id ("Copy session ID" copies this)
       sessionId: effectiveRow.id,
       openable: effectiveRow.openable,
       current: model.current,
@@ -75,7 +76,7 @@ function targetOf(p: PiContainerProps, data: PiSidebarData, rowId: string | unde
   }
 }
 
-/** 侧栏那一片数据（只跟这几个字段走） */
+/** Sidebar slice of relay data (depends only on these fields) */
 function useMenuData(p: PiContainerProps): PiSidebarData {
   const { devices, rooms, sessionsByDevice, roomId, dialogs, uiPrompt, turnEnd, roomTurnEnds, selectedDevice } = p.relay
   return useMemo(
@@ -85,7 +86,7 @@ function useMenuData(p: PiContainerProps): PiSidebarData {
 }
 
 function copyText(p: PiContainerProps, text: string, done: string) {
-  const fail = () => p.relay.pushNotice({ level: "error", title: "复制失败：浏览器不允许读写剪贴板" })
+  const fail = () => p.relay.pushNotice({ level: "error", title: __piT("Copy failed: Browser does not allow clipboard access") })
   if (!navigator.clipboard) {
     fail()
     return
@@ -93,7 +94,7 @@ function copyText(p: PiContainerProps, text: string, done: string) {
   navigator.clipboard.writeText(text).then(() => p.relay.pushNotice({ level: "success", title: done }), fail)
 }
 
-/** 关闭弹窗 / sheet 后焦点回到菜单作用的那一行（行没了就回手机顶栏 …，再没有由 PiOverlay 兜底回顶栏标题） */
+/** Return focus to the menu's row on dialog/sheet close (falls back to phone top bar ..., then PiOverlay's top bar title fallback) */
 function returnTo(rowId: string): PiReturnFocus {
   return () => {
     const key = typeof CSS !== "undefined" ? CSS.escape(rowId) : rowId
@@ -116,8 +117,8 @@ const FAMILY: Partial<Record<PiSessionMenuAction, string>> = {
 }
 
 /**
- * 选中一项。改名 / 删除开 a 自己的弹窗；分叉 / 克隆 / 导出 / 会话树 / 压缩开 c 的弹窗家族（arg = 会话 id）；
- * 手机上 openPiDialog 换掉 sheet 槽，会话菜单 sheet 随之关上。
+ * Execute selected action. Rename / Delete open lane a dialogs; Fork / Clone / Export / Tree / Compact open lane c dialogs (arg = session id).
+ * On phone, openPiDialog replaces the sheet slot, closing the session menu sheet automatically.
  */
 function runAction(p: PiContainerProps, t: MenuTarget, action: PiSessionMenuAction) {
   const { relay, act } = p
@@ -132,33 +133,32 @@ function runAction(p: PiContainerProps, t: MenuTarget, action: PiSessionMenuActi
     case "open":
       if (row.openable) openSessionRow(relay, row, act.openSession)
       else {
-        // "启用会话"：同旧界面，直接让本机起 pi（harness_start）；行在别的设备上先换过去
+        // "Enable session": matches legacy UI, starts pi on the host directly (harness_start); switch device first if cross-device
         if (row.deviceId !== relay.selectedDeviceId) relay.selectDevice(row.deviceId)
         void relay.enableSession(row.id)
         act.openSession()
       }
       return
     case "tab":
-      // 深链 ?device=&session=（同旧手机界面 mobile/model.ts）；新入口按深链打开会话归 P6.2
+      // Deep link ?device=&session= (matches legacy mobile/model.ts); opening by deep link in new entry is handled in P6.2
       window.open(mobileRouteUrl(location.pathname, location.search, location.hash, { screen: "conversation", sessionId: row.id, deviceId: row.deviceId }), "_blank", "noopener")
       return
     case "schedule":
-      // 定时消息（D-§3.7 房级管理）：开这一房的排期列表弹层（与排队面板定时段同一数据源）
+      // Scheduled messages (D-§3.7 room management): opens this room's schedule list dialog (same source as queue panel schedule section)
       openPiDialog(p, { id: PI_UI_IDS.schedules, arg: row.id })
       return
     case "copy-id":
-      copyText(p, row.id, "已复制会话 ID")
+      copyText(p, row.id, __piT("Session ID copied"))
       return
     case "copy-cwd":
-      if (row.cwd) copyText(p, row.cwd, "已复制工作目录")
+      if (row.cwd) copyText(p, row.cwd, __piT("Working directory copied"))
       return
   }
 }
 
 /**
- * 定时消息列表弹层（设计 D §3.7 房级管理）：这一房的排期全量（与排队面板定时段、
- * room_list 的 schedules 同一数据源 relay.schedulesByRoom），armed 可取消；
- * 新建不在这里——创建绑当前打开的会话，入口在 composer 排队面板的定时段。
+ * Scheduled messages list dialog (design D §3.7 room management): all schedules for this room (same relay.schedulesByRoom source as queue panel
+ * and room_list), armed items can be cancelled; creation lives in the active session's composer queue panel, not here.
  */
 function ScheduleListDialog(props: PiContainerProps & { t: MenuTarget; onClose: () => void }) {
   const { relay, variant } = props
@@ -168,7 +168,7 @@ function ScheduleListDialog(props: PiContainerProps & { t: MenuTarget; onClose: 
   const phone = variant === "phone"
   return (
     <PiDialog
-      title="定时消息"
+      title={__piT("Scheduled messages")}
       viewport={piLayoutOf(variant)}
       width={480}
       onOpenChange={(open) => {
@@ -176,15 +176,11 @@ function ScheduleListDialog(props: PiContainerProps & { t: MenuTarget; onClose: 
       }}
       returnFocus={returnTo(t.row.id)}
       footer={
-        <PiButton kind="outline" variant={phone ? "phone" : "desktop"} className={phone ? "flex-1" : undefined} onClick={props.onClose}>
-          关闭
-        </PiButton>
+        <PiButton kind="outline" variant={phone ? "phone" : "desktop"} className={phone ? "flex-1" : undefined} onClick={props.onClose}>{__piT("Close")}</PiButton>
       }
     >
       {list.length === 0 ? (
-        <p className="mt-0 mb-0 text-(length:--cw-text-md) leading-[20px] text-(--cw-pi-text-secondary)">
-          这个会话还没有定时消息。打开这个会话，在排队面板里可以新建。
-        </p>
+        <p className="mt-0 mb-0 text-(length:--cw-text-md) leading-[20px] text-(--cw-pi-text-secondary)">{__piT("This session has no scheduled messages yet. Open the session to create one in the queue panel.")}</p>
       ) : (
         <div className="flex flex-col divide-y divide-(--cw-divider-soft)">
           {list.map((s) => (
@@ -195,13 +191,11 @@ function ScheduleListDialog(props: PiContainerProps & { t: MenuTarget; onClose: 
                   <button
                     type="button"
                     className="shrink-0 rounded-[4px] px-0.5 text-(length:--cw-text-sm) text-(--cw-text-2) hover:underline"
-                    aria-label={`取消定时：${scheduleDisplayText(s)}`}
+                    aria-label={tpl`Cancel schedule: ${scheduleDisplayText(s)}`}
                     onClick={() => {
-                      void relay.cancelSchedule(s.id).catch(() => relay.pushNotice({ level: "error", title: "取消定时失败，请重试" }))
+                      void relay.cancelSchedule(s.id).catch(() => relay.pushNotice({ level: "error", title: __piT("Failed to cancel scheduled message. Please try again") }))
                     }}
-                  >
-                    取消
-                  </button>
+                  >{__piT("Cancel")}</button>
                 )}
               </div>
               <span className={cn("text-(length:--cw-text-sm)", s.state === "failed" ? "text-(--cw-pi-error)" : "text-(--cw-pi-text-secondary)")}>{scheduleStatusLine(s, now)}</span>
@@ -213,7 +207,7 @@ function ScheduleListDialog(props: PiContainerProps & { t: MenuTarget; onClose: 
   )
 }
 
-/** 桌面：一行的会话菜单内容（PiSidebar 的 rowMenu：右键 = context、行尾 … = dropdown）；也是顶栏 … 的内容（copyCwd） */
+/** Desktop: session menu content for a row (PiSidebar rowMenu: right-click context, trailing ... dropdown); also used for top bar ... (copyCwd) */
 export function SessionRowMenu(props: PiContainerProps & { rowId: string; copyCwd?: boolean }) {
   const { rowId, copyCwd, ...p } = props
   const data = useMenuData(p)
@@ -224,11 +218,11 @@ export function SessionRowMenu(props: PiContainerProps & { rowId: string; copyCw
 }
 
 /**
- * 会话菜单（plan §7.1 session-menu，a 线）：行尾 "…" / 右键 / 手机长按、桌面顶栏 "…"（B04，含"复制工作目录"，见 SessionInfoContainer）。
- * 菜单项和禁用规则照 chat/sessionMenu.tsx 抽成 model/sessionMenu.ts（不改原文件）：当前会话不能删；忙时禁用并写原因（aria-describedby）。
- * 改名 / 删除用 a 的 PiRenameDialog / PiDeleteDialog（PI_UI_IDS.rename / delete）；分叉 / 克隆 / 导出 / 会话树 / 压缩开 c 的弹窗家族。
- * 放在桌面 overlay 槽和手机 sheet 槽：没有开着的菜单 / 弹窗 / sheet 时什么都不画。
- * 桌面的行菜单是 PiSidebar 里的 Radix 菜单（SessionRowMenu）；这里在静态态（#/live 对图）按画廊屏的摆法把它画在目标行旁边。
+ * Session menu (plan §7.1 session-menu, lane a): row trailing "..." / right-click / phone long-press, desktop top bar "..." (B04, with Copy working directory; see SessionInfoContainer).
+ * Menu items and disable rules live in model/sessionMenu.ts (mirroring chat/sessionMenu.tsx): active session cannot be deleted; busy states disable with reason (aria-describedby).
+ * Rename / Delete use lane a's PiRenameDialog / PiDeleteDialog (PI_UI_IDS.rename / delete); Fork / Clone / Export / Tree / Compact open lane c's dialog family.
+ * Mounted in desktop overlay slot and phone sheet slot; renders nothing when no menu/dialog/sheet is open.
+ * Live desktop row menus use Radix inside PiSidebar (SessionRowMenu); static mode (#/live comparison) positions the menu next to the target row here.
  */
 export function SessionMenuContainer(props: PiContainerProps) {
   const { relay, ui, act, variant } = props
@@ -263,11 +257,11 @@ export function SessionMenuContainer(props: PiContainerProps) {
           try {
             if (active) await relay.runCommand("set_session_name", { name })
             else if (t.row.path) await relay.renameSessionFile(t.row.path, name)
-            else throw new Error("这个会话没有文件路径")
+            else throw new Error(__piT("This session has no file path"))
           } catch (error) {
             throw new Error(deviceErrorText(error))
           }
-          relay.pushNotice({ level: "success", title: "已修改会话名" })
+          relay.pushNotice({ level: "success", title: __piT("Session name changed") })
           close()
         }}
       />
@@ -279,9 +273,9 @@ export function SessionMenuContainer(props: PiContainerProps) {
     const serverPurge = relay.serverCaps.includes("session.purge")
     const localOnly = !syncDeleteSession
     // Single-device context: the quoted title identifies the target, so the
-    // dialog and the success notice fall back to "这台设备"; cross-device
+    // dialog and the success notice fall back to "This device"; cross-device
     // keeps the real device name so the target stays identifiable.
-    const deleteDeviceName = t.crossDevice ? t.device?.name || "这台设备" : "这台设备"
+    const deleteDeviceName = t.crossDevice ? t.device?.name || __piT("This device") : __piT("This device")
     return (
       <PiDeleteDialog
         key={t.row.id}
@@ -297,29 +291,29 @@ export function SessionMenuContainer(props: PiContainerProps) {
         }}
         onConfirm={async () => {
           if (localOnly) {
-            if (t.model.items.delete.disabled) throw new Error(t.model.items.delete.reason ?? "这个会话现在不能移除")
+            if (t.model.items.delete.disabled) throw new Error(t.model.items.delete.reason ?? __piT("This session cannot be removed right now"))
             await relay.hideSession({ deviceId: t.row.deviceId, sessionId: t.row.id })
             relay.pushNotice({
               level: "success",
-              title: "已从当前列表移除（保留设备上的会话文件）",
+              title: __piT("Removed from the current list (session files remain on the device)"),
             })
             close()
             return
           }
           const route = t.deleteRoute
-          if (t.model.items.delete.disabled || !t.row.path || !route.via) throw new Error(t.model.items.delete.reason ?? "这个会话现在不能删除")
+          if (t.model.items.delete.disabled || !t.row.path || !route.via) throw new Error(t.model.items.delete.reason ?? __piT("This session cannot be deleted right now"))
           let data: { status?: string; method?: string | null } | null = null
           try {
-            // P9 B：一处入口。relay 有 session.purge 时发设备级 delete_session——设备确认删除后
-            // relay 清掉全部副本并广播 session_removed（本页的清单/名册由那个帧改，不刷新）；
-            // 旧 relay 在 deleteSession 内部退回 R25 的 deleteSessionFile（同目录在线房间 + 本地隐藏表）。
+            // P9 B: single entry. With relay session.purge, sends device-level delete_session - after device confirms,
+            // relay clears all copies and broadcasts session_removed (which updates list/roster without reload);
+            // legacy relay falls back inside deleteSession to R25 deleteSessionFile (online room in same cwd + local hidden set).
             data = await relay.deleteSession({ deviceId: t.row.deviceId, sessionId: t.row.id, sessionPath: t.row.path, roomId: route.roomId ?? "" })
           } catch (error) {
             throw new Error(sessionDeleteErrorText(error))
           }
           relay.pushNotice({
             level: "success",
-            title: data?.method === "trash" ? `已移到 ${deleteDeviceName} 的废纸篓` : `已从 ${deleteDeviceName} 上删除`,
+            title: data?.method === "trash" ? tpl`Moved to the trash on ${deleteDeviceName}` : tpl`Deleted from ${deleteDeviceName}`,
           })
           close()
         }}
@@ -350,7 +344,7 @@ export function SessionMenuContainer(props: PiContainerProps) {
     )
   }
 
-  // 桌面静态态：按画廊屏 a/session-menu 的摆法，菜单从目标行（保持选中底）旁边展开
+  // Desktop static mode: per gallery screen a/session-menu, place the menu next to the target row (which keeps selected fill)
   if (!phone && isStatic && ui.menu?.id === A_SESSION_MENU) {
     const t = targetOf(props, data, ui.menu.arg, syncDeleteSession)
     if (!t) return null

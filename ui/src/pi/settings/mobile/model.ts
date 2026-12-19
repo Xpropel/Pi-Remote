@@ -1,22 +1,23 @@
 /**
- * 手机端设置 · 纯数据派生（无 React、无 DOM；node --test 直载）。
+ * Mobile settings · pure data derivation (no React, no DOM; directly loadable via node --test).
  *
- * 只做三件事：
- *   1. 26 周日历（热力图）与日键运算；
- *   2. `get_settings` / `get_provider_auth` / `get_mcp_servers` / `get_commands` 回包的宽容解析
- *      （主机字段缺失时返回空数组 / null，页面用自己的设计默认形态兜底，不伪造已写入）；
- *   3. 少量展示格式（缓存大小、连接状态）。
+ * Covers three areas:
+ *   1. 26-week calendar (heatmap) and day-key arithmetic;
+ *   2. Permissive parsing of `get_settings` / `get_provider_auth` / `get_mcp_servers` / `get_commands` responses
+ *      (missing host fields yield empty arrays / null so pages fall back to defaults without faking saved values);
+ *   3. Minor display formatting (cache size, connection status).
  *
- * 所有解析都是「读不到就是没有」：不编造值、不把字符串猜成对象。
+ * Strict rule: unreadable means absent -- never invent values or guess objects from strings.
  */
 
 /* ------------------------------------------------------------------ */
-/* 日键 / 26 周热力图                                                   */
+/* Day keys / 26-week heatmap                                           */
 /* ------------------------------------------------------------------ */
 
+import { t } from "../../../i18n/index.ts"
 const DAY_KEY_RE = /^(\d{4})-(\d{2})-(\d{2})$/
 
-/** 合法日历日键（YYYY-MM-DD，真实存在；不把 2 月 31 日归一化）。 */
+/** Valid calendar day key (YYYY-MM-DD, real calendar date; rejects rollover like Feb 31). */
 export function isDayKey(value: unknown): value is string {
   if (typeof value !== "string") return false
   const match = DAY_KEY_RE.exec(value)
@@ -37,7 +38,7 @@ function dayKeyFromUtc(date: Date): string {
   return `${date.getUTCFullYear()}-${pad2(date.getUTCMonth() + 1)}-${pad2(date.getUTCDate())}`
 }
 
-/** 日键 ± n 天（UTC 算术，避免 DST）。 */
+/** Day key +/- n days (UTC math to avoid DST issues). */
 export function addDayKeys(dayKey: string, delta: number): string {
   if (!isDayKey(dayKey)) return dayKey
   const [year, month, day] = dayKey.split("-").map(Number)
@@ -45,7 +46,7 @@ export function addDayKeys(dayKey: string, delta: number): string {
   return dayKeyFromUtc(next)
 }
 
-/** 星期几：0=周日 … 6=周六；非法日键返回 NaN。 */
+/** Day of week: 0=Sun ... 6=Sat; returns NaN for invalid day keys. */
 export function weekdayOf(dayKey: string): number {
   if (!isDayKey(dayKey)) return Number.NaN
   const [year, month, day] = dayKey.split("-").map(Number)
@@ -53,9 +54,9 @@ export function weekdayOf(dayKey: string): number {
 }
 
 /**
- * 近 N 周热力图窗口：从 anchor 所在周的周日往回 (weeks-1) 周的周日开始，
- * 返回按「列 = 周、行 = 周日→周六」的 weeks × 7 日键矩阵（含今天之后的未来格）。
- * 手机固定传 26；桌面热力图仍由 usage 页面自己算 52 周。
+ * Recent N-week heatmap window: starts on the Sunday (weeks-1) weeks before anchor's week,
+ * returning a weeks x 7 matrix (columns = weeks, rows = Sun->Sat, including future dates after today).
+ * Phone passes 26; desktop usage page computes its own 52-week window.
  */
 export function heatmapWeekDates(anchorDayKey: string, weeks = 26): string[][] {
   const anchor = isDayKey(anchorDayKey) ? anchorDayKey : dayKeyFromUtc(new Date())
@@ -74,7 +75,7 @@ export function heatmapWeekDates(anchorDayKey: string, weeks = 26): string[][] {
 }
 
 /* ------------------------------------------------------------------ */
-/* get_settings / get_state 宽容解析                                    */
+/* Permissive get_settings / get_state parsing                          */
 /* ------------------------------------------------------------------ */
 
 type Loose = Record<string, unknown>
@@ -83,14 +84,14 @@ function recordOf(value: unknown): Loose | null {
   return value && typeof value === "object" && !Array.isArray(value) ? (value as Loose) : null
 }
 
-/** `get_settings` 回包里的设置对象（`{settings}` 或直接是对象）。 */
+/** Settings object from `get_settings` (`{settings}` or the object directly). */
 export function hostSettingsOf(data: unknown): Loose {
   const record = recordOf(data)
   if (!record) return {}
   return recordOf(record.settings) ?? record
 }
 
-/** 点号路径取值；任一层不是对象就返回 undefined。 */
+/** Dot-path lookup; returns undefined if any intermediate level is not an object. */
 export function settingAt(source: unknown, path: string): unknown {
   let current: unknown = source
   for (const key of path.split(".")) {
@@ -101,7 +102,7 @@ export function settingAt(source: unknown, path: string): unknown {
   return current
 }
 
-/** 多个候选路径里第一个非空字符串 / 数字（数字转字符串）；都没有就返回 fallback。 */
+/** First non-empty string/number across candidate paths (converts numbers to strings); returns fallback if none. */
 export function settingText(source: unknown, paths: readonly string[], fallback = "—"): string {
   for (const path of paths) {
     const value = settingAt(source, path)
@@ -111,7 +112,7 @@ export function settingText(source: unknown, paths: readonly string[], fallback 
   return fallback
 }
 
-/** 多个候选路径里第一个布尔值；都没有返回 fallback。 */
+/** First boolean across candidate paths; returns fallback if none. */
 export function settingBool(source: unknown, paths: readonly string[], fallback: boolean): boolean {
   for (const path of paths) {
     const value = settingAt(source, path)
@@ -120,7 +121,7 @@ export function settingBool(source: unknown, paths: readonly string[], fallback:
   return fallback
 }
 
-/** 多个候选路径里第一个有限非负数；都没有（或负数）返回 null，不拿 0 冒充缺失。 */
+/** First finite non-negative number across candidate paths; returns null if none (never fakes 0 for missing). */
 export function settingNumber(source: unknown, paths: readonly string[]): number | null {
   for (const path of paths) {
     const value = settingAt(source, path)
@@ -129,7 +130,7 @@ export function settingNumber(source: unknown, paths: readonly string[]): number
   return null
 }
 
-/** 列表字段（packages / extensions 等）：字符串或带 name 的对象都收，去重后返回字符串数组。 */
+/** List fields (packages / extensions etc.): accepts strings or objects with `name`, returning deduplicated string array. */
 export function nameListAt(source: unknown, paths: readonly string[]): string[] {
   for (const path of paths) {
     const value = settingAt(source, path)
@@ -149,7 +150,7 @@ export function nameListAt(source: unknown, paths: readonly string[]): string[] 
   return []
 }
 
-/** `get_available_models.models` → 可选的默认模型（provider/modelId 成对）。 */
+/** `get_available_models.models` -> selectable default models (`provider/modelId` pairs). */
 export interface MobileModelChoice {
   key: string
   provider: string
@@ -188,8 +189,8 @@ export interface MobileModelGroup {
 }
 
 /**
- * 手机端默认模型下拉分组：只收纳已配置凭据的供应商模型（providers 表里明确 configured === false 的排除），
- * 按供应商分组，不再把未配置的内置目录混入选项。
+ * Grouped default-model options for phone: includes only models from configured providers (excludes providers with `configured === false`),
+ * grouped by provider without mixing in unconfigured built-in catalog entries.
  */
 export function modelGroupsOf(choices: readonly MobileModelChoice[], providers: readonly MobileProviderRow[]): MobileModelGroup[] {
   const byId = new Map(providers.map((provider) => [provider.id, provider]))
@@ -210,14 +211,14 @@ export function modelGroupsOf(choices: readonly MobileModelChoice[], providers: 
   return groups
 }
 
-/** `get_settings` 里的默认模型键（provider/model）；任一缺失返回 null。 */
+/** Default model key (`provider/model`) in `get_settings`; null if either part is missing. */
 export function defaultModelKeyOf(settings: unknown): string | null {
   const provider = settingText(settings, ["defaultProvider"], "")
   const model = settingText(settings, ["defaultModel"], "")
   return provider && model ? `${provider}/${model}` : null
 }
 
-/** `modelThinkingLevels` → 每模型默认思考档（只读；模型名与档位都来自主机设置）。 */
+/** `modelThinkingLevels` -> per-model default thinking level (read-only; names and levels come from host settings). */
 export function modelThinkingRowsOf(source: unknown): { model: string; level: string }[] {
   const value = settingAt(source, "modelThinkingLevels")
   const record = recordOf(value)
@@ -229,7 +230,7 @@ export function modelThinkingRowsOf(source: unknown): { model: string; level: st
 }
 
 /* ------------------------------------------------------------------ */
-/* 主机只读清单                                                        */
+/* Host read-only lists                                                 */
 /* ------------------------------------------------------------------ */
 
 export interface MobileProviderRow {
@@ -249,7 +250,7 @@ function numberAt(record: Loose, keys: readonly string[]): number {
   return 0
 }
 
-/** `get_provider_auth` → 供应商行（不含密钥；只认 id / displayName / configured / authSource / models）。 */
+/** `get_provider_auth` -> provider rows (no secrets; reads only id / displayName / configured / authSource / models). */
 export function providersOf(data: unknown): MobileProviderRow[] {
   const record = recordOf(data)
   const list = Array.isArray(record?.providers) ? record.providers : []
@@ -273,14 +274,14 @@ export function providersOf(data: unknown): MobileProviderRow[] {
   })
 }
 
-/** pi `getProviderAuthStatus().source` 的已知取值；没见过的原样显示。 */
+/** Known values of pi `getProviderAuthStatus().source`; unknown values display verbatim. */
 const AUTH_SOURCE_LABELS: Record<string, string> = {
-  stored: "登录保存",
-  runtime: "运行时传入",
-  environment: "环境变量",
+  stored: t("Login saved"),
+  runtime: t("Passed at runtime"),
+  environment: t("Environment variables"),
   models_json_key: "models.json",
-  models_json_command: "models.json 命令",
-  fallback: "扩展提供",
+  models_json_command: t("models.json command"),
+  fallback: t("Provided by extension"),
 }
 
 export function authSourceLabelOf(source: string): string {
@@ -296,14 +297,14 @@ export interface MobileMcpRow {
   toolCount: number
 }
 
-/** `get_available_models` 的可用模型条目数（优先读 available；缺少时回落 models）。 */
+/** Available model count from `get_available_models` (prefers `available`; falls back to `models`). */
 export function availableModelCountOf(data: unknown): number {
   const record = recordOf(data)
   if (Array.isArray(record?.available)) return record.available.length
   return Array.isArray(record?.models) ? record.models.length : 0
 }
 
-/** `get_mcp_servers` → MCP 行（只读；不改配置）。 */
+/** `get_mcp_servers` -> MCP rows (read-only; does not edit config). */
 export function mcpServersOf(data: unknown): MobileMcpRow[] {
   const record = recordOf(data)
   const list = Array.isArray(record?.servers) ? record.servers : []
@@ -329,11 +330,11 @@ export interface MobileCommandRow {
   name: string
   description: string
   source: string
-  /** 技能文件 frontmatter 的 disable-model-invocation（仅手动调用）真实字段。 */
+  /** Real `disable-model-invocation` frontmatter field from skill file (manual invoke only). */
   manualOnly: boolean
 }
 
-/** `get_commands` → 命令行；`kind` 过滤 source（skill / prompt，大小写不敏感）。 */
+/** `get_commands` -> command rows; `kind` filters `source` (skill / prompt, case-insensitive). */
 export function commandsOf(data: unknown, kind?: "skill" | "prompt"): MobileCommandRow[] {
   const record = recordOf(data)
   const list = Array.isArray(record?.commands) ? record.commands : []
@@ -363,17 +364,17 @@ export function commandsOf(data: unknown, kind?: "skill" | "prompt"): MobileComm
 }
 
 /* ------------------------------------------------------------------ */
-/* 展示                                                                */
+/* Display helpers                                                      */
 /* ------------------------------------------------------------------ */
 
-/** 本机缓存大小的诚实展示（只算 localStorage 里的字符串字节数，不冒充设备会话体积）。 */
+/** Honest local cache size display (measures localStorage string bytes only, not host session disk usage). */
 export function cacheSizeLabel(bytes: number): string {
   if (!Number.isFinite(bytes) || bytes <= 0) return "0 KB"
   if (bytes >= 1024 * 1024) return `${(bytes / (1024 * 1024)).toFixed(1)} MB`
   return `${Math.max(1, Math.round(bytes / 1024))} KB`
 }
 
-/** localStorage 字符串键值总字节数（UTF-16 按 2 字节/字符估算）。 */
+/** Total UTF-16 byte estimate of localStorage keys and values (2 bytes per code unit). */
 export function localStorageBytesOf(storage: { length: number; key(index: number): string | null; getItem(key: string): string | null } | null | undefined): number {
   if (!storage) return 0
   let total = 0
@@ -386,8 +387,8 @@ export function localStorageBytesOf(storage: { length: number; key(index: number
   return total
 }
 
-/** 连接状态一句话（● 现成桥）。 */
+/** One-line connection status summary. */
 export function connectionLabel(input: { authed?: boolean; browserOnline?: boolean }): string {
-  if (input.browserOnline === false) return "浏览器离线"
-  return input.authed === true ? "已连接" : "未连接"
+  if (input.browserOnline === false) return t("Browser offline")
+  return input.authed === true ? t("Connected") : t("Not connected")
 }

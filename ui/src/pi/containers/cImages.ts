@@ -9,15 +9,16 @@ import {
 } from "@/chat/composerTools"
 import { normalizeSendImageMime, type SendImage } from "@/relay/transcript"
 import type { Relay } from "./types"
+import { t, tpl } from "../../i18n/index.ts"
 
 /*
- * + 菜单"图片…"的导入流水线（P5 c 线）。口径照 chat/toolbar.tsx 的 importImageFiles（同样的压缩阶梯、单张 / 合计额度、拒绝原因），
- * 不直接 import 它：toolbar.tsx 带着旧界面的全局样式表（style/composer.css，里面有全站 kbd 规则），一进新界面就把 kit 键帽的底色盖掉了
- * （P5 c 线 L1 实测：c/command-palette 的键帽）。lane-requests/p5-c.md 第 2 条请把这段搬进一个不带样式的模块，两边共用一份。
- * 只用浏览器 API（FileReader、createImageBitmap、canvas），不进 node 测试。
+ * Import pipeline for + menu "Images..." (P5 lane c). Mirrors chat/toolbar.tsx importImageFiles (same compression ladder, per-image/total quotas, rejection reasons)
+ * without importing it directly: toolbar.tsx pulls in legacy global CSS (style/composer.css with site-wide kbd rules) that overrides kit keycap backgrounds
+ * (verified in P5 lane c L1: c/command-palette keycaps). lane-requests/p5-c.md item 2 tracks extracting this into a style-free shared module.
+ * Uses browser APIs only (FileReader, createImageBitmap, canvas); not included in node tests.
  */
 
-/** 文件选择器给出的类型。空类型或 octet-stream 时按扩展名认 png / jpeg / gif / webp。 */
+/** MIME type from file picker; falls back to extension for png / jpeg / gif / webp when empty or octet-stream. */
 function imageSendMime(file: File): string | null {
   const fromType = normalizeSendImageMime(file.type)
   if (fromType) return fromType
@@ -31,10 +32,10 @@ function imageSendMime(file: File): string | null {
 }
 
 function formatChars(chars: number) {
-  return `${Math.max(1, Math.round(chars / 1024))}K 字符`
+  return tpl`${Math.max(1, Math.round(chars / 1024))}K characters`
 }
 
-/** 压缩时的长边阶梯与质量阶梯：先保尺寸，仍超限再降质量，最后才继续缩小。 */
+/** Compression edge-length and quality ladders: preserve dimensions first, lower quality if still over budget, then shrink further. */
 const IMAGE_EDGE_STEPS = [1568, 1280, 1024, 896, 768, 640, 512, 384, 256, 192, 128, 96, 64]
 const IMAGE_QUALITIES = [0.85, 0.72, 0.6]
 
@@ -55,7 +56,7 @@ async function loadDrawable(file: File): Promise<Drawable | null> {
       const bitmap = await createImageBitmap(file)
       return { source: bitmap, width: bitmap.width, height: bitmap.height, close: () => bitmap.close() }
     } catch {
-      // 解码失败时走 <img> 兜底
+      // Fall back to <img> if createImageBitmap decode fails
     }
   }
   const url = URL.createObjectURL(file)
@@ -76,7 +77,7 @@ async function loadDrawable(file: File): Promise<Drawable | null> {
   }
 }
 
-/** 把图缩 / 转成 JPEG，直到 base64 ≤ targetChars；画布先铺白底，透明 PNG 不会变黑块。 */
+/** Resize/convert image to JPEG until base64 <= targetChars; fills canvas white first so transparent PNGs don't turn black. */
 async function compressImageFile(file: File, targetChars: number): Promise<{ ok: true; data: string; mimeType: string } | { ok: false; reason: "decode" | "size" }> {
   const drawable = await loadDrawable(file)
   if (!drawable) return { ok: false, reason: "decode" }
@@ -101,7 +102,7 @@ async function compressImageFile(file: File, targetChars: number): Promise<{ ok:
         const data = comma >= 0 ? dataUrl.slice(comma + 1) : ""
         if (data && data.length <= targetChars) return { ok: true, data, mimeType: "image/jpeg" }
       }
-      // 每次编码都是同步的：让出一拍，连着处理 5 张时输入框不会卡死
+      // Each encode is synchronous: yield a tick so processing 5 images in a row won't freeze the composer
       await new Promise<void>((resolve) => {
         window.setTimeout(resolve, 0)
       })
@@ -114,41 +115,41 @@ async function compressImageFile(file: File, targetChars: number): Promise<{ ok:
 
 async function prepareImageForBudget(file: File, budgetChars: number): Promise<{ ok: true; image: SendImage; note?: string } | { ok: false; reason: string }> {
   const mimeType = imageSendMime(file)
-  if (!mimeType) return { ok: false, reason: "只接受 png / jpeg / gif / webp" }
-  if (budgetChars < MIN_IMAGE_BUDGET_CHARS) return { ok: false, reason: `图片合计额度不足（需 ≥${formatChars(MIN_IMAGE_BUDGET_CHARS)}）` }
+  if (!mimeType) return { ok: false, reason: t("Only png / jpeg / gif / webp are accepted") }
+  if (budgetChars < MIN_IMAGE_BUDGET_CHARS) return { ok: false, reason: tpl`Insufficient total image quota (requires ≥${formatChars(MIN_IMAGE_BUDGET_CHARS)})` }
   const target = Math.min(budgetChars, SEND_IMAGE_MAX_CHARS)
   let raw: string
   try {
     raw = await readFileDataUrl(file)
   } catch {
-    return { ok: false, reason: "文件读不出来" }
+    return { ok: false, reason: t("Could not read file") }
   }
   const comma = raw.indexOf(",")
   const data = comma >= 0 ? raw.slice(comma + 1) : ""
-  if (!data) return { ok: false, reason: "读不出来" }
+  if (!data) return { ok: false, reason: t("Could not read") }
   if (data.length <= target && data.length <= SEND_IMAGE_MAX_CHARS) return { ok: true, image: { data, mimeType } }
   const compressed = await compressImageFile(file, target)
   if (!compressed.ok) {
-    return { ok: false, reason: compressed.reason === "decode" ? "这张图无法解码（格式不受支持），未添加" : `压缩后仍超过 ${formatChars(target)}，未添加` }
+    return { ok: false, reason: compressed.reason === "decode" ? t("This image could not be decoded (unsupported format) and was not added") : tpl`Still exceeds ${formatChars(target)} after compression; not added` }
   }
-  const name = file.name || "图片"
-  const note = mimeType === "image/gif" ? `${name} 超过上限，已转成静态 JPEG` : mimeType === "image/png" ? `${name} 已压缩成 JPEG（透明区域填白）` : `${name} 已压缩`
+  const name = file.name || t("Image")
+  const note = mimeType === "image/gif" ? tpl`${name} exceeds the limit and was converted to a static JPEG` : mimeType === "image/png" ? tpl`${name} was compressed to JPEG (transparent areas filled with white)` : tpl`${name} compressed`
   return { ok: true, image: { data: compressed.data, mimeType: compressed.mimeType }, note }
 }
 
 /**
- * 多图入口：单张图压缩失败只记一条拒绝原因，其他图照常保留（绝不整条连坐）。被拒 / 压缩的说明走 relay.notify（warning 通知卡）。
+ * Multi-image entry: a single compression failure records a rejection reason without dropping the other images. Rejection/compression notes go via relay.notify (warning notice card).
  */
 export async function importImageFiles(relay: Pick<Relay, "composer" | "pendingImages" | "addPendingImages" | "notify">, files: readonly File[]): Promise<void> {
   if (!files.length) return
   if (!relay.composer.canType) {
-    relay.notify("当前会话不能添加图片", "warn")
+    relay.notify(t("Cannot add images to the current session"), "warn")
     return
   }
   const current = relay.pendingImages ?? []
   const slots = remainingImageSlots(current.length)
   if (!slots) {
-    relay.notify(`输入条最多同时挂 ${MAX_PENDING_IMAGES} 张图片，请先移除一张再添加`, "warn")
+    relay.notify(tpl`The input bar can hold at most ${MAX_PENDING_IMAGES} images at a time. Remove one before adding another`, "warn")
     return
   }
   const acceptedFiles = files.slice(0, slots)
@@ -160,25 +161,25 @@ export async function importImageFiles(relay: Pick<Relay, "composer" | "pendingI
     const file = acceptedFiles[index]!
     const budget = imageBudgetFor(total, acceptedFiles.length - index)
     if (budget < MIN_IMAGE_BUDGET_CHARS) {
-      rejected.push(`图片合计超过 ${formatChars(SEND_IMAGE_TOTAL_MAX_CHARS)}，剩余额度不足`)
+      rejected.push(tpl`Total images exceed ${formatChars(SEND_IMAGE_TOTAL_MAX_CHARS)}; insufficient remaining quota`)
       break
     }
     const prepared = await prepareImageForBudget(file, budget)
     if (!prepared.ok) {
-      rejected.push(`${file.name || "图片"}：${prepared.reason}`)
+      rejected.push(tpl`${file.name || t("Image")}: ${prepared.reason}`)
       continue
     }
     if (relay.addPendingImages([prepared.image]) !== 1) {
-      rejected.push(`图片合计超过 ${formatChars(SEND_IMAGE_TOTAL_MAX_CHARS)}，${file.name || "图片"} 未添加`)
+      rejected.push(tpl`Total images exceed ${formatChars(SEND_IMAGE_TOTAL_MAX_CHARS)}; ${file.name || t("Image")} was not added`)
       break
     }
     total += prepared.image.data.length
     if (prepared.note) notes.push(prepared.note)
   }
-  if (overflow > 0) rejected.push(`最多 ${MAX_PENDING_IMAGES} 张，另有 ${overflow} 张未添加`)
+  if (overflow > 0) rejected.push(tpl`Up to ${MAX_PENDING_IMAGES} images; ${overflow} more were not added`)
   if (!notes.length && !rejected.length) return
   const parts: string[] = []
-  if (notes.length) parts.push(notes.slice(0, 2).join("；"))
-  if (rejected.length) parts.push(`未添加：${rejected.slice(0, 2).join("；")}${rejected.length > 2 ? `；另有 ${rejected.length - 2} 项` : ""}`)
-  relay.notify(parts.join("；"), rejected.length ? "bad" : "warn")
+  if (notes.length) parts.push(notes.slice(0, 2).join(t("; ")))
+  if (rejected.length) parts.push(tpl`Not added: ${rejected.slice(0, 2).join(t("; "))}${rejected.length > 2 ? tpl`; ${rejected.length - 2} more items` : ""}`)
+  relay.notify(parts.join(t("; ")), rejected.length ? "bad" : "warn")
 }

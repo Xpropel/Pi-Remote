@@ -1,4 +1,4 @@
-/** 发送键偏好的 Provider（与 privacy.tsx 同法：context 在 .ts，组件单独一个 .tsx，Fast Refresh 不混导出）。 */
+/** Send-key preference Provider (same pattern as privacy.tsx: context in .ts, component in .tsx so Fast Refresh avoids mixed exports). */
 import type { ReactNode } from "react"
 import { normalizeSendKey, type PiSendKey } from "./composerSendKey"
 import { PiSendKeyContext } from "./sendKeyContext"

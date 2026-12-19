@@ -1,4 +1,4 @@
-/** c/model-menu：模型与思考级别菜单：当前 Claude Sonnet 4.5 · medium；Qwen3 Coder 未配置。 */
+/** c/model-menu: model and thinking-level menu: current Claude Sonnet 4.5 · medium; Qwen3 Coder unconfigured. */
 import { BASE, commandTable } from "../shared.ts"
 import { MOCK_NOW, type PiLiveFixture } from "../types.ts"
 
@@ -6,7 +6,7 @@ const MODELS = [
   { provider: "anthropic", id: "claude-sonnet-4-5", name: "Claude Sonnet 4.5", contextWindow: 200000, input: ["text", "image"], reasoning: true, thinkingLevels: ["off", "minimal", "low", "medium", "high"] },
   { provider: "anthropic", id: "claude-opus-4-1", name: "Claude Opus 4.1", contextWindow: 200000, input: ["text", "image"], reasoning: true, thinkingLevels: ["off", "minimal", "low", "medium", "high"] },
   { provider: "openai", id: "gpt-5", name: "GPT-5", contextWindow: 400000, input: ["text", "image"], reasoning: true, thinkingLevels: ["off", "minimal", "low", "medium", "high", "xhigh"] },
-  // cost 照 pi 1.3.0 模型目录（pi-ai providers/data/google.json 的 gemini-2.5-pro），tiers 由扩展 toModel 原样转发（G12）
+  // cost matches pi 1.3.0 model catalog (gemini-2.5-pro in pi-ai providers/data/google.json); tiers forwarded verbatim by extension toModel (G12)
   {
     provider: "google", id: "gemini-2.5-pro",
     name: "Gemini 2.5 Pro",
@@ -19,22 +19,22 @@ const MODELS = [
   { provider: "qwen", id: "qwen3-coder", name: "Qwen3 Coder", contextWindow: 262000, input: ["text"] },
 ]
 /**
- * get_available_models 回包（replica c/mock.ts C_MODELS）。形状照 chat/slash.tsx 的读法：models = 全部、available = 已配置的；
- * 「未配置」= 在 models 里不在 available 里。逐字段没有和 data-interface §4.11.2 核对。
- * 2026-11-09 改版新增字段：条目带 reasoning / thinkingLevels（按模型算的级别子集），顶层带
- * defaultModel（设备默认模型；桥回包照旧带，菜单已不设 Auto 行、不读它）；字段缺失时菜单按设计说明降级（级别切换后可调）。
+ * get_available_models response (replica c/mock.ts C_MODELS). Shape mirrors chat/slash.tsx: models = all, available = configured;
+ * "unconfigured" = present in models but absent from available. Field-by-field parity with data-interface §4.11.2 not yet checked.
+ * Fields added in 2026-11-09 redesign: entries include reasoning / thinkingLevels (per-model subset), top level includes
+ * defaultModel (device default model; bridge still sends it, menu no longer shows an Auto row or reads it); when missing, menu degrades gracefully (adjustable after switching level).
  */
 export const GET_MODELS = { models: MODELS, available: MODELS.filter((x) => x.provider !== "qwen"), defaultModel: { provider: "anthropic", id: "claude-sonnet-4-5" } }
-/** get_available_thinking_levels 回包 */
+/** get_available_thinking_levels response */
 export const GET_THINKING_LEVELS = { levels: ["off", "minimal", "low", "medium", "high"] }
 
 const fixture: PiLiveFixture = {
   id: "model-menu",
   now: MOCK_NOW,
-  note: "Gemini 行的费用说明「输入超过 200k 时单价翻倍」由 costNoteOf 从回包的 cost.tiers 推出（G12 前端修）；2026-11-09 改版后菜单只列 available，Qwen3 Coder 不再进行，Gemini 的费用说明只出现在悬停介绍卡里。",
+  note: "Gemini's cost note ('2× price above 200k input') is derived by costNoteOf from cost.tiers in the response (G12 frontend fix); after the 2026-11-09 redesign the menu lists only `available` (Qwen3 Coder omitted) and Gemini's cost note only appears in the hover explainer card.",
   relay: {
     ...BASE,
-    // get_git_branch（扩展回包 { branch, repoRoot, detached }）给状态行的分支：P5 c 线加
+    // get_git_branch (extension response { branch, repoRoot, detached }) supplies branch in the status row: added in P5 lane c
     runCommand: commandTable({
       get_available_models: GET_MODELS,
       get_available_thinking_levels: GET_THINKING_LEVELS,

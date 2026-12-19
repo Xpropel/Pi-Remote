@@ -1,7 +1,7 @@
 /**
- * s5/usage：设置页「有数据」的样子（只给截图 / 对图，入口从侧栏进设置）。
- * 在 settings 的基础上，房间命令回设置文档、供应商、模型、MCP、技能与模板，getUsage 回一份按种子生成的近一年快照，
- * 这样「模型与会话」「扩展」「使用活动」都能看到真实形状的内容；日子以 MOCK_NOW（+08:00）为今天，截图稳定。
+ * s5/usage: populated Settings page (for screenshots / visual diffing; open Settings from the sidebar).
+ * Builds on `settings`: room commands return settings docs, providers, models, MCP servers, skills, and templates, while getUsage returns a seeded ~1-year snapshot
+ * so "Models & Sessions", "Extensions", and "Usage Activity" all show realistic content; dates anchor "today" to MOCK_NOW (+08:00) for deterministic screenshots.
  */
 import { addDaysToDayKey } from "../../../usage/format.ts"
 import type { UsageDay, UsageSnapshotV1 } from "../../../usage/types.ts"
@@ -133,21 +133,21 @@ const RESPONSES: Record<string, unknown> = {
   },
   get_commands: {
     commands: [
-      { name: "code-review", description: "审查代码改动并列出问题", source: "skill" },
-      { name: "literature", description: "检索并整理学术文献", source: "skill", sourceInfo: { disableModelInvocation: true } },
-      { name: "review", description: "代码审查模板 · 带文件参数", source: "prompt" },
-      { name: "summarize", description: "把长文总结成要点", source: "prompt" },
+      { name: "code-review", description: "Review code changes and list issues", source: "skill" },
+      { name: "literature", description: "Search and organize academic papers", source: "skill", sourceInfo: { disableModelInvocation: true } },
+      { name: "review", description: "Code review template · with file arguments", source: "prompt" },
+      { name: "summarize", description: "Summarize long text into key points", source: "prompt" },
     ],
   },
   get_active_tools: { tools: ["read", "bash", "edit", "write", "grep", "ls"] },
   get_all_tools: {
     tools: [
-      { name: "read", description: "读取文件" },
-      { name: "bash", description: "运行命令" },
-      { name: "edit", description: "编辑文件" },
-      { name: "write", description: "写入文件" },
-      { name: "grep", description: "搜索文件" },
-      { name: "ls", description: "文件列表" },
+      { name: "read", description: "Read files" },
+      { name: "bash", description: "Run commands" },
+      { name: "edit", description: "Edit files" },
+      { name: "write", description: "Write files" },
+      { name: "grep", description: "Search files" },
+      { name: "ls", description: "List directory" },
     ],
   },
   get_host_diag: { piVersion: "1.3.0", nodeVersion: "v22.18.0", platform: "darwin", arch: "arm64", extensionVersion: "4.0.0" },
@@ -156,7 +156,7 @@ const RESPONSES: Record<string, unknown> = {
 const fixture: PiLiveFixture = {
   id: "s5-usage",
   now: MOCK_NOW,
-  note: "设置页有数据的样子：房间命令回设置文档 / 供应商 / 模型 / MCP / 技能，getUsage 回近一年快照；都是演示值。",
+  note: "Populated Settings state: room commands return settings / providers / models / MCP / skills, getUsage returns a ~1-year snapshot; all demo values.",
   relay: {
     ...BASE,
     runCommand: async (command: string) => RESPONSES[command] ?? {},

@@ -10,46 +10,46 @@ import { StringDecoder } from "node:string_decoder";
 
 // ================ [source: extension/src/constants.ts] ================
 /**
- * pi-remote-sync —— 跑在本机 pi 进程内的多端同步扩展。
+ * pi-remote-sync -- multi-client sync extension running inside the local pi process.
  *
- * 做三件事：
- *   1. 读：把当前会话的生命周期/消息事件实时转发给 relay（→ 手机/其他浏览器）
- *   2. 写：把 relay 转来的远程消息用 pi.sendUserMessage() 注入当前会话
- *      （忙碌时自动降级 steer，与 TUI 行为一致；模型作为普通 user message 处理）
- *   3. 快照：新订阅方接入时下发 getBranch() 全量消息
- *   4. 遥控：命令面与 pi 官方 RPC（docs/rpc-commands.md）对齐——状态/模型/思考级别/
- *      压缩/队列/会话操作全套；pi 有接口的直连，没有进程内接口的明确报不支持
+ * Responsibilities:
+ *   1. Read: forward lifecycle and message events from the active session to the relay (-> mobile / other browsers)
+ *   2. Write: inject remote messages from the relay into the active session via pi.sendUserMessage()
+ *      (falls back to steer when busy, matching TUI behavior; processed as a regular user message)
+ *   3. Snapshot: send full getBranch() messages when a new subscriber joins
+ *   4. Control: remote command surface aligned with official pi RPC (docs/rpc-commands.md) -- state/model/thinking/
+ *      compaction/queue/session operations; uses in-process APIs directly and explicitly reports unsupported ones
  *
- * 配置（环境变量）：
- *   PI_REMOTE_RELAY         relay 的 WS 地址，如 ws://127.0.0.1:7001
- *   PI_REMOTE_TOKEN         local 通道共享 token（与 relay 的 localToken 一致）
- *   PI_REMOTE_LABEL         已不读取：设备标签不能当会话标题（房间 label = 会话名，未命名用工作区目录名）
- *   PI_REMOTE_ACCOUNT       账户，缺省 admin
- *   PI_REMOTE_DEVICE_ID     本机设备编号（uuid，attach --init 写入）。缺省则房间归「未登记设备」，
- *                           且连接窗口匹配不上，扩展不会连接
- *   PI_REMOTE_DEVICE_TOKEN  配对换来的设备令牌（attach --pair 写入）。与 DEVICE_ID 配套时，
- *                           只有它、没有共享 TOKEN 也能连
- *   PI_REMOTE_DEVICE_NAME   设备显示名，缺省按平台：Windows / Mac / Linux
- *   PI_REMOTE_DEVICE_KEY_FILE 可选，设备钥文件路径（attach 写入，只有路径、钥料在文件里）。
- *     文件有效时走挑战-签名鉴权（加密阶段 1）；缺失/损坏回退令牌鉴权并在日志里明示
- *   PI_REMOTE_PROJECTS      会话清单要扫描的项目目录，分号分隔
- *   PI_REMOTE_ATTACH_FILE   可选，连接窗口状态文件路径（默认 ~/.pi/agent/remote-attach.json）
- *   PI_REMOTE_ALWAYS_ONLINE 设为 1 时跳过连接窗口门控，总是连接（过渡用，不推荐长期）
+ * Configuration (environment variables):
+ *   PI_REMOTE_RELAY           relay WebSocket URL, e.g. ws://127.0.0.1:7001
+ *   PI_REMOTE_TOKEN           shared token for the local channel (matches relay localToken)
+ *   PI_REMOTE_LABEL           no longer read: device label is not used as session title (room label = session name, or workspace dir name)
+ *   PI_REMOTE_ACCOUNT         account ID, defaults to admin
+ *   PI_REMOTE_DEVICE_ID       local device UUID (written by attach --init); when missing, rooms appear unregistered
+ *                             and cannot match the attach window, so the extension will not connect
+ *   PI_REMOTE_DEVICE_TOKEN    paired device token (written by attach --pair); pairs with DEVICE_ID to connect
+ *                             even without the shared TOKEN
+ *   PI_REMOTE_DEVICE_NAME     device display name; defaults by platform: Windows / Mac / Linux
+ *   PI_REMOTE_DEVICE_KEY_FILE optional path to device key file (written by attach; key material stays in the file).
+ *     Uses challenge-signature auth (encryption Phase 1) when valid; falls back to token auth with a log warning when missing/corrupted
+ *   PI_REMOTE_PROJECTS        semicolon-separated project directories to scan for the session manifest
+ *   PI_REMOTE_ATTACH_FILE     optional path to attach window state file (default ~/.pi/agent/remote-attach.json)
+ *   PI_REMOTE_ALWAYS_ONLINE   when set to 1, bypasses attach window gating and always connects (transitional only)
  *
- * 安全边界：只出站连接 RELAY，无入站监听、无文件传输接口。
- * 任何异常只记录不抛出让 pi 崩掉。
+ * Security boundary: outbound-only connection to RELAY; no inbound listener and no file transfer server.
+ * Exceptions are logged and never thrown so pi cannot crash.
  */
-/** 默认值指向本机 relay；token 默认空 = 不连接（只打一次日志）。
- *  注意：设了 PI_REMOTE_RELAY / PI_REMOTE_TOKEN 并不等于“启用同步”。是否连接由连接窗口决定：
- *   - 运行 deploy/attach.cjs（Windows：deploy\attach.cmd；macOS / Linux：deploy/attach.sh）打开窗口，
- *     它会把 ~/.pi/agent/remote-attach.json 写成 {pid, deviceId, expiresAt, ...}；扩展只在窗口开着、
- *     deviceId 与 PI_REMOTE_DEVICE_ID 一致、且窗口进程还活着时连接。窗口关闭/到期/状态文件被删除
- *     立即断开，窗口外不重连（文件出现或到期由 fs.watch/定时器重新判断）。
- *   - 设备身份来自 .env：attach --init 生成 PI_REMOTE_DEVICE_ID；attach --pair <配对码> 换取
- *     PI_REMOTE_DEVICE_TOKEN 并写入 .env（两者都会把 .env 收紧到 0600）。扩展本身不参与配对。
- *   - 只有旧式 PI_REMOTE_RELAY/PI_REMOTE_TOKEN、没有 PI_REMOTE_DEVICE_ID 的配置匹配不上窗口，默认
- *     不连接；过渡期可设 PI_REMOTE_ALWAYS_ONLINE=1 跳过窗口门控（不推荐长期使用）。
- *  启动脚本只负责把 .env 读进 pi 进程环境：Windows 跑 deploy\start-pi.cmd，macOS / Linux 跑 deploy/start-pi.sh。 */
+/** Default points to local relay; empty token means do not connect (logged once).
+ *  Note: setting PI_REMOTE_RELAY / PI_REMOTE_TOKEN alone does not enable sync. Connection is gated by the attach window:
+ *   - Run deploy/attach.cjs (Windows: deploy\attach.cmd; macOS / Linux: deploy/attach.sh) to open a window;
+ *     it writes ~/.pi/agent/remote-attach.json as {pid, deviceId, expiresAt, ...}. The extension connects only while
+ *     the window is open, deviceId matches PI_REMOTE_DEVICE_ID, and the window PID is alive. Closing/expiring/deleting
+ *     the file disconnects immediately without reconnecting (re-evaluated via fs.watch/timers).
+ *   - Device identity comes from .env: attach --init writes PI_REMOTE_DEVICE_ID; attach --pair <code> exchanges for
+ *     PI_REMOTE_DEVICE_TOKEN and writes it to .env (both chmod .env to 0600). The extension does not run pairing itself.
+ *   - Legacy configs with only PI_REMOTE_RELAY/PI_REMOTE_TOKEN and no PI_REMOTE_DEVICE_ID cannot match a window and do
+ *     not connect by default; PI_REMOTE_ALWAYS_ONLINE=1 bypasses gating temporarily (not recommended long-term).
+ *  Launch scripts only load .env into the pi process environment: deploy\start-pi.cmd (Windows) or deploy/start-pi.sh (macOS / Linux). */
 const DEFAULT_RELAY = "ws://127.0.0.1:7001";
 
 const DEFAULT_TOKEN = "";
@@ -58,7 +58,7 @@ export const RELAY_URL = process.env.PI_REMOTE_RELAY || DEFAULT_RELAY;
 
 export const TOKEN = process.env.PI_REMOTE_TOKEN || DEFAULT_TOKEN;
 
-/** 配对后拿到的设备令牌（v4）。只有它、没有共享 TOKEN 也能连 */
+/** Paired device token (v4). Allows connecting without the shared TOKEN. */
 export const HAS_DEVICE_TOKEN = !!(String(process.env.PI_REMOTE_DEVICE_TOKEN || "").trim() && String(process.env.PI_REMOTE_DEVICE_ID || "").trim());
 
 /** Dynamic env getters: pick up values hydrated from ~/.pi/agent/pi-remote.json or .env after module import. */
@@ -77,241 +77,241 @@ export function hasDeviceTokenOf(env: any = process.env): boolean {
   return !!(String(env.PI_REMOTE_DEVICE_TOKEN || "").trim() && String(env.PI_REMOTE_DEVICE_ID || "").trim());
 }
 
-/** 调试开关：转发 provider_stream_event 原始流（每个 provider chunk 一帧，UI 不消费，默认不转） */
+/** Debug flag: forward raw provider_stream_event chunks (one frame per chunk; unused by UI, off by default). */
 export const FORWARD_RAW = process.env.PI_REMOTE_FORWARD_RAW === "1";
 
-// @@PROTOCOL_BEGIN（由 protocol/sync.cjs 生成，勿手改）
+// @@PROTOCOL_BEGIN (generated by protocol/sync.cjs, do not edit manually)
 const PROTOCOL = {
   "proto": 4,
   "minProto": 3,
   "caps": {
-    "err.v4": "所有失败都带 code：ack.code / error.code / command_result.code 必填",
-    "msg.cid": "远程消息带客户端 id（cid）：回显、送达、失败按 cid 对号",
-    "device.token": "设备令牌：配对码换 deviceToken，local 通道按设备鉴权",
-    "device.qr-link": "二维码设备链接（设备发起、手机批准）：local 通道预鉴权帧 pair_request{device:{id?,name,platform},deviceToken?}，relay 生成与 pair_create 同表同 TTL 的配对码并把条目绑定申请连接（条目扩展 pending{ws,device,deviceToken?}；连接断开即删码），回 pair_request_result{ok,code,expiresAt,checkDigits}（失败带 code：bad_args/rate_limited）；viewer 通道 pair_lookup{code} 只对 pending 条目回 pair_lookup_result{name,platform,expiresAt,checkDigits,keyFp?,boxPub?}，不存在/已过期/非 pending 回 error{code:pair_invalid|pair_expired} 且失败按来源计入配对限速记账；pair_approve{code,adminToken} 先过管理员门（与 pair_create 同门），签发与 pair 帧完全同路（令牌只存哈希、upsertDevice、删码、踢旧令牌连接、广播名册），成功沿 pending 连接回 pair_result{ok,accountId,deviceId,deviceToken} 并关闭该连接、向批准端回 ack{ok,data:{deviceId,name}}；签发被拒（如重新配对时 pending 里带的旧 deviceToken 经 checkDeviceToken 核验不达标）回 device_mismatch 并同步沿 pending 连接回 pair_result{ok:false} 通知等待端、删码；等待连接已断开回 ack 失败 code:offline 并删码。checkDigits 为 2 位数字字符串，由 relay 对裸码做 sha256 确定性派生（pairing.pairCheckDigits），终端与确认页同显供人工核对防误批，展示端只显示不计算；pair_lookup 成功时 relay 沿 pending 连接发 pair_claimed 通知等待端进入处理中（每条目只发一次，等待端不依赖它完成主链路）",
-    "room.label": "local 通道支持 room_label 轻量改名帧",
-    "room.attention": "注意力恢复通道（R3-1）：relay 按房维护回合摘要 lastTurnEnd{kind:done|error,at}（成败归一与页面外通知编排器同源：agent_settled 落定、看落定前最后助手终态；aborted 不记；新回合活动信号到达即清）；room_list 房间条目带 lastTurnEnd（无未读落定时为 null）；摘要变化时向设备级 viewer 连接广播 room_attention{room,lastTurnEnd|null}（字段白名单：只有 room 与 kind/at，不带任何正文/标题）；任一 viewer 订阅进房即清该房摘要并广播 null（单用户多设备口径：一端看过即全端已读）。UI 侧 RoomTurnTracker 仍是实时边沿引擎，本通道只作刷新/重连恢复种子，与 tracker 既有记录按房合并去重（先到为准）",
-    "prefs.sync": "主题偏好跨设备同步（R4-1）：同步范围只取通用外观五字段 {theme, chrome, font, size, mono}（faces/color 是皮肤内部细节、completionSound/queueSend 是本设备行为，都不入）。帧：prefs_set{subset, baseRev}（viewer→relay）/ prefs_saved{rev, updatedAt}（relay→发送端回执）/ prefs_changed{subset, rev, updatedAt}（relay→同账户其他 viewer 广播，发送端不收）；auth_result 增 prefs{subset, rev, updatedAt} | null 快照字段。冲突口径 LWW：relay 维护 per-account 单调 rev、以到达顺序裁决（不信客户端时钟），发送端 baseRev 落后不拒绝、但必须以回带 rev 对齐本地。relay per-account 存储（内存态 + 小文件落盘，落盘失败降级纯内存态）。未声明 prefs.sync 的 viewer 不收 prefs_changed、auth_result 不带 prefs 字段（只剥新面）",
-    "sync.v3": "local 通道支持 room_registered / sync / snapshot{mode:append} 对齐",
-    "health": "viewer 端口提供 GET /healthz",
-    "dialog.respond": "对话框应答（O2，接管语义）：开关 dialogRemoteAnswer 开 AND 房间有 viewer 在线才接管（任一假落回 O1 透传本机弹窗，fail-open）。帧：dialog_open{…,answerable:true}（接管时带）/ dialog_answer{dialogId,action:allow|submit|deny,value?,values?,note?}（viewer→relay→桥，先答广播：首达 resolve、迟到回 dialog_gone；values 只用于 kind=multiselect 的多选应答，与 value 互斥，见 dialog.multiselect）/ dialog_close{dialogId,outcome,reason:answered|denied|timeout|aborted,note?}（裁决后全端广播收回）/ dialog_gate{hasViewers}（relay→桥：房间 viewer 订阅数 0↔>0 推送，桥重连补发当前值）/ dialog_answer_switch{enabled}（UI→relay→桥：开关下达，桥仅内存持有、重启回默认关，桥重连由 relay 按存值重下达）/ dialog_answer_result{aid,dialogId,ok,code?}（桥→relay→答题 viewer 的回执通道）/ dialog_claim{dialogId}（可选意向提示：仅供他端显示正在作答，不承载应答权，一期未实现流程）。Deny 理由只随帧广播供 UI 呈现，不回传模型（resolve 值域装不下）同路开关帧（UI→relay→桥：relay 存当前值，桥重连时按存值重下达，桥仅内存持有、重启回默认）：ask_user_switch{enabled}（G1 ask_user 工具开关）/ approval_gate_switch{enabled,tier?,tools?}（G2 工具执行审批门：tier ∈ high-risk|all-non-readonly|list，tools 为名单制工具名数组，桥只在字段合法时采纳）。",
-    "dialog.multiselect": "多选对话框（G3，dialog.respond 的增量）：dialog_open.kind 新增 multiselect，帧体带 options（复用 dialogOptionsMax/dialogOptionChars 上限）与 minSelect?/maxSelect?（缺省 minSelect=1、maxSelect=选项数，桥侧组帧时已钳制）；应答走既有 dialog_answer 帧但改带 values?: string[]（与 value 互斥），桥侧按选项表过滤伪造值、去重并按 min/maxSelect 裁决，不满足回 bad_args 且 dialog 不落定（卡留在原地可改选重交）。answerable 只发给同时声明了 dialog.respond 与 dialog.multiselect 的 viewer：未声明本能力的端收到剥掉 answerable 的只读卡（A-6 门控平移，直播/补发/等待摘要同口径），其 dialog_answer 对多选槽一律回 dialog_gone。桥侧生产者 = ask_user 工具直接登记（不经 ctx.ui，pi 无多选 dialog）；门控不满足或中途交回本机时走本机兜底（逐项 confirm 序列，仍是既有四种 dialog）。旧桥不产生 multiselect 帧，天然兼容。limits 不新增（复用 dialog* 项）",
-    "dialog.observe": "对话框观察帧（O1）：dialog_open{dialogId,kind,title,options,message,placeholder,prefill,timeout,startedAt} / dialog_close{dialogId,outcome}；扩展 UI 状态帧 ext_status{statuses,widgets,title,working,tap,switches} 与 ext_notify{message,level}。switches 是设备侧开关的当前真值 {dialogRemoteAnswer, approvalGate{enabled,tier}, askUserEnabled}：开关归设备所有，观看端连上/进房时不下达本地存值、先按 switches 对齐显示，只在用户显式改动时才下达（dialog_answer_switch / approval_gate_switch / ask_user_switch）；桥在开关变化时补发快照、房间注册完成（room_registered 应答处理后）也补发一份全量快照、relay 缓存补发时原样带回；relay 侧缓存为空且房间在线时，可向桥发 ext_status_request{room} 索取一份（按房间节流，旧桥忽略未知帧、行为不变）。截断口径见 limits 的 dialog*/extNotify*/widget*/status* 项。密封形态（enc 房且设备声明 crypto.dialog）：dialog_open 的文本字段改以 textEnc/titleEnc 信封在场（明文字段缺席），ext_notify 的 message 改以 messageEnc 在场，ui_prompt_start 与 ui_prompt_end 的 title 改以 titleEnc 在场，见 crypto.dialog",
-    "room.activity": "房间最近事件摘要（设计 D §2.3）：relay 在 local 事件出口旁按房维护 lastEvent{type,toolName?,at}（只记白名单事件类型 turn_start/agent_start/message_update/tool_execution_start/compaction_start，toolName 只取工具名元数据，不带任何正文/参数；回合落定 agent_settled 即清）；room_list 房间条目给声明了本能力的连接多带 lastEvent（无事件时为 null），未声明的旧端由 roomsViewFor 剥掉；不新开广播帧，lastEvent 搭 room_list 顺风车（随 busy/名册变化广播刷新）。UI 侧据它生成 busy 中的状态短语（正在执行命令/正在回复等），与 lastTurnEnd（room.attention）分工：lastEvent 管运行中、lastTurnEnd 管落定未读",
-    "room.dialogs": "房间等待摘要（P9 A）：room_list 的房间条目（含 auth_result.rooms、list_rooms 回包）给声明了本能力的连接多带 waiting[] 与 waitingPrompt；waiting 只含 dialogId/kind/title/startedAt/timeout/answerable（不带 options/message/prefill），离线房间恒为空；waitingPrompt 是旧的单槽 ui_prompt 兜底信号，只在 waiting 为空时有意义；摘要变化时向设备级 viewer 连接广播 room_waiting{room,waiting,waitingPrompt}（每帧全量，不按订阅过滤，与 room_attention 的对象相同）",
-    "room.inbox": "全局待答收件箱账本（设计 D §1）：relay 维护 per-account 账本（只存元数据：key/roomId/deviceId/kind/subkind/dialogKind/title≤120/answerable/at，绝不存 options/message/prefill 等正文；落盘 data/accounts/<safeKey>/inbox.json，跨 relay 重启恢复未读）；来源三路 = dialog 生命周期 / ui_prompt 兜底（仅无 dialog 条目时）/ 回合落定（lastTurnEnd 同源）；帧：auth_result 与 room_list 给声明了本能力的连接附带 inbox: InboxEntry[]（pending 全量快照），账本变化时向设备级 viewer 连接广播 inbox_update{upserts, removed}（与 room_waiting 同批听众，不按订阅过滤），inbox_dismiss{key}（viewer→relay 本地命令）只清 done/error 条目、waiting 拒清；未声明的端一律不收新字段/新帧（既有面零变化）。恢复期 waiting 条目未被房间补发确认即转 gone(stale)，turn 未读跨重启不丢",
-    "room.schedule": "定时/心跳排期（设计 D §3）：排期表归 relay（per-account 落盘 data/accounts/<safeKey>/schedules.json，tmp+fsync+rename、0600；relay 重启恢复全部 armed 并按 nextAt 算账，一次 tick 5 秒粗粒度扫描）；帧：schedule_create{roomId,text,segment:steer|follow_up,kind:once|every,at?|intervalMs?,maxFires?,expireAt?} / schedule_cancel{scheduleId} / schedule_list{roomId}（三者均为 viewer→relay 本地命令、经 ack 回执，绝不转发桥；scheduleId 单独成字段，不占帧 id 回执位），room_list 房间条目给声明了本能力的连接多带 schedules: ScheduleEntry[]（armed 全量 + retired/failed 保留 24h 内），变化时广播 schedule_update{room,schedules}（单房全量替换，与 room_waiting 同批听众纪律）；ScheduleEntry={id:sch_<随机>,accountId,roomId,deviceId,text,segment,kind,at?/intervalMs?,nextAt,firedCount,maxFires?,expireAt,state:armed|retired|failed,retireReason?:canceled|session_ended|expired|max_fires|missed|delivery_failed,createdAt,stateAt,lastFiredAt?,lastError?}；到点投递 = 经既有命令通道下发普通 prompt{text,streamingBehavior:steer|followUp,cid:sch_<id>_<拍号>}（恒带段位、只入队不打断；队列条目带 cid 故排队卡可标注来源拍号）；停止条件逐条：手动取消/会话结束（clearSessionState 与房间淘汰触发退休）/投递失败（命令回执失败、remote_message_failed 按 cid 对号、队列满 busy——once、every 都停并以 sched:<id> 写收件箱账本 error 条目）/maxFires/expireAt（缺省创建+24h，静默退休不进账本）；离线口径：once 顺延宽限 15 分钟（自原 at）内补投、超限作废（missed+账本提示），every 跳过错过的拍、房间恢复后 nextAt=恢复时刻+interval 重新起算；every 按计划节律推进 nextAt=max(now,上一拍)+intervalMs 不追赶；一期只支持纯文本（带 images 的创建以 bad_args 拒绝）；上限见 limits 的 schedule* 项",
-    "session.purge": "删除后清理服务器副本（P9 B）：设备确认删除成功后，relay 清掉该会话的全部副本（名册里的离线房间、正文内存与落盘文件、会话库正文、索引里的旧行只留最小墓碑），并向所有在线 viewer 广播 session_removed{deviceId,ids}（只发给声明了本能力的连接）",
-    "session.files": "设备级会话文件命令（P9 B，attach 声明）：attach 能按 sessionId 在设备的整个会话根目录里执行 delete_session，成功回 data{status:deleted|already_deleted,method:trash|unlink|null}",
-    "session.file_ops": "设备级未载入会话文件操作（attach 声明）：rename_session_file / export_session_file / fork_session_file 可在无活动扩展房间或目标项目无在线房间时直达设备连接",
-    "fs.browse": "设备文件夹浏览（P9 C，attach 声明）：attach 能执行 list_dirs{path?,showHidden?}，只返回允许根目录内的目录名（不返回文件、不传文件内容），成功回 data{root,path,parent,entries,truncated}",
-    "device.ops": "系统操作（attach 声明、relay 按设备路由）：设备级命令 get_pi_update_info（只读，回 {currentVersion,latestVersion,installMethod,canUpdate}）与 harness_restart / update_pi / restart_host / update_components（改动类，fire-and-track：命令只回验收 {accepted:true,operationId} 或错误码，实际进度与结果经 get_host_diag 回包的 operationStatus 字段观察，diag 另带 piInstallMethod / supervised / launchedPiCount）；这组命令按 deviceId 寻址、直达设备连接（attach），没有活动会话也可达，永不经房间转发；relay 在 auth_result.caps 里声明本能力表示路由/白名单/超时已就位，单台设备是否可用看 room_list.devices[].features 是否含 device.ops（attach 声明的交集），UI 据此决定是否显示系统操作区",
-    "agent.state": "agent_state 全量快照事件能力位（子智能体胶囊预留：协议/通道先行，当前无生产者）",
-    "usage.activity.v1": "使用活动聚合（P10）：extension 只读本机 pi 会话 jsonl，聚合每日 tokens/messages/sessions、模型分布、活跃/连续天数、峰值（本地时区分天、role=user 口径、不含 cost），经本地通道上报 usage_snapshot{deviceId,requestId,snapshot}；relay 校验并按 account+device 缓存，向 viewer 提供 usage_get{deviceId,requestId,force} → usage_snapshot{available,reason?,snapshot?,receivedAt?,stale?}；快照只含聚合计数（无正文/标题/cwd/金额）。旧端兼容：无此 cap 的 relay 收到 usage_get 回 unknown_type（UI 空态），旧 extension 收到 usage_refresh 忽略/unknown_type（relay 降级 unsupported/timeout），新 relay 不向未声明 cap 的 viewer 主动发 usage 帧",
-    "viewer.controllers": "远程控制端在线名册与部署访问源（v2.2.2）：relay 追踪当前账号下所有已认证的远程控制端连接（Web / 手机 / 平板、原生 Android/iOS App 或浏览器、平台/浏览器摘要、上线时间、当前会话与 self 标记，不含 IP 与令牌），并聚合部署端可达访问地址（publicUrl / 实时临时隧道域名 / 局域网 IP，过滤 198.18.0.0/15 假 IP）；viewer 经 controllers_get 取全量快照 controllers_state{controllers,counts,access}，且声明本能力的连接在控制端上下线或公网隧道地址变化时实时收到 controllers_update 推送，用于网页/App「设备」页展示 Pi 远程方并生成「添加控制设备」扫码二维码",
-    "crypto.auth": "设备/观看端身份（加密地基，设计 A §3；阶段 1 设备侧 + 阶段 2 观看端侧均已实现）：声明后配对帧 pair/pair_request 可带 keys{signPub, boxPub, pop} 登记设备公钥（设备签名钥 DIK 为 Ed25519、box 钥为 P-256；长度上限见 limits 的 signPubKeyBytes/boxPubKeyBytes，pop 为对裸配对码的签名），二维码核对字改绑握手记录（SAS v2）；local 通道 auth 带 keyFp+clientNonce 时走挑战-签名：relay 回 auth_challenge{nonce, expiresAt}（nonce 长度见 authNonceBytes），端回 auth_response{sig}（签名输入为域分隔串 pi-remote-auth-v1 与身份 id、双侧 nonce 的字节拼接，签名上限见 signatureMaxBytes），验签失败/钥已撤销/身份与钥错配复用 auth_failed/device_revoked/device_mismatch，不新增码；观看端身份（阶段 2）：VIK/VBK 均为 P-256（spki 长度上限同 boxPubKeyBytes；signPubKeyBytes 的 44 是 Ed25519 spki 长度、不适用于观看端）；新帧 viewer_register{viewerId, name?, signPub, boxPub（或 keys{signPub, boxPub}）, admin?} 经管理员门把观看端公钥登记进 viewers.jsonl（同 viewerId 在册未撤销时换钥拒绝、须先 viewer_revoke；已撤销的旧签名钥不得以同 viewerId 再登记），成功 ack 的 data 带 {viewerId, keyFp, admin}；viewer 通道 auth 带 viewerId+keyFp+clientNonce 走与设备同构的挑战-签名（签名输入里的身份 id 换成 viewerId，VIK 以 ECDSA P-256/SHA-256、IEEE P1363 编码验签），成功 auth_result 增 auth:\"key\" 与 viewerId；无名册钥的观看端仍可凭 viewerToken 登录（auth:\"token\" 口径，既有 auth_result 面逐字节不变），但令牌登录不构成管理员资格；管理帧（pair_create/pair_approve/device_revoke/viewer_revoke/list_viewers）走双轨管理员门：adminToken 或 adminSig 二选一。adminSig 是在册、admin:true、未撤销的 VIK 对帧规范化摘要的签名，摘要字节钉死为 utf8(\"pi-remote-admin-v1\") ‖ utf8(帧 type) ‖ utf8(规范 JSON)，其中规范 JSON = 帧去掉 adminSig/adminToken/type/id 四字段后的对象按「对象键递归升序、数组保序、无空白分隔符」序列化的 UTF-8 字节（id 是传输层在签名之后追加的相关句柄、不属于管理意图，故不进规范化摘要）；签名本体为 ECDSA P-256/SHA-256、IEEE P1363（r‖s）、base64；签名者由帧的 adminBy 字段指明（缺省时取连接绑定的 viewerId；注意 viewer_revoke 帧里的 viewerId 是撤销目标而非签名者），已绑 viewerId 的钥连接只能以自身 viewerId 签名；签名不合规与无 adminToken 同果：ack 失败 code=admin_required；新帧 list_viewers（管理员门）回 viewer_list{viewers:[{viewerId, name, keyFp, admin, createdAt, revokedAt, online}]}；viewer_revoke{viewerId}（管理员门）给名册行写 revokedAt 并断开该观看端的全部钥连接，成功 ack 的 data 必带 {closed, ackRotationRequired:true, hint}——撤销只关接入层，被撤销端仍持有 ACK 副本，密码学移除必须轮换 ACK 并重新分发给保留的端；auth_result 对钥连接增 ackFp（本账号各端已达成一致的内容钥指纹，contentKeyFpChars 位 hex，未知或正在分歧时为 null）供端上对账；新帧 ack_report{ackFp} 供钥端在 auth 成功后上报自己所持 ACK 的指纹（relay 只存指纹、永不接触 ACK 本体，仅内存），同账号已上报各端的指纹不一致时向这些端发 error 帧 code=key_mismatch（帧带 ackFps 列出冲突指纹），一致后自动消解；新帧 content_key_request/content_key_grant 为 ACK 包裹交付（relay 只按指纹路由透传、不落盘，包裹上限见 wrappedKeyMaxBytes）：持钥观看端与设备互为端点，转发时 relay 强制以发送方名册钥盖戳 from（发送方 keyFp）与 fromBoxPub（发送方名册 box 公钥），帧内自带的 from/fromBoxPub 不采信；新帧 key_update（旧 DIK 签新钥集合换登记）；名册设备行可带 keys{sign{alg,pub,addedAt,revokedAt?}, box{alg,pub}} 与 prevKeyFps[]，观看端行另存 viewers.jsonl，均只登记公钥（公开数据）；钥形态配对成功的 pair_result 带 keyRegistered:true 与 hasKeyHolder（布尔：本次登记之前本账号是否已有其他已登记未撤销公钥的设备，即在册持钥端存在的代理信号——relay 不持 ACK 本身、只能报存在性；设备据此不自生成 ACK、保持无内容钥状态，上线后经 content_key_request 索取；令牌形态 pair_result 不带 hasKeyHolder）；pair_approve 可带 contentKeyGrant，仅做形状清洗后透传进 pair_result，不解析、不落盘",
-    "crypto.content": "正文端到端加密（加密地基，设计 A §4.1 中间档 b；阶段 3 已实现：relay 侧存储/门控/迁移全量落地；依赖 crypto.auth）：enc 房间的 msg 本体与 remote 回显以信封承载——消息信封 {enc:1, role, h, ct}（AES-256-GCM under 每房间一把 RCK，ct=base64(nonce12‖密文‖tag16)，RCK 由账号内容主密钥 ACK 包裹，rckWrap 随房间 meta 与快照 keyInfo 下发、relay 只作不透明 blob 转存、长度上限见 wrappedKeyMaxBytes），h 为 HMAC-SHA256(RCK, 规范化正文) 的 64 位小写 hex，relay 无钥用它做对锚（firstHash/lastHash/tailHashes）与 remote 取代判定（同 h 先到者被取代、FIFO）；落盘记录：msg 行 {k:\"msg\", seq, enc:1, role, h, ct}（与明文 {k:\"msg\", seq, m} 同代共存、按行判别），remote 行 {k:\"remote\", seq, enc:1, at, cid?, h, ct}，viewer→设备消息帧为 {type:\"message\", room, enc:1, ct, h, cid?}（cid 仍受 msg.cid 门控），设备→relay 的 remote 事件为扁平形 {type:\"remote_message\", enc:1, h, ct, cid?, at?}；房间 meta 记录带 enc/ackFp/rckWrap（ackFp 为 ACK 的 SHA-256 前 8 字节 hex、长度见 contentKeyFpChars），reset 换代继承 enc 不许洗回明文；检查点/清单 state 携带 encMeta{enc,ackFp,rckWrap} 与 enc 形态 pending{seq, enc:1, h, ct, cid?}（明文 pending 仍为 {seq, text, cid?}），清单 index.json 顶层另带 enc/ackFp/rckWrap；快照帧仅向声明本能力的连接带 enc:1 与 keyInfo{ackFp, rckWrap} 头（快照体 messages 为信封 JSON 串）；room_list/auth_result.rooms 条目仅向声明本能力的连接带 enc:0|1，room_registered 帧带 enc:0|1；版本门：未声明本能力的 viewer 订阅 enc 房间回 error 帧 code=crypto_required（retryable:false）且不下发任何快照，未声明本能力的扩展连接向 enc 房间的任何写入、以及已声明连接向 enc 房间写明文记录（message_end 非信封 / remote_message 非信封形 / 明文快照）同样逐次回 crypto_required 并拒绝落盘，房间转 enc（注册声明 enc 或迁移完成）时在座的未声明 viewer 被同帧摘除；明文房间收到 enc 信封消息（viewer message 带 enc）回 bad_args；正文搜索（search_session_bodies）命中 enc 房间回 ack 失败 code=unsupported 且 data{unsupported:true, reason:\"room_encrypted\", roomId}，不静默省略；迁移（设计 §5）：设备经快照通道发 {type:\"snapshot\", room, migration:{msgCount, lastHash}, messages:[信封…]} 并同帧声明 enc（扁平字段 enc:1/ackFp/rckWrap 或嵌套 enc 对象，两式都认；room_register 的 room 对象同口径），relay 先在内存核 trailer（候选条数与末条 h）再动盘：不符回 migration_result{ok:false, reason:\"trailer_mismatch\"} 且两代数据都保留可重试；房间另有 live writer（busy 或其他连接占用 local）回 reason:\"live_writer\"；核对通过才删明文代（reset 子集：活动文件截断、密封段/清单/检查点删除）并以信封代 seed，回 migration_result{ok:true, msgCount, lastHash}；relay 配置 cryptoPlaintextRooms（config.json，默认 \"allow\"）：\"readonly\" = 明文房间拒绝新写入（事件记录与快照 seed，明文策略拒绝回 code=unsupported）、\"deny\" = 明文房间读写都拒（订阅回 unsupported）；enc 房间不受该策略影响；relay 只见 seq/role/时间/字节数/toolmeta 等元数据，dialog 提示词与 ext_notify 在本档明文；声明 crypto.dialog 后在 enc 房封存，见 crypto.dialog；图片预算改写对 enc 记录自动跳过（ct 内无图可读、改写会破坏 h 对锚）；relay 永不持有 ACK/RCK",
-    "crypto.dialog": "交互文本加密（(b+)；依赖 crypto.content）：声明本能力的设备在 enc 房把 dialog_open 的文本字段（title/options/message/placeholder/prefill）打包封为 textEnc（RCK 信封 {enc:1,ct}）、title 另封为 titleEnc（ACK 信封 {enc:1,ct}），ui_prompt_start 与 ui_prompt_end 的 title 封为 titleEnc（ACK 信封；end 帧同样带 title，两帧同口径），ext_notify 的 message 封为 messageEnc（RCK 信封 {enc:1,ct}）；结构字段（dialogId/kind/startedAt/timeout/minSelect/maxSelect/optionsTotal/answerable）一律明文留帧上；relay 只校验信封形状与长度（上限见 limits 的 dialogTextEncMax/dialogTitleEncMax/extNotifyEncMax），原样存槽/转发/补发，密封槽帧上同在的明文文本字段一律丢弃（dialog 本身不拒）；等待摘要（room_waiting 与 room_list 条目的 waiting/waitingPrompt）与收件箱账本条目只搬 titleEnc 的 ct 串（上限见 inboxTitleEncMax），不落明文标题，收件箱 ask 子类条目（当前有入口无生产者）同口径预留 titleEnc 承载；应答文本跟随问题形态自协商：密封槽的 dialog_answer 只收 valueEnc/valuesEnc/noteEnc（均为 ct 串，桥以本房 RCK 解开后走既有裁决），明文槽的应答带任一 *Enc 字段、密封槽的应答带任一明文 value/values/note，一律回 bad_args 且不转发；dialog_close 的 noteEnc 由桥自应答 noteEnc 原样透传，relay 只验形状与长度（替代明文清洗）；未声明本能力的观看连接只收密封 dialog 的降级只读卡（剥 textEnc/titleEnc 与 answerable，只剩结构字段），其等待摘要与收件箱条目被剥 titleEnc 与密封条目的 answerable；明文房、旧设备、旧 relay 组合下行为逐字不变；ext_status 文本不在本能力内（(b++) 候选）"
+    "err.v4": "All failures carry a code: ack.code / error.code / command_result.code are required",
+    "msg.cid": "Remote messages carry a client id (cid): echo, delivery, and failure events correlate by cid",
+    "device.token": "Device token: pairing code exchanges for a deviceToken; local channel authenticates per device",
+    "device.qr-link": "QR device linking (device-initiated, phone-approved): pre-auth frame pair_request{device:{id?,name,platform},deviceToken?} on the local channel generates a pairing code in the same table and TTL as pair_create and binds the entry to the requesting connection (entry extended with pending{ws,device,deviceToken?}; disconnecting deletes the code), replying pair_request_result{ok,code,expiresAt,checkDigits} (failure codes: bad_args/rate_limited); pair_lookup{code} on the viewer channel returns pair_lookup_result{name,platform,expiresAt,checkDigits,keyFp?,boxPub?} only for pending entries, returning error{code:pair_invalid|pair_expired} for missing/expired/non-pending codes while counting failures toward source-based pairing rate limits; pair_approve{code,adminToken} passes the admin gate first (same gate as pair_create) and issues via the exact same path as the pair frame (stores token hash only, upsertDevice, deletes code, kicks old token connections, broadcasts roster), sending pair_result{ok,accountId,deviceId,deviceToken} along the pending connection and closing it, and replying ack{ok,data:{deviceId,name}} to the approver; if issuance is rejected (e.g., re-pairing with a pending legacy deviceToken failing checkDeviceToken), replies device_mismatch, sends pair_result{ok:false} to the waiting connection, and deletes the code; if the waiting connection is already closed, replies ack failure code:offline and deletes the code. checkDigits is a 2-digit string deterministically derived by the relay via sha256 over the bare code (pairing.pairCheckDigits) and shown on both terminal and confirmation page for human verification against mis-approval (display clients only render, never compute); on successful pair_lookup, the relay sends pair_claimed along the pending connection to notify the waiting end that it is being processed (sent once per entry; the waiting end does not rely on it for the main flow)",
+    "room.label": "local channel supports lightweight room_label rename frames",
+    "room.attention": "Attention recovery channel (R3-1): relay tracks per-room turn summary lastTurnEnd{kind:done|error,at} (outcome normalization shares the same source as the out-of-page notifier: settles on agent_settled using the last terminal assistant message before settlement; aborted is not recorded; cleared when a new turn activity signal arrives); room_list entries include lastTurnEnd (null when there is no unread settlement); on summary change, broadcasts room_attention{room,lastTurnEnd|null} to device-level viewer connections (whitelisted fields only: room and kind/at, never message text or titles); any viewer subscribing to a room clears its summary and broadcasts null (single-user multi-device rule: read on one client marks read on all). UI RoomTurnTracker remains the real-time edge engine; this channel only seeds recovery across refreshes/reconnects and merges with existing tracker records per room (first-seen wins)",
+    "prefs.sync": "Cross-device theme preference sync (R4-1): syncs only the five shared appearance fields {theme, chrome, font, size, mono} (faces/color are internal skin details; completionSound/queueSend are per-device behavior and excluded). Frames: prefs_set{subset, baseRev} (viewer->relay) / prefs_saved{rev, updatedAt} (relay->sender receipt) / prefs_changed{subset, rev, updatedAt} (relay->other viewers on the same account, not echoed to sender); auth_result adds snapshot field prefs{subset, rev, updatedAt} | null. Conflict rule is LWW: relay maintains a per-account monotonic rev and resolves by arrival order (client clocks are ignored); a stale baseRev is not rejected, but the sender must align locally to the returned rev. Per-account relay storage (in-memory plus small file persistence, degrading to memory-only if disk writes fail). Viewers that do not declare prefs.sync never receive prefs_changed and auth_result omits prefs (only new surface is stripped)",
+    "sync.v3": "local channel supports room_registered / sync / snapshot{mode:append} alignment",
+    "health": "viewer port exposes GET /healthz",
+    "dialog.respond": "Dialog response (O2, takeover semantics): takeover engages when dialogRemoteAnswer is on AND at least one viewer is online in the room (if either is false, falls back to O1 passthrough on the host dialog, fail-open). Frames: dialog_open{...,answerable:true} (present on takeover) / dialog_answer{dialogId,action:allow|submit|deny,value?,values?,note?} (viewer->relay->bridge, first answer wins: first arrival resolves, late arrivals get dialog_gone; values is only for kind=multiselect and mutually exclusive with value, see dialog.multiselect) / dialog_close{dialogId,outcome,reason:answered|denied|timeout|aborted,note?} (broadcast to all clients after resolution to dismiss) / dialog_gate{hasViewers} (relay->bridge: pushed when room viewer count toggles 0<-> >0, resent on bridge reconnect) / dialog_answer_switch{enabled} (UI->relay->bridge: switch update held in bridge memory only, defaults to off on restart, re-sent by relay on bridge reconnect from stored value) / dialog_answer_result{aid,dialogId,ok,code?} (bridge->relay->answering viewer receipt channel) / dialog_claim{dialogId} (optional intent hint: lets other clients show answering state without conferring answer authority; flow not implemented in phase 1). Deny reason is broadcast on the frame for UI display only and is not returned to the model (outside the resolve value domain). Co-routed switch frames (UI->relay->bridge: relay stores current value and re-sends on bridge reconnect; bridge holds in memory only and resets to default on restart): ask_user_switch{enabled} (G1 ask_user tool toggle) / approval_gate_switch{enabled,tier?,tools?} (G2 tool execution approval gate: tier in high-risk|all-non-readonly|list, tools is an allowlist array of tool names, adopted by the bridge only when valid).",
+    "dialog.multiselect": "Multiselect dialog (G3, additive to dialog.respond): dialog_open.kind adds multiselect with options (reusing dialogOptionsMax/dialogOptionChars limits) and minSelect?/maxSelect? (defaulting to minSelect=1 and maxSelect=options length, clamped when framed by the bridge); answers reuse dialog_answer with values?: string[] (mutually exclusive with value), where the bridge strips forged values against the options table, deduplicates, and checks min/maxSelect, returning bad_args without settling the dialog on failure (card stays open for correction and resubmission). answerable is sent only to viewers declaring both dialog.respond and dialog.multiselect: clients without this cap receive a read-only card with answerable stripped (A-6 gating across live, replay, and waiting summary surfaces), and their dialog_answer for multiselect slots always returns dialog_gone. Bridge producer is the ask_user tool directly (not ctx.ui, since pi has no multiselect dialog); when gating fails or control returns to the host, falls back to sequential confirm prompts using the existing dialog kinds. Older bridges never emit multiselect frames and remain compatible. No new limits added (reuses dialog* entries)",
+    "dialog.observe": "Dialog observation frames (O1): dialog_open{dialogId,kind,title,options,message,placeholder,prefill,timeout,startedAt} / dialog_close{dialogId,outcome}; extension UI state frames ext_status{statuses,widgets,title,working,tap,switches} and ext_notify{message,level}. switches carries the device's authoritative switch state {dialogRemoteAnswer, approvalGate{enabled,tier}, askUserEnabled}: switches are owned by the device, so viewers do not push local saved values on connect/join and instead adopt switches first, sending updates only on explicit user changes (dialog_answer_switch / approval_gate_switch / ask_user_switch); the bridge resends a full snapshot on switch changes and after room registration (post room_registered), and the relay preserves it during cache replay; when relay cache is empty and the room is online, the relay may send ext_status_request{room} to the bridge (throttled per room; legacy bridges ignore unknown frames with no behavior change). Truncation follows the dialog*/extNotify*/widget*/status* entries in limits. Sealed form (enc room with device declaring crypto.dialog): dialog_open text fields are carried in textEnc/titleEnc envelopes (plaintext fields omitted), ext_notify message is carried in messageEnc, and ui_prompt_start / ui_prompt_end title is carried in titleEnc; see crypto.dialog",
+    "room.activity": "Recent room event summary (design D section 2.3): relay tracks lastEvent{type,toolName?,at} per room alongside the local event exit (recording only whitelisted types turn_start/agent_start/message_update/tool_execution_start/compaction_start; toolName keeps only tool name metadata with no body or arguments; cleared when agent_settled fires); room_list entries include lastEvent (null when none) only for connections declaring this cap, stripped by roomsViewFor for legacy clients; no new broadcast frame is introduced, as lastEvent piggybacks on room_list (refreshed on busy/roster broadcasts). The UI derives busy status phrases from it, separate from lastTurnEnd (room.attention): lastEvent tracks in-progress activity, lastTurnEnd tracks unread settlement",
+    "room.dialogs": "Room waiting summary (P9 A): room_list entries (including auth_result.rooms and list_rooms replies) include waiting[] and waitingPrompt for connections declaring this cap; waiting holds only dialogId/kind/title/startedAt/timeout/answerable (no options/message/prefill) and is always empty for offline rooms; waitingPrompt is the legacy single-slot ui_prompt fallback meaningful only when waiting is empty; on summary change, broadcasts room_waiting{room,waiting,waitingPrompt} to device-level viewer connections (full state per frame, not filtered by subscription, same audience as room_attention)",
+    "room.inbox": "Global pending inbox ledger (design D section 1): relay maintains a per-account ledger storing metadata only (key/roomId/deviceId/kind/subkind/dialogKind/title<=120/answerable/at, never options/message/prefill bodies; persisted to data/accounts/<safeKey>/inbox.json so unread items survive relay restarts); three sources = dialog lifecycle / ui_prompt fallback (only when no dialog entry exists) / turn settlement (same source as lastTurnEnd); frames: auth_result and room_list attach inbox: InboxEntry[] (full pending snapshot) for connections declaring this cap, ledger changes broadcast inbox_update{upserts, removed} to device-level viewer connections (same audience as room_waiting, not subscription-filtered), and inbox_dismiss{key} (viewer->relay local command) clears only done/error entries while rejecting waiting entries; undeclared clients never receive new fields or frames (zero change to existing surface). During recovery, waiting entries not reconfirmed by room replay transition to gone(stale), while unread turn entries survive restarts",
+    "room.schedule": "Scheduled/heartbeat prompts (design D section 3): schedule table is owned by the relay (persisted per-account to data/accounts/<safeKey>/schedules.json via tmp+fsync+rename, 0600; on restart, relay restores all armed entries and computes nextAt, scanning on a coarse 5-second tick); frames: schedule_create{roomId,text,segment:steer|follow_up,kind:once|every,at?|intervalMs?,maxFires?,expireAt?} / schedule_cancel{scheduleId} / schedule_list{roomId} (all three are viewer->relay local commands answered via ack, never forwarded to the bridge; scheduleId is its own field rather than occupying the frame id receipt slot); room_list entries include schedules: ScheduleEntry[] (all armed plus retired/failed within 24h) for connections declaring this cap, and changes broadcast schedule_update{room,schedules} (full replacement per room, same audience rule as room_waiting); ScheduleEntry={id:sch_<rand>,accountId,roomId,deviceId,text,segment,kind,at?/intervalMs?,nextAt,firedCount,maxFires?,expireAt,state:armed|retired|failed,retireReason?:canceled|session_ended|expired|max_fires|missed|delivery_failed,createdAt,stateAt,lastFiredAt?,lastError?}; firing dispatches a normal prompt{text,streamingBehavior:steer|followUp,cid:sch_<id>_<tick>} over the existing command channel (always specifies a lane, queues without interrupting; queue entries carry cid so queue cards can label the source tick); stop conditions: manual cancel / session end (retired by clearSessionState and room eviction) / delivery failure (command ack failure, remote_message_failed matched by cid, or full queue busy -- both once and every stop and record an error entry sched:<id> in the inbox ledger) / maxFires / expireAt (defaults to createdAt+24h, retires silently without inbox entry); offline rules: once gets a 15-minute grace window from original at before expiring (missed + inbox alert), while every skips missed ticks and resumes at recovery time + intervalMs; every advances on schedule as nextAt=max(now,prevTick)+intervalMs without catching up; phase 1 supports plain text only (creating with images is rejected with bad_args); limits are defined in the schedule* entries under limits",
+    "session.purge": "Post-delete server copy purge (P9 B): once the device confirms deletion succeeded, the relay removes all copies of that session (offline room in roster, in-memory and on-disk transcripts, session store content, leaving only a minimal tombstone in the index) and broadcasts session_removed{deviceId,ids} to all online viewers declaring this cap",
+    "session.files": "Device-level session file commands (P9 B, declared by attach): attach can execute delete_session by sessionId across the device's entire session root directory, returning data{status:deleted|already_deleted,method:trash|unlink|null} on success",
+    "session.file_ops": "Device-level unloaded session file ops (declared by attach): rename_session_file / export_session_file / fork_session_file can reach the device connection directly when no extension room is active or no room for the target project is online",
+    "fs.browse": "Device folder browsing (P9 C, declared by attach): attach can execute list_dirs{path?,showHidden?}, returning only directory names inside allowed roots (no files and no file contents), with data{root,path,parent,entries,truncated} on success",
+    "device.ops": "System operations (declared by attach, routed per device by relay): device-level commands get_pi_update_info (read-only, returns {currentVersion,latestVersion,installMethod,canUpdate}) and harness_restart / update_pi / restart_host / update_components (mutating, fire-and-track: commands return only acceptance {accepted:true,operationId} or an error code, while progress and outcome are observed via operationStatus on get_host_diag, which also reports piInstallMethod / supervised / launchedPiCount); these commands are addressed by deviceId and routed straight to the device connection (attach), work with no active session, and never route through a room; relay advertising this cap in auth_result.caps indicates routing/allowlist/timeouts are ready, while per-device availability is indicated by device.ops in room_list.devices[].features (intersection of attach declarations), which drives whether the UI displays the system ops section",
+    "agent.state": "agent_state full-snapshot event capability bit (reserved for subagent pill: protocol and channel ready ahead of any producer)",
+    "usage.activity.v1": "Usage activity aggregation (P10): extension reads local pi session jsonl read-only, aggregates daily tokens/messages/sessions, model distribution, active/streak days, and peaks (local-timezone day buckets, role=user basis, excluding cost), and reports usage_snapshot{deviceId,requestId,snapshot} over the local channel; relay validates and caches per account+device, serving viewer usage_get{deviceId,requestId,force} -> usage_snapshot{available,reason?,snapshot?,receivedAt?,stale?}; snapshots carry aggregate counts only (no bodies, titles, cwds, or costs). Legacy compatibility: relays without this cap return unknown_type for usage_get (UI empty state), legacy extensions ignore or return unknown_type for usage_refresh (relay degrades to unsupported/timeout), and new relays never proactively send usage frames to viewers without this cap",
+    "viewer.controllers": "Online remote controller roster and deployment access origins (v2.2.2): relay tracks all authenticated remote controller connections for the current account (Web / Phone / Tablet, native Android/iOS App or browser, platform/browser summary, connected time, current session, and self flag, excluding IPs and tokens), and aggregates reachable deployment origins (publicUrl / live temporary tunnel URL / LAN IPs, filtering out fake 198.18.0.0/15 IPs); viewers fetch the full snapshot controllers_state{controllers,counts,access} via controllers_get, and connections declaring this cap receive live controllers_update pushes when controllers connect/disconnect or tunnel origins change, powering the Pi remote controller list and Add Controller QR code on web/App Devices pages",
+    "crypto.auth": "Device/viewer identity (encryption foundation, design A section 3; both phase 1 device-side and phase 2 viewer-side implemented): once declared, pair/pair_request may carry keys{signPub, boxPub, pop} to register device public keys (device signing key DIK is Ed25519, box key is P-256; length caps in limits signPubKeyBytes/boxPubKeyBytes; pop signs the bare pairing code), and QR check digits bind the handshake transcript (SAS v2); local channel auth with keyFp+clientNonce runs challenge-signature: relay sends auth_challenge{nonce, expiresAt} (nonce length in authNonceBytes), peer replies auth_response{sig} (signing input concatenates domain string pi-remote-auth-v1, identity id, and both nonces; signature cap in signatureMaxBytes), reusing auth_failed/device_revoked/device_mismatch without new error codes; viewer identity (phase 2): both VIK and VBK are P-256 (spki cap uses boxPubKeyBytes; signPubKeyBytes=44 is Ed25519 spki length and does not apply to viewers); new frame viewer_register{viewerId, name?, signPub, boxPub (or keys{signPub, boxPub}), admin?} passes the admin gate to register viewer public keys in viewers.jsonl (re-keying an active unrevoked viewerId is rejected until viewer_revoke runs; a revoked signing key may not be re-registered under the same viewerId), returning ack data {viewerId, keyFp, admin}; viewer channel auth with viewerId+keyFp+clientNonce uses the same challenge-signature flow (identity id is viewerId, VIK verified with ECDSA P-256/SHA-256 in IEEE P1363 encoding), adding auth:\"key\" and viewerId to auth_result; viewers without roster keys may still sign in with viewerToken (auth:\"token\", existing auth_result surface byte-identical), though token auth never grants admin privileges; admin frames (pair_create/pair_approve/device_revoke/viewer_revoke/list_viewers) pass a dual-track admin gate: either adminToken or adminSig. adminSig is produced by an active, unrevoked, admin:true VIK signing utf8(\"pi-remote-admin-v1\") || utf8(frame type) || utf8(canonical JSON), where canonical JSON serializes the frame minus adminSig/adminToken/type/id with recursively sorted object keys, preserved array order, and no whitespace (id is a transport correlation handle stamped after signing and excluded from management intent); signature is ECDSA P-256/SHA-256, IEEE P1363 (r||s), base64; signer is named by adminBy (defaults to the connection's bound viewerId; viewer_revoke's viewerId is the revocation target, not the signer), and a key-bound connection may only sign as itself; invalid signatures fail like missing adminToken with ack code=admin_required; new frame list_viewers (admin gate) replies viewer_list{viewers:[{viewerId, name, keyFp, admin, createdAt, revokedAt, online}]}; viewer_revoke{viewerId} (admin gate) records revokedAt on the roster row and disconnects all key connections for that viewer, returning ack data {closed, ackRotationRequired:true, hint} -- revocation cuts off access only, since the revoked viewer still holds an ACK copy, so cryptographic removal requires rotating and redistributing the ACK to retained clients; auth_result on key connections adds ackFp (the account's agreed content key fingerprint, contentKeyFpChars hex chars, or null when unknown/diverged) for client reconciliation; new frame ack_report{ackFp} lets keyed clients report their ACK fingerprint after auth (relay stores fingerprints only in memory and never touches the ACK itself), sending error code=key_mismatch with conflicting ackFps whenever reported fingerprints diverge and clearing automatically once they agree; new frames content_key_request/content_key_grant route wrapped ACK delivery by fingerprint (passthrough only, never persisted, wrapped cap in wrappedKeyMaxBytes): keyed viewers and devices act as mutual peers, and relay forcibly stamps from (sender keyFp) and fromBoxPub (sender roster box public key) on forward while ignoring sender-supplied values; new frame key_update rotates registration signed by the old DIK; device roster rows may carry keys{sign{alg,pub,addedAt,revokedAt?}, box{alg,pub}} and prevKeyFps[], while viewer rows live in viewers.jsonl (public keys only); key-mode pair_result includes keyRegistered:true and hasKeyHolder (boolean indicating whether another device on this account already had an active registered public key prior to this registration, acting as a proxy signal for an existing key holder since relay never holds the ACK itself; devices use this to avoid generating a conflicting ACK and instead fetch via content_key_request once online; token-mode pair_result omits hasKeyHolder); pair_approve may carry contentKeyGrant, shape-checked and forwarded verbatim into pair_result without parsing or persistence",
+    "crypto.content": "End-to-end content encryption (encryption foundation, design A section 4.1 middle tier b; phase 3 implemented across relay storage/gating/migration; depends on crypto.auth): message bodies and remote echoes in enc rooms use envelopes -- message envelope {enc:1, role, h, ct} (AES-256-GCM under a per-room RCK, ct=base64(nonce12||ciphertext||tag16); RCK is wrapped by account master key ACK, rckWrap ships with room meta and snapshot keyInfo and is stored as an opaque blob up to wrappedKeyMaxBytes), where h is 64-char lowercase hex HMAC-SHA256(RCK, canonical body) used by the relay without keys for anchor checks (firstHash/lastHash/tailHashes) and remote replacement (same h supersedes earlier FIFO entry); on-disk records: msg row {k:\"msg\", seq, enc:1, role, h, ct} (coexisting with plaintext {k:\"msg\", seq, m}, discriminated per row), remote row {k:\"remote\", seq, enc:1, at, cid?, h, ct}, viewer->device message frame {type:\"message\", room, enc:1, ct, h, cid?} (cid still gated by msg.cid), device->relay remote event flat form {type:\"remote_message\", enc:1, h, ct, cid?, at?}; room meta carries enc/ackFp/rckWrap (ackFp is the first 8 bytes of ACK SHA-256 in hex, length contentKeyFpChars), and reset preserves enc so rooms cannot be washed back to plaintext; checkpoints/manifests carry encMeta{enc,ackFp,rckWrap} and enc pending{seq, enc:1, h, ct, cid?} (plaintext pending remains {seq, text, cid?}), and index.json top level carries enc/ackFp/rckWrap; snapshot frames include enc:1 and keyInfo{ackFp, rckWrap} only for connections declaring this cap (snapshot messages are envelope JSON strings); room_list/auth_result.rooms include enc:0|1 only for declaring connections, and room_registered includes enc:0|1; version gate: viewers without this cap subscribing to an enc room receive error code=crypto_required (retryable:false) with no snapshot, extension writes without this cap and plaintext writes from capable connections (non-envelope message_end / remote_message / plaintext snapshot) are each rejected with crypto_required without hitting disk, and existing incapable viewers are evicted on the same frame when a room becomes encrypted (by register declaration or migration); sending an enc envelope message into a plaintext room returns bad_args; body search (search_session_bodies) hitting an enc room fails ack with code=unsupported and data{unsupported:true, reason:\"room_encrypted\", roomId} instead of silently omitting it; migration (design section 5): device sends {type:\"snapshot\", room, migration:{msgCount, lastHash}, messages:[envelopes...]} declaring enc on the same frame (flat enc:1/ackFp/rckWrap or nested enc object, both accepted; same for room_register), and relay validates the trailer in memory (candidate count and last h) before touching disk: mismatch replies migration_result{ok:false, reason:\"trailer_mismatch\"} preserving both generations for retry; another live writer (busy or different local socket) replies reason:\"live_writer\"; only after passing verification does relay drop the plaintext generation (reset subset: truncate active file, remove sealed segments/manifest/checkpoint) and seed the envelope generation, replying migration_result{ok:true, msgCount, lastHash}; relay config cryptoPlaintextRooms (config.json, default \"allow\"): \"readonly\" rejects new plaintext room writes (event records and snapshot seeds, returning code=unsupported), \"deny\" rejects both reads and writes in plaintext rooms (subscriptions return unsupported); enc rooms are unaffected; relay sees only metadata such as seq/role/timestamps/byte sizes/toolmeta; dialog prompts and ext_notify remain plaintext in this tier until crypto.dialog seals them in enc rooms; image budget rewriting is automatically skipped for enc records (no readable image inside ct, and rewriting would break h anchors); relay never holds ACK/RCK",
+    "crypto.dialog": "Interactive text encryption ((b+); depends on crypto.content): in enc rooms, devices declaring this cap seal dialog_open text fields (title/options/message/placeholder/prefill) into textEnc (RCK envelope {enc:1,ct}) and title separately into titleEnc (ACK envelope {enc:1,ct}), seal ui_prompt_start and ui_prompt_end titles into titleEnc (ACK envelope; both frames carry title symmetrically), and seal ext_notify message into messageEnc (RCK envelope {enc:1,ct}); structural fields (dialogId/kind/startedAt/timeout/minSelect/maxSelect/optionsTotal/answerable) remain plaintext on the frame; relay checks only envelope shape and length (limits dialogTextEncMax/dialogTitleEncMax/extNotifyEncMax), storing/forwarding/replaying verbatim while dropping any co-occurring plaintext text fields on sealed frames (without rejecting the dialog itself); waiting summaries (room_waiting and room_list waiting/waitingPrompt) and inbox ledger entries carry only titleEnc's ct string (limit inboxTitleEncMax) with no plaintext title, and inbox ask subkind entries (entry point ready, no producer yet) reserve titleEnc the same way; answer text self-negotiates with the prompt form: dialog_answer for sealed slots accepts only valueEnc/valuesEnc/noteEnc (ct strings decrypted by the bridge under the room's RCK before normal resolution), while any *Enc field on a plaintext slot or any plaintext value/values/note on a sealed slot returns bad_args without forwarding; dialog_close noteEnc is passed through verbatim from the answer noteEnc with relay checking only shape and length (replacing plaintext sanitization); viewers without this cap receive a degraded read-only card for sealed dialogs (textEnc/titleEnc and answerable stripped, structural fields only), with titleEnc and sealed answerable stripped from waiting summaries and inbox entries; plaintext rooms, legacy devices, and legacy relays behave identically byte-for-byte; ext_status text is outside this cap ((b++) candidate)"
   },
   "errors": {
     "auth_failed": {
-      "message": "鉴权失败",
+      "message": "Authentication failed",
       "retryable": false
     },
     "auth_timeout": {
-      "message": "鉴权超时",
+      "message": "Authentication timed out",
       "retryable": true
     },
     "bad_json": {
-      "message": "不是合法的 JSON",
+      "message": "Not valid JSON",
       "retryable": false
     },
     "bad_args": {
-      "message": "参数错误",
+      "message": "Invalid arguments",
       "retryable": false
     },
     "binary_not_allowed": {
-      "message": "只接受 JSON 文本帧",
+      "message": "Only JSON text frames are accepted",
       "retryable": false
     },
     "payload_too_large": {
-      "message": "单帧太大",
+      "message": "Frame is too large",
       "retryable": false
     },
     "rate_limited": {
-      "message": "请求太频繁，稍后再试",
+      "message": "Too many requests. Please try again later.",
       "retryable": true
     },
     "unknown_type": {
-      "message": "不认识的帧类型",
+      "message": "Unrecognized frame type",
       "retryable": false
     },
     "unknown_command": {
-      "message": "不认识的命令",
+      "message": "Unrecognized command",
       "retryable": false
     },
     "unsupported": {
-      "message": "当前版本不支持这个操作",
+      "message": "This operation is not supported in the current version",
       "retryable": false
     },
     "no_room": {
-      "message": "会话不存在",
+      "message": "Session not found",
       "retryable": false
     },
     "room_full": {
-      "message": "该会话观看人数已满",
+      "message": "This session has reached the maximum number of viewers",
       "retryable": true
     },
     "room_offline": {
-      "message": "本机 pi 未连接",
+      "message": "Local pi is not connected",
       "retryable": true
     },
     "session_switched": {
-      "message": "目标会话已切换，操作未执行",
+      "message": "Target session changed; operation was not executed",
       "retryable": false
     },
     "busy": {
-      "message": "会话正忙",
+      "message": "Session is busy",
       "retryable": true
     },
     "compacting": {
-      "message": "pi 正在压缩上下文",
+      "message": "pi is compacting context",
       "retryable": true
     },
     "no_model": {
-      "message": "pi 未选择模型",
+      "message": "No model selected in pi",
       "retryable": false
     },
     "not_ready": {
-      "message": "本机还没准备好",
+      "message": "Host is not ready yet",
       "retryable": true
     },
     "queue_timeout": {
-      "message": "排队超时，命令未执行",
+      "message": "Queue timed out; command was not executed",
       "retryable": true
     },
     "queue_locked": {
-      "message": "这条消息已注入 pi，不能修改或取消",
+      "message": "This message has already been injected into pi and cannot be edited or canceled",
       "retryable": false
     },
     "queue_conflict": {
-      "message": "这条待发消息已被其他端修改，请重新加载全文后再编辑",
+      "message": "This pending message has been modified by another client. Reload the full text before editing.",
       "retryable": true
     },
     "dialog_claimed": {
-      "message": "弹窗已被处理，这次应答没有生效",
+      "message": "Dialog has already been handled; this response was ignored",
       "retryable": false
     },
     "dialog_gone": {
-      "message": "弹窗已关闭或等待超时",
+      "message": "Dialog closed or timed out",
       "retryable": false
     },
     "timeout": {
-      "message": "超时",
+      "message": "Timed out",
       "retryable": true
     },
     "not_found": {
-      "message": "找不到目标",
+      "message": "Target not found",
       "retryable": false
     },
     "no_device": {
-      "message": "这台设备从未连接过",
+      "message": "This device has never connected",
       "retryable": false
     },
     "device_offline": {
-      "message": "设备未连接：先在电脑上打开 attach 窗口",
+      "message": "Device not connected: open the attach window on your computer first",
       "retryable": true
     },
     "device_no_active_session": {
-      "message": "这台设备没有在跑的会话，先启用/新建一个",
+      "message": "This device has no running sessions. Start or create one first.",
       "retryable": false
     },
     "session_not_found": {
-      "message": "这台设备上没有这个会话",
+      "message": "This session does not exist on this device",
       "retryable": false
     },
     "cwd_not_allowed": {
-      "message": "该目录不在这台设备的允许列表里",
+      "message": "This directory isn't on this device's allowlist",
       "retryable": false
     },
     "spawn_failed": {
-      "message": "本机启动失败",
+      "message": "Failed to start local device",
       "retryable": true
     },
     "harness_busy": {
-      "message": "正在启动另一个会话，请稍候",
+      "message": "Another session is starting. Please wait.",
       "retryable": true
     },
     "pair_invalid": {
-      "message": "配对码无效",
+      "message": "Invalid pairing code",
       "retryable": false
     },
     "pair_expired": {
-      "message": "配对码已过期，请重新生成",
+      "message": "Pairing code expired. Please generate a new one",
       "retryable": false
     },
     "device_revoked": {
-      "message": "这台设备已被撤销，请重新配对",
+      "message": "This device has been revoked. Please pair again.",
       "retryable": false
     },
     "device_mismatch": {
-      "message": "设备身份与令牌不符",
+      "message": "Device identity does not match token",
       "retryable": false
     },
     "offline": {
-      "message": "连接已断开",
+      "message": "Connection disconnected",
       "retryable": true
     },
     "result_unknown": {
-      "message": "连接中断，命令结果未知，请确认后再操作",
+      "message": "Connection interrupted; command result is unknown. Please verify before retrying.",
       "retryable": false
     },
     "session_running": {
-      "message": "会话正在运行，不能删除",
+      "message": "Session is running and can’t be deleted",
       "retryable": false
     },
     "session_outside_root": {
-      "message": "这个会话不在设备的会话目录里，请在 pi 里删除",
+      "message": "This session is not in the device's session directory. Please delete it in pi.",
       "retryable": false
     },
     "device_update_required": {
-      "message": "这台设备的连接窗口（attach）需要更新",
+      "message": "The attach window for this device needs updating",
       "retryable": false
     },
     "fs_outside_root": {
-      "message": "不在允许浏览的范围内",
+      "message": "Outside the allowed browsing area",
       "retryable": false
     },
     "fs_not_found": {
-      "message": "文件夹不存在",
+      "message": "Folder doesn't exist",
       "retryable": false
     },
     "fs_not_dir": {
-      "message": "这不是文件夹",
+      "message": "This is not a folder",
       "retryable": false
     },
     "fs_denied": {
-      "message": "没有权限读取这个文件夹",
+      "message": "No permission to read this folder",
       "retryable": false
     },
     "browse_disabled": {
-      "message": "这台设备没有开启文件夹浏览",
+      "message": "Folder browsing is not enabled on this device",
       "retryable": false
     },
     "crypto_required": {
-      "message": "该房间已加密，需要支持加密的端",
+      "message": "This room is encrypted and requires a client with encryption support",
       "retryable": false
     },
     "key_mismatch": {
-      "message": "本账号各端内容钥指纹不一致",
+      "message": "Content key fingerprints do not match across clients on this account",
       "retryable": true
     },
     "internal": {
-      "message": "内部错误",
+      "message": "Internal error",
       "retryable": true
     },
     "server_error": {
-      "message": "服务端出错",
+      "message": "Server error",
       "retryable": true
     }
   },
@@ -379,15 +379,15 @@ export { PROTOCOL };
 
 export const EXT_VERSION = "4.0.0";
 
-/** 本扩展声明的能力（protocol/v4.json 的 caps 键）。
- *  dialog.observe：O1 观察帧已真实生产（dialog_open/close、ext_status、ext_notify）才声明；
- *  dialog.respond：O2 接管应答已落地（beginDialog/noteDialogAnswer，定版说明第一部分 §2）才声明。 */
+/** Capabilities declared by this extension (keys of protocol/v4.json caps).
+ *  dialog.observe: declared only because O1 observation frames (dialog_open/close, ext_status, ext_notify) are live;
+ *  dialog.respond: declared only because O2 takeover (beginDialog/noteDialogAnswer) is implemented. */
 export const CLIENT_CAPS = ["err.v4", "msg.cid", "device.token", "room.label", "sync.v3", "dialog.observe", "dialog.respond", "usage.activity.v1", "crypto.content", "crypto.dialog"];
 
-/** 远程命令/注入的失败：code 取自协议错误码表，不认识的一律记 internal */
+/** Failure of a remote command or injection: code comes from PROTOCOL.errors (unknown codes become internal). */
 export class RemoteError extends Error {
   code: string;
-  /** 已经通过 remote_message_failed 报给观众了，调用方别再报一次 */
+  /** Already reported to viewers via remote_message_failed; callers must not report again. */
   reported = false;
   constructor(code: string, message?: string) {
     const known = Object.prototype.hasOwnProperty.call(PROTOCOL.errors, code);
@@ -401,15 +401,14 @@ export function remoteErrorCode(e: any): string {
   return code && Object.prototype.hasOwnProperty.call(PROTOCOL.errors, code) ? code : "internal";
 }
 
-/** 网页生成的消息 id：不合法就当没有，退回按文本对号 */
+/** Client-generated message id: treat invalid IDs as absent and fall back to text matching. */
 export function validCid(v: any): string | undefined {
   return typeof v === "string" && v.length <= PROTOCOL.limits.cidMax && /^[A-Za-z0-9_-]+$/.test(v) ? v : undefined;
 }
 
-/** local 通道鉴权帧：有设备令牌就带上（v4 relay 按设备鉴权）；共享 token 照带，旧 relay 只认它。
- * 钥模式（keyAuth 非空，加密阶段 1 §3.3）：caps 追加 crypto.auth、带 deviceId/keyFp/clientNonce，
- * 按协议 §7 **不带 deviceToken**（带 keyFp 即走挑战路）；共享 token 字段口径不变。
- * keyAuth 为空时产出与旧版逐字节一致——无钥环境零变化。 */
+/** Build the local channel auth frame: includes deviceToken when paired; still includes shared token for older relays.
+ *  In key mode (keyAuth non-null, Phase 1 §3.3): adds crypto.auth cap and deviceId/keyFp/clientNonce,
+ *  omitting deviceToken (presence of keyFp selects challenge-signature auth). Unchanged when keyAuth is null. */
 export function authFrame(env: any = process.env, platform: string = process.platform, keyAuth: any = null) {
   const frame: any = {
     type: "auth",
@@ -434,27 +433,26 @@ export function authFrame(env: any = process.env, platform: string = process.pla
   return frame;
 }
 
-/** 清单单帧最多这么多条（按 updatedAt 倒序）；回合结束上报至少间隔这么久 */
+/** Max manifest entries per frame (sorted by updatedAt desc), and minimum interval between turn-end manifest pushes. */
 export const MAX_MANIFEST_BATCH = 200;
 
-/** 清单里的 firstMessage 只留预览。SessionManager.list 给的是首条用户消息全文，不能整段写进帧。 */
+/** Preview cap for firstMessage in manifest rows (SessionManager.list returns full text). */
 export const FIRST_MESSAGE_MAX = 200;
 
 export const MANIFEST_THROTTLE_MS = 60000;
 
 export const MANIFEST_COALESCE_MS = 40;
 
-/** 当前持有连接的 Bridge 登记在 globalThis 上：会话替换后 pi 可能重新求值本模块，
- *  模块级变量会被重置，旧 Bridge 的 socket 就再也关不掉（每次换会话泄漏一条连接）。 */
+/** Store the active Bridge on globalThis so module re-evaluation after session switch does not leak sockets. */
 export const BRIDGE_KEY = Symbol.for("pi-remote-sync.bridge");
 
 const SESSION_OPS = new Set(["new_session", "switch_session", "fork", "navigate_tree", "clone"]);
 
 export const NAME_SCAN_FILES = 20;
 
- // resolveSession 名字回退最多扫这么多个最近会话（限额读，防同步读爆 TUI）
-/** 可丢弃的事件（流式 delta / 工具中间输出）：背压时可以丢，message_end / tool_execution_end 会给权威全量。
- *  反过来判定：**其余一律关键**（收尾/元数据/错误丢一个，远端就永久缺状态）。 */
+// Maximum recent session files scanned by resolveSession name fallback (bounded read to protect TUI responsiveness).
+/** Droppable events (streaming deltas / partial tool output): safe to drop under backpressure because message_end /
+ *  tool_execution_end deliver authoritative state. Everything else is essential. */
 export const DROPPABLE_FORWARD = new Set(["message_update", "tool_execution_update", "bash_execution_update", "provider_stream_event"]);
 
 /** Event types that carry body content (Phase 3): when the relay rejects
@@ -483,8 +481,8 @@ export const BODY_EVENT_TYPES = new Set([
   "shell_output",
 ]);
 
-/** 只读命令：不进串行队列，立即执行（读不会和 set_model/compact 交错出问题；排在一条 30s 的 bash 后面才是问题）。
- *  abort / abort_bash 以及交互式 PTY 终端 I/O（shell_*）同样必须插队——否则终端会被 compact/bash/regenerate 锁死。 */
+/** Read-only commands: bypass the serial queue and execute immediately (so reads do not stall behind a 30s bash command).
+ *  abort / abort_bash and interactive PTY terminal I/O (shell_*) must also bypass so compact/bash/regenerate cannot lock the terminal. */
 export const IMMEDIATE_COMMANDS = new Set([
   "get_state", "get_messages", "get_entries", "get_all_tools", "get_available_models", "get_models",
   "get_available_thinking_levels", "get_thinking_levels", "get_provider_auth", "get_models_config", "fetch_provider_models", "get_settings", "get_active_tools",
@@ -498,105 +496,95 @@ export const IMMEDIATE_COMMANDS = new Set([
   "abort", "abort_bash",
 ]);
 
-/** 单帧上限：relay local 通道 16MB，超限会被顶下线 → 重连 → 再推 → 再被踢。留 4MB 余量 */
+/** Per-frame cap: relay local channel limit is 16 MB; leave 4 MB headroom to avoid disconnect loops. */
 export const FRAME_MAX_BYTES = 12 * 1024 * 1024;
 
-/** 流式草稿（text/thinking delta）在扩展内合并时的字符上限。message_end 会补权威全文，
- *  这里只防单条超大 delta / 合并窗口迟迟不触发时把进程内存撑爆。 */
+/** In-extension coalescing char cap for streaming text/thinking deltas (message_end carries authoritative text). */
 export const STREAM_DELTA_MAX_CHARS = 256 * 1024;
 
-/** 图片降级阈值：base64 > 128KB 换成结构化占位 {type:"image", mimeType, data:"", omitted:true, omittedBytes} */
+/** Image omission threshold: base64 > 128 KB becomes {type:"image", mimeType, data:"", omitted:true, omittedBytes}. */
 export const IMAGE_MAX_CHARS = 128 * 1024;
 
-/** get_image 单帧回图上限：base64 字符数。超过就退化为压缩占位（compressed:true、data:""），
- *  不把原图硬塞过单帧上限。留 4MB 给 JSON 外壳和其它字段。 */
+/** Single-frame cap for get_image base64 chars; larger images degrade to a compressed placeholder. Leaves 4 MB for JSON framing. */
 export const IMAGE_RETURN_MAX_CHARS = FRAME_MAX_BYTES - 4 * 1024 * 1024;
 
-/** 事件投影：非消息类事件里单个字段序列化超过它就换成摘要（turn_end.context 之类 O(会话) 的载荷） */
+/** Event projection: non-message top-level fields serialized above this size are summarized (e.g. turn_end.context). */
 export const HEAVY_FIELD_CHARS = 16 * 1024;
 
-/** 工具中间输出（partialResult 是累积全量）只转尾部这么多字符，权威全量在 tool_execution_end */
+/** Cumulative partial tool output forwards only this trailing slice; full output arrives in tool_execution_end. */
 export const PARTIAL_TAIL_CHARS = 32 * 1024;
 
-/** 流式 delta 合并窗口 / 工具中间输出合并窗口 */
+/** Coalescing windows for streaming deltas and partial tool updates. */
 export const DELTA_COALESCE_MS = 25;
 
 export const TOOL_UPDATE_COALESCE_MS = 120;
 
 /**
- * 转发给远端的 pi 事件全表 —— 契约：**本地终端出现什么，服务器就同时收到什么**（1:1，不聚合、不延迟）。
+ * Full list of pi events forwarded to the remote relay (contract: mirror local terminal 1:1 without dropping events).
  *
- * 清单来源 = pi 官方文档的权威事件集合，不是自制筛选：
- *   - docs/json.md 的七张事件表（Agent and turn / Message / Tool execution / Queue and state /
- *     Compaction / Retry / RPC-only）——JSON 与 RPC 两种模式共用的官方 wire 事件集
- *   - docs/extensions.md 生命周期补充：before_agent_start、agent_before_settle、provider_stream_event、
- *     context、context_with_system、user_bash、cache_warming_decision、mcp_servers_change、tool_call、tool_result
- * 早期版本用自制白名单（23 条）：漏登记的事件远端永远看不到，违背“完整镜像”契约，已废止。
+ * Sources:
+ *   - Seven official event tables in docs/json.md (Agent and turn / Message / Tool execution / Queue and state /
+ *     Compaction / Retry / RPC-only)
+ *   - Lifecycle additions in docs/extensions.md: before_agent_start, agent_before_settle, provider_stream_event,
+ *     context, context_with_system, user_bash, cache_warming_decision, mcp_servers_change, tool_call, tool_result
  *
- * 纪律：事件**一个不少、顺序不变**，但载荷做投影（projectEvent）：
- *   - message_update 剥掉 partial（与 pi 自己的 JSON/RPC wire 输出一致，json.md §Reconstruct streaming messages）；
- *     连续同类 delta 在 25ms 窗口内拼接成一帧（累加还原结果逐字相同，帧数降一个量级）
- *   - turn_end / agent_before_settle 的 context、context / context_with_system 的 messages、
- *     before_agent_start 的 systemPrompt 都是 O(会话) 的载荷（实测 19 条消息的会话每轮 >150KB），
- *     换成计数摘要；要全量走 get_projection / get_system_prompt 命令
- *   - tool_execution_update 的 partialResult 是累积全量：按 toolCallId 合并（120ms）且只转尾部
- *   - 所有图片 > 128KB 换成结构化占位；system 消息只转元数据
- *   - provider_stream_event 默认不转（UI 不消费，PI_REMOTE_FORWARD_RAW=1 打开）
- * 保护是 send() 的背压：socket 积压超 4MB 才丢可丢帧（流式 delta / 工具中间输出）；
- * 关键帧（快照/状态/回包）也不无限硬塞，积压 + 本帧超过 16MB 就断开重连。
- * 观察型 handler 返回 undefined 即直通——pi 官方示例 debug-provider.ts 就是这个用法。
+ * Discipline: forward every event in order with payload projection (projectEvent):
+ *   - message_update strips partial (matches official JSON/RPC wire output) and coalesces adjacent deltas over 25ms
+ *   - Heavy O(session) fields (turn_end.context, context.messages, before_agent_start.systemPrompt) become summaries;
+ *     use get_projection / get_system_prompt for full payloads
+ *   - tool_execution_update partialResult coalesces by toolCallId (120ms) and keeps only the tail
+ *   - Images > 128 KB become placeholders; system messages send metadata only
+ *   - provider_stream_event is skipped unless PI_REMOTE_FORWARD_RAW=1
+ * Backpressure protection in send(): drop droppable frames past 4 MB buffered; disconnect/reconnect past 16 MB total.
+ * Observational handlers return undefined to pass through cleanly.
  */
 export const FORWARD_EVENTS = [
-  // —— 运行周期（json.md §Agent and turn events；extensions.md 补 before_agent_start / agent_before_settle）——
+  // -- Agent and turn lifecycle (docs/json.md + docs/extensions.md) --
   "before_agent_start",
   "agent_start", "agent_end", "agent_before_settle", "agent_settled",
   "turn_start", "turn_end",
-  // —— 消息（json.md §Message events；message_update 是 delta，message_end 是权威完整体）——
+  // -- Messages (message_update is delta, message_end is authoritative) --
   "message_start", "message_update", "message_end",
-  // —— 工具（json.md §Tool execution events + extensions.md 的 tool_call / tool_result 钩子）——
+  // -- Tools (execution events + tool_call / tool_result hooks) --
   "tool_execution_start", "tool_execution_update", "tool_execution_end",
   "tool_call", "tool_result",
-  // —— provider 原始流 / 提示词与上下文变换（extensions.md；只读转发，返回 undefined 不影响本机行为）——
+  // -- Provider raw stream / prompt and context transforms (read-only passthrough) --
   "provider_stream_event",
   "context", "context_with_system",
   "user_bash",
   "cache_warming_decision",
-  // input 不在此列：它能改写用户要发的正文。原始 input（含图片）不上线，文件末尾单独注册。
-  // —— 队列/状态（json.md §Queue and state events + extensions.md）——
+  // `input` is excluded here because it can mutate user text; raw input (with images) is handled separately.
+  // -- Queue and state --
   "queue_update", "entry_appended", "session_info_changed", "thinking_level_changed",
   "mcp_servers_change",
-  // —— 压缩（json.md §Compaction events；threshold/overflow 自动压缩也在内）——
+  // -- Compaction (including threshold/overflow auto-compaction) --
   "compaction_start", "compaction_end",
   "summarization_retry_scheduled", "summarization_retry_attempt_start", "summarization_retry_finished",
-  // —— 重试（json.md §Retry events）——
+  // -- Retries --
   "auto_retry_start", "auto_retry_end",
-  // —— RPC/扩展级（json.md §RPC-only events + extensions.md）——
+  // -- RPC / extension-level --
   "bash_execution_update", "extension_error",
-  // —— 通知型钩子（extensions.md）：pi 对模型切换/分支跳转**没有对应 wire 事件**，
-  //  只读透传补上对称（handler 返回 undefined 无副作用，[探针 probe11] 实测）——
+  // -- Notification hooks (pi emits no wire event for model switches or tree jumps; read-only passthrough) --
   "model_select", "session_tree", "session_compact_failed",
-  // pi 1.0.2：compaction_start / compaction_end 只进会话总线。扩展运行时实际收到的是这两条，
-  // forward 里翻译成网页已在听的那两帧。处理函数返回 undefined，不取消压缩、不替换摘要。
+  // pi 1.0.2: compaction_start / compaction_end stay on the session bus; extension runtime receives these two
+  // and translates them to the frames the web UI listens for (returning undefined preserves compaction behavior).
   "session_before_compact", "session_compact",
-  // —— 其余通知型钩子（[运行时代码] 实证存在）——
-  //  thinking_level_select：与 wire thinking_level_changed 同帧双发，多带 previousLevel
+  // -- Additional notification hooks --
+  // thinking_level_select: fires alongside thinking_level_changed with previousLevel
   "thinking_level_select",
-  //  ui_prompt_start/end：镜像 UI 唯一可观测的跨扩展面（任意扩展开 dialog 时 emit；
-  //  只转 kind/title，无内容无响应权——白名单投影在 _forwardNow）
+  // ui_prompt_start/end: observable cross-extension signal when any extension opens a dialog (kind/title only)
   "ui_prompt_start", "ui_prompt_end",
-  //  after_provider_response：provider 健康/限流诊断；headers 白名单投影（防 API key 外泄）
+  // after_provider_response: provider health/rate-limit diagnostics with allowlisted headers
   "after_provider_response",
 ];
 
 /**
- * 本地生命周期事件：只供扩展自身维护房间（绑房/收尾/项目信任判定），**不转发**——
- * 载荷是活的 ctx / 配置对象，且房间状态本就由扩展自己管理。注册见文件末尾的专用处理器。
+ * Local lifecycle events handled only by the extension (never forwarded; payloads hold live ctx/config objects).
  */
 export const INTERNAL_EVENTS = new Set(["session_start", "session_shutdown", "project_trust"]);
 
 /**
- * pi 官方 RPC 命令别名（docs/rpc-commands.md）：旧名 → 官方名。
- * 远端命令面与 pi 官方 RPC 命令面对齐（v2.5）；旧名保留为别名，前端可平滑迁移。
+ * Official pi RPC command aliases (docs/rpc-commands.md): legacy name -> official name.
  */
 export const RPC_ALIAS: Record<string, string> = {
   get_models: "get_available_models",
@@ -604,21 +592,19 @@ export const RPC_ALIAS: Record<string, string> = {
 };
 
 /**
- * pi 官方 RPC 有、但进程内扩展接口没有对应能力的命令：**明确报不支持**。
- * 不自作聪明替 pi 实现：cycle_* 的循环逻辑在 AgentSession（RPC server 只是转发调用它），
- * settings 的实时 setter / 清队列同样只在 RPC server 侧——扩展面确实没有实时接口。
- * 设置文件本身另由 settings_set 白名单写入（additive，重启后生效），不改变这些命令的“不支持热更新”结论。
+ * Official pi RPC commands with no in-process extension equivalent: explicitly report unsupported.
+ * settings_set provides allowlisted writes to settings.json (effective after restart/reload) without hot-reloading.
  */
 export const RPC_UNSUPPORTED: Record<string, string> = {
-  clear_queue: "pi 未提供清空 steer/followUp 队列的进程内接口（队列内容可从 queue_update 事件读）",
-  cycle_model: "进程内扩展面无 cycleModel（循环逻辑在 AgentSession，RPC server 只是转发）；请用 get_available_models.available + set_model 自循环",
-  cycle_thinking_level: "进程内扩展面无 cycleThinkingLevel（同上）；请用 get_available_thinking_levels + set_thinking_level 自循环",
-  set_steering_mode: "进程内扩展面没有实时 setter；可改用 settings_set 写 steeringMode（重启/重载后生效）",
-  set_follow_up_mode: "进程内扩展面没有实时 setter；可改用 settings_set 写 followUpMode（重启/重载后生效）",
-  set_auto_compaction: "进程内扩展面没有 setter；可改用 settings_set 写 compaction.enabled（重启/重载后生效）",
-  set_auto_retry: "自动重试开关是 pi 设置项，扩展面无 setter；settings_set 当前未开放 retry.enabled",
-  abort_retry: "扩展面无中断重试的接口",
-  export_html: "扩展面无 HTML 导出接口（RPC 模式专有）",
+  clear_queue: "pi provides no in-process API to clear the steer/followUp queues (read queue contents from queue_update events)",
+  cycle_model: "No cycleModel API in the in-process extension surface (logic lives in AgentSession); cycle using get_available_models.available + set_model",
+  cycle_thinking_level: "No cycleThinkingLevel API in the in-process extension surface; cycle using get_available_thinking_levels + set_thinking_level",
+  set_steering_mode: "No live setter in the in-process extension surface; use settings_set to write steeringMode (takes effect after restart/reload)",
+  set_follow_up_mode: "No live setter in the in-process extension surface; use settings_set to write followUpMode (takes effect after restart/reload)",
+  set_auto_compaction: "No setter in the in-process extension surface; use settings_set to write compaction.enabled (takes effect after restart/reload)",
+  set_auto_retry: "Auto-retry is a pi setting with no extension setter; settings_set does not currently expose retry.enabled",
+  abort_retry: "No API in the extension surface to abort a retry",
+  export_html: "No HTML export API in the extension surface (RPC mode only)",
 };
 
 export const BUSY_ON = new Set(["agent_start", "turn_start", "message_start"]);
@@ -627,9 +613,9 @@ export const RECONNECT_MIN = 1000;
 
 export const RECONNECT_MAX = 20000;
 
-/** 合盖睡眠、换 Wi‑Fi 后 socket 成了半开连接：relay 早判离线了，这边却不会收到任何 close。
- *  全局 WebSocket 没有 ping API，只能自己看：定时器晚到 WAKE_GAP_MS 以上 = 机器刚睡醒，直接重连；
- *  空闲 IDLE_PROBE_MS 没收到 relay 任何帧就发一次 sync，PROBE_DEAD_MS 内还没动静 = 连接已死。 */
+/** Sleep/wake or Wi-Fi changes can leave a half-open socket without emitting close (global WebSocket lacks ping):
+ *  reconnect immediately if a timer arrives > WAKE_GAP_MS late; send sync after IDLE_PROBE_MS idle and treat
+ *  silence for PROBE_DEAD_MS as a dead connection. */
 export const LIVENESS_TICK_MS = 10000;
 
 export const WAKE_GAP_MS = 30000;
@@ -638,11 +624,10 @@ export const IDLE_PROBE_MS = 60000;
 
 export const PROBE_DEAD_MS = 20000;
 
-/** 连上后等 auth_result 的截止：relay 假死或中间网络黑洞时，连接会停在「已建立、永不回包」，
- *  而探活要求已鉴权，未鉴权连接永远够不到——没有截止就会在这条死连接上永久挂住。 */
+/** Deadline waiting for auth_result after connect so hung relays/blackholes do not stall unauthenticated sockets forever. */
 export const AUTH_RESULT_TIMEOUT_MS = 15000;
 
-/** 设备平台标识（room_register.platform，与 attach 的 device_register 一致）：win32→windows、darwin→macos，其余照 Node 的叫法 */
+/** Device platform identifier (room_register.platform, matching attach device_register): win32->windows, darwin->macos. */
 export function platformId(platform: string = process.platform): string {
   if (platform === "win32") return "windows";
   if (platform === "darwin") return "macos";
@@ -650,8 +635,8 @@ export function platformId(platform: string = process.platform): string {
 }
 
 // ================ [source: extension/src/diag.ts] ================
-/** 日志写文件，不写 stdout：TUI 模式下 console.log 会打花界面，rpc/json 模式下 stdout 是协议通道，
- *  混进一行日志客户端就解析失败。PI_REMOTE_DEBUG=1 时另抄一份到 stderr。 */
+/** Write logs to a file instead of stdout: console.log corrupts the TUI, and stdout is the protocol channel in rpc/json mode
+ *  where a stray log line breaks client parsing. Also mirrors to stderr when PI_REMOTE_DEBUG=1. */
 export const LOG_FILE = process.env.PI_REMOTE_LOG || path.join(os.homedir(), ".pi", "agent", "pi-remote-sync.log");
 
 export const LOG_ROTATE_BYTES = 5 * 1024 * 1024;
@@ -660,47 +645,46 @@ export const LOG_CHECK_EVERY = 200;
 
 let logCalls = 0;
 
-/* ---------------- 诊断（get_host_diag）：最近错误环 + 日志尾部脱敏 ---------------- */
-/** get_host_diag 最多回多少条最近错误；只留内存，不落盘 */
+/* ---------------- Diagnostics (get_host_diag): recent error ring + redacted log tail ---------------- */
+/** Maximum recent errors returned by get_host_diag; kept in memory only, never written to disk. */
 export const DIAG_ERROR_MAX = 20;
 
-/** get_host_diag.logTail 最多回多少行；只读扩展自己的日志（含轮转出的 .old） */
+/** Maximum lines returned by get_host_diag.logTail; reads only this extension's log (including rotated .old). */
 export const LOG_TAIL_LINES = 100;
 
-/** 从日志尾部最多读这么多字节再按行切，避免大日志整文件读进内存 */
+/** Read at most this many bytes from the end of the log before splitting lines, avoiding loading large logs into memory. */
 const LOG_TAIL_MAX_BYTES = 256 * 1024;
 
-/** 最近错误环形缓冲（进程内）。日志出错点与命令失败回包都会写这里。 */
+/** In-process ring buffer of recent errors, fed by error log entries and failed command results. */
 export const diagRecentErrors: Array<{ at: number; message: string; code?: string }> = [];
 
 /**
- * 日志文本脱敏：只给 get_host_diag 用。绝不把 relay token / 设备令牌 / Admin token
- * 原样带回网页；JSON/命令行里的 key=value 与 Bearer/JWT/sk- 形态也一并打码。
- * 宁可多打码，不可漏 token。
+ * Redact log text for get_host_diag. Never expose relay/device/admin tokens to the web UI;
+ * also masks key=value pairs and Bearer/JWT/sk- patterns. Prefer over-redacting over leaking secrets.
  */
 export function redactDiagText(input: any): string {
   let s = String(input == null ? "" : input);
-  // 当前进程拿到的真实密钥值先整段替换（最长优先，避免短 token 是长 token 的前缀时漏尾巴）
+  // Replace live secret env values first (longest first so shorter prefixes do not leave tails behind).
   const secrets = [process.env.PI_REMOTE_TOKEN, process.env.PI_REMOTE_DEVICE_TOKEN, process.env.PI_REMOTE_ADMIN_TOKEN]
     .map((v) => String(v || ""))
     .filter((v) => v.length >= 4)
     .sort((a, b) => b.length - a.length);
   for (const secret of secrets) s = s.split(secret).join("***");
-  // key=value / key: value / JSON 字段：token/secret/password/apiKey/authorization 等
+  // key=value / key: value / JSON fields: token/secret/password/apiKey/authorization, etc.
   s = s.replace(
     /\b(token|secret|password|passwd|api[_-]?key|api[_-]?secret|authorization|auth[_-]?token|device[_-]?token|local[_-]?token|admin[_-]?token|relay[_-]?token|viewer[_-]?token|refresh[_-]?token|access[_-]?token)\b(\s*["']?\s*[:=]\s*["']?)([^\s"',;&]+)/gi,
     "$1$2***",
   );
-  // URL 查询串里的 token
+  // Tokens in URL query strings.
   s = s.replace(/([?&](?:token|access[_-]?token|device[_-]?token)=)[^&\s#]+/gi, "$1***");
-  // HTTP Authorization / 常见供应商密钥
+  // HTTP Authorization headers and common provider API keys.
   s = s.replace(/(\bBearer\s+)[A-Za-z0-9._~+/=-]{6,}/gi, "$1***");
   s = s.replace(/\beyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{4,}\b/g, "***");
   s = s.replace(/\bsk-[A-Za-z0-9_-]{8,}\b/g, "***");
   return s;
 }
 
-/** 记一条诊断错误。message 先脱敏再截断；code 可选（命令失败时带协议码）。 */
+/** Record a diagnostic error (redacted, then truncated); code is optional (protocol code for command failures). */
 export function recordDiagError(message: any, code?: string): void {
   try {
     const text = redactDiagText(message).slice(0, 500);
@@ -712,14 +696,14 @@ export function recordDiagError(message: any, code?: string): void {
   } catch {}
 }
 
-/** 既有日志点接入：含失败/异常/超时的日志自动进最近错误环。
- *  只做分类，不改变日志格式；真正的命令失败由 sendResult 带 code 单独记一条。 */
-const DIAG_ERROR_RE = /(?:失败|异常|错误|超时|拒绝|越权|越界|崩溃|不可用|error|fail(?:ed|ure)?|exception|denied|refused)/i;
+/** Automatically capture logs indicating failures/errors/timeouts into the recent error ring.
+ *  Classification only; command failures record their protocol code via sendResult separately. */
+const DIAG_ERROR_RE = /(?:error|fail(?:ed|ure)?|exception|timeout|timed?\s*out|denied|refused|forbidden|unauthorized|out\s+of\s+bounds|crash(?:ed)?|unavailable)/i;
 
 export function log(...args: any[]) {
   try {
     const text = args.map((a) => (typeof a === "string" ? a : a instanceof Error ? a.message : JSON.stringify(a))).join(" ");
-    // 诊断环必须写在 append 之前：日志文件写失败（磁盘满/权限）也要能被告知
+    // Record into the diagnostic ring before appending so disk/permission write errors are still observable.
     if (DIAG_ERROR_RE.test(text)) {
       let code: string | undefined;
       for (const a of args) {
@@ -732,7 +716,7 @@ export function log(...args: any[]) {
     }
     const line = `${new Date().toISOString()} [pi-remote] ${text}\n`;
     if (process.env.PI_REMOTE_DEBUG === "1") process.stderr.write(line);
-    // 每 200 行查一次体积（不是每个进程只查一次）：超过 5MB 轮转成 .old，避免无限增长
+    // Check file size every 200 lines and rotate to .old past 5 MB to prevent unbounded growth.
     if (++logCalls % LOG_CHECK_EVERY === 0) {
       try {
         if (fs.statSync(LOG_FILE).size > LOG_ROTATE_BYTES) fs.renameSync(LOG_FILE, LOG_FILE + ".old");
@@ -742,7 +726,7 @@ export function log(...args: any[]) {
   } catch {}
 }
 
-/** 只读扩展自己的日志：默认 LOG_FILE，调用方可传 .old；任何异常都回空数组。 */
+/** Read only this extension's own log (defaults to LOG_FILE; callers may pass .old). Returns [] on any error. */
 function tailLogFile(file: string, limit: number): string[] {
   try {
     const st = fs.statSync(file);
@@ -764,7 +748,7 @@ function tailLogFile(file: string, limit: number): string[] {
       try { fs.closeSync(fd); } catch {}
     }
     let text = buf.toString("utf8");
-    // 从文件中段开始时第一行可能被截断：丢掉这半行，只回完整行
+    // When reading from mid-file, drop the potentially truncated first partial line.
     if (start > 0) {
       const nl = text.indexOf("\n");
       text = nl >= 0 ? text.slice(nl + 1) : "";
@@ -777,7 +761,7 @@ function tailLogFile(file: string, limit: number): string[] {
   }
 }
 
-/** 日志尾部：当前日志不足 limit 行时，从 .old 尾部补足；合计最多 limit 行。 */
+/** Log tail: fills remaining lines from .old if the current log has fewer than limit lines. */
 export function readLogTail(file: string = LOG_FILE, limit: number = LOG_TAIL_LINES): string[] {
   const cap = Math.max(0, Math.min(1000, Number(limit) || 0));
   if (!cap) return [];
@@ -787,7 +771,7 @@ export function readLogTail(file: string = LOG_FILE, limit: number = LOG_TAIL_LI
   return older.concat(current).slice(-cap);
 }
 
-/** Windows 与 macOS（APFS 默认）路径不分大小写：pi 给 D:\Users\...，调用方可能传 d:\users\...；Linux 区分 */
+/** Windows and macOS (default APFS) paths are case-insensitive; Linux is case-sensitive. */
 export function caseInsensitivePaths(platform: string = process.platform): boolean {
   return platform === "win32" || platform === "darwin";
 }
@@ -803,7 +787,7 @@ function pathApiFor(platform: string = process.platform): any {
   return platform === "win32" ? path.win32 : path.posix;
 }
 
-/** 绝对路径；本机 POSIX 上再解开符号链接（pi 的 cwd 来自 getcwd()，macOS 的 /tmp 是 /private/tmp） */
+/** Resolve absolute path; on local POSIX also resolve symlinks (pi gets cwd from getcwd(), and /tmp on macOS is /private/tmp). */
 export function realDir(p: any, platform: string = process.platform): string {
   let resolved = pathApiFor(platform).resolve(String(p));
   if (platform === process.platform && platform !== "win32") {
@@ -820,9 +804,9 @@ export function samePath(a: any, b: any, platform: string = process.platform): b
 }
 
 /**
- * 上报给 relay 的 cwd 写法（房间注册与会话清单行；与 relay/devices.js 的 canonicalCwd 同一规则）：
- * Windows 上盘符 / UNC 开头的路径统一反斜杠、盘符大写、去尾分隔符（盘根留 "D:\"）；macOS / Linux 只去尾部 "/"。
- * 只改写法、不解析目录。
+ * Canonical cwd format reported to the relay (room registration and manifest rows; matches relay/devices.js canonicalCwd):
+ * Windows drive/UNC paths use backslashes, uppercase drive letters, and no trailing separators (drive root keeps "D:\");
+ * macOS/Linux only trim trailing "/". Formatting only, no filesystem resolution.
  */
 export function canonicalCwd(p: any, platform: string = process.platform): string {
   const text = p == null ? "" : String(p);
@@ -834,7 +818,7 @@ export function canonicalCwd(p: any, platform: string = process.platform): strin
   return text.replace(/\/+$/, "") || "/";
 }
 
-/** PATH 里第一个可执行的 trash 的完整路径（Windows 也找 trash.exe / trash.cmd / trash.bat）；没有返回 ""。 */
+/** Full path to the first executable `trash` in PATH (also checks trash.exe / trash.cmd / trash.bat on Windows); returns "" if missing. */
 function findTrashCommand(platform: string = process.platform, environ: any = process.env): string {
   const raw = String((environ && (environ.PATH || environ.Path || environ.path)) || "");
   if (!raw) return "";
@@ -855,7 +839,7 @@ function findTrashCommand(platform: string = process.platform, environ: any = pr
   return "";
 }
 
-/** 与 deploy/attach.cjs 同逻辑：Windows 的 trash.cmd 批处理 shim 必须经 cmd.exe，目标走环境变量避免 % 展开。 */
+/** Same logic as deploy/attach.cjs: Windows trash.cmd shims must run through cmd.exe with the target in an env var to avoid % expansion. */
 export function hasTrashCommand(platform: string = process.platform, environ: any = process.env): boolean {
   return findTrashCommand(platform, environ) !== "";
 }
@@ -872,8 +856,8 @@ function runTrash(trash: string, target: string, platform: string, environ: any)
 }
 
 /**
- * 和 pi 删除会话文件一样的动作（P9 §4.2；deploy/attach.cjs 里有一份同逻辑的）：
- * 有 trash 就先移进废纸篓（文件名以 - 开头时按 pi 的写法补 --），失败或已经不在了再 unlink。
+ * Delete a session file the same way pi does (P9 §4.2; mirrored in deploy/attach.cjs):
+ * try `trash` first (prefixing `--` when the filename starts with `-`), then fall back to unlink.
  */
 export function deleteLikePi(
   file: string,
@@ -898,12 +882,12 @@ export function deleteLikePi(
     const code = e && e.code;
     return {
       ok: false,
-      error: code === "EACCES" || code === "EPERM" ? "没有权限删除这个文件" : "删除失败：" + (e && e.message ? e.message : e),
+      error: code === "EACCES" || code === "EPERM" ? "You don't have permission to delete this file" : "Delete failed: " + (e && e.message ? e.message : e),
     };
   }
 }
 
-/** 设备身份。account 缺省 admin；deviceId 为空时 room_register 不带该字段（服务端归未登记）。 */
+/** Device identity. account defaults to "admin"; when deviceId is empty, room_register omits it (server treats as unregistered). */
 export function deviceIdentity(env: any = process.env, platform: string = process.platform) {
   const accountId = String((env && env.PI_REMOTE_ACCOUNT) || "admin").trim() || "admin";
   const deviceId = String((env && env.PI_REMOTE_DEVICE_ID) || "").trim();
@@ -919,10 +903,11 @@ export function attachStatePath(env: any = process.env) {
 }
 
 /**
- * 窗口是否允许连接。raw 为状态文件正文；null/空 = 文件不存在。
- * PI_REMOTE_ALWAYS_ONLINE=1 时直接放行。无 expiresAt 时视为长期有效；若显式写了 expiresAt 且已过期，或 JSON 损坏、deviceId 与 .env 不一致都关闭。
+ * Whether the attach window allows connecting. raw is the state file contents; null/empty means missing.
+ * Always allowed when PI_REMOTE_ALWAYS_ONLINE=1. Valid indefinitely if expiresAt is absent;
+ * denied if expiresAt is expired, JSON is invalid, or deviceId does not match .env.
  */
-/** 进程是否还活着：signal 0 只探测不发信号。EPERM = 存在但无权限，也算活着。 */
+/** Whether a process is alive: signal 0 probes without sending a signal; EPERM means it exists without permission. */
 export function pidAlive(pid: number): boolean {
   if (!Number.isInteger(pid) || pid <= 0) return false;
   try {
@@ -952,8 +937,8 @@ export function evaluateAttachWindow(raw: any, env: any, now: number, alive: (pi
   const want = String(environ.PI_REMOTE_DEVICE_ID || "").trim();
   const got = String(state.deviceId || "").trim();
   if (!want || got !== want) return { ok: false, reason: "device" };
-  // 窗口进程被强杀（任务管理器结束、断电）时来不及删状态文件：pid 已不存在就按窗口已关处理，
-  // 不能一直放行到 expiresAt。没有 pid 字段的旧状态文件保持原行为。
+  // If the attach window process was force-killed (Task Manager / power loss) without deleting the state file,
+  // treat the window as closed once pid is gone instead of staying open until expiresAt. Legacy files without pid keep old behavior.
   if (state.pid != null && state.pid !== "" && !alive(Number(state.pid))) return { ok: false, reason: "dead" };
   return { ok: true, reason: "open", state };
 }
@@ -980,9 +965,9 @@ export function attachWindowOpen(file: string, env: any, now: number) {
 }
 
 /**
- * get_host_diag 的 attach 段：沿用 evaluateAttachWindow 的同一套窗口判定，
- * 但即使窗口已过期/设备不符也把文件里可读的 expiresAt / deviceId 带上，方便诊断。
- * 只读连接窗口自己的状态文件，不碰 cwd 之外的其它文件。
+ * attach section for get_host_diag: uses the same evaluateAttachWindow logic,
+ * but includes readable expiresAt / deviceId even when expired or mismatched to aid diagnostics.
+ * Reads only the attach state file itself.
  */
 export function attachDiagState(env: any = process.env, now: number = Date.now()) {
   const file = attachStatePath(env);
@@ -1004,8 +989,8 @@ export function attachDiagState(env: any = process.env, now: number = Date.now()
   return out;
 }
 
-/* ---------------- get_file：当前会话 cwd 内的只读文件 ---------------- */
-/** 单个文件上限 5MB：文本可截断，图片不截断（截断的 base64 不是有效图片）。 */
+/* ---------------- get_file: read-only files inside the current session cwd ---------------- */
+/** Per-file cap 5 MB: text may be truncated, images are not (truncated base64 is invalid). */
 export const FILE_MAX_BYTES = 5 * 1024 * 1024;
 
 const FILE_IMAGE_MIME: Record<string, string> = {
@@ -1041,7 +1026,7 @@ const FILE_SUFFIX_MAX_DEPTH = 6;
 const FILE_SUFFIX_MAX_ENTRIES = 2500;
 const FILE_SUFFIX_MAX_MS = 60;
 
-/** 按扩展名分类：png/jpeg/gif/webp 走 base64，其余按 UTF-8 文本读（未知扩展再按内容嗅探二进制）。 */
+/** Classify by extension: png/jpeg/gif/webp as base64, others as UTF-8 text (unknown extensions are sniffed for binary). */
 export function mimeForFile(name: any): { kind: "image" | "text"; mimeType: string } {
   const base = String(name || "");
   const dot = base.lastIndexOf(".");
@@ -1051,22 +1036,23 @@ export function mimeForFile(name: any): { kind: "image" | "text"; mimeType: stri
   return { kind: "text", mimeType: "text/plain" };
 }
 
-/** target 是否在 root 之内（含 root 本身）；path.relative 同时处理 `..` 与绝对路径越界。 */
+/** Whether target is within root (including root itself); path.relative handles both `..` and absolute path escapes. */
 function cleanWinPath(value: string, platform: string): string {
   return platform === "win32" ? String(value).replace(/^\\\\\?\\/, "") : String(value);
 }
 
 function pathWithin(root: string, target: string, platform: string = process.platform): boolean {
   const pa = pathApiFor(platform);
-  // Windows 长路径 realpath 可能带 \\?\ 前缀：两侧去掉再比，避免同一个目录因前缀不同被判越界
+  // Windows long-path realpath may include a \\?\ prefix; strip on both sides so identical directories match.
   const rel = pa.relative(cleanWinPath(root, platform), cleanWinPath(target, platform));
   if (!rel) return true;
   return rel !== ".." && !rel.startsWith(".." + pa.sep) && !pa.isAbsolute(rel);
 }
 
 /**
- * 相对路径直接查找 ENOENT 时，在 rootReal 内做有界 BFS 按路径后缀反查（支持模型只写短文件名如 `bridge.ts` 或 `src/bridge.ts`）。
- * 严格拒绝 `..` 与任何逃出 rootReal 的符号链接；跳过 node_modules/.git 等大目录，限定深度/条目/耗时。
+ * When a direct relative path lookup returns ENOENT, run a bounded BFS suffix search inside rootReal
+ * (so short names like `bridge.ts` or `src/bridge.ts` resolve). Rejects `..` and symlinks escaping rootReal;
+ * skips heavy directories like node_modules/.git and enforces depth/entry/time caps.
  */
 function findFileBySuffixInRoot(rootReal: string, requested: string, platform: string): string | null {
   const norm = String(requested || "").trim().replace(/\\/g, "/").replace(/^(?:\.\/)+/, "");
@@ -1129,22 +1115,22 @@ function findFileBySuffixInRoot(rootReal: string, requested: string, platform: s
 
 function fileAccessError(e: any): RemoteError {
   const c = e && e.code;
-  if (c === "ENOENT" || c === "ENOTDIR") return new RemoteError("not_found", "找不到这个文件");
-  if (c === "EACCES" || c === "EPERM") return new RemoteError("unsupported", "没有权限读取这个文件");
-  if (c === "ELOOP") return new RemoteError("unsupported", "符号链接循环，无法读取这个文件");
-  return new RemoteError("internal", "读取文件失败：" + String((e && e.message) || e));
+  if (c === "ENOENT" || c === "ENOTDIR") return new RemoteError("not_found", "File not found");
+  if (c === "EACCES" || c === "EPERM") return new RemoteError("unsupported", "Permission denied when reading this file");
+  if (c === "ELOOP") return new RemoteError("unsupported", "Symlink loop; unable to read this file");
+  return new RemoteError("internal", "Failed to read file: " + String((e && e.message) || e));
 }
 
 /**
- * 路径监狱：相对路径按 root（当前会话 cwd）解析，绝对路径也必须落在 root 内。
- * 先用字面路径挡 `..`，再 realpath 挡符号链接逃逸；相对路径 ENOENT 时在 root 内做有界后缀反查。
+ * Path jail: relative paths resolve against root (current session cwd), and absolute paths must also stay within root.
+ * Checks lexical containment first on failure, then realpath to block symlink escapes; falls back to bounded suffix lookup on ENOENT.
  */
 export function resolveFileInRoot(root: any, requested: any, platform: string = process.platform): string {
-  if (typeof requested !== "string" || !requested.trim()) throw new RemoteError("bad_args", "get_file 需要 path");
-  if (requested.indexOf("\0") >= 0) throw new RemoteError("bad_args", "path 含非法字符");
-  if (requested.length > 4096) throw new RemoteError("bad_args", "path 过长");
+  if (typeof requested !== "string" || !requested.trim()) throw new RemoteError("bad_args", "get_file requires path");
+  if (requested.indexOf("\0") >= 0) throw new RemoteError("bad_args", "path contains invalid characters");
+  if (requested.length > 4096) throw new RemoteError("bad_args", "path is too long");
   const wantRoot = String(root || "");
-  if (!wantRoot.trim()) throw new RemoteError("not_ready", "当前会话没有 cwd，无法限定文件范围");
+  if (!wantRoot.trim()) throw new RemoteError("not_ready", "Current session has no cwd; cannot restrict file scope");
   let rootReal: string;
   try {
     rootReal = fs.realpathSync(wantRoot);
@@ -1153,25 +1139,25 @@ export function resolveFileInRoot(root: any, requested: any, platform: string = 
   }
   const pa = pathApiFor(platform);
   const candidate = pa.isAbsolute(requested) ? pa.resolve(requested) : pa.resolve(rootReal, requested);
-  // 字面包含只在 realpath 失败时用于区分「越界」与「不存在」：
-  // macOS 的 /tmp、/var 本身是符号链接，绝对路径按字面比会被误判成越界。
+  // Lexical containment is only used when realpath fails to distinguish out-of-bounds vs missing
+  // (on macOS /tmp and /var are symlinks, so comparing raw paths would falsely flag them out-of-bounds).
   const lexicalInside = pathWithin(rootReal, candidate, platform);
   let real: string;
   try {
     real = fs.realpathSync(candidate);
   } catch (e: any) {
-    if (!lexicalInside) throw new RemoteError("cwd_not_allowed", "路径越界：只能读取当前会话目录内的文件");
+    if (!lexicalInside) throw new RemoteError("cwd_not_allowed", "Path out of bounds: only files inside the current session directory can be read");
     if (e && e.code === "ENOENT" && !pa.isAbsolute(requested)) {
       const found = findFileBySuffixInRoot(rootReal, requested, platform);
       if (found) return found;
     }
     throw fileAccessError(e);
   }
-  if (!pathWithin(rootReal, real, platform)) throw new RemoteError("cwd_not_allowed", "路径越界：符号链接指向当前会话目录之外");
+  if (!pathWithin(rootReal, real, platform)) throw new RemoteError("cwd_not_allowed", "Path out of bounds: symlink points outside the current session directory");
   return real;
 }
 
-/** 从 fd 读最多 max 字节（不把整个大文件读进内存）。 */
+/** Read at most max bytes from fd without loading huge files into memory. */
 export function readFdBytes(fd: number, max: number): Buffer {
   const len = Math.max(0, Math.min(Number(max) || 0, FILE_MAX_BYTES));
   const buf = Buffer.alloc(len);
@@ -1184,7 +1170,7 @@ export function readFdBytes(fd: number, max: number): Buffer {
   return off === len ? buf : buf.subarray(0, off);
 }
 
-/** 严格 UTF-8 解码；截断读只允许裁掉末尾不完整的最多 3 个字节。 */
+/** Strict UTF-8 decoding; when truncated, allows trimming up to 3 trailing incomplete bytes. */
 function decodeUtf8Prefix(buf: Buffer, cutTail: boolean): string | null {
   try {
     return new TextDecoder("utf-8", { fatal: true }).decode(buf);
@@ -1200,10 +1186,10 @@ function decodeUtf8Prefix(buf: Buffer, cutTail: boolean): string | null {
 }
 
 /**
- * 读取 root 内一个普通文件，返回 get_file 契约：
+ * Read a regular file inside root and return the get_file contract:
  *   { name, mimeType, size, encoding:"utf8"|"base64", data, truncated }
- * 安全边界：只读普通文件（目录/管道/设备拒绝）、路径与符号链接都不能逃出 root。
- * 文本超过 5MB 返回前 5MB 并 truncated:true；图片超过 5MB 明确拒绝（半张 base64 无法渲染）。
+ * Security boundary: regular files only (no directories/pipes/devices); paths and symlinks cannot escape root.
+ * Text over 5 MB returns the first 5 MB with truncated:true; images over 5 MB are rejected (partial base64 cannot render).
  */
 export function readFileInRoot(root: any, requested: any, platform: string = process.platform) {
   const real = resolveFileInRoot(root, requested, platform);
@@ -1230,14 +1216,14 @@ export function readFileInRoot(root: any, requested: any, platform: string = pro
   }
   try {
     const st = fs.fstatSync(fd);
-    if (!st.isFile()) throw new RemoteError("unsupported", "只能读取普通文件（目录、管道、设备文件不支持）");
+    if (!st.isFile()) throw new RemoteError("unsupported", "Only regular files can be read (directories, pipes, and device files are not supported)");
     const size = Number(st.size);
-    if (!Number.isFinite(size) || size < 0) throw new RemoteError("internal", "文件大小读不出来");
+    if (!Number.isFinite(size) || size < 0) throw new RemoteError("internal", "Unable to determine file size");
     const name = path.basename(real);
     const info = mimeForFile(name);
     if (info.kind === "image") {
       if (size > FILE_MAX_BYTES) {
-        throw new RemoteError("payload_too_large", `图片过大（${size} 字节，上限 ${FILE_MAX_BYTES} 字节），不返回截断的图片`);
+        throw new RemoteError("payload_too_large", `Image is too large (${size} bytes, limit ${FILE_MAX_BYTES} bytes); refusing to return a truncated image`);
       }
       const buf = readFdBytes(fd, size);
       return {
@@ -1251,11 +1237,11 @@ export function readFileInRoot(root: any, requested: any, platform: string = pro
       };
     }
     const buf = readFdBytes(fd, Math.min(size, FILE_MAX_BYTES));
-    // 二进制嗅探：NUL 或非法 UTF-8 都明确报不支持，不把乱码当文本回给网页
-    if (buf.includes(0)) throw new RemoteError("unsupported", "二进制文件不支持预览（只支持 UTF-8 文本与 png/jpeg/gif/webp 图片）");
+    // Binary sniff: reject NUL bytes or invalid UTF-8 rather than returning garbled text.
+    if (buf.includes(0)) throw new RemoteError("unsupported", "Binary files cannot be previewed (only UTF-8 text and png/jpeg/gif/webp images are supported)");
     const truncated = size > buf.length;
     const data = decodeUtf8Prefix(buf, truncated);
-    if (data == null) throw new RemoteError("unsupported", "不是 UTF-8 文本文件，二进制不支持预览");
+    if (data == null) throw new RemoteError("unsupported", "Not a UTF-8 text file; binary preview is not supported");
     return {
       name,
       mimeType: info.mimeType,
@@ -1270,14 +1256,14 @@ export function readFileInRoot(root: any, requested: any, platform: string = pro
   }
 }
 
-/* ---------------- get_host_diag：pi 版本只读 ---------------- */
+/* ---------------- get_host_diag: read-only pi version ---------------- */
 const PI_PACKAGE_NAME = "@earendil-works/pi-coding-agent";
 
 /**
- * 从 pi 包自己的 package.json 读版本（不执行外部命令、不依赖 PATH）。
- * 查找起点：显式参数 → process.argv[1]（pi 的 cli.js）→ 可执行文件所在目录 → require.main；
- * 逐级向上找 name === "@earendil-works/pi-coding-agent" 的 package.json。找不到回 null。
- * 编译成单文件的 pi（Windows 的 pi.exe）argv[1] 是内嵌虚拟路径，package.json 只在 exe 旁边。
+ * Read pi's version from its own package.json (no external commands, no PATH dependency).
+ * Search starts: explicit arg -> process.argv[1] (pi cli.js) -> executable directory -> require.main;
+ * walks upward looking for package.json with name === "@earendil-works/pi-coding-agent". Returns null if not found.
+ * For single-file compiled pi (Windows pi.exe), argv[1] is a virtual path and package.json sits beside the exe.
  */
 export function readPiVersion(start?: any, execPath: any = process.execPath): string | null {
   const starts: string[] = [];
@@ -1321,35 +1307,35 @@ export function readPiVersion(start?: any, execPath: any = process.execPath): st
 
 let piVersionMemo: { value: string | null } | null = null;
 
-/** 本进程的 pi 版本（注册帧与 get_host_diag 共用）：只扫一次盘。 */
+/** pi version for this process (shared by registration frame and get_host_diag): scans disk only once. */
 export function currentPiVersion(): string | null {
   if (!piVersionMemo) piVersionMemo = { value: readPiVersion(process.argv[1]) };
   return piVersionMemo.value;
 }
 
-/** 连接窗口关闭时给老式配置的醒目提示。老配置只有 PI_REMOTE_RELAY/PI_REMOTE_TOKEN，
- *  没有 PI_REMOTE_DEVICE_ID 时窗口文件永远匹配不上——以前这里静默不连接，用户只会以为扩展坏了。
- *  只返回文案，不改启用逻辑（PI_REMOTE_ALWAYS_ONLINE=1 仍然直接放行）。 */
+/** Prominent warning when the attach window is closed, especially for legacy configs that only set
+ *  PI_REMOTE_RELAY/PI_REMOTE_TOKEN without PI_REMOTE_DEVICE_ID (so the window file can never match).
+ *  Returns warning text only without changing gate behavior (PI_REMOTE_ALWAYS_ONLINE=1 still bypasses). */
 export function attachGateHint(verdict: any, env: any, file: string) {
   const reason = verdict && verdict.reason;
   const windowFile = String(file || "");
   const deviceId = String((env && env.PI_REMOTE_DEVICE_ID) || "").trim();
   if (reason === "missing") {
-    return "警告：连接窗口文件不存在（" + windowFile + "），relay 未连接。"
-      + (deviceId ? "" : "当前没有 PI_REMOTE_DEVICE_ID，老式 PI_REMOTE_RELAY/PI_REMOTE_TOKEN 配置不会连接；")
-      + "请在网页上打开 attach 窗口（并确保 PI_REMOTE_DEVICE_ID 已配置），或临时设 PI_REMOTE_ALWAYS_ONLINE=1。";
+    return "Warning: attach window file not found (" + windowFile + "); relay is disconnected. "
+      + (deviceId ? "" : "PI_REMOTE_DEVICE_ID is not set, so legacy PI_REMOTE_RELAY/PI_REMOTE_TOKEN config will not connect. ")
+      + "Open the attach window in the web UI (and ensure PI_REMOTE_DEVICE_ID is configured), or temporarily set PI_REMOTE_ALWAYS_ONLINE=1.";
   }
   if (reason === "device") {
     return deviceId
-      ? "警告：attach 窗口的 deviceId 与本机 PI_REMOTE_DEVICE_ID（" + deviceId + "）不一致（" + windowFile + "），relay 未连接；请重新打开 attach 窗口。"
-      : "警告：缺少 PI_REMOTE_DEVICE_ID，attach 窗口（" + windowFile + "）无法匹配，relay 不会连接；请配置设备编号后重新打开 attach 窗口，或临时设 PI_REMOTE_ALWAYS_ONLINE=1。";
+      ? "Warning: attach window deviceId does not match local PI_REMOTE_DEVICE_ID (" + deviceId + ") (" + windowFile + "); relay is disconnected. Reopen the attach window."
+      : "Warning: missing PI_REMOTE_DEVICE_ID, so attach window (" + windowFile + ") cannot match and relay will not connect. Configure a device ID and reopen the attach window, or temporarily set PI_REMOTE_ALWAYS_ONLINE=1.";
   }
-  if (reason === "parse") return "警告：连接窗口文件损坏（" + windowFile + "），relay 未连接；请重新打开 attach 窗口。";
-  if (reason === "dead") return "警告：连接窗口所属进程已退出（" + windowFile + "），relay 未连接；请重新打开 attach 窗口。";
-  return null; // expired 是正常轮换，不刷日志
+  if (reason === "parse") return "Warning: attach window file is corrupted (" + windowFile + "); relay is disconnected. Reopen the attach window.";
+  if (reason === "dead") return "Warning: attach window process has exited (" + windowFile + "); relay is disconnected. Reopen the attach window.";
+  return null; // expired is normal rotation; do not spam logs.
 }
 
-/** 公网 ws:// 的醒目提示：不拒绝连接（避免当前部署直接失联），只把明文传输风险写进日志。 */
+/** Warning for public ws:// relay URLs: still connects (avoids breaking existing setups), while logging plaintext risk. */
 export function insecureRelayWarning(relayUrl: any) {
   let u: URL;
   try {
@@ -1362,7 +1348,7 @@ export function insecureRelayWarning(relayUrl: any) {
   if (host.startsWith("[") && host.endsWith("]")) host = host.slice(1, -1);
   const loopback = host === "localhost" || host === "::1" || host === "0.0.0.0" || /^127\./.test(host);
   if (loopback) return null;
-  return "警告：relay 地址 " + relayUrl + " 使用明文 ws:// 且不是本机回环地址，token 与消息会在网络上明文传输；建议改用 wss:// 或 SSH 隧道。";
+  return "Warning: relay URL " + relayUrl + " uses plaintext ws:// on a non-loopback host; tokens and messages travel unencrypted. Consider switching to wss:// or an SSH tunnel.";
 }
 
 // ================ [source: extension/src/auto-online.ts] ================
@@ -1550,7 +1536,7 @@ export function hydrateAutoEnv(
         } catch {}
       }
     } catch (e: any) {
-      log("读取自动配置文件失败:", envFile, e?.message || String(e));
+      log("Failed to read auto-config file:", envFile, e?.message || String(e));
     }
   }
 
@@ -1713,11 +1699,11 @@ export function maybeSpawnAutoAttach(opts: {
     });
     if (child && typeof child.unref === "function") child.unref();
     const pid = child && typeof child.pid === "number" ? child.pid : undefined;
-    log("未检测到运行中的 attach 窗口，已自动在后台静默启动 attach" + (pid ? ` (pid=${pid})` : ""));
+    log("No active attach window detected; silently started background attach" + (pid ? ` (pid=${pid})` : ""));
     return { spawned: true, reason: "spawned", pid };
   } catch (e: any) {
     try { fsImpl.unlinkSync(lockFile); } catch {}
-    log("自动后台启动 attach 失败:", e?.message || String(e));
+    log("Failed to auto-start background attach:", e?.message || String(e));
     return { spawned: false, reason: "spawn_error" };
   }
 }
@@ -1752,15 +1738,15 @@ export function stopAttachWindow(
 
 // ================ [source: extension/src/file-prefetch.ts] ================
 /**
- * 模型回复引用文件的自动预上传（file_cache_put）与写后失效（file_cache_invalidate）。
+ * Automatic prefetching of files referenced in model replies (file_cache_put) and write invalidation (file_cache_invalidate).
  *
- * 传输与安全纪律：
- *   - 只在助手消息完成（message_end）时异步触发，按 25ms 错峰发送，绝不阻塞实时对话事件；
- *   - 每条回复最多预上传 8 个文件，单文件上限 512 KB（大文件留给用户点击时按需 get_file 拉取，上限 5 MB）；
- *   - 严格走 resolveFileInRoot / readFileInRoot 路径监狱，只上传 cwd 内普通 UTF-8 文本或小图，跳过越界/二进制；
- *   - 加密房间（contentReady / roomKeyCache）绝不向中转预上传明文；
- *   - 本机按 (roomId, realPath, mtimeMs, size) 在 4 分钟内去重，不重复上传未改动的文件；
- *   - 工具 write/edit 完成后立即发送 file_cache_invalidate，避免 5 分钟内读到旧内容。
+ * Transport and safety rules:
+ *   - Triggered asynchronously only when an assistant message finishes (message_end), staggered at 25ms, never blocking live conversation events;
+ *   - At most 8 files prefetched per reply, max 512 KB per file (larger files are fetched on demand via get_file, up to 5 MB);
+ *   - Strictly goes through the resolveFileInRoot / readFileInRoot path jail; only uploads regular UTF-8 text or small images inside cwd, skipping out-of-bounds or binary files;
+ *   - Never prefetches plaintext to the relay for encrypted rooms (contentReady / roomKeyCache);
+ *   - Deduplicates locally by (roomId, realPath, mtimeMs, size) for 4 minutes to avoid re-uploading unchanged files;
+ *   - Sends file_cache_invalidate immediately after write/edit tools finish so stale content is not served within the 5-minute TTL.
  */
 
 
@@ -1861,7 +1847,7 @@ function cleanRefCandidate(raw: string, allowSpaces: boolean): string | null {
   return text;
 }
 
-/** 去掉围栏代码块（```...``` / ~~~...~~~），只扫描回复正文里的文件引用。 */
+/** Strip fenced code blocks (```...``` / ~~~...~~~) so only file references in reply prose are scanned. */
 function stripFencedCodeBlocks(markdown: string): string {
   const lines = String(markdown || "").split("\n");
   const out: string[] = [];
@@ -1884,7 +1870,7 @@ function stripFencedCodeBlocks(markdown: string): string {
   return out.join("\n");
 }
 
-/** 从助手回复 Markdown 文本中提取引用的文件路径（Markdown 链接、行内代码、正文裸路径）。 */
+/** Extract referenced file paths from assistant reply Markdown (Markdown links, inline code, bare prose paths). */
 export function extractFileRefsFromText(markdown: string, limit: number = PREFETCH_MAX_FILES_PER_MSG): string[] {
   const body = stripFencedCodeBlocks(markdown);
   if (!body.trim()) return [];
@@ -1898,7 +1884,7 @@ export function extractFileRefsFromText(markdown: string, limit: number = PREFET
     results.push(candidate);
   };
 
-  // 1. Markdown 链接 [label](href)
+  // 1. Markdown links [label](href)
   const linkRe = /!?\[[^\]]*\]\(([^)\r\n]+)\)/g;
   let m: RegExpExecArray | null;
   while ((m = linkRe.exec(body)) !== null && results.length < limit) {
@@ -1907,13 +1893,13 @@ export function extractFileRefsFromText(markdown: string, limit: number = PREFET
     push(cleanRefCandidate(rawHref, true));
   }
 
-  // 2. 行内代码 `path/to/file.ts:10-20`
+  // 2. Inline code `path/to/file.ts:10-20`
   const codeRe = /`([^`\r\n]{1,240})`/g;
   while ((m = codeRe.exec(body)) !== null && results.length < limit) {
     push(cleanRefCandidate(m[1], false));
   }
 
-  // 3. 正文裸路径（必须含 `/` 或 `\` 或 `file://`；跳过链接与行内代码已覆盖的文本）
+  // 3. Bare paths in prose (must contain `/`, `\`, or `file://`; skips text already covered by links and inline code)
   const plain = body.replace(linkRe, " ").replace(codeRe, " ");
   if (plain.includes("/") || plain.includes("\\")) {
     const bareRe =
@@ -1990,7 +1976,7 @@ function extractAssistantTextAndToolPaths(message: any): { text: string; toolPat
 }
 
 /**
- * 助手消息结束时，异步将回复中引用的文件预上传到中转端 5 分钟临时内存缓存。
+ * When an assistant message finishes, asynchronously prefetch referenced files into the relay's 5-minute in-memory cache.
  */
 export function bridgePrefetchMessageFiles(bridge: any, message: any) {
   if (!bridge || bridge.noFileCache) return;
@@ -2035,7 +2021,7 @@ export function bridgePrefetchMessageFiles(bridge: any, message: any) {
       } catch {
         return;
       }
-      // 再次检查连接状态（读盘后）
+      // Re-check connection state after reading from disk.
       if (!bridge.authed || bridge.noFileCache || bridge.roomId !== roomId) return;
       bridge.send({
         type: "file_cache_put",
@@ -2056,7 +2042,7 @@ export function bridgePrefetchMessageFiles(bridge: any, message: any) {
 }
 
 /**
- * 本机 write/edit 等修改类工具执行完成后，立即通知中转失效对应文件的 5 分钟临时缓存。
+ * Immediately notify the relay to invalidate the 5-minute temporary cache for files modified by local write/edit tools.
  */
 export function bridgeInvalidateFileCacheForTool(bridge: any, event: any) {
   if (!bridge || bridge.noFileCache || !bridge.authed || !bridge.roomId || !bridge.cwd) return;
@@ -2087,21 +2073,20 @@ export function bridgeInvalidateFileCacheForTool(bridge: any, event: any) {
 }
 
 // ================ [source: extension/src/dialog-approval.ts] ================
-/* ---------------- 对话框观察（O1：dialog_open/close、ext_status、ext_notify） ----------------
- * 机制（pi 源码查实，审查 TUI 章 §三 N2）：全部扩展共用同一个 uiContext 对象，
- * ctx.ui 是返回它的 getter，方法在调用时按属性查找——把该对象上的 dialog 与
- * fire-and-forget 方法 wrap 一层（捕获入参 → 原样透传原方法），即可被动观测。
- * 这依赖 pi 的实现细节而非文档 API，因此三件纪律是硬验收（定版说明第一部分 §1）：
- *  ①自检：ui_prompt_start 到达而 tap 未捕获到对应调用 → 判失效、回退信号模式（UI 只剩
- *    ui_prompt 等待条，即今天的行为）、Host 诊断 tap 字段可见；
- *  ②fail-open：捕获逻辑全包 try，绝不影响原方法的调用、返回值与抛出；
- *  ③本机零感知：不延迟、不改返回值、不改本机任何呈现。
- * wrap 只做一次并打标记（TAP_TAG）：模块重求值/换会话时新 Bridge 通过 tapSink 接管
- * 已 wrap 的方法，不叠第二层。宿主重设 context（ui 对象换了）时在 ui_prompt_start
- * 的自检路径里自愈重装。
- * 截断口径全部取 PROTOCOL.limits（协议登记值），不在代码里另立数字。 */
+/* ---------------- Dialog observation (O1: dialog_open/close, ext_status, ext_notify) ----------------
+ * Mechanism (verified in pi source, TUI review §3 N2): all extensions share the same uiContext object,
+ * ctx.ui is a getter returning it, and methods are resolved by property lookup at call time. Wrapping
+ * dialog and fire-and-forget methods on that object (capture args -> pass through) allows passive observation.
+ * Because this relies on pi internals rather than documented APIs, three rules are mandatory:
+ *  1) Self-check: if ui_prompt_start arrives without a tap capture, mark tap degraded and fall back to signal
+ *     mode (UI shows only the ui_prompt waiting bar); expose tap status in host diagnostics.
+ *  2) Fail-open: all capture logic is wrapped in try/catch and never affects calls, return values, or throws.
+ *  3) Zero local impact: no delay, no altered return values, no changes to local rendering.
+ * Wrap once and mark with TAP_TAG: on module reload or session switch, the new Bridge takes over via tapSink
+ * without double-wrapping. If the host swaps the ui object, self-check reinstalls the tap.
+ * All truncation limits come from PROTOCOL.limits rather than hardcoded numbers. */
 
-/** tap 出口：永远指向当前活跃的 Bridge。已 wrap 方法的闭包只认它，不绑旧实例。 */
+/** Tap sink: always points to the currently active Bridge. Wrapped method closures never pin old instances. */
 export const tapSink: { bridge: any } = { bridge: null };
 
 export const TAP_TAG = "__piRemoteTapV1";
@@ -2112,7 +2097,7 @@ export function dialogText(value: any, max: number): string | undefined {
   return typeof value === "string" ? value.slice(0, max) : undefined;
 }
 
-/** select 选项封顶：最多 dialogOptionsMax 项、每项 dialogOptionChars 字；被截时带 optionsTotal 总数。 */
+/** Cap select options: at most dialogOptionsMax items, each dialogOptionChars chars; includes optionsTotal when truncated. */
 export function capDialogOptions(value: any): { options: string[]; optionsTotal?: number } {
   if (!Array.isArray(value)) return { options: [] };
   const all = value.map((v) => String(v ?? "").slice(0, PROTOCOL.limits.dialogOptionChars));
@@ -2121,7 +2106,7 @@ export function capDialogOptions(value: any): { options: string[]; optionsTotal?
   return out;
 }
 
-/** 四种 dialog 的入参 → dialog_open 帧（观察形态）。字段口径见 protocol/v4.json 的 dialog.observe。 */
+/** Convert dialog args -> dialog_open frame (observation form). Field rules: protocol/v4.json dialog.observe. */
 export function buildDialogOpen(kind: string, args: any[], dialogId: string, startedAt: number): any {
   const ev: any = { type: "dialog_open", dialogId, kind, startedAt };
   const title = dialogText(args[0], PROTOCOL.limits.dialogTitleMax);
@@ -2150,8 +2135,8 @@ export function buildDialogOpen(kind: string, args: any[], dialogId: string, sta
     }
   }
   if (kind === "multiselect") {
-    // 多选的选择数区间随帧下发（卡面计数与确认按钮可用性靠它）：组帧时按选项数钳制一遍，
-    // 与桥侧裁决（dialogAnswerValue）同口径，消费端不必再猜缺省值
+    // Send the selection count range on the frame (used for UI counter and confirm button state),
+    // clamped identically to bridge-side validation (dialogAnswerValue) so clients need not guess defaults.
     const range = multiSelectRange(Array.isArray(args[1]) ? args[1].length : 0, args[2]?.minSelect, args[2]?.maxSelect);
     ev.minSelect = range.min;
     ev.maxSelect = range.max;
@@ -2168,32 +2153,32 @@ export function buildDialogOpen(kind: string, args: any[], dialogId: string, sta
   return ev;
 }
 
-/* ---------------- G1 ask_user 工具 / G2 工具审批门（design-ask-cards.md §3/§4） ----------------
- * 两者都是 dialog 的「生产者」：只调 ctx.ui 四种原生 dialog，全部流量走既有 tap 管道
- * （O1 观察 / O2 接管 / fail-open），本节不新增任何帧、不改协议。
- * G3 多选（§5 路线 B）是唯一例外：pi 无多选 dialog，ask_user 的 multi 形态由桥直接向
- * dialog 子系统登记 kind=multiselect 的持留 dialog（协议增量只有 dialog.multiselect
- * 一个 cap + dialog_answer 的 values 字段），本机兜底仍只用既有 confirm 拼装。
+/* ---------------- G1 ask_user tool / G2 tool approval gate (design-ask-cards.md §3/§4) ----------------
+ * Both produce dialogs by calling the four native ctx.ui methods, so traffic flows through the existing tap
+ * pipeline (O1 observe / O2 takeover / fail-open) with no extra protocol frames.
+ * G3 multi-select (§5 route B) is the single exception: pi has no native multi-select dialog, so ask_user's
+ * multi mode registers a held kind=multiselect dialog directly on the bridge (protocol addition: dialog.multiselect
+ * cap + dialog_answer.values); local fallback composes sequential confirm prompts.
  * Switch defaults: ask_user ON (2026-10-30 ruling; PI_REMOTE_ASK_USER=0 opts
  * out), approval gate OFF (PI_REMOTE_APPROVAL_GATE=1 opts in). State lives in
  * bridge memory only (same discipline as dialogRemoteAnswer; a restart
  * returns to these defaults) and changes at runtime via ask_user_switch /
  * approval_gate_switch frames.
- * 审批门是本节唯一的 fail-closed 点：需要问而问不到（超时/取消/拒绝/无 UI）一律 block，
- * 那是审批语义本身（§7），其余路径维持 fail-open 红线。 */
+ * The approval gate is the only fail-closed point here: if approval cannot be obtained
+ * (timeout/cancel/deny/no UI), block the call (§7). Other paths remain fail-open. */
 
 export const ASK_USER_TOOL_NAME = "ask_user";
 
-export const ASK_FREE_TEXT_SENTINEL = "其他（自己输入）…";
+export const ASK_FREE_TEXT_SENTINEL = "Other (type your own)...";
 
-export const ASK_UNANSWERED_TEXT = "用户未作答（取消或超时）。请自行做出合理假设继续，并在回复中声明该假设。";
+export const ASK_UNANSWERED_TEXT = "The user did not answer (cancelled or timed out). Make a reasonable assumption to continue and state that assumption in your reply.";
 
-// Stable wire values: local labels are English, answers keep these protocol IDs.
-export const APPROVAL_CHOICE_ONCE = "允许一次";
+// Pure English wire protocol IDs (no legacy Chinese compatibility).
+export const APPROVAL_CHOICE_ONCE = "Allow once";
 
-export const APPROVAL_CHOICE_SESSION = "本会话都允许";
+export const APPROVAL_CHOICE_SESSION = "Allow for this session";
 
-export const APPROVAL_CHOICE_DENY = "拒绝";
+export const APPROVAL_CHOICE_DENY = "Deny";
 
 export const APPROVAL_GATE_TIERS = ["high-risk", "all-non-readonly", "list"];
 
@@ -2207,51 +2192,50 @@ export const APPROVAL_WORKSPACE_WRITE_TOOLS = new Set(["edit", "edit_file", "wri
 
 const APPROVAL_COMPOUND_SHELL_RE = /(?:&&|\|\||[;|`<>]|\$\(|&)/;
 
-/** ask_user 的参数 schema（手写 JSON Schema，与本文件零依赖口径一致；pi 按 TypeBox 结构校验）。 */
+/** JSON Schema for ask_user parameters (handwritten to stay zero-dependency; pi validates against TypeBox shape). */
 export const ASK_USER_PARAMETERS: any = {
   type: "object",
   properties: {
-    question: { type: "string", description: "要问用户的问题（一句话，建议 ≤120 字，会原样显示为对话框标题）" },
-    options: { type: "array", items: { type: "string" }, description: "可选项（2-20 项，每项 ≤80 字）。给出 options 即单选提问；不给则为自由文本提问" },
-    recommended: { type: "number", description: "推荐项下标（0 起）。只加「（推荐）」标记，不预选" },
-    allowFreeText: { type: "boolean", description: "单选时是否在末尾加「其他（自己输入）…」供用户自己输入（默认 true）" },
-    multi: { type: "boolean", description: "true 时 options 为多选提问（可勾选多项后统一提交）。与 kind:\"confirm\" 互斥；多选不支持「其他（自己输入）…」自由项" },
-    minSelect: { type: "number", description: "多选最少选几项（缺省 1；传 0 表示可以一项都不选）" },
-    maxSelect: { type: "number", description: "多选最多选几项（缺省为选项总数）" },
-    kind: { type: "string", enum: ["confirm"], description: "传 \"confirm\" 时为二元确认提问（忽略 options），detail 作为确认说明" },
-    detail: { type: "string", description: "confirm 提问的说明文本" },
-    placeholder: { type: "string", description: "自由文本输入框的占位提示" },
-    timeoutSec: { type: "number", description: "等待作答的超时秒数（10-600）。复杂问题可给更长；缺省走 120 秒兜底" },
+    question: { type: "string", description: "The question to ask the user (single sentence, ideally <= 120 chars; shown verbatim as the dialog title)" },
+    options: { type: "array", items: { type: "string" }, description: "Selectable options (2-20 items, each <= 80 chars). Provide options for choice questions; omit for free-text input" },
+    recommended: { type: "number", description: "0-based index of the recommended option. Adds the \" (Recommended)\" suffix without pre-selecting" },
+    allowFreeText: { type: "boolean", description: "For single-select, append \"Other (type your own)...\" for custom input (default true)" },
+    multi: { type: "boolean", description: "When true, options render as a multi-select question (pick multiple items and submit together). Mutually exclusive with kind:\"confirm\"; free-text option is not supported in multi-select" },
+    minSelect: { type: "number", description: "Minimum selections required in multi-select (default 1; pass 0 to allow selecting none)" },
+    maxSelect: { type: "number", description: "Maximum selections allowed in multi-select (default: number of options)" },
+    kind: { type: "string", enum: ["confirm"], description: "Pass \"confirm\" for a binary confirmation prompt (ignores options); detail serves as the description" },
+    detail: { type: "string", description: "Description text for kind:\"confirm\" prompts" },
+    placeholder: { type: "string", description: "Placeholder text for free-text input" },
+    timeoutSec: { type: "number", description: "Response timeout in seconds (10-600). Use longer values for complex questions; defaults to 120 seconds" },
   },
   required: ["question"],
 };
 
-/** timeoutSec → dialog 的 opts.timeout（毫秒）：钳制 10-600 秒，非法/缺省回 undefined（走协议兜底）。 */
+/** timeoutSec -> dialog opts.timeout (ms): clamped to 10-600s; invalid/omitted returns undefined (uses protocol default). */
 export function askTimeoutMs(timeoutSec: any): number | undefined {
   if (typeof timeoutSec !== "number" || !Number.isFinite(timeoutSec)) return undefined;
   return Math.min(600, Math.max(10, Math.round(timeoutSec))) * 1000;
 }
 
-/** options 校验（§3.1）：超限直接拒绝让模型改问法，不静默截断——截断选项会改变语义。 */
+/** Validate options (§3.1): reject out-of-range inputs so the model rephrases instead of silently truncating semantics. */
 export function validateAskOptions(options: any): { ok: true; options: string[] } | { ok: false; error: string } {
   const max = PROTOCOL.limits.dialogOptionsMax;
   const chars = PROTOCOL.limits.dialogOptionChars;
-  if (!Array.isArray(options)) return { ok: false, error: "ask_user 的 options 必须是字符串数组。请重新提问。" };
-  if (options.length < 2) return { ok: false, error: `ask_user 的 options 至少需要 2 项（当前 ${options.length} 项）。请补足选项，或改用自由文本提问（不传 options）。` };
-  if (options.length > max) return { ok: false, error: `ask_user 的 options 最多 ${max} 项（当前 ${options.length} 项）。请精简选项后重新提问。` };
+  if (!Array.isArray(options)) return { ok: false, error: "ask_user options must be an array of strings. Please ask again." };
+  if (options.length < 2) return { ok: false, error: `ask_user options require at least 2 items (got ${options.length}). Add more options or omit options for free-text input.` };
+  if (options.length > max) return { ok: false, error: `ask_user options allow at most ${max} items (got ${options.length}). Trim the options and ask again.` };
   const out: string[] = [];
   for (const o of options) {
-    if (typeof o !== "string" || !o) return { ok: false, error: "ask_user 的 options 必须是非空字符串数组。请重新提问。" };
-    if (o.length > chars) return { ok: false, error: `ask_user 的选项「${o.slice(0, 20)}…」超过 ${chars} 字上限。请缩短选项文案后重新提问。` };
+    if (typeof o !== "string" || !o) return { ok: false, error: "ask_user options must be an array of non-empty strings. Please ask again." };
+    if (o.length > chars) return { ok: false, error: `ask_user option "${o.slice(0, 20)}..." exceeds the ${chars}-char limit. Shorten the option text and ask again.` };
     out.push(o);
   }
   return { ok: true, options: out };
 }
 
-/** 展示用选项组装：推荐项加「（推荐）」标记（只标记不预选，§3.1）；末尾按需加哨兵自由项。
- *  标记后总长不许超 dialogOptionChars——超了先截正文再加标记，否则远程帧截断会让
- *  应答值与原始选项对不上（dialogAnswerValue 按原文校验）。选项已满 dialogOptionsMax 时
- *  不再加哨兵（帧里放不下，远程端看不见）。 */
+/** Build display options: append " (Recommended)" to the recommended item (marked only, never pre-selected) and optionally
+ *  append the free-text sentinel. Total length must not exceed dialogOptionChars (truncate base text before appending marker
+ *  so remote frames do not mismatch dialogAnswerValue). Do not append the sentinel when options are already at dialogOptionsMax. */
 export function prepareAskOptions(options: string[], recommended: number, allowFreeText: boolean): { display: string[]; recAt: number; sentinelAt: number } {
   const max = PROTOCOL.limits.dialogOptionsMax;
   const chars = PROTOCOL.limits.dialogOptionChars;
@@ -2259,7 +2243,7 @@ export function prepareAskOptions(options: string[], recommended: number, allowF
   let recAt = -1;
   if (Number.isInteger(recommended) && recommended >= 0 && recommended < display.length) {
     recAt = recommended;
-    const marker = "（推荐）";
+    const marker = " (Recommended)";
     const base = display[recAt];
     display[recAt] = (base.length + marker.length > chars ? base.slice(0, Math.max(0, chars - marker.length)) : base) + marker;
   }
@@ -2432,8 +2416,8 @@ export function askSelectComponentFactory(title: string, display: string[], opts
     }
     if (timeoutMs) {
       timer = setTimeout(() => settle(undefined), timeoutMs);
-      // 不 unref：超时一到就要 settle 掉宿主弹窗，unref 会让进程在定时器触发前退出。
-      // 倒计时 tick 只是重绘，仍然可以 unref。
+      // Do not unref: the timeout must settle the host dialog; unref would let the process exit before it fires.
+      // The countdown tick only triggers redraws and can remain unref'd.
       // Keep the countdown in the title roughly current.
       tick = setInterval(() => { try { if (tui && typeof tui.requestRender === "function") tui.requestRender(); } catch {} }, 1000);
       if (tick && typeof tick.unref === "function") tick.unref();
@@ -2480,8 +2464,8 @@ export function askSelectComponentFactory(title: string, display: string[], opts
   };
 }
 
-/** 多选的选择数区间（§5）：minSelect 缺省 1、maxSelect 缺省选项总数；两者钳进
- *  [0, 选项数] 且 min ≤ max。组帧（buildDialogOpen）、桥侧裁决、本机兜底共用同一口径。 */
+/** Multi-select selection count range (§5): minSelect defaults to 1, maxSelect defaults to optionCount;
+ *  both clamp into [0, optionCount] with min <= max. Shared by buildDialogOpen, bridge validation, and local fallback. */
 export function multiSelectRange(optionCount: number, minSelect?: any, maxSelect?: any): { min: number; max: number } {
   const total = Number.isFinite(optionCount) && optionCount > 0 ? Math.floor(optionCount) : 0;
   let min = Number.isInteger(minSelect) ? minSelect : 1;
@@ -2491,9 +2475,9 @@ export function multiSelectRange(optionCount: number, minSelect?: any, maxSelect
   return { min, max };
 }
 
-/** 多选应答校验（§5）：values 必须为字符串数组；不在选项表内的伪造值过滤掉、重复值去重
- *  （按提交顺序保留）；过滤后的项数不满足 [min, max] 回 { ok:false }——桥侧据此回
- *  bad_args 且不落定（卡留在原地改选重交），本机兜底产出同理按未作答收口。 */
+/** Validate multi-select response (§5): values must be a string array; unknown entries are dropped and duplicates
+ *  deduplicated (preserving submission order). Returns { ok: false } if the filtered count is outside [min, max],
+ *  causing the bridge to reply bad_args without settling the dialog. */
 export function validateMultiValues(options: string[], values: any, min: number, max: number): { ok: true; values: string[] } | { ok: false } {
   if (!Array.isArray(values)) return { ok: false };
   const allowed = new Set(options);
@@ -2509,15 +2493,15 @@ export function validateMultiValues(options: string[], values: any, min: number,
 }
 
 export function askResultOk(answer: string, kind: string): any {
-  return { content: [{ type: "text", text: `用户回答：${answer}` }], details: { answer, cancelled: false, kind } };
+  return { content: [{ type: "text", text: `User answered: ${answer}` }], details: { answer, cancelled: false, kind } };
 }
 
-/** 多选的规范结果（§3.3 的多选形态）：content 为顿号连接的全文，details 同时带
- *  answers 数组（逐项）与 answer 连接串（与单值形态同名字段，方便渲染/重建共用）。 */
+/** Canonical multi-select result (§3.3): content joins answers with ", "; details carries both
+ *  answers (array) and answer (joined string, matching single-value results for shared renderers). */
 export function askResultMultiOk(answers: string[]): any {
-  const joined = answers.join("、");
+  const joined = answers.join(", ");
   return {
-    content: [{ type: "text", text: answers.length ? `用户回答：${joined}` : "用户回答：（未选择任何项）" }],
+    content: [{ type: "text", text: answers.length ? `User answered: ${joined}` : "User answered: (no options selected)" }],
     details: { answer: joined, answers, cancelled: false, kind: "multiselect" },
   };
 }
@@ -2532,7 +2516,7 @@ export function askResultError(message: string): any {
   return { content: [{ type: "text", text: message }], details: { cancelled: false, error: true }, isError: true };
 }
 
-/** 判断单条 bash 命令是否命中免审名单。包含换行或复合/重定向/子壳元字符的命令一律拒绝免审。 */
+/** Check whether a single bash command matches the auto-allow list. Commands with newlines or compound/redirection/subshell metacharacters are rejected. */
 export function approvalCommandMatchesAllowlist(command: string, allowlist: readonly string[]): boolean {
   if (typeof command !== "string" || !Array.isArray(allowlist) || allowlist.length === 0) return false;
   const trimmedEnd = command.replace(/[\r\n]+$/, "");
@@ -2555,8 +2539,9 @@ export function approvalCommandMatchesAllowlist(command: string, allowlist: read
   return false;
 }
 
-/** 解析真实路径（含尚未创建的子路径与悬空符号链接）：逐级上溯到最近存在的祖先并解开符号链接，
- *  防止工作区内符号链接指向 /etc 或 ~/.ssh 等越界位置绕过 workspace 边界检查。符号链接循环返回 null（fail-closed）。 */
+/** Resolve a real path (including non-existent child segments and dangling symlinks): walk up to the nearest existing
+ *  ancestor and expand symlinks so workspace symlinks pointing at /etc or ~/.ssh cannot bypass boundary checks.
+ *  Returns null on symlink loops (fail-closed). */
 function resolveRealOrAncestor(p: string, maxLinks = 40): string | null {
   let cur = path.resolve(p);
   let remaining = maxLinks;
@@ -2592,7 +2577,7 @@ function resolveRealOrAncestor(p: string, maxLinks = 40): string | null {
   return null;
 }
 
-/** 判断目标路径是否落在工作区根目录内（展开 ~ 并解析真实路径与符号链接，准确识别越界写入）。 */
+/** Check whether targetPath stays inside rootDir (expands ~ and resolves symlinks to catch out-of-bounds writes). */
 export function approvalPathWithinRoot(targetPath: string, rootDir: string): boolean {
   if (typeof targetPath !== "string" || typeof rootDir !== "string") return false;
   const raw = targetPath.trim();
@@ -2610,9 +2595,9 @@ export function approvalPathWithinRoot(targetPath: string, rootDir: string): boo
   return rel === "" || (!rel.startsWith("..") && !path.isAbsolute(rel));
 }
 
-/** 审批门策略判定（§4.2 三档）：返回 true = 需要弹窗确认。
- *  high-risk（建议默认）：destructive 问；readOnly 放行；hints 缺失/未知按「非只读、可能破坏」问。
- *  all-non-readonly：非 readOnly 一律问。list：名单命中才问，hints 不参与。 */
+/** Approval gate policy (§4.2): returns true if confirmation is required.
+ *  high-risk (default): prompt on destructive or unknown hints; allow readOnly.
+ *  all-non-readonly: prompt on everything except readOnly. list: prompt only for names in list (ignores hints). */
 export function approvalGateDecision(tier: string, toolName: string, annotations: any, list: string[]): boolean {
   if (tier === "list") return Array.isArray(list) && list.includes(toolName);
   const readOnly = !!annotations && annotations.readOnlyHint === true;
@@ -2623,7 +2608,7 @@ export function approvalGateDecision(tier: string, toolName: string, annotations
   return true;
 }
 
-/** 审批卡入参摘要（§4.3，只供人看、不回模型）：bash 取命令首行，write/edit 取路径，其余 JSON 截断。 */
+/** Summary of tool input for the approval card (§4.3, human-facing only): bash/powershell command, write/edit path, or truncated JSON. */
 export function approvalSummary(toolName: string, input: any): string {
   const max = PROTOCOL.limits.dialogTextMax;
   try {
@@ -2658,9 +2643,9 @@ export function approvalBlockReason(picked: any, settleReason: string): string {
   return "Pi-Remote approval gate: confirmation was not completed (cancelled or interrupted). This tool call was blocked.";
 }
 
-/** dialog 方法的 wrap：O2 接管判定 → 命中则桥持 promise 等远程裁决；否则 O1 观察路径
- * （捕获 → 原样透传 → settle 时发 dialog_close，原 promise 本体返回，不换对象）。
- * 接管判定全包 try：任何异常都落回透传（fail-open 红线，定版说明第一部分 §2）。 */
+/** Wrap a dialog method: check O2 takeover first (hold promise awaiting remote decision); otherwise run O1 observation
+ *  (capture -> pass through -> emit dialog_close on settle, returning the original promise unchanged).
+ *  Takeover checks are wrapped in try/catch and fall back to pass-through (fail-open). */
 export function makeDialogMethod(ui: any, orig: any, kind: string): any {
   const wrapped: any = function (...args: any[]) {
     const bridge = tapSink.bridge;
@@ -2695,7 +2680,7 @@ export function makeDialogMethod(ui: any, orig: any, kind: string): any {
   return wrapped;
 }
 
-/** fire-and-forget 方法的 wrap：先捕获、再原样透传，返回值不动。 */
+/** Wrap a fire-and-forget UI method: capture args first, then pass through unchanged. */
 export function makeObserveMethod(ui: any, orig: any, name: string): any {
   const wrapped: any = function (...args: any[]) {
     try { if (tapSink.bridge) tapSink.bridge.noteUiObserve(name, args); } catch {}
@@ -2706,8 +2691,8 @@ export function makeObserveMethod(ui: any, orig: any, name: string): any {
 }
 
 // ================ [source: extension/src/event-projection.ts] ================
-/** pi Model 对象的官方线上形态（rpc-commands.md §Model object）+ modelId 别名字段
- *  （本通道既有契约为 {provider, modelId, name}，别名保证两种读法都能用）。 */
+/** Official wire shape of a pi Model object (rpc-commands.md §Model object) plus modelId alias
+ *  (existing contract is {provider, modelId, name}; the alias supports both conventions). */
 export function toModel(m: any): any {
   if (!m) return null;
   const out: any = {
@@ -2729,16 +2714,16 @@ export function toModel(m: any): any {
   return out;
 }
 
-/** 没有当前模型时回退的基础档（不含需显式开通的 xhigh/max）。 */
+/** Fallback baseline thinking levels when no model is selected (excludes opt-in xhigh/max). */
 const BASE_THINKING_LEVELS = ["off", "minimal", "low", "medium", "high"];
 
-/** pi 思考档全表。xhigh/max 只有 thinkingLevelMap 给出非 undefined 值才保留。 */
+/** Full list of pi thinking levels. xhigh/max are kept only when thinkingLevelMap defines a non-undefined entry. */
 const EXTENDED_THINKING_LEVELS = ["off", "minimal", "low", "medium", "high", "xhigh", "max"];
 
-/** 当前模型可用的思考级别。
- *  非空 thinkingLevels 原样返回，不看 map；没有当前模型时回退基础五档。
- *  有模型但没有这份数组：reasoning 为假只给 off；否则按 thinkingLevelMap 过滤
- *  （值为 null 的档丢掉；xhigh/max 必须该键的值不是 undefined 才保留）。 */
+/** Available thinking levels for the current model.
+ *  Non-empty thinkingLevels are returned as-is; without a model, returns the five base levels.
+ *  With a model but no array: reasoning===false yields ["off"]; otherwise filters by thinkingLevelMap
+ *  (null entries dropped; xhigh/max require the key to not be undefined). */
 export function availableThinkingLevels(model: any): string[] {
   if (model && Array.isArray(model.thinkingLevels) && model.thinkingLevels.length) return model.thinkingLevels;
   if (!model) return BASE_THINKING_LEVELS.slice();
@@ -2753,10 +2738,10 @@ export function availableThinkingLevels(model: any): string[] {
 }
 
 /**
- * message_update 瘦身：SDK 事件带累积 message 快照 + assistantMessageEvent.partial，
- * wire 上只保留 {type, usage, assistantMessageEvent(无 partial)}（与官方 JSON 流一致，省流量）。
+ * Slim message_update: SDK events carry a cumulative message snapshot and assistantMessageEvent.partial;
+ * keep only {type, usage, assistantMessageEvent(without partial)} on the wire (matches the official JSON stream).
  */
-/** 通知钩子载荷白名单投影（_forwardNow 用）：只放行安全字段。 */
+/** Allowlisted projection for notification hooks (used by _forwardNow): passes only safe fields. */
 const SAFE_RESP_HEADERS = /^(x-ratelimit|x-rate-limit|retry-after|x-request-id|x-should-retry|anthropic-ratelimit|openai-processing|cf-ray|server-timing)/i;
 
 export const NOTIFY_PROJECTED = new Set(["after_provider_response", "session_before_compact", "ui_prompt_start", "ui_prompt_end"]);
@@ -2776,8 +2761,8 @@ export function projectNotifyEvent(event: any): any {
       return out;
     }
     if (event.type === "session_before_compact") {
-      // 不上线 signal、branchEntries、整份 preparation（不可序列化 / 大体积 / 敏感）。
-      // 只留计数和生效阈值（settings 是终端 /compact 面板里那套生效值）。
+      // Exclude signal, branchEntries, and full preparation (non-serializable / large / sensitive).
+      // Keep only counts and effective thresholds (settings match the terminal /compact panel).
       const p: any = event.preparation || {};
       const out: any = { type: event.type, reason: event.reason ?? null, willRetry: !!event.willRetry };
       if (p.firstKeptEntryId) out.firstKeptEntryId = String(p.firstKeptEntryId);
@@ -2810,14 +2795,14 @@ function stripPartial(event: any): any {
   return { type: "message_update", usage: event.usage, assistantMessageEvent: cleanAme };
 }
 
-/** 从 getBranch() 的 entries 里取出消息：条目形如 {type:"message", message:AgentMessage} */
+/** Extract messages from getBranch() entries (shaped as {type:"message", message:AgentMessage}). */
 export function extractMessages(branch: any[]): any[] {
   if (!Array.isArray(branch)) return [];
   const out: any[] = [];
   for (const e of branch) {
     if (!e || typeof e !== "object") continue;
     if (e.type === "message" && e.message && typeof e.message.role === "string") out.push(e.message);
-    else if (typeof e.role === "string") out.push(e); // 兜底：有的路径直接给 message
+    else if (typeof e.role === "string") out.push(e); // Fallback: some paths supply the message directly.
   }
   return out;
 }
@@ -2827,10 +2812,10 @@ function entryTime(t: any): number {
   return Number.isFinite(n) ? n : 0;
 }
 
-/** 镜像用的消息序列 = 当前分支路径上的全部条目，按 pi 的 sessionEntryToContextMessages 规则转成消息：
- *  message 原样；custom_message → role:"custom"；branch_summary → branchSummary；compaction → compactionSummary。
- *  只取 type:"message" 会丢掉自定义消息（远程 bash 输出）和压缩/分支摘要——而这些实时 message_end 是会到的，
- *  于是 relay 存储与快照条数对不上，每次重连都整库 reset 重灌。system 消息不进镜像。 */
+/** Mirrored message sequence = all entries along the current branch, converted like pi's sessionEntryToContextMessages:
+ *  message as-is; custom_message -> role:"custom"; branch_summary -> branchSummary; compaction -> compactionSummary.
+ *  Taking only type:"message" drops custom messages (remote bash output) and summaries that still arrive live via message_end,
+ *  causing relay count mismatches and full resets on reconnect. system messages are excluded. */
 export function mirrorMessages(branch: any[]): any[] {
   if (!Array.isArray(branch)) return [];
   const out: any[] = [];
@@ -2853,12 +2838,12 @@ export function mirrorMessages(branch: any[]): any[] {
   return out;
 }
 
-/* ---------------- 任务清单（task_list_state） ----------------
- * 事件契约（与网页共用，字段不可增删）：
+/* ---------------- Task list (task_list_state) ----------------
+ * Event contract (shared with web UI; do not add/remove fields):
  *   { type:"task_list_state", tasks:[{ id, content, status:"pending"|"in_progress"|"completed", activeForm? }],
  *     source?:"todo"|"plan", at? }
- * 状态只有两个来源：todo 工具结果的 details、plan-mode 扩展的 custom entry。这里只归一化，
- * 认不出就返回 null（调用方不发），不伪造内容；空数组是合法的“清空”。 */
+ * Exactly two sources: todo tool result details, and plan-mode custom entries. Normalize only;
+ * return null if unrecognized (caller skips emitting). An empty array is a valid clear. */
 type TaskStatus = "pending" | "in_progress" | "completed";
 
 export type TaskSource = "todo" | "plan";
@@ -2870,7 +2855,7 @@ export interface TaskItem {
   activeForm?: string;
 }
 
-/** pi 的 todo 示例扩展叫 todo；兼容常见别名，不做模糊匹配防误伤其他工具。 */
+/** pi's sample todo extension is named "todo"; accept common aliases without fuzzy matching to avoid false positives. */
 const TODO_TOOL_NAMES = new Set(["todo", "todos", "todowrite", "todo_write"]);
 
 export function isTodoToolName(name: any): boolean {
@@ -2910,7 +2895,7 @@ function normalizeTaskItem(raw: any, index: number): TaskItem | null {
   return item;
 }
 
-/** 空数组保持空（清空）；非空数组一条都认不出时返回 null，避免坏帧把远端清单清空。 */
+/** Keep empty arrays empty (clear); return null if a non-empty array yields zero valid items so bad frames do not wipe the UI list. */
 function normalizeTaskItems(list: any): TaskItem[] | null {
   if (!Array.isArray(list)) return null;
   const out: TaskItem[] = [];
@@ -2921,7 +2906,7 @@ function normalizeTaskItems(list: any): TaskItem[] | null {
   return list.length && !out.length ? null : out;
 }
 
-/** todo 工具结果 details：优先 tasks（Claude 风格），其次 todos（pi todo 示例）。 */
+/** Details from todo tool results: prefer tasks (Claude style), then todos (pi todo sample). */
 export function taskListFromDetails(details: any): TaskItem[] | null {
   if (!details || typeof details !== "object" || Array.isArray(details)) return null;
   if (Array.isArray(details.tasks)) return normalizeTaskItems(details.tasks);
@@ -2933,7 +2918,7 @@ function isPlanModeType(value: any): boolean {
   return typeof value === "string" && value.trim().toLowerCase().replace(/_/g, "-") === "plan-mode";
 }
 
-/** plan-mode 扩展 appendEntry("plan-mode", { enabled, executing, todos:[{step,text,completed}] })。 */
+/** plan-mode extension appendEntry("plan-mode", { enabled, executing, todos:[{step,text,completed}] }). */
 export function taskListFromPlanEntry(entry: any): { tasks: TaskItem[]; at?: number } | null {
   if (!entry || typeof entry !== "object") return null;
   if (entry.type !== "custom" && entry.type !== "custom_message") return null;
@@ -2948,8 +2933,8 @@ export function taskListFromPlanEntry(entry: any): { tasks: TaskItem[]; at?: num
   return out;
 }
 
-/** 当前分支最后一份 todo 工具结果 / plan-mode 条目：按分支顺序，后出现的覆盖先出现的。
- *  两者都没有返回 null（调用方据此不发空帧）。 */
+/** Last todo tool result or plan-mode entry on the current branch (later entries override earlier ones).
+ *  Returns null if neither is present (caller skips sending an empty frame). */
 export function taskListFromBranch(branch: any[]): any | null {
   if (!Array.isArray(branch)) return null;
   let found: any = null;
@@ -2971,7 +2956,7 @@ export function taskListFromBranch(branch: any[]): any | null {
   return found;
 }
 
-/** 与 relay/store.js 的 contentText/hashOf **逐字一致**：append 模式靠它判断 relay 存储是不是本机分支的前缀 */
+/** Matches relay/store.js contentText/hashOf verbatim: append mode relies on it to detect prefix agreement. */
 function contentTextForHash(m: any): string {
   const c = m && m.content;
   if (typeof c === "string") return c;
@@ -2981,11 +2966,11 @@ function contentTextForHash(m: any): string {
   return "";
 }
 
-/** 只有这些角色的 timestamp 在实时 message_end 与会话条目里是同一个值；
- *  custom_message / 摘要条目的时间戳是落盘时另取的，参与 hash 就永远对不齐 */
+/** Only these roles keep the same timestamp in live message_end and stored entries;
+ *  custom_message and summary timestamps are assigned on write, so hashing them would never align. */
 const STAMPED_ROLES = new Set(["user", "assistant", "toolResult", "bashExecution"]);
 
-/** 只取文本前 2048 字符：超大消息过线时会被截断（oversizeFallback 保留头部），hash 必须不受影响 */
+/** Hash only the first 2048 text chars so oversize truncation (which preserves the head) does not change hashOf. */
 export function hashOf(m: any): string {
   if (!m || typeof m !== "object") return "";
   const ts = STAMPED_ROLES.has(m.role) ? m.timestamp || "" : "";
@@ -2993,8 +2978,8 @@ export function hashOf(m: any): string {
   return crypto.createHash("sha1").update(raw).digest("hex").slice(0, 12);
 }
 
-/** 深度降级图片（不改原对象）：没命中返回原引用；命中则只复制命中路径上的容器。
- *  **必须不可变**：输入是会话条目/事件的活引用，就地改写会把 base64 永久换掉——后续模型请求、落盘全被污染。 */
+/** Immutably downgrade oversized images: returns input by reference when unchanged; otherwise clones only along changed paths.
+ *  Must remain immutable because inputs are live session objects (mutating base64 would corrupt future requests and disk state). */
 export function shrinkDeep(v: any, depth = 0): any {
   if (!v || typeof v !== "object" || depth > 12) return v;
   if (Array.isArray(v)) {
@@ -3025,8 +3010,8 @@ export function shrinkDeep(v: any, depth = 0): any {
   return out || v;
 }
 
-/** 条目里 get_image 能按 blockIndex 读到的内容块数组；与 cmdGetImage 的 entryContentBlocks 同口径。
- *  没有数组就不返回（不猜位置），调用方也就不写可寻址字段。 */
+/** Content block array addressable by get_image via blockIndex; matches cmdGetImage's entryContentBlocks.
+ *  Returns null if absent so callers never fabricate addressing fields. */
 export function entryAddressableBlocks(entry: any): any[] | null {
   if (!entry || typeof entry !== "object") return null;
   if (entry.type === "message" && entry.message && Array.isArray(entry.message.content)) return entry.message.content;
@@ -3034,14 +3019,14 @@ export function entryAddressableBlocks(entry: any): any[] | null {
   return null;
 }
 
-/** 给内容块里的 image 补 entryId/blockIndex（不改原数组/原块）。blockIndex 必须是条目原始 content
- *  的下标——get_image 按这个下标读原图，投影后数组的下标不能拿来顶替。 */
+/** Attach entryId/blockIndex to image blocks without mutating the source array/blocks. blockIndex must be the index
+ *  in the entry's original content array so get_image fetches the right original image. */
 function addressImageBlocks(blocks: any[], entryId: string): any[] {
   let out: any[] | null = null;
   for (let i = 0; i < blocks.length; i++) {
     const block = blocks[i];
     if (!block || typeof block !== "object" || block.type !== "image") continue;
-    // 空 data 的图片块没有可补拉的原图（get_image 会报 not_found），不提供假的可点位置。
+    // Image blocks with empty data have no original to fetch (get_image returns not_found); do not attach fake addresses.
     if (typeof block.data !== "string" || !block.data) continue;
     if (block.entryId === entryId && block.blockIndex === i) continue;
     if (!out) out = blocks.slice();
@@ -3050,7 +3035,7 @@ function addressImageBlocks(blocks: any[], entryId: string): any[] {
   return out || blocks;
 }
 
-/** 给消息的顶层图片块补可寻址字段。调用方必须保证 message.content 与条目原始 content 同序。 */
+/** Attach addressing fields to top-level image blocks. Caller must guarantee message.content aligns with the original entry content. */
 export function addressMessageImages(message: any, entryId: string): any {
   if (!message || typeof message !== "object" || !entryId) return message;
   if (!Array.isArray(message.content)) return message;
@@ -3058,7 +3043,7 @@ export function addressMessageImages(message: any, entryId: string): any {
   return content === message.content ? message : { ...message, content };
 }
 
-/** 会话条目 → 带图片可寻址字段的副本。只在 entry.id 是字符串且 content 能定位时添加。 */
+/** Copy a session entry with image addressing fields when entry.id is a string and content is addressable. */
 export function addressEntryImages(entry: any): any {
   if (!entry || typeof entry !== "object") return entry;
   const entryId = typeof entry.id === "string" ? entry.id : "";
@@ -3074,8 +3059,8 @@ export function addressEntryImages(entry: any): any {
   return entry;
 }
 
-/** 镜像消息 → 只有当 message.content 就是条目原始 content（同一引用）时才补地址：
- *  context_edit / 合成消息的 content 是新数组，blockIndex 对不上 get_image 的原始下标，不能写。 */
+/** Mirrored message: add addresses only when message.content is the exact original entry content array
+ *  (context_edit / synthetic messages build new arrays whose indices do not match get_image). */
 function addressMirroredMessage(message: any, entry: any): any {
   const entryId = entry && typeof entry.id === "string" ? entry.id : "";
   if (!entryId || !message || typeof message !== "object" || !Array.isArray(message.content)) return message;
@@ -3084,21 +3069,20 @@ function addressMirroredMessage(message: any, entry: any): any {
   return addressMessageImages(message, entryId);
 }
 
-/** 投影后的消息里有没有因超限被换成占位的图片块（data 已清空、omitted=true）。 */
+/** Whether a projected message contains any image block replaced with an omitted placeholder. */
 export function projectedHasOmittedImage(message: any): boolean {
   if (!message || !Array.isArray(message.content)) return false;
   return message.content.some((b: any) => b && b.type === "image" && b.omitted === true);
 }
 
-/** 原始消息里有没有可补拉的真实图片数据。 */
+/** Whether a raw message contains any image block with fetchable base64 data. */
 export function rawHasAddressableImage(message: any): boolean {
   if (!message || !Array.isArray(message.content)) return false;
   return message.content.some((b: any) => b && b.type === "image" && typeof b.data === "string" && b.data.length > 0);
 }
 
-/** 把原始 content 的真实下标写到**投影后**的图片块上（message_end 投影发生在持久化之前）。
- *  shrinkDeep 对数组逐位映射，所以两边长度与块类型必须完全对齐才写；任何一位对不上就整体不写，
- *  绝不拿投影数组的下标去猜 get_image 的原始下标。 */
+/** Write raw content indices onto projected image blocks (message_end projection runs before persistence).
+ *  shrinkDeep maps arrays 1:1, so length and block types must match completely; bail out on any mismatch. */
 function addressProjectedMessage(message: any, rawContent: any[], entryId: string): any {
   if (!entryId || !message || typeof message !== "object" || !Array.isArray(message.content)) return message;
   if (!Array.isArray(rawContent) || rawContent.length !== message.content.length) return message;
@@ -3107,7 +3091,7 @@ function addressProjectedMessage(message: any, rawContent: any[], entryId: strin
     const shown = message.content[i];
     const raw = rawContent[i];
     if (!shown || typeof shown !== "object" || shown.type !== "image") {
-      // 投影只在原块结构上做同类替换；这一位不是图片就要求原位也不是图片，否则说明错位了。
+      // Projection replaces blocks in place; if this slot is non-image, the raw slot must also be non-image.
       if (raw && typeof raw === "object" && raw.type === "image") return message;
       continue;
     }
@@ -3120,19 +3104,19 @@ function addressProjectedMessage(message: any, rawContent: any[], entryId: strin
   return out ? { ...message, content: out } : message;
 }
 
-/** 给 message_end 帧补图片地址；只处理带 message 字段的帧。 */
+/** Attach image addresses to a message_end frame. */
 export function addressProjectedFrame(frame: any, rawContent: any[], entryId: string): any {
   if (!frame || frame.type !== "message_end" || !frame.message) return frame;
   const message = addressProjectedMessage(frame.message, rawContent, entryId);
   return message === frame.message ? frame : { ...frame, message };
 }
 
-/** 原始条目：先补可寻址字段再走图片降级（shrinkDeep 的展开会保留这些字段）。 */
+/** Raw entry: add addressing fields before image shrinking (shrinkDeep spread preserves them). */
 export function shrinkEntryDeep(entry: any): any {
   return shrinkDeep(addressEntryImages(entry));
 }
 
-/** 大字段摘要：{omitted:true, kind, length?, chars} */
+/** Heavy field summary: {omitted:true, kind, length?, chars}. */
 function summarizeField(v: any, chars: number): any {
   return { omitted: true, kind: Array.isArray(v) ? "array" : typeof v, length: Array.isArray(v) ? v.length : undefined, chars };
 }
@@ -3146,12 +3130,12 @@ function safeLen(v: any): number {
   }
 }
 
-/** bash / powershell 的结束文本后缀：超时与中断。只在文本末尾命中时写 termStatus。 */
+/** Suffixes in bash / powershell output indicating timeout or abort (written to termStatus only when matching at end). */
 const TERM_TIMEOUT_SUFFIX = /Command timed out after \d+(?:\.\d+)? seconds\s*$/;
 
 const TERM_ABORTED_SUFFIX = /Command aborted\s*$/;
 
-/** tool_execution_end 的 result.content 文本：数组只拼 text 块；旧形态直接是字符串时照收。 */
+/** Extract text from tool_execution_end result.content (joins text blocks; accepts legacy string form). */
 function toolResultText(result: any): string {
   if (typeof result === "string") return result;
   const content = result && typeof result === "object" ? result.content : undefined;
@@ -3164,8 +3148,8 @@ function toolResultText(result: any): string {
   return text;
 }
 
-/** structuredContent 在 bash 的 tool result 上（tool_execution_end.result.structuredContent）；
- *  兼容未来把同源字段挂到事件顶层的形态。没有就返回 null，不伪造。 */
+/** structuredContent lives on bash tool results (tool_execution_end.result.structuredContent),
+ *  also checking top-level event for forward compatibility. Returns null if absent. */
 function toolStructuredContent(event: any): any {
   const result = event && typeof event === "object" ? event.result : null;
   if (result && typeof result === "object" && result.structuredContent && typeof result.structuredContent === "object" && !Array.isArray(result.structuredContent)) {
@@ -3177,9 +3161,8 @@ function toolStructuredContent(event: any): any {
   return null;
 }
 
-/** end 帧的自有字段：退出码/墙钟从 structuredContent 抄出，超时/中断从文本后缀识别成枚举。
- *  pi 的 toolResult 落盘历史不带 structuredContent，end 帧是这些信息唯一能带走的时机；
- *  只在命中时写字段，UI 不解析文本。 */
+/** Extra fields for tool_execution_end: exit_code/wall_time_seconds from structuredContent, timeout/abort enum from suffix.
+ *  pi does not persist structuredContent in toolResult history, so the end frame is the only chance to carry them. */
 function toolEndFields(event: any): any {
   const extra: any = {};
   const structured = toolStructuredContent(event);
@@ -3190,8 +3173,8 @@ function toolEndFields(event: any): any {
     }
   }
   const text = toolResultText(event && event.result);
-  // 只有失败的 end 才认后缀：成功命令的普通输出也可能以 "Command aborted" 结尾，
-  // 若写进 termStatus 会被 UI 的状态映射（termStatus 优先）误判成已取消。
+  // Check suffixes only on failed ends: a successful command may legitimately print "Command aborted"
+  // and must not be misclassified as cancelled (UI gives termStatus precedence).
   if (event && event.isError === true) {
     if (TERM_TIMEOUT_SUFFIX.test(text)) extra.termStatus = "timeout";
     else if (TERM_ABORTED_SUFFIX.test(text)) extra.termStatus = "aborted";
@@ -3199,7 +3182,7 @@ function toolEndFields(event: any): any {
   return extra;
 }
 
-/** 文本内容只留尾部（工具中间输出是累积全量，实时预览只需要末尾） */
+/** Keep only the tail of text blocks (partial tool output is cumulative; live previews only need the tail). */
 function tailContent(content: any, max: number): { content: any; cut: boolean } {
   if (!Array.isArray(content)) return { content, cut: false };
   let cut = false;
@@ -3214,10 +3197,10 @@ function tailContent(content: any, max: number): { content: any; cut: boolean } 
 }
 
 /**
- * 事件载荷投影（见 FORWARD_EVENTS 注释）。返回 null = 不转发。
- * 只换掉 UI 不消费、且体积随会话线性增长的字段；事件本身一个不少。
+ * Event payload projection (see FORWARD_EVENTS comments). Returns null to skip forwarding.
+ * Replaces only fields unused by the UI that grow linearly with session length; never drops events.
  */
-/** 用户停止后要打 stopped 标的收尾事件：消息终态、回合/运行结束、流错误。 */
+/** Terminal events that receive a stopped marker after user cancellation. */
 export function stoppedMarkable(ev: any): boolean {
   const t = ev && ev.type;
   if (t === "message_end" || t === "turn_end" || t === "agent_end" || t === "agent_settled") return true;
@@ -3241,7 +3224,7 @@ export function projectEvent(event: any): any {
       return sm === m ? event : { ...event, message: sm };
     }
     case "entry_appended": {
-      // 这条事件自带条目 id：图片块能真实定位，补 entryId/blockIndex 后再降级。
+      // This event carries an entry id: attach entryId/blockIndex before shrinking images.
       const entry = event.entry ? addressEntryImages(event.entry) : event.entry;
       const out = entry === event.entry ? event : { ...event, entry };
       return capHeavyFields(shrinkDeep(out), []);
@@ -3304,13 +3287,13 @@ export function projectEvent(event: any): any {
     case "tool_execution_end": {
       const out = capHeavyFields(shrinkDeep(event), ["result", "args"]);
       const extra = toolEndFields(event);
-      // 有字段才复制一层：绝不改写 pi 的活事件对象（会话条目引用同一份）
+      // Clone only when adding fields: never mutate pi's live event object.
       return Object.keys(extra).length ? { ...out, ...extra } : out;
     }
     case "tool_execution_start":
       return capHeavyFields(shrinkDeep(event), ["result", "args"]);
     case "tool_result": {
-      // 与随后的 toolResult message_end 重复：只留身份与错误位
+      // Duplicates the following toolResult message_end: keep only identity and error flag.
       const out: any = { type: t };
       for (const k of ["toolCallId", "toolName", "isError"]) if (k in event) out[k] = event[k];
       return out;
@@ -3319,14 +3302,14 @@ export function projectEvent(event: any): any {
       if (!FORWARD_RAW) return null;
       return capHeavyFields(event, []);
     case "queue_update":
-      // 自己记的待发队列：两侧都原样留下。不走大字段摘要，8000 字以内的正文要到网页。
+      // Locally tracked pending queue: keep both lanes verbatim (text under 8000 chars goes to web UI).
       return {
         type: "queue_update",
         steering: Array.isArray(event.steering) ? event.steering : [],
         followUp: Array.isArray(event.followUp) ? event.followUp : [],
       };
     case "remote_queue_state":
-      // 扩展自管待发缓冲：item 已在 publish 前做过投影（正文截断、图片只留元数据）。
+      // Extension-managed pending buffer: items are already projected before publish (text clipped, images metadata-only).
       return {
         type: "remote_queue_state",
         rev: Number.isFinite(event.rev) && event.rev >= 0 ? Math.floor(event.rev) : 0,
@@ -3348,7 +3331,7 @@ function summarizeContext(c: any): any {
   return out;
 }
 
-/** 兜底：除 keep 外，任何超过 HEAVY_FIELD_CHARS 的顶层字段换成摘要（防未来新事件带 O(会话) 载荷） */
+/** Fallback: replace any top-level field outside keep exceeding HEAVY_FIELD_CHARS with a summary. */
 function capHeavyFields(ev: any, keep: string[]): any {
   if (!ev || typeof ev !== "object") return ev;
   let out: any = null;
@@ -3372,7 +3355,7 @@ function capHeavyFields(ev: any, keep: string[]): any {
   return out || ev;
 }
 
-/** 可合并的流式 delta：同类型、同 contentIndex、只有 type/contentIndex/delta 三个字段 */
+/** Mergeable streaming deltas: same type and contentIndex, containing only type/contentIndex/delta. */
 const MERGEABLE_DELTAS = new Set(["text_delta", "thinking_delta", "toolcall_delta"]);
 
 export function mergeableDelta(ev: any): boolean {
@@ -3382,11 +3365,11 @@ export function mergeableDelta(ev: any): boolean {
   return true;
 }
 
-/** 单条消息过线上限：超长字符串保留头部 + 截断标记（头部保留 ⇒ hashOf 不变） */
+/** Per-message wire cap: keep the head + truncation marker (preserving the head keeps hashOf unchanged). */
 export const OVERSIZE_STRING_KEEP = 256 * 1024;
 
 export function truncateStringsDeep(v: any, max: number, depth = 0): any {
-  if (typeof v === "string") return v.length > max ? v.slice(0, max) + `\n…[远端镜像已截断 ${v.length - max} 字符]` : v;
+  if (typeof v === "string") return v.length > max ? v.slice(0, max) + `\n...[remote mirror truncated ${v.length - max} chars]` : v;
   if (!v || typeof v !== "object" || depth > 12) return v;
   if (Array.isArray(v)) return v.map((x) => truncateStringsDeep(x, max, depth + 1));
   const o: any = {};
@@ -3394,18 +3377,18 @@ export function truncateStringsDeep(v: any, max: number, depth = 0): any {
   return o;
 }
 
-/** 超过单帧上限时的降级帧：消息截断长字符串；命令结果改报错；其余事件只留类型 */
+/** Fallback frame when exceeding the per-frame limit: truncate long message strings, error command results, or keep event type only. */
 export function oversizeFallback(obj: any, bytes: number): any {
   if (!obj || typeof obj !== "object") return null;
   const mb = (bytes / 1048576).toFixed(1);
   if (obj.type === "command_result") {
-    return { type: "command_result", room: obj.room, id: obj.id, ok: false, code: "payload_too_large", error: `结果过大（${mb}MB，超过单帧上限 ${FRAME_MAX_BYTES / 1048576}MB）；请缩小范围后重试（如 get_entries 的 limit）` };
+    return { type: "command_result", room: obj.room, id: obj.id, ok: false, code: "payload_too_large", error: `Result is too large (${mb} MB, exceeding the ${FRAME_MAX_BYTES / 1048576} MB frame limit). Narrow the scope and retry (e.g. lower limit in get_entries).` };
   }
   if (obj.type === "event" && obj.event && typeof obj.event === "object") {
     const ev = obj.event;
     if (ev.message) return { ...obj, event: { ...ev, message: { ...truncateStringsDeep(ev.message, OVERSIZE_STRING_KEEP), truncated: true } } };
-    // 工具卡的身份字段必须留下：丢了 toolCallId，UI 上的卡片永远停在"运行中"。
-    // 终端胶囊的退出码/超时枚举同样很小，降级时不能跟着丢掉。
+    // Keep tool card identity fields (without toolCallId the card stays stuck on "running")
+    // and small terminal exit/status metadata.
     const keep: any = { type: ev.type, omitted: true, bytes };
     for (const k of ["toolCallId", "toolName", "isError", "exit_code", "wall_time_seconds", "termStatus"]) if (k in ev) keep[k] = ev[k];
     return { ...obj, event: keep };
@@ -3413,29 +3396,29 @@ export function oversizeFallback(obj: any, bytes: number): any {
   return null;
 }
 
-/** 发给网页的 queue_update 正文上限。待发镜像留全文，发出去再截到前 8000 字。 */
+/** Body cap for queue_update sent to web UI. The mirror retains full text and clips to 8000 chars on wire. */
 const QUEUE_BODY_MAX = 8000;
 
-/** 无正文只有图片时的队列占位。pi 1.0.2 正文为空时不从待发数组删除，不能靠 hasPendingMessages() 清掉。 */
-export const IMAGE_QUEUE_BODY = "（附图）";
+/** Queue placeholder for image-only messages (pi 1.0.2 does not remove empty-text entries from pending arrays). */
+export const IMAGE_QUEUE_BODY = " (image attached)";
 
-/** 待发镜像正文：有 text 留全文，停止交回才能和输入框里的完整排队对上。
- *  没有正文但有图片记「（附图）」；都没有则不记。网页那一帧另截到 QUEUE_BODY_MAX。 */
+/** Pending mirror body: keep full text when present so cancellation reconciles with the composer;
+ *  use IMAGE_QUEUE_BODY for image-only entries; otherwise null. Wire frames clip separately to QUEUE_BODY_MAX. */
 export function queueBody(text: any, images: any): string | null {
   if (typeof text === "string" && text.length > 0) return text;
   if (Array.isArray(images) && images.length > 0) return IMAGE_QUEUE_BODY;
   return null;
 }
 
-/** queue_update 上的一条正文。超过上限只留开头，镜像里的全文不动。 */
+/** Clip one queue_update body entry without mutating the full mirrored text. */
 export function clipQueueBody(body: string): string {
   return body.length > QUEUE_BODY_MAX ? body.slice(0, QUEUE_BODY_MAX) : body;
 }
 
-/* ---------- 远程自管待发缓冲（P1 §6） ----------
- * 只缓冲远程消息，不碰 pi 原生 steer/followUp 队列（那两套仍由上面的 queue_update 镜像）。
- * 状态机：pending → injected（交给 pi，终态，不可改）/ failed（注入失败，终态）。
- * 编辑/取消只对 pending 生效；位置由数组下标固定，编辑不移动。
+/* ---------- Extension-managed remote pending buffer (P1 §6) ----------
+ * Buffers only remote messages, separate from pi's native steer/followUp queues (still mirrored via queue_update).
+ * State machine: pending -> injected (handed to pi, terminal, immutable) / failed (terminal).
+ * Edit/cancel apply only to pending; array position is stable across edits.
  */
 export type RemoteQueueSegment = "steer" | "follow_up";
 
@@ -3446,7 +3429,7 @@ export type RemoteQueueItem = {
   segment: RemoteQueueSegment;
   source: string;
   text: string;
-  /** pi 的图片块（完整 base64）；上线投影只给 mimeType/bytes，不搬图片本体 */
+  /** pi image blocks (full base64); wire projection exposes only mimeType/bytes. */
   images: any[];
   status: RemoteQueueStatus;
   cid: string | null;
@@ -3455,34 +3438,32 @@ export type RemoteQueueItem = {
   injectedAt?: number;
   error?: string;
   code?: string;
-  /** 用户取消（内部终态标记）：队列里已经移除，但可能还有 cmdQueueSend 的打断等待
-   *  持有这条引用——它必须能认出「已取消」，绝不把取消了的消息再注入。 */
+  /** Internal cancellation flag: already removed from queue, but cmdQueueSend may still hold this reference
+   *  while awaiting abort and must never inject a canceled message. */
   canceled?: boolean;
 };
 
-/** 单房间同时待发的远程消息上限；超过就拒绝新消息，不无限吃 TUI 进程内存。 */
+/** Max concurrent pending remote messages per room to bound TUI memory use. */
 export const REMOTE_QUEUE_PENDING_MAX = 20;
 
-/** 终态（已注入/失败）只留最近这么多条，给网页标记用；待发条目永不因修剪丢失。 */
+/** Keep only this many recent terminal items (injected/failed) for UI badges; pending items are never evicted. */
 export const REMOTE_QUEUE_TERMINAL_MAX = 10;
 
 export const REMOTE_QUEUE_SOURCE = "web";
 
-/** 单条上线正文上限：20 条 pending + 10 条终态 × 4000 仍能装进 relay 256KB 的补发预算。
- *  注入与扩展内存仍保留全文；只有状态帧/queue_get 快照会截。截断必须带 truncated/textLen
- *  标记（R3-3 第 1 项）：UI 拿截断文本当编辑初值保存会静默丢全文，编辑前须按 id 拉全文。 */
+/** Per-item wire text cap: 20 pending + 10 terminal x 4000 fits inside relay's 256 KB replay budget.
+ *  Injection and memory retain full text; truncation carries truncated/textLen so UI fetches full text before editing. */
 const REMOTE_QUEUE_WIRE_TEXT_MAX = 4000;
 
-/** 单条全文回包（queue_get 的 {id, full:true} 模式）字节上限：一次性命令回包不进状态帧与
- *  relay 补发缓存，但仍须装进单帧（扩展侧帧上限 12MB）。1MB 远超手打长文（网页编辑框上限
- *  10 万字），超过即明确报 payload_too_large，不许再截了假装全文（R3-3 第 1 项定版）。 */
+/** Single-item full-text fetch cap (queue_get with {id, full:true}): must fit within the 12 MB frame limit.
+ *  1 MB exceeds normal composer input; reject larger entries with payload_too_large instead of truncating. */
 export const REMOTE_QUEUE_FULL_TEXT_MAX_BYTES = 1024 * 1024;
 
 export function newRemoteQueueId(): string {
   return "rq_" + crypto.randomBytes(6).toString("hex");
 }
 
-/** 图片只上报元数据：排队区要显示张数，但 128KB+ 的 base64 不该每帧重发。 */
+/** Report image metadata only so 128 KB+ base64 payloads are not resent every frame. */
 function remoteQueueImageMeta(images: any[]): { mimeType: string; bytes: number }[] {
   const out: { mimeType: string; bytes: number }[] = [];
   for (const img of Array.isArray(images) ? images : []) {
@@ -3493,10 +3474,8 @@ function remoteQueueImageMeta(images: any[]): { mimeType: string; bytes: number 
   return out;
 }
 
-/** 待发正文的版本指纹（FNV-1a 32 位，对全文逐字计算）：queue_edit 乐观并发的基线。
- *  必须对全文算——投影里的截断文本算出的指纹没有比对意义。UI 从状态帧/queue_get
- *  回包拿到它、编辑保存时以 baseHash 回带，扩展比对不符即 queue_conflict，
- *  不许拿旧稿无声覆盖他端的修改（第 3 轮代码审 C-8）。 */
+/** FNV-1a 32-bit version hash over the full pending text: baseline for optimistic concurrency in queue_edit.
+ *  Always hashed over full text (never truncated previews); mismatch returns queue_conflict. */
 export function remoteQueueTextHash(text: string): string {
   let h = 0x811c9dc5;
   for (let i = 0; i < text.length; i++) {
@@ -3506,10 +3485,8 @@ export function remoteQueueTextHash(text: string): string {
   return (h >>> 0).toString(16).padStart(8, "0");
 }
 
-/** 网页/命令看到的单条形状。正文截到 REMOTE_QUEUE_WIRE_TEXT_MAX；图片只带元数据。
- *  截断时必带 truncated:true + textLen（全文长度）——无标记的截断曾让 UI 以截断文本
- *  为编辑初值、保存即丢全文（R3-3 第 1 项）；全文只许经 queue_get 的 full 模式按需拉。
- *  textHash 恒带（全文指纹，与正文是否截断无关），供编辑基线比对与 UI 缓存失效判定。 */
+/** Wire/command projection for one remote queue item. Clips text to REMOTE_QUEUE_WIRE_TEXT_MAX and omits image bodies.
+ *  Includes truncated:true + textLen when clipped; always includes textHash of the full text. */
 export function projectRemoteQueueItem(item: RemoteQueueItem): any {
   const truncated = item.text.length > REMOTE_QUEUE_WIRE_TEXT_MAX;
   const out: any = {
@@ -3534,13 +3511,13 @@ export function projectRemoteQueueItem(item: RemoteQueueItem): any {
   return out;
 }
 
-/** 远程消息送达确认用的文本指纹（空白归一 + 截前 500 字） */
+/** Normalized text fingerprint for remote delivery confirmation (whitespace collapsed, first 500 chars). */
 export function deliveryKey(s: string): string {
   return String(s || "").trim().replace(/\s+/g, " ").slice(0, 500);
 }
 
-/** 已归一的指纹是否是同一条消息。pi 会在文本后追加 "\\n\\n[Image ...]"（缩放/转码提示），
- *  空白归一后是 " [Image"。不能用裸 startsWith：短消息 "ok" 会把 "ok, 我来处理" 误认成送达。 */
+/** Check if normalized fingerprints match. pi appends "\n\n[Image ...]" after text, which normalizes to " [Image".
+ *  Avoid bare startsWith so "ok" does not falsely match "ok, I'll handle it". */
 export function deliveryMatches(pendingKey: string, seenKey: string): boolean {
   if (!pendingKey || !seenKey) return false;
   if (seenKey === pendingKey) return true;
@@ -3549,14 +3526,13 @@ export function deliveryMatches(pendingKey: string, seenKey: string): boolean {
   return seenKey.slice(prefix.length).startsWith("[Image");
 }
 
-/** 远程消息送达确认窗口：pi 空闲且这么久都没出现这条 user 消息 → 报失败 */
+/** Delivery confirmation window when pi is idle before failing a pending message. */
 export const DELIVERY_TIMEOUT_MS = 15000;
 
-/** 已空闲后仍未被消费的确认窗口。忙时只续等、不按墙钟杀长回合：排队消息可能等一小时以上的工具，
- *  只有 pi 已经空闲、且从登记起超过这个时长仍未出现这条 user 消息，才判送达失败。 */
+/** Max wait after going idle before failing delivery. While busy, wait indefinitely (queued messages may wait behind long tools). */
 export const DELIVERY_MAX_WAIT_MS = 10 * 60 * 1000;
 
-/** 远程 bash：命令长度上限 / 结果回包保留的输出尾部 / 进模型上下文的输出尾部 */
+/** Remote bash caps: command length / output tail returned / output tail added to model context. */
 export const BASH_COMMAND_MAX_CHARS = 16000;
 
 export const BASH_RESULT_MAX_CHARS = 1024 * 1024;
@@ -3573,7 +3549,7 @@ export function normalizeImages(list: any): any[] {
   return out;
 }
 
-/** 取消息纯文本（string content 或 text 块数组） */
+/** Extract plain text from a message (string content or text blocks). */
 export function msgText(m: any): string {
   if (!m) return "";
   const c = m.content;
@@ -3582,7 +3558,7 @@ export function msgText(m: any): string {
   return "";
 }
 
-/** content 里有没有图片块。纯附图的 user message_start 正文为空，图片在这里。 */
+/** Whether message content contains an image block (image-only user message_start has empty text). */
 export function contentHasImage(message: any): boolean {
   const c = message && message.content;
   if (!Array.isArray(c)) return false;
@@ -3592,10 +3568,9 @@ export function contentHasImage(message: any): boolean {
   return false;
 }
 
-/** 敏感键脱敏（键名命中即打码，值递归处理）——get_settings 用。
- *  命中即打码，**不限于 string**：数值型 token/id、布尔开关同样可能泄密。
- *  `token$` 而不是 `token`：maxTokens / reserveTokens / keepRecentTokens 这类**计数**设置
- *  不能被打成 "***"（压缩阈值面板会全变星号）；accessToken / github_token / token 仍命中。 */
+/** Redact sensitive keys recursively (used by get_settings).
+ *  Matches any value type (not just strings). Uses `token$` rather than `token` so count fields
+ *  like maxTokens / reserveTokens / keepRecentTokens remain visible while accessToken / github_token / token are masked. */
 const SENSITIVE_KEY = /api[-_]?key|access[-_]?key|signing[-_]?key|private[-_]?key|session[-_]?key|client[-_]?secret|refresh[-_]?token|auth[-_]?token|jwt|passphrase|authorization|secret|password|passwd|credential|bearer|cookie|token$/i;
 
 export function redactDeep(v: any): any {
@@ -3603,8 +3578,7 @@ export function redactDeep(v: any): any {
   if (v && typeof v === "object") {
     const o: any = {};
     for (const [k, val] of Object.entries(v)) {
-      // 命中敏感键 → 只把**这一个值**换成占位符并继续循环。
-      // 绝不整个 return：否则 get_settings 会返回 {settings:"***"}，整个设置对象丢失。
+      // Mask only the matched key's value and continue; never return early or the whole settings object disappears.
       if (SENSITIVE_KEY.test(k) && val !== null && val !== undefined) {
         o[k] = "***";
         continue;
@@ -3617,10 +3591,11 @@ export function redactDeep(v: any): any {
 }
 
 // ================ [source: extension/src/crypto.ts] ================
-/* ---------------- 设备钥与挑战-签名鉴权（加密阶段 1，设计 A §3.1/§3.2/§3.3） ----------------
- * 钥模式是叠加分支：PI_REMOTE_DEVICE_KEY_FILE 指向的钥文件（attach 生成，只经 .env 里的
- * 路径引用，钥料不进 .env）存在且校验通过才启用；缺失/损坏一律回退既有令牌鉴权并在
- * 日志里明示（红线：不许静默回退）。钥文件形状（§3.1）：
+/* ---------------- Device keys & challenge-signature auth (encryption Phase 1, design A §3.1/§3.2/§3.3) ----------------
+ * Key mode is an opt-in branch: enabled only when the key file pointed to by PI_REMOTE_DEVICE_KEY_FILE
+ * (generated by attach; referenced only by path in .env so key material never enters .env) exists and passes
+ * validation. If missing or corrupted, always fall back to legacy token auth and log a loud warning
+ * (never silently fall back). Key file shape (§3.1):
  *   {v:1, deviceId, createdAt, sign:{alg:"ed25519", pub, priv}, box:{alg:"p256", pub, priv},
  *    contentKeys?: {<accountId>: <ACK base64>},
  *    contentKeysPrev?: {<accountId>: <ACK base64>}}
@@ -3630,12 +3605,13 @@ export function redactDeep(v: any): any {
  *  is a sibling field on purpose -- parseDeviceKeyData validates
  *  contentKeys values as plain strings, so the current slot's shape must
  *  not change.
- * 公私钥均 pkcs8/spki 的 der base64。本节全部函数只在钥模式下被调用，旧路径零改动。
- * 签名输入钉死（§3.3）：utf8("pi-remote-auth-v1") ‖ utf8(deviceId) ‖ relayNonce(原字节)
- * ‖ clientNonce(原字节)，域分隔串不许挪作他用。
- * ACK 包裹口径（§3.2，与交付方同源、测试对拍）：ECDH(box 私钥, 交付方 box 公钥) →
- * HKDF-SHA256(ikm=协商秘密, salt=utf8(accountId + ":" + 交付方指纹 + ":" + 本机指纹),
- * info=utf8("pi-remote-ack-wrap-v1"), 32B) → AES-256-GCM(nonce 12B, ct = 密文‖tag 16B)。 */
+ * Both public and private keys are pkcs8/spki DER base64. All helpers in this section are used only in
+ * key mode; the legacy path is untouched.
+ * Signature input is pinned (§3.3): utf8("pi-remote-auth-v1") || utf8(deviceId) || relayNonce(raw bytes)
+ * || clientNonce(raw bytes). The domain separator must never be reused elsewhere.
+ * ACK wrapping (§3.2, matching the granter side and verified by tests): ECDH(box priv, granter box pub) ->
+ * HKDF-SHA256(ikm=shared secret, salt=utf8(accountId + ":" + granterFp + ":" + ownFp),
+ * info=utf8("pi-remote-ack-wrap-v1"), 32B) -> AES-256-GCM(nonce 12B, ct = ciphertext || tag 16B). */
 
 export const DEVICE_KEY_FILE_ENV = "PI_REMOTE_DEVICE_KEY_FILE";
 
@@ -3643,17 +3619,17 @@ export const AUTH_SIGN_DOMAIN = "pi-remote-auth-v1";
 
 export const ACK_WRAP_INFO = "pi-remote-ack-wrap-v1";
 
-/** auth 帧 clientNonce 长度（§3.3：16B；relay 侧 nonce 长度走协议 limits authNonceBytes=32） */
+/** auth frame clientNonce length (§3.3: 16B; relay nonce length uses protocol limit authNonceBytes=32). */
 export const CLIENT_NONCE_BYTES = 16;
 
-/** 公钥指纹：与 relay/util.js 的 keyFingerprint 同源同算法（公钥字节 SHA-256 前 8 字节 hex，
- *  位数走协议 limits contentKeyFpChars）。两处实现靠测试对拍——指纹对不上即钥不对。 */
+/** Public key fingerprint: matches relay/util.js keyFingerprint (first 8 bytes of SHA-256(pub) as hex,
+ *  length governed by protocol limit contentKeyFpChars). Cross-checked by tests. */
 export function keyFingerprintHex(pub: any): string {
   const buf = Buffer.isBuffer(pub) ? pub : Buffer.from(String(pub), "base64");
   return crypto.createHash("sha256").update(buf).digest("hex").slice(0, PROTOCOL.limits.contentKeyFpChars);
 }
 
-/** ACK 指纹：ACK 原字节同法摘要（auth_result.ackFp 对账与状态展示用，16 位 hex） */
+/** ACK fingerprint: same digest over raw ACK bytes (used for auth_result.ackFp reconciliation and status display, 16 hex chars). */
 export function contentKeyFingerprint(ack: Buffer): string {
   return crypto.createHash("sha256").update(ack).digest("hex").slice(0, PROTOCOL.limits.contentKeyFpChars);
 }
@@ -3668,25 +3644,25 @@ function b64ToBuffer(v: any): Buffer | null {
   }
 }
 
-/** 钥文件内容 → 钥状态。任何一处不合口径都回 {error}（调用方回退令牌并明示），绝不带病启用。
- *  除形状/算法/长度外还验公私钥配对：由私钥导出的公钥必须与文件登记的公钥逐字节一致。 */
+/** Key file contents -> key state. Any mismatch returns {error} (caller falls back to token auth and logs loudly).
+ *  Beyond shape/algorithm/length, also verifies key pair match: the public key derived from priv must equal pub byte-for-byte. */
 export function parseDeviceKeyData(data: any, filePath: string): { key: any } | { error: string } {
   const fail = (error: string) => ({ error });
-  if (!data || typeof data !== "object") return fail("钥文件不是 JSON 对象");
-  if (data.v !== 1) return fail("钥文件版本不支持（v=" + String(data.v) + "）");
+  if (!data || typeof data !== "object") return fail("Key file is not a JSON object");
+  if (data.v !== 1) return fail("Unsupported key file version (v=" + String(data.v) + ")");
   const deviceId = typeof data.deviceId === "string" ? data.deviceId.trim() : "";
-  if (!deviceId) return fail("钥文件缺 deviceId");
+  if (!deviceId) return fail("Key file is missing deviceId");
   const sign = data.sign;
   const box = data.box;
-  if (!sign || sign.alg !== "ed25519") return fail("sign 段缺失或算法不是 ed25519");
-  if (!box || box.alg !== "p256") return fail("box 段缺失或算法不是 p256");
+  if (!sign || sign.alg !== "ed25519") return fail("sign section is missing or algorithm is not ed25519");
+  if (!box || box.alg !== "p256") return fail("box section is missing or algorithm is not p256");
   const signPubDer = b64ToBuffer(sign.pub);
   const signPrivDer = b64ToBuffer(sign.priv);
   const boxPubDer = b64ToBuffer(box.pub);
   const boxPrivDer = b64ToBuffer(box.priv);
-  if (!signPubDer || !signPrivDer || !boxPubDer || !boxPrivDer) return fail("公私钥字段缺失或不是 base64");
-  if (signPubDer.length > PROTOCOL.limits.signPubKeyBytes) return fail("签名公钥长度超协议上限");
-  if (boxPubDer.length > PROTOCOL.limits.boxPubKeyBytes) return fail("box 公钥长度超协议上限");
+  if (!signPubDer || !signPrivDer || !boxPubDer || !boxPrivDer) return fail("Public/private key fields are missing or not base64");
+  if (signPubDer.length > PROTOCOL.limits.signPubKeyBytes) return fail("Signing public key length exceeds protocol limit");
+  if (boxPubDer.length > PROTOCOL.limits.boxPubKeyBytes) return fail("Box public key length exceeds protocol limit");
   let signPriv: any, signPub: any, boxPriv: any, boxPub: any;
   try {
     signPriv = crypto.createPrivateKey({ key: signPrivDer, format: "der", type: "pkcs8" });
@@ -3694,20 +3670,20 @@ export function parseDeviceKeyData(data: any, filePath: string): { key: any } | 
     boxPriv = crypto.createPrivateKey({ key: boxPrivDer, format: "der", type: "pkcs8" });
     boxPub = crypto.createPublicKey({ key: boxPubDer, format: "der", type: "spki" });
   } catch (e: any) {
-    return fail("密钥材料无法导入：" + (e?.message || String(e)));
+    return fail("Unable to import key material: " + (e?.message || String(e)));
   }
-  if (signPriv.asymmetricKeyType !== "ed25519" || signPub.asymmetricKeyType !== "ed25519") return fail("签名钥不是 Ed25519");
+  if (signPriv.asymmetricKeyType !== "ed25519" || signPub.asymmetricKeyType !== "ed25519") return fail("Signing key is not Ed25519");
   const curveOf = (k: any) => (k.asymmetricKeyDetails && k.asymmetricKeyDetails.namedCurve) || "";
   if (boxPriv.asymmetricKeyType !== "ec" || boxPub.asymmetricKeyType !== "ec" || curveOf(boxPriv) !== "prime256v1" || curveOf(boxPub) !== "prime256v1") {
-    return fail("box 钥不是 P-256");
+    return fail("Box key is not P-256");
   }
   try {
     const derivedSign = crypto.createPublicKey(signPriv).export({ format: "der", type: "spki" }) as Buffer;
-    if (!derivedSign.equals(signPubDer)) return fail("签名公私钥不配对（钥文件损坏）");
+    if (!derivedSign.equals(signPubDer)) return fail("Signing key pair does not match (key file corrupted)");
     const derivedBox = crypto.createPublicKey(boxPriv).export({ format: "der", type: "spki" }) as Buffer;
-    if (!derivedBox.equals(boxPubDer)) return fail("box 公私钥不配对（钥文件损坏）");
+    if (!derivedBox.equals(boxPubDer)) return fail("Box key pair does not match (key file corrupted)");
   } catch (e: any) {
-    return fail("公私钥配对校验失败：" + (e?.message || String(e)));
+    return fail("Key pair verification failed: " + (e?.message || String(e)));
   }
   const contentKeys: Record<string, string> = {};
   if (data.contentKeys && typeof data.contentKeys === "object") {
@@ -3772,9 +3748,9 @@ export function parseDeviceKeyData(data: any, filePath: string): { key: any } | 
   };
 }
 
-/** 桥启动时加载设备钥。回 {status:"none"}（环境变量未设——普通无钥环境，不算异常）、
- *  {status:"ok", key} 或 {status:"fallback", warning}（已配置钥却缺失/损坏/与 .env 的
- *  deviceId 不一致：回退令牌鉴权，warning 必须进日志明示，不许静默）。 */
+/** Load device key at bridge startup. Returns {status:"none"} (env var unset, normal token mode),
+ *  {status:"ok", key}, or {status:"fallback", warning} (configured key is missing/corrupted/mismatched with
+ *  PI_REMOTE_DEVICE_ID: fall back to token auth and log the warning loudly, never silently). */
 export function loadDeviceKey(env: any = process.env, fsImpl: any = fs): { status: string; key?: any; warning?: string } {
   const file = String((env && env[DEVICE_KEY_FILE_ENV]) || "").trim();
   if (!file) return { status: "none" };
@@ -3782,26 +3758,26 @@ export function loadDeviceKey(env: any = process.env, fsImpl: any = fs): { statu
   try {
     raw = fsImpl.readFileSync(file, "utf8");
   } catch (e: any) {
-    return { status: "fallback", warning: "设备钥文件读取失败（" + file + "：" + (e?.message || String(e)) + "），已回退令牌鉴权；如非本意请检查 " + DEVICE_KEY_FILE_ENV };
+    return { status: "fallback", warning: "Device key file could not be read (" + file + ": " + (e?.message || String(e)) + "); falling back to token authentication. Check " + DEVICE_KEY_FILE_ENV + " if unintended." };
   }
   let data: any;
   try {
     data = JSON.parse(raw);
   } catch {
-    return { status: "fallback", warning: "设备钥文件不是合法 JSON（" + file + "），已回退令牌鉴权" };
+    return { status: "fallback", warning: "Device key file is not valid JSON (" + file + "); falling back to token authentication." };
   }
   const parsed: any = parseDeviceKeyData(data, file);
   if (parsed.error) {
-    return { status: "fallback", warning: "设备钥文件不可用（" + file + "：" + parsed.error + "），已回退令牌鉴权" };
+    return { status: "fallback", warning: "Device key file is unusable (" + file + ": " + parsed.error + "); falling back to token authentication." };
   }
   const envId = String((env && env.PI_REMOTE_DEVICE_ID) || "").trim();
   if (envId && envId !== parsed.key.deviceId) {
-    return { status: "fallback", warning: "设备钥文件的 deviceId（" + parsed.key.deviceId + "）与 .env 的 PI_REMOTE_DEVICE_ID（" + envId + "）不一致，已回退令牌鉴权" };
+    return { status: "fallback", warning: "Device key file deviceId (" + parsed.key.deviceId + ") does not match PI_REMOTE_DEVICE_ID (" + envId + ") in .env; falling back to token authentication." };
   }
   return { status: "ok", key: parsed.key };
 }
 
-/** 本机当前持有的某账号 ACK（钥文件 contentKeys 里解出来恰好 32B 才算数，其余视同没有） */
+/** Current ACK held locally for an account (only counts when contentKeys decodes to exactly 32 bytes). */
 export function heldContentKey(key: any, accountId: string): Buffer | null {
   if (!key || !key.contentKeys) return null;
   const buf = b64ToBuffer(key.contentKeys[accountId]);
@@ -3863,8 +3839,8 @@ export function planContentKeyInstall(currentFp: string | null, newFp: string, o
   return "current";
 }
 
-/** 挑战签名（§3.3）：Ed25519 签 utf8(域分隔串)‖utf8(deviceId)‖relayNonce‖clientNonce。
- *  nonce 长度不合口径回 null（调用方不作答、不降级，本次连接等鉴权截止关闭）。 */
+/** Challenge signature (§3.3): Ed25519 sign utf8(domain) || utf8(deviceId) || relayNonce || clientNonce.
+ *  Returns null if nonce lengths are invalid (caller does not answer or downgrade; connection closes at auth timeout). */
 export function signAuthChallenge(key: any, relayNonceB64: any, clientNonceB64: any): string | null {
   const relayNonce = b64ToBuffer(relayNonceB64);
   const clientNonce = b64ToBuffer(clientNonceB64);
@@ -3878,7 +3854,7 @@ export function signAuthChallenge(key: any, relayNonceB64: any, clientNonceB64: 
   }
 }
 
-/** 验签（relay 侧将采用的同一验法，供测试自证与将来复用）：公钥 spki base64 + 同一签名输入。 */
+/** Signature verification (same logic used by relay; kept here for self-tests and reuse): spki base64 + same signed payload. */
 export function verifyAuthSignature(signPubB64: any, deviceId: string, relayNonceB64: any, clientNonceB64: any, sigB64: any): boolean {
   const signPubDer = b64ToBuffer(signPubB64);
   const relayNonce = b64ToBuffer(relayNonceB64);
@@ -3895,8 +3871,8 @@ export function verifyAuthSignature(signPubB64: any, deviceId: string, relayNonc
   }
 }
 
-/** 解开一份 ACK 交付（§3.2 包裹口径）：blob = {nonce, ct}，ct = AES-256-GCM 密文‖tag。
- *  上下文对不上（账号/任一指纹/对端 box 公钥）或密文被篡改一律回 null，不留半份钥。 */
+/** Unwrap an ACK grant (§3.2 wrapping format): blob = {nonce, ct}, ct = AES-256-GCM ciphertext || tag.
+ *  Returns null if context mismatches (account/fingerprints/peer box pub) or ciphertext is tampered. */
 export function unwrapAckGrant(key: any, accountId: string, grant: any, granterFp: string, granterBoxPubB64: any): Buffer | null {
   const nonce = b64ToBuffer(grant && grant.nonce);
   const ct = b64ToBuffer(grant && grant.ct);
@@ -3957,9 +3933,9 @@ export function wrapAckGrant(key: any, accountId: string, ack: any, recipientFp:
   }
 }
 
-/** ACK 存回钥文件：读-改-写防覆盖（先重读磁盘现状，只动 contentKeys 一个字段，其余原样），
- *  落盘纪律与 attach 写 .env 同源（tmp + 0600 + chmod + rename）。成功同步更新内存态；
- *  失败回 false（调用方留内存态并告警）。 */
+/** Persist ACK back into the key file: read-modify-write (re-read disk, modify only contentKeys, keep all other fields),
+ *  using atomic tmp + 0600 + chmod + rename like attach writes .env. Updates in-memory state on success;
+ *  returns false on failure (caller keeps in-memory state and warns). */
 export function storeAckInKeyFile(key: any, accountId: string, ack: Buffer, fsImpl: any = fs): boolean {
   let data: any;
   try {
@@ -4358,8 +4334,8 @@ export function encryptTextBlocksDeep(rck: Buffer, root: any, depth = 0): any {
 // ================ [source: extension/src/session-files.ts] ================
 function toEpoch(v: any): number {
   if (typeof v === "number" && Number.isFinite(v)) return v < 1e12 ? Math.round(v * 1000) : Math.round(v);
-  // SessionManager.list 的 created/modified 是 Date 对象，不是字符串：
-  // 以前只认 number/string，清单里所有会话的 updatedAt 都变成 0，排序和“最近会话”全失效。
+  // SessionManager.list returns Date objects for created/modified, not strings:
+  // previously only number/string were handled, leaving updatedAt as 0 and breaking sorting / recent sessions.
   if (v instanceof Date) {
     const t = v.getTime();
     return Number.isFinite(t) ? t : 0;
@@ -4373,7 +4349,7 @@ function toEpoch(v: any): number {
   return 0;
 }
 
-/** 当前 cwd 加上 PI_REMOTE_PROJECTS，去重。清单以这些目录的 SessionManager.list 为准。 */
+/** Current cwd plus PI_REMOTE_PROJECTS, deduplicated. The manifest reflects SessionManager.list for these directories. */
 export function manifestProjectDirs(cwd: any, env: any = process.env, platform: string = process.platform) {
   const parts = String((env && env.PI_REMOTE_PROJECTS) || "")
     .split(";")
@@ -4385,7 +4361,7 @@ export function manifestProjectDirs(cwd: any, env: any = process.env, platform: 
   for (const p of parts) {
     let resolved = p;
     try {
-      // 符号链接要解开：pi 按真实路径给会话目录起名，白名单写链接时 SessionManager.list 会扑空
+      // Resolve symlinks: pi names session directories by real path, so an allowlisted symlink misses in SessionManager.list.
       resolved = realDir(p, platform);
     } catch {}
     const key = caseInsensitivePaths(platform) ? resolved.toLowerCase() : resolved;
@@ -4396,7 +4372,7 @@ export function manifestProjectDirs(cwd: any, env: any = process.env, platform: 
   return out;
 }
 
-/** 父会话路径归一：SessionInfo 叫 parentSessionPath、文件头/清单行叫 parentSession，两口径同值。 */
+/** Normalize parent session path: SessionInfo uses parentSessionPath while headers/manifest rows use parentSession. */
 export function sessionParentPathOf(raw: any): string | null {
   const value = raw && (raw.parentSession ?? raw.parentSessionPath);
   return typeof value === "string" && value ? value.replace(/\\/g, "/") : null;
@@ -4436,22 +4412,22 @@ export function normalizeSessionEntry(raw: any, cwd: any, platform: string = pro
     id,
     path: filePath.replace(/\\/g, "/"),
     name: raw.name ? String(raw.name) : null,
-    // 与房间注册、attach 上报同一写法（D:\x）；不能改成正斜杠，名册会多出 D:/x 一种写法
+    // Match the canonical format used by room_register and attach (D:\x); switching to forward slashes creates duplicate D:/x entries in the roster.
     cwd: canonicalCwd(raw.cwd || cwd || "", platform),
     firstMessage: clipFirstMessage(raw.firstMessage),
     messageCount: Number.isFinite(messageCount) ? messageCount : 0,
     sizeBytes,
     createdAt: toEpoch(raw.createdAt ?? raw.created),
     updatedAt: toEpoch(raw.updatedAt ?? raw.modified ?? raw.updated),
-    // fork 谱系（R3-3 第 3 项）：父会话文件路径。数据源已核实——pi 的 SessionHeader.parentSession
-    // 与 SessionManager.list 的 SessionInfo.parentSessionPath 同值同义，都是 fork 时写下的父路径。
+    // Fork lineage (R3-3 item 3): parent session file path. Both pi's SessionHeader.parentSession
+    // and SessionManager.list's SessionInfo.parentSessionPath carry the same parent path written on fork.
     parentSession: sessionParentPathOf(raw),
     ...(lastModel ? { lastModel } : {}),
     ...(lastThinkingLevel ? { lastThinkingLevel } : {}),
   };
 }
 
-/** 全量或增量清单帧。超过 maxBatch 时只留 updatedAt 最新的一批，并标 truncated。 */
+/** Full or incremental manifest frame. When exceeding maxBatch, keeps the newest entries by updatedAt and marks truncated. */
 export function buildSessionManifest(opts: any) {
   const now = Number(opts && opts.now) || Date.now();
   const activeId = opts && opts.activeId != null ? String(opts.activeId) : "";
@@ -4481,8 +4457,8 @@ export function buildSessionManifest(opts: any) {
   if (rows.length > maxBatch) {
     sessions = rows.slice(0, maxBatch);
     truncated = true;
-    // 截断也要保住活动会话那一行：否则 >200 会话时全量帧里可能一个 active 都没有，
-    // 手机端「现在开着哪个」直接丢（用末尾位置换，不要打乱 updatedAt 倒序）
+    // Preserve the active session row even when truncated: otherwise with >200 sessions the full frame could lack an active entry
+    // and lose the "currently open" marker on mobile (replace the tail slot to keep updatedAt descending order).
     const active = activeId ? rows.find((r: any) => r.id === activeId) : null;
     if (active && !sessions.some((r: any) => r.id === active.id)) {
       sessions = [...sessions.slice(0, Math.max(0, maxBatch - 1)), active];
@@ -4509,7 +4485,7 @@ export function sessionIdFromPath(p: any) {
   return base;
 }
 
-/** 只读会话文件第一行头，取出 session id。读失败则退回文件名。 */
+/** Read only the first header line of a session file to extract the session id. Falls back to the filename on failure. */
 export function sessionIdFromFile(p: string) {
   let fd: any = null;
   try {
@@ -4537,10 +4513,10 @@ export async function defaultSessionLister(cwd: string) {
   return (await SM.list(cwd)) || [];
 }
 
-/** ================= 未载入会话的文件级操作（不需要活动房间） =================
- *  改名/导出/冷 fork 都只碰目标 .jsonl：路径先过 jailSessionPath，再按文件自身解析。
- *  改名与冷 fork 是**纯文件实现**，不依赖 pi 包；大文件逐块流式扫描/写出，内存上限是
- *  “单行字节数”，不会把整份会话读进内存。损坏行、越界路径、权限错误仍然明确报错。 */
+/** ================= File-level operations on unloaded sessions (no active room required) =================
+ *  Rename, export, and cold fork touch only the target .jsonl: the path passes jailSessionPath first, then is parsed directly.
+ *  Rename and cold fork are pure file implementations with no pi package dependency; large files are streamed in chunks
+ *  so memory is bounded by a single line rather than the whole file. Corrupted lines, out-of-bounds paths, and permission errors still fail explicitly. */
 export const SESSION_FILE_EXPORT_DEFAULT_BYTES = 512 * 1024;
 
 export const SESSION_FILE_EXPORT_MAX_BYTES = 2 * 1024 * 1024;
@@ -4549,7 +4525,7 @@ export const SESSION_FILE_TEXT_READ_MAX_BYTES = 8 * 1024 * 1024;
 
 const SESSION_FILE_SCAN_CHUNK = 256 * 1024;
 
-/** 单行上限：一行可能含 base64 图片，允许远大于 8MB，但不能无界。 */
+/** Single-line cap: a line may contain a base64 image, so allow well over 8 MB without being unbounded. */
 const SESSION_FILE_LINE_MAX_BYTES = 64 * 1024 * 1024;
 
 export const SESSION_INFO_NAME_MAX = 200;
@@ -4561,23 +4537,23 @@ export function formatBytes(n: number): string {
   return v + " B";
 }
 
-/** fs 错误 → 带真实原因的 RemoteError。没有权限不能伪装成“文件不存在”。 */
+/** Convert fs errors to RemoteError with the real cause. Permission errors must not masquerade as "file not found". */
 export function sessionFileError(e: any, action: string): RemoteError {
   if (e instanceof RemoteError) return e;
   const code = e && typeof e.code === "string" ? e.code : "";
-  const detail = String((e && e.message) || e || "未知错误");
-  if (code === "ENOENT") return new RemoteError("not_found", action + "失败：文件不存在（" + detail + "）");
-  if (code === "EACCES" || code === "EPERM") return new RemoteError("internal", action + "失败：没有权限（" + detail + "）");
-  if (code === "EISDIR") return new RemoteError("bad_args", action + "失败：目标是目录");
-  return new RemoteError("internal", action + "失败：" + detail);
+  const detail = String((e && e.message) || e || "Unknown error");
+  if (code === "ENOENT") return new RemoteError("not_found", action + " failed: file not found (" + detail + ")");
+  if (code === "EACCES" || code === "EPERM") return new RemoteError("internal", action + " failed: permission denied (" + detail + ")");
+  if (code === "EISDIR") return new RemoteError("bad_args", action + " failed: target is a directory");
+  return new RemoteError("internal", action + " failed: " + detail);
 }
 
-/** 严格读取会话文件：每条非空行都必须是 JSON 对象，且要有合法 session 头。
- *  与 pi 的宽容加载不同：改名/冷 fork 写回时不能把损坏行留在新文件里，所以这里先明确报错。 */
+/** Strictly read a session file: every non-empty line must be a JSON object, starting with a valid session header.
+ *  Unlike pi's lenient loader, rename/cold fork must not copy corrupted lines into the new file, so fail explicitly here. */
 export function readSessionFileStrict(p: string, action: string): { text: string; header: any; entries: any[] } {
   let st: any;
   try { st = fs.statSync(p); } catch (e: any) { throw sessionFileError(e, action); }
-  if (!st.isFile()) throw new RemoteError("bad_args", action + "失败：不是普通文件");
+  if (!st.isFile()) throw new RemoteError("bad_args", action + " failed: not a regular file");
   let text = "";
   try { text = fs.readFileSync(p, "utf8"); } catch (e: any) { throw sessionFileError(e, action); }
   const lines = text.split(/\r?\n/);
@@ -4585,21 +4561,21 @@ export function readSessionFileStrict(p: string, action: string): { text: string
   for (let i = 0; i < lines.length; i += 1) {
     if (!lines[i].trim()) continue;
     let entry: any;
-    try { entry = JSON.parse(lines[i]); } catch { throw new RemoteError("internal", action + "失败：会话文件第 " + (i + 1) + " 行不是合法 JSON（文件可能损坏）"); }
+    try { entry = JSON.parse(lines[i]); } catch { throw new RemoteError("internal", action + " failed: line " + (i + 1) + " of the session file is not valid JSON (file may be corrupted)"); }
     if (!entry || typeof entry !== "object" || Array.isArray(entry)) {
-      throw new RemoteError("internal", action + "失败：会话文件第 " + (i + 1) + " 行不是 pi 会话条目（文件可能损坏）");
+      throw new RemoteError("internal", action + " failed: line " + (i + 1) + " of the session file is not a pi session entry (file may be corrupted)");
     }
     parsed.push(entry);
   }
-  // pi 会话文件的第一条非空行必须是 session 头；后面再出现“session”条目按普通损坏数据拒绝。
+  // The first non-empty line of a pi session file must be the session header; later "session" entries are rejected as corruption.
   const header = parsed.length ? parsed[0] : null;
   if (!header || header.type !== "session" || typeof header.id !== "string" || !header.id) {
-    throw new RemoteError("internal", action + "失败：不是有效的 pi 会话文件（缺少 session 头）");
+    throw new RemoteError("internal", action + " failed: not a valid pi session file (missing session header)");
   }
   return { text, header, entries: parsed.slice(1) };
 }
 
-/** 流式扫描得到的条目元数据。只保留定位/链信息，不缓存正文；大文件的内存与正文大小无关。 */
+/** Entry metadata gathered by streaming scan. Keeps only offsets and chain links without caching bodies, so memory does not scale with message size. */
 export type SessionEntryMeta = {
   id: string;
   parentId: string | null;
@@ -4622,14 +4598,14 @@ export type SessionFileScan = {
   labels: Map<string, { label: string; timestamp?: string }> | null;
 };
 
-/** 严格流式扫描会话文件：逐块读、逐行 JSON 解析，不把整份文件读进内存。
- *  - 每条非空行必须是 JSON 对象；第一行必须是合法 session 头；后面的 session 头视为损坏。
- *  - entries=true 时额外建 id→元数据 索引与 label 表（冷 fork 用），正文仍不驻留。
- *  - 损坏/超长行/IO 错误都明确报 error；调用方不会拿到半份结果去写文件。 */
+/** Strictly scan a session file as a stream: reads chunks and parses JSON line by line without loading the whole file.
+ *  - Every non-empty line must be a JSON object; the first line must be a valid session header; later session headers are treated as corruption.
+ *  - When entries=true, also builds the id -> metadata index and label map (for cold fork), still without retaining body text.
+ *  - Corrupted/oversized lines and IO errors throw explicitly so callers never write partial output. */
 export function scanSessionFile(p: string, action: string, opts: { entries?: boolean } = {}): SessionFileScan {
   let st: any;
   try { st = fs.statSync(p); } catch (e: any) { throw sessionFileError(e, action); }
-  if (!st.isFile()) throw new RemoteError("bad_args", action + "失败：不是普通文件");
+  if (!st.isFile()) throw new RemoteError("bad_args", action + " failed: not a regular file");
   const byId = opts.entries ? new Map<string, SessionEntryMeta>() : null;
   const labels = opts.entries ? new Map<string, { label: string; timestamp?: string }>() : null;
   let header: any = null;
@@ -4641,30 +4617,30 @@ export function scanSessionFile(p: string, action: string, opts: { entries?: boo
 
   const lineTooLarge = (n: number) => new RemoteError(
     "internal",
-    action + "失败：会话文件第 " + n + " 行超过单行上限 " + formatBytes(SESSION_FILE_LINE_MAX_BYTES) + "（文件可能损坏）",
+    action + " failed: line " + n + " of the session file exceeds the single-line limit of " + formatBytes(SESSION_FILE_LINE_MAX_BYTES) + " (file may be corrupted)",
   );
   const handleLine = (buf: Buffer, offset: number, length: number) => {
     lineNo += 1;
     if (length > SESSION_FILE_LINE_MAX_BYTES) throw lineTooLarge(lineNo);
     let text = buf.toString("utf8");
     if (lineNo === 1) text = text.replace(/^\uFEFF/, "");
-    if (!text.trim()) return; // 空行不影响行号/头校验
+    if (!text.trim()) return; // Blank lines do not affect line numbers or header validation.
     let entry: any;
     try { entry = JSON.parse(text); } catch {
-      throw new RemoteError("internal", action + "失败：会话文件第 " + lineNo + " 行不是合法 JSON（文件可能损坏）");
+      throw new RemoteError("internal", action + " failed: line " + lineNo + " of the session file is not valid JSON (file may be corrupted)");
     }
     if (!entry || typeof entry !== "object" || Array.isArray(entry)) {
-      throw new RemoteError("internal", action + "失败：会话文件第 " + lineNo + " 行不是 pi 会话条目（文件可能损坏）");
+      throw new RemoteError("internal", action + " failed: line " + lineNo + " of the session file is not a pi session entry (file may be corrupted)");
     }
     if (!header) {
       if (entry.type !== "session" || typeof entry.id !== "string" || !entry.id) {
-        throw new RemoteError("internal", action + "失败：不是有效的 pi 会话文件（缺少 session 头）");
+        throw new RemoteError("internal", action + " failed: not a valid pi session file (missing session header)");
       }
       header = entry;
       return;
     }
     if (entry.type === "session") {
-      throw new RemoteError("internal", action + "失败：会话文件第 " + lineNo + " 行重复出现 session 头（文件可能损坏）");
+      throw new RemoteError("internal", action + " failed: duplicate session header on line " + lineNo + " of the session file (file may be corrupted)");
     }
     entryCount += 1;
     if (entry.type === "message") messageCount += 1;
@@ -4744,7 +4720,7 @@ export function scanSessionFile(p: string, action: string, opts: { entries?: boo
   } finally {
     if (fd !== null) { try { fs.closeSync(fd); } catch {} }
   }
-  if (!header) throw new RemoteError("internal", action + "失败：不是有效的 pi 会话文件（缺少 session 头）");
+  if (!header) throw new RemoteError("internal", action + " failed: not a valid pi session file (missing session header)");
   return {
     header,
     size: st.size,
@@ -4758,18 +4734,18 @@ export function scanSessionFile(p: string, action: string, opts: { entries?: boo
   };
 }
 
-/** 大文件写入：Node 的 writeSync 可能短写，必须循环到写满；按 UTF-8 Buffer 写，避免重复编码。 */
+/** Write helper for large files: Node's writeSync may perform short writes, so loop until complete using a UTF-8 Buffer to avoid re-encoding. */
 export function writeAllSync(fd: any, text: string): void {
   const buf = Buffer.from(text, "utf8");
   let off = 0;
   while (off < buf.length) {
     const n = fs.writeSync(fd, buf, off, buf.length - off);
-    if (!n) throw new Error("写入返回 0 字节");
+    if (!n) throw new Error("Write returned 0 bytes");
     off += n;
   }
 }
 
-/** 按偏移读满一行；源文件在读的过程中被截断时返回 false（调用方按“已变化”报错）。 */
+/** Read a full line by offset; returns null if the source file was truncated mid-read so the caller can report it as changed. */
 export function readAllSync(fd: any, length: number, position: number): Buffer | null {
   const buf = Buffer.alloc(length);
   let off = 0;
@@ -4781,22 +4757,22 @@ export function readAllSync(fd: any, length: number, position: number): Buffer |
   return buf;
 }
 
-/** 只读会话文件第一行（session 头），用于校验刚写出的 fork 结果；不读整份文件。 */
+/** Read only the first line (session header) to validate a newly written fork without reading the entire file. */
 export function readSessionHeaderLine(p: string, action: string): any {
   let fd: any = null;
   try {
     fd = fs.openSync(p, "r");
     const buf = Buffer.alloc(256 * 1024);
     const n = fs.readSync(fd, buf, 0, buf.length, 0);
-    if (!n) throw new RemoteError("internal", action + "失败：新会话文件为空");
+    if (!n) throw new RemoteError("internal", action + " failed: new session file is empty");
     const nl = buf.subarray(0, n).indexOf(0x0a);
     const line = buf.subarray(0, nl >= 0 ? nl : n).toString("utf8").replace(/^\uFEFF/, "");
     let header: any;
     try { header = JSON.parse(line); } catch {
-      throw new RemoteError("internal", action + "失败：新会话文件头不是合法 JSON");
+      throw new RemoteError("internal", action + " failed: new session file header is not valid JSON");
     }
     if (!header || header.type !== "session" || typeof header.id !== "string" || !header.id) {
-      throw new RemoteError("internal", action + "失败：新会话文件缺少 session 头");
+      throw new RemoteError("internal", action + " failed: new session file is missing session header");
     }
     return header;
   } catch (e: any) {
@@ -4806,7 +4782,7 @@ export function readSessionHeaderLine(p: string, action: string): any {
   }
 }
 
-/** 流式索引里到指定节点（缺省为活动叶）的路径（root → target）；坏 parent 链只保留能走到的部分。 */
+/** Path in the streaming index to the specified node (default: active leaf) from root -> target; broken parent chains keep only the reachable portion. */
 export function pathFromScan(scan: SessionFileScan, leafId?: string | null): SessionEntryMeta[] {
   const byId = scan.byId;
   const startId = leafId !== undefined ? leafId : scan.lastId;
@@ -4824,12 +4800,12 @@ export function pathFromScan(scan: SessionFileScan, leafId?: string | null): Ses
   return out.reverse();
 }
 
-/** 流式索引里的活动叶路径（root → leaf）；坏 parent 链只保留能走到的部分。 */
+/** Active leaf path in the streaming index (root -> leaf); broken parent chains keep only the reachable portion. */
 export function activeSessionPathFromScan(scan: SessionFileScan): SessionEntryMeta[] {
   return pathFromScan(scan, scan.lastId);
 }
 
-/** 当前活动叶路径（root → leaf）；坏 parent 链只保留能走到的部分。 */
+/** Current active leaf path (root -> leaf); broken parent chains keep only the reachable portion. */
 function activeSessionPath(entries: any[]): any[] {
   const byId = new Map<string, any>();
   for (const e of entries) if (e && typeof e.id === "string") byId.set(e.id, e);
@@ -4851,7 +4827,7 @@ function contentTextOf(message: any): string {
   return c.filter((b: any) => b && b.type === "text").map((b: any) => String(b.text || "")).join("\n");
 }
 
-/** 没有 pi 包时的文本导出兜底：格式与 pi 的 serializeConversation 接近，只用于旧环境/测试。 */
+/** Fallback text export when the pi package is unavailable: approximates pi's serializeConversation for legacy environments/tests. */
 export function fallbackConversationText(entries: any[]): string {
   const parts: string[] = [];
   for (const entry of activeSessionPath(entries)) {
@@ -4887,18 +4863,18 @@ export function fallbackConversationText(entries: any[]): string {
 }
 
 // ================ [source: extension/src/config-bridge.ts] ================
-/* ================= 设置写桥（settings_set） =================
+/* ================= Settings write bridge (settings_set) =================
  *
- * pi 1.3 的扩展 API 只有只读 `pi.getSettings()`；运行中的 SettingsManager 把设置缓存在内存里，
- * 扩展拿不到它的 setter，也没有事件上下文的 reload。即便经 pi 的 jiti alias import 到公开的
- * SettingsManager 类，也只能 create 出第二个实例（改不到宿主实例）。所以写桥只做两件事：
- *   1. 把**白名单字段**合并进 `~/.pi/agent/settings.json`（或 PI_CODING_AGENT_DIR 指定的 agentDir）；
- *   2. 诚实返回 restartRequired——运行中的进程不会热更新。
- * 研究证据、白名单、写后生效条件见 DOC/76-settings-write-bridge.md。
+ * pi 1.3's extension API exposes only read-only `pi.getSettings()`; the running SettingsManager caches settings in memory,
+ * without a setter or event-ctx reload. Importing SettingsManager via jiti alias only creates a separate instance.
+ * So this write bridge does two things:
+ *   1. Merge **allowlisted fields** into `~/.pi/agent/settings.json` (or agentDir from PI_CODING_AGENT_DIR);
+ *   2. Honestly return restartRequired — the running process does not hot-reload.
+ * See DOC/76-settings-write-bridge.md for details.
  *
- * 纪律：只写全局 agentDir，不碰项目本地 `.pi/settings.json`；不返回路径、完整设置或任何密钥；
- * 只接受白名单字段（未知字段 bad_args）；现有 JSON 解析失败/顶层不是对象/嵌套容器不是对象时
- * 一律拒绝，绝不覆盖原文件。原子写：同目录 .tmp → fsync → chmod 0600 → rename。 */
+ * Rules: write global agentDir only (never project-local `.pi/settings.json`); never return paths, full settings, or secrets;
+ * reject unknown fields with bad_args; refuse to overwrite invalid JSON or non-object containers.
+ * Atomic write: same-dir .tmp -> fsync -> chmod 0600 -> rename. */
 export const SETTINGS_THINKING_LEVELS = ["off", "minimal", "low", "medium", "high", "xhigh", "max"];
 
 const SETTINGS_DEFAULT_PROJECT_TRUST = ["ask", "always", "never"];
@@ -4942,7 +4918,7 @@ function settingsIsObject(v: any): boolean {
   return v !== null && typeof v === "object" && !Array.isArray(v);
 }
 
-/** agentDir 解析：PI_CODING_AGENT_DIR 优先，否则 ~/.pi/agent。不把绝对路径回传远端。 */
+/** Resolve agentDir: PI_CODING_AGENT_DIR takes precedence, otherwise ~/.pi/agent. Never return absolute paths remotely. */
 export function settingsAgentDir(env: any = process.env, home: string = os.homedir()): string {
   const raw = String((env && env.PI_CODING_AGENT_DIR) || "").trim();
   let dir: string;
@@ -4953,14 +4929,13 @@ export function settingsAgentDir(env: any = process.env, home: string = os.homed
     else if (/^file:\/\//i.test(raw)) dir = fileURLToPath(raw);
     else dir = path.resolve(raw);
   } catch {
-    // 不把 env 里的路径/URL 回传；调用方只需要知道“目录配置无法解析”
-    throw new RemoteError("internal", "无法解析设置目录（检查 PI_CODING_AGENT_DIR）");
+    // Do not echo the path/URL from env back to the caller
+    throw new RemoteError("internal", "Unable to resolve settings directory (check PI_CODING_AGENT_DIR)");
   }
   return dir;
 }
 
-/** 全局设置文件路径。与 pi 的 getAgentDir() 同口径：PI_CODING_AGENT_DIR 优先，否则 ~/.pi/agent。
- *  home 可注入，测试用；生产传默认值。不读项目本地设置。 */
+/** Global settings file path (matches pi's getAgentDir()). Injectable home for tests; never reads project-local settings. */
 export function settingsFilePath(env: any = process.env, home: string = os.homedir()): string {
   return path.join(settingsAgentDir(env, home), "settings.json");
 }
@@ -4977,27 +4952,27 @@ export function mcpFilePath(env: any = process.env, home: string = os.homedir())
   return path.join(settingsAgentDir(env, home), "mcp.json");
 }
 
-/** IO 失败只回错误码，不回 fs 错误里的绝对路径（避免把用户目录带到远端）。 */
+/** On I/O failure return only the error code, never raw fs paths. */
 function settingsIoFailure(action: string, e: any): never {
   const code = e && typeof e.code === "string" && /^[A-Z0-9_]+$/.test(e.code) ? e.code : "";
-  throw new RemoteError("internal", action + (code ? "（" + code + "）" : ""));
+  throw new RemoteError("internal", action + (code ? " (" + code + ")" : ""));
 }
 
 function settingsBadArg(field: string, detail: string): never {
-  throw new RemoteError("bad_args", "设置 " + field + " " + detail);
+  throw new RemoteError("bad_args", "Setting " + field + " " + detail);
 }
 
 function validateStringList(field: string, value: any, limit: number, maxLen: number): string[] {
-  if (!Array.isArray(value)) settingsBadArg(field, "必须是字符串数组或 null");
-  if (value.length > limit) settingsBadArg(field, "条目过多（上限 " + limit + "）");
+  if (!Array.isArray(value)) settingsBadArg(field, "must be a string array or null");
+  if (value.length > limit) settingsBadArg(field, "too many entries (limit: " + limit + ")");
   const seen = new Set<string>();
   const out: string[] = [];
   for (const item of value) {
-    if (typeof item !== "string") settingsBadArg(field, "数组项必须是字符串");
+    if (typeof item !== "string") settingsBadArg(field, "array items must be strings");
     const text = item.trim();
-    if (!text) settingsBadArg(field, "数组项不能为空");
-    if (text.length > maxLen) settingsBadArg(field, "数组项过长（上限 " + maxLen + " 字符）");
-    if (/[\u0000-\u001f\u007f]/.test(text)) settingsBadArg(field, "数组项不能包含控制字符");
+    if (!text) settingsBadArg(field, "array items cannot be empty");
+    if (text.length > maxLen) settingsBadArg(field, "array item is too long (limit: " + maxLen + " chars)");
+    if (/[\u0000-\u001f\u007f]/.test(text)) settingsBadArg(field, "array items cannot contain control characters");
     if (!seen.has(text)) {
       seen.add(text);
       out.push(text);
@@ -5006,13 +4981,13 @@ function validateStringList(field: string, value: any, limit: number, maxLen: nu
   return out;
 }
 
-/** 单个白名单字段的类型/范围校验。值与 pi settings-schema 对齐。 */
+/** Type/range validation for a single allowlisted field, matching pi's settings schema. */
 function validateSettingValue(field: string, value: any): any {
   switch (field) {
     case "steeringMode":
     case "followUpMode":
       if (typeof value !== "string" || SETTINGS_DELIVERY_MODES.indexOf(value) < 0) {
-        settingsBadArg(field, "只能是 one-at-a-time 或 all");
+        settingsBadArg(field, "must be one-at-a-time or all");
       }
       return value;
     case "compaction.enabled":
@@ -5021,32 +4996,32 @@ function validateSettingValue(field: string, value: any): any {
     case "enableSkillCommands":
     case "images.blockImages":
     case "images.autoResize":
-      if (typeof value !== "boolean") settingsBadArg(field, "必须是布尔值");
+      if (typeof value !== "boolean") settingsBadArg(field, "must be a boolean");
       return value;
     case "compaction.reserveTokens":
     case "compaction.keepRecentTokens":
       if (typeof value !== "number" || !Number.isSafeInteger(value) || value < 0) {
-        settingsBadArg(field, "必须是非负安全整数");
+        settingsBadArg(field, "must be a non-negative safe integer");
       }
       return value;
     case "defaultProjectTrust":
       if (typeof value !== "string" || SETTINGS_DEFAULT_PROJECT_TRUST.indexOf(value) < 0) {
-        settingsBadArg(field, "只能是 ask、always 或 never");
+        settingsBadArg(field, "must be ask, always, or never");
       }
       return value;
     case "defaultThinkingLevel":
       if (value === null) return null;
       if (typeof value !== "string" || SETTINGS_THINKING_LEVELS.indexOf(value) < 0) {
-        settingsBadArg(field, "不是 pi 合法档位（" + SETTINGS_THINKING_LEVELS.join("/") + "）");
+        settingsBadArg(field, "is not a valid pi level (" + SETTINGS_THINKING_LEVELS.join("/") + ")");
       }
       return value;
     case "defaultModel":
     case "defaultProvider": {
-      if (typeof value !== "string") settingsBadArg(field, "必须是字符串");
+      if (typeof value !== "string") settingsBadArg(field, "must be a string");
       const text = value.trim();
-      if (!text) settingsBadArg(field, "不能为空");
-      if (text.length > SETTINGS_STRING_MAX) settingsBadArg(field, "过长（上限 " + SETTINGS_STRING_MAX + " 字符）");
-      if (/[\u0000-\u001f\u007f]/.test(text)) settingsBadArg(field, "不能包含控制字符");
+      if (!text) settingsBadArg(field, "cannot be empty");
+      if (text.length > SETTINGS_STRING_MAX) settingsBadArg(field, "is too long (limit: " + SETTINGS_STRING_MAX + " chars)");
+      if (/[\u0000-\u001f\u007f]/.test(text)) settingsBadArg(field, "cannot contain control characters");
       return text;
     }
     case "enabledModels":
@@ -5062,31 +5037,31 @@ function validateSettingValue(field: string, value: any): any {
     }
     case "packages": {
       if (value === null) return null;
-      if (!Array.isArray(value)) settingsBadArg(field, "必须是数组或 null");
-      if (value.length > 200) settingsBadArg(field, "条目过多（上限 200）");
+      if (!Array.isArray(value)) settingsBadArg(field, "must be an array or null");
+      if (value.length > 200) settingsBadArg(field, "too many entries (limit: 200)");
       const seenSources = new Set<string>();
       const out: any[] = [];
       for (const item of value) {
         if (typeof item === "string") {
           const text = item.trim();
-          if (!text) settingsBadArg(field, "包来源不能为空");
-          if (text.length > SETTINGS_RESOURCE_STRING_MAX) settingsBadArg(field, "包来源过长（上限 " + SETTINGS_RESOURCE_STRING_MAX + " 字符）");
-          if (/[\u0000-\u001f\u007f]/.test(text)) settingsBadArg(field, "包来源不能包含控制字符");
+          if (!text) settingsBadArg(field, "package source cannot be empty");
+          if (text.length > SETTINGS_RESOURCE_STRING_MAX) settingsBadArg(field, "package source is too long (limit: " + SETTINGS_RESOURCE_STRING_MAX + " chars)");
+          if (/[\u0000-\u001f\u007f]/.test(text)) settingsBadArg(field, "package source cannot contain control characters");
           if (!seenSources.has(text)) {
             seenSources.add(text);
             out.push(text);
           }
           continue;
         }
-        if (!settingsIsObject(item)) settingsBadArg(field, "数组项必须是字符串或对象");
+        if (!settingsIsObject(item)) settingsBadArg(field, "array items must be strings or objects");
         for (const k of Object.keys(item)) {
-          if (SETTINGS_FORBIDDEN_KEYS.has(k)) settingsBadArg(field, "包含禁用键名");
+          if (SETTINGS_FORBIDDEN_KEYS.has(k)) settingsBadArg(field, "contains a forbidden key");
         }
-        if (typeof item.source !== "string") settingsBadArg(field, "对象项必须包含字符串 source");
+        if (typeof item.source !== "string") settingsBadArg(field, "object items must include a string source");
         const src = item.source.trim();
-        if (!src) settingsBadArg(field, "包 source 不能为空");
-        if (src.length > SETTINGS_RESOURCE_STRING_MAX) settingsBadArg(field, "包 source 过长（上限 " + SETTINGS_RESOURCE_STRING_MAX + " 字符）");
-        if (/[\u0000-\u001f\u007f]/.test(src)) settingsBadArg(field, "包 source 不能包含控制字符");
+        if (!src) settingsBadArg(field, "package source cannot be empty");
+        if (src.length > SETTINGS_RESOURCE_STRING_MAX) settingsBadArg(field, "package source is too long (limit: " + SETTINGS_RESOURCE_STRING_MAX + " chars)");
+        if (/[\u0000-\u001f\u007f]/.test(src)) settingsBadArg(field, "package source cannot contain control characters");
         const normalizedObj: Record<string, any> = { source: src };
         for (const fk of PACKAGE_FILTER_KEYS) {
           if (item[fk] !== undefined) {
@@ -5102,54 +5077,54 @@ function validateSettingValue(field: string, value: any): any {
     }
     case "modelThinkingLevels": {
       if (value === null) return null;
-      if (!settingsIsObject(value)) settingsBadArg(field, "必须是对象或 null");
+      if (!settingsIsObject(value)) settingsBadArg(field, "must be an object or null");
       const keys = Object.keys(value);
-      if (keys.length > 200) settingsBadArg(field, "条目过多（上限 200）");
+      if (keys.length > 200) settingsBadArg(field, "too many entries (limit: 200)");
       const out: Record<string, string> = {};
       for (const rawKey of keys) {
-        if (SETTINGS_FORBIDDEN_KEYS.has(rawKey)) settingsBadArg(field, "包含禁用键名");
+        if (SETTINGS_FORBIDDEN_KEYS.has(rawKey)) settingsBadArg(field, "contains a forbidden key");
         const k = String(rawKey).trim();
         if (!k || k.length > SETTINGS_STRING_MAX || /[\u0000-\u001f\u007f]/.test(k)) {
-          settingsBadArg(field, "模型键不合法");
+          settingsBadArg(field, "invalid model key");
         }
         const lvl = value[rawKey];
         if (lvl === null || lvl === undefined) continue;
         if (typeof lvl !== "string" || SETTINGS_THINKING_LEVELS.indexOf(lvl) < 0) {
-          settingsBadArg(field, "思考档位不合法（" + SETTINGS_THINKING_LEVELS.join("/") + "）");
+          settingsBadArg(field, "invalid thinking level (" + SETTINGS_THINKING_LEVELS.join("/") + ")");
         }
         out[k] = lvl;
       }
       return out;
     }
     default:
-      return settingsBadArg(field, "不在写桥白名单");
+      return settingsBadArg(field, "is not in the write bridge allowlist");
   }
 }
 
-/** 校验补丁并归一成「点号扁平键」→ 值。支持嵌套（compaction/images 对象）与点号扁平两种写法；
- *  未知字段、重复字段、空补丁、model/provider 不成对一律 bad_args。 */
+/** Validate patch and flatten to dotted keys. Accepts nested (compaction/images) and dotted forms;
+ *  rejects unknown/duplicate keys, empty patches, and unpaired defaultModel/defaultProvider with bad_args. */
 export function validateSettingsPatch(patch: any): Record<string, any> {
-  if (!settingsIsObject(patch)) throw new RemoteError("bad_args", "settings_set 需要 settings 对象");
+  if (!settingsIsObject(patch)) throw new RemoteError("bad_args", "settings_set requires a settings object");
   const keys = Object.keys(patch);
-  if (!keys.length) throw new RemoteError("bad_args", "settings_set 至少要有一个设置项");
+  if (!keys.length) throw new RemoteError("bad_args", "settings_set requires at least one setting");
   if (keys.length > SETTINGS_PATCH_MAX_FIELDS) {
-    throw new RemoteError("bad_args", "settings_set 一次最多 " + SETTINGS_PATCH_MAX_FIELDS + " 个设置项");
+    throw new RemoteError("bad_args", "settings_set accepts up to " + SETTINGS_PATCH_MAX_FIELDS + " settings at a time");
   }
   const out: Record<string, any> = Object.create(null);
   const add = (field: string, value: any) => {
-    if (Object.prototype.hasOwnProperty.call(out, field)) settingsBadArg(field, "重复出现");
+    if (Object.prototype.hasOwnProperty.call(out, field)) settingsBadArg(field, "is duplicated");
     out[field] = validateSettingValue(field, value);
   };
   for (const key of keys) {
-    if (SETTINGS_FORBIDDEN_KEYS.has(key)) settingsBadArg(key, "不是允许的设置名");
+    if (SETTINGS_FORBIDDEN_KEYS.has(key)) settingsBadArg(key, "is not an allowed setting name");
     if (Object.prototype.hasOwnProperty.call(SETTINGS_NESTED_FIELDS, key)) {
       const nested = patch[key];
-      if (!settingsIsObject(nested)) settingsBadArg(key, "必须是对象");
+      if (!settingsIsObject(nested)) settingsBadArg(key, "must be an object");
       const subKeys = Object.keys(nested);
-      if (!subKeys.length) settingsBadArg(key, "不能是空对象");
+      if (!subKeys.length) settingsBadArg(key, "cannot be an empty object");
       for (const sub of subKeys) {
         if (SETTINGS_FORBIDDEN_KEYS.has(sub) || !SETTINGS_NESTED_FIELDS[key].has(sub)) {
-          settingsBadArg(key + "." + sub, "不在写桥白名单");
+          settingsBadArg(key + "." + sub, "is not in the write bridge allowlist");
         }
         add(key + "." + sub, nested[sub]);
       }
@@ -5159,35 +5134,34 @@ export function validateSettingsPatch(patch: any): Record<string, any> {
       const parts = key.split(".");
       if (parts.length !== 2 || !Object.prototype.hasOwnProperty.call(SETTINGS_NESTED_FIELDS, parts[0]) ||
           !SETTINGS_NESTED_FIELDS[parts[0]].has(parts[1])) {
-        settingsBadArg(key, "不在写桥白名单");
+        settingsBadArg(key, "is not in the write bridge allowlist");
       }
       add(key, patch[key]);
       continue;
     }
-    if (!SETTINGS_TOP_LEVEL_FIELDS.has(key)) settingsBadArg(key, "不在写桥白名单");
+    if (!SETTINGS_TOP_LEVEL_FIELDS.has(key)) settingsBadArg(key, "is not in the write bridge allowlist");
     add(key, patch[key]);
   }
   const hasModel = Object.prototype.hasOwnProperty.call(out, "defaultModel");
   const hasProvider = Object.prototype.hasOwnProperty.call(out, "defaultProvider");
   if (hasModel !== hasProvider) {
-    throw new RemoteError("bad_args", "defaultModel 与 defaultProvider 必须成对提供（只改一个会留下不匹配的默认模型）");
+    throw new RemoteError("bad_args", "defaultModel and defaultProvider must be provided together (changing only one leaves a mismatched default model)");
   }
   return out;
 }
 
-/** 从命令参数取补丁：优先 args.settings（协议推荐），兼容 args.patch 与直接平铺；
- *  两种 wrapper 同时出现时明确拒绝，避免歧义。 */
+/** Extract patch from command args: prefer args.settings, accept args.patch or flat args; reject passing both wrappers. */
 export function settingsPatchFromArgs(args: any): any {
-  if (!settingsIsObject(args)) throw new RemoteError("bad_args", "settings_set 需要 settings 对象");
+  if (!settingsIsObject(args)) throw new RemoteError("bad_args", "settings_set requires a settings object");
   const hasSettings = Object.prototype.hasOwnProperty.call(args, "settings");
   const hasPatch = Object.prototype.hasOwnProperty.call(args, "patch");
-  if (hasSettings && hasPatch) throw new RemoteError("bad_args", "settings_set 不能同时带 settings 与 patch");
+  if (hasSettings && hasPatch) throw new RemoteError("bad_args", "settings_set cannot include both settings and patch");
   if (hasSettings) {
-    if (!settingsIsObject(args.settings)) throw new RemoteError("bad_args", "settings_set 的 settings 必须是对象");
+    if (!settingsIsObject(args.settings)) throw new RemoteError("bad_args", "settings_set settings must be an object");
     return args.settings;
   }
   if (hasPatch) {
-    if (!settingsIsObject(args.patch)) throw new RemoteError("bad_args", "settings_set 的 patch 必须是对象");
+    if (!settingsIsObject(args.patch)) throw new RemoteError("bad_args", "settings_set patch must be an object");
     return args.patch;
   }
   return args;
@@ -5199,20 +5173,20 @@ export function safeReadJsonObjectFile(filePath: string, fileLabel: string = "se
     st = fsImpl.lstatSync(filePath);
   } catch (e: any) {
     if (e && e.code === "ENOENT") return { data: {}, existed: false };
-    settingsIoFailure("读取" + (fileLabel === "settings.json" ? "设置文件" : " " + fileLabel + " ") + "失败", e);
+    settingsIoFailure("Failed to read " + (fileLabel === "settings.json" ? "settings file" : fileLabel), e);
   }
   if (typeof st.isSymbolicLink === "function" && st.isSymbolicLink()) {
-    throw new RemoteError("internal", fileLabel + " 是符号链接；为不替换链接，写桥本次不写入（可改为普通文件或手动修改）");
+    throw new RemoteError("internal", fileLabel + " is a symlink; write bridge skipped writing to avoid replacing the link (convert to a regular file or edit manually)");
   }
-  if (!st.isFile()) throw new RemoteError("internal", fileLabel + " 不是普通文件；写桥本次不写入");
+  if (!st.isFile()) throw new RemoteError("internal", fileLabel + " is not a regular file; write bridge skipped writing");
   if (Number(st.size) > SETTINGS_FILE_MAX_BYTES) {
-    throw new RemoteError("internal", fileLabel + " 过大（" + st.size + " 字节）；写桥本次不写入");
+    throw new RemoteError("internal", fileLabel + " is too large (" + st.size + " bytes); write bridge skipped writing");
   }
   let text: string;
   try {
     text = fsImpl.readFileSync(filePath, "utf8");
   } catch (e: any) {
-    settingsIoFailure("读取" + (fileLabel === "settings.json" ? "设置文件" : " " + fileLabel + " ") + "失败", e);
+    settingsIoFailure("Failed to read " + (fileLabel === "settings.json" ? "settings file" : fileLabel), e);
   }
   const body = String(text || "").replace(/^\uFEFF/, "");
   if (!body.trim()) return { data: {}, existed: true };
@@ -5220,22 +5194,21 @@ export function safeReadJsonObjectFile(filePath: string, fileLabel: string = "se
   try {
     parsed = JSON.parse(body);
   } catch {
-    throw new RemoteError("internal", "现有 " + fileLabel + " 不是合法 JSON；为不破坏原文件，本次未写入");
+    throw new RemoteError("internal", "Existing " + fileLabel + " is not valid JSON; skipped writing to avoid corrupting the original file");
   }
   if (!settingsIsObject(parsed)) {
-    throw new RemoteError("internal", "现有 " + fileLabel + " 顶层不是对象；为不破坏原文件，本次未写入");
+    throw new RemoteError("internal", "Top-level value of existing " + fileLabel + " is not an object; skipped writing to avoid corrupting the original file");
   }
   return { data: parsed, existed: true };
 }
 
-/** 读取现有全局设置。文件不存在 = {}；空文件 = {}；坏 JSON / 顶层非对象 / 符号链接 / 非普通文件
- *  一律报错拒绝（宁可写不进去，也不能把用户的设置文件冲掉）。 */
+/** Read existing global settings (missing or empty -> {}). Rejects invalid JSON, non-objects, symlinks, and special files. */
 export function settingsReadFile(filePath: string, fsImpl: any = fs): { settings: any; existed: boolean } {
   const res = safeReadJsonObjectFile(filePath, "settings.json", fsImpl);
   return { settings: res.data, existed: res.existed };
 }
 
-/** 把扁平补丁合并进现有设置：保留文件里其它键和未知嵌套键（如 modelOverrides），只改白名单命中项。 */
+/** Merge flattened patch into existing settings, preserving unrelated keys and unknown nested keys (e.g. modelOverrides). */
 export function settingsApplyPatch(base: any, patch: Record<string, any>): any {
   const next: any = { ...(settingsIsObject(base) ? base : {}) };
   for (const field of Object.keys(patch)) {
@@ -5254,20 +5227,20 @@ export function settingsApplyPatch(base: any, patch: Record<string, any>): any {
     const current = next[parent];
     if (current === undefined) next[parent] = { [child]: value };
     else if (settingsIsObject(current)) next[parent] = { ...current, [child]: value };
-    else throw new RemoteError("internal", "现有 settings.json 的 " + parent + " 不是对象；为不破坏原文件，本次未写入");
+    else throw new RemoteError("internal", "Existing settings.json field " + parent + " is not an object; skipped writing to avoid corrupting the original file");
   }
   return next;
 }
 
-/** 原子写：同目录随机 .tmp（wx、0600）→ write → fsync → close → chmod 0600 → rename。
- *  任一环节失败都清理 tmp、原文件保持不变。最后 best-effort fsync 目录（Windows 上忽略失败）。 */
+/** Atomic write: same-dir random .tmp (wx, 0600) -> write -> fsync -> close -> chmod 0600 -> rename.
+ *  Cleans up tmp on failure leaving the original intact. Best-effort directory fsync (ignored on Windows). */
 export function settingsAtomicWrite(filePath: string, settings: any, fsImpl: any = fs): { bytes: number } {
   const dir = path.dirname(filePath);
   const json = JSON.stringify(settings, null, 2) + "\n";
   try {
     fsImpl.mkdirSync(dir, { recursive: true, mode: 0o700 });
   } catch (e: any) {
-    settingsIoFailure("创建设置目录失败", e);
+    settingsIoFailure("Failed to create settings directory", e);
   }
   const tmp = path.join(dir, "." + path.basename(filePath) + ".tmp-" + process.pid + "-" + crypto.randomBytes(6).toString("hex"));
   let fd: any = null;
@@ -5277,7 +5250,7 @@ export function settingsAtomicWrite(filePath: string, settings: any, fsImpl: any
     fsImpl.fsyncSync(fd);
     fsImpl.closeSync(fd);
     fd = null;
-    // umask 可能把 openSync 的 0600 改掉；chmod 保证最终就是 0600（比 pi 自己的 writeFileSync 更严）。
+    // umask may relax openSync's 0600; explicit chmod guarantees final mode 0600.
     fsImpl.chmodSync(tmp, 0o600);
     fsImpl.renameSync(tmp, filePath);
   } catch (e: any) {
@@ -5286,7 +5259,7 @@ export function settingsAtomicWrite(filePath: string, settings: any, fsImpl: any
     }
     try { fsImpl.unlinkSync(tmp); } catch {}
     if (e instanceof RemoteError) throw e;
-    settingsIoFailure("写入设置失败，原文件未改动", e);
+    settingsIoFailure("Failed to write settings; original file was not modified", e);
   }
   try {
     const dfd = fsImpl.openSync(dir, "r");
@@ -5295,7 +5268,7 @@ export function settingsAtomicWrite(filePath: string, settings: any, fsImpl: any
   return { bytes: Buffer.byteLength(json, "utf8") };
 }
 
-/** 读 → 校验 → 合并 → 原子写。返回 applied（点号扁平）供命令回包；不返回路径/完整设置。 */
+/** Read -> validate -> merge -> atomic write. Returns flattened applied map without paths or full settings. */
 export function settingsWritePatch(filePath: string, rawPatch: any, options: { fs?: any } = {}): { applied: Record<string, any>; existed: boolean; bytes: number } {
   const fsImpl = options.fs || fs;
   const patch = validateSettingsPatch(rawPatch);
@@ -5307,32 +5280,32 @@ export function settingsWritePatch(filePath: string, rawPatch: any, options: { f
   return { applied, existed: current.existed, bytes: info.bytes };
 }
 
-/* ================= 模型/Provider 与 MCP 配置读写（models.json / auth.json / mcp.json） ================= */
+/* ================= Model/Provider and MCP config read/write (models.json / auth.json / mcp.json) ================= */
 function safeConfigId(raw: any, label: string, maxLen: number = 120): string {
-  if (typeof raw !== "string") throw new RemoteError("bad_args", label + " 必须是字符串");
+  if (typeof raw !== "string") throw new RemoteError("bad_args", label + " must be a string");
   const text = raw.trim();
-  if (!text) throw new RemoteError("bad_args", label + " 不能为空");
-  if (text.length > maxLen) throw new RemoteError("bad_args", label + " 过长（上限 " + maxLen + " 字符）");
+  if (!text) throw new RemoteError("bad_args", label + " cannot be empty");
+  if (text.length > maxLen) throw new RemoteError("bad_args", label + " is too long (limit: " + maxLen + " chars)");
   if (/[\u0000-\u001f\u007f]/.test(text) || SETTINGS_FORBIDDEN_KEYS.has(text)) {
-    throw new RemoteError("bad_args", label + " 包含非法字符");
+    throw new RemoteError("bad_args", label + " contains invalid characters");
   }
   return text;
 }
 
 function safeHttpUrl(raw: any, label: string): string {
-  if (typeof raw !== "string") throw new RemoteError("bad_args", label + " 必须是字符串");
+  if (typeof raw !== "string") throw new RemoteError("bad_args", label + " must be a string");
   const text = raw.trim();
   if (!text || text.length > 1000 || /[\u0000-\u001f\u007f]/.test(text)) {
-    throw new RemoteError("bad_args", label + " 格式不合法");
+    throw new RemoteError("bad_args", label + " has an invalid format");
   }
   let parsed: URL;
   try {
     parsed = new URL(text);
   } catch {
-    throw new RemoteError("bad_args", label + " 不是合法 URL");
+    throw new RemoteError("bad_args", label + " is not a valid URL");
   }
   if (parsed.protocol !== "http:" && parsed.protocol !== "https:") {
-    throw new RemoteError("bad_args", label + " 仅支持 http/https 协议");
+    throw new RemoteError("bad_args", label + " only supports http/https");
   }
   return text;
 }
@@ -5355,12 +5328,12 @@ function maskApiKeyInfo(raw: any, sourceIfSet: "models.json" | "auth.json"): { h
     return { hasApiKey: true, apiKeyHint: text, apiKeySource: "env" };
   }
   if (text.startsWith("!")) {
-    return { hasApiKey: true, apiKeyHint: "命令解析", apiKeySource: sourceIfSet };
+    return { hasApiKey: true, apiKeyHint: "Resolved via command", apiKeySource: sourceIfSet };
   }
   const tail = text.length >= 8 ? text.slice(-4) : "";
   return {
     hasApiKey: true,
-    apiKeyHint: tail ? "已配置（****" + tail + "）" : "已配置",
+    apiKeyHint: tail ? "Configured (****" + tail + ")" : "Configured",
     apiKeySource: sourceIfSet,
   };
 }
@@ -5378,7 +5351,7 @@ function redactModelConfigEntry(m: any): any {
   return out;
 }
 
-/** 安全读取 models.json 与 auth.json 的脱敏投影，绝不返回明文密钥或请求头值。 */
+/** Safely read redacted projections of models.json and auth.json; never returns plaintext keys or header values. */
 export function modelsReadConfig(env: any = process.env, home: string = os.homedir(), fsImpl: any = fs): { providers: any[] } {
   const modelsData = safeReadJsonObjectFile(modelsFilePath(env, home), "models.json", fsImpl).data;
   const authData = safeReadJsonObjectFile(authFilePath(env, home), "auth.json", fsImpl).data;
@@ -5416,7 +5389,7 @@ export function modelsReadConfig(env: any = process.env, home: string = os.homed
 }
 
 export function upsertModelProviderConfig(args: any, env: any = process.env, home: string = os.homedir(), fsImpl: any = fs): { ok: true; id: string } {
-  if (!settingsIsObject(args)) throw new RemoteError("bad_args", "upsert_model_provider 需要对象参数");
+  if (!settingsIsObject(args)) throw new RemoteError("bad_args", "upsert_model_provider requires an object argument");
   const id = safeConfigId(args.id, "Provider ID", 120);
   const modelsPath = modelsFilePath(env, home);
   const authPath = authFilePath(env, home);
@@ -5433,12 +5406,12 @@ export function upsertModelProviderConfig(args: any, env: any = process.env, hom
   const clearApiKey = args.clearApiKey === true;
   const rawApiKey = typeof args.apiKey === "string" ? args.apiKey.trim() : "";
   if (rawApiKey && (rawApiKey.length > 2000 || /[\u0000-\u001f\u007f]/.test(rawApiKey))) {
-    throw new RemoteError("bad_args", "API Key 格式不合法");
+    throw new RemoteError("bad_args", "Invalid API Key format");
   }
 
   const nextBaseUrl = hasBaseUrl ? (typeof args.baseUrl === "string" && args.baseUrl.trim() ? safeHttpUrl(args.baseUrl, "baseUrl") : "") : undefined;
-  const nextApi = hasApi ? (typeof args.api === "string" && args.api.trim() ? safeConfigId(args.api, "API 协议", 80) : "") : undefined;
-  const nextName = hasName ? (typeof args.name === "string" && args.name.trim() ? safeConfigId(args.name, "Provider 名称", 120) : "") : undefined;
+  const nextApi = hasApi ? (typeof args.api === "string" && args.api.trim() ? safeConfigId(args.api, "API protocol", 80) : "") : undefined;
+  const nextName = hasName ? (typeof args.name === "string" && args.name.trim() ? safeConfigId(args.name, "Provider name", 120) : "") : undefined;
 
   const writeToModelsJson = !!(existing || nextBaseUrl || nextApi || nextName || hasAuthHeader || args.storage === "models");
 
@@ -5480,14 +5453,14 @@ export function upsertModelProviderConfig(args: any, env: any = process.env, hom
       nextAuth[id] = { type: "api_key", key: rawApiKey };
       settingsAtomicWrite(authPath, nextAuth, fsImpl);
     } else {
-      throw new RemoteError("bad_args", "请提供 Base URL 或 API Key");
+      throw new RemoteError("bad_args", "Please provide a Base URL or API Key");
     }
   }
   return { ok: true, id };
 }
 
 export function deleteModelProviderConfig(args: any, env: any = process.env, home: string = os.homedir(), fsImpl: any = fs): { ok: true; id: string; deleted: boolean } {
-  if (!settingsIsObject(args)) throw new RemoteError("bad_args", "delete_model_provider 需要对象参数");
+  if (!settingsIsObject(args)) throw new RemoteError("bad_args", "delete_model_provider requires an object argument");
   const id = safeConfigId(args.id, "Provider ID", 120);
   const modelsPath = modelsFilePath(env, home);
   const authPath = authFilePath(env, home);
@@ -5510,21 +5483,21 @@ export function deleteModelProviderConfig(args: any, env: any = process.env, hom
 }
 
 function validateModelDefinitionInput(raw: any): any {
-  if (!settingsIsObject(raw)) throw new RemoteError("bad_args", "model 必须是对象");
-  const id = safeConfigId(raw.id, "模型 ID", 160);
+  if (!settingsIsObject(raw)) throw new RemoteError("bad_args", "model must be an object");
+  const id = safeConfigId(raw.id, "Model ID", 160);
   const out: any = { id };
-  if (typeof raw.name === "string" && raw.name.trim()) out.name = safeConfigId(raw.name, "模型名称", 160);
-  if (typeof raw.api === "string" && raw.api.trim()) out.api = safeConfigId(raw.api, "模型 API", 80);
-  if (typeof raw.baseUrl === "string" && raw.baseUrl.trim()) out.baseUrl = safeHttpUrl(raw.baseUrl, "模型 baseUrl");
+  if (typeof raw.name === "string" && raw.name.trim()) out.name = safeConfigId(raw.name, "Model name", 160);
+  if (typeof raw.api === "string" && raw.api.trim()) out.api = safeConfigId(raw.api, "Model API", 80);
+  if (typeof raw.baseUrl === "string" && raw.baseUrl.trim()) out.baseUrl = safeHttpUrl(raw.baseUrl, "Model baseUrl");
   if (typeof raw.reasoning === "boolean") out.reasoning = raw.reasoning;
   if (raw.contextWindow !== undefined && raw.contextWindow !== null) {
     const cw = Number(raw.contextWindow);
-    if (!Number.isSafeInteger(cw) || cw <= 0 || cw > 10_000_000) throw new RemoteError("bad_args", "contextWindow 必须是正整数");
+    if (!Number.isSafeInteger(cw) || cw <= 0 || cw > 10_000_000) throw new RemoteError("bad_args", "contextWindow must be a positive integer");
     out.contextWindow = cw;
   }
   if (raw.maxTokens !== undefined && raw.maxTokens !== null) {
     const mt = Number(raw.maxTokens);
-    if (!Number.isSafeInteger(mt) || mt <= 0 || mt > 2_000_000) throw new RemoteError("bad_args", "maxTokens 必须是正整数");
+    if (!Number.isSafeInteger(mt) || mt <= 0 || mt > 2_000_000) throw new RemoteError("bad_args", "maxTokens must be a positive integer");
     out.maxTokens = mt;
   }
   if (Array.isArray(raw.input)) {
@@ -5535,10 +5508,10 @@ function validateModelDefinitionInput(raw: any): any {
 }
 
 export function upsertProviderModelConfig(args: any, env: any = process.env, home: string = os.homedir(), fsImpl: any = fs): { ok: true; provider: string; modelId: string } {
-  if (!settingsIsObject(args)) throw new RemoteError("bad_args", "upsert_provider_model 需要对象参数");
+  if (!settingsIsObject(args)) throw new RemoteError("bad_args", "upsert_provider_model requires an object argument");
   const provider = safeConfigId(args.provider, "Provider ID", 120);
   const model = validateModelDefinitionInput(args.model);
-  const originalId = typeof args.originalId === "string" && args.originalId.trim() ? safeConfigId(args.originalId, "原模型 ID", 160) : model.id;
+  const originalId = typeof args.originalId === "string" && args.originalId.trim() ? safeConfigId(args.originalId, "Original model ID", 160) : model.id;
 
   const modelsPath = modelsFilePath(env, home);
   const modelsRead = safeReadJsonObjectFile(modelsPath, "models.json", fsImpl);
@@ -5574,9 +5547,9 @@ export function upsertProviderModelConfig(args: any, env: any = process.env, hom
 
 export function upsertProviderModelsConfig(args: any, env: any = process.env, home: string = os.homedir(), fsImpl: any = fs): { ok: true; provider: string; added: number; existing: number; total: number } {
   if (!settingsIsObject(args) || !Array.isArray(args.models) || args.models.length === 0) {
-    throw new RemoteError("bad_args", "upsert_provider_models 需要 provider 与非空 models 数组");
+    throw new RemoteError("bad_args", "upsert_provider_models requires provider and a non-empty models array");
   }
-  if (args.models.length > 200) throw new RemoteError("bad_args", "单次最多批量导入 200 个模型");
+  if (args.models.length > 200) throw new RemoteError("bad_args", "You can batch-import up to 200 models at a time");
   const provider = safeConfigId(args.provider, "Provider ID", 120);
   const incoming: any[] = [];
   const seenIds = new Set<string>();
@@ -5740,7 +5713,7 @@ async function readResponseTextCapped(res: any, maxBytes: number): Promise<strin
       total += value.byteLength;
       if (total > maxBytes) {
         try { await reader.cancel(); } catch {}
-        throw new RemoteError("internal", "上游模型列表响应过大（超过 4 MB）");
+        throw new RemoteError("internal", "Upstream model list response is too large (exceeds 4 MB)");
       }
       chunks.push(Buffer.from(value));
     }
@@ -5748,7 +5721,7 @@ async function readResponseTextCapped(res: any, maxBytes: number): Promise<strin
   }
   const text = await res.text();
   if (Buffer.byteLength(text, "utf8") > maxBytes) {
-    throw new RemoteError("internal", "上游模型列表响应过大（超过 4 MB）");
+    throw new RemoteError("internal", "Upstream model list response is too large (exceeds 4 MB)");
   }
   return text;
 }
@@ -5760,11 +5733,11 @@ export async function fetchProviderModelsConfig(
   fsImpl: any = fs,
   opts: { fetch?: any; timeoutMs?: number } = {},
 ): Promise<{ ok: true; provider: string; endpoint: string; protocol: string; models: any[]; totalFound: number; truncated: boolean; existingIds: string[] }> {
-  if (!settingsIsObject(args)) throw new RemoteError("bad_args", "fetch_provider_models 需要对象参数");
+  if (!settingsIsObject(args)) throw new RemoteError("bad_args", "fetch_provider_models requires an object argument");
   const provider = safeConfigId(args.provider ?? args.id, "Provider ID", 120);
   const fetchImpl = opts.fetch || (globalThis as any).fetch;
   if (typeof fetchImpl !== "function") {
-    throw new RemoteError("internal", "当前 Node 运行时不支持 fetch");
+    throw new RemoteError("internal", "The current Node runtime does not support fetch");
   }
   const modelsData = safeReadJsonObjectFile(modelsFilePath(env, home), "models.json", fsImpl).data;
   const authData = safeReadJsonObjectFile(authFilePath(env, home), "auth.json", fsImpl).data;
@@ -5779,7 +5752,7 @@ export async function fetchProviderModelsConfig(
       ? cfg.baseUrl.trim()
       : builtin ? builtin.baseUrl : "";
   if (!baseUrlRaw) {
-    throw new RemoteError("bad_args", "该供应商未配置接口地址（Base URL），请先配置接口地址后再拉取模型");
+    throw new RemoteError("bad_args", "This provider has no Base URL configured. Configure the Base URL before fetching models.");
   }
   const baseUrl = safeHttpUrl(baseUrlRaw, "baseUrl").replace(/\/+$/, "");
 
@@ -5887,22 +5860,22 @@ export async function fetchProviderModelsConfig(
       clearTimeout(timer);
       const isAbort = e && (e.name === "AbortError" || e.code === "ABORT_ERR");
       lastErrorMsg = isAbort
-        ? "请求供应商模型列表超时，请检查宿主机网络或接口地址"
-        : "无法连接到供应商接口，请检查宿主机网络与 Base URL";
+        ? "Request for provider model list timed out. Check host network connectivity or the Base URL."
+        : "Unable to connect to the provider endpoint. Check host network connectivity and the Base URL.";
       continue;
     }
     try {
       lastStatus = Number(res.status) || 0;
       if (lastStatus === 404 || lastStatus === 405) {
-        lastErrorMsg = `该供应商接口未提供模型列表端点（HTTP ${lastStatus}），请使用「添加模型」手动录入`;
+        lastErrorMsg = `This provider endpoint does not expose a model list endpoint (HTTP ${lastStatus}). Use "Add model" to enter models manually.`;
         continue;
       }
       if (lastStatus === 401 || lastStatus === 403) {
-        lastErrorMsg = `供应商鉴权失败（HTTP ${lastStatus}），请检查 API Key 或鉴权方式`;
+        lastErrorMsg = `Provider authentication failed (HTTP ${lastStatus}). Check your API Key or authentication method.`;
         continue;
       }
       if (!res.ok) {
-        lastErrorMsg = `供应商返回错误（HTTP ${lastStatus}），无法拉取模型列表`;
+        lastErrorMsg = `Provider returned an error (HTTP ${lastStatus}); unable to fetch model list`;
         break;
       }
       const text = await readResponseTextCapped(res, EXT_FETCH_MODELS_MAX_BYTES);
@@ -5911,12 +5884,12 @@ export async function fetchProviderModelsConfig(
         json = JSON.parse(text);
       } catch {
         gotNonJson = true;
-        lastErrorMsg = "供应商返回了非 JSON 响应，请检查 Base URL 是否指向 API 根路径";
+        lastErrorMsg = "Provider returned a non-JSON response. Check whether the Base URL points to the API root.";
         continue;
       }
       const parsed = parseFetchedProviderModels(json, cand.protocol);
       if (!parsed) {
-        lastErrorMsg = "供应商返回了无法识别的模型列表结构";
+        lastErrorMsg = "Provider returned an unrecognized model list format";
         continue;
       }
       const existingIds = Array.isArray(cfg.models)
@@ -5942,13 +5915,13 @@ export async function fetchProviderModelsConfig(
   if (lastStatus === 404 || lastStatus === 405) {
     throw new RemoteError("unsupported", lastErrorMsg);
   }
-  throw new RemoteError(gotNonJson ? "bad_args" : "internal", lastErrorMsg || "拉取供应商模型列表失败");
+  throw new RemoteError(gotNonJson ? "bad_args" : "internal", lastErrorMsg || "Failed to fetch provider models");
 }
 
 export function deleteProviderModelConfig(args: any, env: any = process.env, home: string = os.homedir(), fsImpl: any = fs): { ok: true; provider: string; modelId: string; deleted: boolean } {
-  if (!settingsIsObject(args)) throw new RemoteError("bad_args", "delete_provider_model 需要对象参数");
+  if (!settingsIsObject(args)) throw new RemoteError("bad_args", "delete_provider_model requires an object argument");
   const provider = safeConfigId(args.provider, "Provider ID", 120);
-  const modelId = safeConfigId(args.modelId, "模型 ID", 160);
+  const modelId = safeConfigId(args.modelId, "Model ID", 160);
   const modelsPath = modelsFilePath(env, home);
   const modelsRead = safeReadJsonObjectFile(modelsPath, "models.json", fsImpl);
   const providers = settingsIsObject(modelsRead.data.providers) ? modelsRead.data.providers : null;
@@ -5964,15 +5937,15 @@ export function deleteProviderModelConfig(args: any, env: any = process.env, hom
 }
 
 function validateStringMap(raw: any, label: string): Record<string, string> {
-  if (!settingsIsObject(raw)) throw new RemoteError("bad_args", label + " 必须是键值对对象");
+  if (!settingsIsObject(raw)) throw new RemoteError("bad_args", label + " must be a key-value object");
   const keys = Object.keys(raw);
-  if (keys.length > 64) throw new RemoteError("bad_args", label + " 键值过多");
+  if (keys.length > 64) throw new RemoteError("bad_args", label + " has too many keys");
   const out: Record<string, string> = {};
   for (const k of keys) {
-    const key = safeConfigId(k, label + " 键名", 120);
+    const key = safeConfigId(k, label + " key name", 120);
     const val = raw[k];
     if (typeof val !== "string" || val.length > 2000 || /[\u0000-\u001f\u007f]/.test(val)) {
-      throw new RemoteError("bad_args", label + " 值不合法");
+      throw new RemoteError("bad_args", label + " has an invalid value");
     }
     out[key] = val;
   }
@@ -6020,10 +5993,10 @@ export function mcpReadConfigList(env: any = process.env, home: string = os.home
 }
 
 export function upsertMcpServerConfig(args: any, env: any = process.env, home: string = os.homedir(), fsImpl: any = fs): { ok: true; name: string } {
-  if (!settingsIsObject(args)) throw new RemoteError("bad_args", "upsert_mcp_server 需要对象参数");
-  const name = safeConfigId(args.name, "MCP 名称", 120);
+  if (!settingsIsObject(args)) throw new RemoteError("bad_args", "upsert_mcp_server requires an object argument");
+  const name = safeConfigId(args.name, "MCP name", 120);
   const originalName = typeof args.originalName === "string" && args.originalName.trim()
-    ? safeConfigId(args.originalName, "原 MCP 名称", 120)
+    ? safeConfigId(args.originalName, "Original MCP name", 120)
     : name;
   const mcpPath = mcpFilePath(env, home);
   const read = safeReadJsonObjectFile(mcpPath, "mcp.json", fsImpl);
@@ -6033,27 +6006,27 @@ export function upsertMcpServerConfig(args: any, env: any = process.env, home: s
 
   let transport = typeof args.transport === "string" ? args.transport.trim().toLowerCase() : "";
   if (!transport) transport = args.url ? "http" : args.command ? "stdio" : (existing.url ? "http" : "stdio");
-  if (!MCP_VALID_TRANSPORTS.has(transport)) throw new RemoteError("bad_args", "MCP transport 只能是 stdio、http 或 sse");
+  if (!MCP_VALID_TRANSPORTS.has(transport)) throw new RemoteError("bad_args", "MCP transport must be stdio, http, or sse");
 
   const nextEntry: any = { ...existing, transport };
   if (transport === "stdio") {
     const cmdRaw = Object.prototype.hasOwnProperty.call(args, "command") ? args.command : existing.command;
     if (typeof cmdRaw !== "string" || !cmdRaw.trim() || cmdRaw.trim().length > 500 || /[\u0000-\u001f\u007f]/.test(cmdRaw)) {
-      throw new RemoteError("bad_args", "stdio 类型 MCP 需要合法 command");
+      throw new RemoteError("bad_args", "stdio MCP servers require a valid command");
     }
     nextEntry.command = cmdRaw.trim();
     if (Object.prototype.hasOwnProperty.call(args, "args")) {
       if (Array.isArray(args.args)) {
         nextEntry.args = args.args.slice(0, 64).map((a: any) => {
           if (typeof a !== "string" || a.length > 1000 || /[\u0000-\u001f\u007f]/.test(a)) {
-            throw new RemoteError("bad_args", "MCP args 项不合法");
+            throw new RemoteError("bad_args", "Invalid MCP args entry");
           }
           return a;
         });
       } else if (args.args == null) {
         delete nextEntry.args;
       } else {
-        throw new RemoteError("bad_args", "MCP args 必须是字符串数组");
+        throw new RemoteError("bad_args", "MCP args must be an array of strings");
       }
     }
     delete nextEntry.url;
@@ -6065,7 +6038,7 @@ export function upsertMcpServerConfig(args: any, env: any = process.env, home: s
   }
 
   if (Object.prototype.hasOwnProperty.call(args, "enabled")) {
-    if (typeof args.enabled !== "boolean") throw new RemoteError("bad_args", "enabled 必须是布尔值");
+    if (typeof args.enabled !== "boolean") throw new RemoteError("bad_args", "enabled must be a boolean");
     nextEntry.enabled = args.enabled;
   } else if (nextEntry.enabled === undefined) {
     nextEntry.enabled = true;
@@ -6073,7 +6046,7 @@ export function upsertMcpServerConfig(args: any, env: any = process.env, home: s
   if (Object.prototype.hasOwnProperty.call(args, "exposure")) {
     const exp = String(args.exposure || "").trim();
     if (exp) {
-      if (!MCP_VALID_EXPOSURES.has(exp)) throw new RemoteError("bad_args", "exposure 不合法");
+      if (!MCP_VALID_EXPOSURES.has(exp)) throw new RemoteError("bad_args", "Invalid exposure");
       nextEntry.exposure = exp;
     } else {
       delete nextEntry.exposure;
@@ -6088,7 +6061,7 @@ export function upsertMcpServerConfig(args: any, env: any = process.env, home: s
     if (args.timeout === null || args.timeout === "") delete nextEntry.timeout;
     else {
       const t = Number(args.timeout);
-      if (!Number.isSafeInteger(t) || t < 100 || t > 600000) throw new RemoteError("bad_args", "timeout 需为 100~600000 整数");
+      if (!Number.isSafeInteger(t) || t < 100 || t > 600000) throw new RemoteError("bad_args", "timeout must be an integer between 100 and 600000");
       nextEntry.timeout = t;
     }
   }
@@ -6109,14 +6082,14 @@ export function upsertMcpServerConfig(args: any, env: any = process.env, home: s
 }
 
 export function toggleMcpServerConfig(args: any, env: any = process.env, home: string = os.homedir(), fsImpl: any = fs): { ok: true; name: string; enabled: boolean } {
-  if (!settingsIsObject(args)) throw new RemoteError("bad_args", "toggle_mcp_server 需要对象参数");
-  const name = safeConfigId(args.name, "MCP 名称", 120);
-  if (typeof args.enabled !== "boolean") throw new RemoteError("bad_args", "enabled 必须是布尔值");
+  if (!settingsIsObject(args)) throw new RemoteError("bad_args", "toggle_mcp_server requires an object argument");
+  const name = safeConfigId(args.name, "MCP name", 120);
+  if (typeof args.enabled !== "boolean") throw new RemoteError("bad_args", "enabled must be a boolean");
   const mcpPath = mcpFilePath(env, home);
   const read = safeReadJsonObjectFile(mcpPath, "mcp.json", fsImpl);
   const servers = settingsIsObject(read.data.mcpServers) ? { ...read.data.mcpServers } : {};
   if (!settingsIsObject(servers[name])) {
-    throw new RemoteError("not_found", "mcp.json 中不存在该 MCP 服务");
+    throw new RemoteError("not_found", "This MCP server does not exist in mcp.json");
   }
   servers[name] = { ...servers[name], enabled: args.enabled };
   settingsAtomicWrite(mcpPath, { ...read.data, mcpServers: servers }, fsImpl);
@@ -6124,8 +6097,8 @@ export function toggleMcpServerConfig(args: any, env: any = process.env, home: s
 }
 
 export function deleteMcpServerConfig(args: any, env: any = process.env, home: string = os.homedir(), fsImpl: any = fs): { ok: true; name: string; deleted: boolean } {
-  if (!settingsIsObject(args)) throw new RemoteError("bad_args", "delete_mcp_server 需要对象参数");
-  const name = safeConfigId(args.name, "MCP 名称", 120);
+  if (!settingsIsObject(args)) throw new RemoteError("bad_args", "delete_mcp_server requires an object argument");
+  const name = safeConfigId(args.name, "MCP name", 120);
   const mcpPath = mcpFilePath(env, home);
   const read = safeReadJsonObjectFile(mcpPath, "mcp.json", fsImpl);
   if (!settingsIsObject(read.data.mcpServers) || !Object.prototype.hasOwnProperty.call(read.data.mcpServers, name)) {
@@ -6139,12 +6112,14 @@ export function deleteMcpServerConfig(args: any, env: any = process.env, home: s
 
 // ================ [source: extension/src/usage-scanner.ts] ================
 /* ================================================================================================
- * P10「使用活动」聚合（usage.activity.v1）
+ * P10 Usage Activity Aggregation (usage.activity.v1)
  *
- * 数据源：本机 pi 会话日志 `PI_CODING_AGENT_DIR|~/.pi/agent` + `/sessions/<project>/<session>.jsonl`（一个会话一个文件）。
- * 只读、只上聚合计数：**不读/不传 cost，不带正文/标题/cwd**；relay 侧缓存聚合快照（见 p10-usage-data-plan.md）。
- * 增量缓存：`<agentDir>/usage-days.json`（按文件 mtime+size 命中；时区/版本变化全量重扫）。
- * 本扩展单文件安装 → 类型镜像 ui/src/pi/usage/types.ts，由 test/usage-contract.test.mjs 防漂移。
+ * Data source: local pi session logs at `PI_CODING_AGENT_DIR|~/.pi/agent` + `/sessions/<project>/<session>.jsonl`
+ * (one file per session).
+ * Read-only, aggregate counts only: never reads/sends cost, body text, titles, or cwd.
+ * The relay caches the aggregated snapshot (see p10-usage-data-plan.md).
+ * Incremental cache: `<agentDir>/usage-days.json` (keyed by file mtime+size; timezone/version change triggers full rescan).
+ * Single-file extension install -> types mirrored in ui/src/pi/usage/types.ts, guarded by test/usage-contract.test.mjs.
  * ============================================================================================== */
 
 export const USAGE_ACTIVITY_VERSION = "usage.activity.v1";
@@ -6181,7 +6156,7 @@ type UsageTimezoneShape = { id: string; offsetMinutes: number };
 
 type UsageContribution = {
   days: Record<string, { tokens: UsageTokensShape; messages: UsageMessagesShape; sessions: number }>;
-  /** date -> modelKey -> tokens（只保留近 USAGE_DAYS_MAX 天，供 30 天分布合并） */
+  /** date -> modelKey -> tokens (kept only for the last USAGE_DAYS_MAX days for 30-day breakdown merging) */
   models: Record<string, Record<string, number>>;
 };
 
@@ -6208,7 +6183,7 @@ export const usageAddDays = (dayKey: string, delta: number): string => {
   return `${t.getUTCFullYear()}-${String(t.getUTCMonth() + 1).padStart(2, "0")}-${String(t.getUTCDate()).padStart(2, "0")}`;
 };
 
-/** 设备本地时区（IANA + 采样偏移；分天按本地时区） */
+/** Local device timezone (IANA ID + sampled offset; days are bucketed in local timezone) */
 export function usageTimezone(): UsageTimezoneShape {
   let id = "local";
   try { id = Intl.DateTimeFormat().resolvedOptions().timeZone || "local"; } catch {}
@@ -6231,10 +6206,10 @@ const usageYield = (): Promise<void> => new Promise((resolve) => setImmediate(re
 type UsageContributionResult = { contribution: UsageContribution; errors: number; sessions: number; firstDay: string | null };
 
 /**
- * 增量聚合器：逐行 push，不在内存里攒整份 rows/文件文本。
- * 口径：message.role=user/assistant 才计消息；assistant.usage 计 token；session header 计会话日；
- * 其他条目（system/toolResult/model_change/compaction/branchSummary/custom…）忽略。
- * usageContributionOfRows / usageContributionOfText / usageContributionOfFile 共用这一份实现。
+ * Incremental aggregator: accepts rows one by one without buffering all rows or file text in memory.
+ * Rules: only message.role=user/assistant counts toward messages; assistant.usage counts tokens;
+ * session header counts a session day; other entries (system/toolResult/model_change/compaction/branchSummary/custom...) are ignored.
+ * Shared by usageContributionOfRows / usageContributionOfText / usageContributionOfFile.
  */
 function usageAggregator(timezone: UsageTimezoneShape = usageTimezone()) {
   const contribution: UsageContribution = { days: {}, models: {} };
@@ -6291,7 +6266,7 @@ function usageAggregator(timezone: UsageTimezoneShape = usageTimezone()) {
     }
   };
   const finish = (): UsageContributionResult => {
-    // 没有 session header 的旧文件：首个消息日补记一个会话，保证"一个文件 = 一个会话"口径
+    // Legacy files without a session header: credit one session on the first message day to keep "one file = one session".
     if (sessions === 0) {
       const first = Object.keys(contribution.days).sort()[0];
       if (first) addSession(first);
@@ -6301,14 +6276,14 @@ function usageAggregator(timezone: UsageTimezoneShape = usageTimezone()) {
   return { push, finish };
 }
 
-/** 解析单个会话 jsonl 文本的聚合贡献（测试直调；内部按行喂增量聚合器）。 */
+/** Aggregate contribution from parsed rows of a single session jsonl (called directly by tests). */
 export function usageContributionOfRows(rows: readonly any[], timezone: UsageTimezoneShape = usageTimezone()): UsageContributionResult {
   const agg = usageAggregator(timezone);
   for (const row of rows) agg.push(row);
   return agg.finish();
 }
 
-/** 文本入口：行为与 usageContributionOfRows 完全一致；每解析若干行让出一次事件循环。 */
+/** Text entry point: identical semantics to usageContributionOfRows, yielding to the event loop periodically. */
 export async function usageContributionOfText(text: string, timezone: UsageTimezoneShape = usageTimezone()): Promise<UsageContributionResult> {
   const agg = usageAggregator(timezone);
   let errors = 0;
@@ -6323,8 +6298,8 @@ export async function usageContributionOfText(text: string, timezone: UsageTimez
   return { ...parsed, errors: parsed.errors + errors };
 }
 
-/** 文件入口（usage 扫描用）：按块流式切行并增量聚合，不再把整份会话文件读成 string + rows。
- *  逐行语义与 usageContributionOfText 一致（含空行跳过、\r 原样交给 JSON.parse、末行无换行照常解析）。 */
+/** File entry point (used by usage scan): streams chunks, splits lines, and aggregates incrementally without loading the whole file.
+ *  Line-by-line semantics match usageContributionOfText (skips empty lines, passes \r straight to JSON.parse, handles last line without newline). */
 async function usageContributionOfFile(file: string, timezone: UsageTimezoneShape = usageTimezone()): Promise<UsageContributionResult> {
   const agg = usageAggregator(timezone);
   let errors = 0;
@@ -6349,7 +6324,7 @@ async function usageContributionOfFile(file: string, timezone: UsageTimezoneShap
         if (lines % USAGE_PARSE_YIELD_LINES === 0) await usageYield();
       }
     }
-    // 文件末尾：解码器残余 + 没有换行收尾的最后一行
+    // End of file: flush decoder remainder + final line with no trailing newline.
     pending += decoder.end();
     feed(pending);
   } finally {
@@ -6373,7 +6348,7 @@ const usageMergeContribution = (into: UsageContribution, from: UsageContribution
   }
 };
 
-/** 会话根目录（与 pi 本体一致：PI_CODING_AGENT_DIR 可覆盖） */
+/** Sessions root directory (matches pi: overridable via PI_CODING_AGENT_DIR) */
 export function usageSessionsRoot(env: any = process.env): string {
   const agentDir = String((env && env.PI_CODING_AGENT_DIR) || "").trim() || path.join(os.homedir(), ".pi", "agent");
   return path.join(agentDir, "sessions");
@@ -6387,8 +6362,8 @@ export function usageCachePath(env: any = process.env): string {
 function usageWalkJsonl(root: string, maxFiles: number): { files: string[]; truncated: boolean } {
   const files: string[] = [];
   let truncated = false;
-  // 只有真的还有下一个 .jsonl 没装下才标 truncated：旧实现在文件数达到上限后，
-  // 只要同目录还剩任意条目（日志/子目录等非 jsonl）就误标「遍历超限」。
+  // Mark truncated only if another .jsonl actually remains after hitting maxFiles;
+  // the old code falsely marked truncated whenever any non-jsonl entry remained in the directory.
   const walk = (dir: string): boolean => {
     let entries: any[] = [];
     try { entries = fs.readdirSync(dir, { withFileTypes: true }); } catch { return false; }
@@ -6429,7 +6404,7 @@ function usageWriteCache(cachePath: string, cache: UsageCacheFileShape): void {
   try {
     const json = JSON.stringify(cache);
     if (Buffer.byteLength(json, "utf8") > USAGE_CACHE_MAX_BYTES) {
-      // 太大就只留 fingerprint（下次全量重扫），避免缓存无限膨胀
+      // If too large, write only an empty shell (forces full rescan next time) to prevent unbounded cache growth.
       fs.mkdirSync(path.dirname(cachePath), { recursive: true });
       const slim = { v: USAGE_CACHE_VERSION, generatedAt: cache.generatedAt, timezone: cache.timezone, files: {} as any };
       const tmp = `${cachePath}.${process.pid}.tmp`;
@@ -6441,19 +6416,19 @@ function usageWriteCache(cachePath: string, cache: UsageCacheFileShape): void {
     const tmp = `${cachePath}.${process.pid}.tmp`;
     fs.writeFileSync(tmp, json, { encoding: "utf8", mode: 0o600 });
     fs.renameSync(tmp, cachePath);
-  } catch (e: any) { try { log("usage 缓存写入失败（忽略）:", e?.message); } catch {} }
+  } catch (e: any) { try { log("usage cache write failed (ignored):", e?.message); } catch {} }
 }
 
 /**
- * 某本地日是否「活跃」：有任意活动（会话 / 用户消息 / assistant 回复）。
- * 口径必须与 summary.totals.activeDays、streak 完全一致——真实数据里会话 header 只落在开始日，
- * 后续几天"只有消息、没有新会话"也是活跃日；只按 sessions>0 会把连续 streak 切断（R9 bug）。
+ * Whether a local day counts as active (any session / user message / assistant reply).
+ * Must match summary.totals.activeDays and streaks: session headers only appear on the start day,
+ * so subsequent days with messages and no new session still count as active (otherwise streaks break).
  */
 function usageDayIsActive(bucket: { sessions: number; messages: { user: number; assistant: number } }): boolean {
   return bucket.sessions > 0 || bucket.messages.user > 0 || bucket.messages.assistant > 0;
 }
 
-/** 由合并后的日数据生成快照（近 30 天 totals + 全期 streak/峰值 + 近 30 天模型分布） */
+/** Build a snapshot from merged daily contributions (30-day totals + all-time streak/peaks + 30-day model breakdown). */
 export function usageSnapshotFromContributions(
   merged: UsageContribution,
   meta: { files: number; parsedFiles: number; cacheHitFiles: number; skippedFiles: number; errors: number; truncated: boolean; scanMs: number; cacheHit: boolean; generatedFrom: "incremental" | "full"; timezone: UsageTimezoneShape; deviceId?: string; now: number; daysCapped?: boolean },
@@ -6481,7 +6456,7 @@ export function usageSnapshotFromContributions(
     }
     if (bucket.sessions > 0) allTimeActive += 1;
   }
-  // streak：全期最长；current 以今天（无今天数据则昨天）为准往回数
+  // Streaks: longest across the full window; current counts backward from today (or yesterday if today has no activity).
   const activeSet = new Set(dates.filter((d) => usageDayIsActive(merged.days[d])));
   let longest = 0, run = 0, prev = "";
   for (const date of [...activeSet].sort()) {
@@ -6492,7 +6467,7 @@ export function usageSnapshotFromContributions(
   let current = 0;
   let cursor = activeSet.has(today) ? today : usageAddDays(today, -1);
   while (activeSet.has(cursor)) { current += 1; cursor = usageAddDays(cursor, -1); }
-  // peaks（快照覆盖窗口内）：tokens = 单日 totalTokens 峰；messages = 单日 **user 消息数**峰（不叠加 assistant）
+  // Peaks (within the snapshot window): tokens = daily totalTokens peak; messages = daily user message peak (excluding assistant).
   let peakTokens: UsagePeakShape = null, peakMessages: UsagePeakShape = null;
   for (const day of days) {
     if (!peakTokens || day.tokens.total > peakTokens.value) peakTokens = { date: day.date, value: day.tokens.total };
@@ -6526,8 +6501,8 @@ export function usageSnapshotFromContributions(
 }
 
 /**
- * 扫描 + 聚合（extension 收到 usage_refresh 时调用；也可被测试直接调用）。
- * @returns snapshot（usage.activity.v1）与诊断信息；永不抛出（出错回空快照 + errors 计数）。
+ * Scan and aggregate (called when the extension receives usage_refresh, or directly by tests).
+ * @returns snapshot (usage.activity.v1) and diagnostics; never throws (returns an empty snapshot with errors count on failure).
  */
 export async function usageScanSnapshot(options: any = {}): Promise<any> {
   const now = Number(options.now) || Date.now();
@@ -6552,8 +6527,8 @@ export async function usageScanSnapshot(options: any = {}): Promise<any> {
       let st: any;
       try { st = fs.statSync(file); } catch { skippedFiles += 1; continue; }
       if (!st.isFile()) continue;
-      // 超过单文件上限仍跳过（避免一次刷新被超大文件拖死），但必须让 coverage.truncated 诚实：
-      // 旧实现只 +skippedFiles、truncated 仍为 false，等于把整份会话静默漏掉。
+      // Still skip files above maxFileBytes (so one refresh cannot stall on huge files),
+      // but honestly set coverage.truncated instead of silently dropping the session.
       if (st.size > maxFileBytes) { skippedFiles += 1; truncated = true; continue; }
       const cached = cache && cache.files[rel];
       if (cached && cached.mtimeMs === st.mtimeMs && cached.size === st.size) {
@@ -6565,7 +6540,7 @@ export async function usageScanSnapshot(options: any = {}): Promise<any> {
       parsedFiles += 1;
       let parsed: any;
       try {
-        // 流式解析：大文件不再先 readFileSync 成整份 string 再 split/rows（低-1 内存尖峰）。
+        // Streaming parse avoids readFileSync of large files into a single string + rows array.
         parsed = await usageContributionOfFile(file, timezone);
       } catch { skippedFiles += 1; continue; }
       errors += parsed.errors;
@@ -6582,7 +6557,7 @@ export async function usageScanSnapshot(options: any = {}): Promise<any> {
     });
     return { snapshot, diagnostics: { files, parsedFiles, cacheHitFiles, skippedFiles, errors, truncated, scanMs: Date.now() - started, cacheHit } };
   } catch (e: any) {
-    try { log("usage 扫描失败（回空快照）:", e?.message); } catch {}
+    try { log("usage scan failed (returning empty snapshot):", e?.message); } catch {}
     const empty = usageSnapshotFromContributions({ days: {}, models: {} }, {
       files, parsedFiles, cacheHitFiles, skippedFiles, errors: errors + 1, truncated,
       scanMs: Date.now() - started, cacheHit: false, generatedFrom: "full", timezone, deviceId: options.deviceId, now,
@@ -6591,7 +6566,7 @@ export async function usageScanSnapshot(options: any = {}): Promise<any> {
   }
 }
 
-/** 空快照（与 shared 的 piUsageEmptySnapshot 同形状；relay 降级/无数据用） */
+/** Empty snapshot (same shape as shared piUsageEmptySnapshot; used for relay fallback / no data). */
 export function usageEmptySnapshot(options: any = {}): any {
   const now = Number(options.now) || Date.now();
   const timezone = options.timezone || usageTimezone();
@@ -6981,7 +6956,7 @@ export function bridgeCloseActiveShell(bridge: any, reason = "closed") {
       s.proc.once("close", () => clearTimeout(killer));
     }
   } catch {}
-  log("关闭交互终端:", s.id, reason);
+  log("Closing interactive shell:", s.id, reason);
 }
 
 export function bridgeCmdShellOpen(bridge: any, args: any) {
@@ -7257,12 +7232,12 @@ export function bridgeCmdShellClose(bridge: any, args: any) {
 }
 
 // ================ [source: extension/src/bridge-dialog.ts] ================
-/* ---------------- 对话框观察 tap（O1）：安装 / 捕获 / 自检 / 还原 ---------------- */
+/* ---------------- Dialog observation tap (O1): install / capture / self-check / restore ---------------- */
 
-/** 在 session_start（bindSession 尾部）与自检自愈路径调用：把当前 ctx.ui 上的
- *  dialog 四方法与 fire-and-forget 全族 wrap 一层。已带 TAP_TAG 的方法直接接管
- *  （wrap 只做一次，闭包经 tapSink 找当前 Bridge）。本机无 UI（hasUI=false）不装。
- *  装不上（赋值不生效等）→ tapState=failed，UI 侧自动回退 ui_prompt 信号模式。 */
+/** Called on session_start (end of bindSession) and self-heal paths: wraps the 4 dialog methods and the
+ *  fire-and-forget observe family on ctx.ui. Methods already carrying TAP_TAG are taken over directly
+ *  (wrapped once; closures locate the active Bridge via tapSink). Skipped when hasUI=false.
+ *  If wrapping fails (e.g. non-writable property), tapState=failed and UI falls back to ui_prompt signal mode. */
 export function bridgeInstallDialogTap(bridge: any) {
   try {
     const ctx: any = bridge.ctx;
@@ -7294,25 +7269,25 @@ export function bridgeInstallDialogTap(bridge: any) {
       if (bridge.tapState !== "ok") {
         bridge.tapState = "ok";
         bridge.tapMissed = 0;
-        log("dialog tap 已安装（观察模式：弹窗内容可见）");
+        log("dialog tap installed (observe mode: dialog contents visible)");
         bridge.emitExtStatus();
       }
     } else if (bridge.tapState === "ok") {
       bridge.tapState = "failed";
-      log("dialog tap 安装不完整，已回退信号模式");
+      log("dialog tap installation incomplete; fell back to signal mode");
       bridge.emitExtStatus();
     }
   } catch (e: any) {
-    log("dialog tap 安装失败（已忽略，本机不受影响）:", e?.message);
+    log("dialog tap installation failed (ignored; local UI unaffected):", e?.message);
   }
 }
 
-/** 会话关闭时还原被 wrap 的方法（仍是 tapSink 属主才做，避免拆掉新 Bridge 接管的 wrap）。 */
+/** Restore wrapped methods on session close (only if still tapSink owner, to avoid stripping a newer Bridge's wrap). */
 export function bridgeUninstallDialogTap(bridge: any) {
-  // 接管持留的 dialog 先按取消落定：会话正在拆，不调原方法、不留挂起 promise（与属主无关，先于还原）
+  // Cancel held dialogs first: session is tearing down, do not call original methods or leave dangling promises (runs regardless of ownership)
   try { bridge.releaseAllHeldDialogs("cancel"); } catch {}
   try { if (bridge.reclaimableLocalDialogs) bridge.reclaimableLocalDialogs.clear(); } catch {}
-  bridge.localOpenDialogs.clear(); // 已交回本机的登记随会话关闭一并作废（发现 A-5）
+  bridge.localOpenDialogs.clear(); // Clear entries handed back to local along with session close (finding A-5)
   try {
     if (tapSink.bridge !== bridge) return;
     tapSink.bridge = null;
@@ -7328,7 +7303,7 @@ export function bridgeUninstallDialogTap(bridge: any) {
   } catch {}
 }
 
-/** dialog 方法被调用（wrap 内同步执行）：组 dialog_open 帧并登记在开表。返回 dialogId。 */
+/** Dialog method invoked (runs synchronously in wrap): build dialog_open frame and register in open map. Returns dialogId. */
 export function bridgeNoteDialogCapture(bridge: any, kind: string, args: any[]): string | null {
   try {
     const id = `dlg-${++bridge.tapSeq}`;
@@ -7337,7 +7312,7 @@ export function bridgeNoteDialogCapture(bridge: any, kind: string, args: any[]):
     bridge.tapCaptures += 1;
     bridge.tapMissed = 0;
     bridge.tapLastCaptureAt = startedAt;
-    if (bridge.tapState === "failed") bridge.tapState = "ok"; // 捕获恢复 = 自愈
+    if (bridge.tapState === "failed") bridge.tapState = "ok"; // Capture recovery = self-heal
     bridge.emitEvent(buildDialogOpen(kind, args, id, startedAt));
     return id;
   } catch {
@@ -7345,32 +7320,33 @@ export function bridgeNoteDialogCapture(bridge: any, kind: string, args: any[]):
   }
 }
 
-/** dialog 的 promise 落定（wrap 内挂的 then 回调）：发 dialog_close 并销账。 */
+/** Dialog promise settled (via then hook in wrap): emit dialog_close and clear tracking. */
 export function bridgeNoteDialogClosed(bridge: any, dialogId: string, outcome: string) {
   try {
-    bridge.localOpenDialogs.delete(dialogId); // 交回本机的登记同步销账（发现 A-5）
+    bridge.localOpenDialogs.delete(dialogId); // Clear local-release tracking as well (finding A-5)
     if (!bridge.tapOpenDialogs.delete(dialogId)) return;
     bridge.emitEvent({ type: "dialog_close", dialogId, outcome, at: Date.now() });
   } catch {}
 }
 
-/* ---------------- 对话框应答接管（O2）：持留 / 裁决 / 落回 ----------------
- * 语义定版（定版说明第一部分 §2）：接管不是竞速——门控（开关 AND viewer 在线）全真时
- * 不调原方法、桥持 promise 等远程裁决；任一不成立走 O1 透传，与今天逐字一致。
- * fail-open 红线：tap 自检失效整体退回透传；连接断开把持留 dialog 交回本机弹窗；
- * 任何路径都不许让调用方的 promise 永久挂起或无声消失。 */
+/* ---------------- Remote dialog answer takeover (O2): hold / decide / fall back ----------------
+ * Design semantics (part 1 section 2): takeover is not a race — when the gate (switch AND viewer online) holds,
+ * skip calling the local method and hold the promise for remote resolution; otherwise pass through like O1.
+ * Fail-open invariant: tap self-check failure falls back to passthrough; disconnect hands held dialogs back to local;
+ * no path may leave the caller's promise hanging forever or silently dropped. */
 
-/** 按 pi 原语义的"取消"返回值：confirm 回 false，其余回 undefined。 */
+/** pi's native cancel return value: false for confirm, undefined for all others. */
 export function bridgeDialogCancelValue(bridge: any, kind: string): any {
   return kind === "confirm" ? false : undefined;
 }
 
-/** 直连远程应答门控（ask_user / 审批门）：不依赖本机 ctx.ui tap 包装，只要开关开、有 viewer 在线且已注册房间即可接管。 */
+/** Direct remote-answer gate (ask_user / approval gate): does not depend on ctx.ui tap wrapping; active when switch is on, viewers are online, and a room is registered. */
 export function bridgeCanRemoteAnswerDirect(bridge: any): boolean {
   return !!(bridge.dialogAnswerEnabled && bridge.dialogGateHasViewers && bridge.roomId);
 }
 
-/** 门控翻真（viewer 回到房间、刷新重连，或在只读卡上点“开启网页回答”）时，把正在本机终端等待的可回收 ask_user 弹窗无缝升级为远程可答卡。 */
+/** When the gate flips true (viewer returns, reconnects, or clicks "Enable web answering" on a read-only card),
+ *  seamlessly promote waiting reclaimable local ask_user dialogs into remote answerable cards. */
 export function bridgeReclaimLocalDialogs(bridge: any) {
   if (!bridge.canRemoteAnswerDirect()) return;
   if (!bridge.reclaimableLocalDialogs || !bridge.reclaimableLocalDialogs.size) return;
@@ -7379,11 +7355,10 @@ export function bridgeReclaimLocalDialogs(bridge: any) {
   }
 }
 
-/** dialog 调用入口（wrap 内同步执行）：门控全真返回桥持的 promise，否则返回 null 落回透传。
- *  接管的 dialog 按调用顺序排队，同一时刻只一个处于可应答态（与本机单焦点对齐）。
- *  onSettle（可选）在该 dialog 唯一落定时恰好回调一次、带落定原因
- *  （answered / denied / timeout / aborted / local）：resolve 值本身装不下原因，
- *  需要按原因区分后续文案的生产者（如审批门）靠它分辨「用户拒绝」与「无人应答」。 */
+/** Dialog entry point (runs synchronously inside wrap): returns a held promise when gated on, else null to fall through.
+ *  Held dialogs queue in FIFO order with at most one active (matching single-focus local UI).
+ *  Optional onSettle fires exactly once with the settle reason (answered / denied / timeout / aborted / local)
+ *  so producers like the approval gate can distinguish explicit refusal from no response. */
 export function bridgeBeginDialog(
   bridge: any,
   kind: string,
@@ -7393,11 +7368,11 @@ export function bridgeBeginDialog(
   beginOpts?: { directRemote?: boolean; allowFreeText?: boolean },
 ): Promise<any> | null {
   if (!bridge.dialogAnswerEnabled || !bridge.dialogGateHasViewers) return null;
-  if (!beginOpts?.directRemote && bridge.tapState !== "ok") return null; // 自检失效 → O2 tap 透传整体退回本机；直连生产者不依赖 tap
+  if (!beginOpts?.directRemote && bridge.tapState !== "ok") return null; // Failed self-check falls back to local for O2 tap; direct producers don't rely on tap
   if (!bridge.roomId) return null;
   const opts = kind !== "editor" && args[2] && typeof args[2] === "object" ? args[2] : null;
   const signal = opts ? opts.signal : null;
-  if (signal && signal.aborted) return null; // 已中止的调用落回原方法，按 pi 原语义处理
+  if (signal && signal.aborted) return null; // Already-aborted call falls through to original method per pi semantics
   const id = `dlg-${++bridge.tapSeq}`;
   let resolveFn: (value: any) => void = () => {};
   let rejectFn: (err: any) => void = () => {};
@@ -7426,8 +7401,8 @@ export function bridgeBeginDialog(
   return promise;
 }
 
-/** 排队首个 dialog 点亮为可应答态：登记进 tap 在开表（与 O1 捕获同一本账，
- *  自检新鲜度与 Host 诊断 open 数都认它），发带 answerable 的 dialog_open，起裁决计时。 */
+/** Activate the head queued dialog as answerable: track it in tapOpenDialogs (same ledger as O1 captures for
+ *  self-check freshness and Host diag open count), emit dialog_open with answerable:true, and start the timeout timer. */
 export function bridgeActivateHeldDialog(bridge: any, entry: any) {
   entry.active = true;
   bridge.dialogActiveId = entry.id;
@@ -7438,8 +7413,8 @@ export function bridgeActivateHeldDialog(bridge: any, entry: any) {
   bridge.tapLastCaptureAt = entry.startedAt;
   const open = buildDialogOpen(entry.kind, entry.args, entry.id, entry.startedAt);
   open.answerable = true;
-  // 超时由桥裁决：opts.timeout 优先（已在 open 帧里），没有就用协议登记的桥侧上限；
-  // 兜底值写回帧里——观看端倒计时与重连补发后的剩余时限（startedAt+timeout 重算）同源
+  // Timeout is enforced by the bridge: opts.timeout wins, otherwise use protocol's bridge cap;
+  // write the fallback back onto the frame so viewer countdowns and reconnect remaining-time math share one source.
   const limit = (PROTOCOL.limits as any).dialogAnswerTimeoutMs;
   const ms = typeof open.timeout === "number" && open.timeout > 0
     ? open.timeout
@@ -7449,8 +7424,8 @@ export function bridgeActivateHeldDialog(bridge: any, entry: any) {
   entry.timer = setTimeout(() => {
     try { bridge.settleHeldDialog(entry, bridge.dialogCancelValue(entry.kind), "timeout"); } catch {}
   }, ms);
-  // 不 unref：这个定时器一响就要 resolve 掉宿主那个 promise，是正确性依赖而不是保洁定时器。
-  // unref 之后事件循环一空进程就退，持留 dialog 永远不落定（与 attach.cjs 前台窗口定时器同一条教训）。
+  // Do NOT unref: this timer resolves the host's held promise and is required for correctness, not housekeeping.
+  // Unref'ing it would let an otherwise idle process exit with a permanently unsettled dialog.
 }
 
 export function bridgeActivateNextHeldDialog(bridge: any) {
@@ -7475,8 +7450,8 @@ export function bridgeFireDialogSettle(bridge: any, entry: any, reason: string) 
   }
 }
 
-/** 持留 dialog 的唯一落定出口：resolve + （点亮过的）发 dialog_close{reason,note?} + 点亮下一个。
- *  note 只进 close 帧供广播呈现，绝不进 resolve 值（pi 值域装不下，定版明文）。 */
+/** Single settle exit for held dialogs: resolve + (if activated) emit dialog_close{reason,note?} + activate next.
+ *  note rides only in the close frame for broadcast display, never in the resolved value. */
 export function bridgeSettleHeldDialog(bridge: any, entry: any, value: any, reason: string, note?: string, noteEnc?: string) {
   if (entry.settled) return;
   entry.settled = true;
@@ -7505,7 +7480,7 @@ export function bridgeSettleHeldDialog(bridge: any, entry: any, value: any, reas
   if (wasActive) bridge.activateNextHeldDialog();
 }
 
-/** 排队中的 dialog 被 abort：从未点亮过，不发任何帧，静默按取消 resolve。 */
+/** Queued dialog aborted before activation: emit no frame and silently resolve with cancel value. */
 export function bridgeDropQueuedDialog(bridge: any, entry: any) {
   if (entry.settled) return;
   entry.settled = true;
@@ -7520,7 +7495,7 @@ export function bridgeDropQueuedDialog(bridge: any, entry: any) {
   entry.resolve(bridge.dialogCancelValue(entry.kind));
 }
 
-/** 远程答案 → resolve 值（与 pi 原语义逐字对齐）。形状不合法回 { ok:false }。 */
+/** Map remote answer to resolve value matching pi semantics. Returns { ok:false } for invalid shapes. */
 export function bridgeDialogAnswerValue(bridge: any, entry: any, msg: any): { ok: boolean; value?: any } {
   const action = typeof msg.action === "string" ? msg.action : "";
   if (action === "deny") return { ok: true, value: bridge.dialogCancelValue(entry.kind) };
@@ -7528,8 +7503,7 @@ export function bridgeDialogAnswerValue(bridge: any, entry: any, msg: any): { ok
     return action === "allow" ? { ok: true, value: true } : { ok: false };
   }
   if (entry.kind === "multiselect") {
-    // 多选（G3）：应答带 values 数组（与 value 互斥）；按选项表过滤伪造值、去重并按
-    // min/maxSelect 裁决，不满足回 bad_args 不落定——resolve 值域为 string[]
+    // Multiselect (G3): answer carries a values array (mutually exclusive with value); filter forged options, dedupe, and enforce min/maxSelect (bad_args leaves dialog unsettled).
     if (action !== "submit") return { ok: false };
     const options = Array.isArray(entry.args[1]) ? entry.args[1].map((v: any) => String(v ?? "")) : [];
     const mopts = entry.args[2] && typeof entry.args[2] === "object" ? entry.args[2] : {};
@@ -7543,7 +7517,7 @@ export function bridgeDialogAnswerValue(bridge: any, entry: any, msg: any): { ok
   if (entry.kind === "select") {
     const options = Array.isArray(entry.args[1]) ? entry.args[1].map((v: any) => String(v ?? "")) : [];
     if (options.includes(value)) return { ok: true, value };
-    // 允许自由输入的 ask_user 单选：支持网页端在保留选项列表的同时直接提交自定义回答（一步完成，无需销毁选项切二段弹窗）
+    // Free-text-enabled ask_user single select: allow web clients to submit custom answers directly without a second input dialog
     if (entry.allowFreeText && value.trim()) {
       return { ok: true, value: { __askLocalFreeText: value.trim() } };
     }
@@ -7580,10 +7554,10 @@ export function bridgeSealKeyFileInvalid(bridge: any): boolean {
 export function bridgeNoteSealKeyFileFault(bridge: any) {
   if (!bridge.sealKeyFileInvalid()) return;
   const bad = bridge.deviceKey.invalidContentKeys as { account: string; slot: string; bytes: number }[];
-  const parts = bad.map((b) => "账号 " + b.account + " 的" + (b.slot === "prev" ? "上一把" : "当前") + "内容钥" + (b.bytes < 0 ? "无法 base64 解码" : "解码后 " + b.bytes + " 字节（应为 32 字节）"));
-  bridge.sealKeyFault = "设备钥文件的内容钥无效：" + parts.join("；");
+  const parts = bad.map((b) => "account " + b.account + " " + (b.slot === "prev" ? "previous" : "current") + " content key " + (b.bytes < 0 ? "cannot be base64-decoded" : "decoded to " + b.bytes + " bytes (expected 32 bytes)"));
+  bridge.sealKeyFault = "Invalid content key in device key file: " + parts.join("; ");
   bridge.sealFaultAnnounced = true;
-  log("错误：" + bridge.sealKeyFault + "。受影响账号的对话文本无法密封：加密房间的对话框只显示结构、没有正文（fail-closed，不会发明文）。请重新配对或重生成设备钥文件后重启扩展；诊断见 get_host_diag 的 seal 段。");
+  log("Error: " + bridge.sealKeyFault + ". Dialog text for affected accounts cannot be sealed: dialogs in encrypted rooms will show structure only with no body (fail-closed; never sends plaintext). Re-pair or regenerate the device key file and restart the extension; see the seal section of get_host_diag.");
   try { recordDiagError(bridge.sealKeyFault); } catch {}
 }
 
@@ -7598,11 +7572,11 @@ export function bridgeNoteSealFailure(bridge: any, what: string, err?: any) {
   const detail = err instanceof Error ? err.message : err ? String(err) : "";
   if (detail) bridge.sealLastError = detail;
   if (!bridge.sealKeyFault) {
-    bridge.sealKeyFault = "对话文本密封失败（" + what + "）" + (detail ? "：" + detail : "");
+    bridge.sealKeyFault = "Failed to seal dialog text (" + what + ")" + (detail ? ": " + detail : "");
   }
   if (!bridge.sealFaultAnnounced) {
     bridge.sealFaultAnnounced = true;
-    log("错误：对话文本密封失败（" + what + "）：" + (detail || "未知错误") + "。加密房间的对话框将只显示结构、没有正文（fail-closed，不会发明文）；请检查设备钥文件的内容钥，或重新配对/重生成设备钥后重启扩展。后续失败只计数不再逐条刷日志，诊断见 get_host_diag 的 seal 段。");
+    log("Error: Failed to seal dialog text (" + what + "): " + (detail || "Unknown error") + ". Dialogs in encrypted rooms will show structure only with no body (fail-closed; never sends plaintext). Check content keys in the device key file, or re-pair/regenerate the device key and restart the extension. Subsequent failures only increment the counter; see the seal section of get_host_diag.");
     try { recordDiagError(bridge.sealKeyFault); } catch {}
   }
 }
@@ -7612,7 +7586,7 @@ export function bridgeNoteSealFailure(bridge: any, what: string, err?: any) {
  *  sealKeyFileInvalid), so only runtime faults clear here. */
 export function bridgeNoteSealSuccess(bridge: any) {
   if (bridge.sealFaultAnnounced && !bridge.sealKeyFileInvalid()) {
-    log("对话文本密封已恢复正常");
+    log("Dialog text sealing recovered");
     bridge.sealKeyFault = null;
   }
   if (!bridge.sealKeyFileInvalid()) bridge.sealFaultAnnounced = false;
@@ -7734,9 +7708,9 @@ export function bridgeOpenSealedAnswer(bridge: any, msg: any): { ok: boolean; ms
   return { ok: true, msg: out };
 }
 
-/** relay 转来的 dialog_answer（先答广播）：只有当前可应答的那一个能被 resolve；
- *  迟到 / 排队中 / 未知 id 一律回 dialog_gone；形状不合法回 bad_args（dialog 仍可答）。
- *  回执统一走 dialog_answer_result 帧（aid 对号）。 */
+/** Handle dialog_answer forwarded by relay (first answer wins): only the currently active dialog can be resolved;
+ *  late / queued / unknown ids reply dialog_gone; invalid shapes reply bad_args (dialog remains answerable).
+ *  Acknowledgements go out as dialog_answer_result frames matched by aid. */
 export function bridgeNoteDialogAnswer(bridge: any, msg: any) {
   const aid = typeof msg.aid === "string" ? msg.aid : "";
   const dialogId = typeof msg.dialogId === "string" ? msg.dialogId : "";
@@ -7788,10 +7762,10 @@ export function bridgeNoteDialogAnswer(bridge: any, msg: any) {
   }
 }
 
-/* ---------------- G1 ask_user：开关 / 激活 / 执行 ---------------- */
+/* ---------------- G1 ask_user: switch / activation / execution ---------------- */
 
-/** 是否有「别家」同名 ask_user 工具已注册（pi-ask 等）：有则按二选一口径 ours 保持未激活（§3.4）。
- *  只能凭 sourceInfo.path 判定：路径缺失时无法证明是别家，按自家处理（不误伤）。 */
+/** Check whether another extension already registered an ask_user tool (e.g. pi-ask): if so, keep ours inactive (section 3.4).
+ *  Decided only via sourceInfo.path; if missing, treat as ours to avoid false suppression. */
 export function bridgeForeignAskUserPresent(bridge: any): boolean {
   try {
     const all = bridge.pi && typeof bridge.pi.getAllTools === "function" ? bridge.pi.getAllTools() : [];
@@ -7804,7 +7778,7 @@ export function bridgeForeignAskUserPresent(bridge: any): boolean {
   } catch { return false; }
 }
 
-/** 按当前意图（开关 AND 无冲突 AND 注册成功）把 ask_user 同步进/出 active set。幂等，处处兜底。 */
+/** Sync ask_user into/out of active tools according to switch, conflict check, and registration status. Idempotent. */
 export function bridgeSyncAskUserActivation(bridge: any) {
   const pi = bridge.pi;
   if (!pi || typeof pi.getActiveTools !== "function" || typeof pi.setActiveTools !== "function") return;
@@ -7820,22 +7794,22 @@ export function bridgeSyncAskUserActivation(bridge: any) {
   if (bridge.foreignAskUserPresent()) {
     if (!bridge._askConflictLogged) {
       bridge._askConflictLogged = true;
-      log("检测到其他扩展已注册同名 ask_user 工具：按二选一口径，本扩展的 ask_user 保持未激活（如需改用本扩展的，请先停用对方）");
+      log("Detected another extension registering ask_user: keeping this extension's ask_user inactive (disable the other extension to use ours)");
     }
     if (has) remove();
     return;
   }
   if (!has) {
-    try { pi.setActiveTools([...active, ASK_USER_TOOL_NAME]); } catch (e: any) { log("激活 ask_user 失败:", e?.message); }
+    try { pi.setActiveTools([...active, ASK_USER_TOOL_NAME]); } catch (e: any) { log("Failed to activate ask_user:", e?.message); }
   }
 }
 
-/** ask_user 开关下达（ask_user_switch 帧）：仅内存，重启回默认（env 初始值）。 */
+/** Apply ask_user switch (ask_user_switch frame): in-memory only, resets to env default on restart. */
 export function bridgeSetAskUserEnabled(bridge: any, enabled: boolean) {
   const on = enabled === true;
   if (on !== bridge.askUserEnabled) {
     bridge.askUserEnabled = on;
-    log("ask_user 工具:", on ? "开" : "关");
+    log("ask_user tool:", on ? "on" : "off");
     // The device truth changed: re-emit the snapshot so viewers align
     // their switch display with the device (same rule as setApprovalGate).
     try { bridge.emitExtStatus(); } catch {}
@@ -7857,9 +7831,9 @@ function remainingAskOpts(opts: any, deadline: number, reclaimCount: number): an
   return next;
 }
 
-/** 运行一次可回收的本机 dialog：挂上子 AbortController 并向 bridge.reclaimableLocalDialogs 登记；
- *  若等待期间 viewer 回到房间或开启网页回答，bridgeReclaimLocalDialogs 会中止本机选择器，
- *  本函数仅在「确认是回收中止且未收到真实回答」时返回 ASK_RECLAIM，由外层无缝切回远程持留。 */
+/** Run a reclaimable local dialog: attach a child AbortController and register with bridge.reclaimableLocalDialogs.
+ *  If a viewer returns or enables web answering during the wait, bridgeReclaimLocalDialogs aborts the local picker;
+ *  returns ASK_RECLAIM only when canceled for promotion with no real answer so the outer loop seamlessly switches back to remote hold. */
 async function runReclaimableLocal(
   bridge: any,
   curOpts: any,
@@ -7903,12 +7877,12 @@ async function runReclaimableLocal(
   }
 }
 
-/** ask_user 工具本体（§3.2/§3.3）：所有题型统一走直连远程持留 + 本机回退（含无 UI 远程作答与热回收），
- *  取消/超时/异常一律规范化为「未作答」结果，绝不抛错（抛错会让模型误判工具故障而重试）。 */
+/** ask_user tool body (sections 3.2/3.3): routes all question types through direct remote hold + local fallback (including headless remote answering and hot reclaim).
+ *  Cancel/timeout/error always normalize to an unanswered result and never throw (throwing makes models misdiagnose a tool failure and retry). */
 export async function bridgeExecuteAskUser(bridge: any, params: any, ctx: any, signal?: any): Promise<any> {
   const p = params && typeof params === "object" ? params : {};
   const question = typeof p.question === "string" ? p.question.trim() : "";
-  if (!question) return askResultError("ask_user 需要非空的 question 参数。请重新提问。");
+  if (!question) return askResultError("ask_user requires a non-empty question parameter. Please ask again.");
   const hasUi = !!(ctx && ctx.hasUI !== false && ctx.ui);
   if (!hasUi && !bridge.canRemoteAnswerDirect()) return askResultUnanswered("no_ui");
   const ui = hasUi ? ctx.ui : null;
@@ -7920,7 +7894,7 @@ export async function bridgeExecuteAskUser(bridge: any, params: any, ctx: any, s
   try {
     if (p.kind === "confirm") {
       const ok = await bridge.askConfirmHeldOrLocal(ui, title, typeof p.detail === "string" ? p.detail : "", opts);
-      return askResultOk(ok ? "是" : "否", "confirm");
+      return askResultOk(ok ? "Yes" : "No", "confirm");
     }
     if (Array.isArray(p.options) && p.options.length) {
       const v = validateAskOptions(p.options);
@@ -7931,24 +7905,24 @@ export async function bridgeExecuteAskUser(bridge: any, params: any, ctx: any, s
       if (picked === undefined) return askResultUnanswered();
       if (isAskLocalFreeText(picked)) return askResultOk(picked.__askLocalFreeText, "select+input");
       if (sentinelAt >= 0 && picked === display[sentinelAt]) {
-        // 哨兵自由项：紧接二段 input；二段取消/空白 = 整问取消，不再发第三段
+        // Sentinel free-text option: follow with a second-stage input; cancel/blank cancels the whole question
         const text = await bridge.askInputHeldOrLocal(ui, title, typeof p.placeholder === "string" ? p.placeholder : undefined, opts);
         if (typeof text !== "string" || !text.trim()) return askResultUnanswered();
         return askResultOk(text, "select+input");
       }
-      // 推荐项被选中时把答案还原成选项原文（去掉「（推荐）」标记）
+      // Restore raw option text (strip "(Recommended)" marker) when the recommended option is picked
       return askResultOk(recAt >= 0 && picked === display[recAt] ? v.options[recAt] : picked, "select");
     }
     const text = await bridge.askInputHeldOrLocal(ui, title, typeof p.placeholder === "string" ? p.placeholder : undefined, opts);
     if (typeof text !== "string" || !text.trim()) return askResultUnanswered();
     return askResultOk(text, "input");
   } catch (e: any) {
-    log("ask_user dialog 异常（按未作答处理）:", e?.message);
+    log("ask_user dialog error (treated as unanswered):", e?.message);
     return askResultUnanswered();
   }
 }
 
-/** ask_user 二元确认的应答通道：直连 beginDialog（支持无 UI 远程作答），回落本机原 confirm（避免重复捕获）。 */
+/** Confirmation channel for ask_user: direct beginDialog (supports headless remote answering), falling back to original local confirm (avoids double capture). */
 export async function bridgeAskConfirmHeldOrLocal(bridge: any, ui: any, title: string, detail: string, opts: any): Promise<boolean> {
   const localConfirm = () => {
     if (!ui) return Promise.resolve(false);
@@ -7971,7 +7945,7 @@ export async function bridgeAskConfirmHeldOrLocal(bridge: any, ui: any, title: s
   }
 }
 
-/** ask_user 自由文本的应答通道（单问及哨兵二段共用）：直连 beginDialog + 可回收本机回退。 */
+/** Free-text input channel for ask_user (shared by direct prompts and sentinel second stage): direct beginDialog + reclaimable local fallback. */
 export async function bridgeAskInputHeldOrLocal(bridge: any, ui: any, title: string, placeholder: string | undefined, opts: any): Promise<any> {
   const deadline = opts && typeof opts.timeout === "number" && opts.timeout > 0 ? Date.now() + opts.timeout : 0;
   for (let reclaims = 0; reclaims <= MAX_ASK_RECLAIMS; reclaims++) {
@@ -8008,10 +7982,9 @@ export async function bridgeAskInputHeldOrLocal(bridge: any, ui: any, title: str
   return undefined;
 }
 
-/** ask_user 单选的应答通道（A-1）：与多选同构——先向 dialog 子系统登记持留
- *  （门控全真时由远程裁决，resolve 值仍是展示选项，远程选哨兵后的二段 input
- *  流程不变）；不接管时本机渲染走 askSelectLocal（带可回收 AbortSignal），
- *  若等待期间 viewer 回到房间或开启网页回答则无缝升级回远程可答卡。 */
+/** Single-select channel for ask_user (A-1): mirrors multiselect — register held dialog first
+ *  (when gated on, resolved remotely and sentinel still triggers second-stage input);
+ *  otherwise render locally via askSelectLocal (with reclaimable AbortSignal) so returning viewers promote it seamlessly. */
 export async function bridgeAskSelectHeldOrLocal(bridge: any, ui: any, ctx: any, title: string, display: string[], opts: any, allowFreeText: boolean): Promise<any> {
   const deadline = opts && typeof opts.timeout === "number" && opts.timeout > 0 ? Date.now() + opts.timeout : 0;
   for (let reclaims = 0; reclaims <= MAX_ASK_RECLAIMS; reclaims++) {
@@ -8047,12 +8020,9 @@ export async function bridgeAskSelectHeldOrLocal(bridge: any, ui: any, ctx: any,
   return undefined;
 }
 
-/** ask_user 单选的本机（终端）渲染（A-1）：宿主能展示自定义组件时（TUI 模式
- *  且 ui.custom 可用）用安全选择器——打字进缓冲、回车只在缓冲为空时确认高亮项，
- *  不再把用户顺手输入的消息吞掉并误答第一项。其余环境（RPC 模式、旧宿主）
- *  回退宿主原 select（优先 tap 保存的原函数，与 dialog 交回本机时 release 调的
- *  是同一个本体），行为与此前逐字一致。自定义组件若被宿主无声吞掉（promise
- *  落定但组件从未 settle），不伪造成取消——同样回退宿主 select，问题保持可答。 */
+/** Local terminal renderer for ask_user single-select (A-1): uses the safe custom picker when TUI + ui.custom are available —
+ *  typing goes into a buffer and Enter confirms only when the buffer is empty, avoiding accidental selection of the first option.
+ *  Falls back to the host's original select elsewhere (or if the host silently swallows ui.custom without settling). */
 export async function bridgeAskSelectLocal(bridge: any, ui: any, ctx: any, title: string, display: string[], opts: any, allowFreeText: boolean): Promise<any> {
   const canCustom = !!ctx && (ctx as any).mode === "tui" && !!ui && typeof ui.custom === "function";
   if (canCustom) {
@@ -8062,9 +8032,9 @@ export async function bridgeAskSelectLocal(bridge: any, ui: any, ctx: any, title
       const result = await ui.custom((tui: any, theme: any, kb: any, done: (v: any) => void) =>
         factory(tui, theme, kb, (v: any) => { doneCalled = true; done(v); }));
       if (doneCalled) return result;
-      log("ask_user 本机自定义选择器未生效（宿主未展示），回退宿主选择器");
+      log("ask_user custom local picker did not render (host skipped it); falling back to host select");
     } catch (e: any) {
-      log("ask_user 本机自定义选择器异常，回退宿主选择器:", e?.message);
+      log("ask_user custom local picker threw; falling back to host select:", e?.message);
     }
   }
   const orig = bridge.tapOriginals.get("select");
@@ -8072,13 +8042,10 @@ export async function bridgeAskSelectLocal(bridge: any, ui: any, ctx: any, title
   return ui.select(title, display, opts);
 }
 
-/** ask_user 多选形态（§5 路线 B）：pi 没有多选 dialog、custom() 远程不可传输——由桥
- *  直接向 dialog 子系统登记一个 kind=multiselect 的持留 dialog（beginDialog 的持留 /
- *  单活队列 / 超时 / settle 机器全复用，resolve 值域扩为 string[]）。
- *  门控不满足时 beginDialog 回 null、或接管中途门控失效被交回本机时（release），都走
- *  本机兜底 askMultiLocalFallback。应答回来的是「展示选项」（含推荐标记），在此按位还原
- *  成选项原文再交模型，与单选的还原口径一致。取消/超时/产出不满足 minSelect 一律
- *  规范化为未作答，与 G1 同语义、绝不抛错。 */
+/** Multi-select mode for ask_user (section 5 route B): pi has no native multi-select dialog and custom() isn't transportable,
+ *  so register a kind=multiselect held dialog (reusing hold/queue/timeout/settle with string[] resolve domain).
+ *  Falls back to askMultiLocalFallback when ungated or released back to local; restores raw option labels from display strings.
+ *  Cancel/timeout/below-minSelect always normalize to unanswered without throwing. */
 export async function bridgeExecuteAskMulti(bridge: any, title: string, options: string[], p: any, ui: any, opts: any): Promise<any> {
   const { display, recAt } = prepareAskOptions(options, typeof p.recommended === "number" ? p.recommended : -1, false);
   const range = multiSelectRange(display.length, p.minSelect, p.maxSelect);
@@ -8091,7 +8058,7 @@ export async function bridgeExecuteAskMulti(bridge: any, title: string, options:
     const held = bridge.beginDialog("multiselect", [title, display, mopts], release, undefined, { directRemote: true });
     picked = held ? await held : await release();
   } catch (e: any) {
-    log("ask_user 多选 dialog 异常（按未作答处理）:", e?.message);
+    log("ask_user multiselect dialog error (treated as unanswered):", e?.message);
     return askResultUnanswered();
   }
   if (!Array.isArray(picked)) return askResultUnanswered();
@@ -8101,28 +8068,24 @@ export async function bridgeExecuteAskMulti(bridge: any, title: string, options:
   return askResultMultiOk(answers);
 }
 
-/** 多选本机兜底（§5）：逐项 confirm 序列——每项问一次「选择「X」？」，达到 maxSelect
- *  即停（后面的自动不选）。选 confirm 序列而不是 ctx.ui.custom()：custom 的组件契约
- *  依赖 TUI 组件模型、本文件零依赖口径下无可传输实现，且 RPC 形态下 custom 直接回
- *  undefined；confirm 是既有四种 dialog 之一，本机/RPC 都可用，还顺带走 tap 管道。
- *  confirm 的 false 无法区分「不选」与「取消/超时」（pi 语义即如此），从宽按不选处理、
- *  序列继续；最终产出由 executeAskMulti 按 minSelect 复核，不满足按未作答收口。
- *  返回展示选项数组（与远程 resolve 同值域）。 */
+/** Local fallback for multi-select (section 5): sequential confirm prompts asking `Select "<option>"?` until maxSelect is reached.
+ *  Uses confirm instead of custom() so it works in both TUI and RPC modes and flows through tap; false cannot distinguish decline
+ *  from cancel/timeout, so it treats false as skip and validates minSelect at the end. Returns display option strings. */
 export async function bridgeAskMultiLocalFallback(bridge: any, ui: any, title: string, display: string[], max: number, opts: any): Promise<string[]> {
   if (!ui || typeof ui.confirm !== "function") return [];
   const picked: string[] = [];
   for (const option of display) {
     if (picked.length >= max) break;
     let yes = false;
-    try { yes = (await ui.confirm(title, `选择「${option}」？`, opts)) === true; } catch { yes = false; }
+    try { yes = (await ui.confirm(title, `Select "${option}"?`, opts)) === true; } catch { yes = false; }
     if (yes) picked.push(option);
   }
   return picked;
 }
 
-/* ---------------- G2 工具审批门：开关 / 裁决 ---------------- */
+/* ---------------- G2 Tool approval gate: switch / decision ---------------- */
 
-/** 审批门开关下达（approval_gate_switch 帧）：仅内存；tier/tools 只在合法时更新。 */
+/** Apply approval gate switch (approval_gate_switch frame): in-memory only; update tier/tools only when valid. */
 export function bridgeSetApprovalGate(bridge: any, cfg: any) {
   if (!cfg || typeof cfg !== "object") return;
   let changed = false;
@@ -8139,37 +8102,37 @@ export function bridgeSetApprovalGate(bridge: any, cfg: any) {
     changed = true;
   }
   if (changed) {
-    log("工具审批门:", bridge.approvalGateEnabled ? `开（策略 ${bridge.approvalGateTier}）` : "关");
-    // 设备侧真值变了：补发 ext_status，观看端的开关显示按设备对齐
+    log("Tool approval gate:", bridge.approvalGateEnabled ? `on (tier ${bridge.approvalGateTier})` : "off");
+    // Device-side truth changed: re-emit ext_status so viewers align their toggles with the device
     try { bridge.emitExtStatus(); } catch {}
   }
 }
 
-/** 读取或更新当前房间的扩展侧审批策略（执行范围 + bash 免审名单）。 */
+/** Read or update extension-side approval policy for the current room (execution scope + bash allowlist). */
 export function bridgeGetApprovalPolicy(bridge: any) {
   return { scope: bridge.approvalScope, allowlist: [...bridge.approvalCommandAllowlist] };
 }
 
 export function bridgeSetApprovalPolicy(bridge: any, args: any) {
   if (!args || typeof args !== "object" || Array.isArray(args)) {
-    throw new RemoteError("bad_args", "set_approval_policy 需要对象参数");
+    throw new RemoteError("bad_args", "set_approval_policy requires an object argument");
   }
   if (args.scope !== undefined) {
     if (typeof args.scope !== "string" || !(APPROVAL_SCOPES as readonly string[]).includes(args.scope)) {
-      throw new RemoteError("bad_args", "approval scope 只能是 read-only、workspace 或 full");
+      throw new RemoteError("bad_args", "approval scope must be read-only, workspace, or full");
     }
     bridge.approvalScope = args.scope as ApprovalPolicyScope;
   }
   if (args.allowlist !== undefined) {
-    if (!Array.isArray(args.allowlist)) throw new RemoteError("bad_args", "allowlist 必须是字符串数组");
-    if (args.allowlist.length > 64) throw new RemoteError("bad_args", "allowlist 条目过多（上限 64）");
+    if (!Array.isArray(args.allowlist)) throw new RemoteError("bad_args", "allowlist must be an array of strings");
+    if (args.allowlist.length > 64) throw new RemoteError("bad_args", "Too many allowlist entries (limit: 64)");
     const out: string[] = [];
     const seen = new Set<string>();
     for (const rawItem of args.allowlist) {
-      if (typeof rawItem !== "string") throw new RemoteError("bad_args", "allowlist 每项必须是字符串");
+      if (typeof rawItem !== "string") throw new RemoteError("bad_args", "Each allowlist entry must be a string");
       const text = rawItem.trim();
       if (!text || text.length > 160 || /[\u0000-\u001f\u007f]/.test(text)) {
-        throw new RemoteError("bad_args", "allowlist 命令不合法（需 1-160 字符且不含控制字符）");
+        throw new RemoteError("bad_args", "Invalid allowlist command (must be 1-160 characters with no control characters)");
       }
       if (!seen.has(text)) {
         seen.add(text);
@@ -8178,13 +8141,13 @@ export function bridgeSetApprovalPolicy(bridge: any, args: any) {
     }
     bridge.approvalCommandAllowlist = out;
   }
-  log("审批策略:", `scope=${bridge.approvalScope}`, `allowlist=${bridge.approvalCommandAllowlist.length}`);
+  log("Approval policy:", `scope=${bridge.approvalScope}`, `allowlist=${bridge.approvalCommandAllowlist.length}`);
   return { ok: true, scope: bridge.approvalScope, allowlist: [...bridge.approvalCommandAllowlist] };
 }
 
-/** tool_call 审批裁决（§4）：放行回 undefined，拦截回 { block:true, reason }。
- *  本方法不吞异常——弹窗/宿主异常向上抛，由 pi 按 fail-safe block 处理（审批语义）。
- *  ask_user 自身豁免：它是向用户提问的工具，再套一层审批只会把提问变成审批题。 */
+/** tool_call approval verdict (section 4): return undefined to allow, or { block:true, reason } to block.
+ *  Does not swallow exceptions — dialog/host errors bubble up so pi fails safe (block).
+ *  ask_user itself is exempt so prompting the user never triggers an approval prompt. */
 export async function bridgeCheckToolCallApproval(bridge: any, event: any, ctx: any): Promise<any> {
   const toolName = event && typeof event.toolName === "string" ? event.toolName : "";
   if (!toolName || toolName === ASK_USER_TOOL_NAME) return undefined;
@@ -8219,7 +8182,7 @@ export async function bridgeCheckToolCallApproval(bridge: any, event: any, ctx: 
     }
   }
   if (!ctx || ctx.hasUI === false || !ctx.ui || typeof ctx.ui.select !== "function") {
-    // 需要问而无界面可问：fail-closed（§7 审批语义），不许静默放行
+    // Must ask, but no UI available: fail-closed (section 7 approval semantics), never silently allow
     log("Approval gate: no confirmation UI available; blocking tool call:", toolName);
     return {
       block: true,
@@ -8252,15 +8215,10 @@ export async function bridgeCheckToolCallApproval(bridge: any, event: any, ctx: 
   return { block: true, reason: approvalBlockReason(picked, settleReason) };
 }
 
-/** 审批确认的应答通道（与 ask_user 单选同构）：先向 dialog 子系统登记
- *  持留——门控全真时由远程裁决（resolve 值仍是三个选项之一、或远程
- *  deny/超时落定的取消值 undefined）；不接管时本机渲染走 askSelectLocal
- *  的安全选择器（A-1 状态机，allowFreeText=false：打字只进缓冲、回车
- *  绝不确认高亮项，杜绝终端顺手打字误批「允许一次」）。此前这里直调
- *  ctx.ui.select：靠 tap 的 wrap 才进得了持留，wrap 不在的 ctx 上则
- *  观察/接管全无；且落回本机时用的是宿主选择器（吞字 + 回车确认）。
- *  返回 settleReason 供 approvalBlockReason 区分拒绝/超时/取消——
- *  本机落定的 reason 为 "local"，细节看 picked 本身。 */
+/** Approval confirmation channel (same shape as ask_user single-select): register held dialog first —
+ *  when gated on, resolved remotely (one of the three choices or undefined on deny/timeout);
+ *  otherwise render locally using askSelectLocal's safe picker (allowFreeText=false so stray typing never approves "Allow once").
+ *  Returns settleReason so approvalBlockReason distinguishes refusal/timeout/cancel ("local" when resolved locally). */
 export async function bridgeApprovalSelectHeldOrLocal(bridge: any, ctx: any, title: string): Promise<{ picked: any; settleReason: string }> {
   const ui = ctx.ui;
   const choices = [APPROVAL_CHOICE_ONCE, APPROVAL_CHOICE_SESSION, APPROVAL_CHOICE_DENY];
@@ -8291,11 +8249,10 @@ export async function bridgeApprovalSelectHeldOrLocal(bridge: any, ctx: any, tit
   }
 }
 
-/** fail-open 落回本机：把一个持留 dialog 交还原方法在本机弹出。
- *  点亮过的先补发一条观察形态 dialog_open（去掉 answerable，卡面转只读）；排队中的从未
- *  点亮，不发 open——但两者都在此登记进 localOpenDialogs 并补进在开表，落定统一走
- *  noteDialogClosed 发 close 销账（发现 A-5：断线重连后靠登记重发 open，close 与之成对）。
- *  onDone 在本机落定后回调一次（串行链推进用，发现 A-4）；已落定的 entry 立即回调。 */
+/** Fail-open fallback to local: hand a held dialog back to its original local method.
+ *  If it was active, emit an observe-only dialog_open (without answerable, turning the card read-only).
+ *  Both active and queued entries register in localOpenDialogs and tapOpenDialogs so close pairs cleanly (finding A-5).
+ *  onDone fires once the local prompt settles (for serial chaining, finding A-4), or immediately if already settled. */
 export function bridgeReleaseHeldDialogToLocal(bridge: any, entry: any, onDone?: () => void) {
   const done = () => { if (onDone) { try { onDone(); } catch {} } };
   if (entry.settled) { done(); return; }
@@ -8310,9 +8267,8 @@ export function bridgeReleaseHeldDialogToLocal(bridge: any, entry: any, onDone?:
   if (qi >= 0) bridge.dialogHeldQueue.splice(qi, 1);
   if (bridge.dialogActiveId === entry.id) bridge.dialogActiveId = null;
   const wasActive = entry.active;
-  // 登记"已交回本机仍在开"：active 的沿用点亮时的 startedAt（时限不重算）；
-  // 排队中的以交回此刻为起点（本机真正弹出在这一刻）。在开表同补——落定发 close、
-  // 自检与 Host 诊断的 open 计数都认同一本账，与 O1 捕获的本机 dialog 同口径。
+  // Track as handed back and still open locally: active entries retain original startedAt; queued entries start now.
+  // Also ensure presence in tapOpenDialogs so close frames, self-checks, and host diagnostics share one ledger.
   const localStartedAt = wasActive && entry.startedAt ? entry.startedAt : Date.now();
   bridge.localOpenDialogs.set(entry.id, { kind: entry.kind, args: entry.args, startedAt: localStartedAt });
   if (!bridge.tapOpenDialogs.has(entry.id)) bridge.tapOpenDialogs.set(entry.id, localStartedAt);
@@ -8344,9 +8300,8 @@ export function bridgeReleaseHeldDialogToLocal(bridge: any, entry: any, onDone?:
   } catch { bridge.fireDialogSettle(entry, "local"); entry.resolve(result); done(); }
 }
 
-/** 交回本机的串行泵（发现 A-4）：同一时刻只调起一个原方法，前一个在本机落定后
- *  才放下一个——避免同 tick 多个本机弹窗并发（远程侧的单焦点语义在本机交回侧同样成立）。
- *  多路触发（断线 / 门控翻假 / 开关关）共用同一条链，后到者只入队不另起并发链。 */
+/** Serial pump for releasing dialogs to local (finding A-4): launch one original method at a time,
+ *  advancing only after it settles locally (preserving single-focus semantics across disconnect / gate-off / switch-off). */
 export function bridgePumpLocalReleases(bridge: any) {
   if (bridge.dialogLocalReleaseBusy) return;
   const entry = bridge.dialogLocalReleaseQueue.shift();
@@ -8363,8 +8318,8 @@ export function bridgePumpLocalReleases(bridge: any) {
   }
 }
 
-/** 全部持留 dialog 的收尾：mode=local 交回本机弹窗（连接断开时用，接管承诺断了的唯一诚实出路）；
- *  mode=cancel 直接按取消 resolve（会话关闭时用，不调原方法、不留挂起 promise）。 */
+/** Finalize all held dialogs: mode="local" hands them back to local UI (on disconnect);
+ *  mode="cancel" immediately resolves with the cancel value (on session close, without calling original methods). */
 export function bridgeReleaseAllHeldDialogs(bridge: any, mode: "local" | "cancel") {
   if (mode === "cancel") {
     bridge.dialogLocalReleaseQueue = [];
@@ -8383,30 +8338,28 @@ export function bridgeReleaseAllHeldDialogs(bridge: any, mode: "local" | "cancel
   bridge.pumpLocalReleases();
 }
 
-/** 重连 sync 完成后重发"已交回本机仍在开"的 dialog 的观察形态 dialog_open（发现 A-5）：
- *  断线时 relay 已清槽并广播 gone，不重发则等待卡 / 注意力对这些 dialog 断粮；
- *  startedAt 沿用登记原值，剩余时限由消费端按 startedAt + timeout 重算、不重新计时。
- *  调用点在 room_registered 的 sync 之后——排在快照帧后面发，不被 relay 清槽/对齐冲掉。 */
+/** After reconnect sync finishes, republish observe-only dialog_open frames for dialogs still open locally (finding A-5).
+ *  Preserves original startedAt so remaining timeouts aren't reset; sent after snapshot sync so relay doesn't wipe them. */
 export function bridgeRepublishLocalDialogs(bridge: any) {
   try {
     if (!bridge.localOpenDialogs.size) return;
     for (const [id, info] of [...bridge.localOpenDialogs]) {
-      // 在开表里已不在 = 本机其实已落定（close 销账漏网时兜底），不重发幽灵卡
+      // No longer in tapOpenDialogs means it already settled locally (guard against missed close); skip ghost cards
       if (!bridge.tapOpenDialogs.has(id)) { bridge.localOpenDialogs.delete(id); continue; }
       try { bridge.emitEvent(buildDialogOpen(info.kind, info.args, id, info.startedAt)); } catch {}
     }
   } catch {}
 }
 
-/** fire-and-forget 方法被调用（wrap 内同步执行）：notify 立帧，状态类先更新自建表再发全量快照。 */
+/** Fire-and-forget method observed (runs synchronously in wrap): notify emits directly; status methods update local map then emit snapshot. */
 export function bridgeNoteUiObserve(bridge: any, name: string, args: any[]) {
   try {
     if (name === "notify") {
       const raw = typeof args[0] === "string" ? args[0] : "";
       const message = raw.slice(0, PROTOCOL.limits.extNotifyMax);
       if (!message) return;
-      // 远程消息注入时 TUI 的“📱 远程消息…”只是本机提示，不再镜像成网页右下角 toast。
-      if (raw.startsWith("📱 远程消息")) return;
+      // Local TUI hint for injected remote messages ("📱 Remote message...") should not be mirrored as a web toast.
+      if (raw.startsWith("📱 Remote message")) return;
       const level = typeof args[1] === "string" ? args[1] : null;
       bridge.emitEvent({ type: "ext_notify", message, level, at: Date.now() });
       return;
@@ -8429,7 +8382,7 @@ export function bridgeNoteUiObserve(bridge: any, name: string, args: any[]) {
         if (placement) widget.placement = placement;
         bridge.extWidgets.set(key, widget);
       } else {
-        // 工厂形态不可序列化：只记"被调用/被设置"这一事实（定版口径）
+        // Factory widgets aren't serializable: record only that one was set
         const widget: any = { key, factory: true };
         if (placement) widget.placement = placement;
         bridge.extWidgets.set(key, widget);
@@ -8452,10 +8405,9 @@ export function bridgeNoteUiObserve(bridge: any, name: string, args: any[]) {
   } catch {}
 }
 
-/** ext_status 全量快照（与 task_list_state 同范式：relay 按房间缓存、晚订阅补发）。
- *  switches 是设备侧开关的当前真值（远程应答 + 审批门）：这两个开关归设备所有，
- *  观看端连上时按它对齐显示、只在用户显式改动时才下达新值（useRelay 的口径），
- *  不再各端拿本地存值互相覆盖。值变化时由各 setter/帧处理处补发一份快照。
+/** Full ext_status snapshot (same pattern as task_list_state: cached per room by relay for late subscribers).
+ *  switches holds device-owned truth (remote dialog answer + approval gate): viewers align display on connect and
+ *  send changes only on explicit user toggle. Re-emitted on setter/frame updates.
  *  askUserEnabled rides in the same block under the same device-ownership rule.
  *  Delivery is re-armed at two lifecycle points, because the relay cache
  *  is the only source a late subscriber ever sees: once when room
@@ -8482,10 +8434,10 @@ export function bridgeEmitExtStatus(bridge: any) {
   });
 }
 
-/** 自检 + 自愈（forward 收到 ui_prompt_start/end 时调用，入参是原始事件）：
- *  - dialog 类 start 到达而最近 3 秒无捕获、无在开 dialog → 记一次未命中；连续 2 次判失效；
- *  - 宿主重设 context（ui 对象变了）或 tap 不在 ok 态 → 节流重装。
- *  custom 类 start 不捕获是设计内（内容不可序列化），不计未命中。 */
+/** Self-check + self-heal (called by forward on ui_prompt_start/end with the raw event):
+ *  - dialog-kind start arriving with no capture in the last 3s and no open dialog counts a miss; 2 consecutive misses mark tap failed.
+ *  - host replacing context (new ui object) or tap off triggers a throttled reinstall.
+ *  custom-kind starts are unserializable by design and do not count as misses. */
 export function bridgeNoteUiPromptSignal(bridge: any, event: any) {
   try {
     if (!event || event.type !== "ui_prompt_start") return;
@@ -8497,8 +8449,8 @@ export function bridgeNoteUiPromptSignal(bridge: any, event: any) {
         if (bridge.tapMissed >= 2) {
           bridge.tapMissed = 0;
           bridge.tapState = "failed";
-          log("dialog tap 自检失败：ui_prompt_start 未被捕获，已回退信号模式");
-          try { recordDiagError("dialog tap 自检失败，已回退信号模式（弹窗内容不可见）"); } catch {}
+          log("dialog tap self-check failed: ui_prompt_start was not captured; fell back to signal mode");
+          try { recordDiagError("dialog tap self-check failed; fell back to signal mode (dialog contents hidden)"); } catch {}
           bridge.emitExtStatus();
         }
       }
@@ -8508,9 +8460,8 @@ export function bridgeNoteUiPromptSignal(bridge: any, event: any) {
       let ui: any = null;
       try { ui = bridge.ctx && bridge.ctx.ui; } catch {}
       if (ui) {
-        // 自愈只处理真失效形态：context 对象被换掉 / 还没装 / 方法上的 wrap 标记被宿主
-        // 替换掉了。同一对象上自检判 failed 不靠重装恢复（重装同样的 wrap 没用、还会把
-        // failed 状态抖回 ok）——恢复靠下一次真实捕获（noteDialogCapture 会翻回 ok）。
+        // Self-heal only real breakages: replaced ui object, not yet installed, or wrap tags stripped by host.
+        // Do not reinstall on the same object when self-check failed (would only flap state back to ok); wait for a real capture to recover.
         const untagged = ["select", "confirm", "input", "editor"].some(
           (name) => typeof ui[name] === "function" && !(ui[name] as any)[TAP_TAG],
         );
@@ -8532,16 +8483,16 @@ export function bridgeApplyRelayCaps(bridge: any, msg: any) {
   }
   bridge.relayCaps = new Set(msg.caps.map((c: any) => String(c)));
   bridge.relayAuth = typeof msg.auth === "string" ? msg.auth : null;
-  // 能力明说了就不用再猜：sync.v3 → 直接走轻量 sync；没有 room.label 就一直用整包 room_register 改名
+  // Explicit caps remove the need to guess: sync.v3 -> use lightweight sync directly; without room.label, always rename with full room_register
   if (bridge.relayCaps.has("sync.v3")) bridge.relayV3 = true;
   bridge.noRoomLabel = !bridge.relayCaps.has("room.label");
-  if (bridge.relayAuth === "legacy" && hasDeviceTokenOf(process.env)) log("relay 没接受设备令牌，按共享令牌登录了（检查 PI_REMOTE_DEVICE_ID / PI_REMOTE_DEVICE_TOKEN）");
+  if (bridge.relayAuth === "legacy" && hasDeviceTokenOf(process.env)) log("relay did not accept the device token and logged in with the shared token instead (check PI_REMOTE_DEVICE_ID / PI_REMOTE_DEVICE_TOKEN)");
 }
 
-/** 钥鉴权成功后的 ACK 自持对账（加密阶段 1，§3.2）：已持有 → 记 ackFp 并与
- *  auth_result.ackFp 对账（不一致只告警，key_mismatch 的正式警告帧归 relay）；
- *  未持有 → 每条连接至多发一次 content_key_request，等在线持钥端经 grant 交付。
- *  本阶段 ACK 只自持不用（正文加密在阶段 3），但持有状态必须日志可查。 */
+/** ACK self-custody reconciliation after key auth succeeds (encryption phase 1, section 3.2):
+ *  if held -> record ackFp and compare with auth_result.ackFp (warn only on mismatch; formal key_mismatch frame belongs to relay);
+ *  if missing -> send content_key_request at most once per connection and wait for an online key holder to grant it.
+ *  In this phase the ACK is only held (body encryption is in phase 3), but custody state must be visible in logs. */
 export function bridgeNoteKeyAuthed(bridge: any, msg: any) {
   const key = bridge.deviceKey;
   if (!key) return;
@@ -8549,16 +8500,16 @@ export function bridgeNoteKeyAuthed(bridge: any, msg: any) {
   const ack = heldContentKey(key, accountId);
   if (ack) {
     const fp = contentKeyFingerprint(ack);
-    log("钥鉴权成功，本账号 ACK 已持有（ackFp " + fp + "）");
+    log("Key auth succeeded; account ACK is held (ackFp " + fp + ")");
     if (typeof msg.ackFp === "string" && msg.ackFp && msg.ackFp !== fp) {
-      log("警告：relay 侧 ackFp（" + msg.ackFp + "）与本机 ACK 指纹（" + fp + "）不一致，各端内容钥可能已分叉，需重新交付或轮换");
+      log("Warning: relay ackFp (" + msg.ackFp + ") does not match local ACK fingerprint (" + fp + "); clients' content keys may have diverged and require re-delivery or rotation");
     }
     bridge.reportAckFp();
     return;
   }
   if (bridge.ackRequestSent) return;
   bridge.ackRequestSent = true;
-  log("钥鉴权成功，本账号尚无 ACK，已发 content_key_request 等待在线持钥端交付");
+  log("Key auth succeeded; no ACK held for this account yet, sent content_key_request to wait for an online key holder");
   bridge.send({ type: "content_key_request", want: accountId }, { essential: true });
 }
 
@@ -8580,19 +8531,20 @@ export function bridgeReportAckFp(bridge: any) {
   if (bridge.ackReportedFp === fp) return;
   bridge.ackReportedFp = fp;
   bridge.send({ type: "ack_report", ackFp: fp }, { essential: true });
-  log("已向 relay 上报本账号 ACK 指纹（ackFp " + fp + "），供各端内容钥对账");
+  log("Reported account ACK fingerprint to relay (ackFp " + fp + ") for cross-client reconciliation");
 }
 
-/** 收到 ACK 交付（content_key_grant）：只收指名给本机指纹的；交付方指纹与 box 公钥
- *  随帧带来（from / fromBoxPub，relay 转发时盖戳），缺一即无法解包、丢弃并记日志。
- *  解出后按 R-1 双钥安装规则存回钥文件（installContentKeyInKeyFile）：旧式交付覆盖
- *  现钥槽但被覆盖的钥降入旧钥槽；purpose:"rotation" 的交付只在 supersedes 命中
- *  本机现钥时才切换，未命中只暂存旧槽并上报分歧。写失败时钥只留内存并告警。 */
+/** Handle incoming ACK grant (content_key_grant): accept only grants addressed to this device's fingerprint.
+ *  The granter's fingerprint and box public key ride on the frame (from / fromBoxPub, stamped by relay on forward);
+ *  if either is missing, unwrapping is impossible so drop and log. After unwrapping, persist into the key file per R-1
+ *  dual-key rules (installContentKeyInKeyFile): legacy grants replace the current slot and demote the old key to prev;
+ *  purpose:"rotation" grants switch only if supersedes matches the current local key, otherwise stash into prev and report mismatch.
+ *  On write failure, keep the key in memory only and warn. */
 export function bridgeAcceptContentKeyGrant(bridge: any, msg: any) {
   const key = bridge.deviceKey;
   if (!key) return;
   if (typeof msg.to === "string" && msg.to && msg.to !== key.keyFp) {
-    log("收到指名给其他设备（to " + msg.to + "）的 content_key_grant，已忽略");
+    log("Received content_key_grant addressed to another device (to " + msg.to + "); ignored");
     return;
   }
   const granterFp = typeof msg.from === "string" ? msg.from : "";
@@ -8604,13 +8556,13 @@ export function bridgeAcceptContentKeyGrant(bridge: any, msg: any) {
         ? msg.from.boxPub
         : "";
   if (!granterFp || !granterBoxPub) {
-    log("content_key_grant 缺交付方指纹或 box 公钥，无法解包，已丢弃");
+    log("content_key_grant is missing granter fingerprint or box public key; cannot unwrap, dropped");
     return;
   }
   const accountId = deviceIdentity(process.env, bridge.platform).accountId;
   const ack = unwrapAckGrant(key, accountId, msg, granterFp, granterBoxPub);
   if (!ack) {
-    log("content_key_grant 解包失败（账号/指纹上下文对不上或密文被篡改），已丢弃");
+    log("Failed to unwrap content_key_grant (account/fingerprint context mismatch or tampered ciphertext); dropped");
     return;
   }
   const heldBefore = heldContentKey(key, accountId);
@@ -8625,17 +8577,17 @@ export function bridgeAcceptContentKeyGrant(bridge: any, msg: any) {
     // the previous slot, and the divergence goes through the existing
     // key_mismatch presentation for manual resolution (design 1.3).
     bridge.noteKeyMismatch(
-      "收到轮换交付（ackFp " + install.fp + "，supersedes " + (typeof msg.supersedes === "string" && msg.supersedes ? msg.supersedes : "（缺失）") +
-        "）与本机现钥（ackFp " + String(heldBeforeFp) + "）对不上：未切换现钥，新钥仅暂存入旧钥槽" +
-        (install.saved ? "" : "；且钥文件写回失败，暂存只在本进程内存中"),
+      "Received rotation grant (ackFp " + install.fp + ", supersedes " + (typeof msg.supersedes === "string" && msg.supersedes ? msg.supersedes : "(missing)") +
+        ") does not match current local key (ackFp " + String(heldBeforeFp) + "): kept current key and stashed incoming key in previous slot" +
+        (install.saved ? "" : "; key file write-back also failed, so it is held in memory only"),
     );
   } else if (install.action === "noop") {
-    log("收到本账号 ACK 交付（ackFp " + install.fp + "），与本机现钥相同，无需变更");
+    log("Received account ACK grant (ackFp " + install.fp + ") identical to current local key; no change needed");
   } else {
     log(
-      "已收到本账号 ACK（ackFp " + install.fp + "）" +
-        (install.demotedFp ? "，被覆盖的旧钥（ackFp " + install.demotedFp + "）已降入旧钥槽" : "") +
-        (install.saved ? "并存入钥文件" : "；警告：钥文件写回失败，ACK 只在本进程内存中持有，重启后需重新交付"),
+      "Received account ACK (ackFp " + install.fp + ")" +
+        (install.demotedFp ? ", demoted previous key (ackFp " + install.demotedFp + ") to previous slot" : "") +
+        (install.saved ? " and saved to key file" : "; warning: failed to save key file, ACK is held in memory only and will need re-delivery after restart"),
     );
   }
   // A grant is the one mid-connection event that can create or replace the
@@ -8663,30 +8615,30 @@ export function bridgeAnswerContentKeyRequest(bridge: any, msg: any) {
   if (!key) return;
   const accountId = deviceIdentity(process.env, bridge.platform).accountId;
   if (typeof msg.accountId !== "string" || msg.accountId !== accountId) {
-    log("收到 content_key_request 但 accountId 对不上（帧：" + String(msg.accountId || "") + "，本机：" + accountId + "），已忽略");
+    log("Received content_key_request with mismatched accountId (frame: " + String(msg.accountId || "") + ", local: " + accountId + "); ignored");
     return;
   }
   const requesterFp = typeof msg.from === "string" ? msg.from : "";
   const requesterBoxPub = typeof msg.fromBoxPub === "string" ? msg.fromBoxPub : "";
   if (!/^[0-9a-f]{16}$/.test(requesterFp) || !requesterBoxPub || requesterFp === key.keyFp) {
-    log("content_key_request 缺合法的请求方指纹/box 公钥（或指名本机自己），已忽略");
+    log("content_key_request is missing a valid requester fingerprint/box public key (or targets this device); ignored");
     return;
   }
   const ack = heldContentKey(key, accountId);
   if (!ack) {
-    log("收到 " + requesterFp + " 的 content_key_request，但本机未持有本账号 ACK，无法交付（不作答）");
+    log("Received content_key_request from " + requesterFp + ", but this device does not hold the account ACK (no reply)");
     return;
   }
   const ackFp = contentKeyFingerprint(ack);
   if (bridge.ackGrantsAnswered.get(requesterFp) === ackFp) return;
   const grant = wrapAckGrant(key, accountId, ack, requesterFp, requesterBoxPub);
   if (!grant) {
-    log("为 " + requesterFp + " 包裹 ACK 失败（请求方 box 公钥不可用），未交付");
+    log("Failed to wrap ACK for " + requesterFp + " (requester box public key unavailable); not delivered");
     return;
   }
   bridge.send({ type: "content_key_grant", to: grant.to, nonce: grant.nonce, ct: grant.ct }, { essential: true });
   bridge.ackGrantsAnswered.set(requesterFp, ackFp);
-  log("已应答 " + requesterFp + " 的 content_key_request，ACK 已包裹交付（ackFp " + ackFp + "）");
+  log("Answered content_key_request from " + requesterFp + "; wrapped ACK delivered (ackFp " + ackFp + ")");
 }
 
 /** React to a key_mismatch warning (design section 3.5): the relay found this
@@ -8696,9 +8648,9 @@ export function bridgeAnswerContentKeyRequest(bridge: any, msg: any) {
  *  trusted end or a deliberate ACK rotation by the user. */
 export function bridgeNoteKeyMismatch(bridge: any, detail: string) {
   log(
-    "警告 key_mismatch：relay 报告本账号各端内容钥指纹不一致" +
-      (detail ? "（" + detail + "）" : "") +
-      "；本机未自动改动任何钥，请从可信端重新交付 ACK，或由用户执行 ACK 轮换",
+    "Warning key_mismatch: relay reports content key fingerprints differ across clients on this account" +
+      (detail ? " (" + detail + ")" : "") +
+      "; no keys were modified automatically. Re-deliver the ACK from a trusted client or perform a manual ACK rotation.",
   );
 }
 
@@ -8771,7 +8723,7 @@ export function bridgeEnsureRoomKey(bridge: any, roomId: string): any {
       }
     }
     if (!rck && !bridge.keyStaleRooms.has(roomId)) {
-      log("房间", roomId, "本地保存的 rckWrap 无法用当前 ACK 解开（ACK 可能已轮换或被覆盖）");
+      log("Room", roomId, "local rckWrap could not be opened with current ACK (ACK may have rotated or been overwritten)");
     }
   }
   if (!rck) {
@@ -8785,7 +8737,7 @@ export function bridgeEnsureRoomKey(bridge: any, roomId: string): any {
     rckWrap = wrapRoomKey(cur.ack, rck);
     rckFp = cur.fp;
     if (key && key.filePath && !storeRoomKeyInKeyFile(key, roomId, rckWrap)) {
-      log("警告：房间", roomId, "的 rckWrap 写回钥文件失败，RCK 只在本进程内存中持有，重启后需靠 relay 房间 meta 恢复");
+      log("Warning: failed to persist rckWrap for room", roomId, "to key file; RCK is held in memory only and must be recovered from relay room meta after restart");
     }
   }
   const entry = { rck, ackFp: rckFp, rckWrap };
@@ -8805,7 +8757,7 @@ export function bridgeEnsureRoomKey(bridge: any, roomId: string): any {
 export function bridgeNoteRoomKeyStale(bridge: any, roomId: string) {
   if (!bridge.keyStaleRooms.has(roomId)) {
     bridge.keyStaleRooms.add(roomId);
-    log("错误：房间", roomId, "已有内容钥包裹（本机钥文件或 relay 房间 meta），但当前 ACK 解不开——已进入 key_stale 状态：停止发送正文，且禁止重新生成房间钥（造钥并改声明会让该房全部加密历史永久不可解）；将向在线持钥端索取当前内容钥");
+    log("Error: room", roomId, "already has a content key wrap (local key file or relay room meta) that the current ACK cannot open; entered key_stale state: stopping body sends and refusing to mint a new room key (minting and rewriting meta would make encrypted history permanently unreadable). Requesting current content key from online holders.");
   }
   if (bridge.activeShell && bridge.activeShell.roomId === roomId && !bridge.activeShell.encrypted) {
     bridge.closeActiveShell("room_encrypted");
@@ -8814,7 +8766,7 @@ export function bridgeNoteRoomKeyStale(bridge: any, roomId: string) {
   bridge.staleKeyRequestsSent.add(roomId);
   const accountId = deviceIdentity(process.env, bridge.platform).accountId;
   bridge.send({ type: "content_key_request", want: accountId }, { essential: true });
-  log("房间", roomId, "处于 key_stale，已发 content_key_request 向在线持钥端索取当前内容钥");
+  log("Room", roomId, "is in key_stale state; sent content_key_request to ask online key holders for the current content key");
 }
 
 /** A room leaves key_stale once real key material for it is in hand
@@ -8822,7 +8774,7 @@ export function bridgeNoteRoomKeyStale(bridge: any, roomId: string) {
 export function bridgeClearRoomKeyStale(bridge: any, roomId: string) {
   if (!bridge.keyStaleRooms.delete(roomId)) return;
   bridge.staleKeyRequestsSent.delete(roomId);
-  log("房间", roomId, "已取得可用房间钥，退出 key_stale 状态");
+  log("Room", roomId, "acquired a usable room key and exited key_stale state");
 }
 
 /** Adopt a relay-carried rckWrap for a room we hold no key for (room meta
@@ -8901,7 +8853,7 @@ export function bridgeNoteRoomCrypto(bridge: any, msg: any): boolean {
           : typeof msg.ackFp === "string"
             ? msg.ackFp
             : null;
-    if (bridge.adoptRoomWrap(room, wrap, ackFpHint)) log("已从 relay 房间 meta 恢复本房 RCK（ackFp", bridge.roomKeyCache.get(room).ackFp + "）");
+    if (bridge.adoptRoomWrap(room, wrap, ackFpHint)) log("Recovered room RCK from relay room meta (ackFp", bridge.roomKeyCache.get(room).ackFp + ")");
   }
   const relayEnc =
     msg.enc === 1 || msg.enc === true || (msg.meta && (msg.meta.enc === 1 || msg.meta.enc === true)) || !!wrap;
@@ -8935,7 +8887,7 @@ export function bridgeNoteRoomCrypto(bridge: any, msg: any): boolean {
   // snapshot (seedOrMerge makes the duplicate content a no-op).
   if (bridge.migrationPending && bridge.migrationPending.roomId === room && !bridge.migrationTrailerSent) {
     if (n === bridge.migrationPending.msgCount) {
-      log("迁移校验重提：relay 加密世代条数已与迁移账目一致（", n, "条），重发带校验尾的快照");
+      log("Migration verification re-offer: relay encrypted generation count matches migration ledger (", n, "items); resending snapshot with verification trailer");
       bridge.pushSnapshot("migration-verify");
       return true;
     }
@@ -8958,26 +8910,26 @@ export function bridgeMaybeMigrateRoom(bridge: any, room: string): boolean {
     // cannot be seeded from this connection. It migrates when its own
     // session's pi next connects (design section 5 keeps it plaintext
     // and labelled until then).
-    log("房间", room, "有明文存量待迁移，将在该会话的 pi 下次连接时迁移");
+    log("Room", room, "has plaintext history pending migration; it will migrate when that session's pi next connects");
     return false;
   }
   if (bridge.migrationPending && bridge.migrationPending.roomId === room) return false;
   if (!bridge.contentReady()) {
-    log("房间", room, "有明文存量，但当前未持有 ACK 或 relay 未声明 crypto.content，本轮不迁移");
+    log("Room", room, "has plaintext history, but no ACK is held or relay did not declare crypto.content; skipping migration this round");
     return false;
   }
   if (bridge.busy || bridge.pendingDelta || bridge.pendingTools.size || bridge.pendingDeliveries.length) {
-    log("房间", room, "有明文存量待迁移，但当前有实时写入在飞，本轮跳过（空闲后的注册/探测会重试）");
+    log("Room", room, "has plaintext history pending migration, but live writes are in flight; skipping this round (idle registration/probe will retry)");
     return false;
   }
   const L = bridge.mirror();
   if (!L) {
-    log("房间", room, "迁移跳过：本机镜像不可用");
+    log("Room", room, "migration skipped: local mirror unavailable");
     return false;
   }
   const entry = bridge.ensureRoomKey(room);
   if (!entry) {
-    log("房间", room, "迁移跳过：无 ACK 可生成房间钥");
+    log("Room", room, "migration skipped: no ACK available to create room key");
     return false;
   }
   const envs = L.map((m) => sealBody(entry.rck, shrinkImagesWithBudget(m)));
@@ -8988,8 +8940,8 @@ export function bridgeMaybeMigrateRoom(bridge: any, room: string): boolean {
     bridge.closeActiveShell("room_encrypted");
   }
   log(
-    "开始迁移房间", room, "的明文存量：", envs.length,
-    "条将加密为新世代（msgCount " + envs.length + "，lastHash " + lastHash + "），relay 校验通过前保留明文世代",
+    "Starting plaintext history migration for room", room + ":", envs.length,
+    "items will be encrypted into a new generation (msgCount " + envs.length + ", lastHash " + lastHash + "); plaintext generation is kept until relay verification passes",
   );
   bridge.bumpEpoch("crypto-migration");
   return true;
@@ -9009,18 +8961,18 @@ export function bridgeMaybeContentBecameReady(bridge: any) {
   for (const [roomId, entry] of bridge.roomKeyCache) {
     if (entry.ackFp !== fp) {
       if (bridge.relayEncRooms.has(roomId)) {
-        log("房间", roomId, "已在 relay 登记为加密房间（ackFp", entry.ackFp + "），保留既有 rckWrap，不随新 ACK 改写注册声明");
+        log("Room", roomId, "is already registered as encrypted on relay (ackFp", entry.ackFp + "); keeping existing rckWrap without rewriting registration meta for new ACK");
         continue;
       }
       const wrapped = wrapRoomKey(ack, entry.rck);
       if (!wrapped) {
-        log("警告：房间", roomId, "的 rckWrap 按新 ACK 重新包裹失败，保留既有包裹");
+        log("Warning: failed to re-wrap rckWrap for room", roomId, "under new ACK; keeping existing wrap");
         continue;
       }
       entry.rckWrap = wrapped;
       entry.ackFp = fp;
       if (key && key.filePath) storeRoomKeyInKeyFile(key, roomId, wrapped);
-      log("房间", roomId, "的 rckWrap 已按新 ACK 重新包裹（ackFp", fp + "）");
+      log("Re-wrapped rckWrap for room", roomId, "under new ACK (ackFp", fp + ")");
     }
   }
   if (bridge.roomId && bridge.isRoomEncrypted(bridge.roomId) && bridge.activeShell && bridge.activeShell.roomId === bridge.roomId && !bridge.activeShell.encrypted) {
@@ -9243,7 +9195,7 @@ export function bridgeRoomPayload(bridge: any) {
   const room: any = {
     id: bridge.roomId,
     label: bridge.sessionName || (bridge.cwd ? bridge.cwd.replace(/\\/g, "/").split("/").filter(Boolean).pop() : null) || bridge.roomId,
-    // label 在未命名时是目录名，接收方分不出它是不是会话名：会话名单列（null = 未命名），relay 据此下发 room.name
+    // When unnamed, label falls back to folder name; pass sessionName separately (null = unnamed) so relay sets room.name properly
     sessionName: bridge.sessionName || null,
     cwd: bridge.cwd ? canonicalCwd(bridge.cwd, bridge.platform) : bridge.cwd,
     epoch: bridge.gen,
@@ -9275,11 +9227,11 @@ export function bridgeRoomPayload(bridge: any) {
   return room;
 }
 
-/** 分支换代：epoch +1 并重新注册（relay reset 存储 → room_registered 回 0 条 → 推全量 seed）。
- *  必须先 bump 再同步：先推快照会被当成"重连补洞"，得到新旧分支并集。 */
+/** Branch epoch bump: increment epoch and re-register (relay resets store -> replies 0 items -> full seed).
+ *  Must bump before syncing; pushing a snapshot first would merge old and new branches. */
 export function bridgeBumpEpoch(bridge: any, reason: string) {
   bridge.gen += 1;
-  log("会话换代 epoch →", bridge.gen, "(", reason, ")");
+  log("Session epoch ->", bridge.gen, "(", reason, ")");
   bridge.requestSync(reason, true);
 }
 
@@ -9395,15 +9347,15 @@ export function bridgeReconcileDirtyContext(bridge: any, canonical: any[], rawIn
   return overlap > 0 ? [...canonical, ...postSwitch.slice(overlap)] : [...canonical, ...postSwitch];
 }
 
-/** session_start / 换会话后调用：绑定当前会话并对齐镜像。任何异常只能吞掉——
- *  这里抛异常会逃逸进 pi 的事件分发，连累整个扩展 runtime */
+/** Called on session_start / after session switch: bind current session and align mirror. Swallow all exceptions —
+ *  throwing here escapes into pi's event dispatch and breaks the extension runtime. */
 export function bridgeBindSession(bridge: any, ctx: any, opts?: { preserveContextDirty?: boolean }) {
   try {
     bridge.ctx = ctx;
     const sm = ctx?.sessionManager;
     const id = sm?.sessionId || sm?.sessionFile || null;
     if (!id) {
-      log("拿不到 sessionId，跳过绑定");
+      log("Could not obtain sessionId; skipping bind");
       return;
     }
     const previousId = bridge.roomId;
@@ -9413,13 +9365,13 @@ export function bridgeBindSession(bridge: any, ctx: any, opts?: { preserveContex
     }
     if (changed) {
       bridge.flushPending();
-      // 还在等送达确认的消息属于旧会话：不在这里结案的话，新会话里一条更长的同前缀消息会把它误判成已送达
-      if (bridge.roomId) bridge.abandonDeliveries("目标会话已切换，消息未注入");
-      // 远程待发缓冲不跨会话：旧房间的 pending 记失败并广播，新会话从空队列开始。
-      if (bridge.roomId) bridge.resetRemoteQueueForSession("目标会话已切换，待发消息未注入", "session_switched", bridge.roomId);
+      // Pending deliveries belong to the old session; fail them so a longer prefix match in the new session can't falsely confirm them
+      if (bridge.roomId) bridge.abandonDeliveries("Target session changed; message was not injected");
+      // Remote pending queue does not cross sessions: fail old pending items and start empty
+      if (bridge.roomId) bridge.resetRemoteQueueForSession("Target session changed; pending message was not injected", "session_switched", bridge.roomId);
       bridge.closeActiveShell("session_switched");
       bridge._lastUsagePayload = "";
-      // 审批门的「本会话都允许」只活在本会话内，换会话即清（§4.3）
+      // "Allow for this session" approval entries live only within this session (section 4.3)
       bridge.approvalSessionAllow.clear();
       // Phase 3: remote echoes belong to the old room (its relay-side
       // pending records retire with that room), and a pending migration
@@ -9432,21 +9384,21 @@ export function bridgeBindSession(bridge: any, ctx: any, opts?: { preserveContex
     const name = (sm && typeof sm.getSessionName === "function" ? sm.getSessionName() : null) || (bridge.pi && typeof bridge.pi.getSessionName === "function" ? bridge.pi.getSessionName() : null) || null;
     bridge.sessionName = name ? String(name) : null;
     bridge.nameDirty = true;
-    log("绑定会话:", bridge.roomId, bridge.sessionName ? `(${bridge.sessionName})` : "");
+    log("Bound session:", bridge.roomId, bridge.sessionName ? `(${bridge.sessionName})` : "");
     bridge.requestSync(changed ? "session_switch" : "bind", true);
     bridge.pushUsage("bind");
-    try { bridge.noteSessionBound(changed, previousId); } catch (err: any) { log("清单上报调度失败:", err?.message); }
-    // dialog tap 在 session_start 后装（宿主此时已 setUIContext）：观察层，本机零感知
-    try { bridge.installDialogTap(); } catch (err: any) { log("dialog tap 安装调度失败:", err?.message); }
-    // ask_user 的 active set 是会话级的：新会话按桥内存里的开关意图重放一次（含同名冲突复查）
+    try { bridge.noteSessionBound(changed, previousId); } catch (err: any) { log("Manifest report scheduling failed:", err?.message); }
+    // Install dialog tap after session_start (host has called setUIContext): observe layer, transparent locally
+    try { bridge.installDialogTap(); } catch (err: any) { log("dialog tap install scheduling failed:", err?.message); }
+    // ask_user active set is session-scoped: replay switch intent and conflict check on each session
     try { bridge.syncAskUserActivation(); } catch {}
   } catch (e: any) {
-    // sessionManager getter 在 runtime 失效时直接抛（assertActive）
-    log("绑定会话失败（runtime 可能已失效，已忽略）:", e?.message);
+    // sessionManager getter throws directly when runtime is stale (assertActive)
+    log("Failed to bind session (runtime may be stale; ignored):", e?.message);
   }
 }
 
-/** 连上后的第一次绑定发全量；之后 session_start / 换会话发增量（旧活动置假）。 */
+/** First bind after connect sends full manifest; subsequent session_start/switches send incremental updates. */
 export function bridgeNoteSessionBound(bridge: any, changed: boolean, previousId: any) {
   if (!deviceIdentity().deviceId) return;
   if (!bridge.connected || !bridge.roomId) return;
@@ -9459,7 +9411,7 @@ export function bridgeNoteSessionBound(bridge: any, changed: boolean, previousId
   else bridge.enqueueManifest({ ids: [bridge.roomId] });
 }
 
-/** agent_settled：当前活动会话的 updatedAt/messageCount，至少间隔 60s。 */
+/** agent_settled: report active session updatedAt/messageCount, throttled to at least 60s. */
 export function bridgeNoteManifestActivity(bridge: any) {
   if (!deviceIdentity().deviceId || !bridge.connected || !bridge.roomId) return;
   const now = Date.now();
@@ -9480,7 +9432,7 @@ export function bridgeEnqueueManifest(bridge: any, partial: any) {
   if (partial && partial.activity) cur.activity = true;
   for (const id of (partial && partial.ids) || []) if (id) cur.ids.add(String(id));
   for (const id of (partial && partial.removed) || []) if (id) cur.removed.add(String(id));
-  // 文件级操作（改名/冷 fork）不依赖 SessionManager.list 能扫到目标目录：把刚写的行直接带进增量帧。
+  // File-level ops (rename/cold fork) may touch dirs SessionManager.list doesn't scan: include freshly written rows directly.
   for (const row of (partial && partial.rows) || []) if (row && row.id) cur.rows.push(row);
   bridge.pendingManifest = cur;
   if (bridge.manifestTimer) return;
@@ -9509,7 +9461,7 @@ export async function bridgeCollectSessions(bridge: any) {
         if (!prev || (row.updatedAt || 0) >= (prev.updatedAt || 0)) merged.set(row.id, row);
       }
     } catch (e: any) {
-      log("SessionManager.list 失败:", cwd, e?.message);
+      log("SessionManager.list failed:", cwd, e?.message);
     }
   }
   if (!ok) return null;
@@ -9529,8 +9481,7 @@ export function bridgeSyntheticSession(bridge: any, id: any) {
   if (!sid) return null;
   const cached = bridge.indexCache.get(sid);
   if (cached && sid !== String(bridge.roomId)) return cached;
-  // 非活动会话查不到（目录被移出 projects / 文件被删）就**不上报**：
-  // 以前的 messageCount:0 假行会靠 updatedAt=now 覆盖 relay 里准确的那一行
+  // Do not synthesize missing inactive sessions (avoid overwriting accurate relay rows with messageCount:0 / now).
   if (sid !== String(bridge.roomId)) return cached || null;
   let file = "";
   try {
@@ -9547,13 +9498,12 @@ export function bridgeSyntheticSession(bridge: any, id: any) {
   }, bridge.cwd || "", bridge.platform);
 }
 
-/** 文件时间是基准。只有名字、条数、路径、活动位变了才把时间拨到现在，避免增量的“现在”把随后的全量文件时间盖掉。 */
+/** File mtime is the baseline. Advance updatedAt to now only when name, count, path, active flag, or cwd changed. */
 export function bridgeStampSession(bridge: any, row: any) {
   const id = String(row.id);
   const fileAt = Number(row.updatedAt) || 0;
   const prev = bridge.sentStamp.get(id);
-  // active 由调用方按 this.roomId 判定后传入：原来直接比 row.active，而清单行走到这里时还没有
-  // active 字段（buildSessionManifest 之后才打），比较永远不成立——换会话时旧活动行不会被重新盖时间。
+  // Determine active from roomId because row.active isn't stamped until buildSessionManifest runs.
   const active = !!row.active || String(id) === String(bridge.roomId);
   const changed = !prev || prev.name !== row.name || prev.messageCount !== row.messageCount || prev.path !== row.path || prev.active !== active || prev.cwd !== row.cwd;
   const updatedAt = changed ? Math.max(fileAt, prev ? prev.at + 1 : fileAt) : Math.max(fileAt, prev ? prev.at : 0);
@@ -9594,7 +9544,7 @@ export async function bridgeFlushManifest(bridge: any) {
     if (listed == null && job.full && !extra.size) {
       if (!bridge._manifestSkipLogged) {
         bridge._manifestSkipLogged = true;
-        log("会话清单读取失败，跳过全量上报");
+        log("Failed to read session list; skipping full manifest report");
       }
       return;
     }
@@ -9667,20 +9617,20 @@ export async function bridgeFlushManifest(bridge: any) {
     }
     bridge.send(frame, { essential: true });
   } catch (e: any) {
-    log("会话清单上报失败:", e?.message);
+    log("Session manifest report failed:", e?.message);
   }
 }
 
-/** 镜像消息 = 当前分支路径（mirrorMessages）；runtime 失效时 getter 会抛 */
+/** Mirror messages = current branch path (mirrorMessages); getter throws when runtime is stale */
 export function bridgeMirror(bridge: any): any[] | null {
   const sm = bridge.ctx && bridge.ctx.sessionManager;
   if (!sm || typeof sm.getBranch !== "function") return null;
   return mirrorMessages(sm.getBranch() || []);
 }
 
-/** 发起对齐：register=true 走 room_register（绑定/换代/重连），否则走轻量 sync。
- *  relay 回 room_registered {msgCount, firstHash, lastHash} 后由 syncSnapshot 决定发什么。
- *  旧版 relay 不回：超时兜底推全量。 */
+/** Request sync: register=true sends room_register (bind/epoch/reconnect), else lightweight sync.
+ *  After relay replies room_registered {msgCount, firstHash, lastHash}, syncSnapshot decides what to send.
+ *  Older relays that don't reply fall back to a full snapshot after timeout. */
 export function bridgeRequestSync(bridge: any, reason: string, register = false) {
   // Pre-auth calls must not emit room_register/sync either: until
   // auth_result ok the relay has not accepted this connection (the
@@ -9693,15 +9643,14 @@ export function bridgeRequestSync(bridge: any, reason: string, register = false)
   if (bridge.syncTimer) clearTimeout(bridge.syncTimer);
   bridge.syncTimer = setTimeout(() => {
     bridge.syncTimer = null;
-    log("relay 未回 room_registered，推全量快照（", reason, "）");
+    log("relay did not reply room_registered; pushing full snapshot (", reason, ")");
     bridge.pushSnapshot(reason);
     bridge.pushTaskList();
     bridge.publishRemoteQueue();
   }, bridge.relayV3 ? 5000 : 2500);
 }
 
-/** 去抖的对齐探测：终端 `!cmd`（bashExecution）、回合结束时冲刷的挂起消息都不走 message_end，
- *  只能事后按 hash 对一次 */
+/** Debounced sync probe: terminal `!cmd` (bashExecution) and flushed pending messages skip message_end, so verify by hash afterward. */
 export function bridgeScheduleProbe(bridge: any, ms: number) {
   if (!bridge.relayV3 || !bridge.roomId) return;
   if (bridge.probeTimer) clearTimeout(bridge.probeTimer);
@@ -9711,10 +9660,9 @@ export function bridgeScheduleProbe(bridge: any, ms: number) {
   }, ms);
 }
 
-/** relay 的存储是否是本机镜像 L 的一段连续区间 [j-n+1, j]。
- *  首尾 hash 都要对上；relay 带了 tailHashes（最近若干条）时整段逐条对上。
- *  只看首尾时，同内容的 custom/摘要会把另一段误认成已同步，补尾部会把中间消息再追加一遍。
- *  常见情况 j = n-1（relay 存的就是前 n 条）；relay 用截断快照 seed 过时区间从中间开始。 */
+/** Check whether relay's stored slice matches a contiguous range [j-n+1, j] of local mirror L.
+ *  Both head and tail hashes must match, plus every hash in tailHashes when provided (prevents duplicate appends on repeated content).
+ *  Usually j = n-1; truncated snapshots start further into L. */
 export function bridgeAlignTail(bridge: any, L: any[], info: any, hashFn: (m: any) => string = hashOf): number {
   const n = Number(info.msgCount) || 0;
   if (n <= 0 || L.length < n || !info.lastHash || !info.firstHash) return -1;
@@ -9769,25 +9717,24 @@ export function bridgeSyncSnapshot(bridge: any, info: any) {
         : bridge.serializeSnapshot(tail.map((m) => shrinkDeep(m)), { mode: "append", base: { count: n, hash: norm.lastHash } });
       if (payload) {
         bridge.sendRaw(payload.json, { essential: true }, "snapshot");
-        log("镜像补尾部:", tail.length, "条");
+        log("Appended mirror tail:", tail.length, "items");
         return;
       }
     }
-    log("镜像与 relay 不连续（relay", n, "条，本机", L.length, "条），推全量");
+    log("Mirror not contiguous with relay (relay", n, "items, local", L.length, "items); pushing full snapshot");
     bridge.pushSnapshot("realign", L);
   } catch (e: any) {
-    log("镜像对齐失败:", e?.message);
+    log("Mirror sync failed:", e?.message);
   } finally {
-    // 对齐结果是“完全一致/只补尾部”时没有快照帧，但 relay 可能刚重启、内存缓存为空：
-    // 任务清单与远程待发缓冲仍要补一次，否则新观众看不到当前状态。
+    // When sync is already aligned or only appends tail, no snapshot frame is sent; re-push task list and remote queue in case relay restarted.
     try { bridge.pushTaskList(); } catch {}
     try { bridge.publishRemoteQueue(); } catch {}
   }
 }
 
-/** 逐条序列化一次，从尾部往前装到预算为止（O(n)；旧实现每丢一条就整包重新 stringify，O(n²)）。
- *  单条超过 1/4 预算的消息先截断长字符串（头部保留 ⇒ hash 不变）。
- *  allowDrop=false（append）时装不下直接返回 null，由调用方退回全量。 */
+/** Serialize messages once and pack from the tail up to the frame budget (O(n)).
+ *  Strings in any single message exceeding 1/4 budget are truncated (keeping head so hash stays unchanged).
+ *  When allowDrop=false (append), return null if it doesn't fit so caller falls back to full snapshot. */
 export function bridgeSerializeSnapshot(bridge: any, msgs: any[], extra: any, allowDrop = false, roomId?: string, preEnveloped = false): { json: string; dropped: number } | null {
   const budget = FRAME_MAX_BYTES - 64 * 1024;
   const parts: string[] = new Array(msgs.length);
@@ -9797,7 +9744,7 @@ export function bridgeSerializeSnapshot(bridge: any, msgs: any[], extra: any, al
     try {
       s = JSON.stringify(msgs[i]);
     } catch {
-      s = JSON.stringify({ role: msgs[i] && msgs[i].role, timestamp: msgs[i] && msgs[i].timestamp, content: [{ type: "text", text: "[消息无法序列化]" }] });
+      s = JSON.stringify({ role: msgs[i] && msgs[i].role, timestamp: msgs[i] && msgs[i].timestamp, content: [{ type: "text", text: "[message cannot be serialized]" }] });
     }
     // Pre-enveloped items (Phase 3) skip the oversize string truncation:
     // truncating a ciphertext string would corrupt the envelope. Size
@@ -9823,8 +9770,8 @@ export function bridgeSerializeSnapshot(bridge: any, msgs: any[], extra: any, al
   return { json, dropped };
 }
 
-/** 全量快照：relay 用 seedOrMerge 判断续传还是换代。超预算从头部丢最旧消息并标记 truncated。
- *  roomId 缺省用当前房间；resend_snapshot 以帧里的 room 为准。 */
+/** Full snapshot: relay uses seedOrMerge to decide resume vs generation replace. Drops oldest messages when over budget.
+ *  Defaults to current room; resend_snapshot passes the room from the frame. */
 export function bridgePushSnapshot(bridge: any, reason: string, pre?: any[], roomId?: string) {
   try {
     const room = roomId || bridge.roomId;
@@ -9838,7 +9785,7 @@ export function bridgePushSnapshot(bridge: any, reason: string, pre?: any[], roo
     // encrypted relay generation. Withhold it loudly -- the same stop
     // as the crypto_required snapshot refusal below.
     if (bridge.keyStaleRooms.has(room)) {
-      log("错误：房间", room, "处于 key_stale（当前 ACK 解不开既有包裹），快照未发送（不会回退明文快照）");
+      log("Error: room", room, "is in key_stale (current ACK cannot open existing wrap); snapshot withheld (will not fall back to plaintext)");
       return;
     }
     const L = pre || bridge.mirror();
@@ -9850,7 +9797,7 @@ export function bridgePushSnapshot(bridge: any, reason: string, pre?: any[], roo
     const enc = room === bridge.roomId ? bridge.encEntry(room) : null;
     if (enc) {
       if (bridge.encWriteRejected) {
-        log("错误：relay 已以 crypto_required 拒绝本房的加密写入，快照未发送（不会回退明文快照）");
+        log("Error: relay rejected encrypted write for this room with crypto_required; snapshot withheld (will not fall back to plaintext)");
         return;
       }
       const envs = L.map((m) => sealBody(enc.rck, shrinkImagesWithBudget(m)));
@@ -9863,7 +9810,7 @@ export function bridgePushSnapshot(bridge: any, reason: string, pre?: any[], roo
       const out = bridge.serializeSnapshot(envs, extra, true, room, true);
       if (!out) return;
       if (out.dropped) {
-        log("加密快照超预算，已从头部丢弃最旧", out.dropped, "条，剩余", envs.length - out.dropped, "条");
+        log("Encrypted snapshot exceeded budget; dropped", out.dropped, "oldest items,", envs.length - out.dropped, "remaining");
         // A truncated seed cannot carry a truthful full-history trailer:
         // if the relay verified against it and deleted the plaintext
         // generation, the dropped head would be lost. The trailer was
@@ -9871,28 +9818,27 @@ export function bridgePushSnapshot(bridge: any, reason: string, pre?: any[], roo
         // not-verifiable from this seed instead -- the relay sees a
         // trailer whose msgCount exceeds the records in hand and must
         // keep both generations (its verify step compares counts).
-        if (migrating) log("警告：迁移种子被截断，校验尾的 msgCount 大于本帧实际条数，relay 应保留双世代、本次迁移不会完成删除明文");
+        if (migrating) log("Warning: migration seed was truncated; trailer msgCount exceeds items in this frame, so relay should keep both generations and not delete plaintext");
       }
       bridge.sendRaw(out.json, { essential: true }, "snapshot");
-      log("推全量加密快照（", reason, "）:", envs.length - out.dropped, "条");
+      log("Pushed full encrypted snapshot (", reason, "):", envs.length - out.dropped, "items");
       return;
     }
     const out = bridge.serializeSnapshot(L.map((m) => shrinkDeep(m)), {}, true, room);
     if (!out) return;
-    if (out.dropped) log("快照超预算，已从头部丢弃最旧", out.dropped, "条，剩余", L.length - out.dropped, "条");
+    if (out.dropped) log("Snapshot exceeded budget; dropped", out.dropped, "oldest items,", L.length - out.dropped, "remaining");
     bridge.sendRaw(out.json, { essential: true }, "snapshot");
-    log("推全量快照（", reason, "）:", L.length - out.dropped, "条");
+    log("Pushed full snapshot (", reason, "):", L.length - out.dropped, "items");
   } catch (e: any) {
-    // sessionManager getter 在 runtime 失效时直接抛（assertActive）
-    log("快照失败:", e?.message);
+    // sessionManager getter throws directly when runtime is stale (assertActive)
+    log("Snapshot failed:", e?.message);
   }
 }
 
 /**
- * pi 1.0.2 扩展钩子 → 网页已在听的 compaction_start / compaction_end。
- * 返回 true 表示已处理。不是这三条钩子（还没进入压缩）返回 false，不发这两帧。
- * session_before_compact 的原事件含 branchEntries / signal / preparation，不上线。
- * session_compact 不带 compactionEntry，结束帧仍走 forward 里原来的 requestSync("compaction")。
+ * Translate pi 1.0.2 extension hooks into compaction_start / compaction_end frames expected by web clients.
+ * Returns true if handled. Raw session_before_compact carries branchEntries / signal / preparation and is never sent.
+ * session_compact omits compactionEntry, so completion still syncs via requestSync("compaction") in forward.
  */
 export function bridgeTranslateCompactionHook(bridge: any, event: any): boolean {
   const t = event.type;
@@ -9927,70 +9873,66 @@ export function bridgeTranslateCompactionHook(bridge: any, event: any): boolean 
   return false;
 }
 
-/** 事件转发：事件一个不少、顺序不变；载荷经 projectEvent 投影、流式 delta 经 emitEvent 合并
- *  （见 FORWARD_EVENTS 注释）。任何异常只记录不抛出——抛进 pi 事件循环会让扩展 runtime 失效。
- *  translate=false 时不再把扩展压缩钩子翻成网页帧（避免 session_compact_failed 递归）。 */
+/** Event forwarding: preserves every event in order; payloads go through projectEvent and deltas coalesce via emitEvent.
+ *  Never throws into pi's event loop. translate=false avoids recursion from session_compact_failed. */
 export function bridgeForward(bridge: any, event: any, translate = true) {
   if (!event || !bridge.roomId) return;
-  // 先于本帧发出队列变化：pi 自己也是先改队列再发 message_start。queue_update 不再进来，避免递归。
+  // Emit queue changes before this frame (matching pi's ordering). Skip queue_update to prevent recursion.
   if (event.type !== "queue_update") {
-    try { bridge.syncOutboundQueue(event); } catch (e: any) { log("待发队列更新失败:", event.type, e?.message); }
+    try { bridge.syncOutboundQueue(event); } catch (e: any) { log("Outbound queue update failed:", event.type, e?.message); }
   }
   if (translate && bridge.translateCompactionHook(event)) return;
   const t = event.type;
   if (t === "before_agent_start" || t === "agent_start") bridge.turnStopped = false;
-  // dialog tap 自检/自愈：只看原始事件的 kind（投影后字段不够），处理在投影之前
+  // dialog tap self-check/self-heal inspects raw event kind before projection
   if (t === "ui_prompt_start") { try { bridge.noteUiPromptSignal(event); } catch {} }
-  // isCompacting 官方字段：压缩期间 get_state 要能反映（rpc-commands.md §get_state）
-  // pi 1.0.2 扩展面先把 session_before_compact / session_compact 翻译成这两帧，再走这里。
+  // Official isCompacting flag for get_state (rpc-commands.md §get_state)
   if (t === "compaction_start") bridge.compacting = true;
   else if (t === "compaction_end") bridge.compacting = false;
-  // 本地生命周期事件只服务于扩展自身（绑房/收尾/信任判定），不占远端流量
+  // Internal lifecycle events stay local and do not occupy wire traffic
   if (INTERNAL_EVENTS.has(t)) return;
   bridge.trackDelivery(event);
   let ev: any;
   try {
-    // 通知钩子走白名单投影（不透原始对象，防敏感/不可序列化字段外泄）
+    // Notify hooks use allowlist projection to prevent leaking sensitive or non-serializable fields
     ev = NOTIFY_PROJECTED.has(t) ? projectNotifyEvent(event) : projectEvent(event);
   } catch (e: any) {
-    log("事件投影失败（已跳过）:", t, e?.message);
+    log("Event projection failed (skipped):", t, e?.message);
     return;
   }
   if (ev && bridge.turnStopped && stoppedMarkable(ev)) ev = { ...ev, stopped: true };
-  // 实时 message_end：投影里的 omit 图片此刻还没有 entryId（pi 尚未 appendMessage）。
-  // 先挂起这一帧，等持久化后回读 branch/leaf 拿到真实条目；等待期间的后续事件进入队列。
+  // Live message_end with omitted image lacks entryId until appendMessage finishes; pause frame and queue followers.
   const waitingAddress = !!ev && t === "message_end" && bridge.beginImageAddressWait(event, ev);
   if (ev && !waitingAddress) bridge.emitEvent(ev);
-  // 本机中断（终端 Esc 等）不经扩展：助手消息落成 aborted 就是停止，之后的余波同样按停止处理
+  // Local abort (e.g. terminal Esc): an aborted assistant message marks the turn stopped for trailing events.
   if (t === "message_end" && event.message && event.message.role === "assistant" && event.message.stopReason === "aborted") {
     bridge.noteTurnStopped("local");
   }
-  // entry_appended 自带真实条目：如果正好是挂起的那条，立刻补地址并放行。
+  // entry_appended carries the persisted entry: attach image address and release if matching.
   if (t === "entry_appended") bridge.tryResolveImageAddress(event.entry);
-  // 任务清单是扩展侧派生状态，不在 pi 的 wire 事件里：tool 结束与 plan entry 落盘时各补一帧
+  // Task list is derived extension state: emit on tool completion and plan entry append
   if (t === "tool_execution_end") {
     bridge.pushTaskListFromTool(event);
     try { bridgeInvalidateFileCacheForTool(bridge, event); } catch {}
   }
   else if (t === "entry_appended") bridge.pushTaskListFromEntry(event.entry);
-  // 助手回复完成时，异步将回复里引用的小文件预上传到中转 5 分钟临时内存缓存（不阻塞对话流）
+  // Asynchronously prefetch small files referenced in assistant replies to the relay's 5-min temporary cache
   if (t === "message_end" && event.message && event.message.role === "assistant") {
     try { bridgePrefetchMessageFiles(bridge, event.message); } catch {}
   }
-  // 压缩（手动/阈值/溢出）只在分支末尾追加一条 compaction 条目：镜像是整条分支，
-  // 补上这条 compactionSummary 即可，不需要换代清库
+  // Compaction only appends a compaction entry: sync tail without epoch bump
   if (t === "compaction_end" && !event.aborted) bridge.requestSync("compaction");
-  // 终端 /tree 换了活动分支：内容整体换掉，必须换代
+  // Terminal /tree switched the active branch: bump epoch to replace full contents
   else if (t === "session_tree") bridge.bumpEpoch("session_tree");
-  // 终端 `!cmd` 的 bashExecution 消息不发 message_end，执行完才落盘
+  // Terminal `!cmd` bashExecution skips message_end and persists on completion
   else if (t === "user_bash") bridge.scheduleProbe(2000);
   else if (t === "bash_execution_update") bridge.scheduleProbe(1500);
-  // 终端 footer 的实时用量：一条回复结束/压缩结束都会改变累计值
+  // Update live usage totals after assistant message or compaction
   if (t === "compaction_end" || (t === "message_end" && event.message && event.message.role === "assistant")) bridge.pushUsage();
   if (t === "session_info_changed") {
     bridge.sessionName = event.name ? String(event.name) : null;
     bridge.nameDirty = true;
-    // 改名只需要更新房间标题：发轻量 room_label，不做整包 room_register（少一次重注册+广播）
+    // Rename only needs lightweight room_label rather than full room_register
     // Pre-auth the label send waits: the name rides the next room_register
     // payload anyway (onAuthSuccess re-registers with the current name).
     if (bridge.roomId && bridge.authed) {
@@ -9999,13 +9941,13 @@ export function bridgeForward(bridge: any, event: any, translate = true) {
     }
     if (bridge.roomId) bridge.enqueueManifest({ ids: [bridge.roomId] });
   }
-  // 远程缓冲的回合边界：turn_end 放行 steer；agent_settled 再放行 follow_up。
-  // 放在事件发出之后注入，sendUserMessage 同步触发的新事件不会插到边界事件前面。
+  // Remote queue turn boundaries: turn_end flushes steer; agent_settled also flushes follow_up.
+  // Inject after emitting the boundary event so synchronous events from sendUserMessage stay ordered after it.
   if (t === "turn_end" || t === "agent_settled") {
     try {
       bridge.flushRemoteQueue(t === "turn_end" ? "turn_end" : "settled");
     } catch (e: any) {
-      log("远程待发注入失败:", e?.message);
+      log("Remote queue injection failed:", e?.message);
     }
   }
 }
@@ -10028,8 +9970,8 @@ export function bridgeIsIdleNow(bridge: any): boolean {
   return !bridge.busy;
 }
 
-/** 用户停止了这一轮：立刻发 turn_stopped（赶在 pi 的收尾余波之前），之后的收尾事件由 forward 打 stopped 标。
- *  远端停止在空闲时不算（没有可停的回合）；本机 aborted 已经是停止的证据，不再看空闲。 */
+/** User stopped this turn: emit turn_stopped immediately before pi's trailing events, which forward marks stopped:true.
+ *  Remote stop while idle is ignored (nothing running); local abort is already evidence of a stop. */
 export function bridgeNoteTurnStopped(bridge: any, source: "remote" | "local") {
   if (bridge.turnStopped) return;
   if (source === "remote" && bridge.isIdleNow()) return;
@@ -10037,11 +9979,11 @@ export function bridgeNoteTurnStopped(bridge: any, source: "remote" | "local") {
   if (bridge.roomId) bridge.emitEvent({ type: "turn_stopped", source, at: Date.now() });
 }
 
-/** 可重试的鉴权失败：关掉这条 socket，按当前退避另起一条。
- *  只有协议码表/relay 明确标了 retryable 才走这里；设备撤销、token 错等仍永久停连。 */
+/** Retryable auth failure: close this socket and reconnect using current backoff.
+ *  Only retry when explicitly marked retryable by relay/protocol table; revocation or bad tokens still halt permanently. */
 export function bridgeRetryAuthLater(bridge: any, code: string, error: any) {
   const wait = bridge.backoff;
-  log("relay 鉴权暂时失败（可重试），按退避重连:", code || "(no code)", error || "", Math.round(wait / 1000) + "s 后");
+  log("Relay auth temporarily failed (retryable); reconnecting with backoff:", code || "(no code)", error || "", "in " + Math.round(wait / 1000) + "s");
   const ws = bridge.ws;
   bridge.socketGone();
   bridge.detachSocket(ws);
@@ -10051,7 +9993,7 @@ export function bridgeRetryAuthLater(bridge: any, code: string, error: any) {
   bridge.scheduleReconnect();
 }
 
-/** P10：执行一次使用活动刷新（串行合并；扫描失败回空快照；只上聚合计数） */
+/** P10: run a usage refresh (serialized; returns empty snapshot on scan failure; aggregate counts only). */
 export function bridgeRefreshUsage(bridge: any, msg: any): Promise<any> {
   const requestId = typeof msg?.requestId === "string" ? msg.requestId : "";
   const deviceId = String((process.env.PI_REMOTE_DEVICE_ID || "").trim());
@@ -10061,12 +10003,12 @@ export function bridgeRefreshUsage(bridge: any, msg: any): Promise<any> {
       const result = await usageScanSnapshot({ deviceId: deviceId || undefined });
       snapshot = result && result.snapshot;
     } catch (e: any) {
-      log("usage 刷新失败（回空快照）:", e?.message);
+      log("Usage refresh failed (returning empty snapshot):", e?.message);
     }
     if (!bridge.authed || !bridge.connected) return;
     if (!snapshot) snapshot = usageEmptySnapshot({ deviceId: deviceId || undefined });
-    try { bridge.send({ type: "usage_snapshot", deviceId, requestId, snapshot }); } catch (e: any) { log("usage_snapshot 发送失败:", e?.message); }
-  }).catch((e: any) => { log("usage 刷新队列异常:", e?.message); });
+    try { bridge.send({ type: "usage_snapshot", deviceId, requestId, snapshot }); } catch (e: any) { log("Failed to send usage_snapshot:", e?.message); }
+  }).catch((e: any) => { log("Usage refresh queue error:", e?.message); });
   return bridge.usageQueue;
 }
 
@@ -10102,7 +10044,7 @@ export function bridgeHandle(bridge: any, msg: any) {
     if (!msg.ok) {
       const code = typeof msg.code === "string" ? msg.code : "";
       const known = !!code && Object.prototype.hasOwnProperty.call(PROTOCOL.errors, code);
-      // relay 显式带 retryable 时以它为准；旧 relay 只带 code 时查协议码表。
+      // Prefer explicit retryable flag from relay; fall back to protocol table for older relays.
       const retryable = typeof msg.retryable === "boolean"
         ? msg.retryable
         : !!(known && (PROTOCOL.errors as any)[code].retryable);
@@ -10112,44 +10054,41 @@ export function bridgeHandle(bridge: any, msg: any) {
       }
       bridge.authFailed = true;
       const hint = msg.code === "device_revoked" || msg.code === "device_mismatch"
-        ? "（停止重连：在网页上生成配对码，本机运行 attach --pair 重新配对后重启 pi）"
-        : "（停止重连：改 .env 的 PI_REMOTE_TOKEN 或重新配对后重启 pi）";
-      log("relay 鉴权失败:", msg.code || "", msg.error, hint);
+        ? "(stopped reconnecting: generate a pairing code on the web, run attach --pair on this host, then restart pi)"
+        : "(stopped reconnecting: fix PI_REMOTE_TOKEN in .env or re-pair, then restart pi)";
+      log("Relay auth failed:", msg.code || "", msg.error, hint);
       try { bridge.ws && bridge.ws.close(4001, "auth failed"); } catch {}
       return;
     }
-    // 认证成功才重置退避：握手成功本身不代表对端可用（可能马上断开）。
+    // Reset backoff only after auth succeeds (handshake alone doesn't prove peer health).
     bridge.authFailed = false;
     bridge.backoff = RECONNECT_MIN;
     bridge.applyRelayCaps(msg);
-    // 加密阶段 1：本机持有设备钥且 relay 按钥接受（auth:"key"）才走 ACK 自持逻辑；
-    // relay 没走钥鉴权（旧 relay 按令牌登录）只记一行——本次连接就是令牌连接，不补降级动作。
+    // Encryption phase 1: enable ACK custody logic only when we hold a device key and relay accepted key auth (auth:"key").
     if (bridge.deviceKey) {
       if (bridge.relayAuth === "key") bridge.noteKeyAuthed(msg);
-      else log("本机持有设备钥，但 relay 未走钥鉴权（auth=" + (bridge.relayAuth || "null") + "），按令牌连接运行，ACK 逻辑不启用");
+      else log("Device key is loaded, but relay did not use key auth (auth=" + (bridge.relayAuth || "null") + "); running as token connection without ACK logic");
     }
     bridge.onAuthSuccess();
     return;
   }
   if (msg.type === "auth_challenge") {
-    // 加密阶段 1（§3.3）：relay 对钥 auth 的挑战。用 DIK 对域分隔输入签名回 auth_response，
-    // 仍走既有 15 秒鉴权截止（armAuthDeadline 在 onopen 已挂），不另设预算。
-    // 签不出/材料不合口径就不作答——绝不改走令牌重发 auth（relay 拒降级，桥也不自作主张），
-    // 本次连接等截止关闭即失败，日志写清。
+    // Encryption phase 1 (section 3.3): relay challenge for key auth. Sign domain-separated input with DIK within the existing 15s auth deadline.
+    // Never fall back to token auth on signing failure; let the auth deadline close the socket.
     if (!bridge.deviceKey || !bridge.pendingClientNonce) {
-      log("收到 auth_challenge 但本机不在钥模式，忽略（不作答）");
+      log("Received auth_challenge while not in key mode; ignored (no reply)");
       return;
     }
     const sig = signAuthChallenge(bridge.deviceKey, msg.nonce, bridge.pendingClientNonce);
     if (!sig) {
-      log("auth_challenge 材料不合口径或签名失败，本次连接不作答（等待鉴权截止关闭）");
+      log("Invalid auth_challenge material or signing failed; not replying (waiting for auth deadline)");
       return;
     }
     bridge.send({ type: "auth_response", sig }, { essential: true });
     return;
   }
   if (msg.type === "content_key_grant") {
-    // 加密阶段 1（§3.2）：在线持钥端经 relay 透传来的 ACK 交付，解包后存回钥文件自持。
+    // Encryption phase 1 (section 3.2): ACK grant relayed from an online key holder; unwrap and save to key file.
     bridge.acceptContentKeyGrant(msg);
     return;
   }
@@ -10168,7 +10107,7 @@ export function bridgeHandle(bridge: any, msg: any) {
     const room = typeof msg.room === "string" ? msg.room : "";
     if (bridge.migrationPending && room === bridge.migrationPending.roomId) {
       if (msg.ok) {
-        log("房间", room, "存量迁移完成：relay 校验通过（msgCount/lastHash 一致），明文世代已删除");
+        log("Room", room, "migration completed: relay verified msgCount/lastHash and deleted plaintext generation");
         bridge.plainHistoryRooms.delete(room);
         bridge.relayEncRooms.add(room);
         bridge.migrationPending = null;
@@ -10176,10 +10115,10 @@ export function bridgeHandle(bridge: any, msg: any) {
           bridge.closeActiveShell("room_encrypted");
         }
       } else {
-        log("错误：房间", room, "存量迁移校验未通过（", msg.reason || msg.message || "未说明", "），relay 保留双世代，未删除明文；可重入重试");
+        log("Error: room", room, "migration verification failed (", msg.reason || msg.message || "no reason provided", "); relay kept both generations and can retry");
       }
     } else {
-      log("收到 migration_result（room", room + "，ok=" + !!msg.ok + "），当前无待确认的迁移");
+      log("Received migration_result (room", room + ", ok=" + !!msg.ok + "), no migration pending");
     }
     return;
   }
@@ -10190,13 +10129,13 @@ export function bridgeHandle(bridge: any, msg: any) {
       // room on this connection and say so loudly (design section 4.1
       // version gate + section 7 error vocabulary).
       bridge.encWriteRejected = true;
-      log("错误：relay 以 crypto_required 拒绝加密房间操作（", msg.message || "", "），本连接已停止向该房间发送正文，不会回退明文");
+      log("Error: relay rejected encrypted room operation with crypto_required (", msg.message || "", "); stopping body sends on this connection (no plaintext fallback)");
     }
-    if (msg.code === "device_mismatch") log("relay 拒绝了与设备令牌不符的帧:", msg.message || "");
+    if (msg.code === "device_mismatch") log("Relay rejected frame mismatched with device token:", msg.message || "");
     // key_mismatch is a reconciliation warning (design section 3.5), not an
     // auth failure: warn loudly, never touch the held keys automatically.
     if (msg.code === "key_mismatch") bridge.noteKeyMismatch(msg.message || "");
-    // 旧 relay 不认 room_label：退回整包 room_register，改名照样能同步
+    // Legacy relay doesn't recognize room_label: fall back to full room_register
     if (msg.code === "unknown_type" && /room_label/.test(String(msg.message || ""))) {
       bridge.noRoomLabel = true;
       if (bridge.roomId) bridge.send({ type: "room_register", room: bridge.roomPayload() });
@@ -10206,7 +10145,7 @@ export function bridgeHandle(bridge: any, msg: any) {
     }
     if (msg.code === "unknown_type" && !bridge._unknownLogged) {
       bridge._unknownLogged = true;
-      log("relay 不支持新帧，清单/窗口功能降级:", msg.message || "");
+      log("Relay does not support new frame; degrading manifest/window features:", msg.message || "");
     }
     return;
   }
@@ -10228,8 +10167,8 @@ export function bridgeHandle(bridge: any, msg: any) {
     // not ALSO run against this (pre-migration) reply.
     if (bridge.noteRoomCrypto(msg)) return;
     bridge.syncSnapshot(msg);
-    // sync 完成后再重发交回本机仍在开的 dialog（发现 A-5）：排在快照帧之后发出，
-    // 不会被 relay 的清槽/对齐冲掉，等待卡/注意力的断粮到此补齐
+    // After sync completes, republish observe-only frames for dialogs handed back to local (finding A-5)
+    // so they follow the snapshot frame and aren't wiped by relay alignment.
     bridge.republishLocalDialogs();
     // Re-report the full ext_status snapshot once registration has
     // completed. The relay caches it per room and serves it to late
@@ -10243,7 +10182,7 @@ export function bridgeHandle(bridge: any, msg: any) {
   }
   if (msg.type === "snapshot_request") {
     if (!bridge.roomId || String(msg.room) !== bridge.roomId) return;
-    log("relay 要求全量快照:", msg.reason || "");
+    log("Relay requested full snapshot:", msg.reason || "");
     bridge.pushSnapshot("snapshot_request");
     bridge.pushTaskList();
     bridge.publishRemoteQueue();
@@ -10252,10 +10191,10 @@ export function bridgeHandle(bridge: any, msg: any) {
   if (msg.type === "resend_snapshot") {
     const room = msg.room != null && msg.room !== "" ? String(msg.room) : bridge.roomId;
     if (!room || (bridge.roomId && String(room) !== String(bridge.roomId))) {
-      log("忽略其他房间的 resend_snapshot:", room);
+      log("Ignoring resend_snapshot for other room:", room);
       return;
     }
-    log("relay 要求重推快照");
+    log("Relay requested snapshot resend");
     bridge.pushSnapshot("resend_snapshot", undefined, String(room));
     bridge.pushTaskList();
     bridge.publishRemoteQueue();
@@ -10264,7 +10203,7 @@ export function bridgeHandle(bridge: any, msg: any) {
   if (msg.type === "ext_status_request") {
     const room = msg.room != null && msg.room !== "" ? String(msg.room) : bridge.roomId;
     if (!room || (bridge.roomId && String(room) !== String(bridge.roomId))) {
-      log("忽略其他房间的 ext_status_request:", room);
+      log("Ignoring ext_status_request for other room:", room);
       return;
     }
     // The relay's per-room cache of this snapshot is empty (cleared on
@@ -10275,55 +10214,54 @@ export function bridgeHandle(bridge: any, msg: any) {
     return;
   }
   if (msg.type === "usage_refresh") {
-    // P10：viewer 打开设置页 → relay 转发。增量扫描后回 usage_snapshot（relay 校验/缓存/分发给 viewer）
+    // P10: viewer opened settings -> relay forwards; scan incrementally and reply usage_snapshot
     bridge.refreshUsage(msg);
     return;
   }
   if (msg.type === "dialog_gate") {
-    // relay 推送的 viewer 在线门控（订阅数 0↔>0 / 桥重连补发）：接管门控第②条的数据来源
+    // Relay-pushed viewer presence gate (subscriber count 0 <-> >0, or re-sent on reconnect)
     const hasViewers = msg.hasViewers === true;
     const flippedOff = bridge.dialogGateHasViewers && !hasViewers;
     bridge.dialogGateHasViewers = hasViewers;
     if (flippedOff) {
-      // viewer 全离场：接管中的 dialog 无人能答、本机也不弹窗——立即交回本机，
-      // 不许干等超时落定（fail-open 红线，发现 A-1；与 socketGone 同路）
+      // All viewers left: release held dialogs back to local immediately instead of waiting for timeout (fail-open invariant)
       try { bridge.releaseAllHeldDialogs("local"); } catch {}
     } else if (hasViewers) {
-      // viewer 进入房间或刷新重连：若有本机等待中的可回收 ask_user 弹窗，立即无缝升级为远程可答卡
+      // Viewer joined/reconnected: promote any waiting reclaimable local ask_user dialog to a remote answerable card
       try { bridge.reclaimLocalDialogs(); } catch {}
     }
     return;
   }
   if (msg.type === "dialog_answer_switch") {
-    // 开关下达（UI→relay→桥）：仅内存持有，默认开（env 可退回关）
+    // Switch update (UI -> relay -> bridge): in-memory only, defaults to on (env can opt out)
     const enabled = msg.enabled === true;
     if (enabled !== bridge.dialogAnswerEnabled) {
       bridge.dialogAnswerEnabled = enabled;
-      log("对话框远程应答接管:", enabled ? "开（仍需 viewer 在线才接管）" : "关");
+      log("Remote dialog answer takeover:", enabled ? "on (requires viewers online)" : "off");
       try { bridge.emitExtStatus(); } catch {}
       if (!enabled) {
-        // 开关关闭：持留 dialog 立即交回本机弹窗，不等超时（fail-open，发现 A-1）
+        // Switch turned off: release held dialogs to local immediately (fail-open)
         try { bridge.releaseAllHeldDialogs("local"); } catch {}
       } else {
-        // 开关开启（含在只读卡上点“开启网页回答”）：把正在本机等待的可回收 ask_user 弹窗当场升级为远程可答
+        // Switch turned on (including clicking "Enable web answering" on a read-only card): promote waiting local ask_user dialogs
         try { bridge.reclaimLocalDialogs(); } catch {}
       }
     }
     return;
   }
   if (msg.type === "ask_user_switch") {
-    // G1 开关下达（与 dialog_answer_switch 同路同纪律）：仅内存持有，重启回默认
+    // G1 switch update (in-memory only, resets to env default on restart)
     bridge.setAskUserEnabled(msg.enabled === true);
     return;
   }
   if (msg.type === "approval_gate_switch") {
-    // G2 开关下达：enabled 必带；tier（high-risk|all-non-readonly|list）与 tools（名单制）可选
+    // G2 switch update: enabled required; tier (high-risk|all-non-readonly|list) and tools optional
     bridge.setApprovalGate({ enabled: msg.enabled === true, tier: msg.tier, tools: msg.tools });
     return;
   }
   if (msg.type === "dialog_answer") {
     if (msg.room && bridge.roomId && String(msg.room) !== bridge.roomId) {
-      // 发往别的会话的答案不落本会话：回 gone 让答题端收回
+      // Answer targeting another session: reply dialog_gone so the caller withdraws it
       if (typeof msg.aid === "string" && msg.aid) {
         try { bridge.send({ type: "dialog_answer_result", aid: msg.aid, dialogId: typeof msg.dialogId === "string" ? msg.dialogId : "", ok: false, code: "dialog_gone" }); } catch {}
       }
@@ -10334,25 +10272,25 @@ export function bridgeHandle(bridge: any, msg: any) {
   }
   if (msg.type === "message") {
     const cid = validCid(msg.cid);
-    // 会话切换窗口内旧房间仍 online，此时注入会送到已离开的会话：报回原房间（relay 路由给它的观众）
+    // Old room may still be online during session switch: report failure back to original room
     if (msg.room && bridge.roomId && String(msg.room) !== bridge.roomId) {
-      log("忽略发往其他会话的注入:", msg.room, "!=", bridge.roomId);
-      bridge.failRemote(msg.enc === 1 ? "" : String(msg.text ?? ""), "目标会话已切换，消息未注入", String(msg.room), cid, "session_switched");
+      log("Ignoring message injection for other session:", msg.room, "!=", bridge.roomId);
+      bridge.failRemote(msg.enc === 1 ? "" : String(msg.text ?? ""), "Target session changed; message was not injected", String(msg.room), cid, "session_switched");
       return;
     }
     if (msg.enc === 1) {
       if (typeof msg.ct !== "string" || !msg.ct) {
-        bridge.failRemote("", "加密消息缺少密文，消息未注入", null, cid, "bad_args");
+        bridge.failRemote("", "Encrypted message is missing ciphertext; message was not injected", null, cid, "bad_args");
         return;
       }
       const enc = bridge.encEntry(bridge.roomId);
       if (!enc) {
-        bridge.failRemote("", "当前房间内容钥未就绪，消息未注入", null, cid, "crypto_required");
+        bridge.failRemote("", "Content key for the current room is not ready; message was not injected", null, cid, "crypto_required");
         return;
       }
       const text = decryptTextCt(enc.rck, msg.ct);
       if (text === null) {
-        bridge.failRemote("", "加密消息解密失败，消息未注入", null, cid, "bad_args");
+        bridge.failRemote("", "Failed to decrypt encrypted message; message was not injected", null, cid, "bad_args");
         return;
       }
       if (typeof msg.h === "string" && msg.h) {
@@ -10360,7 +10298,7 @@ export function bridgeHandle(bridge: any, msg: any) {
         const a = Buffer.from(expectedH, "utf8");
         const b = Buffer.from(msg.h, "utf8");
         if (a.length !== b.length || !crypto.timingSafeEqual(a, b)) {
-          bridge.failRemote("", "加密消息校验失败，消息未注入", null, cid, "bad_args");
+          bridge.failRemote("", "Failed to verify encrypted message; message was not injected", null, cid, "bad_args");
           return;
         }
       }
@@ -10376,7 +10314,7 @@ export function bridgeHandle(bridge: any, msg: any) {
   }
   if (msg.type === "abort") {
     if (msg.room && bridge.roomId && String(msg.room) !== bridge.roomId) {
-      log("忽略发往其他会话的中断:", msg.room, "!=", bridge.roomId);
+      log("Ignoring abort for other session:", msg.room, "!=", bridge.roomId);
       return;
     }
     try {
@@ -10385,35 +10323,35 @@ export function bridgeHandle(bridge: any, msg: any) {
         const snap = bridge.captureAbortQueue();
         const after = () => {
           bridge.handBackAbortedQueue(snap);
-          bridge.failAllPendingRemoteQueue("已停止，待发消息没有送进会话", "aborted");
+          bridge.failAllPendingRemoteQueue("Stopped; pending message was not delivered to the session", "aborted");
         };
         const r = bridge.ctx.abort();
-        if (r && typeof r.then === "function") r.then(after, (e: any) => log("abort 异常:", e?.message));
+        if (r && typeof r.then === "function") r.then(after, (e: any) => log("abort error:", e?.message));
         else after();
-        log("已执行 abort");
+        log("Executed abort");
       } else {
-        log("当前 ctx 无 abort 能力");
+        log("Current ctx has no abort capability");
       }
     } catch (e: any) {
-      log("abort 失败:", e?.message);
+      log("abort failed:", e?.message);
     }
     return;
   }
 }
 
 // ================ [source: extension/src/bridge-queue.ts] ================
-/* ---------- 远程消息注入 ---------- */
-/** pi 会同步拒绝不了、只能事后发现的情况先拦下（压缩中 prompt 必抛；没模型必抛） */
+/* ---------- Remote message injection ---------- */
+/** Catch cases pi cannot reject synchronously and only surfaces later (compacting and missing model always throw) */
 export function bridgeCannotPrompt(bridge: any): RemoteError | null {
-  if (!bridge.pi) return new RemoteError("not_ready", "扩展未就绪");
-  if (bridge.compacting) return new RemoteError("compacting", "pi 正在压缩上下文，消息未注入（压缩结束后重发）");
+  if (!bridge.pi) return new RemoteError("not_ready", "Extension is not ready");
+  if (bridge.compacting) return new RemoteError("compacting", "pi is compacting context; message was not injected (resend after compaction finishes)");
   try {
-    if (bridge.ctx && "model" in bridge.ctx && !bridge.ctx.model) return new RemoteError("no_model", "pi 未选择模型，消息未注入");
+    if (bridge.ctx && "model" in bridge.ctx && !bridge.ctx.model) return new RemoteError("no_model", "No model selected in pi; message was not injected");
   } catch {}
   return null;
 }
 
-/** get_commands 清单（pi 扩展 API）；读不到返回 null，调用方不得据此拒绝命令。 */
+/** get_commands catalog (pi extension API); returns null if unavailable (callers must not reject commands based on null). */
 export function bridgeCommandCatalog(bridge: any): any[] | null {
   try {
     if (!bridge.pi || typeof bridge.pi.getCommands !== "function") return null;
@@ -10424,7 +10362,7 @@ export function bridgeCommandCatalog(bridge: any): any[] | null {
   }
 }
 
-/** 展开注入时判断是不是已注册的扩展命令：扩展命令在 pi 里先于压缩/模型检查执行。 */
+/** When expanding on injection, check whether it's a registered extension command: extension commands run before compaction/model checks in pi. */
 export function bridgeIsExtensionCommand(bridge: any, text: string): boolean {
   try {
     const name = String(text || "").replace(/^\//, "").split(/\s+/, 1)[0];
@@ -10438,32 +10376,32 @@ export function bridgeIsExtensionCommand(bridge: any, text: string): boolean {
 }
 
 /**
- * 注入一条 user 消息。pi 的契约（agent-session prompt()）：
- * - deliverAs 只在 pi 正忙时生效，空闲时被忽略、直接开新回合 → **恒传 steer**，
- *   不再"按 busy 预判 → 状态恰好翻转 → already processing"
- * - 扩展面的 pi.sendUserMessage 是 fire-and-forget：异步错误只进 pi 自己的错误通道，扩展收不到。
- *   所以送达只能观察：watchDelivery 等这条 user 消息真正出现（message_start/before_agent_start）
- * - expandPromptTemplates=true 只用于“明确选中 get_commands 里的资源命令”：pi 会展开模板/技能
- *   并直接派发扩展命令。此时最终出现的 user 消息是展开后的文本（扩展命令甚至不产生 user 消息），
- *   不能拿原文回显/等送达，否则会留下幽灵气泡或误报超时；结果看事件流和命令回包。
+ * Inject a user message. pi's contract (agent-session prompt()):
+ * - deliverAs only takes effect when pi is busy and is ignored when idle (starts a new turn) -> **always pass steer**,
+ *   avoiding "check busy -> state flips -> already processing" races.
+ * - pi.sendUserMessage is fire-and-forget: async errors only go to pi's own error channel, not back to the extension.
+ *   So delivery must be observed: watchDelivery waits for the user message to actually appear (message_start/before_agent_start).
+ * - expandPromptTemplates=true is only for commands explicitly picked from get_commands: pi expands templates/skills
+ *   and dispatches extension commands directly. The resulting user message is expanded (extension commands emit none),
+ *   so do not echo or watch the raw text (that would leave a ghost bubble or false timeout); rely on the event stream and command_result.
  */
 export function bridgeDeliverText(bridge: any, text: string, behavior: string, images?: any[], cid?: string, options?: { expandPromptTemplates?: boolean; queueId?: string }) {
   const expand = options?.expandPromptTemplates === true;
   const queueId = options?.queueId;
   const blocked = bridge.cannotPrompt();
-  // 扩展命令不经过模型；模板/技能仍需要模型，压缩中也应拒绝。
+  // Extension commands bypass the model; templates/skills still require a model and must be rejected during compaction.
   if (blocked && !(expand && bridge.isExtensionCommand(text))) throw blocked;
-  // 先在 TUI 通知区展示（不占用用户输入框、不随打字消失），再注入会话
-  bridge.notifyRemote(text || "（附图）");
-  // 回显先于注入发出：relay 存储里 remote 记录必然排在 pi 的 user message_end 之前，后者才能取代它
+  // Show in the TUI notification area first (doesn't occupy the input box or disappear on typing), then inject into session
+  bridge.notifyRemote(text || " (image attached)");
+  // Emit echo before injecting: ensures the relay stores the remote record before pi's user message_end so the latter supersedes it
   if (!expand) bridge.echoRemote(text, cid);
-  // 纯附图不塞空 text 块：content 只带 image 块（与 pi 原生纯附图消息同形）。
+  // Image-only messages don't add an empty text block: content contains only image blocks (matching pi's native shape).
   const content = images && images.length ? (text ? [{ type: "text", text }, ...images] : [...images]) : text;
-  // 送达观察必须先注册：sendUserMessage 可能同步触发 message_start，注册晚了这条就永远等不到确认。
-  // 纯附图没有文本指纹可对（deliveryMatches 对空键恒为 false），注册 watch 只会在超时后误报失败，
-  // 故不注册：送达由事件流本身呈现，队列项状态已由 injectRemoteQueueItem 先行标 injected。
+  // Register delivery watch before sending: sendUserMessage may trigger message_start synchronously.
+  // Image-only messages have no text fingerprint (deliveryMatches returns false for empty keys), so skip watch
+  // to avoid false timeouts; delivery appears on the event stream and the queue item is already marked injected by injectRemoteQueueItem.
   const watch = expand || !text ? null : bridge.watchDelivery(text, cid, queueId);
-  // 队列段位是 snake_case（follow_up）；prompt 路径可能是 camelCase（followUp）。
+  // Queue segments use snake_case (follow_up); prompt paths may use camelCase (followUp).
   const deliverAs = behavior === "followUp" || behavior === "follow_up" ? "followUp" : "steer";
   const sendOptions: any = { deliverAs };
   if (expand) sendOptions.expandPromptTemplates = true;
@@ -10473,16 +10411,16 @@ export function bridgeDeliverText(bridge: any, text: string, behavior: string, i
       r.catch((e: any) => {
         bridge.markRemoteQueueFailed(queueId, String(e?.message || e), remoteErrorCode(e));
         if (watch && bridge.dropDeliveryEntry(watch)) bridge.failRemote(text, String(e?.message || e), null, cid, remoteErrorCode(e));
-        // 展开注入没有待确认气泡，失败只能进日志；同步错误仍会从下面的 throw 变成 command_result。
-        else if (expand) log("展开命令注入失败:", String(e?.message || e));
+        // Expanded injections have no pending echo bubble, so failures can only be logged; sync errors still become command_result via the throw below.
+        else if (expand) log("Expanded command injection failed:", String(e?.message || e));
       });
     }
   } catch (e: any) {
     if (watch) bridge.dropDeliveryEntry(watch);
     const m = String(e?.message || e);
-    const err = /stale/i.test(m) ? new RemoteError("session_switched", "pi 引用已失效（会话切换/reload），消息未送达") : new RemoteError(remoteErrorCode(e), m);
-    // 回显已经发出去了：这里就把它标失败，调用方别再报一次。
-    // 展开注入没有回显气泡，让 command_result 直接把错误带回网页。
+    const err = /stale/i.test(m) ? new RemoteError("session_switched", "pi reference is stale (session switched or reloaded); message was not delivered") : new RemoteError(remoteErrorCode(e), m);
+    // Echo was already emitted: mark it failed here so callers don't report it twice.
+    // Expanded injections have no echo bubble, so command_result carries the error back to the web client.
     bridge.markRemoteQueueFailed(queueId, err.message, err.code);
     if (!expand) bridge.failRemote(text, err.message, null, cid, err.code);
     err.reported = true;
@@ -10490,7 +10428,7 @@ export function bridgeDeliverText(bridge: any, text: string, behavior: string, i
   }
 }
 
-/** 按 watchDelivery 返回的那一条精确移除（同文本多条在飞时不误删别的） */
+/** Remove the exact entry returned by watchDelivery (avoids removing another in-flight message with identical text). */
 export function bridgeDropDeliveryEntry(bridge: any, entry: any): boolean {
   const i = entry ? bridge.pendingDeliveries.indexOf(entry) : -1;
   if (i < 0) return false;
@@ -10511,7 +10449,7 @@ export function bridgeDropDelivery(bridge: any, text: string): boolean {
 export async function bridgeInject(bridge: any, text: string, cid?: string) {
   if (!text) return;
   try {
-    // 旧式 message 帧没有投递方式：忙时按 steer 进远程缓冲，等回合边界再注入。
+    // Legacy message frame has no delivery mode: buffer as steer while busy and inject at the turn boundary.
     if (!bridge.isIdleNow() || bridge.remoteQueue.some((item) => item.status === "pending")) {
       const blocked = bridge.cannotPrompt();
       if (blocked) throw blocked;
@@ -10529,21 +10467,20 @@ export function bridgeWatchDelivery(bridge: any, text: string, cid?: string, que
   const entry: any = { text, key: deliveryKey(text), at: Date.now(), timer: null, room: bridge.roomId, cid: cid || null, queueId: queueId || null };
   const check = () => {
     if (!bridge.pendingDeliveries.includes(entry)) return;
-    // 还在忙：排队消息要等当前工具/回合结束才被消费，**无条件继续等**。
-    // 旧实现用 10 分钟墙钟兜底，pi 跑长回合时会把还没被消费的消息误判失败，
-    // 之后消息真被消费也不翻案，网页很容易据此重发一遍。
+    // Still busy: queued messages wait until the current tool/turn ends, so **keep waiting unconditionally**.
+    // The old 10-minute wall-clock limit falsely failed messages during long turns and never reversed when later consumed, causing duplicate resends.
     if (!bridge.isIdleNow()) {
       entry.timer = setTimeout(check, DELIVERY_TIMEOUT_MS);
       return;
     }
-    // 已空闲：给排队消费留一轮窗口；超过总等待上限仍未出现这条 user 消息才判失败。
+    // Idle now: allow one queue-consumption window; fail only if the user message still hasn't appeared past the total wait cap.
     if (Date.now() - entry.at < DELIVERY_MAX_WAIT_MS) {
       entry.timer = setTimeout(check, DELIVERY_TIMEOUT_MS);
       return;
     }
     bridge.pendingDeliveries.splice(bridge.pendingDeliveries.indexOf(entry), 1);
-    bridge.markRemoteQueueFailed(entry.queueId, "pi 没有接收这条消息（可能正在压缩、模型/认证不可用，或被其他扩展拦截）", "timeout");
-    bridge.failRemote(text, "pi 没有接收这条消息（可能正在压缩、模型/认证不可用，或被其他扩展拦截）", entry.room, entry.cid, "timeout");
+    bridge.markRemoteQueueFailed(entry.queueId, "pi did not accept this message (it may be compacting, the model/auth may be unavailable, or another extension intercepted it)", "timeout");
+    bridge.failRemote(text, "pi did not accept this message (it may be compacting, the model/auth may be unavailable, or another extension intercepted it)", entry.room, entry.cid, "timeout");
   };
   entry.timer = setTimeout(check, DELIVERY_TIMEOUT_MS);
   bridge.pendingDeliveries.push(entry);
@@ -10551,14 +10488,14 @@ export function bridgeWatchDelivery(bridge: any, text: string, cid?: string, que
     const old = bridge.pendingDeliveries.shift();
     if (old) {
       clearTimeout(old.timer);
-      bridge.markRemoteQueueFailed(old.queueId, "等待送达确认的消息过多，这条未确认", "busy");
-      bridge.failRemote(old.text, "等待送达确认的消息过多，这条未确认", old.room, old.cid, "busy");
+      bridge.markRemoteQueueFailed(old.queueId, "Too many messages awaiting delivery confirmation; this message was not confirmed", "busy");
+      bridge.failRemote(old.text, "Too many messages awaiting delivery confirmation; this message was not confirmed", old.room, old.cid, "busy");
     }
   }
   return entry;
 }
 
-/** 换会话时，旧会话里还没确认送达的远程消息一律记失败（否则新会话的同文本会把它误结案） */
+/** On session switch, fail all unconfirmed remote messages from the old session (so identical text in the new session cannot falsely confirm them). */
 export function bridgeAbandonDeliveries(bridge: any, error: string) {
   const pending = bridge.pendingDeliveries.splice(0);
   for (const p of pending) {
@@ -10568,8 +10505,8 @@ export function bridgeAbandonDeliveries(bridge: any, error: string) {
   }
 }
 
-/** 观察到这条 user 消息进入 pi（开回合 / 消费排队）即确认送达。
- *  pi 的 user 消息不带 cid，只能按文本认；同文本有多条在等时先进先出，确认哪条就回哪条的 cid */
+/** Confirm delivery once the user message enters pi (turn start / queue consume).
+ *  pi user messages carry no cid, so match by text; FIFO when identical messages are pending. */
 export function bridgeTrackDelivery(bridge: any, event: any) {
   if (!bridge.pendingDeliveries.length) return;
   const t = event.type;
@@ -10590,8 +10527,8 @@ export function bridgeTrackDelivery(bridge: any, event: any) {
 }
 
 /**
- * 忙时 input：streamingBehavior 为 steer / followUp 才入队。空闲 prompt 不带这个字段，不记。
- * 不改 event.text。调用方必须 return undefined，避免把用户输入当成已处理。
+ * Busy input: record only when streamingBehavior is steer / followUp. Idle prompts omit this field.
+ * Do not mutate event.text. Callers must return undefined so user input isn't treated as handled.
  */
 export function bridgeNoteQueuedInput(bridge: any, event: any) {
   if (!event || typeof event !== "object") return;
@@ -10603,9 +10540,9 @@ export function bridgeNoteQueuedInput(bridge: any, event: any) {
   bridge.publishQueue();
 }
 
-/** user 的 message_start 对上就移出（先 steering 后 followUp）。message_end 不移。
- *  这次 message_start 之后，以及 agent_settled：pi 说没有待发就把两侧清掉（对歪的也清）。
- *  纯附图不能靠这一步：pi 1.0.2 正文为空时不从待发数组删除，hasPendingMessages() 一直为真。 */
+/** Remove on matching user message_start (steering first, then followUp); not on message_end.
+ *  After message_start and on agent_settled: if pi reports no pending messages, clear both queues (even mismatched entries).
+ *  Image-only items can't rely on that: pi 1.0.2 leaves empty-body items in the pending array so hasPendingMessages() stays true. */
 export function bridgeSyncOutboundQueue(bridge: any, event: any) {
   const t = event && event.type;
   if (t !== "message_start" && t !== "agent_settled") return;
@@ -10616,8 +10553,8 @@ export function bridgeSyncOutboundQueue(bridge: any, event: any) {
   bridge.publishQueue();
 }
 
-/** 纯附图（正文为空且 content 含 image）移出队首占位。有正文的仍只对队首用 deliveryKey/deliveryMatches。
- *  队首是「（附图）」时，跳过连续占位，后面的文字项逐条对上再移出。 */
+/** For image-only messages (empty text, content has image), pop the placeholder head. Text messages match the head with deliveryKey/deliveryMatches.
+ *  If the head is IMAGE_QUEUE_BODY, skip consecutive placeholders and remove the next matching text item. */
 export function bridgeConsumeQueuedUser(bridge: any, message: any) {
   const seen = msgText(message);
   if (!seen && contentHasImage(message)) {
@@ -10630,14 +10567,14 @@ export function bridgeConsumeQueuedUser(bridge: any, message: any) {
   bridge.shiftDeliveredText(bridge.followUpQueue, seenKey);
 }
 
-/** 队首是「（附图）」就移出一格。有正文的队首留给文字匹配。 */
+/** Pop one IMAGE_QUEUE_BODY placeholder from the head; leave text heads for text matching. */
 export function bridgeShiftPlaceholderHead(bridge: any, queue: string[]): boolean {
   if (queue[0] !== IMAGE_QUEUE_BODY) return false;
   queue.shift();
   return true;
 }
 
-/** 有正文的项只认队首。队首是「（附图）」且对不上时，跳过连续占位，对上下一条文字就移出那一条。 */
+/** Text items normally match only the head. If the head is IMAGE_QUEUE_BODY and doesn't match, skip consecutive placeholders and remove the next matching text item. */
 export function bridgeShiftDeliveredText(bridge: any, queue: string[], seenKey: string): boolean {
   if (!seenKey || !queue.length) return false;
   if (deliveryMatches(deliveryKey(queue[0]), seenKey)) {
@@ -10667,8 +10604,8 @@ export function bridgeClearQueueIfIdle(bridge: any) {
   bridge.followUpQueue.length = 0;
 }
 
-/** 两侧都带上，每项 {role, content}。内容没变不发；从有到无发空数组。
- *  镜像里是全文；这一帧每条 content 只留前 8000 字。 */
+/** Send both sides as {role, content} arrays. Skip when unchanged; send empty arrays when drained.
+ *  Mirror holds full text; this frame clips each content item to the first 8000 chars. */
 export function bridgePublishQueue(bridge: any) {
   if (!bridge.roomId) return;
   const sig = JSON.stringify(bridge.steeringQueue) + "\n" + JSON.stringify(bridge.followUpQueue);
@@ -10679,24 +10616,24 @@ export function bridgePublishQueue(bridge: any) {
   bridge.forward({ type: "queue_update", steering, followUp }, false);
 }
 
-/* ---------- 远程自管待发缓冲 ---------- */
+/* ---------- Self-managed remote pending queue ---------- */
 
-/** queue_get / remote_queue_state 共用的快照形状。 */
+/** Shared snapshot shape for queue_get / remote_queue_state. */
 export function bridgeRemoteQueueSnapshot(bridge: any): { rev: number; items: any[] } {
   return { rev: bridge.remoteQueueRev, items: bridge.remoteQueue.map(projectRemoteQueueItem) };
 }
 
-/** 广播整份状态（不增量）。relay 按房间缓存，新 viewer 订阅时补发。 */
+/** Broadcast full state (not incremental). Relay caches per room and replays to newly subscribed viewers. */
 export function bridgePublishRemoteQueue(bridge: any) {
   if (!bridge.roomId) return;
   try {
     bridge.forward({ type: "remote_queue_state", rev: bridge.remoteQueueRev, items: bridge.remoteQueue.map(projectRemoteQueueItem) }, false);
   } catch (e: any) {
-    log("远程待发状态广播失败:", e?.message);
+    log("Failed to broadcast remote queue state:", e?.message);
   }
 }
 
-/** 终态只留最近若干条：pending 永远保留，已注入/失败从最旧开始修剪。 */
+/** Keep only the latest terminal entries: pending items are always kept; oldest injected/failed items are trimmed first. */
 export function bridgeTrimRemoteQueue(bridge: any) {
   const terminal = bridge.remoteQueue.reduce((n, item) => n + (item.status === "pending" ? 0 : 1), 0);
   let excess = terminal - REMOTE_QUEUE_TERMINAL_MAX;
@@ -10710,18 +10647,18 @@ export function bridgeTrimRemoteQueue(bridge: any) {
   });
 }
 
-/** 入队后版本 +1 并广播。所有状态变化都走这里，网页只需整帧替换。 */
+/** Bump revision and broadcast after changes. All state transitions go through here so web clients simply replace the snapshot. */
 export function bridgeTouchRemoteQueue(bridge: any) {
   bridge.trimRemoteQueue();
   bridge.remoteQueueRev += 1;
   bridge.publishRemoteQueue();
 }
 
-/** 忙时远程消息进入扩展缓冲；返回完整条目供命令回包带 queueId。 */
+/** Buffer a remote message while busy; returns the full item so command_result can include queueId. */
 export function bridgeEnqueueRemoteMessage(bridge: any, segment: RemoteQueueSegment, text: string, images: any[], cid?: string | null): RemoteQueueItem {
   const pending = bridge.remoteQueue.reduce((n, item) => n + (item.status === "pending" ? 1 : 0), 0);
   if (pending >= REMOTE_QUEUE_PENDING_MAX) {
-    throw new RemoteError("busy", `远程待发消息已有 ${pending} 条，等前面的消息注入后再试`);
+    throw new RemoteError("busy", `There are already ${pending} remote pending messages; wait for earlier ones to be injected before retrying`);
   }
   const item: RemoteQueueItem = {
     id: newRemoteQueueId(),
@@ -10742,7 +10679,7 @@ export function bridgeFindRemoteQueueItem(bridge: any, id: string): RemoteQueueI
   return bridge.remoteQueue.find((item) => item.id === id);
 }
 
-/** 注入失败/取消/切会话：只改 pending/injected 为 failed（终态），已 failed 不重复写。 */
+/** Injection failure / cancel / session switch: transition pending/injected to failed (terminal); ignore already failed items. */
 export function bridgeMarkRemoteQueueFailed(bridge: any, queueId: string | null | undefined, error: string, code?: string) {
   if (!queueId) return;
   const item = bridge.findRemoteQueueItem(queueId);
@@ -10754,7 +10691,7 @@ export function bridgeMarkRemoteQueueFailed(bridge: any, queueId: string | null 
   bridge.touchRemoteQueue();
 }
 
-/** 当前房间的待发消息整批失败（停止/切会话）。有 cid 的补一条失败帧，网页乐观气泡能落成失败。 */
+/** Fail all pending messages in the current room (stop/session switch). Emit failure frames for items with cid so optimistic bubbles update. */
 export function bridgeFailAllPendingRemoteQueue(bridge: any, error: string, code: string, room?: string | null) {
   const pending = bridge.remoteQueue.filter((item) => item.status === "pending");
   if (!pending.length) return;
@@ -10771,39 +10708,38 @@ export function bridgeFailAllPendingRemoteQueue(bridge: any, error: string, code
   }
 }
 
-/** 队列状态（命令 queue_get）：无 id → 整份快照（投影形，正文可能带 truncated 标记）；
- *  带 id → 单条投影；带 id 且 full=true → 单条带全文（R3-3 第 1 项：编辑截断条目时
- *  按需拉取，只走命令回包一次性通道，不进状态帧/relay 补发缓存）。全文超过
- *  REMOTE_QUEUE_FULL_TEXT_MAX_BYTES 时明确报 payload_too_large，不截断冒充全文。 */
+/** Queue status (queue_get): no id -> full projected snapshot (text may carry truncated);
+ *  with id -> single projected item; with id and full=true -> single item with full text (fetched on demand when editing
+ *  truncated entries; sent only on the one-shot command_result, never in state frames or relay cache).
+ *  Rejects with payload_too_large if full text exceeds REMOTE_QUEUE_FULL_TEXT_MAX_BYTES instead of truncating silently. */
 export function bridgeCmdQueueGet(bridge: any, args?: any) {
   const id = typeof args?.id === "string" ? args.id : "";
   if (!id) return bridge.remoteQueueSnapshot();
   const item = bridge.findRemoteQueueItem(id);
-  if (!item) throw new RemoteError("not_found", "待发消息不存在或已被移除：" + id);
+  if (!item) throw new RemoteError("not_found", "Pending message not found or already removed: " + id);
   const projected = projectRemoteQueueItem(item);
   if (args?.full !== true) return { ok: true, rev: bridge.remoteQueueRev, item: projected };
   const bytes = Buffer.byteLength(item.text, "utf8");
   if (bytes > REMOTE_QUEUE_FULL_TEXT_MAX_BYTES) {
-    throw new RemoteError("payload_too_large", "这条待发消息全文约 " + formatBytes(bytes) + "，超过单条全文拉取上限 " + formatBytes(REMOTE_QUEUE_FULL_TEXT_MAX_BYTES) + "；请在本机查看全文");
+    throw new RemoteError("payload_too_large", "This pending message is about " + formatBytes(bytes) + ", exceeding the per-message fetch limit of " + formatBytes(REMOTE_QUEUE_FULL_TEXT_MAX_BYTES) + ". View the full text on the host.");
   }
   return { ok: true, rev: bridge.remoteQueueRev, item: { ...projected, text: item.text, truncated: false, textLen: item.text.length } };
 }
 
-/** queue_edit：只改 pending 的正文，id、段位、来源、图片、数组位置都不动。
- *  乐观并发（C-8）：args.baseHash 是编辑方开始编辑时拿到的全文指纹，带了就必须
- *  与现值一致——他端在此期间改过即明确报 queue_conflict，让 UI 提示重拉，
- *  不许旧稿无声覆盖。不带 baseHash 的老客户端不校验（兼容口径，与 A-6 同路）。 */
+/** queue_edit: edit only a pending item's text; id, segment, source, images, and queue position remain unchanged.
+ *  Optimistic concurrency (C-8): args.baseHash is the full-text hash observed when editing started; if provided and
+ *  stale, fail with queue_conflict so the UI prompts to reload instead of silently overwriting. Older clients omitting baseHash skip this check. */
 export function bridgeCmdQueueEdit(bridge: any, args: any) {
   const id = typeof args?.id === "string" ? args.id : "";
-  if (!id) throw new RemoteError("bad_args", "queue_edit 需要 id");
+  if (!id) throw new RemoteError("bad_args", "queue_edit requires id");
   const text = typeof args?.text === "string" ? args.text : "";
-  if (!text.trim()) throw new RemoteError("bad_args", "queue_edit 需要非空 text");
+  if (!text.trim()) throw new RemoteError("bad_args", "queue_edit requires non-empty text");
   const item = bridge.findRemoteQueueItem(id);
-  if (!item) throw new RemoteError("not_found", "待发消息不存在或已被移除：" + id);
-  if (item.status !== "pending") throw new RemoteError("queue_locked", "这条消息已注入 pi，不能修改或取消");
+  if (!item) throw new RemoteError("not_found", "Pending message not found or already removed: " + id);
+  if (item.status !== "pending") throw new RemoteError("queue_locked", "This message has already been injected into pi and cannot be edited or canceled");
   const baseHash = typeof args?.baseHash === "string" ? args.baseHash : "";
   if (baseHash && baseHash !== remoteQueueTextHash(item.text)) {
-    throw new RemoteError("queue_conflict", "这条待发消息已被其他端修改，请重新加载全文后再编辑");
+    throw new RemoteError("queue_conflict", "This pending message has been modified by another client. Reload the full text before editing.");
   }
   item.text = text;
   item.updatedAt = Date.now();
@@ -10811,19 +10747,19 @@ export function bridgeCmdQueueEdit(bridge: any, args: any) {
   return { ok: true, rev: bridge.remoteQueueRev, item: projectRemoteQueueItem(item) };
 }
 
-/** queue_cancel：只删除 pending；已注入/失败明确拒绝，不伪装成功。
- *  删除前先把对象置为取消终态：cmdQueueSend 在打断 pi 的等待窗口里持有同一条引用，
- *  取消后它必须能看到「已取消」，不能再按 pending 注入。 */
+/** queue_cancel: remove only pending items; reject injected/failed instead of pretending success.
+ *  Mark the object canceled before splicing: cmdQueueSend may hold the same reference while waiting for abort,
+ *  and must observe cancellation instead of injecting it. */
 export function bridgeCmdQueueCancel(bridge: any, args: any) {
   const id = typeof args?.id === "string" ? args.id : "";
-  if (!id) throw new RemoteError("bad_args", "queue_cancel 需要 id");
+  if (!id) throw new RemoteError("bad_args", "queue_cancel requires id");
   const index = bridge.remoteQueue.findIndex((item) => item.id === id);
-  if (index < 0) throw new RemoteError("not_found", "待发消息不存在或已被移除：" + id);
+  if (index < 0) throw new RemoteError("not_found", "Pending message not found or already removed: " + id);
   const item = bridge.remoteQueue[index];
-  if (item.status !== "pending") throw new RemoteError("queue_locked", "这条消息已注入 pi，不能修改或取消");
+  if (item.status !== "pending") throw new RemoteError("queue_locked", "This message has already been injected into pi and cannot be edited or canceled");
   item.status = "failed";
   item.canceled = true;
-  item.error = "这条待发消息已被取消";
+  item.error = "This pending message has been canceled";
   item.code = "aborted";
   item.updatedAt = Date.now();
   bridge.remoteQueue.splice(index, 1);
@@ -10831,11 +10767,11 @@ export function bridgeCmdQueueCancel(bridge: any, args: any) {
   return { ok: true, rev: bridge.remoteQueueRev, id };
 }
 
-/** 把一条 pending 交给 pi；先落 injected 再注入，成功后不可再编辑。
- *  注入失败由 deliverText 的同步/异步路径按 queueId 标 failed。 */
+/** Hand a pending item to pi; mark injected before injecting so it can no longer be edited.
+ *  Injection failures mark it failed via deliverText's sync/async paths by queueId. */
 export function bridgeInjectRemoteQueueItem(bridge: any, item: RemoteQueueItem, forceSteer = false) {
-  // 注入前复查：条目必须仍在队列且仍是 pending。打断等待期间被取消/被清空的条目，
-  // 即使调用方还握着旧引用，也绝不注入（取消了的消息发出去是最伤信任的竞态）。
+  // Recheck before injecting: item must still be in queue and pending. An item canceled or cleared during abort wait
+  // must never be injected even if the caller holds an old reference.
   if (item.status !== "pending" || item.canceled || !bridge.remoteQueue.includes(item)) return;
   const blocked = bridge.cannotPrompt();
   if (blocked) {
@@ -10854,24 +10790,24 @@ export function bridgeInjectRemoteQueueItem(bridge: any, item: RemoteQueueItem, 
   try {
     bridge.deliverText(item.text, forceSteer ? "steer" : item.segment, item.images, item.cid || undefined, { queueId: item.id });
   } catch (e: any) {
-    // deliverText 同步失败时已经发过 remote_message_failed；这里只补队列状态。
+    // Synchronous deliverText failure already emitted remote_message_failed; only update queue state here.
     bridge.markRemoteQueueFailed(item.id, String(e?.message || e), remoteErrorCode(e));
   }
 }
 
-/** queue_send：用户明确点“立即发送”，先打断当前 run，再把这条消息作为新 prompt 送达。
- *  pi 的 steer 只是在当前 assistant turn 的工具结束后插入，不会中断正在跑的工具；
- *  真正的“立即”必须先 abort，等会话空闲后再发送。 */
+/** queue_send: user explicitly clicked "Send now" — abort the current run first, then send this message as a new prompt.
+ *  pi's steer only inserts after the current assistant turn's tools finish and does not interrupt running tools;
+ *  truly immediate sending must abort and wait until idle. */
 export async function bridgeCmdQueueSend(bridge: any, args: any) {
   const id = typeof args?.id === "string" ? args.id : "";
-  if (!id) throw new RemoteError("bad_args", "queue_send 需要 id");
+  if (!id) throw new RemoteError("bad_args", "queue_send requires id");
   const item = bridge.findRemoteQueueItem(id);
-  if (!item) throw new RemoteError("not_found", "待发消息不存在或已被移除：" + id);
-  if (item.status !== "pending") throw new RemoteError("queue_locked", "这条消息已注入 pi，不能修改或取消");
+  if (!item) throw new RemoteError("not_found", "Pending message not found or already removed: " + id);
+  if (item.status !== "pending") throw new RemoteError("queue_locked", "This message has already been injected into pi and cannot be edited or canceled");
   const interrupt = args?.interrupt !== false;
   if (interrupt && !bridge.isIdleNow()) {
     if (!bridge.ctx || typeof bridge.ctx.abort !== "function") {
-      throw new RemoteError("unsupported", "当前上下文不支持中断，无法立即发送");
+      throw new RemoteError("unsupported", "Interrupt is not supported in the current context; cannot send immediately");
     }
     bridge.remoteQueueInterrupting = true;
     try {
@@ -10885,28 +10821,28 @@ export async function bridgeCmdQueueSend(bridge: any, args: any) {
         if (idle) break;
         await new Promise((res) => setTimeout(res, 150));
       }
-      if (!idle) throw new RemoteError("busy", "中断当前操作超时，消息仍在待发中；请稍后重试");
+      if (!idle) throw new RemoteError("busy", "Interrupting the current operation timed out; the message is still pending. Please try again later.");
     } finally {
       bridge.remoteQueueInterrupting = false;
     }
   }
-  // abort 等待期间条目可能被取消（queue_cancel 是插队命令）或被停止/切会话标失败：
-  // 先复查再注入，绝不把用户已取消的消息发出去。
+  // During the abort wait, the item may have been canceled (queue_cancel jumps the queue) or failed by stop/session switch:
+  // recheck before injecting so a canceled message is never sent.
   if (item.canceled || (item.status === "pending" && !bridge.remoteQueue.includes(item))) {
-    // 取消是用户意图，不是发送失败：按取消成功收尾，别给网页弹一条误导性的错误。
+    // Cancellation is user intent, not send failure: return canceled:true instead of a misleading error.
     return { ok: true, canceled: true, rev: bridge.remoteQueueRev, id: item.id };
   }
-  // 并发的另一条 queue_send 已经把它发出去：保持旧行为，按已注入成功返回。
+  // Another concurrent queue_send already injected it: preserve legacy behavior and return success.
   if (item.status === "injected") return { ok: true, rev: bridge.remoteQueueRev, item: projectRemoteQueueItem(item) };
-  if (item.status !== "pending") throw new RemoteError(item.code || "internal", item.error || "注入失败");
-  // 复查通过：abort 完成后标记 injected 并发送，失败会落 failed。
+  if (item.status !== "pending") throw new RemoteError(item.code || "internal", item.error || "Injection failed");
+  // Recheck passed: mark injected and send; failures mark it failed.
   bridge.injectRemoteQueueItem(item, true);
-  if (item.status === "failed") throw new RemoteError(item.code || "internal", item.error || "注入失败");
+  if (item.status === "failed") throw new RemoteError(item.code || "internal", item.error || "Injection failed");
   return { ok: true, rev: bridge.remoteQueueRev, item: projectRemoteQueueItem(item) };
 }
 
-/** 回合边界注入：turn_end 只放行 steer；agent_settled/空闲时按数组顺序放行全部。
- *  第一条还没到可注入段位就停住，绝不跳过它去注入后面的消息（保序）。 */
+/** Flush at turn boundary: turn_end releases only steer; agent_settled/idle releases all in FIFO order.
+ *  Stop at the first item whose segment isn't eligible yet so ordering is strictly preserved. */
 export function bridgeFlushRemoteQueue(bridge: any, kind: "turn_end" | "settled" | "idle" = "idle") {
   if (bridge.remoteQueueFlushing || bridge.remoteQueueInterrupting || !bridge.roomId) return;
   const allowFollowUp = kind !== "turn_end";
@@ -10928,7 +10864,7 @@ export function bridgeFlushRemoteQueue(bridge: any, kind: "turn_end" | "settled"
   }
 }
 
-/** 会话结束/换代：缓冲不跨会话。旧房间的 pending 记失败，有 cid 的补失败帧。 */
+/** Session end/switch: buffers do not cross sessions. Fail old pending items and emit failure frames for those with cid. */
 export function bridgeResetRemoteQueueForSession(bridge: any, error: string, code: string, room?: string | null) {
   bridge.failAllPendingRemoteQueue(error, code, room);
   if (bridge.remoteQueue.length) {
@@ -10938,10 +10874,10 @@ export function bridgeResetRemoteQueueForSession(bridge: any, error: string, cod
   bridge.publishRemoteQueue();
 }
 
-/** 注入失败回报：UI 把对应气泡标记为失败（否则双方静默分叉）。
- *  目标房间已不是当前房间（会话切换窗口）→ 顶层帧，relay 按 room 路由给原房间的观众 */
+/** Report injection failure so UI marks the matching bubble failed (otherwise client and host silently diverge).
+ *  If target room is no longer current (session-switch window), send as a top-level frame routed by relay to the original room. */
 export function bridgeFailRemote(bridge: any, text: string, error: string, room?: string | null, cid?: string | null, code?: string) {
-  log("注入失败:", error);
+  log("Injection failed:", error);
   const target = room || bridge.roomId;
   if (!target) return;
   // Phase 3 (tier b): for an enc room the failure frame must not carry
@@ -10983,7 +10919,7 @@ export function bridgeFailRemote(bridge: any, text: string, error: string, room?
   bridge.sendEvent({ type: "remote_message_failed", text, error, at: Date.now(), ...extra }, true);
 }
 
-/** 远程消息回显：发送方以外的观众立刻看到"谁发了什么"；pi 随后的同文本 user message_end 会取代它 */
+/** Remote message echo: lets viewers besides the sender see what was sent immediately; superseded by pi's matching user message_end. */
 export function bridgeEchoRemote(bridge: any, text: string, cid?: string) {
   if (!bridge.roomId) return;
   bridge.flushPending();
@@ -11007,14 +10943,13 @@ export function bridgeEchoRemote(bridge: any, text: string, cid?: string) {
   bridge.sendEvent(ev, true);
 }
 
-/** set_model：**必须传模型对象**——[探针 probe11] 实测 `pi.setModel(provider, modelId)`
- *  两参形式返回 false 且是 no-op（早期实现因此从未真正切过模型，E2E 也只断言了自定义 ok）。
- *  正确做法：先把 provider+modelId 解析成 modelRegistry 里的模型对象再 setModel(obj)。 */
+/** set_model: **must pass a model object** — verified via probe11 that `pi.setModel(provider, modelId)`
+ *  returns false and is a no-op. Resolve provider+modelId to a modelRegistry object before calling setModel(obj). */
 export async function bridgeCmdSetModel(bridge: any, args: any) {
   const mr = bridge.ctx && bridge.ctx.modelRegistry;
   let target: any = null;
-  // 官方解析路径：modelRegistry.find(provider, modelId)（preset.ts:134）；
-  // find 不可用时回退 getAll() 线性查找。
+  // Official lookup: modelRegistry.find(provider, modelId) (preset.ts:134);
+  // fall back to linear scan over getAll() if find is unavailable.
   try {
     if (mr && typeof mr.find === "function") target = mr.find(String(args.provider), String(args.modelId));
   } catch {}
@@ -11025,54 +10960,54 @@ export async function bridgeCmdSetModel(bridge: any, args: any) {
       }
     } catch {}
   }
-  if (!target) throw new RemoteError("not_found", "找不到模型：" + args.provider + "/" + args.modelId + "（用 get_available_models 拿可用清单）");
-  // **必须 await**：pi.setModel 是异步的（preset.ts:136 `await pi.setModel(model)`）——
-  // 早期实现没 await，读到的是切换前的 ctx.model，且 model_select 事件还没发出来。
+  if (!target) throw new RemoteError("not_found", "Model not found: " + args.provider + "/" + args.modelId + " (use get_available_models for available models)");
+  // **Must await**: pi.setModel is async (preset.ts:136 `await pi.setModel(model)`) —
+  // without await, ctx.model still shows the previous model and model_select has not fired yet.
   const ok = await bridge.pi.setModel(target);
-  if (ok === false) throw new RemoteError("internal", "模型切换被拒绝（pi.setModel 返回 false）");
-  // 官方 set_model 返回完整 Model 对象（rpc-commands.md §set_model）
+  if (ok === false) throw new RemoteError("internal", "Model switch was rejected (pi.setModel returned false)");
+  // Official set_model returns the full Model object (rpc-commands.md §set_model)
   return { ok: true, switched: true, model: toModel(bridge.ctx ? bridge.ctx.model : null) };
 }
 
-/** pi 官方 RPC 的 prompt / steer / follow_up（rpc-commands.md §Prompting）：
- *  同一注入通道（pi.sendUserMessage），deliverAs 即官方 streamingBehavior。
- *  忙而未指定行为 = 官方错误语义（报错让调用方选 steer/followUp，不擅自默认）。 */
+/** Official pi RPC prompt / steer / follow_up (rpc-commands.md §Prompting):
+ *  shared injection channel (pi.sendUserMessage), where deliverAs is streamingBehavior.
+ *  Busy without a behavior follows official semantics (error so caller picks steer/followUp instead of guessing). */
 export async function bridgeCmdSendLike(bridge: any, kind: string, args: any) {
   const text = String((args && (args.message ?? args.text)) ?? "").trim();
-  // pi.sendUserMessage 的图片走 content 数组（[{type:"text"}, {type:"image",data,mimeType}]），没有 options.images
+  // pi.sendUserMessage takes images inside the content array ([{type:"text"}, {type:"image",data,mimeType}]), not options.images
   const images = normalizeImages(args && args.images);
-  // P3-2：纯图片可发送——正文为空但带图片时放行；无图无文仍按旧口径报错。
-  if (!text && !images.length) throw new RemoteError("bad_args", kind + " 需要 message");
+  // P3-2: allow image-only messages (empty text with images); still reject empty text without images.
+  if (!text && !images.length) throw new RemoteError("bad_args", kind + " requires message");
   let behavior = String((args && args.streamingBehavior) || "").trim();
   if (kind === "steer") behavior = "steer";
   if (kind === "follow_up") behavior = "followUp";
-  // 只有 prompt 能派发扩展命令（官方 rpc-commands.md §Prompting）；
-  // 且只有网页明确选中 get_commands 里的命令时才打开展开，普通以 / 开头的正文永远不展开。
+  // Only prompt may dispatch extension commands (rpc-commands.md §Prompting);
+  // enable expansion only when web explicitly picks a command from get_commands, never for arbitrary text starting with /.
   const expandPromptTemplates = kind === "prompt" && !!args && args.expandPromptTemplates === true;
   if (expandPromptTemplates) {
     const catalog = bridge.commandCatalog();
     if (catalog) {
       const name = text.replace(/^\//, "").split(/\s+/, 1)[0];
       if (!name || !catalog.some((c: any) => c && String(c.name) === name)) {
-        throw new RemoteError("not_found", "本机没有可执行的命令：" + text.split(/\s+/, 1)[0] + "（用 get_commands 刷新清单）");
+        throw new RemoteError("not_found", "No executable command on this host: " + text.split(/\s+/, 1)[0] + " (use get_commands to refresh the list)");
       }
     }
   }
   const idle = bridge.isIdleNow();
   if (!idle && behavior !== "steer" && behavior !== "followUp") {
-    throw new RemoteError("busy", "会话正忙：请指定 streamingBehavior（steer=当前回合后插入 / followUp=等结束后）");
+    throw new RemoteError("busy", "Session is busy: specify streamingBehavior (steer = insert after current turn / followUp = wait until finished)");
   }
   const cid = validCid(args && args.cid);
   const hasPending = bridge.remoteQueue.some((item) => item.status === "pending");
-  // 忙时远程 steer / follow_up 不再交给 pi 原生队列，而是进扩展自管缓冲：可编辑、可取消、可重放。
-  // expandPromptTemplates 是命令/模板派发，不进缓冲。
+  // Remote steer / follow_up while busy goes into the extension-managed buffer (editable, cancelable, replayable) instead of pi's native queue.
+  // expandPromptTemplates dispatches commands/templates and skips the buffer.
   if (!idle && !expandPromptTemplates && (behavior === "steer" || behavior === "followUp")) {
     const blocked = bridge.cannotPrompt();
     if (blocked) throw blocked;
     const item = bridge.enqueueRemoteMessage(behavior === "followUp" ? "follow_up" : "steer", text, images, cid);
     return { disposition: "queued", queueId: item.id, queue: bridge.remoteQueueSnapshot() };
   }
-  // 空闲但仍有未注入的远程待发：先按序放行，避免新 prompt 抢到它们前面。
+  // Idle with pending items: flush them in order first so the new prompt doesn't cut ahead.
   if (idle && hasPending) bridge.flushRemoteQueue("idle");
   let imagesBlocked = false;
   if (images && images.length > 0) {
@@ -11083,13 +11018,13 @@ export async function bridgeCmdSendLike(bridge: any, kind: string, args: any) {
     }
   }
   if (imagesBlocked) {
-    throw new RemoteError("bad_args", "已在设置中开启「禁止发送图片」");
+    throw new RemoteError("bad_args", "\"Disallow image sending\" is enabled in settings");
   }
   bridge.deliverText(text, behavior || "steer", images, cid, { expandPromptTemplates });
   return expandPromptTemplates ? { disposition: idle ? "started" : "queued", expanded: true } : { disposition: idle ? "started" : "queued" };
 }
 
-/** 中断前有没有待发。读不到就当没有，避免误发 queue_update / remote_message_failed。 */
+/** Whether there are pending messages before abort. Return null if unreadable to avoid spurious queue_update / remote_message_failed frames. */
 export function bridgePendingMessagesNow(bridge: any): boolean | null {
   try {
     const fn = bridge.ctx && bridge.ctx.hasPendingMessages;
@@ -11100,7 +11035,7 @@ export function bridgePendingMessagesNow(bridge: any): boolean | null {
   }
 }
 
-/** 终端输入框。没有 UI，或读不到字符串正文时返回 null，调用方不得 setEditorText。 */
+/** Terminal editor text API. Return null when there is no UI or text cannot be read as a string; callers must not call setEditorText. */
 export function bridgeEditorTextApi(bridge: any): { get: () => string | null; set: (text: string) => void } | null {
   const ctx = bridge.ctx;
   if (!ctx) return null;
@@ -11125,13 +11060,13 @@ export function bridgeEditorTextApi(bridge: any): { get: () => string | null; se
   };
 }
 
-/** pi TUI restoreQueuedMessagesToEditor：排队在前、原输入在后，整段 trim 为空则丢掉，中间空一行。 */
+/** Matches pi TUI restoreQueuedMessagesToEditor: queued text first, existing draft after, dropping blank segments, separated by a blank line. */
 export function bridgeTuiJoinedQueue(bridge: any, queued: string[], currentText: string): string {
   const queuedText = queued.join("\n\n");
   return [queuedText, currentText].filter((t) => t.trim()).join("\n\n");
 }
 
-/** abort 会改待发和输入框，先留下队列副本和中断前的草稿。 */
+/** Snapshot queue copy and pre-abort editor draft because abort mutates both. */
 export function bridgeCaptureAbortQueue(bridge: any): { pending: boolean | null; queued: string[]; beforeText: string | null; editor: { get: () => string | null; set: (text: string) => void } | null } {
   const editor = bridge.editorTextApi();
   return {
@@ -11142,7 +11077,7 @@ export function bridgeCaptureAbortQueue(bridge: any): { pending: boolean | null;
   };
 }
 
-/** 队列副本每一条都要独占一条待确认的远程送达。对不上就整批放弃。 */
+/** Each queued entry must map uniquely to one pending remote delivery; abort the whole batch if any fails to match. */
 export function bridgeMatchQueueDeliveries(bridge: any, queued: string[]): any[] | null {
   const used = new Set<any>();
   const hits: any[] = [];
@@ -11157,11 +11092,11 @@ export function bridgeMatchQueueDeliveries(bridge: any, queued: string[]): any[]
 }
 
 /**
- * 网页停止后，TUI 把 steer/followUp 拼进终端输入框并清掉待发。
- * 仅当中断前有待发、返回后没有，且副本全能对上远程送达、输入框等于这份拼接时：
- * 把输入框恢复成中断前的草稿，这些送达记为已停止，再清空扩展队列镜像。
- * 副本是完整正文：输入框里是全文时不能拿发给网页的前 8000 字去对。
- * 中断后仍有待发、没有 UI、或对不上输入框时不改输入框。没有待发时不发队列或失败帧。
+ * After remote stop, TUI appends queued steer/followUp items into the terminal input box and clears pending messages.
+ * Only when pending transitioned from true to false, every copy matches a remote delivery, and editor text equals the joined output:
+ * restore the editor to its pre-abort draft, mark those deliveries stopped, and clear the queue mirror.
+ * Copies hold full text (never compare against the 8000-char preview sent to web clients).
+ * Leave the editor untouched if messages remain pending, there is no UI, or text doesn't match.
  */
 export function bridgeHandBackAbortedQueue(bridge: any, snap: { pending: boolean | null; queued: string[]; beforeText: string | null; editor: { get: () => string | null; set: (text: string) => void } | null }): void {
   try {
@@ -11176,29 +11111,29 @@ export function bridgeHandBackAbortedQueue(bridge: any, snap: { pending: boolean
     editor.set(snap.beforeText);
     for (const hit of hits) {
       bridge.dropDeliveryEntry(hit);
-      bridge.failRemote(hit.text, "已停止，这条排队消息没有送进会话", hit.room, hit.cid, "aborted");
+      bridge.failRemote(hit.text, "Stopped; this queued message was not delivered to the session", hit.room, hit.cid, "aborted");
     }
     bridge.steeringQueue.length = 0;
     bridge.followUpQueue.length = 0;
     bridge.publishQueue();
   } catch (e: any) {
-    log("交回远程排队失败:", e?.message);
+    log("Failed to hand back aborted remote queue:", e?.message);
   }
 }
 
-/** pi 官方 RPC abort（rpc-commands.md §abort）：abort 并等会话空闲。
- *  abort 不进串行队列（IMMEDIATE_COMMANDS）：排在被中断的命令后面就永远中断不了。
- *  等待有 10s 上限（relay 给 abort 的超时是 20s）。
- *  TUI 的 abort 会把待发拼进输入框；远程排队要在 abort 返回后交回。 */
+/** Official pi RPC abort (rpc-commands.md §abort): abort and wait until idle.
+ *  Runs outside the serial command queue (IMMEDIATE_COMMANDS) so it can interrupt a blocked command.
+ *  Wait is capped at 10s (relay gives abort a 20s timeout).
+ *  TUI abort restores queued items into the editor; remote queued items must be handed back after abort returns. */
 export async function bridgeCmdAbort(bridge: any) {
-  if (!bridge.ctx || typeof bridge.ctx.abort !== "function") throw new RemoteError("unsupported", "当前上下文不支持 abort");
+  if (!bridge.ctx || typeof bridge.ctx.abort !== "function") throw new RemoteError("unsupported", "abort is not supported in the current context");
   bridge.noteTurnStopped("remote");
   const snap = bridge.captureAbortQueue();
   const r = bridge.ctx.abort();
   if (r && typeof r.then === "function") await r;
   bridge.handBackAbortedQueue(snap);
-  // 用户按了停止：待发缓冲不再自动注入，否则 agent_settled 会立刻把它们又送进去。
-  bridge.failAllPendingRemoteQueue("已停止，待发消息没有送进会话", "aborted");
+  // User hit stop: cancel pending buffer so agent_settled doesn't immediately inject them.
+  bridge.failAllPendingRemoteQueue("Stopped; pending message was not delivered to the session", "aborted");
   const t0 = Date.now();
   while (Date.now() - t0 < 10000) {
     let idle = true;
@@ -11210,49 +11145,48 @@ export async function bridgeCmdAbort(bridge: any) {
 }
 
 // ================ [source: extension/src/bridge-commands.ts] ================
-/* ---------- 远程命令：只读命令立即执行，其余串行；超时以 relay 下发的 timeoutMs 为准 ---------- */
+/* ---------- Remote commands: read-only run immediately, others serialize; timeout follows relay timeoutMs ---------- */
 export function bridgeRunCommand(bridge: any, msg: any) {
   const id = msg.id;
   const room = msg.room ? String(msg.room) : bridge.roomId;
   const command = String(msg.command || "");
   const args = msg.args && typeof msg.args === "object" ? msg.args : {};
-  // 会话切换窗口内发往旧房间的命令：在新会话上执行会改错对象
+  // Command sent to an old room during a session switch window: running it on the new session would mutate the wrong target
   if (msg.room && bridge.roomId && String(msg.room) !== bridge.roomId) {
-    bridge.sendResult(room, id, false, null, "目标会话已切换（当前会话 " + bridge.roomId + "），命令未执行", "session_switched");
+    bridge.sendResult(room, id, false, null, "Target session changed (current session: " + bridge.roomId + "); command was not executed", "session_switched");
     return;
   }
-  // 比 relay 的 waiter 早 1.5s 收尾：本机先报"超时"，viewer 拿到的是明确原因而不是 relay 的笼统超时
+  // Finish 1.5s before relay's waiter so the host reports a clear timeout reason instead of a generic relay timeout
   const budget = Number(msg.timeoutMs) > 0 ? Math.max(1000, Number(msg.timeoutMs) - 1500) : 60000;
   const deadline = Date.now() + budget;
-  // 返回两个 Promise：reply 是「回包时机」（带超时竞速，viewer 按它拿结果）；
-  // settled 是「底层命令真正结束」（executeCommand 本体 settle，超时不算结束）。
-  // 两者必须分开：远程 bash 自身硬顶 120s、通道预算只有约 58.5s，超时回包时命令本体还在跑，
-  // 串行队列若按 reply 放行，后续写命令会和它交错执行（副作用层面的串行被击穿）。
+  // Return two promises: reply races with timeout (for viewer result);
+  // settled resolves when the underlying executeCommand truly finishes (timeout does not end execution).
+  // They must stay separate: remote bash caps at 120s while the channel budget is ~58.5s, so advancing the serial queue
+  // on reply would interleave subsequent write commands with a still-running command.
   const run = (queued: boolean): { reply: Promise<any>; settled: Promise<any> } => {
     const left = deadline - Date.now();
-    // 未执行就出局的分支：reply 照常拒绝（回包口径不变），settled 吞掉拒绝——
-    // 它只供队列判放行，绝不能把上一条的错误传染给下一条命令
+    // Never-executed branch: reply rejects normally; settled swallows rejection so one error never poisons the next queued command
     const rejectBoth = (e: RemoteError) => {
       const r = Promise.reject(e);
       return { reply: r, settled: r.then(() => undefined, () => undefined) };
     };
     if (left <= 0) {
-      return rejectBoth(new RemoteError("queue_timeout", "排队超时：前面的命令占用太久，" + command + " 未执行"));
+      return rejectBoth(new RemoteError("queue_timeout", "Queue timed out: earlier commands took too long, so " + command + " was not executed"));
     }
-    // 入队时还在原会话，轮到它执行时可能已经切走：在新会话上执行会改错对象，结果还回给旧房间的观众
+    // Session may have switched while waiting in queue: running on the new session mutates the wrong target and replies to the old room
     if (msg.room && bridge.roomId && String(msg.room) !== bridge.roomId) {
-      return rejectBoth(new RemoteError("session_switched", "目标会话已切换（当前会话 " + bridge.roomId + "），命令未执行"));
+      return rejectBoth(new RemoteError("session_switched", "Target session changed (current session: " + bridge.roomId + "); command was not executed"));
     }
     const exec = Promise.resolve().then(() => bridge.executeCommand(command, args));
     const reply = bridge.withTimeout(exec, left, command);
     if (queued) {
       reply.catch((e: any) => {
         if (remoteErrorCode(e) === "timeout") {
-          log("命令", command, "回包已超时，但本体仍在后台执行；串行队列等它真正结束才放行下一条");
+          log("Command", command, "timed out on reply, but is still running; serial queue waits for completion before running the next command");
         }
       });
     }
-    // 队列只借它判「能不能放行下一条」，结果本身已由 reply 处理：两个方向都吞掉，防未处理拒绝
+    // Used solely by the queue to decide when to advance; reply handles the outcome, so swallow both directions
     const settled = exec.then(() => undefined, () => undefined);
     return { reply, settled };
   };
@@ -11261,7 +11195,7 @@ export function bridgeRunCommand(bridge: any, msg: any) {
   else {
     const chained = bridge.cmdQueue.then(() => run(true));
     p = chained.then((x) => x.reply);
-    // 队列推进看 settled（本体结束），不看 reply（回包时机）；run 本身抛错时队列照常往下走
+    // Advance queue on settled (actual completion), not reply (timeout); advance even if run itself throws
     bridge.cmdQueue = chained.then((x) => x.settled, () => undefined);
   }
   p.then(
@@ -11273,40 +11207,40 @@ export function bridgeRunCommand(bridge: any, msg: any) {
 export function bridgeSendResult(bridge: any, room: any, id: any, ok: boolean, data: any, error?: string, code?: string) {
   const frame = ok
     ? { type: "command_result", room, id, ok: true, data: data === undefined ? null : data }
-    : { type: "command_result", room, id, ok: false, error: error || "执行失败", code: code || "internal" };
-  // 诊断环接入命令失败点：带协议码，get_host_diag 能直接看到最近失败原因
+    : { type: "command_result", room, id, ok: false, error: error || "Execution failed", code: code || "internal" };
+  // Record command failures in the diagnostics ring with protocol code for get_host_diag
   if (!ok) recordDiagError(frame.error, frame.code);
-  // 失败回包同样是关键帧：背压时丢掉它，viewer 只能干等超时
+  // Failure replies are essential too: dropping them under backpressure leaves the viewer waiting until timeout
   bridge.send(frame, { essential: true });
 }
 
-/** Promise 超时兜底：单条命令卡死不能拖死整条命令通道（定时器随结果清掉，不留悬挂句柄） */
+/** Promise timeout guard so a single stuck command cannot stall the command channel (timer cleared on settle). */
 export function bridgeWithTimeout<T>(bridge: any, p: Promise<T>, ms: number, what: string): Promise<T> {
   let timer: any = null;
   return Promise.race([
     p,
     new Promise<T>((_r, rej) => {
-      timer = setTimeout(() => rej(new RemoteError("timeout", what + " 超时（" + Math.round(ms / 1000) + "s）")), ms);
+      timer = setTimeout(() => rej(new RemoteError("timeout", what + " timed out (" + Math.round(ms / 1000) + "s)")), ms);
     }),
   ]).finally(() => clearTimeout(timer));
 }
 
 /**
- * TUI 通知区展示远程消息（ctx.ui.notify）。pi 的 TUI 会把 steer 入队的消息
- * 临时显示在输入框区域、用户一打字就被覆盖——通知区是独立常驻区域，不受影响。
- * 无 UI 的模式（RPC/print）自动跳过。
+ * Show remote messages in the TUI notification area (ctx.ui.notify). pi's TUI briefly shows steered messages
+ * in the input area where typing overwrites them — the notification area is persistent and unaffected.
+ * Automatically skipped in headless modes (RPC/print).
  */
-/** ================= 远程命令执行器（pi 能力接口） ================= */
-/** 命令面与 pi 官方 RPC（docs/rpc-commands.md，共 33 个命令）对齐：
- *  - 旧名经 RPC_ALIAS 解析成官方名（get_models→get_available_models 等）
- *  - pi 有进程内接口的逐个直连；没有的（RPC_UNSUPPORTED）明确报错，不自作聪明实现
- *  - 另有 8 个扩展自有命令（pi 的 RPC 面没有、但扩展面有真实接口）：
+/** ================= Remote command executor (pi capability interface) ================= */
+/** Aligns with official pi RPC (docs/rpc-commands.md, 33 commands total):
+ *  - Legacy aliases resolve via RPC_ALIAS to official names (get_models -> get_available_models, etc.)
+ *  - Commands with in-process pi APIs call directly; unsupported ones (RPC_UNSUPPORTED) fail explicitly
+ *  - Plus 8 extension-owned commands (absent from pi RPC, backed by real extension APIs):
  *    get_settings / settings_set / get_active_tools / set_active_tools / get_context_usage /
  *    regenerate / list_sessions / navigate_tree
- *    （settings_set 是白名单文件写，运行中进程不热更新：见 DOC/76-settings-write-bridge.md） */
+ *    (settings_set is an allowlisted file write with no hot-reload; see DOC/76-settings-write-bridge.md) */
 export async function bridgeExecuteCommand(bridge: any, command: string, args: any): Promise<any> {
   const name = RPC_ALIAS[command] || command;
-  if (RPC_UNSUPPORTED[name]) throw new RemoteError("unsupported", "本模式不支持 " + name + "：" + RPC_UNSUPPORTED[name]);
+  if (RPC_UNSUPPORTED[name]) throw new RemoteError("unsupported", name + " is not supported in this mode: " + RPC_UNSUPPORTED[name]);
   switch (name) {
     case "get_state": return bridge.cmdGetState();
     case "get_messages": return bridge.cmdGetMessages(args);
@@ -11314,7 +11248,7 @@ export async function bridgeExecuteCommand(bridge: any, command: string, args: a
     case "get_all_tools": return bridge.cmdGetAllTools();
     case "get_available_models": return bridge.cmdGetModels();
     case "set_model":
-      if (!args.provider || !args.modelId) throw new RemoteError("bad_args", "set_model 需要 provider 和 modelId");
+      if (!args.provider || !args.modelId) throw new RemoteError("bad_args", "set_model requires provider and modelId");
       return await bridge.cmdSetModel(args);
     case "get_available_thinking_levels":
       return { levels: availableThinkingLevels(bridge.ctx ? bridge.ctx.model : null) };
@@ -11327,13 +11261,13 @@ export async function bridgeExecuteCommand(bridge: any, command: string, args: a
     case "delete_provider_model": return await bridge.cmdDeleteProviderModel(args);
     case "fetch_provider_models": return await bridge.cmdFetchProviderModels(args);
     case "set_thinking_level":
-      if (!args.level) throw new RemoteError("bad_args", "set_thinking_level 需要 level");
+      if (!args.level) throw new RemoteError("bad_args", "set_thinking_level requires level");
       await bridge.pi.setThinkingLevel(args.level);
       return { ok: true, level: bridge.pi.getThinkingLevel ? bridge.pi.getThinkingLevel() : args.level };
     case "set_session_name":
-      if (args.name === undefined || args.name === null || args.name === "") throw new RemoteError("bad_args", "set_session_name 需要 name");
+      if (args.name === undefined || args.name === null || args.name === "") throw new RemoteError("bad_args", "set_session_name requires name");
       await bridge.pi.setSessionName(String(args.name));
-      // label 来自 sessionName，relay 只在 room_register 时更新：不重发 room_list 会一直显示旧名
+      // label derives from sessionName and relay only updates it on room_register; re-send so room_list updates
       bridge.sessionName = String(args.name);
       bridge.nameDirty = true;
       if (bridge.roomId) bridge.send({ type: "room_register", room: bridge.roomPayload() });
@@ -11346,7 +11280,7 @@ export async function bridgeExecuteCommand(bridge: any, command: string, args: a
     case "get_active_tools":
       return { tools: bridge.pi.getActiveTools ? bridge.pi.getActiveTools() : [] };
     case "set_active_tools":
-      if (!Array.isArray(args.tools)) throw new RemoteError("bad_args", "set_active_tools 需要 tools 数组");
+      if (!Array.isArray(args.tools)) throw new RemoteError("bad_args", "set_active_tools requires a tools array");
       await bridge.pi.setActiveTools(args.tools);
       return { ok: true, tools: bridge.pi.getActiveTools ? bridge.pi.getActiveTools() : [] };
     case "get_mcp_servers": return bridge.cmdGetMcpServers();
@@ -11375,12 +11309,12 @@ export async function bridgeExecuteCommand(bridge: any, command: string, args: a
     case "abort_bash": return bridge.cmdAbortBash();
     case "compact": return bridge.cmdCompact(args);
     case "regenerate":
-      // 忙时拒绝：否则会以 steer 追加，真实再烧一次模型调用（连点防护）
-      if (!bridge.isIdleNow()) throw new RemoteError("busy", "会话正忙（模型还在跑），请等当前回合结束再重新生成");
+      // Reject while busy to prevent double-clicking from appending a steer and spending another model call
+      if (!bridge.isIdleNow()) throw new RemoteError("busy", "Session is busy (model is still running). Wait for the current turn to finish before regenerating.");
       return bridge.cmdRegenerate(args);
     case "bash": return bridge.cmdBash(args);
     case "delete_session": return bridge.cmdDeleteSession(args);
-    // 未载入会话的文件级操作：目标由 sessionPath 指定，不要求活动房间
+    // File-level operations on unloaded sessions: target specified by sessionPath, no active room required
     case "rename_session_file": return bridge.cmdRenameSessionFile(args);
     case "export_session_file": return await bridge.cmdExportSessionFile(args);
     case "fork_session_file": return await bridge.cmdForkSessionFile(args);
@@ -11413,7 +11347,7 @@ export async function bridgeExecuteCommand(bridge: any, command: string, args: a
     case "shell_resize": return bridge.cmdShellResize(args);
     case "shell_close": return bridge.cmdShellClose(args);
     default:
-      throw new RemoteError("unknown_command", "未知命令：" + name + "（可用命令见 readyUI/data-interface.md）");
+      throw new RemoteError("unknown_command", "Unknown command: " + name + " (see readyUI/data-interface.md for available commands)");
   }
 }
 
@@ -11422,7 +11356,7 @@ export function bridgeCmdGetState(bridge: any) {
   const model = bridge.ctx ? bridge.ctx.model : null;
   const thinking = bridge.pi && typeof bridge.pi.getThinkingLevel === "function" ? bridge.pi.getThinkingLevel() : null;
   const idle = bridge.ctx && typeof bridge.ctx.isIdle === "function" ? bridge.ctx.isIdle() : !bridge.busy;
-  // messageCount / pendingMessageCount：官方 get_state 字段（rpc-commands.md §get_state）
+  // messageCount / pendingMessageCount: official get_state fields (rpc-commands.md §get_state)
   let messageCount: number | null = null;
   try {
     if (sm && typeof sm.getBranch === "function") messageCount = extractMessages(sm.getBranch() || []).length;
@@ -11437,10 +11371,10 @@ export function bridgeCmdGetState(bridge: any) {
     entryCount: sm && typeof sm.getEntryCount === "function" ? sm.getEntryCount() : null,
     sessionFile: sm && typeof sm.getSessionFile === "function" ? sm.getSessionFile() : null,
     cwd: sm && typeof sm.getCwd === "function" ? sm.getCwd() : bridge.cwd,
-    // 官方 Model 对象（+ modelId 别名）；扩展侧另留 busy/online/isIdle
+    // Official Model object (+ modelId alias); extension adds busy/online/isIdle
     model: toModel(model),
     thinkingLevel: thinking,
-    // —— 官方 get_state 字段（rpc-commands.md §get_state）：运行形态 + 队列/压缩开关 ——
+    // -- Official get_state fields (rpc-commands.md §get_state): runtime mode + queue/compaction toggles --
     mode: bridge.ctx && bridge.ctx.mode ? bridge.ctx.mode : null,
     hasUI: !!(bridge.ctx && bridge.ctx.hasUI),
     projectTrusted: bridge.ctx && typeof bridge.ctx.isProjectTrusted === "function" ? !!bridge.ctx.isProjectTrusted() : null,
@@ -11457,8 +11391,8 @@ export function bridgeCmdGetState(bridge: any) {
   };
 }
 
-/** 读一个设置项（点号路径）；pi.getSettings() 未物化该键时用文档默认值兜底
- *  （rpc-commands.md：steering/followUp 默认 one-at-a-time；settings.md：自动压缩默认开）。 */
+/** Read a dotted setting path; fall back to documented defaults when pi.getSettings() hasn't materialized the key
+ *  (rpc-commands.md: steering/followUp default to one-at-a-time; settings.md: auto-compaction defaults to enabled). */
 export function bridge_SettingOr(bridge: any, path: string, dflt: any): any {
   try {
     const s: any = bridge.pi && typeof bridge.pi.getSettings === "function" ? bridge.pi.getSettings() || {} : {};
@@ -11469,12 +11403,12 @@ export function bridge_SettingOr(bridge: any, path: string, dflt: any): any {
   }
 }
 
-/** 手动压缩。ctx.compact 是 fire-and-forget（返回 void），结果只经 onComplete/onError 回调给出；
- *  官方参数名是 customInstructions（旧名 instructions 兼容）。
- *  压缩只在分支末尾追加 compaction 条目，镜像补一条 compactionSummary 即可（compaction_end 也会触发同步）。 */
+/** Manual compaction. ctx.compact is fire-and-forget (returns void) and reports via onComplete/onError callbacks;
+ *  official parameter name is customInstructions (legacy instructions alias kept).
+ *  Compaction only appends a compaction entry at the branch tail; syncing adds a compactionSummary (compaction_end also triggers sync). */
 export async function bridgeCmdCompact(bridge: any, args: any) {
-  if (!bridge.isIdleNow()) throw new RemoteError("busy", "会话正忙（模型还在跑），压缩易失败，请等它闲了再试");
-  if (!bridge.ctx || typeof bridge.ctx.compact !== "function") throw new RemoteError("unsupported", "当前上下文不支持 compact");
+  if (!bridge.isIdleNow()) throw new RemoteError("busy", "Session is busy (model is still running); compaction may fail. Wait until it is idle and try again.");
+  if (!bridge.ctx || typeof bridge.ctx.compact !== "function") throw new RemoteError("unsupported", "compact is not supported in the current context");
   const ci = args.customInstructions ?? args.instructions;
   const res: any = await new Promise((resolve, reject) => {
     try {
@@ -11489,7 +11423,7 @@ export async function bridgeCmdCompact(bridge: any, args: any) {
     }
   });
   bridge.requestSync("compact");
-  // 官方 compact 结果：{summary, firstKeptEntryId, tokensBefore, estimatedTokensAfter?, details?}
+  // Official compact result: {summary, firstKeptEntryId, tokensBefore, estimatedTokensAfter?, details?}
   return res && typeof res === "object" ? { ok: true, ...res } : { ok: true };
 }
 
@@ -11502,18 +11436,18 @@ export function bridgeCmdGetMessages(bridge: any, args?: any) {
   return { messages: list.map((m: any) => shrinkDeep(m)), total: all.length, truncated: list.length < all.length, busy: bridge.busy };
 }
 
-/** 条目原始流水。可带 since（官方游标）与 limit（只取末尾 N 条）；图片照例降级——
- *  一张原图 base64 就能让整包超过单帧上限 */
+/** Raw entry stream. Supports since (official cursor) and limit (tail N items); images are degraded as usual
+ *  because a single raw base64 image can blow the frame limit. */
 export function bridgeCmdGetEntries(bridge: any, args: any) {
   const sm = bridge.ctx && bridge.ctx.sessionManager;
   const leafId = sm && typeof sm.getLeafId === "function" ? bridge.safeRead(() => sm.getLeafId(), null) : null;
   if (!sm || typeof sm.getEntries !== "function") return { entries: [], leafId };
   const all = sm.getEntries() || [];
   let list = all;
-  // 官方游标语义（rpc-commands.md §get_entries）：since 命中只返回其后条目，未命中报错
+  // Official cursor semantics (rpc-commands.md §get_entries): return entries after since; error if not found
   if (args && args.since) {
     const i = all.findIndex((e: any) => e && e.id === String(args.since));
-    if (i < 0) throw new RemoteError("bad_args", "since 不是有效的 entry id（先全量 get_entries 或用 get_tree 的节点 id）");
+    if (i < 0) throw new RemoteError("bad_args", "since is not a valid entry id (run a full get_entries first or use a node id from get_tree)");
     list = all.slice(i + 1);
   }
   const limit = Number(args && args.limit) > 0 ? Math.floor(Number(args.limit)) : 0;
@@ -11601,9 +11535,9 @@ function readThinkingSettings(bridge: any): { defaultThinkingLevel?: string; mod
 }
 
 export function bridgeCmdGetModels(bridge: any) {
-  // 官方入口：ctx.modelRegistry（extensions.md：model runtime 由 host 拥有）。
-  // 方法名以实测为准（probe7）：modelRegistry 上没有 getAvailableModels，可用的是 getAll/getAvailable。
-  // 顺序对齐 RPC get_available_models 的语义：先 getAll 全量，再 getAvailable；都不可用才回退读 models.json。
+  // Official entry point: ctx.modelRegistry (extensions.md: model runtime is owned by host).
+  // Verified via probe7: modelRegistry exposes getAll/getAvailable rather than getAvailableModels.
+  // Match RPC get_available_models semantics: try getAll first, then getAvailable; fall back to reading models.json.
   const defaultModel = bridge._defaultModelSetting();
   const thinkingPrefs = readThinkingSettings(bridge);
   const mr = bridge.ctx && bridge.ctx.modelRegistry;
@@ -11616,8 +11550,8 @@ export function bridgeCmdGetModels(bridge: any) {
             ...(defaultModel ? { defaultModel } : {}),
             ...thinkingPrefs,
             models: list.map(toModel),
-          // available = 认证可用（getAvailable）——告诉前端哪些真能切（[探针 probe12]：
-          // setModel 对未认证模型返回 false，pi 自己的 /model 也不会列出来）
+          // available = authenticated models (getAvailable) — tells the frontend which models can actually be switched
+          // (probe12: setModel returns false for unauthenticated models and pi's /model hides them too)
           available: (() => {
             try {
               if (mr && typeof mr.getAvailable === "function") {
@@ -11658,9 +11592,9 @@ export function bridgeCmdGetModels(bridge: any) {
   }
 }
 
-/** pi 官方工具注册表（pi.getAllTools）。[探针 probe10] 实测每项字段：
- *  {name, description, parameters(JSON Schema), promptGuidelines[], exposure, sourceInfo}。
- *  只读直出（parameters 原样给，前端可渲染参数表单）；不掺内部字段。 */
+/** Official pi tool registry (pi.getAllTools). probe10 verified each item has:
+ *  {name, description, parameters(JSON Schema), promptGuidelines[], exposure, sourceInfo}.
+ *  Exposed read-only verbatim (parameters passed through for UI form rendering) without internal fields. */
 export function bridgeCmdGetAllTools(bridge: any) {
   if (!bridge.pi || typeof bridge.pi.getAllTools !== "function") return { tools: [] };
   try {
@@ -11680,11 +11614,11 @@ export function bridgeCmdGetAllTools(bridge: any) {
   }
 }
 
-/** 各 provider 认证状态（modelRegistry 官方方法族，[探针 probe10] 实证存在）。
- *  **红线**：只回状态——绝不经 getApiKeyAndHeaders / getApiKeyForProvider 碰密钥。 */
-/** 终端 footer `cwd (branch)` 的 branch 半边（[源码] footer 的 Gh.resolveGitBranchSync 同源算法）：
- *  读 .git/HEAD：`ref: refs/heads/X` → X；短 SHA/detached → detached:true；无 repo → branch:null。
- *  不 spawn git（git 没装也能显示）；cwd 本级读不到时逐级上找（pi 只读本级，上找是扩展增强）。 */
+/** Provider authentication status (official modelRegistry API, verified in probe10).
+ *  **Red line**: status only — never touch secrets via getApiKeyAndHeaders / getApiKeyForProvider. */
+/** Branch half of terminal footer `cwd (branch)` (same algorithm as footer's Gh.resolveGitBranchSync):
+ *  read .git/HEAD: `ref: refs/heads/X` -> X; short SHA/detached -> detached:true; no repo -> branch:null.
+ *  Does not spawn git (works without git installed); walks upward if cwd itself has no .git (extension enhancement). */
 export function bridgeCmdGetGitBranch(bridge: any) {
   const out: any = { branch: null, repoRoot: null, detached: false };
   try {
@@ -11707,21 +11641,21 @@ export function bridgeCmdGetGitBranch(bridge: any) {
   }
 }
 
-/** 模型实际所见（ctx.sessionManager.buildSessionProjection）：compaction 边界、
- *  context_edit 应用后、分支相对口径下的 messages + entry↔message 映射。
- *  get_entries 是原始流水，本命令是"模型此刻看到的上下文"权威视图。
- *  大会话保护：entries/messages 各截尾 2000 条 + truncated 标记。 */
+/** What the model actually sees (ctx.sessionManager.buildSessionProjection): messages + entry<->message map
+ *  respecting compaction boundaries, context_edit operations, and active branch.
+ *  get_entries is the raw log; this command is the authoritative view of current model context.
+ *  Large-session guard: keep the tail 2000 entries/messages + truncated flag. */
 export function bridgeCmdGetProjection(bridge: any) {
   const sm = bridge.ctx && bridge.ctx.sessionManager;
   if (!sm || typeof sm.buildSessionProjection !== "function") {
-    return { supported: false, entries: [], messages: [], error: "本机 pi 的 SessionManager 没有 buildSessionProjection" };
+    return { supported: false, entries: [], messages: [], error: "Local pi SessionManager does not have buildSessionProjection" };
   }
   try {
     const proj: any = sm.buildSessionProjection() || {};
     const entries = Array.isArray(proj.entries) ? proj.entries : [];
     const messages = Array.isArray(proj.messages) ? proj.messages : [];
-    // 投影消息可能是 context_edit 改写/合成的：只有 content 与 sourceEntry 原始 content 是同一引用时，
-    // 它的 blockIndex 才等于 get_image 的下标。其余情况只给 sourceEntry 补地址，不碰投影消息。
+    // Projected messages may be rewritten/synthesized by context_edit: blockIndex matches get_image only when
+    // content is the exact same reference as sourceEntry's raw content. Otherwise annotate sourceEntry only.
     const annotated = entries.map((pe: any) => {
       const sourceEntry = pe && pe.sourceEntry;
       const sourceMessages = Array.isArray(pe && pe.messages) ? pe.messages : [];
@@ -11734,7 +11668,7 @@ export function bridgeCmdGetProjection(bridge: any) {
       if (source === sourceEntry && addressedMessages.every((m: any, i: number) => m === sourceMessages[i])) return pe;
       return { ...pe, sourceEntry: source, messages: addressedMessages };
     });
-    // proj.messages 是 entries 的 flatMap；按原消息引用把地址字段带到扁平列表，保持与 pi 同一顺序。
+    // proj.messages is the flatMap of entries; propagate addressed objects by original reference to preserve pi's order.
     const byMessage = new WeakMap<object, any>();
     for (let i = 0; i < annotated.length; i++) {
       const before = Array.isArray(entries[i] && entries[i].messages) ? entries[i].messages : [];
@@ -11773,8 +11707,8 @@ export function bridgeCmdGetProviderAuth(bridge: any) {
     const row: any = { id, registered: registered.has(id), models: 0 };
     for (const m of all) if (m && String(m.provider) === id) row.models++;
     try { if (typeof mr.getProviderDisplayName === "function") row.displayName = mr.getProviderDisplayName(id); } catch {}
-    // [探针 probe12]：getProviderAuthStatus(provider) 才是权威（{configured, source}）；
-    // hasConfiguredAuth(providerId) 语义不可靠（stepfun 已认证却返 false），弃用。
+    // probe12: getProviderAuthStatus(provider) is authoritative ({configured, source});
+    // hasConfiguredAuth(providerId) is unreliable (returned false for authenticated stepfun), so do not use it.
     try { if (typeof mr.getProviderAuthStatus === "function") { const st = mr.getProviderAuthStatus(id); if (st && typeof st === "object") { row.status = st; row.configured = !!st.configured; row.authSource = st.source ?? null; } } } catch {}
     try { if (typeof mr.isUsingOAuth === "function") row.usingOAuth = !!mr.isUsingOAuth(id); } catch {}
     try { if (typeof mr.isUsingSubscription === "function") row.usingSubscription = !!mr.isUsingSubscription(id); } catch {}
@@ -11844,8 +11778,8 @@ export async function bridgeCmdDeleteProviderModel(bridge: any, args: any) {
   return { ...res, ...live, config: modelsReadConfig() };
 }
 
-/** MCP 服务器清单（运行时 pi.getMcpServers + mcp.json 安全合并）。
- *  **白名单投影**：绝不返回 env 值、headers 值或 URL 中的敏感 query/凭据。 */
+/** MCP server list (safe merge of runtime pi.getMcpServers + mcp.json).
+ *  **Allowlist projection**: never returns env values, header values, or sensitive URL query/credentials. */
 export function bridgeCmdGetMcpServers(bridge: any) {
   let configList: any[] = [];
   try { configList = mcpReadConfigList(); } catch {}
@@ -11893,24 +11827,23 @@ export function bridgeCmdGetMcpServers(bridge: any) {
 export function bridgeCmdUpsertMcpServer(bridge: any, args: any) {
   const res = upsertMcpServerConfig(args);
   log("upsert_mcp_server:", res.name);
-  return { ...res, restartRequired: true, reloadHint: "新会话或重载 pi 后连接生效" };
+  return { ...res, restartRequired: true, reloadHint: "Connection takes effect in a new session or after reloading pi" };
 }
 
 export function bridgeCmdToggleMcpServer(bridge: any, args: any) {
   const res = toggleMcpServerConfig(args);
   log("toggle_mcp_server:", res.name, "enabled=", res.enabled);
-  return { ...res, restartRequired: true, reloadHint: "新会话或重载 pi 后连接状态更新" };
+  return { ...res, restartRequired: true, reloadHint: "Connection status updates in a new session or after reloading pi" };
 }
 
 export function bridgeCmdDeleteMcpServer(bridge: any, args: any) {
   const res = deleteMcpServerConfig(args);
   log("delete_mcp_server:", res.name, "deleted=", res.deleted);
-  return { ...res, restartRequired: true, reloadHint: "新会话或重载 pi 后断开移除" };
+  return { ...res, restartRequired: true, reloadHint: "Disconnect and removal take effect in a new session or after reloading pi" };
 }
 
-/** 当前生效的系统提示词（ctx.getSystemPrompt，[探针 probe10] 事件 ctx 可用）。
- *  32KB 截断 + truncated 标记；getSystemPromptOptions 仅在部分 ctx 上存在（[探针] 事件 ctx 
- *  上不是函数）——存在才回 options 字段。 */
+/** Active system prompt (ctx.getSystemPrompt, available on event ctx per probe10).
+ *  Truncated at 32 KB + truncated flag; getSystemPromptOptions exists only on some ctx instances. */
 export function bridgeCmdGetSystemPrompt(bridge: any) {
   if (!bridge.ctx || typeof bridge.ctx.getSystemPrompt !== "function") return { prompt: null, supported: false };
   try {
@@ -11926,10 +11859,9 @@ export function bridgeCmdGetSystemPrompt(bridge: any) {
   }
 }
 
-/** 单条目全字段（sm.getEntry / byId）——快照触及 12MB 预算被截断后，前端按 id 补洞用。 */
-/** 读扩展注册的 CLI flag（pi.getFlag(name)）。[探针 probe11]：只有 registerFlag
- *  注册的 flag 有值；未注册的名字（含 pi 内置 CLI flag）一律 undefined——因此本命令
- *  只能按前端已知的扩展 flag 名查询，没有"列全部 flag"的接口。 */
+/** Full fields for a single entry (sm.getEntry / byId) — lets frontend backfill entries truncated by the 12 MB snapshot budget. */
+/** Read CLI flags registered by extensions (pi.getFlag(name)). probe11: only flags registered via registerFlag
+ *  return values; unregistered names (including built-in pi flags) return undefined, so callers must pass known names. */
 export function bridgeCmdGetFlags(bridge: any, args: any) {
   const names: string[] = Array.isArray(args.names) ? args.names.map((x: any) => String(x)) : [];
   const flags: Record<string, any> = {};
@@ -11939,41 +11871,41 @@ export function bridgeCmdGetFlags(bridge: any, args: any) {
   return { flags };
 }
 
-/** 导出会话为纯文本：官方包函数 serializeConversation(convertToLlm(messages))
- *  （[探针 probe11] 输出 "[User]: …\n\n[Assistant]: …" 形态）。弥补 export_html
- *  不可用：直接回传文本、不落盘（无路径监狱问题）。maxChars 默认 100KB、硬顶 500KB。 */
+/** Export session as plain text using official serializeConversation(convertToLlm(messages))
+ *  (probe11 output: "[User]: ...\n\n[Assistant]: ..."). Replaces unavailable export_html:
+ *  returns text directly without touching disk. maxChars defaults to 100 KB, hard-capped at 500 KB. */
 export async function bridgeCmdExportSession(bridge: any, args: any) {
   const sm = bridge.ctx && bridge.ctx.sessionManager;
-  if (!sm || typeof sm.getBranch !== "function") throw new RemoteError("not_ready", "无法读取会话");
+  if (!sm || typeof sm.getBranch !== "function") throw new RemoteError("not_ready", "Unable to read session");
   const messages = extractMessages(sm.getBranch() || []);
   const maxChars = Math.max(1000, Math.min(500000, Number(args.maxChars) || 100000));
   try {
     const pkg: any = await import("@earendil-works/pi-coding-agent");
     if (!pkg || typeof pkg.serializeConversation !== "function" || typeof pkg.convertToLlm !== "function") {
-      throw new RemoteError("unsupported", "导出函数不可用");
+      throw new RemoteError("unsupported", "Export function is unavailable");
     }
     const text = String(pkg.serializeConversation(pkg.convertToLlm(messages)) || "");
     return { format: "text", chars: text.length, truncated: text.length > maxChars, text: text.length > maxChars ? text.slice(0, maxChars) : text };
   } catch (e: any) {
-    throw new RemoteError("internal", "导出失败：" + e.message);
+    throw new RemoteError("internal", "Export failed: " + e.message);
   }
 }
 
 export function bridgeCmdGetEntry(bridge: any, args: any) {
   const id = String(args.entryId || "");
-  if (!id) throw new RemoteError("bad_args", "get_entry 需要 entryId");
+  if (!id) throw new RemoteError("bad_args", "get_entry requires entryId");
   const sm = bridge.ctx && bridge.ctx.sessionManager;
   if (!sm) return { entry: null };
   let e: any = null;
   try { e = typeof sm.getEntry === "function" ? sm.getEntry(id) : null; } catch {}
   if (!e && sm.byId && typeof sm.byId.get === "function") { try { e = sm.byId.get(id); } catch {} }
-  if (!e) throw new RemoteError("not_found", "找不到条目：" + id);
+  if (!e) throw new RemoteError("not_found", "Entry not found: " + id);
   return { entry: shrinkEntryDeep(e) };
 }
 
-/** 书签（LabelEntry）清单（sm.labelsById / labelTimestampsById）。 */
-/** 模型路由态（virtual-models.md）：selected = 最后一个 model_change 条目的选择；
- *  lastDispatched = 最后一条 assistant 消息实际路由到的物理模型。从会话条目派生，零额外接口。 */
+/** LabelEntry list (sm.labelsById / labelTimestampsById). */
+/** Model routing state (virtual-models.md): selected = latest model_change entry;
+ *  lastDispatched = physical model actually used by the latest assistant message. Derived from session entries. */
 export function bridgeCmdGetRouting(bridge: any) {
   const sm = bridge.ctx && bridge.ctx.sessionManager;
   const entries = sm && typeof sm.getEntries === "function" ? sm.getEntries() || [] : [];
@@ -12000,7 +11932,7 @@ export function bridgeCmdGetLabels(bridge: any) {
   if (!sm) return { labels: [] };
   const out: any[] = [];
   try {
-    // [探针 probe11] labelsById / labelTimestampsById 是 Map（不是普通对象）
+    // probe11: labelsById / labelTimestampsById are Maps (not plain objects)
     const map: any = sm.labelsById instanceof Map ? sm.labelsById : new Map(Object.entries(sm.labelsById || {}));
     const ts: any = sm.labelTimestampsById instanceof Map ? sm.labelTimestampsById : new Map(Object.entries(sm.labelTimestampsById || {}));
     for (const [id, label] of map) {
@@ -12010,8 +11942,7 @@ export function bridgeCmdGetLabels(bridge: any) {
   return { labels: out };
 }
 
-/** 会话树分页探索（sm.getChildren）。parentId 缺省 = 根层（具体语义以 pi 实现为准，
- *  [探针] getChildren(leafId) 返回数组）。 */
+/** Session tree child exploration (sm.getChildren). Omitting parentId queries the root layer (probe confirmed array return). */
 export function bridgeCmdGetChildren(bridge: any, args: any) {
   const sm = bridge.ctx && bridge.ctx.sessionManager;
   const leafId = sm && typeof sm.getLeafId === "function" ? bridge.safeRead(() => sm.getLeafId(), null) : null;
@@ -12021,26 +11952,25 @@ export function bridgeCmdGetChildren(bridge: any, args: any) {
   return { children, leafId, parentId };
 }
 
-/** 模型作用域（ctx.scopedModels，--models / /scoped-models 选中的集合）。
- *  [探针] 事件 ctx 上是数组；空数组 = 未设作用域（全部模型可用）。 */
+/** Scoped models (ctx.scopedModels from --models / /scoped-models).
+ *  Array on event ctx; empty array means no scope restriction (all models available). */
 export function bridgeCmdGetScopedModels(bridge: any) {
   const sc: any = bridge.ctx ? (bridge.ctx as any).scopedModels : null;
   if (!Array.isArray(sc)) return { scoped: false, models: [] };
   return { scoped: sc.length > 0, models: sc.map((m: any) => toModel(m)) };
 }
 
-/** 删除一个会话文件（pi 无对应命令；session-format.md §Deleting Sessions：删 .jsonl）。
- *  安全：路径监狱 + **禁删当前会话**。P9 §4.6：动作和 pi 一样（有 trash 先移进废纸篓），
- *  返回里带上 method 让网页写对提示文案。 */
+/** Delete a session file (no built-in pi command; session-format.md §Deleting Sessions deletes .jsonl).
+ *  Security: path jail + **forbid deleting the active session**. Moves to trash when available like pi, returning method for UI messaging. */
 export function bridgeCmdDeleteSession(bridge: any, args: any) {
   const p = bridge.jailSessionPath(String(args.sessionPath || ""));
   const sm = bridge.ctx && bridge.ctx.sessionManager;
   const cur = bridge.safeRead(() => (sm && sm.getSessionFile ? String(sm.getSessionFile()).replace(/\\/g, "/") : null), null);
-  if (samePath(p, cur, bridge.platform)) throw new RemoteError("bad_args", "不能删除当前会话（先切换走再删）");
+  if (samePath(p, cur, bridge.platform)) throw new RemoteError("bad_args", "Cannot delete the current session (switch away first)");
   const removedId = sessionIdFromFile(p);
   const res = deleteLikePi(p, bridge.platform);
-  if (!res.ok) throw new RemoteError("internal", res.error || "删除失败");
-  log("已删除会话文件:", p, "方式:", res.method);
+  if (!res.ok) throw new RemoteError("internal", res.error || "Delete failed");
+  log("Deleted session file:", p, "method:", res.method);
   if (removedId) bridge.enqueueManifest({ removed: [removedId] });
   return { ok: true, deleted: p.replace(/\\/g, "/"), method: res.method };
 }
@@ -12056,9 +11986,9 @@ export function bridgeCmdGetSettings(bridge: any) {
   }
 }
 
-/** settings_set（additive）：只写全局 agentDir 的 settings.json，白名单字段。
- *  pi 1.3 扩展面没有 setSettings / 事件 ctx reload，运行中的 SettingsManager 不会重读文件，
- *  因此永远返回 restartRequired:true（不假装热更新）。不返回路径、完整设置或任何密钥。 */
+/** settings_set (additive): writes allowlisted fields to global agentDir settings.json only.
+ *  pi 1.3 exposes no setSettings / event-ctx reload, so running SettingsManager does not re-read the file;
+ *  always returns restartRequired:true. Never returns file paths, full settings, or secrets. */
 export function bridgeCmdSettingsSet(bridge: any, args: any) {
   const patch = settingsPatchFromArgs(args);
   const filePath = settingsFilePath();
@@ -12068,19 +11998,19 @@ export function bridgeCmdSettingsSet(bridge: any, args: any) {
     const m = result.applied.defaultModel.trim();
     if (p && m) bridge._writtenDefaultModel = { provider: p, id: m };
   }
-  // 只记字段名，不记值（defaultModel 等虽非密钥，也没必要进日志）
-  log("settings_set 已写白名单设置:", Object.keys(result.applied).join(",") || "(none)");
+  // Log field names only, never values
+  log("settings_set wrote allowlisted settings:", Object.keys(result.applied).join(",") || "(none)");
   return {
     ok: true,
     applied: result.applied,
     restartRequired: true,
-    restartReason: "运行中的 pi 从内存读取设置（SettingsManager 缓存）；写入 settings.json 不会热更新",
-    reloadHint: "重启 pi 后生效。在本机 TUI 执行 /reload 会重载设置与扩展，但启动期设置（主题/TUI 模式等）仍需重启",
+    restartReason: "Running pi reads settings from memory (SettingsManager cache); writing settings.json does not hot-reload",
+    reloadHint: "Takes effect after restarting pi. Running /reload in the local TUI reloads settings and extensions, but startup settings (theme, TUI mode, etc.) still require a restart.",
   };
 }
 
-/** 远程 bash 的 cwd 只允许落在会话目录或已登记项目内（末尾斜杠不计，Windows / macOS 大小写不计；子目录允许，与 attach 的 projects 语义一致），否则拒绝执行。
- *  本机 POSIX 上按真实路径比：项目里指向外面的符号链接不能当跳板 */
+/** Remote bash cwd must reside inside the session directory or a registered project (trailing slashes ignored; case-insensitive on Windows/macOS; subdirectories allowed).
+ *  On POSIX compare realpaths so symlinks inside a project cannot escape. */
 export function bridgeBashCwdAllowed(bridge: any, want: any): boolean {
   const platform = bridge.platform;
   const norm = (p: any) => {
@@ -12101,24 +12031,24 @@ export function bridgeBashCwdAllowed(bridge: any, want: any): boolean {
 }
 
 export async function bridgeCmdBash(bridge: any, args: any) {
-  // 远程 bash 默认对已登录用户开启；本机可通过 PI_REMOTE_ALLOW_BASH=0/false/off/no 或 PI_REMOTE_DISABLE_SHELL=1 显式禁用
+  // Remote bash is enabled by default for authenticated users; disable explicitly with PI_REMOTE_ALLOW_BASH=0/false/off/no or PI_REMOTE_DISABLE_SHELL=1
   const allowBashRaw = String(process.env.PI_REMOTE_ALLOW_BASH || "").trim();
   if (process.env.PI_REMOTE_DISABLE_SHELL === "1" || /^(0|false|off|no)$/i.test(allowBashRaw)) {
-    throw new RemoteError("unsupported", "bash 接口已在本机禁用（移除 PI_REMOTE_ALLOW_BASH=0 / PI_REMOTE_DISABLE_SHELL=1 后重启 pi）");
+    throw new RemoteError("unsupported", "bash interface is disabled on this host (remove PI_REMOTE_ALLOW_BASH=0 / PI_REMOTE_DISABLE_SHELL=1 and restart pi)");
   }
-  if (!args.command) throw new RemoteError("bad_args", "bash 需要 command");
-  if (!bridge.pi || typeof bridge.pi.exec !== "function") throw new RemoteError("unsupported", "当前 pi 不支持 exec");
-  // 官方签名 pi.exec(file, args[], options)（官方示例 examples/extensions/inline-bash.ts）。
-  // Windows 上 PATH 通常没有 bash（probe8 实测直接失败）：必须走 ComSpec。
-  // 超长直接拒绝：截断后的半条命令照样会被执行，后果不可预期
+  if (!args.command) throw new RemoteError("bad_args", "bash requires command");
+  if (!bridge.pi || typeof bridge.pi.exec !== "function") throw new RemoteError("unsupported", "Current pi does not support exec");
+  // Official signature pi.exec(file, args[], options) (examples/extensions/inline-bash.ts).
+  // Windows usually lacks bash on PATH (verified in probe8), so use ComSpec.
+  // Reject oversized commands outright rather than executing a truncated command.
   const cmd = String(args.command);
-  if (cmd.length > BASH_COMMAND_MAX_CHARS) throw new RemoteError("bad_args", `命令过长（${cmd.length} 字符，上限 ${BASH_COMMAND_MAX_CHARS}），未执行`);
+  if (cmd.length > BASH_COMMAND_MAX_CHARS) throw new RemoteError("bad_args", `Command is too long (${cmd.length} chars, limit ${BASH_COMMAND_MAX_CHARS}); not executed`);
   const isWin = process.platform === "win32";
   const file = isWin ? process.env.ComSpec || "cmd.exe" : "bash";
   const argv = isWin ? ["/d", "/s", "/c", cmd] : ["-c", cmd];
-  // 超时：默认 30s，可被 args.timeout 覆盖（硬顶 120s）——挂死的命令不能永远占着命令通道
+  // Timeout: default 30s, overridable via args.timeout (hard cap 120s) so stuck commands can't hold the channel forever
   const timeout = Math.max(1, Math.min(120, Number(args.timeout) || 30)) * 1000;
-  // 中断：AbortController 登记进 runningBash，abort_bash 命令可取消
+  // Abort: register AbortController in runningBash for cancellation via abort_bash
   const ac = new AbortController();
   const runId = "b" + Date.now().toString(36) + Math.random().toString(36).slice(2, 6);
   bridge.runningBash.set(runId, ac);
@@ -12128,7 +12058,7 @@ export async function bridgeCmdBash(bridge: any, args: any) {
     if (args.cwd) {
       const want = String(args.cwd);
       if (!bridge.bashCwdAllowed(want)) {
-        throw new RemoteError("cwd_not_allowed", `bash 的 cwd 越界（必须在会话目录或已登记项目内）：${want}`);
+        throw new RemoteError("cwd_not_allowed", `bash cwd is out of bounds (must be inside the session directory or a registered project): ${want}`);
       }
       opts.cwd = want;
     }
@@ -12141,24 +12071,22 @@ export async function bridgeCmdBash(bridge: any, args: any) {
   const output = stdout + stderr;
   const exitCode = r && r.code != null ? r.code : null;
   const cancelled = !!(r && r.killed) || ac.signal.aborted;
-  // 官方副作用（rpc-commands.md §bash"How bash results reach the LLM"）：输出以
-  // "Ran `<cmd>`\n```\n<output>\n```" 形态进会话，下一次 prompt 时模型看得到；
-  // excludeFromContext=true 时只执行、不进上下文。pi 的对应接口就是 pi.sendMessage()：
-  // 自定义消息 = 入库 + 进模型上下文 + 不触发回合（probe8 实测 branch 落 custom_message）。
-  // 输出只保留尾部：进模型上下文的那份更小（整页日志会挤爆上下文），回包那份受单帧上限约束
-  const tail = (s: string, max: number) => (s.length > max ? `…[前 ${s.length - max} 字符已省略]\n` + s.slice(-max) : s);
+  // Official side effect (rpc-commands.md §bash "How bash results reach the LLM"): append output as
+  // "Ran `<cmd>`\n```\n<output>\n```" via pi.sendMessage() so the model sees it on the next prompt
+  // (skipped when excludeFromContext=true). Keep only the tail to protect context size and frame limits.
+  const tail = (s: string, max: number) => (s.length > max ? `...[first ${s.length - max} chars omitted]\n` + s.slice(-max) : s);
   if (args.excludeFromContext !== true) {
     try {
       const body = "Ran `" + cmd + "`\n```\n" + (tail(output, BASH_CONTEXT_MAX_CHARS) || "(no output)") + "\n```";
       const sr: any = bridge.pi.sendMessage({ customType: "remote-bash", content: body, display: true, details: { command: cmd.slice(0, 2000), exitCode, cancelled } });
-      if (sr && typeof sr.then === "function") sr.catch((e: any) => log("bash 输出入库失败:", e?.message));
-      // 空闲时 pi 直接落盘这条自定义消息，它的 message_end 只发给 pi 自己的监听者、不经扩展：靠对齐补给远端
+      if (sr && typeof sr.then === "function") sr.catch((e: any) => log("Failed to persist bash output:", e?.message));
+      // When idle, pi writes custom_message directly without emitting message_end to extensions: schedule a sync probe
       bridge.scheduleProbe(200);
     } catch (e: any) {
-      log("bash 输出入库失败:", e?.message);
+      log("Failed to persist bash output:", e?.message);
     }
   }
-  // 官方响应形状（rpc-commands.md §bash）：truncated = 输出超过 1MB 只回了尾部
+  // Official response shape (rpc-commands.md §bash): truncated=true when output exceeded 1 MB and was tailed
   return {
     result: {
       output: tail(output, BASH_RESULT_MAX_CHARS),
@@ -12169,8 +12097,8 @@ export async function bridgeCmdBash(bridge: any, args: any) {
   };
 }
 
-/** pi 官方 RPC abort_bash：取消本机正在执行的远程 bash。
- *  返回 {ok:true, aborted:n}（n=取消数；官方只有 success，多带的字段前端可忽略）。 */
+/** Official pi RPC abort_bash: cancel running remote bash commands.
+ *  Returns {ok:true, aborted:n}. */
 export function bridgeCmdAbortBash(bridge: any) {
   let aborted = 0;
   for (const [, ac] of bridge.runningBash) {
@@ -12179,17 +12107,17 @@ export function bridgeCmdAbortBash(bridge: any) {
   return { ok: true, aborted };
 }
 
-/** 安全读取：runtime 失效时 getter 抛异常，包一层返回 fallback */
+/** Safe getter wrapper: returns fallback when a stale runtime throws. */
 export function bridgeSafeRead<T>(bridge: any, fn: () => T, fallback: T): T {
   try { return fn(); } catch { return fallback; }
 }
 
-/** 累计用量/费用/上下文——**与 pi 官方记账口径一致**（session-format.md 的 UsageEntry/
- *  CompactionEntry/BranchSummaryEntry + rpc-commands.md §get_session_stats）：
- *   1）任何带 usage 的消息（assistant + toolResult——工具嵌套调用的用量计入工具结果）
- *   2）usage 条目（cache_warm 等非消息用量，按 kind 拆分，未知 kind 照常计入）
- *   3）compaction / branch_summary 条目的 usage（生成摘要的消耗）
- *  4）contextUsage 取官方 ctx.getContextUsage()（= 压缩阈值与 footer 用的同一份估计） */
+/** Cumulative usage/cost/context — matches official pi accounting (session-format.md UsageEntry/
+ *  CompactionEntry/BranchSummaryEntry + rpc-commands.md §get_session_stats):
+ *   1) any message with usage (assistant + toolResult for nested tool calls)
+ *   2) usage entries (cache_warm and other non-message usage, split by kind)
+ *   3) compaction / branch_summary entry usage (summary generation cost)
+ *   4) contextUsage from official ctx.getContextUsage() (same estimate as compaction threshold and footer) */
 export function bridgeBuildUsage(bridge: any) {
   const sm = bridge.ctx && bridge.ctx.sessionManager;
   const entries = sm && typeof sm.getEntries === "function" ? sm.getEntries() || [] : [];
@@ -12240,15 +12168,15 @@ export function bridgeBuildUsage(bridge: any) {
   return u;
 }
 
-/** 推送实时用量帧（终端 footer 的服务器版：累计 tokens/费用/缓存/上下文）。
- *  去重：payload 与上次完全相同就不发（agent_settled 紧跟 message_end 时不重复帧）。 */
+/** Push live usage frame (server version of terminal footer: cumulative tokens/cost/cache/context).
+ *  Dedupe: skip sending when payload matches the previous emit (e.g. agent_settled right after message_end). */
 export function bridgePushUsage(bridge: any, _reason?: string) {
   if (!bridge.roomId) return;
   // Usage frames are business traffic: nothing leaves before
   // auth_result ok (onAuthSuccess re-pushes with a cleared dedupe
   // payload, so the current totals still go out right after auth).
   if (!bridge.authed) return;
-  // 有 message_end 在等图片地址：用量帧不能插到它前面，等同一批放行后再发。
+  // A message_end is waiting for its image address: defer usage until after that frame flushes to preserve order.
   if (bridge.pendingImageAddress) {
     bridge.pendingImageAddress.afterUsage = true;
     return;
@@ -12257,10 +12185,10 @@ export function bridgePushUsage(bridge: any, _reason?: string) {
     const usage = bridge.buildUsage();
     const payload = JSON.stringify(usage);
     if (payload === bridge._lastUsagePayload) return;
-    // 没发出去（断线/背压）就不记：否则这次变化永远补不上
+    // Do not record payload if send failed (offline/backpressure), otherwise the change would be lost forever
     if (bridge.send({ type: "usage", room: bridge.roomId, usage })) bridge._lastUsagePayload = payload;
   } catch (e: any) {
-    log("用量推送失败:", e?.message);
+    log("Usage push failed:", e?.message);
   }
 }
 
@@ -12284,13 +12212,13 @@ export function bridgeCmdGetSessionStats(bridge: any) {
       } else if (m.role === "toolResult") st.toolResults++;
     }
   }
-  // 用量/费用/上下文/拆分：与实时 usage_state 帧同一口径（buildUsage）
+  // Usage/cost/context/breakdowns match the live usage_state frame (buildUsage)
   Object.assign(st, bridge.buildUsage());
   return st;
 }
 
-/** 当前会话 cwd：优先 sessionManager（getCwd / cwd），再退回 bindSession 记下的值。
- *  **不退回 process.cwd()**：那可能是 pi 进程启动目录，不是当前会话目录，拿来限定文件会放宽边界。 */
+/** Current session cwd: prefer sessionManager (getCwd / cwd), then bindSession's recorded value.
+ *  **Never fall back to process.cwd()**: that may be pi's launch directory rather than the session directory. */
 export function bridgeSessionCwd(bridge: any): string | null {
   try {
     const sm = bridge.ctx && bridge.ctx.sessionManager;
@@ -12306,52 +12234,52 @@ export function bridgeSessionCwd(bridge: any): string | null {
   return null;
 }
 
-/** get_file：只读当前会话 cwd 内的普通文件；路径/符号链接越界、二进制、超大图片明确报码。 */
+/** get_file: read only regular files within the current session cwd; report protocol codes for escapes, binaries, and oversized images. */
 export function bridgeCmdGetFile(bridge: any, args: any) {
   return readFileInRoot(bridge.sessionCwd(), args && args.path, bridge.platform);
 }
 
-/** 当前会话某条目的内容块（只认 getEntry/byId 能定位到的活条目，不跨会话扫描）。 */
+/** Content blocks for an entry in the current session (live entries addressable via getEntry/byId only). */
 export function bridgeEntryContentBlocks(bridge: any, entryId: string): { entry: any; blocks: any[] } {
   const sm = bridge.ctx && bridge.ctx.sessionManager;
-  if (!sm) throw new RemoteError("not_ready", "无法读取会话条目");
+  if (!sm) throw new RemoteError("not_ready", "Unable to read session entry");
   let entry: any = null;
   try { entry = typeof sm.getEntry === "function" ? sm.getEntry(entryId) : null; } catch {}
   if (!entry && sm.byId && typeof sm.byId.get === "function") {
     try { entry = sm.byId.get(entryId); } catch {}
   }
-  if (!entry) throw new RemoteError("not_found", "找不到条目：" + entryId);
-  // 会话条目里的图片在 message.content 里；兼容部分路径直接给 entry.content。
-  // 没有数组就不猜位置——blockIndex 不能稳定定位时明确报错，绝不伪造。
+  if (!entry) throw new RemoteError("not_found", "Entry not found: " + entryId);
+  // Session entry images live in message.content; some paths attach entry.content directly.
+  // Refuse to guess if there is no array.
   const blocks = entry.type === "message" && entry.message && Array.isArray(entry.message.content)
     ? entry.message.content
     : Array.isArray(entry.content) ? entry.content : null;
-  if (!blocks) throw new RemoteError("not_found", "条目没有可按 blockIndex 寻址的内容块：" + entryId);
+  if (!blocks) throw new RemoteError("not_found", "Entry has no content blocks addressable by blockIndex: " + entryId);
   return { entry, blocks };
 }
 
-/** get_image：按 entryId + blockIndex 从当前会话条目读原图，绕过 projectEvent/shrinkDeep 的图片降级。
- *  超单帧回图上限时返回压缩占位并标 compressed:true；索引/条目/类型不明确一律报协议码。 */
+/** get_image: read original image by entryId + blockIndex, bypassing projectEvent/shrinkDeep image degradation.
+ *  If over the single-frame image cap, return a placeholder with compressed:true; error with protocol codes for bad index/entry/type. */
 export function bridgeCmdGetImage(bridge: any, args: any) {
   const entryId = args && typeof args.entryId === "string" ? args.entryId.trim() : "";
-  if (!entryId) throw new RemoteError("bad_args", "get_image 需要 entryId");
+  if (!entryId) throw new RemoteError("bad_args", "get_image requires entryId");
   const rawIndex = args && args.blockIndex;
   const blockIndex = typeof rawIndex === "number"
     ? rawIndex
     : typeof rawIndex === "string" && rawIndex.trim() !== "" ? Number(rawIndex) : NaN;
   if (!Number.isInteger(blockIndex) || blockIndex < 0) {
-    throw new RemoteError("bad_args", "get_image 需要非负整数 blockIndex");
+    throw new RemoteError("bad_args", "get_image requires a non-negative integer blockIndex");
   }
   const { blocks } = bridge.entryContentBlocks(entryId);
   if (blockIndex >= blocks.length) {
-    throw new RemoteError("not_found", "内容块不存在：blockIndex=" + blockIndex + "（共 " + blocks.length + " 块）");
+    throw new RemoteError("not_found", "Content block not found: blockIndex=" + blockIndex + " (" + blocks.length + " total)");
   }
   const block = blocks[blockIndex];
   if (!block || typeof block !== "object" || block.type !== "image") {
-    throw new RemoteError("bad_args", "第 " + blockIndex + " 个内容块不是图片");
+    throw new RemoteError("bad_args", "Content block " + blockIndex + " is not an image");
   }
   if (typeof block.data !== "string" || !block.data) {
-    throw new RemoteError("not_found", "该图片块没有可读的 base64 数据");
+    throw new RemoteError("not_found", "This image block has no readable base64 data");
   }
   const mimeType = typeof block.mimeType === "string" && block.mimeType ? block.mimeType : "image/png";
   const bytes = Math.floor((block.data.length * 3) / 4);
@@ -12370,10 +12298,10 @@ export function bridgeCmdGetImage(bridge: any, args: any) {
   return { entryId, blockIndex, mimeType, bytes, data: block.data, compressed: false };
 }
 
-/** get_host_diag：一屏诊断。不执行外部命令；pi 版本只读 package.json，日志只读扩展自己的文件。 */
+/** get_host_diag: one-screen diagnostics. Executes no external commands; reads pi version from package.json and log from the extension's own file. */
 export function bridgeCmdGetHostDiag(bridge: any) {
   const attach = attachDiagState();
-  // 以 Bridge 实际使用的窗口判定为准（测试可替换 gateOpen；生产与 attachDiagState 同源）
+  // Use Bridge's actual window check (tests can replace gateOpen; matches attachDiagState in production)
   try { attach.active = bridge.gateOpen(); } catch {}
   return {
     piVersion: currentPiVersion(),
@@ -12382,7 +12310,7 @@ export function bridgeCmdGetHostDiag(bridge: any) {
     arch: process.arch,
     extensionVersion: EXT_VERSION,
     attach,
-    // dialog tap 健康度：自检判失效（回退信号模式）在这里可见，见定版说明第一部分 §1
+    // Dialog tap health: self-check fallback to signal mode is visible here (design doc part 1 section 1)
     tap: { state: bridge.tapState, captures: bridge.tapCaptures, missed: bridge.tapMissed, open: bridge.tapOpenDialogs.size },
     // D-5: dialog seal-key health, persistent until the key material
     // is fixed. Metadata only (account / slot / decoded byte length
@@ -12400,20 +12328,20 @@ export function bridgeCmdGetHostDiag(bridge: any) {
 }
 
 // ================ [source: extension/src/bridge-sessions.ts] ================
-/** 未载入会话改名：向目标 .jsonl 追加一条 pi 语义的 session_info。
- *  不切会话、不改文件名/id；当前会话必须走 set_session_name（否则内存里的 leaf 会与文件脱节）。 */
+/** Rename an unloaded session: append a pi-semantic session_info entry to the target .jsonl file.
+ *  Does not switch sessions or rename the file/id; active sessions must use set_session_name (to keep the in-memory leaf in sync). */
 export async function bridgeCmdRenameSessionFile(bridge: any, args: any) {
   const p = bridge.jailInactiveSessionPath(String(args.sessionPath || ""));
   const name = String(args.name == null ? "" : args.name).replace(/[\r\n]+/g, " ").trim();
-  if (!name) throw new RemoteError("bad_args", "rename_session_file 需要 name");
-  if (name.length > SESSION_INFO_NAME_MAX) throw new RemoteError("bad_args", "会话名过长（上限 " + SESSION_INFO_NAME_MAX + " 字符）");
+  if (!name) throw new RemoteError("bad_args", "rename_session_file requires name");
+  if (name.length > SESSION_INFO_NAME_MAX) throw new RemoteError("bad_args", "Session name is too long (limit: " + SESSION_INFO_NAME_MAX + " chars)");
   const cur = bridge.currentSessionFile();
   if (cur && samePath(p, cur, bridge.platform)) {
-    throw new RemoteError("bad_args", "当前活动会话改名请用 set_session_name（不能直接改正在使用的文件）");
+    throw new RemoteError("bad_args", "Use set_session_name to rename the active session (cannot rename a file currently in use)");
   }
 
-  // 纯文件实现：流式扫描只取头/叶/上一名字/消息数，不依赖 pi 包，也不整份读进内存。
-  const scan = scanSessionFile(p, "改名");
+  // Pure file implementation: streaming scan extracts only header/leaf/previous name/message count without loading the whole file or pi package.
+  const scan = scanSessionFile(p, "Rename");
   const headerId = String(scan.header.id);
   const cwd = String(scan.header.cwd || "");
   const previousName = scan.latestSessionName;
@@ -12426,7 +12354,7 @@ export async function bridgeCmdRenameSessionFile(bridge: any, args: any) {
     timestamp: new Date().toISOString(),
     name,
   };
-  // 文件末尾没有换行时先补一个，避免把新条目拼到上一行 JSON 里。
+  // Append a newline first if the file doesn't end with one, avoiding concatenating onto the previous JSON line.
   const prefix = scan.endsWithNewline ? "" : "\n";
   let fd: any = null;
   try {
@@ -12434,12 +12362,12 @@ export async function bridgeCmdRenameSessionFile(bridge: any, args: any) {
     writeAllSync(fd, prefix + JSON.stringify(entry) + "\n");
     try { fs.fsyncSync(fd); } catch {}
   } catch (e: any) {
-    throw sessionFileError(e, "改名");
+    throw sessionFileError(e, "Rename");
   } finally {
     if (fd !== null) { try { fs.closeSync(fd); } catch {} }
   }
 
-  // 清单即时更新：不依赖 SessionManager.list 是否扫到这个会话目录。
+  // Immediate manifest update without waiting for SessionManager.list to rescan this directory.
   const one = bridge.parseSessionFile(p, null) || {};
   const row = normalizeSessionEntry({
     ...one,
@@ -12465,27 +12393,27 @@ export async function bridgeCmdRenameSessionFile(bridge: any, args: any) {
   };
 }
 
-/** 未载入会话导出：直接读目标文件。JSONL 原样；文本按该文件自己的活动叶转换。
- *  超限明确报错，不返回截断的半份导出。 */
+/** Export an unloaded session directly from disk. JSONL verbatim; text converts from that file's active leaf.
+ *  Fails explicitly over size caps instead of returning a truncated export. */
 export async function bridgeCmdExportSessionFile(bridge: any, args: any) {
   const p = bridge.jailInactiveSessionPath(String(args.sessionPath || ""));
   const format = args.format === "jsonl" ? "jsonl" : args.format === "text" || args.format == null ? "text" : "";
-  if (!format) throw new RemoteError("bad_args", "export_session_file 的 format 只能是 text 或 jsonl");
+  if (!format) throw new RemoteError("bad_args", "export_session_file format must be text or jsonl");
   const requested = Number(args.maxBytes);
   const maxBytes = Math.max(16 * 1024, Math.min(
     SESSION_FILE_EXPORT_MAX_BYTES,
     Number.isFinite(requested) && requested > 0 ? Math.floor(requested) : SESSION_FILE_EXPORT_DEFAULT_BYTES,
   ));
   let st: any;
-  try { st = fs.statSync(p); } catch (e: any) { throw sessionFileError(e, "导出"); }
+  try { st = fs.statSync(p); } catch (e: any) { throw sessionFileError(e, "Export"); }
   if (format === "jsonl" && st.size > maxBytes) {
-    throw new RemoteError("payload_too_large", "会话文件 " + formatBytes(st.size) + "，超过 JSONL 导出上限 " + formatBytes(maxBytes) + "；请在本机打开 " + p + " 或在导出时调大上限（最多 " + formatBytes(SESSION_FILE_EXPORT_MAX_BYTES) + "）");
+    throw new RemoteError("payload_too_large", "Session file is " + formatBytes(st.size) + ", exceeding the JSONL export limit of " + formatBytes(maxBytes) + ". Open " + p + " on the host or raise the export limit (up to " + formatBytes(SESSION_FILE_EXPORT_MAX_BYTES) + ").");
   }
   if (format === "text" && st.size > SESSION_FILE_TEXT_READ_MAX_BYTES) {
-    throw new RemoteError("payload_too_large", "会话文件 " + formatBytes(st.size) + "，超过文本导出读取上限 " + formatBytes(SESSION_FILE_TEXT_READ_MAX_BYTES) + "；请在本机打开 " + p + " 或改用 JSONL（上限 " + formatBytes(maxBytes) + "）");
+    throw new RemoteError("payload_too_large", "Session file is " + formatBytes(st.size) + ", exceeding the text export read limit of " + formatBytes(SESSION_FILE_TEXT_READ_MAX_BYTES) + ". Open " + p + " on the host or use JSONL instead (limit: " + formatBytes(maxBytes) + ").");
   }
 
-  const info = readSessionFileStrict(p, "导出");
+  const info = readSessionFileStrict(p, "Export");
   let text = "";
   if (format === "jsonl") {
     text = info.text;
@@ -12496,7 +12424,7 @@ export async function bridgeCmdExportSessionFile(bridge: any, args: any) {
         const ctx = pkg.buildSessionContext(info.entries, info.entries.length ? info.entries[info.entries.length - 1].id : null);
         text = String(pkg.serializeConversation(pkg.convertToLlm(ctx.messages || [])) || "");
       } catch (e: any) {
-        log("pi 会话文本转换失败，回退内置转换:", e?.message);
+        log("pi session text conversion failed; falling back to built-in converter:", e?.message);
         text = fallbackConversationText(info.entries);
       }
     } else {
@@ -12505,7 +12433,7 @@ export async function bridgeCmdExportSessionFile(bridge: any, args: any) {
   }
   const bytes = Buffer.byteLength(text, "utf8");
   if (bytes > maxBytes) {
-    throw new RemoteError("payload_too_large", "导出结果 " + formatBytes(bytes) + "，超过上限 " + formatBytes(maxBytes) + "；请调大 maxBytes（最多 " + formatBytes(SESSION_FILE_EXPORT_MAX_BYTES) + "）或在本机导出");
+    throw new RemoteError("payload_too_large", "Export result is " + formatBytes(bytes) + ", exceeding the limit of " + formatBytes(maxBytes) + ". Raise maxBytes (up to " + formatBytes(SESSION_FILE_EXPORT_MAX_BYTES) + ") or export on the host.");
   }
   return {
     format,
@@ -12519,24 +12447,24 @@ export async function bridgeCmdExportSessionFile(bridge: any, args: any) {
   };
 }
 
-/** 冷 fork：纯文件实现，复制目标文件 root→leaf 的活动分支并落一个新会话文件。
- *  不启动 pi 进程、不改当前活动会话、不依赖 pi 包；源文件流式扫描，正文不整份驻留。 */
+/** Cold fork: pure file implementation copying the root->leaf active branch into a new session file.
+ *  Does not launch pi, alter the active session, or depend on the pi package; streams the source file without buffering full bodies. */
 export async function bridgeCmdForkSessionFile(bridge: any, args: any) {
   const p = bridge.jailInactiveSessionPath(String(args.sessionPath || ""));
   const targetDir = path.dirname(p);
   const entryId = typeof args.entryId === "string" ? args.entryId.trim() : "";
   if (args.position != null && args.position !== "at" && args.position !== "before") {
-    throw new RemoteError("bad_args", "fork_session_file 的 position 只能是 at 或 before");
+    throw new RemoteError("bad_args", "fork_session_file position must be at or before");
   }
   const position: "at" | "before" | undefined = args.position === "before" ? "before" : args.position === "at" ? "at" : undefined;
 
-  // 严格扫描源文件：损坏行/缺头/越界/权限都在写新文件之前报清楚（不拿半份解析结果去 fork）。
-  const scan = scanSessionFile(p, "分叉", { entries: true });
+  // Strictly scan source first so corrupt lines, missing headers, escapes, or permission errors fail cleanly before creating any file.
+  const scan = scanSessionFile(p, "Fork", { entries: true });
   let pathEntries: SessionEntryMeta[];
   let allowEmptyBefore = false;
   if (entryId) {
     const entry = scan.byId ? scan.byId.get(entryId) : null;
-    if (!entry) throw new RemoteError("not_found", "找不到分叉节点：" + entryId);
+    if (!entry) throw new RemoteError("not_found", "Fork node not found: " + entryId);
     if (position === "before") {
       allowEmptyBefore = true;
       pathEntries = entry.parentId ? pathFromScan(scan, entry.parentId) : [];
@@ -12552,17 +12480,17 @@ export async function bridgeCmdForkSessionFile(bridge: any, args: any) {
       const anyMessage = scan.byId
         ? [...scan.byId.values()].some((e) => e.type === "message" && (e.role === "user" || e.role === "assistant"))
         : false;
-      if (!anyMessage) throw new RemoteError("bad_args", "这个会话还没有用户/助手消息，没有可分叉的分支");
-      throw new RemoteError("bad_args", "这个会话没有活动分支");
+      if (!anyMessage) throw new RemoteError("bad_args", "This session has no user or assistant messages to fork");
+      throw new RemoteError("bad_args", "This session has no active branch");
     }
     const canFork = pathEntries.some((e) => e.type === "message" && (e.role === "user" || e.role === "assistant"));
-    if (!canFork) throw new RemoteError("bad_args", "这个会话还没有用户/助手消息，没有可分叉的分支");
+    if (!canFork) throw new RemoteError("bad_args", "This session has no user or assistant messages to fork");
   }
 
   const newFile = bridge.forkSessionFileReadOnly(p, targetDir, scan, pathEntries, { allowEmpty: allowEmptyBefore });
-  // 新文件也必须落在允许的会话目录监狱内；写文件名由我们生成，这里再校一次防止未来改动越界。
+  // Re-verify the generated path stays within the allowed session jail.
   const safe = bridge.jailInactiveSessionPath(newFile);
-  const created = readSessionHeaderLine(safe, "读取分叉结果");
+  const created = readSessionHeaderLine(safe, "Read fork result");
   const one = bridge.parseSessionFile(safe, null) || {};
   const cwd = String(created.cwd || scan.header.cwd || bridge.cwd || "");
   const messageCount = pathEntries.filter((e) => e.type === "message").length;
@@ -12578,7 +12506,7 @@ export async function bridgeCmdForkSessionFile(bridge: any, args: any) {
     bridge.indexCache.set(row.id, row);
     bridge.enqueueManifest({ ids: [row.id], rows: [row] });
   }
-  log("冷 fork 完成:", p, "→", safe);
+  log("Cold fork completed:", p, "->", safe);
   return {
     ok: true,
     id: String(created.id),
@@ -12591,17 +12519,17 @@ export async function bridgeCmdForkSessionFile(bridge: any, args: any) {
   };
 }
 
-/** 纯文件冷 fork：按 pi createBranchedSession 的规则复制 root→target，滤掉 label 后重新挂链。
- *  第一遍流式扫描已建好 id→{parentId,offset,length} 索引；这里只按偏移逐行读取目标分支，
- *  边读边写新文件，内存上限是一条条目的字节数。源文件在读的过程中被改写/截断会明确失败。 */
+/** Pure-file cold fork: copies root->target following pi's createBranchedSession rules, stripping labels and relinking.
+ *  First streaming pass built the id->{parentId,offset,length} index; copy line by line so peak memory is one entry.
+ *  Fails explicitly if the source file is mutated or truncated mid-copy. */
 export function bridgeForkSessionFileReadOnly(bridge: any, sourcePath: string, dir: string, scan: SessionFileScan, customPath?: SessionEntryMeta[], opts?: { allowEmpty?: boolean }): string {
   const byId = scan.byId;
-  if (!byId) throw new RemoteError("internal", "冷 fork 缺少流式索引");
+  if (!byId) throw new RemoteError("internal", "Cold fork is missing streaming index");
   const pathEntries = customPath !== undefined ? customPath : activeSessionPathFromScan(scan);
-  if (!pathEntries.length && !opts?.allowEmpty) throw new RemoteError("bad_args", "这个会话没有活动分支");
+  if (!pathEntries.length && !opts?.allowEmpty) throw new RemoteError("bad_args", "This session has no active branch");
 
-  // 和 pi 一样：路径里的 label 条目不是模型上下文的一部分；先记下全部 label，
-  // 重建活动链后再把“目标仍在路径里”的书签挂到末尾。
+  // Match pi: label entries on the branch aren't part of model context; record all labels and re-append
+  // labels whose target remains on the active chain at the tail.
   const labels = scan.labels || new Map<string, { label: string; timestamp?: string }>();
   const kept: SessionEntryMeta[] = [];
   const replacementByLabelId = new Map<string, string>();
@@ -12658,13 +12586,13 @@ export function bridgeForkSessionFileReadOnly(bridge: any, sourcePath: string, d
     let nextParent: string | null = null;
     for (const meta of kept) {
       const buf = readAllSync(srcFd, meta.length, meta.offset);
-      if (!buf) throw new RemoteError("internal", "分叉失败：源会话在操作期间被截断（条目 " + meta.id + "）");
+      if (!buf) throw new RemoteError("internal", "Fork failed: source session was truncated during the operation (entry " + meta.id + ")");
       let entry: any;
       try { entry = JSON.parse(buf.toString("utf8")); } catch {
-        throw new RemoteError("internal", "分叉失败：源会话在操作期间被修改或损坏（第 " + (meta.offset + 1) + " 字节附近）");
+        throw new RemoteError("internal", "Fork failed: source session was modified or corrupted during the operation (near byte " + (meta.offset + 1) + ")");
       }
       if (!entry || entry.id !== meta.id) {
-        throw new RemoteError("internal", "分叉失败：源会话在操作期间被修改（条目 " + meta.id + " 已变化）");
+        throw new RemoteError("internal", "Fork failed: source session was modified during the operation (entry " + meta.id + " changed)");
       }
       const copy: any = { ...entry, parentId: nextParent };
       if (entry.type === "compaction") {
@@ -12677,12 +12605,12 @@ export function bridgeForkSessionFileReadOnly(bridge: any, sourcePath: string, d
     for (const label of extraLabels) writeAllSync(outFd, JSON.stringify(label) + "\n");
     try { fs.fsyncSync(outFd); } catch {}
   } catch (e: any) {
-    // 先关句柄再删半成品（Windows 上打开的文件不能 unlink）。
+    // Close handle before deleting partial file (open files cannot be unlinked on Windows).
     if (outFd !== null) { try { fs.closeSync(outFd); } catch {} outFd = null; }
     if (created) {
       try { fs.unlinkSync(newFile); } catch {}
     }
-    throw sessionFileError(e, "写入新会话");
+    throw sessionFileError(e, "Write new session");
   } finally {
     if (srcFd !== null) { try { fs.closeSync(srcFd); } catch {} }
     if (outFd !== null) { try { fs.closeSync(outFd); } catch {} }
@@ -12690,12 +12618,12 @@ export function bridgeForkSessionFileReadOnly(bridge: any, sourcePath: string, d
   return newFile;
 }
 
-/** 测试可替换：返回 pi 包时用官方 SessionManager / 分支摘要；返回 null 时走明确降级路径。 */
+/** Overridable in tests: returns the pi package to use official SessionManager / branch summary, or null for explicit fallback paths. */
 export async function bridgeLoadPiPackage(bridge: any): Promise<any> {
   try {
     return await import("@earendil-works/pi-coding-agent");
   } catch (e: any) {
-    log("pi 包不可用:", e?.message);
+    log("pi package unavailable:", e?.message);
     return null;
   }
 }
@@ -12705,8 +12633,8 @@ export function bridgeCurrentSessionFile(bridge: any): string | null {
   return bridge.safeRead(() => (sm && typeof sm.getSessionFile === "function" && sm.getSessionFile() ? String(sm.getSessionFile()) : null), null);
 }
 
-/** 解析单个会话文件：头 256KB + 尾 64KB。
- *  尾扫描是必须的——`session_info`（改名）条目通常落在文件后段，只读头部会丢名字。 */
+/** Parse a single session file: head 256 KB + tail 64 KB.
+ *  Tail scan is required because session_info (rename) entries usually land near the end of the file. */
 export function bridgeParseSessionFile(bridge: any, p: string, cur: string | null): any {
   let fd: any = null;
   try {
@@ -12716,7 +12644,7 @@ export function bridgeParseSessionFile(bridge: any, p: string, cur: string | nul
     fd = fs.openSync(p, "r");
     let text: string;
     if (st.size <= HEAD + TAIL) {
-      // 头+尾已经覆盖整份文件（≤ 320KB）：一次读完，避免“头尾拼接”把边界行拆断/丢弃。
+      // Head + tail covers the entire file (<= 320 KB): read once so concatenation can't split/drop a boundary line.
       text = readFdBytes(fd, st.size).toString("utf8");
     } else {
       const headBuf = Buffer.alloc(HEAD);
@@ -12725,7 +12653,7 @@ export function bridgeParseSessionFile(bridge: any, p: string, cur: string | nul
       const tailBuf = Buffer.alloc(TAIL);
       fs.readSync(fd, tailBuf, 0, TAIL, st.size - TAIL);
       const tailText = tailBuf.toString("utf8");
-      // 尾部第一段通常从行中间开始：丢掉半行，接在头部之后的完整行才是连续的。
+      // First segment of tail usually starts mid-line: discard the partial line before appending.
       const nl = tailText.indexOf("\n");
       text += "\n" + (nl >= 0 ? tailText.slice(nl + 1) : tailText);
     }
@@ -12742,7 +12670,7 @@ export function bridgeParseSessionFile(bridge: any, p: string, cur: string | nul
       if (e.type === "session") {
         id = e.id;
         created = e.timestamp;
-        // 文件头 parentSession 是 fork 的权威父指针（pi 与本扩展冷 fork 都写），不靠标题/时间猜。
+        // Header parentSession is the authoritative fork parent pointer written by pi and our cold fork.
         if (typeof e.parentSession === "string" && e.parentSession) parentSession = e.parentSession.replace(/\\/g, "/");
       }
       else if (e.type === "message") {
@@ -12760,8 +12688,7 @@ export function bridgeParseSessionFile(bridge: any, p: string, cur: string | nul
       modified: new Date(st.mtimeMs).toISOString(),
       size: st.size,
       messageCount: msgCount,
-      // 头 256KB + 尾 64KB 都读了；只有中间真被跳过才算截断。
-      // 旧写法 `st.size > HEAD` 会把 256KB~320KB 的小会话文件误标成 truncated（整份其实已读完）。
+      // Only truncated when a middle slice was skipped (avoids marking 256-320 KB files as truncated).
       truncated: st.size > HEAD + TAIL,
       parentSession,
       current: !!cur && cur === self,
@@ -12773,16 +12700,15 @@ export function bridgeParseSessionFile(bridge: any, p: string, cur: string | nul
   }
 }
 
-/** ================= 只读：会话列表 / Fork 点 / 树 / 统计（event ctx 即可执行） ================= */
+/** ================= Read-only: session list / fork points / tree / stats (callable with event ctx) ================= */
 export async function bridgeCmdListSessions(bridge: any, args: any) {
-  // 官方 API 优先：SessionManager.list(cwd)（[探针 probe11]：每项 10 字段，
-  // messageCount/firstMessage/name/created/modified 均为准确值）。失败回退 fs 扫描。
+  // Prefer official API: SessionManager.list(cwd) (probe11: returns 10 accurate fields per item); fall back to fs scan.
   const sm0 = bridge.ctx && bridge.ctx.sessionManager;
   try {
     const pkg: any = await import("@earendil-works/pi-coding-agent");
     if (pkg && pkg.SessionManager && typeof pkg.SessionManager.list === "function") {
       const dir = bridge.sessionDir();
-      // list() 要的是**项目 cwd**（不是会话目录）——[探针 probe11] 口径；传会话目录会返回空
+      // list() expects **project cwd** (not sessionDir); passing sessionDir returns empty
       const list = (await pkg.SessionManager.list(bridge.cwd || process.cwd())) || [];
       const cur0 = bridge.safeRead(() => (sm0 && sm0.getSessionFile ? String(sm0.getSessionFile()).replace(/\\/g, "/") : null), null);
       const limit2 = Math.max(1, Math.min(200, Number(args && args.limit) || 30));
@@ -12805,13 +12731,13 @@ export async function bridgeCmdListSessions(bridge: any, args: any) {
       return { sessions: out2.slice(0, limit2), total: list.length, matched: out2.length, sessionDir: dir, source: "SessionManager.list" };
     }
   } catch (e: any) {
-    log("SessionManager.list 不可用，回退 fs 扫描:", e?.message);
+    log("SessionManager.list unavailable; falling back to fs scan:", e?.message);
   }
   const sm = bridge.ctx && bridge.ctx.sessionManager;
   const dir = sm && typeof sm.getSessionDir === "function" ? sm.getSessionDir() : null;
-  // 单文件模式：resolveSession 按名字匹配用，避免每次全目录 readdir + 逐文件 stat
+  // Single-file mode: used by resolveSession name lookup to avoid full readdir + stat
   if (args && typeof args.only === "string" && dir) {
-    // only 也走路径监狱：不监狱的话 ../ 能读出会话目录以外的文件内容
+    // Jail `only` as well so `../` cannot escape the session directory
     let p = "";
     try {
       p = bridge.jailSessionPath(path.join(dir, args.only));
@@ -12822,10 +12748,9 @@ export async function bridgeCmdListSessions(bridge: any, args: any) {
     const one = bridge.parseSessionFile(p, cur0);
     return { sessions: one ? [one] : [], total: one ? 1 : 0, sessionDir: dir };
   }
-  // 默认 30、硬顶 200：原来的 100/500 会让最坏 500×256KB=128MB 同步读堵住命令通道
+  // Default 30, hard cap 200 (previous 100/500 could synchronously read 500 * 256 KB = 128 MB)
   const limit = Math.max(1, Math.min(200, Number(args && args.limit) || 30));
-  // runtime 失效时 sessionManager 的 getter 会直接抛（同文件 bindSession 的注释已说明）：
-  // 裸访问会让整条只读命令失败，而目录列举本可以成功。
+  // Stale runtime sessionManager getters can throw; read safely so directory listing can still succeed.
   const cur = bridge.safeRead(() => (sm && sm.sessionFile ? String(sm.sessionFile).replace(/\\/g, "/") : null), null);
   let out: any[] = [];
   let total = 0;
@@ -12847,7 +12772,7 @@ export async function bridgeCmdListSessions(bridge: any, args: any) {
       if (one) out.push({ ...one, modified: new Date(ent.mtimeMs).toISOString() });
     }
   }
-  // query / namedOnly 过滤（rpc-commands.md 无此参数，前端选择器要按名字/首条消息搜索）
+  // query / namedOnly filters (extension enhancement for UI picker search)
   const q = args && args.query ? String(args.query).trim().toLowerCase() : "";
   const namedOnly = !!(args && args.namedOnly);
   let filtered = out;
@@ -12856,16 +12781,14 @@ export async function bridgeCmdListSessions(bridge: any, args: any) {
   return { sessions: filtered, total, matched: filtered.length, sessionDir: dir };
 }
 
-/** 只读：会话正文搜索（R4-2）。只在宿主侧扫 sessionDir 内的 .jsonl——正文只经命令回包
- *  透传给发起的 viewer，relay 不落盘、不建索引（红线）。预算全部取 PROTOCOL.limits：
- *  文件数 / 总字节 / 自设 deadline / 单行字节上限 / 每会话命中与 snippet 上限 / 全局结果上限，任一到限
- *  即停并回 truncated:true + 已扫计数，绝不假装搜全。文件只从 sessionDir 枚举
- *  （readdir 的文件名拼路径），没有外部路径入口，监狱外文件天然搜不到。 */
+/** Read-only: session body search (R4-2). Scans .jsonl files strictly within sessionDir on the host — results go
+ *  only in the command reply to the requesting viewer; relay never persists or indexes bodies. Budgets come from
+ *  PROTOCOL.limits (files / bytes / deadline / line cap / per-session caps / total cap); hitting any stops with truncated:true. */
 export async function bridgeCmdSearchSessionBodies(bridge: any, args: any) {
   const L: any = PROTOCOL.limits as any;
   const query = typeof (args && args.query) === "string" ? args.query.trim() : "";
-  if (query.length < L.bodySearchQueryMin) throw new RemoteError("bad_args", "搜索词至少 " + L.bodySearchQueryMin + " 个字");
-  if (query.length > L.bodySearchQueryMax) throw new RemoteError("bad_args", "搜索词太长（上限 " + L.bodySearchQueryMax + " 字）");
+  if (query.length < L.bodySearchQueryMin) throw new RemoteError("bad_args", "Search query must be at least " + L.bodySearchQueryMin + " characters");
+  if (query.length > L.bodySearchQueryMax) throw new RemoteError("bad_args", "Search query is too long (limit: " + L.bodySearchQueryMax + " chars)");
   const needle = query.toLowerCase();
   const resultsMax = Math.max(1, Math.min(L.bodySearchResultsMax, Number(args && args.limit) || L.bodySearchResultsMax));
   const dir = bridge.sessionDir();
@@ -12893,8 +12816,7 @@ export async function bridgeCmdSearchSessionBodies(bridge: any, args: any) {
     const p = path.join(dir, ent.name);
     const hit = await bridge.scanSessionBody(p, needle, budgetHit, (n: number) => { scannedBytes += n; });
     if (hit.stopped) truncated = true;
-    // 完整扫完才计入已扫：中途停（预算/deadline/读异常）的文件不算已扫，
-    // 「已扫 X/Y」文案与 truncated 诚实态同口径（B-1/B-3）。
+    // Count only fully scanned files (partially scanned files due to budget/deadline/error are excluded so scannedFiles matches truncated honestly)
     else scannedFiles++;
     if (hit.matchCount > 0) {
       results.push({
@@ -12912,16 +12834,10 @@ export async function bridgeCmdSearchSessionBodies(bridge: any, args: any) {
   return { query, results, truncated, scannedFiles, totalFiles };
 }
 
-/** 扫单个会话文件：按字节块流式切行，只抽消息类条目文本（msgText 既有口径，单条先截到
- *  bodySearchEntryTextMax 再匹配——工具大块输出按条截断计入）。命中记 snippet：
- *  命中点前约 60 字上下文、整段压到 bodySearchSnippetChars，空白折叠成单行呈现文本。
- *  预算到限（字节/deadline）立刻停、读异常中断同理：stopped=true 让上层标 truncated，
- *  且上层只把 stopped=false（扫完或命中早停收尾）的文件计入已扫计数。
- *  B-2 加固（R5-1）：读法是裸字节块 + StringDecoder 切行——字节/deadline 检查点在
- *  每一块之后、任何单行物化之前；单行超 bodySearchLineMaxBytes 的巨行整行丢弃
- *  （丢弃其剩余字节直至下一个换行、不解析、超限行内的命中不计），置 lineSkipped
- *  并入 stopped——跳过的行没搜过，不假装搜全。跨块多字节字符由 StringDecoder
- *  兜住（半截字符先扣住、拼齐再吐），不会切出乱码。 */
+/** Scan a single session file: stream raw byte chunks and split lines with StringDecoder, extracting message text via msgText
+ *  (capped at bodySearchEntryTextMax per entry). Records single-line snippets up to bodySearchSnippetChars (~60 chars before hit).
+ *  Hitting byte/deadline budget or read error sets stopped=true so caller marks truncated. Lines exceeding bodySearchLineMaxBytes
+ *  are discarded up to the next newline and set lineSkipped (folded into stopped) so skipped lines are never falsely reported as searched. */
 export async function bridgeScanSessionBody(bridge: any, p: string, needle: string, budgetHit: () => boolean, addBytes: (n: number) => void): Promise<any> {
   const L: any = PROTOCOL.limits as any;
   const lineMax = typeof L.bodySearchLineMaxBytes === "number" && L.bodySearchLineMaxBytes > 0 ? L.bodySearchLineMaxBytes : 4194304;
@@ -12933,9 +12849,9 @@ export async function bridgeScanSessionBody(bridge: any, p: string, needle: stri
   const snippets: { text: string; entryId?: string }[] = [];
   let stopped = false;
   let lineSkipped = false;
-  let finished = false; // 命中早停收尾：结果已完整，不算 stopped（与旧逐行版 break 同义）
+  let finished = false; // Early exit after saturating results (not a truncated stop)
 
-  // 单行处理：返回 false = 结果已完整、提前收尾。逐行语义与旧 readline 版逐字一致。
+  // Process one line: return false when results are already complete.
   const handleLine = (line: string): boolean => {
     if (!line.trim()) return true;
     let e: any;
@@ -12967,18 +12883,16 @@ export async function bridgeScanSessionBody(bridge: any, p: string, needle: stri
       const snippet = text.slice(start, start + L.bodySearchSnippetChars).replace(/\s+/g, " ").trim();
       if (snippet) snippets.push(typeof e.id === "string" && e.id ? { text: snippet, entryId: e.id } : { text: snippet });
     }
-    // 命中计数与 snippet 都到顶、且名字已捡到：这个文件剩下的行不可能再改变结果，
-    // 提前收尾（不算 stopped——按协议上限，结果已经完整）。名字没捡到时继续走，
-    // session_info 常在尾段；字节照样计入预算，预算到限仍会停。
+    // Stop early once match count, snippets, and session name are all filled (continue if name is missing since session_info is often near the tail).
     if (name && matchCount >= L.bodySearchMatchesPerSession && snippets.length >= L.bodySearchSnippetsPerSession) return false;
     return true;
   };
 
   const stream = fs.createReadStream(p);
   const decoder = new StringDecoder("utf8");
-  let pending = "";        // 当前行已解码、尚未成行的部分
-  let pendingBytes = 0;    // pending 的字节数（与 lineMax 同口径计账）
-  let discarding = false;  // 当前行已超限：丢弃其剩余字节直到下一个换行
+  let pending = "";        // Decoded bytes accumulated for the current line
+  let pendingBytes = 0;    // Byte length of pending (compared against lineMax)
+  let discarding = false;  // Current line exceeded lineMax; drop bytes until next newline
   try {
     for await (const chunk of stream) {
       addBytes((chunk as Buffer).length);
@@ -13018,13 +12932,13 @@ export async function bridgeScanSessionBody(bridge: any, p: string, needle: stri
         let line = pending + seg;
         pending = "";
         pendingBytes = 0;
-        if (line.endsWith("\r")) line = line.slice(0, -1); // \r\n 与旧 readline(crlfDelay) 同口径
+        if (line.endsWith("\r")) line = line.slice(0, -1); // Match readline(crlfDelay) handling of \r\n
         if (!handleLine(line)) { finished = true; break; }
       }
       if (finished) break;
     }
     if (!stopped && !finished) {
-      // 文件末尾：解码器残余 + 没有换行收尾的最后一行
+      // EOF: flush decoder remainder and trailing line without newline
       const tail = decoder.end();
       if (!discarding) {
         if (tail) {
@@ -13036,8 +12950,7 @@ export async function bridgeScanSessionBody(bridge: any, p: string, needle: stri
       }
     }
   } catch {
-    // 读到一半文件被删/换：已命中的照常回、不整单失败，但这文件没扫完——置 stopped
-    // 让上层标 truncated。哪怕它是最后一个文件（已扫计数兜底判断不到）也不假装搜全。
+    // File removed/replaced mid-read: return matches found so far, but mark stopped so caller sets truncated.
     stopped = true;
   } finally {
     try { stream.destroy(); } catch {}
@@ -13064,9 +12977,8 @@ export function bridgeCmdGetForkMessages(bridge: any) {
   return { messages: out };
 }
 
-/** 会话树。默认节点里的 entry 只给轻量字段（id/parentId/type/timestamp/role/preview/customType）：
- *  完整条目让结果随会话线性增长（长会话轻松超过单帧上限），树导航也用不到正文。
- *  args.full=true 时给完整条目（图片照例降级）。 */
+/** Session tree. Defaults to lightweight entry summaries (id/parentId/type/timestamp/role/preview/customType)
+ *  so large sessions stay under the frame limit; args.full=true returns full entries (images degraded). */
 export function bridgeCmdGetTree(bridge: any, args?: any) {
   const sm = bridge.ctx && bridge.ctx.sessionManager;
   if (!sm || typeof sm.getTree !== "function") return { tree: [], leafId: null };
@@ -13085,7 +12997,7 @@ export function bridgeCmdGetTree(bridge: any, args?: any) {
     if (text) o.preview = text.trim().slice(0, 120);
     return o;
   };
-  // 重建节点（不改 pi 返回的对象）。显式栈先序遍历：树深度 = 分支长度，长会话递归会爆栈
+  // Rebuild nodes iteratively (avoid mutating pi's objects and avoid stack overflow on long branches)
   const tree: any[] = [];
   const byId = new Map<string, any>();
   const st: { list: any[]; i: number; dest: any[] }[] = [{ list: raw, i: 0, dest: tree }];
@@ -13100,7 +13012,7 @@ export function bridgeCmdGetTree(bridge: any, args?: any) {
     if (id) byId.set(id, node);
     if (Array.isArray(nd.children) && nd.children.length) st.push({ list: nd.children, i: 0, dest: node.children });
   }
-  // 活动路径（root → leaf 的 entry id 链）：pi 的 get_tree 不给 isOnActivePath，这里服务端算好
+  // Active path (root -> leaf entry id chain), computed server-side since pi's get_tree omits it
   const path: string[] = [];
   const onPath = new Set<string>();
   let cur: any = leafId ? byId.get(String(leafId)) : null;
@@ -13117,7 +13029,7 @@ export function bridgeCmdGetTree(bridge: any, args?: any) {
   return { tree, leafId: leafId ?? null, path };
 }
 
-/** pi 的会话目录（路径监狱的基准） */
+/** pi session directory (base for path jail) */
 export function bridgeSessionDir(bridge: any): string | null {
   try {
     const sm = bridge.ctx && bridge.ctx.sessionManager;
@@ -13130,10 +13042,10 @@ export function bridgeSessionDir(bridge: any): string | null {
 
 export function bridgeResolveSessionJailPath(bridge: any, p: string, allowSiblingProjects: boolean): string {
   const base = bridge.sessionDir();
-  if (!base) throw new RemoteError("not_ready", "拿不到会话目录，拒绝切换会话");
+  if (!base) throw new RemoteError("not_ready", "Could not determine session directory; refusing to switch session");
   const abs = path.resolve(p);
   const b = path.resolve(base);
-  // Windows 盘符/目录大小写可能不同（pi 给的 D:\Users\...，调用方传 d:\users\...），macOS 同样不分大小写：统一小写后再比，别把合法路径判越界
+  // Windows and macOS paths are case-insensitive; normalize case before comparing so valid paths aren't rejected.
   const ci = caseInsensitivePaths(bridge.platform);
   const eqOrInside = (candidate: string, dir: string) => {
     const c = ci ? candidate.toLowerCase() : candidate;
@@ -13159,41 +13071,41 @@ export function bridgeResolveSessionJailPath(bridge: any, p: string, allowSiblin
   };
 
   if (!eqOrInside(abs, b) && !inSiblingProject(abs, b, false)) {
-    throw new RemoteError("bad_args", "会话路径越界（必须在 " + base + " 内）");
+    throw new RemoteError("bad_args", "Session path is out of bounds (must be inside " + base + ")");
   }
-  if (!abs.toLowerCase().endsWith(".jsonl")) throw new RemoteError("bad_args", "只支持 .jsonl 会话文件");
-  // existsSync 会把 EACCES 也当成“不存在”：先 stat，权限错误要原样报出来。
+  if (!abs.toLowerCase().endsWith(".jsonl")) throw new RemoteError("bad_args", "Only .jsonl session files are supported");
+  // existsSync masks EACCES as ENOENT: stat first so permission errors propagate accurately.
   let st: any;
   try { st = fs.statSync(abs); } catch (e: any) {
-    if (e && e.code === "ENOENT") throw new RemoteError("not_found", "会话文件不存在：" + abs);
-    throw sessionFileError(e, "读取会话文件");
+    if (e && e.code === "ENOENT") throw new RemoteError("not_found", "Session file not found: " + abs);
+    throw sessionFileError(e, "Read session file");
   }
-  if (!st.isFile()) throw new RemoteError("bad_args", "不是普通会话文件：" + abs);
-  // 符号链接可能在 sessionDir 内指向外面：真实路径也必须在允许的监狱范围内。
+  if (!st.isFile()) throw new RemoteError("bad_args", "Not a regular session file: " + abs);
+  // Check realpath as well so symlinks inside sessionDir cannot escape the jail.
   try {
     const realAbs = fs.realpathSync(abs);
     const realBase = fs.realpathSync(b);
     if (!eqOrInside(realAbs, realBase) && !inSiblingProject(realAbs, b, true)) {
-      throw new RemoteError("bad_args", "会话路径越界（符号链接指向 " + realAbs + "）");
+      throw new RemoteError("bad_args", "Session path is out of bounds (symlink points to " + realAbs + ")");
     }
   } catch (e: any) {
     if (e instanceof RemoteError) throw e;
-    throw sessionFileError(e, "检查会话路径");
+    throw sessionFileError(e, "Check session path");
   }
   return abs;
 }
 
-/** 路径监狱：把任意输入收敛成 sessionDir 内的绝对 .jsonl 路径，越界即抛错 */
+/** Path jail: resolve any input to an absolute .jsonl path inside sessionDir, or throw */
 export function bridgeJailSessionPath(bridge: any, p: string): string {
   return bridge.resolveSessionJailPath(p, false);
 }
 
-/** 未载入会话文件操作的路径监狱：允许当前 sessionDir，或当当前处于 sessions/--cwd-- 下时允许同级 --*-- 项目目录 */
+/** Path jail for unloaded session file operations: allows current sessionDir, or sibling --*-- project dirs when under sessions/--cwd-- */
 export function bridgeJailInactiveSessionPath(bridge: any, p: string): string {
   return bridge.resolveSessionJailPath(p, true);
 }
 
-/** 轻量解析会话标识（id 或名字 → path）：先按文件名匹配（文件名含 sessionId），命中不了再限量扫内容 */
+/** Lightweight session resolver (id or name -> path): match filenames first, then bounded content scan */
 export function bridgeResolveSession(bridge: any, q: string): any {
   const sm = bridge.ctx && bridge.ctx.sessionManager;
   const dir = sm && typeof sm.getSessionDir === "function" ? sm.getSessionDir() : null;
@@ -13202,8 +13114,7 @@ export function bridgeResolveSession(bridge: any, q: string): any {
   try { names = fs.readdirSync(dir).filter((f: string) => f.endsWith(".jsonl")); } catch { return null; }
   const byName = names.find((f) => f.replace(/\.jsonl$/, "") === q || f === q || f.replace(/\.jsonl$/, "").endsWith("_" + q));
   if (byName) return { path: path.join(dir, byName).replace(/\\/g, "/") };
-  // 名字匹配：只扫最近 NAME_SCAN_FILES 个会话（原实现循环体不用 ent 且首轮 break = 死循环，
-  // 且每次调用都读最多 500 个文件，聚合可达 ~128MB 同步读，堵住命令通道）
+  // Name lookup: scan only the most recent NAME_SCAN_FILES sessions to avoid blocking the command channel.
   try {
     const ents = names
       .map((f: string) => ({ f, m: fs.statSync(path.join(dir, f)).mtimeMs }))
@@ -13217,28 +13128,27 @@ export function bridgeResolveSession(bridge: any, q: string): any {
   return null;
 }
 
-/** 会话操作参数归一化：**远端命令与手动 /pi-remote 必须走同一条路**，
- *  否则两条路径的默认值/校验会漂移（手动 fork 不带参曾传 null，与远端行为不一致）。 */
+/** Normalize session-op args: **remote commands and manual /pi-remote share one path** so defaults/validation never drift. */
 export function bridgeNormalizeOpArgs(bridge: any, kind: string, raw: any): any {
   const a = raw || {};
   if (kind === "new_session") return a.parentSession ? { parentSession: String(a.parentSession) } : {};
   if (kind === "switch_session") {
     let p = String(a.sessionPath || a.path || a.sessionId || a.id || "").trim();
-    if (!p) throw new RemoteError("bad_args", "switch_session 需要 sessionPath（先用 list_sessions 拿路径）");
+    if (!p) throw new RemoteError("bad_args", "switch_session requires sessionPath (use list_sessions first to get paths)");
     if (!/\.jsonl$/i.test(p)) {
       const hit = bridge.resolveSession(p);
-      if (!hit) throw new RemoteError("not_found", "找不到会话：" + p + "（用 list_sessions 拿可用会话）");
+      if (!hit) throw new RemoteError("not_found", "Session not found: " + p + " (use list_sessions for available sessions)");
       p = hit.path;
     }
-    // 路径监狱：无论直接传 .jsonl 还是经 resolveSession 解析，最终文件必须落在 sessionDir 内
+    // Always jail the resolved path inside sessionDir
     return { sessionPath: bridge.jailSessionPath(p) };
   }
   if (kind === "fork") {
     let entryId = a.entryId ? String(a.entryId) : "";
     if (!entryId) {
       const ms = bridge.cmdGetForkMessages().messages;
-      if (!ms.length) throw new RemoteError("not_found", "会话中没有 user 消息可 fork");
-      entryId = ms[ms.length - 1].entryId; // 默认 fork 最后一条 user 消息
+      if (!ms.length) throw new RemoteError("not_found", "No user message in session to fork");
+      entryId = ms[ms.length - 1].entryId; // Default to the last user message
     }
     const out: any = { entryId };
     if (a.position === "at" || a.position === "before") out.position = a.position;
@@ -13247,47 +13157,36 @@ export function bridgeNormalizeOpArgs(bridge: any, kind: string, raw: any): any 
   if (kind === "navigate_tree") {
     let targetId = String(a.targetId || a.entryId || "").trim();
     if (!targetId) {
-      // 不带参时默认跳到当前叶（等价于"刷新到模型当前所见"），与远端语义一致
+      // Default to current leaf when omitted
       const tree = bridge.cmdGetTree();
-      if (!tree || !tree.leafId) throw new RemoteError("bad_args", "navigate_tree 需要 targetId（用 get_tree 拿节点 id）");
+      if (!tree || !tree.leafId) throw new RemoteError("bad_args", "navigate_tree requires targetId (use get_tree to get node ids)");
       targetId = String(tree.leafId);
     }
     const out: any = { targetId };
-    // 与 pi 的 navigateTree(targetId, {summarize}) 同名参数；只有明确 true 才生成摘要，
-    // 缺省/旧客户端保持原来的直接跳转（不伪造上游没有的默认值）。
+    // Matches pi navigateTree(targetId, {summarize}); only generate a summary when explicitly true.
     if (a.summarize === true) out.summarize = true;
     return out;
   }
   if (kind === "clone") return {};
-  throw new RemoteError("unsupported", "不支持的操作：" + kind);
+  throw new RemoteError("unsupported", "Unsupported operation: " + kind);
 }
 
-/** 换会话或跳树前先等当前回答停下来。空闲时不调用 abort。
- *  正在输出时走现有 cmdAbort（内部最多等 10 秒）；到点仍不空闲就报 busy，调用方不得改会话。
- *  压缩中跳树会和摘要写入打架：直接报 busy，不 abort，不写分支摘要。 */
+/** Stop any active reply before switching sessions or jumping tree. No-op when idle.
+ *  Uses cmdAbort (up to 10s wait); throws busy if still streaming. Refuses to jump during compaction. */
 export async function bridgeSettleBeforeSessionOp(bridge: any, kind: string): Promise<void> {
   if (kind === "navigate_tree" && bridge.compacting) {
-    throw new RemoteError("busy", "pi 正在压缩上下文，不能跳转");
+    throw new RemoteError("busy", "pi is compacting context; cannot navigate");
   }
   if (bridge.isIdleNow()) return;
   await bridge.cmdAbort();
-  if (!bridge.isIdleNow()) throw new RemoteError("busy", "会话仍在输出，未切换");
+  if (!bridge.isIdleNow()) throw new RemoteError("busy", "Session is still streaming; did not switch");
 }
 
-/** ================= 会话操作：直接执行，无需本机确认 ================= */
-/** 远端命令与终端里输命令**完全等价**：直接改 SessionManager，不排队、不要求本机按键。
- *
- *  背景：早先以为"pi 的会话替换 API 只在命令上下文可用"，于是做成
- *  "远程入队 → 本机按 Ctrl+Alt+S → 才真执行"。实测（见 tests/probe3-ext.ts）：
- *  `ctx.sessionManager` 上本来就有 newSession/setSessionFile/createBranchedSession/branch，
- *  在 WebSocket 回调这种**非 pi 生命周期**的上下文里直接调用完全不会死锁，
- *  而且运行时确实跟着切（下一条 prompt 落进新会话/新分支），与终端行为一致。
- *
- *  注意：这些操作**不会触发 session_start**，所以完成后必须自己重新绑定房间 + 推快照，
- *  否则镜像还停在旧会话/旧分支上。 */
-/** 找 pi 的公开 navigateTree：命令上下文（ExtensionCommandContext）优先；AgentSession / 未来
- *  可能挂到 ctx 上的同名额也可用。事件/WS 回调的普通 ExtensionContext 在 pi 1.3 没有该方法，
- *  返回 null 时由调用方走等价的手动实现（不会伪造钩子）。 */
+/** ================= Session operations: execute directly without local confirmation ================= */
+/** Remote commands match local terminal commands directly via SessionManager (newSession / setSessionFile /
+ *  createBranchedSession / branch). Calling them from WebSocket callbacks does not deadlock and updates runtime state.
+ *  Because these do NOT emit session_start, callers must rebind the room and push a fresh snapshot afterward. */
+/** Locate pi's public navigateTree (prefer ExtensionCommandContext; event/WS contexts in pi 1.3 omit it, returning null for manual fallback). */
 export function bridgeResolveNavigateTree(bridge: any, commandCtx?: any): ((targetId: string, options?: any) => Promise<any>) | null {
   let ctxSm: any = null;
   try { ctxSm = bridge.ctx && bridge.ctx.sessionManager; } catch {}
@@ -13303,21 +13202,21 @@ export function bridgeResolveNavigateTree(bridge: any, commandCtx?: any): ((targ
         return (targetId: string, options?: any) => session.navigateTree(targetId, options);
       }
     } catch {
-      // getter 在 runtime 失效时可能抛：换下一个候选
+      // Getter may throw when runtime is stale: try next candidate
     }
   }
   return null;
 }
 
-/** pi navigateTree 抛出的错误 → 协议错误码。保持真实原因，不把“没模型”伪装成内部错误。 */
+/** Map pi navigateTree errors to protocol codes without masking missing-model errors as internal. */
 export function bridgeNavigateTreeError(bridge: any, e: any): RemoteError {
   if (e instanceof RemoteError) return e;
-  const msg = String((e && e.message) || e || "未知错误");
-  if (/no model/i.test(msg)) return new RemoteError("no_model", "pi 未选择模型，无法生成分支摘要；可改用直接跳转");
-  if (/not found/i.test(msg)) return new RemoteError("not_found", "找不到要跳转的节点");
+  const msg = String((e && e.message) || e || "Unknown error");
+  if (/no model/i.test(msg)) return new RemoteError("no_model", "No model selected in pi, so a branch summary cannot be generated; use direct navigation instead");
+  if (/not found/i.test(msg)) return new RemoteError("not_found", "Target node for navigation not found");
   if (/wait for the current|compaction|navigat.*finish|streaming/i.test(msg)) return new RemoteError("busy", msg);
-  if (/abort|cancel/i.test(msg)) return new RemoteError("timeout", "分支摘要已中止，未跳转");
-  return new RemoteError("internal", "跳转失败：" + msg);
+  if (/abort|cancel/i.test(msg)) return new RemoteError("timeout", "Branch summary aborted; did not navigate");
+  return new RemoteError("internal", "Jump failed: " + msg);
 }
 
 function branchLastModelMeta(branch: any[]): { lastModel: { provider?: string; modelId: string } | null; lastThinkingLevel: string | null } {
@@ -13424,7 +13323,7 @@ async function applySessionModelAfterOp(bridge: any, kind: string, sm: any): Pro
     const cur = bridge.ctx ? bridge.ctx.model : null;
     const sameModel = cur && String(cur.provider || "") === String(target.provider || "") && String(cur.modelId || cur.id || "") === String(target.modelId || target.id || "");
     if (!sameModel) {
-      try { await bridge.pi.setModel(target); } catch (e: any) { log("切换会话后应用模型失败（已忽略）:", e?.message); }
+      try { await bridge.pi.setModel(target); } catch (e: any) { log("Failed to apply model after session switch (ignored):", e?.message); }
     }
   }
   if (desiredThinking && typeof bridge.pi.setThinkingLevel === "function") {
@@ -13432,18 +13331,18 @@ async function applySessionModelAfterOp(bridge: any, kind: string, sm: any): Pro
       const curLvl = typeof bridge.pi.getThinkingLevel === "function" ? bridge.pi.getThinkingLevel() : null;
       if (curLvl !== desiredThinking) await bridge.pi.setThinkingLevel(desiredThinking);
     } catch (e: any) {
-      log("切换会话后应用思考等级失败（已忽略）:", e?.message);
+      log("Failed to apply thinking level after session switch (ignored):", e?.message);
     }
   }
 }
 
 export async function bridgeRunSessionOp(bridge: any, kind: string, args: any, commandCtx?: any): Promise<any> {
   if (kind === "navigate_tree" && bridge.compacting) {
-    throw new RemoteError("busy", "pi 正在压缩上下文，不能跳转");
+    throw new RemoteError("busy", "pi is compacting context; cannot navigate");
   }
   const opArgs = bridge.normalizeOpArgs(kind, args || {});
   const sm: any = bridge.ctx && bridge.ctx.sessionManager;
-  if (!sm) throw new RemoteError("not_ready", "当前上下文不可用（runtime 可能已失效），请重试");
+  if (!sm) throw new RemoteError("not_ready", "Current context is unavailable (runtime may be stale). Please try again.");
   await bridge.settleBeforeSessionOp(kind);
   const before = bridge.safeRead(() => (sm.getSessionFile ? String(sm.getSessionFile()) : null), null);
   const norm = (p: any) => (p ? String(p).replace(/\\/g, "/") : null);
@@ -13453,9 +13352,7 @@ export async function bridgeRunSessionOp(bridge: any, kind: string, args: any, c
   };
 
   if (kind === "navigate_tree" && opArgs.summarize) {
-    // 优先走 pi 的公开 navigateTree：它内部会发 session_before_tree / session_tree，
-    // 其他扩展的钩子与终端 /tree 自然一致。pi 1.3 只在命令上下文/AgentSession 上暴露它，
-    // 事件/WS 回调的 ctx 没有；拿不到才走下面的等价手动实现（说明见报告）。
+    // Prefer pi's public navigateTree (fires session_before_tree / session_tree hooks like /tree); fall back when unavailable.
     const navigate = bridge.resolveNavigateTree(commandCtx);
     if (navigate) {
       bridge.snapshotPreSwitchContext(sm);
@@ -13466,12 +13363,12 @@ export async function bridgeRunSessionOp(bridge: any, kind: string, args: any, c
         throw bridge.navigateTreeError(e);
       }
       if (result && result.cancelled) {
-        // 摘要被中止（aborted）不是“用户取消跳转”：沿用扩展原来的 timeout 语义，别伪装成已跳转。
-        if (result.aborted) throw new RemoteError("timeout", "分支摘要已中止，未跳转");
+        // An aborted summary is not a user cancellation: preserve timeout semantics instead of claiming success.
+        if (result.aborted) throw new RemoteError("timeout", "Branch summary aborted; did not navigate");
         return { ok: true, cancelled: true, kind, sessionFile: norm(before), summarize: true, summary: false };
       }
       bridge.markSessionContextDirty(commandCtx);
-      // 成功换代由 pi 的 session_tree 事件驱动（forward 里 bumpEpoch），这里不能再 bump 一次。
+      // Successful branch switch bumps epoch via session_tree event in forward; don't bump twice.
       const entry = result && result.summaryEntry;
       const details = entry && entry.details;
       const out: any = {
@@ -13488,8 +13385,7 @@ export async function bridgeRunSessionOp(bridge: any, kind: string, args: any, c
       if (details && Array.isArray(details.modifiedFiles)) out.modifiedFiles = details.modifiedFiles.length;
       return out;
     }
-    // 兜底：pi 版本/上下文没有公开 navigateTree。摘要算法与 AgentSession 内部一致，但钩子不会触发；
-    // 生成失败时不改叶（原子性），只有 branchWithSummary 成功才换代。
+    // Fallback: public navigateTree unavailable; matches AgentSession summary logic atomically without hooks.
     const extra = await bridge.navigateTreeWithSummary(opArgs.targetId, commandCtx);
     bridge.bumpEpoch("navigate_tree");
     return { ok: true, cancelled: false, kind, sessionFile: norm(before), sessionId: readSessionId(), summarize: true, ...extra };
@@ -13505,8 +13401,8 @@ export async function bridgeRunSessionOp(bridge: any, kind: string, args: any, c
     sm.setSessionFile(opArgs.sessionPath);
     newFile = bridge.safeRead(() => (sm.getSessionFile ? String(sm.getSessionFile()) : null), null);
   } else if (kind === "fork") {
-    // 官方 fork 语义：position==="before"（或未显式传 position 时的 user 消息）停在所选条目的 parentId
-    // 并回填用户输入；position==="at"（或非 user 条目缺省）停在所选条目本身且不回填 text。
+    // Official fork semantics: position==="before" (or default for user messages) branches at parentId and prefills text;
+    // position==="at" (or default for non-user entries) branches at the selected entry without prefilling text.
     const entries = typeof sm.getEntries === "function" ? (bridge.safeRead(() => sm.getEntries(), []) || []) : [];
     const selectedEntry = entries.find((e: any) => e && String(e.id) === String(opArgs.entryId))
       || (typeof sm.getEntry === "function" ? bridge.safeRead(() => sm.getEntry(opArgs.entryId), null) : null);
@@ -13523,16 +13419,15 @@ export async function bridgeRunSessionOp(bridge: any, kind: string, args: any, c
       newFile = typeof r === "string" ? r : bridge.safeRead(() => (sm.getSessionFile ? String(sm.getSessionFile()) : null), null);
     }
   } else if (kind === "clone") {
-    // pi RPC clone：把当前活动分支原样复制进一个新会话。
-    // pi 的对应原语就是 createBranchedSession(当前叶)（probe 实测存在）。
+    // pi RPC clone: duplicate the active branch into a new session via createBranchedSession(leaf).
     const leaf = typeof sm.getLeafId === "function" ? bridge.safeRead(() => sm.getLeafId(), null) : null;
-    if (!leaf) throw new RemoteError("not_found", "当前会话为空，无法 clone");
+    if (!leaf) throw new RemoteError("not_found", "Current session is empty; cannot clone");
     const r = sm.createBranchedSession(leaf);
     newFile = typeof r === "string" ? r : bridge.safeRead(() => (sm.getSessionFile ? String(sm.getSessionFile()) : null), null);
   } else if (kind === "navigate_tree") {
-    sm.branch(opArgs.targetId); // 同一会话，只把活动叶切到目标节点
+    sm.branch(opArgs.targetId); // Same session; move active leaf to target node
   } else {
-    throw new RemoteError("unsupported", "不支持的操作：" + kind);
+    throw new RemoteError("unsupported", "Unsupported operation: " + kind);
   }
 
   bridge.markSessionContextDirty(commandCtx);
@@ -13540,16 +13435,16 @@ export async function bridgeRunSessionOp(bridge: any, kind: string, args: any, c
   const afterN = norm(newFile);
 
   if (kind === "navigate_tree") {
-    // 换分支：房间 id 与会话文件都不变，但内容全变 → 换代（relay reset 存储 → 回 0 条 → 推新分支全量）
+    // Branch switch: same room id and file, completely new contents -> bump epoch so relay resets and re-seeds
     bridge.bumpEpoch("navigate_tree");
     return { ok: true, cancelled: false, kind, sessionFile: beforeN, sessionId: readSessionId() };
   }
 
-  // 换会话：先对齐目标会话模型（已有会话恢复最后模型，新会话恢复默认模型），再下线旧房间并重新绑定
+  // Session switch: align target model first (restore last model for existing session, default for new), then close old room and rebind
   try {
     await applySessionModelAfterOp(bridge, kind, sm);
   } catch (e: any) {
-    log("换会话后对齐模型失败（已忽略）:", e?.message);
+    log("Failed to align model after session switch (ignored):", e?.message);
   }
   if (beforeN && afterN && beforeN !== afterN) {
     bridge.flushPending();
@@ -13558,34 +13453,23 @@ export async function bridgeRunSessionOp(bridge: any, kind: string, args: any, c
   try {
     bridge.bindSession(bridge.ctx, { preserveContextDirty: true });
   } catch (e: any) {
-    log("换会话后重新绑定失败:", e?.message);
+    log("Failed to rebind after session switch:", e?.message);
   }
   const out: any = { ok: true, cancelled: false, kind, sessionFile: afterN || beforeN, sessionId: readSessionId() };
   if (kind === "fork" && forkText) out.text = forkText;
   return out;
 }
 
-/** 跳树并总结被放弃的分支（**兜底路径**：仅当 resolveNavigateTree() 拿不到公开 API 时使用）。
- *
- *  pi 1.3 的 AgentSession.navigateTree(targetId, {summarize}) 只通过 ExtensionCommandContext /
- *  AgentSession 暴露，事件 ctx 与 WebSocket 回调里没有这个方法。此时这里直接调用 pi 导出的
- *  collectEntriesForBranchSummary + generateBranchSummary（与 AgentSession 内部同一条实现），
- *  成功后用 SessionManager.branchWithSummary 落一条 branch_summary。
- *
- *  已知差异：这条兜底路径不会触发其他扩展的 session_before_tree / session_tree 钩子（没有公开的
- *  emit 入口，无法在不改 pi 的前提下手动触发）；能拿到公开 API 时走上面的 navigateTree。
- *
- *  与终端 /tree 的差异：终端选中 user message 时会把叶移到它的 parent 并把原文放回编辑器；
- *  本扩展的历史语义一直是“叶移到所选节点”，这里保持该语义，只额外附加摘要，避免同类节点
- *  在“直接跳转/跳转并总结”两种模式下落到不同位置。
- */
+/** Navigate tree and summarize the abandoned branch (fallback path when resolveNavigateTree() returns null).
+ *  Uses collectEntriesForBranchSummary + generateBranchSummary + SessionManager.branchWithSummary directly.
+ *  Known difference: does not fire session_before_tree / session_tree hooks, and keeps the leaf on the selected node. */
 export async function bridgeNavigateTreeWithSummary(bridge: any, targetId: string, commandCtx?: any): Promise<any> {
   const sm: any = bridge.ctx && bridge.ctx.sessionManager;
   if (!sm || typeof sm.getLeafId !== "function" || typeof sm.branchWithSummary !== "function" || typeof sm.getEntry !== "function") {
-    throw new RemoteError("not_ready", "当前上下文不支持带摘要的跳转");
+    throw new RemoteError("not_ready", "Navigation with summary is not supported in the current context");
   }
   const target = bridge.safeRead(() => sm.getEntry(targetId), null);
-  if (!target) throw new RemoteError("not_found", "找不到要跳转的节点：" + targetId);
+  if (!target) throw new RemoteError("not_found", "Target node for navigation not found: " + targetId);
   const oldLeaf = bridge.safeRead(() => sm.getLeafId(), null);
   if (oldLeaf && String(oldLeaf) === String(targetId)) return { summary: false, noop: true };
 
@@ -13593,29 +13477,29 @@ export async function bridgeNavigateTreeWithSummary(bridge: any, targetId: strin
   const collect = pkg && typeof pkg.collectEntriesForBranchSummary === "function" ? pkg.collectEntriesForBranchSummary : null;
   const generate = pkg && typeof pkg.generateBranchSummary === "function" ? pkg.generateBranchSummary : null;
   if (!collect || !generate) {
-    throw new RemoteError("unsupported", "当前 pi 版本没有分支摘要接口（需要 collectEntriesForBranchSummary / generateBranchSummary）；请升级 pi，或改用直接跳转");
+    throw new RemoteError("unsupported", "This pi version lacks branch summary APIs (requires collectEntriesForBranchSummary / generateBranchSummary); upgrade pi or use direct navigation instead");
   }
   let entries: any[] = [];
   try {
     const prep = collect(sm, oldLeaf, targetId);
     entries = prep && Array.isArray(prep.entries) ? prep.entries : [];
   } catch (e: any) {
-    throw new RemoteError("internal", "收集待总结分支失败：" + String((e && e.message) || e));
+    throw new RemoteError("internal", "Failed to collect branch entries for summary: " + String((e && e.message) || e));
   }
   if (!entries.length) {
-    // 没有可总结的条目（例如旧叶为空），仍然完成跳转，不能把“没摘要”当成“已成功总结”。
+    // Nothing to summarize: still jump, returning summary:false.
     bridge.snapshotPreSwitchContext(sm);
     try { sm.branch(targetId); } catch (e: any) {
-      throw new RemoteError("internal", "跳转失败：" + String((e && e.message) || e));
+      throw new RemoteError("internal", "Jump failed: " + String((e && e.message) || e));
     }
     bridge.markSessionContextDirty(commandCtx);
     return { summary: false, noop: false };
   }
 
   const model = bridge.ctx ? bridge.ctx.model : null;
-  if (!model) throw new RemoteError("no_model", "pi 未选择模型，无法生成分支摘要；可改用直接跳转");
+  if (!model) throw new RemoteError("no_model", "No model selected in pi, so a branch summary cannot be generated; use direct navigation instead");
 
-  // 认证与 pi 内部同源：模型注册表按 provider 解析；拿不到就交给 provider 自己的环境变量。
+  // Resolve auth through modelRegistry like pi internals; fall back to provider env vars.
   let auth: any = {};
   try {
     const registry: any = bridge.ctx ? bridge.ctx.modelRegistry : null;
@@ -13624,10 +13508,10 @@ export async function bridgeNavigateTreeWithSummary(bridge: any, targetId: strin
       if (resolved && resolved.ok) auth = resolved;
     }
   } catch (e: any) {
-    log("分支摘要取认证失败（继续尝试环境变量）:", e?.message);
+    log("Failed to fetch auth for branch summary (continuing with env vars):", e?.message);
   }
 
-  // relay 对 summarize 的 timeout 是 120s；这里留 10s 余量，超时就中止且不写摘要。
+  // Relay summarize timeout is 120s; leave 10s margin and abort without writing a summary on timeout.
   const ac = new AbortController();
   const timer = setTimeout(() => ac.abort(), 110000);
   if (timer.unref) timer.unref();
@@ -13641,15 +13525,15 @@ export async function bridgeNavigateTreeWithSummary(bridge: any, targetId: strin
       signal: ac.signal,
     });
   } catch (e: any) {
-    if (ac.signal.aborted) throw new RemoteError("timeout", "分支摘要超时，未跳转");
-    throw new RemoteError("internal", "生成分支摘要失败：" + String((e && e.message) || e));
+    if (ac.signal.aborted) throw new RemoteError("timeout", "Branch summary timed out; did not navigate");
+    throw new RemoteError("internal", "Failed to generate branch summary: " + String((e && e.message) || e));
   } finally {
     clearTimeout(timer);
   }
-  if (ac.signal.aborted || (result && result.aborted)) throw new RemoteError("timeout", "分支摘要已中止，未跳转");
-  if (result && result.error) throw new RemoteError("internal", "生成分支摘要失败：" + String(result.error));
+  if (ac.signal.aborted || (result && result.aborted)) throw new RemoteError("timeout", "Branch summary aborted; did not navigate");
+  if (result && result.error) throw new RemoteError("internal", "Failed to generate branch summary: " + String(result.error));
   const summary = String((result && result.summary) || "").trim();
-  if (!summary) throw new RemoteError("internal", "分支摘要为空，未跳转");
+  if (!summary) throw new RemoteError("internal", "Branch summary is empty; did not navigate");
 
   bridge.snapshotPreSwitchContext(sm);
   try {
@@ -13658,7 +13542,7 @@ export async function bridgeNavigateTreeWithSummary(bridge: any, targetId: strin
       modifiedFiles: Array.isArray(result.modifiedFiles) ? result.modifiedFiles : [],
     }, false, result.usage);
   } catch (e: any) {
-    throw new RemoteError("internal", "写入分支摘要失败：" + String((e && e.message) || e));
+    throw new RemoteError("internal", "Failed to write branch summary: " + String((e && e.message) || e));
   }
   bridge.markSessionContextDirty(commandCtx);
   return {
@@ -13669,12 +13553,12 @@ export async function bridgeNavigateTreeWithSummary(bridge: any, targetId: strin
   };
 }
 
-/** 手动入口 /pi-remote：与远端命令走同一个 runSessionOp，行为完全一致 */
+/** Manual /pi-remote command: shares runSessionOp with remote commands for identical behavior */
 export async function bridgeRunManualOp(bridge: any, manualArgs: string, cmdCtx: any): Promise<any> {
   const m = String(manualArgs || "").trim();
   if (!m) {
-    bridge.notifySafe(cmdCtx, `用法：/pi-remote [status | online | offline | new | switch <路径> | fork [entryId] | goto <entryId>]`, "warning");
-    return { ok: false, error: "缺少参数" };
+    bridge.notifySafe(cmdCtx, `Usage: /pi-remote [status | online | offline | new | switch <path> | fork [entryId] | goto <entryId>]`, "warning");
+    return { ok: false, error: "Missing arguments" };
   }
   const sp = m.split(/\s+/);
   const kind = sp[0];
@@ -13683,9 +13567,9 @@ export async function bridgeRunManualOp(bridge: any, manualArgs: string, cmdCtx:
     if (kind === "status") {
       const idn = deviceIdentity(process.env, bridge.platform);
       const attach = attachDiagState(process.env, Date.now());
-      const connState = bridge.authed ? "在线" : bridge.connected ? "鉴权中" : "离线";
-      const attachState = attach.active ? "窗口已开" : "窗口未开";
-      const summary = `Pi-Remote ${connState} · 设备 ${idn.deviceName}${idn.deviceId ? ` (${idn.deviceId.slice(0, 8)})` : ""} · ${attachState} · relay ${relayUrlOf(process.env)}`;
+      const connState = bridge.authed ? "online" : bridge.connected ? "authenticating" : "offline";
+      const attachState = attach.active ? "attach window open" : "attach window closed";
+      const summary = `Pi-Remote ${connState} · device ${idn.deviceName}${idn.deviceId ? ` (${idn.deviceId.slice(0, 8)})` : ""} · ${attachState} · relay ${relayUrlOf(process.env)}`;
       bridge.notifySafe(cmdCtx, summary, bridge.authed ? "info" : "warning");
       return { ok: true, status: connState, attach, device: idn, relay: relayUrlOf(process.env) };
     }
@@ -13693,7 +13577,7 @@ export async function bridgeRunManualOp(bridge: any, manualArgs: string, cmdCtx:
       bridge.autoStopped = false;
       bridge.autoAttachLastAt = 0;
       bridge.evaluateGate("manual-online");
-      bridge.notifySafe(cmdCtx, "Pi-Remote：正在上线连接...", "info");
+      bridge.notifySafe(cmdCtx, "Pi-Remote: connecting...", "info");
       return { ok: true };
     }
     if (kind === "offline") {
@@ -13702,24 +13586,23 @@ export async function bridgeRunManualOp(bridge: any, manualArgs: string, cmdCtx:
       bridge.suspendConnection();
       bridge.notifySafe(
         cmdCtx,
-        stopped.stopped ? `Pi-Remote：已断开并停止后台 attach (pid=${stopped.pid})` : "Pi-Remote：当前会话已离线",
+        stopped.stopped ? `Pi-Remote: disconnected and stopped background attach (pid=${stopped.pid})` : "Pi-Remote: current session is offline",
         "info",
       );
       return { ok: true, stopped };
     }
-    // 命令上下文（ExtensionCommandContext）里有 pi 的公开 navigateTree；传给 runSessionOp，
-    // 让手动 /pi-remote goto 与终端一样触发 session_before_tree / session_tree。
+    // Pass ExtensionCommandContext to runSessionOp so /pi-remote goto uses public navigateTree and fires hooks.
     if (kind === "new" || kind === "new_session") return await bridge.runSessionOp("new_session", {}, cmdCtx);
     if (kind === "switch" || kind === "switch_session" || kind === "resume") {
-      if (!rest) throw new Error("用法：/pi-remote switch <sessionPath 或会话 id>");
+      if (!rest) throw new Error("Usage: /pi-remote switch <sessionPath or session id>");
       return await bridge.runSessionOp("switch_session", { sessionPath: rest }, cmdCtx);
     }
     if (kind === "fork") return await bridge.runSessionOp("fork", { entryId: rest || undefined }, cmdCtx);
     if (kind === "goto" || kind === "navigate_tree") {
-      if (!rest) throw new Error("用法：/pi-remote goto <entryId>");
+      if (!rest) throw new Error("Usage: /pi-remote goto <entryId>");
       return await bridge.runSessionOp("navigate_tree", { targetId: rest }, cmdCtx);
     }
-    throw new Error("用法：/pi-remote [status | online | offline | new | switch <路径> | fork [entryId] | goto <entryId>]");
+    throw new Error("Usage: /pi-remote [status | online | offline | new | switch <path> | fork [entryId] | goto <entryId>]");
   } catch (e: any) {
     bridge.notifySafe(cmdCtx, String((e && e.message) || e), "error");
     return { ok: false, error: String((e && e.message) || e) };
@@ -13740,7 +13623,7 @@ export function bridgeNotifyRemote(bridge: any, text: string) {
   if (!ui || typeof ui.notify !== "function") return;
   try {
     const short = text.length > 60 ? `${text.slice(0, 60)}…` : text;
-    const r = ui.notify(`📱 远程消息：${short}`, "info");
+    const r = ui.notify(`📱 Remote message: ${short}`, "info");
     if (r && typeof r.catch === "function") r.catch(() => {});
   } catch {}
 }
@@ -13760,7 +13643,7 @@ export function registerBridgePidFile(bridge: any, env: any = process.env, opts:
       { encoding: "utf8", mode: 0o600 },
     );
   } catch (e: any) {
-    log("写入 PI_REMOTE_PID_FILE 失败（已忽略）:", e?.message);
+    log("Failed to write PI_REMOTE_PID_FILE (ignored):", e?.message);
     return false;
   }
   bridge.pidFilePath = raw;
@@ -13791,7 +13674,7 @@ export function checkBridgeStopSignal(bridge: any, opts: { pid?: number; exit?: 
   bridge.pidStopping = true;
   try { fs.unlinkSync(stopFile); } catch {}
   try { fs.unlinkSync(pidFile); } catch {}
-  log("收到本机 attach 停机/重启信号，正在安全退出");
+  log("Received local attach stop/restart signal; shutting down safely");
   try { bridge.stop(); } catch {}
   try {
     if (bridge.ctx && typeof bridge.ctx.shutdown === "function") bridge.ctx.shutdown();
@@ -13818,40 +13701,39 @@ export function cleanupBridgePidFile(bridge: any, selfPid: number = process.pid)
   } catch {}
 }
 
-/** 连接只在 session_start 里建立（pi 文档：不要在扩展工厂里开 socket——
- *  `pi --list-models` 之类不进会话的调用也会执行工厂，会凭空注册一个幽灵房间） */
+/** Connections are opened only inside session_start (pi docs: never open a socket inside the extension factory —
+ *  non-session calls like `pi --list-models` also execute the factory and would register a ghost room). */
 export function bridgeStart(bridge: any) {
   if (bridge.started) return;
   bridge.started = true;
   bridge.closing = false;
   registerBridgePidFile(bridge);
-  // 被更新的 Bridge 取代时，旧 socket 已无人使用（它的 ws._room 仍指向旧房间）：关掉它。
+  // When superseded by a newer Bridge, the old socket is unused (its ws._room still points at the old room): close it.
   const g: any = globalThis as any;
   const old = g[BRIDGE_KEY];
   if (old && old !== bridge) {
     old.closing = true;
-    try { old.abandonDeliveries("扩展已重载，消息未确认送达"); } catch {}
+    try { old.abandonDeliveries("Extension reloaded; message delivery was not confirmed"); } catch {}
     old.clearTimers();
     try { old.suspendConnection(); } catch {}
-    log("关闭已被取代的旧连接");
+    log("Closed superseded connection");
   }
   g[BRIDGE_KEY] = bridge;
   tapSink.bridge = bridge;
-  // 加密阶段 1：启动先加载设备钥。钥模式下设备可以没有任何令牌（配对不再签发），
-  // 故连接门槛把「持有有效设备钥」也算一份凭据；缺失/损坏时 loadDeviceKey 给出
-  // warning 并回退令牌——在这里打进日志明示，绝不静默。
+  // Encryption phase 1: load the device key at startup. In key mode a device may have no tokens (pairing no longer issues them),
+  // so the connection gate counts a valid device key as credentials; if missing/corrupt, loadDeviceKey returns a warning and falls back to token — log it explicitly, never silently.
   const keyLoad = loadDeviceKey(process.env);
   bridge.deviceKey = keyLoad.key || null;
   if (keyLoad.warning) log(keyLoad.warning);
   if (bridge.deviceKey) {
-    log("设备钥已加载，钥模式待命（deviceId " + bridge.deviceKey.deviceId + "，keyFp " + bridge.deviceKey.keyFp + "）");
+    log("Device key loaded; key mode ready (deviceId " + bridge.deviceKey.deviceId + ", keyFp " + bridge.deviceKey.keyFp + ")");
     // D-5: a malformed content key in the file is announced once,
     // loudly, at load time -- not discovered per sealed message.
     bridge.noteSealKeyFileFault();
   }
   const relayUrl = relayUrlOf(process.env);
   if (!relayUrl || (!tokenOf(process.env) && !hasDeviceTokenOf(process.env) && !bridge.deviceKey)) {
-    log("PI_REMOTE_RELAY 为空，或 PI_REMOTE_TOKEN 与设备令牌都没配，扩展不连接");
+    log("PI_REMOTE_RELAY is empty, or neither PI_REMOTE_TOKEN nor a device token is configured; extension will not connect");
     return;
   }
   const insecure = insecureRelayWarning(relayUrl);
@@ -13861,14 +13743,14 @@ export function bridgeStart(bridge: any) {
   bridge.evaluateGate("start");
 }
 
-/** 会话关闭：声明房间离线并断线，清掉所有定时器（否则旧 runtime 的定时器还会往新 socket 上发东西） */
+/** Session shutdown: announce room offline, disconnect, and clear all timers (so an old runtime's timers never send onto a new socket). */
 export function bridgeStop(bridge: any) {
   try { bridge.uninstallDialogTap(); } catch {}
   try {
     if (bridge.pendingImageAddress) bridge.finishImageAddress(null);
     bridge.flushPending();
-    bridge.abandonDeliveries("本机会话已关闭，消息未注入");
-    bridge.resetRemoteQueueForSession("本机会话已关闭，待发消息未注入", "session_switched");
+    bridge.abandonDeliveries("Local session closed; message was not injected");
+    bridge.resetRemoteQueueForSession("Local session closed; pending message was not injected", "session_switched");
     bridge.closeActiveShell("shutdown");
     if (bridge.roomId) bridge.send({ type: "room_closed", room: bridge.roomId }, { essential: true });
   } catch {}
@@ -13903,13 +13785,13 @@ export function bridgeGateOpen(bridge: any) {
   return attachWindowOpen(attachStatePath(), process.env, Date.now());
 }
 
-/** 窗口开着且还没连上 → 立刻连（退避清零）。窗口关着或已过期 → 断开并停止重连。 */
+/** If the window is open and disconnected -> connect immediately (reset backoff). If closed or expired -> disconnect and stop reconnecting. */
 export function bridgeEvaluateGate(bridge: any, reason: string) {
   if (bridge.closing) return;
   if (bridge.autoStopped) {
     bridge.clearExactExpiry();
     if (bridge.connected || bridge.ws || bridge.reconnectTimer) {
-      log("已手动离线，断开 relay（", reason, "）");
+      log("Manually set offline; disconnecting relay (", reason, ")");
       bridge.suspendConnection();
     }
     return;
@@ -13918,7 +13800,7 @@ export function bridgeEvaluateGate(bridge: any, reason: string) {
     refreshDeviceIdFromEnvFile(process.env, bridge.autoProfile.envFile);
   }
   const open = bridge.gateOpen();
-  // 窗口原因单独算一次：gateOpen() 在测试里可被替换，日志只用于解释真实关闭原因
+  // Evaluate window reason separately: tests may stub gateOpen(); logs only explain the real close reason
   const verdict = readAttachWindow(attachStatePath(), process.env, Date.now());
   if (!open) {
     bridge.clearExactExpiry();
@@ -13940,7 +13822,7 @@ export function bridgeEvaluateGate(bridge: any, reason: string) {
       }
     }
     if (bridge.connected || bridge.ws || bridge.reconnectTimer) {
-      log("连接窗口关闭，断开 relay（", reason, "）");
+      log("Connection window closed; disconnecting relay (", reason, ")");
       bridge.suspendConnection();
     }
     return;
@@ -13949,16 +13831,16 @@ export function bridgeEvaluateGate(bridge: any, reason: string) {
   if (verdict.ok) bridge.armExactExpiry(verdict.state);
   else bridge.clearExactExpiry();
   if (bridge.connected || bridge.ws) return;
-  if (bridge.authFailed) return; // 鉴权失败：窗口开着也不重连（原来这里每 5 秒连一次）
-  // 已有重连计时器 = 正在按退避等待。5 秒窗口轮询不能把它清掉重来，
-  // 否则 onopen 前就被断开的对端会永远以 1s 间隔狂连（退避形同虚设）。
+  if (bridge.authFailed) return; // Auth failed: do not reconnect even while window is open (previously retried every 5s)
+  // An active reconnect timer means we are already backing off. Do not let 5s window polling reset it,
+  // or a peer that disconnects before onopen would be hammered every 1s (defeating backoff).
   if (bridge.reconnectTimer) return;
   bridge.backoff = RECONNECT_MIN;
-  log("连接窗口已开，连接 relay（", reason, "）");
+  log("Connection window open; connecting relay (", reason, ")");
   bridge.connect();
 }
 
-/** 到 expiresAt 就重评，不等 5 秒轮询。文件内容不变时 fs.watch 不会响。 */
+/** Re-evaluate at expiresAt without waiting for the 5s poll (fs.watch will not fire if file contents don't change). */
 export function bridgeArmExactExpiry(bridge: any, state: any) {
   bridge.clearExactExpiry();
   const hasExp = state && state.expiresAt != null && state.expiresAt !== "";
@@ -13979,7 +13861,7 @@ export function bridgeClearExactExpiry(bridge: any) {
   bridge.exactExpiry = null;
 }
 
-/** 摘掉一条旧 socket 的全部回调。关窗/被顶替后，即使底层仍投递在途帧，也进不了 handle()。 */
+/** Detach all callbacks from an old socket so in-flight frames can never reach handle() after close/supersede. */
 export function bridgeDetachSocket(bridge: any, ws: any) {
   if (!ws) return;
   try {
@@ -14000,7 +13882,7 @@ export function bridgeSuspendConnection(bridge: any) {
   bridge.ws = null;
   bridge.connected = false;
   bridge.authed = false;
-  // 先摘回调再关：close 事件不该再触发重连，在途 message/command 也不该再执行
+  // Detach callbacks before closing: close should not trigger reconnect, and in-flight messages/commands should not run
   bridge.detachSocket(ws);
   if (ws) {
     try { ws.close(); } catch {}
@@ -14023,7 +13905,7 @@ export function bridgeArmAttachWatch(bridge: any) {
         return;
       }
       bridge.attachWatcher = fs.watch(dir, (_event: any, filename: any) => {
-        // 原子写会先出现 remote-attach.json.<pid>.tmp，再改名为正式文件。日志文件在同一目录，不能跟着每次 append 重评。
+        // Atomic writes create remote-attach.json.<pid>.tmp before renaming; log files share this directory, so ignore unrelated appends.
         if (filename && !String(filename).startsWith(base)) return;
         bridge.evaluateGate("watch");
       });
@@ -14058,8 +13940,8 @@ export function bridgeReleaseAttachWatch(bridge: any) {
 }
 
 export function bridgeConnect(bridge: any) {
-  // 鉴权失败后任何路径都不再连（onclose、5 秒窗口轮询 evaluateGate、scheduleReconnect）：
-  // token 只在 pi 启动时读取，不重启 pi 重连也只会再失败一次
+  // Once auth fails, stop reconnecting on every path (onclose, 5s window poll evaluateGate, scheduleReconnect):
+  // tokens are only read when pi starts, so reconnecting without restarting pi would only fail again.
   if (bridge.closing || bridge.authFailed || !bridge.gateOpen()) return;
   try {
     const relayUrl = relayUrlOf(process.env);
@@ -14069,19 +13951,19 @@ export function bridgeConnect(bridge: any) {
     ws.onopen = () => {
       if (bridge.ws !== ws) return;
       if (!bridge.gateOpen()) {
-        log("连接完成时窗口已关，放弃");
+        log("Window closed before connection finished; aborting");
         bridge.suspendConnection();
         return;
       }
       bridge.connected = true;
-      // 退避只在 auth_result.ok 之后清零：对端“握手成功但立刻断开、不回 auth”时，
-      // 在这里清零会让退避永远停在 1s，变成无限快连。
+      // Backoff is reset only after auth_result.ok: if the peer accepts the handshake and immediately disconnects without auth,
+      // resetting here would keep backoff stuck at 1s forever.
       bridge.lastInbound = Date.now();
       bridge.probeSentAt = 0;
       bridge.confirmedRoom = null;
-      log("已连接 relay:", relayUrl);
-      // 钥模式：每条连接生成新 clientNonce 并随 auth 帧带出（§3.3），挑战回来时按它签名；
-      // 无钥时 keyAuth 为 null，auth 帧与旧版逐字节一致。
+      log("Connected to relay:", relayUrl);
+      // Key mode: generate a fresh clientNonce per connection and send it in the auth frame (section 3.3), signing the challenge against it;
+      // without a key, keyAuth is null and the auth frame is byte-identical to legacy.
       bridge.pendingClientNonce = null;
       let keyAuth: any = null;
       if (bridge.deviceKey) {
@@ -14101,8 +13983,8 @@ export function bridgeConnect(bridge: any) {
     };
 
     ws.onmessage = (ev: any) => {
-      // 归属守卫：suspendConnection / 关窗 / 被新连接取代后，这条 socket 上已在途的帧一律不执行。
-      // 只挡记账不够——handle() 会真的注入消息、执行命令，与“窗口关闭立即断开”的承诺对不上。
+      // Ownership guard: after suspendConnection / window close / supersede, ignore any in-flight frames from this socket.
+      // Dropping bookkeeping isn't enough — handle() injects messages and runs commands, violating immediate disconnect on window close.
       if (bridge.ws !== ws) return;
       bridge.lastInbound = Date.now();
       bridge.probeSentAt = 0;
@@ -14112,31 +13994,31 @@ export function bridgeConnect(bridge: any) {
       } catch {
         return;
       }
-      // 顶层兜底（与 forward()「绝不能抛」同一条红线）：单帧处理出异常只丢这一帧并记日志，
-      // 不能冒泡进 ws 事件分发、把宿主进程的事件循环带下水。只记帧类型/命令名，不记帧内容。
+      // Top-level safety net (same invariant as forward()): an exception in one frame drops only that frame and logs it,
+      // never bubbling into ws dispatch and taking down the host event loop. Log only frame type/command, never payload.
       try {
         const r: any = bridge.handle(msg);
         if (r && typeof r.catch === "function") {
-          r.catch((e: any) => log("处理帧异步异常:", msg.type, e?.message || String(e)));
+          r.catch((e: any) => log("Async frame handling error:", msg.type, e?.message || String(e)));
         }
       } catch (e: any) {
-        log("处理帧异常（已丢弃该帧）:", msg.type, typeof msg.command === "string" ? msg.command : "", e?.message || String(e));
+        log("Frame handling error (frame dropped):", msg.type, typeof msg.command === "string" ? msg.command : "", e?.message || String(e));
       }
     };
 
     ws.onclose = () => {
-      if (bridge.ws !== ws) return; // 已被更新的连接取代（重连竞态）：旧 socket 的 close 不能把新连接标成断开
+      if (bridge.ws !== ws) return; // Superseded by a newer connection (reconnect race): old socket close must not mark new connection down
       bridge.socketGone();
       if (bridge.closing) return;
       if (bridge.authFailed) {
-        log("鉴权失败，不重连（修正 .env 的 PI_REMOTE_TOKEN 后重启 pi）");
+        log("Authentication failed; not reconnecting (fix PI_REMOTE_TOKEN in .env and restart pi)");
         return;
       }
       if (!bridge.gateOpen()) {
-        log("窗口未开，不重连");
+        log("Window is closed; not reconnecting");
         return;
       }
-      log("relay 连接断开，安排重连");
+      log("Relay connection closed; scheduling reconnect");
       bridge.scheduleReconnect();
     };
 
@@ -14146,20 +14028,19 @@ export function bridgeConnect(bridge: any) {
       } catch {}
     };
   } catch (e: any) {
-    log("连接失败:", e?.message);
+    log("Connection failed:", e?.message);
     bridge.scheduleReconnect();
   }
 }
 
-/** 鉴权截止：onopen 发完鉴权帧后挂上；AUTH_RESULT_TIMEOUT_MS 内没等到 auth_result 就关掉
- *  这条 socket，让既有 onclose → scheduleReconnect 接管。归属按 socket 认：回调触发时连接
- *  已被新连接取代、或已经鉴权成功，都不动手。 */
+/** Auth deadline: armed right after sending the auth frame in onopen; closes this socket if auth_result does not arrive within AUTH_RESULT_TIMEOUT_MS,
+ *  letting onclose -> scheduleReconnect take over. Scoped by socket identity so superseded or already-authed connections are untouched. */
 export function bridgeArmAuthDeadline(bridge: any, ws: any) {
   bridge.clearAuthDeadline();
   bridge.authTimer = setTimeout(() => {
     bridge.authTimer = null;
     if (bridge.ws !== ws || bridge.authed || bridge.closing) return;
-    log("连接后", Math.round(AUTH_RESULT_TIMEOUT_MS / 1000), "秒未收到鉴权结果（auth_timeout），关闭连接重连");
+    log("No auth result within", Math.round(AUTH_RESULT_TIMEOUT_MS / 1000), "seconds after connecting (auth_timeout); closing to reconnect");
     try { ws.close(); } catch {}
   }, AUTH_RESULT_TIMEOUT_MS);
   if (bridge.authTimer.unref) bridge.authTimer.unref();
@@ -14169,7 +14050,7 @@ export function bridgeClearAuthDeadline(bridge: any) {
   if (bridge.authTimer) { clearTimeout(bridge.authTimer); bridge.authTimer = null; }
 }
 
-/** 当前连接没了（收到 close，或被判定为半开连接主动丢弃）：清掉只属于这条连接的状态 */
+/** Current connection is gone (closed or dropped as half-open): clear per-connection state. */
 export function bridgeSocketGone(bridge: any) {
   bridge.connected = false;
   bridge.authed = false;
@@ -14177,7 +14058,7 @@ export function bridgeSocketGone(bridge: any) {
   bridge.clearAuthDeadline();
   bridge.confirmedRoom = null;
   bridge.probeSentAt = 0;
-  // 钥模式的连接级状态一并作废：clientNonce 单次有效、ACK 请求标记按连接重计
+  // Reset key-mode per-connection state: clientNonce is single-use and ACK request flag is per connection
   bridge.pendingClientNonce = null;
   bridge.ackRequestSent = false;
   // Gate A: a key_stale room may ask for the current content key once
@@ -14195,14 +14076,14 @@ export function bridgeSocketGone(bridge: any) {
   bridge.encWriteRejected = false;
   bridge.encRejectLogged = false;
   bridge.migrationTrailerSent = false;
-  // 接管门控随连接作废（重连后 relay 补发当前值）；持留 dialog 交回本机弹窗——
-  // 答案通道已断，继续持留只会让调用方干等到超时（fail-open 红线）
+  // Dialog takeover gate resets with the connection (relay re-sends on reconnect); release held dialogs back to local —
+  // the answer channel is gone, so holding them would only stall the caller until timeout (fail-open invariant).
   bridge.dialogGateHasViewers = false;
   try { bridge.releaseAllHeldDialogs("local"); } catch {}
   if (bridge.syncTimer) { clearTimeout(bridge.syncTimer); bridge.syncTimer = null; }
   bridge.pendingDelta = null;
   bridge.pendingTools.clear();
-  // 这条连接上的等待窗作废；重连后由快照/对齐补齐，不能把旧队列发到新 socket。
+  // Drop the image-address wait window for this connection; reconnect snapshot/alignment will reconcile without leaking old queues onto a new socket.
   bridge.dropPendingImageAddress();
 }
 
@@ -14213,21 +14094,21 @@ export function bridgeArmLiveness(bridge: any) {
   if (bridge.livenessTimer.unref) bridge.livenessTimer.unref();
 }
 
-/** 每 LIVENESS_TICK_MS 跑一次；返回判定结果给测试看 */
+/** Runs every LIVENESS_TICK_MS; returns the verdict for tests. */
 export function bridgeCheckLiveness(bridge: any, now: number = Date.now()): string {
   const prev = bridge.lastTick || now;
   bridge.lastTick = now;
   if (bridge.closing || !bridge.ws || !bridge.connected) return "idle";
   if (now - prev > LIVENESS_TICK_MS + WAKE_GAP_MS) {
-    bridge.reviveConnection(`定时器晚了 ${Math.round((now - prev) / 1000)}s，像是刚从睡眠中醒来`);
+    bridge.reviveConnection(`timer fired ${Math.round((now - prev) / 1000)}s late; likely woke from sleep`);
     return "wake";
   }
   if (bridge.probeSentAt) {
     if (now - bridge.probeSentAt < PROBE_DEAD_MS) return "probing";
-    bridge.reviveConnection(`探活 ${Math.round((now - bridge.probeSentAt) / 1000)}s 没有回应`);
+    bridge.reviveConnection(`no probe response after ${Math.round((now - bridge.probeSentAt) / 1000)}s`);
     return "dead";
   }
-  // 只在空闲、且 relay 已确认本连接拥有这个房间时探：sync 对不属于本连接的房间不回包；忙时补尾部会和在途事件抢先后
+  // Probe only when idle and relay has confirmed ownership of this room: sync is ignored for unowned rooms, and tail appends during busy turns race live events.
   if (!bridge.authed || !bridge.relayV3 || bridge.busy || !bridge.roomId || bridge.confirmedRoom !== bridge.roomId) return "ok";
   if (now - bridge.lastInbound < IDLE_PROBE_MS) return "ok";
   bridge.flushPending();
@@ -14236,11 +14117,11 @@ export function bridgeCheckLiveness(bridge: any, now: number = Date.now()): stri
   return "probe";
 }
 
-/** 丢掉疑似半开的连接，立刻另起一条。旧 socket 摘掉回调再关：半开时 close 握手可能永远等不到回音 */
+/** Drop a suspected half-open connection and open a new one immediately. Detach callbacks first because a half-open close handshake may never return. */
 export function bridgeReviveConnection(bridge: any, why: string) {
   const ws = bridge.ws;
   if (!ws) return;
-  log("relay 连接疑似已断（", why, "），丢弃旧连接立刻重连");
+  log("Relay connection appears dead (", why, "); dropping and reconnecting immediately");
   bridge.socketGone();
   bridge.detachSocket(ws);
   try { ws.close(); } catch {}
@@ -14266,16 +14147,16 @@ export function bridgeSend(bridge: any, obj: any, opts?: { essential?: boolean }
   try {
     payload = JSON.stringify(obj);
   } catch (e: any) {
-    // 循环引用/超深结构：必须留痕，否则远端只看到"命令超时"
-    log("发送序列化失败:", obj && obj.type, e?.message);
-    if (obj && obj.type === "command_result") return bridge.send({ type: "command_result", room: obj.room, id: obj.id, ok: false, code: "internal", error: "结果无法序列化：" + (e?.message || e) }, opts);
+    // Circular references / overly deep structures: record it, otherwise the remote side only sees a command timeout
+    log("Failed to serialize outgoing frame:", obj && obj.type, e?.message);
+    if (obj && obj.type === "command_result") return bridge.send({ type: "command_result", room: obj.room, id: obj.id, ok: false, code: "internal", error: "Result cannot be serialized: " + (e?.message || e) }, opts);
     return false;
   }
-  // 超过 relay local 通道单帧上限的帧会让 relay 直接断开连接（1009）→ 重连 → 再发 → 再断。
-  // 字符数 ×3 ≥ 字节数：绝大多数帧不用真的去算字节
+  // Frames exceeding relay's local channel max cause relay to disconnect (1009) -> reconnect -> resend -> disconnect loop.
+  // chars * 3 >= bytes: avoids measuring byteLength for most frames.
   if (payload.length * 3 > FRAME_MAX_BYTES && Buffer.byteLength(payload, "utf8") > FRAME_MAX_BYTES) {
     const smaller = oversizeFallback(obj, Buffer.byteLength(payload, "utf8"));
-    log("帧超过单帧上限，已降级:", obj && obj.type, (obj && obj.event && obj.event.type) || "", Math.round(payload.length / 1048576) + "MB");
+    log("Frame exceeded max frame size; degraded:", obj && obj.type, (obj && obj.event && obj.event.type) || "", Math.round(payload.length / 1048576) + "MB");
     if (!smaller) return false;
     try {
       payload = JSON.stringify(smaller);
@@ -14286,12 +14167,12 @@ export function bridgeSend(bridge: any, obj: any, opts?: { essential?: boolean }
   return bridge.sendRaw(payload, opts, obj && obj.type);
 }
 
-/** 关键帧把发送缓冲顶过硬上限：断开重连（不清退避；认证成功后会从 1s 重新开始）。
- *  不能在这里继续 send：bufferedAmount 只增不减会把 TUI 进程内存拖爆。 */
+/** Essential frame pushed send buffer past hard cap: disconnect and reconnect (keep backoff; auth success resets it to 1s).
+ *  Continuing to send would grow bufferedAmount without bound and exhaust TUI process memory. */
 export function bridgeReconnectForBacklog(bridge: any, what: string, buffered: number, bytes: number) {
   if (!bridge._backlogHardLogged || Date.now() - bridge._backlogHardLogged > 5000) {
     bridge._backlogHardLogged = Date.now();
-    log("发送背压超过硬上限，断开重连:", what || "raw", "buffered=", Math.round(buffered / 1048576) + "MB", "frame=", Math.round(bytes / 1048576) + "MB");
+    log("Send backlog exceeded hard cap; disconnecting to reconnect:", what || "raw", "buffered=", Math.round(buffered / 1048576) + "MB", "frame=", Math.round(bytes / 1048576) + "MB");
   }
   const ws = bridge.ws;
   bridge.socketGone();
@@ -14302,16 +14183,16 @@ export function bridgeReconnectForBacklog(bridge: any, what: string, buffered: n
   if (!bridge.closing && !bridge.authFailed && bridge.gateOpen()) bridge.scheduleReconnect();
 }
 
-/** 发送已序列化好的字符串（快照等大帧：避免 stringify → parse → stringify 的双倍 CPU） */
+/** Send a pre-serialized JSON string (used for snapshots and large frames to avoid stringify -> parse -> stringify CPU overhead). */
 export function bridgeSendRaw(bridge: any, payload: string, opts?: { essential?: boolean }, what?: string): boolean {
   if (!bridge.ws || !bridge.connected) return false;
   const essential = !!(opts && opts.essential);
   const buffered = Number(bridge.ws.bufferedAmount) || 0;
-  // 背压：慢网络下 bufferedAmount 无人理会会让 TUI 进程内存持续膨胀
+  // Backpressure: unchecked bufferedAmount on slow networks would grow TUI memory indefinitely
   if (!essential && buffered > (bridge.constructor as any).SEND_BACKLOG_BYTES) {
     if (!bridge._backlogLogged || Date.now() - bridge._backlogLogged > 5000) {
       bridge._backlogLogged = Date.now();
-      log("发送背压：丢弃可丢帧", what || "", "buffered=", buffered);
+      log("Send backpressure: dropping droppable frame", what || "", "buffered=", buffered);
     }
     return false;
   }
@@ -14326,7 +14207,7 @@ export function bridgeSendRaw(bridge: any, payload: string, opts?: { essential?:
     bridge.ws.send(payload);
     return true;
   } catch (e: any) {
-    log("发送失败:", what || "raw", e?.message);
+    log("Send failed:", what || "raw", e?.message);
     return false;
   }
 }
@@ -14339,7 +14220,7 @@ export function bridgeArmCoalesce(bridge: any, ms: number) {
   }, ms);
 }
 
-/** 把挂起的合并帧按到达顺序发出。任何非合并事件发送前都必须先调用它，保证远端看到的顺序与本机一致 */
+/** Flush queued coalesced frames in arrival order. Call before sending any non-coalesced event so remote order matches local order. */
 export function bridgeFlushPending(bridge: any) {
   if (bridge.coalesceTimer) { clearTimeout(bridge.coalesceTimer); bridge.coalesceTimer = null; }
   if (bridge.pendingDelta) {
@@ -14387,7 +14268,7 @@ export function bridgeSendEvent(bridge: any, ev: any, essential: boolean) {
     if (bridge.encWriteRejected && BODY_EVENT_TYPES.has(ev.type)) {
       if (!bridge.encRejectLogged) {
         bridge.encRejectLogged = true;
-        log("错误：relay 已以 crypto_required 拒绝本房的加密写入，已停止发送正文（不会回退明文）；请先处理 relay 侧问题");
+        log("Error: relay rejected encrypted write for this room with crypto_required; stopping body sends (will not fall back to plaintext). Fix the relay-side issue first.");
       }
       return;
     }
@@ -14397,18 +14278,18 @@ export function bridgeSendEvent(bridge: any, ev: any, essential: boolean) {
   bridge.send({ type: "event", room: bridge.roomId, event: ev }, { essential });
 }
 
-/** 流式草稿截断记录：累计字符数只做诊断；5 秒内最多写一行日志，避免每帧刷盘。 */
+/** Record streaming draft truncation: cumulative count is for diagnostics only; log at most once every 5s. */
 export function bridgeNoteStreamTruncated(bridge: any, type: string, dropped: number) {
   if (dropped <= 0) return;
   bridge.streamTruncatedChars += dropped;
   const now = Date.now();
   if (!bridge._streamTruncatedLoggedAt || now - bridge._streamTruncatedLoggedAt > 5000) {
     bridge._streamTruncatedLoggedAt = now;
-    log("流式草稿超过上限，已截断:", type, "丢弃", dropped, "字符，累计", bridge.streamTruncatedChars);
+    log("Streaming draft exceeded limit and was truncated:", type, "dropped", dropped, "chars, total", bridge.streamTruncatedChars);
   }
 }
 
-/** text/thinking delta 入口先封顶：单条超大 delta 也不进 pendingDelta。 */
+/** Cap text/thinking deltas on ingress so a single oversized delta never enters pendingDelta. */
 export function bridgeCapDeltaEvent(bridge: any, ev: any) {
   const a = ev && ev.type === "message_update" ? ev.assistantMessageEvent : null;
   if (!a || (a.type !== "text_delta" && a.type !== "thinking_delta") || typeof a.delta !== "string") return ev;
@@ -14417,7 +14298,7 @@ export function bridgeCapDeltaEvent(bridge: any, ev: any) {
   return { ...ev, assistantMessageEvent: { ...a, delta: a.delta.slice(0, STREAM_DELTA_MAX_CHARS) } };
 }
 
-/** 合并时只保留剩余额度，超出部分计数后丢弃（message_end 会补权威全文）。 */
+/** Append only up to remaining budget while coalescing; excess is counted and dropped (message_end carries authoritative full text). */
 export function bridgeAppendDelta(bridge: any, pending: any, a: any) {
   const cur = pending.assistantMessageEvent.delta;
   if (cur.length >= STREAM_DELTA_MAX_CHARS) {
@@ -14433,7 +14314,7 @@ export function bridgeAppendDelta(bridge: any, pending: any, a: any) {
   bridge.noteStreamTruncated(a.type, a.delta.length - room);
 }
 
-/** 已投影的事件入口：有 message_end 在等图片地址时先排队，保证顺序不变 */
+/** Entry point for projected events: queue while a message_end is waiting for its image address to preserve order. */
 export function bridgeEmitEvent(bridge: any, ev: any) {
   if (!ev || !bridge.roomId) return;
   if (bridge.pendingImageAddress) {
@@ -14443,7 +14324,7 @@ export function bridgeEmitEvent(bridge: any, ev: any) {
   bridge.emitEventNow(ev);
 }
 
-/** 真正进入合并/发送队列；等待图片地址的 message_end 补完地址后也从这里发出。 */
+/** Actually enter the coalesce/send pipeline; a paused message_end also emits through here once addressed. */
 export function bridgeEmitEventNow(bridge: any, ev: any) {
   if (!ev || !bridge.roomId) return;
   ev = bridge.capDeltaEvent(ev);
@@ -14463,7 +14344,7 @@ export function bridgeEmitEventNow(bridge: any, ev: any) {
   }
   if (ev.type === "tool_execution_update" && ev.toolCallId) {
     if (bridge.pendingDelta) bridge.flushPending();
-    // partialResult 是累积全量：同一工具只需要最新一帧
+    // partialResult is cumulative: only the latest frame per tool call is needed
     bridge.pendingTools.delete(String(ev.toolCallId));
     bridge.pendingTools.set(String(ev.toolCallId), ev);
     bridge.armCoalesce(TOOL_UPDATE_COALESCE_MS);
@@ -14474,8 +14355,8 @@ export function bridgeEmitEventNow(bridge: any, ev: any) {
   bridge.sendEvent(ev, !DROPPABLE_FORWARD.has(ev.type));
 }
 
-/** 从当前分支里找回“这条 message 对应的持久化条目”。只认对象同一性（pi 的
- *  SessionManager.appendMessage(event.message) 存的就是同一个对象），不做内容相似匹配。 */
+/** Find the persisted session entry for this message in the current branch. Matches by object identity only
+ *  (pi's SessionManager.appendMessage(event.message) stores the exact same object), never by content similarity. */
 export function bridgePersistedMessageEntry(bridge: any, message: any): { entryId: string; raw: any[] } | null {
   if (!message) return null;
   let sm: any = null;
@@ -14503,7 +14384,7 @@ export function bridgePersistedMessageEntry(bridge: any, message: any): { entryI
       if (hit) return hit;
     }
   }
-  // 有的 runtime/测试只暴露 leaf：回读 leaf 同样只认对象同一性，内容像不算。
+  // Some runtimes/tests only expose leaf: read back leaf by object identity only, never by similar content.
   try {
     if (typeof sm.getLeafId === "function" && typeof sm.getEntry === "function") {
       const leafId = sm.getLeafId();
@@ -14516,8 +14397,8 @@ export function bridgePersistedMessageEntry(bridge: any, message: any): { entryI
   return null;
 }
 
-/** message_end 先挂起（只有投影里出现 omit 图片才挂）：pi 已经持久化时这里第一时间补地址；
- *  还没持久化就微任务/下一拍再回读，最多几十次；拿不到就原样发出，不猜。 */
+/** Pause message_end (only if its projection has an omitted image): attach address right away if already persisted,
+ *  otherwise retry on microtask/next tick up to a few dozen times; if still not found, emit unchanged without guessing. */
 export function bridgeBeginImageAddressWait(bridge: any, event: any, frame: any): boolean {
   if (!event || event.type !== "message_end" || !frame || frame.type !== "message_end") return false;
   if (!rawHasAddressableImage(event.message) || !projectedHasOmittedImage(frame.message)) return false;
@@ -14526,10 +14407,10 @@ export function bridgeBeginImageAddressWait(bridge: any, event: any, frame: any)
   const canLookup = sm && (typeof sm.getBranch === "function" || typeof sm.getEntries === "function" ||
     (typeof sm.getLeafId === "function" && typeof sm.getEntry === "function"));
   if (!canLookup) return false;
-  // 之前若还有一条在等（极端的同步连发），先把它按无地址原样放出去，避免覆盖/乱序。
+  // If a previous entry is still waiting (extreme synchronous burst), flush it unaddressed to avoid overwriting or reordering.
   if (bridge.pendingImageAddress) bridge.finishImageAddress(null);
   if (bridge.pendingDelta || bridge.pendingTools.size) bridge.flushPending();
-  // 有的 runtime 会先把消息放进 branch 再发扩展事件：能同步定位就不引入等待。
+  // Some runtimes append to the branch before emitting the extension event: attach synchronously to avoid waiting.
   const syncHit = bridge.persistedMessageEntry(event.message);
   if (syncHit) {
     bridge.emitEvent(addressProjectedFrame(frame, syncHit.raw, syncHit.entryId));
@@ -14576,7 +14457,7 @@ export function bridgeResolveImageAddress(bridge: any) {
   bridge.scheduleImageAddressResolve();
 }
 
-/** entry_appended 自带真实条目 id：如果正好是挂起的那条，立刻补地址放行。 */
+/** entry_appended carries the real entry id: if it matches the pending message, attach its address and release immediately. */
 export function bridgeTryResolveImageAddress(bridge: any, entry: any): boolean {
   const p = bridge.pendingImageAddress;
   if (!p || !entry || typeof entry !== "object" || typeof entry.id !== "string" || !entry.id) return false;
@@ -14590,8 +14471,8 @@ export function bridgeTryResolveImageAddress(bridge: any, entry: any): boolean {
   return true;
 }
 
-/** 放行挂起的 message_end：能定位就补 entryId/blockIndex（原数组下标），然后把等待期间
- *  排队的事件按原顺序发出。拿不到地址时 frame 原样发出，不在消息上伪造任何定位字段。 */
+/** Release the paused message_end: attach entryId/blockIndex (original array index) if found, then emit queued events in original order.
+ *  If no address was resolved, emit the frame unchanged without fabricating location fields. */
 export function bridgeFinishImageAddress(bridge: any, hit: { entryId: string; raw: any[] } | null) {
   const p = bridge.pendingImageAddress;
   if (!p) return;
@@ -14607,27 +14488,27 @@ export function bridgeDropPendingImageAddress(bridge: any) {
   bridge.pendingImageAddress = null;
 }
 
-/** 当前分支里最近一份任务清单（todo 工具结果 / plan-mode entry）；没有返回 null。 */
+/** Most recent task list in the current branch (todo tool result / plan-mode entry), or null if none. */
 export function bridgeBranchTaskList(bridge: any): any | null {
   try {
     const sm = bridge.ctx && bridge.ctx.sessionManager;
     if (!sm || typeof sm.getBranch !== "function") return null;
     return taskListFromBranch(sm.getBranch() || []);
   } catch {
-    // sessionManager getter 在 runtime 失效时直接抛（同 bindSession）
+    // sessionManager getter throws when runtime is stale (same as bindSession)
     return null;
   }
 }
 
-/** 对齐/快照之后补发任务清单：分支里有状态才发（空清单只在明确清空时发，不伪造）。
- *  不带 seq/rev，relay 按房间缓存后给新观众补发。 */
+/** Re-emit task list after sync/snapshot: emit only when the branch has state (never fabricate an empty list).
+ *  Carries no seq/rev; relay caches it per room and replays it to late-joining viewers. */
 export function bridgePushTaskList(bridge: any) {
   const state = bridge.branchTaskList();
   if (state) bridge.emitEvent(state);
 }
 
-/** todo 工具执行结束：用本次 result.details 即时发（此刻 toolResult 可能还没进分支）。
- *  嵌套调用（parentToolCallId）不进主分支，非 todo 工具不发。 */
+/** After a todo tool finishes: emit immediately from result.details (toolResult may not be on the branch yet).
+ *  Ignore nested calls (parentToolCallId) and non-todo tools. */
 export function bridgePushTaskListFromTool(bridge: any, event: any) {
   if (!event || event.parentToolCallId) return;
   if (!isTodoToolName(event.toolName)) return;
@@ -14637,7 +14518,7 @@ export function bridgePushTaskListFromTool(bridge: any, event: any) {
   bridge.emitTaskList(tasks, "todo", Date.now());
 }
 
-/** plan-mode 扩展 appendEntry 的即时推送（会话内状态变化不一定伴随工具执行）。 */
+/** Immediate push for plan-mode appendEntry (state updates inside a session don't always accompany a tool execution). */
 export function bridgePushTaskListFromEntry(bridge: any, entry: any) {
   const plan = taskListFromPlanEntry(entry);
   if (!plan) return;
@@ -14654,7 +14535,7 @@ export function bridgeEmitTaskList(bridge: any, tasks: TaskItem[], source: TaskS
 // ================ [source: extension/src/bridge.ts] ================
 export class Bridge {
 
-  /** 路径规则与上报的平台标识按它来；测试可改成别的平台 */
+  /** Path rules and reported platform identifier follow this; tests may override */
   platform: string = process.platform;
 
   ws: any = null;
@@ -14667,7 +14548,7 @@ export class Bridge {
 
   reconnectTimer: any = null;
 
-  /** 本条连接的鉴权截止定时器（connect 时挂、auth_result / 连接作废时清） */
+  /** Auth deadline timer for this connection (armed on connect, cleared on auth_result / socket teardown) */
   authTimer: any = null;
 
   closing = false;
@@ -14676,23 +14557,23 @@ export class Bridge {
 
   lastTick = 0;
 
-  /** 本条连接最后一次收到 relay 帧的时刻；探活帧发出的时刻（0 = 没有在等回应） */
+  /** Timestamp of the last frame received from relay on this connection; timestamp when a probe frame was sent (0 = not waiting) */
   lastInbound = 0;
 
   probeSentAt = 0;
 
-  /** 本条连接上 relay 回过 room_registered 的房间：没确认归属前 sync 会被 relay 静默丢弃，不能拿来探活 */
+  /** Room confirmed via room_registered on this connection: before ownership is confirmed, relay silently drops sync frames, so it must not be used for probing */
   confirmedRoom: string | null = null;
 
   roomId: string | null = null;
 
   sessionName: string | null = null;
 
-  /** 仅本机刚改名时才用 sessionName 覆盖清单，避免把旧名字反复写回 */
+  /** Only overwrite the manifest with sessionName right after a local rename, to avoid repeatedly writing back stale names */
   nameDirty = false;
 
-  /** runSessionOp / navigateTreeWithSummary 改写 SessionManager 后 AgentSession.state.messages 可能仍带旧上下文，
-   *  通过 context 钩子把模型上下文与 SessionManager.buildSessionContext() 重新对齐。 */
+  /** After runSessionOp / navigateTreeWithSummary mutates SessionManager, AgentSession.state.messages may still hold stale context;
+   *  use the context hook to realign the model context with SessionManager.buildSessionContext(). */
   sessionContextDirty = false;
 
   preSwitchMessages: any[] = [];
@@ -14711,11 +14592,11 @@ export class Bridge {
 
   busy = false;
 
-  /** 这一轮运行被用户停止了：到下一次 before_agent_start / agent_start 前，收尾事件都带 stopped:true。
-   *  pi 停止后可能再起一个 turn、以「请求被中断」（stopReason=error）收尾，各端靠它不报出错也不报完成。 */
+  /** This turn was stopped by the user: until the next before_agent_start / agent_start, trailing events carry stopped:true.
+   *  After stopping, pi may start one more turn that ends as "request aborted" (stopReason=error); clients rely on this flag to show neither error nor completion. */
   turnStopped = false;
 
-  /** 命令串行队列：会改状态的远端命令逐个执行，避免 set_model/compact 等交错（只读命令不排队） */
+  /** Serial command queue: state-mutating remote commands execute one at a time so set_model/compact etc. never interleave (read-only commands bypass the queue) */
   cmdQueue: Promise<any> = Promise.resolve();
 
   pi: any = null;
@@ -14733,14 +14614,14 @@ export class Bridge {
   /** Set to true when the user explicitly runs `/pi-remote offline` in this pi session. */
   autoStopped = false;
 
-  /** 独立窗口（Windows 控制台 / macOS Terminal）启动时 attach 注入的 PID 文件与停机监听 */
+  /** PID file and stop-signal watcher injected by attach when launched in a standalone window (Windows console / macOS Terminal) */
   pidFilePath: string | null = null;
 
   pidStopTimer: any = null;
 
   pidStopping = false;
 
-  /** 连接窗口监视：文件出现立刻连，消失或过期立刻断，窗口外不重连 */
+  /** Connection window watcher: connect immediately when the file appears, disconnect when missing or expired, never reconnect outside the window */
   attachWatcher: any = null;
 
   watchRetry: any = null;
@@ -14759,44 +14640,44 @@ export class Bridge {
 
   indexCache = new Map<string, any>();
 
-  /** 测试可替换。缺省走 SessionManager.list(cwd) */
+  /** Overridable in tests. Defaults to SessionManager.list(cwd) */
   sessionLister: any = null;
 
   _unknownLogged = false;
 
-  /** P10：usage 刷新串行队列（relay 的 usage_refresh 合并执行，避免并发扫描） */
+  /** P10: serial queue for usage refreshes (coalesces relay usage_refresh requests to avoid concurrent scans) */
   usageQueue: Promise<any> = Promise.resolve();
 
-  /** relay 回过 unknown_type(room_label)：旧版 relay，改名走 room_register */
+  /** Relay responded with unknown_type(room_label): legacy relay, fall back to full room_register for renames */
   noRoomLabel = false;
 
-  /** relay 回过 unknown_type(file_cache_*)：旧版 relay，停止引用文件预上传 */
+  /** Relay responded with unknown_type(file_cache_*): legacy relay, stop prefetching referenced files */
   noFileCache = false;
 
-  /** 本机已预上传到中转 5 分钟缓存的文件去重表：(roomId + realPath) -> { mtimeMs, size, uploadedAt } */
+  /** Deduplication table of files prefetched to the relay's 5-minute cache: (roomId + realPath) -> { mtimeMs, size, uploadedAt } */
   prefetchedFiles: Map<string, { mtimeMs: number; size: number; uploadedAt: number }> = new Map();
 
   _manifestSkipLogged = false;
 
-  /** 已打过日志的连接窗口关闭原因（避免 5 秒轮询/文件事件反复刷同一行） */
+  /** Last logged reason why the connection window is closed (prevents 5s polling/file events from spamming the same line) */
   _gateHintKey = "";
 
-  /** 流式草稿被截断的累计字符数（诊断用；只增计数，不留原文） */
+  /** Cumulative character count truncated from streaming drafts (for diagnostics; counter only, no raw text retained) */
   streamTruncatedChars = 0;
 
-  /* ---------------- 对话框观察 tap 的状态（机制与纪律见 buildDialogOpen 上方注释） ---------------- */
-  /** 已 wrap 的 ui 对象（身份比对：宿主重设 context 换了对象就重装） */
+  /* ---------------- Dialog observation tap state (see comment above buildDialogOpen for mechanism and invariants) ---------------- */
+  /** Wrapped ui object (identity check: reinstall if host replaces context with a new ui object) */
   tapUi: any = null;
 
-  /** 方法名 → 原函数：会话关闭时还原，只在仍是 tapSink 属主时做 */
+  /** Method name -> original function: restored on session close only while still the tapSink owner */
   tapOriginals = new Map<string, any>();
 
-  /** off=未装 / ok=捕获中 / failed=自检判失效（已回退信号模式，仍会自愈重试） */
+  /** off=not installed / ok=capturing / failed=self-check failed (fell back to signal mode; still self-heals) */
   tapState: "off" | "ok" | "failed" = "off";
 
   tapCaptures = 0;
 
-  /** 连续未命中的 ui_prompt_start 计数（dialog 类），命中捕获即清零 */
+  /** Consecutive missed ui_prompt_start signals (dialog kind); reset to 0 on capture */
   tapMissed = 0;
 
   tapLastCaptureAt = 0;
@@ -14805,20 +14686,20 @@ export class Bridge {
 
   tapSeq = 0;
 
-  /** 已捕获未关闭的 dialog：dialogId → startedAt */
+  /** Captured, still-open dialogs: dialogId -> startedAt */
   tapOpenDialogs = new Map<string, number>();
 
-  /* ---------------- 对话框应答接管（O2，定版说明第一部分 §2） ----------------
-   * 默认开（与 ask_user 同口径，PI_REMOTE_DIALOG_REMOTE_ANSWER=0 显式退出）；
-   * 运行时仍经 relay 命令帧 dialog_answer_switch 动态切换、仅内存持有；
-   * 门控 = 开关开 AND relay 推送的 viewer 在线状态（dialog_gate 帧）为真，两条同真才接管。
-   * 无 viewer 在线时仍自动回落本机终端弹窗，viewer 离场立即交回本机。 */
+  /* ---------------- Remote dialog answer takeover (O2, design doc part 1 section 2) ----------------
+   * On by default (same as ask_user; set PI_REMOTE_DIALOG_REMOTE_ANSWER=0 to opt out);
+   * toggled dynamically at runtime via relay frame dialog_answer_switch (in-memory only);
+   * gate = switch ON AND relay-pushed viewer presence (dialog_gate frame) true; both must hold to take over.
+   * When no viewer is online, falls back to the local terminal dialog; immediately releases back to local when viewers leave. */
   dialogAnswerEnabled = process.env.PI_REMOTE_DIALOG_REMOTE_ANSWER !== "0";
 
   dialogGateHasViewers = false;
 
-  /** 本机等待中的可回收 ask_user 弹窗回调集合：当 viewer 回到房间或开启网页回答时，
-   *  通过 AbortSignal 干净收起本机选择器并无缝升级为远程可答卡。 */
+  /** Callbacks for reclaimable local ask_user dialogs waiting in the terminal: when a viewer rejoins the room or enables web answering,
+   *  cleanly cancel the local picker via AbortSignal and seamlessly promote it to a remote answerable card. */
   reclaimableLocalDialogs = new Set<() => void>();
 
   /* ---------------- G1/G2 producer state (in-memory only; see the G1/G2 section) ----------------
@@ -14829,7 +14710,7 @@ export class Bridge {
    * Runtime changes still arrive via ask_user_switch / approval_gate_switch. */
   askUserEnabled = process.env.PI_REMOTE_ASK_USER !== "0";
 
-  /** registerTool 抛错（如同名冲突由宿主拒绝）后置真：ask 永远保持未激活 */
+  /** Set true if registerTool throws (e.g. host rejects duplicate tool name): ask_user stays inactive permanently */
   askUserRegisterFailed = false;
 
   _askConflictLogged = false;
@@ -14842,23 +14723,23 @@ export class Bridge {
 
   approvalGateList: string[] = (process.env.PI_REMOTE_APPROVAL_GATE_TOOLS || "").split(",").map((s) => s.trim()).filter(Boolean);
 
-  /** 审批执行范围（read-only / workspace / full）与免审 bash 命令名单（仅内存，由浏览器按偏好同步）。 */
+  /** Approval scope (read-only / workspace / full) and bash command allowlist (in-memory only, synced from browser preferences). */
   approvalScope: ApprovalPolicyScope = "workspace";
 
   approvalCommandAllowlist: string[] = [];
 
-  /** 「本会话都允许」的工具名集合（仅内存，随会话切换清空、不落盘，§4.3） */
+  /** Tools allowed for this session (in-memory only, cleared on session switch, never persisted; section 4.3) */
   approvalSessionAllow = new Set<string>();
 
-  /* ---------------- 设备钥状态（加密阶段 1，§3） ----------------
-   * deviceKey 在 start() 时按 PI_REMOTE_DEVICE_KEY_FILE 加载；null = 无钥或已回退令牌，
-   * 此时本节全部逻辑不启用、桥行为与旧版一致。私钥只存内存 KeyObject，不进日志/帧。 */
+  /* ---------------- Device key state (encryption phase 1, section 3) ----------------
+   * deviceKey is loaded from PI_REMOTE_DEVICE_KEY_FILE in start(); null = no key or fell back to token,
+   * in which case everything in this section stays disabled and bridge behavior matches legacy. Private keys stay in memory as KeyObjects only, never in logs or frames. */
   deviceKey: any = null;
 
-  /** 本条连接 auth 帧带出的 clientNonce（钥模式）：auth_challenge 回来时按它签名；连接作废即清 */
+  /** clientNonce carried by this connection's auth frame (key mode): signed when auth_challenge arrives; cleared when connection drops */
   pendingClientNonce: string | null = null;
 
-  /** 本条连接已发过 content_key_request（每条连接至多发一次；持有 ACK 后不再发） */
+  /** Whether content_key_request has been sent on this connection (at most once per connection; skipped once ACK is held) */
   ackRequestSent = false;
 
   /** Whether the post-auth catch-up (onAuthSuccess) already ran on this
@@ -14943,73 +14824,73 @@ export class Bridge {
 
   private sealFaultAnnounced = false;
 
-  /** 接管持留的 dialog：dialogId → HeldDialog（含排队中的）。同一时刻只一个 active。 */
+  /** Held dialogs awaiting remote answer: dialogId -> HeldDialog (including queued ones). Only one is active at a time. */
   dialogHeld = new Map<string, any>();
 
   dialogHeldQueue: string[] = [];
 
   dialogActiveId: string | null = null;
 
-  /** 已交回本机、仍在本机开着的 dialog：dialogId → { kind, args, startedAt }（发现 A-5）。
-   *  断线时 relay 清槽并广播 gone，桥重连 sync 完成后按此表重发观察形态 dialog_open，
-   *  否则等待卡 / 注意力对这些 dialog 断粮；startedAt 沿用原值，时限不重算。 */
+  /** Dialogs released back to local that are still open locally: dialogId -> { kind, args, startedAt } (finding A-5).
+   *  When disconnected, relay clears slots and broadcasts gone; after reconnect sync completes, republish observe-only dialog_open frames from this map,
+   *  so waiting cards / attention indicators don't lose them; startedAt keeps its original value so timeouts are not reset. */
   localOpenDialogs = new Map<string, any>();
 
-  /** 交回本机的串行链（发现 A-4）：等待交回的 entry 与在飞标记——前一个在本机落定
-   *  后才调起下一个的原方法，与本机单焦点对齐。 */
+  /** Serial chain for releasing dialogs back to local (finding A-4): queued entries and busy flag so the next original method is called only
+   *  after the previous one settles locally, matching single-focus local UI semantics. */
   dialogLocalReleaseQueue: any[] = [];
 
   dialogLocalReleaseBusy = false;
 
-  /** setStatus 自建状态表：key → text（text 空即删 key，等价本机 footer 的状态行） */
+  /** Self-maintained setStatus map: key -> text (empty text deletes key, matching local footer status lines) */
   extStatusByKey = new Map<string, string>();
 
-  /** setWidget 自建表：key → { key, lines?, placement?, factory? } */
+  /** Self-maintained setWidget map: key -> { key, lines?, placement?, factory? } */
   extWidgets = new Map<string, any>();
 
   extTitle: string | null = null;
 
-  /** setWorking* 原文：{ message?, visible?, indicatorFrames?, hiddenThinkingLabel? } */
+  /** Raw setWorking* state: { message?, visible?, indicatorFrames?, hiddenThinkingLabel? } */
   extWorking: any = null;
 
   private _streamTruncatedLoggedAt = 0;
 
-  /** 压缩中标记：由 compaction_start/compaction_end 事件维护，供 get_state.isCompacting（官方字段） */
-  /** 鉴权失败后停止重连：token 错时每秒重连一次只会把日志和流量刷爆 */
+  /** Compaction-in-progress flag: maintained by compaction_start/compaction_end events for get_state.isCompacting (official field) */
+  /** Stop reconnecting after auth failure: retrying every second on a bad token only floods logs and traffic */
   private authFailed = false;
 
   private compacting = false;
 
-  /** 正在执行的远程 bash（id -> AbortController）：abort_bash 命令取消用。
-   *  探针实测（probe8）：pi.exec 认 signal，abort 后返回 killed:true。 */
+  /** Running remote bash processes (id -> AbortController) for cancellation via abort_bash.
+   *  Verified via probe8: pi.exec respects signal and returns killed:true when aborted. */
   private runningBash = new Map<string, AbortController>();
 
-  /** 上次推送的用量帧 payload（去重：没变就不发） */
+  /** Last pushed usage frame payload (dedupe: skip sending if unchanged) */
   private _lastUsagePayload = "";
 
-  /** 忙时待发正文。pi 1.0.2 的 queue_update 只进会话总线，扩展收不到，只能从 input 自己记。 */
+  /** Pending message bodies while busy. In pi 1.0.2 queue_update only goes to the session bus and extensions cannot observe it, so track them from input events. */
   private steeringQueue: string[] = [];
 
   private followUpQueue: string[] = [];
 
-  /** 上次发出的两侧正文。一开始就是空：空队列上的 message_start 不再多发一帧。 */
+  /** Signature of the last emitted queue pair. Starts empty so message_start on an empty queue does not emit an extra frame. */
   private queueSig = "[]\n[]";
 
-  /** 远程自管待发缓冲：只放远程消息，按入队顺序保存；pending 可编辑/取消。 */
+  /** Self-managed remote pending queue: holds only remote messages in enqueue order; pending items can be edited or canceled. */
   private remoteQueue: RemoteQueueItem[] = [];
 
-  /** 状态帧版本号：每次入队/编辑/取消/状态变化 +1，网页只按整帧替换。 */
+  /** State frame revision: incremented on every enqueue/edit/cancel/status change; web clients replace the full snapshot. */
   private remoteQueueRev = 0;
 
-  /** 注入入口防重入：deliverText 可能同步触发 message_start → forward → 再次 refresh。 */
+  /** Re-entrancy guard for injection: deliverText may synchronously trigger message_start -> forward -> refresh. */
   private remoteQueueFlushing = false;
 
-  /** 立即发送先 abort 当前 run，期间禁止 agent_settled 把其他 pending 批量注入。 */
+  /** Send-now aborts the current run first; prevent agent_settled from batch-injecting other pending items meanwhile. */
   private remoteQueueInterrupting = false;
 
-  /** 实时 message_end 的图片地址等待窗：pi 先发扩展事件、后 appendMessage，此刻拿不到 entryId。
-   *  只对“投影里有 omit 图片”的消息挂起；持久化后回读 branch 拿到真实条目再随同一帧下发地址。
-   *  等待期间后面的事件全部排队，保证远端看到的事件顺序不变。拿不到就原样发出，绝不猜。 */
+  /** Image-address wait window for live message_end: pi emits the extension event before appendMessage, so entryId isn't available yet.
+   *  Only pauses frames whose projection contains an omitted image; after persistence, reads back the branch to attach the real entry address before sending.
+   *  Subsequent events queue while waiting to preserve remote event order. If the entry cannot be found, emit unchanged without guessing. */
   private pendingImageAddress: {
     roomId: string;
     frame: any;
@@ -15023,29 +14904,29 @@ export class Bridge {
 
   activeShell: ActiveShellState | null = null;
 
-  /** 发送缓冲上限：可丢帧超过它就丢；关键帧（快照/状态/回包）另有一个硬上限。 */
+  /** Soft send buffer cap: droppable frames are discarded above this; essential frames (snapshots/state/replies) have a separate hard cap. */
   static readonly SEND_BACKLOG_BYTES = 4 * 1024 * 1024;
 
-  /** 关键帧硬上限：一帧最大 12MB + 4MB 软上限。超过说明网络长时间跟不上，
-   *  再硬发只会让 bufferedAmount（TUI 进程内存）无界增长；断开重连让 relay 侧重新对齐。 */
+  /** Hard cap for essential frames: 12 MB max frame + 4 MB soft cap. Exceeding this means the network is falling behind for too long;
+   *  continuing to send would grow bufferedAmount (TUI memory) without bound. Disconnect and reconnect so the relay can realign. */
   static readonly SEND_BACKLOG_MAX_BYTES = FRAME_MAX_BYTES + Bridge.SEND_BACKLOG_BYTES;
 
   private _backlogLogged = 0;
 
   private _backlogHardLogged = 0;
 
-  /* ---------- 事件合并（保序）：流式 delta 拼接、工具中间输出按 toolCallId 取最新 ---------- */
+  /* ---------- Event coalescing (order-preserving): merge streaming deltas, keep latest partial tool output per toolCallId ---------- */
   private pendingDelta: any = null;
 
   private pendingTools = new Map<string, any>();
 
   private coalesceTimer: any = null;
 
-  /** 分支世代（epoch）：同一 Bridge 实例里换分支（navigate_tree / 终端 /tree）后 +1。
-   *  relay 收到**同一 instance** 的 epoch 变化 → store.reset()，随后的对齐必然走全量 seed，
-   *  否则新旧分支消息会在存储里并集。
-   *  instance 是本 Bridge 的随机 id：pi 重启 / runtime 重载后 instance 变了，epoch 从 1 重来
-   *  不代表换了分支——relay 不清库，由 room_registered 的首尾 hash 判断能否只补尾部。 */
+  /** Branch epoch: incremented after switching branches (navigate_tree / terminal /tree) within the same Bridge instance.
+   *  When relay sees an epoch change from the **same instance**, it calls store.reset() so alignment seeds in full,
+   *  preventing messages from old and new branches from merging into the store.
+   *  instance is a random ID for this Bridge: after pi restart / runtime reload, instance changes and epoch restarting at 1
+   *  does not mean a branch switch — relay keeps storage and checks room_registered head/tail hashes to decide whether tail append suffices. */
   private static nextGeneration = 1;
 
   private gen = 1;
@@ -15054,18 +14935,18 @@ export class Bridge {
 
   private readonly instance = crypto.randomBytes(6).toString("hex");
 
-  /* ---------- 镜像同步：先问 relay 有多少，再决定只补尾部（append）还是推全量 ---------- */
+  /* ---------- Mirror sync: ask relay how many messages it holds, then either append the tail or push a full snapshot ---------- */
   private syncTimer: any = null;
 
   private probeTimer: any = null;
 
-  /** relay 回过 room_registered = 支持 v3 对齐协议（sync / append / snapshot_request） */
+  /** Relay replied with room_registered = supports v3 sync protocol (sync / append / snapshot_request) */
   private relayV3 = false;
 
-  /** v4 relay 在 auth_result 里声明的能力；旧 relay 不带时为 null，退回按回包猜 */
+  /** Capabilities declared by v4 relay in auth_result; null for older relays (fall back to inferring from responses) */
   relayCaps: Set<string> | null = null;
 
-  /** 这条连接是按设备令牌（token）还是共享令牌（legacy）登录的 */
+  /** Whether this connection authenticated with a device token (token) or shared token (legacy) */
   relayAuth: string | null = null;
 
   private pendingDeliveries: { text: string; key: string; at: number; timer: any; room: string | null; cid: string | null; queueId: string | null }[] = [];
@@ -15073,12 +14954,12 @@ export class Bridge {
 
 
   async cmdRegenerate(args) {
-    // 重复回复：重发指定（默认最后一条）user 消息
+    // Regenerate reply: resend the specified user message (defaults to the last one)
     const sm = this.ctx && this.ctx.sessionManager;
-    if (!sm || typeof sm.getBranch !== "function") throw new RemoteError("not_ready", "无法读取会话历史");
+    if (!sm || typeof sm.getBranch !== "function") throw new RemoteError("not_ready", "Unable to read session history");
     const messages = extractMessages(sm.getBranch() || []);
     const userMsgs = messages.filter((m) => m && typeof m.role === "string" && m.role === "user");
-    if (!userMsgs.length) throw new RemoteError("not_found", "会话中没有 user 消息可重发");
+    if (!userMsgs.length) throw new RemoteError("not_found", "No user message in session to resend");
     const idx = typeof args.fromIndex === "number" ? args.fromIndex : userMsgs.length - 1;
     const target = userMsgs[Math.max(0, Math.min(userMsgs.length - 1, idx))];
     let text = "";
@@ -15087,7 +14968,7 @@ export class Bridge {
     else if (Array.isArray(content)) {
       text = content.filter((b) => b && b.type === "text").map((b) => b.text || "").join("\n");
     }
-    if (!text.trim()) throw new RemoteError("bad_args", "目标消息没有可重发的文本");
+    if (!text.trim()) throw new RemoteError("bad_args", "Target message has no text to resend");
     const idle = this.isIdleNow();
     this.deliverText(text, "steer");
     return { ok: true, resent: text.slice(0, 120), mode: idle ? "prompt" : "steer" };
@@ -15393,18 +15274,18 @@ export default function (pi: any) {
   // fully inert extension: no handlers registered, no log output.
   const hasDeviceKey = !!loadDeviceKey(process.env).key;
   if (!relayUrlOf(process.env) || (!tokenOf(process.env) && !hasDeviceTokenOf(process.env) && !hasDeviceKey)) {
-    // 未配置时扩展完全不干活，pi 行为零影响
+    // When unconfigured, the extension stays completely inert with zero impact on pi.
     return;
   }
 
-  // 远端会话操作已改为直接执行（与终端等价），不再需要本机确认快捷键。
+  // Remote session operations execute directly (equivalent to the terminal); no local confirmation shortcut is needed.
   try {
     pi.registerCommand("pi-remote", {
-    description: `远程状态与会话操作；手动：/pi-remote [status|online|offline|new|switch <路径>|fork [entryId]|goto <entryId>]`,
+    description: `Remote status and session operations; manual: /pi-remote [status|online|offline|new|switch <path>|fork [entryId]|goto <entryId>]`,
     handler: async (args: string, ctx: any) => { await bridge.runManualOp(args, ctx); },
     });
   } catch (e: any) {
-    log("注册 pi-remote 命令失败:", e?.message);
+    log("Failed to register pi-remote command:", e?.message);
   }
 
   // G1: the ask_user tool (design-ask-cards.md §3), model-only exposure.
@@ -15415,8 +15296,8 @@ export default function (pi: any) {
   try {
     pi.registerTool({
       name: ASK_USER_TOOL_NAME,
-      label: "向用户提问",
-      description: "向用户提出一个需要拍板的问题并等待回答。仅在确实需要用户决定时使用，不要用它闲聊，也不要问能自行查明的事。支持单选（options，末尾可带「其他（自己输入）…」）、多选（options + multi:true，可用 minSelect/maxSelect 约束选择数；多选没有自由输入项）、自由文本、二元确认（kind:\"confirm\"）。用户取消或超时会返回「未作答」结果，此时请自行做出合理假设继续，并在回复中声明该假设。",
+      label: "Ask User",
+      description: "Ask the user a question that requires a decision and wait for their answer. Use only when a user decision is genuinely needed; do not use it for small talk or questions you can answer yourself. Supports single-select (options, optionally ending with \"Other (type your own)...\"), multi-select (options + multi:true, optionally constrained by minSelect/maxSelect; no free-text option in multi-select), free text, and binary confirmation (kind:\"confirm\"). If the user cancels or times out, an unanswered result is returned; make a reasonable assumption to continue and state it in your reply.",
       promptSnippet: "Ask the user a structured question with clickable options or free-text input (ask_user) whenever a decision or choice from the user is needed",
       exposure: "model-only",
       defaultActive: false,
@@ -15425,54 +15306,55 @@ export default function (pi: any) {
     });
   } catch (e: any) {
     bridge.askUserRegisterFailed = true;
-    log("注册 ask_user 工具失败:", e?.message);
+    log("Failed to register ask_user tool:", e?.message);
   }
 
-  // G2：工具审批门（§4）。默认关；开启后按 annotations hints 策略在工具执行前弹窗确认，
-  // 拒绝/超时/无 UI 一律 fail-closed block。handler 不吞异常（pi 对 handler 抛错按 fail-safe block）。
+  // G2: tool approval gate (§4). Off by default; when enabled, prompts for confirmation before
+  // tool execution according to annotation hints. Deny/timeout/no UI always fail closed.
+  // Do not swallow handler errors (pi treats thrown handler errors as fail-safe block).
   try {
     pi.on("tool_call", async (event: any, ctx: any) => {
       if (ctx) bridge.ctx = ctx;
       return await bridge.checkToolCallApproval(event, ctx);
     });
   } catch (e: any) {
-    log("注册 tool_call 审批门失败:", e?.message);
+    log("Failed to register tool_call approval gate:", e?.message);
   }
 
   for (const name of FORWARD_EVENTS) {
-    if (name === "context") continue; // 下方单独注册 context 钩子，统一做脏上下文纠偏后再透传摘要
+    if (name === "context") continue; // Register the context hook separately below to reconcile dirty context before forwarding its summary.
     try {
       pi.on(name, (event: any, ctx: any) => {
         if (ctx) bridge.ctx = ctx;
         if (BUSY_ON.has(name)) bridge.setBusy(true);
         bridge.forward(event);
-        // 观察型钩子必须返回 undefined：session_before_compact 返回对象会取消或替换压缩
+        // Observational hooks must return undefined: returning an object from session_before_compact cancels or replaces compaction.
         return undefined;
       });
     } catch (e: any) {
-      log("注册事件失败:", name, e?.message);
+      log("Failed to register event:", name, e?.message);
     }
   }
 
-  // input 单独注册：不进 FORWARD_EVENTS，原始正文和图片不上线。返回 undefined = 不拦截、不改写。
+  // Register input separately: excluded from FORWARD_EVENTS so raw text and images are never sent on the wire. Returning undefined does not intercept or rewrite input.
   try {
     pi.on("input", (event: any, ctx: any) => {
       if (ctx) bridge.ctx = ctx;
-      try { bridge.noteQueuedInput(event); } catch (e: any) { log("input 入队失败:", e?.message); }
+      try { bridge.noteQueuedInput(event); } catch (e: any) { log("Failed to queue input:", e?.message); }
       return undefined;
     });
   } catch (e: any) {
-    log("注册 input 失败:", e?.message);
+    log("Failed to register input:", e?.message);
   }
 
-  // 回合末纠偏：busy 只由 agent_settled 置假。若某路径只来了 message_start（非 assistant
-  // 消息也会发）而没来 agent_settled，busy 会永久卡真 → compact/regenerate 永远"会话正忙"、
-  // 远程消息全被静默 steer 入队。turn_end / agent_end 时用 pi 的权威空闲状态纠一次。
+  // End-of-turn reconciliation: busy is cleared only by agent_settled. If a path emits message_start
+  // (also fired for non-assistant messages) without agent_settled, busy stays stuck true -> compact/regenerate
+  // always report "Session is busy" and remote messages silently queue as steer. Reconcile using pi's authoritative isIdle() on turn_end / agent_end.
   try {
     pi.on("agent_settled", () => {
       bridge.setBusy(false);
       bridge.pushUsage();
-      // 回合结束时 pi 冲刷挂起的 bashExecution / 自定义消息（不发 message_end）：对一次镜像
+      // At turn end pi flushes pending bashExecution / custom messages (without message_end): reconcile the mirror once.
       bridge.scheduleProbe(400);
       try { bridge.noteManifestActivity(); } catch {}
     });
@@ -15487,7 +15369,7 @@ export default function (pi: any) {
   } catch {}
   try {
     pi.on("agent_end", (ev: any) => {
-      if (ev && ev.willRetry) return; // 自动重试中：仍然忙
+      if (ev && ev.willRetry) return; // Auto-retrying: still busy.
       try {
         const ctx: any = bridge.ctx;
         if (ctx && typeof ctx.isIdle === "function") bridge.setBusy(!ctx.isIdle());
@@ -15512,7 +15394,7 @@ export default function (pi: any) {
               transformed = { messages: bridge.reconcileDirtyContext(canonical, incoming) };
             }
           } catch (e: any) {
-            log("context 同步失败（已忽略）:", e?.message);
+            log("context sync failed (ignored):", e?.message);
           }
         }
       }
@@ -15520,27 +15402,27 @@ export default function (pi: any) {
       return transformed;
     });
   } catch (e: any) {
-    log("注册 context 失败:", e?.message);
+    log("Failed to register context:", e?.message);
   }
 
   try {
     pi.on("session_start", (_e: any, ctx: any) => {
-      // 连接在这里才建立（不在工厂里）：`pi --list-models` 等不进会话的调用也会执行工厂
-      // bindSession 内部已全兜底；这里再包一层，双保险防异常逃逸进 pi 事件分发
+      // Establish the connection only here (not in the factory): non-session invocations like `pi --list-models` also run the factory.
+      // bindSession catches internally; wrap again here as defense-in-depth so nothing escapes into pi event dispatch.
       try {
         bridge.clearSessionContextDirty();
         bridge.start();
         bridge.bindSession(ctx);
-      } catch (e: any) { log("session_start 处理失败（已忽略）:", e?.message); }
+      } catch (e: any) { log("session_start handler failed (ignored):", e?.message); }
     });
   } catch (e: any) {
-    log("注册 session_start 失败:", e?.message);
+    log("Failed to register session_start:", e?.message);
   }
 
   try {
     pi.on("session_shutdown", () => {
-      // 会话关闭：先声明房间离线，再主动断线、清掉所有定时器。只发 room_closed 不断线会留下
-      // 半死 socket；定时器不清，旧 runtime 还会往外发东西
+      // Session shutdown: declare the room offline, close the connection, and clear all timers.
+      // Sending room_closed without disconnecting leaves a half-dead socket; leaving timers alive lets the old runtime keep emitting.
       try { bridge.stop(); } catch {}
     });
   } catch {}

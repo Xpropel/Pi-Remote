@@ -1,17 +1,18 @@
 /**
- * 附件展示模型（纯函数，不依赖 React/DOM）。
+ * Attachment display model (pure functions, no React/DOM).
  *
- * 只消费消息里真实存在的 ImagePart：当前协议没有文件附件、上传进度或删除命令，
- * 所以这里不生成“上传中 / 文件卡 / 下载”等无数据状态。
+ * Consumes only real ImagePart entries present on the message: the protocol has no file attachments, upload progress, or delete command,
+ * so no synthetic "uploading / file card / download" states are generated.
  */
 import { remoteImageRef, type RemoteImageRef } from "./remoteImage.ts"
+import { t, tpl } from "../i18n/index.ts"
 
 export type AttachmentImageLike = {
   data?: string
   mimeType?: string
   omitted?: boolean
   bytes?: number
-  /** 投影/历史里能真实定位到会话条目时才有；缺一个就不按需补拉。 */
+  /** Present only when the entry can actually be located in projection/history; skip on-demand fetch if any field is missing. */
   entryId?: string
   blockIndex?: number
 }
@@ -33,9 +34,9 @@ export type AttachmentEntry =
       note: string
       mimeType: string
       bytes?: number
-      /** 可补拉的定位；没有就只显示占位文案。 */
+      /** Locator for on-demand fetch; show placeholder text only when absent. */
       remote?: RemoteImageRef
-      /** 该条目在 Lightbox 里的页码（可补拉的占位也参与翻页）。 */
+      /** Page index of this entry inside Lightbox (fetchable placeholders participate in paging). */
       shotIndex?: number
     }
 
@@ -46,14 +47,14 @@ export function formatImageBytes(bytes: number): string {
   return `${Math.max(1, Math.round(bytes / 1024))} KB`
 }
 
-/** 保留旧 ImgView 的文案：超限图在本机查看，不拼裂图 data URL。
- *  有真实定位时把“请在本机查看”换成“点击加载原图”的动作（由网格渲染），文案只留体积。 */
+/** Keep legacy ImgView copy: oversized images stay local without fabricating broken data URLs.
+ *  When a real locator exists, replace "view on host" with a "Click to load original" action (rendered by grid) and show only size. */
 export function imageNote(image: AttachmentImageLike): string {
   if (image.omitted) {
-    const local = remoteImageRef(image) ? "" : "，请在本机查看"
-    return `图片过大未传输${image.bytes ? `（${formatImageBytes(image.bytes)}）` : ""}${local}`
+    const local = remoteImageRef(image) ? "" : t(", please check on the local device")
+    return tpl`Image too large; not transferred${image.bytes ? tpl` (${formatImageBytes(image.bytes)})` : ""}${local}`
   }
-  if (!image.data) return "图片未传输"
+  if (!image.data) return t("Image not transferred")
   return image.data
 }
 
@@ -69,7 +70,7 @@ function usableImage(image: AttachmentImageLike): boolean {
   return /^image\//i.test(image.mimeType)
 }
 
-/** 1 张单图 / 2–4 两列 / 5+ 首图跨两列；数量按消息里实际条目算。 */
+/** 1 single / 2-4 two-column / 5+ hero spans two columns; counted from actual entries. */
 export function attachmentLayout(count: number): AttachmentLayout {
   if (count <= 1) return "single"
   if (count <= 4) return "grid"
@@ -98,7 +99,7 @@ export function attachmentEntries(images: readonly AttachmentImageLike[]): Attac
       key,
       src: `data:${mimeType};base64,${image.data}`,
       mimeType,
-      alt: `图片 ${index + 1}`,
+      alt: tpl`Image ${index + 1}`,
       gif: isGifMime(mimeType),
       bytes: image.bytes,
       shotIndex: shotIndex++,
@@ -107,8 +108,8 @@ export function attachmentEntries(images: readonly AttachmentImageLike[]): Attac
 }
 
 /**
- * Lightbox 的图；真实图直接显示，带定位的 omit 占位也进列表（打开后才按需拉原图）。
- * 不带定位的占位不参与翻页——点不开的空图不应进查看器。
+ * Images shown in Lightbox: real images directly, plus located omit placeholders (fetched on demand when opened).
+ * Unlocated placeholders are excluded from paging since they cannot be opened.
  */
 export function lightboxImages(entries: readonly AttachmentEntry[]) {
   return entries.flatMap((entry) => {
@@ -119,7 +120,7 @@ export function lightboxImages(entries: readonly AttachmentEntry[]) {
       return [
         {
           src: "",
-          alt: "待加载的原图",
+          alt: t("Original image to load"),
           mimeType: entry.mimeType,
           gif: false,
           bytes: entry.bytes,
@@ -131,8 +132,8 @@ export function lightboxImages(entries: readonly AttachmentEntry[]) {
   })
 }
 
-/** 全部条目都是“点不开的占位”时，直接显示原文案，不画一个点不开的空网格。
- *  带定位的可补拉占位仍按网格按钮渲染，因此不算 only-notes。 */
+/** When every entry is an unopenable placeholder, show plain text directly instead of an empty grid.
+ *  Located fetchable placeholders render as grid buttons, so they do not count as only-notes. */
 export function attachmentsAreOnlyNotes(entries: readonly AttachmentEntry[]): boolean {
   return entries.length > 0 && entries.every((entry) => entry.kind === "omitted" && !entry.remote)
 }

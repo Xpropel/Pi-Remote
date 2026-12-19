@@ -2,6 +2,7 @@ import { useEffect, useLayoutEffect, useRef, useState, type ComponentProps, type
 import { usePiDockLayout } from "@/components/pi/shared/frame"
 import { usePiLayer, usePiStatic } from "@/components/pi/shared/layers"
 import { cn } from "@/lib/utils"
+import { t } from "../../../i18n/index.ts"
 import type { CImage, SlashGroup, SlashRow } from "./types"
 import { PiComposerStatusRow, PiTurnAnnouncer, type PiStatusRowData } from "./PiComposerStatusRow"
 import { PiFollowUpComposer, type PiComposerState, type PiFollowUpComposerProps } from "./PiFollowUpComposer"
@@ -9,7 +10,7 @@ import { PiTray, type PiTrayItem } from "./PiTray"
 import type { CVariant } from "./styles"
 
 /**
- * 跨区导出件 PiComposerDock（c 出，a、b 用）。props 是契约（design §6.4）：只许加可选字段。
+ * Cross-area export PiComposerDock (owned by c, used by a and b). Props are a contract (design §6.4): only add optional fields.
  */
 export interface PiComposerDockProps extends Omit<ComponentProps<"div">, "children"> {
   variant: CVariant
@@ -19,46 +20,46 @@ export interface PiComposerDockProps extends Omit<ComponentProps<"div">, "childr
   mentions?: string[]
   model: { name: string; thinking: string; provider?: string; modelId?: string }
   tray?: PiTrayItem[]
-  /** tray 最右的"回到底部"钮（用户上滑后） */
+  /** Scroll-to-bottom button at the far right of the tray (after user scrolls up) */
   scrollDown?: boolean
-  /** 回到底部钮旁的新消息数（可选，推断） */
+  /** New message count next to the scroll-to-bottom button (optional, inferred) */
   newCount?: number
   status?: PiStatusRowData
-  /** 两层形态（聚焦 / 多行）；键盘开着时总是两层 */
+  /** Two-layer layout (focused / multiline); always two-layer while keyboard is open */
   layered?: boolean
-  /** 手机键盘开着：两层形态，tray 与框下状态行收起（§4.2 第 3 条） */
+  /** Phone keyboard open: two-layer layout, tray and bottom status row collapse (§4.2 rule 3) */
   keyboardOpen?: boolean
-  /** 审批卡（b 的 PiApprovalCard）：在 tray 上方 */
+  /** Approval card (PiApprovalCard from b): sits above the tray */
   approval?: ReactNode
-  /** 浮在 composer 上沿的菜单（/、@、+、模型）：绝对定位，不占 dock 高度 */
+  /** Menu floating above the composer (/, @, +, model): absolutely positioned, takes no dock height */
   menu?: ReactNode
-  /** 浮在 tray 上方的面板（排队 / 任务面板，宽 360）：绝对定位，不占 dock 高度；tray 不显示时贴在 composer 上沿 */
+  /** Panel floating above the tray (queue / task panel, 360px wide): absolutely positioned, takes no dock height; hugs composer top when tray is hidden */
   panel?: ReactNode
   placeholder?: string
-  /** 文字末尾的静态光标 */
+  /** Static caret at end of text */
   caret?: boolean
-  /** 状态行右端的附加内容（PiCopyField 等） */
+  /** Extra content at the trailing edge of the status row (PiCopyField, etc.) */
   statusTrailing?: ReactNode
-  /** 输入框控制区尾部按钮（例如语音听写，可选） */
+  /** Trailing button in the input control row (e.g. voice dictation, optional) */
   voiceSlot?: ReactNode
-  /** 录音 / 语音识别进行中的顶部浮动状态条（可选，不传时零 DOM 改动） */
+  /** Top floating status bar during recording / speech recognition (optional; zero DOM overhead when omitted) */
   voiceBanner?: ReactNode
-  /** 模型选择器 / + 呈打开态（可交互时 = 受控的打开状态，配 onModelOpenChange / onPlusOpenChange） */
+  /** Model picker / + open state (controlled when interactive, paired with onModelOpenChange / onPlusOpenChange) */
   modelOpen?: boolean
   plusOpen?: boolean
   /**
-   * v1.2（D-08）：有可答审批卡时由容器传入 "approval"。输入只读、+ / / / @ 不响应；
-   * 黑圆钮在 S1 / S2 / S4 / S5 渲染成 send-muted，S3 / S4 的停止保留；手机隐藏模型选择器；占位"输入已禁用"。
-   * state 照旧取 deriveComposer，dock 不改写它。
+   * v1.2 (D-08): passed as "approval" by the container when an answerable approval card is visible. Input is read-only and + / / / @ ignore interaction;
+   * round dark button renders as send-muted in S1/S2/S4/S5 while stop remains in S3/S4; model picker hides on phone; placeholder shows disabled copy.
+   * state still comes from deriveComposer without dock rewriting it.
    */
   blockedBy?: "approval" | null
-  /* ---------- P4 可交互（静态态不读；都传给 PiFollowUpComposer / PiTray / PiComposerStatusRow） ---------- */
-  /** true = 静态态（画廊截图）；不传时取 PiStaticContext（画廊舞台 = true） */
+  /* ---------- P4 interactive (ignored in static mode; forwarded to PiFollowUpComposer / PiTray / PiComposerStatusRow) ---------- */
+  /** true = static mode (gallery screenshots); defaults to PiStaticContext (gallery stage = true) */
   static?: boolean
   onDraftChange?: (draft: string) => void
   onSend?: () => void
   onStop?: () => void
-  /** 桌面 + 菜单 / 模型菜单的内容（键盘收起的手机由容器开 sheet，只回调 on…OpenChange） */
+  /** Desktop + menu / model menu content (phone with keyboard hidden opens a sheet via on...OpenChange) */
   plusMenu?: ReactNode
   onPlusOpenChange?: (open: boolean) => void
   modelMenu?: ReactNode
@@ -68,28 +69,28 @@ export interface PiComposerDockProps extends Omit<ComponentProps<"div">, "childr
   mentionPool?: readonly string[]
   onMentionsChange?: (paths: string[]) => void
   onRemoveImage?: (index: number) => void
-  /** 粘贴截图或拖拽图片到输入框时导入图片 */
+  /** Import images when pasting screenshots or dragging image files into the composer */
   onImportFiles?: (files: readonly File[]) => void
-  /** P5：桌面 ↑ / ↓ 提示词历史（K04），原样交给 PiFollowUpComposer.onHistoryKey；手机不回调 */
+  /** P5: desktop up/down prompt history (K04), forwarded to PiFollowUpComposer.onHistoryKey; unused on phone */
   onHistoryKey?: PiFollowUpComposerProps["onHistoryKey"]
-  /** 点 tray 的 pill */
+  /** Click a tray pill */
   onTrayItem?: (kind: PiTrayItem["kind"]) => void
-  /** 点"回到底部" */
+  /** Click "Scroll to bottom" */
   onScrollDown?: () => void
-  /** 框下状态行的投递选择器 */
+  /** Delivery picker in the bottom status row */
   onDeliveryChange?: (value: "steer" | "follow_up") => void
   deliveryOpen?: boolean
   onDeliveryOpenChange?: (open: boolean) => void
   /**
-   * 桌面 tray 面板（panel）开着时：Esc（外壳 Esc 分层第 1 层）关它并把焦点送回选中的 pill，点面板和 tray 以外的地方也关它。
-   * 不给 = 面板只是画出来（静态态的用法）。
+   * When desktop tray panel is open: Esc (shell Esc layer 1) closes it and returns focus to the active pill; clicking outside panel and tray also closes it.
+   * Omit to render the panel statically.
    */
   onPanelClose?: () => void
 }
 
 /**
- * tray 上方的面板（P4 可交互）：登记为 menu 层（Esc 第 1 层关它，⌘ 组合在它开着时不触发）；
- * Esc 关掉后焦点回选中的 pill（design §4.7"关闭后焦点回触发元素"）；点面板和 tray 以外的地方 = 关闭（焦点不动）。
+ * Panel above the tray (P4 interactive): registered as menu layer (Esc layer 1 closes it and suppresses ⌘ combos while open);
+ * returns focus to the active pill on Esc (design §4.7); clicking outside panel and tray closes without moving focus.
  */
 function TrayPanelHost({ dock, onClose, children }: { dock: RefObject<HTMLDivElement | null>; onClose: () => void; children: ReactNode }) {
   const ref = useRef<HTMLDivElement>(null)
@@ -118,8 +119,8 @@ function TrayPanelHost({ dock, onClose, children }: { dock: RefObject<HTMLDivEle
 }
 
 /**
- * [data-pi-dock] 外框比 dock 本身高出的部分（外框的上下内边距：手机对话页上 8，键盘开着再加下 8）。
- * dock 的 max-height = dockMax − 这一段，[data-pi-dock] 整体就不超过 phoneDockLayout 的上限。
+ * Height delta between [data-pi-dock] wrapper and the dock itself (vertical padding: 8px top on phone chat page, plus 8px bottom when keyboard is open).
+ * dock max-height = dockMax - delta so [data-pi-dock] stays within the phoneDockLayout limit.
  */
 function useDockChrome(ref: RefObject<HTMLDivElement | null>, active: boolean, observe: boolean, keyboardOpen: boolean | undefined): number {
   const [chrome, setChrome] = useState(0)
@@ -132,7 +133,7 @@ function useDockChrome(ref: RefObject<HTMLDivElement | null>, active: boolean, o
       setChrome((prev) => (prev === next ? prev : next))
     }
     measure()
-    // 静态态（截图）只量一次，不挂监听
+    // Static mode (screenshots): measure once, no observer
     if (!observe) return
     const ro = new ResizeObserver(measure)
     ro.observe(outer)
@@ -142,13 +143,13 @@ function useDockChrome(ref: RefObject<HTMLDivElement | null>, active: boolean, o
 }
 
 /**
- * 对话页底部的 dock（design §3.1）：自上而下 审批卡 → tray → composer → 框下状态行。
- * 宽度跟随父容器（桌面 = 对话列宽，最宽 768）；外边距、安全区与键盘让位由 PiDesktopShell / PiPhonePage 管。
- * 间距：桌面 审批卡 / tray 与框 8，框与状态行 4；手机同。键盘开着时只剩 composer（及审批卡）。
- * P4 可交互：composer 是真输入框（PiFollowUpComposer），tray pill 可点、面板 Esc / 点外面关；回合结束的播报区（PiTurnAnnouncer）常驻在这里。
- * P6.3（design §4.2 规则 3–4）：手机 dock 的高度上限只读 usePiDockLayout()（PiPhonePage 按视口帧算的 phoneDockLayout）：
- * [data-pi-dock] 整体 ≤ dockMax（收起 50%、键盘开着 60%），超出时只收审批区（卡内滚动），tray、composer、状态行不压；
- * 审批卡自己的上限（键盘开着 40%）由 ApprovalContainer 读同一份。静态态同样收（#/live 对图和产品一致；画廊屏都在上限以内）。
+ * Bottom dock on the conversation page (design §3.1): top-to-bottom approval card -> tray -> composer -> status row.
+ * Width tracks parent (desktop = conversation column, max 768px); outer margin, safe area, and keyboard offset are managed by PiDesktopShell / PiPhonePage.
+ * Gaps: 8px between approval/tray and composer, 4px between composer and status row (same on desktop and phone). Only composer (and approval card) stay visible when keyboard is open.
+ * P4 interactive: composer is a live input (PiFollowUpComposer), tray pills are clickable, panel closes on Esc / outside click; PiTurnAnnouncer lives here.
+ * P6.3 (design §4.2 rules 3-4): phone dock max height reads usePiDockLayout() (computed from phoneDockLayout in PiPhonePage):
+ * [data-pi-dock] total <= dockMax (50% closed, 60% keyboard open); overflow shrinks only the approval area (scrolling inside the card) while tray, composer, and status stay full size.
+ * The approval card's own cap (40% when keyboard open) reads the same value in ApprovalContainer. Applied in static mode too (#/live matches product; gallery screens fit under the cap).
  */
 export function PiComposerDock({
   variant,
@@ -205,19 +206,25 @@ export function PiComposerDock({
   const limited = dockLayout != null
   const dockChrome = useDockChrome(dockRef, limited, !isStatic, keyboardOpen)
   const maxHeight = limited ? Math.max(0, dockLayout.dockMax - dockChrome) : undefined
+  const lazyNote = t("Not loaded; will load when you send the first message")
+  const lazyShort = t("Not loaded")
+  const lazyPlaceholder = t("Load when sending")
   const effectiveStatus =
-    variant === "phone" && !isStatic && status?.note && /\u672a\u8f7d\u5165/.test(status.note)
+    variant === "phone" &&
+    !isStatic &&
+    status?.note &&
+    (status.note === lazyNote || status.note.endsWith(lazyNote) || status.note === lazyShort || status.note.endsWith(lazyShort))
       ? { ...status, note: undefined }
       : status
   const effectivePlaceholder =
-    variant === "phone" && !isStatic && placeholder && /\u53d1\u9001\u65f6\u8f7d\u5165/.test(placeholder)
+    variant === "phone" && !isStatic && placeholder === lazyPlaceholder
       ? undefined
       : placeholder
   const showTray = !keyboardOpen && (tray.length > 0 || scrollDown)
   const showStatus = !keyboardOpen && effectiveStatus != null
-  // 审批禁用时 + / / / @ 菜单不响应：不渲染这些菜单；模型菜单（modelOpen）在桌面照常可开，手机上选择器已隐藏
+  // Suppress + / / / @ menus when blocked by approval; desktop model menu (modelOpen) remains available while phone picker is hidden
   const blocked = blockedBy === "approval"
-  // 键盘开着时状态行收起，原因挪到两层上层首行（§1.6 D-02）
+  // Collapse status row when keyboard is open and move the reason to the top line of the two-layer header (§1.6 D-02)
   const topNote = keyboardOpen ? effectiveStatus?.note : undefined
   const panelNode =
     panel == null ? null : !isStatic && onPanelClose ? (
@@ -239,8 +246,8 @@ export function PiComposerDock({
       style={maxHeight != null ? { ...style, maxHeight } : style}
       {...rest}
     >
-      {/* P5：容器总是把 ApprovalContainer 放进来（没有卡时它什么都不画）：空的时候 empty:hidden，不留 8px 间距 */}
-      {/* P6.3：手机限高时审批区可以收（min-h-0，卡是 overflow-hidden 的 flex 列，卡内滚动），其余各块不收 */}
+      {/* P5: container always mounts ApprovalContainer (renders nothing when empty): empty:hidden avoids leaving an 8px gap */}
+      {/* P6.3: when phone height is capped, only the approval region shrinks (min-h-0, card is an overflow-hidden flex column scrolling internally) */}
       {approval != null && <div className={cn("mb-2 min-w-0 empty:hidden", limited && "flex min-h-0 flex-col")}>{approval}</div>}
       {showTray && (
         <div className={cn("relative mb-[7px] min-w-0", limited && "shrink-0")}>

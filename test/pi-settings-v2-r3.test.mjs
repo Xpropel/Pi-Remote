@@ -1,9 +1,9 @@
-// 设置页 v2 · 第 3 轮 P3 修复回归：
-//   1. 手机外接硬件键盘 Ctrl/Meta+Enter：走桌面 sendKey；裸 Enter 仍按软键盘换行；
-//   2. 隐私属性即时生效：设置页写存储后同标签页广播，宿主不再等 1s 轮询；
-//   3. 检查更新：Releases 列表 200 + [] 代替 releases/latest 的预期 404。
+// Settings v2 · Round 3 P3 regression fixes:
+//   1. External hardware keyboard on phone (Ctrl/Meta+Enter): follows desktop sendKey; bare Enter keeps soft-keyboard newline;
+//   2. Immediate privacy attribute sync: settings writes broadcast within the same tab so host stops waiting for 1s poll;
+//   3. Check updates: Releases list 200 + [] replaces releases/latest expected 404.
 //
-// 纯决策直接驱动；React 接线 / 生效链路用源码断言钉住（与 R2 宿主测试同法，不启动浏览器）。
+// Pure decisions driven directly; React wiring pinned via source assertions (no browser).
 import test from "node:test"
 import assert from "node:assert/strict"
 import fs from "node:fs"
@@ -29,34 +29,34 @@ const key = (patch = {}) => ({
 })
 
 /* ------------------------------------------------------------------ */
-/* 1. 手机外接硬件键盘                                                   */
+/* 1. Phone external hardware keyboard                                */
 /* ------------------------------------------------------------------ */
 
-test("P3-1 手机外接键盘：Ctrl/Meta+Enter 按桌面 sendKey（enter=换行 / ctrl-enter=发送）", () => {
+test("P3-1 phone external keyboard: Ctrl/Meta+Enter follows desktop sendKey (enter=newline / ctrl-enter=send)", () => {
   for (const pref of ["enter", "ctrl-enter"]) {
     const d = (patch) => sendKey.decideComposerEnter(key({ mobile: true, ...patch }), pref)
     const modified = pref === "ctrl-enter" ? "send" : "newline"
-    assert.equal(d({ ctrlKey: true }), modified, `${pref}: 手机 Ctrl+Enter`)
-    assert.equal(d({ metaKey: true }), modified, `${pref}: 手机 Cmd/Meta+Enter`)
-    assert.equal(d({ ctrlKey: true, shiftKey: true }), "newline", `${pref}: Ctrl+Shift+Enter 恒换行`)
-    assert.equal(d({ metaKey: true, shiftKey: true }), "newline", `${pref}: Cmd+Shift+Enter 恒换行`)
-    assert.equal(d({ ctrlKey: true, altKey: true }), "ignore", `${pref}: Ctrl+Alt+Enter 不抢`)
-    assert.equal(d({ isComposing: true, ctrlKey: true }), "ignore", `${pref}: 组字中不发送`)
-    assert.equal(d({ keyCode: 229, metaKey: true }), "ignore", `${pref}: Safari 组字 keyCode 229`)
+    assert.equal(d({ ctrlKey: true }), modified, `${pref}: phone Ctrl+Enter`)
+    assert.equal(d({ metaKey: true }), modified, `${pref}: phone Cmd/Meta+Enter`)
+    assert.equal(d({ ctrlKey: true, shiftKey: true }), "newline", `${pref}: Ctrl+Shift+Enter always inserts newline`)
+    assert.equal(d({ metaKey: true, shiftKey: true }), "newline", `${pref}: Cmd+Shift+Enter always inserts newline`)
+    assert.equal(d({ ctrlKey: true, altKey: true }), "ignore", `${pref}: Ctrl+Alt+Enter ignored`)
+    assert.equal(d({ isComposing: true, ctrlKey: true }), "ignore", `${pref}: composing does not send`)
+    assert.equal(d({ keyCode: 229, metaKey: true }), "ignore", `${pref}: Safari IME keyCode 229`)
   }
 })
 
-test("P3-1 手机裸 Enter / Shift / Alt：软键盘策略不变（原生换行，不消费桌面偏好）", () => {
+test("P3-1 phone bare Enter / Shift / Alt: soft-keyboard behavior unchanged (native newline, ignores desktop pref)", () => {
   for (const pref of ["enter", "ctrl-enter"]) {
     const d = (patch) => sendKey.decideComposerEnter(key({ mobile: true, ...patch }), pref)
-    assert.equal(d({}), "native", `${pref}: 无修饰键 Enter 仍换行`)
-    assert.equal(d({ shiftKey: true }), "native", `${pref}: 手机 Shift+Enter`)
-    assert.equal(d({ altKey: true }), "native", `${pref}: 手机 Alt+Enter`)
+    assert.equal(d({}), "native", `${pref}: unmodified Enter inserts newline`)
+    assert.equal(d({ shiftKey: true }), "native", `${pref}: phone Shift+Enter`)
+    assert.equal(d({ altKey: true }), "native", `${pref}: phone Alt+Enter`)
     assert.equal(d({ key: "a" }), "ignore")
   }
 })
 
-test("P3-1 桌面语义不受影响：Ctrl/Cmd 与 Shift / Alt 的优先级照旧", () => {
+test("P3-1 desktop semantics unaffected: Ctrl/Cmd and Shift/Alt precedence unchanged", () => {
   for (const pref of ["enter", "ctrl-enter"]) {
     const d = (patch) => sendKey.decideComposerEnter(key(patch), pref)
     assert.equal(d({}), pref === "ctrl-enter" ? "newline" : "send")
@@ -67,13 +67,13 @@ test("P3-1 桌面语义不受影响：Ctrl/Cmd 与 Shift / Alt 的优先级照�
   }
 })
 
-test("P3-1 手机 composer / 新建页都传 mobile：裸 Enter 换行、外接键盘 Ctrl+Enter 一致", () => {
+test("P3-1 phone composer and empty composer pass mobile flag consistently", () => {
   const mobileWired = [
     ["ui/src/components/pi/composer/PiFollowUpComposer.tsx", /mobile: phone/],
     ["ui/src/components/pi/composer/PiEmptyComposer.tsx", /mobile: phone/],
   ]
   for (const [file, pattern] of mobileWired) {
-    assert.match(read(file), pattern, `${file} 未把手机壳标记传给共享 Enter 决策`)
+    assert.match(read(file), pattern, `${file} must pass mobile flag to shared Enter decision`)
   }
   const hook = read("ui/src/pi/headless/useComposerEnter.ts")
   assert.match(hook, /ctrlKey: event\.ctrlKey/)
@@ -82,21 +82,21 @@ test("P3-1 手机 composer / 新建页都传 mobile：裸 Enter 换行、外接�
 })
 
 /* ------------------------------------------------------------------ */
-/* 2. 隐私属性即时生效                                                   */
+/* 2. Immediate privacy attribute sync                                */
 /* ------------------------------------------------------------------ */
 
-test("P3-2 设置页写入后同标签页广播：宿主监听事件立即回读，不等 1s 轮询", () => {
+test("P3-2 settings write broadcasts in same tab: host rereads immediately instead of waiting for 1s poll", () => {
   assert.equal(settings.SETTINGS_PREFS_EVENT, "pi-remote:settings-prefs")
   const context = read("ui/src/pi/settings/SettingsContext.tsx")
-  // R5 起写入在动作里同步完成（读最新存储 → 合并 patch → 写回 → 当帧广播），比原来的布局 effect 更早。
+  // Since R5 writes run synchronously in actions (read latest -> merge patch -> save -> broadcast).
   assert.match(context, /const commit = useCallback\([\s\S]*?saveSettingsLocal\(target\(\), next\)[\s\S]*?window\.dispatchEvent\(new Event\(SETTINGS_PREFS_EVENT\)\)/)
-  assert.doesNotMatch(context, /useLayoutEffect\(\(\) => \{[\s\S]*?saveSettingsLocal/, "写存储 + 广播不能等绘制后")
-  assert.match(context, /window\.addEventListener\("storage", onStorage\)/, "缺少跨标签页 storage 同步")
+  assert.doesNotMatch(context, /useLayoutEffect\(\(\) => \{[\s\S]*?saveSettingsLocal/, "save + broadcast must not wait for layout effect")
+  assert.match(context, /window\.addEventListener\("storage", onStorage\)/, "missing cross-tab storage sync")
 
   const prefsHook = read("ui/src/pi/hooks/usePiSettingsPrefs.ts")
   assert.match(prefsHook, /window\.addEventListener\(SETTINGS_PREFS_EVENT, refresh\)/)
   assert.match(prefsHook, /window\.removeEventListener\(SETTINGS_PREFS_EVENT, refresh\)/)
-  assert.match(prefsHook, /const raw = readRaw\(storage\)/, "先比原始串，没变就不解析")
+  assert.match(prefsHook, /const raw = readRaw\(storage\)/, "compares raw string before parsing")
 
   const root = read("ui/src/pi/headless/root.tsx")
   assert.match(root, /useLayoutEffect\(\(\) => \{[\s\S]*?el\.setAttribute\("data-pi-privacy", "on"\)/)
@@ -105,10 +105,10 @@ test("P3-2 设置页写入后同标签页广播：宿主监听事件立即回读
 })
 
 /* ------------------------------------------------------------------ */
-/* 3. 检查更新 404 降噪                                                  */
+/* 3. Update check 404 noise reduction                                */
 /* ------------------------------------------------------------------ */
 
-test("P3-3 检查更新用 Releases 列表：没有 Release 时 200 + []，不再请求会 404 的 latest", async () => {
+test("P3-3 update check uses Releases list API: 200 + [] when no release exists instead of 404 from latest", async () => {
   assert.match(aboutData.GITHUB_RELEASES_API, /\/releases\?per_page=10$/)
   assert.doesNotMatch(aboutData.GITHUB_RELEASES_API, /\/releases\/latest$/)
 
@@ -122,12 +122,12 @@ test("P3-3 检查更新用 Releases 列表：没有 Release 时 200 + []，不�
     fetchImpl: async () => response(200, []),
   })
   assert.equal(none.status, "none")
-  assert.match(none.text, /还没有发布版本/)
+  assert.match(none.text, /No releases on GitHub yet/)
 
   const inaccessible = await aboutData.checkLatestRelease("4.0.0", {
     fetchImpl: async () => response(404, { message: "Not Found" }),
   })
   assert.equal(inaccessible.status, "error")
-  assert.doesNotMatch(inaccessible.text, /还没有发布版本/, "404 不能断言没有 Release")
-  assert.match(inaccessible.text, /未公开|还没有 Release/)
+  assert.doesNotMatch(inaccessible.text, /No releases on GitHub yet/, "404 must not assert that no releases exist")
+  assert.match(inaccessible.text, /may not be public|may not have any releases/)
 })

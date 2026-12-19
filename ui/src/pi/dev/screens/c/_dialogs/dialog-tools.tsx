@@ -5,10 +5,10 @@ import { DIALOG_SESSION_TITLE, DialogStage } from "./_frame"
 export const piScreen: PiScreenMeta = {
   id: "dialog-tools",
   area: "c",
-  title: "工具（G16，开发屏）",
+  title: "Tools (G16, dev screen)",
   themes: ["light", "dark"],
-  states: ["全表拿不到（只列已启用的）", "保存中（「保存中…」）", "保存失败（红字，弹窗不关）"],
-  notes: "P5 c 线新做，版式推断（design §2 H：勾选行（kit Checkbox variant=menu）+ 保存，560）。工具清单是 mock；这一屏取消勾选了 write，「保存」可点。不进 80 张对图。",
+  states: ["Full list unavailable (shows enabled only)", "Saving ('Saving...')", "Save failed (red text, dialog stays open)"],
+  notes: "Added in P5 lane c, layout inferred (design §2 H: checkbox rows (kit Checkbox variant=menu) + Save, 560px). Mock tool list; `write` is unchecked so Save is enabled. Excluded from 80 screenshot diffs.",
 }
 
 const ROWS = [

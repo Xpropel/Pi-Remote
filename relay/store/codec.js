@@ -17,10 +17,10 @@ const PROTOCOL = require("../protocol.json");
 
 const WRAPPED_KEY_MAX_BYTES = PROTOCOL.limits.wrappedKeyMaxBytes;
 
-const FLUSH_BUF_MAX_BYTES = 64 * 1024 * 1024; // 落盘失败时的缓冲硬顶（防 OOM）
-const FLUSH_BUF_MAX_COUNT = 5000;             // 落盘失败时的缓冲条数硬顶（磁盘满时事件仍在灌入）
+const FLUSH_BUF_MAX_BYTES = 64 * 1024 * 1024; // Buffer byte hard cap on write failures (prevents OOM)
+const FLUSH_BUF_MAX_COUNT = 5000;             // Buffer entry hard cap on write failures (events keep arriving when disk is full)
 const FLUSH_BATCH = 200;
-const INDEX_REMOTE_WINDOW = 2000;             // 索引时只为最近 2000 条 remote 维护取代关系
+const INDEX_REMOTE_WINDOW = 2000;             // Track supersede state only for the latest 2000 remotes during indexing
 const MSG_PREFIX = /^\{"k":"msg","seq":(\d+),"m":/;
 /** Encrypted msg line prefix (crypto Phase 3, design section 4.1): the envelope
  *  fields follow seq in pinned order (enc, role, h, ct), so the fast path can slice
@@ -28,26 +28,26 @@ const MSG_PREFIX = /^\{"k":"msg","seq":(\d+),"m":/;
 const MSG_ENC_PREFIX = /^\{"k":"msg","seq":(\d+),"enc":1,/;
 const HMAC_HEX_RE = /^[0-9a-f]{64}$/;         // envelope h: HMAC-SHA256 hex
 const ACK_FP_RE = /^[0-9a-f]{16}$/;           // content-key fingerprint (protocol limit contentKeyFpChars)
-const CID_RE = /^[A-Za-z0-9_-]{1,64}$/;       // 与协议 limits.cidMax 一致
+const CID_RE = /^[A-Za-z0-9_-]{1,64}$/;       // matches protocol limits.cidMax
 
-// ended-tool 元数据：很小，但也不能让一条坏帧/异常会话无限占内存。
-// 默认每房保留最近 2000 条（旧的 200 条上限会让长会话的终端胶囊历史持续滚出）：
-//  - 内存：约 2000 个几字段小对象/房间，随房间空闲淘汰一起释放；
-//  - 检查点：2000 条约几百 KB，远低于 ckptPayloadMaxBytes(16MB)，且受 TOOLMETA_CKPT_MAX 硬顶保护；
-//  - 磁盘：仍按追加行记录，不占消息 seq，随房间文件保留期（默认 30 天）一起清理。
+// Ended-tool metadata: tiny, but a bad frame or runaway session must not grow memory unboundedly.
+// Keep the latest 2000 entries per room by default (200 rolled terminal pills out of long sessions):
+//  - Memory: ~2000 small objects per room, freed with idle eviction;
+//  - Checkpoint: ~a few hundred KB, well below ckptPayloadMaxBytes (16MB) and bounded by TOOLMETA_CKPT_MAX;
+//  - Disk: append-only lines consuming no message seq, cleaned up with room retention (default 30 days).
 const TOOLMETA_MAX = 2000;
-const TOOLMETA_CKPT_MAX = 10000; // 检查点里 toolMetas 的条数硬顶（防损坏检查点把内存撑爆）
-const TOOLMETA_ID_MAX = 200;     // toolCallId 长度上限；超长不截断（截断会错位），直接不记
+const TOOLMETA_CKPT_MAX = 10000; // Hard cap on toolMetas in a checkpoint (guards memory against corrupt checkpoints)
+const TOOLMETA_ID_MAX = 200;     // Max toolCallId length; longer ids are dropped rather than truncated (truncation collides)
 const TOOLMETA_FIELDS = ["isError", "exit_code", "wall_time_seconds", "termStatus", "endedAt"];
 
-// 目录项 fsync 失败后的重试退避：一次失败不能把房间永久标成"目录已同步"（耐久就没下文了）。
-// 失败后 1s 起按 2 倍退避重试（上限 60s）：不支持目录 fsync 的平台仍有重试，但不会每次 flush 都付 syscall。
+// Retry backoff after directory fsync failures: one failure must not mark a room permanently synced.
+// Back off exponentially from 1s up to 60s so unsupported platforms avoid a syscall on every flush.
 const DIR_FSYNC_RETRY_MIN_MS = 1000;
 const DIR_FSYNC_RETRY_MAX_MS = 60 * 1000;
 
-// 房文件本体硬上限（单房）：正文只追加不限制会吃光磁盘（保留期清理要等 30 天才有机会）。
-// 到顶后停止落盘，内存热缓存继续服务实时流；快照按 distinct seq 缺口标记 truncated。
-// 0 = 关闭上限。上限按"整批不越过"判：宁可直接丢掉这一批（内存还在），也不写出半条记录。
+// Hard size cap per room file: unbounded appends could fill disk (retention sweep waits 30 days).
+// Once reached, persistence stops while the in-memory hot cache keeps serving live streams; snapshots mark
+// truncated based on distinct seq gaps. 0 disables the cap. Enforced per batch so half records are never written.
 const ROOM_FILE_MAX_BYTES = 256 * 1024 * 1024;
 // Soft-warning point for the room file cap: when a room's persisted bytes
 // first reach this fraction of maxRoomFileBytes, the store logs one warning
@@ -55,63 +55,60 @@ const ROOM_FILE_MAX_BYTES = 256 * 1024 * 1024;
 // writing. The hard cap itself stays at 100% (see _markFileCapped).
 const ROOM_FILE_WARN_RATIO = 0.8;
 
-// 检查点指针临时文件（<room>.ckpt.json.<pid>.<hex>.tmp）只在一次同步写路径内存活，
-// 进程被强杀会留下孤儿；启动时只清理一小时以前的，避免误删另一个进程正在写的临时文件。
-// 清单文件（<room>.index.json）用同一套临时文件纪律，一并覆盖。
+// Temp files for checkpoint pointers (<room>.ckpt.json.<pid>.<hex>.tmp) live only during one sync write;
+// a hard kill leaves orphans, so startup removes files older than an hour to avoid touching active writers.
+// Manifest files (<room>.index.json) use the same temp-file naming discipline.
 const CKPT_TMP_RE = /\.(?:ckpt|index)\.json\.\d+\.[0-9a-f]+\.tmp$/;
 const CKPT_TMP_MAX_AGE_MS = 60 * 60 * 1000;
 
-// 现役段封存阈值：写满即封存为 <room>.NNNN.jsonl 再开新现役段（见 store.js 文件头第 8 条）。
-// 8MB 的来历：与既有常量同锚——热缓存上限 16MB 的一半、构造器预热阈值同为 8MB；
-// 按实测纯解析 ~210MB/s 估算，单段全扫约 40ms，是"尾段现扫"可接受的上界；
-// 同时 256MB 总量上限下段数最多 32 个，目录枚举/清单体积都还克制。可经 opts.segmentMaxBytes 覆盖，0 = 关闭分段。
+// Active segment sealing threshold: seal as <room>.NNNN.jsonl and start a fresh active file (see store.js header item 7).
+// 8MB matches half the 16MB hot cache and the prewarm threshold: at ~210MB/s parse speed, one segment scans in ~40ms,
+// and a 256MB room produces at most 32 segments. Override via opts.segmentMaxBytes (0 disables segmentation).
 const SEGMENT_MAX_BYTES = 8 * 1024 * 1024;
-const UNCLASSIFIED_SEG = "_未分类"; // 设备/cwd 无从考证时的分组段名
+const UNCLASSIFIED_SEG = "_\u672a\u5206\u7c7b"; // Fallback group name when device/cwd is unknown (escaped to preserve existing disk paths and test/store-segments.test.js)
 const MANIFEST_VERSION = 1;
 
-// ---------- 检查点（长房间首次打开不再 O(file) 同步阻塞） ----------
-// 房文件末尾追加 {k:"ckpt",...} 行，旁边 <room>.ckpt.json 存该行的偏移/长度/sha1。
-// 指针有效时重启只从检查点行之后读到文件尾；指针缺失/损坏/文件截断/轮转则回退一次全量扫描并补检查点。
-// 旧实现看到 ckpt 行：seq 是数字（0）不会计坏行，k 不是 msg/remote 不会交付，等价于忽略。
-// v2 起检查点带 toolMetas；v1 指针一律判无效 → 旧文件首次升级会全量扫描一次（toolmeta 行同时被装载）。
+// ---------- Checkpoints (avoid O(file) sync blocking when opening long rooms) ----------
+// Append a {k:"ckpt",...} line and store its offset/length/sha1 in <room>.ckpt.json.
+// When valid, restart scans only after the checkpoint; if missing/corrupt/truncated/rotated, fall back to full scan.
+// Older readers treat ckpt lines as seq 0 with an unknown k and ignore them.
+// v2 checkpoints include toolMetas; v1 pointers are rejected so upgraded files scan once to load toolmeta lines.
 const CKPT_VERSION = 2;
-const CKPT_MIN_BYTES = 4 * 1024 * 1024;       // 文件小于此值不写检查点（长房间才有收益）
-const CKPT_INTERVAL_BYTES = 4 * 1024 * 1024;  // 距上一个检查点再长这么多才写新的（限制重启尾读）
-const PREWARM_MIN_BYTES = 8 * 1024 * 1024;    // 构造器只给"大且无有效检查点"的文件做异步预热
-const PREWARM_CHUNK = 256 * 1024;             // 预热每块字节数：块间 setImmediate 让事件循环可调度
-const CKPT_RECENT_MAX = 64;                   // 检查点内热缓存最多带多少条（重启后快照/尾 hash 用）
-const CKPT_RECENT_MAX_BYTES = 512 * 1024;     // ...但至少保留最近 CKPT_RECENT_MIN_MSGS 条消息
+const CKPT_MIN_BYTES = 4 * 1024 * 1024;       // Skip checkpoints below this file size
+const CKPT_INTERVAL_BYTES = 4 * 1024 * 1024;  // Write a new checkpoint after this much growth (bounds restart tail scan)
+const PREWARM_MIN_BYTES = 8 * 1024 * 1024;    // Async prewarm only for large files lacking a valid checkpoint
+const PREWARM_CHUNK = 256 * 1024;             // Prewarm chunk size: yields via setImmediate between chunks
+const CKPT_RECENT_MAX = 64;                   // Max hot-cache items embedded in a checkpoint (for snapshots/tail hashes)
+const CKPT_RECENT_MAX_BYTES = 512 * 1024;     // ...while keeping at least CKPT_RECENT_MIN_MSGS messages
 const CKPT_RECENT_MIN_MSGS = 8;
-const CKPT_PAYLOAD_MAX_BYTES = 16 * 1024 * 1024; // pending/superseded 太大就放弃写检查点（继续全量扫描）
-const CKPT_REJECT_COOLDOWN_MS = 60 * 1000;    // 检查点过大被拒后 60s 内不再整包序列化重试（忙房间防刷日志/CPU）
-const PREWARM_MAX_ROOMS = 8;                  // 预热索引最多保留几个房间：每个最长 cacheMaxBytes，防大量超大房间占内存
-const PREWARM_TTL_MS = 10 * 60 * 1000;        // 未被打开的预热结果最多保留这么久，过期丢弃（首次打开按大小重新索引）；已被打开接管的索引不受此 TTL 支配
-// 首次打开（含检查点尾巴）的同步扫描上限：≤1MB 的 JSON.parse 只有数毫秒，异步分块的调度开销
-// 反而更大；超过这个量级就走异步分块索引（256KB/块 + setImmediate 让出），事件循环不再被整本
-// 账冻住数秒（R-4）。阈值可经 opts.syncScanMaxBytes 覆盖（测试/特殊部署用）。
+const CKPT_PAYLOAD_MAX_BYTES = 16 * 1024 * 1024; // Skip checkpointing if pending/superseded grows too large (fall back to full scan)
+const CKPT_REJECT_COOLDOWN_MS = 60 * 1000;    // Cooldown after an oversize rejection to avoid repeated full serialization
+const PREWARM_MAX_ROOMS = 8;                  // Max prewarmed indexes kept in memory (each up to cacheMaxBytes)
+const PREWARM_TTL_MS = 10 * 60 * 1000;        // Drop unopened prewarmed entries after this TTL; adopted entries follow room idle eviction
+// Sync scan cap on first open (including checkpoint tail): <=1MB parses in a few ms, where async scheduling adds overhead.
+// Larger scans use async chunked indexing (256KB chunks + setImmediate yield) so the event loop never stalls (R-4).
+// Override via opts.syncScanMaxBytes (for tests / special deployments).
 const SYNC_SCAN_MAX_BYTES = 1 * 1024 * 1024;
-const SEQ_RANGE_MAX = 1000000;                // pack/unpack 共用：单个 [start,end] 最多覆盖多少个 seq
-const SEQ_UNPACK_MAX = 5000000;               // 单个检查点展开后的 superseded 总数上限（防损坏检查点把内存撑爆）
-// superseded 是无界长集合：每条被取代的回显都留一个 seq，长命房会线性膨胀，最终检查点超过
-// ckptPayloadMaxBytes 被永久拒绝。这里按“最近多少个 seq”保留：默认 20000 覆盖默认快照窗口
-// (maxSnapshotRecords=10000) 的两倍；超出后按 seq 从旧到新裁掉多余的（有容差，避免全量索引时
-// 每条 drop 都排序）。注意：若部署把 maxSnapshotRecords 调到 20000 以上，被裁掉标志的旧回显
-// 可能重新出现在全量快照里——这是“有界内存/检查点”换来的固定边界，默认配置不受影响。
+const SEQ_RANGE_MAX = 1000000;                // Shared pack/unpack cap: max seq span per [start,end] range
+const SEQ_UNPACK_MAX = 5000000;               // Max total expanded superseded seqs per checkpoint (guards against corrupt files)
+// superseded grows unboundedly on long-lived rooms (one seq per replaced echo), eventually exceeding ckptPayloadMaxBytes.
+// Keep the most recent N seqs (default 20000 = 2x default maxSnapshotRecords=10000), trimming oldest with slack to avoid
+// sorting on every drop during full indexing. Raising maxSnapshotRecords above 20000 may let trimmed echoes reappear.
 const SUPERSEDED_MAX = 20000;
 const SUPERSEDED_TRIM_SLACK = 500;
-// 截断快照的兜底对齐门槛：只重叠 1~2 条时摘要/工具结果的 hash（不含时间戳）极易撞车，
-// 会把异分支历史误判成“已对齐”。低于门槛一律 reset 重新种入（不合并）。
+// Minimum overlap for truncated-snapshot fallback alignment: 1-2 overlapping summaries/tool results without timestamps
+// collide easily and misalign unrelated branches. Below this threshold, reset and reseed instead of merging.
 const TRUNC_FALLBACK_MIN_OVERLAP = 3;
 
-/** 只有这些角色的 timestamp 在实时 message_end 与会话条目里是同一个值（custom/摘要条目落盘时另取时间） */
+/** Only these roles share the exact timestamp between live message_end and session entries (custom/summary entries stamp separately). */
 const STAMPED_ROLES = new Set(["user", "assistant", "toolResult", "bashExecution"]);
 
 function sha1(buf) {
   return crypto.createHash("sha1").update(buf).digest("hex");
 }
 
-/** superseded 的 seq 集合压成 [start,end] 区间数组：连续 seq 很常见，落盘体积远小于逐个数字。
- *  单个区间不超过 SEQ_RANGE_MAX 就强制切段，保证 pack 的输出一定能通过 unpack 的上限校验。 */
+/** Compress superseded seq numbers into [start,end] intervals to save space on disk.
+ *  Splits ranges at SEQ_RANGE_MAX so pack output always passes unpack validation. */
 function packSeqs(supersededSet) {
   const sequenceNumbers = [];
   for (const sequenceNumber of supersededSet) if (Number.isInteger(sequenceNumber) && sequenceNumber > 0) sequenceNumbers.push(sequenceNumber);
@@ -125,8 +122,8 @@ function packSeqs(supersededSet) {
   return packed;
 }
 
-/** 校验 packed superseded 的结构与规模；不分配 Set。maxSeq 用于拦越界 seq。
- *  与 packSeqs 的切段规则对称：本版本写出的检查点一定合法；旧版本/损坏的过大区间回退全量扫描。 */
+/** Validate packed superseded structure and bounds without allocating a Set; maxSeq rejects out-of-range seqs.
+ *  Mirrors packSeqs splitting rules: checkpoints written here always pass; oversized/corrupt entries fall back to full scan. */
 function packedSeqsValid(packed, maxSeq = Infinity) {
   if (!Array.isArray(packed)) return false;
   let total = 0;
@@ -142,7 +139,7 @@ function packedSeqsValid(packed, maxSeq = Infinity) {
   return true;
 }
 
-/** 展开 packed superseded；非法/超限返回 null（由调用方回退全量扫描，绝不静默丢一部分）。 */
+/** Expand packed superseded ranges; returns null if invalid or oversize (caller falls back to full scan). */
 function unpackSeqs(packed, maxSeq = Infinity) {
   if (!packedSeqsValid(packed, maxSeq)) return null;
   const expanded = new Set();
@@ -150,15 +147,15 @@ function unpackSeqs(packed, maxSeq = Infinity) {
   return expanded;
 }
 
-/** 远程消息的客户端 id；不合法的当没带 */
+/** Client id for remote messages; invalid values are treated as absent. */
 function cleanCid(value) {
   return typeof value === "string" && CID_RE.test(value) ? value : null;
 }
 
 /**
- * ended-tool 元数据字段白名单（落盘记录与补发共用的规范形态）。
- * 只收扩展 end 帧里真实存在的结构化字段，不解析文本、不补默认值；非法/缺失字段直接不带。
- * 字段名沿用扩展帧：exit_code / wall_time_seconds（relay 发 `tool_end_meta` 时再转 camelCase）。
+ * Allowlist for ended-tool metadata fields (shared by disk logs and catch-up replay).
+ * Keeps only structured fields actually present on extension end frames -- never parses text or invents defaults.
+ * Preserves extension field names exit_code / wall_time_seconds (converted to camelCase when emitting `tool_end_meta`).
  */
 function cleanToolMeta(raw) {
   if (!raw || typeof raw !== "object") return null;
@@ -175,20 +172,20 @@ function cleanToolMeta(raw) {
   return meta;
 }
 
-/** 两条元数据的业务字段完全相同（toolCallId 由调用方保证相同）。 */
+/** True when two metadata objects have identical payload fields (caller ensures matching toolCallId). */
 function toolMetaSame(left, right) {
   return TOOLMETA_FIELDS.every((field) => left[field] === right[field]);
 }
 
-/** room id 只允许安全字符（防路径穿越/怪文件名）；调用方（server）已校验，这里双保险 */
+/** Allow only safe characters in room id (prevents path traversal / odd filenames); double-checks server validation. */
 function safeRoomId(id) {
   return typeof id === "string" && /^[A-Za-z0-9._-]{1,128}$/.test(id) && id !== "." && id !== "..";
 }
 
-/** cwd → 工作区目录段：与 attach.encodeCwdDir 同一条编码规则（去首尾斜杠、[/\\:] 换 -、包 --），
- *  但只做纯字符串变换——relay 拿不到远端设备的真实路径，做不了 realpath/符号链接解析。
- *  编码撞车（/a/b 与 /a-b 同为 --a-b--）与 pi 本身一致：只是同组，房文件按 roomId 区分，不冲突。
- *  超长路径截断加 hash 后缀，防单段目录名越过文件系统 255 字节上限。空/非法返回 null（归未分类）。 */
+/** cwd -> workspace directory segment: matches attach.encodeCwdDir (trim slashes, replace [/\\:] with -, wrap with --),
+ *  pure string transform only since the relay cannot realpath remote paths.
+ *  Collisions (/a/b vs /a-b -> --a-b--) match pi itself; rooms are still separated by roomId.
+ *  Long paths truncate with a hash suffix to stay within 255 bytes; empty/invalid returns null (unclassified). */
 function encodeCwdSegment(cwd) {
   if (typeof cwd !== "string") return null;
   const raw = cwd.trim().replace(/[\\/]+$/, "");
@@ -199,8 +196,8 @@ function encodeCwdSegment(cwd) {
   return `--${body.slice(0, 160)}-${sha1(Buffer.from(raw, "utf8")).slice(0, 8)}--`;
 }
 
-/** deviceId → 设备目录段：本身就是安全字符集时原样用（目录可读性优先），
- *  否则退回 index.js 给设备文件命名用的 safeKey（同项目既有口径）。 */
+/** deviceId -> device directory segment: keep verbatim if already safe (readability first),
+ *  otherwise fall back to index.js safeKey. */
 function deviceSegment(deviceId) {
   const raw = String(deviceId == null ? "" : deviceId);
   if (/^[A-Za-z0-9._-]+$/.test(raw) && raw !== "." && raw !== "..") return raw;
@@ -224,8 +221,8 @@ function contentText(message) {
   return "";
 }
 
-/** 内容指纹：sha1 前 12 位。扩展侧有逐字相同的实现（append 模式对齐用），改这里必须同步改扩展。
- *  只取文本前 2048 字符：超大消息过线时被截断（保留头部），指纹不能跟着变 */
+/** Content fingerprint: first 12 hex chars of sha1. Extension holds an identical copy (for append alignment); keep them in sync.
+ *  Uses only the first 2048 chars of text so wire truncation of huge messages does not alter the fingerprint. */
 function hashOf(message) {
   if (!message || typeof message !== "object") return "";
   const timestamp = STAMPED_ROLES.has(message.role) ? message.timestamp || "" : "";
@@ -233,8 +230,8 @@ function hashOf(message) {
   return crypto.createHash("sha1").update(raw).digest("hex").slice(0, 12);
 }
 
-/** hash 是否真的把时间戳算进去了：只有 STAMPED_ROLES 且 timestamp 非空才满足。
- *  截断快照兜底对齐要求重叠窗口里至少有一条这样的消息，否则同内容摘要/工具结果会撞 hash。 */
+/** Whether hashOf actually includes a timestamp (true only for STAMPED_ROLES with a truthy timestamp).
+ *  Truncated-snapshot fallback alignment requires at least one such message in the overlap window to avoid summary/tool collisions. */
 function hashPinsTimestamp(message) {
   return !!message && STAMPED_ROLES.has(message.role) && !!message.timestamp;
 }
@@ -321,8 +318,8 @@ function remoteJson(text, at, cid) {
   return JSON.stringify(message);
 }
 
-/** user 消息是否就是这条 remote 回显。精确相等，或只在末尾多了 pi 的图片提示。
- *  不能用裸 startsWith：短文本 "ok" 会把 "ok, 我来处理" 误判成已送达。 */
+/** True when a user message echoes this remote message (exact match, or trailing pi image hints only).
+ *  Avoid bare startsWith so short text like "ok" does not falsely supersede "ok, I'm on it". */
 function remoteEchoMatches(remoteText, userText) {
   if (typeof remoteText !== "string" || typeof userText !== "string") return false;
   if (userText === remoteText) return true;

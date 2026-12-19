@@ -1,8 +1,8 @@
 /**
- * 第 2 章断点：与 design-tokens.css 的 --bp-* 同值（test/shell.test.mjs 会比对两份）。
+ * Chapter 2 breakpoints: matches --bp-* in design-tokens.css (test/shell.test.mjs compares both).
  *
- * P11 起布局断点 = **768**（设计册：≤767 移动 / ≥768 桌面）；`bpOf` 的 768/1024/1280…
- * 档位保留用于调宽/弹窗等细分。旧手机页/旧 mobile model 的 1023 常量不再代表产品布局。
+ * Since P11 layout breakpoint = **768** (design book: <=767 mobile / >=768 desktop); `bpOf` tiers 768/1024/1280...
+ * stay for tuning widths/dialogs. Legacy mobile page / old mobile model constant 1023 no longer represents product layout.
  */
 import { useCallback, useSyncExternalStore } from "react"
 
@@ -20,10 +20,10 @@ export function bpOf(width: number): Breakpoint {
   return "2xl"
 }
 
-/** P11 产品布局断点：≥768 桌面、≤767 移动（设计册口径；供测试/文档引用）。 */
+/** P11 product layout breakpoint: >=768 desktop, <=767 mobile (design book convention; for tests/docs). */
 export const PI_LAYOUT_BREAKPOINT = 768
 
-/** 桌面壳的最小服务宽度：768（P11 起；原 1024 已按设计册迁移）。 */
+/** Minimum serving width for desktop shell: 768 (since P11; migrated from 1024). */
 export function isDesktop(width: number): boolean {
   return width >= PI_LAYOUT_BREAKPOINT
 }
@@ -46,8 +46,8 @@ const HEIGHT_SUBSCRIBE = (listener: () => void) => {
 }
 
 /**
- * 视口宽度 + 紧凑高度（<560px）。宽度用视口宽度（含滚动条），与 matchMedia
- * 的宽度断点同一口径；高度用一条 matchMedia，避免每次 resize 都触发两次订阅。
+ * Viewport width + compact height (<560px). Width includes scrollbar, matching matchMedia
+ * width breakpoints; height uses one matchMedia so every resize avoids triggering two subscriptions.
  */
 export function useViewport(): { width: number; bp: Breakpoint; desktop: boolean; compactHeight: boolean } {
   const width = useSyncExternalStore(
@@ -64,7 +64,7 @@ export function useViewport(): { width: number; bp: Breakpoint; desktop: boolean
   return { width, bp, desktop: isDesktop(width), compactHeight }
 }
 
-/** 只关心“现在是不是桌面壳”时用，比 useViewport 少一次高度订阅。 */
+/** Use when only "is desktop shell now" matters; one fewer height subscription than useViewport. */
 export function useDesktop(): boolean {
   const desktop = useSyncExternalStore(
     WIDTH_SUBSCRIBE,
@@ -74,7 +74,7 @@ export function useDesktop(): boolean {
   return desktop
 }
 
-/** 一段只依赖宽度的派生值；依赖变化时重新取快照。 */
+/** Derived value depending only on width; refreshes snapshot when dependency changes. */
 export function useWidthValue<T>(read: (width: number) => T): T {
   const getSnapshot = useCallback(() => read(window.innerWidth), [read])
   return useSyncExternalStore(WIDTH_SUBSCRIBE, getSnapshot, () => read(1280))

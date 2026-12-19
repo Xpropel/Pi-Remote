@@ -114,14 +114,14 @@ const eventsOf = (sent, type) => sent.filter((f) => f.type === "event" && f.even
 /* ---------- 1) envelope roundtrip against the reference implementation ---------- */
 
 const CORPUS = [
-  { role: "user", timestamp: 1700000000001, content: "你好，世界 🌍" },
-  { role: "user", timestamp: 1700000000002, content: [{ type: "text", text: "看图" }, { type: "image", mimeType: "image/png", data: "", omitted: true, omittedBytes: 123 }] },
+  { role: "user", timestamp: 1700000000001, content: "Hello, world 🌍" },
+  { role: "user", timestamp: 1700000000002, content: [{ type: "text", text: "See image" }, { type: "image", mimeType: "image/png", data: "", omitted: true, omittedBytes: 123 }] },
   { role: "assistant", timestamp: 1700000000003, content: [{ type: "text", text: "answer" }, { type: "toolCall", id: "tc1", name: "bash", arguments: { command: "ls -la", nested: { b: [1, 2, { z: null, a: true }] } } }] },
   { role: "toolResult", timestamp: 1700000000004, toolCallId: "tc1", toolName: "bash", isError: false, content: [{ type: "text", text: "total 0\n" }] },
   { role: "bashExecution", timestamp: 1700000000005, command: "echo hi", output: "hi\n", exitCode: 0, cancelled: false, truncated: false },
-  { role: "summary", timestamp: 1700000000006, summary: "压缩摘要 with \"quotes\" and \\slashes\\" },
-  { role: "assistant", timestamp: 1700000000007, content: [{ type: "thinking", thinking: "内部推理", thinkingSignature: "sig" }, { type: "text", text: "x".repeat(5000) }] },
-  { role: "branchSummary", timestamp: 1700000000008, summary: "分支", details: { deep: { deeper: [3.14, 0, 1e21, "ünïcødé"] } } },
+  { role: "summary", timestamp: 1700000000006, summary: "Compacted summary with \"quotes\" and \\slashes\\" },
+  { role: "assistant", timestamp: 1700000000007, content: [{ type: "thinking", thinking: "internal reasoning", thinkingSignature: "sig" }, { type: "text", text: "x".repeat(5000) }] },
+  { role: "branchSummary", timestamp: 1700000000008, summary: "branch", details: { deep: { deeper: [3.14, 0, 1e21, "ünïcødé"] } } },
 ]
 
 test("envelope: extension seal opens under the reference opener and vice versa; h matches the reference HMAC", () => {
@@ -193,10 +193,10 @@ test("room key wrap: wrap/unwrap roundtrip under the ACK; wrong ACK fails; key-f
 
 test("ACK-level envelope (firstMessage / sessionArchive): roundtrip under the bare ACK", () => {
   const ack = crypto.randomBytes(32)
-  const env = ext.encryptAckText(ack, "会话首条预览 preview")
+  const env = ext.encryptAckText(ack, "First message preview")
   assert.equal(env.enc, 1)
-  assert.equal(refOpenText(ack, env.ct), "会话首条预览 preview")
-  assert.equal(ext.decryptAckText(ack, env), "会话首条预览 preview")
+  assert.equal(refOpenText(ack, env.ct), "First message preview")
+  assert.equal(ext.decryptAckText(ack, env), "First message preview")
   assert.equal(ext.decryptAckText(crypto.randomBytes(32), env), null)
 })
 
@@ -204,23 +204,23 @@ test("ACK-level envelope (firstMessage / sessionArchive): roundtrip under the ba
 
 test("send path: message_end leaves as an envelope; no body text crosses the wire; input object untouched", () => {
   const { bridge, sent } = readyBridge()
-  const msg = { role: "assistant", timestamp: 99, content: [{ type: "text", text: "绝密正文 secret body" }] }
+  const msg = { role: "assistant", timestamp: 99, content: [{ type: "text", text: "top secret body" }] }
   bridge.sendEvent({ type: "message_end", message: msg }, true)
   const frames = eventsOf(sent, "message_end")
   assert.equal(frames.length, 1)
-  assert.ok(!JSON.stringify(frames[0]).includes("绝密正文"), "plaintext body must not appear in the frame")
+  assert.ok(!JSON.stringify(frames[0]).includes("top secret body"), "plaintext body must not appear in the frame")
   const env = frames[0].event.message
   const rck = bridge.roomKeyCache.get(bridge.roomId).rck
   assert.equal(env.enc, 1)
   assert.equal(env.h, refH(rck, msg))
   assert.deepEqual(refOpen(rck, env), msg)
-  assert.deepEqual(msg, { role: "assistant", timestamp: 99, content: [{ type: "text", text: "绝密正文 secret body" }] }, "the caller's message object must not be mutated")
+  assert.deepEqual(msg, { role: "assistant", timestamp: 99, content: [{ type: "text", text: "top secret body" }] }, "the caller's message object must not be mutated")
 })
 
 test("deltas: encrypted text_delta chunks reassemble to exactly the message_end body text", () => {
   const { bridge, sent } = readyBridge()
   const rck = () => bridge.roomKeyCache.get(bridge.roomId).rck
-  const chunks = ["Hel", "lo ", "加密", " world"]
+  const chunks = ["Hel", "lo ", "cipher", " world"]
   for (const delta of chunks) {
     bridge.sendEvent({ type: "message_update", message: { role: "assistant", content: [] }, assistantMessageEvent: { type: "text_delta", delta } }, false)
   }
@@ -234,33 +234,33 @@ test("deltas: encrypted text_delta chunks reassemble to exactly the message_end 
     assert.ok(!chunks.includes(ame.delta), "the delta field must hold ciphertext, not the plaintext chunk")
     joined += refOpenText(rck(), ame.delta)
   }
-  const full = { role: "assistant", timestamp: 7, content: [{ type: "text", text: "Hello 加密 world" }] }
+  const full = { role: "assistant", timestamp: 7, content: [{ type: "text", text: "Hello cipher world" }] }
   bridge.sendEvent({ type: "message_end", message: full }, true)
   const endEnv = eventsOf(sent, "message_end")[0].event.message
   const body = refOpen(rck(), endEnv)
-  assert.equal(joined, "Hello 加密 world")
+  assert.equal(joined, "Hello cipher world")
   assert.equal(joined, body.content[0].text, "reassembled deltas must equal the sealed body text")
 })
 
 test("send path: tool result text blocks and bash output are sealed; dialog frames stay plaintext by design", () => {
   const { bridge, sent } = readyBridge()
   const rck = () => bridge.roomKeyCache.get(bridge.roomId).rck
-  bridge.sendEvent({ type: "tool_execution_end", toolCallId: "t1", toolName: "read", result: { content: [{ type: "text", text: "文件内容秘密" }, { type: "image", mimeType: "image/png", data: "AAAA" }] }, isError: false }, true)
+  bridge.sendEvent({ type: "tool_execution_end", toolCallId: "t1", toolName: "read", result: { content: [{ type: "text", text: "secret file contents" }, { type: "image", mimeType: "image/png", data: "AAAA" }] }, isError: false }, true)
   const toolFrame = eventsOf(sent, "tool_execution_end")[0]
-  assert.ok(!JSON.stringify(toolFrame).includes("文件内容秘密"))
+  assert.ok(!JSON.stringify(toolFrame).includes("secret file contents"))
   const blocks = toolFrame.event.result.content
   assert.equal(blocks[0].enc, 1)
-  assert.equal(refOpenText(rck(), blocks[0].text), "文件内容秘密", "the text field itself becomes the ct string")
+  assert.equal(refOpenText(rck(), blocks[0].text), "secret file contents", "the text field itself becomes the ct string")
   assert.deepEqual(blocks[1], { type: "image", mimeType: "image/png", data: "AAAA" }, "non-text blocks pass through unsealed")
 
-  bridge.sendEvent({ type: "bash_execution_update", id: "b1", output: "命令输出秘密" }, false)
+  bridge.sendEvent({ type: "bash_execution_update", id: "b1", output: "secret command output" }, false)
   const bashFrame = eventsOf(sent, "bash_execution_update")[0]
   assert.equal(bashFrame.event.enc, 1)
-  assert.equal(refOpenText(rck(), bashFrame.event.output), "命令输出秘密", "the output field itself becomes the ct string")
+  assert.equal(refOpenText(rck(), bashFrame.event.output), "secret command output", "the output field itself becomes the ct string")
 
-  bridge.sendEvent({ type: "dialog_open", id: "d1", kind: "select", title: "选一个", options: ["甲", "乙"] }, true)
+  bridge.sendEvent({ type: "dialog_open", id: "d1", kind: "select", title: "Pick one", options: ["A", "B"] }, true)
   const dialog = eventsOf(sent, "dialog_open")[0]
-  assert.equal(dialog.event.title, "选一个", "tier (b): dialog stays plaintext by design")
+  assert.equal(dialog.event.title, "Pick one", "tier (b): dialog stays plaintext by design")
 })
 
 /* ---------- 3) remote echo: h replaces text comparison ---------- */
@@ -271,65 +271,65 @@ function userEnd(text, ts) {
 
 test("remote echo: enc frame carries ct+h (no text); the superseding user message is stamped with echoH", () => {
   const { bridge, sent } = readyBridge()
-  bridge.echoRemote("远程一句话", "cid-9")
+  bridge.echoRemote("remote line", "cid-9")
   const echo = eventsOf(sent, "remote_message")[0]
   assert.ok(echo, "echo frame sent")
   assert.equal(echo.event.text, undefined)
   assert.equal(echo.event.enc, 1)
   assert.equal(echo.event.cid, "cid-9")
   const rck = bridge.roomKeyCache.get(bridge.roomId).rck
-  assert.equal(refOpenText(rck, echo.event.ct), "远程一句话")
-  assert.equal(echo.event.h, refRemoteH(rck, "远程一句话"))
+  assert.equal(refOpenText(rck, echo.event.ct), "remote line")
+  assert.equal(echo.event.h, refRemoteH(rck, "remote line"))
 
-  bridge.sendEvent(userEnd("远程一句话", 1000), true)
+  bridge.sendEvent(userEnd("remote line", 1000), true)
   const end = eventsOf(sent, "message_end")[0]
   assert.equal(end.event.message.echoH, echo.event.h, "the user envelope must carry the echo's h so the relay can retire the remote record by equality")
-  assert.equal(end.event.message.h, refH(rck, userEnd("远程一句话", 1000).message), "the envelope h stays the canonical body hash")
+  assert.equal(end.event.message.h, refH(rck, userEnd("remote line", 1000).message), "the envelope h stays the canonical body hash")
 })
 
 test("remote echo: duplicate texts retire FIFO; an unmatched user message gets no echoH", () => {
   const { bridge, sent } = readyBridge()
-  bridge.echoRemote("好", "c1")
-  bridge.echoRemote("好", "c2")
+  bridge.echoRemote("ok", "c1")
+  bridge.echoRemote("ok", "c2")
   const echos = eventsOf(sent, "remote_message")
   assert.equal(echos.length, 2)
   assert.equal(echos[0].event.h, echos[1].event.h, "identical texts share one h value (that is why retirement is FIFO)")
-  bridge.sendEvent(userEnd("好", 1), true)
-  bridge.sendEvent(userEnd("好", 2), true)
-  bridge.sendEvent(userEnd("好", 3), true)
+  bridge.sendEvent(userEnd("ok", 1), true)
+  bridge.sendEvent(userEnd("ok", 2), true)
+  bridge.sendEvent(userEnd("ok", 3), true)
   const ends = eventsOf(sent, "message_end")
   assert.equal(ends[0].event.message.echoH, echos[0].event.h)
   assert.equal(ends[1].event.message.echoH, echos[0].event.h)
   assert.equal(ends[2].event.message.echoH, undefined, "queue drained: the third identical message must not inherit an echo h")
-  bridge.sendEvent(userEnd("没回显过的", 4), true)
+  bridge.sendEvent(userEnd("never echoed", 4), true)
   assert.equal(eventsOf(sent, "message_end")[3].event.message.echoH, undefined)
 })
 
 test("remote echo: the [Image ...] suffix rule still matches (user text = remote text + image hint lines)", () => {
   const { bridge, sent } = readyBridge()
-  bridge.echoRemote("这张怎么样", "c7")
+  bridge.echoRemote("how about this", "c7")
   const echo = eventsOf(sent, "remote_message")[0]
-  bridge.sendEvent(userEnd("这张怎么样\n\n[Image: /tmp/shot.png]", 5), true)
+  bridge.sendEvent(userEnd("how about this\n\n[Image: /tmp/shot.png]", 5), true)
   const end = eventsOf(sent, "message_end")[0]
   assert.equal(end.event.message.echoH, echo.event.h)
   // A non-image suffix must NOT match.
-  bridge.echoRemote("另一句", "c8")
-  bridge.sendEvent(userEnd("另一句\n\n普通后缀", 6), true)
+  bridge.echoRemote("another line", "c8")
+  bridge.sendEvent(userEnd("another line\n\nplain suffix", 6), true)
   assert.equal(eventsOf(sent, "message_end")[1].event.message.echoH, undefined)
 })
 
 test("remote failure: the failure frame carries h (no text) and consumes the echo, so a later identical message is not stamped", () => {
   const { bridge, sent } = readyBridge()
-  bridge.echoRemote("注定失败", "c5")
+  bridge.echoRemote("doomed message", "c5")
   const echo = eventsOf(sent, "remote_message")[0]
-  bridge.failRemote("注定失败", "注入超时", null, "c5", "timeout")
+  bridge.failRemote("doomed message", "inject timeout", null, "c5", "timeout")
   const failed = eventsOf(sent, "remote_message_failed")[0]
   assert.ok(failed)
   assert.equal(failed.event.text, undefined)
   assert.equal(failed.event.enc, 1)
   assert.equal(failed.event.h, echo.event.h)
   assert.equal(failed.event.code, "timeout")
-  bridge.sendEvent(userEnd("注定失败", 8), true)
+  bridge.sendEvent(userEnd("doomed message", 8), true)
   assert.equal(eventsOf(sent, "message_end")[0].event.message.echoH, undefined, "a consumed echo must not stamp a later message")
 })
 
@@ -346,7 +346,7 @@ test("image budget: oversized and over-total images are placeholdered inside the
       { type: "image", mimeType: "image/png", data: big },
       { type: "image", mimeType: "image/jpeg", data: mid1 },
       { type: "image", mimeType: "image/png", data: mid2 },
-      { type: "text", text: "三张图" },
+      { type: "text", text: "three images" },
     ],
   }
   bridge.sendEvent({ type: "message_end", message: msg }, true)
@@ -381,9 +381,9 @@ test("crypto_required: body events stop loudly (nothing sent), non-body frames k
 /* ---------- 6) migration client ---------- */
 
 const MIG_MSGS = [
-  { role: "user", timestamp: 1001, content: "迁移问题一" },
-  { role: "assistant", timestamp: 1002, content: [{ type: "text", text: "迁移回答一" }] },
-  { role: "user", timestamp: 1003, content: "迁移问题二" },
+  { role: "user", timestamp: 1001, content: "Migration prompt one" },
+  { role: "assistant", timestamp: 1002, content: [{ type: "text", text: "Migration reply one" }] },
+  { role: "user", timestamp: 1003, content: "Migration prompt two" },
 ]
 function migrationBridge() {
   const ctx = readyBridge("room-mig-1")
@@ -413,7 +413,7 @@ test("migration: plaintext history triggers a re-registration carrying room meta
   assert.ok(snap, "seed snapshot sent for the new generation")
   assert.equal(snap.enc, 1)
   assert.deepEqual(snap.migration, { msgCount: MIG_MSGS.length, lastHash: bridge.migrationPending.lastHash })
-  assert.ok(!JSON.stringify(snap).includes("迁移问题一"), "the migrated history must not cross as plaintext")
+  assert.ok(!JSON.stringify(snap).includes("Migration prompt one"), "the migrated history must not cross as plaintext")
   assert.equal(snap.messages.length, MIG_MSGS.length)
   snap.messages.forEach((env, i) => assert.deepEqual(refOpen(rck, env), MIG_MSGS[i]))
 

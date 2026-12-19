@@ -14,7 +14,7 @@ const ops = await import("../ui/src/pi/settings/pages/systemOpsLogic.ts")
 const NOW = 1_760_000_000_000
 
 function device(over = {}) {
-  return { id: "dev-1", name: "测试设备", platform: "macos", online: true, features: ["device.ops"], ...over }
+  return { id: "dev-1", name: "Test Device", platform: "macos", online: true, features: ["device.ops"], ...over }
 }
 
 function diag(over = {}) {
@@ -161,10 +161,10 @@ test("availability facts: the update-info reply wins over diag, diag is the fall
     NOW,
   )
   assert.equal(rowOf(overridden, "restart_host").buttonEnabled, false)
-  assert.match(rowOf(overridden, "restart_host").description, /不是常驻方式启动/)
+  assert.match(rowOf(overridden, "restart_host").description, /not running in persistent mode/)
   assert.equal(rowOf(overridden, "update_components").buttonEnabled, false)
   assert.equal(rowOf(overridden, "harness_restart").buttonEnabled, false)
-  assert.match(rowOf(overridden, "harness_restart").description, /不是由 Pi-Remote 拉起/)
+  assert.match(rowOf(overridden, "harness_restart").description, /not launched by Pi-Remote/)
 
   const fallback = ops.operationRowsOf(
     facts({ diag: diag({ supervised: false, launchedPiCount: 0 }), update: updateInfo({ supervised: null, launchedPiCount: null }) }),
@@ -201,61 +201,61 @@ test("version cells: five cells, update tag only when canUpdate, node v-prefix s
   const cells = ops.versionCellsOf(diag(), updateInfo())
   assert.deepEqual(
     cells.map((cell) => cell.label),
-    ["Pi 版本", "扩展版本", "Attach 版本", "Node", "平台"],
+    ["Pi version", "Extension version", "Attach version", "Node", "Platform"],
   )
   assert.equal(cells[0].value, "1.3.0")
-  assert.equal(cells[0].tag, "新版 1.4.2")
+  assert.equal(cells[0].tag, "New version 1.4.2")
   assert.equal(cells[3].value, "22.23.4")
   assert.equal(cells[4].value, "macOS · arm64")
   assert.equal(ops.versionCellsOf(diag(), updateInfo({ canUpdate: false }))[0].tag, null)
-  assert.equal(ops.versionCellsOf(diag({ piVersion: "" }), null)[0].value, "未提供")
+  assert.equal(ops.versionCellsOf(diag({ piVersion: "" }), null)[0].value, "Not provided")
 })
 
 test("rows: update available -- primary button names the target; busy device warns in both update and restart rows", () => {
   const rows = ops.operationRowsOf(facts({ busy: { generating: true, pendingDialog: false } }), ops.IDLE_OPERATION_STATUS, NOW)
   const update = rowOf(rows, "update_pi")
-  assert.equal(update.buttonLabel, "更新到 1.4.2")
+  assert.equal(update.buttonLabel, "Update to 1.4.2")
   assert.equal(update.buttonPrimary, true)
   assert.equal(update.buttonEnabled, true)
-  assert.match(update.warningText, /正在生成一轮回复/)
-  assert.match(update.description, /更新到 1\.4\.2（当前 1\.3\.0）/)
+  assert.match(update.warningText, /generating a reply/)
+  assert.match(update.description, /to 1\.4\.2 \(currently 1\.3\.0\)/)
   const restart = rowOf(rows, "harness_restart")
-  assert.match(restart.warningText, /现在重启会打断它/)
-  assert.match(restart.description, /重启后自动回到当前会话/)
+  assert.match(restart.warningText, /Restarting now will interrupt it/)
+  assert.match(restart.description, /return to the current session after restarting/)
   assert.equal(restart.buttonEnabled, true)
 })
 
 test("rows: update unavailable reasons are the row description", () => {
   const latest = rowOf(ops.operationRowsOf(facts({ update: updateInfo({ canUpdate: false }) }), ops.IDLE_OPERATION_STATUS, NOW), "update_pi")
-  assert.equal(latest.buttonLabel, "已是最新")
+  assert.equal(latest.buttonLabel, "Up to date")
   assert.equal(latest.buttonEnabled, false)
-  assert.match(latest.description, /已是最新版本/)
+  assert.match(latest.description, /Already up to date/)
 
   const other = rowOf(ops.operationRowsOf(facts({ update: updateInfo({ installMethod: "other", canUpdate: false }) }), ops.IDLE_OPERATION_STATUS, NOW), "update_pi")
   assert.equal(other.buttonEnabled, false)
-  assert.match(other.description, /不是通过 npm 安装/)
+  assert.match(other.description, /not installed via npm/)
 
   const unknown = rowOf(ops.operationRowsOf(facts({ update: updateInfo({ installMethod: "unknown", canUpdate: false }) }), ops.IDLE_OPERATION_STATUS, NOW), "update_pi")
-  assert.match(unknown.description, /无法确认这台设备上 Pi 的安装方式/)
+  assert.match(unknown.description, /Unable to determine how Pi was installed on this device/)
 
   const checkFailed = rowOf(
     ops.operationRowsOf(facts({ update: updateInfo({ latestVersion: null, canUpdate: false, checkError: "registry unreachable" }) }), ops.IDLE_OPERATION_STATUS, NOW),
     "update_pi",
   )
-  assert.equal(checkFailed.buttonLabel, "重新检查")
+  assert.equal(checkFailed.buttonLabel, "Check again")
   assert.equal(checkFailed.buttonAction, "recheck")
   assert.equal(checkFailed.buttonEnabled, true)
   assert.match(checkFailed.description, /registry unreachable/)
 
-  const commandFailed = rowOf(ops.operationRowsOf(facts({ update: null, updateCheckError: "设备没有回应：请重试" }), ops.IDLE_OPERATION_STATUS, NOW), "update_pi")
+  const commandFailed = rowOf(ops.operationRowsOf(facts({ update: null, updateCheckError: "No response from the device: please try again" }), ops.IDLE_OPERATION_STATUS, NOW), "update_pi")
   assert.equal(commandFailed.buttonAction, "recheck")
-  assert.match(commandFailed.description, /无法检查更新/)
+  assert.match(commandFailed.description, /Unable to check for updates/)
 })
 
 test("rows: restart Pi needs a launched pi; unknown count stays available", () => {
   const none = rowOf(ops.operationRowsOf(facts({ diag: diag({ launchedPiCount: 0 }) }), ops.IDLE_OPERATION_STATUS, NOW), "harness_restart")
   assert.equal(none.buttonEnabled, false)
-  assert.match(none.description, /不是由 Pi-Remote 拉起/)
+  assert.match(none.description, /not launched by Pi-Remote/)
   const unknown = rowOf(ops.operationRowsOf(facts({ diag: diag({ launchedPiCount: null }) }), ops.IDLE_OPERATION_STATUS, NOW), "harness_restart")
   assert.equal(unknown.buttonEnabled, true)
 })
@@ -263,12 +263,12 @@ test("rows: restart Pi needs a launched pi; unknown count stays available", () =
 test("rows: host restart and component update need a supervised attach", () => {
   const unsupervised = ops.operationRowsOf(facts({ diag: diag({ supervised: false }) }), ops.IDLE_OPERATION_STATUS, NOW)
   assert.equal(rowOf(unsupervised, "restart_host").buttonEnabled, false)
-  assert.match(rowOf(unsupervised, "restart_host").description, /不是常驻方式启动/)
+  assert.match(rowOf(unsupervised, "restart_host").description, /not running in persistent mode/)
   assert.equal(rowOf(unsupervised, "update_components").buttonEnabled, false)
-  assert.match(rowOf(unsupervised, "update_components").description, /不是常驻方式启动/)
+  assert.match(rowOf(unsupervised, "update_components").description, /not running in persistent mode/)
   const unknown = ops.operationRowsOf(facts({ diag: diag({ supervised: null }) }), ops.IDLE_OPERATION_STATUS, NOW)
   assert.equal(rowOf(unknown, "restart_host").buttonEnabled, false)
-  assert.match(rowOf(unknown, "restart_host").description, /未提供启动方式信息/)
+  assert.match(rowOf(unknown, "restart_host").description, /did not provide startup mode information/)
   const supervised = ops.operationRowsOf(facts(), ops.IDLE_OPERATION_STATUS, NOW)
   assert.equal(rowOf(supervised, "restart_host").buttonEnabled, true)
   assert.equal(rowOf(supervised, "update_components").buttonEnabled, true)
@@ -278,8 +278,8 @@ test("rows: a running operation turns its row into the progress row and disables
   const status = { state: "running", kind: "update_pi", phase: "installing", startedAt: NOW - 24_000, finishedAt: null, detail: null, error: null }
   const rows = ops.operationRowsOf(facts(), status, NOW)
   const running = rowOf(rows, "update_pi")
-  assert.equal(running.phaseText, "正在安装 1.4.2")
-  assert.match(running.description, /^已用时 24 秒。/)
+  assert.equal(running.phaseText, "Installing 1.4.2")
+  assert.match(running.description, /^Elapsed 24 sec\./)
   assert.equal(running.buttonLabel, null)
   for (const kind of ["harness_restart", "restart_host", "update_components"]) {
     assert.equal(rowOf(rows, kind).buttonEnabled, false, `${kind} disabled while update runs`)
@@ -298,70 +298,70 @@ test("rows: the failed operation carries the raw error and a retry", () => {
   }
   const rows = ops.operationRowsOf(facts(), status, NOW)
   const failed = rowOf(rows, "update_components")
-  assert.equal(failed.title, "更新设备端组件 — 失败")
+  assert.equal(failed.title, "Update device components — Failed")
   assert.equal(failed.failed, true)
   assert.equal(failed.errorText, "sha256 mismatch: expected 9f2c, got 77d0")
-  assert.equal(failed.buttonLabel, "重试")
+  assert.equal(failed.buttonLabel, "Retry")
   assert.equal(failed.buttonAction, "retry")
   assert.equal(failed.buttonEnabled, true)
   assert.equal(rowOf(rows, "harness_restart").buttonEnabled, true)
 })
 
 test("result row: succeeded status renders title + finished time + attach detail", () => {
-  const status = { state: "succeeded", kind: "harness_restart", phase: null, startedAt: NOW - 200_000, finishedAt: NOW - 120_000, detail: "Pi 1.4.2 已在运行，会话已恢复", error: null }
+  const status = { state: "succeeded", kind: "harness_restart", phase: null, startedAt: NOW - 200_000, finishedAt: NOW - 120_000, detail: "Pi 1.4.2 is running; session restored", error: null }
   const result = ops.operationResultOf(status, NOW)
-  assert.equal(result.title, "Pi 已重启")
-  assert.match(result.text, /^2 分钟前完成 · Pi 1\.4\.2 已在运行/)
+  assert.equal(result.title, "Pi restarted")
+  assert.match(result.text, /^Completed 2 minutes ago · Pi 1\.4\.2 is running/)
   assert.equal(ops.operationResultOf(ops.IDLE_OPERATION_STATUS, NOW), null)
   assert.equal(ops.operationResultOf({ ...status, state: "failed" }, NOW), null)
 })
 
 test("phase and elapsed text", () => {
-  assert.equal(ops.operationPhaseTextOf({ state: "running", kind: "update_components", phase: "downloading", startedAt: NOW, finishedAt: null, detail: null, error: null }, null), "正在下载设备包")
-  assert.equal(ops.operationPhaseTextOf({ state: "running", kind: "restart_host", phase: null, startedAt: NOW, finishedAt: null, detail: null, error: null }, null), "正在重启设备端")
-  assert.equal(ops.operationElapsedTextOf(NOW - 24_000, NOW), "已用时 24 秒")
-  assert.equal(ops.operationElapsedTextOf(NOW - 125_000, NOW), "已用时 2 分 05 秒")
+  assert.equal(ops.operationPhaseTextOf({ state: "running", kind: "update_components", phase: "downloading", startedAt: NOW, finishedAt: null, detail: null, error: null }, null), "Downloading device package")
+  assert.equal(ops.operationPhaseTextOf({ state: "running", kind: "restart_host", phase: null, startedAt: NOW, finishedAt: null, detail: null, error: null }, null), "Restarting device")
+  assert.equal(ops.operationElapsedTextOf(NOW - 24_000, NOW), "Elapsed 24 sec")
+  assert.equal(ops.operationElapsedTextOf(NOW - 125_000, NOW), "Elapsed 2 min 05 sec")
   assert.equal(ops.operationStartedStatusOf("update_pi", NOW).phase, "checking")
   assert.equal(ops.operationStartedStatusOf("restart_host", NOW).state, "running")
 })
 
 test("confirm copy: busy facts are stated, idle facts stay plain", () => {
   const busy = ops.operationConfirmOf("harness_restart", { deviceName: "AdeMacBook-Pro", busy: { generating: true, pendingDialog: true }, update: updateInfo() })
-  assert.equal(busy.title, "重启这台设备的 Pi？")
-  assert.match(busy.body, /正在生成一轮回复，重启会打断这一轮/)
-  assert.match(busy.body, /尚未回答的提问会随之失效/)
-  assert.match(busy.body, /会话记录不会丢失/)
-  assert.equal(busy.confirmLabel, "重启 Pi")
+  assert.equal(busy.title, "Restart Pi on this device?")
+  assert.match(busy.body, /A response is being generated\. Restarting will interrupt it\./)
+  assert.match(busy.body, /Unanswered questions will be lost\./)
+  assert.match(busy.body, /Session history will be preserved/)
+  assert.equal(busy.confirmLabel, "Restart Pi")
 
   const idle = ops.operationConfirmOf("harness_restart", { deviceName: "AdeMacBook-Pro", busy: { generating: false, pendingDialog: false }, update: updateInfo() })
-  assert.doesNotMatch(idle.body, /打断/)
-  assert.match(idle.body, /会结束并重新启动/)
+  assert.doesNotMatch(idle.body, /interrupt/)
+  assert.match(idle.body, /will stop and restart/)
 
   const update = ops.operationConfirmOf("update_pi", { deviceName: "AdeMacBook-Pro", busy: { generating: false, pendingDialog: false }, update: updateInfo() })
-  assert.match(update.body, /从 1\.3\.0 更新到 1\.4\.2/)
-  assert.match(update.body, /安装失败时现有 Pi 不受影响/)
-  assert.equal(update.confirmLabel, "更新到 1.4.2")
+  assert.match(update.body, /Update from 1\.3\.0 to 1\.4\.2/)
+  assert.match(update.body, /If installation fails, the existing Pi will be unaffected/)
+  assert.equal(update.confirmLabel, "Update to 1.4.2")
 
   const components = ops.operationConfirmOf("update_components", { deviceName: "AdeMacBook-Pro", busy: { generating: false, pendingDialog: false }, update: null })
-  assert.match(components.body, /校验或替换失败时自动恢复原文件/)
+  assert.match(components.body, /If verification or replacement fails, the original files will be restored automatically/)
 })
 
 test("command error text: contract codes mapped, others fall back to the device error text", () => {
-  assert.equal(ops.operationErrorTextOf({ code: "no_launched_pi" }), "这台设备上没有由 Pi-Remote 拉起的 Pi")
-  assert.equal(ops.operationErrorTextOf({ code: "update_check_failed" }), "检查更新失败，无法连接 npm 注册表")
-  assert.equal(ops.operationErrorTextOf({ code: "not_supervised" }), "设备端不是常驻方式启动，无法远程执行此操作")
-  assert.equal(ops.operationErrorTextOf({ code: "operation_in_progress" }), "这台设备已有操作在进行中")
-  assert.equal(ops.operationErrorTextOf(new Error("原始错误")), "原始错误")
+  assert.equal(ops.operationErrorTextOf({ code: "no_launched_pi" }), "There is no Pi on this device that was launched by Pi-Remote")
+  assert.equal(ops.operationErrorTextOf({ code: "update_check_failed" }), "Update check failed: unable to connect to the npm registry")
+  assert.equal(ops.operationErrorTextOf({ code: "not_supervised" }), "The device agent is not running in persistent mode; this operation cannot be performed remotely")
+  assert.equal(ops.operationErrorTextOf({ code: "operation_in_progress" }), "An operation is already in progress on this device")
+  assert.equal(ops.operationErrorTextOf(new Error("raw error")), "raw error")
   // Command rejections arrive as Error objects carrying a code (RelayError shape).
-  const coded = new Error("服务端原文")
+  const coded = new Error("raw server message")
   coded.code = "mystery"
-  assert.equal(ops.operationErrorTextOf(coded), "服务端原文")
+  assert.equal(ops.operationErrorTextOf(coded), "raw server message")
 })
 
 test("wiring: both devices pages mount the ops UI, commands and polling follow the contract", () => {
   const desktop = read("ui/src/pi/settings/pages/DevicesPage.tsx")
   assert.match(desktop, /DeviceSystemOps/)
-  assert.match(desktop, />\s*系统操作\s*</)
+  assert.match(desktop, />\{t\("System operations"\)\}</)
   const panel = read("ui/src/pi/settings/pages/DeviceSystemOps.tsx")
   assert.match(panel, /deviceOpsSupportedOf/)
   assert.match(panel, /viewport="desktop"/)

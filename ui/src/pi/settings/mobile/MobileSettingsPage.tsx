@@ -1,13 +1,13 @@
 /**
- * 手机端设置 · 独立系统外壳。
+ * Mobile settings standalone shell.
  *
- * 结构（board-mobile.png）：
- *   顶栏（返回 + 页标题，安全区内）→ 单列全宽滚动内容 → 底部安全区。
- * 13 个界面 = 设置首页 + 11 页与桌面同名内容 + 「交互」。
- * 首页 → 内容页 / 内容页 → 首页用本地 page state；首页返回 = 退出设置并回原会话。
+ * Structure (board-mobile.png):
+ *   top bar (back + page title, inside safe area) -> full-width scrollable column -> bottom safe area.
+ * 13 screens = settings index + 11 pages matching desktop + "Interaction".
+ * Index <-> content pages use local page state; back from index exits settings back to the prior session.
  *
- * 根属性同时挂 data-pi-settings / data-pi-settings-style / data-pi-theme，复用 tokens.css 的 --st-*（浅 / 深两套）。
- * 桌面外壳 SettingsPage 与共享 model / context / ui 原子都不改。
+ * Root sets data-pi-settings / data-pi-settings-style / data-pi-theme, reusing tokens.css --st-* (light/dark).
+ * Desktop SettingsPage and shared model / context / ui atoms stay untouched.
  */
 import { useCallback, useEffect, useMemo, useRef, useState, type ComponentType } from "react"
 import { ChevronLeft } from "lucide-react"
@@ -42,6 +42,7 @@ import { InteractionPage } from "./pages/InteractionPage.tsx"
 import "../tokens.css"
 import "../settings.css"
 import "./mobile.css"
+import { t } from "../../../i18n/index.ts"
 
 const CONTENT_COMPONENTS: Record<SettingsPageId | "interaction", ComponentType<{ onPreviewTheme?: (theme: SettingsThemePref) => void }>> = {
   general: GeneralPage,
@@ -74,7 +75,7 @@ function documentTheme(): SettingsTheme | null {
   }
 }
 
-/** 文档主题（宿主会写 <html data-pi-theme>）优先；没有就跟随系统。 */
+/** Prefer document theme (<html data-pi-theme> set by host); otherwise follow system preference. */
 function useResolvedTheme(): SettingsTheme {
   const [theme, setTheme] = useState<SettingsTheme>(() => documentTheme() ?? systemTheme())
   useEffect(() => {
@@ -94,15 +95,15 @@ function useResolvedTheme(): SettingsTheme {
 
 export interface MobileSettingsPageProps {
   p: PiContainerProps
-  /** 实际明暗；不传读 <html data-pi-theme>，再退系统偏好。 */
+  /** Explicit light/dark; defaults to <html data-pi-theme>, then system preference. */
   theme?: SettingsTheme
-  /** 受控当前页；不传用内部 page state。 */
+  /** Controlled active page; uses internal page state when omitted. */
   page?: MobileSettingsPageId
-  /** 初次打开的页（仅非受控时使用），默认首页。 */
+  /** Initial page (uncontrolled mode only); defaults to index. */
   initialPage?: MobileSettingsPageId
-  /** 切页通知（受控 / 非受控都会调用）。 */
+  /** Page change callback (fired in both controlled and uncontrolled modes). */
   onPageChange?: (page: MobileSettingsPageId) => void
-  /** 首页返回；默认 p.act.openSession()（回原会话，不新建）。 */
+  /** Back from index; defaults to p.act.openSession() (returns to previous session without creating one). */
   onExit?: () => void
 }
 
@@ -129,7 +130,7 @@ export function MobileSettingsPage({ p, theme, page, initialPage, onPageChange, 
   const [prefs, prefActions] = useSettingsLocalState({
     onPersistError: (next, prev) => {
       showToast(
-        next.language !== prev.language ? "无法保存语言设置，请允许浏览器存储。" : "无法保存设置，请允许浏览器存储。",
+        next.language !== prev.language ? t("Unable to save language. Allow browser storage and try again.") : t("Unable to save settings. Please allow browser storage."),
         "bad",
       )
     },
@@ -189,8 +190,8 @@ export function MobileSettingsPage({ p, theme, page, initialPage, onPageChange, 
     mainRef.current?.scrollTo({ top: 0 })
   }, [activePage])
 
-  // 对话框语义（A11Y-01）：打开聚焦返回键、Tab 在本页循环、关闭还焦点给入口。
-  // 页面内再开的配对 / 诊断 sheet 更高一层：它们开着时 Esc 交给 sheet，不连关两层。
+  // Dialog semantics (A11Y-01): focus back button on open, trap Tab inside page, restore focus on close.
+  // Pairing / host-diag sheets opened from here sit above: let them handle Esc so both layers don't close at once.
   useSettingsDialogFocus({
     rootRef,
     initialFocusSelector: ".sm-back",
@@ -214,12 +215,12 @@ export function MobileSettingsPage({ p, theme, page, initialPage, onPageChange, 
         className="settings-mobile"
         data-pi-settings=""
         data-pi-settings-mobile=""
-        // 恒为 cursor：tokens.css 的颜色块与 mobile.css 的焦点环选择器按这个属性命中（去掉会改变优先级）
+        // Always "cursor": tokens.css color blocks and mobile.css focus-ring selectors match this attribute (removing changes specificity)
         data-pi-settings-style="cursor"
         data-pi-theme={activeTheme}
         data-pi-settings-page={activePage}
         data-sm-reduced-motion={prefs.reducedMotion ? "true" : undefined}
-        aria-label="设置"
+        aria-label={t("Settings")}
         role="dialog"
         aria-modal="true"
         tabIndex={-1}

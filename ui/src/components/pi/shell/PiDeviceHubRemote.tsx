@@ -19,6 +19,7 @@ import {
   type RemoteControllerCategory,
   type RemoteControllersState,
 } from "@/relay/controllers"
+import { t, tpl } from "../../../i18n/index.ts"
 
 function ControllerIcon({ category, size = 18 }: { category: RemoteControllerCategory; size?: number }) {
   const Icon = category === "phone" ? Smartphone : category === "tablet" ? Tablet : Globe
@@ -26,8 +27,8 @@ function ControllerIcon({ category, size = 18 }: { category: RemoteControllerCat
 }
 
 function categoryLabelOf(category: RemoteControllerCategory): string {
-  if (category === "phone") return "手机"
-  if (category === "tablet") return "平板"
+  if (category === "phone") return t("Phone")
+  if (category === "tablet") return t("Tablet")
   return "Web"
 }
 
@@ -87,10 +88,10 @@ export interface PiDeviceHubRemoteProps {
 }
 
 /**
- * 设备中心下方区域（Pi 远程方）：
- * - 实时展示在线的远程控制设备（Web / 手机 / 平板 / 原生 App）与分类统计；
- * - 提供「添加控制设备」按钮，点击原地展开二维码面板，支持公网 / 临时随机域名 / 局域网 / 自定义地址扫码与分享。
- * 全组件严格不写十六进制 / rgb 字面色值，全部走 --cw-* 令牌与命名色。
+ * Device hub lower section (Pi Remote side):
+ * - Displays online remote control devices (Web / Phone / Tablet / Native App) and category counts in real time;
+ * - Provides an "Add controller" button that expands a QR panel supporting public / temporary tunnel / LAN / custom URL scanning and sharing.
+ * Strictly avoids literal hex / rgb colors; uses --cw-* tokens and named colors throughout.
  */
 export function PiDeviceHubRemote({
   variant,
@@ -164,15 +165,15 @@ export function PiDeviceHubRemote({
       window.setTimeout(() => setCopiedKey((cur) => (cur === kind ? null : cur)), 1800)
       onNotify?.(
         kind === "url"
-          ? "已复制纯访问地址"
+          ? t("Copied plain URL")
           : mode === "app"
-            ? "已复制 App 直连链接"
+            ? t("Copied App deep link")
             : mode === "url"
-              ? "已复制纯访问地址"
-              : "已复制一键加入链接",
+              ? t("Copied plain URL")
+              : t("Copied one-tap join link"),
       )
     } else {
-      onNotify?.("复制失败，请手动复制地址")
+      onNotify?.(t("Copy failed, please copy the URL manually"))
     }
   }
 
@@ -182,7 +183,7 @@ export function PiDeviceHubRemote({
     try {
       const blob = await renderQrToPngBlob(qrPayload, 720)
       if (!blob) {
-        onNotify?.("生成二维码图片失败")
+        onNotify?.(t("Failed to generate QR code image"))
         return
       }
       if (isAndroidNative()) {
@@ -193,8 +194,8 @@ export function PiDeviceHubRemote({
           encoding: "base64",
           data: base64,
         })
-        if (res?.saved) onNotify?.("已保存二维码图片，可直接分享给手机扫码")
-        else onNotify?.("生成二维码图片失败")
+        if (res?.saved) onNotify?.(t("Saved QR code image — ready to share and scan on mobile"))
+        else onNotify?.(t("Failed to generate QR code image"))
         return
       }
       const url = URL.createObjectURL(blob)
@@ -205,7 +206,7 @@ export function PiDeviceHubRemote({
       a.click()
       document.body.removeChild(a)
       window.setTimeout(() => URL.revokeObjectURL(url), 4000)
-      onNotify?.("已保存二维码图片，可直接分享给手机扫码")
+      onNotify?.(t("Saved QR code image — ready to share and scan on mobile"))
     } finally {
       setSavingPng(false)
     }
@@ -214,34 +215,32 @@ export function PiDeviceHubRemote({
   return (
     <section
       data-pi-hub-remote=""
-      aria-label="远程控制设备"
+      aria-label={t("Remote control devices")}
       className={cn("border-t border-(--cw-divider-soft)", phone ? "mt-7 pt-6" : "mt-9 pt-8")}
     >
-      {/* 分区标题 + 实时分类计数 + 添加控制设备按钮 */}
+      {/* Section header + live category counts + Add controller button */}
       <div className={cn("flex justify-between gap-3", phone ? "flex-col" : "flex-wrap items-end")}>
         <div className="min-w-0">
           <div className="flex flex-wrap items-center gap-2.5">
-            <h2 className="pi-tracking-display m-0 text-[20px] leading-[28px] font-semibold text-(--cw-text) md:text-[22px] md:leading-[30px]">
-              远程控制设备
-            </h2>
+            <h2 className="pi-tracking-display m-0 text-[20px] leading-[28px] font-semibold text-(--cw-text) md:text-[22px] md:leading-[30px]">{t("Remote control devices")}</h2>
             <span className="pi-tabular inline-flex items-center gap-1.5 rounded-full border border-(--pi-tint-green-border) bg-(--pi-tint-green) px-2.5 py-0.5 text-(length:--cw-text-xs) font-medium text-(--cw-green)">
               <span aria-hidden className="size-1.5 rounded-full bg-(--cw-green-solid)" />
-              <PiNumberTicker value={`${state.counts.total} 台在线`} />
+              <PiNumberTicker value={tpl`${state.counts.total} online`} />
             </span>
           </div>
 
           <div className="mt-2 flex flex-wrap items-center gap-2">
             <span className="pi-tabular inline-flex items-center gap-1.5 rounded-full border border-(--cw-divider-soft) bg-(--cw-surface) px-2.5 py-1 text-(length:--cw-text-xs) font-medium text-(--cw-text-2)">
               <Globe size={12} strokeWidth={1.7} aria-hidden className="text-(--cw-pi-text-secondary)" />
-              <PiNumberTicker value={`${state.counts.web} 个 Web`} />
+              <PiNumberTicker value={tpl`${state.counts.web} Web`} />
             </span>
             <span className="pi-tabular inline-flex items-center gap-1.5 rounded-full border border-(--cw-divider-soft) bg-(--cw-surface) px-2.5 py-1 text-(length:--cw-text-xs) font-medium text-(--cw-text-2)">
               <Smartphone size={12} strokeWidth={1.7} aria-hidden className="text-(--cw-pi-text-secondary)" />
-              <PiNumberTicker value={`${state.counts.phone} 台手机`} />
+              <PiNumberTicker value={tpl`${state.counts.phone} Phone`} />
             </span>
             <span className="pi-tabular inline-flex items-center gap-1.5 rounded-full border border-(--cw-divider-soft) bg-(--cw-surface) px-2.5 py-1 text-(length:--cw-text-xs) font-medium text-(--cw-text-2)">
               <Tablet size={12} strokeWidth={1.7} aria-hidden className="text-(--cw-pi-text-secondary)" />
-              <PiNumberTicker value={`${state.counts.tablet} 台平板`} />
+              <PiNumberTicker value={tpl`${state.counts.tablet} Tablet`} />
             </span>
           </div>
         </div>
@@ -252,8 +251,8 @@ export function PiDeviceHubRemote({
               type="button"
               data-pi-hub-action="refresh-controllers"
               data-pi-press="sm"
-              aria-label="刷新"
-              title="重新同步当前在线的远程控制端与部署访问地址"
+              aria-label={t("Refresh")}
+              title={t("Refresh currently online remote controllers and deployment access URLs")}
               disabled={refreshing}
               onClick={() => {
                 hapticSelection()
@@ -265,7 +264,7 @@ export function PiDeviceHubRemote({
               )}
             >
               <RefreshCw size={14} strokeWidth={1.8} aria-hidden className={refreshing ? "animate-spin" : undefined} />
-              {!phone && <span>{refreshing ? "刷新中…" : "刷新"}</span>}
+              {!phone && <span>{refreshing ? t("Refreshing…") : t("Refresh")}</span>}
             </button>
           )}
           <button
@@ -286,12 +285,12 @@ export function PiDeviceHubRemote({
             )}
           >
             <QrCode size={14} strokeWidth={1.9} aria-hidden />
-            <span>添加控制设备</span>
+            <span>{t("Add controller device")}</span>
           </button>
         </div>
       </div>
 
-      {/* 展开式扫码添加控制设备面板 */}
+      {/* Expandable QR panel for adding a controller */}
       {qrOpen && (
         <div
           data-pi-hub-qr-panel=""
@@ -301,16 +300,14 @@ export function PiDeviceHubRemote({
             <div className="min-w-0">
               <div className="flex items-center gap-2 text-(length:--cw-text-base) font-semibold text-(--cw-text)">
                 <QrCode size={16} strokeWidth={1.8} aria-hidden />
-                <span>扫码添加控制设备</span>
+                <span>{t("Scan QR to add controller device")}</span>
               </div>
-              <p className="pi-balance mt-1 mb-0 text-(length:--cw-text-xs) leading-relaxed text-(--cw-pi-text-secondary)">
-                用另一台手机、平板或浏览器的相机 / Pi-Remote App 扫码即可快速加入
-              </p>
+              <p className="pi-balance mt-1 mb-0 text-(length:--cw-text-xs) leading-relaxed text-(--cw-pi-text-secondary)">{t("Scan with another phone, tablet, or browser camera / Pi-Remote App to join quickly")}</p>
             </div>
             <button
               type="button"
               data-pi-press="sm"
-              aria-label="关闭二维码面板"
+              aria-label={t("Close QR panel")}
               onClick={() => {
                 hapticSelection()
                 setQrOpen(false)
@@ -322,7 +319,7 @@ export function PiDeviceHubRemote({
           </div>
 
           <div className={cn("mt-4 grid gap-5", phone ? "grid-cols-1" : "md:grid-cols-[204px_minmax(0,1fr)] md:items-start")}>
-            {/* 左侧高对比白底二维码框（同心内圆角 + 纯命名色，深浅色主题均清晰可扫） */}
+            {/* Left high-contrast white QR frame (concentric inner radius + named colors, scannable in light and dark themes) */}
             <div className="flex flex-col items-center">
               <div
                 className="flex items-center justify-center rounded-[16px] border border-(--cw-divider-soft) p-3 shadow-(--cw-shadow-card)"
@@ -331,16 +328,14 @@ export function PiDeviceHubRemote({
                 {qrDataUrl ? (
                   <img
                     src={qrDataUrl}
-                    alt="添加控制设备二维码"
+                    alt={t("Add controller device QR code")}
                     width={176}
                     height={176}
                     className="block size-[176px]"
                     style={{ imageRendering: "pixelated" }}
                   />
                 ) : (
-                  <div className="flex size-[176px] items-center justify-center text-center text-(length:--cw-text-xs) text-(--cw-pi-text-secondary)">
-                    暂无可用访问地址
-                  </div>
+                  <div className="flex size-[176px] items-center justify-center text-center text-(length:--cw-text-xs) text-(--cw-pi-text-secondary)">{t("No reachable URL available")}</div>
                 )}
               </div>
               {activeOrigin && (
@@ -350,26 +345,26 @@ export function PiDeviceHubRemote({
               )}
             </div>
 
-            {/* 右侧配置与分享操作 */}
+            {/* Right configuration and share actions */}
             <div className="min-w-0 space-y-3.5">
-              {/* 共享滑块分段控件切换二维码类型 */}
+              {/* Shared sliding segmented control for QR type */}
               <PiSegmentedControl
-                ariaLabel="二维码类型"
+                ariaLabel={t("QR code type")}
                 value={mode}
                 onChange={setMode}
                 fullWidth={phone}
                 options={
                   viewerToken
                     ? [
-                        { value: "join", label: "一键扫码加入" },
-                        { value: "app", label: "App 直连码" },
-                        { value: "url", label: "仅网址" },
+                        { value: "join", label: t("One-scan join") },
+                        { value: "app", label: t("App deep link") },
+                        { value: "url", label: t("URL only") },
                       ]
-                    : [{ value: "url", label: "仅网址" }]
+                    : [{ value: "url", label: t("URL only") }]
                 }
               />
 
-              {/* 接入地址选择 */}
+              {/* Access URL selector */}
               <div className="flex flex-wrap gap-1.5">
                 {accessOptions.map((opt) => {
                   const active = !customMode && activeOrigin === opt.url
@@ -410,7 +405,7 @@ export function PiDeviceHubRemote({
                       : "border-transparent bg-(--pi-nested-bg) text-(--cw-text-2) hover:bg-(--pi-nested-hover-bg) hover:text-(--cw-text)",
                   )}
                 >
-                  <span>自定义</span>
+                  <span>{t("Custom")}</span>
                 </button>
               </div>
 
@@ -421,40 +416,36 @@ export function PiDeviceHubRemote({
                     inputMode="url"
                     value={customInput}
                     onChange={(e) => setCustomInput(e.target.value)}
-                    placeholder="https://xxxx.trycloudflare.com 或 https://xxxx.cpolar.top"
-                    aria-label="自定义公网或临时随机域名"
+                    placeholder={t("https://xxxx.trycloudflare.com or https://xxxx.cpolar.top")}
+                    aria-label={t("Custom public or temporary tunnel URL")}
                     className="h-9 w-full rounded-(--cw-radius-input) border border-(--cw-border) bg-(--cw-bg) px-3 font-(family-name:--cw-font-mono) text-(length:--cw-text-xs) text-(--cw-text) focus:border-(--cw-blue) focus:outline-none"
                   />
                   {customInput.trim() && !activeOrigin && (
-                    <p className="mt-1 mb-0 text-(length:--cw-text-xs) text-(--cw-pi-warning)">
-                      请输入以 http:// 或 https:// 开头的完整地址
-                    </p>
+                    <p className="mt-1 mb-0 text-(length:--cw-text-xs) text-(--cw-pi-warning)">{t("Enter a full URL starting with http:// or https://")}</p>
                   )}
                 </div>
               )}
 
               {loopbackOnly && (
-                <p className="m-0 rounded-[12px] border border-(--pi-tint-amber-border) bg-(--pi-tint-amber) px-3 py-2 text-(length:--cw-text-xs) leading-relaxed text-(--cw-pi-warning)">
-                  当前仅检测到本机回环地址，其他设备无法直接访问。请在部署端开启临时随机隧道（--tunnel）或使用局域网 IP，或在上方点击「自定义」填入穿透域名。
-                </p>
+                <p className="m-0 rounded-[12px] border border-(--pi-tint-amber-border) bg-(--pi-tint-amber) px-3 py-2 text-(length:--cw-text-xs) leading-relaxed text-(--cw-pi-warning)">{t("Only a local loopback address was detected, which other devices cannot reach. Enable a temporary tunnel (--tunnel) on the host, use a LAN IP, or click Custom above to enter your tunnel URL.")}</p>
               )}
 
               <p className="m-0 text-(length:--cw-text-xs) leading-relaxed text-(--cw-pi-text-secondary)">
                 {mode === "join"
-                  ? "一键加入码通过 #t= 片段传递查看端令牌（不经过代理日志），请仅分享给信任的本人设备。"
+                  ? t("The one-scan join QR passes the viewer token via the #t= fragment (never sent to proxy logs). Share only with your own trusted devices.")
                   : mode === "app"
-                    ? "原生 App 直连码（pi-remote://）可直接唤起已安装的 Android / iOS Pi-Remote App 并自动填入连接配置。"
-                    : "当前二维码仅包含访问地址（不含查看端令牌），扫码后需在新设备上手动输入查看端令牌。"}
+                    ? t("The native App QR (pi-remote://) opens the installed Android / iOS Pi-Remote App directly and fills the connection settings.")
+                    : t("This QR contains only the server URL (no viewer token). Enter the viewer token manually on the new device after scanning.")}
               </p>
 
-              {/* 分享动作按钮（SplitButton 合并复制项 + LoadingButton 锁宽防抖） */}
+              {/* Share action buttons (SplitButton combining copy actions + width-locked LoadingButton) */}
               <div className="flex flex-wrap items-center gap-2 pt-0.5">
                 {mode !== "url" ? (
                   <PiSplitButton
                     size="md"
                     disabled={!qrPayload}
                     icon={copiedKey === "main" ? <Check size={13} aria-hidden /> : <Copy size={13} aria-hidden />}
-                    label={mode === "app" ? "复制 App 直连链接" : "复制一键加入链接"}
+                    label={mode === "app" ? t("Copy App link") : t("Copy join link")}
                     onPrimaryClick={() => {
                       hapticSuccess()
                       void handleCopy("main")
@@ -462,7 +453,7 @@ export function PiDeviceHubRemote({
                     items={[
                       {
                         id: "copy-url-only",
-                        label: "仅复制网址",
+                        label: t("Copy URL only"),
                         icon: copiedKey === "url" ? <Check size={13} aria-hidden /> : <Copy size={13} aria-hidden />,
                         disabled: !activeOrigin,
                         onSelect: () => {
@@ -482,9 +473,7 @@ export function PiDeviceHubRemote({
                       hapticSuccess()
                       void handleCopy("main")
                     }}
-                  >
-                    复制访问地址
-                  </PiActionButton>
+                  >{t("Copy URL")}</PiActionButton>
                 )}
                 <PiActionButton
                   tier="secondary"
@@ -493,28 +482,22 @@ export function PiDeviceHubRemote({
                   loading={savingPng}
                   icon={<Download size={13} aria-hidden />}
                   onClick={() => void handleSavePng()}
-                >
-                  保存二维码
-                </PiActionButton>
+                >{t("Save QR")}</PiActionButton>
               </div>
             </div>
           </div>
         </div>
       )}
 
-      {/* 旧中转兼容提示 */}
+      {/* Legacy relay compatibility notice */}
       {!state.supported && (
-        <p className="mt-3 mb-0 rounded-[14px] border border-(--cw-divider-soft) bg-(--pi-nested-bg) px-3.5 py-2.5 text-(length:--cw-text-xs) leading-relaxed text-(--cw-pi-text-secondary)">
-          当前中转服务器暂未升级到 v2.2.2，仅展示本机信息；升级部署端 relay 后可实时查看所有在线 Web / 手机 / 平板设备。
-        </p>
+        <p className="mt-3 mb-0 rounded-[14px] border border-(--cw-divider-soft) bg-(--pi-nested-bg) px-3.5 py-2.5 text-(length:--cw-text-xs) leading-relaxed text-(--cw-pi-text-secondary)">{t("This relay server has not been upgraded to v2.2.2 yet, so only this device is shown. Upgrade the deployed relay to see all online Web, phone, and tablet controllers in real time.")}</p>
       )}
 
-      {/* 在线远程控制设备卡片网格 */}
+      {/* Online remote controller card grid */}
       <div className="mt-4">
         {state.controllers.length === 0 ? (
-          <div className="rounded-[20px] border border-(--cw-border) bg-(--cw-surface) px-5 py-6 text-center text-(length:--cw-text-sm) text-(--cw-pi-text-secondary)">
-            暂无在线远程控制设备
-          </div>
+          <div className="rounded-[20px] border border-(--cw-border) bg-(--cw-surface) px-5 py-6 text-center text-(length:--cw-text-sm) text-(--cw-pi-text-secondary)">{t("No online remote control devices")}</div>
         ) : (
           <div className={cn("grid grid-cols-1 gap-3", !phone && "sm:grid-cols-2")}>
             {state.controllers.map((ctrl, idx) => {
@@ -545,9 +528,7 @@ export function PiDeviceHubRemote({
                           {ctrl.label}
                         </span>
                         {ctrl.self && (
-                          <span className="shrink-0 rounded-full bg-(--pi-tint-blue) px-2 py-0.5 text-[11px] font-medium text-(--cw-blue)">
-                            当前本机
-                          </span>
+                          <span className="shrink-0 rounded-full bg-(--pi-tint-blue) px-2 py-0.5 text-[11px] font-medium text-(--cw-blue)">{t("This device")}</span>
                         )}
                       </div>
                       <div className="mt-0.5 flex flex-wrap items-center gap-x-1.5 gap-y-0.5 text-(length:--cw-text-xs) text-(--cw-pi-text-secondary)">
@@ -561,7 +542,7 @@ export function PiDeviceHubRemote({
                         {since && (
                           <>
                             <span aria-hidden>·</span>
-                            <span className="pi-tabular">{`接入于 ${since}`}</span>
+                            <span className="pi-tabular">{tpl`Connected ${since}`}</span>
                           </>
                         )}
                       </div>
@@ -569,7 +550,7 @@ export function PiDeviceHubRemote({
                   </div>
                   <span className="mt-0.5 inline-flex shrink-0 items-center gap-1 rounded-full border border-(--pi-tint-green-border) bg-(--pi-tint-green) px-2 py-0.5 text-[11px] font-medium text-(--cw-green)">
                     <span aria-hidden className="size-1.5 rounded-full bg-(--cw-green-solid)" />
-                    <span>在线</span>
+                    <span>{t("Online")}</span>
                   </span>
                 </div>
               )

@@ -22,17 +22,17 @@ import { usagePreviewParamsOf } from "./usage/UsagePreview.tsx"
 import { stageVars, useReady, useStageHtml } from "./stage"
 
 /*
- * 开发画廊的舞台与索引（实施计划 P2.4、D7）。照 replica 的 src/app/PiRoute.tsx 写，舞台契约不变（R/pi/shell-changes.md §3–§4）：
- *   #/ 或 #/pi                                       设计屏索引（含开发屏）
- *   #/pi/<id>?vp=1440x900|390x844&theme=light|dark  一个设计屏：舞台贴在页面左上角 (0,0)，正好是该视口的 CSS 尺寸
- *   #/play/<id>?vp=…&theme=…                        P4：同一批部件的可交互版（PlayRoute，R2/p4-lanes.md §4），不参加对图
- *   #/live/<id>?vp=…&theme=…[&interactive]          P5：真实容器树 + 假 relay（LiveRoute，plan P5.2），L2 对图
- * 另外搬了 replica 的 useReady（字体就绪 + 两帧 rAF）和 ErrorBoundary（渲染错误留 [data-render-error]），P4 起放在 ./stage。
- * 设计屏一律是静态态（P4 契约）：舞台用 PiStaticProvider 包住整屏，部件不接 Radix、不可交互，L1 像素不变。
- * replica 画廊里的章节分区、组件目录、token 页不搬。
+ * Dev gallery stage and index (implementation plan P2.4, D7). Modeled on replica's src/app/PiRoute.tsx; stage contract unchanged (R/pi/shell-changes.md §3–§4):
+ *   #/ or #/pi                                       Design screen index (including dev screens)
+ *   #/pi/<id>?vp=1440x900|390x844&theme=light|dark  Single design screen: stage anchored at top-left (0,0) at the exact CSS size of that viewport
+ *   #/play/<id>?vp=...&theme=...                    P4: interactive version of the same widgets (PlayRoute, R2/p4-lanes.md §4), excluded from screenshot diffing
+ *   #/live/<id>?vp=...&theme=...[&interactive]      P5: real container tree + fake relay (LiveRoute, plan P5.2), L2 screenshot diffing
+ * Also ports replica's useReady (fonts ready + two rAF frames) and ErrorBoundary (leaves [data-render-error] on render error), moved to ./stage as of P4.
+ * Design screens are always static (P4 contract): stage wraps the whole screen in PiStaticProvider, widgets skip Radix and are non-interactive, L1 pixels unchanged.
+ * Chapter sections, component catalog, and token pages from the replica gallery are not ported.
  */
 
-// ------------------------------------------------------------------ 路由（hash，不引 react-router）
+// ------------------------------------------------------------------ Routing (hash, without react-router)
 
 type Route =
   | { kind: "index" }
@@ -54,11 +54,11 @@ function parseHash(rawHash: string): Route {
   if (parts.length === 0) return { kind: "index" }
   if (parts[0] === "pi") {
     if (parts.length === 1) return { kind: "index" }
-    // P11 统一侧栏 / 移动双模式预览：`#/pi/sidebar?...`、`#/pi/sidebar-mobile?...`（dev-only iframe 宿主）
+    // P11 unified sidebar / mobile dual-mode preview: `#/pi/sidebar?...`, `#/pi/sidebar-mobile?...` (dev-only iframe host)
     if (parts.length === 2 && (parts[1] === "sidebar" || parts[1] === "sidebar-mobile")) {
       return { kind: "p11", surface: parts[1], query, vp: params.get("vp") }
     }
-    // P10「使用活动」模式 H 整窗预览：`#/pi/usage-activity?fixture=&usage=&theme=&vp=&metric=&view=`
+    // P10 "Usage activity" mode H full-window preview: `#/pi/usage-activity?fixture=&usage=&theme=&vp=&metric=&view=`
     if (parts.length === 2 && parts[1] === "usage-activity") {
       return {
         kind: "usage",
@@ -93,9 +93,9 @@ const href = {
   pi: (id: string, vp: string, theme: string) => `#/pi/${encodeURIComponent(id)}?vp=${vp}&theme=${theme}`,
 }
 
-// ------------------------------------------------------------------ 舞台
+// ------------------------------------------------------------------ Stage
 
-const THEME_LABEL: Record<PiTheme, string> = { light: "浅色", dark: "深色" }
+const THEME_LABEL: Record<PiTheme, string> = { light: "Light", dark: "Dark" }
 
 function PiMessage({ kind, children }: { kind: "missing" | "bad-param"; children: ReactNode }) {
   return (
@@ -107,14 +107,14 @@ function PiMessage({ kind, children }: { kind: "missing" | "bad-param"; children
       <p className="mt-0 text-(length:--cw-text-lg) font-semibold">{children}</p>
       <p>
         <a className="text-(--cw-link) underline" href={href.piIndex()}>
-          Pi-Remote 设计屏索引
+          Pi-Remote Design Screen Index
         </a>
       </p>
     </div>
   )
 }
 
-/** P10：`#/pi/usage-activity` 用 iframe 装 dev 预览（独立 document，420 媒体查询按 iframe 视口生效） */
+/** P10: `#/pi/usage-activity` hosts the dev preview in an iframe (separate document so 420px media queries follow the iframe viewport) */
 function UsageActivityRoute({ route }: { route: Extract<Route, { kind: "usage" }> }) {
   const [ready, setReady] = useState(false)
   const inner = new URLSearchParams()
@@ -140,7 +140,7 @@ function UsageActivityRoute({ route }: { route: Extract<Route, { kind: "usage" }
   )
 }
 
-/** P11：`#/pi/sidebar` / `#/pi/sidebar-mobile` 用 iframe 装 dev 预览（独立 document，媒体查询/视口一致） */
+/** P11: `#/pi/sidebar` / `#/pi/sidebar-mobile` hosts the dev preview in an iframe (separate document so media queries and viewport match) */
 function P11PreviewRoute({ route }: { route: Extract<Route, { kind: "p11" }> }) {
   const [ready, setReady] = useState(false)
   const base = route.surface === "sidebar" ? "/src/pi/dev/sidebar/dev-preview.html" : "/src/pi/dev/sidebar/mobile-dev-preview.html"
@@ -156,9 +156,9 @@ function P11PreviewRoute({ route }: { route: Extract<Route, { kind: "p11" }> }) 
 }
 
 /**
- * #/pi/<id>?vp=…&theme=…：舞台贴在页面左上角 (0,0)，正好是该视口的 CSS 尺寸，超出部分裁掉（也是 fixed 定位后代的包含块）。
- * 字体就绪后设 data-pi-ready（截图脚本等它；同时设 data-frame-ready，和 replica 一样）。
- * 主题和 --cw-pi-* 变量同时挂到 <html> 上（data-pi-theme / data-pi-layout），portal 出去的弹层也能拿到。
+ * #/pi/<id>?vp=...&theme=...: stage anchored at top-left (0,0) at the exact CSS size of the viewport, clipping overflow (also acts as the containing block for fixed descendants).
+ * Sets data-pi-ready once fonts are ready (awaited by screenshot scripts; also sets data-frame-ready like replica).
+ * Theme and --cw-pi-* variables are also attached to <html> (data-pi-theme / data-pi-layout) so portaled overlays can read them.
  */
 function PiStageRoute({ id, vp, theme }: { id: string; vp: string | null; theme: string | null }) {
   const s = findPiScreen(id)
@@ -170,11 +170,11 @@ function PiStageRoute({ id, vp, theme }: { id: string; vp: string | null; theme:
   const ready = useReady()
   useStageHtml(ok, viewport, th, keyboard)
 
-  if (!s) return <PiMessage kind="missing">没有 id 为 “{id}” 的 Pi-Remote 设计屏</PiMessage>
+  if (!s) return <PiMessage kind="missing">No Pi-Remote design screen with id "{id}"</PiMessage>
   if (!ok) {
     return (
       <PiMessage kind="bad-param">
-        {id}：参数不对（vp = {PI_VIEWPORTS.join(" | ")}；theme = {PI_THEMES.join(" | ")}）
+        {id}: invalid params (vp = {PI_VIEWPORTS.join(" | ")}; theme = {PI_THEMES.join(" | ")})
       </PiMessage>
     )
   }
@@ -210,7 +210,7 @@ function PiStageRoute({ id, vp, theme }: { id: string; vp: string | null; theme:
   )
 }
 
-// ------------------------------------------------------------------ 索引
+// ------------------------------------------------------------------ Index
 
 function ScreenLinks({ s }: { s: RegisteredPiScreen }) {
   return (
@@ -231,34 +231,34 @@ function ScreenLinks({ s }: { s: RegisteredPiScreen }) {
   )
 }
 
-/** #/pi：按区域分组，每屏每个视口 × 主题一个链接；开发屏（路径里有 _ 开头的段）也列出，标「开发屏」 */
+/** #/pi: grouped by area with one link per viewport × theme; dev screens (path segments starting with _) are also listed and labeled "Dev screen" */
 function PiIndex() {
   const main = piScreens.filter((s) => !s.meta.hidden).length
   const dev = piScreens.length - main
   return (
     <div data-pi-index="" className="min-h-screen bg-(--cw-bg) text-(--cw-text)">
       <header className="sticky top-0 z-10 flex flex-wrap items-baseline gap-x-6 gap-y-2 border-b border-(--cw-divider) bg-(--cw-bg) px-8 py-3">
-        <h1 className="m-0 text-(length:--cw-text-xl) font-semibold">Pi-Remote 设计屏（开发画廊）</h1>
+        <h1 className="m-0 text-(length:--cw-text-xl) font-semibold">Pi-Remote Design Screens (Dev Gallery)</h1>
         <div className="ml-auto text-(length:--cw-text-sm) text-(--cw-text-3)">
-          {main} 屏 + 开发屏 {dev} 个 · 路由 #/pi/&lt;id&gt;?vp=1440x900|390x844&amp;theme=light|dark
+          {main} screens + {dev} dev screens · route #/pi/&lt;id&gt;?vp=1440x900|390x844&amp;theme=light|dark
         </div>
       </header>
       <p
         data-pi-stage-note=""
         className="m-0 border-b border-(--cw-divider) bg-(--cw-chip-bg) px-8 py-2 text-(length:--cw-text-sm) text-(--cw-text-2)"
       >
-        对图舞台固定 <span className="font-mono">1440×900</span> / <span className="font-mono">390×844</span>（设计规格 CSS 像素），
-        <strong>非产品响应式</strong>；窗口放大时舞台居中、空白是舞台外围背景。产品 UI 是响应式的，请打开
-        <a className="mx-1 text-(--cw-link) underline" href="/index.html">index.html</a>（dev server <span className="font-mono">/</span>）。
+        Diff stage is fixed at <span className="font-mono">1440×900</span> / <span className="font-mono">390×844</span> (design spec CSS pixels),{" "}
+        <strong>not responsive product UI</strong>; when the window is larger the stage is centered and the surrounding whitespace is stage backdrop. The product UI is responsive — open
+        <a className="mx-1 text-(--cw-link) underline" href="/index.html">index.html</a>(dev server <span className="font-mono">/</span>).
       </p>
       <main className="px-8 py-6">
         {piErrors.length ? (
           <div data-gallery-pi-errors="" className="mb-4 rounded-md border border-yellow-300 bg-yellow-50 p-3 text-(length:--cw-text-sm)">
-            <p className="m-0 font-semibold">注册问题 {piErrors.length} 个</p>
+            <p className="m-0 font-semibold">{piErrors.length} registration error(s)</p>
             <ul className="mb-0">
               {piErrors.map((e, i) => (
                 <li key={i}>
-                  <span className="font-mono">{e.where}</span>：{e.message}
+                  <span className="font-mono">{e.where}</span>: {e.message}
                 </li>
               ))}
             </ul>
@@ -270,10 +270,10 @@ function PiIndex() {
             return (
               <div key={area} data-gallery-pi-area={area}>
                 <h3 className="mt-0 mb-2 text-(length:--cw-text-md) font-semibold text-(--cw-text-3)">
-                  区域 {area} · {rows.filter((s) => !s.meta.hidden).length} 屏
+                  Area {area} · {rows.filter((s) => !s.meta.hidden).length} screens
                 </h3>
                 {rows.length === 0 ? (
-                  <p className="m-0 text-(length:--cw-text-sm) text-(--cw-text-3)">还没有屏幕</p>
+                  <p className="m-0 text-(length:--cw-text-sm) text-(--cw-text-3)">No screens yet</p>
                 ) : (
                   <ul className="m-0 flex list-none flex-col gap-3 p-0">
                     {rows.map((s) => (
@@ -282,14 +282,14 @@ function PiIndex() {
                           <div className="text-(length:--cw-text-base) font-medium">{s.meta.title}</div>
                           <div className="font-mono text-(length:--cw-text-sm) text-(--cw-text-3)">
                             {s.meta.id}
-                            {s.meta.keyboard ? " · 键盘" : ""}
-                            {s.meta.hidden ? " · 开发屏（不计入 32 屏）" : ""}
+                            {s.meta.keyboard ? " · keyboard" : ""}
+                            {s.meta.hidden ? " · dev screen (not counted in 32)" : ""}
                           </div>
                         </div>
                         <div className="text-(length:--cw-text-md)">
                           <ScreenLinks s={s} />
                           {s.meta.states.length ? (
-                            <p className="mt-1 mb-0 text-(length:--cw-text-sm) text-(--cw-text-2)">状态：{s.meta.states.join("、")}</p>
+                            <p className="mt-1 mb-0 text-(length:--cw-text-sm) text-(--cw-text-2)">States: {s.meta.states.join(", ")}</p>
                           ) : null}
                           {s.meta.notes ? <p className="mt-1 mb-0 text-(length:--cw-text-sm) text-(--cw-text-3)">{s.meta.notes}</p> : null}
                         </div>
@@ -306,7 +306,7 @@ function PiIndex() {
   )
 }
 
-/** 画廊根组件：按 hash 路由到索引或单个设计屏 */
+/** Gallery root component: routes by hash to the index or an individual design screen */
 export function PiGallery() {
   const route = parseHash(useHash())
   switch (route.kind) {
@@ -340,9 +340,9 @@ export function PiGallery() {
     default:
       return (
         <div className="p-8">
-          未知路由 {route.hash}。
+          Unknown route {route.hash}.{" "}
           <a className="underline" href={href.piIndex()}>
-            回索引
+            Back to index
           </a>
         </div>
       )

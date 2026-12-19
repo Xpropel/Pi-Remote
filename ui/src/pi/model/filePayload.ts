@@ -1,13 +1,14 @@
 /**
- * 文件视图（PaneContainer 的"文件"，design §3.4 file-pane、§7.2；G10）。纯函数，node --test 直接加载。
- * get_file 的回包对照过扩展代码（extension/pi-remote-sync.ts 的 readFileInRoot）：
+ * File viewer model (PaneContainer "File" tab, design §3.4 file-pane, §7.2; G10). Pure functions loaded directly by node --test.
+ * get_file response verified against extension code (readFileInRoot in extension/pi-remote-sync.ts):
  *   { name, mimeType, size, encoding: "utf8" | "base64", data, truncated }
- *   - 只读当前会话 cwd 里的普通文件；png / jpeg / gif / webp 走 base64，其余按 UTF-8 文本读；
- *   - 文本超过 5 MB 只回前 5 MB（truncated: true）；二进制、非 UTF-8、目录直接报 unsupported；超过 5 MB 的图片报 payload_too_large。
- * 校验口径同旧界面 conversation/FileViewer.tsx 的 normalizeFilePayload（P7 删旧文件，这里是新界面的那一份）：
- * encoding / data 是硬前提，缺了返回 null（坏包）；size 不合法就当"大小未知"，不补猜。
+ *   - Reads only regular files inside the session cwd; png / jpeg / gif / webp return base64, others UTF-8 text;
+ *   - Text over 5 MB returns the first 5 MB (truncated: true); binary, non-UTF-8, and directories return unsupported; images over 5 MB return payload_too_large.
+ * Validation matches legacy conversation/FileViewer.tsx normalizeFilePayload (kept here after P7 deletes legacy files):
+ * encoding / data are required (else null for malformed payload); invalid size becomes null (unknown) rather than guessed.
  */
 
+import { t } from "../../i18n/index.ts"
 export type PiFilePayload = {
   name: string
   mimeType: string
@@ -15,18 +16,18 @@ export type PiFilePayload = {
   encoding: "utf8" | "base64"
   data: string
   truncated: boolean
-  /** 后端通过目录内后缀匹配解析出的相对路径（仅回退命中时返回） */
+  /** Relative path resolved by backend suffix lookup (returned only on fallback hit) */
   resolvedPath?: string
 }
 
-/** 扩展的文本读取上限（FILE_MAX_BYTES）：截断时界面写"只显示前 5 MB" */
+/** Extension text read limit (FILE_MAX_BYTES): UI shows "first 5 MB only" when truncated */
 export const FILE_TEXT_MAX_BYTES = 5 * 1024 * 1024
 
 function isRecord(value: unknown): value is Record<string, unknown> {
   return !!value && typeof value === "object" && !Array.isArray(value)
 }
 
-/** get_file 回包 → 契约字段；坏包返回 null */
+/** get_file response -> typed payload; returns null if malformed */
 export function filePayloadOf(value: unknown): PiFilePayload | null {
   if (!isRecord(value) || typeof value.data !== "string") return null
   const encoding = value.encoding === "utf8" || value.encoding === "base64" ? value.encoding : null
@@ -44,55 +45,55 @@ export function filePayloadOf(value: unknown): PiFilePayload | null {
   }
 }
 
-/** utf8 一律当文本；base64 只有 image/* 能预览，其余是二进制 */
+/** Treat utf8 as text; for base64, only image/* can be previewed and everything else is binary */
 export function fileKindOf(file: PiFilePayload): "text" | "image" | "binary" {
   if (file.encoding === "utf8") return "text"
   return /^image\//i.test(file.mimeType) ? "image" : "binary"
 }
 
-/** 图片的 data URL；不是图片返回 ""（不把文本塞进 img） */
+/** Data URL for images; returns "" for non-images so text is never passed to img */
 export function fileImageSrcOf(file: PiFilePayload): string {
   return fileKindOf(file) === "image" ? `data:${file.mimeType};base64,${file.data}` : ""
 }
 
 const FILE_ERROR_COPY: Record<string, string> = {
-  path_required: "先选一个文件",
-  not_found: "找不到这个文件：检查路径是否在当前会话目录里",
-  file_not_found: "找不到这个文件：检查路径是否在当前会话目录里",
-  enoent: "找不到这个文件：检查路径是否在当前会话目录里",
-  payload_too_large: "文件超过单次读取上限，请到电脑上打开",
-  file_too_large: "文件超过单次读取上限，请到电脑上打开",
-  too_large: "文件超过单次读取上限，请到电脑上打开",
-  cwd_not_allowed: "这个路径不在当前会话目录里",
-  path_not_allowed: "这个路径不在当前会话目录里",
-  file_not_allowed: "这个路径不在当前会话目录里",
-  is_directory: "这是一个目录，不能预览",
-  eisdir: "这是一个目录，不能预览",
-  not_ready: "当前会话没有工作目录，读不了文件",
-  bad_args: "文件路径不合法",
-  unsupported: "这个文件不能预览：只支持 UTF-8 文本和 png / jpeg / gif / webp 图片",
-  internal: "读取文件失败，请稍后重试",
-  unknown_command: "电脑上的 pi 扩展还没有 get_file，更新扩展后重试",
-  unknown_type: "电脑上的 pi 扩展还没有 get_file，更新扩展后重试",
-  not_loaded: "这个会话还没载入：先发一条消息载入会话",
-  no_room: "先选一个会话",
-  room_offline: "这个会话已结束，读不了电脑上的文件",
-  device_offline: "设备未连接，读不了文件",
-  offline: "连接断开了，重连后再读",
-  timeout: "电脑没有回应，请重试",
-  result_unknown: "没有收到读取结果，请重试",
-  closed: "连接已关闭，重连后再读",
-  bad_payload: "返回的文件数据不完整",
+  path_required: t("Select a file first"),
+  not_found: t("File not found: check that the path is inside the current session directory"),
+  file_not_found: t("File not found: check that the path is inside the current session directory"),
+  enoent: t("File not found: check that the path is inside the current session directory"),
+  payload_too_large: t("File exceeds the per-read limit; open it on your computer"),
+  file_too_large: t("File exceeds the per-read limit; open it on your computer"),
+  too_large: t("File exceeds the per-read limit; open it on your computer"),
+  cwd_not_allowed: t("This path is outside the current session directory"),
+  path_not_allowed: t("This path is outside the current session directory"),
+  file_not_allowed: t("This path is outside the current session directory"),
+  is_directory: t("This is a directory and cannot be previewed"),
+  eisdir: t("This is a directory and cannot be previewed"),
+  not_ready: t("The current session has no working directory, so files can't be read"),
+  bad_args: t("Invalid file path"),
+  unsupported: t("This file can't be previewed: only UTF-8 text and PNG / JPEG / GIF / WebP images are supported"),
+  internal: t("Failed to read file; please try again later"),
+  unknown_command: t("The Pi extension on your computer doesn't have get_file yet; update the extension and try again"),
+  unknown_type: t("The Pi extension on your computer doesn't have get_file yet; update the extension and try again"),
+  not_loaded: t("This session hasn't been loaded yet: send a message to load it"),
+  no_room: t("Select a session first"),
+  room_offline: t("This session has ended, so files on your computer can't be read"),
+  device_offline: t("Device is not connected; can't read files"),
+  offline: t("Connection lost; reconnect and try reading again"),
+  timeout: t("Computer didn't respond; please try again"),
+  result_unknown: t("No read result received; please try again"),
+  closed: t("Connection closed; reconnect and try reading again"),
+  bad_payload: t("The returned file data is incomplete"),
 }
 
-/** 这些码的服务端原文更具体（权限 / 大小 / 路径），有原文时用原文 */
+/** Server messages for these codes are more specific (permissions / size / path); prefer them when present */
 const SPECIFIC = new Set(["unsupported", "payload_too_large", "bad_args", "internal"])
 
-/** 读取失败 → 一句话：认得的码用固定文案；没有码用错误原文；都没有写"读取失败" */
+/** Read failure -> single-line copy: mapped code first, then raw error message, then generic fallback */
 export function fileErrorTextOf(error: unknown): string {
   const code = isRecord(error) && typeof error.code === "string" ? error.code : ""
   const message = error instanceof Error ? error.message.trim() : isRecord(error) && typeof error.message === "string" ? error.message.trim() : ""
   if (code && SPECIFIC.has(code) && message) return message
   if (code && FILE_ERROR_COPY[code]) return FILE_ERROR_COPY[code]
-  return message || "读取文件失败，请重试"
+  return message || t("Failed to read file. Please try again")
 }

@@ -13,44 +13,44 @@ import { insertMentionAt, mentionFitsInline } from "./mentionInline"
 import { filterMentions } from "./options"
 import type { SlashGroup, SlashRow } from "./types"
 
-/** 斜杠菜单行的 id（输入框的 aria-activedescendant 指向它） */
+/** DOM id for a slash menu row (referenced by composer aria-activedescendant). */
 export function slashRowId(listId: string, key: string): string {
   return `${listId}-slash-${key}`
 }
 
-/** @ 菜单第 i 行的 id */
+/** DOM id for @ menu row `i`. */
 export function mentionRowId(listId: string, index: number): string {
   return `${listId}-mention-${index}`
 }
 
 export interface ComposerAssistOptions {
-  /** 输入可用（不是只读 / 禁用）、菜单能开（composerBlockOf 的 menusEnabled） */
+  /** Input is usable (not read-only/disabled) and menus are allowed (`menusEnabled` from composerBlockOf). */
   enabled: boolean
-  /** 手机：Enter 永远换行（design §4.2 第 8 条），菜单里也不用 Enter 选中，靠点 */
+  /** Phone: Enter always inserts a newline (design §4.2 rule 8); do not select menu items with Enter, use tap instead. */
   phone: boolean
   draft: string
-  /** 光标位置（输入框的 selectionStart） */
+  /** Caret offset (input selectionStart). */
   caret: number
-  /** 改草稿，并把光标放到 caret */
+  /** Update draft and move caret to `caret`. */
   setDraft: (next: string, caret: number) => void
-  /** 空查询浏览分组；不给 = 不弹斜杠菜单 */
+  /** Empty-query browsing groups; omitted = disable slash menu. */
   slashGroups?: SlashGroup[]
-  /** 选中一条斜杠命令；不给 = 把"/命令 "填进输入框 */
+  /** Called when selecting a slash command; omitted = insert "/command " into draft. */
   onSlashCommand?: (row: SlashRow) => void
-  /** @ 候选池；不给 = 不弹 @ 菜单 */
+  /** @ mention candidate pool; omitted = disable @ menu. */
   mentionPool?: readonly string[]
-  /** 已挂上的引用 chip（其它入口挂的、或带空白写不进句子的路径） */
+  /** Attached mention chips (added elsewhere or paths containing spaces that cannot be inlined). */
   mentions: readonly string[]
-  /** 选中的路径写不进句子时挂成 chip；能写进句子的直接插在光标处 */
+  /** Paths that cannot be written inline attach as a chip; inlineable paths insert at the caret. */
   addMention: (path: string) => void
 }
 
 /**
- * 挂在 composer 输入框上的斜杠 / @ 菜单（P4 c 线，PLAN 4.1 / 4.5；design E08 E09、§4.7 焦点表"斜杠 / @ 菜单"）：
- *   - 由输入内容打开（composerTriggerOf），焦点一直留在输入框，选中行用输入框的 aria-activedescendant 标出；
- *   - ↑↓ 移动、Enter / Tab 选中（手机不拦 Enter）、Esc 关菜单，处理了的键都 preventDefault（外壳的 Esc 分层就不会再停止生成）；
- *   - 打开期间 usePiLayer(open, "menu") 登记：⌘ 快捷键不触发；焦点不在输入框时 Esc 由外壳按层关它。
- * 菜单本身由 PiComposerAssistMenu 画（PiComposerMenu.tsx）。
+ * Slash / @ menu hook attached to the composer input (P4 lane c, PLAN 4.1 / 4.5; design E08 E09, §4.7 focus table "slash / @ menu"):
+ *   - Opened by draft content (`composerTriggerOf`); focus stays in input and active row uses `aria-activedescendant`;
+ *   - Up/Down move, Enter/Tab select (Enter ignored on phone), Esc closes; handled keys call preventDefault (so shell Esc layering does not stop generation);
+ *   - Registers `usePiLayer(open, "menu")` while open: Cmd shortcuts disabled; Esc closes via layer stack if focus left the input.
+ * The menu itself is rendered by PiComposerAssistMenu (PiComposerMenu.tsx).
  */
 export function useComposerAssist(o: ComposerAssistOptions) {
   const listId = useId()
@@ -58,7 +58,7 @@ export function useComposerAssist(o: ComposerAssistOptions) {
     ? composerTriggerOf(o.draft, o.caret, { slash: o.slashGroups != null, mention: o.mentionPool != null, mentionCount: o.mentions.length })
     : null
   const sig = triggerSignature(trigger)
-  // Esc 关掉的那个菜单：签名不变（没再打字、光标没挪）就不再弹
+  // Menu dismissed via Esc: keep closed while signature (draft/caret) stays unchanged.
   const [dismissed, setDismissed] = useState<string | null>(null)
   const open = trigger != null && sig !== dismissed
   const groups = trigger?.kind === "slash" ? slashMenuGroups(o.slashGroups ?? [], trigger.query) : []
@@ -66,7 +66,7 @@ export function useComposerAssist(o: ComposerAssistOptions) {
   const mentionRows = trigger?.kind === "mention" ? filterMentions(o.mentionPool ?? [], trigger.query, o.mentions) : []
   const count = trigger?.kind === "slash" ? slashRows.length : mentionRows.length
   const enabledRows = Array.from({ length: count }, () => true)
-  // 选中行跟着菜单签名走：换了查询就回到第一行
+  // Reset active row to 0 whenever the menu signature changes (new query).
   const [wanted, setWanted] = useState<{ sig: string; index: number }>({ sig: "", index: 0 })
   const activeIndex = open ? activeOptionIndex(enabledRows, wanted.sig === sig ? wanted.index : 0) : -1
   const activeId =
@@ -100,7 +100,7 @@ export function useComposerAssist(o: ComposerAssistOptions) {
     o.addMention(path)
   }
 
-  /** 输入框的 onKeyDown 先调它；处理了返回 true（已 preventDefault） */
+  /** Call first in input onKeyDown; returns true if handled (preventDefault already called). */
   const onKeyDown = (event: KeyboardEvent<HTMLTextAreaElement>): boolean => {
     if (!open) return false
     if (event.nativeEvent.isComposing || event.keyCode === 229) return false
@@ -135,7 +135,7 @@ export function useComposerAssist(o: ComposerAssistOptions) {
     setActiveIndex: (index: number) => setWanted({ sig, index }),
     select,
     onKeyDown,
-    /** 给输入框的属性（textbox 支持 aria-activedescendant / aria-controls / aria-autocomplete） */
+    /** Attributes spread onto the input (textbox supports aria-activedescendant / aria-controls / aria-autocomplete). */
     inputAria: {
       "aria-autocomplete": "list" as const,
       "aria-controls": open ? listId : undefined,

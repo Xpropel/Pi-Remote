@@ -1,15 +1,15 @@
 /**
- * 设置页 v2 · 上下文与本机偏好 store。
+ * Settings v2 context and local preferences store.
  *
- * Provider 只负责把宿主输入（p / theme / page / setPage / prefs / act）发给页面；
- * 页面无需自己接 relay、浮层或 localStorage，只调用 useSettings()。
+ * Provider only passes host inputs (p / theme / page / setPage / prefs / act) to pages;
+ * pages never touch relay, overlays, or localStorage directly, calling only useSettings().
  *
- * 持久化：useSettingsLocalState() 每次 setPref/mergePrefs/resetPrefs 后同步写
- * `pi_remote_pi_settings_v2`（不写旧版偏好键），并派发 SETTINGS_PREFS_EVENT 让宿主
- * （隐私 / 发送键）在本帧内换用新偏好。设置项没有「确定 / 取消」。
+ * Persistence: useSettingsLocalState() synchronously writes `pi_remote_pi_settings_v2` (never legacy keys)
+ * after every setPref/mergePrefs/resetPrefs and dispatches SETTINGS_PREFS_EVENT so host consumers
+ * (privacy / send key) adopt new prefs in the same frame. Settings has no "OK / Cancel".
  *
- * 多标签页（MULTI-01）：写入前先读存储里的最新偏好，只把本次 patch 合并进去再写回，
- * 不再整包覆盖别的标签页刚改的字段；storage 事件把别页的改动同步进本页 state（不回声写回）。
+ * Multi-tab (MULTI-01): read latest storage before writing and merge only this patch,
+ * never clobbering fields just changed in another tab; storage events sync other tabs into state (without echoing back).
  */
 import { createContext, useCallback, useContext, useEffect, useMemo, useRef, useState, type ReactNode } from "react"
 import {
@@ -30,6 +30,7 @@ import type {
   SettingsShortcutMap,
   SettingsStorage,
 } from "./types.ts"
+import { t } from "../../i18n/index.ts"
 
 export interface SettingsProviderProps extends SettingsContextValue {
   children: ReactNode
@@ -45,14 +46,14 @@ export function SettingsProvider({ p, theme, page, setPage, prefs, act, children
   return <SettingsContext.Provider value={value}>{children}</SettingsContext.Provider>
 }
 
-/** 设置页子页面唯一入口；不在 Provider 内是编码错误，直接抛而不是静默降级。 */
+/** Single entry point for settings sub-pages; throwing outside Provider catches coding bugs rather than silently degrading. */
 export function useSettings(): SettingsContextValue {
   const value = useContext(SettingsContext)
-  if (!value) throw new Error("useSettings 必须在 <SettingsProvider> 内使用")
+  if (!value) throw new Error(t("useSettings must be used inside <SettingsProvider>"))
   return value
 }
 
-/** 共享反馈/工具组件的可选入口；允许在测试或独立渲染场景下无 Provider 降级。 */
+/** Optional entry point for shared feedback/utility components; allows fallback without Provider in tests or standalone renders. */
 export function useOptionalSettings(): SettingsContextValue | null {
   return useContext(SettingsContext)
 }
@@ -66,17 +67,17 @@ function browserStorage(): SettingsStorage | null {
 }
 
 export interface UseSettingsLocalStateOptions {
-  /** 测试 / 预览可注入；不传用 window.localStorage。 */
+  /** Injectable for tests / preview; defaults to window.localStorage. */
   storage?: SettingsStorage | null
-  /** 首次挂载时覆盖一部分默认值（只影响第一次渲染）。 */
+  /** Override selected defaults on initial mount (affects first render only). */
   initial?: Partial<SettingsPrefs>
-  /** 浏览器存储写入失败（隐私模式 / 配额满 / 禁用）时的错误回调。 */
+  /** Error callback when browser storage write fails (private mode / quota / disabled). */
   onPersistError?: (next: SettingsPrefs, prev: SettingsPrefs) => void
 }
 
 /**
- * 本机偏好 state + 持久化动作。值只在这里改，页面拿到的 setPref 类型安全。
- * 每次动作先合并存储里的最新值再写，所以刷新 / 关闭再打开立即恢复，也不会覆盖别的标签页。
+ * Local pref state + persistence actions. Values mutate only here; pages get type-safe setPref.
+ * Every write merges into the latest stored value so reloads restore immediately without overwriting other tabs.
  */
 export function useSettingsLocalState(options: UseSettingsLocalStateOptions = {}): [SettingsPrefs, SettingsPrefsActions] {
   const { storage, initial, onPersistError } = options
@@ -85,12 +86,12 @@ export function useSettingsLocalState(options: UseSettingsLocalStateOptions = {}
     const stored = loadSettingsLocal(target()).prefs
     return initial ? mergeSettingsPrefs(stored, initial) : stored
   })
-  // 事件处理里要读到刚写出的值（同一个 tick 连点两次时 state 还没重渲染）。
+  // Event handlers need the value just written (state has not re-rendered on two clicks in the same tick).
   const latestPrefs = useRef(prefs)
   const onPersistErrorRef = useRef(onPersistError)
   onPersistErrorRef.current = onPersistError
 
-  /** 写存储 + 同标签页广播；落盘失败时回绝更新并通知，避免偏好与真实存储/界面语言脱节。 */
+  /** Write storage + broadcast within tab; reject update and notify on write failure so prefs never drift from storage/UI language. */
   const commit = useCallback(
     (next: SettingsPrefs) => {
       const memoryOnly = storage === null
@@ -106,8 +107,8 @@ export function useSettingsLocalState(options: UseSettingsLocalStateOptions = {}
   )
 
   /**
-   * 读最新存储 → 合并 patch → 写回。setPref 的 patch 是单字段；mergePrefs 是显式批量。
-   * shortcuts 额外按动作合并，避免两个标签页各改一个动作时互相回退。
+   * Read latest storage → merge patch → write back. setPref patches a single field; mergePrefs batches explicitly.
+   * shortcuts merges per action so two tabs editing different actions do not revert each other.
    */
   const applyPatch = useCallback(
     (patch: Partial<SettingsPrefs>) => {
@@ -124,7 +125,7 @@ export function useSettingsLocalState(options: UseSettingsLocalStateOptions = {}
     [commit, target],
   )
 
-  // `initial` 只覆盖第一次渲染；照旧把它并进最新存储（别的标签页可能已经先写过）。
+  // `initial` overrides only first render; still merge it into latest storage (another tab may have written earlier).
   const initialPatch = useRef(initial)
   useEffect(() => {
     const patch = initialPatch.current
@@ -159,7 +160,7 @@ export function useSettingsLocalState(options: UseSettingsLocalStateOptions = {}
     commit(resetSettingsPrefs())
   }, [commit])
 
-  // 别的标签页写完 storage 事件：同步本页 state。只读、不回写（否则两页会互相回声）。
+  // Storage event from another tab: sync local state. Read-only, never write back (avoids cross-tab echo loop).
   useEffect(() => {
     if (typeof window === "undefined") return
     const onStorage = (event: StorageEvent) => {

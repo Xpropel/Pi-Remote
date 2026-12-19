@@ -9,6 +9,7 @@ import {
 } from "@/platform/liveActivity"
 import { ProviderIcon } from "@/components/pi/composer/ProviderIcon"
 import { cn } from "@/lib/utils"
+import { t } from "../../../i18n/index.ts"
 
 function contextRingGlyph(pct?: number): string {
   if (typeof pct !== "number" || pct < 0 || pct > 100) return ""
@@ -168,7 +169,7 @@ export function PiLiveCapsule({
       {!expanded ? (
         <button
           type="button"
-          aria-label="展开实时状态胶囊"
+          aria-label={t("Expand live status capsule")}
           onClick={() => setExpanded(true)}
           className="pi-live-island-shell pointer-events-auto inline-flex h-[34px] max-w-[260px] items-center gap-2 rounded-full px-3.5 text-left active:scale-[0.97]"
         >
@@ -239,7 +240,7 @@ export function PiLiveCapsule({
               )}
               <button
                 type="button"
-                aria-label="收起实时状态胶囊"
+                aria-label={t("Collapse live status capsule")}
                 onClick={() => setExpanded(false)}
                 className="inline-flex size-6 items-center justify-center rounded-full bg-transparent text-inherit opacity-60 hover:opacity-100"
               >
@@ -264,7 +265,7 @@ export function PiLiveCapsule({
                     }}
                     className="pi-live-island-chip inline-flex items-center gap-1 rounded-full px-2.5 py-1 text-[11px] font-medium"
                   >
-                    <span>查看会话</span>
+                    <span>{t("Open session")}</span>
                     <ArrowUpRight size={11} strokeWidth={2.2} aria-hidden />
                   </button>
                 )}
@@ -275,9 +276,7 @@ export function PiLiveCapsule({
                     setExpanded(false)
                   }}
                   className="bg-transparent p-0 text-[11px] text-inherit opacity-55 hover:opacity-90"
-                >
-                  关闭
-                </button>
+                >{t("Close")}</button>
               </div>
             </div>
           )}
@@ -290,7 +289,7 @@ export function PiLiveCapsule({
 /**
  * Interactive visual preview card embedded inside Settings -> Notifications showing
  * how the Dynamic Island (iOS) / Fluid Cloud (Android) capsule and expanded 3-task
- * milestone card appear in real time. Syncs live when the user taps "测试灵动岛" / "测试流体云".
+ * milestone card appear in real time. Syncs live when the user taps "Test Dynamic Island" / "Test Fluid Cloud".
  */
 export function PiLiveIslandPreview({
   platform,

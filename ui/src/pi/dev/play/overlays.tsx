@@ -17,10 +17,10 @@ import { usePiShellShortcuts } from "@/pi/hooks/usePiShellShortcuts"
 import { MOCK_DEVICES, MOCK_NOW, mockSessionCounts } from "@/pi/dev/fixtures/gallery/shared"
 
 /*
- * #/play/overlays：p4-base 的浮层原语自测页（不是设计屏，不参加对图）。ui-interact 的 prim-* 用例在这里验：
- * PiDialog / PiSheet 的焦点进出、Tab 圈住、Esc、背后 inert、触发元素没了时回顶栏标题；PiOverlay 直接用（focus=content，灯箱的用法）；
- * PiMenu 的 ↑↓ / Enter 选中 / Esc / 焦点回触发元素；
- * PiStatusLine 的倒计时不进 live region、"已重新连接"到时消失（减少动效时直接消失）。
+ * #/play/overlays: p4-base overlay primitives self-test page (not a design screen, excluded from screenshot diffing). Used by ui-interact prim-* cases:
+ * PiDialog / PiSheet focus entry & return, Tab trap, Esc, background inert, fallback to top bar title when trigger vanishes; direct PiOverlay usage (focus=content, lightbox pattern);
+ * PiMenu arrow-key navigation / Enter select / Esc / focus return to trigger;
+ * PiStatusLine countdown kept out of live region, "Reconnected" auto-dismisses (immediately under reduced motion).
  */
 
 const OPENER = "inline-flex h-8 items-center rounded-(--cw-radius-button) border border-(--cw-border) bg-(--cw-surface) px-3 text-(length:--cw-text-md) text-(--cw-text)"
@@ -29,7 +29,7 @@ const FIELD = "h-(--cw-pi-field-h) w-full rounded-(--cw-radius-input) border bor
 type DialogId = "input" | "info" | "danger" | "remove" | "viewer"
 type LinkDemo = "waiting" | "restored" | "leaving" | null
 
-/** 状态行演示：waiting 每秒倒数（9 → 1 循环）；点"已重新连接"→ 1 秒后淡出 300ms → 卸掉 */
+/** Status line demo: waiting counts down each second (9 -> 1 loop); clicking "Reconnected" fades out after 1s for 300ms then unmounts */
 function useLinkDemo() {
   const [link, setLink] = useState<LinkDemo>("waiting")
   const [seconds, setSeconds] = useState(9)
@@ -57,7 +57,7 @@ function DesktopPrimitives() {
   const [removable, setRemovable] = useState(true)
   const [device, setDevice] = useState(MOCK_DEVICES[0]?.id ?? "")
   const demo = useLinkDemo()
-  // 没有外壳动作：只为 Esc 分层与"浮层开着时 ⌘ 组合不触发"
+  // No shell actions: registered solely for Esc layering and disabling Cmd shortcuts while an overlay is open
   usePiShellShortcuts({ enabled: true, canStop: false })
   const close = () => setDialog(null)
   const onOpenChange = (open: boolean) => {
@@ -66,86 +66,86 @@ function DesktopPrimitives() {
   return (
     <PiDesktopShell
       sidebar={<div aria-hidden className="h-full w-(--cw-pi-sidebar-w) shrink-0 bg-(--cw-sidebar-bg)" />}
-      topBar={<PiTopBar variant="desktop" title="浮层原语自测" showActions={false} />}
+      topBar={<PiTopBar variant="desktop" title="Overlay Primitives Self-Test" showActions={false} />}
       statusLine={demo.line}
     >
       <div data-pi-play-primitives="" className="flex flex-col items-start gap-3 p-10">
         <button type="button" data-cw-id="pi-play-open-dialog" className={OPENER} onClick={() => setDialog("input")}>
-          打开改名弹窗（有输入框）
+          Open rename dialog (with input)
         </button>
         <button type="button" data-cw-id="pi-play-open-info" className={OPENER} onClick={() => setDialog("info")}>
-          打开说明弹窗（只有主按钮）
+          Open info dialog (primary button only)
         </button>
         <button type="button" data-cw-id="pi-play-open-danger" className={OPENER} onClick={() => setDialog("danger")}>
-          打开删除确认（危险）
+          Open delete confirmation (danger)
         </button>
         {removable && (
           <button type="button" data-cw-id="pi-play-open-remove" className={OPENER} onClick={() => setDialog("remove")}>
-            打开会删掉这一行的弹窗
+            Open dialog that removes this row
           </button>
         )}
         <button type="button" data-cw-id="pi-play-open-viewer" className={OPENER} onClick={() => setDialog("viewer")}>
-          打开全屏浮层（PiOverlay，焦点进容器，灯箱的用法）
+          Open full-screen overlay (PiOverlay, focus on container, lightbox pattern)
         </button>
         <PiMenu
           trigger={
             <button type="button" data-cw-id="pi-play-open-menu" className={OPENER}>
-              设备菜单 ∨
+              Device menu ∨
             </button>
           }
           align="start"
         >
-          <PiDeviceMenu devices={MOCK_DEVICES} counts={mockSessionCounts()} value={device} title="运行在" now={MOCK_NOW} onSelect={setDevice} />
+          <PiDeviceMenu devices={MOCK_DEVICES} counts={mockSessionCounts()} value={device} title="Run on" now={MOCK_NOW} onSelect={setDevice} />
         </PiMenu>
         <button type="button" data-cw-id="pi-play-restore" className={OPENER} onClick={demo.restore} disabled={demo.link !== "waiting"}>
-          模拟"已重新连接"
+          Simulate "Reconnected"
         </button>
         <p data-pi-play-device="" className="m-0 text-(length:--cw-text-sm) text-(--cw-pi-text-secondary)">
-          当前设备：{device}
+          Current device: {device}
         </p>
       </div>
       <PiDialog
         open={dialog === "input"}
         onOpenChange={onOpenChange}
-        title="改名（自测）"
+        title="Rename (self-test)"
         viewport="desktop"
         width={360}
         footer={
           <>
             <PiButton kind="outline" onClick={close}>
-              取消
+              Cancel
             </PiButton>
-            <PiButton onClick={close}>保存</PiButton>
+            <PiButton onClick={close}>Save</PiButton>
           </>
         }
       >
-        <input data-cw-id="pi-play-dialog-input" aria-label="会话名称" defaultValue="整理 README 的配对步骤" className={FIELD} />
+        <input data-cw-id="pi-play-dialog-input" aria-label="Session name" defaultValue="Clean up pairing steps in README" className={FIELD} />
       </PiDialog>
-      <PiDialog open={dialog === "info"} onOpenChange={onOpenChange} title="说明（自测）" viewport="desktop" width={360} footer={<PiButton onClick={close}>知道了</PiButton>}>
-        <p className="m-0 text-(length:--cw-text-md) text-(--cw-text-2)">没有输入框的弹窗，焦点进主按钮。</p>
+      <PiDialog open={dialog === "info"} onOpenChange={onOpenChange} title="Info (self-test)" viewport="desktop" width={360} footer={<PiButton onClick={close}>Got it</PiButton>}>
+        <p className="m-0 text-(length:--cw-text-md) text-(--cw-text-2)">Dialog without an input focuses the primary button.</p>
       </PiDialog>
       <PiDialog
         open={dialog === "danger"}
         onOpenChange={onOpenChange}
-        title="删除会话（自测）"
+        title="Delete session (self-test)"
         danger
         viewport="desktop"
         width={360}
         footer={
           <>
             <PiButton kind="outline" data-pi-autofocus="" onClick={close}>
-              取消
+              Cancel
             </PiButton>
-            <PiButton onClick={close}>删除</PiButton>
+            <PiButton onClick={close}>Delete</PiButton>
           </>
         }
       >
-        <p className="m-0 text-(length:--cw-text-md) text-(--cw-text-2)">危险确认弹窗，焦点进"取消"。</p>
+        <p className="m-0 text-(length:--cw-text-md) text-(--cw-text-2)">Danger confirmation dialog focuses Cancel.</p>
       </PiDialog>
       <PiDialog
         open={dialog === "remove"}
         onOpenChange={onOpenChange}
-        title="删掉触发元素（自测）"
+        title="Remove trigger element (self-test)"
         viewport="desktop"
         width={360}
         footer={
@@ -156,16 +156,16 @@ function DesktopPrimitives() {
               close()
             }}
           >
-            删除这一行
+            Delete this row
           </PiButton>
         }
       >
-        <p className="m-0 text-(length:--cw-text-md) text-(--cw-text-2)">关闭后触发它的按钮已经不在页面上，焦点回顶栏标题。</p>
+        <p className="m-0 text-(length:--cw-text-md) text-(--cw-text-2)">After closing, the triggering button is gone so focus returns to the top bar title.</p>
       </PiDialog>
       <PiOverlay
         open={dialog === "viewer"}
         onOpenChange={onOpenChange}
-        label="全屏浮层（自测）"
+        label="Full-screen overlay (self-test)"
         focus="content"
         backdrop={false}
         contentData={{ "data-pi-play-viewer": "" }}
@@ -173,14 +173,14 @@ function DesktopPrimitives() {
       >
         <div className="flex items-center gap-3">
           <button type="button" className={OPENER}>
-            上一张
+            Previous
           </button>
           <button type="button" className={OPENER}>
-            下一张
+            Next
           </button>
           <Dialog.Close asChild>
             <button type="button" className={OPENER}>
-              关闭
+              Close
             </button>
           </Dialog.Close>
         </div>
@@ -194,16 +194,16 @@ function PhonePrimitives() {
   const close = () => setSheet(null)
   return (
     <PiPhonePage
-      topBar={<PiTopBar variant="phone-page" title="浮层原语自测" />}
+      topBar={<PiTopBar variant="phone-page" title="Overlay Primitives Self-Test" />}
       sheet={
         <>
           <PiSheet
             open={sheet === "list"}
             onOpenChange={(open) => !open && close()}
-            title="选择设备（自测）"
+            title="Choose device (self-test)"
             footer={
               <PiButton variant="phone" className="flex-1" onClick={close}>
-                完成
+                Done
               </PiButton>
             }
           >
@@ -218,25 +218,25 @@ function PhonePrimitives() {
           <PiDialog
             open={sheet === "rename"}
             onOpenChange={(open) => !open && close()}
-            title="改名（自测）"
+            title="Rename (self-test)"
             viewport="phone"
             footer={
               <PiButton variant="phone" className="flex-1" onClick={close}>
-                保存
+                Save
               </PiButton>
             }
           >
-            <input data-cw-id="pi-play-sheet-input" aria-label="会话名称" defaultValue="整理 README 的配对步骤" className={FIELD} />
+            <input data-cw-id="pi-play-sheet-input" aria-label="Session name" defaultValue="Clean up pairing steps in README" className={FIELD} />
           </PiDialog>
         </>
       }
     >
       <div data-pi-play-primitives="" className="flex flex-col items-start gap-3 p-4">
         <button type="button" data-cw-id="pi-play-open-sheet" className={OPENER} onClick={() => setSheet("list")}>
-          打开 sheet（按钮列表）
+          Open sheet (button list)
         </button>
         <button type="button" data-cw-id="pi-play-open-rename-sheet" className={OPENER} onClick={() => setSheet("rename")}>
-          打开改名（手机弹窗 = 全高 sheet）
+          Open rename (phone dialog = full-height sheet)
         </button>
       </div>
     </PiPhonePage>

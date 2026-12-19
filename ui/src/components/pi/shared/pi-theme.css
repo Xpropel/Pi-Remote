@@ -1,19 +1,19 @@
 /*
- * Pi-Remote 主题（design §6.5、§4.6；a 区拥有）。只做三件事：
- * 1. 定义 --cw-pi-* 变量（浅色 / 深色）；
- * 2. 在深色下重设 kit 的 --cw-* 取值（kit 组件只读 token，所以自动变深色）——深色整套是推断，只做结构与对比度验收；
- * 3. 在 390×844 下重设尺寸 token（手机字号与密度，推断）。
- * 作用域：PiRoot 的根节点 [data-pi-root]，以及 PiRoot / 舞台镜像到 <html> 上的 data-pi-theme / data-pi-layout
- * （portal 出去的菜单也跟着变）。离开 pi 路由时 <html> 上的属性被清掉，章节帧不受影响。
- * :root:root[...] 的特异性高于 tokens.local.css 的 :root:root 覆盖；[data-pi-root][...] 直接落在根节点上。
+ * Pi-Remote theme (design §6.5, §4.6; owned by section a). Does three things:
+ * 1. Defines --cw-pi-* variables (light / dark);
+ * 2. Overrides kit --cw-* values in dark mode (kit components read tokens only, so they switch automatically) -- dark set is inferred, checked for structure and contrast only;
+ * 3. Overrides size tokens at 390x844 (mobile font sizes and density, inferred).
+ * Scope: PiRoot root [data-pi-root], plus data-pi-theme / data-pi-layout mirrored onto <html> by PiRoot / stage
+ * (portaled menus follow along). Leaving pi routes clears attributes on <html> so chapter frames stay unaffected.
+ * :root:root[...] beats tokens.local.css :root:root overrides; [data-pi-root][...] applies directly on the root node.
  */
 
-/* ---------- 1. Pi 变量（浅色 = 默认） ---------- */
+/* ---------- 1. Pi variables (light = default) ---------- */
 :root:root[data-pi-theme],
 [data-pi-root] {
   --cw-pi-attention: var(--cw-blue);
   --cw-pi-error: var(--cw-red);
-  /* 需要读的灰字（收据行、行尾时间、组头、状态行、说明）：在 #F7F7F7 上约 5.0:1、侧栏 #EEEEEE 上约 4.7:1（待用户确认 14） */
+  /* Readable gray text (receipt lines, trailing timestamps, group headers, status lines, descriptions): ~5.0:1 on #F7F7F7, ~4.7:1 on sidebar #EEEEEE (pending user confirmation 14) */
   --cw-pi-text-secondary: #6a6b6d;
   --cw-pi-status-line-bg: var(--cw-chip-bg);
   --cw-pi-approval-shadow: 0 0 0 0.5px rgba(0, 0, 0, 0.08), 0 12px 32px rgba(0, 0, 0, 0.14);
@@ -84,45 +84,45 @@
   --cw-pi-sidebar-w: 256px;
   --cw-pi-rail-w: 48px;
   --cw-pi-pane-w: 460px;
-  /* 平板档（768–1023）桌面外壳的侧栏槽宽 = 统一侧栏的折叠宽（sidebar/tokens.css 的 --sb-width-collapsed） */
+  /* Tablet tier (768-1023) desktop shell sidebar slot width = collapsed unified sidebar width (sidebar/tokens.css --sb-width-collapsed) */
   --cw-pi-tablet-rail-w: 56px;
-  /* 平板档 pane 浮层最多盖住正文（视口减窄栏）的一半；平板档只在产品模式，外壳就是整个视口 */
+  /* Tablet pane overlay covers at most half the body (viewport minus rail); tablet tier is product-mode only, so shell fills viewport */
   --cw-pi-pane-float-max-w: calc((100vw - var(--cw-pi-tablet-rail-w)) / 2);
   --cw-pi-chat-max-w: 768px;
   --cw-pi-topbar-h: 44px;
   --cw-pi-topbar-h-phone: 52px;
   --cw-pi-row-h-phone: 52px;
-  /* 推断：连接状态行高度（桌面 32、手机 36）与手机组头高度 */
+  /* Inferred: link status row height (desktop 32, mobile 36) and mobile group header height */
   --cw-pi-status-line-h: 32px;
   --cw-pi-group-h-phone: 36px;
-  /* 推断：单行输入 / 复制框的高度（桌面 32、手机 44 = 点击区下限） */
+  /* Inferred: single-line input / copy box height (desktop 32, mobile 44 = min tap target) */
   --cw-pi-field-h: 32px;
-  /* 推断：等你回答的问号圈、出错红点 */
+  /* Inferred: attention question circle and error red dot */
   --cw-pi-marker-error: var(--cw-red);
-  /* 推断：骨架行的浅灰 */
+  /* Inferred: light gray for skeleton rows */
   --cw-pi-skeleton: var(--cw-chip-bg);
-  /* 推断：手机状态栏 / Home 指示条占位的颜色 */
+  /* Inferred: mobile status bar / Home indicator spacer color */
   --cw-pi-home-indicator: var(--cw-text);
-  /* 费用警告文字（全产品唯一的橙）：--cw-orange 同色相只压暗（v1.2 D-03，design §4.6）；卡 #FDFDFD 上 5.22、白 5.31、bg 4.96 */
+  /* Cost warning text (only orange in the product): darkened --cw-orange same hue (v1.2 D-03, design §4.6); 5.22 on card #FDFDFD, 5.31 on white, 4.96 on bg */
   --cw-pi-warning: #8a6516;
-  /* 视觉审查第 1 轮（m7）：蓝色数字 / 文字（返回键计数）；问号圈等图标仍用 --cw-pi-attention。#F7F7F7 上 ≥ 4.7:1 */
+  /* Visual review round 1 (m7): blue numbers / text (back button count); question circle icons still use --cw-pi-attention. >= 4.7:1 on #F7F7F7 */
   --cw-pi-attention-text: #046da9;
-  /* v1.2（D-09、design §2 D15）：灯箱全屏底，浅色深色相同 */
+  /* v1.2 (D-09, design §2 D15): fullscreen lightbox backdrop, identical in light and dark */
   --cw-pi-lightbox-bg: rgba(0, 0, 0, 0.85);
-  /* v1.3（R2-D-03，design §4.6 / §6.5）：灯箱上的次级文字（"2 / 3"）。固定色不跟主题，深色块不重设；
-     合成底上 7.42（浅色页 #252525）/ 9.98（深色页 #030303）。"加载失败""重试"、spinner 直接用 #FFFFFF */
+  /* v1.3 (R2-D-03, design §4.6 / §6.5): secondary text on lightbox ("2 / 3"). Fixed color independent of theme, not overridden in dark block;
+     7.42 on composited bg (light page #252525) / 9.98 (dark page #030303). "Load failed", "Retry", and spinner use #FFFFFF directly */
   --cw-pi-lightbox-fg: #b4b4b8;
-  /* v1.2（D-04、design §4.7）：:focus-visible 外环，offset 2px；深色下 --cw-blue 自动变成 #3A9BD9。
-     只给按钮 / 链接等非文本控件；文本输入改用下面的中性描边（见「文本输入不参与外环」规则）。 */
+  /* v1.2 (D-04, design §4.7): :focus-visible outer ring, offset 2px; in dark mode --cw-blue becomes #3A9BD9 automatically.
+     Only for non-text controls like buttons / links; text inputs use the neutral border below (see "no outer ring on text inputs"). */
   --cw-pi-focus-ring: 2px solid var(--cw-blue);
-  /* v1.4（输入框聚焦修复）：文本输入的聚焦提示 = 自身 / 字段容器的 1px 中性描边，不用蓝环、不用品牌色。
-     浅色 #8A8A8A 在 --cw-surface #FDFDFD 上 3.4:1（非文字 3:1 门槛）；深色值在下面的深色块里重设。 */
+  /* v1.4 (input focus fix): text input focus cue = 1px neutral border on self / field container, no blue ring or brand color.
+     Light #8A8A8A is 3.4:1 on --cw-surface #FDFDFD (3:1 non-text threshold); dark value overridden in dark block below. */
   --cw-pi-field-focus-border: #8a8a8a;
-  /* 菜单 / 浮层列表行的悬停、高亮、选中底（menu-hl）与菜单分隔线（menu-divider）。用半透明叠色：菜单卡、侧栏、页面底上都看得出。
-     浅色在菜单卡 #FDFDFD 上 = 实测行悬停 #EEEEEE、分隔线 #EBEBEB；深色值见深色块 */
+  /* Hover, highlight, selected bg for menu / overlay list rows (menu-hl) and menu divider (menu-divider). Semi-transparent overlay so it reads on menu cards, sidebar, and page bg.
+     Light over menu card #FDFDFD = measured row hover #EEEEEE, divider #EBEBEB; dark values in dark block */
   --cw-pi-menu-hl: rgba(0, 0, 0, 0.06);
   --cw-pi-menu-divider: rgba(0, 0, 0, 0.07);
-  /* 对话流正文字色（kit AgentProse / UserMessage / 代码块读它）：浅色 = --cw-text，深色压暗一档（见深色块） */
+  /* Conversation body text color (read by kit AgentProse / UserMessage / code blocks): light = --cw-text, dark dimmed slightly (see dark block) */
   --cw-pi-stream-fg: var(--cw-text);
   --cw-pi-shell-bg: #fafafa;
   --cw-pi-shell-fg: #18181b;
@@ -139,9 +139,9 @@
   --cw-pi-shell-white: #52525b;
   --cw-pi-shell-bright-black: #71717a;
   /*
-   * P4（PLAN 4.1，修 ui-audit §2.2 的遮罩穿透）：Pi 里的层级只用这五档，部件不再自己写 z 数字（R2/p4-lanes.md §2）。
-   * 弹窗 / 命令面板 / 灯箱都在 modal 档：PiDesktopShell、PiPhonePage 的 overlay 槽，以及可交互 PiDialog portal 出去的那一层；
-   * 应用里没有任何层高于 modal（kit 的菜单、悬停卡 portal 到 body，也是 50，靠打开顺序排在后面）。chrome 只给手机系统层（Home 指示条）。
+   * P4 (PLAN 4.1, fixes ui-audit §2.2 overlay bleed): Pi uses only these five z-index tiers; components stop hardcoding z numbers (R2/p4-lanes.md §2).
+   * Dialogs / command palette / lightbox share modal tier: PiDesktopShell, PiPhonePage overlay slot, and interactive PiDialog portal layer;
+   * nothing in the app sits above modal (kit menus and hover cards portal to body at 50 too, stacked by open order). chrome is reserved for mobile system layer (Home indicator).
    */
   --cw-pi-z-raised: 10;
   --cw-pi-z-popover: 30;
@@ -150,10 +150,10 @@
   --cw-pi-z-chrome: 60;
 
   /*
-   * Pi 浅色下压深 kit 的几个文字色（色相不变），使需要读的字 ≥ 4.5:1（design §4.6）。
-   * 思考块（v1.2 D-03，撤回 fix-a 的 #707070）：正文 = --cw-pi-text-secondary（bg 4.98），阶段小标题 = --cw-text-2（bg 6.65），标题比正文深一档。
-   * B5 subagent 角色名：#8597D3 / #B48AD6（2.7）→ #4F69BF / #9051C2（#F7F7F7 上 ≥ 4.7）。
-   * B6 链接 / FileChip：#4F78B5（chip 底 #DCE3F0 上 3.5）→ #3F6297（chip 底上 ≥ 4.7、#F7F7F7 上 5.7）。
+   * Darken a few kit text colors in Pi light mode (same hue) so readable text reaches >= 4.5:1 (design §4.6).
+   * Thinking block (v1.2 D-03, reverting fix-a #707070): body = --cw-pi-text-secondary (bg 4.98), phase heading = --cw-text-2 (bg 6.65), title one step darker than body.
+   * B5 subagent role names: #8597D3 / #B48AD6 (2.7) -> #4F69BF / #9051C2 (>= 4.7 on #F7F7F7).
+   * B6 links / FileChip: #4F78B5 (3.5 on chip bg #DCE3F0) -> #3F6297 (>= 4.7 on chip bg, 5.7 on #F7F7F7).
    */
   --cw-thinking-body: var(--cw-pi-text-secondary);
   --cw-thinking-phase: var(--cw-text-2);
@@ -161,16 +161,16 @@
   --cw-role-designer: #9051c2;
   --cw-link: #3f6297;
   /*
-   * P3（carryover #9 R2-B-03、#10 R2-B-m1、#22 N1；p3-base 落实，a 线验收）：浅色下要读的代码色、行号、DiffStat 绿提一档到 4.5。
-   * 按 WCAG 公式在实际底色上算（HSL 只降亮度、色相不变）：
-   * - 绿 #4B7E66 → #3D6B55：页签选中底 --cw-chip-bg #E6E6E6 上 3.76 → 4.90，#F7F7F7 上 4.38 → 5.71（DiffStat +N、tray 改动 pill）。
-   * - 语法色（代码行底 #FDFDFD、diff 增 / 删行底 #E4EEE9 / #F7ECF0 上都 ≥ 4.5）：string #7F7FC8 → #5F5FBA（3.07 → 4.62）、
-   *   func #B0613F → #9F5839（3.83 → 4.51）、comment #6E6E6E → #6A6A6A（4.30 → 4.56）、property #6E879C → #576D80（3.16 → 4.53）、
-   *   tag #547D68 → #4D725F（3.93 → 4.55）、jsx-text #9A8763 → #78694D（2.94 → 4.51）；括号内是增行底上的值。
-   *   词级高亮底（#C9DBD1 / #F1D5DD）上这几个值只有 3.7–4.0：只在高亮 span 里再压一档，见下面「2b. 词级高亮」（P3 a 线）。
-   * - 行号 #9F9F9F → #686868：#FDFDFD 上 2.60 → 5.48，终端输出底 #E7E7E8 上 2.14 → 4.51（终端卡的行号改读这个 token，b 线）；
-   *   增行行号 #4E8670 → #447461（增行槽底 #E9EFEB 上 3.63 → 4.60），删行行号 #B0566C → #AA4F66（删行底 4.14 → 4.53）。
-   * 深色块里这些 token 都重设了，不受这里影响；深色另把行号、注释提到 4.5（见深色块）。
+   * P3 (carryover #9 R2-B-03, #10 R2-B-m1, #22 N1; implemented by p3-base, accepted by lane a): raise light-mode readable code colors, line numbers, and DiffStat green to 4.5.
+   * Computed with WCAG formula on actual backgrounds (HSL lightness lowered only, hue unchanged):
+   * - Green #4B7E66 -> #3D6B55: 3.76 -> 4.90 on active tab bg --cw-chip-bg #E6E6E6, 4.38 -> 5.71 on #F7F7F7 (DiffStat +N, tray changes pill).
+   * - Syntax colors (>= 4.5 on code bg #FDFDFD and diff add / del bg #E4EEE9 / #F7ECF0): string #7F7FC8 -> #5F5FBA (3.07 -> 4.62),
+   *   func #B0613F -> #9F5839 (3.83 -> 4.51), comment #6E6E6E -> #6A6A6A (4.30 -> 4.56), property #6E879C -> #576D80 (3.16 -> 4.53),
+   *   tag #547D68 -> #4D725F (3.93 -> 4.55), jsx-text #9A8763 -> #78694D (2.94 -> 4.51); parenthesized values are on add-line bg.
+   *   On word-highlight bg (#C9DBD1 / #F1D5DD) these only reach 3.7-4.0: darkened one more step inside highlight spans, see "2b. Word-level highlights" below (P3 lane a).
+   * - Line numbers #9F9F9F -> #686868: 2.60 -> 5.48 on #FDFDFD, 2.14 -> 4.51 on terminal output bg #E7E7E8 (terminal card line numbers now read this token, lane b);
+   *   add line number #4E8670 -> #447461 (3.63 -> 4.60 on add gutter #E9EFEB), del line number #B0566C -> #AA4F66 (4.14 -> 4.53 on del bg).
+   * These tokens are all overridden in the dark block so they aren't affected here; dark mode separately lifts line numbers and comments to 4.5 (see dark block).
    */
   --cw-green: #3d6b55;
   --cw-syntax-string: #5f5fba;
@@ -183,7 +183,7 @@
   --cw-diff-lineno-add: #447461;
   --cw-diff-lineno-del: #aa4f66;
 
-  /* ---------- Design System v3: 语义微色、禁用/危险态、4 档圆角、发丝描边、吸顶与字距 ---------- */
+  /* ---------- Design System v3: semantic tints, disabled/danger states, 4 radius tiers, hairline borders, sticky & tracking ---------- */
   --cw-pi-tint-neutral-bg: rgba(15, 23, 42, 0.06);
   --cw-pi-tint-neutral-fg: #3f4148;
   --cw-pi-tint-blue-bg: rgba(4, 122, 189, 0.085);
@@ -216,9 +216,9 @@
 }
 
 /*
- * 视觉审查第 1 轮（B5）：对话流里需要读的灰字。kit ToolLine / ReceiptLine / ThinkingBlock、ch2 SubagentRow 的细节段
- * 写的是 --cw-text-3（#818284，3.6:1）；在 b 的这几个部件容器里把 --cw-text-3 换成 --cw-pi-text-secondary（浅 5.0 / 深同值）。
- * 命令后缀、快捷键等其他地方的 --cw-text-3 不变（§4.6）。
+ * Visual review round 1 (B5): readable gray text in conversation stream. kit ToolLine / ReceiptLine / ThinkingBlock and ch2 SubagentRow detail segments
+ * use --cw-text-3 (#818284, 3.6:1); inside these section b containers swap --cw-text-3 to --cw-pi-text-secondary (light 5.0 / dark same).
+ * Other uses of --cw-text-3 (command suffixes, shortcuts, etc.) remain unchanged (§4.6).
  */
 :root:root[data-pi-theme]
   :is([data-pi-part="receipt"], [data-pi-part="tool-line"], [data-pi-part="thinking"], [data-pi-part="subagent"], [data-pi-part="task-rows"]),
@@ -226,16 +226,16 @@
   :is([data-pi-part="receipt"], [data-pi-part="tool-line"], [data-pi-part="thinking"], [data-pi-part="subagent"], [data-pi-part="task-rows"]) {
   --cw-text-3: var(--cw-pi-text-secondary);
 }
-/* P6.4（a 线）：浅色也按主题写 color-scheme（深色在下面的深色块里），表单控件、滚动条和画布底色跟主题走 */
+/* P6.4 (lane a): write color-scheme per theme in light mode too (dark is in dark block below) so form controls, scrollbars, and canvas bg follow theme */
 :root:root[data-pi-theme="light"] {
   color-scheme: light;
 }
 
-/* ---------- 2. 深色（推断，全套从浅色推导） ---------- */
+/* ---------- 2. Dark mode (inferred, derived entirely from light mode) ---------- */
 :root:root[data-pi-theme="dark"],
 [data-pi-root][data-pi-theme="dark"] {
   color-scheme: dark;
-  /* 底色与表面 */
+  /* Backgrounds and surfaces */
   --cw-bg: #161617;
   --cw-titlebar-bg: #161617;
   --cw-sidebar-bg: #1c1c1e;
@@ -251,28 +251,28 @@
   --cw-kbd-bg: #333336;
   --cw-palette-row-selected: #333336;
   --cw-overlay: rgba(0, 0, 0, 0.55);
-  /* 描边与分隔 */
+  /* Borders and dividers */
   --cw-border: #343437;
   --cw-divider: #2c2c2f;
   --cw-border-strong: #48484c;
   --cw-divider-soft: #262628;
-  /* 文字 */
+  /* Text */
   --cw-text: #ededef;
   --cw-text-2: #b4b4b8;
   --cw-text-3: #8e8e93;
   --cw-text-4: #66666b;
   --cw-text-on-primary: #161617;
-  /* 输入框聚焦的中性描边：深色 --cw-surface #222224 上 4.6:1；浅色值见上面的浅色块 */
+  /* Neutral input focus border: 4.6:1 on dark --cw-surface #222224; light value in light block above */
   --cw-pi-field-focus-border: #8b8b91;
-  /* v1.2 D-03：思考块只用现有 token（正文 secondary #8E8E93 bg 5.55、阶段 text-2 #B4B4B8 bg 8.75）。
-     这里要重写一次：上面浅色块里的 var() 在本选择器的 --cw-text-2 / --cw-pi-text-secondary 重设下按深色值求值 */
+  /* v1.2 D-03: thinking block uses existing tokens only (body secondary #8E8E93 bg 5.55, phase text-2 #B4B4B8 bg 8.75).
+     Re-declared here so var() above evaluates to dark values under this selector's --cw-text-2 / --cw-pi-text-secondary overrides */
   --cw-thinking-body: var(--cw-pi-text-secondary);
   --cw-thinking-phase: var(--cw-text-2);
-  /* 行与菜单 */
+  /* Rows and menus */
   --cw-row-selected: #2e2e31;
   --cw-row-hover: #262628;
   --cw-sidebar-row-hover: #29292c;
-  /* 动作色：黑色锚点反成白底黑字；绿红蓝橙色相不变、提亮 */
+  /* Action colors: black anchor inverts to white bg with black text; green/red/blue/orange keep hue and brighten */
   --cw-primary: #f2f2f2;
   --cw-primary-fg: #161617;
   --cw-primary-pending: #6e6e73;
@@ -292,17 +292,17 @@
   --cw-diff-del-bar: #a85a6d;
   --cw-diff-add-gutter-bg: #1f2a24;
   --cw-diff-unmodified-bg: #262628;
-  /* P3（carryover #10）：深色行号 #6E6E73 → #89898E（--cw-surface #222224 上 3.13 → 4.56，--cw-code-bg #1E1E20 上 3.28 → 4.78）；
-     P3 a 线再提到 #939397：终端输出底（--cw-code-chip-bg #2C2C2F，b 线 #22 让终端行号读这个 token）上 4.00 → 4.55，
-     #222224 上 5.19、#1E1E20 上 5.44（画廊实测） */
+  /* P3 (carryover #10): dark line numbers #6E6E73 -> #89898E (3.13 -> 4.56 on --cw-surface #222224, 3.28 -> 4.78 on --cw-code-bg #1E1E20);
+     P3 lane a raises further to #939397: 4.00 -> 4.55 on terminal output bg (--cw-code-chip-bg #2C2C2F, lane b #22 reads this for terminal line numbers),
+     5.19 on #222224, 5.44 on #1E1E20 (gallery measured) */
   --cw-diff-lineno: #939397;
-  /* tokens.local.css 里的 diff 补充（推断） */
+  /* Diff additions from tokens.local.css (inferred) */
   --cw-diff-lineno-add: #6fb08f;
   --cw-diff-lineno-del: #d07a8e;
   --cw-diff-hover-marker: #5fa8dc;
   --cw-diff-unmodified-handle-bg: #2a2a2d;
   --cw-diff-unmodified-hover-bg: #333336;
-  /* 状态标记 */
+  /* Status markers */
   --cw-status-local: #6fb08f;
   --cw-status-subagent: #a897cf;
   --cw-status-unread: #5b95e6;
@@ -311,9 +311,9 @@
   --cw-status-spinner: #8e8e93;
   --cw-icon-muted: #4a4a4e;
   --cw-icon-fg: #9a9aa0;
-  --cw-role-explorer: #9aa9e0; /* 推断：同色相提亮 */
-  --cw-role-designer: #c4a0e2; /* 推断 */
-  /* 代码 */
+  --cw-role-explorer: #9aa9e0; /* inferred: brightened same hue */
+  --cw-role-designer: #c4a0e2; /* inferred */
+  /* Code */
   --cw-code-chip-fg: #e6e6e8;
   --cw-syntax-keyword: #e58fa8;
   --cw-syntax-string: #a9a9f0;
@@ -322,19 +322,19 @@
   --cw-syntax-attr: #a99ce0;
   --cw-syntax-tag: #8ec2a5;
   --cw-syntax-func: #e3a07e;
-  /* P3（carryover #10）：深色注释 #8A8A8F → #919195（增行底 #1C2E25 上 4.17 → 4.56） */
+  /* P3 (carryover #10): dark comment #8A8A8F -> #919195 (4.17 -> 4.56 on add bg #1C2E25) */
   --cw-syntax-comment: #919195;
   --cw-syntax-jsx-text: #c9b58c;
-  /* tokens.local.css 补充（推断） */
+  /* Additions from tokens.local.css (inferred) */
   --cw-sidebar-nav-fg: #b4b4b8;
   --cw-scrollbar-thumb: #3a3a3d;
   --cw-file-icon-json: #c9a96a;
-  /* JS 徽章：与 json 的暖黄分开、偏柠檬黄；--cw-code-chip-bg #2C2C2F 上 7.6，--cw-surface-pane #1E1E20 上 9.1 */
+  /* JS badge: separated from warm yellow json toward lemon yellow; 7.6 on --cw-code-chip-bg #2C2C2F, 9.1 on --cw-surface-pane #1E1E20 */
   --cw-file-icon-js: #d4c05a;
   --cw-file-icon-html: #d3977a;
   --cw-file-icon-ts: #8fa6b0;
   --cw-file-icon-tsx: #8aa6a2;
-  /* 阴影：外圈换成 0.5px 浅描边，投影层次柔和扩散 */
+  /* Shadows: outer ring replaced by 0.5px light border, softer layered drop shadows */
   --cw-shadow-card: 0 0 0 0.5px rgba(255, 255, 255, 0.06), 0 4px 14px rgba(0, 0, 0, 0.28);
   --cw-shadow-composer: 0 0 0 0.5px rgba(255, 255, 255, 0.1), 0 4px 16px rgba(0, 0, 0, 0.28), 0 12px 32px rgba(0, 0, 0, 0.2);
   --cw-shadow-popover: 0 0 0 0.5px rgba(255, 255, 255, 0.1), 0 12px 32px rgba(0, 0, 0, 0.54), 0 2px 8px rgba(0, 0, 0, 0.26);
@@ -375,21 +375,21 @@
   --cw-pi-danger-soft: rgba(236, 113, 134, 0.13);
   --cw-pi-shadow-dock: 0 0 0 0.5px rgba(255, 255, 255, 0.09), 0 4px 16px rgba(0, 0, 0, 0.34), 0 14px 36px rgba(0, 0, 0, 0.28), inset 0 0.5px 0 rgba(255, 255, 255, 0.09);
   --cw-pi-shadow-fab: 0 0 0 0.5px rgba(255, 255, 255, 0.1), 0 6px 20px rgba(0, 0, 0, 0.45), inset 0 0.5px 0 rgba(255, 255, 255, 0.08);
-  /* Pi 变量的深色值 */
+  /* Dark values for Pi variables */
   --cw-pi-text-secondary: #8e8e93;
   --cw-pi-status-line-bg: #232325;
   --cw-pi-approval-shadow: 0 0 0 0.5px rgba(255, 255, 255, 0.1), 0 8px 24px rgba(0, 0, 0, 0.6);
   --cw-pi-sheet-handle: #48484c;
   --cw-pi-skeleton: #2c2c2f;
-  /* 视觉审查第 1 轮：警告文字 = 深色橙（bg 上 8.7、surface 上 7.7）；蓝色数字 = 深色 --cw-blue（bg 上 5.9） */
+  /* Visual review round 1: warning text = dark orange (8.7 on bg, 7.7 on surface); blue numbers = dark --cw-blue (5.9 on bg) */
   --cw-pi-warning: #d9ae57;
   --cw-pi-attention-text: #3a9bd9;
-  /* 菜单高亮 / 分隔线：深色菜单卡 #222224 上约 #313133 / #343436（--cw-row-hover #262628 在卡面上几乎看不出） */
+  /* Menu highlight / divider: ~#313133 / #343436 on dark menu card #222224 (--cw-row-hover #262628 is barely visible on card surface) */
   --cw-pi-menu-hl: rgba(255, 255, 255, 0.07);
   --cw-pi-menu-divider: rgba(255, 255, 255, 0.08);
-  /* 对话正文 = --cw-text 88% + --cw-bg 12%（#ededef → #d3d3d5，bg 上约 12:1），长段落不刺眼 */
+  /* Conversation body = 88% --cw-text + 12% --cw-bg (#ededef -> #d3d3d5, ~12:1 on bg), comfortable for long paragraphs */
   --cw-pi-stream-fg: #d3d3d5;
-  /* kit Switch 的圆点（tokens.local.css 默认 #FFFFFF）：深色下略灰的白点（kit-requests pi a4，原先是对 [data-slot=switch-thumb] 的覆盖） */
+  /* kit Switch thumb (tokens.local.css defaults to #FFFFFF): slightly muted white in dark mode (kit-requests pi a4, replaces [data-slot=switch-thumb] override) */
   --cw-switch-thumb: #f2f2f2;
   --cw-pi-shell-bg: #141416;
   --cw-pi-shell-fg: #ededef;
@@ -406,7 +406,7 @@
   --cw-pi-shell-white: #e4e4e7;
   --cw-pi-shell-bright-black: #71717a;
 
-  /* ---------- Design System v3 深色语义微色、禁用/危险态、发丝描边与顶部玻璃高光 ---------- */
+  /* ---------- Design System v3 dark semantic tints, disabled/danger states, hairline borders & top glass highlight ---------- */
   --cw-pi-tint-neutral-bg: rgba(255, 255, 255, 0.08);
   --cw-pi-tint-neutral-fg: #d2d3d8;
   --cw-pi-tint-blue-bg: rgba(58, 155, 217, 0.16);
@@ -440,15 +440,15 @@
 }
 
 /*
- * ---------- 2b. 词级高亮（P3 a 线，carryover #10 余项） ----------
- * kit 的词级高亮 span（[data-slot="diff-word"]，底色 --cw-diff-add-word / --cw-diff-del-word）里，语法色在高亮底上不到 4.5
- * （浅色 #C9DBD1 / #F1D5DD 上 3.7–4.0；深色 #27503B 上 2.91–4.31、#5A2D3B 上注释 3.57）。只在这个 span 里重设没达标的
- * --cw-syntax-*：HSL 只动亮度、色相不变（浅色压暗、深色提亮），直到两种高亮底上都 ≥ 4.5（增 / 删行底上也都 ≥ 5.4）。
- * 高亮底色和 span 外的代码颜色都不变。下面注释里的比值两位小数向下取整；算法和每个值：R2/logs/p3/lane-a/token-calc.txt。
- * 只写 [data-pi-root] 形式：diff 只出现在 PiRoot 里，不进 portal。
+ * ---------- 2b. Word-level highlights (P3 lane a, carryover #10 remainder) ----------
+ * Inside kit word-level highlight spans ([data-slot="diff-word"], bg --cw-diff-add-word / --cw-diff-del-word), syntax colors fall below 4.5
+ * (3.7-4.0 on light #C9DBD1 / #F1D5DD; 2.91-4.31 on dark #27503B, comment 3.57 on #5A2D3B). Override only failing --cw-syntax-* inside this span:
+ * shift HSL lightness only with hue unchanged (darken light, brighten dark) until >= 4.5 on both highlight bgs (and >= 5.4 on add/del line bgs).
+ * Highlight bg and code colors outside the span stay unchanged. Ratios below are floored to 2 decimals; formula and values: R2/logs/p3/lane-a/token-calc.txt.
+ * Use [data-pi-root] form only: diffs appear only inside PiRoot, never in portals.
  */
 [data-pi-root]:not([data-pi-theme="dark"]) [data-slot="diff-word"] {
-  /* 增词底 / 删词底：string 3.79 → 4.50 / 4.74，property 3.72 → 4.50，tag 3.73 → 4.54，func 3.69 → 4.51，comment 3.74 → 4.55，jsx-text 3.70 → 4.50 */
+  /* Add-word / del-word bg: string 3.79 -> 4.50 / 4.74, property 3.72 -> 4.50, tag 3.73 -> 4.54, func 3.69 -> 4.51, comment 3.74 -> 4.55, jsx-text 3.70 -> 4.50 */
   --cw-syntax-string: #5252b4;
   --cw-syntax-property: #4d6071;
   --cw-syntax-tag: #446454;
@@ -457,8 +457,8 @@
   --cw-syntax-jsx-text: #6a5c44;
 }
 [data-pi-root][data-pi-theme="dark"] [data-slot="diff-word"] {
-  /* 增词底 #27503B：keyword 3.84 → 4.50，string 4.18 → 4.54，ident 4.30 → 4.51（number / punct 跟 ident），property 4.22 → 4.51，
-     attr 3.70 → 4.50，func 4.17 → 4.53，comment 2.91 → 4.51（删词底 3.57 → 5.53）；tag 4.53、jsx-text 4.55 本来达标 */
+  /* Add-word bg #27503B: keyword 3.84 -> 4.50, string 4.18 -> 4.54, ident 4.30 -> 4.51 (number / punct follow ident), property 4.22 -> 4.51,
+     attr 3.70 -> 4.50, func 4.17 -> 4.53, comment 2.91 -> 4.51 (del-word bg 3.57 -> 5.53); tag 4.53, jsx-text 4.55 already pass */
   --cw-syntax-keyword: #eaa2b7;
   --cw-syntax-string: #b1b1f1;
   --cw-syntax-ident: #95bccf;
@@ -468,7 +468,7 @@
   --cw-syntax-comment: #b6b6b8;
 }
 
-/* ---------- 3. 手机尺寸（390×844，推断；kit 组件因此自动变成手机尺寸） ---------- */
+/* ---------- 3. Mobile sizing (390x844, inferred; kit components automatically adopt mobile sizing) ---------- */
 :root:root[data-pi-layout="phone"],
 [data-pi-root][data-pi-layout="phone"] {
   --cw-text-xs: 12px;
@@ -490,17 +490,17 @@
   --cw-pi-field-h: 44px;
 }
 
-/* ---------- 根节点与 kit 在深色下写死的浅色（推断，逐个覆盖） ---------- */
+/* ---------- Root and light colors hardcoded by kit in dark mode (inferred, overridden individually) ---------- */
 [data-pi-root] {
   -webkit-tap-highlight-color: transparent;
   font-family: var(--cw-font-sans);
   color: var(--cw-text);
 }
 /*
- * v1.2（D-04，design §4.7）：Pi 作用域内统一键盘焦点外环 2px --cw-blue、offset 2px；鼠标点击不出环（:focus-visible）。
- * 本文件不进 @layer，所以压过 kit / 各区 Tailwind 工具类里的 outline-none、outline-offset-1 等（它们在 utilities 层）。
- * v1.4（输入框聚焦修复）：外环只留给按钮 / 链接 / 选项等非文本控件；文本输入（input / textarea / select）
- * 不再使用外环（也顺带清掉浏览器 UA 默认的蓝框），聚焦提示改由各字段自身或字段容器的中性描边 / 明暗变化承担。
+ * v1.2 (D-04, design §4.7): unified keyboard focus ring 2px --cw-blue, offset 2px within Pi scope; mouse clicks show no ring (:focus-visible).
+ * This file is outside @layer, so it overrides kit / Tailwind utility classes like outline-none and outline-offset-1 (in utilities layer).
+ * v1.4 (input focus fix): reserve outer ring for non-text controls (buttons / links / options); text inputs (input / textarea / select)
+ * stop using the outer ring (also clears default UA blue outline) and instead cue focus via neutral border / shade on the input or its container.
  */
 [data-pi-root] :focus-visible,
 :root:root[data-pi-theme] :focus-visible {
@@ -508,13 +508,13 @@
   outline-offset: 2px;
 }
 
-/* v1.4：文本输入不参与上面的外环；下面的字段规则只做中性描边，不新增颜色层 */
+/* v1.4: text inputs opt out of the outer ring above; field rules below apply only a neutral border, no extra color layer */
 [data-pi-root] :is(input, textarea, select):focus-visible,
 :root:root[data-pi-theme] :is(input, textarea, select):focus-visible {
   outline: none;
 }
 
-/* P4（PLAN 4.5）：可交互 PiSheet 的滑入与遮罩淡入（240ms，design §4.7）；静态态和减少动效时都不加这两个动画（usePiMotion） */
+/* P4 (PLAN 4.5): interactive PiSheet slide-in and backdrop fade-in (240ms, design §4.7); omitted in static mode and reduced motion (usePiMotion) */
 @keyframes pi-sheet-in {
   from {
     transform: translateY(100%);
@@ -531,13 +531,13 @@
     opacity: 1;
   }
 }
-/* 侧栏「运行中」状态环（sidebar.css 不能写关键帧，放这里；减少动效时被下面的总开关停掉，留一段静止的弧） */
+/* Sidebar "Running" status ring (sidebar.css cannot contain keyframes, so placed here; stopped by master switch below under reduced motion, leaving a static arc) */
 @keyframes pi-sb-spin {
   to {
     transform: rotate(360deg);
   }
 }
-/* 文件视图加载动画：顶部传输光条、代码骨架微脉动与加载浮卡三点波浪（减少动效时由下方总开关静默） */
+/* File view loading animations: top transfer bar, subtle code skeleton pulse, and three-dot wave loading card (silenced by master switch below under reduced motion) */
 @keyframes pi-file-progress-slide {
   0% {
     transform: translateX(-100%);
@@ -578,8 +578,8 @@
 }
 
 /*
- * v1.2（D-04、D-09，design §4.7）：减少动效。转场改成直接切换，spinner 停转（静止的半圆），淡出 / sheet 滑入不播，
- * 贴底滚动不做平滑。只在 Pi 作用域里生效。
+ * v1.2 (D-04, D-09, design §4.7): reduced motion. Instant switches, spinners pause as static semicircles, fade-outs / sheet slide-ins skipped,
+ * and stick-to-bottom scrolling skips smoothing. Scoped to Pi only.
  */
 @media (prefers-reduced-motion: reduce) {
   [data-pi-root],
@@ -610,34 +610,34 @@
   scroll-behavior: auto !important;
 }
 
-/* 会话行上关掉系统长按菜单（design §4.5：列表行长按打开会话菜单；消息正文保留系统文字选择）。Chrome 不认这条，只有 iOS 生效 */
+/* Disable system long-press menu on session rows (design §4.5: long press opens session menu; message body preserves system text selection). Ignored by Chrome, effective on iOS only */
 [data-pi-root] [data-pi-row] {
   -webkit-touch-callout: none;
 }
 
 /*
- * ---------- 4. 产品模式（P6.1：PiApp 和开发路由的设备模式 vp=device；画廊舞台不走这里，L1 不变） ----------
- * PiRoot 拿到 device 时，根节点和 <html> 上有 data-pi-mode="product"。键盘几何由 PiRoot 行内给（--cw-pi-keyboard-h、top / bottom / height）。
+ * ---------- 4. Product mode (P6.1: PiApp and dev route device mode vp=device; gallery stage skips this, L1 unchanged) ----------
+ * When PiRoot receives device, root and <html> carry data-pi-mode="product". Keyboard geometry is supplied inline by PiRoot (--cw-pi-keyboard-h, top / bottom / height).
  */
 :root:root[data-pi-mode="product"],
 [data-pi-root][data-pi-mode="product"] {
-  /* 安全区取系统值（design §4.3）；左右只在横屏非 0，下面的内边距用 */
+  /* Safe area from system values (design §4.3); left/right non-zero only in landscape, used by padding below */
   --cw-pi-safe-top: env(safe-area-inset-top, 0px);
   --cw-pi-safe-bottom: env(safe-area-inset-bottom, 0px);
   --cw-pi-safe-left: env(safe-area-inset-left, 0px);
   --cw-pi-safe-right: env(safe-area-inset-right, 0px);
-  /* 去掉点按高亮，按下态用浅灰底（design §4.5）；<html> 上也写，portal 到 body 的菜单跟着继承 */
+  /* Remove tap highlight; active state uses light gray bg (design §4.5); also on <html> so menus portaled to body inherit */
   -webkit-tap-highlight-color: transparent;
 }
-/* body 不滚、整页不橡皮筋、不误触下拉刷新（design §4.5）：滚动只发生在页面里唯一的滚动区 */
+/* Prevent body scroll, rubber-banding, and accidental pull-to-refresh (design §4.5): scrolling happens only in the single page scroll area */
 :root:root[data-pi-mode="product"],
 :root:root[data-pi-mode="product"] body {
   overflow: hidden;
   overscroll-behavior: none;
 }
 /*
- * 根节点铺满窗口：高 100dvh，不认 dvh 的浏览器（iOS < 15.4）回落 100vh（design §4.5）。键盘开着时 PiRoot 的行内 top / bottom / height 盖过这里。
- * 回退写成 @supports 两段，不写成同一条规则里的两个 height：构建时 CSS 压缩会把同规则里"被覆盖"的 100vh 删掉（P6 实测 dist 里只剩 100dvh）。
+ * Root fills viewport: height 100dvh, falling back to 100vh on browsers without dvh (iOS < 15.4) (design §4.5). Inline top / bottom / height from PiRoot override this when keyboard is open.
+ * Write fallback as two @supports blocks rather than two heights in one rule: CSS minification drops the "overridden" 100vh (P6 observed only 100dvh left in dist).
  */
 [data-pi-root][data-pi-mode="product"] {
   position: fixed;
@@ -653,10 +653,10 @@
 }
 
 /*
- * 横屏安全区（design §4.3，PLAN 6.1）：顶栏、流、composer、sheet 的左右内边距 = max(16px, env(safe-area-inset-left / right))。
- * 做法：手机页整体往里让 (安全区 − 16)（--cw-pi-inset-*，竖屏 = 0），页里本来就有 16 内边距的流、dock、账户栏合起来正好 max(16, 安全区)；
- * sheet 卡片同样让；顶栏图标钮那一侧本来只留 4 / 8，横屏补到 16（合起来 = 安全区）；通知卡左右 = max(16, 安全区)。
- * 竖屏和桌面浏览器（安全区 0）下全部等于原值。改了这些部件的手机左右内边距时同步这里（R2/p6-lanes.md §2）。
+ * Landscape safe area (design §4.3, PLAN 6.1): horizontal padding of top bar, stream, composer, and sheet = max(16px, env(safe-area-inset-left / right)).
+ * Approach: shift mobile page inward by (safeArea - 16) (--cw-pi-inset-*, 0 in portrait) so stream, dock, and account bar that already have 16px padding match max(16, safeArea);
+ * sheet cards shift identically; icon-button side of top bar only leaves 4 / 8 so landscape pads it to 16 (total = safeArea); notice card horizontal = max(16, safeArea).
+ * Portrait and desktop browsers (safe area 0) keep exact original values. Keep in sync when changing mobile horizontal padding of these components (R2/p6-lanes.md §2).
  */
 [data-pi-root][data-pi-mode="product"][data-pi-layout="phone"] {
   --cw-pi-inset-left: max(0px, calc(var(--cw-pi-safe-left) - 16px));
@@ -683,14 +683,14 @@
 }
 
 /*
- * 平板档 768–1023：走桌面外壳（≥ 768 都是桌面，shell/breakpoints.ts），侧栏收成 --cw-pi-tablet-rail-w 窄栏、展开是浮层，
- * 右 pane 浮在正文上不挤压对话列（PiDesktopShell 的 tablet，DesktopApp 只在产品模式按视口宽给）。手机版式只到 767。
+ * Tablet tier 768-1023: uses desktop shell (>= 768 is desktop, shell/breakpoints.ts); sidebar collapses to --cw-pi-tablet-rail-w narrow rail and expands as an overlay;
+ * right pane floats over content without squeezing conversation column (PiDesktopShell tablet; DesktopApp passes it only in product mode by viewport width). Mobile layout stops at 767.
  */
 
 /*
- * R5 P1（cursor 大屏留白）：设计基准 1440 的正文版心 = 768px；浏览器窗口/缩放让 CSS 视口变宽后仍是 768 会留下大片空白。
- * 只对**产品模式 + cursor**逐级放宽（上限 1040 ≈ 100ch 可读宽度）；≤1679 保持 768（P9 对图/几何断言不受影响）。
- * 对图舞台（stage 模式，无 data-pi-mode="product"）与 claude/codex（自己的 --cw-pi-chat-max-w）都不受影响。
+ * R5 P1 (cursor large-screen whitespace): baseline 1440 design body width = 768px; when wider CSS viewports/zoom leave large empty margins,
+ * widen progressively only for **product mode + cursor** (max 1040 ≈ 100ch readable width); <=1679 stays 768 (P9 image matching / geometry assertions unaffected).
+ * Comparison stage (stage mode, without data-pi-mode="product") and claude/codex (their own --cw-pi-chat-max-w) are unaffected.
  */
 @media (min-width: 1680px) {
   [data-pi-root][data-pi-ui="cursor"][data-pi-mode="product"] {
@@ -714,16 +714,16 @@
 }
 
 /*
- * ---------- 5. 外观偏好（设置 › 外观） ----------
- * PiSettingsHost 把偏好镜像到 <html>：data-pi-accent / data-pi-font-size / data-pi-density / data-pi-ui-font（model/settingsHost.ts
- * appearanceAttrsOf）。默认档（紫、标准、紧凑、系统字体）不写属性，令牌原值不动。主题读 <html> 上的 data-pi-theme（usePiTheme 维护）。
+ * ---------- 5. Appearance preferences (Settings > Appearance) ----------
+ * PiSettingsHost mirrors preferences to <html>: data-pi-accent / data-pi-font-size / data-pi-density / data-pi-ui-font (model/settingsHost.ts
+ * appearanceAttrsOf). Defaults (purple, standard, compact, system font) omit attributes and leave token values intact. Theme reads data-pi-theme on <html> (maintained by usePiTheme).
  */
 
 /*
- * 强调色 = 运行中状态色：侧栏 --sb-run*（手机列表的 --pm-run 跟着它）、设置页 --st-accent*（图表、状态点、少量文字）。
- * (0,4,0) 压过 sidebar/tokens.css、settings/tokens.css 的主题块 (0,3,0)。文字也用 --st-accent，所以按文字算：
- * 浅色在页 #FDFDFD / 卡 #F6F6F6 上 ≥ 5.1（亮度不高于默认紫，淡底徽章上也不比紫差），深色在页 #222224 / 卡 #262628 上 ≥ 5.8；
- * 侧栏底（#EEEEEE / #1C1C1E）上的状态环（非文字）两套都 ≥ 4.7。
+ * Accent = running status color: sidebar --sb-run* (mobile list --pm-run follows it), settings --st-accent* (charts, status dots, sparse text).
+ * (0,4,0) beats theme blocks (0,3,0) in sidebar/tokens.css and settings/tokens.css. Text also uses --st-accent, so contrast is sized for text:
+ * light >= 5.1 on page #FDFDFD / card #F6F6F6 (no brighter than default purple or pale badges), dark >= 5.8 on page #222224 / card #262628;
+ * status rings (non-text) on sidebar bg (#EEEEEE / #1C1C1E) are >= 4.7 in both themes.
  */
 :root[data-pi-accent="blue"][data-pi-theme="light"] :is([data-pi-sidebar], [data-pi-settings]) {
   --sb-run: #1b68b5;
@@ -783,8 +783,8 @@
 }
 
 /*
- * 字号：小 / 大各挪一档（正文 ±1px，行高跟着走），作用于对话正文、代码、kit 界面字号和侧栏行。
- * 桌面写在 <html> 上，排除手机版式；手机在第 3 节的手机尺寸上挪，<html> 与 PiRoot 根节点两处都要压过第 3 节。
+ * Font size: small / large shift one step (body +-1px, line height follows), applying to conversation body, code, kit UI text, and sidebar rows.
+ * Desktop writes on <html> excluding mobile layout; mobile shifts relative to section 3 mobile sizes, overriding section 3 on both <html> and PiRoot root.
  */
 :root:root[data-pi-font-size="small"]:not([data-pi-layout="phone"]) {
   --cw-text-md: 12px;
@@ -834,8 +834,8 @@
 }
 
 /*
- * 密度：标准 / 宽松把桌面的列表行（侧栏 --cw-pi-density-step）、菜单行、浮层行各加 2 / 4px；
- * 设置页的行高在 settings/pages/appearance.css。手机的行高是触控尺寸（第 3 节），不跟档位。
+ * Density: standard / spacious add 2 / 4px to desktop list rows (sidebar --cw-pi-density-step), menu rows, and overlay rows;
+ * settings row heights live in settings/pages/appearance.css. Mobile row heights are touch sizes (section 3) and do not follow density.
  */
 :root:root[data-pi-density="standard"]:not([data-pi-layout="phone"]) {
   --cw-pi-density-step: 2px;
@@ -850,7 +850,7 @@
   --cw-popover-row-h: 32px;
 }
 
-/* 界面字体：kit、侧栏、设置页三套字体变量一起换；字体文件由 PiSettingsHost 引入（@fontsource-variable），没下载到时回落系统字体 */
+/* UI font: switches kit, sidebar, and settings font vars together; font files imported by PiSettingsHost (@fontsource-variable), falling back to system font if unavailable */
 :root:root[data-pi-ui-font="inter"],
 :root:root[data-pi-ui-font="inter"] :is([data-pi-sidebar], [data-pi-settings]) {
   --cw-font-sans: "Inter Variable", Inter, -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", "Microsoft YaHei", sans-serif;
@@ -864,7 +864,7 @@
   --st-font-sans: var(--cw-font-sans);
 }
 
-/* 等宽字体：默认 JetBrains Mono（@fontsource/jetbrains-mono），切换系统等宽时写 data-pi-mono-font="system" */
+/* Monospace font: default JetBrains Mono (@fontsource/jetbrains-mono); switching to system monospace writes data-pi-mono-font="system" */
 :root:root,
 :root:root :is([data-pi-sidebar], [data-pi-settings]) {
   --cw-font-mono: "JetBrains Mono", ui-monospace, "SF Mono", SFMono-Regular, Menlo, Monaco, Consolas, "Liberation Mono", monospace;
@@ -878,7 +878,7 @@
   --st-font-mono: var(--cw-font-mono);
 }
 
-/* 内容列宽：自定义时在产品模式与设置页内容列同步生效 */
+/* Content column width: when customized, syncs across product mode and settings content column */
 :root[data-pi-content-width="custom"] [data-pi-root][data-pi-mode="product"] {
   --cw-pi-chat-max-w: var(--cw-pi-user-content-w);
 }
@@ -889,8 +889,8 @@
 }
 
 /*
- * ---------- 6. 桌面悬浮圆角工作岛 & 登录后设备中心质感微调 ----------
- * 仅在产品模式（data-pi-mode="product"）生效，画廊与视觉回归快照零影响。
+ * ---------- 6. Desktop floating rounded work island & post-login device hub polish ----------
+ * Effective in product mode (data-pi-mode="product") only; zero impact on gallery and visual regression snapshots.
  */
 [data-pi-root][data-pi-mode="product"] [data-pi-shell="desktop"] {
   background: var(--cw-pi-shell-canvas);
@@ -986,7 +986,7 @@
   background: var(--cw-status-local);
 }
 
-/* 登录页与设备选择中心的柔和背景光晕及悬浮设备卡反馈 */
+/* Soft ambient glow and floating device card feedback for login page and device hub */
 [data-pi-root][data-pi-mode="product"] [data-pi-shell="phone"] {
   background-color: var(--cw-pi-canvas);
 }
@@ -1012,7 +1012,7 @@
   transform: scale(0.99);
 }
 
-/* 按钮、胶囊与浮层菜单的顺滑过渡反馈（reduced-motion 开关会自动停掉这里的 transition） */
+/* Smooth transition feedback for buttons, pills, and overlay menus (automatically stopped by reduced-motion switch) */
 [data-pi-root] [data-slot="pill"],
 [data-pi-root] [data-slot="ghost-icon-button"],
 [data-pi-root] [data-slot="menu-item"],
@@ -1032,7 +1032,7 @@
   box-shadow: 0 0 0 1px color-mix(in srgb, var(--cw-blue) 28%, transparent), var(--cw-pi-hub-card-hover-shadow);
 }
 
-/* 桌面产品模式深层精修：极细滚动条、顶栏呼吸感、对话卡片/气泡层次、输入聚焦光晕、浮层微透视 */
+/* Desktop product mode deep polish: hairline scrollbars, breathable top bar, chat card/bubble depth, input focus glow, subtle overlay translucency */
 [data-pi-root][data-pi-mode="product"] .sb-scroll,
 [data-pi-root][data-pi-mode="product"] .sb-search-body {
   scrollbar-gutter: stable;
@@ -1081,7 +1081,7 @@
   background: color-mix(in srgb, var(--cw-scrollbar-thumb) 72%, transparent);
 }
 
-/* 侧栏细节质感增强 */
+/* Sidebar micro-polish */
 [data-pi-root][data-pi-mode="product"] [data-pi-sidebar] {
   --sb-shadow-menu: var(--cw-pi-sb-menu-shadow);
 }
@@ -1101,7 +1101,7 @@
   box-shadow: var(--cw-pi-sb-menu-shadow);
 }
 
-/* 桌面主岛顶栏 / 收件箱页头呼吸感与微透视底边 */
+/* Desktop main island top bar / inbox header breathing room and translucent bottom edge */
 [data-pi-root][data-pi-mode="product"] [data-pi-shell="desktop"] [data-pi-topbar="desktop"],
 [data-pi-root][data-pi-mode="product"] [data-pi-shell="desktop"] [data-pi-inbox] > header {
   padding-inline: 16px;
@@ -1110,7 +1110,7 @@
   backdrop-filter: blur(8px);
 }
 
-/* 对话流气泡、流顶提示胶囊与代码 / 终端 / Diff / 审批卡细节 */
+/* Stream bubbles, top hint capsule, and code / terminal / Diff / approval card details */
 [data-pi-root][data-pi-mode="product"] [data-pi-part="user-turn"] [data-variant="card"] {
   border-radius: 18px;
   corner-shape: squircle;
@@ -1156,7 +1156,7 @@
   corner-shape: squircle;
   background: color-mix(in srgb, var(--cw-surface) 80%, var(--cw-bg));
 }
-/* 终端卡单行命令超出宽度时：悬停在卡底浮现横向滑动条，可拖拽查看完整命令且不误触展开 */
+/* When a single-line terminal command exceeds width: reveal a horizontal scrollbar along the bottom edge on hover so users can drag to read the full command without expanding */
 [data-pi-root] [data-pi-part="terminal-card"] {
   isolation: isolate;
 }
@@ -1206,7 +1206,7 @@
   background: var(--cw-text-2);
 }
 
-/* 输入框柔和聚焦光环与建议胶囊微抬升 */
+/* Soft input focus ring and subtle suggestion pill lift */
 [data-pi-root][data-pi-mode="product"] [data-slot="pi-follow-up-composer"],
 [data-pi-root][data-pi-mode="product"] [data-slot="pi-empty-box"] {
   transition: border-color 160ms ease, box-shadow 180ms cubic-bezier(0.22, 1, 0.36, 1), background-color 160ms ease;
@@ -1220,7 +1220,7 @@
   box-shadow: var(--cw-shadow-card);
 }
 
-/* Portal 浮层遮罩柔雾与菜单细描边 */
+/* Portal overlay backdrop soft mist and hairline menu border */
 :root:root[data-pi-mode="product"] [data-pi-overlay-layer] > [aria-hidden]:not([data-pi-sheet-backdrop]) {
   backdrop-filter: blur(4px);
 }
@@ -1231,10 +1231,10 @@
 }
 
 /*
- * ---------- 7. 连续曲率 squircle 圆角与渐进增强降级 ----------
- * Web 端卡片、面板、浮层、弹窗、抽屉与圆角矩形控件统一声明 corner-shape: squircle（对应 iOS .continuous 超椭圆连续曲率）；
- * 不支持 corner-shape 的浏览器在解析阶段自动忽略该属性，无缝回退到原有的 border-radius 普通圆角。
- * 排除正圆与胶囊（rounded-full / --cw-radius-pill / 单行胶囊 --cw-radius-composer），确保状态圆点与圆形图标保持正圆。
+ * ---------- 7. Continuous squircle corners & progressive fallback ----------
+ * Cards, panels, overlays, dialogs, drawers, and rounded-rect controls on Web declare corner-shape: squircle (iOS .continuous superellipse curvature);
+ * browsers without corner-shape ignore it during parsing and fall back seamlessly to border-radius.
+ * Excludes circles and pills (rounded-full / --cw-radius-pill / single-line pill --cw-radius-composer) so status dots and round icons stay circular.
  */
 :where([data-pi-root], :root[data-pi-theme])
   :is(
@@ -1939,12 +1939,12 @@
 }
 
 /* ==========================================================================
- * 7. UI/UX 全面升级设计底座（Concentric Radius · Layered Elevation · Semantic Tints · Typography）
- * 严格零硬编码泄漏到 TSX：全部由 CSS 变量与 color-mix() 驱动，暗/亮模式与静态画廊无缝兼容。
+ * 7. UI/UX comprehensive upgrade design foundation (Concentric Radius · Layered Elevation · Semantic Tints · Typography)
+ * Strictly zero hardcoded leaks into TSX: driven entirely by CSS vars and color-mix(), compatible with light/dark mode and static gallery.
  * ========================================================================== */
 :root:root[data-pi-theme],
 [data-pi-root] {
-  /* 5 档语义圆角与同心内圆角基线 */
+  /* 5 semantic radius tiers and concentric inner radius baseline */
   --pi-r-xs: 6px;
   --pi-r-sm: 10px;
   --pi-r-md: 14px;
@@ -1952,7 +1952,7 @@
   --pi-r-xl: 24px;
   --pi-r-pill: 9999px;
 
-  /* 语义浅底与细描边（浅色 10–13% 底 + 24% 边） */
+  /* Semantic subtle tint and hairline border (light 10-13% bg + 24% border) */
   --pi-tint-green: color-mix(in srgb, var(--cw-green) 11%, transparent);
   --pi-tint-green-border: color-mix(in srgb, var(--cw-green) 26%, transparent);
   --pi-tint-amber: color-mix(in srgb, var(--cw-pi-warning) 12%, transparent);
@@ -1962,12 +1962,12 @@
   --pi-tint-blue: color-mix(in srgb, var(--cw-blue) 11%, transparent);
   --pi-tint-blue-border: color-mix(in srgb, var(--cw-blue) 28%, transparent);
 
-  /* 内嵌降噪底色（Nested Cards 替代二次重描边） */
+  /* Recessed noise-reduction surface (Nested Cards instead of double heavy border) */
   --pi-nested-bg: color-mix(in srgb, var(--cw-text) 3.5%, var(--cw-bg));
   --pi-nested-hover-bg: color-mix(in srgb, var(--cw-text) 6%, var(--cw-bg));
   --pi-scrim-bg: rgba(15, 23, 42, 0.34);
 
-  /* 三层海报级海拔阴影 */
+  /* Three-tier poster-grade elevation shadows */
   --pi-elev-1: 0 0 0 0.5px color-mix(in srgb, var(--cw-text) 8%, transparent), 0 1px 2px rgba(15, 23, 42, 0.04), 0 6px 18px rgba(15, 23, 42, 0.045);
   --pi-elev-2: 0 0 0 0.5px color-mix(in srgb, var(--cw-text) 10%, transparent), 0 4px 12px rgba(15, 23, 42, 0.07), 0 14px 34px rgba(15, 23, 42, 0.09);
   --pi-elev-3: 0 0 0 0.5px color-mix(in srgb, var(--cw-text) 12%, transparent), 0 8px 20px rgba(15, 23, 42, 0.12), 0 24px 60px rgba(15, 23, 42, 0.18);
@@ -1995,7 +1995,7 @@
   --pi-card-specular: inset 0 1px 0 rgba(255, 255, 255, 0.07);
 }
 
-/* 等宽数字、文本平衡、字距与对齐实用类 */
+/* Tabular numbers, text balance, letter-spacing, and alignment utilities */
 [data-pi-root] .pi-tabular,
 [data-pi-root] [data-pi-tabular] {
   font-variant-numeric: tabular-nums;
@@ -2013,7 +2013,7 @@
   letter-spacing: 0.04em;
 }
 
-/* 键值对左标签右数值对齐 */
+/* Key-value pair left-label right-value alignment */
 [data-pi-root] .pi-kv-row {
   display: flex;
   align-items: baseline;
@@ -2021,7 +2021,7 @@
   gap: 12px;
 }
 
-/* 卡片三层海拔与高分屏极细描边 */
+/* Card three-tier elevation and HiDPI hairline border */
 [data-pi-root] .pi-elev-1 {
   box-shadow: var(--pi-elev-1);
 }
@@ -2039,7 +2039,7 @@
   }
 }
 
-/* 悬浮毛玻璃栏（手机端输入浮岛 / Undo Toast / Selection Toolbar） */
+/* Floating frosted bar (mobile input island / Undo Toast / Selection Toolbar) */
 [data-pi-root] .pi-floating-bar {
   background: color-mix(in srgb, var(--cw-surface) 86%, transparent);
   backdrop-filter: blur(16px) saturate(1.25);
@@ -2047,7 +2047,7 @@
   box-shadow: var(--pi-elev-2);
 }
 
-/* 横向 / 纵向滚动边缘柔和渐隐（Edge Fade） */
+/* Soft horizontal / vertical scroll edge fade (Edge Fade) */
 [data-pi-root] .pi-edge-fade-x,
 [data-pi-root][data-pi-mode="product"] [data-pi-part="table"] {
   mask-image: linear-gradient(to right, #000 calc(100% - 22px), transparent 100%);
@@ -2059,7 +2059,7 @@
   -webkit-mask-image: linear-gradient(to bottom, transparent 0, #000 12px, #000 calc(100% - 14px), transparent 100%);
 }
 
-/* 滚动吸顶栏：仅在 data-scrolled="true" 时渐显底边与轻模糊 */
+/* Sticky scroll header: fades in bottom border and subtle blur only when data-scrolled="true" */
 [data-pi-root] .pi-sticky-bar {
   position: sticky;
   top: 0;
@@ -2073,7 +2073,7 @@
   box-shadow: 0 1px 0 var(--cw-divider-soft);
 }
 
-/* 克制呼吸圆点：仅运行中 / 等待中 / 连接中 */
+/* Restrained breathing dot: running / waiting / connecting only */
 [data-pi-root] .pi-status-pulse {
   position: relative;
 }
@@ -2087,7 +2087,7 @@
   pointer-events: none;
 }
 
-/* 骨架微光扫过（遵守 reduced-motion） */
+/* Skeleton shimmer sweep (respects reduced-motion) */
 [data-pi-root] .pi-skeleton-bar {
   position: relative;
   overflow: hidden;
@@ -2106,7 +2106,7 @@
   animation: pi-shimmer-sweep 1.45s cubic-bezier(0.4, 0, 0.2, 1) infinite;
 }
 
-/* 拖放 Dropzone 语义高亮 */
+/* Dropzone semantic highlight */
 [data-pi-root] .pi-dropzone-active {
   border-style: dashed !important;
   border-color: var(--cw-blue) !important;
@@ -2114,7 +2114,7 @@
   box-shadow: 0 0 0 3px color-mix(in srgb, var(--cw-blue) 16%, transparent) !important;
 }
 
-/* Markdown 有序/无序列表悬挂缩进优化（Hanging Indent） */
+/* Markdown ordered/unordered list hanging indent optimization (Hanging Indent) */
 [data-pi-root] [data-slot="prose"] ul,
 [data-pi-root] [data-slot="prose"] ol {
   list-style-position: outside;
@@ -2124,7 +2124,7 @@
   display: inline;
 }
 
-/* 引用文件 Citation Pill */
+/* Citation Pill */
 [data-pi-root] .pi-citation-pill {
   display: inline-flex;
   align-items: center;
@@ -2164,7 +2164,7 @@
   font-variant-numeric: tabular-nums;
 }
 
-/* Diff 卡头轻动作图标钮（遵循 PiDiffCard 零局部 rounded- 约束） */
+/* Diff card header lightweight action icon button (follows PiDiffCard zero local rounded- constraint) */
 [data-pi-root] .pi-diff-icon-btn {
   display: inline-flex;
   align-items: center;
@@ -2180,7 +2180,7 @@
   color: var(--cw-text);
 }
 
-/* 审批卡顶部语义微光边条与 Elevation 2 质感 */
+/* Approval card top semantic shimmer bar and Elevation 2 texture */
 [data-pi-root] [data-pi-approval-card] {
   position: relative;
   overflow: hidden;
@@ -2208,7 +2208,7 @@
   );
 }
 
-/* 语音三柱声波 */
+/* Three-bar voice waveform */
 [data-pi-root] .pi-voice-wave {
   display: inline-flex;
   align-items: center;
@@ -2241,7 +2241,7 @@
   transform: scaleY(calc(0.22 + var(--pi-voice-level, 0.25) * 0.78));
 }
 
-/* 移动端隐藏桌面快捷键提示 kbd，并放大 Diff 卡头轻动作触控热区 */
+/* Hide desktop shortcut hints kbd on mobile, and enlarge Diff card header lightweight action hit area */
 @media (hover: none), (pointer: coarse) {
   [data-pi-root] .pi-kbd-desktop {
     display: none !important;

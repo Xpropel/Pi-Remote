@@ -1,12 +1,12 @@
 /**
- * P11 桌面统一侧栏 dev 预览（task-37 M1，dev-only）。
- * 数据来自 ./fixtures.ts（PiSidebarData + 纯 reducer actions），组件为共享 UnifiedSidebar。
+ * P11 desktop unified sidebar dev preview (task-37 M1, dev-only).
+ * Data from ./fixtures.ts (PiSidebarData + pure reducer actions), rendering shared UnifiedSidebar.
  *
- * URL 参数（search/hash 均可）：
- * - `view=board`（默认，浅 / 深合板）| `single`（单套，可交互）
+ * URL params (search or hash):
+ * - `view=board` (default, light / dark board) | `single` (interactive single instance)
  * - `theme=dark|light`
  * - `scenario=base|states-all|devices-3|long-titles|widths|pin-archive|empty|busy-many|menu|search|hover|folders|identity-long`
- * - `width=220|272|360`、`collapsed=1`、`deviceMenuOpen=1`、`searchOpen=1`、`hoverRow=<index>`（初始悬停行，dev 预览用 DOM 事件模拟）
+ * - `width=220|272|360`, `collapsed=1`, `deviceMenuOpen=1`, `searchOpen=1`, `hoverRow=<index>` (initial hovered row simulated via DOM event in dev preview)
  */
 import { useEffect, useMemo, useRef, useState } from "react"
 import { UnifiedSidebar } from "../../sidebar/UnifiedSidebar.tsx"
@@ -30,7 +30,7 @@ function hoverRow(rowIndex: number | null): void {
   window.requestAnimationFrame(apply)
 }
 
-/** 单套侧栏（可交互：pin/archive/group/device/search/width/collapse 走 dev reducer） */
+/** Single sidebar instance (interactive: pin/archive/group/device/search/width/collapse routed through dev reducer) */
 export function SidebarPreviewSingle({ params }: { params: P11PreviewParams }) {
   const [data, setData] = useState(() => p11SidebarDataOf(params))
   const actions = useMemo(() => p11DevActions((updater) => setData(updater)), [])
@@ -53,7 +53,7 @@ export function SidebarPreviewSingle({ params }: { params: P11PreviewParams }) {
   )
 }
 
-/** 浅 / 深合板（D1 默认态）：每套独立固定数据，不交互 */
+/** Light / dark board (D1 default): independent fixed data per panel, non-interactive */
 export function SidebarPreviewBoard({ params }: { params: P11PreviewParams }) {
   const panels = useMemo(
     () =>

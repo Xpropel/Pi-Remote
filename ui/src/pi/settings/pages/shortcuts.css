@@ -1,6 +1,6 @@
 /**
- * 设置 › 快捷键 · 页面级样式（只消费 tokens.css 的 --st-*）。
- * 搜索框 + 行右键位；键帽沿用共享 settings.css 的 .settings-keycap*。
+ * Settings > Shortcuts page-level styles (consumes --st-* from tokens.css only).
+ * Search bar + right-aligned key bindings; keycaps reuse .settings-keycap* from shared settings.css.
  */
 
 .settings-shortcut-search {

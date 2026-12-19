@@ -1,20 +1,21 @@
 /**
- * 手机端设置 · 触控原子。
+ * Mobile settings · touch primitives.
  *
- * 与桌面共享状态口径（◐ 只读 +「需扩展桥」/ ◌ 不可用 +「设计预留」）与部分原子
- * （SettingsStatusBadge / SettingsStatusDot / SettingsKeycaps / SettingsShortcutCapture），
- * 但布局按手机重做：单列全宽、行高 ≥44、开关/分段/选项行都是触控尺寸。
+ * Shares status contract (◐ read-only + "Bridge required" / ◌ unavailable + "Reserved") and select primitives
+ * (SettingsStatusBadge / SettingsStatusDot / SettingsKeycaps / SettingsShortcutCapture) with desktop,
+ * rebuilt for mobile: single full-width column, row height >=44, touch-sized switches/segments/options.
  *
- * 类名统一 `sm-` 前缀；颜色只消费 --st-*，不写死颜色。
+ * Uses `sm-` class prefix throughout; colors consume --st-* only, never hardcoded.
  */
 import type { ReactNode } from "react"
 import { Check, ChevronRight } from "lucide-react"
 import { hapticSelection } from "@/platform/haptics"
 import { settingsItemInert, type SettingsItemStatus } from "../types.ts"
 import { SettingsHoverTitle, SettingsStatusBadge, SettingsStatusDot } from "../ui.tsx"
+import { t } from "../../../i18n/index.ts"
 
 /* ------------------------------------------------------------------ */
-/* 结构                                                                */
+/* Structure                                                           */
 /* ------------------------------------------------------------------ */
 
 export function MobilePageBody({ children, page }: { children: ReactNode; page: string }) {
@@ -25,7 +26,7 @@ export function MobilePageBody({ children, page }: { children: ReactNode; page: 
   )
 }
 
-/** 分组：标题在卡片外，卡片本身是圆角 14 的单列容器。 */
+/** Section: title outside card; card itself is a single-column rounded-14 container. */
 export function MobileGroup({
   label,
   headerActions,
@@ -41,10 +42,10 @@ export function MobileGroup({
   description?: ReactNode
   tooltip?: string
   footnote?: ReactNode
-  /** 整组同一状态（如整组只读/预留）时，在分组标题旁标一次，避免每行重复。 */
+  /** Show badge once beside the section title when all rows share the same status (read-only/reserved). */
   badge?: SettingsItemStatus
   children: ReactNode
-  /** true 时不包卡片，子项自己就是卡片（例如界面风格三卡 / 首页分组）。 */
+  /** When true, omit outer card wrapper so children act as cards (e.g. style cards / index groups). */
   stacked?: boolean
 }) {
   return (
@@ -70,7 +71,7 @@ export function MobileGroup({
   )
 }
 
-/** 单独一张卡（与分组卡片同款外观，用于首页 / 统计卡 / 提示框）。 */
+/** Standalone card (same style as section card, used for index / stats / notice boxes). */
 export function MobileCard({ children, className }: { children: ReactNode; className?: string }) {
   return <div className={className ? `sm-card ${className}` : "sm-card"}>{children}</div>
 }
@@ -79,13 +80,13 @@ export function MobileNote({ children }: { children: ReactNode }) {
   return <p className="sm-note">{children}</p>
 }
 
-/** 带边框的说明框（快捷键页顶部 / 审批口径框）。 */
+/** Bordered callout box (top of shortcuts page / approval policy box). */
 export function MobileBanner({ children }: { children: ReactNode }) {
   return <div className="sm-banner">{children}</div>
 }
 
 /* ------------------------------------------------------------------ */
-/* 行                                                                  */
+/* Rows                                                                */
 /* ------------------------------------------------------------------ */
 
 function RowTitle({ title, status, tooltip }: { title: ReactNode; status?: SettingsItemStatus; tooltip?: string }) {
@@ -128,7 +129,7 @@ export interface MobileRowProps {
   className?: string
 }
 
-/** 标准行：左标题/说明，右控件；◐ / ◌ 自动 inert 并加徽标。 */
+/** Standard row: title/desc left, control right; ◐ / ◌ auto-set inert and show badge. */
 export function MobileRow({ title, description, tooltip, status, disabled, children, className }: MobileRowProps) {
   const inert = settingsItemInert(status, disabled)
   return (
@@ -148,7 +149,7 @@ export function MobileRow({ title, description, tooltip, status, disabled, child
   )
 }
 
-/** 只读信息行（● 展示态 / ◐ 只读值）。 */
+/** Read-only info row (● display / ◐ read-only value). */
 export function MobileReadOnlyRow({
   title,
   description,
@@ -169,7 +170,7 @@ export function MobileReadOnlyRow({
   )
 }
 
-/** 整行动作（chevron）。 */
+/** Full-row action (chevron). */
 export function MobileActionRow({
   title,
   description,
@@ -226,7 +227,7 @@ export interface MobileActionButtonProps {
   onClick?: () => void
 }
 
-/** 手机端紧凑多按钮条里的单枚触控按钮（命中区仍满足 44px）。 */
+/** Single touch button inside a compact mobile multi-button bar (keeps 44px hit target). */
 export function MobileActionButton({
   title,
   label,
@@ -257,7 +258,7 @@ export function MobileActionButton({
   )
 }
 
-/** 手机端紧凑多按钮条：一行收纳多个关联功能按钮。 */
+/** Compact mobile multi-button bar: groups related action buttons on one row. */
 export function MobileActionBar({
   title,
   description,
@@ -289,7 +290,7 @@ export function MobileActionBar({
   )
 }
 
-/** 整行可点的开关行（开关本身也保留 role=switch 语义）。 */
+/** Full-row tappable switch row (switch itself keeps role=switch semantics). */
 export function MobileSwitchRow({
   title,
   description,
@@ -315,7 +316,7 @@ export function MobileSwitchRow({
       <MobileSwitch
         checked={checked}
         disabled={inert}
-        label={switchLabel ?? (typeof title === "string" ? title : "开关")}
+        label={switchLabel ?? (typeof title === "string" ? title : t("Toggle"))}
         onChange={inert ? undefined : onChange}
       />
     </MobileRow>
@@ -323,7 +324,7 @@ export function MobileSwitchRow({
 }
 
 /* ------------------------------------------------------------------ */
-/* 控件                                                                */
+/* Controls                                                            */
 /* ------------------------------------------------------------------ */
 
 export function MobileSwitch({
@@ -365,7 +366,7 @@ export interface MobileOption<T extends string> {
   disabled?: boolean
 }
 
-/** 全宽分段控件（明暗 / 字号 / 密度 / 发送键 / 归档窗口…）。 */
+/** Full-width segmented control (theme / font size / density / send key / archive window...). */
 export function MobileSegmented<T extends string>({
   label,
   value,
@@ -410,7 +411,7 @@ export function MobileSegmented<T extends string>({
   )
 }
 
-/** 字段行：标题 + 说明在卡片内上半，分段控件占满下半（设计稿「发送消息 / 字号」）。 */
+/** Field row: title + desc in top half of card, segmented control spanning bottom half (mockup "Send / Font size"). */
 export function MobileField<T extends string>({
   title,
   description,
@@ -431,7 +432,7 @@ export function MobileField<T extends string>({
   value?: T
   options?: readonly MobileOption<T>[]
   onChange?: (value: T) => void
-  /** 控件与标题上下排（默认 true）；false 用于标题与控件同行的短字段。 */
+  /** Stack control below title (default true); false for short inline fields. */
   stacked?: boolean
   children?: ReactNode
 }) {
@@ -447,14 +448,14 @@ export function MobileField<T extends string>({
       <div className="sm-field-control" inert={inert || undefined}>
         {children ??
           (value !== undefined && options ? (
-            <MobileSegmented label={typeof title === "string" ? title : "选项"} value={value} options={options} onChange={onChange} />
+            <MobileSegmented label={typeof title === "string" ? title : t("Option")} value={value} options={options} onChange={onChange} />
           ) : null)}
       </div>
     </div>
   )
 }
 
-/** 选项列表（单列整行可点；勾选或圆点标记）。 */
+/** Option list (single full-row tappable items; check or radio dot marker). */
 export function MobileOptionList<T extends string>({
   label,
   value,
@@ -519,7 +520,7 @@ export function MobileOptionList<T extends string>({
   )
 }
 
-/** 下拉选择（选项少的字段，保持设计稿的「值 + ›」形态）。 */
+/** Dropdown select (few-option fields matching mockup "value + ›" style). */
 export function MobileSelect<T extends string>({
   label,
   tooltip,
@@ -576,7 +577,7 @@ export function MobileSelect<T extends string>({
 }
 
 /* ------------------------------------------------------------------ */
-/* 小件                                                                */
+/* Misc                                                                */
 /* ------------------------------------------------------------------ */
 
 export function MobileTag({ children }: { children: ReactNode }) {
@@ -596,7 +597,7 @@ export function MobileStatusLine({ tone, children }: { tone: "online" | "offline
   )
 }
 
-/** 使用活动 / 统计卡（两列）。 */
+/** Usage activity / stats card (two columns). */
 export function MobileStatCard({
   label,
   value,
@@ -624,7 +625,7 @@ export function MobileStatCard({
   )
 }
 
-/** 空态：诚实说明，不填示例数字。 */
+/** Empty state: honest copy, no placeholder numbers. */
 export function MobileEmpty({ title, body }: { title: string; body?: ReactNode }) {
   return (
     <div className="sm-empty" role="status">
@@ -634,7 +635,7 @@ export function MobileEmpty({ title, body }: { title: string; body?: ReactNode }
   )
 }
 
-/** 危险动作（移除设备 / 清除缓存）：红字但不预置确认。 */
+/** Destructive action (remove device / clear cache): red text without built-in confirm. */
 export function MobileDangerAction({ onClick, children }: { onClick: () => void; children: ReactNode }) {
   return (
     <button type="button" className="sm-danger-action" onClick={onClick}>

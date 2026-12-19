@@ -1,29 +1,29 @@
 /**
- * 桌面输入框的 ↑ / ↓ 提示词历史（design K04「接到产品输入框」、PLAN §7.3 composer-keyboard 行；P5 第 2 轮，审查 P5-R1-2）。
+ * Desktop composer ↑ / ↓ prompt history (design K04 "wire to product composer", PLAN §7.3 composer-keyboard row; P5 round 2, review P5-R1-2).
  *
- * 口径照旧界面 style/faces.tsx 的 ComposerBody：历史、翻页和"什么时候拦下方向键"都是 chat/promptHistory.ts 的纯函数
- * （promptHistoryFromItems / recallPrompt / shouldRecallOlder / shouldRecallNewer），这里只把"正在浏览"的状态收成一个小状态机，
- * 给 ComposerContainer 和 node 测试共用：
- *  - ↑ 从走进历史前的草稿开始，一档档往更早翻；↓ 往回翻，翻过最新一条回到原草稿；
- *  - 光标不在首 / 末行时不拦（多行草稿里方向键照常移动光标），单行时浏览中一直拦；
- *  - 草稿被改成别的（用户自己改字、斜杠命令 / 分叉回填）就退出浏览；换会话、历史变了（发出了新的一条）由容器重置。
- * 只在桌面接：手机不传回调（design K04 写的是"PiFollowUpComposer 桌面 ↑ / ↓"）。
- * node --test 直接加载：相对导入带 .ts 扩展名。
+ * Matches legacy UI ComposerBody in style/faces.tsx: history, paging, and "when to intercept arrow keys" are pure functions in chat/promptHistory.ts
+ * (promptHistoryFromItems / recallPrompt / shouldRecallOlder / shouldRecallNewer); this file wraps the "browsing" state into a small state machine
+ * shared by ComposerContainer and node tests:
+ *  - ↑ starts from the draft prior to entering history and steps older; ↓ steps newer, past the newest back to original draft;
+ *  - Does not intercept when caret is not on first / last line (arrows move caret normally in multiline drafts); single-line always intercepts while browsing;
+ *  - Any external draft change (user typing, slash command / fork fill) exits browsing; container resets on session change or history change (new send).
+ * Desktop only: mobile omits callback (design K04 specifies "PiFollowUpComposer desktop ↑ / ↓").
+ * Loaded directly by node --test: relative imports carry .ts extension.
  */
 import { promptHistoryFromItems, recallPrompt, shouldRecallNewer, shouldRecallOlder } from "../../chat/promptHistory.ts"
 
 export interface PromptRecall {
-  /** -1 = 没在浏览；0 = 最新一条 */
+  /** -1 = not browsing; 0 = newest */
   index: number
-  /** 走进历史之前的草稿（翻回 -1 时还原） */
+  /** Draft saved before entering history (restored when stepping back to -1) */
   savedDraft: string | null
-  /** 浏览时自己填进输入框的那一段：草稿变成别的就退出浏览 */
+  /** Text filled into composer while browsing: any divergence exits browsing */
   shown: string | null
 }
 
 export const PROMPT_RECALL_IDLE: PromptRecall = { index: -1, savedDraft: null, shown: null }
 
-/** 一次方向键：方向 + 输入框当时的值和选区 */
+/** Single arrow key press: direction + current composer value and selection */
 export interface PromptRecallKey {
   direction: "older" | "newer"
   value: string
@@ -32,8 +32,8 @@ export interface PromptRecallKey {
 }
 
 /**
- * 按一次 ↑ / ↓：能翻就返回新状态和要填进输入框的文字；不该拦（光标不在首 / 末行、没有历史、翻到头了）返回 null，
- * 按键照常交给输入框（移动光标）。items = relay.transcript.items（只认 kind 为 user 的正文）。
+ * On ↑ / ↓: returns new state and text to fill when stepping succeeds; returns null when it shouldn't intercept (caret not on first/last line, no history, at boundary),
+ * letting the key move the caret normally. items = relay.transcript.items (uses user-kind bodies only).
  */
 export function promptRecallStep(state: PromptRecall, items: unknown, key: PromptRecallKey): { state: PromptRecall; text: string } | null {
   const browsing = state.index >= 0
@@ -48,13 +48,13 @@ export function promptRecallStep(state: PromptRecall, items: unknown, key: Promp
   return { state: { index: next.index, savedDraft: next.savedDraft, shown: next.text }, text: next.text }
 }
 
-/** 草稿变了：还是浏览时自己填的那段就接着浏览，否则退出（不还原草稿：用户改过的字就是新草稿） */
+/** Draft changed: keep browsing if it still matches what we filled, else exit (do not restore draft: user's edited text is the new draft) */
 export function promptRecallAfterDraft(state: PromptRecall, draft: string): PromptRecall {
   if (state.index < 0 || draft === state.shown) return state
   return PROMPT_RECALL_IDLE
 }
 
-/** 历史的指纹（换了内容才变）：发出新的一条后下标的含义变了，容器据此退出浏览；助手流式更新不改它 */
+/** History fingerprint (changes only when content changes): after sending a new message, index meanings shift so container exits browsing; assistant streaming does not affect it */
 export function promptHistoryKey(items: unknown): string {
   return promptHistoryFromItems(items).join("\u0001")
 }

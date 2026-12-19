@@ -1,31 +1,32 @@
 /**
- * Unified diff 解析（纯函数，不依赖 React/DOM）。
+ * Unified diff parser (pure functions, no React/DOM).
  *
- * 只消费真实存在的文本：没有结构化 diff 时绝不构造示例文件、行号或统计。
- * 识别 git / 标准 unified diff：
+ * Parses only real text: never fabricates sample files, line numbers, or stats without structured diff input.
+ * Recognizes git / standard unified diffs:
  *   diff --git a/x b/x
  *   --- a/x / +++ b/x / --- /dev/null / +++ /dev/null
  *   @@ -old,count +new,count @@
- *   " " / "-" / "+" 行，\ No newline 标记，二进制声明，rename/new/deleted 头。
+ *   " " / "-" / "+" lines, \ No newline markers, binary notices, rename/new/deleted headers.
  *
- * 解析失败返回 null，由调用方保留普通 CodeBlock，不做半截渲染。
+ * Returns null on parse failure so callers fall back to a plain CodeBlock instead of partial rendering.
  */
 
+import { t } from "../i18n/index.ts"
 export type DiffLineKind = "context" | "add" | "remove"
 
 export type DiffLine = {
   kind: DiffLineKind
   text: string
-  /** 旧文件行号；新增行为 null */
+  /** Old file line number; null for added lines */
   oldLine: number | null
-  /** 新文件行号；删除行为 null */
+  /** New file line number; null for deleted lines */
   newLine: number | null
 }
 
 export type DiffHunk = {
-  /** 原始 @@ 头，含尾部 section 文本 */
+  /** Raw @@ header including trailing section text */
   header: string
-  /** @@ 之后的函数/区块提示（可能为空） */
+  /** Function/context hint after @@ (may be empty) */
   section: string
   oldStart: number
   oldCount: number
@@ -37,9 +38,9 @@ export type DiffHunk = {
 export type DiffFileStatus = "modified" | "added" | "deleted" | "renamed" | "binary"
 
 export type DiffFile = {
-  /** 去掉 a/、b/ 前缀后的旧路径；/dev/null 为 null */
+  /** Old path without a/ or b/ prefix; null for /dev/null */
   oldPath: string | null
-  /** 去掉 a/、b/ 前缀后的新路径；/dev/null 为 null */
+  /** New path without a/ or b/ prefix; null for /dev/null */
   newPath: string | null
   status: DiffFileStatus
   binary: boolean
@@ -53,7 +54,7 @@ export type ParsedDiff = {
   additions: number
   deletions: number
   hunkCount: number
-  /** 二进制文件数量（不渲染行） */
+  /** Number of binary files (no lines rendered) */
   binaryFiles: number
 }
 
@@ -80,13 +81,13 @@ const NO_NEWLINE = "\\ No newline at end of file"
 function stripQuotes(value: string): string {
   const text = value.trim()
   if (text.startsWith('"') && text.endsWith('"') && text.length >= 2) {
-    // git 的 C 风格转义只影响路径展示；去掉外层引号已足够避免把引号带进标题。
+    // git C-style escaping only affects display; stripping outer quotes prevents stray quotes in the header.
     return text.slice(1, -1).replace(/\\(["\\])/g, "$1")
   }
   return text
 }
 
-/** 去掉 a/ b/ 前缀；/dev/null 表示这一侧不存在。 */
+/** Strip a/ or b/ prefix; /dev/null means this side does not exist. */
 function normalizeDiffPath(raw: string | undefined): string | null {
   if (!raw) return null
   const text = stripQuotes(raw).replace(/^\.\//, "")
@@ -97,7 +98,7 @@ function normalizeDiffPath(raw: string | undefined): string | null {
   return text
 }
 
-/** `--- a/x\t2026-...` / `+++ b/x` 只取路径部分。 */
+/** Extract path only from "--- a/x\t2026-..." / "+++ b/x". */
 function headerPath(rest: string): string | null {
   const field = rest.split("\t")[0].trim()
   return normalizeDiffPath(field)
@@ -107,7 +108,7 @@ function splitGitPaths(line: string): [string, string] | null {
   const rest = line.slice(GIT_PREFIX.length)
   const quoted = /^(".*?")\s+(".*?")$/.exec(rest)
   if (quoted) return [stripQuotes(quoted[1]), stripQuotes(quoted[2])]
-  // 路径里可能有空格：用 " b/" 分界，而不是按空白切。
+  // Paths may contain spaces: split on " b/" rather than whitespace.
   const marker = rest.indexOf(" b/")
   if (marker > 0) return [rest.slice(0, marker), rest.slice(marker + 1)]
   const parts = rest.split(/\s+/).filter(Boolean)
@@ -181,7 +182,7 @@ function parseHunk(lines: string[], start: number): { hunk: DiffHunk; next: numb
     }
     let kind: DiffLineKind
     if (line === "") {
-      // 标准 diff 的上下文空行带一个空格；这里兼容省略了前缀的生产者。
+      // Standard diff blank context lines have a single leading space; tolerate producers that omit it.
       if (oldRemaining > 0 && newRemaining > 0) kind = "context"
       else return null
     } else if (line[0] === " ") kind = "context"
@@ -231,8 +232,8 @@ function parseHunk(lines: string[], start: number): { hunk: DiffHunk; next: numb
 }
 
 /**
- * 解析完整 unified diff。文本必须从 diff 头开始（允许前置空行）；
- * 任何无法归属的行都视为格式异常，避免把普通日志“猜”成 diff。
+ * Parse a complete unified diff. Text must start with a diff header (leading blank lines allowed);
+ * any unrecognized line aborts parsing so plain logs are never guessed to be diffs.
  */
 export function parseUnifiedDiff(source: string): ParsedDiff | null {
   if (typeof source !== "string" || !source.trim()) return null
@@ -368,7 +369,7 @@ export function parseUnifiedDiff(source: string): ParsedDiff | null {
       continue
     }
 
-    // 未归属的内容：宁可降级为普通代码块，也不猜测。
+    // Unrecognized content: fall back to a plain code block rather than guessing.
     return null
   }
 
@@ -388,25 +389,25 @@ export function parseUnifiedDiff(source: string): ParsedDiff | null {
   return { files, additions, deletions, hunkCount, binaryFiles }
 }
 
-/** 给调用方一个只看“能不能解析”的入口，避免各自复制判断逻辑。 */
+/** Helper for callers needing only a "can parse?" check without duplicating logic. */
 export function isUnifiedDiff(source: string): boolean {
   return parseUnifiedDiff(source) !== null
 }
 
-/** 轻量前置判断：只有以 git/标准 diff 头开头的文本才值得跑完整解析。 */
+/** Lightweight pre-check: only run the full parser when text begins with a git/standard diff header. */
 export function isDiffCandidate(source: string): boolean {
   if (typeof source !== "string") return false
   const trimmed = source.replace(/^\uFEFF/, "").trimStart()
   return trimmed.startsWith(GIT_PREFIX) || trimmed.startsWith("--- ")
 }
 
-/** 文件头显示路径：删除用旧路径，其余用新路径（重命名另有 old → new）。 */
+/** Display path for file header: old path for deletions, new path otherwise (renames show old -> new separately). */
 export function diffFileLabel(file: DiffFile): string {
-  if (file.status === "deleted") return file.oldPath || file.newPath || "(未知文件)"
-  return file.newPath || file.oldPath || "(未知文件)"
+  if (file.status === "deleted") return file.oldPath || file.newPath || t("(Unknown file)")
+  return file.newPath || file.oldPath || t("(Unknown file)")
 }
 
-/** 文件头中间省略：保留首段与末两段（§4.7.1）。 */
+/** Middle ellipsis for file header: keep first segment and last two segments (§4.7.1). */
 export function ellipsizeDiffPath(path: string, maxSegments = 3): string {
   const cleaned = path.replace(/\\/g, "/")
   const parts = cleaned.split("/").filter(Boolean)
@@ -417,8 +418,8 @@ export function ellipsizeDiffPath(path: string, maxSegments = 3): string {
 }
 
 /**
- * 上下文折叠：连续未变更行超过 2×context 时，保留首尾 context 行，
- * 中间变成可展开的 gap。展开状态由 DiffView 持有，模型保持纯函数。
+ * Context folding: when consecutive unchanged lines exceed 2*context, keep leading and trailing context lines
+ * and turn the middle into an expandable gap. Expansion state lives in DiffView; model stays pure.
  */
 export function foldHunkLines(lines: DiffLine[], context = 3): FoldedDiffRow[] {
   const rows: FoldedDiffRow[] = []
@@ -450,7 +451,7 @@ export function foldHunkLines(lines: DiffLine[], context = 3): FoldedDiffRow[] {
   return rows
 }
 
-/** 单文件折叠阈值：变更行 >200，或一条消息里第 6 个文件起。 */
+/** Per-file collapse threshold: >200 changed lines, or 6th+ file in a single message. */
 export function diffFileFoldsByDefault(file: DiffFile, fileIndex: number, fileCount: number): boolean {
   if (file.binary) return false
   if (file.status === "deleted" || file.newPath === null) return true
@@ -459,17 +460,17 @@ export function diffFileFoldsByDefault(file: DiffFile, fileIndex: number, fileCo
 }
 
 /* ---------------------------------------------------------------------------
- * 词级高亮（3.5.4）
+ * Word-level highlighting (3.5.4)
  *
- * 只在相邻的“删行块 / 增行块”内按行配对；相似度低于 0.5 的行不配对，
- * 不产生悬空高亮。高亮片段来自真实行文本，不构造任何新内容。
+ * Pairs lines only within adjacent remove/add runs; pairs below 0.5 similarity are skipped
+ * so no dangling highlights appear. Segments slice real line text with no fabricated content.
  * ------------------------------------------------------------------------- */
 
 export type DiffWordSegment = { text: string; changed: boolean }
 
 export type DiffWordPair = { old: DiffWordSegment[]; new: DiffWordSegment[] }
 
-/** 拉丁词/数字整块保留，空白成块，其余（含 CJK）逐字符切。 */
+/** Keep Latin words/numbers and whitespace as tokens; split everything else (including CJK) per character. */
 function wordTokens(text: string): string[] {
   return text.match(/[A-Za-z0-9_]+|\s+|./gu) || []
 }
@@ -486,8 +487,8 @@ function mergeWordSegments(segments: DiffWordSegment[]): DiffWordSegment[] {
 }
 
 /**
- * 一行删、一行增的词级差异：公共前缀/后缀保留，中间段标记 changed。
- * 相似度 = 公共字符 / 较长行字符；<0.5 视为重写，返回 null。
+ * Word-level diff for one removed/added line pair: keep common prefix/suffix, mark middle as changed.
+ * Similarity = common chars / longer line length; <0.5 is treated as a rewrite and returns null.
  */
 export function wordDiffPair(oldText: string, newText: string): DiffWordPair | null {
   const oldTokens = wordTokens(oldText)
@@ -534,8 +535,8 @@ export function wordDiffPair(oldText: string, newText: string): DiffWordPair | n
 }
 
 /**
- * 给一个 hunk 的全部行建立词级片段表（以 DiffLine 对象为键）。
- * 只在相邻 remove-run / add-run 内配对，配对顺序按行序。
+ * Build a word-level segment map for every line in a hunk (keyed by DiffLine object).
+ * Pairs strictly within adjacent remove-run / add-run blocks in line order.
  */
 export function buildHunkWordDiffs(lines: readonly DiffLine[]): Map<DiffLine, DiffWordSegment[]> {
   const map = new Map<DiffLine, DiffWordSegment[]>()
@@ -551,7 +552,7 @@ export function buildHunkWordDiffs(lines: readonly DiffLine[]): Map<DiffLine, Di
     while (cursor < lines.length && lines[cursor].kind === "remove") removes.push(lines[cursor++])
     while (cursor < lines.length && lines[cursor].kind === "add") adds.push(lines[cursor++])
     if (!removes.length && !adds.length) {
-      // 少见的“先增后删”块：仍按行序配对，不产生悬空高亮。
+      // Rare add-before-remove block: still pair in line order without dangling highlights.
       while (cursor < lines.length && lines[cursor].kind === "add") adds.push(lines[cursor++])
       while (cursor < lines.length && lines[cursor].kind === "remove") removes.push(lines[cursor++])
     }

@@ -1,24 +1,24 @@
 /**
- * 平板档（视口 768–1023）桌面外壳的侧栏浮层。
+ * Tablet-tier (viewport 768-1023px) sidebar overlay drawer for the desktop shell.
  *
- * 这个宽度下侧栏默认收成 56 窄栏，展开时盖在正文上，点外面 / Esc / 打开会话后收回。
- * 浮层开关只是界面上的临时状态：不进偏好、不持久化；桌面档（≥ 1024）的展开 / 收起偏好
- * （prefs.sidebarCollapsed）在平板档上不读也不写，回到桌面宽度时仍按用户自己的选择。
+ * At this width the sidebar collapses to a 56px rail and expands over the content, closing on outside click / Esc / opening a session.
+ * Drawer open state is transient UI state (not persisted in prefs); the desktop (>= 1024px) collapsed pref
+ * (prefs.sidebarCollapsed) is neither read nor written on tablet, preserving the user's choice when returning to desktop width.
  *
- * 桌面外壳（DesktopApp）按平板档摆时 active = true。「切换侧栏」的所有入口（侧栏按钮、⌘B、
- * 命令面板、设置里改过的快捷键）都经 toggleSidebarOrDrawer 分流，所以只在这里判断一次。
+ * active = true while DesktopApp is in tablet tier. Every "toggle sidebar" entry point (button, Cmd+B,
+ * command palette, customized shortcut) routes through toggleSidebarOrDrawer so the check happens in one place.
  */
 import { useSyncExternalStore } from "react"
 import { bpOf } from "../../shell/breakpoints.ts"
 
 export interface SidebarDrawerState {
-  /** 桌面外壳正按平板档摆（侧栏 = 窄栏 + 浮层） */
+  /** Desktop shell is currently in tablet tier (rail + overlay drawer) */
   active: boolean
-  /** 浮层开着 */
+  /** Overlay drawer is open */
   open: boolean
 }
 
-/** 容器拿到的浮层控制：只在平板档传；不传 = 桌面档，侧栏按偏好展开 / 收起 */
+/** Drawer control passed to containers: only provided on tablet; omitted on desktop where sidebar follows prefs */
 export interface SidebarDrawerControl {
   open: boolean
   toggle: () => void
@@ -46,22 +46,22 @@ export function sidebarDrawerState(): SidebarDrawerState {
   return state
 }
 
-/** 平板档：视口宽 768–1023（断点 sm）。 */
+/** Tablet tier: viewport width 768-1023px (breakpoint sm). */
 export function isTabletWidth(width: number): boolean {
   return bpOf(width) === "sm"
 }
 
-/** 桌面外壳进 / 出平板档；离开时浮层一并收起。 */
+/** Enter / leave tablet tier; closes the overlay drawer on exit. */
 export function setSidebarDrawerActive(active: boolean): void {
   commit({ active, open: active && state.open })
 }
 
-/** 开 / 关浮层；不在平板档时什么都不做。 */
+/** Open / close overlay drawer; no-op outside tablet tier. */
 export function setSidebarDrawerOpen(open: boolean): void {
   if (state.active) commit({ active: true, open })
 }
 
-/** 「切换侧栏」：平板档开关浮层，其余宽度交给桌面偏好（toggleDesktop）。 */
+/** Toggle sidebar: toggles overlay drawer on tablet, otherwise delegates to desktop pref toggleDesktop. */
 export function toggleSidebarOrDrawer(toggleDesktop: () => void): void {
   if (state.active) commit({ active: true, open: !state.open })
   else toggleDesktop()

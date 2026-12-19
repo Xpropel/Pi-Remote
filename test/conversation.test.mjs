@@ -1,8 +1,8 @@
-// 第 4 章对话内容 P0：组模型 / 时间分隔 / 工具展示态 / 内容组件源码门禁。
-// 纯 Node 测试；transcript.ts 不依赖 React / DOM，可直接 import（同 streaming-markdown.test.mjs）。
-// P7 B2c（决定 17、13）：旧对话部件（chat/parts、style/faces、conversation/*.tsx、components/ui 的 markdown / code-block、conversation.css、皮肤 CSS）删了，
-// 只读它们源码 / CSS 的用例删掉（75% 气泡、圆角 18、时间分隔线、ToolCard 34px 等是设计改动）；混合用例只去掉读旧文件的断言。
-// transcript / diffModel / attachmentModel / messageActionsModel / remoteImage 的行为用例照旧。新部件的对图在 L1 / L2，灯箱交互在 ui-interact。
+// Chapter 4 conversation content P0: group model / time dividers / tool display states / content component source checks.
+// Pure Node tests; transcript.ts has no React / DOM dependency and can be imported directly (same as streaming-markdown.test.mjs).
+// P7 B2c (decisions 17, 13): legacy conversation components (chat/parts, style/faces, conversation/*.tsx, components/ui markdown/code-block, conversation.css, skin CSS) were removed,
+// so tests that only read their source / CSS were removed (75% bubble, 18px radius, time divider line, ToolCard 34px, etc. are design changes); mixed tests only dropped assertions on legacy files.
+// Behavioral tests for transcript / diffModel / attachmentModel / messageActionsModel / remoteImage remain unchanged. Visual checks for new components live in L1 / L2, lightbox interaction in ui-interact.
 import test from "node:test"
 import assert from "node:assert/strict"
 import { readFileSync } from "node:fs"
@@ -72,7 +72,7 @@ import {
 } from "../ui/src/conversation/toolDisplay.ts"
 
 const source = (path) => readFileSync(new URL(path, import.meta.url), "utf8")
-/** 源码门禁只看代码，注释里提到“不做删除/引用”不算违规。 */
+/** Source checks inspect code only; comments mentioning "no delete/ref" do not count as violations. */
 const codeOf = (text) => text.replace(/\/\*[\s\S]*?\*\//g, "").replace(/^\s*\/\/.*$/gm, "")
 const user = (text, timestamp) => ({ kind: "user", key: `u-${text}`, text, images: [], timestamp })
 const assistant = (text, timestamp, extra = {}) => ({
@@ -92,59 +92,59 @@ const tool = (overrides = {}) => ({
   ...overrides,
 })
 
-test("组模型：同角色连续合并；角色切换、summary 独立成组", () => {
+test("group model: merges consecutive same-role items; role changes and summary form standalone groups", () => {
   const groups = groupItems([
-    user("一", 1),
-    user("二", 2),
-    assistant("答", 3),
-    { kind: "summary", key: "s1", title: "已重连", text: "" },
-    { kind: "bash", key: "b1", command: "ls", output: "a", label: "完成" },
-    assistant("再答", 4),
+    user("one", 1),
+    user("two", 2),
+    assistant("answer", 3),
+    { kind: "summary", key: "s1", title: "Reconnected", text: "" },
+    { kind: "bash", key: "b1", command: "ls", output: "a", label: "Done" },
+    assistant("follow-up", 4),
   ])
   assert.deepEqual(groups.map((group) => group.role), ["user", "assistant", "system", "assistant"])
   assert.deepEqual(groups.map((group) => group.items.length), [2, 1, 1, 2])
-  assert.deepEqual(groups[0].items.map((item) => item.text), ["一", "二"])
-  assert.equal(groups[3].items[0].kind, "bash", "bash 和相邻 assistant 同组")
+  assert.deepEqual(groups[0].items.map((item) => item.text), ["one", "two"])
+  assert.equal(groups[3].items[0].kind, "bash", "bash shares a group with adjacent assistant")
 })
 
-test("组模型：assistant 组的时间范围取组内首/末 timestamp；缺失不补", () => {
-  const groups = groupItems([user("问", 1000), assistant("答", 2000), assistant("补充", 5000)])
+test("group model: assistant group time span uses first/last timestamp; missing stays undefined", () => {
+  const groups = groupItems([user("ask", 1000), assistant("answer", 2000), assistant("extra", 5000)])
   assert.equal(groupStartAt(groups[0]), 1000)
   assert.equal(groupEndAt(groups[0]), 1000)
   assert.equal(groupStartAt(groups[1]), 2000)
   assert.equal(groupEndAt(groups[1]), 5000)
-  const bare = groupItems([{ kind: "user", key: "u", text: "无时间", images: [] }])
+  const bare = groupItems([{ kind: "user", key: "u", text: "no timestamp", images: [] }])
   assert.equal(groupStartAt(bare[0]), undefined)
   assert.equal(groupEndAt(bare[0]), undefined)
 })
 
-test("时间分隔：无 next 不画；首组 resume；30 分钟/跨日判定", () => {
+test("time divider: omits without next; first group is resume; 30-minute / cross-day checks", () => {
   const base = new Date(2026, 9, 22, 9, 0, 0).getTime()
   assert.equal(dividerFor(undefined, undefined), null)
   assert.equal(dividerFor(base, undefined), null)
   assert.equal(dividerFor(undefined, base), "resume")
   assert.equal(dividerFor(base, base + DIVIDER_GAP_MS - 1), null)
   assert.equal(dividerFor(base, base + DIVIDER_GAP_MS), "time")
-  assert.equal(dividerFor(base, new Date(2026, 9, 23, 9, 0, 0).getTime()), "day", "跨日优先")
+  assert.equal(dividerFor(base, new Date(2026, 9, 23, 9, 0, 0).getTime()), "day", "cross-day takes priority")
   assert.equal(dividerFor(new Date(2026, 9, 22, 23, 50, 0).getTime(), new Date(2026, 9, 23, 0, 5, 0).getTime()), "day")
 })
 
-test("时间分隔文案：今天/昨天/同年/跨年，只显示时间点", () => {
+test("time divider copy: Today / Yesterday / same-year / cross-year, showing only timestamps", () => {
   const now = new Date(2026, 9, 22, 15, 30, 0).getTime()
-  assert.equal(formatDivider(new Date(2026, 9, 22, 9, 5, 0).getTime(), now), "今天 09:05")
-  assert.equal(formatDivider(new Date(2026, 9, 21, 18, 0, 0).getTime(), now), "昨天 18:00")
-  assert.equal(formatDivider(new Date(2026, 2, 3, 8, 7, 0).getTime(), now), "3月3日 08:07")
-  assert.equal(formatDivider(new Date(2025, 11, 31, 23, 59, 0).getTime(), now), "2025年12月31日 23:59")
-  assert.doesNotMatch(formatDivider(new Date(2026, 9, 22, 9, 5, 0).getTime(), now), /分钟|小时|前/)
+  assert.equal(formatDivider(new Date(2026, 9, 22, 9, 5, 0).getTime(), now), "Today 09:05")
+  assert.equal(formatDivider(new Date(2026, 9, 21, 18, 0, 0).getTime(), now), "Yesterday 18:00")
+  assert.equal(formatDivider(new Date(2026, 2, 3, 8, 7, 0).getTime(), now), "3/3 08:07")
+  assert.equal(formatDivider(new Date(2025, 11, 31, 23, 59, 0).getTime(), now), "2025-12-31 23:59")
+  assert.doesNotMatch(formatDivider(new Date(2026, 9, 22, 9, 5, 0).getTime(), now), /minutes?|hours?|ago/)
 })
 
-test("快照写入消息 timestamp，定稿后仍保留；TimeDivider 有真实数据可用", () => {
+test("snapshot preserves message timestamp after finalization; TimeDivider has real data", () => {
   const stamp = new Date(2026, 9, 22, 9, 0, 0).getTime()
   const state = reduceTranscript(emptyTranscript(), {
     type: "snapshot",
     messages: [
-      { role: "user", content: "你好", timestamp: stamp },
-      { role: "assistant", content: [{ type: "text", text: "在" }], timestamp: stamp + 1000 },
+      { role: "user", content: "hello", timestamp: stamp },
+      { role: "assistant", content: [{ type: "text", text: "here" }], timestamp: stamp + 1000 },
     ],
   })
   assert.equal(state.items[0].timestamp, stamp)
@@ -153,13 +153,13 @@ test("快照写入消息 timestamp，定稿后仍保留；TimeDivider 有真实�
   assert.equal(dividerFor(undefined, groupStartAt(groups[0])), "resume")
 })
 
-test("助手 start/end 与用时：只读 message.timestamp + durationMs，缺失不补，usage 行才显示 m:ss", () => {
+test("assistant start/end and duration: reads message.timestamp + durationMs only, omits missing, formats as m:ss", () => {
   const stamp = new Date(2026, 9, 22, 9, 0, 0).getTime()
   const state = reduceTranscript(emptyTranscript(), {
     type: "snapshot",
     messages: [
-      { role: "user", content: "你好", timestamp: stamp },
-      { role: "assistant", content: [{ type: "text", text: "在" }], timestamp: stamp + 250, durationMs: 5_300 },
+      { role: "user", content: "hello", timestamp: stamp },
+      { role: "assistant", content: [{ type: "text", text: "here" }], timestamp: stamp + 250, durationMs: 5_300 },
     ],
   })
   const item = state.items[1]
@@ -168,19 +168,19 @@ test("助手 start/end 与用时：只读 message.timestamp + durationMs，缺�
   assert.equal(item.endedAt, stamp + 250 + 5_300)
   assert.equal(item.durationMs, 5_300)
   assert.equal(item.timestamp, stamp + 250)
-  assert.equal(formatElapsed(item.durationMs), "0:05", "usage 与工具耗时统一 m:ss")
+  assert.equal(formatElapsed(item.durationMs), "0:05", "usage and tool elapsed times share m:ss format")
   assert.equal(formatElapsed(1_000), "0:01")
-  assert.equal(formatElapsed(999), "0:01", "不足 1s 进到 0:01，不出现 0:00")
+  assert.equal(formatElapsed(999), "0:01", "sub-second durations round up to 0:01 instead of 0:00")
   assert.equal(formatElapsed(65_000), "1:05")
   assert.equal(formatElapsed(0), "0:00")
   assert.equal(formatElapsed(-1), "0:00")
   assert.equal(formatElapsed(Number.NaN), "0:00")
-  assert.equal(durationOf("5300"), undefined, "字符串耗时不算真实字段")
+  assert.equal(durationOf("5300"), undefined, "string duration is not a real numeric field")
 
-  // 历史消息 / 旧 relay 没有 durationMs：start 仍有，end 与用时都不补。
+  // Historical messages / older relays without durationMs keep start while leaving end and durationMs undefined.
   const legacy = reduceTranscript(emptyTranscript(), {
     type: "snapshot",
-    messages: [{ role: "assistant", content: [{ type: "text", text: "旧消息" }], timestamp: stamp }],
+    messages: [{ role: "assistant", content: [{ type: "text", text: "legacy message" }], timestamp: stamp }],
   })
   const oldItem = legacy.items[0]
   assert.equal(oldItem.startedAt, stamp)
@@ -189,36 +189,36 @@ test("助手 start/end 与用时：只读 message.timestamp + durationMs，缺�
 
 })
 
-test("工具展示态 8 态：既有 4 态行为不变，queued/审批/拒绝/取消只在数据出现时映射", () => {
-  // 既有 4 态：行为必须与收口前完全一致。
+test("tool display states (8 states): existing 4 unchanged; queued/waiting_approval/denied/cancelled map only when present", () => {
+  // Existing 4 states must match pre-consolidation behavior exactly.
   assert.equal(toolDisplayState(tool()), "preparing")
-  assert.equal(toolDisplayState(tool({ argsText: '{"command":' })), "preparing", "参数还在流式到达：准备中")
+  assert.equal(toolDisplayState(tool({ argsText: '{"command":' })), "preparing", "args still streaming: preparing")
   assert.equal(toolDisplayState(tool({ state: "input-available", input: { command: "ls" } })), "running")
   assert.equal(toolDisplayState(tool({ state: "output-available", outputText: "ok" })), "succeeded")
   assert.equal(toolDisplayState(tool({ state: "output-error", errorText: "bad" })), "failed")
-  assert.equal(toolDisplayState(tool({ state: "input-available" })), "running", "没 input 的 input-available 仍是运行中")
+  assert.equal(toolDisplayState(tool({ state: "input-available" })), "running", "input-available without input is still running")
 
-  // 未来数据态：一一映射到同名展示态，不从空字段推断。
+  // Future data states map 1:1 to display states without inferring from empty fields.
   assert.equal(toolDisplayState(tool({ state: "queued" })), "queued")
   assert.equal(toolDisplayState(tool({ state: "waiting_approval", input: { command: "rm -rf" } })), "waiting_approval")
-  assert.equal(toolDisplayState(tool({ state: "denied", errorText: "用户拒绝" })), "denied")
+  assert.equal(toolDisplayState(tool({ state: "denied", errorText: "User denied" })), "denied")
   assert.equal(toolDisplayState(tool({ state: "cancelled" })), "cancelled")
-  assert.equal(toolDisplayState(tool({ state: "unknown-future" })), "preparing", "未知态仍按无参数降级")
+  assert.equal(toolDisplayState(tool({ state: "unknown-future" })), "preparing", "unknown state falls back to preparing")
 
 
 })
 
-test("思考/正文的 live 只属于活动尾部，历史 thinking 不跟着后续流式常亮", () => {
-  const thinking = { kind: "thinking", text: "想" }
-  const text = { kind: "text", text: "答" }
+test("thinking/text live flag only applies to active tail; earlier thinking does not stay lit during later streaming", () => {
+  const thinking = { kind: "thinking", text: "think" }
+  const text = { kind: "text", text: "answer" }
   const toolBlock = tool({ id: "t", state: "output-available", outputText: "ok" })
   assert.equal(isLiveThinking([thinking], 0, true), true)
-  assert.equal(isLiveThinking([thinking, text], 0, true), false, "后面有正文：思考已结束")
-  assert.equal(isLiveThinking([thinking, toolBlock], 0, true), false, "后面有工具：思考已结束")
+  assert.equal(isLiveThinking([thinking, text], 0, true), false, "followed by text: thinking finished")
+  assert.equal(isLiveThinking([thinking, toolBlock], 0, true), false, "followed by tool: thinking finished")
   assert.equal(isLiveThinking([text, thinking], 1, false), false)
   assert.equal(isLiveText([text], 0, true), true)
   assert.equal(isLiveText([text, toolBlock], 0, true), false)
-  assert.equal(isLiveText([text, { kind: "text", text: "  " }], 0, true), true, "尾部空白文本不抢 live")
+  assert.equal(isLiveText([text, { kind: "text", text: "  " }], 0, true), true, "trailing whitespace text does not steal live")
 })
 
 
@@ -231,7 +231,7 @@ test("思考/正文的 live 只属于活动尾部，历史 thinking 不跟着后
 
 
 // ---------------------------------------------------------------------------
-// 第 4 章 P2：DiffView / AttachmentGrid / MessageActions
+// Chapter 4 P2: DiffView / AttachmentGrid / MessageActions
 // ---------------------------------------------------------------------------
 
 const MULTI_FILE_DIFF = `diff --git a/src/app.ts b/src/app.ts
@@ -269,15 +269,15 @@ index 5555555..6666666 100644
 Binary files a/assets/logo.png and b/assets/logo.png differ
 `
 
-test("Diff 解析：多文件、新增/删除/重命名/二进制、双行号与增删统计", () => {
+test("Diff parsing: multi-file, added/deleted/renamed/binary, dual line numbers, and add/delete counts", () => {
   const diff = parseUnifiedDiff(MULTI_FILE_DIFF)
-  assert.ok(diff, "完整 unified diff 应能解析")
+  assert.ok(diff, "complete unified diff should parse")
   assert.equal(diff.files.length, 5)
   assert.deepEqual(diff.files.map((file) => file.status), ["modified", "added", "deleted", "renamed", "binary"])
   assert.equal(diff.files[0].oldPath, "src/app.ts")
   assert.equal(diff.files[0].newPath, "src/app.ts")
-  assert.equal(diff.files[1].oldPath, null, "新建文件旧侧为 /dev/null")
-  assert.equal(diff.files[2].newPath, null, "删除文件新侧为 /dev/null")
+  assert.equal(diff.files[1].oldPath, null, "added file has /dev/null old path")
+  assert.equal(diff.files[2].newPath, null, "deleted file has /dev/null new path")
   assert.equal(diff.files[3].oldPath, "src/before.ts")
   assert.equal(diff.files[3].newPath, "src/after.ts")
   assert.equal(diff.files[3].hunks.length, 0)
@@ -303,23 +303,23 @@ test("Diff 解析：多文件、新增/删除/重命名/二进制、双行号与
   assert.equal(diffFileLabel(diff.files[3]), "src/after.ts")
 })
 
-test("Diff 解析失败：普通代码/解释文字/行数不符/空 diff 一律返回 null，不猜", () => {
+test("Diff parse failures: plain code, prose, mismatched line counts, and empty diff all return null without guessing", () => {
   assert.equal(parseUnifiedDiff("const value = 1\nconsole.log(value)\n"), null)
-  assert.equal(parseUnifiedDiff("Applied changes:\ndiff --git a/a.ts b/a.ts\n"), null, "前置解释文字不吞掉当 diff")
+  assert.equal(parseUnifiedDiff("Applied changes:\ndiff --git a/a.ts b/a.ts\n"), null, "leading prose is not swallowed as a diff")
   assert.equal(
     parseUnifiedDiff("diff --git a/a.ts b/a.ts\n--- a/a.ts\n+++ b/a.ts\n@@ -1,3 +1,3 @@\n only one\n"),
     null,
-    "hunk 行数与声明不符时降级",
+    "degrades when hunk line count does not match header",
   )
-  assert.equal(parseUnifiedDiff("diff --git a/a.ts b/a.ts\nindex 1..2\n"), null, "没有任何变更事实")
-  assert.equal(parseUnifiedDiff("@@ -1 +1 @@\n-x\n+y\n"), null, "没有文件头")
+  assert.equal(parseUnifiedDiff("diff --git a/a.ts b/a.ts\nindex 1..2\n"), null, "no actual change facts")
+  assert.equal(parseUnifiedDiff("@@ -1 +1 @@\n-x\n+y\n"), null, "missing file header")
   assert.equal(parseUnifiedDiff(""), null)
   assert.equal(isUnifiedDiff("plain code"), false)
   assert.equal(isUnifiedDiff(MULTI_FILE_DIFF), true)
   assert.equal(isDiffCandidate("const value = 1"), false)
   assert.equal(isDiffCandidate("\n\ndiff --git a/a b/a"), true)
   assert.equal(isDiffCandidate("--- a/a"), true)
-  assert.ok(parseUnifiedDiff(MULTI_FILE_DIFF.replace(/\n/g, "\r\n")), "CRLF diff 也可解析")
+  assert.ok(parseUnifiedDiff(MULTI_FILE_DIFF.replace(/\n/g, "\r\n")), "CRLF diff parses too")
 
   const noNewline = [
     "diff --git a/src/a.ts b/src/a.ts",
@@ -336,7 +336,7 @@ test("Diff 解析失败：普通代码/解释文字/行数不符/空 diff 一律
   assert.equal(parsed.files[0].hunks[0].lines.length, 2)
 })
 
-test("Diff 上下文折叠：超过 2×context 的连续 context 变成可展开 gap", () => {
+test("Diff context folding: runs longer than 2x context become expandable gaps", () => {
   const lines = []
   for (let index = 1; index <= 12; index += 1) {
     lines.push({ kind: "context", text: `ctx-${index}`, oldLine: index, newLine: index })
@@ -349,12 +349,12 @@ test("Diff 上下文折叠：超过 2×context 的连续 context 变成可展开
   const gaps = rows.filter((row) => row.kind === "gap")
   assert.equal(gaps.length, 2)
   assert.deepEqual(gaps.map((gap) => gap.count), [6, 6])
-  assert.equal(gaps.reduce((total, gap) => total + gap.hidden.length, 0), 12, "隐藏的上下文可在原地展开")
+  assert.equal(gaps.reduce((total, gap) => total + gap.hidden.length, 0), 12, "hidden context can expand in place")
   assert.equal(rows.filter((row) => row.kind === "line").length, 13)
-  assert.equal(foldHunkLines(lines, 7).filter((row) => row.kind === "gap").length, 0, "上下文阈值变大则全部显示")
+  assert.equal(foldHunkLines(lines, 7).filter((row) => row.kind === "gap").length, 0, "larger context shows everything")
 })
 
-test("Diff 文件头：路径中间省略、默认折叠阈值、删除文件默认收起", () => {
+test("Diff file header: middle path ellipsis, default fold threshold, and deleted files collapsed by default", () => {
   assert.equal(ellipsizeDiffPath("src/app.ts"), "src/app.ts")
   assert.equal(ellipsizeDiffPath("src/features/chat/components/App.tsx"), "src/…/components/App.tsx")
   const deleted = { oldPath: "src/old.ts", newPath: null, binary: false, hunks: [], additions: 0, deletions: 3 }
@@ -363,11 +363,11 @@ test("Diff 文件头：路径中间省略、默认折叠阈值、删除文件默
   assert.equal(diffFileFoldsByDefault(huge, 0, 1), true)
   const small = { oldPath: "src/a.ts", newPath: "src/a.ts", binary: false, hunks: [], additions: 3, deletions: 1 }
   assert.equal(diffFileFoldsByDefault(small, 0, 1), false)
-  assert.equal(diffFileFoldsByDefault(small, 5, 6), true, "第 6 个文件起默认折叠")
-  assert.equal(diffFileFoldsByDefault({ ...small, binary: true }, 0, 1), false, "二进制文件头不折叠")
+  assert.equal(diffFileFoldsByDefault(small, 5, 6), true, "6th file onward folds by default")
+  assert.equal(diffFileFoldsByDefault({ ...small, binary: true }, 0, 1), false, "binary file header does not fold")
 })
 
-test("附件布局：1 张单图 / 2–4 两列 / 5+ 首图跨列；占位文案与 GIF 有数据来源", () => {
+test("attachment layout: 1 single / 2-4 two-column / 5+ hero span; placeholder copy and GIF detection", () => {
   assert.equal(attachmentLayout(1), "single")
   assert.equal(attachmentLayout(2), "grid")
   assert.equal(attachmentLayout(4), "grid")
@@ -384,43 +384,43 @@ test("附件布局：1 张单图 / 2–4 两列 / 5+ 首图跨列；占位文案
   assert.equal(entries[1].gif, true)
   assert.equal(isGifMime("IMAGE/GIF"), true)
   assert.equal(entries[2].kind, "omitted")
-  assert.match(entries[2].note, /图片过大未传输（1\.2 MB），请在本机查看/)
+  assert.match(entries[2].note, /Image too large; not transferred \(1\.2 MB\), please check on the local device/)
   assert.equal(entries[3].kind, "omitted")
-  assert.equal(entries[3].note, "图片未传输")
-  assert.equal(imageNote(huge), "图片过大未传输（1.2 MB），请在本机查看")
+  assert.equal(entries[3].note, "Image not transferred")
+  assert.equal(imageNote(huge), "Image too large; not transferred (1.2 MB), please check on the local device")
   assert.equal(attachmentsAreOnlyNotes(entries), false)
-  assert.equal(attachmentsAreOnlyNotes([{ kind: "omitted", key: "a", note: "图片未传输", mimeType: "image/png" }]), true)
-  assert.equal(lightboxImages(entries).length, 2, "占位条目不能进 Lightbox 翻页")
+  assert.equal(attachmentsAreOnlyNotes([{ kind: "omitted", key: "a", note: "Image not transferred", mimeType: "image/png" }]), true)
+  assert.equal(lightboxImages(entries).length, 2, "placeholder entries cannot enter Lightbox paging")
 })
 
-test("按需补拉：entryId+blockIndex 原样发 get_image；成功替换 data URL，失败/压缩给可读说明", async () => {
+test("on-demand fetch: forwards entryId+blockIndex to get_image; replaces data URL on success, explains failure/compression", async () => {
   const ref = { entryId: "e1", blockIndex: 2 }
   assert.deepEqual(remoteImageCommandArgs(ref), { entryId: "e1", blockIndex: 2 })
-  assert.deepEqual(remoteImageRef({ entryId: " e1 ", blockIndex: "2" }), ref, "空白 entryId 与数字字符串按后端口径归一")
+  assert.deepEqual(remoteImageRef({ entryId: " e1 ", blockIndex: "2" }), ref, "trims entryId and coerces numeric string")
 
   const seen = []
   const ready = await loadRemoteImage(ref, async (lookup) => {
     seen.push(remoteImageCommandArgs(lookup))
     return { entryId: "e1", blockIndex: 2, mimeType: "image/png", bytes: 3, data: "QUJD", compressed: false }
   })
-  assert.deepEqual(seen, [{ entryId: "e1", blockIndex: 2 }], "只发 entryId/blockIndex，不夹带其他字段")
+  assert.deepEqual(seen, [{ entryId: "e1", blockIndex: 2 }], "sends only entryId/blockIndex with no extra fields")
   assert.equal(ready.phase, "ready")
-  assert.equal(ready.src, "data:image/png;base64,QUJD", "成功后替换成真正的原图 data URL")
+  assert.equal(ready.src, "data:image/png;base64,QUJD", "replaces with real original image data URL on success")
   assert.equal(ready.mimeType, "image/png")
 
-  const tooLarge = Object.assign(new Error("结果过大"), { code: "payload_too_large" })
+  const tooLarge = Object.assign(new Error("Result too large"), { code: "payload_too_large" })
   const failed = await loadRemoteImage(ref, async () => {
     throw tooLarge
   })
   assert.equal(failed.phase, "error")
-  assert.match(failed.error, /单帧上限/)
-  assert.equal(failed.src, undefined, "失败时不生成假图")
+  assert.match(failed.error, /single-frame limit/)
+  assert.equal(failed.src, undefined, "does not synthesize a fake image on failure")
 
   const missing = await loadRemoteImage(ref, async () => {
     throw Object.assign(new Error("not found"), { code: "not_found" })
   })
   assert.equal(missing.phase, "error")
-  assert.match(missing.error, /找不到这张原图/)
+  assert.match(missing.error, /original image can't be found/)
 
   const compressed = await loadRemoteImage(ref, async () => ({
     entryId: "e1",
@@ -433,17 +433,17 @@ test("按需补拉：entryId+blockIndex 原样发 get_image；成功替换 data 
     compressed: true,
   }))
   assert.equal(compressed.phase, "compressed")
-  assert.equal(compressed.src, undefined, "compressed 占位绝不拼 data URL")
-  assert.match(compressed.error, /超过网页端单帧上限/)
+  assert.equal(compressed.src, undefined, "compressed placeholder never builds a data URL")
+  assert.match(compressed.error, /exceeds the web client's single-frame limit/)
   assert.match(compressed.error, /8\.6 MB/)
-  assert.equal(imagePayloadState({ compressed: true, mimeType: "image/png", data: "QUJD" }).src, undefined, "标了 compressed 就不伪造原图")
+  assert.equal(imagePayloadState({ compressed: true, mimeType: "image/png", data: "QUJD" }).src, undefined, "never fakes original when marked compressed")
   assert.equal(imagePayloadState({ omitted: true, mimeType: "image/png", data: "" }).phase, "error")
-  assert.match(imageLoadErrorText(Object.assign(new Error("x"), { code: "unknown_command" })), /更新扩展/)
+  assert.match(imageLoadErrorText(Object.assign(new Error("x"), { code: "unknown_command" })), /update the extension/)
   const offline = await loadRemoteImage(ref, null)
-  assert.match(offline.error, /还没有连上会话/)
+  assert.match(offline.error, /Not connected to a session yet/)
 })
 
-test("按需补拉只在定位完整时给动作：无 entryId/坏 blockIndex 仍是不可点的本机占位", () => {
+test("on-demand fetch offers actions only when locator is complete; missing entryId/bad blockIndex stay static placeholders", () => {
   const omitted = { data: "", mimeType: "image/png", omitted: true, bytes: 1_258_291 }
   assert.equal(remoteImageRef(omitted), null)
   assert.equal(remoteImageRef({ ...omitted, entryId: "e1" }), null)
@@ -455,18 +455,18 @@ test("按需补拉只在定位完整时给动作：无 entryId/坏 blockIndex �
   assert.equal(staticEntry.kind, "omitted")
   assert.equal(staticEntry.remote, undefined)
   assert.equal(staticEntry.shotIndex, undefined)
-  assert.equal(staticEntry.note, "图片过大未传输（1.2 MB），请在本机查看")
-  assert.equal(attachmentsAreOnlyNotes([staticEntry]), true, "无定位时整组保持 readonly 占位")
+  assert.equal(staticEntry.note, "Image too large; not transferred (1.2 MB), please check on the local device")
+  assert.equal(attachmentsAreOnlyNotes([staticEntry]), true, "group stays readonly placeholder without locator")
 
   const loadable = attachmentEntries([{ ...omitted, entryId: "e1", blockIndex: 2 }])
   assert.equal(loadable[0].kind, "omitted")
   assert.deepEqual(loadable[0].remote, { entryId: "e1", blockIndex: 2 })
-  assert.equal(loadable[0].shotIndex, 0, "可补拉占位进 Lightbox 翻页表")
-  assert.equal(loadable[0].note, "图片过大未传输（1.2 MB）", "有补拉动作时不再显示“请在本机查看”")
+  assert.equal(loadable[0].shotIndex, 0, "fetchable placeholder joins Lightbox paging")
+  assert.equal(loadable[0].note, "Image too large; not transferred (1.2 MB)", "omits 'check on local device' when fetch action is available")
   assert.equal(attachmentsAreOnlyNotes(loadable), false)
   assert.equal(lightboxImages(loadable).length, 1)
   assert.deepEqual(lightboxImages(loadable)[0].remote, { entryId: "e1", blockIndex: 2 })
-  assert.equal(lightboxImages(loadable)[0].src, "", "Lightbox 打开前没有原图数据")
+  assert.equal(lightboxImages(loadable)[0].src, "", "no original data before Lightbox opens")
   assert.match(compressedImageText(1_258_291), /1\.2 MB/)
 
   const mixed = attachmentEntries([
@@ -477,53 +477,53 @@ test("按需补拉只在定位完整时给动作：无 entryId/坏 blockIndex �
   assert.equal(mixed[0].shotIndex, 0)
   assert.equal(mixed[1].shotIndex, 1)
   assert.equal(mixed[2].shotIndex, undefined)
-  assert.equal(lightboxImages(mixed).length, 2, "只有真实图和可定位占位进查看器")
+  assert.equal(lightboxImages(mixed).length, 2, "only real images and fetchable placeholders enter viewer")
 })
 
-test("按需补拉源码：占位命令 get_image、Lightbox 加载/错误/压缩态、移动端与不预取", () => {
+test("on-demand fetch source: get_image command wiring, Lightbox states, and exported helpers", () => {
   const relay = source("../ui/src/relay/useRelay.ts")
   const remote = source("../ui/src/conversation/remoteImage.ts")
 
   assert.match(relay, /const getImage = useCallback/)
   assert.match(relay, /runCommand\("get_image", \{ entryId: id, blockIndex \}\)/)
   assert.match(relay, /setRemoteImageLoader/)
-  assert.match(relay, /Number\.isInteger\(blockIndex\)/, "前端也拒绝坏 blockIndex")
+  assert.match(relay, /Number\.isInteger\(blockIndex\)/, "client also rejects invalid blockIndex")
   assert.match(relay, /\n\s+getImage,/)
   assert.match(remote, /export function remoteImageRef/)
   assert.match(remote, /export async function loadRemoteImage/)
   assert.match(remote, /export function compressedImageText/)
 })
 
-test("操作行文案：助手复制 Markdown/纯文本，用户复制原文；动作白名单不伪造命令", () => {
+test("action bar copy: assistant copies Markdown/plain text, user copies raw text; action allowlist never fakes commands", () => {
   const blocks = [
-    { kind: "thinking", text: "内部推理" },
-    { kind: "text", text: "## 标题" },
-    { kind: "tool", text: "工具输出" },
-    { kind: "text", text: "正文 **重点** 与 [文档](https://example.com)" },
+    { kind: "thinking", text: "internal reasoning" },
+    { kind: "text", text: "## Heading" },
+    { kind: "tool", text: "tool output" },
+    { kind: "text", text: "Body **bold** and [Docs](https://example.com)" },
   ]
-  assert.equal(assistantMarkdown(blocks), "## 标题\n\n正文 **重点** 与 [文档](https://example.com)")
-  assert.equal(markdownToPlainText("## 标题\n\n正文 **重点** 与 [文档](https://example.com)"), "标题\n\n正文 重点 与 文档 (https://example.com)")
-  assert.deepEqual(messageCopyValues("user", "  原样  "), { markdown: "  原样  ", plain: "  原样  " })
+  assert.equal(assistantMarkdown(blocks), "## Heading\n\nBody **bold** and [Docs](https://example.com)")
+  assert.equal(markdownToPlainText("## Heading\n\nBody **bold** and [Docs](https://example.com)"), "Heading\n\nBody bold and Docs (https://example.com)")
+  assert.deepEqual(messageCopyValues("user", "  raw text  "), { markdown: "  raw text  ", plain: "  raw text  " })
   assert.deepEqual(messageCopyValues("assistant", blocks), {
-    markdown: "## 标题\n\n正文 **重点** 与 [文档](https://example.com)",
-    plain: "标题\n\n正文 重点 与 文档 (https://example.com)",
+    markdown: "## Heading\n\nBody **bold** and [Docs](https://example.com)",
+    plain: "Heading\n\nBody bold and Docs (https://example.com)",
   })
 
-  assert.deepEqual(messageActionKinds({ kind: "assistant", live: true }), [], "流式中不出操作行")
+  assert.deepEqual(messageActionKinds({ kind: "assistant", live: true }), [], "no action bar while streaming")
   assert.deepEqual(messageActionKinds({ kind: "assistant", hasPlainDifference: true }), ["copy", "copy-plain"])
   assert.deepEqual(messageActionKinds({ kind: "user" }), ["copy"])
   assert.deepEqual(messageActionKinds({ kind: "user", failed: true, canRetry: true }), ["copy", "retry"])
-  assert.deepEqual(messageActionKinds({ kind: "user", failed: true, canRetry: false }), ["copy"], "不能重试时不放禁用假动作")
+  assert.deepEqual(messageActionKinds({ kind: "user", failed: true, canRetry: false }), ["copy"], "no disabled fake retry button")
   assert.deepEqual(messageActionKinds({ kind: "assistant", hasImages: true }), ["copy", "open-image"])
-  assert.deepEqual(messageActionKinds({ kind: "assistant", hasContent: false }), [], "空回复不画复制按钮")
-  assert.deepEqual(messageActionKinds({ kind: "user", hasContent: false }), [], "纯图片用户消息没有可复制正文")
+  assert.deepEqual(messageActionKinds({ kind: "assistant", hasContent: false }), [], "no copy button on empty reply")
+  assert.deepEqual(messageActionKinds({ kind: "user", hasContent: false }), [], "image-only user message has no copyable text")
   assert.deepEqual(
     messageActionKinds({ kind: "user", failed: true, canRetry: true, hasContent: false }),
     ["retry"],
-    "空正文的失败消息仍保留重试",
+    "failed empty-body message still allows retry",
   )
   for (const action of messageActionKinds({ kind: "assistant", hasPlainDifference: true, failed: true, canRetry: true, hasImages: true })) {
-    assert.equal(["copy", "copy-plain", "retry", "open-image"].includes(action), true, `${action} 必须有真实能力`)
+    assert.equal(["copy", "copy-plain", "retry", "open-image"].includes(action), true, `${action} must be a real capability`)
   }
 })
 
@@ -532,10 +532,10 @@ test("操作行文案：助手复制 Markdown/纯文本，用户复制原文；�
 
 
 // ---------------------------------------------------------------------------
-// 第 2/3 章 V2：工具展示模型、输出折叠、词级 diff
+// Chapter 2/3 V2: tool display model, output folding, word-level diff
 // ---------------------------------------------------------------------------
 
-test("工具文法：动词 + 对象、路径/命令/搜索/URL 摘要，未知工具退回真名", () => {
+test("tool grammar: verb + object, path/command/search/URL summaries, unknown tool falls back to raw name", () => {
   assert.equal(toolKind("read_file"), "read")
   assert.equal(toolKind("write_file"), "write")
   assert.equal(toolKind("apply_patch"), "edit")
@@ -546,20 +546,20 @@ test("工具文法：动词 + 对象、路径/命令/搜索/URL 摘要，未知�
 
   assert.deepEqual(
     toolHeadline({ name: "bash", input: { command: "npm  run\n  test" } }, "running"),
-    { verb: "运行", object: "npm run", fallback: false, muted: false },
-    "命令取首行、空白折叠",
+    { verb: "Run", object: "npm run", fallback: false, muted: false },
+    "command uses first line with collapsed whitespace",
   )
   assert.deepEqual(
     toolHeadline({ name: "read", input: { path: "ui/src/components/ui/faces.tsx" } }, "succeeded"),
-    { verb: "读取", object: "ui/src/…/faces.tsx", fallback: false, muted: false },
+    { verb: "Read", object: "ui/src/…/faces.tsx", fallback: false, muted: false },
   )
-  assert.equal(pathSummary("src/relay/store.ts"), "src/relay/store.ts", "三段以内不省略")
+  assert.equal(pathSummary("src/relay/store.ts"), "src/relay/store.ts", "up to three segments stay untruncated")
   assert.equal(directorySummary("deploy"), "deploy/")
   assert.equal(urlSummary("https://example.com/docs/start"), "example.com/docs")
   assert.deepEqual(
     toolHeadline({ name: "bash", argsText: '{"command":' }, "preparing"),
-    { verb: null, object: "准备参数…", fallback: false, muted: true },
-    "半截 JSON 不当摘要",
+    { verb: null, object: "Preparing parameters…", fallback: false, muted: true },
+    "partial JSON is never used as summary",
   )
   assert.deepEqual(
     toolHeadline({ name: "mcp__calendar__list" }, "running"),
@@ -567,28 +567,28 @@ test("工具文法：动词 + 对象、路径/命令/搜索/URL 摘要，未知�
   )
 })
 
-test("结果摘要：退出码/stderr 只在有数据时出现，空输出/搜索/读写各按真实字段", () => {
+test("result digest: exit code/stderr only when present; empty output/search/read use real fields", () => {
   const base = { name: "bash", outputText: "a\nb\nc" }
-  assert.equal(toolResultDigest({ ...base, exitCode: 0 }, "succeeded"), "3 行 · 5 B")
-  assert.equal(toolResultDigest({ ...base, exitCode: 1 }, "succeeded"), "退出 1 · 3 行 · 5 B")
-  assert.equal(toolResultDigest({ ...base, exitCode: 0, stderr: "warn" }, "succeeded"), "退出 0 · 3 行 · 5 B")
-  assert.equal(toolResultDigest({ name: "bash", outputText: "" }, "succeeded"), "无输出")
+  assert.equal(toolResultDigest({ ...base, exitCode: 0 }, "succeeded"), "3 lines · 5 B")
+  assert.equal(toolResultDigest({ ...base, exitCode: 1 }, "succeeded"), "Exited 1 · 3 lines · 5 B")
+  assert.equal(toolResultDigest({ ...base, exitCode: 0, stderr: "warn" }, "succeeded"), "Exited 0 · 3 lines · 5 B")
+  assert.equal(toolResultDigest({ name: "bash", outputText: "" }, "succeeded"), "No output")
   assert.equal(toolResultDigest({ name: "bash", outputText: "" }, "running"), null)
-  assert.equal(toolResultDigest({ name: "bash", outputText: "bad", exitCode: 2 }, "failed"), "退出 2 · 1 行")
-  assert.equal(toolResultDigest({ name: "read", outputText: "x\ny" }, "succeeded"), "2 行")
+  assert.equal(toolResultDigest({ name: "bash", outputText: "bad", exitCode: 2 }, "failed"), "Exited 2 · 1 lines")
+  assert.equal(toolResultDigest({ name: "read", outputText: "x\ny" }, "succeeded"), "2 lines")
   assert.equal(toolResultDigest({ name: "edit", outputText: "" }, "succeeded", { additions: 12, deletions: 3 }), "+12 −3")
   assert.equal(
     toolResultDigest(
       { name: "grep", outputText: "src/a.ts:3: hit\nsrc/a.ts:8: hit\nsrc/b.ts:1: x" },
       "succeeded",
     ),
-    "3 处 · 2 个文件",
+    "3 locations · 2 files",
   )
   assert.deepEqual(searchHitsOf("src/a.ts:3: hit\nsrc/b.ts:1: x"), { hits: 2, files: 2 })
   assert.equal(searchHitsOf("no structured matches"), null)
 })
 
-test("输出区：>10 行 / >6000 字符折叠，stderr 行级标记，语言从路径来", () => {
+test("output area: folds at >10 lines / >6000 chars, line-level stderr marks, language inferred from path", () => {
   assert.deepEqual(outputLines("a\n\nb\n"), ["a", "", "b"])
   assert.equal(outputNeedsFold(Array.from({ length: 10 }, (_, i) => `L${i}`).join("\n")), false)
   assert.equal(outputNeedsFold(Array.from({ length: 11 }, (_, i) => `L${i}`).join("\n")), true)
@@ -611,7 +611,7 @@ test("输出区：>10 行 / >6000 字符折叠，stderr 行级标记，语言从
   assert.equal(formatTokenCount(0), "")
 })
 
-test("词级 diff：公共前后缀保留、相似度 <0.5 不配对、粘性槽源码", () => {
+test("word-level diff: keeps shared prefix/suffix, skips pairs below 0.5 similarity", () => {
   const pair = wordDiffPair("const total = 1", "const total = 2")
   assert.ok(pair)
   assert.equal(pair.old.map((segment) => segment.text).join(""), "const total = 1")
@@ -624,7 +624,7 @@ test("词级 diff：公共前后缀保留、相似度 <0.5 不配对、粘性槽
     pair.new.filter((segment) => segment.changed).map((segment) => segment.text),
     ["2"],
   )
-  assert.equal(wordDiffPair("aaaa", "bbbb"), null, "整行重写不做悬空词高亮")
+  assert.equal(wordDiffPair("aaaa", "bbbb"), null, "full-line rewrite skips dangling word highlights")
 
   const diff = parseUnifiedDiff(MULTI_FILE_DIFF)
   assert.ok(diff)
@@ -633,7 +633,7 @@ test("词级 diff：公共前后缀保留、相似度 <0.5 不配对、粘性槽
   const added = diff.files[0].hunks[0].lines.find((line) => line.kind === "add")
   assert.ok(map.get(added)?.some((segment) => segment.changed))
   for (const contextLine of diff.files[0].hunks[0].lines.filter((line) => line.kind === "context")) {
-    assert.equal(map.has(contextLine), false, "上下文行没有词高亮")
+    assert.equal(map.has(contextLine), false, "context lines have no word highlights")
   }
 
 })
@@ -641,7 +641,7 @@ test("词级 diff：公共前后缀保留、相似度 <0.5 不配对、粘性槽
 
 
 
-test("工具结果展示字段：只透出真实 exitCode/stderr，缺失不猜", () => {
+test("tool result display fields: surfaces only real exitCode/stderr without guessing", () => {
   const state = reduceTranscript(emptyTranscript(), {
     type: "snapshot",
     messages: [

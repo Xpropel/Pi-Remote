@@ -17,29 +17,30 @@ import {
 import { piUsageEmptySnapshot } from "./validate"
 import { useUsageActivity as useUsageActivityState, type UsageActivityRelayLike } from "./useUsage"
 import { USAGE_MODELS_MAX, type UsageDay, type UsageSnapshotV1 } from "./types"
+import { t, tpl } from "../../i18n/index.ts"
 
 /**
- * P10「使用活动」共享页面组件（契约 `usage.activity.v1`）。
+ * P10 "Usage activity" shared page component (contract `usage.activity.v1`).
  *
- * 数据：`useUsageActivity({deviceId})`（本文件内置 mock provider；arch 接入 relay `usage_get/snapshot` 后替换实现，
- * 组件/UI 不变）。快照经 `validateUsageSnapshot` 校验（无正文/路径/金额等敏感键）。
- * 视觉：深玻璃底盘 / 骨架由宿主提供 / 衬线数字 / 紫色数据 / 陶土橙仅今天环+峰值，
- * 样式自包含在 usage.css（`.pi-usage-root` + `--pu-*`，不依赖宿主变量）；深色定稿 + 浅色派生自动跟随
- * `<html data-pi-theme>`，也可 `theme` prop 强制。六段结构：页头切换 ×2 → 汇总卡×4 → 主图（热力/周柱/累计）→
- * 明细 + 模型分布 → 口径小字；空态/少数据/420 窄屏均覆盖。
+ * Data: `useUsageActivity({deviceId})` (mock fallback replaced by relay `usage_get/snapshot` with unchanged UI).
+ * Snapshots pass `validateUsageSnapshot` (no body/path/cost fields).
+ * Visuals: dark glass / host skeleton / serif numerals / violet data / terracotta only for today ring + peak;
+ * self-contained styles in usage.css (`.pi-usage-root` + `--pu-*`, independent of host tokens); tracks
+ * `<html data-pi-theme>` or forced `theme` prop. Six sections: 2 header switches -> 4 KPI cards -> main chart (heat/weekly/cumulative) ->
+ * details + model share -> footnote; covers empty / sparse / 420px narrow layouts.
  */
 export type UsageMetric = "tokens" | "messages" | "sessions"
 export type UsageViewMode = "daily" | "weekly" | "cumulative"
 
-const METRIC_LABEL: Record<UsageMetric, string> = { tokens: "Token", messages: "消息", sessions: "会话" }
-const VIEW_LABEL: Record<UsageViewMode, string> = { daily: "每天", weekly: "每周", cumulative: "累计总量" }
-const WEEKDAY_LABEL = ["周日", "周一", "周二", "周三", "周四", "周五", "周六"]
+const METRIC_LABEL: Record<UsageMetric, string> = { tokens: "Token", messages: t("Message"), sessions: t("Sessions") }
+const VIEW_LABEL: Record<UsageViewMode, string> = { daily: t("Daily"), weekly: t("Weekly"), cumulative: t("Total") }
+const WEEKDAY_LABEL = [t("Sunday"), t("Monday"), t("Tuesday"), t("Wednesday"), t("Thursday"), t("Friday"), t("Saturday")]
 
-/** 中文日期：10月22日 · 周四（tooltip/明细/峰值统一） */
+/** Formatted day label: M/D · weekday (shared by tooltip / details / peak) */
 function formatDayHuman(dayKey: string): string {
   const [, m, d] = dayKey.split("-").map(Number)
   const weekday = WEEKDAY_LABEL[weekdayOfDayKey(dayKey)]
-  return `${m}月${d}日 · ${weekday}`
+  return tpl`${m}/${d} · ${weekday}`
 }
 
 function metricOf(day: UsageDay, metric: UsageMetric): number {
@@ -57,52 +58,52 @@ function useDomTheme(): "light" | "dark" {
   return theme
 }
 
-/** dev 对图展示覆盖（只影响文本展示，不影响数据计算/无障碍朗读；生产挂载不传） */
+/** Dev screenshot display overrides (text only, never affects math or a11y; omitted in prod) */
 export interface UsageDisplayOverrides {
-  /** 例 "↑38%"；替换环比文案 */
+  /** e.g. "↑38%"; replaces delta label */
   tokenDeltaText?: string
-  /** 例 "18.9M" */
+  /** e.g. "18.9M" */
   yearTokensText?: string
-  /** 例 "67%" */
+  /** e.g. "67%" */
   monthShareText?: string
-  /** 例 "214K" */
+  /** e.g. "214K" */
   peakTokensText?: string
 }
 
 export interface UsageActivityPageProps {
   deviceId?: string
-  /** 真实 relay（设置页传入；有 getUsage 走真实数据，无则诚实降级） */
+  /** Live relay (passed by Settings; fetches real data via getUsage or degrades honestly) */
   relay?: UsageActivityRelayLike | null
-  /** 强制主题（截图/静态构建用）；默认跟随 <html data-pi-theme> */
+  /** Force theme (screenshots/static builds); defaults to <html data-pi-theme> */
   theme?: "light" | "dark"
   className?: string
-  /** 覆盖数据源（dev 预览/测试注入 mock 快照；生产不传） */
+  /** Override data source (dev preview / tests inject mock snapshot; omitted in prod) */
   snapshot?: UsageSnapshotV1
   /**
-   * dev/对图专用展示覆盖（design fixture A/B 组）：**只影响文本展示**，不影响数据计算与无障碍朗读。
-   * 生产挂载（Cursor 设置页）绝不传；devPreview 仅在 ?fixture= 时映射 designTargets。
+   * Display-only overrides for dev/screenshot fixtures (groups A/B): **text only**, never affects math or screen readers.
+   * Never passed in production (Cursor Settings); devPreview maps designTargets only when ?fixture= is set.
    */
   displayOverrides?: UsageDisplayOverrides
-  /** dev 三态预览（gallery/截图用；生产挂载不传）：强制 loading / error / unavailable */
+  /** Dev state preview (gallery/screenshots; omitted in prod): forces loading / error / unavailable */
   previewState?: "loading" | "error" | "unavailable"
-  /** dev 降级 reason 覆盖（配合 previewState=unavailable/error；生产不传） */
+  /** Dev degradation reason override (paired with previewState=unavailable/error; omitted in prod) */
   previewReason?: "no_data" | "device_offline" | "unsupported" | "timeout" | "stale"
 }
 
-/** spec v1.3 §7.6：reason → 降级文案（逐字）；invalid = UI 侧校验失败（不是「还没有活动」） */
+/** spec v1.3 §7.6: reason -> degradation copy; invalid = UI-side validation failure (not "no activity yet") */
 const REASON_COPY: Record<string, { title: string; body: string }> = {
   unsupported: {
-    title: "使用活动数据不可用",
-    body: "当前 pi 扩展 / relay 版本不支持使用活动数据（usage.activity.v1），升级后即可查看。",
+    title: t("Usage activity data unavailable"),
+    body: t("The current pi extension / relay version does not support usage activity (usage.activity.v1). Upgrade to view it."),
   },
-  no_data: { title: "还没有使用活动", body: "开始和 pi 对话后，这里会出现你的使用活动。" },
-  device_offline: { title: "设备离线，暂无可展示数据", body: "设备当前不在线，且没有可用缓存；连接恢复后会自动更新。" },
-  timeout: { title: "读取超时", body: "读取本机使用数据超时，可稍后重试。" },
-  stale: { title: "数据可能不是最新", body: "展示的是 relay 缓存数据，设备恢复连接后会自动更新。" },
-  invalid: { title: "使用活动数据读取失败", body: "设备上报的聚合数据没有通过校验，已拒绝展示；可重试或等设备重新生成快照。" },
+  no_data: { title: t("No usage activity yet"), body: t("Your usage activity will appear here once you start chatting with pi.") },
+  device_offline: { title: t("Device offline; no data to display"), body: t("The device is currently offline, and no cached data is available. It will update automatically when the connection is restored.") },
+  timeout: { title: t("Read timed out"), body: t("Timed out reading local usage data. Please try again later.") },
+  stale: { title: t("Data may not be up to date"), body: t("Showing relay cached data. It will update automatically when the device reconnects.") },
+  invalid: { title: t("Failed to read usage activity data"), body: t("The aggregated data reported by the device failed validation and has been rejected; retry or wait for the device to generate a new snapshot.") },
 }
 
-/** 降级卡里的错误摘要：只留一行短句，技术细节/正文绝不展示。 */
+/** Error summary inside degradation card: single short line only; never expose technical dumps or session body. */
 const ERROR_SUMMARY_MAX = 160
 function errorSummaryOf(error: string | null): string | null {
   if (!error) return null
@@ -114,7 +115,7 @@ function errorSummaryOf(error: string | null): string | null {
 export function UsageActivityPage({ deviceId, relay, theme: forcedTheme, className, snapshot: provided, displayOverrides, previewState, previewReason }: UsageActivityPageProps) {
   const domTheme = useDomTheme()
   const theme = forcedTheme ?? domTheme
-  // 真实链路（arch `useUsageActivity(relay,{deviceId})`）；dev 预览/测试用显式 snapshot 覆盖
+  // Live pipeline (arch `useUsageActivity(relay,{deviceId})`); overridden by explicit snapshot in dev/tests
   const real = useUsageActivityState(relay ?? null, { deviceId })
   const hasSnapshot = !!provided || !!real.snapshot
   const forcedLoading = previewState === "loading"
@@ -128,24 +129,24 @@ export function UsageActivityPage({ deviceId, relay, theme: forcedTheme, classNa
   const days = snapshot.days
   const empty = hasSnapshot && days.length === 0
   const short = !empty && days.length < 30
-  // 「今天」由快照派生（生成时间 + 设备时区偏移），不拿查看端浏览器时区冒充设备时区（UI·usage 中-1）
+  // Derive "today" from snapshot (generatedAt + device tz offset) instead of viewer browser timezone (UI usage M-1)
   const todayKey = usageTodayDayKey(snapshot)
-  // 低危 23：覆盖范围/快照时间/截断下限必须页面可见，别把「只扫到一部分」的数字当全集。
+  // Low-23: keep coverage / snapshot time / truncation visible so partial scans are never presented as complete totals.
   const coverageText = usageCoverageText(snapshot)
   const errorSummary = errorSummaryOf(real.error)
-  // 近 30 天 = 本地自然日 today-29..today（不能用记录切片：真实数据有缺日会错窗）
+  // Last 30 days = local calendar days today-29..today (not record slice, which shifts on missing days)
   const prevStart = addDaysToDayKey(todayKey, -59)
   const prevEnd = addDaysToDayKey(todayKey, -30)
   const prev30 = days.filter((day) => day.date >= prevStart && day.date <= prevEnd)
-  // 卡片/明细直接消费契约 summary（extension 已按近 30 天窗口聚合；UI 不用稀疏 days 重算）
+  // Cards/details consume contract summary directly (extension aggregates the 30-day window; never recompute from sparse days)
   const totals = snapshot.summary.totals
   const prevTotals = prev30.reduce((acc, day) => ({ tokens: acc.tokens + day.tokens.total, messages: acc.messages + day.messages.user, sessions: acc.sessions + day.sessions }), { tokens: 0, messages: 0, sessions: 0 })
   const heat = useMemo(() => heatmapScaleOf(days.map((day) => metricOf(day, metric))), [days, metric])
   const cells = useMemo(() => {
     if (days.length === 0) return [] as (UsageDay | null)[]
-    // spec §3.3：52 周 × 7 行，行=周日→周六；end=今天，start=今天所在周的周日往回 51 周的周日；
-    // 今天所在周之后的格不渲染数据（占位透明）。
-    const currentSunday = addDaysToDayKey(todayKey, -weekdayOfDayKey(todayKey)) // 0=周日
+    // spec §3.3: 52 weeks x 7 rows (Sun -> Sat); end=today, start=Sunday 51 weeks before today's week;
+    // cells after today render empty/transparent.
+    const currentSunday = addDaysToDayKey(todayKey, -weekdayOfDayKey(todayKey)) // 0=Sun
     const start = addDaysToDayKey(currentSunday, -51 * 7)
     const map = new Map(days.map((day) => [day.date, day]))
     return dayKeyRange(start, addDaysToDayKey(start, 363)).map((date) => (date <= todayKey ? map.get(date) ?? null : null))
@@ -165,7 +166,7 @@ export function UsageActivityPage({ deviceId, relay, theme: forcedTheme, classNa
       }
       const month = first.date.slice(0, 7)
       if (month !== lastMonth) {
-        result.push({ key: first.date, label: `${Number(first.date.slice(5, 7))}月` })
+        result.push({ key: first.date, label: tpl`Month ${Number(first.date.slice(5, 7))}` })
         lastMonth = month
       } else result.push({ key: `w-${result.length}`, label: "" })
     }
@@ -182,15 +183,15 @@ export function UsageActivityPage({ deviceId, relay, theme: forcedTheme, classNa
   useEffect(() => {
     const el = heatScrollRef.current
     if (!el || view !== "daily") return
-    // 窄屏初始滚到最近端（今天/密集区）
+    // On narrow screens, scroll initially to the most recent edge (today / dense area)
     el.scrollLeft = el.scrollWidth
   }, [view, cells.length])
   const modelRows = snapshot.summary.models.slice(0, 4)
   const otherTokens = snapshot.summary.models.slice(4).reduce((n, row) => n + row.tokens, 0)
   const modelSum = snapshot.summary.models.reduce((n, row) => n + row.tokens, 0)
   const weekBuckets = useMemo(() => {
-    // 周一为一周起点：以今天所在周的周一为锚，向前取 14 个完整/进行中的周
-    const todayWeekday = weekdayOfDayKey(todayKey) // 0=周日
+    // Weeks start on Monday: anchor at Monday of today's week and walk back 14 complete/in-progress weeks
+    const todayWeekday = weekdayOfDayKey(todayKey) // 0=Sun
     const mondayOffset = (todayWeekday + 6) % 7
     const currentMonday = addDaysToDayKey(todayKey, -mondayOffset)
     const byDay = new Map(days.map((day) => [day.date, day]))
@@ -217,7 +218,7 @@ export function UsageActivityPage({ deviceId, relay, theme: forcedTheme, classNa
     const line = points.map((value, index) => `${index === 0 ? "M" : "L"}${(index * step).toFixed(2)},${(40 - (value / max) * 36).toFixed(2)}`).join(" ")
     return { line, area: `${line} L100,40 L0,40 Z`, total: sum, start: days[0]?.date ?? null }
   }, [days, metric])
-  // 累计视图解读：本月新增 vs 此前月份
+  // Cumulative insight: this month's additions vs. previous months
   const monthlyTotals = new Map<string, number>()
   for (const day of days) monthlyTotals.set(day.date.slice(0, 7), (monthlyTotals.get(day.date.slice(0, 7)) ?? 0) + metricOf(day, metric))
   const currentMonthKey = todayKey.slice(0, 7)
@@ -225,20 +226,20 @@ export function UsageActivityPage({ deviceId, relay, theme: forcedTheme, classNa
   const prevMonths = [...monthlyTotals.entries()].filter(([month]) => month < currentMonthKey).map(([, value]) => value)
   const prevMonthsSum = prevMonths.reduce((n, value) => n + value, 0)
   const prevMonthsAvg = prevMonths.length ? prevMonthsSum / prevMonths.length : 0
-  const monthLabel = `${Number(currentMonthKey.slice(5, 7))} 月`
+  const monthLabel = tpl`Month ${Number(currentMonthKey.slice(5, 7))}`
   const cumulativeInsight =
     days.length === 0
       ? ""
       : currentMonthValue === 0
-        ? `${monthLabel}还没有新增${METRIC_LABEL[metric]}`
+        ? t("No new {1} for {0} yet", [monthLabel, METRIC_LABEL[metric]])
         : prevMonths.length === 0
-          ? `本月新增 ${formatTokenCount(currentMonthValue)} ${METRIC_LABEL[metric]}`
+          ? tpl`${formatTokenCount(currentMonthValue)} new ${METRIC_LABEL[metric]} this month`
           : currentMonthValue > prevMonthsSum
-            ? `本月新增 ${formatTokenCount(currentMonthValue)} ${METRIC_LABEL[metric]}，超过此前 ${prevMonths.length} 个月总和`
-            : `本月新增 ${formatTokenCount(currentMonthValue)} ${METRIC_LABEL[metric]}，约为此前 ${prevMonths.length} 个月平均的 ${formatPercent(prevMonthsAvg ? currentMonthValue / prevMonthsAvg : 0)}`
+            ? tpl`${formatTokenCount(currentMonthValue)} new ${METRIC_LABEL[metric]} this month, more than the previous ${prevMonths.length} months combined`
+            : t("{0} new {1} this month, about {3} times the average of the previous {2} months", [formatTokenCount(currentMonthValue), METRIC_LABEL[metric], prevMonths.length, formatPercent(prevMonthsAvg ? currentMonthValue / prevMonthsAvg : 0)])
   const delta = (current: number, previous: number) => {
     const info = usageDeltaOf(current, previous)
-    return short || empty ? "数据积累中" : info.show ? `${info.text} 较前 30 天` : "数据积累中"
+    return short || empty ? t("Accumulating data") : info.show ? tpl`${info.text} vs. previous 30 days` : t("Accumulating data")
   }
   const mostActive = snapshot.summary.peaks.messages
   const tokenPeak = snapshot.summary.peaks.tokens
@@ -268,10 +269,10 @@ export function UsageActivityPage({ deviceId, relay, theme: forcedTheme, classNa
     return dayKeyRange(addDaysToDayKey(todayKey, -13), todayKey).map((k) => byDay.get(k)?.messages.user ?? 0)
   }, [days, todayKey])
   const summaryCards = [
-    { label: "近 30 天 Token 总量", value: tokenMain.value, unit: tokenMain.unit, sub: overrides.tokenDeltaText ?? delta(totals.tokens, prevTotals.tokens), spark: recent14Tokens },
-    { label: "发送消息数", value: formatCount(totals.messagesUser), unit: "条", sub: delta(totals.messagesUser, prevTotals.messages), spark: recent14Messages },
-    { label: "活跃天数", value: String(totals.activeDays), unit: "/ 30 天", sub: short || empty ? `数据积累中 · 已记录 ${days.length} 天` : `占近 30 天的 ${formatPercent((totals.activeDays || 0) / 30)}`, spark: null },
-    { label: "最长连续使用", value: String(snapshot.summary.streaks.longest), unit: "天", sub: `当前已连续 ${snapshot.summary.streaks.current} 天`, spark: null },
+    { label: t("Total Tokens in the Last 30 Days"), value: tokenMain.value, unit: tokenMain.unit, sub: overrides.tokenDeltaText ?? delta(totals.tokens, prevTotals.tokens), spark: recent14Tokens },
+    { label: t("Messages sent"), value: formatCount(totals.messagesUser), unit: t("items"), sub: delta(totals.messagesUser, prevTotals.messages), spark: recent14Messages },
+    { label: t("Active days"), value: String(totals.activeDays), unit: t("/ 30 days"), sub: short || empty ? tpl`Building data · ${days.length} days recorded` : tpl`${formatPercent((totals.activeDays || 0) / 30)} of the last 30 days`, spark: null },
+    { label: t("Longest streak"), value: String(snapshot.summary.streaks.longest), unit: t("days"), sub: tpl`Currently on a ${snapshot.summary.streaks.current}-day streak`, spark: null },
   ]
   if (loading || degradation) {
     const showRetry = !loading && (reason === "timeout" || reason === "invalid" || previewState === "error")
@@ -282,18 +283,18 @@ export function UsageActivityPage({ deviceId, relay, theme: forcedTheme, classNa
         <span hidden data-pi-usage-surface="P10-USAGE-14" />
         {stale ? (
         <p className="pi-usage-stale" role="status">
-          {reason === "device_offline" ? "设备离线，展示上次缓存" : "数据可能不是最新（relay 缓存）"}
+          {reason === "device_offline" ? t("Device offline; showing last cached data") : t("Data may not be up to date (relay cache)")}
         </p>
       ) : null}
       <section className="pi-usage-head" data-pi-usage-surface="P10-USAGE-01">
           <div>
-            <h2 className="pi-usage-title">使用活动</h2>
-            <p className="pi-usage-subtitle">按设备本地时区自然日统计；Token 为 API 处理量口径</p>
+            <h2 className="pi-usage-title">{t("Usage activity")}</h2>
+            <p className="pi-usage-subtitle">{t("Counted by calendar day in the device’s local time zone; tokens represent API processing volume")}</p>
           </div>
         </section>
         <section className="pi-usage-card pi-usage-main" aria-live="polite" data-pi-usage-surface="P10-USAGE-13">
-          <h3 className="pi-usage-card-title">{loading ? "正在读取本机使用数据…" : degradation?.title}</h3>
-          <p className="pi-usage-empty-line">{loading ? "正在从设备读取聚合后的使用活动（不会显示演示数据）。" : degradation?.body}</p>
+          <h3 className="pi-usage-card-title">{loading ? t("Reading local usage data…") : degradation?.title}</h3>
+          <p className="pi-usage-empty-line">{loading ? t("Reading aggregated usage activity from the device (no demo data shown).") : degradation?.body}</p>
           {loading ? <PiSkeleton kind="kpi-grid" count={4} className="mt-4" /> : null}
           {!loading && reason === "invalid" && errorSummary ? (
             <p className="pi-usage-error" role="status" data-pi-usage-error>
@@ -302,11 +303,9 @@ export function UsageActivityPage({ deviceId, relay, theme: forcedTheme, classNa
           ) : null}
           {!loading && (reason === "unsupported" || reason === "timeout" || reason === "invalid" || previewState === "error" || previewState === "unavailable") ? (
             <p className="pi-usage-footnote">
-              <span>数据口径见项目文档（未随本仓库提供）</span>
+              <span>{t("See project documentation for data definitions (not included in this repository)")}</span>
               {showRetry ? (
-                <button type="button" className="pi-usage-retry" onClick={real.refresh}>
-                  重试
-                </button>
+                <button type="button" className="pi-usage-retry" onClick={real.refresh}>{t("Retry")}</button>
               ) : null}
             </p>
           ) : null}
@@ -321,21 +320,20 @@ export function UsageActivityPage({ deviceId, relay, theme: forcedTheme, classNa
       {short ? <span hidden data-pi-usage-surface="P10-USAGE-10" /> : null}
       {stale ? (
         <p className="pi-usage-stale" role="status">
-          {reason === "device_offline" ? "设备离线，展示上次缓存" : "数据可能不是最新（relay 缓存）"}
+          {reason === "device_offline" ? t("Device offline; showing last cached data") : t("Data may not be up to date (relay cache)")}
         </p>
       ) : null}
       <section className="pi-usage-head" data-pi-usage-surface="P10-USAGE-01">
         <div>
-          <h2 className="pi-usage-title">使用活动</h2>
-          <p className="pi-usage-subtitle">
-            按设备本地时区自然日统计；Token 为 API 处理量口径{snapshot.cache.hit ? "（缓存）" : ""}
+          <h2 className="pi-usage-title">{t("Usage activity")}</h2>
+          <p className="pi-usage-subtitle">{t("Counted by calendar day in the device’s local time zone; tokens represent API processing volume")}{snapshot.cache.hit ? t("(cached)") : ""}
           </p>
         </div>
         <div className="pi-usage-switches">
           <div
             className="pi-usage-seg"
             role="radiogroup"
-            aria-label="统计指标"
+            aria-label={t("Metric")}
             onKeyDown={(event) => {
               if (event.key !== "ArrowLeft" && event.key !== "ArrowRight") return
               event.preventDefault()
@@ -363,7 +361,7 @@ export function UsageActivityPage({ deviceId, relay, theme: forcedTheme, classNa
           <div
             className="pi-usage-seg"
             role="radiogroup"
-            aria-label="查看方式"
+            aria-label={t("View")}
             onKeyDown={(event) => {
               if (event.key !== "ArrowLeft" && event.key !== "ArrowRight") return
               event.preventDefault()
@@ -395,7 +393,7 @@ export function UsageActivityPage({ deviceId, relay, theme: forcedTheme, classNa
           {coverageText}
         </p>
       ) : null}
-      <section className="pi-usage-stats" aria-label="近 30 天汇总" data-pi-usage-surface="P10-USAGE-02">
+      <section className="pi-usage-stats" aria-label={t("Last 30 Days Summary")} data-pi-usage-surface="P10-USAGE-02">
         {summaryCards.map((card, cardIdx) => (
           <div
             key={card.label}
@@ -416,10 +414,10 @@ export function UsageActivityPage({ deviceId, relay, theme: forcedTheme, classNa
           </div>
         ))}
       </section>
-      <section className="pi-usage-card pi-usage-main" aria-label={`${METRIC_LABEL[metric]} 活动`}>
+      <section className="pi-usage-card pi-usage-main" aria-label={tpl`${METRIC_LABEL[metric]} activity`}>
         <div className="pi-usage-main-head">
-          <h3 className="pi-usage-card-title">{METRIC_LABEL[metric]} 活动</h3>
-          <span className="pi-usage-hint">{view === "daily" ? "近一年 · 按分位数分档" : view === "weekly" ? "近 14 周" : "有记录起累计"}</span>
+          <h3 className="pi-usage-card-title">{METRIC_LABEL[metric]}{t(" Activity")}</h3>
+          <span className="pi-usage-hint">{view === "daily" ? t("Past year · grouped by percentile") : view === "weekly" ? t("Past 14 weeks") : t("Total since records began")}</span>
         </div>
         {empty ? (
           <div className="pi-usage-empty" data-pi-usage-surface="P10-USAGE-09">
@@ -428,7 +426,7 @@ export function UsageActivityPage({ deviceId, relay, theme: forcedTheme, classNa
                 <span key={i} className="pi-usage-cell" data-level="0" />
               ))}
             </div>
-            <p className="pi-usage-empty-line">开始和 pi 对话后，这里会出现你的使用活动。</p>
+            <p className="pi-usage-empty-line">{t("Your usage activity will appear here once you start chatting with pi.")}</p>
           </div>
         ) : view === "daily" ? (
           <div className="pi-usage-heat" data-pi-usage-surface="P10-USAGE-03">
@@ -436,7 +434,7 @@ export function UsageActivityPage({ deviceId, relay, theme: forcedTheme, classNa
               <div
                 className="pi-usage-heat-grid"
                 role="group"
-                aria-label="每日使用热力图"
+                aria-label={t("Daily Usage Heatmap")}
                 onKeyDown={(event) => {
                   if (event.key !== "ArrowUp" && event.key !== "ArrowDown" && event.key !== "ArrowLeft" && event.key !== "ArrowRight") return
                   const cell = (event.target as HTMLElement).closest(".pi-usage-cell") as HTMLElement | null
@@ -467,7 +465,7 @@ export function UsageActivityPage({ deviceId, relay, theme: forcedTheme, classNa
                           data-date={day?.date}
                           data-today={day?.date === todayKey ? "" : undefined}
                           tabIndex={day && (focusDate ? day.date === focusDate : day.date === todayKey) ? 0 : -1}
-                          aria-label={day ? `${formatDayHuman(day.date)}：${formatTokenCount(day.tokens.total)} Token / ${formatCount(day.messages.user)} 消息 / ${formatCount(day.sessions)} 会话` : "无数据"}
+                          aria-label={day ? tpl`${formatDayHuman(day.date)}: ${formatTokenCount(day.tokens.total)} tokens / ${formatCount(day.messages.user)} messages / ${formatCount(day.sessions)} sessions` : t("No data")}
                           onFocus={(event) => {
                             if (!day) return
                             const rect = event.currentTarget.getBoundingClientRect()
@@ -501,17 +499,16 @@ export function UsageActivityPage({ deviceId, relay, theme: forcedTheme, classNa
                 <div className="pi-usage-tip" data-flip={tip.flip ? "" : undefined} style={{ left: tip.x, top: tip.y }} role="tooltip" data-pi-usage-surface="P10-USAGE-08">
                   <p className="pi-usage-tip-date">{formatDayHuman(tip.day.date)}</p>
                   <p className="pi-usage-tip-values">
-                    {formatTokenCount(tip.day.tokens.total)} Token · {formatCount(tip.day.messages.user)} 消息 · {formatCount(tip.day.sessions)} 会话
-                  </p>
+                    {formatTokenCount(tip.day.tokens.total)} Token · {formatCount(tip.day.messages.user)}{t(" Messages · ")}{formatCount(tip.day.sessions)}{t(" Sessions")}</p>
                 </div>
               ) : null}
             </div>
             <div className="pi-usage-legend">
-              <span>少</span>
+              <span>{t("Less")}</span>
               {[0, 1, 2, 3, 4].map((level) => (
                 <span key={level} className="pi-usage-legend-cell" data-level={level} />
               ))}
-              <span>多</span>
+              <span>{t("Many")}</span>
             </div>
           </div>
         ) : view === "weekly" ? (
@@ -523,49 +520,48 @@ export function UsageActivityPage({ deviceId, relay, theme: forcedTheme, classNa
                 </div>
               ))}
             </div>
-            <p className="pi-usage-chart-note">
-              近 14 周（周一为一周起点）；峰值周 {formatDayHuman(peakWeek.start)} ~ {formatDayHuman(peakWeek.end)}：{formatTokenCount(peakWeek.value)} {METRIC_LABEL[metric]}；本周 {formatDayHuman(latestWeek.start)} 至今：{formatTokenCount(latestWeek.value)}
+            <p className="pi-usage-chart-note">{t("Last 14 weeks (weeks start on Monday); peak week ")}{formatDayHuman(peakWeek.start)} ~ {formatDayHuman(peakWeek.end)}{t(":")}{formatTokenCount(peakWeek.value)} {METRIC_LABEL[metric]}{t("; this week ")}{formatDayHuman(latestWeek.start)}{t(" to date:")}{formatTokenCount(latestWeek.value)}
             </p>
           </div>
         ) : (
           <div className="pi-usage-cum" data-pi-usage-surface="P10-USAGE-05">
-            <svg viewBox="0 0 100 40" preserveAspectRatio="none" className="pi-usage-area" role="img" aria-label="累计总量面积曲线">
+            <svg viewBox="0 0 100 40" preserveAspectRatio="none" className="pi-usage-area" role="img" aria-label={t("Cumulative total area chart")}>
               <path d={cumulative.area} className="pi-usage-area-fill" />
               <path d={cumulative.line} className="pi-usage-area-line" />
             </svg>
             <p className="pi-usage-chart-note">
-              {`从 ${cumulative.start ?? "—"} 起累计到今天的 ${METRIC_LABEL[metric]}总量：${formatTokenCount(cumulative.total)}`}
-              {days.length < 30 ? "（数据积累中）" : ""}
+              {t("Cumulative {1} from {0} to today: {2}", [cumulative.start ?? "—", METRIC_LABEL[metric], formatTokenCount(cumulative.total)])}
+              {days.length < 30 ? t("(accumulating data)") : ""}
             </p>
             <p className="pi-usage-chart-note">{cumulativeInsight}</p>
           </div>
         )}
       </section>
       <div className="pi-usage-detail-grid">
-        <section className="pi-usage-card" aria-label="明细" data-pi-usage-surface="P10-USAGE-06">
-          <h3 className="pi-usage-card-title">明细</h3>
+        <section className="pi-usage-card" aria-label={t("Details")} data-pi-usage-surface="P10-USAGE-06">
+          <h3 className="pi-usage-card-title">{t("Details")}</h3>
           <div className="pi-usage-detail-row">
-            <span>最活跃的一天</span>
+            <span>{t("Most active day")}</span>
             <span>
               {mostActive
-                ? `${formatDayHuman(mostActive.date)} · ${formatCount(mostActive.value)} 条消息 · ${formatCount(days.find((day) => day.date === mostActive.date)?.sessions ?? 0)} 次会话`
+                ? tpl`${formatDayHuman(mostActive.date)} · ${formatCount(mostActive.value)} messages · ${formatCount(days.find((day) => day.date === mostActive.date)?.sessions ?? 0)} sessions`
                 : "—"}
             </span>
           </div>
           <div className="pi-usage-detail-row">
-            <span>单日 Token 峰值</span>
+            <span>{t("Daily token peak")}</span>
             <span className="pi-usage-peak">{overrides.peakTokensText ?? (tokenPeak ? `${formatTokenCount(tokenPeak.value)} · ${formatDayHuman(tokenPeak.date)}` : "—")}</span>
           </div>
           <div className="pi-usage-detail-row">
-            <span>平均每日消息（按活跃日）</span>
-            <span>{avgMessages > 0 ? `${avgMessages.toFixed(1)} 条` : "—"}</span>
+            <span>{t("Average daily messages (on active days)")}</span>
+            <span>{avgMessages > 0 ? tpl`${avgMessages.toFixed(1)} items` : "—"}</span>
           </div>
         </section>
-        <section className="pi-usage-card" aria-label="按模型分布" data-pi-usage-surface="P10-USAGE-07">
-          <h3 className="pi-usage-card-title">按模型分布（近 30 天 Token 占比）</h3>
+        <section className="pi-usage-card" aria-label={t("Breakdown by Model")} data-pi-usage-surface="P10-USAGE-07">
+          <h3 className="pi-usage-card-title">{t("By model (share of tokens in the past 30 days)")}</h3>
           {modelSum > 0 && modelRows.length > 0 ? (
             <div className="pi-usage-segbar" aria-hidden="true">
-              {[...modelRows.map((row) => ({ label: `${row.model}`, tokens: row.tokens })), ...(otherTokens > 0 ? [{ label: "其他", tokens: otherTokens }] : [])].map((row, index) => (
+              {[...modelRows.map((row) => ({ label: `${row.model}`, tokens: row.tokens })), ...(otherTokens > 0 ? [{ label: t("Other"), tokens: otherTokens }] : [])].map((row, index) => (
                 <span
                   key={row.label}
                   className="pi-usage-segbar-seg"
@@ -575,7 +571,7 @@ export function UsageActivityPage({ deviceId, relay, theme: forcedTheme, classNa
               ))}
             </div>
           ) : null}
-          {[...modelRows.map((row) => ({ label: `${row.model}`, tokens: row.tokens })), ...(otherTokens > 0 ? [{ label: "其他", tokens: otherTokens }] : [])].map((row, index) => (
+          {[...modelRows.map((row) => ({ label: `${row.model}`, tokens: row.tokens })), ...(otherTokens > 0 ? [{ label: t("Other"), tokens: otherTokens }] : [])].map((row, index) => (
             <div key={row.label} className="pi-usage-model-row">
               <span className="pi-usage-model-name">{row.label}</span>
               <span className="pi-usage-model-bar">
@@ -584,17 +580,15 @@ export function UsageActivityPage({ deviceId, relay, theme: forcedTheme, classNa
               <span className="pi-usage-model-pct">{formatPercent(modelSum ? row.tokens / modelSum : 0)}</span>
             </div>
           ))}
-          {modelRows.length === 0 ? <p className="pi-usage-empty-line">还没有模型使用数据。</p> : null}
+          {modelRows.length === 0 ? <p className="pi-usage-empty-line">{t("No model usage data yet.")}</p> : null}
         </section>
       </div>
       {showYearLine ? (
         <p className="pi-usage-fixture-stats">
-          {`近一年共使用 ${yearTokensText ?? "—"} Token · 其中 ${Number(todayKey.slice(5, 7))} 月占 ${monthShareText ?? "—"}`}
+          {tpl`Used ${yearTokensText ?? "—"} tokens over the past year · Month ${Number(todayKey.slice(5, 7))} accounts for ${monthShareText ?? "—"}`}
         </p>
       ) : null}
-      <p className="pi-usage-footnote">
-        统计仅在本机聚合；经 relay 传输与缓存的只有每日聚合计数（tokens / 消息 / 会话 / 模型名），不含对话内容；金额不统计。Token 为 API 处理量（每轮会重报上下文）；时间按设备本地时区自然日切分，仅统计现存会话。
-        {real.error && !provided ? (real.snapshot ? "（部分异常数据已跳过）" : "（读取失败，可稍后重试）") : ""}
+      <p className="pi-usage-footnote">{t("Stats are aggregated locally; only daily aggregate counts (tokens / messages / sessions / model names) are transmitted and cached via relay. No conversation content is included; costs are not tracked. Tokens measure API processing volume (context is counted again each turn); dates are based on the device’s local timezone, and only existing sessions are included.")}{real.error && !provided ? (real.snapshot ? t("(Some anomalous data was skipped)") : t("(Read failed; try again later)")) : ""}
       </p>
     </div>
   )

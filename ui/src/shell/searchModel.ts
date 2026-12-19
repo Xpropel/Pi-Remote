@@ -1,12 +1,13 @@
 /**
- * SidebarSearch 的纯逻辑（不依赖 React / DOM）。
+ * Pure logic for SidebarSearch (no React / DOM dependency).
  *
- * 本地匹配面（R4-2 定版）：标题 / 工作目录 / 首条用户消息预览（firstMessage）。
- * 三者都是协议里真实存在的字段（firstMessage 由扩展清单帧透传，见 devices.ts），
- * 匹配它不是拼假预览；协议没有“最后一条消息预览”字段，那个仍然不匹配、不显示。
- * 会话正文不在本地匹配面——正文只在宿主会话文件里，走 search_session_bodies
- * 设备命令在宿主侧搜（见 bodySearchPageOf 一组纯函数），本地不持有正文。
+ * Local match fields (R4-2 finalized): title / cwd / first user message preview (firstMessage).
+ * All three exist in the protocol (firstMessage forwarded by extension list frames, see devices.ts);
+ * no "last message preview" field exists in the protocol, so it is neither matched nor displayed.
+ * Session bodies are not matched locally -- they live only in host session files and are searched
+ * on the host via search_session_bodies (see bodySearchPageOf helpers).
  */
+import { t, tpl } from "../i18n/index.ts"
 export const SEARCH_DEBOUNCE_MS = 120
 
 export type SearchRowLike = {
@@ -19,7 +20,7 @@ function needleOf(query: string): string {
   return query.trim().toLowerCase()
 }
 
-/** 大小写不敏感的子串匹配；中文按原样子串。空查询返回全部行。 */
+/** Case-insensitive substring match (literal for CJK). Empty query returns all rows. */
 export function searchSessions<T extends SearchRowLike>(rows: readonly T[], query: string): T[] {
   const needle = needleOf(query)
   if (!needle) return [...rows]
@@ -31,9 +32,9 @@ export function searchSessions<T extends SearchRowLike>(rows: readonly T[], quer
   )
 }
 
-/* ---------------- 正文搜索（search_session_bodies 回包归一与诚实态） ---------------- */
+/* ---------------- Body search (search_session_bodies normalization and honest states) ---------------- */
 
-/** 搜索词长度口径与 protocol/v4.json limits 的 bodySearchQueryMin/Max 同值（协议是唯一事实源，这里是网页侧镜像）。 */
+/** Query length bounds matching protocol/v4.json limits bodySearchQueryMin/Max (protocol is source of truth; mirrored here). */
 export const BODY_SEARCH_QUERY_MIN = 2
 export const BODY_SEARCH_QUERY_MAX = 100
 
@@ -43,18 +44,18 @@ export type BodySearchSnippet = {
 }
 
 export type BodySearchHit = {
-  /** 会话文件路径（宿主侧，正斜杠口径）——UI 靠它对回本地清单行打开会话 */
+  /** Session file path (host-side, forward slashes) -- used by UI to match local list rows when opening */
   session: string
   id: string
   title: string
   cwd: string
   mtime: number
-  /** 命中条目数（扩展侧按协议上限截断计数） */
+  /** Matched entry count (capped per protocol limit on extension side) */
   matchCount: number
   snippets: BodySearchSnippet[]
 }
 
-/** 按房间并发搜索时没拿到结果的目标（项目目录 + 错误码，relay/bodySearch.ts 合并时记下） */
+/** Targets that returned no result during concurrent per-room search (project cwd + error code, recorded by relay/bodySearch.ts) */
 export type BodySearchUnanswered = {
   cwd: string
   code: string
@@ -63,11 +64,11 @@ export type BodySearchUnanswered = {
 export type BodySearchPage = {
   query: string
   results: BodySearchHit[]
-  /** 没扫完（文件数/字节/deadline/结果上限任一到限）：结果可能不全，必须明示 */
+  /** Scan stopped early (file count / bytes / deadline / result cap): results may be incomplete and must say so */
   truncated: boolean
   scannedFiles: number
   totalFiles: number
-  /** 部分结果：并发搜索里有目标超时或失败（只有合并页才有；单个扩展回包没有这个字段） */
+  /** Partial results: some target timed out or failed in concurrent search (merged pages only; absent on single-extension replies) */
   unanswered?: BodySearchUnanswered[]
 }
 
@@ -75,7 +76,7 @@ function isRecord(v: unknown): v is Record<string, unknown> {
   return !!v && typeof v === "object" && !Array.isArray(v)
 }
 
-/** 扩展回包 → 类型化结果。形状不对的条目丢弃而不是硬撑：宁可少一条，不呈假数据。 */
+/** Extension reply -> typed result. Drops malformed entries rather than guessing: better one fewer row than fake data. */
 export function bodySearchPageOf(data: unknown): BodySearchPage | null {
   if (!isRecord(data) || typeof data.query !== "string" || !Array.isArray(data.results)) return null
   const results: BodySearchHit[] = []
@@ -115,24 +116,24 @@ export function bodySearchPageOf(data: unknown): BodySearchPage | null {
   return page
 }
 
-/** 正文搜索失败的诚实态文案：离线 / 无活动会话 / 超时三态分开说，不混成一句“失败”。 */
+/** Honest failure copy for body search: distinguishes offline / no active session / timeout instead of a generic error. */
 export function bodySearchErrorText(code: string, message: string): string {
-  if (code === "device_offline" || code === "offline" || code === "no_device") return "设备未连接，暂时搜不了正文"
-  if (code === "device_no_active_session") return "这台设备没有在运行的会话，暂时搜不了正文"
-  if (code === "timeout" || code === "result_unknown") return "搜索超时，宿主没有及时回应，请重试"
+  if (code === "device_offline" || code === "offline" || code === "no_device") return t("Device is not connected; cannot search session content right now")
+  if (code === "device_no_active_session") return t("No session is running on this device; cannot search session content right now")
+  if (code === "timeout" || code === "result_unknown") return t("Search timed out. The host did not respond in time. Please try again.")
   // The room is end-to-end encrypted: the relay path holds only
   // ciphertext, so there is nothing to search -- say that, not "old ext".
-  if (code === "encrypted") return "该房间已加密，无法在中转侧搜索"
-  if (code === "unsupported" || code === "unknown_command" || code === "unknown_type") return "这台设备的扩展版本不支持正文搜索"
-  return message || "正文搜索失败，请重试"
+  if (code === "encrypted") return t("This room is encrypted; it can't be searched from the relay")
+  if (code === "unsupported" || code === "unknown_command" || code === "unknown_type") return t("This device's extension version does not support content search")
+  return message || t("Content search failed. Please try again.")
 }
 
-/** 截断诚实态文案：把已扫范围说清，不许只写“结果可能不全”而不给数。 */
+/** Honest truncation copy: includes exact scanned counts rather than vague "may be incomplete". */
 export function bodySearchTruncatedText(page: BodySearchPage): string {
-  return `已扫 ${page.scannedFiles}/${page.totalFiles} 个会话文件，结果可能不全`
+  return tpl`Scanned ${page.scannedFiles}/${page.totalFiles} session files; results may be incomplete`
 }
 
-/** 部分结果的诚实态文案：写明哪个项目没拿到结果、为什么（超时 / 扩展不支持 / 其他失败分开说）；没有就是 null。 */
+/** Honest partial-results copy: lists which projects missed results and why (timeout / unsupported / other); null when complete. */
 export function bodySearchPartialText(page: BodySearchPage): string | null {
   const missing = page.unanswered ?? []
   if (!missing.length) return null
@@ -140,16 +141,16 @@ export function bodySearchPartialText(page: BodySearchPage): string | null {
   for (const item of missing) {
     const reason =
       item.code === "timeout" || item.code === "result_unknown"
-        ? "没有及时回应"
+        ? t("No response in time")
         : item.code === "encrypted"
-          ? "已加密，无法在中转侧搜索"
+          ? t("Encrypted; cannot search on the relay side")
           : item.code === "unsupported" || item.code === "unknown_command" || item.code === "unknown_type"
-            ? "的扩展不支持正文搜索"
-            : "搜索失败"
-    const name = item.cwd.split(/[/\\]/).filter(Boolean).pop() || "一个项目"
+            ? t("does not support content search")
+            : t("Search failed")
+    const name = item.cwd.split(/[/\\]/).filter(Boolean).pop() || t("One project")
     groups.set(reason, [...(groups.get(reason) ?? []), name])
   }
-  return `部分结果：${[...groups].map(([reason, names]) => `${names.join("、")} ${reason}`).join("；")}`
+  return tpl`Partial results: ${[...groups].map(([reason, names]) => tpl`${names.join(t(","))} ${reason}`).join(t("; "))}`
 }
 
 export type HighlightPart = {
@@ -158,8 +159,8 @@ export type HighlightPart = {
 }
 
 /**
- * 命中片段拆分：不改字色字重，只给 UI 包一层 <mark>。
- * 用 indexOf 而不是正则，避免用户输入 / 路径里的正则元字符出问题。
+ * Split matched segments for UI <mark> wrapping without altering text color or weight.
+ * Uses indexOf instead of RegExp so regex metacharacters in user input / paths are safe.
  */
 export function highlightParts(text: string, query: string): HighlightPart[] {
   const needle = needleOf(query)
@@ -178,5 +179,5 @@ export function highlightParts(text: string, query: string): HighlightPart[] {
 }
 
 export function searchCountLabel(count: number): string {
-  return `找到 ${count} 个会话`
+  return tpl`Found ${count} sessions`
 }

@@ -1,30 +1,30 @@
 "use strict";
-/** 协议 v4 与发帧：版本、能力、握手、错误帧、ack、快照帧、带背压的发送 */
+/** Protocol v4 and framing: version, capabilities, handshake, error frames, acks, snapshots, and backpressure-aware send */
 const PROTOCOL = require("./protocol.json");
 const { log } = require("./util");
 const { DEFAULT_CONFIG } = require("./config");
 
-/** relay 版本（/healthz 用）。部署只带 relay/，服务器上的 package.json 不会跟着更新，所以写死在这里 */
+/** Relay version (used by /healthz). Deployments only ship relay/, so server package.json does not stay in sync; keep it pinned here. */
 const RELAY_VERSION = "4.0.0";
 
-/* ---------------- 协议 v4：版本、能力、错误码（码表在 relay/protocol.json） ---------------- */
+/* ---------------- Protocol v4: version, capabilities, error codes (table in relay/protocol.json) ---------------- */
 /**
- * 本 relay 已经实现的能力，握手时回给对方。对方会照着这里发新帧/新字段，
- * 所以只能列做完了的：新能力落地的同一次提交里再加进来。
- * 注意：session.files / fs.browse 是 attach 声明、relay 只转发的能力，不在 relay 的
- * 能力表里（relay 通过 room_list.devices[].features 把设备侧能力透传给网页）。
+ * Capabilities implemented by this relay and returned during handshake. Peers send new frames/fields based on this list,
+ * so only include completed capabilities (add a new entry in the same commit that lands it).
+ * Note: session.files / fs.browse are declared by attach and merely forwarded by the relay, so they are excluded here
+ * (the relay forwards device-side features to viewers via room_list.devices[].features).
  */
 const RELAY_CAPS = ["crypto.auth", "crypto.content", "crypto.dialog", "device.ops", "device.qr-link", "device.token", "dialog.multiselect", "dialog.observe", "dialog.respond", "err.v4", "health", "msg.cid", "prefs.sync", "room.activity", "room.attention", "room.dialogs", "room.inbox", "room.label", "room.schedule", "session.purge", "sync.v3", "usage.activity.v1", "viewer.controllers"];
 const CODE_RE = /^[a-z][a-z0-9_]*$/;
 
-/** 对方连接在握手里声明过这个能力（新帧/新字段只发给声明过的一方） */
+/** Whether the peer declared this capability during handshake (new frames/fields are sent only to declaring peers) */
 function hasCap(ws, cap) {
   return !!(ws && ws._state && ws._state.caps && ws._state.caps.has(cap));
 }
 
-/** auth 帧里的协议信息：proto 不带按 v3（兼容期旧客户端），高于本 relay 的按本 relay 说；
- *  显式带 proto 但低于 minProto 的由 helloVersionError 在握手处拒绝，不再静默抬到最低版；
- *  caps 只留协议里有的名字。 */
+/** Protocol info from the auth frame: omitted proto defaults to v3 (legacy compat), higher than relay clamps to relay version;
+ *  explicit proto below minProto is rejected at handshake by helloVersionError rather than silently raised;
+ *  caps keeps only names defined in the protocol table. */
 function parseHello(hello) {
   const declaredProto = Number(hello.proto);
   const proto = Number.isInteger(declaredProto) && declaredProto >= PROTOCOL.minProto ? Math.min(declaredProto, PROTOCOL.proto) : PROTOCOL.minProto;
@@ -46,10 +46,10 @@ function parseHello(hello) {
 }
 
 /**
- * 握手版本闸门（报告 relay 低-12）：显式带 proto 且低于 minProto 的握手必须拒绝。
- * 旧实现把任何过低/不可解析的 proto 静默抬成 minProto，客户端会误以为 relay 按 v4 说话。
- * 没有 proto 字段（更老的客户端）仍按兼容期 v3 接受——这是既有行为，不在此处改变。
- * 返回 null = 可以握手；否则返回 {code, message}（code 用协议码表里的 unsupported）。
+ * Handshake version gate (report relay L-12): reject handshakes with an explicit proto below minProto.
+ * Older code silently bumped any low/unparseable proto to minProto, making clients assume the relay spoke v4.
+ * Omitting proto (older clients) is still accepted as v3 for compatibility -- existing behavior is preserved.
+ * Returns null if allowed; otherwise {code, message} (using "unsupported" from the protocol error table).
  */
 function helloVersionError(hello) {
   if (!hello || !Object.prototype.hasOwnProperty.call(hello, "proto") || hello.proto == null) return null;
@@ -58,7 +58,7 @@ function helloVersionError(hello) {
   const shown = String(hello.proto).slice(0, 16);
   return {
     code: "unsupported",
-    message: `协议版本过低（proto=${shown}），本 relay 最低支持 ${PROTOCOL.minProto}；请升级客户端`,
+    message: `Protocol version is too low (proto=${shown}); this relay requires at least ${PROTOCOL.minProto}. Please upgrade the client.`,
   };
 }
 
@@ -72,14 +72,14 @@ function errorDef(code) {
 }
 
 /**
- * 失败的 code：relay 自己发的码都在码表里；扩展/attach 报上来的码形状合法就透传，
- * 没带码（旧扩展）或形状不对的填 internal（文案原样保留）。
+ * Failure code: relay-originated codes are in the table; well-formed codes from extensions/attach pass through,
+ * while missing (old extensions) or malformed codes become "internal" (preserving the message verbatim).
  */
 function failureCode(code) {
   return typeof code === "string" && CODE_RE.test(code) ? code : "internal";
 }
 
-/** 查询/协议级失败：{type:"error", id?, room?, deviceId?, code, message, retryable?}；message 缺省用码表文案 */
+/** Query/protocol failure: {type:"error", id?, room?, deviceId?, code, message, retryable?}; message defaults to table text */
 function errorFrame(code, message, extra) {
   const normalizedCode = failureCode(code);
   const definition = errorDef(normalizedCode);
@@ -94,11 +94,11 @@ function errorFrame(code, message, extra) {
 }
 
 /**
- * 发送一帧。frame 可以是对象或已序列化字符串。
- * 背压：droppable 帧在对端积压超过 viewerLagBytes 时直接跳过（只丢流式 delta）；
- * 硬顶按「已积压字节 + 本帧字节」判断（只查积压会漏掉正在入队的这一帧，慢 viewer 时
- * 单连接可冲高数十 MB）；超过 viewerMaxBufferBytes 的帧拒绝并记日志，已积压超过硬顶才断开。
- * 关键帧（快照/收尾/ack）不因"慢"而丢——旧实现 8MB 一刀切，大快照刚发出去下一帧就把连接踢掉，形成重连死循环。
+ * Send one frame (object or pre-serialized string).
+ * Backpressure: droppable frames are skipped once bufferedAmount exceeds viewerLagBytes (streaming deltas only).
+ * The hard cap checks "buffered + frame bytes" (checking buffered alone misses the frame being queued, letting slow viewers
+ * spike by tens of MB); frames exceeding viewerMaxBufferBytes are rejected and logged, and connections are dropped only
+ * when already buffered bytes exceed the hard cap. Critical frames (snapshots/finals/acks) are not dropped just for being slow.
  */
 function send(ws, frame, config, sendOptions) {
   if (!ws || ws.readyState !== 1) return false;
@@ -114,16 +114,16 @@ function send(ws, frame, config, sendOptions) {
   const bytes = Buffer.byteLength(data, "utf8");
   const buffered = Number(ws.bufferedAmount) || 0;
   if (buffered > max) {
-    log("发送缓冲超过硬顶，断开慢连接:", buffered);
+    log("send buffer exceeded hard cap; terminating slow connection:", buffered);
     try { ws.terminate(); } catch {}
     return false;
   }
-  // 本帧本身不能让队列越过硬顶：超限帧拒绝（调用方按发送失败处理），不扩大积压。
+  // This frame must not push the queue over the hard cap: reject it (caller treats as send failure) without growing the backlog.
   if (buffered + bytes > max) {
     ws._oversizeDropped = (ws._oversizeDropped || 0) + 1;
     if (!ws._oversizeLogged || Date.now() - ws._oversizeLogged > 5000) {
       ws._oversizeLogged = Date.now();
-      log("发送缓冲将达到硬顶，拒绝本帧:", "buffered=" + buffered, "frame=" + bytes, "max=" + max, "累计拒绝=" + ws._oversizeDropped);
+      log("send buffer would exceed hard cap; rejecting frame:", "buffered=" + buffered, "frame=" + bytes, "max=" + max, "droppedTotal=" + ws._oversizeDropped);
     }
     return false;
   }
@@ -131,7 +131,7 @@ function send(ws, frame, config, sendOptions) {
     ws._dropped = (ws._dropped || 0) + 1;
     if (!ws._dropLogged || Date.now() - ws._dropLogged > 5000) {
       ws._dropLogged = Date.now();
-      log("viewer 积压，跳过流式帧:", "buffered=" + buffered, "累计跳过=" + ws._dropped);
+      log("viewer backlogged; skipping streaming frame:", "buffered=" + buffered, "skippedTotal=" + ws._dropped);
     }
     return false;
   }
@@ -143,7 +143,7 @@ function send(ws, frame, config, sendOptions) {
   }
 }
 
-/** 同一 payload 广播给多个连接时只序列化一次 */
+/** Serialize once when broadcasting the same payload to multiple connections */
 function broadcast(conns, frame, config, sendOptions) {
   const recipients = conns instanceof Set ? [...conns] : (conns || []);
   if (!recipients.length) return;
@@ -151,9 +151,9 @@ function broadcast(conns, frame, config, sendOptions) {
   try {
     data = typeof frame === "string" ? frame : JSON.stringify(frame);
   } catch (serializeError) {
-    // 与 send 的兜底口径一致（R-6）：序列化不了的帧记一行日志、跳过本次广播，
-    // 不能让异常从定时器/setImmediate 路径上抛到进程级、把广播打成半截。
-    log("广播序列化失败，跳过本次广播:", serializeError && serializeError.message);
+    // Match send's fallback contract (R-6): log and skip unserializable frames instead of throwing
+    // from timer/setImmediate paths and leaving the broadcast half-delivered.
+    log("broadcast serialization failed; skipping broadcast:", serializeError && serializeError.message);
     return;
   }
   for (const connection of recipients) send(connection, data, config, sendOptions);
@@ -164,7 +164,7 @@ function ackFrame(origId, ok, extra) {
   if (origId) out.id = origId;
   if (extra && extra.room) out.room = extra.room;
   if (!ok) {
-    // err.v4：失败必带 code，可重试的再带 retryable:true；error 仍是给人看的文案
+    // err.v4: failures always include code, and retryable ones also include retryable:true; error remains human-readable text
     const code = failureCode(extra && extra.code);
     const def = errorDef(code);
     out.error = (extra && extra.error) || (def || PROTOCOL.errors.internal).message;
@@ -177,8 +177,8 @@ function ackFrame(origId, ok, extra) {
   return out;
 }
 
-/** 快照帧：正文（rev/seq/truncated/messages）由存储供给，busy 发送时现取。
- *  离线房间上次 state 仍可能记着 busy，快照不报正在输出（subscribed 帧仍可带真）。 */
+/** Snapshot frame: body (rev/seq/truncated/messages) comes from the store; busy is sampled at send time.
+ *  Offline rooms may still carry a stale busy flag from their last state, so snapshots never report busy (subscribed may still carry true). */
 function snapshotBodyFrom(snapshot) {
   if (!snapshot) return `"rev":null,"seq":0,"truncated":false,"messages":[]`;
   let body = `"rev":${JSON.stringify(snapshot.rev)},"seq":${snapshot.seq},"truncated":${!!snapshot.truncated}`;
@@ -197,7 +197,7 @@ function snapshotBodyFrom(snapshot) {
 }
 function snapshotFrame(room, body) {
   const busy = !!(room.online && room.busy);
-  // 最近一轮是用户停止的：重连的端据此不把它补报成完成/出错（稀疏，旧端忽略）
+  // Latest turn was stopped by the user so reconnecting clients do not report it as done/error (sparse; ignored by older clients)
   const stopped = room.online && room.turnStopped ? `"turnStopped":true,` : "";
   return `{"type":"snapshot","room":${JSON.stringify(room.id)},"busy":${busy},${stopped}${body}}`;
 }

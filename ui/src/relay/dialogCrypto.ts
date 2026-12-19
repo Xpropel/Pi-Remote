@@ -20,6 +20,7 @@
  */
 import { decryptCtText, decryptEnvelopeJson, isContentEnvelope, sealCtText } from "./contentDecrypt.ts"
 import type { DialogAnswer } from "../chat/composer/promptModel.ts"
+import { t } from "../i18n/index.ts"
 
 /** Why a sealed dialog cannot be read on this end: the content key has
  *  not arrived / is not held yet ("waiting"), or it will never open with
@@ -30,7 +31,7 @@ export type DialogBlockedReason = "waiting" | "failed"
 /** Fixed notice copy for an ext_notify whose messageEnc cannot be opened
  *  (design 3.6): the notification still surfaces, the ciphertext never
  *  does, and nothing is silently swallowed. */
-export const EXT_NOTIFY_SEALED_TEXT = "扩展通知（已加密，缺内容钥）"
+export const EXT_NOTIFY_SEALED_TEXT = t("Extended notification (encrypted, missing content key)")
 
 const DIALOG_TEXT_FIELDS = ["title", "options", "message", "placeholder", "prefill"] as const
 

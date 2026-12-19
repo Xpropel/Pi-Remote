@@ -1,20 +1,21 @@
 /**
- * 回合收据行（design §1.9 诚实数据、§1.10 文案、§10）。纯函数，node --test 直接加载。
- * 用时的文字由容器用 components/pi/shared/format.ts 的 piDuration(workedMs) 写成"用时 2m 14s"，这里只给毫秒。
+ * Turn receipt row (design §1.9 honest data, §1.10 copy, §10). Pure functions, loaded directly by node --test.
+ * Container formats duration via piDuration(workedMs) from components/pi/shared/format.ts (e.g. "Worked 2m 14s"); this module returns milliseconds only.
  */
 import type { Item } from "../../relay/transcript.ts"
+import { t, tpl } from "../../i18n/index.ts"
 
 export type PiTurnInput = {
-  /** 一个回合的条目：第一条是用户消息，后面是它引出的回复 */
+  /** Entries in one turn: first is the user message, followed by resulting assistant replies */
   items: readonly Item[]
-  /** 界面层实时观测到的思考时长（observedMs）；快照恢复的历史没有 */
+  /** Live thinking duration observed by UI (observedMs); absent for snapshot-restored history */
   thinkingObservedMs?: number | null
 }
 
 export type PiTurnReceipts = {
-  /** 回合用时 = 最后一条消息时间 − 第一条用户消息时间；缺任一时间戳为 null */
+  /** Turn duration = last message timestamp - first user message timestamp; null if either is missing */
   workedMs: number | null
-  /** "思考 6 秒"（观测到起止）/ "已思考"（有思考块但没有时长）；没有思考为 null */
+  /** "Thought 6s" (start/end observed) / "Thought" (thinking block without duration); null if no thinking */
   thinking: { text: string; ms: number | null } | null
 }
 
@@ -27,7 +28,7 @@ function endOf(item: Item): number | null {
   return stamp(item.timestamp)
 }
 
-/** 回合 → 收据。两项都没有时返回 null（整行不出现）。 */
+/** Turn -> receipt. Returns null when both fields are absent (row stays hidden). */
 export function turnReceipts(turn: PiTurnInput | null | undefined): PiTurnReceipts | null {
   if (!turn || turn.items.length === 0) return null
   const first = turn.items[0]
@@ -40,7 +41,7 @@ export function turnReceipts(turn: PiTurnInput | null | undefined): PiTurnReceip
   let thinking: PiTurnReceipts["thinking"] = null
   if (thought) {
     const ms = stamp(turn.thinkingObservedMs)
-    thinking = ms !== null ? { text: `思考 ${Math.max(1, Math.round(ms / 1000))} 秒`, ms } : { text: "已思考", ms: null }
+    thinking = ms !== null ? { text: tpl`Thought for ${Math.max(1, Math.round(ms / 1000))} seconds`, ms } : { text: t("Thought"), ms: null }
   }
   if (workedMs === null && thinking === null) return null
   return { workedMs, thinking }

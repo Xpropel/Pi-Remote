@@ -3,15 +3,15 @@ import type { Forced } from "@/components/kit/types"
 import { cn } from "@/lib/utils"
 
 export interface InlineLinkProps extends ComponentPropsWithoutRef<"a"> {
-  /** 等宽蓝字（#12 "/atlas/feedback/natural-language"、#21 Files 段的路径） */
+  /** Monospace blue link (#12 "/atlas/feedback/natural-language", #21 Files section paths) */
   mono?: boolean
-  /** 静态复现悬停态（下划线，推断） */
+  /** Statically reproduce hover state (underline, inferred) */
   forced?: Forced
 }
 
 /**
- * 正文里的蓝色文字链接，无底色（#7 "#89577"、#9 Draft PR URL）。
- * 复刻里点击不跳转（specs/ch2 §4.4）；href 只保留语义。
+ * Blue inline text link in prose, no background (#7 "#89577", #9 Draft PR URL).
+ * Clicks do not navigate in replica (specs/ch2 §4.4); href preserves semantics only.
  */
 export function InlineLink({ mono, forced, href = "#", onClick, className, ...rest }: InlineLinkProps) {
   const handleClick = (e: MouseEvent<HTMLAnchorElement>) => {

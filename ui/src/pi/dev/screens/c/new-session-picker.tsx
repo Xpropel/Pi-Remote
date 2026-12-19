@@ -10,25 +10,25 @@ import { mockDevice } from "@/pi/dev/fixtures/gallery/shared"
 export const piScreen: PiScreenMeta = {
   id: "new-session-picker",
   area: "c",
-  title: "选择文件夹",
+  title: "Select folder",
   states: [
-    "文件夹菜单打开（搜索「搜索文件夹…」→ 最近 → 分隔线 → 工作区「在这台 Mac 上 ›」）",
-    "二级菜单打开（搜索「搜索这台 Mac…」→ 白名单 + 最近用过的文件夹 → 分隔线 →「打开文件夹…」）",
-    "这台设备没有浏览根目录（旧 attach / 关闭浏览）：「打开文件夹…」置灰并写原因，最近和白名单照常可选",
-    "设备离线：文件夹菜单只列这台设备最近用过的 / 白名单目录，「打开文件夹…」置灰",
-    "搜索无匹配（「没有匹配的文件夹」）",
+    "Folder menu open (search \"Search folders…\" -> Recent -> divider -> workspace \"On this Mac ›\")",
+    "Submenu open (search \"Search this Mac…\" -> allowlist + recent folders -> divider -> \"Open folder…\")",
+    "No browse root on this device (older attach / browsing disabled): \"Open folder…\" dimmed with reason; recent and allowlisted folders remain selectable",
+    "Device offline: folder menu shows only recent / allowlisted dirs for that device; \"Open folder…\" dimmed",
+    "No search matches (\"No matching folders\")",
   ],
   notes:
-    "C06 C02 + P9 C（spec §5.1-2 / §5.1-3）。先选设备、再只列这台设备的文件夹，两台设备的目录不混在一起；顶层「最近」路径用 ~/ 开头，当前项打勾。桌面两级菜单同时展开（照 replica kit RepoPicker 的图 18 版式）；手机是 PiSheet 二级页，顶部返回箭头，行高 52。静态帧用 mock 的新 attach（浏览根目录 = 家目录 /Users/dev）。",
+    "C06 C02 + P9 C (spec §5.1-2 / §5.1-3). Pick device first, then list only that device's folders (never mixed); top-level Recent paths start with ~/, current item checked. Desktop expands both menu levels side by side (mirroring replica kit RepoPicker frame 18); phone uses a 2-step PiSheet with back arrow and 52px rows. Static frame mocks a newer attach (browse root = home /Users/dev).",
 }
 
 const DEVICE = mockDevice("d-mbp")
 const PROJECTS = DEVICE?.projects ?? []
-/** P9 C：白名单 + 最近用过的，去重（生产口径 = folderBrowser.knownFoldersOf） */
+/** P9 C: allowlist + recent, deduplicated (matches folderBrowser.knownFoldersOf in production) */
 const KNOWN_FOLDERS = [...PROJECTS, ...RECENT_FOLDERS.filter((p) => !PROJECTS.includes(p))]
-/** 设备用户的家目录 = 默认浏览根目录；把它的前缀显示成 ~/ */
+/** Device user's home directory = default browse root; abbreviates prefix to ~/ */
 const HOME_ROOTS = ["/Users/dev"]
-const SCOPE_LABEL = "在这台 Mac 上"
+const SCOPE_LABEL = "On this Mac"
 const PLATFORM = "darwin"
 const CURRENT = "/Users/dev/code/pi-remote"
 
@@ -54,7 +54,7 @@ export default function Screen({ viewport, theme }: PiScreenProps) {
     <PiRoot viewport={viewport} theme={theme} keyboard={piScreen.keyboard}>
       {phone ? (
         <PiPhonePage
-          topBar={<PiTopBar variant="phone-page" title="新会话" />}
+          topBar={<PiTopBar variant="phone-page" title="New session" />}
           contentClassName="h-full"
           dock={
             <div className="px-4 pt-2 pb-2">
@@ -62,7 +62,7 @@ export default function Screen({ viewport, theme }: PiScreenProps) {
             </div>
           }
           sheet={
-            <PiSheet static title="选择文件夹" bodyClassName="px-4">
+            <PiSheet static title="Select folder" bodyClassName="px-4">
               {picker("phone")}
             </PiSheet>
           }

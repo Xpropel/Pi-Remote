@@ -53,7 +53,7 @@ describe("composer tray: active-only visibility & English copy", () => {
     assert.match(src, /label="Running"/)
     assert.match(src, /\{newCount\} new/)
     assert.match(src, /aria-label="Scroll to bottom"/)
-    assert.doesNotMatch(src, /运行中|条新消息|回到底部/)
+    assert.doesNotMatch(src, /\u8fd0\u884c\u4e2d|\u6761\u65b0\u6d88\u606f|\u56de\u5230\u5e95\u90e8/)
   })
 
   test("PiComposerDock.tsx moves tray pills down 1pt (mb-[7px]) closer to input box", () => {
@@ -66,11 +66,11 @@ describe("composer tray: active-only visibility & English copy", () => {
     assert.match(src, /const activeSubagents = useMemo\(/)
     assert.match(src, /const hasTasksPill = tray\.some\(\(item\) => item\.kind === "tasks"\)/)
     assert.match(src, /menuId === PI_UI_IDS\.tasks && hasTasksPill/)
-    assert.doesNotMatch(src, /label:\s*"改动"/)
+    assert.doesNotMatch(src, /label:\s*"\u6539\u52a8"/)
   })
 })
 
-describe("top-right floating pane rail (悬浮框)", () => {
+describe("top-right floating pane rail", () => {
   test("PiPaneRail exposes expand («), changes (±), terminal (>_), shell, and file buttons", () => {
     const src = code(read("ui/src/components/pi/conversation/PiPaneTabs.tsx"))
     assert.match(src, /export function PiPaneRail\b/)

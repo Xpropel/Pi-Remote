@@ -3,16 +3,17 @@ import { MENU_DIVIDER_BORDER, MENU_ROW_HL_HOVER } from "@/components/kit"
 import { PiSpinner } from "@/components/pi/shared/PiSpinner"
 import { cn } from "@/lib/utils"
 import { C_ERROR, C_SECONDARY, ROW_FOCUS, TOUCH_44, type CVariant } from "./styles"
+import { t } from "../../../i18n/index.ts"
 
 /*
- * 弹窗家族（P5.5，design §2 H：G03 G04 G08–G10 G12 G14–G18）共用的小件：读取状态、按钮行上方的红字、键值行、JSON 块、列表行。
- * 版式推断：replica 只在 c/dialog-usage 的 states 里写了这些弹窗，没有做部件（plan 5.5「标推断」）。
- * 颜色只用 kit / Pi token（深浅两种主题都由 token 推导）。
+ * Shared primitives for the dialog family (P5.5, design §2 H: G03 G04 G08-G10 G12 G14-G18): loading state, red error line above buttons, key-value row, JSON block, list row.
+ * Layout inferred: replica only described these dialogs in c/dialog-usage states without building components (plan 5.5 marked inferred).
+ * Colors use only kit / Pi tokens (both light and dark themes derive from tokens).
  */
 
 export type PiDialogPhase = "loading" | "error" | "ready"
 
-/** 正文的读取状态：加载中（Spinner + 灰字）/ 读取失败（红字 + 重试）/ 空（灰字）/ 就绪（children） */
+/** Body load state: loading (Spinner + gray text) / error (red text + Retry) / empty (gray text) / ready (children) */
 export function PiDialogStatus({
   variant,
   phase,
@@ -32,19 +33,15 @@ export function PiDialogStatus({
   if (phase === "loading") {
     return (
       <div data-slot="pi-dialog-status" data-phase="loading" className={cn("flex min-h-11 items-center gap-2", text, C_SECONDARY)}>
-        <PiSpinner className="size-3.5" label="正在读取" />
-        正在读取…
-      </div>
+        <PiSpinner className="size-3.5" label={t("Reading")} />{t("Reading…")}</div>
     )
   }
   if (phase === "error") {
     return (
       <div data-slot="pi-dialog-status" data-phase="error" role="alert" className={cn("flex min-h-11 flex-wrap items-center gap-x-2", text, C_ERROR)}>
-        <span className="min-w-0">读取失败{error ? ` · ${error}` : ""}</span>
+        <span className="min-w-0">{t("Read failed")}{error ? ` · ${error}` : ""}</span>
         {onRetry && (
-          <button type="button" onClick={onRetry} className={cn("shrink-0 font-(--cw-weight-medium) underline", variant === "phone" && TOUCH_44)}>
-            重试
-          </button>
+          <button type="button" onClick={onRetry} className={cn("shrink-0 font-(--cw-weight-medium) underline", variant === "phone" && TOUCH_44)}>{t("Retry")}</button>
         )}
       </div>
     )
@@ -59,7 +56,7 @@ export function PiDialogStatus({
   return <>{children}</>
 }
 
-/** 命令失败：按钮行上方一行红字，弹窗不关（M-04，例如"压缩失败：pi 正忙"）；放在正文最后 */
+/** Command failure: red line above button row, dialog stays open (M-04, e.g. "Compact failed: pi is busy"); placed at end of body */
 export function PiDialogError({ children }: { children?: ReactNode }) {
   if (children == null || children === "") return null
   return (
@@ -69,7 +66,7 @@ export function PiDialogError({ children }: { children?: ReactNode }) {
   )
 }
 
-/** 说明文字：tone primary = 正文黑（弹窗的主说明），secondary = 灰（补充说明，默认） */
+/** Description text: tone primary = body foreground (main dialog copy), secondary = gray (helper copy, default) */
 export function PiDialogNote({ variant, tone = "secondary", children, className }: { variant: CVariant; tone?: "primary" | "secondary"; children?: ReactNode; className?: string }) {
   return (
     <p
@@ -85,7 +82,7 @@ export function PiDialogNote({ variant, tone = "secondary", children, className 
   )
 }
 
-/** 键值行（标签灰、数值黑右对齐；空值写"—"） */
+/** Key-value row (gray label, right-aligned foreground value; empty renders "-") */
 export function PiKVRows({ variant, rows }: { variant: CVariant; rows: readonly (readonly [string, string])[] }) {
   const phone = variant === "phone"
   return (
@@ -107,13 +104,13 @@ export function PiKVRows({ variant, rows }: { variant: CVariant; rows: readonly 
   )
 }
 
-/** JSON / 长文本块：等宽、可选中、框内滚动；截断时上方一行灰字 */
+/** JSON / long text block: monospace, selectable, scrolls inside box; gray line above when truncated */
 export function PiTextBlock({ variant, text, clipped, clippedNote, label, maxHeight = 320 }: { variant: CVariant; text: string; clipped?: boolean; clippedNote?: string; label: string; maxHeight?: number }) {
   return (
     <div className="flex min-w-0 flex-col gap-2">
       {clipped && (
         <p className={cn("m-0", variant === "phone" ? "text-[13px] leading-[18px]" : "text-(length:--cw-text-sm) leading-(--cw-leading-sm)", C_SECONDARY)}>
-          {clippedNote ?? "内容已截断，仅显示前段。"}
+          {clippedNote ?? t("Content truncated; showing the beginning only.")}
         </p>
       )}
       <pre
@@ -131,7 +128,7 @@ export function PiTextBlock({ variant, text, clipped, clippedNote, label, maxHei
   )
 }
 
-/** 列表行（分叉的用户消息、会话树节点）：整行是按钮；mark = 行尾灰字（"当前叶" / "分叉中…"） */
+/** List row (forkable user messages, session tree nodes): full-row button; mark = trailing gray text ("Current leaf" / "Forking...") */
 export function PiDialogListRow({
   variant,
   title,

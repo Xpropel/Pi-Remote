@@ -2,10 +2,10 @@ import type { ReactNode } from "react"
 import { PiPrivacyContext } from "./privacyContext"
 
 /**
- * 隐私模式 Provider（P13 设置页 v2 宿主消费线）。
+ * Privacy mode Provider (P13 settings v2 host consumption line).
  *
- * 放在 headless 是为了让 cursor（PiRoot / PiHeadlessRoot）共用同一条通路，
- * 而不让视觉变体依赖设置页模块。真实数据不动，只把布尔值交给根节点写 data 属性。
+ * Placed in headless so cursor (PiRoot / PiHeadlessRoot) shares the same path
+ * without visual variants depending on settings modules. Real data is untouched; only passes the boolean to root data attribute.
  */
 export interface PiPrivacyProviderProps {
   value: boolean

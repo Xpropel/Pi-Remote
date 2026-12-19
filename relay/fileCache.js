@@ -1,13 +1,13 @@
 "use strict";
 /**
- * 中转端临时文件内存缓存（仅驻留内存、永不落盘、默认保留 5 分钟）。
+ * Ephemeral in-memory file cache on the relay (memory-only, never persisted, default TTL 5 minutes).
  *
- * 设计目标：
- *   1. 模型在回复里引用文件时，本机扩展自动将小文件（≤512KB）预上传到这里，保留 5 分钟；
- *   2. 5 分钟内用户点击该文件，中转直接命中内存缓存秒开；
- *   3. 超过 5 分钟（或未预上传的大文件 / 归档会话文件），缓存过期清除，用户点击时由中转立即向本机实时拉取，
- *      拉取成功后回填 5 分钟临时缓存供短时复看；
- *   4. 绝不落盘、绝不缓存加密房间（enc）、绝不缓存包含 `..` 的路径，按 account + device/room + cwd 严格隔离。
+ * Design goals:
+ *   1. When a model references a file in a reply, the host extension pre-uploads small files (<= 512KB) here for 5 minutes;
+ *   2. Clicking the file within 5 minutes serves it immediately from memory;
+ *   3. After 5 minutes (or for large/archived uncached files), expired entries are removed and the relay fetches live from the host,
+ *      backfilling the 5-minute cache for quick re-opens;
+ *   4. Never persisted, never caches encrypted (enc) rooms, never caches paths containing `..`, strictly scoped by account + device/room + cwd.
  */
 
 const { normPath } = require("./devices");
@@ -15,7 +15,7 @@ const { normPath } = require("./devices");
 const DEFAULT_FILE_CACHE_TTL_MS = 5 * 60 * 1000;
 const DEFAULT_FILE_CACHE_MAX_BYTES = 32 * 1024 * 1024;
 const DEFAULT_FILE_CACHE_MAX_ITEMS = 128;
-/** 文本 5 MB，图片 5 MB 转 base64 约 6.67 MB */
+/** 5 MB for text; 5 MB image encoded as base64 is ~6.67 MB */
 const DEFAULT_FILE_CACHE_ITEM_MAX_UTF8 = 5 * 1024 * 1024;
 const DEFAULT_FILE_CACHE_ITEM_MAX_B64 = Math.ceil((5 * 1024 * 1024 * 4) / 3) + 4096;
 
@@ -29,9 +29,9 @@ function normalizePosixSlashes(raw) {
 }
 
 /**
- * 规范化缓存内的文件路径键：
- *   - 拒绝空串、空字节、超长路径和含 `..` 段的路径（返回 null → 强制走本机路径监狱）
- *   - 绝对路径落在 cwd 内时折叠成相对 cwd 的路径，使 `D:/proj/a.md`、`./a.md`、`a.md` 命中同一条目
+ * Normalize a cache file path key:
+ *   - Reject empty strings, null bytes, oversized paths, and any `..` segment (returns null to force host path-jail check)
+ *   - Fold absolute paths inside cwd to relative paths so `D:/proj/a.md`, `./a.md`, and `a.md` hit the same entry
  */
 function normalizeCachePath(rawPath, { cwd = "", platform = "" } = {}) {
   if (typeof rawPath !== "string") return null;
@@ -40,11 +40,11 @@ function normalizeCachePath(rawPath, { cwd = "", platform = "" } = {}) {
   const win = isWindowsPlatform(platform);
   let p = normalizePosixSlashes(trimmed);
   if (win) p = p.replace(/^\/\/\?\//, "");
-  // 先拒绝任何 `..` 路径段，避免绕过本机路径监狱
+  // Reject any `..` segment first so nothing can bypass the host path jail
   const rawSegs = p.split("/");
   if (rawSegs.some((seg) => seg === "..")) return null;
 
-  // 若给了 cwd 且传入了绝对路径，落在 cwd 内则折成相对路径
+  // When cwd is provided and path is absolute inside cwd, fold to a relative path
   if (cwd) {
     let base = normalizePosixSlashes(cwd);
     if (win) base = base.replace(/^\/\/\?\//, "");
@@ -52,20 +52,20 @@ function normalizeCachePath(rawPath, { cwd = "", platform = "" } = {}) {
     if (base) {
       const pCmp = win ? p.toLowerCase() : p;
       const bCmp = win ? base.toLowerCase() : base;
-      if (pCmp === bCmp) return null; // 目录本身不是文件
+      if (pCmp === bCmp) return null; // A directory itself is not a file
       if (pCmp.startsWith(bCmp + "/")) {
         p = p.slice(base.length + 1);
       }
     }
   }
 
-  // 去掉相对路径前导 ./
+  // Strip leading ./ from relative paths
   p = p.replace(/^(?:\.\/)+/, "").replace(/\/{2,}/g, "/");
   if (!p || p.endsWith("/")) return null;
   return win ? p.toLowerCase() : p;
 }
 
-/** 构造作用域键：严格隔离账号、设备/房间与工作目录。 */
+/** Build scope key strictly isolating account, device/room, and working directory. */
 function scopeKeyOf({ accountId = "", deviceId = "", roomId = "", cwd = "", platform = "" } = {}) {
   const acct = String(accountId || "").trim() || "admin";
   const dev = String(deviceId || "").trim();
@@ -78,7 +78,7 @@ function scopeKeyOf({ accountId = "", deviceId = "", roomId = "", cwd = "", plat
   return "";
 }
 
-/** 校验并拷贝 get_file 载荷；返回 { payload, bytes } 或 null。 */
+/** Validate and clone a get_file payload; returns { payload, bytes } or null. */
 function cleanCachedFilePayload(raw, maxUtf8 = DEFAULT_FILE_CACHE_ITEM_MAX_UTF8, maxB64 = DEFAULT_FILE_CACHE_ITEM_MAX_B64) {
   if (!raw || typeof raw !== "object" || Array.isArray(raw)) return null;
   const encoding = raw.encoding === "utf8" || raw.encoding === "base64" ? raw.encoding : null;
@@ -145,7 +145,7 @@ class EphemeralFileCache {
     return true;
   }
 
-  /** 清理已过期条目（超过 5 分钟立即释放内存）。 */
+  /** Remove expired entries (free memory once past the 5-minute TTL). */
   sweep() {
     const now = this.now();
     let removed = 0;
@@ -158,8 +158,8 @@ class EphemeralFileCache {
   }
 
   /**
-   * 写入一份临时缓存，固定保留 ttlMs（默认 5 分钟）。
-   * 返回 true 表示写入成功；超限/非法/缺作用域返回 false。
+   * Write a temporary cache entry with fixed TTL ttlMs (default 5 minutes).
+   * Returns true on success; false when oversized, invalid, or missing scope.
    */
   put(scope, { path: requestedPath, resolvedPath, file } = {}) {
     const scopeKey = scopeKeyOf(scope);
@@ -176,7 +176,7 @@ class EphemeralFileCache {
     const reqKey = normalizeCachePath(requestedPath, scope);
 
     const primaryKey = this._fullKey(scopeKey, canonicalKey);
-    // 覆盖旧条目（保留刷新后的最新 5 分钟 TTL）
+    // Replace existing entry (refreshing the 5-minute TTL)
     const existing = this.entries.get(primaryKey);
     if (existing) this._deleteEntry(existing);
 
@@ -213,7 +213,7 @@ class EphemeralFileCache {
   }
 
   /**
-   * 读取未过期的缓存副本；超过 5 分钟自动失效删除并返回 null（不续期）。
+   * Read an unexpired cached copy; entries past the 5-minute TTL are deleted and return null (no sliding renewal).
    */
   get(scope, requestedPath) {
     const scopeKey = scopeKeyOf(scope);
@@ -228,8 +228,8 @@ class EphemeralFileCache {
       this._deleteEntry(entry);
       return null;
     }
-    // 保持 get_file 响应契约一致：如果用户按别名（如短文件名）查到深层文件，带上 resolvedPath；
-    // 如果用户直接按完整相对路径查询，不凭空附加 resolvedPath。
+    // Keep the get_file response contract intact: include resolvedPath when matched via alias
+    // (e.g., short filename resolving to a nested file), and omit it on direct relative-path hits.
     const out = {
       name: entry.payload.name,
       mimeType: entry.payload.mimeType,
@@ -246,7 +246,7 @@ class EphemeralFileCache {
     return out;
   }
 
-  /** 使指定作用域里的某些路径（或整组作用域）立即失效（例如文件被 write/edit 修改后）。 */
+  /** Invalidate specific paths (or an entire scope) immediately (e.g., after write/edit modifies a file). */
   invalidate(scope, paths) {
     const scopeKey = scopeKeyOf(scope);
     if (!scopeKey) return 0;

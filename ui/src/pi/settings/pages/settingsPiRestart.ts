@@ -1,8 +1,8 @@
 /**
- * 设置 › Pi 重启 · 纯逻辑（无 React / 无 DOM，node --test 直载）。
+ * Settings > Restart Pi · pure logic (no React / no DOM; directly loadable via node --test).
  *
- * 统一「从任一设置页重启所连设备 Pi」的设备解析、能力校验、状态展示文案。
- * 真实重启能力沿用 attach.cjs / systemOpsLogic.ts 的 `harness_restart`（device.ops）。
+ * Unifies target device resolution, capability checks, and status copy for restarting Pi from any settings page.
+ * Actual restart capability reuses `harness_restart` (`device.ops`) from attach.cjs / systemOpsLogic.ts.
  */
 import { deviceNameOf } from "./devicesLogic.ts"
 import { settingsFallbackDeviceIdOf, SETTINGS_RESTART_APPLIED_TEXT, type SettingsRelayLike } from "./settingsWrite.ts"
@@ -15,6 +15,7 @@ import {
   type DeviceBusy,
   type RoomBusyLike,
 } from "./systemOpsLogic.ts"
+import { t } from "../../../i18n/index.ts"
 
 export interface SettingsPiRestartDevice {
   id: string
@@ -43,7 +44,7 @@ export interface SettingsPiRestartTarget {
   deviceId: string | null
   deviceName: string
   canRestart: boolean
-  /** 不可重启时的明确原因（离线 / 缺少 device.ops / 浏览器离线 / 无可用设备）。 */
+  /** Explicit reason restart is unavailable (offline / missing device.ops / browser offline / no device). */
   reason: string
   busy: DeviceBusy
 }
@@ -61,10 +62,10 @@ function deviceOnlineOf(device: SettingsPiRestartDevice): boolean {
 }
 
 /**
- * 解析当前设置页应重启哪台设备上的 Pi：
- *   1. 已显式选中的设备（selectedDeviceId）—— 即使该设备当前离线，也不静默跳到别的设备；
- *   2. 按设置写桥规则解析（当前会话所在设备 / 唯一在线设备）；
- *   3. 未选设备且有多台记录时，若唯一一台在线设备具备 device.ops 能力，自动锚定到它。
+ * Resolve which connected device's Pi the current settings page should restart:
+ *   1. Explicitly selected device (`selectedDeviceId`) -- never silently jump to another device even if offline;
+ *   2. Resolve via settings write-bridge rules (active session device / sole online device);
+ *   3. When unselected with multiple records, auto-anchor to the sole online device if it supports `device.ops`.
  */
 export function resolveSettingsPiRestartDevice(
   relay: SettingsPiRestartRelay | null | undefined,
@@ -94,7 +95,7 @@ export function resolveSettingsPiRestartDevice(
   return null
 }
 
-/** 计算当前目标设备的重启可用性、设备展示名与会话忙碌占用。 */
+/** Compute restart availability, display name, and busy session state for the target device. */
 export function settingsPiRestartTargetOf(
   relay: SettingsPiRestartRelay | null | undefined,
 ): SettingsPiRestartTarget {
@@ -103,9 +104,9 @@ export function settingsPiRestartTargetOf(
     const hasDevices = Array.isArray(relay?.devices) && relay.devices.length > 0
     return {
       deviceId: null,
-      deviceName: "设备",
+      deviceName: t("Device"),
       canRestart: false,
-      reason: hasDevices ? "请先在「设备」选择一台在线设备" : "当前没有已配对设备",
+      reason: hasDevices ? t("Select an online device under “Devices” first") : t("No paired devices"),
       busy: { generating: false, pendingDialog: false },
     }
   }
@@ -115,7 +116,7 @@ export function settingsPiRestartTargetOf(
   const busy = deviceBusyOf(relay?.rooms, deviceId)
 
   if (relay?.browserOnline === false) {
-    return { deviceId, deviceName, canRestart: false, reason: "浏览器离线，无法执行重启", busy }
+    return { deviceId, deviceName, canRestart: false, reason: t("Browser is offline; cannot restart"), busy }
   }
   if (!deviceOnlineOf(device)) {
     return { deviceId, deviceName, canRestart: false, reason: SYSTEM_OPS_OFFLINE_TEXT, busy }
@@ -130,7 +131,7 @@ export function settingsPiRestartTargetOf(
   return { deviceId, deviceName, canRestart: true, reason: "", busy }
 }
 
-/** 统一生成左栏 / 手机首页 / 设置页的「重启 Pi」卡片与状态文案。 */
+/** Build shared "Restart Pi" card and status copy for sidebar, mobile home, and settings pages. */
 export function settingsPiRestartBannerOf({
   pendingRestart,
   phase,
@@ -147,18 +148,18 @@ export function settingsPiRestartBannerOf({
   if (phase === "running") {
     return {
       tone: "warn",
-      title: "正在重启 Pi…",
-      description: "正在重启所连设备上的 Pi 进程，完成后设置将自动生效",
-      buttonLabel: "重启中…",
+      title: t("Restarting Pi…"),
+      description: t("Restarting the Pi process on the connected device; settings will take effect automatically when complete"),
+      buttonLabel: t("Restarting…"),
       buttonDisabled: true,
     }
   }
   if (phase === "failed") {
     return {
       tone: "bad",
-      title: "重启 Pi 失败",
-      description: error?.trim() || "未能完成重启，可在「设备 › 系统操作」查看详细状态",
-      buttonLabel: "重试重启",
+      title: t("Failed to restart Pi"),
+      description: error?.trim() || t("Restart could not be completed. See “Devices › System actions” for details"),
+      buttonLabel: t("Retry restart"),
       buttonDisabled: !canRestart,
     }
   }
@@ -166,29 +167,29 @@ export function settingsPiRestartBannerOf({
     return {
       tone: "ok",
       title: SETTINGS_RESTART_APPLIED_TEXT,
-      description: "当前设置已同步到运行中的 Pi",
-      buttonLabel: "重启 Pi",
+      description: t("Current settings are synced to the running Pi"),
+      buttonLabel: t("Restart Pi"),
       buttonDisabled: !canRestart,
     }
   }
   if (pendingRestart) {
     return {
       tone: "warn",
-      title: "有设置待重启 Pi 生效",
-      description: canRestart ? "保存后需重启所连设备上的 Pi 进程才能生效" : unsupportedReason,
-      buttonLabel: "重启 Pi",
+      title: t("Settings are pending a Pi restart to take effect"),
+      description: canRestart ? t("The Pi process on the connected device must be restarted for changes to take effect after saving") : unsupportedReason,
+      buttonLabel: t("Restart Pi"),
       buttonDisabled: !canRestart,
     }
   }
   return {
     tone: "ok",
-    title: "重启 Pi",
+    title: t("Restart Pi"),
     description: canRestart
-      ? "重启所连设备上的 Pi 进程，让已写入配置文件的设置立即生效"
+      ? t("Restart the Pi process on the connected device to apply settings already written to the config file")
       : unsupportedReason,
-    buttonLabel: "重启 Pi",
+    buttonLabel: t("Restart Pi"),
     buttonDisabled: !canRestart,
   }
 }
 
-export const SETTINGS_PI_RESTART_TIMEOUT_TEXT = "重启超时，请检查设备连接或到「设备 › 系统操作」确认状态"
+export const SETTINGS_PI_RESTART_TIMEOUT_TEXT = t("Restart timed out. Check the device connection or confirm the status under “Devices › System actions”")

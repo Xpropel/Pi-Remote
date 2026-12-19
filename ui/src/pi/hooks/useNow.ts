@@ -1,18 +1,18 @@
 import { createContext, createElement, useContext, useEffect, useState, type ReactNode } from "react"
 
 /*
- * 容器的时钟（plan §7.0「要显示相对时间的容器，用 useNow(1000) 拿 now，再传进视图模型；视图模型自己不读时钟」）。
- * 开发画廊的 #/live 路由放一个 PiNowProvider，把 now 钉在 fixture 的 now 上，L2 对图才稳定；产品里不放 provider，按 intervalMs 走。
+ * Container clock (plan §7.0: "containers displaying relative time call useNow(1000) and pass now into view models; view models never read the clock").
+ * Dev gallery #/live route wraps a PiNowProvider pinning now to fixture's now for stable L2 comparison; product omits provider and ticks at intervalMs.
  */
 
 const PiNowContext = createContext<number | null>(null)
 
-/** 固定时钟：给了它，子树里的 useNow 都返回这个值、不起计时器 */
+/** Fixed clock: when provided, useNow inside the subtree returns this value with no timer */
 export function PiNowProvider({ now, children }: { now: number; children?: ReactNode }) {
   return createElement(PiNowContext.Provider, { value: now }, children)
 }
 
-/** 当前时刻（ms）：有 PiNowProvider 时返回固定值；否则每 intervalMs 更新一次 */
+/** Current timestamp (ms): returns fixed value when PiNowProvider is present; else updates every intervalMs */
 export function useNow(intervalMs = 1000): number {
   const fixed = useContext(PiNowContext)
   const [now, setNow] = useState(() => Date.now())

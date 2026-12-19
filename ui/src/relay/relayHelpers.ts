@@ -30,9 +30,10 @@ import { newCid } from "./protocol.ts"
 import { SWITCH_COMMANDS, type Notice, type NoticeCode, type SessionRecordInput } from "./relayTypes.ts"
 import { sessionTitleOf } from "./titleText.ts"
 import { textOf, type SendImage } from "./transcript.ts"
+import { translate as __piT } from "../i18n/index.ts"
 
-/** 存储安全封装：隐私模式 / 配额已满时 localStorage/sessionStorage 会抛异常，
- *  裸调用会让订阅流程半途中断（标题已换、正文还是旧会话、永远等不到 snapshot）。 */
+/** Safe storage wrapper: localStorage/sessionStorage can throw in private mode or when full;
+ *  unguarded calls would abort room switches mid-way (new title, stale body, hanging snapshot). */
 export const safeStore = {
   get(key: string): string | null {
     try { return window.localStorage.getItem(key) } catch { return null }
@@ -62,12 +63,12 @@ export function readStoredLazySelection(): LazySelection | null {
   return parseLazySelection(safeStore.session.get(LAZY_SESSION_STORAGE_KEY))
 }
 
-/** outbox 的存储：访问 window.localStorage 本身就可能抛（隐私模式），拿不到时 outbox 停用、退回"消息留在输入框" */
+/** Outbox storage: reading window.localStorage itself may throw (private mode), disabling outbox and keeping drafts in the composer */
 export function outboxStorage(): StorageLike | null {
   try { return window.localStorage } catch { return null }
 }
 
-/** 网页删掉的会话（deletedSessions.ts）：同 outbox，拿不到 localStorage 时不记，删掉的会话只是在侧栏里多留一会儿 */
+/** Sessions deleted from web (deletedSessions.ts): like outbox, skip persistence if localStorage is unavailable */
 export function deletedStorage(): DeletedSessionsStorage | null {
   try { return window.localStorage } catch { return null }
 }
@@ -76,7 +77,7 @@ export function newDedupeKey(): string {
   return "ob_" + newCid()
 }
 
-/** 只增 Set 的封顶：超过 max 时按插入顺序丢最旧的（Set 迭代顺序 = 插入顺序）。 */
+/** Cap an append-only Set: evict oldest entries in insertion order once size exceeds max. */
 export function capGrowingSet(set: Set<string>, max: number): void {
   while (set.size > max) {
     const oldest = set.values().next().value
@@ -85,7 +86,7 @@ export function capGrowingSet(set: Set<string>, max: number): void {
   }
 }
 
-/** relay 地址：自定义多服务器配置 > 构建时的 VITE_RELAY_URL > 同源 > 本机兜底。不接受链接里的地址，避免把查看端 token 发给别人。 */
+/** Relay URL: custom multi-server config > build-time VITE_RELAY_URL > same-origin > local fallback. Ignores URL query overrides to avoid leaking viewer tokens. */
 export function wsUrl(): string {
   const env = (import.meta as { env?: { VITE_RELAY_URL?: unknown } }).env?.VITE_RELAY_URL
   const envStr = env ? String(env) : ""
@@ -113,28 +114,28 @@ export function hasNoticeCode(notice: Notice, code: NoticeCode): boolean {
   return !!notice?.codes?.includes(code)
 }
 
-/** 只清带指定稳定类别的提示；新提示都带 codes，unrelated 的错误/结果提示不会被误清 */
+/** Clear only notices tagged with the given stable category code so unrelated errors/results remain intact */
 export function clearNoticeCode(prev: Notice, code: NoticeCode): Notice {
   return hasNoticeCode(prev, code) ? null : prev
 }
 
-/** 恢复在线时只清"连接/切换中"类提示：room_list 随任何人订阅都会广播，无差别清空会吞掉错误提示。
- *  只认稳定 code，不再用文案正则猜（错误文本也可能碰巧包含这些词）。 */
+/** On reconnect, clear only connectivity/switching notices: room_list broadcasts for any subscriber, so unconditional clears drop errors.
+ *  Match stable code only instead of guessing with text regexes. */
 export function clearConnectivity(prev: Notice): Notice {
   return hasNoticeCode(prev, "connectivity") ? null : prev
 }
 
-/** 命令丢失（没等到结果）时给用户的话：有副作用的命令要说清楚"可能已经执行了" */
+/** Copy shown when a command times out without a result: side-effecting commands warn that execution may already have occurred */
 export function lostMessageFor(command: string): string {
-  if (command === "regenerate") return "没有收到回应。重新生成可能仍在进行，请看会话再决定是否重试"
-  if (command === "compact") return "没有收到回应。压缩可能仍在后台进行，请稍看上下文占用再决定是否重压"
-  if (SWITCH_COMMANDS.has(command)) return "没有收到回应。成功与否以会话列表里出现的新会话为准"
-  if (command === "navigate_tree") return "没有收到回应。请确认当前分支后再决定是否重跳"
-  if (command === "prompt" || command === "steer" || command === "follow_up") return "没有收到回应。消息可能已经送达，请看会话再决定是否重发"
+  if (command === "regenerate") return __piT("No response received. Regeneration may still be in progress; check the session before deciding whether to retry")
+  if (command === "compact") return __piT("No response received. Compaction may still be running in the background; check context usage before deciding whether to compact again")
+  if (SWITCH_COMMANDS.has(command)) return __piT("No response received. Check whether a new session appears in the session list to confirm success")
+  if (command === "navigate_tree") return __piT("No response received. Confirm the current branch before deciding whether to jump again")
+  if (command === "prompt" || command === "steer" || command === "follow_up") return __piT("No response received. The message may have been delivered; check the session before deciding whether to resend")
   return COPY.requestTimeout
 }
 
-/** 扩展回包里的 session 行（改名/冷 fork）→ 前端清单行；字段不合法就丢弃，不让脏数据进列表。 */
+/** Extension reply session row (rename / cold fork) -> frontend list row; drops malformed entries to avoid dirty state. */
 export function sessionFileRow(value: unknown): SessionEntry | null {
   if (!value || typeof value !== "object" || Array.isArray(value)) return null
   const raw = value as Record<string, unknown>
@@ -212,10 +213,10 @@ export interface HeaderLineRelayLike {
   selectedDevice: Device | null
 }
 
-/** 页面头部的状态行（三套皮肤、桌面和手机共用一个口径；运行状态不在这里） */
+/** Header status line (shared across all skins, desktop, and phone; runtime status excluded) */
 export function headerLine(relay: HeaderLineRelayLike, room: RoomInfo | null): string {
   if (relay.lazySession && relay.lazySession.id === room?.id && relay.authed && (!relay.selectedDevice || relay.selectedDevice.online)) {
-    return ["待载入", room?.cwd ? cwdLabel(room.cwd) : "", relay.selectedDevice?.name || ""].filter(Boolean).join(" · ")
+    return [__piT("Pending load"), room?.cwd ? cwdLabel(room.cwd) : "", relay.selectedDevice?.name || ""].filter(Boolean).join(" · ")
   }
   return headerMeta({
     room,

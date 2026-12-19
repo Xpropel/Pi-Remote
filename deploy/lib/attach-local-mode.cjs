@@ -88,8 +88,8 @@ const {
 } = require("./attach-sysops.cjs");
 
 /**
- * 本机自检：把"为什么连不上/为什么启动不了"变成一条条可执行的结论。
- * 只读：不连本地 relay 鉴权、不写 .env、不动状态文件。
+ * Local diagnostics: turns common connection/launch failures into actionable findings.
+ * Read-only: does not authenticate against the relay, modify .env, or touch state files.
  */
 async function doctorMain(args, envPath, options = {}) {
   const out = options.writeOut || ((line) => console.log(line));
@@ -106,34 +106,34 @@ async function doctorMain(args, envPath, options = {}) {
   add("ok", `pi-remote attach ${ATTACH_VERSION}`, `${platform} · node ${process.versions.node}`);
   const major = Number(String(process.versions.node).split(".")[0]);
   const minor = Number(String(process.versions.node).split(".")[1]);
-  if (major < 22 || (major === 22 && minor < 18)) add("fail", "Node 版本太低", "需要 Node ≥ 22.18（前端测试与 pi 都依赖内置类型剥离）");
+  if (major < 22 || (major === 22 && minor < 18)) add("fail", "Node version is too old", "Requires Node >= 22.18 (frontend tests and pi rely on built-in type stripping)");
 
   const config = loadConfig(envPath, options.env || process.env, platform);
-  if (!fs.existsSync(envPath)) add("fail", "找不到 .env", envPath + "；先运行 node deploy/setup.cjs <relay地址>");
+  if (!fs.existsSync(envPath)) add("fail", ".env not found", envPath + "; run node deploy/setup.cjs <relay-url> first");
   else add("ok", ".env", envPath);
-  if (!config.relay) add("fail", "没有 PI_REMOTE_RELAY", "在 .env 里填 ws://<服务器>:7001");
-  else add("ok", "relay 地址", config.relay);
-  if (!config.deviceId) add("fail", "没有设备编号", "运行 " + initHint(platform) + "、" + pairHint(platform) + " 或 " + linkHint(platform));
-  else add("ok", "设备编号", config.deviceId);
-  // 设备身份钥（阶段 1）先读一次：钥设备按设计就没有设备令牌，令牌行的判定要参考它（只读，不生成）
+  if (!config.relay) add("fail", "Missing PI_REMOTE_RELAY", "Set ws://<server>:7001 in .env");
+  else add("ok", "Relay URL", config.relay);
+  if (!config.deviceId) add("fail", "Missing device ID", "Run " + initHint(platform) + ", " + pairHint(platform) + ", or " + linkHint(platform));
+  else add("ok", "Device ID", config.deviceId);
+  // Read device identity key once (Phase 1): key-based devices have no device token by design (read-only).
   const keyState = deviceKeyState(envPath, { env: options.env || process.env, deviceId: config.deviceId });
   const keyFile = keyState.file;
   const devKeys = keyState.state === "ok" || keyState.state === "unregistered" ? keyState.keys : null;
   const keyErr = keyState.state === "corrupt" ? keyState.error : null;
-  if (config.deviceToken) add("ok", "设备令牌", "已配对（不会打印）");
-  else if (config.token) add("warn", "只有共享令牌", "建议在网页「添加或管理设备」生成配对码，再运行 " + pairHint(platform) + "；或运行 " + linkHint(platform) + " 在本机出示二维码扫码链接");
-  else if (keyState.state === "ok") add("ok", "设备令牌", "无（本机已改用身份钥配对，见下一行）");
-  else add("fail", "没有任何令牌", "先配对：" + pairHint(platform) + "，或扫码链接：" + linkHint(platform));
+  if (config.deviceToken) add("ok", "Device token", "Paired (not printed)");
+  else if (config.token) add("warn", "Shared token only", "Generate a pairing code in the web UI (\"Add or manage devices\") and run " + pairHint(platform) + ", or run " + linkHint(platform) + " to link via QR code");
+  else if (keyState.state === "ok") add("ok", "Device token", "None (this device uses identity-key pairing; see next line)");
+  else add("fail", "No token or key configured", "Pair first: " + pairHint(platform) + ", or QR link: " + linkHint(platform));
 
-  // 身份钥行：只展示在不在、指纹、ACK 持仓数；私钥与 ACK 永不打印
-  if (keyErr) add("fail", "设备身份钥损坏", keyErr && keyErr.message ? keyErr.message : String(keyErr));
-  else if (keyState.state === "mismatch") add("warn", "设备身份钥", `钥文件属于另一台设备（编号 ${keyState.keys.deviceId}），本机用不上：${keyFile}`);
+  // Identity key row: shows presence, fingerprint, and ACK count only; private key and ACK are never printed.
+  if (keyErr) add("fail", "Device identity key corrupted", keyErr && keyErr.message ? keyErr.message : String(keyErr));
+  else if (keyState.state === "mismatch") add("warn", "Device identity key", `Key file belongs to another device (ID ${keyState.keys.deviceId}) and cannot be used here: ${keyFile}`);
   else if (devKeys) {
-    add("ok", "设备身份钥", `指纹 ${formatFingerprint(keyFingerprint(devKeys.sign.pub))} · ${keyFile}`);
+    add("ok", "Device identity key", `Fingerprint ${formatFingerprint(keyFingerprint(devKeys.sign.pub))} · ${keyFile}`);
     const ackCount = devKeys.contentKeys && typeof devKeys.contentKeys === "object" ? Object.keys(devKeys.contentKeys).filter((k) => typeof devKeys.contentKeys[k] === "string" && devKeys.contentKeys[k]).length : 0;
-    if (ackCount > 0) add("ok", "账号内容钥", `本机持有 ${ackCount} 个账号的 ACK（只存钥文件，从不打印）`);
-    if (keyState.state === "unregistered") add("warn", "设备身份钥", "这把钥尚未登记到 relay（钥文件里还没有设备编号）：下一次配对会登记它");
-  } else add("warn", "设备身份钥", "尚未生成（配对 " + pairHint(platform) + " 或 " + linkHint(platform) + " 时自动生成）；当前仍走令牌鉴权");
+    if (ackCount > 0) add("ok", "Account content key", `Holds ACKs for ${ackCount} account(s) (stored only in key file, never printed)`);
+    if (keyState.state === "unregistered") add("warn", "Device identity key", "Not registered with the relay yet (no device ID inside key file); the next pairing will register it");
+  } else add("warn", "Device identity key", "Not generated yet (created automatically by " + pairHint(platform) + " or " + linkHint(platform) + "); currently using token auth");
 
   // Authentication posture section (Phase 4, K-1): folds the local facts
   // above into one verdict — how the relay will classify this device,
@@ -141,31 +141,31 @@ async function doctorMain(args, envPath, options = {}) {
   // one-command upgrade applies. Read-only inference; no connection is
   // opened here (the live check lives in --upgrade-to-key's verification).
   const posture = authPostureOf({ deviceId: config.deviceId, deviceToken: config.deviceToken, sharedToken: config.token, keyState: keyState.state });
-  if (posture.mode === "key") add("ok", "鉴权姿态", "钥鉴权（auth=key）：连接走挑战-签名，relay 对已登记公钥的设备拒绝令牌降级");
-  else if (posture.mode === "token") add("warn", "鉴权姿态", "令牌鉴权（auth=token）：设备在 relay 名册里显示为令牌登录（旧）");
-  else if (posture.mode === "legacy") add("warn", "鉴权姿态", "只有共享令牌（auth=legacy）：没有本机设备身份，建议配对领取本机凭据");
-  else add("fail", "鉴权姿态", "没有任何可用凭据，relay 不会接受本机连接");
-  if (posture.leftoverToken) add("warn", ".env 残存令牌", "PI_REMOTE_DEVICE_TOKEN 还在：钥鉴权优先、它已冗余（登记钥时 relay 已作废该设备的令牌行）；删掉这一行即可，" + upgradeHint(platform) + " 也会顺带清理");
-  if (posture.upgrade === "eligible") add("info", "升级到钥模式", "可一条命令完成：" + upgradeHint(platform) + "（先在网页「添加或管理设备」生成一枚新配对码）");
-  else if (posture.upgrade === "not-needed") add("ok", "升级到钥模式", "已是钥模式，无需升级");
-  else if (posture.upgrade === "blocked-mismatch") add("warn", "升级到钥模式", "被钥文件归属挡住：先按上方身份钥一行处理那把别台设备的钥，再运行 " + upgradeHint(platform));
-  else if (posture.upgrade === "blocked-corrupt") add("warn", "升级到钥模式", "被损坏的钥文件挡住：先按上方提示处理，再运行 " + upgradeHint(platform));
-  else add("info", "升级到钥模式", "先配对一次（" + pairHint(platform) + "）：配对本身就会登记钥、停发令牌");
+  if (posture.mode === "key") add("ok", "Auth posture", "Key auth (auth=key): uses challenge-response; relay rejects token downgrade for key-registered devices");
+  else if (posture.mode === "token") add("warn", "Auth posture", "Token auth (auth=token): device appears as legacy token login on the relay roster");
+  else if (posture.mode === "legacy") add("warn", "Auth posture", "Shared token only (auth=legacy): no per-device identity; pairing is recommended");
+  else add("fail", "Auth posture", "No usable credentials; relay will reject this device");
+  if (posture.leftoverToken) add("warn", "Leftover token in .env", "PI_REMOTE_DEVICE_TOKEN is still present even though key auth superseded it (revoked on registration); remove the line, or run " + upgradeHint(platform) + " to clean it up");
+  if (posture.upgrade === "eligible") add("info", "Upgrade to key mode", "Ready in one command: " + upgradeHint(platform) + " (generate a new pairing code in the web UI under \"Add or manage devices\" first)");
+  else if (posture.upgrade === "not-needed") add("ok", "Upgrade to key mode", "Already using key mode");
+  else if (posture.upgrade === "blocked-mismatch") add("warn", "Upgrade to key mode", "Blocked by key file mismatch: resolve the identity key warning above, then run " + upgradeHint(platform));
+  else if (posture.upgrade === "blocked-corrupt") add("warn", "Upgrade to key mode", "Blocked by corrupted key file: follow the hint above, then run " + upgradeHint(platform));
+  else add("info", "Upgrade to key mode", "Pair once first (" + pairHint(platform) + "); pairing registers a key and stops issuing tokens");
 
   if (config.relay) {
     const safety = attachRelaySafetyError(config.relay, { allowRemote: args.allowRemote });
-    if (safety) add("warn", "非本地 relay（--doctor 只做 TCP 探测，不鉴权）", "本地真实测试请用 127.0.0.1 + --env；确需远端时加 --allow-remote");
+    if (safety) add("warn", "Non-local relay (--doctor only runs a TCP probe without auth)", "For local live tests use 127.0.0.1 + --env; pass --allow-remote when remote is intentional");
     const r = await probe(config.relay);
-    if (r.ok) add("ok", "relay 端口可达", config.relay);
-    else add("fail", "relay 连不上", `${config.relay}：${r.error || "未知错误"}；检查地址、安全组、服务是否在跑`);
+    if (r.ok) add("ok", "Relay port reachable", config.relay);
+    else add("fail", "Relay unreachable", `${config.relay}: ${r.error || "Unknown error"}; check the URL, firewall/security group, and relay service`);
   }
 
   const piInfo = findPiInfo(spawnSyncImpl, options.env || process.env, platform);
-  if (!piInfo) add("fail", "找不到 pi", "安装 pi 或设置 PI_REMOTE_PI_BIN");
+  if (!piInfo) add("fail", "pi not found", "Install pi or set PI_REMOTE_PI_BIN");
   else {
-    // P13 deploy 低-6：用户写死的路径要先验存在 + 可执行（Windows 还按扩展名），不能 spawn 失败还报 ✓
+    // P13 deploy low-6: validate existence and execute permissions for explicit paths (plus extension on Windows).
     const problem = piInfo.path === "pi" ? "" : piBinaryProblem(piInfo.path, platform);
-    if (problem) add("fail", "pi 路径不可用", `${problem}；改 PI_REMOTE_PI_BIN 或重新安装 pi`);
+    if (problem) add("fail", "pi path unusable", `${problem}; update PI_REMOTE_PI_BIN or reinstall pi`);
     else {
       let version = "";
       try {
@@ -173,20 +173,20 @@ async function doctorMain(args, envPath, options = {}) {
         if (r && r.status === 0) version = String(r.stdout || "").trim().split("\n")[0];
       } catch {}
       if (version) add("ok", "pi", `${piInfo.path} · ${version}`);
-      else if (piInfo.from === "PATH") add("fail", "pi 无法运行", `${piInfo.path} --version 没有正常返回；重装 pi 或改 PI_REMOTE_PI_BIN`);
-      else add("warn", "pi", `${piInfo.path}（--version 没有正常返回，可能装坏了）`);
+      else if (piInfo.from === "PATH") add("fail", "pi failed to run", `${piInfo.path} --version did not exit cleanly; reinstall pi or update PI_REMOTE_PI_BIN`);
+      else add("warn", "pi", `${piInfo.path} (--version did not exit cleanly; installation may be broken)`);
     }
   }
 
   const extDir = path.join(options.env && options.env.PI_CODING_AGENT_DIR ? String(options.env.PI_CODING_AGENT_DIR) : path.join(os.homedir(), ".pi", "agent"), "extensions");
   const extFile = path.join(extDir, "pi-remote-sync.ts");
   const repoExt = path.join(ROOT, "extension", "pi-remote-sync.ts");
-  if (!fs.existsSync(extFile)) add("fail", "pi 扩展未安装", "运行 deploy/sync-extension.sh" + (platform === "win32" ? "（Windows：deploy\\sync-extension.ps1）" : ""));
+  if (!fs.existsSync(extFile)) add("fail", "pi extension not installed", "Run deploy/sync-extension.sh" + (platform === "win32" ? " (Windows: deploy\\sync-extension.ps1)" : ""));
   else {
     const a = md5File(extFile);
     const b = md5File(repoExt);
-    if (a && b && a !== b) add("warn", "扩展与仓库版本不同", "重启 pi 前运行 deploy/sync-extension.sh 同步");
-    else add("ok", "pi 扩展", extFile);
+    if (a && b && a !== b) add("warn", "Extension differs from repo", "Run deploy/sync-extension.sh before restarting pi");
+    else add("ok", "pi extension", extFile);
   }
 
   // Same resolution as the window itself: an override that lives only in the
@@ -196,7 +196,7 @@ async function doctorMain(args, envPath, options = {}) {
   try {
     state = JSON.parse(fs.readFileSync(stateFile, "utf8"));
   } catch {}
-  if (!state) add("ok", "连接窗口", "当前没开（设备离线）");
+  if (!state) add("ok", "Attach window", "Not running (device offline)");
   else {
     const pid = Number(state.pid);
     let alive = false;
@@ -208,10 +208,10 @@ async function doctorMain(args, envPath, options = {}) {
     }
     const hasExp = state.expiresAt != null && state.expiresAt !== "";
     const remain = hasExp ? Number(state.expiresAt) - Date.now() : Infinity;
-    if (!alive) add("warn", "连接窗口状态文件是残留", `pid ${pid} 已不在；下次 attach 会自动清掉`);
-    else if (hasExp && Number.isFinite(remain) && remain <= 0) add("warn", "连接窗口已到期", "attach 会自行断开；重新运行 attach");
-    else if (hasExp && Number.isFinite(remain)) add("ok", "连接窗口", `pid ${pid} · 剩余 ${formatRemain(remain)}`);
-    else add("ok", "连接窗口", `pid ${pid}`);
+    if (!alive) add("warn", "Stale attach state file", `pid ${pid} is gone; the next attach run will clean it up`);
+    else if (hasExp && Number.isFinite(remain) && remain <= 0) add("warn", "Attach window expired", "attach will disconnect automatically; run attach again");
+    else if (hasExp && Number.isFinite(remain)) add("ok", "Attach window", `pid ${pid} · ${formatRemain(remain)} remaining`);
+    else add("ok", "Attach window", `pid ${pid}`);
   }
 
   const picked = resolveLauncher(config.launcher, platform);
@@ -223,42 +223,42 @@ async function doctorMain(args, envPath, options = {}) {
         terminalOk = !!(r && !r.error && r.status === 0);
       } catch {}
     }
-    add(terminalOk ? "ok" : "fail", "Terminal 拉起方式", terminalOk ? `Terminal 新窗口 · 等会话上线 ${config.launchWaitMs || TERMINAL_LAUNCH_WAIT_MS}ms` : "找不到 Terminal.app；改设 PI_REMOTE_LAUNCHER=tmux");
+    add(terminalOk ? "ok" : "fail", "Terminal launcher", terminalOk ? `New Terminal window · wait ${config.launchWaitMs || TERMINAL_LAUNCH_WAIT_MS}ms for session` : "Terminal.app not found; set PI_REMOTE_LAUNCHER=tmux");
   } else if (picked.launcher === "tmux") {
     const tmux = probeTmux(spawnSyncImpl);
-    // P13 deploy 低-1：提示按平台/发行版给（Linux 上不能让人 brew install tmux）
+    // P13 deploy low-1: give a platform/distro-specific install hint (never suggest brew on Linux).
     const installHint = tmuxInstallHint(platform);
-    add(tmux ? "ok" : "fail", "tmux 拉起方式", tmux ? `${tmux.version}${tmux.keepFailed ? "" : "（<3.2，失败现场留不住）"}` : "找不到 tmux；" + installHint);
+    add(tmux ? "ok" : "fail", "tmux launcher", tmux ? `${tmux.version}${tmux.keepFailed ? "" : " (<3.2, failed panes cannot be kept)"}` : "tmux not found; " + installHint);
   } else {
     add(
       "ok",
-      "拉起方式",
+      "Launcher",
       platform === "win32"
-        ? `新控制台 · 等会话上线 ${config.launchWaitMs || WIN_LAUNCH_WAIT_MS}ms`
+        ? `New console · wait ${config.launchWaitMs || WIN_LAUNCH_WAIT_MS}ms for session`
         : picked.launcher,
     );
   }
-  if (picked.warning) add("warn", "拉起方式配置", picked.warning);
+  if (picked.warning) add("warn", "Launcher config", picked.warning);
 
   const doctorEnv = options.env || process.env;
   if (platform !== "win32" && (picked.launcher === "tmux" || platform === "linux")) {
     const locale = currentLocale(doctorEnv);
     const injected = tmuxLocaleOverride(spawnSyncImpl, doctorEnv, platform);
-    if (localeIsUtf8(locale)) add("ok", "语言环境", locale);
-    else if (injected) add("warn", "语言环境", `${locale || "未设置"}：tmux 调用已注入 ${injected}（tmux 3.4 在非 UTF-8 下会净化制表符）`);
-    else add("warn", "语言环境", `${locale || "未设置"}：本机没有可用的 UTF-8 locale，tmux 输出按兼容格式解析（中文可能乱码）；建议 export LANG=C.UTF-8`);
+    if (localeIsUtf8(locale)) add("ok", "Locale", locale);
+    else if (injected) add("warn", "Locale", `${locale || "unset"}: injecting ${injected} for tmux calls (tmux 3.4 sanitizes tabs in non-UTF-8 locales)`);
+    else add("warn", "Locale", `${locale || "unset"}: no UTF-8 locale available; using fallback tmux output parsing (non-ASCII text may garble); consider export LANG=C.UTF-8`);
   }
 
   if (platform === "darwin" && config.keepAwake) {
     const ok = isExecutableFile("/usr/bin/caffeinate");
-    add(ok ? "ok" : "warn", "防休眠", ok ? "caffeinate 可用" : "找不到 caffeinate；不影响连接");
+    add(ok ? "ok" : "warn", "Keep awake", ok ? "caffeinate available" : "caffeinate not found (does not affect connectivity)");
   } else if (platform === "linux" && config.keepAwake) {
-    // 不只看文件在不在：没有可执行位同样起不来（P13 deploy 低-2 的核对项）
+    // Verify execute permission as well as existence (P13 deploy low-2).
     const ok = ["/usr/bin/systemd-inhibit", "/bin/systemd-inhibit"].some((p) => isExecutableFile(p)) || !!findOnPath(["systemd-inhibit"], "linux", options.env || process.env);
     add(
       ok ? "ok" : "warn",
-      "防休眠",
-      ok ? "systemd-inhibit 可用（非 idle/sleep 阻断；非登录会话没有 polkit 权限时会自动放弃，不影响连接）" : "找不到 systemd-inhibit；防休眠没开，不影响连接",
+      "Keep awake",
+      ok ? "systemd-inhibit available (idle/sleep inhibit; skipped automatically if polkit denies non-login sessions)" : "systemd-inhibit not found; keep-awake disabled (does not affect connectivity)",
     );
   }
 
@@ -270,77 +270,76 @@ async function doctorMain(args, envPath, options = {}) {
         return true;
       }
     });
-    if (missing.length) add("warn", "项目白名单有目录不存在", missing.map(displayPathOf).join("；"));
-    else add("ok", "项目白名单", config.projects.map(displayPathOf).join("；"));
+    if (missing.length) add("warn", "Missing directories in project allowlist", missing.map(displayPathOf).join("; "));
+    else add("ok", "Project allowlist", config.projects.map(displayPathOf).join("; "));
   } else {
-    add("warn", "项目白名单为空", "网页上看不到可新建会话的目录；在 .env 填 PI_REMOTE_PROJECTS");
+    add("warn", "Project allowlist is empty", "No directories will appear for starting new sessions in the web UI; set PI_REMOTE_PROJECTS in .env");
   }
 
-  // P9 C：浏览根目录（网页「打开文件夹…」只用这些根目录；空 = 关闭）
+  // P9 C: browse roots (empty = disabled when explicitly turned off).
   if (config.browseRoots && config.browseRoots.length) {
-    add("ok", "浏览根目录", config.browseRoots.join("；"));
+    add("ok", "Browse roots", config.browseRoots.join("; "));
   } else {
-    add("info", "浏览根目录", "已关闭（PI_REMOTE_BROWSE_ROOTS 为空时缺省家目录；off/0/false 关闭浏览）");
+    add("info", "Browse roots", "Disabled (PI_REMOTE_BROWSE_ROOTS defaults to home directory when empty; off/0/false disables)");
   }
-  // P9 B：删除方式与反向同步
+  // P9 B: delete method and reverse sync.
   const trash = hasTrashCommand(platform, options.env || process.env);
-  add(trash ? "ok" : "info", "删除方式", trash ? "PATH 里有 trash：网页删除会先移进废纸篓" : "PATH 里没有 trash：网页删除会直接删文件（不可恢复）");
+  add(trash ? "ok" : "info", "Delete method", trash ? "trash found on PATH: deletes from web UI move files to Trash" : "trash not found on PATH: deletes from web UI unlink files permanently");
   const rescanMs = Number(config.libraryRescanMs) > 0 ? Math.max(LIBRARY_RESCAN_MIN_MS, Number(config.libraryRescanMs)) : LIBRARY_RESCAN_MS;
-  add("info", "清单反扫", `每 ${Math.round(rescanMs / 1000)}s 对一次本机会话目录（PI_REMOTE_LIBRARY_RESCAN_MS，下限 5s）`);
+  add("info", "Manifest rescan", `Every ${Math.round(rescanMs / 1000)}s (PI_REMOTE_LIBRARY_RESCAN_MS, min 5s)`);
 
   const viewerPort = Number((options.env && options.env.PI_REMOTE_VIEWER_PORT) || process.env.PI_REMOTE_VIEWER_PORT) || 7002;
   const viewer = viewerUrlFromRelay(config.relay, viewerPort);
-  if (config.relay) add("ok", "viewer 地址", viewer);
+  if (config.relay) add("ok", "Viewer URL", viewer);
 
-  // 免服务器（本地）模式：配置一致性、本地 relay 存活、cloudflared 准备情况、
-  // 以及对管家记录在案的运行中隧道参数做目标核对（设计 §5.3：只许指向 viewer 端口）
+  // Serverless (local) mode checks: config consistency, local relay health, cloudflared status,
+  // and verification of any recorded running tunnel args (design §5.3: viewer port only).
   const modeInfo = localModeInfo(config.relay, options.root || ROOT);
   if (modeInfo.configExists) {
-    if (modeInfo.local) add("ok", "免服务器模式", "本地 relay 配置在位（" + modeInfo.configPath + "），attach 开窗时当管家拉起本机 relay");
-    else add("warn", "本地 relay 配置对不上", "relay/config.json 在，但 .env 的 PI_REMOTE_RELAY 不是指向它的本机回环地址；attach 不会接管这个 relay");
+    if (modeInfo.local) add("ok", "Serverless mode", "Local relay config present (" + modeInfo.configPath + "); attach manages the local relay");
+    else add("warn", "Local relay config mismatch", "relay/config.json exists, but PI_REMOTE_RELAY in .env does not point to its loopback port; attach will not manage it");
     const healthy = await (options.healthProbe || ((port) => httpHealthz(port, 1500)))(modeInfo.viewerPort);
-    if (healthy) add("ok", "本地 relay", `http://127.0.0.1:${modeInfo.viewerPort}/healthz 正常`);
-    else add("info", "本地 relay", "当前没在跑（开 attach 窗口时自动拉起，不用手动管）");
+    if (healthy) add("ok", "Local relay", `http://127.0.0.1:${modeInfo.viewerPort}/healthz OK`);
+    else add("info", "Local relay", "Not currently running (started automatically when attach opens)");
     const cfLib = loadCloudflaredLib();
     let cfDetail = "";
     if (cfLib) {
       try {
         const resolved = await (options.resolveCloudflared || ((o) => cfLib.resolveCloudflared(o)))({ allowDownload: false, env: options.env || process.env });
-        cfDetail = `${resolved.bin}（${resolved.source === "path" ? "系统已装" : resolved.source === "cache" ? "已下载缓存" : "已指定"}）`;
+        cfDetail = `${resolved.bin} (${resolved.source === "path" ? "installed on system" : resolved.source === "cache" ? "cached download" : "explicit path"})`;
       } catch {}
     }
     if (cfDetail) add("ok", "cloudflared", cfDetail);
-    else add("info", "cloudflared", "还没准备：第一次开隧道（--tunnel / --share）时自动从官方 Release 下载钉死版本并校验哈希（约 40MB）");
+    else add("info", "cloudflared", "Not installed yet: downloaded automatically from the pinned GitHub Release with SHA256 check on first --tunnel / --share (~40 MB)");
     let keeperRec = null;
     try {
       keeperRec = JSON.parse(fs.readFileSync(keeperStatePath(options.env || process.env), "utf8"));
     } catch {}
     if (keeperRec && Array.isArray(keeperRec.tunnelArgs) && keeperRec.tunnelArgs.length) {
-      const verdict = cfLib ? cfLib.verifyTunnelArgsSafe(keeperRec.tunnelArgs, { viewerPort: modeInfo.viewerPort, localPort: modeInfo.localPort }) : "cloudflared 模块缺失，无法核对";
-      if (!verdict) add("ok", "隧道目标核对", `记录中的隧道只指向 viewer 端口 ${modeInfo.viewerPort}，本地通道 ${modeInfo.localPort} 未进隧道${keeperRec.tunnelUrl ? "；当前网址 " + keeperRec.tunnelUrl : ""}`);
-      else add("fail", "隧道目标异常", verdict);
+      const verdict = cfLib ? cfLib.verifyTunnelArgsSafe(keeperRec.tunnelArgs, { viewerPort: modeInfo.viewerPort, localPort: modeInfo.localPort }) : "cloudflared module missing; unable to verify";
+      if (!verdict) add("ok", "Tunnel target check", `Recorded tunnel targets viewer port ${modeInfo.viewerPort} only; local channel ${modeInfo.localPort} is excluded${keeperRec.tunnelUrl ? "; current URL " + keeperRec.tunnelUrl : ""}`);
+      else add("fail", "Tunnel target anomaly", verdict);
     }
   }
 
   const logFile = path.join(os.homedir(), ".pi", "agent", "pi-remote-sync.log");
   try {
     const tail = fs.readFileSync(logFile, "utf8").trim().split(/\r?\n/).slice(-3);
-    if (tail.length) add("info", "扩展日志（末 3 行）", tail.join(" / ").slice(0, 300));
+    if (tail.length) add("info", "Extension log (last 3 lines)", tail.join(" / ").slice(0, 300));
   } catch {}
 
   const icon = { ok: "✓", warn: "!", fail: "✗", info: "·" };
   out(`pi-remote doctor · ${platformLabel(platform)}`);
-  for (const row of rows) out(`${icon[row.level]} ${row.name}${row.detail ? "：" + row.detail : ""}`);
-  out(fails ? `${fails} 项需要处理` : "全部通过");
+  for (const row of rows) out(`${icon[row.level]} ${row.name}${row.detail ? ": " + row.detail : ""}`);
+  out(fails ? `${fails} issue(s) need attention` : "All checks passed");
   return fails ? 1 : 0;
 }
 
 /**
- * --pair / --link 共用落盘：把签发结果写进 .env（令牌不打印），写完收紧文件权限。
- * keyCtx 在场时一并写钥文件路径（只有路径、没有钥料——扩展凭它找钥文件，设计 §3.1）。
- * 钥形态（result.keyRegistered）：没有令牌可写，把 .env 里的旧设备令牌清空——relay 在
- * 登记钥时已作废该设备的令牌行（设计 §3.4），本机留着残值只会诱使扩展误走令牌路；
- * 随后回填钥文件的 deviceId，并在本机是首台钥设备时生成自持 ACK（finalizePairKeys）。
+ * Shared persistence for --pair / --link: writes pairing output to .env (without printing tokens) and enforces 0600.
+ * When keyCtx is present, stores only the key file path (design §3.1).
+ * In key mode (result.keyRegistered), clears any old device token (revoked by relay, design §3.4),
+ * writes the relay-assigned deviceId into the key file, and self-mints an ACK if first key device.
  */
 function persistPairResult(args, envPath, config, result, keyCtx = null) {
   const vars = { PI_REMOTE_DEVICE_ID: result.deviceId, PI_REMOTE_DEVICE_TOKEN: result.deviceToken || "" };
@@ -348,7 +347,7 @@ function persistPairResult(args, envPath, config, result, keyCtx = null) {
   if (args.relay && args.relay !== config.relay) vars.PI_REMOTE_RELAY = args.relay;
   if (!config.deviceName || !fs.existsSync(envPath)) vars.PI_REMOTE_DEVICE_NAME = config.deviceName;
   writeEnvVars(envPath, vars);
-  // 设备令牌已落盘：再显式收紧一次，避免旧 .env 的宽权限被 writeEnvVars 之外的路径沿用
+  // Tighten permissions explicitly even if an older .env had broader mode.
   restrictEnvFileMode(envPath);
   if (keyCtx) {
     keyCtx.keys = syncDeviceKeyId(keyCtx.file, keyCtx.keys, result.deviceId);
@@ -356,14 +355,14 @@ function persistPairResult(args, envPath, config, result, keyCtx = null) {
   }
 }
 
-/** --pair：换设备令牌并写进 .env；已有的设备编号带上，名册和会话清单保持不变 */
+/** --pair: exchange a pairing code for credentials and save to .env (preserving existing device ID). */
 async function pairMain(args, envPath, options = {}) {
   const out = options.writeOut || ((line) => console.log(line));
   const error = options.writeErr || ((line) => console.error(line));
   const config = loadConfig(envPath, options.env || process.env, options.platform || HOST_PLATFORM);
   const relay = args.relay || config.relay;
   if (!relay) {
-    error("不知道 relay 地址：加上 --relay ws://<服务器>:7001，或先在 .env 里配 PI_REMOTE_RELAY");
+    error("Relay URL is unknown: pass --relay ws://<server>:7001 or set PI_REMOTE_RELAY in .env");
     return 1;
   }
   if (options.enforceSafety === true) {
@@ -374,8 +373,7 @@ async function pairMain(args, envPath, options = {}) {
     }
     if (!isLocalRelayHost(relayHostOf(relay) || "")) printRemoteRelayWarning(relay, envPath);
   }
-  // 身份钥（阶段 1）：配对前确保本机有钥（没有就生成）；钥文件损坏直接报错停下，
-  // 不许悄悄退回令牌配对——那会把损坏伪装成「新设备」，还可能把已登记的身份顶掉
+  // Identity key (Phase 1): ensure a key exists before pairing; stop loudly if corrupt (never silently fall back to token).
   let keyCtx = null;
   try {
     keyCtx = ensureDeviceKeys(envPath, { env: options.env || process.env, deviceId: config.deviceId });
@@ -383,7 +381,7 @@ async function pairMain(args, envPath, options = {}) {
     error(e && e.message ? e.message : String(e));
     return 1;
   }
-  out(`正在向 ${relay} 配对…`);
+  out(`Pairing with ${relay}...`);
   const result = await requestPairing({
     relay,
     code: args.pair,
@@ -396,7 +394,7 @@ async function pairMain(args, envPath, options = {}) {
     timeoutMs: options.timeoutMs,
   });
   if (!result.ok) {
-    error(`配对失败（${result.code}）：${result.error}`);
+    error(`Pairing failed (${result.code}): ${result.error}`);
     return 1;
   }
   persistPairResult(args, envPath, config, result, keyCtx);
@@ -407,15 +405,15 @@ async function pairMain(args, envPath, options = {}) {
   const pairWasUpgrade = !!(result.keyRegistered && config.deviceToken);
   if (pairWasUpgrade) removeEnvVars(envPath, ["PI_REMOTE_DEVICE_TOKEN"]);
   if (result.keyRegistered) {
-    out(`配对成功：设备 ${result.deviceId}，身份钥已登记（指纹 ${formatFingerprint(keyFingerprint(keyCtx.keys.sign.pub))}），本机不再使用设备令牌`);
-    if (pairWasUpgrade) out("本机原以令牌配对：已顺带完成令牌→钥升级，.env 里的设备令牌行已删除（旧令牌已在 relay 侧作废）。");
-    out(`钥文件：${keyCtx.file}（0600，含私钥，切勿外传）；.env 里只写了它的路径`);
-    if (accountAckOf(keyCtx.keys, result.accountId)) out("本机持有本账号的内容钥 ACK（只存钥文件，从不打印）。");
-    else if (result.hasKeyHolder === true) out("本账号已有持钥设备，本机尚未持有内容钥（ACK）：上线后会自动向持钥设备索取；若那台设备已不在，请在那台设备上处理，或走重新交付。");
-    out("下一步：重启正在运行的 pi（扩展启动时读取钥文件），然后运行 attach 打开连接窗口。");
+    out(`Paired: device ${result.deviceId}, identity key registered (fingerprint ${formatFingerprint(keyFingerprint(keyCtx.keys.sign.pub))}); device tokens are no longer used`);
+    if (pairWasUpgrade) out("This device previously used a token: upgraded to key mode and removed PI_REMOTE_DEVICE_TOKEN from .env (old token revoked on relay).");
+    out(`Key file: ${keyCtx.file} (mode 0600, contains private key -- do not share); .env stores only its path`);
+    if (accountAckOf(keyCtx.keys, result.accountId)) out("This device holds the account content key (ACK) (stored only in key file, never printed).");
+    else if (result.hasKeyHolder === true) out("Another key-holding device already exists for this account; this device will request the ACK automatically when online. If that device is gone, manage it there or redistribute the key.");
+    out("Next: restart any running pi instances (the extension loads the key file on startup), then run attach to open a connection window.");
   } else {
-    out(`配对成功：设备 ${result.deviceId}，令牌已写入 ${envPath}（令牌不打印，.env 权限 600）`);
-    out("下一步：重启正在运行的 pi（扩展启动时读取令牌），然后运行 attach 打开连接窗口。");
+    out(`Paired: device ${result.deviceId}, token saved to ${envPath} (token not printed, mode 0600)`);
+    out("Next: restart any running pi instances (the extension reads the token on startup), then run attach to open a connection window.");
   }
   return 0;
 }
@@ -441,7 +439,7 @@ async function upgradeMain(args, envPath, options = {}) {
   const config = loadConfig(envPath, options.env || process.env, platform);
   const relay = args.relay || config.relay;
   if (!relay) {
-    error("不知道 relay 地址：加上 --relay ws://<服务器>:7001，或先在 .env 里配 PI_REMOTE_RELAY");
+    error("Relay URL is unknown: pass --relay ws://<server>:7001 or set PI_REMOTE_RELAY in .env");
     return 1;
   }
   if (options.enforceSafety === true) {
@@ -464,26 +462,26 @@ async function upgradeMain(args, envPath, options = {}) {
     return 1;
   }
   if (ks.state === "mismatch") {
-    error(`钥文件属于另一台设备（编号 ${ks.keys.deviceId}），不能拿来给本机升级：${ks.file}。先备份并移走该钥文件，再重新运行本命令；本机文件未做任何更改。`);
+    error(`Key file belongs to another device (ID ${ks.keys.deviceId}) and cannot upgrade this host: ${ks.file}. Back up and move that key file, then re-run; no local files were changed.`);
     return 1;
   }
   if (ks.state === "ok") {
-    out(`本机已是钥模式（指纹 ${formatFingerprint(keyFingerprint(ks.keys.sign.pub))}），无需升级。`);
+    out(`Already in key mode (fingerprint ${formatFingerprint(keyFingerprint(ks.keys.sign.pub))}); no upgrade needed.`);
     if (config.deviceToken) {
       // Key mode is in effect but a token line is still on disk: dead weight
       // (the relay refuses token auth for key-registered devices) — remove
       // the whole line, like a completed upgrade would have.
       removeEnvVars(envPath, ["PI_REMOTE_DEVICE_TOKEN"]);
-      out("已顺带删除 .env 里残存的 PI_REMOTE_DEVICE_TOKEN 行（钥模式下它已无用）。");
+      out("Removed leftover PI_REMOTE_DEVICE_TOKEN line from .env (unused in key mode).");
     }
     return 0;
   }
   if (!config.deviceId) {
-    error("本机还没有设备编号：先运行 " + initHint(platform) + " 并配对一次，拿到设备编号与令牌后再升级。");
+    error("No device ID configured yet: run " + initHint(platform) + " and pair once before upgrading.");
     return 1;
   }
   if (!config.deviceToken) {
-    error("本机没有设备令牌可供出示：升级校验需要旧令牌证明这台设备归你。没有令牌就直接 " + pairHint(platform) + " 重新配对——配对本身就会登记钥。");
+    error("No device token found: upgrading requires the old token to prove ownership. Run " + pairHint(platform) + " directly to pair with a key.");
     return 1;
   }
 
@@ -498,10 +496,10 @@ async function upgradeMain(args, envPath, options = {}) {
     error(e && e.message ? e.message : String(e));
     return 1;
   }
-  out(keyCtx.created ? `已生成设备身份钥（指纹 ${formatFingerprint(keyFingerprint(keyCtx.keys.sign.pub))}），钥文件：${keyCtx.file}（0600，含私钥，切勿外传）` : `使用本机已有的身份钥（指纹 ${formatFingerprint(keyFingerprint(keyCtx.keys.sign.pub))}）`);
+  out(keyCtx.created ? `Generated device identity key (fingerprint ${formatFingerprint(keyFingerprint(keyCtx.keys.sign.pub))}), key file: ${keyCtx.file} (mode 0600, contains private key -- do not share)` : `Using existing local identity key (fingerprint ${formatFingerprint(keyFingerprint(keyCtx.keys.sign.pub))})`);
 
   // Step 3: one pairing round presenting keys + the old token together.
-  out(`正在向 ${relay} 发起升级配对…`);
+  out(`Starting upgrade pairing with ${relay}...`);
   const result = await requestPairing({
     relay,
     code: args.upgradeToKey,
@@ -514,7 +512,7 @@ async function upgradeMain(args, envPath, options = {}) {
     timeoutMs: options.timeoutMs,
   });
   if (!result.ok) {
-    error(`升级配对失败（${result.code}）：${result.error}。钥文件已保留，修好后重跑本命令会复用同一把钥。`);
+    error(`Upgrade pairing failed (${result.code}): ${result.error}. Key file was kept; retrying will reuse the same key.`);
     return 1;
   }
   if (!result.keyRegistered) {
@@ -524,7 +522,7 @@ async function upgradeMain(args, envPath, options = {}) {
     // the device stays online exactly as before, and leave the key file in
     // place for the retry after the relay is upgraded.
     persistPairResult(args, envPath, config, result, keyCtx);
-    error("relay 版本太旧：它忽略了本机的钥登记请求，仍按令牌模式签发（升级未完成）。本机未做任何更改，设备仍以设备令牌在线；先升级服务器上的 relay，再重新运行本命令。");
+    error("Relay version is too old: it ignored the key registration request and issued a device token instead (upgrade did not complete). Device remains online in token mode; upgrade the server relay and re-run.");
     return 1;
   }
 
@@ -544,30 +542,30 @@ async function upgradeMain(args, envPath, options = {}) {
     timeoutMs: options.timeoutMs,
   });
   if (freshCfg.deviceToken) {
-    error("自检未过：.env 里仍读得到设备令牌（落盘可能被改回）。升级登记已在 relay 侧完成，请手动删掉 PI_REMOTE_DEVICE_TOKEN 这一行后运行 " + doctorHint(platform) + " 复查。");
+    error("Self-check failed: PI_REMOTE_DEVICE_TOKEN is still present in .env. Key registration succeeded on the relay; remove the PI_REMOTE_DEVICE_TOKEN line manually and re-check with " + doctorHint(platform) + ".");
     return 1;
   }
   if (!probe.ok || probe.auth !== "key") {
-    error(`自检未过：钥已登记、令牌行已删，但向 relay 做的挑战-签名鉴权没有按钥模式通过（${probe.code || "auth=" + String(probe.auth)}${probe.error ? "：" + probe.error : ""}）。请运行 ${doctorHint(platform)} 查看鉴权姿态，或重跑本命令。`);
+    error(`Self-check failed: key registered and token removed, but challenge-response auth did not return auth=key (${probe.code || "auth=" + String(probe.auth)}${probe.error ? ": " + probe.error : ""}). Run ${doctorHint(platform)} or retry.`);
     return 1;
   }
-  out(`升级完成：设备 ${result.deviceId} 已切换为钥模式（指纹 ${formatFingerprint(keyFingerprint(freshKeys.sign.pub))}）。`);
-  out("旧设备令牌已在 relay 侧作废，.env 里的令牌行已删除；自检通过：relay 按挑战-签名认这台设备（auth=key）。");
-  if (accountAckOf(freshKeys, result.accountId)) out("本机持有本账号的内容钥 ACK（只存钥文件，从不打印）。");
-  else if (result.hasKeyHolder === true) out("本账号已有持钥设备，本机尚未持有内容钥（ACK）：上线后会自动向持钥设备索取。");
-  out("下一步：重启正在运行的 pi（扩展启动时读取钥文件），然后运行 attach 打开连接窗口。");
+  out(`Upgrade complete: device ${result.deviceId} is now in key mode (fingerprint ${formatFingerprint(keyFingerprint(freshKeys.sign.pub))}).`);
+  out("Old device token revoked on the relay and removed from .env; self-check passed (auth=key).");
+  if (accountAckOf(freshKeys, result.accountId)) out("This device holds the account content key (ACK) (stored only in key file, never printed).");
+  else if (result.hasKeyHolder === true) out("Another key-holding device exists for this account; this device will request the ACK automatically when online.");
+  out("Next: restart any running pi instances (the extension loads the key file on startup), then run attach to open a connection window.");
   return 0;
 }
 
-/* ---------- --link：pi 运行端出示二维码 / 对照码，手机确认后落盘 ----------
- * 流程（findings/qr-pairing-design.md §2/§3/§6）：本机连 relay 本地通道发 pair_request 申请码
- * （码仍由 relay 发行，与手输码同一张表、同一 TTL、一次性），终端 + 本机窗口页出示二维码；
- * 手机扫码在 viewer 落地页批准后，relay 沿这条等待连接回 pair_result，本机复用 persistPairResult 落盘。
- * 二维码只是码的搬运工：码绑定这条连接，连接断开即失效；手输 --pair 长期保留为兜底。
+/* ---------- --link: display QR / pairing code locally; persist after mobile approval ----------
+ * Flow (findings/qr-pairing-design.md §2/§3/§6): connect to the relay local channel, send pair_request
+ * (relay issues the code from the same one-time TTL table), show QR + code in terminal and local web page;
+ * once approved in the viewer landing page, relay returns pair_result over this waiting socket and we
+ * persist with persistPairResult. Disconnecting invalidates the code; manual --pair stays as fallback.
  */
 
 let qrLibCache = null;
-/** vendored 二维码编码器（deploy/qrcode.js）；部署包缺文件时返回 null，出示自动降级为只打印链接 + 码 */
+/** Vendored QR encoder (deploy/qrcode.js); returns null if missing so callers degrade to printing URL + code. */
 function loadQrLib() {
   if (qrLibCache) return qrLibCache;
   try {
@@ -582,8 +580,8 @@ function escapeHtml(s) {
   return String(s == null ? "" : s).replace(/[&<>"']/g, (ch) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[ch]));
 }
 
-/** 终端出示：字符二维码（带 4 模块静区）+ 链接全文 + 格式化码 + 核对字 + 防转发提示。
- *  版本过高或渲染宽度超限时降级为只打印链接 + 码（窗口页里仍有真码大图）。 */
+/** Terminal output: half-block QR code (4-module quiet zone) + full URL + formatted code + check digits + warning.
+ *  Degrades to URL + code if version is too high or terminal is too narrow. */
 function printLinkOffer(state, { out, terminalWidth }) {
   const qr = loadQrLib();
   let svg = "";
@@ -600,21 +598,21 @@ function printLinkOffer(state, { out, terminalWidth }) {
   }
   state.qrSvg = svg;
   out("");
-  out("用手机扫一扫下面的二维码，在手机上确认后，这台设备就链接好了：");
+  out("Scan the QR code below with your phone and confirm to link this device:");
   if (lines) {
     for (const line of lines) out(line);
   } else {
-    out("（终端里没画二维码：窗口太窄、链接太长或编码器不可用。用下面的链接和对照码，或打开图形窗口看大图二维码）");
+    out("(QR code omitted in terminal: window too narrow, URL too long, or encoder unavailable. Use the URL and code below, or open the local browser window.)");
   }
   out("");
-  out("扫不了码时，用手机浏览器打开这个链接，再输入对照码：");
+  out("If you cannot scan the QR code, open this URL on your phone and enter the code:");
   out("  " + state.url);
-  out("设备对照码：" + state.codeFormatted);
-  if (state.checkDigits) out("核对字：" + state.checkDigits + "（手机确认页会显示同一个核对字，对上再点确认）");
-  out(`链接码只能用一次，到期作废（剩余约 ${formatRemain(state.expiresAt - Date.now())}）；不要拍照转发给别人。`);
+  out("Device pairing code: " + state.codeFormatted);
+  if (state.checkDigits) out("Verification digits: " + state.checkDigits + " (confirm they match on your phone before approving)");
+  out(`This link code is single-use and expires in about ${formatRemain(state.expiresAt - Date.now())}; do not share screenshots with others.`);
 }
 
-/** 窗口页轮询 /state 的数据面：只放出示所需字段，令牌永不进这个通道 */
+/** `/state` polling payload for the link window: display fields only; tokens never enter this channel. */
 function linkWindowStateJson(state) {
   return {
     phase: state.phase,
@@ -631,20 +629,20 @@ function linkWindowStateJson(state) {
 }
 
 /**
- * 链接窗口页（用户定版设计：qr-window-design，四态同窗切换）。
- * 服务端只负责把当前 state 烤进首屏 JSON，之后页面每 900ms 轮询 /state 换态；
- * 二维码是真码 SVG（qrcode.js 矩阵渲染，含 4 模块静区、深码浅底），倒计时以 expiresAt 为准。
+ * Link window page (qr-window-design, 4 states in one window).
+ * Server embeds initial state JSON and the page polls /state every 900ms;
+ * QR code is an inline SVG rendered by qrcode.js with a 4-module quiet zone.
  */
 function renderLinkPage(state) {
   const initial = JSON.stringify(linkWindowStateJson(state)).replace(/</g, "\\u003c");
   const deviceName = escapeHtml(state.deviceName || "");
   const platform = escapeHtml(state.platformLabel || "");
   return `<!DOCTYPE html>
-<html lang="zh-CN">
+<html lang="en">
 <head>
 <meta charset="UTF-8">
 <meta name="viewport" content="width=device-width, initial-scale=1.0">
-<title>Pi-Remote · 链接这台设备</title>
+<title>Pi-Remote · Link This Device</title>
 <style>
   :root{
     --page-bg:#0e0e10; --main-bg:rgba(20,20,23,.55);
@@ -754,13 +752,13 @@ function renderLinkPage(state) {
 </head>
 <body>
 <div class="stage">
-  <section class="win" id="win" aria-label="设备链接窗口">
+  <section class="win" id="win" aria-label="Device link window">
     <div class="whead">
       <div class="tt">
-        <h1>链接这台设备</h1>
-        <div class="sub">用手机扫码，或在手机上输入对照码，把这台正在运行 pi 的设备链接到你的账号。</div>
+        <h1>Link this device</h1>
+        <div class="sub">Scan with your phone or enter the code on mobile to link this pi host to your account.</div>
       </div>
-      <button class="xbtn" title="关闭" aria-label="关闭" onclick="doneClose()">
+      <button class="xbtn" title="Close" aria-label="Close" onclick="doneClose()">
         <svg width="13" height="13" viewBox="0 0 14 14" fill="none"><path d="M2 2l10 10M12 2L2 12" stroke="currentColor" stroke-width="1.6" stroke-linecap="round"/></svg>
       </button>
     </div>
@@ -770,9 +768,9 @@ function renderLinkPage(state) {
       </div>
       <div class="dn">
         <div class="n">${deviceName}</div>
-        <div class="m">${platform} · pi 正在这台设备上运行</div>
+        <div class="m">${platform} · pi is running on this device</div>
       </div>
-      <span class="ondot" title="在线"></span><span class="st">在线</span>
+      <span class="ondot" title="Online"></span><span class="st">Online</span>
     </div>
     <div class="wbody">
 
@@ -781,29 +779,29 @@ function renderLinkPage(state) {
           <div class="qrbox"></div>
           <div class="veil" id="veilConn">
             <div class="spin"></div>
-            <div class="vt">正在向 relay 申请链接码…</div>
-            <div class="vs">马上就好</div>
+            <div class="vt">Requesting link code from relay...</div>
+            <div class="vs">Just a moment</div>
           </div>
         </div>
-        <div class="qr-hint">用手机相机或浏览器<b>扫一扫</b>上方二维码</div>
+        <div class="qr-hint"><b>Scan</b> the QR code above with your phone camera or browser</div>
         <div class="divider"></div>
-        <div class="codelab"><span class="lb">设备对照码</span><span class="alt">扫不了码时，在手机上输入这一枚</span></div>
+        <div class="codelab"><span class="lb">Device code</span><span class="alt">Enter on mobile if you cannot scan</span></div>
         <div class="coderow">
           <div class="code paircode">····<span class="dash">-</span>····</div>
-          <button class="copybtn" title="复制对照码" aria-label="复制对照码" onclick="copyCode()">
+          <button class="copybtn" title="Copy pairing code" aria-label="Copy pairing code" onclick="copyCode()">
             <svg width="15" height="15" viewBox="0 0 16 16" fill="none"><rect x="5" y="5" width="9" height="9" rx="1.6" stroke="currentColor" stroke-width="1.3"/><path d="M11 5V3.6A1.6 1.6 0 0 0 9.4 2H3.6A1.6 1.6 0 0 0 2 3.6v5.8A1.6 1.6 0 0 0 3.6 11H5" stroke="currentColor" stroke-width="1.3"/></svg>
           </button>
         </div>
         <div class="cdrow" id="digitsrow" style="display:none">
-          <span class="ct">核对字 <b class="digits"></b></span>
-          <span class="ct" style="color:var(--t5)">手机确认页会显示同一个核对字，对上再点确认</span>
+          <span class="ct">Check digits <b class="digits"></b></span>
+          <span class="ct" style="color:var(--t5)">Verify these match on your phone before confirming</span>
         </div>
         <div class="cdrow">
-          <span class="ct cdtext">剩余 <b>--:--</b></span>
+          <span class="ct cdtext">Expires in <b>--:--</b></span>
           <div class="track"><i class="cdbar"></i></div>
-          <span class="ct" style="color:var(--t5)">到期自动失效</span>
+          <span class="ct" style="color:var(--t5)">Auto-expires</span>
         </div>
-        <div class="foot">二维码与对照码是同一枚一次性链接码，只可使用一次；链接成功后立即失效。不要拍照转发给别人。</div>
+        <div class="foot">The QR code and device code share the same single-use link code and expire immediately once linked. Do not share screenshots.</div>
       </div>
 
       <div class="statepane is-processing" data-pane="2">
@@ -811,13 +809,13 @@ function renderLinkPage(state) {
           <div class="qrbox"></div>
           <div class="veil show">
             <div class="spin"></div>
-            <div class="vt">已扫码，正在完成链接…</div>
-            <div class="vs">请在手机上确认链接这台设备</div>
+            <div class="vt">Scanned, completing link...</div>
+            <div class="vs">Confirm linking this device on your phone</div>
           </div>
         </div>
-        <div class="qr-hint">手机已打开链接页，<b>请在手机上确认</b></div>
+        <div class="qr-hint">Link page opened on mobile -- <b>please confirm on your phone</b></div>
         <div class="divider"></div>
-        <div class="codelab"><span class="lb">设备对照码</span><span class="alt">已被手机领取，无需再输入</span></div>
+        <div class="codelab"><span class="lb">Device code</span><span class="alt">Claimed by your phone</span></div>
         <div class="coderow">
           <div class="code paircode" style="color:var(--t4)">····<span class="dash">-</span>····</div>
           <button class="copybtn" aria-hidden="true">
@@ -825,11 +823,11 @@ function renderLinkPage(state) {
           </button>
         </div>
         <div class="cdrow">
-          <span class="ct cdtext">剩余 <b>--:--</b></span>
+          <span class="ct cdtext">Expires in <b>--:--</b></span>
           <div class="track"><i class="cdbar"></i></div>
-          <span class="ct" style="color:var(--t5)">等待手机确认</span>
+          <span class="ct" style="color:var(--t5)">Waiting for phone</span>
         </div>
-        <div class="foot">如果不是你本人扫的码，请直接关闭这个窗口（或在终端按 Ctrl-C），这枚码会立即作废。</div>
+        <div class="foot">If you did not scan this code, close this window (or press Ctrl-C in the terminal) to invalidate it immediately.</div>
       </div>
 
       <div class="statepane" data-pane="3">
@@ -837,15 +835,15 @@ function renderLinkPage(state) {
           <div class="okring">
             <svg width="30" height="30" viewBox="0 0 24 24" fill="none"><path d="M4.5 12.5l5 5L19.5 7" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"/></svg>
           </div>
-          <h2>链接成功</h2>
-          <p>这台设备已链接到你的账号。<br>现在可以在手机上查看并控制它的 pi 会话。</p>
-          <div class="auto">窗口将在 <b id="autoclose">5</b> 秒后自动关闭</div>
+          <h2>Device linked</h2>
+          <p>This device is now linked to your account.<br>You can view and control its pi sessions from your phone.</p>
+          <div class="auto">This window will close in <b id="autoclose">5</b>s</div>
         </div>
         <div class="actions">
-          <button class="btn ghost" onclick="regen()">再链接一台</button>
-          <button class="btn pri" onclick="doneClose()">完成</button>
+          <button class="btn ghost" onclick="regen()">Link another</button>
+          <button class="btn pri" onclick="doneClose()">Done</button>
         </div>
-        <div class="foot" style="text-align:center">这枚链接码已使用并失效，截图留存也无法再次使用。</div>
+        <div class="foot" style="text-align:center">This link code has been used and invalidated. Screenshots cannot be reused.</div>
       </div>
 
       <div class="statepane is-expired" data-pane="4">
@@ -853,13 +851,13 @@ function renderLinkPage(state) {
           <div class="qrbox"></div>
           <div class="veil show">
             <svg width="26" height="26" viewBox="0 0 24 24" fill="none"><circle cx="12" cy="12" r="9" stroke="currentColor" stroke-width="1.7"/><path d="M12 7v5.2l3.4 2" stroke="currentColor" stroke-width="1.7" stroke-linecap="round"/></svg>
-            <div class="vt">这枚链接码已过期</div>
-            <div class="vs">为安全起见，链接码到期后自动失效</div>
+            <div class="vt">This link code has expired</div>
+            <div class="vs">Codes expire automatically for security</div>
           </div>
         </div>
-        <div class="qr-hint">二维码已失效，扫码不会有任何效果</div>
+        <div class="qr-hint">QR code expired; scanning it will have no effect</div>
         <div class="divider"></div>
-        <div class="codelab"><span class="lb">设备对照码</span><span class="alt">已失效</span></div>
+        <div class="codelab"><span class="lb">Device code</span><span class="alt">Expired</span></div>
         <div class="coderow">
           <div class="code paircode">····<span class="dash">-</span>····</div>
           <button class="copybtn" aria-hidden="true">
@@ -869,10 +867,10 @@ function renderLinkPage(state) {
         <div class="actions">
           <button class="btn pri" onclick="regen()">
             <svg width="14" height="14" viewBox="0 0 16 16" fill="none"><path d="M13.5 8a5.5 5.5 0 1 1-1.61-3.89M13.5 1.8v2.6h-2.6" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"/></svg>
-            重新生成链接码
+            Generate new link code
           </button>
         </div>
-        <div class="foot">重新生成后，旧码彻底作废，只有新码有效。若按钮没反应，说明 attach 已经退出，回终端重新运行即可。</div>
+        <div class="foot">Generating a new code invalidates the old one. If the button does not respond, attach has exited -- re-run it from your terminal.</div>
       </div>
 
     </div>
@@ -901,7 +899,7 @@ function renderLinkPage(state) {
     var remain = S.expiresAt - Date.now();
     var total = S.ttlMs > 0 ? S.ttlMs : 600000;
     all('.cdtext').forEach(function(t){
-      t.innerHTML = '剩余 <b>' + fmtRemain(remain) + '</b>';
+      t.innerHTML = 'Expires in <b>' + fmtRemain(remain) + '</b>';
       t.classList.toggle('warn', remain <= 60000);
     });
     all('.cdbar').forEach(function(b){ b.style.width = Math.max(0, Math.min(100, remain / total * 100)) + '%'; });
@@ -958,7 +956,7 @@ function renderLinkPage(state) {
 </html>`;
 }
 
-/** 本机窗口页服务：只绑 127.0.0.1 随机端口；GET / 出页面、GET /state 出状态、POST /regen 请求重新生成 */
+/** Local link window server: binds strictly to 127.0.0.1 random port (GET /, GET /state, POST /regen). */
 function startLinkWindowServer(state, options = {}) {
   const onRegen = typeof options.onRegen === "function" ? options.onRegen : () => {};
   const server = http.createServer((request, response) => {
@@ -1007,10 +1005,10 @@ function startLinkWindowServer(state, options = {}) {
 }
 
 /**
- * 一轮 --link 尝试：连本地通道，第一帧发 pair_request，等 pair_request_result（onCode 出示），
- * 再等 pair_result（结果帧与 requestPairing 同形）。过期有三种到达方式——pair_expired 帧、
- * pair_result/error 带 pair_expired、本地到点——都归一成 { ok:false, code:"pair_expired", expired:true }。
- * relay 太旧不认识 pair_request（unknown_type）→ code:"unsupported"，调用方提示改用 --pair。
+ * One --link attempt: connect to local channel, send pair_request, await pair_request_result (onCode),
+ * then await pair_result (same shape as requestPairing). Expiration arrives via pair_expired frame,
+ * pair_result/error code, or local timer; all normalize to { ok:false, code:"pair_expired", expired:true }.
+ * Old relays returning unknown_type normalize to code:"unsupported".
  */
 function requestLinkAttempt({ relay, deviceId, deviceName, deviceToken, deviceKeys, platform = HOST_PLATFORM, WebSocketImpl, timeoutMs = PAIR_TIMEOUT_MS, onCode, onClaimed, registerAbort }) {
   return new Promise((resolve) => {
@@ -1019,7 +1017,7 @@ function requestLinkAttempt({ relay, deviceId, deviceName, deviceToken, deviceKe
       try {
         WS = require("ws");
       } catch (e) {
-        resolve({ ok: false, code: "internal", error: "无法加载 ws：" + (e && e.message ? e.message : e) });
+        resolve({ ok: false, code: "internal", error: "Unable to load ws: " + (e && e.message ? e.message : e) });
         return;
       }
     }
@@ -1027,7 +1025,7 @@ function requestLinkAttempt({ relay, deviceId, deviceName, deviceToken, deviceKe
       ok: false,
       code: "pair_expired",
       expired: true,
-      error: (PROTOCOL.errors.pair_expired && PROTOCOL.errors.pair_expired.message) || "链接码已过期，请重新生成",
+      error: (PROTOCOL.errors.pair_expired && PROTOCOL.errors.pair_expired.message) || "Pairing code expired. Please generate a new one",
     });
     let done = false;
     let ws;
@@ -1042,21 +1040,20 @@ function requestLinkAttempt({ relay, deviceId, deviceName, deviceToken, deviceKe
       } catch {}
       resolve(result);
     };
-    const hardTimer = setTimeout(() => finish({ ok: false, code: "timeout", error: "relay 没有回应链接请求" }), timeoutMs);
-    if (typeof registerAbort === "function") registerAbort(() => finish({ ok: false, code: "aborted", error: "已取消" }));
+    const hardTimer = setTimeout(() => finish({ ok: false, code: "timeout", error: "Relay did not respond to link request" }), timeoutMs);
+    if (typeof registerAbort === "function") registerAbort(() => finish({ ok: false, code: "aborted", error: "Canceled" }));
     try {
       ws = new WS(relay);
     } catch (e) {
-      finish({ ok: false, code: "offline", error: "连不上 relay：" + (e && e.message ? e.message : e) });
+      finish({ ok: false, code: "offline", error: "Cannot connect to relay: " + (e && e.message ? e.message : e) });
       return;
     }
     const device = { name: deviceName || defaultDeviceName(platform), platform: platformId(platform) };
     if (deviceId) device.id = deviceId;
-    // 重新链接已有设备时 relay 要核验旧令牌防接管：与 pair 帧同口径，device 内外各放一份
+    // Re-linking an existing device requires the old device token (inside and outside `device`, matching pair frame).
     if (deviceToken) device.deviceToken = String(deviceToken);
-    // 带钥申请（阶段 1，relay 契约）：pop 必须绑一枚确定的码、而 relay 发码在申请之后——
-    // 所以带钥时码由本机生成并随帧带上（frame.code），pop 签它；relay 验签后采用这枚码、
-    // 核对字升级 SAS v2。不带钥的旧申请不带 code，relay 照旧发码、v1 核对字，逐字节不变。
+    // Key-bearing request (Phase 1): pop must bind a concrete code, so the client supplies frame.code
+    // and signs it; relay adopts the code and upgrades check digits to SAS v2.
     const selfCode = deviceKeys ? newDevicePairCode() : "";
     const onOpen = () => {
       try {
@@ -1068,7 +1065,7 @@ function requestLinkAttempt({ relay, deviceId, deviceName, deviceToken, deviceKe
         }
         ws.send(JSON.stringify(frame));
       } catch (e) {
-        finish({ ok: false, code: "offline", error: "发送链接请求失败：" + (e && e.message ? e.message : e) });
+        finish({ ok: false, code: "offline", error: "Failed to send link request: " + (e && e.message ? e.message : e) });
       }
     };
     const onMessage = (data) => {
@@ -1080,16 +1077,16 @@ function requestLinkAttempt({ relay, deviceId, deviceName, deviceToken, deviceKe
       }
       if (!frame || typeof frame.type !== "string") return;
       if (frame.type === "pair_request_result") {
-        // 失败形态（relay 契约）：{ok:false, code:错误码, error}——这里的 code 是错误码不是配对码，别当码解析
+        // Error shape: {ok:false, code:<errorCode>, error} -- do not parse error code as a pairing code.
         if (frame.ok === false) {
-          finish({ ok: false, code: typeof frame.code === "string" && frame.code ? frame.code : "pair_invalid", error: frame.error || "relay 拒绝了链接请求" });
+          finish({ ok: false, code: typeof frame.code === "string" && frame.code ? frame.code : "pair_invalid", error: frame.error || "Relay rejected the link request" });
           return;
         }
         clearTimeout(hardTimer);
         const code = String(frame.code || "").toUpperCase().replace(/[\s-]+/g, "");
         const expiresAt = Number(frame.expiresAt) || 0;
         if (!code || !expiresAt) {
-          finish({ ok: false, code: "pair_invalid", error: "relay 回的链接码不完整" });
+          finish({ ok: false, code: "pair_invalid", error: "Relay returned an incomplete link code" });
           return;
         }
         const info = { code, expiresAt, checkDigits: frame.checkDigits == null ? "" : String(frame.checkDigits) };
@@ -1118,15 +1115,15 @@ function requestLinkAttempt({ relay, deviceId, deviceName, deviceToken, deviceKe
       }
       if (frame.type === "error" && typeof frame.code === "string") {
         if (frame.code === "unknown_type") {
-          finish({ ok: false, code: "unsupported", error: "relay 版本太旧，不支持扫码链接（先升级服务器上的 relay）" });
+          finish({ ok: false, code: "unsupported", error: "Relay version is too old and does not support QR linking (upgrade the relay on the server first)" });
         } else if (frame.code === "pair_expired") {
           finish(expiredResult());
         } else {
-          finish({ ok: false, code: frame.code, error: frame.error || "relay 拒绝了链接请求" });
+          finish({ ok: false, code: frame.code, error: frame.error || "Relay rejected the link request" });
         }
       }
     };
-    const onClose = () => finish({ ok: false, code: "offline", error: "等待链接时 relay 断开了连接" });
+    const onClose = () => finish({ ok: false, code: "offline", error: "Relay disconnected while waiting for linking" });
     if (typeof ws.on === "function") {
       ws.on("open", onOpen);
       ws.on("message", onMessage);
@@ -1141,7 +1138,7 @@ function requestLinkAttempt({ relay, deviceId, deviceName, deviceToken, deviceKe
   });
 }
 
-/** --link：向 relay 申请链接码 → 终端 + 本机窗口出示 → 等手机批准 → 复用 persistPairResult 落盘 */
+/** --link: request a link code -> display in terminal + local window -> await approval -> persistPairResult. */
 async function linkMain(args, envPath, options = {}) {
   const out = options.writeOut || ((line) => console.log(line));
   const error = options.writeErr || ((line) => console.error(line));
@@ -1149,7 +1146,7 @@ async function linkMain(args, envPath, options = {}) {
   const config = loadConfig(envPath, options.env || process.env, platform);
   const relay = args.relay || config.relay;
   if (!relay) {
-    error("不知道 relay 地址：加上 --relay ws://<服务器>:7001，或先在 .env 里配 PI_REMOTE_RELAY");
+    error("Relay URL is unknown: pass --relay ws://<server>:7001 or set PI_REMOTE_RELAY in .env");
     return 1;
   }
   if (options.enforceSafety === true) {
@@ -1160,7 +1157,7 @@ async function linkMain(args, envPath, options = {}) {
     }
     if (!isLocalRelayHost(relayHostOf(relay) || "")) printRemoteRelayWarning(relay, envPath);
   }
-  // 身份钥（阶段 1）：与 --pair 同口径——出示前确保本机有钥，损坏直接报错，不静默退回令牌路
+  // Identity key (Phase 1): ensure key exists before displaying QR; fail loudly if corrupt.
   let keyCtx = null;
   try {
     keyCtx = ensureDeviceKeys(envPath, { env: options.env || process.env, deviceId: config.deviceId });
@@ -1170,7 +1167,7 @@ async function linkMain(args, envPath, options = {}) {
   }
   const deviceName = config.deviceName || defaultDeviceName(platform);
   const viewerPort = args.viewerPort || Number((options.env || process.env).PI_REMOTE_VIEWER_PORT) || 7002;
-  // 本地模式下会被管家的当前出示源覆盖（见下方管家接入段），故用 let
+  // Overridden by the keeper's active origin in local mode below.
   let viewer = viewerUrlFromRelay(relay, viewerPort);
   const state = {
     phase: "connecting",
@@ -1185,10 +1182,10 @@ async function linkMain(args, envPath, options = {}) {
     ttlMs: 0,
     issuedAt: 0,
   };
-  // 免服务器模式的管家（下方接入）：非本地模式恒为 null，link 行为与旧版完全一致
+  // Local-mode keeper (remains null in remote/server mode).
   let keeper = null;
 
-  // 窗口页「重新生成」/ 成功页「再链接一台」的等待者：linkMain 主循环在收尾态等它
+  // Waiter for "Generate new link code" / "Link another" buttons in the window page.
   let regenResolve = null;
   const pokeRegen = (why) => {
     if (regenResolve) regenResolve(why || "regen");
@@ -1232,9 +1229,8 @@ async function linkMain(args, envPath, options = {}) {
 
   const terminalWidth = Number(options.terminalWidth) || (process.stdout && process.stdout.columns) || 80;
 
-  // 免服务器模式：先当管家把本机 relay 拉起来（就绪后才发 pair_request，否则必然连空端口）；
-  // --tunnel 时顺带开隧道，网址就绪后出示源变了——同一枚码换新地址重出示（码与地址无关，
-  // 手机已经打开的确认页照常批准）。options.keeperFactory === null 时测试可显式关掉这段。
+  // Serverless mode: start local relay first before sending pair_request; with --tunnel, re-display the
+  // same link code with the new tunnel origin once ready. Tests can pass options.keeperFactory === null to disable.
   if (options.keeperFactory !== null) {
     const info = localModeInfo(relay, options.root || ROOT);
     if (info.local || options.keeperFactory) {
@@ -1264,7 +1260,7 @@ async function linkMain(args, envPath, options = {}) {
       try {
         await keeper.ensureRelay();
       } catch (e) {
-        error("本地 relay 没能启动：" + (e && e.message ? e.message : e));
+        error("Failed to start local relay: " + (e && e.message ? e.message : e));
         if (bindSignals) {
           signalSource.removeListener("SIGINT", onSignal);
           signalSource.removeListener("SIGTERM", onSignal);
@@ -1279,15 +1275,15 @@ async function linkMain(args, envPath, options = {}) {
         const next = keeper.origin() + "#pair=" + state.code;
         if (next === state.url) return;
         state.url = next;
-        out("访问地址已更新（公网隧道已就绪）：同一枚链接码，改扫这个新地址的二维码——");
+        out("Access URL updated (public tunnel is ready); scan the new QR code for the same link code:");
         printLinkOffer(state, { out, terminalWidth });
       });
       if (args.tunnel) Promise.resolve(keeper.startTunnel()).catch(() => {});
     }
   }
 
-  out(`正在向 ${relay} 申请链接码…`);
-  if (win) out(`链接窗口：${win.url}（只在本机 127.0.0.1 打开；没自动弹出来就把这个地址粘到浏览器里，或直接看终端）`);
+  out(`Requesting link code from ${relay}...`);
+  if (win) out(`Link window: ${win.url} (127.0.0.1 only; open in your browser if it did not launch automatically, or use the terminal output)`);
 
   let exitCode = 1;
   try {
@@ -1329,7 +1325,7 @@ async function linkMain(args, envPath, options = {}) {
       });
       abortAttempt = null;
       if (aborted || result.code === "aborted") {
-        out("已取消链接。");
+        out("Linking canceled.");
         exitCode = 130;
         break;
       }
@@ -1342,15 +1338,15 @@ async function linkMain(args, envPath, options = {}) {
         const linkWasUpgrade = !!(result.keyRegistered && config.deviceToken);
         if (linkWasUpgrade) removeEnvVars(envPath, ["PI_REMOTE_DEVICE_TOKEN"]);
         if (result.keyRegistered) {
-          out(`链接成功：设备 ${result.deviceId}，身份钥已登记（指纹 ${formatFingerprint(keyFingerprint(keyCtx.keys.sign.pub))}），本机不再使用设备令牌`);
-          if (linkWasUpgrade) out("本机原以令牌配对：已顺带完成令牌→钥升级，.env 里的设备令牌行已删除（旧令牌已在 relay 侧作废）。");
-          out(`钥文件：${keyCtx.file}（0600，含私钥，切勿外传）；.env 里只写了它的路径`);
-          if (accountAckOf(keyCtx.keys, result.accountId)) out("本机持有本账号的内容钥 ACK（只存钥文件，从不打印）。");
-          else if (result.hasKeyHolder === true) out("本账号已有持钥设备，本机尚未持有内容钥（ACK）：上线后会自动向持钥设备索取；若那台设备已不在，请在那台设备上处理，或走重新交付。");
-          out("下一步：重启正在运行的 pi（扩展启动时读取钥文件），然后运行 attach 打开连接窗口。");
+          out(`Linked: device ${result.deviceId}, identity key registered (fingerprint ${formatFingerprint(keyFingerprint(keyCtx.keys.sign.pub))}); device tokens are no longer used`);
+          if (linkWasUpgrade) out("This device previously used a token: upgraded to key mode and removed PI_REMOTE_DEVICE_TOKEN from .env (old token revoked on relay).");
+          out(`Key file: ${keyCtx.file} (mode 0600, contains private key -- do not share); .env stores only its path`);
+          if (accountAckOf(keyCtx.keys, result.accountId)) out("This device holds the account content key (ACK) (stored only in key file, never printed).");
+          else if (result.hasKeyHolder === true) out("Another key-holding device already exists for this account; this device will request the ACK automatically when online. If that device is gone, manage it there or redistribute the key.");
+          out("Next: restart any running pi instances (the extension loads the key file on startup), then run attach to open a connection window.");
         } else {
-          out(`链接成功：设备 ${result.deviceId}，令牌已写入 ${envPath}（令牌不打印，.env 权限 600）`);
-          out("下一步：重启正在运行的 pi（扩展启动时读取令牌），然后运行 attach 打开连接窗口。");
+          out(`Linked: device ${result.deviceId}, token saved to ${envPath} (token not printed, mode 0600)`);
+          out("Next: restart any running pi instances (the extension reads the token on startup), then run attach to open a connection window.");
         }
         const linger = options.doneLingerMs == null ? 6000 : Number(options.doneLingerMs);
         const why = await waitRegen(linger);
@@ -1360,19 +1356,19 @@ async function linkMain(args, envPath, options = {}) {
       }
       if (result.expired || result.code === "pair_expired") {
         state.phase = "expired";
-        error("这枚链接码已过期，没有完成链接。");
-        out("重新运行 " + linkHint(platform) + " 会生成新码；也可以改用手输配对码：" + pairHint(platform));
+        error("This link code expired before linking completed.");
+        out("Re-run " + linkHint(platform) + " to generate a new code, or pair manually with " + pairHint(platform));
         const grace = options.regenGraceMs == null ? (win ? 30000 : 0) : Number(options.regenGraceMs);
         const why = grace > 0 ? await waitRegen(grace) : "timeout";
         if (why === "regen" && !aborted) {
-          out("正在生成新的链接码…");
+          out("Generating a new link code...");
           continue;
         }
         exitCode = aborted ? 130 : 1;
         break;
       }
-      error(`链接失败（${result.code}）：${result.error}`);
-      if (result.code === "unsupported") error("改用手输配对码：" + pairHint(platform) + "（先在网页「添加设备」里生成配对码）");
+      error(`Linking failed (${result.code}): ${result.error}`);
+      if (result.code === "unsupported") error("Use manual pairing instead: " + pairHint(platform) + " (generate a code in the web UI under \"Add device\")");
       exitCode = 1;
       break;
     }
@@ -1391,12 +1387,11 @@ async function linkMain(args, envPath, options = {}) {
   return exitCode;
 }
 
-/* ---------- 免服务器（本地）模式：attach 当管家 ----------
- * 设计 findings/local-tunnel-design.md §2/§3/§4/§5。模式判定：.env 的 relay 指向回环
- * 且仓库里有 relay/config.json（setup.cjs --local 的产物）。管家职责：拉起并看护本机 relay
- * （就绪之后才轮到控制器写状态文件放行扩展）、算局域网出示地址、按需（--tunnel / --share）
- * 开 Cloudflare quick tunnel 并换源重出示。relay 本体与协议零改动；隧道只穿 viewer 端口，
- * 本地通道（localPort）永不进隧道。隧道默认关：不开时行为与纯局域网完全一致。
+/* ---------- Serverless (local) mode: attach acts as local keeper ----------
+ * Design: findings/local-tunnel-design.md §2/§3/§4/§5. Enabled when .env relay points to loopback
+ * and relay/config.json exists (from setup.cjs --local). Responsibilities: start and supervise the
+ * local relay before allowing the extension to connect, compute LAN origin, and optionally open a
+ * Cloudflare quick tunnel (--tunnel / --share). The local channel port is never tunneled.
  */
 
 let cloudflaredLibCache;
@@ -1415,12 +1410,12 @@ const RELAY_RESTART_MIN_MS = 2000;
 const RELAY_RESTART_MAX_MS = 30000;
 const KEEPER_STATE_NAME = "pi-remote-local.json";
 
-/** 管家状态文件与连接窗口状态文件同目录（~/.pi/agent/）：记录自有 relay/隧道 pid 供残留清理与 doctor 核对 */
+/** Keeper state file lives beside the attach window state file (~/.pi/agent/): tracks owned relay/tunnel PIDs. */
 function keeperStatePath(environ = process.env) {
   return path.join(path.dirname(defaultAttachFile(environ)), KEEPER_STATE_NAME);
 }
 
-/** 读 relay/config.json（setup --local 的产物）；不存在/解析失败返回 null */
+/** Read relay/config.json (produced by setup --local); returns null if missing or invalid. */
 function readLocalRelayConfig(root = ROOT) {
   try {
     const config = JSON.parse(fs.readFileSync(path.join(root, "relay", "config.json"), "utf8"));
@@ -1431,8 +1426,8 @@ function readLocalRelayConfig(root = ROOT) {
 }
 
 /**
- * local 模式判定：有本地 relay 配置 + relay 地址是回环 + 端口与配置的 localPort 对得上。
- * 端口对不上说明 .env 指的是另一个本地 relay（开发调试等），attach 不接管、不拉起、不杀。
+ * Local mode check: config exists + relay URL is loopback + port matches config.localPort.
+ * A port mismatch means .env points at another local relay; attach will not manage or stop it.
  */
 function localModeInfo(relayUrl, root = ROOT) {
   const configPath = path.join(root, "relay", "config.json");
@@ -1460,7 +1455,7 @@ function localModeInfo(relayUrl, root = ROOT) {
 
 const VIRTUAL_IFACE_TOKENS = ["utun", "tun", "tap", "vmnet", "vbox", "wsl", "docker", "loopback", "vethernet", "hyper-v", "virtual"];
 
-/** 网卡打分（纯函数）：剔内部/非 IPv4/link-local；默认路由源地址置顶；虚拟网卡降分。高分在前。 */
+/** Score network interfaces (pure): drop internal/non-IPv4/link-local; boost default route; penalize virtual NICs. */
 function rankLanCandidates(interfaces, routeAddress = "") {
   const out = [];
   for (const [name, list] of Object.entries(interfaces || {})) {
@@ -1471,7 +1466,7 @@ function rankLanCandidates(interfaces, routeAddress = "") {
       const m = address.match(/^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/);
       if (!m || m.slice(1).some((n) => Number(n) > 255)) continue;
       if (address.startsWith("169.254.")) continue;
-      // 198.18.0.0/15（RFC 2544）常被代理软件 TUN 模式用作假 IP，局域网手机不可达
+      // 198.18.0.0/15 (RFC 2544) is commonly used by proxy TUN modes as fake IPs unreachable on LAN.
       if (address.startsWith("198.18.") || address.startsWith("198.19.")) continue;
       let score = 100;
       const lower = String(name).toLowerCase();
@@ -1485,7 +1480,7 @@ function rankLanCandidates(interfaces, routeAddress = "") {
   return out;
 }
 
-/** 默认路由源地址：UDP socket 只 connect 不发包，问操作系统「出门走哪块网卡」。失败/超时返回 "" */
+/** Default-route source address: UDP connect without sending packets to query the OS egress interface. */
 function defaultRouteAddress(deps = {}) {
   return new Promise((resolve) => {
     let socket;
@@ -1525,14 +1520,14 @@ function defaultRouteAddress(deps = {}) {
   });
 }
 
-/** 局域网出示地址（只影响出示、不影响监听）：主地址 origin + 候选 origins + 备选 origins */
+/** LAN display origin (does not affect listening): primary origin + candidates + alternatives. */
 async function lanOrigin(viewerPort, deps = {}) {
   const port = Number(viewerPort) || 7002;
   const routeAddress = deps.defaultRouteAddress !== undefined ? deps.defaultRouteAddress : await defaultRouteAddress(deps);
   const interfaces = deps.networkInterfaces ? deps.networkInterfaces() : os.networkInterfaces();
   const ranked = rankLanCandidates(interfaces, routeAddress || "");
   let chosen = ranked.find((c) => routeAddress && c.address === routeAddress) || ranked[0] || null;
-  if (!chosen && routeAddress) chosen = { name: "(默认路由)", address: routeAddress, score: 0 };
+  if (!chosen && routeAddress) chosen = { name: "(default route)", address: routeAddress, score: 0 };
   const toOrigin = (address) => `http://${address}:${port}/`;
   return {
     address: chosen ? chosen.address : "",
@@ -1543,8 +1538,8 @@ async function lanOrigin(viewerPort, deps = {}) {
 }
 
 /**
- * 当前出示源（纯函数，三级优先）：隧道网址 > 局域网地址（relay 在回环时） > viewerUrlFromRelay 推导。
- * lan 传 lanOrigin() 预先算好的 origin，保证本函数同步可用（状态行要同步调）。服务器模式行为与旧版一致。
+ * Active viewer origin (pure, 3-level priority): tunnel URL > LAN origin (for loopback relay) > viewerUrlFromRelay.
+ * Accepts a precomputed `lan` string so status lines can call this synchronously.
  */
 function currentViewerOrigin({ relay, viewerPort, tunnelUrl = "", lan = "" } = {}) {
   if (tunnelUrl) return String(tunnelUrl).replace(/\/?$/, "/");
@@ -1553,7 +1548,7 @@ function currentViewerOrigin({ relay, viewerPort, tunnelUrl = "", lan = "" } = {
   return derived;
 }
 
-/** GET http://127.0.0.1:<port>/healthz 是否 200（relay 的存活口径，不带任何令牌） */
+/** GET http://127.0.0.1:<port>/healthz === 200 (relay liveness probe without tokens). */
 function httpHealthz(port, timeoutMs = 1500, httpImpl = http) {
   return new Promise((resolve) => {
     let request;
@@ -1585,7 +1580,7 @@ function pidAlive(pid) {
   }
 }
 
-/** 进程命令行（核对残留 pid 是不是我们拉起的那个进程，防 pid 复用误杀）：Linux 读 /proc，darwin 用 ps，其他平台返回 ""=核对不了 */
+/** Read process command line to verify stale PIDs before killing: /proc on Linux, ps on macOS, "" elsewhere. */
 function processCmdline(pid, platform = HOST_PLATFORM, spawnSyncImpl = spawnSync) {
   const n = Number(pid);
   if (!Number.isInteger(n) || n <= 0) return "";
@@ -1599,7 +1594,7 @@ function processCmdline(pid, platform = HOST_PLATFORM, spawnSyncImpl = spawnSync
   return "";
 }
 
-/** 杀进程组（POSIX 子进程以 detached 拉起、自成一组；负 pid 连组收，不留孤儿）。win32 退回单进程 kill */
+/** Kill process group (POSIX spawns detached children; negative pid reaps the group). Falls back to single-pid kill on win32. */
 function killProcessGroup(child, signal, platform = HOST_PLATFORM, killImpl) {
   if (!child || child.pid == null) return;
   if (platform !== "win32") {
@@ -1637,11 +1632,11 @@ function waitForExit(child, timeoutMs) {
 }
 
 /**
- * 本地 relay 管家。生命周期（设计 §2.2）：
- *   ensureRelay：清残留 → 探活（已有健康 relay 直接用、不接管不杀）→ spawn relay/server.js
- *                → 等 /healthz 就绪（超时抛错并带子进程输出尾巴）；自有 relay 退出按 2s→30s 退避重拉。
- *   startTunnel：按需开 quick tunnel（失败只报状态、绝不抛——隧道故障不影响局域网）。
- *   stop：先关隧道 → 再关自有 relay → 最后删管家状态文件。
+ * Local relay keeper. Lifecycle (design §2.2):
+ *   ensureRelay: clean stale PIDs -> probe existing healthy relay (do not take over) -> spawn relay/server.js
+ *                -> wait for /healthz; restarts owned relay with 2s->30s backoff on unexpected exit.
+ *   startTunnel: start quick tunnel on demand (never throws; tunnel failure does not affect LAN).
+ *   stop: stop tunnel -> stop owned relay -> remove keeper state file.
  */
 function createLocalKeeper(options = {}) {
   const root = options.root || ROOT;
@@ -1717,8 +1712,7 @@ function createLocalKeeper(options = {}) {
     } catch {}
   }
 
-  /** §5.4 残留清理：上个管家已死时，它拉起的 relay/cloudflared 是孤儿——命令行核对无误才收；
-      管家还活着 → 标 foreign 不抢；核对不上（pid 复用/无关进程）→ 绝不误杀，只清记录。 */
+  /** §5.4 Stale cleanup: reap orphan relay/cloudflared after verifying cmdline; mark foreign if owner is alive. */
   async function cleanupStale() {
     let rec = null;
     try {
@@ -1743,7 +1737,7 @@ function createLocalKeeper(options = {}) {
         try {
           process.kill(relayPid, "SIGTERM");
           killed.push(relayPid);
-          out(`清理上次残留的本地 relay（pid ${relayPid}，上一个连接窗口已不在）`);
+          out(`Cleaned up stale local relay (pid ${relayPid}; previous attach window is gone)`);
         } catch {}
       }
     }
@@ -1758,7 +1752,7 @@ function createLocalKeeper(options = {}) {
       }
     }
     removeQuiet(stateFile);
-    // 等孤儿真的退场，免得探活/拉起撞上正在关闭的旧进程
+    // Wait for orphan processes to exit so probes/spawns do not race a shutting-down process.
     for (const pid of killed) {
       const deadline = Date.now() + 3000;
       while (pidAlive(pid) && Date.now() < deadline) await sleep(100);
@@ -1793,9 +1787,9 @@ function createLocalKeeper(options = {}) {
   async function waitRelayReady() {
     const deadline = Date.now() + readyTimeoutMs;
     for (;;) {
-      if (relayExitInfo) throw new Error(`本地 relay 启动后立刻退出（code ${relayExitInfo.code}）：\n${tailText()}`);
+      if (relayExitInfo) throw new Error(`Local relay exited immediately after start (code ${relayExitInfo.code}):\n${tailText()}`);
       if (await healthz(viewerPort)) return;
-      if (Date.now() > deadline) throw new Error(`本地 relay ${Math.round(readyTimeoutMs / 1000)}s 内没就绪（http://127.0.0.1:${viewerPort}/healthz 没通）：\n${tailText()}`);
+      if (Date.now() > deadline) throw new Error(`Local relay was not ready within ${Math.round(readyTimeoutMs / 1000)}s (http://127.0.0.1:${viewerPort}/healthz did not respond):\n${tailText()}`);
       await sleep(250);
     }
   }
@@ -1804,7 +1798,7 @@ function createLocalKeeper(options = {}) {
     if (restartTimer || stopped || !active) return;
     const delay = restartDelay;
     restartDelay = Math.min(RELAY_RESTART_MAX_MS, restartDelay * 2);
-    out(`本地 relay 退出了，${Math.round(delay / 1000)}s 后自动重拉（窗口不关，扩展会自己重连）`);
+    out(`Local relay exited; restarting in ${Math.round(delay / 1000)}s (window stays open and extension will reconnect)`);
     restartTimer = setTimeout(async () => {
       restartTimer = null;
       if (stopped || !active) return;
@@ -1812,9 +1806,9 @@ function createLocalKeeper(options = {}) {
         await spawnRelayChild();
         await waitRelayReady();
         restartDelay = RELAY_RESTART_MIN_MS;
-        out("本地 relay 已恢复");
+        out("Local relay recovered");
       } catch (e) {
-        out("本地 relay 重拉失败：" + (e && e.message ? e.message : e));
+        out("Local relay restart failed: " + (e && e.message ? e.message : e));
         if (relayChild) {
           try {
             relayChild.kill("SIGKILL");
@@ -1849,7 +1843,7 @@ function createLocalKeeper(options = {}) {
       return { owned: false, healthy: true, foreignOwner };
     }
     if (foreignOwner) {
-      out("另一个连接窗口正在管理本地 relay，等它拉起即可（本窗口不重复拉）");
+      out("Another attach window is already managing the local relay; waiting for it without starting a duplicate");
       return { owned: false, healthy: false, foreignOwner: true };
     }
     await spawnRelayChild();
@@ -1868,7 +1862,7 @@ function createLocalKeeper(options = {}) {
     const cf = loadCloudflaredLib();
     if (!cf) {
       tunnelStatus = "failed";
-      notifyTunnel({ status: "failed", url: "", error: "cloudflared 模块缺失（部署包里没有 deploy/cloudflared.cjs）" });
+      notifyTunnel({ status: "failed", url: "", error: "cloudflared module missing (deploy/cloudflared.cjs not found)" });
       return { status: "failed", url: "" };
     }
     tunnelStatus = "starting";
@@ -1882,7 +1876,7 @@ function createLocalKeeper(options = {}) {
       return { status: "failed", url: "" };
     }
     if (stopped) return { status: "failed", url: "" };
-    out(`隧道启动中（cloudflared ${resolved.version || cf.CLOUDFLARED_VERSION}，来源：${resolved.source === "path" ? "系统已装" : resolved.source}）…`);
+    out(`Starting tunnel (cloudflared ${resolved.version || cf.CLOUDFLARED_VERSION}, source: ${resolved.source === "path" ? "installed on system" : resolved.source})...`);
     tunnel = (options.tunnelStartImpl || ((o) => cf.startTunnel(o)))({
       bin: resolved.bin,
       viewerPort,
@@ -1903,11 +1897,10 @@ function createLocalKeeper(options = {}) {
         const had = tunnelUrlValue;
         tunnelUrlValue = "";
         writeState();
-        // 就绪后掉线只有这一条通报路径；启动阶段退出不在这里报——ready 的拒绝带
-        // cloudflared 输出尾巴（原因更具体），紧接着会到，别把同一件事报两遍
+        // Report post-ready exits here; startup exits are reported by the `ready` rejection with log tail.
         if (tunnelStatus === "ready") {
           tunnelStatus = "failed";
-          notifyTunnel({ status: "failed", url: "", error: "隧道进程退出了，已回落局域网地址" });
+          notifyTunnel({ status: "failed", url: "", error: "Tunnel process exited; fell back to LAN URL" });
         }
         if (had) fireOriginChange();
       },
@@ -1917,7 +1910,7 @@ function createLocalKeeper(options = {}) {
       () => {},
       (e) => {
         if (stopped) return;
-        if (tunnelStatus === "failed") return; // 已由 onExit（就绪后掉线）报过
+        if (tunnelStatus === "failed") return; // Already reported via onExit (post-ready drop)
         tunnelStatus = "failed";
         notifyTunnel({ status: "failed", url: "", error: e && e.message ? e.message : String(e) });
       },
@@ -1937,7 +1930,7 @@ function createLocalKeeper(options = {}) {
       clearTimeout(restartTimer);
       restartTimer = null;
     }
-    // 退出顺序（设计 §2.2）：先关隧道 → 再关自有 relay → 最后删管家状态文件
+    // Shutdown order (design §2.2): tunnel -> owned relay -> keeper state file.
     if (tunnel) {
       const t = tunnel;
       tunnel = null;
@@ -1954,7 +1947,7 @@ function createLocalKeeper(options = {}) {
     }
   }
 
-  /** 进程 exit 时的同步兜底：来不及 await stop() 时至少把信号发出去，不留孤儿进程 */
+  /** Synchronous exit fallback: send SIGKILL immediately when there is no time to await stop(). */
   function killAllSync() {
     try {
       if (tunnel && tunnel.child()) killProcessGroup(tunnel.child(), "SIGKILL", platform, options.killImpl);
@@ -1983,30 +1976,29 @@ function createLocalKeeper(options = {}) {
   };
 }
 
-/** 隧道状态 → 一句人话（ready/failed 才值得出声，starting 由调用方按场景决定） */
+/** Human-readable tunnel status line (ready/failed only; starting is contextual). */
 function tunnelStatusLine(t) {
   if (!t) return "";
-  if (t.status === "ready") return `公网隧道已就绪：${t.url}（每次重启网址都会变；关掉窗口即关）`;
-  if (t.status === "failed") return `公网隧道没开起来：${t.error || "未知原因"}（不影响局域网使用，手机连同一 Wi-Fi 照样能打开）`;
-  if (t.status === "starting") return "公网隧道启动中…";
+  if (t.status === "ready") return `Public tunnel ready: ${t.url} (URL changes on every restart; closes with this window)`;
+  if (t.status === "failed") return `Public tunnel failed to start: ${t.error || "Unknown reason"} (LAN access still works on the same Wi-Fi)`;
+  if (t.status === "starting") return "Starting public tunnel...";
   return "";
 }
 
-/** 本地模式开窗时打印的访问地址行：局域网主地址 + 备选 + 无局域网时的兜底说明 */
+/** Print LAN access URLs on local-mode startup (primary + alternatives + fallback hint). */
 function printLocalAccessLines(keeper, out) {
   const lan = keeper.lanInfo();
   if (lan.origin) {
-    out(`局域网地址（手机连同一个 Wi-Fi 打开）：${lan.origin}`);
-    if (lan.alternatives && lan.alternatives.length) out(`  手机打不开时试试：${lan.alternatives.join(" 、 ")}`);
+    out(`LAN URL (open on your phone on the same Wi-Fi): ${lan.origin}`);
+    if (lan.alternatives && lan.alternatives.length) out(`  Alternatives if unreachable: ${lan.alternatives.join(", ")}`);
   } else {
-    out(`没探到可用的局域网地址（没连 Wi-Fi/网线？）：本机先用 http://127.0.0.1:${keeper.viewerPort}/ ，出门改用 --tunnel`);
+    out(`No LAN address detected (not connected to Wi-Fi/Ethernet?): use http://127.0.0.1:${keeper.viewerPort}/ locally, or pass --tunnel for remote access`);
   }
 }
 
-/* ---------- --share：只出示访问地址（不配对） ----------
- * 免服务器模式专用：管家拉起本机 relay + 按需开隧道，窗口页与终端并列出示
- * 局域网地址与隧道网址（各带一键扫码加入二维码 / App 直连码 / 纯网址码）。
- * 窗口开着地址才有效，关窗即全停；实现统一复用 deploy/lib/local-qr.cjs。
+/* ---------- --share: display access URLs only (no pairing) ----------
+ * Serverless mode only: starts the local relay and optional tunnel, displays LAN and tunnel URLs
+ * with one-tap join / App link / URL-only QR codes via deploy/lib/local-qr.cjs.
  */
 
 function shareQrSvg(state, key, url) {
@@ -2019,7 +2011,7 @@ function shareQrSvg(state, key, url) {
   return svg;
 }
 
-/** 分享窗口 /state 数据面：双源地址 + 隧道状态 + 扫码 SVG；viewerToken 明文永不进 /state JSON */
+/** Share window `/state` payload: dual origins + tunnel state + SVG QR codes; never exposes plaintext viewerToken. */
 function shareWindowStateJson(state) {
   return localQr.buildQrWindowStateJson(state);
 }
@@ -2028,12 +2020,12 @@ function renderSharePage(state, options) {
   return localQr.renderQrWindowPage(state, options);
 }
 
-/** 分享窗口服务：只绑 127.0.0.1 随机端口，支持 /state 轮询与 nonce 保护的 POST /copy-link */
+/** Share window server: binds strictly to 127.0.0.1 random port, with /state polling and nonce-guarded POST /copy-link. */
 function startShareWindowServer(state, options) {
   return localQr.startQrWindowServer(state, options);
 }
 
-/** 终端打印一条网址的字符二维码（太长/太窄时降级为只印网址） */
+/** Print a terminal QR code for a URL (falls back to plain URL if too narrow/long). */
 function printUrlQr(url, { out, terminalWidth }) {
   localQr.printTerminalQr(url, { out, terminalWidth });
 }
@@ -2045,7 +2037,7 @@ function printShareOffer(state, { out, terminalWidth, viewerToken, serverName, u
   const name = String(serverName != null ? serverName : (state && (state.serverName || state.deviceName)) || "").trim();
   if (state.lanUrl) {
     localQr.printMobileJoinOffer({
-      title: "局域网地址（手机连同一个 Wi-Fi，扫一扫或输入网址）：",
+      title: "LAN URL (connect your phone to the same Wi-Fi, then scan or enter URL):",
       url: state.lanUrl,
       viewerToken: token,
       serverName: name,
@@ -2056,25 +2048,25 @@ function printShareOffer(state, { out, terminalWidth, viewerToken, serverName, u
     });
   } else {
     out("");
-    out("没探到可用的局域网地址（没连 Wi-Fi/网线？），先用下面的公网地址。");
+    out("No LAN address detected (not connected to Wi-Fi/Ethernet?); use the public URL below.");
   }
 }
 
 function printTunnelOffer(url, { out, terminalWidth, viewerToken, serverName, urlOnlyQr } = {}) {
   const token = urlOnlyQr ? "" : String(viewerToken || "").trim();
   localQr.printMobileJoinOffer({
-    title: "公网地址（临时随机域名，出门也能打开，手机扫一扫即可加入）：",
+    title: "Public URL (temporary random domain; scan on mobile to join remotely):",
     url,
     viewerToken: token,
     serverName: String(serverName || "").trim(),
     urlOnlyQr: !token,
-    footer: "这个网址每次重启都会变；关掉 attach 窗口，隧道立即关闭、网址随即失效。",
+    footer: "This URL changes on every restart; closing the attach window shuts down the tunnel immediately.",
     out,
     terminalWidth,
   });
 }
 
-/** --share：本地模式专用。管家拉起 relay + 开隧道，出示双源地址与一键扫码加入二维码，常驻到 Ctrl-C */
+/** --share: serverless mode only. Starts local relay + tunnel, shows dual URLs and QR codes until Ctrl-C. */
 async function shareMain(args, envPath, options = {}) {
   const out = options.writeOut || ((line) => console.log(line));
   const error = options.writeErr || ((line) => console.error(line));
@@ -2084,13 +2076,13 @@ async function shareMain(args, envPath, options = {}) {
   const config = loadConfig(envPath, options.env || process.env, platform);
   const relay = args.relay || config.relay;
   if (!relay) {
-    error("不知道 relay 地址：先运行 node deploy/setup.cjs --local 初始化免服务器模式");
+    error("Relay URL is unknown: run node deploy/setup.cjs --local first to initialize serverless mode");
     return 1;
   }
   const info = localModeInfo(relay, root);
   if (!info.local) {
-    error("--share 只用于免服务器（本地 relay）模式：当前 .env 的 relay 不是本机本地模式。");
-    error("  先运行 node deploy/setup.cjs --local 生成本地配置，再运行 attach --share。");
+    error("--share is only for serverless (local relay) mode: .env does not point to a local relay.");
+    error("  Run node deploy/setup.cjs --local first, then run attach --share.");
     return 1;
   }
   const urlOnlyQr = !!args.urlOnlyQr;
@@ -2158,13 +2150,13 @@ async function shareMain(args, envPath, options = {}) {
     try {
       ensured = await keeper.ensureRelay();
     } catch (e) {
-      error("本地 relay 没能启动：" + (e && e.message ? e.message : e));
+      error("Failed to start local relay: " + (e && e.message ? e.message : e));
       return 1;
     }
     const lan = keeper.lanInfo();
     state.lanUrl = lan.origin;
     state.lanCandidates = lan.alternatives;
-    out(ensured.owned ? "免服务器模式：本地 relay 已拉起" : "免服务器模式：本地 relay 已在运行（不是本窗口拉起的，不接管）");
+    out(ensured.owned ? "Serverless mode: local relay started" : "Serverless mode: local relay is already running (not managed by this window)");
     if (options.shareWindow !== false) {
       win = await startShareWindowServer(state);
       if (win && options.openBrowser !== false && !args.noBrowser) {
@@ -2172,10 +2164,10 @@ async function shareMain(args, envPath, options = {}) {
       }
     }
     printShareOffer(state, { out, terminalWidth, viewerToken, serverName, urlOnlyQr });
-    if (win) out(`分享窗口：${win.url}（只在本机 127.0.0.1 打开；支持一键加入码 / App 直连码 / 纯网址切换，隧道就绪后自动更新）`);
+    if (win) out(`Share window: ${win.url} (127.0.0.1 only; switch join / App link / URL only, auto-updates when tunnel is ready)`);
     state.tunnel.status = "starting";
     await keeper.startTunnel();
-    out("分享中：这个窗口开着，上面两个地址就有效；按 Ctrl-C 关闭（隧道与本地 relay 一并停）。");
+    out("Sharing active: both URLs above work while this window stays open. Press Ctrl-C to stop (stops tunnel and local relay).");
     await waitPromise;
   } finally {
     if (bindSignals) {

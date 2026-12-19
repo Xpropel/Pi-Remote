@@ -1,5 +1,5 @@
-// P2-1 工具渲染配置表：查表分发 / details 表驱动提升 / 通用兜底不丢键 /
-// denied·timeout 样板推导。纯 Node 测试（transcript.ts 与 toolConfigs.ts 均无 DOM 依赖）。
+// P2-1 tool render config table: lookup dispatch / table-driven details promotion / generic fallback keeps all keys /
+// denied & timeout boilerplate derivation. Pure Node test (neither transcript.ts nor toolConfigs.ts needs DOM).
 import test from "node:test"
 import assert from "node:assert/strict"
 import {
@@ -29,7 +29,7 @@ function pair(name, result) {
   ]
 }
 
-test("配置表查表：精确名 / 类别兜底 / 默认兜底", () => {
+test("config lookup: exact name / category fallback / default fallback", () => {
   const bash = toolRenderConfigFor("bash")
   assert.equal(bash.form, "one-line")
   assert.equal(bash.defaultOpen, "closed")
@@ -50,13 +50,13 @@ test("配置表查表：精确名 / 类别兜底 / 默认兜底", () => {
   assert.equal(subagent.form, "panel")
   assert.equal(subagent.resultKind, "subagent")
 
-  // 变体名按类别落位，未知工具走默认兜底（details 不丢）。
+  // Variant names fall back by category; unknown tools use the default fallback (keeping details).
   assert.equal(toolRenderConfigFor("read_file").resultKind, "text")
   assert.deepEqual(toolRenderConfigFor("some_new_tool"), DEFAULT_TOOL_RENDER_CONFIG)
   assert.equal(DEFAULT_TOOL_RENDER_CONFIG.genericDetails, true)
 })
 
-test("展示字段：exitCode / stderr 消费与改造前一致，且不进通用区", () => {
+test("display fields: exitCode / stderr match prior behavior and stay out of generic entries", () => {
   const block = toolBlockOf(
     pair("bash", {
       content: [{ type: "text", text: "out" }],
@@ -66,72 +66,72 @@ test("展示字段：exitCode / stderr 消费与改造前一致，且不进通�
   )
   assert.equal(block.exitCode, 7)
   assert.equal(block.stderr, "boom")
-  assert.equal(block.detailEntries, undefined, "已提升的键不该在通用区重复出现")
+  assert.equal(block.detailEntries, undefined, "promoted keys must not repeat in the generic area")
 })
 
-test("todo 的 tasks 按配置提升为一等字段，状态归一与扩展同口径", () => {
+test("todo tasks are promoted to first-class fields per config with status normalization matching extension", () => {
   const block = toolBlockOf(
     pair("todo", {
       content: [{ type: "text", text: "ok" }],
       isError: false,
       details: {
         tasks: [
-          { content: "写计划", status: "in_progress" },
-          { text: "已做完", done: true },
-          { title: "还没动", status: "pending" },
+          { content: "Write plan", status: "in_progress" },
+          { text: "Finished", done: true },
+          { title: "Not started", status: "pending" },
           { nope: 1 },
         ],
         other: "x",
       },
     }),
   )
-  assert.equal(block.tasks.length, 3, "认不出的条目跳过，不伪造")
+  assert.equal(block.tasks.length, 3, "unrecognized items are skipped instead of fabricated")
   assert.deepEqual(
     block.tasks.map((t) => t.status),
     ["in_progress", "completed", "pending"],
   )
-  assert.equal(block.tasks[0].content, "写计划")
-  // tasks 已提升；未提升的键仍走通用区，不丢。
+  assert.equal(block.tasks[0].content, "Write plan")
+  // tasks is promoted; unpromoted keys still go to the generic area.
   assert.deepEqual(block.detailEntries, [{ key: "other", value: "x" }])
 })
 
-test("未入表工具：details 全部键走通用键值呈现，一个不丢", () => {
+test("unregistered tool: all details keys render as generic key-value entries without loss", () => {
   const block = toolBlockOf(
     pair("some_new_tool", {
       content: [{ type: "text", text: "done" }],
       isError: false,
-      details: { customField: "值", count: 3, nested: { a: 1 }, list: [1, 2] },
+      details: { customField: "value", count: 3, nested: { a: 1 }, list: [1, 2] },
     }),
   )
   assert.deepEqual(block.detailEntries, [
-    { key: "customField", value: "值" },
+    { key: "customField", value: "value" },
     { key: "count", value: "3" },
-    { key: "nested", value: "共 1 个字段" },
-    { key: "list", value: "共 2 项" },
+    { key: "nested", value: "1 fields total" },
+    { key: "list", value: "2 items total" },
   ])
 })
 
-test("双记录并存：details 与 structuredContent 的独有键都进通用区，同名键先到先得", () => {
+test("coexisting records: unique keys from details and structuredContent enter generic area, first wins on conflict", () => {
   const block = toolBlockOf(
     pair("some_new_tool", {
       content: [{ type: "text", text: "done" }],
       isError: false,
-      details: { fromDetails: "d", shared: "details 版" },
-      structuredContent: { fromStructured: 42, shared: "structured 版" },
+      details: { fromDetails: "d", shared: "details version" },
+      structuredContent: { fromStructured: 42, shared: "structured version" },
     }),
   )
-  // R2-6 窄口修复前只扫 details：fromStructured 会漏出通用区。
+  // Before the R2-6 fix, only details was scanned and fromStructured was missed.
   assert.deepEqual(block.detailEntries, [
     { key: "fromDetails", value: "d" },
-    { key: "shared", value: "details 版" },
+    { key: "shared", value: "details version" },
     { key: "fromStructured", value: "42" },
   ])
 })
 
-test("denied / timeout 只认 pi 样板原文，只在失败结果上推导", () => {
+test("denied / timeout match only pi boilerplate text and only on error results", () => {
   const denied = toolBlockOf(
     pair("bash", {
-      content: [{ type: "text", text: "Tool execution was blocked by an extension. Reason: 用户拒绝" }],
+      content: [{ type: "text", text: "Tool execution was blocked by an extension. Reason: User denied" }],
       isError: true,
     }),
   )
@@ -145,7 +145,7 @@ test("denied / timeout 只认 pi 样板原文，只在失败结果上推导", ()
     }),
   )
   assert.equal(timeout.outcome, "timeout")
-  assert.equal(toolDisplayState(timeout), "failed", "超时仍是 failed 展示态，靠 outcome 贴字")
+  assert.equal(toolDisplayState(timeout), "failed", "timeout keeps failed display state with outcome badge")
 
   const plain = toolBlockOf(
     pair("bash", {
@@ -158,9 +158,9 @@ test("denied / timeout 只认 pi 样板原文，只在失败结果上推导", ()
 
   const okButBlockedText = toolBlockOf(
     pair("bash", {
-      content: [{ type: "text", text: "Tool execution was blocked 这几个字出现在正常输出里" }],
+      content: [{ type: "text", text: "Tool execution was blocked appeared in normal output" }],
       isError: false,
     }),
   )
-  assert.equal(okButBlockedText.outcome, undefined, "成功结果不推导")
+  assert.equal(okButBlockedText.outcome, undefined, "successful results never derive outcome")
 })

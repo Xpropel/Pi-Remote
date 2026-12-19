@@ -1,8 +1,8 @@
 /*
- * 运行中的动词 / "思考中"：一道亮带从左往右扫过字面（同 Cursor 运行中的工具行），代替行首 spinner，
- * 跑完换回普通字色时整行不左右跳。部件只在可交互态给运行中的文字挂 data-pi-shimmer（静态截图不挂）。
- * 只在没要求减少动效、也不是强制配色时画渐变；否则就是元素原来的字色。
- * 颜色只取令牌：底 = 元素自己的 currentColor，亮带 = --cw-text。
+ * Running verb / "Thinking": a bright band sweeps left to right across the text (matching Cursor's active tool line) instead of a leading spinner,
+ * so the row doesn't shift horizontally when switching back to normal text. Components only apply data-pi-shimmer in interactive mode (omitted in static screenshots).
+ * Only renders the gradient when reduced motion and forced colors are off; otherwise keeps the element's normal color.
+ * Uses tokens only: base = currentColor, highlight = --cw-text.
  */
 @media (prefers-reduced-motion: no-preference) and (forced-colors: none) {
   [data-pi-shimmer] {
@@ -14,7 +14,7 @@
       currentColor 60%,
       currentColor 100%
     );
-    /* 一个周期 = 两倍字宽，横向平铺：同一时刻最多一道亮带，位移正好一个周期，循环无缝 */
+    /* One cycle = 2x text width, tiled horizontally: at most one band visible at once, shifting exactly one cycle for a seamless loop */
     background-size: 200% 100%;
     -webkit-background-clip: text;
     background-clip: text;

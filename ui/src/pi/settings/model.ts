@@ -1,10 +1,10 @@
 /**
- * 设置页 v2 · 纯数据层（无 React / 无 DOM，node --test 直载）。
+ * Settings v2 · pure data layer (no React / no DOM; directly loadable via node --test).
  *
- * 唯一持久化键：`pi_remote_pi_settings_v2`（版本 + 逐字段校验）。
- * 绝不读写旧版偏好键：旧偏好属于宿主（主题 / 侧栏宽度等），
- * 设置页 v2 的本地偏好自成一份，互不污染。
- * 旧版本存过的 appearanceStyle（cursor / claude / codex 界面风格）按未知字段丢弃，版本号不升。
+ * Sole persistence key: `pi_remote_pi_settings_v2` (versioned + validated per field).
+ * Never reads or writes legacy preference keys (those belong to host shell theme / sidebar width etc.);
+ * settings v2 preferences stay isolated without cross-pollution.
+ * Legacy `appearanceStyle` (cursor / claude / codex) is dropped as an unknown field without bumping schema version.
  */
 import { browserLanguage } from "../../i18n/locale.ts"
 import {
@@ -43,21 +43,21 @@ export const SETTINGS_STORAGE_KEY = "pi_remote_pi_settings_v2"
 export const SETTINGS_STORAGE_VERSION = SETTINGS_LOCAL_VERSION
 
 /**
- * 同标签页偏好变更广播：设置页写存储后派发，宿主（PiSettingsHost）立即回读。
- * 只做信号，不携带偏好内容；跨标签页仍由 storage 事件 + 轮询兜底。
+ * Same-tab preference change broadcast: dispatched after settings writes storage so `PiSettingsHost` re-reads immediately.
+ * Signal only (carries no payload); cross-tab sync still relies on `storage` event + polling fallback.
  */
 export const SETTINGS_PREFS_EVENT = "pi-remote:settings-prefs"
 
 const THEME_PREFS: readonly SettingsThemePref[] = [...SETTINGS_THEMES, "system"]
 
-/** 生成一份全新的默认快捷键表（每页各持一份，避免共享数组被改）。 */
+/** Create a fresh default shortcut map (independent copy per page to avoid shared mutation). */
 export function defaultSettingsShortcuts(): SettingsShortcutMap {
   return Object.fromEntries(
     SETTINGS_SHORTCUT_ACTIONS.map((action) => [action.id, [...action.defaultKeys]]),
   ) as SettingsShortcutMap
 }
 
-/** 默认偏好。修改默认值只动这里；normalize 会按字段回落到 base。 */
+/** Default preferences. Update defaults only here; `normalize` falls back per field to `base`. */
 export const DEFAULT_SETTINGS_PREFS: SettingsPrefs = {
   startView: "last",
   sidebarPersistentSearch: true,
@@ -105,7 +105,7 @@ export const DEFAULT_SETTINGS_PREFS: SettingsPrefs = {
   monthlyTokenBudget: 0,
 }
 
-/** 新对象；页面可以直接持有，不会与 DEFAULT 共享引用。 */
+/** Fresh object safe for pages to hold without sharing references with DEFAULT. */
 export function createDefaultSettingsPrefs(): SettingsPrefs {
   return {
     ...DEFAULT_SETTINGS_PREFS,
@@ -128,7 +128,7 @@ function bool(value: unknown, fallback: boolean): boolean {
   return typeof value === "boolean" ? value : fallback
 }
 
-/** 去掉控制字符（存储/导入的字符串不可信）；不用控制字符正则，避免静态检查告警。 */
+/** Strip control characters from untrusted stored/imported strings (avoids control-char regex lint warnings). */
 function printable(value: string): string {
   let out = ""
   for (const char of value) {
@@ -193,8 +193,8 @@ function shortcutsOf(raw: unknown, base: SettingsShortcutMap): SettingsShortcutM
 }
 
 /**
- * 任意值 → 完整合法偏好。字段逐个校验，坏值回落 base 同名字段（而不是一律系统默认）；
- * 未知字段丢弃。传字符串会先尝试 JSON.parse（兼容测试 / 导入文件的输入）。
+ * Arbitrary value -> complete valid prefs. Validates per field; bad values fall back to `base`'s matching field (not blindly system defaults);
+ * unknown fields are dropped. Parses JSON strings first (supports tests / imported files).
  */
 export function normalizeSettingsPrefs(value: unknown, base: SettingsPrefs = DEFAULT_SETTINGS_PREFS): SettingsPrefs {
   let raw = obj(value)
@@ -254,12 +254,12 @@ export function normalizeSettingsPrefs(value: unknown, base: SettingsPrefs = DEF
   }
 }
 
-/** 改一项（纯函数）：非法值回落 prefs 原值；返回新对象。 */
+/** Update one field (pure): invalid value falls back to existing prefs value; returns a new object. */
 export function setSettingsPref<K extends keyof SettingsPrefs>(prefs: SettingsPrefs, key: K, value: SettingsPrefs[K]): SettingsPrefs {
   return normalizeSettingsPrefs({ ...prefs, [key]: value }, prefs)
 }
 
-/** 逐字段比较（含 shortcuts 的每个动作与 approvalAllowlist）；跨标签页 storage 事件用它判断是否真的变了。 */
+/** Field-by-field equality (including every shortcut action and approvalAllowlist); used by cross-tab storage events to skip no-ops. */
 export function settingsPrefsEqual(left: SettingsPrefs, right: SettingsPrefs): boolean {
   if (left === right) return true
   for (const key of Object.keys(DEFAULT_SETTINGS_PREFS) as (keyof SettingsPrefs)[]) {
@@ -280,8 +280,8 @@ function keysEqual(left: readonly string[] | undefined, right: readonly string[]
 }
 
 /**
- * 按动作合并快捷键：只把 current → next 真正改过的动作覆盖到 latest，其余保留 latest。
- * 页面提交的是整张表（{ ...prefs.shortcuts, [id]: keys }），跨标签页时不能把过期动作整张盖回去。
+ * Merge shortcuts per action: apply only actions that actually changed between `current` and `next` onto `latest`, preserving all other actions.
+ * Pages submit the whole map (`{ ...prefs.shortcuts, [id]: keys }`), so cross-tab writes must not overwrite newer unrelated bindings.
  */
 export function mergeSettingsShortcuts(
   current: SettingsShortcutMap,
@@ -296,7 +296,7 @@ export function mergeSettingsShortcuts(
   return merged
 }
 
-/** 批量改（纯函数）；shortcuts 是深合并，避免只传一个动作时冲掉其余键位。 */
+/** Patch multiple fields (pure); deep-merges `shortcuts` so updating one action preserves the rest. */
 export function mergeSettingsPrefs(prefs: SettingsPrefs, patch: Partial<SettingsPrefs>): SettingsPrefs {
   const next: Obj = { ...prefs, ...patch }
   if (patch.shortcuts) {
@@ -305,12 +305,12 @@ export function mergeSettingsPrefs(prefs: SettingsPrefs, patch: Partial<Settings
   return normalizeSettingsPrefs(next, prefs)
 }
 
-/** 恢复全部默认值。 */
+/** Reset all preferences to defaults. */
 export function resetSettingsPrefs(): SettingsPrefs {
   return createDefaultSettingsPrefs()
 }
 
-/** 存储信封（updatedAt 只用于本机审计 / 导入提示，不参与 UI）。 */
+/** Storage envelope (`updatedAt` is for local audit / import hints only, not rendered in UI). */
 export function settingsLocalEnvelopeOf(prefs: SettingsPrefs, now = Date.now()): SettingsLocal {
   return {
     v: SETTINGS_LOCAL_VERSION,
@@ -320,8 +320,8 @@ export function settingsLocalEnvelopeOf(prefs: SettingsPrefs, now = Date.now()):
 }
 
 /**
- * JSON / 对象 → 存储信封。
- * 版本不符 / 结构坏 / 读不出来：整份回落默认值（不猜旧结构），updatedAt = 0。
+ * JSON / object -> storage envelope.
+ * Version mismatch / corrupt shape / parse failure: fall back wholesale to defaults (never guess legacy schemas), `updatedAt = 0`.
  */
 export function parseSettingsLocal(value: unknown): SettingsLocal {
   let raw = obj(value)
@@ -343,7 +343,7 @@ export function parseSettingsLocal(value: unknown): SettingsLocal {
   }
 }
 
-/** 从注入的 Storage 读取；访问/解析失败都不抛，回落默认值。 */
+/** Read from injected Storage; never throws on access/parse failure, falling back to defaults. */
 export function loadSettingsLocal(storage: SettingsStorage | null | undefined): SettingsLocal {
   if (!storage) return { v: SETTINGS_LOCAL_VERSION, prefs: createDefaultSettingsPrefs(), updatedAt: 0 }
   try {
@@ -353,7 +353,7 @@ export function loadSettingsLocal(storage: SettingsStorage | null | undefined): 
   }
 }
 
-/** 写入本机设置；返回是否确实写成（隐私模式 / 配额满 = false，不抛）。 */
+/** Persist local settings; returns whether write succeeded (private mode / quota full -> false, never throws). */
 export function saveSettingsLocal(storage: SettingsStorage | null | undefined, prefs: SettingsPrefs, now = Date.now()): boolean {
   if (!storage) return false
   try {
@@ -365,9 +365,9 @@ export function saveSettingsLocal(storage: SettingsStorage | null | undefined, p
 }
 
 /**
- * 跨标签页安全写入：先读存储里的最新偏好，只把这次改动合并进去再写回。
- * 两个标签页改不同字段时不会互相覆盖；返回值是合并后的完整偏好（页面状态以它为准）。
- * 存储读不出来时以默认值为底，和 loadSettingsLocal 的口径一致。
+ * Cross-tab safe write: read latest stored prefs first, merge only this patch, then write back.
+ * Concurrent edits to different fields across tabs do not clobber each other; returns merged prefs as authoritative state.
+ * Falls back to defaults if storage cannot be read, matching `loadSettingsLocal`.
  */
 export function patchSettingsLocal(
   storage: SettingsStorage | null | undefined,
@@ -379,7 +379,7 @@ export function patchSettingsLocal(
   return next
 }
 
-/** 整份替换本机偏好（恢复默认 / 导入）；返回规范化后的完整对象。 */
+/** Replace all local preferences (reset / import); returns normalized object. */
 export function replaceSettingsLocal(
   storage: SettingsStorage | null | undefined,
   prefs: SettingsPrefs,
@@ -391,11 +391,11 @@ export function replaceSettingsLocal(
 }
 
 /* ------------------------------------------------------------------ */
-/* 设备在线态                                                          */
+/* Device online state                                                  */
 /* ------------------------------------------------------------------ */
 
 export interface SettingsDeviceState {
-  /** relay.deviceMode：名册生效时才按设备在线态门控。 */
+  /** `relay.deviceMode`: gate on device online state only when roster mode is active. */
   deviceMode?: boolean
   selectedDevice?: { online?: boolean } | null
   selectedDeviceId?: string | null
@@ -403,8 +403,8 @@ export interface SettingsDeviceState {
 }
 
 /**
- * 当前选中设备是否离线。只认 relay 已有的 devices / selectedDevice.online 字段，
- * 不用浏览器 navigator.onLine 代替设备心跳；没有选中设备时不算离线（页面另行显示无设备）。
+ * Whether the currently selected device is offline. Checks only relay's `devices` / `selectedDevice.online` fields,
+ * never substituting `navigator.onLine` for device heartbeat; no selected device is not treated as offline.
  */
 export function settingsDeviceOfflineOf(input: SettingsDeviceState): boolean {
   if (!input.deviceMode) return false
@@ -413,12 +413,12 @@ export function settingsDeviceOfflineOf(input: SettingsDeviceState): boolean {
   return selected?.online === false
 }
 
-/** 序列化（导入 / 导出用）；永远输出规范化后的当前版本。 */
+/** Serialize (for import/export); always emits normalized current version. */
 export function serializeSettingsLocal(prefs: SettingsPrefs, now = Date.now()): string {
   return JSON.stringify(settingsLocalEnvelopeOf(prefs, now))
 }
 
-/** 某个快捷键动作的默认键帽（快捷键页「恢复默认」用）。 */
+/** Default keycaps for a shortcut action (used by Shortcuts page "Reset default"). */
 export function defaultShortcutKeysOf(id: SettingsShortcutId): string[] {
   const action = SETTINGS_SHORTCUT_ACTIONS.find((item) => item.id === id)
   return action ? [...action.defaultKeys] : []

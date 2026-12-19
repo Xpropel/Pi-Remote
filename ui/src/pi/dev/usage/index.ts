@@ -1,6 +1,6 @@
 /**
- * P10.3「使用活动」dev-only mock 出口。
- * 生产 UI 不 import 本目录：真实数据经 `usage.activity.v1`（relay/extension）进入页面。
+ * P10.3 "Usage activity" dev-only mock exports.
+ * Production UI never imports this folder: real data arrives via `usage.activity.v1` (relay/extension).
  */
 export * from "./generate.ts"
 export {

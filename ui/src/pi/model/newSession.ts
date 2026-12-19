@@ -1,10 +1,11 @@
 /**
- * 新建会话页（plan §7.3 new-session / new-session-picker、P5.5 c 线；决定 12：选目录 → 写第一条 → 发送时才启动 pi；M-04）。
- * 纯函数，node --test 直接加载。只读 relay 的原始字段（devices、rooms、sessionsByDevice）。
- * P9 C（spec §5.5）：目录的「允许」口径从 Device.projects 扩到 folderAllowed（白名单 + 浏览根目录），
- * 另加 deviceScopeLabel（「在这台 Mac 上」）与 homeShort（`~/` 显示）。
+ * New-session page (plan §7.3 new-session / new-session-picker, P5.5 lane c; decision 12: pick folder -> write first message -> start pi on send; M-04).
+ * Pure functions tested with node --test. Reads only raw relay fields (devices, rooms, sessionsByDevice).
+ * P9 C (spec §5.5): widens "allowed" folders from Device.projects to folderAllowed (allow-list + browseRoots),
+ * and adds deviceScopeLabel ("On this Mac") and homeShort (`~/` display).
  */
 import { cwdInProjects, folderAllowed, pathKeyOf, pickDefaultDevice, roomDeviceId, samePath, underRoots, type Device, type RoomInfo, type SessionEntry } from "../../relay/devices.ts"
+import { t, tpl } from "../../i18n/index.ts"
 
 /** Comparison key for folder exclusion sets: the shared device-path rule
  *  (pathKeyOf). Without a platform it is the loose legacy rule. */
@@ -18,11 +19,11 @@ function excludedKeysOf(exclude?: ReadonlySet<string>, platform?: string | null)
 }
 
 /**
- * 预选：已选中的设备在线就用它，否则 pickDefaultDevice（最近有活动的在线设备）。
- * 目录 = 这台设备最近用过、且没有在线运行会话的目录（同目录已有在线房间时 attach 回 already_running，不另起；联动测试 10）；
- * 最近用过的目录都有运行会话（或没有最近目录）时，取白名单里第一个没有运行会话的项目目录；
- * 白名单也都在运行时退回原规则：最近会话的目录（在允许的目录里），没有就是第一个允许的目录
- * （P9 C：没有白名单目录时退回第一个浏览根目录，也就是设备用户的家目录）。
+ * Preselection: use the selected device if online, else pickDefaultDevice (most recently active online device).
+ * Folder = most recently used folder on this device without an online running room (attaching to a running cwd returns already_running; integration test 10);
+ * if all recent folders have running rooms (or none exist), pick the first allow-listed project without a running room;
+ * if all allow-listed projects are also running, fall back to the most recent allowed folder, or the first allowed folder
+ * (P9 C: falls back to the first browseRoot, i.e., home directory, when no allow-list projects exist).
  * `exclude` (F3): folders proven missing on the device (see
  * folderExistence.ts) are never preselected -- the allow-list check alone
  * cannot tell a deleted folder from a live one.
@@ -48,8 +49,8 @@ export function newSessionDefaultsOf(
   return { deviceId, folder: pick ?? recent[0] ?? device.projects.find(kept) ?? device.browseRoots?.find(kept) ?? null }
 }
 
-/** 这台设备在这个目录上的在线房间（attach 的 findOnline 同一口径：同目录在线 = already_running）；没有为 null。
- *  platform = 这台设备的平台；不给时按最宽松的旧规则比（两种斜杠等价、不分大小写） */
+/** Online room for this device + folder (matches attach findOnline: same cwd online = already_running), or null.
+ *  platform = device platform; omitted uses the loose legacy rule (equivalent slashes, case-insensitive). */
 export function runningRoomOf<R extends Pick<RoomInfo, "online" | "deviceId" | "cwd">>(rooms: readonly R[], deviceId: string, cwd: string, platform?: string | null): R | null {
   return rooms.find((room) => room.online && !!room.cwd && roomDeviceId(room) === deviceId && samePath(room.cwd, cwd, platform)) ?? null
 }
@@ -59,8 +60,8 @@ export function hasRunningRoom(rooms: readonly Pick<RoomInfo, "online" | "device
 }
 
 /**
- * P9 C：recentFoldersOf 的第二个参数从 projects 换成设备，用 folderAllowed（白名单 + 浏览根目录）过滤。
- * 传字符串数组是旧的 projects 口径，保留给既有调用方（等价于只按白名单过滤）。
+ * P9 C: recentFoldersOf accepts a device instead of just projects, filtering with folderAllowed (allow-list + browseRoots).
+ * Passing a string array preserves the legacy projects-only behavior for existing callers.
  */
 export type FolderScope = Pick<Device, "projects" | "browseRoots" | "platform"> | string[]
 
@@ -68,8 +69,8 @@ function allowedByScope(scope: FolderScope, cwd: string): boolean {
   return Array.isArray(scope) ? cwdInProjects(scope, cwd) : folderAllowed(scope, cwd)
 }
 
-/** "最近"：这台设备会话的目录，按 updatedAt 倒序去重（同一目录的不同写法如 D:/x 与 D:\x 只留最新的一条），只留这台设备能用的目录（folderAllowed）；
- *  `exclude`（F3）里已证不存在的目录同样剔除。 */
+/** "Recent": this device's session folders sorted by updatedAt desc and deduplicated (e.g. D:/x and D:\x keep only the newest), keeping only folderAllowed folders;
+ *  `exclude` (F3) also drops folders proven missing. */
 export function recentFoldersOf(sessions: readonly Pick<SessionEntry, "cwd" | "updatedAt">[], scope: FolderScope, limit = 5, exclude?: ReadonlySet<string>): string[] {
   const platform = Array.isArray(scope) ? null : scope.platform
   const excluded = excludedKeysOf(exclude, platform)
@@ -84,15 +85,15 @@ export function recentFoldersOf(sessions: readonly Pick<SessionEntry, "cwd" | "u
   return out
 }
 
-/** 每台设备的会话数（设备菜单行尾灰字；显示选项的设备行也用） */
+/** Session count per device (gray count on device menu rows; also used in display options device rows) */
 export function sessionCountsOf(sessionsByDevice: Readonly<Record<string, readonly unknown[]>>, devices: readonly Pick<Device, "id">[]): Record<string, number> {
   const out: Record<string, number> = {}
   for (const d of devices) out[d.id] = sessionsByDevice[d.id]?.length ?? 0
   return out
 }
 
-/** 换设备后目录还在它允许的范围里（白名单或浏览根目录）就留着，否则换成它的第一个目录（没有白名单目录时是第一个浏览根目录）；
- *  `exclude`（F3）里已证不存在的目录视同不在范围内，回退时也跳过。 */
+/** Keep folder after switching device if still allowed (allow-list or browseRoots); else pick first project (or first browseRoot).
+ *  `exclude` (F3) treats missing folders as disallowed and skips them in fallback. */
 export function folderForDevice(
   device: Pick<Device, "projects" | "browseRoots" | "platform"> | null | undefined,
   folder: string | null,
@@ -105,7 +106,7 @@ export function folderForDevice(
   return device.projects.find(kept) ?? device.browseRoots?.find(kept) ?? null
 }
 
-/** 平台的中文名（P9 D9）：Relay 归一后的 macos / windows / linux；旧数据里还有 darwin / win32 别名 */
+/** Display name for platform (P9 D9): Relay-normalized macos / windows / linux, plus legacy darwin / win32 aliases */
 const PLATFORM_NAME: Record<string, string> = {
   macos: "Mac",
   darwin: "Mac",
@@ -121,8 +122,8 @@ function platformNameOf(platform: string | null | undefined): string {
 }
 
 /**
- * 设备作用域的中文说法（P9 D9 / spec §5.5）：
- * 同平台只有这一台设备时写「在这台 Mac 上」（Windows / Linux 同理）；同平台有多台时写设备名「在 MacBook Pro 上」。
+ * Device scope label (P9 D9 / spec §5.5):
+ * "On this Mac" (or Windows / Linux) when it's the only device of that platform; "On MacBook Pro" when multiple devices share the platform.
  */
 export function deviceScopeLabel(
   device: Pick<Device, "id" | "name" | "platform">,
@@ -131,10 +132,10 @@ export function deviceScopeLabel(
   const p = platformNameOf(device.platform)
   const key = p || (device.platform || "").trim().toLowerCase()
   const alone = !!p && devices.filter((d) => (platformNameOf(d.platform) || (d.platform || "").trim().toLowerCase()) === key).length === 1
-  return alone ? `在这台 ${p} 上` : `在 ${device.name || p || "这台设备"} 上`
+  return alone ? tpl`On this ${p}` : tpl`On ${device.name || p || t("This device")}`
 }
 
-/** 显示用路径：反斜杠统一成 /，去掉末尾斜杠（不改大小写） */
+/** Display path: normalize backslashes to / and strip trailing slashes (preserving case) */
 function displayPath(value: string): string {
   return String(value || "")
     .replace(/\\/g, "/")
@@ -142,8 +143,8 @@ function displayPath(value: string): string {
 }
 
 /**
- * 显示用（spec §5.5）：路径在某个浏览根目录里时，把根目录前缀写成 `~/`（根目录默认就是设备用户的家目录）。
- * 根目录外的路径原样返回。只用于显示，不要拿结果去发命令。
+ * Display helper (spec §5.5): shortens a path inside a browseRoot by replacing that root prefix with `~/` (default browseRoot is the home directory).
+ * Paths outside browseRoots are returned as-is. Display only; never send the shortened result in commands.
  */
 export function homeShort(path: string, roots: readonly string[] | null | undefined, platform?: string | null): string {
   const want = displayPath(path)
@@ -159,13 +160,13 @@ export function homeShort(path: string, roots: readonly string[] | null | undefi
   return rest ? `~/${rest}` : "~"
 }
 
-/** 启动中的说明："正在 MacBook Pro 上启动 pi… 12s"（秒数从发起起算，不足 1 秒不写） */
+/** Starting status text: "Starting pi on MacBook Pro... 12s" (seconds omitted below 1s) */
 export function startingText(deviceName: string, startedAt: number, now: number): string {
   const s = Math.max(0, Math.floor((now - startedAt) / 1000))
-  return `正在 ${deviceName} 上启动 pi…${s > 0 ? ` ${s}s` : ""}`
+  return tpl`Starting pi on ${deviceName}…${s > 0 ? ` ${s}s` : ""}`
 }
 
-/** 设备离线时发送禁用的原因 */
+/** Disabled-send reason when device is offline */
 export function offlineReasonOf(deviceName: string): string {
-  return `${deviceName} 未连接 · 上线后才能新建会话`
+  return tpl`${deviceName} not connected · Go online to create a session`
 }

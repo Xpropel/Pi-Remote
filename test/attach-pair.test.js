@@ -1,8 +1,8 @@
 "use strict";
 /**
- * attach --pair 与真实 relay 的联调：
- * viewer 生成配对码 → deploy/attach.cjs pairMain 连真实 local 端口 → pair_result 落盘
- * → 用落盘的钥文件走挑战-签名 auth，确认 relay 认这套钥（阶段 1：钥设备不再发令牌）。
+ * Integration test: attach --pair with a real relay.
+ * Viewer generates pairing code -> deploy/attach.cjs pairMain connects to real local port -> pair_result saved to disk
+ * -> authenticate via challenge-signature using the saved key file, confirming the relay accepts it (Phase 1: key devices no longer receive tokens).
  */
 const test = require("node:test");
 const assert = require("node:assert/strict");
@@ -80,7 +80,7 @@ function client(port, url) {
           resolve,
           timer: setTimeout(() => {
             waiters.splice(waiters.indexOf(w), 1);
-            reject(new Error(`等待 ${what} 超时；已收到：${frames.map((f) => f.__raw || f.type).join(",")}`));
+            reject(new Error(`Timed out waiting for ${what}; received: ${frames.map((f) => f.__raw || f.type).join(",")}`));
           }, ms),
         };
         w.timer.unref();
@@ -99,7 +99,7 @@ function client(port, url) {
   return api;
 }
 
-/** 管理员在 viewer 上生成一次性配对码（和网页「添加设备」同一路径） */
+/** Admin creates a one-time pairing code on viewer (same path as "Add device" in the web UI) */
 async function createPairCode(relay, name) {
   const c = client(relay.viewerPort);
   try {
@@ -116,7 +116,7 @@ async function createPairCode(relay, name) {
   }
 }
 
-test("attach --pair 与真实 relay：密钥配对成功落盘，钥文件能通过挑战-签名鉴权", async (t) => {
+test("attach --pair with real relay: key pairing persists to disk and key file passes challenge-signature auth", async (t) => {
   const relay = await boot();
   t.after(() => relay.close());
   const relayUrl = `ws://127.0.0.1:${relay.localPort}`;
@@ -128,7 +128,7 @@ test("attach --pair 与真实 relay：密钥配对成功落盘，钥文件能通
   const logs = [];
   const errs = [];
   const rc = await attach.pairMain({ pair: code, relay: relayUrl }, envPath, {
-    env: {}, // 不继承本机 PI_REMOTE_* 环境变量
+    env: {}, // Do not inherit local PI_REMOTE_* environment variables
     platform: "darwin",
     WebSocketImpl: WebSocket,
     writeOut: (line) => logs.push(line),
@@ -141,23 +141,23 @@ test("attach --pair 与真实 relay：密钥配对成功落盘，钥文件能通
   const cfg = attach.loadConfig(envPath, {});
   assert.equal(cfg.relay, relayUrl);
   assert.match(cfg.deviceId, /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i);
-  // 阶段 1：relay 验 pop 后登记公钥、停发令牌——.env 里没有设备令牌，只有钥文件路径
-  assert.equal(cfg.deviceToken, "", "钥设备不再下发设备令牌");
+  // Phase 1: after verifying pop, relay registers the public key and stops issuing tokens -- .env has no device token, only the key file path
+  assert.equal(cfg.deviceToken, "", "key-based devices no longer receive a device token");
   const vars = attach.parseEnv(fs.readFileSync(envPath, "utf8"));
   const keyFile = path.join(dir, "pi-remote-device.key.json");
   assert.equal(vars.PI_REMOTE_DEVICE_KEY_FILE, keyFile);
   const keys = attach.loadDeviceKeys(keyFile);
-  assert.equal(keys.deviceId, cfg.deviceId, "钥文件回填了 relay 签发的 deviceId");
+  assert.equal(keys.deviceId, cfg.deviceId, "key file records the deviceId issued by the relay");
   const ackValues = Object.values(keys.contentKeys || {});
-  assert.equal(ackValues.length, 1, "首台钥设备为本账号生成一把 ACK 自持");
+  assert.equal(ackValues.length, 1, "first key device generates an ACK for this account and holds it locally");
   assert.equal(Buffer.from(ackValues[0], "base64").length, 32);
-  assert.match(logs.join("\n"), /配对成功/);
-  assert.equal(logs.join("\n").includes(keys.sign.priv), false, "私钥不能打印出来");
-  assert.equal(logs.join("\n").includes(ackValues[0]), false, "ACK 不能打印出来");
+  assert.match(logs.join("\n"), /Paired:/);
+  assert.equal(logs.join("\n").includes(keys.sign.priv), false, "private key must not be printed");
+  assert.equal(logs.join("\n").includes(ackValues[0]), false, "ACK must not be printed");
   if (process.platform !== "win32") assert.equal((fs.statSync(envPath).mode & 0o777).toString(8), "600");
   if (process.platform !== "win32") assert.equal((fs.statSync(keyFile).mode & 0o777).toString(8), "600");
 
-  // 真实 relay 认落盘的钥：走 §3.3 挑战-签名全程（auth 带 keyFp → auth_challenge → auth_response）
+  // Real relay accepts the saved key: full §3.3 challenge-signature flow (auth with keyFp -> auth_challenge -> auth_response)
   const local = client(relay.localPort);
   t.after(() => local.close());
   await local.opened;
@@ -182,7 +182,7 @@ test("attach --pair 与真实 relay：密钥配对成功落盘，钥文件能通
   assert.equal(auth.deviceId, cfg.deviceId);
 });
 
-test("attach --pair 与真实 relay：配对码无效时退出码 1，不落 .env", async (t) => {
+test("attach --pair with real relay: invalid pairing code exits 1 without writing .env", async (t) => {
   const relay = await boot();
   t.after(() => relay.close());
   const dir = tmpDir();
@@ -199,5 +199,5 @@ test("attach --pair 与真实 relay：配对码无效时退出码 1，不落 .en
   });
   assert.equal(rc, 1);
   assert.match(errs.join("\n"), /pair_invalid/);
-  assert.equal(fs.existsSync(envPath), false, "配对失败不能写令牌文件");
+  assert.equal(fs.existsSync(envPath), false, "failed pairing must not write a token file");
 });

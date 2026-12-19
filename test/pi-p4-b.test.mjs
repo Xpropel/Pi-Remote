@@ -1,5 +1,6 @@
-// P4 b 线（R2/p4-lanes.md §6 b）：渲染窗 / 新消息计数、审批卡播报、语言显示名的纯函数，加几条源码契约检查。
-// 交互行为本身（吸底、灯箱焦点、pane 切换）在 #/play 上由 R2/tools/ui-interact.mjs 的 interact-cases/p4-b.mjs 验，不在这里。
+// P4 lane b (R2/p4-lanes.md §6 b): pure functions for render window / new-message count, approval card announcements,
+// and syntax highlight language labels, plus source contract checks.
+// Interactive behavior (stick-to-bottom, lightbox focus, pane switching) is tested on #/play by ui-interact.mjs.
 import test, { describe } from "node:test"
 import assert from "node:assert/strict"
 import fs from "node:fs"
@@ -16,7 +17,7 @@ import { fileLangLabelOf, highlightLabelOf } from "../ui/src/pi/model/highlight.
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..")
 const read = (p) => fs.readFileSync(path.join(ROOT, p), "utf8")
-/** 去掉 /* *\/ 和 // 注释 */
+/** Strip /* *\/ and // comments */
 const code = (s) => s.replace(/\/\*[\s\S]*?\*\//g, "").replace(/(^|[^:"'`\\])\/\/.*$/gm, "$1")
 function walk(dir, pred, out = []) {
   for (const e of fs.readdirSync(dir, { withFileTypes: true })) {
@@ -28,21 +29,21 @@ function walk(dir, pred, out = []) {
 }
 const items = (n, prefix = "k") => Array.from({ length: n }, (_, i) => ({ key: `${prefix}${i}` }))
 
-describe("渲染窗与新消息计数（D01 / D21）", () => {
-  // P7 B2h：旧界面 chat/parts.tsx 删了，不再拿它的 TRANSCRIPT_PAGE 对照，数值直接钉
-  test("渲染窗每页 300 条（原来和旧界面 chat/parts.tsx 的 TRANSCRIPT_PAGE 一致）", () => {
+describe("render window and new-message counter (D01 / D21)", () => {
+  // P7 B2h: legacy chat/parts.tsx was removed; pin the value directly instead of comparing against TRANSCRIPT_PAGE
+  test("render window page size is 300 (matching former chat/parts.tsx TRANSCRIPT_PAGE)", () => {
     assert.equal(PI_TRANSCRIPT_WINDOW, 300)
   })
 
-  test("不到 300 条：全挂，没有窗外", () => {
+  test("fewer than 300 items: mounts all with no hidden tail", () => {
     const list = items(120)
     const w = transcriptWindowOf(list, PI_TRANSCRIPT_WINDOW)
-    assert.equal(w.visible, list, "不切片时原样返回同一个数组")
+    assert.equal(w.visible, list, "returns the original array reference when unsliced")
     assert.equal(w.hidden, 0)
     assert.equal(w.nextPage, 0)
   })
 
-  test("1 万条：挂最后 300 条，窗外 9700，下一页 300；最后一页不足 300 时按剩余条数", () => {
+  test("10,000 items: mounts last 300, 9700 hidden, nextPage 300; short final page uses remainder", () => {
     const list = items(10_000)
     const w = transcriptWindowOf(list, 300)
     assert.equal(w.visible.length, 300)
@@ -56,79 +57,79 @@ describe("渲染窗与新消息计数（D01 / D21）", () => {
     assert.deepEqual([more.visible.length, more.hidden, more.nextPage], [420, 0, 0])
   })
 
-  test("limit 非正数 / 小数：按 0 / 向下取整", () => {
+  test("non-positive / fractional limit clamps to 0 / floor", () => {
     assert.equal(transcriptWindowOf(items(5), -3).visible.length, 0)
     assert.equal(transcriptWindowOf(items(5), 2.9).visible.length, 2)
   })
 
-  test("新消息计数：从上滑时记下的最后一条往后数；同一条流式更新不算；记下的那条不在了按 0", () => {
+  test("new-message count: counts after saved scroll-up key; ignores streaming updates; 0 if key vanished", () => {
     const before = items(5)
     const mark = lastKeyOf(before)
     assert.equal(mark, "k4")
     assert.equal(newItemsAfter(before, mark), 0)
     assert.equal(newItemsAfter([...before, { key: "n1" }, { key: "n2" }, { key: "n3" }], mark), 3)
-    assert.equal(newItemsAfter([...before], mark), 0, "最后一条还在长（key 不变）不算新消息")
-    assert.equal(newItemsAfter(items(3, "other"), mark), 0, "切了会话")
-    assert.equal(newItemsAfter(before, null), 0, "在底部")
+    assert.equal(newItemsAfter([...before], mark), 0, "still-growing last item (same key) is not new")
+    assert.equal(newItemsAfter(items(3, "other"), mark), 0, "switched session")
+    assert.equal(newItemsAfter(before, null), 0, "at bottom")
     assert.equal(lastKeyOf([]), null)
   })
 })
 
-describe("审批卡播报（design §4.7）", () => {
-  const dialog = { title: "允许 pi 运行这条命令吗？", message: "npm test -- history-backfill" }
+describe("approval card announcements (design §4.7)", () => {
+  const dialog = { title: "Allow pi to run this command?", message: "npm test -- history-backfill" }
   const q = approvalQuestionOf(dialog)
   const input = (over) => ({ dialogId: "d1", active: true, question: q, remainingMs: 82_000, ...over })
 
-  test("问题 = 标题，问题；空的跳过", () => {
-    assert.equal(q, "允许 pi 运行这条命令吗？，npm test -- history-backfill")
-    assert.equal(approvalQuestionOf({ title: "要继续吗？" }), "要继续吗？")
+  test("question joins title and message with ', ', skipping blanks", () => {
+    assert.equal(q, "Allow pi to run this command?, npm test -- history-backfill")
+    assert.equal(approvalQuestionOf({ title: "Continue?" }), "Continue?")
     assert.equal(approvalQuestionOf({ title: " ", message: "" }), "")
   })
 
-  test("出现时播报一次；之后每秒走表都不变（返回同一个对象），剩 10 秒时报一次「还剩 10 秒」，再往后不变", () => {
+  test("announces once on appear; stays referentially identical per tick; warns once at 10s", () => {
     let s = approvalAnnounceStep(APPROVAL_ANNOUNCE_IDLE, input({}))
-    assert.deepEqual(s, { dialogId: "d1", text: `pi 在等你回答：${q}`, warned: false })
+    assert.deepEqual(s, { dialogId: "d1", text: `pi is waiting for your answer: ${q}`, warned: false })
     const texts = [s.text]
     for (let ms = 81_000; ms > 0; ms -= 1000) {
       const next = approvalAnnounceStep(s, input({ remainingMs: ms }))
       if (next !== s) texts.push(next.text)
       s = next
     }
-    assert.deepEqual(texts, [`pi 在等你回答：${q}`, "还剩 10 秒"])
+    assert.deepEqual(texts, [`pi is waiting for your answer: ${q}`, "10 seconds remaining"])
     assert.equal(s.warned, true)
   })
 
-  test("时钟跳进 10 秒内时是 9.6 秒：秒数向上取整，仍报「还剩 10 秒」；稀疏的跳（7.2 秒）报实际秒数", () => {
+  test("clock jump into <=10s rounds seconds up (9.6s -> 10s, 7.2s -> 8s)", () => {
     const s0 = approvalAnnounceStep(APPROVAL_ANNOUNCE_IDLE, input({}))
-    assert.equal(approvalAnnounceStep(s0, input({ remainingMs: 9_600 })).text, "还剩 10 秒")
-    assert.equal(approvalAnnounceStep(s0, input({ remainingMs: 7_200 })).text, "还剩 8 秒")
-    assert.equal(approvalAnnounceStep(s0, input({ remainingMs: APPROVAL_WARN_MS })).text, "还剩 10 秒")
-    assert.equal(approvalAnnounceStep(s0, input({ remainingMs: APPROVAL_WARN_MS + 1 })), s0, "10.001 秒还不报")
+    assert.equal(approvalAnnounceStep(s0, input({ remainingMs: 9_600 })).text, "10 seconds remaining")
+    assert.equal(approvalAnnounceStep(s0, input({ remainingMs: 7_200 })).text, "8 seconds remaining")
+    assert.equal(approvalAnnounceStep(s0, input({ remainingMs: APPROVAL_WARN_MS })).text, "10 seconds remaining")
+    assert.equal(approvalAnnounceStep(s0, input({ remainingMs: APPROVAL_WARN_MS + 1 })), s0, "10.001s does not warn yet")
   })
 
-  test("卡出现时就不到 10 秒：两句并成一次，不再单独报", () => {
+  test("card appearing with <10s left combines both sentences into a single announcement", () => {
     const s = approvalAnnounceStep(APPROVAL_ANNOUNCE_IDLE, input({ remainingMs: 6_500 }))
-    assert.deepEqual(s, { dialogId: "d1", text: `pi 在等你回答：${q}。还剩 7 秒`, warned: true })
+    assert.deepEqual(s, { dialogId: "d1", text: `pi is waiting for your answer: ${q}. 7 seconds remaining`, warned: true })
     assert.equal(approvalAnnounceStep(s, input({ remainingMs: 5_500 })), s)
   })
 
-  test("没有超时（只显示已等多久）：只报出现那一次", () => {
+  test("no timeout (elapsed wait only): announces appearance once", () => {
     const s = approvalAnnounceStep(APPROVAL_ANNOUNCE_IDLE, input({ remainingMs: null }))
-    assert.equal(s.text, `pi 在等你回答：${q}`)
+    assert.equal(s.text, `pi is waiting for your answer: ${q}`)
     assert.equal(approvalAnnounceStep(s, input({ remainingMs: null })), s)
   })
 
-  test("换了一张卡：重新播报，10 秒提醒重新算；收成回执（不可答）时不动", () => {
+  test("new card resets announcement and 10s warning; inactive receipt stays unchanged", () => {
     let s = approvalAnnounceStep(APPROVAL_ANNOUNCE_IDLE, input({}))
     s = approvalAnnounceStep(s, input({ remainingMs: 9_000 }))
     assert.equal(s.warned, true)
-    const other = approvalAnnounceStep(s, input({ dialogId: "d2", question: "选一个", remainingMs: 60_000 }))
-    assert.deepEqual(other, { dialogId: "d2", text: "pi 在等你回答：选一个", warned: false })
+    const other = approvalAnnounceStep(s, input({ dialogId: "d2", question: "Pick one", remainingMs: 60_000 }))
+    assert.deepEqual(other, { dialogId: "d2", text: "pi is waiting for your answer: Pick one", warned: false })
     assert.equal(approvalAnnounceStep(other, input({ dialogId: "d2", active: false, remainingMs: 5_000 })), other)
     assert.equal(approvalAnnounceStep(APPROVAL_ANNOUNCE_IDLE, input({ active: false })), APPROVAL_ANNOUNCE_IDLE)
   })
 
-  test("PiApprovalCard：卡头 role=group + aria-labelledby，播报区 polite、视觉隐藏，倒计时的可见文字 aria-hidden；用 approvalAnnounceStep，不在 effect 里同步 setState", () => {
+  test("PiApprovalCard: role=group + aria-labelledby header, polite sr-only live region, aria-hidden timer, async announcement", () => {
     const src = code(read("ui/src/components/pi/conversation/PiApprovalCard.tsx"))
     assert.match(src, /role="group"\s+aria-labelledby=\{headId\}/)
     assert.match(src, /data-pi-part="approval-live" role="status" aria-live="polite" aria-atomic="true" className="sr-only"/)
@@ -138,32 +139,32 @@ describe("审批卡播报（design §4.7）", () => {
   })
 })
 
-describe("代码高亮的语言显示名（PLAN 4.4）", () => {
-  test("shiki 语言和 kit 语言都有显示名；plain 写纯文本；认不出返回 null", () => {
+describe("syntax highlight language labels (PLAN 4.4)", () => {
+  test("shiki and kit languages have labels; plain maps to Plain text; unknown returns null", () => {
     assert.equal(highlightLabelOf("py"), "Python")
     assert.equal(highlightLabelOf("python"), "Python")
     assert.equal(highlightLabelOf("sh"), "Shell")
     assert.equal(highlightLabelOf("go"), "Go")
     assert.equal(highlightLabelOf("ts"), "TypeScript")
     assert.equal(highlightLabelOf("tsx"), "TypeScript JSX")
-    assert.equal(highlightLabelOf("text"), "纯文本")
-    assert.equal(highlightLabelOf(""), "纯文本")
+    assert.equal(highlightLabelOf("text"), "Plain text")
+    assert.equal(highlightLabelOf(""), "Plain text")
     assert.equal(highlightLabelOf("cobol-85"), null)
   })
 
-  test("文件视图：具体 mime 先查表（画廊 mock 不变），笼统 mime 按扩展名，认不出原样写 mime", () => {
+  test("file view: prefers specific mime, falls back to extension for generic mime, otherwise preserves mime", () => {
     assert.equal(fileLangLabelOf("text/typescript", "ui/src/mobile/useMobileViewport.ts"), "TypeScript")
     assert.equal(fileLangLabelOf("text/x-python", "scripts/viewport.py"), "Python")
     assert.equal(fileLangLabelOf("text/plain", "main.go"), "Go")
     assert.equal(fileLangLabelOf("text/plain", "deploy/push.sh"), "Shell")
-    assert.equal(fileLangLabelOf("text/plain", "notes.txt"), "纯文本")
+    assert.equal(fileLangLabelOf("text/plain", "notes.txt"), "Plain text")
     assert.equal(fileLangLabelOf("text/plain", "Makefile"), "Makefile")
     assert.equal(fileLangLabelOf("application/x-cobol", "a.cbl"), "application/x-cobol")
   })
 })
 
-describe("P4 b 线源码契约", () => {
-  test("PiLightbox：可交互态用 PiOverlay（focus=content、无压暗、不 portal），不在 document / window 上挂监听；静态态 z 用 --cw-pi-z-modal", () => {
+describe("P4 lane b source contracts", () => {
+  test("PiLightbox: interactive mode uses PiOverlay (focus=content, no backdrop, no portal) without global listeners; static z uses --cw-pi-z-modal", () => {
     const src = code(read("ui/src/components/pi/conversation/PiLightbox.tsx"))
     assert.doesNotMatch(src, /(document|window)\.addEventListener/)
     assert.match(src, /<PiOverlay\b[\s\S]*?focus="content"[\s\S]*?portal=\{false\}[\s\S]*?backdrop=\{false\}/)
@@ -173,7 +174,7 @@ describe("P4 b 线源码契约", () => {
     assert.match(src, /export interface PiLightboxProps extends PiOverlayControl/)
   })
 
-  test("PiTranscript：可交互态接 use-stick-to-bottom（减少动效时 instant），手机不另套滚动容器", () => {
+  test("PiTranscript: interactive mode uses use-stick-to-bottom (instant when reduced motion), no nested phone scroll container", () => {
     const hook = code(read("ui/src/pi/hooks/usePiStickToBottom.ts"))
     assert.match(hook, /from "use-stick-to-bottom"/)
     assert.match(hook, /usePiMotion\(\)/)
@@ -186,19 +187,19 @@ describe("P4 b 线源码契约", () => {
     assert.doesNotMatch(src, /overflow-y-(auto|scroll)/)
   })
 
-  test("PiCodeBlock / PiFilePane 按 highlightRouteOf 分流，不静态 import shiki（shiki 只经 highlight.ts 的动态 import）", () => {
+  test("PiCodeBlock / PiFilePane route via highlightRouteOf with no static shiki import", () => {
     for (const f of ["ui/src/components/pi/conversation/PiCodeBlock.tsx", "ui/src/components/pi/conversation/PiFilePane.tsx", "ui/src/pi/hooks/useHighlightLines.ts"]) {
       const src = code(read(f))
       assert.doesNotMatch(src, /from\s+["']shiki["']/, f)
     }
     assert.match(code(read("ui/src/components/pi/conversation/PiCodeBlock.tsx")), /highlightRouteOf\(lang\)/)
-    // 复制钮的 44 点击区只在可交互态加（静态态和冻结版逐像素一致）
+    // 44px copy-button hit area applies only in interactive mode (static matches frozen snapshots pixel-for-pixel)
     assert.match(code(read("ui/src/components/pi/conversation/PiCodeBlock.tsx")), /!isStatic && COPY_HIT_44/)
     assert.match(code(read("ui/src/components/pi/conversation/PiFilePane.tsx")), /highlightLangOfPath\(file\.path\)/)
     assert.match(code(read("ui/src/pi/model/highlight.ts")), /import\("shiki"\)/)
   })
 
-  test("b 区画廊屏：PiTranscript、PiLightbox 的每处用法都显式传 static", () => {
+  test("lane b gallery screens: every PiTranscript and PiLightbox explicitly passes static", () => {
     const missing = []
     for (const file of walk(path.join(ROOT, "ui/src/pi/dev/screens/b"), (p) => p.endsWith(".tsx"))) {
       const src = code(fs.readFileSync(file, "utf8"))
@@ -207,7 +208,7 @@ describe("P4 b 线源码契约", () => {
     assert.deepEqual(missing, [])
   })
 
-  test("压力屏：1 万条 = relay/transcript.ts 的 TRANSCRIPT_MAX_ITEMS；开发屏在下划线目录、area b", () => {
+  test("stress screens: 10,000 items matches relay/transcript.ts TRANSCRIPT_MAX_ITEMS; dev screens live under underscore dir, area b", () => {
     assert.match(read("ui/src/relay/transcript.ts"), /export const TRANSCRIPT_MAX_ITEMS = 10_000\b/)
     assert.match(read("ui/src/pi/dev/screens/_stress/stressData.ts"), /export const STRESS_ITEMS = 10_000\b/)
     for (const id of ["long-transcript", "code-langs", "approval-countdown"]) {

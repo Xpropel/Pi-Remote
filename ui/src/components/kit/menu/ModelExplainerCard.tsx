@@ -2,22 +2,22 @@ import type { ComponentProps } from "react"
 import { menuShadowClass, menuSurfaceClass } from "@/components/kit"
 import { cn } from "@/lib/utils"
 
-/** 说明卡内容。每个数组 = 一个段落里按图固定的折行；段落之间空一行（#19） */
+/** Explainer card content. Each array is one paragraph with fixed line breaks; blank line between paragraphs (#19) */
 export interface ModelExplainer {
-  /** 粗体模型名 */
+  /** Bold model name */
   title: string
-  /** 定位语（紧接标题，不空行） */
+  /** Tagline (immediately follows title, no blank line) */
   tagline: string[]
-  /** 上下文窗口一行 */
+  /** Context window line */
   context?: string
-  /** 橙色费用警告（全图唯一的橙色，run-brief 第 2 条） */
+  /** Orange cost warning (the only orange in the frame, run-brief item 2) */
   cost?: string[]
-  /** 斜体版本行 */
+  /** Italic version line */
   version?: string[]
 }
 
 export interface ModelExplainerCardProps extends Omit<ComponentProps<"div">, "children"> {
-  /** 说明卡内容（P3：不再默认 GPT-5.4 的原文，由使用方给） */
+  /** Card content (P3: no longer defaults to GPT-5.4 copy; caller must supply it) */
   explainer: ModelExplainer
 }
 
@@ -34,11 +34,11 @@ function Lines({ lines }: { lines: string[] }) {
 }
 
 /**
- * 悬停模型行时浮在 ModelMenu 右侧的说明卡（#19）。白卡同 MenuSurface（圆角、细边、柔和投影），全是 13px 文字、左对齐：
- * 粗体名 → 定位语 →（空行）上下文窗口 →（空行）橙色费用警告 →（空行）斜体版本行。行高 17、段间空一行（实测）。
+ * Explainer card floating to the right of ModelMenu when hovering a model row (#19). Same white MenuSurface styling (radius, hairline border, soft shadow), all 13px left-aligned text:
+ * bold name -> tagline -> (blank line) context window -> (blank line) orange cost warning -> (blank line) italic version line. Line height 17, one blank line between sections (measured).
  * Width is 248; text wraps normally so the
  * facts line stays fully visible (at most two lines) instead of being cut off.
- * 位置由 ModelMenu 给（菜单右侧 5.3、垂直中心对齐悬停行；靠右无 room 时由菜单翻到左侧）。
+ * Positioned by ModelMenu (5.3px right of menu, vertically centered on hovered row; flips to left when tight on space).
  */
 export function ModelExplainerCard({ explainer, className, ...rest }: ModelExplainerCardProps) {
   const para = "mt-[17px]"

@@ -1,18 +1,19 @@
 /**
- * 黑圆钮与审批禁用（design §1.6 表、§6.4 blockedBy、§4.7 名称、§10；v1.2 D-08）。纯函数，node --test 直接加载。
- * 状态机 S0–S7 由 chat/composerMachine.ts 的 deriveComposer 给出，这里不改写它。
+ * Black circle button and approval blocking (design §1.6 table, §6.4 blockedBy, §4.7 names, §10; v1.2 D-08). Pure functions, directly loadable with node --test.
+ * State machine S0-S7 comes from deriveComposer in chat/composerMachine.ts and is not rewritten here.
  */
 import type { ComposerStateId } from "../../chat/composerMachine.ts"
+import { t } from "../../i18n/index.ts"
 
 export type PiComposerButtonVariant = "send" | "send-muted" | "stop"
-/** ghostStop = S4 黑圆钮左侧的裸线条停止图标 */
+/** ghostStop = bare outline stop icon to the left of the black circle button in S4 */
 export type PiComposerButton = { variant: PiComposerButtonVariant; disabled: boolean; ghostStop: boolean }
 export type PiBlockedBy = "approval" | null
 
 const IDLE: PiComposerButton = { variant: "send-muted", disabled: true, ghostStop: false }
 const READY: PiComposerButton = { variant: "send", disabled: false, ghostStop: false }
 
-/** S0–S7 → 黑圆钮四态（replica 的写法，多一个 hasContent：S5 / S6 要看框里有没有东西）。 */
+/** S0-S7 → four states of the black circle button (replica convention plus hasContent: S5 / S6 check whether the box has content). */
 export function composerButtonOf(state: ComposerStateId, hasContent: boolean): PiComposerButton {
   switch (state) {
     case "S0":
@@ -21,7 +22,7 @@ export function composerButtonOf(state: ComposerStateId, hasContent: boolean): P
     case "S1":
       return { ...READY }
     case "S2":
-      // 发送中：短暂禁用（ack 超过 200ms 才在框下写"发送中…"）
+      // Sending: briefly disabled (composer status row shows "Sending..." only after ack exceeds 200ms)
       return { variant: "send", disabled: true, ghostStop: false }
     case "S3":
       return { variant: "stop", disabled: false, ghostStop: false }
@@ -29,31 +30,31 @@ export function composerButtonOf(state: ComposerStateId, hasContent: boolean): P
       return { variant: "send", disabled: false, ghostStop: true }
     case "S5":
     case "S6":
-      // S5 离线照常可发（进 outbox）；S6 失败一帧回落 S0 / S1
+      // S5 offline remains sendable (queued to outbox); S6 failure frame falls back to S0 / S1
       return hasContent ? { ...READY } : { ...IDLE }
   }
 }
 
-/** 黑圆钮的无障碍名称（§4.7）：发送 / 停止 / 发送（不可用） */
+/** Accessible name of the black circle button (§4.7): Send / Stop / Send (unavailable) */
 export function composerButtonLabel(button: PiComposerButton): string {
-  if (button.variant === "stop") return "停止"
-  return button.disabled ? "发送（不可用）" : "发送"
+  if (button.variant === "stop") return t("Stop")
+  return button.disabled ? t("Send (unavailable)") : t("Send")
 }
 
 export type PiComposerBlock = {
   button: PiComposerButton
-  /** 输入框只读（草稿保留） */
+  /** Input read-only (draft preserved) */
   readOnly: boolean
-  /** + / / / @ 菜单能不能打开 */
+  /** Whether + / / / @ menus can open */
   menusEnabled: boolean
-  /** 手机上隐藏模型选择器（S7、审批禁用） */
+  /** Hide model selector on phone (S7, approval disabled) */
   hideModelOnPhone: boolean
 }
 
 /**
- * blockedBy 叠在 composerButtonOf 上（D-08）：审批时 S1 / S2 / S4 / S5 按 send-muted 渲染、不可点；
- * S3 的黑圆停止和 S4 的裸停止保留。S7 本身就整体禁用。blockedBy 为 null 时 button 与 composerButtonOf 一致。
- * hasContent 只影响 S5 / S6，缺省 false（计划里的两参写法照样能用）。
+ * Layer blockedBy over composerButtonOf (D-08): during approval, S1 / S2 / S4 / S5 render as send-muted and disabled;
+ * keep S3 black circle Stop and S4 ghost Stop. S7 is already fully disabled. When blockedBy is null, button matches composerButtonOf.
+ * hasContent affects only S5 / S6, defaulting to false (two-arg calls stay supported).
  */
 export function composerBlockOf(state: ComposerStateId, blockedBy: PiBlockedBy | undefined, hasContent = false): PiComposerBlock {
   const base = composerButtonOf(state, hasContent)

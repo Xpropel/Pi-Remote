@@ -9,23 +9,23 @@ import { PiRoot, PiStaticProvider } from "@/components/pi/shared"
 import { STRESS_ITEMS, stressItems } from "./stressData"
 
 /**
- * 下划线开发屏（不计入 32 屏、不参加对图）：长对话压力屏（PLAN 4.3 验证）。
- * 1 万条进 PiTranscript，渲染窗只挂最后 300 条；对话流是可交互态（PiStaticProvider value=false：吸底、上滑松开、
- * 「显示更早的 300 条」能点），外框仍是静态的。
- * 给 R2 的探针打两个 performance 标记：pi-long-transcript:render（从开始渲染到提交，含造 1 万条数据）、
- * pi-long-transcript:frame（提交后的第一帧）。
+ * Underscore dev screen (excluded from 32-screen count and visual diffs): long transcript stress screen (PLAN 4.3 verification).
+ * Feeds 10,000 items into PiTranscript while mounting only the last 300; transcript runs in interactive mode (PiStaticProvider value=false: auto-stick, scroll detach,
+ * clickable "Show 300 earlier items"), while the frame stays static.
+ * Records two performance markers for R2 probes: pi-long-transcript:render (render start to commit, including building 10k items),
+ * and pi-long-transcript:frame (first frame after commit).
  */
 export const piScreen: PiScreenMeta = {
   id: "long-transcript",
   area: "b",
-  title: "长对话压力屏（开发屏）",
+  title: "Long transcript stress test (dev)",
   states: [
-    "1 万条（= TRANSCRIPT_MAX_ITEMS），渲染窗 300 条",
-    "点「显示更早的 300 条」多挂一页，视口不跳",
-    "上滑松开贴底，回到底部重新贴住",
-    "右上角「换会话（开发）」：渲染窗回到 300 条、回到底部、内容淡入（减少动效时不淡入）",
+    "10,000 items (= TRANSCRIPT_MAX_ITEMS), 300-item render window",
+    "Click \"Show 300 earlier items\" to mount another page without scroll jump",
+    "Scroll up to detach, scroll to bottom to re-stick",
+    "Top-right \"Switch session (dev)\": resets render window to 300, scrolls to bottom, fades in (skipped under reduced motion)",
   ],
-  notes: `PLAN 4.3。${STRESS_ITEMS} 条、每 10 条一个回合（用户卡、探索行、读取、正文、终端卡、ts 代码块、diff 卡、测试输出）。首帧目标 < 500 ms（估计），R2/logs/p4/lane-b 的 probe-long 用 Chrome performance 记。`,
+  notes: `PLAN 4.3. ${STRESS_ITEMS} items, 10 items per turn (user card, explore row, read, prose, terminal card, ts code block, diff card, test output). First-frame target < 500 ms (estimated); probe-long under R2/logs/p4/lane-b records Chrome timings.`,
 }
 
 export default function Screen({ viewport, theme }: PiScreenProps) {
@@ -33,7 +33,7 @@ export default function Screen({ viewport, theme }: PiScreenProps) {
   const variant = phone ? "phone" : "desktop"
   const [t0] = useState(() => performance.now())
   const stress = useMemo(() => stressItems(), [])
-  // 开发用：右上角「换会话」在 1 万条和一段短对话之间切（测切会话：渲染窗回到 300、回到底部、淡入）
+  // Dev helper: top-right "Switch session" toggles between 10,000 items and a short conversation (tests window reset to 300, scroll to bottom, fade-in)
   const [session, setSession] = useState<"stress" | "short">("stress")
   useLayoutEffect(() => {
     performance.measure("pi-long-transcript:render", { start: t0 })
@@ -55,7 +55,7 @@ export default function Screen({ viewport, theme }: PiScreenProps) {
       onClick={() => setSession((s) => (s === "stress" ? "short" : "stress"))}
       className="absolute top-14 right-3 z-(--cw-pi-z-popover) h-11 rounded-(--cw-radius-button) border border-(--cw-border) bg-(--cw-surface) px-3 text-(length:--cw-text-sm) text-(--cw-text)"
     >
-      换会话（开发）
+      Switch session (dev)
     </button>
   )
   return (

@@ -1,42 +1,42 @@
 /**
- * 代码高亮的跨挂载缓存（UI 低危 19）：翻页 / 切视图回来时，同一个代码块（同 lang + 同 code）不再重新跑
- * shiki、也不再先闪一帧纯文本。
+ * Cross-mount syntax-highlighting cache (UI low-risk 19): avoids re-running shiki and flashing plain text
+ * when paging back or switching views for the same (lang, code) block.
  *
- * 为什么不改 ui/src/pi/hooks/useHighlightLines.ts：那个 hook 只按当前挂载存结果，卸载即丢。缓存放在
- * 这里（conversation 自己的模块）后，PiCodeBlock / PiFilePane 换用它，其它消费方行为不变。
+ * Why not ui/src/pi/hooks/useHighlightLines.ts: that hook caches per mount and drops results on unmount.
+ * Placing cache here (conversation module) lets PiCodeBlock / PiFilePane adopt it without altering other callers.
  *
- * 口径：
- *  - 只缓存成功的着色结果（不认识的语言 / shiki 加载失败返回 null，不缓存，下次还能重试）；
- *  - 键是 (lang, code)，语言不同的同一段代码各存一份；
- *  - 条数与源码字符数双上限，淘汰最久未用的；超过单条上限的大文件不缓存（缓存它不划算）；
- *  - 并发的相同请求共用同一个 Promise，避免一次重挂载把同一块着色两次；
- *  - 本模块不依赖 React / DOM，node --test 直接测（loader 可注入）。
+ * Policy:
+ *  - Only cache successful results (unknown languages / shiki failures return null and remain retryable);
+ *  - Keyed by (lang, code), so identical code in different languages is stored separately;
+ *  - Dual cap on entry count and total source characters, LRU eviction; skip single files larger than entry limit;
+ *  - Concurrent requests for the same key share one Promise to avoid double-highlighting on remount;
+ *  - Zero React / DOM dependencies so node --test loads it directly (injectable loader).
  */
 import { highlightToLines, type HighlightLine } from "../../../pi/model/highlight.ts"
 
-/** 最多缓存多少块（按 lang + code 计） */
+/** Max cached blocks (counted by lang + code) */
 export const HIGHLIGHT_CACHE_MAX_ENTRIES = 32
-/** 缓存源码字符总数上限（着色结果是它的若干倍，这里按源码计一个保守的账） */
+/** Max total cached source characters (conservative proxy since highlighted tokens are larger) */
 export const HIGHLIGHT_CACHE_MAX_CHARS = 512 * 1024
-/** 单块源码超过这个长度就不缓存（避免一块 256KB 的文件把整个缓存挤爆） */
+/** Skip caching blocks exceeding this length (prevents one 256KB file from evicting the whole cache) */
 export const HIGHLIGHT_CACHE_MAX_ENTRY_CHARS = 128 * 1024
 
 export type HighlightLoader = (code: string, lang: string) => Promise<HighlightLine[] | null>
 
 type CacheEntry = { code: string; lang: string; lines: HighlightLine[]; chars: number; used: number }
 
-/** lang → (code → 结果)；嵌套 Map 让 code 原串直接当键（不拼接、不复制大字符串） */
+/** lang -> (code -> result); nested Map keys on the raw code string directly (no concat or large copy) */
 const cache = new Map<string, Map<string, CacheEntry>>()
 const entries: CacheEntry[] = []
 let totalChars = 0
 let clock = 0
 
-/** 命中返回着色行（空数组也是命中）；未命中返回 undefined。不改变最近使用顺序（渲染期不写状态）。 */
+/** Returns highlighted lines on hit (empty array counts as hit), undefined on miss. Does not alter LRU order (pure during render). */
 export function cachedHighlight(code: string, lang: string): HighlightLine[] | undefined {
   return cache.get(lang)?.get(code)?.lines
 }
 
-/** 标记命中一次（hook 在 effect 里调，翻页回来时把这块挪到"最近使用"）。 */
+/** Record a cache hit (called by hook in an effect to promote this block to most-recently-used). */
 export function touchCachedHighlight(code: string, lang: string): void {
   const entry = cache.get(lang)?.get(code)
   if (entry) entry.used = ++clock
@@ -55,14 +55,14 @@ function removeEntry(entry: CacheEntry): void {
 
 function evictOverflow(): void {
   while (entries.length > HIGHLIGHT_CACHE_MAX_ENTRIES || totalChars > HIGHLIGHT_CACHE_MAX_CHARS) {
-    // 只有一条时也删：宁可下次重着色，也不让单块把上限顶穿
+    // Delete even if it is the sole entry: better to re-highlight than exceed the cap
     let oldest = entries[0]
     for (const entry of entries) if (entry.used < oldest.used) oldest = entry
     removeEntry(oldest)
   }
 }
 
-/** 写入一份成功的着色结果；超单条上限的直接不缓存。 */
+/** Store a successful highlight result; skips blocks over the single-entry limit. */
 export function cacheHighlight(code: string, lang: string, lines: HighlightLine[]): void {
   if (code.length > HIGHLIGHT_CACHE_MAX_ENTRY_CHARS) return
   const existing = cache.get(lang)?.get(code)
@@ -83,7 +83,7 @@ export function cacheHighlight(code: string, lang: string, lines: HighlightLine[
   evictOverflow()
 }
 
-/** 清空（测试用；产品里不需要主动清） */
+/** Clear cache (for tests; unused in production) */
 export function clearHighlightCache(): void {
   cache.clear()
   entries.length = 0
@@ -91,7 +91,7 @@ export function clearHighlightCache(): void {
   clock = 0
 }
 
-/** 缓存现状（测试断言条数/字符账用） */
+/** Current cache occupancy (for test assertions on entry/char budgets) */
 export function highlightCacheStats(): { entries: number; chars: number } {
   return { entries: entries.length, chars: totalChars }
 }
@@ -99,8 +99,8 @@ export function highlightCacheStats(): { entries: number; chars: number } {
 const inflight = new Map<string, Map<string, Promise<HighlightLine[] | null>>>()
 
 /**
- * 取着色结果：先查缓存，未命中再调 loader（默认 shiki），并发的同键请求共用一次。
- * loader 失败 / 返回 null 时不写缓存（下次挂载还能重试），函数本身不抛。
+ * Fetch highlighted result: check cache first, then call loader (default shiki), deduplicating concurrent same-key requests.
+ * Does not cache loader failures or null results (so future mounts can retry); never throws.
  */
 export function highlightLinesFor(code: string, lang: string, load: HighlightLoader = highlightToLines): Promise<HighlightLine[] | null> {
   const hit = cachedHighlight(code, lang)

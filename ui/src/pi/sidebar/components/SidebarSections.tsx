@@ -2,22 +2,23 @@ import type { ReactNode } from "react"
 import { ArchiveIcon, FolderClosedIcon, FolderOpenIcon, InboxIcon, PinIcon, PlusIcon } from "./icons"
 import { PI_SIDEBAR_COPY, type PiSessionTone, type PiSidebarActions, type PiSidebarData, type PiSidebarGroup, type PiSidebarSession } from "../types"
 import { SidebarSessionRow } from "./SidebarSessionRow"
+import { t, tpl } from "../../../i18n/index.ts"
 
 const TONE_RANK: Record<PiSessionTone, number> = { idle: 0, running: 1, waiting: 2, error: 3 }
 const GROUP_TONE_LABEL: Record<Exclude<PiSessionTone, "idle">, string> = {
-  running: "有会话在运行",
-  waiting: "有会话在等你",
-  error: "有会话出错",
+  running: t("Sessions running"),
+  waiting: t("Sessions waiting for you"),
+  error: t("Sessions have errors"),
 }
 
-/** 折叠的组把组内最需要注意的状态挂在组行右端（出错 > 等你 > 运行），全空闲不挂 */
+/** Collapsed group surfaces the highest-priority child status at row end (error > waiting > running); omitted when idle */
 function groupToneOf(group: PiSidebarGroup): PiSessionTone {
   let tone: PiSessionTone = "idle"
   for (const session of group.sessions) if (TONE_RANK[session.status.tone] > TONE_RANK[tone]) tone = session.status.tone
   return tone
 }
 
-/** P11-SIDE-05/06/07/13：导航行（待答 / 归档）、分区标题、工作区行（文件夹两态）、置顶组与会话行。 */
+/** P11-SIDE-05/06/07/13: nav rows (inbox / archive), section headers, workspace rows (two-state folder), pinned group, and session rows. */
 export function SidebarSections({
   data,
   actions,
@@ -31,9 +32,9 @@ export function SidebarSections({
   data: PiSidebarData
   actions: PiSidebarActions
   onHover?: (sessionKey: string | null) => void
-  /** 归档视图：列表只剩本机归档的会话 */
+  /** Archive view: list contains only locally archived sessions */
   archiveView?: boolean
-  /** 主区正在显示待答页 */
+  /** Main pane is currently showing the inbox / awaiting-input view */
   inboxActive?: boolean
   rowMenu?: (session: PiSidebarSession) => ReactNode
   workspaceMenu?: (group: PiSidebarGroup) => ReactNode
@@ -65,11 +66,11 @@ export function SidebarSections({
             className="sb-plainrow"
             data-active={inboxActive ? "" : undefined}
             aria-current={inboxActive ? "page" : undefined}
-            aria-label={inboxCount > 0 ? `待答，${inboxCount} 项待处理` : undefined}
+            aria-label={inboxCount > 0 ? tpl`Awaiting response, ${inboxCount} items pending` : undefined}
             onClick={() => actions.openInbox?.()}
           >
             <InboxIcon />
-            <span className="sb-plainrow-label">待答</span>
+            <span className="sb-plainrow-label">{t("Pending")}</span>
             {inboxCount > 0 ? <span className="sb-plainrow-badge" aria-hidden>{inboxCount > 99 ? "99+" : inboxCount}</span> : null}
           </button>
         ) : null}
@@ -83,7 +84,7 @@ export function SidebarSections({
             onClick={() => actions.openArchiveView?.()}
           >
             <ArchiveIcon />
-            <span className="sb-plainrow-label">归档</span>
+            <span className="sb-plainrow-label">{t("Archive")}</span>
           </button>
         ) : null}
       </div>
@@ -99,13 +100,11 @@ export function SidebarSections({
       ) : null}
       {archiveView || data.devices.length > 0 ? (
         <div className="sb-grouphead" data-p11-surface="P11-SIDE-06">
-          <span className="sb-grouphead-label">{archiveView ? "已归档" : "工作区"}</span>
+          <span className="sb-grouphead-label">{archiveView ? t("Archived") : t("Workspace")}</span>
           {archiveView ? (
-            <button type="button" className="sb-grouphead-text" onClick={() => actions.openArchiveView?.()}>
-              返回
-            </button>
+            <button type="button" className="sb-grouphead-text" onClick={() => actions.openArchiveView?.()}>{t("Back")}</button>
           ) : (
-            <button type="button" className="sb-grouphead-btn" aria-label={data.newSessionLabel ?? "新会话"} title={data.newSessionLabel ?? "新会话"} onClick={actions.newSession}>
+            <button type="button" className="sb-grouphead-btn" aria-label={data.newSessionLabel ?? t("New session")} title={data.newSessionLabel ?? t("New session")} onClick={actions.newSession}>
               <PlusIcon size={14} />
             </button>
           )}
@@ -134,14 +133,11 @@ export function SidebarSections({
             {/* D-3: rows past the per-group cap need a visible way in; without
                 this row the sections silently hid every session past row 5. */}
             {actions.toggleExpanded && group.more != null && group.more > 0 ? (
-              <button type="button" className="sb-groupmore" onClick={() => actions.toggleExpanded?.(group.id)}>
-                更多 {group.more}
+              <button type="button" className="sb-groupmore" onClick={() => actions.toggleExpanded?.(group.id)}>{t("More ")}{group.more}
               </button>
             ) : null}
             {actions.toggleExpanded && group.expanded ? (
-              <button type="button" className="sb-groupmore" onClick={() => actions.toggleExpanded?.(group.id)}>
-                收起
-              </button>
+              <button type="button" className="sb-groupmore" onClick={() => actions.toggleExpanded?.(group.id)}>{t("Collapse")}</button>
             ) : null}
           </>
         )
@@ -186,8 +182,8 @@ export function SidebarSections({
                     <button
                       type="button"
                       className="sb-iconbtn sb-wsact"
-                      aria-label={`在 ${group.label} 新建会话`}
-                      title="在此目录新建会话"
+                      aria-label={tpl`New session in ${group.label}`}
+                      title={t("New session in this directory")}
                       onClick={(event) => {
                         event.stopPropagation()
                         actions.newSessionInGroup?.(group)

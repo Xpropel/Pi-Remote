@@ -3,23 +3,23 @@ import { cn } from "@/lib/utils"
 import { focusRing, type Forced } from "./shared"
 
 export interface GhostIconButtonProps extends ComponentProps<"button"> {
-  /** 图标元素，例如 <Ellipsis />；尺寸与线宽由 size 统一。也可以写成 children。 */
+  /** Icon element, e.g. <Ellipsis />; size and stroke width come from size. May also be passed as children. */
   icon?: ReactNode
   /**
-   * md：24 方框 + 16px 图标（标题栏 …、分屏、侧栏开关、搜索，默认）；
-   * sm：20 方框 + 14px 图标（撤销 ↶、复制、外链 ↗、∧ / ∨）。
+   * md: 24px box + 16px icon (title bar ..., split pane, sidebar toggle, search; default);
+   * sm: 20px box + 14px icon (undo ↶, copy, external link ↗, ∧ / ∨).
    */
   size?: "sm" | "md"
-  /** default = --cw-icon-fg；muted = --cw-text-4（不可用的 ← → 等浅灰图标） */
+  /** default = --cw-icon-fg; muted = --cw-text-4 (subtle gray icons like disabled ← →) */
   tone?: "default" | "muted"
-  /** 无障碍名称，会写进 aria-label */
+  /** Accessible name written to aria-label */
   label?: string
   forced?: Forced
 }
 
 /**
- * 无底小图标钮。hover 出现浅灰底、图标加深一级（hover 色是用主文字色的 5% 叠出来的，
- * 在主区 #F7F7F7、侧栏 #EEEEEE、白卡上都成立）。
+ * Borderless small icon button. Shows a soft gray fill and darker icon on hover (hover tint uses 5% primary text,
+ * which works on main #F7F7F7, sidebar #EEEEEE, and white cards).
  */
 export function GhostIconButton({
   icon,

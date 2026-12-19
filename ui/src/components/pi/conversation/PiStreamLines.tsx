@@ -12,13 +12,14 @@ import { PiThinkingText } from "./PiProse"
 import { T_ERROR, T_SECONDARY, TOUCH_44_TEXT } from "./styles"
 import type { ExploreRow } from "./tools"
 import "./stream.css"
+import { tpl } from "../../../i18n/index.ts"
 
-/** 运行中的文字（动词、"思考中"）：可交互态扫亮带（stream.css），静态态就是原字色 */
+/** Running text (verb, "Thinking"): sweeps shimmer band when interactive (stream.css), plain color when static */
 function Shimmer({ on, children }: { on: boolean; children: ReactNode }) {
   return <span data-pi-shimmer={on ? "" : undefined}>{children}</span>
 }
 
-/** 行尾的小 "›"：可展开的提示（手机没有悬停，所以常显；推断）。展开后由各部件自己的 ∨ 接替 */
+/** Trailing "›": expandable hint (always visible since mobile lacks hover; inferred). Replaced by each component's own ∨ when expanded */
 export function PiMore({ className }: { className?: string }) {
   return (
     <ChevronRight
@@ -30,7 +31,7 @@ export function PiMore({ className }: { className?: string }) {
   )
 }
 
-/** 灰字收据行（PiReceipt；kit ReceiptLine）："用时 2m 14s"、"自动重试 2/3 · 5 秒后"、"已压缩上下文 · 132k → 18k ›" */
+/** Muted receipt line (PiReceipt; kit ReceiptLine): "Took 2m 14s", "Auto-retry 2/3 · in 5s", "Context compacted · 132k -> 18k ›" */
 export function PiReceipt({
   children,
   spinner,
@@ -44,9 +45,9 @@ export function PiReceipt({
   spinner?: boolean
   more?: boolean
   tone?: "muted" | "error"
-  /** 行尾文字按钮（InlineLink）："重试" */
+  /** Trailing text button (InlineLink): "Retry" */
   action?: string
-  /** 可交互态（P5.4）：点了行尾文字按钮 */
+  /** Interactive (P5.4): clicked the trailing text button */
   onAction?: () => void
   className?: string
 }) {
@@ -76,7 +77,7 @@ export function PiReceipt({
   )
 }
 
-/** 流末尾的运行行（F01；compose from kit: Spinner, ReceiptLine）："Working 42s"；不知道回合几时开始（没有时间戳）时不写用时 */
+/** Running line at stream tail (F01; compose from kit: Spinner, ReceiptLine): "Working 42s"; omits duration when start timestamp is unknown */
 export function PiRunningLine({ label = "Working", elapsed }: { label?: string; elapsed?: string }) {
   return (
     <PiReceipt spinner>
@@ -93,8 +94,8 @@ export function PiRunningLine({ label = "Working", elapsed }: { label?: string; 
 }
 
 /**
- * 回合出错（D18；compose from kit: ReceiptLine, InlineLink）：行首 14px 警示图标 + 红字（人话原因）+ 灰字"详情 ›" + "重新回答"。
- * 折行不截断，图标对齐第一行。detail = 服务返回的原文：点"详情"在下面展开（等宽、对齐正文、太长自己滚），默认收起。
+ * Turn error (D18; compose from kit: ReceiptLine, InlineLink): 14px warning icon + red message + muted "Details ›" + "Retry".
+ * Wraps without truncation; icon aligns to first line. detail = raw server error, expands below on click (monospace, aligned to prose, scrolls if long), collapsed by default.
  */
 export function PiTurnError({
   children,
@@ -154,10 +155,10 @@ export function PiTurnError({
   )
 }
 
-/** 流顶的一行：onAction = 可交互态点了行尾的"重试 / 加载" */
+/** Single line at stream top: onAction = clicked trailing "Retry / Load" in interactive mode */
 export type PiStreamTopLineItem = { text: ReactNode; action?: string; onAction?: () => void; tone?: "muted" | "error"; spinner?: boolean }
 
-/** 流顶灰字（D02 / PiStreamTopLine）："更早的消息加载失败 · 重试"、"ThinkPad 未连接，只能看历史" */
+/** Muted stream-top line (D02 / PiStreamTopLine): "Failed to load earlier messages · Retry", "ThinkPad not connected, history only" */
 export function PiStreamTopLine({ lines }: { lines: PiStreamTopLineItem[] }) {
   return (
     <div data-pi-part="stream-top" className="pb-(--cw-space-2)">
@@ -170,10 +171,10 @@ export function PiStreamTopLine({ lines }: { lines: PiStreamTopLineItem[] }) {
   )
 }
 
-/** ThinkingBlock 的标题开关（Radix Collapsible.Trigger，根节点的直接子 button）外扩到 44 高 */
+/** Expand ThinkingBlock header trigger (Radix Collapsible.Trigger, direct child button of root) hit area to 44px height */
 const TOUCH_44_TRIGGER =
   "[&>button]:relative [&>button]:after:absolute [&>button]:after:inset-x-0 [&>button]:after:top-1/2 [&>button]:after:h-11 [&>button]:after:-translate-y-1/2 [&>button]:after:content-['']"
-/** 思考中已想了几秒：从容器观测到的开始时刻起自己每秒走一格（只重渲染这一小段）；不满 1 秒不写 */
+/** Elapsed thinking seconds: ticks every second from observed start time (re-renders only this span); hidden under 1s */
 function ThinkingElapsed({ since }: { since: number }) {
   const [now, setNow] = useState(() => Date.now())
   useEffect(() => {
@@ -184,7 +185,7 @@ function ThinkingElapsed({ since }: { since: number }) {
   return ms >= 1000 ? <span className={cn("pi-tabular", T_SECONDARY)}>{piThinkSeconds(ms)}</span> : null
 }
 
-/** 思考块（PiThinking：kit ThinkingBlock 的薄包装）。done 收起 = "思考 6 秒 ›"；无时长 = "已思考 ›"；live = "思考中 3 秒 ∨" */
+/** Thinking block (PiThinking: thin wrapper over kit ThinkingBlock). done collapsed = "Thought 6s ›"; no duration = "Thought ›"; live = "Thinking 3s ∨" */
 export function PiThinking({
   status,
   duration,
@@ -195,69 +196,69 @@ export function PiThinking({
   cut,
 }: {
   status: "done" | "live"
-  /** "6 秒"；没有实时观测到起止时不给 */
+  /** "6s"; omitted when start/end were not observed live */
   duration?: string
-  /** 思考中：观测到的开始时刻（ms），标题后写已想了几秒；没看到开始（打开页面时已经在想）不给 */
+  /** Thinking: observed start timestamp (ms) to display elapsed seconds; omitted if already thinking when page opened */
   since?: number
   phase?: ReactNode
-  /** 思考原文：字符串按 Markdown 画（PiThinkingText），节点原样放 */
+  /** Thinking text: strings render as Markdown (PiThinkingText); nodes render as-is */
   body?: ReactNode
   open?: boolean
-  /** 思考停在半路（回复被停止 / 出错，最后一块就是它）：补上没闭合的行内标记 */
+  /** Thinking stopped mid-stream (abort / error on final block): close unclosed inline Markdown markers */
   cut?: boolean
 }) {
   const isStatic = usePiStatic()
   const live = status === "live"
   const label = live ? <Shimmer on={!isStatic}>Thinking</Shimmer> : duration ? "Thought for" : "Thought"
-  // 可交互（P5.4）：标题行点了能开合。open 是容器 / 部件给的默认（思考中展开、结束收起）；用户点过以后听用户的，
-  // 直到状态变了（思考中 → 结束）再回到默认。静态态没人点，和冻结版一样
+  // Interactive (P5.4): header toggles open/close. open is the default (expanded while live, collapsed when done); user toggles win
+  // until status transitions (live -> done), resetting back to default. Static mode matches frozen frames.
   const [userOpen, setUserOpen] = useState<boolean | null>(null)
   const [shownStatus, setShownStatus] = useState(status)
   if (shownStatus !== status) {
     setShownStatus(status)
     setUserOpen(null)
   }
-  // 想完的块默认收起，不等整个回合结束（打开页面时已经想完的也一样）；静态态照容器给的默认，同冻结版各屏
+  // Completed blocks default to collapsed without waiting for the whole turn to finish (same for pre-completed blocks); static mode follows caller default.
   const effective = userOpen ?? (live || isStatic ? open : false)
   const shownDuration = live ? (since != null && !isStatic ? <ThinkingElapsed since={since} /> : undefined) : duration
   return (
     <ThinkingBlock
       data-pi-part="thinking"
-      // 标题行是开关：视觉一行字，点击区外扩到 44 高（§4.4；B2）
+      // Header row is the toggle: single-line visual with 44px hit height (§4.4; B2)
       className={cn(body != null || phase != null ? TOUCH_44_TRIGGER : undefined)}
       status={status}
       label={label}
-      // 时长是要读的灰字：--cw-pi-text-secondary（§4.6；kit 默认 --cw-text-3）
+      // Duration is readable muted text: --cw-pi-text-secondary (§4.6; kit default --cw-text-3)
       duration={typeof shownDuration === "string" ? <span className={cn("pi-tabular", T_SECONDARY)}>{shownDuration}</span> : shownDuration}
-      // done 态收起时也画箭头（转成 "›"），展开后是 ∨（kit-requests pi b3）
+      // Also show chevron in collapsed done state (rotated to "›"), ∨ when expanded (kit-requests pi b3)
       collapsedChevron
       phase={phase}
       open={effective}
       defaultOpen={open}
       onOpenChange={setUserOpen}
     >
-      {/* 思考原文是模型写的 Markdown（段落、要点、行内代码、代码段）：弱化紧凑的一套外观，换行照留；流式中同回复正文的稳定前缀 + 活动尾部；
-          想完以后长的收起（「展开全文」），长代码段各自收起 */}
+      {/* Thinking body is model-authored Markdown (paragraphs, bullets, inline/block code): muted compact theme with newlines preserved; stable prefix + active tail while streaming;
+          folds long completed thinking ("Show full") and folds long code blocks independently */}
       {typeof body === "string" ? <PiThinkingText text={body} streaming={live} cut={cut} fold={!live} /> : body}
     </ThinkingBlock>
   )
 }
 
-/** 展开后的明细区（工具行、思考块共用）：缩进一档、左边一条细竖线，字小一号 */
+/** Expanded detail section (shared by tool rows and thinking blocks): indented one level with thin left rail and smaller text */
 export const NESTED =
   "mt-(--cw-space-1) ml-1 border-l border-(--cw-divider) pl-3 text-(length:--cw-text-md) leading-(--cw-leading-base)"
 
-/** 行尾灰字 / 红字（"已拒绝""失败"）：离前面的细节 8（flex 行里有 6 的 gap，只补 2） */
+/** Trailing muted/red status ("Denied", "Failed"): 8px from preceding detail (flex gap is 6, add 2) */
 function TrailingText({ text, tone, inFlex }: { text: string; tone: "muted" | "error"; inFlex?: boolean }) {
   return <span className={cn("shrink-0", inFlex ? "ml-0.5" : "ml-2", tone === "error" ? T_ERROR : T_SECONDARY)}>{text}</span>
 }
 
 /**
- * 轻工具行（PiToolLine；compose from kit: ToolLine）。
- * 运行中 = 动词上扫亮带（"正在读取"，同 Cursor；不再用行首 spinner，跑完时整行不左右跳）；成功 = 无标记；
- * 已拒绝 / 超时 / 已取消 = 行尾灰字（推断，§1.5）。
- * - 给了 children（明细）：标题行是开关，收起时行尾 ›、展开 ∨，明细缩进一档列在下面（同思考块）。open = 默认开合，用户点过以后听用户的。
- * - 给了 onOpen：细节段（文件名）是按钮，点了打开文件视图，不展开。
+ * Light tool row (PiToolLine; compose from kit: ToolLine).
+ * Running = shimmering verb ("Reading", matching Cursor; no leading spinner so the row doesn't shift on finish); success = no marker;
+ * denied / timed out / cancelled = trailing muted label (inferred, §1.5).
+ * - With children (detail): header toggles collapse (› collapsed, ∨ expanded), details indented below. open sets default; user toggles win.
+ * - With onOpen: detail segment (filename) is a button that opens the file pane instead of toggling.
  */
 export function PiToolLine({
   verb,
@@ -277,7 +278,7 @@ export function PiToolLine({
   trailingTone?: "muted" | "error"
   open?: boolean
   onOpen?: () => void
-  /** 细节按钮的悬停提示（完整路径）；可见文字就是按钮名 */
+  /** Hover tooltip for detail button (full path); visible text is the button label */
   openLabel?: string
   children?: ReactNode
 }) {
@@ -316,7 +317,7 @@ export function PiToolLine({
       verb={<Shimmer on={shimmer}>{verb}</Shimmer>}
       detail={
         <>
-          {/* 细节段是要读的灰字（"3 个文件，搜索 2 次""useMobileViewport.ts L1-92"）：--cw-pi-text-secondary（§4.6） */}
+          {/* Detail segment is readable muted text ("3 files, 2 searches", "useMobileViewport.ts L1-92"): --cw-pi-text-secondary (§4.6) */}
           {detail != null &&
             (onOpen ? (
               <button
@@ -338,9 +339,9 @@ export function PiToolLine({
 }
 
 /**
- * 探索行展开后的垂直步骤轨（`Tool Call Steps`）：
- * 左侧细竖轨串联每个工具状态节点（运行中脉动蓝点 + 动词扫光、成功细点、失败红点）；
- * 运行中步骤数 > 3 时自动收纳更早已完成步为「已完成 N 步」，点开即展开全部明细，不占满手机首屏。
+ * Vertical step rail inside an expanded exploration row ("Tool Call Steps"):
+ * thin left vertical line connects each tool node (pulsing blue dot + shimmering verb while running, small dot on success, red dot on failure);
+ * when running steps > 3, earlier completed steps collapse into "Completed N steps", expanding all details on click to save mobile viewport height.
  */
 export function PiExploreRows({ rows, onOpenFile }: { rows: readonly ExploreRow[]; onOpenFile?: (path: string) => void }) {
   const isStatic = usePiStatic()
@@ -361,7 +362,7 @@ export function PiExploreRows({ rows, onOpenFile }: { rows: readonly ExploreRow[
             T_SECONDARY,
           )}
         >
-          <span className="pi-tabular">{`已完成 ${hiddenCount} 步`}</span>
+          <span className="pi-tabular">{tpl`Completed ${hiddenCount} steps`}</span>
           <ChevronRight size={11} strokeWidth={1.8} aria-hidden />
         </button>
       )}
@@ -389,7 +390,7 @@ export function PiExploreRows({ rows, onOpenFile }: { rows: readonly ExploreRow[
             />
             <span className="shrink-0 text-(--cw-text-2)">
               <Shimmer on={r.running && !isStatic}>{r.verb}</Shimmer>
-              {/* 这里的动词不写进行态，运行中另外念出来 */}
+              {/* Do not phrase the verb in progressive tense here; running state is announced separately */}
               {r.running && <span className="sr-only">(running)</span>}
             </span>
             {open ? (

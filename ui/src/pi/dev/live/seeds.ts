@@ -1,12 +1,12 @@
 import type { PiUiSeed } from "@/pi/hooks/usePiUiState"
 
 /*
- * #/live/<id> 的界面起始状态（plan P5.2；R2/p5-lanes.md §4）。fixture（fixtures/live/<id>.ts）只管 relay 的原始字段，
- * 菜单开着、右 pane 在哪个视图、手机在列表页这类界面状态写在这里，交给 usePiUiState 的 seed（persist: false）。
- * 本文件是外壳级的起始状态（p5-base）；各线自己的写在 seeds-<线>.ts，同 id 时线的覆盖这里的（逐层浅合并：ui → desktop / phone）。
+ * Initial UI state for #/live/<id> (plan P5.2; R2/p5-lanes.md §4). Fixtures (fixtures/live/<id>.ts) only hold raw relay fields;
+ * UI states like open menus, active right pane view, or phone list page live here and feed usePiUiState's seed (persist: false).
+ * This file holds shell-level seeds (p5-base); per-track seeds live in seeds-<track>.ts and override matching ids (shallow merge: ui -> desktop / phone).
  */
 
-/** 一屏的起始状态：ui 两个视口都用，desktop / phone 只在对应视口上叠加 */
+/** Seed for one screen: ui applies to both viewports, desktop / phone layer on top for their viewport only */
 export interface PiLiveSeed {
   ui?: PiUiSeed
   desktop?: PiUiSeed

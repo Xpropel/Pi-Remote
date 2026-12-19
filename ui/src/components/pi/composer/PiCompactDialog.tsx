@@ -3,28 +3,29 @@ import { cn } from "@/lib/utils"
 import { PiDialogError, PiDialogNote } from "./PiDialogParts"
 import type { PiFamilyDialogProps } from "./PiRegenerateDialog"
 import { C_SECONDARY, inputText } from "./styles"
+import { t } from "../../../i18n/index.ts"
 
 export interface PiCompactDialogProps extends PiFamilyDialogProps {
-  /** 可选的总结要求（customInstructions） */
+  /** Optional summary instructions (customInstructions) */
   instructions?: string
   onInstructionsChange?: (value: string) => void
-  /** idle = 还没开始；working = 压缩中（compact 回包要等压缩落定）；done = 完成 */
+  /** idle = not started; working = compacting (response waits until compaction finishes); done = complete */
   phase?: "idle" | "working" | "done"
-  /** 完成后的一句（relay/compactionResult.ts 的 compactionResultText："已压缩：约 X tokens → Y tokens…"；回包没有数字时为空串 = 只写"压缩完成"） */
+  /** Completion summary (compactionResultText from relay/compactionResult.ts: "Compacted: ~X -> Y tokens..."; empty when response has no counts, showing only "Compaction complete") */
   result?: string
-  /** pi 正在输出：开始压缩置灰并写原因 */
+  /** pi is streaming output: disable Start compaction and show the reason */
   busy?: boolean
-  /** 会话不可用的原因 */
+  /** Reason the session is unavailable */
   offline?: string | null
-  /** 命令失败（"压缩失败：pi 正忙"，按钮行上方红字，弹窗不关、按钮恢复可点） */
+  /** Command failure (e.g. "Compaction failed: pi is busy", shown in red above buttons; dialog stays open and button re-enables) */
   error?: string | null
   onStart?: () => void
 }
 
 /**
- * 压缩上下文（G04，design §2 H：PiDialog（可选总结要求 + 黑色"开始压缩"）；完成后流内 PiReceipt）。桌面 PiDialog 480；手机全高 sheet。版式推断。
- * 压缩中按钮写"压缩中…"；完成写前后 token（compactionResultText）+ "完成"。
- * 手机上总结要求的输入框遇到键盘时，sheet 按 sheetLayout 摆（PiSheet 自己处理，P6.3）。
+ * Compact context (G04, design §2 H: PiDialog with optional summary instructions + dark "Start compaction" button; in-stream PiReceipt on completion). Desktop PiDialog 480; phone full-height sheet. Layout inferred.
+ * Button shows "Compacting..." while running; completion displays before/after tokens (compactionResultText) + "Done".
+ * On phone, PiSheet handles keyboard repositioning of the instructions textarea via sheetLayout (P6.3).
  */
 export function PiCompactDialog({
   viewport,
@@ -48,17 +49,15 @@ export function PiCompactDialog({
   const done = phase === "done"
   const working = phase === "working"
   const footer = done ? (
-    <PiButton variant={v} className={cn(phone && "flex-1")} onClick={isStatic ? undefined : () => onOpenChange?.(false)}>
-      完成
-    </PiButton>
+    <PiButton variant={v} className={cn(phone && "flex-1")} onClick={isStatic ? undefined : () => onOpenChange?.(false)}>{t("Done")}</PiButton>
   ) : (
     <PiButton variant={v} className={cn(phone && "flex-1")} disabled={working || busy || !!offline} onClick={isStatic ? undefined : onStart}>
-      {working ? "压缩中…" : "开始压缩"}
+      {working ? t("Compacting…") : t("Start compaction")}
     </PiButton>
   )
   return (
     <PiDialog
-      title="压缩上下文"
+      title={t("Compact context")}
       subtitle={subtitle ?? undefined}
       viewport={viewport}
       width={480}
@@ -71,19 +70,19 @@ export function PiCompactDialog({
       <div data-slot="pi-compact-dialog" className="flex flex-col gap-3 pt-1">
         {done ? (
           <PiDialogNote variant={v} tone="primary">
-            <span role="status">{result || "压缩完成"}</span>
+            <span role="status">{result || t("Compaction complete")}</span>
           </PiDialogNote>
         ) : (
           <>
             <label className="flex flex-col gap-1.5">
-              <span className={cn("text-(length:--cw-text-sm)", C_SECONDARY)}>总结要求（可选）</span>
+              <span className={cn("text-(length:--cw-text-sm)", C_SECONDARY)}>{t("Summary instructions (optional)")}</span>
               <textarea
                 data-cw-id="pi-compact-instructions"
                 rows={phone ? 3 : 4}
                 value={instructions}
                 readOnly={isStatic}
                 disabled={working}
-                placeholder="例如：保留改过的文件和还没解决的问题"
+                placeholder={t("For example: keep changed files and unresolved issues")}
                 onChange={isStatic ? undefined : (event) => onInstructionsChange?.(event.currentTarget.value)}
                 className={cn(
                   "w-full resize-none rounded-(--cw-radius-card) border border-solid border-(--cw-border) bg-(--cw-surface) px-3 py-2 text-(--cw-text) outline-none placeholder:text-(--cw-text-4) focus-visible:border-(--cw-pi-field-focus-border)",
@@ -91,7 +90,7 @@ export function PiCompactDialog({
                 )}
               />
             </label>
-            {busy && <PiDialogNote variant={v}>pi 输出中，结束后可压缩。</PiDialogNote>}
+            {busy && <PiDialogNote variant={v}>{t("pi is generating; compaction will be available when it finishes.")}</PiDialogNote>}
             {offline && <PiDialogNote variant={v}>{offline}</PiDialogNote>}
           </>
         )}

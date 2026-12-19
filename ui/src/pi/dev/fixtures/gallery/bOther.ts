@@ -1,6 +1,6 @@
 /**
- * b 区 mock：r-s3（等你回答）、r-s6（出错）、s7（未载入的本机记录）、r-s8（离线设备）的转录。
- * 会话 id、标题、时间与 shared/mock.ts（§3.2）一致。
+ * Area b mock: transcripts for r-s3 (waiting for you), r-s6 (error), s7 (unloaded local log), and r-s8 (offline device).
+ * Session ids, titles, and timestamps match shared/mock.ts (§3.2).
  */
 import { NGINX_CONF } from "@/pi/dev/fixtures/gallery/bFiles"
 import { NOW, tool } from "@/pi/dev/fixtures/gallery/bConvo"
@@ -11,19 +11,19 @@ const M = 60 * S
 const H = 60 * M
 const MODEL = "claude-sonnet-4-5"
 
-/* ------------------------------------------------------------------ r-s3：等你回答 */
+/* ------------------------------------------------------------------ r-s3: waiting for your reply */
 
 export const BACKFILL_TEST = [
   `import assert from "node:assert/strict"`,
   `import { test } from "node:test"`,
   `import { planBackfill } from "../ui/src/relay/history.ts"`,
   ``,
-  `test("截断：只补到渲染窗的上沿", () => {`,
+  `test("truncated: only backfill up to the top of the render window", () => {`,
   `  const plan = planBackfill({ loaded: 300, total: 420, window: 300 })`,
   `  assert.deepEqual(plan, { from: 0, count: 120, truncated: true })`,
   `})`,
   ``,
-  `test("到顶：没有更早的消息时不再请求", () => {`,
+  `test("at top: stop requesting when no earlier messages remain", () => {`,
   `  assert.equal(planBackfill({ loaded: 42, total: 42, window: 300 }), null)`,
   `})`,
   ``,
@@ -32,9 +32,9 @@ export const BACKFILL_TEST = [
 export const APPROVAL_DIALOG: PiDialogCard = {
   dialogId: "dlg-7f3",
   kind: "select",
-  title: "允许 pi 运行这条命令吗？",
+  title: "Allow pi to run this command?",
   message: "npm test -- history-backfill",
-  options: ["允许一次", "这个会话里都允许", "拒绝"],
+  options: ["Allow once", "Allow for this session", "Deny"],
   timeout: 120_000,
   startedAt: NOW - 38 * S,
   answerable: true,
@@ -44,7 +44,7 @@ export const CONVO_APPROVAL: PiItem[] = [
   {
     kind: "user",
     key: "u-r3-6",
-    text: "给 history-backfill 补几个测试，覆盖截断和补拉到顶两种情况。",
+    text: "Add a few tests for history-backfill covering both truncation and reaching the top.",
     images: [],
     timestamp: NOW - 190 * S,
     from: "remote",
@@ -60,7 +60,7 @@ export const CONVO_APPROVAL: PiItem[] = [
     usage: { totalTokens: 12_800 },
     stopReason: "toolUse",
     blocks: [
-      { kind: "thinking", observedMs: 4 * S, text: "先读 history.ts 里的补拉规划函数，确认截断和到顶分别返回什么。" },
+      { kind: "thinking", observedMs: 4 * S, text: "Let's read the backfill planning helper in history.ts first to check what it returns for truncation and top-of-history." },
       tool("toolu_02Rd1a", "read", { path: "ui/src/relay/history.ts", offset: 1, limit: 160 }, "…"),
     ],
   },
@@ -76,8 +76,8 @@ export const CONVO_APPROVAL: PiItem[] = [
     blocks: [
       {
         kind: "text",
-        text: "两种情况都能直接构造…",
-        prose: [{ p: ["两种情况都能在 ", { code: "planBackfill" }, " 里直接构造，写成一个新测试文件："] }],
+        text: "Both cases are easy to construct...",
+        prose: [{ p: ["Both cases can be constructed directly via ", { code: "planBackfill" }, "; writing a new test file:"] }],
       },
       tool("toolu_02Wr1b", "write", { path: "test/history-backfill.test.mjs", content: BACKFILL_TEST }, "Wrote 12 lines to test/history-backfill.test.mjs"),
     ],
@@ -92,21 +92,21 @@ export const CONVO_APPROVAL: PiItem[] = [
     usage: { totalTokens: 16_100 },
     stopReason: "toolUse",
     blocks: [
-      { kind: "text", text: "跑一下：", prose: [{ p: ["跑一下这个文件："] }] },
-      // 扩展的确认框挡在执行前（dialog_open）。现在的协议里工具块停在 input-available（会显示成运行中）；
-      // 这里用 ToolState 里预留的 waiting_approval，画出数据源给出这一态之后的样子（推断）
+      { kind: "text", text: "Running it:", prose: [{ p: ["Running this test file:"] }] },
+      // Extension approval dialog blocks execution (dialog_open). Under the current protocol the tool block stays at input-available (rendered as running);
+      // here we use the reserved ToolState waiting_approval to illustrate how it looks once the data source emits that state (inferred)
       tool("toolu_02Bs1c", "bash", { command: "npm test -- history-backfill" }, "", { state: "waiting_approval" }),
     ],
   },
 ]
 
-/* ------------------------------------------------------------------ r-s6：对话里的错误 */
+/* ------------------------------------------------------------------ r-s6: errors in conversation */
 
 export const CONVO_ERRORS: PiItem[] = [
   {
     kind: "user",
     key: "u-r6-9",
-    text: "跑一下对账脚本，对一下 9 月的退款。",
+    text: "Run the reconciliation script to check September refunds.",
     images: [],
     timestamp: NOW - 44 * M,
     from: "remote",
@@ -122,7 +122,7 @@ export const CONVO_ERRORS: PiItem[] = [
     usage: { totalTokens: 9_400 },
     stopReason: "toolUse",
     blocks: [
-      { kind: "text", text: "先跑对账脚本：", prose: [{ p: ["先跑对账脚本："] }] },
+      { kind: "text", text: "Running the reconciliation script first:", prose: [{ p: ["Running the reconciliation script first:"] }] },
       tool(
         "toolu_03Bs1a",
         "bash",
@@ -144,10 +144,10 @@ export const CONVO_ERRORS: PiItem[] = [
     blocks: [
       {
         kind: "text",
-        text: "数据库连不上…",
-        prose: [{ p: ["本机的 Postgres 没起来。先清掉上次导出的临时文件，再直接跑一遍检查 SQL："] }],
+        text: "Cannot connect to database...",
+        prose: [{ p: ["Local Postgres isn't running. Clearing the temporary files from the last export, then running the check SQL directly:"] }],
       },
-      tool("toolu_03Bs1b", "bash", { command: "rm -rf tmp/exports" }, "Tool execution was blocked: 用户拒绝了这条命令", {
+      tool("toolu_03Bs1b", "bash", { command: "rm -rf tmp/exports" }, "Tool execution was blocked: user denied this command", {
         state: "output-error",
         outcome: "denied",
       }),
@@ -157,8 +157,8 @@ export const CONVO_ERRORS: PiItem[] = [
       }),
     ],
   },
-  // auto_retry_start / auto_retry_end 的落点（3 次都没成功之后的收据）
-  { kind: "receipt", key: "rt-r6-12", text: "自动重试 3/3 都没成功", timestamp: NOW - 38 * M - 20 * S },
+  // Receipt slot for auto_retry_start / auto_retry_end (after 3 failed attempts)
+  { kind: "receipt", key: "rt-r6-12", text: "Auto-retry 3/3 failed", timestamp: NOW - 38 * M - 20 * S },
   {
     kind: "assistant",
     key: "a-r6-13",
@@ -173,7 +173,7 @@ export const CONVO_ERRORS: PiItem[] = [
   {
     kind: "user",
     key: "u-r6-14",
-    text: "数据库起来了，再试一次",
+    text: "Database is up now, try again",
     images: [],
     timestamp: NOW - 37 * M,
     from: "remote",
@@ -183,9 +183,9 @@ export const CONVO_ERRORS: PiItem[] = [
   },
 ]
 
-/* ------------------------------------------------------------------ s7：未载入的会话（本机记录，SessionArchiveView） */
+/* ------------------------------------------------------------------ s7: unloaded session (local log, SessionArchiveView) */
 
-/** s7 最后一个回合的起点（用户消息）：一天前；回合用时 3m 31s */
+/** Start of s7's final turn (user message): one day ago; turn duration 3m 31s */
 const T7 = NOW - 24 * H - 4 * M - 12 * S
 
 export const ARCHIVE: { items: PiItem[]; truncated: boolean; olderCount: number } = {
@@ -195,8 +195,8 @@ export const ARCHIVE: { items: PiItem[]; truncated: boolean; olderCount: number 
     {
       kind: "summary",
       key: "sm-s7-1",
-      title: "已压缩上下文",
-      text: "之前讨论了 nginx 1.24 → 1.27 的升级顺序与证书路径。",
+      title: "Context compacted",
+      text: "Previously discussed the nginx 1.24 → 1.27 upgrade order and certificate paths.",
       tokensBefore: 132_000,
       tokensAfter: 18_000,
       timestamp: T7 - 5 * M,
@@ -204,7 +204,7 @@ export const ARCHIVE: { items: PiItem[]; truncated: boolean; olderCount: number 
     {
       kind: "user",
       key: "u-s7-2",
-      text: "把 nginx 升到 1.27，配置里的 ssl_protocols 也顺便检查一下。",
+      text: "Upgrade nginx to 1.27 and also check ssl_protocols in the config.",
       images: [],
       timestamp: T7,
       from: "local",
@@ -213,7 +213,7 @@ export const ARCHIVE: { items: PiItem[]; truncated: boolean; olderCount: number 
       kind: "bash",
       key: "bs-s7-3",
       command: "nginx -t",
-      label: "你运行了",
+      label: "You ran",
       output:
         "nginx: the configuration file /etc/nginx/nginx.conf syntax is ok\nnginx: configuration file /etc/nginx/nginx.conf test is successful",
       timestamp: T7 + 25 * S,
@@ -229,25 +229,25 @@ export const ARCHIVE: { items: PiItem[]; truncated: boolean; olderCount: number 
       blocks: [
         {
           kind: "text",
-          text: "配置检查结果…",
+          text: "Config check results...",
           prose: [
-            { p: ["配置能过 ", { code: "nginx -t" }, "，但有三处建议一起改："] },
+            { p: ["The config passes ", { code: "nginx -t" }, ", with three recommended updates:"] },
             {
               table: {
-                head: ["项", "现在", "建议"],
+                head: ["Setting", "Current", "Recommended"],
                 rows: [
                   [{ code: "ssl_protocols" }, "TLSv1 TLSv1.1 TLSv1.2", "TLSv1.2 TLSv1.3"],
-                  [{ code: "gzip" }, "off", "on（text/css、application/json）"],
+                  [{ code: "gzip" }, "off", "on (text/css, application/json)"],
                   [{ code: "client_max_body_size" }, "1m", "20m"],
                 ],
               },
             },
-            { p: ["改好的 server 段："] },
+            { p: ["Updated server block:"] },
             { code: NGINX_CONF, lang: "plain" },
             {
               task: [
-                { done: true, text: ["备份 ", { code: "/etc/nginx" }] },
-                { done: false, text: ["先灰度一台"] },
+                { done: true, text: ["Back up ", { code: "/etc/nginx" }] },
+                { done: false, text: ["Canary one host first"] },
               ],
             },
           ],
@@ -257,7 +257,7 @@ export const ARCHIVE: { items: PiItem[]; truncated: boolean; olderCount: number 
     {
       kind: "custom",
       key: "cu-s7-5",
-      label: "命令输出 · remote-bash",
+      label: "Command output · remote-bash",
       text: "$ nginx -v\nnginx version: nginx/1.27.2",
       timestamp: T7 + 2 * M + 40 * S,
     },
@@ -290,19 +290,19 @@ export const ARCHIVE: { items: PiItem[]; truncated: boolean; olderCount: number 
       blocks: [
         {
           kind: "text",
-          text: "灰度步骤…",
+          text: "Canary steps...",
           prose: [
-            { h: ["灰度步骤"] },
+            { h: ["Canary steps"] },
             {
               ol: [
-                ["从负载均衡里摘掉 ", { code: "web-2" }, "，等连接数降到 0；"],
-                ["在 ", { code: "web-2" }, " 上装 1.27.2，换上新的 server 段，跑 ", { code: "nginx -t" }, "；"],
-                ["只放 5% 流量回来，看 10 分钟的 5xx 和 TLS 握手失败率；"],
-                ["没问题再放全量，按同样步骤处理 ", { code: "web-1" }, "。"],
+                ["Drain ", { code: "web-2" }, " from the load balancer and wait until active connections hit 0;"],
+                ["Install 1.27.2 on ", { code: "web-2" }, ", swap in the new server block, and run ", { code: "nginx -t" }, ";"],
+                ["Send 5% of traffic back and monitor 5xx and TLS handshake failure rates for 10 minutes;"],
+                ["If everything looks good, ramp to 100% and repeat for ", { code: "web-1" }, "."],
               ],
             },
-            { p: ["回滚：保留 ", { code: "/etc/nginx.bak-1024" }, "，出问题时换回旧配置并 ", { code: "nginx -s reload" }, "。"] },
-            { quote: ["注意：TLSv1.1 关掉后，老的内部对账客户端（Java 7）会连不上，先确认它已经下线。"] },
+            { p: ["Rollback: keep ", { code: "/etc/nginx.bak-1024" }, ", restore the old config, and run ", { code: "nginx -s reload" }, "."] },
+            { quote: ["Note: disabling TLSv1.1 breaks the legacy internal reconciliation client (Java 7); confirm it is decommissioned first."] },
           ],
         },
       ],
@@ -310,13 +310,13 @@ export const ARCHIVE: { items: PiItem[]; truncated: boolean; olderCount: number 
   ],
 }
 
-/* ------------------------------------------------------------------ r-s8：离线设备上的最后快照（a 区 device-offline 用） */
+/* ------------------------------------------------------------------ r-s8: last snapshot from offline device (used by area a device-offline) */
 
 export const CONVO_OFFLINE: PiItem[] = [
   {
     kind: "user",
     key: "u-r8-24",
-    text: "导出地图时 tiles 的坐标偏了半格，看一下 exporter。",
+    text: "Tile coordinates are shifted by half a cell when exporting the map — check the exporter.",
     images: [],
     timestamp: NOW - 27 * H - 6 * M,
     from: "local",
@@ -331,17 +331,17 @@ export const CONVO_OFFLINE: PiItem[] = [
     usage: { totalTokens: 14_200 },
     stopReason: "stop",
     blocks: [
-      { kind: "thinking", text: "坐标偏半格，多半是像素中心和格子左上角混用了。" },
+      { kind: "thinking", text: "A half-cell offset usually means pixel centers and cell top-left corners are being mixed up." },
       tool("toolu_05Rd1a", "read", { path: "src/export/tiles.ts", offset: 1, limit: 140 }, "…"),
       {
         kind: "text",
-        text: "找到了…",
+        text: "Found it...",
         prose: [
           {
             p: [
-              "找到了：",
+              "Found it: ",
               { code: "toTileCoord" },
-              " 先加了 0.5 再取整，导出时又按格子中心算了一次，所以偏半格。去掉其中一次就行。",
+              " adds 0.5 before rounding, and the export step shifts by the cell center a second time, causing the half-cell offset. Removing either one fixes it.",
             ],
           },
         ],
@@ -351,7 +351,7 @@ export const CONVO_OFFLINE: PiItem[] = [
   {
     kind: "user",
     key: "u-r8-26",
-    text: "先别改，等我回来再说",
+    text: "Don't change it yet, wait until I'm back",
     images: [],
     timestamp: NOW - 27 * H - 2 * M,
     from: "remote",
@@ -366,6 +366,6 @@ export const CONVO_OFFLINE: PiItem[] = [
     timestamp: NOW - 27 * H - 2 * M + 3 * S,
     usage: { totalTokens: 14_900 },
     stopReason: "stop",
-    blocks: [{ kind: "text", text: "好的，先不动。方案记在上面，回来说一声我就改。" }],
+    blocks: [{ kind: "text", text: "Got it, leaving it untouched for now. The plan is noted above — let me know when you're back and I'll apply it." }],
   },
 ]

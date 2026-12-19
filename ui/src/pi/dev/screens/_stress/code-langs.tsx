@@ -8,17 +8,17 @@ import { PiRoot, PiStaticProvider } from "@/components/pi/shared"
 import type { PiFileResult } from "@/components/pi/shared/types"
 
 /**
- * 下划线开发屏（不计入 32 屏、不参加对图）：kit 分词器不认的语言走 shiki（PLAN 4.4、D12）。
- * python / bash / go 三个围栏代码块 + 桌面右 pane 的 .py 文件视图（「大小 · Python」、行号、高亮）。深浅两种主题都看。
- * shiki 按需加载，代码块先按纯文本出现，高亮回来后换成带色的记号（[data-highlight="shiki"]）。
+ * Underscore dev screen (excluded from 32-screen count and visual diffs): shiki fallback for languages outside kit's tokenizer (PLAN 4.4, D12).
+ * python / bash / go fenced code blocks + desktop right pane .py file view ("size · Python", line numbers, highlighting). Shown in both light and dark themes.
+ * shiki loads on demand: blocks render as plain text first and upgrade to colored tokens ([data-highlight="shiki"]) once loaded.
  */
 export const piScreen: PiScreenMeta = {
   id: "code-langs",
   area: "b",
-  title: "代码高亮：shiki 语言（开发屏）",
+  title: "Syntax highlighting: shiki languages (dev)",
   themes: ["light", "dark"],
-  states: ["shiki 加载中（纯文本）", "不认识的语言（纯文本）"],
-  notes: "PLAN 4.4。颜色全是 --cw-syntax-* 变量（highlight.ts 的 PI_SYNTAX_THEME），深浅主题不重新高亮。kit 的 ts / tsx / js / jsx / json / html 仍走 kit 分词器（画廊 L1 不变）。",
+  states: ["shiki loading (plain text)", "Unknown language (plain text)"],
+  notes: "PLAN 4.4. All colors use --cw-syntax-* variables (PI_SYNTAX_THEME in highlight.ts), so theme switching never re-highlights. kit's ts / tsx / js / jsx / json / html still use kit's tokenizer (gallery L1 unchanged).",
 }
 
 const PY = [
@@ -31,11 +31,11 @@ const PY = [
   "    offset_top: float = 0.0",
   "",
   "async def wait_closed(vv: Viewport, base: float, timeout: float = 0.12) -> bool:",
-  '    """键盘收起：高度回到基线，并且 offsetTop 回到 0。"""',
+  '    """Keyboard closed: height returns to baseline and offsetTop returns to 0."""',
   "    delta = base - vv.height",
   "    if delta < 120 and vv.offset_top <= 1:",
   "        return True",
-  "    await asyncio.sleep(timeout)  # 去抖 120ms",
+  "    await asyncio.sleep(timeout)  # 120ms debounce",
   "    return False",
 ].join("\n")
 
@@ -43,7 +43,7 @@ const SH = [
   "#!/usr/bin/env bash",
   "set -euo pipefail",
   "",
-  "# 只跑手机相关的用例",
+  "# Run mobile-related tests only",
   'PATTERN="${1:-mobile}"',
   "for f in test/*.test.mjs; do",
   '  if grep -q "$PATTERN" "$f"; then',
@@ -58,7 +58,7 @@ const GO = [
   "",
   'import "math"',
   "",
-  "// CloseDelta 返回键盘收起时的高度差；offsetTop 没回到 0 时返回 +Inf。",
+  "// CloseDelta returns the height delta while closing; returns +Inf if offsetTop hasn't returned to 0.",
   "func CloseDelta(height, base, offsetTop float64) float64 {",
   "\tif offsetTop > 1 {",
   "\t\treturn math.Inf(1)",
@@ -75,14 +75,14 @@ const GO = [
 const PY_FILE: PiFileResult = {
   path: "scripts/mobile/viewport.py",
   size: new TextEncoder().encode(PY + "\n").length,
-  // get_file 对 .py 常回 text/plain 或 text/x-python：语言名按扩展名认（fileLangLabelOf）
+  // get_file often returns text/plain or text/x-python for .py: language label is inferred from extension (fileLangLabelOf)
   mime: "text/x-python",
   encoding: "utf-8",
   truncated: false,
   text: PY + "\n",
 }
 
-/** 代码块走可交互态（PiStaticProvider value=false）：复制钮带 44 点击区外扩，和产品里一样（画廊舞台默认是静态态） */
+/** Render code blocks in interactive mode (PiStaticProvider value=false) so the copy button gets the 44px hit area expansion like production (gallery stage defaults to static) */
 function Blocks() {
   return (
     <PiStaticProvider value={false}>

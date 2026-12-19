@@ -20,16 +20,16 @@ import {
 export const piScreen: PiScreenMeta = {
   id: "session-info",
   area: "a",
-  title: "会话信息（标题悬停卡）",
+  title: "Session info (title hover card)",
   states: [
-    "无分支（get_git_branch 没有结果：整行不出现）",
-    "窗口不可信（只写「上下文 61.8k tokens」，不画圆环）",
-    "≥70%（圆环与数字变深）",
-    "≥90%（圆环变红）",
-    "手机 sheet 里的「重命名」",
+    "No branch (get_git_branch returns none: row omitted)",
+    "Unreliable window ('Context 61.8k tokens' only, no ring)",
+    ">=70% (darker ring and label)",
+    ">=90% (red ring)",
+    "'Rename' inside phone sheet",
   ],
   notes:
-    "B03 B06 K09 E13。r-s1 的标题悬停卡（宽 320）：标题 → 设备 → 分支（get_git_branch）→ 工作目录 → 模型 · 思考级别 → 上下文圆环 30.9% · 61.8k / 200k → $3.84 · 缓存命中 87%（cacheRead / (input + cacheRead)）→ 会话 id → 用量明细。比 ch2/SessionHoverCard 多设备、费用、会话 id 三行，所以自组（参照其几何）。手机点标题出同内容的 sheet + 描边「重命名」/ 黑色「用量明细」。推断：图标、三档圆环色。",
+    "B03 B06 K09 E13. Title hover card for r-s1 (320px wide): title -> device -> branch (get_git_branch) -> working directory -> model · thinking level -> context ring 30.9% · 61.8k / 200k -> $3.84 · cache hit 87% (cacheRead / (input + cacheRead)) -> session id -> usage details. Adds device, cost, and session id rows beyond ch2/SessionHoverCard, so composed locally following its geometry. Phone title tap opens a sheet with the same body plus outline 'Rename' / primary 'Usage details'. Inferred: icons and three ring thresholds.",
 }
 
 const ROOM = "r-s1"
@@ -63,14 +63,14 @@ export default function Screen({ viewport, theme }: PiScreenProps) {
           sheet={
             <PiSheet
               static
-              title="会话信息"
+              title="Session info"
               footer={
                 <>
                   <PiButton kind="outline" variant="phone" className="flex-1">
-                    重命名
+                    Rename
                   </PiButton>
                   <PiButton variant="phone" className="flex-1">
-                    用量明细
+                    Usage details
                   </PiButton>
                 </>
               }

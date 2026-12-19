@@ -1,6 +1,6 @@
-// UI·perf 中-1（主界面消息级 memo + 容器派生缓存）/ 300 条渲染窗的窗口数学 回归。
-// memo 的运行时行为要真浏览器（见 开发工具（未随公开仓提供）），这里锁两件事：① memo 的**前提**（未变条目保持引用、集合按身份缓存）；
-// ② 源码契约（PiTranscript 的 memo、TranscriptContainer 的派生缓存）。
+// UI/perf medium-1 (message-level memo + container derived caches) and 300-item render window math regression.
+// Memo runtime behavior is verified in a real browser; here we pin: (1) memo prerequisites (unchanged items keep refs, Sets cached by identity);
+// (2) source contracts (PiTranscript memo, TranscriptContainer derived caches).
 import test, { describe } from "node:test"
 import assert from "node:assert/strict"
 import fs from "node:fs"
@@ -11,7 +11,7 @@ import { PI_TRANSCRIPT_WINDOW, showEarlierText, transcriptWindowOf } from "../ui
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..")
 const read = (p) => fs.readFileSync(path.join(ROOT, p), "utf8")
-/** 去掉 /* *\/ 和 // 注释（不碰字符串里的 "https://"） */
+/** Strip /* *\/ and // comments without touching "https://" inside strings */
 const code = (s) => s.replace(/\/\*[\s\S]*?\*\//g, "").replace(/(^|[^:"'`\\])\/\/.*$/gm, "$1")
 
 const assistant = (key, text, live) => ({
@@ -23,48 +23,48 @@ const assistant = (key, text, live) => ({
 })
 const user = (key, text) => ({ kind: "user", key, text, images: [] })
 
-describe("中-1：memo 的前提 —— 流式只改最后一条，其余条目引用不变", () => {
-  test("piItemsOf：没有要改的条目原样返回同一个对象（首帧之后都是同一批引用）", () => {
-    const base = [user("u1", "第一问"), assistant("a1", "答一"), user("u2", "第二问"), assistant("a2", "答二", true)]
+describe("medium-1: memo prerequisites -- streaming updates only the last item", () => {
+  test("piItemsOf: returns same object references for untouched items", () => {
+    const base = [user("u1", "First question"), assistant("a1", "Answer one"), user("u2", "Second question"), assistant("a2", "Answer two", true)]
     const first = piItemsOf(base, null)
     assert.equal(first.length, base.length)
-    first.forEach((item, i) => assert.equal(item, base[i], "没有 patch / observedMs 的条目原样返回"))
+    first.forEach((item, i) => assert.equal(item, base[i], "items without patch / observedMs keep reference"))
 
-    // 流式下一帧：只有最后一条换引用（文本变长），前面的条目还是同一批对象
-    const streamed = [...base.slice(0, -1), assistant("a2", "答二，又多了一个字", true)]
+    // Next streaming frame: only the last item changes reference
+    const streamed = [...base.slice(0, -1), assistant("a2", "Answer two, plus one more word", true)]
     const next = piItemsOf(streamed, null)
-    for (let i = 0; i < next.length - 1; i += 1) assert.equal(next[i], first[i], `第 ${i} 条不该换引用`)
-    assert.notEqual(next[next.length - 1], first[first.length - 1], "最后一条换了（要重渲染）")
+    for (let i = 0; i < next.length - 1; i += 1) assert.equal(next[i], first[i], `item ${i} must keep reference`)
+    assert.notEqual(next[next.length - 1], first[first.length - 1], "last item updates for re-render")
   })
 
-  test("piItemsOf：只有 observedMs 命中的思考块才换引用，其余条目不动", () => {
-    const thinking = { kind: "assistant", key: "a1", blocks: [{ kind: "thinking", text: "想一想" }, { kind: "text", text: "答" }] }
-    const plain = assistant("a0", "前面的回答")
+  test("piItemsOf: only thinking blocks matched by observedMs swap reference", () => {
+    const thinking = { kind: "assistant", key: "a1", blocks: [{ kind: "thinking", text: "thinking" }, { kind: "text", text: "answer" }] }
+    const plain = assistant("a0", "earlier answer")
     const observed = new Map([["a1:0", 1200]])
     const items = piItemsOf([plain, thinking], observed)
     assert.equal(items[0], plain)
     assert.notEqual(items[1], thinking)
     assert.equal(items[1].blocks[0].observedMs, 1200)
-    assert.equal(items[1].blocks[1], thinking.blocks[1], "没变的块保引用")
+    assert.equal(items[1].blocks[1], thinking.blocks[1], "unchanged block keeps reference")
   })
 })
 
-describe("中-1：源码契约（消息级 memo + 容器派生缓存）", () => {
+describe("medium-1: source contracts (message-level memo + container derived caches)", () => {
   const transcript = code(read("ui/src/components/pi/conversation/PiTranscript.tsx"))
   const container = code(read("ui/src/pi/containers/TranscriptContainer.tsx"))
 
-  test("ItemView 是 memo 组件（默认浅比较 = 全 prop 按引用比较）", () => {
+  test("ItemView is wrapped in memo (shallow prop ref comparison)", () => {
     assert.match(transcript, /const ItemView = memo\(function ItemView\(\{ item, variant, density, open, fold, foldLong, subagentSlot, replyMeta, thinkingSince, showRetry, onOpenImage \}: ItemViewProps\)/)
     assert.match(transcript, /\}\)\n\nfunction isLiveTail/)
   })
 
-  test("open / fold 两个 Set 按 expanded / folded 的身份缓存，时钟 tick 不造新 Set（否则 memo 每次被打穿）", () => {
+  test("open / fold Sets are memoized by expanded / folded identity so clock ticks do not break memo", () => {
     assert.match(transcript, /const open = useMemo\(\(\) => new Set\(expanded\), \[expanded\]\)/)
     assert.match(transcript, /const fold = useMemo\(\(\) => new Set\(folded\), \[folded\]\)/)
     assert.doesNotMatch(transcript, /const open = new Set\(expanded\)/)
   })
 
-  test("expanded / folded 的缺省值是模块级常量（默认参数写 = [] 每次渲染都是新数组，memo 永远命不中）", () => {
+  test("expanded / folded defaults are module-level constants (inline = [] defeats memo)", () => {
     assert.match(transcript, /const NO_BLOCK_KEYS: readonly string\[\] = \[\]/)
     assert.match(transcript, /expanded = NO_BLOCK_KEYS/)
     assert.match(transcript, /folded = NO_BLOCK_KEYS/)
@@ -72,7 +72,7 @@ describe("中-1：源码契约（消息级 memo + 容器派生缓存）", () => 
     assert.doesNotMatch(transcript, /folded = \[\]/)
   })
 
-  test("容器：piItems / items 按输入身份派生，openImage 用 useCallback 稳定引用", () => {
+  test("container derives piItems / items via useMemo and stabilizes openImage via useCallback", () => {
     assert.match(container, /const piItems = useMemo\(/)
     assert.match(container, /\[liveItems, archiveItems, fallbackItems, observed\]/)
     assert.match(container, /const items = useMemo\(\(\) => \(outboxItems\.length > 0 \? \[\.\.\.piItems, \.\.\.outboxItems\] : piItems\), \[piItems, outboxItems\]\)/)
@@ -80,8 +80,8 @@ describe("中-1：源码契约（消息级 memo + 容器派生缓存）", () => 
   })
 })
 
-describe("300 条渲染窗：主界面 transcriptWindow 的窗口数学", () => {
-  test("1 万条 → 挂 300 条、窗外 9700、文案一致", () => {
+describe("300-item render window: transcriptWindow math", () => {
+  test("10,000 items -> mounts 300, hides 9,700, exact label", () => {
     const items = Array.from({ length: 10_000 }, (_, i) => ({ key: `k${i}` }))
     const win = transcriptWindowOf(items, PI_TRANSCRIPT_WINDOW)
     assert.equal(win.visible.length, 300)

@@ -1,9 +1,9 @@
 /**
- * 桌面输入框的提示词历史。只从正文里的用户消息推导，不写 localStorage。
+ * Prompt history for the desktop composer. Derived solely from user messages in the transcript; never written to localStorage.
  *
- * 按原顺序收集：普通对象、kind 为 user、text 为字符串。trim 后的空串丢掉。
- * 和已经留下的最后一条整段相同就丢掉，更早的重复留下。不要改大小写，也不要改中间的空白。
- * 留下的超过 100 条时只保留最后 100 条，再倒过来，下标 0 是最新的一条。
+ * Collect in order: plain object, kind === "user", string text. Drop strings that are empty after trim.
+ * Drop if identical to the last kept entry; keep earlier duplicates. Preserve casing and internal whitespace.
+ * When more than 100 entries remain, keep only the last 100 and reverse so index 0 is the newest.
  */
 
 function isPlainObject(value: unknown): value is Record<string, unknown> {
@@ -32,7 +32,7 @@ export function promptHistoryFromItems(items: unknown): string[] {
 
 export type RecallStep = { index: number; savedDraft: string | null; text: string }
 
-/** older 往更早一档（index + 1），newer 往更新一档（index - 1）。-1 是走进历史之前的草稿。 */
+/** `older` steps back (index + 1); `newer` steps forward (index - 1). -1 is the draft before entering history. */
 export function recallPrompt(history: unknown, index: unknown, savedDraft: unknown, current: unknown, direction: unknown): RecallStep | null {
   const list = Array.isArray(history) ? history : []
   if (list.length === 0 || (direction !== "older" && direction !== "newer")) return null

@@ -1,9 +1,9 @@
 /**
- * 链路展示状态（§2.7.2）：即时三态 + 30s 离线降级 + 1.6s 恢复态。
+ * Link display state (§2.7.2): instant 3-state + 30s offline degradation + 1.6s recovery banner.
  *
- * Relay 的 status 是过程文案（连接中/鉴权中/已断开），这里不读它；输入只取
- * authed / everConnected / retryAt 三个稳定字段。首次连接（never connected）
- * 不出离线条，交给首屏骨架与输入坞的加载文案。
+ * Relay `status` holds transient copy (connecting/authenticating/disconnected) and is ignored here; inputs are only
+ * the three stable fields authed / everConnected / retryAt. Never-connected initial loads
+ * hide the offline bar and leave feedback to the boot skeleton and composer loading state.
  */
 import { useEffect, useRef, useState } from "react"
 import type { Relay } from "@/relay/useRelay"
@@ -18,13 +18,13 @@ import {
 export type OfflineBannerKind = "disconnected" | "reconnecting" | "recovered"
 
 export type LinkInfo = {
-  /** 叠加 30s 降级后的展示态：pill / 侧栏状态点 / 连接页共用。 */
+  /** Display state after 30s degradation: shared by pill / sidebar dot / connection page. */
   state: LinkState
-  /** 离线条内容；null = 不显示。 */
+  /** Offline bar content; null = hidden. */
   banner: OfflineBannerKind | null
-  /** 恢复态正在做 200ms 收起；CSS 用高度过渡。 */
+  /** Recovery state is running its 200ms collapse; CSS transitions height. */
   closing: boolean
-  /** 已断开多久（毫秒）；未断开为 0。 */
+  /** Milliseconds elapsed while disconnected; 0 when connected. */
   downFor: number
 }
 
@@ -40,7 +40,7 @@ export function useLinkState(relay: LinkInput): LinkInfo {
   const prevBase = useRef(base)
   const recoveryTimers = useRef<number[]>([])
 
-  // 断线期间每秒走一次，用于 30s 降级；恢复后停表。
+  // Tick every second while disconnected for 30s degradation; stop timer once recovered.
   useEffect(() => {
     if (base === "connected") return
     setNow(Date.now())
@@ -55,7 +55,7 @@ export function useLinkState(relay: LinkInput): LinkInfo {
     if (base !== "connected") {
       if (relay.everConnected) wasDown.current = true
       if (downSince.current == null) downSince.current = Date.now()
-      // 恢复态期间又断了：立即收掉绿色条，回到断线条。
+      // Dropped again during recovery window: dismiss green bar immediately and return to offline bar.
       if (recovered || recoveryTimers.current.length) {
         for (const timer of recoveryTimers.current) window.clearTimeout(timer)
         recoveryTimers.current = []
@@ -89,7 +89,7 @@ export function useLinkState(relay: LinkInput): LinkInfo {
     [],
   )
 
-  // 首帧就断线时 downSince 已在 ref 初始化里落下；这里再兜一次非连接态的懒初始化。
+  // downSince is seeded in ref init if already offline on first frame; guard lazy init again for non-connected state.
   if (base !== "connected" && downSince.current == null) downSince.current = Date.now()
   const downFor = base === "connected" || downSince.current == null ? 0 : Math.max(0, now - downSince.current)
   const state = degradedLinkState(base, downFor)
@@ -97,7 +97,7 @@ export function useLinkState(relay: LinkInput): LinkInfo {
   let banner: OfflineBannerKind | null = null
   if (recovered) banner = "recovered"
   else if (base !== "connected" && relay.everConnected) {
-    // 刚断开、重连还没排上：先显示静态“连接已断开”，600ms 后转“正在重新连接…”。
+    // Just disconnected with no reconnect scheduled yet: show static "Connection lost", then "Reconnecting..." after 600ms.
     if (state === "offline") banner = "disconnected"
     else banner = downFor >= 600 ? "reconnecting" : "disconnected"
   }

@@ -1,68 +1,69 @@
 /**
- * 「使用活动」真实数据 hook（P10）：`useUsageActivity(relay, { deviceId })`。
+ * Real data hook for Usage Activity (P10): `useUsageActivity(relay, { deviceId })`.
  *
- * 数据链路：本 hook 只调 `relay.getUsage(deviceId, { force })`（useRelay 里新增，发 `usage_get` 等 `usage_snapshot`）；
- * relay 负责取设备 extension 聚合快照并缓存。UI 不在本 hook 里造任何假数据：
- * - 无 relay / 旧 relay（握手 caps 无 usage.activity.v1）→ `reason: "unsupported"` 诚实空态；
- * - 设备离线 / 无数据 / 超时 → 对应 reason 空态（`snapshot: null`，不返回 0 假数据）；
- * - 快照回来仍用共享 `validateUsageSnapshot` 再校验一次（防旧 relay/坏数据），失败给 error；
- * - 回帧带 deviceId 时核对请求设备（防 relay 串设备）；旧 relay 漏字段按 requestId 兼容；
- * - 未认证不放任无限 loading：等待上限（协议 8s + 1s 宽限）到点收口成可重试 timeout；
- * - `stale: true` 表示 relay 回的是缓存（设备离线/超时），UI 可标「数据可能不是最新」。
+ * Data flow: calls only `relay.getUsage(deviceId, { force })` (added to useRelay: sends `usage_get`, waits for `usage_snapshot`);
+ * relay fetches and caches device extension snapshot. UI fabricates zero fake data here:
+ * - No relay / legacy relay (caps lacks usage.activity.v1) → `reason: "unsupported"` honest empty state;
+ * - Device offline / no data / timeout → corresponding empty reason (`snapshot: null`, never fake 0s);
+ * - Re-validate returned snapshot via shared `validateUsageSnapshot` (guards against old relay/corrupt data); error on failure;
+ * - When frame includes deviceId, verify it matches request (prevents cross-device mix-up); allow missing field on legacy relay via requestId;
+ * - Never hang loading while unauthenticated: cap wait at 8s protocol + 1s grace, resolving to retryable timeout;
+ * - `stale: true` means relay returned cache (device offline/timeout); UI can flag data as possibly stale.
  *
- * 用法（设置 › 使用活动）：
+ * Usage (Settings > Usage activity):
  * ```tsx
  * const usage = useUsageActivity(relay, { deviceId: relay.selectedDevice?.id })
- * // usage.snapshot（null = 空态）、usage.loading、usage.stale、usage.reason、usage.error、usage.refresh()
+ * // usage.snapshot (null = empty), usage.loading, usage.stale, usage.reason, usage.error, usage.refresh()
  * ```
- * 本文件归属 arch：UI 页面（UsageActivityPage/usage.css、设置页 v2 的 UsagePage）只消费本 hook 的返回形状。
+ * Owned by arch: UI pages (UsageActivityPage/usage.css, settings v2 UsagePage) consume only this hook return shape.
  */
 import { useCallback, useEffect, useRef, useState } from "react"
 import { validateUsageSnapshot } from "./validate.ts"
 import { USAGE_VIEWER_TIMEOUT_MS } from "./types.ts"
 import type { UsageSnapshotFrame, UsageSnapshotV1, UsageUnavailableReason } from "./types.ts"
+import { t, tpl } from "../../i18n/index.ts"
 
 /**
- * 空态/失败原因：`invalid` 是 UI 侧专有原因——快照到了但没通过校验（本 hook 没有把它伪装成
- * 「还没有活动」）。relay 帧里的 reason 仍只有 UsageUnavailableReason 那几种。
+ * Empty/failure reason: `invalid` is UI-only -- snapshot arrived but failed validation (never disguised as
+ * "no activity yet"). Relay frames still use only UsageUnavailableReason values.
  */
 export type UsageActivityFailureReason = UsageUnavailableReason | "invalid"
 
-/** useRelay 返回值里本 hook 需要的最小面（结构类型，避免依赖整个 Relay 巨型类型） */
+/** Minimal slice of useRelay return value needed by this hook (structural type avoids coupling to giant Relay type) */
 export interface UsageActivityRelayLike {
-  /** useRelay 新增：向 relay 请求设备快照；无实现 = 独立画廊/旧 runner */
+  /** Added on useRelay: request device snapshot from relay; absent = standalone gallery/old runner */
   getUsage?: (deviceId: string, opts?: { force?: boolean }) => Promise<unknown>
-  /** relay 握手信息（caps 用于旧 relay 判定） */
+  /** Relay handshake info (caps used to detect legacy relay) */
   server?: { caps?: readonly string[] } | null
-  /** socket 已认证；false 时先等待，避免无意义请求 */
+  /** Socket authenticated; wait while false to avoid pointless requests */
   authed?: boolean
 }
 
 export interface UseUsageActivityOptions {
-  /** 当前设备 id（设置页一般取 relay.selectedDevice?.id）；null/空 = 无设备空态 */
+  /** Current device id (settings page typically passes relay.selectedDevice?.id); null/empty = no-device empty state */
   deviceId: string | null | undefined
-  /** false 时完全不请求（如页面未展开/隐藏） */
+  /** Skip all requests when false (e.g. page collapsed/hidden) */
   enabled?: boolean
 }
 
 export interface UseUsageActivityState {
-  /** 真实快照；null = 空态（无数据/离线/旧端/超时/校验失败），绝不返回假数据 */
+  /** Real snapshot; null = empty state (no data/offline/legacy/timeout/validation error), never fake data */
   snapshot: UsageSnapshotV1 | null
   loading: boolean
-  /** relay 回缓存（设备离线/超时）时 true */
+  /** true when relay returned cached data (device offline/timeout) */
   stale: boolean
-  /** 空态原因（UI 文案映射：no_data/device_offline/unsupported/timeout/stale/invalid） */
+  /** Empty-state reason (UI mapping: no_data/device_offline/unsupported/timeout/stale/invalid) */
   reason: UsageActivityFailureReason | null
-  /** 传输/校验错误（空态之外的可诊断信息；UI 摘要展示，不展示原始堆栈） */
+  /** Transport/validation error (diagnostics beyond empty reason; UI shows summary, never raw stack) */
   error: string | null
-  /** 快照成功时间（relay receivedAt 或 snapshot.generatedAt） */
+  /** Snapshot success timestamp (relay receivedAt or snapshot.generatedAt) */
   updatedAt: number | null
-  /** 重新拉取（force=true，跳过 relay 缓存） */
+  /** Refetch (force=true, bypass relay cache) */
   refresh: () => void
 }
 
 const USAGE_ACTIVITY_CAP = "usage.activity.v1"
-/** 错误摘要最长展示字符：技术细节不进 UI，只留一条能对症的短句。 */
+/** Max displayed error summary length: keep technical details out of UI, show one actionable short line. */
 const USAGE_ERROR_SUMMARY_MAX = 160
 
 function frameOf(raw: unknown): UsageSnapshotFrame | null {
@@ -73,9 +74,9 @@ function frameOf(raw: unknown): UsageSnapshotFrame | null {
 }
 
 /**
- * 回帧设备核对（UI·usage 低危 22）：契约要求 `deviceId` 为必填，但历史 relay 回给 viewer 的帧漏带该字段，
- * 不能因此把正常数据全判坏——**缺省/空白按旧端兼容放行**（只能靠 requestId 对号），
- * **带了就必须与请求设备一致**，否则说明 relay 串了设备，必须拒绝展示而不是把别的设备数字顶上来。
+ * Response device check (UI usage low-risk 22): contract requires `deviceId`, but legacy relay omitted it on viewer frames.
+ * Do not reject valid data over that -- **allow absent/blank for legacy compat** (matched via requestId only),
+ * **if present, it must match requested device**, otherwise relay crossed devices and we must refuse to show another device numbers.
  */
 export function usageFrameDeviceMatches(frame: Pick<UsageSnapshotFrame, "deviceId"> | null | undefined, target: string): boolean {
   const want = typeof target === "string" ? target.trim() : ""
@@ -84,10 +85,10 @@ export function usageFrameDeviceMatches(frame: Pick<UsageSnapshotFrame, "deviceI
   return got === "" || got === want
 }
 
-/** 校验错误/日级丢弃告警 → 一条可展示摘要（不含会话正文，最多 160 字）。 */
+/** Validation error / daily drop warning → one displayable summary (no session body, max 160 chars). */
 function usageErrorSummaryOf(errors: readonly string[], droppedDays = 0): string {
-  const head = errors.filter((item) => typeof item === "string" && item.trim()).slice(0, 2).join("；")
-  const text = droppedDays > 0 ? `已跳过 ${droppedDays} 天异常数据：${head || "字段不完整"}` : `数据校验未通过：${head || "未知原因"}`
+  const head = errors.filter((item) => typeof item === "string" && item.trim()).slice(0, 2).join(t("; "))
+  const text = droppedDays > 0 ? tpl`Skipped ${droppedDays} days of anomalous data: ${head || t("Incomplete fields")}` : tpl`Data validation failed: ${head || t("Unknown reason")}`
   return text.length > USAGE_ERROR_SUMMARY_MAX ? `${text.slice(0, USAGE_ERROR_SUMMARY_MAX - 1)}…` : text
 }
 
@@ -108,7 +109,7 @@ export function useUsageActivity(relay: UsageActivityRelayLike | null | undefine
     setTick((n) => n + 1)
   }, [])
 
-  // 结构类型依赖：getUsage 是 useCallback([]) 稳定引用；caps 用布尔指纹，避免 relay 对象每帧变化导致重复请求
+  // Structural deps: getUsage is stable useCallback([]); boolean fingerprint for caps avoids refetch on every relay object update
   const getUsage = relay && typeof relay.getUsage === "function" ? relay.getUsage : null
   const caps = relay?.server?.caps
   const capsKnown = Array.isArray(caps) && caps.length > 0
@@ -129,7 +130,7 @@ export function useUsageActivity(relay: UsageActivityRelayLike | null | undefine
       return
     }
     if (!getUsage) {
-      // 没有 relay 实现（独立画廊/旧 runner）：诚实空态，不造假数据
+      // No relay implementation (standalone gallery/old runner): honest empty state, no fake data
       setSnapshot(null)
       setLoading(false)
       setStale(false)
@@ -138,8 +139,8 @@ export function useUsageActivity(relay: UsageActivityRelayLike | null | undefine
       return
     }
     if (authed === false) {
-      // 还没认证：保持空态但不算错误（等 authed 变化会重跑）。低危 27：不能永远转圈——
-      // 到点收口成可重试的 timeout；认证恢复后 effect 重跑，页面自动回到真实数据。
+      // Not authenticated yet: stay empty without erroring (reruns when authed flips). Low-risk 27: do not spin forever --
+      // resolve to retryable timeout at deadline; effect reruns automatically once auth recovers.
       setLoading(true)
       setReason(null)
       setError(null)
@@ -147,12 +148,12 @@ export function useUsageActivity(relay: UsageActivityRelayLike | null | undefine
         if (gen !== requestGenRef.current) return
         setLoading(false)
         setReason("timeout")
-        setError("等待 relay 认证超时；连接/登录恢复后会自动重试。")
+        setError(t("Timed out waiting for relay authentication; will retry automatically when the connection/login is restored."))
       }, USAGE_VIEWER_TIMEOUT_MS)
       return () => clearTimeout(authTimer)
     }
     if (capsHasUsage === false) {
-      // 旧 relay：握手 caps 明确没有 usage.activity.v1 → 空态 + 诚实原因
+      // Legacy relay: handshake caps explicitly lacks usage.activity.v1 → empty state + honest reason
       setSnapshot(null)
       setLoading(false)
       setStale(false)
@@ -171,8 +172,8 @@ export function useUsageActivity(relay: UsageActivityRelayLike | null | undefine
         loadTimer = null
       }
     }
-    // 低危 24：viewer 兜底超时由协议 8s 派生（9s），不再默默等 useRelay 里硬编码的 12s。
-    // 先让 relay 在 8s 截止时回 timeout/stale，多 1s 给该帧到达。
+    // Low-risk 24: derive viewer fallback timeout from 8s protocol (9s) instead of waiting for hardcoded 12s in useRelay.
+    // Let relay reply timeout/stale at 8s first, with 1s grace for frame arrival.
     loadTimer = setTimeout(() => {
       if (cancelled || settled || gen !== requestGenRef.current) return
       settled = true
@@ -180,7 +181,7 @@ export function useUsageActivity(relay: UsageActivityRelayLike | null | undefine
       setLoading(false)
       setStale(false)
       setReason("timeout")
-      setError(`读取超时（${Math.round(USAGE_VIEWER_TIMEOUT_MS / 1000)} 秒）`)
+      setError(tpl`Read timed out (${Math.round(USAGE_VIEWER_TIMEOUT_MS / 1000)} seconds)`)
     }, USAGE_VIEWER_TIMEOUT_MS)
     Promise.resolve()
       .then(() => getUsage(target, { force }))
@@ -193,18 +194,18 @@ export function useUsageActivity(relay: UsageActivityRelayLike | null | undefine
           setSnapshot(null)
           setLoading(false)
           setStale(false)
-          // 响应形状都不对：不是「还没有活动」，给独立失败原因 + 可重试
+          // Bad response shape: distinct failure reason + retryable rather than "no activity yet"
           setReason("invalid")
-          setError("响应格式不正确（usage_snapshot 帧不完整）")
+          setError(t("Incorrect response format (usage_snapshot frame is incomplete)"))
           return
         }
         if (!usageFrameDeviceMatches(frame, target)) {
-          // 低危 22：relay 回了别的设备 → 宁可空态报错，也不把另一台设备的数字当作本机展示
+          // Low-risk 22: relay returned another device → show empty error rather than another device numbers
           setSnapshot(null)
           setLoading(false)
           setStale(false)
           setReason("invalid")
-          setError("响应设备与请求设备不一致（relay 可能回错了设备）")
+          setError(t("Response device does not match requested device (relay may have returned the wrong device)"))
           return
         }
         setStale(frame.stale === true)
@@ -220,7 +221,7 @@ export function useUsageActivity(relay: UsageActivityRelayLike | null | undefine
           setSnapshot(null)
           setLoading(false)
           setStale(false)
-          // 校验失败 ≠ 没数据：独立原因、错误摘要（含第一条原因），页面给重试入口
+          // Validation failure != no data: distinct reason + summary (with first cause), page offers retry
           setReason("invalid")
           setError(usageErrorSummaryOf(checked.errors))
           return
@@ -228,7 +229,7 @@ export function useUsageActivity(relay: UsageActivityRelayLike | null | undefine
         setSnapshot(checked.snapshot)
         setLoading(false)
         setReason(null)
-        // 日级隔离降级（个别坏天被丢）不阻塞展示，但把摘要留在 error 里供诊断
+        // Per-day quarantine degradation (few bad days dropped) does not block display; keep summary in error for diagnostics
         setError(checked.droppedDays > 0 ? usageErrorSummaryOf(checked.warnings, checked.droppedDays) : null)
         setUpdatedAt(typeof frame.receivedAt === "number" ? frame.receivedAt : checked.snapshot.generatedAt)
       })

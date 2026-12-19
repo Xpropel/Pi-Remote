@@ -1,40 +1,40 @@
 /**
- * 对话流的吸底（PLAN 4.3；design §5 流式一行「贴底跟随，上滑停止跟随并出现回到底部钮」、§4.7 减少动效）。
+ * Auto-stick to bottom for the transcript stream (PLAN 4.3; design §5 streaming "stick to bottom, detach on scroll up and show jump-to-bottom", §4.7 reduced motion).
  *
- * 直接用依赖里已有的 use-stick-to-bottom（ui/package.json 本来就有，旧界面 components/ui/chat-container.tsx 也在用），
- * 但不用它的 <StickToBottom> 组件：滚动容器是现成的——桌面是 kit ChatColumn 的 [data-cw-scroller]，手机是 PiPhonePage 唯一的
- * [data-pi-scroller]（对话页只留一个滚动容器，overscroll-behavior 已是 contain）。所以只把库的 scrollRef / contentRef 接到这两个元素上：
- *   - 内容变高（流式长字、新消息）时，在底部就跟着贴底；用户上滑（滚轮、触摸、键盘、拖选文字）就松开，不再强拉；
- *   - 用户自己滚回底部附近（70px 内）又重新贴住；scrollToBottom() =「回到底部」钮。
- * 减少动效（usePiMotion().scrollBehavior === "auto"）：库自己的弹簧动画也关掉（initial / resize / 回到底部都用 "instant"）。
+ * Uses existing use-stick-to-bottom dependency (already in ui/package.json and components/ui/chat-container.tsx),
+ * without its <StickToBottom> component: scroll containers already exist -- desktop kit ChatColumn [data-cw-scroller], phone PiPhonePage sole
+ * [data-pi-scroller] (single scroll container with overscroll-behavior: contain). Wire library scrollRef / contentRef directly to them:
+ *   - When content grows (streaming text, new message), stay pinned if at bottom; detach if user scrolls up (wheel, touch, keyboard, drag-select);
+ *   - Re-attach when user scrolls back near bottom (within 70px); scrollToBottom() = "Scroll to bottom" button.
+ * Reduced motion (usePiMotion().scrollBehavior === "auto"): disable spring animation too (initial / resize / scrollToBottom all use "instant").
  *
- * P6.3（design §4.2 规则 2，清单 C9；c 线单项许可，只加这一条）：手机键盘弹出时滚动容器变矮、内容不变，库不管（它只看内容盒）。
- * 弹出前离底部 ≤ 80 就继续贴底（键盘开着期间容器再变矮——键盘动画的后几帧、composer 长成两层——也跟着贴，用户上滑就停）；
- * 否则不动 scrollTop，正在读的位置不跳。键盘状态取 PiRoot 的视口帧（usePiFrame().keyboardOpen）。
+ * P6.3 (design §4.2 rule 2, checklist C9; single-item lane c allowance): on phone keyboard open, container shrinks while content is unchanged, which the library ignores (it watches content box only).
+ * If within <= 80px of bottom before open, keep sticking (including follow-up shrinks from keyboard animation frames and 2-tier composer growth; stop on user scroll up);
+ * otherwise leave scrollTop untouched so reading position does not jump. Keyboard state comes from PiRoot viewport frame (usePiFrame().keyboardOpen).
  */
 import { useCallback, useLayoutEffect, useRef } from "react"
 import { useStickToBottom } from "use-stick-to-bottom"
 import { usePiFrame } from "@/pi/headless"
 import { usePiMotion } from "./useReducedMotion"
 
-/** 键盘弹出前离底部多近算"停在底部"（design §4.2 规则 2） */
+/** Distance from bottom before keyboard opens that counts as "at bottom" (design §4.2 rule 2) */
 export const PI_KEYBOARD_STICK_PX = 80
 
 export interface PiStickToBottom {
-  /** 接上滚动容器和它的内容盒（ResizeObserver 看内容盒的高度）；传 null 解开 */
+  /** Attach scroll container and its content box (ResizeObserver watches content height); pass null to detach */
   attach: (scroller: HTMLElement | null, content: HTMLElement | null) => void
-  /** 在底部（含 70px 以内的"接近底部"） */
+  /** At bottom (including within 70px "near bottom" threshold) */
   atBottom: boolean
-  /** 回到底部并重新贴住（正常动效 = 库的弹簧滚动，减少动效或 instant = 直接跳） */
+  /** Scroll to bottom and re-stick (normal motion = library spring scroll, reduced motion or instant = direct jump) */
   scrollToBottom: (instant?: boolean) => void
-  /** 松开贴底（初始滚动位置是一个数字、不是"bottom"时用） */
+  /** Detach auto-stick (used when initial scroll position is numeric rather than "bottom") */
   release: () => void
 }
 
 /**
- * 键盘贴底的记录：el = 滚动容器（attach(null) 时解开监听）；gap = 键盘收起时最后一次滚动（或接上 / 收起键盘）时离底部多远——
- * 只在滚动时记，不跟容器变矮更新：点输入框时 composer 先长成两层、流区先矮一截，这一截不算"离开底部"；
- * stick = 这次键盘开着期间要贴底；top = 上一次的 scrollTop（认用户上滑）
+ * Keyboard stick state: el = scroll container (detach listeners on attach(null)); gap = distance from bottom at last scroll while keyboard closed (or attach / close) --
+ * updated only on scroll, not container shrink (tapping input grows composer to two lines and shrinks stream first; that is not "leaving bottom");
+ * stick = keep sticking while keyboard stays open; top = previous scrollTop (detects user scroll up)
  */
 type KeyboardStick = { el: HTMLElement | null; open: boolean; gap: number; stick: boolean; top: number; off: (() => void) | null }
 
@@ -43,7 +43,7 @@ const gapOf = (el: HTMLElement) => el.scrollHeight - el.scrollTop - el.clientHei
 export function usePiStickToBottom(): PiStickToBottom {
   const { scrollBehavior } = usePiMotion()
   const instant = scrollBehavior === "auto"
-  // initial 总是 instant：第一次贴底不做动画（打开会话时直接在底部）；resize 不传 = 库默认的弹簧（平滑跟随）
+  // initial is always instant: no animation on first pin (open session directly at bottom); omitting resize uses library default spring (smooth follow)
   const { scrollRef, contentRef, scrollToBottom, stopScroll, isAtBottom } = useStickToBottom({
     initial: "instant",
     resize: instant ? "instant" : undefined,
@@ -62,14 +62,14 @@ export function usePiStickToBottom(): PiStickToBottom {
       if (!scroller) return
       k.gap = gapOf(scroller)
       k.top = scroller.scrollTop
-      // 键盘开着、要贴底时容器再变矮（键盘动画的后几帧、composer 长高）：接着贴
+      // Keyboard open and sticking when container shrinks further (late keyboard frames, composer growth): keep pinning
       const ro = new ResizeObserver(() => {
         if (!k.open || !k.stick) return
         scroller.scrollTop = scroller.scrollHeight
         k.top = scroller.scrollTop
       })
       ro.observe(scroller)
-      // 键盘收起时记下离底部多远；开着时用户往上滑就松开（不再跟着容器变矮去贴底）
+      // Record distance from bottom while keyboard is closed; release if user scrolls up while open (stop pinning on further shrinks)
       const onScroll = () => {
         if (!k.open) k.gap = gapOf(scroller)
         else if (k.stick && scroller.scrollTop < k.top - 1) k.stick = false
@@ -83,7 +83,7 @@ export function usePiStickToBottom(): PiStickToBottom {
     },
     [scrollRef, contentRef],
   )
-  // 键盘弹出（这次提交里 PiPhonePage 已经让出键盘高度，容器已经变矮、scrollTop 还没动）：按弹出前记下的离底距离决定贴不贴
+  // Keyboard opened (PiPhonePage already yielded keyboard height in this commit, container shrunk, scrollTop untouched): decide whether to stick from pre-open gap
   useLayoutEffect(() => {
     const k = kb.current
     const was = k.open

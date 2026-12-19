@@ -19,8 +19,8 @@ interface SidebarSelection {
 const SidebarSelectionContext = createContext<SidebarSelection | null>(null)
 
 /**
- * 行的选中态：显式 selected 优先；否则看外层 Sidebar 的 selectedId 是否等于 rowId。
- * 点击行时调 select()，把 Sidebar 的选中移过去（主区内容不随之切换）。
+ * Row selection state: explicit selected takes priority; otherwise checks whether the outer Sidebar's selectedId matches rowId.
+ * Clicking a row calls select() to move Sidebar selection (does not switch main pane content).
  */
 export function useSidebarSelection(rowId?: string, selected?: boolean) {
   const ctx = useContext(SidebarSelectionContext)
@@ -33,28 +33,28 @@ export function useSidebarSelection(rowId?: string, selected?: boolean) {
 
 export interface SidebarProps extends ComponentProps<"aside"> {
   /**
-   * agents：New Agent / Marketplace → 仓库分组 → More → Open Workspace（#1 #3 #5 #6 #7 #9 #11 #12 #15 #21 #28 #29）；
-   * projects：New Chat / Search / Automations / Customize → Projects 分区 → Chats 分区（#2 #23 #24）。
-   * 只影响默认顶行；列表内容由 children 组合。
+   * agents: New Agent / Marketplace -> repo groups -> More -> Open Workspace (#1 #3 #5 #6 #7 #9 #11 #12 #15 #21 #28 #29);
+   * projects: New Chat / Search / Automations / Customize -> Projects section -> Chats section (#2 #23 #24).
+   * Affects only the default header; list body is composed via children.
    */
   variant?: "agents" | "projects"
-  /** 顶行；不填 = SidebarHeader（agents → agents 形态，projects → empty 形态）；传 null 去掉 */
+  /** Top row; omit for SidebarHeader (agents -> agents variant, projects -> empty variant); pass null to hide */
   header?: ReactNode
-  /** 贴底的账户行（AccountFooter），不随列表滚动 */
+  /** Bottom-pinned account row (AccountFooter), does not scroll with the list */
   footer?: ReactNode
-  /** 受控选中行（AgentRow / SidebarNavRow 的 rowId） */
+  /** Controlled selected row (rowId of AgentRow / SidebarNavRow) */
   selectedId?: string
-  /** 初始选中行（帧态）；之后点击行会移动选中 */
+  /** Initial selected row (frame state); clicking rows later moves selection */
   defaultSelectedId?: string
   onSelectedIdChange?: (id: string) => void
-  /** 列表区额外 class */
+  /** Extra class for the list body */
   bodyClassName?: string
 }
 
 /**
- * 左列表外壳：宽 --cw-sidebar-w（含右缘 1px --cw-divider），底 --cw-sidebar-bg；
- * 列表区左右内边距 10 / 8（行框 253 宽，#1），超出时整体滚动、滚动条隐藏；底部账户行距底 10。
- * 紧跟导航行的第一个仓库组多 3px 上间距（#1 #3 #21：Marketplace → 组头 40，其余组 37）。
+ * Left sidebar shell: width --cw-sidebar-w (including 1px right --cw-divider), bg --cw-sidebar-bg;
+ * list body horizontal padding 10 / 8 (253px row box, #1), scrolls vertically with hidden scrollbar; bottom account row sits 10px from bottom.
+ * First repo group immediately after a nav row gets 3px extra top spacing (#1 #3 #21: Marketplace -> group header 40, other groups 37).
  */
 export function Sidebar({
   variant = "agents",
@@ -113,25 +113,25 @@ export function Sidebar({
 }
 
 export interface SidebarGroupProps extends Omit<ComponentProps<"div">, "title"> {
-  /** 组头文字（仓库名 / 分区名）；可省（#23 #24 的 Chats 分区头只有右侧图标） */
+  /** Group header label (repo / section name); optional (#23 #24 Chats section header has only trailing icons) */
   label?: ReactNode
-  /** 组头形态，见 SidebarGroupHeader */
+  /** Group header variant; see SidebarGroupHeader */
   variant?: SidebarGroupHeaderProps["variant"]
   icon?: SidebarGroupHeaderProps["icon"]
-  /** 组头右端动作（section 的 + / 筛选 / 新建文件夹）；repo 默认是 hover 才出现的 "+" */
+  /** Trailing actions in group header (section + / filter / new folder); repo defaults to hover-only "+" */
   actions?: ReactNode
-  /** 静态「组 hover」：组头显示 "+"（#1 #3 #21 指针停在本组的行上） */
+  /** Static group hover: shows "+" in group header (#1 #3 #21 pointer over a row in this group) */
   forcedHover?: boolean
-  /** 组头自身的强制态："hover" = 名后 ∨ + 右端 +（#7 指针停在组头上） */
+  /** Forced state for the group header itself: "hover" = chevron after name + trailing "+" (#7 pointer on group header) */
   headerForced?: SidebarGroupHeaderProps["forced"]
   onAdd?: () => void
-  /** 原样传给 SidebarGroupHeader 的 className（组头高度等；kit-requests pi a） */
+  /** className forwarded verbatim to SidebarGroupHeader (header height etc.; kit-requests pi a) */
   headerClassName?: string
 }
 
 /**
- * 一个仓库组 / 分区：组头 + 行。指针进入组（组头或任一行）时组头右端出现 "+"；
- * 组内行处于 hover（含 forced="hover"）时同样出现。
+ * A repo group / section: header + rows. Shows "+" at the trailing edge of the header when pointer enters the group (header or any row),
+ * or when a row inside is hovered (including forced="hover").
  */
 export function SidebarGroup({
   label,

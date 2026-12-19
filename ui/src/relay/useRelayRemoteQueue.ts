@@ -7,6 +7,7 @@ import { RelayError } from "./devices.ts"
 import { isRecord } from "./relayHelpers.ts"
 import { parseRemoteQueueItem, parseRemoteQueueState, type RemoteQueueState } from "./remoteQueue.ts"
 import type { TranscriptAction } from "./transcript.ts"
+import { t } from "../i18n/index.ts"
 
 export interface UseRelayRemoteQueueArgs {
   commands: { get: string; send: string; cancel: string }
@@ -32,11 +33,11 @@ export function useRelayRemoteQueue(args: UseRelayRemoteQueueArgs) {
   const queueFetchFullText = useCallback(
     async (id: string) => {
       const target = String(id || "").trim()
-      if (!target) throw new RelayError("bad_args", "待发消息 id 为空")
+      if (!target) throw new RelayError("bad_args", t("Pending message ID is empty"))
       const data = await runCommand(commands.get, { id: target, full: true })
       const item = isRecord(data) ? parseRemoteQueueItem(data.item) : null
-      if (!item) throw new RelayError("internal", "全文拉取回包不完整")
-      if (item.truncated) throw new RelayError("payload_too_large", "回包仍是截断文本，未能取得全文")
+      if (!item) throw new RelayError("internal", t("Full-text fetch response is incomplete"))
+      if (item.truncated) throw new RelayError("payload_too_large", t("Response is still truncated; unable to retrieve the full text"))
       return { text: item.text, textHash: item.textHash }
     },
     [commands.get, runCommand],
@@ -45,7 +46,7 @@ export function useRelayRemoteQueue(args: UseRelayRemoteQueueArgs) {
   const queueSendNow = useCallback(
     async (id: string, interrupt = true) => {
       const target = String(id || "").trim()
-      if (!target) throw new RelayError("bad_args", "待发消息 id 为空")
+      if (!target) throw new RelayError("bad_args", t("Pending message ID is empty"))
       return runCommand(commands.send, { id: target, interrupt })
     },
     [commands.send, runCommand],
@@ -54,7 +55,7 @@ export function useRelayRemoteQueue(args: UseRelayRemoteQueueArgs) {
   const queueCancel = useCallback(
     async (id: string) => {
       const target = String(id || "").trim()
-      if (!target) throw new RelayError("bad_args", "待发消息 id 为空")
+      if (!target) throw new RelayError("bad_args", t("Pending message ID is empty"))
       const item = remoteQueueRef.current.items.find((entry) => entry.id === target)
       const data = await runCommand(commands.cancel, { id: target })
       if (item?.cid) dispatch({ type: "queue-drop", cid: item.cid })

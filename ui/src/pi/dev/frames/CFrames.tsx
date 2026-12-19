@@ -21,36 +21,37 @@ import {
 import type { CVariant } from "@/components/pi/composer/styles"
 
 /**
- * c 区屏幕的外框（只排版，不含 c 区自己的部件）：桌面 = 左栏 + 顶栏 + 正文 + dock；手机 = 对话页。
- * 背景里的对话流用 b 区导出的 PiTranscript + CONVO_DONE（r-s1 最后一个回合，design §6.4）。
+ * Frame wrapper for Section C screens (layout only, excluding Section C's own widgets):
+ * desktop = sidebar + top bar + body + dock; phone = chat page.
+ * Background transcript reuses PiTranscript + CONVO_DONE exported from Section B (last turn of r-s1, design §6.4).
  */
 
-/** 当前会话 r-s1 的标题与设备（shared mock 里查） */
+/** Title and device for the active session r-s1 (looked up from shared mock) */
 export function sessionHead(roomId: string): { title: string; platform?: string; device?: string } {
   const s = mockSession(roomId)
   const d = mockDevice(s?.deviceId)
   return { title: s?.title ?? roomId, platform: d?.platform, device: d?.name }
 }
 
-/** 背景里的对话流：r-s1 已完成的回合，贴底 */
+/** Background conversation stream: completed turn of r-s1, pinned to bottom */
 export function CTranscript({ variant }: { variant: CVariant }) {
   return <PiTranscript items={CONVO_DONE} variant={variant} now={NOW} />
 }
 
 export interface CDesktopProps {
-  /** 当前会话：左栏选中、顶栏标题；不传 = 没有选中会话（新建会话页） */
+  /** Active session: selected in sidebar, shown in top bar; omitted = no session selected (new session page) */
   roomId?: string
   children?: ReactNode
   dock?: ReactNode
   overlay?: ReactNode
   notice?: ReactNode
-  /** 不画顶栏（新建会话、设置页自己排） */
+  /** Hide top bar (new session and settings render their own) */
   noTopBar?: boolean
   navSelected?: "new" | "search" | null
   footerPressed?: "options" | "settings"
 }
 
-/** 1440：左栏（全部设备、需要处理组）+ 顶栏（标题 + 设备图标）+ 正文 + dock */
+/** 1440: sidebar (all devices, attention group) + top bar (title + device icon) + body + dock */
 export function CDesktop({ roomId, children, dock, overlay, notice, noTopBar, navSelected, footerPressed }: CDesktopProps) {
   const head = roomId ? sessionHead(roomId) : null
   return (
@@ -84,11 +85,11 @@ export interface CPhoneChatProps {
   dock?: ReactNode
   sheet?: ReactNode
   keyboardOpen?: boolean
-  /** 默认贴底 */
+  /** Defaults to pinned to bottom */
   scrollTop?: number | "bottom"
 }
 
-/** 390 对话页：‹ 返回（带其他会话的注意力计数）+ 标题 + 设备图标 + …；流贴底；dock 左右 16 */
+/** 390 chat page: ‹ Back (with attention count from other sessions) + title + device icon + …; stream pinned to bottom; dock with 16px horizontal padding */
 export function CPhoneChat({ roomId, children, dock, sheet, keyboardOpen, scrollTop = "bottom" }: CPhoneChatProps) {
   const head = sessionHead(roomId)
   return (

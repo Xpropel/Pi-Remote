@@ -41,6 +41,7 @@
 /* Byte helpers                                                        */
 /* ------------------------------------------------------------------ */
 
+import { t } from "../i18n/index.ts"
 const textEncoder = new TextEncoder()
 
 export function textEncode(text: string): Uint8Array {
@@ -307,7 +308,7 @@ export function setViewerIdentityTransport(transport: ViewerIdentityTransport | 
 }
 
 function requireTransport(): ViewerIdentityTransport {
-  if (!installedTransport) throw new Error("身份通道尚未连接：请先连接中转服务，再进行身份登记或名册操作")
+  if (!installedTransport) throw new Error(t("Identity channel is not connected: connect to the relay service before registering an identity or managing the roster"))
   return installedTransport
 }
 
@@ -575,7 +576,7 @@ export class ViewerIdentityCore {
   async enable(transport: ViewerIdentityTransport): Promise<ViewerIdentityState> {
     await this.ensureKeys()
     const info = this.registrationInfo()
-    if (!info) throw new Error("身份密钥生成失败")
+    if (!info) throw new Error(t("Failed to generate identity key"))
     const frame: Record<string, unknown> = {
       type: "viewer_register",
       viewerId: info.viewerId,
@@ -862,8 +863,8 @@ export class ViewerIdentityCore {
 
   /** Persist an ACK for an account: key form + sealed raw copy + fingerprint. */
   async storeAck(accountId: string, ackRaw: Uint8Array): Promise<string> {
-    if (ackRaw.length !== CONTENT_KEY_BYTES) throw new Error("内容钥长度不对（应为 32 字节）")
-    if (!this.identity) throw new Error("尚未生成观看端身份，无法存放内容钥")
+    if (ackRaw.length !== CONTENT_KEY_BYTES) throw new Error(t("Invalid content key length (expected 32 bytes)"))
+    if (!this.identity) throw new Error(t("Viewer identity has not been generated; cannot store content key"))
     const { subtle } = this.platform
     const key = await subtle.importKey("raw", ackRaw as BufferSource, { name: "AES-GCM" }, false, ["encrypt", "decrypt"])
     const fp = await ackFingerprintOf(ackRaw, subtle)
@@ -904,8 +905,8 @@ export class ViewerIdentityCore {
     ackRaw: Uint8Array,
     opts?: { purpose?: string | null; supersedes?: string | null },
   ): Promise<{ fp: string; action: AckInstallAction }> {
-    if (ackRaw.length !== CONTENT_KEY_BYTES) throw new Error("内容钥长度不对（应为 32 字节）")
-    if (!this.identity) throw new Error("尚未生成观看端身份，无法存放内容钥")
+    if (ackRaw.length !== CONTENT_KEY_BYTES) throw new Error(t("Invalid content key length (expected 32 bytes)"))
+    if (!this.identity) throw new Error(t("Viewer identity has not been generated; cannot store content key"))
     const { subtle } = this.platform
     const fp = await ackFingerprintOf(ackRaw, subtle)
     const existing = this.ackBook.byAccount[accountId]
@@ -1128,7 +1129,7 @@ export function createViewerIdentityCore(platform: IdentityPlatform): Promise<Vi
 
 async function requireCore(): Promise<ViewerIdentityCore> {
   const core = await getDefaultViewerIdentityCore()
-  if (!core) throw new Error("当前浏览器不支持观看端身份（缺少 WebCrypto 或 IndexedDB）")
+  if (!core) throw new Error(t("This browser does not support viewer identities (WebCrypto or IndexedDB is unavailable)"))
   return core
 }
 

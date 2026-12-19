@@ -1,10 +1,11 @@
-/** 上下文条的展示口径。不依赖 React，测试可直接引用。
- * pi 的 contextUsage.percent 是百分点（100 = 满），不是 0~1 的比例。
- * 1561 token、100 万窗口时它是 0.1561，表示 0.16%。再乘 100 会显示成 15.6%。
- * 有 tokens 和 contextWindow 时以两者相除为准。窗口缺失或过小时不报百分比。
+/** Context meter display rules. No React dependency; safe to import directly in tests.
+ * pi's contextUsage.percent is in percentage points (100 = full), not a 0..1 ratio.
+ * For 1561 tokens / 1M window it is 0.1561 (= 0.16%); multiplying by 100 again would show 15.6%.
+ * Prefer tokens / contextWindow when both exist; omit percentages when window is missing or implausibly small.
  */
 
-/** 小于这个值的 contextWindow 不当成真实容量（常见误配远小于 8k）。 */
+/** contextWindow values below this are not treated as real capacity (common misconfigs are well under 8k). */
+import { t, tpl, getLanguage } from "../i18n/index.ts"
 export const MIN_CONTEXT_WINDOW = 8192
 
 export type ContextUsageLike = {
@@ -14,16 +15,15 @@ export type ContextUsageLike = {
 }
 
 export type ContextReadout = {
-  /** none：没有用量；untrusted：窗口缺失或过小；ok：窗口可信，percent 按原口径 */
+  /** none: no usage; untrusted: window missing or too small; ok: trusted window, percent follows readout rules */
   state: "none" | "untrusted" | "ok"
-  /** 0~1 的占用比例，给进度条用。超过 1 表示已经超出窗口。不可信时为 null。 */
+  /** Occupancy ratio 0..1 for progress bars (>1 means over window); null when untrusted. */
   percent: number | null
-  /** 短文案。没有用量时是空串。 */
+  /** Short copy; empty when there is no usage. */
   label: string
-  /** label 的结构化拆分（R4-3②）：恒有 label === before + (percent ?? "") + after。
-   * 只有 ok 且有可信比例时 percent 非 null（即 percentText 的原文），呈现层据此
-   * 把百分比数字段单独以 700 渲染（DESIGN-V3 字重口径：700 只许关键数字）；
-   * 其余状态 percent 为 null、before 即整串 label，呈现与拆分前逐字一致。 */
+  /** Structured split of label (R4-3): invariant label === before + (percent ?? "") + after.
+   * Non-null only for ok with a trusted ratio (raw percentText), allowing the UI to render
+   * the key percentage at weight 700 (DESIGN-V3 typography rule); otherwise percent is null and before holds full label. */
   labelParts: { before: string; percent: string | null; after: string }
   title: string
 }
@@ -41,7 +41,7 @@ export function formatCount(value: number): string {
     const text = n >= 10 ? n.toFixed(0) : n.toFixed(1).replace(/\.0$/, "")
     return `${sign}${text}k`
   }
-  return value.toLocaleString("zh-CN")
+  return value.toLocaleString(getLanguage())
 }
 
 function finite(value: unknown): value is number {
@@ -55,40 +55,40 @@ function percentText(fraction: number): string {
   return `${text}%`
 }
 
-/** 窗口缺失或小于 8192 时不可信。可信时占用 = tokens / contextWindow；只有 pi 的百分点时再除以 100。 */
+/** Untrusted when window is missing or < 8192. Otherwise usage = tokens / contextWindow, or pi percentPoints / 100. */
 export function contextReadout(ctx: ContextUsageLike | null | undefined): ContextReadout {
   const tokens = finite(ctx?.tokens) ? ctx.tokens : null
   const window = finite(ctx?.contextWindow) ? ctx.contextWindow : null
   const percentPoints = finite(ctx?.percent) ? ctx.percent : null
   if (tokens == null && window == null && percentPoints == null) {
-    return { state: "none", percent: null, label: "", labelParts: { before: "", percent: null, after: "" }, title: "还没有上下文占用" }
+    return { state: "none", percent: null, label: "", labelParts: { before: "", percent: null, after: "" }, title: t("No context usage yet") }
   }
   if (window == null || window < MIN_CONTEXT_WINDOW) {
-    const label = tokens == null ? "窗口未知" : `上下文 ${tokens.toLocaleString("zh-CN")} · 窗口未知`
-    const title = tokens == null ? "窗口未知" : `${tokens.toLocaleString("zh-CN")} tokens · 窗口未知`
+    const label = tokens == null ? t("Window unknown") : tpl`Context ${tokens.toLocaleString(getLanguage())} · window unknown`
+    const title = tokens == null ? t("Window unknown") : tpl`${tokens.toLocaleString(getLanguage())} tokens · window unknown`
     return { state: "untrusted", percent: null, label, labelParts: { before: label, percent: null, after: "" }, title }
   }
   const fraction = tokens != null ? tokens / window : percentPoints != null ? percentPoints / 100 : null
   if (fraction == null) {
-    const shown = `窗口 ${window.toLocaleString("zh-CN")}`
+    const shown = tpl`Window ${window.toLocaleString(getLanguage())}`
     return { state: "ok", percent: null, label: shown, labelParts: { before: shown, percent: null, after: "" }, title: shown }
   }
   const shown = percentText(fraction)
   const ratio = tokens != null
-    ? `${tokens.toLocaleString("zh-CN")} / ${window.toLocaleString("zh-CN")}`
-    : `窗口 ${window.toLocaleString("zh-CN")}`
-  return { state: "ok", percent: fraction, label: `上下文 ${shown}`, labelParts: { before: "上下文 ", percent: shown, after: "" }, title: `上下文 ${shown} · ${ratio}` }
+    ? `${tokens.toLocaleString(getLanguage())} / ${window.toLocaleString(getLanguage())}`
+    : tpl`Window ${window.toLocaleString(getLanguage())}`
+  return { state: "ok", percent: fraction, label: tpl`Context ${shown}`, labelParts: { before: t("Context "), percent: shown, after: "" }, title: tpl`Context ${shown} · ${ratio}` }
 }
 
 export type ContextRingSpec = {
-  /** 钳到 0~1 的占用比例：超 100% 满格（真实百分比仍由 readout 的 label 文案保留）。 */
+  /** Ratio clamped to 0..1: >100% fills the ring (true percentage stays in readout label). */
   fraction: number
   tone: "ok" | "warn" | "bad"
 }
 
-/** 状态行圆环的呈现决策（R3-6）：没有可信比例时返回 null——readout 为 none /
- * untrusted、或窗口可信但无用量（percent 为 null）时状态行只呈诚实文本，
- * 不上环、不编造百分比。有比例时色调阈值：≥70% 警告、≥90% 危险。 */
+/** Ring presentation decision for the status row (R3-6): returns null when no trusted ratio exists
+ * (none / untrusted / trusted window with no usage), so the status row shows honest text without inventing a ring.
+ * Tone thresholds: >=70% warn, >=90% bad. */
 export function contextRingOf(percent: number | null | undefined): ContextRingSpec | null {
   if (typeof percent !== "number" || !Number.isFinite(percent)) return null
   const fraction = Math.max(0, Math.min(1, percent))

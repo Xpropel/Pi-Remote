@@ -1,6 +1,6 @@
 /**
- * 设置 › 模型与会话 · 页面级样式（只消费 tokens.css 的 --st-*）。
- * 供应商卡里，模型行、「另有 N 个」与「添加模型」缩进到供应商名之下，层级一眼可见。
+ * Settings > Models & Sessions page styles (consumes only --st-* from tokens.css).
+ * Inside provider cards, model rows, "N more", and "Add model" indent under the provider name to clarify hierarchy.
  */
 
 .settings-root .settings-card:has([data-settings-provider]) > .settings-row:not(.settings-row--action):not(.settings-model-provider-row) {

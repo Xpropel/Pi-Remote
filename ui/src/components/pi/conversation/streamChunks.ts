@@ -1,23 +1,23 @@
 import { marked } from "marked"
 
 /**
- * 流式正文的“稳定前缀”再切成若干可独立 memo 的块（UI·perf 中-5）。
+ * Split the "stable prefix" of streaming markdown into independently memoizable blocks (UI·perf med-5).
  *
- * 背景：`streaming-markdown-core.splitStreamingMarkdown` 给出一段稳定前缀（到最后一个不在围栏里的空行），
- * 流式推进时这段前缀每跨过一个空行边界就会变长。整段前缀交给一个 `MarkdownBlock` 的话，每次变长
- * 都要把前面已经稳定的段落重新走一遍 react-markdown（remark parse → hast → React 元素），越到尾越贵。
+ * Background: `streaming-markdown-core.splitStreamingMarkdown` returns a stable prefix (up to the last blank line outside fences),
+ * which grows each time streaming crosses a blank-line boundary. Passing the whole prefix to one `MarkdownBlock` forces every
+ * previously stable paragraph through react-markdown (remark parse -> hast -> React elements) again, getting slower near the end.
  *
- * 切块口径 = marked 的**顶层 token** 边界：列表、引用、围栏代码、表格在 token 里本来就是整块，
- * 所以不会把列表切成两半（编号从 1 重来）、也不会切进围栏。前缀增长只会**追加新 token**，
- * 已有 token 的 raw 一字不变 → 每块内容的字符串引用稳定 → `MarkdownBlock` 的 memo 命中，只解析新增段。
+ * Chunk boundary = marked's **top-level token** boundaries: lists, blockquotes, fenced code, and tables are already whole tokens,
+ * so lists never split in half (restarting numbering at 1) and fences are never split inside. Prefix growth only **appends new tokens**;
+ * existing tokens keep identical raw text -> stable string references per chunk -> `MarkdownBlock` memo hits, parsing only new segments.
  *
- * 纯函数（不碰 React），node --test 直接加载。
+ * Pure function (no React); loaded directly by node --test.
  */
 export function stableChunksOf(prefix: string): string[] {
   if (!prefix) return []
   const chunks: string[] = []
   for (const token of marked.lexer(prefix)) {
-    // space token 只是块与块之间的空行：块内容离开它照样渲染，丢掉可以少一层组件
+    // space tokens are just blank lines between blocks: blocks render identically without them, saving a component layer
     if (token.type === "space") continue
     if (token.raw) chunks.push(token.raw)
   }
@@ -26,11 +26,11 @@ export function stableChunksOf(prefix: string): string[] {
 
 const FENCE_OPEN = /^ {0,3}(`{3,}|~{3,})/
 const FENCE_CLOSE = /^ {0,3}(`{3,}|~{3,})[ \t]*$/
-/** 行内标记不跨这些行：列表项、标题、表格行各自另起一块（引用的续行仍是同一段，不算） */
+/** Inline markers do not cross these lines: list items, headings, and table rows start separately (blockquote continuations stay in the same paragraph) */
 const BLOCK_START = /^ {0,3}(?:[-+*][ \t]|\d{1,9}[.)][ \t]|#{1,6}(?:[ \t]|$)|\|)/
 
 /**
- * 最后一段的起点；结尾停在没闭合的围栏里、或最后一段是缩进代码时返回 -1（那里的反引号是代码，不补）。
+ * Start of the last paragraph; returns -1 if ending inside an unclosed fence or if the last paragraph is indented code (backticks there are code, not closed).
  */
 function lastParagraphStart(text: string): number {
   let fence: { char: string; length: number } | null = null
@@ -38,7 +38,7 @@ function lastParagraphStart(text: string): number {
   let afterBlank = true
   let offset = 0
   const lines = text.split("\n")
-  // 结尾的单个换行只是最后一行收了尾，不是空行
+  // A single trailing newline merely ends the last line, not a blank line
   if (lines.length > 1 && lines[lines.length - 1] === "") lines.pop()
   for (const raw of lines) {
     const line = raw.replace(/\r$/, "")
@@ -72,21 +72,21 @@ function lastParagraphStart(text: string): number {
   return fence ? -1 : Math.min(start, text.length)
 }
 
-/** 最后一段里开着的行内标记（由外到内）。code / url 里面的字都按字面，不再认别的标记 */
+/** Open inline markers in the last paragraph (outer to inner). Text inside code / url is literal and ignores other markers */
 type OpenMark =
   | { kind: "code"; at: number; len: number }
   | { kind: "strong" | "strike"; at: number; len: number }
-  /** [ 之后、] 之前：链接文字写到一半 */
+  /** After [ and before ]: link text half-written */
   | { kind: "bracket"; at: number }
-  /** 正好停在 ]：( 还没到 */
+  /** Stopped right at ]: ( has not arrived yet */
   | { kind: "label"; at: number }
-  /** ]( 之后、) 之前：网址写到一半；quote = 写到一半的标题的引号 */
+  /** After ]( and before ): URL half-written; quote = opening quote of half-written title */
   | { kind: "url"; depth: number; quote: string }
 
-/** 列表项只写到任务清单的 [、[ ]、[x]（勾选框，不是链接），后面还没有字 */
+/** List item only has task-list syntax [, [ ], or [x] (checkbox, not a link), with no text after yet */
 const TASK_ONLY = /^( {0,3}(?:[-+*]|\d{1,9}[.)]))[ \t]+\[[ xX]?\]?$/
 
-/** 开了还没有字的标记去掉（连同它前面的空白）；有字的补上闭合 */
+/** Strip markers opened with no text yet (along with preceding whitespace); close markers that have text */
 function closeMark(body: string, mark: OpenMark): string {
   const drop = (at: number) => body.slice(0, at).replace(/\s+$/, "")
   switch (mark.kind) {
@@ -104,13 +104,13 @@ function closeMark(body: string, mark: OpenMark): string {
 }
 
 /**
- * 被截断的 Markdown 结尾（流式中的活动尾部；停止生成 / 出错 / 达到长度上限的回复）：最后一段里没闭合的行内标记补上闭合，
- * 不露出孤立的标记字符；后面的字到了、闭合了，就按原文。标记开了、后面还没有字的，去掉标记。
- *  - 行内代码 `、加粗 **、删除线 ~~：补同样多的闭合字符；
- *  - 链接：网址写到一半（[文字](http…）补 )（标题写到一半先补引号）；链接文字写到一半（[文字）或正好停在 ]，按链接补成 [文字]()，
- *    文字先按链接画、不露出 [ ]（网址不完整时 MdLink 只画字）；列表项开头只写到 [ ] / [x] 的是任务清单，先不画、不当链接；
- *  - 结尾停在一串还看不出开还是关的标记字符上（** 的第一个 *、`` 的第一个 `、行尾的 \）：先不画这串，字到了再说。
- * 只看最后一段（行内标记不跨段）；结尾停在没闭合的围栏里交给围栏处理，原样返回。
+ * Truncated Markdown ending (active streaming tail; stopped / errored / length-limited reply): close unclosed inline markers in the last paragraph
+ * so no stray marker chars flash; once following text arrives and closes them, render as-is. Markers with no following text are stripped.
+ *  - Inline code `, bold **, strikethrough ~~: append matching closing chars;
+ *  - Link: half-written URL ([text](http...) closes with ) (and closes half-written title quote first); half-written link text ([text) or ending at ] closes as [text](),
+ *    rendering text as link without flashing [ ] (MdLink renders text only when URL is incomplete); leading list task-list [ ] / [x] is suppressed instead of treated as a link;
+ *  - Ending on a run of ambiguous marker chars (first * of **, first ` of ``, trailing \): hold back the run until more text arrives.
+ * Inspects only the last paragraph (inline markers don't cross paragraphs); endings inside unclosed fences are left to fence handling verbatim.
  */
 export function closeOpenInline(text: string): string {
   const start = lastParagraphStart(text)
@@ -118,10 +118,10 @@ export function closeOpenInline(text: string): string {
   const seg = text.slice(start)
   const trailing = /\s*$/.exec(seg)?.[0] ?? ""
   const body = seg.slice(0, seg.length - trailing.length).replace(/(?:[*~`]+|\\)$/, "")
-  // 先不画勾选框的标记（不然先露出 "[x]" 再变成勾选框），只留列表标记（剩下的 "-" 由 holdBackMarkerLine 先不画）
+  // Suppress checkbox marker first (avoids flashing "[x]" before becoming a checkbox), keeping only the list marker (remaining "-" is held back by holdBackMarkerLine)
   const task = TASK_ONLY.exec(body)
   if (task) return text.slice(0, start) + task[1] + trailing
-  // 什么都没截掉：结尾的 ] 后面确实还没有字，可能是链接文字收口、等 (
+  // Nothing trimmed: trailing ] genuinely has no text after yet, possibly finishing link text while waiting for (
   const atEnd = body.length === seg.length
   const stack: OpenMark[] = []
   const lastIndexOf = (kind: OpenMark["kind"]) => stack.findLastIndex((m) => m.kind === kind)
@@ -168,7 +168,7 @@ export function closeOpenInline(text: string): string {
       const b = lastIndexOf("bracket")
       if (b >= 0) {
         const at = (stack[b] as { at: number }).at
-        // 链接文字里开着没配上的强调不跨出去（CommonMark），一起收掉
+        // Unmatched emphasis opened inside link text cannot cross outside (CommonMark); close it together
         stack.length = b
         if (body[i + 1] === "(") {
           stack.push({ kind: "url", depth: 1, quote: "" })
@@ -187,7 +187,7 @@ export function closeOpenInline(text: string): string {
       const kind = ch === "*" ? "strong" : "strike"
       if (ch === "*" ? len >= 2 : len === 2) {
         const k = lastIndexOf(kind)
-        // CommonMark 的 left / right-flanking 简化：开 = 后面紧跟非空白（或正好停在结尾），关 = 前面紧跟非空白；关的时候它里面没配上的一起收
+        // Simplified CommonMark left / right-flanking: open = immediately followed by non-whitespace (or end of string), close = immediately preceded by non-whitespace; closing also closes unmatched inner markers
         if (k >= 0) {
           if (!/\s/.test(body[i - 1])) stack.length = k
         } else if (j >= body.length || !/\s/.test(body[j])) stack.push({ kind, at: i, len: Math.min(len, 3) })
@@ -198,7 +198,7 @@ export function closeOpenInline(text: string): string {
     i++
   }
   if (!stack.length && body.length + trailing.length === seg.length) return text
-  // 闭合字符紧贴着字（前面是空白的 ** 不算闭合）
+  // Closing chars must hug text (** preceded by whitespace is not a close)
   let out = body.replace(/\s+$/, "")
   for (let k = stack.length - 1; k >= 0; k--) out = closeMark(out, stack[k])
   return text.slice(0, start) + out + trailing
@@ -207,7 +207,7 @@ export function closeOpenInline(text: string): string {
 const TABLE_LINE = /^ {0,3}\|/
 const DELIM_CELL = /^:?-+:?$/
 
-/** 表格行切成格：去掉首尾的 |，\| 是格里的字 */
+/** Split a table row into cells: strip outer |; \| is literal inside a cell */
 function tableCells(line: string): string[] {
   let s = line.trim()
   if (s.startsWith("|")) s = s.slice(1)
@@ -215,7 +215,7 @@ function tableCells(line: string): string[] {
   return s.split(/(?<!\\)\|/).map((c) => c.trim())
 }
 
-/** 完整的分隔行：格数随表头，已经写了的对齐（:--- / ---: / :---:）照留 */
+/** Complete separator row: column count matches header; preserve any alignment colons already written (:--- / ---: / :---:) */
 function delimiterRow(count: number, typed: readonly string[]): string {
   const cells = Array.from({ length: count }, (_, k) => {
     const c = typed[k] ?? ""
@@ -224,7 +224,7 @@ function delimiterRow(count: number, typed: readonly string[]): string {
   return `| ${cells.join(" | ")} |`
 }
 
-/** 这几行读完时是否停在没闭合的围栏里 */
+/** Whether these lines end inside an unclosed fence */
 function endsInFence(lines: readonly string[]): boolean {
   let fence: { char: string; length: number } | null = null
   for (const raw of lines) {
@@ -241,10 +241,10 @@ function endsInFence(lines: readonly string[]): boolean {
 }
 
 /**
- * 写到一半的表格（结尾那一块是表格行）补成能画成表格的样子：表头一出来就按表格画，不先露出一行「| a | b |」再跳成表格。
- *  - 分隔行还没到 / 只到一半：补成完整的分隔行（格数随表头，已写的对齐冒号照留）；第二行不像分隔行就不是表格，不动；
- *  - 最后一行还没有字（只敲了 |）：先不画这一行（空行比有字的行矮，字到了再长出来）。
- * 表头前得是空行、标题行或开头（段落续行里的 | 不动）；围栏里的不算。
+ * Finish a half-written table (when the trailing block is table rows) so it renders as a table as soon as the header appears instead of flashing "| a | b |".
+ *  - Separator row missing / half-written: complete it (column count matches header, preserving written alignment colons); if row 2 doesn't look like a separator, leave as-is;
+ *  - Last row has no text yet (only | typed): omit it for now (blank row is shorter than populated row; grows in once text arrives).
+ * Header must be preceded by a blank line, heading, or start of input (ignore | inside paragraph continuations); ignore fences.
  */
 export function closeOpenTable(text: string): string {
   const end = text.replace(/\s+$/, "").length
@@ -273,12 +273,12 @@ export function closeOpenTable(text: string): string {
   return out === text.slice(0, end) ? text : out + text.slice(end)
 }
 
-/** 结尾那行只有块标记、还没有字（"-"、"1."、"#"、">"、"|"、"---"…） */
+/** Last line has only block markers and no text yet ("-", "1.", "#", ">", "|", "---"...) */
 const MARKER_ONLY_LINE = /^ {0,3}(?:[-+*=_#>|]+|\d{1,9}[.)]?)[ \t]*$/
 
 /**
- * 结尾那行只敲了块标记：先不画这一行。不然 "-" 会先把上一行变成 setext 标题、"1." 先当段落里的字、"#" 先画成空标题，
- * 等后面的字到了再跳成列表 / 标题。只看还没收尾的最后一行（行尾有换行的照画）。
+ * Last line has only block markers typed: omit it for now. Otherwise "-" turns the previous line into a setext heading, "1." renders as paragraph text, and "#" renders as an empty heading,
+ * jumping to list / heading once text arrives. Only inspects an unterminated final line (lines ending in newline render normally).
  */
 function holdBackMarkerLine(text: string): string {
   const nl = text.lastIndexOf("\n")
@@ -287,9 +287,9 @@ function holdBackMarkerLine(text: string): string {
 }
 
 /**
- * 被截断的 Markdown 结尾补成稳定的样子（流式中的活动尾部；停在半路的回复 / 思考）：
- * 最后一段的行内标记补闭合（closeOpenInline）→ 只剩块标记的最后一行先不画（补闭合时去掉 [ ] 也可能剩下一个 "-"）
- * → 写到一半的表格补分隔行（closeOpenTable）。
+ * Stabilize a truncated Markdown ending (active streaming tail; halted reply / thinking):
+ * close open inline markers in the last paragraph (closeOpenInline) -> hold back a trailing marker-only line (stripping [ ] may also leave a lone "-")
+ * -> complete a half-written table separator (closeOpenTable).
  */
 export function closeOpenMarkdown(text: string): string {
   return closeOpenTable(holdBackMarkerLine(closeOpenInline(text)))

@@ -9,26 +9,26 @@ import { C_MODEL_LABEL } from "@/pi/dev/fixtures/gallery/c"
 import { PiRoot } from "@/components/pi/shared"
 
 /**
- * 下划线开发屏（不进画廊、不计入 32 屏 / 80 图，design §6.4 / §12.2）：PiLightbox 的版式（§2 D15）。
- * 背景 = b/conversation；用户卡里点了三张图里的第 2 张。
+ * Underscore dev screen (excluded from gallery, 32 screens / 80 shots, design §6.4 / §12.2): PiLightbox layout (§2 D15).
+ * Background = b/conversation; second of three images tapped in user card.
  */
 export const piScreen: PiScreenMeta = {
-  // 文件在下划线目录 _lightbox/ 里（不进画廊）：id 不能以 _ 开头（registry NAME_RE），路由 #/pi/lightbox
+  // Lives under underscore folder _lightbox/ (excluded from gallery): id must not start with _ (registry NAME_RE), route #/pi/lightbox
   id: "lightbox",
   area: "b",
-  title: "图片灯箱（开发屏）",
+  title: "Image lightbox (dev screen)",
   states: [
-    "单张图（不出「1 / 1」）",
-    "原图加载中（居中 Spinner）",
-    "取原图失败（居中「加载失败 · 重试」）",
-    "左右键 / 左右滑切换",
-    "Esc / 点背景 / 手机返回手势关闭",
+    "Single image (hides '1 / 1')",
+    "Loading original (centered Spinner)",
+    "Load failed (centered 'Failed to load · Retry')",
+    "Arrow keys / swipe to navigate",
+    "Esc / backdrop click / phone back gesture to close",
   ],
   notes:
-    "D15（v1.2 D-09）。全屏 var(--cw-pi-lightbox-bg, rgba(0,0,0,.85))；图片按可视区等比缩放（contain），四边 16、手机顶部让出安全区和 × 一行，不放大超过原尺寸；右上 × 白 20 图标、点击区 48×48、aria-label「关闭图片」；多图右下灰字「2 / 3」。版式推断。",
+    "D15 (v1.2 D-09). Fullscreen var(--cw-pi-lightbox-bg, rgba(0,0,0,.85)); image scales proportionally (contain) with 16px inset, phone clears safe area and top close row, never upscaled beyond natural dimensions; top-right white 20px close icon in 48×48 hit target, aria-label 'Close image'; multi-image counter '2 / 3' bottom-right. Layout inferred.",
 }
 
-/** 三张图：手机截图（竖）、桌面截图（横）、手机截图；原图像素尺寸限制放大 */
+/** Three images: portrait phone screenshot, landscape desktop screenshot, portrait phone screenshot; natural dimensions cap upscaling */
 const IMAGES: PiLightboxImage[] = [
   { data: "", mimeType: "image/png", bytes: 182_400, aspect: 390 / 844, width: 1170, height: 2532 },
   { data: "", mimeType: "image/png", bytes: 412_800, aspect: 16 / 10, width: 2880, height: 1800 },

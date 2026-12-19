@@ -1,11 +1,10 @@
-// Pi-Remote 设置页 v2 · 宿主消费接线守卫（纯 Node，无浏览器）。
-//
-// 设置页实现不改；本测试守住「宿主真的消费了本机偏好」：
-//   - PiApp / #/live 都挂 PiSettingsHost（产品与画廊同一棵树）；
-//   - 默认设备、通知四通道、快捷键、隐私 data 属性都有接线；
-//   - 隐私 CSS 覆盖桌面与移动壳的标题/摘要，并且 hover / 焦点可还原；
-//   - 16 个快捷键动作在宿主分发器里都有分支；
-//   - 不申请系统通知权限、不改真实数据。
+// Pi-Remote settings v2 · host consumption wiring guards (pure Node, no browser).
+// Ensures the host genuinely consumes local preferences:
+//   - PiApp and #/live both mount PiSettingsHost;
+//   - default device, 4 notification channels, shortcuts, and privacy data attributes are wired;
+//   - privacy CSS covers desktop and mobile titles/summaries and reveals on hover/focus;
+//   - all 16 shortcut actions have dispatcher branches;
+//   - never requests system notification permission proactively or modifies real data.
 import test from "node:test"
 import assert from "node:assert/strict"
 import fs from "node:fs"
@@ -45,51 +44,51 @@ const model = await import("../ui/src/pi/settings/model.ts")
 const hostLogic = await import("../ui/src/pi/model/settingsHost.ts")
 const shortcutsLogic = await import("../ui/src/pi/settings/pages/shortcutsLogic.ts")
 
-/* ------------------------------------------------------------------ 入口接线 */
+/* ------------------------------------------------------------------ entry wiring */
 
-test("产品入口 PiApp 挂 PiSettingsHost；旧的三个通知 hook 不再在这里各自接线", () => {
+test("product entry PiApp mounts PiSettingsHost without legacy notification hooks", () => {
   assert.match(code.piApp, /from "@\/pi\/hooks\/PiSettingsHost"/)
-  assert.match(code.piApp, /<PiSettingsHost\b[^>]*relay=\{relay\}[^>]*ui=\{ui\}[^>]*act=\{act\}/, "PiSettingsHost 必须拿到 relay / ui / act")
-  assert.match(code.piApp, /<CursorApp \{\.\.\.app\} \/>/, "界面树仍在 PiSettingsHost 内")
-  assert.doesNotMatch(code.piApp, /useCompletionBadge\(|useCompletionSound\(|usePageTitle\(/, "PiApp 不应再各自调用通知 hook")
-  assert.match(code.piApp, /import "@\/pi\/styles\/privacy\.css"/, "产品入口未加载隐私样式")
+  assert.match(code.piApp, /<PiSettingsHost\b[^>]*relay=\{relay\}[^>]*ui=\{ui\}[^>]*act=\{act\}/, "PiSettingsHost must receive relay / ui / act")
+  assert.match(code.piApp, /<CursorApp \{\.\.\.app\} \/>/, "UI tree remains inside PiSettingsHost")
+  assert.doesNotMatch(code.piApp, /useCompletionBadge\(|useCompletionSound\(|usePageTitle\(/, "PiApp must not wire notification hooks separately")
+  assert.match(code.piApp, /import "@\/pi\/styles\/privacy\.css"/, "product entry must load privacy styles")
 })
 
-test("开发画廊 #/live：舞台与设备模式都挂 PiSettingsHost；静态态关掉通知/快捷键副作用", () => {
+test("dev gallery #/live mounts PiSettingsHost on both stage and device branches with static side effects disabled", () => {
   assert.match(code.liveRoute, /from "@\/pi\/hooks\/PiSettingsHost"/)
   const hosts = code.liveRoute.match(/<PiSettingsHost\b[\s\S]*?>/g) ?? []
-  assert.equal(hosts.length, 2, "#/live 的舞台 / 设备两条分支都应挂 PiSettingsHost")
-  assert.match(code.liveRoute, /notifications=\{interactive\}/, "舞台静态态不应消费通知")
-  assert.match(code.liveRoute, /shortcuts=\{interactive\}/, "舞台静态态不应抢快捷键")
-  assert.match(code.liveRoute, /defaultDevice=\{interactive\}/, "舞台静态态不应改设备选择")
+  assert.equal(hosts.length, 2, "both #/live branches must mount PiSettingsHost")
+  assert.match(code.liveRoute, /notifications=\{interactive\}/, "static stage disables notifications")
+  assert.match(code.liveRoute, /shortcuts=\{interactive\}/, "static stage disables shortcuts")
+  assert.match(code.liveRoute, /defaultDevice=\{interactive\}/, "static stage disables default device selection")
   assert.match(code.liveRoute, /import "@\/pi\/styles\/privacy\.css"/)
 })
 
-test("画廊假 relay 的 selectDevice 是状态回写（默认设备自动选中在 e2e 里可见）", () => {
+test("gallery fake relay selectDevice updates state so default device selection is observable", () => {
   assert.match(code.liveRoute, /const \[devicePick, setDevicePick\] = useState<string \| null>\(null\)/)
   assert.match(code.liveRoute, /const selectDevice = useCallback\(\(id: string\) => \{\s*setDevicePick\(id\)/)
   assert.match(code.liveRoute, /selectedDeviceId = devicePick \?\? fake\.selectedDeviceId/)
   assert.match(code.liveRoute, /selectedDevice, selectDevice/)
 })
 
-/* ------------------------------------------------------------------ 默认设备 */
+/* ------------------------------------------------------------------ default device */
 
-test("默认设备接线：只在 authed 后跑，交给纯函数判断，并记录手动选择 / 已应用", () => {
+test("default device wiring runs only after auth via pure helper and tracks manual selection", () => {
   assert.match(code.host, /useDefaultDeviceSelection\(relay, prefs, defaultDevice\)/)
-  assert.match(code.host, /if \(!enabled \|\| !authed\) return/, "未连接成功不自动选设备")
+  assert.match(code.host, /if \(!enabled \|\| !authed\) return/, "skips auto-select before auth")
   assert.match(code.host, /defaultDevicePickOf\(\{/)
   assert.match(code.host, /manual: manual\.current/)
   assert.match(code.host, /appliedDefaultId: applied\.current/)
   assert.match(code.host, /selectDevice\(pick\)/)
-  // 手动选择检测：用户交互后 selectedDeviceId 变化（且不是宿主自己应用的默认设备）→ manual
+  // Manual pick detection: selectedDeviceId changed after user interaction.
   assert.match(code.host, /window\.addEventListener\("pointerdown", mark/)
   assert.match(code.host, /window\.addEventListener\("keydown", mark/)
   assert.match(code.host, /current !== applied\.current && interacted\.current/)
 })
 
-/* ------------------------------------------------------------------ 通知 */
+/* ------------------------------------------------------------------ notifications */
 
-test("四个通知消费者都从同一份 gate 取开关（等待/出错/完成、仅页面外/总是、声音、角标）", () => {
+test("all four notification consumers read from the same gate", () => {
   assert.match(code.host, /notificationGateOf\(prefs\)/)
   assert.match(code.host, /usePageTitle\(relay, waitingVisible/)
   assert.match(code.host, /completion: notifications && titleCompletionEnabled\(gate\)/)
@@ -109,7 +108,7 @@ test("四个通知消费者都从同一份 gate 取开关（等待/出错/完成
   assert.match(code.noticeHook, /pushNotice\(\{ \.\.\.notice, context:/)
 })
 
-test("通知 hook 的偏好参数接上了，且旧入口默认行为不变", () => {
+test("notification hooks accept preference options while keeping legacy defaults", () => {
   assert.match(code.pageTitle, /export interface UsePageTitleOptions/)
   assert.match(code.pageTitle, /completion = true, privacy = false, always = false/)
   assert.match(code.pageTitle, /room: privacy \? "" : room \? roomTitle\(room\) : ""/)
@@ -123,7 +122,7 @@ test("通知 hook 的偏好参数接上了，且旧入口默认行为不变", ()
   assert.match(code.soundDecision, /input\.awayOnly === false \|\| input\.away/)
 })
 
-test("通知偏好关闭时对应提醒不发（纯逻辑口径）", () => {
+test("disabled notification preferences suppress reminders (pure logic)", () => {
   const prefs = model.createDefaultSettingsPrefs()
   const gate = hostLogic.notificationGateOf(prefs)
   assert.equal(gate.complete, false)
@@ -132,17 +131,17 @@ test("通知偏好关闭时对应提醒不发（纯逻辑口径）", () => {
   assert.equal(hostLogic.notificationBadgeVisible(gate, "done", true), false)
   assert.equal(hostLogic.notificationNoticeOf(gate, "done", true), null)
   const soundOn = hostLogic.notificationGateOf(model.mergeSettingsPrefs(prefs, { notifySound: true, notifyComplete: true }))
-  assert.equal(hostLogic.notificationSoundVisible(soundOn, "done", false), false, "默认仅页面外：在场不响")
+  assert.equal(hostLogic.notificationSoundVisible(soundOn, "done", false), false, "away-only default stays silent while focused")
   assert.equal(
     hostLogic.notificationSoundVisible(hostLogic.notificationGateOf(model.mergeSettingsPrefs(prefs, { notifySound: true, notifyComplete: true, notifyOnlyWhenAway: false })), "done", false),
     true,
-    "总是提醒：在场也响",
+    "always mode plays even while focused",
   )
 })
 
-/* ------------------------------------------------------------------ 隐私 */
+/* ------------------------------------------------------------------ privacy */
 
-test("隐私模式：偏好字段存在；根节点写 data-pi-privacy 并镜像 <html>；真实数据只在标题通道脱敏", () => {
+test("privacy mode sets data-pi-privacy on root and mirrors <html>", () => {
   assert.equal(Object.hasOwn(model.DEFAULT_SETTINGS_PREFS, "privacyMode"), true)
   assert.equal(model.DEFAULT_SETTINGS_PREFS.privacyMode, false)
 
@@ -157,7 +156,7 @@ test("隐私模式：偏好字段存在；根节点写 data-pi-privacy 并镜像
   assert.match(code.host, /<PiPrivacyProvider value=\{gate\.privacy\}>/)
 })
 
-test("隐私 CSS：覆盖桌面 / 移动壳标题与摘要，模糊且 hover / 焦点可看清", () => {
+test("privacy CSS blurs desktop/mobile titles & summaries and reveals on hover/focus", () => {
   const css = code.privacyCss
   for (const selector of [
     ".sb-row-title",
@@ -168,38 +167,37 @@ test("隐私 CSS：覆盖桌面 / 移动壳标题与摘要，模糊且 hover / �
     ".pm-topbar-title-chat",
     '[data-slot="titlebar-title"]',
   ]) {
-    assert.ok(css.includes(selector), `隐私 CSS 缺 ${selector}`)
+    assert.ok(css.includes(selector), `privacy CSS missing ${selector}`)
   }
   assert.match(css, /filter: blur\(/)
   assert.match(css, /\.sb-row-title:hover/)
   assert.match(css, /\.sb-row:focus-within \.sb-row-title/)
   assert.match(css, /filter: none;/)
-  assert.match(css, /\[data-pi-privacy="on"\]/, "隐私样式必须由根属性触发")
+  assert.match(css, /\[data-pi-privacy="on"\]/, "privacy styles must be gated by root attribute")
 })
 
-test("设置页的隐私模式已接本机偏好：桌面 / 手机都可写，只影响本机显示", () => {
+test("settings privacy toggle writes local pref on desktop & mobile without touching settings_set bridge", () => {
   for (const [label, page] of [
-    ["桌面", code.privacyPage],
-    ["手机", code.mobilePrivacyPage],
+    ["desktop", code.privacyPage],
+    ["mobile", code.mobilePrivacyPage],
   ]) {
-    assert.match(page, /prefs\.privacyMode/, `${label}隐私开关未读本机偏好`)
-    assert.match(page, /act\.setPref\("privacyMode"/, `${label}隐私开关未写本机偏好`)
-    assert.match(page, /仅本机显示脱敏，不改设备数据/, `${label}隐私开关缺少本机脱敏说明`)
-    assert.doesNotMatch(page, /隐私模式（设计预留）|status="reserved"/, `${label}隐私开关仍是设计预留`)
-    assert.doesNotMatch(page, /writer\.save\("privacyMode"/, `${label}隐私模式不得走 settings_set 写桥`)
+    assert.match(page, /prefs\.privacyMode/, `${label} privacy switch must read local pref`)
+    assert.match(page, /act\.setPref\("privacyMode"/, `${label} privacy switch must write local pref`)
+    assert.match(page, /(?:doesn't|does not) modify device data/, `${label} privacy switch must explain local-only redaction`)
+    assert.doesNotMatch(page, /status="reserved"/, `${label} privacy switch must not stay reserved`)
+    assert.doesNotMatch(page, /writer\.save\("privacyMode"/, `${label} privacy mode must not go through settings_set`)
   }
 })
 
-/* ------------------------------------------------------------------ 快捷键 */
+/* ------------------------------------------------------------------ shortcuts */
 
-test("16 个快捷键动作在宿主分发器里都有分支，并且 routes 与设置页映射表一致", () => {
+test("all 16 shortcut actions have host dispatcher branches and route entries", () => {
   const ids = types.SETTINGS_SHORTCUT_ACTIONS.map((action) => action.id)
   assert.equal(ids.length, 16)
   for (const id of ids) {
-    assert.ok(id in shortcutsLogic.SHORTCUT_ACTION_ROUTES, `${id} 缺路由映射`)
-    assert.match(code.host, new RegExp(`case "${id}":`), `宿主分发器缺 ${id} 分支`)
+    assert.ok(id in shortcutsLogic.SHORTCUT_ACTION_ROUTES, `${id} missing route mapping`)
+    assert.match(code.host, new RegExp(`case "${id}":`), `host dispatcher missing ${id}`)
   }
-  // 设置页仍是录制 / 校验的唯一实现
   assert.match(code.shortcutsLogic, /export function shortcutConflictsOf/)
   assert.match(code.host, /shortcutHitOf\(/)
   assert.match(code.host, /shortcutBlockedByOverlay/)
@@ -208,25 +206,25 @@ test("16 个快捷键动作在宿主分发器里都有分支，并且 routes 与
   assert.match(code.host, /window\.addEventListener\("keydown", onKeyDown\)/)
 })
 
-test("快捷键不与设置页抢键：设置页/菜单/弹窗/命令面板打开时一律不分发", () => {
+test("shortcuts yield when settings, menu, sheet, dialog, or palette is open", () => {
   assert.match(code.host, /settings: current\.ui\.view === "settings"/)
   assert.match(code.host, /menu: !!current\.ui\.menu/)
   assert.match(code.host, /sheet: !!current\.ui\.sheet/)
   assert.match(code.host, /dialog: !!current\.ui\.dialog/)
   assert.match(code.host, /palette: current\.ui\.paletteOpen/)
-  assert.match(code.host, /if \(event\.defaultPrevented\) return/, "子壳已处理的键不重复分发")
+  assert.match(code.host, /if \(event\.defaultPrevented\) return/, "skips keys already handled by sub-shell")
   assert.match(code.host, /if \(current\.keyboardOpen && !shortcutHasStrongModifier\(hit\.keys\)\) return/)
   assert.match(code.host, /isInteractiveTarget\(event\.target\) && !shortcutHasStrongModifier/)
 })
 
-test("浏览器保留键：执行动作但每个组合只提示一次", () => {
+test("browser-reserved shortcuts notify once per combo", () => {
   assert.match(code.host, /hit\.browserConflict && !hinted\.current\.has\(hit\.signature\)/)
   assert.match(code.host, /hinted\.current\.add\(hit\.signature\)/)
   assert.match(code.host, /browserShortcutHintOf\(hit\)/)
-  assert.match(code.pure, /设置 › 快捷键/)
+  assert.match(code.pure, /Settings › Shortcuts/)
 })
 
-test("存档 / 置顶经本机 store；同一标签页内其它侧栏实例能同步", () => {
+test("archive/pin persist in local store and sync across sidebar instances in the same tab", () => {
   assert.match(code.host, /useSidebarLocalState\(relay\.serverName \|\| "local", relay\.selectedDeviceId \?\? ""\)/)
   assert.match(code.host, /sidebar\.togglePin\(key\)/)
   assert.match(code.host, /sidebar\.toggleArchive\(key\)/)
@@ -235,21 +233,21 @@ test("存档 / 置顶经本机 store；同一标签页内其它侧栏实例能�
   assert.match(code.sidebarLocal, /window\.addEventListener\("storage", onStorage\)/)
 })
 
-/* ------------------------------------------------------------------ 安全 / 边界 */
+/* ------------------------------------------------------------------ safety / boundaries */
 
-test("宿主与通知 hook 不擅自申请权限、不新增 ServiceWorker", () => {
+test("host and notification hooks never request permissions proactively or register ServiceWorker", () => {
   for (const key of ["host", "prefsHook", "piApp", "liveRoute"]) {
-    assert.doesNotMatch(code[key], /Notification\.requestPermission|new Notification\(|serviceWorker\.register/, `${FILES[key]} 不应申请或直呼系统通知`)
+    assert.doesNotMatch(code[key], /Notification\.requestPermission|new Notification\(|serviceWorker\.register/, `${FILES[key]} must not request or spawn system notifications`)
   }
-  assert.doesNotMatch(code.noticeHook, /Notification\.requestPermission|serviceWorker\.register/, "noticeHook 不主动弹权限请求或注册 SW")
-  assert.match(code.noticeHook, /Notification\.permission !== "granted"/, "系统通知仅在用户已授权后触发")
-  assert.match(code.noticeHook, /relay\.pushNotice/, "应用内提醒走现有通知栈")
+  assert.doesNotMatch(code.noticeHook, /Notification\.requestPermission|serviceWorker\.register/, "noticeHook must not request permission or register SW")
+  assert.match(code.noticeHook, /Notification\.permission !== "granted"/, "system notifications trigger only when already granted")
+  assert.match(code.noticeHook, /relay\.pushNotice/, "in-app notices use existing notice stack")
 })
 
-test("宿主读取键仍是 pi_remote_pi_settings_v2，且只读不写", () => {
+test("host reads pi_remote_pi_settings_v2 read-only", () => {
   assert.equal(model.SETTINGS_STORAGE_KEY, "pi_remote_pi_settings_v2")
   assert.match(code.prefsHook, /SETTINGS_STORAGE_KEY/)
   assert.match(code.prefsHook, /storage\.getItem\(/)
-  assert.doesNotMatch(code.prefsHook, /storage\.setItem\(|localStorage\.setItem\(/, "宿主不得回写设置页偏好")
+  assert.doesNotMatch(code.prefsHook, /storage\.setItem\(|localStorage\.setItem\(/, "host must not write back settings prefs")
   assert.match(code.host, /usePiSettingsPrefs\(\)/)
 })

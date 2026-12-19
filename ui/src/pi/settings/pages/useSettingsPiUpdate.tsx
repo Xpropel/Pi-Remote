@@ -1,9 +1,9 @@
 /**
- * 设置 › Pi 升级 · React hook 与共享确认弹窗。
+ * Settings > Pi update React hook and shared confirmation dialog.
  *
- * 复用系统操作 `get_pi_update_info` / `update_pi` / `get_operation_status` 轮询协议，
- * 在模块级维护按设备隔离的状态 store，确保通用 / 关于 / 左侧导航条共享同一份实时版本与升级进度，
- * 且同一设备同一时刻只发起一条检查或一条轮询。
+ * Reuses system ops polling (`get_pi_update_info` / `update_pi` / `get_operation_status`),
+ * keeping a module-level per-device store so General / About / left nav share live version and update progress,
+ * and ensuring at most one check or poll runs per device at a time.
  */
 import { useCallback, useEffect, useRef, useState, useSyncExternalStore } from "react"
 import { settingsPiRestartTargetOf, type SettingsPiRestartRelay, type SettingsPiRestartTarget } from "./settingsPiRestart.ts"
@@ -22,6 +22,7 @@ import {
   type OperationStatusBaseline,
   type PiUpdateInfo,
 } from "./systemOpsLogic.ts"
+import { t, tpl } from "../../../i18n/index.ts"
 
 const POLL_MS = 2000
 const MAX_WAIT_MS = 10 * 60_000
@@ -117,10 +118,10 @@ function startPoller({
     if (nextStatus.state === "succeeded") {
       notifySettingsPiRestarted(deviceId, roomId)
       const targetVer = entryFor(deviceId).update?.latestVersion
-      latestNotify?.(targetVer ? `Pi 已更新到 ${targetVer} 并完成重启` : "Pi 已完成更新并重启")
+      latestNotify?.(targetVer ? tpl`Pi updated to ${targetVer} and restarted` : t("Pi update and restart complete"))
       void checkDevicePiUpdate(deviceId, latestRelay, { silent: true })
     } else if (nextStatus.state === "failed") {
-      const errMsg = nextStatus.error || nextStatus.detail || "更新 Pi 失败"
+      const errMsg = nextStatus.error || nextStatus.detail || t("Failed to update Pi")
       latestNotify?.(errMsg, "bad")
     }
   }
@@ -153,14 +154,14 @@ function startPoller({
       try {
         nextStatus = operationStatusReplyOf(await runDevice(deviceId, "get_operation_status"))
       } catch {
-        // 重启 Pi 或短暂断连窗口时允许超时/失败，等下一轮
+        // Allow timeout/failure during Pi restart or brief disconnect window; retry next tick
       }
       if (!nextStatus && !cancelled) {
         try {
           const diag = systemOpsDiagOf(await runDevice(deviceId, "get_host_diag"))
           if (diag) nextStatus = diag.operationStatus
         } catch {
-          // 预期中的重启窗口
+          // Expected restart window
         }
       }
       if (cancelled || !nextStatus || nextStatus.kind !== "update_pi") return
@@ -221,7 +222,7 @@ async function checkDevicePiUpdate(
     let nextError: string | null = null
     if (infoRes.status === "fulfilled") {
       nextUpdate = normalizePiUpdateInfo(infoRes.value)
-      if (!nextUpdate) nextError = "设备没有返回版本信息"
+      if (!nextUpdate) nextError = t("Device did not return version information")
     } else {
       nextError = operationErrorTextOf(infoRes.reason)
     }
@@ -256,15 +257,15 @@ async function checkDevicePiUpdate(
 
     if (!silent && notify) {
       if (nextError) {
-        notify(`检查 Pi 更新失败：${nextError}`, "warn")
+        notify(tpl`Failed to check for Pi updates: ${nextError}`, "warn")
       } else if (nextUpdate && nextUpdate.installMethod !== "npm-global") {
-        notify("当前设备的 Pi 非 npm 全局安装，请在终端手动升级", "warn")
+        notify(t("Pi on this device is not installed globally via npm. Please upgrade it manually in the terminal"), "warn")
       } else if (nextUpdate && !nextUpdate.latestVersion) {
-        notify(`检查 Pi 更新失败：${nextUpdate.checkError || "无法连接 npm 注册表"}`, "warn")
+        notify(tpl`Failed to check for Pi updates: ${nextUpdate.checkError || t("Unable to connect to the npm registry")}`, "warn")
       } else if (nextUpdate && nextUpdate.canUpdate && nextUpdate.latestVersion) {
-        notify(`发现 Pi 新版本 ${nextUpdate.latestVersion}（当前 ${nextUpdate.currentVersion || "—"}）`)
+        notify(tpl`New version of Pi available: ${nextUpdate.latestVersion} (current: ${nextUpdate.currentVersion || "—"})`)
       } else if (nextUpdate) {
-        notify(`当前 Pi ${nextUpdate.currentVersion || nextUpdate.latestVersion || "—"} 已是最新版本`)
+        notify(tpl`Pi ${nextUpdate.currentVersion || nextUpdate.latestVersion || "—"} is up to date`)
       }
     }
   })()
@@ -343,7 +344,7 @@ export function useSettingsPiUpdate(
     const currentTarget = settingsPiRestartTargetOf(currentRelay)
     const deviceId = currentTarget.deviceId
     if (!deviceId || !currentTarget.canRestart || typeof currentRelay?.runDeviceCommand !== "function") {
-      throw new Error(currentTarget.reason || "当前无法更新 Pi")
+      throw new Error(currentTarget.reason || t("Pi cannot be updated right now"))
     }
     const existingStatus = entryFor(deviceId).status
     let baseline: OperationStatusBaseline | null =

@@ -1,28 +1,28 @@
 /**
- * 审批卡的回执拼装（ApprovalContainer，PLAN 5.4 / §7.2 approval-waiting；design §5「等你回答」、M-06）。纯函数，node --test 直接加载。
- * relay 只有两样：dialogs（开着的卡）和 dialogReceipts（dialog_close reason = denied 的拒绝回执）。其余回执由本页拼：
- * - 本页的应答进度（sendDialogAnswer 的结果）：sending → sent（桥收下了、等关闭帧）/ answered-elsewhere（gone）/ failed（发送层失败）；
- * - 卡关掉了（从 dialogs 里消失）：拒绝回执优先（含本页拒绝的）；本页答过的直接消失；过了时限算超时；其余先记成在别处回答，
- *   显示时再看回合是不是被停止了（endedReceiptView）。
+ * Approval card receipt assembly (ApprovalContainer, PLAN 5.4 / §7.2 approval-waiting; design §5 "Waiting for answer", M-06). Pure functions, directly loadable with node --test.
+ * Relay provides only two things: dialogs (open cards) and dialogReceipts (dialog_close reason = denied). Remaining receipts are built locally:
+ * - Local answer progress (sendDialogAnswer result): sending → sent (bridge accepted, awaiting close frame) / answered-elsewhere (gone) / failed (send error);
+ * - Card closed (removed from dialogs): denied receipt wins (including denied locally); locally answered cards disappear directly; past deadline = timed out; rest provisionally marked answered elsewhere,
+ *   then checked at render time for whether the turn was stopped (endedReceiptView).
  */
 import type { PiDialogLike, PiDialogReceiptView } from "./dialogCard.ts"
 import { turnErrorOf } from "./turnError.ts"
 
-/** 本页对一张卡的应答进度 */
+/** Local answer progress for a single card */
 export type PiLocalAnswer = { status: "sending" | "sent" | "failed" | "answered-elsewhere"; at: number }
 
-/** 开着的卡 → dialogCardState 要的回执：sent 还在等关闭帧，按 sending 画（选项保持禁用）；没答过返回 null */
+/** Open card → receipt expected by dialogCardState: sent is still awaiting close frame, so draw as sending (options disabled); null if unanswered */
 export function approvalReceiptOf(dialogId: string, mine: PiLocalAnswer | null | undefined): PiDialogReceiptView | null {
   if (!mine) return null
   return { dialogId, status: mine.status === "sent" ? "sending" : mine.status, at: mine.at }
 }
 
-/** 关闭帧和本地时钟差一点点：离时限 1 秒以内关掉的也算超时 */
+/** Minor clock skew with close frame: closures within 1s of deadline also count as timed out */
 export const APPROVAL_EXPIRE_SLACK_MS = 1000
 
 /**
- * 卡从 dialogs 里消失了 → 留什么回执（null = 什么都不留，直接消失）。
- * denied：relay.dialogReceipts（dialog_close reason denied），带理由原文。
+ * Card vanished from dialogs → which receipt to keep (null = remove immediately with no receipt).
+ * denied: relay.dialogReceipts (dialog_close reason denied), carrying raw reason text.
  */
 export function approvalEndedOf(
   dialog: PiDialogLike,
@@ -38,22 +38,22 @@ export function approvalEndedOf(
   return { receipt: { dialogId: dialog.dialogId, status, at: now } }
 }
 
-/** 转录条目里判断回合收尾要用的字段（relay Item 的子集） */
+/** Fields from a transcript entry needed to judge how the turn ended (subset of relay Item) */
 export type PiTurnEndLike = { kind: string; stopReason?: string; errorMessage?: string; startedAt?: number; timestamp?: number }
 
-/** 卡关掉以后最多等这么久看回合是不是被停止了，还看不出来就按"已在其他设备回答"写 */
+/** Wait at most this long after card close to see whether the turn stopped; otherwise render "Answered on another device" */
 export const APPROVAL_REASON_WAIT_MS = 1000
 
 /**
- * 停止收尾：aborted，或者 error + AbortSignal 原文。停在工具执行里（卡开着）时，pi 把紧接着的那次模型调用记成
- * stopReason "error"、errorMessage "The operation was aborted."；和转录尾行同一口径（turnErrorOf 判成"已停止生成"、不算出错）。
+ * Stopped ending: aborted, or error + AbortSignal text. When stopped during tool execution (card open), pi logs the subsequent model call as
+ * stopReason "error", errorMessage "The operation was aborted."; matches transcript footer rule (turnErrorOf treats as "Stopped generating", not error).
  */
 function stopEnded(item: PiTurnEndLike): boolean {
   if (item.stopReason === "aborted") return true
   return item.stopReason === "error" && turnErrorOf("error", item.errorMessage)?.error === false
 }
 
-/** 开卡以后回合被停止了：流里最后一条助手消息是开卡以后的停止收尾（停止时 pi 先撤卡，收尾消息随后才到） */
+/** Turn was stopped after card opened: last assistant message in stream is a stopped ending after card open (pi pulls card before emitting closing message) */
 export function stoppedAfter(dialog: PiDialogLike, items: readonly PiTurnEndLike[]): boolean {
   for (let i = items.length - 1; i >= 0; i--) {
     const item = items[i]
@@ -65,9 +65,9 @@ export function stoppedAfter(dialog: PiDialogLike, items: readonly PiTurnEndLike
 }
 
 /**
- * 关掉的卡现在写什么回执（每次渲染重算；null = 先不写）。"已在其他设备回答"是推断：关闭帧不带原因（观察到的卡）或 relay 没留原因，
- * 停止回合时也是卡先消失、停止收尾消息随后才到。所以出现了开卡以后的停止收尾 → "回合已停止"（stopped）；
- * 关掉不到 APPROVAL_REASON_WAIT_MS 还看不出来 → 先不写，免得先说"别处回答"再改口；过了才写"已在其他设备回答"。
+ * Receipt text to show now for a closed card (recomputed each render; null = wait). "Answered on another device" is inferred: close frame omits reason (observed card) or relay dropped it,
+ * and stopping a turn also closes the card before the closing message arrives. So once a stopped ending appears after card open → "Turn stopped" (stopped);
+ * before APPROVAL_REASON_WAIT_MS elapses without clarity → hide temporarily to avoid flashing "answered elsewhere" then switching; show it after wait.
  */
 export function endedReceiptView(
   receipt: PiDialogReceiptView,

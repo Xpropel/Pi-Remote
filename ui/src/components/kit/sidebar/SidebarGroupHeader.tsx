@@ -5,33 +5,33 @@ import { ChevronDown, FolderOpen, KitIcon, Plus, type IconComponent } from "@/co
 import { GhostIconButton } from "@/components/kit/controls/GhostIconButton"
 
 export interface SidebarGroupHeaderProps extends Omit<ComponentProps<"div">, "title"> {
-  /** 仓库名（anysphere/everysphere）或分区名（Projects / Chats）；可省（#23 #24 的 Chats 分区头只有右侧图标，kit-requests ch5 #11） */
+  /** Repo name (anysphere/everysphere) or section title (Projects / Chats); optional (#23 #24 Chats header shows trailing icons only, kit-requests ch5 #11) */
   label?: ReactNode
   /**
-   * repo：12px 灰字，右端 "+" 只在组 hover 时出现（#1 #3 #5 #7 #9 …）；
-   * folder：行首文件夹图标 + 13px 深灰字（#6 渲染样机）；
-   * section：Projects / Chats 分区头，右端动作常显，上间距更大（#2 #23 #24）。
+   * repo: 12px gray text, trailing "+" appears only on group hover (#1 #3 #5 #7 #9 ...);
+   * folder: leading folder icon + 13px dark gray text (#6 rendered mockup);
+   * section: Projects / Chats section header, trailing actions always visible, taller top spacing (#2 #23 #24).
    */
   variant?: "repo" | "folder" | "section"
-  /** folder 变体的图标，默认 FolderOpen */
+  /** Icon for the folder variant, defaults to FolderOpen */
   icon?: IconComponent
-  /** 右端动作。repo 默认 "+"；section 默认 "+"（Chats 传筛选 + 新建文件夹） */
+  /** Trailing action. Defaults to "+" for repo and section (Chats passes filter + new folder) */
   actions?: ReactNode
   /**
-   * 静态态："group-hover" = 只显示右端 "+"（指针在本组行上，#1 #3 #21）；
-   * "hover" = 名后 ∨ + 右端 "+"（指针在组头上，#7）。
+   * Static state: "group-hover" = trailing "+" only (pointer over a row in this group, #1 #3 #21);
+   * "hover" = trailing "∨" after name + trailing "+" (pointer over header, #7).
    */
   forced?: Forced | "group-hover"
   onAdd?: () => void
 }
 
-/** "+" 的显隐：组 hover / 组内有 hover 行 / 组强制 hover / 组头 hover / 组头强制态 */
+/** Visibility of "+": group hover / hovered child row / forced group hover / header hover / forced header state */
 const REVEAL =
   "opacity-0 group-hover/sg:opacity-100 group-has-[[data-hover]]/sg:opacity-100 group-data-[forced-hover]/sg:opacity-100 group-hover/sgh:opacity-100 group-data-[forced]/sgh:opacity-100 focus-visible:opacity-100"
 
 /**
- * 侧栏组头。repo / section：文字 12px/400 --cw-text-3，起点比行标题左移 25（与行图标列左缘对齐，#1 x 49）；
- * 组头本身无底色、无图标。几何：repo 块高 39（文字线距块顶 13），section 块高 45（#2：上一行 → 分区头 44–45）。
+ * Sidebar group header. repo/section: 12px/400 --cw-text-3, shifted 25px left of row titles (aligned with icon column left edge, #1 x 49);
+ * header itself has no fill or icon. Geometry: repo block height 39 (text baseline 13 from top), section height 45 (#2: prev row -> header 44-45).
  */
 export function SidebarGroupHeader({
   label,

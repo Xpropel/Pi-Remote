@@ -8,15 +8,15 @@ export interface SwitchProps extends ComponentProps<typeof SwitchPrimitive.Root>
    * fills a switch; this is the tone every shipped product surface uses, default);
    * green = --cw-green-solid (#19 MAX Mode semantic, kept for the kit gallery; unused by product surfaces) */
   tone?: "blue" | "green"
-  /** sm：轨道 26×14.5（#18，默认）；md：28×17（#19，估计）；lg：51×31、圆点 27（iOS 尺寸，pi c 手机设置页） */
+  /** sm: track 26x14.5 (#18, default); md: 28x17 (#19, est.); lg: 51x31, thumb 27 (iOS size, pi c mobile settings) */
   size?: "sm" | "md" | "lg"
   forced?: Forced
 }
 
 /**
- * Radix Switch。关闭态轨道用 --cw-border-strong（推断：帧里只拍到打开态）。
- * 圆点颜色读 --cw-switch-thumb（tokens.local.css，默认 #FFFFFF；深色主题反转 --cw-primary-fg 时圆点不跟着变黑，kit-requests pi a）。
- * 圆点直径 = 轨道高 − 3px（lg 为 −4），打开时在右。checked / defaultChecked / onCheckedChange 同 Radix。
+ * Radix Switch. Off track uses --cw-border-strong (inferred: frames only show ON state).
+ * Thumb color reads --cw-switch-thumb (tokens.local.css, default #FFFFFF; prevents thumb from turning black when dark theme inverts --cw-primary-fg, kit-requests pi a).
+ * Thumb diameter = track height - 3px (-4 for lg), right-aligned when checked. checked / defaultChecked / onCheckedChange match Radix.
  */
 export function Switch({ tone = "blue", size = "sm", forced, className, ...rest }: SwitchProps) {
   return (

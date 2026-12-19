@@ -1,4 +1,4 @@
-/** 思考级别的解析与显示名。只认 pi 实际返回的 levels，不维护固定档位表。 */
+/** Parsing and display names for thinking levels. Only trust levels actually returned by pi; no hardcoded tier table. */
 
 const DISPLAY: Record<string, string> = {
   off: "Off",
@@ -10,7 +10,7 @@ const DISPLAY: Record<string, string> = {
   max: "Max",
 }
 
-/** get_available_thinking_levels 的返回：{ levels: string[] } 或 { levels: {id|name|level}[] }。 */
+/** Return shape of get_available_thinking_levels: { levels: string[] } or { levels: {id|name|level}[] }. */
 export function parseThinkingLevels(data: unknown): string[] {
   if (!data || typeof data !== "object" || Array.isArray(data)) return []
   const levels = (data as { levels?: unknown }).levels
@@ -29,12 +29,12 @@ export function parseThinkingLevels(data: unknown): string[] {
   return out
 }
 
-/** 显示名规范化；未知值原样返回，不猜档位。 */
+/** Normalize display name; return unknown values verbatim without guessing tiers. */
 export function thinkingLevelLabel(level: string): string {
   return DISPLAY[level.trim().toLowerCase()] ?? level
 }
 
-/** 当前值必须真的在可用列表里，否则返回 null（不伪造档位）。返回列表中的原值，发送时用它。 */
+/** Current value must exist in available levels, otherwise return null (do not fabricate). Return the raw entry for sending. */
 export function currentThinkingLevel(levels: string[], current: string): string | null {
   if (!current) return null
   const key = current.trim().toLowerCase()

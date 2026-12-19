@@ -1,12 +1,12 @@
 /*
- * P11 共享移动框架样式（codex-dev；ui/src/pi/mobile/** 自包含）。
- * - 颜色全部消费共享侧栏 token --sb-*（六套皮肤由宿主根 data-pi-sidebar-style/data-pi-theme 决定）；
- *   未注入 token 时给中性兜底值，便于骨架先渲染。移动端不另立色表（spec §5/§2）。
- * - 作用域：.pi-mobile 内；不写全局元素选择器，不读变体私有变量。
+ * P11 shared mobile framework styles (codex-dev; self-contained under ui/src/pi/mobile/**).
+ * - Colors consume shared sidebar --sb-* tokens only (six skins via host root data-pi-sidebar-style/data-pi-theme);
+ *   neutral fallbacks render the skeleton before injection. No separate mobile palette (spec §5/§2).
+ * - Scoped inside .pi-mobile; no global element selectors or variant-private variables.
  */
 
 .pi-mobile {
-  /* P11 a11y：映射真实 arch token（--sb-t* / pill-bg / hover-bg / selected-bg / run / backdrop 等） */
+  /* P11 a11y: map real arch tokens (--sb-t* / pill-bg / hover-bg / selected-bg / run / backdrop, etc.) */
   --pm-bg: var(--sb-bg, rgba(16, 16, 18, 0.94));
   --pm-surface: var(--sb-bg, #141416);
   --pm-text-1: var(--sb-t1, #ededf0);
@@ -36,18 +36,18 @@
   --pm-r-lg: 20px;
   --pm-r-md: 16px;
   --pm-safe-bottom: 30px;
-  /* 安全区与页面底色由宿主桥接（--pm-host-*：PhoneApp 从 PiRoot 帧取，舞台 47/34、产品 env()）；单独挂载时取系统值 */
+  /* Safe area and page background bridged by host (--pm-host-* from PiRoot frame in PhoneApp, 47/34 stage, env() product); falls back to OS values standalone */
   --pm-inset-top: var(--pm-host-safe-top, env(safe-area-inset-top, 0px));
   --pm-inset-bottom: var(--pm-host-safe-bottom, max(var(--pm-safe-bottom), env(safe-area-inset-bottom, 0px)));
   --pm-inset-left: var(--pm-host-safe-left, env(safe-area-inset-left, 0px));
   --pm-inset-right: var(--pm-host-safe-right, env(safe-area-inset-right, 0px));
-  /* 整页底色：和会话正文同一层（宿主给），顶栏 / 列表 / 搜索不再和正文、系统状态栏差一档灰；抽屉仍用侧栏色 */
+  /* Whole-page background matches chat prose layer (from host) so top bar / list / search match prose and status bar; drawer keeps sidebar fill */
   --pm-page: var(--pm-host-bg, var(--pm-bg));
-  /* 宽屏手机布局（如 iPad mini 竖屏 744，仍 <768）：内容列限宽 640 居中（PI_MOBILE_METRICS.columnMaxW）。
-     百分比在用到它的元素上按其容器宽算；只加在滚动区内容 / 固定条两侧，滚动区本身仍铺满，两侧空白也能滑 */
+  /* Wide phone layout (e.g. iPad mini portrait 744, still <768): cap content column at 640 centered (PI_MOBILE_METRICS.columnMaxW).
+     Percentages resolve against container width; applied only inside scroll content / fixed bars so scroll area stays full-bleed for edge scrolling */
   --pm-column-gutter: max(0px, calc((100% - 640px) / 2));
-  /* 设置 › 外观：字号档位相对标准档差几 px（宿主桥接 --pm-host-font-step / --pm-host-lead-step，手机正文 15/20 → 小 14/19、大 16/21），
-     写死的字号、行高都加上它；密度看 <html> 的 data-pi-density，列表行加高 2 / 4（只加不减，触控尺寸不变小）。默认档都是 0 */
+  /* Settings > Appearance: font-size step delta in px vs standard (host bridges --pm-host-font-step / --pm-host-lead-step: mobile body 15/20 -> sm 14/19, lg 16/21),
+     added to fixed sizes/line-heights; density comes from <html data-pi-density>, adding +2/+4 row height (never shrinks touch targets). Default is 0 */
   --pm-fs: var(--pm-host-font-step, 0px);
   --pm-lh: var(--pm-host-lead-step, 0px);
   --pm-density: 0px;
@@ -86,7 +86,7 @@
   box-sizing: border-box;
 }
 
-/* 元素级重置放进 base 层：会话页正文（Tailwind 工具类，在 utilities 层）嵌在外壳里，不能被这里压掉 */
+/* Put element resets inside @layer base so Tailwind utility classes inside the chat body are not overridden */
 @layer base {
   :where(.pi-mobile) button {
     font: inherit;
@@ -98,8 +98,8 @@
   }
 }
 
-/* ---------------- 顶栏 54（P11-MOB-01） ---------------- */
-/* 顶部安全区算在顶栏里（content-box：内容区仍是 54），刘海 / 状态栏下的那段同色延伸，不另画一条 */
+/* ---------------- Top bar 54 (P11-MOB-01) ---------------- */
+/* Include top safe area in top bar (content-box keeps inner area 54) so notch/status bar shares the exact fill with no extra seam */
 .pm-topbar {
   display: flex;
   flex: none;
@@ -107,14 +107,14 @@
   gap: 6px;
   box-sizing: content-box;
   height: 54px;
-  /* 底线铺满；内容跟着内容列（宽屏手机布局时随 --pm-column-gutter 内收） */
+  /* Bottom border spans full width; content aligns to column (--pm-column-gutter on wide phones) */
   padding: var(--pm-inset-top) max(8px, var(--pm-inset-right), calc(var(--pm-column-gutter) + 8px)) 0
     max(16px, var(--pm-inset-left), calc(var(--pm-column-gutter) + 16px));
   box-shadow: inset 0 -0.5px 0 var(--pm-border);
   background: var(--pm-page);
   transition: box-shadow 180ms cubic-bezier(0.32, 0.72, 0, 1);
 }
-/* Design System v3 Sticky Header：首页未滚动时无缝融于背景，滚动后平滑浮现发丝底线与轻影 */
+/* Design System v3 sticky header: seamless over background at top, subtle hairline border and shadow fade in on scroll */
 .pm-list-page .pm-topbar[data-variant="home"] {
   position: relative;
   z-index: 12;
@@ -128,11 +128,11 @@
   font-weight: 680;
   letter-spacing: -0.025em;
 }
-/* 返回 / 侧栏钮那一侧：图标落在正文 16 的栅格上 */
+/* Back / drawer button side: align icon to body 16px grid */
 .pm-topbar:not([data-variant="home"]) {
   padding-left: max(8px, var(--pm-inset-left), calc(var(--pm-column-gutter) + 8px));
 }
-/* 会话页顶栏挂了 data-pi-topbar（给输入框浮层量高度）；产品主题按这个标记收窄 PiTopBar 的左右内边距，这里压回本顶栏的 8 */
+/* Chat top bar sets data-pi-topbar (for composer overlay measurement); product theme narrows PiTopBar padding on that attr, so restore 8px here */
 .pi-mobile .pm-topbar[data-pi-topbar]:not([data-variant="home"]) {
   padding-left: max(8px, var(--pm-inset-left), calc(var(--pm-column-gutter) + 8px));
   padding-right: max(8px, var(--pm-inset-right), calc(var(--pm-column-gutter) + 8px));
@@ -149,7 +149,7 @@
   min-width: 0;
   flex: 1 1 auto;
 }
-/* 会话页 / 推入页的标题；会话标题另挂 .pm-topbar-title-chat 给隐私模糊用 */
+/* Chat / pushed-page title; chat titles also carry .pm-topbar-title-chat for privacy blur */
 .pm-topbar-heading .pm-topbar-title {
   overflow: hidden;
   white-space: nowrap;
@@ -206,7 +206,7 @@
   color: var(--pm-text-2);
   flex: none;
 }
-/* 视觉 36、触控 44（PI_MOBILE_METRICS.touchMin） */
+/* 36px visual, 44px touch target (PI_MOBILE_METRICS.touchMin) */
 .pm-icon-btn::after {
   position: absolute;
   inset: -4px;
@@ -228,7 +228,7 @@
     outline: 2px solid var(--pm-accent);
     outline-offset: 1px;
   }
-  /* v1.4：文本输入不吃上面的强调色外环，聚焦提示由字段自身 / 容器的中性描边承担（与桌面同一策略） */
+  /* v1.4: text inputs opt out of accent focus ring above; neutral border on field/container provides focus feedback (matches desktop) */
   .pi-mobile :is(input, textarea, select):focus-visible {
     outline: none;
   }
@@ -237,11 +237,11 @@
   box-shadow: inset 0 0 0 1px var(--pm-text-3);
 }
 
-/* ---------------- 列表式首页（P11-MOB-04/05/06/07） ---------------- */
+/* ---------------- List home (P11-MOB-04/05/06/07) ---------------- */
 .pm-list-page {
   background: var(--pm-page);
 }
-/* 横屏：内容让开左右安全区（竖屏为 0） */
+/* Landscape: clear left/right safe areas (0 in portrait) */
 .pm-list-body {
   display: flex;
   flex-direction: column;
@@ -306,7 +306,7 @@
 .pm-device-menu {
   position: absolute;
   z-index: 40;
-  /* 设备条下方 4px：wrap 上内边距 6 + 条高 44 */
+  /* 4px below device bar: wrap padding-top 6 + bar height 44 */
   top: 54px;
   right: calc(16px + var(--pm-column-gutter));
   left: calc(16px + var(--pm-column-gutter));
@@ -358,7 +358,7 @@
   color: var(--pm-text-4);
   font-size: calc(12px + var(--pm-fs));
 }
-/* Design System v3：首页唯一高对比主 CTA（与轻量化设备上下文条彻底拉开主次） */
+/* Design System v3: sole high-contrast primary CTA on home (distinct hierarchy vs lightweight device bar) */
 .pm-new-pill {
   display: flex;
   flex: none;
@@ -385,7 +385,7 @@
   opacity: 0.86;
   transform: scale(0.985);
 }
-/* 列表滚到底部安全区之下（不再垫一条实色底段）；滚动条同正文滚动区一样隐藏 */
+/* List scrolls beneath bottom safe area (no solid bottom pad); scrollbar hidden like chat scroll area */
 .pm-home-scroll {
   flex: 1 1 auto;
   min-height: 0;
@@ -455,11 +455,11 @@
   font-size: calc(13.5px + var(--pm-fs));
   font-weight: 550;
 }
-/* 置顶组没有折叠：静态组头 */
+/* Pinned group is non-collapsible: static header */
 .pm-group-static {
   color: var(--pm-icon);
 }
-/* 折叠组的状态点（不是会话数）：出错 > 等你 > 运行 */
+/* Status dot on collapsed group (not session count): error > waiting > running */
 .pm-group-tone {
   width: 7px;
   height: 7px;
@@ -475,7 +475,7 @@
   background: var(--pm-error);
 }
 
-/* 朴素入口行：待答（有待处理时）在分组上方、归档（本机有归档时）在分组下方 */
+/* Plain entry rows: Pending (above groups when non-empty), Archived (below groups when present on host) */
 .pm-nav-row {
   display: flex;
   align-items: center;
@@ -546,7 +546,7 @@
   margin-left: 0;
 }
 
-/* 归档视图的分区头 / 空态 */
+/* Archived view section header / empty state */
 .pm-section-head {
   display: flex;
   align-items: center;
@@ -602,13 +602,13 @@
   background: var(--pm-bg);
 }
 
-/* ---------------- 会话行 60 + 左滑 148（P11-MOB-07/08） ---------------- */
+/* ---------------- Session row 60 + left swipe 148 (P11-MOB-07/08) ---------------- */
 .pm-swipe {
   position: relative;
   overflow: hidden;
   background: var(--pm-page);
 }
-/* Design System v3：缩进发丝分隔线对齐标题左缘（x=41），不再通栏横切状态圆点 */
+/* Design System v3: indented hairline divider aligns to title left edge (x=41) instead of cutting through status dot */
 .pm-swipe + .pm-swipe::before {
   content: "";
   position: absolute;
@@ -666,7 +666,7 @@
   touch-action: pan-y;
   user-select: none;
   -webkit-user-select: none;
-  /* 长按是我们自己的操作卡：关掉 iOS 的系统预览 / 拷贝菜单 */
+  /* Long press opens our own preview card: disable iOS native preview / copy callout */
   -webkit-touch-callout: none;
   transition: transform 160ms ease;
   will-change: transform;
@@ -674,7 +674,7 @@
 .pm-swipe-row[data-dragging] {
   transition: none;
 }
-/* 按下态叠在不透明行底上（行底要盖住左滑托盘，不能直接换成半透明色） */
+/* Layer pressed tint atop opaque row fill (row must hide swipe tray underneath, never translucent) */
 @media (hover: hover) {
   .pm-swipe-row:hover {
     background-image: linear-gradient(var(--pm-hover), var(--pm-hover));
@@ -747,7 +747,7 @@
   line-height: calc(17px + var(--pm-lh));
 }
 
-/* ---------------- 抽屉（P11-MOB-02/03） ---------------- */
+/* ---------------- Drawer (P11-MOB-02/03) ---------------- */
 .pi-mobile.pm-drawer-phase {
   display: flex;
   flex-direction: column;
@@ -827,7 +827,7 @@
 :root[data-pi-theme="light"] .pm-drawer {
   box-shadow: 24px 0 60px rgba(0, 0, 0, 0.18);
 }
-/* 抽屉头：和页面顶栏同高同基线（打开时标题落在顶栏标题的位置），顶部安全区算在里面 */
+/* Drawer header matches page top bar height and baseline (title aligns when open); top safe area included */
 .pm-drawer-head {
   display: flex;
   flex: none;
@@ -1046,7 +1046,7 @@
   background: transparent;
 }
 
-/* ---------------- 长按卡（P11-MOB-09） ---------------- */
+/* ---------------- Long-press card (P11-MOB-09) ---------------- */
 .pm-card-layer {
   position: absolute;
   inset: 0;
@@ -1135,8 +1135,8 @@
   color: var(--pm-text-3);
 }
 
-/* ---------------- 全屏搜索（P11-MOB-11） ---------------- */
-/* 搜索页是外壳根里唯一的一页，不另起层：手机的通知出口（raised）要能盖在它上面 */
+/* ---------------- Full-screen search (P11-MOB-11) ---------------- */
+/* Search is the sole page inside shell root (no extra stacking layer) so mobile notice portal (raised) floats above it */
 .pm-search-page {
   position: absolute;
   inset: 0;
@@ -1171,7 +1171,7 @@
 .pm-search-input::placeholder {
   color: var(--pm-text-5);
 }
-/* 清除钮自己画（系统的取消叉各浏览器长得不一样，深色下还看不清） */
+/* Custom clear button (native cancel X looks inconsistent across browsers and hard to see in dark mode) */
 .pm-search-input::-webkit-search-cancel-button,
 .pm-search-input::-webkit-search-decoration {
   -webkit-appearance: none;
@@ -1189,7 +1189,7 @@
   border-radius: 50%;
   color: var(--pm-text-4);
 }
-/* 视觉 22、触控 44 */
+/* 22px visual, 44px touch target */
 .pm-search-clear::after {
   position: absolute;
   inset: -11px;
@@ -1209,7 +1209,7 @@
 .pm-search-results::-webkit-scrollbar {
   display: none;
 }
-/* 同列表行：两行、状态点和时间对齐第一行 */
+/* Matches list row: two lines, status dot and timestamp aligned to first line */
 .pm-search-row {
   display: flex;
   align-items: flex-start;
@@ -1255,7 +1255,7 @@
   line-height: calc(20px + var(--pm-lh));
 }
 
-/* ---------------- 设置项两卡（P11-MOB-10） ---------------- */
+/* ---------------- Settings two-card section (P11-MOB-10) ---------------- */
 .pm-nav-setting {
   display: flex;
   flex-direction: column;
@@ -1396,9 +1396,9 @@
   }
 }
 
-/* B0 集成补充：shell 装配/会话页插槽/长按卡提示/抽屉设备菜单 */
-/* 高度只取宿主（根节点 100dvh）：不能写 min-height: 100vh，带地址栏的手机浏览器里 100vh 比可视区高，会把 composer 挤出屏外 */
-/* 根上同时挂着 data-pi-sidebar，侧栏 token 表会给它铺 --sb-bg：这里压回整页底色 */
+/* B0 integration additions: shell assembly / chat slot / long-press hint / drawer device menu */
+/* Height comes solely from host (root 100dvh): avoid min-height: 100vh which exceeds visual height with mobile URL bars and pushes composer offscreen */
+/* Root also carries data-pi-sidebar, whose token sheet sets --sb-bg: override back to full-page background */
 .pi-mobile.pm-mobile-shell {
   display: flex;
   flex-direction: column;
@@ -1442,7 +1442,7 @@
   overflow: hidden;
   animation: pm-push-in 240ms cubic-bezier(0.32, 0.72, 0, 1) both;
 }
-/* 宽屏手机布局：会话列（正文 + 输入区）同列表限宽 640 居中；滚动区仍铺满 */
+/* Wide phone layout: chat column (prose + composer) capped at 640 centered like list; scroll area stays full-bleed */
 .pm-session-host [data-pi-shell="phone"][data-pi-page="chat"] > [data-pi-dock],
 .pm-session-host [data-pi-part="transcript"][data-variant="phone"] {
   width: 100%;
@@ -1451,7 +1451,7 @@
   margin-left: auto;
 }
 
-/* ---------------- 待答推入页 ---------------- */
+/* ---------------- Pending pushed page ---------------- */
 .pm-inbox-scroll {
   flex: 1 1 auto;
   min-height: 0;
@@ -1525,7 +1525,7 @@
   margin-right: 8px;
   color: var(--pm-icon);
 }
-/* 原地答确认：两枚 44 高的按钮排在行下，不挤标题 */
+/* Inline confirm reply: two 44px buttons stacked beneath row so title is never squeezed */
 .pm-inbox-actions {
   display: flex;
   gap: 8px;
@@ -1568,7 +1568,7 @@
   color: var(--pm-text-1);
 }
 
-/* 设置页内嵌（非移动壳根）：token 生效但不撑满/不铺底 */
+/* Embedded settings page (outside mobile shell root): tokens apply without filling viewport or painting background */
 .pi-mobile.pm-setting-embed {
   height: auto;
   min-height: 0;
@@ -1577,7 +1577,7 @@
   color: inherit;
 }
 
-/* P11 review P2：抽屉 18px 定宽槽（文件夹/状态点居中 → 圆心 x=31、标题左缘 49） */
+/* P11 review P2: drawer 18px fixed slot (folder/status dot centered -> cx=31, title left edge=49) */
 .pm-drawer-slot {
   display: inline-flex;
   align-items: center;

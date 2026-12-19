@@ -1,10 +1,10 @@
 "use strict";
-/** 设备在线时的会话正文：只留在内存里转给网页，不写入 data/。 */
+/** Session transcripts while a device is online: kept in memory only to forward to viewers, never written to data/. */
 const { send, broadcast, hasCap } = require("./wire");
 
 const ARCHIVE_MAX_BYTES = 200 * 1024;
-// 每台设备最多缓存多少份会话正文（与 maxSessionsListed 默认值对齐）：
-// 归档只进不出会让长命 relay 的内存随打开过的会话数线性涨，按 LRU 淘汰最久没被重推的。
+// Maximum number of cached session transcripts per device (aligned with default maxSessionsListed):
+// an unbounded cache would grow memory linearly with opened sessions on a long-lived relay, so evict by LRU.
 const ARCHIVE_MAX_SESSIONS = 200;
 
 /**
@@ -87,7 +87,7 @@ function sanitizeArchive(session) {
   return body;
 }
 
-/** 归档键：与 sanitizeArchive 的 id 校验同口径；不合法返回 ""（不可能命中已有条目）。 */
+/** Archive key: matches sanitizeArchive's id check; returns "" when invalid (never matches an existing entry). */
 function archiveKey(session) {
   const id = session && typeof session.id === "string" ? session.id.trim() : "";
   return id && id.length <= 200 ? id : "";
@@ -97,15 +97,15 @@ function storeSessionArchive(deviceRecord, session) {
   const sanitized = sanitizeArchive(session);
   if (!deviceRecord) return null;
   if (!sanitized) {
-    // 新正文被拒（超 200KB 上限/非法 id）时，同 id 的旧副本必须一起丢掉：
-    // 留着它 → 后打开的网页重放的是上一版正文，界面显示的内容与设备当前会话不一致
-    // （报告：超限归档被拒后旧版本滞留）。删掉只是少一条缓存，网页会按需重新拉全文。
+    // When a new body is rejected (over the 200KB limit or invalid id), evict any old copy with the same id:
+    // keeping it makes later viewers replay an outdated snapshot that disagrees with the device's current session
+    // (report: stale version lingering after oversize archive rejection). Dropping it just clears the cache; viewers refetch on demand.
     const id = archiveKey(session);
     if (id && deviceRecord.archives) deviceRecord.archives.delete(id);
     return null;
   }
   if (!deviceRecord.archives) deviceRecord.archives = new Map();
-  // 重新推同一份正文 = 最近使用：先删再写，Map 的插入顺序即 LRU 顺序。
+  // Re-pushing the same body counts as recently used: delete then re-insert so Map insertion order tracks LRU.
   deviceRecord.archives.delete(sanitized.id);
   deviceRecord.archives.set(sanitized.id, sanitized);
   while (deviceRecord.archives.size > ARCHIVE_MAX_SESSIONS) {
@@ -117,8 +117,8 @@ function storeSessionArchive(deviceRecord, session) {
 }
 
 function broadcastSessionArchive(rooms, deviceId, session, config, accountId) {
-  // 实时路径也必须走 sanitize：调用方直接传原始对象时，200KB 上限与回放口径才一致
-  // （报告 relay 中-6：广播原始对象会让上限形同虚设）。
+  // Sanitize the live path too so the 200KB limit matches the replay path when callers pass a raw object
+  // (report relay M-6: broadcasting raw objects bypassed the size limit).
   const sanitized = sanitizeArchive(session);
   if (!sanitized) return false;
   const sealed = isSealedArchive(sanitized);
@@ -131,7 +131,7 @@ function broadcastSessionArchive(rooms, deviceId, session, config, accountId) {
   return true;
 }
 
-/** 后打开的网页也要拿到已经读过的正文。一帧一帧让出事件循环，不挡住 auth_result。 */
+/** Deliver already-fetched transcripts to newly connected viewers, yielding to the event loop per frame so auth_result is not blocked. */
 function replaySessionArchives(socket, devices, config, accountId) {
   const canSealed = hasCap(socket, "crypto.content");
   const targetAccount = accountId || (socket && socket._state && socket._state.accountId) || "";

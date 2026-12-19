@@ -1,13 +1,14 @@
 /**
- * composer 的框下状态行与占位（plan §7.3 composer-keyboard、P5.5 c 线；design §1.6、§4.7、§6.4，D-02 / D-08 / K08 / 决定 8）。
- * 纯函数，node --test 直接加载。ComposerContainer 从 relay 取一片交给这里，得到 PiComposerDock 的 placeholder 与 status。
- * 原因一律由 composerReasonOf 算（D14）；占位只有四种短句；缺数据的段整段不出（§1.9）。
+ * Composer under-box status row and placeholder (plan §7.3 composer-keyboard, P5.5 lane c; design §1.6, §4.7, §6.4, D-02 / D-08 / K08 / decision 8).
+ * Pure function loaded directly by node --test. ComposerContainer passes a slice of relay to get PiComposerDock placeholder and status.
+ * Reason always comes from composerReasonOf (D14); placeholder uses four short phrases only; segments lacking data are omitted (§1.9).
  */
 import type { ComposerStateId } from "../../chat/composerMachine.ts"
 import type { PiBlockedBy } from "./composerButton.ts"
 import { composerReasonOf, type PiReasonDevice, type PiReasonLink } from "./composerReason.ts"
+import { t } from "../../i18n/index.ts"
 
-/** 与 components/pi/composer 的 PiStatusRowData 同形（这里只写容器会给的字段） */
+/** Same shape as PiStatusRowData in components/pi/composer (lists only fields supplied by container) */
 export type PiComposerStatus = {
   device?: string
   branch?: string | null
@@ -23,38 +24,38 @@ export type PiComposerStatus = {
 }
 
 export type PiComposerViewInput = {
-  /** relay.composer.state（deriveComposer，不改写） */
+  /** relay.composer.state (deriveComposer, unmodified) */
   state: ComposerStateId
-  /** relay.composer.blockReason：S7 的 revoked / readonly 进原因 */
+  /** relay.composer.blockReason: S7 revoked / readonly goes into reason */
   blockReason?: string | null
-  /** relay.composer.overLimit：框下红字"太长了" */
+  /** relay.composer.overLimit: red text "Too long" under box */
   overLimit?: boolean
   blockedBy: PiBlockedBy | undefined
-  /** 连接口径（linkView 的 kind；浏览器断网时容器按 reconnecting 给） */
+  /** Link kind (linkView.kind; container passes reconnecting when browser is offline) */
   link: PiReasonLink
-  /** 当前会话的设备；不在设备模式时为 null */
+  /** Device for current session; null when not in device mode */
   device: PiReasonDevice
-  /** false = 只点选、还没载入的会话 */
+  /** false = selected only, session not loaded yet */
   loaded: boolean
-  /** S2 超过 200ms 还没 ack（容器计时） */
+  /** S2 exceeded 200ms without ack (timed by container) */
   slowAck?: boolean
-  /** relay.busy：运行中出投递选择器和行尾 Spinner */
+  /** relay.busy: shows delivery selector and trailing Spinner while running */
   busy: boolean
-  /** relay.sendMode（auto / steer / follow_up） */
+  /** relay.sendMode (auto / steer / follow_up) */
   sendMode?: string | null
-  /** get_git_branch 的 branch；没有就是 null */
+  /** get_git_branch branch; null if absent */
   branch?: string | null
-  /** usage.contextUsage 的读数（contextReadout 之后）：state ok 且有比例时才可信 */
+  /** usage.contextUsage reading (after contextReadout): trusted only when state is ok with a ratio */
   context?: { state: "none" | "untrusted" | "ok"; percent: number | null } | null
-  /** extStatus.statuses 的值（K08） */
+  /** extStatus.statuses values (K08) */
   extra?: readonly string[] | null
-  /** 外壳 a 线给的整宽复制框（手机，attach 命令等） */
+  /** Full-width copy box from shell lane a (mobile, attach command, etc.) */
   copy?: string
-  /** 上一个回合以出错结束（回合结束播报区读） */
+  /** Previous turn ended in error (read by turn-end live region) */
   turnError?: boolean
 }
 
-export const PI_OVERLIMIT_NOTE = "太长了，最多 100000 字"
+export const PI_OVERLIMIT_NOTE = t("Too long; maximum 100000 characters")
 
 /**
  * Device segment of the status row: a fixed English platform label instead of the
@@ -71,18 +72,18 @@ export function thisDeviceLabelOf(platform: string | null | undefined): string |
   return null
 }
 
-/** 投递选择器的值：sendMode 是 follow_up 时"等这轮结束"，其余（auto / steer）按默认"插入当前回合"（决定 10） */
+/** Delivery selector value: "follow_up" when sendMode is follow_up (wait for turn end), else default "steer" (inject into current turn) (decision 10) */
 export function deliveryOf(sendMode: string | null | undefined): "steer" | "follow_up" {
   return sendMode === "follow_up" ? "follow_up" : "steer"
 }
 
 /**
- * placeholder + status。规则：
- * - 原因（note / tone / live）来自 composerReasonOf；showDevice false 时不写设备（原因里已经有设备名），分支跟着设备走。
- * - 没有别的原因、输入超长时写红字"太长了，最多 100000 字"。
- * - 运行中：投递选择器 + 行尾 Spinner。
- * - 上下文：只在窗口可信时给 percent（百分点），状态行自己判断 ≥ 70% 才出预警环（决定 8）。
- * - extra：扩展 statuses 原样给，段数 / 字数上限由状态行截（K08）；手机有原因时状态行自己不显示。
+ * placeholder + status. Rules:
+ * - reason (note / tone / live) comes from composerReasonOf; omit device when showDevice is false (reason already names it); branch follows device.
+ * - When there is no other reason and input exceeds limit, show red text "Too long, max 100000 characters".
+ * - Running: delivery selector + trailing Spinner.
+ * - Context: provide percent (percentage points) only when window is trusted; status row shows warning ring only at >= 70% (decision 8).
+ * - extra: pass extension statuses through verbatim; status row caps segment / char counts (K08); mobile status row hides itself when a reason is present.
  */
 export function composerViewOf(input: PiComposerViewInput): { placeholder: string; status: PiComposerStatus } {
   const s7 = input.blockReason === "revoked" || input.blockReason === "readonly" ? input.blockReason : null
@@ -96,7 +97,7 @@ export function composerViewOf(input: PiComposerViewInput): { placeholder: strin
     status.device = deviceLabel
     if (input.branch) status.branch = input.branch
   }
-  // 审批卡挡着输入（D-08）时不出投递选择器和行尾 Spinner：输入只读，投递方式无从谈起；回合在跑由流里的审批卡和停止钮表达（design b/approval-waiting）
+  // Hide delivery selector and trailing Spinner while an approval card blocks input (D-08): input is read-only so delivery mode is irrelevant; running turn is shown by approval card and stop button (design b/approval-waiting)
   if (input.busy && input.blockedBy !== "approval") {
     status.delivery = deliveryOf(input.sendMode)
     status.running = true
@@ -118,5 +119,5 @@ export function composerViewOf(input: PiComposerViewInput): { placeholder: strin
   return { placeholder: reason.placeholder, status }
 }
 
-/** S2 慢 ack 的阈值（design §1.6：ack 超过 200ms 才写"发送中…"） */
+/** S2 slow-ack threshold (design §1.6: show "Sending..." only after ack exceeds 200ms) */
 export const PI_SLOW_ACK_MS = 200

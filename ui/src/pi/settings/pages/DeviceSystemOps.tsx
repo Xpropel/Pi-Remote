@@ -25,6 +25,7 @@ import {
 } from "./systemOpsLogic"
 import { SystemOpsConfirm } from "./SystemOpsConfirm"
 import { useSystemOps, type SystemOpsRelayLike } from "./useSystemOps"
+import { t } from "../../../i18n/index.ts"
 
 export interface DeviceSystemOpsProps {
   relay: SystemOpsRelayLike
@@ -71,17 +72,15 @@ export function DeviceSystemOps({ relay, device, rooms }: DeviceSystemOpsProps) 
   if (ops.loadPhase === "loading") {
     return (
       <div className="settings-device-ops" data-settings-device-ops={device.id}>
-        <span className="settings-ops-note">正在读取设备信息…</span>
+        <span className="settings-ops-note">{t("Reading device information…")}</span>
       </div>
     )
   }
   if (ops.loadPhase === "error" || !ops.diag) {
     return (
       <div className="settings-device-ops" data-settings-device-ops={device.id}>
-        <span className="settings-ops-note is-error">{ops.loadError || "读取设备信息失败"}</span>
-        <button type="button" className="settings-device-action" onClick={ops.reload}>
-          重试
-        </button>
+        <span className="settings-ops-note is-error">{ops.loadError || t("Failed to read device information")}</span>
+        <button type="button" className="settings-device-action" onClick={ops.reload}>{t("Retry")}</button>
       </div>
     )
   }
@@ -129,9 +128,7 @@ export function DeviceSystemOps({ relay, device, rooms }: DeviceSystemOpsProps) 
             <span>{compactSystemOpLabelOf(row)}</span>
           </button>
         ))}
-        <button type="button" className="settings-device-action settings-ops-refresh" disabled={running} onClick={ops.reload}>
-          刷新
-        </button>
+        <button type="button" className="settings-device-action settings-ops-refresh" disabled={running} onClick={ops.reload}>{t("Refresh")}</button>
       </div>
       {summary.runningRow ? (
         <div className="settings-ops-foot">
@@ -142,7 +139,7 @@ export function DeviceSystemOps({ relay, device, rooms }: DeviceSystemOpsProps) 
         </div>
       ) : summary.failedRow ? (
         <div className="settings-op-error">
-          {summary.failedRow.title}：{summary.failedRow.errorText || summary.failedRow.description}
+          {summary.failedRow.title}{t(":")}{summary.failedRow.errorText || summary.failedRow.description}
         </div>
       ) : summary.okText || summary.warnText || summary.mutedText ? (
         <div className="settings-ops-foot">

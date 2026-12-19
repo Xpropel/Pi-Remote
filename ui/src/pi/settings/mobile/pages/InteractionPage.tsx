@@ -1,9 +1,9 @@
 /**
- * 手机端设置 · 交互（手机专属第 13 页）。
+ * Mobile Settings · Interaction (mobile-exclusive page 13).
  *
- * 唯一设置项 = 移动端交互 UI 二选一；写的是宿主 ui.prefs.mobileNav（不是设置页自己的
- * pi_remote_pi_settings_v2），默认列表式，切换立即生效、仅影响移动端。
- * 文案逐字取 @/pi/mobile/types 的 PI_MOBILE_NAV_COPY（三套共用，不得改写）。
+ * Sole setting = mobile navigation UI toggle; writes host ui.prefs.mobileNav (not Settings' own
+ * pi_remote_pi_settings_v2), defaults to list view, takes effect immediately on mobile only.
+ * Copy comes verbatim from PI_MOBILE_NAV_COPY in @/pi/mobile/types (shared across all three shells; do not alter).
  */
 import { Check } from "lucide-react"
 import { PI_MOBILE_NAV_COPY, type PiMobileNavMode } from "@/pi/mobile/types"

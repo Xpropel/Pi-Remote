@@ -1,7 +1,8 @@
-// 二维码设备链接（qr-pairing）网页侧纯逻辑测试。
-// 覆盖：pair_lookup / pair_approve 帧构造、#pair= hash 解析与取码清 hash、码形规整、
-// pair_lookup 回包清洗、过期判定、错误码 → 落地页处置映射（relay/pairLink.ts + relay/protocol.ts）。
-// 注意：本文件不在根 package.json 的 test 列名清单里，需要登记后才会随 npm test 跑。
+// Pure-logic tests for QR device pairing links (qr-pairing) on the web client.
+// Covers pair_lookup / pair_approve frame builders, #pair= hash parsing & clearing,
+// code normalization, pair_lookup response sanitization, expiry checks, and
+// error-code -> landing page handling (relay/pairLink.ts + relay/protocol.ts).
+// Note: this file is not listed in root package.json's test list; register it there to run with npm test.
 import test from "node:test"
 import assert from "node:assert/strict"
 
@@ -19,19 +20,19 @@ const {
 } = await import("../ui/src/relay/pairLink.ts")
 const { ADMIN_TOKEN_COPY, RelayError } = await import("../ui/src/relay/devices.ts")
 
-test("帧构造：pair_lookup 只带码，pair_approve 带码与管理员令牌，pair_create 不受影响", () => {
+test("frame builders: pair_lookup carries only code, pair_approve carries code and admin token, pair_create unchanged", () => {
   assert.deepEqual(pairLookupFrame("K7Q4MX2P"), { type: "pair_lookup", code: "K7Q4MX2P" })
   assert.deepEqual(pairApproveFrame("K7Q4MX2P", "adm"), { type: "pair_approve", code: "K7Q4MX2P", adminToken: "adm" })
   assert.deepEqual(pairCreateFrame("adm"), { type: "pair_create", adminToken: "adm" })
 })
 
-test("码规整：不分大小写、忽略短横线与空格；长度/字母表不对返回空串", () => {
+test("code normalization: case-insensitive, ignores hyphens and spaces; rejects wrong length or alphabet", () => {
   assert.equal(normalizePairCodeInput("K7Q4MX2P"), "K7Q4MX2P")
   assert.equal(normalizePairCodeInput("k7q4-mx2p"), "K7Q4MX2P")
   assert.equal(normalizePairCodeInput(" K7Q4 MX2P "), "K7Q4MX2P")
   assert.equal(normalizePairCodeInput("K7Q4MX2"), "")
   assert.equal(normalizePairCodeInput("K7Q4MX2PP"), "")
-  // 字母表去掉易混字符：0 / 1 / I / O 都不合法
+  // Alphabet omits ambiguous characters: 0 / 1 / I / O are invalid
   assert.equal(normalizePairCodeInput("K7Q4MX20"), "")
   assert.equal(normalizePairCodeInput("IIIIIIII"), "")
   assert.equal(normalizePairCodeInput(12345678), "")
@@ -40,7 +41,7 @@ test("码规整：不分大小写、忽略短横线与空格；长度/字母表�
   assert.equal(isPairCodeShape("nope"), false)
 })
 
-test("hash 解析：只认 pair 键，路由 hash 不命中", () => {
+test("hash detection: matches only the pair key; route hashes do not match", () => {
   assert.equal(pairHashHit("#pair=K7Q4MX2P"), true)
   assert.equal(pairHashHit("#pair="), true)
   assert.equal(pairHashHit("#/live"), false)
@@ -50,7 +51,7 @@ test("hash 解析：只认 pair 键，路由 hash 不命中", () => {
   assert.equal(pairHashHit("#"), false)
 })
 
-test("hash 取码：裸码直接用，带短横线/小写规整，非法值返回 null", () => {
+test("hash extraction: accepts bare or hyphenated/lowercase codes, returns null for invalid values", () => {
   assert.equal(pairCodeFromHash("#pair=K7Q4MX2P"), "K7Q4MX2P")
   assert.equal(pairCodeFromHash("#pair=k7q4-mx2p"), "K7Q4MX2P")
   assert.equal(pairCodeFromHash("#pair=SHORT"), null)
@@ -59,7 +60,7 @@ test("hash 取码：裸码直接用，带短横线/小写规整，非法值返�
   assert.equal(pairCodeFromHash("#x=1&pair=K7Q4MX2P"), "K7Q4MX2P")
 })
 
-test("takePairLinkFromLocation：命中即清 hash 并返回码；未命中不动 hash", () => {
+test("takePairLinkFromLocation: clears hash and returns code on hit; leaves hash untouched on miss", () => {
   const calls = []
   const hist = { replaceState: (data, unused, url) => calls.push(url) }
   const hit = takePairLinkFromLocation({ hash: "#pair=K7Q4MX2P", pathname: "/", search: "" }, hist)
@@ -77,9 +78,9 @@ test("takePairLinkFromLocation：命中即清 hash 并返回码；未命中不�
   assert.deepEqual(calls, [])
 })
 
-test("parsePairLookup：元数据齐全才认，name/platform 宽容缺省", () => {
-  assert.deepEqual(parsePairLookup({ name: "工作站", platform: "windows", expiresAt: 123456, checkDigits: "47" }), {
-    name: "工作站",
+test("parsePairLookup: requires complete metadata; defaults name/platform permissively", () => {
+  assert.deepEqual(parsePairLookup({ name: "Workstation", platform: "windows", expiresAt: 123456, checkDigits: "47" }), {
+    name: "Workstation",
     platform: "windows",
     expiresAt: 123456,
     checkDigits: "47",
@@ -93,7 +94,7 @@ test("parsePairLookup：元数据齐全才认，name/platform 宽容缺省", () 
   }
 })
 
-test("过期判定：剩余 <= 0 即过期", () => {
+test("expiry check: remaining <= 0 counts as expired", () => {
   assert.equal(pairLinkRemainMs(1000, 400), 600)
   assert.equal(pairLinkRemainMs(1000, 1000), 0)
   assert.equal(pairLinkExpired(1000, 999), false)
@@ -101,9 +102,9 @@ test("过期判定：剩余 <= 0 即过期", () => {
   assert.equal(pairLinkExpired(1000, 1500), true)
 })
 
-test("错误映射：已知码给明确处置，未知码回退通用文案", () => {
-  assert.equal(pairLinkError(new RelayError("pair_invalid", "配对码无效")).kind, "invalid")
-  assert.equal(pairLinkError(new RelayError("pair_expired", "配对码已过期，请重新生成")).kind, "expired")
+test("error mapping: known codes map to explicit kinds, unknown codes fall back to generic text", () => {
+  assert.equal(pairLinkError(new RelayError("pair_invalid", "Invalid pairing code")).kind, "invalid")
+  assert.equal(pairLinkError(new RelayError("pair_expired", "Pairing code expired. Please generate a new one")).kind, "expired")
   const admin = pairLinkError(new RelayError("admin_required", "x"))
   assert.equal(admin.kind, "admin")
   assert.equal(admin.text, ADMIN_TOKEN_COPY.invalid)
@@ -113,6 +114,6 @@ test("错误映射：已知码给明确处置，未知码回退通用文案", ()
   assert.equal(pairLinkError(new RelayError("result_unknown", "x")).kind, "unknown-result")
   const timeout = pairLinkError(new RelayError("timeout", "x"))
   assert.equal(timeout.kind, "generic")
-  assert.equal(timeout.text, "本机没有回应，请重试")
+  assert.equal(timeout.text, "No response from local device; please try again")
   assert.deepEqual(pairLinkError(new Error("boom")), { kind: "generic", text: "boom" })
 })

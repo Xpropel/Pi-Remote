@@ -6,18 +6,18 @@ import { encryptTextCt, remoteEchoMatchesText, remoteHashOf } from "./crypto";
 import { formatBytes } from "./session-files";
 import { settingsFilePath, settingsReadFile } from "./config-bridge";
 
-/* ---------- 远程消息注入 ---------- */
-/** pi 会同步拒绝不了、只能事后发现的情况先拦下（压缩中 prompt 必抛；没模型必抛） */
+/* ---------- Remote message injection ---------- */
+/** Catch cases pi cannot reject synchronously and only surfaces later (compacting and missing model always throw) */
 export function bridgeCannotPrompt(bridge: any): RemoteError | null {
-  if (!bridge.pi) return new RemoteError("not_ready", "扩展未就绪");
-  if (bridge.compacting) return new RemoteError("compacting", "pi 正在压缩上下文，消息未注入（压缩结束后重发）");
+  if (!bridge.pi) return new RemoteError("not_ready", "Extension is not ready");
+  if (bridge.compacting) return new RemoteError("compacting", "pi is compacting context; message was not injected (resend after compaction finishes)");
   try {
-    if (bridge.ctx && "model" in bridge.ctx && !bridge.ctx.model) return new RemoteError("no_model", "pi 未选择模型，消息未注入");
+    if (bridge.ctx && "model" in bridge.ctx && !bridge.ctx.model) return new RemoteError("no_model", "No model selected in pi; message was not injected");
   } catch {}
   return null;
 }
 
-/** get_commands 清单（pi 扩展 API）；读不到返回 null，调用方不得据此拒绝命令。 */
+/** get_commands catalog (pi extension API); returns null if unavailable (callers must not reject commands based on null). */
 export function bridgeCommandCatalog(bridge: any): any[] | null {
   try {
     if (!bridge.pi || typeof bridge.pi.getCommands !== "function") return null;
@@ -28,7 +28,7 @@ export function bridgeCommandCatalog(bridge: any): any[] | null {
   }
 }
 
-/** 展开注入时判断是不是已注册的扩展命令：扩展命令在 pi 里先于压缩/模型检查执行。 */
+/** When expanding on injection, check whether it's a registered extension command: extension commands run before compaction/model checks in pi. */
 export function bridgeIsExtensionCommand(bridge: any, text: string): boolean {
   try {
     const name = String(text || "").replace(/^\//, "").split(/\s+/, 1)[0];
@@ -42,32 +42,32 @@ export function bridgeIsExtensionCommand(bridge: any, text: string): boolean {
 }
 
 /**
- * 注入一条 user 消息。pi 的契约（agent-session prompt()）：
- * - deliverAs 只在 pi 正忙时生效，空闲时被忽略、直接开新回合 → **恒传 steer**，
- *   不再"按 busy 预判 → 状态恰好翻转 → already processing"
- * - 扩展面的 pi.sendUserMessage 是 fire-and-forget：异步错误只进 pi 自己的错误通道，扩展收不到。
- *   所以送达只能观察：watchDelivery 等这条 user 消息真正出现（message_start/before_agent_start）
- * - expandPromptTemplates=true 只用于“明确选中 get_commands 里的资源命令”：pi 会展开模板/技能
- *   并直接派发扩展命令。此时最终出现的 user 消息是展开后的文本（扩展命令甚至不产生 user 消息），
- *   不能拿原文回显/等送达，否则会留下幽灵气泡或误报超时；结果看事件流和命令回包。
+ * Inject a user message. pi's contract (agent-session prompt()):
+ * - deliverAs only takes effect when pi is busy and is ignored when idle (starts a new turn) -> **always pass steer**,
+ *   avoiding "check busy -> state flips -> already processing" races.
+ * - pi.sendUserMessage is fire-and-forget: async errors only go to pi's own error channel, not back to the extension.
+ *   So delivery must be observed: watchDelivery waits for the user message to actually appear (message_start/before_agent_start).
+ * - expandPromptTemplates=true is only for commands explicitly picked from get_commands: pi expands templates/skills
+ *   and dispatches extension commands directly. The resulting user message is expanded (extension commands emit none),
+ *   so do not echo or watch the raw text (that would leave a ghost bubble or false timeout); rely on the event stream and command_result.
  */
 export function bridgeDeliverText(bridge: any, text: string, behavior: string, images?: any[], cid?: string, options?: { expandPromptTemplates?: boolean; queueId?: string }) {
   const expand = options?.expandPromptTemplates === true;
   const queueId = options?.queueId;
   const blocked = bridge.cannotPrompt();
-  // 扩展命令不经过模型；模板/技能仍需要模型，压缩中也应拒绝。
+  // Extension commands bypass the model; templates/skills still require a model and must be rejected during compaction.
   if (blocked && !(expand && bridge.isExtensionCommand(text))) throw blocked;
-  // 先在 TUI 通知区展示（不占用用户输入框、不随打字消失），再注入会话
-  bridge.notifyRemote(text || "（附图）");
-  // 回显先于注入发出：relay 存储里 remote 记录必然排在 pi 的 user message_end 之前，后者才能取代它
+  // Show in the TUI notification area first (doesn't occupy the input box or disappear on typing), then inject into session
+  bridge.notifyRemote(text || " (image attached)");
+  // Emit echo before injecting: ensures the relay stores the remote record before pi's user message_end so the latter supersedes it
   if (!expand) bridge.echoRemote(text, cid);
-  // 纯附图不塞空 text 块：content 只带 image 块（与 pi 原生纯附图消息同形）。
+  // Image-only messages don't add an empty text block: content contains only image blocks (matching pi's native shape).
   const content = images && images.length ? (text ? [{ type: "text", text }, ...images] : [...images]) : text;
-  // 送达观察必须先注册：sendUserMessage 可能同步触发 message_start，注册晚了这条就永远等不到确认。
-  // 纯附图没有文本指纹可对（deliveryMatches 对空键恒为 false），注册 watch 只会在超时后误报失败，
-  // 故不注册：送达由事件流本身呈现，队列项状态已由 injectRemoteQueueItem 先行标 injected。
+  // Register delivery watch before sending: sendUserMessage may trigger message_start synchronously.
+  // Image-only messages have no text fingerprint (deliveryMatches returns false for empty keys), so skip watch
+  // to avoid false timeouts; delivery appears on the event stream and the queue item is already marked injected by injectRemoteQueueItem.
   const watch = expand || !text ? null : bridge.watchDelivery(text, cid, queueId);
-  // 队列段位是 snake_case（follow_up）；prompt 路径可能是 camelCase（followUp）。
+  // Queue segments use snake_case (follow_up); prompt paths may use camelCase (followUp).
   const deliverAs = behavior === "followUp" || behavior === "follow_up" ? "followUp" : "steer";
   const sendOptions: any = { deliverAs };
   if (expand) sendOptions.expandPromptTemplates = true;
@@ -77,16 +77,16 @@ export function bridgeDeliverText(bridge: any, text: string, behavior: string, i
       r.catch((e: any) => {
         bridge.markRemoteQueueFailed(queueId, String(e?.message || e), remoteErrorCode(e));
         if (watch && bridge.dropDeliveryEntry(watch)) bridge.failRemote(text, String(e?.message || e), null, cid, remoteErrorCode(e));
-        // 展开注入没有待确认气泡，失败只能进日志；同步错误仍会从下面的 throw 变成 command_result。
-        else if (expand) log("展开命令注入失败:", String(e?.message || e));
+        // Expanded injections have no pending echo bubble, so failures can only be logged; sync errors still become command_result via the throw below.
+        else if (expand) log("Expanded command injection failed:", String(e?.message || e));
       });
     }
   } catch (e: any) {
     if (watch) bridge.dropDeliveryEntry(watch);
     const m = String(e?.message || e);
-    const err = /stale/i.test(m) ? new RemoteError("session_switched", "pi 引用已失效（会话切换/reload），消息未送达") : new RemoteError(remoteErrorCode(e), m);
-    // 回显已经发出去了：这里就把它标失败，调用方别再报一次。
-    // 展开注入没有回显气泡，让 command_result 直接把错误带回网页。
+    const err = /stale/i.test(m) ? new RemoteError("session_switched", "pi reference is stale (session switched or reloaded); message was not delivered") : new RemoteError(remoteErrorCode(e), m);
+    // Echo was already emitted: mark it failed here so callers don't report it twice.
+    // Expanded injections have no echo bubble, so command_result carries the error back to the web client.
     bridge.markRemoteQueueFailed(queueId, err.message, err.code);
     if (!expand) bridge.failRemote(text, err.message, null, cid, err.code);
     err.reported = true;
@@ -94,7 +94,7 @@ export function bridgeDeliverText(bridge: any, text: string, behavior: string, i
   }
 }
 
-/** 按 watchDelivery 返回的那一条精确移除（同文本多条在飞时不误删别的） */
+/** Remove the exact entry returned by watchDelivery (avoids removing another in-flight message with identical text). */
 export function bridgeDropDeliveryEntry(bridge: any, entry: any): boolean {
   const i = entry ? bridge.pendingDeliveries.indexOf(entry) : -1;
   if (i < 0) return false;
@@ -115,7 +115,7 @@ export function bridgeDropDelivery(bridge: any, text: string): boolean {
 export async function bridgeInject(bridge: any, text: string, cid?: string) {
   if (!text) return;
   try {
-    // 旧式 message 帧没有投递方式：忙时按 steer 进远程缓冲，等回合边界再注入。
+    // Legacy message frame has no delivery mode: buffer as steer while busy and inject at the turn boundary.
     if (!bridge.isIdleNow() || bridge.remoteQueue.some((item) => item.status === "pending")) {
       const blocked = bridge.cannotPrompt();
       if (blocked) throw blocked;
@@ -133,21 +133,20 @@ export function bridgeWatchDelivery(bridge: any, text: string, cid?: string, que
   const entry: any = { text, key: deliveryKey(text), at: Date.now(), timer: null, room: bridge.roomId, cid: cid || null, queueId: queueId || null };
   const check = () => {
     if (!bridge.pendingDeliveries.includes(entry)) return;
-    // 还在忙：排队消息要等当前工具/回合结束才被消费，**无条件继续等**。
-    // 旧实现用 10 分钟墙钟兜底，pi 跑长回合时会把还没被消费的消息误判失败，
-    // 之后消息真被消费也不翻案，网页很容易据此重发一遍。
+    // Still busy: queued messages wait until the current tool/turn ends, so **keep waiting unconditionally**.
+    // The old 10-minute wall-clock limit falsely failed messages during long turns and never reversed when later consumed, causing duplicate resends.
     if (!bridge.isIdleNow()) {
       entry.timer = setTimeout(check, DELIVERY_TIMEOUT_MS);
       return;
     }
-    // 已空闲：给排队消费留一轮窗口；超过总等待上限仍未出现这条 user 消息才判失败。
+    // Idle now: allow one queue-consumption window; fail only if the user message still hasn't appeared past the total wait cap.
     if (Date.now() - entry.at < DELIVERY_MAX_WAIT_MS) {
       entry.timer = setTimeout(check, DELIVERY_TIMEOUT_MS);
       return;
     }
     bridge.pendingDeliveries.splice(bridge.pendingDeliveries.indexOf(entry), 1);
-    bridge.markRemoteQueueFailed(entry.queueId, "pi 没有接收这条消息（可能正在压缩、模型/认证不可用，或被其他扩展拦截）", "timeout");
-    bridge.failRemote(text, "pi 没有接收这条消息（可能正在压缩、模型/认证不可用，或被其他扩展拦截）", entry.room, entry.cid, "timeout");
+    bridge.markRemoteQueueFailed(entry.queueId, "pi did not accept this message (it may be compacting, the model/auth may be unavailable, or another extension intercepted it)", "timeout");
+    bridge.failRemote(text, "pi did not accept this message (it may be compacting, the model/auth may be unavailable, or another extension intercepted it)", entry.room, entry.cid, "timeout");
   };
   entry.timer = setTimeout(check, DELIVERY_TIMEOUT_MS);
   bridge.pendingDeliveries.push(entry);
@@ -155,14 +154,14 @@ export function bridgeWatchDelivery(bridge: any, text: string, cid?: string, que
     const old = bridge.pendingDeliveries.shift();
     if (old) {
       clearTimeout(old.timer);
-      bridge.markRemoteQueueFailed(old.queueId, "等待送达确认的消息过多，这条未确认", "busy");
-      bridge.failRemote(old.text, "等待送达确认的消息过多，这条未确认", old.room, old.cid, "busy");
+      bridge.markRemoteQueueFailed(old.queueId, "Too many messages awaiting delivery confirmation; this message was not confirmed", "busy");
+      bridge.failRemote(old.text, "Too many messages awaiting delivery confirmation; this message was not confirmed", old.room, old.cid, "busy");
     }
   }
   return entry;
 }
 
-/** 换会话时，旧会话里还没确认送达的远程消息一律记失败（否则新会话的同文本会把它误结案） */
+/** On session switch, fail all unconfirmed remote messages from the old session (so identical text in the new session cannot falsely confirm them). */
 export function bridgeAbandonDeliveries(bridge: any, error: string) {
   const pending = bridge.pendingDeliveries.splice(0);
   for (const p of pending) {
@@ -172,8 +171,8 @@ export function bridgeAbandonDeliveries(bridge: any, error: string) {
   }
 }
 
-/** 观察到这条 user 消息进入 pi（开回合 / 消费排队）即确认送达。
- *  pi 的 user 消息不带 cid，只能按文本认；同文本有多条在等时先进先出，确认哪条就回哪条的 cid */
+/** Confirm delivery once the user message enters pi (turn start / queue consume).
+ *  pi user messages carry no cid, so match by text; FIFO when identical messages are pending. */
 export function bridgeTrackDelivery(bridge: any, event: any) {
   if (!bridge.pendingDeliveries.length) return;
   const t = event.type;
@@ -194,8 +193,8 @@ export function bridgeTrackDelivery(bridge: any, event: any) {
 }
 
 /**
- * 忙时 input：streamingBehavior 为 steer / followUp 才入队。空闲 prompt 不带这个字段，不记。
- * 不改 event.text。调用方必须 return undefined，避免把用户输入当成已处理。
+ * Busy input: record only when streamingBehavior is steer / followUp. Idle prompts omit this field.
+ * Do not mutate event.text. Callers must return undefined so user input isn't treated as handled.
  */
 export function bridgeNoteQueuedInput(bridge: any, event: any) {
   if (!event || typeof event !== "object") return;
@@ -207,9 +206,9 @@ export function bridgeNoteQueuedInput(bridge: any, event: any) {
   bridge.publishQueue();
 }
 
-/** user 的 message_start 对上就移出（先 steering 后 followUp）。message_end 不移。
- *  这次 message_start 之后，以及 agent_settled：pi 说没有待发就把两侧清掉（对歪的也清）。
- *  纯附图不能靠这一步：pi 1.0.2 正文为空时不从待发数组删除，hasPendingMessages() 一直为真。 */
+/** Remove on matching user message_start (steering first, then followUp); not on message_end.
+ *  After message_start and on agent_settled: if pi reports no pending messages, clear both queues (even mismatched entries).
+ *  Image-only items can't rely on that: pi 1.0.2 leaves empty-body items in the pending array so hasPendingMessages() stays true. */
 export function bridgeSyncOutboundQueue(bridge: any, event: any) {
   const t = event && event.type;
   if (t !== "message_start" && t !== "agent_settled") return;
@@ -220,8 +219,8 @@ export function bridgeSyncOutboundQueue(bridge: any, event: any) {
   bridge.publishQueue();
 }
 
-/** 纯附图（正文为空且 content 含 image）移出队首占位。有正文的仍只对队首用 deliveryKey/deliveryMatches。
- *  队首是「（附图）」时，跳过连续占位，后面的文字项逐条对上再移出。 */
+/** For image-only messages (empty text, content has image), pop the placeholder head. Text messages match the head with deliveryKey/deliveryMatches.
+ *  If the head is IMAGE_QUEUE_BODY, skip consecutive placeholders and remove the next matching text item. */
 export function bridgeConsumeQueuedUser(bridge: any, message: any) {
   const seen = msgText(message);
   if (!seen && contentHasImage(message)) {
@@ -234,14 +233,14 @@ export function bridgeConsumeQueuedUser(bridge: any, message: any) {
   bridge.shiftDeliveredText(bridge.followUpQueue, seenKey);
 }
 
-/** 队首是「（附图）」就移出一格。有正文的队首留给文字匹配。 */
+/** Pop one IMAGE_QUEUE_BODY placeholder from the head; leave text heads for text matching. */
 export function bridgeShiftPlaceholderHead(bridge: any, queue: string[]): boolean {
   if (queue[0] !== IMAGE_QUEUE_BODY) return false;
   queue.shift();
   return true;
 }
 
-/** 有正文的项只认队首。队首是「（附图）」且对不上时，跳过连续占位，对上下一条文字就移出那一条。 */
+/** Text items normally match only the head. If the head is IMAGE_QUEUE_BODY and doesn't match, skip consecutive placeholders and remove the next matching text item. */
 export function bridgeShiftDeliveredText(bridge: any, queue: string[], seenKey: string): boolean {
   if (!seenKey || !queue.length) return false;
   if (deliveryMatches(deliveryKey(queue[0]), seenKey)) {
@@ -271,8 +270,8 @@ export function bridgeClearQueueIfIdle(bridge: any) {
   bridge.followUpQueue.length = 0;
 }
 
-/** 两侧都带上，每项 {role, content}。内容没变不发；从有到无发空数组。
- *  镜像里是全文；这一帧每条 content 只留前 8000 字。 */
+/** Send both sides as {role, content} arrays. Skip when unchanged; send empty arrays when drained.
+ *  Mirror holds full text; this frame clips each content item to the first 8000 chars. */
 export function bridgePublishQueue(bridge: any) {
   if (!bridge.roomId) return;
   const sig = JSON.stringify(bridge.steeringQueue) + "\n" + JSON.stringify(bridge.followUpQueue);
@@ -283,24 +282,24 @@ export function bridgePublishQueue(bridge: any) {
   bridge.forward({ type: "queue_update", steering, followUp }, false);
 }
 
-/* ---------- 远程自管待发缓冲 ---------- */
+/* ---------- Self-managed remote pending queue ---------- */
 
-/** queue_get / remote_queue_state 共用的快照形状。 */
+/** Shared snapshot shape for queue_get / remote_queue_state. */
 export function bridgeRemoteQueueSnapshot(bridge: any): { rev: number; items: any[] } {
   return { rev: bridge.remoteQueueRev, items: bridge.remoteQueue.map(projectRemoteQueueItem) };
 }
 
-/** 广播整份状态（不增量）。relay 按房间缓存，新 viewer 订阅时补发。 */
+/** Broadcast full state (not incremental). Relay caches per room and replays to newly subscribed viewers. */
 export function bridgePublishRemoteQueue(bridge: any) {
   if (!bridge.roomId) return;
   try {
     bridge.forward({ type: "remote_queue_state", rev: bridge.remoteQueueRev, items: bridge.remoteQueue.map(projectRemoteQueueItem) }, false);
   } catch (e: any) {
-    log("远程待发状态广播失败:", e?.message);
+    log("Failed to broadcast remote queue state:", e?.message);
   }
 }
 
-/** 终态只留最近若干条：pending 永远保留，已注入/失败从最旧开始修剪。 */
+/** Keep only the latest terminal entries: pending items are always kept; oldest injected/failed items are trimmed first. */
 export function bridgeTrimRemoteQueue(bridge: any) {
   const terminal = bridge.remoteQueue.reduce((n, item) => n + (item.status === "pending" ? 0 : 1), 0);
   let excess = terminal - REMOTE_QUEUE_TERMINAL_MAX;
@@ -314,18 +313,18 @@ export function bridgeTrimRemoteQueue(bridge: any) {
   });
 }
 
-/** 入队后版本 +1 并广播。所有状态变化都走这里，网页只需整帧替换。 */
+/** Bump revision and broadcast after changes. All state transitions go through here so web clients simply replace the snapshot. */
 export function bridgeTouchRemoteQueue(bridge: any) {
   bridge.trimRemoteQueue();
   bridge.remoteQueueRev += 1;
   bridge.publishRemoteQueue();
 }
 
-/** 忙时远程消息进入扩展缓冲；返回完整条目供命令回包带 queueId。 */
+/** Buffer a remote message while busy; returns the full item so command_result can include queueId. */
 export function bridgeEnqueueRemoteMessage(bridge: any, segment: RemoteQueueSegment, text: string, images: any[], cid?: string | null): RemoteQueueItem {
   const pending = bridge.remoteQueue.reduce((n, item) => n + (item.status === "pending" ? 1 : 0), 0);
   if (pending >= REMOTE_QUEUE_PENDING_MAX) {
-    throw new RemoteError("busy", `远程待发消息已有 ${pending} 条，等前面的消息注入后再试`);
+    throw new RemoteError("busy", `There are already ${pending} remote pending messages; wait for earlier ones to be injected before retrying`);
   }
   const item: RemoteQueueItem = {
     id: newRemoteQueueId(),
@@ -346,7 +345,7 @@ export function bridgeFindRemoteQueueItem(bridge: any, id: string): RemoteQueueI
   return bridge.remoteQueue.find((item) => item.id === id);
 }
 
-/** 注入失败/取消/切会话：只改 pending/injected 为 failed（终态），已 failed 不重复写。 */
+/** Injection failure / cancel / session switch: transition pending/injected to failed (terminal); ignore already failed items. */
 export function bridgeMarkRemoteQueueFailed(bridge: any, queueId: string | null | undefined, error: string, code?: string) {
   if (!queueId) return;
   const item = bridge.findRemoteQueueItem(queueId);
@@ -358,7 +357,7 @@ export function bridgeMarkRemoteQueueFailed(bridge: any, queueId: string | null 
   bridge.touchRemoteQueue();
 }
 
-/** 当前房间的待发消息整批失败（停止/切会话）。有 cid 的补一条失败帧，网页乐观气泡能落成失败。 */
+/** Fail all pending messages in the current room (stop/session switch). Emit failure frames for items with cid so optimistic bubbles update. */
 export function bridgeFailAllPendingRemoteQueue(bridge: any, error: string, code: string, room?: string | null) {
   const pending = bridge.remoteQueue.filter((item) => item.status === "pending");
   if (!pending.length) return;
@@ -375,39 +374,38 @@ export function bridgeFailAllPendingRemoteQueue(bridge: any, error: string, code
   }
 }
 
-/** 队列状态（命令 queue_get）：无 id → 整份快照（投影形，正文可能带 truncated 标记）；
- *  带 id → 单条投影；带 id 且 full=true → 单条带全文（R3-3 第 1 项：编辑截断条目时
- *  按需拉取，只走命令回包一次性通道，不进状态帧/relay 补发缓存）。全文超过
- *  REMOTE_QUEUE_FULL_TEXT_MAX_BYTES 时明确报 payload_too_large，不截断冒充全文。 */
+/** Queue status (queue_get): no id -> full projected snapshot (text may carry truncated);
+ *  with id -> single projected item; with id and full=true -> single item with full text (fetched on demand when editing
+ *  truncated entries; sent only on the one-shot command_result, never in state frames or relay cache).
+ *  Rejects with payload_too_large if full text exceeds REMOTE_QUEUE_FULL_TEXT_MAX_BYTES instead of truncating silently. */
 export function bridgeCmdQueueGet(bridge: any, args?: any) {
   const id = typeof args?.id === "string" ? args.id : "";
   if (!id) return bridge.remoteQueueSnapshot();
   const item = bridge.findRemoteQueueItem(id);
-  if (!item) throw new RemoteError("not_found", "待发消息不存在或已被移除：" + id);
+  if (!item) throw new RemoteError("not_found", "Pending message not found or already removed: " + id);
   const projected = projectRemoteQueueItem(item);
   if (args?.full !== true) return { ok: true, rev: bridge.remoteQueueRev, item: projected };
   const bytes = Buffer.byteLength(item.text, "utf8");
   if (bytes > REMOTE_QUEUE_FULL_TEXT_MAX_BYTES) {
-    throw new RemoteError("payload_too_large", "这条待发消息全文约 " + formatBytes(bytes) + "，超过单条全文拉取上限 " + formatBytes(REMOTE_QUEUE_FULL_TEXT_MAX_BYTES) + "；请在本机查看全文");
+    throw new RemoteError("payload_too_large", "This pending message is about " + formatBytes(bytes) + ", exceeding the per-message fetch limit of " + formatBytes(REMOTE_QUEUE_FULL_TEXT_MAX_BYTES) + ". View the full text on the host.");
   }
   return { ok: true, rev: bridge.remoteQueueRev, item: { ...projected, text: item.text, truncated: false, textLen: item.text.length } };
 }
 
-/** queue_edit：只改 pending 的正文，id、段位、来源、图片、数组位置都不动。
- *  乐观并发（C-8）：args.baseHash 是编辑方开始编辑时拿到的全文指纹，带了就必须
- *  与现值一致——他端在此期间改过即明确报 queue_conflict，让 UI 提示重拉，
- *  不许旧稿无声覆盖。不带 baseHash 的老客户端不校验（兼容口径，与 A-6 同路）。 */
+/** queue_edit: edit only a pending item's text; id, segment, source, images, and queue position remain unchanged.
+ *  Optimistic concurrency (C-8): args.baseHash is the full-text hash observed when editing started; if provided and
+ *  stale, fail with queue_conflict so the UI prompts to reload instead of silently overwriting. Older clients omitting baseHash skip this check. */
 export function bridgeCmdQueueEdit(bridge: any, args: any) {
   const id = typeof args?.id === "string" ? args.id : "";
-  if (!id) throw new RemoteError("bad_args", "queue_edit 需要 id");
+  if (!id) throw new RemoteError("bad_args", "queue_edit requires id");
   const text = typeof args?.text === "string" ? args.text : "";
-  if (!text.trim()) throw new RemoteError("bad_args", "queue_edit 需要非空 text");
+  if (!text.trim()) throw new RemoteError("bad_args", "queue_edit requires non-empty text");
   const item = bridge.findRemoteQueueItem(id);
-  if (!item) throw new RemoteError("not_found", "待发消息不存在或已被移除：" + id);
-  if (item.status !== "pending") throw new RemoteError("queue_locked", "这条消息已注入 pi，不能修改或取消");
+  if (!item) throw new RemoteError("not_found", "Pending message not found or already removed: " + id);
+  if (item.status !== "pending") throw new RemoteError("queue_locked", "This message has already been injected into pi and cannot be edited or canceled");
   const baseHash = typeof args?.baseHash === "string" ? args.baseHash : "";
   if (baseHash && baseHash !== remoteQueueTextHash(item.text)) {
-    throw new RemoteError("queue_conflict", "这条待发消息已被其他端修改，请重新加载全文后再编辑");
+    throw new RemoteError("queue_conflict", "This pending message has been modified by another client. Reload the full text before editing.");
   }
   item.text = text;
   item.updatedAt = Date.now();
@@ -415,19 +413,19 @@ export function bridgeCmdQueueEdit(bridge: any, args: any) {
   return { ok: true, rev: bridge.remoteQueueRev, item: projectRemoteQueueItem(item) };
 }
 
-/** queue_cancel：只删除 pending；已注入/失败明确拒绝，不伪装成功。
- *  删除前先把对象置为取消终态：cmdQueueSend 在打断 pi 的等待窗口里持有同一条引用，
- *  取消后它必须能看到「已取消」，不能再按 pending 注入。 */
+/** queue_cancel: remove only pending items; reject injected/failed instead of pretending success.
+ *  Mark the object canceled before splicing: cmdQueueSend may hold the same reference while waiting for abort,
+ *  and must observe cancellation instead of injecting it. */
 export function bridgeCmdQueueCancel(bridge: any, args: any) {
   const id = typeof args?.id === "string" ? args.id : "";
-  if (!id) throw new RemoteError("bad_args", "queue_cancel 需要 id");
+  if (!id) throw new RemoteError("bad_args", "queue_cancel requires id");
   const index = bridge.remoteQueue.findIndex((item) => item.id === id);
-  if (index < 0) throw new RemoteError("not_found", "待发消息不存在或已被移除：" + id);
+  if (index < 0) throw new RemoteError("not_found", "Pending message not found or already removed: " + id);
   const item = bridge.remoteQueue[index];
-  if (item.status !== "pending") throw new RemoteError("queue_locked", "这条消息已注入 pi，不能修改或取消");
+  if (item.status !== "pending") throw new RemoteError("queue_locked", "This message has already been injected into pi and cannot be edited or canceled");
   item.status = "failed";
   item.canceled = true;
-  item.error = "这条待发消息已被取消";
+  item.error = "This pending message has been canceled";
   item.code = "aborted";
   item.updatedAt = Date.now();
   bridge.remoteQueue.splice(index, 1);
@@ -435,11 +433,11 @@ export function bridgeCmdQueueCancel(bridge: any, args: any) {
   return { ok: true, rev: bridge.remoteQueueRev, id };
 }
 
-/** 把一条 pending 交给 pi；先落 injected 再注入，成功后不可再编辑。
- *  注入失败由 deliverText 的同步/异步路径按 queueId 标 failed。 */
+/** Hand a pending item to pi; mark injected before injecting so it can no longer be edited.
+ *  Injection failures mark it failed via deliverText's sync/async paths by queueId. */
 export function bridgeInjectRemoteQueueItem(bridge: any, item: RemoteQueueItem, forceSteer = false) {
-  // 注入前复查：条目必须仍在队列且仍是 pending。打断等待期间被取消/被清空的条目，
-  // 即使调用方还握着旧引用，也绝不注入（取消了的消息发出去是最伤信任的竞态）。
+  // Recheck before injecting: item must still be in queue and pending. An item canceled or cleared during abort wait
+  // must never be injected even if the caller holds an old reference.
   if (item.status !== "pending" || item.canceled || !bridge.remoteQueue.includes(item)) return;
   const blocked = bridge.cannotPrompt();
   if (blocked) {
@@ -458,24 +456,24 @@ export function bridgeInjectRemoteQueueItem(bridge: any, item: RemoteQueueItem, 
   try {
     bridge.deliverText(item.text, forceSteer ? "steer" : item.segment, item.images, item.cid || undefined, { queueId: item.id });
   } catch (e: any) {
-    // deliverText 同步失败时已经发过 remote_message_failed；这里只补队列状态。
+    // Synchronous deliverText failure already emitted remote_message_failed; only update queue state here.
     bridge.markRemoteQueueFailed(item.id, String(e?.message || e), remoteErrorCode(e));
   }
 }
 
-/** queue_send：用户明确点“立即发送”，先打断当前 run，再把这条消息作为新 prompt 送达。
- *  pi 的 steer 只是在当前 assistant turn 的工具结束后插入，不会中断正在跑的工具；
- *  真正的“立即”必须先 abort，等会话空闲后再发送。 */
+/** queue_send: user explicitly clicked "Send now" — abort the current run first, then send this message as a new prompt.
+ *  pi's steer only inserts after the current assistant turn's tools finish and does not interrupt running tools;
+ *  truly immediate sending must abort and wait until idle. */
 export async function bridgeCmdQueueSend(bridge: any, args: any) {
   const id = typeof args?.id === "string" ? args.id : "";
-  if (!id) throw new RemoteError("bad_args", "queue_send 需要 id");
+  if (!id) throw new RemoteError("bad_args", "queue_send requires id");
   const item = bridge.findRemoteQueueItem(id);
-  if (!item) throw new RemoteError("not_found", "待发消息不存在或已被移除：" + id);
-  if (item.status !== "pending") throw new RemoteError("queue_locked", "这条消息已注入 pi，不能修改或取消");
+  if (!item) throw new RemoteError("not_found", "Pending message not found or already removed: " + id);
+  if (item.status !== "pending") throw new RemoteError("queue_locked", "This message has already been injected into pi and cannot be edited or canceled");
   const interrupt = args?.interrupt !== false;
   if (interrupt && !bridge.isIdleNow()) {
     if (!bridge.ctx || typeof bridge.ctx.abort !== "function") {
-      throw new RemoteError("unsupported", "当前上下文不支持中断，无法立即发送");
+      throw new RemoteError("unsupported", "Interrupt is not supported in the current context; cannot send immediately");
     }
     bridge.remoteQueueInterrupting = true;
     try {
@@ -489,28 +487,28 @@ export async function bridgeCmdQueueSend(bridge: any, args: any) {
         if (idle) break;
         await new Promise((res) => setTimeout(res, 150));
       }
-      if (!idle) throw new RemoteError("busy", "中断当前操作超时，消息仍在待发中；请稍后重试");
+      if (!idle) throw new RemoteError("busy", "Interrupting the current operation timed out; the message is still pending. Please try again later.");
     } finally {
       bridge.remoteQueueInterrupting = false;
     }
   }
-  // abort 等待期间条目可能被取消（queue_cancel 是插队命令）或被停止/切会话标失败：
-  // 先复查再注入，绝不把用户已取消的消息发出去。
+  // During the abort wait, the item may have been canceled (queue_cancel jumps the queue) or failed by stop/session switch:
+  // recheck before injecting so a canceled message is never sent.
   if (item.canceled || (item.status === "pending" && !bridge.remoteQueue.includes(item))) {
-    // 取消是用户意图，不是发送失败：按取消成功收尾，别给网页弹一条误导性的错误。
+    // Cancellation is user intent, not send failure: return canceled:true instead of a misleading error.
     return { ok: true, canceled: true, rev: bridge.remoteQueueRev, id: item.id };
   }
-  // 并发的另一条 queue_send 已经把它发出去：保持旧行为，按已注入成功返回。
+  // Another concurrent queue_send already injected it: preserve legacy behavior and return success.
   if (item.status === "injected") return { ok: true, rev: bridge.remoteQueueRev, item: projectRemoteQueueItem(item) };
-  if (item.status !== "pending") throw new RemoteError(item.code || "internal", item.error || "注入失败");
-  // 复查通过：abort 完成后标记 injected 并发送，失败会落 failed。
+  if (item.status !== "pending") throw new RemoteError(item.code || "internal", item.error || "Injection failed");
+  // Recheck passed: mark injected and send; failures mark it failed.
   bridge.injectRemoteQueueItem(item, true);
-  if (item.status === "failed") throw new RemoteError(item.code || "internal", item.error || "注入失败");
+  if (item.status === "failed") throw new RemoteError(item.code || "internal", item.error || "Injection failed");
   return { ok: true, rev: bridge.remoteQueueRev, item: projectRemoteQueueItem(item) };
 }
 
-/** 回合边界注入：turn_end 只放行 steer；agent_settled/空闲时按数组顺序放行全部。
- *  第一条还没到可注入段位就停住，绝不跳过它去注入后面的消息（保序）。 */
+/** Flush at turn boundary: turn_end releases only steer; agent_settled/idle releases all in FIFO order.
+ *  Stop at the first item whose segment isn't eligible yet so ordering is strictly preserved. */
 export function bridgeFlushRemoteQueue(bridge: any, kind: "turn_end" | "settled" | "idle" = "idle") {
   if (bridge.remoteQueueFlushing || bridge.remoteQueueInterrupting || !bridge.roomId) return;
   const allowFollowUp = kind !== "turn_end";
@@ -532,7 +530,7 @@ export function bridgeFlushRemoteQueue(bridge: any, kind: "turn_end" | "settled"
   }
 }
 
-/** 会话结束/换代：缓冲不跨会话。旧房间的 pending 记失败，有 cid 的补失败帧。 */
+/** Session end/switch: buffers do not cross sessions. Fail old pending items and emit failure frames for those with cid. */
 export function bridgeResetRemoteQueueForSession(bridge: any, error: string, code: string, room?: string | null) {
   bridge.failAllPendingRemoteQueue(error, code, room);
   if (bridge.remoteQueue.length) {
@@ -542,10 +540,10 @@ export function bridgeResetRemoteQueueForSession(bridge: any, error: string, cod
   bridge.publishRemoteQueue();
 }
 
-/** 注入失败回报：UI 把对应气泡标记为失败（否则双方静默分叉）。
- *  目标房间已不是当前房间（会话切换窗口）→ 顶层帧，relay 按 room 路由给原房间的观众 */
+/** Report injection failure so UI marks the matching bubble failed (otherwise client and host silently diverge).
+ *  If target room is no longer current (session-switch window), send as a top-level frame routed by relay to the original room. */
 export function bridgeFailRemote(bridge: any, text: string, error: string, room?: string | null, cid?: string | null, code?: string) {
-  log("注入失败:", error);
+  log("Injection failed:", error);
   const target = room || bridge.roomId;
   if (!target) return;
   // Phase 3 (tier b): for an enc room the failure frame must not carry
@@ -587,7 +585,7 @@ export function bridgeFailRemote(bridge: any, text: string, error: string, room?
   bridge.sendEvent({ type: "remote_message_failed", text, error, at: Date.now(), ...extra }, true);
 }
 
-/** 远程消息回显：发送方以外的观众立刻看到"谁发了什么"；pi 随后的同文本 user message_end 会取代它 */
+/** Remote message echo: lets viewers besides the sender see what was sent immediately; superseded by pi's matching user message_end. */
 export function bridgeEchoRemote(bridge: any, text: string, cid?: string) {
   if (!bridge.roomId) return;
   bridge.flushPending();
@@ -611,14 +609,13 @@ export function bridgeEchoRemote(bridge: any, text: string, cid?: string) {
   bridge.sendEvent(ev, true);
 }
 
-/** set_model：**必须传模型对象**——[探针 probe11] 实测 `pi.setModel(provider, modelId)`
- *  两参形式返回 false 且是 no-op（早期实现因此从未真正切过模型，E2E 也只断言了自定义 ok）。
- *  正确做法：先把 provider+modelId 解析成 modelRegistry 里的模型对象再 setModel(obj)。 */
+/** set_model: **must pass a model object** — verified via probe11 that `pi.setModel(provider, modelId)`
+ *  returns false and is a no-op. Resolve provider+modelId to a modelRegistry object before calling setModel(obj). */
 export async function bridgeCmdSetModel(bridge: any, args: any) {
   const mr = bridge.ctx && bridge.ctx.modelRegistry;
   let target: any = null;
-  // 官方解析路径：modelRegistry.find(provider, modelId)（preset.ts:134）；
-  // find 不可用时回退 getAll() 线性查找。
+  // Official lookup: modelRegistry.find(provider, modelId) (preset.ts:134);
+  // fall back to linear scan over getAll() if find is unavailable.
   try {
     if (mr && typeof mr.find === "function") target = mr.find(String(args.provider), String(args.modelId));
   } catch {}
@@ -629,54 +626,54 @@ export async function bridgeCmdSetModel(bridge: any, args: any) {
       }
     } catch {}
   }
-  if (!target) throw new RemoteError("not_found", "找不到模型：" + args.provider + "/" + args.modelId + "（用 get_available_models 拿可用清单）");
-  // **必须 await**：pi.setModel 是异步的（preset.ts:136 `await pi.setModel(model)`）——
-  // 早期实现没 await，读到的是切换前的 ctx.model，且 model_select 事件还没发出来。
+  if (!target) throw new RemoteError("not_found", "Model not found: " + args.provider + "/" + args.modelId + " (use get_available_models for available models)");
+  // **Must await**: pi.setModel is async (preset.ts:136 `await pi.setModel(model)`) —
+  // without await, ctx.model still shows the previous model and model_select has not fired yet.
   const ok = await bridge.pi.setModel(target);
-  if (ok === false) throw new RemoteError("internal", "模型切换被拒绝（pi.setModel 返回 false）");
-  // 官方 set_model 返回完整 Model 对象（rpc-commands.md §set_model）
+  if (ok === false) throw new RemoteError("internal", "Model switch was rejected (pi.setModel returned false)");
+  // Official set_model returns the full Model object (rpc-commands.md §set_model)
   return { ok: true, switched: true, model: toModel(bridge.ctx ? bridge.ctx.model : null) };
 }
 
-/** pi 官方 RPC 的 prompt / steer / follow_up（rpc-commands.md §Prompting）：
- *  同一注入通道（pi.sendUserMessage），deliverAs 即官方 streamingBehavior。
- *  忙而未指定行为 = 官方错误语义（报错让调用方选 steer/followUp，不擅自默认）。 */
+/** Official pi RPC prompt / steer / follow_up (rpc-commands.md §Prompting):
+ *  shared injection channel (pi.sendUserMessage), where deliverAs is streamingBehavior.
+ *  Busy without a behavior follows official semantics (error so caller picks steer/followUp instead of guessing). */
 export async function bridgeCmdSendLike(bridge: any, kind: string, args: any) {
   const text = String((args && (args.message ?? args.text)) ?? "").trim();
-  // pi.sendUserMessage 的图片走 content 数组（[{type:"text"}, {type:"image",data,mimeType}]），没有 options.images
+  // pi.sendUserMessage takes images inside the content array ([{type:"text"}, {type:"image",data,mimeType}]), not options.images
   const images = normalizeImages(args && args.images);
-  // P3-2：纯图片可发送——正文为空但带图片时放行；无图无文仍按旧口径报错。
-  if (!text && !images.length) throw new RemoteError("bad_args", kind + " 需要 message");
+  // P3-2: allow image-only messages (empty text with images); still reject empty text without images.
+  if (!text && !images.length) throw new RemoteError("bad_args", kind + " requires message");
   let behavior = String((args && args.streamingBehavior) || "").trim();
   if (kind === "steer") behavior = "steer";
   if (kind === "follow_up") behavior = "followUp";
-  // 只有 prompt 能派发扩展命令（官方 rpc-commands.md §Prompting）；
-  // 且只有网页明确选中 get_commands 里的命令时才打开展开，普通以 / 开头的正文永远不展开。
+  // Only prompt may dispatch extension commands (rpc-commands.md §Prompting);
+  // enable expansion only when web explicitly picks a command from get_commands, never for arbitrary text starting with /.
   const expandPromptTemplates = kind === "prompt" && !!args && args.expandPromptTemplates === true;
   if (expandPromptTemplates) {
     const catalog = bridge.commandCatalog();
     if (catalog) {
       const name = text.replace(/^\//, "").split(/\s+/, 1)[0];
       if (!name || !catalog.some((c: any) => c && String(c.name) === name)) {
-        throw new RemoteError("not_found", "本机没有可执行的命令：" + text.split(/\s+/, 1)[0] + "（用 get_commands 刷新清单）");
+        throw new RemoteError("not_found", "No executable command on this host: " + text.split(/\s+/, 1)[0] + " (use get_commands to refresh the list)");
       }
     }
   }
   const idle = bridge.isIdleNow();
   if (!idle && behavior !== "steer" && behavior !== "followUp") {
-    throw new RemoteError("busy", "会话正忙：请指定 streamingBehavior（steer=当前回合后插入 / followUp=等结束后）");
+    throw new RemoteError("busy", "Session is busy: specify streamingBehavior (steer = insert after current turn / followUp = wait until finished)");
   }
   const cid = validCid(args && args.cid);
   const hasPending = bridge.remoteQueue.some((item) => item.status === "pending");
-  // 忙时远程 steer / follow_up 不再交给 pi 原生队列，而是进扩展自管缓冲：可编辑、可取消、可重放。
-  // expandPromptTemplates 是命令/模板派发，不进缓冲。
+  // Remote steer / follow_up while busy goes into the extension-managed buffer (editable, cancelable, replayable) instead of pi's native queue.
+  // expandPromptTemplates dispatches commands/templates and skips the buffer.
   if (!idle && !expandPromptTemplates && (behavior === "steer" || behavior === "followUp")) {
     const blocked = bridge.cannotPrompt();
     if (blocked) throw blocked;
     const item = bridge.enqueueRemoteMessage(behavior === "followUp" ? "follow_up" : "steer", text, images, cid);
     return { disposition: "queued", queueId: item.id, queue: bridge.remoteQueueSnapshot() };
   }
-  // 空闲但仍有未注入的远程待发：先按序放行，避免新 prompt 抢到它们前面。
+  // Idle with pending items: flush them in order first so the new prompt doesn't cut ahead.
   if (idle && hasPending) bridge.flushRemoteQueue("idle");
   let imagesBlocked = false;
   if (images && images.length > 0) {
@@ -687,13 +684,13 @@ export async function bridgeCmdSendLike(bridge: any, kind: string, args: any) {
     }
   }
   if (imagesBlocked) {
-    throw new RemoteError("bad_args", "已在设置中开启「禁止发送图片」");
+    throw new RemoteError("bad_args", "\"Disallow image sending\" is enabled in settings");
   }
   bridge.deliverText(text, behavior || "steer", images, cid, { expandPromptTemplates });
   return expandPromptTemplates ? { disposition: idle ? "started" : "queued", expanded: true } : { disposition: idle ? "started" : "queued" };
 }
 
-/** 中断前有没有待发。读不到就当没有，避免误发 queue_update / remote_message_failed。 */
+/** Whether there are pending messages before abort. Return null if unreadable to avoid spurious queue_update / remote_message_failed frames. */
 export function bridgePendingMessagesNow(bridge: any): boolean | null {
   try {
     const fn = bridge.ctx && bridge.ctx.hasPendingMessages;
@@ -704,7 +701,7 @@ export function bridgePendingMessagesNow(bridge: any): boolean | null {
   }
 }
 
-/** 终端输入框。没有 UI，或读不到字符串正文时返回 null，调用方不得 setEditorText。 */
+/** Terminal editor text API. Return null when there is no UI or text cannot be read as a string; callers must not call setEditorText. */
 export function bridgeEditorTextApi(bridge: any): { get: () => string | null; set: (text: string) => void } | null {
   const ctx = bridge.ctx;
   if (!ctx) return null;
@@ -729,13 +726,13 @@ export function bridgeEditorTextApi(bridge: any): { get: () => string | null; se
   };
 }
 
-/** pi TUI restoreQueuedMessagesToEditor：排队在前、原输入在后，整段 trim 为空则丢掉，中间空一行。 */
+/** Matches pi TUI restoreQueuedMessagesToEditor: queued text first, existing draft after, dropping blank segments, separated by a blank line. */
 export function bridgeTuiJoinedQueue(bridge: any, queued: string[], currentText: string): string {
   const queuedText = queued.join("\n\n");
   return [queuedText, currentText].filter((t) => t.trim()).join("\n\n");
 }
 
-/** abort 会改待发和输入框，先留下队列副本和中断前的草稿。 */
+/** Snapshot queue copy and pre-abort editor draft because abort mutates both. */
 export function bridgeCaptureAbortQueue(bridge: any): { pending: boolean | null; queued: string[]; beforeText: string | null; editor: { get: () => string | null; set: (text: string) => void } | null } {
   const editor = bridge.editorTextApi();
   return {
@@ -746,7 +743,7 @@ export function bridgeCaptureAbortQueue(bridge: any): { pending: boolean | null;
   };
 }
 
-/** 队列副本每一条都要独占一条待确认的远程送达。对不上就整批放弃。 */
+/** Each queued entry must map uniquely to one pending remote delivery; abort the whole batch if any fails to match. */
 export function bridgeMatchQueueDeliveries(bridge: any, queued: string[]): any[] | null {
   const used = new Set<any>();
   const hits: any[] = [];
@@ -761,11 +758,11 @@ export function bridgeMatchQueueDeliveries(bridge: any, queued: string[]): any[]
 }
 
 /**
- * 网页停止后，TUI 把 steer/followUp 拼进终端输入框并清掉待发。
- * 仅当中断前有待发、返回后没有，且副本全能对上远程送达、输入框等于这份拼接时：
- * 把输入框恢复成中断前的草稿，这些送达记为已停止，再清空扩展队列镜像。
- * 副本是完整正文：输入框里是全文时不能拿发给网页的前 8000 字去对。
- * 中断后仍有待发、没有 UI、或对不上输入框时不改输入框。没有待发时不发队列或失败帧。
+ * After remote stop, TUI appends queued steer/followUp items into the terminal input box and clears pending messages.
+ * Only when pending transitioned from true to false, every copy matches a remote delivery, and editor text equals the joined output:
+ * restore the editor to its pre-abort draft, mark those deliveries stopped, and clear the queue mirror.
+ * Copies hold full text (never compare against the 8000-char preview sent to web clients).
+ * Leave the editor untouched if messages remain pending, there is no UI, or text doesn't match.
  */
 export function bridgeHandBackAbortedQueue(bridge: any, snap: { pending: boolean | null; queued: string[]; beforeText: string | null; editor: { get: () => string | null; set: (text: string) => void } | null }): void {
   try {
@@ -780,29 +777,29 @@ export function bridgeHandBackAbortedQueue(bridge: any, snap: { pending: boolean
     editor.set(snap.beforeText);
     for (const hit of hits) {
       bridge.dropDeliveryEntry(hit);
-      bridge.failRemote(hit.text, "已停止，这条排队消息没有送进会话", hit.room, hit.cid, "aborted");
+      bridge.failRemote(hit.text, "Stopped; this queued message was not delivered to the session", hit.room, hit.cid, "aborted");
     }
     bridge.steeringQueue.length = 0;
     bridge.followUpQueue.length = 0;
     bridge.publishQueue();
   } catch (e: any) {
-    log("交回远程排队失败:", e?.message);
+    log("Failed to hand back aborted remote queue:", e?.message);
   }
 }
 
-/** pi 官方 RPC abort（rpc-commands.md §abort）：abort 并等会话空闲。
- *  abort 不进串行队列（IMMEDIATE_COMMANDS）：排在被中断的命令后面就永远中断不了。
- *  等待有 10s 上限（relay 给 abort 的超时是 20s）。
- *  TUI 的 abort 会把待发拼进输入框；远程排队要在 abort 返回后交回。 */
+/** Official pi RPC abort (rpc-commands.md §abort): abort and wait until idle.
+ *  Runs outside the serial command queue (IMMEDIATE_COMMANDS) so it can interrupt a blocked command.
+ *  Wait is capped at 10s (relay gives abort a 20s timeout).
+ *  TUI abort restores queued items into the editor; remote queued items must be handed back after abort returns. */
 export async function bridgeCmdAbort(bridge: any) {
-  if (!bridge.ctx || typeof bridge.ctx.abort !== "function") throw new RemoteError("unsupported", "当前上下文不支持 abort");
+  if (!bridge.ctx || typeof bridge.ctx.abort !== "function") throw new RemoteError("unsupported", "abort is not supported in the current context");
   bridge.noteTurnStopped("remote");
   const snap = bridge.captureAbortQueue();
   const r = bridge.ctx.abort();
   if (r && typeof r.then === "function") await r;
   bridge.handBackAbortedQueue(snap);
-  // 用户按了停止：待发缓冲不再自动注入，否则 agent_settled 会立刻把它们又送进去。
-  bridge.failAllPendingRemoteQueue("已停止，待发消息没有送进会话", "aborted");
+  // User hit stop: cancel pending buffer so agent_settled doesn't immediately inject them.
+  bridge.failAllPendingRemoteQueue("Stopped; pending message was not delivered to the session", "aborted");
   const t0 = Date.now();
   while (Date.now() - t0 < 10000) {
     let idle = true;

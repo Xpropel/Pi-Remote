@@ -1,6 +1,8 @@
-// 第三轮（S8）：路径规范统一。
-// 1. 会话启动时按平台统一 cwd 写法：attach 拉起目录、扩展房间注册与清单行、relay 入库与下发（Windows：盘符大写、反斜杠、去尾斜杠；macOS / Linux：去尾斜杠）。
-// 2. 网页里的路径比较只有一套按设备平台的规则（pathKeyOf / samePath）：Windows 不分大小写、两种斜杠等价；macOS 不分大小写；Linux 区分大小写。
+// Round 3 (S8): unified path normalization.
+// 1. Canonicalize cwd by platform at session startup: attach launch dir, extension room registration and manifest rows,
+//    relay storage and broadcast (Windows: uppercase drive, backslashes, strip trailing slash; macOS/Linux: strip trailing slash).
+// 2. Web path comparison uses one platform-aware rule (pathKeyOf / samePath): Windows ignores case and slash style;
+//    macOS ignores case; Linux is case-sensitive.
 import test, { after } from "node:test"
 import assert from "node:assert/strict"
 import { createJiti } from "jiti"
@@ -35,19 +37,19 @@ const WIN = { id: "win", name: "Windows", online: true, platform: "windows", pro
 const MAC = { id: "mac", name: "Mac", online: true, platform: "macos", projects: ["/Users/me/Work"], browseRoots: ["/Users/me"] }
 const LNX = { id: "lnx", name: "Linux", online: true, platform: "linux", projects: ["/srv/App"], browseRoots: ["/srv"] }
 
-/* ---------------- 网页：一套比较规则 ---------------- */
+/* ---------------- Web: single comparison rule ---------------- */
 
-test("pathKeyOf / samePath（Windows）：两种斜杠、盘符与目录大小写、末尾斜杠都不计；盘根、UNC 照常", () => {
+test("pathKeyOf / samePath (Windows): slash style, drive/folder case, and trailing slash ignored; drive root and UNC preserved", () => {
   for (const p of ["D:/pi-e2e/s2", "D:\\pi-e2e\\s2", "d:\\PI-E2E\\s2\\", "d:/pi-e2e/s2//"]) assert.equal(pathKeyOf(p, "windows"), "d:/pi-e2e/s2", p)
   assert.equal(samePath("D:/pi-e2e/s2", "D:\\pi-e2e\\s2", "windows"), true)
   assert.equal(samePath("D:\\pi-e2e\\s2", "D:\\pi-e2e\\s22", "windows"), false)
   assert.equal(samePath("D:\\", "d:/", "windows"), true)
   assert.equal(pathKeyOf("\\\\server\\share\\x\\", "windows"), "//server/share/x")
-  assert.equal(samePath("", "", "windows"), false, "空路径和谁都不相等")
+  assert.equal(samePath("", "", "windows"), false, "empty path never equals anything")
   assert.equal(samePath(null, undefined, "windows"), false)
 })
 
-test("pathKeyOf / samePath（macOS / Linux）：macOS 不分大小写；Linux 区分；两者反斜杠都是普通字符；根目录留 /", () => {
+test("pathKeyOf / samePath (macOS / Linux): macOS case-insensitive; Linux case-sensitive; backslash literal; root keeps /", () => {
   assert.equal(samePath("/Users/Me/Work", "/users/me/work/", "macos"), true)
   assert.equal(samePath("/Users/me/a\\b", "/Users/me/a/b", "macos"), false)
   assert.equal(samePath("/srv/App", "/srv/app", "linux"), false)
@@ -57,7 +59,7 @@ test("pathKeyOf / samePath（macOS / Linux）：macOS 不分大小写；Linux �
   assert.equal(pathKeyOf("//", "macos"), "/")
 })
 
-test("pathKeyOf：平台未知（旧设备）沿用最宽松的旧规则；darwin / win32 等别名按 macos / windows", () => {
+test("pathKeyOf: unknown platform (legacy device) keeps lenient legacy rule; darwin / win32 map to macos / windows", () => {
   assert.equal(samePath("D:/x", "d:\\X\\", ""), true)
   assert.equal(samePath("/Home/x", "/home/x", null), true)
   assert.equal(samePath("/Users/A", "/users/a", "darwin"), true)
@@ -68,7 +70,7 @@ test("pathKeyOf：平台未知（旧设备）沿用最宽松的旧规则；darwi
   assert.equal(devicePlatformOf([WIN], null), undefined)
 })
 
-test("underRoots / cwdInProjects / folderAllowed：同一口径；前缀后必须紧跟分隔符", () => {
+test("underRoots / cwdInProjects / folderAllowed: shared rule; prefix must be followed by separator", () => {
   assert.equal(underRoots(["D:\\pi-e2e"], "d:/pi-e2e/s7", "windows"), true)
   assert.equal(underRoots(["D:\\pi-e2e"], "D:\\pi-e2e-sandbox", "windows"), false)
   assert.equal(underRoots(["D:\\"], "d:/x", "windows"), true)
@@ -77,13 +79,13 @@ test("underRoots / cwdInProjects / folderAllowed：同一口径；前缀后必�
   assert.equal(underRoots(["/Users/me"], "/users/ME/x", "macos"), true)
   assert.equal(cwdInProjects(["D:\\pi-e2e\\s2"], "d:/pi-e2e/s2/", "windows"), true)
   assert.equal(cwdInProjects(["/srv/App"], "/srv/app", "linux"), false)
-  assert.equal(cwdInProjects(["/srv/App"], "/srv/app"), true, "不给平台按宽松旧规则")
+  assert.equal(cwdInProjects(["/srv/App"], "/srv/app"), true, "omitted platform uses lenient legacy rule")
   assert.equal(folderAllowed(WIN, "d:/pi-e2e/s2"), true)
   assert.equal(folderAllowed({ ...LNX, browseRoots: [] }, "/srv/app"), false)
   assert.equal(folderAllowed({ ...LNX, browseRoots: [] }, "/srv/App/"), true)
 })
 
-test("最近目录 / 已知目录：Windows 同一目录几种写法只留最新的一条；macOS 同理；Linux 大小写不同是两个目录；排除集按同一口径", () => {
+test("recent/known folders: Windows and macOS dedupe variants; Linux preserves case; exclusions share the same rule", () => {
   const winSessions = [
     { cwd: "D:/pi-e2e/s2", updatedAt: 30 },
     { cwd: "D:\\pi-e2e\\s2", updatedAt: 20 },
@@ -95,19 +97,19 @@ test("最近目录 / 已知目录：Windows 同一目录几种写法只留最新
   assert.deepEqual(recentFoldersOf(macSessions, MAC), ["/Users/me/Work"])
   const lnxSessions = [{ cwd: "/srv/App", updatedAt: 2 }, { cwd: "/srv/app", updatedAt: 1 }]
   assert.deepEqual(recentFoldersOf(lnxSessions, LNX), ["/srv/App", "/srv/app"])
-  // F3 排除集写的是另一种写法也照样剔除
+  // F3 exclusion written in an alternate variant still excludes the directory
   assert.deepEqual(recentFoldersOf(winSessions, WIN, 5, new Set(["d:/PI-E2E/s2"])), ["D:\\pi-e2e\\s7"])
   assert.deepEqual(recentFoldersOf(lnxSessions, LNX, 5, new Set(["/srv/app"])), ["/srv/App"])
   assert.deepEqual(knownFoldersOf(WIN, winSessions), ["D:\\pi-e2e\\s2", "D:\\pi-e2e\\s7"])
   assert.deepEqual(knownFoldersOf(LNX, lnxSessions), ["/srv/App", "/srv/app"])
-  assert.equal(folderForDevice(WIN, "d:/pi-e2e/s2", new Set(["D:\\pi-e2e\\s2"])), "D:\\pi-e2e", "所选目录（另一种写法）已证不存在、白名单里也是它：退回浏览根目录")
-  assert.equal(folderForDevice(LNX, "/srv/App", new Set(["/srv/app"])), "/srv/App", "Linux 上排除的是另一个目录")
+  assert.equal(folderForDevice(WIN, "d:/pi-e2e/s2", new Set(["D:\\pi-e2e\\s2"])), "D:\\pi-e2e", "missing selected folder variant falls back to browse root")
+  assert.equal(folderForDevice(LNX, "/srv/App", new Set(["/srv/app"])), "/srv/App", "on Linux the excluded path is a different folder")
 })
 
-test("同目录已有会话：房间 cwd 与所选目录写法不同也认得出（Windows）；Linux 大小写不同不算；预选跳过有运行会话的目录", () => {
+test("running session in same folder: matches alternate spelling on Windows; case-sensitive on Linux; defaults skip busy folder", () => {
   const rooms = [{ id: "r1", online: true, deviceId: "win", cwd: "D:\\pi-e2e\\s2" }]
   assert.equal(runningRoomOf(rooms, "win", "d:/pi-e2e/s2/", "windows")?.id, "r1")
-  assert.equal(hasRunningRoom(rooms, "win", "D:/pi-e2e/s2"), true, "不给平台按宽松旧规则")
+  assert.equal(hasRunningRoom(rooms, "win", "D:/pi-e2e/s2"), true, "omitted platform uses lenient legacy rule")
   const lrooms = [{ id: "l1", online: true, deviceId: "lnx", cwd: "/srv/App" }]
   assert.equal(runningRoomOf(lrooms, "lnx", "/srv/app", "linux"), null)
   assert.equal(runningRoomOf(lrooms, "lnx", "/srv/App/", "linux")?.id, "l1")
@@ -120,7 +122,7 @@ test("同目录已有会话：房间 cwd 与所选目录写法不同也认得出
   assert.deepEqual(defaults, { deviceId: "win", folder: "D:\\pi-e2e\\s7" })
 })
 
-test("侧栏分组：同一目录的几种写法归成一组（Windows），组的 cwd / key 用白名单写法；Linux 大小写不同仍是两组", () => {
+test("sidebar grouping: Windows merges variants using allowlist spelling; Linux keeps distinct cases separate", () => {
   const row = (id, cwd, updatedAt, deviceId) => ({ id, title: id, cwd, online: false, busy: false, updatedAt, openable: true, deviceId })
   const model = sidebarGroups(
     [row("a", "D:/pi-e2e/s2", 30, "win"), row("b", "d:\\pi-e2e\\s2\\", 20, "win"), row("c", "D:\\pi-e2e\\s7", 10, "win"), row("d", "D:/pi-e2e/s7", 5, "win")],
@@ -146,7 +148,7 @@ test("侧栏分组：同一目录的几种写法归成一组（Windows），组�
   assert.deepEqual(groupListedSessions(listed, "windows").map((g) => [g.cwd, g.items.map((i) => i.id)]), [["D:/w", ["p", "q"]], ["/srv/x", ["r"]]])
 })
 
-test("启动后找房间、删除路由、正文搜索、命令面板去重：都按设备平台比", () => {
+test("started-room lookup, delete route, body search, and palette dedupe all compare by device platform", () => {
   const list = [{ id: "n", online: true, deviceId: "win", cwd: "D:\\pi-e2e\\s7", lastActivity: 1 }]
   assert.equal(findStartedRoom({ kind: "cwd", key: "d:/pi-e2e/s7/", seen: new Set() }, "win", list, "windows")?.id, "n")
   assert.equal(findStartedRoom({ kind: "cwd", key: "/srv/app", seen: new Set() }, "lnx", [{ id: "m", online: true, deviceId: "lnx", cwd: "/srv/App" }], "linux"), null)
@@ -160,7 +162,7 @@ test("启动后找房间、删除路由、正文搜索、命令面板去重：�
     { id: "a", cwd: "D:\\pi-e2e\\s2", lastActivity: 1, online: true, deviceId: "win" },
     { id: "b", cwd: "d:/pi-e2e/s2", lastActivity: 2, online: true, deviceId: "win" },
   ]
-  assert.deepEqual(bodySearchTargetsOf("win", rooms, null, "windows").map((t) => t.roomId), ["b"], "同一个会话目录只问一个房间")
+  assert.deepEqual(bodySearchTargetsOf("win", rooms, null, "windows").map((t) => t.roomId), ["b"], "query only one room per session directory")
   const lrooms = [
     { id: "x", cwd: "/srv/App", lastActivity: 1, online: true, deviceId: "lnx" },
     { id: "y", cwd: "/srv/app", lastActivity: 2, online: true, deviceId: "lnx" },
@@ -194,15 +196,15 @@ test("启动后找房间、删除路由、正文搜索、命令面板去重：�
   assert.equal(paletteBodyHitsOf(page([hit("D:\\s\\a.jsonl", 1)]), { id: "win", name: "Windows", platform: "windows" }, [{ id: "t", path: "d:/S/a.jsonl" }]).length, 0)
 })
 
-test("显示用前缀（~/）与面包屑：判断在不在根目录下按设备平台；显示保持原写法", () => {
+test("display prefix (~/) and breadcrumbs match root by device platform while preserving original spelling", () => {
   assert.equal(homeShort("d:/pi-e2e/s7", ["D:\\pi-e2e"], "windows"), "~/s7")
   assert.equal(homeShort("/Home/me/x", ["/home/me"], "linux"), "/Home/me/x")
-  assert.equal(homeShort("/Home/me/x", ["/home/me"]), "~/x", "不给平台按宽松旧规则")
+  assert.equal(homeShort("/Home/me/x", ["/home/me"]), "~/x", "omitted platform uses lenient legacy rule")
   assert.deepEqual(breadcrumbOf("D:\\pi-e2e\\s7\\sub", "d:/pi-e2e", "windows").map((c) => [c.label, c.path]), [["~", "d:/pi-e2e"], ["s7", "d:/pi-e2e/s7"], ["sub", "d:/pi-e2e/s7/sub"]])
   assert.deepEqual(breadcrumbOf("/srv/App/x", "/srv/app", "linux"), [{ label: "~", path: "/srv/app" }])
 })
 
-test("目录存在性缓存按设备平台判同一目录：Windows 另一种写法直接命中「已证不存在」；Linux 大小写不同是另一个目录，要另探", async () => {
+test("folder existence cache keys by device platform: Windows variant hits missing cache; Linux case variant is distinct", async () => {
   const notFound = async () => {
     throw Object.assign(new Error("gone"), { code: "fs_not_found" })
   }
@@ -210,10 +212,10 @@ test("目录存在性缓存按设备平台判同一目录：Windows 另一种写
   assert.equal(folderExistenceOf("r3-win", "d:/PI-E2E/gone/", "windows"), "missing")
   assert.equal(await probeFolderExistence("r3-lnx", "/srv/Gone", notFound, "linux"), "missing")
   assert.equal(folderExistenceOf("r3-lnx", "/srv/Gone/", "linux"), "missing")
-  assert.equal(folderExistenceOf("r3-lnx", "/srv/gone", "linux"), null, "没探过")
+  assert.equal(folderExistenceOf("r3-lnx", "/srv/gone", "linux"), null, "not probed yet")
 })
 
-/* ---------------- 启动时统一写法：relay / 扩展 / attach ---------------- */
+/* ---------------- Canonical spelling at startup: relay / extension / attach ---------------- */
 
 const CANON_CASES = [
   ["d:/pi-e2e/s2/", "windows", "D:\\pi-e2e\\s2"],
@@ -230,21 +232,21 @@ const CANON_CASES = [
   ["/tmp/", "", "/tmp"],
 ]
 
-test("relay canonicalCwd：Windows 盘符大写、反斜杠、去尾分隔符（盘根留 D:\\）；macOS / Linux 只去尾 /；比较结果与 normPath 一致", () => {
-  for (const [input, platform, want] of CANON_CASES) assert.equal(relayCanonicalCwd(input, platform), want, `${input} @ ${platform || "未知"}`)
-  for (const [input, platform] of CANON_CASES) assert.equal(normPath(relayCanonicalCwd(input, platform), platform), normPath(input, platform), `${input} 规范化前后比较口径不变`)
+test("relay canonicalCwd: Windows uppercases drive, uses backslashes, strips trailing sep (keeps D:\\); macOS/Linux strip trailing /; matches normPath", () => {
+  for (const [input, platform, want] of CANON_CASES) assert.equal(relayCanonicalCwd(input, platform), want, `${input} @ ${platform || "unknown"}`)
+  for (const [input, platform] of CANON_CASES) assert.equal(normPath(relayCanonicalCwd(input, platform), platform), normPath(input, platform), `${input} comparison key unchanged after normalization`)
   assert.equal(relayCanonicalCwd(null, "windows"), null)
   assert.equal(relayCanonicalCwd("", "windows"), "")
 })
 
-test("网页 pathKeyOf 与 relay normPath 对拍：同一输入、同一平台（relay 侧平台先经 normalizePlatform）得到同一个比较键", () => {
+test("web pathKeyOf matches relay normPath for the same input and normalized platform", () => {
   const paths = ["D:\\pi-e2e\\s2", "d:/PI-E2E/s2/", "D:\\", "C:/", "\\\\server\\Share\\x\\", "/Users/me/Work/", "/srv/App", "/srv/a\\b/", "/", "", "relative\\Dir/"]
   for (const platform of ["windows", "win32", "macos", "darwin", "linux", "freebsd", "", undefined]) {
     for (const p of paths) assert.equal(pathKeyOf(p, platform), normPath(p, normalizePlatform(platform)), `${JSON.stringify(p)} @ ${platform}`)
   }
 })
 
-test("扩展：房间注册与清单行的 cwd 按平台统一写法（与 relay 同一规则），会话文件路径口径不变", () => {
+test("extension: room registration and manifest cwd canonicalize by platform (same rule as relay); session file path unchanged", () => {
   const nodePlatform = { windows: "win32", win32: "win32", macos: "darwin", linux: "linux", "": "linux" }
   for (const [input, platform, want] of CANON_CASES) {
     if (platform === "") continue
@@ -264,7 +266,7 @@ test("扩展：房间注册与清单行的 cwd 按平台统一写法（与 relay
   assert.equal(b.roomPayload().cwd, "/srv/App")
 })
 
-test("attach：harness_start 的拉起目录盘符大写、反斜杠、去尾斜杠；按会话 id 续开时会话头里的小写盘符也一样", async () => {
+test("attach: harness_start launch dir uppercases Windows drive, uses backslashes, strips trailing slash (including session resume)", async () => {
   assert.equal(attach.launchDir("d:/pi-e2e/s7/", "win32"), "D:\\pi-e2e\\s7")
   assert.equal(attach.launchDir("D:\\", "win32"), "D:\\")
   assert.equal(attach.launchDir("/srv/app/", "linux"), "/srv/app")
@@ -296,7 +298,7 @@ test("attach：harness_start 的拉起目录盘符大写、反斜杠、去尾斜
   assert.equal(resumed.cwd, "D:\\pi-e2e\\s7")
 })
 
-/* ---------------- relay 真 WS：入库与下发 ---------------- */
+/* ---------------- relay real WS: storage and broadcast ---------------- */
 
 const LOCAL_TOKEN = "local-token-path-r3-000001"
 const VIEWER_TOKEN = "viewer-token-path-r3-0001"
@@ -340,7 +342,7 @@ function client(port) {
           resolve,
           timer: setTimeout(() => {
             waiters.splice(waiters.indexOf(w), 1)
-            reject(new Error(`等待 ${type} 超时；已收到：${frames.map((f) => f.type).join(",")}`))
+            reject(new Error(`Timed out waiting for ${type}; received: ${frames.map((f) => f.type).join(",")}`))
           }, ms),
         }
         waiters.push(w)
@@ -361,7 +363,7 @@ async function authedLocal(relay) {
   return c
 }
 
-test("relay：房间注册与清单入库按设备平台统一 cwd；索引里的旧写法（D:/x）下发 session_list 时也统一，不改落盘", async (t) => {
+test("relay: room_register and manifest ingest canonicalize cwd by platform; legacy index entry (D:/x) stays unchanged on disk and on wire", async (t) => {
   const relay = await startRelay({
     localPort: 0,
     viewerPort: 0,
@@ -380,8 +382,8 @@ test("relay：房间注册与清单入库按设备平台统一 cwd；索引里�
   win.send({ type: "device_register", device: { id: "dev-w", name: "Windows", platform: "windows", projects: ["D:\\pi-e2e\\s7"], windowExpiresAt: Date.now() + 3600e3 } })
   await new Promise((r) => setTimeout(r, 30))
   const accountId = relay.devices.get("dev-w").accountId
-  // 旧 relay 已经落盘的写法：直接写进索引，模拟升级前的数据
-  relay.index.applyManifest(accountId, "dev-w", { full: false, updatedAt: 1, sessions: [{ id: "legacy", name: "旧", cwd: "D:/pi-e2e/s7", updatedAt: 1 }] })
+  // Legacy on-disk format from an older relay: seed directly into index to simulate pre-upgrade data
+  relay.index.applyManifest(accountId, "dev-w", { full: false, updatedAt: 1, sessions: [{ id: "legacy", name: "Legacy", cwd: "D:/pi-e2e/s7", updatedAt: 1 }] })
 
   const extc = await authedLocal(relay)
   t.after(() => extc.close())
@@ -395,13 +397,13 @@ test("relay：房间注册与清单入库按设备平台统一 cwd；索引里�
     updatedAt: 100,
     sessions: [
       { id: "R3", name: "", cwd: "D:/pi-e2e/s7", updatedAt: 20, active: true },
-      { id: "old", name: "旧会话", cwd: "d:\\pi-e2e\\s7\\", updatedAt: 10 },
+      { id: "old", name: "Old session", cwd: "d:\\pi-e2e\\s7\\", updatedAt: 10 },
       { id: "nodrive", name: "x", cwd: "/work/", updatedAt: 5 },
     ],
   })
   await new Promise((r) => setTimeout(r, 40))
   const stored = Object.fromEntries(relay.index.listSessions(accountId, "dev-w").sessions.map((s) => [s.id, s.cwd]))
-  assert.deepEqual(stored, { R3: "D:\\pi-e2e\\s7", old: "D:\\pi-e2e\\s7", nodrive: "/work", legacy: "D:/pi-e2e/s7" }, "入库统一；入库前的旧行不动")
+  assert.deepEqual(stored, { R3: "D:\\pi-e2e\\s7", old: "D:\\pi-e2e\\s7", nodrive: "/work", legacy: "D:/pi-e2e/s7" }, "new rows canonicalized on ingest; pre-existing legacy row unchanged")
 
   const v = client(relay.viewerPort)
   await v.opened

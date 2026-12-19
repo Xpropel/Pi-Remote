@@ -26,5 +26,5 @@ ios/**/xcuserdata/
 
 mock-evidence/
 
-# 内部任务材料：仅精选 Markdown 已入库，其余（日志/证据/env/截图/worktrees）不入库
+# Internal task materials: only curated Markdown is committed; logs, evidence, env, screenshots, and worktrees stay untracked
 /.agents/

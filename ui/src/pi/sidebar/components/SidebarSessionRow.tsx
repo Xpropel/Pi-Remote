@@ -4,15 +4,16 @@ import { encBadgeLabelOf } from "../../../relay/devices.ts"
 import { ArchiveIcon, MoreIcon, PinIcon, UnarchiveIcon } from "./icons"
 import { SidebarHoverCard, type SidebarHoverAnchor } from "./SidebarHoverCard"
 import type { PiSidebarSession, PiSidebarStyle, PiSidebarTheme } from "../types"
+import { t } from "../../../i18n/index.ts"
 
-/** 悬停卡：指针停稳 400ms 才出；刚看过一张卡的 600ms 内移到别的行直接出 */
+/** Hover card: waits 400ms for pointer to settle; opens immediately when moving to another row within 600ms of viewing a card */
 const HOVER_OPEN_MS = 400
 const HOVER_WARM_MS = 600
 let hoverWarmUntil = 0
 
 /**
- * P11-SIDE-08/09/10：30px 行、左 padding 34，状态点居中在文件夹图标列、标题与工作区名同一条线；
- * 悬停 / 键盘聚焦时行尾时间换成 图钉 · 归档 · …（会话菜单），右键整行 = 同一份会话菜单；悬停卡延时出现。
+ * P11-SIDE-08/09/10: 30px row, left padding 34, status dot centered in folder icon column, title aligned with workspace name;
+ * on hover / keyboard focus, trailing time swaps to pin · archive · ... (session menu); right-clicking the row opens the same session menu; hover card shows after delay.
  */
 export function SidebarSessionRow({
   session,
@@ -31,11 +32,11 @@ export function SidebarSessionRow({
   style: PiSidebarStyle
   theme?: PiSidebarTheme
   selected?: string
-  /** 归档视图：行尾只剩「取消归档」 */
+  /** Archive view: only "Unarchive" remains at row end */
   archiveView?: boolean
-  /** 会话菜单内容（只在菜单打开时调用）；不给 = 没有右键菜单和 … */
+  /** Session menu content (called only when menu opens); omitted = no context menu or ... */
   menu?: () => ReactNode
-  /** 静态态：这一行是会话菜单的作用对象（画廊对图时菜单锚在它旁边） */
+  /** Static mode: this row is the target of the session menu (menu anchors beside it in gallery comparison) */
   menuTarget?: boolean
   onOpen: () => void
   onPin: () => void
@@ -45,7 +46,7 @@ export function SidebarSessionRow({
   const [hover, setHover] = useState(false)
   const [contextOpen, setContextOpen] = useState(false)
   const [dropdownOpen, setDropdownOpen] = useState(false)
-  // 菜单内容第一次打开时才挂（每行都挂会让每次名册更新都重算一遍菜单数据），挂上后保留，关闭动画才放得完
+  // Mount menu content on first open (mounting on every row would recompute menu data on every roster update), then retain it so close animation finishes cleanly
   const [menuMounted, setMenuMounted] = useState(false)
   const wrapRef = useRef<HTMLDivElement | null>(null)
   const openTimer = useRef<number | null>(null)
@@ -104,15 +105,15 @@ export function SidebarSessionRow({
     if (openTimer.current) window.clearTimeout(openTimer.current)
     if (closeTimer.current) window.clearTimeout(closeTimer.current)
   }, [])
-  // 键盘聚焦才出卡；鼠标点行时按钮也会拿到焦点，那时不出
+  // Show card only on keyboard focus; clicking a row with mouse also focuses the button, so suppress it then
   const onFocus = (event: FocusEvent<HTMLDivElement>) => {
     if (event.target instanceof HTMLElement && event.target.matches(":focus-visible")) show()
   }
   // Phase 4 T-1: the badge names the plaintext reason when the relay derived
   // one; null keeps the row badge-free (relay never stated the enc state).
   const encBadge = encBadgeLabelOf(session.enc, session.encReason)
-  const pinLabel = session.pinned ? "取消置顶" : "置顶"
-  const archiveLabel = archiveView ? "取消归档" : "归档"
+  const pinLabel = session.pinned ? t("Unpin") : t("Pin")
+  const archiveLabel = archiveView ? t("Unarchive") : t("Archive")
   const row = (
     <div
       className="sb-row"
@@ -162,7 +163,7 @@ export function SidebarSessionRow({
                 }
               }}
               trigger={
-                <button type="button" className="sb-row-action" data-action="more" aria-label="更多操作" title="更多操作">
+                <button type="button" className="sb-row-action" data-action="more" aria-label={t("More actions")} title={t("More actions")}>
                   <MoreIcon size={15} />
                 </button>
               }

@@ -1,13 +1,13 @@
 /**
- * @ 引用写在句子里（desk-18：选中候选不再把词抽走变成框上的 chip）。
- * 发出去的就是草稿原文，"@路径" 留在用户写的位置；带空白的路径在句子里分不清边界，仍挂成 chip、发送时按行展开（expandMentionText）。
+ * Inline @ mentions in the prompt text (desk-18: picking a candidate no longer strips the token into a chip above the box).
+ * Sends the draft text as written, leaving "@path" where the user placed it; paths containing whitespace are ambiguous inline, so they stay chips and expand line-by-line on send (expandMentionText).
  */
 import { underRoots } from "../../../relay/devices.ts"
 
 /**
- * 候选池里落在会话目录内的绝对路径改成相对路径（正斜杠）："D:\proj\src\a.ts" → "src/a.ts"：pi 按会话目录解析，句子里也短。
- * 在不在目录内同 relay 的口径（underRoots：Windows / macOS 不分大小写，Windows 反斜杠算分隔符）；
- * 目录外的、本来就是相对的路径原样留着；改完重复的只留第一条。
+ * Converts absolute paths in the candidate pool that fall inside the session cwd to relative forward-slash paths: "D:\proj\src\a.ts" -> "src/a.ts" (pi resolves relative to cwd, and inline text stays shorter).
+ * Containment matches relay rules (underRoots: case-insensitive on Windows/macOS, backslashes treated as separators on Windows);
+ * paths outside cwd or already relative stay untouched; duplicates keep only the first occurrence.
  */
 export function mentionPathsIn(paths: readonly string[], cwd: string | null | undefined, platform?: string | null): string[] {
   const base = (cwd ?? "").replace(/[\\/]+$/, "")
@@ -23,15 +23,15 @@ export function mentionPathsIn(paths: readonly string[], cwd: string | null | un
   return out
 }
 
-/** 能写进句子的路径：不带空白 */
+/** Paths allowed inline: no whitespace */
 export function mentionFitsInline(path: string): boolean {
   return path.length > 0 && !/\s/.test(path)
 }
 
 /**
- * 选中 @ 候选：把 "@查询" 换成 "@路径"，句子其余部分原样留着。
- * 光标停在词中间（"@fo|rmat.js"）时，光标后紧接的路径字符（ASCII 字母数字 . _ - / \）算同一个词一起换掉；中文、空白、其它标点不动。
- * 路径后补一个空格，光标落在空格后（后面本来就是空格 / Tab 时不补、光标跳过它），这样光标前不再是 @ 查询，菜单自然收起。
+ * Selecting an @ candidate replaces "@query" with "@path", leaving the rest of the sentence unchanged.
+ * If the caret is mid-word ("@fo|rmat.js"), trailing path chars (ASCII alphanumeric . _ - / \) are replaced as part of the same token; CJK text, whitespace, and other punctuation stay intact.
+ * Appends a single trailing space and places the caret after it (or skips an existing space/tab) so the caret leaves the @ query and the menu closes naturally.
  */
 export function insertMentionAt(draft: string, start: number, caret: number, path: string): { draft: string; caret: number } {
   const s = Math.max(0, Math.min(start, draft.length))
@@ -43,11 +43,11 @@ export function insertMentionAt(draft: string, start: number, caret: number, pat
   return { draft: draft.slice(0, s) + token + gap + after, caret: s + token.length + 1 }
 }
 
-/** "@" 前：行首、空白或非 ASCII 字符（同 @ 菜单的触发口径）；路径后：结尾、空白、非 ASCII，或不会接在路径里的标点 */
+/** Before "@": start of line, whitespace, or non-ASCII (same trigger rule as @ menu); after path: end, whitespace, non-ASCII, or punctuation that won't continue a path */
 const BEFORE_OK = (ch: string | undefined) => ch === undefined || /\s/.test(ch) || ch.charCodeAt(0) >= 128
 const AFTER_OK = (ch: string | undefined) => ch === undefined || /\s/.test(ch) || ch.charCodeAt(0) >= 128 || /[,;:!?)\]}"'`]/.test(ch)
 
-/** 草稿里写在句子中的引用（"@" + 候选池里的路径）的位置，给输入框底下的 pill 高亮层；同一处取最长的路径 */
+/** Finds ranges of inline mentions ("@" + candidate pool path) in the draft for the pill highlight layer under the input; prefers the longest match at each position */
 export function inlineMentionRanges(draft: string, pool: readonly string[]): Array<{ start: number; end: number }> {
   const paths = pool.filter(mentionFitsInline)
   if (!paths.length || !draft.includes("@")) return []

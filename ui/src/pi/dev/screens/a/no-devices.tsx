@@ -7,13 +7,13 @@ import { PiRoot } from "@/components/pi/shared"
 export const piScreen: PiScreenMeta = {
   id: "no-devices",
   area: "a",
-  title: "还没有设备",
+  title: "No devices yet",
   states: [
-    "有设备但都离线（列表显示变淡的组，主区写「2 台设备都未连接」）",
-    "relay 不支持设备令牌（不显示「配对新设备」，只写接入说明）",
+    "Devices exist but all offline (dimmed groups in list, main area shows '2 devices disconnected')",
+    "Relay does not support device tokens (hides 'Pair new device', shows setup instructions only)",
   ],
   notes:
-    "空状态、C01。room_list.devices = []、rooms 为空：左栏只有入口行和一行灰字「还没有设备」；主区中央 PiMark → 标题 → 两步说明 → ch4/SuggestionPills（黑「配对新设备」+ 描边「查看接入说明」）。手机同一块在列表区垂直居中，pill 竖排整宽。推断：文案与版式（Cursor 没有对应空状态）。",
+    "Empty state, C01. room_list.devices = [], rooms empty: sidebar shows only entry rows plus muted 'No devices yet'; main area centers PiMark -> heading -> two-step instructions -> ch4/SuggestionPills (primary 'Pair new device' + outline 'View setup guide'). Phone centers the same block inside the list with stacked full-width pills. Inferred copy and layout (no equivalent empty state in Cursor).",
 }
 
 const LINK = piLinkSummary(MOCK_LINK, [])
@@ -27,7 +27,7 @@ export default function Screen({ viewport, theme }: PiScreenProps) {
           <PiNoDevices variant="phone" className="w-full px-0" />
         </APhoneList>
       ) : (
-        <ADesktop groups={[]} attention={[]} devices={[]} link={LINK} listNote="还没有设备" topBar={<AEmptyTopBar />}>
+        <ADesktop groups={[]} attention={[]} devices={[]} link={LINK} listNote="No devices yet" topBar={<AEmptyTopBar />}>
           <div className="flex h-full items-center justify-center pb-16">
             <PiNoDevices variant="desktop" />
           </div>

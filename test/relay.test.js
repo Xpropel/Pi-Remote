@@ -15,19 +15,19 @@ const { DEVICE_COMMANDS, READONLY_DEVICE_COMMANDS } = require("../relay/commands
 const PROTOCOL = require("../relay/protocol.json");
 
 const ROOM = "room-test-1";
-// 生产要求令牌至少 16 字符；测试 fixture 也照这个长度来，避免弱令牌用例变成唯一合法输入。
+// Production requires tokens of at least 16 characters; test fixtures follow the same length so weak-token cases are distinct.
 const LOCAL_TOKEN = "test-local-token-2f8c1d";
 const VIEWER_TOKEN = "test-viewer-token-7a3b9e";
 const ADMIN_TOKEN = "test-admin-token-4d9c2e";
 
-/** err.v4：失败帧的 code 必须在码表里，retryable 跟码表一致（不可重试的不带这个字段），文案照旧在 error / message 里 */
+/** err.v4: failure frames must use a code in the table, retryable must match the table (omitted when false), and error/message stays present. */
 function assertCoded(frame, code) {
   assert.equal(frame.code, code, JSON.stringify(frame));
   const def = PROTOCOL.errors[code];
-  assert.ok(def, "码表里没有 " + code);
-  assert.equal(frame.retryable === true, def.retryable, code + " 的 retryable 与码表不一致");
+  assert.ok(def, "code missing from table: " + code);
+  assert.equal(frame.retryable === true, def.retryable, code + " retryable does not match table");
   if (!def.retryable) assert.equal("retryable" in frame, false, code);
-  assert.equal(typeof (frame.message ?? frame.error), "string", code + " 缺文案");
+  assert.equal(typeof (frame.message ?? frame.error), "string", code + " missing message");
 }
 
 function tmpDir() {
@@ -51,8 +51,8 @@ function boot(dataDir = tmpDir(), overrides = {}) {
   });
 }
 
-/** 收帧客户端：wait(pred) 返回第一条尚未被取走、满足条件的帧（已到达的也算）。
- *  options 透传给 ws（测来源限流时用 X-Forwarded-For 扮成不同来源）。 */
+/** Receiving client: wait(pred) returns the first unconsumed frame matching pred (including already arrived frames).
+ *  options are passed through to ws (source rate-limit tests spoof sources with X-Forwarded-For). */
 function client(port, options) {
   const ws = new WebSocket(`ws://127.0.0.1:${port}/`, options);
   const frames = [];
@@ -88,7 +88,7 @@ function client(port, options) {
       return new Promise((resolve, reject) => {
         const w = { pred, resolve, timer: setTimeout(() => {
           waiters.splice(waiters.indexOf(w), 1);
-          reject(new Error(`等待 ${what} 超时；已收到：${frames.map((f) => f.type).join(",")}`));
+          reject(new Error(`Timed out waiting for ${what}; received: ${frames.map((f) => f.type).join(",")}`));
         }, ms) };
         waiters.push(w);
       });
@@ -117,7 +117,7 @@ async function viewer(relay, source, opts = {}) {
   const v = client(relay.viewerPort, source ? { headers: { "x-forwarded-for": source } } : undefined);
   await v.opened;
   const hello = { type: "auth", role: "viewer", token: VIEWER_TOKEN };
-  // opts.caps 模拟新 UI 的握手声明（如 dialog.respond）；不传 = 旧端（无 cap 门控视角）
+  // opts.caps simulates handshake capabilities of the new UI (e.g. dialog.respond); omitted = legacy client without cap gating.
   if (Array.isArray(opts.caps)) hello.caps = opts.caps;
   v.send(hello);
   const auth = await v.type("auth_result");
@@ -128,7 +128,7 @@ async function viewer(relay, source, opts = {}) {
 const user = (text, ts) => ({ role: "user", content: [{ type: "text", text }], timestamp: ts });
 const asst = (text, ts) => ({ role: "assistant", content: [{ type: "text", text }], timestamp: ts, stopReason: "stop" });
 
-test("注册回存储锚点；viewer auth_result 带 boot", async (t) => {
+test("register returns storage anchor; viewer auth_result includes boot", async (t) => {
   const relay = await boot();
   t.after(() => relay.close());
   const { c, reg } = await local(relay);
@@ -136,14 +136,14 @@ test("注册回存储锚点；viewer auth_result 带 boot", async (t) => {
   assert.equal(reg.room, ROOM);
   assert.equal(reg.msgCount, 0);
   assert.equal(reg.seq, 0);
-  assert.equal(reg.rev, null, "还没有任何记录的新房间没有存储世代");
+  assert.equal(reg.rev, null, "new room with no records has no storage generation yet");
   const { v, auth } = await viewer(relay);
   t.after(() => v.close());
   assert.match(auth.boot, /^[0-9a-f]{12}$/);
   assert.ok(auth.rooms.some((r) => r.id === ROOM && r.online));
 });
 
-test("落盘事件带 seq/rev，流式事件不带；带 since 重订阅只收增量", async (t) => {
+test("persisted events carry seq/rev, streaming events do not; resubscribe with since sends delta only", async (t) => {
   const relay = await boot();
   t.after(() => relay.close());
   const { c } = await local(relay);
@@ -166,7 +166,7 @@ test("落盘事件带 seq/rev，流式事件不带；带 since 重订阅只收�
   assert.equal(upd.seq, undefined);
   assert.equal(upd.rev, undefined);
 
-  // 断线重连：带 {rev, seq:1} 只收第 2 条
+  // Reconnect: {rev, seq:1} returns only message 2.
   const { v: v2 } = await viewer(relay);
   t.after(() => v2.close());
   v2.send({ type: "subscribe", room: ROOM, since: { rev: e1.rev, seq: 1 } });
@@ -176,7 +176,7 @@ test("落盘事件带 seq/rev，流式事件不带；带 since 重订阅只收�
   assert.equal(delta.seq, 2);
   assert.deepEqual(delta.messages.map((m) => m.content[0].text), ["b"]);
 
-  // rev 对不上：全量
+  // Mismatched rev: full snapshot.
   const { v: v3 } = await viewer(relay);
   t.after(() => v3.close());
   v3.send({ type: "subscribe", room: ROOM, since: { rev: "stale", seq: 1 } });
@@ -185,7 +185,7 @@ test("落盘事件带 seq/rev，流式事件不带；带 since 重订阅只收�
   assert.equal(full.messages.length, 2);
 });
 
-test("扩展 append 快照：锚点对上广播增量，对不上回 snapshot_request", async (t) => {
+test("extension append snapshot: broadcasts delta when anchor matches, requests snapshot_request on mismatch", async (t) => {
   const relay = await boot();
   t.after(() => relay.close());
   const { c } = await local(relay);
@@ -210,7 +210,7 @@ test("扩展 append 快照：锚点对上广播增量，对不上回 snapshot_re
   assert.equal(req.room, ROOM);
 });
 
-test("room_registered 带最近消息的 tailHashes", async (t) => {
+test("room_registered includes tailHashes of recent messages", async (t) => {
   const relay = await boot();
   t.after(() => relay.close());
   const { c } = await local(relay);
@@ -223,7 +223,7 @@ test("room_registered 带最近消息的 tailHashes", async (t) => {
   assert.deepEqual(reg.tailHashes, [hashOf(user("a", 1)), hashOf(asst("b", 2))]);
 });
 
-test("去重表超限时不拆掉还在飞的命令", async (t) => {
+test("dedupe eviction does not drop in-flight commands", async (t) => {
   const relay = await boot();
   t.after(() => relay.close());
   const { c } = await local(relay);
@@ -263,7 +263,7 @@ test("去重表超限时不拆掉还在飞的命令", async (t) => {
   assert.equal(relay.rooms.dedupe.has(ROOM + "|old0"), false);
 });
 
-test("命令：先回 command_accepted(timeoutMs)，同一 dedupeKey 重发只执行一次并回放结果", async (t) => {
+test("command: replies command_accepted(timeoutMs) first; resending same dedupeKey executes once and replays result", async (t) => {
   const relay = await boot();
   t.after(() => relay.close());
   const { c } = await local(relay);
@@ -278,7 +278,7 @@ test("命令：先回 command_accepted(timeoutMs)，同一 dedupeKey 重发只�
   assert.equal(forwarded.command, "get_state");
   assert.equal(forwarded.timeoutMs, accepted.timeoutMs);
 
-  // 结果回来之前重发：合并到同一个在飞请求，不再转发给本机
+  // Resent before completion: coalesces onto the in-flight request instead of forwarding again.
   v.send({ type: "command", id: "q2", room: ROOM, command: "get_state", args: {}, dedupeKey: "k1" });
   const merged = await v.type("command_accepted", (f) => f.id === "q2");
   assert.equal(merged.dedup, true);
@@ -289,15 +289,15 @@ test("命令：先回 command_accepted(timeoutMs)，同一 dedupeKey 重发只�
   assert.deepEqual(ack1.data, { n: 1 });
   assert.deepEqual(ack2.data, { n: 1 });
 
-  // 完成之后再重发：直接回放
+  // Resent after completion: replays directly.
   v.send({ type: "command", id: "q3", room: ROOM, command: "get_state", args: {}, dedupeKey: "k1" });
   const ack3 = await v.type("ack", (f) => f.id === "q3");
   assert.equal(ack3.dedup, true);
   assert.deepEqual(ack3.data, { n: 1 });
-  assert.equal(c.frames.filter((f) => f.type === "command").length, 1, "本机只收到一次");
+  assert.equal(c.frames.filter((f) => f.type === "command").length, 1, "host receives command only once");
 });
 
-test("本机断开：在飞命令立即失败，不让 viewer 干等超时", async (t) => {
+test("host disconnect: fails in-flight commands immediately instead of waiting for timeout", async (t) => {
   const relay = await boot();
   t.after(() => relay.close());
   const { c } = await local(relay);
@@ -309,14 +309,14 @@ test("本机断开：在飞命令立即失败，不让 viewer 干等超时", asy
   c.close();
   const ack = await v.type("ack", (f) => f.id === "q1");
   assert.equal(ack.ok, false);
-  assert.match(ack.error, /断开/);
+  assert.match(ack.error, /closed/);
   assertCoded(ack, "result_unknown");
 });
 
-test("get_file / get_host_diag：在设备命令白名单里，按房间转发并原样回包；get_file 走慢读超时", async (t) => {
-  // 白名单与超时表是 relay 侧唯一需要登记这两个命令的地方，先直接锁定口径
-  assert.ok(DEVICE_COMMANDS.has("get_file"), "get_file 应允许设备级调用");
-  assert.ok(DEVICE_COMMANDS.has("get_host_diag"), "get_host_diag 应允许设备级调用");
+test("get_file / get_host_diag: allowlisted device commands, forwarded by room verbatim; get_file uses slow read timeout", async (t) => {
+  // Allowlist and timeout table are the only relay places registering these two commands.
+  assert.ok(DEVICE_COMMANDS.has("get_file"), "get_file should allow device-level calls");
+  assert.ok(DEVICE_COMMANDS.has("get_host_diag"), "get_host_diag should allow device-level calls");
   assert.equal(commandTimeoutMs("get_file", {}), 30000);
   assert.equal(commandTimeoutMs("get_host_diag", {}), 15000);
 
@@ -327,7 +327,7 @@ test("get_file / get_host_diag：在设备命令白名单里，按房间转发�
   const { v } = await viewer(relay);
   t.after(() => v.close());
 
-  // get_file：只读、无缓存，转发 args 并原样带回结果
+  // get_file: read-only, uncached, forwards args and returns result verbatim.
   v.send({ type: "command", id: "f1", room: ROOM, command: "get_file", args: { path: "docs/a.md" } });
   const accepted = await v.type("command_accepted", (f) => f.id === "f1");
   assert.equal(accepted.timeoutMs, 30000);
@@ -340,7 +340,7 @@ test("get_file / get_host_diag：在设备命令白名单里，按房间转发�
   assert.equal(fileAck.ok, true);
   assert.deepEqual(fileAck.data, fileData);
 
-  // get_host_diag：无参数，同样直通回包
+  // get_host_diag: no args, forwarded verbatim.
   v.send({ type: "command", id: "d1", room: ROOM, command: "get_host_diag", args: {} });
   const diagAccepted = await v.type("command_accepted", (f) => f.id === "d1");
   assert.equal(diagAccepted.timeoutMs, 15000);
@@ -352,23 +352,23 @@ test("get_file / get_host_diag：在设备命令白名单里，按房间转发�
   assert.equal(diagAck.ok, true);
   assert.deepEqual(diagAck.data, diagData);
 
-  // 失败同样带协议码、原样透传（不在 relay 侧改写文案）
+  // Failures also preserve protocol code and message verbatim (relay does not rewrite text).
   v.send({ type: "command", id: "f2", room: ROOM, command: "get_file", args: { path: "../etc/passwd" } });
   await v.type("command_accepted", (f) => f.id === "f2");
   const deniedFwd = await c.type("command", (f) => f.command === "get_file" && f.id !== fileFwd.id);
-  c.send({ type: "command_result", room: ROOM, id: deniedFwd.id, ok: false, error: "路径越界：只能读取当前会话目录内的文件", code: "cwd_not_allowed" });
+  c.send({ type: "command_result", room: ROOM, id: deniedFwd.id, ok: false, error: "Path out of bounds: only files inside the current session directory can be read", code: "cwd_not_allowed" });
   const deniedAck = await v.type("ack", (f) => f.id === "f2");
   assert.equal(deniedAck.ok, false);
   assertCoded(deniedAck, "cwd_not_allowed");
 });
 
-test("B-4 只读设备命令：没有活动会话也能直达设备；非只读仍被 activeRoom 拦截", async (t) => {
-  // 白名单是安全边界：只读豁免只能是设备命令的子集
+test("B-4 read-only device commands: reach device directly without an active session; non-readonly still blocked by activeRoom", async (t) => {
+  // Allowlist is a security boundary: read-only exemption must be a subset of DEVICE_COMMANDS.
   for (const cmd of ["get_file", "get_image", "get_host_diag"]) {
-    assert.ok(READONLY_DEVICE_COMMANDS.has(cmd), cmd + " 应在只读设备命令里");
-    assert.ok(DEVICE_COMMANDS.has(cmd), cmd + " 必须仍是设备命令白名单成员");
+    assert.ok(READONLY_DEVICE_COMMANDS.has(cmd), cmd + " should be in read-only device commands");
+    assert.ok(DEVICE_COMMANDS.has(cmd), cmd + " must remain in DEVICE_COMMANDS allowlist");
   }
-  assert.equal(commandTimeoutMs("get_image", {}), 30000, "get_image 与 get_file 同走慢读档");
+  assert.equal(commandTimeoutMs("get_image", {}), 30000, "get_image uses the same slow read timeout as get_file");
 
   const relay = await boot();
   t.after(() => relay.close());
@@ -383,23 +383,23 @@ test("B-4 只读设备命令：没有活动会话也能直达设备；非只读�
     device: { id: DEV, name: "Mac", platform: "macos", projects: ["/tmp"], windowExpiresAt: Date.now() + 3600_000 },
   });
   await win.type("room_list");
-  // 关键前提：设备在线，但没有任何房间（activeRoomId = null）
+  // Key precondition: device is online, with no rooms (activeRoomId = null).
   const { v } = await viewer(relay);
   t.after(() => v.close());
 
-  // get_host_diag：直达设备，不再被 device_no_active_session 挡住
+  // get_host_diag: reaches device directly instead of failing with device_no_active_session.
   v.send({ type: "command", id: "d1", deviceId: DEV, command: "get_host_diag", args: {} });
   const diagAccepted = await v.type("command_accepted", (f) => f.id === "d1");
   assert.equal(diagAccepted.deviceId, DEV);
-  assert.equal("room" in diagAccepted, false, "无活动会话的设备命令不带 room");
+  assert.equal("room" in diagAccepted, false, "sessionless device command omits room");
   const diagFwd = await win.type("command", (f) => f.command === "get_host_diag");
-  assert.equal("room" in diagFwd, false, "转发帧不带 room，扩展按设备实例执行");
+  assert.equal("room" in diagFwd, false, "forwarded frame omits room so extension runs at device scope");
   win.send({ type: "command_result", id: diagFwd.id, ok: true, data: { platform: "macos", recentErrors: [] } });
   const diagAck = await v.type("ack", (f) => f.id === "d1");
   assert.equal(diagAck.ok, true);
   assert.deepEqual(diagAck.data, { platform: "macos", recentErrors: [] });
 
-  // get_file / get_image：同样无房间直达，args 原样转发、结果原样回包
+  // get_file / get_image: also sessionless direct forwarding.
   v.send({ type: "command", id: "f1", deviceId: DEV, command: "get_file", args: { path: "a.md" } });
   await v.type("command_accepted", (f) => f.id === "f1");
   const fileFwd = await win.type("command", (f) => f.command === "get_file");
@@ -417,14 +417,14 @@ test("B-4 只读设备命令：没有活动会话也能直达设备；非只读�
   assert.equal(imageAck.ok, true);
   assert.equal(imageAck.data.blockIndex, 2);
 
-  // 非只读设备命令仍要活动会话：安全白名单没有被放宽
+  // Non-readonly device commands still require an active session.
   v.send({ type: "command", id: "s1", deviceId: DEV, command: "switch_session", args: { sessionId: "x" } });
   const denied = await v.type("ack", (f) => f.id === "s1");
   assert.equal(denied.ok, false);
   assertCoded(denied, "device_no_active_session");
 });
 
-test("B-7 宿主异常断开：队列/清单补发带时间戳，断开时合成弹窗关闭并清缓存", async (t) => {
+test("B-7 abrupt host disconnect: cached queue/task replay carries timestamp, disconnect synthesizes prompt close and clears caches", async (t) => {
   const relay = await boot();
   t.after(() => relay.close());
   const { c } = await local(relay);
@@ -435,14 +435,14 @@ test("B-7 宿主异常断开：队列/清单补发带时间戳，断开时合成
 
   c.send({ type: "event", room: ROOM, event: { type: "queue_update", steering: [{ text: "steer" }], followUp: [] } });
   c.send({ type: "event", room: ROOM, event: { type: "remote_queue_state", rev: 4, items: [{ id: "rq_1", segment: "steer", source: "web", text: "x", images: [], status: "pending", at: 1 }] } });
-  c.send({ type: "event", room: ROOM, event: { type: "task_list_state", tasks: [{ id: "t1", content: "做", status: "pending" }], source: "todo", at: 123 } });
-  c.send({ type: "event", room: ROOM, event: { type: "ui_prompt_start", reason: "select", kind: "confirm", title: "本机在等确认" } });
+  c.send({ type: "event", room: ROOM, event: { type: "task_list_state", tasks: [{ id: "t1", content: "do", status: "pending" }], source: "todo", at: 123 } });
+  c.send({ type: "event", room: ROOM, event: { type: "ui_prompt_start", reason: "select", kind: "confirm", title: "Waiting for host confirmation" } });
   await v.type("room_event", (f) => f.event.type === "queue_update");
   await v.type("room_event", (f) => f.event.type === "remote_queue_state");
   await v.type("room_event", (f) => f.event.type === "task_list_state");
   await v.type("room_event", (f) => f.event.type === "ui_prompt_start");
 
-  // 补发缓存要带时间戳，且在线房间照常补发
+  // Replayed caches must carry timestamps while the room is online.
   const { v: mid } = await viewer(relay);
   t.after(() => mid.close());
   mid.send({ type: "subscribe", room: ROOM });
@@ -450,8 +450,8 @@ test("B-7 宿主异常断开：队列/清单补发带时间戳，断开时合成
   const cachedQueue = await mid.type("room_event", (f) => f.event.type === "queue_update");
   const cachedRemote = await mid.type("room_event", (f) => f.event.type === "remote_queue_state");
   const cachedTask = await mid.type("room_event", (f) => f.event.type === "task_list_state");
-  assert.equal(typeof cachedQueue.event.at, "number", "queue 缓存要带 at");
-  assert.equal(typeof cachedRemote.event.at, "number", "remote_queue_state 缓存要带 at");
+  assert.equal(typeof cachedQueue.event.at, "number", "cached queue includes at");
+  assert.equal(typeof cachedRemote.event.at, "number", "cached remote_queue_state includes at");
   assert.equal(cachedTask.event.at, 123);
 
   const seqBefore = relay.store.info(ROOM).seq;
@@ -462,14 +462,14 @@ test("B-7 宿主异常断开：队列/清单补发带时间戳，断开时合成
   const emptyRemote = beforeOffline.find((f) => f.event.type === "remote_queue_state" && f.event.items.length === 0);
   const emptyTask = beforeOffline.find((f) => f.event.type === "task_list_state" && f.event.tasks.length === 0);
   const promptEnd = beforeOffline.find((f) => f.event.type === "ui_prompt_end");
-  assert.ok(emptyQueue, "room_offline 之前要有空 queue_update");
-  assert.ok(emptyRemote, "room_offline 之前要有空 remote_queue_state");
+  assert.ok(emptyQueue, "empty queue_update emitted before room_offline");
+  assert.ok(emptyRemote, "empty remote_queue_state emitted before room_offline");
   assert.equal(emptyRemote.event.rev, 0);
-  assert.ok(emptyTask, "room_offline 之前要有空 task_list_state");
-  assert.ok(promptEnd, "缓存的 uiPrompt 要合成关闭");
-  assert.equal(relay.store.info(ROOM).seq, seqBefore, "合成帧不写 store");
+  assert.ok(emptyTask, "empty task_list_state emitted before room_offline");
+  assert.ok(promptEnd, "cached uiPrompt is closed synthetically");
+  assert.equal(relay.store.info(ROOM).seq, seqBefore, "synthetic frames are not stored");
 
-  // 晚到的观众不能拿到旧队列/旧清单/旧弹窗
+  // Late viewers must not receive stale queue, task list, or prompt state.
   const { v: late } = await viewer(relay);
   t.after(() => late.close());
   late.send({ type: "subscribe", room: ROOM });
@@ -479,11 +479,11 @@ test("B-7 宿主异常断开：队列/清单补发带时间戳，断开时合成
   assert.equal(
     late.frames.some((f) => f.type === "room_event" && staleTypes.has(f.event && f.event.type)),
     false,
-    "离线房间不补发旧状态",
+    "offline room does not replay stale state",
   );
 });
 
-test("O1 对话框观察：多槽缓存补发、close 摘槽、宿主断开逐槽合成关闭、ext_status 补发", async (t) => {
+test("O1 dialog observation: multi-slot cache replay, close removes slot, host disconnect closes each slot synthetically, ext_status replay", async (t) => {
   const relay = await boot();
   t.after(() => relay.close());
   const { c } = await local(relay);
@@ -492,14 +492,14 @@ test("O1 对话框观察：多槽缓存补发、close 摘槽、宿主断开逐�
   v.send({ type: "subscribe", room: ROOM });
   await v.type("snapshot");
 
-  c.send({ type: "event", room: ROOM, event: { type: "dialog_open", dialogId: "dlg-1", kind: "select", title: "选一个", options: ["甲", "乙"], startedAt: 111 } });
-  c.send({ type: "event", room: ROOM, event: { type: "dialog_open", dialogId: "dlg-2", kind: "confirm", title: "确定？", message: "正文", timeout: 60000, startedAt: 222 } });
-  c.send({ type: "event", room: ROOM, event: { type: "ext_status", statuses: { branch: "main" }, widgets: [{ key: "w", lines: ["行"] }], title: null, working: null, tap: { state: "ok" }, at: 5 } });
+  c.send({ type: "event", room: ROOM, event: { type: "dialog_open", dialogId: "dlg-1", kind: "select", title: "Pick one", options: ["A", "B"], startedAt: 111 } });
+  c.send({ type: "event", room: ROOM, event: { type: "dialog_open", dialogId: "dlg-2", kind: "confirm", title: "Confirm?", message: "Body", timeout: 60000, startedAt: 222 } });
+  c.send({ type: "event", room: ROOM, event: { type: "ext_status", statuses: { branch: "main" }, widgets: [{ key: "w", lines: ["line"] }], title: null, working: null, tap: { state: "ok" }, at: 5 } });
   await v.type("room_event", (f) => f.event.type === "dialog_open" && f.event.dialogId === "dlg-1");
   await v.type("room_event", (f) => f.event.type === "dialog_open" && f.event.dialogId === "dlg-2");
   await v.type("room_event", (f) => f.event.type === "ext_status");
 
-  // 晚订阅：两个在开 dialog 逐槽补发（startedAt 用原值），ext_status 全量补发
+  // Late subscribe: replays both open dialogs slot-by-slot (preserving startedAt) and full ext_status.
   const { v: mid } = await viewer(relay);
   t.after(() => mid.close());
   mid.send({ type: "subscribe", room: ROOM });
@@ -507,14 +507,14 @@ test("O1 对话框观察：多槽缓存补发、close 摘槽、宿主断开逐�
   const cached1 = await mid.type("room_event", (f) => f.event.type === "dialog_open" && f.event.dialogId === "dlg-1");
   const cached2 = await mid.type("room_event", (f) => f.event.type === "dialog_open" && f.event.dialogId === "dlg-2");
   const cachedStatus = await mid.type("room_event", (f) => f.event.type === "ext_status");
-  assert.equal(cached1.event.startedAt, 111, "补发保留首次捕获的 startedAt");
-  assert.deepEqual(cached1.event.options, ["甲", "乙"]);
+  assert.equal(cached1.event.startedAt, 111, "replay preserves original startedAt");
+  assert.deepEqual(cached1.event.options, ["A", "B"]);
   assert.equal(cached2.event.startedAt, 222);
   assert.equal(cached2.event.timeout, 60000);
   assert.equal(cachedStatus.event.statuses.branch, "main");
   assert.equal(cachedStatus.event.tap.state, "ok");
 
-  // dialog_close 摘掉对应槽：再晚的观众只补发剩下的
+  // dialog_close removes that slot: later viewers only receive remaining dialogs.
   c.send({ type: "event", room: ROOM, event: { type: "dialog_close", dialogId: "dlg-1", outcome: "resolved" } });
   await v.type("room_event", (f) => f.event.type === "dialog_close" && f.event.dialogId === "dlg-1");
   const { v: mid2 } = await viewer(relay);
@@ -526,20 +526,20 @@ test("O1 对话框观察：多槽缓存补发、close 摘槽、宿主断开逐�
   assert.equal(
     mid2.frames.some((f) => f.type === "room_event" && f.event.type === "dialog_open" && f.event.dialogId === "dlg-1"),
     false,
-    "已关闭的 dialog 不再补发",
+    "closed dialog is no longer replayed",
   );
 
-  // 宿主断开：剩余槽逐个合成 dialog_close(gone)，合成帧不写 store
+  // Host disconnect: remaining slots receive synthetic dialog_close(gone), never persisted.
   const seqBefore = relay.store.info(ROOM).seq;
   c.close();
   const offline = await v.type("room_offline");
   const beforeOffline = v.frames.filter((f, i) => i < v.frames.indexOf(offline) && f.type === "room_event");
   const gone = beforeOffline.find((f) => f.event.type === "dialog_close" && f.event.dialogId === "dlg-2");
-  assert.ok(gone, "room_offline 之前要合成 dlg-2 的关闭");
+  assert.ok(gone, "synthesizes close for dlg-2 before room_offline");
   assert.equal(gone.event.outcome, "gone");
-  assert.equal(relay.store.info(ROOM).seq, seqBefore, "合成帧不写 store");
+  assert.equal(relay.store.info(ROOM).seq, seqBefore, "synthetic frames are not stored");
 
-  // 离线房间不补发旧 dialog / ext_status
+  // Offline room does not replay stale dialogs or ext_status.
   const { v: late } = await viewer(relay);
   t.after(() => late.close());
   late.send({ type: "subscribe", room: ROOM });
@@ -548,11 +548,11 @@ test("O1 对话框观察：多槽缓存补发、close 摘槽、宿主断开逐�
   assert.equal(
     late.frames.some((f) => f.type === "room_event" && (f.event.type === "dialog_open" || f.event.type === "ext_status")),
     false,
-    "离线房间不补发旧弹窗/旧状态",
+    "offline room does not replay stale dialogs or status",
   );
 });
 
-test("ext_status 的 switches（设备侧开关真值）：直播原样、缓存补发原样带回、坏值整块丢弃", async (t) => {
+test("ext_status switches (device switch truth): forwarded live and cached verbatim, invalid values dropped", async (t) => {
   const relay = await boot();
   t.after(() => relay.close());
   const { c } = await local(relay);
@@ -564,17 +564,17 @@ test("ext_status 的 switches（设备侧开关真值）：直播原样、缓存
   const switches = { dialogRemoteAnswer: true, approvalGate: { enabled: true, tier: "list" }, askUserEnabled: false };
   c.send({ type: "event", room: ROOM, event: { type: "ext_status", statuses: {}, widgets: [], title: null, working: null, tap: { state: "ok" }, switches, at: 7 } });
   const live = await v.type("room_event", (f) => f.event.type === "ext_status");
-  assert.deepEqual(live.event.switches, switches, "直播转发带 switches");
+  assert.deepEqual(live.event.switches, switches, "live forward preserves switches");
 
-  // 晚订阅：缓存补发必须带回 switches——观看端靠它对齐设备开关、进房不下达本地存值
+  // Late subscribe: cached replay must include switches so viewers sync with device truth instead of pushing local defaults.
   const { v: mid } = await viewer(relay);
   t.after(() => mid.close());
   mid.send({ type: "subscribe", room: ROOM });
   await mid.type("snapshot");
   const cached = await mid.type("room_event", (f) => f.event.type === "ext_status");
-  assert.deepEqual(cached.event.switches, switches, "缓存补发带 switches");
+  assert.deepEqual(cached.event.switches, switches, "cached replay includes switches");
 
-  // 坏 switches（非法 tier）：整块丢弃，不把垃圾种进缓存
+  // Invalid switches (bad tier): dropped whole so garbage is not cached.
   c.send({ type: "event", room: ROOM, event: { type: "ext_status", statuses: {}, widgets: [], title: null, working: null, tap: { state: "ok" }, switches: { dialogRemoteAnswer: true, approvalGate: { enabled: true, tier: "bogus" }, askUserEnabled: true }, at: 8 } });
   await v.type("room_event", (f) => f.event.type === "ext_status" && f.event.at === 8);
   const { v: late2 } = await viewer(relay);
@@ -582,9 +582,9 @@ test("ext_status 的 switches（设备侧开关真值）：直播原样、缓存
   late2.send({ type: "subscribe", room: ROOM });
   await late2.type("snapshot");
   const cachedBad = await late2.type("room_event", (f) => f.event.type === "ext_status");
-  assert.equal("switches" in cachedBad.event, false, "坏 switches 不进缓存");
+  assert.equal("switches" in cachedBad.event, false, "invalid switches are not cached");
 
-  // askUserEnabled 同在白名单内：合法值随缓存补发带回
+  // askUserEnabled is also allowlisted: valid value replays from cache.
   const switchesAsk = { dialogRemoteAnswer: false, approvalGate: { enabled: false, tier: "high-risk" }, askUserEnabled: true };
   c.send({ type: "event", room: ROOM, event: { type: "ext_status", statuses: {}, widgets: [], title: null, working: null, tap: { state: "ok" }, switches: switchesAsk, at: 9 } });
   await v.type("room_event", (f) => f.event.type === "ext_status" && f.event.at === 9);
@@ -593,9 +593,9 @@ test("ext_status 的 switches（设备侧开关真值）：直播原样、缓存
   late3.send({ type: "subscribe", room: ROOM });
   await late3.type("snapshot");
   const cachedAsk = await late3.type("room_event", (f) => f.event.type === "ext_status");
-  assert.deepEqual(cachedAsk.event.switches, switchesAsk, "缓存补发带 askUserEnabled");
+  assert.deepEqual(cachedAsk.event.switches, switchesAsk, "cached replay includes askUserEnabled");
 
-  // 坏 switches（askUserEnabled 非布尔）：同样整块丢弃
+  // Invalid switches (non-boolean askUserEnabled): also dropped whole.
   c.send({ type: "event", room: ROOM, event: { type: "ext_status", statuses: {}, widgets: [], title: null, working: null, tap: { state: "ok" }, switches: { dialogRemoteAnswer: true, approvalGate: { enabled: true, tier: "list" }, askUserEnabled: "yes" }, at: 10 } });
   await v.type("room_event", (f) => f.event.type === "ext_status" && f.event.at === 10);
   const { v: late4 } = await viewer(relay);
@@ -603,58 +603,57 @@ test("ext_status 的 switches（设备侧开关真值）：直播原样、缓存
   late4.send({ type: "subscribe", room: ROOM });
   await late4.type("snapshot");
   const cachedBadAsk = await late4.type("room_event", (f) => f.event.type === "ext_status");
-  assert.equal("switches" in cachedBadAsk.event, false, "askUser 坏值同样整块不进缓存");
+  assert.equal("switches" in cachedBadAsk.event, false, "invalid askUserEnabled also drops switches from cache");
 });
 
-test("ext_status 缓存为空时订阅向桥索取：桥应答后观看端拿到真值；缓存暖后不再索取", async (t) => {
+test("cold ext_status cache triggers bridge request on subscribe; stops requesting once cache is warm", async (t) => {
   const relay = await boot();
   t.after(() => relay.close());
   const { c } = await local(relay);
   t.after(() => c.close());
-  // 桥已注册但从未发过 ext_status（真机形态：启动时的补发与注册竞态丢失，
-  // 之后会话空闲、再无变化触发补发，缓存一直是空的）
+  // Bridge registered without emitting ext_status (simulates lost startup race on an idle session).
   const { v } = await viewer(relay);
   t.after(() => v.close());
   v.send({ type: "subscribe", room: ROOM });
   const ask = await c.type("ext_status_request");
-  assert.equal(ask.room, ROOM, "缓存为空 → relay 向桥索取 ext_status");
+  assert.equal(ask.room, ROOM, "empty cache -> relay requests ext_status from bridge");
 
-  // 桥应答：直播广播到达正在等的观看端，switches 原样（采纳侧的输入就是这一帧）
+  // Bridge replies: live broadcast reaches waiting viewer with switches intact.
   const switches = { dialogRemoteAnswer: false, approvalGate: { enabled: true, tier: "high-risk" }, askUserEnabled: true };
   c.send({ type: "event", room: ROOM, event: { type: "ext_status", statuses: {}, widgets: [], title: null, working: null, tap: { state: "ok" }, switches, at: 11 } });
   const got = await v.type("room_event", (f) => f.event.type === "ext_status");
-  assert.deepEqual(got.event.switches, switches, "索取应答直播到达观看端");
+  assert.deepEqual(got.event.switches, switches, "requested response reaches viewer live");
 
-  // 缓存已暖：再来的订阅者直接吃缓存补发，桥不再被打扰
+  // Cache is warm: subsequent subscribers get cached replay without bothering the bridge.
   const asksBefore = c.frames.filter((f) => f.type === "ext_status_request").length;
   const { v: mid } = await viewer(relay);
   t.after(() => mid.close());
   mid.send({ type: "subscribe", room: ROOM });
   const cached = await mid.type("room_event", (f) => f.event.type === "ext_status");
-  assert.deepEqual(cached.event.switches, switches, "暖缓存补发带 switches");
+  assert.deepEqual(cached.event.switches, switches, "warm cache replay includes switches");
   await new Promise((r) => setTimeout(r, 250));
-  assert.equal(c.frames.filter((f) => f.type === "ext_status_request").length, asksBefore, "缓存暖后订阅不再索取");
+  assert.equal(c.frames.filter((f) => f.type === "ext_status_request").length, asksBefore, "does not re-request once cache is warm");
 });
 
-test("回归：注册→实例更替清缓存→晚订阅，ext_status 真值仍送达（VERIFY2 项 3 真机序列）", async (t) => {
+test("regression: register -> instance replacement clears cache -> late subscribe still receives ext_status truth (VERIFY2 item 3)", async (t) => {
   const relay = await boot();
   t.after(() => relay.close());
   const { c } = await local(relay, { instance: "inst-a" });
   t.after(() => c.close());
   const switches = { dialogRemoteAnswer: true, approvalGate: { enabled: false, tier: "list" }, askUserEnabled: false };
-  // 桥报告过一份：缓存先暖起来
+  // Warm the cache with an initial bridge report.
   c.send({ type: "event", room: ROOM, event: { type: "ext_status", statuses: {}, widgets: [], title: null, working: null, tap: { state: "ok" }, switches, at: 21 } });
   for (let i = 0; i < 100 && !(relay.rooms.peek(ROOM) && relay.rooms.peek(ROOM).extStatus); i++) {
     await new Promise((r) => setTimeout(r, 10));
   }
-  assert.ok(relay.rooms.peek(ROOM).extStatus, "报告已进缓存");
+  assert.ok(relay.rooms.peek(ROOM).extStatus, "report entered cache");
 
-  // pi 进程重启 = 实例更替：同 socket 重新注册，清会话状态把缓存一并清掉（真机断点）
+  // pi restart = instance replacement: re-registering on the same socket clears session state and cache.
   c.send({ type: "room_register", room: { id: ROOM, label: "t", cwd: "/tmp", epoch: 1, instance: "inst-b" } });
   await c.type("room_registered");
-  assert.equal(relay.rooms.peek(ROOM).extStatus, null, "实例更替清掉 ext_status 缓存");
+  assert.equal(relay.rooms.peek(ROOM).extStatus, null, "instance replacement clears ext_status cache");
 
-  // 两名观看端在缓存冷时先后订阅：只索取一次（节流），桥应答后两边都拿到真值
+  // Two viewers subscribe while cache is cold: throttled to one request, both receive the reply.
   const { v: v1 } = await viewer(relay);
   t.after(() => v1.close());
   const { v: v2 } = await viewer(relay);
@@ -662,17 +661,17 @@ test("回归：注册→实例更替清缓存→晚订阅，ext_status 真值仍
   v1.send({ type: "subscribe", room: ROOM });
   v2.send({ type: "subscribe", room: ROOM });
   const ask = await c.type("ext_status_request");
-  assert.equal(ask.room, ROOM, "缓存冷 + 订阅 → 向桥索取");
+  assert.equal(ask.room, ROOM, "cold cache + subscribe -> requests from bridge");
   c.send({ type: "event", room: ROOM, event: { type: "ext_status", statuses: {}, widgets: [], title: null, working: null, tap: { state: "ok" }, switches, at: 22 } });
   const g1 = await v1.type("room_event", (f) => f.event.type === "ext_status");
   const g2 = await v2.type("room_event", (f) => f.event.type === "ext_status");
-  assert.deepEqual(g1.event.switches, switches, "先订阅者拿到真值");
-  assert.deepEqual(g2.event.switches, switches, "后订阅者也拿到真值");
+  assert.deepEqual(g1.event.switches, switches, "first subscriber receives truth");
+  assert.deepEqual(g2.event.switches, switches, "second subscriber also receives truth");
   await new Promise((r) => setTimeout(r, 250));
-  assert.equal(c.frames.filter((f) => f.type === "ext_status_request").length, 1, "两名订阅者同窗只索取一次（节流、无帧风暴）");
+  assert.equal(c.frames.filter((f) => f.type === "ext_status_request").length, 1, "two concurrent subscribers trigger only one request (throttled)");
 });
 
-test("relay 重启：rev/seq 不变，viewer 增量重连命中；扩展重新注册拿到原锚点", async (t) => {
+test("relay restart: rev/seq preserved, viewer delta reconnect hits, re-registered extension gets original anchor", async (t) => {
   const dir = tmpDir();
   const r1 = await boot(dir);
   const { c } = await local(r1);
@@ -701,7 +700,7 @@ test("relay 重启：rev/seq 不变，viewer 增量重连命中；扩展重新�
   assert.equal(delta.messages.length, 0);
 });
 
-test("同一扩展实例换 epoch 才重置存储；新实例（pi 重启）保留存储靠 hash 对齐", async (t) => {
+test("changing epoch on same instance resets store; new instance (pi restart) preserves store and aligns by hash", async (t) => {
   const relay = await boot();
   t.after(() => relay.close());
   const { c } = await local(relay, { epoch: 1, instance: "inst-a" });
@@ -710,15 +709,15 @@ test("同一扩展实例换 epoch 才重置存储；新实例（pi 重启）保�
   c.close();
 
   const { c: c2, reg } = await local(relay, { epoch: 1, instance: "inst-b" });
-  assert.equal(reg.msgCount, 1, "pi 重启（新 instance）不清库");
+  assert.equal(reg.msgCount, 1, "pi restart (new instance) preserves store");
   c2.send({ type: "room_register", room: { id: ROOM, epoch: 2, instance: "inst-b" } });
   const reset = await c2.type("room_registered");
-  assert.equal(reset.msgCount, 0, "同实例换 epoch（换分支）清库");
+  assert.equal(reset.msgCount, 0, "epoch bump on same instance (branch switch) resets store");
   assert.notEqual(reset.rev, reg.rev);
   c2.close();
 });
 
-test("command_result 里的大图同样降级成占位，viewer 单帧不超限", async (t) => {
+test("large images in command_result degrade to placeholders to stay within viewer frame limit", async (t) => {
   const relay = await boot();
   t.after(() => relay.close());
   const { c } = await local(relay);
@@ -741,11 +740,11 @@ test("command_result 里的大图同样降级成占位，viewer 单帧不超限"
   const img = ack.data.images[0];
   assert.equal(img.data, "");
   assert.equal(img.omitted, true);
-  assert.ok(img.omittedBytes > 100 * 1024, "占位要记下被删掉的体积");
-  assert.ok(JSON.stringify(ack).length < 256 * 1024, "降级后的 ack 必须进得了 viewer 单帧预算");
+  assert.ok(img.omittedBytes > 100 * 1024, "placeholder records omitted byte count");
+  assert.ok(JSON.stringify(ack).length < 256 * 1024, "degraded ack fits inside viewer single-frame budget");
 });
 
-test("room_list：离线房间仍下发（可回看），每条带 lastActivity", async (t) => {
+test("room_list: offline rooms stay listed (viewable) with lastActivity", async (t) => {
   const relay = await boot();
   t.after(() => relay.close());
   const { c } = await local(relay);
@@ -760,18 +759,18 @@ test("room_list：离线房间仍下发（可回看），每条带 lastActivity"
   assert.equal(typeof gone.rooms.find((r) => r.id === ROOM).lastActivity, "number");
 });
 
-test("R3-1 回合摘要：落定进 room_list 并广播 room_attention；进房清、新活动清、aborted 不记", async (t) => {
+test("R3-1 turn summary: persisted in room_list and broadcast via room_attention; cleared on enter/activity, aborted ignored", async (t) => {
   const relay = await boot();
   t.after(() => relay.close());
   const { c } = await local(relay);
   t.after(() => c.close());
-  // 摘要是 cap 门控的新面（A-1）：本用例的 viewer 模拟新 UI，握手声明 room.attention
+  // Turn summary is cap-gated (A-1): simulate new UI declaring room.attention.
   const { v, auth } = await viewer(relay, undefined, { caps: ["room.attention"] });
   t.after(() => v.close());
 
   const entryOf = (frame) => (frame.rooms || []).find((r) => r.id === ROOM);
-  // auth 快照的房间条目就带这个字段：还没落定过 → null
-  assert.ok("lastTurnEnd" in entryOf(auth), "room_list 条目带 lastTurnEnd 字段");
+  // auth snapshot room entry includes lastTurnEnd (null before first settle).
+  assert.ok("lastTurnEnd" in entryOf(auth), "room_list entry includes lastTurnEnd");
   assert.equal(entryOf(auth).lastTurnEnd, null);
 
   const ev = (event) => c.send({ type: "event", room: ROOM, event });
@@ -781,20 +780,20 @@ test("R3-1 回合摘要：落定进 room_list 并广播 room_attention；进房�
     message: { role: "assistant", content: [{ type: "text", text: "x" }], timestamp: 1, stopReason },
   });
 
-  // —— done：活动 → 助手终态 stop → settled ⇒ 摘要记 done，广播帧走字段白名单
+  // -- done: activity -> assistant stop -> settled => records done, broadcast uses field allowlist.
   ev({ type: "agent_start" });
   ev(asstEnd("stop"));
   ev({ type: "agent_settled" });
   const doneFrame = await v.type("room_attention", (f) => f.room === ROOM && f.lastTurnEnd && f.lastTurnEnd.kind === "done");
-  assert.deepEqual(Object.keys(doneFrame).filter((k) => k !== "__taken").sort(), ["lastTurnEnd", "room", "type"], "room_attention 帧只有 room + lastTurnEnd");
-  assert.deepEqual(Object.keys(doneFrame.lastTurnEnd).sort(), ["at", "kind"], "摘要只有 kind/at，无正文无标题");
+  assert.deepEqual(Object.keys(doneFrame).filter((k) => k !== "__taken").sort(), ["lastTurnEnd", "room", "type"], "room_attention carries only room + lastTurnEnd");
+  assert.deepEqual(Object.keys(doneFrame.lastTurnEnd).sort(), ["at", "kind"], "summary carries only kind/at, no body or title");
   assert.equal(typeof doneFrame.lastTurnEnd.at, "number");
-  // 同回合重复 settled 不再广播（落定守卫，新活动才重置）
+  // Duplicate settled in the same turn does not re-broadcast (reset only on new activity).
   ev({ type: "agent_settled" });
   await new Promise((r) => setTimeout(r, 200));
-  assert.equal(pendingAttention().length, 0, "重复 settled 不重复广播");
+  assert.equal(pendingAttention().length, 0, "duplicate settled does not broadcast again");
 
-  // —— 快照恢复：新 viewer 一连上，auth_result / list_rooms 都带摘要（刷新场景）
+  // -- Snapshot recovery: new viewers see summary in auth_result / list_rooms (refresh scenario).
   const { v: v2, auth: auth2 } = await viewer(relay, "10.3.1.2", { caps: ["room.attention"] });
   t.after(() => v2.close());
   assert.equal(entryOf(auth2).lastTurnEnd.kind, "done");
@@ -802,35 +801,35 @@ test("R3-1 回合摘要：落定进 room_list 并广播 room_attention；进房�
   const list2 = await v2.type("room_list");
   assert.equal(entryOf(list2).lastTurnEnd.kind, "done");
 
-  // —— 进房即已读（relay 落实）：任一 viewer 订阅进房 ⇒ 清摘要并广播 null
+  // -- Entering the room marks read: any viewer subscribing clears summary and broadcasts null.
   v2.send({ type: "subscribe", room: ROOM });
   await v2.type("subscribed");
   await v.type("room_attention", (f) => f.room === ROOM && f.lastTurnEnd === null);
   v.send({ type: "list_rooms" });
   const listAfter = await v.type("room_list");
-  assert.equal(entryOf(listAfter).lastTurnEnd, null, "进房后快照里摘要已清，不会复活");
+  assert.equal(entryOf(listAfter).lastTurnEnd, null, "entering clears snapshot summary so it does not revive");
 
-  // —— error：终态 error 落定 ⇒ kind=error
+  // -- error: settling with error => kind=error.
   ev({ type: "agent_start" });
   ev(asstEnd("error"));
   ev({ type: "agent_settled" });
   await v.type("room_attention", (f) => f.room === ROOM && f.lastTurnEnd && f.lastTurnEnd.kind === "error");
 
-  // —— 新活动清：下一回合刚开始，旧 error 摘要立刻清掉并广播 null
+  // -- New activity clears: next turn start immediately clears stale error summary and broadcasts null.
   ev({ type: "turn_start" });
   await v.type("room_attention", (f) => f.room === ROOM && f.lastTurnEnd === null);
 
-  // —— aborted 不记：打断落定后无广播，快照仍为 null
+  // -- aborted ignored: no broadcast, snapshot remains null.
   ev(asstEnd("aborted"));
   ev({ type: "agent_settled" });
   await new Promise((r) => setTimeout(r, 250));
-  assert.equal(pendingAttention().length, 0, "aborted 落定不广播");
+  assert.equal(pendingAttention().length, 0, "aborted settle does not broadcast");
   v.send({ type: "list_rooms" });
   const listFinal = await v.type("room_list");
   assert.equal(entryOf(listFinal).lastTurnEnd, null);
 });
 
-test("R3-1 回合摘要·error 归一：stopReason=stop 但带 errorMessage 也记 error（第 3 轮审查 A-4）", async (t) => {
+test("R3-1 turn summary error normalization: stopReason=stop with errorMessage still records error (round 3 review A-4)", async (t) => {
   const relay = await boot();
   t.after(() => relay.close());
   const { c } = await local(relay);
@@ -839,22 +838,21 @@ test("R3-1 回合摘要·error 归一：stopReason=stop 但带 errorMessage 也�
   t.after(() => v.close());
 
   const ev = (event) => c.send({ type: "event", room: ROOM, event });
-  // rooms 副本的终态判定与 notify 同口径：stopReason 本身不是 error 时，
-  // 只要助手消息带 errorMessage 就按 error 落定（此前用例只覆盖 stopReason="error" 一路）。
+  // Matches notify semantics: even when stopReason is not error, presence of errorMessage settles as error.
   ev({ type: "agent_start" });
   ev({
     type: "message_end",
-    message: { role: "assistant", content: [{ type: "text", text: "x" }], timestamp: 1, stopReason: "stop", errorMessage: "模型调用失败" },
+    message: { role: "assistant", content: [{ type: "text", text: "x" }], timestamp: 1, stopReason: "stop", errorMessage: "Model call failed" },
   });
   ev({ type: "agent_settled" });
   const frame = await v.type("room_attention", (f) => f.room === ROOM && f.lastTurnEnd && f.lastTurnEnd.kind === "error");
   assert.equal(frame.lastTurnEnd.kind, "error");
   v.send({ type: "list_rooms" });
   const list = await v.type("room_list");
-  assert.equal((list.rooms || []).find((r) => r.id === ROOM).lastTurnEnd.kind, "error", "快照摘要同为 error");
+  assert.equal((list.rooms || []).find((r) => r.id === ROOM).lastTurnEnd.kind, "error", "snapshot summary is also error");
 });
 
-test("A-1 门控：未声明 room.attention 的 viewer 不收 room_attention 帧、清单剥 lastTurnEnd；声明的照常", async (t) => {
+test("A-1 cap gate: viewers without room.attention skip room_attention frames and lastTurnEnd; declared viewers receive them", async (t) => {
   const relay = await boot();
   t.after(() => relay.close());
   const { c } = await local(relay);
@@ -865,10 +863,10 @@ test("A-1 门控：未声明 room.attention 的 viewer 不收 room_attention 帧
   t.after(() => plain.close());
 
   const entryOf = (frame) => (frame.rooms || []).find((r) => r.id === ROOM);
-  // auth_result 单发路径（listFor）：声明端带字段、未声明端整个字段不存在
-  assert.ok("lastTurnEnd" in entryOf(authCap), "声明端 auth 快照带摘要字段");
+  // auth_result unicast path (listFor): declared client includes field; undeclared omits it completely.
+  assert.ok("lastTurnEnd" in entryOf(authCap), "declared client auth snapshot includes summary field");
   assert.equal(entryOf(authCap).lastTurnEnd, null);
-  assert.ok(!("lastTurnEnd" in entryOf(authPlain)), "未声明端 auth 快照剥摘要字段（不是给 null，是不给）");
+  assert.ok(!("lastTurnEnd" in entryOf(authPlain)), "undeclared client auth snapshot omits summary field completely");
 
   const ev = (event) => c.send({ type: "event", room: ROOM, event });
   ev({ type: "agent_start" });
@@ -876,28 +874,28 @@ test("A-1 门控：未声明 room.attention 的 viewer 不收 room_attention 帧
   ev({ type: "agent_settled" });
   await capped.type("room_attention", (f) => f.room === ROOM && f.lastTurnEnd && f.lastTurnEnd.kind === "done");
   await new Promise((r) => setTimeout(r, 250));
-  assert.equal(plain.frames.filter((f) => f.type === "room_attention").length, 0, "未声明端不收 room_attention 帧");
+  assert.equal(plain.frames.filter((f) => f.type === "room_attention").length, 0, "undeclared client receives no room_attention frames");
 
-  // list_rooms 单发路径：先把旧帧全部标记已取，确保命中的是这次响应
+  // list_rooms unicast path: mark old frames taken so we match this response.
   for (const f of capped.frames) f.__taken = true;
   capped.send({ type: "list_rooms" });
   const listCap = await capped.type("room_list");
-  assert.equal(entryOf(listCap).lastTurnEnd.kind, "done", "声明端清单带落定摘要");
+  assert.equal(entryOf(listCap).lastTurnEnd.kind, "done", "declared client list includes summary");
   for (const f of plain.frames) f.__taken = true;
   plain.send({ type: "list_rooms" });
   const listPlain = await plain.type("room_list");
-  assert.ok(!("lastTurnEnd" in entryOf(listPlain)), "未声明端清单剥摘要字段");
-  assert.equal(entryOf(listPlain).online, true, "只剥新面：在线等既有字段照常");
+  assert.ok(!("lastTurnEnd" in entryOf(listPlain)), "undeclared client list omits summary field");
+  assert.equal(entryOf(listPlain).online, true, "only new field is stripped; existing fields stay intact");
 
-  // 广播路径（broadcastRoomList 按 cap 分流）：改名触发全体广播，两端各拿各的版本
-  c.send({ type: "room_label", room: ROOM, label: "改名了" });
+  // Broadcast path (broadcastRoomList per cap): rename triggers broadcast, each client gets its own shape.
+  c.send({ type: "room_label", room: ROOM, label: "Renamed" });
   await new Promise((r) => setTimeout(r, 250));
   const lastList = (api) => [...api.frames].reverse().find((f) => f.type === "room_list");
-  assert.equal(entryOf(lastList(capped)).lastTurnEnd.kind, "done", "广播给声明端带摘要");
-  assert.ok(!("lastTurnEnd" in entryOf(lastList(plain))), "广播给未声明端剥摘要");
+  assert.equal(entryOf(lastList(capped)).lastTurnEnd.kind, "done", "broadcast to declared client includes summary");
+  assert.ok(!("lastTurnEnd" in entryOf(lastList(plain))), "broadcast to undeclared client omits summary");
 });
 
-test("A-2 换代清摘要：epoch 换代与 room_closed 都清 lastTurnEnd 并补广播 null", async (t) => {
+test("A-2 generation reset clears summary: epoch bump and room_closed both clear lastTurnEnd and broadcast null", async (t) => {
   const relay = await boot();
   t.after(() => relay.close());
   const { c } = await local(relay);
@@ -914,26 +912,26 @@ test("A-2 换代清摘要：epoch 换代与 room_closed 都清 lastTurnEnd 并�
   };
   await settleDone();
 
-  // —— epoch 换代（同连接重注册）：存储重置 + 摘要清 + 补广播 null
+  // -- epoch bump (re-register on same connection): resets store, clears summary, broadcasts null.
   c.send({ type: "room_register", room: { id: ROOM, label: "t", cwd: "/tmp", epoch: 2, instance: "inst-a" } });
   await c.type("room_registered");
   await v.type("room_attention", (f) => f.room === ROOM && f.lastTurnEnd === null);
   for (const f of v.frames) f.__taken = true;
   v.send({ type: "list_rooms" });
   const list1 = await v.type("room_list");
-  assert.equal((list1.rooms || []).find((r) => r.id === ROOM).lastTurnEnd, null, "换代后快照摘要为 null，刷新端种不回旧落定");
+  assert.equal((list1.rooms || []).find((r) => r.id === ROOM).lastTurnEnd, null, "snapshot summary is null after epoch bump");
 
-  // —— 再落定一次，room_closed 同样清 + 补广播 null
+  // -- Settle again: room_closed also clears and broadcasts null.
   await settleDone();
   c.send({ type: "room_closed", room: ROOM });
   await v.type("room_attention", (f) => f.room === ROOM && f.lastTurnEnd === null);
   for (const f of v.frames) f.__taken = true;
   v.send({ type: "list_rooms" });
   const list2 = await v.type("room_list");
-  assert.equal((list2.rooms || []).find((r) => r.id === ROOM).lastTurnEnd, null, "room_closed 后摘要已清");
+  assert.equal((list2.rooms || []).find((r) => r.id === ROOM).lastTurnEnd, null, "summary cleared after room_closed");
 });
 
-test("退订后不再收兜底快照；留在房间里的观众照常拿到空快照", async (t) => {
+test("unsubscribed viewer no longer receives fallback snapshot; staying viewer still gets empty snapshot", async (t) => {
   const relay = await startRelay({
     localPort: 0,
     viewerPort: 0,
@@ -950,8 +948,8 @@ test("退订后不再收兜底快照；留在房间里的观众照常拿到空�
   t.after(() => relay.close());
   const { c } = await local(relay);
   t.after(() => c.close());
-  // 新 relay（内存空、不落盘）：本机还没推过快照 → 订阅走"请本机重推"分支，200ms 后兜底空快照
-  assert.equal(relay.store.info(ROOM).rev, null, "没有任何记录时没有世代可言");
+  // Fresh relay (empty memory, no persistence): host has not pushed a snapshot yet -> resend branch falls back after 200ms.
+  assert.equal(relay.store.info(ROOM).rev, null, "no generation exists before any record");
 
   const { v: staying } = await viewer(relay);
   t.after(() => staying.close());
@@ -966,16 +964,15 @@ test("退订后不再收兜底快照；留在房间里的观众照常拿到空�
   leaving.send({ type: "unsubscribe", room: ROOM });
   const fallback = await staying.type("snapshot", (f) => f.snapshotPending === true);
   assert.equal(fallback.snapshotPending, true);
-  // 原来写死 assert.equal(fallback.rev, null)：这个用例里存储本来就没有记录，null 是必然结果，
-  // 断言永远为真、什么都锁不住。改成和存储世代对照，才真的在验"兜底帧带真实 rev/seq"。
-  assert.equal(fallback.rev, relay.store.info(ROOM).rev, "兜底帧的 rev 必须跟存储世代一致（这里确实是 null：一条记录都还没有）");
-  assert.equal(fallback.seq, relay.store.info(ROOM).seq, "seq 同样要对得上存储");
+  // Compare against store.info(ROOM) instead of hard-coding null so real rev/seq propagation is asserted.
+  assert.equal(fallback.rev, relay.store.info(ROOM).rev, "fallback frame rev matches store generation");
+  assert.equal(fallback.seq, relay.store.info(ROOM).seq, "fallback frame seq matches store");
   assert.equal(fallback.messages.length, 0);
   await new Promise((r) => setTimeout(r, 200));
-  assert.equal(leaving.frames.some((f) => f.type === "snapshot"), false, "退订的人不该再收到兜底快照");
+  assert.equal(leaving.frames.some((f) => f.type === "snapshot"), false, "unsubscribed viewer must not receive fallback snapshot");
 });
 
-test("本机推空的全量快照也是快照：等首帧的观众立刻拿到空快照，不会一直挂着", async (t) => {
+test("empty full snapshot from host counts as a real snapshot: waiting viewer resolves immediately", async (t) => {
   const relay = await startRelay({
     localPort: 0,
     viewerPort: 0,
@@ -987,7 +984,7 @@ test("本机推空的全量快照也是快照：等首帧的观众立刻拿到�
     flushIntervalMs: 10,
     perMessageDeflate: false,
     persistTranscripts: false,
-    // 兜底放得很晚：2s 内收到只可能是本机推的空快照，不可能来自兜底
+    // Set fallback very late so receiving within 2s proves it came from the host's empty snapshot.
     resendSnapshotWaitMs: 10000,
   });
   t.after(() => relay.close());
@@ -997,29 +994,29 @@ test("本机推空的全量快照也是快照：等首帧的观众立刻拿到�
   t.after(() => v.close());
   v.send({ type: "subscribe", room: ROOM });
   await v.type("subscribed");
-  // 订阅已经把观众放进等待名单，relay 也向本机要了 resend_snapshot
+  // Viewer is in waiter list and relay has requested resend_snapshot from host.
   await c.type("resend_snapshot");
   c.send({ type: "snapshot", room: ROOM, busy: false, messages: [] });
 
-  const snap = await v.type("snapshot", () => true, 2000, "本机空快照");
-  assert.notEqual(snap.snapshotPending, true, "空快照已经到齐，不能再标待拉取");
+  const snap = await v.type("snapshot", () => true, 2000, "host empty snapshot");
+  assert.notEqual(snap.snapshotPending, true, "empty snapshot arrived so it must not remain pending");
   assert.deepEqual(snap.messages, []);
   assert.equal(snap.rev, relay.store.info(ROOM).rev);
   assert.equal(snap.seq, relay.store.info(ROOM).seq);
 });
 
-test("限速帧带回请求 id：查询能立刻失败，不用干等 10s 超时", async (t) => {
+test("rate-limit frame echoes request id so queries fail fast instead of timing out after 10s", async (t) => {
   const relay = await boot();
   t.after(() => relay.close());
   const { v } = await viewer(relay);
   t.after(() => v.close());
-  // 令牌桶默认 60 突发：连续打 70 个带 id 的查询，后面的必然被限速
+  // Default token bucket burst is 60: sending 70 id-tagged queries guarantees rate_limited responses.
   for (let i = 0; i < 70; i++) v.send({ type: "get_sessions", id: "q-" + i, deviceId: "no-such" });
   const err = await v.type("error", (f) => f.code === "rate_limited");
-  assert.match(String(err.id), /^q-/, "rate_limited 必须带回原始请求 id，否则 UI 只能等超时");
+  assert.match(String(err.id), /^q-/, "rate_limited must echo original request id");
 });
 
-test("room_label：改名只更新标题并广播，不走整包 room_register", async (t) => {
+test("room_label: rename updates title and broadcasts without full room_register", async (t) => {
   const relay = await boot();
   t.after(() => relay.close());
   const { c } = await local(relay);
@@ -1030,19 +1027,19 @@ test("room_label：改名只更新标题并广播，不走整包 room_register",
   await v.type("subscribed");
   await v.type("room_list", (f) => f.rooms.some((r) => r.id === ROOM));
   const regsBefore = c.frames.filter((f) => f.type === "room_registered").length;
-  c.send({ type: "room_label", room: ROOM, label: "新名字" });
-  const after = await v.type("room_list", (f) => f.rooms.some((r) => r.id === ROOM && r.label === "新名字"));
-  assert.equal(after.rooms.find((r) => r.id === ROOM).label, "新名字");
-  assert.equal(c.frames.filter((f) => f.type === "room_registered").length, regsBefore, "改名不该触发重注册");
-  // 空 label 不能把标题抹掉
+  c.send({ type: "room_label", room: ROOM, label: "New name" });
+  const after = await v.type("room_list", (f) => f.rooms.some((r) => r.id === ROOM && r.label === "New name"));
+  assert.equal(after.rooms.find((r) => r.id === ROOM).label, "New name");
+  assert.equal(c.frames.filter((f) => f.type === "room_registered").length, regsBefore, "rename must not trigger re-registration");
+  // Empty label must not wipe the existing title.
   c.send({ type: "room_label", room: ROOM, label: "" });
   await new Promise((r) => setTimeout(r, 60));
   const last = v.frames.filter((f) => f.type === "room_list").pop();
-  assert.equal(last.rooms.find((r) => r.id === ROOM).label, "新名字");
+  assert.equal(last.rooms.find((r) => r.id === ROOM).label, "New name");
 });
 
 
-test("persistTranscripts=false（生产默认）：本机断开后离线房间仍在列表、仍能回看内存里的记录，数据目录不落正文", async (t) => {
+test("persistTranscripts=false (production default): offline room stays listed and viewable from memory without writing transcript files", async (t) => {
   const dataDir = tmpDir();
   const relay = await startRelay({
     localPort: 0,
@@ -1067,20 +1064,20 @@ test("persistTranscripts=false（生产默认）：本机断开后离线房间�
   await v.type("room_event", (f) => f.event.type === "message_end" && f.seq === 2);
   c.close();
   const gone = await v.wait((f) => f.type === "room_list" && f.rooms.some((r) => r.id === ROOM && !r.online));
-  assert.ok(gone.rooms.find((r) => r.id === ROOM), "离线房间仍下发");
+  assert.ok(gone.rooms.find((r) => r.id === ROOM), "offline room stays listed");
 
   const { v: late } = await viewer(relay);
   t.after(() => late.close());
   late.send({ type: "subscribe", room: ROOM });
   const snap = await late.type("snapshot");
-  assert.deepEqual(snap.messages.map((m) => m.content[0].text), ["a", "b"], "离线后仍能从内存回看");
+  assert.deepEqual(snap.messages.map((m) => m.content[0].text), ["a", "b"], "still viewable from memory after disconnect");
   await new Promise((r) => setTimeout(r, 50));
   const files = fs.readdirSync(dataDir).filter((n) => n.endsWith(".jsonl"));
-  assert.deepEqual(files, [], "不落盘模式下 data/rooms 不能出现正文文件");
+  assert.deepEqual(files, [], "no transcript jsonl files under data/rooms when persistence is off");
 });
 
-test("会话换代重置后，兜底快照带新的真实 rev（不能退化成 null）", async (t) => {
-  // snapshotCacheTtlMs=1：观众订阅时内存快照必然已过期，一定走"请本机重推"分支
+test("after session epoch reset, fallback snapshot carries the new real rev (not null)", async (t) => {
+  // snapshotCacheTtlMs=1 forces subscribe onto the resend_snapshot path.
   const relay = await startRelay({
     localPort: 0,
     viewerPort: 0,
@@ -1102,25 +1099,25 @@ test("会话换代重置后，兜底快照带新的真实 rev（不能退化成 
   c.send({ type: "event", room: ROOM, event: { type: "message_end", message: asst("b", 2) } });
   await new Promise((r) => setTimeout(r, 30));
   const before = relay.store.info(ROOM);
-  assert.ok(before.rev, "有记录就有世代");
+  assert.ok(before.rev, "records produce a generation rev");
 
-  // 同一扩展实例把 epoch 抬高（/tree 跳转后的换代）：存储整体重置，等重新 seed
+  // Same extension instance bumps epoch (e.g. after /tree jump): resets store awaiting re-seed.
   c.send({ type: "room_register", room: { id: ROOM, label: "t", cwd: "/tmp", epoch: 2, instance: "inst-a" } });
   await c.type("room_registered");
   const after = relay.store.info(ROOM);
-  assert.ok(after.rev && after.rev !== before.rev, "换代要换新世代");
+  assert.ok(after.rev && after.rev !== before.rev, "epoch bump rotates rev");
 
   const { v } = await viewer(relay);
   t.after(() => v.close());
   v.send({ type: "subscribe", room: ROOM });
   await v.type("subscribed");
   const fallback = await v.type("snapshot", (f) => f.snapshotPending === true);
-  assert.equal(fallback.rev, after.rev, "兜底帧必须带重置后的真实 rev：rev=null 会被前端当成世代变了而多打一次全量重订阅");
+  assert.equal(fallback.rev, after.rev, "fallback frame carries post-reset rev so frontend avoids an extra full resubscribe");
   assert.equal(fallback.seq, after.seq);
   assert.deepEqual(fallback.messages, []);
 });
 
-test("新 attach 窗口顶替旧窗口：等首帧快照的 viewer 不该被永久挂住", async (t) => {
+test("new attach window replacing old window does not hang viewers waiting for first snapshot", async (t) => {
   const relay = await startRelay({
     localPort: 0,
     viewerPort: 0,
@@ -1136,7 +1133,7 @@ test("新 attach 窗口顶替旧窗口：等首帧快照的 viewer 不该被永�
   });
   t.after(() => relay.close());
   const DEV = "dev-rebind";
-  // 生产拓扑：attach 窗口一条连接（device_register），扩展另一条（room_register 带 deviceId）
+  // Production topology: attach window on one connection (device_register), extension on another (room_register with deviceId).
   const win = client(relay.localPort);
   await win.opened;
   win.send({ type: "auth", role: "local", token: LOCAL_TOKEN });
@@ -1155,24 +1152,24 @@ test("新 attach 窗口顶替旧窗口：等首帧快照的 viewer 不该被永�
   t.after(() => v.close());
   v.send({ type: "subscribe", room: ROOM });
   await v.type("subscribed");
-  await c.type("resend_snapshot"); // 观众已进等待名单，就等本机重推
+  await c.type("resend_snapshot"); // viewer is now waiting for host snapshot resend
 
-  // 第二个 attach 窗口用同一个 deviceId 登记：顶替旧窗口
+  // Second attach window registers with same deviceId, replacing the old window.
   const win2 = client(relay.localPort);
   await win2.opened;
   win2.send({ type: "auth", role: "local", token: LOCAL_TOKEN });
   await win2.type("auth_result");
   t.after(() => win2.close());
   win2.send({ type: "device_register", device: { id: DEV, name: "Windows-2", platform: "windows", projects: ["D:\\work"], windowExpiresAt: Date.now() + 3600_000 } });
-  // device_replaced 是顶替路径已经跑过的精确同步点（restartResend 就在它后面几行）
+  // device_replaced confirms the replacement path ran (restartResend follows right after).
   await win.type("device_replaced");
 
-  // 顶替只能作废旧窗口发起的那次重发，不能把等待中的 viewer 一起丢掉
-  const snap = await v.type("snapshot", (f) => f.snapshotPending === true, 3000, "顶替后的兜底快照");
+  // Replacement must cancel only the old window's resend attempt without dropping waiting viewers.
+  const snap = await v.type("snapshot", (f) => f.snapshotPending === true, 3000, "fallback snapshot after replacement");
   assert.equal(snap.snapshotPending, true);
 });
 
-test("v4 握手：auth_result 回 relay 的 proto 和已实现的能力；local 连接标 legacy", async (t) => {
+test("v4 handshake: auth_result returns relay proto and implemented capabilities; local connection marked legacy", async (t) => {
   const relay = await boot();
   t.after(() => relay.close());
   const c = client(relay.localPort);
@@ -1182,21 +1179,16 @@ test("v4 握手：auth_result 回 relay 的 proto 和已实现的能力；local 
   const la = await c.type("auth_result");
   assert.equal(la.ok, true);
   assert.equal(la.proto, PROTOCOL.proto);
-  assert.equal(la.auth, "legacy", "共享 localToken 登录的连接是 legacy");
-  // 不算 relay 已实现能力的协议能力项：
-  // - agent.state 仍是协议预留位（没有生产者）；
-  // - session.files / fs.browse 是 attach 声明、relay 只转发的能力（P9 B/C），
-  //   设备侧能力经 room_list.devices[].features 透传，不冒充 relay 自己的能力。
-  // - crypto.auth 已随阶段 1（设备身份：配对登记公钥/挑战鉴权/key_update/grant 透传）
-  //   落地进 RELAY_CAPS，不再是预留位；crypto.content 已随阶段 3（正文加密：信封落盘/
-  //   版本门/迁移）落地进 RELAY_CAPS，同样不再是预留位。
-  // dialog.respond 已随第 2 轮 O2 落地（relay 转发应答/门控/开关），是已实现能力（随 R2-1 更新）；
-  // room.dialogs（P9 A）、session.purge（P9 B）由 relay 自己实现，必须声明。
+  assert.equal(la.auth, "legacy", "shared localToken connections are marked legacy");
+  // Protocol caps NOT implemented by the relay itself:
+  // - agent.state is reserved (no producer yet);
+  // - session.files / session.file_ops / fs.browse are attach-declared device caps forwarded via room_list.devices[].features.
+  // - crypto.auth, crypto.content, dialog.respond, room.dialogs, and session.purge are implemented on relay.
   const notRelayCaps = new Set(["agent.state", "session.files", "session.file_ops", "fs.browse"]);
   assert.deepEqual(
     [...la.caps].sort(),
     Object.keys(PROTOCOL.caps).filter((cap) => !notRelayCaps.has(cap)).sort(),
-    "已实现能力全部声明；预留/设备侧能力不冒充已实现",
+    "all implemented relay caps are declared; reserved/device caps are excluded",
   );
   for (const cap of la.caps) assert.ok(cap in PROTOCOL.caps, cap);
 
@@ -1208,17 +1200,17 @@ test("v4 握手：auth_result 回 relay 的 proto 和已实现的能力；local 
   assert.equal(va.ok, true);
   assert.equal(va.proto, PROTOCOL.proto);
   assert.deepEqual(va.caps, la.caps);
-  assert.equal(va.boot, la.boot, "两条通道报的是同一个 relay 进程实例");
-  assert.equal("auth" in va, false, "auth 字段只在 local 通道");
-  assert.ok(Array.isArray(va.rooms) && Array.isArray(va.devices), "v3 的字段照旧");
+  assert.equal(va.boot, la.boot, "both channels report the same relay process instance");
+  assert.equal("auth" in va, false, "auth field is local-channel only");
+  assert.ok(Array.isArray(va.rooms) && Array.isArray(va.devices), "v3 fields stay intact");
 
-  // 不带 proto 的旧客户端照常登录，房间注册等 v3 流程不受影响
+  // Legacy clients omitting proto still log in and register rooms normally.
   const { c: old, reg } = await local(relay);
   t.after(() => old.close());
   assert.equal(reg.room, ROOM);
 });
 
-test("鉴权失败：auth_result 带 code=auth_failed，连接以 4003 关闭（两条通道）", async (t) => {
+test("auth failure: auth_result carries code=auth_failed and closes with 4003 (both channels)", async (t) => {
   const relay = await boot();
   t.after(() => relay.close());
   for (const [port, role] of [[relay.localPort, "local"], [relay.viewerPort, "viewer"]]) {
@@ -1234,7 +1226,7 @@ test("鉴权失败：auth_result 带 code=auth_failed，连接以 4003 关闭（
   }
 });
 
-/** 未认证连接发一帧（业务帧或错误帧）：应当只收到 auth_failed 然后被 4003 关闭。 */
+/** Sending any business or invalid frame on an unauthenticated socket yields auth_failed and close 4003. */
 async function preauthFrame(relay, frame) {
   const c = client(relay.viewerPort);
   await c.opened;
@@ -1244,11 +1236,11 @@ async function preauthFrame(relay, frame) {
   assert.equal(r.ok, false);
   assertCoded(r, "auth_failed");
   assert.equal(await closed, 4003);
-  assert.deepEqual(c.frames.map((f) => f.type), ["auth_result"], "未认证帧不能换来任何业务响应");
+  assert.deepEqual(c.frames.map((f) => f.type), ["auth_result"], "unauthenticated frame must produce no business response");
   c.close();
 }
 
-/** 用错 token 认证：应当 auth_failed 并 4003。 */
+/** Authenticating with a bad token yields auth_failed and close 4003. */
 async function failViewerAuth(relay, source) {
   const c = client(relay.viewerPort, { headers: { "x-forwarded-for": source } });
   await c.opened;
@@ -1261,7 +1253,7 @@ async function failViewerAuth(relay, source) {
   c.close();
 }
 
-test("viewer 认证失败按来源短时锁定：成功认证清零、其他来源不受影响", async (t) => {
+test("viewer auth failures temporarily lock by source: success resets counter, other sources unaffected", async (t) => {
   const relay = await boot(tmpDir(), {
     viewerAuthFailMax: 3,
     viewerAuthFailWindowMs: 5000,
@@ -1274,25 +1266,24 @@ test("viewer 认证失败按来源短时锁定：成功认证清零、其他来�
 
   for (let i = 0; i < 3; i++) await failViewerAuth(relay, A);
 
-  // 第 4 个连接在认证前就被拒：锁定期间连试 token 的窗口都不给。
-  // 只关 1013、不下发 auth_result/error：观看端不会因为限流清掉本地 token，也不会留下过期提示。
+  // 4th connection is rejected before auth: closes 1013 with no auth_result/error so viewer keeps local token.
   const blocked = client(relay.viewerPort, { headers: { "x-forwarded-for": A } });
   t.after(() => blocked.close());
   const blockedClose = new Promise((resolve) => blocked.ws.once("close", (code) => resolve(code)));
   await blocked.opened;
   assert.equal(await blockedClose, 1013);
-  assert.deepEqual(blocked.frames, [], "锁定期间不下发任何帧，客户端按 1013 自行退避重连");
+  assert.deepEqual(blocked.frames, [], "emits no frames during lock; client backs off on 1013");
 
-  // 别的来源照常登录：限流按来源记账，不是全局锁
+  // Other sources authenticate normally (per-source limit, not global).
   const { v: other } = await viewer(relay, B);
   t.after(() => other.close());
 
-  // 短时锁定到期后，同一来源恢复正常（正常重连不能永久锁死）
+  // After lock expires, the same source can authenticate again.
   await new Promise((r) => setTimeout(r, 400));
   const { v: recovered } = await viewer(relay, A);
   t.after(() => recovered.close());
 
-  // 成功认证会清空失败计数：两轮各错 2 次（都不到 3 次）后仍能登录
+  // Successful auth resets failure counter: two rounds of 2 failures (<3) still succeed.
   await failViewerAuth(relay, C);
   await failViewerAuth(relay, C);
   const { v: cleared } = await viewer(relay, C);
@@ -1303,22 +1294,22 @@ test("viewer 认证失败按来源短时锁定：成功认证清零、其他来�
   t.after(() => clearedAgain.close());
 });
 
-test("viewer 未认证连接数上限：满额拒绝 1013，认证成功或断开后释放", async (t) => {
+test("viewer unauthenticated connection cap: rejects excess with 1013, frees slot on auth or close", async (t) => {
   const relay = await boot(tmpDir(), { maxUnauthenticatedViewers: 1 });
   t.after(() => relay.close());
 
   const first = client(relay.viewerPort);
   await first.opened;
   t.after(() => first.close());
-  await new Promise((r) => setTimeout(r, 100)); // 等服务端 connection 回调记账
+  await new Promise((r) => setTimeout(r, 100)); // allow server connection callback to register slot
 
   const rejected = client(relay.viewerPort);
   const rejectedClose = new Promise((resolve) => rejected.ws.once("close", (code) => resolve(code)));
   await rejected.opened;
-  assert.equal(await rejectedClose, 1013, "超过未认证上限应以 1013 关闭");
+  assert.equal(await rejectedClose, 1013, "closes excess unauthenticated socket with 1013");
   rejected.close();
 
-  // 认证成功立即释放名额
+  // Successful auth frees the slot immediately.
   first.send({ type: "auth", role: "viewer", token: VIEWER_TOKEN });
   const auth = await first.type("auth_result");
   assert.equal(auth.ok, true);
@@ -1329,20 +1320,20 @@ test("viewer 未认证连接数上限：满额拒绝 1013，认证成功或断�
   const rejected2 = client(relay.viewerPort);
   const rejected2Close = new Promise((resolve) => rejected2.ws.once("close", (code) => resolve(code)));
   await rejected2.opened;
-  assert.equal(await rejected2Close, 1013, "认证后释放的名额要先被未认证连接占用，再次超限仍拒绝");
+  assert.equal(await rejected2Close, 1013, "slot freed by auth is taken by second socket; third is rejected");
   rejected2.close();
 
-  // 未认证连接直接断开也要释放名额
+  // Disconnecting an unauthenticated socket also frees its slot.
   second.close();
   await new Promise((r) => setTimeout(r, 200));
   const third = client(relay.viewerPort);
   await third.opened;
   t.after(() => third.close());
   third.send({ type: "auth", role: "viewer", token: VIEWER_TOKEN });
-  assert.equal((await third.type("auth_result")).ok, true, "断开未认证连接后名额应释放");
+  assert.equal((await third.type("auth_result")).ok, true, "slot freed after unauthenticated close");
 });
 
-test("viewer 未认证先发业务帧：拒绝并断开，不产生订阅/命令副作用", async (t) => {
+test("unauthenticated viewer sending business frames: rejected and closed with no subscribe/command side effects", async (t) => {
   const relay = await boot();
   t.after(() => relay.close());
   const { c } = await local(relay);
@@ -1356,21 +1347,21 @@ test("viewer 未认证先发业务帧：拒绝并断开，不产生订阅/命令
   await preauthFrame(relay, { type: "abort", id: "pre-abort", room: ROOM });
   await preauthFrame(relay, { type: "pair_create", id: "pre-pair" });
 
-  assert.equal(room.viewers.size, 0, "未认证 subscribe 不能把连接加进观看者");
+  assert.equal(room.viewers.size, 0, "unauthenticated subscribe must not join viewers");
   assert.equal(room.resendWaiters ? room.resendWaiters.length : 0, 0);
-  assert.equal(relay.rooms.commandWaiters.size, 0, "未认证 command 不能被转发并挂起");
+  assert.equal(relay.rooms.commandWaiters.size, 0, "unauthenticated command must not forward or wait");
   assert.equal(relay.rooms.dedupe.size, 0);
-  assert.equal(c.frames.some((f) => ["command", "message", "abort"].includes(f.type)), false, "本机一条业务帧都不该收到");
+  assert.equal(c.frames.some((f) => ["command", "message", "abort"].includes(f.type)), false, "host receives no business frames");
 });
 
-test("viewer 认证防护有安全默认值：老 config.json 不补字段也不会关掉防护", () => {
+test("viewer auth protections have safe defaults even when missing from old config.json", () => {
   assert.equal(DEFAULT_CONFIG.maxUnauthenticatedViewers, 100);
   assert.equal(DEFAULT_CONFIG.viewerAuthFailMax, 10);
   assert.equal(DEFAULT_CONFIG.viewerAuthFailWindowMs, 60 * 1000);
   assert.equal(DEFAULT_CONFIG.viewerAuthLockMs, 30 * 1000);
 });
 
-test("令牌强度：拒绝短于 16 字符/占位符，启动时明确拒绝且不回显令牌", () => {
+test("token strength: rejects tokens shorter than 16 chars or placeholder; startup fails without echoing token", () => {
   assert.equal(MIN_TOKEN_LENGTH, 16);
   assert.equal(usableToken(""), "");
   assert.equal(usableToken("   "), "");
@@ -1387,12 +1378,12 @@ test("令牌强度：拒绝短于 16 字符/占位符，启动时明确拒绝且
     timeout: 10000,
   });
   assert.equal(res.status, 1, res.stderr);
-  assert.match(res.stderr, new RegExp(`长度不足 ${MIN_TOKEN_LENGTH} 字符`));
-  assert.equal(res.stderr.includes(weak), false, "启动日志不能回显令牌内容");
+  assert.match(res.stderr, new RegExp(`shorter than ${MIN_TOKEN_LENGTH} chars`));
+  assert.equal(res.stderr.includes(weak), false, "startup logs must never echo token contents");
 });
 
-test("adminToken 配置：沿用 16 字符下限，未配置只警告“管理员功能已禁用”，启动日志不打印值", () => {
-  assert.equal(DEFAULT_CONFIG.adminToken, "", "未配置时管理功能默认关闭");
+test("adminToken config: enforces 16-char minimum, warns 'admin features are disabled' when unset, never prints value", () => {
+  assert.equal(DEFAULT_CONFIG.adminToken, "", "admin features disabled by default when unset");
   const probe = (adminToken, { local = LOCAL_TOKEN, viewer = VIEWER_TOKEN } = {}) => {
     const script = [
       'const { loadConfig } = require("./relay/config");',
@@ -1421,40 +1412,40 @@ test("adminToken 配置：沿用 16 字符下限，未配置只警告“管理�
 
   const unset = probe("");
   assert.equal(unset.len, 0);
-  assert.match(unset.logs, /管理员功能已禁用/);
-  assert.equal(unset.logs.includes("PI_REMOTE_ADMIN_TOKEN="), false, "日志只提变量名，不带值");
+  assert.match(unset.logs, /admin features are disabled/);
+  assert.equal(unset.logs.includes("PI_REMOTE_ADMIN_TOKEN="), false, "log mentions env var name only, never its value");
 
   const weak = "weak-admin";
   const rejected = probe(weak);
   assert.equal(rejected.len, 0);
-  assert.match(rejected.logs, /adminToken 长度不足 16 字符/);
-  assert.match(rejected.logs, /管理员功能已禁用/);
-  assert.equal(rejected.logs.includes(weak), false, "弱 adminToken 也不回显");
+  assert.match(rejected.logs, /adminToken is shorter than 16 chars/);
+  assert.match(rejected.logs, /admin features are disabled/);
+  assert.equal(rejected.logs.includes(weak), false, "weak adminToken is never echoed");
 
   const configured = probe(ADMIN_TOKEN);
   assert.equal(configured.len, ADMIN_TOKEN.length);
-  assert.doesNotMatch(configured.logs, /管理员功能已禁用/);
-  assert.doesNotMatch(configured.logs, /分权失效/, "三个令牌互不相同时不该告警");
-  assert.equal(configured.logs.includes(ADMIN_TOKEN), false, "启动日志不能打印 adminToken 的值");
+  assert.doesNotMatch(configured.logs, /admin features are disabled/);
+  assert.doesNotMatch(configured.logs, /privilege separation is bypassed/, "no warning when all three tokens are distinct");
+  assert.equal(configured.logs.includes(ADMIN_TOKEN), false, "startup logs must not print adminToken value");
 
-  // adminToken 与 local/viewer 相同：明确告警但 relay 继续（loadConfig 正常返回），同样不打印令牌值
+  // adminToken matching local/viewer warns clearly while allowing loadConfig to return, never printing token values.
   const sameLocal = probe(LOCAL_TOKEN);
   assert.equal(sameLocal.len, LOCAL_TOKEN.length);
-  assert.match(sameLocal.logs, /管理员令牌与 local\/viewer 相同，分权失效/);
-  assert.match(sameLocal.logs, /adminToken 与 localToken 相同/);
-  assert.equal(sameLocal.logs.includes(LOCAL_TOKEN), false, "告警不能带出令牌值");
+  assert.match(sameLocal.logs, /adminToken matches .+; privilege separation is bypassed/);
+  assert.match(sameLocal.logs, /adminToken matches localToken;/);
+  assert.equal(sameLocal.logs.includes(LOCAL_TOKEN), false, "warning must not leak token value");
 
   const sameViewer = probe(VIEWER_TOKEN);
-  assert.match(sameViewer.logs, /管理员令牌与 local\/viewer 相同，分权失效/);
-  assert.match(sameViewer.logs, /adminToken 与 viewerToken 相同/);
-  assert.equal(sameViewer.logs.includes(VIEWER_TOKEN), false, "告警不能带出令牌值");
+  assert.match(sameViewer.logs, /adminToken matches .+; privilege separation is bypassed/);
+  assert.match(sameViewer.logs, /adminToken matches viewerToken;/);
+  assert.equal(sameViewer.logs.includes(VIEWER_TOKEN), false, "warning must not leak token value");
 
   const sameBoth = probe(LOCAL_TOKEN, { viewer: LOCAL_TOKEN });
-  assert.match(sameBoth.logs, /adminToken 与 localToken \/ viewerToken 相同/);
-  assert.equal(sameBoth.logs.includes(LOCAL_TOKEN), false, "两个都相同也只说字段名");
+  assert.match(sameBoth.logs, /adminToken matches localToken \/ viewerToken;/);
+  assert.equal(sameBoth.logs.includes(LOCAL_TOKEN), false, "mentions field names only even when both match");
 });
 
-test("启动时 adminToken 与 localToken 相同：告警分权失效、不打印值，relay 仍启动", async (t) => {
+test("startup with adminToken equal to localToken: warns about bypassed privilege separation without printing value, still starts", async (t) => {
   const errors = [];
   const realError = console.error;
   console.error = (...a) => errors.push(a.join(" "));
@@ -1466,15 +1457,15 @@ test("启动时 adminToken 与 localToken 相同：告警分权失效、不打�
   }
   t.after(() => relay.close());
   const logs = errors.join("\n");
-  assert.match(logs, /管理员令牌与 local\/viewer 相同，分权失效/);
-  assert.match(logs, /adminToken 与 localToken 相同/);
-  assert.equal(logs.includes(LOCAL_TOKEN), false, "告警不能带出令牌值");
-  // 仍然能启动并接受 viewer 认证（只告警，不阻断）
+  assert.match(logs, /adminToken matches .+; privilege separation is bypassed/);
+  assert.match(logs, /adminToken matches localToken;/);
+  assert.equal(logs.includes(LOCAL_TOKEN), false, "warning must not leak token value");
+  // Still starts and accepts viewer auth (warning only, non-blocking).
   const { v } = await viewer(relay);
   t.after(() => v.close());
 });
 
-test("config.json 数值字段：非法类型/负数/NaN/小数/越界回退默认并逐项告警", () => {
+test("config.json numeric fields: invalid type/negative/NaN/float/out-of-range fall back to defaults with warnings", () => {
   const cfg = {
     localPort: 70000,
     viewerPort: "7002",
@@ -1491,11 +1482,11 @@ test("config.json 数值字段：非法类型/负数/NaN/小数/越界回退默�
   const warnings = [];
   sanitizeNumericConfig(cfg, DEFAULT_CONFIG, (msg) => warnings.push(msg));
   for (const key of ["localPort", "viewerPort", "maxPayloadBytes", "ratePerSec", "flushIntervalMs", "retentionDays", "viewerLagBytes", "maxSnapshotRecords", "maxSnapshotBytes"]) {
-    assert.equal(cfg[key], DEFAULT_CONFIG[key], key + " 应回退默认值");
-    assert.ok(warnings.some((m) => m.includes("字段 " + key + " 非法")), key + " 缺告警");
+    assert.equal(cfg[key], DEFAULT_CONFIG[key], key + " should fall back to default");
+    assert.ok(warnings.some((m) => m.includes("invalid config.json field " + key + " ")), key + " missing warning");
   }
   assert.equal(warnings.length, 9, warnings.join("\n"));
-  assert.equal(cfg.dedupeTtlMs, 1234, "合法数值不能被误伤");
+  assert.equal(cfg.dedupeTtlMs, 1234, "valid numeric value must be preserved");
   assert.equal(cfg.pairCodeTtlMs, 600000);
 
   assert.equal(positiveInt("-1", 20), 20);
@@ -1506,7 +1497,7 @@ test("config.json 数值字段：非法类型/负数/NaN/小数/越界回退默�
   assert.equal(positiveInt(3, 20), 3);
 });
 
-test("loadConfig：config.json 的数值字段走校验（回退默认、告警、合法值保留）", () => {
+test("loadConfig: config.json numeric fields are validated (fallback, warn, keep valid values)", () => {
   const file = path.join(tmpDir(), "config.json");
   fs.writeFileSync(file, JSON.stringify({
     localPort: "8001",
@@ -1552,21 +1543,21 @@ test("loadConfig：config.json 的数值字段走校验（回退默认、告警�
   });
   assert.equal(res.status, 0, res.stderr);
   const cfg = JSON.parse(res.stdout);
-  assert.equal(cfg.localPort, DEFAULT_CONFIG.localPort, "字符串端口按非法类型回退");
+  assert.equal(cfg.localPort, DEFAULT_CONFIG.localPort, "string port falls back as invalid type");
   assert.equal(cfg.viewerPort, 7002);
   assert.equal(cfg.maxPayloadBytes, DEFAULT_CONFIG.maxPayloadBytes);
   assert.equal(cfg.ratePerSec, DEFAULT_CONFIG.ratePerSec);
   assert.equal(cfg.flushIntervalMs, DEFAULT_CONFIG.flushIntervalMs);
   assert.equal(cfg.retentionDays, DEFAULT_CONFIG.retentionDays);
   assert.equal(cfg.viewerLagBytes, DEFAULT_CONFIG.viewerLagBytes);
-  assert.equal(cfg.maxSnapshotRecords, 12345, "合法值要保留");
-  assert.equal(cfg.dedupeTtlMs, 1234, "合法值要保留");
+  assert.equal(cfg.maxSnapshotRecords, 12345, "keeps valid value");
+  assert.equal(cfg.dedupeTtlMs, 1234, "keeps valid value");
   for (const key of ["localPort", "maxPayloadBytes", "ratePerSec", "flushIntervalMs", "retentionDays", "viewerLagBytes"]) {
-    assert.match(res.stderr, new RegExp("config.json 字段 " + key + " 非法"), key);
+    assert.match(res.stderr, new RegExp("invalid config\\.json field " + key + "\\b"), key);
   }
 });
 
-test("管理员令牌：pair_create/device_revoke 必须校验；失败无副作用，viewer 普通功能不受影响", async (t) => {
+test("admin token: pair_create/device_revoke require valid token; failure has no side effects and normal viewer traffic works", async (t) => {
   const relay = await boot();
   t.after(() => relay.close());
   const { c } = await local(relay);
@@ -1585,19 +1576,19 @@ test("管理员令牌：pair_create/device_revoke 必须校验；失败无副作
   const expectAdminRequired = (ack) => {
     assert.equal(ack.ok, false, JSON.stringify(ack));
     assert.equal(ack.code, "admin_required", JSON.stringify(ack));
-    assert.equal(ack.error, "需要管理员令牌");
-    assert.equal("data" in ack, false, "失败响应不能带配对码/撤销结果");
+    assert.equal(ack.error, "Admin token required");
+    assert.equal("data" in ack, false, "failure response must not include pairing code or revoke counts");
     assert.equal("retryable" in ack, false);
   };
 
-  // 不带/带错 adminToken：响应完全一致，不泄露 relay 到底配没配管理员令牌
+  // Missing and wrong adminToken return identical payloads so relay config state is not leaked.
   const noToken = await ackFor({ type: "pair_create", id: "pc-no-token" });
   const wrongToken = await ackFor({ type: "pair_create", id: "pc-wrong-token", adminToken: "x".repeat(ADMIN_TOKEN.length) });
   expectAdminRequired(noToken);
   expectAdminRequired(wrongToken);
   assert.deepEqual(stripId(noToken), stripId(wrongToken));
 
-  // 失败 21 次（超过未用码上限）后，正确令牌仍能生成码：证明失败路径没有偷偷留下配对码
+  // After 21 failed calls (above unused-code cap), a valid token still succeeds (no leaked codes).
   for (let i = 0; i <= PAIR_CODES_MAX; i++) {
     const frame = i % 2
       ? { type: "pair_create", id: "pc-denied-" + i, adminToken: "wrong-admin-token" + i }
@@ -1609,11 +1600,11 @@ test("管理员令牌：pair_create/device_revoke 必须校验；失败无副作
   assert.match(created.data.code, /^[A-Z2-9]{4}-[A-Z2-9]{4}$/);
   assert.ok(created.data.expiresAt > Date.now());
 
-  // viewer 的普通消息不受管理员校验影响
-  v.send({ type: "message", id: "msg-ok", room: ROOM, text: "普通消息" });
+  // Normal viewer messages are unaffected by admin token checks.
+  v.send({ type: "message", id: "msg-ok", room: ROOM, text: "Normal message" });
   assert.equal((await v.type("ack", (f) => f.id === "msg-ok")).ok, true);
 
-  // 登记一台设备，验证撤销的失败路径不断连接、不删名册；正确令牌才真撤销
+  // Register a device: failed revokes keep it online in roster; valid token actually revokes.
   const win = client(relay.localPort);
   t.after(() => win.close());
   await win.opened;
@@ -1627,21 +1618,21 @@ test("管理员令牌：pair_create/device_revoke 必须校验；失败无副作
   expectAdminRequired(revokedAck);
   const revokedWrong = await ackFor({ type: "device_revoke", id: "rv-wrong-token", deviceId: "admin-dev", adminToken: ADMIN_TOKEN + "x" });
   expectAdminRequired(revokedWrong);
-  assert.equal(win.ws.readyState, WebSocket.OPEN, "未通过管理员校验不能断开设备");
-  assert.equal(relay.devices.has("admin-dev"), true, "未通过管理员校验不能删名册");
+  assert.equal(win.ws.readyState, WebSocket.OPEN, "unauthorized revoke must not disconnect device");
+  assert.equal(relay.devices.has("admin-dev"), true, "unauthorized revoke must not remove roster entry");
 
   const closed = new Promise((resolve) => win.ws.once("close", (code) => resolve(code)));
   const revoked = await ackFor({ type: "device_revoke", id: "rv-admin-ok", deviceId: "admin-dev", adminToken: ADMIN_TOKEN });
   assert.equal(revoked.ok, true, JSON.stringify(revoked));
   assert.deepEqual(revoked.data, { revoked: 0, closed: 1 });
   assert.equal(await closed, 4003);
-  // ws close 事件与 relay 的 dropDevice 状态更新可能差一个 tick：等名册落定再断言
+  // Wait for dropDevice to mark offline on next tick after ws close.
   for (let i = 0; i < 50 && relay.devices.get("admin-dev")?.online; i++) {
     await new Promise((resolve) => setTimeout(resolve, 10));
   }
-  assert.equal(relay.devices.get("admin-dev").online, false, "正确令牌才断开设备连接");
+  assert.equal(relay.devices.get("admin-dev").online, false, "valid token disconnects device");
 
-  // 完全没配置 adminToken 的 relay：带“看起来正确”的令牌也必须拒绝，错误形状与不匹配时一致
+  // Relay without adminToken configured rejects any token with the identical error shape.
   const unconfigured = await boot(tmpDir(), { adminToken: "" });
   t.after(() => unconfigured.close());
   const { v: offViewer } = await viewer(unconfigured);
@@ -1649,12 +1640,12 @@ test("管理员令牌：pair_create/device_revoke 必须校验；失败无副作
   offViewer.send({ type: "pair_create", id: "pc-unconfigured", adminToken: ADMIN_TOKEN });
   const offAck = await offViewer.type("ack", (f) => f.id === "pc-unconfigured");
   expectAdminRequired(offAck);
-  assert.deepEqual(stripId(offAck), stripId(noToken), "错误响应不能泄露 relay 是否配置了 adminToken");
+  assert.deepEqual(stripId(offAck), stripId(noToken), "error must not leak whether adminToken is configured");
   offViewer.send({ type: "device_revoke", id: "rv-unconfigured", deviceId: "admin-dev", adminToken: ADMIN_TOKEN });
   expectAdminRequired(await offViewer.type("ack", (f) => f.id === "rv-unconfigured"));
 });
 
-test("err.v4：viewer 通道的失败都带码表里的 code，retryable 跟码表走", async (t) => {
+test("err.v4: viewer-channel failures carry table codes and matching retryable flags", async (t) => {
   const relay = await boot();
   t.after(() => relay.close());
   const { c } = await local(relay);
@@ -1676,11 +1667,11 @@ test("err.v4：viewer 通道的失败都带码表里的 code，retryable 跟码�
   v.send({ type: "no_such_frame", id: "u1" });
   const unknown = await v.type("error", (f) => f.code === "unknown_type");
   assertCoded(unknown, "unknown_type");
-  assert.equal(unknown.id, "u1", "带 id 的请求被拒也要能对上号");
+  assert.equal(unknown.id, "u1", "rejected request with id echoes id");
   v.ws.send("{not json");
   assertCoded(await v.type("error", (f) => f.code === "bad_json"), "bad_json");
 
-  // 本机断开后房间还在（可回看）：发消息、命令、中断都是 room_offline，可重试
+  // After host disconnects, room remains viewable: message/command/abort return retryable room_offline.
   c.close();
   await v.type("room_list", (f) => f.rooms.some((r) => r.id === ROOM && !r.online));
   v.send({ type: "message", id: "m-off", room: ROOM, text: "hi" });
@@ -1691,7 +1682,7 @@ test("err.v4：viewer 通道的失败都带码表里的 code，retryable 跟码�
   assertCoded(await v.type("ack", (f) => f.id === "a-off"), "room_offline");
 });
 
-test("message/abort：本机 send() 失败时不回 ok，回可重试失败 ack；恢复后照常送达", async (t) => {
+test("message/abort: host send() failure returns retryable error ack instead of ok; succeeds after recovery", async (t) => {
   const relay = await boot();
   t.after(() => relay.close());
   const { c } = await local(relay);
@@ -1710,29 +1701,29 @@ test("message/abort：本机 send() 失败时不回 ok，回可重试失败 ack�
     ...overrides,
   });
   try {
-    // wire.send 对积压到硬顶的连接会 terminate 并返回 false：message 不能回 ok
+    // wire.send terminates and returns false when buffer exceeds hard cap: message must not ack ok.
     const capped = fakeLocal({ bufferedAmount: DEFAULT_CONFIG.viewerMaxBufferBytes + 1 });
     room.local = capped;
     v.send({ type: "message", id: "m-drop", room: ROOM, text: "first" });
     const mack = await v.type("ack", (f) => f.id === "m-drop");
-    assert.equal(mack.ok, false, "send 失败不能回 ok");
+    assert.equal(mack.ok, false, "send failure must not ack ok");
     assertCoded(mack, "busy");
-    assert.match(mack.error, /积压/);
-    assert.equal(capped.terminated, true, "积压到硬顶的连接应被断开");
-    assert.equal(c.frames.some((f) => f.type === "message" && f.text === "first"), false, "失败帧不能到达本机");
+    assert.match(mack.error, /congested/);
+    assert.equal(capped.terminated, true, "socket over hard buffer cap should terminate");
+    assert.equal(c.frames.some((f) => f.type === "message" && f.text === "first"), false, "failed frame must not reach host");
 
-    // 底层 send 抛异常（wire.send 返回 false，readyState 仍为 1）：abort 同样不能假成功
+    // Underlying send throws (wire.send returns false while readyState is still 1): abort must not fake ok.
     const throwing = fakeLocal({ send() { throw new Error("send failed"); } });
     room.local = throwing;
     v.send({ type: "abort", id: "a-drop", room: ROOM });
     const aack = await v.type("ack", (f) => f.id === "a-drop");
-    assert.equal(aack.ok, false, "abort 同样不能假成功");
+    assert.equal(aack.ok, false, "abort must not fake ok either");
     assertCoded(aack, "busy");
-    assert.match(aack.error, /积压/);
+    assert.match(aack.error, /congested/);
     assert.equal(throwing.terminated, false);
     assert.equal(c.frames.some((f) => f.type === "abort"), false);
 
-    // 对端已经断开：稳定回 room_offline
+    // Peer already closed: reliably returns room_offline.
     room.local = fakeLocal({ readyState: 3 });
     v.send({ type: "message", id: "m-gone", room: ROOM, text: "gone" });
     assertCoded(await v.type("ack", (f) => f.id === "m-gone"), "room_offline");
@@ -1744,13 +1735,13 @@ test("message/abort：本机 send() 失败时不回 ok，回可重试失败 ack�
   const forwarded = await c.type("message", (f) => f.text === "second");
   assert.equal(forwarded.room, ROOM);
   const ok = await v.type("ack", (f) => f.id === "m-ok");
-  assert.equal(ok.ok, true, "恢复后要回成功");
+  assert.equal(ok.ok, true, "succeeds after recovery");
   v.send({ type: "abort", id: "a-ok", room: ROOM });
   await c.type("abort");
   assert.equal((await v.type("ack", (f) => f.id === "a-ok")).ok, true);
 });
 
-test("err.v4：本机回的失败没带码（旧扩展）填 internal、文案原样；带了码就透传，retryable 查码表", async (t) => {
+test("err.v4: host failure without code (old extension) fills internal keeping message verbatim; coded failure passes through", async (t) => {
   const relay = await boot();
   t.after(() => relay.close());
   const { c } = await local(relay);
@@ -1760,18 +1751,18 @@ test("err.v4：本机回的失败没带码（旧扩展）填 internal、文案�
 
   v.send({ type: "command", id: "q-old", room: ROOM, command: "get_state", args: {} });
   const f1 = await c.type("command", (f) => f.command === "get_state");
-  c.send({ type: "command_result", room: ROOM, id: f1.id, ok: false, error: "未知命令：get_state" });
+  c.send({ type: "command_result", room: ROOM, id: f1.id, ok: false, error: "Unknown command: get_state" });
   const old = await v.type("ack", (f) => f.id === "q-old");
   assertCoded(old, "internal");
-  assert.equal(old.error, "未知命令：get_state", "文案原样保留：前端还靠它认旧扩展");
+  assert.equal(old.error, "Unknown command: get_state", "preserves verbatim message so frontend can recognize old extensions");
 
   v.send({ type: "command", id: "q-busy", room: ROOM, command: "prompt", args: { message: "x" } });
   const f2 = await c.type("command", (f) => f.command === "prompt");
-  c.send({ type: "command_result", room: ROOM, id: f2.id, ok: false, error: "正在回复", code: "busy" });
+  c.send({ type: "command_result", room: ROOM, id: f2.id, ok: false, error: "Still replying", code: "busy" });
   assertCoded(await v.type("ack", (f) => f.id === "q-busy"), "busy");
 });
 
-test("local 通道：登记帧不合法回 bad_args，未知帧的文案保留帧名", async (t) => {
+test("local channel: invalid registration returns bad_args, unknown frame preserves frame name", async (t) => {
   const relay = await boot();
   t.after(() => relay.close());
   const c = client(relay.localPort);
@@ -1780,16 +1771,16 @@ test("local 通道：登记帧不合法回 bad_args，未知帧的文案保留�
   c.send({ type: "auth", role: "local", token: LOCAL_TOKEN, proto: 4 });
   await c.type("auth_result");
   c.send({ type: "room_register", room: { id: "../evil" } });
-  assertCoded(await c.type("error", (f) => /房间 id/.test(f.message)), "bad_args");
+  assertCoded(await c.type("error", (f) => /Invalid room id/.test(f.message)), "bad_args");
   c.send({ type: "device_register", device: { id: "d1" } });
-  assertCoded(await c.type("error", (f) => /不完整/.test(f.message)), "bad_args");
+  assertCoded(await c.type("error", (f) => /Incomplete/.test(f.message)), "bad_args");
   c.send({ type: "room_label_v9", room: ROOM });
   const unknown = await c.type("error", (f) => f.code === "unknown_type");
   assertCoded(unknown, "unknown_type");
-  assert.match(unknown.message, /room_label_v9/, "旧扩展靠文案里的帧名判断 relay 认不认某个帧，不能换成码表默认文案");
+  assert.match(unknown.message, /room_label_v9/, "old extensions inspect the frame name in the message");
 });
 
-test("remote_message_failed：扩展没带码填 internal，带了就透传（顶层帧和事件两条路）", async (t) => {
+test("remote_message_failed: fills internal when code missing, passes code through (top-level and event paths)", async (t) => {
   const relay = await boot();
   t.after(() => relay.close());
   const { c } = await local(relay);
@@ -1800,21 +1791,21 @@ test("remote_message_failed：扩展没带码填 internal，带了就透传（�
   await v.type("snapshot");
 
   const failed = (text) => v.type("room_event", (f) => f.event.type === "remote_message_failed" && f.event.text === text);
-  c.send({ type: "remote_message_failed", room: ROOM, text: "a", error: "没送到" });
+  c.send({ type: "remote_message_failed", room: ROOM, text: "a", error: "Not delivered" });
   assert.equal((await failed("a")).event.code, "internal");
-  c.send({ type: "remote_message_failed", room: ROOM, text: "b", error: "会话已切换", code: "session_switched" });
+  c.send({ type: "remote_message_failed", room: ROOM, text: "b", error: "Session switched", code: "session_switched" });
   assert.equal((await failed("b")).event.code, "session_switched");
   c.send({ type: "event", room: ROOM, event: { type: "remote_message_failed", text: "c", error: "x" } });
   assert.equal((await failed("c")).event.code, "internal");
 });
 
-test("msg.cid：message 帧的 cid 只转给声明了 msg.cid 的扩展；cid 不合法回 bad_args", async (t) => {
+test("msg.cid: message cid forwards only to extensions declaring msg.cid; invalid cid returns bad_args", async (t) => {
   const relay = await boot();
   t.after(() => relay.close());
   const { v } = await viewer(relay);
   t.after(() => v.close());
 
-  // 旧扩展（没声明能力）照常收消息，只是不带 cid
+  // Old extension without msg.cid still receives messages without cid.
   const { c: old } = await local(relay);
   v.send({ type: "message", id: "m1", room: ROOM, text: "hi", cid: "c-1" });
   assert.equal((await v.type("ack", (f) => f.id === "m1")).ok, true);
@@ -1840,12 +1831,12 @@ test("msg.cid：message 帧的 cid 只转给声明了 msg.cid 的扩展；cid �
   assertCoded(await v.type("ack", (f) => f.id === "p1"), "bad_args");
   v.send({ type: "command", id: "p2", room: ROOM, command: "steer", args: { message: "hi", cid: "c-3" } });
   const fwd = await c.type("command", (f) => f.command === "steer");
-  assert.equal(fwd.args.cid, "c-3", "命令 args 原样转发");
-  assert.equal(c.frames.filter((f) => f.type === "message").length, 1, "cid 不合法的消息不转发");
-  assert.equal(c.frames.some((f) => f.type === "command" && f.command === "prompt"), false, "cid 不合法的命令不转发");
+  assert.equal(fwd.args.cid, "c-3", "command args forwarded verbatim");
+  assert.equal(c.frames.filter((f) => f.type === "message").length, 1, "message with invalid cid is not forwarded");
+  assert.equal(c.frames.some((f) => f.type === "command" && f.command === "prompt"), false, "command with invalid cid is not forwarded");
 });
 
-test("msg.cid：回显、送达、失败按 cid 对号；失败按 cid 摘回显，快照里的回显带 cid", async (t) => {
+test("msg.cid: echo, delivered, and failed correlate by cid; failed removes matching echo and snapshot keeps cid", async (t) => {
   const relay = await boot();
   t.after(() => relay.close());
   const { c } = await local(relay);
@@ -1855,21 +1846,21 @@ test("msg.cid：回显、送达、失败按 cid 对号；失败按 cid 摘回显
   v.send({ type: "subscribe", room: ROOM });
   await v.type("snapshot");
 
-  c.send({ type: "event", room: ROOM, event: { type: "remote_message", text: "继续", at: 1, cid: "c-1" } });
-  c.send({ type: "event", room: ROOM, event: { type: "remote_message", text: "继续", at: 2, cid: "c-2" } });
+  c.send({ type: "event", room: ROOM, event: { type: "remote_message", text: "Continue", at: 1, cid: "c-1" } });
+  c.send({ type: "event", room: ROOM, event: { type: "remote_message", text: "Continue", at: 2, cid: "c-2" } });
   c.send({ type: "event", room: ROOM, event: { type: "remote_message_delivered", cid: "c-2", at: 3 } });
-  c.send({ type: "remote_message_failed", room: ROOM, text: "继续", error: "会话已切换", code: "session_switched", cid: "c-1" });
+  c.send({ type: "remote_message_failed", room: ROOM, text: "Continue", error: "Session switched", code: "session_switched", cid: "c-1" });
   c.send({ type: "event", room: ROOM, event: { type: "remote_message", text: "x", at: 4, cid: "not ok!" } });
 
   const echo = await v.type("room_event", (f) => f.event.type === "remote_message" && f.event.cid === "c-1");
-  assert.ok(echo.seq, "回显进存储，带 seq");
+  assert.ok(echo.seq, "echo is stored with seq");
   const delivered = await v.type("room_event", (f) => f.event.type === "remote_message_delivered");
   assert.equal(delivered.event.cid, "c-2");
   const failed = await v.type("room_event", (f) => f.event.type === "remote_message_failed");
   assert.equal(failed.event.cid, "c-1");
   assert.equal(failed.event.code, "session_switched");
   const bad = await v.type("room_event", (f) => f.event.type === "remote_message" && f.event.text === "x");
-  assert.equal("cid" in bad.event, false, "不合法的 cid 当没带");
+  assert.equal("cid" in bad.event, false, "invalid cid treated as absent");
 
   const { v: late } = await viewer(relay);
   t.after(() => late.close());
@@ -1877,12 +1868,12 @@ test("msg.cid：回显、送达、失败按 cid 对号；失败按 cid 摘回显
   const snap = await late.type("snapshot");
   assert.deepEqual(
     snap.messages.filter((m) => m.remote).map((m) => [m.content[0].text, m.cid]),
-    [["继续", "c-2"], ["x", undefined]],
-    "失败的 c-1 摘掉了，同文本的 c-2 还在",
+    [["Continue", "c-2"], ["x", undefined]],
+    "failed c-1 removed while same-text c-2 remains",
   );
 });
 
-test("GET /healthz：不要 token，只给计数和版本，不带房间名、路径、设备名", async (t) => {
+test("GET /healthz: unauthenticated, returns counts and version only without room names, paths, or device names", async (t) => {
   const relay = await boot();
   t.after(() => relay.close());
   const { c } = await local(relay);
@@ -1894,7 +1885,7 @@ test("GET /healthz：不要 token，只给计数和版本，不带房间名、�
   await win.opened;
   win.send({ type: "auth", role: "local", token: LOCAL_TOKEN });
   await win.type("auth_result");
-  win.send({ type: "device_register", device: { id: "dev-health", name: "秘密机器", platform: "macos", projects: ["/Users/secret"] } });
+  win.send({ type: "device_register", device: { id: "dev-health", name: "Secret Box", platform: "macos", projects: ["/Users/secret"] } });
   await v.type("room_list", (f) => (f.devices || []).some((d) => d.id === "dev-health" && d.online));
 
   const res = await fetch(`http://127.0.0.1:${relay.viewerPort}/healthz`);
@@ -1909,17 +1900,17 @@ test("GET /healthz：不要 token，只给计数和版本，不带房间名、�
   assert.match(body.version, /^\d+\.\d+\.\d+$/);
   assert.equal(typeof body.uptimeSec, "number");
   assert.deepEqual(body.rooms, { online: 1, total: 1 });
-  assert.deepEqual(body.devices, { online: 1, total: 1 }, "未登记设备那一项不算");
+  assert.deepEqual(body.devices, { online: 1, total: 1 }, "excludes unregistered device slot");
   assert.equal(body.viewers, 1);
   const text = JSON.stringify(body);
-  for (const secret of [ROOM, "/tmp", "dev-health", "秘密机器", "/Users/secret"]) assert.equal(text.includes(secret), false, secret);
+  for (const secret of [ROOM, "/tmp", "dev-health", "Secret Box", "/Users/secret"]) assert.equal(text.includes(secret), false, secret);
 
   const head = await fetch(`http://127.0.0.1:${relay.viewerPort}/healthz`, { method: "HEAD" });
   assert.equal(head.status, 200);
   assert.equal(await head.text(), "");
 });
 
-test("room_closed 收起待发队列和还在写的气泡；在线会话不收成已结束", async (t) => {
+test("room_closed clears pending queues and in-progress bubble; online session stays open", async (t) => {
   const relay = await boot();
   t.after(() => relay.close());
   const { c } = await local(relay);
@@ -1946,7 +1937,7 @@ test("room_closed 收起待发队列和还在写的气泡；在线会话不收�
   c.send({
     type: "event",
     room: ROOM,
-    event: { type: "message_update", assistantMessageEvent: { type: "text_delta", delta: "半截", contentIndex: 0 } },
+    event: { type: "message_update", assistantMessageEvent: { type: "text_delta", delta: "partial", contentIndex: 0 } },
   });
   await v.type("room_event", (f) => f.event.type === "message_start" && f.event.message.role === "assistant");
   await v.type("room_event", (f) => f.event.type === "message_update");
@@ -1957,12 +1948,12 @@ test("room_closed 收起待发队列和还在写的气泡；在线会话不收�
   t.after(() => mid.close());
   mid.send({ type: "subscribe", room: ROOM });
   const live = await mid.type("snapshot");
-  assert.equal(live.busy, true, "在线且还在写的快照仍报忙");
+  assert.equal(live.busy, true, "online in-progress snapshot still reports busy");
   const liveQueue = await mid.type("room_event", (f) => f.event.type === "queue_update");
   assert.deepEqual(liveQueue.event.steering, [{ text: "steer" }]);
   const liveStart = await mid.type("room_event", (f) => f.event.type === "message_start");
   assert.equal(liveStart.event.message.stopReason, "pending");
-  assert.deepEqual(liveStart.event.message.content, [{ type: "text", text: "半截" }]);
+  assert.deepEqual(liveStart.event.message.content, [{ type: "text", text: "partial" }]);
   assert.equal(liveStart.seq, undefined);
   assert.equal(v.frames.some((f) => f.type === "room_event" && f.event && f.event.type === "agent_settled"), false);
   assert.equal(mid.frames.some((f) => f.type === "room_event" && f.event && f.event.type === "agent_settled"), false);
@@ -1974,9 +1965,9 @@ test("room_closed 收起待发队列和还在写的气泡；在线会话不收�
   const empty = v.frames.find((f, i) => i < offAt && f.type === "room_event" && f.event && f.event.type === "queue_update" && Array.isArray(f.event.steering) && f.event.steering.length === 0);
   const settled = v.frames.find((f, i) => i < offAt && f.type === "room_event" && f.event && f.event.type === "agent_settled");
   const emptyAgents = v.frames.find((f, i) => i < offAt && f.type === "room_event" && f.event && f.event.type === "agent_state" && Array.isArray(f.event.agents) && f.event.agents.length === 0);
-  assert.ok(empty, "room_offline 之前要有空 queue_update");
-  assert.ok(settled, "room_offline 之前要有 agent_settled");
-  assert.ok(emptyAgents, "room_offline 之前要有空 agent_state");
+  assert.ok(empty, "empty queue_update emitted before room_offline");
+  assert.ok(settled, "agent_settled emitted before room_offline");
+  assert.ok(emptyAgents, "empty agent_state emitted before room_offline");
   assert.ok(v.frames.indexOf(empty) < v.frames.indexOf(settled));
   assert.deepEqual(empty.event, { type: "queue_update", steering: [], followUp: [] });
   assert.deepEqual(settled.event, { type: "agent_settled" });
@@ -1985,7 +1976,7 @@ test("room_closed 收起待发队列和还在写的气泡；在线会话不收�
   assert.equal(settled.seq, undefined);
   assert.equal(settled.rev, undefined);
   assert.equal(relay.store.info(ROOM).seq, seqBefore);
-  assert.equal(fs.existsSync(relay.store._file(ROOM)), false, "收起的两帧不落 store");
+  assert.equal(fs.existsSync(relay.store._file(ROOM)), false, "synthetic clear frames are not written to store");
 
   const { v: late } = await viewer(relay);
   t.after(() => late.close());
@@ -1997,7 +1988,7 @@ test("room_closed 收起待发队列和还在写的气泡；在线会话不收�
   assert.equal(late.frames.some((f) => f.type === "room_event" && f.event && f.event.type === "message_start"), false);
 });
 
-test("只断开 local、不发 room_closed：收起队列/清单但保留助手草稿，重连后不补旧队列", async (t) => {
+test("closing local without room_closed clears queues/lists but preserves assistant draft; reconnect skips stale queue", async (t) => {
   const relay = await boot();
   t.after(() => relay.close());
   const { c } = await local(relay);
@@ -2019,14 +2010,14 @@ test("只断开 local、不发 room_closed：收起队列/清单但保留助手�
   c.send({
     type: "event",
     room: ROOM,
-    event: { type: "message_update", assistantMessageEvent: { type: "text_delta", delta: "半截", contentIndex: 0 } },
+    event: { type: "message_update", assistantMessageEvent: { type: "text_delta", delta: "partial", contentIndex: 0 } },
   });
   await v.type("room_event", (f) => f.event.type === "message_start");
   await v.type("room_event", (f) => f.event.type === "message_update");
   c.send({
     type: "event",
     room: ROOM,
-    event: { type: "agent_state", agents: [{ id: "a1", seq: 1, name: "Agent 1", task: "跑测试", status: "running" }], at: 7 },
+    event: { type: "agent_state", agents: [{ id: "a1", seq: 1, name: "Agent 1", task: "run tests", status: "running" }], at: 7 },
   });
   await v.type("room_event", (f) => f.event.type === "agent_state" && Array.isArray(f.event.agents) && f.event.agents.length === 1);
 
@@ -2035,16 +2026,16 @@ test("只断开 local、不发 room_closed：收起队列/清单但保留助手�
   await v.type("room_offline");
   const after = v.frames.slice(mark);
   const emptyQueue = after.find((f) => f.type === "room_event" && f.event && f.event.type === "queue_update");
-  assert.ok(emptyQueue, "异常断开也要收起旧队列");
+  assert.ok(emptyQueue, "abrupt disconnect clears stale queue");
   assert.deepEqual(emptyQueue.event, { type: "queue_update", steering: [], followUp: [] });
   assert.equal(emptyQueue.seq, undefined);
   assert.ok(
     after.some((f) => f.type === "room_event" && f.event && f.event.type === "task_list_state" && f.event.tasks.length === 0),
-    "异常断开也要收起旧任务清单",
+    "abrupt disconnect clears stale task list",
   );
   assert.ok(
     after.some((f) => f.type === "room_event" && f.event && f.event.type === "agent_state" && Array.isArray(f.event.agents) && f.event.agents.length === 0),
-    "异常断开也要收起旧子智能体状态",
+    "abrupt disconnect clears stale subagent state",
   );
   assert.equal(after.some((f) => f.type === "room_event" && f.event && f.event.type === "agent_settled"), false);
 
@@ -2060,9 +2051,9 @@ test("只断开 local、不发 room_closed：收起队列/清单但保留助手�
   assert.equal(replay.event.message.role, "assistant");
   assert.equal(replay.event.message.stopReason, "pending");
   assert.equal(replay.event.message.timestamp, 42);
-  assert.deepEqual(replay.event.message.content, [{ type: "text", text: "半截" }]);
-  assert.equal(late.frames.some((f) => f.type === "room_event" && f.event && f.event.type === "queue_update"), false, "断线已清缓存，新的订阅者不补旧队列");
-  assert.equal(late.frames.some((f) => f.type === "room_event" && f.event && f.event.type === "agent_state"), false, "断线已清缓存，新的订阅者不补旧子智能体状态");
+  assert.deepEqual(replay.event.message.content, [{ type: "text", text: "partial" }]);
+  assert.equal(late.frames.some((f) => f.type === "room_event" && f.event && f.event.type === "queue_update"), false, "disconnect cleared cache so new subscribers skip stale queue");
+  assert.equal(late.frames.some((f) => f.type === "room_event" && f.event && f.event.type === "agent_state"), false, "disconnect cleared cache so new subscribers skip stale agent_state");
   assert.equal(late.frames.some((f) => f.type === "room_event" && f.event && f.event.type === "agent_settled"), false);
 });
 
@@ -2070,7 +2061,7 @@ function toolEvents(frames) {
   return frames.filter((f) => f.type === "room_event" && f.event && typeof f.event.type === "string" && f.event.type.startsWith("tool_execution_"));
 }
 
-test("快照里已有结果的工具不再补成还在跑", async (t) => {
+test("tools whose result is already in snapshot are not replayed as running", async (t) => {
   const relay = await boot();
   t.after(() => relay.close());
   const { c } = await local(relay);
@@ -2136,7 +2127,7 @@ test("快照里已有结果的工具不再补成还在跑", async (t) => {
   assert.deepEqual(running.map((e) => e.toolCallId), ["call_1", "call_2"]);
 });
 
-test("在线且工具还没出结果时补发不变成恒空", async (t) => {
+test("still replays call_1 while online with no result yet", async (t) => {
   const relay = await boot();
   t.after(() => relay.close());
   const { c } = await local(relay);
@@ -2170,7 +2161,7 @@ test("在线且工具还没出结果时补发不变成恒空", async (t) => {
   assert.deepEqual(running.map((e) => e.toolCallId), ["call_1"]);
 });
 
-test("快照读取失败或房间上还没有存储时仍补 call_1", async (t) => {
+test("still replays call_1 when snapshot read fails or room has no store", async (t) => {
   const relay = await boot();
   t.after(() => relay.close());
   const { c } = await local(relay);
@@ -2209,7 +2200,7 @@ test("快照读取失败或房间上还没有存储时仍补 call_1", async (t) 
   assert.equal(room.runningTools, running);
 });
 
-test("sendCachedTools 只按快照里的 toolResult 跳过，参数仍是 (ws, room, cfg)", () => {
+test("sendCachedTools skips only by toolResult in snapshot; signature remains (ws, room, cfg)", () => {
   assert.equal(sendCachedTools.length, 3);
   const cfg = { maxSnapshotRecords: 20, maxPayloadBytes: 256 * 1024 };
   const tools = [
@@ -2267,7 +2258,7 @@ test("sendCachedTools 只按快照里的 toolResult 跳过，参数仍是 (ws, r
   assert.deepEqual(tools.map((e) => e.toolCallId), ["call_1", "call_2"]);
 });
 
-test("进行中工具 startedAt：relay 收 start 打戳，新观众补发拿到同一锚点", async (t) => {
+test("running tool startedAt: relay stamps on start and replays same anchor to late viewers", async (t) => {
   const relay = await boot();
   t.after(() => relay.close());
   const { c } = await local(relay);
@@ -2290,20 +2281,20 @@ test("进行中工具 startedAt：relay 收 start 打戳，新观众补发拿到
   assert.equal(room.runningTools.length, 1);
   const startedAt = room.runningTools[0].startedAt;
   assert.equal(typeof startedAt, "number");
-  assert.ok(startedAt >= before && startedAt <= after, `startedAt=${startedAt} 应在 relay 收 start 的时刻`);
+  assert.ok(startedAt >= before && startedAt <= after, `startedAt=${startedAt} should fall in relay start receive window`);
 
   const { v: late } = await viewer(relay);
   t.after(() => late.close());
   late.send({ type: "subscribe", room: ROOM });
   await late.type("snapshot");
   const replay = await late.type("room_event", (f) => f.event.type === "tool_execution_start" && f.event.toolCallId === "call_1");
-  assert.equal(replay.event.startedAt, startedAt, "晚到者从同一锚点续算，不从 0 重计");
+  assert.equal(replay.event.startedAt, startedAt, "late viewer resumes from same anchor instead of zero");
   assert.deepEqual(replay.event.args, { command: "sleep 30" });
   assert.equal(replay.seq, undefined);
   assert.equal(replay.rev, undefined);
 });
 
-test("sendCachedTools：缓存条目有 startedAt 才补，没记过不乱编", () => {
+test("sendCachedTools: replays startedAt only when recorded, never fabricates one", () => {
   const cfg = { maxSnapshotRecords: 20, maxPayloadBytes: 256 * 1024 };
   const frames = [];
   const ws = { readyState: 1, bufferedAmount: 0, send(data) { frames.push(JSON.parse(data)); } };
@@ -2320,16 +2311,16 @@ test("sendCachedTools：缓存条目有 startedAt 才补，没记过不乱编", 
   const start1 = frames.find((f) => f.event.type === "tool_execution_start" && f.event.toolCallId === "call_1");
   const start2 = frames.find((f) => f.event.type === "tool_execution_start" && f.event.toolCallId === "call_2");
   assert.equal(start1.event.startedAt, 1700000000000);
-  assert.equal("startedAt" in start2.event, false, "没有 start 时刻就不补造锚点");
+  assert.equal("startedAt" in start2.event, false, "must not fabricate anchor when start time is absent");
 });
 
-test("sendCachedToolEnds：一帧全量 entries、camelCase、不带 seq/rev/完整输出", () => {
+test("sendCachedToolEnds: single frame with full entries, camelCase, no seq/rev or full output", () => {
   const cfg = { maxSnapshotRecords: 20, maxPayloadBytes: 256 * 1024 };
   const frames = [];
   const ws = { readyState: 1, bufferedAmount: 0, send(data) { frames.push(JSON.parse(data)); } };
   const room = {
     id: ROOM,
-    online: false, // 离线房间仍可回看历史
+    online: false, // offline room history stays viewable
     store: {
       toolEnds() {
         return [
@@ -2353,16 +2344,16 @@ test("sendCachedToolEnds：一帧全量 entries、camelCase、不带 seq/rev/完
     ],
     at: frames[0].event.at,
   });
-  assert.equal(typeof frames[0].event.at, "number", "帧级 at 供 UI 校正 relay 时钟");
+  assert.equal(typeof frames[0].event.at, "number", "frame-level at helps UI adjust relay clock");
   assert.equal(JSON.stringify(frames[0]).includes("result"), false);
   assert.equal(JSON.stringify(frames[0]).includes("secret-output"), false);
 
   const empty = [];
   sendCachedToolEnds({ readyState: 1, bufferedAmount: 0, send(data) { empty.push(JSON.parse(data)); } }, { id: ROOM, store: { toolEnds() { return []; } } }, cfg);
-  assert.deepEqual(empty, [], "没有元数据不发空帧");
+  assert.deepEqual(empty, [], "no metadata emits no empty frame");
 });
 
-test("sendCachedToolEnds：超过单帧上限时按 maxPayloadBytes 分批，不整批跳过（2000 条不再丢历史）", () => {
+test("sendCachedToolEnds: chunks by maxPayloadBytes instead of dropping all 1200 entries", () => {
   const cfg = { maxPayloadBytes: 32 * 1024 };
   const frames = [];
   const ws = { readyState: 1, bufferedAmount: 0, send(data) { frames.push(JSON.parse(data)); } };
@@ -2376,20 +2367,20 @@ test("sendCachedToolEnds：超过单帧上限时按 maxPayloadBytes 分批，不
   }));
   const room = { id: ROOM, online: false, store: { toolEnds() { return metas; } } };
   sendCachedToolEnds(ws, room, cfg);
-  assert.ok(frames.length > 1, "必须分成多帧，而不是整包超过上限后一帧都不发");
+  assert.ok(frames.length > 1, "must split into multiple frames instead of dropping the batch");
   for (const frame of frames) {
-    assert.ok(Buffer.byteLength(JSON.stringify(frame)) <= cfg.maxPayloadBytes, "每帧都不超过 maxPayloadBytes");
+    assert.ok(Buffer.byteLength(JSON.stringify(frame)) <= cfg.maxPayloadBytes, "every frame fits within maxPayloadBytes");
     assert.equal(frame.event.type, "tool_end_meta");
   }
   const ids = frames.flatMap((frame) => frame.event.entries.map((entry) => entry.toolCallId));
-  assert.equal(ids.length, metas.length, "所有条目都发出去");
+  assert.equal(ids.length, metas.length, "all entries are sent");
   assert.equal(new Set(ids).size, metas.length);
   assert.equal(ids[0], "call_0");
   assert.equal(ids.at(-1), "call_1199");
-  assert.equal(frames.every((frame) => frame.seq === undefined && frame.rev === undefined), true, "仍不带 seq/rev");
+  assert.equal(frames.every((frame) => frame.seq === undefined && frame.rev === undefined), true, "still omits seq/rev");
 });
 
-test("tool_end_meta：live end 后单条；晚到 viewer 订阅后全量补发，重复 end 不重复补", async (t) => {
+test("tool_end_meta: single entry after live end; full replay on late subscribe, duplicate end suppressed", async (t) => {
   const relay = await boot();
   t.after(() => relay.close());
   const { c } = await local(relay);
@@ -2418,7 +2409,7 @@ test("tool_end_meta：live end 后单条；晚到 viewer 订阅后全量补发�
   c.send({ type: "event", room: ROOM, event: endEvent });
   const liveEnd = await v.type("room_event", (f) => f.event.type === "tool_execution_end");
   assert.equal(liveEnd.seq, undefined);
-  assert.equal(liveEnd.event.result.content[0].text, "secret-output", "原始 end 帧保持完整（不改 live 语义）");
+  assert.equal(liveEnd.event.result.content[0].text, "secret-output", "original live end frame stays intact");
   const liveMeta = await v.type("room_event", (f) => f.event.type === "tool_end_meta");
   assert.equal(liveMeta.seq, undefined);
   assert.equal(liveMeta.rev, undefined);
@@ -2430,21 +2421,21 @@ test("tool_end_meta：live end 后单条；晚到 viewer 订阅后全量补发�
   assert.equal(liveEntry.termStatus, "timeout");
   assert.equal(liveEntry.isError, true);
   assert.equal(typeof liveEntry.endedAt, "number");
-  assert.equal(typeof liveMeta.event.at, "number", "live 帧也带 relay 时刻供 UI 校时");
+  assert.equal(typeof liveMeta.event.at, "number", "live frame carries relay timestamp for clock skew");
 
-  // 重复 end：原事件照常广播，但元数据已存在，不再补第二条
+  // Duplicate end: original event broadcasts, metadata is not written or emitted twice.
   const metaCount = () => v.frames.filter((f) => f.type === "room_event" && f.event && f.event.type === "tool_end_meta").length;
   const before = metaCount();
   c.send({ type: "event", room: ROOM, event: endEvent });
   c.send({ type: "state", room: ROOM, busy: false });
   await v.type("room_state");
-  assert.equal(metaCount(), before, "重复 end 不重复写/补");
+  assert.equal(metaCount(), before, "duplicate end does not write or emit twice");
 
   const { v: late } = await viewer(relay);
   t.after(() => late.close());
   late.send({ type: "subscribe", room: ROOM });
   const snap = await late.type("snapshot");
-  assert.ok(snap.messages.some((m) => m.role === "toolResult" && m.toolCallId === "call_1"), "消息历史仍按 transcript 语义");
+  assert.ok(snap.messages.some((m) => m.role === "toolResult" && m.toolCallId === "call_1"), "message history follows transcript semantics");
   assert.equal(snap.messages.some((m) => m.type === "tool_end_meta"), false);
   const replay = await late.type("room_event", (f) => f.event.type === "tool_end_meta");
   assert.equal(replay.seq, undefined);
@@ -2455,22 +2446,22 @@ test("tool_end_meta：live end 后单条；晚到 viewer 订阅后全量补发�
   assert.equal(replay.event.entries[0].wallTimeSeconds, 30);
   assert.equal(replay.event.entries[0].termStatus, "timeout");
   assert.equal(replay.event.entries[0].isError, true);
-  assert.equal("result" in replay.event.entries[0], false, "补发不重复完整输出");
+  assert.equal("result" in replay.event.entries[0], false, "replay omits full output");
   assert.equal(JSON.stringify(replay).includes("secret-output"), false);
 
-  // 断线重连走 since 增量：快照是 delta，元数据也必须补（否则旧工具卡仍丢退出码）
+  // Delta reconnect via since must still replay metadata so old tool cards keep exit codes.
   const { v: reconnect } = await viewer(relay);
   t.after(() => reconnect.close());
   reconnect.send({ type: "subscribe", room: ROOM, since: { rev: snap.rev, seq: snap.seq } });
   const delta = await reconnect.type("snapshot");
-  assert.equal(delta.delta, true, "应当走增量快照");
+  assert.equal(delta.delta, true, "should return delta snapshot");
   const deltaMeta = await reconnect.type("room_event", (f) => f.event.type === "tool_end_meta");
   assert.equal(deltaMeta.event.entries[0].toolCallId, "call_1");
   assert.equal(deltaMeta.event.entries[0].exitCode, 124);
   assert.equal(deltaMeta.seq, undefined);
 });
 
-test("tool_end_meta：relay 重启后仍能按 toolCallId 从历史补退出码/超时", async (t) => {
+test("tool_end_meta: still replays exit code/timeout from history after relay restart", async (t) => {
   const dir = tmpDir();
   const r1 = await boot(dir);
   const { c } = await local(r1);
@@ -2505,7 +2496,7 @@ test("tool_end_meta：relay 重启后仍能按 toolCallId 从历史补退出码/
   assert.deepEqual(replay.event.entries.map((e) => [e.toolCallId, e.exitCode, e.wallTimeSeconds, e.termStatus, e.isError]), [
     ["call_9", 143, 61.5, "aborted", true],
   ]);
-  assert.equal(replay.seq, undefined, "补发帧不占 seq");
+  assert.equal(replay.seq, undefined, "replayed frame consumes no seq");
   assert.equal(JSON.stringify(replay).includes("full-output"), false);
 });
 
@@ -2516,8 +2507,8 @@ const agentSnapshot = () => ({
       id: "tc1:0",
       seq: 1,
       name: "Explore",
-      description: "查代码",
-      task: "找出终端胶囊的数据入口",
+      description: "Inspect code",
+      task: "Find data entry for terminal pill",
       status: "running",
       startedAt: 1700000000000,
       currentActivity: "$ rg terminal",
@@ -2529,12 +2520,12 @@ const agentSnapshot = () => ({
       depth: 1,
       parentAgentId: null,
     },
-    { id: "tc1:1", seq: 2, name: "Reviewer", task: "复核接口", status: "succeeded", startedAt: 1700000000100, endedAt: 1700000000900, finalOutput: "ok" },
+    { id: "tc1:1", seq: 2, name: "Reviewer", task: "Review interface", status: "succeeded", startedAt: 1700000000100, endedAt: 1700000000900, finalOutput: "ok" },
   ],
   at: 123,
 });
 
-test("agent_state：按房间缓存最后快照，新观众/增量重连补发；空数组清空且不落 store", async (t) => {
+test("agent_state: caches latest snapshot per room, replays on subscribe/delta; empty array clears without persisting", async (t) => {
   const relay = await boot();
   t.after(() => relay.close());
   const { c } = await local(relay);
@@ -2544,7 +2535,7 @@ test("agent_state：按房间缓存最后快照，新观众/增量重连补发�
   v.send({ type: "subscribe", room: ROOM });
   await v.type("snapshot");
 
-  // 先落一条消息，才有 rev/seq 可做增量重连
+  // Persist one message first so rev/seq exist for delta reconnect.
   c.send({ type: "event", room: ROOM, event: { type: "message_end", message: user("hi", 1) } });
   const stored = await v.type("room_event", (f) => f.event.type === "message_end");
   assert.ok(stored.seq > 0);
@@ -2555,9 +2546,9 @@ test("agent_state：按房间缓存最后快照，新观众/增量重连补发�
   assert.deepEqual(live.event, state);
   assert.equal(live.seq, undefined);
   assert.equal(live.rev, undefined);
-  assert.equal(relay.store.info(ROOM).seq, stored.seq, "子智能体快照不落 store、不占 seq");
+  assert.equal(relay.store.info(ROOM).seq, stored.seq, "agent_state does not enter store or consume seq");
 
-  // 新观众全量订阅：快照之后补最后一份快照
+  // Late viewer full subscribe: receives latest cached snapshot after snapshot.
   const { v: late } = await viewer(relay);
   t.after(() => late.close());
   late.send({ type: "subscribe", room: ROOM });
@@ -2567,16 +2558,16 @@ test("agent_state：按房间缓存最后快照，新观众/增量重连补发�
   assert.equal(replay.seq, undefined);
   assert.equal(replay.rev, undefined);
 
-  // 断线重连走 since 增量：快照是 delta，也要补快照
+  // Delta reconnect via since also replays cached snapshot.
   const { v: reconnect } = await viewer(relay);
   t.after(() => reconnect.close());
   reconnect.send({ type: "subscribe", room: ROOM, since: { rev: snap.rev, seq: snap.seq } });
   const delta = await reconnect.type("snapshot");
-  assert.equal(delta.delta, true, "应当走增量快照");
+  assert.equal(delta.delta, true, "should return delta snapshot");
   const replayed = await reconnect.type("room_event", (f) => f.event.type === "agent_state");
   assert.deepEqual(replayed.event, state);
 
-  // 空数组 = 清空；后来的观众看到空快照
+  // Empty array clears cache; subsequent viewers receive empty snapshot.
   c.send({ type: "event", room: ROOM, event: { type: "agent_state", agents: [], at: 124 } });
   const cleared = await v.type("room_event", (f) => f.event.type === "agent_state" && Array.isArray(f.event.agents) && f.event.agents.length === 0);
   assert.deepEqual(cleared.event, { type: "agent_state", agents: [], at: 124 });
@@ -2588,10 +2579,10 @@ test("agent_state：按房间缓存最后快照，新观众/增量重连补发�
   assert.deepEqual(clearReplay.event, { type: "agent_state", agents: [], at: 124 });
 
   const file = relay.store._file(ROOM);
-  assert.equal(fs.readFileSync(file, "utf8").includes("agent_state"), false, "子智能体快照不落盘");
+  assert.equal(fs.readFileSync(file, "utf8").includes("agent_state"), false, "agent_state is not persisted to disk");
 });
 
-test("agent_state：坏帧不清空上一份快照，空数组才清空", async (t) => {
+test("agent_state: malformed frames keep previous snapshot; only empty array clears", async (t) => {
   const relay = await boot();
   t.after(() => relay.close());
   const { c } = await local(relay);
@@ -2605,18 +2596,18 @@ test("agent_state：坏帧不清空上一份快照，空数组才清空", async 
   c.send({ type: "event", room: ROOM, event: state });
   await v.type("room_event", (f) => f.event.type === "agent_state" && Array.isArray(f.event.agents) && f.event.agents.length === 2);
 
-  // 认不出的条目逐条跳过；只剩认得出的那条
+  // Unrecognized entries are skipped individually; valid entry survives.
   const partial = [
-    { id: "a3", seq: 3, name: "C", task: "半帧", status: "running" },
-    { name: "缺 id" },
+    { id: "a3", seq: 3, name: "C", task: "partial frame", status: "running" },
+    { name: "missing id" },
     { id: "bad2", status: "doing" },
   ];
   c.send({ type: "event", room: ROOM, event: { type: "agent_state", agents: partial } });
 
-  // 坏帧：缺 agents / agents 不是数组 / 非空但一条都认不出。用一条 message_end 当顺序标记，确保服务器已处理完
+  // Malformed frames: missing agents / non-array / all entries invalid. Use message_end as ordering barrier.
   c.send({ type: "event", room: ROOM, event: { type: "agent_state" } });
   c.send({ type: "event", room: ROOM, event: { type: "agent_state", agents: "bad" } });
-  c.send({ type: "event", room: ROOM, event: { type: "agent_state", agents: [{ name: "缺 id" }, { id: "x", status: "doing" }] } });
+  c.send({ type: "event", room: ROOM, event: { type: "agent_state", agents: [{ name: "missing id" }, { id: "x", status: "doing" }] } });
   c.send({ type: "event", room: ROOM, event: { type: "message_end", message: user("mark", 2) } });
   await v.type("room_event", (f) => f.event.type === "message_end");
 
@@ -2625,9 +2616,9 @@ test("agent_state：坏帧不清空上一份快照，空数组才清空", async 
   late.send({ type: "subscribe", room: ROOM });
   await late.type("snapshot");
   const replay = await late.type("room_event", (f) => f.event.type === "agent_state");
-  assert.deepEqual(replay.event, { type: "agent_state", agents: [partial[0]] }, "坏帧保留上一帧，坏条目跳过");
+  assert.deepEqual(replay.event, { type: "agent_state", agents: [partial[0]] }, "keeps prior valid snapshot and drops invalid entries");
 
-  // 先显式清空，再发坏帧：仍应保持空，而不是把旧快照捡回来
+  // After explicit clear, malformed frames must keep it empty rather than reviving stale state.
   c.send({ type: "event", room: ROOM, event: { type: "agent_state", agents: [] } });
   await v.type("room_event", (f) => f.event.type === "agent_state" && Array.isArray(f.event.agents) && f.event.agents.length === 0);
   c.send({ type: "event", room: ROOM, event: { type: "agent_state", agents: {} } });
@@ -2642,7 +2633,7 @@ test("agent_state：坏帧不清空上一份快照，空数组才清空", async 
   assert.deepEqual(badReplay.event, { type: "agent_state", agents: [] });
 });
 
-test("agent_state：room_closed 与扩展实例更替清缓存，晚到观众不再补发", async (t) => {
+test("agent_state: room_closed and extension instance replacement clear cache", async (t) => {
   const relay = await boot();
   t.after(() => relay.close());
   const { c } = await local(relay);
@@ -2664,7 +2655,7 @@ test("agent_state：room_closed 与扩展实例更替清缓存，晚到观众不
   await late.type("room_list");
   assert.equal(late.frames.some((f) => f.type === "room_event" && f.event && f.event.type === "agent_state"), false);
 
-  // 重新注册（实例更替）后再发一份，确认能补发；再换实例应当清掉
+  // Re-register (instance replacement), seed again, verify replay, then replace again to verify clear.
   c.send({ type: "room_register", room: { id: ROOM, label: "t", cwd: "/tmp", epoch: 1, instance: "inst-b" } });
   await c.type("room_registered");
   c.send({ type: "event", room: ROOM, event: state });
@@ -2685,7 +2676,7 @@ test("agent_state：room_closed 与扩展实例更替清缓存，晚到观众不
   assert.equal(after.frames.some((f) => f.type === "room_event" && f.event && f.event.type === "agent_state"), false);
 });
 
-test("sendCachedAgentState：在线才补发，空快照照发，不带 seq/rev，超限跳过；事件不可丢", () => {
+test("sendCachedAgentState: replays only when online, sends empty snapshots, omits seq/rev, skips oversized; non-droppable", () => {
   const frames = [];
   const ws = { readyState: 1, bufferedAmount: 0, send(s) { frames.push(JSON.parse(s)); } };
   const cfg = { maxPayloadBytes: 256 * 1024 };
@@ -2696,18 +2687,18 @@ test("sendCachedAgentState：在线才补发，空快照照发，不带 seq/rev�
   ]);
   frames.length = 0;
   sendCachedAgentState(ws, { id: "r", online: false, agentState: { agents } }, cfg);
-  assert.equal(frames.length, 0, "离线房间不补发旧快照");
+  assert.equal(frames.length, 0, "offline room does not replay stale snapshot");
   sendCachedAgentState(ws, { id: "r", online: true }, cfg);
-  assert.equal(frames.length, 0, "没缓存不编造");
+  assert.equal(frames.length, 0, "no cache fabricates nothing");
   sendCachedAgentState(ws, { id: "r", online: true, agentState: { agents: [] } }, cfg);
-  assert.deepEqual(frames, [{ type: "room_event", room: "r", event: { type: "agent_state", agents: [] } }], "空快照也补发（清空）");
+  assert.deepEqual(frames, [{ type: "room_event", room: "r", event: { type: "agent_state", agents: [] } }], "replays empty snapshot to clear");
   frames.length = 0;
   sendCachedAgentState(ws, { id: "r", online: true, agentState: { agents } }, { maxPayloadBytes: 10 });
-  assert.equal(frames.length, 0, "超限跳过，不编造也不断线");
-  assert.equal(DROPPABLE_LOCAL_EVENTS.has("agent_state"), false, "子智能体快照是关键帧，不能按流式事件丢弃");
+  assert.equal(frames.length, 0, "skips oversized snapshot without disconnecting");
+  assert.equal(DROPPABLE_LOCAL_EVENTS.has("agent_state"), false, "agent_state is a keyframe and must not be dropped as streaming delta");
 });
 
-test("conn.js：内部异常只回稳定码与通用文案，堆栈细节只进日志", () => {
+test("conn.js: internal exception returns stable code and generic message; details only go to logs", () => {
   const { attachCommon } = require("../relay/conn.js");
   const { setQuiet } = require("../relay/util.js");
   const handlers = {};
@@ -2736,36 +2727,36 @@ test("conn.js：内部异常只回稳定码与通用文案，堆栈细节只进�
     setQuiet(true);
   }
   const err = sent.find((f) => f.type === "error");
-  assert.ok(err, "必须回错误帧");
+  assert.ok(err, "must emit error frame");
   assert.equal(err.code, "server_error");
   assert.equal(err.id, "c1");
-  assert.equal(err.message, "服务端处理消息时出错", "不能把内部异常原文回给客户端");
+  assert.equal(err.message, "Server error while processing message", "must not expose raw internal exception");
   assert.equal(JSON.stringify(err).includes("secret"), false);
   assert.equal(JSON.stringify(err).includes("ECONNREFUSED"), false);
-  assert.match(logs.join("\n"), /ECONNREFUSED \/secret\/internal\/path/, "详细异常仍要进日志");
+  assert.match(logs.join("\n"), /ECONNREFUSED \/secret\/internal\/path/, "detailed error still logged");
 });
 
-test("保留期清理删内存房间前先清 resend 定时器（与 close 路径一致）", () => {
+test("retention sweep cancels resend timers before deleting in-memory rooms (consistent with close path)", () => {
   const src = fs.readFileSync(path.join(__dirname, "..", "relay", "server.js"), "utf8");
   const start = src.indexOf("const sweep = () =>");
   const end = src.indexOf("setInterval(sweep", start);
-  assert.ok(start > 0 && end > start, "找不到保留期清理 sweep");
+  assert.ok(start > 0 && end > start, "could not locate retention sweep");
   const body = src.slice(start, end);
   const cancel = body.indexOf("cancelResend(r)");
   const del = body.indexOf("rooms.map.delete(id)");
-  assert.ok(cancel > 0, "sweep 删房间前要调用 cancelResend");
-  assert.ok(del > cancel, "顺序要先清定时器再删房间");
+  assert.ok(cancel > 0, "sweep must call cancelResend before deleting room");
+  assert.ok(del > cancel, "must cancel timer before deleting room");
 });
 
-test("relay 源码里写死的错误码都在码表里（新增码先加进 protocol/v4.json 再 sync）", () => {
+test("hardcoded error codes in relay source exist in protocol table", () => {
   const dir = path.join(__dirname, "..", "relay");
   const src = fs.readdirSync(dir).filter((f) => f.endsWith(".js")).map((f) => fs.readFileSync(path.join(dir, f), "utf8")).join("\n");
   const used = new Set([...src.matchAll(/(?:errorFrame\(\s*|[cC]ode: )"([a-z][a-z0-9_]*)"/g)].map((m) => m[1]));
-  assert.ok(used.size >= 15, "扫描规则失效：只找到 " + [...used].join(","));
-  for (const code of used) assert.ok(code in PROTOCOL.errors, "码表里没有 " + code);
+  assert.ok(used.size >= 15, "scan rule broke; only found: " + [...used].join(","));
+  for (const code of used) assert.ok(code in PROTOCOL.errors, "missing from code table: " + code);
 });
 
-test("task_list_state：按房间缓存最后状态，新观众/增量重连补发；空清单清空且不落 store", async (t) => {
+test("task_list_state: caches latest state per room, replays on subscribe/delta; empty list clears without persisting", async (t) => {
   const relay = await boot();
   t.after(() => relay.close());
   const { c } = await local(relay);
@@ -2775,23 +2766,23 @@ test("task_list_state：按房间缓存最后状态，新观众/增量重连补�
   v.send({ type: "subscribe", room: ROOM });
   await v.type("snapshot");
 
-  // 先落一条消息，才有 rev/seq 可做增量重连
+  // Persist one message first so rev/seq exist for delta reconnect.
   c.send({ type: "event", room: ROOM, event: { type: "message_end", message: user("hi", 1) } });
   const stored = await v.type("room_event", (f) => f.event.type === "message_end");
   assert.ok(stored.seq > 0);
 
   const tasks = [
-    { id: "1", content: "改后端", status: "in_progress", activeForm: "改后端中" },
-    { id: "2", content: "跑测试", status: "pending" },
+    { id: "1", content: "Edit backend", status: "in_progress", activeForm: "Editing backend" },
+    { id: "2", content: "Run tests", status: "pending" },
   ];
   c.send({ type: "event", room: ROOM, event: { type: "task_list_state", tasks, source: "todo", at: 123 } });
   const live = await v.type("room_event", (f) => f.event.type === "task_list_state");
   assert.deepEqual(live.event, { type: "task_list_state", tasks, source: "todo", at: 123 });
   assert.equal(live.seq, undefined);
   assert.equal(live.rev, undefined);
-  assert.equal(relay.store.info(ROOM).seq, stored.seq, "清单状态不落 store、不占 seq");
+  assert.equal(relay.store.info(ROOM).seq, stored.seq, "task_list_state does not enter store or consume seq");
 
-  // 新观众全量订阅：快照之后补最后一份清单
+  // Late viewer full subscribe: receives latest cached list after snapshot.
   const { v: late } = await viewer(relay);
   t.after(() => late.close());
   late.send({ type: "subscribe", room: ROOM });
@@ -2801,16 +2792,16 @@ test("task_list_state：按房间缓存最后状态，新观众/增量重连补�
   assert.equal(replay.seq, undefined);
   assert.equal(replay.rev, undefined);
 
-  // 断线重连走 since 增量：快照是 delta，也要补清单
+  // Delta reconnect via since also replays list.
   const { v: reconnect } = await viewer(relay);
   t.after(() => reconnect.close());
   reconnect.send({ type: "subscribe", room: ROOM, since: { rev: snap.rev, seq: snap.seq } });
   const delta = await reconnect.type("snapshot");
-  assert.equal(delta.delta, true, "应当走增量快照");
+  assert.equal(delta.delta, true, "should return delta snapshot");
   const replayed = await reconnect.type("room_event", (f) => f.event.type === "task_list_state");
   assert.deepEqual(replayed.event.tasks, tasks);
 
-  // 空数组 = 清空；缓存也换成空，后来的观众看到清空
+  // Empty array clears cache; subsequent viewers see empty list.
   c.send({ type: "event", room: ROOM, event: { type: "task_list_state", tasks: [] } });
   const cleared = await v.type("room_event", (f) => f.event.type === "task_list_state");
   assert.deepEqual(cleared.event, { type: "task_list_state", tasks: [] });
@@ -2822,10 +2813,10 @@ test("task_list_state：按房间缓存最后状态，新观众/增量重连补�
   assert.deepEqual(clearReplay.event, { type: "task_list_state", tasks: [] });
 
   const file = relay.store._file(ROOM);
-  assert.equal(fs.readFileSync(file, "utf8").includes("task_list_state"), false, "清单状态不落盘");
+  assert.equal(fs.readFileSync(file, "utf8").includes("task_list_state"), false, "task_list_state is not persisted to disk");
 });
 
-test("task_list_state：room_closed 与扩展实例更替清缓存，晚到观众不再补发", async (t) => {
+test("task_list_state: room_closed and extension instance replacement clear cache", async (t) => {
   const relay = await boot();
   t.after(() => relay.close());
   const { c } = await local(relay);
@@ -2834,7 +2825,7 @@ test("task_list_state：room_closed 与扩展实例更替清缓存，晚到观�
   t.after(() => v.close());
   v.send({ type: "subscribe", room: ROOM });
   await v.type("snapshot");
-  const tasks = [{ id: "1", content: "改后端", status: "pending" }];
+  const tasks = [{ id: "1", content: "Edit backend", status: "pending" }];
   c.send({ type: "event", room: ROOM, event: { type: "task_list_state", tasks, source: "todo" } });
   await v.type("room_event", (f) => f.event.type === "task_list_state");
 
@@ -2847,7 +2838,7 @@ test("task_list_state：room_closed 与扩展实例更替清缓存，晚到观�
   await late.type("room_list");
   assert.equal(late.frames.some((f) => f.type === "room_event" && f.event && f.event.type === "task_list_state"), false);
 
-  // 重新注册（实例更替）后再发一份，确认能补发；再换实例应当清掉
+  // Re-register (instance replacement), seed again, verify replay, then replace again to verify clear.
   c.send({ type: "room_register", room: { id: ROOM, label: "t", cwd: "/tmp", epoch: 1, instance: "inst-b" } });
   await c.type("room_registered");
   c.send({ type: "event", room: ROOM, event: { type: "task_list_state", tasks, source: "todo" } });
@@ -2868,7 +2859,7 @@ test("task_list_state：room_closed 与扩展实例更替清缓存，晚到观�
   assert.equal(after.frames.some((f) => f.type === "room_event" && f.event && f.event.type === "task_list_state"), false);
 });
 
-test("sendCachedTaskList：只补在线房间的缓存，空清单照发，不带 seq/rev，超限跳过", () => {
+test("sendCachedTaskList: replays only online rooms, sends empty list, omits seq/rev, skips oversized", () => {
   const frames = [];
   const ws = { readyState: 1, bufferedAmount: 0, send(s) { frames.push(JSON.parse(s)); } };
   const cfg = { maxPayloadBytes: 256 * 1024 };
@@ -2878,20 +2869,20 @@ test("sendCachedTaskList：只补在线房间的缓存，空清单照发，不�
   ]);
   frames.length = 0;
   sendCachedTaskList(ws, { id: "r", online: false, taskList: { tasks: [{ id: "1", content: "x", status: "pending" }] } }, cfg);
-  assert.equal(frames.length, 0, "离线房间不补发旧清单");
+  assert.equal(frames.length, 0, "offline room does not replay stale list");
   sendCachedTaskList(ws, { id: "r", online: true }, cfg);
-  assert.equal(frames.length, 0, "没缓存不编造");
+  assert.equal(frames.length, 0, "no cache fabricates nothing");
   sendCachedTaskList(ws, { id: "r", online: true, taskList: { tasks: [{ id: "1", content: "x", status: "pending" }] } }, { maxPayloadBytes: 10 });
-  assert.equal(frames.length, 0, "超限跳过，不编造也不断线");
+  assert.equal(frames.length, 0, "skips oversized list without disconnecting");
 });
 
-test("sendCachedRemoteQueue：离线不补发，在线补发带缓存时间戳", () => {
+test("sendCachedRemoteQueue: skips offline rooms, replays online with cached timestamp", () => {
   const frames = [];
   const ws = { readyState: 1, bufferedAmount: 0, send(s) { frames.push(JSON.parse(s)); } };
   const cfg = { maxPayloadBytes: 256 * 1024 };
   const cached = { rev: 2, items: [{ id: "rq_1", segment: "steer", source: "web", text: "x", images: [], status: "pending", at: 5 }], at: 99 };
   sendCachedRemoteQueue(ws, { id: "r", online: false, remoteQueue: cached }, cfg);
-  assert.equal(frames.length, 0, "离线房间不补发旧待发队列");
+  assert.equal(frames.length, 0, "offline room does not replay stale queue");
   sendCachedRemoteQueue(ws, { id: "r", online: true, remoteQueue: cached }, cfg);
   assert.deepEqual(frames, [{
     type: "room_event",
@@ -2901,7 +2892,7 @@ test("sendCachedRemoteQueue：离线不补发，在线补发带缓存时间戳",
 });
 
 
-test("remote_queue_state：按房间缓存整份状态、新 viewer 补发、room_closed 清空且不落 store", async (t) => {
+test("remote_queue_state: caches full state per room, replays to new viewers, clears on room_closed without persisting", async (t) => {
   const relay = await boot();
   t.after(() => relay.close());
   const { c } = await local(relay);
@@ -2911,7 +2902,7 @@ test("remote_queue_state：按房间缓存整份状态、新 viewer 补发、roo
   v.send({ type: "subscribe", room: ROOM });
   await v.type("snapshot");
 
-  const longText = "远".repeat(9000);
+  const longText = "r".repeat(9000);
   c.send({
     type: "event",
     room: ROOM,
@@ -2928,19 +2919,19 @@ test("remote_queue_state：按房间缓存整份状态、新 viewer 补发、roo
           status: "pending",
           at: 100,
           cid: "cid-1",
-          junk: "不能进缓存",
+          junk: "must not enter cache",
         },
         { id: "bad", segment: "wrong", status: "pending" },
-        { id: "rq_222222222222", segment: "follow_up", source: "web", text: "第二条", images: [], status: "injected", at: 101, injectedAt: 102 },
+        { id: "rq_222222222222", segment: "follow_up", source: "web", text: "second item", images: [], status: "injected", at: 101, injectedAt: 102 },
       ],
     },
   });
   const live = await v.type("room_event", (f) => f.event.type === "remote_queue_state");
-  assert.equal(live.seq, undefined, "状态帧不进 store");
+  assert.equal(live.seq, undefined, "state frame does not enter store");
   assert.equal(live.rev, undefined);
   assert.equal(live.event.rev, 3);
-  assert.equal(live.event.items.length, 2, "非法条目被过滤");
-  assert.equal(live.event.items[0].text.length, 8000, "正文按缓存上限截断");
+  assert.equal(live.event.items.length, 2, "invalid items are filtered out");
+  assert.equal(live.event.items[0].text.length, 8000, "body truncated to cache cap");
   assert.equal("junk" in live.event.items[0], false);
   assert.deepEqual(live.event.items[0].images, [{ mimeType: "image/png", bytes: 2048 }]);
 
@@ -2961,10 +2952,10 @@ test("remote_queue_state：按房间缓存整份状态、新 viewer 补发、roo
   const empty = v.frames.find(
     (f, i) => i < offAt && f.type === "room_event" && f.event && f.event.type === "remote_queue_state" && f.event.items.length === 0,
   );
-  assert.ok(empty, "room_offline 之前要有空 remote_queue_state");
+  assert.ok(empty, "empty remote_queue_state emitted before room_offline");
   assert.equal(empty.event.rev, 0);
   assert.equal(empty.seq, undefined);
-  assert.equal(relay.store.info(ROOM).seq, seqBefore, "状态帧不写 store");
+  assert.equal(relay.store.info(ROOM).seq, seqBefore, "state frame does not write store");
 
   const { v: late } = await viewer(relay);
   t.after(() => late.close());
@@ -2973,18 +2964,18 @@ test("remote_queue_state：按房间缓存整份状态、新 viewer 补发、roo
   assert.equal(
     late.frames.some((f) => f.type === "room_event" && f.event && f.event.type === "remote_queue_state"),
     false,
-    "房间关闭后缓存已清，不再补发旧状态",
+    "cache cleared after room close; stale state is not replayed",
   );
 });
 
-/* ---------------- O2 对话框应答（第 2 轮 R2-1） ---------------- */
+/* ---------------- O2 dialog response (round 2 R2-1) ---------------- */
 
-test("O2 门控：订阅数 0↔>0 向桥推 dialog_gate；桥注册时补发当前值", async (t) => {
+test("O2 gate: pushes dialog_gate on subscriber count 0 <-> >0; replays current value on register", async (t) => {
   const relay = await boot();
   t.after(() => relay.close());
   const { c } = await local(relay);
   t.after(() => c.close());
-  // 注册即补发：此刻无 viewer → hasViewers:false
+  // Replayed on register: no viewers yet -> hasViewers:false.
   const gate0 = await c.type("dialog_gate");
   assert.equal(gate0.hasViewers, false);
   const { v } = await viewer(relay);
@@ -2995,10 +2986,10 @@ test("O2 门控：订阅数 0↔>0 向桥推 dialog_gate；桥注册时补发当
   assert.equal(gate1.room, ROOM);
   v.send({ type: "unsubscribe", room: ROOM });
   const gate2 = await c.type("dialog_gate", (f) => f.hasViewers === false);
-  assert.equal(gate2.hasViewers, false, "最后一个 viewer 退订 → 门控关闭");
+  assert.equal(gate2.hasViewers, false, "last viewer unsubscribe closes gate");
 });
 
-test("O2 应答全链：viewer 答案经 relay 转发桥、回执对号回 ack；denied 的 close 广播带 reason/note", async (t) => {
+test("O2 answer flow: forwards viewer answer to bridge, correlates receipt to ack; denied close broadcast preserves reason/note", async (t) => {
   const relay = await boot();
   t.after(() => relay.close());
   const { c } = await local(relay);
@@ -3008,27 +2999,27 @@ test("O2 应答全链：viewer 答案经 relay 转发桥、回执对号回 ack�
   v.send({ type: "subscribe", room: ROOM });
   await v.type("snapshot");
 
-  c.send({ type: "event", room: ROOM, event: { type: "dialog_open", dialogId: "dlg-a", kind: "confirm", title: "删库？", answerable: true, timeout: 120000, startedAt: 1000 } });
+  c.send({ type: "event", room: ROOM, event: { type: "dialog_open", dialogId: "dlg-a", kind: "confirm", title: "Drop database?", answerable: true, timeout: 120000, startedAt: 1000 } });
   await v.type("room_event", (f) => f.event.type === "dialog_open" && f.event.dialogId === "dlg-a");
 
-  v.send({ type: "dialog_answer", id: "ans-q1", room: ROOM, dialogId: "dlg-a", action: "deny", note: "先备份再说" });
+  v.send({ type: "dialog_answer", id: "ans-q1", room: ROOM, dialogId: "dlg-a", action: "deny", note: "Back up first" });
   const fwd = await c.type("dialog_answer");
   assert.equal(fwd.dialogId, "dlg-a");
   assert.equal(fwd.action, "deny");
-  assert.equal(fwd.note, "先备份再说");
+  assert.equal(fwd.note, "Back up first");
   assert.equal(typeof fwd.aid, "string");
   c.send({ type: "dialog_answer_result", aid: fwd.aid, dialogId: "dlg-a", ok: true });
   const ack = await v.type("ack", (f) => f.id === "ans-q1");
   assert.equal(ack.ok, true);
 
-  // 裁决后的关闭广播原样带 reason/note（UI 呈 denied 态靠它）
-  c.send({ type: "event", room: ROOM, event: { type: "dialog_close", dialogId: "dlg-a", outcome: "resolved", reason: "denied", note: "先备份再说" } });
+  // Post-decision close broadcast preserves reason/note for denied UI state.
+  c.send({ type: "event", room: ROOM, event: { type: "dialog_close", dialogId: "dlg-a", outcome: "resolved", reason: "denied", note: "Back up first" } });
   const close = await v.type("room_event", (f) => f.event.type === "dialog_close" && f.event.dialogId === "dlg-a");
   assert.equal(close.event.reason, "denied");
-  assert.equal(close.event.note, "先备份再说");
+  assert.equal(close.event.note, "Back up first");
 });
 
-test("O2 应答校验：不存在/观察态 dialog 直接 dialog_gone 不转发；坏 action 回 bad_args；桥回 gone 透传", async (t) => {
+test("O2 answer validation: missing/observe-only dialog returns dialog_gone without forwarding; bad action returns bad_args; bridge gone passes through", async (t) => {
   const relay = await boot();
   t.after(() => relay.close());
   const { c } = await local(relay);
@@ -3038,26 +3029,26 @@ test("O2 应答校验：不存在/观察态 dialog 直接 dialog_gone 不转发�
   v.send({ type: "subscribe", room: ROOM });
   await v.type("snapshot");
 
-  // 观察态 dialog（无 answerable）：不可答
-  c.send({ type: "event", room: ROOM, event: { type: "dialog_open", dialogId: "dlg-obs", kind: "confirm", title: "看", startedAt: 5 } });
+  // Observe-only dialog (no answerable): not answerable.
+  c.send({ type: "event", room: ROOM, event: { type: "dialog_open", dialogId: "dlg-obs", kind: "confirm", title: "Observe", startedAt: 5 } });
   await v.type("room_event", (f) => f.event.type === "dialog_open" && f.event.dialogId === "dlg-obs");
   v.send({ type: "dialog_answer", id: "g1", room: ROOM, dialogId: "dlg-obs", action: "allow" });
   const e1 = await v.type("error", (f) => f.id === "g1");
   assert.equal(e1.code, "dialog_gone");
 
-  // 根本不存在的 dialogId
+  // Nonexistent dialogId.
   v.send({ type: "dialog_answer", id: "g2", room: ROOM, dialogId: "dlg-nope", action: "allow" });
   const e2 = await v.type("error", (f) => f.id === "g2");
   assert.equal(e2.code, "dialog_gone");
 
-  // 可答 dialog + 坏 action → bad_args（不转发）
-  c.send({ type: "event", room: ROOM, event: { type: "dialog_open", dialogId: "dlg-b", kind: "confirm", title: "题", answerable: true, startedAt: 6 } });
+  // Answerable dialog + invalid action -> bad_args (not forwarded).
+  c.send({ type: "event", room: ROOM, event: { type: "dialog_open", dialogId: "dlg-b", kind: "confirm", title: "Prompt", answerable: true, startedAt: 6 } });
   await v.type("room_event", (f) => f.event.type === "dialog_open" && f.event.dialogId === "dlg-b");
   v.send({ type: "dialog_answer", id: "g3", room: ROOM, dialogId: "dlg-b", action: "remember" });
   const e3 = await v.type("error", (f) => f.id === "g3");
-  assert.equal(e3.code, "bad_args", "一期没有 Allow & remember");
+  assert.equal(e3.code, "bad_args", "Allow & remember not supported in phase 1");
 
-  // 正常转发后桥回 gone（先答已被他端拿走）→ 答题端收到 dialog_gone
+  // Bridge replies gone (already answered elsewhere) -> viewer receives dialog_gone.
   v.send({ type: "dialog_answer", id: "g4", room: ROOM, dialogId: "dlg-b", action: "allow" });
   const fwd = await c.type("dialog_answer", (f) => f.dialogId === "dlg-b");
   c.send({ type: "dialog_answer_result", aid: fwd.aid, dialogId: "dlg-b", ok: false, code: "dialog_gone" });
@@ -3065,7 +3056,7 @@ test("O2 应答校验：不存在/观察态 dialog 直接 dialog_gone 不转发�
   assert.equal(e4.code, "dialog_gone");
 });
 
-test("O2 硬验收：未答 dialog 在 viewer 重连时补发，answerable 与 startedAt 原样保留、可接着答完", async (t) => {
+test("O2 acceptance: unanswered dialog replays on viewer reconnect with answerable and startedAt intact and stays answerable", async (t) => {
   const relay = await boot();
   t.after(() => relay.close());
   const { c } = await local(relay);
@@ -3073,30 +3064,30 @@ test("O2 硬验收：未答 dialog 在 viewer 重连时补发，answerable 与 s
   const { v } = await viewer(relay, undefined, { caps: ["dialog.respond"] });
   v.send({ type: "subscribe", room: ROOM });
   await v.type("snapshot");
-  c.send({ type: "event", room: ROOM, event: { type: "dialog_open", dialogId: "dlg-r", kind: "select", title: "选", options: ["甲", "乙"], answerable: true, timeout: 120000, startedAt: 4242 } });
+  c.send({ type: "event", room: ROOM, event: { type: "dialog_open", dialogId: "dlg-r", kind: "select", title: "Pick", options: ["A", "B"], answerable: true, timeout: 120000, startedAt: 4242 } });
   await v.type("room_event", (f) => f.event.type === "dialog_open" && f.event.dialogId === "dlg-r");
-  v.close(); // 模拟刷新
+  v.close(); // simulate refresh
 
   const { v: v2 } = await viewer(relay, undefined, { caps: ["dialog.respond"] });
   t.after(() => v2.close());
   v2.send({ type: "subscribe", room: ROOM });
   await v2.type("snapshot");
   const cached = await v2.type("room_event", (f) => f.event.type === "dialog_open" && f.event.dialogId === "dlg-r");
-  assert.equal(cached.event.answerable, true, "补发保留 answerable（回来能接着答）");
-  assert.equal(cached.event.startedAt, 4242, "startedAt 不重置——剩余时限按 startedAt+timeout 重算，不重新计时");
+  assert.equal(cached.event.answerable, true, "replay preserves answerable");
+  assert.equal(cached.event.startedAt, 4242, "startedAt does not reset so remaining timeout stays accurate");
   assert.equal(cached.event.timeout, 120000);
 
-  // 补发后接着答完：全链仍通
-  v2.send({ type: "dialog_answer", id: "r1", room: ROOM, dialogId: "dlg-r", action: "submit", value: "乙" });
+  // Answering after replay completes the round trip.
+  v2.send({ type: "dialog_answer", id: "r1", room: ROOM, dialogId: "dlg-r", action: "submit", value: "B" });
   const fwd = await c.type("dialog_answer", (f) => f.dialogId === "dlg-r");
   assert.equal(fwd.action, "submit");
-  assert.equal(fwd.value, "乙");
+  assert.equal(fwd.value, "B");
   c.send({ type: "dialog_answer_result", aid: fwd.aid, dialogId: "dlg-r", ok: true });
   const ack = await v2.type("ack", (f) => f.id === "r1");
   assert.equal(ack.ok, true);
 });
 
-test("O2 开关下达：relay 存当前值，桥重连时自动重下达（+ 门控当前值）", async (t) => {
+test("O2 switch delivery: relay caches switch value and re-sends it with gate state on bridge reconnect", async (t) => {
   const relay = await boot();
   t.after(() => relay.close());
   const first = await local(relay);
@@ -3109,9 +3100,9 @@ test("O2 开关下达：relay 存当前值，桥重连时自动重下达（+ 门
   const ack = await v.type("ack", (f) => f.id === "sw1");
   assert.equal(ack.ok, true);
   const fwd = await first.c.type("dialog_answer_switch");
-  assert.equal(fwd.enabled, true, "在线桥即时收到下达");
+  assert.equal(fwd.enabled, true, "online bridge receives switch immediately");
 
-  // 桥断线重连：relay 按存值自动重下达 + 门控按当前订阅数补发（viewer 还在 → true）
+  // Bridge reconnects: relay re-sends saved switch and current gate (viewer still subscribed -> true).
   first.c.close();
   await v.type("room_offline");
   const second = await local(relay);
@@ -3119,10 +3110,10 @@ test("O2 开关下达：relay 存当前值，桥重连时自动重下达（+ 门
   const reGate = await second.c.type("dialog_gate");
   assert.equal(reGate.hasViewers, true);
   const reSwitch = await second.c.type("dialog_answer_switch");
-  assert.equal(reSwitch.enabled, true, "桥重连自动重下达，不用等人再拨一次开关");
+  assert.equal(reSwitch.enabled, true, "bridge reconnect receives saved switch automatically");
 });
 
-test("G1/G2 开关下达：relay 存当前值（审批门存整份配置），桥重连时自动重下达", async (t) => {
+test("G1/G2 switch delivery: relay saves current values (full approval gate config) and re-sends on bridge reconnect", async (t) => {
   const relay = await boot();
   t.after(() => relay.close());
   const first = await local(relay);
@@ -3135,7 +3126,7 @@ test("G1/G2 开关下达：relay 存当前值（审批门存整份配置），�
   const ack1 = await v.type("ack", (f) => f.id === "ask1");
   assert.equal(ack1.ok, true);
   const fwdAsk = await first.c.type("ask_user_switch");
-  assert.equal(fwdAsk.enabled, true, "在线桥即时收到 G1 下达");
+  assert.equal(fwdAsk.enabled, true, "online bridge receives G1 switch immediately");
 
   v.send({ type: "approval_gate_switch", id: "gate1", room: ROOM, enabled: true, tier: "list", tools: ["bash", 42, ""] });
   const ack2 = await v.type("ack", (f) => f.id === "gate1");
@@ -3143,34 +3134,34 @@ test("G1/G2 开关下达：relay 存当前值（审批门存整份配置），�
   const fwdGate = await first.c.type("approval_gate_switch");
   assert.equal(fwdGate.enabled, true);
   assert.equal(fwdGate.tier, "list");
-  assert.deepEqual(fwdGate.tools, ["bash"], "名单只留合法字符串");
+  assert.deepEqual(fwdGate.tools, ["bash"], "keeps only valid non-empty strings in tools");
 
-  // 非法 tier 不下达（桥保持当前档位），存值也随之更新
+  // Invalid tier is stripped before forwarding; saved value updates accordingly.
   v.send({ type: "approval_gate_switch", id: "gate2", room: ROOM, enabled: false, tier: "bogus" });
   await v.type("ack", (f) => f.id === "gate2");
   const fwdGate2 = await first.c.type("approval_gate_switch");
   assert.equal(fwdGate2.enabled, false);
-  assert.equal(fwdGate2.tier, undefined, "非法 tier 被 relay 摘掉，不下达");
+  assert.equal(fwdGate2.tier, undefined, "invalid tier stripped by relay");
 
-  // 房间不存在：与 dialog_answer_switch 同口径回 no_room
+  // Missing room returns no_room just like dialog_answer_switch.
   v.send({ type: "ask_user_switch", id: "askX", room: "no-such-room", enabled: true });
   const ackX = await v.type("ack", (f) => f.id === "askX");
   assert.equal(ackX.ok, false);
   assert.equal(ackX.code, "no_room");
 
-  // 桥断线重连：relay 按存值自动重下达两帧
+  // Bridge reconnects: relay re-sends both saved frames.
   first.c.close();
   await v.type("room_offline");
   const second = await local(relay);
   t.after(() => second.c.close());
   const reAsk = await second.c.type("ask_user_switch");
-  assert.equal(reAsk.enabled, true, "G1 桥重连自动重下达");
+  assert.equal(reAsk.enabled, true, "G1 re-sent on reconnect");
   const reGate = await second.c.type("approval_gate_switch");
-  assert.equal(reGate.enabled, false, "G2 按最后存值重下达");
+  assert.equal(reGate.enabled, false, "G2 re-sent with latest saved value");
   assert.equal(reGate.tier, undefined);
 });
 
-test("O2 回执兜底：桥在答案转发后断开 → 等回执的 viewer 立刻收到 dialog_gone", async (t) => {
+test("O2 receipt fallback: bridge disconnects after answer forward -> waiting viewer receives dialog_gone immediately", async (t) => {
   const relay = await boot();
   t.after(() => relay.close());
   const { c } = await local(relay);
@@ -3178,32 +3169,32 @@ test("O2 回执兜底：桥在答案转发后断开 → 等回执的 viewer 立�
   t.after(() => v.close());
   v.send({ type: "subscribe", room: ROOM });
   await v.type("snapshot");
-  c.send({ type: "event", room: ROOM, event: { type: "dialog_open", dialogId: "dlg-x", kind: "confirm", title: "题", answerable: true, startedAt: 7 } });
+  c.send({ type: "event", room: ROOM, event: { type: "dialog_open", dialogId: "dlg-x", kind: "confirm", title: "Prompt", answerable: true, startedAt: 7 } });
   await v.type("room_event", (f) => f.event.type === "dialog_open" && f.event.dialogId === "dlg-x");
   v.send({ type: "dialog_answer", id: "x1", room: ROOM, dialogId: "dlg-x", action: "allow" });
   await c.type("dialog_answer");
-  c.close(); // 桥断开、永不回 result
+  c.close(); // bridge disconnects without replying
   const err = await v.type("error", (f) => f.id === "x1");
   assert.equal(err.code, "dialog_gone");
 });
 
-test("sendCachedDialogs：按连接 cap 剥 answerable（A-6 单元），缓存槽本体不被改动", () => {
+test("sendCachedDialogs: strips answerable per connection cap (A-6 unit) without mutating cached slot", () => {
   const cfg = { maxPayloadBytes: 256 * 1024 };
-  const room = { id: "r", online: true, dialogs: { d1: { type: "dialog_open", dialogId: "d1", kind: "confirm", title: "题", answerable: true, startedAt: 3 } } };
+  const room = { id: "r", online: true, dialogs: { d1: { type: "dialog_open", dialogId: "d1", kind: "confirm", title: "Prompt", answerable: true, startedAt: 3 } } };
   const framesOld = [];
   const oldWs = { readyState: 1, bufferedAmount: 0, send(s) { framesOld.push(JSON.parse(s)); } };
   sendCachedDialogs(oldWs, room, cfg);
   assert.equal(framesOld.length, 1);
-  assert.equal("answerable" in framesOld[0].event, false, "无 cap：补发剥 answerable");
-  assert.equal(framesOld[0].event.title, "题", "观察卡本体照发");
+  assert.equal("answerable" in framesOld[0].event, false, "without cap: replay strips answerable");
+  assert.equal(framesOld[0].event.title, "Prompt", "observe-only card still sent");
   const framesCap = [];
   const capWs = { readyState: 1, bufferedAmount: 0, _state: { caps: new Set(["dialog.respond"]) }, send(s) { framesCap.push(JSON.parse(s)); } };
   sendCachedDialogs(capWs, room, cfg);
-  assert.equal(framesCap[0].event.answerable, true, "有 cap：补发保留 answerable");
-  assert.equal(room.dialogs.d1.answerable, true, "剥的是副本，缓存槽不被改动");
+  assert.equal(framesCap[0].event.answerable, true, "with cap: replay preserves answerable");
+  assert.equal(room.dialogs.d1.answerable, true, "strips a copy, never mutates cached slot");
 });
 
-test("A-6 cap 门控：旧端直播/补发只收观察卡、应答直接 dialog_gone 且不转发桥", async (t) => {
+test("A-6 cap gate: old client gets observe-only dialog live/replayed; answers return dialog_gone without forwarding", async (t) => {
   const relay = await boot();
   t.after(() => relay.close());
   const { c } = await local(relay);
@@ -3217,40 +3208,40 @@ test("A-6 cap 门控：旧端直播/补发只收观察卡、应答直接 dialog_
   await vCap.type("snapshot");
   await vOld.type("snapshot");
 
-  // 直播：同一条 dialog_open，有 cap 带 answerable、无 cap 剥掉但卡本体照到
-  c.send({ type: "event", room: ROOM, event: { type: "dialog_open", dialogId: "dlg-cap", kind: "confirm", title: "可答题", answerable: true, startedAt: 42 } });
+  // Live: same dialog_open keeps answerable for cap client, strips it for old client.
+  c.send({ type: "event", room: ROOM, event: { type: "dialog_open", dialogId: "dlg-cap", kind: "confirm", title: "Answerable prompt", answerable: true, startedAt: 42 } });
   const liveCap = await vCap.type("room_event", (f) => f.event.type === "dialog_open" && f.event.dialogId === "dlg-cap");
   assert.equal(liveCap.event.answerable, true);
   const liveOld = await vOld.type("room_event", (f) => f.event.type === "dialog_open" && f.event.dialogId === "dlg-cap");
-  assert.equal("answerable" in liveOld.event, false, "旧端直播帧不得带 answerable");
-  assert.equal(liveOld.event.title, "可答题", "观察卡本体不剥");
+  assert.equal("answerable" in liveOld.event, false, "old client live frame must omit answerable");
+  assert.equal(liveOld.event.title, "Answerable prompt", "card body preserved");
   assert.equal(liveOld.event.kind, "confirm");
 
-  // 旧端应答：直接 dialog_gone、不转发桥、不建 waiter
+  // Old client answer: returns dialog_gone immediately without forwarding or waiter.
   vOld.send({ type: "dialog_answer", id: "cap1", room: ROOM, dialogId: "dlg-cap", action: "allow" });
   const e = await vOld.type("error", (f) => f.id === "cap1");
   assert.equal(e.code, "dialog_gone");
-  assert.equal(c.frames.some((f) => f.type === "dialog_answer"), false, "无 cap 的答案不许转发给桥");
+  assert.equal(c.frames.some((f) => f.type === "dialog_answer"), false, "uncapped answer must not forward to bridge");
 
-  // 补发：后订阅的旧端收到剥过的槽，后订阅的有 cap 端收到原样槽
+  // Replay: late old client receives stripped slot; late cap client receives full slot.
   const { v: lateOld } = await viewer(relay);
   t.after(() => lateOld.close());
   lateOld.send({ type: "subscribe", room: ROOM });
   await lateOld.type("snapshot");
   const reOld = await lateOld.type("room_event", (f) => f.event.type === "dialog_open" && f.event.dialogId === "dlg-cap");
-  assert.equal("answerable" in reOld.event, false, "补发同样剥 answerable");
+  assert.equal("answerable" in reOld.event, false, "replay also strips answerable");
   assert.equal(reOld.event.startedAt, 42);
   const { v: lateCap } = await viewer(relay, undefined, { caps: ["dialog.respond"] });
   t.after(() => lateCap.close());
   lateCap.send({ type: "subscribe", room: ROOM });
   await lateCap.type("snapshot");
   const reCap = await lateCap.type("room_event", (f) => f.event.type === "dialog_open" && f.event.dialogId === "dlg-cap");
-  assert.equal(reCap.event.answerable, true, "有 cap 的补发保留 answerable");
+  assert.equal(reCap.event.answerable, true, "replay preserves answerable with cap");
 });
 
-test("G3 多选：sendCachedDialogs 补发门控——respond+multiselect 才带 answerable，min/max 随槽保留", () => {
+test("G3 multiselect: sendCachedDialogs replay gating -- respond+multiselect keeps answerable, min/max stay", () => {
   const cfg = { maxPayloadBytes: 256 * 1024 };
-  const room = { id: "r", online: true, dialogs: { m1: { type: "dialog_open", dialogId: "m1", kind: "multiselect", title: "多选", options: ["甲", "乙"], minSelect: 1, maxSelect: 2, answerable: true, startedAt: 7 } } };
+  const room = { id: "r", online: true, dialogs: { m1: { type: "dialog_open", dialogId: "m1", kind: "multiselect", title: "Multi-select", options: ["A", "B"], minSelect: 1, maxSelect: 2, answerable: true, startedAt: 7 } } };
   const mk = (caps) => {
     const frames = [];
     const ws = { readyState: 1, bufferedAmount: 0, _state: { caps: new Set(caps) }, send(s) { frames.push(JSON.parse(s)); } };
@@ -3258,15 +3249,15 @@ test("G3 多选：sendCachedDialogs 补发门控——respond+multiselect 才带
     return frames;
   };
   const respondOnly = mk(["dialog.respond"]);
-  assert.equal("answerable" in respondOnly[0].event, false, "只有 respond：多选槽补发剥 answerable");
-  assert.equal(respondOnly[0].event.minSelect, 1, "观察卡仍带 min/max（只读呈现靠它）");
+  assert.equal("answerable" in respondOnly[0].event, false, "respond only: strips answerable on multiselect replay");
+  assert.equal(respondOnly[0].event.minSelect, 1, "observe-only card retains min/max");
   assert.equal(respondOnly[0].event.maxSelect, 2);
   const both = mk(["dialog.respond", "dialog.multiselect"]);
-  assert.equal(both[0].event.answerable, true, "两道 cap 齐：补发保留 answerable");
-  assert.equal(room.dialogs.m1.answerable, true, "缓存槽本体不被改动");
+  assert.equal(both[0].event.answerable, true, "both caps: keeps answerable on replay");
+  assert.equal(room.dialogs.m1.answerable, true, "cached slot untouched");
 });
 
-test("G3 多选全链：直播门控分流、values 钳制转发、无 multiselect cap 的应答回 dialog_gone", async (t) => {
+test("G3 multiselect flow: live gating split, values clamped on forward, missing multiselect cap returns dialog_gone", async (t) => {
   const relay = await boot();
   t.after(() => relay.close());
   const { c } = await local(relay);
@@ -3280,35 +3271,35 @@ test("G3 多选全链：直播门控分流、values 钳制转发、无 multisele
   await vFull.type("snapshot");
   await vHalf.type("snapshot");
 
-  c.send({ type: "event", room: ROOM, event: { type: "dialog_open", dialogId: "dlg-m", kind: "multiselect", title: "选哪些", options: ["甲", "乙", "丙"], minSelect: 1, maxSelect: 2, answerable: true, timeout: 120000, startedAt: 1000 } });
+  c.send({ type: "event", room: ROOM, event: { type: "dialog_open", dialogId: "dlg-m", kind: "multiselect", title: "Choose", options: ["A", "B", "C"], minSelect: 1, maxSelect: 2, answerable: true, timeout: 120000, startedAt: 1000 } });
   const liveFull = await vFull.type("room_event", (f) => f.event.type === "dialog_open" && f.event.dialogId === "dlg-m");
-  assert.equal(liveFull.event.answerable, true, "双 cap 端收到可答多选卡");
+  assert.equal(liveFull.event.answerable, true, "dual-cap client receives answerable multiselect card");
   assert.equal(liveFull.event.minSelect, 1);
   assert.equal(liveFull.event.maxSelect, 2);
   const liveHalf = await vHalf.type("room_event", (f) => f.event.type === "dialog_open" && f.event.dialogId === "dlg-m");
-  assert.equal("answerable" in liveHalf.event, false, "只有 respond 的端：多选卡剥 answerable 变只读");
-  assert.deepEqual(liveHalf.event.options, ["甲", "乙", "丙"], "只读卡本体（选项/区间）照到");
+  assert.equal("answerable" in liveHalf.event, false, "respond-only client receives observe-only card");
+  assert.deepEqual(liveHalf.event.options, ["A", "B", "C"], "observe-only card retains options and bounds");
 
-  // 半 cap 端应答多选槽：直接 dialog_gone、不转发桥
-  vHalf.send({ type: "dialog_answer", id: "h1", room: ROOM, dialogId: "dlg-m", action: "submit", values: ["甲"] });
+  // Half-cap client answer: dialog_gone without forwarding.
+  vHalf.send({ type: "dialog_answer", id: "h1", room: ROOM, dialogId: "dlg-m", action: "submit", values: ["A"] });
   const eHalf = await vHalf.type("error", (f) => f.id === "h1");
   assert.equal(eHalf.code, "dialog_gone");
-  assert.equal(c.frames.some((f) => f.type === "dialog_answer"), false, "半 cap 的多选答案不许转发给桥");
+  assert.equal(c.frames.some((f) => f.type === "dialog_answer"), false, "half-cap multiselect answer must not forward");
 
-  // 双 cap 端应答：values 转发时按 limits 钳制（每项 ≤80 字、最多 20 项），裁决在桥
-  const long = "长".repeat(100);
-  const many = Array.from({ length: 25 }, (_, i) => "项" + i);
+  // Full-cap client answer: values clamped by limits (<=80 chars each, <=20 items).
+  const long = "L".repeat(100);
+  const many = Array.from({ length: 25 }, (_, i) => "item" + i);
   vFull.send({ type: "dialog_answer", id: "f1", room: ROOM, dialogId: "dlg-m", action: "submit", values: [long, ...many] });
   const fwd = await c.type("dialog_answer", (f) => f.dialogId === "dlg-m");
-  assert.equal(fwd.values.length, 20, "values 项数按 dialogOptionsMax 钳制");
-  assert.equal(fwd.values[0].length, 80, "每项按 dialogOptionChars 截断");
-  assert.equal("value" in fwd, false, "多选应答不带单值 value");
+  assert.equal(fwd.values.length, 20, "values count clamped by dialogOptionsMax");
+  assert.equal(fwd.values[0].length, 80, "each item truncated by dialogOptionChars");
+  assert.equal("value" in fwd, false, "multiselect answer omits single value");
   c.send({ type: "dialog_answer_result", aid: fwd.aid, dialogId: "dlg-m", ok: true });
   const ack = await vFull.type("ack", (f) => f.id === "f1");
   assert.equal(ack.ok, true);
 });
 
-test("A-3 纵深清洗：桥发来的 dialog_close note 在 relay 出口再切一刀并滤控制字符", async (t) => {
+test("A-3 defense-in-depth sanitization: dialog_close note from bridge is stripped of control chars and truncated at relay egress", async (t) => {
   const relay = await boot();
   t.after(() => relay.close());
   const { c } = await local(relay);
@@ -3317,18 +3308,18 @@ test("A-3 纵深清洗：桥发来的 dialog_close note 在 relay 出口再切�
   t.after(() => v.close());
   v.send({ type: "subscribe", room: ROOM });
   await v.type("snapshot");
-  const dirty = "拒".repeat(400) + String.fromCharCode(7) + "尾".repeat(150);
+  const dirty = "x".repeat(400) + String.fromCharCode(7) + "z".repeat(150);
   c.send({ type: "event", room: ROOM, event: { type: "dialog_close", dialogId: "dlg-n", outcome: "resolved", reason: "denied", note: dirty } });
   const close = await v.type("room_event", (f) => f.event.type === "dialog_close" && f.event.dialogId === "dlg-n");
   assert.equal(typeof close.event.note, "string");
-  assert.ok(close.event.note.length <= 500, "note 按 dialogNoteMax 在出口复核截断");
+  assert.ok(close.event.note.length <= 500, "note truncated by dialogNoteMax at egress");
   const hasCtrl = [...close.event.note].some((ch) => { const cp = ch.codePointAt(0); return cp < 0x20 || cp === 0x7f; });
-  assert.equal(hasCtrl, false, "控制字符被滤掉");
-  assert.ok(close.event.note.startsWith("拒拒拒"), "正常文本保留");
-  assert.ok(close.event.note.endsWith("尾"), "截断发生在清洗之后，尾部正常文本保留");
+  assert.equal(hasCtrl, false, "control characters stripped");
+  assert.ok(close.event.note.startsWith("xxx"), "normal text preserved");
+  assert.ok(close.event.note.endsWith("z"), "truncation runs after stripping so trailing normal text survives");
 });
 
-test("A-2 回执来源不符：结果不采信，但立刻以 dialog_gone 结案答题端（不等 15s 超时）", async (t) => {
+test("A-2 mismatched receipt source: ignored and immediately resolves viewer with dialog_gone instead of 15s timeout", async (t) => {
   const relay = await boot();
   t.after(() => relay.close());
   const { c } = await local(relay);
@@ -3337,12 +3328,12 @@ test("A-2 回执来源不符：结果不采信，但立刻以 dialog_gone 结案
   t.after(() => v.close());
   v.send({ type: "subscribe", room: ROOM });
   await v.type("snapshot");
-  c.send({ type: "event", room: ROOM, event: { type: "dialog_open", dialogId: "dlg-m", kind: "confirm", title: "题", answerable: true, startedAt: 9 } });
+  c.send({ type: "event", room: ROOM, event: { type: "dialog_open", dialogId: "dlg-m", kind: "confirm", title: "Prompt", answerable: true, startedAt: 9 } });
   await v.type("room_event", (f) => f.event.type === "dialog_open" && f.event.dialogId === "dlg-m");
   v.send({ type: "dialog_answer", id: "m1", room: ROOM, dialogId: "dlg-m", action: "allow" });
   const fwd = await c.type("dialog_answer", (f) => f.dialogId === "dlg-m");
 
-  // 另一条桥连接（另一个房间的）拿着这个 aid 回 result：来源与 waiter 登记的桥不符
+  // Another bridge connection (different room) replies with the same aid: source mismatches waiter's bridge.
   const other = client(relay.localPort);
   t.after(() => other.close());
   await other.opened;
@@ -3352,22 +3343,22 @@ test("A-2 回执来源不符：结果不采信，但立刻以 dialog_gone 结案
   await other.type("room_registered");
   other.send({ type: "dialog_answer_result", aid: fwd.aid, dialogId: "dlg-m", ok: true });
 
-  // 答题端立刻收到 dialog_gone 结案（旧行为是只丢弃、晾到 15s waiter 超时才回 timeout）
+  // Viewer immediately receives dialog_gone instead of waiting 15s for timeout.
   const err = await v.type("error", (f) => f.id === "m1", 2500);
   assert.equal(err.code, "dialog_gone");
 
-  // waiter 已删：真桥随后回的合法 result 不再产生 ack
+  // Waiter is gone: subsequent valid reply from real bridge produces no ack.
   c.send({ type: "dialog_answer_result", aid: fwd.aid, dialogId: "dlg-m", ok: true });
   await new Promise((r) => setTimeout(r, 150));
   assert.equal(v.frames.some((f) => f.type === "ack" && f.id === "m1"), false);
 });
 
 /* ======================================================================
- * P9 B：删除三端一致（relay 侧：routeDeleteSession / purgeSessions / session_removed）
- * P9 C：list_dirs 路由 / routeHarness 浏览根目录放行 / devices[] 新字段
+ * P9 B: consistent deletion across clients (relay side: routeDeleteSession / purgeSessions / session_removed)
+ * P9 C: list_dirs routing / routeHarness browse root allowlist / new devices[] fields
  * ==================================================================== */
 
-/** 带能力的设备窗口（attach）：caps 决定设备侧能力（session.files / fs.browse） */
+/** Capable device window (attach): caps declare device-side capabilities (session.files / fs.browse). */
 async function attachWindow(relay, device, caps = []) {
   const w = client(relay.localPort);
   await w.opened;
@@ -3377,12 +3368,12 @@ async function attachWindow(relay, device, caps = []) {
   });
   await w.type("auth_result");
   w.send({ type: "device_register", device });
-  // device_register 成功会触发一次 room_list（发给设备窗口连接），拿它当同步点
-  await w.wait((f) => f.type === "room_list", 3000, "设备窗口的 room_list");
+  // Successful device_register emits a room_list to the attach socket used as a sync barrier.
+  await w.wait((f) => f.type === "room_list", 3000, "device window room_list");
   return w;
 }
 
-/** 扩展侧：一条 socket 注册一个房间（可带 deviceId） */
+/** Extension side: one socket registering a room (optionally with deviceId). */
 async function extensionRoom(relay, roomId, { deviceId, cwd = "/tmp", label = roomId } = {}) {
   const c = client(relay.localPort);
   await c.opened;
@@ -3395,17 +3386,17 @@ async function extensionRoom(relay, roomId, { deviceId, cwd = "/tmp", label = ro
   return { c, reg };
 }
 
-/** 轮询等一个内存条件成立（B/C 用例里核对服务端状态用） */
+/** Poll until an in-memory condition holds (used in B/C cases to inspect server state). */
 async function until(fn, what, ms = 3000) {
   const start = Date.now();
   while (Date.now() - start < ms) {
     if (fn()) return;
     await new Promise((r) => setTimeout(r, 10));
   }
-  throw new Error("等待超时：" + what);
+  throw new Error("Timed out waiting for: " + what);
 }
 
-/** 用 attach 窗口的全量清单在索引里种一行会话（scope:"device" + root 走 P9 B 的新对账路径） */
+/** Seed an index row via full attach manifest (scope:"device" + root uses P9 B reconcile path). */
 async function seedIndexSession(win, deviceId, session, root = "/sessions") {
   win.send({
     type: "session_manifest",
@@ -3416,24 +3407,24 @@ async function seedIndexSession(win, deviceId, session, root = "/sessions") {
     updatedAt: Date.now(),
     sessions: [session],
   });
-  await win.wait((f) => f.type === "room_list", 3000, "manifest 后的 room_list");
+  await win.wait((f) => f.type === "room_list", 3000, "room_list after manifest");
 }
 
-/** 给某个会话造齐服务器副本：离线房间 + 正文文件（+ 可选会话库正文）。返回文件路径。 */
+/** Seed server copies for a session: offline room + transcript file (plus optional archive). Returns file path. */
 async function seedCopies(relay, { sessionId, deviceId, messages = [user("hi", 1)] }) {
-  const room = relay.rooms.get(sessionId); // 离线房间（名册里已有的样子）
+  const room = relay.rooms.get(sessionId); // offline room entry
   room.label = "S-" + sessionId;
   room.deviceId = deviceId || null;
   relay.store.seedOrMerge(sessionId, messages);
   relay.store.flushAll();
   const file = relay.store._file(sessionId);
-  assert.equal(fs.existsSync(file), true, "正文文件已落盘");
+  assert.equal(fs.existsSync(file), true, "transcript file persisted");
   return file;
 }
 
 const sessionPathOf = (sessionId, dir = "--proj--") => `/sessions/${dir}/1700000000000_${sessionId}.jsonl`;
 
-test("删除路由①attach：声明 session.files 时按 sessionId 交给 attach，成功清掉全部服务器副本并广播 session_removed", async (t) => {
+test("delete route 1 (attach): with session.files, routes by sessionId, clears all server copies, and broadcasts session_removed", async (t) => {
   const relay = await boot();
   t.after(() => relay.close());
   const DEV = "dev-del-attach";
@@ -3445,44 +3436,44 @@ test("删除路由①attach：声明 session.files 时按 sessionId 交给 attac
   });
   const roomFile = await seedCopies(relay, { sessionId: SID, deviceId: DEV });
   win.send({ type: "session_archive", deviceId: DEV, session: { id: SID, messages: [{ role: "user", text: "hi" }] } });
-  await until(() => relay.devices.get(DEV).archives && relay.devices.get(DEV).archives.has(SID), "会话库正文");
+  await until(() => relay.devices.get(DEV).archives && relay.devices.get(DEV).archives.has(SID), "session archive");
 
   const { v: v1 } = await viewer(relay, null, { caps: ["err.v4", "session.purge"] });
   const { v: v2 } = await viewer(relay, null, { caps: ["err.v4", "session.purge"] });
   t.after(() => { v1.close(); v2.close(); });
   v1.send({ type: "command", id: "del-a1", deviceId: DEV, command: "delete_session", args: { sessionId: SID } });
   const fwd = await win.type("command", (f) => f.command === "delete_session");
-  assert.deepEqual(fwd.args, { sessionId: SID, pathHint: sessionPathOf(SID) }, "attach 路由按 sessionId 发，索引路径作 pathHint（P1-3）");
-  assert.equal(fwd.timeoutMs, 30000, "SESSION_OP_COMMANDS 走 30s 超时");
+  assert.deepEqual(fwd.args, { sessionId: SID, pathHint: sessionPathOf(SID) }, "attach route sends sessionId with index path as pathHint (P1-3)");
+  assert.equal(fwd.timeoutMs, 30000, "SESSION_OP_COMMANDS uses 30s timeout");
   win.send({ type: "command_result", id: fwd.id, ok: true, data: { status: "deleted", method: "trash" } });
 
   const ack = await v1.type("ack", (f) => f.id === "del-a1");
   assert.equal(ack.ok, true);
   assert.deepEqual(ack.data, { status: "deleted", method: "trash" });
 
-  // 清理核对：房间 / 正文内存与文件 / 会话库正文 / 索引墓碑
-  assert.equal(relay.rooms.peek(SID), null, "名册里的离线房间被清掉");
-  assert.equal(relay.store.exists(SID), false, "存储里没有这个会话");
-  assert.equal(fs.existsSync(roomFile), false, "data/rooms 下的正文文件被删");
-  assert.equal(relay.devices.get(DEV).archives.has(SID), false, "会话库正文被清");
+  // Verify cleanup: room / in-memory & on-disk transcript / archive / index tombstone.
+  assert.equal(relay.rooms.peek(SID), null, "offline room removed from roster");
+  assert.equal(relay.store.exists(SID), false, "session removed from store");
+  assert.equal(fs.existsSync(roomFile), false, "transcript file deleted from data/rooms");
+  assert.equal(relay.devices.get(DEV).archives.has(SID), false, "session archive removed");
   const row = relay.index.getSession("admin", DEV, SID);
-  assert.ok(row, "索引里留下一条墓碑");
+  assert.ok(row, "tombstone row kept in index");
   assert.equal(row.deleted, true);
-  assert.equal(row.name, undefined, "墓碑不留会话名");
+  assert.equal(row.name, undefined, "tombstone drops name");
   assert.equal(row.firstMessage, undefined);
-  assert.equal(row.path, undefined, "墓碑不留路径");
+  assert.equal(row.path, undefined, "tombstone drops path");
   assert.equal(row.cwd, undefined);
 
-  // 两个声明了 session.purge 的网页都收到广播；room_list 里已经看不到这个房间
+  // Both viewers declaring session.purge receive broadcast; room_list drops the room.
   for (const v of [v1, v2]) {
     const removed = await v.type("session_removed", (f) => Array.isArray(f.ids) && f.ids.includes(SID));
     assert.equal(removed.deviceId, DEV);
   }
-  const list = await v1.wait((f) => f.type === "room_list" && Array.isArray(f.rooms) && !f.rooms.some((r) => r.id === SID), 3000, "清掉后的 room_list");
+  const list = await v1.wait((f) => f.type === "room_list" && Array.isArray(f.rooms) && !f.rooms.some((r) => r.id === SID), 3000, "room_list after purge");
   assert.ok(list);
 });
 
-test("删除路由②同目录房间：attach 没有 session.files 时，交给与目标同 cwd 的在线房间（老 R25 路径）", async (t) => {
+test("delete route 2 (same-cwd room): without session.files, routes to online room in same cwd (legacy R25 path)", async (t) => {
   const relay = await boot();
   t.after(() => relay.close());
   const DEV = "dev-del-room";
@@ -3500,8 +3491,8 @@ test("删除路由②同目录房间：attach 没有 session.files 时，交给�
   t.after(() => v.close());
   v.send({ type: "command", id: "del-b1", deviceId: DEV, command: "delete_session", args: { sessionId: SID } });
   const fwd = await ext.type("command", (f) => f.command === "delete_session");
-  assert.equal(fwd.args.sessionPath, pathOf, "扩展路由按 sessionPath 发");
-  assert.equal(fwd.room, RUN, "命令落到同目录的在线房间");
+  assert.equal(fwd.args.sessionPath, pathOf, "extension route sends sessionPath");
+  assert.equal(fwd.room, RUN, "routed to online room in same cwd");
   ext.send({ type: "command_result", id: fwd.id, ok: true, data: { status: "deleted", method: "unlink" } });
   const ack = await v.type("ack", (f) => f.id === "del-b1");
   assert.equal(ack.ok, true);
@@ -3512,7 +3503,7 @@ test("删除路由②同目录房间：attach 没有 session.files 时，交给�
   await v.type("session_removed", (f) => f.ids.includes(SID));
 });
 
-test("删除路由③设备离线：回 device_offline；④设备在线但 attach 太旧：回 device_update_required", async (t) => {
+test("delete route 3 (offline): returns device_offline; route 4 (old attach): returns device_update_required", async (t) => {
   const relay = await boot();
   t.after(() => relay.close());
   const DEV = "dev-del-offline";
@@ -3522,24 +3513,24 @@ test("删除路由③设备离线：回 device_offline；④设备在线但 atta
   const { v } = await viewer(relay, null, { caps: ["err.v4", "session.purge"] });
   t.after(() => v.close());
 
-  // ④ 设备在线（窗口还在）、没有 session.files、又没有同目录在线房间
+  // 4: device online without session.files and with no same-cwd online room.
   v.send({ type: "command", id: "del-c1", deviceId: DEV, command: "delete_session", args: { sessionId: SID } });
   const needUpdate = await v.type("ack", (f) => f.id === "del-c1");
   assert.equal(needUpdate.ok, false);
   assertCoded(needUpdate, "device_update_required");
 
-  // ③ 设备离线
+  // 3: device offline.
   win.close();
-  await until(() => !relay.devices.get(DEV).online, "窗口离线");
+  await until(() => !relay.devices.get(DEV).online, "window offline");
   v.send({ type: "command", id: "del-c2", deviceId: DEV, command: "delete_session", args: { sessionId: SID } });
   const offline = await v.type("ack", (f) => f.id === "del-c2");
   assert.equal(offline.ok, false);
   assertCoded(offline, "device_offline");
-  assert.equal(relay.store.exists(SID), false, "被拒的删除没有产生副作用");
-  assert.equal(relay.index.getSession("admin", DEV, SID).deleted, false, "索引行原样（没打墓碑）");
+  assert.equal(relay.store.exists(SID), false, "rejected delete has no side effects");
+  assert.equal(relay.index.getSession("admin", DEV, SID).deleted, false, "index row untouched (no tombstone)");
 });
 
-test("删除：目标正在运行（在线房间 id 相同）时回 session_running，不产生任何清理", async (t) => {
+test("delete: running session (matching online room id) returns session_running without cleanup", async (t) => {
   const relay = await boot();
   t.after(() => relay.close());
   const DEV = "dev-del-running";
@@ -3554,44 +3545,44 @@ test("删除：目标正在运行（在线房间 id 相同）时回 session_runn
   assert.equal(ack.ok, false);
   assertCoded(ack, "session_running");
   assert.deepEqual(ack.error, PROTOCOL.errors.session_running.message);
-  assert.ok(relay.rooms.peek(SID) && relay.rooms.peek(SID).online, "在线房间纹丝不动");
+  assert.ok(relay.rooms.peek(SID) && relay.rooms.peek(SID).online, "online room stays untouched");
 });
 
-test("删除（P1-2）：索引里查不到（!row）先交给 attach 按 id 找，不先清副本；attach 回 already_deleted 才清理", async (t) => {
+test("delete (P1-2): missing index row delegates to attach by id first; purges only after already_deleted reply", async (t) => {
   const relay = await boot();
   t.after(() => relay.close());
   const DEV = "dev-del-gone";
   const SID = "session-gone";
   const win = await attachWindow(relay, { id: DEV, name: "Mac", platform: "macos", projects: [] }, ["session.files"]);
   t.after(() => win.close());
-  // 只有副本、没有索引行（清单还没收到 / 账号不同）：不能据此认定设备上删了
+  // Copies exist without an index row (manifest pending or different account): must not assume deleted.
   const roomFile = await seedCopies(relay, { sessionId: SID, deviceId: DEV });
   win.send({ type: "session_archive", deviceId: DEV, session: { id: SID, messages: [{ role: "user", text: "hi" }] } });
-  await until(() => { const a = relay.devices.get(DEV).archives; return !!(a && a.has(SID)); }, "会话库正文");
+  await until(() => { const a = relay.devices.get(DEV).archives; return !!(a && a.has(SID)); }, "session archive");
   const { v } = await viewer(relay, null, { caps: ["err.v4", "session.purge"] });
   t.after(() => v.close());
 
   v.send({ type: "command", id: "del-g1", deviceId: DEV, command: "delete_session", args: { sessionId: SID } });
   const fwd = await win.type("command", (f) => f.command === "delete_session");
-  assert.deepEqual(fwd.args, { sessionId: SID }, "查不到行就没有 pathHint，但照常交给 attach 按 id 找");
-  // 设备回执之前，服务器副本一点都不能动（审查 P1-2 的核心）
-  assert.equal(relay.store.exists(SID), true, "还没确认删除，正文不能清");
-  assert.ok(relay.rooms.peek(SID), "离线房间还在");
+  assert.deepEqual(fwd.args, { sessionId: SID }, "omits pathHint when row missing, still delegates by id");
+  // Before device replies, server copies must stay intact (core of P1-2 review).
+  assert.equal(relay.store.exists(SID), true, "transcript untouched until deletion confirmed");
+  assert.ok(relay.rooms.peek(SID), "offline room remains");
   assert.equal(relay.devices.get(DEV).archives.has(SID), true);
 
   win.send({ type: "command_result", id: fwd.id, ok: true, data: { status: "already_deleted", method: null } });
   const ack = await v.type("ack", (f) => f.id === "del-g1");
   assert.equal(ack.ok, true);
   assert.deepEqual(ack.data, { status: "already_deleted", method: null });
-  // 设备确认确实没有 → 这时才清副本并补墓碑
+  // Only after device confirms absence are copies purged and a tombstone written.
   assert.equal(relay.rooms.peek(SID), null);
   assert.equal(fs.existsSync(roomFile), false);
   assert.equal(relay.devices.get(DEV).archives.has(SID), false);
-  assert.equal(relay.index.getSession("admin", DEV, SID).deleted, true, "补了一条墓碑");
+  assert.equal(relay.index.getSession("admin", DEV, SID).deleted, true, "tombstone added");
   await v.type("session_removed", (f) => f.ids.includes(SID));
 });
 
-test("删除（P1-2）：已有墓碑（row.deleted）才回 already_deleted 并幂等清理，不转发设备", async (t) => {
+test("delete (P1-2): existing tombstone returns already_deleted and cleans idempotently without contacting device", async (t) => {
   const relay = await boot();
   t.after(() => relay.close());
   const DEV = "dev-del-tomb";
@@ -3599,7 +3590,7 @@ test("删除（P1-2）：已有墓碑（row.deleted）才回 already_deleted 并
   const win = await attachWindow(relay, { id: DEV, name: "Mac", platform: "macos", projects: [] }, ["session.files"]);
   t.after(() => win.close());
   await seedIndexSession(win, DEV, { id: SID, path: sessionPathOf(SID), cwd: "/w/proj", name: "S", updatedAt: Date.now() });
-  // 先手动打墓碑（模拟设备上已删、清单 removed 已到）
+  // Mark tombstone manually (simulating session removed on device and manifest removal received).
   assert.equal(relay.index.forgetSession("admin", DEV, SID, Date.now()), true);
   const roomFile = await seedCopies(relay, { sessionId: SID, deviceId: DEV });
   const { v } = await viewer(relay, null, { caps: ["err.v4", "session.purge"] });
@@ -3609,13 +3600,13 @@ test("删除（P1-2）：已有墓碑（row.deleted）才回 already_deleted 并
   const ack = await v.type("ack", (f) => f.id === "del-t1");
   assert.equal(ack.ok, true);
   assert.deepEqual(ack.data, { status: "already_deleted", method: null });
-  assert.equal(win.frames.some((f) => f.type === "command"), false, "已有墓碑不再打扰设备");
+  assert.equal(win.frames.some((f) => f.type === "command"), false, "does not bother device when tombstone exists");
   assert.equal(relay.rooms.peek(SID), null);
   assert.equal(fs.existsSync(roomFile), false);
   await v.type("session_removed", (f) => f.ids.includes(SID));
 });
 
-test("删除：旧网页按房间寻址的 delete_session 也会清服务器副本（id 从 sessionPath 反推）", async (t) => {
+test("delete: legacy room-addressed delete_session also clears server copies (id derived from sessionPath)", async (t) => {
   const relay = await boot();
   t.after(() => relay.close());
   const DEV = "dev-del-legacy";
@@ -3626,27 +3617,27 @@ test("删除：旧网页按房间寻址的 delete_session 也会清服务器副�
   const { c: ext } = await extensionRoom(relay, RUN, { deviceId: DEV, cwd: "/w/proj" });
   t.after(() => ext.close());
   const pathOf = sessionPathOf(SID, "--w-proj--");
-  await seedIndexSession(win, DEV, { id: SID, path: pathOf, cwd: "/w/proj", name: "旧", updatedAt: Date.now() });
+  await seedIndexSession(win, DEV, { id: SID, path: pathOf, cwd: "/w/proj", name: "Old", updatedAt: Date.now() });
   const roomFile = await seedCopies(relay, { sessionId: SID, deviceId: DEV });
   const { v } = await viewer(relay, null, { caps: ["err.v4", "session.purge"] });
   t.after(() => v.close());
 
-  // 旧网页：不带 deviceId，按房间发（这里指向同目录的在线房间）
+  // Legacy web UI: omits deviceId and addresses same-cwd online room.
   v.send({ type: "command", id: "del-l1", room: RUN, command: "delete_session", args: { sessionPath: pathOf } });
   const fwd = await ext.type("command", (f) => f.command === "delete_session");
   assert.equal(fwd.args.sessionPath, pathOf);
   ext.send({ type: "command_result", id: fwd.id, ok: true, data: { status: "deleted", method: "trash" } });
   const ack = await v.type("ack", (f) => f.id === "del-l1");
   assert.equal(ack.ok, true);
-  assert.equal(relay.store.exists(SID), false, "旧路径也清了正文");
+  assert.equal(relay.store.exists(SID), false, "legacy path also purges transcript");
   assert.equal(fs.existsSync(roomFile), false);
   assert.equal(relay.index.getSession("admin", DEV, SID).deleted, true);
   await v.type("session_removed", (f) => f.ids.includes(SID));
 });
 
-/* ---------------- P9 C：list_dirs / routeHarness / devices[] ---------------- */
+/* ---------------- P9 C: list_dirs / routeHarness / devices[] ---------------- */
 
-test("list_dirs：只转给声明 fs.browse 的 attach（超时 8s），没声明的回 device_update_required", async (t) => {
+test("list_dirs: forwards only to attach declaring fs.browse (8s timeout), else returns device_update_required", async (t) => {
   const relay = await boot();
   t.after(() => relay.close());
   const DEV = "dev-browse";
@@ -3657,24 +3648,24 @@ test("list_dirs：只转给声明 fs.browse 的 attach（超时 8s），没声�
   const { v, auth } = await viewer(relay, null, { caps: ["err.v4"] });
   t.after(() => v.close());
 
-  // room_list.devices[] 带设备侧能力与事实
+  // room_list.devices[] exposes device-side capabilities and facts.
   const d = auth.devices.find((x) => x.id === DEV);
   assert.ok(d);
-  assert.deepEqual(d.features, ["fs.browse"], "features 只留 relay 关心的子集");
+  assert.deepEqual(d.features, ["fs.browse"], "features keeps only relay-recognized subset");
   assert.deepEqual(d.browseRoots, ["/Users/me"]);
   assert.equal(d.trash, true);
 
   const listing = { root: "/Users/me", path: "/Users/me/proj", parent: "/Users/me", entries: [{ name: "a", path: "/Users/me/proj/a" }], truncated: false };
   v.send({ type: "command", id: "ls-1", deviceId: DEV, command: "list_dirs", args: { path: "/Users/me/proj", showHidden: true } });
   const fwd = await win.type("command", (f) => f.command === "list_dirs");
-  assert.equal(fwd.timeoutMs, 8000, "list_dirs 超时 8s");
+  assert.equal(fwd.timeoutMs, 8000, "list_dirs timeout is 8s");
   assert.deepEqual(fwd.args, { path: "/Users/me/proj", showHidden: true });
   win.send({ type: "command_result", id: fwd.id, ok: true, data: listing });
   const ack = await v.type("ack", (f) => f.id === "ls-1");
   assert.equal(ack.ok, true);
   assert.deepEqual(ack.data, listing);
 
-  // 旧 attach（没声明 fs.browse）：明确回 device_update_required，不往扩展房间分支掉
+  // Old attach without fs.browse explicitly returns device_update_required.
   const OLD = "dev-browse-old";
   const winOld = await attachWindow(relay, { id: OLD, name: "Old", platform: "macos", projects: [] }, []);
   t.after(() => winOld.close());
@@ -3683,17 +3674,17 @@ test("list_dirs：只转给声明 fs.browse 的 attach（超时 8s），没声�
   assert.equal(oldAck.ok, false);
   assertCoded(oldAck, "device_update_required");
 
-  // 设备离线后 devices[] 的 features / browseRoots 为空
+  // Once offline, devices[] clears features and browseRoots.
   win.close();
-  await until(() => !relay.devices.get(DEV).online, "窗口离线");
+  await until(() => !relay.devices.get(DEV).online, "window offline");
   v.send({ type: "list_rooms" });
-  const list = await v.wait((f) => f.type === "room_list" && Array.isArray(f.devices) && f.devices.some((x) => x.id === DEV && x.online === false), 3000, "离线后的 room_list");
+  const list = await v.wait((f) => f.type === "room_list" && Array.isArray(f.devices) && f.devices.some((x) => x.id === DEV && x.online === false), 3000, "room_list after offline");
   const offlineDev = list.devices.find((x) => x.id === DEV);
-  assert.deepEqual(offlineDev.features, [], "离线设备 features 为空");
-  assert.deepEqual(offlineDev.browseRoots, [], "离线设备不下发浏览根目录");
+  assert.deepEqual(offlineDev.features, [], "offline device has empty features");
+  assert.deepEqual(offlineDev.browseRoots, [], "offline device omits browseRoots");
 });
 
-test("devices[].latencyMs：真实心跳 ping/pong 后，viewer 的 auth_result 与 room_list 都带上平滑延迟", async (t) => {
+test("devices[].latencyMs: auth_result and room_list include smoothed RTT after real ping/pong", async (t) => {
   const { keepaliveSweep } = require("../relay/conn.js");
   const relay = await boot();
   t.after(() => relay.close());
@@ -3701,36 +3692,36 @@ test("devices[].latencyMs：真实心跳 ping/pong 后，viewer 的 auth_result 
   const win = await attachWindow(relay, { id: DEV, name: "Mac", platform: "macos", projects: [] }, []);
   t.after(() => win.close());
 
-  // 设备刚登记、还没回过 pong：字段在、值是 null（老端忽略未知字段，新端据此显示「—」）
+  // Newly registered device before first pong: field present as null (never fake 0ms).
   const first = await viewer(relay);
   t.after(() => first.v.close());
   const before = first.auth.devices.find((d) => d.id === DEV);
-  assert.ok(before, "auth_result.devices 里有这台设备");
+  assert.ok(before, "device present in auth_result.devices");
   assert.equal(before.online, true);
-  assert.equal(before.latencyMs, null, "没有样本时给 null，不能拿 0ms 冒充");
+  assert.equal(before.latencyMs, null, "null when no RTT sample exists yet");
 
-  // 真打一轮心跳：relay 的 ws.ping → ws 客户端自动回 pong → relay 算 RTT 并存进 _state
+  // Real heartbeat round: ws.ping -> automatic pong -> relay stores RTT in _state.
   const serverWs = relay.devices.get(DEV).conn;
   keepaliveSweep({ clients: new Set([serverWs]) });
-  await until(() => Number.isFinite(serverWs._state.latencyMs), "第一个 RTT 样本");
-  assert.ok(serverWs._state._lastPongAt > 0, "_lastPongAt 留档");
+  await until(() => Number.isFinite(serverWs._state.latencyMs), "first RTT sample");
+  assert.ok(serverWs._state._lastPongAt > 0, "_lastPongAt recorded");
 
-  // room_list 走同一个 buildDeviceList：字段自动带出，整数毫秒
+  // room_list reuses buildDeviceList and exposes integer milliseconds.
   first.v.send({ type: "list_rooms" });
-  const list = await first.v.wait((f) => f.type === "room_list" && Array.isArray(f.devices) && f.devices.some((d) => d.id === DEV), 3000, "list_rooms 回包");
+  const list = await first.v.wait((f) => f.type === "room_list" && Array.isArray(f.devices) && f.devices.some((d) => d.id === DEV), 3000, "list_rooms reply");
   const d = list.devices.find((x) => x.id === DEV);
-  assert.equal(Number.isInteger(d.latencyMs), true, "下发整数毫秒：" + d.latencyMs);
-  assert.ok(d.latencyMs >= 0 && d.latencyMs < 5000, "本机回环 RTT 不该是离谱值：" + d.latencyMs);
+  assert.equal(Number.isInteger(d.latencyMs), true, "integer ms: " + d.latencyMs);
+  assert.ok(d.latencyMs >= 0 && d.latencyMs < 5000, "loopback RTT should be reasonable: " + d.latencyMs);
   assert.equal(d.online, true);
 
-  // 之后新连上的 viewer：auth_result 的 devices 是同一份 deviceSnapshot，同样带该字段
+  // Subsequent viewer auth_result uses the same deviceSnapshot and includes latencyMs.
   const second = await viewer(relay);
   t.after(() => second.v.close());
   const authDev = second.auth.devices.find((x) => x.id === DEV);
-  assert.equal(Number.isInteger(authDev.latencyMs), true, "auth_result 自动继承该字段");
+  assert.equal(Number.isInteger(authDev.latencyMs), true, "auth_result inherits latencyMs");
 });
 
-test("routeHarness：设备有 fs.browse 时放行浏览根目录下的 cwd，没有时照旧 cwd_not_allowed", async (t) => {
+test("routeHarness: allows cwd under browse roots when device has fs.browse; otherwise returns cwd_not_allowed", async (t) => {
   const relay = await boot();
   t.after(() => relay.close());
   const DEV = "dev-harness-browse";
@@ -3743,12 +3734,12 @@ test("routeHarness：设备有 fs.browse 时放行浏览根目录下的 cwd，�
 
   v.send({ type: "command", id: "h-1", deviceId: DEV, command: "harness_start", args: { cwd: "/Users/me/proj" } });
   const fwd = await win.type("command", (f) => f.command === "harness_start");
-  assert.equal(fwd.args.cwd, "/Users/me/proj", "根目录下的 cwd 被放行到 attach");
+  assert.equal(fwd.args.cwd, "/Users/me/proj", "cwd under browse root forwarded to attach");
   win.send({ type: "command_result", id: fwd.id, ok: true, data: { status: "started" } });
   const ack = await v.type("ack", (f) => f.id === "h-1");
   assert.equal(ack.ok, true);
 
-  // 同一台设备改成没有 fs.browse：白名单以外的 cwd 仍然拒绝
+  // Without fs.browse, cwd outside allowlist is still rejected.
   const OLD = "dev-harness-old";
   const winOld = await attachWindow(relay, {
     id: OLD, name: "Old", platform: "macos", projects: [], browse: { roots: ["/Users/me"] },
@@ -3758,17 +3749,17 @@ test("routeHarness：设备有 fs.browse 时放行浏览根目录下的 cwd，�
   const denied = await v.type("ack", (f) => f.id === "h-2");
   assert.equal(denied.ok, false);
   assertCoded(denied, "cwd_not_allowed");
-  assert.equal(winOld.frames.some((f) => f.type === "command" && f.command === "harness_start"), false, "被拒的 cwd 不会转发");
+  assert.equal(winOld.frames.some((f) => f.type === "command" && f.command === "harness_start"), false, "rejected cwd is not forwarded");
 });
 
-/* ---------------- P9 第 1 轮审查修复：P1-2 / P1-3 / P2-1（D8） ---------------- */
+/* ---------------- P9 round 1 review fixes: P1-2 / P1-3 / P2-1 (D8) ---------------- */
 
-test("删除（P1-2）：索引里没有、又没有能按 id 找文件的 attach → session_not_found，服务器副本一点不动", async (t) => {
+test("delete (P1-2): missing index row and attach without session.files -> session_not_found, server copies untouched", async (t) => {
   const relay = await boot();
   t.after(() => relay.close());
   const DEV = "dev-del-norow";
   const SID = "session-norow";
-  // 在线但没声明 session.files 的旧 attach
+  // Online old attach without session.files.
   const win = await attachWindow(relay, { id: DEV, name: "Mac", platform: "macos", projects: [] }, []);
   t.after(() => win.close());
   const roomFile = await seedCopies(relay, { sessionId: SID, deviceId: DEV });
@@ -3777,16 +3768,16 @@ test("删除（P1-2）：索引里没有、又没有能按 id 找文件的 attac
 
   v.send({ type: "command", id: "del-n1", deviceId: DEV, command: "delete_session", args: { sessionId: SID } });
   const ack = await v.type("ack", (f) => f.id === "del-n1");
-  assert.equal(ack.ok, false, "无从证明设备上删了，不能回成功");
+  assert.equal(ack.ok, false, "cannot report success without proof of deletion");
   assertCoded(ack, "session_not_found");
-  assert.equal(win.frames.some((f) => f.type === "command"), false, "没有 attach 能力时不转发");
-  assert.equal(relay.store.exists(SID), true, "服务器副本不能被清");
+  assert.equal(win.frames.some((f) => f.type === "command"), false, "does not forward without attach capability");
+  assert.equal(relay.store.exists(SID), true, "server copy stays intact");
   assert.equal(fs.existsSync(roomFile), true);
-  assert.ok(relay.rooms.peek(SID), "离线房间还在");
-  assert.equal(v.frames.some((f) => f.type === "session_removed"), false, "不广播 session_removed");
+  assert.ok(relay.rooms.peek(SID), "offline room remains");
+  assert.equal(v.frames.some((f) => f.type === "session_removed"), false, "no session_removed broadcast");
 });
 
-test("删除（P1-3）：索引里有路径时 attach 路由带 pathHint；attach 回 session_outside_root 时不清服务器副本", async (t) => {
+test("delete (P1-3): attach route passes pathHint from index; session_outside_root preserves server copies", async (t) => {
   const relay = await boot();
   t.after(() => relay.close());
   const DEV = "dev-del-hint";
@@ -3801,22 +3792,22 @@ test("删除（P1-3）：索引里有路径时 attach 路由带 pathHint；attac
 
   v.send({ type: "command", id: "del-h1", deviceId: DEV, command: "delete_session", args: { sessionId: SID } });
   const fwd = await win.type("command", (f) => f.command === "delete_session");
-  assert.deepEqual(fwd.args, { sessionId: SID, pathHint: pathOf }, "relay 转发索引里的路径作提示（P1-3）");
-  // 设备侧判定文件在会话根目录外：回 session_outside_root，不发 removed、不清副本
+  assert.deepEqual(fwd.args, { sessionId: SID, pathHint: pathOf }, "relay forwards index path as pathHint (P1-3)");
+  // Device reports file outside sessions root: returns session_outside_root without purging copies.
   win.send({ type: "command_result", id: fwd.id, ok: false, error: PROTOCOL.errors.session_outside_root.message, code: "session_outside_root" });
   const ack = await v.type("ack", (f) => f.id === "del-h1");
   assert.equal(ack.ok, false);
   assertCoded(ack, "session_outside_root");
   assert.equal(ack.error, PROTOCOL.errors.session_outside_root.message);
-  assert.equal(relay.store.exists(SID), true, "失败不清正文");
+  assert.equal(relay.store.exists(SID), true, "failure does not purge transcript");
   assert.equal(fs.existsSync(roomFile), true);
-  assert.ok(relay.rooms.peek(SID), "房间还在");
-  assert.equal(relay.index.getSession("admin", DEV, SID).deleted, false, "索引没打墓碑");
+  assert.ok(relay.rooms.peek(SID), "room stays intact");
+  assert.equal(relay.index.getSession("admin", DEV, SID).deleted, false, "no tombstone on failure");
   await new Promise((r) => setTimeout(r, 120));
-  assert.equal(v.frames.some((f) => f.type === "session_removed"), false, "失败不广播 session_removed");
+  assert.equal(v.frames.some((f) => f.type === "session_removed"), false, "no session_removed broadcast on failure");
 });
 
-test("D8 路由（P2-1）：文件名类命令按索引 cwd 交给同目录房间（不是活动房间）；改名成功后同步 dev.archives 的 name", async (t) => {
+test("D8 routing (P2-1): file-path commands route to same-cwd room (not active room); rename updates dev.archives name", async (t) => {
   const relay = await boot();
   t.after(() => relay.close());
   const DEV = "dev-d8";
@@ -3824,32 +3815,32 @@ test("D8 路由（P2-1）：文件名类命令按索引 cwd 交给同目录房�
   const pathOf = sessionPathOf(SID, "--w-proj--");
   const win = await attachWindow(relay, { id: DEV, name: "Mac", platform: "macos", projects: [] }, []);
   t.after(() => win.close());
-  await seedIndexSession(win, DEV, { id: SID, path: pathOf, cwd: "/w/proj", name: "旧名", updatedAt: Date.now() });
-  // 会话库正文里已经有旧名字（网页打开过这个未载入会话）
-  win.send({ type: "session_archive", deviceId: DEV, session: { id: SID, name: "旧名", messageCount: 1, messages: [{ role: "user", text: "hi" }] } });
-  await until(() => { const a = relay.devices.get(DEV).archives; return !!(a && a.get(SID) && a.get(SID).name === "旧名"); }, "会话库正文");
+  await seedIndexSession(win, DEV, { id: SID, path: pathOf, cwd: "/w/proj", name: "Old name", updatedAt: Date.now() });
+  // Archive already holds old name (e.g. unloaded session opened earlier).
+  win.send({ type: "session_archive", deviceId: DEV, session: { id: SID, name: "Old name", messageCount: 1, messages: [{ role: "user", text: "hi" }] } });
+  await until(() => { const a = relay.devices.get(DEV).archives; return !!(a && a.get(SID) && a.get(SID).name === "Old name"); }, "session archive");
 
-  // 活动房间在别的目录（后注册的那个成为活动房间），目标会话在 /w/proj
+  // Active room is in a different cwd; target session lives in /w/proj.
   const { c: extSame } = await extensionRoom(relay, "room-d8-same", { deviceId: DEV, cwd: "/w/proj" });
   t.after(() => extSame.close());
   const { c: extOther } = await extensionRoom(relay, "room-d8-other", { deviceId: DEV, cwd: "/w/other" });
   t.after(() => extOther.close());
-  assert.equal(relay.devices.get(DEV).activeRoomId, "room-d8-other", "活动房间已经不是目标会话的目录");
+  assert.equal(relay.devices.get(DEV).activeRoomId, "room-d8-other", "active room is not target session cwd");
 
   const { v } = await viewer(relay, null, { caps: ["err.v4"] });
   t.after(() => v.close());
-  v.send({ type: "command", id: "rn-1", deviceId: DEV, command: "rename_session_file", args: { sessionPath: pathOf, name: "新名" } });
+  v.send({ type: "command", id: "rn-1", deviceId: DEV, command: "rename_session_file", args: { sessionPath: pathOf, name: "New name" } });
   const fwd = await extSame.type("command", (f) => f.command === "rename_session_file");
-  assert.equal(fwd.room, "room-d8-same", "按索引 row.cwd 找到同目录房间");
-  assert.deepEqual(fwd.args, { sessionPath: pathOf, name: "新名" }, "args 原样转发");
-  assert.equal(extOther.frames.some((f) => f.type === "command"), false, "不能捆到活动房间");
-  extSame.send({ type: "command_result", id: fwd.id, ok: true, data: { name: "新名" } });
+  assert.equal(fwd.room, "room-d8-same", "routes to same-cwd room from index row.cwd");
+  assert.deepEqual(fwd.args, { sessionPath: pathOf, name: "New name" }, "args forwarded verbatim");
+  assert.equal(extOther.frames.some((f) => f.type === "command"), false, "must not route to active room");
+  extSame.send({ type: "command_result", id: fwd.id, ok: true, data: { name: "New name" } });
   const ack = await v.type("ack", (f) => f.id === "rn-1");
   assert.equal(ack.ok, true);
-  assert.equal(relay.devices.get(DEV).archives.get(SID).name, "新名", "改名成功后同步会话库正文的名字");
+  assert.equal(relay.devices.get(DEV).archives.get(SID).name, "New name", "updates archive name after rename succeeds");
 });
 
-test("D8 路由（P2-1）：索引里没有目标行时退回原来的活动房间逻辑", async (t) => {
+test("D8 routing (P2-1): falls back to active room when index has no matching row", async (t) => {
   const relay = await boot();
   t.after(() => relay.close());
   const DEV = "dev-d8-fb";
@@ -3862,7 +3853,7 @@ test("D8 路由（P2-1）：索引里没有目标行时退回原来的活动房�
 
   v.send({ type: "command", id: "rn-fb", deviceId: DEV, command: "rename_session_file", args: { sessionPath: "/sessions/--x--/1700000000000_no-such-session.jsonl", name: "n" } });
   const fwd = await ext.type("command", (f) => f.command === "rename_session_file");
-  assert.equal(fwd.room, "room-d8-fb", "查不到行时退回活动房间");
+  assert.equal(fwd.room, "room-d8-fb", "falls back to active room when row missing");
   ext.send({ type: "command_result", id: fwd.id, ok: true, data: { name: "n" } });
   const ack = await v.type("ack", (f) => f.id === "rn-fb");
   assert.equal(ack.ok, true);

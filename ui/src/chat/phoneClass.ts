@@ -1,9 +1,9 @@
 import { useSyncExternalStore } from "react"
 
 /**
- * <html class="phone">（App 在 <1024 的手机页和 /m 上加）的订阅。原样从 chat/ui.tsx 挪出来（P5 整合）：
- * relay/useRelay.ts → chat/composer/useComposerUi.ts 只要这一个 hook，从 chat/ui.tsx 引会把 NoticeStack 和它的样式表
- * 一起带进新界面入口（P7 B1 起是 index.html）。chat/ui.tsx 已在 P7 B3c 随旧界面删除。
+ * Subscription for `<html class="phone">` (added by App on <1024 phone pages and /m). Extracted as-is from chat/ui.tsx (P5 integration):
+ * relay/useRelay.ts -> chat/composer/useComposerUi.ts only needs this hook, and importing from chat/ui.tsx would pull NoticeStack and its stylesheet
+ * into the new UI entry (index.html since P7 B1). chat/ui.tsx was removed with the legacy UI in P7 B3c.
  */
 function subscribePhone(listener: () => void) {
   const obs = new MutationObserver(listener)

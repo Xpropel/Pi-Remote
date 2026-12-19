@@ -1,4 +1,4 @@
-/** b/terminal-pane：r-s1 运行中，本会话 3 条命令：git diff --stat 成功、npm run lint 失败、横屏用例运行中；结束的两条还在保留期内。 */
+/** b/terminal-pane: r-s1 running, 3 commands in this session: git diff --stat succeeded, npm run lint failed, landscape tests running; the two finished ones are still within retention. */
 import { STREAMING } from "../shared.ts"
 import { MOCK_NOW, type PiLiveFixture } from "../types.ts"
 

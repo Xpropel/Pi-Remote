@@ -1,14 +1,11 @@
-/** 回合完成提示音：WebAudio 现场合成，不带任何音频文件。
+/** Turn-completion sound: synthesized live via WebAudio, with no bundled audio files.
  *
- *  语义（定版，勿改）：
- *  - 开关 completionSound 存既有偏好（style/prefs），默认关；关时任何情况无声。
- *  - 只在页面不在场（失焦或隐藏，口径同 faviconBadge.pageAway）时响；正盯着页面不响。
- *  - 与 favicon 角标同源：同一个 relay.turnEnd 信号（当前房间），按 seq 去重，
- *    同一回合只响一次；聚焦时到达的信号被静默消费，之后再失焦不补响。
- *  - AudioContext 必须经用户手势解锁：首次 pointerdown / keydown / touchend 时
- *    顺带创建并 resume；未解锁（context 不在 running）时触发一律静默跳过、
- *    不报错、不排队补响——oscillator 绝不挂到 suspended 的 context 上等它醒。
- *  - 音量固定低档（峰值 0.15），不另设音量项。
+ *  Semantics (finalized, do not change):
+ *  - The completionSound toggle is stored in existing prefs (style/prefs), off by default; silent in all cases when off.
+ *  - Plays only when the page is away (blurred or hidden, same rule as faviconBadge.pageAway); silent while focused on the page.
+ *  - Same source as the favicon badge: relay.turnEnd signal (current room), deduplicated by seq so each turn plays at most once; signals arriving while focused are silently consumed and do not replay on later blur.
+ *  - AudioContext must be unlocked by a user gesture: created and resumed on the first pointerdown / keydown / touchend; when not unlocked (context not running), triggers silently skip without throwing or queueing -- oscillators are never attached to a suspended context.
+ *  - Volume is fixed low (peak 0.15), with no separate volume setting.
  */
 
 import { useEffect, useRef, useState } from "react"
@@ -44,7 +41,7 @@ function ensureContext(): AudioContext | null {
   return sharedCtx
 }
 
-/** 手势解锁只装一次：任何首次点击/按键都顺带把 context 唤醒，失败静默。 */
+/** Install gesture unlock once: the first click/keypress wakes the context; failures are silent. */
 function wireUnlock() {
   if (unlockWired || typeof window === "undefined") return
   unlockWired = true
@@ -68,7 +65,7 @@ function scheduleTone(ctx: AudioContext, spec: ToneSpec) {
   if (spec.to !== spec.from) {
     osc.frequency.exponentialRampToValueAtTime(Math.max(1, spec.to), t0 + spec.dur)
   }
-  // 快起慢落的包络避免爆音；峰值就是定版的低档音量。
+  // Fast attack / slow decay envelope avoids pops; peak is the finalized low volume.
   gain.gain.setValueAtTime(0.0001, t0)
   gain.gain.exponentialRampToValueAtTime(PEAK, t0 + 0.012)
   gain.gain.exponentialRampToValueAtTime(0.0001, t0 + spec.dur)
@@ -78,12 +75,12 @@ function scheduleTone(ctx: AudioContext, spec: ToneSpec) {
   osc.stop(t0 + spec.dur + 0.05)
 }
 
-/** 真正发声。context 不在 running（未解锁/被策略挂起）时静默跳过，返回 false。 */
+/** Actually play audio. Silently skips and returns false if context is not running (locked/suspended by policy). */
 function playTones(kind: CompletionSoundKind): boolean {
   const ctx = sharedCtx
   if (!ctx || ctx.state !== "running") return false
   try {
-    // 音色谱在 soundDecision.toneSpecsFor 定版，这里只按谱逐音排程。
+    // Tone specs are finalized in soundDecision.toneSpecsFor; just schedule each note here.
     for (const spec of toneSpecsFor(kind)) scheduleTone(ctx, spec)
     return true
   } catch {
@@ -100,18 +97,18 @@ export function completionSoundEnabled(): boolean {
 }
 
 /**
- * 回合完成时调用：开关开 + 页面不在场（默认）+ 已解锁，三条同真才响。
- * 设置 v2 的「总是提醒」传 requireAway:false；任何一条不满足都是静默无操作（不报错、不补响）。
+ * Called on turn completion: plays only when enabled + page away (default) + unlocked.
+ * Settings v2 "Always notify" passes requireAway:false; if any condition fails, silently no-ops (no error, no replay).
  */
 export function playCompletionSound(kind: CompletionSoundKind, options: { enabled?: boolean; requireAway?: boolean } = {}) {
   wireUnlock()
-  // 双闸在 soundDecision.completionSoundGate 定版；开关在此刻现读、失焦口径与角标同源。
+  // Dual gate is finalized in soundDecision.completionSoundGate; read toggle live and share away detection with the badge.
   const enabled = options.enabled ?? completionSoundEnabled()
   if (!completionSoundGate({ enabled, away: pageAway(), requireAway: options.requireAway !== false })) return
   playTones(kind)
 }
 
-/** 设置页试听：绕过开关与失焦条件；点击本身就是手势，可顺带解锁。 */
+/** Settings page preview: bypasses toggle and away check; the click itself is a gesture that can unlock audio. */
 export function playTestSound(kind: CompletionSoundKind) {
   wireUnlock()
   const ctx = ensureContext()
@@ -129,21 +126,21 @@ export function playTestSound(kind: CompletionSoundKind) {
 }
 
 export interface UseCompletionSoundOptions {
-  /** 提示音开关（设置 › 通知「提示音」）；不传 = 旧键 completionSound（兼容旧入口）。 */
+  /** Sound toggle (Settings > Notifications "Sound"); omitted = legacy key completionSound (compat for old entry points). */
   enabled?: boolean
-  /** 任务完成时响。 */
+  /** Play when a task finishes. */
   doneEnabled?: boolean
-  /** 出错时响。 */
+  /** Play on error. */
   errorEnabled?: boolean
-  /** true = 仅当页面不在场；false = 总是提醒（页面在场也响）。 */
+  /** true = only when page is away; false = always notify (play even while page is active). */
   onlyWhenAway?: boolean
 }
 
 /**
- * 完成提示音 hook：与 useCompletionBadge 并列消费 relay.turnEnd（当前房间）。
- *  - 每条 seq 只消费一次：失焦时响一声并消费；聚焦时静默消费，之后失焦不重响；
- *  - 开关在响的那一刻现读偏好，设置页改完下一个回合即生效，无需刷新；
- *  - P13：事件类型 / 仅页面外 / 总是提醒由宿主按设置 v2 传入。
+ * Completion sound hook: consumes relay.turnEnd (current room) alongside useCompletionBadge.
+ *  - Each seq is consumed once: plays and consumes when away; silently consumes when focused so later blur won't replay.
+ *  - Toggle is read live at playback time so settings changes take effect on the next turn without reload.
+ *  - P13: event type / away-only / always-notify are passed by the host from settings v2.
  */
 export function useCompletionSound(relay: BadgeRelay, options: UseCompletionSoundOptions = {}) {
   const { enabled, doneEnabled = true, errorEnabled = true, onlyWhenAway = true } = options
@@ -168,7 +165,7 @@ export function useCompletionSound(relay: BadgeRelay, options: UseCompletionSoun
   useEffect(() => {
     if (!signal) return
     const soundEnabled = enabled ?? completionSoundEnabled()
-    // 消费/发声决策在 soundDecision.decideTurnEndSound 定版；这里只落账与发声。
+    // Consume/play decision is finalized in soundDecision.decideTurnEndSound; just record and play here.
     const decision = decideTurnEndSound({
       seq: signal.seq,
       error: signal.error,

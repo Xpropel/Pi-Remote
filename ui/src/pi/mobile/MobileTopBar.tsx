@@ -1,14 +1,15 @@
 import type { ReactNode } from "react"
 import { hapticSelection } from "@/platform/haptics"
 import { IconBack, IconSearch, IconSettings, IconSidebar } from "./icons"
+import { t, tpl } from "../../i18n/index.ts"
 
 export type MobileTopBarVariant = "home" | "chat" | "page"
 
 /**
- * P11-MOB-01 顶栏（两模式共用，54px）：列表首页 = Pi-Remote + 搜索/设置；
- * 抽屉式会话页 = 侧栏钮 + 会话标题；推入页/对话页 = 返回 + 标题。
- * attentionCount 挂在左侧按钮上（其他会话等你处理的条数，同旧版手机顶栏的「‹ 3」）。
- * 会话页挂 data-pi-topbar="phone-chat"（同 PiTopBar 的标记）：输入框浮层按它的底边算可用高度。
+ * P11-MOB-01 top bar (shared by both modes, 54px): list home = Pi-Remote + search/settings;
+ * drawer chat page = sidebar button + session title; pushed / chat page = back + title.
+ * attentionCount hangs on the left button (other sessions waiting for you, matching legacy mobile top bar "‹ 3").
+ * Chat page tags data-pi-topbar="phone-chat" (same marker as PiTopBar): composer overlays compute available height from its bottom edge.
  */
 export function MobileTopBar({
   variant = "home",
@@ -26,7 +27,7 @@ export function MobileTopBar({
   title?: ReactNode
   subtitle?: string
   attentionCount?: number
-  /** 点标题（会话页：会话信息）；不给时标题只是文字 */
+  /** Click title (chat page: session info); title is plain text when omitted */
   onTitleClick?: () => void
   onOpenDrawer?: () => void
   onBack?: () => void
@@ -61,7 +62,7 @@ export function MobileTopBar({
             <button
               type="button"
               className={count ? "pm-icon-btn pm-icon-btn-count" : "pm-icon-btn"}
-              aria-label={count ? `返回，${count} 个会话需要处理` : "返回"}
+              aria-label={count ? tpl`Back, ${count} sessions need attention` : t("Back")}
               onClick={() => {
                 hapticSelection()
                 onBack()
@@ -74,7 +75,7 @@ export function MobileTopBar({
             <button
               type="button"
               className={count ? "pm-icon-btn pm-icon-btn-count" : "pm-icon-btn"}
-              aria-label={count ? `打开侧栏，${count} 个会话需要处理` : "打开侧栏"}
+              aria-label={count ? tpl`Open sidebar, ${count} sessions need attention` : t("Open sidebar")}
               onClick={() => {
                 hapticSelection()
                 onOpenDrawer()
@@ -108,7 +109,7 @@ export function MobileTopBar({
           <button
             type="button"
             className="pm-icon-btn"
-            aria-label="搜索"
+            aria-label={t("Search")}
             onClick={() => {
               hapticSelection()
               onSearch()
@@ -121,7 +122,7 @@ export function MobileTopBar({
           <button
             type="button"
             className="pm-icon-btn"
-            aria-label="设置"
+            aria-label={t("Settings")}
             onClick={() => {
               hapticSelection()
               onOpenSettings()

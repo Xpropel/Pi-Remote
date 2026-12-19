@@ -1,17 +1,17 @@
 /**
- * reduced-motion 的 JS 分支（PLAN 4.5、design §4.7「减少动效」）。
+ * JS branch of reduced-motion (PLAN 4.5, design §4.7 "Reduced motion").
  *
- * 用户系统设置了 `prefers-reduced-motion: reduce` 时，useReducedMotion() 为 true，下面四种运动由 JS 关掉
- * （调用方读 motionOf(reduced) 的结果，不要各自判断）：
- *   1. 240ms 页面转场（手机列表页 ↔ 会话页的推入 / 退出）：直接切换，pageTransitionMs = 0
- *   2. PiSheet 滑入：不做，sheetSlide = false（直接出现在终点）
- *   3. "已重新连接"等到时淡出的提示：到时直接消失，fadeOut = false（停留时长不变，只去掉淡出）
- *   4. 贴底滚动 / "回到底部"：scrollIntoView / scrollTo 用 behavior "auto"，scrollBehavior = "auto"
- * 不归这里管的：spinner 停转（显示静止半圆）、CSS 转场与淡出由 pi-theme.css 的
- * `@media (prefers-reduced-motion: reduce)` 负责，不需要 JS。
+ * When the OS sets `prefers-reduced-motion: reduce`, useReducedMotion() is true and JS disables four animations
+ * (callers read motionOf(reduced) instead of checking independently):
+ *   1. 240ms page transition (mobile list <-> chat push/pop): instant switch, pageTransitionMs = 0
+ *   2. PiSheet slide-in: skipped, sheetSlide = false (appears directly at end position)
+ *   3. Auto-expiring toast fade-out (e.g. "Reconnected"): vanishes immediately, fadeOut = false (duration unchanged)
+ *   4. Stick-to-bottom / "Jump to bottom": scrollIntoView / scrollTo uses behavior "auto", scrollBehavior = "auto"
+ * Handled in CSS instead (pi-theme.css `@media (prefers-reduced-motion: reduce)`): spinner pause (static semicircle),
+ * CSS transitions and fades.
  *
- * 实现：matchMedia + useSyncExternalStore；没有 window / matchMedia（SSR、Node 单测）时按 false 处理。
- * 旧 Safari（< 14）的 MediaQueryList 没有 addEventListener，退回 addListener。
+ * Implementation: matchMedia + useSyncExternalStore; defaults to false without window/matchMedia (SSR, Node tests).
+ * Falls back to addListener for legacy Safari (< 14) MediaQueryList lacking addEventListener.
  *
  * In-app source (settings v2 `reducedMotion`): useReducedMotion() returns the OR of the
  * OS preference above and the in-app setting, so every consumer of usePiMotion() follows
@@ -27,7 +27,7 @@ import type { SettingsStorage } from "../settings/types.ts"
 
 export const REDUCED_MOTION_QUERY = "(prefers-reduced-motion: reduce)"
 
-/** 正常动效下的页面转场时长（design §4.7） */
+/** Normal-motion page transition duration (design §4.7) */
 export const PAGE_TRANSITION_MS = 240
 
 type MediaQueryListLike = {
@@ -45,7 +45,7 @@ function defaultMatchMedia(): MatchMediaLike | null {
   return (query) => window.matchMedia(query)
 }
 
-/** 当前是否要求减少动效；拿不到 matchMedia 时为 false */
+/** Whether reduced motion is requested; false when matchMedia is unavailable */
 export function readReducedMotion(matchMedia: MatchMediaLike | null = defaultMatchMedia()): boolean {
   if (!matchMedia) return false
   try {
@@ -55,7 +55,7 @@ export function readReducedMotion(matchMedia: MatchMediaLike | null = defaultMat
   }
 }
 
-/** 订阅系统设置变化；返回取消订阅函数 */
+/** Subscribe to OS setting changes; returns unsubscribe function */
 export function subscribeReducedMotion(
   onChange: () => void,
   matchMedia: MatchMediaLike | null = defaultMatchMedia(),
@@ -74,17 +74,17 @@ export function subscribeReducedMotion(
 }
 
 export interface PiMotion {
-  /** 页面转场时长；0 = 直接切换 */
+  /** Page transition duration; 0 = instant switch */
   pageTransitionMs: number
-  /** sheet 是否滑入 */
+  /** Whether sheets slide in */
   sheetSlide: boolean
-  /** 到时消失的提示是否淡出 */
+  /** Whether auto-dismissing notices fade out */
   fadeOut: boolean
-  /** 贴底滚动的 behavior */
+  /** scroll behavior for stick-to-bottom */
   scrollBehavior: "smooth" | "auto"
 }
 
-/** reduced → 四种运动的取值（见文件头） */
+/** reduced -> values for the four motion knobs (see file header) */
 export function motionOf(reduced: boolean): PiMotion {
   return reduced
     ? { pageTransitionMs: 0, sheetSlide: false, fadeOut: false, scrollBehavior: "auto" }
@@ -144,7 +144,7 @@ function subscribeInAppReducedMotion(onChange: () => void): () => void {
 const subscribeInApp = (onChange: () => void) => subscribeInAppReducedMotion(onChange)
 const getInAppSnapshot = () => readInAppReducedMotion()
 
-/** 系统是否要求减少动效；设置变化时组件重新渲染 */
+/** Whether the OS requests reduced motion; re-renders on change */
 export function useReducedMotion(): boolean {
   const system = useSyncExternalStore(subscribe, getSnapshot, getServerSnapshot)
   // OR with the in-app setting (see the file header): either source reduces motion app-wide.
@@ -155,7 +155,7 @@ export function useReducedMotion(): boolean {
 const MOTION_FULL = motionOf(false)
 const MOTION_REDUCED = motionOf(true)
 
-/** 部件直接用这个：当前的四种运动取值（= motionOf(useReducedMotion())，引用稳定） */
+/** Primary hook for components: current motion values (= motionOf(useReducedMotion()), stable ref) */
 export function usePiMotion(): PiMotion {
   return useReducedMotion() ? MOTION_REDUCED : MOTION_FULL
 }

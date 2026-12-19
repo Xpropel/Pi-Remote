@@ -7,6 +7,7 @@ import { LongPressCard } from "./LongPressCard"
 import { MobileTopBar } from "./MobileTopBar"
 import { SwipeRow } from "./SwipeRow"
 import type { PiMobileNavProps } from "./types.ts"
+import { t, tpl } from "../../i18n/index.ts"
 
 function IconPlus() {
   return (
@@ -16,7 +17,7 @@ function IconPlus() {
   )
 }
 
-/** 移动端设备切换器状态与浮层关闭（点触发钮/菜单外或按 Escape 自动收起并归还焦点）。 */
+/** Mobile device switcher state and outside/Escape dismissal (returns focus to trigger). */
 export function useMobileDeviceMenu(
   data: Pick<PiSidebarData, "devices" | "selectedDeviceId" | "deviceMenuOpen" | "online">,
   actions: Pick<PiSidebarActions, "toggleDeviceMenu">,
@@ -66,7 +67,7 @@ export function useMobileDeviceMenu(
   return { wrapRef, triggerRef, activeDevice, online, open, toggle, closeIfOpen }
 }
 
-/** 移动端设备下拉菜单（列表首页与抽屉共用）：设备单选列表 + 分隔线 + 「设备中心… / 添加设备…」主动作行。 */
+/** Mobile device dropdown menu (shared by list home and drawer): device radio list + separator + "Device hub... / Add device..." primary actions. */
 export function MobileDeviceMenu({
   data,
   actions,
@@ -83,7 +84,7 @@ export function MobileDeviceMenu({
   onLeave?: () => void
 }) {
   return (
-    <div className={menuClassName ? `pm-device-menu ${menuClassName}` : "pm-device-menu"} role="menu" aria-label="选择设备">
+    <div className={menuClassName ? `pm-device-menu ${menuClassName}` : "pm-device-menu"} role="menu" aria-label={t("Select device")}>
       {data.devices.map((device) => {
         const rowOnline = Boolean(data.online) && Boolean(device.online)
         return (
@@ -101,7 +102,7 @@ export function MobileDeviceMenu({
           >
             <IconMonitor size={17} />
             <span className="pm-device-name">{device.name}</span>
-            <span className="pm-device-state">{device.statusLabel ?? (rowOnline ? "在线" : "离线")}</span>
+            <span className="pm-device-state">{device.statusLabel ?? (rowOnline ? t("Online") : t("Offline"))}</span>
           </button>
         )
       })}
@@ -118,7 +119,7 @@ export function MobileDeviceMenu({
           }}
         >
           <IconMonitor size={17} />
-          <span className="pm-device-name">设备中心…</span>
+          <span className="pm-device-name">{t("Device Center…")}</span>
         </button>
       ) : null}
       {actions.addDevice ? (
@@ -133,7 +134,7 @@ export function MobileDeviceMenu({
           }}
         >
           <IconPlus />
-          <span className="pm-device-name">添加设备…</span>
+          <span className="pm-device-name">{t("Add device…")}</span>
         </button>
       ) : null}
     </div>
@@ -141,9 +142,9 @@ export function MobileDeviceMenu({
 }
 
 /**
- * P11-MOB-04/05/06/07 列表式首页（默认）：54 顶栏 + 设备切换条 48 + 新会话 46 + 分组/会话行 60 两行
- * + 左滑 148 + 长按卡 + 底部安全段 30。数据/动作全部来自 arch PiSidebarData/Actions。
- * 待答行（有待处理时）在分组上方；归档入口（本机有归档时）在分组下方，点开就地换成归档视图。
+ * P11-MOB-04/05/06/07 list-style home (default): 54 top bar + 48 device switcher + 46 new session + 60 two-line group/session rows
+ * + 148 swipe + long-press card + 30 bottom safe strip. All data/actions come from arch PiSidebarData/Actions.
+ * Pending-reply rows appear above groups; archive entry (when local archives exist) appears below and swaps to archive view inline.
  */
 export function MobileListHome({ mode, data, actions, onOpenSession, onRowMenu, archiveView = false, archivedCount = 0 }: PiMobileNavProps) {
   const [preview, setPreview] = useState<PiSidebarSession | null>(null)
@@ -168,15 +169,15 @@ export function MobileListHome({ mode, data, actions, onOpenSession, onRowMenu, 
             className="pm-device-strip"
             aria-expanded={dev.open}
             aria-haspopup="menu"
-            aria-label={`切换设备：当前 ${dev.activeDevice?.name ?? "本机"}`}
+            aria-label={tpl`Switch device: current ${dev.activeDevice?.name ?? t("Local")}`}
             onClick={() => {
               hapticSelection()
               dev.toggle(!dev.open)
             }}
           >
             <IconMonitor size={18} />
-            <span className="pm-device-name">{dev.activeDevice?.name ?? "本机"}</span>
-            <span className="pm-online-dot" data-online={dev.online ? "" : undefined} aria-label={dev.online ? "在线" : "离线"} />
+            <span className="pm-device-name">{dev.activeDevice?.name ?? t("Local")}</span>
+            <span className="pm-online-dot" data-online={dev.online ? "" : undefined} aria-label={dev.online ? t("Online") : t("Offline")} />
             <IconChevronDown size={15} className="pm-device-chevron" />
           </button>
           {dev.open ? <MobileDeviceMenu data={data} actions={actions} activeDeviceId={dev.activeDevice?.id} onClose={() => dev.toggle(false)} /> : null}
@@ -191,7 +192,7 @@ export function MobileListHome({ mode, data, actions, onOpenSession, onRowMenu, 
           }}
         >
           <IconSend size={16} />
-          {data.newSessionLabel ?? "新会话"}
+          {data.newSessionLabel ?? t("New session")}
         </button>
         <div
           className="pm-home-scroll"
@@ -202,15 +203,13 @@ export function MobileListHome({ mode, data, actions, onOpenSession, onRowMenu, 
         >
           {archiveView ? (
             <div className="pm-section-head">
-              <span className="pm-section-title">已归档</span>
-              <button type="button" className="pm-section-action" onClick={() => actions.openArchiveView?.()}>
-                返回
-              </button>
+              <span className="pm-section-title">{t("Archived")}</span>
+              <button type="button" className="pm-section-action" onClick={() => actions.openArchiveView?.()}>{t("Back")}</button>
             </div>
           ) : inboxCount > 0 && actions.openInbox ? (
-            <button type="button" className="pm-nav-row" aria-label={`待答，${inboxCount} 项待处理`} onClick={() => actions.openInbox?.()}>
+            <button type="button" className="pm-nav-row" aria-label={tpl`Awaiting response, ${inboxCount} items pending`} onClick={() => actions.openInbox?.()}>
               <IconInbox size={17} />
-              <span className="pm-nav-row-label">待答</span>
+              <span className="pm-nav-row-label">{t("Pending")}</span>
               <span className="pm-nav-badge" aria-hidden>
                 {inboxCount > 99 ? "99+" : inboxCount}
               </span>
@@ -223,14 +222,14 @@ export function MobileListHome({ mode, data, actions, onOpenSession, onRowMenu, 
               <p className="pm-empty-hint">{PI_SIDEBAR_COPY.archiveHint}</p>
             </div>
           ) : null}
-          {!archiveView && !data.groups.length ? <p className="pm-home-note">{visibleCount === 0 ? "还没有会话" : "正在载入会话…"}</p> : null}
+          {!archiveView && !data.groups.length ? <p className="pm-home-note">{visibleCount === 0 ? t("No sessions yet") : t("Loading sessions…")}</p> : null}
           {groups.map((group) => (
             <ListGroup key={group.id} group={group} actions={actions} onOpen={onOpenSession} onLongPress={setPreview} />
           ))}
           {!archiveView && archivedCount > 0 && actions.openArchiveView ? (
             <button type="button" className="pm-nav-row pm-nav-row-quiet" title={PI_SIDEBAR_COPY.archiveTitle} onClick={() => actions.openArchiveView?.()}>
               <IconArchive size={17} />
-              <span className="pm-nav-row-label">归档</span>
+              <span className="pm-nav-row-label">{t("Archive")}</span>
               <span className="pm-nav-row-meta">{archivedCount}</span>
               <IconChevronRight size={15} className="pm-nav-row-chevron" />
             </button>
@@ -293,18 +292,15 @@ function ListGroup({
         : null}
       {/* D-3: rows past the per-group cap need a visible way in on mobile too. */}
       {!collapsed && actions.toggleExpanded && group.more != null && group.more > 0 ? (
-        <button type="button" className="pm-group-more" onClick={() => actions.toggleExpanded?.(group.id)}>
-          更多 {group.more}
+        <button type="button" className="pm-group-more" onClick={() => actions.toggleExpanded?.(group.id)}>{t("More ")}{group.more}
         </button>
       ) : null}
       {!collapsed && actions.toggleExpanded && group.expanded ? (
-        <button type="button" className="pm-group-more" onClick={() => actions.toggleExpanded?.(group.id)}>
-          收起
-        </button>
+        <button type="button" className="pm-group-more" onClick={() => actions.toggleExpanded?.(group.id)}>{t("Collapse")}</button>
       ) : null}
     </section>
   )
 }
 
-/** spec 7.1 建议名别名 */
+/** Alias recommended by spec 7.1. */
 export const ListHome = MobileListHome

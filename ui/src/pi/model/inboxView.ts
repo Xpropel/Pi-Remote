@@ -8,13 +8,14 @@
  * (they need no payload). Ask / select / input entries jump into their
  * room, where the live dialog card carries the payload.
  *
- * 桌面 InboxContainer 与手机 MobileInboxPage 的数据规则只有这一份（inboxViewOf / openInboxEntry）；
- * 两个外壳只管版式、图标和「正在答」的状态。
+ * Desktop InboxContainer and phone MobileInboxPage share this single rule set (inboxViewOf / openInboxEntry);
+ * the two shells only handle layout, icons, and in-flight answering state.
  */
 import { attentionRoomTitle } from "../../relay/attention.ts"
 import type { Device, ListedSession, RoomInfo } from "../../relay/devices.ts"
 import { inboxDialogIdOf, type InboxEntry } from "../../relay/inbox.ts"
 import { relativeTimeLabel, sidebarWorkspaceLabel } from "../sidebar/model.ts"
+import { t, tpl } from "../../i18n/index.ts"
 
 export type InboxViewGroup = { kind: InboxEntry["kind"]; label: string; entries: InboxEntry[] }
 
@@ -39,13 +40,13 @@ export function inboxEntryTitleOf(
   if (room) return attentionRoomTitle(room)
   const device = entry.deviceId ? devicesById.get(entry.deviceId) : undefined
   if (device?.name) return device.name
-  return "会话"
+  return t("Sessions")
 }
 
 const GROUP_LABELS: { kind: InboxEntry["kind"]; label: string }[] = [
-  { kind: "waiting", label: "等你回答" },
-  { kind: "error", label: "出错了" },
-  { kind: "done", label: "已完成未读" },
+  { kind: "waiting", label: t("Waiting for your response") },
+  { kind: "error", label: t("Something went wrong") },
+  { kind: "done", label: t("Completed, unread") },
 ]
 
 /** Non-empty groups in display order: waiting, error, done-unread. */
@@ -55,21 +56,21 @@ export function inboxGroupsOf(entries: readonly InboxEntry[]): InboxViewGroup[] 
 
 /** One-line status text for a ledger row (same wording as the Cursor inbox). */
 export function inboxDetailOf(entry: InboxEntry): string {
-  if (entry.kind === "error") return entry.subkind === "schedule" ? entry.title || "定时消息发送失败" : "回合出错了，还没看"
-  if (entry.kind === "done") return "回合已完成，还没看"
-  if (entry.subkind === "ask") return entry.title || "等你回答"
-  if (entry.subkind === "prompt") return entry.title || "有弹窗等你回答"
-  if (entry.title) return `等你回答：${entry.title}`
+  if (entry.kind === "error") return entry.subkind === "schedule" ? entry.title || t("Scheduled message failed to send") : t("Turn errored, not yet viewed")
+  if (entry.kind === "done") return t("Turn completed, not yet viewed")
+  if (entry.subkind === "ask") return entry.title || t("Waiting for your response")
+  if (entry.subkind === "prompt") return entry.title || t("A popup is waiting for your response")
+  if (entry.title) return tpl`Waiting for your response: ${entry.title}`
   switch (entry.dialogKind) {
     case "confirm":
-      return "等你确认"
+      return t("Waiting for your confirmation")
     case "select":
-      return "等你选择"
+      return t("Waiting for your selection")
     case "input":
     case "editor":
-      return "等你输入"
+      return t("Waiting for your input")
     default:
-      return "有弹窗等你回答"
+      return t("A popup is waiting for your response")
   }
 }
 
@@ -80,28 +81,28 @@ export function inboxConfirmAnswerOf(entry: InboxEntry): { dialogId: string; all
   if (entry.kind !== "waiting" || entry.subkind !== "dialog" || entry.dialogKind !== "confirm" || entry.answerable !== true) return null
   const dialogId = inboxDialogIdOf(entry)
   if (!dialogId) return null
-  return { dialogId, allowLabel: "允许", denyLabel: "拒绝" }
+  return { dialogId, allowLabel: t("Allow"), denyLabel: t("Deny") }
 }
 
 export type InboxViewRow = {
   entry: InboxEntry
   key: string
   title: string
-  /** 工作区名 · 状态行（未命名会话的标题常常一样，带上工作区名才分得清）；取不到目录只写状态行 */
+  /** Workspace name · status line (untitled sessions often share titles; workspace disambiguates), or status line alone if cwd missing */
   detail: string
   timeLabel: string
-  /** 只有 confirm 类且可答的等待才有：原地允许 / 拒绝 */
+  /** Only for answerable confirm-kind waiting entries: in-place allow / deny */
   confirm: { dialogId: string; allowLabel: string; denyLabel: string } | null
-  /** 出错 / 已完成未读可清除；等你回答的不给（relay 账本也会拒，防假清零） */
+  /** Error / done-unread can be dismissed; waiting entries cannot (relay ledger rejects them too, preventing fake zeroing) */
   dismissible: boolean
 }
 export type InboxViewSection = { kind: InboxEntry["kind"]; label: string; rows: InboxViewRow[] }
 
-/** 待答整页的数据：非空组按 等你回答 / 出错了 / 已完成未读 排，每行标题、状态行、时间与可用动作都在这里定。 */
+/** View data for the inbox page: non-empty groups ordered waiting / error / done-unread, with title, status line, time, and actions computed here. */
 export function inboxViewOf(input: {
   entries: readonly InboxEntry[]
   rooms: readonly RoomInfo[]
-  /** 侧栏合并后的会话清单（sidebarSessionsOf），标题与侧栏同一条链 */
+  /** Merged sidebar session list (sidebarSessionsOf), keeping titles on the same chain as the sidebar */
   sessions: readonly ListedSession[]
   devices: readonly Device[]
   now: number
@@ -128,7 +129,7 @@ export function inboxViewOf(input: {
   }))
 }
 
-/** 点行进会话要动的 relay 切换面（结构类型，模型不依赖 useRelay） */
+/** Minimal relay switching surface needed to open a session from a row (structural type so model doesn't depend on useRelay) */
 export type InboxOpenTarget = {
   selectedDeviceId: string | null
   roomId: string
@@ -136,7 +137,7 @@ export type InboxOpenTarget = {
   selectRoom: (roomId: string) => void
 }
 
-/** 点行：别的设备上的先切设备，再切房间；回会话视图由宿主接着做（桌面 / 手机各自的导航）。 */
+/** Row click: switch device first if on another device, then switch room; host handles navigating back to session view. */
 export function openInboxEntry(relay: InboxOpenTarget, entry: InboxEntry): void {
   if (entry.deviceId && entry.deviceId !== relay.selectedDeviceId) relay.selectDevice(entry.deviceId)
   if (entry.roomId !== relay.roomId) relay.selectRoom(entry.roomId)

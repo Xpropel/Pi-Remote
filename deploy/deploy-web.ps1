@@ -1,59 +1,59 @@
-﻿# deploy-web.ps1 —— 构建前端并部署到服务器（由中继同口托管）
-# 用法： powershell -ExecutionPolicy Bypass -File deploy\deploy-web.ps1 [-Server root@<你的服务器IP>] [-ViewerBase http://<你的服务器IP>:7002]
-# 只替换 web/（首次把旧站挪到 web-legacy-backup）。不删除 data/accounts 与 data/rooms，不写 token。
-# 部署前把当前 web/ 快照到 web.prev/：解压、权限或验证任一步失败会自动还原并退出非零；成功也保留 web.prev/ 供手动回滚。
-# 服务器上执行的脚本与 deploy-web.sh 的 SNAPSHOT/RESTORE/PERMS/WEB body 逐字相同（test/deploy-scripts.test.js 校验）。
-# -Server 仍是占位符时，在构建和任何连接之前停止。
-# -ViewerBase 仍是占位符时，改用 http://<Server 主机>:7002，不会去连占位主机。
-param([string]$Server = "root@<你的服务器IP>", [string]$ViewerBase = "http://<你的服务器IP>:7002")
+﻿# deploy-web.ps1 -- build the frontend and deploy it to the server (served on the same port as the relay)
+# Usage: powershell -ExecutionPolicy Bypass -File deploy\deploy-web.ps1 [-Server root@<your-server-ip>] [-ViewerBase http://<your-server-ip>:7002]
+# Replaces only web/ (moves the initial legacy site to web-legacy-backup). Never deletes data/accounts or data/rooms, never writes tokens.
+# Snapshots the current web/ to web.prev/ before deploying: any failure in extract, perms, or verify restores automatically and exits non-zero; web.prev/ is also kept on success for manual rollback.
+# Remote scripts executed on the server are byte-for-byte identical to the SNAPSHOT/RESTORE/PERMS/WEB bodies in deploy-web.sh (verified by test/deploy-scripts.test.js).
+# Stops before building or connecting if -Server is still a placeholder.
+# If -ViewerBase is still a placeholder, uses http://<Server host>:7002 instead of connecting to the placeholder host.
+param([string]$Server = "root@<your-server-ip>", [string]$ViewerBase = "http://<your-server-ip>:7002")
 $ErrorActionPreference = "Stop"
 $sshTarget = $Server
 $root = Split-Path -Parent $PSScriptRoot
 
-if ([string]::IsNullOrWhiteSpace($sshTarget) -or $sshTarget -notmatch '^[^@\s]+@[^@\s]+$' -or $sshTarget -match '[<>]' -or $sshTarget -match '你的服务器IP') {
-  throw "请把 -Server 换成实际的 root@主机。占位默认值不会发起连接，也不含 token。"
+if ([string]::IsNullOrWhiteSpace($sshTarget) -or $sshTarget -notmatch '^[^@\s]+@[^@\s]+$' -or $sshTarget -match '[<>]' -or $sshTarget -match 'your-server-ip') {
+  throw "Replace -Server with a real user@host. The placeholder default never initiates a connection and contains no token."
 }
-if ([string]::IsNullOrWhiteSpace($ViewerBase) -or $ViewerBase -match '[<>]' -or $ViewerBase -match '你的服务器IP') {
+if ([string]::IsNullOrWhiteSpace($ViewerBase) -or $ViewerBase -match '[<>]' -or $ViewerBase -match 'your-server-ip') {
   $viewerHost = $sshTarget -replace '^.*@', ''
   $ViewerBase = "http://${viewerHost}:7002"
 }
 if ($ViewerBase -notmatch '^https?://\S+$' -or $ViewerBase -match 'token=') {
-  throw "-ViewerBase 应为 http://主机:7002。不要把 token 放进参数。"
+  throw "-ViewerBase must be http://host:7002. Do not put a token in the argument."
 }
 $ViewerBase = $ViewerBase -replace '/$', ''
 
 Set-Location $root
 
-Write-Host "==> 1/4 构建前端 (ui -> web)" -ForegroundColor Cyan
+Write-Host "==> 1/4 Building frontend (ui -> web)" -ForegroundColor Cyan
 Push-Location ui
 try {
   & cmd /c "npm run build"
-  if ($LASTEXITCODE -ne 0) { throw "前端构建失败" }
+  if ($LASTEXITCODE -ne 0) { throw "Frontend build failed" }
 } finally {
-  # 构建抛错也要把目录弹回去，否则后面的相对路径全歪
+  # Always pop directory even if the build throws, otherwise later relative paths break.
   Pop-Location
 }
-# 冒烟验证页随站点一起部署：它要读 relay 的响应状态，只能同源打开（file:// 下浏览器拦截跨源读取）
+# Deploy the smoke-test verification page alongside the site: it reads relay responses and must be served same-origin (file:// blocks cross-origin reads).
 Copy-Item (Join-Path $PSScriptRoot "verify.html") (Join-Path $root "web\verify.html") -Force
 
 foreach ($rel in @("web\index.html", "web\favicon.svg", "web\verify.html")) {
   $built = Join-Path $root $rel
-  if (-not (Test-Path -LiteralPath $built)) { throw "构建结果缺少 $rel。已停止，不会上传。" }
+  if (-not (Test-Path -LiteralPath $built)) { throw "Build output missing $rel. Stopped without uploading." }
 }
 
-Write-Host "==> 2/4 打包 web/" -ForegroundColor Cyan
+Write-Host "==> 2/4 Packing web/" -ForegroundColor Cyan
 $tar = Join-Path $env:TEMP "pi-web-dist.tar"
 if (Test-Path $tar) { Remove-Item $tar -Force }
 & tar -cf $tar -C web .
-if ($LASTEXITCODE -ne 0) { throw "打包 web 失败" }
-if (-not (Test-Path -LiteralPath $tar) -or (Get-Item -LiteralPath $tar).Length -lt 1) { throw "打包结果是空的。已停止，不会上传。" }
+if ($LASTEXITCODE -ne 0) { throw "Packing web failed" }
+if (-not (Test-Path -LiteralPath $tar) -or (Get-Item -LiteralPath $tar).Length -lt 1) { throw "Archive is empty. Stopped without uploading." }
 
-Write-Host "==> 3/4 上传、快照旧版、解压（失败自动还原）" -ForegroundColor Cyan
+Write-Host "==> 3/4 Uploading, snapshotting previous version, extracting (auto-restores on failure)" -ForegroundColor Cyan
 scp -o StrictHostKeyChecking=yes -o UserKnownHostsFile="$PSScriptRoot\known_hosts" $tar "${sshTarget}:/tmp/pi-web-dist.tar"
-if ($LASTEXITCODE -ne 0) { throw "上传失败" }
+if ($LASTEXITCODE -ne 0) { throw "Upload failed" }
 
-# 以下四个远端脚本与 deploy-web.sh 的 SNAPSHOT/RESTORE/PERMS/WEB body 逐字相同，改一边必须同步另一边。
-# 先整份留一份当前 web/：解压、权限、验证任一步失败都能退回去；成功也保留，供手动回滚
+# The four remote scripts below are byte-for-byte identical to SNAPSHOT/RESTORE/PERMS/WEB in deploy-web.sh; keep both sides in sync.
+# Snapshot the full current web/ first so any extract/perms/verify failure can roll back; keep it on success for manual rollback.
 $snapshotBody = @'
 set -eu
 app=${PI_REMOTE_APP_DIR:-/opt/pi-remote/app}
@@ -68,7 +68,7 @@ else
 fi
 '@
 
-# 失败还原：优先 web.prev；首次部署或 WEB_BODY 中途失败时退回它留下的 web.old
+# Restore on failure: prefer web.prev; fall back to web.old on first deploy or mid-swap failure.
 $restoreBody = @'
 set -eu
 app=${PI_REMOTE_APP_DIR:-/opt/pi-remote/app}
@@ -89,7 +89,7 @@ rm -rf web.next
 echo "OK web_restored"
 '@
 
-# 权限归一化：目录 755、文件 644（a+rX 给目录执行位），懒加载 chunk 也在 web/assets 下逐项确认 other 可读
+# Normalize permissions: dirs 755, files 644 (a+rX adds exec bit on dirs); verify lazy chunks under web/assets are world-readable.
 $permsBody = @'
 set -eu
 app=${PI_REMOTE_APP_DIR:-/opt/pi-remote/app}
@@ -97,7 +97,7 @@ cd "$app"
 if [ -L web ]; then echo "FAIL web_symlink"; exit 1; fi
 chown -R root:root web || { echo "FAIL perms_web_owner"; exit 1; }
 chmod -R a+rX,go-w web || { echo "FAIL perms_web_mode"; exit 1; }
-# web/assets 下的懒加载 chunk 与入口文件一样必须 other 可读，目录必须可进入
+# Lazy chunks under web/assets must be world-readable like entry assets, and all directories must be traversable.
 bad=$(find web -type f -not -perm -004 -print)
 if [ -n "$bad" ]; then
   echo "FAIL perms_web_unreadable"
@@ -113,25 +113,25 @@ fi
 echo "OK web_perms"
 '@
 
-# 服务器上执行的脚本：与 deploy-web.sh 里的 WEB_BODY 逐字相同，改一边必须同步另一边
+# Remote script executed on the server: byte-for-byte identical to WEB_BODY in deploy-web.sh; keep both sides in sync.
 $webBody = @'
 set -eu
 cd /opt/pi-remote/app
 if [ -L web ] || [ -L web-legacy-backup ] || [ -L data ] || [ -L data/accounts ] || [ -L data/rooms ]; then echo "FAIL web_symlink refusing to follow a symlink into web or data; nothing deleted"; exit 1; fi
 mkdir -p data/accounts
 if [ -d web ] && [ ! -d web-legacy-backup ]; then mv web web-legacy-backup; fi
-# 先解到 web.next 再整体换目录：部署过程中访问不会拿到新旧混合的文件，旧资源也不会越积越多
+# Extract into web.next and swap atomically so visitors never see mixed versions and stale assets do not pile up.
 rm -rf web.next
 mkdir -p web.next
 tar -xf /tmp/pi-web-dist.tar -C web.next
 rm -f /tmp/pi-web-dist.tar
-# 已打开的旧页面还会按旧 index 懒加载带 hash 的 chunk：把上一版 7 天内的 assets 带过来（不覆盖新文件）。
-# cp -p 保留原 mtime，带过来的旧文件 7 天后自然不再续命，不会无限累积。
+# Already-open pages may still lazy-load hashed chunks from the previous index: carry over assets modified within the last 7 days (never overwriting new files).
+# cp -p preserves original mtime so carried files naturally age out after 7 days instead of accumulating forever.
 if [ -d web/assets ]; then mkdir -p web.next/assets; find web/assets -maxdepth 1 -type f -mtime -7 -exec sh -c 'for f do b=$(basename "$f"); [ -e "web.next/assets/$b" ] || cp -p "$f" "web.next/assets/$b"; done' sh {} +; fi
 if [ -d web ]; then rm -rf web.old; mv web web.old; fi
 mv web.next web
 rm -rf web.old
-# 与 relay 一致：代码归 root，服务用户只读；别把 app 整棵树给 pi-remote
+# Match relay: code is owned by root and read-only to the service user; do not chown the whole app tree to pi-remote.
 chown -R root:root web
 echo "web files ready"
 '@
@@ -143,7 +143,7 @@ function Invoke-WebRemote([string]$Body) {
   $utf8 = New-Object System.Text.UTF8Encoding $false
   [System.IO.File]::WriteAllText($sh, $normalized, $utf8)
   & scp -o StrictHostKeyChecking=yes -o UserKnownHostsFile="$PSScriptRoot\known_hosts" $sh "${sshTarget}:/tmp/pi-deploy-web.sh" | Out-Null
-  if ($LASTEXITCODE -ne 0) { throw "上传部署脚本失败" }
+  if ($LASTEXITCODE -ne 0) { throw "Failed to upload deploy script" }
   $output = & ssh -o StrictHostKeyChecking=yes -o UserKnownHostsFile="$PSScriptRoot\known_hosts" $sshTarget "bash /tmp/pi-deploy-web.sh"
   [pscustomobject]@{ Exit = $LASTEXITCODE; Output = @($output) }
 }
@@ -161,46 +161,46 @@ function Restore-Web {
   $restoreResult = Invoke-WebRemote $restoreBody
   Write-WebOutput $restoreResult
   if ($restoreResult.Exit -ne 0) {
-    Write-Host "  自动还原失败（没有 web.prev/、也没有 web.old/，或恢复命令失败）。" -ForegroundColor Red
-    Write-Host "  立即 ssh $sshTarget 检查 /opt/pi-remote/app/web*，必要时从 web-legacy-backup/ 恢复旧站。" -ForegroundColor Red
+    Write-Host "  Automatic restore failed (no web.prev/ or web.old/, or restore command failed)." -ForegroundColor Red
+    Write-Host "  SSH into $sshTarget immediately and inspect /opt/pi-remote/app/web*; restore from web-legacy-backup/ if needed." -ForegroundColor Red
     return $false
   }
-  Write-Host "  已自动还原上一版 web/" -ForegroundColor Green
-  # 旧版可能是权限修复前部署的：还原后再补一次可读权限
+  Write-Host "  Automatically restored previous web/" -ForegroundColor Green
+  # The previous version may have been deployed before the perms fix: re-apply readable permissions after restoring.
   $permsResult = Invoke-WebRemote $permsBody
   Write-WebOutput $permsResult
   if ($permsResult.Exit -ne 0) {
-    Write-Host "  警告：还原后权限归一化失败，请手动检查服务器上的 web/" -ForegroundColor Red
+    Write-Host "  Warning: permission normalization failed after restore; inspect web/ on the server manually." -ForegroundColor Red
   }
   return $true
 }
 
 $snapshotResult = Invoke-WebRemote $snapshotBody
 Write-WebOutput $snapshotResult
-if ($snapshotResult.Exit -ne 0) { throw "旧版快照失败；web/ 未改动，已停止" }
+if ($snapshotResult.Exit -ne 0) { throw "Snapshot of previous version failed; web/ untouched, stopped." }
 
 $webResult = Invoke-WebRemote $webBody
 Write-WebOutput $webResult
 if ($webResult.Exit -ne 0) {
-  Write-Host "服务器端解压/切换失败" -ForegroundColor Red
+  Write-Host "Remote extract/swap failed" -ForegroundColor Red
   Restore-Web | Out-Null
-  throw "部署失败：已尝试还原上一版（看上面的输出）"
+  throw "Deploy failed: attempted to restore previous version (see output above)"
 }
 $permsResult = Invoke-WebRemote $permsBody
 Write-WebOutput $permsResult
 if ($permsResult.Exit -ne 0) {
-  Write-Host "web/ 权限归一化失败" -ForegroundColor Red
+  Write-Host "web/ permission normalization failed" -ForegroundColor Red
   Restore-Web | Out-Null
-  throw "部署失败：已尝试还原上一版（看上面的输出）"
+  throw "Deploy failed: attempted to restore previous version (see output above)"
 }
-Write-Host "  权限已归一化：目录可进入、文件（含懒加载 chunk）对服务用户可读" -ForegroundColor Green
+Write-Host "  Permissions normalized: directories traversable, files (including lazy chunks) readable by service user" -ForegroundColor Green
 
-Write-Host "==> 4/4 验证" -ForegroundColor Cyan
-# 主 JS/CSS 名带内容 hash：从刚构建的 index.html 里取，确认服务器上真是这一版
+Write-Host "==> 4/4 Verifying" -ForegroundColor Cyan
+# Main JS/CSS filenames are content-hashed: pull them from the freshly built index.html to verify the new version is live.
 $index = Get-Content (Join-Path $root "web\index.html") -Raw
 $paths = @("/", "/favicon.svg", "/verify.html")
 foreach ($m in [regex]::Matches($index, '(?:src|href)="(/assets/index-[^"]+\.(?:js|css))"')) { $paths += $m.Groups[1].Value }
-# 再抽一个非入口的懒加载 chunk：确认带 hash 的按需资源也能被服务用户读到
+# Also sample one non-entry lazy chunk to verify hashed on-demand assets are readable by the service user.
 $lazy = ""
 $assetsDir = Join-Path $root "web\assets"
 if (Test-Path -LiteralPath $assetsDir -PathType Container) {
@@ -211,10 +211,10 @@ if (Test-Path -LiteralPath $assetsDir -PathType Container) {
   }
 }
 $failed = 0
-if ($paths.Count -lt 5) { $failed++; Write-Host "  web\index.html 里没找到主 JS/CSS（构建产物不完整？）" -ForegroundColor Red }
+if ($paths.Count -lt 5) { $failed++; Write-Host "  Main JS/CSS not found in web\index.html (incomplete build output?)" -ForegroundColor Red }
 foreach ($p in $paths) {
   $code = 0
-  # 与 .sh 的 --retry 2 对齐：瞬时失败重试两次，仍失败才算这个地址不通过
+  # Match curl --retry 2 in deploy-web.sh: retry transient failures twice before marking the URL failed.
   for ($attempt = 0; $attempt -lt 3; $attempt++) {
     try {
       $r = Invoke-WebRequest -UseBasicParsing -TimeoutSec 15 -Uri ($ViewerBase + $p)
@@ -228,18 +228,18 @@ foreach ($p in $paths) {
     Write-Host "  $p -> $code" -ForegroundColor Green
   } else {
     $failed++
-    $codeText = if ($code -gt 0) { "$code" } else { "无响应" }
+    $codeText = if ($code -gt 0) { "$code" } else { "no response" }
     Write-Host "  $p -> $codeText" -ForegroundColor Red
   }
 }
 if ($failed -ne 0) {
-  Write-Host "$failed 个地址验证失败：开始自动还原上一版" -ForegroundColor Red
+  Write-Host "$failed URL(s) failed verification: starting automatic restore of previous version" -ForegroundColor Red
   Restore-Web | Out-Null
-  throw "$failed 个地址验证失败；已尝试还原上一版（看上面的输出）"
+  throw "$failed URL(s) failed verification; attempted to restore previous version (see output above)"
 }
 Write-Host ""
-Write-Host "DONE. 打开 $ViewerBase/" -ForegroundColor Green
-Write-Host "冒烟验证页：$ViewerBase/verify.html"
-Write-Host "上一版保留在服务器 /opt/pi-remote/app/web.prev/；需要手动回滚时："
+Write-Host "DONE. Open $ViewerBase/" -ForegroundColor Green
+Write-Host "Smoke verification page: $ViewerBase/verify.html"
+Write-Host "Previous version is kept on the server at /opt/pi-remote/app/web.prev/; to roll back manually:"
 Write-Host "  ssh $sshTarget 'cd /opt/pi-remote/app && rm -rf web.failed && mv web web.failed && mv web.prev web && systemctl restart pi-remote.service'"
-Write-Host "viewer token 在服务器 /etc/pi-remote.env。不要写进仓库、参数或这条命令的输出。"
+Write-Host "The viewer token lives in /etc/pi-remote.env on the server. Do not put it in the repo, arguments, or output of this command."

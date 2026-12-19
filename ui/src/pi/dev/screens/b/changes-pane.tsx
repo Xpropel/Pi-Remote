@@ -11,17 +11,17 @@ import { PiRoot } from "@/components/pi/shared"
 export const piScreen: PiScreenMeta = {
   id: "changes-pane",
   area: "b",
-  title: "改动视图",
+  title: "Changes pane",
   themes: ["light", "dark"],
   states: [
-    "没有改动（「这个会话还没有编辑文件」）",
-    "加载中",
-    "同一文件多次编辑（按先后列出「第 2 次编辑」）",
-    "write 新文件展开（全绿 + New）",
-    "编辑失败（行尾红字「未生效」）",
+    "No changes ('No files edited in this session yet')",
+    "Loading",
+    "Multiple edits to same file (listed chronologically with 'Edit #2')",
+    "New file from write expanded (all green + New)",
+    "Failed edit (trailing red 'Not applied')",
   ],
   notes:
-    "G7（新增）D14 B05。r-s1 的会话改动（由 edit / write 记录汇总，不是 git 状态）：3 个文件 +32 −9，第一个文件展开为单列 unified diff + 「N 行未改动」折叠条（行数由 hunk 头算）。行号一列（kit UnifiedDiff 与 Cursor #15 都是一列：增 / 上下文行写新号，删行写旧号）；设计写的「双行号」记 kit 请求。没有勾选、撤销、Commit & Push（§8）。手机 diff 软换行（推断）。",
+    "G7 (new) D14 B05. Session changes for r-s1 (aggregated from edit / write records, not git status): 3 files +32 -9, first file expanded as single-column unified diff + 'N unchanged lines' fold bar (count computed from hunk header). Single line-number column (kit UnifiedDiff and Cursor #15 both use one column: new line for add/context, old line for remove); dual line numbers requested on kit. No checkboxes, revert, or Commit & Push (§8). Phone diff soft-wraps (inferred).",
 }
 
 export default function Screen({ viewport, theme }: PiScreenProps) {

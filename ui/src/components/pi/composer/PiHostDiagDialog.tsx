@@ -6,15 +6,16 @@ import { hostDiagSectionsOf, type HostDiagViewState } from "@/pi/model/hostDiag"
 import { PiDialogNote, PiDialogStatus, PiKVRows, PiTextBlock } from "./PiDialogParts"
 import type { PiFamilyDialogProps } from "./PiRegenerateDialog"
 import { C_SECONDARY, type CVariant } from "./styles"
+import { t, tpl } from "../../../i18n/index.ts"
 
 export interface PiHostDiagDialogProps extends PiFamilyDialogProps {
-  /** 弹窗的状态（model/hostDiag.ts 的 hostDiagViewOf）：设备离线 / 加载中 / 不支持 / 出错 / 就绪 */
+  /** Dialog state (`hostDiagViewOf` in model/hostDiag.ts): offline / loading / unsupported / error / ready. */
   view: HostDiagViewState
-  /** 出错时的"重试" */
+  /** "Retry" action on error. */
   onRetry?: () => void
-  /** 底部"刷新"（重新发 get_host_diag） */
+  /** Footer "Refresh" (re-sends `get_host_diag`). */
   onRefresh?: () => void
-  /** 底部"复制诊断"（只拼白名单字段，model/hostDiag.ts 的 formatHostDiag） */
+  /** Footer "Copy diagnostics" (allowlisted fields only via `formatHostDiag` in model/hostDiag.ts). */
   onCopy?: () => void
 }
 
@@ -29,7 +30,7 @@ function Section({ variant, title, children }: { variant: CVariant; title: strin
   )
 }
 
-/** 就绪：版本 / Attach / 最近错误 / 日志尾部四组（分组和写法照旧界面 HostDiagView；缺的字段写"未提供"） */
+/** Ready: four sections (Versions / Attach / Recent errors / Log tail), matching legacy HostDiagView; missing fields show "Not provided". */
 function DiagBody({ variant, view }: { variant: CVariant; view: Extract<HostDiagViewState, { kind: "ready" }> }) {
   const phone = variant === "phone"
   const s = hostDiagSectionsOf(view.diag)
@@ -41,13 +42,13 @@ function DiagBody({ variant, view }: { variant: CVariant; view: Extract<HostDiag
           {view.note}
         </p>
       )}
-      <Section variant={variant} title="版本">
+      <Section variant={variant} title={t("Version")}>
         <PiKVRows variant={variant} rows={s.version} />
       </Section>
       <Section variant={variant} title="Attach">
         <PiKVRows variant={variant} rows={s.attach} />
       </Section>
-      <Section variant={variant} title={`最近错误（${s.errors.length}）`}>
+      <Section variant={variant} title={tpl`Recent errors (${s.errors.length})`}>
         {s.errors.length ? (
           <ul data-slot="pi-host-diag-errors" className="m-0 flex list-none flex-col p-0">
             {s.errors.map((e) => (
@@ -65,21 +66,21 @@ function DiagBody({ variant, view }: { variant: CVariant; view: Extract<HostDiag
             ))}
           </ul>
         ) : (
-          <PiDialogNote variant={variant}>暂无错误</PiDialogNote>
+          <PiDialogNote variant={variant}>{t("No errors")}</PiDialogNote>
         )}
       </Section>
-      <Section variant={variant} title="日志尾部">
-        <PiTextBlock variant={variant} text={s.logTail} label="日志尾部" maxHeight={phone ? 320 : 200} />
+      <Section variant={variant} title={t("Log tail")}>
+        <PiTextBlock variant={variant} text={s.logTail} label={t("Log tail")} maxHeight={phone ? 320 : 200} />
       </Section>
     </div>
   )
 }
 
 /**
- * 主机诊断（design B07「主机诊断进 设置 › 设备 › 某台 › 诊断」；PLAN §7.3 settings / 弹窗家族行，P5 第 2 轮）。
- * 内容和口径照旧界面 conversation/HostDiagView.tsx（纯函数在 pi/model/hostDiag.ts）：get_host_diag 的白名单字段分四组，
- * 日志尾部等宽可滚动、可选中；复制诊断只拼白名单字段。没有数据的情况分开写：设备离线 / 加载中 / 不支持（旧扩展）/ 出错（红字 + 重试），不编字段（§1.9）。
- * 桌面 PiDialog 560（标题下灰字 = 设备名）；手机全高 sheet。版式推断（replica 没有这一屏）：键值行、等宽块、按钮行都是弹窗家族的小件（PiDialogParts）。
+ * Host diagnostics (design B07 "Settings > Devices > device > Diagnostics"; PLAN §7.3 settings / dialog family, P5 round 2).
+ * Content matches legacy conversation/HostDiagView.tsx (pure helpers in pi/model/hostDiag.ts): allowlisted `get_host_diag` fields in four groups,
+ * scrollable selectable monospace log tail; copy includes allowlisted fields only. Non-data states are shown distinctly: offline / loading / unsupported (old extension) / error (red + retry), never inventing fields (§1.9).
+ * Desktop PiDialog 560 (gray subtitle = device name); phone full-height sheet. Layout inferred from PiDialogParts.
  */
 export function PiHostDiagDialog({ viewport, open, onOpenChange, static: staticProp, returnFocus, subtitle, view, onRetry, onRefresh, onCopy }: PiHostDiagDialogProps) {
   const isStatic = usePiStatic(staticProp)
@@ -88,20 +89,14 @@ export function PiHostDiagDialog({ viewport, open, onOpenChange, static: staticP
   const busy = view.kind === "loading" || (view.kind === "ready" && view.refreshing)
   const footer = (
     <>
-      <PiButton kind="outline" variant={v} className={cn(phone && "flex-1")} disabled={view.kind !== "ready" || busy} onClick={isStatic ? undefined : onCopy}>
-        复制诊断
-      </PiButton>
-      <PiButton kind="outline" variant={v} className={cn(phone && "flex-1")} disabled={view.kind === "offline" || busy} onClick={isStatic ? undefined : onRefresh}>
-        刷新
-      </PiButton>
-      <PiButton variant={v} className={cn(phone && "flex-1")} onClick={isStatic ? undefined : () => onOpenChange?.(false)}>
-        完成
-      </PiButton>
+      <PiButton kind="outline" variant={v} className={cn(phone && "flex-1")} disabled={view.kind !== "ready" || busy} onClick={isStatic ? undefined : onCopy}>{t("Copy diagnostics")}</PiButton>
+      <PiButton kind="outline" variant={v} className={cn(phone && "flex-1")} disabled={view.kind === "offline" || busy} onClick={isStatic ? undefined : onRefresh}>{t("Refresh")}</PiButton>
+      <PiButton variant={v} className={cn(phone && "flex-1")} onClick={isStatic ? undefined : () => onOpenChange?.(false)}>{t("Done")}</PiButton>
     </>
   )
   return (
     <PiDialog
-      title="主机诊断"
+      title={t("Host diagnostics")}
       subtitle={subtitle ?? undefined}
       viewport={viewport}
       width={560}
@@ -119,7 +114,7 @@ export function PiHostDiagDialog({ viewport, open, onOpenChange, static: staticP
         ) : view.kind === "error" ? (
           <PiDialogStatus variant={v} phase="error" error={view.text} onRetry={onRetry} />
         ) : (
-          // 设备离线、不支持：灰字一句原因（不是出错，不给重试）
+          // Offline or unsupported: one-line gray reason (not an error, no retry button).
           <PiDialogStatus variant={v} phase="ready" empty={view.text} />
         )}
       </div>

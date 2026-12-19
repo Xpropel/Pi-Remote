@@ -16,52 +16,52 @@ import {
 import { GhostIconButton } from "@/components/kit/controls/GhostIconButton"
 
 /**
- * main：标题 + 来源图标 + 右端 … 与分屏（#1 #3 #5 #6 #7 #9 #12 #15 #21 #28）；
- * empty：无标题，右端 IDE ↗ + … + 分屏（#2）；
- * chat-pane：侧栏收起时左窗格顶栏，红黄绿 + 侧栏开关（可带蓝角标）+ 搜索 + 标题 + 右端 + 与 …（#4 #14 #25 #26 #27）；
- * minimal：只有右端分屏（#29 Marketplace）。
+ * main: title + source icon + trailing ... and split (#1 #3 #5 #6 #7 #9 #12 #15 #21 #28);
+ * empty: no title, trailing IDE ↗ + ... + split (#2);
+ * chat-pane: left pane top bar when sidebar is collapsed, traffic lights + sidebar toggle (optional blue badge) + search + title + trailing + and ... (#4 #14 #25 #26 #27);
+ * minimal: only trailing split (#29 Marketplace).
  */
 export type TitleBarVariant = "main" | "empty" | "chat-pane" | "minimal"
 
 export interface TitleBarProps extends Omit<ComponentProps<"div">, "title"> {
   variant?: TitleBarVariant
-  /** 会话标题（单行，超出 titleMaxWidth 用 … 截断） */
+  /** Session title (single line, truncates with ellipsis past titleMaxWidth) */
   title?: ReactNode
-  /** 标题后的来源图标：local = laptop-minimal，cloud = cloud */
+  /** Source icon after title: local = laptop-minimal, cloud = cloud */
   source?: "local" | "cloud"
-  /** "hover"：标题浅灰胶囊底（#8 hunt-staff-context-hover 的静态态） */
+  /** "hover": subtle gray pill behind title (static state for #8 hunt-staff-context-hover) */
   forced?: Forced
   /**
-   * 悬停卡插槽：标题胶囊 hover 时在下方弹出（Radix HoverCard，side bottom / align start / 偏移 10）。
-   * 卡片内容由章节提供（#8 的 SessionHoverCard 归 ch2）。
+   * Hover card slot: pops below the title pill on hover (Radix HoverCard, side bottom / align start / offset 10).
+   * Card content is provided by the caller (SessionHoverCard in #8 belongs to ch2).
    */
   hoverCard?: ReactNode
   hoverCardOpen?: boolean
-  /** 帧态：悬停卡初始即打开（#8） */
+  /** Frame state: hover card initially open (#8) */
   defaultHoverCardOpen?: boolean
   onHoverCardOpenChange?: (open: boolean) => void
-  /** chat-pane：侧栏开关右上角的蓝色方角标（#14 #25 #26 #27 的 "2"，含义待核） */
+  /** chat-pane: blue square badge on top-right of sidebar toggle ("2" in #14 #25 #26 #27, meaning TBD) */
   badge?: ReactNode
-  /** chat-pane：灰色红黄绿；不填时跟随外层 AppWindow */
+  /** chat-pane: muted traffic lights; follows outer AppWindow when omitted */
   inactive?: boolean
-  /** main / empty / minimal：右端是否带分屏钮，默认 true（#5 三栏的中栏顶栏没有） */
+  /** main / empty / minimal: whether to show trailing split button (default true; omitted in #5 middle pane) */
   showPanelToggle?: boolean
-  /** 右端动作，替换默认按钮组 */
+  /** Trailing actions, replacing the default button group */
   actions?: ReactNode
-  /** 标题文字最大宽度（CSS px）。默认 213：#1 #5 #9 三处截断位置（13px/400 SF Pro）都落在 212.5–214.6 之间 */
+  /** Max title width (CSS px). Default 213: truncation in #1 #5 #9 (13px/400 SF Pro) all falls in 212.5-214.6 */
   titleMaxWidth?: number
-  /** 覆盖 source 的图标（#8 #9 是带底座的 Laptop；kit-requests ch2 #1）；默认 local = LaptopMinimal、cloud = Cloud */
+  /** Override source icon (#8 #9 use Laptop with base; kit-requests ch2 #1); defaults to local = LaptopMinimal, cloud = Cloud */
   sourceIcon?: IconComponent
-  /** 右端动作区，默认 true；false = 不渲染（actions 和默认动作都不出，pi a 的空顶栏） */
+  /** Trailing actions area (default true; false omits both `actions` and defaults, e.g. pi a empty title bar) */
   showActions?: boolean
-  /** 悬停卡与标题的距离（CSS px），默认 10 */
+  /** Distance between hover card and title (CSS px, default 10) */
   hoverCardOffset?: number
 }
 
 const PAD: Record<TitleBarVariant, string> = {
-  // 标题文字距主区左缘 14（#1 src 326−312）= 外边距 7 + 胶囊内边距 7；… 中心距右缘 47、分屏 21
+  // Title text starts 14px from main left edge (#1 src 326-312) = margin 7 + pill padding 7; ... center 47, split 21 from right edge
   main: "pl-[7px] pr-[9px]",
-  // #4（s 1.15）：首颗钮心距窗口左缘 19，侧栏开关 98、搜索 125、标题文字 146；… 中心距窗格右缘 24、+ 51
+  // #4 (s 1.15): first traffic light center 19 from window left, sidebar toggle 98, search 125, title text 146; ... center 24, + 51 from pane right edge
   "chat-pane": "pl-[11px] pr-3",
   empty: "pl-3 pr-[9px]",
   minimal: "pl-3 pr-[9px]",
@@ -111,8 +111,8 @@ function DefaultActions({ variant, showPanelToggle }: { variant: TitleBarVariant
 }
 
 /**
- * 主区 / 左窗格顶栏。高 --cw-titlebar-h，底色 --cw-titlebar-bg，无底线；内容中线距顶 18px，与侧栏顶行的红黄绿同一条线。
- * 标题 13px/400 --cw-text-2，hover 时出现 --cw-title-pill-bg 浅灰胶囊（高 23、圆角 6，#8）。
+ * Main / left pane top bar. Height --cw-titlebar-h, bg --cw-titlebar-bg, no bottom border; vertical centerline at 18px, aligned with sidebar traffic lights.
+ * Title 13px/400 --cw-text-2; hover shows --cw-title-pill-bg subtle gray pill (height 23, radius 6, #8).
  */
 export function TitleBar({
   variant = "main",

@@ -17,12 +17,13 @@ import {
 } from "@/relay/relayEndpoint"
 import { nativeHapticConfirm, nativeHapticTap, nativeHapticWarn, nativePickAndScanQrPhoto, nativeReadClipboardText } from "@/platform/android"
 import type { PiContainerProps } from "./types"
+import { t, tpl } from "../../i18n/index.ts"
 
 /**
- * 登录（plan §7.1 login，a 线）：PiLoginCard + relay.login / authError；token 去空白后非空才能点"连接"（design §9.2）。
- * auth → auth_result；失败后 relay 清掉本地 token（4003）并写 authError，这里在输入框下红字说明。token 只在输入框和 relay.login 里，不进日志。
- * 脚注的 relay 地址口径同 useRelay 的 wsUrl（已选自定义服务器 > VITE_RELAY_URL > 同源 > 127.0.0.1:7002）。
- * 安卓 App 内默认展开服务器地址选择与粘贴/扫码填入；Web 端默认保持极简，可按需点「切换服务器」展开。
+ * Login (plan section 7.1 login, lane a): PiLoginCard + relay.login / authError; "Connect" enables only when trimmed token is non-empty (design section 9.2).
+ * auth -> auth_result; on failure relay clears local token (4003) and sets authError, shown in red under the input. Token stays in input and relay.login only, never logged.
+ * Footnote relay URL precedence matches useRelay wsUrl (custom server > VITE_RELAY_URL > same origin > 127.0.0.1:7002).
+ * Native Android app expands server picker and paste/QR actions by default; web stays minimal and expands on "Switch server".
  */
 export function LoginContainer(props: PiContainerProps) {
   const { relay, act, variant } = props
@@ -98,7 +99,7 @@ export function LoginContainer(props: PiContainerProps) {
               void nativeHapticTap()
               applyScannedOrPasted(res.text, { autoSubmit: true })
             } else if (res.notFound || (!res.cancelled && res.error)) {
-              setServerError("未在图片中识别到二维码，请确认图片清晰完整或改用粘贴链接")
+              setServerError(t("No QR code found in the image. Please choose a clearer image or paste the link instead."))
             }
             return
           }
@@ -106,7 +107,7 @@ export function LoginContainer(props: PiContainerProps) {
           qrFileInputRef.current?.click()
         })
         .catch(() => {
-          setServerError("未在图片中识别到二维码，请确认图片清晰完整或改用粘贴链接")
+          setServerError(t("No QR code found in the image. Please choose a clearer image or paste the link instead."))
         })
         .finally(() => {
           setQrDecoding(false)
@@ -129,11 +130,11 @@ export function LoginContainer(props: PiContainerProps) {
           void nativeHapticTap()
           applyScannedOrPasted(decoded, { autoSubmit: true })
         } else {
-          setServerError("未在图片中识别到二维码，请确认图片清晰完整或改用粘贴链接")
+          setServerError(t("No QR code found in the image. Please choose a clearer image or paste the link instead."))
         }
       })
       .catch(() => {
-        setServerError("未在图片中识别到二维码，请确认图片清晰完整或改用粘贴链接")
+        setServerError(t("No QR code found in the image. Please choose a clearer image or paste the link instead."))
       })
       .finally(() => {
         setQrDecoding(false)
@@ -196,20 +197,20 @@ export function LoginContainer(props: PiContainerProps) {
       const nativeText = await nativeReadClipboardText()
       if (nativeText !== null) {
         if (nativeText.trim()) applyScannedOrPasted(nativeText)
-        else setServerError("剪贴板为空")
+        else setServerError(t("Clipboard is empty"))
         return
       }
       if (typeof navigator !== "undefined" && typeof navigator.clipboard?.readText === "function") {
         try {
           const text = await navigator.clipboard.readText()
           if (text.trim()) applyScannedOrPasted(text)
-          else setServerError("剪贴板为空")
+          else setServerError(t("Clipboard is empty"))
           return
         } catch {
           /* fall through */
         }
       }
-      setServerError("无法读取剪贴板，请长按输入框手动粘贴")
+      setServerError(t("Unable to read clipboard; long-press the input field to paste manually"))
     })()
   }
 
@@ -274,10 +275,10 @@ export function LoginContainer(props: PiContainerProps) {
       scanningQr={qrDecoding}
       onToggleServerEdit={native ? undefined : () => setServerEditable((prev) => !prev)}
       onSubmit={handleSubmit}
-      // relay 的原话（"token 不正确"）+ 它已经做了的事（清掉本地 token）
+      // Relay's raw message (e.g. "invalid token") + action already taken (cleared saved token)
       errorText={
         relay.authError
-          ? `${relay.authError}，${native ? "已清除本机保存的 token" : "已清除这个浏览器里保存的 token"}`
+          ? tpl`${relay.authError}, ${native ? t("Cleared saved token on this device") : t("Cleared saved token in this browser")}`
           : undefined
       }
     />
@@ -312,7 +313,7 @@ export function LoginContainer(props: PiContainerProps) {
       />
       {deletedServer && (
         <PiUndoToast
-          message={`已移除 ${deletedServer.name || deletedServer.host}`}
+          message={tpl`Removed ${deletedServer.name || deletedServer.host}`}
           onUndo={handleUndoDeleteServer}
           onDismiss={() => {
             if (undoTimerRef.current != null) {

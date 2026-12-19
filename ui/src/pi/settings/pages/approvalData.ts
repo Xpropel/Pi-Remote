@@ -1,32 +1,33 @@
 /**
- * 设置 › 审批与执行 · 纯数据适配（无 React / 无 DOM / 无副作用），node --test 直接加载。
+ * Settings > Approval & Execution - pure data adapter (no React / no DOM / no side effects), directly loadable by node --test.
  *
- *   - 何时询问 / 能碰什么（活动范围）/ 高危解锁 / 免审命令名单：实时同步到当前会话（set_approval_policy）；
- *   - 项目信任：当前项目信任状态读 get_state.projectTrusted；默认策略写 settings_set.defaultProjectTrust；
- *   - 可用工具：get_active_tools + get_all_tools 读，set_active_tools 写，
- *     **作用域 = 当前会话**（无会话时写 defaultTools）。
+ *   - When to ask / scope / high-risk unlock / allowlist: synced live to current session (set_approval_policy);
+ *   - Project trust: current project trust read from get_state.projectTrusted; default policy written to settings_set.defaultProjectTrust;
+ *   - Available tools: read via get_active_tools + get_all_tools, write via set_active_tools,
+ *     **scoped to current session** (writes defaultTools when no session is open).
  */
 import { toolNamesOf } from "../../model/dialogsData.ts"
+import { t } from "../../../i18n/index.ts"
 
 /* ------------------------------------------------------------------ */
-/* 口径说明                                                            */
+/* Behavior notes                                                      */
 /* ------------------------------------------------------------------ */
 
 export const APPROVAL_BRIEF =
-  "pi 没有 Codex 式权限档位；本页通过扩展的 tool_call 权限门与项目信任实施边界。「何时询问 / 能碰什么（活动范围）/ 高危解锁 / 免审命令名单」实时同步到当前会话。"
+  t("pi doesn't have Codex-style permission levels; this page enforces boundaries through the extension's tool_call permission gate and project trust. “When to ask / What it can access (scope) / High-risk unlock / Commands exempt from approval” syncs in real time with the current session.")
 
 /* ------------------------------------------------------------------ */
-/* 何时询问                                                            */
+/* When to ask                                                         */
 /* ------------------------------------------------------------------ */
 
 export const APPROVAL_ASK_OPTIONS = [
-  { value: "ask", label: "逐项询问", description: "命令与工具调用先经你确认" },
-  { value: "allowlist", label: "名单内自动通过", description: "免审名单里的命令直接执行，其余仍询问" },
+  { value: "ask", label: t("Ask every time"), description: t("Ask for confirmation before commands and tool calls") },
+  { value: "allowlist", label: t("Auto-approve allowlisted commands"), description: t("Run allowlisted commands directly; ask about all others") },
   {
     value: "never",
-    label: "永不询问",
-    description: "全部直接执行",
-    note: "风险高，仅建议在可信环境开启",
+    label: t("Never ask"),
+    description: t("Run everything directly"),
+    note: t("High risk; only recommended in a trusted environment"),
   },
 ] as const
 
@@ -35,31 +36,31 @@ export type ApprovalAskMode = (typeof APPROVAL_ASK_OPTIONS)[number]["value"]
 export const APPROVAL_ASK_DEFAULT: ApprovalAskMode = "ask"
 
 /* ------------------------------------------------------------------ */
-/* 项目信任 ◐                                                          */
+/* Project trust (partial)                                             */
 /* ------------------------------------------------------------------ */
 
 export const APPROVAL_TRUST_OPTIONS = [
-  { value: "ask", label: "打开新项目时先询问" },
-  { value: "always", label: "总是信任" },
-  { value: "never", label: "从不信任" },
+  { value: "ask", label: t("Ask before opening a new project") },
+  { value: "always", label: t("Always trust") },
+  { value: "never", label: t("Never trust") },
 ] as const
 
 export type ApprovalTrust = (typeof APPROVAL_TRUST_OPTIONS)[number]["value"]
 
-/** pi defaultProjectTrust 的默认值（docs/settings.md）。 */
+/** Default value of pi defaultProjectTrust (docs/settings.md). */
 export const APPROVAL_TRUST_DEFAULT: ApprovalTrust = "ask"
 
-export const APPROVAL_TRUST_NOTE = "项目级配置、扩展与 MCP 服务器都要信任后才加载。"
+export const APPROVAL_TRUST_NOTE = t("Project-level configurations, extensions, and MCP servers are loaded only after being trusted.")
 
 export type ApprovalProjectTrust = "trusted" | "untrusted" | "unknown"
 
 export const APPROVAL_TRUST_STATE_LABELS: Record<ApprovalProjectTrust, string> = {
-  trusted: "已信任",
-  untrusted: "未信任",
-  unknown: "未知",
+  trusted: t("Trusted"),
+  untrusted: t("Untrusted"),
+  unknown: t("Unknown"),
 }
 
-/** get_state.projectTrusted 是「当前项目」的信任状态，不是默认策略；缺字段回 unknown。 */
+/** get_state.projectTrusted is the "current project" trust state, not the default policy; returns unknown when missing. */
 export function projectTrustOf(value: unknown): ApprovalProjectTrust {
   if (!value || typeof value !== "object" || Array.isArray(value)) return "unknown"
   const trusted = (value as Record<string, unknown>).projectTrusted
@@ -67,13 +68,13 @@ export function projectTrustOf(value: unknown): ApprovalProjectTrust {
 }
 
 /* ------------------------------------------------------------------ */
-/* 能碰什么                                                            */
+/* What can it access                                                  */
 /* ------------------------------------------------------------------ */
 
 export const APPROVAL_SCOPE_OPTIONS = [
-  { value: "read-only", label: "仅查看", description: "只能读取，不能改动" },
-  { value: "workspace", label: "工作区内可改", description: "可改当前工作区内的文件" },
-  { value: "full", label: "完全访问", description: "可改设备上任意文件", note: "需先在下方解锁" },
+  { value: "read-only", label: t("Read-only"), description: t("Can read but not make changes") },
+  { value: "workspace", label: t("Can edit within workspace"), description: t("Can edit files in the current workspace") },
+  { value: "full", label: t("Full access"), description: t("Can modify any file on the device"), note: t("Must be unlocked below first") },
 ] as const
 
 export type ApprovalScope = (typeof APPROVAL_SCOPE_OPTIONS)[number]["value"]
@@ -81,19 +82,19 @@ export type ApprovalScope = (typeof APPROVAL_SCOPE_OPTIONS)[number]["value"]
 export const APPROVAL_SCOPE_DEFAULT: ApprovalScope = "workspace"
 
 /* ------------------------------------------------------------------ */
-/* 高危解锁                                                            */
+/* High-risk unlock                                                    */
 /* ------------------------------------------------------------------ */
 
-export const APPROVAL_UNLOCK_LABEL = "允许「完全访问」与「永不询问」"
-export const APPROVAL_UNLOCK_DESCRIPTION = "打开后上面两组的高危档位才可选，防误触"
+export const APPROVAL_UNLOCK_LABEL = t("Allow “Full Access” and “Never Ask”")
+export const APPROVAL_UNLOCK_DESCRIPTION = t("When enabled, the high-risk levels in the two groups above become selectable, to prevent accidental activation")
 
 /* ------------------------------------------------------------------ */
-/* 免审命令名单                                                        */
+/* Auto-approve command list                                           */
 /* ------------------------------------------------------------------ */
 
 export const APPROVAL_ALLOWLIST = ["git status", "cat *", "npm run test"] as const
 
-export const APPROVAL_ALLOWLIST_NOTE = "名单内命令按上方策略自动通过，仍会记录在会话里。"
+export const APPROVAL_ALLOWLIST_NOTE = t("Commands on the list are automatically approved according to the policy above, and are still recorded in the session.")
 
 export function approvalAskModeOf(approvalGateEnabled: boolean, useAllowlist: boolean): ApprovalAskMode {
   if (!approvalGateEnabled) return "never"
@@ -104,51 +105,51 @@ const SHELL_COMPOUND_RE = /&&|\|\||[;|`<>]|&\s*$|\$\(|[\r\n]/
 
 export function validateAllowlistCommand(raw: string): { ok: true; value: string } | { ok: false; error: string } {
   const value = raw.trim()
-  if (!value) return { ok: false, error: "请输入命令模式（例如 git status 或 npm run test）" }
-  if (value.length > 160) return { ok: false, error: "命令模式过长（最多 160 个字符）" }
+  if (!value) return { ok: false, error: t("Enter a command pattern (e.g. git status or npm run test)") }
+  if (value.length > 160) return { ok: false, error: t("Command pattern is too long (maximum 160 characters)") }
   for (const ch of value) {
     const code = ch.codePointAt(0) ?? 0
-    if (code < 0x20 || code === 0x7f) return { ok: false, error: "命令模式不能包含控制字符或换行" }
+    if (code < 0x20 || code === 0x7f) return { ok: false, error: t("Command pattern cannot contain control characters or line breaks") }
   }
   if (SHELL_COMPOUND_RE.test(value)) {
-    return { ok: false, error: "出于安全限制，免审名单不支持管道、重定向、命令替换或串接符号（|、&&、||、;、>、<、$()）" }
+    return { ok: false, error: t("For security reasons, commands exempt from approval cannot use pipes, redirection, command substitution, or chaining symbols (|, &&, ||, ;, >, <, $())") }
   }
   return { ok: true, value }
 }
 
 /* ------------------------------------------------------------------ */
-/* 可用工具 ●（作用域 = 当前会话）                                     */
+/* Available tools (scoped to current session)                         */
 /* ------------------------------------------------------------------ */
 
 export interface ApprovalToolSpec {
   id: string
-  /** 设计稿行标题（逐字）。 */
+  /** Design row title (verbatim). */
   label: string
-  /** 对应 pi 工具名候选（内置工具名见 docs/settings.md §Tools）。 */
+  /** Candidate pi tool names (built-in names in docs/settings.md section Tools). */
   names: readonly string[]
-  /** 「脚本工具 codemode」那种工具名要等宽显示。 */
+  /** Tool names like "Script tools codemode" render in monospace. */
   mono?: boolean
-  /** 行尾弱签（「默认关」）。 */
+  /** Trailing muted badge ("Off by default"). */
   note?: string
 }
 
 export const APPROVAL_TOOL_SPECS: readonly ApprovalToolSpec[] = [
-  { id: "read", label: "读取文件", names: ["read", "read_file"] },
-  { id: "bash", label: "运行命令", names: ["bash", "run_command"] },
-  { id: "edit", label: "编辑文件", names: ["edit", "edit_file"] },
-  { id: "write", label: "写入文件", names: ["write", "write_file"] },
-  { id: "grep", label: "搜索文件", names: ["grep", "search_files"] },
-  { id: "ls", label: "文件列表", names: ["ls", "find", "list_files"] },
-  { id: "codemode", label: "脚本工具", names: ["codemode"], mono: true, note: "默认关" },
-  { id: "tool_search", label: "工具搜索", names: ["tool_search", "searchTools", "search_tools"], note: "默认关" },
+  { id: "read", label: t("Read file"), names: ["read", "read_file"] },
+  { id: "bash", label: t("Run command"), names: ["bash", "run_command"] },
+  { id: "edit", label: t("Edit file"), names: ["edit", "edit_file"] },
+  { id: "write", label: t("Write file"), names: ["write", "write_file"] },
+  { id: "grep", label: t("Search files"), names: ["grep", "search_files"] },
+  { id: "ls", label: t("File list"), names: ["ls", "find", "list_files"] },
+  { id: "codemode", label: t("Script tools"), names: ["codemode"], mono: true, note: t("Off by default") },
+  { id: "tool_search", label: t("Tool search"), names: ["tool_search", "searchTools", "search_tools"], note: t("Off by default") },
 ]
 
 export interface ApprovalToolRow {
   id: string
   label: string
-  /** 本机注册表里命中的实际工具名；没有命中就是 null（页面标「未注册」，不拿别的工具顶替）。 */
+  /** Actual tool name matched in local registry; null if missing (UI marks "Unregistered" without substituting another tool). */
   toolName: string | null
-  /** 行内显示的工具名：命中用真名，未命中用设计稿里的工具名（「脚本工具 codemode」仍成立）。 */
+  /** Display tool name in row: real name when matched, otherwise design spec name ("Script tools codemode" still holds). */
   displayName: string
   available: boolean
   enabled: boolean
@@ -158,14 +159,14 @@ export interface ApprovalToolRow {
 
 export interface ApprovalToolView {
   rows: ApprovalToolRow[]
-  /** 当前会话已启用的工具全量（包含设计稿八行之外的工具，切换时原样保留）。 */
+  /** Full list of tools enabled in the current session (keeps tools beyond the 8 design rows untouched when toggling). */
   enabled: string[]
 }
 
 export const DEFAULT_BUILTIN_TOOLS = ["read", "bash", "edit", "write", "grep", "ls"] as const
 
 /**
- * 无打开会话时的默认可用工具视图：读自 settings.json 的 defaultTools（缺省为内置六项开启）。
+ * Default available tools view when no session is open: read from settings.json defaultTools (defaults to the 6 built-ins enabled).
  */
 export function approvalDefaultToolRowsOf(configuredTools: readonly string[] | null): ApprovalToolView {
   const enabledList = configuredTools ? [...configuredTools] : [...DEFAULT_BUILTIN_TOOLS]
@@ -188,8 +189,8 @@ export function approvalDefaultToolRowsOf(configuredTools: readonly string[] | n
 }
 
 /**
- * 按设计稿八行映射到真实工具名：候选名里第一个在本机注册表里出现的就是这一行的工具。
- * 注册表缺一个工具时该行不可用（不拿别的工具顶替）。
+ * Map the 8 design rows to real tool names: picks the first candidate present in the local registry.
+ * Missing tools render unavailable (never substitutes a different tool).
  */
 export function approvalToolRowsOf(activeData: unknown, allData: unknown): ApprovalToolView {
   const activeNames = toolNamesOf(activeData)
@@ -212,15 +213,15 @@ export function approvalToolRowsOf(activeData: unknown, allData: unknown): Appro
   }
 }
 
-/** set_active_tools 回包里的 tools（数组缺失时用本地算出的下一份）。 */
+/** tools from set_active_tools response (falls back to locally computed next set if array is missing). */
 export function toolsFromResponse(value: unknown, fallback: readonly string[]): string[] {
   const record = value && typeof value === "object" && !Array.isArray(value) ? (value as Record<string, unknown>) : null
   return record && Array.isArray(record.tools) ? toolNamesOf(value) : [...fallback]
 }
 
 /**
- * 只增删这一行的工具，其余启用项原样保留：
- * 设计稿只列八个内置工具，注册表里的其他工具不该因为本页切换而掉线。
+ * Toggle only this row's tool while keeping all other enabled items untouched:
+ * the design lists only 8 built-in tools, so other registered tools must not be dropped when toggling here.
  */
 export function toggledToolSet(enabled: readonly string[], toolName: string, next: boolean): string[] {
   if (next) return enabled.includes(toolName) ? [...enabled] : [...enabled, toolName]
@@ -228,6 +229,6 @@ export function toggledToolSet(enabled: readonly string[], toolName: string, nex
 }
 
 export const APPROVAL_TOOLS_NOTE =
-  "改动只作用于当前会话，不是持久默认。关掉的工具不会递到模型手里，与上面的「能碰什么」是两回事。"
+  t("Changes apply only to the current session and are not persistent defaults. Disabled tools aren't passed to the model; this is separate from “What it can access” above.")
 
-export const APPROVAL_TOOLS_EMPTY_HINT = "读不到当前会话的工具清单（未连上主机，或只读命令不可用）。"
+export const APPROVAL_TOOLS_EMPTY_HINT = t("Unable to read the current session's tool list (not connected to the host, or read-only commands unavailable).")

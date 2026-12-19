@@ -1,11 +1,11 @@
-/** a/device-offline：打开离线设备 ThinkPad 上的 r-s8，可读最后快照；服务器连着。 */
+/** a/device-offline: opens r-s8 on offline device ThinkPad; last snapshot is readable while server stays connected. */
 import { BASE, CONVO_OFFLINE, transcriptOf } from "../shared.ts"
 import { MOCK_NOW, type PiLiveFixture } from "../types.ts"
 
 const fixture: PiLiveFixture = {
   id: "device-offline",
   now: MOCK_NOW,
-  note: "r-s8 没有在线房间（room_list 里没有它）；正文是 relay 留的最后快照。",
+  note: "r-s8 has no online room (absent from room_list); the body is the last snapshot retained by relay.",
   relay: {
     ...BASE,
     selectedDeviceId: "d-win",

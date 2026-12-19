@@ -2,11 +2,12 @@ import { useCallback, useEffect, useRef, useState, type ReactNode } from "react"
 import { cn } from "@/lib/utils"
 import { hapticImpact, hapticSuccess } from "@/platform/haptics"
 import { PiSpinner } from "./PiSpinner"
+import { t } from "../../../i18n/index.ts"
 
 export interface PiHoldConfirmButtonProps {
-  /** Idle label (e.g. "移除" / "撤销设备"). */
+  /** Idle label (e.g. "Remove" / "Revoke device"). */
   label: ReactNode
-  /** Label displayed while holding (e.g. "继续按住确认…"). */
+  /** Label displayed while holding (e.g. "Keep holding to confirm..."). */
   holdingLabel?: ReactNode
   /** Duration in milliseconds required to confirm (default 750ms). */
   holdMs?: number
@@ -26,7 +27,7 @@ export interface PiHoldConfirmButtonProps {
  */
 export function PiHoldConfirmButton({
   label,
-  holdingLabel = "按住确认",
+  holdingLabel = t("Hold to confirm"),
   holdMs = 750,
   disabled = false,
   loading = false,

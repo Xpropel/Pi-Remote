@@ -1,5 +1,5 @@
-// P4 底座（p4-base）：浮层登记表的纯逻辑 + 交互层契约的源码检查（R2/p4-lanes.md）。
-// 交互行为本身（焦点进出、Tab 圈住、Esc 分层、背后 inert、⌘ 快捷键）在 #/play 上由 R2/tools/ui-interact.mjs 验，不在这里。
+// P4 foundation (p4-base): pure logic for the layer registry + source checks for interaction-layer contracts (R2/p4-lanes.md).
+// Interactive behavior itself (focus entry/exit, Tab trap, Esc layering, inert background, Cmd shortcuts) is verified on #/play by R2/tools/ui-interact.mjs.
 import test, { describe } from "node:test"
 import assert from "node:assert/strict"
 import fs from "node:fs"
@@ -10,7 +10,7 @@ import { createPiLayerStore, PI_LAYERS_EMPTY } from "../ui/src/pi/model/layers.t
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..")
 const read = (p) => fs.readFileSync(path.join(ROOT, p), "utf8")
 const rel = (p) => path.relative(ROOT, p).split(path.sep).join("/")
-/** 去掉 /* *\/ 和 // 注释 */
+/** Strip /* *\/ and // comments */
 const code = (s) => s.replace(/\/\*[\s\S]*?\*\//g, "").replace(/(^|[^:"'`\\])\/\/.*$/gm, "$1")
 function walk(dir, pred, out = []) {
   for (const e of fs.readdirSync(dir, { withFileTypes: true })) {
@@ -20,7 +20,7 @@ function walk(dir, pred, out = []) {
   }
   return out
 }
-/** 从 src[at]（"<"）起取 JSX 开标签的顶层文字：{…} 里的内容（表达式、嵌套 JSX、字符串）换成 {}，到顶层的 > 为止 */
+/** Starting at src[at] ("<"), extract the top-level text of a JSX opening tag: replace {...} contents with {} up to the top-level ">". */
 function openingTag(src, at) {
   let out = ""
   let depth = 0
@@ -46,8 +46,8 @@ function openingTag(src, at) {
   return out
 }
 
-describe("浮层登记表 createPiLayerStore", () => {
-  test("空表：两个开关都是 false，快照引用稳定", () => {
+describe("layer registry createPiLayerStore", () => {
+  test("empty store: both flags false, snapshot reference stable", () => {
     const store = createPiLayerStore()
     assert.equal(store.getSnapshot(), PI_LAYERS_EMPTY)
     assert.deepEqual({ ...store.getSnapshot() }, { menuOpen: false, overlayOpen: false, count: 0 })
@@ -55,7 +55,7 @@ describe("浮层登记表 createPiLayerStore", () => {
     assert.equal(store.closeTop("menu"), false)
   })
 
-  test("登记 / 注销：按 kind 分开，注销重复调用无副作用", () => {
+  test("register / dispose: separated by kind, repeated dispose is a no-op", () => {
     const store = createPiLayerStore()
     const menu = store.open("menu")
     assert.deepEqual({ ...store.getSnapshot() }, { menuOpen: true, overlayOpen: false, count: 1 })
@@ -68,27 +68,27 @@ describe("浮层登记表 createPiLayerStore", () => {
     assert.equal(store.getSnapshot(), PI_LAYERS_EMPTY)
   })
 
-  test("closeTop 关同类里最后打开、带 close 的一层；不带 close 的（Radix 自己关）跳过", () => {
+  test("closeTop closes the most recently opened closable layer of the kind; skips entries without close (closed by Radix)", () => {
     const store = createPiLayerStore()
     const closed = []
     store.open("overlay", () => closed.push("dialog"))
     store.open("menu", () => closed.push("menu-1"))
-    store.open("menu") // Radix 菜单：只登记，不归这里关
+    store.open("menu") // Radix menu: registered only, not closed here
     store.open("overlay", () => closed.push("sheet"))
     assert.equal(store.closeTop("menu"), true)
     assert.deepEqual(closed, ["menu-1"])
     assert.equal(store.closeTop("overlay"), true)
     assert.deepEqual(closed, ["menu-1", "sheet"])
-    // closeTop 只调用 close，注销由部件在关闭后自己做
+    // closeTop only invokes close; the widget disposes its entry after closing
     assert.equal(store.getSnapshot().count, 4)
   })
 
-  test("subscribe：内容变了才通知，取消订阅后不再通知", () => {
+  test("subscribe: notifies only on change and stops after unsubscribe", () => {
     const store = createPiLayerStore()
     let n = 0
     const off = store.subscribe(() => n++)
     const a = store.open("menu")
-    const b = store.open("menu") // menuOpen 不变，但 count 变了
+    const b = store.open("menu") // menuOpen unchanged, count changed
     assert.equal(n, 2)
     const snap = store.getSnapshot()
     a.dispose()
@@ -100,8 +100,8 @@ describe("浮层登记表 createPiLayerStore", () => {
   })
 })
 
-describe("P4 交互层契约（源码）", () => {
-  test("画廊舞台用 PiStaticProvider 包住整屏；#/play 不包（可交互）", () => {
+describe("P4 interaction layer contracts (source)", () => {
+  test("gallery stage wraps screen in PiStaticProvider; #/play does not (stays interactive)", () => {
     const stage = code(read("ui/src/pi/dev/PiStage.tsx"))
     assert.match(stage, /<PiStaticProvider>\s*<Screen /)
     const play = code(read("ui/src/pi/dev/play/PlayRoute.tsx"))
@@ -109,12 +109,12 @@ describe("P4 交互层契约（源码）", () => {
     assert.match(play, /<PiLayerProvider>/)
   })
 
-  test("层级只用 --cw-pi-z-* 五档：pi-theme.css 定义，components/pi/** 不写 z 数字（卡内 / 行内的局部层叠列白名单）", () => {
+  test("z-index uses only the five --cw-pi-z-* tiers defined in pi-theme.css (allowlist for local card/row stacking)", () => {
     const css = read("ui/src/components/pi/shared/pi-theme.css")
     const want = { raised: 10, popover: 30, sheet: 40, modal: 50, chrome: 60 }
     for (const [name, value] of Object.entries(want)) assert.match(css, new RegExp(`--cw-pi-z-${name}:\\s*${value};`), name)
-    // R2/p4-lanes.md §2：卡片 / chip 行内部的局部层叠可以留（展开钮的 44 点击区压住卡内渐隐层；引用 chip 的外扩压在同一行 chip 下面），
-    // 其余一律换成五档。新增的局部层叠要在这里登记
+    // R2/p4-lanes.md §2: local stacking inside cards / chip rows is allowed (44px expand hit target over fade; chip ring below sibling chips).
+    // Register any new local stacking entry here.
     const ALLOW = [
       "ui/src/components/pi/composer/PiFollowUpComposer.tsx: after:-z-10",
       "ui/src/components/pi/conversation/PiProse.tsx: z-[1]",
@@ -123,7 +123,7 @@ describe("P4 交互层契约（源码）", () => {
     for (const file of walk(path.join(ROOT, "ui/src/components/pi"), (p) => /\.(tsx?|css)$/.test(p))) {
       const src = code(read(rel(file)))
       for (const m of src.matchAll(/(?<![\w-])(?:[\w-]+:)*-?z-(?:\d+|\[\d+\])(?![\w-])/g)) found.push(`${rel(file)}: ${m[0]}`)
-      assert.doesNotMatch(src, /\bzIndex\b|\bz-index\s*:\s*-?\d/, `${rel(file)} 里有 z-index 数字`)
+      assert.doesNotMatch(src, /\bzIndex\b|\bz-index\s*:\s*-?\d/, `${rel(file)} contains numeric z-index`)
     }
     assert.deepEqual(found.sort(), ALLOW)
     const overlay = code(read("ui/src/components/pi/shared/PiOverlay.tsx"))
@@ -131,18 +131,18 @@ describe("P4 交互层契约（源码）", () => {
     assert.match(overlay, /z-\(--cw-pi-z-sheet\)/)
   })
 
-  test("PiOverlay = Radix Dialog（modal）+ 背后 inert + 登记 overlay 层，默认 portal；PiDialog 用默认，PiSheet 不 portal、在 sheet 层", () => {
-    // 先按原文的分节注释切开，再去注释（去掉注释以后分节标记就找不到了）
+  test("PiOverlay = Radix Dialog (modal) + inert background + overlay registration, portal by default; PiDialog uses default, PiSheet skips portal on sheet tier", () => {
+    // Slice by original section comments before stripping comments
     const raw = read("ui/src/components/pi/shared/PiOverlay.tsx")
     const part = (from, to) => {
       const i = raw.indexOf(from)
       const j = raw.indexOf(to, i)
-      assert.ok(i >= 0 && j > i, `${from} … ${to}`)
+      assert.ok(i >= 0 && j > i, `${from} ... ${to}`)
       return code(raw.slice(i, j))
     }
-    const overlay = part("export function PiOverlay(", "/* ======================= 手机底部 sheet")
-    const dialog = part("function PiDialogInteractive", "/* ======================= 锚定菜单")
-    const sheet = part("function PiSheetInteractive", "/* ======================= 弹窗")
+    const overlay = part("export function PiOverlay(", "/* ======================= Phone bottom sheet")
+    const dialog = part("function PiDialogInteractive", "/* ======================= Anchored menus")
+    const sheet = part("function PiSheetInteractive", "/* ======================= Dialog")
     assert.match(overlay, /portal = true/)
     assert.match(overlay, /<Dialog\.Root open=\{open\} onOpenChange=\{setOpen\}>/)
     assert.match(overlay, /portal \? <Dialog\.Portal>\{node\}<\/Dialog\.Portal> : open && node/)
@@ -159,9 +159,9 @@ describe("P4 交互层契约（源码）", () => {
     assert.match(read("ui/src/components/pi/shared/pi-theme.css"), /@keyframes pi-sheet-in/)
   })
 
-  test("PiStatusLine：倒计时不进 live region（播报文字视觉隐藏、只在状态变化时更新，屏幕上的文字 aria-hidden）", () => {
+  test("PiStatusLine: countdown stays out of live region (sr-only text updates only on state change; visible text is aria-hidden)", () => {
     const src = read("ui/src/components/pi/shared/PiFeedback.tsx")
-    const line = code(src.slice(src.indexOf("export function PiStatusLine"), src.indexOf("/* ======================= 通知卡")))
+    const line = code(src.slice(src.indexOf("export function PiStatusLine"), src.indexOf("/* ======================= Notice Card")))
     assert.match(line, /role="status"/)
     assert.match(line, /className="sr-only"/)
     assert.match(line, /<span aria-hidden className="min-w-0 truncate">\s*\{text\}/)
@@ -169,7 +169,7 @@ describe("P4 交互层契约（源码）", () => {
     assert.match(line, /if \(leaving && !fadeOut\) return null/)
   })
 
-  test("画廊屏和外框里，可交互浮层部件（props extends PiOverlayControl）的每处用法都传 static；带 hoverCardOpen 的 PiTopBar 也传", () => {
+  test("gallery screens and frames pass static to every interactive overlay widget (props extending PiOverlayControl) and PiTopBar with hoverCardOpen", () => {
     const overlays = new Set()
     for (const file of walk(path.join(ROOT, "ui/src/components/pi"), (p) => p.endsWith(".tsx"))) {
       for (const m of read(rel(file)).matchAll(/export interface (Pi\w+)Props\b([^{]*)\{/g)) if (/\bPiOverlayControl\b/.test(m[2])) overlays.add(m[1])
@@ -190,11 +190,11 @@ describe("P4 交互层契约（源码）", () => {
     assert.deepEqual(missing, [])
   })
 
-  test('index.html、gallery.html 的 <html lang="zh-CN">', () => {
-    for (const f of ["ui/index.html", "ui/gallery.html"]) assert.match(read(f), /<html lang="zh-CN">/, f)
+  test('index.html and gallery.html set <html lang="en">', () => {
+    for (const f of ["ui/index.html", "ui/gallery.html"]) assert.match(read(f), /<html lang="en">/, f)
   })
 
-  test("外壳快捷键：usePiShellShortcuts 用登记表拼 escState，Esc 第 1 / 2 层走 closeTop", () => {
+  test("shell shortcuts: usePiShellShortcuts builds escState from the registry and Esc levels 1/2 call closeTop", () => {
     const src = code(read("ui/src/pi/hooks/usePiShellShortcuts.ts"))
     assert.match(src, /usePiLayerState\(\)/)
     assert.match(src, /menuOpen: layers\.menuOpen, overlayOpen: layers\.overlayOpen, canStop/)

@@ -1,5 +1,5 @@
-// c 区对外出口。跨区导出件：PiComposerDock（a、b 用），以及它用到的类型。
-// 其余部件 c 区自用，也从这里出，方便屏幕 import。
+// Public exports for zone c. Cross-zone exports: PiComposerDock (used by a, b) and its types.
+// Remaining components are internal to zone c, also re-exported here for screen imports.
 export * from "./PiComposerDock"
 export * from "./PiComposerStatusRow"
 export * from "./PiFollowUpComposer"
@@ -15,7 +15,7 @@ export * from "./PiCommandPalette"
 export * from "./PiUsageDialog"
 export * from "./PiDisplayOptions"
 export * from "./PiSettingsPage"
-// P5.5 弹窗家族（design §2 H；P5 底座先放桩，c 线实现）
+// P5.5 dialog family (design §2 H; stubs placed in P5 base, implemented on lane c)
 export * from "./PiDialogParts"
 export * from "./PiRegenerateDialog"
 export * from "./PiCompactDialog"
@@ -28,9 +28,9 @@ export * from "./PiSystemPromptDialog"
 export * from "./PiToolsDialog"
 export * from "./PiSessionStateDialog"
 export * from "./PiInspectDialog"
-// P5 第 2 轮：主机诊断（design B07，设置 › 设备 › 某台 › 诊断）
+// P5 round 2: host diagnostics (design B07, Settings > Devices > device > Diagnostics)
 export * from "./PiHostDiagDialog"
-// P4：c 区的锚定菜单（PiMenu + 受控 open + 给内容的关闭函数）；sheet 宿主用 PiMenuCloseContext 给内容关 sheet
+// P4: zone c anchored menu (PiMenu + controlled open + close fn for content); sheet host closes sheet via PiMenuCloseContext
 export * from "./PiCMenu"
 export * from "./menuClose"
 export type * from "./types"

@@ -1,12 +1,12 @@
 /**
- * 设置页配置弹窗（桌面 / 手机共用）。
+ * Settings configuration modals (shared by desktop and phone).
  *
- * - ProviderConfigModal: 添加 / 编辑自定义供应商与 API 密钥（upsert_model_provider / delete_model_provider）
- * - ModelConfigModal:    添加 / 编辑供应商下模型（upsert_provider_model / delete_provider_model）
- * - McpServerModal:      添加 / 编辑 MCP 服务器（upsert_mcp_server / delete_mcp_server）
+ * - ProviderConfigModal: add / edit custom providers & API keys (`upsert_model_provider` / `delete_model_provider`)
+ * - ModelConfigModal:    add / edit models under a provider (`upsert_provider_model` / `delete_provider_model`)
+ * - McpServerModal:      add / edit MCP servers (`upsert_mcp_server` / `delete_mcp_server`)
  *
- * 注意：密钥与 env/headers 只传写入值；已有配置只展示脱敏提示（hasApiKey / apiKeyHint / envKeys / headerKeys）。
- * 所有样式复用 `.settings-modal-*` 类名与 tokens.css 变量，不出现字面色值。
+ * Note: secrets and env/headers are write-only; existing config shows masked hints only (hasApiKey / apiKeyHint / envKeys / headerKeys).
+ * All styles reuse `.settings-modal-*` classes and tokens.css variables with no literal color values.
  */
 import { useEffect, useId, useMemo, useRef, useState, type FormEvent, type ReactNode } from "react"
 import { createPortal } from "react-dom"
@@ -21,6 +21,7 @@ import {
   resolveModelOutputOptions,
   type CatalogModelSpec,
 } from "./pages/modelContextOptions.ts"
+import { t, tpl } from "../../i18n/index.ts"
 
 export { formatCommandArgs, splitCommandArgs }
 
@@ -120,16 +121,16 @@ const API_TYPE_OPTIONS = [
 ] as const
 
 const MCP_TRANSPORT_OPTIONS = [
-  { value: "stdio", label: "stdio（本地命令）" },
-  { value: "http", label: "http（Streamable HTTP）" },
-  { value: "sse", label: "sse（Server-Sent Events）" },
+  { value: "stdio", label: t("stdio (local command)") },
+  { value: "http", label: t("http (Streamable HTTP)") },
+  { value: "sse", label: t("sse (Server-Sent Events)") },
 ] as const
 
 const MCP_EXPOSURE_OPTIONS = [
-  { value: "codemode", label: "codemode（推荐 · 按需代码）" },
-  { value: "deferred", label: "deferred（按需搜索）" },
-  { value: "direct", label: "direct（全量注入）" },
-  { value: "hidden", label: "hidden（仅存配置）" },
+  { value: "codemode", label: t("codemode (recommended · on-demand code)") },
+  { value: "deferred", label: t("deferred (on-demand search)") },
+  { value: "direct", label: t("direct (full injection)") },
+  { value: "hidden", label: t("hidden (save config only)") },
 ] as const
 
 const FOCUSABLE_SELECTOR = [
@@ -157,7 +158,7 @@ function visibleFocusablesOf(container: HTMLElement | null): HTMLElement[] {
 function errorMessageOf(error: unknown): string {
   if (error instanceof Error && error.message.trim()) return localizeServerMessage(error.message.trim())
   if (typeof error === "string" && error.trim()) return localizeServerMessage(error.trim())
-  return "操作失败，请稍后重试"
+  return t("Operation failed. Please try again later")
 }
 
 function isValidHttpUrl(raw: string): boolean {
@@ -176,10 +177,10 @@ function parseEnvLines(raw: string): { ok: true; value: Record<string, string> }
     const line = lines[i].trim()
     if (!line) continue
     const eq = line.indexOf("=")
-    if (eq <= 0) return { ok: false, error: `第 ${i + 1} 行环境变量格式需为 KEY=VALUE` }
+    if (eq <= 0) return { ok: false, error: tpl`Environment variable on line ${i + 1} must be in KEY=VALUE format` }
     const key = line.slice(0, eq).trim()
     const val = line.slice(eq + 1)
-    if (!key) return { ok: false, error: `第 ${i + 1} 行环境变量缺少键名` }
+    if (!key) return { ok: false, error: tpl`Environment variable on line ${i + 1} is missing a key` }
     value[key] = val
   }
   return { ok: true, value }
@@ -194,10 +195,10 @@ function parseHeaderLines(raw: string): { ok: true; value: Record<string, string
     const colon = line.indexOf(":")
     const eq = line.indexOf("=")
     const sep = colon > 0 && (eq < 0 || colon < eq) ? colon : eq
-    if (sep <= 0) return { ok: false, error: `第 ${i + 1} 行请求头格式需为 Name: Value` }
+    if (sep <= 0) return { ok: false, error: tpl`Line ${i + 1}: Request header must be in Name: Value format` }
     const key = line.slice(0, sep).trim()
     const val = line.slice(sep + 1).trim()
-    if (!key) return { ok: false, error: `第 ${i + 1} 行请求头缺少名称` }
+    if (!key) return { ok: false, error: tpl`Line ${i + 1}: Request header is missing a name` }
     value[key] = val
   }
   return { ok: true, value }
@@ -319,7 +320,7 @@ export function SettingsModal({
           <button
             type="button"
             className="settings-modal-close"
-            aria-label="关闭弹窗"
+            aria-label={t("Close dialog")}
             disabled={busy}
             onClick={onClose}
           >
@@ -334,7 +335,7 @@ export function SettingsModal({
 }
 
 /* ------------------------------------------------------------------ */
-/* 1. 供应商配置弹窗                                                    */
+/* 1. Provider config modal                                             */
 /* ------------------------------------------------------------------ */
 
 export interface ProviderConfigModalProps {
@@ -392,15 +393,15 @@ export function ProviderConfigModal({ open, initialProvider, onClose, onSave, on
     const trimmedBaseUrl = baseUrl.trim()
     const trimmedKey = apiKey.trim()
     if (!trimmedId) {
-      setError("请填写供应商 ID（例如 openai、deepseek 或自定义标识）")
+      setError(t("Please enter a provider ID (e.g. openai, deepseek, or a custom identifier)"))
       return
     }
     if (/[\s/\\]/.test(trimmedId)) {
-      setError("供应商 ID 不能包含空格或斜杠")
+      setError(t("Provider ID cannot contain spaces or slashes"))
       return
     }
     if (trimmedBaseUrl && !isValidHttpUrl(trimmedBaseUrl)) {
-      setError("接口地址需以 http:// 或 https:// 开头")
+      setError(t("Endpoint URL must start with http:// or https://"))
       return
     }
     setError(null)
@@ -449,15 +450,15 @@ export function ProviderConfigModal({ open, initialProvider, onClose, onSave, on
   }
 
   const keyHintParts = [
-    initialProvider?.apiKeySource ? `来源：${initialProvider.apiKeySource}` : null,
+    initialProvider?.apiKeySource ? tpl`Source: ${initialProvider.apiKeySource}` : null,
     initialProvider?.apiKeyHint ? localizeServerMessage(initialProvider.apiKeyHint) : null,
   ].filter(Boolean)
 
   return (
     <SettingsModal
       open={open}
-      title={isEdit ? `配置供应商 · ${initialProvider?.id}` : "添加供应商"}
-      subtitle={isEdit ? "修改连接参数或更新 API 密钥；留空密钥将保持原值不变。" : "配置兼容 OpenAI / Anthropic / Google 接口的模型供应商"}
+      title={isEdit ? tpl`Configure provider · ${initialProvider?.id}` : t("Add provider")}
+      subtitle={isEdit ? t("Modify connection settings or update the API key; leave the key blank to keep the current value.") : t("Configure model providers compatible with OpenAI / Anthropic / Google APIs")}
       busy={busy}
       onClose={onClose}
     >
@@ -470,13 +471,13 @@ export function ProviderConfigModal({ open, initialProvider, onClose, onSave, on
           ) : null}
 
           <label className="settings-modal-field">
-            <span className="settings-modal-label">供应商 ID *</span>
+            <span className="settings-modal-label">{t("Provider ID *")}</span>
             <input
               type="text"
               className="settings-modal-input settings-modal-mono"
               value={id}
               onChange={(e) => setId(e.target.value)}
-              placeholder="例如 deepseek、my-relay"
+              placeholder={t("e.g. deepseek, my-relay")}
               readOnly={isEdit}
               disabled={busy}
               autoComplete="off"
@@ -485,19 +486,19 @@ export function ProviderConfigModal({ open, initialProvider, onClose, onSave, on
           </label>
 
           <label className="settings-modal-field">
-            <span className="settings-modal-label">显示名称（可选）</span>
+            <span className="settings-modal-label">{t("Display name (optional)")}</span>
             <input
               type="text"
               className="settings-modal-input"
               value={name}
               onChange={(e) => setName(e.target.value)}
-              placeholder="例如 DeepSeek 中转"
+              placeholder={t("e.g. DeepSeek Relay")}
               disabled={busy}
             />
           </label>
 
           <label className="settings-modal-field">
-            <span className="settings-modal-label">接口协议</span>
+            <span className="settings-modal-label">{t("API protocol")}</span>
             <select
               className="settings-modal-select"
               value={api}
@@ -507,7 +508,7 @@ export function ProviderConfigModal({ open, initialProvider, onClose, onSave, on
               }}
               disabled={busy}
             >
-              <option value="">自动 / 默认（仅内置供应商适用）</option>
+              <option value="">{t("Auto / Default (for built-in providers only)")}</option>
               {extraApi ? <option value={extraApi}>{extraApi}</option> : null}
               {apiOptions.map((item) => (
                 <option key={item.value} value={item.value}>
@@ -518,7 +519,7 @@ export function ProviderConfigModal({ open, initialProvider, onClose, onSave, on
           </label>
 
           <label className="settings-modal-field">
-            <span className="settings-modal-label">接口地址（Base URL）</span>
+            <span className="settings-modal-label">{t("Endpoint URL (Base URL)")}</span>
             <input
               type="url"
               className="settings-modal-input settings-modal-mono"
@@ -541,7 +542,7 @@ export function ProviderConfigModal({ open, initialProvider, onClose, onSave, on
                 setApiKey(e.target.value)
                 if (e.target.value.trim()) setClearApiKey(false)
               }}
-              placeholder={initialProvider?.hasApiKey ? "已配置密钥（留空保持不变）" : "sk-..."}
+              placeholder={initialProvider?.hasApiKey ? t("Configured key (leave blank to keep unchanged)") : "sk-..."}
               disabled={busy}
               autoComplete="new-password"
             />
@@ -556,7 +557,7 @@ export function ProviderConfigModal({ open, initialProvider, onClose, onSave, on
                 onChange={(e) => setClearApiKey(e.target.checked)}
                 disabled={busy || apiKey.trim().length > 0}
               />
-              <span>清除已存储的 API Key</span>
+              <span>{t("Clear stored API Key")}</span>
             </label>
           ) : null}
 
@@ -570,7 +571,7 @@ export function ProviderConfigModal({ open, initialProvider, onClose, onSave, on
               }}
               disabled={busy}
             />
-            <span>发送 Authorization: Bearer 请求头（OpenAI 兼容端点推荐开启）</span>
+            <span>{t("Send Authorization: Bearer header (recommended for OpenAI-compatible endpoints)")}</span>
           </label>
         </div>
 
@@ -582,15 +583,13 @@ export function ProviderConfigModal({ open, initialProvider, onClose, onSave, on
               disabled={busy}
               onClick={() => void handleDelete()}
             >
-              {deleting ? "删除中…" : confirmDelete ? "确认删除供应商？" : "删除供应商"}
+              {deleting ? t("Deleting…") : confirmDelete ? t("Confirm provider deletion?") : t("Delete provider")}
             </button>
           ) : null}
           <span className="settings-modal-spacer" />
-          <button type="button" className="settings-modal-btn settings-modal-btn--ghost" disabled={busy} onClick={onClose}>
-            取消
-          </button>
+          <button type="button" className="settings-modal-btn settings-modal-btn--ghost" disabled={busy} onClick={onClose}>{t("Cancel")}</button>
           <button type="submit" className="settings-modal-btn settings-modal-btn--primary" disabled={busy}>
-            {saving ? "保存中…" : "保存"}
+            {saving ? t("Saving…") : t("Save")}
           </button>
         </div>
       </form>
@@ -599,7 +598,7 @@ export function ProviderConfigModal({ open, initialProvider, onClose, onSave, on
 }
 
 /* ------------------------------------------------------------------ */
-/* 2. 模型配置弹窗                                                      */
+/* 2. Model config modal                                                */
 /* ------------------------------------------------------------------ */
 
 export interface ModelConfigModalProps {
@@ -724,17 +723,17 @@ export function ModelConfigModal({
 
   const contextHint =
     contextPlan.source === "pi-catalog" && contextPlan.officialMax
-      ? `已匹配 pi 官方目录 · 上限 ${formatTokenPresetLabel(contextPlan.officialMax)}`
+      ? tpl`Matched pi official catalog · max ${formatTokenPresetLabel(contextPlan.officialMax)}`
       : contextPlan.source === "official-family" && contextPlan.officialMax
-        ? `已匹配官方参考规格 · 上限 ${formatTokenPresetLabel(contextPlan.officialMax)}`
-        : "未匹配官方规格，可选常用档位或自定义"
+        ? tpl`Matched official reference spec · max ${formatTokenPresetLabel(contextPlan.officialMax)}`
+        : t("No official spec matched; pick a preset or customize")
 
   const outputHint =
     outputPlan.source === "pi-catalog" && outputPlan.officialMax
-      ? `已匹配 pi 官方目录 · 上限 ${formatTokenPresetLabel(outputPlan.officialMax)}`
+      ? tpl`Matched pi official catalog · max ${formatTokenPresetLabel(outputPlan.officialMax)}`
       : outputPlan.source === "official-family" && outputPlan.officialMax
-        ? `已匹配官方参考规格 · 上限 ${formatTokenPresetLabel(outputPlan.officialMax)}`
-        : "未匹配官方规格，可选常用档位或自定义"
+        ? tpl`Matched official reference spec · max ${formatTokenPresetLabel(outputPlan.officialMax)}`
+        : t("No official spec matched; pick a preset or customize")
 
   const busy = saving || deleting
   const extraApi = initialModel?.api && !API_TYPE_OPTIONS.some((item) => item.value === initialModel.api)
@@ -746,23 +745,23 @@ export function ModelConfigModal({
     if (busy) return
     const trimmedId = id.trim()
     if (!trimmedId) {
-      setError("请填写模型 ID")
+      setError(t("Please enter a model ID"))
       return
     }
     if (/\s/.test(trimmedId)) {
-      setError("模型 ID 不能包含空格")
+      setError(t("Model ID cannot contain spaces"))
       return
     }
     const trimmedBaseUrl = baseUrl.trim()
     if (trimmedBaseUrl && !isValidHttpUrl(trimmedBaseUrl)) {
-      setError("接口地址需为完整的 http:// 或 https:// URL")
+      setError(t("Endpoint URL must be a complete http:// or https:// URL"))
       return
     }
     let parsedCw: number | undefined
     if (contextWindow.trim()) {
       const n = Number(contextWindow.trim())
       if (!Number.isSafeInteger(n) || n <= 0 || n > 10_000_000) {
-        setError("上下文窗口需为正整数（1 - 10,000,000）")
+        setError(t("Context window must be a positive integer (1 - 10,000,000)"))
         return
       }
       parsedCw = n
@@ -771,7 +770,7 @@ export function ModelConfigModal({
     if (maxTokens.trim()) {
       const n = Number(maxTokens.trim())
       if (!Number.isSafeInteger(n) || n <= 0 || n > 2_000_000) {
-        setError("最大输出 Token 需为正整数（1 - 2,000,000）")
+        setError(t("Maximum output tokens must be a positive integer (1 - 2,000,000)"))
         return
       }
       parsedMt = n
@@ -834,8 +833,8 @@ export function ModelConfigModal({
   return (
     <SettingsModal
       open={open}
-      title={isEdit ? `编辑模型 · ${initialModel?.id}` : "添加模型"}
-      subtitle={`所属供应商：${providerLabel || providerId}`}
+      title={isEdit ? tpl`Edit model · ${initialModel?.id}` : t("Add model")}
+      subtitle={tpl`Provider: ${providerLabel || providerId}`}
       busy={busy}
       onClose={onClose}
     >
@@ -848,13 +847,13 @@ export function ModelConfigModal({
           ) : null}
 
           <label className="settings-modal-field">
-            <span className="settings-modal-label">模型 ID *</span>
+            <span className="settings-modal-label">{t("Model ID *")}</span>
             <input
               type="text"
               className="settings-modal-input settings-modal-mono"
               value={id}
               onChange={(e) => setId(e.target.value)}
-              placeholder="例如 deepseek-chat、gpt-4o"
+              placeholder={t("e.g. deepseek-chat, gpt-4o")}
               readOnly={isEdit}
               disabled={busy}
               autoComplete="off"
@@ -863,26 +862,26 @@ export function ModelConfigModal({
           </label>
 
           <label className="settings-modal-field">
-            <span className="settings-modal-label">显示名称（可选）</span>
+            <span className="settings-modal-label">{t("Display name (optional)")}</span>
             <input
               type="text"
               className="settings-modal-input"
               value={name}
               onChange={(e) => setName(e.target.value)}
-              placeholder="留空则显示模型 ID"
+              placeholder={t("Leave blank to display the model ID")}
               disabled={busy}
             />
           </label>
 
           <label className="settings-modal-field">
-            <span className="settings-modal-label">接口协议（可选覆盖）</span>
+            <span className="settings-modal-label">{t("API protocol (optional override)")}</span>
             <select
               className="settings-modal-select"
               value={api}
               onChange={(e) => setApi(e.target.value)}
               disabled={busy}
             >
-              <option value="">继承供应商默认</option>
+              <option value="">{t("Inherit provider default")}</option>
               {extraApi ? <option value={extraApi}>{extraApi}</option> : null}
               {API_TYPE_OPTIONS.map((item) => (
                 <option key={item.value} value={item.value}>
@@ -893,13 +892,13 @@ export function ModelConfigModal({
           </label>
 
           <label className="settings-modal-field">
-            <span className="settings-modal-label">接口地址 Base URL（可选覆盖）</span>
+            <span className="settings-modal-label">{t("Endpoint Base URL (optional override)")}</span>
             <input
               type="url"
               className="settings-modal-input settings-modal-mono"
               value={baseUrl}
               onChange={(e) => setBaseUrl(e.target.value)}
-              placeholder="留空继承供应商地址，例如 https://39api.cn"
+              placeholder={t("Leave blank to inherit the provider URL, e.g. https://39api.cn")}
               disabled={busy}
               autoComplete="off"
               spellCheck={false}
@@ -908,7 +907,7 @@ export function ModelConfigModal({
 
           <div className="settings-modal-row2">
             <label className="settings-modal-field">
-              <span className="settings-modal-label">上下文窗口（可选）</span>
+              <span className="settings-modal-label">{t("Context window (optional)")}</span>
               <select
                 className="settings-modal-select"
                 data-settings-model-context-select=""
@@ -939,7 +938,7 @@ export function ModelConfigModal({
                   className="settings-modal-input settings-modal-mono"
                   value={contextWindow}
                   onChange={(e) => setContextWindow(e.target.value)}
-                  placeholder="例如 128000"
+                  placeholder={t("e.g. 128000")}
                   disabled={busy}
                 />
               ) : null}
@@ -948,7 +947,7 @@ export function ModelConfigModal({
               </span>
             </label>
             <label className="settings-modal-field">
-              <span className="settings-modal-label">最大输出 Token（可选）</span>
+              <span className="settings-modal-label">{t("Maximum output tokens (optional)")}</span>
               <select
                 className="settings-modal-select"
                 data-settings-model-output-select=""
@@ -979,7 +978,7 @@ export function ModelConfigModal({
                   className="settings-modal-input settings-modal-mono"
                   value={maxTokens}
                   onChange={(e) => setMaxTokens(e.target.value)}
-                  placeholder="例如 8192"
+                  placeholder={t("e.g. 8192")}
                   disabled={busy}
                 />
               ) : null}
@@ -996,7 +995,7 @@ export function ModelConfigModal({
               onChange={(e) => setReasoning(e.target.checked)}
               disabled={busy}
             />
-            <span>支持推理 / Thinking 模式</span>
+            <span>{t("Supports reasoning / Thinking mode")}</span>
           </label>
 
           <label className="settings-modal-check">
@@ -1006,7 +1005,7 @@ export function ModelConfigModal({
               onChange={(e) => setSupportsImage(e.target.checked)}
               disabled={busy}
             />
-            <span>支持图片输入（Vision）</span>
+            <span>{t("Supports image input (Vision)")}</span>
           </label>
         </div>
 
@@ -1018,15 +1017,13 @@ export function ModelConfigModal({
               disabled={busy}
               onClick={() => void handleDelete()}
             >
-              {deleting ? "删除中…" : confirmDelete ? "确认删除模型？" : "删除模型"}
+              {deleting ? t("Deleting…") : confirmDelete ? t("Confirm model deletion?") : t("Delete model")}
             </button>
           ) : null}
           <span className="settings-modal-spacer" />
-          <button type="button" className="settings-modal-btn settings-modal-btn--ghost" disabled={busy} onClick={onClose}>
-            取消
-          </button>
+          <button type="button" className="settings-modal-btn settings-modal-btn--ghost" disabled={busy} onClick={onClose}>{t("Cancel")}</button>
           <button type="submit" className="settings-modal-btn settings-modal-btn--primary" disabled={busy}>
-            {saving ? "保存中…" : "保存"}
+            {saving ? t("Saving…") : t("Save")}
           </button>
         </div>
       </form>
@@ -1035,7 +1032,7 @@ export function ModelConfigModal({
 }
 
 /* ------------------------------------------------------------------ */
-/* 3. MCP 服务器配置弹窗                                                */
+/* 3. MCP server config modal                                           */
 /* ------------------------------------------------------------------ */
 
 export interface McpServerModalProps {
@@ -1106,11 +1103,11 @@ export function McpServerModal({ open, initialServer, onClose, onSave, onDelete 
     if (busy) return
     const trimmedName = name.trim()
     if (!trimmedName) {
-      setError("请填写服务器名称")
+      setError(t("Please enter a server name"))
       return
     }
     if (/\s/.test(trimmedName)) {
-      setError("服务器名称不能包含空格")
+      setError(t("Server name cannot contain spaces"))
       return
     }
 
@@ -1118,7 +1115,7 @@ export function McpServerModal({ open, initialServer, onClose, onSave, onDelete 
     if (timeout.trim()) {
       const n = Number(timeout.trim())
       if (!Number.isSafeInteger(n) || n < 100 || n > 600_000) {
-        setError("超时时间需为整数（100 - 600,000 毫秒）")
+        setError(t("Timeout must be an integer (100 - 600,000 ms)"))
         return
       }
       parsedTimeout = n
@@ -1127,7 +1124,7 @@ export function McpServerModal({ open, initialServer, onClose, onSave, onDelete 
     if (transport === "stdio") {
       const trimmedCmd = command.trim()
       if (!trimmedCmd) {
-        setError("stdio 传输需填写启动命令")
+        setError(t("Startup command is required for stdio transport"))
         return
       }
       const envParsed = parseEnvLines(envText)
@@ -1166,7 +1163,7 @@ export function McpServerModal({ open, initialServer, onClose, onSave, onDelete 
 
     const trimmedUrl = url.trim()
     if (!trimmedUrl || !isValidHttpUrl(trimmedUrl)) {
-      setError("请填写以 http:// 或 https:// 开头的服务器地址")
+      setError(t("Please enter a server URL starting with http:// or https://"))
       return
     }
     const keepRedactedUrl = isEdit && Boolean(initialServer?.hasUrlQuery) && trimmedUrl === (initialServer?.url ?? "").trim()
@@ -1227,8 +1224,8 @@ export function McpServerModal({ open, initialServer, onClose, onSave, onDelete 
   return (
     <SettingsModal
       open={open}
-      title={isEdit ? `配置 MCP 服务器 · ${initialServer?.name}` : "添加 MCP 服务器"}
-      subtitle="写入所连设备的 mcp.json；保存后新建会话或重连生效。"
+      title={isEdit ? tpl`Configure MCP server · ${initialServer?.name}` : t("Add MCP server")}
+      subtitle={t("Writes to the connected device's mcp.json; changes take effect when you start a new session or reconnect.")}
       busy={busy}
       onClose={onClose}
     >
@@ -1242,20 +1239,20 @@ export function McpServerModal({ open, initialServer, onClose, onSave, onDelete 
 
           <div className="settings-modal-row2">
             <label className="settings-modal-field">
-              <span className="settings-modal-label">服务器名称 *</span>
+              <span className="settings-modal-label">{t("Server name *")}</span>
               <input
                 type="text"
                 className="settings-modal-input settings-modal-mono"
                 value={name}
                 onChange={(e) => setName(e.target.value)}
-                placeholder="例如 filesystem、github"
+                placeholder={t("e.g. filesystem, github")}
                 disabled={busy}
                 autoComplete="off"
                 spellCheck={false}
               />
             </label>
             <label className="settings-modal-field">
-              <span className="settings-modal-label">传输方式</span>
+              <span className="settings-modal-label">{t("Transport")}</span>
               <select
                 className="settings-modal-select"
                 value={transport}
@@ -1274,13 +1271,13 @@ export function McpServerModal({ open, initialServer, onClose, onSave, onDelete 
           {transport === "stdio" ? (
             <>
               <label className="settings-modal-field">
-                <span className="settings-modal-label">启动命令 *</span>
+                <span className="settings-modal-label">{t("Startup command *")}</span>
                 <input
                   type="text"
                   className="settings-modal-input settings-modal-mono"
                   value={command}
                   onChange={(e) => setCommand(e.target.value)}
-                  placeholder="例如 npx、uvx、node"
+                  placeholder={t("e.g. npx, uvx, node")}
                   disabled={busy}
                   autoComplete="off"
                   spellCheck={false}
@@ -1288,13 +1285,13 @@ export function McpServerModal({ open, initialServer, onClose, onSave, onDelete 
               </label>
 
               <label className="settings-modal-field">
-                <span className="settings-modal-label">命令参数（空格分隔，支持引号）</span>
+                <span className="settings-modal-label">{t("Command arguments (space-separated, quotes supported)")}</span>
                 <input
                   type="text"
                   className="settings-modal-input settings-modal-mono"
                   value={argsText}
                   onChange={(e) => setArgsText(e.target.value)}
-                  placeholder="例如 -y @modelcontextprotocol/server-filesystem /path"
+                  placeholder={t("e.g. -y @modelcontextprotocol/server-filesystem /path")}
                   disabled={busy}
                   autoComplete="off"
                   spellCheck={false}
@@ -1302,7 +1299,7 @@ export function McpServerModal({ open, initialServer, onClose, onSave, onDelete 
               </label>
 
               <label className="settings-modal-field">
-                <span className="settings-modal-label">环境变量（每行 KEY=VALUE，可选）</span>
+                <span className="settings-modal-label">{t("Environment variables (one KEY=VALUE per line, optional)")}</span>
                 <textarea
                   rows={2}
                   className="settings-modal-textarea settings-modal-mono"
@@ -1313,7 +1310,7 @@ export function McpServerModal({ open, initialServer, onClose, onSave, onDelete 
                   }}
                   placeholder={
                     initialServer?.envKeys?.length
-                      ? `已配置键：${initialServer.envKeys.join(", ")}（留空保持不变）`
+                      ? tpl`Configured keys: ${initialServer.envKeys.join(", ")} (leave blank to keep unchanged)`
                       : "API_TOKEN=..."
                   }
                   disabled={busy}
@@ -1327,14 +1324,14 @@ export function McpServerModal({ open, initialServer, onClose, onSave, onDelete 
                     onChange={(e) => setClearEnv(e.target.checked)}
                     disabled={busy || envText.trim().length > 0}
                   />
-                  <span>清除已有环境变量（{initialServer.envKeys.join(", ")}）</span>
+                  <span>{t("Clear existing environment variables (")}{initialServer.envKeys.join(", ")}{t(")")}</span>
                 </label>
               ) : null}
             </>
           ) : (
             <>
               <label className="settings-modal-field">
-                <span className="settings-modal-label">服务器 URL *</span>
+                <span className="settings-modal-label">{t("Server URL *")}</span>
                 <input
                   type="url"
                   className="settings-modal-input settings-modal-mono"
@@ -1346,12 +1343,12 @@ export function McpServerModal({ open, initialServer, onClose, onSave, onDelete 
                   spellCheck={false}
                 />
                 {isEdit && initialServer?.hasUrlQuery && url.trim() === (initialServer.url ?? "").trim() ? (
-                  <span className="settings-modal-hint">当前 URL 含已脱敏的查询参数；不改动此项将保留原完整地址。</span>
+                  <span className="settings-modal-hint">{t("The current URL contains a redacted query parameter; leaving this unchanged will preserve the original full address.")}</span>
                 ) : null}
               </label>
 
               <label className="settings-modal-field">
-                <span className="settings-modal-label">请求头（每行 Name: Value，可选）</span>
+                <span className="settings-modal-label">{t("Request headers (one per line, Name: Value, optional)")}</span>
                 <textarea
                   rows={2}
                   className="settings-modal-textarea settings-modal-mono"
@@ -1362,7 +1359,7 @@ export function McpServerModal({ open, initialServer, onClose, onSave, onDelete 
                   }}
                   placeholder={
                     initialServer?.headerKeys?.length
-                      ? `已配置请求头：${initialServer.headerKeys.join(", ")}（留空保持不变）`
+                      ? tpl`Configured request headers: ${initialServer.headerKeys.join(", ")} (leave blank to keep unchanged)`
                       : "Authorization: Bearer ..."
                   }
                   disabled={busy}
@@ -1376,7 +1373,7 @@ export function McpServerModal({ open, initialServer, onClose, onSave, onDelete 
                     onChange={(e) => setClearHeaders(e.target.checked)}
                     disabled={busy || headersText.trim().length > 0}
                   />
-                  <span>清除已有请求头（{initialServer.headerKeys.join(", ")}）</span>
+                  <span>{t("Clear existing request headers (")}{initialServer.headerKeys.join(", ")}{t(")")}</span>
                 </label>
               ) : null}
             </>
@@ -1384,7 +1381,7 @@ export function McpServerModal({ open, initialServer, onClose, onSave, onDelete 
 
           <div className="settings-modal-row2">
             <label className="settings-modal-field">
-              <span className="settings-modal-label">工具曝光档</span>
+              <span className="settings-modal-label">{t("Tool exposure tier")}</span>
               <select
                 className="settings-modal-select"
                 value={exposure}
@@ -1399,7 +1396,7 @@ export function McpServerModal({ open, initialServer, onClose, onSave, onDelete 
               </select>
             </label>
             <label className="settings-modal-field">
-              <span className="settings-modal-label">超时（毫秒，可选）</span>
+              <span className="settings-modal-label">{t("Timeout (ms, optional)")}</span>
               <input
                 type="number"
                 min={100}
@@ -1408,20 +1405,20 @@ export function McpServerModal({ open, initialServer, onClose, onSave, onDelete 
                 className="settings-modal-input settings-modal-mono"
                 value={timeout}
                 onChange={(e) => setTimeout(e.target.value)}
-                placeholder="例如 30000"
+                placeholder={t("e.g. 30000")}
                 disabled={busy}
               />
             </label>
           </div>
 
           <label className="settings-modal-field">
-            <span className="settings-modal-label">说明（可选）</span>
+            <span className="settings-modal-label">{t("Description (optional)")}</span>
             <input
               type="text"
               className="settings-modal-input"
               value={description}
               onChange={(e) => setDescription(e.target.value)}
-              placeholder="用途备注"
+              placeholder={t("Usage notes")}
               disabled={busy}
             />
           </label>
@@ -1433,7 +1430,7 @@ export function McpServerModal({ open, initialServer, onClose, onSave, onDelete 
               onChange={(e) => setEnabled(e.target.checked)}
               disabled={busy}
             />
-            <span>保存后启用此服务器</span>
+            <span>{t("Enable this server after saving")}</span>
           </label>
         </div>
 
@@ -1445,15 +1442,13 @@ export function McpServerModal({ open, initialServer, onClose, onSave, onDelete 
               disabled={busy}
               onClick={() => void handleDelete()}
             >
-              {deleting ? "删除中…" : confirmDelete ? "确认删除服务器？" : "删除服务器"}
+              {deleting ? t("Deleting…") : confirmDelete ? t("Confirm delete server?") : t("Delete server")}
             </button>
           ) : null}
           <span className="settings-modal-spacer" />
-          <button type="button" className="settings-modal-btn settings-modal-btn--ghost" disabled={busy} onClick={onClose}>
-            取消
-          </button>
+          <button type="button" className="settings-modal-btn settings-modal-btn--ghost" disabled={busy} onClick={onClose}>{t("Cancel")}</button>
           <button type="submit" className="settings-modal-btn settings-modal-btn--primary" disabled={busy}>
-            {saving ? "保存中…" : "保存"}
+            {saving ? t("Saving…") : t("Save")}
           </button>
         </div>
       </form>
@@ -1462,7 +1457,7 @@ export function McpServerModal({ open, initialServer, onClose, onSave, onDelete 
 }
 
 /* ------------------------------------------------------------------ */
-/* 4. 按供应商拉取模型选择弹窗                                          */
+/* 4. Fetch-models selection modal by provider                          */
 /* ------------------------------------------------------------------ */
 
 export interface FetchedProviderModel {
@@ -1520,7 +1515,7 @@ export function ProviderModelsFetchModal({
     setOnlyNew(false)
     setSaving(false)
     setError(null)
-    // 如果新发现模型数量较少（<= 12），默认全选方便直接导入；数量较多时留给用户搜索勾选，避免一次把菜单刷爆。
+    // Preselect all when newly discovered count is small (<= 12) for quick import; otherwise let users search/pick to avoid flooding.
     const freshIds = result.models.filter((m) => !result.existingIds.includes(m.id)).map((m) => m.id)
     setSelectedIds(freshIds.length > 0 && freshIds.length <= 12 ? freshIds : [])
   }, [open, result])
@@ -1558,7 +1553,7 @@ export function ProviderModelsFetchModal({
     if (!result || saving) return
     const chosen = result.models.filter((m) => selectedSet.has(m.id))
     if (chosen.length === 0) {
-      setError("请至少勾选一个要导入的模型")
+      setError(t("Select at least one model to import"))
       return
     }
     setSaving(true)
@@ -1575,13 +1570,13 @@ export function ProviderModelsFetchModal({
 
   const totalFound = result?.totalFound ?? 0
   const subtitle = result
-    ? `${result.endpoint ? `来源 ${result.endpoint} · ` : ""}共发现 ${totalFound} 个可用模型${result.truncated ? `（展示前 ${result.models.length} 个）` : ""}`
+    ? tpl`${result.endpoint ? tpl`Source ${result.endpoint} · ` : ""}Found ${totalFound} available models${result.truncated ? tpl` (showing first ${result.models.length})` : ""}`
     : ""
 
   return (
     <SettingsModal
       open={open && Boolean(result)}
-      title={`拉取模型 · ${providerLabel || result?.provider || ""}`}
+      title={tpl`Fetch models · ${providerLabel || result?.provider || ""}`}
       subtitle={subtitle}
       busy={saving}
       onClose={onClose}
@@ -1598,8 +1593,8 @@ export function ProviderModelsFetchModal({
             <input
               type="search"
               className="settings-modal-input"
-              aria-label="搜索模型"
-              placeholder="搜索模型 ID 或名称…"
+              aria-label={t("Search models")}
+              placeholder={t("Search model ID or name…")}
               value={query}
               onChange={(e) => setQuery(e.target.value)}
               disabled={saving}
@@ -1613,36 +1608,32 @@ export function ProviderModelsFetchModal({
                 onChange={(e) => setOnlyNew(e.target.checked)}
                 disabled={saving}
               />
-              <span>仅看未添加</span>
+              <span>{t("Not added only")}</span>
             </label>
           </div>
 
           <div className="settings-fetch-actions">
-            <span>{`已选 ${selectedIds.length} / ${result?.models.length ?? 0} 个`}</span>
+            <span>{tpl`${selectedIds.length} / ${result?.models.length ?? 0} selected`}</span>
             <span className="settings-fetch-quick">
               <button
                 type="button"
                 className="settings-fetch-link"
                 disabled={saving || filtered.length === 0}
                 onClick={selectVisible}
-              >
-                全选当前未添加
-              </button>
+              >{t("Select all not added")}</button>
               <button
                 type="button"
                 className="settings-fetch-link"
                 disabled={saving || selectedIds.length === 0}
                 onClick={clearSelected}
-              >
-                清空选择
-              </button>
+              >{t("Clear selection")}</button>
             </span>
           </div>
 
-          <div className="settings-fetch-list" role="group" aria-label="拉取到的模型列表">
+          <div className="settings-fetch-list" role="group" aria-label={t("Fetched model list")}>
             {filtered.length === 0 ? (
               <div className="settings-fetch-empty">
-                {totalFound === 0 ? "该供应商接口未返回任何可用模型" : "没有匹配的模型"}
+                {totalFound === 0 ? t("This provider endpoint returned no available models") : t("No matching models")}
               </div>
             ) : (
               filtered.map((model) => {
@@ -1652,8 +1643,8 @@ export function ProviderModelsFetchModal({
                 const mt = formatTokenShort(model.maxTokens)
                 const metaParts = [
                   model.name && model.name !== model.id ? model.name : null,
-                  cw ? `上下文 ${cw}` : null,
-                  mt ? `输出 ${mt}` : null,
+                  cw ? tpl`Context ${cw}` : null,
+                  mt ? tpl`Output ${mt}` : null,
                 ].filter(Boolean)
                 return (
                   <label key={model.id} className="settings-fetch-item">
@@ -1666,9 +1657,9 @@ export function ProviderModelsFetchModal({
                     <span className="settings-fetch-item-main">
                       <span className="settings-fetch-item-head">
                         <span className="settings-fetch-item-id">{model.id}</span>
-                        {already ? <span className="settings-fetch-tag">已添加</span> : null}
-                        {model.reasoning ? <span className="settings-fetch-tag">推理</span> : null}
-                        {model.input?.includes("image") ? <span className="settings-fetch-tag">图片</span> : null}
+                        {already ? <span className="settings-fetch-tag">{t("Added")}</span> : null}
+                        {model.reasoning ? <span className="settings-fetch-tag">{t("Reasoning")}</span> : null}
+                        {model.input?.includes("image") ? <span className="settings-fetch-tag">{t("Image")}</span> : null}
                       </span>
                       {metaParts.length > 0 ? (
                         <span className="settings-fetch-item-meta">{metaParts.join(" · ")}</span>
@@ -1682,17 +1673,15 @@ export function ProviderModelsFetchModal({
         </div>
 
         <div className="settings-modal-foot">
-          <span className="settings-modal-hint">已有模型会保留原自定义参数，不会覆盖</span>
+          <span className="settings-modal-hint">{t("Existing models keep their custom settings and will not be overwritten")}</span>
           <span className="settings-modal-spacer" />
-          <button type="button" className="settings-modal-btn settings-modal-btn--ghost" disabled={saving} onClick={onClose}>
-            取消
-          </button>
+          <button type="button" className="settings-modal-btn settings-modal-btn--ghost" disabled={saving} onClick={onClose}>{t("Cancel")}</button>
           <button
             type="submit"
             className="settings-modal-btn settings-modal-btn--primary"
             disabled={saving || selectedIds.length === 0}
           >
-            {saving ? "导入中…" : `导入选中模型（${selectedIds.length}）`}
+            {saving ? t("Importing…") : tpl`Import selected (${selectedIds.length})`}
           </button>
         </div>
       </form>

@@ -188,7 +188,7 @@ export function hydrateAutoEnv(
         } catch {}
       }
     } catch (e: any) {
-      log("读取自动配置文件失败:", envFile, e?.message || String(e));
+      log("Failed to read auto-config file:", envFile, e?.message || String(e));
     }
   }
 
@@ -351,11 +351,11 @@ export function maybeSpawnAutoAttach(opts: {
     });
     if (child && typeof child.unref === "function") child.unref();
     const pid = child && typeof child.pid === "number" ? child.pid : undefined;
-    log("未检测到运行中的 attach 窗口，已自动在后台静默启动 attach" + (pid ? ` (pid=${pid})` : ""));
+    log("No active attach window detected; silently started background attach" + (pid ? ` (pid=${pid})` : ""));
     return { spawned: true, reason: "spawned", pid };
   } catch (e: any) {
     try { fsImpl.unlinkSync(lockFile); } catch {}
-    log("自动后台启动 attach 失败:", e?.message || String(e));
+    log("Failed to auto-start background attach:", e?.message || String(e));
     return { spawned: false, reason: "spawn_error" };
   }
 }

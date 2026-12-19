@@ -1,24 +1,24 @@
 /**
- * P10.3「使用活动」mock 数据生成器（**dev-only**，确定性，无随机/无 wall clock）。
+ * P10.3 "Usage activity" mock data generator (**dev-only**, deterministic, no Math.random / wall clock).
  *
- * 只被 dev 画廊 / mock 工装 / 单测 import；生产入口不引用本目录，也不 import `usage-fixtures/*.json`
- * （那份 JSON 是给 UI 线/验证线参考的静态快照，正式 mock 走本生成器）。
+ * Imported only by dev galleries / mock harnesses / unit tests; production entrypoints never import this folder or `usage-fixtures/*.json`
+ * (those JSON files are static reference snapshots for UI/verification lanes; official mocks use this generator).
  *
- * 契约：`ui/src/pi/usage/types.ts` 的 `usage.activity.v1`（`UsageSnapshotV1`）。
- * 口径（与 arch `p10-usage-data-plan.md` 一致）：
- * - tokens.total = assistant `usage.totalTokens` 按天求和（API 处理量口径，不是「输入内容量」）；
- * - messages.user 只数 role=user；sessions = 当晚开始的会话文件数；分天按设备本地时区；
- * - 不含 cost/content/cwd/title/path 等敏感字段（`validateUsageSnapshot` 会拒绝）。
+ * Contract: `usage.activity.v1` (`UsageSnapshotV1`) in `ui/src/pi/usage/types.ts`.
+ * Semantics (aligned with arch `p10-usage-data-plan.md`):
+ * - tokens.total = daily sum of assistant `usage.totalTokens` (API volume processed, not "input size");
+ * - messages.user counts role=user only; sessions = session files started that day; bucketing uses device local timezone;
+ * - contains no sensitive fields like cost/content/cwd/title/path (`validateUsageSnapshot` rejects them).
  *
- * 五组 fixture（见 `fixtures.ts`）：
- * - `design`   ：**设计对图样张，非自洽**（用户裁决）：严格保留设计稿数字（12.6M/3,214/24·30/9·6/214K 峰值/412·17/68·24·8），
- *                其中峰值显式覆盖为 214K；「↑38%」与「全年 18.9M·10 月 67%」不可同时由同一份日数据成立，对图以 18.9M/67% 为准（见 README）。
- * - `realistic`：**自洽数据**（e2e/数据正确性用）：365 天长尾 + 今天；近 30 天 12.6M Token / 3,214 用户消息 / 24 活跃天 / streak 9·当前 6；
- *                全年 18.9M、10 月占 67%；最活跃 10-22 = 412 消息 / 17 会话 / 86.4K Token；
- *                模型分布 68% / 24% / 8%（step-5-preview / step-3.7-flash / 其他）。
- * - `empty`    ：全新用户（`piUsageEmptySnapshot`）。
- * - `short`    ：12 天少数据（含 2 天断档，当前连续 3 天；旧称 sparse 的别名保留）。
- * - `longtail` ：365 天极端长尾（9 个高用量日占 80%），模型 8 行用于验证「前 4 + 其他」合并。
+ * Five fixtures (see `fixtures.ts`):
+ * - `design`   : **design diff sample, non-self-consistent** (user decision): keeps exact mockup numbers (12.6M/3,214/24·30/9·6/214K peak/412·17/68·24·8),
+ *                with peak explicitly overridden to 214K; "↑38%" and "annual 18.9M · Oct 67%" cannot both hold from one daily series, diff targets 18.9M/67% (see README).
+ * - `realistic`: **self-consistent** (for e2e / data correctness): 365-day long tail + today; last 30d 12.6M tokens / 3,214 user messages / 24 active days / streak 9 · current 6;
+ *                annual 18.9M, Oct 67%; most active 10-22 = 412 msgs / 17 sessions / 86.4K tokens;
+ *                model mix 68% / 24% / 8% (step-5-preview / step-3.7-flash / other).
+ * - `empty`    : brand-new user (`piUsageEmptySnapshot`).
+ * - `short`    : 12-day sparse series (2 gap days, current streak 3; legacy alias `sparse` preserved).
+ * - `longtail` : 365-day extreme long tail (9 peak days = 80%), 8 model rows to verify "Top 4 + Other" rollup.
  */
 import {
   addDaysToDayKey,
@@ -36,19 +36,19 @@ import {
 } from "../../usage/types.ts"
 import { piUsageEmptySnapshot } from "../../usage/validate.ts"
 
-/** mock「今天」（设备本地日；截图/断言基准，不读系统时钟） */
+/** Mock "today" (device local day; fixed baseline for screenshots/assertions, never reads system clock) */
 export const PI_UI_USAGE_MOCK_TODAY = "2026-10-27"
-/** mock 历史首日（365 天窗口：2025-10-28 → 2026-10-27） */
+/** First day of mock history (365-day window: 2025-10-28 -> 2026-10-27) */
 export const PI_UI_USAGE_MOCK_YEAR_START = "2025-10-28"
-/** 快照 generatedAt（2026-10-27 12:00 Asia/Shanghai 的 UTC ms） */
+/** Snapshot generatedAt (UTC ms for 2026-10-27 12:00 Asia/Shanghai) */
 export const PI_UI_USAGE_MOCK_GENERATED_AT = Date.UTC(2026, 9, 27, 4, 0, 0)
-/** mock 设备（Pi 语义：MacBook Pro） */
+/** Mock device (Pi semantics: MacBook Pro) */
 export const PI_UI_USAGE_MOCK_DEVICE_ID = "d-mbp"
-/** 设备本地时区（与 generatedAt 的本地日一致） */
+/** Device local timezone (matches local day of generatedAt) */
 export const PI_UI_USAGE_MOCK_TIMEZONE = { id: "Asia/Shanghai", offsetMinutes: 480 } as const
-/** 生成器 seed（固定常量；改 fixture 特征时换 seed 并同步快照） */
+/** Generator seeds (fixed constants; change seed and resync snapshots if fixture shape changes) */
 export const PI_UI_USAGE_MOCK_SEEDS = { normal: 20261027, short: 20261028, longtail: 20261029 } as const
-/** mock 快照的 coverage.scanMs（真实本机全量扫描实测 162ms；固定值保证确定性） */
+/** Mock coverage.scanMs (real full local scan measured ~162ms; fixed for determinism) */
 const MOCK_SCAN_MS = 162
 
 const WINDOW_DAYS = 30
@@ -56,7 +56,7 @@ const OCT_START = "2026-10-01"
 const OCT_PEAK_DAY = "2026-10-19"
 const OCT_MOST_ACTIVE_DAY = "2026-10-22"
 const OCT_INACTIVE_DAYS = ["2026-10-10", "2026-10-15", "2026-10-21"] as const
-/** normal 目标（只在本文件构造数据时使用；测试从 fixtures 元信息读取期望展示值） */
+/** Targets for `realistic` (used only inside this generator; tests read expectations from fixtures metadata) */
 const NORMAL_TARGETS = {
   yearTokens: 18_900_000,
   windowTokens: 12_600_000,
@@ -69,16 +69,16 @@ const NORMAL_TARGETS = {
   mostActiveUserMessages: 412,
   mostActiveSessions: 17,
   mostActiveTokens: 86_400,
-  /** 前 30 天（2026-08-29..2026-09-27）目标：Token 4.5M（环比 +180%）、用户消息 2,870（环比 +12%） */
+  /** Prior 30d (2026-08-29..2026-09-27) targets: 4.5M tokens (+180% MoM), 2,870 user messages (+12% MoM) */
   prevTokens: 4_500_000,
   prevUserMessages: 2_870,
 } as const
 
 /* ------------------------------------------------------------------------------------------------
- * 基础工具（确定性）
+ * Core helpers (deterministic)
  * ---------------------------------------------------------------------------------------------- */
 
-/** mulberry32：确定性 PRNG（与参考设计稿同族；无 Math.random） */
+/** mulberry32: deterministic PRNG (same family as reference mockup; avoids Math.random) */
 export function piUiUsageMulberry32(seed: number): () => number {
   let a = seed >>> 0
   return () => {
@@ -89,7 +89,7 @@ export function piUiUsageMulberry32(seed: number): () => number {
   }
 }
 
-/** 按权重把整数 total 分配到 n 份（最大余数法；保证 sum 精确等于 total） */
+/** Allocate integer `total` across `n` buckets by weight (largest-remainder method; sum equals `total` exactly) */
 function distributeInt(total: number, weights: readonly number[]): number[] {
   const n = weights.length
   const out = new Array<number>(n).fill(0)
@@ -114,7 +114,7 @@ function distributeInt(total: number, weights: readonly number[]): number[] {
 
 const roundInt = (value: number): number => Math.max(0, Math.round(value))
 
-/** token 拆分（input/output/cacheRead/cacheWrite 之和精确等于 total，全部非负整数） */
+/** Token breakdown (input/output/cacheRead/cacheWrite sum exactly to total, all non-negative ints) */
 function splitTokens(total: number): UsageDay["tokens"] {
   const safeTotal = roundInt(total)
   const input = roundInt(safeTotal * 0.78)
@@ -137,7 +137,7 @@ function makeDay(date: string, tokens: number, userMessages: number, assistantMe
   }
 }
 
-/** assistant 回复数（mock 口径：约 4.2 倍用户消息；有用户消息的天至少 1 条回复） */
+/** Assistant reply count (mock heuristic: ~4.2x user messages; at least 1 reply when user messages > 0) */
 function assistantOf(userMessages: number): number {
   if (userMessages <= 0) return 0
   return roundInt(userMessages * 4.2) + 1
@@ -147,7 +147,7 @@ function coverageOf(files: number, truncated = false): UsageCoverage {
   return { files, parsedFiles: files, cacheHitFiles: 0, skippedFiles: 0, truncated, errors: 0, scanMs: MOCK_SCAN_MS, source: "pi-sessions" }
 }
 
-/** 按日期查天（缺失 = 全 0 的空白天，用于 streak/窗口计算） */
+/** Index days by date key (missing = all-zero blank day for streak/window math) */
 function dayMapOf(days: readonly UsageDay[]): Map<string, UsageDay> {
   return new Map(days.map((day) => [day.date, day]))
 }
@@ -171,7 +171,7 @@ function sumWindow(days: readonly UsageDay[], from: string, to: string): { token
   return { tokens, messagesUser, messagesAssistant, sessions, activeDays }
 }
 
-/** 连续使用天数（以 lastDay 为基准；日历连续性按本地日算，断档日 = 不活跃） */
+/** Consecutive active days (anchored at lastDay; calendar continuity uses local days, gaps break streaks) */
 function streaksOf(days: readonly UsageDay[]): { current: number; longest: number } {
   if (days.length === 0) return { current: 0, longest: 0 }
   const map = dayMapOf(days)
@@ -204,7 +204,7 @@ function peaksOf(days: readonly UsageDay[]): { tokens: UsagePeak | null; message
   return { tokens: tokens && tokens.value > 0 ? tokens : null, messages: messages && messages.value > 0 ? messages : null }
 }
 
-/** 近 30 天（含今天）汇总 + 全期派生指标 */
+/** Last-30-day totals (including today) + full-range derived metrics */
 function summarize(days: readonly UsageDay[], today: string, models: UsageModelSlice[]): UsageSummary {
   const windowFrom = addDaysToDayKey(today, -(WINDOW_DAYS - 1))
   const totals = sumWindow(days, windowFrom, today)
@@ -225,12 +225,12 @@ function summarize(days: readonly UsageDay[], today: string, models: UsageModelS
   }
 }
 
-/** 近 30 天 token 总量（模型分布分母） */
+/** Last-30-day total tokens (denominator for model distribution) */
 function windowTokensOf(days: readonly UsageDay[], today: string): number {
   return sumWindow(days, addDaysToDayKey(today, -(WINDOW_DAYS - 1)), today).tokens
 }
 
-/** 按占比生成模型行（份额数组必须和为 1；整数化保证总和精确） */
+/** Generate model slices by share (shares must sum to 1; integer rounding preserves exact sum) */
 function modelsOf(shares: ReadonlyArray<{ provider: string; model: string; share: number }>, totalTokens: number): UsageModelSlice[] {
   const tokens = distributeInt(totalTokens, shares.map((share) => share.share))
   return shares
@@ -239,7 +239,7 @@ function modelsOf(shares: ReadonlyArray<{ provider: string; model: string; share
 }
 
 /* ------------------------------------------------------------------------------------------------
- * realistic：365 天长尾 + 今天（自洽口径；设计样张数字保留在 design 包装层）
+ * realistic: 365-day long tail + today (self-consistent; mockup overrides live in `design` wrapper)
  * ---------------------------------------------------------------------------------------------- */
 
 function buildRealistic(): UsageSnapshotV1 {
@@ -247,7 +247,7 @@ function buildRealistic(): UsageSnapshotV1 {
   const yearDates = dayKeyRange(PI_UI_USAGE_MOCK_YEAR_START, PI_UI_USAGE_MOCK_TODAY)
   const dayMap = new Map<string, UsageDay>(yearDates.map((date) => [date, zeroDay(date)]))
 
-  /* --- 10 月（近 30 天的主体）：24 个活跃日、12.6M Token、3,214 用户消息、97 次会话 --- */
+  /* --- October (bulk of last 30d): 24 active days, 12.6M tokens, 3,214 user messages, 97 sessions --- */
   const octDates = dayKeyRange(OCT_START, PI_UI_USAGE_MOCK_TODAY)
   const octInactive = new Set<string>(OCT_INACTIVE_DAYS)
   const octActive = octDates.filter((date) => !octInactive.has(date))
@@ -255,16 +255,16 @@ function buildRealistic(): UsageSnapshotV1 {
   fixed.set(OCT_PEAK_DAY, { tokens: NORMAL_TARGETS.peakTokens, user: 360, sessions: 12 })
   fixed.set(OCT_MOST_ACTIVE_DAY, { tokens: NORMAL_TARGETS.mostActiveTokens, user: NORMAL_TARGETS.mostActiveUserMessages, sessions: NORMAL_TARGETS.mostActiveSessions })
   const flexibleOct = octActive.filter((date) => !fixed.has(date))
-  // Token：先扣峰值日/最活跃日，其余按长尾权重分配（保证峰值日仍是最大值）
+  // Tokens: subtract peak day and most-active day first, distribute remainder with long-tail weights (keeps peak day maximum)
   const flexibleTokenTotal = NORMAL_TARGETS.windowTokens - NORMAL_TARGETS.peakTokens - NORMAL_TARGETS.mostActiveTokens
   const flexibleTokenWeights = flexibleOct.map(() => 0.35 + Math.pow(rnd(), 2.4) * 0.65)
   const flexibleTokens = distributeInt(flexibleTokenTotal, flexibleTokenWeights)
-  // 用户消息：10-22 固定 412，其余 23 天分配剩余 2,802（上限 380，确保不是峰值）
-  const flexibleUserTotal = NORMAL_TARGETS.windowUserMessages - NORMAL_TARGETS.mostActiveUserMessages - 360 // 扣掉 10-19 固定 360 条
+  // User messages: pin 10-22 to 412, distribute remaining 2,802 across other 23 days (capped at 380 so it stays below peak)
+  const flexibleUserTotal = NORMAL_TARGETS.windowUserMessages - NORMAL_TARGETS.mostActiveUserMessages - 360 // minus 10-19 pinned at 360
   const flexibleUserWeights = flexibleOct.map(() => 0.55 + rnd() * 0.6)
   const flexibleUsers = distributeInt(flexibleUserTotal, flexibleUserWeights).map((value) => Math.min(380, value))
-  // 会话：10-22 固定 17，其余 23 天先各 1 再按权重分剩余
-  const flexibleSessionTotal = NORMAL_TARGETS.windowSessions - NORMAL_TARGETS.mostActiveSessions - 12 // 扣掉 10-19 固定 12 次
+  // Sessions: pin 10-22 to 17, give each of the other 23 days 1 then distribute remainder by weight
+  const flexibleSessionTotal = NORMAL_TARGETS.windowSessions - NORMAL_TARGETS.mostActiveSessions - 12 // minus 10-19 pinned at 12
   const sessionBase = flexibleSessionTotal - flexibleOct.length
   const flexibleSessions = distributeInt(sessionBase, flexibleOct.map(() => 0.5 + rnd())).map((value) => value + 1)
   flexibleOct.forEach((date, index) => {
@@ -274,28 +274,28 @@ function buildRealistic(): UsageSnapshotV1 {
   })
   for (const [date, value] of fixed) dayMap.set(date, makeDay(date, value.tokens, value.user, assistantOf(value.user), value.sessions))
 
-  /* --- 10 月之前（2026-09-27 及以前）：全年剩余 6.3M Token；streak 峰值 9 天在 6 月 --- */
+  /* --- Before October (<= 2026-09-27): remaining 6.3M tokens of the year; 9-day peak streak in June --- */
   const preDates = yearDates.filter((date) => date < OCT_START)
   const preActive = new Set<string>()
-  // 9 天最长连续（2026-06-05..06-13）
+  // Longest streak: 9 days (2026-06-05..06-13)
   for (let i = 0; i < 9; i++) preActive.add(addDaysToDayKey("2026-06-05", i))
-  // 4 段 8 天连续（不邻接，保证最长仍是 9）
+  // Four 8-day streaks (non-adjacent so max stays 9)
   for (const start of ["2025-12-01", "2026-02-10", "2026-04-14", "2026-05-20"]) {
     for (let i = 0; i < 8; i++) preActive.add(addDaysToDayKey(start, i))
   }
-  // 前 30 天窗口内的 8 个单日 + 更早的 9 个单日
+  // 8 single days inside the prior 30d window + 9 earlier single days
   for (const date of ["2026-09-01", "2026-09-05", "2026-09-10", "2026-09-14", "2026-09-18", "2026-09-22", "2026-09-25", "2026-09-27"]) preActive.add(date)
   for (const date of ["2025-11-12", "2025-11-28", "2026-01-06", "2026-01-25", "2026-03-08", "2026-03-29", "2026-07-07", "2026-08-02", "2026-08-19"]) preActive.add(date)
   const preActiveDates = preDates.filter((date) => preActive.has(date))
   const prevWindow = new Set(dayKeyRange(addDaysToDayKey(PI_UI_USAGE_MOCK_TODAY, -(WINDOW_DAYS * 2 - 1)), addDaysToDayKey(PI_UI_USAGE_MOCK_TODAY, -WINDOW_DAYS)))
   const prevActiveDates = preActiveDates.filter((date) => prevWindow.has(date))
   const earlyActiveDates = preActiveDates.filter((date) => !prevWindow.has(date))
-  // Token：前 30 天目标 4.5M（环比 +180%；设计稿的 +38% 与 12.6M/18.9M 三数不自洽，取自洽口径），其余 1.8M
+  // Tokens: prior 30d target 4.5M (+180% MoM; mockup +38% contradicts 12.6M/18.9M, so use self-consistent value here), remaining 1.8M earlier
   const prevTokenWeights = prevActiveDates.map(() => 0.75 + rnd() * 0.6)
   const earlyTokenWeights = earlyActiveDates.map(() => 0.75 + rnd() * 1.2)
   const prevTokens = distributeInt(NORMAL_TARGETS.prevTokens, prevTokenWeights)
   const earlyTokens = distributeInt(NORMAL_TARGETS.yearTokens - NORMAL_TARGETS.windowTokens - NORMAL_TARGETS.prevTokens, earlyTokenWeights)
-  // 用户消息：前 30 天 2,870（环比 +12%），更早 230
+  // User messages: prior 30d = 2,870 (+12% MoM), earlier = 230
   const prevUsers = distributeInt(NORMAL_TARGETS.prevUserMessages, prevActiveDates.map(() => 0.9 + rnd() * 0.2))
   const earlyUsers = distributeInt(230, earlyActiveDates.map(() => 0.8 + rnd()))
   prevActiveDates.forEach((date, index) => {
@@ -331,11 +331,11 @@ function buildRealistic(): UsageSnapshotV1 {
 }
 
 /**
- * design：设计对图样张（**非自洽**，用户裁决）。在 realistic 数据上做两处设计稿覆盖：
- * 1) 前 30 天 Token 提到 9,130,435 → UI 环比显「↑38%」（12.6M/9.13M≈1.38）；
- * 2) summary.peaks.tokens 覆盖为 214K(10-19)（日数据真实峰值仍 1.3M）。
- * 指定非自洽：把前 30 天提到 9.13M 后，days 全年合计变为 23,530,435；设计稿「全年 18.9M·10 月 67%」
- * 只保留在 fixture 元信息/README（designTargets），不参与 days 派生。对图/验证按「样张数字」口径引用。
+ * design: visual diff sample (**non-self-consistent**, user decision). Applies two mockup overrides atop `realistic`:
+ * 1) Raises prior 30d tokens to 9,130,435 so UI delta displays "↑38%" (12.6M/9.13M ~= 1.38);
+ * 2) Overrides summary.peaks.tokens to 214K (10-19) while the true daily peak stays 1.3M.
+ * Intentionally non-self-consistent: raising prior 30d to 9.13M pushes full-year daily sum to 23,530,435; mockup "18.9M / Oct 67%"
+ * lives only in fixture metadata/README (designTargets), not derived from days. Diff/verification reference mockup figures.
  */
 function buildDesign(): UsageSnapshotV1 {
   const snapshot = buildRealistic()
@@ -358,13 +358,13 @@ function buildDesign(): UsageSnapshotV1 {
 }
 
 /* ------------------------------------------------------------------------------------------------
- * short：12 天少数据（含 3 天断档；最长连续 4、当前连续 3 天）
+ * short: 12-day sparse data (3 gap days; longest streak 4, current streak 3)
  * ---------------------------------------------------------------------------------------------- */
 
 function buildShort(): UsageSnapshotV1 {
   const rnd = piUiUsageMulberry32(PI_UI_USAGE_MOCK_SEEDS.short)
   const windowDates = dayKeyRange(addDaysToDayKey(PI_UI_USAGE_MOCK_TODAY, -14), PI_UI_USAGE_MOCK_TODAY)
-  // 断档日：10-16 / 10-21 / 10-24 → 12 个活跃日、最长连续 4（10-17..20）、当前连续 3（10-25..27）
+  // Gap days: 10-16 / 10-21 / 10-24 -> 12 active days, longest streak 4 (10-17..20), current streak 3 (10-25..27)
   const gaps = new Set(["2026-10-16", "2026-10-21", "2026-10-24"])
   const active = windowDates.filter((date) => !gaps.has(date))
   const tokenWeights = active.map(() => 0.6 + rnd())
@@ -393,7 +393,7 @@ function buildShort(): UsageSnapshotV1 {
 }
 
 /* ------------------------------------------------------------------------------------------------
- * longtail：365 天极端长尾（9 个高用量日占 80%），模型 8 行（前 4 + 其他合并回归）
+ * longtail: 365-day extreme long tail (9 peak days = 80%), 8 model rows (Top 4 + Other regression)
  * ---------------------------------------------------------------------------------------------- */
 
 const LONGTAIL_HEAVY_DAYS = [
@@ -415,7 +415,7 @@ function buildLongtail(): UsageSnapshotV1 {
   const yearDates = dayKeyRange(PI_UI_USAGE_MOCK_YEAR_START, PI_UI_USAGE_MOCK_TODAY)
   const heavy = new Set<string>(LONGTAIL_HEAVY_DAYS)
   const lowDates = yearDates.filter((date) => !heavy.has(date))
-  // 低用量日：120 天有零星使用、其余接近 0（极端长尾），总和 = 全年 - 9 个高峰日
+  // Low-volume days: 120 scattered active days, rest near zero (extreme long tail), sum = year - 9 peak days
   const lowTokensTotal = LONGTAIL_TOTAL_TOKENS - LONGTAIL_HEAVY_DAYS.length * LONGTAIL_HEAVY_TOKENS
   const lowActive: string[] = []
   for (let index = 0; index < lowDates.length && lowActive.length < 120; index += 3) lowActive.push(lowDates[index])
@@ -459,7 +459,7 @@ function buildLongtail(): UsageSnapshotV1 {
 }
 
 /* ------------------------------------------------------------------------------------------------
- * 出口
+ * Exports
  * ---------------------------------------------------------------------------------------------- */
 
 export type PiUiUsageFixtureId = "design" | "realistic" | "short" | "empty" | "longtail"
@@ -468,26 +468,26 @@ function buildEmpty(): UsageSnapshotV1 {
   return piUsageEmptySnapshot({ deviceId: PI_UI_USAGE_MOCK_DEVICE_ID, timezone: { ...PI_UI_USAGE_MOCK_TIMEZONE }, generatedAt: PI_UI_USAGE_MOCK_GENERATED_AT })
 }
 
-/** 全部 fixture 快照（确定性；每次调用重建以保证结果与模块加载顺序无关） */
+/** All fixture snapshots (deterministic; rebuilt per call so results never depend on import order) */
 export function piUiUsageFixtures(): Record<PiUiUsageFixtureId, UsageSnapshotV1> {
   return { design: buildDesign(), realistic: buildRealistic(), short: buildShort(), empty: buildEmpty(), longtail: buildLongtail() }
 }
 
-/** 单个 fixture（未知 id 回退 normal） */
+/** Single fixture (unknown id falls back to realistic) */
 export function piUiUsageFixtureOf(id: string): { id: PiUiUsageFixtureId; snapshot: UsageSnapshotV1 } {
   const fixtures = piUiUsageFixtures()
   const fixtureId = (["design", "realistic", "short", "empty", "longtail"] as const).find((candidate) => candidate === id) ?? (id === "sparse" ? "short" : id === "normal" ? "realistic" : "realistic")
   return { id: fixtureId, snapshot: fixtures[fixtureId] }
 }
 
-/** 派生工具（e2e/单元断言用；与 UI 共用 `format.ts`，不另造格式化） */
+/** Derived helper (e2e/unit assertions; shares `format.ts` with UI) */
 export function piUiUsageLast30Of(snapshot: UsageSnapshotV1): { tokens: number; messagesUser: number; sessions: number; activeDays: number } {
   const lastDay = snapshot.range.lastDay ?? PI_UI_USAGE_MOCK_TODAY
   const totals = sumWindow(snapshot.days, addDaysToDayKey(lastDay, -(WINDOW_DAYS - 1)), lastDay)
   return { tokens: totals.tokens, messagesUser: totals.messagesUser, sessions: totals.sessions, activeDays: totals.activeDays }
 }
 
-/** 前 30 天窗口（环比用；少数据/空态可能为 0） */
+/** Prior 30-day window (for delta; may be 0 on sparse/empty fixtures) */
 export function piUiUsagePrev30Of(snapshot: UsageSnapshotV1): { tokens: number; messagesUser: number; sessions: number; activeDays: number } {
   const lastDay = snapshot.range.lastDay ?? PI_UI_USAGE_MOCK_TODAY
   const from = addDaysToDayKey(lastDay, -(WINDOW_DAYS * 2 - 1))
@@ -496,17 +496,17 @@ export function piUiUsagePrev30Of(snapshot: UsageSnapshotV1): { tokens: number; 
   return { tokens: totals.tokens, messagesUser: totals.messagesUser, sessions: totals.sessions, activeDays: totals.activeDays }
 }
 
-/** 全期总 Token（热力图页脚「近一年共使用」） */
+/** Full-range total tokens (heatmap footer "Local total") */
 export function piUiUsageYearTokensOf(snapshot: UsageSnapshotV1): number {
   return snapshot.days.reduce((sum, day) => sum + day.tokens.total, 0)
 }
 
-/** 指定月份（YYYY-MM）总 Token（页脚「10 月占 67%」） */
+/** Total tokens for a given month (YYYY-MM; footer "Oct share 67%") */
 export function piUiUsageMonthTokensOf(snapshot: UsageSnapshotV1, monthPrefix: string): number {
   return snapshot.days.filter((day) => day.date.startsWith(monthPrefix)).reduce((sum, day) => sum + day.tokens.total, 0)
 }
 
-/** 「前 4 + 其他」展示行（与设计/UI 合并口径一致；e2e 断言用） */
+/** "Top 4 + Other" display rows (matches design/UI rollup; used by e2e assertions) */
 export function piUiUsageModelDisplayRows(models: readonly UsageModelSlice[], maxRows = 4): Array<{ label: string; provider: string; model: string; tokens: number; share: number; other: boolean }> {
   const total = models.reduce((sum, row) => sum + row.tokens, 0)
   if (total <= 0) return []
@@ -521,11 +521,11 @@ export function piUiUsageModelDisplayRows(models: readonly UsageModelSlice[], ma
     other: false,
   }))
   const otherTokens = rest.reduce((sum, row) => sum + row.tokens, 0)
-  if (otherTokens > 0) rows.push({ label: "其他模型", provider: "", model: "", tokens: otherTokens, share: otherTokens / total, other: true })
+  if (otherTokens > 0) rows.push({ label: "Other models", provider: "", model: "", tokens: otherTokens, share: otherTokens / total, other: true })
   return rows
 }
 
-/** 供断言用的窗口差（天） */
+/** Window span in days (for assertions) */
 export function piUiUsageRangeDays(snapshot: UsageSnapshotV1): number {
   return snapshot.range.firstDay && snapshot.range.lastDay ? dayKeyDiff(snapshot.range.firstDay, snapshot.range.lastDay) + 1 : 0
 }

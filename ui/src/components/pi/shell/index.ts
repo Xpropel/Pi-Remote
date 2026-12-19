@@ -1,4 +1,4 @@
-// a 区自有部件（不跨区；别区要用请先在自己的进度文件里写明）
+// Lane a components (internal to this lane; note in your progress doc if another lane needs one)
 export * from "./pairing"
 export * from "./parts"
 export * from "./PiLoginCard"

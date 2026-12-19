@@ -1,14 +1,15 @@
 /**
- * 设置 › 快捷键 · 纯逻辑（无 React / 无 DOM，node --test 直载）。
+ * Settings > Shortcuts - pure logic (no React / no DOM, directly loadable by node --test).
  *
- * 页面负责录制与持久化；本文件只管三件事：
- *   1. 键盘事件 → 键帽（修饰键顺序归一，便于比较）；
- *   2. 冲突检测（同一组合出现在两个动作上 → 两个动作都要提示）；
- *   3. 搜索过滤 + 动作到现有动作的映射表（施工接线时按这张表分发）。
+ * The page handles recording and persistence; this file covers only three things:
+ *   1. Key event -> keycaps (normalized modifier order for comparison);
+ *   2. Conflict detection (same chord bound to two actions -> flag both);
+ *   3. Search filtering + mapping table from shortcut actions to existing app actions (used when wiring).
  *
- * 与 pi 的 keybindings.json 无关：这是网页应用自己的键位体系（设计册 §10）。
+ * Unrelated to pi's keybindings.json: these are the web app's own bindings (design book section 10).
  */
 
+import { t, tpl } from "../../../i18n/index.ts"
 export interface ShortcutKeyInput {
   key: string
   metaKey: boolean
@@ -19,14 +20,14 @@ export interface ShortcutKeyInput {
 
 const MODIFIER_KEYS = new Set(["Shift", "Control", "Alt", "Meta", "OS", "CapsLock"])
 
-/** 归一后的修饰键顺序；只影响比较，不改用户已存的显示顺序。 */
+/** Normalized modifier order; affects comparison only, not the user's stored display order. */
 const MODIFIER_ORDER = ["⌘", "Ctrl", "⌥", "⇧"]
 
 export function isModifierKey(key: string): boolean {
   return MODIFIER_KEYS.has(key)
 }
 
-/** 键帽文案：与 ui.tsx 的录制器保持同一口径。 */
+/** Keycap labels: matches the recorder in ui.tsx. */
 export function keycapOf(key: string): string {
   switch (key) {
     case " ":
@@ -53,8 +54,8 @@ export function keycapOf(key: string): string {
 }
 
 /**
- * 键盘事件 → 键帽数组；只按修饰键时返回 null（继续等主键）。
- * 最多 4 个键帽（与 model.ts 的持久化上限一致），超限时保主键、丢多余修饰键。
+ * Key event -> keycap array; returns null when only modifiers are pressed (waiting for main key).
+ * Up to 4 keycaps (matches persistence cap in model.ts); keeps main key and drops extra modifiers if exceeded.
  */
 export function chordOf(input: ShortcutKeyInput): string[] | null {
   if (!input.key || isModifierKey(input.key)) return null
@@ -68,7 +69,7 @@ export function chordOf(input: ShortcutKeyInput): string[] | null {
   return keys.length > 4 ? [modifiers[0], modifiers[1], modifiers[2], key] : keys
 }
 
-/** 冲突比较用的签名：修饰键按固定顺序、主键忽略大小写。 */
+/** Signature for conflict checks: fixed modifier order, case-insensitive main key. */
 export function chordSignature(keys: readonly string[]): string {
   const modifiers = keys.filter((key) => MODIFIER_ORDER.includes(key)).sort((a, b) => MODIFIER_ORDER.indexOf(a) - MODIFIER_ORDER.indexOf(b))
   const rest = keys.filter((key) => !MODIFIER_ORDER.includes(key)).map((key) => key.toLowerCase())
@@ -76,8 +77,8 @@ export function chordSignature(keys: readonly string[]): string {
 }
 
 /**
- * 冲突表：id → 与它同键位的其它动作 id（不含自己）。
- * 空键位 / 坏值不参与比较；顺序按对象遍历顺序，渲染端再换成动作名。
+ * Conflict map: id -> other action ids sharing the same chord (excluding itself).
+ * Empty / invalid chords are ignored; order follows object traversal and the renderer maps ids to action labels.
  */
 export function shortcutConflictsOf(map: Record<string, readonly string[]>): Record<string, string[]> {
   const groups = new Map<string, string[]>()
@@ -97,21 +98,21 @@ export function shortcutConflictsOf(map: Record<string, readonly string[]>): Rec
   return out
 }
 
-/** 搜索：动作名 / 分组名 / 当前键帽都能命中；空查询恒真。 */
+/** Search: matches action label, group label, or current keycaps; empty query always matches. */
 export function matchesShortcutQuery(label: string, groupLabel: string, keys: readonly string[], query: string): boolean {
   const needle = query.trim().toLowerCase()
   if (!needle) return true
   return `${label} ${groupLabel} ${keys.join(" ")}`.toLowerCase().includes(needle)
 }
 
-/** 冲突提示文案：`与「全局搜索」冲突`；多个用顿号连接。 */
+/** Conflict tooltip copy: `Conflicts with "Global search"`; multiple items joined by comma. */
 export function shortcutConflictTextOf(labels: readonly string[]): string {
-  return `与「${labels.join("、")}」冲突`
+  return tpl`Conflicts with “${labels.join(t(","))}”`
 }
 
 /**
- * 动作 → 现有动作 / 命令的映射（施工接线用，不在本页直接分发）。
- * 前四项是 pi/model/shortcuts.ts 已实现的键位；其余对应现有 composer / relay / 侧栏动作。
+ * Action -> existing app action / command mapping (for wiring; not dispatched directly from this page).
+ * First four match pi/model/shortcuts.ts bindings; the rest map to existing composer / relay / sidebar actions.
  */
 export const SHORTCUT_ACTION_ROUTES = {
   newSession: "new-session",

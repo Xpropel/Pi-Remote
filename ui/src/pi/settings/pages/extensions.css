@@ -1,6 +1,6 @@
 /**
- * 设置 › 扩展 · 页面级样式（只消费 tokens.css 的 --st-*）。
- * 行 / 卡 / 开关全部复用 settings.css 的共享组件，这里只补等宽名、弱签与卡内小标题。
+ * Settings > Extensions · page-level styles (consumes only --st-* from tokens.css).
+ * Rows / cards / switches reuse shared settings.css components; adds monospace names, subtle tags, and card subheads.
  */
 
 .settings-ext-group-label {

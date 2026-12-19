@@ -11,30 +11,31 @@
 import type { PiDeviceFrame } from "@/components/pi/shared/frame"
 import type { PiTheme } from "@/components/pi/shared/viewport"
 import type { PiAppProps, PiVariant } from "@/pi/containers/types"
+import { t } from "../../i18n/index.ts"
 
 export type PiUiVariant = "cursor"
 
-/** 旧设置页（components/pi/composer/PiSettingsPage）「界面」卡片的元数据 */
+/** Metadata for the "Interface" card in the legacy settings page (components/pi/composer/PiSettingsPage) */
 export interface PiUiVariantMeta {
   id: PiUiVariant
   label: string
   description: string
-  /** 稳定 data-testid，固定为 `pi-ui-variant-<id>` */
+  /** Stable data-testid, fixed as `pi-ui-variant-<id>` */
   testId: string
 }
 
 export const PI_UI_VARIANT_LIST: readonly PiUiVariantMeta[] = [
-  { id: "cursor", label: "Cursor", description: "浅色 / 深色跟随主题设置", testId: "pi-ui-variant-cursor" },
+  { id: "cursor", label: "Cursor", description: t("Light / dark follows theme settings"), testId: "pi-ui-variant-cursor" },
 ]
 
 /**
- * 界面入口收到的 props：= PiAppProps（relay / ui / act / keyboardOpen，由 PiApp 只创建一份）+ 展示层需要的三项。
+ * Props received by the UI entry: = PiAppProps (relay / ui / act / keyboardOpen, created once by PiApp) + three presentation fields.
  */
 export interface VariantAppProps extends PiAppProps {
-  /** usePiTheme 解析后的实际主题（light / dark）；根节点写 data-pi-theme 用 */
+  /** Resolved theme from usePiTheme (light / dark); written to root data-pi-theme */
   theme: PiTheme
-  /** 布局：1024 断点，取值同 PiAppBody 内部分支（桌面 / 手机外壳） */
+  /** Layout: 1024 breakpoint, same branch as PiAppBody (desktop / phone shell) */
   layout: PiVariant
-  /** 产品模式的视口帧（PiApp / 画廊 vp=device）；开发画廊舞台不传 = PiRoot 走舞台模式 */
+  /** Product-mode viewport frame (PiApp / gallery vp=device); omitted in gallery stage so PiRoot uses stage mode */
   device?: PiDeviceFrame
 }

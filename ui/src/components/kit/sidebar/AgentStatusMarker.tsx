@@ -4,16 +4,16 @@ import { Cloud, GitMerge, GitPullRequest, GitPullRequestDraft, KitIcon, Pin } fr
 import { Spinner } from "@/components/kit/controls/Spinner"
 
 /**
- * 行首 / 行尾状态标记（plan §5.1 + specs/ch1 §1.8）：
- * - fork-cyan：git-pull-request 青绿 = 本地 / worktree
- * - fork-gray：git-pull-request-draft 浅灰（ch1 新增；#1 #3 #5 #28 #29 的「浅灰 fork」）
- * - fork-purple：git-merge 紫 = subagent
- * - spinner：浅灰环 + 深一级的弧 = 运行中
- * - hollow-circle：空心圆 = 待处理（#28 #29）
- * - dot-gray：6px 灰点 = 待处理；dot-blue：7px 蓝点 = 未读
- * - pin：hover 行首的图钉（旋转 45°）
- * - cloud：行尾淡灰云朵 = 云端
- * - time：行尾相对时间文字（"10h"、"5h"、"1d"）
+ * Leading / trailing status markers (plan §5.1 + specs/ch1 §1.8):
+ * - fork-cyan: git-pull-request cyan = local / worktree
+ * - fork-gray: git-pull-request-draft light gray (added in ch1; "light gray fork" in #1 #3 #5 #28 #29)
+ * - fork-purple: git-merge purple = subagent
+ * - spinner: light gray ring + darker arc = running
+ * - hollow-circle: hollow circle = pending (#28 #29)
+ * - dot-gray: 6px gray dot = pending; dot-blue: 7px blue dot = unread
+ * - pin: pushpin on hover (rotated 45 deg)
+ * - cloud: pale gray cloud at row end = cloud
+ * - time: relative time text at row end ("10h", "5h", "1d")
  */
 export const AGENT_STATUS_MARKERS = [
   "fork-cyan",
@@ -32,13 +32,13 @@ export type AgentStatusMarkerVariant = (typeof AGENT_STATUS_MARKERS)[number]
 
 export interface AgentStatusMarkerProps extends ComponentProps<"span"> {
   variant: AgentStatusMarkerVariant
-  /** time 变体的文字；其他变体忽略 */
+  /** Text for the `time` variant; ignored by other variants. */
   time?: string
-  /** time 变体用等宽数字（默认 true，现状）；false = 比例数字（#6，kit-requests ch2 #12） */
+  /** Use tabular figures for `time` (default true); false = proportional figures (#6, kit-requests ch2 #12). */
   tabularTime?: boolean
 }
 
-/** 图形标记都放在 14px 盒里居中（行首列 16px，中心对齐行图标列） */
+/** Graphic markers are centered in a 14px box (16px leading column, aligned with row icons). */
 export function AgentStatusMarker({ variant, time, tabularTime = true, className, ...rest }: AgentStatusMarkerProps) {
   if (variant === "time") {
     return (
@@ -78,7 +78,7 @@ function Glyph({ variant }: { variant: Exclude<AgentStatusMarkerVariant, "time">
     case "fork-purple":
       return <KitIcon icon={GitMerge} size={14} className="text-(--cw-status-subagent)" />
     case "spinner":
-      // 浅灰轨道环 + kit Spinner 的短弧；rotate 180° 让冻结动画时弧停在左下（#1 #21 放大图）
+      // Light gray track ring + kit Spinner short arc; rotate 180 deg so frozen animation parks arc bottom-left (#1 #21 zoom).
       return (
         <>
           <span className="absolute size-[13px] rounded-full border-[1.5px] border-(--cw-icon-muted)" />

@@ -1,23 +1,24 @@
 /**
- * 设置 › 关于 · 诊断导出与版本检查（纯函数；无 React / 无 DOM，node --test 可直载）。
+ * Settings > About · Diagnostics export and update check (pure functions; no React / DOM, loadable by node --test).
  *
- * 边界：
- *   - 诊断文件只组长名单里的字段：应用 / 中继 / 设备 / 主机诊断；绝不带 viewer token、
- *     admin token、设备令牌、设备项目路径 / 浏览根目录或会话正文；
- *   - host diag 先走 normalizeHostDiag（与主机诊断弹窗同一口径，日志 / 错误已脱敏），
- *     整份 JSON 再走一次 redactSecrets；
- *   - 检查更新走 GitHub Releases 列表 API（api.github.com 支持 CORS）：仓库没有 Release 时
- *     列表返回 200 + []，不会像 releases/latest 那样以 404 制造一条预期内的浏览器网络错误；
- *     CSP / 网络 / timeout / 404 都转成一句可读说明，不假装「已是最新」。
+ * Boundaries:
+ *   - Diagnostics file includes only allowlisted fields: app / relay / device / host diag; never includes viewer token,
+ *     admin token, device token, device project paths / browse roots, or session body text;
+ *   - host diag passes through normalizeHostDiag first (same rules as host diag dialog; logs / errors already redacted),
+ *     and the whole JSON passes through redactSecrets again;
+ *   - Update check uses GitHub Releases list API (api.github.com supports CORS): when the repo has no releases,
+ *     list returns 200 + [] instead of triggering an expected browser network error on 404 like releases/latest;
+ *     CSP / network / timeout / 404 all convert to readable copy instead of pretending "Up to date".
  */
 import { normalizeHostDiag, redactSecrets, type HostDiag } from "../../model/hostDiag.ts"
 import type { Device } from "../../../relay/devices.ts"
+import { t, tpl } from "../../../i18n/index.ts"
 
 /**
- * 仓库的 Releases 列表 API（按创建时间倒序）。
- * 用列表而不是 `releases/latest`：后者在「还没有任何 Release」时返回 404，浏览器
- * 必然在 console 打一条 network error（JS 无法屏蔽）；列表在同样场景返回 200 + []。
- * per_page 取 10：足够跳过预发布 / 草稿找到第一个正式版，也避免拉全量。
+ * Repository Releases list API (reverse chronological by creation time).
+ * Uses list instead of `releases/latest`: the latter returns 404 when no releases exist yet, forcing the browser
+ * to log a network error to console (unsuppressable from JS); list returns 200 + [] in the same case.
+ * per_page=10: enough to skip prereleases / drafts to find the first stable release without fetching everything.
  */
 export const GITHUB_RELEASES_API =
   "https://api.github.com/repos/Xpropel/Pi-Remote/releases?per_page=10"
@@ -42,17 +43,17 @@ export type UpdateCheckStatus = "newer" | "latest" | "none" | "error"
 
 export interface UpdateCheckResult {
   status: UpdateCheckStatus
-  /** 一行直接放进「检查更新」行 / 通知的说明。 */
+  /** One-line copy placed directly into "Check for updates" row / notice. */
   text: string
-  /** GitHub 上的版本号（去掉 v 前缀）；没有就是 null。 */
+  /** Version string on GitHub (v prefix stripped); null if none. */
   version: string | null
 }
 
 /* ------------------------------------------------------------------ */
-/* 版本比较                                                            */
+/* Version comparison                                                  */
 /* ------------------------------------------------------------------ */
 
-/** 解析 x.y.z（可带 v 前缀与 -pre/+build 后缀）；不合法返回 null。 */
+/** Parse x.y.z (optional v prefix and -pre/+build suffix); returns null if invalid. */
 export function versionPartsOf(value: string | null | undefined): [number, number, number] | null {
   if (typeof value !== "string") return null
   const match = /^v?(\d+)\.(\d+)\.(\d+)(?:[-+][0-9A-Za-z.-]+)?$/i.exec(value.trim())
@@ -61,7 +62,7 @@ export function versionPartsOf(value: string | null | undefined): [number, numbe
   return parts.every((part) => Number.isFinite(part) && part >= 0) ? parts : null
 }
 
-/** semver 主版本比较；任一方不合法返回 null（页面据此显示「版本号无法识别」）。 */
+/** Semver core version comparison; returns null if either side is invalid (page displays "Unrecognized version"). */
 export function compareVersions(left: string, right: string): -1 | 0 | 1 | null {
   const a = versionPartsOf(left)
   const b = versionPartsOf(right)
@@ -74,7 +75,7 @@ export function compareVersions(left: string, right: string): -1 | 0 | 1 | null 
 }
 
 /* ------------------------------------------------------------------ */
-/* 检查更新                                                            */
+/* Update check                                                        */
 /* ------------------------------------------------------------------ */
 
 interface ReleasePayload {
@@ -89,7 +90,7 @@ function isRelease(value: unknown): value is ReleasePayload {
   return !!value && typeof value === "object" && !Array.isArray(value)
 }
 
-/** 列表 → 正式发布（跳过草稿 / 预发布）；坏结构按空列表处理，不抛。 */
+/** List -> stable releases (skip draft / prerelease); malformed shapes treated as empty list without throwing. */
 function publishedReleasesOf(payload: unknown): ReleasePayload[] {
   if (!Array.isArray(payload)) return []
   return payload.filter((item) => isRelease(item) && item.draft !== true && item.prerelease !== true)
@@ -99,7 +100,7 @@ function tagOf(payload: ReleasePayload): string {
   const tag = typeof payload.tag_name === "string" ? payload.tag_name.trim() : ""
   if (tag) return tag
   const name = typeof payload.name === "string" ? payload.name.trim() : ""
-  // 有些仓库的 release name 写成「Pi-Remote v4.1.0」；只从里面抓一个像版本号的 token。
+  // Some repos write release names like "Pi-Remote v4.1.0"; extract a version-like token only.
   const match = /v?\d+\.\d+\.\d+(?:[-+][0-9A-Za-z.-]+)?/i.exec(name)
   return match ? match[0] : ""
 }
@@ -110,9 +111,9 @@ export interface UpdateCheckOptions {
 }
 
 /**
- * 请求 GitHub Releases 列表，取第一个正式发布并与当前版本比较。
- * 不依赖 DOM；测试可注入 fetchImpl。失败一律 status=error，不把网络错误误报成「已是最新」。
- * 没有任何正式发布时 status=none（列表 200 + []），不会制造 /releases/latest 的 404。
+ * Fetch GitHub Releases list, take the first stable release, and compare against current version.
+ * No DOM dependency; tests inject fetchImpl. All failures yield status=error so network errors are never misreported as "Up to date".
+ * When no stable release exists, status=none (list 200 + []), avoiding /releases/latest 404.
  */
 export async function checkLatestRelease(
   currentVersion: string,
@@ -121,7 +122,7 @@ export async function checkLatestRelease(
   const fetchImpl =
     options.fetchImpl ?? (typeof fetch === "function" ? fetch.bind(globalThis) : null)
   if (!fetchImpl) {
-    return { status: "error", text: "当前环境不支持检查更新（没有 fetch）", version: null }
+    return { status: "error", text: t("Unable to check for updates in this environment (fetch unavailable)"), version: null }
   }
   const timeoutMs = Number.isFinite(options.timeoutMs) ? Math.max(0, options.timeoutMs ?? 0) : 8000
   const controller = typeof AbortController === "function" ? new AbortController() : null
@@ -136,38 +137,38 @@ export async function checkLatestRelease(
       signal: controller?.signal,
     })
     if (response.status === 404) {
-      // 私有 / 改名 / 删除的仓库匿名访问也是 404，不能据此断言「没有发布版本」。
+      // Private / renamed / deleted repos also return 404 anonymously; cannot assert "no releases".
       return {
         status: "error",
-        text: "检查更新失败（读不到 GitHub 发布信息；仓库可能未公开，或还没有 Release）",
+        text: t("Update check failed (couldn't read GitHub release information; the repository may not be public or may not have any releases)"),
         version: null,
       }
     }
     if (!response.ok) {
-      return { status: "error", text: `检查更新失败（GitHub 返回 ${response.status}）`, version: null }
+      return { status: "error", text: tpl`Update check failed (GitHub returned ${response.status})`, version: null }
     }
     const payload = (await response.json()) as unknown
     if (!Array.isArray(payload)) {
-      return { status: "error", text: "检查更新失败（GitHub 发布列表格式无法识别）", version: null }
+      return { status: "error", text: t("Update check failed (unrecognized GitHub release list format)"), version: null }
     }
     const release = publishedReleasesOf(payload)[0]
-    if (!release) return { status: "none", text: "GitHub 上还没有发布版本", version: null }
+    if (!release) return { status: "none", text: t("No releases on GitHub yet"), version: null }
     const tag = tagOf(release)
-    if (!tag) return { status: "error", text: "检查更新失败（发布版本号无法识别）", version: null }
+    if (!tag) return { status: "error", text: t("Update check failed (couldn't recognize release version)"), version: null }
     const latest = tag.replace(/^v/i, "")
     const compared = compareVersions(latest, currentVersion)
     if (compared === null) {
-      return { status: "error", text: `检查更新失败（版本号无法比较：${tag}）`, version: latest }
+      return { status: "error", text: tpl`Update check failed (couldn't compare versions: ${tag})`, version: latest }
     }
-    if (compared > 0) return { status: "newer", text: `发现新版本 ${tag}（当前 ${currentVersion}）`, version: latest }
-    return { status: "latest", text: `已是最新版本（${currentVersion}）`, version: latest }
+    if (compared > 0) return { status: "newer", text: tpl`New version ${tag} available (current: ${currentVersion})`, version: latest }
+    return { status: "latest", text: tpl`You're up to date (${currentVersion})`, version: latest }
   } catch (error) {
     const aborted = !!error && typeof error === "object" && "name" in error && (error as { name?: unknown }).name === "AbortError"
     return {
       status: "error",
       text: aborted
-        ? "检查更新超时（网络或 CSP 可能拦截了 api.github.com）"
-        : "检查更新失败（网络或 CSP 可能拦截了 api.github.com）",
+        ? t("Update check timed out (the network or CSP may be blocking api.github.com)")
+        : t("Update check failed (the network or CSP may be blocking api.github.com)"),
       version: null,
     }
   } finally {
@@ -176,7 +177,7 @@ export async function checkLatestRelease(
 }
 
 /* ------------------------------------------------------------------ */
-/* 诊断导出                                                            */
+/* Diagnostics export                                                  */
 /* ------------------------------------------------------------------ */
 
 export function formatRelayVersionText(
@@ -250,7 +251,7 @@ function finiteOrNull(value: unknown): number | null {
   return typeof value === "number" && Number.isFinite(value) ? Math.round(value) : null
 }
 
-/** 设备只留白名单字段：名册 id / 名字 / 平台 / 在线 / 配对 / 鉴权方式 / 时间 / 延迟。 */
+/** Device keeps allowlisted fields only: roster id / name / platform / online / paired / auth mode / time / latency. */
 function safeDevice(device: Device): Record<string, string | number | boolean | null> {
   return {
     id: clean(device.id),
@@ -266,7 +267,7 @@ function safeDevice(device: Device): Record<string, string | number | boolean | 
   }
 }
 
-/** YYYYMMDD-HHmmss（本地时区；只用于文件名）。 */
+/** YYYYMMDD-HHmmss (local timezone; used for filename only). */
 function stampOf(now: number): string {
   const date = new Date(now)
   const pad = (value: number) => String(value).padStart(2, "0")
@@ -274,8 +275,8 @@ function stampOf(now: number): string {
 }
 
 /**
- * 「导出诊断信息」组包：host diag + 中继信息 + 设备名册 + 版本。
- * 用户点击时才调用；组好的 JSON 只在本机下载，不打印、不上传。
+ * "Export diagnostics" bundle: host diag + relay info + device roster + version.
+ * Invoked only on user click; generated JSON downloads locally without logging or uploading.
  */
 export function buildDiagnosticsExport(input: DiagnosticsInput): DiagnosticsFile {
   const now = typeof input.now === "number" && Number.isFinite(input.now) ? input.now : Date.now()

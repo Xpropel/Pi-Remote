@@ -1,13 +1,14 @@
 /**
- * 界面树渲染异常的错误边界：没有它时 React 会卸载整棵树 → 白屏，用户没有任何恢复入口。
+ * Error boundary for UI tree rendering failures: without it React unmounts the whole tree -> white screen with no recovery path.
  *
- * - 捕获子树渲染错误，显示友好错误态：标题 + 原因一句话 + 「重新加载」；
- * - `role="alert"` + `aria-live="assertive"`，读屏能播报；
- * - `data-pi-variant-error` 供验证线 / 截图线定位；错误详情只在 dev console 打，不进用户界面。
- * 边界只包展示树；relay / room 状态在 PiApp 的 useRelay 里。
+ * - Catches subtree render errors and shows a friendly error state: title + one-line cause + "Reload";
+ * - `role="alert"` + `aria-live="assertive"` for screen-reader announcements;
+ * - `data-pi-variant-error` for verification/screenshot tooling; error details log only in dev console, never in user UI.
+ * Wraps only the presentation tree; relay / room state lives in PiApp's useRelay.
  */
 import { Component, type ErrorInfo, type ReactNode } from "react"
 import { variantFallbackTheme } from "./variants/fallback"
+import { t } from "../i18n/index.ts"
 
 export interface PiVariantBoundaryProps {
   children: ReactNode
@@ -26,7 +27,7 @@ export class PiVariantBoundary extends Component<PiVariantBoundaryProps, PiVaria
   }
 
   componentDidCatch(error: unknown, info: ErrorInfo): void {
-    // dev 才打详情；生产不把堆栈/错误信息展示给用户
+    // Log details only in dev; never expose stack traces/error text to users in prod
     if (import.meta.env?.DEV) console.error("[pi] app tree failed:", error, info.componentStack)
   }
 
@@ -36,8 +37,8 @@ export class PiVariantBoundary extends Component<PiVariantBoundaryProps, PiVaria
 
   render(): ReactNode {
     if (!this.state.failed) return this.props.children
-    // 错误屏不在 PiRoot 里：旧根卸载时 <html data-pi-theme> 已被清掉，必须自带
-    // data-pi-root + data-pi-theme 才能拿到共享深色 token（否则深色模式整屏刷白）。
+    // Error screen sits outside PiRoot: <html data-pi-theme> is cleared when the old root unmounts, so it must carry its own
+    // data-pi-root + data-pi-theme to inherit shared dark tokens (otherwise dark mode flashes white).
     const theme = variantFallbackTheme()
     return (
       <div
@@ -49,8 +50,8 @@ export class PiVariantBoundary extends Component<PiVariantBoundaryProps, PiVaria
         className="fixed inset-0 flex flex-col items-center justify-center gap-4 bg-(--cw-bg) p-6 text-center text-(--cw-text)"
         style={{ colorScheme: theme }}
       >
-        <h1 className="text-lg font-semibold">界面出错了</h1>
-        <p className="max-w-md text-sm text-(--cw-text-2)">界面渲染时出了问题，可能是版本刚更新。重新加载页面通常就能恢复。</p>
+        <h1 className="text-lg font-semibold">{t("Interface error")}</h1>
+        <p className="max-w-md text-sm text-(--cw-text-2)">{t("Something went wrong rendering the interface, possibly due to a recent update. Reloading the page usually fixes it.")}</p>
         <div className="flex flex-wrap items-center justify-center gap-3">
           <button
             type="button"
@@ -58,9 +59,7 @@ export class PiVariantBoundary extends Component<PiVariantBoundaryProps, PiVaria
             onClick={this.reload}
             className="rounded-md px-4 py-2 text-sm font-medium"
             style={{ background: "var(--cw-blue)", color: "var(--cw-bg)" }}
-          >
-            重新加载
-          </button>
+          >{t("Reload")}</button>
         </div>
         {import.meta.env?.DEV ? <p className="max-w-md text-xs text-(--cw-text-3)">{this.state.message}</p> : null}
       </div>

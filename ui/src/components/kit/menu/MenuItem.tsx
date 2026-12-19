@@ -7,32 +7,32 @@ import { KbdHint } from "../controls/KbdHint"
 import { MENU_ROW_HL, MENU_ROW_HL_DATA, MENU_ROW_HL_HOVER, useMenuContext, type MenuKind } from "./MenuSurface"
 
 export interface MenuItemProps extends Omit<ComponentProps<"div">, "onSelect"> {
-  /** 行首图标（16px 盒、线宽 1.5、--cw-icon-fg）。多选行可传 <><Checkbox variant="menu" /><Folder /></> */
+  /** Leading icon (16px box, stroke 1.5, --cw-icon-fg). Multi-select rows may pass <><Checkbox variant="menu" /><Folder /></>. */
   icon?: ReactNode
-  /** 主文字后的行内副文案（11px --cw-text-3，例如 ModelMenu 的 "Efficiency"、"Medium 1M"） */
+  /** Inline secondary text after the main label (11px --cw-text-3, e.g. ModelMenu "Efficiency", "Medium 1M"). */
   detail?: ReactNode
-  /** 第二行副标题（12px --cw-text-3，与主文字左对齐，例如 #5 子菜单 Cloud 下的 "anysphere/cursor-sh-landing"） */
+  /** Second-line subtitle (12px --cw-text-3, left-aligned with main label, e.g. "anysphere/cursor-sh-landing" under Cloud submenu #5). */
   subtitle?: ReactNode
-  /** 行尾快捷键，例如 '⌘D'、'⇧⌘E'（12px） */
+  /** Trailing shortcut hint, e.g. '⌘D', '⇧⌘E' (12px). */
   shortcut?: string
-  /** 行尾自定义内容：计数 "0"、Switch、"↺ Edit" 等（默认 13px --cw-text-2） */
+  /** Trailing custom slot: count "0", Switch, "↺ Edit", etc. (default 13px --cw-text-2). */
   trailing?: ReactNode
-  /** 行尾 ✓（选中只靠素勾，不换底、不加粗，#17） */
+  /** Trailing checkmark (selection uses a plain check only, no background change or bold, #17). */
   checked?: boolean
-  /** 行尾 ›（Submenu 的父项会自动加） */
+  /** Trailing chevron (added automatically by Submenu triggers). */
   chevron?: boolean
-  /** 静态强制高亮（帧态）。用户在本卡里动过指针或键盘后自动让位给真实高亮。 */
+  /** Statically forced highlight (frame state). Automatically yields to live highlight once pointer or keyboard moves in this card. */
   highlighted?: boolean
-  /** 等同 highlighted（菜单里悬停 = 高亮） */
+  /** Equivalent to highlighted (menu hover = highlight). */
   forced?: Forced
-  /** 弱化项：文字与图标都用 --cw-text-4（#18 No Repo / New Folder），仍可点 */
+  /** Muted item: both text and icon use --cw-text-4 (#18 No Repo / New Folder); still clickable. */
   weak?: boolean
   disabled?: boolean
-  /** md = 行高 --cw-menu-row-h（26）+ 13px（默认）；lg = --cw-popover-row-h（28）+ 14px（#20 放大帧） */
+  /** md = row height --cw-menu-row-h (26) + 13px (default); lg = --cw-popover-row-h (28) + 14px (#20 zoomed frame). */
   size?: "md" | "lg"
-  /** Radix typeahead 用的纯文本 */
+  /** Plain text used by Radix typeahead. */
   textValue?: string
-  /** 选中（点击 / 回车）。Radix 模式下 event.preventDefault() 可阻止菜单关闭。 */
+  /** Selected (click / Enter). In Radix mode, event.preventDefault() keeps the menu open. */
   onSelect?: (event: Event) => void
 }
 
@@ -45,7 +45,7 @@ interface RowClassOptions {
   twoLine: boolean
 }
 
-/** 菜单行外观（MenuItem 与 Submenu 父项共用） */
+/** Menu row styling (shared by MenuItem and Submenu trigger). */
 export function menuItemClass({ kind, size = "md", weak, dim, forcedOn, twoLine }: RowClassOptions): string {
   const dimmed = dim && !weak
   return cn(
@@ -56,7 +56,7 @@ export function menuItemClass({ kind, size = "md", weak, dim, forcedOn, twoLine 
     "leading-(--cw-leading-tight)",
     twoLine && "items-start py-1",
     weak ? "text-(--cw-text-4)" : dimmed ? "text-(--cw-text-2)" : "text-(--cw-text)",
-    // 高亮：Radix 的 data-highlighted、子菜单打开的 data-state=open、静态模式的 :hover、帧态强制
+    // Highlight: Radix data-highlighted, open submenu data-state=open, static :hover, and forced frame state.
     MENU_ROW_HL_DATA,
     kind === "static" && MENU_ROW_HL_HOVER,
     forcedOn && MENU_ROW_HL,
@@ -81,7 +81,7 @@ interface MenuItemContentProps {
   forcedOn: boolean
 }
 
-/** 菜单行内部排版（MenuItem 与 Submenu 父项共用） */
+/** Internal menu row layout (shared by MenuItem and Submenu trigger). */
 export function MenuItemContent({
   icon,
   label,
@@ -160,8 +160,8 @@ export function MenuItemContent({
 }
 
 /**
- * 菜单项：图标 + 文字（+ 行内副文案 / 第二行副标题）+ 行尾（快捷键 / ✓ / › / 自定义）。
- * 所在 MenuSurface 的 kind 决定它渲染成 Radix Item 还是普通 div。
+ * Menu item: icon + label (+ inline detail / subtitle) + trailing (shortcut / check / chevron / custom).
+ * Enclosing MenuSurface `kind` decides whether it renders a Radix Item or a plain div.
  */
 export function MenuItem({
   icon,

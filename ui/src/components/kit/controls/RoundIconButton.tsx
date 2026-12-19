@@ -4,23 +4,23 @@ import { cn } from "@/lib/utils"
 import { focusRing, type Forced } from "./shared"
 
 /**
- * mic         黑圆 + 白麦克风（composer 空闲）
- * send        黑圆 + 白 ↑（已输入文字，#22）
- * stop        黑圆 + 白色圆角实心方块（运行中，#28）
- * send-muted  浅灰圆 + 灰 ↑（#6 渲染口径）
- * plus        浅灰圆 + "+"（composer 左下）
- * scroll-down 白底细描边圆 + ↓（#6 #14 #23 #25 #27）
+ * mic         Black circle + white mic (composer idle)
+ * send        Black circle + white ↑ (text entered, #22)
+ * stop        Black circle + white rounded solid square (running, #28)
+ * send-muted  Light gray circle + gray ↑ (#6 rendering convention)
+ * plus        Light gray circle + "+" (bottom-left of composer)
+ * scroll-down White fill thin-bordered circle + ↓ (#6 #14 #23 #25 #27)
  */
 export type RoundIconVariant = "mic" | "send" | "stop" | "send-muted" | "plus" | "scroll-down"
 
 export interface RoundIconButtonProps extends ComponentProps<"button"> {
   variant: RoundIconVariant
   /**
-   * 直径：md = --cw-round-btn / --cw-plus-btn（26，默认）；sm = --cw-round-btn-sm（22，#22 发送钮）；
-   * 数字 = CSS px（例如 #22 PillComposer 的 plus 20.4）。
+   * Diameter: md = --cw-round-btn / --cw-plus-btn (26, default); sm = --cw-round-btn-sm (22, #22 send button);
+   * number = CSS px (e.g. #22 PillComposer plus 20.4).
    */
   size?: "md" | "sm" | number
-  /** 替换默认图标 */
+  /** Override the default icon */
   icon?: ReactNode
   forced?: Forced
 }
@@ -65,7 +65,7 @@ function defaultIcon(variant: RoundIconVariant): ReactNode {
     case "send-muted":
       return <ArrowUp aria-hidden size={14} strokeWidth={2} />
     case "stop":
-      // 白色圆角实心方块 ≈ 9×9、圆角 2（specs/ch4 §0.4，证据 #28）
+      // White rounded solid square ≈ 9x9, radius 2 (specs/ch4 §0.4, evidence #28)
       return <span aria-hidden className="block size-[9px] rounded-[2px] bg-current" />
     case "plus":
       return <Plus aria-hidden size={14} strokeWidth={1.5} />
@@ -74,7 +74,7 @@ function defaultIcon(variant: RoundIconVariant): ReactNode {
   }
 }
 
-/** composer 与流底部的圆形图标钮。尺寸默认取 token，屏幕可用 size 覆盖。 */
+/** Circular icon button for the composer and stream bottom. Defaults to token sizes; screens may override via size. */
 export function RoundIconButton({
   variant,
   size = "md",

@@ -7,27 +7,27 @@ import { useSidebarSelection } from "./Sidebar"
 import { ROW_BOX, ROW_HOVER, ROW_LEAD, ROW_SELECTED, ROW_TEXT } from "./styles"
 
 export interface SidebarNavRowProps extends ComponentProps<"button"> {
-  /** 16px 线条图标：AgentPlaneIcon（New Agent / New Chat）、Blocks、Search、Bot、CircleDashed、Folder、Ellipsis、FolderPlus… */
+  /** 16px line icon: AgentPlaneIcon (New Agent / New Chat), Blocks, Search, Bot, CircleDashed, Folder, Ellipsis, FolderPlus... */
   icon?: IconComponent
-  /** 图标额外 class（Projects 形态的彩色项目图标） */
+  /** Extra class for the icon (colored project icons in Projects variant) */
   iconClassName?: string
   label: ReactNode
-  /** 行尾快捷键（"⌘N"），11px --cw-text-4，右对齐到距行框右缘 11 */
+  /** Trailing shortcut ("⌘N"), 11px --cw-text-4, right-aligned 11px from row right edge */
   kbd?: string
-  /** 参与 Sidebar 选中（与 Sidebar selectedId / defaultSelectedId 对应） */
+  /** Participates in Sidebar selection (matches Sidebar selectedId / defaultSelectedId) */
   rowId?: string
-  /** 显式选中（不填时看 Sidebar 的选中） */
+  /** Explicit selected state (falls back to Sidebar selection when omitted) */
   selected?: boolean
-  /** 弱化行：More / Open Workspace / New Project，文字与图标 --cw-text-3 */
+  /** Muted row: More / Open Workspace / New Project, text and icon in --cw-text-3 */
   muted?: boolean
-  /** 静态悬停 / 聚焦态 */
+  /** Static hover / focus state */
   forced?: Forced
 }
 
 /**
- * 侧栏导航行（New Agent、Marketplace、New Chat、Search、Automations、Customize、New Project、文件夹行、More、Open Workspace）。
- * 文字 13px/400，导航色 --cw-sidebar-nav-fg（缺省回落 --cw-text-2；#1 实测比会话行深一级）；
- * 选中 = --cw-row-selected 底 + --cw-text（#2 New Chat、#23 Secret new app、#29 Marketplace）。
+ * Sidebar navigation row (New Agent, Marketplace, New Chat, Search, Automations, Customize, New Project, folder rows, More, Open Workspace).
+ * Text 13px/400, nav color --cw-sidebar-nav-fg (falls back to --cw-text-2; measured one shade darker than session rows in #1);
+ * selected = --cw-row-selected bg + --cw-text (#2 New Chat, #23 Secret new app, #29 Marketplace).
  */
 export function SidebarNavRow({
   icon,

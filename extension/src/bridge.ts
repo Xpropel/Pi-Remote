@@ -18,7 +18,7 @@ import { bridgeAppendDelta, bridgeArmAttachWatch, bridgeArmAuthDeadline, bridgeA
 
 export class Bridge {
 
-  /** 路径规则与上报的平台标识按它来；测试可改成别的平台 */
+  /** Path rules and reported platform identifier follow this; tests may override */
   platform: string = process.platform;
 
   ws: any = null;
@@ -31,7 +31,7 @@ export class Bridge {
 
   reconnectTimer: any = null;
 
-  /** 本条连接的鉴权截止定时器（connect 时挂、auth_result / 连接作废时清） */
+  /** Auth deadline timer for this connection (armed on connect, cleared on auth_result / socket teardown) */
   authTimer: any = null;
 
   closing = false;
@@ -40,23 +40,23 @@ export class Bridge {
 
   lastTick = 0;
 
-  /** 本条连接最后一次收到 relay 帧的时刻；探活帧发出的时刻（0 = 没有在等回应） */
+  /** Timestamp of the last frame received from relay on this connection; timestamp when a probe frame was sent (0 = not waiting) */
   lastInbound = 0;
 
   probeSentAt = 0;
 
-  /** 本条连接上 relay 回过 room_registered 的房间：没确认归属前 sync 会被 relay 静默丢弃，不能拿来探活 */
+  /** Room confirmed via room_registered on this connection: before ownership is confirmed, relay silently drops sync frames, so it must not be used for probing */
   confirmedRoom: string | null = null;
 
   roomId: string | null = null;
 
   sessionName: string | null = null;
 
-  /** 仅本机刚改名时才用 sessionName 覆盖清单，避免把旧名字反复写回 */
+  /** Only overwrite the manifest with sessionName right after a local rename, to avoid repeatedly writing back stale names */
   nameDirty = false;
 
-  /** runSessionOp / navigateTreeWithSummary 改写 SessionManager 后 AgentSession.state.messages 可能仍带旧上下文，
-   *  通过 context 钩子把模型上下文与 SessionManager.buildSessionContext() 重新对齐。 */
+  /** After runSessionOp / navigateTreeWithSummary mutates SessionManager, AgentSession.state.messages may still hold stale context;
+   *  use the context hook to realign the model context with SessionManager.buildSessionContext(). */
   sessionContextDirty = false;
 
   preSwitchMessages: any[] = [];
@@ -75,11 +75,11 @@ export class Bridge {
 
   busy = false;
 
-  /** 这一轮运行被用户停止了：到下一次 before_agent_start / agent_start 前，收尾事件都带 stopped:true。
-   *  pi 停止后可能再起一个 turn、以「请求被中断」（stopReason=error）收尾，各端靠它不报出错也不报完成。 */
+  /** This turn was stopped by the user: until the next before_agent_start / agent_start, trailing events carry stopped:true.
+   *  After stopping, pi may start one more turn that ends as "request aborted" (stopReason=error); clients rely on this flag to show neither error nor completion. */
   turnStopped = false;
 
-  /** 命令串行队列：会改状态的远端命令逐个执行，避免 set_model/compact 等交错（只读命令不排队） */
+  /** Serial command queue: state-mutating remote commands execute one at a time so set_model/compact etc. never interleave (read-only commands bypass the queue) */
   cmdQueue: Promise<any> = Promise.resolve();
 
   pi: any = null;
@@ -97,14 +97,14 @@ export class Bridge {
   /** Set to true when the user explicitly runs `/pi-remote offline` in this pi session. */
   autoStopped = false;
 
-  /** 独立窗口（Windows 控制台 / macOS Terminal）启动时 attach 注入的 PID 文件与停机监听 */
+  /** PID file and stop-signal watcher injected by attach when launched in a standalone window (Windows console / macOS Terminal) */
   pidFilePath: string | null = null;
 
   pidStopTimer: any = null;
 
   pidStopping = false;
 
-  /** 连接窗口监视：文件出现立刻连，消失或过期立刻断，窗口外不重连 */
+  /** Connection window watcher: connect immediately when the file appears, disconnect when missing or expired, never reconnect outside the window */
   attachWatcher: any = null;
 
   watchRetry: any = null;
@@ -123,44 +123,44 @@ export class Bridge {
 
   indexCache = new Map<string, any>();
 
-  /** 测试可替换。缺省走 SessionManager.list(cwd) */
+  /** Overridable in tests. Defaults to SessionManager.list(cwd) */
   sessionLister: any = null;
 
   _unknownLogged = false;
 
-  /** P10：usage 刷新串行队列（relay 的 usage_refresh 合并执行，避免并发扫描） */
+  /** P10: serial queue for usage refreshes (coalesces relay usage_refresh requests to avoid concurrent scans) */
   usageQueue: Promise<any> = Promise.resolve();
 
-  /** relay 回过 unknown_type(room_label)：旧版 relay，改名走 room_register */
+  /** Relay responded with unknown_type(room_label): legacy relay, fall back to full room_register for renames */
   noRoomLabel = false;
 
-  /** relay 回过 unknown_type(file_cache_*)：旧版 relay，停止引用文件预上传 */
+  /** Relay responded with unknown_type(file_cache_*): legacy relay, stop prefetching referenced files */
   noFileCache = false;
 
-  /** 本机已预上传到中转 5 分钟缓存的文件去重表：(roomId + realPath) -> { mtimeMs, size, uploadedAt } */
+  /** Deduplication table of files prefetched to the relay's 5-minute cache: (roomId + realPath) -> { mtimeMs, size, uploadedAt } */
   prefetchedFiles: Map<string, { mtimeMs: number; size: number; uploadedAt: number }> = new Map();
 
   _manifestSkipLogged = false;
 
-  /** 已打过日志的连接窗口关闭原因（避免 5 秒轮询/文件事件反复刷同一行） */
+  /** Last logged reason why the connection window is closed (prevents 5s polling/file events from spamming the same line) */
   _gateHintKey = "";
 
-  /** 流式草稿被截断的累计字符数（诊断用；只增计数，不留原文） */
+  /** Cumulative character count truncated from streaming drafts (for diagnostics; counter only, no raw text retained) */
   streamTruncatedChars = 0;
 
-  /* ---------------- 对话框观察 tap 的状态（机制与纪律见 buildDialogOpen 上方注释） ---------------- */
-  /** 已 wrap 的 ui 对象（身份比对：宿主重设 context 换了对象就重装） */
+  /* ---------------- Dialog observation tap state (see comment above buildDialogOpen for mechanism and invariants) ---------------- */
+  /** Wrapped ui object (identity check: reinstall if host replaces context with a new ui object) */
   tapUi: any = null;
 
-  /** 方法名 → 原函数：会话关闭时还原，只在仍是 tapSink 属主时做 */
+  /** Method name -> original function: restored on session close only while still the tapSink owner */
   tapOriginals = new Map<string, any>();
 
-  /** off=未装 / ok=捕获中 / failed=自检判失效（已回退信号模式，仍会自愈重试） */
+  /** off=not installed / ok=capturing / failed=self-check failed (fell back to signal mode; still self-heals) */
   tapState: "off" | "ok" | "failed" = "off";
 
   tapCaptures = 0;
 
-  /** 连续未命中的 ui_prompt_start 计数（dialog 类），命中捕获即清零 */
+  /** Consecutive missed ui_prompt_start signals (dialog kind); reset to 0 on capture */
   tapMissed = 0;
 
   tapLastCaptureAt = 0;
@@ -169,20 +169,20 @@ export class Bridge {
 
   tapSeq = 0;
 
-  /** 已捕获未关闭的 dialog：dialogId → startedAt */
+  /** Captured, still-open dialogs: dialogId -> startedAt */
   tapOpenDialogs = new Map<string, number>();
 
-  /* ---------------- 对话框应答接管（O2，定版说明第一部分 §2） ----------------
-   * 默认开（与 ask_user 同口径，PI_REMOTE_DIALOG_REMOTE_ANSWER=0 显式退出）；
-   * 运行时仍经 relay 命令帧 dialog_answer_switch 动态切换、仅内存持有；
-   * 门控 = 开关开 AND relay 推送的 viewer 在线状态（dialog_gate 帧）为真，两条同真才接管。
-   * 无 viewer 在线时仍自动回落本机终端弹窗，viewer 离场立即交回本机。 */
+  /* ---------------- Remote dialog answer takeover (O2, design doc part 1 section 2) ----------------
+   * On by default (same as ask_user; set PI_REMOTE_DIALOG_REMOTE_ANSWER=0 to opt out);
+   * toggled dynamically at runtime via relay frame dialog_answer_switch (in-memory only);
+   * gate = switch ON AND relay-pushed viewer presence (dialog_gate frame) true; both must hold to take over.
+   * When no viewer is online, falls back to the local terminal dialog; immediately releases back to local when viewers leave. */
   dialogAnswerEnabled = process.env.PI_REMOTE_DIALOG_REMOTE_ANSWER !== "0";
 
   dialogGateHasViewers = false;
 
-  /** 本机等待中的可回收 ask_user 弹窗回调集合：当 viewer 回到房间或开启网页回答时，
-   *  通过 AbortSignal 干净收起本机选择器并无缝升级为远程可答卡。 */
+  /** Callbacks for reclaimable local ask_user dialogs waiting in the terminal: when a viewer rejoins the room or enables web answering,
+   *  cleanly cancel the local picker via AbortSignal and seamlessly promote it to a remote answerable card. */
   reclaimableLocalDialogs = new Set<() => void>();
 
   /* ---------------- G1/G2 producer state (in-memory only; see the G1/G2 section) ----------------
@@ -193,7 +193,7 @@ export class Bridge {
    * Runtime changes still arrive via ask_user_switch / approval_gate_switch. */
   askUserEnabled = process.env.PI_REMOTE_ASK_USER !== "0";
 
-  /** registerTool 抛错（如同名冲突由宿主拒绝）后置真：ask 永远保持未激活 */
+  /** Set true if registerTool throws (e.g. host rejects duplicate tool name): ask_user stays inactive permanently */
   askUserRegisterFailed = false;
 
   _askConflictLogged = false;
@@ -206,23 +206,23 @@ export class Bridge {
 
   approvalGateList: string[] = (process.env.PI_REMOTE_APPROVAL_GATE_TOOLS || "").split(",").map((s) => s.trim()).filter(Boolean);
 
-  /** 审批执行范围（read-only / workspace / full）与免审 bash 命令名单（仅内存，由浏览器按偏好同步）。 */
+  /** Approval scope (read-only / workspace / full) and bash command allowlist (in-memory only, synced from browser preferences). */
   approvalScope: ApprovalPolicyScope = "workspace";
 
   approvalCommandAllowlist: string[] = [];
 
-  /** 「本会话都允许」的工具名集合（仅内存，随会话切换清空、不落盘，§4.3） */
+  /** Tools allowed for this session (in-memory only, cleared on session switch, never persisted; section 4.3) */
   approvalSessionAllow = new Set<string>();
 
-  /* ---------------- 设备钥状态（加密阶段 1，§3） ----------------
-   * deviceKey 在 start() 时按 PI_REMOTE_DEVICE_KEY_FILE 加载；null = 无钥或已回退令牌，
-   * 此时本节全部逻辑不启用、桥行为与旧版一致。私钥只存内存 KeyObject，不进日志/帧。 */
+  /* ---------------- Device key state (encryption phase 1, section 3) ----------------
+   * deviceKey is loaded from PI_REMOTE_DEVICE_KEY_FILE in start(); null = no key or fell back to token,
+   * in which case everything in this section stays disabled and bridge behavior matches legacy. Private keys stay in memory as KeyObjects only, never in logs or frames. */
   deviceKey: any = null;
 
-  /** 本条连接 auth 帧带出的 clientNonce（钥模式）：auth_challenge 回来时按它签名；连接作废即清 */
+  /** clientNonce carried by this connection's auth frame (key mode): signed when auth_challenge arrives; cleared when connection drops */
   pendingClientNonce: string | null = null;
 
-  /** 本条连接已发过 content_key_request（每条连接至多发一次；持有 ACK 后不再发） */
+  /** Whether content_key_request has been sent on this connection (at most once per connection; skipped once ACK is held) */
   ackRequestSent = false;
 
   /** Whether the post-auth catch-up (onAuthSuccess) already ran on this
@@ -307,73 +307,73 @@ export class Bridge {
 
   private sealFaultAnnounced = false;
 
-  /** 接管持留的 dialog：dialogId → HeldDialog（含排队中的）。同一时刻只一个 active。 */
+  /** Held dialogs awaiting remote answer: dialogId -> HeldDialog (including queued ones). Only one is active at a time. */
   dialogHeld = new Map<string, any>();
 
   dialogHeldQueue: string[] = [];
 
   dialogActiveId: string | null = null;
 
-  /** 已交回本机、仍在本机开着的 dialog：dialogId → { kind, args, startedAt }（发现 A-5）。
-   *  断线时 relay 清槽并广播 gone，桥重连 sync 完成后按此表重发观察形态 dialog_open，
-   *  否则等待卡 / 注意力对这些 dialog 断粮；startedAt 沿用原值，时限不重算。 */
+  /** Dialogs released back to local that are still open locally: dialogId -> { kind, args, startedAt } (finding A-5).
+   *  When disconnected, relay clears slots and broadcasts gone; after reconnect sync completes, republish observe-only dialog_open frames from this map,
+   *  so waiting cards / attention indicators don't lose them; startedAt keeps its original value so timeouts are not reset. */
   localOpenDialogs = new Map<string, any>();
 
-  /** 交回本机的串行链（发现 A-4）：等待交回的 entry 与在飞标记——前一个在本机落定
-   *  后才调起下一个的原方法，与本机单焦点对齐。 */
+  /** Serial chain for releasing dialogs back to local (finding A-4): queued entries and busy flag so the next original method is called only
+   *  after the previous one settles locally, matching single-focus local UI semantics. */
   dialogLocalReleaseQueue: any[] = [];
 
   dialogLocalReleaseBusy = false;
 
-  /** setStatus 自建状态表：key → text（text 空即删 key，等价本机 footer 的状态行） */
+  /** Self-maintained setStatus map: key -> text (empty text deletes key, matching local footer status lines) */
   extStatusByKey = new Map<string, string>();
 
-  /** setWidget 自建表：key → { key, lines?, placement?, factory? } */
+  /** Self-maintained setWidget map: key -> { key, lines?, placement?, factory? } */
   extWidgets = new Map<string, any>();
 
   extTitle: string | null = null;
 
-  /** setWorking* 原文：{ message?, visible?, indicatorFrames?, hiddenThinkingLabel? } */
+  /** Raw setWorking* state: { message?, visible?, indicatorFrames?, hiddenThinkingLabel? } */
   extWorking: any = null;
 
   private _streamTruncatedLoggedAt = 0;
 
-  /** 压缩中标记：由 compaction_start/compaction_end 事件维护，供 get_state.isCompacting（官方字段） */
-  /** 鉴权失败后停止重连：token 错时每秒重连一次只会把日志和流量刷爆 */
+  /** Compaction-in-progress flag: maintained by compaction_start/compaction_end events for get_state.isCompacting (official field) */
+  /** Stop reconnecting after auth failure: retrying every second on a bad token only floods logs and traffic */
   private authFailed = false;
 
   private compacting = false;
 
-  /** 正在执行的远程 bash（id -> AbortController）：abort_bash 命令取消用。
-   *  探针实测（probe8）：pi.exec 认 signal，abort 后返回 killed:true。 */
+  /** Running remote bash processes (id -> AbortController) for cancellation via abort_bash.
+   *  Verified via probe8: pi.exec respects signal and returns killed:true when aborted. */
   private runningBash = new Map<string, AbortController>();
 
-  /** 上次推送的用量帧 payload（去重：没变就不发） */
+  /** Last pushed usage frame payload (dedupe: skip sending if unchanged) */
   private _lastUsagePayload = "";
 
-  /** 忙时待发正文。pi 1.0.2 的 queue_update 只进会话总线，扩展收不到，只能从 input 自己记。 */
+  /** Pending message bodies while busy. In pi 1.0.2 queue_update only goes to the session bus and extensions cannot observe it, so track them from input events. */
   private steeringQueue: string[] = [];
 
   private followUpQueue: string[] = [];
 
-  /** 上次发出的两侧正文。一开始就是空：空队列上的 message_start 不再多发一帧。 */
+  /** Signature of the last emitted queue pair. Starts empty so message_start on an empty queue does not emit an extra frame. */
   private queueSig = "[]\n[]";
 
-  /** 远程自管待发缓冲：只放远程消息，按入队顺序保存；pending 可编辑/取消。 */
+  /** Self-managed remote pending queue: holds only remote messages in enqueue order; pending items can be edited or canceled. */
   private remoteQueue: RemoteQueueItem[] = [];
 
-  /** 状态帧版本号：每次入队/编辑/取消/状态变化 +1，网页只按整帧替换。 */
+  /** State frame revision: incremented on every enqueue/edit/cancel/status change; web clients replace the full snapshot. */
   private remoteQueueRev = 0;
 
-  /** 注入入口防重入：deliverText 可能同步触发 message_start → forward → 再次 refresh。 */
+  /** Re-entrancy guard for injection: deliverText may synchronously trigger message_start -> forward -> refresh. */
   private remoteQueueFlushing = false;
 
-  /** 立即发送先 abort 当前 run，期间禁止 agent_settled 把其他 pending 批量注入。 */
+  /** Send-now aborts the current run first; prevent agent_settled from batch-injecting other pending items meanwhile. */
   private remoteQueueInterrupting = false;
 
-  /** 实时 message_end 的图片地址等待窗：pi 先发扩展事件、后 appendMessage，此刻拿不到 entryId。
-   *  只对“投影里有 omit 图片”的消息挂起；持久化后回读 branch 拿到真实条目再随同一帧下发地址。
-   *  等待期间后面的事件全部排队，保证远端看到的事件顺序不变。拿不到就原样发出，绝不猜。 */
+  /** Image-address wait window for live message_end: pi emits the extension event before appendMessage, so entryId isn't available yet.
+   *  Only pauses frames whose projection contains an omitted image; after persistence, reads back the branch to attach the real entry address before sending.
+   *  Subsequent events queue while waiting to preserve remote event order. If the entry cannot be found, emit unchanged without guessing. */
   private pendingImageAddress: {
     roomId: string;
     frame: any;
@@ -387,29 +387,29 @@ export class Bridge {
 
   activeShell: ActiveShellState | null = null;
 
-  /** 发送缓冲上限：可丢帧超过它就丢；关键帧（快照/状态/回包）另有一个硬上限。 */
+  /** Soft send buffer cap: droppable frames are discarded above this; essential frames (snapshots/state/replies) have a separate hard cap. */
   static readonly SEND_BACKLOG_BYTES = 4 * 1024 * 1024;
 
-  /** 关键帧硬上限：一帧最大 12MB + 4MB 软上限。超过说明网络长时间跟不上，
-   *  再硬发只会让 bufferedAmount（TUI 进程内存）无界增长；断开重连让 relay 侧重新对齐。 */
+  /** Hard cap for essential frames: 12 MB max frame + 4 MB soft cap. Exceeding this means the network is falling behind for too long;
+   *  continuing to send would grow bufferedAmount (TUI memory) without bound. Disconnect and reconnect so the relay can realign. */
   static readonly SEND_BACKLOG_MAX_BYTES = FRAME_MAX_BYTES + Bridge.SEND_BACKLOG_BYTES;
 
   private _backlogLogged = 0;
 
   private _backlogHardLogged = 0;
 
-  /* ---------- 事件合并（保序）：流式 delta 拼接、工具中间输出按 toolCallId 取最新 ---------- */
+  /* ---------- Event coalescing (order-preserving): merge streaming deltas, keep latest partial tool output per toolCallId ---------- */
   private pendingDelta: any = null;
 
   private pendingTools = new Map<string, any>();
 
   private coalesceTimer: any = null;
 
-  /** 分支世代（epoch）：同一 Bridge 实例里换分支（navigate_tree / 终端 /tree）后 +1。
-   *  relay 收到**同一 instance** 的 epoch 变化 → store.reset()，随后的对齐必然走全量 seed，
-   *  否则新旧分支消息会在存储里并集。
-   *  instance 是本 Bridge 的随机 id：pi 重启 / runtime 重载后 instance 变了，epoch 从 1 重来
-   *  不代表换了分支——relay 不清库，由 room_registered 的首尾 hash 判断能否只补尾部。 */
+  /** Branch epoch: incremented after switching branches (navigate_tree / terminal /tree) within the same Bridge instance.
+   *  When relay sees an epoch change from the **same instance**, it calls store.reset() so alignment seeds in full,
+   *  preventing messages from old and new branches from merging into the store.
+   *  instance is a random ID for this Bridge: after pi restart / runtime reload, instance changes and epoch restarting at 1
+   *  does not mean a branch switch — relay keeps storage and checks room_registered head/tail hashes to decide whether tail append suffices. */
   private static nextGeneration = 1;
 
   private gen = 1;
@@ -418,18 +418,18 @@ export class Bridge {
 
   private readonly instance = crypto.randomBytes(6).toString("hex");
 
-  /* ---------- 镜像同步：先问 relay 有多少，再决定只补尾部（append）还是推全量 ---------- */
+  /* ---------- Mirror sync: ask relay how many messages it holds, then either append the tail or push a full snapshot ---------- */
   private syncTimer: any = null;
 
   private probeTimer: any = null;
 
-  /** relay 回过 room_registered = 支持 v3 对齐协议（sync / append / snapshot_request） */
+  /** Relay replied with room_registered = supports v3 sync protocol (sync / append / snapshot_request) */
   private relayV3 = false;
 
-  /** v4 relay 在 auth_result 里声明的能力；旧 relay 不带时为 null，退回按回包猜 */
+  /** Capabilities declared by v4 relay in auth_result; null for older relays (fall back to inferring from responses) */
   relayCaps: Set<string> | null = null;
 
-  /** 这条连接是按设备令牌（token）还是共享令牌（legacy）登录的 */
+  /** Whether this connection authenticated with a device token (token) or shared token (legacy) */
   relayAuth: string | null = null;
 
   private pendingDeliveries: { text: string; key: string; at: number; timer: any; room: string | null; cid: string | null; queueId: string | null }[] = [];
@@ -437,12 +437,12 @@ export class Bridge {
 
 
   async cmdRegenerate(args) {
-    // 重复回复：重发指定（默认最后一条）user 消息
+    // Regenerate reply: resend the specified user message (defaults to the last one)
     const sm = this.ctx && this.ctx.sessionManager;
-    if (!sm || typeof sm.getBranch !== "function") throw new RemoteError("not_ready", "无法读取会话历史");
+    if (!sm || typeof sm.getBranch !== "function") throw new RemoteError("not_ready", "Unable to read session history");
     const messages = extractMessages(sm.getBranch() || []);
     const userMsgs = messages.filter((m) => m && typeof m.role === "string" && m.role === "user");
-    if (!userMsgs.length) throw new RemoteError("not_found", "会话中没有 user 消息可重发");
+    if (!userMsgs.length) throw new RemoteError("not_found", "No user message in session to resend");
     const idx = typeof args.fromIndex === "number" ? args.fromIndex : userMsgs.length - 1;
     const target = userMsgs[Math.max(0, Math.min(userMsgs.length - 1, idx))];
     let text = "";
@@ -451,7 +451,7 @@ export class Bridge {
     else if (Array.isArray(content)) {
       text = content.filter((b) => b && b.type === "text").map((b) => b.text || "").join("\n");
     }
-    if (!text.trim()) throw new RemoteError("bad_args", "目标消息没有可重发的文本");
+    if (!text.trim()) throw new RemoteError("bad_args", "Target message has no text to resend");
     const idle = this.isIdleNow();
     this.deliverText(text, "steer");
     return { ok: true, resent: text.slice(0, 120), mode: idle ? "prompt" : "steer" };

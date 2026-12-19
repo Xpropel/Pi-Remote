@@ -3,13 +3,13 @@ import { piLayoutOf } from "@/components/pi/shared/viewport"
 import { PI_KEYBOARD_H, PI_STAGE, type PiTheme, type PiStageSize } from "./registry"
 
 /*
- * 舞台的公共件（从 PiStage.tsx 拆出来，P4 的可交互路由 #/play 也用）：就绪标记、舞台变量、<html> 镜像。
- * 照 replica 的 app/useReady.ts；行为和拆出来之前一样。错误边界在 ./ErrorBoundary.tsx。
+ * Shared stage helpers (extracted from PiStage.tsx; also used by interactive route #/play in P4): ready flag, stage vars, <html> mirroring.
+ * Mirrors replica's app/useReady.ts; behavior unchanged. Error boundary lives in ./ErrorBoundary.tsx.
  */
 
 /**
- * 字体就绪 + 两帧 rAF 之后返回 true；舞台据此设 data-pi-ready，截图脚本等它再截图。
- * 兜底计时器：字体就绪 150ms 后无论 rAF 是否到达都视为就绪（截图脚本自己还会再等两帧 rAF）。
+ * Returns true once fonts are ready + two rAF frames have elapsed; stage sets data-pi-ready for screenshot scripts to wait on.
+ * Fallback timer: marks ready 150ms after fonts finish even if rAF never arrives (screenshot scripts still wait two extra frames).
  */
 export function useReady() {
   const [ready, setReady] = useState(false)
@@ -36,7 +36,7 @@ export function useReady() {
   return ready
 }
 
-/** 舞台上的 CSS 变量：屏幕用它们留出状态栏、Home 指示条和屏幕键盘 */
+/** CSS variables on the stage: screens reserve status bar, Home indicator, and on-screen keyboard space with them */
 export function stageVars(viewport: PiStageSize, keyboard: boolean) {
   const s = PI_STAGE[viewport]
   return {
@@ -46,7 +46,7 @@ export function stageVars(viewport: PiStageSize, keyboard: boolean) {
   }
 }
 
-/** 主题和 --cw-pi-* 变量同时挂到 <html> 上（data-pi-theme / data-pi-layout），portal 出去的弹层也能拿到；离开时清掉 */
+/** Mirrors theme and --cw-pi-* vars onto <html> (data-pi-theme / data-pi-layout) so portaled overlays inherit them; cleaned up on unmount */
 export function useStageHtml(ok: boolean, viewport: PiStageSize, theme: PiTheme, keyboard: boolean) {
   useLayoutEffect(() => {
     if (!ok) return

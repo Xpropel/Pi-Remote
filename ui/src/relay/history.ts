@@ -1,29 +1,29 @@
 /**
-* 长会话历史补拉（R2-5 / P3-7）纯逻辑：回包整形、条目→消息转换、分支链切窗、
-* 指纹对齐、分页切片。不依赖 React / DOM；命令 I/O 在 useRelay 的 loadEarlierHistory 里。
+* Long-session history backfill (R2-5 / P3-7) pure logic: response normalization, entry->message conversion,
+* active branch slicing, fingerprint alignment, and pagination. No React/DOM; I/O lives in `loadEarlierHistory` (useRelay).
 *
 *
-* 扩展 cmdGetEntries 的 since 是官方语义“命中只返回其后条目”，是向新取页，
-* 撑不起直接往旧翻页；且 UI 转录只持有消息、不持有 entry id，没法直接报游标。
-* 本模块改走与既有命令面完全兼容的尾窗方案（协议 / 扩展 / relay 零改动）：
-* 1. get_entries({limit}) 返回尾窗 entries + total（全量条数）：窗口起点下标
-* = total - entries.length，与回包原子自洽；条目只在尾部追加，下标永不漂移；
-* 2. 条目自带 id / parentId：从 leaf（或已知游标）沿 parentId 回溯即得窗口内的
-* 活动分支链，侧支条目自动排除，补拉严格沿 pi 当前分支往旧走
-* （与扩展 mirrorMessages 的分支口径一致）；
-* 3. 首个游标靠“转录头部指纹序列”在分支链里对齐发现（findAnchor）；
-* 之后每页以 (entryId, 扁平下标) 为游标，按下标精确算 limit 切下一窗。
-* 分页分界永远落在“会产生转录条目的条目”上：toolResult 等非可见条目只作为
-* 其所属助手条目的后续出现在同一片里，不会把工具卡劈成孤儿。
+* Extension `cmdGetEntries`'s `since` returns entries strictly *after* a match (forward paging),
+* so it cannot page backward directly; UI transcripts hold messages without entry IDs, so they cannot send a cursor directly.
+* This module uses a tail-window approach compatible with the existing command surface (zero protocol/extension/relay changes):
+* 1. `get_entries({limit})` returns tail window `entries + total`: window start index
+* = `total - entries.length`, atomically consistent with the response; entries append only at tail so indices never drift;
+* 2. Entries carry `id / parentId`: walk backward from `leaf` (or known cursor) along `parentId` to recover
+* the active branch chain inside the window, automatically excluding side branches
+* (matches extension `mirrorMessages`);
+* 3. Initial cursor is discovered by aligning the "transcript head fingerprint sequence" against the branch chain (`findAnchor`);
+* subsequent pages use `(entryId, flatIndex)` as cursor to compute exact `limit` for the next window.
+* Page boundaries always land on "entries that emit visible transcript items" so non-visible entries like `toolResult`
+* stay in the same slice as their owning assistant entry without splitting tool cards into orphans.
 */
 import { textOf, type AgentMessage, type Item } from "./transcript.ts"
 
-/** 每页最多补这么多条可见条目（消息）；窗口按条目数另算（见 useRelay）。 */
+/** Max visible items (messages) fetched per page; raw entry window is sized separately (see useRelay). */
 export const HISTORY_PAGE_MESSAGES = 60
-/** 分页窗的初始条目数与上限（扁平条目计，含非可见条目）。 */
+/** Initial and maximum flat entry count per page window (including non-visible entries). */
 export const HISTORY_WINDOW_START = 384
 export const HISTORY_WINDOW_MAX = 16384
-/** 首个游标发现窗的初始条目数。 */
+/** Initial entry count for the first cursor-discovery window. */
 export const HISTORY_DISCOVERY_START = 512
 
 export type RawEntry = {
@@ -52,7 +52,7 @@ function isRecord(value: unknown): value is Record<string, unknown> {
 return!!value && typeof value === "object" &&!Array.isArray(value)
 }
 
-/** get_entries 回包整形：形状不对返回 null（调用方按失败处理），不猜字段。 */
+/** Normalize `get_entries` response: return null on invalid shape (caller treats as failure) without guessing fields. */
 export function parseEntriesResult(data: unknown): EntriesResult | null {
 if (!isRecord(data) ||!Array.isArray(data.entries)) return null
 const total = typeof data.total === "number" && Number.isFinite(data.total)? data.total: data.entries.length
@@ -71,16 +71,16 @@ function parentIdOf(entry: RawEntry): string {
 return typeof entry.parentId === "string" && entry.parentId? entry.parentId: ""
 }
 
-/** 条目时间戳 → 毫秒（与扩展 entryTime 同口径：数字原样、字符串 Date 解析、无效 0）。 */
+/** Entry timestamp -> ms (matches extension `entryTime`: numbers verbatim, strings via Date.parse, invalid -> 0). */
 function entryTimeMs(value: unknown): number {
 const n = typeof value === "number"? value: typeof value === "string"? Date.parse(value): NaN
 return Number.isFinite(n)? n: 0
 }
 
 /**
-* 条目 → 镜像消息：与扩展 mirrorMessages 逐条同口径（message 原样；
-* custom_message → custom；branch_summary → branchSummary；compaction → compactionSummary；
-* system 不进镜像）。图片可寻址字段扩展已在 shrinkEntryDeep 时写进条目，这里原样透传。
+* Entry -> mirrored message (matches extension `mirrorMessages`: `message` verbatim;
+* `custom_message` -> custom; `branch_summary` -> branchSummary; `compaction` -> compactionSummary;
+* `system` excluded). Image locator fields added during `shrinkEntryDeep` pass through verbatim.
 */
 export function entriesToMessages(entries: RawEntry[]): AgentMessage[] {
 const out: AgentMessage[] = []
@@ -120,9 +120,9 @@ return out
 }
 
 /**
-* 这条条目会在转录里产生一个可见条目吗（与 appendSettled 的落点对齐）：
-* toolResult 只给已有工具卡补结果、不自成条目；custom 且 display=false 被跳过；
-* system 不进镜像。分页计数与指纹序列都按这个口径。
+* Whether this entry produces a visible transcript item (aligned with `appendSettled`):
+* `toolResult` only fills an existing tool card; `custom` with `display=false` is skipped;
+* `system` is excluded. Used by both pagination counts and fingerprint sequences.
 */
 export function isItemEntry(entry: RawEntry): boolean {
 if (!entry || typeof entry!== "object") return false
@@ -141,7 +141,7 @@ return role!== "system" && role!== "toolResult"
 return false
 }
 
-/* ---------------- 指纹（对齐用，不是身份） ---------------- */
+/* ---------------- Fingerprints (for alignment, not identity) ---------------- */
 
 export type Fingerprint = { kind: string; text: string}
 
@@ -151,7 +151,7 @@ function fpText(text: string): string {
 return text.replace(/\s+/g, " ").trim().slice(0, FP_TEXT_MAX)
 }
 
-/** 助手消息指纹文本：正文 + 工具名（纯工具调用的消息正文为空，靠工具名序列区分）。 */
+/** Assistant message fingerprint text: prose + tool names (tool-only messages have empty prose and rely on tool sequence). */
 function assistantFpText(content: unknown): string {
 const tools: string[] = []
 if (Array.isArray(content)) {
@@ -203,9 +203,9 @@ return { kind: "custom", text: fpText(item.text)}
 }
 
 /**
-* 转录头部指纹序列（发现首个游标用）：从第一条起最多 10 条；
-* 遇到乐观气泡（echo）/ live 气泡就停（它们不是历史对齐面）；
-* patchTool 的孤儿工具卡（key 前缀 t）不对应独立条目，跳过不计。
+* Transcript head fingerprint sequence (for initial cursor discovery): up to 10 items from index 0;
+* stops at optimistic echo / live bubbles (not part of history alignment);
+* skips `patchTool` orphan tool cards (key prefix `t`) since they have no standalone entry.
 */
 export function headFingerprints(items: Item[]): Fingerprint[] {
 const out: Fingerprint[] = []
@@ -220,18 +220,18 @@ if (fp) out.push(fp)
 return out
 }
 
-/* ---------------- 分支链与切窗 ---------------- */
+/* ---------------- Branch chain & window slicing ---------------- */
 
 export type ChainEntry = { entry: RawEntry; id: string; index: number}
 
-/** 窗口在全量条目里的起始下标（与回包原子自洽）。 */
+/** Starting index of this window inside the full entry array (atomically consistent with response). */
 export function windowStartOf(result: EntriesResult): number {
 return Math.max(0, result.total - result.entries.length)
 }
 
 /**
-* 窗口内的活动分支链：从 fromId 沿 parentId 回溯到窗口边缘为止（正序返回，末尾即 fromId）。
-* fromId 不在窗口里返回空数组。侧支条目不在链上，自动排除。
+* Active branch chain within the window: walk `parentId` backward from `fromId` to window edge (returned forward-ordered ending at `fromId`).
+* Returns empty array if `fromId` is outside the window. Side branches are automatically excluded.
 */
 export function chainInWindow(result: EntriesResult, fromId: string): ChainEntry[] {
 if (!fromId) return []
@@ -257,11 +257,11 @@ return chain
 export type AnchorHit = { id: string; index: number; chainPos: number}
 
 /**
-* 在分支链里找“转录头部”的对齐点：头部指纹序列应在链的可见条目指纹序列里连续命中，
-* 命中段的第一条即 UI 当前最早一条所对应的条目（首个游标）。
-* 取连续命中最长的候选；并列时取最靠后的一处：游标偏新最多让下一页带回一两条
-* 已加载消息（看得见的重复），游标偏旧会在历史中间留下看不见的洞——取前者。
-* 命中不足 2 条（转录总共只有 1 条时为 1 条）视为没找到。
+* Find the alignment point for the transcript head inside the branch chain: head fingerprints must match contiguously
+* against visible chain entries; the first entry of the matched span is the initial cursor.
+* Picks the longest contiguous match; ties pick the latest occurrence (a slightly newer cursor may repeat 1-2 visible items,
+* whereas an older cursor would silently leave a gap).
+* Requires >= 2 matched items (or 1 if transcript has only 1 item total).
 */
 export function findAnchor(chain: ChainEntry[], head: Fingerprint[]): AnchorHit | null {
 if (!head.length ||!chain.length) return null
@@ -286,22 +286,21 @@ return { id: chain[pos].id, index: chain[pos].index, chainPos: pos}
 }
 
 export type HistorySlice = {
-/** 本片转换出的消息（正序，严格位于游标之前）；窗口不够大时可能为空。 */
+/** Messages converted from this slice (forward order, strictly before cursor); may be empty if window is too small. */
 messages: AgentMessage[]
-/** 本片最旧的条目 = 下一页的游标；片为空时为 null。 */
+/** Oldest entry in this slice = cursor for next page; null if slice is empty. */
 oldest: ChainEntry | null
-/** 本片之上再无更早条目（已到分支根部）。 */
+/** No earlier entries exist above this slice (reached branch root). */
 reachedRoot: boolean
-/** 本片因窗口边缘被截断（更早的链还在窗口外）：想要满页时调用方应扩窗重切。 */
+/** Truncated by window edge (earlier chain lies outside window): caller should widen window and re-slice for a full page. */
 windowBounded: boolean
-/** 本片含有的可见条目数。 */
+/** Count of visible items included in this slice. */
 itemCount: number
 }
 
 /**
-* 从分支链上切下游标之前的一片：最多 pageSize 个可见条目，分界落在可见条目上
-* （保证 toolResult 不脱离其助手条目成为孤儿卡）。chain 必须以游标结尾
-* （即 chainInWindow(result, cursorId) 的结果）。
+* Slice up to `pageSize` visible items before cursor from the branch chain, cutting cleanly on a visible entry
+* (keeps `toolResult` attached to its assistant entry). `chain` must end at cursor (i.e. `chainInWindow(result, cursorId)`).
 */
 export function slicePageBefore(chain: ChainEntry[], cursorId: string, pageSize: number): HistorySlice {
 const pos = chain.findIndex((ce) => ce.id === cursorId)
@@ -313,7 +312,7 @@ return { messages: [], oldest: null, reachedRoot: root, windowBounded:!root, ite
 const visibleAt: number[] = []
 for (let i = 0; i < pos; i += 1) if (isItemEntry(chain[i].entry)) visibleAt.push(i)
 if (!visibleAt.length) {
-// 窗内游标之前全是非可见条目：本窗定不了分界，交给调用方扩窗
+// Only non-visible entries precede cursor in this window: caller must widen the window to find a boundary.
 const bounded =!!parentIdOf(chain[0].entry)
 return { messages: [], oldest: null, reachedRoot:!bounded, windowBounded: bounded, itemCount: 0}
 }

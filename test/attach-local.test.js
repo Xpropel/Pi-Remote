@@ -1,8 +1,9 @@
 "use strict";
 /**
- * 免服务器（本地）模式：模式判定、lanOrigin 打分、currentViewerOrigin 三级优先、
- * LocalKeeper 管家顺序（假 relay 脚本驱动：就绪前不返回、探活命中不接管、崩溃重拉、孤儿回收）、
- * setup --local 生成物、--link 隧道换源重出示同一枚码、--share 双源出示、doctor 本地行。
+ * Serverless (local) mode: mode detection, lanOrigin ranking, currentViewerOrigin 3-level priority,
+ * LocalKeeper lifecycle (driven by a stub relay script: waits for readiness, ignores foreign healthy relay,
+ * restarts crashed relay, reaps orphan relay), setup --local outputs, --link tunnel origin swap,
+ * --share dual-origin display, and doctor local rows.
  */
 const test = require("node:test");
 const assert = require("node:assert/strict");
@@ -24,14 +25,14 @@ async function until(fn, what, ms = 8000) {
   for (;;) {
     const v = await fn();
     if (v) return v;
-    if (Date.now() - start > ms) throw new Error("等待超时：" + what);
+    if (Date.now() - start > ms) throw new Error("Timed out waiting for: " + what);
     await new Promise((r) => setTimeout(r, 10));
   }
 }
 
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
-/* ---------------- lanOrigin / 打分 / 出示源 ---------------- */
+/* ---------------- lanOrigin / ranking / origins ---------------- */
 
 const IFACES = {
   lo: [{ address: "127.0.0.1", family: "IPv4", internal: true, mac: "00:00:00:00:00:00" }],
@@ -43,20 +44,20 @@ const IFACES = {
   v6only: [{ address: "fe80::1", family: "IPv6", internal: false, mac: "ff" }],
 };
 
-test("rankLanCandidates：剔内部/IPv6/link-local，默认路由源置顶，虚拟网卡降分", () => {
+test("rankLanCandidates drops loopback/IPv6/link-local, puts default route first, penalizes virtual NICs", () => {
   const ranked = attach.rankLanCandidates(IFACES, "192.168.1.10");
   assert.equal(ranked[0].address, "192.168.1.10");
   const names = ranked.map((c) => c.address);
-  assert.ok(!names.includes("127.0.0.1"), "内部地址被剔");
-  assert.ok(!names.includes("169.254.4.5"), "link-local 被剔");
-  assert.ok(!names.includes("fe80::1"), "IPv6 被剔");
+  assert.ok(!names.includes("127.0.0.1"), "loopback excluded");
+  assert.ok(!names.includes("169.254.4.5"), "link-local excluded");
+  assert.ok(!names.includes("fe80::1"), "IPv6 excluded");
   const noRoute = attach.rankLanCandidates(IFACES, "");
   const idx = (addr) => noRoute.findIndex((c) => c.address === addr);
-  assert.ok(idx("192.168.1.10") < idx("10.8.0.2"), "物理网卡排在 utun 前");
-  assert.ok(idx("192.168.1.10") < idx("172.17.0.1"), "物理网卡排在 docker 前");
+  assert.ok(idx("192.168.1.10") < idx("10.8.0.2"), "physical NIC ranks before utun");
+  assert.ok(idx("192.168.1.10") < idx("172.17.0.1"), "physical NIC ranks before docker");
 });
 
-test("lanOrigin：主地址=默认路由源，候选与备选齐全；端口跟随参数；无地址时 origin 为空", async () => {
+test("lanOrigin uses default route as primary, includes alternatives, honors port, empty when no address", async () => {
   const lan = await attach.lanOrigin(7002, { defaultRouteAddress: "192.168.1.10", networkInterfaces: () => IFACES });
   assert.equal(lan.address, "192.168.1.10");
   assert.equal(lan.origin, "http://192.168.1.10:7002/");
@@ -69,17 +70,17 @@ test("lanOrigin：主地址=默认路由源，候选与备选齐全；端口跟�
   assert.equal(none.origin, "");
 });
 
-test("currentViewerOrigin：隧道 > 局域网（回环 relay 时）> 推导；服务器模式行为不变", () => {
+test("currentViewerOrigin priority: tunnel > LAN (for loopback relay) > derived; server mode unchanged", () => {
   const base = { relay: "ws://127.0.0.1:7001", viewerPort: 7002, lan: "http://192.168.1.10:7002/" };
   assert.equal(attach.currentViewerOrigin({ ...base, tunnelUrl: "https://a-b.trycloudflare.com" }), "https://a-b.trycloudflare.com/");
   assert.equal(attach.currentViewerOrigin(base), "http://192.168.1.10:7002/");
   assert.equal(attach.currentViewerOrigin({ ...base, lan: "" }), "http://127.0.0.1:7002/");
-  // 服务器模式：给了 lan 也不用，走 relay 推导（与旧行为一致）
+  // Server mode ignores LAN and derives origin from relay URL
   assert.equal(attach.currentViewerOrigin({ relay: "wss://example.com:7001", viewerPort: 7002, lan: "http://192.168.1.10:7002/" }), "https://example.com:7002/");
   assert.equal(attach.currentViewerOrigin({ relay: "ws://1.2.3.4:7001", viewerPort: 7002 }), "http://1.2.3.4:7002/");
 });
 
-/* ---------------- 模式判定 ---------------- */
+/* ---------------- mode detection ---------------- */
 
 function rootWithConfig(t, cfg = { localPort: 7001, viewerPort: 7002 }) {
   const root = tmpDir();
@@ -89,7 +90,7 @@ function rootWithConfig(t, cfg = { localPort: 7001, viewerPort: 7002 }) {
   return root;
 }
 
-test("localModeInfo：回环+端口对上才是本地模式；远端/端口对不上/无配置都不是", (t) => {
+test("localModeInfo: loopback + matching port only; remote/mismatch/missing config return false", (t) => {
   const root = rootWithConfig(t);
   assert.equal(attach.localModeInfo("ws://127.0.0.1:7001", root).local, true);
   assert.equal(attach.localModeInfo("ws://localhost:7001", root).local, true);
@@ -101,7 +102,7 @@ test("localModeInfo：回环+端口对上才是本地模式；远端/端口对�
   assert.equal(info.configExists, false);
 });
 
-/* ---------------- 管家（假 relay 脚本驱动） ---------------- */
+/* ---------------- LocalKeeper (stub relay script) ---------------- */
 
 const STUB_RELAY = `"use strict";
 const fs = require("node:fs");
@@ -169,13 +170,13 @@ async function keeperFixture(t, stubEnv = {}) {
   return { root, config, viewerPort, localPort, stateFile, marker, keeper };
 }
 
-test("管家顺序：relay 就绪后 ensureRelay 才返回；管家状态文件写有 pid；stop 后 relay 真的没了", async (t) => {
+test("keeper order: ensureRelay waits until relay is ready; state records pid; stop shuts relay down", async (t) => {
   const { keeper, viewerPort, stateFile } = await keeperFixture(t, { STUB_DELAY_MS: "700" });
   const t0 = Date.now();
   const ensured = await keeper.ensureRelay();
   const elapsed = Date.now() - t0;
   assert.equal(ensured.owned, true);
-  assert.ok(elapsed >= 600, `应当等 relay 就绪（实际 ${elapsed}ms）`);
+  assert.ok(elapsed >= 600, `should wait for relay readiness (actual ${elapsed}ms)`);
   assert.equal(await attach.httpHealthz(viewerPort, 1000), true);
   const rec = JSON.parse(fs.readFileSync(stateFile, "utf8"));
   assert.ok(rec.relayPid > 0);
@@ -185,7 +186,7 @@ test("管家顺序：relay 就绪后 ensureRelay 才返回；管家状态文件�
   assert.equal(fs.existsSync(stateFile), false);
 });
 
-test("管家：已有健康 relay（别人拉起的）直接用，stop 不杀它", async (t) => {
+test("keeper: reuses healthy external relay without killing it on stop", async (t) => {
   const { root, config, viewerPort, keeper } = await keeperFixture(t);
   const foreign = spawn(process.execPath, [path.join(root, "relay", "server.js")], { cwd: root, stdio: "ignore", env: { ...process.env } });
   t.after(() => {
@@ -193,18 +194,18 @@ test("管家：已有健康 relay（别人拉起的）直接用，stop 不杀它
       foreign.kill("SIGKILL");
     } catch {}
   });
-  await until(() => attach.httpHealthz(viewerPort, 500), "外部 relay 就绪");
+  await until(() => attach.httpHealthz(viewerPort, 500), "external relay ready");
   const ensured = await keeper.ensureRelay();
   assert.equal(ensured.owned, false);
   await keeper.stop();
-  assert.equal(await attach.httpHealthz(viewerPort, 800), true, "别人的 relay 不能被 stop 杀掉");
+  assert.equal(await attach.httpHealthz(viewerPort, 800), true, "stop must not kill external relay");
   foreign.kill("SIGKILL");
-  await until(async () => !(await attach.httpHealthz(viewerPort, 400)), "外部 relay 已收尾");
+  await until(async () => !(await attach.httpHealthz(viewerPort, 400)), "external relay stopped");
   assert.ok(config);
 });
 
-test("管家：自有 relay 崩溃后退避重拉并恢复健康", async (t) => {
-  // die-once 文件用相对名：假 relay 的工作目录就是 fixture 根，标记落在那里，第二次拉起就不再自杀
+test("keeper: restarts crashed owned relay with backoff and recovers health", async (t) => {
+  // Relative die-once file lands inside fixture root so the second launch stays up
   const { keeper, viewerPort, marker } = await keeperFixture(t, {
     STUB_DIE_AFTER_MS: "400",
     STUB_DIE_ONCE_FILE: "die-once.flag",
@@ -212,17 +213,17 @@ test("管家：自有 relay 崩溃后退避重拉并恢复健康", async (t) => 
   const ensured = await keeper.ensureRelay();
   assert.equal(ensured.owned, true);
   assert.equal(await attach.httpHealthz(viewerPort, 800), true);
-  // 第一次会自己死（die-once 文件在第一次启动时落盘），等它死透再等重拉恢复
-  await until(async () => !(await attach.httpHealthz(viewerPort, 400)), "relay 第一次崩溃", 6000);
-  await until(() => attach.httpHealthz(viewerPort, 600), "relay 被重拉恢复", 12000);
+  // First instance exits on its own; wait until dead then wait for restart recovery
+  await until(async () => !(await attach.httpHealthz(viewerPort, 400)), "first relay crash", 6000);
+  await until(() => attach.httpHealthz(viewerPort, 600), "relay recovered after restart", 12000);
   const starts = fs.readFileSync(marker, "utf8").trim().split("\n").length;
-  assert.ok(starts >= 2, `至少拉起两次（实际 ${starts}）`);
+  assert.ok(starts >= 2, `should start at least twice (actual ${starts})`);
   await keeper.stop();
 });
 
-test("管家：上个管家已死时回收它拉起的孤儿 relay（命令行核对后才杀）", async (t) => {
+test("keeper: reaps orphan relay left by dead owner after cmdline verification", async (t) => {
   const { root, config, viewerPort, stateFile, keeper } = await keeperFixture(t);
-  // 手工拉一个 relay 当孤儿，再写下「owner 已死」的管家记录
+  // Spawn a relay manually as an orphan and write a state record with a dead owner PID
   const orphan = spawn(process.execPath, [path.join(root, "relay", "server.js")], { cwd: root, stdio: "ignore", detached: true, env: { ...process.env } });
   orphan.unref();
   t.after(() => {
@@ -230,16 +231,16 @@ test("管家：上个管家已死时回收它拉起的孤儿 relay（命令行�
       process.kill(orphan.pid, "SIGKILL");
     } catch {}
   });
-  await until(() => attach.httpHealthz(viewerPort, 500), "孤儿 relay 就绪");
+  await until(() => attach.httpHealthz(viewerPort, 500), "orphan relay ready");
   fs.writeFileSync(stateFile, JSON.stringify({ ownerPid: 999999, relayPid: orphan.pid, relayOwned: true, tunnelPid: 0, tunnelArgs: [] }));
   const ensured = await keeper.ensureRelay();
-  assert.equal(ensured.owned, true, "孤儿回收后由本管家重新拉起");
+  assert.equal(ensured.owned, true, "keeper restarts relay after reaping orphan");
   assert.equal(await attach.httpHealthz(viewerPort, 800), true);
-  assert.throws(() => process.kill(orphan.pid, 0), /ESRCH/, "孤儿进程已被回收");
+  assert.throws(() => process.kill(orphan.pid, 0), /ESRCH/, "orphan process reaped");
   assert.ok(config);
 });
 
-test("管家：relay 起不来时报错带子进程输出尾巴", async (t) => {
+test("keeper: error message includes child output tail when relay fails to start", async (t) => {
   const fx = await keeperFixture(t, { STUB_DELAY_MS: "60000", STUB_STDERR: "boom-marker-123" });
   const k2 = attach.createLocalKeeper({
     root: fx.root,
@@ -255,7 +256,7 @@ test("管家：relay 起不来时报错带子进程输出尾巴", async (t) => {
   await assert.rejects(() => k2.ensureRelay(), /boom-marker-123/);
 });
 
-test("管家：隧道启动阶段失败只通报一次（带原因）；就绪后掉线也只通报一次", async (t) => {
+test("keeper: tunnel startup failure reports once with reason; exit after ready reports once", async (t) => {
   const root = rootWithConfig(t);
   const stateFile = path.join(root, "keeper-state.json");
   const notes = [];
@@ -280,18 +281,18 @@ test("管家：隧道启动阶段失败只通报一次（带原因）；就绪�
   });
   t.after(() => keeper.stop().catch(() => {}));
 
-  // 启动阶段进程退出：onExit 先到（不报），ready 拒绝随后到（报一次，带具体原因）
+  // Exit during startup: onExit stays quiet, ready rejection reports once with reason
   await keeper.startTunnel();
   captured.onExit({ code: 1, signal: null });
-  assert.equal(notes.filter((n) => n.status === "failed").length, 0, "启动阶段 onExit 不抢报");
-  readyControl.reject(new Error("cloudflared 在隧道就绪前退出（code 1）：boom"));
+  assert.equal(notes.filter((n) => n.status === "failed").length, 0, "startup onExit must not preempt ready error");
+  readyControl.reject(new Error("cloudflared exited before tunnel became ready (code 1): boom"));
   await sleep(20);
   const failed1 = notes.filter((n) => n.status === "failed");
   assert.equal(failed1.length, 1);
   assert.match(failed1[0].error, /boom/);
   await keeper.stop();
 
-  // 就绪后掉线：onReady 已报 ready，onExit 报一次 failed
+  // Exit after ready: onExit reports failed once and origin falls back to loopback
   notes.length = 0;
   const keeper2 = attach.createLocalKeeper({
     root,
@@ -319,8 +320,8 @@ test("管家：隧道启动阶段失败只通报一次（带原因）；就绪�
   captured.onExit({ code: 0, signal: null });
   const failed2 = notes.filter((n) => n.status === "failed");
   assert.equal(failed2.length, 1);
-  assert.match(failed2[0].error, /退出了/);
-  assert.equal(keeper2.origin(), "http://127.0.0.1:7002/", "掉线后出示源回落");
+  assert.match(failed2[0].error, /exited/);
+  assert.equal(keeper2.origin(), "http://127.0.0.1:7002/", "origin falls back after tunnel exit");
   await keeper2.stop();
 });
 
@@ -334,7 +335,7 @@ function setupFixture(t) {
   return root;
 }
 
-test("setup --local：config.json 0600、三令牌互不相同、.env 指向回环且 token 与配置一致、输出不回显令牌", (t) => {
+test("setup --local: 0600 config.json, 3 distinct tokens, loopback .env matching token, never echoes tokens", (t) => {
   const root = setupFixture(t);
   const lines = [];
   const r = setup.setupLocal({ root, hostname: "test-host", writeOut: (l) => lines.push(l), writeErr: (l) => lines.push(l) });
@@ -347,8 +348,8 @@ test("setup --local：config.json 0600、三令牌互不相同、.env 指向回�
   assert.equal(cfg.serverName, "test-host");
   assert.equal(cfg.tunnel.mode, "quick");
   const tokens = [cfg.localToken, cfg.viewerToken, cfg.adminToken];
-  assert.equal(new Set(tokens).size, 3, "三令牌互不相同");
-  for (const tok of tokens) assert.ok(tok.length >= 40, "32 字节 base64url 令牌");
+  assert.equal(new Set(tokens).size, 3, "three tokens must be distinct");
+  for (const tok of tokens) assert.ok(tok.length >= 40, "32-byte base64url token");
   if (process.platform !== "win32") {
     assert.equal(fs.statSync(path.join(root, "relay", "config.json")).mode & 0o777, 0o600);
     assert.equal(fs.statSync(path.join(root, ".env")).mode & 0o777, 0o600);
@@ -358,11 +359,11 @@ test("setup --local：config.json 0600、三令牌互不相同、.env 指向回�
   const tokenLine = envText.match(/^PI_REMOTE_TOKEN=(.*)$/m);
   assert.equal(tokenLine[1], cfg.localToken);
   const printed = lines.join("\n");
-  for (const tok of tokens) assert.ok(!printed.includes(tok), "终端输出不许回显令牌");
+  for (const tok of tokens) assert.ok(!printed.includes(tok), "terminal output must not echo tokens");
   assert.match(printed, /attach.*--link/);
 });
 
-test("setup --local：已有文件拒绝覆盖（一个都不写）；--force 重建并轮换全部令牌", (t) => {
+test("setup --local: refuses to overwrite existing files; --force rebuilds and rotates all tokens", (t) => {
   const root = setupFixture(t);
   const quiet = { writeOut: () => {}, writeErr: () => {} };
   const r1 = setup.setupLocal({ root, hostname: "h", ...quiet });
@@ -381,10 +382,10 @@ test("setup --local：已有文件拒绝覆盖（一个都不写）；--force �
   assert.notEqual(cfgAfter.localToken, before.localToken);
   assert.notEqual(cfgAfter.viewerToken, before.viewerToken);
   assert.notEqual(cfgAfter.adminToken, before.adminToken);
-  assert.match(errs.join("\n"), /轮换/);
+  assert.match(errs.join("\n"), /rotates/i);
 });
 
-/* ---------------- --link 换源重出示 ---------------- */
+/* ---------------- --link origin swap ---------------- */
 
 class FakeWS extends EventEmitter {
   static instances = [];
@@ -412,12 +413,12 @@ class FakeWS extends EventEmitter {
   }
 }
 
-test("--link：隧道就绪后换源重出示同一枚码；落盘流程不变", async (t) => {
+test("--link: swaps to tunnel origin once ready and re-displays the same pairing code", async (t) => {
   FakeWS.reset();
   const dir = tmpDir();
   t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
   const envPath = path.join(dir, ".env");
-  fs.writeFileSync(envPath, "PI_REMOTE_RELAY=ws://127.0.0.1:17001\nPI_REMOTE_DEVICE_NAME=测试机\n", { mode: 0o600 });
+  fs.writeFileSync(envPath, "PI_REMOTE_RELAY=ws://127.0.0.1:17001\nPI_REMOTE_DEVICE_NAME=Test Machine\n", { mode: 0o600 });
   const outLines = [];
   let originCb = null;
   const fakeKeeper = {
@@ -456,11 +457,11 @@ test("--link：隧道就绪后换源重出示同一枚码；落盘流程不变",
     keeperFactory: () => fakeKeeper,
     root: dir,
   });
-  const ws = await until(() => FakeWS.instances[0], "link 的 WS 已建立");
-  await until(() => ws.sent.find((f) => f.type === "pair_request"), "pair_request 已发出");
+  const ws = await until(() => FakeWS.instances[0], "link WS opened");
+  await until(() => ws.sent.find((f) => f.type === "pair_request"), "pair_request sent");
   ws.push({ type: "pair_request_result", code: "ABCD1234", expiresAt: Date.now() + 600000, checkDigits: "42" });
-  await until(() => outLines.some((l) => l.includes("http://192.168.1.10:7002/#pair=ABCD1234")), "先按局域网地址出示");
-  await until(() => outLines.some((l) => l.includes("https://abc-def.trycloudflare.com/#pair=ABCD1234")), "隧道就绪后换源重出示同一枚码");
+  await until(() => outLines.some((l) => l.includes("http://192.168.1.10:7002/#pair=ABCD1234")), "LAN URL shown first");
+  await until(() => outLines.some((l) => l.includes("https://abc-def.trycloudflare.com/#pair=ABCD1234")), "tunnel URL shown for same code");
   ws.push({ type: "pair_result", ok: true, deviceId: "dev-1", deviceToken: "dev-token-1234567890" });
   const code = await linkPromise;
   assert.equal(code, 0);
@@ -471,12 +472,12 @@ test("--link：隧道就绪后换源重出示同一枚码；落盘流程不变",
 
 /* ---------------- --share ---------------- */
 
-test("--share：双源出示（局域网 + 隧道），Ctrl-C 后管家回收且退出码 130", async (t) => {
+test("--share: shows dual origins (LAN + tunnel); Ctrl-C stops keeper and exits 130", async (t) => {
   const root = rootWithConfig(t);
   const dir = tmpDir();
   t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
   const envPath = path.join(dir, ".env");
-  fs.writeFileSync(envPath, "PI_REMOTE_RELAY=ws://127.0.0.1:7001\nPI_REMOTE_DEVICE_NAME=测试机\n", { mode: 0o600 });
+  fs.writeFileSync(envPath, "PI_REMOTE_RELAY=ws://127.0.0.1:7001\nPI_REMOTE_DEVICE_NAME=Test Machine\n", { mode: 0o600 });
   const outLines = [];
   let stopped = false;
   const signalSource = new EventEmitter();
@@ -509,16 +510,16 @@ test("--share：双源出示（局域网 + 隧道），Ctrl-C 后管家回收且
       return fakeKeeper;
     },
   });
-  await until(() => outLines.some((l) => l.includes("https://abc-def.trycloudflare.com")), "隧道地址已出示");
-  assert.ok(outLines.some((l) => l.includes("http://192.168.1.10:7002/")), "局域网地址已出示");
-  assert.ok(outLines.some((l) => l.includes("http://10.0.0.5:7002/")), "备选地址已出示");
+  await until(() => outLines.some((l) => l.includes("https://abc-def.trycloudflare.com")), "tunnel URL shown");
+  assert.ok(outLines.some((l) => l.includes("http://192.168.1.10:7002/")), "LAN URL shown");
+  assert.ok(outLines.some((l) => l.includes("http://10.0.0.5:7002/")), "alternative URL shown");
   signalSource.emit("SIGINT");
   const code = await sharePromise;
   assert.equal(code, 130);
   assert.equal(stopped, true);
 });
 
-test("--share：非本地模式直接拒绝并指路 setup --local", async (t) => {
+test("--share rejects non-local mode and points to setup --local", async (t) => {
   const root = rootWithConfig(t, null);
   const dir = tmpDir();
   t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
@@ -537,9 +538,9 @@ test("--share：非本地模式直接拒绝并指路 setup --local", async (t) =
   assert.match(errs.join("\n"), /setup\.cjs --local/);
 });
 
-test("分享窗口状态：双源 + 隧道状态 + 二维码 SVG 齐全", async (t) => {
+test("share window state includes dual origins, tunnel status, and QR SVGs", async (t) => {
   const state = {
-    deviceName: "测试机",
+    deviceName: "Test Machine",
     platformLabel: "Linux",
     lanUrl: "http://192.168.1.10:7002/",
     lanCandidates: [],
@@ -560,14 +561,14 @@ test("分享窗口状态：双源 + 隧道状态 + 二维码 SVG 齐全", async 
       res.on("end", () => resolve(body));
     }).on("error", reject);
   });
-  assert.match(html, /分享访问地址/);
-  assert.match(html, /公网地址/);
-  assert.match(html, /局域网地址/);
+  assert.match(html, /Share Access URL/);
+  assert.match(html, /Public URL/);
+  assert.match(html, /LAN URL/);
 });
 
-/* ---------------- doctor 本地行 ---------------- */
+/* ---------------- doctor local rows ---------------- */
 
-test("doctor：本地模式行 + 隧道目标异常核对（记录指向本地通道必须报 fail）", async (t) => {
+test("doctor reports serverless mode and flags tunnel targeting the local channel port", async (t) => {
   const root = rootWithConfig(t);
   const dir = tmpDir();
   t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
@@ -579,7 +580,7 @@ test("doctor：本地模式行 + 隧道目标异常核对（记录指向本地�
   );
   const attachFile = path.join(dir, "remote-attach.json");
   const doctorEnv = { PI_REMOTE_ATTACH_FILE: attachFile, PI_CODING_AGENT_DIR: path.join(dir, "agent") };
-  // 管家记录里放一组指向本地通道（7001）的坏隧道参数
+  // Keeper record holding bad tunnel args targeting local channel port 7001
   fs.writeFileSync(
     path.join(dir, "pi-remote-local.json"),
     JSON.stringify({ ownerPid: 999999, relayPid: 0, tunnelPid: 0, tunnelUrl: "https://a-b.trycloudflare.com", tunnelArgs: ["tunnel", "--url", "http://127.0.0.1:7001", "--no-autoupdate", "--metrics", "127.0.0.1:20241"] }),
@@ -598,8 +599,8 @@ test("doctor：本地模式行 + 隧道目标异常核对（记录指向本地�
     probe: async () => ({ ok: true }),
   });
   const text = rows.join("\n");
-  assert.match(text, /免服务器模式/);
-  assert.match(text, /本地 relay.*healthz 正常/);
+  assert.match(text, /Serverless mode/);
+  assert.match(text, /Local relay.*healthz OK/);
   assert.match(text, /cloudflared/);
-  assert.match(text, /隧道目标异常/);
+  assert.match(text, /Tunnel target anomaly/);
 });

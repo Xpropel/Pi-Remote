@@ -1,6 +1,6 @@
-// 第 5 章发送状态机 S0–S7 / 键盘分流 / 同 tick 并发锁的纯逻辑测试。
-// P7 B2e（决定 17）：读旧 composer 部件 / composer.css 的 3 个用例删了（键帽提示时机、复制 morph、V2 CSS 契约）；纯逻辑用例照旧。
-// 不启动浏览器、不依赖 React；Node ≥22.18 直接剥离 TS 类型 import .ts 源文件。
+// Chapter 5 composer state machine S0-S7 / keyboard routing / same-tick concurrency lock pure-logic tests.
+// P7 B2e (decision 17): removed 3 legacy composer component/CSS tests; pure-logic tests remain.
+// No browser, no React; Node >=22.18 strips TS types directly.
 import test from "node:test"
 import assert from "node:assert/strict"
 import { readFileSync } from "node:fs"
@@ -49,7 +49,7 @@ import {
 
 const IDLE = { draft: "", online: true, deviceOnline: true, deviceName: "MacBook" }
 
-test("S0：空输入不可发但可输入；桌面占位含 Enter，移动端永不含键名", () => {
+test("S0: empty input cannot send but remains editable; desktop mentions Enter, mobile never does", () => {
   const desktop = deriveComposer(IDLE)
   assert.equal(desktop.state, "S0")
   assert.equal(desktop.canSend, false)
@@ -58,32 +58,32 @@ test("S0：空输入不可发但可输入；桌面占位含 Enter，移动端永
   assert.equal(desktop.delivery, null)
   assert.equal(desktop.stopVisible, false)
   assert.equal(desktop.blockReason, "empty")
-  assert.equal(desktop.placeholder, "给 MacBook 上的 Pi 发消息，Enter 发送…")
+  assert.equal(desktop.placeholder, "Message Pi on MacBook, press Enter to send…")
 
   const mobile = deriveComposer({ ...IDLE, mobile: true })
-  assert.equal(mobile.placeholder, "给 MacBook 上的 Pi 发消息…")
-  assert.equal(mobile.placeholder.includes("Enter"), false, "移动端占位不得出现键名")
+  assert.equal(mobile.placeholder, "Message Pi on MacBook…")
+  assert.equal(mobile.placeholder.includes("Enter"), false, "mobile placeholder must not mention key names")
 
   const unknown = deriveComposer({})
-  assert.equal(unknown.placeholder, "给本机 Pi 发消息，Enter 发送…")
+  assert.equal(unknown.placeholder, "Message local Pi, press Enter to send…")
 
-  assert.equal(deriveComposer({ ...IDLE, draft: "   \n\t " }).state, "S0", "仅空白仍是 S0")
+  assert.equal(deriveComposer({ ...IDLE, draft: "   \n\t " }).state, "S0", "whitespace-only remains S0")
 })
 
-test("S0–S7 全部可达，且 S1 走 prompt、S2 锁发送但保留输入", () => {
+test("S0-S7 all reachable; S1 routes to prompt, S2 locks send while keeping input editable", () => {
   const states = [
     deriveComposer(IDLE).state,
-    deriveComposer({ ...IDLE, draft: "你好" }).state,
-    deriveComposer({ ...IDLE, draft: "下一条", sending: true }).state,
+    deriveComposer({ ...IDLE, draft: "Hello" }).state,
+    deriveComposer({ ...IDLE, draft: "Next", sending: true }).state,
     deriveComposer({ ...IDLE, generating: true }).state,
-    deriveComposer({ ...IDLE, generating: true, draft: "排队" }).state,
-    deriveComposer({ ...IDLE, online: false, draft: "离线写" }).state,
-    deriveComposer({ ...IDLE, draft: "重试", failurePulse: true, lastFailure: { retryable: true } }).state,
+    deriveComposer({ ...IDLE, generating: true, draft: "Queue" }).state,
+    deriveComposer({ ...IDLE, online: false, draft: "Offline draft" }).state,
+    deriveComposer({ ...IDLE, draft: "Retry", failurePulse: true, lastFailure: { retryable: true } }).state,
     deriveComposer({ ...IDLE, revoked: true }).state,
   ]
   assert.deepEqual(states, ["S0", "S1", "S2", "S3", "S4", "S5", "S6", "S7"])
 
-  const ready = deriveComposer({ ...IDLE, draft: "你好" })
+  const ready = deriveComposer({ ...IDLE, draft: "Hello" })
   assert.equal(ready.canSend, true)
   assert.equal(ready.canType, true)
   assert.equal(ready.blockReason, null)
@@ -91,59 +91,59 @@ test("S0–S7 全部可达，且 S1 走 prompt、S2 锁发送但保留输入", (
   assert.deepEqual(ready.delivery, deliveryPlan("auto", false))
   assert.equal(ready.delivery.command, "prompt")
 
-  const sending = deriveComposer({ ...IDLE, draft: "继续打字", sending: true })
+  const sending = deriveComposer({ ...IDLE, draft: "Keep typing", sending: true })
   assert.equal(sending.state, "S2")
-  assert.equal(sending.canSend, false, "S2 锁住发送动作")
-  assert.equal(sending.canType, true, "S2 不锁输入")
+  assert.equal(sending.canSend, false, "S2 locks send action")
+  assert.equal(sending.canType, true, "S2 keeps typing enabled")
   assert.equal(sending.sendKind, "none")
   assert.equal(sending.delivery, null)
   assert.equal(sending.blockReason, "sending")
-  assert.equal(sending.placeholder, "正在发送，可继续输入…")
-  assert.equal(decideEnter({ ui: sending }).action, "noop", "S2 再按 Enter 静默无操作")
+  assert.equal(sending.placeholder, "Sending; you can keep typing…")
+  assert.equal(decideEnter({ ui: sending }).action, "noop", "Enter during S2 is a silent noop")
 
-  const sendingWhileGenerating = deriveComposer({ ...IDLE, draft: "排队", sending: true, generating: true })
+  const sendingWhileGenerating = deriveComposer({ ...IDLE, draft: "Queue", sending: true, generating: true })
   assert.equal(sendingWhileGenerating.state, "S2")
-  assert.equal(sendingWhileGenerating.stopVisible, true, "生成中不能因为等 ack 把停止键藏掉")
+  assert.equal(sendingWhileGenerating.stopVisible, true, "must not hide Stop while awaiting ack during generation")
 })
 
-test("S3/S4：生成中空草稿只有停止；有草稿时发送键与停止键并存，且投递固定 follow_up", () => {
+test("S3/S4: empty draft while generating shows Stop only; with draft both Send and Stop show using follow_up", () => {
   const empty = deriveComposer({ ...IDLE, generating: true })
   assert.equal(empty.state, "S3")
   assert.equal(empty.canSend, false)
   assert.equal(empty.stopVisible, true)
   assert.equal(empty.sendKind, "none")
-  assert.equal(empty.placeholder, "Pi 正在回复，输入后 Enter 将排队发送…")
+  assert.equal(empty.placeholder, "Pi is replying; press Enter to queue your message…")
 
-  const queued = deriveComposer({ ...IDLE, generating: true, draft: "等会再说" })
+  const queued = deriveComposer({ ...IDLE, generating: true, draft: "Later" })
   assert.equal(queued.state, "S4")
   assert.equal(queued.canSend, true)
-  assert.equal(queued.stopVisible, true, "S4 发送键与停止键并存")
+  assert.equal(queued.stopVisible, true, "S4 shows Send alongside Stop")
   assert.equal(queued.sendKind, "queue")
   assert.deepEqual(queued.delivery, deliveryPlan("follow_up", true))
   assert.equal(queued.delivery.command, "follow_up")
   assert.equal(S4_SEND_MODE, "follow_up")
-  assert.equal(deliveryPlan("auto", true).command, "steer", "默认 auto 在忙时是 steer，S4 不能复用它")
+  assert.equal(deliveryPlan("auto", true).command, "steer", "auto uses steer when busy; S4 must not reuse it")
   assert.notDeepEqual(queued.delivery, deliveryPlan("auto", true))
   assert.equal(decideEnter({ ui: queued }).action, "queue")
 
-  const mobile = deriveComposer({ ...IDLE, generating: true, draft: "等会", mobile: true })
-  assert.equal(mobile.placeholder, "Pi 正在回复，可继续输入…")
+  const mobile = deriveComposer({ ...IDLE, generating: true, draft: "Later", mobile: true })
+  assert.equal(mobile.placeholder, "Pi is replying; you can keep typing…")
   assert.equal(mobile.placeholder.includes("Enter"), false)
 })
 
-test("S5：断线 / 设备离线 / 设备忙都可写、可发送，sendKind=outbox 且不立刻走网络", () => {
+test("S5: disconnected / device offline / device busy stay editable and enqueue to outbox without immediate send", () => {
   const cases = [
-    { facts: { online: false }, placeholder: "已离线，写好后将排队，恢复连接自动发送…" },
-    { facts: { deviceOnline: false }, placeholder: "MacBook 离线，可先写好，恢复后发送…" },
-    { facts: { deviceBusy: true }, placeholder: "设备忙，消息将排队，空闲后自动发送…" },
+    { facts: { online: false }, placeholder: "Offline; your message will be queued when ready and sent automatically when reconnected…" },
+    { facts: { deviceOnline: false }, placeholder: "MacBook is offline; you can draft a message now and send it when reconnected…" },
+    { facts: { deviceBusy: true }, placeholder: "Device is busy; message will be queued and sent automatically when it’s idle…" },
   ]
   for (const item of cases) {
-    const ui = deriveComposer({ ...IDLE, draft: "先写下来", ...item.facts })
+    const ui = deriveComposer({ ...IDLE, draft: "Draft now", ...item.facts })
     assert.equal(ui.state, "S5", JSON.stringify(item.facts))
-    assert.equal(ui.canType, true, "S5 必须能输入")
-    assert.equal(ui.canSend, true, "S5 点发送是入队，不是禁用")
+    assert.equal(ui.canType, true, "S5 must remain editable")
+    assert.equal(ui.canSend, true, "S5 enqueues on send rather than disabling")
     assert.equal(ui.sendKind, "outbox")
-    assert.equal(ui.delivery, null, "S5 不直接调用 prompt/follow_up")
+    assert.equal(ui.delivery, null, "S5 does not invoke prompt/follow_up directly")
     assert.equal(ui.placeholder, item.placeholder)
     assert.equal(decideEnter({ ui }).action, "enqueue")
   }
@@ -151,17 +151,17 @@ test("S5：断线 / 设备离线 / 设备忙都可写、可发送，sendKind=out
   const offlineEmpty = deriveComposer({ ...IDLE, draft: "", online: false })
   assert.equal(offlineEmpty.state, "S0")
   assert.equal(offlineEmpty.canSend, false)
-  assert.equal(offlineEmpty.placeholder, "已离线，写好后将排队，恢复连接自动发送…", "空输入也要显示离线占位")
+  assert.equal(offlineEmpty.placeholder, "Offline; your message will be queued when ready and sent automatically when reconnected…", "empty input also displays offline placeholder")
 
-  const mobileOffline = deriveComposer({ ...IDLE, online: false, draft: "离线", mobile: true })
-  assert.equal(mobileOffline.placeholder, "已离线，消息将排队发送…")
+  const mobileOffline = deriveComposer({ ...IDLE, online: false, draft: "Offline", mobile: true })
+  assert.equal(mobileOffline.placeholder, "Offline; message will be queued…")
   assert.equal(mobileOffline.placeholder.includes("Enter"), false)
 })
 
-test("S6：失败只存在一帧，按当前草稿回落 S1/S0；不回写输入框", () => {
+test("S6: failure pulse lasts one frame and falls back to S1/S0 without rewriting draft", () => {
   const failed = deriveComposer({
     ...IDLE,
-    draft: "用户新打的字",
+    draft: "New user text",
     failurePulse: true,
     lastFailure: { retryable: true },
   })
@@ -171,12 +171,12 @@ test("S6：失败只存在一帧，按当前草稿回落 S1/S0；不回写输入
   assert.equal(failed.sendKind, "send")
   assert.equal(failed.canRetry, true)
   assert.deepEqual(failed.failure, { retryable: true })
-  assert.equal(failed.placeholder, "给 MacBook 上的 Pi 发消息，Enter 发送…")
+  assert.equal(failed.placeholder, "Message Pi on MacBook, press Enter to send…")
 
-  const nextFrame = deriveComposer({ ...IDLE, draft: "用户新打的字", lastFailure: { retryable: true } })
-  assert.equal(nextFrame.state, "S1", "下一帧立即回落")
+  const nextFrame = deriveComposer({ ...IDLE, draft: "New user text", lastFailure: { retryable: true } })
+  assert.equal(nextFrame.state, "S1", "falls back on next frame")
   assert.equal(nextFrame.fallbackState, null)
-  assert.equal(nextFrame.canRetry, true, "气泡上的重试入口仍在")
+  assert.equal(nextFrame.canRetry, true, "bubble retry action remains")
   assert.equal(nextFrame.canType, true)
 
   const emptyFailure = deriveComposer({
@@ -190,12 +190,12 @@ test("S6：失败只存在一帧，按当前草稿回落 S1/S0；不回写输入
   assert.equal(emptyFailure.canRetry, false)
   assert.equal(emptyFailure.canSend, false)
 
-  assert.equal(decideEnter({ ui: failed }).action, "send", "S6 的 Enter 按回落态处理")
+  assert.equal(decideEnter({ ui: failed }).action, "send", "S6 Enter follows fallback state")
   assert.equal(decideEnter({ ui: emptyFailure }).action, "noop")
 })
 
-test("S7：撤销/只读整体禁用，输入、附件、发送、停止全部关掉", () => {
-  const revoked = deriveComposer({ ...IDLE, draft: "写一半", revoked: true, generating: true, sending: true })
+test("S7: revoked/readonly disables typing, attachments, send, and stop", () => {
+  const revoked = deriveComposer({ ...IDLE, draft: "Half written", revoked: true, generating: true, sending: true })
   assert.equal(revoked.state, "S7")
   assert.equal(revoked.canSend, false)
   assert.equal(revoked.canType, false)
@@ -204,16 +204,16 @@ test("S7：撤销/只读整体禁用，输入、附件、发送、停止全部�
   assert.equal(revoked.sendKind, "none")
   assert.equal(revoked.delivery, null)
   assert.equal(revoked.blockReason, "revoked")
-  assert.equal(revoked.placeholder, "该设备已被撤销，无法发送消息")
+  assert.equal(revoked.placeholder, "This device has been revoked; cannot send messages")
   assert.equal(decideEnter({ ui: revoked }).action, "noop")
 
   const readonly = deriveComposer({ ...IDLE, readonly: true })
   assert.equal(readonly.state, "S7")
   assert.equal(readonly.blockReason, "readonly")
-  assert.equal(readonly.placeholder, "当前会话只读，无法发送消息")
+  assert.equal(readonly.placeholder, "This session is read-only; cannot send messages")
 })
 
-test("超长：达到上限仍可发，超过 100000 字锁发送但保留编辑能力", () => {
+test("overlong: exact limit is allowed; above 100000 chars locks send while staying editable", () => {
   const atLimit = deriveComposer({ ...IDLE, draft: "x".repeat(COMPOSER_TEXT_MAX) })
   assert.equal(atLimit.state, "S1")
   assert.equal(atLimit.overLimit, false)
@@ -221,18 +221,18 @@ test("超长：达到上限仍可发，超过 100000 字锁发送但保留编辑
 
   const over = deriveComposer({ ...IDLE, draft: "x".repeat(COMPOSER_TEXT_MAX + 1) })
   assert.equal(over.state, "S1")
-  assert.equal(over.canSend, false, "超长不能发")
-  assert.equal(over.canType, true, "仍要能删减")
+  assert.equal(over.canSend, false, "cannot send when over limit")
+  assert.equal(over.canType, true, "must stay editable to trim text")
   assert.equal(over.overLimit, true)
   assert.equal(over.blockReason, "overlong")
-  assert.equal(over.delivery, null, "被限制时不能给出可执行的投递方案")
+  assert.equal(over.delivery, null, "no delivery plan when blocked")
   assert.equal(over.sendTitle.includes(String(COMPOSER_TEXT_MAX)), true)
 })
 
-test("附件限制：上传中/失败/超过 5 个/超过 25MB 都锁发送；达到上限禁加附件", () => {
+test("attachment limits: uploading/failed/>5/>25MB lock send; at limit blocks adding more", () => {
   const ready = deriveComposer({
     ...IDLE,
-    draft: "带附件",
+    draft: "with files",
     attachments: { count: 2, totalBytes: 1024 },
   })
   assert.equal(ready.canSend, true)
@@ -241,7 +241,7 @@ test("附件限制：上传中/失败/超过 5 个/超过 25MB 都锁发送；�
 
   const uploading = deriveComposer({
     ...IDLE,
-    draft: "带附件",
+    draft: "with files",
     attachments: { count: 1, uploading: 1 },
   })
   assert.equal(uploading.canSend, false)
@@ -251,7 +251,7 @@ test("附件限制：上传中/失败/超过 5 个/超过 25MB 都锁发送；�
 
   const failed = deriveComposer({
     ...IDLE,
-    draft: "带附件",
+    draft: "with files",
     attachments: { count: 1, failed: 1 },
   })
   assert.equal(failed.canSend, false)
@@ -259,7 +259,7 @@ test("附件限制：上传中/失败/超过 5 个/超过 25MB 都锁发送；�
 
   const tooMany = deriveComposer({
     ...IDLE,
-    draft: "带附件",
+    draft: "with files",
     attachments: { count: ATTACHMENT_MAX_COUNT + 1, totalBytes: 1024 },
   })
   assert.equal(tooMany.canSend, false)
@@ -268,15 +268,15 @@ test("附件限制：上传中/失败/超过 5 个/超过 25MB 都锁发送；�
 
   const atCount = deriveComposer({
     ...IDLE,
-    draft: "带附件",
+    draft: "with files",
     attachments: { count: ATTACHMENT_MAX_COUNT, totalBytes: 1024 },
   })
-  assert.equal(atCount.canSend, true, "5 个仍可发送")
-  assert.equal(atCount.canAttach, false, "达到 5 个后不能再加")
+  assert.equal(atCount.canSend, true, "5 attachments may still send")
+  assert.equal(atCount.canAttach, false, "cannot add a 6th attachment")
 
   const tooBig = deriveComposer({
     ...IDLE,
-    draft: "带附件",
+    draft: "with files",
     attachments: { count: 1, totalBytes: ATTACHMENT_MAX_TOTAL_BYTES + 1 },
   })
   assert.equal(tooBig.canSend, false)
@@ -284,17 +284,17 @@ test("附件限制：上传中/失败/超过 5 个/超过 25MB 都锁发送；�
 
   const atBytes = deriveComposer({
     ...IDLE,
-    draft: "带附件",
+    draft: "with files",
     attachments: { count: 1, totalBytes: ATTACHMENT_MAX_TOTAL_BYTES },
   })
-  assert.equal(atBytes.canSend, true, "正好 25MB 可发送")
-  assert.equal(atBytes.canAttach, false, "再加就会超合计上限")
+  assert.equal(atBytes.canSend, true, "exact 25MB limit may send")
+  assert.equal(atBytes.canAttach, false, "adding more would exceed total limit")
 })
 
-test("键盘分流：桌面 Enter 发送/排队/入队，Shift+Enter 换行，移动端 Enter 永远换行", () => {
-  const s1 = deriveComposer({ ...IDLE, draft: "发" })
-  const s4 = deriveComposer({ ...IDLE, generating: true, draft: "排" })
-  const s5 = deriveComposer({ ...IDLE, online: false, draft: "等" })
+test("Enter routing: desktop sends/queues/enqueues, Shift+Enter inserts newline, mobile always inserts newline", () => {
+  const s1 = deriveComposer({ ...IDLE, draft: "send" })
+  const s4 = deriveComposer({ ...IDLE, generating: true, draft: "queue" })
+  const s5 = deriveComposer({ ...IDLE, online: false, draft: "wait" })
   const s0 = deriveComposer(IDLE)
   const s3 = deriveComposer({ ...IDLE, generating: true })
 
@@ -310,10 +310,10 @@ test("键盘分流：桌面 Enter 发送/排队/入队，Shift+Enter 换行，�
   assert.equal(decideEnter({ ui: s1, menuOpen: true }).action, "menu")
   assert.equal(decideEnter({ ui: s1, menuOpen: true, isComposing: true }).action, "ime")
   assert.equal(decideEnter({ ui: s1, isComposing: true }).action, "ime")
-  assert.equal(decideEnter({ ui: s1, compositionJustEnded: true }).action, "ime", "compositionend 同 tick 的 Enter 仍按组字确认")
+  assert.equal(decideEnter({ ui: s1, compositionJustEnded: true }).action, "ime", "Enter on compositionend tick stays IME commit")
 })
 
-test("Esc 分层：菜单 → 浮层 → 模态 → 通知 → 停止生成 → 无操作", () => {
+test("Escape precedence: menu -> popover -> modal -> notice -> stop -> none", () => {
   assert.equal(decideEscape({ menuOpen: true, modalOpen: true, noticeCount: 2, generating: true }), "menu")
   assert.equal(decideEscape({ popoverOpen: true, modalOpen: true, noticeCount: 2, generating: true }), "popover")
   assert.equal(decideEscape({ modalOpen: true, noticeCount: 2, generating: true }), "modal")
@@ -322,22 +322,22 @@ test("Esc 分层：菜单 → 浮层 → 模态 → 通知 → 停止生成 → 
   assert.equal(decideEscape({}), "none")
 })
 
-test("in-flight 纯函数：同 tick 只接受一次，token 不匹配的 ack 不能释放别人的锁", () => {
+test("in-flight pure functions: accepts once per tick; mismatched ack cannot release lock", () => {
   const first = acquireInFlight(null, "cid-a", 1000)
   assert.equal(first.acquired, true)
   assert.equal(first.next.token, "cid-a")
   assert.equal(first.expired, null)
 
   const second = acquireInFlight(first.next, "cid-b", 1000)
-  assert.equal(second.acquired, false, "同 tick 第二次必须被拒")
-  assert.equal(second.next, first.next, "被拒时状态原样返回")
+  assert.equal(second.acquired, false, "second acquire in same tick must be rejected")
+  assert.equal(second.next, first.next, "rejected state returned unchanged")
 
   const wrongAck = releaseInFlight(first.next, "cid-b")
-  assert.equal(wrongAck, first.next, "晚到/错 token 的 ack 不清锁")
+  assert.equal(wrongAck, first.next, "late/wrong token ack must not clear lock")
   assert.equal(releaseInFlight(first.next, "cid-a"), null)
 
   assert.equal(inFlightExpired(first.next, 1000 + ACK_TIMEOUT_MS - 1), false)
-  assert.equal(inFlightExpired(first.next, 1000 + ACK_TIMEOUT_MS), true, "8s 到点即过期")
+  assert.equal(inFlightExpired(first.next, 1000 + ACK_TIMEOUT_MS), true, "expires at 8s")
   const expired = expireInFlight(first.next, 1000 + ACK_TIMEOUT_MS)
   assert.equal(expired.next, null)
   assert.equal(expired.expired, "cid-a")
@@ -347,7 +347,7 @@ test("in-flight 纯函数：同 tick 只接受一次，token 不匹配的 ack �
   assert.equal(afterExpiry.expired, "cid-a")
 })
 
-test("发送锁控制器：同 tick 三连点只发一条，超时后可重新获取", async () => {
+test("send lock controller: triple click sends once; re-acquires after timeout", async () => {
   let clock = 0
   const lock = createSendLock({ now: () => clock })
 
@@ -361,7 +361,7 @@ test("发送锁控制器：同 tick 三连点只发一条，超时后可重新�
   }
 
   const results = await Promise.all([submit("cid-1"), submit("cid-2"), submit("cid-3")])
-  assert.equal(sent, 1, "Promise.all 三连点只允许一条真正发出")
+  assert.equal(sent, 1, "Promise.all triple click sends exactly once")
   assert.deepEqual(results.sort(), ["locked", "locked", "sent"])
 
   clock = 500
@@ -375,7 +375,7 @@ test("发送锁控制器：同 tick 三连点只发一条，超时后可重新�
   clock = 1000
   assert.equal(lock.acquire("cid-6"), true)
   clock = 1000 + ACK_TIMEOUT_MS
-  assert.equal(lock.locked(), false, "到 ack 超时后锁自动失效")
+  assert.equal(lock.locked(), false, "lock auto-expires at ack timeout")
   assert.equal(lock.current(), null)
   clock = 1000 + ACK_TIMEOUT_MS
   assert.equal(lock.acquire("cid-7"), true)
@@ -385,35 +385,35 @@ test("发送锁控制器：同 tick 三连点只发一条，超时后可重新�
   assert.equal(lock.locked(), false)
 })
 
-test("UI 的 sending 事实来自锁：acquire 之后同一帧就是 S2，且仍可继续输入下一条", () => {
+test("UI sending state derives from lock: enters S2 immediately while staying editable", () => {
   let clock = 0
   const lock = createSendLock({ now: () => clock })
   assert.equal(lock.acquire("cid"), true)
-  const ui = deriveComposer({ ...IDLE, draft: "下一条准备", sending: lock.locked() })
+  const ui = deriveComposer({ ...IDLE, draft: "Next draft", sending: lock.locked() })
   assert.equal(ui.state, "S2")
   assert.equal(ui.canSend, false)
   assert.equal(ui.canType, true)
   clock += ACK_TIMEOUT_MS
   assert.equal(lock.locked(), false)
-  assert.equal(deriveComposer({ ...IDLE, draft: "下一条准备", sending: lock.locked() }).state, "S1")
+  assert.equal(deriveComposer({ ...IDLE, draft: "Next draft", sending: lock.locked() }).state, "S1")
 })
 
-test("占位文案随状态切换，且不与当前动作矛盾", () => {
-  assert.equal(placeholderFor("S1", { deviceName: "书房 Mac" }), "给 书房 Mac 上的 Pi 发消息，Enter 发送…")
-  assert.equal(placeholderFor("S3", {}), "Pi 正在回复，输入后 Enter 将排队发送…")
-  assert.equal(placeholderFor("S5", { online: false, mobile: true }), "已离线，消息将排队发送…")
-  assert.equal(placeholderFor("S5", { deviceOnline: false }), "设备离线，可先写好，恢复后发送…")
-  assert.equal(placeholderFor("S5", { deviceBusy: true }), "设备忙，消息将排队，空闲后自动发送…")
-  assert.equal(placeholderFor("S7", { revoked: true }), "该设备已被撤销，无法发送消息")
+test("placeholder copy matches state and never contradicts current action", () => {
+  assert.equal(placeholderFor("S1", { deviceName: "Study Mac" }), "Message Pi on Study Mac, press Enter to send…")
+  assert.equal(placeholderFor("S3", {}), "Pi is replying; press Enter to queue your message…")
+  assert.equal(placeholderFor("S5", { online: false, mobile: true }), "Offline; message will be queued…")
+  assert.equal(placeholderFor("S5", { deviceOnline: false }), "Device is offline; you can draft a message now and send it when reconnected…")
+  assert.equal(placeholderFor("S5", { deviceBusy: true }), "Device is busy; message will be queued and sent automatically when it’s idle…")
+  assert.equal(placeholderFor("S7", { revoked: true }), "This device has been revoked; cannot send messages")
 
-  // 桌面空闲才允许出现快捷键名；移动/离线/生成中不得承诺 Enter 发送。
+  // Key hints appear only when desktop is idle; mobile/offline/generating never promise Enter to send.
   assert.equal(placeholderFor("S1", { mobile: true }).includes("Enter"), false)
   assert.equal(placeholderFor("S5", { deviceBusy: true }).includes("Enter"), false)
   assert.equal(placeholderFor("S3", { mobile: true }).includes("Enter"), false)
 })
 
 
-test("V2 微交互数值：悬停 120/80、按压 0.97/80、转场 160+4、复制 1.2s、回底 120/32", () => {
+test("V2 micro-interaction constants: hover 120/80, press 0.97/80, switch 160+4, copy 1.2s, back-to-bottom 120/32", () => {
   assert.equal(HOVER_REVEAL_IN_MS, 120)
   assert.equal(HOVER_REVEAL_OUT_MS, 80)
   assert.equal(PRESS_SCALE, 0.97)
@@ -434,28 +434,28 @@ test("V2 微交互数值：悬停 120/80、按压 0.97/80、转场 160+4、复�
   assert.equal(copyFeedbackAfter(false), "failed")
 })
 
-test("回底钮：距底 >120 且（未读>0 或流式）才出现；≤2000 平滑、以上即时；计数 99+", () => {
-  assert.equal(backToBottomVisible(120, 1, false), false, "刚好 120 不出现")
-  assert.equal(backToBottomVisible(121, 0, false), false, "只往上翻没有新东西不出现")
+test("back-to-bottom button: visible when distance >120 and (unread>0 or streaming); smooth <=2000; caps at 99+", () => {
+  assert.equal(backToBottomVisible(120, 1, false), false, "hidden at exact threshold 120")
+  assert.equal(backToBottomVisible(121, 0, false), false, "hidden when scrolling up with nothing new")
   assert.equal(backToBottomVisible(121, 1, false), true)
-  assert.equal(backToBottomVisible(121, 0, true), true, "流式中只显图标")
+  assert.equal(backToBottomVisible(121, 0, true), true, "icon only while streaming")
   assert.deepEqual(backToBottomPlan({ distancePx: 1999, unread: 10 }), {
     visible: true,
     behavior: "smooth",
-    label: "10 条新消息",
+    label: "10 new messages",
     unread: 10,
   })
   assert.equal(backToBottomPlan({ distancePx: 2001, unread: 1 }).behavior, "instant")
-  assert.equal(backToBottomPlan({ distancePx: 3000, unread: 120 }).label, "99+ 条新消息")
+  assert.equal(backToBottomPlan({ distancePx: 3000, unread: 120 }).label, "99+ new messages")
 })
 
-test("发送中延迟：ack ≤200ms 永不显示，>200ms 才显形（S0–S7 不变）", () => {
+test("sending hint delay: hidden <=200ms, shown >200ms", () => {
   assert.equal(SENDING_HINT_DELAY_MS, 200)
   for (const elapsed of [0, 1, 50, 199, 200]) assert.equal(sendingHintVisible(elapsed), false, String(elapsed))
   for (const elapsed of [201, 1200]) assert.equal(sendingHintVisible(elapsed), true, String(elapsed))
 })
 
-test("连接 6 态：一个状态点 + 一句话；重连第 2 次起才带次数与倒计时", () => {
+test("connection chip 6 states: single dot + label; retry attempt/countdown from 2nd attempt", () => {
   const connecting = connectionChip({ authed: false, everConnected: false, retryAt: null })
   assert.equal(connecting.state, "connecting")
   assert.equal(connecting.breathing, true)
@@ -463,11 +463,11 @@ test("连接 6 态：一个状态点 + 一句话；重连第 2 次起才带次�
   const firstRetry = connectionChip({ authed: false, everConnected: true, retryAt: 5000, retryCount: 1, now: 0 })
   assert.equal(firstRetry.state, "reconnecting")
   assert.equal(firstRetry.countdownSeconds, null)
-  assert.equal(firstRetry.label, "重连中…")
+  assert.equal(firstRetry.label, "Reconnecting…")
 
   const laterRetry = connectionChip({ authed: false, everConnected: true, retryAt: 12_000, retryCount: 3, now: 0 })
   assert.equal(laterRetry.countdownSeconds, 12)
-  assert.match(laterRetry.label, /第 3 次/)
+  assert.match(laterRetry.label, /Attempt 3/)
   assert.equal(laterRetry.breathing, true)
 
   const offline = connectionChip({ authed: false, everConnected: true, retryAt: null })
@@ -482,7 +482,7 @@ test("连接 6 态：一个状态点 + 一句话；重连第 2 次起才带次�
     device: { name: "MacBook", online: false },
   })
   assert.equal(deviceOffline.state, "device-offline")
-  assert.equal(deviceOffline.label, "MacBook 离线")
+  assert.equal(deviceOffline.label, "MacBook offline")
 
   const busy = connectionChip({ authed: true, everConnected: true, retryAt: null, busy: true })
   assert.equal(busy.state, "device-busy")
@@ -494,7 +494,7 @@ test("连接 6 态：一个状态点 + 一句话；重连第 2 次起才带次�
   assert.equal(connected.breathing, false)
 })
 
-test("循环动画预算：最多 2 个；流式光标永不降级", () => {
+test("loop animation budget: max 2 active; streaming caret never degrades", () => {
   const all = [
     { id: "skeleton", kind: "skeleton" },
     { id: "spinner", kind: "spinner" },
@@ -513,40 +513,40 @@ test("循环动画预算：最多 2 个；流式光标永不降级", () => {
 
 
 
-test("P3-2 纯图片可发送：无正文 + 有待发图片不再判 empty", () => {
+test("P3-2 image-only messages are sendable instead of treated as empty", () => {
   const idle = deriveComposer({ ...IDLE, pendingImages: 1 })
-  assert.equal(idle.state, "S1", "纯图片空闲应为 S1")
+  assert.equal(idle.state, "S1", "image-only while idle should be S1")
   assert.equal(idle.canSend, true)
   assert.equal(idle.blockReason, null)
   assert.equal(idle.sendKind, "send")
 
   const blankText = deriveComposer({ ...IDLE, draft: "  \n ", pendingImages: 2 })
-  assert.equal(blankText.state, "S1", "空白正文 + 图片仍算有内容")
+  assert.equal(blankText.state, "S1", "whitespace + image counts as content")
   assert.equal(blankText.canSend, true)
 
   const generating = deriveComposer({ ...IDLE, generating: true, pendingImages: 1 })
-  assert.equal(generating.state, "S4", "纯图片生成中应为 S4 而非 S3")
+  assert.equal(generating.state, "S4", "image-only while generating should be S4")
   assert.equal(generating.canSend, true)
 
   const offline = deriveComposer({ ...IDLE, online: false, pendingImages: 1 })
-  assert.equal(offline.state, "S5", "纯图片离线应为 S5")
+  assert.equal(offline.state, "S5", "image-only while offline should be S5")
   assert.equal(offline.sendKind, "outbox")
 
   const enter = decideEnter({ ui: idle })
-  assert.equal(enter.action, "send", "纯图片时 Enter 应走发送")
+  assert.equal(enter.action, "send", "Enter sends image-only draft")
 
-  // 旧调用方只传 attachments.count 时回落同一口径
+  // Legacy callers passing only attachments.count share the same rule
   const viaAttachments = deriveComposer({ ...IDLE, attachments: { count: 1 } })
   assert.equal(viaAttachments.state, "S1")
   assert.equal(viaAttachments.canSend, true)
 
-  // 无图无文仍是 empty（旧口径不回归）
+  // Neither text nor images stays empty
   const empty = deriveComposer({ ...IDLE, pendingImages: 0 })
   assert.equal(empty.state, "S0")
   assert.equal(empty.blockReason, "empty")
 })
 
-test("P3-3 草稿落盘：分房存取、清空删除、超限淘汰最久未用", async () => {
+test("P3-3 draft persistence: scoped by room, deletes on clear, evicts LRU over limit", async () => {
   const { readRoomDraft, saveRoomDraft, parseDraftTable, pruneDraftTable, DRAFTS_MAX_ROOMS } = await import(
     "../ui/src/relay/drafts.ts"
   )
@@ -562,21 +562,21 @@ test("P3-3 草稿落盘：分房存取、清空删除、超限淘汰最久未用
     },
   }
 
-  saveRoomDraft("room-a", "写了一半", fake, 1000)
-  saveRoomDraft("room-b", "另一间的话", fake, 2000)
-  assert.equal(readRoomDraft("room-a", fake), "写了一半")
-  assert.equal(readRoomDraft("room-b", fake), "另一间的话", "两房草稿互不串")
+  saveRoomDraft("room-a", "Half written", fake, 1000)
+  saveRoomDraft("room-b", "Other room text", fake, 2000)
+  assert.equal(readRoomDraft("room-a", fake), "Half written")
+  assert.equal(readRoomDraft("room-b", fake), "Other room text", "drafts stay isolated per room")
 
   saveRoomDraft("room-a", "", fake, 3000)
-  assert.equal(readRoomDraft("room-a", fake), "", "清空即删条目，发送后不复活")
-  assert.equal(readRoomDraft("room-b", fake), "另一间的话")
+  assert.equal(readRoomDraft("room-a", fake), "", "clearing deletes entry so it never resurrects")
+  assert.equal(readRoomDraft("room-b", fake), "Other room text")
 
   const table = {}
   for (let i = 0; i < DRAFTS_MAX_ROOMS + 5; i += 1) table[`r${i}`] = { text: `t${i}`, at: i }
   const pruned = pruneDraftTable(table)
   assert.equal(Object.keys(pruned).length, DRAFTS_MAX_ROOMS)
-  assert.equal(pruned.r0, undefined, "最久未用先淘汰")
-  assert.ok(pruned[`r${DRAFTS_MAX_ROOMS + 4}`], "最近使用的保留")
+  assert.equal(pruned.r0, undefined, "oldest draft evicted first")
+  assert.ok(pruned[`r${DRAFTS_MAX_ROOMS + 4}`], "newest draft retained")
 
   assert.deepEqual(parseDraftTable("not json"), {})
   assert.deepEqual(parseDraftTable(null), {})

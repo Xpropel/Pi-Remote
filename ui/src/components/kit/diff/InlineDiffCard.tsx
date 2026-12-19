@@ -9,44 +9,44 @@ import type { DiffLine, FileKind, Forced } from "./types"
 import { UnifiedDiff } from "./UnifiedDiff"
 
 export interface InlineDiffCardProps extends Omit<ComponentPropsWithoutRef<"div">, "children"> {
-  /** 卡头文件名，例如 "package.json" */
+  /** File name in card header, e.g. "package.json" */
   fileName: string
-  /** 不填时按扩展名推（json → braces、html → code-xml、tsx → atom、ts → "TS"） */
+  /** Inferred from extension when omitted (json -> braces, html -> code-xml, tsx -> atom, ts -> "TS") */
   fileKind?: FileKind
-  /** 自定义卡头图标（替换 FileTypeIcon） */
+  /** Custom card header icon (replaces FileTypeIcon) */
   fileIcon?: ReactNode
-  /** 卡头 "+N"（绿） */
+  /** Card header "+N" (green) */
   added?: number
-  /** 卡头 "-M"（红）；纯新增卡不填（#11 "+10"） */
+  /** Card header "-M" (red); omitted for pure-addition cards (#11 "+10") */
   removed?: number
-  /** 卡身代码行（没有行号、没有折叠条） */
+  /** Code lines in card body (no line numbers, no fold bars) */
   rows: readonly DiffLine[]
   lang?: SyntaxLang
-  /** 受控：展开（去掉高度限制和渐隐） */
+  /** Controlled: expanded (removes height cap and fade-out) */
   open?: boolean
-  /** 非受控初值，默认 false（collapsed，#10 #11 都是这个态） */
+  /** Uncontrolled initial state, default false (collapsed, as in #10 #11) */
   defaultOpen?: boolean
   onOpenChange?: (open: boolean) => void
-  /** collapsed 时露出的行数：3 整行 + 第 4 行约 18px（卡总高 118，specs/ch3 §1.2） */
+  /** Visible lines when collapsed: 3 full lines + ~18px of line 4 (total card height 118, specs/ch3 §1.2) */
   collapsedRows?: number
-  /** 生成中（#11 第 2 张）：只是语义标记（aria-busy），外观与 collapsed 相同；卡头通常只有 +N */
+  /** Generating (#11 card 2): semantic flag only (aria-busy), visually identical to collapsed; header usually has +N only */
   generating?: boolean
-  /** "hover"：静态显示卡底 chevron（#10 卡 1）。真实 hover 也会显示（推断：#10 只有被悬停的卡 1 有 chevron） */
+  /** "hover": statically show bottom chevron (#10 card 1). Real hover also reveals it (inferred: only hovered card 1 shows chevron in #10) */
   forced?: Forced
-  /** 卡身显示行号（默认 false = 现状；透传给 UnifiedDiff，kit-requests pi b） */
+  /** Show line numbers in card body (default false = current behavior; passed through to UnifiedDiff, kit-requests pi b) */
   lineNumbers?: boolean
-  /** 卡身软换行（默认 false = 现状；见 UnifiedDiff.wrap） */
+  /** Soft-wrap lines in card body (default false = current behavior; see UnifiedDiff.wrap) */
   wrap?: boolean
-  /** 卡底 ∨ 的显示：hover = 悬停才出现（默认，现状）；always = 常显（触屏没有悬停） */
+  /** Bottom ∨ visibility: hover = show on hover only (default, current); always = always visible (touch has no hover) */
   chevron?: "hover" | "always"
-  /** ∨ 按钮的无障碍名；不传 = "Expand diff" / "Collapse diff" */
+  /** Accessible name for the ∨ button; defaults to "Expand diff" / "Collapse diff" */
   labels?: Partial<Record<"expand" | "collapse", string>>
 }
 
 /**
- * 对话流里的 diff 卡（specs/ch3 §1.2）：卡头（文件类型图标 + 文件名 + DiffStat）+ 成对红绿行 + 词级高亮，
- * collapsed 时卡底渐隐、hover 出现卡底 ∨，点击在 collapsed / expanded 之间切换（expanded 的 ∨ 转 180°，推断）。
- * 撑满所在列宽（stream family 约定：InlineDiffCard 与 UserMessage 同属撑满组）。
+ * Conversation stream diff card (specs/ch3 §1.2): header (file type icon + file name + DiffStat) + paired red/green lines + word-level highlights.
+ * When collapsed, bottom fades out and hover reveals ∨; clicking toggles collapsed / expanded (expanded ∨ rotates 180°, inferred).
+ * Spans full column width (stream family convention: InlineDiffCard shares full-width group with UserMessage).
  */
 export function InlineDiffCard({
   fileName,
@@ -75,7 +75,7 @@ export function InlineDiffCard({
     if (openProp === undefined) setOpenState(next)
     onOpenChange?.(next)
   }
-  // 行数不超过露出的整行数时没有可展开的内容：不渐隐、不出 chevron
+  // Nothing to expand when line count does not exceed visible full lines: no fade-out, no chevron
   const overflowing = rows.length > Math.floor(collapsedRows)
   const clipped = !open && overflowing
 
@@ -94,7 +94,7 @@ export function InlineDiffCard({
     >
       <div
         data-slot="inline-diff-card-header"
-        // 卡顶描边 1 + 卡头 30 + 下分隔 1 = 32（specs/ch3 §1.2）；图标盒左缘约 11、文件名左缘 33.4
+        // Top border 1 + header 30 + bottom divider 1 = 32 (specs/ch3 §1.2); icon box left ~11, file name left 33.4
         className="flex h-[31px] items-center gap-2 border-b border-solid border-(--cw-divider) pr-3 pl-2.5 font-(family-name:--cw-font-sans) text-(length:--cw-text-base) leading-(--cw-leading-tight) whitespace-nowrap"
       >
         {fileIcon ?? <FileTypeIcon kind={fileKind ?? fileKindOf(fileName)} />}
@@ -128,7 +128,7 @@ export function InlineDiffCard({
           aria-label={open ? (labels?.collapse ?? "Collapse diff") : (labels?.expand ?? "Expand diff")}
           onClick={() => setOpen(!open)}
           className={cn(
-            // chevron 中心距卡底 12.6（glyph 9.8×6.7，--cw-text-2），水平居中，叠在渐隐区里
+            // Chevron center 12.6 from card bottom (glyph 9.8x6.7, --cw-text-2), horizontally centered inside fade zone
             "absolute bottom-[3.5px] left-1/2 z-[3] inline-flex h-4 w-6 -translate-x-1/2 items-center justify-center text-(--cw-text-2) outline-none",
             "opacity-0 group-hover/card:opacity-100 focus-visible:opacity-100",
             (forced === "hover" || chevron === "always") && "opacity-100",

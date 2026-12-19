@@ -50,71 +50,72 @@ import {
 } from "./tools"
 import { itemEndOf, lastAssistantOf, retryTurnOf, runningTurnOf, splitTurns, turnDurationOf, turnViewsOf, type Turn } from "./turns"
 import type { PiAssistantItem, PiBlock, PiDensity, PiImagePart, PiItem, PiSubagent, PiToolBlock } from "@/components/pi/shared/types"
+import { tpl } from "../../../i18n/index.ts"
 
-/** PiTranscript 的命令（可交互态，ref 拿到）：tray 的"回到底部"钮调 scrollToBottom */
+/** Imperative handle for PiTranscript (interactive mode via ref): tray "Scroll to bottom" button calls scrollToBottom. */
 export interface PiTranscriptHandle {
   scrollToBottom: () => void
 }
 
-/** 吸底状态（可交互态，onStickChange 回调）：atBottom = 在底部（贴着跟随）；newCount = 离开底部后新来的条数（D21） */
+/** Stick-to-bottom state (interactive mode, onStickChange callback): atBottom = pinned to bottom; newCount = items arrived while scrolled up (D21). */
 export interface PiStickChange {
   atBottom: boolean
   newCount: number
 }
 
-/** 点了流里的一张图：images = 这一组图，index = 第几张，el = 被点的那张（灯箱关闭后焦点回它，design §4.7） */
+/** Clicked an image in the transcript: images = gallery group, index = clicked index, el = clicked element (focus return target, design §4.7). */
 export type PiOpenImage = (images: readonly PiImagePart[], index: number, el: HTMLElement) => void
 
 export interface PiTranscriptProps {
   items: readonly PiItem[]
   variant: "desktop" | "phone"
   density?: PiDensity
-  /** 流顶一行（PiStreamTopLine：补拉失败、离线只读、未载入说明…） */
+  /** Stream top notice line (PiStreamTopLine: backfill error, offline read-only, unloaded hint...). */
   topLine?: ReactNode
   /**
-   * 回合进行中：不出回合用时与操作行；流末尾"正在工作 42s"。
-   * line: false = 回合仍在进行但不画运行行（等你回答时，状态只在审批卡一处表达，§5）
-   * since: null = 不知道回合几时开始（没有时间戳），运行行不写用时（§1.9，P5.4）
+   * Turn in progress: hides elapsed duration and action row; shows "Working 42s" at stream tail.
+   * line: false = turn still active without rendering running row (while awaiting user reply, state lives on the approval card only, §5).
+   * since: null = start time unknown (no timestamp), so running row omits elapsed duration (§1.9, P5.4).
    */
   running?: { since: number | null; line?: boolean } | null
-  /** agent_state 上报的子智能体（没有上报就不传，不出现 subagent 行） */
+  /** Subagents reported by `agent_state` (omit when none so no subagent row renders). */
   subagents?: readonly PiSubagent[]
   now: number
-  /* ---- 以下是 b 区加的可选字段（§6.4：只许加可选字段） ---- */
-  /** 展开的块：工具块 id、思考块 "<item.key>:<块下标>"、正文折叠块同样写法 */
+  /* ---- Optional fields added by lane b (§6.4: optional fields only) ---- */
+  /** Expanded block keys: tool block id, thinking block "<item.key>:<blockIndex>", or folded text block with the same format. */
   expanded?: readonly string[]
-  /** 可交互态：正在想的思考块（"<item.key>:<块下标>"）→ 观测到的开始时刻（ms），标题写已想了几秒；没看到开始的不在里面 */
+  /** Interactive: active thinking block key ("<item.key>:<blockIndex>") -> observed start timestamp (ms) for elapsed seconds; omitted if start wasn't observed. */
   thinkingSince?: ReadonlyMap<string, number>
-  /** 初始滚动：默认贴底 */
+  /** Initial scroll position: defaults to pinned at bottom. */
   scroll?: "bottom" | number
-  /** centered = 对话列居中限宽 768；pane = 右 pane 打开时占满、左右 24 */
+  /** centered = conversation column centered with 768px max width; pane = fills available width with 24px side padding when right pane is open. */
   layout?: "centered" | "pane"
-  /** 长回复折叠（D16）：这些 text 块（"<item.key>:<块下标>"）超过 maxHeight 时收起 */
+  /** Long reply folding (D16): text block keys ("<item.key>:<blockIndex>") collapsed past maxHeight. */
   folded?: readonly string[]
-  /** 回答生成或内容变长时是否自动贴底跟随；关闭后仅在切会话或自己发消息时回到底部（默认 true） */
+  /** Whether to auto-scroll to bottom as responses stream or grow; when false, jumps to bottom only on session switch or user send (default true). */
   autoScroll?: boolean
-  /** 运行行的文字（默认"正在工作"；等工具审批时写"等你批准"，等提问 / 弹窗时写"等你回答"） */
+  /** Running row label (default "Working"; "Waiting for approval" for tool approval, "Waiting for answer" for prompts/dialogs). */
   runningLabel?: string
   className?: string
-  /* ---- P4（PLAN 4.3；R2/p4-lanes.md §1） ---- */
-  /** 静态态（画廊截图）：和冻结版逐像素一致，不挂滚动监听。不传时取 PiStaticProvider（画廊舞台 = true，产品 / #/play = false） */
+  /* ---- P4 (PLAN 4.3; R2/p4-lanes.md §1) ---- */
+  /** Static mode (gallery screenshots): matches frozen output pixel-for-pixel with no scroll listeners. Defaults to PiStaticProvider (stage = true, app / #/play = false). */
   static?: boolean
-  /** 会话标识：变了 = 切会话（渲染窗回到 300 条、回到底部、淡入） */
+  /** Session identifier: changing switches session (resets render window to 300, scrolls to bottom, fades in). */
   sessionKey?: string
-  /** 可交互态：吸底状态变化时回调（挂载时先报一次）。容器据此给 tray 传 scrollDown / newCount */
+  /** Interactive: called when stick-to-bottom state changes (fires once on mount). Container forwards scrollDown / newCount to tray. */
   onStickChange?: (state: PiStickChange) => void
-  /** 可交互态：点了用户卡或 read 结果里的图（打开灯箱） */
+  /** Interactive: clicked an image inside a user card or read result (opens lightbox). */
   onOpenImage?: PiOpenImage
-  /** 可交互态：scrollToBottom()（"回到底部"钮） */
+  /** Interactive: scrollToBottom() ("Scroll to bottom" button). */
   ref?: Ref<PiTranscriptHandle>
-  /* ---- P5.4（容器接真实数据） ---- */
-  /** 可交互态：流里各处点击的去处（文件 chip、发送失败重试、重新回答、复制回复、取原图），见 ./actions.ts。不传 = 都不可点 */
+  /* ---- P5.4 (container wired to live data) ---- */
+  /** Interactive: click handlers across the transcript (file chip, send retry, regenerate, copy reply, load full image), see ./actions.ts. Omitted = inert. */
   actions?: PiTranscriptActions
-  /** 没有 prose 节点的正文块（产品里都是 Markdown 原文）超过 maxHeight 时自动折叠（D16；容器在只读的本机记录里开） */
+  /** Auto-collapse text blocks without pre-parsed prose nodes (raw Markdown in production) when taller than maxHeight (D16; enabled for read-only local logs). */
   foldLong?: boolean
 }
 
-/** 重试过的出错回合折成一行，放在重试那一轮的用户卡下面："上次出错，已重试 ›"；点开是当时的过程（出错行不再带「重新回答」） */
+/** Folds retried failed turns into a single row under the retry user card ("Previous attempt failed, retried >"); expands to show that attempt (no "Regenerate" on the error row). */
 function RetriedAttempts({ attempts, retrying, renderItem }: { attempts: readonly Turn[]; retrying: boolean; renderItem: (item: PiItem) => ReactNode }) {
   const verb = `${attempts.length > 1 ? `Failed ${attempts.length} times` : "Previous attempt failed"}, ${retrying ? "retrying" : "retried"}`
   return (
@@ -131,11 +132,11 @@ function RetriedAttempts({ attempts, retrying, renderItem }: { attempts: readonl
 }
 
 /**
- * 对话流（PiTranscript；b 出、a / c 用）。外层是 kit ChatColumn（自带滚动区、底部渐隐）。
- * 版式：用户卡 → "用时 2m 14s" → 思考 → 轻工具行 / 终端卡 / diff 卡 → 正文 → 操作行（§3.4 conversation）。
- * 长会话只挂最近 300 条（D01，流顶"显示更早的 N 条"）。
- * 可交互态（PLAN 4.3）另有：吸底跟随、上滑松开（onStickChange 报 atBottom / newCount，D21）、ref.scrollToBottom()、
- * 切会话淡入、点图打开灯箱。静态态（画廊）照冻结版画，L1 像素不变。
+ * Transcript stream (PiTranscript; owned by lane b, used by lanes a/c). Wrapped in kit ChatColumn (scroll container + bottom fade).
+ * Layout: user card -> "Worked for 2m 14s" -> thinking -> light tool rows / terminal card / diff card -> prose -> action row (§3.4 conversation).
+ * Long sessions mount only the latest 300 items (D01, "Show earlier N" at top).
+ * Interactive mode (PLAN 4.3) adds stick-to-bottom tracking, detach on scroll up (onStickChange reports atBottom / newCount, D21), ref.scrollToBottom(),
+ * fade-in on session switch, and image lightbox click handling. Static mode (gallery) keeps L1 pixels identical to frozen output.
  */
 export function PiTranscript(props: PiTranscriptProps) {
   const isStatic = usePiStatic(props.static)
@@ -143,13 +144,13 @@ export function PiTranscript(props: PiTranscriptProps) {
   return props.actions ? <PiTranscriptActionsContext.Provider value={props.actions}>{body}</PiTranscriptActionsContext.Provider> : body
 }
 
-/** 静态态：冻结版的样子（渲染窗照样生效；画廊的流都不到 300 条，所以没有"显示更早"）；不接点图 */
+/** Static mode: frozen appearance (render window still applies; gallery streams are under 300 items so "Show earlier" never appears); image clicks disabled. */
 function PiTranscriptStatic(props: PiTranscriptProps) {
   const { items, variant, scroll = "bottom", layout = "centered", className } = props
   const win = transcriptWindowOf(items, PI_TRANSCRIPT_WINDOW)
   const content = <TranscriptContent src={props} items={win.visible} hidden={win.hidden} nextPage={win.nextPage} />
   if (variant === "phone") {
-    // 手机：PiPhonePage 的 children 已经在唯一的滚动区里（shared-ready.md），这里只排版，不再套滚动容器
+    // Phone: PiPhonePage children already sit inside the single scroll container (shared-ready.md); lay out directly without nesting another scroller.
     return (
       <div data-pi-part="transcript" data-variant="phone" className={cn(PHONE_ROOT, className)} style={PHONE_STYLE}>
         {content}
@@ -165,27 +166,27 @@ function PiTranscriptStatic(props: PiTranscriptProps) {
 
 const PHONE_ROOT = "flow-root px-4 pt-1 pb-3"
 const PHONE_STYLE = { "--stream-inset": "4px" } as CSSProperties
-/** 切会话淡入的时长（推断；减少动效时不做） */
+/** Session-switch fade-in duration (inferred; skipped when reduced motion is preferred). */
 const SWITCH_FADE_MS = 160
 
-/** 桌面：PiDesktopShell 的正文盒是满高 relative 盒，正文自己滚动；列宽 / 留白跟 --cw-pi-chat-w / --cw-pi-chat-gutter */
+/** Desktop: PiDesktopShell body is a full-height relative box that scrolls internally; width/padding track --cw-pi-chat-w / --cw-pi-chat-gutter. */
 function desktopColumn(layout: "centered" | "pane") {
   return {
     layout: "centered" as const,
     maxWidth: layout === "pane" ? "100%" : "var(--cw-pi-chat-w, 768px)",
     fade: 32,
-    // 左右留白（kit-requests pi b4）：右 pane 里 24，主区跟 PiDesktopShell 的 --cw-pi-chat-gutter（40 / 24）
+    // Horizontal padding (kit-requests pi b4): 24px inside right pane; main column tracks PiDesktopShell --cw-pi-chat-gutter (40 / 24).
     gutter: layout === "pane" ? 24 : "var(--cw-pi-chat-gutter, 40px)",
     contentClassName: "pb-6",
   }
 }
 
 /**
- * 可交互态（PLAN 4.3）：
- * - 滚动容器用现成的：桌面 = ChatColumn 的 [data-cw-scroller]，手机 = PiPhonePage 唯一的 [data-pi-scroller]（不再套一层，
- *   overscroll-behavior 已是 contain，design §4.5）。use-stick-to-bottom 接在上面（usePiStickToBottom），ChatColumn 自己的
- *   "初始贴底后跟随内容变高"不再用（它只在滚轮 / 触摸后停，键盘上滑也会被拉回去）。
- * - 根节点 data-pi-stick="bottom" | "free"、data-pi-new-count：给 ui-interact 断言。
+ * Interactive mode (PLAN 4.3):
+ * - Reuses existing scroll containers: desktop = ChatColumn [data-cw-scroller], phone = single PiPhonePage [data-pi-scroller] (no extra wrapper;
+ *   overscroll-behavior is already contain, design §4.5). Attaches use-stick-to-bottom via usePiStickToBottom instead of ChatColumn's
+ *   built-in auto-stick (which only yields to wheel/touch and pulls back on keyboard scroll-up).
+ * - Root exposes data-pi-stick="bottom" | "free" and data-pi-new-count for ui-interact assertions.
  */
 function PiTranscriptLive(props: PiTranscriptProps) {
   const { items, variant, scroll = "bottom", layout = "centered", autoScroll = true, className, sessionKey, onStickChange, ref } = props
@@ -193,24 +194,24 @@ function PiTranscriptLive(props: PiTranscriptProps) {
   const stick = usePiStickToBottom()
   const { pageTransitionMs } = usePiMotion()
   const [limit, setLimit] = useState(PI_TRANSCRIPT_WINDOW)
-  /** 离开底部时的最后一条：key + 当时的下标（key 被原位换掉时按下标数，O-R1） */
+  /** Last item when leaving bottom: key + index at that moment (falls back to index if key is replaced in place, O-R1). */
   const [mark, setMark] = useState<{ key: string; at: number } | null>(null)
   const [shownKey, setShownKey] = useState(sessionKey)
-  // 切会话：渲染窗回到 300、新消息计数清零（渲染期间调整 state，React 文档的写法）
+  // Session switch: reset render window to 300 and clear new-message counter (adjust state during render per React docs).
   const switched = sessionKey !== shownKey
   if (switched) {
     setShownKey(sessionKey)
     setLimit(PI_TRANSCRIPT_WINDOW)
     setMark(null)
   }
-  // 离开底部时记下最后一条，回到底部时清掉（D21 的"N 条新消息"从记下的那条往后数）
+  // Record last item when leaving bottom and clear on return (D21 "N new messages" counts items after this marker).
   const lastKey = lastKeyOf(items)
   if (!switched && !stick.atBottom && mark == null && lastKey != null) setMark({ key: lastKey, at: items.length - 1 })
   if (stick.atBottom && mark != null) setMark(null)
   const newCount = stick.atBottom ? 0 : newItemsAfter(items, mark?.key ?? null, mark?.at)
   const win = transcriptWindowOf(items, limit)
 
-  /** 手机 = 根节点；桌面 = 内容末尾的空锚点（ChatColumn 不给滚动容器的 ref，从锚点往上找） */
+  /** Phone = root node; desktop = empty tail anchor (ChatColumn does not expose scroll ref, so search upward from anchor). */
   const anchorRef = useRef<HTMLDivElement>(null)
   const scrollerRef = useRef<HTMLElement | null>(null)
   const contentRef = useRef<HTMLElement | null>(null)
@@ -228,7 +229,7 @@ function PiTranscriptLive(props: PiTranscriptProps) {
     scrollerRef.current = scroller
     contentRef.current = content
     if (scroller) {
-      // 打开时直接在目标位置（绘制之前设好，不闪一帧顶部）；数字 = 停在那里、不贴底
+      // Land directly at target offset before paint (no flash at top); numeric value stays parked without sticking.
       const at = initialScroll.current
       if (at === "bottom") scroller.scrollTop = scroller.scrollHeight
       else {
@@ -238,7 +239,7 @@ function PiTranscriptLive(props: PiTranscriptProps) {
       if (!autoScrollRef.current) release()
     }
     attach(scroller, content)
-    // 关闭「生成时自动滚到底部」时：内容流增高不触发自动跟滚，但保留 contentRef 以便手点「回到底部」与新消息计数。
+    // When autoScroll is off, growing content will not scroll automatically; keep contentRef so manual "Scroll to bottom" and newCount still work.
     const ro =
       content && typeof ResizeObserver !== "undefined"
         ? new ResizeObserver(() => {
@@ -254,7 +255,7 @@ function PiTranscriptLive(props: PiTranscriptProps) {
     }
   }, [phone, attach, release])
 
-  // 切会话后：回到底部重新贴住（关闭 autoScroll 时打开到底部即松开），内容淡入（减少动效时不淡入）。只在 shownKey 真的变了时跑（开发模式 StrictMode 的二次挂载不算）
+  // After session switch: jump to bottom and re-stick (or detach immediately if autoScroll is off), then fade in (unless reduced motion). Runs only when shownKey changes (ignores StrictMode double mount).
   const prevShown = useRef(shownKey)
   useLayoutEffect(() => {
     if (prevShown.current === shownKey) return
@@ -266,7 +267,7 @@ function PiTranscriptLive(props: PiTranscriptProps) {
     if (pageTransitionMs > 0) contentRef.current?.animate?.([{ opacity: 0 }, { opacity: 1 }], { duration: SWITCH_FADE_MS, easing: "ease-out" })
   }, [shownKey, scrollToBottom, release, pageTransitionMs])
 
-  // 本页发出消息（O-R1）：回到底部重新贴住。离开底部（上滑、点开上面的图片）之后自己再发消息，流不该停在原处、计数也不该从那里数
+  // Message sent from this page (O-R1): jump to bottom and re-stick so the stream does not stay parked at an earlier scroll position.
   const sentLast = useRef(lastKey)
   useLayoutEffect(() => {
     const prev = sentLast.current
@@ -274,7 +275,7 @@ function PiTranscriptLive(props: PiTranscriptProps) {
     if (isOwnSendAppended(items, prev)) scrollToBottom()
   }, [items, lastKey, scrollToBottom])
 
-  // 显示更早的一页：记下离底部的距离，新的一页挂上后还原，视口里的内容不跳
+  // Show earlier page: record distance from bottom and restore after prepending so viewport content does not jump.
   const restore = useRef<number | null>(null)
   const showEarlier = useCallback(() => {
     const s = scrollerRef.current
@@ -288,7 +289,7 @@ function PiTranscriptLive(props: PiTranscriptProps) {
     restore.current = null
   }, [limit])
 
-  // 回调存在 ref 里：容器传内联函数也不会每次渲染都重报
+  // Store callback in a ref so inline functions from containers do not re-trigger reporting every render.
   const onStick = useRef(onStickChange)
   useLayoutEffect(() => {
     onStick.current = onStickChange
@@ -326,29 +327,28 @@ function PiTranscriptLive(props: PiTranscriptProps) {
 }
 
 interface TranscriptContentProps {
-  /** PiTranscript 收到的 props（只读其中的内容字段） */
+  /** Props passed to PiTranscript (content fields only). */
   src: PiTranscriptProps
-  /** 渲染窗里的那一段 */
+  /** Slice currently inside the render window. */
   items: readonly PiItem[]
-  /** 渲染窗外（更早）还有几条 */
+  /** Count of earlier items outside the render window. */
   hidden: number
-  /** "显示更早的 N 条"的 N */
+  /** N in "Show earlier N". */
   nextPage: number
-  /** 可交互态：点"显示更早的 N 条" */
+  /** Interactive: click handler for "Show earlier N". */
   onShowEarlier?: () => void
-  /** 可交互态：点图（静态态不传） */
+  /** Interactive: click handler for images (omitted in static mode). */
   onOpenImage?: PiOpenImage
 }
 
 /**
- * 没传展开 / 折叠集合时的缺省引用：**必须**是模块级常量。
- * 默认值写成 `= []` 会在每次渲染都造一个新数组，open / fold 的 useMemo 跟着失效，
- * ItemView 的 memo 就永远命不中（生产里 folded 一直没传，等于白加）。
+ * Default empty ref when expanded/folded collections are omitted: **must** be a module-level constant.
+ * Using `= []` creates a new array every render, invalidating open/fold useMemo and breaking ItemView memoization.
  */
 const NO_BLOCK_KEYS: readonly string[] = []
 const TurnTextContext = createContext<boolean | null>(null)
 
-/** 流的内容（静态 / 可交互共用）：流顶一行 → "显示更早的 N 条" → 各回合 → 运行行 */
+/** Stream content (shared by static and interactive): top line -> "Show earlier N" -> turns -> running row. */
 function TranscriptContent({ src, items, hidden, nextPage, onShowEarlier, onOpenImage: openImage }: TranscriptContentProps) {
   const {
     variant,
@@ -365,8 +365,8 @@ function TranscriptContent({ src, items, hidden, nextPage, onShowEarlier, onOpen
   } = src
   const phone = variant === "phone"
   const turns = splitTurns(items)
-  // 展开 / 折叠集合按 props 身份缓存：每秒的时钟 tick 和 50ms 的流式批次不再造出新 Set，
-  // 否则 ItemView 的 memo 会被这两个 prop 每次打穿（UI·perf 中-1）。
+  // Memoize expanded/folded Sets by prop identity so 1s clock ticks and 50ms stream batches stop creating new Sets
+  // and breaking ItemView memoization (UI perf med-1).
   const open = useMemo(() => new Set(expanded), [expanded])
   const fold = useMemo(() => new Set(folded), [folded])
   const runningTurn = runningTurnOf(turns, running != null)
@@ -400,7 +400,7 @@ function TranscriptContent({ src, items, hidden, nextPage, onShowEarlier, onOpen
       )}
       {turnViewsOf(turns).map(({ turn, index: ti, attempts }, vi) => {
         const isRunningTurn = ti === runningTurn
-        // 回合用时的起止口径见 turns.ts 的 turnDurationOf（插进来的排队消息接手时，前一回合算到它注入为止）
+        // Turn duration start/end rules live in turnDurationOf (turns.ts): when a queued message interrupts, the previous turn ends at injection time.
         const duration = isRunningTurn ? null : turnDurationOf(turns, ti)
         const lastAssistant = lastAssistantOf(turn)
         const hasTurnText = turn.rest.some(
@@ -408,7 +408,7 @@ function TranscriptContent({ src, items, hidden, nextPage, onShowEarlier, onOpen
         )
         let subagentsPlaced = !isRunningTurn || !subagents || subagents.length === 0
         return (
-          // 回合之间空 24（和用户卡上沿的 16 折叠），比回合内的 6 / 8 明显大一档，一眼分得出一问一答
+          // 24px gap between turns (collapses with user card top 16px), visibly wider than intra-turn 6/8px spacing.
           <div key={turn.user?.key ?? `t${ti}`} data-pi-part="turn" className={cn("group/turn", vi > 0 && "mt-(--cw-space-6)")}>
             {turn.user && <PiUserTurn item={turn.user} imageHeight={phone ? 120 : 160} onOpenImage={openImage} />}
             {duration != null && duration > 0 && <PiReceipt>Worked for {piDuration(duration, { zero: true })}</PiReceipt>}
@@ -463,7 +463,7 @@ function SubagentRows({ subagents, now }: { subagents: readonly PiSubagent[]; no
             role={s.name}
             description={s.task}
             tone={s.name.toLowerCase() === "designer" ? "designer" : "explorer"}
-            // 任务描述是要读的灰字：secondary（§4.6；B5）。角色色在 shared 主题层（见 shared-requests）
+            // Task description is readable gray text: secondary (§4.6; B5). Role colors live in the shared theme layer.
             className="min-w-0 flex-1 [&_[data-slot=subagent-description]]:text-(--cw-pi-text-secondary,var(--cw-text-3))"
           />
           <span className={cn("mr-(--stream-inset) shrink-0 pl-3 text-(length:--cw-text-sm) tabular-nums", T_SECONDARY)}>
@@ -484,19 +484,19 @@ interface ItemViewProps {
   foldLong: boolean
   subagentSlot: ReactNode
   replyMeta: string | null
-  /** 只给运行中回合的最后一条助手消息（其余条目恒为 undefined，memo 不受影响） */
+  /** Passed only to the last assistant message of the active turn (undefined on all other items so memo holds). */
   thinkingSince?: ReadonlyMap<string, number>
   showRetry: boolean
   onOpenImage?: PiOpenImage
 }
 
 /**
- * 单条消息的 memo（UI·perf 中-1）：每秒的时钟（now 只经 replyMeta 进最后一条回复）和每 50ms 的流式批次
- * 都不再重渲染整窗 300 条。属性全部按引用比较：
- * - item：流式只改最后一条的引用，静态条目引用不变 → 直接跳过；
- * - open / fold：由 TranscriptContent 按 expanded / folded 的身份缓存，时钟 tick 不会造新 Set；
- * - subagentSlot：只有运行中的那一回合的第一条助手消息是非 null，且它本来就每秒要动（子智能体用时）；
- * - replyMeta：只算给最后一条助手回复，分钟级变化才重渲染它。
+ * Memoized single transcript item (UI perf med-1): 1s ticks (now only flows to the last reply via replyMeta) and 50ms stream batches
+ * no longer re-render all 300 items. Props are compared by reference:
+ * - item: streaming only replaces the last item's ref; static items keep theirs and skip;
+ * - open / fold: cached by TranscriptContent on expanded / folded identity so ticks do not allocate new Sets;
+ * - subagentSlot: non-null only on the first assistant message of an active turn (already updates every second for elapsed time);
+ * - replyMeta: computed only for the last assistant reply, updating only on minute boundaries.
  */
 const ItemView = memo(function ItemView({ item, variant, density, open, fold, foldLong, subagentSlot, replyMeta, thinkingSince, showRetry, onOpenImage }: ItemViewProps) {
   switch (item.kind) {
@@ -515,7 +515,7 @@ const ItemView = memo(function ItemView({ item, variant, density, open, fold, fo
       )
     }
     case "bash":
-      // 本机终端里的 !cmd（D19）：同一张终端卡，短语写 label（"你运行了"）
+      // Terminal !cmd (D19): same terminal card with verb phrase in label (e.g. "You ran").
       return (
         <PiTerminalCard
           phrase={item.label}
@@ -574,10 +574,10 @@ function isLiveTail(blocks: readonly PiBlock[], index: number, live: boolean | u
   return true
 }
 
-/** 这些结束原因的回复停在半路，最后一块的字可能断在行内代码 / 加粗中间 */
+/** Replies ending for these reasons stopped mid-stream; the final block may break inside inline code or bold markers. */
 const CUT_STOPS = new Set(["aborted", "error", "length"])
 
-/** 停在半路的那一块（最后一个有字的正文 / 思考块；最后是工具就没有）；没停在半路时 -1 */
+/** Index of the block cut off mid-stream (last non-empty text/thinking block; none if tool was last); -1 when not cut off. */
 function cutBlockOf(item: PiAssistantItem): number {
   if (item.live || !CUT_STOPS.has(item.stopReason ?? "")) return -1
   for (let k = item.blocks.length - 1; k >= 0; k--) {
@@ -654,7 +654,7 @@ function AssistantView({
         b.prose ? (
           <PiProse key={key} nodes={b.prose} fold={fold.has(key) ? { maxHeight } : undefined} />
         ) : (
-          // 产品（P5.4）：text 块是 Markdown 原文，react-markdown 渲染；活动尾部按流式处理（未闭合围栏当纯文本）
+          // Production (P5.4): text blocks are raw Markdown rendered with react-markdown; active tail streams (unclosed fences stay plain text).
           <PiProse
             key={key}
             markdown={b.text}
@@ -685,7 +685,7 @@ function AssistantView({
       const reads = group.filter((g) => toolWeight(g.name) === "read").length
       const summary = exploreSummary(group.filter((g) => toolWeight(g.name) === "explore"))
       const detail = reads > 0 ? mergeReads(summary, reads) : summary
-      // 收起 = 一行汇总；展开 = 每次调用一行（搜索什么、在哪、几处）。详细密度默认展开
+      // Collapsed = one-line summary; expanded = one row per call (query, path, match count). Detailed density expands by default.
       out.push(
         <PiToolLine
           key={key}
@@ -716,7 +716,7 @@ function AssistantView({
           trailingTone={status === "failed" ? "error" : "muted"}
         />,
       )
-      // read 读到图片时工具结果带 images（过大的只有占位，D15）
+      // `read` tool results for images carry `images` (oversized ones show a placeholder only, D15).
       const images = b.images
       if (images && images.length > 0)
         out.push(
@@ -731,13 +731,13 @@ function AssistantView({
     } else if (w === "terminal") {
       const command = toolCommand(b)
       if (status === "denied" || status === "timed_out" || status === "aborted") {
-        // 没真正跑出结果的命令：一行灰字 + 行尾原因
+        // Commands that never produced output: one gray line + trailing reason.
         const sec = timeoutSeconds(b)
         out.push(
           <PiToolLine
             key={key}
             verb={bashPhrase(command)}
-            // 命令原文等宽，和终端卡头的命令段同一个样子
+            // Monospace raw command matching terminal card header styling.
             detail={<span className="font-(family-name:--cw-font-mono) text-(length:--cw-text-code)">{command}</span>}
             trailing={status === "denied" ? "Denied" : status === "aborted" ? "Cancelled" : sec != null ? `Timed out (${sec}s)` : "Timed out"}
           />,
@@ -754,7 +754,7 @@ function AssistantView({
             output={result.output}
             stderr={b.stderr}
             open={density !== "compact" && (open.has(b.id) || density === "detailed")}
-            // 运行中的卡在流里只露最后 4 行（贴底跟随），完整输出在终端视图（§1.8：同一条命令只在一处展开）
+            // Running card shows only the last 4 lines inline (stick-to-bottom); full output lives in the terminal pane (§1.8: one expanded view per command).
             tailLines={status === "running" ? 4 : open.has(b.id) ? undefined : 10}
             outputMaxHeight={phone ? 160 : 180}
             wrap={phone}
@@ -781,7 +781,7 @@ function AssistantView({
           />,
         )
       } else {
-        // 没有可画的改动（停止在参数流里时 pi 把半截参数丢了，存下的 arguments 是 {}）：一行字，不出空的 diff 卡
+        // No drawable diff (stopping mid-argument-stream drops partial args so stored arguments are {}): show one line instead of an empty diff card.
         const line = diffLineOf(b, status === "running")
         out.push(
           <PiToolLine
@@ -807,12 +807,12 @@ function AssistantView({
         />,
       )
     }
-    // todo 工具不进流（进 tray 的"任务"pill 与任务面板）
+    // `todo` tool stays out of the transcript (shown in tray "Tasks" pill and task panel).
     i++
   }
   placeSub()
   const end = stopReasonText(item.stopReason, item.errorMessage)
-  // 回合中途出错、pi 自动重试接着跑的那条不挂「重新回答」：只挂在回合最后一条回复上（replyMeta 只给它）
+  // Turns that errored mid-way and auto-retried do not show "Regenerate": attach only to the final reply of the turn (replyMeta is passed only there).
   const retry = showRetry && replyMeta != null
   if (end)
     out.push(
@@ -852,12 +852,12 @@ function AssistantView({
 }
 
 function mergeReads(summary: string, reads: number): string {
-  // 精简密度：读取并进探索行，文件数相加
+  // Compact density: merge read calls into the explore row and sum file counts.
   const m = /^(\d+) files?(.*)$/.exec(summary)
   if (m) {
     const total = Number(m[1]) + reads
     return `${total} ${total === 1 ? "file" : "files"}${m[2]}`
   }
-  const prefix = `${reads} ${reads === 1 ? "file" : "files"}`
+  const prefix = tpl`${reads} ${reads === 1 ? "file" : "files"}`
   return summary ? `${prefix}, ${summary}` : prefix
 }

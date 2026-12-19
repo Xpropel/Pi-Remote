@@ -312,7 +312,7 @@ test("H-10: encrypted viewer message decrypts and verifies HMAC before inject; b
   const injected = []
   bridge.inject = async (text, cid) => { injected.push({ text, cid }) }
 
-  const plain = "hello encrypted viewer 你好"
+  const plain = "hello encrypted viewer"
   const ct = refGcmSeal(entry.rck, plain)
   const goodH = crypto.createHmac("sha256", entry.rck).update(plain, "utf8").digest("hex")
 
@@ -608,7 +608,7 @@ test("M-13: linux device.cjs parseOpts handles `--` without throwing ReferenceEr
   })
   const code = await linuxDevice.main(["start", "--", "nonexistent-dir"], ctx)
   assert.equal(code, 2, "must return usage error 2 instead of crashing with ReferenceError")
-  assert.match(errs.join("\n"), /目录不存在/)
+  assert.match(errs.join("\n"), /Directory does not exist/)
   assert.ok(!errs.join("\n").includes("ReferenceError"))
 })
 
@@ -670,7 +670,7 @@ test("L-5: darwin & linux cmdDoctor classify pairKind as key before token when b
       httpGet: async () => ({ status: 0, error: "skip" }),
     })
     await dev.main(["doctor"], ctx)
-    assert.match(lines.join("\n"), /已配对（身份钥）：设备 dev-dual-1/, `${label} doctor must prefer identity key over deviceToken`)
+    assert.match(lines.join("\n"), /Paired \(identity key\): device dev-dual-1/, `${label} doctor must prefer identity key over deviceToken`)
   }
 })
 
@@ -1016,7 +1016,7 @@ test("M-15: cloudflared tgz archive writes .sha256 sidecar and hits cache on sub
         releaseTable: table,
         allowDownload: false,
       }),
-    /还没装/,
+    /not installed/,
   )
 })
 

@@ -106,7 +106,7 @@ describe("reply fork helpers & UI wiring", () => {
     assert.match(container, /runCommand\("fork", \{ entryId, position: "at" \}\)/)
     assert.match(container, /forkingRef\.current/)
     assert.match(container, /forkSessionFile\(targetPath/)
-    assert.match(container, /请等待当前回复结束后再分叉/)
+    assert.match(container, /Wait for the current response to finish before branching/)
 
     const dialogs = code(read("ui/src/pi/containers/DialogsContainer.tsx"))
     assert.match(dialogs, /runCommand\("fork", \{ entryId, position: "before" \}\)/)

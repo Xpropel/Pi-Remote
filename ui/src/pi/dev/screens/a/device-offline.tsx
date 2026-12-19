@@ -9,13 +9,13 @@ import { PiCopyField, PiRoot } from "@/components/pi/shared"
 export const piScreen: PiScreenMeta = {
   id: "device-offline",
   area: "a",
-  title: "设备离线",
+  title: "Device offline",
   states: [
-    "本机 pi 没在跑（A08：流顶「这个会话已结束：电脑上的 pi 没在运行」+「重新启用」；不自动跳到别的会话、不清空正文）",
-    "离线且没有快照（「没有可显示的记录」）",
+    "Local pi not running (A08: stream top 'This session has ended: pi is not running on the computer' + 'Re-enable'; keeps current session and body)",
+    "Offline with no snapshot ('No history available')",
   ],
   notes:
-    "C04 A08。打开离线设备 ThinkPad 上的 r-s8：可读 relay 存的最后快照（b 的 CONVO_OFFLINE），输入照写、发送进 outbox（S5）；v1.2（D-02）：占位「写好先排队」，框下状态行「ThinkPad 未连接 · 上线后发送」（tone=warn）+ attach 命令复制框（Windows：deploy\\attach.cmd，同 relay/devices.ts attachCommand）。左栏 ThinkPad 组整体变淡、组头「· 未连接」。推断：状态行与复制框的排法（手机复制框单独一行，点击区 44）。",
+    "C04 A08. Opens r-s8 on offline ThinkPad: reads last snapshot stored by relay (CONVO_OFFLINE from area b), composer still accepts text and queues into outbox (S5); v1.2 (D-02): placeholder 'Draft to queue', status row 'ThinkPad disconnected · will send when online' (tone=warn) + attach command copy field (Windows: deploy\\attach.cmd, matching relay/devices.ts attachCommand). ThinkPad group dimmed in sidebar with '· Disconnected'. Inferred: status row + copy field layout (phone puts copy field on its own 44px row).",
 }
 
 const ROOM = "r-s8"
@@ -23,19 +23,19 @@ const ROOM = "r-s8"
 export default function Screen({ viewport, theme }: PiScreenProps) {
   const phone = viewport === "phone"
   const head = aHead(ROOM)
-  const name = head.device?.name ?? "设备"
+  const name = head.device?.name ?? "Device"
   const command = aAttachCommand(head.device?.platform)
-  const topLine = <PiStreamTopLine lines={[{ text: `${name} 未连接，只能看历史` }]} />
-  // v1.2（D-02，design §1.6）：占位只用短句，原因写进框下状态行；attach 命令照旧走 status.copy（手机）/ statusTrailing（桌面）。
-  // 原因里已经写了设备名，设备离线时也拿不到分支（get_git_branch 要设备在线），所以桌面不再接「 · 设备 · 分支」
-  const status = { note: `${name} 未连接 · 上线后发送`, tone: "warn" as const }
-  const placeholder = "写好先排队"
+  const topLine = <PiStreamTopLine lines={[{ text: `${name} disconnected; history only` }]} />
+  // v1.2 (D-02, design §1.6): keep placeholder short and put the reason in the dock status row; attach command stays on status.copy (phone) / statusTrailing (desktop).
+  // Device name is already in the reason and git branch requires an online device, so omit " · device · branch" on desktop
+  const status = { note: `${name} disconnected · will send when online`, tone: "warn" as const }
+  const placeholder = "Draft to queue"
   return (
     <PiRoot viewport={viewport} theme={theme} keyboard={piScreen.keyboard}>
       {phone ? (
         <APhoneChat
           roomId={ROOM}
-          // 手机：命令走 c 的状态行契约 status.copy（状态行下面另起一行整宽 PiCopyField，点击区 44）
+          // Phone: command uses lane c's status.copy contract (full-width PiCopyField row below status line, 44px touch target)
           dock={<ADock variant="phone" state="S5" tray={[]} placeholder={placeholder} status={{ ...status, copy: command }} />}
         >
           <ATranscript variant="phone" items={CONVO_OFFLINE} topLine={topLine} />
@@ -50,7 +50,7 @@ export default function Screen({ viewport, theme }: PiScreenProps) {
               tray={[]}
               placeholder={placeholder}
               status={status}
-              // 桌面：design 写的是同一行「状态行 + PiCopyField」，用紧凑复制框放进状态行右端（不传 status.copy，免得另起一行）
+              // Desktop: design places status row and PiCopyField on one line; pass compact copy box in statusTrailing (omit status.copy to avoid wrapping)
               statusTrailing={<PiCopyField value={command} size="sm" className="w-[220px]" />}
             />
           }

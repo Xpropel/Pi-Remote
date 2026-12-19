@@ -1,8 +1,8 @@
 import { nativeCopyText } from "../../../platform/android.ts"
 
 /**
- * 复制到剪贴板（P5.4：代码块复制钮、回复操作行的"复制回复"真的写剪贴板，P4 交接）。
- * 原生安卓 App 优先走 Capacitor Clipboard；Web 走安全上下文 navigator.clipboard，局域网 http、file:// 下退回 execCommand("copy")。
+ * Copy text to clipboard (P5.4: code block copy button and reply "Copy reply" action write directly to clipboard; P4 handoff).
+ * Native Android App tries Capacitor Clipboard first; Web uses navigator.clipboard in secure contexts and falls back to execCommand("copy") on LAN http or file://.
  */
 export async function piCopyText(text: string): Promise<boolean> {
   if (!text) return false

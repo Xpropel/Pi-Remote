@@ -1,8 +1,8 @@
 /**
- * 手机端设置 · 外观页样例色（只在手机设置作用域内）。
+ * Mobile Settings · Appearance page accent swatch colors (scoped to mobile settings).
  *
- * 强调色五点是设计稿里的固定样例值，不是界面基色；界面本身仍只消费 tokens.css 的 --st-*。
- * 放在 CSS 里而不是 TSX 内联，保持「组件不写字面色值」的结构守卫口径。
+ * The five accent dots are fixed design sample values, not base UI colors; the UI itself consumes only --st-* from tokens.css.
+ * Kept in CSS rather than inline TSX to satisfy the structural guard against literal colors in components.
  */
 [data-pi-settings-mobile] {
   --sm-accent-violet: #6d4bc4;

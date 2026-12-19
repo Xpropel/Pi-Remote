@@ -4,15 +4,15 @@ import { cn } from "@/lib/utils"
 import type { Forced, UnmodifiedLinesBarVariant, UnmodifiedLinesHandle } from "./types"
 
 export interface UnmodifiedLinesBarProps extends Omit<ComponentPropsWithoutRef<"div">, "children"> {
-  /** 被折叠的行数 */
+  /** Number of collapsed lines */
   count: number
-  /** 默认 "N unmodified lines" */
+  /** Defaults to "N unmodified lines" */
   label?: ReactNode
-  /** handles = #14（默认）；plain = #15 */
+  /** handles = #14 (default); plain = #15 */
   variant?: UnmodifiedLinesBarVariant
-  /** handles 变体把手区里的图标：down-up（#14，默认）、up / fold（#5） */
+  /** Icon inside the handles variant grip area: down-up (#14, default), up / fold (#5) */
   handle?: UnmodifiedLinesHandle
-  /** 静态 hover（底色深一档，估计） */
+  /** Static hover state (one shade darker, estimated) */
   forced?: Forced
 }
 
@@ -20,11 +20,11 @@ const HOVER =
   "hover:bg-[color:var(--cw-diff-unmodified-hover-bg,var(--cw-chip-bg))] data-[forced=hover]:bg-[color:var(--cw-diff-unmodified-hover-bg,var(--cw-chip-bg))]"
 
 /**
- * diff 里的未改行折叠条（specs/ch3 §1.4）。
- * - handles：距卡左 10、右 9，高 36，圆角 6，底 --cw-diff-unmodified-bg；左端 31 宽浅色把手区（∨ 上、∧ 下，14px，--cw-text-4）；
- *   文字 13px --cw-text-3，左缘距条左 43；上下离代码行约 8。
- * - plain：距卡左右约 2，高 26，无把手；文字 12px，左缘距条左 17；上下离代码行约 5–6。
- * 按 plan 只做 hover，不展开隐藏行（图上没有展开后的样子）。
+ * Collapsed unmodified-lines bar inside a diff (specs/ch3 §1.4).
+ * - handles: 10px left / 9px right inset, height 36, radius 6, bg --cw-diff-unmodified-bg; 31px left light grip (v top, ^ bottom, 14px, --cw-text-4);
+ *   13px --cw-text-3 label at 43px from left edge; ~8px gap above/below code lines.
+ * - plain: ~2px horizontal inset, height 26, no grip; 12px label at 17px from left edge; ~5-6px gap above/below code lines.
+ * Per plan, supports hover only without expanding hidden lines (no expanded reference frame).
  */
 export function UnmodifiedLinesBar({
   count,

@@ -64,16 +64,16 @@ function liveRoom(rooms, id, opts = {}) {
   return r;
 }
 
-test("D-4：get({activity:false}) 不续期 lastActivity，普通 get 照常续期", () => {
+test("D-4: get({activity:false}) does not renew lastActivity; normal get still renews it", () => {
   const rooms = makeRooms();
   const r = rooms.get("r1");
   r.lastActivity = 1000;
-  assert.equal(rooms.get("r1", { activity: false }).lastActivity, 1000, "注册路径不许刷新空闲时钟");
-  assert.ok(rooms.get("r1").lastActivity > 1000, "普通 get 仍刷新");
-  assert.equal(rooms.get("r1").lastRegisterAt, null, "新壳 lastRegisterAt 初始为 null");
+  assert.equal(rooms.get("r1", { activity: false }).lastActivity, 1000, "registration path must not refresh idle clock");
+  assert.ok(rooms.get("r1").lastActivity > 1000, "normal get still refreshes idle clock");
+  assert.equal(rooms.get("r1").lastRegisterAt, null, "new shell starts with lastRegisterAt null");
 });
 
-test("D-4：supersede 回收同设备同工作区的空壳，活房/异目录/异设备不动", () => {
+test("D-4: supersede reclaims empty shells for the same device+workspace; leaves live/other-cwd/other-device alone", () => {
   const rooms = makeRooms();
   const live = liveRoom(rooms, "live-1");
   shell(rooms, "stale-1");
@@ -85,7 +85,7 @@ test("D-4：supersede 回收同设备同工作区的空壳，活房/异目录/�
   assert.deepEqual([...rooms.map.keys()].sort(), ["live-1", "other-cwd", "other-dev"]);
 });
 
-test("D-4：supersede 对无 deviceId / 无 cwd 的活房是 no-op", () => {
+test("D-4: supersede is a no-op for live rooms missing deviceId or cwd", () => {
   const rooms = makeRooms();
   shell(rooms, "stale-1");
   const bare = rooms.get("bare");
@@ -93,7 +93,7 @@ test("D-4：supersede 对无 deviceId / 无 cwd 的活房是 no-op", () => {
   assert.ok(rooms.peek("stale-1"));
 });
 
-test("D-4：有存储转录的壳不回收（store msgCount / 索引中 / 仅磁盘文件三种形态）", () => {
+test("D-4: shells with stored transcript are preserved (msgCount / indexing / disk-only)", () => {
   const store = fakeStore({
     "has-msgs": { exists: true, msgCount: 2, indexing: false },
     "indexing": { exists: true, msgCount: 0, indexing: true },
@@ -106,12 +106,12 @@ test("D-4：有存储转录的壳不回收（store msgCount / 索引中 / 仅磁
   shell(rooms, "indexing");
   shell(rooms, "disk-only");
   shell(rooms, "empty-shell");
-  assert.equal(rooms.supersedeStaleShells(live), 1, "只有真空壳被回收");
+  assert.equal(rooms.supersedeStaleShells(live), 1, "only the truly empty shell is reclaimed");
   assert.ok(rooms.peek("has-msgs") && rooms.peek("indexing") && rooms.peek("disk-only"));
   assert.equal(rooms.peek("empty-shell"), null);
 });
 
-test("D-4：有未答对话框（房上活槽 / 收件箱 waiting 条目）的壳不回收", () => {
+test("D-4: shells with unanswered dialogs (room slot or inbox waiting entry) are preserved", () => {
   const inbox = new InboxStore(null);
   const rooms = makeRooms({ inbox });
   const live = liveRoom(rooms, "live-1");
@@ -121,12 +121,12 @@ test("D-4：有未答对话框（房上活槽 / 收件箱 waiting 条目）的�
   inbox.upsert({ key: "w1", accountId: "admin", roomId: "inbox-room", kind: "waiting", subkind: "dialog", at: 100 });
   shell(rooms, "plain-shell");
   assert.equal(rooms.supersedeStaleShells(live), 1);
-  assert.ok(rooms.peek("dlg-room"), "房上挂着未答 dialog 的壳保留");
-  assert.ok(rooms.peek("inbox-room"), "收件箱有 waiting 条目的壳保留");
+  assert.ok(rooms.peek("dlg-room"), "shell with active dialog is preserved");
+  assert.ok(rooms.peek("inbox-room"), "shell with waiting inbox entry is preserved");
   assert.equal(rooms.peek("plain-shell"), null);
 });
 
-test("D-4：回收壳时一并清掉它的收件箱 turn 条目（P5），并退休其 armed 排期", () => {
+test("D-4: reclaiming a shell also clears its inbox turn entries (P5) and retires armed schedules", () => {
   const inbox = new InboxStore(null);
   const schedule = fakeSchedule();
   const rooms = makeRooms({ inbox, schedule });
@@ -135,11 +135,11 @@ test("D-4：回收壳时一并清掉它的收件箱 turn 条目（P5），并退
   inbox.upsert({ key: "t1", accountId: "admin", roomId: "gone-room", kind: "done", subkind: "turn", at: 100 });
   assert.equal(inbox.roomEntries("admin", "gone-room").length, 1);
   assert.equal(rooms.supersedeStaleShells(live), 1);
-  assert.equal(inbox.roomEntries("admin", "gone-room").length, 0, "turn 条目随壳一起清掉，不再永久残留");
-  assert.deepEqual(schedule.retired, ["gone-room"], "armed 排期随壳退休");
+  assert.equal(inbox.roomEntries("admin", "gone-room").length, 0, "turn entry cleared with shell");
+  assert.deepEqual(schedule.retired, ["gone-room"], "armed schedule retired with shell");
 });
 
-test("D-4：有 armed 排期 / 有观众 / 在线的同族壳不回收", () => {
+test("D-4: sibling shells that have armed schedules, viewers, or are online are preserved", () => {
   const schedule = fakeSchedule({ "sched-room": [{ id: "s1" }] });
   const rooms = makeRooms({ schedule });
   const live = liveRoom(rooms, "live-1");
@@ -152,7 +152,7 @@ test("D-4：有 armed 排期 / 有观众 / 在线的同族壳不回收", () => {
   assert.ok(rooms.peek("sched-room") && rooms.peek("watched-room") && rooms.peek("online-room"));
 });
 
-test("D-4：evictIdle 走共享拆除——过期壳连同 turn 条目一起清，在线房不动", () => {
+test("D-4: evictIdle uses shared teardown -- expired shell clears turn entries while live room stays", () => {
   const inbox = new InboxStore(null);
   const rooms = makeRooms({ inbox });
   const old = shell(rooms, "old-room");
@@ -225,7 +225,7 @@ function client(port) {
           resolve,
           timer: setTimeout(() => {
             waiters.splice(waiters.indexOf(w), 1);
-            reject(new Error(`等待 ${what} 超时；已收到：${frames.map((f) => f.type).join(",")}`));
+            reject(new Error(`timed out waiting for ${what}; received: ${frames.map((f) => f.type).join(",")}`));
           }, ms),
         };
         waiters.push(w);
@@ -257,7 +257,7 @@ async function until(fn, ms = 3000) {
   return fn();
 }
 
-test("D-4：重注册风暴——同设备同工作区连开 8 个房，注册表始终只有最新一个", async (t) => {
+test("D-4: re-registration storm keeps only the newest room for the same device+workspace", async (t) => {
   const relay = await boot();
   t.after(() => relay.close());
   const N = 8;
@@ -268,21 +268,21 @@ test("D-4：重注册风暴——同设备同工作区连开 8 个房，注册�
       room: { id: "storm-" + i, label: "S" + i, cwd: "/work", deviceId: "dev-storm", deviceName: "Storm", platform: "linux" },
     });
     await c.type("room_registered");
-    assert.equal(relay.rooms.map.size, 1, `第 ${i} 次注册后注册表应只有 1 个房（实际 ${[...relay.rooms.map.keys()]}）`);
-    assert.ok(relay.rooms.peek("storm-" + i), "最新房在册");
+    assert.equal(relay.rooms.map.size, 1, `registry should hold only 1 room after registration ${i} (got ${[...relay.rooms.map.keys()]})`);
+    assert.ok(relay.rooms.peek("storm-" + i), "newest room is registered");
     if (i < N) {
       c.close();
       assert.ok(await until(() => {
         const r = relay.rooms.peek("storm-" + i);
         return !r || r.online === false;
-      }), "断开后旧房应离线（壳留待下次注册回收）");
+      }), "previous room goes offline after disconnect");
     } else {
       t.after(() => c.close());
     }
   }
 });
 
-test("D-4：连接断开（下线路径）给 lastActivity 盖戳，空闲窗口从会话结束起算", async (t) => {
+test("D-4: disconnect path stamps lastActivity so idle timer starts when session ends", async (t) => {
   const relay = await boot();
   t.after(() => relay.close());
   const c = await authedLocal(relay);
@@ -294,13 +294,13 @@ test("D-4：连接断开（下线路径）给 lastActivity 盖戳，空闲窗口
   await c.type("room_registered");
   const room = relay.rooms.peek("stamp-room");
   assert.ok(room);
-  room.lastActivity = 1; // 假装这个房已经闲置很久
+  room.lastActivity = 1; // pretend room was idle long ago
   c.close();
-  assert.ok(await until(() => room.online === false), "断开后房间离线");
-  assert.ok(room.lastActivity > 1, "下线路径必须盖戳：lastActivity 应为断开时刻而非旧值");
+  assert.ok(await until(() => room.online === false), "room goes offline on disconnect");
+  assert.ok(room.lastActivity > 1, "disconnect path must stamp lastActivity");
 });
 
-test("D-4：harness_start 选房优先认设备活动房，不被 lastActivity 更大的同目录旧房抢走", async (t) => {
+test("D-4: harness_start prefers the device's active room over an older room with higher lastActivity", async (t) => {
   const relay = await boot();
   t.after(() => relay.close());
   const win = await authedLocal(relay);
@@ -323,8 +323,7 @@ test("D-4：harness_start 选房优先认设备活动房，不被 lastActivity �
     room: { id: "room-new", label: "new", cwd: "D:\\work", deviceId: "dev-pref", deviceName: "Win", platform: "windows" },
   });
   await extNew.type("room_registered");
-  // 活动房是后注册的 room-new（noteActive 在注册时记下）；故意把
-  // lastActivity 弄成旧房更大——没有 D-4 的优先规则时扫描会选错房。
+  // Active room is room-new (recorded on register); invert lastActivity to verify D-4 precedence.
   relay.rooms.peek("room-old").lastActivity = Date.now() + 100000;
   relay.rooms.peek("room-new").lastActivity = 1;
 
@@ -338,53 +337,53 @@ test("D-4：harness_start 选房优先认设备活动房，不被 lastActivity �
   const ack = await v.type("ack", (f) => f.id === "h1");
   assert.equal(ack.ok, true);
   assert.equal(ack.data.status, "already_running");
-  assert.equal(ack.data.roomId, "room-new", "应命中设备活动房，而非 lastActivity 最大的旧房");
+  assert.equal(ack.data.roomId, "room-new", "should pick active room instead of stale room with larger lastActivity");
 });
 
 /* ---------------- D (U1): createdAt on room shells ---------------- */
 
-test("D：createdAt 建房时盖戳、不可变（活动/注册刷新都不动）", () => {
+test("D: createdAt is stamped at creation and stays immutable across activity/register refreshes", () => {
   const rooms = makeRooms();
   const before = Date.now();
   const r = rooms.get("stamp-1");
   const after = Date.now();
-  assert.ok(Number.isFinite(r.createdAt) && r.createdAt >= before && r.createdAt <= after, "建房即盖戳");
+  assert.ok(Number.isFinite(r.createdAt) && r.createdAt >= before && r.createdAt <= after, "stamped on creation");
   const stamp = r.createdAt;
   r.lastActivity = 1;
-  rooms.get("stamp-1"); // 普通 get：刷新 lastActivity
-  rooms.get("stamp-1", { activity: false }); // 注册路径
+  rooms.get("stamp-1"); // normal get refreshes lastActivity
+  rooms.get("stamp-1", { activity: false }); // registration path
   rooms.touch(r);
-  assert.equal(r.createdAt, stamp, "createdAt 恒为建房时刻");
-  assert.ok(r.lastActivity > 1, "lastActivity 照常刷新（对照）");
+  assert.equal(r.createdAt, stamp, "createdAt never changes");
+  assert.ok(r.lastActivity > 1, "lastActivity still refreshes");
 });
 
-test("D：list() 条目透出 createdAt，roomsViewFor（无 cap 连接）不剥", () => {
+test("D: list() exposes createdAt and listFor() keeps it regardless of caps", () => {
   const rooms = makeRooms();
   const r = shell(rooms, "listed-1");
   const entry = rooms.list().find((e) => e.id === "listed-1");
-  assert.ok(entry, "离线新房应在列表里");
+  assert.ok(entry, "offline new room should appear in list");
   assert.equal(entry.createdAt, r.createdAt);
   const viewedEntry = rooms.listFor({}).find((e) => e.id === "listed-1");
   assert.ok(viewedEntry);
-  assert.equal(viewedEntry.createdAt, r.createdAt, "createdAt 不按 cap 裁剪");
+  assert.equal(viewedEntry.createdAt, r.createdAt, "createdAt is not gated by cap");
 });
 
-test("D：evictIdle 只认 lastActivity——createdAt 新不保命、旧不判死", () => {
+test("D: evictIdle checks only lastActivity (new createdAt cannot save idle; old createdAt cannot evict active)", () => {
   const rooms = makeRooms({ store: fakeStore() });
   const fresh = shell(rooms, "fresh-created");
-  fresh.createdAt = Date.now(); // 刚建
-  fresh.lastActivity = 0; // 但早已无活动
+  fresh.createdAt = Date.now(); // just created
+  fresh.lastActivity = 0; // long idle
   const ancient = shell(rooms, "ancient-created");
-  ancient.createdAt = 1; // 很久以前建的
-  ancient.lastActivity = Date.now(); // 但刚刚还有活动
+  ancient.createdAt = 1; // created long ago
+  ancient.lastActivity = Date.now(); // active just now
   assert.equal(rooms.evictIdle(), 1);
-  assert.equal(rooms.peek("fresh-created"), null, "createdAt 再新，无活动照样淘汰");
-  assert.ok(rooms.peek("ancient-created"), "createdAt 再旧，有活动照样保留");
+  assert.equal(rooms.peek("fresh-created"), null, "new createdAt does not prevent idle eviction");
+  assert.ok(rooms.peek("ancient-created"), "old createdAt does not cause active eviction");
 });
 
 /* ---------------- E1: per-room delivery finals ---------------- */
 
-test("E1：recordFinalFrame 记录/替换/忽略非法值", () => {
+test("E1: recordFinalFrame records, replaces, and ignores invalid entries", () => {
   const rooms = makeRooms();
   const room = rooms.get("fin-1");
   assert.deepEqual(finalFramesOf(room), []);
@@ -395,7 +394,7 @@ test("E1：recordFinalFrame 记录/替换/忽略非法值", () => {
     { cid: "cid-a", disposition: "delivered", at: base + 1000 },
     { cid: "cid-b", disposition: "failed", at: base + 2000 },
   ]);
-  recordFinalFrame(room, "cid-a", "failed", base + 2500); // 同 cid 改判：替换且变最新
+  recordFinalFrame(room, "cid-a", "failed", base + 2500); // same cid updated moves to newest
   assert.deepEqual(finalFramesOf(room, base + 3000), [
     { cid: "cid-b", disposition: "failed", at: base + 2000 },
     { cid: "cid-a", disposition: "failed", at: base + 2500 },
@@ -403,20 +402,20 @@ test("E1：recordFinalFrame 记录/替换/忽略非法值", () => {
   recordFinalFrame(room, "", "delivered", base + 2600);
   recordFinalFrame(room, "cid-c", "unknown", base + 2600);
   recordFinalFrame(null, "cid-d", "delivered", base + 2600);
-  assert.equal(finalFramesOf(room, base + 3000).length, 2, "空 cid / 非法 disposition 不入表");
+  assert.equal(finalFramesOf(room, base + 3000).length, 2, "empty cid / invalid disposition ignored");
 });
 
-test("E1：终局表 TTL 过期淘汰（10 分钟）", () => {
+test("E1: finalFrames TTL expires after 10 minutes", () => {
   const rooms = makeRooms();
   const room = rooms.get("fin-ttl");
   const now = Date.now();
   recordFinalFrame(room, "cid-old", "delivered", now - FINAL_FRAMES_TTL_MS - 1);
   recordFinalFrame(room, "cid-new", "failed", now);
   assert.deepEqual(finalFramesOf(room, now), [{ cid: "cid-new", disposition: "failed", at: now }]);
-  assert.equal(room.finalFrames.size, 1, "过期条目已从表里清掉");
+  assert.equal(room.finalFrames.size, 1, "expired entry removed from map");
 });
 
-test("E1：终局表条数上限淘汰最旧（200 条）", () => {
+test("E1: finalFrames cap evicts oldest entries (200 max)", () => {
   const rooms = makeRooms();
   const room = rooms.get("fin-cap");
   const base = Date.now();
@@ -425,15 +424,15 @@ test("E1：终局表条数上限淘汰最旧（200 条）", () => {
   }
   const out = finalFramesOf(room, base + FINAL_FRAMES_MAX_PER_ROOM + 5);
   assert.equal(out.length, FINAL_FRAMES_MAX_PER_ROOM);
-  assert.equal(out[0].cid, "cid-5", "最旧 5 条已被挤掉");
+  assert.equal(out[0].cid, "cid-5", "oldest 5 evicted");
   assert.equal(out[out.length - 1].cid, "cid-" + (FINAL_FRAMES_MAX_PER_ROOM + 4));
 });
 
-test("E1：snapshotBodyWithFinalFrames——无终局原样、有终局以 finalFrames 附在正文后", () => {
+test("E1: snapshotBodyWithFinalFrames leaves body unchanged when empty and appends finalFrames when present", () => {
   const rooms = makeRooms();
   const room = rooms.get("fin-body");
   const body = `"rev":"r1","seq":3,"truncated":false,"messages":[]`;
-  assert.equal(snapshotBodyWithFinalFrames(body, room), body, "无终局时正文逐字不变");
+  assert.equal(snapshotBodyWithFinalFrames(body, room), body, "body unchanged when no final frames");
   const at = Date.now();
   recordFinalFrame(room, "cid-x", "delivered", at);
   const wrapped = snapshotBodyWithFinalFrames(body, room);
@@ -442,7 +441,7 @@ test("E1：snapshotBodyWithFinalFrames——无终局原样、有终局以 final
   assert.deepEqual(frame.messages, []);
 });
 
-test("E1：切走期间产生的终局，切回订阅时随快照 finalFrames 补发（delivered + failed 两路）", async (t) => {
+test("E1: final outcomes produced while away are replayed in snapshot finalFrames on resubscribe (delivered + failed)", async (t) => {
   const relay = await boot();
   t.after(() => relay.close());
   const local = await authedLocal(relay);
@@ -459,23 +458,23 @@ test("E1：切走期间产生的终局，切回订阅时随快照 finalFrames �
   viewer.send({ type: "auth", role: "viewer", token: "vt" });
   assert.equal((await viewer.type("auth_result")).ok, true);
 
-  // 第一次订阅：本机回空快照作答 resend —— 无终局时快照不带 finalFrames
+  // First subscribe: empty snapshot omits finalFrames
   viewer.send({ type: "subscribe", room: "e1-room" });
   await local.type("resend_snapshot");
   local.send({ type: "snapshot", room: "e1-room", messages: [] });
   const snap1 = await viewer.type("snapshot", (f) => f.room === "e1-room");
-  assert.ok(!("finalFrames" in snap1), "无终局时快照保持原形状");
+  assert.ok(!("finalFrames" in snap1), "snapshot keeps original shape when no finals exist");
 
-  // 切走：退订后本机先后落定 delivered（事件路）与 failed（独立帧路）
+  // Away: local settles delivered (event) and failed (dedicated frame)
   viewer.send({ type: "unsubscribe", room: "e1-room" });
   local.send({ type: "event", room: "e1-room", event: { type: "remote_message_delivered", cid: "e1-cid-ok", at: Date.now() } });
-  local.send({ type: "remote_message_failed", room: "e1-room", cid: "e1-cid-bad", text: "hello", error: "注入失败" });
+  local.send({ type: "remote_message_failed", room: "e1-room", cid: "e1-cid-bad", text: "hello", error: "Injection failed" });
   assert.ok(await until(() => {
     const room = relay.rooms.peek("e1-room");
     return !!(room && room.finalFrames && room.finalFrames.size === 2);
-  }), "两条终局应已记入房终局表");
+  }), "both finals recorded on room");
 
-  // 切回订阅：快照必须带上两条终局
+  // Resubscribe: snapshot must include both final entries
   viewer.send({ type: "subscribe", room: "e1-room" });
   await local.type("resend_snapshot");
   local.send({ type: "snapshot", room: "e1-room", messages: [] });

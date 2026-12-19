@@ -7,15 +7,15 @@ import { useNow } from "@/pi/hooks/useNow"
 import { inboxViewOf, openInboxEntry, type InboxViewRow } from "@/pi/model/inboxView"
 import { sidebarSessionsOf } from "@/pi/model/sidebarSource"
 import type { PiContainerProps } from "./types"
+import { t, tpl } from "../../i18n/index.ts"
 
 /**
- * 收件箱视图（设计 D §1.5）：主区整页清单，数据只来自 relay 账本（relay.inbox，
- * 只含元数据）。按 kind 三组——等你回答 / 出错了 / 已完成未读；行 = 会话标题 + 状态行
- * + 相对时间。confirm 类且可答的 waiting 条目可原地答（不需要 options 的只有它：
- * 账本按设计不存 options/message，select/input/editor 点行进房后在对话卡上答）；
- * done/error 行可清除（waiting 不给清除钮——relay 账本层也会拒，防假清零）。
- * 分组、标题、状态行、可答 / 可清除与点行进房都在 inboxView（与手机待答页同一份），这里只管版式。
- * 版式：顶部 44 标题条（与会话顶栏同高）+ 居中 720 列；行 = 打开按钮 + 并列的动作按钮（不嵌套可交互元素）。
+ * Inbox view (design D §1.5): full-page list in main pane backed solely by the relay ledger (relay.inbox, metadata only).
+ * Grouped into 3 sections by kind -- waiting / error / done; each row = session title + status line + relative time.
+ * Answerable confirm waiting entries can be answered inline (the only kind needing no options: the ledger intentionally omits options/message,
+ * so select/input/editor open the room to answer on the dialog card); done/error rows are dismissible (waiting has no dismiss button, also rejected by the ledger).
+ * Grouping, titles, status lines, answerable/dismissible logic, and navigation live in inboxView (shared with the phone pending page).
+ * Layout: 44px top header (matches conversation top bar) + centered 720px column; row = open button + sibling action buttons (no nested interactives).
  */
 const ICONS: Record<InboxEntry["kind"], ReactNode> = {
   waiting: <CircleQuestionMark aria-hidden size={16} strokeWidth={1.75} className="text-(--cw-pi-attention)" />,
@@ -50,7 +50,7 @@ export function InboxContainer(props: PiContainerProps) {
   return (
     <div data-pi-inbox="" className="flex h-full min-h-0 flex-col">
       <header className="flex h-(--cw-pi-topbar-h) shrink-0 items-center gap-2 px-5">
-        <h1 className="m-0 text-(length:--cw-text-md) leading-(--cw-leading-tight) font-semibold text-(--cw-text)">待答</h1>
+        <h1 className="m-0 text-(length:--cw-text-md) leading-(--cw-leading-tight) font-semibold text-(--cw-text)">{t("Pending")}</h1>
         {entries.length > 0 ? (
           <span className="text-(length:--cw-text-sm) leading-(--cw-leading-tight) text-(--cw-pi-text-secondary) tabular-nums">{entries.length}</span>
         ) : null}
@@ -60,8 +60,8 @@ export function InboxContainer(props: PiContainerProps) {
           <div className="flex min-h-full items-center justify-center pb-[12vh]">
             <PiCenteredState
               icon={<Inbox aria-hidden size={28} strokeWidth={1.5} className="text-(--cw-text-4)" />}
-              title="没有等你处理的事"
-              body="会话里有提问、出错或完成未读时，会汇总到这里。"
+              title={t("Nothing waiting for you")}
+              body={t("Questions, errors, and unread completions in sessions are collected here.")}
             />
           </div>
         ) : (
@@ -108,7 +108,7 @@ export function InboxContainer(props: PiContainerProps) {
                             </span>
                           ) : null}
                           {row.dismissible ? (
-                            <GhostIconButton label={`清除：${row.title}`} title="清除" icon={<X />} onClick={() => relay.dismissInbox(row.key)} />
+                            <GhostIconButton label={tpl`Clear: ${row.title}`} title={t("Clear")} icon={<X />} onClick={() => relay.dismissInbox(row.key)} />
                           ) : null}
                         </li>
                       )

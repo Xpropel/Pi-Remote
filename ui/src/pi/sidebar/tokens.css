@@ -1,14 +1,14 @@
 /**
- * P11 统一侧栏 token，Cursor 风格浅 / 深两套（数值唯一来源：桌面册 §9/§10/§11；实现变量前缀 --sb-*）。
+ * P11 unified sidebar tokens, Cursor light / dark themes (single value source: desktop spec §9/§10/§11; prefix --sb-*).
  *
- * 作用域：组件根 `[data-pi-sidebar]` + `[data-pi-sidebar-style="cursor"]`
- *         + 主题（宿主 PiRoot 的 `data-pi-theme="dark|light"` 祖先，或组件根自带同名属性）。
- * 铁规：本文件自包含——不引用 `--cw-*` / 变体私有变量 / 全局元素选择器；
- *       宿主只传 style/theme，不写 token 值。
- * 每个色位在浅 / 深两套都定义（验证线按 32 色位逐值 diff）。
+ * Scope: component root `[data-pi-sidebar]` + `[data-pi-sidebar-style="cursor"]`
+ *        + theme (`data-pi-theme="dark|light"` on PiRoot ancestor or component root itself).
+ * Rule: self-contained - does not reference `--cw-*`, variant-private vars, or global element selectors;
+ *       hosts pass only style/theme without overriding token values.
+ * Every color slot is defined in both light and dark themes (verified slot-by-slot across 32 slots).
  */
 
-/* ---------------- 几何（浅 / 深共用；与 types.ts PI_SIDEBAR_METRICS 同值） ---------------- */
+/* ---------------- Geometry (shared light / dark; matches PI_SIDEBAR_METRICS in types.ts) ---------------- */
 [data-pi-sidebar] {
   --sb-width-default: 272px;
   --sb-width-min: 220px;
@@ -41,9 +41,9 @@
   --sb-font-workspace: var(--sb-font-sans);
 }
 
-/* ---------------- 颜色（浅 / 深） ---------------- */
+/* ---------------- Colors (light / dark) ---------------- */
 
-/* Cursor 深（与桌面 kit 深色同一组灰：侧栏 #1c1c1e、行悬停 #29292c、行选中 #2e2e31） */
+/* Cursor dark (matches desktop kit dark grays: sidebar #1c1c1e, hover #29292c, selected #2e2e31) */
 [data-pi-sidebar][data-pi-sidebar-style="cursor"][data-pi-theme="dark"],
 [data-pi-theme="dark"] [data-pi-sidebar][data-pi-sidebar-style="cursor"] {
   --sb-bg: #1c1c1e;
@@ -74,7 +74,7 @@
   --sb-shadow-popover: 0 0 0 0.5px rgba(255, 255, 255, 0.1), 0 6px 18px rgba(0, 0, 0, 0.48);
 }
 
-/* Cursor 浅（实测 Cursor 3 浅色：侧栏 #EEEEEE、行悬停 #E8E8E8、行选中 #E2E2E2） */
+/* Cursor light (measured Cursor 3 light: sidebar #EEEEEE, hover #E8E8E8, selected #E2E2E2) */
 [data-pi-sidebar][data-pi-sidebar-style="cursor"][data-pi-theme="light"],
 [data-pi-theme="light"] [data-pi-sidebar][data-pi-sidebar-style="cursor"] {
   --sb-bg: #eeeeee;
@@ -105,7 +105,7 @@
   --sb-shadow-popover: 0 0 0 0.5px rgba(0, 0, 0, 0.12), 0 6px 18px rgba(0, 0, 0, 0.12);
 }
 
-/* 基础外观（组件可直接使用的 defaults；浅 / 深两套覆盖色值） */
+/* Base appearance (defaults usable directly by components; overridden by light / dark) */
 [data-pi-sidebar] {
   background: var(--sb-bg);
   color: var(--sb-t3);
@@ -115,7 +115,7 @@
   font-family: var(--sb-font-sans);
 }
 
-/* 移动端共享几何（--sb-* 复用 + --sb-mob-*；实现 P11-MOB） */
+/* Shared mobile geometry (--sb-* reuse + --sb-mob-*; implements P11-MOB) */
 [data-pi-mobile] {
   --sb-mob-topbar-h: 54px;
   --sb-mob-devicebar-h: 48px;

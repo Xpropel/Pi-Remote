@@ -1,10 +1,11 @@
 /**
- * 定时/心跳排期的 UI 侧形状与纯函数（设计 D §3.7）：排期表归 relay，本文件只做
- * 入站清洗（room_list 条目内的 schedules / schedule_update 帧）、状态行文案，
- * 以及排队条目 cid 的来源标注解析。创建/取消命令在 useRelay 里走 sendQuery。
+ * UI-side shapes and pure functions for scheduled/heartbeat runs (design D §3.7): relay owns the schedule table; this file handles
+ * inbound sanitization (schedules inside room_list entries / schedule_update frames), status-line copy,
+ * and source-label parsing for queued entry cids. Create/cancel commands call sendQuery in useRelay.
  */
 
 import { localizeServerMessage } from "../i18n/serverMessages.ts"
+import { translate as __piT, tpl } from "../i18n/index.ts"
 
 export type ScheduleSegment = "steer" | "follow_up"
 export type ScheduleKind = "once" | "every"
@@ -27,11 +28,11 @@ export type ScheduleEntry = {
   hasText?: boolean
   segment: ScheduleSegment
   kind: ScheduleKind
-  /** once 的目标时刻 */
+  /** Target timestamp for once */
   at?: number
-  /** every 的间隔（≥60 秒） */
+  /** Interval for every (>=60s) */
   intervalMs?: number
-  /** 下一拍时刻（relay 维护） */
+  /** Next fire timestamp (maintained by relay) */
   nextAt: number
   firedCount: number
   maxFires?: number
@@ -44,7 +45,7 @@ export type ScheduleEntry = {
   lastError?: string
 }
 
-/** schedule_create 的入参（roomId 由 useRelay 按当前房补）。 */
+/** Params for schedule_create (roomId filled with current room by useRelay). */
 export type ScheduleCreateInput = {
   text: string
   segment: ScheduleSegment
@@ -133,7 +134,7 @@ export function parseScheduleTextData(raw: unknown): { id: string; text: string 
   return { id: r.id, text: r.text }
 }
 
-/** 一份排期清单清洗（schedule_update 帧 / room_list 条目 / ack 回包共用）。 */
+/** Sanitize one schedule list (shared by schedule_update frame / room_list entry / ack reply). */
 export function parseScheduleEntries(raw: unknown): ScheduleEntry[] {
   if (!Array.isArray(raw)) return []
   const out: ScheduleEntry[] = []
@@ -145,8 +146,8 @@ export function parseScheduleEntries(raw: unknown): ScheduleEntry[] {
 }
 
 /**
- * 从 room_list 原始条目组装「房间 → 排期清单」快照。seen=false 表示这批条目没有任何
- * 一房带 schedules 字段（旧 relay）：调用方不要动本地副本。
+ * Build "room -> schedule list" snapshot from raw room_list entries. seen=false means none of the entries
+ * carried a schedules field (older relay): caller should leave local copy untouched.
  */
 export function scheduleMapOfRooms(rawRooms: unknown): { map: Record<string, ScheduleEntry[]>; seen: boolean } {
   const map: Record<string, ScheduleEntry[]> = {}
@@ -162,7 +163,7 @@ export function scheduleMapOfRooms(rawRooms: unknown): { map: Record<string, Sch
   return { map, seen }
 }
 
-/** 定时投递的 cid 解析：sch_<id>_<拍号>；不是定时来源返回 null。 */
+/** Parse cid of a scheduled delivery: sch_<id>_<fireNo>; returns null if not from a schedule. */
 export function parseScheduleCid(cid: unknown): { scheduleId: string; fireNo: number } | null {
   if (typeof cid !== "string") return null
   const m = CID_RE.exec(cid)
@@ -172,13 +173,13 @@ export function parseScheduleCid(cid: unknown): { scheduleId: string; fireNo: nu
   return { scheduleId: m[1], fireNo }
 }
 
-/** 排队卡上的来源标注（§3.7：scheduleId/fireNo 搭 cid 下行，卡片据此标注）。 */
+/** Source label on queued card (§3.7: scheduleId/fireNo ride down on cid; card annotates accordingly). */
 export function scheduleSourceLabel(cid: unknown): string | null {
   const parsed = parseScheduleCid(cid)
-  return parsed ? `来自定时 · 第 ${parsed.fireNo} 次` : null
+  return parsed ? tpl`Scheduled · run ${parsed.fireNo}` : null
 }
 
-/* ---------------- 状态行文案（§3.7 定版式样） ---------------- */
+/* ---------------- Status line copy (§3.7 final format) ---------------- */
 
 function pad2(n: number): string {
   return String(n).padStart(2, "0")
@@ -195,53 +196,53 @@ function startOfDay(t: number): number {
   return d.getTime()
 }
 
-/** 今天/明天带日期的时刻：今天 21:30 / 明天 09:00 / 10月30日 09:00 / 2027年1月2日 09:00。 */
+/** Today/tomorrow timestamp with date: Today 21:30 / Tomorrow 09:00 / Oct 30 09:00 / Jan 2, 2027 09:00. */
 export function formatDayTime(at: number, now: number): string {
   const day = startOfDay(at)
   const today = startOfDay(now)
   const clock = formatClock(at)
-  if (day === today) return `今天 ${clock}`
-  if (day === today + 24 * 60 * 60 * 1000) return `明天 ${clock}`
+  if (day === today) return tpl`Today ${clock}`
+  if (day === today + 24 * 60 * 60 * 1000) return tpl`Tomorrow ${clock}`
   const d = new Date(at)
-  const md = `${d.getMonth() + 1}月${d.getDate()}日`
-  return d.getFullYear() === new Date(now).getFullYear() ? `${md} ${clock}` : `${d.getFullYear()}年${md} ${clock}`
+  const md = tpl`${d.getMonth() + 1}/${d.getDate()}`
+  return d.getFullYear() === new Date(now).getFullYear() ? tpl`${md} ${clock}` : tpl`${d.getFullYear()} ${md} ${clock}`
 }
 
 export function formatInterval(intervalMs: number): string {
   const minutes = Math.round(intervalMs / 60000)
-  if (minutes >= 60 && minutes % 60 === 0) return `每 ${minutes / 60} 小时`
-  return `每 ${minutes} 分钟`
+  if (minutes >= 60 && minutes % 60 === 0) return tpl`Every ${minutes / 60} hours`
+  return tpl`Every ${minutes} minutes`
 }
 
 const SEGMENT_TEXT: Record<ScheduleSegment, string> = {
-  steer: "插入当前回合",
-  follow_up: "回合结束后发送",
+  steer: __piT("Insert into current turn"),
+  follow_up: __piT("Send after the turn ends"),
 }
 
 const RETIRE_TEXT: Record<ScheduleRetireReason, string> = {
-  canceled: "已取消",
-  session_ended: "已结束 · 会话已结束",
-  expired: "已到期",
-  max_fires: "已完成",
-  missed: "已作废 · 错过投递窗口",
-  delivery_failed: "投递失败",
+  canceled: __piT("Canceled"),
+  session_ended: __piT("Ended · session ended"),
+  expired: __piT("Expired"),
+  max_fires: __piT("Completed"),
+  missed: __piT("Invalidated · delivery window missed"),
+  delivery_failed: __piT("Delivery failed"),
 }
 
-/** 排期卡的状态行：armed 报节律与下次时刻，终态报结局（§3.7 一行式样）。 */
+/** Schedule card status line: armed reports cadence and next fire time; terminal states report outcome (§3.7 one-line format). */
 export function scheduleStatusLine(entry: ScheduleEntry, now: number): string {
   if (entry.state === "failed") {
-    return entry.lastError ? `投递失败 · ${localizeServerMessage(entry.lastError)}` : RETIRE_TEXT.delivery_failed
+    return entry.lastError ? tpl`Delivery failed · ${localizeServerMessage(entry.lastError)}` : RETIRE_TEXT.delivery_failed
   }
   if (entry.state === "retired") {
-    const base = entry.retireReason ? RETIRE_TEXT[entry.retireReason] : "已结束"
-    if (entry.retireReason === "max_fires" && entry.kind === "every") return `已达触发上限 · 共 ${entry.firedCount} 次`
+    const base = entry.retireReason ? RETIRE_TEXT[entry.retireReason] : __piT("Ended")
+    if (entry.retireReason === "max_fires" && entry.kind === "every") return tpl`Trigger limit reached · ${entry.firedCount} times total`
     return base
   }
   if (entry.kind === "once") {
-    return `⏰ ${formatDayTime(entry.at ?? entry.nextAt, now)} · 一次 · ${SEGMENT_TEXT[entry.segment]}`
+    return tpl`⏰ ${formatDayTime(entry.at ?? entry.nextAt, now)} · once · ${SEGMENT_TEXT[entry.segment]}`
   }
   const parts = [`🔁 ${formatInterval(entry.intervalMs ?? 0)}`]
-  parts.push(entry.firedCount > 0 ? `已触发 ${entry.firedCount} 次` : "未触发")
-  parts.push(`下次 ${formatDayTime(entry.nextAt, now)}`)
+  parts.push(entry.firedCount > 0 ? tpl`Triggered ${entry.firedCount} times` : __piT("Not triggered"))
+  parts.push(tpl`Next ${formatDayTime(entry.nextAt, now)}`)
   return parts.join(" · ")
 }

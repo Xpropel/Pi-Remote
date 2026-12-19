@@ -1,9 +1,9 @@
 /*
- * b 线的可交互件（#/play，R2/p4-lanes.md §4）：对话流、右 pane、b 区的 sheet 与全屏浮层（灯箱）。归 b 线。PlayApp.tsx 只认
- * PlayTranscript / PlayPane / PlayBSheets / PlayBOverlays 四个槽位；另外导出两个给 c 线的 PlayDock 用（R2/lane-requests/p4-b.md）：
- *   - PlayStickTray：tray 右端"回到底部"钮要的 scrollDown / newCount / onScrollDown（吸底状态由对话流报上来）；
- *   - PlayApproval：approval-waiting 起始状态的审批卡（时钟真走，测读屏播报）。
- * 对话流和 dock、灯箱分在不同的槽位里，所以吸底状态和"灯箱开着哪张图"放在本文件的模块级小 store 里（一页只有一个 PlayApp）。
+ * Track b interactive widgets (#/play, R2/p4-lanes.md §4): transcript, right pane, section B sheets and full-screen overlays (lightbox). Owned by track b.
+ * PlayApp.tsx only imports the four slots PlayTranscript / PlayPane / PlayBSheets / PlayBOverlays; two more helpers are exported for track c's PlayDock (R2/lane-requests/p4-b.md):
+ *   - PlayStickTray: scrollDown / newCount / onScrollDown for the "scroll to bottom" button at the right end of tray (stick state reported by transcript);
+ *   - PlayApproval: approval card for the approval-waiting preset (live ticking clock for testing screen-reader announcements).
+ * Because transcript, dock, and lightbox live in separate slots, stick state and the active lightbox image live in tiny module-level stores here (one PlayApp per page).
  */
 import { useCallback, useEffect, useMemo, useState, useSyncExternalStore, type ReactNode } from "react"
 import { PiApprovalCard } from "@/components/pi/conversation/PiApprovalCard"
@@ -36,7 +36,7 @@ import { stressItems } from "../screens/_stress/stressData"
 import { B_LIGHTBOX, B_SHEET_TASKS } from "./presets-b"
 import type { PlaySlotProps } from "./state"
 
-/* ======================= 模块级小 store（槽位之间共享） ======================= */
+/* ======================= Module-level stores (shared across slots) ======================= */
 
 function createStore<T>(initial: T) {
   let value = initial
@@ -63,15 +63,15 @@ const setStick = (s: PiStickChange) => {
   const cur = stickStore.get()
   if (cur.atBottom !== s.atBottom || cur.newCount !== s.newCount) stickStore.set(s)
 }
-/** 对话流的 ref（scrollToBottom） */
+/** Transcript ref (scrollToBottom) */
 const transcriptRef: { current: PiTranscriptHandle | null } = { current: null }
 
 type LightboxState = { images: readonly PiLightboxImage[]; index: number; opener: HTMLElement | null } | null
 const lightboxStore = createStore<LightboxState>(null)
 
-/* ======================= 对话流 ======================= */
+/* ======================= Transcript ======================= */
 
-/** lightbox 起始状态：用户卡里三张图（竖 / 横 / 竖，和开发屏 b/_lightbox 同一组） */
+/** lightbox preset: three images on the user card (portrait / landscape / portrait, same set as dev screen b/_lightbox) */
 const LIGHTBOX_IMAGES: PiLightboxImage[] = [
   { data: "", mimeType: "image/png", bytes: 182_400, aspect: 390 / 844, width: 1170, height: 2532 },
   { data: "", mimeType: "image/png", bytes: 412_800, aspect: 16 / 10, width: 2880, height: 1800 },
@@ -79,7 +79,7 @@ const LIGHTBOX_IMAGES: PiLightboxImage[] = [
 ]
 const CONVO_LIGHTBOX: PiItem[] = CONVO_DONE.map((it, i) => (i === 0 && it.kind === "user" ? { ...it, images: LIGHTBOX_IMAGES } : it))
 
-/** stream-grow：每 0.6 秒追加一条，最多 40 条 */
+/** stream-grow: appends one item every 0.6s, up to 40 items */
 const GROW_EVERY_MS = 600
 const GROW_MAX = 40
 function grownItem(n: number): PiItem {
@@ -88,7 +88,7 @@ function grownItem(n: number): PiItem {
     key: `grow-${n}`,
     startedAt: NOW + n * 600,
     timestamp: NOW + n * 600,
-    blocks: [{ kind: "text", text: `第 ${n} 段`, prose: [{ p: [`（模拟流式输出）第 ${n} 段：横屏键盘弹出后 composer 贴住键盘上沿，`, { code: "vv.height" }, " 与 offsetTop 都按最新值算。"] }] }],
+    blocks: [{ kind: "text", text: `Chunk ${n}`, prose: [{ p: [`(Simulated streaming output) Chunk ${n}: after the landscape keyboard opens, the composer stays anchored above the keyboard; both `, { code: "vv.height" }, " and offsetTop use the latest values."] }] }],
   }
 }
 
@@ -114,15 +114,15 @@ function usePlayItems(ui: PlaySlotProps["ui"]): PiItem[] {
       case "stream-grow":
         return [...CONVO_STREAMING, ...Array.from({ length: grown }, (_, i) => grownItem(i + 1))]
       default:
-        // 起步版：回合在跑 = conversation-streaming 的流；停止后换成已完成的那一版（不模拟中断后的流）
+        // Starter behavior: running = conversation-streaming transcript; stopped switches to the completed version (does not simulate mid-stream abort)
         return ui.running ? CONVO_STREAMING : CONVO_DONE
     }
   }, [ui.screen, ui.running, grown])
 }
 
 /**
- * 主区对话流（可交互态）：吸底、上滑松开（状态报给 stickStore，c 线的 tray 据此出"回到底部"钮）、300 条渲染窗、
- * 切会话（ui.roomId）淡入、点图开灯箱（桌面 = 弹窗槽 b:lightbox，手机 = sheet 槽 b:lightbox）。
+ * Main conversation stream (interactive mode): auto-stick to bottom, detach on scroll up (reported to stickStore so track c's tray shows "Scroll to bottom"),
+ * 300-item render window, fade-in on session switch (ui.roomId), click image to open lightbox (desktop = dialog slot b:lightbox, phone = sheet slot b:lightbox).
  */
 export function PlayTranscript({ ui, act, variant }: PlaySlotProps) {
   const items = usePlayItems(ui)
@@ -136,7 +136,7 @@ export function PlayTranscript({ ui, act, variant }: PlaySlotProps) {
     },
     [act, variant],
   )
-  // 卸掉时（换页、关会话）复位，免得 tray 留着上一页的"回到底部"
+  // Reset on unmount (route change / session close) so the tray doesn't keep the previous page's "Scroll to bottom" state
   useEffect(() => () => setStick(STICK_AT_BOTTOM), [])
   return (
     <PiTranscript
@@ -154,17 +154,17 @@ export function PlayTranscript({ ui, act, variant }: PlaySlotProps) {
   )
 }
 
-/** 给 c 线 PlayDock 的 tray 用：`<PiComposerDock {...usePlayStickTray()} …>`（scrollDown / newCount / onScrollDown） */
+/** For track c PlayDock's tray: `<PiComposerDock {...usePlayStickTray()} …>` (scrollDown / newCount / onScrollDown) */
 export function PlayStickTray({ children }: { children: (tray: { scrollDown: boolean; newCount: number; onScrollDown: () => void }) => ReactNode }) {
   const s = useSyncExternalStore(stickStore.subscribe, stickStore.get, stickStore.get)
   return <>{children({ scrollDown: !s.atBottom, newCount: s.newCount, onScrollDown: () => transcriptRef.current?.scrollToBottom() })}</>
 }
 
-/* ======================= 右 pane ======================= */
+/* ======================= Right pane ======================= */
 
 /**
- * 桌面右 pane（⌘. 开关）：页签切换改动 / 终端 / 文件，× 关掉（§1.8：一次只开一个视图）。
- * 文件页签：还没打开过文件时写"文件"（同画廊的 changes-pane / terminal-pane），进过文件视图后写文件名（同 file-pane）。
+ * Desktop right pane (⌘. toggle): switches between Changes / Terminal / File tabs, × closes (§1.8: one view open at a time).
+ * File tab: reads "File" before any file is opened (matching gallery changes-pane / terminal-pane), then shows the filename (matching file-pane).
  */
 export function PlayPane({ ui, act }: PlaySlotProps) {
   const [fileOpened, setFileOpened] = useState(false)
@@ -192,7 +192,7 @@ export function PlayPane({ ui, act }: PlaySlotProps) {
   )
 }
 
-/* ======================= 灯箱、sheet、审批卡 ======================= */
+/* ======================= Lightbox, sheet, approval card ======================= */
 
 function PlayLightbox({ variant, close }: { variant: "desktop" | "phone"; close: () => void }) {
   const lb = useSyncExternalStore(lightboxStore.subscribe, lightboxStore.get, lightboxStore.get)
@@ -203,7 +203,7 @@ function PlayLightbox({ variant, close }: { variant: "desktop" | "phone"; close:
       index={lb.index}
       variant={variant}
       onIndexChange={(index) => lightboxStore.set({ ...lb, index })}
-      // 关闭后焦点回被点开的那张图（design §4.7 焦点表）
+      // Return focus to the clicked image on close (design §4.7 focus table)
       returnFocus={lb.opener}
       onOpenChange={(open) => {
         if (!open) {
@@ -215,15 +215,15 @@ function PlayLightbox({ variant, close }: { variant: "desktop" | "phone"; close:
   )
 }
 
-/** b 区的手机 sheet：任务面板（半高，design F02 / task-panel）、灯箱（盖住整页） */
+/** Section B phone sheets: task panel (half-height, design F02 / task-panel), lightbox (full page) */
 export function PlayBSheets({ ui, act }: PlaySlotProps) {
   if (ui.sheet === B_LIGHTBOX) return <PlayLightbox variant="phone" close={act.closeSheet} />
   if (ui.sheet !== B_SHEET_TASKS) return null
   const { done, total } = taskProgress(TASKS)
   return (
     <PiSheet
-      title="任务"
-      subtitle={`${done}/${total} 完成`}
+      title="Tasks"
+      subtitle={`${done}/${total} done`}
       size="half"
       onOpenChange={(open) => {
         if (!open) act.closeSheet()
@@ -234,13 +234,13 @@ export function PlayBSheets({ ui, act }: PlaySlotProps) {
   )
 }
 
-/** b 区的桌面全屏浮层：灯箱（PiDesktopShell 的 overlay 槽） */
+/** Section B desktop full-screen overlay: lightbox (PiDesktopShell overlay slot) */
 export function PlayBOverlays({ ui, act }: PlaySlotProps) {
   if (ui.dialog !== B_LIGHTBOX) return null
   return <PlayLightbox variant="desktop" close={act.closeDialog} />
 }
 
-/** approval-waiting 的审批卡：剩余时间按真实时钟走（开场剩 1:22，和画廊屏一样）。c 线 PlayDock 在这个起始状态传给 dock 的 approval */
+/** Approval card for approval-waiting: remaining time ticks on real clock (starts at 1:22 remaining, matching gallery). Passed to dock's approval slot by track c PlayDock */
 export function PlayApproval({ ui, variant }: PlaySlotProps) {
   const [start] = useState(() => Date.now())
   const [tick, setTick] = useState(start)

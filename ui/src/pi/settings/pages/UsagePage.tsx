@@ -1,11 +1,11 @@
 /**
- * 设置 › 使用活动（设计册 §12 / 源码 settings-set-usage.html）。
+ * Settings > Usage activity (design spec §12 / source settings-set-usage.html).
  *
- * 数据：直接复用 ui/src/pi/usage 的真实链路（useUsageActivity → relay.getUsage → usage.activity.v1），
- * 不在页面里造数；空态 / 旧 relay / 设备离线 / 超时都按 hook 的 reason 诚实呈现。
- * 口径：Token 按 API 处理量计、分天按设备本地时区、同一份会话记录只算一遍；**不显示费用**。
- * 布局：本页在 SETTINGS_PAGE_META.usage.wide = true，外壳给 880 内容列（其余页 692）。
- * 颜色：数据色全走 --st-accent；陶土高亮两点（今天格描边、单日峰值）固定陶土色。
+ * Data: reuses the live ui/src/pi/usage pipeline (useUsageActivity -> relay.getUsage -> usage.activity.v1),
+ * never fabricating numbers; empty / legacy relay / offline / timeout reflect hook.reason honestly.
+ * Definitions: tokens count API processing volume, bucketed by device local date, deduplicated per session record; **no cost shown**.
+ * Layout: SETTINGS_PAGE_META.usage.wide = true gives an 880px column (other pages use 692px).
+ * Color: data accents use --st-accent; today border and daily peak highlights use terracotta.
  */
 import { useState, type CSSProperties, type ReactNode } from "react"
 import {
@@ -31,36 +31,37 @@ import { useSettings } from "../SettingsContext"
 import type { SettingsUsageMetric, SettingsUsageRange } from "../types"
 import { SettingsHoverTitle, SettingsSegmented } from "../ui"
 import "./usage.css"
+import { t, tpl } from "../../../i18n/index.ts"
 
-const HEAT_LABEL: Record<SettingsUsageMetric, string> = { tokens: "Token 活动", messages: "消息活动", sessions: "会话活动" }
-const METRIC_UNIT: Record<SettingsUsageMetric, string> = { tokens: "Token", messages: "条消息", sessions: "次会话" }
-const WEEKDAY_LABEL = ["周日", "周一", "周二", "周三", "周四", "周五", "周六"]
+const HEAT_LABEL: Record<SettingsUsageMetric, string> = { tokens: t("Token activity"), messages: t("Message activity"), sessions: t("Session activity") }
+const METRIC_UNIT: Record<SettingsUsageMetric, string> = { tokens: "Token", messages: t("messages"), sessions: t("sessions") }
+const WEEKDAY_LABEL = [t("Sunday"), t("Monday"), t("Tuesday"), t("Wednesday"), t("Thursday"), t("Friday"), t("Saturday")]
 
 const METRIC_OPTIONS = [
-  { value: "messages", label: "消息数" },
+  { value: "messages", label: t("Message count") },
   { value: "tokens", label: "Token" },
-  { value: "sessions", label: "会话数" },
+  { value: "sessions", label: t("Session count") },
 ] as const satisfies readonly { value: SettingsUsageMetric; label: string }[]
 
 const VIEW_OPTIONS = [
-  { value: "daily", label: "每天" },
-  { value: "weekly", label: "每周" },
-  { value: "cumulative", label: "累计总量" },
+  { value: "daily", label: t("Daily") },
+  { value: "weekly", label: t("Weekly") },
+  { value: "cumulative", label: t("Total") },
 ] as const satisfies readonly { value: SettingsUsageRange; label: string }[]
 
 const REASON_COPY: Record<string, { title: string; body: string }> = {
   unsupported: {
-    title: "使用活动数据不可用",
-    body: "当前 pi 扩展 / relay 版本不支持使用活动数据（usage.activity.v1），升级后即可查看。",
+    title: t("Usage activity data unavailable"),
+    body: t("The current pi extension / relay version does not support usage activity (usage.activity.v1). Upgrade to view it."),
   },
-  no_data: { title: "还没有使用活动", body: "开始和 pi 对话后，这里会出现你的使用活动。" },
+  no_data: { title: t("No usage activity yet"), body: t("Your usage activity will appear here once you start chatting with pi.") },
   device_offline: {
-    title: "设备离线，暂无可展示数据",
-    body: "设备当前不在线，且没有可用缓存；连接恢复后会自动更新。",
+    title: t("Device offline; no data to display"),
+    body: t("The device is currently offline, and no cached data is available. It will update automatically when the connection is restored."),
   },
-  timeout: { title: "读取超时", body: "读取本机使用数据超时，可稍后重试。" },
-  stale: { title: "数据可能不是最新", body: "展示的是 relay 缓存数据，设备恢复连接后会自动更新。" },
-  invalid: { title: "使用活动数据读取失败", body: "设备上报的聚合数据没有通过校验，已拒绝展示；可重试或等设备重新生成快照。" },
+  timeout: { title: t("Read timed out"), body: t("Timed out reading local usage data. Please try again later.") },
+  stale: { title: t("Data may not be up to date"), body: t("Showing relay cached data. It will update automatically when the device reconnects.") },
+  invalid: { title: t("Failed to read usage activity data"), body: t("The aggregated data reported by the device failed validation and has been rejected; retry or wait for the device to generate a new snapshot.") },
 }
 
 function metricValueOf(day: UsageDay, metric: SettingsUsageMetric): number {
@@ -77,7 +78,7 @@ function formatDayHuman(dayKey: string): string {
 
 function formatDayDate(dayKey: string): string {
   const [, month, day] = dayKey.split("-").map(Number)
-  return `${month}月${day}日`
+  return tpl`${month}/${day}`
 }
 
 function formatDayWeekday(dayKey: string): string {
@@ -105,12 +106,12 @@ export function UsagePage() {
   const deviceId = relay.selectedDeviceId ?? relay.selectedDevice?.id ?? undefined
   const usage = useUsageActivity(relay, { deviceId })
   const snapshot: UsageSnapshotV1 | null = usage.snapshot
-  // 离线或 relay 回缓存时，指标 / 查看方式仍可切但会让人以为数据是实时的；明确标缓存态并锁定分段。
+  // When device is offline or showing relay cache, lock metric/view toggles so cached data isn't mistaken for live.
   const deviceOffline = settingsDeviceOfflineOf(relay)
   const offlineCache = deviceOffline || usage.stale || usage.reason === "device_offline"
   const offlineText = deviceOffline
-    ? "设备离线，显示上次缓存的数据（可能不是最新）；统计指标 / 查看方式已锁定，连接恢复后自动更新。"
-    : "数据可能不是最新（relay 缓存）；统计指标 / 查看方式已锁定，设备恢复连接后自动更新。"
+    ? t("Device offline; showing the last cached data (may not be up to date). Metrics / view options are locked and will update automatically when the connection is restored.")
+    : t("Data may not be up to date (relay cache); metrics / view options are locked and will update automatically when the device reconnects.")
   const [tip, setTip] = useState<{ date: string; day: UsageDay | null; x: number; y: number } | null>(null)
 
   const showTip = (date: string, day: UsageDay | null, element: HTMLElement) => {
@@ -122,16 +123,14 @@ export function UsagePage() {
     <header className="settings-usage-head">
       <div>
         <h1 className="settings-page-title">
-          <SettingsHoverTitle tooltip="由运行 pi 的设备在本地按自然日统计（Token 按 API 处理量计），经中转仅同步每日聚合计数；分天按设备本地时区，中转侧的镜像副本不重复计。">
-            使用活动
-          </SettingsHoverTitle>
+          <SettingsHoverTitle tooltip={t("Counted locally by the device running pi per calendar day (tokens are counted by API processing volume); only daily aggregate counts are synced via the relay. Days are based on the device's local time zone, and mirrored copies on the relay are not counted again.")}>{t("Usage activity")}</SettingsHoverTitle>
         </h1>
       </div>
       <div className="settings-usage-controls">
         <div className="settings-usage-control">
-          <span className="settings-usage-control-label">统计指标</span>
+          <span className="settings-usage-control-label">{t("Metric")}</span>
           <SettingsSegmented
-            label="统计指标"
+            label={t("Metric")}
             value={metric}
             options={METRIC_OPTIONS}
             disabled={offlineCache}
@@ -139,9 +138,9 @@ export function UsagePage() {
           />
         </div>
         <div className="settings-usage-control">
-          <span className="settings-usage-control-label">查看方式</span>
+          <span className="settings-usage-control-label">{t("View")}</span>
           <SettingsSegmented
-            label="查看方式"
+            label={t("View")}
             value={view}
             options={VIEW_OPTIONS}
             disabled={offlineCache}
@@ -153,7 +152,7 @@ export function UsagePage() {
   )
 
   if (!snapshot) {
-    // 第一次渲染时 hook 还没跑 effect（loading=false、reason=null），按读取中处理，避免闪一下空态。
+    // On first render before the hook effect runs (loading=false, reason=null), treat as loading to avoid flashing empty state.
     const loading = usage.loading || usage.reason == null
     const reason = usage.reason ?? "no_data"
     const copy = REASON_COPY[reason] ?? REASON_COPY.no_data
@@ -167,17 +166,15 @@ export function UsagePage() {
           </p>
         ) : null}
         <section className="settings-usage-card settings-usage-state" aria-live="polite">
-          <h2 className="settings-usage-state-title">{loading ? "正在读取本机使用数据…" : copy.title}</h2>
+          <h2 className="settings-usage-state-title">{loading ? t("Reading local usage data…") : copy.title}</h2>
           <p className="settings-usage-state-body">
-            {loading ? "正在从设备读取聚合后的使用活动，不会显示演示数据。" : copy.body}
+            {loading ? t("Reading aggregated usage activity from the device; demo data will not be shown.") : copy.body}
           </p>
           {!loading && error && (reason === "invalid" || reason === "timeout") ? (
             <p className="settings-usage-state-error">{error}</p>
           ) : null}
           {!loading && (reason === "timeout" || reason === "invalid") ? (
-            <button type="button" className="settings-usage-retry" onClick={usage.refresh}>
-              重试
-            </button>
+            <button type="button" className="settings-usage-retry" onClick={usage.refresh}>{t("Retry")}</button>
           ) : null}
         </section>
       </div>
@@ -188,7 +185,7 @@ export function UsagePage() {
   const empty = days.length === 0
   const todayKey = usageTodayDayKey(snapshot)
   const quotaSummary = monthlyQuotaSummaryOf(snapshot, todayKey, prefs.monthlyTokenBudget)
-  // days 只含有记录的日子（稀疏）：按首个记录日算历史长短，不按条数——低频用户记录少不等于数据还在积累。
+  // days is sparse (only recorded dates): measure history span from the first recorded day, not array length.
   const short = !empty && days[0].date > addDaysToDayKey(todayKey, -29)
   const totals = snapshot.summary.totals
   const prevStart = addDaysToDayKey(todayKey, -59)
@@ -200,39 +197,35 @@ export function UsagePage() {
   )
   const tokenMain = tokenParts(totals.tokens)
   const deltaNode = (current: number, previous: number): ReactNode => {
-    if (short || empty) return "数据积累中"
+    if (short || empty) return t("Accumulating data")
     const info = usageDeltaOf(current, previous)
-    if (!info.show) return "数据积累中"
+    if (!info.show) return t("Accumulating data")
     return (
       <>
-        <span className={info.dir === "up" ? "settings-usage-up" : "settings-usage-flat"}>{info.text}</span> 较前 30 天
-      </>
+        <span className={info.dir === "up" ? "settings-usage-up" : "settings-usage-flat"}>{info.text}</span>{t(" Compared with the previous 30 days")}</>
     )
   }
   const summaryCards: { label: string; value: string; unit: string; sub: ReactNode }[] = [
-    { label: "近 30 天 Token 总量", value: tokenMain.value, unit: tokenMain.unit, sub: deltaNode(totals.tokens, prevTotals.tokens) },
-    { label: "发送消息数", value: formatCount(totals.messagesUser), unit: "条", sub: deltaNode(totals.messagesUser, prevTotals.messages) },
+    { label: t("Total Tokens in the Last 30 Days"), value: tokenMain.value, unit: tokenMain.unit, sub: deltaNode(totals.tokens, prevTotals.tokens) },
+    { label: t("Messages sent"), value: formatCount(totals.messagesUser), unit: t("items"), sub: deltaNode(totals.messagesUser, prevTotals.messages) },
     {
-      label: "活跃天数",
+      label: t("Active days"),
       value: String(totals.activeDays),
-      unit: "/ 30 天",
+      unit: t("/ 30 days"),
       sub: short || empty ? (
-        <>
-          数据积累中 · 已记录 <span className="settings-usage-flat">{days.length} 天</span>
+        <>{t("Accumulating data · recorded ")}<span className="settings-usage-flat">{days.length}{t(" days")}</span>
         </>
       ) : (
-        <>
-          占近 30 天的 <span className="settings-usage-flat">{formatPercent(totals.activeDays / 30)}</span>
+        <>{t("of the last 30 days ")}<span className="settings-usage-flat">{formatPercent(totals.activeDays / 30)}</span>
         </>
       ),
     },
     {
-      label: "最长连续使用",
+      label: t("Longest streak"),
       value: String(snapshot.summary.streaks.longest),
-      unit: "天",
+      unit: t("days"),
       sub: (
-        <>
-          当前已连续 <span className="settings-usage-flat">{snapshot.summary.streaks.current} 天</span>
+        <>{t("Current consecutive ")}<span className="settings-usage-flat">{snapshot.summary.streaks.current}{t(" days")}</span>
         </>
       ),
     },
@@ -254,11 +247,11 @@ export function UsagePage() {
     const first = week[0]?.date ?? ""
     const month = first.slice(0, 7)
     if (month !== lastMonth) {
-      // 首列常是上个月的零头：离下一个月份标签不足 3 列时让位，免得两个标签叠在一起。
+      // First column is often leftover days of the prior month: suppress its label if fewer than 3 columns from the next month label.
       const previous = monthLabels[lastLabelIndex]
       if (previous && monthLabels.length - lastLabelIndex < 3) previous.label = ""
       lastLabelIndex = monthLabels.length
-      monthLabels.push({ key: first, label: first ? `${Number(first.slice(5, 7))}月` : "" })
+      monthLabels.push({ key: first, label: first ? tpl`Month ${Number(first.slice(5, 7))}` : "" })
       lastMonth = month
     } else {
       monthLabels.push({ key: first || `w-${monthLabels.length}`, label: "" })
@@ -317,7 +310,7 @@ export function UsagePage() {
       ) : null}
       {coverage && coverageWarn ? <p className="settings-usage-coverage">{coverage}</p> : null}
 
-      <section className="settings-usage-stats" aria-label="近 30 天汇总">
+      <section className="settings-usage-stats" aria-label={t("Last 30 Days Summary")}>
         {summaryCards.map((card) => (
           <div key={card.label} className="settings-usage-card settings-usage-stat">
             <p className="settings-usage-stat-label">
@@ -333,14 +326,12 @@ export function UsagePage() {
         ))}
       </section>
 
-      <section className="settings-usage-card settings-usage-quota" aria-label="本月用量与供应商预算">
+      <section className="settings-usage-card settings-usage-quota" aria-label={t("This Month's Usage and Provider Budget")}>
         <div className="settings-usage-quota-head">
           <span className="settings-usage-quota-title">
-            <SettingsHoverTitle tooltip="本地月度 Token 提醒阈值，仅保存在当前浏览器，不限制实际模型调用。">
-              本月用量 · 供应商
-            </SettingsHoverTitle>
+            <SettingsHoverTitle tooltip={t("Local monthly token alert threshold, stored only in the current browser. It does not limit actual model calls.")}>{t("Monthly usage · provider")}</SettingsHoverTitle>
           </span>
-          <div className="settings-usage-quota-presets" role="group" aria-label="月度 Token 预算">
+          <div className="settings-usage-quota-presets" role="group" aria-label={t("Monthly token budget")}>
             {MONTHLY_BUDGET_PRESETS.map((preset) => {
               const active = prefs.monthlyTokenBudget === preset
               return (
@@ -359,8 +350,8 @@ export function UsagePage() {
         </div>
         <p className="settings-usage-quota-sub">
           {quotaSummary.budgetTokens > 0
-            ? `${quotaSummary.monthLabel}已用 ${formatTokenCount(quotaSummary.monthTokens)} / 预算 ${formatTokenCount(quotaSummary.budgetTokens)} Token（${formatPercent(quotaSummary.usageRatio ?? 0)}）`
-            : `${quotaSummary.monthLabel}累计 ${formatTokenCount(quotaSummary.monthTokens)} Token · ${quotaSummary.activeDays} 个活跃日`}
+            ? tpl`${quotaSummary.monthLabel} used ${formatTokenCount(quotaSummary.monthTokens)} / budget ${formatTokenCount(quotaSummary.budgetTokens)} Tokens (${formatPercent(quotaSummary.usageRatio ?? 0)})`
+            : tpl`${quotaSummary.monthLabel} total ${formatTokenCount(quotaSummary.monthTokens)} Tokens · ${quotaSummary.activeDays} active days`}
         </p>
         <div className="settings-usage-quota-bar" aria-hidden="true">
           <span
@@ -383,8 +374,7 @@ export function UsagePage() {
           </div>
         ) : null}
         <div className="settings-usage-quota-foot">
-          <span>
-            本月会话 {formatCount(quotaSummary.monthSessions)} · 消息 {formatCount(quotaSummary.monthMessages)}
+          <span>{t("Sessions this month ")}{formatCount(quotaSummary.monthSessions)}{t(" · messages ")}{formatCount(quotaSummary.monthMessages)}
           </span>
           <span>{quotaSummary.resetLabel}</span>
         </div>
@@ -397,8 +387,8 @@ export function UsagePage() {
         {view === "daily" ? (
           empty ? (
             <div className="settings-usage-empty">
-              <p className="settings-usage-empty-title">还没有使用活动</p>
-              <p className="settings-usage-empty-body">开始和 pi 对话后，这里会出现你的使用活动。</p>
+              <p className="settings-usage-empty-title">{t("No usage activity yet")}</p>
+              <p className="settings-usage-empty-body">{t("Your usage activity will appear here once you start chatting with pi.")}</p>
             </div>
           ) : (
             <div className="settings-usage-heat">
@@ -406,7 +396,7 @@ export function UsagePage() {
                 <div
                   className="settings-usage-heat-grid"
                   role="group"
-                  aria-label="每日使用热力图"
+                  aria-label={t("Daily Usage Heatmap")}
                   onKeyDown={(event) => {
                     if (!["ArrowUp", "ArrowDown", "ArrowLeft", "ArrowRight"].includes(event.key)) return
                     const cell = (event.target as HTMLElement).closest<HTMLElement>("[data-usage-date]")
@@ -441,8 +431,8 @@ export function UsagePage() {
                             tabIndex={isToday ? 0 : -1}
                             aria-label={
                               cell.day
-                                ? `${formatDayHuman(cell.date)}：${formatTokenCount(cell.day.tokens.total)} Token / ${formatCount(cell.day.messages.user)} 条消息 / ${formatCount(cell.day.sessions)} 次会话`
-                                : `${formatDayHuman(cell.date)}：无数据`
+                                ? tpl`${formatDayHuman(cell.date)}: ${formatTokenCount(cell.day.tokens.total)} Tokens / ${formatCount(cell.day.messages.user)} messages / ${formatCount(cell.day.sessions)} sessions`
+                                : tpl`${formatDayHuman(cell.date)}: no data`
                             }
                             onFocus={(event) => showTip(cell.date, cell.day, event.currentTarget)}
                             onBlur={() => setTip(null)}
@@ -471,8 +461,8 @@ export function UsagePage() {
         ) : view === "weekly" ? (
           empty ? (
             <div className="settings-usage-empty">
-              <p className="settings-usage-empty-title">还没有使用活动</p>
-              <p className="settings-usage-empty-body">开始和 pi 对话后，这里会出现你的每周使用活动。</p>
+              <p className="settings-usage-empty-title">{t("No usage activity yet")}</p>
+              <p className="settings-usage-empty-body">{t("Your weekly usage activity will appear here after you start chatting with pi.")}</p>
             </div>
           ) : (
             <div className="settings-usage-week">
@@ -487,26 +477,23 @@ export function UsagePage() {
                   </div>
                 ))}
               </div>
-              <p className="settings-usage-chart-note">
-                近 14 周（周一为一周起点）；峰值周 {formatDayHuman(peakWeek.start)} ~ {formatDayHuman(peakWeek.end)}：
-                {metricTextOf(peakWeek.value, metric)} {METRIC_UNIT[metric]}；本周 {formatDayHuman(latestWeek.start)} 至今：
-                {metricTextOf(latestWeek.value, metric)}
+              <p className="settings-usage-chart-note">{t("Last 14 weeks (weeks start on Monday); peak week ")}{formatDayHuman(peakWeek.start)} ~ {formatDayHuman(peakWeek.end)}{t(":")}{metricTextOf(peakWeek.value, metric)} {METRIC_UNIT[metric]}{t("; this week ")}{formatDayHuman(latestWeek.start)}{t(" to date:")}{metricTextOf(latestWeek.value, metric)}
               </p>
             </div>
           )
         ) : (
           <div className="settings-usage-cumulative">
             {empty ? (
-              <p className="settings-usage-empty-body">开始和 pi 对话后，这里会出现累计曲线。</p>
+              <p className="settings-usage-empty-body">{t("Your cumulative usage curve will appear here after you start chatting with pi.")}</p>
             ) : (
               <>
-                <svg viewBox="0 0 100 40" preserveAspectRatio="none" className="settings-usage-area" role="img" aria-label="累计总量面积曲线">
+                <svg viewBox="0 0 100 40" preserveAspectRatio="none" className="settings-usage-area" role="img" aria-label={t("Cumulative total area chart")}>
                   <path d={cumulativeArea} className="settings-usage-area-fill" />
                   <path d={cumulativeLine} className="settings-usage-area-line" />
                 </svg>
                 <p className="settings-usage-chart-note">
-                  {days[0]?.date ?? "—"} 至 {todayKey} 累计 {metricTextOf(cumulativeValue, metric)} {METRIC_UNIT[metric]}
-                  {short ? "（数据积累中）" : ""}
+                  {days[0]?.date ?? "—"}{t(" to ")}{todayKey}{t(" Total ")}{metricTextOf(cumulativeValue, metric)} {METRIC_UNIT[metric]}
+                  {short ? t("(accumulating data)") : ""}
                 </p>
               </>
             )}
@@ -515,17 +502,16 @@ export function UsagePage() {
       </section>
 
       <div className="settings-usage-detail-grid">
-        <section className="settings-usage-card settings-usage-detail" aria-label="明细">
-          <h2 className="settings-usage-card-title">明细</h2>
+        <section className="settings-usage-card settings-usage-detail" aria-label={t("Details")}>
+          <h2 className="settings-usage-card-title">{t("Details")}</h2>
           <div className="settings-usage-detail-row">
-            <span>最活跃的一天</span>
+            <span>{t("Most active day")}</span>
             <span className="settings-usage-detail-value">
               {mostActive ? (
                 <>
                   {formatDayDate(mostActive.date)}
                   <small>
-                    {formatDayWeekday(mostActive.date)} · {formatCount(mostActive.value)} 条消息 · {formatCount(mostActiveDay?.sessions ?? 0)} 次会话
-                  </small>
+                    {formatDayWeekday(mostActive.date)} · {formatCount(mostActive.value)}{t(" messages · ")}{formatCount(mostActiveDay?.sessions ?? 0)}{t(" sessions")}</small>
                 </>
               ) : (
                 "—"
@@ -533,7 +519,7 @@ export function UsagePage() {
             </span>
           </div>
           <div className="settings-usage-detail-row">
-            <span>单日 Token 峰值</span>
+            <span>{t("Daily token peak")}</span>
             <span className="settings-usage-detail-value settings-usage-peak">
               {tokenPeak ? (
                 <>
@@ -548,21 +534,19 @@ export function UsagePage() {
             </span>
           </div>
           <div className="settings-usage-detail-row">
-            <SettingsHoverTitle tooltip="仅按近 30 天内有消息记录的活跃日折算平均值。">
-              平均每日消息
-            </SettingsHoverTitle>
+            <SettingsHoverTitle tooltip={t("Average calculated only across active days with messages in the last 30 days.")}>{t("Average daily messages")}</SettingsHoverTitle>
             <span className="settings-usage-detail-value">
-              {averageMessages > 0 ? `${averageMessages.toFixed(1)} 条` : "—"}
+              {averageMessages > 0 ? tpl`${averageMessages.toFixed(1)} items` : "—"}
             </span>
           </div>
         </section>
 
-        <section className="settings-usage-card settings-usage-models" aria-label="按模型分布">
+        <section className="settings-usage-card settings-usage-models" aria-label={t("Breakdown by Model")}>
           <h2 className="settings-usage-card-title">
-            <SettingsHoverTitle tooltip="按近 30 天各模型的 Token 处理量占比统计。">按模型分布</SettingsHoverTitle>
+            <SettingsHoverTitle tooltip={t("Token processing share by model over the last 30 days.")}>{t("Breakdown by Model")}</SettingsHoverTitle>
           </h2>
           {modelRows.length === 0 ? (
-            <p className="settings-usage-empty-body">还没有模型使用数据。</p>
+            <p className="settings-usage-empty-body">{t("No model usage data yet.")}</p>
           ) : (
             <>
               {modelRows.map((row, index) => (
@@ -583,7 +567,7 @@ export function UsagePage() {
               {otherTokens > 0 ? (
                 <div className="settings-usage-model-row">
                   <span className="settings-usage-model-top">
-                    <span className="settings-usage-model-name">其他模型</span>
+                    <span className="settings-usage-model-name">{t("Other models")}</span>
                     <span className="settings-usage-model-pct">{formatPercent(modelSum > 0 ? otherTokens / modelSum : 0)}</span>
                   </span>
                   <span className="settings-usage-model-bar">
@@ -609,8 +593,8 @@ export function UsagePage() {
           <b>{formatDayHuman(tip.date)}</b>
           <span>
             {tip.day
-              ? `${formatTokenCount(tip.day.tokens.total)} Token · ${formatCount(tip.day.messages.user)} 条消息 · ${formatCount(tip.day.sessions)} 次会话`
-              : "无数据"}
+              ? tpl`${formatTokenCount(tip.day.tokens.total)} Tokens · ${formatCount(tip.day.messages.user)} messages · ${formatCount(tip.day.sessions)} sessions`
+              : t("No data")}
           </span>
         </div>
       ) : null}

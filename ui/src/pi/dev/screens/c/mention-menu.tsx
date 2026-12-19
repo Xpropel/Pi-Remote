@@ -9,14 +9,14 @@ import { PiRoot } from "@/components/pi/shared"
 export const piScreen: PiScreenMeta = {
   id: "mention-menu",
   area: "c",
-  title: "@ 引用文件",
+  title: "@ file mention",
   keyboard: true,
   states: [
-    "没有候选（「这个会话里还没出现过匹配的文件」）",
-    "引用满 10 个（不再弹候选，灰字说明）",
+    "No candidates ('No matching files seen in this session yet')",
+    "Max 10 mentions reached (stops suggesting, shows muted hint)",
   ],
   notes:
-    "E08。输入「看一下 @mob」，已选一个引用 shell.css（输入框上沿的蓝色 FileChip）。候选池 = 本会话工具入参 + 文件视图读过的文件（上限 20）；排序照 mention.ts filterMentionFiles：文件名开头 > 文件名包含 > 路径包含，所以 useMobileViewport.ts 排在最后；命中段加粗（推断）。菜单头灰字说明「发送时附上路径」【测试 mention】。",
+    "E08. Typing 'Check out @mob' with shell.css already attached (blue FileChip above composer). Candidate pool = tool input paths + files viewed in file pane (cap 20); sorted per mention.ts filterMentionFiles: basename prefix > basename substring > path substring, placing useMobileViewport.ts last; matching substring bolded (inferred). Muted header note: 'Path attached on send'.",
 }
 
 export default function Screen({ viewport, theme }: PiScreenProps) {

@@ -2,7 +2,7 @@ import { useEffect, useState, useSyncExternalStore } from "react"
 import { nextUnseen, pageTitle } from "@/relay/presence"
 import { roomTitle, type Relay } from "@/relay/useRelay"
 
-/** 手机软键盘弹起时可视区的位置和高度（iOS 不缩布局视口，要自己把页面框到可视区里）；键盘收起为 null */
+/** Visual viewport offset and height when the mobile soft keyboard is open (iOS does not shrink the layout viewport); null when closed. */
 export function useKeyboardFrame() {
   const [frame, setFrame] = useState<{ top: number; height: number } | null>(null)
   useEffect(() => {
@@ -34,17 +34,17 @@ function pageHidden() {
 }
 
 export interface UsePageTitleOptions {
-  /** 是否使用「后台完成 ✓」前缀（设置 › 通知：任务完成时 / 角标）。默认 true，保持旧行为。 */
+  /** Whether to show the background-completion checkmark prefix (Settings > Notifications: task completion / badge). Defaults to true to preserve legacy behavior. */
   completion?: boolean
-  /** 隐私模式：不把会话标题写进 document.title（标记前缀保留）。 */
+  /** Privacy mode: omit session title from document.title (keep marker prefix). */
   privacy?: boolean
-  /** 设置 › 通知「总是提醒」：页面在场也打完成前缀；回到页面 / 8 秒后清除。 */
+  /** Settings > Notifications "Always notify": show completion prefix even while foregrounded; clears on focus return / after 8s. */
   always?: boolean
 }
 
 /**
- * 界面此刻画的不是 relay 的当前会话（手机深链「正在打开会话… / 会话不可用」）时，标签页标题用这段文字，
- * 不再写上一个会话的名字和它的运行中 / 完成前缀；null = 照常。document.title 全局只有一个，替身也是模块级的。
+ * When the UI is not rendering relay's active session (e.g. mobile deep link "Opening session... / Session unavailable"), use this text for the tab title
+ * instead of the previous session's name and running/done prefix; null = normal. document.title is global, so the override is module-level too.
  */
 let titleStandIn: string | null = null
 const standInListeners = new Set<() => void>()
@@ -65,11 +65,11 @@ function subscribeTitleStandIn(listener: () => void) {
 const readTitleStandIn = () => titleStandIn
 
 /**
- * 标签页标题跟着会话走：运行中 ●、页面在后台时这一轮跑完了 ✓（回到页面就消失）、断线标「已断开」。
- * P9 修复线 W（review-1 P2-2）：waiting > 0（任意「等你回答」）时前缀「? 」，压过 ● 与 ✓；
- * 「? 」与 favicon 角标都由这里的 waiting 计数驱动，favicon hook（useCompletionBadge）只画图不写标题。
- * P13 设置页 v2：completion / privacy / always 由宿主按 prefs.notifications 与 prefs.privacyMode 传入；
- * 不传时行为与旧界面完全一致。
+ * Keeps the tab title synced with the session: running bullet, background turn completion checkmark (clears on return), disconnected label.
+ * P9 fix W (review-1 P2-2): when waiting > 0 (any "awaiting your reply"), prefix "? ", overriding running and done markers;
+ * both "? " and favicon badge are driven by this waiting count; favicon hook (useCompletionBadge) only draws and never mutates the title.
+ * P13 Settings v2: completion / privacy / always are passed by the host from prefs.notifications and prefs.privacyMode;
+ * omitting them preserves legacy behavior.
  */
 export function usePageTitle(relay: Relay, waiting = 0, options: UsePageTitleOptions = {}) {
   const { completion = true, privacy = false, always = false } = options
@@ -88,7 +88,7 @@ export function usePageTitle(relay: Relay, waiting = 0, options: UsePageTitleOpt
     const onChange = () => {
       const now = pageHidden()
       setHidden(now)
-      // 「总是提醒」不因回到页面而丢掉刚出现的完成标记，交给下面的 8 秒 / 交互清理。
+      // With "Always notify", do not clear a newly appeared completion mark on page return; let the 8s / interaction timer handle it.
       if (!now && !always) setTrack((prev) => (prev.unseen ? { ...prev, unseen: false } : prev))
     }
     document.addEventListener("visibilitychange", onChange)

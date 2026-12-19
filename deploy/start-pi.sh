@@ -1,12 +1,12 @@
 #!/usr/bin/env bash
-# pi-remote：带 pi-remote 环境变量启动 pi（macOS / Linux；Windows 用 start-pi.cmd）。
-# 用法：deploy/start-pi.sh [pi 的其它参数...]   在 pi 要工作的项目目录里运行。
-# 变量来源：本脚本上一级的 .env > 已有的系统环境变量（.env 里留空的键不覆盖系统值）。
-# .env 规则与 deploy/attach.cjs 一致：跳过空行和 # 注释；键名两侧空格去掉；值去掉首尾空格，
-# 再去掉一对成对的引号（"a b" 或 'a b'）；值原样导出，绝不当命令执行。容忍 CRLF 和 UTF-8 BOM。
-# 兼容 macOS 自带的 bash 3.2。
+# pi-remote: launch pi with pi-remote environment variables (macOS / Linux; Windows uses start-pi.cmd).
+# Usage: deploy/start-pi.sh [extra pi args...]   Run inside the project directory where pi should work.
+# Variable precedence: .env one level above this script > existing env vars (empty keys in .env do not override env vars).
+# .env rules match deploy/attach.cjs: skip blank lines and # comments; trim spaces around keys; trim leading/trailing spaces on values,
+# then strip a matching pair of quotes ("a b" or 'a b'); export values literally without executing them. Tolerates CRLF and UTF-8 BOM.
+# Compatible with macOS's built-in bash 3.2.
 
-# 软链到 PATH 里（ln -s …/deploy/start-pi.sh ~/bin/pi-remote）也要找回真正的 deploy/，否则读不到 .env
+# When symlinked into PATH (ln -s .../deploy/start-pi.sh ~/bin/pi-remote), resolve back to the real deploy/ so .env can still be found.
 self=${BASH_SOURCE[0]}
 while [ -L "$self" ]; do
   link=$(readlink "$self")
@@ -22,7 +22,7 @@ script_dir=$(cd "$(dirname "$self")" && pwd)
 # default: the .env one level above this script.
 env_file="${PI_REMOTE_PI_ENV_FILE:-$script_dir/../.env}"
 
-# 去首尾空白，结果写进第一个参数指名的变量：printf -v 不开子 shell（bash 3.1 起支持）
+# Trim leading/trailing whitespace and store the result in the variable named by $1 (printf -v avoids a subshell; bash 3.1+).
 trim_to() {
   local s=$2
   s="${s#"${s%%[![:space:]]*}"}"
@@ -30,9 +30,9 @@ trim_to() {
   printf -v "$1" '%s' "$s"
 }
 
-# tmux 3.4 约四成概率丢 #{pane_dead_status}：拉起时由 attach.cjs / device.cjs 注入落盘文件，
-# 本脚本在正常退出、找不到 pi（127）、被信号打断时都写一行退出码；读侧窗格有值仍以窗格为准。
-# 不注入时保持原来的 exec，零额外进程。
+# tmux 3.4 drops #{pane_dead_status} roughly 40% of the time: attach.cjs / device.cjs inject an exit-code file path on launch,
+# and this script writes one exit code line on normal exit, missing pi (127), or signal interruption. Readers still prefer the pane value when present.
+# Without the env var, the original exec path runs with zero extra processes.
 exit_file=${PI_REMOTE_EXIT_FILE:-}
 if [ -n "$exit_file" ]; then
   case "$exit_file" in
@@ -47,8 +47,8 @@ if [ -n "$exit_file" ]; then
   trap 'write_exit_code 143; exit 143' TERM
 fi
 
-# nvm 的 node/pi 在 ~/.nvm/versions/node/<版本>/bin；系统服务、cron 的 PATH 里没有它。
-# 按版本序取最新（sort -V：Ubuntu coreutils 与 macOS 都支持）。
+# nvm installs node/pi under ~/.nvm/versions/node/<version>/bin, which is absent from system service and cron PATH.
+# Pick the latest version (sort -V is supported by both Ubuntu coreutils and macOS).
 nvm_bins() {
   for base in "${NVM_DIR:-$HOME/.nvm}/versions/node" "$HOME/.nvm/versions/node"; do
     [ -d "$base" ] || continue
@@ -97,7 +97,7 @@ else
   echo "[pi-remote] relay=$PI_REMOTE_RELAY label=${PI_REMOTE_LABEL:-}"
 fi
 
-# Terminal / tmux 拉起时 PATH 可能不含 Homebrew 或 npm 全局目录：先认 PI_REMOTE_PI_BIN，再找 PATH，最后试常见位置
+# When launched from Terminal / tmux, PATH may omit Homebrew or global npm dirs: check PI_REMOTE_PI_BIN, then PATH, then common locations.
 pi_bin=${PI_REMOTE_PI_BIN:-}
 if [ -n "$pi_bin" ]; then
   if [ ! -x "$pi_bin" ]; then
@@ -124,16 +124,16 @@ else
   fi
 fi
 
-# pi 是 #!/usr/bin/env node 脚本：按绝对路径找到了 pi，PATH 里没有 node 照样报 env: node: No such file or directory。
-# Homebrew、nvm 都把 node 和 pi 装在同一目录。该目录已经在 PATH 后面时，前面的 node 会抢先被 env 选中。
-# 同目录有可执行 node 时，把该目录移到 PATH 最前并去掉后面的同一项；本来不在 PATH 里时只前置一次。
-# 同目录没有 node 且 PATH 里也找不到时，再试常见位置。
+# pi is a #!/usr/bin/env node script: even if pi is found by absolute path, missing node in PATH still fails with "env: node: No such file or directory".
+# Homebrew and nvm install node and pi in the same directory. If that directory appears later in PATH, an earlier node would be chosen by env instead.
+# When an executable node sits next to pi, move that directory to the front of PATH (deduplicating any later occurrence); otherwise prepend it once.
+# If no sibling node exists and node is not in PATH, fall back to common locations.
 case "$pi_bin" in
   */*) pi_dir=${pi_bin%/*} ;;
   *) pi_dir= ;;
 esac
 
-# 按冒号逐段比较，目录名里的空格原样保留。不用数组，兼容 bash 3.2。
+# Compare colon-delimited entries while preserving spaces in directory names. Avoid arrays for bash 3.2 compatibility.
 path_front() {
   local dir="$1" rest="$2" out="$1" part=""
   if [ -z "$rest" ]; then
@@ -179,7 +179,7 @@ if [ -t 1 ]; then
   printf '\033]0;pi · %s\007' "${PWD##*/}"
 fi
 
-# 不加 -e：扩展装在 ~/.pi/agent/extensions/ 会自动加载，再 -e 一次就是两条连接互相顶下线
+# Do not pass -e: the extension in ~/.pi/agent/extensions/ loads automatically, and passing -e opens a second connection that kicks the first offline.
 if [ -n "$exit_file" ]; then
   "$pi_bin" "$@"
   exit $?

@@ -1,12 +1,12 @@
 /**
- * 设置 › 快捷键（设计册 §10，源码 settings-set-shortcuts-v3.html）。
+ * Settings > Shortcuts (design doc §10, source settings-set-shortcuts-v3.html).
  *
- * 整页 ○ 纯新建：网页应用自己的键位体系，与 pi 的 keybindings.json 无关。
- * 五组 16 个动作逐字照设计稿；每行右侧键位可点，按下新组合即改并立即写本机偏好。
- * Esc 取消录制；同一组合落到两个动作上时两行都提示冲突（不静默吞掉）。
+ * Fully web-app-local keymap, independent from pi's keybindings.json.
+ * Five groups / 16 actions matching design; clicking a binding records a new combo and persists immediately.
+ * Esc cancels recording; collisions highlight both conflicting actions without silently swallowing them.
  *
- * 动作映射见 shortcutsLogic.ts 的 SHORTCUT_ACTION_ROUTES；本页只负责录制 / 校验 / 持久化，
- * 全局分发由外壳读取同一份 prefs.shortcuts 后接线（本阶段不改共享壳）。
+ * Action routing lives in `SHORTCUT_ACTION_ROUTES` (shortcutsLogic.ts); this page only records / validates / persists,
+ * and global dispatch reads the same `prefs.shortcuts` in the shell.
  */
 import { useMemo, useState, type KeyboardEvent } from "react"
 import { Pencil, Search } from "lucide-react"
@@ -28,6 +28,7 @@ import {
   shortcutConflictsOf,
 } from "./shortcutsLogic"
 import "./shortcuts.css"
+import { t, tpl } from "../../../i18n/index.ts"
 
 const ACTION_LABELS = Object.fromEntries(
   SETTINGS_SHORTCUT_ACTIONS.map((action) => [action.id, action.label]),
@@ -69,7 +70,7 @@ export function ShortcutsPage() {
 
   const capture = (event: KeyboardEvent<HTMLButtonElement>, id: SettingsShortcutId) => {
     if (recording !== id) return
-    // 录制期间按键不再冒泡给外壳快捷键；Esc 只取消，不写键位。
+    // Stop keydown from bubbling to shell shortcuts while recording; Esc only cancels without saving.
     event.preventDefault()
     event.stopPropagation()
     if (event.key === "Escape") {
@@ -85,14 +86,14 @@ export function ShortcutsPage() {
 
   return (
     <div className="settings-page settings-shortcuts" data-settings-page="shortcuts">
-      <SettingsPageTitle title="快捷键" tooltip="点任意一行右侧的键位即可改键" />
+      <SettingsPageTitle title={t("Keyboard shortcuts")} tooltip={t("Click the keybinding on the right of any row to change it")} />
 
       <div className="settings-shortcut-search">
         <Search size={15} strokeWidth={1.9} aria-hidden="true" className="settings-shortcut-search-icon" />
         <input
           className="settings-shortcut-search-input"
-          aria-label="搜索快捷键"
-          placeholder="搜索快捷键"
+          aria-label={t("Search keyboard shortcuts")}
+          placeholder={t("Search keyboard shortcuts")}
           value={query}
           onChange={(event) => {
             setQuery(event.target.value)
@@ -100,7 +101,7 @@ export function ShortcutsPage() {
           }}
         />
       </div>
-      {visible.length === 0 ? <p className="settings-shortcut-empty">没有匹配的快捷键</p> : null}
+      {visible.length === 0 ? <p className="settings-shortcut-empty">{t("No matching keyboard shortcuts")}</p> : null}
 
       {groupIds.map((groupId, index) => {
         const actions = visible.filter((action) => action.group === groupId)
@@ -125,7 +126,7 @@ export function ShortcutsPage() {
                           ? "settings-keycap-capture settings-shortcut-keys is-recording"
                           : "settings-keycap-capture settings-shortcut-keys"
                       }
-                      aria-label={active ? "按下新的快捷键组合，Esc 取消" : `${action.label}，点击改键`}
+                      aria-label={active ? t("Press a new keyboard shortcut; Esc to cancel") : tpl`${action.label}, click to change keybinding`}
                       aria-pressed={active}
                       onClick={() => restart(action.id)}
                       onBlur={() => {
@@ -134,7 +135,7 @@ export function ShortcutsPage() {
                       onKeyDown={(event) => capture(event, action.id)}
                     >
                       {active ? (
-                        <span className="settings-keycap-recording">按下新键… · Esc 取消</span>
+                        <span className="settings-keycap-recording">{t("Press a new key… · Esc to cancel")}</span>
                       ) : (
                         <>
                           <SettingsKeycaps keys={prefs.shortcuts[action.id]} />

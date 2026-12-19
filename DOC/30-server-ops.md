@@ -1,41 +1,41 @@
-# 服务器端详细设计：云服务器部署与运维（Ubuntu 24.04 · 单机无 docker）
+# Server-Side Detailed Design: Cloud Deployment and Operations (Ubuntu 24.04 · Single Host, No Docker)
 
-> 范围：云服务器基础设施与运维（node 运行时、systemd、数据目录、部署、备份、安全）。
-> 与应用逻辑的边界：`relay/*.js` 内部逻辑见 `DOC/10-relay-backend.md`；本文只管"怎么把它跑稳、跑久、可回滚"。
-> 帧与命令的共同约定见 `DOC/50-protocol-delta.md`。部署形态：relay 与 web 同口 7002。
+> Scope: cloud server infrastructure and operations (Node runtime, systemd, data directories, deployment, backups, security).
+> Boundary with application logic: see `DOC/10-relay-backend.md` for `relay/*.js` internals; this document covers only how to run it reliably, long-term, and with clean rollbacks.
+> Shared conventions for frames and commands are in `DOC/50-protocol-delta.md`. Topology: relay and web share port 7002.
 
-## 1. 目标拓扑
+## 1. Target Topology
 
 ```
 Internet
-   │  7002 (viewer：页面 + WS)   ← 手机/电脑浏览器
-   │  7001 (local：**默认只绑 127.0.0.1**；要对公网开放需 PI_REMOTE_LOCAL_HOST=0.0.0.0 或 SSH 隧道)
-   │        ← 家里/办公室 Windows 的 attach 命令与 pi 扩展
+   │  7002 (viewer: web page + WS) <- phone / desktop browsers
+   │  7001 (local: **binds 127.0.0.1 by default**; exposing publicly requires PI_REMOTE_LOCAL_HOST=0.0.0.0 or an SSH tunnel)
+   │        <- attach command and pi extensions on home/office devices
    ▼
-<你的服务器IP> (Ubuntu 24.04)
+<your-server-ip> (Ubuntu 24.04)
    systemd: pi-remote.service    WorkingDirectory=/opt/pi-remote/app
-   ├── relay/*.js（入口 server.js，其余是按职责拆开的模块）+ relay/protocol.json
-   ├── web/         （前端产物，relay 7002 同口静态托管）
+   ├── relay/*.js (entry point server.js; remaining modules split by responsibility) + relay/protocol.json
+   ├── web/         (frontend build artifacts, served statically by relay on port 7002)
    └── data/
-       ├── accounts/index.jsonl + accounts/<账户>/...     【本期唯一持久化内容：索引，KB 级】
-       └── rooms/*.jsonl                                  【旧正文存储：默认停写，30 天自然过期】
+       ├── accounts/index.jsonl + accounts/<account>/...  [only persisted data: index, KB-scale]
+       └── rooms/*.jsonl                                  [legacy transcript storage: stopped by default, expires in 30d]
 ```
 
-安全组只放 7001/7002 入站；SSH(22) 仅信任 IP（或密钥）。
+Security group allows only inbound 7001/7002; SSH (22) is restricted to trusted IPs (or keys).
 
-## 2. 运行时与目录
+## 2. Runtime and Directories
 
-| 项 | 值 |
+| Item | Value |
 |---|---|
-| Node | `/opt/pi-remote/bin/node`（v22 LTS，npmmirror 安装） |
-| 代码 | `/opt/pi-remote/app/`（relay/ + web/ + package.json + node_modules） |
-| 数据 | `/opt/pi-remote/app/data/` |
-| 日志 | journald（`journalctl -u pi-remote.service`）+ 应用 `logs/` 目录 |
-| 单元 | `/etc/systemd/system/pi-remote.service`（+ drop-in override 放 token） |
+| Node | `/opt/pi-remote/bin/node` (v22 LTS, installed via npmmirror) |
+| Code | `/opt/pi-remote/app/` (`relay/` + `web/` + `package.json` + `node_modules`) |
+| Data | `/opt/pi-remote/app/data/` |
+| Logs | journald (`journalctl -u pi-remote.service`) + app `logs/` directory |
+| Unit | `/etc/systemd/system/pi-remote.service` (+ drop-in override for tokens) |
 
-## 3. systemd 单元（含 token 隔离）
+## 3. systemd Unit (with Token Isolation)
 
-`/etc/systemd/system/pi-remote.service`：
+`/etc/systemd/system/pi-remote.service`:
 
 ```ini
 [Unit]
@@ -49,132 +49,132 @@ ExecStart=/usr/local/bin/node relay/server.js
 Restart=on-failure
 RestartSec=2
 Environment=NODE_ENV=production
-# token 不放代码仓库：用 drop-in（见下）
+# Keep tokens out of the repo: load via drop-in / env file (see below)
 EnvironmentFile=-/etc/pi-remote.env
 
 [Install]
 WantedBy=multi-user.target
 ```
 
-`/etc/pi-remote.env`（**仅存服务器**，600 权限，绝不入库）：
+`/etc/pi-remote.env` (**stored only on the server**, mode `600`, never committed):
 
 ```
-PI_REMOTE_LOCAL_TOKEN=<真实 localToken>
-PI_REMOTE_VIEWER_TOKEN=<真实 viewerToken>
-# PI_REMOTE_PERSIST_TRANSCRIPTS 不设 = 默认停写正文（本期默认）
-# PI_REMOTE_ALLOW_LEGACY_LOCAL 不设 = 兼容期仍接受共享 localToken 登录 7001；
-#   所有设备都配对过（网页名册里 auth 全是 token）之后设成 0，7001 就只认设备令牌
+PI_REMOTE_LOCAL_TOKEN=<real localToken>
+PI_REMOTE_VIEWER_TOKEN=<real viewerToken>
+# PI_REMOTE_PERSIST_TRANSCRIPTS unset = stop persisting transcripts (default)
+# PI_REMOTE_ALLOW_LEGACY_LOCAL unset = still accept shared localToken on 7001 during migration;
+#   once every device is paired (all auth values in the web roster are "token"), set to 0 so 7001 accepts device tokens only
 ```
 
-- 本次改造的**关键前置**：扩展默认行为从"常连"改为"窗口门控"后，服务端必须已能用 env 取到 token（本设计即为此），否则步 1 上线瞬间全部掉线。
-- 权限：`chmod 600 /etc/pi-remote.env`；`systemctl daemon-reload && systemctl restart pi-remote.service` 生效。
+- **Critical prerequisite** for this change: once the extension shifts from "always connected" to "window-gated", the server must already load tokens from env (as designed here), otherwise everything disconnects the moment step 1 ships.
+- Permissions: `chmod 600 /etc/pi-remote.env`; apply with `systemctl daemon-reload && systemctl restart pi-remote.service`.
 
-## 4. 部署
+## 4. Deployment
 
-### 4.1 首次上云
+### 4.1 Initial Cloud Setup
 
-1. 装 Node（npmmirror，见 README/deploy README 既有步骤）。
-2. 上传项目 → `npm install --registry=https://npmmirror.com ws dotenv`。
-3. 装单元 + `/etc/pi-remote.env` + `daemon-reload` + `enable --now`。
-4. 安全组开 7001/7002；`curl 127.0.0.1:7002/` 回 200。
-5. 部署 web（`deploy-web.ps1`，见 4.3）。
+1. Install Node (via npmmirror, per existing steps in README / deploy README).
+2. Upload project -> `npm install --registry=https://npmmirror.com ws dotenv`.
+3. Install unit + `/etc/pi-remote.env` + `daemon-reload` + `enable --now`.
+4. Open 7001/7002 in security group; verify `curl 127.0.0.1:7002/` returns 200.
+5. Deploy web (`deploy-web.ps1`, see §4.3).
 
-### 4.2 日常三件套（本机 PowerShell 执行）
+### 4.2 Everyday Trio (Run from Local PowerShell)
 
-| 改动 | 命令 | 说明 |
+| Change | Command | Notes |
 |---|---|---|
-| 扩展 `extension/**` | `deploy\sync-extension.ps1` | 本机同步 + MD5；**不碰服务器**；重启 pi 生效 |
-| relay `relay/**`（含新 `index.js`） | `deploy\deploy-relay.ps1 -Server "root@<IP>"` | 先校验 systemd 单元（不含 token）→ 上传到 `relay.new/` → md5 比对 → 顶替 `relay/`（`config.json` 等非代码文件一并带过去，部署前那版整份留 `relay.cur/`）→ `systemctl restart` → 回环 7002 验证 200 → 确认成功后才轮转成 `relay.prev/`（再上一版 `relay.prev.1/`） |
-| 前端 `ui/src/**` | `deploy\deploy-web.ps1 -Server "root@<IP>" -ViewerBase "http://<IP>:7002"` | 本机构建 → tar → 上传解到 `web.next/` 再整目录替换 `web/`（部署中途不会拿到新旧混合文件）→ 验证 `/` 与 `/favicon.svg` 200 |
+| Extension `extension/**` | `deploy\sync-extension.ps1` | Local sync + MD5; **never touches the server**; restart pi to apply |
+| Relay `relay/**` (incl. new `index.js`) | `deploy\deploy-relay.ps1 -Server "root@<IP>"` | Validates systemd unit (without tokens) -> uploads to `relay.new/` -> verifies MD5 -> swaps `relay/` (preserves non-code files like `config.json`, keeping the prior version in `relay.cur/`) -> `systemctl restart` -> checks loopback 7002 returns 200 -> rotates `relay.cur/` to `relay.prev/` (and prior to `relay.prev.1/`) only after confirmation |
+| Frontend `ui/src/**` | `deploy\deploy-web.ps1 -Server "root@<IP>" -ViewerBase "http://<IP>:7002"` | Builds locally -> tars -> uploads and extracts into `web.next/`, then atomically replaces `web/` (no mixed old/new assets mid-deploy) -> checks `/` and `/favicon.svg` return 200 |
 
-> `deploy-relay.ps1` 本期需**增加上传 `relay/index.js`**（后端新增文件）；脚本已有的 MD5/重启/回环校验逻辑不变。
+> `deploy-relay.ps1` must **also upload `relay/index.js`** (new backend file); existing MD5 / restart / loopback verification stays the same.
 
-### 4.3 部署顺序（与阶段计划对齐）
+### 4.3 Deployment Order (Aligned with Rollout Phases)
 
-- 步 0：先部署 relay（含 `index.js`）→ 再部署扩展（manifest 上报）→ 数据目录自动出现 `data/accounts/admin/...`。
-- 步 1：先确认 `/etc/pi-remote.env` 就位 → 再部署带门控的扩展 + attach 命令；部署后**先本机 attach 一次**再宣布完成。
-- 任何时候：先服务器后本机（token 一致性原则）。
+- Step 0: deploy relay (with `index.js`) first -> then deploy extension (manifest reporting) -> `data/accounts/admin/...` appears automatically.
+- Step 1: verify `/etc/pi-remote.env` is in place -> then deploy gated extension + `attach` command; **run `attach` locally once** before declaring completion.
+- Always: server first, local second (token consistency rule).
 
-## 5. 数据与迁移
+## 5. Data and Migration
 
-| 目录 | 内容 | 策略 |
+| Directory | Contents | Policy |
 |---|---|---|
-| `data/accounts/` | 索引（账户/设备/会话清单）；`<账户>/device-tokens.jsonl` 是设备令牌的 sha256（600 权限，不含令牌原文） | **不过期**（KB 级）；随部署/重启保留。删掉令牌文件 = 所有设备要重新配对 |
-| `data/rooms/` | 旧正文 jsonl | 默认不再写入（`PI_REMOTE_PERSIST_TRANSCRIPTS` 未设）；`retentionDays=30` 自然清理；期间旧房间 id 仍可订阅（读完即弃） |
-| `logs/` | 应用日志 | logrotate（10MB×5） |
+| `data/accounts/` | Index (account / device / session manifest); `<account>/device-tokens.jsonl` stores device token SHA-256 hashes (mode `600`, no plaintext tokens) | **Never expires** (KB-scale); preserved across deploys and restarts. Deleting the token file forces all devices to re-pair |
+| `data/rooms/` | Legacy transcript jsonl | Writes stopped by default (`PI_REMOTE_PERSIST_TRANSCRIPTS` unset); `retentionDays=30` expires them naturally; legacy room IDs stay subscribable meanwhile (read-only until expired) |
+| `logs/` | App logs | logrotate (10MB x 5) |
 
-**零人工迁移**：升级后第一个窗口连接即把该设备清单写入索引；旧文件自然过期。
+**Zero manual migration**: the first window connection after upgrade writes that device's manifest into the index; legacy files age out naturally.
 
-## 6. Token 管理（轮换流程，服务器端主导）
+## 6. Token Management (Rotation Flow, Server-Led)
 
-1. 服务器：编辑 `/etc/pi-remote.env` 两个值 → `daemon-reload` → `restart`。
-2. 本机：`.env` 的 `PI_REMOTE_TOKEN` 同步改 → 重启 pi / 重跑 attach。
-3. viewer：所有已登录浏览器要**重新输 token**（localStorage 里的旧值失效，auth 失败自动清除）。
-4. 顺序永远是**先服务器后本机**；回滚则反向。
+1. Server: edit both values in `/etc/pi-remote.env` -> `daemon-reload` -> `restart`.
+2. Local: update `PI_REMOTE_TOKEN` in `.env` -> restart pi / re-run `attach`.
+3. Viewer: all logged-in browsers must **re-enter the token** (stale `localStorage` value fails auth and clears automatically).
+4. Order is always **server first, local second**; reverse for rollback.
 
-设备令牌（协议 v4 `device.token`）不走上面的流程：网页"添加设备"生成一次性配对码，本机 `attach --pair` 换令牌；某台设备丢了或令牌泄露，在网页上撤销它（`device_revoke`），或重新配对一次（旧令牌自动作废）。两者都会立刻断开这台设备用旧令牌连着的窗口和扩展。
+Device tokens (protocol v4 `device.token`) do not follow the rotation flow above: click "Add device" in the web UI to generate a one-time pairing code, then run `attach --pair` locally to exchange it for a token; if a device is lost or a token leaks, revoke it in the web UI (`device_revoke`) or re-pair it (old tokens are revoked automatically). Either action immediately disconnects the device's window and extension connections using the old token.
 
-## 7. 备份与恢复
+## 7. Backup and Restore
 
-| 对象 | 频率 | 方式 | 恢复 |
+| Target | Frequency | Method | Restore |
 |---|---|---|---|
-| `data/accounts/` | 每日（cron tar） | `tar czf /opt/backups/accounts-$(date +%F).tgz -C /opt/pi-remote/app/data accounts` | 先 `systemctl stop pi-remote`，解包回 `data/`，再 start。relay 把名册、会话清单、令牌表缓存在内存里，运行中解包它看不到，之后的写入还可能盖掉解包的内容 |
-| `/etc/pi-remote.env` | 每次变更后 | 手动异地保存（密码管理器） | 写回 + restart |
-| `relay/*.js` + `deploy/*.ps1` | 随 git | 项目仓库即备份 | 重新部署 |
-| 对话正文 | **不备份** | 内容只在本机；本机自己有 session 文件 | — |
+| `data/accounts/` | Daily (cron tar) | `tar czf /opt/backups/accounts-$(date +%F).tgz -C /opt/pi-remote/app/data accounts` | Run `systemctl stop pi-remote` first, extract back into `data/`, then start. Because the relay caches roster, manifests, and tokens in memory, live extraction is invisible to it and subsequent writes can overwrite restored files |
+| `/etc/pi-remote.env` | After every change | Save manually off-host (password manager) | Write back + restart |
+| `relay/*.js` + `deploy/*.ps1` | Via git | Repository is the backup | Redeploy |
+| Chat transcripts | **Not backed up** | Content lives only on the local device in its own session files | — |
 
-保留 7 天备份；`data/rooms` 不备份（过渡期旧数据，丢了就丢了）。
+Keep 7 days of backups; do not back up `data/rooms` (legacy transitional data, safe to drop).
 
-## 8. 监控与运维命令
+## 8. Monitoring and Ops Commands
 
 ```bash
-systemctl status pi-remote.service        # 状态
-systemctl restart pi-remote.service       # 重启
-journalctl -u pi-remote.service -f        # 实时日志
-ss -ltnp | grep 700                       # 端口
-du -sh /opt/pi-remote/app/data/*          # 数据体积（accounts 应 KB 级）
-ls /opt/pi-remote/app/data/accounts/admin/devices.jsonl   # 名册存在性
+systemctl status pi-remote.service        # Status
+systemctl restart pi-remote.service       # Restart
+journalctl -u pi-remote.service -f        # Live logs
+ss -ltnp | grep 700                       # Listening ports
+du -sh /opt/pi-remote/app/data/*          # Disk usage (accounts should be KB-scale)
+ls /opt/pi-remote/app/data/accounts/admin/devices.jsonl   # Roster existence
 ```
 
-健康检查：`curl -s http://127.0.0.1:7002/healthz` → `{"ok":true,"proto":4,"version":…,"uptimeSec":…,"rooms":{"online":…,"total":…},"devices":{"online":…,"total":…},"viewers":…}`。不需要 token，只给计数和版本（`relay/wire.js` 里的常量 `RELAY_VERSION`），不含房间名、路径、设备名。部署脚本的回环验证认它的正文：部署时 `proto` 必须是这次带上去的协议版本（旧版 relay 对任何路径都回首页 200，只看状态码分不出新旧）；回滚到没有 `/healthz` 的旧版时，才退回看 `GET /` 是 200。
+Health check: `curl -s http://127.0.0.1:7002/healthz` -> `{"ok":true,"proto":4,"version":…,"uptimeSec":…,"rooms":{"online":…,"total":…},"devices":{"online":…,"total":…},"viewers":…}`. No token needed; returns only counts and version (`RELAY_VERSION` in `relay/wire.js`) with no room names, paths, or device names. The deploy script's loopback check inspects the body: during deploy, `proto` must match the uploaded protocol version (older relays return the 200 homepage for every path, so status code alone cannot distinguish old from new); only when rolling back to an older version without `/healthz` does it fall back to checking `GET /` for 200.
 
-`data/accounts/` 下的文件被 relay 整份缓存在内存（写穿透）：运行期间手改或替换这些文件不会生效，要重启。
+Files under `data/accounts/` are cached in full in memory by the relay (write-through): editing or replacing them at runtime has no effect until restart.
 
-异常对照：
+Troubleshooting matrix:
 
-| 现象 | 先查 |
+| Symptom | Check First |
 |---|---|
-| viewer 全掉 | `systemctl status`；token 是否被改；`ss` 端口 |
-| 设备能注册但网页看不到 | `room_list.devices` 是否含该 deviceId；`data/accounts/admin/devices.jsonl` 有无行 |
-| 会话清单空 | 扩展是否在窗口内上报（本机 attach 在跑？）；`sessions/<deviceId>.jsonl` 有无行 |
-| 磁盘上涨 | `data/rooms` 未停写（`PI_REMOTE_PERSIST_TRANSCRIPTS` 被设了？） |
+| All viewers dropped | `systemctl status`; whether token changed; `ss` ports |
+| Device registers but is invisible on web | Whether `room_list.devices` contains the `deviceId`; whether `data/accounts/admin/devices.jsonl` has a row |
+| Session manifest is empty | Whether the extension is reporting inside a window (is local `attach` running?); whether `sessions/<deviceId>.jsonl` has rows |
+| Disk usage growing | `data/rooms` still receiving writes (was `PI_REMOTE_PERSIST_TRANSCRIPTS` set?) |
 
-## 9. 回滚
+## 9. Rollback
 
-| 回滚什么 | 做法 |
+| What to Roll Back | Procedure |
 |---|---|
-| relay 代码 | `deploy-relay.ps1 -Rollback`：本次部署没确认成功时整份还原 `relay.cur/`，否则整份还原 `relay.prev/`（含 `config.json`）→ restart（索引数据格式加法式兼容，无需回滚数据） |
-| web 产物 | 服务器留 `web-legacy-backup/`（首次部署时 mv）；拷贝回 |
-| 配置/token | `/etc/pi-remote.env` 改回旧值 → restart（同时本机改回） |
-| 扩展 | 本机 `sync-extension.ps1` 同步旧版扩展文件 → 重启 pi |
+| Relay code | `deploy-relay.ps1 -Rollback`: restores `relay.cur/` if the current deploy never confirmed success, otherwise restores `relay.prev/` (including `config.json`) -> restart (index format is additively compatible; no data rollback needed) |
+| Web artifacts | Server retains `web-legacy-backup/` (moved on first deploy); copy it back |
+| Config / token | Restore previous values in `/etc/pi-remote.env` -> restart (and revert locally) |
+| Extension | Run `sync-extension.ps1` locally with the previous extension file -> restart pi |
 
-## 10. 安全边界（服务器侧）
+## 10. Security Boundaries (Server Side)
 
-- 7001 只接受 `role=local` + 设备令牌（或兼容期的共享 localToken），以及未鉴权的一次性 `pair` 帧，且**默认只听回环**；7002 只接受 `role=viewer`+viewerToken。
-- 用设备令牌登录的连接只能以绑定的那台设备登记窗口、房间和会话清单。共享 localToken 在兼容期只能登记**从未配对过**的设备：设备名册里一旦有 `pairedAt`（令牌被撤销后也保留），legacy 的 `device_register` / `room_register` / `session_manifest` 一律 `device_mismatch`。要彻底关掉兼容期，设 `PI_REMOTE_ALLOW_LEGACY_LOCAL=0`。
-- 重新配对已有设备必须同时出示旧设备令牌（`attach --pair` 会自动带上 `.env` 里的旧令牌）；只有配对码不能接管已知 deviceId。
-- 配对码只在 relay 内存里、10 分钟有效、只能用一次；同一来源一分钟内配对失败 10 次就停它一分钟，别的来源照常配对。来源是对端 IP（IPv6 按 /64）；7001 前面套本机反代（Caddy）时按 `X-Forwarded-For` 的最后一跳算，反代不在本机的话所有设备都算成反代这一个来源。日志里的"配对失败"行带来源，可以据此在安全组封 IP。
-- 明文 ws 下 viewerToken 可被嗅探，而拿到它就能向带工具权限的 pi 发提示词（等同远程执行）：要么内网/隧道使用，要么 Caddy 反代上 TLS（配方见 `deploy/README.md` §1.1）。
-- 文件属主：`/opt/pi-remote/app` 下的代码归 root，只有 `data/` 与 `logs/` 归 `pi-remote`——relay 被攻破后不能改写自己的代码持久化。systemd 单元用 `UMask=0077`、`ProtectSystem=strict`、`ProtectHome`、`PrivateTmp`、`NoNewPrivileges`，`ReadWritePaths` 只放 `data/` 与 `logs/`；部署脚本会把旧索引文件补成属主可读。
-- 无任何文件上传/下载/路径接口；relay 不碰模型密钥。
-- 索引文件只含设备名/目录/会话元数据（无对话正文）；被拖库也拿不到内容。
-- TLS 升级路径：有域名后前置 Caddy 终结 `wss`（relay/UI 零改动）。
+- Port 7001 accepts only `role=local` + device token (or shared `localToken` during migration), plus unauthenticated one-shot `pair` frames, and **listens on loopback by default**; port 7002 accepts only `role=viewer` + `viewerToken`.
+- Connections authenticated with a device token can register windows, rooms, and manifests only for their bound device. During migration, the shared `localToken` can register only devices that have **never been paired**: once `pairedAt` is recorded in the roster (even after token revocation), legacy `device_register` / `room_register` / `session_manifest` always return `device_mismatch`. To end the migration window completely, set `PI_REMOTE_ALLOW_LEGACY_LOCAL=0`.
+- Re-pairing an existing device requires presenting the old device token alongside the code (`attach --pair` automatically includes the old token from `.env`); a pairing code alone cannot take over a known `deviceId`.
+- Pairing codes exist only in relay memory, expire in 10 minutes, and are single-use; 10 failed pairing attempts from the same source within 1 minute block that source for 1 minute while other sources continue unaffected. The source is the peer IP (IPv6 grouped by `/64`); behind a local reverse proxy (Caddy) in front of 7001, it uses the last hop of `X-Forwarded-For` — if the proxy is not local, every device appears as the proxy's single source. `"Pairing failed"` log lines include the source so you can block IPs at the security group.
+- Over plaintext WS, `viewerToken` can be sniffed, and possessing it allows sending prompts to tool-enabled pi processes (equivalent to remote code execution): use over a private network/tunnel or terminate TLS with Caddy (recipe in `deploy/README.md` §1.1).
+- File ownership: code under `/opt/pi-remote/app` is owned by `root`; only `data/` and `logs/` are owned by `pi-remote`, so a compromised relay cannot modify its own code for persistence. The systemd unit sets `UMask=0077`, `ProtectSystem=strict`, `ProtectHome`, `PrivateTmp`, `NoNewPrivileges`, and `ReadWritePaths` restricted to `data/` and `logs/`; deploy scripts ensure legacy index files are readable by the service owner.
+- No file upload, download, or arbitrary path APIs; relay never touches model keys.
+- Index files hold only device names, directories, and session metadata (no chat transcripts); leaking the database does not expose conversation content.
+- TLS upgrade path: once a domain is ready, put Caddy in front to terminate `wss` (zero changes to relay or UI).
 
-## 11. 验收清单（服务器端）
+## 11. Acceptance Checklist (Server Side)
 
-1. 单元就位且 `enable --now`；`/etc/pi-remote.env` 600 权限且 token 生效（`auth` 通）。
-2. `deploy-relay.ps1`（含 index.js）→ md5 一致、restart 后 7002 回环 200、旧房间仍可订阅。
-3. `deploy-web.ps1` → `/` 与 favicon 200。
-4. 真实窗口连接后：`data/accounts/admin-<hash>/devices.jsonl` 与 `sessions/<deviceId>.jsonl` 出现且体积 KB 级（目录名带账号哈希，不是字面 `admin`）。
-5. 备份 cron 就位；恢复演练一次（解包→查询接口正常）。
-6. `data/rooms` 不再增长（`du` 两天对比）。
+1. Unit installed and `enable --now`; `/etc/pi-remote.env` is mode `600` and tokens work (`auth` passes).
+2. `deploy-relay.ps1` (including `index.js`) -> MD5 matches, loopback 7002 returns 200 after restart, legacy rooms still subscribable.
+3. `deploy-web.ps1` -> `/` and favicon return 200.
+4. After a real window connects: `data/accounts/admin-<hash>/devices.jsonl` and `sessions/<deviceId>.jsonl` appear and stay KB-scale (directory name carries the account hash, not literal `admin`).
+5. Backup cron installed; one restore drill completed (extract -> query API works).
+6. `data/rooms` stops growing (two-day `du` comparison).

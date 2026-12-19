@@ -1,21 +1,21 @@
 "use strict";
 /**
- * 账户 / 设备 / 会话清单索引。
+ * Account / device / session manifest index.
  *
- * 只存名册与会话索引，不存对话正文：
+ * Stores rosters and session indexes only, never message transcripts:
  *   data/accounts/index.jsonl
  *   data/accounts/<accountId>/devices.jsonl
- *   data/accounts/<accountId>/device-tokens.jsonl   设备令牌，只存 sha256（按 hash 合并，后行覆盖前行；
- *                                                  超阈值原子压缩，保留有效令牌 + 近期撤销记录）
- *   data/accounts/<accountId>/viewers.jsonl          观看端名册（加密地基阶段 0 先行：只提供读写，
- *                                                  行内 signPub/boxPub 等公钥字段原样保留，尚无调用方）
+ *   data/accounts/<accountId>/device-tokens.jsonl   device tokens (sha256 only; merged by hash, later row wins;
+ *                                                   atomically compacted past threshold keeping active tokens + recent revocations)
+ *   data/accounts/<accountId>/viewers.jsonl         viewer roster (encryption foundation phase 0: read/write only,
+ *                                                   preserving public key fields like signPub/boxPub verbatim)
  *   data/accounts/<accountId>/sessions/<deviceId>.jsonl
  *
- * 写盘是追加；读时按 id 合并：两者都有 updatedAt 时取更新的行（相同/缺失仍按后行覆盖）。
- * 合并结果按文件整份缓存在内存：第一次用到时读一次，之后读全走内存；写穿透（先追加落盘，成功后再改缓存）。
- * 迁移合并也必须走这条写穿透路径，不能绕过缓存直接改文件（否则随后的压缩会用旧缓存整份重写）。
- * 进程运行期间手改这些文件不会被看到，要重启 relay。缓存里的行是共享对象，调用方只读。
- * full 对账：帧内 upsert，帧内缺失的活动位清掉，removed 写墓碑。截断帧不做“缺失置假”。
+ * Writes append; reads merge by id (newer updatedAt wins when both exist; ties/missing fall back to later row).
+ * Merged maps are cached per file in memory: read once on first use, then served from memory; writes are write-through
+ * (append to disk first, then update cache). Migration merges must use the same write-through path so later compaction
+ * never rewrites from a stale cache. Manual edits while running are ignored until restart. Cached rows are shared; treat as read-only.
+ * full reconciliation: upsert present rows, clear active on missing rows, tombstone removed rows. Truncated frames skip clearing missing rows.
  */
 const fs = require("node:fs");
 const path = require("node:path");
@@ -23,7 +23,7 @@ const crypto = require("node:crypto");
 
 const DEFAULT_ACCOUNT = "admin";
 
-/** accountId / deviceId 落盘名：只留 [A-Za-z0-9_-]，其余变 _，最长 64 */
+/** Safe disk key for accountId / deviceId: keep [A-Za-z0-9_-], replace others with _, append short hash */
 function safeKey(id) {
   const raw = String(id == null ? "" : id);
   const sanitized = raw.replace(/[^A-Za-z0-9_-]/g, "_").slice(0, 48) || "_";
@@ -46,8 +46,8 @@ function readMap(file) {
     try {
       const record = JSON.parse(trimmed);
       if (record && typeof record.id === "string" && record.id) {
-        // 同一 id 以 updatedAt 新者为准：文件可能被旧版本/迁移/手改留下"新行在前、旧行在后"，
-        // 不能盲目让后行覆盖前行。时间相同或缺省时仍按追加顺序（后者胜）。
+        // Prefer newer updatedAt for the same id: migrations or manual edits can leave newer rows before older ones;
+        // ties or missing timestamps still follow append order (later wins).
         const previous = map.get(record.id);
         const recordAt = num(record.updatedAt, null);
         const previousAt = previous ? num(previous.updatedAt, null) : null;
@@ -55,7 +55,7 @@ function readMap(file) {
         map.set(record.id, record);
       }
     } catch {
-      /* 单行损坏跳过，不让坏行挡住后面的更新 */
+      /* Skip corrupted lines so one bad line doesn't block subsequent updates */
     }
   }
   return map;
@@ -67,7 +67,7 @@ function appendRows(file, rows) {
   fs.appendFileSync(file, rows.map((row) => JSON.stringify(row)).join("\n") + "\n", "utf8");
 }
 
-/** 关键小文件 fsync（令牌签发/撤销必须扛断电：撤销行丢了等于令牌复活）。失败只告警。 */
+/** fsync critical small files (token issuance/revocation must survive power loss so revocations don't revert). Warns on failure. */
 function fsyncFile(file) {
   let fd;
   try {
@@ -75,7 +75,7 @@ function fsyncFile(file) {
     fs.fsyncSync(fd);
     return true;
   } catch (fsyncError) {
-    console.warn("[index] fsync 失败（数据可能只在页缓存）:", file, fsyncError.message);
+    console.warn("[index] fsync failed (data may reside only in page cache):", file, fsyncError.message);
     return false;
   } finally {
     if (fd !== undefined) { try { fs.closeSync(fd); } catch {} }
@@ -84,8 +84,8 @@ function fsyncFile(file) {
 
 const dirFsyncWarned = new Set();
 
-/** fsync 目录：rename 的目录项不会跟着文件 fsync 一起落盘，掉电后旧文件/旧名字可能"复活"
- *  （索引重写后已删除的会话行回来）。不支持目录 fsync 的平台只告警一次并降级为尽力而为。 */
+/** fsync directory: rename directory entries don't flush with file fsync, so power loss could resurrect
+ *  deleted session rows. Platforms without directory fsync warn once and degrade to best-effort. */
 function fsyncDir(directoryPath) {
   let fd;
   try {
@@ -95,7 +95,7 @@ function fsyncDir(directoryPath) {
   } catch (dirFsyncError) {
     if (!dirFsyncWarned.has(directoryPath)) {
       dirFsyncWarned.add(directoryPath);
-      console.warn("[index] 目录 fsync 失败（目录项耐久降级为尽力而为）:", directoryPath, dirFsyncError.message);
+      console.warn("[index] directory fsync failed (directory durability degraded to best-effort):", directoryPath, dirFsyncError.message);
     }
     return false;
   } finally {
@@ -104,28 +104,27 @@ function fsyncDir(directoryPath) {
 }
 
 /**
- * 追加多了就把当前合并结果重写成一份，避免文件无限变长、每次查询都同步扫全文件。
- * 墓碑在保留若干天后随压缩丢掉（读侧按 id 合并，丢旧墓碑不影响正确性，只是"复活"窗口结束）。
+ * Rewrite the merged map once appends accumulate, avoiding unbounded growth and slow full scans.
+ * Old tombstones are dropped during compaction after the retention window (readers merge by id).
  */
 const COMPACT_MIN_BYTES = 256 * 1024;
 const COMPACT_TOMBSTONE_KEEP_MS = 7 * 24 * 3600 * 1000;
 const COMPACT_MIN_INTERVAL_MS = 60 * 1000;
 const lastCompactAt = new Map();
 
-// 已排队的一次性整文件重写（按文件去重）。写路径只负责"登记"，真正的 stringify/写盘/rename/fsync
-// 放到本轮消息处理之后：名册与令牌的写全是同步落盘的（令牌撤销必须 fsync，见 _writeTokens），
-// 不能再让一次 256KB+ 的整文件重写挡在这次写入的返回上（报告：写入全在消息线程同步刷盘 + 整文件重写）。
+// Queued one-shot full-file rewrites (deduped by file). Write paths only enqueue; stringify/write/rename/fsync
+// run after the current message turn so a 256KB+ rewrite never blocks synchronous token/roster writes.
 const pendingCompacts = new Set();
 
-/** 把整文件重写排到本轮事件循环之后。pending 期间同文件只排一次（多次 append 自动合并成一次重写）；
- *  执行时由 run 重新取一次最新缓存，避免用排队前的旧表把期间的新行/墓碑整份抹掉。 */
-function scheduleRewrite(file, run, failText = "[index] 索引压缩失败（已保留原文件，本次写入仍成功）:") {
+/** Schedule a full-file rewrite on the next event-loop turn. Coalesced per file while pending;
+ *  `run` re-reads the latest cache at execution time so new rows/tombstones aren't overwritten. */
+function scheduleRewrite(file, run, failText = "[index] index compaction failed (original file kept; write succeeded):") {
   if (pendingCompacts.has(file)) return false;
   pendingCompacts.add(file);
   setImmediate(() => {
     pendingCompacts.delete(file);
     try {
-      // 文件在排队期间被迁移/删除（目录改名、旧目录合并）：不能凭空重建一份空文件。
+      // File was moved/deleted while queued (e.g., dir rename/merge): never recreate an empty file.
       if (!fs.existsSync(file)) return;
       run();
     } catch (rewriteError) {
@@ -135,18 +134,16 @@ function scheduleRewrite(file, run, failText = "[index] 索引压缩失败（已
   return true;
 }
 
-// device-tokens.jsonl 是追加文件：每次配对/撤销都追加一行，旧行永远不删。
-// 超过阈值时原子重写为"当前有效令牌 + 近期撤销行"；保留窗口外的撤销行可以丢——
-// 令牌校验只认表中的行，丢掉旧撤销行不会让任何旧令牌重新有效，只是错误码从
-// device_revoked 退化成 auth_failed。
+// device-tokens.jsonl is append-only (each pair/revoke appends a row). Past threshold, atomically rewrite
+// keeping active tokens plus recent revocations; dropping expired revocations never revives old tokens
+// (their absence just maps to auth_failed instead of device_revoked).
 const TOKEN_COMPACT_MIN_BYTES = 256 * 1024;
 const TOKEN_COMPACT_MIN_INTERVAL_MS = 60 * 1000;
 const TOKEN_REVOKED_KEEP_MS = 30 * 24 * 3600 * 1000;
 const lastTokenCompactAt = new Map();
 
-/** 按 map 的当前内容整文件原子重写（tmp + rename + fsync + 父目录 fsync），不做大小门槛。
- *  压缩（_compactIfLarge）、令牌压缩与 forgetSession（删会话留最小墓碑，P9 B）共用这一份落盘方式，
- *  避免三处各写一遍临时文件逻辑。失败时清掉半成品临时文件再抛给调用方处理。 */
+/** Atomically rewrite a file from a map (tmp + fsync + rename + parent dir fsync), ignoring size thresholds.
+ *  Shared by _compactIfLarge, token compaction, and forgetSession (P9 B). Cleans up temp file on failure. */
 function rewriteFromMap(file, map) {
   const rows = [...map.values()];
   const body = rows.length ? rows.map((row) => JSON.stringify(row)).join("\n") + "\n" : "";
@@ -155,19 +152,19 @@ function rewriteFromMap(file, map) {
   try {
     fs.writeFileSync(temporaryFile, body, { mode: 0o600 });
     try { fs.chmodSync(temporaryFile, 0o600); } catch {}
-    // 先把临时文件正文刷盘再 rename，避免掉电后目标文件变成空/半截内容（L-3）。
+    // Flush temp file contents before rename so power loss never leaves an empty/truncated target (L-3).
     fsyncFile(temporaryFile);
     fs.renameSync(temporaryFile, file);
   } catch (writeError) {
     try { fs.unlinkSync(temporaryFile); } catch {}
     throw writeError;
   }
-  // rename 只改了目录项：不同步父目录的话，掉电后旧文件可能还在（forgetSession 删掉的会话行"复活"）。
+  // fsync the parent dir after rename so power loss can't resurrect the pre-forgetSession file.
   fsyncDir(path.dirname(file));
   return rows.length;
 }
 
-/** 最小墓碑的形状（P2-3）：只有 kind/id/deleted/updatedAt 四个键，不能带会话名/路径等旧行字段。 */
+/** Minimal tombstone shape (P2-3): exactly {kind, id, deleted, updatedAt}, with no session name/path fields. */
 function isMinimalTombstone(row) {
   if (!row || row.deleted !== true || row.kind !== "session") return false;
   const keys = Object.keys(row);
@@ -175,9 +172,8 @@ function isMinimalTombstone(row) {
   return keys.every((key) => key === "kind" || key === "id" || key === "deleted" || key === "updatedAt");
 }
 
-/** 「路径在 root 下」判断（P9 B 的 deviceScope 对账用）：按设备平台归一后比较前缀，
- *  要求完全相等或前缀后面紧跟分隔符（设备是 macOS 时大小写不敏感、Windows 反斜杠当分隔符）。
- *  懒加载 devices.js：index 是底层模块，devices 反向依赖 index，顶层 require 会成环。 */
+/** Check whether candidatePath is under root (for P9 B deviceScope reconciliation), normalized by device platform.
+ *  Lazy-requires devices.js to break the circular dependency (devices imports index). */
 function pathUnderRoot(root, candidatePath, platform) {
   if (typeof root !== "string" || typeof candidatePath !== "string" || !root || !candidatePath) return false;
   let normPath;
@@ -194,7 +190,7 @@ function pathUnderRoot(root, candidatePath, platform) {
   return normalizedCandidate.startsWith(prefix);
 }
 
-/** 旧版落盘名（safeKey 加 hash 后缀之前）：只清洗、截断到 64。升级迁移用。 */
+/** Legacy disk key (before safeKey added the hash suffix): sanitize and truncate to 64 chars. Used for migration. */
 function legacyKey(id) {
   const raw = String(id == null ? "" : id);
   const sanitized = raw.replace(/[^A-Za-z0-9_-]/g, "_").slice(0, 64);
@@ -229,21 +225,21 @@ function cleanFirstMessageEnc(value) {
 
 class AccountIndex {
   /**
-   * @param {string} accountsDir 索引根目录（其下是 index.jsonl 与 <accountId>/）
+   * @param {string} accountsDir index root directory (contains index.jsonl and <accountId>/)
    */
   constructor(accountsDir) {
     this.dir = accountsDir;
-    /** @type {Map<string, number>} 每设备最近一次被接受的 manifest 帧 updatedAt */
+    /** @type {Map<string, number>} latest accepted manifest updatedAt per device */
     this.lastManifestAt = new Map();
-    /** @type {Map<string, Map<string, object>>} 账号 → (令牌 hash → 行)；整份常驻内存，写穿透 */
+    /** @type {Map<string, Map<string, object>>} accountId -> (token hash -> row); memory-resident, write-through */
     this.tokenCache = new Map();
-    /** @type {Map<string, Map<string, object>>} 文件路径 → (id → 合并后的行) */
+    /** @type {Map<string, Map<string, object>>} file path -> (id -> merged row) */
     this.fileCache = new Map();
     fs.mkdirSync(this.dir, { recursive: true });
     this._migrateLegacyNames();
   }
 
-  /** 文件的合并结果（缓存）。读失败（ENOENT 以外）照常抛出且不缓存，下次再试 */
+  /** Cached merged map for a file. Non-ENOENT read errors propagate without caching. */
   _map(file) {
     let map = this.fileCache.get(file);
     if (!map) {
@@ -253,7 +249,7 @@ class AccountIndex {
     return map;
   }
 
-  /** 追加行：先落盘，成功后再进缓存；没有新行也照样检查要不要压缩 */
+  /** Append rows: write to disk first, then update cache; check compaction threshold even when no rows are added. */
   _append(file, rows) {
     const map = this._map(file);
     if (rows.length) {
@@ -263,10 +259,8 @@ class AccountIndex {
     this._compactIfLarge(file);
   }
 
-  /** 压缩是「追加成功之后的整理」，失败不能回传成这次写入失败：行已经在文件里，
-   *  上层若据此跳过墓碑清理/列表广播，用户看到的状态就与磁盘不一致（报告 relay 中-14）。
-   *  整文件重写排到本轮之后（scheduleRewrite），执行时重新取缓存：期间 forgetSession 可能刚
-   *  换过 map，用排队前的旧表整份重写会把墓碑抹掉。 */
+  /** Compaction is post-append housekeeping; failures must never report the write as failed (audit relay mid-14).
+   *  Scheduled via scheduleRewrite so execution re-reads the latest cache (avoiding wiping a concurrent forgetSession). */
   _compactIfLarge(file) {
     let size = 0;
     try { size = fs.statSync(file).size; } catch { return; }
@@ -286,8 +280,7 @@ class AccountIndex {
     });
   }
 
-  /** 目录整体改名/迁移后，丢弃该目录下各文件的缓存（含曾经 ENOENT 缓存的空表），
-   *  避免整目录改名后仍用旧缓存并在压缩时整份重写。 */
+  /** Drop cached maps under a directory (including empty maps cached from ENOENT) after a rename/migration. */
   _forgetDir(directoryPath) {
     const prefix = directoryPath + path.sep;
     for (const file of this.fileCache.keys()) {
@@ -296,9 +289,9 @@ class AccountIndex {
   }
 
   /**
-   * 迁移合并：新文件没有的 id、或旧行 updatedAt 更新的，追加到新文件末尾。
-   * **必须走 _append / _map**：直接 readMap+appendRows 会绕过 fileCache，随后压缩
-   * 可能拿旧缓存整份重写，把刚合并进来的历史抹掉。合并完旧文件改名留档，不删除。
+   * Migration merge: append rows missing from `to` or with newer updatedAt.
+   * Must go through _append / _map so fileCache stays consistent with later compactions.
+   * Renames the source file as a backup instead of deleting it.
    */
   _mergeJsonlInto(from, to, stamp) {
     const sourceRows = readMap(from);
@@ -313,7 +306,7 @@ class AccountIndex {
     return rows.length;
   }
 
-  /** safeKey 加 hash 后缀前写的账号目录/会话文件，按文件里的原始 id 重命名，避免升级后历史索引变孤儿。 */
+  /** Rename legacy pre-hash account dirs/session files using original ids so history isn't orphaned after upgrade. */
   _migrateLegacyNames() {
     let accounts = [];
     try {
@@ -327,8 +320,8 @@ class AccountIndex {
     for (const account of accounts) this._migrateAccountDir(account.id, stamp);
   }
 
-  /** 单个账号的旧目录迁移：先改名 sessions/ 里的会话文件，再改名/合并账号目录本身——
-   *  这个顺序下任何一步崩溃，重跑都能继续（已改名的文件被 existsSync 守卫跳过）。 */
+  /** Migrate one legacy account directory: rename sessions/ files first, then rename/merge the account dir
+   *  so a crash at any step is resumable on restart. */
   _migrateAccountDir(accountId, stamp) {
     const id = this._accountId(accountId);
     const from = path.join(this.dir, legacyKey(id));
@@ -337,14 +330,13 @@ class AccountIndex {
     const hasLegacyDir = fs.existsSync(from);
     const hasCurrentDir = fs.existsSync(to);
     if (!hasLegacyDir) return;
-    // 目标目录不存在 = 下面会整目录改名。先清掉目标路径下可能缓存过的空表（以前读 ENOENT 留下的），
-    // 否则改名后读路径会拿空缓存，压缩时把刚搬进来的历史整份抹掉。
+    // Before renaming the whole directory, evict any empty ENOENT entries cached under the target path.
     if (!hasCurrentDir) this._forgetDir(to);
     try {
       if (hasCurrentDir) this._mergeLegacyDir(from, to, stamp);
       else fs.renameSync(from, to);
     } catch (migrationError) {
-      console.error("[index] 账号目录迁移失败:", id, migrationError.message);
+      console.error("[index] failed to migrate account directory:", id, migrationError.message);
       return;
     }
     const accountDir = to;
@@ -362,14 +354,14 @@ class AccountIndex {
         if (legacySessionFile !== currentSessionFile && fs.existsSync(legacySessionFile) && !fs.existsSync(currentSessionFile)) fs.renameSync(legacySessionFile, currentSessionFile);
         else if (legacySessionFile !== currentSessionFile && fs.existsSync(legacySessionFile) && fs.existsSync(currentSessionFile)) this._mergeJsonlInto(legacySessionFile, currentSessionFile, stamp);
       } catch (sessionMigrationError) {
-        console.error("[index] 会话文件迁移失败:", deviceRow.id, sessionMigrationError.message);
+        console.error("[index] failed to migrate session file:", deviceRow.id, sessionMigrationError.message);
       }
     }
   }
 
   /**
-   * 新旧两个账号目录同时存在（升级后又回滚到旧版写过一段、再升级）：
-   * 旧目录里的设备名册和会话清单按 updatedAt 合并进新目录，旧目录改名留档。不能直接跳过，否则这段时间的索引变孤儿。
+   * When both legacy and current account directories exist (upgrade -> rollback -> upgrade),
+   * merge device roster and session manifest by updatedAt and archive the legacy directory.
    */
   _mergeLegacyDir(from, to, stamp) {
     const fromDevices = path.join(from, "devices.jsonl");
@@ -403,7 +395,7 @@ class AccountIndex {
     fs.renameSync(from, from + ".migrated-" + stamp);
   }
 
-  /** 按 deviceId 反查它登记在哪个账号下（device_register / session_manifest 绑定账号用）。 */
+  /** Look up which account owns a given deviceId (used by device_register / session_manifest binding). */
   findDevice(deviceId) {
     if (typeof deviceId !== "string" || !deviceId.trim()) return null;
     const id = deviceId.trim();
@@ -414,12 +406,12 @@ class AccountIndex {
       return null;
     }
     for (const account of accounts) {
-      // 某个账号名册读不了（权限/被换成目录）时不能让整个反查失败：跳过它继续找
+      // Skip unreadable account rosters instead of failing the entire reverse lookup.
       let row = null;
       try {
         row = this.getDeviceRow(account.id, id);
       } catch (rosterError) {
-        console.error("[index] findDevice 读账号名册失败:", account.id, rosterError.message);
+        console.error("[index] findDevice failed to read account roster:", account.id, rosterError.message);
       }
       if (row) return { accountId: account.id, row };
     }
@@ -438,14 +430,13 @@ class AccountIndex {
   _accountDir(accountId) {
     const id = this._accountId(accountId);
     const to = path.join(this.dir, safeKey(id));
-    // 懒迁移：构造函数的扫描只覆盖 index.jsonl 里有 account 行的账号，而 upsertDevice /
-    // applyManifest 建目录时不写 account 行——这类目录只能在这里按"访问时的账号名"兜底迁移，
-    // 否则升级后读路径全指向新名字，旧目录永久孤儿、该账号清单对 UI 直接消失。
+    // Lazy migration: constructor scans only index.jsonl account rows, while upsertDevice / applyManifest
+    // create dirs without writing index.jsonl rows; catch those dirs on first access.
     try {
       const from = path.join(this.dir, legacyKey(id));
       if (from !== to && !fs.existsSync(to) && fs.existsSync(from)) this._migrateAccountDir(id, Date.now());
     } catch (lazyMigrationError) {
-      console.error("[index] 账号目录懒迁移失败:", id, lazyMigrationError.message);
+      console.error("[index] lazy account directory migration failed:", id, lazyMigrationError.message);
     }
     return to;
   }
@@ -475,7 +466,7 @@ class AccountIndex {
   /**
    * @param {string} accountId
    * @param {{id:string, name?:string, platform?:string, projects?:string[], lastAttachAt?:number, pairedAt?:number, updatedAt?:number}} device
-   *   firstSeenAt 不接受客户端上报：只在第一次登记时由服务端写入。
+   *   firstSeenAt is never accepted from clients; written server-side on first registration.
    */
   upsertDevice(accountId, device, now = Date.now()) {
     if (!device || typeof device.id !== "string" || !device.id.trim()) {
@@ -484,13 +475,13 @@ class AccountIndex {
     const id = device.id.trim();
     const file = this._devicesFile(accountId);
     const prev = this._map(file).get(id) || {};
-    // 客户端给的时间不可信：未来时间会把设备行顶到最前并躲过 stale 淘汰，统一夹到服务端当前时间。
+    // Clamp untrusted client timestamps to server now so future dates can't pin rows or evade stale checks.
     const updatedAt = Math.min(num(device.updatedAt, now), now);
     if (Number.isFinite(Number(prev.updatedAt)) && updatedAt < Number(prev.updatedAt)) {
       return { ok: true, stale: true, row: prev };
     }
-    // 首次连接时间：第一次登记时写入，之后每次 attach 都保留同一个值，展示顺序不会随最近活跃变化。
-    // 老索引行没有这个字段：按 pairedAt → lastAttachAt 回退（0 视为缺失），都没有才用本次登记时间。
+    // First-seen timestamp: written once and preserved on subsequent attaches so ordering stays stable.
+    // Legacy rows fall back to pairedAt -> lastAttachAt (0 treated as missing), else now.
     const prevFirstSeen = num(prev.firstSeenAt, 0);
     const prevPairedAt = num(prev.pairedAt, 0);
     const prevLastAttach = num(prev.lastAttachAt, 0);
@@ -507,17 +498,16 @@ class AccountIndex {
       name: device.name != null ? String(device.name) : (prev.name || ""),
       platform: device.platform != null ? String(device.platform) : (prev.platform || ""),
       projects: Array.isArray(device.projects) ? device.projects.map((project) => String(project)) : (Array.isArray(prev.projects) ? prev.projects : []),
-      // 客户端给的时间不可信：未来时间会把设备永久置顶（参考 applyManifest 对帧时间的夹取）
+      // Clamp untrusted client timestamps so future dates cannot pin the device at the top
       lastAttachAt: Math.min(num(device.lastAttachAt, num(prev.lastAttachAt, now)), now),
-      // 配对过的设备留一个不可逆标记：撤销令牌后 legacy 也不能再冒用它（令牌可以删，身份不能回退）
+      // Irreversible pairing marker: revoking tokens must not let legacy auth spoof this device again
       pairedAt: num(device.pairedAt, num(prev.pairedAt, 0)),
       firstSeenAt,
       updatedAt,
     };
-    // 加密地基（阶段 0）：设备公钥名册字段 keys{sign{alg,pub,addedAt,revokedAt?}, box{alg,pub}}
-    // 与历史指纹 prevKeyFps[] 只做原样保留——本阶段不读、不验、不解释（登记与校验是阶段 1 的事）。
-    // 输入显式带了就以输入为准，没带就继承旧行：绝不能让一次普通 upsert 把已登记的公钥抹掉。
-    // 两边都没有时不写这两个键，老设备行的落盘形状逐字节不变。
+    // Crypto foundation (phase 0): preserve device public key roster fields keys{sign{alg,pub,addedAt,revokedAt?}, box{alg,pub}}
+    // and prevKeyFps[] verbatim. Explicit input wins, otherwise inherit previous row so ordinary upserts never wipe keys.
+    // Omit both fields when neither side has them to keep legacy rows byte-identical.
     if (device.keys != null) row.keys = device.keys;
     else if (prev.keys != null) row.keys = prev.keys;
     if (Array.isArray(device.prevKeyFps)) row.prevKeyFps = device.prevKeyFps;
@@ -542,11 +532,9 @@ class AccountIndex {
   }
 
   /**
-   * 观看端名册（加密地基阶段 0）：行形状 {kind:"viewer", id, viewerId, name?, signPub, boxPub,
-   * admin, createdAt, revokedAt?}，id 与 viewerId 同值（readMap 按 id 合并，与其它名册同纪律）。
-   * 本阶段只提供读写能力、没有任何调用方：字段一律原样保留——写入时新行同名字段覆盖旧行、
-   * 未提及字段继承旧行，将来增删字段（如 keys 包裹）进出不丢、不必再改这里。
-   * 时间口径同 upsertDevice：updatedAt 夹到服务端当前时间，旧帧不覆盖新行。
+   * Viewer roster (crypto foundation phase 0): row shape {kind:"viewer", id, viewerId, name?, signPub, boxPub,
+   * admin, createdAt, revokedAt?} with id === viewerId. Preserves fields verbatim (new fields override, omitted
+   * fields inherit from previous row). updatedAt is clamped to server now like upsertDevice.
    */
   upsertViewer(accountId, viewer, now = Date.now()) {
     if (!viewer || typeof viewer.viewerId !== "string" || !viewer.viewerId.trim()) {
@@ -606,15 +594,14 @@ class AccountIndex {
         const record = JSON.parse(trimmed);
         if (record && record.kind === "token" && typeof record.hash === "string" && typeof record.deviceId === "string") map.set(record.hash, record);
       } catch {
-        /* 单行损坏跳过 */
+        /* Skip corrupted line */
       }
     }
     this.tokenCache.set(id, map);
     return map;
   }
 
-  /** 先落盘再进缓存：写失败时内存不会领先于文件。令牌/撤销行 fsync 后才更新缓存，
-   *  断电不会让刚撤销的令牌复活。 */
+  /** Write to disk before updating cache so memory never leads disk; fsync tokens/revocations so power loss can't resurrect revoked tokens. */
   _writeTokens(accountId, rows) {
     if (!rows.length) return;
     const file = this._tokensFile(accountId);
@@ -627,11 +614,9 @@ class AccountIndex {
   }
 
   /**
-   * 令牌文件只在写路径压缩：先把新增行追加落盘（失败会抛出，调用方按原样处理），
-   * 再按阈值原子重写。这样即使压缩写失败，刚追加的行仍在文件里，内存缓存也已更新。
-   * 保留全部未撤销行 + 30 天内的撤销行；旧撤销行丢弃后仍不可用（不在表里 = auth_failed）。
-   * 整文件重写排到本轮之后：真正耐久的只有前面那次 append+fsync；压缩只是体积整理，
-   * 不必挡在配对/撤销请求的同步返回上（报告：令牌写入全在消息线程同步刷盘 + 整文件重写）。
+   * Compact device-tokens.jsonl on the write path only: append+fsync already made new rows durable,
+   * so atomically rewriting past threshold is scheduled on the next tick (keeps active tokens plus
+   * 30 days of revocations; older revoked tokens remain rejected as auth_failed).
    */
   _compactTokensIfLarge(accountId) {
     const file = this._tokensFile(accountId);
@@ -654,23 +639,23 @@ class AccountIndex {
       const temporaryFile = file + ".tmp";
       try {
         fs.writeFileSync(temporaryFile, body, { encoding: "utf8", mode: 0o600 });
-        if (!fsyncFile(temporaryFile)) throw new Error("临时文件 fsync 失败");
+        if (!fsyncFile(temporaryFile)) throw new Error("temp file fsync failed");
         fs.renameSync(temporaryFile, file);
-        // rename 的目录项也要同步，否则掉电后旧的（更大的）令牌文件可能回来。
+        // fsync parent dir after rename so power loss cannot restore the old larger token file.
         fsyncDir(path.dirname(file));
       } catch (compactError) {
-        console.warn("[index] 令牌文件压缩失败（保留原文件）:", compactError.message);
+        console.warn("[index] token file compaction failed (original file kept):", compactError.message);
         try { fs.unlinkSync(temporaryFile); } catch {}
         return false;
       }
-      // 压缩成功后把已丢弃的旧撤销行也从缓存里删掉，保持内存与磁盘一致
+      // Drop discarded old revocations from cache so memory matches disk
       const kept = new Set(rows.map((row) => row.hash));
       for (const hash of [...map.keys()]) if (!kept.has(hash)) map.delete(hash);
       return true;
     });
   }
 
-  /** 账号下全部令牌行（含已作废的）：{kind, deviceId, hash, createdAt, revokedAt?} */
+  /** All token rows for an account (including revoked): {kind, deviceId, hash, createdAt, revokedAt?} */
   deviceTokens(accountId) {
     return [...this._tokens(accountId).values()];
   }
@@ -680,7 +665,7 @@ class AccountIndex {
     return false;
   }
 
-  /** 作废设备的全部有效令牌，返回作废条数 */
+  /** Revoke all active tokens for a device; returns number revoked */
   revokeDeviceTokens(accountId, deviceId, now = Date.now()) {
     const rows = [];
     for (const row of this._tokens(accountId).values()) {
@@ -690,7 +675,7 @@ class AccountIndex {
     return rows.length;
   }
 
-  /** 给设备登记新令牌（hash = sha256 hex）：同一设备之前的令牌一并作废 */
+  /** Issue a new device token (hash = sha256 hex) and revoke any prior tokens for the same device */
   issueDeviceToken(accountId, deviceId, hash, now = Date.now()) {
     const rows = [];
     for (const row of this._tokens(accountId).values()) {
@@ -745,14 +730,12 @@ class AccountIndex {
       kind: "session",
       id: String(sourceRow.id),
       path: sourceRow.path != null ? String(sourceRow.path) : (previous.path || ""),
-      // name 为 null 或 "" 表示未命名，写成空字符串盖掉旧名字；缺省（undefined）沿用旧名字。
+      // null or "" clears the session name; undefined inherits the previous name.
       name: sourceRow.name === null || sourceRow.name === "" ? "" : (sourceRow.name != null ? String(sourceRow.name) : (previous.name || "")),
       cwd: sourceRow.cwd != null ? String(sourceRow.cwd) : (previous.cwd || ""),
       firstMessage,
-      // fork 谱系（R3-3 第 3 项）：父会话路径随清单行透传。口径同 name（第 3 轮审查 C-4）：
-      // 帧带字符串 = 新值（空串归一为 null）；帧显式 null = 父指针已不存在，盖掉旧值；
-      // 只有字段缺省（undefined，增量帧不带该行字段时）才沿用旧行。旧写法用 != null
-      // 把"显式 null"与"缺省"混同，父指针一旦存下就永不能被新帧清掉。
+      // fork lineage (R3-3 item 3): same rule as name (round 3 review C-4) --
+      // string sets new value (empty -> null), explicit null clears it, undefined inherits previous row.
       parentSession: sourceRow.parentSession === undefined
         ? (previous.parentSession != null ? previous.parentSession : null)
         : (sourceRow.parentSession ? String(sourceRow.parentSession) : null),
@@ -776,7 +759,7 @@ class AccountIndex {
    * @param {string} deviceId
    * @param {{full?:boolean, updatedAt?:number, sessions?:object[], removed?:string[], truncated?:boolean}} manifest
    * @param {number} [nowAt]
-   * @param {{root:string, platform?:string}|null} [deviceScope] 只有 attach 窗口发的全量帧才传（P9 B）
+   * @param {{root:string, platform?:string}|null} [deviceScope] supplied only on full frames from attach (P9 B)
    * @returns {{ok:boolean, reason?:string, stale?:boolean, written?:number, skipped?:number, tombstoned?:string[]}}
    */
   applyManifest(accountId, deviceId, manifest, nowAt = Date.now(), deviceScope = null) {
@@ -785,22 +768,20 @@ class AccountIndex {
     if (!account || !device) return { ok: false, reason: "missing_id" };
     if (!manifest || !Array.isArray(manifest.sessions)) return { ok: false, reason: "bad_sessions" };
 
-    // 客户端给的 updatedAt 不可信：未来时间会把 lastManifestAt 顶到十年后，
-    // 之后真实帧全部被判 manifest_stale，索引永久卡死。统一夹到服务端当前时间。
+    // Clamp untrusted client updatedAt to server now so future dates can't stall subsequent manifests as manifest_stale.
     const frameAt = Math.min(num(manifest.updatedAt, 0), nowAt);
     const memKey = this._key(account, device);
     const prevFrameAt = Math.min(this.lastManifestAt.get(memKey) || 0, nowAt);
     if (frameAt < prevFrameAt) return { ok: false, stale: true, reason: "manifest_stale" };
 
     const file = this._sessionsFile(account, device);
-    // 在缓存的副本上对账：写盘成功前缓存不能先变
+    // Reconcile on a copy so cache stays untouched until disk append succeeds
     const map = new Map(this._map(file));
     const full = manifest.full === true;
     const truncated = manifest.truncated === true;
     const removed = Array.isArray(manifest.removed) ? manifest.removed : [];
-    // deviceScope（P9 B）：attach 窗口的全量清单（full && !truncated）才带。带了就以设备目录为权威：
-    // 落在 root 下、这一帧里没出现、还没删除的行打墓碑（设备上删掉/挪走的会话，反向同步到 relay）；
-    // root 以外的行不动（会话目录可能被 PI_CODING_AGENT_SESSION_DIR 改到别处，attach 看不见，不能误删）。
+    // deviceScope (P9 B): sent only on full non-truncated attach manifests. Rows under root missing from this frame
+    // are tombstoned (mirroring deletions/moves on the device); rows outside root are left untouched.
     const scope = deviceScope || (manifest.deviceScope && typeof manifest.deviceScope === "object" ? manifest.deviceScope : null);
     const scopeRoot = scope && typeof scope.root === "string" ? scope.root : "";
     const scopePlatform = scope && typeof scope.platform === "string" ? scope.platform : "";
@@ -829,8 +810,8 @@ class AccountIndex {
       const prev = map.get(id);
       const rowAt = Math.min(num(reportedSession.updatedAt, frameAt || nowAt), nowAt);
       const row = this._sessionFrom(prev, reportedSession, { deleted: false, updatedAt: rowAt });
-      // 设备是权威：deviceScope 帧里重新出现的会话（用户从废纸篓拿了回来等），
-      // 就算之前打了墓碑也要恢复；新行的 updatedAt 必须压过墓碑时间，否则会被 take 当成更旧的丢掉。
+      // Device is authoritative: sessions reappearing in a deviceScope frame (e.g., restored from trash)
+      // override any prior tombstone by bumping updatedAt past it.
       if (scopeRoot && prev && prev.deleted) row.updatedAt = Math.max(row.updatedAt, num(prev.updatedAt, 0) + 1);
       take(id, row, prev);
     }
@@ -841,21 +822,20 @@ class AccountIndex {
       seen.add(id);
       const prev = map.get(id);
       if (prev && prev.deleted) continue;
-      // 墓碑时间用帧时间；行比帧新则丢弃
+      // Use frame timestamp for tombstones; drop if existing row is newer
       if (prev && frameAt < num(prev.updatedAt, 0)) {
         skipped += 1;
         continue;
       }
-      // P2-3：直接写最小墓碑，不沿用上一行的 name/firstMessage/path/cwd——
-      // 否则同一毫秒里 purge 的 forgetSession 提前返回时，会留下带会话名的墓碑。
+      // P2-3: write a minimal tombstone without carrying over name/firstMessage/path/cwd.
       const row = { kind: "session", id, deleted: true, updatedAt: frameAt || nowAt };
       take(id, row, prev);
       tombstoned.push(id);
     }
 
     if (full && !truncated) {
-      // P9 B：deviceScope 的目录对账优先——root 下缺失的会话打墓碑（墓碑时间用帧时间）。
-      // 只处置没出现、没删除的行；root 外或没有 path（无法证明在 root 下）的行一律不动。
+      // P9 B: deviceScope reconciliation runs first -- tombstone missing non-deleted rows under root.
+      // Leave rows outside root or without a path untouched.
       if (scopeRoot) {
         for (const [id, prev] of map) {
           if (seen.has(id) || !prev || prev.deleted) continue;
@@ -877,8 +857,7 @@ class AccountIndex {
           skipped += 1;
           continue;
         }
-        // 只清 active。updatedAt 必须留会话自己的时间：写成帧时间后，
-        // 下一次全量把同一会话再带回来（时间没变）会被当成更旧丢掉，活动位回不来。
+        // Clear active only while preserving the session's own updatedAt so the next full frame can reactivate it.
         const row = this._sessionFrom(prev, prev, { deleted: false, updatedAt: num(prev.updatedAt, 0) });
         row.active = false;
         if (!sameJson(prev, row)) {
@@ -898,9 +877,8 @@ class AccountIndex {
   }
 
   /**
-   * 删掉一个会话在索引里的旧行，只留一条最小墓碑 {kind,id,deleted,updatedAt}（P9 B）：
-   * 会话名、首条消息、路径、目录一律不留。整个文件按 map 原子重写（不设大小门槛，写完 fsync）。
-   * 幂等；重复调用不会刷新更旧的墓碑时间。返回是否落盘成功。
+   * Remove old rows for a session, leaving only a minimal tombstone {kind,id,deleted,updatedAt} (P9 B)
+   * with no name, preview, path, or cwd. Atomically rewrites + fsyncs the file. Idempotent.
    */
   forgetSession(accountId, deviceId, sessionId, at = Date.now()) {
     const account = typeof accountId === "string" ? accountId.trim() : "";
@@ -912,15 +890,14 @@ class AccountIndex {
     const prev = current.get(id);
     const prevAt = num(prev && prev.updatedAt, 0);
     const updatedAt = Math.max(num(at, Date.now()), prevAt);
-    // P2-3：提前返回要求「已有墓碑已经是最小形状」。旧版本（或 applyManifest 旧写法）留下的
-    // 墓碑可能带 name/firstMessage/path/cwd；同一毫秒里时间相等，不重写就会把它留在盘上。
+    // P2-3: short-circuit only when the existing row is already a minimal tombstone (legacy rows may carry metadata).
     if (isMinimalTombstone(prev) && prevAt >= updatedAt) return true;
     const map = new Map(current);
     map.set(id, { kind: "session", id, deleted: true, updatedAt });
     try {
       rewriteFromMap(file, map);
     } catch (tombstoneError) {
-      console.warn("[index] 会话墓碑写盘失败:", id, tombstoneError.message);
+      console.warn("[index] failed to persist session tombstone:", id, tombstoneError.message);
       return false;
     }
     this.fileCache.set(file, map);
@@ -933,7 +910,7 @@ class AccountIndex {
   }
 
   /**
-   * 墓碑不返回。truncated = 未删除总数超过 limit。
+   * Tombstones are excluded. truncated = total non-deleted rows exceeds limit.
    * @returns {{sessions: object[], truncated: boolean, total: number}}
    */
   listSessions(accountId, deviceId, { limit = 200 } = {}) {

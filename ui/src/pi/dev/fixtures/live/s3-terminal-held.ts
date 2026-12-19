@@ -1,6 +1,6 @@
 /**
- * s3/terminal-held：两条命令 3 分钟前结束（早过了保留期：成功 30 秒、失败 60 秒），右侧终端视图打开。
- * 终端视图列本会话跑过的命令、不按保留期移出：两条都有实时条目，用实时条目（带耗时、退出码）；以前这里是空态「还没有运行命令」。
+ * s3/terminal-held: two commands finished 3 minutes ago (past retention: 30s succeeded, 60s failed), with the right-hand terminal pane open.
+ * The terminal pane keeps every command run in the session without evicting by retention: both have live entries, so live entries are used (with duration and exit code); previously this showed the empty state "No commands run yet".
  */
 import type { Block, Item } from "../../../../relay/transcript.ts"
 import type { TerminalItem } from "../../../../chat/capsules/terminalModel.ts"
@@ -28,8 +28,8 @@ function assistant(key: string, at: number, durationMs: number, stopReason: stri
 }
 
 const FAILED = [
-  `✔ 普通价格 (0.4ms)`,
-  `✖ 千分位 (0.6ms)`,
+  `✔ Regular price (0.4ms)`,
+  `✖ Thousands separator (0.6ms)`,
   `  AssertionError [ERR_ASSERTION]: Expected values to be strictly equal:`,
   `  + '¥12345.00'`,
   `  - '¥12,345.00'`,
@@ -38,19 +38,19 @@ const FAILED = [
   `ℹ fail 1`,
   ``,
 ].join("\n")
-const PASSED = [`✔ 普通价格 (0.4ms)`, `✔ 千分位 (0.5ms)`, `ℹ tests 2`, `ℹ pass 2`, `ℹ fail 0`, ``].join("\n")
+const PASSED = [`✔ Regular price (0.4ms)`, `✔ Thousands separator (0.5ms)`, `ℹ tests 2`, `ℹ pass 2`, `ℹ fail 0`, ``].join("\n")
 
 const ITEMS: Item[] = [
-  { kind: "user", key: "u-s3h-1", text: "把千分位修好，跑测试确认", images: [], timestamp: T0, from: "remote", status: "delivered" },
+  { kind: "user", key: "u-s3h-1", text: "Fix the thousands separator and verify with tests", images: [], timestamp: T0, from: "remote", status: "delivered" },
   assistant("a-s3h-2", T0 + 2 * S, 4 * S, "toolUse", [
-    { kind: "text", text: "先跑一遍看现状：" },
+    { kind: "text", text: "Running tests first to see current behavior:" },
     tool("t-s3h-test1", "bash", { command: "node --test format.test.js" }, `${FAILED}\nCommand exited with code 1`, { state: "output-error" }),
   ]),
   assistant("a-s3h-3", T0 + 9 * S, 5 * S, "toolUse", [
-    { kind: "text", text: "千分位没处理，`formatPrice` 里补上 `toLocaleString` 再跑：" },
+    { kind: "text", text: "Thousands separator was missing — adding `toLocaleString` in `formatPrice` and rerunning:" },
     tool("t-s3h-test2", "bash", { command: "node --test format.test.js" }, PASSED),
   ]),
-  assistant("a-s3h-4", T0 + 16 * S, 4 * S, "stop", [{ kind: "text", text: "修好了，2 个测试都通过。" }], 5_600),
+  assistant("a-s3h-4", T0 + 16 * S, 4 * S, "stop", [{ kind: "text", text: "Fixed; both tests pass." }], 5_600),
 ]
 
 const TERMINALS: TerminalItem[] = [
@@ -85,7 +85,7 @@ const TERMINALS: TerminalItem[] = [
 const fixture: PiLiveFixture = {
   id: "s3-terminal-held",
   now: MOCK_NOW,
-  note: "S3 第四轮：结束 3 分钟的两条命令（过了保留期）在终端视图里照列（用实时条目，带耗时），不再变成「还没有运行命令」的空态。",
+  note: "S3 round 4: two commands that finished 3 minutes ago (past retention) remain listed in the terminal pane using their live entries with duration, instead of falling back to the 'No commands run yet' empty state.",
   relay: {
     ...BASE,
     transcript: transcriptOf(ITEMS),

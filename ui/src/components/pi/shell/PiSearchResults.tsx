@@ -5,10 +5,10 @@ import { PiSessionRow, usePiStatic, type PiSessionRowData } from "@/components/p
 
 export interface PiSearchSection {
   key: string
-  /** 分组名："标题匹配 2"、"内容匹配 2 · MacBook Pro" */
+  /** Section label: "Title matches 2", "Content matches 2 · MacBook Pro" */
   label: ReactNode
   rows: PiSessionRowData[]
-  /** 分组末尾的一行（"只搜了最近 50 个会话"、Spinner 搜索中、错误文案） */
+  /** Optional footer note in the section (e.g. "Searched recent 50 sessions only", searching spinner, error text) */
   note?: ReactNode
 }
 
@@ -16,17 +16,17 @@ export interface PiSearchResultsProps {
   variant: "desktop" | "phone"
   sections: PiSearchSection[]
   selectedId?: string
-  /** P4：点一行结果 / Enter（打开会话）。静态态不接 */
+  /** P4: click a result row / press Enter (open session). Ignored in static mode */
   onOpenRow?: (row: PiSessionRowData) => void
-  /** P4 契约：静态态（画廊截图）。不传时取 PiStaticContext */
+  /** P4 contract: static mode (gallery screenshots). Defaults to PiStaticContext */
   static?: boolean
   className?: string
 }
 
 /**
- * 搜索结果（design C10 / C11；compose from kit: SidebarGroup(section 头) + PiSessionRow）。
- * 放进 PiSidebar 的 body 槽：标题匹配（本地过滤）在上，内容匹配（search_session_bodies，点了"在正文中搜索"才有）在下。
- * 命中片段加粗（row.highlight），不用底色（推断）。
+ * Search results (design C10 / C11; composed from kit SidebarGroup header + PiSessionRow).
+ * Placed inside PiSidebar's body slot: title matches (local filter) on top, content matches (search_session_bodies after clicking "Search in bodies") below.
+ * Matching snippets are bolded (row.highlight) without background fill (inferred).
  */
 export function PiSearchResults({ variant, sections, selectedId, onOpenRow, static: staticProp, className }: PiSearchResultsProps) {
   const isStatic = usePiStatic(staticProp)

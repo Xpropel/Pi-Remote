@@ -1,5 +1,5 @@
-// Pi-Remote 设置页 v2 · 第二阶段页面守卫（扩展 / 设备 / 通知 / 快捷键）。
-// 只读源码 + 纯逻辑函数，无浏览器：文案逐字、状态口径、数据接线、录制 / 冲突行为。
+// Pi-Remote Settings v2 · Phase 2 page guards (Extensions / Devices / Notifications / Shortcuts).
+// Source-only + pure logic tests, no browser: exact copy, status semantics, wiring, recording & conflicts.
 import test from "node:test"
 import assert from "node:assert/strict"
 import fs from "node:fs"
@@ -23,53 +23,53 @@ const devicesPage = PAGE("DevicesPage.tsx")
 const notifications = PAGE("NotificationsPage.tsx")
 const shortcutsPage = PAGE("ShortcutsPage.tsx")
 
-test("扩展页：五组齐全、逐字文案、资源列表读写解锁、真实命令", () => {
+test("Extensions page: 5 groups, exact copy, resource read/write unlocked, real commands", () => {
   assert.match(extensions, /data-settings-page="extensions"/)
-  for (const label of ["技能", "MCP 服务器", "提示词模板", "扩展本体", "Pi 包"]) {
-    assert.ok(extensions.includes(`label="${label}"`), `扩展页缺分组「${label}」`)
+  for (const label of ["Skills", "MCP servers", "Prompt templates", "Extension core", "Pi packages"]) {
+    assert.ok(extensions.includes(`label={t("${label}")}`), `Extensions page missing group "${label}"`)
   }
-  assert.equal((extensions.match(/status="bridge"/g) ?? []).length, 0, "扩展页清单与开关已全部解锁，不再标 ◐ 只读")
+  assert.equal((extensions.match(/status="bridge"/g) ?? []).length, 0, "Extensions lists and switches are unlocked")
   assert.match(extensions, /ExtensionResourceModal/)
   assert.match(extensions, /toggleResourceEntry/)
   assert.match(extensions, /togglePackageEntry/)
   assert.match(extensions, /useSettingsDocument/)
   assert.match(extensions, /useSettingsWriter/)
   assert.match(extensions, /skillCommandsPatch/)
-  assert.doesNotMatch(extensions, /SettingsPlaceholder/, "扩展页不得还是占位")
+  assert.doesNotMatch(extensions, /SettingsPlaceholder/, "Extensions page must not remain a placeholder")
 
   for (const copy of [
-    "技能斜杠命令",
-    "把技能注册成 /skill:名字 命令；关闭后仍可手动输入调用",
-    "仅手动调用",
-    "添加技能",
-    "添加 MCP 服务器",
-    "添加模板",
-    "pi-remote 远程",
-    "扩展拥有完整系统权限，请仅安装可信来源",
-    "内置",
-    "MCP 支持",
-    "代码模式 codemode",
-    "工具搜索",
-    "本地模型 llama.cpp",
-    "添加扩展",
-    "尚未安装任何包",
-    "添加包",
+    "Skill slash commands",
+    "Register skills as /skill:name commands; when disabled, you can still invoke them by typing them manually",
+    "Manual invocation only",
+    "Add skill",
+    "Add MCP server",
+    "Add prompt",
+    "pi-remote remote",
+    "Extensions have full system permissions. Only install them from trusted sources.",
+    "Built-in",
+    "MCP support",
+    "Code mode codemode",
+    "Tool search",
+    "Local model llama.cpp",
+    "Add extension",
+    "No packages installed",
+    "Add package",
   ]) {
-    assert.ok(extensions.includes(copy) || extensionsLogic.includes(copy), `扩展页缺文案：${copy}`)
+    assert.ok(extensions.includes(copy) || extensionsLogic.includes(copy), `Extensions page missing copy: ${copy}`)
   }
   assert.match(extensions, /get_commands/)
   assert.match(extensions, /get_mcp_servers/)
   assert.match(extensions, /useSettingsDocument/)
-  assert.doesNotMatch(extensions, /act\.setPref\("/, "扩展页没有本机项，不应写本机偏好")
+  assert.doesNotMatch(extensions, /act\.setPref\("/, "Extensions page has no browser-local prefs")
   assert.doesNotMatch(extensions, /localStorage/)
 })
 
-test("扩展数据层：资源命令去重去内置、仅手动标记、MCP 清单与状态文案", () => {
+test("Extensions data layer: dedupes and strips builtins, manual-only flag, MCP manifest and status text", () => {
   const commands = ext.hostCommandsOf({
     commands: [
-      { name: "review", description: "代码审查", source: "prompt" },
-      { name: "/review", description: "重复项", source: "prompt" },
-      { name: "literature", description: "文献", source: "skill", sourceInfo: { disableModelInvocation: true } },
+      { name: "review", description: "Code review", source: "prompt" },
+      { name: "/review", description: "Duplicate", source: "prompt" },
+      { name: "literature", description: "Literature", source: "skill", sourceInfo: { disableModelInvocation: true } },
       { name: "scrape", source: "skill" },
       { name: "builtin-help", source: "builtin", kind: "builtin" },
       { name: "bad name", source: "skill" },
@@ -92,7 +92,7 @@ test("扩展数据层：资源命令去重去内置、仅手动标记、MCP 清�
   assert.equal(ext.skillDisplayNameOf("/skill:review"), "review")
   assert.equal(ext.promptDisplayNameOf("review"), "/review")
   assert.equal(ext.skillCommandsEnabledOf({ settings: { enableSkillCommands: false } }), false)
-  assert.equal(ext.skillCommandsEnabledOf({ settings: {} }), true, "读不到总闸时保持设计稿开启态")
+  assert.equal(ext.skillCommandsEnabledOf({ settings: {} }), true, "defaults enabled when toggle is absent")
 
   const servers = ext.mcpServersOf({
     servers: [
@@ -103,15 +103,15 @@ test("扩展数据层：资源命令去重去内置、仅手动标记、MCP 清�
     ],
   })
   assert.deepEqual(servers.map((server) => server.name), ["github", "filesystem"])
-  assert.equal(ext.mcpStatusTextOf(servers[0]), "已连接 · 工具直接可用")
-  assert.equal(ext.mcpStatusTextOf(servers[1]), "未连接 · 工具按需查找")
+  assert.equal(ext.mcpStatusTextOf(servers[0]), "Connected · Tools available directly")
+  assert.equal(ext.mcpStatusTextOf(servers[1]), "Not connected · Find tools on demand")
   assert.equal(ext.mcpToneOf(servers[0]), "online")
   assert.equal(ext.mcpToneOf(servers[1]), "offline")
-  assert.equal(ext.mcpExposureTextOf("direct"), "工具直接可用")
-  assert.equal(ext.mcpExposureTextOf("callable"), "工具按需查找")
+  assert.equal(ext.mcpExposureTextOf("direct"), "Tools available directly")
+  assert.equal(ext.mcpExposureTextOf("callable"), "Find tools on demand")
 })
 
-test("设备页：真实名册 / 延迟 / 测试连接 / 本机默认设备，预留项不可用", () => {
+test("Devices page: live roster / latency / test connection / local default device", () => {
   assert.match(devicesPage, /data-settings-page="devices"/)
   assert.match(devicesPage, /relay\.devices/)
   assert.match(devicesPage, /relay\.selectedDeviceId/)
@@ -123,93 +123,93 @@ test("设备页：真实名册 / 延迟 / 测试连接 / 本机默认设备，�
   assert.match(devicesPage, /prefs\.autoConnectDevice/)
   assert.match(devicesPage, /act\.setPref\("autoConnectDevice"/)
   assert.doesNotMatch(devicesPage, /localStorage/)
-  assert.doesNotMatch(devicesPage, /38ms/, "延迟不得写死示例值")
-  assert.match(devicesPage, /deviceLatencyTextOf\(device\.latencyMs\)/, "延迟来自 devices[].latencyMs")
+  assert.doesNotMatch(devicesPage, /38ms/, "latency must never hardcode sample values")
+  assert.match(devicesPage, /deviceLatencyTextOf\(device\.latencyMs\)/, "latency comes from devices[].latencyMs")
   const devicesType = read("ui/src/relay/devices.ts")
-  assert.match(devicesType, /latencyMs: number \| null/, "Device 类型要有 latencyMs:number|null")
-  assert.match(devicesType, /raw\.latencyMs/, "parseDevice 要白名单解析 latencyMs")
-  assert.doesNotMatch(devicesPage, /延迟[\s\S]{0,40}设计预留/, "延迟显示不再标设计预留")
+  assert.match(devicesType, /latencyMs: number \| null/, "Device type must declare latencyMs:number|null")
+  assert.match(devicesType, /raw\.latencyMs/, "parseDevice must parse latencyMs")
+  assert.doesNotMatch(devicesPage, /Latency[\s\S]{0,40}reserved/i, "latency is no longer reserved")
 
-  // 测试连接：真实命令往返；结果显示「设备 ↔ 服务器」
+  // Test connection: real command round-trip showing Device ↔ server
   assert.match(devicesPage, /runDeviceCommand\(device\.id, "get_host_diag"\)/)
   assert.match(devicesPage, /relay\.runCommand\("get_state"\)/)
   assert.match(devicesPage, /DEVICE_RTT_SCOPE/)
   assert.match(devicesPage, /deviceRoundTripTextOf/)
-  assert.match(devicesPage, /正在测试连接/)
+  assert.match(devicesPage, /Testing connection/)
   assert.match(devicesPage, /disabled=\{!device\.online/)
 
-  // 设为默认：纯本机偏好，刷新保持；不再用 ReservedAction
+  // Set as default: browser-local pref, no longer ReservedAction
   assert.match(devicesPage, /prefs\.defaultDeviceId/)
   assert.match(devicesPage, /act\.setPref\("defaultDeviceId"/)
-  assert.match(devicesPage, /默认设备/)
-  assert.doesNotMatch(devicesPage, /ReservedAction/, "测试连接 / 设为默认不再是预留动作")
+  assert.match(devicesPage, /Default device/)
+  assert.doesNotMatch(devicesPage, /ReservedAction/, "test connection / set default are no longer reserved")
 
-  assert.equal((devicesPage.match(/status="reserved"/g) ?? []).length, 0, "已移除托盘/菜单栏死开关")
-  assert.doesNotMatch(devicesPage, /在设备上常驻托盘\/菜单栏|设计预留/)
-  assert.match(devicesPage, /usePreventSleepToggle/, "防休眠开关需接入设备命令桥")
-  assert.match(devicesPage, /再点一次移除/, "撤销要二次确认")
-  assert.match(devicesPage, /测试连接/)
-  assert.match(devicesPage, /设为默认/)
-  assert.match(devicesPage, /当前设备/)
+  assert.equal((devicesPage.match(/status="reserved"/g) ?? []).length, 0, "dead tray switch removed")
+  assert.match(devicesPage, /usePreventSleepToggle/, "prevent sleep uses device command bridge")
+  assert.match(devicesPage, /Click again to remove/, "revoke requires double confirmation")
+  assert.match(devicesPage, /Test connection/)
+  assert.match(devicesPage, /Set as default/)
+  assert.match(devicesPage, /deviceStatusTextOf\(device, current, now\)/)
+  assert.match(PAGE("devicesLogic.ts"), /Current device/)
   assert.match(devicesPage, /pushNotice/)
 
   const deviceBehavior = PAGE("deviceBehavior.ts")
   for (const copy of [
-    "我的设备",
-    "长任务运行时阻止设备睡眠",
-    "新会话自动连上默认设备",
-    "添加设备",
-    "延迟来自设备心跳",
+    "My devices",
+    "Prevent the device from sleeping while long-running tasks run",
+    "Automatically connect new sessions to the default device",
+    "Add device",
+    "Latency is based on device heartbeats",
   ]) {
-    assert.ok(devicesPage.includes(copy) || deviceBehavior.includes(copy), `设备页缺文案：${copy}`)
+    assert.ok(devicesPage.includes(copy) || deviceBehavior.includes(copy), `Devices page missing copy: ${copy}`)
   }
 })
 
-test("设备展示逻辑：平台、今天/昨天/月日、在线与离线状态", () => {
+test("Devices display logic: platform, today/yesterday/date, online and offline states", () => {
   assert.equal(devices.devicePlatformKindOf("darwin"), "mac")
   assert.equal(devices.devicePlatformKindOf("macos"), "mac")
   assert.equal(devices.devicePlatformKindOf("win32"), "windows")
   assert.equal(devices.devicePlatformKindOf("linux"), "linux")
   assert.equal(devices.devicePlatformKindOf("freebsd"), "other")
   assert.equal(devices.platformLabelOf("freebsd"), "freebsd")
-  assert.equal(devices.platformLabelOf(null), "设备")
+  assert.equal(devices.platformLabelOf(null), "Device")
 
   const now = new Date(2026, 9, 28, 10, 0, 0).getTime()
-  assert.equal(devices.lastOnlineTextOf(new Date(2026, 9, 27, 21, 40).getTime(), now), "昨天 21:40")
-  assert.equal(devices.lastOnlineTextOf(new Date(2026, 9, 28, 9, 5).getTime(), now), "今天 09:05")
-  assert.equal(devices.lastOnlineTextOf(new Date(2026, 9, 1, 8, 5).getTime(), now), "10月1日 08:05")
-  assert.equal(devices.lastOnlineTextOf(new Date(2025, 11, 31, 23, 59).getTime(), now), "2025年12月31日 23:59")
+  assert.equal(devices.lastOnlineTextOf(new Date(2026, 9, 27, 21, 40).getTime(), now), "Yesterday 21:40")
+  assert.equal(devices.lastOnlineTextOf(new Date(2026, 9, 28, 9, 5).getTime(), now), "Today 09:05")
+  assert.equal(devices.lastOnlineTextOf(new Date(2026, 9, 1, 8, 5).getTime(), now), "10/1 08:05")
+  assert.equal(devices.lastOnlineTextOf(new Date(2025, 11, 31, 23, 59).getTime(), now), "2025-12-31 23:59")
   assert.equal(devices.lastOnlineTextOf(null, now), "")
   assert.equal(devices.lastOnlineTextOf(Number.NaN, now), "")
 
-  assert.equal(devices.deviceStatusTextOf({ online: true }, true, now), "在线 · 当前设备")
-  assert.equal(devices.deviceStatusTextOf({ online: true }, false, now), "在线")
+  assert.equal(devices.deviceStatusTextOf({ online: true }, true, now), "Online · Current device")
+  assert.equal(devices.deviceStatusTextOf({ online: true }, false, now), "Online")
   assert.equal(
     devices.deviceStatusTextOf({ online: false, lastAttachAt: new Date(2026, 9, 27, 21, 40).getTime() }, false, now),
-    "离线 · 上次在线 昨天 21:40",
+    "Offline · Last online Yesterday 21:40",
   )
-  assert.equal(devices.deviceStatusTextOf({ online: false, lastAttachAt: null }, false, now), "离线")
-  assert.equal(devices.deviceNameOf({ name: "Windows 电脑", platform: "windows" }), "Windows 电脑")
+  assert.equal(devices.deviceStatusTextOf({ online: false, lastAttachAt: null }, false, now), "Offline")
+  assert.equal(devices.deviceNameOf({ name: "Windows PC", platform: "windows" }), "Windows PC")
   assert.equal(devices.deviceNameOf({ name: "", platform: "macos" }), "macOS")
 
-  // 心跳延迟：只显示 relay 给的整数样本；0ms 是合法样本，未知 / 负数 / 非有限值写 —
-  assert.equal(devices.DEVICE_RTT_SCOPE, "设备 ↔ 服务器")
-  assert.equal(devices.deviceLatencyTextOf(38), "延迟 38ms")
-  assert.equal(devices.deviceLatencyTextOf(38.6), "延迟 39ms")
-  assert.equal(devices.deviceLatencyTextOf(0), "延迟 0ms", "0ms 是真实样本，不能当没有")
-  assert.equal(devices.deviceLatencyTextOf(null), "延迟 —")
-  assert.equal(devices.deviceLatencyTextOf(undefined), "延迟 —")
-  assert.equal(devices.deviceLatencyTextOf(Number.NaN), "延迟 —")
-  assert.equal(devices.deviceLatencyTextOf(-1), "延迟 —")
+  // Heartbeat latency: integer ms from relay; 0ms is valid, missing/negative/non-finite renders —
+  assert.equal(devices.DEVICE_RTT_SCOPE, "Device ↔ server")
+  assert.equal(devices.deviceLatencyTextOf(38), "Latency 38ms")
+  assert.equal(devices.deviceLatencyTextOf(38.6), "Latency 39ms")
+  assert.equal(devices.deviceLatencyTextOf(0), "Latency 0ms", "0ms is a real sample")
+  assert.equal(devices.deviceLatencyTextOf(null), "Latency —")
+  assert.equal(devices.deviceLatencyTextOf(undefined), "Latency —")
+  assert.equal(devices.deviceLatencyTextOf(Number.NaN), "Latency —")
+  assert.equal(devices.deviceLatencyTextOf(-1), "Latency —")
   assert.equal(devices.deviceRoundTripTextOf(23.4), "23 ms")
   assert.equal(devices.deviceRoundTripTextOf(0), "0 ms")
   assert.equal(devices.deviceRoundTripTextOf(Number.NaN), "0 ms")
 })
 
-test("通知页：整页纯本地、七项即时持久化、文案与系统桌面通知完整", () => {
+test("Notifications page: browser-local, 7 prefs persisted immediately, copy complete", () => {
   assert.match(notifications, /data-settings-page="notifications"/)
-  assert.equal((notifications.match(/status="(bridge|reserved)"/g) ?? []).length, 0, "通知整页是 ○ 本机项")
-  assert.equal((notifications.match(/localStorage/g) ?? []).length, 0, "页面不直写存储，走 act.setPref")
+  assert.equal((notifications.match(/status="(bridge|reserved)"/g) ?? []).length, 0, "all rows are local")
+  assert.equal((notifications.match(/localStorage/g) ?? []).length, 0, "uses act.setPref instead of localStorage")
   for (const key of [
     "notifyWaiting",
     "notifyError",
@@ -219,29 +219,29 @@ test("通知页：整页纯本地、七项即时持久化、文案与系统桌�
     "notifyBadge",
     "notifySystem",
   ]) {
-    assert.ok(notifications.includes(`act.setPref("${key}"`), `通知页缺 ${key} 的即时写偏好`)
+    assert.ok(notifications.includes(`act.setPref("${key}"`), `Notifications page missing act.setPref("${key}")`)
   }
   for (const copy of [
-    "提醒时机",
-    "等你回答时",
-    "出错时",
-    "任务完成时",
-    "提醒条件",
-    "仅当我不在页面时",
-    "总是提醒",
-    "提示音",
-    "方式",
-    "当前方式",
-    "应用内提醒",
-    "标签页未读角标",
-    "系统桌面通知",
-    "离开页面时通过浏览器发送系统通知（不含对话正文）",
+    "When to remind",
+    "When waiting for your response",
+    "On error",
+    "When task is complete",
+    "Reminder conditions",
+    "Only when I’m away from the page",
+    "Always remind me",
+    "Notification sound",
+    "Method",
+    "Current method",
+    "In-app reminders",
+    "Unread tab badge",
+    "System desktop notification",
+    "Send system notifications through the browser when you leave the page (does not include conversation content)",
   ]) {
-    assert.ok(notifications.includes(copy), `通知页缺文案：${copy}`)
+    assert.ok(notifications.includes(copy), `Notifications page missing copy: ${copy}`)
   }
 })
 
-test("快捷键页：五组动作、点行右键录制、Esc 取消、冲突提示", () => {
+test("Shortcuts page: 5 groups, click keybinding to record, Esc cancels, conflict hint", () => {
   assert.match(shortcutsPage, /data-settings-page="shortcuts"/)
   assert.match(shortcutsPage, /SETTINGS_SHORTCUT_ACTIONS/)
   assert.match(shortcutsPage, /SETTINGS_SHORTCUT_GROUP_LABELS/)
@@ -249,15 +249,15 @@ test("快捷键页：五组动作、点行右键录制、Esc 取消、冲突提�
   assert.match(shortcutsPage, /shortcutConflictTextOf/)
   assert.match(shortcutsPage, /event\.key === "Escape"/)
   assert.match(shortcutsPage, /setRecording\(null\)/)
-  assert.match(shortcutsPage, /aria-label="搜索快捷键"/)
-  assert.match(shortcutsPage, /点任意一行右侧的键位即可改键/)
+  assert.match(shortcutsPage, /aria-label=\{t\("Search keyboard shortcuts"\)\}/)
+  assert.match(shortcutsPage, /Click the keybinding on the right of any row to change it/)
   assert.match(shortcutsPage, /data-shortcut-route=/)
   assert.match(shortcutsPage, /act\.setPref\("shortcuts"/)
   assert.doesNotMatch(shortcutsPage, /localStorage/)
-  assert.doesNotMatch(shortcutsPage, /SettingsShortcutCapture/, "Esc 取消是快捷键页的独立录制器，不复用旧的取消口径")
+  assert.doesNotMatch(shortcutsPage, /SettingsShortcutCapture/, "uses its own recorder instead of legacy component")
 })
 
-test("快捷键纯逻辑：键帽、签名归一、冲突对称、搜索、动作映射", () => {
+test("Shortcuts pure logic: keycaps, signature normalization, conflict symmetry, search, action routes", () => {
   assert.deepEqual(
     shortcuts.chordOf({ key: "n", metaKey: true, ctrlKey: false, altKey: false, shiftKey: true }),
     ["⌘", "⇧", "N"],
@@ -292,18 +292,18 @@ test("快捷键纯逻辑：键帽、签名归一、冲突对称、搜索、动�
   assert.deepEqual(conflicts.globalSearch, ["newSession"])
   assert.equal(conflicts.openSettings, undefined)
   assert.equal(conflicts.sendMessage, undefined)
-  assert.equal(shortcuts.shortcutConflictTextOf(["全局搜索"]), "与「全局搜索」冲突")
+  assert.equal(shortcuts.shortcutConflictTextOf(["Global search"]), "Conflicts with “Global search”")
 
-  assert.equal(shortcuts.matchesShortcutQuery("新建会话", "会话", ["⌘", "N"], ""), true)
-  assert.equal(shortcuts.matchesShortcutQuery("新建会话", "会话", ["⌘", "N"], "会话"), true)
-  assert.equal(shortcuts.matchesShortcutQuery("新建会话", "会话", ["⌘", "N"], "⌘"), true)
-  assert.equal(shortcuts.matchesShortcutQuery("新建会话", "会话", ["⌘", "N"], "搜索"), false)
+  assert.equal(shortcuts.matchesShortcutQuery("New session", "Sessions", ["⌘", "N"], ""), true)
+  assert.equal(shortcuts.matchesShortcutQuery("New session", "Sessions", ["⌘", "N"], "session"), true)
+  assert.equal(shortcuts.matchesShortcutQuery("New session", "Sessions", ["⌘", "N"], "⌘"), true)
+  assert.equal(shortcuts.matchesShortcutQuery("New session", "Sessions", ["⌘", "N"], "search"), false)
 
   const routes = shortcuts.SHORTCUT_ACTION_ROUTES
   assert.equal(Object.keys(routes).length, 16)
   for (const action of types.SETTINGS_SHORTCUT_ACTIONS) {
-    assert.ok(action.id in routes, `动作 ${action.id} 缺到现有动作的映射`)
-    assert.ok(routes[action.id], `动作 ${action.id} 的映射为空`)
+    assert.ok(action.id in routes, `action ${action.id} missing route mapping`)
+    assert.ok(routes[action.id], `action ${action.id} has empty route`)
   }
   assert.deepEqual(Object.keys(routes).sort(), types.SETTINGS_SHORTCUT_ACTIONS.map((action) => action.id).sort())
   assert.equal(types.SETTINGS_SHORTCUT_ACTIONS.length, 16)
@@ -311,23 +311,23 @@ test("快捷键纯逻辑：键帽、签名归一、冲突对称、搜索、动�
     [...new Set(types.SETTINGS_SHORTCUT_ACTIONS.map((action) => action.group))],
     ["session", "navigation", "send", "model", "queue"],
   )
-  assert.deepEqual(Object.values(types.SETTINGS_SHORTCUT_GROUP_LABELS), ["会话", "导航", "发送", "模型与思考", "消息队列"])
+  assert.deepEqual(Object.values(types.SETTINGS_SHORTCUT_GROUP_LABELS), ["Sessions", "Navigation", "Send", "Model & thinking", "Message queue"])
 })
 
-test("页面样式：四个页面 CSS 都作用域化且不写死颜色", () => {
+test("page styles: all 4 CSS files are scoped under .settings- with no hardcoded colors", () => {
   const files = ["extensions.css", "devices.css", "notifications.css", "shortcuts.css"]
   for (const file of files) {
     const css = CSS(file)
     const stripped = css.replace(/\/\*[\s\S]*?\*\//g, "")
-    assert.ok(css.length > 0, `${file} 为空`)
-    assert.deepEqual(stripped.match(COLOR_LITERAL) ?? [], [], `${file} 不得写死颜色，只消费 --st-*`)
+    assert.ok(css.length > 0, `${file} is empty`)
+    assert.deepEqual(stripped.match(COLOR_LITERAL) ?? [], [], `${file} must not hardcode colors (use --st-*)`)
     for (const match of stripped.matchAll(/([^{}]+)\{/g)) {
       const selectors = match[1].trim()
       if (!selectors || selectors.startsWith("@")) continue
       for (const raw of selectors.split(",")) {
         const selector = raw.trim()
         if (!selector) continue
-        assert.ok(selector.startsWith(".settings-"), `${file} 出现未作用域化的选择器：${selector}`)
+        assert.ok(selector.startsWith(".settings-"), `${file} has unscoped selector: ${selector}`)
       }
     }
   }

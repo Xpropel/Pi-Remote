@@ -1,20 +1,20 @@
 /**
- * P10 dev-only「使用活动」预览壳（不进生产构建）。
+ * P10 dev-only "Usage activity" preview shell (excluded from production builds).
  *
- * URL 参数（search 或 gallery hash 均可）：
- * - `fixture=design|realistic|short|empty|longtail`（数据源；A 组对图用 design，B–F 用 realistic）
- * - `usage=normal|short|empty|error|unavailable|loading`（页面数据态；`normal/short/empty` 映射对应快照；
- *   `error/unavailable/loading` 待 UI 的 `previewState` prop 合入后接，当前先渲染真实 hook 的降级/加载态）
- * - `theme=light|dark`、`vp=1440x900|420x844`
- * - `metric=tokens|messages|sessions`、`view=daily|weekly|cumulative`（页面内部 useState，这里挂载后按文案点选）
- * - `overrides=0`：强制不传 displayOverrides（验证生产路径与对图路径的差异；默认 design 传）
+ * URL params (search or gallery hash):
+ * - `fixture=design|realistic|short|empty|longtail` (data source; group A screenshot diff uses design, B–F use realistic)
+ * - `usage=normal|short|empty|error|unavailable|loading` (page state; `normal/short/empty` map to snapshots;
+ *   `error/unavailable/loading` use `previewState` prop)
+ * - `theme=light|dark`, `vp=1440x900|420x844`
+ * - `metric=tokens|messages|sessions`, `view=daily|weekly|cumulative` (internal page useState; clicked by label after mount)
+ * - `overrides=0`: disable displayOverrides (compare production path vs diff path; enabled by default for design)
  *
- * **design → displayOverrides 映射**（仅 dev 对图；生产挂载不传）：
- * 页面 overrides 是「整段文本替换」，为与 hybrid 稿逐字一致，这里补全展示后缀：
- * - `tokenDeltaText`: "↑38% 较前 30 天"（页面原逻辑会自己加「较前 30 天」）
- * - `yearTokensText`: "18.9M"（页面渲染「本机累计 18.9M」）
+ * **design -> displayOverrides mapping** (dev diff only; omitted in production):
+ * Page overrides replace the entire label string; include suffixes here to match the hybrid mockup verbatim:
+ * - `tokenDeltaText`: "↑38% vs prev 30d" (page normally appends "vs prev 30d")
+ * - `yearTokensText`: "18.9M" (page renders "Local total 18.9M")
  * - `monthShareText`: "67%"
- * - `peakTokensText`: "214K · 10月19日 · 周一"（页面原逻辑为「值 · 日期」）
+ * - `peakTokensText`: "214K · 10/19 · Mon" (page normally renders "value · date")
  */
 import { useEffect, useMemo, type CSSProperties } from "react"
 import { UsageActivityPage, formatTokenCount, type UsageActivityPageProps } from "@/pi/usage"
@@ -33,7 +33,7 @@ export interface UsagePreviewParams {
   view: UsagePreviewView
   vp: string
   overrides: boolean
-  /** 三态 reason（previewState=unavailable 时用；默认 unsupported） */
+  /** Three-state reason (used when previewState=unavailable; defaults to unsupported) */
   reason: UsagePreviewReason
 }
 
@@ -71,16 +71,16 @@ export function usagePreviewParamsOf(params: URLSearchParams): UsagePreviewParam
   return { fixture, mode, theme, metric, view, vp, overrides: params.get("overrides") !== "0", reason }
 }
 
-/** design fixture 的对图覆盖（presentation 补全，见文件头）；其他 fixture 一律 undefined */
+/** Presentation overrides for the design fixture (see file header); undefined for all other fixtures */
 export function usagePreviewOverridesOf(params: UsagePreviewParams): UsageActivityPageProps["displayOverrides"] {
   if (params.fixture !== "design") return undefined
   const targets = piUiUsageFixtureMeta().design.designTargets
   if (!targets) return undefined
   return {
-    tokenDeltaText: `${targets.tokenDeltaText} 较前 30 天`,
+    tokenDeltaText: `${targets.tokenDeltaText} vs prev 30d`,
     yearTokensText: formatTokenCount(targets.yearTokens),
     monthShareText: targets.monthShareText,
-    peakTokensText: `${targets.peakTokensText} · 10月19日 · 周一`,
+    peakTokensText: `${targets.peakTokensText} · 10/19 · Mon`,
   }
 }
 
@@ -101,10 +101,10 @@ export function usagePreviewPageInputOf(params: UsagePreviewParams): UsagePrevie
   }
 }
 
-const METRIC_LABEL: Record<UsagePreviewMetric, string> = { tokens: "Token", messages: "消息", sessions: "会话" }
-const VIEW_LABEL: Record<UsagePreviewView, string> = { daily: "每天", weekly: "每周", cumulative: "累计总量" }
+const METRIC_LABEL: Record<UsagePreviewMetric, string> = { tokens: "Token", messages: "Message", sessions: "Sessions" }
+const VIEW_LABEL: Record<UsagePreviewView, string> = { daily: "Daily", weekly: "Weekly", cumulative: "Total" }
 
-/** 挂载后按文案点选指标/查看方式（dev 预览；页面内是 useState，没有对应 props） */
+/** Click metric/view buttons by label after mount (dev preview; page owns these in useState without props) */
 function useAutoSwitch(params: UsagePreviewParams): void {
   useEffect(() => {
     if (typeof document === "undefined") return
@@ -147,7 +147,7 @@ export interface UsagePreviewProps {
   fill?: boolean
 }
 
-/** dev 预览主体（devPreview.tsx 与 PiStage usage 路由共用） */
+/** Dev preview body (shared by devPreview.tsx and PiStage usage route) */
 export function UsagePreview({ params, fill = true }: UsagePreviewProps) {
   const input = useMemo(() => usagePreviewPageInputOf(params), [params])
   const size = sizeOfVp(params.vp)

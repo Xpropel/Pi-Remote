@@ -1,5 +1,5 @@
 "use strict";
-/** local 通道（7001）：本机扩展与 attach 窗口 */
+/** local channel (7001): host extension and attach window */
 const crypto = require("node:crypto");
 const { WebSocketServer } = require("ws");
 const { cleanCid } = require("./store");
@@ -17,7 +17,7 @@ const { createNotifier } = require("./notify");
 const { storeSessionArchive, broadcastSessionArchive } = require("./sessionArchive");
 const { purgeSessions } = require("./purge");
 
-/** attach 声明的能力里 relay 关心的子集（P9 B/C）：决定设备级 session.files 命令与目录浏览是否可用 */
+/** Subset of attach capabilities relevant to the relay (P9 B/C): gates device-level session.files and folder browsing */
 /* device.ops joins the passthrough set: the roster entry's features are how the
  * UI learns that this device's attach can run system operations. */
 const DEVICE_FEATURES = ["session.files", "fs.browse", "device.ops", "session.file_ops"];
@@ -48,7 +48,7 @@ function encDeclChangesAckFp(existingMeta, decl) {
   );
 }
 
-/** 深拷贝队列一侧，和刚收到的事件对象分开，避免之后改事件把缓存带跑。 */
+/** Deep-clone one side of the queue so later mutations of the event do not affect the cache. */
 function cloneQueueSide(value) {
   if (value === undefined) return undefined;
   try {
@@ -58,15 +58,13 @@ function cloneQueueSide(value) {
   }
 }
 
-/** 房间级「最后状态」缓存的体积防御（R-3，与 remote_queue 的条数 + 字段上限同口径）：
- *  条数上限与 remote_queue 一致（120）；单份缓存的序列化字节上限取补发口径的缺省值
- *  （maxPayloadBytes 256KB——补发端对超限帧本就整帧跳过，存得再大也发不出去）。
- *  超限时整帧不缓存、保留上一份，避免扩展异常时一条坏帧把大对象钉在房间上，
- *  让房间内存只涨不降、每次订阅补发都白做一次大序列化。 */
+/** Size defense for room-level "last state" caches (R-3, matching remote_queue caps):
+ *  item cap matches remote_queue (120); byte cap uses default maxPayloadBytes (256KB --
+ *  resend skips oversized frames anyway). Oversized frames are ignored, keeping the previous cache. */
 const ROOM_STATE_CACHE_MAX_ITEMS = 120;
 const ROOM_STATE_CACHE_MAX_BYTES = 256 * 1024;
 
-/** 值序列化后的 UTF-8 字节数；不可序列化按无穷大算。 */
+/** Serialized UTF-8 byte length; Infinity if unserializable. */
 function serializedBytes(value) {
   try {
     const text = JSON.stringify(value);
@@ -76,7 +74,7 @@ function serializedBytes(value) {
   }
 }
 
-/** 深拷贝并量体积：序列化后超过 maxBytes（或不可序列化）返回 undefined，调用方据此不缓存。 */
+/** Deep-clone within maxBytes; returns undefined if oversized or unserializable so callers skip caching. */
 function cloneWithinBytes(value, maxBytes) {
   if (value === undefined) return undefined;
   if (serializedBytes(value) > maxBytes) return undefined;
@@ -87,9 +85,7 @@ function cloneWithinBytes(value, maxBytes) {
   }
 }
 
-/** 把 queue_update 的 steering / followUp 留在房间上。没收到过就不建这份缓存。
- *  体积防御（R-3）：每侧数组先截到条数上限，整份再量字节，超限整帧不缓存、
- *  保留上一份（条目正文是用户待发原文，不逐条截断——总量封顶已足够兜底）。 */
+/** Cache queue_update steering/followUp on the room (size-guarded, R-3: truncate sides to item cap, then check bytes). */
 function rememberQueue(room, event) {
   const queue = {};
   if (event && Object.prototype.hasOwnProperty.call(event, "steering")) {
@@ -98,13 +94,13 @@ function rememberQueue(room, event) {
   if (event && Object.prototype.hasOwnProperty.call(event, "followUp")) {
     queue.followUp = cloneQueueSide(Array.isArray(event.followUp) ? event.followUp.slice(0, ROOM_STATE_CACHE_MAX_ITEMS) : event.followUp);
   }
-  // 与 taskList 对齐的时间戳：补发时让前端知道这份队列是哪个时刻的。
+  // Timestamp aligned with taskList so UI knows the cache age on replay.
   queue.at = Date.now();
   if (serializedBytes(queue) > ROOM_STATE_CACHE_MAX_BYTES) return;
   room.queue = queue;
 }
 
-/** 远程待发状态只在内存里缓存：字段白名单 + 长度上限，防止一条坏帧把房间内存撑爆。 */
+/** Remote pending queue cached in memory only: whitelist + length caps guard room memory. */
 const REMOTE_QUEUE_CACHE_MAX = 120;
 const REMOTE_QUEUE_TEXT_MAX = 8000;
 const REMOTE_QUEUE_IMAGE_MAX = 16;
@@ -143,7 +139,7 @@ function cleanRemoteQueueItem(raw) {
   return item;
 }
 
-/** remote_queue_state 整份替换；坏帧不覆盖现有缓存。 */
+/** Replace remote_queue_state wholesale; ignore malformed frames. */
 function rememberRemoteQueue(room, event) {
   if (!room || !event || !Array.isArray(event.items)) return;
   const items = [];
@@ -155,9 +151,7 @@ function rememberRemoteQueue(room, event) {
   room.remoteQueue = { rev, items, at: Date.now() };
 }
 
-/** 任务清单最后状态：只接受数组（空数组 = 清空），深拷贝后留在房间上，避免事件对象后续被改。
- *  source 只认契约里的 todo / plan；at 只留有限数字。没收到过就不建这份缓存。
- *  体积防御（R-3）：先截条数再整体量字节，超限整帧不缓存、保留上一份清单。 */
+/** Last task list snapshot: arrays only (empty clears), deep-cloned. source accepts todo / plan; size-guarded (R-3). */
 function rememberTaskList(room, event) {
   if (!room || !event || !Array.isArray(event.tasks)) return;
   const tasks = cloneWithinBytes(event.tasks.slice(0, ROOM_STATE_CACHE_MAX_ITEMS), ROOM_STATE_CACHE_MAX_BYTES);
@@ -168,11 +162,7 @@ function rememberTaskList(room, event) {
   room.taskList = cached;
 }
 
-/** 子智能体状态最后一份全量快照：只接受数组（空数组 = 清空），深拷贝后留在房间上。
- *  at 只留有限数字；agents 非数组、或非空但一条都认不出（缺 id / 非法 status）都算坏帧，
- *  不覆盖现有缓存（与 UI 的“坏帧保留上一帧、认不出的条目跳过”一致）。
- *  条数与总字节另有上限（R-3，见 ROOM_STATE_CACHE_MAX_*），超限同样不覆盖。
- *  没收到过就不建这份缓存。 */
+/** Last full subagent snapshot: arrays only (empty clears), deep-cloned. Malformed or oversized frames keep the previous snapshot. */
 const AGENT_STATUSES = new Set(["queued", "running", "succeeded", "failed", "aborted"]);
 function validAgentItem(raw) {
   if (!raw || typeof raw !== "object" || Array.isArray(raw)) return false;
@@ -187,7 +177,7 @@ function rememberAgentState(room, event) {
     if (valid.length >= ROOM_STATE_CACHE_MAX_ITEMS) break;
   }
   if (event.agents.length && !valid.length) return;
-  // 体积防御（R-3）：认得出的条目整体量字节，超限整帧不缓存、保留上一份快照。
+  // Size defense (R-3): measure total bytes of valid items; skip caching if oversized.
   const agents = cloneWithinBytes(valid, ROOM_STATE_CACHE_MAX_BYTES);
   if (agents === undefined) return;
   const cached = { agents };
@@ -195,7 +185,7 @@ function rememberAgentState(room, event) {
   room.agentState = cached;
 }
 
-/** 压缩开始后、结束前，房间记下最后一帧的 reason 与 willRetry。没收到 compaction_start 不建这份缓存。 */
+/** Cache reason and willRetry while compaction is active (created on compaction_start). */
 function rememberCompaction(room, event) {
   const src = event && typeof event === "object" ? event : {};
   const cached = { type: "compaction_start" };
@@ -204,18 +194,17 @@ function rememberCompaction(room, event) {
   room.compaction = cached;
 }
 
-/** 只留有限数字；缺字段、字符串、NaN、Infinity 都记 null。 */
+/** Keep finite numbers only; otherwise null. */
 function finiteOrNull(value) {
   return typeof value === "number" && Number.isFinite(value) ? value : null;
 }
 
-/** 扩展声明的当前会话名：非空字符串才算，其余（null、空串、非字符串）都是「未命名」。 */
+/** Extension-declared active session name: non-empty trimmed string or null. */
 function liveSessionName(value) {
   return typeof value === "string" && value.trim() ? value.trim() : null;
 }
 
-/** 自动重试开始后、结束前，房间记下 attempt、maxAttempts、delayMs、errorMessage。
- *  三个数字非有限则 null，errorMessage 非字符串则 null。和原事件对象分开拷贝。没收到 auto_retry_start 不建这份缓存。 */
+/** Cache attempt, maxAttempts, delayMs, and errorMessage while auto-retry is active (cloned). */
 function rememberAutoRetry(room, event) {
   const src = event && typeof event === "object" ? event : {};
   const cached = {
@@ -231,9 +220,7 @@ function clearAutoRetry(room) {
   if (room) room.autoRetry = null;
 }
 
-/** 本机弹窗开始后、结束前，房间记下 reason、kind、title。
- *  三者非字符串则 null，title 超过 120 字截到 120。和原事件对象分开拷贝。没收到 ui_prompt_start 不建这份缓存。
- *  再来一条 start 就换成新的。at 是收到这条信号的时间，给 room_waiting 的 waitingPrompt 当排序/展示锚点（P9 A）。 */
+/** Host prompt cache (ui_prompt_start/end): reason, kind, title (capped at 120 chars), and receipt timestamp `at` (P9 A waitingPrompt). */
 /** (b+) sealed-text envelope shape (crypto.dialog): {enc:1, ct} with ct a
  *  non-empty string within the given length cap. The relay never decrypts
  *  dialog text; it only validates the shape, then stores/forwards the
@@ -280,11 +267,10 @@ function clearUiPrompt(room) {
   if (room) room.uiPrompt = null;
 }
 
-/* ---------------- 对话框观察（O1）多槽缓存 + 扩展 UI 状态快照 ----------------
- * dialog_open 按 dialogId 入槽、dialog_close 按 id 销槽；多个 dialog 交错不互相覆盖。
- * legacy 单槽 uiPrompt（ui_prompt_start/end）继续独立维护：旧 viewer 与 tap 失效时的
- * 信号回退都靠它，两者互不替代。字段清洗上限与扩展侧一致，全部取 PROTOCOL.limits。
- * room.dialogs 是普通对象（dialogId → 清洗后的 dialog_open 帧），保持插入顺序。 */
+/* ---------------- Dialog observation (O1) multi-slot cache + extension UI status snapshot ----------------
+ * dialog_open opens a slot keyed by dialogId; dialog_close removes it without clobbering concurrent dialogs.
+ * Legacy single-slot uiPrompt (ui_prompt_start/end) stays independent for older viewers and tap fallback.
+ * Caps come from PROTOCOL.limits. room.dialogs preserves insertion order. */
 
 function cleanDialogSlot(src) {
   const limits = PROTOCOL.limits || {};
@@ -312,7 +298,7 @@ function cleanDialogSlot(src) {
     if (titleEnc) slot.titleEnc = titleEnc;
     if (typeof src.optionsTotal === "number" && Number.isFinite(src.optionsTotal)) slot.optionsTotal = src.optionsTotal;
     const leaked = ["title", "options", "message", "placeholder", "prefill"].filter((field) => src[field] !== undefined);
-    if (leaked.length) log("密封 dialog 帧同带明文字段，已丢弃:", dialogId, leaked.join(","));
+    if (leaked.length) log("sealed dialog frame also carried plaintext fields (dropped):", dialogId, leaked.join(","));
   } else {
     if (typeof src.title === "string") slot.title = src.title.slice(0, limits.dialogTitleMax || 120);
     if (Array.isArray(src.options)) {
@@ -323,13 +309,13 @@ function cleanDialogSlot(src) {
       if (typeof src[key] === "string") slot[key] = src[key].slice(0, limits.dialogTextMax || 500);
     }
   }
-  // 多选（G3）：选择数区间随槽保留，补发时卡面计数/确认可用性靠它；桥侧组帧已钳制，这里只认整数
+  // Multiselect (G3): keep selection bounds on the slot for replay count/confirm state (bridge already clamps).
   if (kind === "multiselect") {
     if (Number.isInteger(src.minSelect)) slot.minSelect = src.minSelect;
     if (Number.isInteger(src.maxSelect)) slot.maxSelect = src.maxSelect;
   }
   if (typeof src.timeout === "number" && Number.isFinite(src.timeout) && src.timeout > 0) slot.timeout = src.timeout;
-  // O2 接管中的 dialog 带 answerable:true：补发（sendCachedDialogs）原样保留，剩余时限由前端按 startedAt+timeout 重算
+  // O2 takeover dialogs carry answerable:true; preserved on replay so UI recomputes remaining time from startedAt+timeout.
   if (src.answerable === true) slot.answerable = true;
   slot.startedAt = typeof src.startedAt === "number" && Number.isFinite(src.startedAt) ? src.startedAt : Date.now();
   return slot;
@@ -340,7 +326,7 @@ function rememberDialogOpen(room, event) {
   const slot = cleanDialogSlot(event);
   if (!slot) return;
   if (!room.dialogs) room.dialogs = {};
-  // 同 id 重入（重连补发/重放）只更新内容，不改插入顺序语义：删后重插到末尾即可
+  // Re-entering the same id (reconnect/replay) moves it to the end without duplicating.
   delete room.dialogs[slot.dialogId];
   room.dialogs[slot.dialogId] = slot;
   const max = (PROTOCOL.limits && PROTOCOL.limits.dialogSlotsMax) || 8;
@@ -353,10 +339,8 @@ function forgetDialog(room, dialogId) {
   delete room.dialogs[dialogId];
 }
 
-/** dialog_close 的 note 出口复核（A-3，纵深防御）：长度上限在 viewer 转发与桥侧
- *  各切过一刀，但 relay 广播前不复核的话，桥异常/被篡改时超长 note 仍可原样直达
- *  各端。这里在事件出口再按 limits.dialogNoteMax 切一刀并滤掉控制字符；原地改
- *  事件对象，store 落盘与广播吃到的是同一份清洗结果。清洗后为空则删字段。 */
+/** Defense-in-depth sanitization for dialog_close.note before broadcast (A-3): strips control chars
+ *  and truncates to limits.dialogNoteMax in place so store and broadcast share the cleaned value. */
 function cleanDialogCloseNote(event) {
   if (!event || typeof event !== "object") return;
   // (b+) sealed deny reason (crypto.dialog): noteEnc is a bare ct string the
@@ -419,13 +403,11 @@ function stripDialogFrameFields(frame, keys) {
   return null;
 }
 
-/** dialog_open 直播的 cap 门控（A-6）：answerable 是"应答面"数据，只发给握手声明了
- *  dialog.respond 的 viewer；未声明的（旧端）收到剥掉 answerable 的同一帧——观察
- *  形态的只读卡（kind/title/options 等）照常到达，不许把卡一起剥掉。dialog_close
- *  等收卡帧不走这里：旧端同样需要它摘卡，门控了只会留幽灵卡。
- *  多选（G3）在此之上再加一道：kind=multiselect 的 answerable 还要求 dialog.multiselect。 */
+/** Cap-gated live broadcast for dialog_open (A-6): answerable is sent only to viewers declaring
+ *  dialog.respond; others receive the same card read-only with answerable stripped. dialog_close
+ *  bypasses gating so all clients dismiss cards. Multiselect (G3) also requires dialog.multiselect. */
 function broadcastDialogOpen(room, frame, config) {
-  // 多选（G3）：answerable 还要再过 dialog.multiselect 一道 cap——未声明的端只收只读卡
+  // Multiselect (G3): answerable also requires dialog.multiselect; undeclared clients receive a read-only card
   let kind = null;
   let sealed = false;
   let ev = null;
@@ -467,7 +449,7 @@ function broadcastDialogOpen(room, frame, config) {
     return;
   }
   broadcast(full, base, config);
-  // 剥不出来（自家序列化帧理论上不会）时宁可不发应答面，也不能把 answerable 漏给旧端
+  // If stripping fails (unexpected for self-serialized frames), skip sending rather than leaking answerable.
   if (noAnswer.length) {
     const stripped = stripDialogFrameFields(base, ["answerable"]);
     if (stripped) broadcast(noAnswer, stripped, config);
@@ -478,7 +460,7 @@ function broadcastDialogOpen(room, frame, config) {
   }
 }
 
-/** 取走并清空全部在开 dialog 槽（宿主断开合成关闭用）。返回被清掉的槽列表。 */
+/** Take and clear all open dialog slots (used for synthetic close on host disconnect). */
 function takeDialogs(room) {
   if (!room || !room.dialogs) return [];
   const slots = Object.values(room.dialogs);
@@ -486,8 +468,7 @@ function takeDialogs(room) {
   return slots;
 }
 
-/** ext_status 最后一份全量快照：白名单清洗后留在房间上，晚订阅补发（task_list 同范式）。
- *  坏帧（statuses 不是对象）不覆盖现有缓存。 */
+/** Cache the latest whitelisted ext_status snapshot for late subscribers; ignore frames without a statuses object. */
 function rememberExtStatus(room, event) {
   if (!room || !event || typeof event !== "object") return;
   if (!event.statuses || typeof event.statuses !== "object" || Array.isArray(event.statuses)) return;
@@ -532,20 +513,16 @@ function rememberExtStatus(room, event) {
   room.extStatusAskedAt = 0;
 }
 
-/** toolCallId 必须是非空字符串，否则这帧不进进行中工具缓存。 */
+/** toolCallId must be a non-empty string to enter the running-tools cache. */
 function runningToolId(event) {
   const id = event && event.toolCallId;
   return typeof id === "string" && id ? id : "";
 }
 
-/** 进行中工具条数硬顶（R-3，与 ASSISTANT_INDEX_MAX 同级）：工具的 end 帧丢失时
- *  条目只涨不降，必须封顶；超限丢最旧（被丢条目迟到的 update 会按「没见过 start」
- *  重新建一条、迟到的 end 按不存在处理，都与现状口径一致）。 */
+/** Hard cap on tracked running tools (R-3, matching ASSISTANT_INDEX_MAX): prevents leaks when end frames are lost. */
 const RUNNING_TOOLS_MAX = 128;
 
-/** 工具名 / 参数 / 中间输出的单项体积上限：与房间状态缓存同口径（256KB）。
- *  超限返回 undefined，调用方不写这一项（保留先前记下的值），避免一条坏帧把
- *  大 args / partialResult 钉在房间上。 */
+/** Per-field size cap for tool name/args/partialResult (256KB, matching room state caches). */
 function cloneToolField(value) {
   return cloneWithinBytes(value, ROOM_STATE_CACHE_MAX_BYTES);
 }
@@ -559,15 +536,14 @@ function ensureRunningTool(room, id) {
   return entry;
 }
 
-/** 工具开始：按 toolCallId 记下 toolName、args 与 relay 收到 start 的时刻。
- *  startedAt 只在第一次看到该工具时打戳（重复 start 不重置锚点），并和原事件对象分开。 */
+/** Tool started: record toolName, args, and first-seen startedAt (not reset on duplicate starts). */
 function rememberToolStart(room, event) {
   const id = runningToolId(event);
   if (!id) return;
   const entry = ensureRunningTool(room, id);
   entry.fromStart = true;
   if (typeof entry.startedAt !== "number" || !Number.isFinite(entry.startedAt)) entry.startedAt = Date.now();
-  // 工具名到了才记（有的模型开始调用时还没报名字）：空名不盖掉已知的名字
+  // Record toolName only when non-empty so late empty values don't overwrite a known name
   if (event && typeof event.toolName === "string" && event.toolName) {
     const toolName = cloneToolField(event.toolName);
     if (toolName !== undefined) entry.toolName = toolName;
@@ -578,7 +554,7 @@ function rememberToolStart(room, event) {
   }
 }
 
-/** 工具中间输出：没收到过 start 也记。toolName 有才覆盖；partialResult 有才写下。 */
+/** Tool partial output: create entry even without a prior start; update toolName/partialResult if present. */
 function rememberToolUpdate(room, event) {
   const id = runningToolId(event);
   if (!id) return;
@@ -603,16 +579,15 @@ function clearRunningTools(room) {
   if (room) room.runningTools = null;
 }
 
-/** 只认有限下标，避免一条坏帧把内容数组撑爆。 */
+/** Accept only bounded content indexes so one bad frame cannot bloat the array. */
 const ASSISTANT_INDEX_MAX = 128;
 
-/** 进行中助手草稿的单块正文上限：与工具参数一致（maxPayloadBytes，缺省 256KB）。
- *  长会话里 text/thinking 的 delta 会无限累积在房间上，必须和 args 一样设硬顶。 */
+/** Per-block byte cap for the in-progress assistant draft (maxPayloadBytes, default 256KB). */
 function draftLimit(config) {
   return (config && config.maxPayloadBytes) || 256 * 1024;
 }
 
-/** 按 UTF-8 字节截断字符串；切到多字节字符中间时去掉末尾的替换字符。 */
+/** Truncate a string to at most `limit` UTF-8 bytes, stripping any trailing split-character replacement glyph. */
 function truncateUtf8(text, limit) {
   if (typeof text !== "string" || limit <= 0) return "";
   if (Buffer.byteLength(text) <= limit) return text;
@@ -620,14 +595,14 @@ function truncateUtf8(text, limit) {
   return out.endsWith("\uFFFD") ? out.replace(/\uFFFD+$/, "") : out;
 }
 
-/** 草稿正文追加：达到上限后不再增长，单次 delta 超限也截断。 */
+/** Append draft delta up to `limit` bytes. */
 function appendDraftText(prev, delta, limit) {
   const base = typeof prev === "string" ? prev : "";
   if (Buffer.byteLength(base) >= limit) return base;
   return truncateUtf8(base + delta, limit);
 }
 
-/** assistant 的 message_start 之后、message_end 之前，房间记下这条还在写的消息。非 assistant 不建缓存。 */
+/** Start caching an in-progress assistant message between message_start and message_end. */
 function rememberAssistantStart(room, event) {
   const message = event && event.message;
   if (!message || typeof message !== "object" || message.role !== "assistant") return;
@@ -646,7 +621,7 @@ function plainObject(value) {
   return !!value && typeof value === "object" && !Array.isArray(value);
 }
 
-/** toolcall_start 换成一块新的工具块。id、toolName 非空字符串才记下，否则是空字符串。参数从空字符串开始。不读 partial。 */
+/** toolcall_start: create a fresh tool block (ignoring partial). */
 function rememberToolcallStart(blocks, blockIndex, assistantEvent) {
   const block = blankToolBlock();
   if (typeof assistantEvent.id === "string" && assistantEvent.id) block.id = assistantEvent.id;
@@ -654,7 +629,7 @@ function rememberToolcallStart(blocks, blockIndex, assistantEvent) {
   blocks[blockIndex] = block;
 }
 
-/** toolcall_delta：delta 是字符串才追加。还不是工具块就先建成空 id、空名字。参数字节数达到 maxPayloadBytes 后不再追加。 */
+/** toolcall_delta: append string delta up to maxPayloadBytes, creating an empty tool block if needed. */
 function rememberToolcallDelta(blocks, blockIndex, assistantEvent, config) {
   if (typeof assistantEvent.delta !== "string") return;
   let block = blocks[blockIndex];
@@ -668,7 +643,7 @@ function rememberToolcallDelta(blocks, blockIndex, assistantEvent, config) {
   block.args = prev + assistantEvent.delta;
 }
 
-/** toolcall_end：toolCall 是普通对象才处理。id、name 非空字符串才覆盖。arguments 是普通对象才分开拷贝；拷贝失败或不符就不记 arguments。没有 start 也建块。 */
+/** toolcall_end: update id/name and deep-clone plain-object arguments; creates block if start was missed. */
 function rememberToolcallEnd(blocks, blockIndex, assistantEvent) {
   const toolCall = assistantEvent.toolCall;
   if (!plainObject(toolCall)) return;
@@ -696,8 +671,7 @@ function rememberToolcallEnd(blocks, blockIndex, assistantEvent) {
   }
 }
 
-/** 把 text / thinking / toolcall 按 contentIndex 拼进还在写的助手。没发过 message_start 不编造。
- *  contentIndex 缺省 0；不是 0 到 128 的整数就跳过这一帧。 */
+/** Merge text/thinking/toolcall deltas into the in-progress assistant draft by contentIndex (0..128). */
 function rememberAssistantDelta(room, event, config) {
   if (!room || !room.assistantDraft) return;
   const assistantEvent = event && event.assistantMessageEvent;
@@ -729,11 +703,11 @@ function clearAssistantDraft(room) {
   if (room) room.assistantDraft = null;
 }
 
-/* ---------------- local 通道（7001） ---------------- */
+/* ---------------- local channel (7001) ---------------- */
 function startLocalServer(config, rooms, store, relayContext, onListening, onError) {
   const index = relayContext.index;
   const devices = relayContext.devices;
-  // 页面外通知编排器（R2-2）：只观察下方 event 出口的事件流，未配 webhook 时整体禁用、零行为变化。
+  // Out-of-page notifier (R2-2): observes the event exit below; disabled with zero change when webhook URL is unset.
   const notifier = createNotifier(config, { log });
   const clearActive = (room) => {
     if (!room || !room.deviceId) return;
@@ -745,9 +719,8 @@ function startLocalServer(config, rooms, store, relayContext, onListening, onErr
     const dev = devices.get(room.deviceId);
     if (dev) dev.activeRoomId = room.id;
   };
-  /** 宿主异常断开 / 房间关闭：收起队列、任务清单、子智能体状态并合成弹窗关闭。
-   *  不清 assistantDraft/runningTools——socket 重连后仍要补发进行中的气泡与工具；
-   *  但 queue/taskList/agentState/remoteQueue/uiPrompt 都属于“本机还在跑”的瞬时状态，不能留给晚到的观众。 */
+  /** On unexpected host disconnect or room close: clear queues, tasks, agent state, and synthetically close dialogs.
+   *  Keeps assistantDraft/runningTools so reconnects can replay in-progress output. */
   const broadcastClearedSessionState = (room, { settled = false } = {}) => {
     if (!room) return;
     const sendEvent = (event) => broadcast(room.viewers, { type: "room_event", room: room.id, event }, config);
@@ -756,40 +729,37 @@ function startLocalServer(config, rooms, store, relayContext, onListening, onErr
     sendEvent({ type: "task_list_state", tasks: [] });
     sendEvent({ type: "agent_state", agents: [] });
     if (room.uiPrompt) sendEvent({ type: "ui_prompt_end" });
-    // 在开的每个 dialog 逐槽合成关闭（outcome=gone）：前端按 id 摘卡，不留幽灵弹窗
+    // Synthesize dialog_close (outcome=gone) per open slot so UI dismisses stale cards
     for (const slot of takeDialogs(room)) {
       const ev = { type: "dialog_close", dialogId: slot.dialogId, outcome: "gone", synthetic: true };
       sendEvent(ev);
-      // 合成关闭也喂一遍编排器释放 dialog 去重键（C-3）：否则宿主重连后若复用同一
-      // dialogId 重开，observe 会误判"已推过"而漏推，只能干等 30 分钟 TTL 过期。
-      try { notifier.observe(room, ev); } catch (notifyError) { log("页面外通知观察失败:", notifyError.message); }
+      // Also feed synthetic closes to notifier to release dialog dedupe keys (C-3) for reconnect reuse.
+      try { notifier.observe(room, ev); } catch (notifyError) { log("out-of-page notifier observe failed:", notifyError.message); }
     }
     room.extStatus = null;
-    // 注意：合成的 agent_settled 只广播给 viewer，不喂 notifier——宿主异常断开不等于
-    // 回合"完成/出错"，喂了会把断线误报成回合落定。dialog 去重键靠上面的 close 释放。
+    // Do NOT feed synthetic agent_settled to notifier (disconnect is not a turn completion/error).
     if (settled) sendEvent({ type: "agent_settled" });
     room.queue = null;
     room.taskList = null;
     room.agentState = null;
     room.remoteQueue = null;
     room.uiPrompt = null;
-    // P9 A：合成关闭也要让别端看到摘要变空（room_waiting 每帧全量）
+    // P9 A: broadcast empty room_waiting summary after synthetic closes
     broadcastRoomWaiting(rooms, room, config);
   };
   const wss = new WebSocketServer({ port: config.localPort, host: config.localHost || "127.0.0.1", maxPayload: config.localMaxPayloadBytes });
-  // 端口被占用必须让调用方知道：startRelay 走 reject → main 打印并退出（或测试里按失败处理）。
-  // 没给 onError 的直接调用方保持旧行为（默认退出，exitOnListenError 可关）。
+  // Propagate listen errors (e.g. port in use) via onError; direct callers keep exitOnListenError default.
   wss.on("error", (listenError) => {
-    console.error("[relay] local 通道失败:", listenError.message);
+    console.error("[relay] local channel error:", listenError.message);
     if (typeof onError === "function") onError(listenError);
     else if (config.exitOnListenError !== false) process.exit(1);
   });
   wss.on("listening", () => {
-    log(`local 通道监听 :${wss.address().port}`);
+    log(`local channel listening on :${wss.address().port}`);
     if (onListening) onListening(wss.address().port);
   });
 
-  /** 断开属于某台设备的本机连接（窗口、扩展）；tokenOnly 只断用设备令牌登录的（重新配对后它们的令牌已作废） */
+  /** Disconnect local connections belonging to a device (window/extension); tokenOnly targets token-authed sockets only. */
   relayContext.dropDevice = (deviceId, { tokenOnly = false, except = null } = {}) => {
     let closed = 0;
     for (const clientSocket of wss.clients) {
@@ -804,14 +774,13 @@ function startLocalServer(config, rooms, store, relayContext, onListening, onErr
     return closed;
   };
 
-  /** 用设备令牌登录的连接只能以绑定的那台设备身份说话：别的 id 一律丢帧 */
+  /** Token-authed connections may speak only as their bound deviceId. */
   const mismatch = (socket, what, claimed) => {
-    log("拒绝 " + what + "：设备身份与令牌不符", "bound=" + socket._state.boundDeviceId, "claimed=" + (claimed || "-"));
-    send(socket, errorFrame("device_mismatch", "设备身份与令牌不符（" + what + "）"), config);
+    log("rejected " + what + ": device identity does not match token", "bound=" + socket._state.boundDeviceId, "claimed=" + (claimed || "-"));
+    send(socket, errorFrame("device_mismatch", "Device identity does not match token (" + what + ")"), config);
   };
 
-  /** legacy（共享 localToken）不能碰"配过对"的设备：设备身份只认设备令牌。
-   *  pairedAt 是持久标记，撤销令牌后仍然生效，所以撤销不会给 legacy 留后门。 */
+  /** Legacy (shared localToken) auth cannot touch devices that have ever been paired (pairedAt persists past revocation). */
   const legacyPaired = (accountId, deviceId) => {
     if (!deviceId) return false;
     try {
@@ -823,15 +792,15 @@ function startLocalServer(config, rooms, store, relayContext, onListening, onErr
     }
   };
   const rejectLegacyPaired = (socket, what, deviceId) => {
-    log("拒绝 legacy " + what + "：设备已配对", deviceId);
-    send(socket, errorFrame("device_mismatch", "这台设备已经配对，必须用设备令牌连接（共享 localToken 不能冒用；" + what + "）"), config);
+    log("rejected legacy " + what + ": device is already paired", deviceId);
+    send(socket, errorFrame("device_mismatch", "This device is already paired and must connect with its device token (shared localToken cannot be used; " + what + ")"), config);
   };
 
-  /* ---------------- 设备身份钥（加密地基阶段 1，设计 §3） ----------------
-   * 名册钥的唯一读口：keys.sign.pub 是 Ed25519 spki der base64；sign.revokedAt 一旦
-   * 写下（device_revoke 写），该钥在配对/鉴权/轮换所有路径上都按已撤销论处。 */
+  /* ---------------- Device identity keys (crypto foundation phase 1, design section 3) ----------------
+   * Single reader for roster keys: keys.sign.pub is Ed25519 spki der base64; once sign.revokedAt is
+   * set (by device_revoke), the key is treated as revoked across pairing, auth, and rotation. */
 
-  /** 读设备行（反查/名册异常时按无行处理，绝不让钥路径把连接处理掀翻） */
+  /** Safely read a device row (treat lookup errors as absent so key paths never crash connection handling). */
   const deviceRowSafe = (accountId, deviceId) => {
     try {
       return index.getDeviceRow(accountId, deviceId);
@@ -840,7 +809,7 @@ function startLocalServer(config, rooms, store, relayContext, onListening, onErr
     }
   };
 
-  /** 设备已登记且未撤销的钥：{signPub, boxPub, addedAt}；无钥/已撤销返回 null */
+  /** Active unrevoked device keys {signPub, boxPub, addedAt}, or null if missing/revoked. */
   const activeKeysOf = (row) => {
     const sign = row && row.keys && row.keys.sign;
     if (!sign || typeof sign.pub !== "string" || !sign.pub || sign.revokedAt) return null;
@@ -852,20 +821,19 @@ function startLocalServer(config, rooms, store, relayContext, onListening, onErr
     };
   };
 
-  /** 设备登记过钥但已被撤销（device_revoke 写 sign.revokedAt） */
+  /** True if the device has a registered key marked revoked (sign.revokedAt set by device_revoke). */
   const revokedKeysOf = (row) => {
     const sign = row && row.keys && row.keys.sign;
     return !!(sign && typeof sign.pub === "string" && sign.pub && sign.revokedAt);
   };
 
-  /** 连接在 local 通道上的设备 id：令牌/钥绑定优先，其次窗口登记，再次房间归属 */
+  /** Device ID for a local socket: token/key binding first, then window registration, then room ownership. */
   const connDeviceId = (connection) => {
     const state = connection && connection._state;
     return (state && state.boundDeviceId) || connection._deviceId || (connection._room && connection._room.deviceId) || "";
   };
 
-  /** 本账号在线持钥端（local 连接）：[{ws, deviceId, keyFp}]。内容钥路由的端点表，
-   * 现算不缓存——连接数小，名册钥又是刚性事实，不值得再养一份会漂移的副本。 */
+  /** Online key-holding local endpoints for an account: [{ws, deviceId, keyFp}]. Computed fresh (no drifting cache). */
   const keyEndpoints = (accountId) => {
     const out = [];
     for (const clientSocket of wss.clients) {
@@ -883,9 +851,8 @@ function startLocalServer(config, rooms, store, relayContext, onListening, onErr
   };
 
   /**
-   * 内容钥 grant 路由（设计 §3.2/§7 透传骨架）：按目标指纹投给在线持钥端，原样转发、
-   * 不解析 blob、不落盘。投不到返回 false，调用方给发送方明确回执（不静默吞）。
-   * 经 ctx 暴露给 viewer 通道（阶段 2 的观看端持钥端接入时复用同一路由）。
+   * Content key grant routing (design sections 3.2/7 passthrough): delivers opaque grant blobs to
+   * online endpoints holding the target fingerprint without parsing or persisting. Exposed on ctx for viewer.js.
    */
   const routeContentKeyGrant = (accountId, toKeyFp, frame) => {
     // Deliver to EVERY endpoint holding the target fingerprint, never just the
@@ -916,10 +883,7 @@ function startLocalServer(config, rooms, store, relayContext, onListening, onErr
   // frames from viewers to the account's keyed devices.
   relayContext.localKeyEndpoints = keyEndpoints;
 
-  /** content_key_grant 帧的透传清洗：只认 {to, nonce, ct} 三个字符串字段并按 limits 钉尺寸；
-   *  blob 本体对 relay 不透明——只量字节，不解内容。不合规返回 null。
-   *  可选 fromBoxPub（阶段 2 的观看端发送方在 blob 外自带其 box 公钥时）合规则原样保留，
-   *  不合规只丢该字段不挡整帧——收端缺它解不开包裹，但那是发送方的事，relay 不代偿。 */
+  /** Passthrough shape check for content_key_grant: {to, nonce, ct} plus optional valid fromBoxPub. */
   const cleanKeyGrant = (raw) => {
     if (!raw || typeof raw !== "object") return null;
     const to = typeof raw.to === "string" ? raw.to : "";
@@ -934,10 +898,7 @@ function startLocalServer(config, rooms, store, relayContext, onListening, onErr
   };
   relayContext.cleanKeyGrant = cleanKeyGrant;
 
-  /**
-   * 配对设备信息规整（handlePair 与 pair_request 同口径）：id 可选但给了就必须 safeId；
-   * name 必填（设备没给时用码条目里预置的名字兜底），platform 必填。不合规返回 null。
-   */
+  /** Normalize pairing device info (shared by handlePair and pair_request): optional safeId id, required name and platform. */
   const cleanPairDevice = (device, fallbackName) => {
     const raw = device && typeof device === "object" ? device : {};
     const wantId = typeof raw.id === "string" ? raw.id.trim() : "";
@@ -948,34 +909,28 @@ function startLocalServer(config, rooms, store, relayContext, onListening, onErr
   };
 
   /**
-   * 配对签发共用段：handlePair（设备拿手输码来消费）与 viewer 的 pair_approve（手机批准
-   * 二维码链接的 pending 条目）共用，保证两条路径的防接管校验与签发口径完全一致，不写第二份。
-   * 流程：定设备 id 与绑定账号 → 重新配对必须用 checkDeviceToken 核验出示的旧令牌 →
-   * 签发新令牌（只存 sha256 哈希）→ 登记设备 → 删码（一次性）→ 踢掉该设备旧令牌连接 → 广播名册。
-   * 返回 {ok:true, accountId, deviceId, deviceToken} 或 {ok:false, code, error}；
-   * 失败一律不删码、不签发，调用方决定怎么回执（handlePair 是码可重试，approve 路径会作废条目）。
+   * Shared pairing issuance helper for handlePair and viewer pair_approve: keeps anti-takeover checks
+   * and issuance identical across both paths. Never deletes the code or issues on failure.
    */
   const issueForPairEntry = ({ code, entry, cleaned, presentedToken, exceptWs, keys }) => {
     const now = Date.now();
     const deviceId = cleaned.wantId || crypto.randomUUID();
     const accountId = boundAccount(index, devices, deviceId, entry.accountId);
-    // 设备身份钥（阶段 1）：keys 是调用方已清洗（且 pop 已验签）的公钥材料，无 keys = 旧令牌路径。
+    // Device identity keys (phase 1): validated (and pop-verified) public keys; absent means legacy token pairing.
     const prevRow = deviceRowSafe(accountId, deviceId);
     const prevKeys = activeKeysOf(prevRow);
     const prevRevoked = revokedKeysOf(prevRow);
     if (!keys && prevKeys) {
-      // 已启用密钥的设备不许经旧配对路径降级回令牌（降级即绕过，设计 §3.3 双轨铁律）
-      log("拒绝重新配对：设备已启用密钥配对，旧路径不许降级", accountId, deviceId);
-      return { ok: false, code: "device_mismatch", error: "这台设备已启用密钥配对，不能用旧方式重新配对（请用新版 attach；确需重来先在管理端撤销该设备）" };
+      // Never allow a key-paired device to downgrade back to legacy token pairing (design section 3.3).
+      log("rejected re-pairing: device uses key pairing; legacy downgrade blocked", accountId, deviceId);
+      return { ok: false, code: "device_mismatch", error: "Key-based pairing is already enabled on this device; legacy re-pairing is disabled (use the latest attach; to start over, revoke the device in the admin panel first)" };
     }
     if (keys && prevKeys && prevKeys.signPub !== keys.signPub) {
-      // 钥已登记且未撤销时配对不许换钥：换钥走 key_update（旧钥签名）或先撤销再配对（§3.5）
-      log("拒绝重新配对：设备钥已登记，配对换钥被拒", accountId, deviceId);
-      return { ok: false, code: "device_mismatch", error: "这台设备的钥已登记且未撤销，配对不能换钥（换钥请用 key_update，或先撤销设备再重新配对）" };
+      // Active unrevoked keys cannot be replaced via pairing; use key_update or revoke first (section 3.5).
+      log("rejected re-pairing: active key already registered; key replacement blocked", accountId, deviceId);
+      return { ok: false, code: "device_mismatch", error: "This device's key is already registered and active; pairing cannot replace it (use key_update to rotate keys, or revoke the device before re-pairing)" };
     }
-    // 已知 deviceId + 还有有效令牌：这是一次"替换/重新配对"，必须出示旧设备令牌。
-    // 否则任何人拿一个自己生成的配对码就能接管网页名册里看到的那台设备。
-    // 例外：带 keys 且公钥与已登记的一致时，pop（调用方已验）就是持有证明，等同旧令牌核验。
+    // Re-pairing a known device with an active token requires the old token (unless pop matches the registered key).
     let replacing = false;
     try {
       replacing = index.hasDeviceToken(accountId, deviceId);
@@ -984,15 +939,14 @@ function startLocalServer(config, rooms, store, relayContext, onListening, onErr
       const oldToken = typeof presentedToken === "string" ? presentedToken : "";
       const verified = oldToken ? checkDeviceToken(index, devices, config, deviceId, oldToken) : { ok: false };
       if (!verified.ok) {
-        log("拒绝重新配对：缺少或错误旧设备令牌", accountId, deviceId);
-        return { ok: false, code: "device_mismatch", error: "这台设备已经配过对；重新配对需要旧设备令牌（先撤销或在本机 attach --pair 时带上原令牌）" };
+        log("rejected re-pairing: missing or invalid previous device token", accountId, deviceId);
+        return { ok: false, code: "device_mismatch", error: "This device is already paired; re-pairing requires the previous device token (revoke it first, or pass the existing token to attach --pair on the host)" };
       }
     }
     if (keys) {
-      // 钥设备签发：登记公钥、停发令牌（新令牌不签发、已有令牌行一并作废，§3.4），其余口径与令牌路径一致。
-      // hasKeyHolder：本次登记之前，本账号是否已有「其他」设备登记了未撤销的公钥——
-      // 在册持钥端存在的代理信号。relay 没有也不该有 ACK 本身，只能报存在性；attach
-      // 据此不自生成 ACK（第二台钥设备再各生成一把就是账号内容钥分叉），改走上线索取。
+      // Key-mode issuance: register public keys and revoke/skip device tokens (section 3.4).
+      // hasKeyHolder reports whether another device on this account already holds an active key
+      // (proxy signal since relay never holds the ACK itself) so attach requests the ACK instead of forking one.
       let hasKeyHolder = false;
       try {
         for (const row of index.listDevices(accountId)) {
@@ -1021,12 +975,12 @@ function startLocalServer(config, rooms, store, relayContext, onListening, onErr
           prevKeyFps: prevFps.length ? prevFps.slice(-8) : undefined,
         });
       } catch (rosterWriteError) {
-        log("配对登记公钥失败（配对码保留，可重试）:", rosterWriteError.message);
-        return { ok: false, code: "server_error", error: "设备公钥保存失败" };
+        log("failed to register device public key (pairing code retained for retry):", rosterWriteError.message);
+        return { ok: false, code: "server_error", error: "Failed to save device public key" };
       }
-      relayContext.pairCodes.delete(code); // 只能用一次
+      relayContext.pairCodes.delete(code); // single-use
       relayContext.dropDevice(deviceId, { tokenOnly: true, except: exceptWs });
-      log("设备配对（密钥）:", accountId, deviceId, cleaned.name, cleaned.platform, "keyFp", keyFingerprint(keys.signPub));
+      log("device paired (key):", accountId, deviceId, cleaned.name, cleaned.platform, "keyFp", keyFingerprint(keys.signPub));
       rooms.broadcastRoomList();
       return { ok: true, accountId, deviceId, keyRegistered: true, hasKeyHolder };
     }
@@ -1036,19 +990,19 @@ function startLocalServer(config, rooms, store, relayContext, onListening, onErr
       index.touchAccount(accountId);
       index.upsertDevice(accountId, { id: deviceId, name: cleaned.name, platform: cleaned.platform, pairedAt: now });
     } catch (tokenWriteError) {
-      log("配对写入失败（配对码保留，可重试）:", tokenWriteError.message);
-      return { ok: false, code: "server_error", error: "设备令牌保存失败" };
+      log("failed to persist device token (pairing code retained for retry):", tokenWriteError.message);
+      return { ok: false, code: "server_error", error: "Failed to save device token" };
     }
-    relayContext.pairCodes.delete(code); // 只能用一次
+    relayContext.pairCodes.delete(code); // single-use
     relayContext.dropDevice(deviceId, { tokenOnly: true, except: exceptWs });
-    log("设备配对:", accountId, deviceId, cleaned.name, cleaned.platform);
+    log("device paired:", accountId, deviceId, cleaned.name, cleaned.platform);
     rooms.broadcastRoomList();
     return { ok: true, accountId, deviceId, deviceToken };
   };
-  // viewer 通道的 pair_approve 经 ctx 调用同一签发段（与 relayContext.dropDevice 同款跨通道共用方式）
+  // viewer pair_approve calls the same issuance helper via ctx
   relayContext.issuePairEntry = issueForPairEntry;
 
-  /** 撤下某条连接挂着的二维码待链接码：出示端断开/重复申请时调用，码随连接生死，不悬空。 */
+  /** Drop any pending QR-link code bound to a socket so codes live and die with their requesting socket. */
   const dropPairPending = (socket) => {
     for (const [code, entry] of relayContext.pairCodes) {
       if (entry.pending && entry.pending.ws === socket) relayContext.pairCodes.delete(code);
@@ -1068,7 +1022,7 @@ function startLocalServer(config, rooms, store, relayContext, onListening, onErr
     if (!st || st.authed || st.authTimer) return;
     const timer = setTimeout(() => {
       if (!st.authed) {
-        send(socket, errorFrame("auth_timeout", "10 秒内未完成认证"), config);
+        send(socket, errorFrame("auth_timeout", "Authentication did not complete within 10 seconds"), config);
         try { socket.close(4001, "auth timeout"); } catch {}
       }
     }, 10000);
@@ -1076,7 +1030,7 @@ function startLocalServer(config, rooms, store, relayContext, onListening, onErr
     st.authTimer = timer;
   };
 
-  /** 配对：未鉴权连接的第一帧。校验配对码 → 签发设备令牌（只存 hash）→ 回 pair_result 后关闭连接 */
+  /** Pairing: first frame on an unauthenticated socket. Validates code, issues token (hash only), replies pair_result, and closes. */
   const handlePair = (socket, frame, source) => {
     clearTimeout(socket._state.authTimer);
     socket._state.authTimer = null;
@@ -1086,7 +1040,7 @@ function startLocalServer(config, rooms, store, relayContext, onListening, onErr
     };
     const fail = (code, error) => reply({ type: "pair_result", ok: false, code, error: error || PROTOCOL.errors[code].message });
     const now = Date.now();
-    if (pairSourceBlocked(relayContext.pairFailures, source, now)) return fail("rate_limited", "配对尝试太频繁，请一分钟后再试");
+    if (pairSourceBlocked(relayContext.pairFailures, source, now)) return fail("rate_limited", "Too many pairing attempts. Please try again in a minute.");
     const code = normalizePairCode(frame.code);
     const entry = code ? relayContext.pairCodes.get(code) : null;
     if (!entry || entry.pending || entry.expiresAt <= now) {
@@ -1094,23 +1048,22 @@ function startLocalServer(config, rooms, store, relayContext, onListening, onErr
       // C-1: pending QR-link codes require admin approval via pair_approve and
       // must NEVER be redeemed OR deleted by an unauthenticated pair frame.
       if (entry && !entry.pending) relayContext.pairCodes.delete(code);
-      log("配对失败:", source, !entry ? "配对码无效" : entry.pending ? "待链接码不接受 pair 核销" : "配对码过期");
+      log("pairing failed:", source, !entry ? "invalid code" : entry.pending ? "pending QR-link code cannot be redeemed via pair" : "code expired");
       return fail(entry && !entry.pending ? "pair_expired" : "pair_invalid");
     }
     const cleaned = cleanPairDevice(frame.device, entry.name);
     if (!cleaned) {
-      return fail("bad_args", "设备信息不完整：需要 name、platform，id 只能用字母数字和 ._-");
+      return fail("bad_args", "Incomplete device info: name and platform are required, and id may only contain letters, numbers, and . _ -");
     }
-    // 带 keys = 密钥配对（阶段 1）：先清洗公钥、再验持有证明（对裸码的 Ed25519 签名），
-    // 不过一律不登记——没有私钥的人把别人的公钥填进来也登记不上。
+    // With keys (phase 1 key pairing): validate public keys and verify pop signature over bare code first.
     let keys;
     if (frame.keys != null) {
       keys = cleanPairKeys(frame.keys);
-      if (!keys) return fail("bad_args", "公钥材料不合规：需要 Ed25519 签名公钥与 P-256 box 公钥（spki der base64）及 pop 签名");
+      if (!keys) return fail("bad_args", "Invalid public key material: requires an Ed25519 signing public key, a P-256 box public key (spki der base64), and a pop signature");
       if (!verifyEd25519(keys.signPub, popPayload(code), keys.pop)) {
         notePairFailure(relayContext.pairFailures, source, now);
-        log("配对失败：pop 验签不过", source);
-        return fail("auth_failed", "公钥持有证明（pop）验签失败：签名与所登记的公钥不匹配");
+        log("pairing failed: pop signature verification failed", source);
+        return fail("auth_failed", "Proof of possession (pop) verification failed: signature does not match the registered public key");
       }
     }
     const issued = issueForPairEntry({ code, entry, cleaned, presentedToken: frame.deviceToken, exceptWs: socket, keys });
@@ -1123,10 +1076,9 @@ function startLocalServer(config, rooms, store, relayContext, onListening, onErr
   };
 
   /**
-   * 二维码链接申请：未鉴权连接的预鉴权帧（与 pair 并列）。relay 生成与 pair_create 同表、
-   * 同 TTL 的码，条目绑定本连接（pending），连接保持开启等手机端 pair_approve 核销；
-   * 连接断开即删码（close 处理里 dropPairPending）。失败回 pair_request_result{ok:false,code}，
-   * 连接不关——出示端可以改正后在本连接重试。
+   * QR-link request: pre-auth frame on an unauthenticated socket (alongside pair). Generates a code
+   * in the same table/TTL as pair_create bound to this connection (deleted on close) and waits for
+   * mobile pair_approve. Failed requests keep the socket open so the device can retry (up to 5x).
    */
   const handlePairRequest = (socket, frame, source) => {
     const fail = (code, error, { close = false } = {}) => {
@@ -1146,13 +1098,13 @@ function startLocalServer(config, rooms, store, relayContext, onListening, onErr
       }
     };
     const now = Date.now();
-    if (pairSourceBlocked(relayContext.pairFailures, source, now)) return fail("rate_limited", "配对尝试太频繁，请一分钟后再试", { close: true });
-    // 一条连接只挂一个待链接条目：重复申请先撤旧码，免得一个终端占着多个码位
+    if (pairSourceBlocked(relayContext.pairFailures, source, now)) return fail("rate_limited", "Too many pairing attempts. Please try again in a minute.", { close: true });
+    // One pending link code per connection: clear any previous one first.
     dropPairPending(socket);
     const cleaned = cleanPairDevice(frame.device, "");
     if (!cleaned) {
       notePairFailure(relayContext.pairFailures, source, now);
-      return fail("bad_args", "设备信息不完整：需要 name、platform，id 只能用字母数字和 ._-");
+      return fail("bad_args", "Incomplete device info: name and platform are required, and id may only contain letters, numbers, and . _ -");
     }
     for (const [code, entry] of relayContext.pairCodes) {
       if (entry.expiresAt <= now) {
@@ -1160,31 +1112,30 @@ function startLocalServer(config, rooms, store, relayContext, onListening, onErr
         expirePendingPair(entry);
       }
     }
-    if (relayContext.pairCodes.size >= PAIR_CODES_MAX) return fail("rate_limited", "未使用的配对码太多，等旧的过期后再生成");
-    // 带 keys = 密钥配对（阶段 1）：pop 签的是裸码、码在申请帧到达前 relay 还没生成——
-    // 所以带钥申请必须自带配对码（设备生成并签名），relay 验 pop 后采用该码；
-    // 核对字随之升级 SAS v2（绑握手记录）。不带 keys 的旧申请仍由 relay 生成码、用 v1 核对字，逐字节不变。
+    if (relayContext.pairCodes.size >= PAIR_CODES_MAX) return fail("rate_limited", "Too many unused pairing codes. Wait for older codes to expire before generating a new one.");
+    // With keys (phase 1): pop signs the bare code before the relay generates one, so the device must
+    // supply its own code; check digits upgrade to SAS v2. Legacy requests stay on relay-generated v1 codes.
     let keys;
     let code;
     if (frame.keys != null) {
       keys = cleanPairKeys(frame.keys);
-      if (!keys) return fail("bad_args", "公钥材料不合规：需要 Ed25519 签名公钥与 P-256 box 公钥（spki der base64）及 pop 签名");
+      if (!keys) return fail("bad_args", "Invalid public key material: requires an Ed25519 signing public key, a P-256 box public key (spki der base64), and a pop signature");
       code = normalizePairCode(frame.code);
-      if (!code) return fail("bad_args", "带公钥申请链接码时必须自带配对码（pop 签的就是它），请重新生成后再申请");
-      if (relayContext.pairCodes.has(code)) return fail("pair_invalid", "自带的配对码已被占用，请换一个重新申请");
+      if (!code) return fail("bad_args", "When requesting a link code with a public key, you must supply your own pairing code (signed by pop). Regenerate and try again.");
+      if (relayContext.pairCodes.has(code)) return fail("pair_invalid", "The supplied pairing code is already in use. Choose another and try again.");
       if (!verifyEd25519(keys.signPub, popPayload(code), keys.pop)) {
         notePairFailure(relayContext.pairFailures, source, now);
-        log("链接码申请失败：pop 验签不过", source);
-        return fail("auth_failed", "公钥持有证明（pop）验签失败：签名与所登记的公钥不匹配");
+        log("link code request failed: pop signature verification failed", source);
+        return fail("auth_failed", "Proof of possession (pop) verification failed: signature does not match the registered public key");
       }
     } else {
       code = newPairCode(relayContext.pairCodes);
     }
     const ttlMs = config.pairCodeTtlMs || PROTOCOL.limits.pairCodeTtlMs;
     const expiresAt = now + ttlMs;
-    // 账号只认 relay 配置：设备侧申请不能指定账号，也不采信客户端上报的 accountId
+    // Account comes strictly from relay config, never client input.
     const accountId = normalizeAccount(config.accountId);
-    // 重新配对时 attach 会带上 .env 里的旧设备令牌：先存进 pending，approve 签发前由共用段核验
+    // Re-pairing attach passes its existing deviceToken; store in pending for verification during pair_approve.
     const presentedToken = typeof frame.deviceToken === "string" ? frame.deviceToken : "";
     // viewer.js reads this object as entry.pending.ws -- the key name is part of the
     // cross-module shape and must stay `ws` even though the local socket variable is named `socket`.
@@ -1210,8 +1161,8 @@ function startLocalServer(config, rooms, store, relayContext, onListening, onErr
     socket._state.pairExpireTimer.unref();
     relayContext.pairCodes.set(code, { accountId, name: cleaned.name, expiresAt, pending });
     const digits = keys ? pairCheckDigitsV2(code, keys.signPub, keys.boxPub) : pairCheckDigits(code);
-    // 日志不打印码本身（与 pair_create 同口径）；核对字是派生值，可以记
-    log("设备申请二维码链接码:", cleaned.name, cleaned.platform, "核对字", digits, "有效至", new Date(expiresAt).toISOString());
+    // Never log the pairing code itself; derived checkDigits are safe to log.
+    log("device requested QR link code:", cleaned.name, cleaned.platform, "checkDigits", digits, "expires", new Date(expiresAt).toISOString());
     send(socket, { type: "pair_request_result", ok: true, code: formatPairCode(code), expiresAt, checkDigits: digits }, config);
   };
 
@@ -1241,9 +1192,8 @@ function startLocalServer(config, rooms, store, relayContext, onListening, onErr
     return room.viewers;
   };
 
-  /** 快照落地后同步给观众：换代/seed → 全量；追加 → 增量（delta，baseSeq 对不上的 viewer 自己带 since 重订阅）。
-   *  全量快照之后、工具执行补发之前，补上还在写的助手正文和工具参数（增量不补）。
-   *  然后补进行中的工具、自动重试、本机弹窗、compaction_start。 */
+  /** Broadcast snapshot after store update: full on reset/seed, delta on append.
+   *  Replays in-progress assistant draft on full snapshots only, followed by cached room state. */
   const publishSnapshot = (room, storeResult) => {
     rooms.invalidate(room.id);
     if (!room.viewers.size) return;
@@ -1264,7 +1214,7 @@ function startLocalServer(config, rooms, store, relayContext, onListening, onErr
     }
     if (sent) {
       for (const viewerSocket of room.viewers) {
-        // 快照之后补最后一份任务清单与子智能体状态：全量/增量都补，新观众和重连都不会丢状态
+        // Replay latest task list and subagent state on both full and delta snapshots
         sendCachedTaskList(viewerSocket, room, config);
         sendCachedAgentState(viewerSocket, room, config);
         if (full) sendCachedAssistant(viewerSocket, room, config, store);
@@ -1297,25 +1247,24 @@ function startLocalServer(config, rooms, store, relayContext, onListening, onErr
             send(socket, { type: "auth_result", ok: false, error: error || PROTOCOL.errors[code].message, code }, config);
             socket.close(4003, "unauthorized");
           };
-          // 挑战-签名鉴权（加密地基阶段 1，设计 §3.3）：auth 带 keyFp 先领挑战，
-          // auth_response 带签名回来验。nonce 只活在连接内存里、用后即删（无论成败），
-          // 总预算与 10 秒未鉴权截止（attachCommon 的 authTimer）共用一本账、不延长。
+          // Challenge-signature auth (crypto foundation phase 1, design section 3.3): auth with keyFp
+          // returns a challenge; auth_response verifies and consumes the single-use nonce within authTimer.
           if (frame.type === "auth_response") {
             const pend = state.keyAuth;
             delete state.keyAuth;
-            if (!pend) return fail("auth_failed", "没有待验签的挑战，请重新发起 auth");
-            if (Date.now() > pend.expiresAt) return fail("auth_failed", "鉴权挑战已过期，请重连后重试");
+            if (!pend) return fail("auth_failed", "No pending challenge to verify. Please restart auth.");
+            if (Date.now() > pend.expiresAt) return fail("auth_failed", "Authentication challenge expired. Please reconnect and try again.");
             const row = deviceRowSafe(pend.accountId, pend.deviceId);
             if (revokedKeysOf(row)) return fail("device_revoked");
             const keys = activeKeysOf(row);
             if (!keys || keyFingerprint(keys.signPub) !== pend.keyFp) return fail("device_mismatch");
             if (!verifyEd25519(keys.signPub, authPayload(pend.deviceId, pend.nonce, pend.clientNonce), frame.sig)) {
-              log("钥鉴权验签失败:", pend.deviceId);
-              return fail("auth_failed", "签名不正确");
+              log("key auth signature verification failed:", pend.deviceId);
+              return fail("auth_failed", "Invalid signature");
             }
             const protoError = helloVersionError(pend.hello);
             if (protoError) {
-              log("local 协议版本过低，拒绝握手:", protoError.message, "来源:", source);
+              log("local protocol version too low, rejecting handshake:", protoError.message, "source:", source);
               return fail(protoError.code, protoError.message);
             }
             state.authed = true;
@@ -1331,7 +1280,7 @@ function startLocalServer(config, rooms, store, relayContext, onListening, onErr
             authResult.ackFp = ackTrackerOf(relayContext).knownAckFp(pend.accountId);
             if (config.serverName) authResult.serverName = config.serverName;
             send(socket, authResult, config);
-            log("local 已认证 key", pend.deviceId, helloText(state));
+            log("local authenticated key", pend.deviceId, helloText(state));
             return;
           }
           // Key challenge in flight (the auth frame was accepted, the
@@ -1346,22 +1295,22 @@ function startLocalServer(config, rooms, store, relayContext, onListening, onErr
           if (state.keyAuth && frame.type !== "auth") {
             if (!state.preAuthDropLogged) {
               state.preAuthDropLogged = true;
-              log("未认证连接在钥挑战待验期间发来业务帧，已丢弃（不处理）:", frame.type, "conn=" + state.connId);
+              log("dropped business frame sent during pending key challenge:", frame.type, "conn=" + state.connId);
             }
             return;
           }
-          if (frame.type !== "auth" || frame.role !== "local") return fail("auth_failed", "token 不正确");
+          if (frame.type !== "auth" || frame.role !== "local") return fail("auth_failed", "Incorrect token");
           if (typeof frame.keyFp === "string" && frame.keyFp) {
             const deviceId = typeof frame.deviceId === "string" ? frame.deviceId.trim() : "";
-            if (!deviceId || !safeId(deviceId)) return fail("device_mismatch", "钥鉴权需要合法的 deviceId");
+            if (!deviceId || !safeId(deviceId)) return fail("device_mismatch", "Key authentication requires a valid deviceId");
             const accountId = boundAccount(index, devices, deviceId, config.accountId);
             const row = deviceRowSafe(accountId, deviceId);
             if (revokedKeysOf(row)) return fail("device_revoked");
             const keys = activeKeysOf(row);
-            if (!keys) return fail("device_mismatch", "这台设备没有登记公钥，无法用密钥登录（先完成密钥配对）");
-            if (keyFingerprint(keys.signPub) !== frame.keyFp) return fail("device_mismatch", "出示的钥指纹与名册登记不一致");
+            if (!keys) return fail("device_mismatch", "This device has no registered public key and cannot sign in with a key (complete key pairing first)");
+            if (keyFingerprint(keys.signPub) !== frame.keyFp) return fail("device_mismatch", "Presented key fingerprint does not match the roster");
             const clientNonce = b64buf(frame.clientNonce);
-            if (!clientNonce || clientNonce.length < 16 || clientNonce.length > 64) return fail("auth_failed", "clientNonce 不合规（需 16–64 字节的 base64）");
+            if (!clientNonce || clientNonce.length < 16 || clientNonce.length > 64) return fail("auth_failed", "Invalid clientNonce (must be 16-64 bytes, base64-encoded)");
             const nonce = crypto.randomBytes(PROTOCOL.limits.authNonceBytes);
             state.keyAuth = { deviceId, accountId, keyFp: frame.keyFp, nonce, clientNonce, hello: frame, expiresAt: Date.now() + 10000 };
             send(socket, { type: "auth_challenge", nonce: nonce.toString("base64"), expiresAt: state.keyAuth.expiresAt }, config);
@@ -1369,23 +1318,22 @@ function startLocalServer(config, rooms, store, relayContext, onListening, onErr
           }
           const deviceToken = typeof frame.deviceToken === "string" ? frame.deviceToken : "";
           if (deviceToken) {
-            // 带了设备令牌就只按令牌认：失败不退回共享 token，否则撤销形同虚设
+            // Once a deviceToken is supplied, validate only as a device token (never fall back to shared localToken).
             const deviceId = typeof frame.deviceId === "string" ? frame.deviceId.trim() : "";
-            // 双轨铁律（§3.3/§3.4）：已登记公钥的设备不许改走令牌——降级即绕过。
-            // 停发时令牌行已一并作废，这里再钉一道显式拒绝，不依赖令牌表状态。
+            // Keyed devices cannot fall back to token auth (sections 3.3/3.4).
             if (deviceId && activeKeysOf(deviceRowSafe(boundAccount(index, devices, deviceId, config.accountId), deviceId))) {
-              log("拒绝令牌登录：设备已启用密钥登录", deviceId);
-              return fail("auth_failed", "这台设备已启用密钥登录，设备令牌已停用");
+              log("rejected token login: device uses key authentication", deviceId);
+              return fail("auth_failed", "Key authentication is enabled on this device; device tokens are disabled");
             }
             let tokenCheck = { ok: false, code: "auth_failed" };
             try {
               if (deviceId) tokenCheck = checkDeviceToken(index, devices, config, deviceId, deviceToken);
             } catch (tokenReadError) {
-              log("读设备令牌失败:", tokenReadError.message);
+              log("failed to read device token:", tokenReadError.message);
             }
             if (!tokenCheck.ok) {
-              log("设备令牌鉴权失败:", deviceId || "-", tokenCheck.code);
-              return fail(tokenCheck.code, tokenCheck.code === "auth_failed" ? "设备令牌不正确" : "");
+              log("device token auth failed:", deviceId || "-", tokenCheck.code);
+              return fail(tokenCheck.code, tokenCheck.code === "auth_failed" ? "Invalid device token" : "");
             }
             state.auth = "token";
             state.boundDeviceId = deviceId;
@@ -1393,12 +1341,12 @@ function startLocalServer(config, rooms, store, relayContext, onListening, onErr
           } else if (config.allowLegacyLocal !== false && config.localToken && safeEqual(frame.token, config.localToken)) {
             state.auth = "legacy";
           } else {
-            return fail("auth_failed", config.allowLegacyLocal === false ? "relay 只接受配对换来的设备令牌，请先配对" : "token 不正确");
+            return fail("auth_failed", config.allowLegacyLocal === false ? "Relay only accepts device tokens obtained through pairing. Please pair first." : "Incorrect token");
           }
-          // 低-12：鉴权通过后再判协议版本；显式过低必须拒绝，不能静默抬到 minProto。
+          // low-12: check protocol version after auth; explicitly too-low versions must be rejected.
           const protoError = helloVersionError(frame);
           if (protoError) {
-            log("local 协议版本过低，拒绝握手:", protoError.message, "来源:", source);
+            log("local protocol version too low, rejecting handshake:", protoError.message, "source:", source);
             return fail(protoError.code, protoError.message);
           }
           state.authed = true;
@@ -1409,15 +1357,15 @@ function startLocalServer(config, rooms, store, relayContext, onListening, onErr
           if (config.serverName) authResult.serverName = config.serverName;
           if (state.boundDeviceId) authResult.deviceId = state.boundDeviceId;
           send(socket, authResult, config);
-          log("local 已认证", state.auth, state.boundDeviceId || "", helloText(state));
+          log("local authenticated", state.auth, state.boundDeviceId || "", helloText(state));
           return;
         }
         switch (frame.type) {
           case "device_register": {
-            // 窗口连接与房间连接互斥：这条 socket 已经在镜像某个 pi，就不能再当 attach 窗口
+            // Window sockets and room sockets are mutually exclusive.
             if (socket._room) {
-              log("拒绝 device_register：连接已绑定房间");
-              send(socket, errorFrame("bad_args", "该连接已登记房间"), config);
+              log("rejected device_register: socket already bound to a room");
+              send(socket, errorFrame("bad_args", "This connection is already registered to a room"), config);
               return;
             }
             const device = frame.device && typeof frame.device === "object" ? frame.device : null;
@@ -1425,7 +1373,7 @@ function startLocalServer(config, rooms, store, relayContext, onListening, onErr
             const name = device && typeof device.name === "string" ? device.name.trim().slice(0, MAX_DEVICE_NAME) : "";
             const platform = normalizePlatform(device && device.platform);
             if (!id || !name || !platform) {
-              send(socket, errorFrame("bad_args", "设备登记字段不完整"), config);
+              send(socket, errorFrame("bad_args", "Incomplete device registration fields"), config);
               return;
             }
             if (state.boundDeviceId && id !== state.boundDeviceId) {
@@ -1436,20 +1384,18 @@ function startLocalServer(config, rooms, store, relayContext, onListening, onErr
               rejectLegacyPaired(socket, "device_register", id);
               return;
             }
-            // 账号由服务端绑定：令牌登录的用令牌所在账号；已登记过的设备沿用索引里的账号，新设备落到本 relay 配置的账号（config.accountId）。
-            // 上报的 accountId（包括首次登记）不采信，只在不一致时记一行日志。
-            // 反查失败（名册读不了）不能掀翻整条 device_register：按新设备落到本 relay 账号
+            // Account is bound server-side (token account, indexed account, or config.accountId); ignore client claim.
             let known = null;
             if (!state.accountId) {
               try {
                 known = index.findDevice(id);
               } catch (rosterReadError) {
-                log("findDevice 失败，按新设备处理:", rosterReadError.message);
+                log("findDevice failed; treating as new device:", rosterReadError.message);
               }
             }
             const accountId = state.accountId || (known && known.row ? known.accountId : normalizeAccount(config.accountId));
             const claimed = typeof frame.accountId === "string" ? frame.accountId.trim() : "";
-            if (claimed && claimed !== accountId) log("device_register 上报的账号与服务端绑定不一致，已忽略:", id, "claimed=" + claimed, "bound=" + accountId);
+            if (claimed && claimed !== accountId) log("device_register reported mismatched accountId (ignored):", id, "claimed=" + claimed, "bound=" + accountId);
             let dev = devices.get(id);
             if (!dev) {
               dev = blankDevice(accountId, id);
@@ -1466,15 +1412,14 @@ function startLocalServer(config, rooms, store, relayContext, onListening, onErr
                 prev.conn = null;
                 prev.online = false;
               }
-              // 换绑设备：旧设备的活动房间重发任务和 activeRoomId 一起作废。
-              // 用 restartResend 而不是 cancelResend：后者会把正在等首帧快照的 viewer 一起丢掉，
-              // 而房间的 local 是扩展那条 socket，重新向它要一次就能救活（见 restartResend 注释）
+              // Rebinding device: cancel old device's activeRoomId and trigger restartResend (not cancelResend)
+              // so viewers waiting for the first snapshot stay attached and recover from the extension socket.
               if (prev && prev.activeRoomId) {
                 restartResend(config, store, rooms.peek(prev.activeRoomId));
                 prev.activeRoomId = null;
               }
             }
-            // 被顶替的旧窗口：同样只作废它发起的那次重发，viewer 不受影响
+            // Replaced window socket: restart only its resend request without dropping waiting viewers
             if (dev.activeRoomId && dev.conn && dev.conn !== socket) {
               restartResend(config, store, rooms.peek(dev.activeRoomId));
             }
@@ -1482,9 +1427,7 @@ function startLocalServer(config, rooms, store, relayContext, onListening, onErr
             dev.name = name;
             dev.platform = platform;
             dev.projects = cleanProjects(device.projects);
-            // P9 B/C：attach 声明的能力、设备侧事实（PATH 里有没有 trash）、允许浏览的根目录。
-            // features keeps only the DEVICE_FEATURES subset; browseRoots 复用 cleanProjects 的清洗（非空字符串/去重/单条上限），
-            // 总条数按协议的 browseRootsMax 截断。
+            // P9 B/C: attach features, trash availability on PATH, and allowed browse roots (capped by browseRootsMax).
             dev.features = DEVICE_FEATURES.filter((feature) => hasCap(socket, feature));
             dev.trash = device.trash === true;
             dev.browseRoots = cleanProjects(device.browse && device.browse.roots)
@@ -1508,22 +1451,21 @@ function startLocalServer(config, rooms, store, relayContext, onListening, onErr
                 platform,
                 projects: dev.projects,
                 lastAttachAt: dev.lastAttachAt,
-                // 设备令牌登录过的设备补上不可逆的 pairedAt（老索引里没有这个字段）：
-                // 撤销令牌后 legacy 仍然不能冒用，而不是等下一次重新配对。
+                // Backfill irreversible pairedAt for token-authed devices missing it on legacy rows.
                 pairedAt: state.boundDeviceId ? dev.lastAttachAt : undefined,
                 updatedAt: dev.lastAttachAt,
               });
             } catch (rosterWriteError) {
-              log("设备名册写入失败:", rosterWriteError.message);
+              log("failed to write device roster:", rosterWriteError.message);
             }
-            log("设备登记:", accountId, id, name);
+            log("device registered:", accountId, id, name);
             rooms.broadcastRoomList();
             break;
           }
           case "session_manifest": {
             const deviceId = typeof frame.deviceId === "string" ? frame.deviceId.trim() : "";
             if (!deviceId) {
-              log("丢弃 session_manifest：无 deviceId");
+              log("dropped session_manifest: missing deviceId");
               return;
             }
             if (state.boundDeviceId && deviceId !== state.boundDeviceId) {
@@ -1535,8 +1477,7 @@ function startLocalServer(config, rooms, store, relayContext, onListening, onErr
               return;
             }
             const dev = devices.get(deviceId);
-            // 账号以服务端登记为准（窗口连接 → dev.accountId；房间连接 → 索引反查；都没有 → 本 relay 配置的账号）；
-            // 客户端上报的 accountId 不采信，持 localToken 不能写进别人账号
+            // Account is bound server-side (window -> dev.accountId, room -> index lookup, else config.accountId).
             const accountId = boundAccount(index, devices, deviceId, config.accountId);
             const fromWindow = socket._deviceId === deviceId && dev && dev.conn === socket;
             let fromRoom = false;
@@ -1546,16 +1487,15 @@ function startLocalServer(config, rooms, store, relayContext, onListening, onErr
               }
             }
             if (!fromWindow && !fromRoom) {
-              log("丢弃 session_manifest：连接不属于该设备", deviceId);
+              log("dropped session_manifest: connection does not belong to device", deviceId);
               return;
             }
             try {
-              // P9 B：attach 窗口发来的全量清单带 scope:"device" + root（设备会话根目录），
-              // relay 据此对账（root 下缺失的会话打墓碑并清理服务器副本）；扩展/房间连接不带，行为照旧。
+              // P9 B: full manifests from attach include scope:"device" + root so relay reconciles missing rows under root.
               const deviceScope = fromWindow && frame.scope === "device" && typeof frame.root === "string" && frame.root
                 ? { root: frame.root, platform: dev ? dev.platform : "" }
                 : null;
-              // 旧扩展把会话 cwd 一律写成正斜杠（D:/x），attach 报原样（D:\x）：入库前按设备平台统一，索引里同一目录只有一种写法
+              // Normalize cwd to device platform form (older extensions emit forward slashes on Windows).
               const platform = dev ? dev.platform : "";
               const result = index.applyManifest(accountId, deviceId, {
                 full: frame.full === true,
@@ -1567,31 +1507,30 @@ function startLocalServer(config, rooms, store, relayContext, onListening, onErr
                 truncated: frame.truncated === true,
               }, Date.now(), deviceScope);
               if (result && result.stale) log("manifest_stale", deviceId, frame.updatedAt);
-              else if (result && !result.ok) log("session_manifest 丢弃:", result.reason || "", deviceId);
+              else if (result && !result.ok) log("dropped session_manifest:", result.reason || "", deviceId);
               else {
-                // 这一帧新打墓碑的会话（removed 或 deviceScope 对账）走同一个清理入口。
-                // 在线房间由 purgeSessions 跳过；不清的话名册/正文/索引会一直留着已删会话。
+                // Newly tombstoned sessions (from removed or deviceScope) go through purgeSessions (online rooms skipped).
                 if (Array.isArray(result.tombstoned) && result.tombstoned.length) {
                   purgeSessions({ accountId, deviceId, ids: result.tombstoned, rooms, store, devices, index, config });
                 }
                 rooms.broadcastRoomList();
               }
             } catch (archiveWriteError) {
-              log("session_manifest 写入失败（不影响转发）:", archiveWriteError.message);
+              log("session_manifest write failed (forwarding unaffected):", archiveWriteError.message);
             }
             break;
           }
           case "usage_snapshot": {
-            // P10：extension 聚合快照（只含聚合计数）→ relay 校验/缓存/分发给等待 viewer
+            // P10: extension aggregate usage snapshot -> validate, cache, and forward to waiting viewers
             const deviceId = typeof frame.deviceId === "string" ? frame.deviceId.trim() : "";
-            if (!deviceId) { log("丢弃 usage_snapshot：无 deviceId"); return; }
+            if (!deviceId) { log("dropped usage_snapshot: missing deviceId"); return; }
             if ((socket._deviceId && deviceId !== socket._deviceId) || (state.boundDeviceId && deviceId !== state.boundDeviceId)) {
               mismatch(socket, "usage_snapshot", deviceId);
               return;
             }
             const dev = devices.get(deviceId);
             const accountId = state.accountId || (dev && dev.accountId) || normalizeAccount(config.accountId);
-            try { relayContext.usage && relayContext.usage.onSnapshot(deviceId, accountId, frame); } catch (usageError) { log("usage_snapshot 处理失败:", usageError && usageError.message); }
+            try { relayContext.usage && relayContext.usage.onSnapshot(deviceId, accountId, frame); } catch (usageError) { log("usage_snapshot handling failed:", usageError && usageError.message); }
             break;
           }
           case "session_archive": {
@@ -1617,13 +1556,13 @@ function startLocalServer(config, rooms, store, relayContext, onListening, onErr
           }
           case "room_register": {
             if (socket._deviceId) {
-              log("拒绝 room_register：连接已是设备窗口");
-              send(socket, errorFrame("bad_args", "该连接已登记为设备窗口"), config);
+              log("rejected room_register: connection is already a device window");
+              send(socket, errorFrame("bad_args", "This connection is already registered as a device window"), config);
               return;
             }
             const rid = String((frame.room && frame.room.id) || "");
             if (!safeId(rid)) {
-              send(socket, errorFrame("bad_args", "房间 id 非法"), config);
+              send(socket, errorFrame("bad_args", "Invalid room id"), config);
               return;
             }
             const claimedDevice = frame.room && typeof frame.room.deviceId === "string" ? frame.room.deviceId.trim() : "";
@@ -1642,8 +1581,7 @@ function startLocalServer(config, rooms, store, relayContext, onListening, onErr
               return;
             }
             if (!state.boundDeviceId) {
-              // 已有房间按房间归属判断，新房间按上报的 deviceId 判断：两条路都不能碰已配对设备。
-              // 用 peek 而不是 get：被拒绝的登记不该顺手创建一条离线房间。
+              // Check ownership via peek (avoid creating an offline room for a rejected register).
               const owner = (existing && existing.deviceId) || claimedDevice;
               if (legacyPaired(boundAccount(index, devices, owner, config.accountId), owner)) {
                 rejectLegacyPaired(socket, "room_register", owner);
@@ -1658,7 +1596,7 @@ function startLocalServer(config, rooms, store, relayContext, onListening, onErr
                 room.local.close(4009, "replaced by new local connection");
               } catch {}
             }
-            // 同一 socket 改注册别的房间：先把旧房间下线，否则旧房间会变"永久在线"幽灵
+            // Same socket switching to another room: take the old room offline so it doesn't linger online
             if (socket._room && socket._room !== room) {
               const old = socket._room;
               // H-5: only mark old room offline if this socket still owns it; run
@@ -1673,46 +1611,45 @@ function startLocalServer(config, rooms, store, relayContext, onListening, onErr
                 broadcastClearedSessionState(old);
                 broadcastRoomWaiting(rooms, old, config);
                 broadcast(old.viewers, { type: "room_offline", room: old.id }, config);
-                log("local 改注册房间，旧房间离线:", old.id);
+                log("local re-registered room; old room offline:", old.id);
               }
             }
             room.local = socket;
             room.lastLocal = socket;
             room.online = true;
             room.label = (frame.room && frame.room.label) || room.label;
-            // 旧扩展不带 sessionName（它的 label 在未命名时是设备标签）：记 null，名册用索引里的会话名
+            // Older extensions omit sessionName; store null so the roster falls back to the index name
             room.sessionName = liveSessionName(frame.room && frame.room.sessionName);
-            // 旧扩展 / 小写盘符启动的 pi 报上来的写法不一：按平台统一（D:\x），名册与「同目录」判断只见一种写法
+            // Canonicalize cwd per platform so roster and same-directory checks see one spelling
             room.cwd = canonicalCwd((frame.room && frame.room.cwd) || room.cwd, (frame.room && frame.room.platform) || room.platform);
             room.deviceId = (frame.room && typeof frame.room.deviceId === "string" && frame.room.deviceId.trim()) ? frame.room.deviceId.trim() : null;
-            // 房间账号同样由服务端绑定（按设备反查），不信 room.accountId
+            // Bind room account server-side via device lookup; ignore room.accountId
             room.accountId = boundAccount(index, devices, room.deviceId, config.accountId);
             if (frame.room && frame.room.deviceName) room.deviceName = String(frame.room.deviceName).slice(0, MAX_DEVICE_NAME);
             if (frame.room && frame.room.platform) room.platform = normalizePlatform(String(frame.room.platform)) || room.platform;
-            // 扩展报的 pi 版本（旧扩展不带 → null）：只收短的可打印串，原样给名册
+            // Extension-reported pi version (null for older extensions): accept only short printable ASCII
             const piVersion = frame.room && typeof frame.room.piVersion === "string" ? frame.room.piVersion.trim() : "";
             room.piVersion = piVersion && piVersion.length <= 64 && /^[\x21-\x7e]+$/.test(piVersion) ? piVersion : null;
             room.lastRegisterAt = Date.now();
             noteActive(room);
-            // 分支换代 epoch（扩展在 navigate_tree / 终端 /tree 之后递增）：同一扩展实例（instance）的
-            // epoch 变了 → 存储整体重置，避免新旧分支消息并集。instance 变了（pi 重启/runtime 重载，
-            // epoch 从 1 重来）不代表换分支：不清库，由扩展按 room_registered 的首尾 hash 决定续传还是全量。
-            // 旧扩展不带 instance：沿用"epoch 变即重置"。
+            // Branch generation epoch (bumped on navigate_tree / /tree): changing epoch within the same instance
+            // resets storage; changing instance (pi restart/reload) preserves storage and lets extension sync by hash.
+            // Older extensions without instance keep the legacy "epoch change resets" behavior.
             const epoch = Number(frame.room && frame.room.epoch) || 0;
             const instance = frame.room && typeof frame.room.instance === "string" ? frame.room.instance : null;
             const generation = Number(frame.room && frame.room.generation) || 0;
             if (generation) room.generation = generation;
             const sameInstance = instance ? room.instance === instance : true;
             if (instance && room.instance && room.instance !== instance) {
-              log("扩展实例更替:", room.id, room.instance, "→", instance);
-              // A-2：清前有未读摘要时补广播一次 null，否则已连端的追踪器还留着旧落定
+              log("extension instance replaced:", room.id, room.instance, "->", instance);
+              // A-2: broadcast null if clearing an unread summary so connected trackers drop the old state
               if (clearSessionState(room)) broadcastRoomAttention(rooms, room, config);
             }
             if (epoch && room.epoch && epoch !== room.epoch && sameInstance) {
-              try { store.reset(room.id); } catch (storeResetError) { log("存储重置异常:", storeResetError.message); }
+              try { store.reset(room.id); } catch (storeResetError) { log("store reset error:", storeResetError.message); }
               rooms.invalidate(room.id);
               if (clearSessionState(room)) broadcastRoomAttention(rooms, room, config);
-              log("会话换代，重置存储:", room.id, room.epoch, "→", epoch);
+              log("session generation changed, resetting store:", room.id, room.epoch, "->", epoch);
             }
             if (epoch) room.epoch = epoch;
             if (instance) room.instance = instance;
@@ -1728,23 +1665,22 @@ function startLocalServer(config, rooms, store, relayContext, onListening, onErr
             const regEncExisting = regEncDecl && store && typeof store.encInfo === "function" ? store.encInfo(room.id) : null;
             if (regEncDecl && store && typeof store.setEncMeta === "function") {
               if (!hasCap(socket, "crypto.content")) {
-                log("拒绝 enc 声明（连接未声明 crypto.content）:", room.id);
+                log("rejected enc declaration (missing crypto.content cap):", room.id);
                 send(socket, { type: "error", code: "crypto_required", retryable: false, room: room.id }, config);
               } else if (encDeclChangesAckFp(regEncExisting, regEncDecl)) {
                 // Phase 4 gate B: an ackFp transition may not ride a plain
                 // re-registration. Refuse the declaration (the stored meta
                 // stays authoritative and is what room_registered reports
                 // back), but let the registration itself proceed.
-                log("拒绝 enc 声明（ackFp 变迁守卫 gate B）:", room.id, regEncExisting.ackFp, "->", regEncDecl.ackFp);
+                log("rejected enc declaration (ackFp transition guard gate B):", room.id, regEncExisting.ackFp, "->", regEncDecl.ackFp);
                 send(socket, { type: "error", code: "crypto_required", retryable: false, room: room.id }, config);
               } else if (store.setEncMeta(room.id, regEncDecl)) {
                 evictIncapableViewers(room);
               }
             }
-            log("房间注册:", room.id, room.label || "", "epoch", room.epoch);
+            log("room registered:", room.id, room.label || "", "epoch", room.epoch);
             registered(socket, room);
-            // O2 门控/开关补发：桥（重）连后内存状态已回默认——门控按当前订阅数重推，
-            // 开关按 relay 存着的当前值重下达（从未下达过就不发，桥侧缺省即关）
+            // O2 gate/switch replay on bridge (re)connect (bridge memory resets to defaults).
             pushDialogGate(room, config, true);
             // Rooms that registered after the viewer's last explicit set
             // adopt the account-wide value, so their bridges do not
@@ -1755,7 +1691,7 @@ function startLocalServer(config, rooms, store, relayContext, onListening, onErr
             if (typeof room.dialogRemoteAnswer === "boolean") {
               send(socket, { type: "dialog_answer_switch", room: room.id, enabled: room.dialogRemoteAnswer }, config);
             }
-            // G1/G2 开关补发（同 dialog_answer_switch 纪律）：从未下达过就不发，桥侧缺省即默认
+            // G1/G2 switch replay (same rule as dialog_answer_switch).
             if (typeof room.askUserEnabled !== "boolean" && typeof rooms.accountSwitches.askUserEnabled === "boolean") {
               room.askUserEnabled = rooms.accountSwitches.askUserEnabled;
             }
@@ -1770,7 +1706,7 @@ function startLocalServer(config, rooms, store, relayContext, onListening, onErr
             }
             // D-4: this live registration supersedes the empty shells
             // earlier attach runs left for the same device + workspace.
-            try { rooms.supersedeStaleShells(room); } catch (shellSweepError) { log("注册期壳回收异常:", shellSweepError.message); }
+            try { rooms.supersedeStaleShells(room); } catch (shellSweepError) { log("stale shell sweep error:", shellSweepError.message); }
             rooms.broadcastRoomList();
             break;
           }
@@ -1792,24 +1728,24 @@ function startLocalServer(config, rooms, store, relayContext, onListening, onErr
             const roomEncMeta = store ? store.encInfo(room.id) : null;
             if (roomEncMeta) {
               if (!hasCap(socket, "crypto.content")) {
-                log("拒绝写入 enc 房间（连接未声明 crypto.content）:", room.id, type);
+                log("rejected write to enc room (missing crypto.content cap):", room.id, type);
                 send(socket, { type: "error", code: "crypto_required", retryable: false, room: room.id }, config);
                 return;
               }
               if (type === "message_end" && !(frame.event.message && frame.event.message.enc === 1)) {
-                log("拒绝明文 message_end 写入 enc 房间:", room.id);
+                log("rejected plaintext message_end in enc room:", room.id);
                 send(socket, { type: "error", code: "crypto_required", retryable: false, room: room.id }, config);
                 return;
               }
               if (type === "remote_message" && !(typeof frame.event.h === "string" && typeof frame.event.ct === "string")) {
-                log("拒绝明文 remote_message 写入 enc 房间:", room.id);
+                log("rejected plaintext remote_message in enc room:", room.id);
                 send(socket, { type: "error", code: "crypto_required", retryable: false, room: room.id }, config);
                 return;
               }
             } else {
               if ((type === "message_end" || type === "remote_message" || type === "tool_execution_end") &&
                   ((config && config.cryptoPlaintextRooms) || "allow") !== "allow") {
-                log("拒绝明文房间写入（cryptoPlaintextRooms =", (config && config.cryptoPlaintextRooms) || "allow", "）:", room.id, type);
+                log("rejected plaintext room write (cryptoPlaintextRooms =", (config && config.cryptoPlaintextRooms) || "allow", "):", room.id, type);
                 send(socket, { type: "error", code: "unsupported", retryable: false, room: room.id, message: "plaintext room writes are disabled by the cryptoPlaintextRooms policy" }, config);
                 return;
               }
@@ -1822,30 +1758,30 @@ function startLocalServer(config, rooms, store, relayContext, onListening, onErr
               else delete frame.event.cid;
             }
             if (type === "queue_update") {
-              try { rememberQueue(room, frame.event); } catch (queueCacheError) { log("待发队列缓存失败:", queueCacheError.message); }
+              try { rememberQueue(room, frame.event); } catch (queueCacheError) { log("queue cache error:", queueCacheError.message); }
             }
             if (type === "remote_queue_state") {
               try {
                 rememberRemoteQueue(room, frame.event);
-                // 直播也用清洗后的缓存帧：正文/图片元数据有上限，坏条目不会原样打给所有观众
+                // Broadcast the sanitized cached snapshot so caps apply to live viewers as well
                 if (room.remoteQueue) frame.event = { type: "remote_queue_state", rev: room.remoteQueue.rev, items: room.remoteQueue.items };
-              } catch (remoteQueueCacheError) { log("远程待发缓存失败:", remoteQueueCacheError.message); }
+              } catch (remoteQueueCacheError) { log("remote queue cache error:", remoteQueueCacheError.message); }
             }
             if (type === "task_list_state") {
-              try { rememberTaskList(room, frame.event); } catch (taskListCacheError) { log("任务清单缓存失败:", taskListCacheError.message); }
+              try { rememberTaskList(room, frame.event); } catch (taskListCacheError) { log("task list cache error:", taskListCacheError.message); }
             }
             if (type === "agent_state") {
-              try { rememberAgentState(room, frame.event); } catch (agentStateCacheError) { log("子智能体状态缓存失败:", agentStateCacheError.message); }
+              try { rememberAgentState(room, frame.event); } catch (agentStateCacheError) { log("agent state cache error:", agentStateCacheError.message); }
             }
             if (type === "message_start") {
-              try { rememberAssistantStart(room, frame.event); } catch (assistantCacheError) { log("进行中助手缓存失败:", assistantCacheError.message); }
+              try { rememberAssistantStart(room, frame.event); } catch (assistantCacheError) { log("assistant draft cache error:", assistantCacheError.message); }
             } else if (type === "message_update") {
-              try { rememberAssistantDelta(room, frame.event, config); } catch (assistantCacheError) { log("进行中助手缓存失败:", assistantCacheError.message); }
+              try { rememberAssistantDelta(room, frame.event, config); } catch (assistantCacheError) { log("assistant draft cache error:", assistantCacheError.message); }
             }
             if (type === "tool_execution_start") {
-              try { rememberToolStart(room, frame.event); } catch (toolCacheError) { log("进行中工具缓存失败:", toolCacheError.message); }
+              try { rememberToolStart(room, frame.event); } catch (toolCacheError) { log("running tool cache error:", toolCacheError.message); }
             } else if (type === "tool_execution_update") {
-              try { rememberToolUpdate(room, frame.event); } catch (toolCacheError) { log("进行中工具缓存失败:", toolCacheError.message); }
+              try { rememberToolUpdate(room, frame.event); } catch (toolCacheError) { log("running tool cache error:", toolCacheError.message); }
             } else if (type === "tool_execution_end") {
               forgetRunningTool(room, frame.event.toolCallId);
             } else if (type === "message_end") {
@@ -1858,29 +1794,28 @@ function startLocalServer(config, rooms, store, relayContext, onListening, onErr
               clearAssistantDraft(room);
             }
             if (type === "compaction_start") {
-              try { rememberCompaction(room, frame.event); } catch (compactionCacheError) { log("压缩开始缓存失败:", compactionCacheError.message); }
+              try { rememberCompaction(room, frame.event); } catch (compactionCacheError) { log("compaction cache error:", compactionCacheError.message); }
             } else if (type === "compaction_end") {
               room.compaction = null;
             }
             if (type === "auto_retry_start") {
-              try { rememberAutoRetry(room, frame.event); } catch (autoRetryCacheError) { log("自动重试缓存失败:", autoRetryCacheError.message); }
+              try { rememberAutoRetry(room, frame.event); } catch (autoRetryCacheError) { log("auto-retry cache error:", autoRetryCacheError.message); }
             } else if (type === "auto_retry_end") {
               clearAutoRetry(room);
             }
             if (type === "ui_prompt_start") {
               // (b+) presence rule on the live frame: titleEnc in any shape
               // strips the plaintext title before this frame is broadcast.
-              try { cleanUiPromptFrameTitle(frame.event); } catch (promptCleanError) { log("本机弹窗密封清洗失败:", promptCleanError.message); }
-              try { rememberUiPrompt(room, frame.event); } catch (promptCacheError) { log("本机弹窗缓存失败:", promptCacheError.message); }
-              // P9 A：等待摘要变了（waitingPrompt 出现），广播全量
+              try { cleanUiPromptFrameTitle(frame.event); } catch (promptCleanError) { log("ui_prompt sealed sanitize error:", promptCleanError.message); }
+              try { rememberUiPrompt(room, frame.event); } catch (promptCacheError) { log("ui_prompt cache error:", promptCacheError.message); }
+              // P9 A: waitingPrompt changed; broadcast full waiting summary
               broadcastRoomWaiting(rooms, room, config);
             } else if (type === "ui_prompt_end") {
               // ui_prompt_end frames carry the title too (same projection);
               // the same presence rule applies before broadcast.
-              try { cleanUiPromptFrameTitle(frame.event); } catch (promptCleanError) { log("本机弹窗密封清洗失败:", promptCleanError.message); }
+              try { cleanUiPromptFrameTitle(frame.event); } catch (promptCleanError) { log("ui_prompt sealed sanitize error:", promptCleanError.message); }
               clearUiPrompt(room);
-              // 兜底销槽：tap 若中途失效，dialog_close 可能永不到达；以 pi 的权威 end 信号
-              // 关掉最旧一槽，避免幽灵卡常驻（正常路径下 dialog_close 先到，这里无槽可关）
+              // Fallback slot close: if tap died and dialog_close never arrives, drop the oldest slot on pi's end signal
               if (room.dialogs) {
                 const ids = Object.keys(room.dialogs);
                 if (ids.length) delete room.dialogs[ids[0]];
@@ -1888,31 +1823,30 @@ function startLocalServer(config, rooms, store, relayContext, onListening, onErr
               broadcastRoomWaiting(rooms, room, config);
             }
             if (type === "dialog_open") {
-              try { rememberDialogOpen(room, frame.event); } catch (dialogCacheError) { log("弹窗观察缓存失败:", dialogCacheError.message); }
-              // P9 A：多槽摘要变了（waiting 多/变了一条）
+              try { rememberDialogOpen(room, frame.event); } catch (dialogCacheError) { log("dialog observation cache error:", dialogCacheError.message); }
+              // P9 A: waiting slot list changed
               broadcastRoomWaiting(rooms, room, config);
             } else if (type === "dialog_close") {
-              try { cleanDialogCloseNote(frame.event); } catch (dialogCleanError) { log("弹窗关闭理由清洗失败:", dialogCleanError.message); }
-              try { forgetDialog(room, frame.event.dialogId); } catch (dialogForgetError) { log("弹窗观察销槽失败:", dialogForgetError.message); }
+              try { cleanDialogCloseNote(frame.event); } catch (dialogCleanError) { log("dialog close note sanitize error:", dialogCleanError.message); }
+              try { forgetDialog(room, frame.event.dialogId); } catch (dialogForgetError) { log("dialog observation close error:", dialogForgetError.message); }
               broadcastRoomWaiting(rooms, room, config);
             }
             if (type === "ext_notify") {
               // (b+) presence rule on the pass-through path: messageEnc in
               // any shape strips the plaintext message before broadcast.
-              try { cleanExtNotifySealed(frame.event); } catch (notifyCleanError) { log("扩展通知密封清洗失败:", notifyCleanError.message); }
+              try { cleanExtNotifySealed(frame.event); } catch (notifyCleanError) { log("ext_notify sealed sanitize error:", notifyCleanError.message); }
             }
             if (type === "ext_status") {
-              try { rememberExtStatus(room, frame.event); } catch (statusCacheError) { log("扩展状态缓存失败:", statusCacheError.message); }
+              try { rememberExtStatus(room, frame.event); } catch (statusCacheError) { log("ext_status cache error:", statusCacheError.message); }
             }
             let toolEnd = null;
             const storesToolEnd = type === "tool_execution_end" && store && typeof store.recordToolEnd === "function";
             if (storesToolEnd) {
-              // end 元数据单独落盘（不占 seq），并与 live 广播用同一份规范化结果。
-              // 重复 end changed=false：库和补发都保持幂等。
+              // Persist end metadata separately (no seq) using the same normalized object sent live (duplicate ends: changed=false).
               try {
                 toolEnd = store.recordToolEnd(room.id, frame.event);
               } catch (toolEndWriteError) {
-                log("ended-tool 元数据写入异常（不影响实时流）:", toolEndWriteError.message);
+                log("ended-tool metadata write error (live stream unaffected):", toolEndWriteError.message);
               }
             }
             let assignedSeq = 0;
@@ -1920,7 +1854,7 @@ function startLocalServer(config, rooms, store, relayContext, onListening, onErr
               try {
                 assignedSeq = store.record(room.id, frame.event);
               } catch (storeWriteError) {
-                log("存储写入异常（不影响实时流）:", storeWriteError.message);
+                log("store write error (live stream unaffected):", storeWriteError.message);
               }
             }
             if (assignedSeq || type === "remote_message_failed") rooms.invalidate(room.id);
@@ -1935,33 +1869,28 @@ function startLocalServer(config, rooms, store, relayContext, onListening, onErr
               try {
                 recordFinalFrame(room, frame.event.cid, type === "remote_message_delivered" ? "delivered" : "failed", Date.now());
                 rooms.invalidate(room.id);
-              } catch (finalRecordError) { log("终局帧记录失败:", finalRecordError.message); }
+              } catch (finalRecordError) { log("final frame record failed:", finalRecordError.message); }
             }
-            // 出口帧整体序列化后原样广播：流式事件不带 seq/rev，落盘事件带（增量契约）
+            // Serialize once and broadcast: persisted events carry seq/rev; streaming events omit them.
             const roomEventFrame = assignedSeq
               ? `{"type":"room_event","room":${JSON.stringify(room.id)},"seq":${assignedSeq},"rev":${JSON.stringify(store.info(room.id).rev)},"event":${JSON.stringify(frame.event)}}`
               : `{"type":"room_event","room":${JSON.stringify(room.id)},"event":${JSON.stringify(frame.event)}}`;
             if (type === "dialog_open" && (frame.event.answerable === true || hasSealedDialogFields(frame.event))) {
-              // A-6：带 answerable 的直播帧按 viewer cap 分流（旧端只收观察卡）；
-              // (b+) 密封帧（crypto.dialog）同样走这里，未声明 cap 的端只收降级卡
+              // A-6: gate answerable by viewer cap; (b+) sealed frames (crypto.dialog) also downgrade incapable viewers
               broadcastDialogOpen(room, roomEventFrame, config);
             } else {
               broadcast(room.viewers, roomEventFrame, config, { droppable: DROPPABLE_LOCAL_EVENTS.has(type) });
             }
-            // 原始 end 帧保持不变（含 result），后面紧跟一条小的元数据帧：统一契约、不带 seq/rev、
-            // 不重复发完整输出。重复 end 不再补发。
+            // Follow non-duplicate end frames with a small metadata frame (no seq/rev, no full result body).
             if (toolEnd && toolEnd.meta && toolEnd.changed !== false) {
               broadcastToolEndMeta(room, config, [toolEnd.meta]);
             }
-            // 页面外通知（R2-2）：归一/去重/分发全在 notify.js；这里只喂事件流，
-            // dialog_open 的补发走 rooms.sendCachedDialogs 直发 viewer、不经此口，天然不重复推。
-            try { notifier.observe(room, frame.event); } catch (notifyError) { log("页面外通知观察失败:", notifyError.message); }
-            // 注意力恢复通道（R3-1）：在同一出口旁维护房间回合摘要，变化时广播
-            // room_attention 给设备级连接（UI 刷新/重连的恢复种子）。与 notify 同点
-            // 不同责——notify 管页面外推送，本摘要管页面内清单的跨刷新恢复。
+            // Out-of-page notifications (R2-2): normalize/dedupe/dispatch in notify.js (replays bypass this exit).
+            try { notifier.observe(room, frame.event); } catch (notifyError) { log("out-of-page notifier observe failed:", notifyError.message); }
+            // Attention recovery channel (R3-1): maintain per-room turn summary and broadcast room_attention on change.
             try {
               if (observeRoomTurnEvent(room, frame.event)) broadcastRoomAttention(rooms, room, config);
-            } catch (attentionError) { log("房间回合摘要维护失败:", attentionError.message); }
+            } catch (attentionError) { log("room attention update failed:", attentionError.message); }
             break;
           }
           case "snapshot": {
@@ -1978,12 +1907,12 @@ function startLocalServer(config, rooms, store, relayContext, onListening, onErr
             const snapEncDecl = frame.enc ? (typeof frame.enc === "object" ? frame.enc : frame) : null;
             const declaresEnc = !!snapEncDecl;
             if ((snapEncMeta || declaresEnc) && !hasCap(socket, "crypto.content")) {
-              log("拒绝 enc 房间快照写入（连接未声明 crypto.content）:", room.id);
+              log("rejected snapshot write for enc room (missing crypto.content cap):", room.id);
               send(socket, { type: "error", code: "crypto_required", retryable: false, room: room.id }, config);
               return;
             }
             if (!snapEncMeta && !declaresEnc && ((config && config.cryptoPlaintextRooms) || "allow") !== "allow") {
-              log("拒绝明文房间快照写入（cryptoPlaintextRooms =", (config && config.cryptoPlaintextRooms) || "allow", "）:", room.id);
+              log("rejected plaintext snapshot write (cryptoPlaintextRooms =", (config && config.cryptoPlaintextRooms) || "allow", "):", room.id);
               send(socket, { type: "error", code: "unsupported", retryable: false, room: room.id, message: "plaintext room writes are disabled by the cryptoPlaintextRooms policy" }, config);
               return;
             }
@@ -1996,7 +1925,7 @@ function startLocalServer(config, rooms, store, relayContext, onListening, onErr
             // their meta is applied by store.migrateRoom after
             // verification, one of the two legitimate transition channels.
             if (declaresEnc && !frame.migration && encDeclChangesAckFp(snapEncMeta, snapEncDecl)) {
-              log("拒绝 enc 快照声明（ackFp 变迁守卫 gate B）:", room.id, snapEncMeta.ackFp, "->", snapEncDecl.ackFp);
+              log("rejected enc snapshot declaration (ackFp transition guard gate B):", room.id, snapEncMeta.ackFp, "->", snapEncDecl.ackFp);
               send(socket, { type: "error", code: "crypto_required", retryable: false, room: room.id }, config);
               return;
             }
@@ -2016,13 +1945,13 @@ function startLocalServer(config, rooms, store, relayContext, onListening, onErr
               const hasLiveWriter = !!(room.busy || (room.local && room.local !== socket));
               const migration = store.migrateRoom(room.id, messages, frame.migration, snapEncDecl, { hasLiveWriter });
               if (migration.ok) {
-                log("房间迁移到加密代完成:", room.id, migration.msgCount, "条");
+                log("room migration to encrypted generation completed:", room.id, migration.msgCount, "messages");
                 evictIncapableViewers(room);
                 cancelResend(room);
                 publishSnapshot(room, { reset: true });
                 rooms.broadcastRoomList();
               } else {
-                log("房间迁移校验失败（两代数据均保留）:", room.id, migration.reason);
+                log("room migration verification failed (both generations retained):", room.id, migration.reason);
               }
               send(socket, { type: "migration_result", room: room.id, ok: migration.ok, ...(migration.ok ? { msgCount: migration.msgCount, lastHash: migration.lastHash } : { reason: migration.reason }) }, config);
               return;
@@ -2030,9 +1959,8 @@ function startLocalServer(config, rooms, store, relayContext, onListening, onErr
             // Encrypted payloads skip image rewriting (nothing readable inside a
             // ct; rewriting would break the h anchors).
             if (!snapEncMeta && !declaresEnc) shrinkImagesDeep(messages);
-            // 全量快照为空 = 本机确认这个会话确实还没有消息。空快照也是权威快照：
-            // 不处理的话，订阅者会一直停在“正在从本机拉取会话…”，直到会话里发出第一条消息。
-            // append 模式为空只表示“没有新消息”，不是权威全量，仍走原来的 no-op 路径。
+            // An empty full snapshot is authoritative (session genuinely has no messages yet);
+            // append mode with empty messages remains a no-op.
             if (frame.mode !== "append" && !messages.length) {
               const info = store.info(room.id);
               if (!info.msgCount) {
@@ -2041,7 +1969,7 @@ function startLocalServer(config, rooms, store, relayContext, onListening, onErr
                 const emptyEncFields = emptyEncMeta ? { enc: 1, keyInfo: { ackFp: emptyEncMeta.ackFp || null, rckWrap: emptyEncMeta.rckWrap || null } } : {};
                 // E1: even an authoritative empty snapshot carries finals.
                 broadcast(snapViewers(room), snapshotFrame(room, snapshotBodyWithFinalFrames(snapshotBodyFrom({ rev: info.rev, seq: info.seq, truncated: false, items: [], ...emptyEncFields }), room)), config);
-                log("空快照：本机确认会话还没有消息", room.id);
+                log("empty snapshot: host confirmed session has no messages yet", room.id);
                 return;
               }
             }
@@ -2050,7 +1978,7 @@ function startLocalServer(config, rooms, store, relayContext, onListening, onErr
               if (frame.mode === "append") {
                 storeResult = store.appendMessages(room.id, frame.base, messages);
                 if (!storeResult.ok) {
-                  log("append 快照锚点不符，要求全量:", room.id, storeResult.reason);
+                  log("append snapshot anchor mismatch; requesting full snapshot:", room.id, storeResult.reason);
                   send(socket, { type: "snapshot_request", room: room.id, reason: storeResult.reason }, config);
                   return;
                 }
@@ -2058,18 +1986,18 @@ function startLocalServer(config, rooms, store, relayContext, onListening, onErr
                 storeResult = store.seedOrMerge(room.id, messages, { truncated: frame.truncated === true });
               }
             } catch (storeError) {
-              log("存储 seed 异常:", storeError.message);
+              log("store seed error:", storeError.message);
               return;
             }
             if (storeResult.seeded || storeResult.merged || storeResult.reset) {
-              log(`存储 ${storeResult.reset ? "reset+seed" : storeResult.seeded ? "seed" : frame.mode === "append" ? "append" : "merge"} 房间 ${room.id}: ${storeResult.seeded || storeResult.merged} 条`);
+              log(`store ${storeResult.reset ? "reset+seed" : storeResult.seeded ? "seed" : frame.mode === "append" ? "append" : "merge"} room ${room.id}: ${storeResult.seeded || storeResult.merged} messages`);
               cancelResend(room);
             }
             publishSnapshot(room, storeResult);
             break;
           }
           case "sync": {
-            // 轻量对齐探测：不改注册信息、不广播房间列表，只回存储锚点
+            // Lightweight sync probe: reply with stored anchor without modifying registration or broadcasting room_list
             const room = ownRoom(socket, frame);
             if (!room) return;
             registered(socket, room);
@@ -2083,12 +2011,12 @@ function startLocalServer(config, rooms, store, relayContext, onListening, onErr
             const stateFrame = { type: "room_state", room: room.id, busy: room.busy };
             if (room.turnStopped) stateFrame.turnStopped = true;
             broadcast(room.viewers, stateFrame, config);
-            // 别房的运行点、回合落沿（UI 的 RoomTurnTracker）与时间列都靠名册：busy 真变了才广播
+            // Broadcast room_list only when busy actually flips
             if (wasBusy !== room.busy) rooms.broadcastRoomList();
             break;
           }
           case "room_label": {
-            // 会话改名：只更新房间标题并广播名列表，不用整包 room_register
+            // Session rename: update label/sessionName and broadcast roster without full room_register
             const room = ownRoom(socket, frame);
             if (!room) return;
             const label = typeof frame.label === "string" && frame.label.trim() ? frame.label.trim() : room.label;
@@ -2106,7 +2034,7 @@ function startLocalServer(config, rooms, store, relayContext, onListening, onErr
             break;
           }
           case "usage": {
-            // 终端 footer 的实时用量帧：原样广播给观众，并在房间上缓存——新订阅者接入时随快照补送
+            // Live terminal footer usage: broadcast and cache on the room for late subscribers
             const room = ownRoom(socket, frame);
             if (!room) return;
             room.usage = frame.usage && typeof frame.usage === "object" ? frame.usage : null;
@@ -2114,7 +2042,7 @@ function startLocalServer(config, rooms, store, relayContext, onListening, onErr
             break;
           }
           case "file_cache_put": {
-            // 模型回复引用文件时的临时内存预上传：仅保留 5 分钟、永不落盘、加密房间拒收。
+            // Ephemeral in-memory pre-upload for model-referenced files: 5 min TTL, never persisted, skips enc rooms.
             const room = ownRoom(socket, frame);
             if (!room || !relayContext.fileCache) return;
             if (store.encInfo(room.id)) return;
@@ -2135,7 +2063,7 @@ function startLocalServer(config, rooms, store, relayContext, onListening, onErr
             break;
           }
           case "file_cache_invalidate": {
-            // 本机写/改文件后立即失效对应临时缓存，避免 5 分钟内读到旧内容。
+            // Immediately invalidate cache entries after host write/edit so stale content isn't served.
             const room = ownRoom(socket, frame);
             if (!room || !relayContext.fileCache) return;
             const devId = String(room.deviceId || "");
@@ -2154,33 +2082,31 @@ function startLocalServer(config, rooms, store, relayContext, onListening, onErr
             const wireId = String(frame.id || "");
             const entry = rooms.commandWaiters.get(wireId);
             if (!entry) {
-              log("命令结果迟到，waiter 已不存在（视为超时失败）:", frame.room, wireId, !!frame.ok);
+              log("late command_result, waiter no longer exists (treated as timed out):", frame.room, wireId, !!frame.ok);
               return;
             }
-            // 只认转发目标那条 local 连接的回包：别的 socket（被顶替的旧实例）不能伪造/错投结果
+            // Accept results only from the socket the command was forwarded to
             if (entry.local !== socket) {
-              log("命令结果来源不符，丢弃:", frame.room, wireId);
+              log("command_result source mismatch, dropped:", frame.room, wireId);
               return;
             }
-            log("命令结果:", entry.room && entry.room.id, wireId, entry.command, !!frame.ok, frame.ok ? "ok" : String(frame.error || ""));
-            // 低-20：relay 已超时、viewer 已收到 timeout 后结果才到——这是对账路径，
-            // 照常落定/跑 onResult/写去重表，让迟到的删除等副作用不会因为"waiter 已判定超时"而丢失。
-            if (entry._timedOut && !entry.done) log("命令超时后收到迟到结果（对账）:", entry.room && entry.room.id, wireId, entry.command, !!frame.ok);
+            log("command_result:", entry.room && entry.room.id, wireId, entry.command, !!frame.ok, frame.ok ? "ok" : String(frame.error || ""));
+            // low-20: late result after relay timeout -- still settle, run onResult, and update dedupe table.
+            if (entry._timedOut && !entry.done) log("late command_result received after timeout (reconciling):", entry.room && entry.room.id, wireId, entry.command, !!frame.ok);
             let result = frame.ok
               ? { ok: true, data: frame.data === undefined ? null : frame.data }
-              : { ok: false, error: String(frame.error || "本机执行失败"), code: failureCode(frame.code) };
-            // 命令回包同样要做图片降级：事件/快照路径都做，漏了这条大 base64 会顶破 viewer 单帧预算（256KiB→1009 断线）
+              : { ok: false, error: String(frame.error || "Local execution failed"), code: failureCode(frame.code) };
+            // Shrink images in command replies too so large base64 payloads don't blow viewer frame limits
             if (result.ok && result.data) shrinkImagesDeep(result.data);
             entry.done = true;
             entry.result = result;
             entry.at = Date.now();
-            // P9 B：结果落定后、给网页回执前执行后置钩子（删除成功先清服务器副本）。
-            // 抛错不能影响回执，否则网页以为命令失败、实际副本已清。
+            // P9 B: run post-hook (e.g., server copy purge on delete) before ack; errors must not fail the ack.
             if (typeof entry.onResult === "function") {
               try {
                 entry.onResult(result);
               } catch (onResultError) {
-                log("命令结果后置处理失败:", entry.command, onResultError.message);
+                log("command result post-hook failed:", entry.command, onResultError.message);
               }
             }
             settleEntry(entry);
@@ -2194,19 +2120,17 @@ function startLocalServer(config, rooms, store, relayContext, onListening, onErr
             }
             entry.waiters = [];
             rooms.commandWaiters.delete(wireId);
-            // 去重表只留小结果：大结果（读类命令）重发时重新执行即可
+            // Keep only small results in the dedupe table; large read results re-execute on retry
             if (entry.key && frame.ok && JSON.stringify(result.data || null).length > 256 * 1024) rooms.dedupe.delete(entry.key);
             break;
           }
           case "dialog_answer_result": {
-            // O2 应答回执（桥→答题 viewer）：aid 对号，只认当前 local 连接的回包
+            // O2 answer receipt (bridge -> answering viewer): correlate by aid, trusting only the active local socket
             const aid = String(frame.aid || "");
             const waiter = rooms.dialogAnswerWaiters.get(aid);
             if (!waiter) return;
             if (waiter.local !== socket) {
-              // 回执来源与登记的桥连接不符（别的桥连接拿 aid 乱回、桥换连接后旧回执
-              // 迟到等）：结果不采信，但不能把答题端晾到 15s waiter 超时——删 waiter、
-              // 清 timer，立刻以 dialog_gone 结案（A-2）。
+              // Source socket mismatch: ignore result and immediately settle waiter as dialog_gone (A-2).
               rooms.dialogAnswerWaiters.delete(aid);
               if (waiter.timer) clearTimeout(waiter.timer);
               send(waiter.ws, errorFrame("dialog_gone", undefined, { id: waiter.origId, room: waiter.room.id }), config);
@@ -2222,14 +2146,13 @@ function startLocalServer(config, rooms, store, relayContext, onListening, onErr
             break;
           }
           case "remote_message_failed": {
-            // 注入目标已不是本 socket 当前的房间（会话切换窗口）：扩展把失败报回原房间，
-            // 只接受该房间当前或上一任 local 的上报
+            // Session-switch window: accept failure reports from the room's current or immediately prior local socket
             const room = rooms.peek(String(frame.room || ""));
             if (!room || (room.local !== socket && room.lastLocal !== socket)) return;
             const hasEncH = frame.enc === 1 && typeof frame.h === "string" && /^[0-9a-f]{64}$/.test(frame.h);
             const event = hasEncH
-              ? { type: "remote_message_failed", enc: 1, h: frame.h, error: String(frame.error || "消息未注入"), code: failureCode(frame.code), at: Date.now() }
-              : { type: "remote_message_failed", text: String(frame.text || ""), error: String(frame.error || "消息未注入"), code: failureCode(frame.code), at: Date.now() };
+              ? { type: "remote_message_failed", enc: 1, h: frame.h, error: String(frame.error || "Message was not injected"), code: failureCode(frame.code), at: Date.now() }
+              : { type: "remote_message_failed", text: String(frame.text || ""), error: String(frame.error || "Message was not injected"), code: failureCode(frame.code), at: Date.now() };
             const cid = cleanCid(frame.cid);
             if (cid) event.cid = cid;
             try { if (store.markRemoteFailed(room.id, hasEncH ? null : event.text, cid, hasEncH ? frame.h : null)) rooms.invalidate(room.id); } catch {}
@@ -2244,7 +2167,7 @@ function startLocalServer(config, rooms, store, relayContext, onListening, onErr
               try {
                 recordFinalFrame(room, cid, "failed", event.at);
                 rooms.invalidate(room.id);
-              } catch (finalRecordError) { log("终局帧记录失败:", finalRecordError.message); }
+              } catch (finalRecordError) { log("final frame record failed:", finalRecordError.message); }
             }
             broadcast(snapViewers(room), { type: "room_event", room: room.id, event }, config);
             break;
@@ -2252,8 +2175,7 @@ function startLocalServer(config, rooms, store, relayContext, onListening, onErr
           case "room_closed": {
             const room = ownRoom(socket, frame);
             if (!room) return;
-            // 房间已经结束：先让正在看的网页收起待发队列/任务清单/本机弹窗和还在写的气泡，再走原来的清理。
-            // 不写 store，不带 seq / rev。socket 断开不发这几帧，草稿还要能在重新在线后补发。
+            // Session ended: clear pending queues/tasks/dialogs/drafts first (not written to store, no seq/rev).
             broadcastClearedSessionState(room, { settled: true });
             room.online = false;
             room.local = null;
@@ -2262,26 +2184,24 @@ function startLocalServer(config, rooms, store, relayContext, onListening, onErr
             if (clearSessionState(room)) broadcastRoomAttention(rooms, room, config);
             clearActive(room);
             cancelResend(room);
-            // P9 A：离线房间摘要是空的，补一次空摘要（在离线态之后广播，waitingOf 才返回空）
+            // P9 A: broadcast empty waiting summary after marking offline
             broadcastRoomWaiting(rooms, room, config);
             broadcast(room.viewers, { type: "room_offline", room: room.id }, config);
             rooms.broadcastRoomList();
             break;
           }
           case "content_key_request": {
-            // 内容钥交付请求（阶段 1 透传骨架，设计 §3.2/§7）：relay 只把请求转给本账号
-            // 其他在线持钥端，不落盘、不缓存 grant；无人可投时给请求方明确回执，
-            // 请求方据此保持「已配对、无内容钥」状态，不装作正常。
+            // Content key delivery request (phase 1 passthrough, design sections 3.2/7): forward to other
+            // online key-holding clients for this account without storing or caching grants.
             const deviceId = connDeviceId(socket);
             if (!deviceId) return;
             const accountId = boundAccount(index, devices, deviceId, config.accountId);
             const myKeys = activeKeysOf(deviceRowSafe(accountId, deviceId));
             if (!myKeys) {
-              send(socket, errorFrame("device_mismatch", "本设备未登记公钥，不能请求内容钥交付"), config);
+              send(socket, errorFrame("device_mismatch", "This device has no registered public key and cannot request content key delivery"), config);
               return;
             }
-            // 转发盖戳（跨端契约）：请求方 keyFp + box 公钥一并带上——持钥端要拿请求方的
-            // box 公钥才能把 ACK 包裹给它（§7 的 request 只有 {want}，无从交付，必须靠转发补齐）。
+            // Stamp requester's keyFp and box public key from the roster so holders can wrap the ACK.
             const requestFrame = { type: "content_key_request", from: keyFingerprint(myKeys.signPub), fromBoxPub: myKeys.boxPub, accountId };
             let delivered = 0;
             for (const endpoint of keyEndpoints(accountId)) {
@@ -2296,32 +2216,29 @@ function startLocalServer(config, rooms, store, relayContext, onListening, onErr
               }
             }
             if (!delivered) {
-              send(socket, errorFrame("offline", "本账号当前没有其他在线的持钥端，内容钥交付要等持钥设备上线后再请求"), config);
+              send(socket, errorFrame("offline", "No other key-holding client is currently online for this account. Wait for one to come online and request content key delivery again."), config);
             }
             break;
           }
           case "content_key_grant": {
-            // 内容钥交付（透传骨架）：发送方必须是本账号在册持钥端；包裹只按目标指纹
-            // 路由、原样转发，relay 不解析、不落盘（§3.2/§7）。目标不在线明确回执。
+            // Content key grant (passthrough): sender must be a registered key-holding client; routed by target fingerprint.
             const deviceId = connDeviceId(socket);
             if (!deviceId) return;
             const grant = cleanKeyGrant(frame);
             if (!grant) {
-              send(socket, errorFrame("bad_args", "content_key_grant 字段不合规（需要 to 指纹、nonce 与 ct 包裹）"), config);
+              send(socket, errorFrame("bad_args", "Invalid content_key_grant fields (requires to fingerprint, nonce, and ct payload)"), config);
               return;
             }
             const accountId = boundAccount(index, devices, deviceId, config.accountId);
             const myKeys = activeKeysOf(deviceRowSafe(accountId, deviceId));
             if (!myKeys) {
-              send(socket, errorFrame("device_mismatch", "本设备未登记公钥，不能发送内容钥交付"), config);
+              send(socket, errorFrame("device_mismatch", "This device has no registered public key and cannot send content key delivery"), config);
               return;
             }
-            // 转发盖戳（跨端契约，桥侧钉死）：blob 只有 {to, nonce, ct}，收端做 ECDH 必须
-            // 知道交付方的 box 公钥——帧上补 from（交付方 keyFp）与 fromBoxPub（spki base64），
-            // 缺一桥会整帧丢弃。发送方在 blob 里自带了 fromBoxPub 也不采信，以名册登记为准。
+            // Stamp from/fromBoxPub authoritatively from the roster (ignore sender-supplied values).
             const grantFrame = { type: "content_key_grant", ...grant, from: keyFingerprint(myKeys.signPub), fromBoxPub: myKeys.boxPub };
             if (!routeContentKeyGrant(accountId, grant.to, grantFrame)) {
-              send(socket, errorFrame("offline", "目标设备不在线，内容钥未能送达（relay 不缓存交付，请待其上线后重发）"), config);
+              send(socket, errorFrame("offline", "Target device is offline; content key could not be delivered (relay does not buffer grants, so resend once it comes online)"), config);
             }
             break;
           }
@@ -2331,7 +2248,7 @@ function startLocalServer(config, rooms, store, relayContext, onListening, onErr
             // the key); on divergence every reporting end of the account is warned.
             if (state.auth !== "key" || !state.boundDeviceId) return;
             if (!isAckFp(frame.ackFp)) {
-              send(socket, errorFrame("bad_args", "ackFp 必须是 16 位小写十六进制指纹"), config);
+              send(socket, errorFrame("bad_args", "ackFp must be a 16-character lowercase hex fingerprint"), config);
               return;
             }
             const accountId = state.accountId || boundAccount(index, devices, state.boundDeviceId, config.accountId);
@@ -2339,9 +2256,8 @@ function startLocalServer(config, rooms, store, relayContext, onListening, onErr
             break;
           }
           case "key_update": {
-            // 设备钥轮换（§3.5）：旧 DIK 对新公钥集合签名（域分隔 pi-remote-keyupdate-v1），
-            // 验过才换登记；旧钥指纹进 prevKeyFps 备查，换完断该设备其他连接。
-            // 旧钥已丢/签不了名 → 只能走重新配对（管理员批准），这里不留后门。
+            // Device key rotation (section 3.5): old DIK signs new public keys (pi-remote-keyupdate-v1).
+            // Old fingerprint moves to prevKeyFps and other sockets for this device are disconnected.
             const deviceId = typeof frame.deviceId === "string" ? frame.deviceId.trim() : "";
             if (!deviceId || deviceId !== connDeviceId(socket)) {
               if (deviceId) mismatch(socket, "key_update", deviceId);
@@ -2351,17 +2267,17 @@ function startLocalServer(config, rooms, store, relayContext, onListening, onErr
             const row = deviceRowSafe(accountId, deviceId);
             const cur = activeKeysOf(row);
             if (!cur) {
-              send(socket, errorFrame("device_mismatch", "本设备没有在册公钥，不能轮换（先完成密钥配对）"), config);
+              send(socket, errorFrame("device_mismatch", "This device has no registered public key and cannot rotate keys (complete key pairing first)"), config);
               return;
             }
             const pubs = cleanPubKeys({ signPub: frame.newSignPub, boxPub: frame.newBoxPub });
             if (!pubs) {
-              send(socket, errorFrame("bad_args", "新公钥不合规：需要 Ed25519 签名公钥与 P-256 box 公钥（spki der base64）"), config);
+              send(socket, errorFrame("bad_args", "Invalid new public key: requires an Ed25519 signing public key and a P-256 box public key (spki der base64)"), config);
               return;
             }
             if (!verifyEd25519(cur.signPub, keyUpdatePayload(deviceId, pubs.signPub, pubs.boxPub), frame.sig)) {
-              log("key_update 验签失败:", deviceId);
-              send(socket, errorFrame("auth_failed", "key_update 验签失败：须由当前登记的设备私钥对新公钥签名"), config);
+              log("key_update signature verification failed:", deviceId);
+              send(socket, errorFrame("auth_failed", "key_update signature verification failed: the new public key must be signed by the currently registered device private key"), config);
               return;
             }
             try {
@@ -2374,20 +2290,20 @@ function startLocalServer(config, rooms, store, relayContext, onListening, onErr
                 prevKeyFps: prevFps.slice(-8),
               });
             } catch (keyRotationError) {
-              log("key_update 登记失败:", keyRotationError.message);
-              send(socket, errorFrame("server_error", "新公钥保存失败"), config);
+              log("key_update registration failed:", keyRotationError.message);
+              send(socket, errorFrame("server_error", "Failed to save new public key"), config);
               return;
             }
             relayContext.dropDevice(deviceId, { except: socket });
-            log("设备钥轮换:", accountId, deviceId, "keyFp", keyFingerprint(pubs.signPub));
+            log("device key rotated:", accountId, deviceId, "keyFp", keyFingerprint(pubs.signPub));
             rooms.broadcastRoomList();
             break;
           }
           case "pong":
             break;
           default:
-            // 文案里的帧名不能改：旧扩展靠它判断 relay 认不认 room_label
-            send(socket, errorFrame("unknown_type", `未知消息类型：${frame.type}`), config);
+            // Preserve frame.type verbatim in the message (legacy extensions check whether relay recognizes room_label)
+            send(socket, errorFrame("unknown_type", `Unknown message type: ${frame.type}`), config);
         }
       },
     });
@@ -2402,7 +2318,7 @@ function startLocalServer(config, rooms, store, relayContext, onListening, onErr
           try { ackTrackerOf(relayContext).forget(cs.accountId || "", "device:" + cs.boundDeviceId + "#" + cs.connId); } catch {}
         }
       }
-      // 二维码待链接码随出示连接生死：连接一断，pending 条目立即作废（手机再扫只会得到 pair_invalid）
+      // Pending QR-link codes live and die with the requesting socket
       dropPairPending(socket);
       const room = socket._room;
       if (room && room.local === socket) {
@@ -2412,26 +2328,25 @@ function startLocalServer(config, rooms, store, relayContext, onListening, onErr
         rooms.touch(room);
         clearActive(room);
         cancelResend(room);
-        // 异常断开（没有 room_closed）也要把“本机还在跑”的队列/清单/弹窗收起来；
-        // 否则新订阅者会从补发缓存里拿到上一个会话的旧状态。
+        // Clear transient running state on abnormal disconnect so late subscribers don't replay stale state
         broadcastClearedSessionState(room);
-        // P9 A：离线房间摘要是空的，补一次空摘要
+        // P9 A: broadcast empty waiting summary for offline room
         broadcastRoomWaiting(rooms, room, config);
         broadcast(room.viewers, { type: "room_offline", room: room.id }, config);
         rooms.broadcastRoomList();
-        log("local 断开，房间离线:", room.id);
+        log("local disconnected, room offline:", room.id);
       }
       if (socket._deviceId) {
         const dev = devices.get(socket._deviceId);
-        // 只在这条 socket 仍是当前窗口时改内存在线态；顶替后的旧连接关掉不能把新窗口打成离线
+        // Mark offline only if this socket is still the active window connection
         if (dev && dev.conn === socket) {
           dev.conn = null;
           dev.online = false;
           rooms.broadcastRoomList();
-          log("设备窗口断开:", socket._deviceId);
+          log("device window disconnected:", socket._deviceId);
         }
       }
-      // 兜底：同一 socket 注册过的其他房间也清掉（room_register 顶替/异常路径残留）
+      // Fallback: clear any other room still pointing at this socket
       for (const staleRoom of rooms.map.values()) {
         if (staleRoom !== room && staleRoom.local === socket) {
           staleRoom.local = null;
@@ -2444,23 +2359,23 @@ function startLocalServer(config, rooms, store, relayContext, onListening, onErr
           broadcastRoomWaiting(rooms, staleRoom, config);
           broadcast(staleRoom.viewers, { type: "room_offline", room: staleRoom.id }, config);
           rooms.broadcastRoomList();
-          log("local 断开，残留房间离线:", staleRoom.id);
+          log("local disconnected, stale room offline:", staleRoom.id);
         }
         if (staleRoom.lastLocal === socket) staleRoom.lastLocal = null;
       }
-      // 发给这条连接、还没回结果的命令：立刻失败，不让 viewer 干等超时
+      // Immediately fail in-flight commands sent to this socket instead of waiting for timeout
       for (const [wireId, entry] of rooms.commandWaiters) {
         if (entry.local !== socket || entry.done) continue;
         settleEntry(entry);
         for (const waiter of entry.waiters) {
           finishWaiter(waiter);
-          send(waiter.ws, ackFrame(waiter.origId, false, { room: entry.room && entry.room.id, deviceId: entry.deviceId, error: "本机连接已断开，命令结果未知", code: "result_unknown" }), config);
+          send(waiter.ws, ackFrame(waiter.origId, false, { room: entry.room && entry.room.id, deviceId: entry.deviceId, error: "Host connection closed; command result is unknown", code: "result_unknown" }), config);
         }
         entry.waiters = [];
         rooms.commandWaiters.delete(wireId);
         if (entry.key) rooms.dedupe.delete(entry.key);
       }
-      // O2 应答回执：桥已断开，它经手在飞的 dialog_answer_result 永远不会来，立刻按 gone 结案
+      // O2 answer receipts: settle any in-flight dialog_answer_result as dialog_gone on bridge disconnect
       for (const [aid, waiter] of rooms.dialogAnswerWaiters) {
         if (waiter.local !== socket) continue;
         rooms.dialogAnswerWaiters.delete(aid);
@@ -2470,7 +2385,7 @@ function startLocalServer(config, rooms, store, relayContext, onListening, onErr
     });
   });
 
-  // 同 viewer 侧：定时器挂 wss 上，close() 统一清
+  // Same as viewer side: attach timer to wss so close() clears it
   wss._keepalive = keepalive(wss);
   return wss;
 }

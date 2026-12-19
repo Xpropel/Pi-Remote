@@ -1,7 +1,7 @@
 /**
- * Composer 语音听写 Hook：
- * - 优先使用中转服务器统一云端 STT（按住说话 / 录音转 16kHz PCM WAV → POST /api/stt/transcribe → 填入草稿）；
- * - 中转端未配置 STT 密钥时，自动回落到浏览器 SpeechRecognition API。
+ * Composer voice dictation hook:
+ * - Prefers unified cloud STT on the relay server (hold to talk / record 16kHz PCM WAV -> POST /api/stt/transcribe -> insert into draft);
+ * - Automatically falls back to the browser SpeechRecognition API when no STT key is configured on the relay.
  */
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react"
 import {
@@ -22,6 +22,7 @@ import {
   transcribeAudioViaRelay,
   type SttConfigSnapshot,
 } from "@/relay/stt"
+import { t, tpl } from "../../i18n/index.ts"
 
 export interface UseVoiceDictationOptions {
   enabled: boolean
@@ -108,7 +109,7 @@ export function useVoiceDictation({
         if (!ctrl.signal.aborted) setSttConfig(next)
       })
       .catch(() => {
-        /* 中转旧版本无 /api/stt/config 时静默回落浏览器语音 */
+        /* Silently fall back to browser speech when legacy relay lacks /api/stt/config */
       })
     const unsubscribe = subscribeSttConfigChange((next) => setSttConfig(next))
     return () => {
@@ -130,7 +131,7 @@ export function useVoiceDictation({
     async (output: WavRecordingOutput | null) => {
       if (!output) {
         hapticWarning()
-        onNotifyRef.current?.("说话时间太短，请按住说话后再松开", "warn")
+        onNotifyRef.current?.(t("Recording too short; hold to speak and then release"), "warn")
         return
       }
       if (!relayToken) return
@@ -151,7 +152,7 @@ export function useVoiceDictation({
         const spoken = res.text.trim()
         if (!spoken) {
           hapticWarning()
-          onNotifyRef.current?.("未识别到语音内容，请重试", "warn")
+          onNotifyRef.current?.(t("No speech recognized; please try again"), "warn")
           return
         }
         hapticSuccess()
@@ -159,8 +160,8 @@ export function useVoiceDictation({
       } catch (err) {
         if (ctrl.signal.aborted || transcribeAbortRef.current !== ctrl) return
         hapticWarning()
-        const msg = err instanceof Error && err.message.trim() ? err.message.trim() : "请稍后重试"
-        onNotifyRef.current?.(`语音识别失败：${msg}`, "bad")
+        const msg = err instanceof Error && err.message.trim() ? err.message.trim() : t("Please try again later")
+        onNotifyRef.current?.(tpl`Speech recognition failed: ${msg}`, "bad")
       } finally {
         if (transcribeAbortRef.current === ctrl) {
           transcribeAbortRef.current = null
@@ -251,18 +252,18 @@ export function useVoiceDictation({
           setRecordingMs(0)
           setVoiceLevel(null)
           if (code === "insecure-context") {
-            onNotifyRef.current?.("当前为 HTTP 非安全上下文，浏览器禁止录音；请通过 HTTPS 或原生 App 使用语音输入", "warn")
+            onNotifyRef.current?.(t("Browser blocks recording on insecure HTTP; use HTTPS or the native app for voice input"), "warn")
           } else if (code === "not-allowed") {
             onNotifyRef.current?.(
               isNativeApp()
-                ? "麦克风权限被拒绝，请在系统设置中开启麦克风权限"
-                : "麦克风权限被拒绝，请在浏览器地址栏允许访问",
+                ? t("Microphone permission denied — enable microphone access in system settings")
+                : t("Microphone permission denied. Allow access in your browser's address bar."),
               "warn",
             )
           } else if (code === "no-device") {
-            onNotifyRef.current?.("未检测到可用音频输入设备", "warn")
+            onNotifyRef.current?.(t("No audio input device detected"), "warn")
           } else {
-            onNotifyRef.current?.("无法启动语音录制", "warn")
+            onNotifyRef.current?.(t("Unable to start audio recording"), "warn")
           }
         },
       }).then((session) => {
@@ -300,9 +301,9 @@ export function useVoiceDictation({
         setListening(false)
         const code = event.error ?? ""
         if (code === "not-allowed" || code === "service-not-allowed") {
-          onNotifyRef.current?.("麦克风权限被拒绝，请在浏览器地址栏允许访问", "warn")
+          onNotifyRef.current?.(t("Microphone permission denied. Allow access in your browser's address bar."), "warn")
         } else if (code && code !== "aborted" && code !== "no-speech") {
-          onNotifyRef.current?.("语音听写不可用", "warn")
+          onNotifyRef.current?.(t("Voice dictation unavailable"), "warn")
         }
       }
       rec.onend = () => {
@@ -316,7 +317,7 @@ export function useVoiceDictation({
     } catch {
       recognitionRef.current = null
       setListening(false)
-      onNotifyRef.current?.("无法启动语音听写", "warn")
+      onNotifyRef.current?.(t("Unable to start voice dictation"), "warn")
     }
   }, [ctor, enabled, disabled, language, relayConfigured, sttConfig?.maxDurationSec, abortSession, submitWavForTranscription])
 

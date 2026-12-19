@@ -6,39 +6,39 @@ const test = require("node:test");
 const { readArchive, listSessionFiles, manifestRow } = require("../deploy/session-library.cjs");
 const { sanitizeArchive } = require("../relay/sessionArchive.js");
 
-test("会话文件：读出用户和助手正文，跳过思考，超预算留下较新的", () => {
+test("session file: reads user and assistant text, skips thinking, keeps newer messages when over budget", () => {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), "pi-sessions-"));
   const file = path.join(dir, "s.jsonl");
   const lines = [
     JSON.stringify({ type: "session", id: "sess-1", timestamp: 10, cwd: "/work/app" }),
-    JSON.stringify({ type: "session_info", name: "整理日志" }),
+    JSON.stringify({ type: "session_info", name: "Organize logs" }),
     JSON.stringify({
       type: "message",
       id: "u1",
       timestamp: 11,
-      message: { role: "user", content: [{ type: "text", text: "先看目录" }] },
+      message: { role: "user", content: [{ type: "text", text: "Check directory first" }] },
     }),
     JSON.stringify({
       type: "message",
       id: "a1",
       timestamp: 12,
-      message: { role: "assistant", content: [{ type: "thinking", text: "内部思考" }, { type: "text", text: "目录里有三个文件" }] },
+      message: { role: "assistant", content: [{ type: "thinking", text: "internal thinking" }, { type: "text", text: "There are three files in the directory" }] },
     }),
     JSON.stringify({
       type: "message",
       id: "u2",
       timestamp: 13,
-      message: { role: "user", content: [{ type: "text", text: "很长".repeat(50) }] },
+      message: { role: "user", content: [{ type: "text", text: "long".repeat(50) }] },
     }),
   ];
   fs.writeFileSync(file, lines.join("\n"));
   const full = readArchive(file);
   assert.equal(full.id, "sess-1");
   assert.equal(full.cwd, "/work/app");
-  assert.equal(full.name, "整理日志");
-  assert.equal(full.firstMessage, "先看目录");
+  assert.equal(full.name, "Organize logs");
+  assert.equal(full.firstMessage, "Check directory first");
   assert.equal(full.messages.length, 3);
-  assert.equal(full.messages[1].text, "目录里有三个文件");
+  assert.equal(full.messages[1].text, "There are three files in the directory");
   assert.equal(full.truncated, false);
 
   const capped = readArchive(file, { textBudget: 40, perMessage: 100 });
@@ -51,7 +51,7 @@ test("会话文件：读出用户和助手正文，跳过思考，超预算留�
   assert.equal("messages" in row, false);
 });
 
-test("会话目录：只收集子目录里的 jsonl", () => {
+test("session directory: collects only jsonl files inside subdirectories", () => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), "pi-root-"));
   const child = path.join(root, "--work--");
   fs.mkdirSync(child);
@@ -62,17 +62,17 @@ test("会话目录：只收集子目录里的 jsonl", () => {
   assert.deepEqual(files, [path.join(child, "a.jsonl")]);
 });
 
-test("中转净化：丢掉非法角色，超大正文不收下", () => {
+test("relay sanitize: drops invalid roles and rejects oversized body", () => {
   const ok = sanitizeArchive({
     id: "s1",
     messages: [
-      { role: "user", text: "你好", timestamp: 1 },
-      { role: "toolResult", text: "不要" },
+      { role: "user", text: "hello", timestamp: 1 },
+      { role: "toolResult", text: "skip" },
       { role: "assistant", text: "  " },
     ],
   });
   assert.equal(ok.messages.length, 1);
-  assert.equal(ok.messages[0].text, "你好");
+  assert.equal(ok.messages[0].text, "hello");
   const clipped = sanitizeArchive({ id: "s2", messages: [{ role: "user", text: "x".repeat(9000) }] });
   assert.equal(clipped.messages[0].text.length, 8000);
   const huge = sanitizeArchive({

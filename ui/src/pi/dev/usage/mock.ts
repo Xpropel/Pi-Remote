@@ -3,10 +3,10 @@ import { USAGE_ACTIVITY_VERSION, USAGE_MODELS_MAX, type UsageDay, type UsageSnap
 import { localDayKey } from "@/pi/usage/format"
 
 /*
- * P10 dev-only「使用活动」mock 数据（**不进生产**；只在 dev 预览/测试中通过 `snapshot` prop 显式注入）。
- * 生产组件默认 source=real，无 relay provider 时进入诚实 loading/错误态，不显示任何假数字。
+ * P10 dev-only "Usage activity" mock data (**excluded from production**; injected via `snapshot` prop only in dev previews/tests).
+ * Production components default to source=real and show honest loading/error states when no relay provider exists.
  */
-/** dev-only mock provider：按契约生成 1 年数据（不含敏感键；?usage=empty|short 两态） */
+/** dev-only mock provider: generates 1 year of contract-valid data (no sensitive keys; supports ?usage=empty|short) */
 export function mockUsageSnapshot(deviceId?: string, mode: "full" | "empty" | "short" = "full"): UsageSnapshotV1 {
   if (mode === "empty") return piUsageEmptySnapshot({ deviceId })
   const total = mode === "short" ? 12 : 365
@@ -95,9 +95,7 @@ export function mockUsageSnapshot(deviceId?: string, mode: "full" | "empty" | "s
 }
 
 
-/** dev 预览便捷入口：?usage=empty|short */
+/** Dev preview convenience entry: ?usage=empty|short */
 export function mockUsageSnapshotForMode(mode: "full" | "empty" | "short", deviceId?: string): UsageSnapshotV1 {
   return mockUsageSnapshot(deviceId, mode)
 }
-
-/** dev 预览便捷入口：?usage=empty|short */

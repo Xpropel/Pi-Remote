@@ -22,23 +22,21 @@ const opsLogic = await import("../ui/src/pi/settings/pages/systemOpsLogic.ts")
 const settingsWrite = await import("../ui/src/pi/settings/pages/settingsWrite.ts")
 const viewerIdentityMod = await import("../ui/src/relay/viewerIdentity.ts")
 
-const { EN } = await jiti.import(path.join(UI_ROOT, "src/i18n/en.ts"))
+const { ZH_CN } = await jiti.import(path.join(UI_ROOT, "src/i18n/zh-CN.ts"))
 const { JA } = await jiti.import(path.join(UI_ROOT, "src/i18n/ja.ts"))
 const { KO } = await jiti.import(path.join(UI_ROOT, "src/i18n/ko.ts"))
 const { ES } = await jiti.import(path.join(UI_ROOT, "src/i18n/es.ts"))
 const { FR } = await jiti.import(path.join(UI_ROOT, "src/i18n/fr.ts"))
 const { translate, registerCatalog } = await jiti.import(path.join(UI_ROOT, "src/i18n/index.ts"))
-for (const [lang, dict] of Object.entries({ en: EN, ja: JA, ko: KO, es: ES, fr: FR })) registerCatalog(lang, dict)
-const { transformMessages, productModule } = await jiti.import(path.join(UI_ROOT, "i18n-plugin.ts"))
+for (const [lang, dict] of Object.entries({ "zh-CN": ZH_CN, ja: JA, ko: KO, es: ES, fr: FR })) registerCatalog(lang, dict)
+const { piI18n } = await jiti.import(path.join(UI_ROOT, "i18n-plugin.ts"))
 
-const ALL_LANGS = ["zh-CN", "en", "ja", "ko", "es", "fr"]
+const ALL_LANGS = ["en", "zh-CN", "ja", "ko", "es", "fr"]
 
 function evalModuleInLang(relPath, lang, extraRequire = {}) {
   const fullPath = path.join(ROOT, relPath)
   const raw = fs.readFileSync(fullPath, "utf8")
-  const transformed = transformMessages(raw, fullPath)
-  const input = (transformed?.code ?? raw).replace(/^import \{ translate as __piTranslate[^\n]+\n/, "")
-  const compiled = ts.transpileModule(input, {
+  const compiled = ts.transpileModule(raw, {
     compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2023 },
   }).outputText
   const exports = {}
@@ -49,19 +47,25 @@ function evalModuleInLang(relPath, lang, extraRequire = {}) {
   }
   const fakeRequire = (spec) => {
     if (spec in extraRequire) return extraRequire[spec]
+    if (spec.endsWith("/i18n/index.ts") || spec.endsWith("/i18n/index") || spec === "./i18n/index.ts") {
+      return {
+        t: boundTranslate,
+        translate: boundTranslate,
+        tpl: boundTemplate,
+        template: boundTemplate,
+        getLanguage: () => lang,
+      }
+    }
+    if (spec.endsWith("/i18n/locale.ts") || spec.endsWith("/i18n/locale")) {
+      return { getLanguage: () => lang }
+    }
     if (spec.startsWith(".")) {
       const target = path.resolve(path.dirname(fullPath), spec)
       return evalModuleInLang(path.relative(ROOT, target), lang, extraRequire)
     }
     throw new Error(`Unexpected require in evalModuleInLang(${relPath}): ${spec}`)
   }
-  new Function("__piTranslate", "__piTemplate", "__piLocale", "require", "exports", compiled)(
-    boundTranslate,
-    boundTemplate,
-    () => lang,
-    fakeRequire,
-    exports,
-  )
+  new Function("require", "exports", compiled)(fakeRequire, exports)
   return exports
 }
 
@@ -384,11 +388,11 @@ describe("M-20, M-21, M-22: 6-language runtime behavior, bundle splitting, and i
       const rows = mod.operationRowsOf(baseFacts, mod.IDLE_OPERATION_STATUS, 1_760_000_000_000)
       const updateRow = rows.find((r) => r.kind === "update_pi")
       const label = mod.compactSystemOpLabelOf(updateRow)
-      assert.equal(label, translate("更新 Pi ({0})", ["2.1.28"], lang), `update label in ${lang}`)
+      assert.equal(label, translate("Update Pi ({0})", ["2.1.28"], lang), `update label in ${lang}`)
       const summary = mod.compactSystemOpsSummaryOf(rows, null)
       assert.equal(
         summary.mutedText,
-        translate("非守护模式启动，暂不支持远程重启或更新设备端组件", [], lang),
+        translate("Not running in daemon mode; remote restart or device agent component updates are not supported yet", [], lang),
         `unsupervised dedupe in ${lang}`,
       )
     }
@@ -403,7 +407,7 @@ describe("M-20, M-21, M-22: 6-language runtime behavior, bundle splitting, and i
         "../../relay/devices.ts": { cwdLabel: (s) => s },
       })
       const label = mod.storedTimeLabel(now, at)
-      assert.equal(label, translate("{0}月{1}日 {2}:{3}", [11, 4, "21", "07"], lang), `storedTimeLabel in ${lang}`)
+      assert.equal(label, translate("{0}/{1} {2}:{3}", [11, 4, "21", "07"], lang), `storedTimeLabel in ${lang}`)
       assert.ok(!label.includes("2026"), `year must not leak in ${lang}: ${label}`)
     }
   })
@@ -415,17 +419,17 @@ describe("M-20, M-21, M-22: 6-language runtime behavior, bundle splitting, and i
         "../../relay/devices.ts": devicesMod,
         "./sessionTitle.ts": { cleanSessionTitle: (s) => s },
       })
-      const spawnPrefix = translate("本机启动失败：{0}", ["port busy"], lang)
+      const spawnPrefix = translate("Failed to start local device: {0}", ["port busy"], lang)
       assert.equal(devicesMod.deviceErrorText(new devicesMod.RelayError("spawn_failed", spawnPrefix)), spawnPrefix, `spawn_failed dedupe in ${lang}`)
 
-      const delPrefix = translate("删除失败：{0}", ["permission denied"], lang)
+      const delPrefix = translate("Delete failed: {0}", ["permission denied"], lang)
       assert.equal(sessionMenuMod.sessionDeleteErrorText(new Error(delPrefix)), delPrefix, `delete dedupe in ${lang}`)
     }
   })
 
   test("M-20 & M-21: ATokenInput uses explicit hideLabel, SettingsContext checks storage before state update, bundle splits catalogs", () => {
     const parts = read("ui/src/components/pi/shell/parts.tsx")
-    assert.doesNotMatch(parts, /\.replace\(\/显示\|Show\/i/)
+    assert.doesNotMatch(parts, /\.replace\(\/Show\/i/)
     assert.match(parts, /hideLabel\?: string/)
 
     const settingsCtx = read("ui/src/pi/settings/SettingsContext.tsx")
@@ -433,8 +437,10 @@ describe("M-20, M-21, M-22: 6-language runtime behavior, bundle splitting, and i
     const commitBlock = settingsCtx.slice(commitIdx, commitIdx + 700)
     assert.ok(commitBlock.indexOf("saveSettingsLocal(target(), next)") < commitBlock.indexOf("setPrefs(next)"))
 
+    assert.equal(fs.existsSync(path.join(UI_ROOT, "src/i18n/en.ts")), false, "en is source language and has no catalog file")
     const i18nIndex = read("ui/src/i18n/index.ts")
     assert.doesNotMatch(i18nIndex, /import \{ EN \} from "\.\/en\.ts"/)
+    assert.match(i18nIndex, /"zh-CN": \(\) => import\("\.\/zh-CN\.ts"\)\.then\(\(m\) => m\.ZH_CN\)/)
     assert.match(i18nIndex, /export async function loadCatalog/)
 
     const mainSrc = read("ui/src/pi/main.tsx")
@@ -449,32 +455,19 @@ describe("M-20, M-21, M-22: 6-language runtime behavior, bundle splitting, and i
     assert.ok(fs.statSync(path.join(assetsDir, piAppFile)).size < 900_000, "PiApp chunk stays under 900 KB")
   })
 
-  test("M-22b: i18n-plugin excludes structural AST positions, scopes i18n-ignore to trivia, and aligns productModule", () => {
-    assert.equal(productModule("/repo/ui/src/pi/settings/mobile/dev/harness.tsx"), false)
-    assert.equal(productModule("/repo/ui/src/pi/dev/fixture.ts"), false)
-    assert.equal(productModule("/repo/ui/src/i18n/en.ts"), false)
-    assert.equal(productModule("/repo/ui/src/pi/PiApp.tsx"), true)
+  test("M-22b: English-first i18n uses explicit t()/tpl() and no-op piI18n() Vite plugin (no implicit AST rewriting)", () => {
+    const plugin = piI18n()
+    assert.equal(plugin.name, "pi-source-i18n")
+    assert.equal(plugin.transform, undefined, "Vite plugin must not implicitly rewrite AST strings")
 
-    const sample = `
-      interface I { "已连接": string }
-      enum E { "已连接" = 1 }
-      const { "已连接": a } = obj;
-      const b = obj["已连接"];
-      class C { get "已连接"() { return 1 } set "已连接"(v: number) {} }
-      export const tpl = \`已切换到「\${/* i18n-ignore */ "已连接"}」\`;
-      export const direct = /* i18n-ignore */ "已连接";
-    `
-    const out = transformMessages(sample, path.join(UI_ROOT, "src/example.tsx"))
-    assert.ok(out)
-    assert.match(out.code, /interface I \{ "已连接": string \}/)
-    assert.match(out.code, /enum E \{ "已连接" = 1 \}/)
-    assert.match(out.code, /const \{ "已连接": a \} = obj/)
-    assert.match(out.code, /obj\["已连接"\]/)
-    assert.match(out.code, /get "已连接"\(\)/)
-    assert.match(out.code, /set "已连接"\(/)
-    // Outer template IS translated even though inner expression carries i18n-ignore!
-    assert.match(out.code, /__piTemplate`已切换到「\$\{\/\* i18n-ignore \*\/ "已连接"\}」`/)
-    assert.match(out.code, /export const direct = \/\* i18n-ignore \*\/ "已连接"/)
+    // Source language (en) returns the English source string verbatim without any catalog lookup.
+    assert.equal(translate("Connected", [], "en"), "Connected")
+    assert.equal(translate("Update Pi ({0})", ["2.1.28"], "en"), "Update Pi (2.1.28)")
+    // Non-source catalog (zh-CN) translates English source keys cleanly.
+    assert.equal(translate("Connected", [], "zh-CN"), ZH_CN["Connected"])
+    assert.equal(translate("Update Pi ({0})", ["2.1.28"], "zh-CN"), ZH_CN["Update Pi ({0})"].replace("{0}", "2.1.28"))
+    // Structural keys / unlocalized identifiers remain untouched in English.
+    assert.equal(translate("not-a-catalog-key-xyz", [], "zh-CN"), "not-a-catalog-key-xyz")
   })
 })
 

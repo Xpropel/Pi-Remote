@@ -1,11 +1,11 @@
 /**
- * 手机端设置 · 外观（手机版四组）。
+ * Mobile settings · Appearance (four mobile groups).
  *
- * 本页全部 ○ 纯本地：偏好写 pi_remote_pi_settings_v2，改完即存。
- * 手机版删掉桌面专属的「内容列宽」与「字体」两组；保留明暗 / 强调色 / 字号 / 动态效果。
- * 界面密度只作用于桌面（侧栏、菜单、设置行），手机列表行高是固定的触控尺寸，所以手机版不提供。
+ * All local-only: writes pi_remote_pi_settings_v2 immediately on change.
+ * Drops desktop-only "Content width" and "Fonts"; keeps theme / accent / font size / motion.
+ * Density only applies to desktop (sidebar, menus, settings rows); mobile rows use fixed touch heights.
  *
- * 点选明暗时同时通知外壳即时换 --st-* 令牌；偏好本身持久化，下次打开仍按系统主题起步。
+ * Switching theme also notifies the shell to swap --st-* tokens immediately; preference persists across reloads.
  */
 import type { CSSProperties } from "react"
 import { useSettings } from "../../SettingsContext.tsx"
@@ -18,10 +18,11 @@ import {
 } from "../../types.ts"
 import { MobileGroup, MobilePageBody, MobileRow, MobileSegmented, MobileSwitch } from "../atoms.tsx"
 import "./appearance.css"
+import { t } from "../../../../i18n/index.ts"
 
 /**
- * 设计册强调色五点（外观页样例；不是界面基色，基色仍只走 --st-*）。
- * 字面色值集中在 appearance.css 的 --sm-* 变量里，组件只引变量（TSX 不写字面色值）。
+ * Five design-book accent swatches (appearance samples; base UI colors still use --st-* only).
+ * Literal hex values live in appearance.css --sm-* variables so TSX avoids hardcoded colors.
  */
 const ACCENT_SWATCH: Record<SettingsAccent, string> = {
   violet: "var(--sm-accent-violet)",
@@ -32,15 +33,15 @@ const ACCENT_SWATCH: Record<SettingsAccent, string> = {
 }
 
 const THEME_OPTIONS = [
-  { value: "dark", label: "深色" },
-  { value: "light", label: "浅色" },
-  { value: "system", label: "跟随系统" },
+  { value: "dark", label: t("Dark") },
+  { value: "light", label: t("Light") },
+  { value: "system", label: t("Follow system") },
 ] as const satisfies readonly { value: SettingsThemePref; label: string }[]
 
 const FONT_OPTIONS = [
-  { value: "small", label: "小" },
-  { value: "standard", label: "标准" },
-  { value: "large", label: "大" },
+  { value: "small", label: t("Small") },
+  { value: "standard", label: t("Standard") },
+  { value: "large", label: t("Large") },
 ] as const satisfies readonly { value: SettingsFontSize; label: string }[]
 
 export function AppearancePage({ onPreviewTheme }: { onPreviewTheme?: (theme: SettingsThemePref) => void }) {
@@ -49,10 +50,10 @@ export function AppearancePage({ onPreviewTheme }: { onPreviewTheme?: (theme: Se
 
   return (
     <MobilePageBody page="appearance">
-      <MobileGroup label="明暗">
+      <MobileGroup label={t("Light / dark")}>
         <div className="sm-pad">
           <MobileSegmented
-            label="明暗"
+            label={t("Light / dark")}
             value={themePref}
             options={THEME_OPTIONS}
             onChange={(value) => {
@@ -64,11 +65,11 @@ export function AppearancePage({ onPreviewTheme }: { onPreviewTheme?: (theme: Se
         </div>
       </MobileGroup>
 
-      <MobileGroup label="强调色">
+      <MobileGroup label={t("Accent color")}>
         <div className="sm-accent-row">
-          <div className="sm-accent-title">强调色</div>
+          <div className="sm-accent-title">{t("Accent color")}</div>
           <div className="sm-accent-line">
-            <div className="sm-accent-dots" role="radiogroup" aria-label="强调色">
+            <div className="sm-accent-dots" role="radiogroup" aria-label={t("Accent color")}>
             {SETTINGS_ACCENTS.map((accent) => {
               const on = prefs.accent === accent
               return (
@@ -90,27 +91,25 @@ export function AppearancePage({ onPreviewTheme }: { onPreviewTheme?: (theme: Se
         </div>
       </MobileGroup>
 
-      <MobileGroup label="字号">
+      <MobileGroup label={t("Font size")}>
         <div className="sm-pad">
           <MobileSegmented
-            label="字号"
+            label={t("Font size")}
             value={prefs.fontSize}
             options={FONT_OPTIONS}
             onChange={(value) => act.setPref("fontSize", value)}
           />
         </div>
         <div className="sm-preview-row">
-          <span className="sm-preview-label">预览</span>
-          <span className="sm-preview-text" data-size={prefs.fontSize}>
-            对话里的正文与代码
-          </span>
+          <span className="sm-preview-label">{t("Preview")}</span>
+          <span className="sm-preview-text" data-size={prefs.fontSize}>{t("Conversation text and code")}</span>
         </div>
       </MobileGroup>
 
-      <MobileGroup label="动态效果">
-        <MobileRow title="减少动态效果">
+      <MobileGroup label={t("Animations")}>
+        <MobileRow title={t("Reduce animations")}>
           <MobileSwitch
-            label="减少动态效果"
+            label={t("Reduce animations")}
             checked={prefs.reducedMotion}
             onChange={(checked) => act.setPref("reducedMotion", checked)}
           />

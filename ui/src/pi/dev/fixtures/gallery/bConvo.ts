@@ -1,13 +1,14 @@
 /**
- * b 区 mock：r-s1"修复手机键盘收起时输入框跳动"（MacBook Pro/pi-remote）的转录、终端、任务、文件。
- * 形状照 ui/src/relay 的 Item / Block、TerminalItem、TaskListItem；时间都按 NOW 算（= shared MOCK_NOW，§3.2）。
- * 一个回合 = 一条用户消息 + 几条 assistant 消息（pi 每次调模型是一条 AssistantMessage，工具结果并进对应的工具块）。
+ * Section B mock: transcript, terminals, tasks, and files for r-s1 "Fix composer jump when mobile keyboard dismisses"
+ * (MacBook Pro/pi-remote).
+ * Shapes match Item / Block, TerminalItem, and TaskListItem in ui/src/relay; timestamps are relative to NOW (= shared MOCK_NOW, §3.2).
+ * One turn = one user message + several assistant messages (each model call in pi is an AssistantMessage; tool results merge into their tool blocks).
  */
 import { EDIT_VIEWPORT_2, GIT_DIFF_STAT, VIEWPORT_V1_TEXT, VIEWPORT_V2_TEXT } from "@/pi/dev/fixtures/gallery/bChanges"
 import { CONVERSATION_PATH, VIEWPORT_PATH } from "@/pi/dev/fixtures/gallery/bFiles"
 import type { PiFileResult, PiItem, PiSubagent, PiTaskListItem, PiTerminalItem, PiToolBlock } from "@/components/pi/shared/types"
 
-/** = components/pi/shared/mock.ts 的 MOCK_NOW：2026-10-24 10:42（+08:00） */
+/** = MOCK_NOW from components/pi/shared/mock.ts: 2026-10-24 10:42 (+08:00) */
 export const NOW = 1792809720000
 const S = 1000
 
@@ -23,15 +24,15 @@ export function tool(
 
 const MODEL = "claude-sonnet-4-5"
 
-/* ------------------------------------------------------------------ CONVO_DONE：已完成的一个回合 */
+/* ------------------------------------------------------------------ CONVO_DONE: one completed turn */
 
 const TEST_OUTPUT = [
   "> pi-remote-ui@0.9.0 test",
   "> node scripts/test.mjs mobile",
   "",
-  "✔ 键盘弹出：高度差 > 120 且比例 < 0.82 (0.8ms)",
-  "✔ 收起要等 offsetTop 回到 0 (1.1ms)",
-  "✔ 去抖 120ms 内保持 dock 位置 (121.4ms)",
+  "✔ keyboard open: height delta > 120 and ratio < 0.82 (0.8ms)",
+  "✔ collapse waits until offsetTop returns to 0 (1.1ms)",
+  "✔ holds dock position during 120ms debounce (121.4ms)",
   "ℹ tests 23",
   "ℹ pass 23",
   "ℹ fail 0",
@@ -42,7 +43,7 @@ export const CONVO_DONE: PiItem[] = [
   {
     kind: "user",
     key: "u-r1-46",
-    text: "手机上键盘收起时输入框会跳一下，帮我看看 useMobileViewport 的判定。",
+    text: "On mobile, the input box jumps when the keyboard dismisses. Can you check the logic in useMobileViewport?",
     images: [{ data: "", mimeType: "image/png", bytes: 182_400, aspect: 390 / 844 }],
     timestamp: NOW - 259 * S,
     from: "remote",
@@ -62,7 +63,7 @@ export const CONVO_DONE: PiItem[] = [
       {
         kind: "thinking",
         observedMs: 6 * S,
-        text: "**定位收起时的跳动**\n\n用户说收起键盘时输入框会跳一下。先找 visualViewport 的监听和收起判定，看是不是去抖之前就把 dock 放回了底部。",
+        text: "**Pinpointing the jump on dismiss**\n\nThe user reports the input box jumps when dismissing the keyboard. Let's look for the visualViewport listener and collapse check to see if the dock resets to the bottom before the debounce finishes.",
       },
       tool("toolu_01Gr1a", "grep", { pattern: "visualViewport", path: "ui/src" }, "ui/src/mobile/useMobileViewport.ts:18\nui/src/mobile/useMobileViewport.ts:39\nui/src/mobile/MobileConversation.tsx:64"),
       tool("toolu_01Gr1b", "grep", { pattern: "KEYBOARD_CLOSE", path: "ui/src" }, "ui/src/mobile/useMobileViewport.ts:6\nui/src/mobile/useMobileViewport.ts:7"),
@@ -82,16 +83,16 @@ export const CONVO_DONE: PiItem[] = [
     blocks: [
       {
         kind: "text",
-        text: "收起判定只看了高度差…",
+        text: "The collapse check only looked at height delta…",
         prose: [
           {
             p: [
-              "收起判定只看了高度差，没等 ",
+              "The collapse check only looked at height delta without waiting for ",
               { code: "visualViewport.offsetTop" },
-              " 回落：iOS 收键盘时高度先恢复、偏移后归零，中间这一帧 dock 被放回底部又被顶上去，所以会跳一下。改成两步：",
+              " to settle: on iOS dismissal, height recovers before offset returns to 0, so the dock briefly drops to the bottom and gets pushed back up for a frame. Split it into two steps:",
             ],
           },
-          { ol: [["高度差回落后，再等 ", { code: "offsetTop" }, " 回到 0 才判定收起；"], ["去抖期间沿用上一次的位置，只更新高度和偏移。"]] },
+          { ol: [["After the height delta drops, wait for ", { code: "offsetTop" }, " to return to 0 before marking collapsed;"], ["During debounce, keep the previous position and only update height and offset."]] },
         ],
       },
       tool(
@@ -116,28 +117,28 @@ export const CONVO_DONE: PiItem[] = [
     blocks: [
       {
         kind: "text",
-        text: "改动 / 测试",
+        text: "Changes / Tests",
         prose: [
-          { h: ["改动"] },
+          { h: ["Changes"] },
           {
             ul: [
-              [{ file: VIEWPORT_PATH }, "：收起判定加上 ", { code: "offsetTop <= 1" }, "，等偏移回到 0 再去抖"],
-              ["去抖期间改用函数式 ", { code: "setState" }, "，不再读到旧的 ", { code: "state" }],
-              ["超时回调里改读 ", { code: "vv.height" }, " / ", { code: "vv.offsetTop" }, " 的最新值"],
+              [{ file: VIEWPORT_PATH }, ": require ", { code: "offsetTop <= 1" }, " in the collapse check so debounce waits for offset to return to 0"],
+              ["Use functional ", { code: "setState" }, " during debounce to avoid reading stale ", { code: "state" }],
+              ["Read the latest ", { code: "vv.height" }, " / ", { code: "vv.offsetTop" }, " values inside the timeout callback"],
             ],
           },
-          { h: ["测试"] },
-          { ul: [["✅ ", { code: "npm test -- mobile" }, "：23 个用例全部通过"]] },
+          { h: ["Tests"] },
+          { ul: [["✅ ", { code: "npm test -- mobile" }, ": all 23 tests passed"]] },
         ],
       },
     ],
   },
 ]
 
-/** a 区 session-list 的主区用：r-s1 最后一个回合 */
+/** Used as the main area in Section A session-list: last turn of r-s1 */
 export const CONVO_SHORT = CONVO_DONE
 
-/* ------------------------------------------------------------------ CONVO_LIVE：接在 CONVO_DONE 后，运行中 */
+/* ------------------------------------------------------------------ CONVO_LIVE: appended after CONVO_DONE, in progress */
 
 const LIVE_TEST_ID = "toolu_01Tt9k"
 const LIVE_LINT_ID = "toolu_01Ln8j"
@@ -145,14 +146,14 @@ const LIVE_DIFF_ID = "toolu_01Gd7h"
 
 const LIVE_TEST_OUTPUT = [
   "> pi-remote-ui@0.9.0 test",
-  "> node scripts/test.mjs mobile --grep 横屏",
+  "> node scripts/test.mjs mobile --grep landscape",
   "",
-  "▶ 横屏键盘",
-  "  ✔ 横屏弹出键盘时 vv.height ≈ 320 仍判定为打开 (0.9ms)",
-  "  ✔ 横屏收起后 offsetTop 回到 0 (1.2ms)",
-  "  ✔ composer 贴住键盘上沿 (2.4ms)",
-  "  ▶ 旋转回竖屏后重新计算 dock 高度",
-  "    · 等待 visualViewport resize…",
+  "▶ landscape keyboard",
+  "  ✔ vv.height ≈ 320 still counts as open in landscape (0.9ms)",
+  "  ✔ offsetTop returns to 0 after landscape dismiss (1.2ms)",
+  "  ✔ composer stays anchored to top edge of keyboard (2.4ms)",
+  "  ▶ recalculates dock height after rotating back to portrait",
+  "    · waiting for visualViewport resize…",
 ].join("\n")
 
 const LINT_STDOUT = "> pi-remote-ui@0.9.0 lint\n> eslint ui/src test"
@@ -163,7 +164,7 @@ export const CONVO_LIVE: PiItem[] = [
   {
     kind: "user",
     key: "u-r1-50",
-    text: "顺便把横屏也测一下，键盘弹出时 composer 要贴住。",
+    text: "Also test landscape mode and make sure the composer stays pinned when the keyboard opens.",
     images: [],
     timestamp: NOW - 42 * S,
     from: "remote",
@@ -184,15 +185,15 @@ export const CONVO_LIVE: PiItem[] = [
         kind: "thinking",
         observedMs: 5 * S,
         text:
-          "**确认横屏下的可视视口**\n\n横屏时 visualViewport.height 只有 320 左右，0.82 的比例判定可能误报。先看 MobileConversation 怎么用 offsetTop 摆 dock，再跑一遍横屏用例；调用方交给 explorer 去梳理。",
+          "**Checking visual viewport in landscape**\n\nIn landscape, visualViewport.height is only around 320, so the 0.82 ratio check might trigger false positives. Let's check how MobileConversation positions the dock with offsetTop, then run the landscape tests; delegate caller tracing to explorer.",
       },
-      // todo 工具不进流：进 tray 的"任务 2/4"和任务面板（§1.5）
+      // The todo tool does not enter the transcript stream: it feeds tray "Tasks 2/4" and the task panel (§1.5)
       tool("toolu_01Td2a", "todo", {
         todos: [
-          { content: "确认横屏下 visualViewport 的取值", status: "in_progress" },
-          { content: "看 MobileConversation 怎么摆 dock", status: "pending" },
-          { content: "跑横屏用例", status: "pending" },
-          { content: "补横屏键盘贴底的测试", status: "pending" },
+          { content: "Check visualViewport values in landscape", status: "in_progress" },
+          { content: "Inspect how MobileConversation positions the dock", status: "pending" },
+          { content: "Run landscape tests", status: "pending" },
+          { content: "Add landscape keyboard-anchor test", status: "pending" },
         ],
       }),
       tool("toolu_01Rd2b", "read", { path: CONVERSATION_PATH, offset: 40, limit: 79 }, "…"),
@@ -210,24 +211,24 @@ export const CONVO_LIVE: PiItem[] = [
     blocks: [
       {
         kind: "text",
-        text: "横屏时 dock 也用 offsetTop…",
-        prose: [{ p: ["横屏时 dock 用的也是 ", { code: "offsetTop" }, "，判定本身没问题。先看看改动、跑一下 lint 和横屏用例："] }],
+        text: "The dock also uses offsetTop in landscape…",
+        prose: [{ p: ["The dock also uses ", { code: "offsetTop" }, " in landscape, so the check itself is fine. Let's inspect the diff, run lint, and run the landscape tests:"] }],
       },
       tool(LIVE_DIFF_ID, "bash", { command: "git diff --stat" }, GIT_DIFF_STAT, { exitCode: 0 }),
       tool(LIVE_LINT_ID, "bash", { command: "npm run lint" }, LINT_STDOUT, { state: "output-error", exitCode: 1, stderr: LINT_STDERR }),
-      tool(LIVE_TEST_ID, "bash", { command: "npm test -- mobile --grep 横屏" }, LIVE_TEST_OUTPUT, { state: "input-available" }),
+      tool(LIVE_TEST_ID, "bash", { command: "npm test -- mobile --grep landscape" }, LIVE_TEST_OUTPUT, { state: "input-available" }),
     ],
   },
 ]
 
-/** 流式屏：CONVO_DONE + CONVO_LIVE */
+/** Streaming screen: CONVO_DONE + CONVO_LIVE */
 export const CONVO_STREAMING: PiItem[] = [...CONVO_DONE, ...CONVO_LIVE]
 export const LIVE_RUNNING = { since: NOW - 42 * S }
-export const LIVE_SUBAGENTS: PiSubagent[] = [{ name: "explorer", task: "梳理 useMobileViewport 的调用方", startedAt: NOW - 36 * S }]
-/** 流式屏展开的块：本回合的思考块（运行中保持展开，推断）+ 运行中的终端卡 */
+export const LIVE_SUBAGENTS: PiSubagent[] = [{ name: "explorer", task: "Trace callers of useMobileViewport", startedAt: NOW - 36 * S }]
+/** Expanded blocks on the streaming screen: this turn's thinking block (kept expanded while running) + the running terminal card */
 export const LIVE_EXPANDED = ["a-r1-51:0", LIVE_TEST_ID]
 
-/* ------------------------------------------------------------------ 终端视图（TerminalItem[]，与 CONVO_LIVE 的 3 条 bash 同源） */
+/* ------------------------------------------------------------------ Terminal view (TerminalItem[], same source as the 3 bash calls in CONVO_LIVE) */
 
 export const TERMINALS: PiTerminalItem[] = [
   {
@@ -260,7 +261,7 @@ export const TERMINALS: PiTerminalItem[] = [
   {
     id: LIVE_TEST_ID,
     toolName: "bash",
-    command: "npm test -- mobile --grep 横屏",
+    command: "npm test -- mobile --grep landscape",
     startedAt: NOW - 25 * S,
     endedAt: null,
     durationMs: null,
@@ -271,16 +272,16 @@ export const TERMINALS: PiTerminalItem[] = [
   },
 ]
 
-/* ------------------------------------------------------------------ 任务（task_list_state） */
+/* ------------------------------------------------------------------ Tasks (task_list_state) */
 
 export const TASKS: PiTaskListItem[] = [
-  { id: "t1", content: "确认横屏下 visualViewport 的取值", status: "completed" },
-  { id: "t2", content: "看 MobileConversation 怎么摆 dock", status: "completed" },
-  { id: "t3", content: "跑横屏用例", status: "in_progress", activeForm: "正在跑横屏用例" },
-  { id: "t4", content: "补横屏键盘贴底的测试", status: "pending" },
+  { id: "t1", content: "Check visualViewport values in landscape", status: "completed" },
+  { id: "t2", content: "Inspect how MobileConversation positions the dock", status: "completed" },
+  { id: "t3", content: "Run landscape tests", status: "in_progress", activeForm: "Running landscape tests" },
+  { id: "t4", content: "Add landscape keyboard-anchor test", status: "pending" },
 ]
 
-/* ------------------------------------------------------------------ 文件视图（get_file 的结果） */
+/* ------------------------------------------------------------------ File view (get_file result) */
 
 export const FILE_RESULT: PiFileResult = {
   path: VIEWPORT_PATH,

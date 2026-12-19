@@ -3,6 +3,7 @@ import { cn } from "@/lib/utils"
 import { Check, ChevronRight } from "@/components/kit/icons"
 import { hapticSelection } from "@/platform/haptics"
 import { middleTruncateText } from "./PiMiddleTruncate"
+import { t, tpl } from "../../../i18n/index.ts"
 
 /* ============================================================================
  * 1. PiSkeleton — 1:1 layout-matched skeleton family (zero CLS, respects reduced-motion)
@@ -312,7 +313,7 @@ export function PiBreadcrumb({
   }
 
   return (
-    <nav aria-label="文件路径" data-pi-breadcrumb="" className={cn("flex min-w-0 items-center gap-1 overflow-hidden text-(length:--cw-text-xs)", className)}>
+    <nav aria-label={t("File path")} data-pi-breadcrumb="" className={cn("flex min-w-0 items-center gap-1 overflow-hidden text-(length:--cw-text-xs)", className)}>
       {entries.map((entry, idx) => (
         <span key={`${entry.fullPath || "el"}-${idx}`} className="inline-flex min-w-0 items-center gap-1">
           {idx > 0 && <ChevronRight size={11} strokeWidth={1.7} aria-hidden className="shrink-0 text-(--cw-text-3)" />}
@@ -388,7 +389,7 @@ export function PiOtpInput({
   value,
   onChange,
   slots = 6,
-  ariaLabel = "配对码",
+  ariaLabel = t("Pairing code"),
   className,
 }: {
   value: string
@@ -406,7 +407,7 @@ export function PiOtpInput({
           type="text"
           inputMode="text"
           maxLength={slots}
-          aria-label={`${ariaLabel} ${idx + 1}`}
+          aria-label={tpl`${ariaLabel} ${idx + 1}`}
           value={clean[idx] ?? ""}
           onChange={(e) => {
             const raw = e.target.value.replace(/[^A-Za-z0-9]/g, "").toUpperCase()

@@ -1,10 +1,10 @@
-/** 通知栈的全局单例存储：让所有页面（含手机列表页、设置页）共用同一个 1 张可见上限。
+/** Global singleton store for the notice stack so all pages (including mobile list and settings pages) share the same 1-visible-card limit.
  *
- *  生命周期仍然全部由 noticeCore 的纯 reducer 决定；本文件只补：
- *  - 订阅（useSyncExternalStore）
- *  - 到期定时器（只按最早的可见卡到期 / 排队卡过时排一次）
- *  - action 回调表
- *  - 页面可见性 → set-hidden（后台时倒计时冻结）
+ *  Lifecycle is still entirely driven by noticeCore's pure reducer; this file only adds:
+ *  - subscription (useSyncExternalStore)
+ *  - expiry timer (scheduled once for the earliest visible expiry / queued staleness)
+ *  - action callback table
+ *  - page visibility -> set-hidden (freezes countdown in the background)
  */
 
 import {
@@ -30,7 +30,7 @@ function emit() {
   for (const listener of listeners) listener()
 }
 
-/** 下一次要 tick 的时刻：可见卡到期，或排队的卡过时（N9：可见卡长时间停着时「+N」也要按时减）。 */
+/** Next timestamp that needs a tick: visible card expiry, or queued card staleness (N9: decrement "+N" on time even if a visible card lingers). */
 function scheduleTick() {
   const deadlines = [...state.visible.map((item) => item.expiresAt), ...state.queue.map(noticeStaleAt)]
   const next = deadlines.reduce<number>((min, at) => (at !== null && at < min ? at : min), Number.POSITIVE_INFINITY)
@@ -40,7 +40,7 @@ function scheduleTick() {
     tickAt = 0
     return
   }
-  // 已有更早/相同的定时器就不重排；更晚的到点后再排下一张。
+  // Keep an existing earlier/equal timer; a later one will be scheduled once this one fires.
   if (tickTimer !== null && tickAt <= next) return
   if (tickTimer !== null) clearTimeout(tickTimer)
   tickAt = next
@@ -48,12 +48,12 @@ function scheduleTick() {
     tickTimer = null
     tickAt = 0
     dispatch({ type: "tick", now: Date.now() })
-    // 定时器偶尔比截止时刻早 1ms 到：状态没变时 commit 不会重排，这里补排一次
+    // Timers occasionally fire 1ms early: commit won't reschedule if state didn't change, so reschedule here.
     scheduleTick()
   }, Math.max(0, next - Date.now()))
 }
 
-/** 只保留仍在可见区/队列里的 action 回调，避免合并/溢出/关闭后长期持有闭包。 */
+/** Keep only action callbacks for items still visible or queued so closures aren't retained after merge/overflow/dismiss. */
 function pruneHandlers() {
   const live = new Set<string>()
   for (const item of [...state.visible, ...state.queue]) {
@@ -98,13 +98,13 @@ export function subscribeNotices(listener: () => void) {
 }
 
 export const noticeStore = {
-  /** 入栈；返回实际 id（显式 id 优先，否则 n1、n2…）。 */
+  /** Enqueue; returns the actual id (explicit id wins, otherwise n1, n2...). */
   push(input: NoticeInput, onAction?: (action: NoticeAction) => void): string {
     const id = input.id?.trim() || `n${++idSeq}`
     const key = input.dedupeKey?.trim()
     if (onAction) {
       handlers.set(id, onAction)
-      // N3 合并时 reducer 沿用旧 id，用 dedupeKey 再挂一份。
+      // On N3 merge the reducer keeps the old id, so also store the callback under dedupeKey.
       if (key) handlers.set(`key:${key}`, onAction)
     }
     dispatch({ type: "push", notice: { ...input, id }, now: Date.now() })
@@ -132,7 +132,7 @@ export const noticeStore = {
     dispatch({ type: "set-max-visible", maxVisible, now: Date.now() })
   },
   runAction(item: Pick<NoticeItem, "id" | "dedupeKey">, action: NoticeAction) {
-    // N3 合并沿用旧 id，但最新一次 push 的 action 回调挂在 dedupeKey 上，优先用它。
+    // On N3 merge the old id is kept, but the latest push's action callback is stored under dedupeKey; prefer it.
     const handler =
       (item.dedupeKey ? handlers.get(`key:${item.dedupeKey}`) : undefined) ?? handlers.get(item.id)
     handler?.(action)
@@ -147,7 +147,7 @@ export type NoticesApi = NoticeStore & {
   queue: NoticeItem[]
 }
 
-/** 测试用：只重置内存态，不改变 UI 上限。 */
+/** For tests: resets in-memory state only, without changing the UI limit. */
 export function resetNoticeStoreForTest() {
   if (tickTimer !== null) clearTimeout(tickTimer)
   tickTimer = null

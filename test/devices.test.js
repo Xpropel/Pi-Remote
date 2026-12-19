@@ -13,7 +13,7 @@ const PROTOCOL = require("../relay/protocol.json");
 
 const DEV = "dev-1";
 const ROOM = "sess-a";
-// 配对/撤销现在要独立的管理员令牌；测试 fixture 与 viewer token 明确分开。
+// Pairing/revocation now requires a separate admin token; keep test fixture distinct from viewer token.
 const ADMIN_TOKEN = "test-admin-token-8b1f4c";
 
 function tmpDir() {
@@ -81,7 +81,7 @@ function client(port, opts) {
             if (w.settled) return;
             const idx = waiters.indexOf(w);
             if (idx >= 0) waiters.splice(idx, 1);
-            reject(new Error(`等待 ${what} 超时；已收到：${frames.map((f) => f.type + (f.command ? ":" + f.command : "")).join(",")}`));
+            reject(new Error(`Timed out waiting for ${what}; received: ${frames.map((f) => f.type + (f.command ? ":" + f.command : "")).join(",")}`));
           }, ms),
         };
         waiters.push(w);
@@ -129,7 +129,7 @@ function registerDevice(c, extra = {}) {
   });
 }
 
-/** 网页生成配对码 → 本机用 pair 第一帧换设备令牌 */
+/** Web creates pairing code -> local exchanges it via initial pair frame for device token */
 let pairSeq = 0;
 async function pairDevice(relay, v, device = {}, deviceToken = "") {
   const id = "pc-" + ++pairSeq;
@@ -146,7 +146,7 @@ async function pairDevice(relay, v, device = {}, deviceToken = "") {
   return { code: ack.data.code, expiresAt: ack.data.expiresAt, result, closed };
 }
 
-/** 用设备令牌登录 local 通道 */
+/** Log in to local channel with a device token */
 async function tokenLocal(relay, deviceId, deviceToken) {
   const c = client(relay.localPort);
   await c.opened;
@@ -155,26 +155,26 @@ async function tokenLocal(relay, deviceId, deviceToken) {
   return { c, auth };
 }
 
-test("配对：网页生成配对码，本机 pair 帧换设备令牌；码只能用一次，令牌文件只存哈希", async (t) => {
+test("pairing: web generates pairing code, local pair frame exchanges it for device token; single-use, hash-only storage", async (t) => {
   const relay = await boot();
   t.after(() => relay.close());
   const v = await authedViewer(relay);
   t.after(() => v.close());
   const before = Date.now();
   const { code, expiresAt, result, closed } = await pairDevice(relay, v);
-  assert.match(code, /^[23456789A-HJ-NP-Z]{4}-[23456789A-HJ-NP-Z]{4}$/, "8 位、XXXX-XXXX、不含 0/O/1/I");
+  assert.match(code, /^[23456789A-HJ-NP-Z]{4}-[23456789A-HJ-NP-Z]{4}$/, "8 chars XXXX-XXXX without 0/O/1/I");
   assert.ok(expiresAt >= before + PROTOCOL.limits.pairCodeTtlMs && expiresAt <= Date.now() + PROTOCOL.limits.pairCodeTtlMs);
   assert.equal(result.ok, true);
   assert.equal(result.accountId, "admin");
-  assert.match(result.deviceId, /^[0-9a-f-]{36}$/, "没带 id 时由 relay 生成 uuid");
+  assert.match(result.deviceId, /^[0-9a-f-]{36}$/, "relay generates uuid when id is omitted");
   assert.equal(Buffer.from(result.deviceToken, "base64url").length, PROTOCOL.limits.deviceTokenBytes);
-  assert.equal(await closed, 1000, "回完 pair_result 就关连接");
+  assert.equal(await closed, 1000, "closes socket after replying pair_result");
 
   const text = fs.readFileSync(path.join(relay.cfg.accountsDir, safeKey("admin"), "device-tokens.jsonl"), "utf8");
-  assert.equal(text.includes(result.deviceToken), false, "令牌原文不落盘");
+  assert.equal(text.includes(result.deviceToken), false, "plaintext token must not touch disk");
   assert.ok(text.includes(crypto.createHash("sha256").update(result.deviceToken).digest("hex")));
 
-  // 同一个码再用一次（小写、不带短横线也认得出）：已经用掉了
+  // Reusing the same code (lowercase, no dash) fails as already consumed
   const again = client(relay.localPort);
   t.after(() => again.close());
   await again.opened;
@@ -183,7 +183,7 @@ test("配对：网页生成配对码，本机 pair 帧换设备令牌；码只�
   assert.equal(reused.ok, false);
   assert.equal(reused.code, "pair_invalid");
 
-  // 配对完就进名册：paired=true，还没连上所以 auth=null
+  // Enters roster immediately after pairing: paired=true, auth=null until connected
   v.send({ type: "list_rooms" });
   const list = await v.type("room_list", (f) => (f.devices || []).some((d) => d.id === result.deviceId));
   const row = list.devices.find((d) => d.id === result.deviceId);
@@ -193,13 +193,13 @@ test("配对：网页生成配对码，本机 pair 帧换设备令牌；码只�
   assert.equal(row.platform, "macos");
 });
 
-test("设备令牌登录：auth_result 回 auth=token 和 deviceId；只能以绑定的设备说话，别的 id 回 device_mismatch", async (t) => {
+test("device token auth: auth_result returns auth=token and deviceId; other ids return device_mismatch", async (t) => {
   const relay = await boot();
   t.after(() => relay.close());
   const v = await authedViewer(relay);
   t.after(() => v.close());
   const { result } = await pairDevice(relay, v, { id: DEV, name: "Windows", platform: "windows" });
-  assert.equal(result.deviceId, DEV, "带了 id 就沿用：原有名册和会话清单不丢");
+  assert.equal(result.deviceId, DEV, "preserves supplied id so existing roster and manifests are kept");
 
   const { c, auth } = await tokenLocal(relay, DEV, result.deviceToken);
   t.after(() => c.close());
@@ -213,7 +213,7 @@ test("设备令牌登录：auth_result 回 auth=token 和 deviceId；只能以�
   await c.type("error", (f) => f.code === "device_mismatch" && /room_register/.test(f.message));
   c.send({ type: "session_manifest", deviceId: "dev-other", full: true, updatedAt: Date.now(), sessions: [] });
   await c.type("error", (f) => f.code === "device_mismatch" && /session_manifest/.test(f.message));
-  assert.equal(relay.devices.has("dev-other"), false, "冒名的登记帧被丢掉");
+  assert.equal(relay.devices.has("dev-other"), false, "spoofed registration frame is dropped");
   assert.equal(relay.rooms.peek(ROOM), null);
 
   registerDevice(c);
@@ -221,10 +221,10 @@ test("设备令牌登录：auth_result 回 auth=token 和 deviceId；只能以�
   const row = list.devices.find((d) => d.id === DEV);
   assert.equal(row.auth, "token");
   assert.equal(row.paired, true);
-  assert.equal(row.windowExpiresAt, 1791437613000, "连接窗口到期时间要随名册下发，网页设置页才能显示剩余时间");
+  assert.equal(row.windowExpiresAt, 1791437613000, "window expiry is broadcast so settings UI can show remaining time");
 });
 
-test("legacy 共享令牌不能冒用已配对设备；撤销令牌后也仍然不行", async (t) => {
+test("legacy shared token cannot impersonate a paired device even after revoking tokens", async (t) => {
   const relay = await boot();
   t.after(() => relay.close());
   const v = await authedViewer(relay);
@@ -244,8 +244,8 @@ test("legacy 共享令牌不能冒用已配对设备；撤销令牌后也仍然�
 
   legacy.send({ type: "device_register", device: { id: DEV, name: "EVIL", platform: "linux", projects: ["/"] } });
   const regErr = await legacy.type("error", (f) => f.code === "device_mismatch");
-  assert.match(regErr.message, /已经配对/, "legacy 不能顶替已配对设备");
-  assert.equal(relay.devices.has(DEV), false, "被拒绝的登记不能进内存名册");
+  assert.match(regErr.message, /already paired/, "legacy token cannot replace a paired device");
+  assert.equal(relay.devices.has(DEV), false, "rejected registration must not enter memory roster");
 
   legacy.send({ type: "room_register", room: { id: "evil-room", label: "EVIL", cwd: "/", deviceId: DEV } });
   await legacy.type("error", (f) => f.code === "device_mismatch" && /room_register/.test(f.message));
@@ -254,7 +254,7 @@ test("legacy 共享令牌不能冒用已配对设备；撤销令牌后也仍然�
   legacy.send({ type: "session_manifest", deviceId: DEV, full: true, updatedAt: Date.now(), sessions: [] });
   await legacy.type("error", (f) => f.code === "device_mismatch" && /session_manifest/.test(f.message));
 
-  // 撤销后 legacy 仍不能回来：pairedAt 是不可逆标记
+  // Legacy remains blocked after revoke because pairedAt is irreversible
   relay.index.revokeDeviceTokens("admin", DEV, Date.now());
   const back = client(relay.localPort);
   t.after(() => back.close());
@@ -263,10 +263,10 @@ test("legacy 共享令牌不能冒用已配对设备；撤销令牌后也仍然�
   await back.type("auth_result");
   back.send({ type: "device_register", device: { id: DEV, name: "EVIL-BACK", platform: "linux", projects: ["/"] } });
   await back.type("error", (f) => f.code === "device_mismatch");
-  assert.equal(relay.devices.has(DEV), false, "撤销后 legacy 也不能重新占用这个设备编号");
+  assert.equal(relay.devices.has(DEV), false, "legacy still cannot reclaim device id after revoke");
 });
 
-test("重新配对已有设备必须出示旧设备令牌：只有配对码不能接管", async (t) => {
+test("re-pairing an existing device requires the previous device token: code alone cannot take over", async (t) => {
   const relay = await boot();
   t.after(() => relay.close());
   const v = await authedViewer(relay);
@@ -288,19 +288,19 @@ test("重新配对已有设备必须出示旧设备令牌：只有配对码不�
   const denied = await steal.type("pair_result");
   assert.equal(denied.ok, false);
   assert.equal(denied.code, "device_mismatch");
-  assert.match(denied.error, /旧设备令牌/);
+  assert.match(denied.error, /previous device token/);
 
   const rotate = client(relay.localPort);
   t.after(() => rotate.close());
   await rotate.opened;
   rotate.send({ type: "pair", proto: 4, code: await newCode(), device: { id: DEV, name: "Mac", platform: "macos" }, deviceToken: original.deviceToken });
   const allowed = await rotate.type("pair_result");
-  assert.equal(allowed.ok, true, "带旧令牌的重新配对要放行");
+  assert.equal(allowed.ok, true, "re-pairing with previous token succeeds");
   assert.equal(allowed.deviceId, DEV);
   assert.notEqual(allowed.deviceToken, original.deviceToken);
 });
 
-test("令牌校验：错令牌 auth_failed；拿 A 的令牌登记成 B 是 device_mismatch；重新配对后旧令牌作废、旧连接被断开", async (t) => {
+test("token checks: wrong token auth_failed; A token for B is device_mismatch; re-pairing revokes old token and kicks old socket", async (t) => {
   const relay = await boot();
   t.after(() => relay.close());
   const v = await authedViewer(relay);
@@ -315,7 +315,7 @@ test("令牌校验：错令牌 auth_failed；拿 A 的令牌登记成 B 是 devi
 
   const { c: old } = await tokenLocal(relay, "dev-a", a.deviceToken);
   const kicked = new Promise((resolve) => old.ws.once("close", (code) => resolve(code)));
-  // 重新配对已有设备必须带旧令牌：只有配对码不再是接管凭据
+  // Re-pairing an existing device requires the old token; code alone cannot take over
   const a2 = (await pairDevice(relay, v, { id: "dev-a" }, a.deviceToken)).result;
   assert.notEqual(a2.deviceToken, a.deviceToken);
   await old.type("error", (f) => f.code === "device_revoked");
@@ -326,7 +326,7 @@ test("令牌校验：错令牌 auth_failed；拿 A 的令牌登记成 B 是 devi
   assert.equal(fresh.auth.ok, true);
 });
 
-test("device_revoke：作废令牌、断开这台设备的窗口和扩展，旧令牌再登录回 device_revoked", async (t) => {
+test("device_revoke: revokes tokens, disconnects window and extension, and returns device_revoked on reuse", async (t) => {
   const relay = await boot();
   t.after(() => relay.close());
   const v = await authedViewer(relay);
@@ -357,7 +357,7 @@ test("device_revoke：作废令牌、断开这台设备的窗口和扩展，旧�
   assert.equal((await v.type("ack", (f) => f.id === "r3")).code, "bad_args");
 });
 
-test("bridgeOnline：窗口在线但桥没连时名册为 false，桥登记后变 true，桥断开后回到 false（A3-F1）", async (t) => {
+test("bridgeOnline: false with window only, true once bridge registers, false again on disconnect (A3-F1)", async (t) => {
   const relay = await boot();
   t.after(() => relay.close());
   const v = await authedViewer(relay);
@@ -367,7 +367,7 @@ test("bridgeOnline：窗口在线但桥没连时名册为 false，桥登记后�
   registerDevice(win);
   const devOf = (f) => (f.devices || []).find((d) => d.id === DEV);
   const first = await v.type("room_list", (f) => devOf(f) && devOf(f).online);
-  assert.equal(devOf(first).bridgeOnline, false, "只有 attach 窗口在线：bridgeOnline 必须为 false（网页据此显示降级态）");
+  assert.equal(devOf(first).bridgeOnline, false, "attach window only: bridgeOnline must be false for degraded state");
 
   const ext = await authedLocal(relay);
   ext.send({ type: "room_register", room: { id: ROOM, label: "A", cwd: "D:\\work", deviceId: DEV } });
@@ -377,10 +377,10 @@ test("bridgeOnline：窗口在线但桥没连时名册为 false，桥登记后�
 
   ext.close();
   const third = await v.type("room_list", (f) => devOf(f) && devOf(f).online && devOf(f).bridgeOnline === false);
-  assert.equal(devOf(third).bridgeOnline, false, "桥断开后名册必须回到降级态");
+  assert.equal(devOf(third).bridgeOnline, false, "must return to degraded state after bridge disconnects");
 });
 
-test("配对码过期回 pair_expired；一分钟内猜错 10 次后暂停配对", async (t) => {
+test("expired pairing code returns pair_expired; 10 wrong guesses within a minute rate-limit pairing", async (t) => {
   const relay = await boot({ pairCodeTtlMs: 30 });
   t.after(() => relay.close());
   const v = await authedViewer(relay);
@@ -400,12 +400,12 @@ test("配对码过期回 pair_expired；一分钟内猜错 10 次后暂停配对
   assert.equal(await attempt("2222-2222"), "rate_limited");
 });
 
-test("配对失败按来源限速：一个来源错满 10 次只停它自己，拿真码也不行且码不作废；别的来源照常配对；IPv6 同一 /64 算一个来源", async (t) => {
+test("pair rate limit is per source: blocked source cannot burn valid code; others succeed; IPv6 /64 shares bucket", async (t) => {
   const relay = await boot();
   t.after(() => relay.close());
   const v = await authedViewer(relay);
   t.after(() => v.close());
-  // 测试连接的对端都是回环，用 X-Forwarded-For 扮成不同来源（本机反代的场景）
+  // Test sockets connect over loopback; spoof distinct sources via X-Forwarded-For (local reverse proxy scenario)
   const attempt = async (code, from) => {
     const p = client(relay.localPort, { headers: { "X-Forwarded-For": from } });
     t.after(() => p.close());
@@ -419,16 +419,16 @@ test("配对失败按来源限速：一个来源错满 10 次只停它自己，�
   v.send({ type: "pair_create", id: "p1", adminToken: ADMIN_TOKEN });
   const { data } = await v.type("ack", (f) => f.id === "p1");
   assert.equal((await attempt(data.code, "203.0.113.7")).code, "rate_limited");
-  assert.equal((await attempt("2222-2222", "198.51.100.1, 203.0.113.7")).code, "rate_limited", "只认最后一跳，前面的是客户端自己写的");
+  assert.equal((await attempt("2222-2222", "198.51.100.1, 203.0.113.7")).code, "rate_limited", "trust only the last hop; earlier entries are client-supplied");
   const paired = await attempt(data.code, "203.0.113.7, 198.51.100.9");
-  assert.equal(paired.ok, true, "别的来源不受影响，被停的来源也没把码用掉");
+  assert.equal(paired.ok, true, "other sources are unaffected and blocked source did not consume the code");
 
   for (let i = 1; i <= 10; i++) assert.equal((await attempt("2222-2222", `2001:db8:1:2::${i}`)).code, "pair_invalid");
   assert.equal((await attempt("2222-2222", "2001:0db8:0001:0002:ffff::9")).code, "rate_limited");
   assert.equal((await attempt("2222-2222", "2001:db8:1:3::1")).code, "pair_invalid");
 });
 
-test("requestSource：对端不是回环就不认 X-Forwarded-For；IPv4 映射地址还原；IPv6 归到 /64；认不出的头退回对端地址", () => {
+test("requestSource: ignores X-Forwarded-For from non-loopback; normalizes IPv4-mapped and IPv6 /64; falls back on invalid header", () => {
   const req = (remoteAddress, xff) => ({ socket: { remoteAddress }, headers: xff === undefined ? {} : { "x-forwarded-for": xff } });
   assert.equal(requestSource(req("203.0.113.7", "198.51.100.1")), "203.0.113.7");
   assert.equal(requestSource(req("::ffff:203.0.113.7")), "203.0.113.7");
@@ -446,7 +446,7 @@ test("requestSource：对端不是回环就不认 X-Forwarded-For；IPv4 映射�
   assert.equal(requestSource(undefined), "unknown");
 });
 
-test("名册：共享 token 登录的窗口 auth=legacy、paired=false", async (t) => {
+test("roster: shared-token window has auth=legacy, paired=false", async (t) => {
   const relay = await boot();
   t.after(() => relay.close());
   const v = await authedViewer(relay);
@@ -460,7 +460,7 @@ test("名册：共享 token 登录的窗口 auth=legacy、paired=false", async (
   assert.equal(row.paired, false);
 });
 
-test("allowLegacyLocal=false：共享 token 登录被拒，配对和设备令牌登录照常；环境变量 PI_REMOTE_ALLOW_LEGACY_LOCAL=0 关掉它", async (t) => {
+test("allowLegacyLocal=false rejects shared token; pairing and device token work; PI_REMOTE_ALLOW_LEGACY_LOCAL=0 disables it", async (t) => {
   const relay = await boot({ allowLegacyLocal: false });
   t.after(() => relay.close());
   const c = client(relay.localPort);
@@ -470,7 +470,7 @@ test("allowLegacyLocal=false：共享 token 登录被拒，配对和设备令牌
   const denied = await c.type("auth_result");
   assert.equal(denied.ok, false);
   assert.equal(denied.code, "auth_failed");
-  assert.match(denied.error, /配对/);
+  assert.match(denied.error, /pair/i);
 
   const v = await authedViewer(relay);
   t.after(() => v.close());
@@ -482,7 +482,7 @@ test("allowLegacyLocal=false：共享 token 登录被拒，配对和设备令牌
   const prev = process.env.PI_REMOTE_ALLOW_LEGACY_LOCAL;
   try {
     delete process.env.PI_REMOTE_ALLOW_LEGACY_LOCAL;
-    assert.equal(loadConfig().allowLegacyLocal, true, "兼容期默认还接受共享 token");
+    assert.equal(loadConfig().allowLegacyLocal, true, "shared token remains accepted by default during migration");
     process.env.PI_REMOTE_ALLOW_LEGACY_LOCAL = "0";
     assert.equal(loadConfig().allowLegacyLocal, false);
     process.env.PI_REMOTE_ALLOW_LEGACY_LOCAL = "false";
@@ -493,7 +493,7 @@ test("allowLegacyLocal=false：共享 token 登录被拒，配对和设备令牌
   }
 });
 
-test("loadConfig 默认不落对话正文，只有 PI_REMOTE_PERSIST_TRANSCRIPTS=1/true 才打开", () => {
+test("loadConfig disables transcript persistence unless PI_REMOTE_PERSIST_TRANSCRIPTS=1/true", () => {
   const prev = process.env.PI_REMOTE_PERSIST_TRANSCRIPTS;
   try {
     delete process.env.PI_REMOTE_PERSIST_TRANSCRIPTS;
@@ -512,34 +512,34 @@ test("loadConfig 默认不落对话正文，只有 PI_REMOTE_PERSIST_TRANSCRIPTS
   assert.equal(commandTimeoutMs("get_state"), 15000);
 });
 
-test("旧房间归未登记设备；room_register 带上账户和设备字段", async (t) => {
+test("legacy rooms belong to Unregistered device; room_register populates account and device fields", async (t) => {
   const relay = await boot();
   t.after(() => relay.close());
   const v = await authedViewer(relay);
   t.after(() => v.close());
   const ext = await authedLocal(relay);
   t.after(() => ext.close());
-  ext.send({ type: "room_register", room: { id: ROOM, label: "旧", cwd: "D:\\work" } });
+  ext.send({ type: "room_register", room: { id: ROOM, label: "Old", cwd: "D:\\work" } });
   await ext.type("room_registered");
   const list = await v.type("room_list", (f) => (f.rooms || []).some((r) => r.id === ROOM));
   const room = list.rooms.find((r) => r.id === ROOM);
   assert.equal(room.accountId, "admin");
-  assert.equal(room.deviceId, "未登记设备");
+  assert.equal(room.deviceId, "Unregistered device");
   assert.equal(room.online, true);
-  // 未登记设备的 online 由名下房间决定：房间在线时伪设备必须在线，否则设备模式下打不开、发不了
-  assert.ok(list.devices.some((d) => d.id === "未登记设备" && d.online === true));
+  // Pseudo-device online follows its rooms so legacy rooms remain openable and sendable in device mode
+  assert.ok(list.devices.some((d) => d.id === "Unregistered device" && d.online === true));
 
   ext.send({
     type: "room_register",
-    room: { id: ROOM, label: "新", cwd: "D:\\work", accountId: "admin", deviceId: DEV, deviceName: "Windows", platform: "windows" },
+    room: { id: ROOM, label: "New", cwd: "D:\\work", accountId: "admin", deviceId: DEV, deviceName: "Windows", platform: "windows" },
   });
   const again = await v.type("room_list", (f) => (f.rooms || []).some((r) => r.id === ROOM && r.deviceId === DEV));
   const updated = again.rooms.find((r) => r.id === ROOM);
   assert.equal(updated.deviceId, DEV);
-  assert.equal(updated.label, "新");
+  assert.equal(updated.label, "New");
 });
 
-test("device_register：登记、顶替、断开只改内存；未连接仍能 get_sessions", async (t) => {
+test("device_register: register/replace/disconnect only touch memory; get_sessions still works offline", async (t) => {
   const relay = await boot();
   t.after(() => relay.close());
   const v = await authedViewer(relay);
@@ -573,12 +573,12 @@ test("device_register：登记、顶替、断开只改内存；未连接仍能 g
   const replaced = await win.type("device_replaced");
   assert.equal(replaced.type, "device_replaced");
   const still = await v.type("room_list", (f) => (f.devices || []).some((d) => d.id === DEV && d.name === "Windows-2" && d.online === true));
-  assert.equal(still.rooms.find((r) => r.id === ROOM).online, true, "顶替窗口不能拆掉 pi 房间");
+  assert.equal(still.rooms.find((r) => r.id === ROOM).online, true, "replacing window must not drop pi room");
 
   win2.close();
   const offline = await v.type("room_list", (f) => (f.devices || []).some((d) => d.id === DEV && d.online === false));
-  assert.equal(offline.rooms.find((r) => r.id === ROOM).online, true, "窗口断开不清活动房间");
-  assert.equal(offline.devices.find((d) => d.id === DEV).windowExpiresAt, null, "离线时不编造窗口剩余时间");
+  assert.equal(offline.rooms.find((r) => r.id === ROOM).online, true, "window disconnect must not clear active room");
+  assert.equal(offline.devices.find((d) => d.id === DEV).windowExpiresAt, null, "must not fabricate window expiry while offline");
   v.send({ type: "get_sessions", id: "g2", deviceId: DEV });
   const stillListed = await v.type("session_list", (f) => f.id === "g2");
   assert.equal(stillListed.deviceId, DEV);
@@ -589,7 +589,7 @@ test("device_register：登记、顶替、断开只改内存；未连接仍能 g
   assert.equal(text.includes('"online"'), false);
 });
 
-test("session_manifest 写入清单；无关连接的帧丢弃；get_sessions 带 online / 截断 / no_device", async (t) => {
+test("session_manifest writes roster; unrelated frames dropped; get_sessions includes online / truncation / no_device", async (t) => {
   const relay = await boot({ maxSessionsListed: 1 });
   t.after(() => relay.close());
   const v = await authedViewer(relay);
@@ -638,13 +638,13 @@ test("session_manifest 写入清单；无关连接的帧丢弃；get_sessions �
   v.send({ type: "get_sessions", id: "g0" });
   const missing = await v.type("error", (f) => f.id === "g0");
   assert.equal(missing.code, "no_device");
-  assert.match(missing.message, /从未连接/);
+  assert.match(missing.message, /never connected/);
   v.send({ type: "get_sessions", id: "g9", deviceId: "never" });
   const never = await v.type("error", (f) => f.id === "g9");
   assert.equal(never.code, "no_device");
 });
 
-test("fork 谱系端到端（第 3 轮审查 C-1）：manifest 的 parentSession 经落盘与 viewer session_list 两跳不丢", async (t) => {
+test("fork lineage end-to-end (review round 3 C-1): parentSession survives disk and viewer session_list", async (t) => {
   const relay = await boot();
   t.after(() => relay.close());
   const v = await authedViewer(relay);
@@ -660,7 +660,7 @@ test("fork 谱系端到端（第 3 轮审查 C-1）：manifest 的 parentSession
   });
   await ext.type("room_registered");
 
-  // 扩展帧（session_manifest）→ relay 落盘（AccountIndex）→ viewer get_sessions → session_list，全链一例到底
+  // Extension session_manifest -> relay AccountIndex disk -> viewer get_sessions -> session_list
   ext.send({
     type: "session_manifest",
     accountId: "admin",
@@ -668,21 +668,21 @@ test("fork 谱系端到端（第 3 轮审查 C-1）：manifest 的 parentSession
     full: true,
     updatedAt: 100,
     sessions: [
-      { id: "sess-parent", path: "/s/parent.jsonl", name: "父", cwd: "/work", messageCount: 3, sizeBytes: 30, updatedAt: 30, active: false },
-      { id: "sess-kid", path: "/s/kid.jsonl", name: "子", cwd: "/work", parentSession: "/s/parent.jsonl", messageCount: 1, sizeBytes: 10, updatedAt: 20, active: false },
-      { id: "sess-solo", path: "/s/solo.jsonl", name: "独", cwd: "/work", messageCount: 1, sizeBytes: 5, updatedAt: 10, active: false },
+      { id: "sess-parent", path: "/s/parent.jsonl", name: "Parent", cwd: "/work", messageCount: 3, sizeBytes: 30, updatedAt: 30, active: false },
+      { id: "sess-kid", path: "/s/kid.jsonl", name: "Child", cwd: "/work", parentSession: "/s/parent.jsonl", messageCount: 1, sizeBytes: 10, updatedAt: 20, active: false },
+      { id: "sess-solo", path: "/s/solo.jsonl", name: "Solo", cwd: "/work", messageCount: 1, sizeBytes: 5, updatedAt: 10, active: false },
     ],
   });
   await new Promise((r) => setTimeout(r, 30));
   v.send({ type: "get_sessions", id: "g1", deviceId: DEV });
   const page = await v.type("session_list", (f) => f.id === "g1");
   const byId = Object.fromEntries(page.sessions.map((s) => [s.id, s]));
-  assert.equal(byId["sess-kid"].parentSession, "/s/parent.jsonl", "fork 行父指针经落盘 + viewer 映射两跳不丢（C-1 漏的是 viewer 这一跳）");
-  assert.equal(byId["sess-parent"].parentSession, null, "父会话本身无父指针，帧上为 null");
-  assert.equal(byId["sess-solo"].parentSession, null, "非 fork 行帧上为 null（字段必须在，UI 靠它区分无父与未知）");
+  assert.equal(byId["sess-kid"].parentSession, "/s/parent.jsonl", "parent pointer must survive persistence and viewer mapping");
+  assert.equal(byId["sess-parent"].parentSession, null, "parent session has null parentSession");
+  assert.equal(byId["sess-solo"].parentSession, null, "non-fork row sends explicit null so UI distinguishes none vs unknown");
 });
 
-test("A-1 门控·设备窗口：窗口连接不声明 cap，广播清单剥 lastTurnEnd；声明端同刻拿到摘要", async (t) => {
+test("A-1 gating: device window without cap strips lastTurnEnd; declared viewer receives summary", async (t) => {
   const relay = await boot();
   t.after(() => relay.close());
   const win = await authedLocal(relay);
@@ -702,7 +702,7 @@ test("A-1 门控·设备窗口：窗口连接不声明 cap，广播清单剥 las
   ev({ type: "agent_settled" });
   await new Promise((r) => setTimeout(r, 30));
 
-  // 声明端此刻 auth 快照里摘要是 done——证明摘要确实存在，窗口拿到的是剥离版而非"本来就没有"
+  // Declared viewer sees done in auth snapshot, proving the field exists and was stripped for windows
   const v = client(relay.viewerPort);
   t.after(() => v.close());
   await v.opened;
@@ -711,19 +711,19 @@ test("A-1 门控·设备窗口：窗口连接不声明 cap，广播清单剥 las
   assert.equal(auth.ok, true);
   assert.equal((auth.rooms || []).find((r) => r.id === ROOM).lastTurnEnd.kind, "done");
 
-  // 改名触发 broadcastRoomList：窗口经 deviceConns 通道收到清单，条目不得带 lastTurnEnd
+  // Rename triggers broadcastRoomList: deviceConns window must not receive lastTurnEnd
   const before = win.frames.filter((f) => f.type === "room_list").length;
   ext.send({ type: "room_label", room: ROOM, label: "A2" });
   await new Promise((r) => setTimeout(r, 250));
   const lists = win.frames.filter((f) => f.type === "room_list");
-  assert.ok(lists.length > before, "窗口收到广播清单");
+  assert.ok(lists.length > before, "window receives broadcast roster");
   const entry = (lists[lists.length - 1].rooms || []).find((r) => r.id === ROOM);
-  assert.ok(entry, "窗口清单含本机房间");
-  assert.ok(!("lastTurnEnd" in entry), "设备窗口（未声明 cap）的清单条目剥摘要字段");
-  assert.equal(entry.online, true, "只剥新面：在线状态照常");
+  assert.ok(entry, "window roster includes local room");
+  assert.ok(!("lastTurnEnd" in entry), "device window without cap strips lastTurnEnd");
+  assert.equal(entry.online, true, "online field remains intact");
 });
 
-test("command 按 deviceId 寻址：离线、无活动会话、白名单、转发到活动房间", async (t) => {
+test("command addressed by deviceId: offline, no active session, allowlist, forward to active room", async (t) => {
   const relay = await boot();
   t.after(() => relay.close());
   const v = await authedViewer(relay);
@@ -754,7 +754,7 @@ test("command 按 deviceId 寻址：离线、无活动会话、白名单、转�
   v.send({ type: "command", id: "c2", deviceId: DEV, command: "prompt", args: { message: "hi" } });
   const denied = await v.type("ack", (f) => f.id === "c2");
   assert.equal(denied.ok, false);
-  assert.equal(denied.error, "该命令必须指定房间");
+  assert.equal(denied.error, "This command requires a room");
   assert.equal(denied.code, "bad_args");
   assert.equal(ext.frames.some((f) => f.type === "command"), false);
 
@@ -778,10 +778,10 @@ test("command 按 deviceId 寻址：离线、无活动会话、白名单、转�
   const off = await v.type("ack", (f) => f.id === "c4");
   assert.equal(off.ok, false);
   assert.equal(off.code, "device_offline");
-  assert.match(off.error, /attach 窗口/);
+  assert.match(off.error, /attach window/);
 });
 
-test("harness_start：预判、校验、串行、超时、spawn_failed，并转给窗口连接", async (t) => {
+test("harness_start: precheck, validation, serialization, timeout, spawn_failed, and forwarding to window", async (t) => {
   const relay = await boot({ harnessStartTimeoutMs: 120 });
   t.after(() => relay.close());
   const v = await authedViewer(relay);
@@ -811,7 +811,7 @@ test("harness_start：预判、校验、串行、超时、spawn_failed，并转�
   v.send({ type: "command", id: "h0", deviceId: DEV, command: "harness_start", args: {} });
   const badArgs = await v.type("ack", (f) => f.id === "h0");
   assert.equal(badArgs.ok, false);
-  assert.match(badArgs.error, /二选一/);
+  assert.match(badArgs.error, /either cwd or sessionId/);
   assert.equal(badArgs.code, "bad_args");
 
   v.send({ type: "command", id: "h1", deviceId: DEV, command: "harness_start", args: { cwd: "D:\\work", sessionId: ROOM } });
@@ -831,9 +831,9 @@ test("harness_start：预判、校验、串行、超时、spawn_failed，并转�
   assert.equal(running.ok, true);
   assert.equal(running.data.status, "already_running");
   assert.equal(running.data.roomId, ROOM);
-  assert.equal(win.frames.some((f) => f.type === "command"), false, "已有在线房间时不转给本机");
+  assert.equal(win.frames.some((f) => f.type === "command"), false, "does not forward to host when room is already online");
 
-  // 关掉活动房间后再测真正的转发。already_running 看的是 cwd 精确匹配，子目录不会命中。
+  // Close active room before testing actual forwarding; already_running checks exact cwd match
   ext.send({ type: "room_closed", room: ROOM });
   await v.type("room_list", (f) => (f.rooms || []).every((r) => r.id !== ROOM || r.online === false));
 
@@ -852,15 +852,15 @@ test("harness_start：预判、校验、串行、超时、spawn_failed，并转�
   v.send({ type: "command", id: "h6", deviceId: DEV, command: "harness_start", args: { sessionId: "sess-b" } });
   const busy = await v.type("ack", (f) => f.id === "h6");
   assert.equal(busy.ok, false);
-  assert.match(busy.error, /正在启动/);
+  assert.match(busy.error, /Another session is starting/);
   assert.equal(busy.code, "harness_busy");
   assert.equal(busy.retryable, true);
 
-  win.send({ type: "command_result", id: forwarded.id, ok: false, code: "spawn_failed", error: "端口被占" });
+  win.send({ type: "command_result", id: forwarded.id, ok: false, code: "spawn_failed", error: "Port in use" });
   const failed = await v.type("ack", (f) => f.id === "h5");
   assert.equal(failed.ok, false);
   assert.equal(failed.code, "spawn_failed");
-  assert.match(failed.error, /端口被占/);
+  assert.match(failed.error, /Port in use/);
 
   v.send({ type: "command", id: "h7", deviceId: DEV, command: "harness_start", args: { sessionId: "sess-b" } });
   const again = await win.type("command", (f) => f.command === "harness_start" && f.args && f.args.sessionId === "sess-b");
@@ -873,7 +873,7 @@ test("harness_start：预判、校验、串行、超时、spawn_failed，并转�
   await win.type("command", (f) => f.args && f.args.cwd === "D:\\work\\fresh");
   const timed = await v.type("ack", (f) => f.id === "h8");
   assert.equal(timed.ok, false);
-  assert.match(timed.error, /超时/);
+  assert.match(timed.error, /timed out/);
   assert.equal(timed.code, "timeout");
   assert.equal(timed.retryable, true);
   assert.equal(relay.devices.get(DEV).startInFlight, false);
@@ -882,7 +882,7 @@ test("harness_start：预判、校验、串行、超时、spawn_failed，并转�
   await win.type("command", (f) => f.args && f.args.cwd === "D:\\work\\next");
 });
 
-test("harness_start 默认超时 10s（command_accepted.timeoutMs）", async (t) => {
+test("harness_start default timeout is 10s (command_accepted.timeoutMs)", async (t) => {
   const relay = await boot();
   t.after(() => relay.close());
   const v = await authedViewer(relay);
@@ -895,7 +895,7 @@ test("harness_start 默认超时 10s（command_accepted.timeoutMs）", async (t)
   assert.equal(accepted.timeoutMs, 10000);
 });
 
-test("不落盘时在线房间向本机要快照；超时给 snapshotPending；快照后到则替换", async (t) => {
+test("without persistence, online room requests snapshot; timeout emits snapshotPending; late snapshot replaces", async (t) => {
   const relay = await boot({ resendSnapshotWaitMs: 80, persistTranscripts: false });
   t.after(() => relay.close());
   const ext = await authedLocal(relay);
@@ -935,7 +935,7 @@ test("不落盘时在线房间向本机要快照；超时给 snapshotPending；�
   assert.equal(v2.frames.some((f) => f.type === "snapshot" && f.snapshotPending), false);
 });
 
-test("默认不把对话正文写入 data/rooms，活动会话的事件仍转发给观众", async (t) => {
+test("does not write transcript bodies to data/rooms by default while forwarding live events to viewer", async (t) => {
   const relay = await boot();
   t.after(() => relay.close());
   const ext = await authedLocal(relay);
@@ -954,7 +954,7 @@ test("默认不把对话正文写入 data/rooms，活动会话的事件仍转发
   assert.deepEqual(jsonl, []);
 });
 
-test("设备窗口收到的 room_list 只含本设备的设备项和房间，不含别的设备/账号", async (t) => {
+test("device window room_list contains only its own device and rooms, excluding other devices/accounts", async (t) => {
   const relay = await boot();
   t.after(() => relay.close());
   const v = await authedViewer(relay);
@@ -973,19 +973,19 @@ test("设备窗口收到的 room_list 只含本设备的设备项和房间，不
   await extA.type("room_registered");
   extB.send({ type: "room_register", room: { id: "room-b", label: "b", cwd: "E:\\secret", deviceId: "dev-b" } });
   await extB.type("room_registered");
-  // viewer 仍能看到全部
+  // viewer still sees all rooms
   await v.type("room_list", (f) => (f.rooms || []).some((r) => r.id === "room-a") && (f.rooms || []).some((r) => r.id === "room-b"));
   const a = await mine.type("room_list", (f) => (f.rooms || []).some((r) => r.id === "room-a"));
-  assert.deepEqual(a.rooms.map((r) => r.id), ["room-a"], "只发本设备的房间");
-  assert.deepEqual(a.devices.map((d) => d.id), ["dev-a"], "只发本设备的设备项");
+  assert.deepEqual(a.rooms.map((r) => r.id), ["room-a"], "send only this device's rooms");
+  assert.deepEqual(a.devices.map((d) => d.id), ["dev-a"], "send only this device's roster entry");
   const b = await other.type("room_list", (f) => (f.rooms || []).some((r) => r.id === "room-b"));
   assert.deepEqual(b.rooms.map((r) => r.id), ["room-b"]);
   for (const f of mine.frames.filter((x) => x.type === "room_list")) {
-    assert.equal(JSON.stringify(f).includes("E:\\\\secret"), false, "别的设备的 cwd 不能发给本设备窗口");
+    assert.equal(JSON.stringify(f).includes("E:\\\\secret"), false, "other device cwd must not leak to this window");
   }
 });
 
-test("账号由服务端绑定：新设备首次登记、房间、清单都不采信上报的 accountId", async (t) => {
+test("account is server-bound: new device registration, rooms, and manifests ignore reported accountId", async (t) => {
   const dataDir = tmpDir();
   const relay = await boot({ dataDir });
   t.after(() => relay.close());
@@ -997,26 +997,26 @@ test("账号由服务端绑定：新设备首次登记、房间、清单都不�
   t.after(() => ext.close());
   registerDevice(win, { id: "dev-new", accountId: "evil" });
   const listed = await v.type("room_list", (f) => (f.devices || []).some((d) => d.id === "dev-new" && d.online));
-  assert.equal(listed.devices.find((d) => d.id === "dev-new").accountId, "admin", "首次登记也不能按上报的账号落");
+  assert.equal(listed.devices.find((d) => d.id === "dev-new").accountId, "admin", "initial registration must not trust reported account");
   ext.send({ type: "room_register", room: { id: "room-x", label: "x", cwd: "D:\\work", accountId: "evil", deviceId: "dev-new" } });
   await ext.type("room_registered");
   const withRoom = await v.type("room_list", (f) => (f.rooms || []).some((r) => r.id === "room-x"));
-  assert.equal(withRoom.rooms.find((r) => r.id === "room-x").accountId, "admin", "房间账号按设备绑定");
+  assert.equal(withRoom.rooms.find((r) => r.id === "room-x").accountId, "admin", "room account binds to device");
   win.send({ type: "session_manifest", accountId: "evil", deviceId: "dev-new", full: true, updatedAt: 100, sessions: [{ id: "s1", name: "A", cwd: "D:\\work", updatedAt: 10 }] });
   await new Promise((r) => setTimeout(r, 50));
   const idx = new AccountIndex(path.join(dataDir, "accounts"));
-  assert.ok(idx.getDeviceRow("admin", "dev-new"), "设备写进服务端绑定的账号");
-  assert.equal(idx.getDeviceRow("evil", "dev-new"), null, "上报的账号里不能出现这台设备");
-  assert.ok(idx.getSession("admin", "dev-new", "s1"), "清单写进绑定的账号");
-  assert.equal(fs.existsSync(path.join(dataDir, "accounts", safeKey("evil"))), false, "不能因为上报就建出别的账号目录");
+  assert.ok(idx.getDeviceRow("admin", "dev-new"), "device written under server-bound account");
+  assert.equal(idx.getDeviceRow("evil", "dev-new"), null, "reported account must not contain this device");
+  assert.ok(idx.getSession("admin", "dev-new", "s1"), "manifest written under bound account");
+  assert.equal(fs.existsSync(path.join(dataDir, "accounts", safeKey("evil"))), false, "must not create account dir from client report");
 });
 
-test("账号绑定：relay 可配置账号（cfg.accountId）；已登记设备沿用原账号（兼容）", async (t) => {
+test("account binding: relay supports configurable cfg.accountId; existing devices keep their original account", async (t) => {
   const dataDir = tmpDir();
-  // 旧版 relay 已把 dev-old 登记在 bob 名下
+  // Legacy relay already registered dev-old under bob
   const seed = new AccountIndex(path.join(dataDir, "accounts"));
   seed.touchAccount("bob", 1);
-  seed.upsertDevice("bob", { id: "dev-old", name: "旧机", platform: "windows", projects: [], lastAttachAt: 1, updatedAt: 1 });
+  seed.upsertDevice("bob", { id: "dev-old", name: "Old machine", platform: "windows", projects: [], lastAttachAt: 1, updatedAt: 1 });
   const relay = await boot({ dataDir, accountId: "alice" });
   t.after(() => relay.close());
   const v = await authedViewer(relay);
@@ -1028,20 +1028,20 @@ test("账号绑定：relay 可配置账号（cfg.accountId）；已登记设备�
   registerDevice(oldWin, { id: "dev-old", accountId: "admin" });
   registerDevice(newWin, { id: "dev-a", accountId: "admin" });
   const listed = await v.type("room_list", (f) => (f.devices || []).some((d) => d.id === "dev-a" && d.online));
-  assert.equal(listed.devices.find((d) => d.id === "dev-a").accountId, "alice", "新设备落到 relay 配置的账号");
+  assert.equal(listed.devices.find((d) => d.id === "dev-a").accountId, "alice", "new device binds to configured relay account");
   await new Promise((r) => setTimeout(r, 30));
   const idx = new AccountIndex(path.join(dataDir, "accounts"));
-  assert.ok(idx.getDeviceRow("bob", "dev-old"), "已登记设备沿用原账号");
+  assert.ok(idx.getDeviceRow("bob", "dev-old"), "existing device retains original account");
   assert.equal(idx.getDeviceRow("admin", "dev-old"), null);
   assert.ok(idx.getDeviceRow("alice", "dev-a"));
-  // viewer 不带 accountId 查清单：默认按 relay 配置的账号
+  // viewer omitting accountId queries manifest under configured relay account
   v.send({ type: "get_sessions", id: "g-a", deviceId: "dev-a" });
   const page = await v.type("session_list", (f) => f.id === "g-a");
   assert.equal(page.deviceId, "dev-a");
   assert.ok(Array.isArray(page.sessions));
 });
 
-test("loadConfig：accountId 缺省 admin，PI_REMOTE_RELAY_ACCOUNT 可覆盖", () => {
+test("loadConfig: accountId defaults to admin, overridable by PI_REMOTE_RELAY_ACCOUNT", () => {
   const prev = process.env.PI_REMOTE_RELAY_ACCOUNT;
   try {
     delete process.env.PI_REMOTE_RELAY_ACCOUNT;
@@ -1054,8 +1054,8 @@ test("loadConfig：accountId 缺省 admin，PI_REMOTE_RELAY_ACCOUNT 可覆盖", 
   }
 });
 
-test("多平台：平台名归一，路径大小写按设备平台比，白名单有上限", () => {
-  assert.equal(normalizePlatform("darwin"), "macos", "旧扩展在 macOS 上报 Node 的 darwin");
+test("multi-platform: normalizes platform names, applies platform path casing, caps allowlist", () => {
+  assert.equal(normalizePlatform("darwin"), "macos", "legacy extension reports Node darwin on macOS");
   assert.equal(normalizePlatform(" MacOS "), "macos");
   assert.equal(normalizePlatform("win32"), "windows");
   assert.equal(normalizePlatform("linux"), "linux");
@@ -1064,11 +1064,11 @@ test("多平台：平台名归一，路径大小写按设备平台比，白名�
   assert.equal(normalizePlatform(42), "");
 
   assert.equal(cwdAllowed(["D:\\Work"], "d:/work/", "windows"), true);
-  assert.equal(cwdAllowed(["/Users/user/App"], "/users/user/app", "macos"), true, "APFS 默认不分大小写");
-  assert.equal(cwdAllowed(["/srv/App"], "/srv/app", "linux"), false, "Linux 区分大小写");
+  assert.equal(cwdAllowed(["/Users/user/App"], "/users/user/app", "macos"), true, "APFS is case-insensitive by default");
+  assert.equal(cwdAllowed(["/srv/App"], "/srv/app", "linux"), false, "Linux is case-sensitive");
   assert.equal(cwdAllowed(["/srv/App"], "/srv/App/", "linux"), true);
-  assert.equal(cwdAllowed(["/srv/a\\b"], "/srv/a/b", "linux"), false, "POSIX 上反斜杠是普通字符");
-  assert.equal(cwdAllowed(["D:\\Work"], "d:/work", ""), true, "平台未知（老设备）沿用旧规则");
+  assert.equal(cwdAllowed(["/srv/a\\b"], "/srv/a/b", "linux"), false, "backslash is literal on POSIX");
+  assert.equal(cwdAllowed(["D:\\Work"], "d:/work", ""), true, "unknown platform keeps legacy rule");
   assert.equal(normPath("/srv/X//", "linux"), "/srv/X");
 
   const many = Array.from({ length: 100 }, (_, i) => `/p/${i}`);
@@ -1077,7 +1077,7 @@ test("多平台：平台名归一，路径大小写按设备平台比，白名�
   assert.deepEqual(cleanProjects("not-a-list"), []);
 });
 
-test("Windows、Mac、Linux 三台设备同时在线：名册平台统一，harness_start 按各自平台判白名单与已在运行", async (t) => {
+test("Windows, Mac, and Linux online together: normalized platforms, per-platform harness_start allowlist and already_running", async (t) => {
   const relay = await boot();
   t.after(() => relay.close());
   const v = await authedViewer(relay);
@@ -1096,9 +1096,9 @@ test("Windows、Mac、Linux 三台设备同时在线：名册平台统一，harn
   const listed = await v.type("room_list", (f) => (f.devices || []).filter((d) => d.online).length === 3);
   const byId = Object.fromEntries(listed.devices.map((d) => [d.id, d]));
   assert.equal(byId["dev-win"].platform, "windows");
-  assert.equal(byId["dev-mac"].platform, "macos", "darwin 归一成 macos");
+  assert.equal(byId["dev-mac"].platform, "macos", "darwin normalizes to macos");
   assert.equal(byId["dev-linux"].platform, "linux");
-  assert.equal(byId["dev-mac"].name.length, 64, "设备名截到 64 字符");
+  assert.equal(byId["dev-mac"].name.length, 64, "device name truncates to 64 chars");
 
   const ext = await authedLocal(relay);
   t.after(() => ext.close());
@@ -1109,32 +1109,32 @@ test("Windows、Mac、Linux 三台设备同时在线：名册平台统一，harn
   v.send({ type: "command", id: "m1", deviceId: "dev-mac", command: "harness_start", args: { cwd: "/users/user/cli/pi-remote" } });
   const macRunning = await v.type("ack", (f) => f.id === "m1");
   assert.equal(macRunning.ok, true);
-  assert.equal(macRunning.data.status, "already_running", "macOS 上大小写不同也是同一个目录");
+  assert.equal(macRunning.data.status, "already_running", "case-insensitive match on macOS");
   assert.equal(macRunning.data.roomId, "mac-room");
 
   v.send({ type: "command", id: "l1", deviceId: "dev-linux", command: "harness_start", args: { cwd: "/srv/APP" } });
   const linuxNo = await v.type("ack", (f) => f.id === "l1");
-  assert.equal(linuxNo.code, "cwd_not_allowed", "Linux 白名单区分大小写");
+  assert.equal(linuxNo.code, "cwd_not_allowed", "Linux allowlist is case-sensitive");
 
   v.send({ type: "command", id: "l2", deviceId: "dev-linux", command: "harness_start", args: { cwd: "/srv/app" } });
   const fwd = await wins[2].type("command", (f) => f.command === "harness_start");
-  assert.equal(fwd.args.cwd, "/srv/app", "转给 Linux 设备自己的窗口");
+  assert.equal(fwd.args.cwd, "/srv/app", "forwarded to Linux device window");
   assert.equal(wins[0].frames.some((f) => f.type === "command"), false);
   assert.equal(wins[1].frames.some((f) => f.type === "command"), false);
 });
 
 
-test("设备名册 firstSeenAt：首次 upsert 写入、后续 attach 保留，重启后仍持久", () => {
+test("device roster firstSeenAt: set on first upsert, preserved across later attach and restart", () => {
   const dir = path.join(tmpDir(), "accounts");
   const idx = new AccountIndex(dir);
   idx.upsertDevice("admin", { id: "d1", name: "A", platform: "linux", pairedAt: 100, updatedAt: 100 }, 100);
-  assert.equal(idx.getDeviceRow("admin", "d1").firstSeenAt, 100, "首次登记即写入");
+  assert.equal(idx.getDeviceRow("admin", "d1").firstSeenAt, 100, "set on first registration");
   idx.upsertDevice("admin", { id: "d1", name: "A2", platform: "linux", lastAttachAt: 900, pairedAt: 400, updatedAt: 900 }, 900);
-  assert.equal(idx.getDeviceRow("admin", "d1").firstSeenAt, 100, "后续 attach 不能重写首次连接时间");
-  assert.equal(new AccountIndex(dir).getDeviceRow("admin", "d1").firstSeenAt, 100, "首次连接时间要持久到名册文件");
+  assert.equal(idx.getDeviceRow("admin", "d1").firstSeenAt, 100, "later attach must not overwrite firstSeenAt");
+  assert.equal(new AccountIndex(dir).getDeviceRow("admin", "d1").firstSeenAt, 100, "firstSeenAt persists in roster file");
 });
 
-test("设备名册 firstSeenAt：老行升级时按 pairedAt || lastAttachAt 回退，不写 now", () => {
+test("device roster firstSeenAt: legacy row upgrade falls back to pairedAt || lastAttachAt, never now", () => {
   const dir = path.join(tmpDir(), "accounts");
   const accountDir = path.join(dir, safeKey("admin"));
   fs.mkdirSync(accountDir, { recursive: true });
@@ -1148,12 +1148,12 @@ test("设备名册 firstSeenAt：老行升级时按 pairedAt || lastAttachAt 回
   );
   const idx = new AccountIndex(dir);
   idx.upsertDevice("admin", { id: "old-paired", name: "Old", platform: "linux", lastAttachAt: 900, updatedAt: 900 }, 900);
-  assert.equal(idx.getDeviceRow("admin", "old-paired").firstSeenAt, 50, "老行沿用配对时间");
+  assert.equal(idx.getDeviceRow("admin", "old-paired").firstSeenAt, 50, "legacy row uses pairedAt");
   idx.upsertDevice("admin", { id: "old-attach", name: "Legacy", platform: "linux", lastAttachAt: 900, updatedAt: 900 }, 900);
-  assert.equal(idx.getDeviceRow("admin", "old-attach").firstSeenAt, 70, "pairedAt 为 0 / 缺失时继续回退 lastAttachAt");
+  assert.equal(idx.getDeviceRow("admin", "old-attach").firstSeenAt, 70, "falls back to lastAttachAt when pairedAt is 0/missing");
 });
 
-test("buildDeviceList：下发 firstSeenAt，老数据回退 pairedAt || lastAttachAt，不伪造时间", () => {
+test("buildDeviceList: emits firstSeenAt, falls back to pairedAt || lastAttachAt without fabricating now", () => {
   const rows = [
     { id: "new", name: "New", platform: "linux", projects: [], firstSeenAt: 10, pairedAt: 50, lastAttachAt: 80 },
     { id: "legacy-paired", name: "Legacy Paired", platform: "linux", projects: [], pairedAt: 50, lastAttachAt: 80 },
@@ -1163,18 +1163,18 @@ test("buildDeviceList：下发 firstSeenAt，老数据回退 pairedAt || lastAtt
   const index = { listDevices: () => rows, hasDeviceToken: () => false };
   const list = buildDeviceList(index, new Map(), { map: new Map() }, "admin");
   const byId = Object.fromEntries(list.map((device) => [device.id, device]));
-  assert.equal(byId.new.firstSeenAt, 10, "新行优先用持久 firstSeenAt");
-  assert.equal(byId["legacy-paired"].firstSeenAt, 50, "老行先回退 pairedAt");
-  assert.equal(byId["legacy-attach"].firstSeenAt, 80, "没有 pairedAt 再回退 lastAttachAt");
-  assert.equal(byId.unknown.firstSeenAt, 0, "都没有就是未知，不能拿 now 伪造");
+  assert.equal(byId.new.firstSeenAt, 10, "new row prefers persisted firstSeenAt");
+  assert.equal(byId["legacy-paired"].firstSeenAt, 50, "legacy row falls back to pairedAt first");
+  assert.equal(byId["legacy-attach"].firstSeenAt, 80, "then falls back to lastAttachAt");
+  assert.equal(byId.unknown.firstSeenAt, 0, "stays 0 when unknown instead of fabricating now");
 
   const mem = new Map([["mem-only", { accountId: "admin", name: "Mem", platform: "linux", online: true, projects: [], lastAttachAt: 70 }]]);
   const memList = buildDeviceList({ listDevices: () => [], hasDeviceToken: () => false }, mem, { map: new Map() }, "admin");
   assert.equal(memList[0].id, "mem-only");
-  assert.equal(memList[0].firstSeenAt, 70, "只在内存里的设备也用真实 lastAttachAt 回退");
+  assert.equal(memList[0].firstSeenAt, 70, "memory-only device falls back to real lastAttachAt");
 });
 
-test("buildDeviceList：latencyMs 只在线且有样本时下发整数，离线/无样本给 null，不伪造", () => {
+test("buildDeviceList: latencyMs is rounded integer only when online with sample, otherwise null", () => {
   const conn = (state) => ({ _state: state });
   const rows = [
     { id: "sampled", name: "Sampled", platform: "linux", projects: [] },
@@ -1183,10 +1183,10 @@ test("buildDeviceList：latencyMs 只在线且有样本时下发整数，离线/
     { id: "no-state", name: "No State", platform: "linux", projects: [] },
   ];
   const devices = new Map([
-    // 平滑后的浮点值：下发一律取整（设计稿「延迟 38ms」是整数毫秒）
+    // Smoothed float rounded to integer ms (design shows "Latency 38ms")
     ["sampled", { accountId: "admin", online: true, conn: conn({ latencyMs: 38.4 }) }],
     ["no-sample", { accountId: "admin", online: true, conn: conn({ latencyMs: null }) }],
-    // 离线设备哪怕连接对象上还有上一轮的样本，也不能下发
+    // Offline devices must not expose stale latency samples from prior connections
     ["offline", { accountId: "admin", online: false, conn: conn({ latencyMs: 12 }) }],
     ["no-state", { accountId: "admin", online: true, conn: {} }],
   ]);
@@ -1194,34 +1194,34 @@ test("buildDeviceList：latencyMs 只在线且有样本时下发整数，离线/
   const list = buildDeviceList(index, devices, { map: new Map() }, "admin");
   const byId = Object.fromEntries(list.map((device) => [device.id, device]));
 
-  assert.equal(byId.sampled.latencyMs, 38, "在线且有样本：整数毫秒");
-  assert.equal(byId["no-sample"].latencyMs, null, "刚连上还没 pong 过：null，不写 0");
-  assert.equal(byId.offline.latencyMs, null, "离线不下发延迟");
-  assert.equal(byId["no-state"].latencyMs, null, "连接还没 attachCommon 时没有样本");
-  // 其它字段语义不变：延迟只是加了一个字段
+  assert.equal(byId.sampled.latencyMs, 38, "online with sample: integer ms");
+  assert.equal(byId["no-sample"].latencyMs, null, "no pong yet: null, not 0");
+  assert.equal(byId.offline.latencyMs, null, "offline exposes null latency");
+  assert.equal(byId["no-state"].latencyMs, null, "no sample before attachCommon");
+  // Other fields unchanged
   assert.equal(byId.sampled.online, true);
   assert.equal(byId.offline.online, false);
   assert.equal(byId.sampled.name, "Sampled");
 });
 
-test("buildDeviceList：latencyMs 在内存名册分支同样下发；0ms（本机回环）是有效样本", () => {
+test("buildDeviceList: latencyMs works in memory-only branch; 0ms loopback is a valid sample", () => {
   const mem = new Map([
     ["mem-online", { accountId: "admin", name: "Mem", platform: "linux", online: true, conn: { _state: { latencyMs: 0 } } }],
     ["mem-offline", { accountId: "admin", name: "Mem2", platform: "linux", online: false, conn: null }],
   ]);
   const list = buildDeviceList({ listDevices: () => [], hasDeviceToken: () => false }, mem, { map: new Map() }, "admin");
   const byId = Object.fromEntries(list.map((device) => [device.id, device]));
-  assert.equal(byId["mem-online"].latencyMs, 0, "0ms 也是真实样本，不能当成「没有」");
+  assert.equal(byId["mem-online"].latencyMs, 0, "0ms is a real sample, not missing");
   assert.equal(byId["mem-offline"].latencyMs, null);
 
-  // 未登记设备的条目仍固定为 {id, online}：不给它编延迟
+  // Unregistered device entry stays fixed as {id, online} with no fabricated latency
   const rooms = { map: new Map([["room-x", { id: "room-x", online: true, deviceId: null }]]) };
   const withUnreg = buildDeviceList({ listDevices: () => [], hasDeviceToken: () => false }, new Map(), rooms, "admin");
-  const unreg = withUnreg.find((device) => device.id === "未登记设备");
-  assert.deepEqual(unreg, { id: "未登记设备", online: true }, "契约 §4.2 的固定形状不能被新字段撑开");
+  const unreg = withUnreg.find((device) => device.id === "Unregistered device");
+  assert.deepEqual(unreg, { id: "Unregistered device", online: true }, "contract section 4.2 fixed shape must not grow extra fields");
 });
 
-test("buildDeviceList：bridgeOnline 只认挂着活桥的房间；窗口在线但无桥为 false（A3-F1）", () => {
+test("buildDeviceList: bridgeOnline counts only rooms with live bridge; window-only is false (A3-F1)", () => {
   const rows = [
     { id: "bridged", name: "Bridged", platform: "linux", projects: [] },
     { id: "window-only", name: "Window Only", platform: "linux", projects: [] },
@@ -1242,9 +1242,9 @@ test("buildDeviceList：bridgeOnline 只认挂着活桥的房间；窗口在线�
   const list = buildDeviceList(index, devices, rooms, "admin");
   const byId = Object.fromEntries(list.map((device) => [device.id, device]));
   assert.equal(byId.bridged.bridgeOnline, true);
-  assert.equal(byId["window-only"].bridgeOnline, false, "窗口在线但没有任何桥：降级态");
-  assert.equal(byId["stale-room"].bridgeOnline, false, "房间在但桥已断：仍算无桥");
-  assert.equal(byId.bridged.online, true, "online 的语义不变（attach 窗口连接）");
+  assert.equal(byId["window-only"].bridgeOnline, false, "window online without any bridge: degraded state");
+  assert.equal(byId["stale-room"].bridgeOnline, false, "room exists but bridge disconnected: still no bridge");
+  assert.equal(byId.bridged.online, true, "online semantics unchanged (attach window)");
 
   // The memory-only roster branch reports it the same way.
   const mem = new Map([["mem-dev", { accountId: "admin", online: true }]]);
@@ -1253,62 +1253,62 @@ test("buildDeviceList：bridgeOnline 只认挂着活桥的房间；窗口在线�
   assert.equal(memList[0].bridgeOnline, true);
 });
 
-test("fork 谱系（R3-3）：清单行 parentSession 经 _sessionFrom 白名单落盘透传；增量帧缺字段沿用旧值", () => {
+test("fork lineage (R3-3): parentSession passes through _sessionFrom allowlist; omitted field preserves old value", () => {
   const idx = new AccountIndex(path.join(tmpDir(), "accounts"));
   const first = idx.applyManifest("admin", "dev-1", {
     full: true,
     updatedAt: 100,
     sessions: [
-      { id: "kid", path: "/s/kid.jsonl", name: "子", cwd: "/w", parentSession: "/s/parent.jsonl", updatedAt: 10, messageCount: 1 },
-      { id: "solo", path: "/s/solo.jsonl", name: "独", cwd: "/w", updatedAt: 9, messageCount: 1 },
+      { id: "kid", path: "/s/kid.jsonl", name: "Child", cwd: "/w", parentSession: "/s/parent.jsonl", updatedAt: 10, messageCount: 1 },
+      { id: "solo", path: "/s/solo.jsonl", name: "Solo", cwd: "/w", updatedAt: 9, messageCount: 1 },
     ],
   }, 1000);
   assert.equal(first.ok, true);
-  assert.equal(idx.getSession("admin", "dev-1", "kid").parentSession, "/s/parent.jsonl", "白名单不透传则 UI 永远拿不到父指针");
-  assert.equal(idx.getSession("admin", "dev-1", "solo").parentSession, null, "非 fork 会话为 null");
-  // 增量帧该行不带 parentSession → 沿用已存值，不被冲掉
+  assert.equal(idx.getSession("admin", "dev-1", "kid").parentSession, "/s/parent.jsonl", "allowlist must pass parent pointer to UI");
+  assert.equal(idx.getSession("admin", "dev-1", "solo").parentSession, null, "non-fork session is null");
+  // Incremental frame omits parentSession -> preserves existing value
   const second = idx.applyManifest("admin", "dev-1", {
     full: false,
     updatedAt: 200,
-    sessions: [{ id: "kid", path: "/s/kid.jsonl", name: "子改名", cwd: "/w", updatedAt: 20, messageCount: 2 }],
+    sessions: [{ id: "kid", path: "/s/kid.jsonl", name: "Child renamed", cwd: "/w", updatedAt: 20, messageCount: 2 }],
   }, 2000);
   assert.equal(second.ok, true);
   assert.equal(idx.getSession("admin", "dev-1", "kid").parentSession, "/s/parent.jsonl");
-  assert.equal(idx.getSession("admin", "dev-1", "kid").name, "子改名");
+  assert.equal(idx.getSession("admin", "dev-1", "kid").name, "Child renamed");
 });
 
-test("fork 谱系（第 3 轮审查 C-4）：显式 null 清掉已存父指针；空串归一为 null；缺省仍沿用", () => {
+test("fork lineage (review round 3 C-4): explicit null clears parentSession; empty string normalizes to null; omitted preserves", () => {
   const idx = new AccountIndex(path.join(tmpDir(), "accounts"));
   idx.applyManifest("admin", "dev-1", {
     full: true,
     updatedAt: 100,
-    sessions: [{ id: "kid", path: "/s/kid.jsonl", name: "子", cwd: "/w", parentSession: "/s/parent.jsonl", updatedAt: 10, messageCount: 1 }],
+    sessions: [{ id: "kid", path: "/s/kid.jsonl", name: "Child", cwd: "/w", parentSession: "/s/parent.jsonl", updatedAt: 10, messageCount: 1 }],
   }, 1000);
   assert.equal(idx.getSession("admin", "dev-1", "kid").parentSession, "/s/parent.jsonl");
-  // 显式 null = 父指针已不存在，必须盖掉旧值（旧写法 src.parentSession != null 把它与缺省混同，旧值永存）
+  // Explicit null clears old value instead of being conflated with omitted
   const cleared = idx.applyManifest("admin", "dev-1", {
     full: false,
     updatedAt: 200,
-    sessions: [{ id: "kid", path: "/s/kid.jsonl", name: "子", cwd: "/w", parentSession: null, updatedAt: 20, messageCount: 2 }],
+    sessions: [{ id: "kid", path: "/s/kid.jsonl", name: "Child", cwd: "/w", parentSession: null, updatedAt: 20, messageCount: 2 }],
   }, 2000);
   assert.equal(cleared.ok, true);
-  assert.equal(idx.getSession("admin", "dev-1", "kid").parentSession, null, "显式 null 清掉父指针");
-  // 重新带上字符串 = 新父指针；其后再给空串 = 归一为 null
+  assert.equal(idx.getSession("admin", "dev-1", "kid").parentSession, null, "explicit null clears parentSession");
+  // Setting string again updates it; empty string normalizes back to null
   idx.applyManifest("admin", "dev-1", {
     full: false,
     updatedAt: 300,
-    sessions: [{ id: "kid", path: "/s/kid.jsonl", name: "子", cwd: "/w", parentSession: "/s/other.jsonl", updatedAt: 30, messageCount: 3 }],
+    sessions: [{ id: "kid", path: "/s/kid.jsonl", name: "Child", cwd: "/w", parentSession: "/s/other.jsonl", updatedAt: 30, messageCount: 3 }],
   }, 3000);
   assert.equal(idx.getSession("admin", "dev-1", "kid").parentSession, "/s/other.jsonl");
   idx.applyManifest("admin", "dev-1", {
     full: false,
     updatedAt: 400,
-    sessions: [{ id: "kid", path: "/s/kid.jsonl", name: "子", cwd: "/w", parentSession: "", updatedAt: 40, messageCount: 4 }],
+    sessions: [{ id: "kid", path: "/s/kid.jsonl", name: "Child", cwd: "/w", parentSession: "", updatedAt: 40, messageCount: 4 }],
   }, 4000);
-  assert.equal(idx.getSession("admin", "dev-1", "kid").parentSession, null, "空串归一为 null");
+  assert.equal(idx.getSession("admin", "dev-1", "kid").parentSession, null, "empty string normalizes to null");
 });
 
-test("R4-2 正文搜索全链：viewer 设备命令 → relay 慢读路由 → 扩展回包透传，relay 不落盘正文", async (t) => {
+test("R4-2 body search end-to-end: viewer command -> relay slow-read route -> extension reply passthrough without persisting", async (t) => {
   const dataDir = tmpDir();
   const relay = await boot({ dataDir });
   t.after(() => relay.close());
@@ -1326,17 +1326,17 @@ test("R4-2 正文搜索全链：viewer 设备命令 → relay 慢读路由 → �
   await ext.type("room_registered");
   await v.type("room_list", (f) => (f.devices || []).some((d) => d.id === DEV && d.online === true));
 
-  // 设备离线/无活动会话的诚实态由既有路由保证；这里验有活动房间时的正链
-  const SNIPPET = "这块紫水晶的成色不错";
-  v.send({ type: "command", id: "bs1", deviceId: DEV, command: "search_session_bodies", args: { query: "紫水晶" } });
+  // Verify live-room path (offline / no-active-session states are covered by existing routing tests)
+  const SNIPPET = "This amethyst has great clarity";
+  v.send({ type: "command", id: "bs1", deviceId: DEV, command: "search_session_bodies", args: { query: "amethyst" } });
   const accepted = await v.type("command_accepted", (f) => f.id === "bs1");
-  assert.equal(accepted.timeoutMs, 30000, "慢读命令 30s 口径经 command_accepted 下发");
+  assert.equal(accepted.timeoutMs, 30000, "slow-read command emits 30s timeout via command_accepted");
   assert.equal(accepted.room, ROOM);
   const forwarded = await ext.type("command", (f) => f.command === "search_session_bodies");
-  assert.deepEqual(forwarded.args, { query: "紫水晶" }, "参数原样转发");
+  assert.deepEqual(forwarded.args, { query: "amethyst" }, "args forwarded verbatim");
   const page = {
-    query: "紫水晶",
-    results: [{ session: "/s/body.jsonl", id: "body-1", title: "宝石会话", cwd: "/work/b", mtime: 42, matchCount: 1, snippets: [{ text: SNIPPET, entryId: "a1" }] }],
+    query: "amethyst",
+    results: [{ session: "/s/body.jsonl", id: "body-1", title: "Gem session", cwd: "/work/b", mtime: 42, matchCount: 1, snippets: [{ text: SNIPPET, entryId: "a1" }] }],
     truncated: false,
     scannedFiles: 3,
     totalFiles: 3,
@@ -1344,9 +1344,9 @@ test("R4-2 正文搜索全链：viewer 设备命令 → relay 慢读路由 → �
   ext.send({ type: "command_result", room: ROOM, id: forwarded.id, ok: true, data: page });
   const ack = await v.type("ack", (f) => f.id === "bs1");
   assert.equal(ack.ok, true);
-  assert.deepEqual(ack.data, page, "片段回包原样透传，relay 不改写");
+  assert.deepEqual(ack.data, page, "snippet payload passes through unmodified");
 
-  // 红线：正文片段只透传——relay 数据目录里任何文件都不得出现片段文本
+  // Hard line: snippets are passthrough-only and must never appear in any file under relay dataDir
   await new Promise((r) => setTimeout(r, 60));
   const stack = [dataDir];
   let persisted = "";
@@ -1357,9 +1357,9 @@ test("R4-2 正文搜索全链：viewer 设备命令 → relay 慢读路由 → �
       if (ent.isDirectory()) stack.push(p);
       else {
         const text = fs.readFileSync(p, "utf8");
-        if (text.includes(SNIPPET) || text.includes("紫水晶")) persisted = p;
+        if (text.includes(SNIPPET) || text.includes("amethyst")) persisted = p;
       }
     }
   }
-  assert.equal(persisted, "", "relay 落盘文件不得含正文片段：" + persisted);
+  assert.equal(persisted, "", "relay persisted files must not contain search snippets: " + persisted);
 });

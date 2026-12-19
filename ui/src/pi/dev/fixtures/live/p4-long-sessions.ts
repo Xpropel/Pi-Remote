@@ -1,33 +1,33 @@
-/** P4 画廊 fixture：长会话列表（60 条，供 Round 4 长列表/滚动/性能类验收；Pi 语义 = 设备 + 目录 + 会话）。 */
+/** P4 gallery fixture: long session list (60 entries for Round 4 list/scroll/performance checks; Pi semantics = device + folder + session). */
 import type { SessionEntry } from "../../../../relay/devices.ts"
 import { BASE, DEVICES, PI_REMOTE } from "../shared.ts"
 import { MOCK_NOW, type PiLiveFixture } from "../types.ts"
 
 const M = 60_000
 const TITLES = [
-  "修复手机键盘收起时输入框跳动",
-  "relay 重启后提示结果未知",
-  "给 history-backfill 补测试",
-  "整理 README 的配对步骤",
-  "旧版视觉修正",
-  "会话归档后搜索不到",
-  "设备令牌轮换的文案",
-  "排队面板的冲突提示",
-  "命令面板加会话搜索",
-  "终端输出软换行",
-  "diff 卡读 details.patch",
-  "配对码倒计时",
-  "升级 vite 8",
-  "上下文圆环的缓存命中率",
-  "审批卡倒计时播报",
-  "无设备时的空态",
-  "长转录滚动位置",
-  "多标签会话切换",
-  "附件拖拽上传",
-  "图片灯箱缩放",
+  "Fix composer jump when mobile keyboard closes",
+  "Show unknown result after relay restart",
+  "Add tests for history-backfill",
+  "Clean up pairing steps in README",
+  "Legacy visual tweaks",
+  "Archived sessions missing from search",
+  "Device token rotation copy",
+  "Queue panel conflict hint",
+  "Add session search to command palette",
+  "Soft-wrap terminal output",
+  "Diff card reads details.patch",
+  "Pairing code countdown",
+  "Upgrade to vite 8",
+  "Context ring cache hit rate",
+  "Approval card countdown announcement",
+  "Empty state with no devices",
+  "Scroll position on long transcripts",
+  "Multi-tab session switching",
+  "Drag-and-drop attachment upload",
+  "Image lightbox zoom",
 ]
 
-/** 60 条确定性会话（id/时间/消息数全固定；updatedAt 从新到旧，10 分钟一条） */
+/** 60 deterministic sessions (fixed id/time/message count; updatedAt descending, 10 minutes apart) */
 const LONG_SESSIONS: SessionEntry[] = Array.from({ length: 60 }, (_, index) => ({
   id: `long-${String(index + 1).padStart(3, "0")}`,
   name: "",
@@ -45,7 +45,7 @@ const LONG_SESSIONS: SessionEntry[] = Array.from({ length: 60 }, (_, index) => (
 const fixture: PiLiveFixture = {
   id: "p4-long-sessions",
   now: MOCK_NOW,
-  note: "Round 4 长列表：MacBook Pro 上 60 条会话（3 条在线），其余设备沿用共享 fixture；只演示 Pi 语义数据，不保证切真实 relay。",
+  note: "Round 4 long list: 60 sessions on MacBook Pro (3 online), other devices reuse shared fixtures; demonstrates Pi data semantics only, not live relay switching.",
   relay: {
     ...BASE,
     devices: DEVICES,

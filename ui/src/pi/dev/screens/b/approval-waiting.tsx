@@ -11,22 +11,22 @@ import { PiRoot } from "@/components/pi/shared"
 export const piScreen: PiScreenMeta = {
   id: "approval-waiting",
   area: "b",
-  title: "等你回答",
+  title: "Waiting for your answer",
   themes: ["light", "dark"],
   states: [
-    "confirm 型（黑「允许」+ 描边「拒绝」）",
-    "input / editor 型（输入框 + 黑「提交」）",
-    "拒绝并写理由（展开输入框）",
-    "发送中（选项行尾 Spinner）",
-    "发送失败（卡内红字 + 重试）",
-    "已在别处回答（收成灰字后消失）",
-    "只读观察（answerable 为空：只能在电脑上回答）",
-    "旧式信号（F07：PiPromptSignal 一行）",
-    "拒绝回执（F06：一行灰字，8 秒）",
-    "超时（state「expired」：收成一行灰字「已超时，pi 按默认处理」，8 秒后或下一张卡出现时消失；composer 的 blockedBy 回到 null）",
+    "confirm type (black \"Allow\" + outlined \"Deny\")",
+    "input / editor type (input + black \"Submit\")",
+    "Deny with reason (expands input)",
+    "Sending (Spinner at option row end)",
+    "Send failed (red error inside card + Retry)",
+    "Answered elsewhere (collapses to muted line then clears)",
+    "Read-only observer (answerable empty: answer on desktop)",
+    "Legacy signal (F07: single-line PiPromptSignal)",
+    "Denial receipt (F06: muted line, 8s)",
+    "Expired (state \"expired\": collapses to muted line \"Timed out, pi used the default\", clears after 8s or on next card; composer blockedBy resets to null)",
   ],
   notes:
-    "F05 F06 F07 M-06 D-08。r-s3 的 DialogCard（select，timeout 120s，startedAt NOW−38s → 剩余 1:22）。审批卡整卡版式推断；放在 dock 的审批槽（tray 上方）。审批禁用不是 S7：state = S3（回合在跑、输入框空）+ blockedBy「approval」，占位「输入已禁用」，状态行「先回答上面的问题」（warn），黑圆钮仍是停止。卡 role=group、aria-labelledby 指向卡头；出现时 polite 播报一次标题和问题，剩 10 秒再播报一次。流里被挡住的那条 bash 用 ToolState 预留的 waiting_approval 画成行尾蓝字「等你确认」（推断：现在的协议里它停在 input-available，会显示成运行中）。等待只在审批卡一处表达，流末尾不放运行行。",
+    "F05 F06 F07 M-06 D-08. DialogCard for r-s3 (select, timeout 120s, startedAt NOW−38s -> 1:22 remaining). Approval card layout inferred; sits in dock's approval slot (above tray). Approval block is not S7: state = S3 (turn running, empty input) + blockedBy \"approval\", placeholder \"Input disabled\", status note \"Answer the question above first\" (warn), filled button stays stop. Card has role=group and aria-labelledby pointing at its header; announces title and prompt politely on arrival and again at 10s left. Blocked bash row uses ToolState waiting_approval to show trailing blue \"Waiting for approval\" (inferred: current protocol leaves it in input-available / running). Waiting state is shown only in the approval card, with no running row at stream bottom.",
 }
 
 export default function Screen({ viewport, theme }: PiScreenProps) {
@@ -39,14 +39,14 @@ export default function Screen({ viewport, theme }: PiScreenProps) {
       state="S3"
       blockedBy="approval"
       model={C_MODEL_LABEL}
-      tray={[{ kind: "changes", label: "改动", added }]}
-      status={{ device: "MacBook Pro", branch: "main", note: "先回答上面的问题", tone: "warn" }}
-      // 手机 dock 总高 ≤ 可视视口 50%（422，§3.4 / §4.2）：dock 其余部分（上内距 8 + 卡下 8 + tray 36 + 8 + composer 52 + 4 + 状态行 32）≈ 148，
-      // 所以卡最高 264，超出在卡内滚动（"任一设备先答为准 / 拒绝并说明理由…"一行要上滑才看到）
+      tray={[{ kind: "changes", label: "Changes", added }]}
+      status={{ device: "MacBook Pro", branch: "main", note: "Answer the question above first", tone: "warn" }}
+      // Phone dock max height ≤ 50% of visual viewport (422, §3.4 / §4.2): rest of dock (top 8 + below card 8 + tray 36 + 8 + composer 52 + 4 + status 32) ≈ 148,
+      // so cap card at 264 with inner scroll ("First answer wins / Deny with reason…" requires scrolling to see)
       approval={<PiApprovalCard dialog={APPROVAL_DIALOG} now={NOW} variant={variant} maxHeight={phone ? 264 : undefined} />}
     />
   )
-  // 回合还在进行（busy：不出用时与操作行），但"等你回答"只在审批卡一处表达（§5），流末尾不放"正在工作"运行行
+  // Turn is still running (busy: hides elapsed time and action row), but "Waiting for you" appears only on the approval card (§5), omitting the bottom "Working" row
   const turnStart = CONVO_APPROVAL[0].timestamp ?? APPROVAL_DIALOG.startedAt
   const transcript = (
     <PiTranscript static items={CONVO_APPROVAL} variant={variant} now={NOW} running={{ since: turnStart, line: false }} />

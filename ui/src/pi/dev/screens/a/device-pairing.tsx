@@ -9,17 +9,17 @@ import { PiButton, PiDialog, PiRoot } from "@/components/pi/shared"
 export const piScreen: PiScreenMeta = {
   id: "device-pairing",
   area: "a",
-  title: "设备与配对",
+  title: "Devices & pairing",
   states: [
-    "管理员令牌为空（生成配对码、撤销禁用 + 灰字「需要管理员令牌才能生成配对码或撤销设备」）",
-    "配对码过期（「配对码已过期，请重新生成」）",
-    "配对成功（蓝 ✓「ThinkPad 已配对」+ 重启 pi 与 attach 的提示）",
-    "撤销武装（「再点一次撤销」，说明令牌立即作废）",
-    "点「更换」输入管理员令牌、键盘弹出（手机全高 PiDialog = PiSheet keyboardOpen，按 §4.3 sheetLayout（pi/model/phoneDock.ts）贴可视视口：sheet 高 ≤ 508 − 47 − 24 = 437，「保存 / 取消」钉在键盘上沿，底部内边距 8，配对码、命令、设备列表在内容区内滚动；桌面无键盘，不变）",
-    "relay 未声明 device.token（只显示不支持说明）",
+    "Empty admin token (Generate code and Revoke disabled + muted hint \"Admin token required to generate pairing codes or revoke devices\")",
+    "Expired pairing code (\"Pairing code expired, generate a new one\")",
+    "Paired (blue ✓ \"ThinkPad paired\" + restart pi and attach hint)",
+    "Revoke armed (\"Click again to revoke\", explains token is invalidated immediately)",
+    "Click \"Replace\" to enter admin token with keyboard open (phone full-height PiDialog = PiSheet keyboardOpen, anchored to visual viewport per §4.3 sheetLayout in pi/model/phoneDock.ts: height ≤ 508 − 47 − 24 = 437, \"Save / Cancel\" pinned above keyboard, 8px bottom padding, content scrolls inside; desktop unaffected)",
+    "Relay lacks device.token capability (shows unsupported notice only)",
   ],
   notes:
-    "C05 G19。令牌已存、配对码有效（pair_create：8 位码按 formatPairCode 显示成 K7Q4-MX2P，剩 9:12）、等新设备出现；命令按 relay/devices.ts pairCommands（macOS / Linux：deploy/attach.sh --pair …；Windows：node deploy\\attach.cjs --pair …）。已登记设备 = MOCK_DEVICES。桌面 PiDialog 560 压暗，手机全高 sheet。推断：整块版式（Cursor 没有配对界面）。",
+    "C05 G19. Token saved, valid pairing code (pair_create: 8-char code formatted as K7Q4-MX2P by formatPairCode, 9:12 remaining), waiting for new device; commands match pairCommands in relay/devices.ts (macOS / Linux: deploy/attach.sh --pair …; Windows: node deploy\\attach.cjs --pair …). Registered devices = MOCK_DEVICES. Desktop PiDialog 560 dimmed, phone full-height sheet. Inferred: full layout (Cursor has no pairing UI).",
 }
 
 export default function Screen({ viewport, theme }: PiScreenProps) {
@@ -28,13 +28,13 @@ export default function Screen({ viewport, theme }: PiScreenProps) {
   const dialog = (
     <PiDialog
       static
-      title="设备与配对"
+      title="Devices & pairing"
       viewport={viewport}
       width={560}
       footer={
-        // 弹窗家族同一套底部按钮（shared PiButton，几何同 c/dialog-usage）
+        // Shared dialog footer button (PiButton, same geometry as c/dialog-usage)
         <PiButton variant={variant} className={phone ? "w-full" : undefined}>
-          完成
+          Done
         </PiButton>
       }
     >

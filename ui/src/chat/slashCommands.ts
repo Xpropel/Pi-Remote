@@ -1,8 +1,9 @@
 /**
- * 19 条内置斜杠命令（P7 B2e：从 chat/slash.tsx 原样挪出，名字、说明、顺序都不变；plan §4.4 保留表的新增文件）。
- * 纯数据，node --test 直接加载。新界面的 slash 菜单（pi/model/slashBuiltins.ts）读它；旧界面的 chat/slash.tsx 已在 P7 B3c 删除。
- * dialog 是旧界面 chat/ui.tsx 的 DialogId 的子集（旧界面按它开对话框），新界面不读这一列。
+ * 19 built-in slash commands (P7 B2e: moved verbatim from chat/slash.tsx with unchanged names, descriptions, and order; plan §4.4 retained-list addition).
+ * Pure data, loaded directly by node --test. Used by the new UI slash menu (pi/model/slashBuiltins.ts); legacy chat/slash.tsx was removed in P7 B3c.
+ * dialog is a subset of legacy chat/ui.tsx DialogId (used by the old UI to open dialogs); the new UI ignores this column.
  */
+import { t } from "../i18n/index.ts"
 export type SlashCommandDialog =
   | "model"
   | "thinking"
@@ -31,23 +32,23 @@ export type SlashCommandRow = {
   dialog?: SlashCommandDialog
 }
 export const COMMANDS: readonly SlashCommandRow[] = [
-  { key: "model", name: "/model", desc: "切换模型", kind: "command", menu: "models", dialog: "model" },
-  { key: "thinking", name: "/thinking", desc: "切换思考级别", kind: "command", menu: "levels", dialog: "thinking" },
-  { key: "name", name: "/name", desc: "修改会话名，后面写上新名字", kind: "command", arg: true, command: "set_session_name", dialog: "name" },
-  { key: "compact", name: "/compact", desc: "压缩上下文", kind: "command", arg: true, command: "compact", dialog: "compact" },
-  { key: "regenerate", name: "/regenerate", desc: "重新回答上一条", kind: "command", command: "regenerate", dialog: "regenerate" },
-  { key: "session", name: "/session", desc: "查看当前会话", kind: "command", command: "get_state", dialog: "session" },
-  { key: "copy", name: "/copy", desc: "复制上一条回答", kind: "command", command: "get_last_assistant_text" },
-  { key: "settings", name: "/settings", desc: "查看设置项名称", kind: "command", command: "get_settings", dialog: "settings" },
-  { key: "system", name: "/system", desc: "查看当前系统提示词", kind: "command", command: "get_system_prompt", dialog: "system" },
-  { key: "follow", name: "/follow", desc: "等这轮结束后再发后面的文字", kind: "command", arg: true, command: "follow_up" },
-  { key: "new", name: "/new", desc: "新建会话", kind: "command", command: "new_session" },
-  { key: "resume", name: "/resume", desc: "切换到另一个会话", kind: "command", menu: "sessions", dialog: "resume" },
-  { key: "fork", name: "/fork", desc: "从一条用户消息分叉", kind: "command", menu: "forks", dialog: "fork" },
-  { key: "clone", name: "/clone", desc: "把当前分支复制成新会话", kind: "command", command: "clone", dialog: "clone" },
-  { key: "tree", name: "/tree", desc: "跳到会话树的某个节点", kind: "command", menu: "tree", dialog: "tree" },
-  { key: "stats", name: "/stats", desc: "消息数和 token 用量", kind: "command", command: "get_session_stats", dialog: "stats" },
-  { key: "usage", name: "/usage", desc: "上下文占用", kind: "command", command: "get_context_usage", dialog: "usage" },
-  { key: "tools", name: "/tools", desc: "管理启用的工具", kind: "command", arg: true, command: "get_active_tools", dialog: "tools" },
-  { key: "commands", name: "/commands", desc: "打开命令中心", kind: "command", menu: "commands", dialog: "commands" },
+  { key: "model", name: "/model", desc: t("Switch model"), kind: "command", menu: "models", dialog: "model" },
+  { key: "thinking", name: "/thinking", desc: t("Switch thinking level"), kind: "command", menu: "levels", dialog: "thinking" },
+  { key: "name", name: "/name", desc: t("Rename session; type the new name after the command"), kind: "command", arg: true, command: "set_session_name", dialog: "name" },
+  { key: "compact", name: "/compact", desc: t("Compact context"), kind: "command", arg: true, command: "compact", dialog: "compact" },
+  { key: "regenerate", name: "/regenerate", desc: t("Retry previous response"), kind: "command", command: "regenerate", dialog: "regenerate" },
+  { key: "session", name: "/session", desc: t("View current session"), kind: "command", command: "get_state", dialog: "session" },
+  { key: "copy", name: "/copy", desc: t("Copy previous response"), kind: "command", command: "get_last_assistant_text" },
+  { key: "settings", name: "/settings", desc: t("View setting names"), kind: "command", command: "get_settings", dialog: "settings" },
+  { key: "system", name: "/system", desc: t("View current system prompt"), kind: "command", command: "get_system_prompt", dialog: "system" },
+  { key: "follow", name: "/follow", desc: t("Send the following text after this turn ends"), kind: "command", arg: true, command: "follow_up" },
+  { key: "new", name: "/new", desc: t("New session"), kind: "command", command: "new_session" },
+  { key: "resume", name: "/resume", desc: t("Switch to another session"), kind: "command", menu: "sessions", dialog: "resume" },
+  { key: "fork", name: "/fork", desc: t("Fork from a user message"), kind: "command", menu: "forks", dialog: "fork" },
+  { key: "clone", name: "/clone", desc: t("Copy current branch as a new session"), kind: "command", command: "clone", dialog: "clone" },
+  { key: "tree", name: "/tree", desc: t("Jump to a node in the session tree"), kind: "command", menu: "tree", dialog: "tree" },
+  { key: "stats", name: "/stats", desc: t("Message count and token usage"), kind: "command", command: "get_session_stats", dialog: "stats" },
+  { key: "usage", name: "/usage", desc: t("Context usage"), kind: "command", command: "get_context_usage", dialog: "usage" },
+  { key: "tools", name: "/tools", desc: t("Manage enabled tools"), kind: "command", arg: true, command: "get_active_tools", dialog: "tools" },
+  { key: "commands", name: "/commands", desc: t("Open command center"), kind: "command", menu: "commands", dialog: "commands" },
 ]

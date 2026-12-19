@@ -1,15 +1,15 @@
 /**
- * 设置页 v2 · 应用内提醒（宿主 hook）。
+ * Settings v2 - In-app notifications (host hook).
  *
- * 两条真实信号，分别消费 prefs.notifications：
- *   - 回合结束（当前房 relay.turnEnd 与后台活跃设备房 relay.roomTurnEnds）：出错 / 完成
- *     （用户手动停止不产生信号，见 useRelay finishTurn）；
- *   - 新出现的等待条目（attentionItemsOf 的 waiting key）：等你回答；提醒过的等待全部结束时撤回那张卡。
- * 「仅当我不在页面时 / 总是提醒」由 prefs.notifyOnlyWhenAway 控制；
- * 文案只有事件类型（「回合出错」/「任务完成」/「有任务等你回答」），永远不带会话标题或正文——
- * 这样隐私模式与非隐私模式共用一条安全文案。
+ * Two real signals consuming prefs.notifications:
+ *   - Turn end (active room relay.turnEnd and background device rooms relay.roomTurnEnds): error / done
+ *     (manual stops emit no signal; see useRelay finishTurn);
+ *   - Newly appearing waiting items (waiting keys from attentionItemsOf): waiting for answer; retracts card when all announced waits resolve.
+ * Controlled by prefs.notifyOnlyWhenAway ("only when away / always notify");
+ * copy contains only event type ("Turn error" / "Task complete" / "A task needs your response"), never session titles or bodies --
+ * keeping one safe message across privacy and normal modes.
  *
- * 通过 relay.pushNotice 进入第 5 章通知栈（NoticeContainer 已渲染），不新增系统通知权限。
+ * Enters chapter 5 notice stack via relay.pushNotice (rendered by NoticeContainer); adds no OS notification permissions.
  */
 import { useEffect, useMemo, useRef, useState } from "react"
 import { pageAway } from "@/chat/composer/faviconBadge"
@@ -26,6 +26,7 @@ import {
   type PiNotificationNotice,
   type WaitingNoticeLedger,
 } from "../model/settingsHost"
+import { t } from "../../i18n/index.ts"
 
 function fireSystemNotification(title: string, tag: string): void {
   if (isNativeApp()) {
@@ -49,7 +50,7 @@ function fireSystemNotification(title: string, tag: string): void {
   }
 }
 
-/** 页面在不在场（与角标 / 提示音 / 应用内提醒同一口径）。 */
+/** Whether the page is away (shared rule with favicon badge, sound, and in-app notices). */
 function usePageAwayState(): boolean {
   const [away, setAway] = useState(pageAway)
   useEffect(() => {
@@ -84,7 +85,7 @@ interface TurnEndRelay {
 
 export interface UseCompletionNoticeOptions {
   gate: PiNotificationGate
-  /** 宿主总开关（开发画廊静态态 / 旧入口可关）。 */
+  /** Host master switch (disabled in static gallery / legacy entry points). */
   enabled?: boolean
 }
 
@@ -144,8 +145,8 @@ export function useCompletionNotice(relay: TurnEndRelay, options: UseCompletionN
     }
     if (!seededRef.current) {
       seededRef.current = true
-      // 初次连上 / 恢复连接时 roomTurnEnds 带的是历史落定记录（seedRoomTurnEnds）：
-      // 先记进基线，不把旧回合补弹出来；之后新落定的后台回合仍会触发。
+      // Initial connect / reconnect sends historical turn ends in roomTurnEnds (seedRoomTurnEnds):
+      // seed the baseline so old turns aren't popped as alerts; future background completions still trigger.
       if (authed === true) {
         for (const entry of relay.roomTurnEnds ?? []) {
           if (entry?.roomId) recordSeen(lastSeenRef.current, `${entry.roomId}:${entry.at}`)
@@ -154,7 +155,7 @@ export function useCompletionNotice(relay: TurnEndRelay, options: UseCompletionN
     }
     for (const signal of signals) {
       const seenKey = `${signal.roomId}:${signal.at}`
-      // 无论发不发，都记下这条 roomId:at：关掉偏好后又打开，不能把旧回合补发出来。
+      // Record roomId:at whether notified or not, so turning prefs off then on won't replay old turns.
       if (lastSeenRef.current.has(seenKey)) continue
       recordSeen(lastSeenRef.current, seenKey)
       if (!enabled) continue
@@ -162,7 +163,7 @@ export function useCompletionNotice(relay: TurnEndRelay, options: UseCompletionN
       const notice = notificationNoticeOf(gate, kind, away)
       if (notice) pushNotice({ ...notice, context: `room:${signal.roomId}` })
       if (notificationSystemVisible(gate, kind, away)) {
-        fireSystemNotification(kind === "error" ? "回合出错" : "任务完成", `pi-remote:${kind}:${signal.roomId}`)
+        fireSystemNotification(kind === "error" ? t("Turn error") : t("Task complete"), `pi-remote:${kind}:${signal.roomId}`)
       }
       if (signal.roomId !== roomId && notificationSoundVisible(gate, kind, away)) {
         playCompletionSound(kind, { enabled: gate.sound, requireAway: gate.onlyWhenAway })
@@ -178,21 +179,21 @@ interface WaitingRelay {
 
 export interface UseWaitingNoticeOptions {
   gate: PiNotificationGate
-  /** 宿主总开关（静态画廊 / 旧入口可关）。 */
+  /** Host master switch (disabled in static gallery / legacy entry points). */
   enabled?: boolean
-  /** 当前所有 waiting 条目的稳定 key（顺序无关）。 */
+  /** Stable keys for all current waiting items (order-independent). */
   waitingKeys: readonly string[]
-  /** 全部会话（含当前会话账本）的 waiting key：只用来建基线。 */
+  /** Waiting keys across all sessions (including current session ledger): used only for baseline seeding. */
   knownKeys: readonly string[]
-  /** 首份真实数据已到（连上且收到名册 / 账本）。false 时不建基线；断线重连后重建。 */
+  /** True once initial real data arrives (connected with roster / ledger). Skips baseline while false; rebuilds after reconnect. */
   ready: boolean
 }
 
 /**
- * 等待提醒：只在 waiting key 集合「新增」时发一次（一个回合可能同时开多个弹窗）。
- * 基线等首份真实数据到了再建：页面打开 / 重连时已经挂着的等待不补发；
- * 偏好关闭 / 仅页面外不满足时静默记账，之后再打开偏好不会把旧等待重新提醒一遍。
- * 弹过的提醒记进账本；那些等待全部结束（答了 / 取消 / 停止回合）时按 scope 撤回卡片，不等 ttl。
+ * Waiting notice: fires once when new waiting keys appear (a turn may open multiple dialogs simultaneously).
+ * Baseline seeds after first real data arrives so waits already pending on open/reconnect don't fire;
+ * when prefs are off or away-only isn't met, keys are recorded silently so enabling prefs later won't replay old waits.
+ * Announced waits are recorded in the ledger and retracted by scope as soon as they all resolve (answered / cancelled / stopped), without waiting for ttl.
  */
 export function useWaitingNotice(relay: WaitingRelay, options: UseWaitingNoticeOptions): void {
   const { gate, enabled = true, waitingKeys, knownKeys, ready } = options
@@ -209,7 +210,7 @@ export function useWaitingNotice(relay: WaitingRelay, options: UseWaitingNoticeO
     const notice = notificationNoticeOf(gate, "waiting", away)
     const systemVisible = notificationSystemVisible(gate, "waiting", away)
     if (notice) pushNotice(notice)
-    if (systemVisible) fireSystemNotification("有任务等你回答", "pi-remote:waiting")
+    if (systemVisible) fireSystemNotification(t("A task needs your response"), "pi-remote:waiting")
     if (notice || systemVisible) {
       ledgerRef.current = waitingNoticeAnnounced(ledgerRef.current, step.fresh)
     }

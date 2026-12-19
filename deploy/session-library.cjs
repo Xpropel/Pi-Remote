@@ -1,8 +1,8 @@
 "use strict";
 /**
- * 读取本机 pi 会话目录（~/.pi/agent/sessions），整理成可放进单帧的正文摘要。
- * 不启动 pi。只保留用户/助手的可见文字；思考、工具原文和图片不进帧。
- * 超预算时留下较新的消息，并标明前面省略了多少条。
+ * Read the local pi sessions directory (~/.pi/agent/sessions) and build a summary that fits in a single frame.
+ * Does not launch pi. Keeps only visible user/assistant text; thinking, raw tool output, and images are omitted.
+ * When over budget, keeps the newest messages and reports how many earlier messages were omitted.
  */
 const fs = require("node:fs");
 const path = require("node:path");
@@ -25,11 +25,11 @@ function diskError(code, message) {
 function fsToDiskError(err, action) {
   if (err && err._structured) return err;
   const code = err && typeof err.code === "string" ? err.code : "";
-  const detail = String((err && err.message) || err || "未知错误");
-  if (code === "ENOENT") return diskError("not_found", action + "失败：文件不存在（" + detail + "）");
-  if (code === "EACCES" || code === "EPERM") return diskError("internal", action + "失败：没有权限（" + detail + "）");
-  if (code === "EISDIR") return diskError("bad_args", action + "失败：目标是目录");
-  return diskError("internal", action + "失败：" + detail);
+  const detail = String((err && err.message) || err || "unknown error");
+  if (code === "ENOENT") return diskError("not_found", action + " failed: file not found (" + detail + ")");
+  if (code === "EACCES" || code === "EPERM") return diskError("internal", action + " failed: permission denied (" + detail + ")");
+  if (code === "EISDIR") return diskError("bad_args", action + " failed: target is a directory");
+  return diskError("internal", action + " failed: " + detail);
 }
 
 function formatBytes(n) {
@@ -44,7 +44,7 @@ function writeAllSync(fd, chunk) {
   let off = 0;
   while (off < buf.length) {
     const n = fs.writeSync(fd, buf, off, buf.length - off);
-    if (!n) throw diskError("internal", "写入磁盘返回 0 字节");
+    if (!n) throw diskError("internal", "Disk write returned 0 bytes");
     off += n;
   }
 }
@@ -57,8 +57,8 @@ function textOf(message) {
   for (const block of content) {
     if (!block || typeof block !== "object") continue;
     if (block.type === "text" && block.text) parts.push(String(block.text));
-    else if (block.type === "image") parts.push("[图片]");
-    else if (block.type === "toolCall") parts.push("调用 " + String(block.name || "工具"));
+    else if (block.type === "image") parts.push("[image]");
+    else if (block.type === "toolCall") parts.push("call " + String(block.name || "tool"));
   }
   return parts.join("\n");
 }
@@ -74,11 +74,11 @@ function plainTextOf(message) {
 }
 
 /**
- * 解析 JSONL 会话文本。
- * strict=true 用于磁盘写/导出操作（任何损坏行或缺失头直接报结构化错误）；
- * strict=false 用于 readArchive 容错扫盘。
+ * Parse JSONL session text.
+ * strict=true is used for disk writes/exports (any corrupt line or missing header throws a structured error);
+ * strict=false is used for fault-tolerant scanning in readArchive.
  */
-function parseSessionRaw(raw, { strict = false, action = "读取会话" } = {}) {
+function parseSessionRaw(raw, { strict = false, action = "read session" } = {}) {
   const lines = String(raw || "").split(/\r?\n/);
   let header = null;
   let sawFirst = false;
@@ -95,18 +95,18 @@ function parseSessionRaw(raw, { strict = false, action = "读取会话" } = {}) 
     try {
       entry = JSON.parse(line);
     } catch {
-      if (strict) throw diskError("internal", action + "失败：会话文件第 " + (i + 1) + " 行不是合法 JSON（文件可能损坏）");
+      if (strict) throw diskError("internal", action + " failed: line " + (i + 1) + " of session file is not valid JSON (file may be corrupted)");
       continue;
     }
     if (!entry || typeof entry !== "object" || Array.isArray(entry)) {
-      if (strict) throw diskError("internal", action + "失败：会话文件第 " + (i + 1) + " 行不是 pi 会话条目（文件可能损坏）");
+      if (strict) throw diskError("internal", action + " failed: line " + (i + 1) + " of session file is not a pi session entry (file may be corrupted)");
       continue;
     }
     if (!sawFirst) {
       sawFirst = true;
       if (strict) {
         if (entry.type !== "session" || typeof entry.id !== "string" || !entry.id) {
-          throw diskError("internal", action + "失败：不是有效的 pi 会话文件（缺少 session 头）");
+          throw diskError("internal", action + " failed: not a valid pi session file (missing session header)");
         }
         header = entry;
         if (typeof entry.leafId === "string" && entry.leafId) leafId = entry.leafId;
@@ -137,7 +137,7 @@ function parseSessionRaw(raw, { strict = false, action = "读取会话" } = {}) 
     }
   }
   if (strict && (!header || header.type !== "session" || typeof header.id !== "string" || !header.id)) {
-    throw diskError("internal", action + "失败：不是有效的 pi 会话文件（缺少 session 头）");
+    throw diskError("internal", action + " failed: not a valid pi session file (missing session header)");
   }
   return { header, entries, byId, leafId, name, labels };
 }
@@ -151,8 +151,8 @@ function parseTimestampMs(raw) {
   return undefined;
 }
 
-/** 只有非 session_info 的正文/树条目带 parentId 才算树形会话；
- *  单独追加的 session_info（改名）不得把旧版平铺会话误判成树形而藏掉历史消息。 */
+/** Only non-session_info body/tree entries with parentId make a session tree-structured;
+ *  an appended session_info (rename) must not make a legacy flat session look like a tree and hide history. */
 function hasTreeEntries(entries) {
   return (
     Array.isArray(entries) &&
@@ -162,7 +162,7 @@ function hasTreeEntries(entries) {
   );
 }
 
-/** 从 leafId 沿 parentId 走回根并反转为 root→leaf；旧格式/测试条目未带 parentId 或 id 时退回顺序列表。 */
+/** Walk parentId back to root from leafId and reverse to root->leaf; falls back to sequential order for legacy/test entries without parentId or id. */
 function buildActiveBranch(entries, { byId = null, leafId = null } = {}) {
   if (!Array.isArray(entries) || !entries.length) return [];
   const hasTree = hasTreeEntries(entries);
@@ -213,7 +213,7 @@ function readStrictFile(file, action) {
   } catch (err) {
     throw fsToDiskError(err, action);
   }
-  if (!stat.isFile()) throw diskError("bad_args", action + "失败：不是普通文件");
+  if (!stat.isFile()) throw diskError("bad_args", action + " failed: not a regular file");
   let raw;
   try {
     raw = fs.readFileSync(file, "utf8");
@@ -229,8 +229,8 @@ function trimNonEmpty(raw, maxLen = 200) {
   return s ? s.slice(0, maxLen) : "";
 }
 
-/** 从活动分支提取最后使用的模型与思考等级（按 root → leaf 顺序）。
- *  同时覆盖 model_change / thinking_level_change 与 assistant 消息上的 provider / model / thinkingLevel。 */
+/** Extract the last-used model and thinking level along the active branch (in root -> leaf order).
+ *  Covers model_change / thinking_level_change as well as provider / model / thinkingLevel on assistant messages. */
 function extractSessionModelMeta(branch) {
   let lastModel = null;
   let lastModelChange = null;
@@ -357,11 +357,11 @@ function conversationTextFromEntries(branch) {
 
 function renameSessionFileOnDisk(file, rawName, _options = {}) {
   const name = String(rawName == null ? "" : rawName).replace(/[\r\n]+/g, " ").trim();
-  if (!name) throw diskError("bad_args", "rename_session_file 需要 name");
+  if (!name) throw diskError("bad_args", "rename_session_file requires name");
   if (name.length > SESSION_INFO_NAME_MAX) {
-    throw diskError("bad_args", "会话名过长（上限 " + SESSION_INFO_NAME_MAX + " 字符）");
+    throw diskError("bad_args", "Session name is too long (max " + SESSION_INFO_NAME_MAX + " characters)");
   }
-  const { raw, parsed } = readStrictFile(file, "改名");
+  const { raw, parsed } = readStrictFile(file, "rename");
   const entryId = crypto.randomUUID().replace(/-/g, "").slice(0, 8);
   const entry = {
     type: "session_info",
@@ -377,7 +377,7 @@ function renameSessionFileOnDisk(file, rawName, _options = {}) {
     writeAllSync(fd, prefix + JSON.stringify(entry) + "\n");
     try { fs.fsyncSync(fd); } catch {}
   } catch (err) {
-    throw fsToDiskError(err, "改名");
+    throw fsToDiskError(err, "rename");
   } finally {
     if (fd !== null) { try { fs.closeSync(fd); } catch {} }
   }
@@ -398,7 +398,7 @@ function renameSessionFileOnDisk(file, rawName, _options = {}) {
 
 function exportSessionFileOnDisk(file, rawFormat = "text", options = {}) {
   const format = rawFormat === "jsonl" ? "jsonl" : rawFormat === "text" || rawFormat == null ? "text" : "";
-  if (!format) throw diskError("bad_args", "export_session_file 的 format 只能是 text 或 jsonl");
+  if (!format) throw diskError("bad_args", "export_session_file format must be text or jsonl");
   const requested = Number(options.maxBytes);
   const maxBytes = Math.max(
     16 * 1024,
@@ -411,28 +411,28 @@ function exportSessionFileOnDisk(file, rawFormat = "text", options = {}) {
   try {
     stat = fs.statSync(file);
   } catch (err) {
-    throw fsToDiskError(err, "导出");
+    throw fsToDiskError(err, "export");
   }
-  if (!stat.isFile()) throw diskError("bad_args", "导出失败：不是普通文件");
+  if (!stat.isFile()) throw diskError("bad_args", "export failed: not a regular file");
   if (format === "jsonl" && stat.size > maxBytes) {
     throw diskError(
       "payload_too_large",
-      "会话文件 " + formatBytes(stat.size) + "，超过 JSONL 导出上限 " + formatBytes(maxBytes) + "；请调大上限（最多 " + formatBytes(SESSION_FILE_EXPORT_MAX_BYTES) + "）",
+      "Session file is " + formatBytes(stat.size) + ", exceeding the JSONL export limit of " + formatBytes(maxBytes) + "; increase the limit (max " + formatBytes(SESSION_FILE_EXPORT_MAX_BYTES) + ")",
     );
   }
   if (format === "text" && stat.size > SESSION_FILE_TEXT_READ_MAX_BYTES) {
     throw diskError(
       "payload_too_large",
-      "会话文件 " + formatBytes(stat.size) + "，超过文本导出读取上限 " + formatBytes(SESSION_FILE_TEXT_READ_MAX_BYTES) + "；请改用 JSONL（上限 " + formatBytes(maxBytes) + "）",
+      "Session file is " + formatBytes(stat.size) + ", exceeding the text export read limit of " + formatBytes(SESSION_FILE_TEXT_READ_MAX_BYTES) + "; use JSONL instead (limit " + formatBytes(maxBytes) + ")",
     );
   }
   let raw;
   try {
     raw = fs.readFileSync(file, "utf8");
   } catch (err) {
-    throw fsToDiskError(err, "导出");
+    throw fsToDiskError(err, "export");
   }
-  const parsed = parseSessionRaw(raw, { strict: true, action: "导出" });
+  const parsed = parseSessionRaw(raw, { strict: true, action: "export" });
   const text = format === "jsonl"
     ? raw
     : conversationTextFromEntries(buildActiveBranch(parsed.entries, { byId: parsed.byId, leafId: parsed.leafId }));
@@ -440,7 +440,7 @@ function exportSessionFileOnDisk(file, rawFormat = "text", options = {}) {
   if (bytes > maxBytes) {
     throw diskError(
       "payload_too_large",
-      "导出结果 " + formatBytes(bytes) + "，超过上限 " + formatBytes(maxBytes) + "；请调大 maxBytes（最多 " + formatBytes(SESSION_FILE_EXPORT_MAX_BYTES) + "）",
+      "Export result is " + formatBytes(bytes) + ", exceeding the limit of " + formatBytes(maxBytes) + "; increase maxBytes (max " + formatBytes(SESSION_FILE_EXPORT_MAX_BYTES) + ")",
     );
   }
   return {
@@ -457,11 +457,11 @@ function exportSessionFileOnDisk(file, rawFormat = "text", options = {}) {
 }
 
 function forkSessionFileOnDisk(file, options = {}) {
-  const { parsed } = readStrictFile(file, "分叉");
+  const { parsed } = readStrictFile(file, "fork");
   const entryId = typeof options.entryId === "string" ? options.entryId.trim() : "";
   const rawPos = options.position;
   if (rawPos != null && rawPos !== "at" && rawPos !== "before") {
-    throw diskError("bad_args", "fork_session_file 的 position 只能是 at 或 before");
+    throw diskError("bad_args", "fork_session_file position must be at or before");
   }
   const position = rawPos === "before" ? "before" : rawPos === "at" ? "at" : undefined;
 
@@ -470,7 +470,7 @@ function forkSessionFileOnDisk(file, options = {}) {
   let allowEmptyBefore = false;
   if (entryId) {
     targetEntry = parsed.byId.get(entryId) || null;
-    if (!targetEntry) throw diskError("not_found", "找不到分叉节点：" + entryId);
+    if (!targetEntry) throw diskError("not_found", "Fork entry not found: " + entryId);
     if (position === "before") {
       allowEmptyBefore = true;
       pathEntries = targetEntry.parentId ? traceBranchToId(parsed.byId, targetEntry.parentId) : [];
@@ -485,11 +485,11 @@ function forkSessionFileOnDisk(file, options = {}) {
   if (!allowEmptyBefore) {
     if (!pathEntries.length) {
       const anyMessage = parsed.entries.some(isMessageEntry);
-      if (!anyMessage) throw diskError("bad_args", "这个会话还没有用户/助手消息，没有可分叉的分支");
-      throw diskError("bad_args", "这个会话没有活动分支");
+      if (!anyMessage) throw diskError("bad_args", "This session has no user/assistant messages to fork");
+      throw diskError("bad_args", "This session has no active branch");
     }
     if (!pathEntries.some(isMessageEntry)) {
-      throw diskError("bad_args", "这个会话还没有用户/助手消息，没有可分叉的分支");
+      throw diskError("bad_args", "This session has no user/assistant messages to fork");
     }
   }
 
@@ -563,7 +563,7 @@ function forkSessionFileOnDisk(file, options = {}) {
   } catch (err) {
     if (outFd !== null) { try { fs.closeSync(outFd); } catch {} outFd = null; }
     if (created) { try { fs.unlinkSync(newFile); } catch {} }
-    throw fsToDiskError(err, "写入新会话");
+    throw fsToDiskError(err, "write new session");
   } finally {
     if (outFd !== null) { try { fs.closeSync(outFd); } catch {} }
   }
@@ -611,7 +611,7 @@ function defaultSessionRoot(home = process.env.HOME || process.env.USERPROFILE |
   return path.join(home, ".pi", "agent", "sessions");
 }
 
-/** 清单行：给 session_manifest 用，不含正文。 */
+/** Manifest row for session_manifest (excludes message body). */
 function manifestRow(archive) {
   return {
     id: archive.id,

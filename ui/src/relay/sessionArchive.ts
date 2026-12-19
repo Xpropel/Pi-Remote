@@ -67,7 +67,7 @@ export type SessionArchiveView = {
   total: number
 }
 
-/** 把本机读到的会话正文变成现有消息流能渲染的条目。 */
+/** Convert session body read from device into renderable transcript items. */
 export function archiveToItems(messages: ArchiveMessage[]): Item[] {
   const items: Item[] = []
   for (const message of messages) {
@@ -100,15 +100,15 @@ export function archiveView(session: ArchiveSession | undefined): SessionArchive
   }
 }
 
-/* ── 会话正文缓存（UI·relay 中-4：只进不出） ─────────────────────────────────
- * 键是 `${deviceId}\n${sessionId}`（与 useRelay 的 archivesRef 一致）。Map 的插入顺序即
- * LRU 顺序：读取时 touch 到末尾，写入时也挪到末尾，超过上限从最旧开始淘汰。
- * 这样长寿命页面不会因为点开过很多未载入会话而单调涨内存。 */
+/* ── Session archive cache (UI relay M-4: unbounded growth) ─────────────────────────────────
+ * Keys are `${deviceId}\n${sessionId}` (matching useRelay archivesRef). Map insertion order is
+ * LRU order: reads and writes move keys to the tail, evicting oldest entries past the cap.
+ * Prevents long-lived tabs from growing memory monotonically as users browse unloaded sessions. */
 
-/** 最多保留的会话正文条数（每条约 200KB 上限，32 条 ≈ 数 MB 量级）。 */
+/** Max cached session archives (~200KB cap each, 32 entries ~ several MB). */
 export const SESSION_ARCHIVE_MAX_ENTRIES = 32
 
-/** 写入并维护 LRU 上限；返回被淘汰的键（便于调用方统一失效/打日志）。 */
+/** Store entry and enforce LRU cap; returns evicted keys (for unified invalidation/logging). */
 export function rememberSessionArchive(
   map: Map<string, ArchiveSession>,
   key: string,
@@ -128,7 +128,7 @@ export function rememberSessionArchive(
   return evicted
 }
 
-/** 读取并把命中的键挪到 LRU 末尾；未命中返回 undefined。 */
+/** Read entry and bump to LRU tail; returns undefined on miss. */
 export function touchSessionArchive(map: Map<string, ArchiveSession>, key: string): ArchiveSession | undefined {
   const session = map.get(key)
   if (!session) return undefined

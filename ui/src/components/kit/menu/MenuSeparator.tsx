@@ -5,7 +5,7 @@ import { MENU_DIVIDER_BG, useMenuContext } from "./MenuSurface"
 
 export type MenuSeparatorProps = ComponentProps<"div">
 
-/** 1px 细分隔线，上下各 4、左右通栏（抵消卡的内边距）。浅色同 --cw-divider-soft（#5 #17 #18），深色见 MENU_DIVIDER_BG。 */
+/** 1px divider line, 4px vertical margin, full-bleed horizontally (offsets card padding). Light matches --cw-divider-soft (#5 #17 #18); dark uses MENU_DIVIDER_BG. */
 export function MenuSeparator({ className, ...rest }: MenuSeparatorProps) {
   const { kind } = useMenuContext()
   const cls = cn("-mx-[var(--cw-menu-pad,4px)] my-1 h-px shrink-0", MENU_DIVIDER_BG, className)

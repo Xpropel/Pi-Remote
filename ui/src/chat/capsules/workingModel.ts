@@ -1,14 +1,16 @@
 /**
- * Working 胶囊（子智能体）的派生层（纯函数）。
+ * Derived layer (pure functions) for the Working capsule (subagents).
  *
- * 数据来自未来桥接层生产的 `agent_state` 全量快照（与 task_list_state 同构）：
- *  - `{agents: [...]}` 整帧替换；空数组是合法清空；坏帧保留上一帧；
- *  - 认不出的条目跳过，不补默认状态；
- *  - 只渲染 depth=1；更深层折叠进父条目的 currentActivity，不单独成条；
- *  - 后端可能还没有生产者：没有合法帧就返回 null / 空，不伪造子智能体。
+ * Data comes from the full `agent_state` snapshot produced by the future bridge layer
+ * (isomorphic to `task_list_state`):
+ *  - `{agents: [...]}` replaces the entire frame; an empty array clears it; invalid frames keep the previous one;
+ *  - unrecognized entries are skipped without inventing default status;
+ *  - only depth=1 entries are rendered; deeper entries fold into their parent's currentActivity;
+ *  - the backend may not have a producer yet: return null / empty when no valid frame exists, never fabricate subagents.
  */
 
 import { formatCapsuleElapsed } from "./capsuleFormat.ts"
+import { t, tpl } from "../../i18n/index.ts"
 
 export const WORKING_DONE_MS = 30_000
 
@@ -35,7 +37,7 @@ export type AgentEntry = {
 export type WorkingCapsuleView =
   | {
       kind: "working"
-      /** queued + running：派发即算在工。 */
+      /** queued + running: counted as working as soon as dispatched. */
       count: number
       succeeded: number
       failed: number
@@ -70,12 +72,12 @@ export function isAgentStatus(value: unknown): value is AgentStatus {
 }
 
 /**
- * 解析 agent_state。`agents` 为主键；兼容历史上可能叫 items 的快照。
- *  - 两个字段都不是数组：null（坏帧，保留上一份）；
- *  - 空数组：[]（清空）；
- *  - 单条缺 id / status 非法：跳过；
- *  - depth > 1：不渲染、不计数（不是坏帧）；
- *  - 非空数组一条都认不出：null（坏帧）。
+ * Parse agent_state. `agents` is the primary key; also accepts legacy snapshots named `items`.
+ *  - neither field is an array: null (invalid frame, keep previous);
+ *  - empty array: [] (clear);
+ *  - entry missing id / invalid status: skip;
+ *  - depth > 1: not rendered or counted (not an invalid frame);
+ *  - non-empty array with zero recognized entries: null (invalid frame).
  */
 export function parseAgentStateEvent(event: unknown): AgentEntry[] | null {
   if (!isRecord(event)) return null
@@ -119,12 +121,12 @@ export function parseAgentStateEvent(event: unknown): AgentEntry[] | null {
   return raw.length && !recognized ? null : entries
 }
 
-/** 合法帧替换，非法帧原样保留；空数组清空。 */
+/** Valid frame replaces state, invalid frame keeps previous; empty array clears. */
 export function agentStateAfterEvent(current: AgentEntry[], event: unknown): AgentEntry[] {
   return parseAgentStateEvent(event) ?? current
 }
 
-/** 展示状态：官方数据 queued 与 running 不可区分，一期统一按 running 呈现。 */
+/** Display status: official data cannot distinguish queued from running, so v1 renders both as running. */
 export function agentDisplayStatus(status: AgentStatus): Exclude<AgentStatus, "queued"> {
   return status === "queued" ? "running" : status
 }
@@ -143,8 +145,8 @@ function lastEndedAt(items: readonly AgentEntry[]): number | null {
 }
 
 /**
- * 保留窗：有未结束条目时全部保留；全结束后停留 30s（或等到下一回合，由调用方决定是否清空）。
- * 已结束但缺 endedAt 的条目无法计时，保持可见（不编造结束时刻）。
+ * Retention window: keep all entries while any are active; hold 30s after all finish (or until the next turn, caller decides whether to clear).
+ * Finished entries missing endedAt cannot be timed and remain visible (never fabricate an end time).
  */
 export function visibleAgentItems(items: readonly AgentEntry[], now: number): AgentEntry[] {
   const list = items as AgentEntry[]
@@ -155,7 +157,7 @@ export function visibleAgentItems(items: readonly AgentEntry[], now: number): Ag
   return now - last > WORKING_DONE_MS ? [] : list
 }
 
-/** 胶囊摘要：n = queued + running；完成态 m = 本轮条目总数。无数据返回 null。 */
+/** Capsule summary: n = queued + running; when done, m = total entries in this turn. Returns null if no data. */
 export function workingCapsuleView(items: readonly AgentEntry[], now: number): WorkingCapsuleView | null {
   const visible = visibleAgentItems(items, now)
   if (!visible.length) return null
@@ -178,7 +180,7 @@ export function workingCapsuleView(items: readonly AgentEntry[], now: number): W
   }
 }
 
-/** 运行中耗时走字（startedAt 锚点）；结束用 endedAt - startedAt 的冻结值。 */
+/** Live elapsed time while running (anchored at startedAt); frozen endedAt - startedAt once finished. */
 export function agentElapsed(entry: AgentEntry, now: number): number | null {
   if (entry.status === "queued" || entry.status === "running") {
     return entry.startedAt !== null ? Math.max(0, now - entry.startedAt) : null
@@ -188,16 +190,16 @@ export function agentElapsed(entry: AgentEntry, now: number): number | null {
   return null
 }
 
-/** 活动行：运行中 currentActivity；结束时给结果摘要（失败优先 error 首行）。 */
+/** Activity line: currentActivity while running; result summary when finished (first line of error takes priority on failure). */
 export function agentActivityLine(entry: AgentEntry): string {
-  if (entry.status === "queued") return "排队中"
-  if (entry.status === "running") return entry.currentActivity || "运行中"
-  if (entry.status === "aborted") return "已取消"
-  if (entry.status === "failed") return firstLine(entry.error) || firstLine(entry.finalOutput) || "失败"
-  return firstLine(entry.finalOutput) || "已完成"
+  if (entry.status === "queued") return t("Queued")
+  if (entry.status === "running") return entry.currentActivity || t("Running")
+  if (entry.status === "aborted") return t("Canceled")
+  if (entry.status === "failed") return firstLine(entry.error) || firstLine(entry.finalOutput) || t("Failed")
+  return firstLine(entry.finalOutput) || t("Completed")
 }
 
-/** 详情里的结果全文：最终输出或失败原因；没有就返回空（不编造）。 */
+/** Full result text in details: final output or failure reason; empty string if absent (never fabricate). */
 export function agentResultText(entry: AgentEntry): string {
   if (entry.status === "failed") return entry.error || entry.finalOutput
   return entry.finalOutput || entry.error
@@ -216,6 +218,6 @@ export function agentDurationLabel(entry: AgentEntry, now: number): string | nul
 export function agentSecondaryLine(entry: AgentEntry): string {
   const bits: string[] = []
   if (entry.model) bits.push(entry.model)
-  if (entry.mode) bits.push(entry.step !== null ? `${entry.mode} · 第 ${entry.step} 步` : entry.mode)
+  if (entry.mode) bits.push(entry.step !== null ? tpl`${entry.mode} · Step ${entry.step}` : entry.mode)
   return bits.join(" · ")
 }

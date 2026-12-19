@@ -1,7 +1,7 @@
-// S3 第二轮：流里的卡（代码块、diff 卡、终端卡）共用一套几何；没写语言的代码块、终端卡跑完收起、
-// 运行中 → 完成的过渡（工具行不跳、思考计时、想完就收）的结构约束；markdown 丰富的画廊 fixture（s3-markdown）
-// S3 第三轮：失败终端卡的展开口径（liveExpandedOf）；出错行写人话（状态码 → 原因，原文进详情）；重试过的出错回合折成一行
-// S3 第四轮：正式令牌（--cw-pi-stream-fg / --cw-pi-menu-hl）；思考原文按 Markdown 画；终端视图的空态与保留期；停在半路的行内标记
+// S3 round 2: cards in stream (code block, diff card, terminal card) share one geometry; unlabeled code block,
+// terminal card collapse on completion, running -> done transitions (no jump, thinking timer, collapse when done); s3-markdown fixture
+// S3 round 3: failed terminal card expansion (liveExpandedOf); human-readable error line (status -> reason, raw in detail); retried turn folding
+// S3 round 4: formal tokens (--cw-pi-stream-fg / --cw-pi-menu-hl); thinking rendered as Markdown; terminal pane empty state & retention; partial inline markers
 import test, { describe } from "node:test"
 import assert from "node:assert/strict"
 import fs from "node:fs"
@@ -21,7 +21,7 @@ import { piAgo, piAgoEn, piThinkSeconds } from "../ui/src/components/pi/shared/f
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..")
 const read = (p) => fs.readFileSync(path.join(ROOT, p), "utf8")
-// 去掉注释（块注释、行注释；不碰 "://"）
+// Strip comments (block and line comments; preserve "://")
 const code = (s) => s.replace(/\/\*[\s\S]*?\*\//g, "").replace(/(^|[^:"'`\\])\/\/.*$/gm, "$1")
 
 const CONV = "ui/src/components/pi/conversation"
@@ -35,11 +35,11 @@ const tools = code(read(`${CONV}/tools.ts`))
 const streamCss = read(`${CONV}/stream.css`)
 const thinkingKit = code(read("ui/src/components/kit/stream/ThinkingBlock.tsx"))
 
-describe("卡片几何：PiCard 一处定义，三种卡共用", () => {
-  test("外框、卡头、分隔线、图标、收起露出的几何常量", () => {
+describe("card geometry: defined once in PiCard and shared across all three cards", () => {
+  test("frame, header, divider, icon, and collapsed peek constants", () => {
     assert.match(card, /export const CARD = "relative w-full min-w-0 overflow-hidden rounded-\(--cw-radius-card\) border border-\(--cw-border\) bg-\(--cw-surface\)"/)
     assert.match(card, /export const CARD_GAP = "my-\(--cw-space-2-5\)"/)
-    // 卡头左 10、图标与标题之间 8：所有卡的标题左缘对齐
+    // Header left padding 10, gap 8 between icon and title: all card titles align on the left edge
     assert.match(card, /export const CARD_HEAD =\s*"flex min-w-0 items-center gap-2 pr-2 pl-2\.5 /)
     assert.match(card, /export const CARD_HEAD_H = "h-\[31px\]"/)
     assert.match(card, /export const CARD_HEAD_H_PHONE = "h-9"/)
@@ -49,24 +49,24 @@ describe("卡片几何：PiCard 一处定义，三种卡共用", () => {
     assert.match(card, /export const CARD_PEEK = 10\b/)
   })
 
-  test("代码块 / diff 卡 / 终端卡的外框和上下间距都取 PiCard，不各写一套圆角和卡头高度", () => {
+  test("code block / diff card / terminal card take frame and spacing from PiCard without custom radius or header height", () => {
     for (const [name, src] of [
       ["PiCodeBlock", codeBlock],
       ["PiDiffCard", diffCard],
       ["PiTerminalCard", terminal],
     ]) {
-      assert.match(src, /className=\{cn\([^)]*\bCARD, CARD_GAP\b/, `${name} 外框 = CARD + CARD_GAP`)
-      assert.doesNotMatch(src, /rounded-/, `${name} 不自己写圆角`)
-      assert.doesNotMatch(src, /\bh-\[3\dpx\]/, `${name} 卡头高度只用 CARD_HEAD_H`)
+      assert.match(src, /className=\{cn\([^)]*\bCARD, CARD_GAP\b/, `${name} frame = CARD + CARD_GAP`)
+      assert.doesNotMatch(src, /rounded-/, `${name} must not define custom radius`)
+      assert.doesNotMatch(src, /\bh-\[3\dpx\]/, `${name} header height must use CARD_HEAD_H`)
     }
     assert.match(codeBlock, /cn\(CARD_HEAD, CARD_DIVIDER, CARD_HEAD_H,/)
     assert.match(diffCard, /cn\(CARD_HEAD, CARD_DIVIDER, phone \? CARD_HEAD_H_PHONE : CARD_HEAD_H\)/)
-    // 终端卡头始终保持紧凑单行高（全视口统一 CARD_TERMINAL_HEAD_H，不折成多行）
+    // Terminal header stays compact single-line across viewports (CARD_TERMINAL_HEAD_H)
     assert.match(terminal, /\bCARD_TERMINAL_HEAD_H\b/)
     assert.doesNotMatch(terminal, /line-clamp-2/)
   })
 
-  test("收起时的渐隐和卡底展开条共用（代码块、diff 卡）", () => {
+  test("collapsed peek fade and footer expand bar are shared (code block, diff card)", () => {
     for (const src of [codeBlock, diffCard]) {
       assert.match(src, /<PiCardPeekFade \/>/)
       assert.match(src, /<PiCardFoot /)
@@ -75,24 +75,24 @@ describe("卡片几何：PiCard 一处定义，三种卡共用", () => {
   })
 })
 
-describe("没写语言的代码块", () => {
-  test("卡头写「纯文本」（highlightLabelOf 的 plain 名，同文件视图），不再空着只剩复制钮", () => {
+describe("code block without language", () => {
+  test("header shows 'Plain text' (highlightLabelOf plain name, matching file view) instead of blank", () => {
     assert.match(codeBlock, /const label = highlightLabelOf\(lang\) \?\? lang/)
     assert.doesNotMatch(codeBlock, /route\.via === "plain" \? null/)
     assert.match(codeBlock, /data-pi-part="code-head"/)
   })
 })
 
-describe("终端卡：跑完自动收起，失败的留着", () => {
-  test("默认开合跟着容器给的 open 变（运行中展开 → 跑完收起；失败卡何时展开由 liveExpandedOf 定）；用户点过以后听用户的", () => {
-    assert.doesNotMatch(terminal, /const \[open, setOpen\] = useState/, "不能只在挂载时取一次 open")
+describe("terminal card: collapses on completion, keeps failures open", () => {
+  test("default open state tracks container open prop; user click overrides", () => {
+    assert.doesNotMatch(terminal, /const \[open, setOpen\] = useState/, "must not snapshot open only on mount")
     assert.match(terminal, /const \[userOpen, setUserOpen\] = useState<boolean \| null>\(null\)/)
     assert.match(terminal, /const open = userOpen \?\? !!openProp/)
-    assert.doesNotMatch(terminal, /status !== "failed"/, "失败卡不在部件里另开例外")
+    assert.doesNotMatch(terminal, /status !== "failed"/, "component must not special-case failed cards")
     assert.match(terminal, /setUserOpen\(!open\)/)
   })
 
-  test("pi 的退出码尾行（Command exited with code N）：卡头写「失败 · 退出 N」，输出里去掉这行", () => {
+  test("pi exit trailer (Command exited with code N): header shows 'Failed · Exit N' and strips trailer from output", () => {
     assert.match(tools, /export function splitExitTrailer\(/)
     assert.match(tools, /Command exited with code \(\\d\+\)/)
     assert.match(transcript, /const result = splitExitTrailer\(b\.outputText, b\.exitCode\)/)
@@ -100,107 +100,107 @@ describe("终端卡：跑完自动收起，失败的留着", () => {
     assert.match(transcript, /output=\{result\.output\}/)
   })
 
-  test("短语按真正干活的命令查：先去掉开头的 cd <目录> && / ;", () => {
+  test("summary phrase strips leading cd <dir> && / ; before matching command", () => {
     assert.match(tools, /\.replace\(\/\^\(cd\\s\+/)
   })
 
-  test("参数还在流时不露半截 JSON：命令 / 路径从已到的字段里取，取不到就空着；模型没报名字时写「工具」", () => {
+  test("hides partial JSON while args stream; missing tool name falls back to 'Calling tool'", () => {
     assert.match(tools, /function argsFallback\(b: PiToolBlock\): string \{\s*return b\.input == null && b\.argsText\.trimStart\(\)\.startsWith\("\{"\) \? "" : b\.argsText/)
     assert.match(tools, /return str\(b\.input\?\.command\) \?\? partialArg\(b, "command"\) \?\? argsFallback\(b\)/)
     assert.match(transcript, /name == null \? "Calling tool"/)
   })
 })
 
-describe("liveExpandedOf：失败的终端卡什么时候展开（主控第三轮的口径）", () => {
-  const user = (key) => ({ kind: "user", key, text: "跑测试", images: [] })
+describe("liveExpandedOf: when failed terminal cards stay expanded", () => {
+  const user = (key) => ({ kind: "user", key, text: "Run tests", images: [] })
   const bash = (id, state, extra = {}) => ({ kind: "tool", id, name: "bash", argsText: "", input: { command: id }, outputText: "", state, ...extra })
   const edit = (id) => ({ kind: "tool", id, name: "edit", argsText: "", input: { path: "cart.js" }, outputText: "", state: "output-available" })
   const reply = (key, blocks, stopReason = "toolUse", extra = {}) => ({ kind: "assistant", key, blocks, stopReason, ...extra })
-  const done = (key, stopReason = "stop", extra = {}) => reply(key, [{ kind: "text", text: "好了" }], stopReason, extra)
+  const done = (key, stopReason = "stop", extra = {}) => reply(key, [{ kind: "text", text: "Done" }], stopReason, extra)
   const ENDED = { running: false, waiting: false, paneOpen: false }
   const RUNNING = { running: true, waiting: false, paneOpen: false }
   const failed = (id) => bash(id, "output-error", { exitCode: 2 })
   const ok = (id) => bash(id, "output-available", { exitCode: 0 })
 
-  test("回合成功结束：中途失败、智能体后面又跑了别的命令（绕过去了）的收起", () => {
+  test("successful turn: collapses earlier failed command once agent runs another command", () => {
     assert.deepEqual(liveExpandedOf([user("u1"), reply("a1", [failed("probe")]), reply("a2", [ok("test")]), done("a3")], ENDED), [])
-    assert.deepEqual(liveExpandedOf([user("u1"), reply("a1", [failed("probe"), failed("test")]), done("a2")], ENDED), ["test"], "只留最后一条")
+    assert.deepEqual(liveExpandedOf([user("u1"), reply("a1", [failed("probe"), failed("test")]), done("a2")], ENDED), ["test"], "keeps only the last failure")
   })
-  test("回合成功结束但最后一条命令失败：它保持展开（后面只改了文件、没再跑命令也算最后一条）", () => {
+  test("successful turn ending with failed command: stays expanded (trailing edit does not replace it)", () => {
     assert.deepEqual(liveExpandedOf([user("u1"), reply("a1", [ok("probe"), failed("test")]), done("a2")], ENDED), ["test"])
     assert.deepEqual(liveExpandedOf([user("u1"), reply("a1", [failed("test")]), reply("a2", [edit("e1")]), done("a3")], ENDED), ["test"])
   })
-  test("回合以出错结束：所有失败卡保持展开；停止 / 截断不算出错，按成功结束的口径", () => {
+  test("errored turn keeps all failed cards expanded; aborted/length follow successful rule", () => {
     const items = [user("u1"), reply("a1", [failed("probe")]), reply("a2", [ok("test")])]
     assert.deepEqual(liveExpandedOf([...items, reply("a3", [], "error", { errorMessage: "overloaded_error" })], ENDED), ["probe"])
     assert.deepEqual(liveExpandedOf([...items, reply("a3", [], "aborted")], ENDED), [])
-    assert.deepEqual(liveExpandedOf([...items, reply("a3", [], "error", { errorMessage: "This operation was aborted" })], ENDED), [], "AbortSignal 原文是停止")
+    assert.deepEqual(liveExpandedOf([...items, reply("a3", [], "error", { errorMessage: "This operation was aborted" })], ENDED), [], "AbortSignal text counts as stopped")
     assert.deepEqual(liveExpandedOf([...items, reply("a3", [], "length")], ENDED), [])
   })
-  test("拒绝 / 超时只是灰字行，不算失败卡；它们排在后面时，前面的失败命令也算被绕过", () => {
+  test("denied/timed-out rows are not failed cards and supersede earlier failures", () => {
     const denied = bash("rm", "output-error", { outcome: "denied" })
     const timeout = bash("psql", "output-error", { outcome: "timeout" })
     assert.deepEqual(liveExpandedOf([user("u1"), reply("a1", [failed("probe"), denied]), done("a2")], ENDED), [])
     assert.deepEqual(liveExpandedOf([user("u1"), reply("a1", [failed("probe"), timeout]), done("a2")], ENDED), [])
   })
-  test("停止回合时被打断的命令（结果是 pi 的停止样板）也只是灰字行「已取消」，不算失败卡", () => {
+  test("aborted commands (pi stop boilerplate) are muted Cancelled rows, not failed cards", () => {
     const stopped = bash("sleep", "output-error", { outputText: "partial\n\nCommand aborted" })
     assert.deepEqual(liveExpandedOf([user("u1"), reply("a1", [stopped]), reply("a2", [], "error", { errorMessage: "The operation was aborted." })], ENDED), [])
     assert.deepEqual(liveExpandedOf([user("u1"), reply("a1", [failed("probe"), stopped]), done("a2")], ENDED), [])
   })
-  test("回合在跑：失败卡还是最后一条命令时展开，智能体接着跑下一条就收起；在跑的卡照旧展开", () => {
+  test("running turn: failed card expands while last; collapses once next command starts", () => {
     assert.deepEqual(liveExpandedOf([user("u1"), reply("a1", [failed("probe")], undefined, { live: true })], RUNNING), ["probe"])
     assert.deepEqual(liveExpandedOf([user("u1"), reply("a1", [failed("probe"), bash("test", "input-available")], undefined, { live: true })], RUNNING), ["test"])
     assert.deepEqual(liveExpandedOf([user("u1"), reply("a1", [failed("probe")], undefined, { live: true })], { ...RUNNING, paneOpen: true }), [])
   })
-  test("只看最近一个有回复的回合：更早回合的失败卡不展开", () => {
+  test("inspects only the latest turn with a reply; earlier turns stay collapsed", () => {
     const earlier = [user("u0"), reply("a0", [failed("old")]), done("a0b")]
     assert.deepEqual(liveExpandedOf([...earlier, user("u1"), reply("a1", [ok("test")]), done("a2")], ENDED), [])
   })
 })
 
-describe("出错行写人话：状态码 → 简短原因，服务返回的原文进详情（S4 报告：错误行露出原始 JSON）", () => {
+describe("human-readable error lines: status -> short reason, raw body in detail", () => {
   const err = (raw) => turnErrorOf("error", raw)
-  test("真实会话里的 401（pi formatProviderError 的「状态码: 错误体」）：行里是原因 + 状态码，详情是排好版的错误体", () => {
+  test("real-session 401 ('status: body'): inline reason + status, formatted body in detail", () => {
     const e = err('401: {"message":"Incorrect API key provided","type":"invalid_api_key"}')
-    assert.equal(e.text, "这一轮出错了：API 密钥无效或已过期（401）")
+    assert.equal(e.text, "Error in this turn:API key is invalid or expired (401)")
     assert.equal(e.error, true)
     assert.equal(e.detail, '401:\n{\n  "message": "Incorrect API key provided",\n  "type": "invalid_api_key"\n}')
   })
-  test("429：限流和额度用完分开说；5xx：出错 / 暂时不可用 / 繁忙 / 超时", () => {
-    assert.equal(err("429 You exceeded your current quota, please check your plan and billing details.").text, "这一轮出错了：账户额度不足（429）")
-    assert.equal(err('OpenAI API error (429): {"error":{"message":"Rate limit reached for requests"}}').text, "这一轮出错了：请求太频繁（429）")
-    assert.equal(err("429 status code (no body)").text, "这一轮出错了：请求太频繁（429）")
-    assert.equal(err('500 {"type":"error","error":{"type":"api_error","message":"Internal server error"}}').text, "这一轮出错了：模型服务出错（500）")
-    assert.equal(err("503 upstream connect error or disconnect/reset before headers. reset reason: connection timeout").text, "这一轮出错了：模型服务暂时不可用（503）")
-    assert.equal(err("502 Bad Gateway").text, "这一轮出错了：模型服务暂时不可用（502）")
-    assert.equal(err('529 {"type":"error","error":{"type":"overloaded_error","message":"Overloaded"}}').text, "这一轮出错了：模型服务繁忙（529）")
-    assert.equal(err("504 Gateway Timeout").text, "这一轮出错了：请求超时（504）")
-    assert.equal(err('{"error":{"code":503,"message":"The model is overloaded.","status":"UNAVAILABLE"}}').text, "这一轮出错了：模型服务繁忙（503）")
+  test("429 distinguishes rate limit vs quota; 5xx maps error / unavailable / busy / timeout", () => {
+    assert.equal(err("429 You exceeded your current quota, please check your plan and billing details.").text, "Error in this turn:Insufficient account quota (429)")
+    assert.equal(err('OpenAI API error (429): {"error":{"message":"Rate limit reached for requests"}}').text, "Error in this turn:Too many requests (429)")
+    assert.equal(err("429 status code (no body)").text, "Error in this turn:Too many requests (429)")
+    assert.equal(err('500 {"type":"error","error":{"type":"api_error","message":"Internal server error"}}').text, "Error in this turn:Model provider error (500)")
+    assert.equal(err("503 upstream connect error or disconnect/reset before headers. reset reason: connection timeout").text, "Error in this turn:Model provider is temporarily unavailable (503)")
+    assert.equal(err("502 Bad Gateway").text, "Error in this turn:Model provider is temporarily unavailable (502)")
+    assert.equal(err('529 {"type":"error","error":{"type":"overloaded_error","message":"Overloaded"}}').text, "Error in this turn:Model provider is busy (529)")
+    assert.equal(err("504 Gateway Timeout").text, "Error in this turn:Request timed out (504)")
+    assert.equal(err('{"error":{"code":503,"message":"The model is overloaded.","status":"UNAVAILABLE"}}').text, "Error in this turn:Model provider is busy (503)")
   })
-  test("网络断开 / 连不上 / 超时（各家 SDK 和 Bun fetch 的原话）：没有状态码就不写括号，原话进详情", () => {
+  test("network disconnect / unreachable / timeout: no status parens; raw text kept in detail", () => {
     for (const raw of ["Connection error.", "terminated", "socket hang up", "fetch failed", "read ECONNRESET", "The socket connection was closed unexpectedly. For more information, pass `verbose: true` in the second argument to fetch()", "Connection closed by proxy server before the response completed"])
-      assert.deepEqual(err(raw), { text: "这一轮出错了：网络连接中断", error: true, detail: raw }, raw)
+      assert.deepEqual(err(raw), { text: "Error in this turn:Network connection interrupted", error: true, detail: raw }, raw)
     for (const raw of ["getaddrinfo ENOTFOUND api.example.com", "connect ECONNREFUSED 127.0.0.1:443", "Unable to connect. Is the computer able to access the url?"])
-      assert.equal(err(raw).text, "这一轮出错了：连不上模型服务", raw)
-    for (const raw of ["Request timed out.", "connect ETIMEDOUT 10.0.0.1:443", "The operation timed out."]) assert.equal(err(raw).text, "这一轮出错了：请求超时", raw)
+      assert.equal(err(raw).text, "Error in this turn:Can't connect to model provider", raw)
+    for (const raw of ["Request timed out.", "connect ETIMEDOUT 10.0.0.1:443", "The operation timed out."]) assert.equal(err(raw).text, "Error in this turn:Request timed out", raw)
   })
-  test("认不出原因：JSON 写服务给的那句话（没有就写「模型服务报错」），行里永远不露花括号和引号", () => {
+  test("unrecognized reason: JSON uses provider message (fallback 'Model service error'), never leaks braces or quotes", () => {
     const said = err('{"error":{"message":"This model has been retired, please switch"}}')
-    assert.equal(said.text, "这一轮出错了：This model has been retired, please switch")
+    assert.equal(said.text, "Error in this turn:This model has been retired, please switch")
     assert.match(said.detail, /^\{\n {2}"error": \{/)
     const cut = err(`{"foo":"${"z".repeat(40)}... [truncated 812 chars]`)
-    assert.equal(cut.text, "这一轮出错了：模型服务报错")
+    assert.equal(cut.text, "Error in this turn:Model service error")
     assert.ok(cut.detail.startsWith('{"foo"'))
     const samples = ['401: {"message":"x"}', '400 {"error":{"type":"invalid_request_error"}}', '{"a":1}', '[{"error":{"code":429}}]', `{"x":"${"q".repeat(90)}"}`]
     for (const raw of samples) assert.doesNotMatch(err(raw).text, /[{}"[\]]/, raw)
   })
-  test("停止的几种原话都是灰字「已停止生成」；pi 的占位原文写「未知原因」", () => {
+  test("abort messages map to muted 'Generation stopped'; unknown placeholder maps to 'Unknown reason'", () => {
     for (const raw of ["Operation aborted", "Aborted", "This operation was aborted", "The operation was aborted."])
-      assert.deepEqual(err(raw), { text: "已停止生成", error: false }, raw)
-    assert.deepEqual(err("An unknown error occurred"), { text: "这一轮出错了：未知原因", error: true })
+      assert.deepEqual(err(raw), { text: "Generation stopped", error: false }, raw)
+    assert.deepEqual(err("An unknown error occurred"), { text: "Error in this turn:Unknown reason", error: true })
   })
-  test("httpStatusOf 只认 4xx / 5xx，不把 token 数当状态码", () => {
+  test("httpStatusOf matches only 4xx/5xx and ignores token counts", () => {
     assert.equal(httpStatusOf("OpenAI API error (429): slow down"), 429)
     assert.equal(httpStatusOf('{"error":{"code":503}}'), 503)
     assert.equal(httpStatusOf("got status: 502 Bad Gateway"), 502)
@@ -208,7 +208,7 @@ describe("出错行写人话：状态码 → 简短原因，服务返回的原�
     assert.equal(httpStatusOf("This model's maximum context length is 128000 tokens"), null)
     assert.equal(httpStatusOf("200 OK"), null)
   })
-  test("PiTurnError：原因后面一个灰字「详情」开关（aria-expanded / aria-controls），原文默认收起、等宽、能滚；「重新回答」可以不给", () => {
+  test("PiTurnError: detail disclosure (aria-expanded/aria-controls), collapsed scrollable mono pre, optional Regenerate", () => {
     assert.match(lines, /detail\?: string/)
     assert.match(lines, /aria-expanded=\{open\}\s+aria-controls=\{detailId\}/)
     assert.match(lines, /id=\{detailId\} hidden=\{!open\} data-pi-part="turn-error-detail"/)
@@ -218,89 +218,89 @@ describe("出错行写人话：状态码 → 简短原因，服务返回的原�
   })
 })
 
-describe("出错回合的重试：pi 的 regenerate 是把上一条用户消息再发一遍（追加），呈现层把出错那轮折进重试那轮", () => {
+describe("retried failed turns: folds exact-match resend attempts into the retry turn", () => {
   const user = (key, text, extra = {}) => ({ kind: "user", key, text, images: [], ...extra })
-  const said = (key) => ({ kind: "assistant", key, blocks: [{ kind: "text", text: "好了" }], stopReason: "stop" })
+  const said = (key) => ({ kind: "assistant", key, blocks: [{ kind: "text", text: "Done" }], stopReason: "stop" })
   const failed = (key, errorMessage = "overloaded_error") => ({ kind: "assistant", key, blocks: [], stopReason: "error", errorMessage })
   const views = (items) => turnViewsOf(splitTurns(items)).map((v) => ({ user: v.turn.user?.key, attempts: v.attempts.map((a) => a.user?.key) }))
 
-  test("出错的那轮被一字不差地重发过：折进重发那轮；连着出错几次都折进最后成功的那轮", () => {
-    assert.deepEqual(views([user("u1", "跑测试"), failed("a1"), user("u2", "跑测试 "), said("a2")]), [{ user: "u2", attempts: ["u1"] }])
-    assert.deepEqual(views([user("u1", "跑测试"), failed("a1"), user("u2", "跑测试"), failed("a2", "Connection error."), user("u3", "跑测试"), said("a3")]), [
+  test("exact-text retry folds failed attempt and consecutive failures into final turn", () => {
+    assert.deepEqual(views([user("u1", "Run tests"), failed("a1"), user("u2", "Run tests "), said("a2")]), [{ user: "u2", attempts: ["u1"] }])
+    assert.deepEqual(views([user("u1", "Run tests"), failed("a1"), user("u2", "Run tests"), failed("a2", "Connection error."), user("u3", "Run tests"), said("a3")]), [
       { user: "u3", attempts: ["u1", "u2"] },
     ])
   })
-  test("不折：没出错的、停止的、下一句不一样的、重发还没交给 pi 的（发送失败 / 排队 / 等重连）", () => {
+  test("does not fold non-errors, stops, different prompts, or undelivered retries", () => {
     const plain = [{ user: "u1", attempts: [] }, { user: "u2", attempts: [] }]
-    assert.deepEqual(views([user("u1", "跑测试"), said("a1"), user("u2", "跑测试"), said("a2")]), plain)
-    assert.deepEqual(views([user("u1", "跑测试"), failed("a1", "Operation aborted"), user("u2", "跑测试"), said("a2")]), plain)
-    assert.deepEqual(views([user("u1", "跑测试"), failed("a1"), user("u2", "换个思路"), said("a2")]), plain)
+    assert.deepEqual(views([user("u1", "Run tests"), said("a1"), user("u2", "Run tests"), said("a2")]), plain)
+    assert.deepEqual(views([user("u1", "Run tests"), failed("a1", "Operation aborted"), user("u2", "Run tests"), said("a2")]), plain)
+    assert.deepEqual(views([user("u1", "Run tests"), failed("a1"), user("u2", "Try another way"), said("a2")]), plain)
     for (const mark of [{ failed: "ack timeout" }, { queued: true, queueId: "q1" }, { outbox: true }])
-      assert.deepEqual(views([user("u1", "跑测试"), failed("a1"), user("u2", "跑测试", mark)]), plain, JSON.stringify(mark))
+      assert.deepEqual(views([user("u1", "Run tests"), failed("a1"), user("u2", "Run tests", mark)]), plain, JSON.stringify(mark))
   })
-  test("「重新回答」只挂在最近一个有回复的回合（重发的就是它）；后面跟着没回复的用户卡也是它；pi 在跑时哪都不挂", () => {
+  test("Regenerate attaches only to latest replied turn (and never while running)", () => {
     const turns = splitTurns([user("u1", "a"), failed("a1"), user("u2", "b"), failed("a2"), user("u3", "c", { failed: "ack timeout" })])
     assert.equal(retryTurnOf(turns, false), 1)
     assert.equal(retryTurnOf(turns, true), -1)
     assert.equal(retryTurnOf(splitTurns([user("u1", "a")]), false), -1)
   })
-  test("PiTranscript：按 turnViewsOf 渲染，折叠行在重试那轮的用户卡下；行里出错不再处处挂「重新回答」", () => {
+  test("PiTranscript renders via turnViewsOf with folded row under retried user card", () => {
     assert.match(transcript, /turnViewsOf\(turns\)\.map\(\(\{ turn, index: ti, attempts \}, vi\) =>/)
-    assert.match(transcript, /vi > 0 && "mt-\(--cw-space-6\)"/, "回合间距按渲染出来的位置算，第一轮被折掉时流顶不多空")
+    assert.match(transcript, /vi > 0 && "mt-\(--cw-space-6\)"/, "turn gap uses rendered index so folded first turn adds no top gap")
     assert.match(transcript, /attempts\.length > 0 && <RetriedAttempts attempts=\{attempts\} retrying=\{isRunningTurn\} renderItem=\{renderAttemptItem\} \/>/)
     assert.match(transcript, /`\$\{attempts\.length > 1 \? `Failed \$\{attempts\.length\} times` : "Previous attempt failed"\}, \$\{retrying \? "retrying" : "retried"\}`/)
     assert.match(transcript, /showRetry=\{ti === retryTurn\}/)
-    assert.match(transcript, /const retry = showRetry && replyMeta != null/, "回合中途出错、pi 自动重试接着跑的那条不挂")
-    assert.match(transcript, /replyMeta=\{null\}\s+showRetry=\{false\}/, "折叠里的过程不带操作行和「重新回答」")
+    assert.match(transcript, /const retry = showRetry && replyMeta != null/, "omit retry on mid-turn auto-retry errors")
+    assert.match(transcript, /replyMeta=\{null\}\s+showRetry=\{false\}/, "folded attempts omit action row and retry")
   })
 })
 
-describe("运行中 → 完成：行不跳、思考有计时、想完就收", () => {
+describe("running -> done: stable row alignment, thinking timer, auto-collapse", () => {
   const toolLine = lines.slice(lines.indexOf("export function PiToolLine"), lines.indexOf("export function PiExploreRows"))
   const exploreRows = lines.slice(lines.indexOf("export function PiExploreRows"))
 
-  test("轻工具行、探索明细不再有行首 spinner（跑完时整行左移 18px）；运行中的动词扫亮带，静态态不挂", () => {
+  test("light tool lines and explore rows drop leading spinner and shimmer while running", () => {
     assert.ok(toolLine.length > 0 && exploreRows.length > 0)
     for (const src of [toolLine, exploreRows]) assert.doesNotMatch(src, /<PiSpinner/)
     assert.match(lines, /data-pi-shimmer=\{on \? "" : undefined\}/)
     assert.match(toolLine, /const shimmer = !!running && !isStatic/)
     assert.match(exploreRows, /<Shimmer on=\{r\.running && !isStatic\}>/)
-    // 探索明细的动词不写进行态：运行中另外念出来
+    // Explore row verbs stay non-progressive; running state is announced via sr-only
     assert.match(exploreRows, /className="sr-only">\(running\)/)
   })
 
-  test("亮带只在没要求减少动效、也不是强制配色时画；颜色只取 currentColor 和令牌", () => {
+  test("shimmer respects reduced-motion/forced-colors and uses only currentColor and tokens", () => {
     assert.match(streamCss, /@media \(prefers-reduced-motion: no-preference\) and \(forced-colors: none\)/)
     assert.doesNotMatch(streamCss, /#[0-9a-f]{3,8}\b|rgba?\(|hsla?\(/i)
     assert.match(streamCss, /var\(--cw-text\)/)
     assert.match(lines, /import "\.\/stream\.css"/)
   })
 
-  test("思考中写已想了几秒（从容器观测到的开始时刻起）；想完的块默认收起，不等整个回合结束（打开页面时已想完的也一样），静态态照容器默认", () => {
+  test("live thinking shows elapsed seconds; completed block collapses by default unless static", () => {
     assert.match(lines, /function ThinkingElapsed\(\{ since \}: \{ since: number \}\)/)
     assert.match(lines, /const effective = userOpen \?\? \(live \|\| isStatic \? open : false\)/)
     assert.doesNotMatch(lines, /endedHere/)
     assert.match(transcript, /since=\{live \? thinkingSince\?\.get\(key\) : undefined\}/)
     assert.match(read("ui/src/pi/containers/TranscriptContainer.tsx"), /thinkingSince=\{thinkingSince\}/)
-    // kit：live 态的标题也画时长
+    // kit live header also renders duration
     const liveHead = thinkingKit.slice(thinkingKit.indexOf("const header = live ? ("), thinkingKit.indexOf(") : ("))
     assert.match(liveHead, /duration != null/)
   })
 
-  test("思考原文按 Markdown 画（PiThinkingText：换行照留，长词可断不撑宽），流式中同回复正文的稳定前缀 + 活动尾部", () => {
+  test("thinking text renders Markdown with wrap and streaming split", () => {
     assert.match(lines, /typeof body === "string" \? <PiThinkingText text=\{body\} streaming=\{live\} cut=\{cut\} fold=\{!live\} \/> : body/)
     assert.match(code(read(`${CONV}/PiProse.tsx`)), /<div data-pi-part="thinking-text" className="min-w-0 \[overflow-wrap:anywhere\]">/)
   })
 })
 
-describe("真实会话收尾", () => {
-  test("回复下的灰字不再展示模型名与 tok 标识，仅保留相对时间", () => {
+describe("real session polish", () => {
+  test("reply metadata hides model name and tok suffix, keeping relative time only", () => {
     const fn = transcript.slice(transcript.indexOf("function replyMeta("), transcript.indexOf("function SubagentRows("))
     assert.match(fn, /piAgoEn\(end,\s*now\)/)
     assert.doesNotMatch(fn, /piModelShort|\btok\b|totalTokens/)
   })
 
-  test(".js / .mjs / .cjs 的卡头是 JS 徽（不再冒充 TS），ts / jsx 照旧", async () => {
+  test(".js/.mjs/.cjs show JS badge while ts/jsx remain unchanged", async () => {
     const { fileKindOf } = await import("../ui/src/components/kit/diff/shared.ts")
     assert.deepEqual(["format.js", "a.mjs", "b.cjs", "c.ts", "d.mts", "e.tsx", "f.jsx"].map(fileKindOf), ["js", "js", "js", "ts", "ts", "tsx", "tsx"])
     for (const src of [diffCard, code(read("ui/src/pi/containers/PaneContainer.tsx"))]) {
@@ -313,8 +313,8 @@ describe("真实会话收尾", () => {
   })
 })
 
-describe("正文表格", () => {
-  test("格里的行内代码 / 文件 chip 只在词边界断（列至少容下整个 chip，文件名不断成两截）；正文里的 chip 仍任意处断", () => {
+describe("prose tables", () => {
+  test("inline code and file chips in table cells wrap only at word boundaries", () => {
     const prose = code(read(`${CONV}/PiProse.tsx`))
     assert.match(prose, /const CELL_CHIP = "\[&_\[data-stream-chip\]\]:\[word-break:normal\] \[&_\[data-stream-chip\]\]:\[overflow-wrap:break-word\]"/)
     assert.match(prose, /const TH = cn\([^\n]*TABLE_CELL_MIN, CELL_CHIP\)/)
@@ -323,8 +323,8 @@ describe("正文表格", () => {
   })
 })
 
-describe("画廊：s3-markdown（markdown 丰富的 live fixture）", () => {
-  test("标题、三层嵌套列表、8 行长表格、带语言 / 不带语言的代码块、引用、链接；失败的 bash 输出带 pi 的退出码尾行", async () => {
+describe("gallery: s3-markdown fixture", () => {
+  test("includes headings, 3-level list, 8-row table, fenced/unfenced code, quote, link, and failed bash exit trailer", async () => {
     const { default: fx } = await import("../ui/src/pi/dev/fixtures/live/s3-markdown.ts")
     assert.equal(fx.id, "s3-markdown")
     const blocks = fx.relay.transcript.items.flatMap((it) => (it.kind === "assistant" ? it.blocks : []))
@@ -334,10 +334,10 @@ describe("画廊：s3-markdown（markdown 丰富的 live fixture）", () => {
       .join("\n")
     assert.match(text, /^## /m)
     assert.match(text, /^### /m)
-    assert.match(text, /^ {5}- /m, "第三层列表")
-    assert.ok((text.match(/^\| .* \|$/gm) ?? []).length >= 10, "表头 + 分隔线 + 8 行")
+    assert.match(text, /^ {5}- /m, "level-3 nested list")
+    assert.ok((text.match(/^\| .* \|$/gm) ?? []).length >= 10, "header + separator + 8 rows")
     assert.match(text, /^```ts$/m)
-    assert.match(text, /^```\n✔/m, "没写语言的围栏")
+    assert.match(text, /^```\n✔/m, "code fence without language")
     assert.match(text, /^> /m)
     assert.match(text, /\]\(https:\/\//)
     const bash = blocks.filter((b) => b.kind === "tool" && b.name === "bash")
@@ -346,14 +346,14 @@ describe("画廊：s3-markdown（markdown 丰富的 live fixture）", () => {
   })
 })
 
-describe("第四轮：正式令牌", () => {
+describe("round 4: formal tokens", () => {
   const walk = (dir) =>
     fs
       .readdirSync(path.join(ROOT, dir), { withFileTypes: true })
       .flatMap((d) => (d.isDirectory() ? walk(`${dir}/${d.name}`) : /\.(tsx?|css)$/.test(d.name) ? [`${dir}/${d.name}`] : []))
   const mine = [CONV, "ui/src/components/kit/stream", "ui/src/components/kit/diff"].flatMap(walk)
 
-  test("临时变量 --stream-fg / STREAM_FG_SCOPE 不再出现；正文字色读 S2 的 --cw-pi-stream-fg（没有 Pi 主题时 = --cw-text）", () => {
+  test("temporary --stream-fg / STREAM_FG_SCOPE are gone; stream text reads --cw-pi-stream-fg", () => {
     assert.match(read("ui/src/components/pi/shared/pi-theme.css"), /--cw-pi-stream-fg:/)
     for (const file of mine) {
       const src = read(file)
@@ -373,7 +373,7 @@ describe("第四轮：正式令牌", () => {
     }
   })
 
-  test("卡里可点的行（终端卡头、卡脚展开条、审批选项、diff 文件头聚焦）的底读 --cw-pi-menu-hl（深色卡面上 --cw-row-hover 几乎看不出）", () => {
+  test("interactive rows use --cw-pi-menu-hl for hover/focus visibility", () => {
     const styles = code(read(`${CONV}/styles.ts`))
     assert.match(styles, /export const ROW_HL_HOVER = "hover:bg-\[color:var\(--cw-pi-menu-hl,var\(--cw-row-hover\)\)\]"/)
     assert.match(styles, /export const ROW_HL_FOCUS = "focus-visible:bg-\[color:var\(--cw-pi-menu-hl,var\(--cw-row-hover\)\)\]"/)
@@ -388,23 +388,23 @@ describe("第四轮：正式令牌", () => {
   })
 })
 
-describe("第四轮：思考原文按 Markdown 画", () => {
+describe("round 4: thinking renders as Markdown", () => {
   const prose = code(read(`${CONV}/PiProse.tsx`))
   const thinking = prose.slice(prose.indexOf("const THINKING_COMPONENTS"), prose.indexOf("const REMARK_PLUGINS"))
   const entry = prose.slice(prose.indexOf("export function PiThinkingText"), prose.indexOf("export interface PiProseProps"))
 
-  test("和回复同一条管线（MarkdownBlock / StreamingMarkdown），元素映射从 LookContext 取（默认回复）；流式中没闭合的围栏按各自外观画", () => {
+  test("shares MarkdownBlock/StreamingMarkdown pipeline via LookContext with custom openCode", () => {
     assert.match(prose, /const LookContext = createContext<MarkdownLook>\(REPLY_LOOK\)/)
     assert.match(prose, /const \{ components \} = useContext\(LookContext\)/)
     assert.match(prose, /const THINKING_LOOK: MarkdownLook = \{ components: THINKING_COMPONENTS, openCode: \(text\) => <ThinkingCode text=\{text\} \/> \}/)
     assert.match(prose, /\{tail\.open != null && look\.openCode\(tail\.open, tail\.lang\)\}/)
     assert.match(entry, /<LookContext\.Provider value=\{THINKING_LOOK\}>/)
     assert.match(entry, /const body = streaming \? <StreamingMarkdown text=\{text\} \/> : <MarkdownBlock content=\{cut \? closeOpenMarkdown\(text\) : text\} \/>/)
-    // 字号 / 字色随 kit 思考块（--cw-thinking-body），不套回复正文的排版
+    // Font size/color follow kit thinking block (--cw-thinking-body), not AgentProse
     assert.doesNotMatch(entry, /AgentProse/)
   })
 
-  test("弱化、紧凑：块间距 6、首尾不外撑；加粗 / 标题同阶段小标题；代码等宽、底色减淡、字色随思考正文；不放文件 chip、代码框头和真标题", () => {
+  test("compact muted styling without file chips, code headers, or real headings", () => {
     assert.match(prose, /const THINKING_BLOCK = "my-\(--cw-space-1-5\) first:mt-0 last:mb-0"/)
     assert.match(prose, /const THINKING_STRONG = "font-\(--cw-weight-semibold\) text-\(--cw-thinking-phase\)"/)
     assert.match(prose, /const THINKING_CODE_BG = "bg-\(--cw-code-chip-bg\)\/60"/)
@@ -416,7 +416,7 @@ describe("第四轮：思考原文按 Markdown 画", () => {
     assert.match(pre, /font-\(family-name:--cw-font-mono\) text-\(length:--cw-text-code\) leading-\[1\.5\] whitespace-pre-wrap \[overflow-wrap:anywhere\]/)
   })
 
-  test("画廊：s3-stopped 的思考有阶段标题、行内代码、代码段、要点；现在这一轮的思考流式到一半", async () => {
+  test("gallery: s3-stopped thinking has phase heading, inline code, code block, bullets, and live tail", async () => {
     const { default: fx } = await import("../ui/src/pi/dev/fixtures/live/s3-stopped.ts")
     const items = fx.relay.transcript.items
     const thoughts = items.flatMap((it) => (it.kind === "assistant" ? it.blocks : [])).filter((b) => b.kind === "thinking")
@@ -428,71 +428,71 @@ describe("第四轮：思考原文按 Markdown 画", () => {
   })
 })
 
-describe("第四轮：停在半路的行内标记（closeOpenInline）", () => {
-  test("停在行内代码中间：补上闭合，不露孤立的反引号；开了还没有字的去掉", () => {
-    assert.equal(closeOpenInline("关键是这一行：`total(items"), "关键是这一行：`total(items`")
-    assert.equal(closeOpenInline("用 `"), "用")
-    assert.equal(closeOpenInline("``a ` b"), "``a ` b``", "几个反引号开就几个闭")
-    assert.equal(closeOpenInline("`abc\n"), "`abc`\n", "结尾的换行照留")
+describe("round 4: partial inline markers (closeOpenInline)", () => {
+  test("closes open inline code or strips dangling opener", () => {
+    assert.equal(closeOpenInline("Key line: `total(items"), "Key line: `total(items`")
+    assert.equal(closeOpenInline("use `"), "use")
+    assert.equal(closeOpenInline("``a ` b"), "``a ` b``", "closes with matching backtick count")
+    assert.equal(closeOpenInline("`abc\n"), "`abc`\n", "preserves trailing newline")
   })
 
-  test("加粗同理（加粗里套着没闭合的行内代码时两层都补）；不像开头的 ** 不动", () => {
-    assert.equal(closeOpenInline("**注意"), "**注意**")
-    assert.equal(closeOpenInline("看 **"), "看")
-    assert.equal(closeOpenInline("**加粗 `code"), "**加粗 `code`**")
-    assert.equal(closeOpenInline("***很重要"), "***很重要***")
+  test("closes bold (and nested inline code); ignores non-opening **", () => {
+    assert.equal(closeOpenInline("**note"), "**note**")
+    assert.equal(closeOpenInline("see **"), "see")
+    assert.equal(closeOpenInline("**bold `code"), "**bold `code`**")
+    assert.equal(closeOpenInline("***important"), "***important***")
     assert.equal(closeOpenInline("a ** b"), "a ** b")
     assert.equal(closeOpenInline("2 * 3 = 6"), "2 * 3 = 6")
   })
 
-  test("只看最后一段：闭合了的、转义的、已收尾段落里的、围栏 / 缩进代码里的反引号都不动", () => {
-    for (const t of ["传 `null`、`0` 都不会触发", "a \\` b", "`abc\n\n", "```js\nconst a = `x", "    缩进代码 `x", "> 引用 `a\n> 续行` 完"]) {
+  test("only touches last block; leaves closed, escaped, fenced, and indented backticks alone", () => {
+    for (const t of ["passing `null` or `0` will not trigger", "a \\` b", "`abc\n\n", "```js\nconst a = `x", "    indented `x", "> quote `a\n> cont` done"]) {
       assert.equal(closeOpenInline(t), t, JSON.stringify(t))
     }
     assert.equal(closeOpenInline("a ` b\n\nc `d"), "a ` b\n\nc `d`")
-    assert.equal(closeOpenInline("前言\n\n```js\nconst a = 1\n```\n\n后面 `x"), "前言\n\n```js\nconst a = 1\n```\n\n后面 `x`")
-    assert.equal(closeOpenInline("- 一 `a\n- 二 `b"), "- 一 `a\n- 二 `b`", "列表项各自一块")
+    assert.equal(closeOpenInline("intro\n\n```js\nconst a = 1\n```\n\nlater `x"), "intro\n\n```js\nconst a = 1\n```\n\nlater `x`")
+    assert.equal(closeOpenInline("- one `a\n- two `b"), "- one `a\n- two `b`", "each list item is separate")
   })
 
-  test("只补截断的文字：流式的活动尾部、停止 / 出错 / 长度上限那轮的最后一块（最后是工具就不补）；正常结束的回复原样", () => {
+  test("applies only to truncated tail / cut stopReasons; leaves normal replies untouched", () => {
     const prose = code(read(`${CONV}/PiProse.tsx`))
     assert.match(prose, /return \{ head: closeOpenMarkdown\(split\.tail\), open: null, lang: "plain" \}/)
     assert.match(prose, /<MarkdownBlock content=\{cut \? closeOpenMarkdown\(markdown\) : markdown\} \/>/)
     assert.match(transcript, /const CUT_STOPS = new Set\(\["aborted", "error", "length"\]\)/)
     assert.match(transcript, /if \(item\.live \|\| !CUT_STOPS\.has\(item\.stopReason \?\? ""\)\) return -1/)
     assert.match(transcript, /if \(b\.kind !== "text" && b\.kind !== "thinking"\) return -1/)
-    assert.equal((transcript.match(/cut=\{i === cutAt\}/g) ?? []).length, 2, "思考块和正文都接")
+    assert.equal((transcript.match(/cut=\{i === cutAt\}/g) ?? []).length, 2, "wired to both thinking and prose")
   })
 })
 
-describe("第四轮：终端视图", () => {
+describe("round 4: terminal pane", () => {
   const pane = code(read(`${CONV}/PiTerminalPane.tsx`))
   const container = code(read("ui/src/pi/containers/PaneContainer.tsx"))
 
-  test("终端视图列本会话跑过的命令（第五轮：terminalSessionItems，不按保留期移出；tray 的「终端 N」才看保留期）", () => {
+  test("lists session commands via terminalSessionItems without retention eviction", () => {
     assert.match(container, /terminalSessionItems\(items, relay\.terminalItems, busy\)\.map\(withExitTrailer\)/)
     assert.doesNotMatch(container, /visibleTerminalItems|terminalOpen/)
   })
 
-  test("空态只留给真没跑过命令的会话（第五轮去掉「都已结束」那一种）", () => {
+  test("empty state is only shown when session genuinely ran no commands", () => {
     assert.match(container, /<PiTerminalPane items=\{terminals\} now=\{now\}/)
     assert.doesNotMatch(container, /ranCount/)
-    assert.match(pane, /\{unloaded \? "会话还没载入" : "这个会话还没有运行命令"\}/)
-    assert.doesNotMatch(pane, /都已结束|ranCount/)
-    assert.doesNotMatch(pane, /结束的命令保留 30 秒/)
+    assert.match(pane, /\{unloaded \? __piT\("Session hasn’t loaded yet"\) : __piT\("No commands run in this session yet"\)\}/)
+    assert.doesNotMatch(pane, /\u90fd\u5df2\u7ed3\u675f|ranCount/)
+    assert.doesNotMatch(pane, /\u7ed3\u675f\u7684\u547d\u4ee4\u4fdd\u7559 30 \u79d2/)
   })
 
-  test("没载入的会话（只点选了本机记录，正文里的工具调用只剩「调用 bash」字样）：终端 / 改动的空态写「会话还没载入」，不说没跑过 / 没改过", () => {
+  test("unloaded session empty states say 'Session hasn’t loaded yet' in terminal and changes panes", () => {
     assert.match(container, /const unloaded = !sessionLoaded\(relay\)/)
     assert.match(container, /<PiChangesPane files=\{files\} total=\{total\} variant=\{variant\} unloaded=\{unloaded\}(?: onOpenFile=\{[^}]+\})? \/>/)
     assert.match(container, /actions=\{terminalActions\} unloaded=\{unloaded\} \/>/)
-    assert.match(code(read(`${CONV}/PiChangesPane.tsx`)), /\{unloaded \? "会话还没载入" : "这个会话还没有编辑文件"\}/)
+    assert.match(code(read(`${CONV}/PiChangesPane.tsx`)), /\{unloaded \? t\("Session hasn’t loaded yet"\) : t\("No files edited in this session yet"\)\}/)
   })
 
-  test("画廊：s3-terminal-held 两条命令都过了保留期、照列实时条目；s3-terminal-ended 实时条目为空、从对话里重建 3 条", async () => {
+  test("gallery: s3-terminal-held retains live items; s3-terminal-ended rebuilds 3 from transcript", async () => {
     const { default: held } = await import("../ui/src/pi/dev/fixtures/live/s3-terminal-held.ts")
-    assert.equal(visibleTerminalItems(held.relay.terminalItems, held.now).length, 0, "胶囊口径：早已移出")
-    assert.deepEqual(terminalSessionItems(held.relay.transcript.items, held.relay.terminalItems), held.relay.terminalItems, "有实时条目就用实时条目")
+    assert.equal(visibleTerminalItems(held.relay.terminalItems, held.now).length, 0, "capsule retention already expired")
+    assert.deepEqual(terminalSessionItems(held.relay.transcript.items, held.relay.terminalItems), held.relay.terminalItems, "prefers live items when present")
     const { default: ended } = await import("../ui/src/pi/dev/fixtures/live/s3-terminal-ended.ts")
     assert.equal(ended.relay.terminalItems.length, 0)
     assert.equal(terminalToolBlocks(ended.relay.transcript.items).length, 3)
@@ -503,29 +503,29 @@ describe("第四轮：终端视图", () => {
   })
 })
 
-describe("第五轮：停止回合时被打断的命令（真实会话：流里写「失败 · Command aborted」，终端视图写「已取消」）", () => {
+describe("round 5: commands interrupted by stop show Cancelled", () => {
   const bash = (id, outputText) => ({ kind: "tool", id, name: "bash", argsText: "", input: { command: id }, outputText, state: "output-error" })
-  const items = (blocks) => [{ kind: "user", key: "u1", text: "跑", images: [] }, { kind: "assistant", key: "a1", stopReason: "toolUse", blocks }]
+  const items = (blocks) => [{ kind: "user", key: "u1", text: "run", images: [] }, { kind: "assistant", key: "a1", stopReason: "toolUse", blocks }]
 
-  test("结果是 pi 的停止样板（bash 接在已有输出后面，其余工具整段）：终端视图重建写「已取消」，命令自己失败的照旧", () => {
+  test("pi abort boilerplate rebuilds as aborted while real failures stay failed", () => {
     const rebuilt = terminalSessionItems(items([bash("sleep 20", "Command aborted"), bash("tail -f log", "line 1\n\nCommand aborted"), bash("node --test", "not ok 1\n\nCommand exited with code 1")]), [])
     assert.deepEqual(rebuilt.map((t) => t.state), ["aborted", "aborted", "failed"])
     assert.equal(abortedToolResult("Operation aborted"), true)
-    assert.equal(abortedToolResult("echo Command aborted\nexit 1"), false, "只认结尾的样板")
+    assert.equal(abortedToolResult("echo Command aborted\nexit 1"), false, "matches trailing boilerplate only")
   })
 
-  test("流里同一口径：工具的状态都走 streamToolStatus（停止打断的是灰字「已取消」；第六轮起写入 / 编辑 / 读取 / 其他工具也一样）", () => {
+  test("stream uses streamToolStatus for all tool kinds", () => {
     assert.match(tools, /if \(status === "failed" && abortedToolResult\(b\.outputText\)\) return "aborted"/)
     assert.match(transcript, /const status = streamToolStatus\(b, stopped\)/)
     assert.doesNotMatch(transcript, /\btoolStatus\(/)
   })
 })
 
-describe("第五轮：回合用时（S4 报告：排队消息插进正在跑的回合后，前一回合只算了 6 秒）", () => {
+describe("round 5: turn duration with steered queued message", () => {
   const T0 = 1_792_800_000_000
   const user = (key, at, extra = {}) => ({ kind: "user", key, text: key, images: [], ...(at != null ? { timestamp: at } : {}), ...extra })
   const bash = (id, state = "output-available") => ({ kind: "tool", id, name: "bash", argsText: "", input: { command: "sleep 90" }, outputText: "", state })
-  const reply = (key, startedAt, durationMs, stopReason, blocks = [{ kind: "text", text: "好了" }], extra = {}) => ({
+  const reply = (key, startedAt, durationMs, stopReason, blocks = [{ kind: "text", text: "Done" }], extra = {}) => ({
     kind: "assistant",
     key,
     blocks,
@@ -536,111 +536,111 @@ describe("第五轮：回合用时（S4 报告：排队消息插进正在跑的�
     timestamp: startedAt,
     ...extra,
   })
-  // 现场：sleep 90 那轮 6 秒时发出调用；工具跑完（第 96 秒）时排队的 steer 注入（时间戳比最后一个工具结果晚 2 ms），接着回下一轮
-  const sleepCall = (state) => reply("a1", T0 + 200, 5_800, "toolUse", [{ kind: "thinking", text: "先睡一会" }, bash("t1", state)])
+  // Scenario: sleep 90 issued at 6s; queued steer injected at 96.002s when tool finishes
+  const sleepCall = (state) => reply("a1", T0 + 200, 5_800, "toolUse", [{ kind: "thinking", text: "Wait briefly" }, bash("t1", state)])
   const steered = ({ toolState = "output-available", next = {} } = {}) =>
     splitTurns([user("u1", T0), sleepCall(toolState), user("u2", T0 + 96_002, next), reply("a2", T0 + 96_300, 3_000, "stop")])
 
-  test("前一回合算到插进来的消息注入为止（工具执行的 90 秒算进去）；接手的回合从它自己的时间戳算", () => {
+  test("previous turn runs until steered message injection; next turn starts at its own timestamp", () => {
     const turns = steered()
     assert.equal(turnDurationOf(turns, 0), 96_002)
     assert.equal(turnDurationOf(turns, 1), 99_300 - 96_002)
   })
 
-  test("平常的回合以一条助手消息收尾：终点就是它，后面隔多久才发的下一条不算", () => {
+  test("normal turn ends at assistant message regardless of gap before next user message", () => {
     const turns = splitTurns([user("u1", T0), sleepCall(), reply("a2", T0 + 96_100, 4_000, "stop"), user("u2", T0 + 3_600_000), reply("a3", T0 + 3_600_200, 1_000, "stop")])
     assert.equal(turnDurationOf(turns, 0), 100_100)
   })
 
-  test("工具跑到一半停止：回合以 aborted 消息收尾，按它算；工具还没出结果（pi 中途退出过）推不出终点，不出用时（不写只算到调用的 6 秒）", () => {
+  test("aborted mid-tool uses aborted message end; unfinished tool without stop yields null", () => {
     const stopped = splitTurns([user("u1", T0), sleepCall("output-error"), reply("a9", T0 + 40_000, 0, "aborted", []), user("u2", T0 + 7_200_000), reply("a2", T0 + 7_200_300, 1_000, "stop")])
     assert.equal(turnDurationOf(stopped, 0), 40_000)
     assert.equal(turnDurationOf(steered({ toolState: "input-available" }), 0), null)
   })
 
-  test("停止的那一端：按下停止就不算在跑，工具结果和停止收尾随后才到；之间不出用时（不先写「用时 3s」再改成 8s），收尾到了按它算", () => {
+  test("between stop click and abort settlement shows no duration until tail arrives", () => {
     assert.equal(turnDurationOf(splitTurns([user("u1", T0), sleepCall("input-available")]), 0), null)
-    assert.equal(turnDurationOf(splitTurns([user("u1", T0), sleepCall("output-error")]), 0), null, "工具结果先到、停止收尾还没到")
+    assert.equal(turnDurationOf(splitTurns([user("u1", T0), sleepCall("output-error")]), 0), null, "tool error arrived before stop tail")
     const tail = reply("a9", T0 + 8_000, 0, "error", [], { errorMessage: "The operation was aborted." })
     assert.equal(turnDurationOf(splitTurns([user("u1", T0), sleepCall("output-error"), tail]), 0), 8_000)
   })
 
-  test("下一条还没交到 pi（排队等注入、等重连、发送失败）：不当作前一回合收尾", () => {
-    for (const next of [{ queued: true, queueId: "q1" }, { status: "awaiting" }, { outbox: true }, { failed: "网络断开" }]) {
+  test("undelivered next message (queued/awaiting/outbox/failed) does not end previous turn", () => {
+    for (const next of [{ queued: true, queueId: "q1" }, { status: "awaiting" }, { outbox: true }, { failed: "Network disconnected" }]) {
       assert.equal(turnDurationOf(steered({ next }), 0), null, JSON.stringify(next))
     }
   })
 
-  test("排队期间 pi 还在前一回合：流尾还没交到 pi、也还没有回复的用户卡不算正在跑的回合（前一回合不出用时，计时照旧挂在它上面）", () => {
+  test("queued tail does not become running turn while pi is still executing previous turn", () => {
     const queued = splitTurns([user("u1", T0), sleepCall("input-available"), user("u2", undefined, { queued: true, queueId: "q1", status: "awaiting" })])
     assert.equal(runningTurnOf(queued, true), 0)
     assert.equal(runningTurnOf(queued, false), -1)
     const more = splitTurns([user("u1", T0), sleepCall("input-available"), user("u2", undefined, { outbox: true }), user("u3", undefined, { failed: "x" })])
     assert.equal(runningTurnOf(more, true), 0)
-    assert.equal(runningTurnOf(splitTurns([user("u1", T0), sleepCall(), user("u2", T0 + 96_002)]), true), 1, "pi 收下了就是它在跑")
-    assert.equal(runningTurnOf(splitTurns([user("u1", T0), sleepCall(), user("u2", undefined, { status: "awaiting" }), reply("a2", T0 + 96_300, 0, undefined, [], { live: true })]), true), 1, "后面已经有回复的照常")
+    assert.equal(runningTurnOf(splitTurns([user("u1", T0), sleepCall(), user("u2", T0 + 96_002)]), true), 1, "accepted by pi counts as running")
+    assert.equal(runningTurnOf(splitTurns([user("u1", T0), sleepCall(), user("u2", undefined, { status: "awaiting" }), reply("a2", T0 + 96_300, 0, undefined, [], { live: true })]), true), 1, "turn with reply runs normally")
     assert.match(transcript, /const runningTurn = runningTurnOf\(turns, running != null\)/)
     assert.match(transcript, /const isRunningTurn = ti === runningTurn/)
     assert.match(transcript, /const duration = isRunningTurn \? null : turnDurationOf\(turns, ti\)/)
   })
 
-  test("容器同一口径：排队的消息在流尾时，运行行的起点和默认展开仍是 pi 在跑的那一回合", () => {
+  test("container parity: queued tail keeps turnStartOf and liveExpandedOf on active turn", () => {
     const relayItems = [
-      { kind: "user", key: "u1", text: "睡 90 秒", images: [], timestamp: T0 },
-      { kind: "assistant", key: "a1", live: true, startedAt: T0 + 200, blocks: [{ kind: "thinking", text: "先睡一会" }, bash("t1", "input-available")] },
-      { kind: "user", key: "e1", text: "看到后回复收到", images: [], echo: "看到后回复收到", cid: "c1", status: "awaiting" },
+      { kind: "user", key: "u1", text: "sleep 90s", images: [], timestamp: T0 },
+      { kind: "assistant", key: "a1", live: true, startedAt: T0 + 200, blocks: [{ kind: "thinking", text: "Wait briefly" }, bash("t1", "input-available")] },
+      { kind: "user", key: "e1", text: "reply received when seen", images: [], echo: "reply received when seen", cid: "c1", status: "awaiting" },
     ]
     assert.equal(turnStartOf(relayItems), T0)
     assert.deepEqual(liveExpandedOf(relayItems, { running: true, waiting: false, paneOpen: false }), ["a1:0", "t1"])
-    const failedTail = [...relayItems.slice(0, 2), { kind: "user", key: "e2", text: "x", images: [], echo: "x", failed: "网络断开" }]
+    const failedTail = [...relayItems.slice(0, 2), { kind: "user", key: "e2", text: "x", images: [], echo: "x", failed: "Network disconnected" }]
     assert.equal(turnStartOf(failedTail), T0)
   })
 })
 
 const approvalCard = code(read(`${CONV}/PiApprovalCard.tsx`))
 
-describe("第五轮：说法统一（工具审批「等你批准」，提问 / 弹窗「等你回答」）", () => {
-  test("终端卡卡在审批前写 Awaiting approval；对话流目录里不再有「等你确认」", () => {
+describe("round 5: unified wording (tool approval vs question/dialog)", () => {
+  test("terminal card awaiting approval says Awaiting approval; no legacy confirmation wording remains", () => {
     assert.match(terminal, /case "waiting":\s*return \{ text: "Awaiting approval", attention: true \}/)
     for (const f of fs.readdirSync(path.join(ROOT, CONV))) {
-      if (/\.tsx?$/.test(f)) assert.doesNotMatch(read(`${CONV}/${f}`), /等你确认/, f)
+      if (/\.tsx?$/.test(f)) assert.doesNotMatch(read(`${CONV}/${f}`), /\u7b49\u4f60\u786e\u8ba4/, f)
     }
   })
 
-  test("审批卡卡头：工具审批「pi 在等你批准」、提问「pi 在等你回答」，读屏播报同口径；电脑上的旧式弹窗写「等你回答」", () => {
-    assert.match(approvalCard, /\{approval \? "pi 在等你批准" : "pi 在等你回答"\}/)
+  test("approval card header and screen reader announcement distinguish approval vs answer", () => {
+    assert.match(approvalCard, /\{approval \? __piT\("pi is waiting for your approval"\) : __piT\("pi is waiting for your answer"\)\}/)
     assert.match(approvalCard, /approval: dialogIsApproval\(dialog\),/)
-    assert.match(approvalCard, /电脑上有一个弹窗在等你回答 · 已等/)
-    const gate = approvalAnnounceStep(APPROVAL_ANNOUNCE_IDLE, { dialogId: "d1", active: true, question: "允许执行 bash？", remainingMs: null, approval: true })
-    assert.equal(gate.text, "pi 在等你批准：允许执行 bash？")
-    const ask = approvalAnnounceStep(APPROVAL_ANNOUNCE_IDLE, { dialogId: "d2", active: true, question: "选一个", remainingMs: null })
-    assert.equal(ask.text, "pi 在等你回答：选一个")
+    assert.match(approvalCard, /A popup on your computer is waiting for your answer · waiting for /)
+    const gate = approvalAnnounceStep(APPROVAL_ANNOUNCE_IDLE, { dialogId: "d1", active: true, question: "Allow bash?", remainingMs: null, approval: true })
+    assert.equal(gate.text, "pi is waiting for your approval: Allow bash?")
+    const ask = approvalAnnounceStep(APPROVAL_ANNOUNCE_IDLE, { dialogId: "d2", active: true, question: "Pick one", remainingMs: null })
+    assert.equal(ask.text, "pi is waiting for your answer: Pick one")
   })
 })
 
-describe("第五轮：停止回合后没答的卡（S2 报告：回执写成「已在其他设备回答」）", () => {
+describe("round 5: unanswered card after turn stop", () => {
   const T0 = 1_792_800_000_000
   const dialog = { dialogId: "d1", startedAt: T0, timeout: 120_000, answerable: true }
   const asking = [
-    { kind: "user", key: "u1", text: "问我一个问题", images: [], timestamp: T0 - 5_000 },
+    { kind: "user", key: "u1", text: "Ask me a question", images: [], timestamp: T0 - 5_000 },
     { kind: "assistant", key: "a1", stopReason: "toolUse", startedAt: T0 - 4_000, blocks: [] },
   ]
   const stoppedTail = [...asking, { kind: "assistant", key: "a2", stopReason: "aborted", startedAt: T0 + 30_050, blocks: [] }]
   const closedAt = T0 + 30_000
   const closed = approvalEndedOf(dialog, null, [], closedAt).receipt
 
-  test("卡先消失、aborted 收尾随后到：写「回合已停止」；先到也一样", () => {
-    assert.equal(closed.status, "answered-elsewhere", "关闭那一刻只知道不是本页答的")
+  test("card disappears before/after aborted tail: resolves to stopped", () => {
+    assert.equal(closed.status, "answered-elsewhere", "at close time only known not answered here")
     assert.equal(endedReceiptView(closed, dialog, stoppedTail, closedAt)?.status, "stopped")
     assert.equal(endedReceiptView(closed, dialog, stoppedTail, closedAt + 5_000)?.status, "stopped")
   })
 
-  test("看不出停止：关掉不到 1 秒先不写（不先说「别处回答」再改口），过了才写「已在其他设备回答」", () => {
+  test("unknown close reason waits briefly before showing answered-elsewhere", () => {
     assert.equal(endedReceiptView(closed, dialog, asking, closedAt), null)
     assert.equal(endedReceiptView(closed, dialog, asking, closedAt + APPROVAL_REASON_WAIT_MS)?.status, "answered-elsewhere")
   })
 
-  test("停在卡上（工具执行里）：pi 把紧接着的模型调用记成 error + AbortSignal 原文，也是停止；真出错不算", () => {
+  test("stopped mid-tool error + AbortSignal text counts as stopped; real error does not", () => {
     const abortedCall = { kind: "assistant", key: "a2", stopReason: "error", errorMessage: "The operation was aborted.", startedAt: T0 + 30_006, blocks: [] }
     assert.equal(endedReceiptView(closed, dialog, [...asking, abortedCall], closedAt)?.status, "stopped")
     const failed = { ...abortedCall, errorMessage: "529 Overloaded" }
@@ -648,18 +648,18 @@ describe("第五轮：停止回合后没答的卡（S2 报告：回执写成「�
     assert.equal(endedReceiptView(closed, dialog, [...asking, failed], closedAt + APPROVAL_REASON_WAIT_MS)?.status, "answered-elsewhere")
   })
 
-  test("开卡以前的 aborted（上一回合停止的）不算；拒绝 / 超时照旧", () => {
+  test("older aborted turn ignored; denied/expired unchanged", () => {
     const older = [{ kind: "assistant", key: "a0", stopReason: "aborted", startedAt: T0 - 60_000, blocks: [] }]
     assert.equal(endedReceiptView(closed, dialog, older, closedAt + APPROVAL_REASON_WAIT_MS)?.status, "answered-elsewhere")
-    const denied = approvalEndedOf(dialog, null, [{ dialogId: "d1", note: "不用了" }], closedAt).receipt
+    const denied = approvalEndedOf(dialog, null, [{ dialogId: "d1", note: "No thanks" }], closedAt).receipt
     assert.equal(endedReceiptView(denied, dialog, stoppedTail, closedAt)?.status, "denied")
     const expired = approvalEndedOf(dialog, null, [], T0 + 120_000).receipt
     assert.equal(endedReceiptView(expired, dialog, stoppedTail, T0 + 120_000)?.status, "expired")
   })
 
-  test("卡上：提问写「回合已停止，未作答」、工具审批写「未批准」，是结束态（不挡输入框、8 秒后消失）；容器每次渲染重算", () => {
+  test("card renders stopped receipt (unblocking composer for 8s) and container recomputes each render", () => {
     assert.match(approvalCard, /if \(state === "stopped"\) \{/)
-    assert.match(approvalCard, /\{dialogIsApproval\(dialog\) \? "回合已停止，未批准" : "回合已停止，未作答"\}/)
+    assert.match(approvalCard, /\{dialogIsApproval\(dialog\) \? __piT\("Turn stopped, not approved"\) : __piT\("Turn stopped, no answer"\)\}/)
     const view = dialogCardState(dialog, { dialogId: "d1", status: "stopped", at: closedAt }, closedAt)
     assert.equal(view.blocksComposer, false)
     assert.equal(view.hideAt, closedAt + 8_000)
@@ -668,7 +668,7 @@ describe("第五轮：停止回合后没答的卡（S2 报告：回执写成「�
   })
 })
 
-describe("第五轮：终端历史从对话里的命令卡重建（页面重开后保留期外的命令也在，空态只给真没跑过命令的会话）", () => {
+describe("round 5: rebuild terminal history from transcript command cards", () => {
   const T0 = 1_792_800_000_000
   const cmd = (id, command, outputText, extra = {}) => ({ kind: "tool", id, name: "bash", argsText: "", input: { command }, outputText, state: "output-available", ...extra })
   const turn = (key, blocks) => ({ kind: "assistant", key, blocks, stopReason: "toolUse", startedAt: T0, timestamp: T0 })
@@ -687,11 +687,11 @@ describe("第五轮：终端历史从对话里的命令卡重建（页面重开�
     ...extra,
   })
 
-  test("按对话里的先后列；结果只读工具块（成功 / 失败 / 超时 / 已取消），没有起止时刻就不编", () => {
+  test("orders by transcript; maps states without fabricating missing timestamps", () => {
     const items = [
-      { kind: "user", key: "u1", text: "跑", images: [], timestamp: T0 },
+      { kind: "user", key: "u1", text: "run", images: [], timestamp: T0 },
       turn("a1", [
-        { kind: "text", text: "先跑：" },
+        { kind: "text", text: "Running first:" },
         cmd("ok", "npm test", "\u001b[32mpass\u001b[0m\n", { stderr: "warn" }),
         { kind: "tool", id: "rd", name: "read", input: { path: "a.ts" }, outputText: "x", state: "output-available" },
       ]),
@@ -706,16 +706,16 @@ describe("第五轮：终端历史从对话里的命令卡重建（页面重开�
     const list = terminalSessionItems(items, [])
     assert.deepEqual(list.map((t) => [t.id, t.state]), [["ok", "succeeded"], ["bad", "failed"], ["slow", "timed_out"], ["stop", "aborted"], ["ok2", "succeeded"], ["ok3", "failed"]])
     assert.equal(list[0].command, "npm test")
-    assert.equal(list[0].output, "pass", "输出照胶囊的窗口规整（去 ANSI、去尾换行）")
+    assert.equal(list[0].output, "pass", "normalizes output (strips ANSI and trailing newline)")
     assert.equal(list[0].stderr, "warn")
-    assert.deepEqual([list[0].startedAt, list[0].endedAt, list[0].durationMs], [null, null, null], "页面重开后没有起止时刻：不写耗时")
+    assert.deepEqual([list[0].startedAt, list[0].endedAt, list[0].durationMs], [null, null, null], "omits duration when timestamps absent")
     assert.equal(list[0].inferredEnd, false)
-    assert.equal(list[1].exitCode, undefined, "退出码只认工具块字段；结尾行由容器按流里的卡取（splitExitTrailer）")
+    assert.equal(list[1].exitCode, undefined, "reads exitCode field only; trailer handled by splitExitTrailer in container")
     assert.equal(list[4].exitCode, 0)
     assert.equal(list[5].exitCode, 1)
   })
 
-  test("被拒绝 / 在等审批 / 排队的没跑过，不列；还没出结果的只在回合在跑时按运行中列", () => {
+  test("omits denied/waiting/queued commands; unfinished shows running only during active turn", () => {
     const items = [
       turn("a1", [
         cmd("deny", "rm -rf /", "", { state: "denied" }),
@@ -726,13 +726,13 @@ describe("第五轮：终端历史从对话里的命令卡重建（页面重开�
         cmd("run", "npm run e2e", "partial", { state: "input-available" }),
       ]),
     ]
-    assert.deepEqual(terminalSessionItems(items, []), [], "回合不在跑：断在半路的不冒充运行中")
+    assert.deepEqual(terminalSessionItems(items, []), [], "idle turn does not fake running state")
     const busy = terminalSessionItems(items, [], true)
-    assert.deepEqual(busy.map((t) => [t.id, t.state]), [["run", "running"]], "页面重开后实时帧还没来，先按运行中列（参数还在流的不列）")
-    assert.equal(busy[0].startedAt, null, "不拿当前时刻冒充开始时间")
+    assert.deepEqual(busy.map((t) => [t.id, t.state]), [["run", "running"]], "lists active command while excluding streaming args")
+    assert.equal(busy[0].startedAt, null, "does not fabricate start timestamp")
   })
 
-  test("有实时条目的用实时条目（同一个对象）；实时条目里对话还没有卡的接在最后，按开始时间", () => {
+  test("reuses live item object when present and appends live-only items sorted by startedAt", () => {
     const items = [turn("a1", [cmd("h1", "npm test", "old"), cmd("h2", "npm run lint", "old")])]
     const h2 = liveOf("h2", "npm run lint")
     const fresh2 = liveOf("n2", "b", { startedAt: T0 + 9_000, state: "running", endedAt: null, durationMs: null })
@@ -743,17 +743,17 @@ describe("第五轮：终端历史从对话里的命令卡重建（页面重开�
     assert.equal(list[0].output, "old")
   })
 
-  test("工具块对象不变就复用重建结果（流式每一批不重算整段输出）；同 id 的块只列一次", () => {
+  test("caches rebuilt entry by tool block identity and deduplicates matching ids", () => {
     const block = cmd("h1", "npm test", "x".repeat(10))
     const a = terminalSessionItems([turn("a1", [block])], [])
     const b = terminalSessionItems([turn("a1", [block]), turn("a2", [{ ...block }])], [])
     assert.equal(b.length, 1)
     assert.equal(a[0], b[0])
     const patched = terminalSessionItems([turn("a1", [{ ...block, outputText: "y" }])], [])
-    assert.equal(patched[0].output, "y", "块换了（relay 不可变更新）就重建")
+    assert.equal(patched[0].output, "y", "rebuilds when block reference changes")
   })
 
-  test("容器：退出码同流里的卡（结尾行 Command exited with code N 取出、从输出里去掉）；s3-terminal-ended 第一条写「失败 · 退出 1」", async () => {
+  test("container extracts exit trailer from rebuilt items (s3-terminal-ended first item exits 1)", async () => {
     const container = code(read("ui/src/pi/containers/PaneContainer.tsx"))
     assert.match(container, /const split = splitExitTrailer\(item\.output, item\.exitCode\)/)
     assert.match(container, /if \(item\.state === "running"\) return item/)
@@ -762,25 +762,25 @@ describe("第五轮：终端历史从对话里的命令卡重建（页面重开�
     const { default: ended } = await import("../ui/src/pi/dev/fixtures/live/s3-terminal-ended.ts")
     const [first] = terminalSessionItems(ended.relay.transcript.items, [])
     const m = /\n*Command exited with code (\d+)\s*$/.exec(first.output)
-    assert.equal(m?.[1], "1", "重建条目把结尾行原样带着，容器从这行取退出码")
+    assert.equal(m?.[1], "1", "rebuilt entry keeps trailing exit line for container")
     assert.match(first.output.slice(0, m.index), /ℹ fail 1$/)
   })
 })
 
-describe("第五轮：长思考（想完以后展开：限高 +「展开全文」，长代码段收起）", () => {
+describe("round 5: long completed thinking folds with Show more / Show less and folds long code blocks", () => {
   const prose = code(read(`${CONV}/PiProse.tsx`))
   const entry = prose.slice(prose.indexOf("export function PiThinkingText"), prose.indexOf("export interface PiProseProps"))
 
-  test("想完的思考（PiThinking 只在 !live 时给 fold）超过约 12 行收起：底部渐隐，下面一行灰字「Show more / Show less」", () => {
+  test("completed thinking folds past ~12 lines with Show more / Show less toggle", () => {
     assert.match(prose, /const THINKING_FOLD_PX = 240/)
     assert.match(entry, /<PiFold maxHeight=\{THINKING_FOLD_PX\} auto toggle=\{\(open, onToggle\) => <ThinkingFoldToggle open=\{open\} onToggle=\{onToggle\} label=\{open \? "Show less" : "Show more"\} \/>\}>/)
     assert.match(entry, /<ThinkingFoldContext\.Provider value>/)
     const toggle = prose.slice(prose.indexOf("function ThinkingFoldToggle"), prose.indexOf("function ThinkingCode"))
     assert.match(toggle, /aria-expanded=\{open\}/)
-    assert.match(toggle, /T_SECONDARY,\s+TOUCH_44_TEXT/, "灰字、点击区 ≥ 44")
+    assert.match(toggle, /T_SECONDARY,\s+TOUCH_44_TEXT/, "muted text with >=44px hit target")
   })
 
-  test("回复正文和思考共用一个折叠框（PiFold：auto 先量、首帧前收好，ResizeObserver 再量）；回复的开合钮照旧居中 chevron", () => {
+  test("prose and thinking share PiFold with auto measurement and ResizeObserver", () => {
     const fold = prose.slice(prose.indexOf("function PiFold("), prose.indexOf("export function PiProse("))
     assert.match(fold, /const measure = \(\) => setTall\(el\.scrollHeight > maxHeight \+ FOLD_SLACK\)/)
     assert.match(fold, /useLayoutEffect\(/)
@@ -789,7 +789,7 @@ describe("第五轮：长思考（想完以后展开：限高 +「展开全文�
     assert.match(prose, /aria-label=\{open \? "Show less" : "Show more"\}/)
   })
 
-  test("思考里的代码段：只在想完以后（ThinkingFoldContext）超过 12 行收起，流式中不收（新行要看得见，围栏闭合前后不跳）", () => {
+  test("code blocks inside thinking fold past 12 lines only after thinking completes", () => {
     const thinkingCode = prose.slice(prose.indexOf("function ThinkingCode"), prose.indexOf("const ThinkingHeading"))
     assert.match(prose, /const THINKING_CODE_FOLD = 12/)
     assert.match(thinkingCode, /const lines = fold \? text\.split\("\\n"\)\.length : 0/)
@@ -798,74 +798,74 @@ describe("第五轮：长思考（想完以后展开：限高 +「展开全文�
   })
 })
 
-describe("第五轮：流式补全扩到链接、删除线、表格行（closeOpenMarkdown）", () => {
-  test("删除线同加粗：补 ~~，开了没字的去掉；单个 ~ 不当标记", () => {
-    assert.equal(closeOpenInline("~~旧的写法"), "~~旧的写法~~")
-    assert.equal(closeOpenInline("看 ~~"), "看")
-    assert.equal(closeOpenInline("**粗 ~~删"), "**粗 ~~删~~**", "由内到外补")
-    assert.equal(closeOpenInline("约 ~5 分钟"), "约 ~5 分钟")
+describe("round 5: streaming completion for strikethrough, links, and tables (closeOpenMarkdown)", () => {
+  test("strikethrough closes ~~ or strips empty opener; single ~ is literal", () => {
+    assert.equal(closeOpenInline("~~old text"), "~~old text~~")
+    assert.equal(closeOpenInline("see ~~"), "see")
+    assert.equal(closeOpenInline("**bold ~~strike"), "**bold ~~strike~~**", "closes inner to outer")
+    assert.equal(closeOpenInline("about ~5 min"), "about ~5 min")
   })
 
-  test("结尾停在还看不出开关的标记字符上（闭合 ** 的第一个 *、`` 的第一个 `、行尾 \\）：先不画这串", () => {
-    assert.equal(closeOpenInline("**重要*"), "**重要**")
-    assert.equal(closeOpenInline("**重要 *"), "**重要**", "闭合字符紧贴着字")
-    assert.equal(closeOpenInline("~~旧~"), "~~旧~~")
+  test("hides ambiguous trailing marker chars (*, `, \\) until next char resolves them", () => {
+    assert.equal(closeOpenInline("**important*"), "**important**")
+    assert.equal(closeOpenInline("**important *"), "**important**", "closer stays tight against text")
+    assert.equal(closeOpenInline("~~old~"), "~~old~~")
     assert.equal(closeOpenInline("``a`"), "``a``")
     assert.equal(closeOpenInline("``"), "")
     assert.equal(closeOpenInline("C:\\"), "C:")
-    assert.equal(closeOpenInline("**重要** 说完"), "**重要** 说完")
+    assert.equal(closeOpenInline("**important** done"), "**important** done")
   })
 
-  test("链接：网址写到一半补 )（括号配对、标题引号先补）；链接文字写到一半 / 停在 ] 补成 [文字]()；] 后不是 ( 按字面", () => {
-    assert.equal(closeOpenInline("详见 [文档](https://exa"), "详见 [文档](https://exa)")
-    assert.equal(closeOpenInline("详见 [文档]("), "详见 [文档]()")
-    assert.equal(closeOpenInline("详见 [文档](https://x.com/a_(b"), "详见 [文档](https://x.com/a_(b))")
-    assert.equal(closeOpenInline('详见 [文档](https://x.com "标'), '详见 [文档](https://x.com "标")')
-    assert.equal(closeOpenInline("详见 [文"), "详见 [文]()")
-    assert.equal(closeOpenInline("详见 [文档]"), "详见 [文档]()")
-    assert.equal(closeOpenInline("详见 ["), "详见")
-    assert.equal(closeOpenInline("详见 [文档] 了"), "详见 [文档] 了")
-    assert.equal(closeOpenInline("**看 [文档](https://x"), "**看 [文档](https://x)**")
-    assert.equal(closeOpenInline("[**粗"), "[**粗**]()")
-    assert.equal(closeOpenInline("[a](b) 和 `c"), "[a](b) 和 `c`")
-    assert.equal(closeOpenInline("\\[不是链接"), "\\[不是链接")
+  test("links close partial URL/parens/title quotes and partial link text", () => {
+    assert.equal(closeOpenInline("see [docs](https://exa"), "see [docs](https://exa)")
+    assert.equal(closeOpenInline("see [docs]("), "see [docs]()")
+    assert.equal(closeOpenInline("see [docs](https://x.com/a_(b"), "see [docs](https://x.com/a_(b))")
+    assert.equal(closeOpenInline('see [docs](https://x.com "ti'), 'see [docs](https://x.com "ti")')
+    assert.equal(closeOpenInline("see [do"), "see [do]()")
+    assert.equal(closeOpenInline("see [docs]"), "see [docs]()")
+    assert.equal(closeOpenInline("see ["), "see")
+    assert.equal(closeOpenInline("see [docs] ok"), "see [docs] ok")
+    assert.equal(closeOpenInline("**see [docs](https://x"), "**see [docs](https://x)**")
+    assert.equal(closeOpenInline("[**bold"), "[**bold**]()")
+    assert.equal(closeOpenInline("[a](b) and `c"), "[a](b) and `c`")
+    assert.equal(closeOpenInline("\\[not a link"), "\\[not a link")
   })
 
-  test("任务清单：列表项只写到 [ ] / [x] 时先不画（不当链接、不露出 [x]），后面有字了照原文", () => {
+  test("task list hides bare checkbox opener until text arrives", () => {
     for (const t of ["- [", "- [ ", "- [x", "- [ ]", "- [x] "]) assert.equal(closeOpenMarkdown(t), "", JSON.stringify(t))
-    assert.equal(closeOpenMarkdown("- [x] 买菜"), "- [x] 买菜")
-    assert.equal(closeOpenMarkdown("步骤：\n- [ ]"), "步骤：\n")
+    assert.equal(closeOpenMarkdown("- [x] buy milk"), "- [x] buy milk")
+    assert.equal(closeOpenMarkdown("steps:\n- [ ]"), "steps:\n")
   })
 
-  test("只敲了块标记的最后一行先不画（不先把上一行变成 setext 标题、不先当段落里的 1.）；行尾有换行的照画", () => {
+  test("hides trailing bare block marker until newline or text arrives", () => {
     for (const [t, want] of [
-      ["步骤：\n-", "步骤：\n"],
-      ["步骤：\n- ", "步骤：\n"],
-      ["1. 一\n2.", "1. 一\n"],
+      ["steps:\n-", "steps:\n"],
+      ["steps:\n- ", "steps:\n"],
+      ["1. one\n2.", "1. one\n"],
       ["## ", ""],
       ["> ", ""],
-      ["前言\n\n|", "前言\n\n"],
+      ["intro\n\n|", "intro\n\n"],
     ]) {
       assert.equal(closeOpenMarkdown(t), want, JSON.stringify(t))
     }
-    assert.equal(closeOpenMarkdown("段落\n---\n"), "段落\n---\n")
+    assert.equal(closeOpenMarkdown("para\n---\n"), "para\n---\n")
   })
 
-  test("表格：分隔行没到 / 写到一半补成完整的（格数随表头、对齐照留）；最后一行只有 | 先不画；表头前得是空行 / 标题 / 开头", () => {
-    assert.equal(closeOpenTable("| 名称 | 说"), "| 名称 | 说\n| --- | --- |")
-    assert.equal(closeOpenTable("| 名称 | 说明 |\n"), "| 名称 | 说明 |\n| --- | --- |\n")
-    assert.equal(closeOpenTable("| 名称 | 说明 |\n| :-"), "| 名称 | 说明 |\n| :- | --- |")
-    assert.equal(closeOpenTable("| 名称 | 说明 |\n| :"), "| 名称 | 说明 |\n| :--- | --- |")
-    assert.equal(closeOpenTable("| 名称 | 说明 |\n| --- | --- |\n| a | b |\n|"), "| 名称 | 说明 |\n| --- | --- |\n| a | b |")
-    assert.equal(closeOpenTable("| 名称 | 说明 |\n| --- | --- |\n| a"), "| 名称 | 说明 |\n| --- | --- |\n| a", "半行照画（GFM 补空格）")
-    assert.equal(closeOpenTable("## 对比\n| a | b"), "## 对比\n| a | b\n| --- | --- |")
-    assert.equal(closeOpenTable("段落\n| a | b"), "段落\n| a | b", "段落续行里的 | 不动")
-    assert.equal(closeOpenTable("| a | b |\n| 不是分隔行"), "| a | b |\n| 不是分隔行")
-    assert.equal(closeOpenTable("```\n| a | b"), "```\n| a | b", "围栏里的不算")
-    assert.equal(closeOpenMarkdown("| **名"), "| **名**\n| --- |", "格里的行内标记先补，再补分隔行")
+  test("tables complete missing or partial separator rows and hide bare trailing |", () => {
+    assert.equal(closeOpenTable("| name | de"), "| name | de\n| --- | --- |")
+    assert.equal(closeOpenTable("| name | desc |\n"), "| name | desc |\n| --- | --- |\n")
+    assert.equal(closeOpenTable("| name | desc |\n| :-"), "| name | desc |\n| :- | --- |")
+    assert.equal(closeOpenTable("| name | desc |\n| :"), "| name | desc |\n| :--- | --- |")
+    assert.equal(closeOpenTable("| name | desc |\n| --- | --- |\n| a | b |\n|"), "| name | desc |\n| --- | --- |\n| a | b |")
+    assert.equal(closeOpenTable("| name | desc |\n| --- | --- |\n| a"), "| name | desc |\n| --- | --- |\n| a", "partial row stays visible")
+    assert.equal(closeOpenTable("## compare\n| a | b"), "## compare\n| a | b\n| --- | --- |")
+    assert.equal(closeOpenTable("para\n| a | b"), "para\n| a | b", "pipe in paragraph continuation untouched")
+    assert.equal(closeOpenTable("| a | b |\n| not a separator"), "| a | b |\n| not a separator")
+    assert.equal(closeOpenTable("```\n| a | b"), "```\n| a | b", "ignored inside fence")
+    assert.equal(closeOpenMarkdown("| **na"), "| **na**\n| --- |", "closes inline marker before adding separator")
   })
 
-  test("流式的活动尾部：围栏头那行没写完先不出代码框；一出来就按围栏的语言（卡头不改口），收尾的 ` / `` 不当代码；流式中不走 shiki", () => {
+  test("streaming active tail waits for fence header newline and skips shiki while streaming", () => {
     const prose = code(read(`${CONV}/PiProse.tsx`))
     assert.match(prose, /if \(!last\.raw\.includes\("\\n"\)\) return \{ head, open: null, lang: "plain" \}/)
     assert.match(prose, /const lang = last\.lang\?\.trim\(\)\.split\(\/\\s\+\/\)\[0\] \|\| "plain"/)
@@ -875,8 +875,8 @@ describe("第五轮：流式补全扩到链接、删除线、表格行（closeOp
   })
 })
 
-describe("第六轮：被停止的写入 / 编辑卡标「已取消」", () => {
-  test("接线：消息停在半路（用户停止）时没跑完的工具算已取消；diff 卡收 cancelled，读取 / 其他工具行尾灰字「已取消」，探查行不再转圈", () => {
+describe("round 6: stopped write/edit cards show Cancelled", () => {
+  test("wiring: unfinished tools on user stop map to aborted across diff, read, other, and explore rows", () => {
     assert.match(transcript, /const stopped = !item\.live && stoppedEnd\(item\.stopReason, item\.errorMessage\)/)
     assert.match(transcript, /cancelled=\{status === "aborted"\}/)
     assert.match(transcript, /trailing=\{status === "failed" \? "Failed" : status === "aborted" \? "Cancelled" : undefined\}/)
@@ -887,7 +887,7 @@ describe("第六轮：被停止的写入 / 编辑卡标「已取消」", () => {
     assert.match(diffCard, /\{failed \? "Failed" : "Cancelled"\}/)
   })
 
-  test("没有 patch 的 edit（失败 / 被停止 / 参数还在写）按参数画出要改的行；什么都画不出来时（停止时 pi 丢掉了半截参数）出一行字，不出空卡", () => {
+  test("edit without patch derives lines from args or falls back to single row instead of empty card", () => {
     assert.match(transcript, /const edits = patch \|\| content != null \? undefined : editsOf\(b\)/)
     assert.match(transcript, /if \(patch \|\| content != null \|\| edits\) \{\s*out\.push\(\s*<PiDiffCard/)
     assert.match(transcript, /const line = diffLineOf\(b, status === "running"\)/)
@@ -895,7 +895,7 @@ describe("第六轮：被停止的写入 / 编辑卡标「已取消」", () => {
   })
 })
 
-describe("第六轮：未载入会话的第一条消息（名册先于 harness_start 回执到达时被判「启动已取消」，消息丢失）", () => {
+describe("round 6: first message on unloaded session (roster before harness_start ack)", () => {
   const relay = read("ui/src/relay/useRelay.ts")
   const cut = (from, end) => {
     const at = relay.indexOf(from)
@@ -904,7 +904,7 @@ describe("第六轮：未载入会话的第一条消息（名册先于 harness_s
     assert.ok(tail, String(end))
     return relay.slice(at, at + tail.index + tail[0].length)
   }
-  // 跑 useRelay 里真正的 takePendingRooms / clearPending（切出源码、去掉类型、配假的 ref），不在测试里另抄一份
+  // Execute real takePendingRooms / clearPending extracted from useRelay with fake refs
   const takeSrc = cut("function takePendingRooms(", /\n\s*return found\r?\n\s*\}/)
   const clearSrc = cut("const clearPending = useCallback(", /\}, \[\]\)/)
   const starts = () => {
@@ -916,7 +916,7 @@ describe("第六轮：未载入会话的第一条消息（名册先于 harness_s
   const watch = (at) => ({ kind: "session", key: "s1", at, seen: new Set() })
   const roster = [{ id: "s1", deviceId: "d1", online: true }]
 
-  test("名册先到、回执还没回：成功结案的标记留给回执（回执凭它走「已结案」，不再判「启动已取消」）", () => {
+  test("roster arrives before ack: keeps resolved marker so ack does not report Startup canceled", () => {
     const s = starts()
     s.armingRef.current.d1 = watch(100)
     const started = s.takePendingRooms(roster)
@@ -926,7 +926,7 @@ describe("第六轮：未载入会话的第一条消息（名册先于 harness_s
     assert.equal(s.resolvedArmingAt.current.has(100), true)
   })
 
-  test("真正的取消 / 超时 / 掉线照旧清标记；回执先回、名册后到的标记没人认领，也不留", () => {
+  test("real cancel/timeout/disconnect clears marker; ack-before-roster leaves no orphan marker", () => {
     const cancelled = starts()
     cancelled.armingRef.current.d1 = watch(200)
     cancelled.resolvedArmingAt.current.add(200)
@@ -939,42 +939,42 @@ describe("第六轮：未载入会话的第一条消息（名册先于 harness_s
     assert.equal(acked.resolvedArmingAt.current.size, 0)
   })
 
-  test("接线：只有名册路径传 keepResolved；回执先认结案标记、再判「启动已取消」", () => {
+  test("wiring: only roster path passes keepResolved; ack checks resolvedArmingAt before Startup canceled", () => {
     assert.match(relay, /const clearPendingRef = useRef<\(deviceId: string, keepResolved\?: boolean\) => void>/)
     assert.match(relay, /const started = takePendingRooms\(list\)[\s\S]{0,400}for \(const item of started\) clearPendingRef\.current\(item\.deviceId, true\)/)
     const kept = relay.match(/clearPendingRef\.current\([^)]*\)/g).filter((call) => call.includes(", true"))
     assert.deepEqual(kept, ["clearPendingRef.current(item.deviceId, true)"])
     const begin = cut("const beginHarness = useCallback", /const flushLazySend = useCallback/)
     const resolved = begin.indexOf("if (resolvedArmingAt.current.has(at))")
-    assert.ok(resolved > 0 && resolved < begin.indexOf('error: "启动已取消"'))
+    assert.ok(resolved > 0 && resolved < begin.indexOf('error: t("Startup canceled")'))
   })
 })
 
-describe("对话流英文状态与紧凑终端卡回归", () => {
-  test("piAgoEn 输出英文相对时间、piAgo 仍保持中文（侧栏/设备列表不动）", () => {
+describe("stream English status and compact terminal card regressions", () => {
+  test("piAgoEn formats compact English relative time; piAgo uses English-first t() source strings", () => {
     const now = Date.UTC(2026, 9, 25, 12, 0, 0)
     assert.equal(piAgoEn(now - 20_000, now), "just now")
     assert.equal(piAgoEn(now - 5 * 60_000, now), "5m ago")
     assert.equal(piAgoEn(now - 3 * 3600_000, now), "3h ago")
     assert.equal(piAgoEn(now - 24 * 3600_000, now), "1d ago")
     assert.equal(piAgoEn(now - 10 * 24 * 3600_000, now), "Oct 15")
-    assert.equal(piAgo(now - 20_000, now), "刚刚")
-    assert.equal(piAgo(now - 5 * 60_000, now), "5 分钟前")
+    assert.equal(piAgo(now - 20_000, now), "Just now")
+    assert.equal(piAgo(now - 5 * 60_000, now), "5 minutes ago")
   })
 
-  test("piThinkSeconds 输出紧凑英文计时", () => {
+  test("piThinkSeconds formats compact English duration", () => {
     assert.equal(piThinkSeconds(6_000), "6s")
     assert.equal(piThinkSeconds(72_000), "1m 12s")
     assert.equal(piThinkSeconds(120_000), "2m")
   })
 
-  test("pi-theme.css 终端卡使用更紧凑的 10px 圆角与 6px 间距", () => {
+  test("pi-theme.css terminal card uses compact 10px radius and 6px vertical margin", () => {
     const theme = read("ui/src/components/pi/shared/pi-theme.css")
     assert.match(theme, /\[data-pi-part="terminal-card"\]\s*\{[^}]*margin-block:\s*6px;[^}]*border-radius:\s*10px;[^}]*corner-shape:\s*squircle;/s)
     assert.match(theme, /\[data-pi-part="terminal-card"\]\s*>\s*button\s*\{[^}]*border-top-left-radius:\s*9px;[^}]*border-top-right-radius:\s*9px;[^}]*corner-shape:\s*squircle;/s)
   })
 
-  test("pi-theme.css 对话流内终端卡 / diff 卡与正文最大行宽（--stream-inset）对齐且不缩小右侧面板", () => {
+  test("pi-theme.css aligns transcript terminal/diff cards with --stream-inset without shrinking right pane", () => {
     const theme = read("ui/src/components/pi/shared/pi-theme.css")
     assert.match(
       theme,
@@ -982,7 +982,7 @@ describe("对话流英文状态与紧凑终端卡回归", () => {
     )
   })
 
-  test("终端卡命令头部不换行并在溢出悬停时提供横向滑动条", () => {
+  test("terminal card command header stays single-line with hover horizontal scrollbar", () => {
     const theme = read("ui/src/components/pi/shared/pi-theme.css")
     assert.match(terminal, /data-pi-part="terminal-cmd-scroll"/)
     assert.match(terminal, /overflow-x-auto/)
@@ -999,9 +999,9 @@ describe("对话流英文状态与紧凑终端卡回归", () => {
     )
   })
 
-  test("PiApprovalCard 只读观察态保留选项预览并提供一键开启网页回答；单选支持就地自定义输入保留全部选项；自由输入聚焦且阻止空白提交", () => {
-    assert.match(approvalCard, /aria-label="选项预览"/)
-    assert.match(approvalCard, /开启网页回答/)
+  test("PiApprovalCard read-only state previews options with Enable web answering; inline custom input blocks blank submit", () => {
+    assert.match(approvalCard, /aria-label=\{__piT\("Options preview"\)\}/)
+    assert.match(approvalCard, /Enable web answering/)
     assert.match(approvalCard, /onEnableRemoteAnswer/)
     assert.match(approvalCard, /data-pi-part="approval-inline-input"/)
     assert.match(approvalCard, /hasInlineFreeText/)

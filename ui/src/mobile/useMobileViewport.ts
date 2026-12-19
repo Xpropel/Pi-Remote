@@ -2,18 +2,18 @@ import { useEffect, useRef, useState } from "react"
 import { isCompactHeight, isShortHeight } from "./model"
 
 /**
- * 第 3 章 §3.3 的键盘/视口状态机（移动壳专用，不动桌面 useKeyboardFrame）。
+ * Ch3 §3.3 keyboard/viewport state machine (mobile shell only; leaves desktop useKeyboardFrame untouched).
  *
- * 判定：
- * - 只在文本输入聚焦时进入键盘模式；
- * - 相对聚焦时的基线高度缩水 >= 120px，或高度比 <= 0.82；
- * - 高度差 <= 48px 持续 120ms 或焦点离开才退出（滞回，避免地址栏/键盘动画抖动）；
- * - 普通浏览状态不改 100dvh；仅键盘模式把 --app-height 临时写成 vv.height。
+ * Detection:
+ * - Enters keyboard mode only while a text input is focused;
+ * - Shrinks >= 120px from focus baseline height, or height ratio <= 0.82;
+ * - Exits only when height delta <= 48px for 120ms or focus leaves (hysteresis avoids address-bar/animation jitter);
+ * - Leaves 100dvh untouched during normal browsing; writes --app-height to vv.height only in keyboard mode.
  *
- * 定位：
- * - 键盘模式返回 visualViewport 的 height/offsetTop，壳用 fixed + top/height
- *   让 ComposerDock 底边正好贴在键盘顶边；
- * - 普通模式只返回 window.innerHeight 口径的可见高度，地址栏收展只让列表变高。
+ * Positioning:
+ * - Keyboard mode returns visualViewport height/offsetTop so the shell uses fixed + top/height
+ *   to keep ComposerDock flush above the keyboard;
+ * - Normal mode returns window.innerHeight visible height so address-bar collapse simply grows the list.
  */
 
 export type MobileViewport = {
@@ -115,7 +115,7 @@ export function useMobileViewport(): MobileViewport {
 
       const baseline = baselineRef.current || layoutHeight || visualHeight
       const gap = Math.max(baseline - visualHeight, baseline - layoutHeight)
-      // 允许双指缩放；放大时 visualViewport 变小不能误判成键盘。
+      // Allow pinch-zoom; shrinking visualViewport from zooming must not look like a keyboard.
       const zoomed = (vv?.scale ?? 1) > 1.01
       const entering = !zoomed && (gap >= ENTER_GAP || visualHeight / baseline <= ENTER_RATIO)
 
@@ -135,7 +135,7 @@ export function useMobileViewport(): MobileViewport {
         return
       }
 
-      // 已经在键盘模式：逐帧跟随 vv 的 height/offsetTop；退出走 120ms 滞回。
+      // Already in keyboard mode: follow vv height/offsetTop per frame; exit uses 120ms hysteresis.
       if (gap <= EXIT_GAP) {
         if (exitTimerRef.current === null) {
           exitTimerRef.current = window.setTimeout(() => {
@@ -158,7 +158,7 @@ export function useMobileViewport(): MobileViewport {
       rafRef.current = window.requestAnimationFrame(evaluate)
     }
 
-    // 普通浏览时页面滚动会触发 vv.scroll；只有键盘模式才需要逐帧跟 offsetTop。
+    // Normal scrolling triggers vv.scroll; only keyboard mode needs per-frame offsetTop tracking.
     const onVvScroll = () => {
       if (keyboardRef.current) schedule()
     }
@@ -166,14 +166,14 @@ export function useMobileViewport(): MobileViewport {
     const onFocusIn = (event: FocusEvent) => {
       if (!isTextInput(event.target)) return
       focusedRef.current = true
-      // 基线与「聚焦那一刻」比：Android resizes-content 会把 innerHeight 也一起缩小。
+      // Compare against height at focus time: Android resizes-content shrinks innerHeight too.
       baselineRef.current = Math.round(window.innerHeight) || Math.round(window.visualViewport?.height ?? 0)
       clearExit()
       schedule()
     }
 
     const onFocusOut = () => {
-      // 焦点在输入框之间移动时不要退出键盘模式。
+      // Do not exit keyboard mode when focus moves directly between text inputs.
       window.setTimeout(() => {
         if (isTextInput(document.activeElement)) return
         focusedRef.current = false

@@ -1,7 +1,7 @@
-// P3-4 @提及（路径引用注入）：触发解析 / 候选过滤 / transcript 收集 /
-// P7 B2e（决定 17）：读 ComposerCard.tsx 的接线用例删了，改查新界面 ComposerContainer（末尾一条）；mention.ts 的行为用例照旧。
-// 定版展开格式 / hasContent 口径的纯逻辑测试。不启动浏览器、不依赖 React；
-// Node ≥22.18 直接剥离 TS 类型 import .ts 源文件（与 chapter5-composer 同法）。
+// P3-4 @mention (path reference injection): trigger parsing / candidate filtering / transcript collection /
+// P7 B2e (decision 17): removed ComposerCard.tsx wiring test in favor of ComposerContainer (last test); mention.ts behavior tests stay.
+// Pure-logic tests for finalized expansion format and hasContent semantics (no browser, no React;
+// Node >=22.18 strips TS types when importing .ts sources directly).
 import test from "node:test"
 import assert from "node:assert/strict"
 import { readFileSync } from "node:fs"
@@ -23,29 +23,29 @@ const file = (path) => ({ path, label: mentionLabel(path) })
 
 /* ---------------- parseMentionTrigger ---------------- */
 
-test("提及触发：行首 @ 与空查询", () => {
+test("mention trigger: leading @ and empty query", () => {
   assert.deepEqual(parseMentionTrigger("@", 1), { start: 0, query: "" })
   assert.deepEqual(parseMentionTrigger("@sr", 3), { start: 0, query: "sr" })
 })
 
-test("提及触发：空白/中文后的 @ 触发，含路径字符的查询", () => {
-  const text = "打开 @src/App.tsx"
-  assert.deepEqual(parseMentionTrigger(text, text.length), { start: 3, query: "src/App.tsx" })
-  const cjk = "看@sr"
+test("mention trigger: @ after whitespace or CJK triggers with path characters", () => {
+  const text = "open @src/App.tsx"
+  assert.deepEqual(parseMentionTrigger(text, text.length), { start: 5, query: "src/App.tsx" })
+  const cjk = "\u770b@sr"
   assert.deepEqual(parseMentionTrigger(cjk, cjk.length), { start: 1, query: "sr" })
 })
 
-test("提及触发：邮箱型（ASCII 紧贴）不触发；token 后有空白即闭合", () => {
+test("mention trigger: email-like (adjacent ASCII) does not trigger; whitespace closes token", () => {
   const mail = "mail a@b.com"
   assert.equal(parseMentionTrigger(mail, mail.length), null)
   const closed = "@a b"
   assert.equal(parseMentionTrigger(closed, closed.length), null)
-  assert.equal(parseMentionTrigger("没有提及", 4), null)
+  assert.equal(parseMentionTrigger("no mention", 10), null)
   assert.equal(parseMentionTrigger("", 0), null)
 })
 
-test("提及触发：光标在 token 中间时只看到光标前", () => {
-  const text = "@src/App.tsx 后文"
+test("mention trigger: caret mid-token inspects only text before caret", () => {
+  const text = "@src/App.tsx after"
   assert.deepEqual(parseMentionTrigger(text, 4), { start: 0, query: "src" })
 })
 
@@ -53,12 +53,12 @@ test("提及触发：光标在 token 中间时只看到光标前", () => {
 
 const CANDIDATES = [file("src/App.tsx"), file("docs/apple.md"), file("src/banana.ts")]
 
-test("候选过滤：空查询回前 N 条（入参顺序）", () => {
+test("candidate filtering: empty query returns first N entries in input order", () => {
   assert.deepEqual(filterMentionFiles(CANDIDATES, "").map((f) => f.path), CANDIDATES.map((f) => f.path))
   assert.equal(filterMentionFiles(CANDIDATES, "", 2).length, 2)
 })
 
-test("候选过滤：文件名开头 > 文件名包含 > 路径包含，同档保序", () => {
+test("candidate filtering: filename prefix > filename contains > path contains, preserving order within tier", () => {
   assert.deepEqual(
     filterMentionFiles(CANDIDATES, "app").map((f) => f.path),
     ["src/App.tsx", "docs/apple.md"],
@@ -76,7 +76,7 @@ function toolBlock(input) {
   return { kind: "tool", id: Math.random().toString(36), name: "read", argsText: "", input, outputText: "", state: "output-available" }
 }
 
-test("transcript 收集：最近优先、去重，只认像文件的路径键", () => {
+test("transcript collection: most-recent-first, deduplicated, file-like path keys only", () => {
   const items = [
     {
       kind: "assistant",
@@ -102,14 +102,14 @@ test("transcript 收集：最近优先、去重，只认像文件的路径键", 
   )
 })
 
-test("transcript 收集：无工具入参时为空，不虚构", () => {
+test("transcript collection: empty when no tool inputs exist", () => {
   assert.deepEqual(collectTranscriptFiles([]), [])
-  assert.deepEqual(collectTranscriptFiles([{ kind: "assistant", key: "a", blocks: [{ kind: "text", text: "看 src/App.tsx" }] }]), [])
+  assert.deepEqual(collectTranscriptFiles([{ kind: "assistant", key: "a", blocks: [{ kind: "text", text: "see src/App.tsx" }] }]), [])
 })
 
-/* ---------------- viewed 记录与合并 ---------------- */
+/* ---------------- viewed history & merge ---------------- */
 
-test("FileViewer 查看记录：最近优先、重复只刷新次序", () => {
+test("FileViewer history: most-recent-first, duplicate refreshes order", () => {
   noteViewedFile("x/one.ts")
   noteViewedFile("y/two.ts")
   noteViewedFile("x/one.ts")
@@ -118,17 +118,17 @@ test("FileViewer 查看记录：最近优先、重复只刷新次序", () => {
   assert.equal(viewed[0].label, "one.ts")
 })
 
-test("候选合并：先到先得、按 path 去重", () => {
+test("candidate merge: first-seen wins, deduplicated by path", () => {
   const merged = mergeMentionCandidates([file("a/x.ts")], [file("a/x.ts"), file("b/y.ts")])
   assert.deepEqual(merged.map((f) => f.path), ["a/x.ts", "b/y.ts"])
 })
 
-test("查看记录按会话隔离（B-4）：A 房看过的文件不进 B 房", () => {
+test("viewed history isolated per session (B-4): files viewed in room A do not leak into room B", () => {
   noteViewedFile("proj-a/only-a.ts", "room-a")
   noteViewedFile("proj-b/only-b.ts", "room-b")
   assert.deepEqual(viewedMentionFiles("room-a").map((f) => f.path), ["proj-a/only-a.ts"])
   assert.deepEqual(viewedMentionFiles("room-b").map((f) => f.path), ["proj-b/only-b.ts"])
-  // 无房号登记走环境房槽（setViewedRoomKey 同步），不落到别的房
+  // Unscoped registration uses the ambient room slot (setViewedRoomKey) without spilling into other rooms
   setViewedRoomKey("room-b")
   noteViewedFile("proj-b/second.ts")
   assert.deepEqual(viewedMentionFiles("room-b").map((f) => f.path), ["proj-b/second.ts", "proj-b/only-b.ts"])
@@ -136,7 +136,7 @@ test("查看记录按会话隔离（B-4）：A 房看过的文件不进 B 房", 
   setViewedRoomKey("")
 })
 
-test("候选池整体截断（B-5）：多来源合并后不超过上限 20，先到先得", () => {
+test("candidate pool global cap (B-5): merged sources cap at 20, first-seen wins", () => {
   const many = (prefix, n) => Array.from({ length: n }, (_, i) => file(`${prefix}/${i}.ts`))
   const merged = mergeMentionCandidates(many("va", 15), many("vb", 15))
   assert.equal(merged.length, MENTION_CANDIDATE_MAX)
@@ -145,51 +145,51 @@ test("候选池整体截断（B-5）：多来源合并后不超过上限 20，�
   assert.deepEqual(merged.slice(15).map((f) => f.path), many("vb", 15).slice(0, 5).map((f) => f.path))
 })
 
-/* ---------------- expandMentionText（定版格式） ---------------- */
+/* ---------------- expandMentionText (finalized format) ---------------- */
 
-test("展开格式：正文后空一行逐行 @路径引用行", () => {
-  assert.equal(expandMentionText("正文", [file("src/App.tsx")]), "正文\n\n@src/App.tsx")
+test("expansion format: blank line after body followed by one @path line per reference", () => {
+  assert.equal(expandMentionText("Body", [file("src/App.tsx")]), "Body\n\n@src/App.tsx")
   assert.equal(
-    expandMentionText("正文", [file("a/x.ts"), file("b/y.ts")]),
-    "正文\n\n@a/x.ts\n@b/y.ts",
+    expandMentionText("Body", [file("a/x.ts"), file("b/y.ts")]),
+    "Body\n\n@a/x.ts\n@b/y.ts",
   )
 })
 
-test("展开格式：正文为空只有引用行；无引用原文返回", () => {
+test("expansion format: empty body outputs only reference lines; no refs returns body as-is", () => {
   assert.equal(expandMentionText("", [file("a/x.ts")]), "@a/x.ts")
-  assert.equal(expandMentionText("正文", []), "正文")
+  assert.equal(expandMentionText("Body", []), "Body")
   assert.equal(expandMentionText("", []), "")
 })
 
-/* ---------------- hasContent 口径（composerMachine） ---------------- */
+/* ---------------- hasContent semantics (composerMachine) ---------------- */
 
-test("hasContent：只有引用 chip、正文为空也可发送", () => {
+test("hasContent: mention chip alone with empty body can still be sent", () => {
   const only = deriveComposer({ draft: "", pendingFiles: 1 })
   assert.equal(only.state, "S1")
   assert.equal(only.canSend, true)
 })
 
-test("hasContent：引用清空后回落既有口径", () => {
+test("hasContent: clearing mentions falls back to existing behavior", () => {
   const none = deriveComposer({ draft: "", pendingFiles: 0 })
   assert.equal(none.state, "S0")
   assert.equal(none.canSend, false)
   assert.equal(none.blockReason, "empty")
 })
 
-test("hasContent：引用计入生成中/离线分流（S4/S5）", () => {
+test("hasContent: mentions count toward generating/offline routing (S4/S5)", () => {
   assert.equal(deriveComposer({ draft: "", pendingFiles: 2, generating: true }).state, "S4")
   assert.equal(deriveComposer({ draft: "", pendingFiles: 1, online: false }).state, "S5")
 })
 
-/* ---------------- 接线形状（源码断言，与 ui-sync 同法） ---------------- */
+/* ---------------- wiring checks (source assertions, same style as ui-sync) ---------------- */
 
-test("接线：useRelay 发送区按定版格式展开、facts 带 pendingFiles", () => {
+test("wiring: useRelay send path expands finalized format and facts include pendingFiles", () => {
   const source = readFileSync(new URL("../ui/src/relay/useRelay.ts", import.meta.url), "utf8")
-  assert.ok(source.includes("expandMentionText(text, attachedFiles)"), "sendText 应展开引用行")
-  assert.ok(source.includes("pendingFiles: pendingFiles.length"), "composerFacts 应带 pendingFiles 计数")
-  assert.ok(source.includes("pendingFilesRef.current.length > 0"), "纯引用应放行空正文守卫")
+  assert.ok(source.includes("expandMentionText(text, attachedFiles)"), "sendText should expand mention lines")
+  assert.ok(source.includes("pendingFiles: pendingFiles.length"), "composerFacts should include pendingFiles count")
+  assert.ok(source.includes("pendingFilesRef.current.length > 0"), "mention-only send should bypass empty-body guard")
 })
-test("接线（P7 B2e 改查新界面）：ComposerContainer 用 mention.ts 的候选与引用文案", () => {
+test("wiring (P7 B2e): ComposerContainer uses mention.ts candidate and label helpers", () => {
   const container = readFileSync(new URL("../ui/src/pi/containers/ComposerContainer.tsx", import.meta.url), "utf8")
   assert.match(container, /import \{ collectTranscriptFiles, mentionLabel, mergeMentionCandidates, viewedMentionFiles \} from "@\/chat\/composer\/mention"/)
 })

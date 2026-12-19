@@ -11,31 +11,31 @@ import { ContextMenu as ContextMenuPrimitive, DropdownMenu as DropdownMenuPrimit
 import { cn } from "@/lib/utils"
 
 /**
- * 菜单的行为层：
- * - static：纯 DOM，不接 Radix。用于目录、帧里的静态菜单、悬停卡 / 说明卡这类「只是长得像菜单」的卡。
- *   支持 CSS 悬停高亮、Submenu 悬停开合；没有键盘导航、Esc / 点外部关闭（这些交给消费方或改用 Radix 模式）。
- * - dropdown：MenuSurface 本身就是 Radix DropdownMenu.Content（默认带 Portal），放在 DropdownMenu.Root 里；
- *   MenuItem / MenuLabel / MenuSeparator / Submenu 自动换成 DropdownMenu 的对应原语。
- * - context：同上，换成 Radix ContextMenu。
+ * Menu behavior layer:
+ * - static: plain DOM without Radix. Used for catalogs, static menu frames, and menu-styled hover/explainer cards.
+ *   Supports CSS hover highlight and Submenu hover open/close; no keyboard navigation or Esc/outside-click dismiss (handled by consumer or Radix mode).
+ * - dropdown: MenuSurface renders as Radix DropdownMenu.Content (Portaled by default) inside DropdownMenu.Root;
+ *   MenuItem / MenuLabel / MenuSeparator / Submenu automatically map to their DropdownMenu primitives.
+ * - context: same as dropdown, mapped to Radix ContextMenu.
  */
 export type MenuKind = "static" | "dropdown" | "context"
 
 export interface MenuContextValue {
   kind: MenuKind
-  /** Radix 模式下子菜单是否也走 Portal（跟随所在 MenuSurface 的 portal） */
+  /** Whether submenus also render through a Portal in Radix mode (follows the enclosing MenuSurface portal setting) */
   portal: boolean
-  /** 本卡开启了 dimInactive：非活动项降色（#18 子菜单获得焦点时的父菜单） */
+  /** Card has dimInactive enabled: dims inactive items (#18 parent menu while submenu has focus) */
   dim: boolean
   /**
-   * 用户已在本卡里移动过指针或按过键。之后 highlighted / forced 这种「帧态强制高亮」让位给真实高亮，
-   * 避免出现两行同时高亮。
+   * User has moved the pointer or pressed a key inside this card. Afterwards, static forced highlight states
+   * yield to real hover/focus highlight so two rows are never highlighted at once.
    */
   interacted: boolean
 }
 
 const MenuContext = createContext<MenuContextValue>({ kind: "static", portal: true, dim: false, interacted: false })
 
-/** 菜单内部件读取所在卡的行为层 */
+/** Menu child components read the enclosing card behavior layer */
 export function useMenuContext(): MenuContextValue {
   return useContext(MenuContext)
 }
@@ -43,7 +43,7 @@ export function useMenuContext(): MenuContextValue {
 type DropdownContentProps = ComponentProps<typeof DropdownMenuPrimitive.Content>
 type SubContentProps = ComponentProps<typeof DropdownMenuPrimitive.SubContent>
 
-/** Radix 定位与关闭行为相关的属性（kind="static" 时忽略） */
+/** Radix positioning and dismiss props (ignored when kind="static") */
 type RadixContentOptions = Pick<
   DropdownContentProps,
   | "side"
@@ -63,25 +63,25 @@ type RadixContentOptions = Pick<
 >
 
 export interface MenuSurfaceProps extends ComponentProps<"div">, RadixContentOptions {
-  /** 行为层，默认 static（见 MenuKind） */
+  /** Behavior layer, defaults to static (see MenuKind) */
   kind?: MenuKind
   /**
-   * 打开时的初始焦点（Radix 默认放在菜单本身）。有搜索框的菜单在这里 event.preventDefault() 再把焦点给搜索框。
-   * radix-ui 的 Content 公开类型里没有这个属性，运行时由 Menu 的内部 Content 接收；kind="static" 和子菜单忽略。
+   * Initial focus on open (Radix defaults to the menu itself). Menus with a search box call event.preventDefault() here and focus the input.
+   * Absent from radix-ui's public Content types, accepted by Menu's internal Content at runtime; ignored when kind="static" or inside a submenu.
    */
   onOpenAutoFocus?: (event: Event) => void
-  /** 投影：menu = --cw-shadow-menu（右键菜单 / 下拉菜单，默认）；popover = --cw-shadow-popover（弹层 / 悬停卡） */
+  /** Shadow: menu = --cw-shadow-menu (context/dropdown menus, default); popover = --cw-shadow-popover (popovers/hover cards) */
   elevation?: "menu" | "popover"
-  /** 非活动项降色（#18 开、#17 关）。Radix 模式下通常传 dimInactive={子菜单是否打开} */
+  /** Dim inactive items (#18 on, #17 off). In Radix mode typically dimInactive={submenuOpen} */
   dimInactive?: boolean
-  /** Radix 模式是否走 Portal，默认 true；false 时渲染在原位（仍按 Popper 定位） */
+  /** Whether Radix mode renders inside a Portal, default true; false renders in place (still Popper-positioned) */
   portal?: boolean
   forceMount?: true
 }
 
 /**
- * 白底圆角卡 + 细描边（投影 token 里的 0.5px 外圈）+ 柔和投影。内边距 4（--cw-menu-pad，估计）。
- * 宽度由屏幕给（className="w-[223px]"）；不写时按内容自适应。所有菜单、弹层、悬停卡共用。
+ * Rounded white card + hairline stroke (0.5px outer ring in shadow token) + soft shadow. Padding 4 (--cw-menu-pad, estimated).
+ * Width is controlled by the screen (className="w-[223px]"); otherwise hugs content. Shared across menus, popovers, and hover cards.
  */
 export const menuSurfaceClass =
   "z-50 flex w-max min-w-0 flex-col rounded-(--cw-radius-popover) bg-(--cw-surface) p-[var(--cw-menu-pad,4px)] text-(length:--cw-text-md) leading-(--cw-leading-tight) text-(--cw-text) outline-none select-none"
@@ -91,10 +91,10 @@ export function menuShadowClass(elevation: "menu" | "popover" = "menu"): string 
 }
 
 /*
- * 菜单行的悬停 / 高亮 / 选中底（--cw-pi-menu-hl）与菜单内分隔线（--cw-pi-menu-divider），所有菜单式列表共用。
- * 令牌在 pi-theme.css；没加载到时回退成前景色按比例叠底（浅色 7% ≈ #EDEDED，深色 ≈ #303032），
- * 不能回退到 --cw-row-hover / --cw-divider-soft：它们在深色卡面 #222224 上几乎看不出来。
- * 类名必须整串写出来（Tailwind 只认源码里的字面类名，拼出来的不生成样式）。
+ * Menu row hover/highlight/selected fill (--cw-pi-menu-hl) and menu divider (--cw-pi-menu-divider), shared by menu-style lists.
+ * Tokens live in pi-theme.css; fallback blends foreground tint (~7% light = #EDEDED, dark ~#303032).
+ * Do not fall back to --cw-row-hover / --cw-divider-soft: they are nearly invisible on dark card surface #222224.
+ * Class names must appear verbatim (Tailwind only generates styles for literal class names in source).
  */
 export const MENU_ROW_HL = "bg-[color:var(--cw-pi-menu-hl,color-mix(in_srgb,var(--cw-text)_7%,transparent))]"
 export const MENU_ROW_HL_HOVER = "hover:bg-[color:var(--cw-pi-menu-hl,color-mix(in_srgb,var(--cw-text)_7%,transparent))]"
@@ -104,13 +104,13 @@ export const MENU_DIVIDER_BG = "bg-[color:var(--cw-pi-menu-divider,color-mix(in_
 export const MENU_DIVIDER_BORDER = "border-[color:var(--cw-pi-menu-divider,color-mix(in_srgb,var(--cw-text)_8%,transparent))]"
 
 interface SurfaceImplProps extends MenuSurfaceProps {
-  /** 内部用：Submenu 的子卡渲染成 Radix SubContent */
+  /** Internal: renders Submenu card as Radix SubContent */
   layer?: "content" | "sub-content"
-  /** 内部用：SubContent 的对齐 */
+  /** Internal: SubContent alignment */
   subAlign?: SubContentProps["align"]
 }
 
-/** MenuSurface 与 Submenu 子卡共用的实现 */
+/** Shared implementation for MenuSurface and Submenu sub-cards */
 export function MenuSurfaceImpl({
   kind = "static",
   elevation = "menu",
@@ -165,7 +165,7 @@ export function MenuSurfaceImpl({
   const body = <MenuContext.Provider value={ctx}>{children}</MenuContext.Provider>
   const dismiss = { onEscapeKeyDown, onPointerDownOutside, onFocusOutside, onInteractOutside }
   const collision = { avoidCollisions, collisionPadding, sticky, hideWhenDetached, loop }
-  // 只给根 Content（见 MenuSurfaceProps.onOpenAutoFocus）：公开类型里没有，按对象展开
+  // Root Content only (see MenuSurfaceProps.onOpenAutoFocus): omitted from public types, spread onto element
   const openFocus: object = onOpenAutoFocus ? { onOpenAutoFocus } : {}
 
   if (kind === "dropdown") {
@@ -216,7 +216,7 @@ export function MenuSurfaceImpl({
           {body}
         </ContextMenuPrimitive.SubContent>
       ) : (
-        // ContextMenu.Content 的 side / sideOffset / align 由 Radix 固定（贴指针位置）
+        // ContextMenu.Content side / sideOffset / align are fixed by Radix (anchored at pointer)
         <ContextMenuPrimitive.Content
           {...common}
           {...dismiss}
@@ -239,7 +239,7 @@ export function MenuSurfaceImpl({
   )
 }
 
-/** 菜单 / 弹层的白卡。kind="dropdown" | "context" 时它就是 Radix 的 Content。 */
+/** Card container for menus/popovers. Acts as Radix Content when kind="dropdown" | "context". */
 export function MenuSurface(props: MenuSurfaceProps) {
   return <MenuSurfaceImpl {...props} />
 }

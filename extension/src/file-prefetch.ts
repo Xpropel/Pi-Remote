@@ -1,13 +1,13 @@
 /**
- * 模型回复引用文件的自动预上传（file_cache_put）与写后失效（file_cache_invalidate）。
+ * Automatic prefetching of files referenced in model replies (file_cache_put) and write invalidation (file_cache_invalidate).
  *
- * 传输与安全纪律：
- *   - 只在助手消息完成（message_end）时异步触发，按 25ms 错峰发送，绝不阻塞实时对话事件；
- *   - 每条回复最多预上传 8 个文件，单文件上限 512 KB（大文件留给用户点击时按需 get_file 拉取，上限 5 MB）；
- *   - 严格走 resolveFileInRoot / readFileInRoot 路径监狱，只上传 cwd 内普通 UTF-8 文本或小图，跳过越界/二进制；
- *   - 加密房间（contentReady / roomKeyCache）绝不向中转预上传明文；
- *   - 本机按 (roomId, realPath, mtimeMs, size) 在 4 分钟内去重，不重复上传未改动的文件；
- *   - 工具 write/edit 完成后立即发送 file_cache_invalidate，避免 5 分钟内读到旧内容。
+ * Transport and safety rules:
+ *   - Triggered asynchronously only when an assistant message finishes (message_end), staggered at 25ms, never blocking live conversation events;
+ *   - At most 8 files prefetched per reply, max 512 KB per file (larger files are fetched on demand via get_file, up to 5 MB);
+ *   - Strictly goes through the resolveFileInRoot / readFileInRoot path jail; only uploads regular UTF-8 text or small images inside cwd, skipping out-of-bounds or binary files;
+ *   - Never prefetches plaintext to the relay for encrypted rooms (contentReady / roomKeyCache);
+ *   - Deduplicates locally by (roomId, realPath, mtimeMs, size) for 4 minutes to avoid re-uploading unchanged files;
+ *   - Sends file_cache_invalidate immediately after write/edit tools finish so stale content is not served within the 5-minute TTL.
  */
 
 import * as fs from "node:fs";
@@ -110,7 +110,7 @@ function cleanRefCandidate(raw: string, allowSpaces: boolean): string | null {
   return text;
 }
 
-/** 去掉围栏代码块（```...``` / ~~~...~~~），只扫描回复正文里的文件引用。 */
+/** Strip fenced code blocks (```...``` / ~~~...~~~) so only file references in reply prose are scanned. */
 function stripFencedCodeBlocks(markdown: string): string {
   const lines = String(markdown || "").split("\n");
   const out: string[] = [];
@@ -133,7 +133,7 @@ function stripFencedCodeBlocks(markdown: string): string {
   return out.join("\n");
 }
 
-/** 从助手回复 Markdown 文本中提取引用的文件路径（Markdown 链接、行内代码、正文裸路径）。 */
+/** Extract referenced file paths from assistant reply Markdown (Markdown links, inline code, bare prose paths). */
 export function extractFileRefsFromText(markdown: string, limit: number = PREFETCH_MAX_FILES_PER_MSG): string[] {
   const body = stripFencedCodeBlocks(markdown);
   if (!body.trim()) return [];
@@ -147,7 +147,7 @@ export function extractFileRefsFromText(markdown: string, limit: number = PREFET
     results.push(candidate);
   };
 
-  // 1. Markdown 链接 [label](href)
+  // 1. Markdown links [label](href)
   const linkRe = /!?\[[^\]]*\]\(([^)\r\n]+)\)/g;
   let m: RegExpExecArray | null;
   while ((m = linkRe.exec(body)) !== null && results.length < limit) {
@@ -156,13 +156,13 @@ export function extractFileRefsFromText(markdown: string, limit: number = PREFET
     push(cleanRefCandidate(rawHref, true));
   }
 
-  // 2. 行内代码 `path/to/file.ts:10-20`
+  // 2. Inline code `path/to/file.ts:10-20`
   const codeRe = /`([^`\r\n]{1,240})`/g;
   while ((m = codeRe.exec(body)) !== null && results.length < limit) {
     push(cleanRefCandidate(m[1], false));
   }
 
-  // 3. 正文裸路径（必须含 `/` 或 `\` 或 `file://`；跳过链接与行内代码已覆盖的文本）
+  // 3. Bare paths in prose (must contain `/`, `\`, or `file://`; skips text already covered by links and inline code)
   const plain = body.replace(linkRe, " ").replace(codeRe, " ");
   if (plain.includes("/") || plain.includes("\\")) {
     const bareRe =
@@ -239,7 +239,7 @@ function extractAssistantTextAndToolPaths(message: any): { text: string; toolPat
 }
 
 /**
- * 助手消息结束时，异步将回复中引用的文件预上传到中转端 5 分钟临时内存缓存。
+ * When an assistant message finishes, asynchronously prefetch referenced files into the relay's 5-minute in-memory cache.
  */
 export function bridgePrefetchMessageFiles(bridge: any, message: any) {
   if (!bridge || bridge.noFileCache) return;
@@ -284,7 +284,7 @@ export function bridgePrefetchMessageFiles(bridge: any, message: any) {
       } catch {
         return;
       }
-      // 再次检查连接状态（读盘后）
+      // Re-check connection state after reading from disk.
       if (!bridge.authed || bridge.noFileCache || bridge.roomId !== roomId) return;
       bridge.send({
         type: "file_cache_put",
@@ -305,7 +305,7 @@ export function bridgePrefetchMessageFiles(bridge: any, message: any) {
 }
 
 /**
- * 本机 write/edit 等修改类工具执行完成后，立即通知中转失效对应文件的 5 分钟临时缓存。
+ * Immediately notify the relay to invalidate the 5-minute temporary cache for files modified by local write/edit tools.
  */
 export function bridgeInvalidateFileCacheForTool(bridge: any, event: any) {
   if (!bridge || bridge.noFileCache || !bridge.authed || !bridge.roomId || !bridge.cwd) return;

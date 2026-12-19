@@ -188,8 +188,8 @@ test("Phase 2 & 3 Web UI pages integrate AI UI, Device Hub, File Pane, Usage Act
 
   const diffCard = read("ui/src/components/pi/conversation/PiDiffCard.tsx");
   assert.ok(diffCard.includes("middleTruncateText"));
-  assert.ok(diffCard.includes("打开完整文件"));
-  assert.ok(diffCard.includes("复制补丁"));
+  assert.ok(diffCard.includes("Open full file"));
+  assert.ok(diffCard.includes("Copy patch"));
 
   const approvalCard = read("ui/src/components/pi/conversation/PiApprovalCard.tsx");
   assert.ok(approvalCard.includes("data-pi-approval-card"));
@@ -337,7 +337,7 @@ test("modelContextOptions prioritizes Pi official catalog, caps at official max,
   assert.equal(opusPlan.officialMax, 1_000_000);
   assert.equal(opusPlan.allowCustom, false);
   assert.ok(opusPlan.options.some((o) => o.tokens === 200_000));
-  assert.ok(opusPlan.options.some((o) => o.tokens === 1_000_000 && o.label.includes("官方上限")));
+  assert.ok(opusPlan.options.some((o) => o.tokens === 1_000_000 && o.label.includes("official max")));
 
   // Tier 2: brand-new / proxy model not in catalog -> official family fallback (deepseek-v4 -> 1M cap)
   const dsV4Plan = resolveModelContextOptions({ modelId: "deepseek-v4.1-flash-1017", providerId: "xing", catalogModels: catalog });
@@ -347,7 +347,7 @@ test("modelContextOptions prioritizes Pi official catalog, caps at official max,
 
   // Preserves an existing saved non-preset value without losing it
   const legacySaved = resolveModelContextOptions({ modelId: "gpt-4o", providerId: "39api", catalogModels: catalog, currentValue: 96_000 });
-  assert.ok(legacySaved.options.some((o) => o.value === "96000" && o.label.includes("当前值")));
+  assert.ok(legacySaved.options.some((o) => o.value === "96000" && o.label.includes("current")));
 
   // Collapses decimal 1,000,000 vs binary 1,048,576 so dropdown never shows duplicate "1M" rows
   const binaryCatalog = catalogModelSpecsOf({
@@ -363,7 +363,7 @@ test("modelContextOptions prioritizes Pi official catalog, caps at official max,
     currentValue: 1_000_000,
   });
   assert.equal(deduped1M.options.filter((o) => o.label.startsWith("1M")).length, 1);
-  assert.ok(deduped1M.options.some((o) => o.value === "1000000" && o.label === "1M（官方上限）"));
+  assert.ok(deduped1M.options.some((o) => o.value === "1000000" && o.label === "1M (official max)"));
 
   // Tier 3: truly unknown model -> allows custom manual entry alongside common presets
   const customPlan = resolveModelContextOptions({ modelId: "my-local-finetune-7b", providerId: "local", catalogModels: catalog });

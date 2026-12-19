@@ -7,11 +7,11 @@ import { PiRoot } from "@/components/pi/shared"
 import type { PiTheme, PiLayout } from "@/pi/dev/registry"
 
 /*
- * P5 c 线弹窗家族的开发屏共用的舞台（下划线文件、没有 piScreen：registry 当辅助文件忽略）。
- * 桌面：c 区的会话外壳 + 弹窗放在 overlay 槽（同 c/dialog-usage）；手机：对话页 + 弹窗放在 sheet 槽（PiDialog 390 = 全高 sheet）。
- * 这些开发屏不进 80 张对图（R2/dialogs-review.md 是深浅两种主题的人工检查记录）。
+ * Shared stage for P5 lane-c dialog family dev screens (underscore file without piScreen: ignored as helper by registry).
+ * Desktop: area-c session shell with dialog in overlay slot (same as c/dialog-usage); phone: chat page with dialog in sheet slot (PiDialog 390 = full-height sheet).
+ * Excluded from the 80 screenshot diffs (R2/dialogs-review.md tracks manual light/dark inspection).
  */
-export const DIALOG_SESSION_TITLE = "修复手机键盘收起时输入框跳动"
+export const DIALOG_SESSION_TITLE = "Fix composer jump when mobile keyboard closes"
 
 export function DialogStage({ viewport, theme, children }: { viewport: PiLayout; theme: PiTheme; children: ReactNode }) {
   const phone = viewport === "phone"

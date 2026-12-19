@@ -1,11 +1,8 @@
-// Pi-Remote 设置页 v2 · 第 5 轮 A11Y 回归（纯 Node，无浏览器）：
-//   1. 桌面 / 手机设置根是 dialog（role / aria-modal / 可访问名）+ 焦点管理接线（进入 / 循环 / Esc / 还原）；
-//   2. select / 滑杆的 :focus-visible 焦点环用中性 token、特异性压过 pi-theme、手机 select 同样；
-//   3. 浅 / 深两套次级文字 ≥4.5、关闭/开启开关与滑杆非文字 ≥3（token 层直接复算）；
-//   4. radiogroup 支持 ArrowLeft/Right（循环、跳过 disabled），Space 走原生。
-//
-// token 复算用与 CSS 相同的 hex / rgba / color-mix / var() 解析；不是浏览器像素验收
-// （真实截图验收见 docs/pi-settings-v2-a11y-r5/verify.cjs）。
+// Pi-Remote settings v2 · round 5 A11Y regression checks (pure Node, no browser):
+//   1. Desktop / mobile settings root is a dialog (role / aria-modal / accessible name) with focus management wiring;
+//   2. select / slider :focus-visible rings use a neutral token with specificity overriding pi-theme;
+//   3. Light / dark secondary text >= 4.5, switch off/on and slider non-text contrast >= 3 (recomputed from tokens);
+//   4. radiogroup supports ArrowLeft/Right (wrapping, skipping disabled), leaving Space native.
 import test from "node:test"
 import assert from "node:assert/strict"
 import fs from "node:fs"
@@ -19,7 +16,7 @@ const stripComments = (source) => source.replace(/\/\*[\s\S]*?\*\//g, "")
 const radio = await import("../ui/src/pi/settings/radioNav.ts")
 
 /* ------------------------------------------------------------------ */
-/* 颜色解析（hex / rgb[a] / color(srgb) / var / color-mix / transparent） */
+/* Color parser (hex / rgb[a] / color(srgb) / var / color-mix / transparent) */
 /* ------------------------------------------------------------------ */
 
 function hexColor(text) {
@@ -30,13 +27,13 @@ function hexColor(text) {
 }
 
 function parseColor(text, vars, depth = 0) {
-  if (depth > 12) throw new Error(`颜色解析递归过深：${text}`)
+  if (depth > 12) throw new Error(`color parse recursion too deep: ${text}`)
   const value = String(text).trim()
   if (!value) return null
   if (value === "transparent") return { r: 0, g: 0, b: 0, a: 0 }
   if (value.startsWith("var(")) {
     const name = value.slice(4, value.indexOf(")")).trim()
-    assert.ok(vars.has(name), `缺少 token：${name}`)
+    assert.ok(vars.has(name), `missing token: ${name}`)
     return parseColor(vars.get(name), vars, depth + 1)
   }
   if (value.startsWith("#")) return hexColor(value)
@@ -55,20 +52,19 @@ function parseColor(text, vars, depth = 0) {
   }
   if (value.startsWith("color-mix(")) {
     const inner = value.slice(value.indexOf("(") + 1, value.lastIndexOf(")"))
-    assert.match(inner, /^in srgb,/i, `只支持 srgb color-mix：${value}`)
+    assert.match(inner, /^in srgb,/i, `only srgb color-mix supported: ${value}`)
     const rest = inner.replace(/^in srgb,\s*/i, "")
-    // 形如：var(--x) 54%, var(--y) 46% —— 允许省略一个百分比。
+    // Shape: var(--x) 54%, var(--y) 46% (second percentage optional).
     const match = /^(.*?)\s+([\d.]+)%\s*,\s*(.*?)(?:\s+([\d.]+)%)?$/s.exec(rest)
-    assert.ok(match, `color-mix 解析失败：${value}`)
+    assert.ok(match, `color-mix parse failed: ${value}`)
     const left = parseColor(match[1], vars, depth + 1)
     const right = parseColor(match[3], vars, depth + 1)
     const leftPct = Number(match[2]) / 100
     const rightPct = match[4] == null ? 1 - leftPct : Number(match[4]) / 100
     const sum = leftPct + rightPct
-    // CSS color-mix 在 premultiplied alpha 下插值：和白 / transparent 混合时
-    // 88% 白色 + 12% 透明 = rgba(255,255,255,.88)，不是 rgb(224,224,224,.88)。
+    // CSS color-mix interpolates in premultiplied alpha.
     const alpha = (left.a * leftPct + right.a * rightPct) / sum
-    assert.ok(alpha > 0, `color-mix 结果全透明：${value}`)
+    assert.ok(alpha > 0, `color-mix result is fully transparent: ${value}`)
     return {
       r: (left.r * left.a * leftPct + right.r * right.a * rightPct) / sum / alpha,
       g: (left.g * left.a * leftPct + right.g * right.a * rightPct) / sum / alpha,
@@ -76,7 +72,7 @@ function parseColor(text, vars, depth = 0) {
       a: alpha,
     }
   }
-  throw new Error(`未识别的颜色：${value}`)
+  throw new Error(`unrecognized color: ${value}`)
 }
 
 function over(fg, bg) {
@@ -103,7 +99,7 @@ function contrast(a, b) {
 }
 
 /* ------------------------------------------------------------------ */
-/* token 块                                                            */
+/* Token blocks                                                        */
 /* ------------------------------------------------------------------ */
 
 const TOKENS = stripComments(read("ui/src/pi/settings/tokens.css"))
@@ -112,7 +108,7 @@ const THEMES = ["light", "dark"]
 
 function blockOf(source, selectorStart) {
   const at = source.indexOf(selectorStart)
-  assert.notEqual(at, -1, `缺少选择器：${selectorStart}`)
+  assert.notEqual(at, -1, `missing selector: ${selectorStart}`)
   const open = source.indexOf("{", at)
   let depth = 0
   for (let i = open; i < source.length; i += 1) {
@@ -122,7 +118,7 @@ function blockOf(source, selectorStart) {
       if (depth === 0) return source.slice(open + 1, i)
     }
   }
-  throw new Error(`块未闭合：${selectorStart}`)
+  throw new Error(`unclosed block: ${selectorStart}`)
 }
 
 function declarationsOf(source) {
@@ -148,7 +144,7 @@ for (const style of STYLES) {
   }
 }
 
-/** 产品里最不利的合成底：浅色取白，深色取比卡底更亮的玻璃底（文字对比更低）。 */
+/** Worst-case composited backdrop: white for light, lighter glass for dark. */
 const PAGE_BASE = { light: { r: 255, g: 255, b: 255 }, dark: { r: 42, g: 42, b: 46 } }
 
 function paletteOf(key) {
@@ -185,89 +181,89 @@ function paletteOf(key) {
 }
 
 /* ------------------------------------------------------------------ */
-/* 1. dialog 语义与焦点接线                                             */
+/* 1. Dialog semantics and focus wiring                                */
 /* ------------------------------------------------------------------ */
 
 const settingsPage = stripComments(read("ui/src/pi/settings/SettingsPage.tsx"))
 const mobilePage = stripComments(read("ui/src/pi/settings/mobile/MobileSettingsPage.tsx"))
 const focusHook = stripComments(read("ui/src/pi/settings/dialogFocus.ts"))
 
-test("A11Y-01 桌面 / 手机设置根：role=dialog + aria-modal + aria-label=设置 + 程序化焦点兜底", () => {
+test("A11Y-01 desktop / mobile settings root: role=dialog + aria-modal + aria-label=Settings + programmatic focus fallback", () => {
   for (const [name, source] of [["desktop", settingsPage], ["mobile", mobilePage]]) {
-    assert.match(source, /role="dialog"/, `${name} 根缺 role=dialog`)
-    assert.match(source, /aria-modal="true"/, `${name} 根缺 aria-modal`)
-    assert.match(source, /aria-label="设置"/, `${name} 根缺 aria-label=设置`)
-    assert.match(source, /tabIndex=\{-1\}/, `${name} 根缺 tabIndex=-1（无焦点项时的兜底）`)
-    assert.match(source, /useSettingsDialogFocus\(\{/, `${name} 未接焦点管理`)
+    assert.match(source, /role="dialog"/, `${name} root missing role=dialog`)
+    assert.match(source, /aria-modal="true"/, `${name} root missing aria-modal`)
+    assert.match(source, /aria-label=\{t\("Settings"\)\}/, `${name} root missing aria-label=Settings`)
+    assert.match(source, /tabIndex=\{-1\}/, `${name} root missing tabIndex=-1 fallback`)
+    assert.match(source, /useSettingsDialogFocus\(\{/, `${name} missing focus management`)
   }
 })
 
-test("A11Y-01 打开聚焦导航首项 / 手机返回键；Esc 回原会话；关闭还焦点给触发器", () => {
-  assert.match(settingsPage, /initialFocusSelector:\s*"\.settings-nav-item"/, "桌面未聚焦导航首项")
-  assert.match(settingsPage, /onEscape:\s*act\.back/, "桌面 Esc 未回原会话")
-  assert.match(settingsPage, /escapeBlocked:\s*\(\)\s*=>\s*piDialogOf\(p\)\s*!=\s*null/, "桌面 Esc 没让位给设置内浮层")
-  assert.match(mobilePage, /initialFocusSelector:\s*"\.sm-back"/, "手机未聚焦返回键")
-  assert.match(mobilePage, /onEscape:\s*back/, "手机 Esc 未走分层返回")
-  assert.match(mobilePage, /escapeBlocked:\s*\(\)\s*=>\s*piDialogOf\(p\)\s*!=\s*null/, "手机 Esc 没让位给 sheet")
+test("A11Y-01 focuses first nav item / mobile back button; Esc returns to session; close restores trigger focus", () => {
+  assert.match(settingsPage, /initialFocusSelector:\s*"\.settings-nav-item"/, "desktop does not focus first nav item")
+  assert.match(settingsPage, /onEscape:\s*act\.back/, "desktop Esc does not return to session")
+  assert.match(settingsPage, /escapeBlocked:\s*\(\)\s*=>\s*piDialogOf\(p\)\s*!=\s*null/, "desktop Esc does not yield to nested overlays")
+  assert.match(mobilePage, /initialFocusSelector:\s*"\.sm-back"/, "mobile does not focus back button")
+  assert.match(mobilePage, /onEscape:\s*back/, "mobile Esc does not use layered back")
+  assert.match(mobilePage, /escapeBlocked:\s*\(\)\s*=>\s*piDialogOf\(p\)\s*!=\s*null/, "mobile Esc does not yield to sheet")
 
-  assert.match(focusHook, /focusableWithin\(root\)/, "缺 Tab 可聚焦清单")
-  assert.match(focusHook, /event\.shiftKey/, "缺 Shift+Tab 反向循环")
-  assert.match(focusHook, /focusables\[focusables\.length - 1\]\.focus/, "Shift+Tab 未从首项回末项")
-  assert.match(focusHook, /focusables\[0\]\.focus/, "Tab 未从末项回首项")
-  assert.match(focusHook, /window\.addEventListener\("keydown", onKeyDownCapture, true\)/, "缺 Esc 捕获阶段判定（浮层先关自己）")
-  assert.match(focusHook, /if \(claimed \|\| event\.defaultPrevented\) return/, "Esc 未尊重浮层的 preventDefault")
-  assert.match(focusHook, /event\.stopPropagation\(\)/, "设置在最上层时未截住手机壳 / 桌面壳的全局 Esc")
-  assert.match(focusHook, /hasOpenNestedOverlay\(root\)/, "Esc / Tab 未让位给设置内浮层")
-  assert.match(focusHook, /requestAnimationFrame\(\(\) => \{/, "关闭未在下一帧还原焦点")
-  assert.match(focusHook, /restoreTriggerOf\(returnFocus\.current\)/, "关闭未按触发器还原焦点")
-  assert.match(focusHook, /visibleSettingsTrigger\(\)/, "手机入口重挂载时缺按 aria-label 找回")
-  assert.match(focusHook, /firstFocusableOutsideSettings\(\)/, "触发器已卸载时缺焦点兜底")
-  assert.match(focusHook, /cancelAnimationFrame\(restoreFrame\.current\)/, "StrictMode 双执行时未取消上一帧还原")
+  assert.match(focusHook, /focusableWithin\(root\)/, "missing focusable list")
+  assert.match(focusHook, /event\.shiftKey/, "missing Shift+Tab reverse wrap")
+  assert.match(focusHook, /focusables\[focusables\.length - 1\]\.focus/, "Shift+Tab does not wrap to last item")
+  assert.match(focusHook, /focusables\[0\]\.focus/, "Tab does not wrap to first item")
+  assert.match(focusHook, /window\.addEventListener\("keydown", onKeyDownCapture, true\)/, "missing capture-phase Esc handling")
+  assert.match(focusHook, /if \(claimed \|\| event\.defaultPrevented\) return/, "Esc ignores overlay preventDefault")
+  assert.match(focusHook, /event\.stopPropagation\(\)/, "Esc does not stop propagation when settings is topmost")
+  assert.match(focusHook, /hasOpenNestedOverlay\(root\)/, "Esc/Tab does not yield to nested overlays")
+  assert.match(focusHook, /requestAnimationFrame\(\(\) => \{/, "close does not restore focus on next frame")
+  assert.match(focusHook, /restoreTriggerOf\(returnFocus\.current\)/, "close does not restore trigger")
+  assert.match(focusHook, /visibleSettingsTrigger\(\)/, "missing aria-label fallback when mobile trigger remounts")
+  assert.match(focusHook, /firstFocusableOutsideSettings\(\)/, "missing fallback when trigger unmounted")
+  assert.match(focusHook, /cancelAnimationFrame\(restoreFrame\.current\)/, "StrictMode cleanup missing cancelAnimationFrame")
 })
 
-test("A11Y-01 支持 Esc 关闭且不与设置内浮层连关两层", () => {
-  assert.match(settingsPage, /piDialogOf\(p\)/, "桌面未识别宿主 dialog / sheet")
-  assert.match(mobilePage, /piDialogOf\(p\)/, "手机未识别宿主 dialog / sheet")
-  assert.match(focusHook, /\[role="dialog"\]\[aria-modal="true"\]/, "DOM 层未识别更高一层的 dialog")
-  assert.match(focusHook, /\[role="menu"\]/, "DOM 层未识别菜单")
-  assert.match(focusHook, /\[data-pi-dialog\]/, "DOM 层未识别 Pi 弹窗")
+test("A11Y-01 Esc closes settings without dismissing nested overlays simultaneously", () => {
+  assert.match(settingsPage, /piDialogOf\(p\)/, "desktop does not detect host dialog / sheet")
+  assert.match(mobilePage, /piDialogOf\(p\)/, "mobile does not detect host dialog / sheet")
+  assert.match(focusHook, /\[role="dialog"\]\[aria-modal="true"\]/, "DOM guard misses nested dialog")
+  assert.match(focusHook, /\[role="menu"\]/, "DOM guard misses menu")
+  assert.match(focusHook, /\[data-pi-dialog\]/, "DOM guard misses Pi dialog")
 })
 
 /* ------------------------------------------------------------------ */
-/* 2. select / 滑杆焦点环                                               */
+/* 2. select / slider focus ring                                       */
 /* ------------------------------------------------------------------ */
 
 const settingsCss = stripComments(read("ui/src/pi/settings/settings.css"))
 const mobileCss = stripComments(read("ui/src/pi/settings/mobile/mobile.css"))
 
-test("A11Y-02 select / 滑杆有高特异性可见焦点环（中性色、2px、非 pi-theme 蓝）", () => {
+test("A11Y-02 select / slider use high-specificity neutral 2px focus ring (not pi-theme blue)", () => {
   assert.match(
     settingsCss,
     /\[data-pi-settings\]\[data-pi-settings-style\]\[data-pi-theme\]\s+\.settings-select:focus-visible/,
-    "桌面 select 焦点环特异性不足",
+    "desktop select focus ring lacks specificity",
   )
   assert.match(
     settingsCss,
     /\[data-pi-settings\]\[data-pi-settings-style\]\[data-pi-theme\]\s+\.settings-slider:focus-visible/,
-    "桌面滑杆焦点环特异性不足",
+    "desktop slider focus ring lacks specificity",
   )
-  assert.match(settingsCss, /outline:\s*2px solid var\(--st-field-focus-ring\)/, "焦点环不是 2px 中性 token")
-  assert.match(settingsCss, /outline-offset:\s*2px/, "焦点环缺 offset")
-  assert.doesNotMatch(settingsCss, /outline:\s*2px solid var\(--cw-blue\)/, "焦点环不许用品牌 / 浏览器蓝")
+  assert.match(settingsCss, /outline:\s*2px solid var\(--st-field-focus-ring\)/, "focus ring is not 2px neutral token")
+  assert.match(settingsCss, /outline-offset:\s*2px/, "focus ring missing offset")
+  assert.doesNotMatch(settingsCss, /outline:\s*2px solid var\(--cw-blue\)/, "focus ring must not use blue")
   assert.match(
     mobileCss,
     /\[data-pi-settings\]\[data-pi-settings-mobile\]\[data-pi-settings-style\]\[data-pi-theme\]\s+\.sm-select:focus-visible/,
-    "手机 select 焦点环特异性不足",
+    "mobile select focus ring lacks specificity",
   )
   const tokens = stripComments(read("ui/src/pi/settings/tokens.css"))
-  assert.match(tokens, /--st-field-focus-ring:\s*color-mix\(in srgb, var\(--st-text-1\) 72%, var\(--st-menu-bg\)\)/, "缺中性焦点环 token")
+  assert.match(tokens, /--st-field-focus-ring:\s*color-mix\(in srgb, var\(--st-text-1\) 72%, var\(--st-menu-bg\)\)/, "missing neutral focus ring token")
 })
 
 /* ------------------------------------------------------------------ */
-/* 3. 对比度（浅 / 深两套 token 复算）                                  */
+/* 3. Contrast (recomputed from light / dark tokens)                   */
 /* ------------------------------------------------------------------ */
 
-test("A11Y-03 浅 / 深次级文字：text-3 / text-4 对卡底与页面 ≥4.5，层级保持", () => {
+test("A11Y-03 light / dark secondary text: text-3 / text-4 meet >= 4.5 on card and page with preserved hierarchy", () => {
   for (const style of STYLES) {
     for (const theme of THEMES) {
       const key = `${style}-${theme}`
@@ -278,89 +274,89 @@ test("A11Y-03 浅 / 深次级文字：text-3 / text-4 对卡底与页面 ≥4.5�
         ["text-4/page", over(parseColor(p.vars.get("--st-text-4"), p.vars), p.page)],
       ]) {
         const ratio = contrast(color, name.endsWith("/page") ? p.page : p.card)
-        assert.ok(ratio >= 4.5, `${key} ${name} 仅 ${ratio.toFixed(2)}:1`)
+        assert.ok(ratio >= 4.5, `${key} ${name} is only ${ratio.toFixed(2)}:1`)
       }
-      // 层级：浅色越浅越弱、深色越暗越弱；text-4 仍是四档里最弱的一档。
+      // Hierarchy: lighter is weaker on light theme; darker is weaker on dark theme.
       const weakens = (a, b) => (theme === "light" ? luminance(a) > luminance(b) : luminance(a) < luminance(b))
-      assert.ok(weakens(p.text4, p.text3), `${key} text-4 应比 text-3 弱（保持层级）`)
-      assert.ok(weakens(p.text3, p.text2), `${key} text-3 应比 text-2 弱（保持层级）`)
+      assert.ok(weakens(p.text4, p.text3), `${key} text-4 should be weaker than text-3`)
+      assert.ok(weakens(p.text3, p.text2), `${key} text-3 should be weaker than text-2`)
     }
   }
 })
 
-test("A11Y-03 徽标文字 ≥4.5（桥接 / 设计预留，含自身底色合成）", () => {
+test("A11Y-03 badge text meets >= 4.5 (bridge / reserved, composited over own background)", () => {
   for (const style of STYLES) {
     for (const theme of THEMES) {
       const key = `${style}-${theme}`
       const p = paletteOf(key)
       const bridge = contrast(p.badgeBridgeFg, p.badgeBridgeBg)
-      assert.ok(bridge >= 4.5, `${key} 桥接徽标仅 ${bridge.toFixed(2)}:1`)
+      assert.ok(bridge >= 4.5, `${key} bridge badge is only ${bridge.toFixed(2)}:1`)
       const reserved = contrast(p.text3, p.tile)
-      assert.ok(reserved >= 4.5, `${key} 设计预留徽标仅 ${reserved.toFixed(2)}:1`)
+      assert.ok(reserved >= 4.5, `${key} reserved badge is only ${reserved.toFixed(2)}:1`)
     }
   }
 })
 
-test("A11Y-04 浅 / 深开关：关闭态轨道 / 白 thumb ≥3；深色开启态 thumb/轨道 ≥3", () => {
+test("A11Y-04 light / dark switches: off/on tracks and thumbs meet >= 3", () => {
   for (const style of STYLES) {
     for (const theme of THEMES) {
       const key = `${style}-${theme}`
       const p = paletteOf(key)
       const offCard = contrast(p.switchOff, p.card)
-      assert.ok(offCard >= 3, `${key} 关闭态轨道/卡底 ${offCard.toFixed(2)}:1`)
+      assert.ok(offCard >= 3, `${key} off track/card ${offCard.toFixed(2)}:1`)
       const thumbOff = contrast({ r: 255, g: 255, b: 255, a: 1 }, p.switchOff)
-      assert.ok(thumbOff >= 3, `${key} 关闭态 thumb/轨道 ${thumbOff.toFixed(2)}:1`)
+      assert.ok(thumbOff >= 3, `${key} off thumb/track ${thumbOff.toFixed(2)}:1`)
       const onCard = contrast(p.switchOn, p.card)
-      assert.ok(onCard >= 3, `${key} 开启态轨道/卡底 ${onCard.toFixed(2)}:1`)
+      assert.ok(onCard >= 3, `${key} on track/card ${onCard.toFixed(2)}:1`)
       const thumbOn = contrast(p.switchKnobOn, p.switchOn)
-      assert.ok(thumbOn >= 3, `${key} 开启态 thumb/轨道 ${thumbOn.toFixed(2)}:1`)
+      assert.ok(thumbOn >= 3, `${key} on thumb/track ${thumbOn.toFixed(2)}:1`)
     }
   }
 })
 
-test("A11Y-04 手机开关开启态 thumb / 中性轨道 ≥3", () => {
+test("A11Y-04 mobile on-state switch thumb / neutral track >= 3", () => {
   for (const style of STYLES) {
     for (const theme of THEMES) {
       const key = `${style}-${theme}`
       const p = paletteOf(key)
       const ratio = contrast(p.switchKnobOn, p.switchOn)
-      assert.ok(ratio >= 3, `${key} 手机开启态 thumb/轨道 ${ratio.toFixed(2)}:1`)
+      assert.ok(ratio >= 3, `${key} mobile on thumb/track ${ratio.toFixed(2)}:1`)
     }
   }
   const mobileCss = stripComments(read("ui/src/pi/settings/mobile/mobile.css"))
-  assert.match(mobileCss, /\.sm-switch\.is-on \.sm-switch-track \{[^}]*background: var\(--st-switch-on\)/, "手机开启态轨道未用中性开启色")
-  assert.match(mobileCss, /\.sm-switch\.is-on \.sm-switch-thumb \{[^}]*background: var\(--st-switch-knob-on\)/, "手机开启态 thumb 未用开启态圆点色")
+  assert.match(mobileCss, /\.sm-switch\.is-on \.sm-switch-track \{[^}]*background: var\(--st-switch-on\)/, "mobile on track missing neutral token")
+  assert.match(mobileCss, /\.sm-switch\.is-on \.sm-switch-thumb \{[^}]*background: var\(--st-switch-knob-on\)/, "mobile on thumb missing knob token")
 })
 
-test("A11Y-04 浅 / 深滑杆强调 / 卡底 ≥3", () => {
+test("A11Y-04 light / dark slider accent vs card >= 3", () => {
   for (const style of STYLES) {
     for (const theme of THEMES) {
       const key = `${style}-${theme}`
       const p = paletteOf(key)
       const ratio = contrast(p.sliderAccent, p.card)
-      assert.ok(ratio >= 3, `${key} 滑杆强调/卡底 ${ratio.toFixed(2)}:1`)
+      assert.ok(ratio >= 3, `${key} slider accent/card ${ratio.toFixed(2)}:1`)
     }
   }
 })
 
-test("A11Y-02 焦点环 token 中性且对卡底 ≥3", () => {
+test("A11Y-02 focus ring token is neutral and >= 3 vs card", () => {
   for (const style of STYLES) {
     for (const theme of THEMES) {
       const key = `${style}-${theme}`
       const p = paletteOf(key)
       const ratio = contrast(p.focusRing, p.card)
-      assert.ok(ratio >= 3, `${key} 焦点环/卡底 ${ratio.toFixed(2)}:1`)
+      assert.ok(ratio >= 3, `${key} focus ring/card ${ratio.toFixed(2)}:1`)
       const spread = Math.max(p.focusRing.r, p.focusRing.g, p.focusRing.b) - Math.min(p.focusRing.r, p.focusRing.g, p.focusRing.b)
-      assert.ok(spread <= 16, `${key} 焦点环不够中性（通道差 ${spread.toFixed(0)}）`)
+      assert.ok(spread <= 16, `${key} focus ring not neutral enough (spread ${spread.toFixed(0)})`)
     }
   }
 })
 
 /* ------------------------------------------------------------------ */
-/* 4. radiogroup 方向键                                                 */
+/* 4. radiogroup arrow keys                                            */
 /* ------------------------------------------------------------------ */
 
-test("P3 radiogroup：←/→/↑/↓ 循环、跳过 disabled、无值从两端开始", () => {
+test("P3 radiogroup: arrow keys wrap, skip disabled, and start from edges when unset", () => {
   assert.equal(radio.radioArrowStep("ArrowRight"), 1)
   assert.equal(radio.radioArrowStep("ArrowDown"), 1)
   assert.equal(radio.radioArrowStep("ArrowLeft"), -1)
@@ -370,32 +366,32 @@ test("P3 radiogroup：←/→/↑/↓ 循环、跳过 disabled、无值从两端
 
   const options = [{}, {}, {}]
   assert.equal(radio.nextEnabledOptionIndex(options, 0, 1), 1)
-  assert.equal(radio.nextEnabledOptionIndex(options, 2, 1), 0, "右移循环")
-  assert.equal(radio.nextEnabledOptionIndex(options, 0, -1), 2, "左移循环")
-  assert.equal(radio.nextEnabledOptionIndex(options, -1, 1), 0, "无选中时右移选第一项")
-  assert.equal(radio.nextEnabledOptionIndex(options, -1, -1), 2, "无选中时左移选最后一项")
-  assert.equal(radio.nextEnabledOptionIndex([{}, { disabled: true }, {}], 0, 1), 2, "跳过 disabled")
-  assert.equal(radio.nextEnabledOptionIndex([{ disabled: true }, { disabled: true }], -1, 1), -1, "全 disabled")
+  assert.equal(radio.nextEnabledOptionIndex(options, 2, 1), 0, "wraps right")
+  assert.equal(radio.nextEnabledOptionIndex(options, 0, -1), 2, "wraps left")
+  assert.equal(radio.nextEnabledOptionIndex(options, -1, 1), 0, "right from unset selects first")
+  assert.equal(radio.nextEnabledOptionIndex(options, -1, -1), 2, "left from unset selects last")
+  assert.equal(radio.nextEnabledOptionIndex([{}, { disabled: true }, {}], 0, 1), 2, "skips disabled")
+  assert.equal(radio.nextEnabledOptionIndex([{ disabled: true }, { disabled: true }], -1, 1), -1, "all disabled")
   assert.equal(radio.nextEnabledOptionIndex([], -1, 1), -1)
 })
 
-test("P3 四个 radiogroup（整行 / 行内 / 分段 / 色点）都接方向键，Space 不拦", () => {
+test("P3 all four radiogroups wire arrow keys and leave Space unhandled", () => {
   const ui = stripComments(read("ui/src/pi/settings/ui.tsx"))
-  assert.equal((ui.match(/handleRadioArrow\(event, options, value/g) ?? []).length, 4, "不是四个 radiogroup 都接了方向键")
-  assert.match(ui, /if \(!step \|\| blocked\) return/, "方向键未跳过 inert / 禁用组")
-  assert.match(ui, /buttons\[next\]\?\.focus\(\)/, "方向键未同步焦点")
-  assert.match(ui, /if \(!options\[next\]\?\.disabled\) onChange\?\.\(options\[next\]\.value\)/, "方向键未同步选中")
-  assert.doesNotMatch(ui, /event\.key === " "\) \{[\s\S]*?preventDefault/, "Space 不应被方向键处理拦截")
+  assert.equal((ui.match(/handleRadioArrow\(event, options, value/g) ?? []).length, 4, "not all four radiogroups handle arrows")
+  assert.match(ui, /if \(!step \|\| blocked\) return/, "does not skip inert / disabled groups")
+  assert.match(ui, /buttons\[next\]\?\.focus\(\)/, "does not move focus")
+  assert.match(ui, /if \(!options\[next\]\?\.disabled\) onChange\?\.\(options\[next\]\.value\)/, "does not update selection")
+  assert.doesNotMatch(ui, /event\.key === " "\) \{[\s\S]*?preventDefault/, "must not intercept Space")
 })
 
 /* ------------------------------------------------------------------ */
-/* 5. 源码回归：开关轨道必须压过壳按钮复位                                */
+/* 5. Source regression: switch track overrides shell button reset     */
 /* ------------------------------------------------------------------ */
 
-test("A11Y-04 开关轨道用 .settings-root 作用域压过 .settings-root button 的 background:none", () => {
-  assert.match(settingsCss, /\.settings-root \.settings-switch \{[\s\S]*?background:\s*var\(--st-switch-off\)/, "关闭态轨道仍会被壳复位清掉")
-  assert.match(settingsCss, /\.settings-root \.settings-switch\.is-on \{[\s\S]*?background:\s*var\(--st-switch-on\)/, "开启态轨道仍会被壳复位清掉")
-  assert.match(settingsCss, /linear-gradient\([\s\S]*?var\(--st-slider-accent\)/, "滑杆强调段未用加深后的 token")
-  assert.match(settingsCss, /\.settings-badge--bridge \{[\s\S]*?color:\s*var\(--st-badge-bridge-fg\)/, "桥接徽标未用加深文字 token")
-  assert.match(settingsCss, /\.settings-badge--reserved \{[\s\S]*?color:\s*var\(--st-text-3\)/, "设计预留徽标未用更深文字 token")
+test("A11Y-04 switch track is scoped under .settings-root to override button background reset", () => {
+  assert.match(settingsCss, /\.settings-root \.settings-switch \{[\s\S]*?background:\s*var\(--st-switch-off\)/, "off track cleared by reset")
+  assert.match(settingsCss, /\.settings-root \.settings-switch\.is-on \{[\s\S]*?background:\s*var\(--st-switch-on\)/, "on track cleared by reset")
+  assert.match(settingsCss, /linear-gradient\([\s\S]*?var\(--st-slider-accent\)/, "slider fill missing darkened token")
+  assert.match(settingsCss, /\.settings-badge--bridge \{[\s\S]*?color:\s*var\(--st-badge-bridge-fg\)/, "bridge badge missing darkened token")
+  assert.match(settingsCss, /\.settings-badge--reserved \{[\s\S]*?color:\s*var\(--st-text-3\)/, "reserved badge missing darkened token")
 })

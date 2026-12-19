@@ -14,8 +14,9 @@ import { PiCMenu } from "./PiCMenu"
 import { PiDeliveryOptions } from "./PiComposerStatusRow"
 import { PiSegments } from "./PiDisplayOptions"
 import { C_ERROR, C_SECONDARY, TOUCH_44, type CVariant } from "./styles"
+import { t, tpl } from "../../../i18n/index.ts"
 
-/** P10：使用活动页跟随应用主题——镜像 <html data-pi-theme>，并在挂载后立即同步一次（避免挂载顺序竞态） */
+/** P10: usage activity page follows app theme -- mirrors <html data-pi-theme> and syncs once on mount to avoid mount-order races */
 function usePiUsageTheme(): "light" | "dark" {
   const read = (): "light" | "dark" => (typeof document !== "undefined" && document.documentElement.getAttribute("data-pi-theme") === "light" ? "light" : "dark")
   const [theme, setTheme] = useState(read)
@@ -29,38 +30,38 @@ function usePiUsageTheme(): "light" | "dark" {
   return theme
 }
 
-/** 设置分类（H01）：外观 / 对话 / 通知与声音 / 设备 / 连接与帮助 / 关于 */
+/** Settings categories (H01): Appearance / Conversation / Notifications & sounds / Device / Connection & help / About */
 export const SETTINGS_SECTIONS = [
-  { id: "appearance", label: "外观" },
-  { id: "conversation", label: "对话" },
-  { id: "notify", label: "通知与声音" },
-  { id: "devices", label: "设备" },
-  { id: "mobile", label: "移动端" },
-  { id: "usage", label: "使用活动" },
-  { id: "connection", label: "连接与帮助" },
-  { id: "about", label: "关于" },
+  { id: "appearance", label: t("Appearance") },
+  { id: "conversation", label: t("Conversation") },
+  { id: "notify", label: t("Notifications & sounds") },
+  { id: "devices", label: t("Device") },
+  { id: "mobile", label: t("Mobile") },
+  { id: "usage", label: t("Usage activity") },
+  { id: "connection", label: t("Connection & help") },
+  { id: "about", label: t("About") },
 ] as const
 
-/** 导航分组显式 id（spec §7.2：个人组 6 项，使用活动在组末；不按数组 slice，后续加 section 不会错位） */
+/** Explicit nav group IDs (spec §7.2: personal group ends with Usage activity; avoids fragile array slicing when sections are added) */
 const PERSONAL_NAV_IDS = ["appearance", "conversation", "notify", "devices", "mobile", "usage", "connection"] as const
 const SUPPORT_NAV_IDS = ["about"] as const
 const SECTION_LABEL: Record<string, string> = Object.fromEntries(SETTINGS_SECTIONS.map((s) => [s.id, s.label]))
 
-/** 设置页里的动作（P4 可交互：整行可点的导航 / 动作行、试听按钮） */
+/** Settings page actions (P4 interactive: clickable nav / action rows and sound preview buttons) */
 export type PiSettingsAction = "pair" | "reconnect" | "help" | "logout" | "sound-done" | "sound-fail" | "enable-identity" | `device:${string}`
 
-/** 当前密度的一句说明（§1.5 的三档） */
+/** One-line description for each tool density option (§1.5) */
 const DENSITY_HINT: Record<string, string> = {
-  compact: "读取和查看合并成一行，终端卡只留头行",
-  balanced: "读取一行灰字，命令是终端卡，改动是 diff 卡",
-  detailed: "读取行可展开看内容，终端卡露出最后 10 行",
+  compact: t("Merge reading and viewing into one line; show only the header line for terminal cards"),
+  balanced: t("Show read lines as gray text, commands as terminal cards, and changes as diff cards"),
+  detailed: t("Expand read lines to view their contents; show the last 10 lines in terminal cards"),
 }
 
 /**
- * N10（design §4.4"开关 51×31 → 整行可点"）：开关的点击区撑满整行（行本来就是 <label>，点字也会切换；这里让命中区也是开关本身）。
- * 开关（relative）的 ::after 垂直居中、高 = 行的最小高（手机 52、桌面 44；开关在行里垂直居中，所以不会伸进相邻的行），
- * 向右到行的右内距、向左伸到行外由卡片（overflow-hidden）裁掉。读屏和键盘仍然只有开关这一个控件，视觉不变。
- * 不能给行加 relative：圆角裁切的卡片里，定位的行会换一种文字栅格化，L1 有 1–3k 像素的字形差（P4 c 线实测）。
+ * N10 (design §4.4 full-row toggle target): expand the switch hit area across the whole row (the row is already a <label>, so clicking text toggles too; this makes the hit target belong to the switch itself).
+ * The switch's relative ::after centers vertically with row min-height (52px phone, 44px desktop, never overlapping neighboring rows),
+ * extending right to row padding and left past the row edge (clipped by card overflow-hidden). Screen readers and keyboard still see a single switch, visually unchanged.
+ * Do not put relative on the row itself: inside rounded-clipped cards, positioned rows switch text rasterization with 1-3k px glyph diffs in L1 (measured in P4 track c).
  */
 function switchFillRow(variant: CVariant): string {
   return cn(
@@ -107,14 +108,14 @@ function Row({
   label: ReactNode
   hint?: ReactNode
   control?: ReactNode
-  /** 控件换到下一行（手机上的分段控件） */
+  /** Stack control onto the next line (segmented controls on phone) */
   stacked?: boolean
   danger?: boolean
-  /** 开关行：整行是 <label>，开关的点击区撑满整行（N10，§4.4"开关整行可点"） */
+  /** Toggle row: whole row is a <label> with full-row switch hit area (N10, §4.4) */
   toggle?: boolean
-  /** P4 可交互：整行是一个按钮（导航行、动作行、单选行） */
+  /** P4 interactive: whole row is a button (nav row, action row, radio row) */
   onClick?: () => void
-  /** P4 可交互：单选行（role="radio"，aria-checked） */
+  /** P4 interactive: radio row (role="radio", aria-checked) */
   radio?: { checked: boolean }
 }) {
   const phone = variant === "phone"
@@ -145,7 +146,7 @@ function Row({
   )
 }
 
-/** 单选行（H03：当前项行尾 ✓，选中只靠素勾）；可交互时整行是 role="radio" 的按钮 */
+/** Radio row (H03: trailing check mark on selected item only); renders as a role="radio" button when interactive */
 function RadioRow({ variant, label, checked, onSelect }: { variant: CVariant; label: string; checked?: boolean; onSelect?: () => void }) {
   return (
     <Row
@@ -174,33 +175,33 @@ function TextButton({ variant, children, icon, onClick }: { variant: CVariant; c
   )
 }
 
-/** 设置正文（六个分组，桌面与手机共用；手机分类导航变成页面里的分组） */
-/** 设置页的数据：偏好、设备（「设备」一节）、服务器地址（「连接与帮助」）、相对时间基准 */
+/** Settings body (six groups shared by desktop and phone; phone turns category nav into inline sections) */
+/** Settings page data: prefs, devices ("Device" section), relay host ("Connection & help"), relative time anchor */
 export interface PiSettingsData {
   prefs: CPrefs
   devices: PiDevice[]
   relayHost: string
   now: number
-  /** P4：true = 静态态；不传时取 PiStaticContext */
+  /** P4: true = static mode; defaults to PiStaticContext */
   static?: boolean
-  /** P4 可交互：改一项偏好（分段、开关、单选、忙时投递） */
+  /** P4 interactive: update a preference (segmented control, switch, radio, busy delivery) */
   onPrefsChange?: (patch: Partial<CPrefs>) => void
-  /** P4 可交互：导航 / 动作行、试听按钮 */
+  /** P4 interactive: nav / action rows and preview buttons */
   onAction?: (action: PiSettingsAction) => void
-  /* ---------- P5 的可选字段（容器给真实数据；画廊屏不传，保持冻结版的样子） ---------- */
-  /** relay 的协议版本（serverProto）；不传 = 画廊屏的 v4，null = "—" */
+  /* ---------- P5 optional fields (real container data; omitted on gallery screens to keep frozen baseline) ---------- */
+  /** Relay protocol version (serverProto); omit = gallery v4, null = "—" */
   proto?: number | null
-  /** "版本"一行的值；不传 = 画廊屏的示例，null = 没有来源，整行不出（§1.9） */
+  /** "Version" row value; omit = gallery example, null = no source, hide entire row (§1.9) */
   version?: string | null
-  /** "关于"一节的脚注；不传 = 画廊屏的写法 */
+  /** Footer note under "About"; omit = gallery default */
   aboutNote?: string
-  /** 退出登录已经点过一次（A02：第一次点变「再点一次退出」，第二次才退出） */
+  /** Log out already clicked once (A02: first click arms confirmation; second click logs out) */
   logoutArmed?: boolean
-  /** P10：使用活动页的设备 id（relay.selectedDeviceId；缺省由共享页自行取默认） */
+  /** P10: device id for usage activity (relay.selectedDeviceId; shared page picks default if omitted) */
   deviceId?: string
-  /** P10：relay 句柄（usage 真实数据 getUsage/server.caps/authed；缺省用共享页内置数据源） */
+  /** P10: relay handle (live getUsage/server.caps/authed; falls back to built-in data source if omitted) */
   usageRelay?: UsageActivityRelayLike
-  /** P11：移动端交互 UI 偏好（全局 prefs.mobileNav；仅移动断点生效） */
+  /** P11: mobile navigation UI preference (global prefs.mobileNav; active only at mobile breakpoint) */
   mobileNav?: PiMobileNavMode
   onMobileNavChange?: (mode: PiMobileNavMode) => void
   /** Device-owned switches (remote answer / ask_user / approval gate):
@@ -257,26 +258,26 @@ export function PiSettingsSections({
       tone="primary"
       size={phone ? "lg" : "md"}
       label={DELIVERY_LABEL[prefs.busyDelivery]}
-      aria-label={change ? `pi 忙的时候发消息：${DELIVERY_LABEL[prefs.busyDelivery]}，切换` : undefined}
+      aria-label={change ? tpl`When pi is busy, send message: ${DELIVERY_LABEL[prefs.busyDelivery]}, switch` : undefined}
       className={cn(phone && TOUCH_44)}
     />
   )
   return (
     <div data-slot="pi-settings-sections" className="flex flex-col">
-      <Group variant={variant} id="appearance" title="外观">
+      <Group variant={variant} id="appearance" title={t("Appearance")}>
         {/*
-          P1 架构线（PI-UI-REFS）：三张「界面」卡片 = 三套 UI 的切换入口（brief §架构契约 2）。
-          选中即时生效（只写 prefs.ui：PiApp 换展示树，relay / room / 草稿不重建，不重连）。
-          data-testid 固定为 pi-ui-variant-<id>（PI_UI_VARIANT_META.testId），验证线的 playwright 直接点它。
-          静态态（画廊）没有 onPrefsChange，卡片只展示当前选中项、不可点。
+          P1 architecture track (PI-UI-REFS): three "Interface" cards switch between the three UI designs (brief architecture contract 2).
+          Takes effect immediately (writes only prefs.ui: PiApp swaps presentation tree without rebuilding relay/room/draft or reconnecting).
+          data-testid is fixed to pi-ui-variant-<id> (PI_UI_VARIANT_META.testId) for Playwright verification tests.
+          Static mode (gallery) has no onPrefsChange, so cards only display the active selection.
         */}
         <Row
           variant={variant}
-          label="界面"
-          hint="三套设计各自独立；选中立即切换，不重连、不丢当前会话和草稿"
+          label={t("Interface")}
+          hint={t("Each of the three designs is independent; switching takes effect immediately, without reconnecting or losing the current session or draft")}
           stacked
           control={
-            <div data-slot="pi-ui-variants" role="radiogroup" aria-label="界面" className="grid w-full grid-cols-3 gap-2">
+            <div data-slot="pi-ui-variants" role="radiogroup" aria-label={t("Interface")} className="grid w-full grid-cols-3 gap-2">
               {PI_UI_VARIANT_LIST.map((item) => {
                 const active = prefs.ui === item.id
                 return (
@@ -307,13 +308,13 @@ export function PiSettingsSections({
         />
         <Row
           variant={variant}
-          label="主题"
-          hint={phone ? undefined : "跟随系统时，浅色 / 深色随电脑或手机的设置切换"}
+          label={t("Theme")}
+          hint={phone ? undefined : t("When following system settings, switch between light and dark mode based on your computer or phone settings")}
           stacked={phone}
           control={
             <PiSegments
               variant={variant}
-              label="主题"
+              label={t("Theme")}
               options={THEME_OPTIONS}
               value={prefs.theme}
               className={segW}
@@ -323,12 +324,12 @@ export function PiSettingsSections({
         />
         <Row
           variant={variant}
-          label="字号"
+          label={t("Font size")}
           stacked={phone}
           control={
             <PiSegments
               variant={variant}
-              label="字号"
+              label={t("Font size")}
               options={FONT_OPTIONS}
               value={prefs.fontSize}
               className={segW}
@@ -338,13 +339,13 @@ export function PiSettingsSections({
         />
         <Row
           variant={variant}
-          label="工具显示"
+          label={t("Tool display")}
           hint={DENSITY_HINT[prefs.density]}
           stacked={phone}
           control={
             <PiSegments
               variant={variant}
-              label="工具显示"
+              label={t("Tool display")}
               options={DENSITY_OPTIONS}
               value={prefs.density}
               className={segW}
@@ -353,19 +354,19 @@ export function PiSettingsSections({
           }
         />
       </Group>
-      <Group variant={variant} id="conversation" title="对话">
+      <Group variant={variant} id="conversation" title={t("Conversation")}>
         {switchesIdentityRequired ? (
           <Row
             variant={variant}
-            label="启用观看端身份"
-            hint="下面的网页回答、提问与审批门归设备所有；没有身份时读不到设备状态，本机保存的值不是设备状态，所以不显示"
+            label={t("Enable viewer identity")}
+            hint={t("Web answers, questions, and approval gates below belong to the device; without an identity, device status can't be read. Values saved locally aren't device status, so they aren't shown")}
             onClick={act?.("enable-identity")}
           />
         ) : null}
         <Row
           variant={variant}
-          label="pi 忙的时候发消息"
-          hint="默认的投递方式；输入框下面也能临时改"
+          label={t("When pi is busy, send message")}
+          hint={t("Default delivery method; can also be changed temporarily below the input box")}
           control={
             change ? (
               <PiCMenu trigger={busySelector} side="bottom" align="end" sideOffset={6}>
@@ -376,33 +377,33 @@ export function PiSettingsSections({
             )
           }
         />
-        <Row variant={variant} label="排队消息点「立即发送」时" hint="网页排的消息" />
+        <Row variant={variant} label={t("When you click “Send now” on a queued message")} hint={t("Messages queued on the web")} />
         <RadioRow
           variant={variant}
-          label="打断当前操作"
+          label={t("Interrupt the current operation")}
           checked={prefs.sendNow === "interrupt"}
           onSelect={change && (() => change({ sendNow: "interrupt" }))}
         />
         <RadioRow
           variant={variant}
-          label="等当前工具结束"
+          label={t("Wait for the current tool to finish")}
           checked={prefs.sendNow === "after_tool"}
           onSelect={change && (() => change({ sendNow: "after_tool" }))}
         />
         <Row
           variant={variant}
-          label="在网页上回答电脑上的确认框"
-          hint="关掉后，确认框只能在电脑终端里回答"
+          label={t("Answer confirmation prompts on your computer from the web")}
+          hint={t("When turned off, confirmation prompts can only be answered in the computer terminal")}
           toggle={!switchesIdentityRequired}
           control={
             switchesIdentityRequired ? (
-              <span className={cn(phone ? "text-[13px] leading-[18px]" : "text-(length:--cw-text-sm)", C_SECONDARY)}>需先启用身份</span>
+              <span className={cn(phone ? "text-[13px] leading-[18px]" : "text-(length:--cw-text-sm)", C_SECONDARY)}>{t("Enable identity first")}</span>
             ) : (
               <Switch
                 tone="blue"
                 size={phone ? "lg" : "sm"}
                 {...toggle("dialogRemote")}
-                aria-label="在网页上回答电脑上的确认框"
+                aria-label={t("Answer confirmation prompts on your computer from the web")}
                 className={switchFillRow(variant)}
               />
             )
@@ -410,18 +411,18 @@ export function PiSettingsSections({
         />
         <Row
           variant={variant}
-          label="允许智能体向我提问"
-          hint="开启后，智能体可以用 ask_user 工具发来选择题或填空，在网页上作答；关掉后它不会问你"
+          label={t("Allow the agent to ask me questions")}
+          hint={t("When enabled, the agent can use the ask_user tool to send multiple-choice or fill-in-the-blank questions for you to answer on the web; when turned off, it won't ask you")}
           toggle={!switchesIdentityRequired}
           control={
             switchesIdentityRequired ? (
-              <span className={cn(phone ? "text-[13px] leading-[18px]" : "text-(length:--cw-text-sm)", C_SECONDARY)}>需先启用身份</span>
+              <span className={cn(phone ? "text-[13px] leading-[18px]" : "text-(length:--cw-text-sm)", C_SECONDARY)}>{t("Enable identity first")}</span>
             ) : (
               <Switch
                 tone="blue"
                 size={phone ? "lg" : "sm"}
                 {...toggle("askUser")}
-                aria-label="允许智能体向我提问"
+                aria-label={t("Allow the agent to ask me questions")}
                 className={switchFillRow(variant)}
               />
             )
@@ -429,39 +430,39 @@ export function PiSettingsSections({
         />
         <Row
           variant={variant}
-          label="工具执行审批门"
-          hint="开启后，智能体执行工具前先弹窗等你批准；与上面的确认框应答是两个独立开关"
+          label={t("Tool execution approval gate")}
+          hint={t("When enabled, the agent will show a prompt and wait for your approval before executing a tool; this is a separate switch from answering the confirmation prompts above")}
           toggle={!switchesIdentityRequired}
           control={
             switchesIdentityRequired ? (
-              <span className={cn(phone ? "text-[13px] leading-[18px]" : "text-(length:--cw-text-sm)", C_SECONDARY)}>需先启用身份</span>
+              <span className={cn(phone ? "text-[13px] leading-[18px]" : "text-(length:--cw-text-sm)", C_SECONDARY)}>{t("Enable identity first")}</span>
             ) : (
               <Switch
                 tone="blue"
                 size={phone ? "lg" : "sm"}
                 {...toggle("approvalGate")}
-                aria-label="工具执行审批门"
+                aria-label={t("Tool execution approval gate")}
                 className={switchFillRow(variant)}
               />
             )
           }
         />
-        <Row variant={variant} label="审批门问哪些工具" hint="名单制时，名单在电脑端桥的配置里维护" />
+        <Row variant={variant} label={t("Which tools should the approval gate ask about?")} hint={t("For allowlist mode, manage the list in the computer-side bridge configuration")} />
         <RadioRow
           variant={variant}
-          label="只问高危操作"
+          label={t("Ask only about high-risk actions")}
           checked={!switchesIdentityRequired && prefs.approvalGateTier === "high-risk"}
           onSelect={change && !switchesPending ? () => change({ approvalGateTier: "high-risk" }) : undefined}
         />
         <RadioRow
           variant={variant}
-          label="所有非只读操作都问"
+          label={t("Ask about all non-read-only actions")}
           checked={!switchesIdentityRequired && prefs.approvalGateTier === "all-non-readonly"}
           onSelect={change && !switchesPending ? () => change({ approvalGateTier: "all-non-readonly" }) : undefined}
         />
         <RadioRow
           variant={variant}
-          label="只问名单里的工具"
+          label={t("Ask only about allowlisted tools")}
           checked={!switchesIdentityRequired && prefs.approvalGateTier === "list"}
           onSelect={change && !switchesPending ? () => change({ approvalGateTier: "list" }) : undefined}
         />
@@ -469,26 +470,22 @@ export function PiSettingsSections({
       <Group
         variant={variant}
         id="notify"
-        title="通知与声音"
-        note="页面不在前台时的系统通知由 relay 配置，这里不能开关。"
+        title={t("Notifications & sounds")}
+        note={t("System notifications when the page isn't in the foreground are configured by the relay; they can't be toggled here.")}
       >
         <Row
           variant={variant}
-          label="完成提示音"
-          hint="回合结束或出错时响一声；页面在前台时不响"
+          label={t("Completion sound")}
+          hint={t("Play a sound when a turn ends or an error occurs; no sound plays while the page is in the foreground")}
           toggle
-          control={<Switch tone="blue" size={phone ? "lg" : "sm"} {...toggle("sound")} aria-label="完成提示音" className={switchFillRow(variant)} />}
+          control={<Switch tone="blue" size={phone ? "lg" : "sm"} {...toggle("sound")} aria-label={t("Completion sound")} className={switchFillRow(variant)} />}
         />
         <div className={cn("flex gap-2 px-4 py-2.5", phone && "py-3")}>
-          <TextButton variant={variant} icon={<Play aria-hidden strokeWidth={1.5} className="size-3.5" />} onClick={act?.("sound-done")}>
-            试听完成音
-          </TextButton>
-          <TextButton variant={variant} icon={<Play aria-hidden strokeWidth={1.5} className="size-3.5" />} onClick={act?.("sound-fail")}>
-            试听失败音
-          </TextButton>
+          <TextButton variant={variant} icon={<Play aria-hidden strokeWidth={1.5} className="size-3.5" />} onClick={act?.("sound-done")}>{t("Preview completion sound")}</TextButton>
+          <TextButton variant={variant} icon={<Play aria-hidden strokeWidth={1.5} className="size-3.5" />} onClick={act?.("sound-fail")}>{t("Preview error sound")}</TextButton>
         </div>
       </Group>
-      <Group variant={variant} id="devices" title="设备">
+      <Group variant={variant} id="devices" title={t("Device")}>
         {devices.map((d) => (
           <Row
             key={d.id}
@@ -499,20 +496,20 @@ export function PiSettingsSections({
                 {d.name}
               </span>
             }
-            hint={`${piDeviceStatusText(d, now)} · ${d.projects.length} 个允许目录`}
+            hint={tpl`${piDeviceStatusText(d, now)} · ${d.projects.length} allowed directories`}
             control={<ChevronRight aria-hidden strokeWidth={1.5} className="size-4 text-(--cw-icon-fg)" />}
             onClick={act?.(`device:${d.id}`)}
           />
         ))}
         <Row
           variant={variant}
-          label="配对新设备…"
+          label={t("Pair a new device…")}
           control={<ChevronRight aria-hidden strokeWidth={1.5} className="size-4 text-(--cw-icon-fg)" />}
           onClick={act?.("pair")}
         />
       </Group>
       {!isStatic ? (
-        <Group variant={variant} id="mobile" title="移动端">
+        <Group variant={variant} id="mobile" title={t("Mobile")}>
           <div className={phone ? "px-3 py-2" : "px-4 py-3"}>
             <MobileNavSetting value={mobileNav ?? "list"} onChange={(mode) => onMobileNavChange?.(mode)} disabled={!onMobileNavChange} />
           </div>
@@ -523,37 +520,37 @@ export function PiSettingsSections({
           data-settings-section="usage"
           data-pi-usage-host="cursor"
           data-pi-usage-surface="P10-USAGE-12-CW"
-          aria-label="使用活动"
+          aria-label={t("Usage activity")}
           className={phone ? "mt-6" : "mt-7"}
         >
           <UsageActivityPage deviceId={deviceId} relay={usageRelay} theme={usageTheme} />
         </section>
       ) : null}
-      <Group variant={variant} id="connection" title="连接与帮助">
+      <Group variant={variant} id="connection" title={t("Connection & help")}>
         <div className="px-4 py-3">
-          <PiCopyField label="服务器" value={relayHost} />
+          <PiCopyField label={t("Server")} value={relayHost} />
         </div>
         <Row
           variant={variant}
-          label="协议"
+          label={t("Protocol")}
           control={<span className={cn("tabular-nums", C_SECONDARY)}>{proto === undefined ? "v4" : proto == null ? "—" : `v${proto}`}</span>}
         />
-        <Row variant={variant} label="立即重连" hint="连接正常时也可以手动重连一次" onClick={act?.("reconnect")} />
+        <Row variant={variant} label={t("Reconnect now")} hint={t("You can also reconnect manually while the connection is working normally")} onClick={act?.("reconnect")} />
         <Row
           variant={variant}
-          label="接入说明与快捷键"
+          label={t("Setup guide & keyboard shortcuts")}
           control={<ChevronRight aria-hidden strokeWidth={1.5} className="size-4 text-(--cw-icon-fg)" />}
           onClick={act?.("help")}
         />
       </Group>
-      <Group variant={variant} id="about" title="关于" note={aboutNote ?? "这些设置会同步到你登录的其他浏览器。"}>
+      <Group variant={variant} id="about" title={t("About")} note={aboutNote ?? t("These settings sync to other browsers you're logged into.")}>
         {version !== null && (
-          <Row variant={variant} label="版本" control={<span className={cn("tabular-nums", C_SECONDARY)}>{version ?? "网页端 0.9.0"}</span>} />
+          <Row variant={variant} label={t("Version")} control={<span className={cn("tabular-nums", C_SECONDARY)}>{version ?? t("Web client 0.9.0")}</span>} />
         )}
         <Row
           variant={variant}
-          label={logoutArmed ? "再点一次退出" : "退出登录"}
-          hint={logoutArmed ? "3 秒内再点一次就会退出" : "清掉这个浏览器里保存的 token"}
+          label={logoutArmed ? t("Click once more to log out") : t("Log out")}
+          hint={logoutArmed ? t("Click once more within 3 seconds to log out") : t("Clear the token saved in this browser")}
           danger
           onClick={act?.("logout")}
         />
@@ -563,10 +560,10 @@ export function PiSettingsSections({
 }
 
 /**
- * 设置页（H01–H05 H08 H09 B07 B08 A02 I03 K13）。桌面：左栏不变，主区整块换成设置：
- * 中列分类导航（ch5/MarketplaceNav，宽 200）+ 右侧白卡分组（宽 560）。手机：推入页，分类导航变成页面里的分组。
- * 外观三项用分段控件（与显示选项一致，推断）；"立即发送"行为用单选行 ✓（H03）。
- * 开关行整行可点（N10，两种态都是）；P4 可交互时导航 / 动作 / 单选行整行是按钮，分段、开关、忙时投递改偏好（onPrefsChange）。
+ * Settings page (H01-H05 H08 H09 B07 B08 A02 I03 K13). Desktop: left sidebar stays, main pane becomes Settings:
+ * middle category nav (ch5/MarketplaceNav, 200px) + right card groups (560px). Phone: pushed page with category nav turned into inline groups.
+ * Three Appearance controls use segmented controls (matching Display options, inferred); "Send now" behavior uses radio rows (§H03).
+ * Toggle rows are full-row clickable (N10, both modes); in P4 interactive mode, nav/action/radio rows are buttons and controls call onPrefsChange.
  */
 export function PiSettingsPage({ variant, ...data }: { variant: CVariant } & PiSettingsData) {
   const isStatic = usePiStatic(data.static)
@@ -583,8 +580,8 @@ export function PiSettingsPage({ variant, ...data }: { variant: CVariant } & PiS
     <div ref={pageRef} data-slot="pi-settings-page" data-pi-usage-host="cursor" className="absolute inset-0 overflow-y-auto [scrollbar-width:none]">
       <div className="mx-auto flex w-[800px] items-start gap-10 pt-11 pb-12">
         <MarketplaceNav
-          title="设置"
-          // 导航标题要读（§4.6，R2-C-m1 同类）：kit 默认 --cw-text-3 在 bg #F7F7F7 上只有 3.59，换 secondary（4.98；深色两者同值 #8E8E93）
+          title={t("Settings")}
+          // Nav title contrast (§4.6, similar to R2-C-m1): default --cw-text-3 is 3.59 on #F7F7F7; use secondary (4.98; both are #8E8E93 in dark mode)
           titleClassName={C_SECONDARY}
           groups={[
             {

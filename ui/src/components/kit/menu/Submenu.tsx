@@ -1,8 +1,8 @@
 /**
- * 二级菜单（父项 + 右侧接出的子卡）：P9 C 从 Cursor 复刻工程原样搬入
- * `.agents/tasks/cursor-replica-2026-10-24/replica/src/components/kit/menu/Submenu.tsx`。
- * 唯一改动：`@/app/types` → `@/components/kit/types`（ui 里叫这个名字，只有 Forced 一个类型）。
- * import-replica.mjs 已冻结，这个文件是手搬的；kit/index.ts 的出口也是手加的（见那边的头注释）。
+ * Submenu (parent row + child card attached on the right): copied verbatim in P9 C from the Cursor replica project
+ * `.agents/tasks/cursor-replica-2026-10-24/replica/src/components/kit/menu/Submenu.tsx`.
+ * Only change: `@/app/types` -> `@/components/kit/types` (renamed in ui; only contains the Forced type).
+ * import-replica.mjs is frozen, so this file and its kit/index.ts export were added manually (see header comment there).
  */
 import { useCallback, useEffect, useRef, useState, type ComponentProps, type CSSProperties, type ReactNode } from "react"
 import { ContextMenu as ContextMenuPrimitive, DropdownMenu as DropdownMenuPrimitive } from "radix-ui"
@@ -12,37 +12,38 @@ import { MenuItemContent, menuItemClass } from "./MenuItem"
 import { MenuSurfaceImpl, useMenuContext, type MenuSurfaceProps } from "./MenuSurface"
 
 export interface SubmenuProps extends Omit<ComponentProps<"div">, "children" | "onSelect"> {
-  /** 父项文字 */
+  /** Parent row label */
   label: ReactNode
-  /** 父项图标 */
+  /** Parent row icon */
   icon?: ReactNode
-  /** 父项行内副文案 */
+  /** Parent row inline secondary text */
   detail?: ReactNode
   weak?: boolean
   disabled?: boolean
   size?: "md" | "lg"
-  /** 父项帧态强制高亮（子菜单打开时父项本来就高亮，一般不用传） */
+  /** Force-highlight the parent row in frame state (already highlighted while open, usually unnecessary) */
   highlighted?: boolean
   forced?: Forced
-  /** 受控开合 */
+  /** Controlled open state */
   open?: boolean
-  /** 初始打开（帧路由用：父项高亮 + 子卡已展开） */
+  /** Initially open (for frame routes: parent highlighted + sub-card expanded) */
   defaultOpen?: boolean
   onOpenChange?: (open: boolean) => void
   /**
-   * 子卡左缘相对父项行右缘的水平偏移（Radix 语义）。父项行右缘 = 父卡右缘 − 内边距 4，
-   * 所以 0 = 压进父卡 4px（#17），2 = 压进 2px（默认），5.5 = 离开父卡 1.5px（#18）。
+   * Horizontal offset of the sub-card's left edge relative to the parent row's right edge (Radix semantics).
+   * Parent row right edge = parent card right edge - 4px padding,
+   * so 0 overlaps parent card by 4px (#17), 2 overlaps by 2px (default), 5.5 leaves a 1.5px gap (#18).
    */
   sideOffset?: number
-  /** 子卡顶（align="end" 时为子卡底）相对父项行顶（底）的竖直偏移，正数向下。默认 0（#17 顶对齐） */
+  /** Vertical offset of the sub-card top (or bottom when align="end") relative to parent row top (or bottom); positive moves down. Default 0 (#17 top-aligned). */
   alignOffset?: number
-  /** start = 子卡顶对齐父项行顶（默认）；end = 子卡底对齐父项行底（#18：下方放不下时整卡上移） */
+  /** start = align sub-card top to parent row top (default); end = align bottoms (#18: shift whole card up if no room below). */
   align?: "start" | "end"
-  /** 仅 Radix 模式：碰撞时自动挪位，默认 true */
+  /** Radix mode only: shift automatically on collision, default true */
   avoidCollisions?: boolean
-  /** 子卡属性：宽度 className、dimInactive、data-cw-id、elevation 等 */
+  /** Sub-card props: width className, dimInactive, data-cw-id, elevation, etc. */
   contentProps?: Omit<MenuSurfaceProps, "kind" | "children">
-  /** 子卡内容（MenuItem / MenuLabel / MenuSearch / MenuSeparator…） */
+  /** Sub-card contents (MenuItem / MenuLabel / MenuSearch / MenuSeparator...) */
   children: ReactNode
 }
 
@@ -61,10 +62,10 @@ function useOpenState(open: boolean | undefined, defaultOpen: boolean | undefine
 }
 
 /**
- * 二级菜单：父项（高亮 + ›）+ 从父卡右缘接出的子卡。
- * - Radix 模式（所在 MenuSurface 为 dropdown / context）：DropdownMenu.Sub / ContextMenu.Sub，悬停或 → 打开，← / Esc 关闭。
- * - static 模式：悬停打开、移出 120ms 后关闭；子卡绝对定位在父项右侧。
- * 额外属性（data-cw-id 等）落在父项行上。
+ * Submenu: parent row (highlighted + ›) + sub-card attached to the parent card's right edge.
+ * - Radix mode (inside a dropdown / context MenuSurface): DropdownMenu.Sub / ContextMenu.Sub; open on hover or ->, close on <- / Esc.
+ * - static mode: open on hover, close 120ms after pointer leave; sub-card absolutely positioned to the right of the parent row.
+ * Extra props (data-cw-id, etc.) are applied to the parent row.
  */
 export function Submenu({
   label,
@@ -147,7 +148,7 @@ export function Submenu({
   )
 }
 
-/** 页面上第一次出现这些事件，就算用户「动过」菜单（预开保护到此结束） */
+/** First occurrence of these events on the page counts as user interaction (ends pre-open guard). */
 const INTERACTION_EVENTS = ["pointerdown", "pointermove", "keydown"] as const
 
 interface RadixSubmenuProps {
@@ -170,12 +171,12 @@ interface RadixSubmenuProps {
 }
 
 /**
- * Radix 模式的子菜单。预开（非受控 + defaultOpen，帧态）时，用户第一次按键 / 按下 / 动指针之前，
- * 忽略 Radix 发来的「关子菜单」：
- * - 父卡挂载后 Radix 把焦点移到父卡本身，子卡的 focus-outside 据此关掉子卡（生产构建也会发生，截图里子卡消失）；
- * - dev 下 StrictMode 模拟卸载，MenuSub 的 effect 清理会调 onOpenChange(false)。
- * 用户动过之后照 Radix 原样开合（悬停父卡别的行、← / Esc、点外部）。受控用法原样转发，由调用方处理
- * （RowContextMenu、RepoPicker 各自有同样的保护）。
+ * Radix-mode submenu. When pre-opened (uncontrolled + defaultOpen, frame state), ignore Radix's
+ * "close submenu" signals until the user first presses a key, clicks, or moves the pointer:
+ * - After the parent card mounts, Radix moves focus to the parent card itself, causing the sub-card's focus-outside handler to close it (also happens in production builds, making the sub-card vanish in screenshots).
+ * - Under dev StrictMode simulated unmount, MenuSub's effect cleanup calls onOpenChange(false).
+ * After the user interacts, open/close follows Radix defaults (hover other parent rows, <- / Esc, click outside).
+ * Controlled usage forwards directly to the caller (RowContextMenu and RepoPicker have their own matching guards).
  */
 function RadixSubmenu({
   kind,
@@ -206,7 +207,7 @@ function RadixSubmenu({
     function stop() {
       for (const type of INTERACTION_EVENTS) document.removeEventListener(type, release, true)
     }
-    // 捕获阶段挂在 document 上：先于 Radix 对同一事件的处理（例如悬停别的行时把焦点移走）
+    // Capture phase on document: runs before Radix handles the same event (e.g. moving focus when hovering another row)
     for (const type of INTERACTION_EVENTS) document.addEventListener(type, release, true)
     return stop
   }, [])
@@ -276,8 +277,8 @@ function StaticSubmenu({
   const cancelClose = () => window.clearTimeout(closeTimer.current)
   useEffect(() => () => window.clearTimeout(closeTimer.current), [])
 
-  // 子卡打开期间，指针移到父卡的其他行上就收起（defaultOpen 的帧态没有 pointerenter 可依赖）。
-  // 只认同一张卡里的其他行；卡的内边距、分隔线、组标题不算，免得从父项移向子卡时穿过缝隙就被关掉。
+  // While the sub-card is open, close it when the pointer moves onto another row in the parent card (defaultOpen frame state has no pointerenter).
+  // Only count other rows in the same card; padding, dividers, and group headers don't count so crossing a gap toward the sub-card won't close it.
   useEffect(() => {
     if (!open) return
     const wrapper = wrapperRef.current

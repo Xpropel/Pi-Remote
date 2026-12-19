@@ -1,6 +1,6 @@
-// 加密阶段 1 · 扩展桥侧（设计 A §3.1/§3.2/§3.3）：钥加载三态、挑战-签名鉴权、
-// ACK 请求/交付解包/持久化。验签与包裹在测试里用 node:crypto 原始 API 独立实现一遍，
-// 与扩展实现对拍（不共用被测函数拼输入，避免同源同错）。
+// Crypto phase 1 · extension bridge (design A §3.1/§3.2/§3.3): three-state key loading,
+// challenge-signature auth, and ACK request/unwrap/persistence. Verification and wrapping are
+// re-implemented here using raw node:crypto to cross-check the extension implementation.
 import test, { after } from "node:test"
 import assert from "node:assert/strict"
 import { createRequire } from "node:module"
@@ -24,7 +24,7 @@ after(() => { try { fs.rmSync(TMP, { recursive: true, force: true }) } catch {} 
 const jiti = createJiti(import.meta.url, { interopDefault: false })
 const ext = await jiti.import(new URL("../extension/pi-remote-sync.ts", import.meta.url).pathname)
 
-/* ---------- 测试材料：一台设备的钥文件（§3.1 形状） ---------- */
+/* ---------- Test material: a single device key file (§3.1 shape) ---------- */
 function makeKeyData(deviceId = "dev-crypto-1") {
   const sign = crypto.generateKeyPairSync("ed25519")
   const box = crypto.generateKeyPairSync("ec", { namedCurve: "P-256" })
@@ -52,31 +52,31 @@ function loadOk(data, name) {
   return { file, key: r.key }
 }
 
-/* ---------- 1) 钥加载三态 ---------- */
+/* ---------- 1) Three-state key loading ---------- */
 
-test("钥加载：环境变量未设 → none（普通无钥环境，不算异常）", () => {
+test("key load: unset env var -> none (normal keyless environment)", () => {
   assert.deepEqual(ext.loadDeviceKey({}), { status: "none" })
   assert.deepEqual(ext.loadDeviceKey({ PI_REMOTE_DEVICE_KEY_FILE: "  " }), { status: "none" })
 })
 
-test("钥加载：合法钥文件 → ok，指纹与 relay/util 同源同值", () => {
+test("key load: valid key file -> ok, fingerprint matches relay/util", () => {
   const { data, sign } = makeKeyData()
   const { key } = loadOk(data)
   assert.equal(key.deviceId, "dev-crypto-1")
   const signPubDer = sign.publicKey.export({ format: "der", type: "spki" })
-  assert.equal(key.keyFp, keyFingerprint(signPubDer), "keyFp 必须与 relay 侧 keyFingerprint 逐字一致")
+  assert.equal(key.keyFp, keyFingerprint(signPubDer), "keyFp must match relay keyFingerprint exactly")
   assert.equal(key.keyFp, ext.keyFingerprintHex(signPubDer))
   assert.equal(key.keyFp.length, 16)
 })
 
-test("钥加载：文件缺失 → fallback 且 warning 明示回退（不静默）", () => {
+test("key load: missing file -> fallback with explicit warning", () => {
   const r = ext.loadDeviceKey({ PI_REMOTE_DEVICE_KEY_FILE: path.join(TMP, "no-such.key.json") })
   assert.equal(r.status, "fallback")
-  assert.match(r.warning, /回退令牌鉴权/)
+  assert.match(r.warning, /falling back to token auth/)
   assert.equal(r.key, undefined)
 })
 
-test("钥加载：损坏（坏 JSON / 错算法 / 公私钥不配对 / deviceId 不一致）→ 全部 fallback 明示", () => {
+test("key load: corrupted (bad JSON / wrong alg / mismatched pair / mismatched deviceId) -> explicit fallback", () => {
   const badJson = path.join(TMP, "bad.key.json")
   fs.writeFileSync(badJson, "{not json")
   assert.equal(ext.loadDeviceKey({ PI_REMOTE_DEVICE_KEY_FILE: badJson }).status, "fallback")
@@ -89,23 +89,23 @@ test("钥加载：损坏（坏 JSON / 错算法 / 公私钥不配对 / deviceId 
   const mismatched = { ...data, sign: { ...data.sign, pub: other.data.sign.pub } }
   const r1 = ext.loadDeviceKey({ PI_REMOTE_DEVICE_KEY_FILE: writeKeyFile(mismatched, "mismatch.key.json") })
   assert.equal(r1.status, "fallback")
-  assert.match(r1.warning, /不配对/)
+  assert.match(r1.warning, /does not match/)
 
   const r2 = ext.loadDeviceKey({
     PI_REMOTE_DEVICE_KEY_FILE: writeKeyFile(data, "idmismatch.key.json"),
     PI_REMOTE_DEVICE_ID: "dev-someone-else",
   })
   assert.equal(r2.status, "fallback")
-  assert.match(r2.warning, /不一致/)
+  assert.match(r2.warning, /does not match/)
 })
 
 function loadStatus(data) {
   return ext.loadDeviceKey({ PI_REMOTE_DEVICE_KEY_FILE: writeKeyFile(data, "probe-" + Math.random().toString(36).slice(2) + ".key.json") }).status
 }
 
-/* ---------- 2) auth 帧：钥模式与旧形态 ---------- */
+/* ---------- 2) auth frame: key mode and legacy mode ---------- */
 
-test("authFrame：无钥形态与旧版一致（caps 原样、无 keyFp、令牌照带）", () => {
+test("authFrame: keyless shape matches legacy format", () => {
   const env = { PI_REMOTE_DEVICE_ID: "dev-1", PI_REMOTE_DEVICE_TOKEN: "tok-1", PI_REMOTE_TOKEN: "shared-1" }
   const f = ext.authFrame(env, "linux")
   assert.deepEqual(f.caps, ext.CLIENT_CAPS)
@@ -115,7 +115,7 @@ test("authFrame：无钥形态与旧版一致（caps 原样、无 keyFp、令牌
   assert.ok(!("keyFp" in f) && !("clientNonce" in f))
 })
 
-test("authFrame：钥模式声明 crypto.auth、带 keyFp/clientNonce、且不带 deviceToken（§7）", () => {
+test("authFrame: key mode declares crypto.auth, carries keyFp/clientNonce, omits deviceToken (§7)", () => {
   const env = { PI_REMOTE_DEVICE_ID: "dev-1", PI_REMOTE_DEVICE_TOKEN: "tok-1", PI_REMOTE_TOKEN: "shared-1" }
   const clientNonce = crypto.randomBytes(16).toString("base64")
   const f = ext.authFrame(env, "linux", { deviceId: "dev-1", keyFp: "0123456789abcdef", clientNonce })
@@ -123,13 +123,13 @@ test("authFrame：钥模式声明 crypto.auth、带 keyFp/clientNonce、且不�
   assert.equal(f.keyFp, "0123456789abcdef")
   assert.equal(f.clientNonce, clientNonce)
   assert.equal(f.deviceId, "dev-1")
-  assert.ok(!("deviceToken" in f), "带 keyFp 的 auth 不许再带 deviceToken")
-  assert.equal(f.token, "shared-1", "共享 token 字段口径不变")
+  assert.ok(!("deviceToken" in f), "auth with keyFp must omit deviceToken")
+  assert.equal(f.token, "shared-1", "shared token field unchanged")
 })
 
-/* ---------- 3) 挑战签名：独立验签 ---------- */
+/* ---------- 3) challenge signature: independent verification ---------- */
 
-/** 按 §3.3 在测试侧独立拼签名输入（不复用扩展的拼法） */
+/** Build signing input independently per §3.3 (do not reuse extension helper). */
 function authMessage(deviceId, relayNonceB64, clientNonceB64) {
   return Buffer.concat([
     Buffer.from("pi-remote-auth-v1", "utf8"),
@@ -139,28 +139,28 @@ function authMessage(deviceId, relayNonceB64, clientNonceB64) {
   ])
 }
 
-test("挑战签名：可被独立验签（relay 验法），篡改任一输入即失败", () => {
+test("challenge signature: independently verifiable; tampering any input fails", () => {
   const { data, sign } = makeKeyData()
   const { key } = loadOk(data, "sign.key.json")
   const relayNonce = crypto.randomBytes(32).toString("base64")
   const clientNonce = crypto.randomBytes(16).toString("base64")
   const sig = ext.signAuthChallenge(key, relayNonce, clientNonce)
-  assert.ok(sig, "签名应产出")
+  assert.ok(sig, "signature should be produced")
   const pub = crypto.createPublicKey({ key: Buffer.from(data.sign.pub, "base64"), format: "der", type: "spki" })
   const msg = authMessage("dev-crypto-1", relayNonce, clientNonce)
   assert.equal(crypto.verify(null, msg, pub, Buffer.from(sig, "base64")), true)
-  // 扩展自带验签（与 relay 同法）同样通过
+  // Extension's own verifier also passes
   assert.equal(ext.verifyAuthSignature(data.sign.pub, "dev-crypto-1", relayNonce, clientNonce, sig), true)
-  // 篡改：换 deviceId / 换 relayNonce / 换签名
+  // Tampering: change deviceId, relayNonce, or signature
   assert.equal(crypto.verify(null, authMessage("dev-other", relayNonce, clientNonce), pub, Buffer.from(sig, "base64")), false)
   assert.equal(ext.verifyAuthSignature(data.sign.pub, "dev-crypto-1", crypto.randomBytes(32).toString("base64"), clientNonce, sig), false)
   assert.equal(ext.verifyAuthSignature(data.sign.pub, "dev-crypto-1", relayNonce, clientNonce, crypto.randomBytes(64).toString("base64")), false)
-  // nonce 长度不合口径（relay 侧 32B、client 侧 16B）→ 不签
+  // Invalid nonce lengths (relay 32B, client 16B) -> refuse to sign
   assert.equal(ext.signAuthChallenge(key, crypto.randomBytes(16).toString("base64"), clientNonce), null)
   assert.equal(ext.signAuthChallenge(key, relayNonce, crypto.randomBytes(32).toString("base64")), null)
 })
 
-test("Bridge 全链：auth_challenge → auth_response（签名可验）；auth_result key 后无 ACK 只发一次请求", () => {
+test("Bridge full chain: auth_challenge -> auth_response; auth_result(key) without ACK requests once", () => {
   const { data } = makeKeyData()
   const { key } = loadOk(data, "bridge.key.json")
   const bridge = new ext.Bridge()
@@ -172,18 +172,18 @@ test("Bridge 全链：auth_challenge → auth_response（签名可验）；auth_
   const relayNonce = crypto.randomBytes(32).toString("base64")
   bridge.handle({ type: "auth_challenge", nonce: relayNonce, expiresAt: Date.now() + 9000 })
   const resp = sent.find((f) => f.type === "auth_response")
-  assert.ok(resp, "应回 auth_response")
+  assert.ok(resp, "should respond with auth_response")
   const pub = crypto.createPublicKey({ key: Buffer.from(data.sign.pub, "base64"), format: "der", type: "spki" })
   assert.equal(crypto.verify(null, authMessage("dev-crypto-1", relayNonce, clientNonce), pub, Buffer.from(resp.sig, "base64")), true)
 
   bridge.handle({ type: "auth_result", ok: true, caps: ["crypto.auth"], auth: "key" })
   bridge.handle({ type: "auth_result", ok: true, caps: ["crypto.auth"], auth: "key" })
   const reqs = sent.filter((f) => f.type === "content_key_request")
-  assert.equal(reqs.length, 1, "同一条连接至多发一次 content_key_request")
+  assert.equal(reqs.length, 1, "at most one content_key_request per connection")
   assert.equal(reqs[0].want, "admin")
 })
 
-test("Bridge：不在钥模式时收到 auth_challenge 不作答", () => {
+test("Bridge: ignores auth_challenge when not in key mode", () => {
   const bridge = new ext.Bridge()
   const sent = []
   bridge.send = (obj) => { sent.push(obj); return true }
@@ -191,7 +191,7 @@ test("Bridge：不在钥模式时收到 auth_challenge 不作答", () => {
   assert.equal(sent.length, 0)
 })
 
-test("Bridge：钥连接被 device_revoked / device_mismatch 拒绝 → 走既有失败路径（authFailed、不重试）", () => {
+test("Bridge: device_revoked / device_mismatch rejection sets authFailed without retrying", () => {
   for (const code of ["device_revoked", "device_mismatch"]) {
     const bridge = new ext.Bridge()
     bridge.handle({ type: "auth_result", ok: false, code, retryable: false, error: "x" })
@@ -200,9 +200,9 @@ test("Bridge：钥连接被 device_revoked / device_mismatch 拒绝 → 走既�
   }
 })
 
-/* ---------- 4) ACK 交付：测试侧自造包裹 → 桥解包 → 持久化往返 ---------- */
+/* ---------- 4) ACK delivery: test-side wrap -> bridge unwrap -> disk round-trip ---------- */
 
-/** 按 §3.2 包裹口径在测试侧独立实现交付方（原始 crypto，不复用扩展解包的拼法） */
+/** Independent granter-side ACK wrap per §3.2 using raw node:crypto. */
 function wrapAckFor({ granterBoxPriv, recipientBoxPubB64, accountId, granterFp, recipientFp, ack }) {
   const pub = crypto.createPublicKey({ key: Buffer.from(recipientBoxPubB64, "base64"), format: "der", type: "spki" })
   const shared = crypto.diffieHellman({ privateKey: granterBoxPriv, publicKey: pub })
@@ -214,7 +214,7 @@ function wrapAckFor({ granterBoxPriv, recipientBoxPubB64, accountId, granterFp, 
   return { nonce: nonce.toString("base64"), ct: ct.toString("base64") }
 }
 
-test("grant 解包往返 + ACK 持久化：存回钥文件、重载可见、持有后不再发请求", () => {
+test("grant unwrap round-trip + ACK persistence: saved to key file, visible on reload, skips further requests", () => {
   const mine = makeKeyData()
   const { file, key } = loadOk(mine.data, "grant.key.json")
   const granter = makeKeyData("dev-granter")
@@ -235,22 +235,22 @@ test("grant 解包往返 + ACK 持久化：存回钥文件、重载可见、持�
   bridge.deviceKey = key
   bridge.handle({ type: "content_key_grant", to: key.keyFp, from: granterFp, fromBoxPub: granter.data.box.pub, ...blob })
 
-  // 内存态 + 磁盘态都应持有这把 ACK
+  // Both memory and disk hold the ACK
   assert.deepEqual(ext.heldContentKey(key, "admin"), ack)
   const onDisk = JSON.parse(fs.readFileSync(file, "utf8"))
   assert.equal(onDisk.contentKeys.admin, ack.toString("base64"))
-  assert.equal(onDisk.deviceId, "dev-crypto-1", "写回不许动钥文件其他字段")
+  assert.equal(onDisk.deviceId, "dev-crypto-1", "write-back must preserve other key file fields")
   const reloaded = ext.loadDeviceKey({ PI_REMOTE_DEVICE_KEY_FILE: file })
   assert.equal(reloaded.status, "ok")
   assert.deepEqual(ext.heldContentKey(reloaded.key, "admin"), ack)
   assert.equal(ext.contentKeyFingerprint(ack), crypto.createHash("sha256").update(ack).digest("hex").slice(0, 16))
 
-  // 持有 ACK 后再来 auth_result(key)：不再发 content_key_request
+  // Subsequent auth_result(key) with ACK held sends no content_key_request
   bridge.handle({ type: "auth_result", ok: true, caps: ["crypto.auth"], auth: "key" })
   assert.equal(sent.filter((f) => f.type === "content_key_request").length, 0)
 })
 
-test("grant 解包：指名他人 / 密文篡改 / 上下文错位一律丢弃且不落盘", () => {
+test("grant unwrap: wrong recipient, tampered ciphertext, or missing sender pubkey are dropped without persisting", () => {
   const mine = makeKeyData()
   const { file, key } = loadOk(mine.data, "grant-bad.key.json")
   const granter = makeKeyData("dev-granter")
@@ -269,24 +269,24 @@ test("grant 解包：指名他人 / 密文篡改 / 上下文错位一律丢弃�
   bridge.deviceKey = key
 
   bridge.handle({ type: "content_key_grant", to: "ffffffffffffffff", from: granterFp, fromBoxPub: granter.data.box.pub, ...blob })
-  assert.equal(ext.heldContentKey(key, "admin"), null, "指名他人的 grant 不许收")
+  assert.equal(ext.heldContentKey(key, "admin"), null, "grant addressed to another fingerprint must be ignored")
 
   const tampered = { ...blob, ct: Buffer.from(blob.ct, "base64").map((b, i) => (i === 3 ? b ^ 1 : b)).toString("base64") }
   bridge.handle({ type: "content_key_grant", to: key.keyFp, from: granterFp, fromBoxPub: granter.data.box.pub, ...tampered })
-  assert.equal(ext.heldContentKey(key, "admin"), null, "篡改密文解不开就不许留半份钥")
+  assert.equal(ext.heldContentKey(key, "admin"), null, "tampered ciphertext must not leave partial key")
 
   bridge.handle({ type: "content_key_grant", to: key.keyFp, from: granterFp, ...blob })
-  assert.equal(ext.heldContentKey(key, "admin"), null, "缺交付方 box 公钥无法解包")
+  assert.equal(ext.heldContentKey(key, "admin"), null, "missing sender box pubkey cannot unwrap")
 
   const onDisk = JSON.parse(fs.readFileSync(file, "utf8"))
-  assert.ok(!onDisk.contentKeys || !onDisk.contentKeys.admin, "失败路径不许落盘")
+  assert.ok(!onDisk.contentKeys || !onDisk.contentKeys.admin, "failure paths must not persist to disk")
 })
 
-test("storeAckInKeyFile：读-改-写防覆盖（并发写入的其他字段与既有账号条目保留）", () => {
+test("storeAckInKeyFile: read-modify-write preserves concurrent fields and other account entries", () => {
   const mine = makeKeyData()
   const { file, key } = loadOk(mine.data, "merge.key.json")
   key.contentKeys.other = Buffer.alloc(32, 7).toString("base64")
-  // 模拟 attach 在桥加载之后改过文件（新增字段 + 另一账号的 ACK）
+  // Simulate attach updating the file after the bridge loaded it
   const cur = JSON.parse(fs.readFileSync(file, "utf8"))
   cur.createdAt = 1700000099999
   cur.contentKeys = { other: Buffer.alloc(32, 7).toString("base64") }
@@ -294,14 +294,14 @@ test("storeAckInKeyFile：读-改-写防覆盖（并发写入的其他字段与�
   const ack = crypto.randomBytes(32)
   assert.equal(ext.storeAckInKeyFile(key, "admin", ack), true)
   const afterDisk = JSON.parse(fs.readFileSync(file, "utf8"))
-  assert.equal(afterDisk.createdAt, 1700000099999, "不得覆盖加载后被改写的字段")
+  assert.equal(afterDisk.createdAt, 1700000099999, "must not overwrite fields changed after load")
   assert.equal(afterDisk.contentKeys.other, Buffer.alloc(32, 7).toString("base64"))
   assert.equal(afterDisk.contentKeys.admin, ack.toString("base64"))
   const mode = fs.statSync(file).mode & 0o777
-  assert.equal(mode, 0o600, "钥文件落盘必须 0600")
+  assert.equal(mode, 0o600, "key file must persist with mode 0600")
 })
 
-test("钥文件自带 ACK：加载即持有，auth_result(key) 不发请求", () => {
+test("key file with preloaded ACK skips content_key_request on auth_result(key)", () => {
   const mine = makeKeyData()
   const ack = crypto.randomBytes(32)
   const data = { ...mine.data, contentKeys: { admin: ack.toString("base64") } }
@@ -494,18 +494,18 @@ test("Phase 2: ackFp reconciliation in auth_result + key_mismatch warning reacti
   // Relay reports a different account ackFp than ours: the divergence is logged.
   let mark = logText().length
   bridge.handle({ type: "auth_result", ok: true, caps: ["crypto.auth"], auth: "key", ackFp: "0000000000000000" })
-  assert.match(logText().slice(mark), /不一致/, "a diverging auth_result.ackFp must surface as a warning")
+  assert.match(logText().slice(mark), /does not match/, "a diverging auth_result.ackFp must surface as a warning")
 
   // Matching ackFp: no divergence warning, no key request.
   mark = logText().length
   bridge.handle({ type: "auth_result", ok: true, caps: ["crypto.auth"], auth: "key", ackFp: ext.contentKeyFingerprint(ack) })
-  assert.ok(!/不一致/.test(logText().slice(mark)), "a matching ackFp stays quiet")
+  assert.ok(!/does not match/.test(logText().slice(mark)), "a matching ackFp stays quiet")
   assert.equal(sent.filter((f) => f.type === "content_key_request").length, 0)
 
   // The relay's key_mismatch warning (error-code form): logged loudly, and the
   // bridge neither drops/replaces its ACK nor emits any key-changing frame.
   mark = logText().length
-  bridge.handle({ type: "error", code: "key_mismatch", message: "本账号各端内容钥指纹不一致" })
+  bridge.handle({ type: "error", code: "key_mismatch", message: "Content key fingerprints do not match across clients on this account" })
   assert.match(logText().slice(mark), /key_mismatch/)
   assert.deepEqual(ext.heldContentKey(key, "admin"), ack, "the held ACK must survive a key_mismatch warning untouched")
   assert.equal(sent.filter((f) => f.type === "content_key_grant" || f.type === "key_update").length, 0, "no automatic rotation or re-delivery")

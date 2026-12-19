@@ -10,19 +10,19 @@ import { PiRoot } from "@/components/pi/shared"
 export const piScreen: PiScreenMeta = {
   id: "stream-errors",
   area: "b",
-  title: "对话里的错误",
+  title: "Errors in conversation",
   states: [
-    "已停止生成（灰字「已停止生成」）",
-    "达到长度上限",
-    "没有文字回复",
-    "压缩失败（「压缩上下文失败：…」）",
-    "extension_error（PiTurnError「扩展出错：…」）",
-    "自动重试中（「自动重试 2/3 · 5 秒后」+ Spinner）",
-    "8 秒未确认（PiNoticeCard warning「发送确认超时」）",
-    "停止失败（PiNoticeCard error + 重试）",
+    "Stopped (muted 'Generation stopped')",
+    "Reached length limit",
+    "No text reply",
+    "Compaction failed ('Context compaction failed: ...')",
+    "extension_error (PiTurnError 'Extension error: ...')",
+    "Auto-retrying ('Auto-retry 2/3 · in 5s' + Spinner)",
+    "8s unconfirmed (PiNoticeCard warning 'Send confirmation timed out')",
+    "Stop failed (PiNoticeCard error + Retry)",
   ],
   notes:
-    "D02 D18 F11 F12 F13。r-s6（Mac Studio/billing-service）一屏放下各种出错：补拉失败、终端卡失败（展开，stderr 红字）、已拒绝 / 超时两条灰字行、自动重试收据、回合出错（overloaded_error）+ 重新回答、用户卡发送失败 + 重试。进入会话即清掉它的出错红点。重试收据写最终态「3/3 都没成功」（瞬时的「2/3 · 5 秒后」进 states）。终端卡失败态推断（run-brief ⑦）。",
+    "D02 D18 F11 F12 F13. r-s6 (Mac Studio/billing-service) showcases multiple errors on one screen: backfill failure, failed terminal card (expanded with red stderr), denied / timeout muted rows, auto-retry receipt, turn error (overloaded_error) + regenerate, failed user send + retry. Opening the session clears its error dot. Retry receipt displays final state '3/3 failed' (transient '2/3 · in 5s' listed in states). Failed terminal card layout inferred (run-brief #7).",
 }
 
 export default function Screen({ viewport, theme }: PiScreenProps) {
@@ -38,7 +38,7 @@ export default function Screen({ viewport, theme }: PiScreenProps) {
       variant={variant}
       now={NOW}
       expanded={["toolu_03Bs1a"]}
-      topLine={<PiStreamTopLine lines={[{ text: "更早的消息加载失败", action: "重试" }]} />}
+      topLine={<PiStreamTopLine lines={[{ text: "Failed to load earlier messages", action: "Retry" }]} />}
     />
   )
   return (

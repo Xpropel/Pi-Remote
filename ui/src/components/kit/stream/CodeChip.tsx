@@ -3,17 +3,17 @@ import { cn } from "@/lib/utils"
 import { CHIP_BASE, CHIP_HEADING } from "./styles"
 
 export interface CodeChipProps extends ComponentPropsWithoutRef<"code"> {
-  /** 加粗变体（#5 "Code" 列表里看着偏粗的 chip）；不填时继承外层字重（<strong>、标题里自动变粗） */
+  /** Bold variant (heavier chip seen in #5 "Code" list); inherits outer font-weight when unset (bold inside <strong>/headings). */
   bold?: boolean
-  /** "heading"：字号 0.9em 跟随外层（标题、列表标题项里用）；默认 12px（--cw-text-code） */
+  /** "heading": 0.9em scaling with parent (headings/list titles); defaults to 12px (--cw-text-code). */
   size?: "code" | "heading"
-  /** 跨行断口：clone = 每段都带内边距和圆角（默认，现状）；slice = 断口两侧无内边距（#12 #25 #27） */
+  /** Line-wrap break behavior: clone = padding & radius on each fragment (default); slice = flush edges at break (#12 #25 #27). */
   decoration?: "clone" | "slice"
 }
 
 /**
- * 行内代码 chip：浅灰底、深色等宽字、4px 圆角，可在字符间折行（#1 "useGlassApplicati / onProperty"、
- * #9 "## Cursor Cl / oud specific instructions"）。
+ * Inline code chip: light gray background, dark monospace text, 4px radius, wraps between characters (#1 "useGlassApplicati / onProperty",
+ * #9 "## Cursor Cl / oud specific instructions").
  */
 export function CodeChip({ bold, size = "code", decoration = "clone", className, ...rest }: CodeChipProps) {
   return (

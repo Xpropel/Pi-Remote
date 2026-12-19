@@ -12,14 +12,15 @@ import { cn } from "@/lib/utils"
 import { Button, GhostIconButton, type ButtonProps } from "@/components/kit"
 import { Eye, Search, X } from "@/components/kit/icons"
 import { usePiStatic } from "@/components/pi/shared/layers"
+import { t } from "../../../i18n/index.ts"
 
 /**
- * a 区的小件：按钮、输入框、静态截图用的定位钩子。都只用 kit 组件和 --cw-* / --cw-pi-* token。
+ * Lane a small primitives: buttons, inputs, and static screenshot anchor hooks. Built solely from kit components and --cw-* / --cw-pi-* tokens.
  */
 
 /**
- * 登录卡的按钮 / 输入框尺寸：md = 32；field = 40（桌面登录卡）；lg = 48（手机登录卡，design §3 login）。
- * 弹窗 / sheet 底部的按钮用 shared PiButton（三区同一套几何）。
+ * Login card button / input sizes: md = 32; field = 40 (desktop login card); lg = 48 (phone login card, design §3 login).
+ * Dialog / sheet footer buttons use shared PiButton (unified geometry across all three lanes).
  */
 export type AButtonScale = "md" | "field" | "lg"
 
@@ -33,26 +34,26 @@ export interface APrimaryButtonProps extends Omit<ButtonProps, "size" | "variant
   scale?: AButtonScale
 }
 
-/** 黑色主按钮（kit Button solid-black，只放大尺寸）。禁用 = --cw-primary-pending 灰底 */
+/** Solid black primary button (kit Button solid-black, scaled up). Disabled = --cw-primary-pending gray fill */
 export function APrimaryButton({ scale = "md", className, ...rest }: APrimaryButtonProps) {
   return <Button variant="solid-black" className={cn(SCALE[scale], "font-medium", className)} {...rest} />
 }
 
 export interface ATextButtonProps extends ComponentProps<"button"> {
-  /** default = 次级灰；link = 链接蓝；danger = 红（撤销、删除） */
+  /** default = secondary gray; link = link blue; danger = red (revoke, delete) */
   tone?: "default" | "link" | "danger"
-  /** 手机：点击区 44 高 */
+  /** Phone: 44px hit height */
   touch?: boolean
 }
 
-/** 文字按钮（无底，悬停浅灰底） */
+/** Text button (no fill, light gray hover background) */
 export function ATextButton({ tone = "default", touch = false, className, type = "button", ...rest }: ATextButtonProps) {
   return (
     <button
       type={type}
       className={cn(
         "inline-flex shrink-0 items-center justify-center gap-1 rounded-(--cw-radius-button) px-1.5 whitespace-nowrap outline-none select-none hover:bg-(--cw-text)/5",
-        // P5：禁用（没有管理员令牌时的"重新生成""撤销"等）= 浅灰字、不出悬停底
+        // P5: disabled (e.g. "Regenerate" / "Revoke" without admin token) = muted text, no hover fill
         "disabled:pointer-events-none disabled:text-(--cw-text-4)",
         touch ? "h-11 px-2" : "h-7",
         tone === "danger" ? "text-(--cw-pi-error)" : tone === "link" ? "text-(--cw-link)" : "text-(--cw-pi-text-secondary)",
@@ -64,29 +65,29 @@ export function ATextButton({ tone = "default", touch = false, className, type =
 }
 
 export interface ATokenInputProps {
-  /** 无障碍名称 */
+  /** Accessible name */
   label: string
   placeholder?: string
-  /** 已输入的值（显示成圆点） */
+  /** Entered value (masked as dots) */
   value?: string
   scale?: AButtonScale
   className?: string
-  /** P5（可交互）：输入变化，value 受控。不传 = 静态（defaultValue，画廊截图） */
+  /** P5 (interactive): controlled value change handler. Omitted = static (defaultValue, gallery screenshots) */
   onValueChange?: (value: string) => void
   autoFocus?: boolean
-  /** 输入框下的说明 / 错误（aria-describedby） */
+  /** Helper / error element ID below the input (aria-describedby) */
   describedBy?: string
   invalid?: boolean
-  /** 眼睛钮的名字（默认"显示 token"；管理员令牌写"显示令牌"） */
+  /** Eye button label (default "Show token"; pass admin-token label if needed) */
   revealLabel?: string
-  /** 显示明文态时眼睛钮的名字（默认按 revealLabel 匹配"隐藏 token" / "隐藏令牌"） */
+  /** Eye button label when plaintext is shown (defaults to matching revealLabel) */
   hideLabel?: string
   autoComplete?: string
-  /** P4 契约：静态态（画廊截图）。不传时取 PiStaticContext */
+  /** P4 contract: static mode (gallery screenshots). Defaults to PiStaticContext */
   static?: boolean
 }
 
-/** 密码式输入框 + 行尾"显示"眼睛钮（GhostIconButton）。手机字号 16，防止 iOS 聚焦放大 */
+/** Password-style input + trailing "Show" eye button (GhostIconButton). Phone font size 16px prevents iOS zoom on focus */
 export function ATokenInput({
   label,
   placeholder,
@@ -97,16 +98,16 @@ export function ATokenInput({
   autoFocus,
   describedBy,
   invalid,
-  revealLabel = "显示 token",
+  revealLabel = t("Show token"),
   hideLabel,
   autoComplete = "current-password",
   static: staticProp,
 }: ATokenInputProps) {
   const isStatic = usePiStatic(staticProp)
   const live = !isStatic && onValueChange != null
-  // 可交互时眼睛钮切换明文 / 圆点（按下态 = 正在显示）
+  // Interactive mode toggles plaintext / masked dots (pressed state = revealing)
   const [reveal, setReveal] = useState(false)
-  const resolvedHideLabel = hideLabel ?? (revealLabel === "显示令牌" ? "隐藏令牌" : "隐藏 token")
+  const resolvedHideLabel = hideLabel ?? (revealLabel === t("Show token") ? t("Hide token") : t("Hide token"))
   return (
     <div
       className={cn(
@@ -137,7 +138,7 @@ export function ATokenInput({
           scale === "lg" ? "text-[16px]" : "text-(length:--cw-text-base)",
         )}
       />
-      {/* 手机（48 高框）：眼睛钮 44×44（design §4.4；视觉审查第 1 轮 A1，之前 40） */}
+      {/* Phone (48px field): 44x44 eye button (design §4.4; visual audit round 1 A1, previously 40) */}
       <GhostIconButton
         label={live && reveal ? resolvedHideLabel : revealLabel}
         icon={<Eye />}
@@ -153,22 +154,22 @@ export interface ASearchFieldProps {
   placeholder?: string
   variant: "desktop" | "phone"
   className?: string
-  /** P4（可交互）：输入变化，value 受控。不传 = 静态（defaultValue，画廊截图） */
+  /** P4 (interactive): controlled value change handler. Omitted = static (defaultValue, gallery screenshots) */
   onValueChange?: (value: string) => void
-  /** P4：点 ×（清空搜索，焦点留在输入框） */
+  /** P4: click X (clears search, keeps focus in input) */
   onClear?: () => void
-  /** P4：输入框里按 Esc = 退出搜索（design C10）。处理了就 preventDefault，外壳的 Esc 分层不再往下走 */
+  /** P4: Esc inside input exits search (design C10). Calls preventDefault so shell Esc layers do not fire */
   onEscape?: () => void
-  /** P4：挂上后聚焦输入框（点"搜索"行 / 手机搜索钮进来时） */
+  /** P4: focus input on mount (entering from Search row / phone search button) */
   autoFocus?: boolean
-  /** P4 契约：静态态（画廊截图）。不传时取 PiStaticContext */
+  /** P4 contract: static mode (gallery screenshots). Defaults to PiStaticContext */
   static?: boolean
 }
 
-/** 搜索框（左栏入口行下方 / 手机顶栏）：放大镜 + 输入 + 清空 ×。聚焦态描边加深一档（推断） */
+/** Search field (below left-rail entry row / phone top bar): magnifier + input + clear X. Darker border on focus (inferred) */
 export function ASearchField({
   value,
-  placeholder = "搜索会话",
+  placeholder = t("Search sessions"),
   variant,
   className,
   onValueChange,
@@ -186,7 +187,7 @@ export function ASearchField({
       data-pi-search-field=""
       className={cn(
         "flex min-w-0 items-center gap-2 border border-solid border-(--cw-border-strong) bg-(--cw-surface) focus-within:border-(--cw-pi-field-focus-border)",
-        // 手机高 --cw-pi-field-h（44，视觉审查第 1 轮 A3，之前 40）
+        // Phone height --cw-pi-field-h (44px; visual audit round 1 A3, previously 40)
         phone ? "h-(--cw-pi-field-h) flex-1 rounded-[10px] pr-1 pl-3" : "h-8 rounded-(--cw-radius-input) pr-1 pl-2.5",
         className,
       )}
@@ -195,7 +196,7 @@ export function ASearchField({
       <input
         ref={inputRef}
         type="search"
-        aria-label="搜索会话"
+        aria-label={t("Search sessions")}
         placeholder={placeholder}
         {...(live
           ? {
@@ -203,7 +204,7 @@ export function ASearchField({
               autoFocus,
               onChange: (event: ChangeEvent<HTMLInputElement>) => onValueChange(event.target.value),
               onKeyDown: (event: KeyboardEvent<HTMLInputElement>) => {
-                // search 输入框的 Esc 默认是清空；这里改成退出搜索（只退出，不往外壳的 Esc 分层走）
+                // Default Esc on search input clears it; override to exit search (stop before shell Esc layers)
                 if (event.key !== "Escape" || !onEscape || event.nativeEvent.isComposing) return
                 event.preventDefault()
                 onEscape()
@@ -213,14 +214,14 @@ export function ASearchField({
         spellCheck={false}
         className={cn(
           "min-w-0 flex-1 appearance-none border-0 bg-transparent p-0 [font-family:inherit] text-(--cw-text) outline-none placeholder:text-(--cw-text-4) [&::-webkit-search-cancel-button]:hidden",
-          // 手机：输入区盖住框的上下 1px 描边，点击区 = 框高 44
+          // Phone: input covers top/bottom 1px border so hit height = full 44px field height
           phone ? "-my-px h-[calc(100%+2px)] text-[16px]" : "h-full text-(length:--cw-text-md)",
         )}
       />
-      {/* 手机：视觉 36 圆不变，点击区 ::after 外扩到 44×44（A3） */}
+      {/* Phone: keep 36px circle visual, expand hit area to 44x44 via ::after (A3) */}
       <GhostIconButton
         size="sm"
-        label="清空搜索"
+        label={t("Clear search")}
         icon={<X />}
         onClick={
           live && onClear
@@ -237,16 +238,16 @@ export function ASearchField({
 }
 
 export interface AAnchoredProps {
-  /** 锚点元素（在同一个 PiRoot 里查） */
+  /** Anchor selector (queried within the same PiRoot) */
   selector: string
-  /** 由锚点位置算浮层左上角（相对本层，本层铺满父容器） */
+  /** Compute overlay top-left corner from anchor rect (relative to this layer covering parent) */
   place: (rect: AAnchorRect) => { left: number; top: number }
   children: ReactNode
 }
 
 /**
- * 静态截图里的锚定浮层（右键菜单、悬停卡）：铺满父容器、不挡指针，量到锚点后把 children 放到 place() 给的位置。
- * 产品里换成 Radix（MenuSurface kind="context" 等）自己定位。
+ * Anchored overlay for static screenshots (context menu, hover card): fills parent without intercepting pointers, measures anchor, places children at place().
+ * Replaced by Radix positioning (e.g. MenuSurface kind="context") in the live app.
  */
 export function AAnchored({ selector, place, children }: AAnchoredProps) {
   const ref = useRef<HTMLDivElement>(null)
@@ -263,7 +264,7 @@ export function AAnchored({ selector, place, children }: AAnchoredProps) {
   )
 }
 
-/** 分组小标题（菜单 / 弹窗 / sheet 里的分段名） */
+/** Small section label (group heading inside menus / dialogs / sheets) */
 export function ASectionLabel({ children, className }: { children: ReactNode; className?: string }) {
   return (
     <div className={cn("text-(length:--cw-text-sm) leading-(--cw-leading-sm) text-(--cw-pi-text-secondary)", className)}>{children}</div>
@@ -278,8 +279,8 @@ export interface AAnchorRect {
 }
 
 /**
- * 静态截图里给浮层定位：量出 PiRoot 里匹配 selector 的元素相对 container 的位置（行高是固定值，不受字体影响）。
- * container 尺寸变化时重量。
+ * Static screenshot overlay positioning: measures the element matching selector inside PiRoot relative to container (fixed row heights unaffected by fonts).
+ * Remeasures when container resizes.
  */
 export function useAnchorRect(containerRef: RefObject<HTMLElement | null>, selector: string): AAnchorRect | null {
   const [rect, setRect] = useState<AAnchorRect | null>(null)

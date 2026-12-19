@@ -66,10 +66,10 @@ test("cap: the key-auth viewer frame declares crypto.dialog; the token frame doe
 
 test("sealCtText: bare ct string, opens under the node counterpart; decryptCtText opens node-sealed text", async () => {
   const key = await webKey(RCK)
-  const ct = await sealCtText(key, "答案：删除它")
+  const ct = await sealCtText(key, "Answer: delete it")
   assert.equal(typeof ct, "string", "the wire form is a bare ct string, not an envelope object")
-  assert.equal(nodeOpen(RCK, ct).toString("utf8"), "答案：删除它")
-  assert.equal(await decryptCtText(key, nodeSeal(RCK, Buffer.from("桥侧密文", "utf8"))), "桥侧密文")
+  assert.equal(nodeOpen(RCK, ct).toString("utf8"), "Answer: delete it")
+  assert.equal(await decryptCtText(key, nodeSeal(RCK, Buffer.from("bridge ciphertext", "utf8"))), "bridge ciphertext")
   assert.equal(await decryptCtText(await webKey(WRONG, ["decrypt"]), ct), null)
 })
 
@@ -84,7 +84,7 @@ test("unwrapRoomKey: the unwrapped RCK can also seal (dialog answers are viewer-
 
 /* ---- 3. dialog_open resolve ---- */
 
-const PACK = { title: "允许执行 rm -rf build？", options: [], message: "rm -rf build", placeholder: "", prefill: "" }
+const PACK = { title: "Allow rm -rf build?", options: [], message: "rm -rf build", placeholder: "", prefill: "" }
 
 test("resolve: dialog_open textEnc opens under the RCK and refills the five text fields", async () => {
   const event = {
@@ -116,9 +116,9 @@ test("resolve: unopenable textEnc degrades to a text-less blocked card (waiting 
     dialogId: "d2",
     kind: "select",
     answerable: true,
-    title: "同帧明文绝不能被信任",
-    options: ["假选项"],
-    textEnc: sealPack({ title: "真标题", options: ["甲", "乙"] }),
+    title: "Same-frame plaintext must never be trusted",
+    options: ["Fake option"],
+    textEnc: sealPack({ title: "Real title", options: ["A", "B"] }),
   }
   const waiting = await resolveDialogEvent({ roomKey: null, ackKey: null, blockedReason: "waiting" }, base)
   assert.equal(waiting.failures, 1)
@@ -144,7 +144,7 @@ test("resolve: unopenable textEnc degrades to a text-less blocked card (waiting 
 })
 
 test("resolve: a plaintext dialog_open passes through by reference (regression line)", async () => {
-  const event = { type: "dialog_open", dialogId: "d3", kind: "input", title: "明文标题", answerable: true }
+  const event = { type: "dialog_open", dialogId: "d3", kind: "input", title: "Plaintext title", answerable: true }
   const { event: out, failures } = await resolveDialogEvent({ roomKey: null, ackKey: null, blockedReason: "failed" }, event)
   assert.equal(out, event)
   assert.equal(failures, 0)
@@ -156,15 +156,15 @@ test("resolve: dialog_close noteEnc opens into note (riding plaintext note is dr
   const key = await webKey(RCK, ["decrypt"])
   const opened = await resolveDialogEvent(
     { roomKey: key, ackKey: null, blockedReason: "failed" },
-    { type: "dialog_close", dialogId: "d1", reason: "denied", note: "明文理由不可信", noteEnc: nodeSeal(RCK, Buffer.from("活儿太糙", "utf8")) },
+    { type: "dialog_close", dialogId: "d1", reason: "denied", note: "Untrusted plaintext reason", noteEnc: nodeSeal(RCK, Buffer.from("Too sloppy", "utf8")) },
   )
   assert.equal(opened.failures, 0)
-  assert.equal(opened.event.note, "活儿太糙")
+  assert.equal(opened.event.note, "Too sloppy")
   assert.equal(opened.event.noteEnc, undefined)
 
   const failed = await resolveDialogEvent(
     { roomKey: await webKey(WRONG, ["decrypt"]), ackKey: null, blockedReason: "failed" },
-    { type: "dialog_close", dialogId: "d1", reason: "denied", noteEnc: nodeSeal(RCK, Buffer.from("理由", "utf8")) },
+    { type: "dialog_close", dialogId: "d1", reason: "denied", noteEnc: nodeSeal(RCK, Buffer.from("Reason", "utf8")) },
   )
   assert.equal(failed.failures, 1)
   assert.equal(failed.event.note, undefined)
@@ -180,15 +180,15 @@ test("resolve: ui_prompt titleEnc opens under the ACK (start and end); without a
   for (const type of ["ui_prompt_start", "ui_prompt_end"]) {
     const { event: out, failures } = await resolveDialogEvent(
       { roomKey: null, ackKey, blockedReason: "failed" },
-      { type, kind: "select", titleEnc: sealAckText("选择一个环境") },
+      { type, kind: "select", titleEnc: sealAckText("Choose an environment") },
     )
     assert.equal(failures, 0)
-    assert.equal(out.title, "选择一个环境")
+    assert.equal(out.title, "Choose an environment")
     assert.equal(out.titleEnc, undefined)
   }
   const noAck = await resolveDialogEvent(
     { roomKey: null, ackKey: null, blockedReason: "waiting" },
-    { type: "ui_prompt_start", kind: "select", title: "同帧明文", titleEnc: sealAckText("真标题") },
+    { type: "ui_prompt_start", kind: "select", title: "Same-frame plaintext", titleEnc: sealAckText("Real title") },
   )
   assert.equal(noAck.failures, 1)
   assert.equal(noAck.event.title, undefined)
@@ -197,15 +197,15 @@ test("resolve: ui_prompt titleEnc opens under the ACK (start and end); without a
 test("resolve: ext_notify messageEnc opens; unopenable substitutes the fixed sealed copy, never ciphertext", async () => {
   const opened = await resolveDialogEvent(
     { roomKey: await webKey(RCK, ["decrypt"]), ackKey: null, blockedReason: "failed" },
-    { type: "ext_notify", level: "info", messageEnc: { enc: 1, ct: nodeSeal(RCK, Buffer.from("构建完成", "utf8")) } },
+    { type: "ext_notify", level: "info", messageEnc: { enc: 1, ct: nodeSeal(RCK, Buffer.from("Build complete", "utf8")) } },
   )
   assert.equal(opened.failures, 0)
-  assert.equal(opened.event.message, "构建完成")
+  assert.equal(opened.event.message, "Build complete")
   assert.equal(opened.event.level, "info")
 
   const blocked = await resolveDialogEvent(
     { roomKey: null, ackKey: null, blockedReason: "waiting" },
-    { type: "ext_notify", level: "warn", messageEnc: { enc: 1, ct: nodeSeal(RCK, Buffer.from("构建完成", "utf8")) } },
+    { type: "ext_notify", level: "warn", messageEnc: { enc: 1, ct: nodeSeal(RCK, Buffer.from("Build complete", "utf8")) } },
   )
   assert.equal(blocked.failures, 1)
   assert.equal(blocked.event.message, EXT_NOTIFY_SEALED_TEXT)
@@ -218,16 +218,16 @@ test("gate: dialogEventHasSealedFields detects every sealed form and nothing pla
   assert.equal(dialogEventHasSealedFields({ type: "dialog_close", noteEnc: "Y3Q=" }), true)
   assert.equal(dialogEventHasSealedFields({ type: "ext_notify", messageEnc: { enc: 1, ct: "eA==" } }), true)
   assert.equal(dialogEventHasSealedFields({ type: "ui_prompt_start", titleEnc: { enc: 1, ct: "eA==" } }), true)
-  assert.equal(dialogEventHasSealedFields({ type: "dialog_open", title: "明文" }), false)
+  assert.equal(dialogEventHasSealedFields({ type: "dialog_open", title: "Plaintext" }), false)
   assert.equal(dialogEventHasSealedFields({ type: "dialog_close", reason: "answered" }), false)
 })
 
 /* ---- 5. card model ---- */
 
 test("model: opened / blocked / raw sealed events normalize to the right card shapes", () => {
-  const opened = dialogsAfterEvent([], { type: "dialog_open", dialogId: "a", kind: "confirm", sealed: true, title: "标题", answerable: true }, 100)
+  const opened = dialogsAfterEvent([], { type: "dialog_open", dialogId: "a", kind: "confirm", sealed: true, title: "Title", answerable: true }, 100)
   assert.equal(opened[0].sealed, true)
-  assert.equal(opened[0].title, "标题")
+  assert.equal(opened[0].title, "Title")
   assert.equal(opened[0].answerable, true)
 
   const blocked = dialogsAfterEvent([], { type: "dialog_open", dialogId: "b", kind: "confirm", sealed: true, sealedBlocked: "waiting" }, 100)
@@ -237,31 +237,31 @@ test("model: opened / blocked / raw sealed events normalize to the right card sh
 
   // A raw textEnc that somehow reaches the reducer degrades to "failed",
   // never to an empty answerable shell, and its riding plaintext is dropped.
-  const raw = dialogsAfterEvent([], { type: "dialog_open", dialogId: "c", kind: "select", title: "不可信", textEnc: { enc: 1, ct: "AAAA" } }, 100)
+  const raw = dialogsAfterEvent([], { type: "dialog_open", dialogId: "c", kind: "select", title: "Untrusted", textEnc: { enc: 1, ct: "AAAA" } }, 100)
   assert.equal(raw[0].sealedBlocked, "failed")
   assert.equal(raw[0].title, undefined)
   assert.equal(raw[0].answerable, undefined)
 })
 
 test("model: the denied receipt reads the decrypted note the transform placed on the close event", () => {
-  const [card] = dialogsAfterEvent([], { type: "dialog_open", dialogId: "a", kind: "confirm", sealed: true, title: "删除文件？", answerable: true }, 100)
-  const receipt = dialogReceiptOf({ type: "dialog_close", dialogId: "a", reason: "denied", note: "活儿太糙" }, card, 200)
-  assert.equal(receipt.title, "删除文件？")
-  assert.equal(receipt.note, "活儿太糙")
-  assert.equal(dialogSealedBlockedText("waiting"), "已加密 · 等内容钥")
-  assert.equal(dialogSealedBlockedText("failed"), "已加密 · 无法解密")
+  const [card] = dialogsAfterEvent([], { type: "dialog_open", dialogId: "a", kind: "confirm", sealed: true, title: "Delete file?", answerable: true }, 100)
+  const receipt = dialogReceiptOf({ type: "dialog_close", dialogId: "a", reason: "denied", note: "Too sloppy" }, card, 200)
+  assert.equal(receipt.title, "Delete file?")
+  assert.equal(receipt.note, "Too sloppy")
+  assert.equal(dialogSealedBlockedText("waiting"), "Encrypted · Waiting for content key")
+  assert.equal(dialogSealedBlockedText("failed"), "Encrypted · Unable to decrypt")
 })
 
 /* ---- 6. answer frames ---- */
 
 test("answer: an unsealed dialog's frame is the plaintext frame, field for field", async () => {
   assert.deepEqual(
-    await dialogAnswerFrame({ room: "r1", dialogId: "d1", answer: { action: "submit", value: "选项甲" }, sealed: false, sealKey: null }),
-    { type: "dialog_answer", room: "r1", dialogId: "d1", action: "submit", value: "选项甲" },
+    await dialogAnswerFrame({ room: "r1", dialogId: "d1", answer: { action: "submit", value: "Option A" }, sealed: false, sealKey: null }),
+    { type: "dialog_answer", room: "r1", dialogId: "d1", action: "submit", value: "Option A" },
   )
   assert.deepEqual(
-    await dialogAnswerFrame({ room: "r1", dialogId: "d1", answer: { action: "deny", note: "理由" }, sealed: false, sealKey: null }),
-    { type: "dialog_answer", room: "r1", dialogId: "d1", action: "deny", note: "理由" },
+    await dialogAnswerFrame({ room: "r1", dialogId: "d1", answer: { action: "deny", note: "Reason" }, sealed: false, sealKey: null }),
+    { type: "dialog_answer", room: "r1", dialogId: "d1", action: "deny", note: "Reason" },
   )
   assert.deepEqual(
     await dialogAnswerFrame({ room: "r1", dialogId: "d1", answer: { action: "allow" }, sealed: false, sealKey: null }),
@@ -271,19 +271,19 @@ test("answer: an unsealed dialog's frame is the plaintext frame, field for field
 
 test("answer: a sealed dialog's text rides as bare ct strings under the RCK, no plaintext fields", async () => {
   const key = await webKey(RCK)
-  const value = await dialogAnswerFrame({ room: "r1", dialogId: "d1", answer: { action: "submit", value: "自由文本" }, sealed: true, sealKey: key })
+  const value = await dialogAnswerFrame({ room: "r1", dialogId: "d1", answer: { action: "submit", value: "Free text" }, sealed: true, sealKey: key })
   assert.equal(typeof value.valueEnc, "string")
   assert.equal(value.value, undefined)
-  assert.equal(nodeOpen(RCK, value.valueEnc).toString("utf8"), "自由文本")
+  assert.equal(nodeOpen(RCK, value.valueEnc).toString("utf8"), "Free text")
 
-  const values = await dialogAnswerFrame({ room: "r1", dialogId: "d1", answer: { action: "submit", values: ["甲", "乙"] }, sealed: true, sealKey: key })
+  const values = await dialogAnswerFrame({ room: "r1", dialogId: "d1", answer: { action: "submit", values: ["A", "B"] }, sealed: true, sealKey: key })
   assert.equal(typeof values.valuesEnc, "string")
-  assert.deepEqual(JSON.parse(nodeOpen(RCK, values.valuesEnc).toString("utf8")), ["甲", "乙"])
+  assert.deepEqual(JSON.parse(nodeOpen(RCK, values.valuesEnc).toString("utf8")), ["A", "B"])
   assert.equal(values.values, undefined)
 
-  const deny = await dialogAnswerFrame({ room: "r1", dialogId: "d1", answer: { action: "deny", note: "不想跑" }, sealed: true, sealKey: key })
+  const deny = await dialogAnswerFrame({ room: "r1", dialogId: "d1", answer: { action: "deny", note: "Do not run" }, sealed: true, sealKey: key })
   assert.equal(typeof deny.noteEnc, "string")
-  assert.equal(nodeOpen(RCK, deny.noteEnc).toString("utf8"), "不想跑")
+  assert.equal(nodeOpen(RCK, deny.noteEnc).toString("utf8"), "Do not run")
   assert.equal(deny.note, undefined)
 })
 
@@ -301,7 +301,7 @@ test("answer: sealed + no key fails closed (null) for text answers; action-only 
 /* ---- 7. summary surfaces: waiting / inbox titleEnc parsing ---- */
 
 test("summaries: waiting + waitingPrompt carry titleEnc (capped); a titleEnc-only prompt still counts as waiting", () => {
-  const ct = nodeSeal(ACK, Buffer.from("等你确认", "utf8"))
+  const ct = nodeSeal(ACK, Buffer.from("Waiting for confirmation", "utf8"))
   const [room] = parseRooms([
     {
       id: "r1",
@@ -322,7 +322,7 @@ test("summaries: waiting + waitingPrompt carry titleEnc (capped); a titleEnc-onl
 })
 
 test("summaries: inbox entries carry titleEnc (capped) and a titleEnc-only change is an update", () => {
-  const ct = nodeSeal(ACK, Buffer.from("标题", "utf8"))
+  const ct = nodeSeal(ACK, Buffer.from("Title", "utf8"))
   const base = parseInboxEntries([{ key: "dialog:d1", roomId: "r1", kind: "waiting", subkind: "dialog", at: 5 }])
   assert.equal(base[0].titleEnc, undefined)
   const withEnc = parseInboxEntries([{ key: "dialog:d1", roomId: "r1", kind: "waiting", subkind: "dialog", at: 5, titleEnc: ct }])

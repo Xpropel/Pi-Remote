@@ -9,15 +9,15 @@ import { PiRoot } from "@/components/pi/shared"
 export const piScreen: PiScreenMeta = {
   id: "command-palette",
   area: "c",
-  title: "命令面板",
+  title: "Command palette",
   states: [
-    "有查询（多出「建议」组：「新建会话：「…」」）",
-    "无结果",
-    "离线（命令行禁用，灰字写原因）",
-    "↑↓ 移动选中行",
+    "With query (adds \"Suggestions\" group: \"New session: \\\"…\\\"\")",
+    "No results",
+    "Offline (command rows disabled with muted reason)",
+    "↑↓ moves selected row",
   ],
   notes:
-    "G01 G07 B14。⌘K 打开（不再是聚焦搜索）。版式参照 ch1/ActionsPalette（卡宽 680、距顶 120、圆角 16、--cw-palette-bg、范围 pill），Pi 要「命令 / 会话」两组，所以自组；行尾键帽直接用 ch1/KeycapGroup，只写浏览器里真能触发的键（新建会话 ⇧⌘O 不是 ⌘N）。会话组 = 最近 4 个（行首状态标记 + 灰字组名）。手机：全高 PiSheet，无键帽、无快捷键行。",
+    "G01 G07 B14. Opened with ⌘K (no longer focuses search). Layout mirrors ch1/ActionsPalette (680px wide, 120px from top, radius 16, --cw-palette-bg, scope pill), composed with Pi's \"Commands / Sessions\" groups; trailing keycaps reuse ch1/KeycapGroup with only browser-triggerable bindings (New session is ⇧⌘O, not ⌘N). Sessions group = 4 most recent (status marker + muted group name). Phone: full-height PiSheet, no keycaps or shortcut rows.",
 }
 
 export default function Screen({ viewport, theme }: PiScreenProps) {

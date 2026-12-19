@@ -1,11 +1,11 @@
 /**
- * 手机端设置 · 样式（独立系统）。
+ * Mobile settings · styles (standalone system).
  *
- * 全部规则作用域在 [data-pi-settings-mobile] 下；颜色只消费 tokens.css 的 --st-*，
- * 浅 / 深两套由根属性自动命中，组件与布局不变。
+ * All rules are scoped under [data-pi-settings-mobile]; colors consume only tokens.css --st-*,
+ * automatically adapting between light and dark themes via root attributes.
  *
- * 唯一颜色例外（设计册「变体与手机端」）：使用活动的「今天格描边 / 单日峰值」固定陶土色。
- * 这里用 --sm-usage-clay 收口，不在组件里散写。
+ * Single color exception ("variants and mobile" spec): today's cell border / peak day in usage activity uses fixed clay.
+ * Centralized in --sm-usage-clay instead of scattering literal hex values in components.
  */
 
 [data-pi-settings-mobile] {
@@ -64,9 +64,9 @@
   outline-offset: 2px;
 }
 
-/* A11Y-02：手机 select 的可见焦点环。pi-theme 的文本输入规则是
- * :root:root[data-pi-theme] :is(input, textarea, select):focus-visible (0,4,1)，
- * 这里用四个设置根属性 + 控件类 + 焦点伪类 (0,6,0) 压过它。 */
+/* A11Y-02: visible focus ring for mobile select. pi-theme's text-input rule is
+ * :root:root[data-pi-theme] :is(input, textarea, select):focus-visible (0,4,1);
+ * override it with four settings root attributes + control class + :focus-visible (0,6,0). */
 [data-pi-settings][data-pi-settings-mobile][data-pi-settings-style][data-pi-theme] .sm-select:focus-visible {
   outline: 2px solid var(--st-field-focus-ring);
   outline-offset: 2px;
@@ -78,7 +78,7 @@
   color: var(--st-icon);
 }
 
-/* ---------------- 顶栏 ---------------- */
+/* ---------------- Top bar ---------------- */
 
 [data-pi-settings-mobile] .sm-topbar {
   flex: none;
@@ -122,7 +122,7 @@
   white-space: nowrap;
 }
 
-/* ---------------- 滚动区 / 页面 ---------------- */
+/* ---------------- Scroll area / pages ---------------- */
 
 [data-pi-settings-mobile] .sm-main {
   flex: 1;
@@ -183,7 +183,7 @@
   }
 }
 
-/* ---------------- 分组 / 卡片 ---------------- */
+/* ---------------- Groups / cards ---------------- */
 
 [data-pi-settings-mobile] .sm-group {
   margin-top: 20px;
@@ -261,7 +261,7 @@
   margin-top: 6px;
 }
 
-/* 写桥结果 / 只读原因 / 读取中 / 待重启：图标 + 文字，底色是状态色的一层薄雾（与桌面同口径）。 */
+/* Write-bridge result / read-only reason / loading / pending restart: icon + text on a subtle tint of the status color (matches desktop). */
 [data-pi-settings-mobile] .sm-note[data-settings-write-feedback] {
   display: flex;
   align-items: flex-start;
@@ -294,7 +294,7 @@
   margin-top: 2px;
 }
 
-/* 「说明」视觉是一行小字，命中区补到 44（触控口径）。 */
+/* Note link looks like a small text line while expanding the hit area to 44px for touch. */
 [data-pi-settings-mobile] .sm-note-details > summary {
   display: inline-flex;
   align-items: center;
@@ -334,7 +334,7 @@
   color: var(--st-error);
 }
 
-/* ---------------- 轻提示（act.notify） ---------------- */
+/* ---------------- Toast (act.notify) ---------------- */
 
 [data-pi-settings-mobile] .sm-toast-region {
   position: absolute;
@@ -395,7 +395,7 @@
   line-height: 1.6;
 }
 
-/* ---------------- 行 ---------------- */
+/* ---------------- Rows ---------------- */
 
 [data-pi-settings-mobile] .sm-row {
   position: relative;
@@ -516,7 +516,7 @@
   font-size: 13px;
 }
 
-/* 状态徽标在小屏收紧一档；外观仍由桌面共享原子给。 */
+/* Tighten status badges slightly on small screens; visual style still comes from shared desktop atoms. */
 [data-pi-settings-mobile] .settings-badge {
   height: 17px;
   padding: 0 6px;
@@ -524,7 +524,7 @@
   font-weight: 500;
 }
 
-/* ---------------- 开关 ---------------- */
+/* ---------------- Switch ---------------- */
 
 [data-pi-settings-mobile] .sm-switch {
   display: flex;
@@ -569,7 +569,7 @@
   background: var(--st-switch-knob-on);
 }
 
-/* 禁用不靠整体透明度：轨道 / 圆钮各换一档专用色，开 / 关仍一眼可辨。 */
+/* Disabled state avoids full-element opacity: dedicated track / thumb colors keep on/off clearly distinguishable. */
 [data-pi-settings-mobile] .sm-switch:disabled .sm-switch-track {
   background: var(--st-switch-off-disabled);
   box-shadow: none;
@@ -588,7 +588,7 @@
   background: color-mix(in srgb, var(--st-switch-knob-on) 85%, var(--st-card-bg));
 }
 
-/* ---------------- 分段控件 ---------------- */
+/* ---------------- Segmented control ---------------- */
 
 [data-pi-settings-mobile] .sm-segmented {
   display: flex;
@@ -605,8 +605,8 @@
   flex: 1;
   align-items: center;
   justify-content: center;
-  /* 触控口径：命中区 ≥44。视觉内胆仍是 38（上下各 3px 透明边框 + 负 margin），
-     44 的盒子伸进 .sm-segmented 的 3px 内边距，控件总高保持 44，不与设计稿错位。 */
+  /* Touch target: hit area >= 44px. Visual inner height stays 38px (3px transparent top/bottom borders + negative margin),
+     extending into .sm-segmented's 3px padding so total height stays 44px matching the design. */
   min-height: var(--sm-touch);
   margin-block: -3px;
   padding: 0 8px;
@@ -624,7 +624,7 @@
   transition: background-color 140ms ease, color 140ms ease, box-shadow 140ms ease;
 }
 
-/* 选中格抬起一层：内阴影画在 padding 边内，和透明边框裁出的视觉内胆贴合。 */
+/* Raise the selected segment: inset shadow draws inside the padding box to match the inner visual frame. */
 [data-pi-settings-mobile] .sm-segment.is-on {
   background: var(--st-raised-bg);
   box-shadow: inset 0 0 0 1px var(--st-card-border);
@@ -642,14 +642,14 @@
   color: var(--st-text-3);
 }
 
-/* 5+ 档紧凑分段控件（如月度 Token 预算）在 360px 窄屏安卓机上保留文字呼吸感 */
+/* Compact 5+ option segmented control (e.g. monthly token budget) preserves breathing room on 360px narrow Android screens */
 [data-pi-settings-mobile] .sm-segmented:has(> .sm-segment:nth-child(5)) .sm-segment {
   padding: 0 3px;
   font-size: 12px;
 }
 
 [data-pi-settings-mobile] .sm-segmented--compact .sm-segment {
-  /* 紧凑档视觉内胆 32（上下各 6px 透明边框），命中区仍补到 44。 */
+  /* Compact inner visual height 32px (6px transparent top/bottom borders) while keeping 44px touch target. */
   min-height: var(--sm-touch);
   margin-block: -3px;
   border-width: 6px 0;
@@ -658,7 +658,7 @@
   font-size: 13px;
 }
 
-/* ---------------- 字段 / 选项列表 ---------------- */
+/* ---------------- Fields / option lists ---------------- */
 
 [data-pi-settings-mobile] .sm-pad {
   padding: 12px 14px;
@@ -778,7 +778,7 @@
   background: var(--st-switch-knob-on);
 }
 
-/* 只读 / 不可选：文字降一档仍可读，标记换成禁用色，不叠透明度。 */
+/* Read-only / disabled: dim text one step while keeping readable, swap mark to disabled color instead of stacking opacity. */
 [data-pi-settings-mobile] .sm-option:disabled .sm-option-title {
   color: var(--st-text-2);
 }
@@ -800,7 +800,7 @@
   background: var(--st-disabled-fill);
 }
 
-/* ---------------- 下拉 ---------------- */
+/* ---------------- Select ---------------- */
 
 [data-pi-settings-mobile] .sm-select-wrap {
   display: flex;
@@ -831,7 +831,7 @@
   color: var(--st-text-1);
 }
 
-/* ---------------- 统计卡 ---------------- */
+/* ---------------- Stat cards ---------------- */
 
 [data-pi-settings-mobile] .sm-stats {
   display: grid;
@@ -853,14 +853,14 @@
   box-shadow: var(--st-card-highlight);
 }
 
-/* Bento Grid Hero Cell: Token 总量 spans full width with elevated baseline typography & inline sparkline */
+/* Bento Grid Hero Cell: total tokens spans full width with elevated baseline typography & inline sparkline */
 [data-pi-settings-mobile] .sm-stats--bento .sm-stat--hero {
   grid-column: 1 / -1;
   min-height: 112px;
   padding: 14px 16px;
 }
 
-/* 4 卡 Bento（1 张全宽主卡 + 2 张并列中卡 + 1 张收尾卡）：末卡自动占满整行，消除窄屏孤立半宽空洞与标题截断 */
+/* 4-card Bento (1 full-width hero + 2 side-by-side cards + 1 trailing card): last card fills row to avoid orphaned half-width gaps and truncation */
 [data-pi-settings-mobile] .sm-stats--bento > .sm-stat:last-child:nth-child(even) {
   grid-column: 1 / -1;
 }
@@ -1034,7 +1034,7 @@
   color: var(--st-text-4);
 }
 
-/* ---------------- 使用活动 ---------------- */
+/* ---------------- Usage activity ---------------- */
 
 [data-pi-settings-mobile] .sm-usage-controls {
   display: flex;
@@ -1276,7 +1276,7 @@
   font-weight: 600;
 }
 
-/* ---------------- 设备 ---------------- */
+/* ---------------- Devices ---------------- */
 
 [data-pi-settings-mobile] .sm-device {
   padding: 12px 14px;
@@ -1331,7 +1331,7 @@
   margin-top: 4px;
 }
 
-/* 视觉是 32 高的描边小按钮，命中区用透明上下边框补到 44（触控口径）。 */
+/* Visually 32px tall outlined button; transparent vertical borders expand hit target to 44px for touch. */
 [data-pi-settings-mobile] .sm-device-action {
   display: inline-flex;
   align-items: center;
@@ -1715,7 +1715,7 @@
   overflow-wrap: anywhere;
 }
 
-/* ---------------- 供应商 ---------------- */
+/* ---------------- Providers ---------------- */
 
 [data-pi-settings-mobile] .sm-provider {
   padding-bottom: 2px;
@@ -1763,7 +1763,7 @@
   gap: 6px;
 }
 
-/* ---------------- 首页 ---------------- */
+/* ---------------- Index ---------------- */
 
 [data-pi-settings-mobile] .sm-index-card .sm-row {
   min-height: 54px;
@@ -1801,7 +1801,7 @@
   color: var(--st-text-2);
 }
 
-/* ---------------- 外观 ---------------- */
+/* ---------------- Appearance ---------------- */
 
 [data-pi-settings-mobile] .sm-accent-row {
   padding: 12px 14px;
@@ -1845,7 +1845,7 @@
   background: var(--sm-dot);
 }
 
-/* 视觉 28，命中区补到 44（触控口径）。 */
+/* Visually 28px; expands hit area to 44px for touch. */
 [data-pi-settings-mobile] .sm-accent-dot::before {
   content: "";
   position: absolute;
@@ -1886,7 +1886,7 @@
   font-size: 16px;
 }
 
-/* ---------------- 交互 ---------------- */
+/* ---------------- Interaction ---------------- */
 
 [data-pi-settings-mobile] .sm-nav-cards {
   display: flex;
@@ -2022,7 +2022,7 @@
   color: var(--st-switch-knob-on);
 }
 
-/* ---------------- 关于 ---------------- */
+/* ---------------- About ---------------- */
 
 [data-pi-settings-mobile] .sm-identity {
   display: flex;
@@ -2118,7 +2118,7 @@
   font-weight: 500;
 }
 
-/* ---------------- 空态 / 危险动作 ---------------- */
+/* ---------------- Empty state / destructive actions ---------------- */
 
 [data-pi-settings-mobile] .sm-empty {
   padding: 18px 14px;
@@ -2156,7 +2156,7 @@
   white-space: nowrap;
 }
 
-/* ---------------- 快捷键（共享键帽的移动尺寸） ---------------- */
+/* ---------------- Shortcuts (mobile sizing for shared keycaps) ---------------- */
 
 [data-pi-settings-mobile] .sm-shortcut-row {
   padding-top: 8px;
@@ -2187,7 +2187,7 @@
   font-size: 12.5px;
 }
 
-/* ---------------- 动态效果 ---------------- */
+/* ---------------- Reduced motion ---------------- */
 
 [data-pi-settings-mobile][data-sm-reduced-motion="true"] *,
 [data-pi-settings-mobile][data-sm-reduced-motion="true"] *::before,
@@ -2207,7 +2207,7 @@
   }
 }
 
-/* 字段内的选项列表：与字段标题左对齐，分隔线仍贯通卡片。 */
+/* Option list inside a field: left-aligned with field title while dividers still span full card width. */
 [data-pi-settings-mobile] .sm-field-control .sm-option {
   padding-right: 0;
   padding-left: 0;
@@ -2217,7 +2217,7 @@
   border-top: 1px solid var(--st-divider);
 }
 
-/* ---------------- 行内紧凑控件（模型 / MCP — 去卡片套娃，改轻柔填充胶囊） ---------------- */
+/* ---------------- Inline compact controls (models / MCP - soft-filled pills instead of nested cards) ---------------- */
 
 [data-pi-settings-mobile] .sm-inline-controls {
   display: inline-flex;
@@ -2275,7 +2275,7 @@
   color: var(--st-disabled-fg);
 }
 
-/* ---------------- 配置弹窗（移动端适配） ---------------- */
+/* ---------------- Config dialogs (mobile adaptation) ---------------- */
 
 [data-pi-settings-mobile] .settings-modal-backdrop {
   position: fixed;
@@ -2576,7 +2576,7 @@
   color: var(--st-text-3);
 }
 
-/* ---------------- 远程控制设备（Pi 远程方）与扫码面板 ---------------- */
+/* ---------------- Remote controllers (Pi remote clients) and QR panel ---------------- */
 
 [data-pi-settings-mobile] .sm-ctrl-summary {
   display: flex;

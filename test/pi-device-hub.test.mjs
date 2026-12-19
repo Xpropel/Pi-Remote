@@ -12,7 +12,7 @@ import {
 } from "../ui/src/pi/model/deviceHub.ts"
 
 describe("deviceHub model", () => {
-  test("深链判断：?session= 或 ?device= 非空视为深链", () => {
+  test("deep link check: non-empty ?session= or ?device= counts as a deep link", () => {
     assert.equal(hasHubDeepLink(""), false)
     assert.equal(hasHubDeepLink("?"), false)
     assert.equal(hasHubDeepLink("?session=%20%20&device="), false)
@@ -21,7 +21,7 @@ describe("deviceHub model", () => {
     assert.equal(hasHubDeepLink("?device=mac-1&session=room-1"), true)
   })
 
-  test("自动弹窗：仅产品模式、非静态、已登录、无深链且未选过时开启；按 startView 决定", () => {
+  test("auto-open: opens only in product mode, non-static, authenticated, without deep link or prior pick; respects startView", () => {
     const base = { isProduct: true, isStatic: false, token: "tok", search: "", hubPicked: false }
     assert.equal(shouldAutoOpenDeviceHub(base), true)
     assert.equal(shouldAutoOpenDeviceHub({ ...base, startView: "hub" }), true)
@@ -34,7 +34,7 @@ describe("deviceHub model", () => {
     assert.equal(shouldAutoOpenDeviceHub({ ...base, hubPicked: true }), false)
   })
 
-  test("sessionStorage 读写：安全持久化与清理", () => {
+  test("sessionStorage read/write: safe persistence and clearing", () => {
     const mem = new Map()
     const storage = {
       getItem: (k) => mem.get(k) ?? null,
@@ -49,7 +49,7 @@ describe("deviceHub model", () => {
     assert.equal(readDeviceHubPicked(storage), false)
   })
 
-  test("平台映射与卡片汇总：在线优先、运行计数、目录去重与离线文案", () => {
+  test("platform mapping and card summary: online-first ordering, running counts, folder deduplication, and offline copy", () => {
     assert.equal(platformKindOf("darwin"), "mac")
     assert.equal(platformLabelOf("darwin"), "macOS")
     assert.equal(platformKindOf("win32"), "windows")
@@ -89,7 +89,7 @@ describe("deviceHub model", () => {
       {
         id: "r1",
         label: null,
-        name: "重构设备面板",
+        name: "Refactor device panel",
         cwd: "/Users/a/CLI/Pi-Remote",
         online: true,
         busy: true,
@@ -102,8 +102,8 @@ describe("deviceHub model", () => {
       "d-off": [
         {
           id: "s-off",
-          name: "旧任务",
-          firstMessage: "排查 nginx",
+          name: "Old task",
+          firstMessage: "Debug nginx",
           cwd: "/srv/api",
           updatedAt: 1200,
           path: "/srv/api/s-off.jsonl",
@@ -118,17 +118,17 @@ describe("deviceHub model", () => {
       selectedDeviceId: "d-on",
     })
     assert.equal(cards.length, 2)
-    assert.equal(cards[0].id, "d-on", "在线设备排第一")
+    assert.equal(cards[0].id, "d-on", "online device comes first")
     assert.equal(cards[0].selected, true)
     assert.equal(cards[0].runningCount, 1)
-    assert.equal(cards[0].activityLabel, "1 个会话运行中")
-    assert.equal(cards[0].recentTitle, "重构设备面板")
+    assert.equal(cards[0].activityLabel, "1 sessions running")
+    assert.equal(cards[0].recentTitle, "Refactor device panel")
     assert.deepEqual(cards[0].folders, ["Pi-Remote", "Docs"])
 
     assert.equal(cards[1].id, "d-off")
     assert.equal(cards[1].online, false)
-    assert.equal(cards[1].activityLabel, "离线 · 1 个历史会话")
-    assert.equal(cards[1].recentTitle, "旧任务")
+    assert.equal(cards[1].activityLabel, "Offline · 1 past sessions")
+    assert.equal(cards[1].recentTitle, "Old task")
     assert.deepEqual(cards[1].folders, ["api"])
   })
 })

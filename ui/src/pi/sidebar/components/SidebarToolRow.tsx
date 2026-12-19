@@ -1,7 +1,8 @@
 import type { ReactNode } from "react"
 import { BackIcon, ForwardIcon, PanelIcon, SearchIcon } from "./icons"
+import { t, tpl } from "../../../i18n/index.ts"
 
-/** P11-SIDE-01 工具行（44px，与主区顶栏同高同中线）：折叠/搜索 +（slots）→ 右锚后退/前进（宿主给了才画）；无红绿灯。 */
+/** P11-SIDE-01 tool row (44px, aligned with main top bar): collapse/search + (slots) -> right-aligned back/forward (only when supplied); no traffic lights. */
 export function SidebarToolRow({
   collapsed,
   hideSearch = false,
@@ -13,9 +14,9 @@ export function SidebarToolRow({
   endSlot,
 }: {
   collapsed: boolean
-  /** 侧栏常驻搜索框开启时，主搜索入口在正文顶部，这里隐藏重复的放大镜按钮。 */
+  /** When the persistent sidebar search box is enabled, hide the duplicate magnifier button here. */
   hideSearch?: boolean
-  /** 折叠快捷键的显示串（如 ⌘B），只进提示 */
+  /** Display string for collapse shortcut (e.g. ⌘B), tooltip only */
   collapseShortcut?: string
   onCollapse?: () => void
   onSearch?: () => void
@@ -23,7 +24,7 @@ export function SidebarToolRow({
   onForward?: () => void
   endSlot?: ReactNode
 }) {
-  const collapseLabel = collapsed ? "展开侧栏" : "折叠侧栏"
+  const collapseLabel = collapsed ? t("Expand sidebar") : t("Collapse sidebar")
   return (
     <div className="sb-toolrow" data-p11-surface="P11-SIDE-01">
       <button
@@ -31,25 +32,25 @@ export function SidebarToolRow({
         className="sb-iconbtn sb-iconbtn-weak"
         data-sb-collapse=""
         aria-label={collapseLabel}
-        title={collapseShortcut ? `${collapseLabel}（${collapseShortcut}）` : collapseLabel}
+        title={collapseShortcut ? tpl`${collapseLabel} (${collapseShortcut})` : collapseLabel}
         onClick={onCollapse}
       >
         <PanelIcon size={16} />
       </button>
       {collapsed || hideSearch ? null : (
-        <button type="button" className="sb-iconbtn sb-iconbtn-weak" aria-label="搜索会话" title="搜索会话" onClick={onSearch}>
+        <button type="button" className="sb-iconbtn sb-iconbtn-weak" aria-label={t("Search sessions")} title={t("Search sessions")} onClick={onSearch}>
           <SearchIcon size={16} />
         </button>
       )}
       <span className="sb-toolrow-spacer" />
       {endSlot}
       {collapsed || !onBack ? null : (
-        <button type="button" className="sb-iconbtn sb-iconbtn-weak" aria-label="返回" title="返回" onClick={onBack}>
+        <button type="button" className="sb-iconbtn sb-iconbtn-weak" aria-label={t("Back")} title={t("Back")} onClick={onBack}>
           <BackIcon size={16} />
         </button>
       )}
       {collapsed || !onForward ? null : (
-        <button type="button" className="sb-iconbtn sb-iconbtn-weak" aria-label="前进" title="前进" onClick={onForward}>
+        <button type="button" className="sb-iconbtn sb-iconbtn-weak" aria-label={t("Forward")} title={t("Forward")} onClick={onForward}>
           <ForwardIcon size={16} />
         </button>
       )}

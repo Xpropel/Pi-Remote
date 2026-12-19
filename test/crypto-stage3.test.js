@@ -430,19 +430,19 @@ function rckKeyMaterial(ack, keyInfo) {
 
 const MARK = "ZXQ3";
 const IMAGE_B64 = Buffer.from(`fake-png-bytes-${MARK}-IMAGE-CONTENT`, "utf8").toString("base64");
-const LONG_TEXT = `${MARK}-LONG-` + "长".repeat(2100) + `-${MARK}-TAIL-AFTER-2048`;
+const LONG_TEXT = `${MARK}-LONG-` + "\u957f".repeat(2100) + `-${MARK}-TAIL-AFTER-2048`;
 
 const CORPUS = [
   {
     role: "user",
-    content: [{ type: "text", text: `${MARK}-USER 第一条提问：帮我分析这段日志 🚀` }],
+    content: [{ type: "text", text: `${MARK}-USER First question: help me analyze this log 🚀` }],
     timestamp: 1730000001000,
   },
   {
     role: "assistant",
     content: [
-      { type: "thinking", thinking: `${MARK}-THINK 内部推理：先看文件再下结论` },
-      { type: "text", text: `${MARK}-ASSIST 好的，我先读取相关文件。` },
+      { type: "thinking", thinking: `${MARK}-THINK Internal reasoning: read the file before concluding` },
+      { type: "text", text: `${MARK}-ASSIST Sure, I'll read the relevant file first.` },
       { type: "toolCall", id: "tc-1", name: "bash", arguments: { command: `cat /tmp/${MARK}-TOOLARG.txt` } },
     ],
     timestamp: 1730000002000,
@@ -450,14 +450,14 @@ const CORPUS = [
   {
     role: "toolResult",
     toolCallId: "tc-1",
-    content: [{ type: "text", text: `${MARK}-TOOLRES 文件内容：一切正常 ✅` }],
+    content: [{ type: "text", text: `${MARK}-TOOLRES File contents: everything looks good ✅` }],
     isError: false,
     timestamp: 1730000003000,
   },
   {
     role: "assistant",
     content: [
-      { type: "text", text: `${MARK}-IMG 这是截图里显示的内容：` },
+      { type: "text", text: `${MARK}-IMG Here is what the screenshot shows:` },
       { type: "image", data: IMAGE_B64, mimeType: "image/png" },
     ],
     timestamp: 1730000004000,
@@ -465,7 +465,7 @@ const CORPUS = [
   {
     role: "bashExecution",
     command: `echo ${MARK}-BASHCMD`,
-    output: `${MARK}-BASHOUT 命令输出`,
+    output: `${MARK}-BASHOUT command output`,
     exitCode: 0,
     timestamp: 1730000005000,
   },
@@ -476,7 +476,7 @@ const CORPUS = [
   },
   {
     role: "assistant",
-    content: [{ type: "text", text: `${MARK}-UNICODE 组合字符 é + 中文 + 😀 + 日本語テスト` }],
+    content: [{ type: "text", text: `${MARK}-UNICODE combining chars é + \u4e2d\u6587 + 😀 + \u65e5\u672c\u8a9e\u30c6\u30b9\u30c8` }],
     timestamp: 1730000007000,
   },
 ];

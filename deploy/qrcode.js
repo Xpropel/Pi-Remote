@@ -1,12 +1,12 @@
 /**
- * deploy/qrcode.js —— vendored 二维码编码器（不要改动中间的原始代码段，升级时整段替换）。
+ * deploy/qrcode.js -- vendored QR code encoder (do not modify the upstream code section in the middle; replace it wholesale when upgrading).
  *
- * 出处：qrcode-generator 1.4.4（Kazuhiko Arase），https://github.com/kazuhikoarase/qrcode-generator
- * 许可：MIT（原始许可声明就在下方文件头里，原样保留）。
- * 为什么 vendored：attach 保持近零依赖（只 require ws），不新增 npm 依赖；设备包只多这一个文件。
- * 文件末尾（原始 UMD 导出之后）是 Pi-Remote 追加的门面层（createQrMatrix / matrixToSvg /
- * matrixToTerminalLines），把原始 qrcode() API 收成 attach 直接能用的形状，并把
- * module.exports 换成门面。原始段与门面段之间有醒目标记。
+ * Source: qrcode-generator 1.4.4 (Kazuhiko Arase), https://github.com/kazuhikoarase/qrcode-generator
+ * License: MIT (the original license header is preserved verbatim below).
+ * Why vendored: keeps attach near zero dependencies (only requires ws) with no added npm dependency; the device kit adds only this one file.
+ * At the end of the file (after the original UMD export) is the Pi-Remote facade layer (createQrMatrix / matrixToSvg /
+ * matrixToTerminalLines), which wraps the raw qrcode() API for attach and replaces
+ * module.exports with the facade. A prominent banner separates the upstream and facade sections.
  */
 //---------------------------------------------------------------------
 //
@@ -2307,20 +2307,20 @@ var qrcode = function() {
 }));
 
 /* =====================================================================
- * Pi-Remote 门面层（vendored 原始代码到此结束，以下为本项目追加，不要与上游合并冲突时误删）
+ * Pi-Remote facade layer (vendored upstream code ends above; code below is project-specific -- keep on upstream merges)
  *
- * createQrMatrix(text)         → { size, version, modules }，modules[row][col] 为 true=深色模块
- * matrixToSvg(modules, opts)   → 内联 SVG 字符串（窗口页用；含背景与静区，可直接缩放）
- * matrixToTerminalLines(...)   → Unicode 半块字符串行数组（终端出示用；含静区）
+ * createQrMatrix(text)         -> { size, version, modules }, where modules[row][col] === true means a dark module
+ * matrixToSvg(modules, opts)   -> inline SVG string (for window page; includes background and quiet zone, scalable)
+ * matrixToTerminalLines(...)   -> array of Unicode half-block strings (for terminal display; includes quiet zone)
  * ===================================================================== */
 
-// 原始实现的 stringToBytes 只取 charCode 低 8 位，非 ASCII 文本会编错码；
-// attach 要编的是 URL（通常纯 ASCII），这里仍用 Buffer 兜正成 UTF-8 字节。
+// The upstream stringToBytes only reads the low 8 bits of each charCode, which corrupts non-ASCII text;
+// attach usually encodes ASCII URLs, but we still convert via Buffer to guarantee valid UTF-8 bytes.
 qrcode.stringToBytes = function (s) {
   return Array.from(Buffer.from(String(s == null ? "" : s), "utf8"));
 };
 
-/** 生成模块矩阵：typeNumber 传 0 = 自动选能装下的最小版本；纠错等级缺省 M。装不下会抛错（上层降级）。 */
+/** Generate module matrix: typeNumber 0 auto-selects the smallest version that fits; default ECC level is M. Throws if the text does not fit (caller falls back). */
 function createQrMatrix(text, errorCorrectionLevel) {
   const qr = qrcode(0, errorCorrectionLevel || "M");
   qr.addData(String(text == null ? "" : text), "Byte");
@@ -2336,8 +2336,8 @@ function createQrMatrix(text, errorCorrectionLevel) {
 }
 
 /**
- * 矩阵 → 内联 SVG：viewBox 以模块为单位，quiet 是四周静区（模块数，规范下限 4）。
- * 背景色整块铺满（含静区），深色模块按行合并成 path，体积小、无需脚本即可显示。
+ * Matrix -> inline SVG: viewBox is in module units, and quiet is the surrounding quiet zone in modules (spec minimum 4).
+ * Fills the background including the quiet zone and merges dark modules per row into a compact script-free path.
  */
 function matrixToSvg(modules, opts = {}) {
   const size = modules.length;
@@ -2361,14 +2361,14 @@ function matrixToSvg(modules, opts = {}) {
   }
   return (
     `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 ${total} ${total}" ` +
-    `width="100%" height="100%" role="img" aria-label="设备链接二维码" shape-rendering="crispEdges">` +
+    `width="100%" height="100%" role="img" aria-label="Device link QR code" shape-rendering="crispEdges">` +
     `<rect width="${total}" height="${total}" fill="${light}"/><path d="${d}" fill="${dark}"/></svg>`
   );
 }
 
 /**
- * 矩阵 → 终端行：上下两模块合成一个半块字符（█ ▀ ▄），高度减半、近似正方形。
- * quiet 是四周静区（模块数）；返回的每行宽度 = size + 2*quiet（字符数）。
+ * Matrix -> terminal lines: combines two vertical modules into one half-block character (█ ▀ ▄) so height is halved and cells look nearly square.
+ * quiet is the surrounding quiet zone in modules; each returned line has width size + 2*quiet characters.
  */
 function matrixToTerminalLines(modules, opts = {}) {
   const quiet = Math.max(0, opts.quiet == null ? 4 : opts.quiet | 0);

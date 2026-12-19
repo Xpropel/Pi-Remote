@@ -1,7 +1,8 @@
-// Pi-Remote 设置页 v2 · settings_set 写桥接入契约测试。
-// 纯 Node：纯函数直接 import .ts，页面用静态守卫（不加载 tsx / React）。
-// 覆盖：14 键映射、成对模型、get_settings 解析、applied 乐观覆盖、保存调用、
-//       失败分类与回滚口径、重启提示、只读原因、缺键默认值、待重启 overlay。
+// Pi-Remote settings v2 - settings_set write bridge contract tests.
+// Pure Node: imports pure .ts modules directly, guards pages statically (no tsx/React).
+// Covers: key mapping, paired model, get_settings parsing, applied optimistic overlay,
+// save invocation, failure classification & rollback, restart hints, read-only hints,
+// schema defaults, and pending-restart overlay.
 import test from "node:test"
 import assert from "node:assert/strict"
 import fs from "node:fs"
@@ -34,10 +35,10 @@ const MOBILE_PAGES = {
 const HOOK_SOURCE = read("ui/src/pi/settings/pages/settingsWriteHooks.ts")
 
 /* ------------------------------------------------------------------ */
-/* 14 键映射                                                           */
+/* Key mapping                                                         */
 /* ------------------------------------------------------------------ */
 
-test("写桥白名单：21 键齐全且不重复；页面映射函数覆盖全部键", () => {
+test("write bridge allowlist: all 21 unique keys present; page mappers cover every key", () => {
   assert.equal(write.SETTINGS_WRITE_KEYS.length, 21)
   assert.equal(new Set(write.SETTINGS_WRITE_KEYS).size, 21)
   assert.deepEqual(
@@ -90,13 +91,13 @@ test("写桥白名单：21 键齐全且不重复；页面映射函数覆盖全�
     write.packagesPatch(["npm:pkg"]),
   ].filter(Boolean)
   const keys = patches.flatMap((patch) => Object.keys(write.flattenSettingsPatch(patch)))
-  for (const key of write.SETTINGS_WRITE_KEYS) assert.ok(keys.includes(key), `映射缺少 ${key}`)
+  for (const key of write.SETTINGS_WRITE_KEYS) assert.ok(keys.includes(key), `mapper missing ${key}`)
 })
 
-test("写桥映射：投递 / 图片 / 开关 / 压缩 / 信任 / 思考等级", () => {
+test("write bridge mappers: delivery / images / toggles / compaction / trust / thinking level", () => {
   assert.deepEqual(write.steeringModePatch("all"), { steeringMode: "all" })
   assert.deepEqual(write.followUpModePatch("one-at-a-time"), { followUpMode: "one-at-a-time" })
-  assert.equal(write.steeringModePatch("together"), null, "无效投递模式不发请求")
+  assert.equal(write.steeringModePatch("together"), null, "invalid delivery mode sends no request")
   assert.deepEqual(write.autoResizeImagesPatch(false), { images: { autoResize: false } })
   assert.deepEqual(write.blockImagesPatch(true), { images: { blockImages: true } })
   assert.deepEqual(write.hideThinkingBlockPatch(true), { hideThinkingBlock: true })
@@ -112,7 +113,7 @@ test("写桥映射：投递 / 图片 / 开关 / 压缩 / 信任 / 思考等级",
   assert.equal(write.defaultThinkingLevelPatch(""), null)
 })
 
-test("写桥映射：defaultProvider + defaultModel 成对；非负安全整数；空补丁不合法", () => {
+test("write bridge mappers: defaultProvider + defaultModel paired; non-negative safe ints; rejects invalid patch", () => {
   assert.deepEqual(write.defaultModelPatch("stepfun", "step-5-preview"), {
     defaultProvider: "stepfun",
     defaultModel: "step-5-preview",
@@ -121,10 +122,10 @@ test("写桥映射：defaultProvider + defaultModel 成对；非负安全整数�
     defaultProvider: "stepfun",
     defaultModel: "step-5-preview",
   })
-  assert.equal(write.defaultModelPatch("stepfun", ""), null, "只给 provider → 不发（扩展会 bad_args）")
+  assert.equal(write.defaultModelPatch("stepfun", ""), null, "provider alone is rejected (extension returns bad_args)")
   assert.equal(write.defaultModelPatch("", "step-5-preview"), null)
   assert.equal(write.defaultModelPatch("stepfun", "x".repeat(201)), null)
-  assert.equal(write.defaultModelPatch("step\nfun", "model"), null, "控制字符不发")
+  assert.equal(write.defaultModelPatch("step\nfun", "model"), null, "control characters are rejected")
 
   assert.deepEqual(write.tokenBudgetPatch("reserveTokens", 0), { compaction: { reserveTokens: 0 } })
   assert.deepEqual(write.tokenBudgetPatch("keepRecentTokens", 20000), { compaction: { keepRecentTokens: 20000 } })
@@ -137,10 +138,10 @@ test("写桥映射：defaultProvider + defaultModel 成对；非负安全整数�
 })
 
 /* ------------------------------------------------------------------ */
-/* get_settings 解析 / applied 乐观覆盖                                */
+/* get_settings parsing / applied optimistic overlay                   */
 /* ------------------------------------------------------------------ */
 
-test("get_settings 解析：{settings} 与裸对象；点号路径；读不到回 null", () => {
+test("get_settings parsing: wrapped {settings} and bare object; dotted paths; missing returns null", () => {
   const wrapped = {
     settings: {
       steeringMode: "all",
@@ -160,13 +161,13 @@ test("get_settings 解析：{settings} 与裸对象；点号路径；读不到�
   assert.equal(write.settingsValueOf(wrapped, "images.blockImages"), true)
   assert.equal(write.settingsValueOf(wrapped, "compaction.reserveTokens"), 16384)
   assert.equal(write.settingsValueOf(wrapped, "images.nope"), undefined)
-  assert.deepEqual(write.settingsDocumentOf(wrapped.settings), wrapped.settings, "裸设置对象也吃")
+  assert.deepEqual(write.settingsDocumentOf(wrapped.settings), wrapped.settings, "accepts bare settings object")
   assert.deepEqual(write.settingsDocumentOf(null), {})
   assert.deepEqual(write.settingsDocumentOf("nope"), {})
   assert.equal(write.isSettingsDocumentResponse(wrapped), true)
   assert.equal(write.isSettingsDocumentResponse({}), true)
   assert.equal(write.isSettingsDocumentResponse({ settings: {} }), true)
-  assert.equal(write.isSettingsDocumentResponse(undefined), false, "空回包不能说成读到了空设置")
+  assert.equal(write.isSettingsDocumentResponse(undefined), false, "empty reply must not be treated as empty settings")
   assert.equal(write.isSettingsDocumentResponse(null), false)
   assert.equal(write.isSettingsDocumentResponse({ settings: [] }), false)
 
@@ -186,24 +187,24 @@ test("get_settings 解析：{settings} 与裸对象；点号路径；读不到�
   assert.equal(write.effectiveSettingsIntOf(wrapped, {}, "compaction.reserveTokens"), 16384)
 })
 
-test("applied 乐观覆盖：写成功后不回读旧 get_settings；嵌套 patch 摊平", () => {
+test("applied optimistic overlay: avoids reverting to stale get_settings after write; flattens nested patches", () => {
   const data = { settings: { steeringMode: "one-at-a-time", images: { autoResize: true }, compaction: { enabled: true } } }
   const applied = write.flattenSettingsPatch({ images: { autoResize: false }, compaction: { enabled: false } })
   assert.deepEqual(applied, { "images.autoResize": false, "compaction.enabled": false })
   const next = write.mergeSettingsApplied({}, applied)
   assert.equal(write.effectiveSettingsBoolOf(data, next, "images.autoResize"), false)
   assert.equal(write.effectiveSettingsBoolOf(data, next, "compaction.enabled"), false)
-  assert.equal(write.settingsValueOf(data, "images.autoResize"), true, "源数据不被改写")
+  assert.equal(write.settingsValueOf(data, "images.autoResize"), true, "source data is not mutated")
 
-  // 页面先捕获 optimistic 快照；失败时 hook 直接 setOptimistic(before) 回滚。
+  // Page captures optimistic snapshot first; hook calls setOptimistic(before) to roll back on error.
   const before = write.mergeSettingsApplied({}, { steeringMode: "all" })
   const optimistic = write.mergeSettingsApplied(before, write.flattenSettingsPatch(write.steeringModePatch("one-at-a-time")))
   assert.equal(optimistic.steeringMode, "one-at-a-time")
-  assert.equal(before.steeringMode, "all", "before 快照保持原值")
-  assert.match(HOOK_SOURCE, /setOptimistic\(before\)/, "写失败必须回到保存前快照")
+  assert.equal(before.steeringMode, "all", "before snapshot stays unchanged")
+  assert.match(HOOK_SOURCE, /setOptimistic\(before\)/, "write failure must restore pre-save snapshot")
 })
 
-test("缺键默认：pi schema 默认值可显示、可写，显式值优先", () => {
+test("missing-key defaults: pi schema defaults are displayed and editable while explicit values win", () => {
   const empty = { settings: {} }
   assert.equal(write.effectiveSettingsBoolOf(empty, {}, "enableSkillCommands"), true)
   assert.equal(write.effectiveSettingsBoolOf(empty, {}, "hideThinkingBlock"), false)
@@ -213,7 +214,7 @@ test("缺键默认：pi schema 默认值可显示、可写，显式值优先", (
   assert.equal(write.effectiveSettingsIntOf(empty, {}, "compaction.reserveTokens"), 16384)
   assert.equal(write.effectiveSettingsIntOf(empty, {}, "compaction.keepRecentTokens"), 20000)
 
-  // 缺键 ≠ 不可写：页面用 `value === null` 做 disabled 判断，这五项必须非 null。
+  // Missing key != read-only: pages disable controls when value === null, so these must be non-null.
   for (const path of [
     "enableSkillCommands",
     "hideThinkingBlock",
@@ -223,14 +224,14 @@ test("缺键默认：pi schema 默认值可显示、可写，显式值优先", (
     "compaction.reserveTokens",
     "compaction.keepRecentTokens",
   ]) {
-    assert.notEqual(write.settingsDefaultValueOf(path), undefined, `${path} 缺默认值`)
-    assert.notEqual(write.effectiveSettingsValue(empty, {}, path), undefined, `${path} 缺键仍是未知`)
+    assert.notEqual(write.settingsDefaultValueOf(path), undefined, `${path} missing default`)
+    assert.notEqual(write.effectiveSettingsValue(empty, {}, path), undefined, `${path} missing key still unknown`)
   }
-  // 技能总闸默认开 → Extensions 页有可写项；关闭时仍只 patch 该键。
+  // Skill command toggle defaults on -> Extensions page has editable control; turning off patches only this key.
   assert.equal(write.effectiveSettingsBoolOf(empty, {}, "enableSkillCommands"), true)
   assert.deepEqual(write.skillCommandsPatch(false), { enableSkillCommands: false })
 
-  // 显式值（包括 false / 0）优先于默认值，不被默认值覆盖。
+  // Explicit values (including false / 0) take precedence over defaults.
   const explicit = {
     settings: {
       enableSkillCommands: false,
@@ -248,45 +249,45 @@ test("缺键默认：pi schema 默认值可显示、可写，显式值优先", (
   assert.equal(write.effectiveSettingsIntOf(explicit, {}, "compaction.reserveTokens"), 0)
   assert.equal(write.effectiveSettingsIntOf(explicit, {}, "compaction.keepRecentTokens"), 0)
 
-  // 没有默认值的键仍保持「未知」（不凭空造值）。
+  // Keys without defaults stay unknown (never invent values).
   assert.equal(write.effectiveSettingsBoolOf(empty, {}, "images.blockImages"), null)
   assert.equal(write.effectiveSettingsBoolOf(empty, {}, "missing"), null)
-  assert.equal(write.settingsValueOf(empty, "enableSkillCommands"), undefined, "默认值只作用于显示，不改源数据")
+  assert.equal(write.settingsValueOf(empty, "enableSkillCommands"), undefined, "defaults affect display only, not source data")
 })
 
-test("overlay 回读：写成功持久化，重进页面优先显示已写入值", () => {
+test("overlay persistence: persists writes and prefers written values when revisiting the page", () => {
   const target = write.settingsOverlayTargetKey({ deviceId: "Mac", roomId: "pi-remote-e2e" })
-  // 设置文件是设备级全局文件：同一设备换房间仍是同一个 overlay 目标；换设备隔离。
+  // Settings file is device-global: switching rooms on the same device shares overlay; switching devices isolates it.
   assert.equal(
     target,
     write.settingsOverlayTargetKey({ deviceId: "Mac", roomId: "another-session" }),
-    "同设备不同房间共享设备设置 overlay",
+    "different rooms on same device share settings overlay",
   )
   assert.notEqual(target, write.settingsOverlayTargetKey({ deviceId: "Other", roomId: "pi-remote-e2e" }))
   assert.notEqual(
     write.settingsOverlayTargetKey({ roomId: "r1" }),
     write.settingsOverlayTargetKey({ roomId: "r2" }),
-    "没有设备时按房间隔离",
+    "isolates by room when no deviceId is present",
   )
   const written = { "images.blockImages": false, enableSkillCommands: false, "compaction.reserveTokens": 0 }
   const book = write.recordSettingsOverlayApplied({}, target, written, { writtenAt: 1234 })
   assert.deepEqual(write.settingsOverlayAppliedOf(book, target), written)
 
-  // 模拟 localStorage 序列化 / 反序列化（离开页面再回来）。
+  // Simulate localStorage serialize/deserialize when leaving and returning to the page.
   const restored = write.settingsOverlayBookOf(write.settingsOverlayEnvelopeOf(book))
   assert.deepEqual(restored, book)
   assert.deepEqual(write.settingsOverlayAppliedOf(restored, target), written)
 
-  // 运行中的 pi 回读旧值，但页面读值 overlay 优先。
+  // Running pi reports stale values, but overlay wins for display.
   const stale = { settings: { images: { blockImages: true }, enableSkillCommands: true, compaction: { reserveTokens: 16384 } } }
   const applied = write.settingsOverlayAppliedOf(restored, target)
   assert.equal(write.effectiveSettingsBoolOf(stale, applied, "images.blockImages"), false)
   assert.equal(write.effectiveSettingsBoolOf(stale, applied, "enableSkillCommands"), false)
   assert.equal(write.effectiveSettingsIntOf(stale, applied, "compaction.reserveTokens"), 0)
-  // 没写过的键仍读 get_settings。
+  // Unwritten keys still come from get_settings.
   assert.equal(write.effectiveSettingsBoolOf(stale, applied, "images.autoResize"), true)
 
-  // 只接受写桥白名单里的合法值；坏 JSON / 脏键不显示。
+  // Accept only valid allowlisted values; reject malformed JSON and polluted keys.
   assert.deepEqual(
     write.settingsOverlayBookOf(JSON.stringify({ v: 1, entries: { [target]: { applied: { evil: true } } } })),
     {},
@@ -296,7 +297,7 @@ test("overlay 回读：写成功持久化，重进页面优先显示已写入值
   assert.deepEqual(
     write.settingsOverlayBookOf('{"v":1,"entries":{"__proto__":{"applied":{"enableSkillCommands":false}}}}'),
     {},
-    "不让脏目标键污染对象原型",
+    "must not pollute prototype with dirty target keys",
   )
   assert.deepEqual(
     write.recordSettingsOverlayApplied({}, target, { "images.blockImages": "no", "compaction.reserveTokens": -1 }),
@@ -304,32 +305,32 @@ test("overlay 回读：写成功持久化，重进页面优先显示已写入值
   )
 })
 
-test("overlay 收敛：运行中旧值保留，get_settings 新值 / 默认值 / 版本变化后清除", () => {
+test("overlay reconciliation: keeps stale pending values and clears on matching get_settings value, default, or version change", () => {
   const target = write.settingsOverlayTargetKey({ deviceId: "Mac" })
   const stillOld = { settings: { enableSkillCommands: true, hideThinkingBlock: false } }
   let book = write.recordSettingsOverlayApplied({}, target, { enableSkillCommands: false })
   let result = write.reconcileSettingsOverlay({ book, target, data: stillOld })
-  assert.deepEqual(result.pending, ["enableSkillCommands"], "运行中的 pi 仍是旧值 → 保留 overlay")
+  assert.deepEqual(result.pending, ["enableSkillCommands"], "running pi still holds old value -> keep overlay")
   assert.deepEqual(result.cleared, [])
-  assert.equal(result.book, book, "没有变化时不制造新引用")
+  assert.equal(result.book, book, "no change reuses same reference")
 
-  // 重启 pi 后 get_settings 返回新值 → 该键收敛清除。
+  // After pi restart, get_settings returns new value -> clear overlay entry.
   result = write.reconcileSettingsOverlay({ book, target, data: { settings: { enableSkillCommands: false } } })
   assert.deepEqual(result.cleared, ["enableSkillCommands"])
   assert.deepEqual(result.pending, [])
-  assert.deepEqual(result.book, {}, "全部收敛后删掉该目标的 overlay")
+  assert.deepEqual(result.book, {}, "removes target entry when all keys converge")
 
-  // 写入值恰好等于 pi 默认值、get_settings 缺键 → 也视为已生效。
+  // Written value equals pi default while key absent from get_settings -> converged.
   book = write.recordSettingsOverlayApplied({}, target, { enableSkillCommands: true, hideThinkingBlock: false })
   result = write.reconcileSettingsOverlay({ book, target, data: { settings: {} } })
   assert.deepEqual(result.cleared.sort(), ["enableSkillCommands", "hideThinkingBlock"])
 
-  // 非默认值 + get_settings 缺键 → 仍待重启（不能把缺键误判成已收敛）。
+  // Non-default value with key absent -> still pending restart.
   book = write.recordSettingsOverlayApplied({}, target, { enableSkillCommands: false })
   result = write.reconcileSettingsOverlay({ book, target, data: { settings: {} } })
   assert.deepEqual(result.pending, ["enableSkillCommands"])
 
-  // 部分收敛：只保留未收敛的键。
+  // Partial convergence: keep only unconverged keys.
   book = write.recordSettingsOverlayApplied({}, target, { enableSkillCommands: false, hideThinkingBlock: true })
   result = write.reconcileSettingsOverlay({
     book,
@@ -340,7 +341,7 @@ test("overlay 收敛：运行中旧值保留，get_settings 新值 / 默认值 /
   assert.deepEqual(result.pending, ["hideThinkingBlock"])
   assert.deepEqual(result.book[target].applied, { hideThinkingBlock: true })
 
-  // 扩展 / pi 版本变化 → 整条作废。
+  // Extension or pi version change -> invalidate entry.
   book = write.recordSettingsOverlayApplied({}, target, { enableSkillCommands: false }, { hostVersion: "pi:1.3.0|ext:4.0.0" })
   result = write.reconcileSettingsOverlay({
     book,
@@ -352,7 +353,7 @@ test("overlay 收敛：运行中旧值保留，get_settings 新值 / 默认值 /
   assert.deepEqual(result.cleared, ["enableSkillCommands"])
   assert.deepEqual(result.book, {})
 
-  // 同版本：保留 pending 并记下版本，供下次比较。
+  // Same version: keep pending and persist version for next check.
   result = write.reconcileSettingsOverlay({
     book,
     target,
@@ -370,29 +371,29 @@ test("overlay 收敛：运行中旧值保留，get_settings 新值 / 默认值 /
 })
 
 /* ------------------------------------------------------------------ */
-/* 成功回包 / 失败码                                                   */
+/* Success response / failure codes                                    */
 /* ------------------------------------------------------------------ */
 
-test("settings_set 成功回包：applied 点号扁平、restartRequired、reloadHint；坏回包不冒充成功", () => {
+test("settings_set success response: flat dotted applied, restartRequired, reloadHint; rejects malformed responses", () => {
   const result = write.settingsSetResultOf({
     ok: true,
     applied: { steeringMode: "all", "compaction.reserveTokens": 16384 },
     restartRequired: true,
-    restartReason: "运行中的 pi 从内存读取设置",
-    reloadHint: "重启 pi 后生效。在本机 TUI 执行 /reload 会重载设置与扩展。",
+    restartReason: "Running pi reads settings from memory",
+    reloadHint: "Takes effect after restarting pi. Run /reload in the local TUI to reload settings and extensions.",
   })
   assert.deepEqual(result, {
     ok: true,
     applied: { steeringMode: "all", "compaction.reserveTokens": 16384 },
     restartRequired: true,
-    restartReason: "运行中的 pi 从内存读取设置",
-    reloadHint: "重启 pi 后生效。在本机 TUI 执行 /reload 会重载设置与扩展。",
+    restartReason: "Running pi reads settings from memory",
+    reloadHint: "Takes effect after restarting pi. Run /reload in the local TUI to reload settings and extensions.",
   })
-  assert.equal(write.SETTINGS_WRITE_OK_TEXT, "已保存，重启 pi 后生效")
-  assert.match(write.SETTINGS_WRITE_RELOAD_FALLBACK, /重启 pi 后生效/)
+  assert.equal(write.SETTINGS_WRITE_OK_TEXT, "Saved. Takes effect after restarting pi")
+  assert.match(write.SETTINGS_WRITE_RELOAD_FALLBACK, /Takes effect after restarting pi/)
   assert.match(write.SETTINGS_WRITE_RELOAD_FALLBACK, /\/reload/)
 
-  // 嵌套 applied 也兼容；缺 restartReason / reloadHint 不编造。
+  // Nested applied is also accepted; missing restartReason/reloadHint are left empty.
   assert.deepEqual(write.settingsSetResultOf({ ok: true, applied: { compaction: { enabled: false } } }).applied, {
     "compaction.enabled": false,
   })
@@ -402,43 +403,43 @@ test("settings_set 成功回包：applied 点号扁平、restartRequired、reloa
   assert.equal(minimal.reloadHint, "")
 
   for (const bad of [null, undefined, {}, { ok: false }, { ok: "true" }, "ok", []]) {
-    assert.equal(write.settingsSetResultOf(bad), null, `坏回包不能当成功：${JSON.stringify(bad)}`)
+    assert.equal(write.settingsSetResultOf(bad), null, `bad response must not count as success: ${JSON.stringify(bad)}`)
   }
 })
 
-test("失败分类：旧扩展 unknown_command → 需更新扩展；离线 / bad_args / internal / 结果未知", () => {
-  const unsupported = write.settingsFailureOf(Object.assign(new Error("未知命令：settings_set"), { code: "unknown_command" }))
+test("failure classification: legacy unknown_command -> extension update required; offline / bad_args / internal / unknown_result", () => {
+  const unsupported = write.settingsFailureOf(Object.assign(new Error("Unknown command: settings_set"), { code: "unknown_command" }))
   assert.equal(unsupported.kind, "unsupported")
-  assert.match(unsupported.text, /需更新扩展/)
+  assert.match(unsupported.text, /Extension update required/)
   assert.equal(write.settingsFailureOf(Object.assign(new Error("x"), { code: "unsupported" })).kind, "unsupported")
   assert.equal(write.settingsFailureOf(Object.assign(new Error("x"), { code: "unknown_type" })).kind, "unsupported")
 
   for (const code of ["device_offline", "room_offline", "no_room", "not_loaded"]) {
     const failure = write.settingsFailureOf(Object.assign(new Error("x"), { code }))
     assert.equal(failure.kind, "offline")
-    assert.equal(failure.text, "需设备在线")
+    assert.equal(failure.text, "Device must be online")
   }
 
   const badArgs = write.settingsFailureOf(Object.assign(new Error("bad"), { code: "bad_args" }))
   assert.equal(badArgs.kind, "bad_args")
-  assert.match(badArgs.text, /未写入/)
+  assert.match(badArgs.text, /Not written/)
   const internal = write.settingsFailureOf(Object.assign(new Error("disk"), { code: "internal" }))
   assert.equal(internal.kind, "internal")
-  assert.match(internal.text, /未修改/)
+  assert.match(internal.text, /No changes made/)
   const unknown = write.settingsFailureOf(Object.assign(new Error("lost"), { code: "result_unknown" }))
   assert.equal(unknown.kind, "unknown_result")
-  assert.match(unknown.text, /重启 pi 后确认/)
+  assert.match(unknown.text, /Restart pi to confirm/)
 
-  const plain = write.settingsFailureOf(new Error("网络断了"))
+  const plain = write.settingsFailureOf(new Error("Network disconnected"))
   assert.equal(plain.kind, "error")
-  assert.equal(plain.text, "网络断了")
+  assert.equal(plain.text, "Network disconnected")
   assert.equal(write.settingsFailureOf(null).kind, "error")
-  assert.equal(write.settingsFailureOf(null).text, "保存失败")
+  assert.equal(write.settingsFailureOf(null).text, "Failed to save")
 })
 
-test("只读原因：离线 / 读失败 / 扩展不支持 / 正在读取；能写时无提示", () => {
-  assert.equal(write.settingsReadOnlyHintOf({ ready: false, phase: "idle" }), "需设备在线")
-  assert.equal(write.settingsReadOnlyHintOf({ ready: true, phase: "loading" }), "正在读取设备设置…")
+test("read-only hint: offline / read error / unsupported / loading; null when writable", () => {
+  assert.equal(write.settingsReadOnlyHintOf({ ready: false, phase: "idle" }), "Device must be online")
+  assert.equal(write.settingsReadOnlyHintOf({ ready: true, phase: "loading" }), "Reading device settings…")
   assert.equal(
     write.settingsReadOnlyHintOf({
       ready: true,
@@ -453,7 +454,7 @@ test("只读原因：离线 / 读失败 / 扩展不支持 / 正在读取；能�
       phase: "error",
       failure: write.settingsFailureOf(Object.assign(new Error("x"), { code: "device_offline" })),
     }),
-    "需设备在线",
+    "Device must be online",
   )
   assert.equal(write.settingsReadOnlyHintOf({ ready: true, phase: "error" }), write.SETTINGS_WRITE_READ_FAILED_TEXT)
   assert.equal(write.settingsReadOnlyHintOf({ ready: true, phase: "ready" }), null)
@@ -464,10 +465,10 @@ test("只读原因：离线 / 读失败 / 扩展不支持 / 正在读取；能�
 })
 
 /* ------------------------------------------------------------------ */
-/* 保存调用 / 页面接线                                                  */
+/* Save invocation / page wiring                                       */
 /* ------------------------------------------------------------------ */
 
-test("保存调用：唯一入口是 settings_set + { patch }，成功后显示重启提示", () => {
+test("save invocation: sole entrypoint is settings_set + { patch }, displaying restart note on success", () => {
   assert.match(HOOK_SOURCE, /settingsRunCommand\(relayRef\.current, "settings_set", settingsSetArgs\(patch\)\)/)
   assert.match(HOOK_SOURCE, /setFeedback\(\{[\s\S]*SETTINGS_WRITE_OK_TEXT/)
   assert.match(HOOK_SOURCE, /result\.reloadHint \|\| SETTINGS_WRITE_RELOAD_FALLBACK/)
@@ -475,23 +476,23 @@ test("保存调用：唯一入口是 settings_set + { patch }，成功后显示�
   assert.match(HOOK_SOURCE, /settingsFailureOf\(error\)/)
   assert.match(HOOK_SOURCE, /useSettingsDocument/)
   assert.match(HOOK_SOURCE, /run\("get_settings"\)/)
-  // 重进页面后：overlay 非空时显示「已写入待重启」，不是静默旧值。
+  // On revisit: non-empty overlay shows pending-restart note rather than silent stale values.
   assert.match(HOOK_SOURCE, /writer\.pendingRestart \? SETTINGS_WRITE_PENDING_RESTART_TEXT : null/)
-  // overlay 只写独立键；本机偏好（SETTINGS_STORAGE_KEY）仍归 SettingsContext。
+  // Overlay uses its own key; local prefs (SETTINGS_STORAGE_KEY) stay in SettingsContext.
   assert.match(HOOK_SOURCE, /SETTINGS_OVERLAY_STORAGE_KEY/)
-  assert.doesNotMatch(stripComments(HOOK_SOURCE), /SETTINGS_STORAGE_KEY/, "设备设置不能写本机偏好")
-  // bad_args / 离线等失败路径绝不把乐观值写进 overlay。
+  assert.doesNotMatch(stripComments(HOOK_SOURCE), /SETTINGS_STORAGE_KEY/, "device settings must not write local prefs")
+  // Failure paths (bad_args, offline, etc.) must never persist optimistic values into overlay.
   const catchStart = HOOK_SOURCE.indexOf("} catch (error: unknown)")
   const catchEnd = HOOK_SOURCE.indexOf("} finally", catchStart)
-  assert.ok(catchStart > 0 && catchEnd > catchStart, "找不到写失败分支")
+  assert.ok(catchStart > 0 && catchEnd > catchStart, "write failure catch block missing")
   assert.doesNotMatch(
     HOOK_SOURCE.slice(catchStart, catchEnd),
     /commitOverlayApplied|recordSettingsOverlayApplied/,
-    "写失败不能写 overlay",
+    "write failure must not write overlay",
   )
 })
 
-test("桌面五页：可写项都走 useSettingsWriter；不再拿 get_state 冒充设置值", () => {
+test("desktop five pages: editable items use useSettingsWriter instead of pretending get_state holds settings", () => {
   const expected = {
     GeneralPage: ["useSettingsWriter", "steeringModePatch", "followUpModePatch", "autoResizeImagesPatch", "SettingsWriteNote"],
     ModelPage: [
@@ -509,47 +510,47 @@ test("桌面五页：可写项都走 useSettingsWriter；不再拿 get_state 冒
   }
   for (const [name, needles] of Object.entries(expected)) {
     const source = DESKTOP_PAGES[name]
-    for (const needle of needles) assert.ok(source.includes(needle), `${name} 缺 ${needle}`)
-    assert.match(source, /useSettingsDocument/, `${name} 值必须从 get_settings 读`)
+    for (const needle of needles) assert.ok(source.includes(needle), `${name} missing ${needle}`)
+    assert.match(source, /useSettingsDocument/, `${name} must read values from get_settings`)
     assert.doesNotMatch(
       source,
       /setPref\("(steeringMode|followUpMode|enableInstallTelemetry|enableSkillCommands|defaultProjectTrust|defaultModel|defaultThinkingLevel|hideThinkingBlock|compaction)/,
-      `${name} 不得把设备设置写进本机偏好`,
+      `${name} must not store device settings in local prefs`,
     )
   }
-  assert.doesNotMatch(DESKTOP_PAGES.GeneralPage, /get_state/, "投递值已改读 get_settings，不用当前会话状态冒充")
-  assert.doesNotMatch(DESKTOP_PAGES.ModelPage, /get_state/, "自动压缩已改读 compaction.enabled")
-  assert.doesNotMatch(DESKTOP_PAGES.PrivacyPage, /runCommand\("get_settings"\)/, "读取统一走 useSettingsDocument")
+  assert.doesNotMatch(DESKTOP_PAGES.GeneralPage, /get_state/, "delivery mode reads get_settings, not current session state")
+  assert.doesNotMatch(DESKTOP_PAGES.ModelPage, /get_state/, "auto-compaction reads compaction.enabled")
+  assert.doesNotMatch(DESKTOP_PAGES.PrivacyPage, /runCommand\("get_settings"\)/, "reads go through useSettingsDocument")
   assert.doesNotMatch(DESKTOP_PAGES.ExtensionsPage, /runCommand\("get_settings"\)/)
-  // 项目信任的「当前项目状态」仍来自 get_state；默认策略来自 get_settings。
+  // Current project trust state still comes from get_state; default policy comes from get_settings.
   assert.match(DESKTOP_PAGES.ApprovalPage, /get_state/)
 })
 
-test("桌面五页：保存中禁用、成功 / 失败反馈、未开放项标原因", () => {
+test("desktop five pages: disabled while saving, success/failure feedback, and no dead placeholders", () => {
   for (const [name, source] of Object.entries(DESKTOP_PAGES)) {
-    assert.match(source, /writer\.saving !== null/, `${name} 保存中必须禁用`)
-    assert.match(source, /writeDisabled|trustWriteDisabled/, `${name} 需要统一禁用态`)
+    assert.match(source, /writer\.saving !== null/, `${name} must disable while saving`)
+    assert.match(source, /writeDisabled|trustWriteDisabled/, `${name} needs shared disabled state`)
   }
-  // 模型页：默认模型成对、压缩三键、新会话两项写本机偏好。
+  // Model page: paired default model, three compaction keys, and two local new-session prefs.
   assert.match(DESKTOP_PAGES.ModelPage, /defaultModelPatch\(choice\.provider, choice\.modelId\)/)
   assert.match(DESKTOP_PAGES.ModelPage, /tokenBudgetPatch\("reserveTokens"/)
   assert.match(DESKTOP_PAGES.ModelPage, /tokenBudgetPatch\("keepRecentTokens"/)
   assert.match(DESKTOP_PAGES.ModelPage, /act\.setPref\("newSessionMode"/)
   assert.match(DESKTOP_PAGES.ModelPage, /act\.setPref\("newSessionAutoTitle"/)
-  assert.doesNotMatch(DESKTOP_PAGES.ModelPage, /SETTINGS_WRITE_REMAINING_READONLY_NOTE/, "已移除底部冗余只读注释")
-  // 扩展页：技能斜杠总闸、skills/prompts/extensions/packages 写桥与 MCP 增删改启停均已接入。
+  assert.doesNotMatch(DESKTOP_PAGES.ModelPage, /SETTINGS_WRITE_REMAINING_READONLY_NOTE/, "redundant footer readonly note removed")
+  // Extensions page: skill command toggle, skills/prompts/extensions/packages write bridge, and MCP CRUD wired.
   assert.match(DESKTOP_PAGES.ExtensionsPage, /skillsPatch/)
   assert.match(DESKTOP_PAGES.ExtensionsPage, /promptsPatch/)
   assert.match(DESKTOP_PAGES.ExtensionsPage, /extensionsPatch/)
   assert.match(DESKTOP_PAGES.ExtensionsPage, /packagesPatch/)
   assert.equal((DESKTOP_PAGES.ExtensionsPage.match(/status="bridge"/g) ?? []).length, 0)
-  // 审批页：策略与工具已接入读写，已移除死预留开关。
+  // Approval page: policy and tools wired; dead reserved toggles removed.
   assert.match(DESKTOP_PAGES.ApprovalPage, /defaultProjectTrustPatch/)
   assert.match(DESKTOP_PAGES.ApprovalPage, /approvalScope/)
   assert.equal((DESKTOP_PAGES.ApprovalPage.match(/status="reserved"/g) ?? []).length, 0)
 })
 
-test("手机五页：同样接线、同样写桥与预留边界清楚", () => {
+test("mobile five pages: mirror desktop wiring and write-bridge boundaries", () => {
   const expected = {
     GeneralPage: ["useSettingsWriter", "steeringModePatch", "followUpModePatch", "autoResizeImagesPatch", "MobileSettingsWriteNote"],
     ModelPage: ["useSettingsWriter", "defaultModelPatch", "defaultThinkingLevelPatch", "hideThinkingBlockPatch", "compactionEnabledPatch", "tokenBudgetPatch", "MobileSettingsWriteNote"],
@@ -559,14 +560,14 @@ test("手机五页：同样接线、同样写桥与预留边界清楚", () => {
   }
   for (const [name, needles] of Object.entries(expected)) {
     const source = MOBILE_PAGES[name]
-    for (const needle of needles) assert.ok(source.includes(needle), `手机 ${name} 缺 ${needle}`)
-    assert.match(source, /useSettingsDocument/, `手机 ${name} 值必须从 get_settings 读`)
+    for (const needle of needles) assert.ok(source.includes(needle), `mobile ${name} missing ${needle}`)
+    assert.match(source, /useSettingsDocument/, `mobile ${name} must read values from get_settings`)
     assert.doesNotMatch(
       source,
       /setPref\("(steeringMode|followUpMode|enableInstallTelemetry|enableSkillCommands|defaultProjectTrust|defaultModel|defaultThinkingLevel|hideThinkingBlock|compaction)/,
-      `手机 ${name} 不得把设备设置写进本机偏好`,
+      `mobile ${name} must not store device settings in local prefs`,
     )
-    if (name !== "ApprovalPage") assert.doesNotMatch(source, /get_state/, `手机 ${name} 不再用 get_state 冒充设置值`)
+    if (name !== "ApprovalPage") assert.doesNotMatch(source, /get_state/, `mobile ${name} must not use get_state as settings`)
   }
   assert.match(MOBILE_PAGES.ModelPage, /act\.setPref\("newSessionMode"/)
   assert.match(MOBILE_PAGES.ModelPage, /act\.setPref\("newSessionAutoTitle"/)
@@ -575,7 +576,7 @@ test("手机五页：同样接线、同样写桥与预留边界清楚", () => {
 })
 
 /* ------------------------------------------------------------------ */
-/* 新增写桥字段、设备直连路由与页面纯逻辑单元测试                         */
+/* Extra write-bridge fields, direct device routing & pure page logic  */
 /* ------------------------------------------------------------------ */
 
 const modelData = await import("../ui/src/pi/settings/pages/modelData.ts")
@@ -583,14 +584,14 @@ const approvalData = await import("../ui/src/pi/settings/pages/approvalData.ts")
 const deviceBehavior = await import("../ui/src/pi/settings/pages/deviceBehavior.ts")
 const extensionsLogic = await import("../ui/src/pi/settings/pages/extensionsLogic.ts")
 
-test("新增写桥映射：enabledModels / defaultTools / modelThinkingLevels 校验与读取覆盖", () => {
+test("extra write-bridge mappers: enabledModels / defaultTools / modelThinkingLevels validation and overlay reads", () => {
   assert.deepEqual(write.enabledModelsPatch(["openai/gpt-5", " openai/gpt-5 "]), { enabledModels: ["openai/gpt-5"] })
   assert.deepEqual(write.enabledModelsPatch(null), { enabledModels: null })
-  assert.equal(write.enabledModelsPatch(["bad\nline"]), null, "含控制字符拒绝生成 patch")
+  assert.equal(write.enabledModelsPatch(["bad\nline"]), null, "rejects control characters")
 
   assert.deepEqual(write.defaultToolsPatch(["read", "bash", "read"]), { defaultTools: ["read", "bash"] })
   assert.deepEqual(write.defaultToolsPatch(null), { defaultTools: null })
-  assert.equal(write.defaultToolsPatch([""]), null, "空工具名拒绝生成 patch")
+  assert.equal(write.defaultToolsPatch([""]), null, "rejects empty tool names")
 
   assert.deepEqual(write.modelThinkingLevelsPatch({ "openai/gpt-5": "xhigh", "empty/model": null }), {
     modelThinkingLevels: { "openai/gpt-5": "xhigh" },
@@ -599,9 +600,9 @@ test("新增写桥映射：enabledModels / defaultTools / modelThinkingLevels �
   assert.equal(
     write.modelThinkingLevelsPatch(JSON.parse('{"__proto__":"high"}')),
     null,
-    "原型污染键拒绝生成 patch",
+    "rejects prototype pollution keys",
   )
-  assert.equal(write.modelThinkingLevelsPatch({ "openai/gpt-5": "ultra" }), null, "非法思考档位拒绝生成 patch")
+  assert.equal(write.modelThinkingLevelsPatch({ "openai/gpt-5": "ultra" }), null, "rejects invalid thinking levels")
 
   const doc = {
     settings: {
@@ -618,7 +619,7 @@ test("新增写桥映射：enabledModels / defaultTools / modelThinkingLevels �
   })
 })
 
-test("设备直连路由：settingsCommandsReady 与 settingsRunCommand（房间 / 零房间设备直连 / 防休眠直连）", async () => {
+test("direct device routing: settingsCommandsReady and settingsRunCommand (room / zero-room device fallback / prevent-sleep)", async () => {
   const calls = []
   const relayWithRoom = {
     authed: true,
@@ -677,7 +678,7 @@ test("设备直连路由：settingsCommandsReady 与 settingsRunCommand（房间
   await assert.rejects(() => write.settingsRunCommand(relayOffline, "get_settings"), { code: "device_offline" })
 })
 
-test("modelData：modelsConfigOf / providerRowsOf 自定义合并 / toggledEnabledModelsOf", () => {
+test("modelData: modelsConfigOf / providerRowsOf custom merge / toggledEnabledModelsOf", () => {
   const cfg = modelData.modelsConfigOf({
     providers: [
       {
@@ -699,7 +700,7 @@ test("modelData：modelsConfigOf / providerRowsOf 自定义合并 / toggledEnabl
   const rows = modelData.providerRowsOf(
     { providers: [] },
     { models: [], available: [] },
-    { "custom-proxy/deepseek-v4": "高" },
+    { "custom-proxy/deepseek-v4": "high" },
     {
       providers: [
         {
@@ -722,7 +723,7 @@ test("modelData：modelsConfigOf / providerRowsOf 自定义合并 / toggledEnabl
   assert.equal(rows[0].state, "connected")
   assert.equal(rows[0].endpoint, "proxy.example.com/v1")
   assert.equal(rows[0].models[0].enabled, true)
-  assert.equal(rows[0].models[0].thinking, "高")
+  assert.equal(rows[0].models[0].thinking, "high")
   assert.equal(rows[0].models[1].enabled, false)
 
   assert.deepEqual(
@@ -735,7 +736,7 @@ test("modelData：modelsConfigOf / providerRowsOf 自定义合并 / toggledEnabl
   )
 })
 
-test("approvalData：approvalDefaultToolRowsOf 默认 6 工具与自定义配置", () => {
+test("approvalData: approvalDefaultToolRowsOf default 6 tools and custom list", () => {
   const defaults = approvalData.approvalDefaultToolRowsOf(null)
   assert.deepEqual(defaults.enabled, ["read", "bash", "edit", "write", "grep", "ls"])
   assert.equal(defaults.rows.find((r) => r.id === "read")?.enabled, true)
@@ -747,7 +748,7 @@ test("approvalData：approvalDefaultToolRowsOf 默认 6 工具与自定义配置
   assert.equal(custom.rows.find((r) => r.id === "codemode")?.enabled, true)
 })
 
-test("deviceBehavior：parsePreventSleepData 与 preventSleepViewOf 状态推导", () => {
+test("deviceBehavior: parsePreventSleepData and preventSleepViewOf state derivation", () => {
   assert.equal(deviceBehavior.parsePreventSleepData(null), null)
   const parsed = deviceBehavior.parsePreventSleepData({
     supported: true,
@@ -774,7 +775,7 @@ test("deviceBehavior：parsePreventSleepData 与 preventSleepViewOf 状态推导
     saving: false,
   })
   assert.equal(unsupportedView.disabled, true)
-  assert.match(unsupportedView.description, /暂不支持/)
+  assert.match(unsupportedView.description, /does not support sleep prevention/)
 
   const offlineView = deviceBehavior.preventSleepViewOf({
     ready: false,
@@ -783,10 +784,10 @@ test("deviceBehavior：parsePreventSleepData 与 preventSleepViewOf 状态推导
     saving: false,
   })
   assert.equal(offlineView.disabled, true)
-  assert.match(offlineView.description, /需默认设备在线后读写/)
+  assert.match(offlineView.description, /Requires the default device to be online for reading and writing/)
 })
 
-test("extensionsLogic：splitCommandArgs 与 formatCommandArgs 引号及转义往返", () => {
+test("extensionsLogic: splitCommandArgs and formatCommandArgs quote/escape roundtrip", () => {
   const parsed = extensionsLogic.splitCommandArgs(`--root "/path/with spaces" --label 'a b' --quote "hi \\"mcp\\"" ""`)
   assert.deepEqual(parsed, ["--root", "/path/with spaces", "--label", "a b", "--quote", 'hi "mcp"', ""])
   const formatted = extensionsLogic.formatCommandArgs(parsed)

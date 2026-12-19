@@ -1,9 +1,10 @@
 import { PiDialog, usePiStatic } from "@/components/pi/shared"
 import { PiDialogStatus, PiKVRows, type PiDialogPhase } from "./PiDialogParts"
 import type { PiFamilyDialogProps } from "./PiRegenerateDialog"
+import { t } from "../../../i18n/index.ts"
 
 export interface PiSessionStateDialogProps extends PiFamilyDialogProps {
-  /** get_state 的键值行（dialogsData.sessionStateRowsOf） */
+  /** Key-value rows from get_state (dialogsData.sessionStateRowsOf) */
   rows?: readonly (readonly [string, string])[]
   phase?: PiDialogPhase
   loadError?: string | null
@@ -11,8 +12,8 @@ export interface PiSessionStateDialogProps extends PiFamilyDialogProps {
 }
 
 /**
- * 当前状态（G17，/session；design §2 H：PiDialog 键值行，标签灰 / 数值黑右对齐）。get_state 的回包，只读。
- * 桌面 PiDialog 480；手机全高 sheet。版式推断。
+ * Current state (G17, /session; design §2 H: PiDialog key-value rows, gray label / right-aligned dark value). Read-only get_state response.
+ * Desktop PiDialog 480; phone full-height sheet. Layout inferred.
  */
 export function PiSessionStateDialog({ viewport, open, onOpenChange, static: staticProp, returnFocus, subtitle, rows = [], phase = "ready", loadError, onRetry }: PiSessionStateDialogProps) {
   const isStatic = usePiStatic(staticProp)
@@ -20,7 +21,7 @@ export function PiSessionStateDialog({ viewport, open, onOpenChange, static: sta
   const v = phone ? "phone" : "desktop"
   return (
     <PiDialog
-      title="当前状态"
+      title={t("Current status")}
       subtitle={subtitle ?? undefined}
       viewport={viewport}
       width={480}

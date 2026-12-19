@@ -1,12 +1,12 @@
 /**
- * 手机端设置 · 开发预览（只给截图 / 对图，不进产品入口）。
+ * Mobile settings · dev preview (for screenshots / visual diffs only; excluded from product entry).
  *
- * 打开 `…/src/pi/settings/mobile/dev/harness.html?page=usage&theme=dark`
+ * Open `…/src/pi/settings/mobile/dev/harness.html?page=usage&theme=dark`
  * page = index | general | model | approval | extensions | appearance | devices |
  *        notifications | shortcuts | privacy | usage | about | interaction
  * theme = dark | light
  *
- * mock 只实现页面会读的 relay 字段；不连真 relay、不写任何存储。
+ * Mock implements only the relay fields read by the page; no real relay connection or persistent writes.
  */
 import { createRoot } from "react-dom/client"
 import type { PiContainerProps } from "@/pi/containers/types"
@@ -118,7 +118,7 @@ const devices: Device[] = [
   {
     id: "d-win",
     accountId: "a1",
-    name: "Windows 电脑",
+    name: "Windows PC",
     platform: "win32",
     online: false,
     projects: [],
@@ -169,24 +169,24 @@ const HARNESS_RESPONSES: Record<string, unknown> = {
   },
   get_commands: {
     commands: [
-      { name: "code-review", description: "审查代码改动并列出问题", source: "skill" },
-      { name: "literature", description: "检索并整理学术文献", source: "skill", sourceInfo: { disableModelInvocation: true } },
-      { name: "web-fetch", description: "把网页正文抓成文本", source: "skill" },
-      { name: "review", description: "代码审查模板 · 带文件参数", source: "prompt" },
-      { name: "summarize", description: "把长文总结成要点", source: "prompt" },
+      { name: "code-review", description: "Review code changes and list issues", source: "skill" },
+      { name: "literature", description: "Search and organize academic papers", source: "skill", sourceInfo: { disableModelInvocation: true } },
+      { name: "web-fetch", description: "Fetch main webpage body as text", source: "skill" },
+      { name: "review", description: "Code review template · takes file arg", source: "prompt" },
+      { name: "summarize", description: "Summarize long text into key points", source: "prompt" },
     ],
   },
   get_active_tools: { tools: ["read", "bash", "edit", "write", "grep", "ls"] },
   get_all_tools: {
     tools: [
-      { name: "read", description: "读取文件" },
-      { name: "bash", description: "运行命令" },
-      { name: "edit", description: "编辑文件" },
-      { name: "write", description: "写入文件" },
-      { name: "grep", description: "搜索文件" },
-      { name: "ls", description: "文件列表" },
-      { name: "codemode", description: "脚本工具" },
-      { name: "tool_search", description: "工具搜索" },
+      { name: "read", description: "Read files" },
+      { name: "bash", description: "Run commands" },
+      { name: "edit", description: "Edit files" },
+      { name: "write", description: "Write files" },
+      { name: "grep", description: "Search files" },
+      { name: "ls", description: "List files" },
+      { name: "codemode", description: "Script tool" },
+      { name: "tool_search", description: "Search tools" },
     ],
   },
   get_state: {
@@ -204,7 +204,7 @@ const theme: SettingsTheme = settingsThemeOf(params.get("theme")) ?? "dark"
 const page = mobilePageIdOf(params.get("page"))
 const mobileNav: PiMobileNavMode = params.get("nav") === "drawer" ? "drawer" : "list"
 
-// 截图用：?range=weekly|cumulative&metric=tokens|messages|sessions 强制设置页偏好（只写开发浏览器的 localStorage）。
+// For screenshots: ?range=weekly|cumulative&metric=tokens|messages|sessions overrides settings prefs (writes dev browser localStorage only).
 const forcedRange = params.get("range")
 const forcedMetric = params.get("metric")
 if (forcedRange || forcedMetric) {
@@ -256,7 +256,7 @@ const p = {
     devices,
     selectedDeviceId: device.id,
     selectedDevice: device,
-    serverName: "上海中转",
+    serverName: "Shanghai Relay",
     serverProto: 4,
     serverCaps: ["usage.activity.v1"],
     model: "step-5-preview",
@@ -277,7 +277,7 @@ const p = {
 } as unknown as PiContainerProps
 
 const root = document.getElementById("root")
-if (!root) throw new Error("缺少 #root")
+if (!root) throw new Error("Missing #root")
 createRoot(root).render(
   <MobileSettingsPage p={p} theme={theme} initialPage={page} />,
 )

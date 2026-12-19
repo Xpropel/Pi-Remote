@@ -3,15 +3,15 @@ import type { Forced } from "@/components/kit/types"
 import { cn } from "@/lib/utils"
 
 export interface MenuSearchProps extends Omit<ComponentProps<"input">, "size"> {
-  /** 输入变化时拿到纯字符串 */
+  /** Receives the plain string value when input changes */
   onValueChange?: (value: string) => void
   forced?: Forced
 }
 
 /**
- * 菜单顶部的搜索行：内嵌柔边圆角胶囊输入，告别生硬的通栏黑细线。
- * 根节点就是 <input>，data-cw-id 直接落在输入框上，交互脚本可以 type 进去。
- * 在 Radix 菜单里：字符键不冒泡到菜单（避免 typeahead 抢焦点），↑↓ / Esc / Tab 照常交给菜单。
+ * Top search row inside a menu: inset soft-edged rounded pill input instead of a harsh full-width hairline.
+ * The root element is <input> itself so data-cw-id attaches directly for interaction scripts to type into.
+ * Inside a Radix menu: character keys stop propagation (preventing typeahead from stealing focus); ↑↓ / Esc / Tab pass through normally.
  */
 export function MenuSearch({ className, onValueChange, onChange, onKeyDown, forced, ...rest }: MenuSearchProps) {
   return (

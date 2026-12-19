@@ -1,13 +1,13 @@
 /**
- * P11 mock/gallery 工装（task-37 M1，**dev-only**）：统一侧栏 + 移动双模式的数据字典与场景。
+ * P11 mock/gallery fixtures (task-37 M1, **dev-only**): data dictionary and scenarios for unified sidebar + mobile dual mode.
  *
- * - 数据字典逐字取设计稿样本（桌面册/移动册）：设备 MacBook Pro / Windows 电脑、身份「上海中转」、
- *   工作区 Pi-Remote / LLM 论文 / 杂项、会话 6 条（运行/等待/出错/空闲/选中）+ 摘要/时间/仓库/路径；
- * - 确定性：固定 `DEV_NOW`，无 Math.random/Date.now/wall clock；relative time 由 fixture 直接给 `timeLabel`；
- * - 只给 `PiSidebarData`（桌面 UnifiedSidebar 与移动 MobileNavShell 共用同一份数据契约），
- *   浅 / 深两套用 `PI_SIDEBAR_GALLERY_PRESETS` 里的 cursor 预设（arch 冻结的 gallery 注入接口）；
- * - 纯函数 reducer（pin/archive/group/device/width/collapse/search）供预览交互与单测复用；
- * - 生产代码不 import 本目录（单测扫描约束）。
+ * - Samples taken from the design spec (desktop/mobile books): devices MacBook Pro / Windows PC, identity "Shanghai Relay",
+ *   workspaces Pi-Remote / LLM Papers / Misc, 6 sessions (running/waiting/error/idle/selected) + summary/time/repo/path;
+ * - Deterministic: fixed `DEV_NOW`, no Math.random/Date.now/wall clock; relative times supplied directly via `timeLabel`;
+ * - Outputs only `PiSidebarData` (shared contract for desktop UnifiedSidebar and mobile MobileNavShell),
+ *   with light/dark presets from `PI_SIDEBAR_GALLERY_PRESETS` (frozen gallery injection interface);
+ * - Pure reducers (pin/archive/group/device/width/collapse/search) reused by interactive preview and unit tests;
+ * - Production code never imports this directory (enforced by unit test scan).
  */
 import {
   SIDEBAR_WIDTH_COLLAPSED,
@@ -27,29 +27,29 @@ import {
 import { PI_SIDEBAR_GALLERY_PRESETS } from "../../sidebar/gallery.ts"
 import { sidebarSessionKeyOf } from "../../sidebar/model.ts"
 
-/** mock 基准时刻（2026-10-27 21:00 Asia/Shanghai；固定值，不读系统时钟） */
+/** Fixed mock timestamp (2026-10-27 21:00 Asia/Shanghai; never reads system clock) */
 export const P11_DEV_NOW = Date.UTC(2026, 9, 27, 13, 0, 0)
 export const P11_DEV_DEVICE_ID = "dev-mbp"
-export const P11_DEV_SERVER_NAME = "上海中转"
+export const P11_DEV_SERVER_NAME = "Shanghai Relay"
 export const P11_DEV_SERVER_URL = "relay.example.com"
 
-/** 设计稿逐字样本（README/单测共用，禁止随手机器人漂移） */
+/** Design spec samples (shared by README and unit tests; keep stable) */
 export const P11_DEV_SESSION_SPECS = [
-  { id: "relay-reconnect", title: "修复 relay 重连掉线", tone: "running", timeLabel: "刚刚", summary: "正在跑 e2e，已过 34 步", selected: true, groupId: "pi" },
-  { id: "usage-build", title: "设置页使用活动施工", tone: "waiting", timeLabel: "12m", summary: "等你确认部署方案", groupId: "pi" },
-  { id: "deploy-perm", title: "部署脚本权限问题", tone: "error", timeLabel: "2h", summary: "构建失败：权限不足", groupId: "pi" },
-  { id: "l194-compare", title: "L194 精读对比", tone: "running", timeLabel: "34m", summary: "正在精读第 3 节，已摘录 12 段", groupId: "papers" },
-  { id: "backlog-clean", title: "待获取清单整理", tone: "idle", timeLabel: "昨天", summary: "已整理 18 条，暂无新进展", groupId: "papers" },
-  { id: "server-inspect", title: "服务器巡检", tone: "error", timeLabel: "昨天", summary: "巡检脚本退出码 3", groupId: "misc" },
+  { id: "relay-reconnect", title: "Fix relay reconnect drop", tone: "running", timeLabel: "now", summary: "Running e2e, passed 34 steps", selected: true, groupId: "pi" },
+  { id: "usage-build", title: "Settings usage activity buildout", tone: "waiting", timeLabel: "12m", summary: "Waiting for deploy plan confirmation", groupId: "pi" },
+  { id: "deploy-perm", title: "Deploy script permission issue", tone: "error", timeLabel: "2h", summary: "Build failed: permission denied", groupId: "pi" },
+  { id: "l194-compare", title: "L194 close-read comparison", tone: "running", timeLabel: "34m", summary: "Reading section 3, excerpted 12 passages", groupId: "papers" },
+  { id: "backlog-clean", title: "Clean up reading backlog", tone: "idle", timeLabel: "Yesterday", summary: "Organized 18 items, no new updates", groupId: "papers" },
+  { id: "server-inspect", title: "Server inspection", tone: "error", timeLabel: "Yesterday", summary: "Inspection script exited with code 3", groupId: "misc" },
 ] as const
 
 const WORKSPACES: Record<string, { label: string; cwd: string; repo: string; deviceName: string }> = {
   pi: { label: "Pi-Remote", cwd: "~/CLI/Pi-Remote", repo: "your-org/Pi-Remote", deviceName: "MacBook Pro" },
-  papers: { label: "LLM 论文", cwd: "~/docs/llm-papers", repo: "your-org/llm-paper", deviceName: "MacBook Pro" },
-  misc: { label: "杂项", cwd: "~/ops", repo: "your-org/ops", deviceName: "MacBook Pro" },
+  papers: { label: "LLM Papers", cwd: "~/docs/llm-papers", repo: "your-org/llm-paper", deviceName: "MacBook Pro" },
+  misc: { label: "Misc", cwd: "~/ops", repo: "your-org/ops", deviceName: "MacBook Pro" },
 }
 
-const STATUS_LABEL: Record<string, string> = { running: "运行中", waiting: "等待中", error: "出错", idle: "空闲" }
+const STATUS_LABEL: Record<string, string> = { running: "Running", waiting: "Waiting", error: "Error", idle: "Idle" }
 
 function statusOf(tone: string, showChip?: boolean): PiSidebarStatus {
   const key = (["running", "waiting", "error", "idle"] as const).includes(tone as never) ? (tone as PiSidebarStatus["tone"]) : "idle"
@@ -77,14 +77,14 @@ function sessionOf(spec: { id: string; title: string; tone: string; timeLabel: s
   }
 }
 
-/** 设备：设计稿只列真实两台；`devices-3` 场景加一台离线 Linux（gallery-only，README 注明） */
+/** Devices: design spec lists 2 real devices; `devices-3` adds a gallery-only offline Linux box */
 export const P11_DEV_DEVICES: readonly PiSidebarDevice[] = [
   { id: P11_DEV_DEVICE_ID, name: "MacBook Pro", online: true, current: true },
-  { id: "dev-win", name: "Windows 电脑", online: true, current: false },
+  { id: "dev-win", name: "Windows PC", online: true, current: false },
 ]
 export const P11_DEV_DEVICES_THREE: readonly PiSidebarDevice[] = [
   ...P11_DEV_DEVICES,
-  { id: "dev-linux", name: "Linux 工作站", online: false, current: false, statusLabel: "离线" },
+  { id: "dev-linux", name: "Linux Workstation", online: false, current: false, statusLabel: "Offline" },
 ]
 
 function groupOf(id: string, sessions: PiSidebarSession[], collapsed = false, label?: string): PiSidebarGroup {
@@ -103,15 +103,15 @@ function baseGroups(collapsedDefault = true): PiSidebarGroup[] {
 
 function manySessions(count: number): PiSidebarSession[] {
   const tones = ["running", "waiting", "error", "idle"] as const
-  const times = ["刚刚", "3m", "12m", "26m", "48m", "1h", "2h", "3h", "5h", "昨天", "2d", "3d"]
+  const times = ["now", "3m", "12m", "26m", "48m", "1h", "2h", "3h", "5h", "Yesterday", "2d", "3d"]
   return Array.from({ length: count }, (_, index) => {
     const n = String(index + 1).padStart(2, "0")
     return sessionOf({
       id: `many-${n}`,
-      title: `长列表会话 ${n}：${["统一侧栏接入", "移动端抽屉手势", "六套 token 对图", "会话摘要生成"][index % 4]}`,
+      title: `Long list session ${n}: ${["Unified sidebar wiring", "Mobile drawer gestures", "Six-theme token diff", "Session summary generation"][index % 4]}`,
       tone: tones[index % tones.length],
       timeLabel: times[index % times.length],
-      summary: `第 ${index + 1} 条状态事件摘要`,
+      summary: `Status event summary #${index + 1}`,
       groupId: ["pi", "papers", "misc"][index % 3],
       selected: index === 0,
     })
@@ -123,51 +123,51 @@ function pinnedGroups(base: PiSidebarGroup[]): PiSidebarGroup[] {
   const pinnedSessions = all.slice(0, 2).map((session) => ({ ...session, pinned: true }))
   const pinnedKeys = new Set(pinnedSessions.map((session) => session.key))
   const rest = base.map((group) => ({ ...group, sessions: group.sessions.filter((session) => !pinnedKeys.has(session.key)), count: group.sessions.filter((session) => !pinnedKeys.has(session.key)).length }))
-  const pinned: PiSidebarGroup = { id: "pinned", kind: "pinned", label: "置顶", collapsed: false, sessions: pinnedSessions, count: pinnedSessions.length }
+  const pinned: PiSidebarGroup = { id: "pinned", kind: "pinned", label: "Pinned", collapsed: false, sessions: pinnedSessions, count: pinnedSessions.length }
   return [pinned, ...rest]
 }
 
 function longTitleGroups(): PiSidebarGroup[] {
-  const longWorkspace = "一个非常长的项目工作区名称用于省略号与悬停气泡测试（Pi-Remote monorepo）"
+  const longWorkspace = "A very long project workspace name for testing ellipsis and hover tooltip truncation (Pi-Remote monorepo)"
   const longSessions = [
-    sessionOf({ id: "long-1", title: "统一侧边栏六套皮肤像素级对图与移动端双模式手势阈值回归（超长标题截断测试）", tone: "running", timeLabel: "刚刚", summary: "正在对图：六套深色 + 浅色", groupId: "pi", selected: true }),
-    sessionOf({ id: "long-2", title: "修复 relay 重连掉线：断线重连后 room 状态不同步与消息补发顺序（超长标题省略号）", tone: "waiting", timeLabel: "12m", summary: "等你确认重连补发策略", groupId: "pi" }),
+    sessionOf({ id: "long-1", title: "Pixel-diffing six unified sidebar themes and mobile dual-mode gesture threshold regression (long title truncation test)", tone: "running", timeLabel: "now", summary: "Diffing: six dark + light themes", groupId: "pi", selected: true }),
+    sessionOf({ id: "long-2", title: "Fix relay reconnect drop: unsynced room state and message replay ordering after reconnect (long title ellipsis)", tone: "waiting", timeLabel: "12m", summary: "Waiting for reconnect replay confirmation", groupId: "pi" }),
   ]
   return [{ id: "pi-long", kind: "workspace", label: longWorkspace, cwd: "~/CLI/Pi-Remote", collapsed: false, sessions: longSessions, count: longSessions.length }]
 }
 
-/** 桌面场景（P11-SIDE-01..14 / 验证 D1–D8 覆盖） */
+/** Desktop scenarios (P11-SIDE-01..14 / covers verification D1–D8) */
 export const P11_DESKTOP_SCENARIOS = [
-  { id: "base", label: "设计稿基准（默认全折叠）", desc: "两台在线设备、三工作区；组头无会话数量" },
-  { id: "base-expanded", label: "展开态基准", desc: "同 base 但三组展开（六会话五状态，选中+悬停证据）" },
-  { id: "states-all", label: "状态全览", desc: "同一工作区展示运行/等待/出错/空闲/选中" },
-  { id: "devices-3", label: "三设备 + 菜单", desc: "增加 gallery-only 离线 Linux；设备菜单展开" },
-  { id: "long-titles", label: "长标题", desc: "超长工作区/会话标题，验证省略号与气泡截断" },
-  { id: "widths", label: "调宽 220/272/360 + 折叠 56", desc: "右锚定不变量" },
-  { id: "pin-archive", label: "置顶分区", desc: "两条置顶进入「置顶」分区" },
-  { id: "empty", label: "空态", desc: "无会话（诚实空列表）" },
-  { id: "busy-many", label: "长列表", desc: "24 条会话跨三组" },
-  { id: "menu", label: "设备菜单展开", desc: "设备选择器展开态" },
-  { id: "search", label: "搜索浮层", desc: "⌘K 搜索，带结果" },
-  { id: "hover", label: "悬停气泡", desc: "第 2 行悬停：图钉/归档 + 230 气泡" },
-  { id: "folders", label: "文件夹两态（默认折叠 + 展开）", desc: "一组展开（打开造型）+ 一组收起（闭合造型）" },
-  { id: "identity-long", label: "长身份名", desc: "超长中转服务器名截断" },
+  { id: "base", label: "Design baseline (collapsed)", desc: "Two online devices, three workspaces; no count in group headers" },
+  { id: "base-expanded", label: "Expanded baseline", desc: "Same as base with all three groups expanded (6 sessions, 5 states, selected + hover)" },
+  { id: "states-all", label: "All states", desc: "One workspace showing running/waiting/error/idle/selected" },
+  { id: "devices-3", label: "3 devices + menu", desc: "Adds gallery-only offline Linux; device menu open" },
+  { id: "long-titles", label: "Long titles", desc: "Overflowing workspace/session titles for ellipsis and tooltip checks" },
+  { id: "widths", label: "Widths 220/272/360 + collapsed 56", desc: "Right-anchor invariant" },
+  { id: "pin-archive", label: "Pinned section", desc: "Two pinned sessions moved into the Pinned section" },
+  { id: "empty", label: "Empty state", desc: "No sessions (honest empty list)" },
+  { id: "busy-many", label: "Long list", desc: "24 sessions across three groups" },
+  { id: "menu", label: "Device menu open", desc: "Device switcher expanded" },
+  { id: "search", label: "Search popover", desc: "⌘K search with results" },
+  { id: "hover", label: "Hover tooltip", desc: "Row 2 hovered: pin/archive actions + 230px tooltip" },
+  { id: "folders", label: "Folder states (collapsed + expanded)", desc: "One open folder + one closed folder" },
+  { id: "identity-long", label: "Long identity name", desc: "Very long relay server name truncated" },
 ] as const
 export type P11DesktopScenarioId = (typeof P11_DESKTOP_SCENARIOS)[number]["id"]
 
-/** 移动场景（P11-MOB-01..12） */
+/** Mobile scenarios (P11-MOB-01..12) */
 export const P11_MOBILE_SCENARIOS = [
-  { id: "drawer-base", label: "抽屉式：会话页 + 抽屉打开", desc: "设备/新会话/朴素行/工作区/会话/身份行" },
-  { id: "drawer-long", label: "抽屉式：长列表", desc: "12+ 会话滚动" },
-  { id: "list-base", label: "列表式首页", desc: "顶栏/设备条/新会话/组头/两行会话行" },
-  { id: "list-long", label: "列表式：长列表", desc: "多组折叠 + 长标题摘要" },
-  { id: "list-folded", label: "列表式：默认全折叠", desc: "组头无会话数量（第一次展开见 e2e）" },
-  { id: "drawer-folded", label: "抽屉式：默认全折叠", desc: "组头无会话数量（第一次展开见 e2e）" },
-  { id: "list-swipe", label: "列表式：左滑 148", desc: "置顶/归档双钮" },
-  { id: "settings-nav", label: "设置项「移动端交互 UI」", desc: "两卡 + 默认列表式" },
-  { id: "search", label: "移动全屏搜索", desc: "列表式顶栏搜索" },
-  { id: "empty", label: "移动空态", desc: "无会话" },
-  { id: "longpress", label: "长按预览卡", desc: "两模式共用" },
+  { id: "drawer-base", label: "Drawer: session page + open drawer", desc: "Device/new/plain rows/workspaces/sessions/identity row" },
+  { id: "drawer-long", label: "Drawer: long list", desc: "12+ scrollable sessions" },
+  { id: "list-base", label: "List home", desc: "Top bar/device bar/new/group headers/2-line session rows" },
+  { id: "list-long", label: "List: long list", desc: "Multiple collapsible groups + long titles & summaries" },
+  { id: "list-folded", label: "List: collapsed by default", desc: "No count in group headers (first expand in e2e)" },
+  { id: "drawer-folded", label: "Drawer: collapsed by default", desc: "No count in group headers (first expand in e2e)" },
+  { id: "list-swipe", label: "List: swipe left 148", desc: "Pin / Archive action buttons" },
+  { id: "settings-nav", label: "Setting \"Mobile navigation UI\"", desc: "Two cards + default list mode" },
+  { id: "search", label: "Mobile full-screen search", desc: "List-mode top bar search" },
+  { id: "empty", label: "Mobile empty state", desc: "No sessions" },
+  { id: "longpress", label: "Long-press preview card", desc: "Shared by both modes" },
 ] as const
 export type P11MobileScenarioId = (typeof P11_MOBILE_SCENARIOS)[number]["id"]
 
@@ -194,7 +194,7 @@ function clampWidth(width: number): number {
   return Math.min(SIDEBAR_WIDTH_MAX, Math.max(SIDEBAR_WIDTH_MIN, Math.round(width)))
 }
 
-/** URL/hash 参数 → 预览参数（非法值回退默认；供 devPreview 与测试共用） */
+/** URL/hash params -> preview params (invalid values fall back to defaults; shared by devPreview and tests) */
 export function p11PreviewParamsOf(params: URLSearchParams): P11PreviewParams {
   const style: PiSidebarStyle = "cursor"
   const theme = params.get("theme") === "light" ? "light" : "dark"
@@ -227,7 +227,7 @@ function searchResultsOf(groups: readonly PiSidebarGroup[]): PiSidebarSearchResu
   return groups.flatMap((group) => group.sessions.slice(0, 2).map((session) => ({ kind: "session" as const, id: session.key, label: session.title, detail: group.label })))
 }
 
-/** 桌面数据（单一事实：PiSidebarData） */
+/** Desktop data (single source of truth: PiSidebarData) */
 export function p11SidebarDataOf(params: P11PreviewParams, overrides: { style?: PiSidebarStyle; theme?: PiSidebarTheme } = {}): PiSidebarData {
   const style = overrides.style ?? params.style
   const theme = overrides.theme ?? params.theme
@@ -275,7 +275,7 @@ export function p11SidebarDataOf(params: P11PreviewParams, overrides: { style?: 
       groups = [groupOf("pi", baseGroups(false)[0].sessions), groupOf("papers", baseGroups(false)[1].sessions, true)]
       break
     case "identity-long":
-      serverName = `${P11_DEV_SERVER_NAME} · ${P11_DEV_SERVER_URL}（华东一区主节点）`
+      serverName = `${P11_DEV_SERVER_NAME} · ${P11_DEV_SERVER_URL} (East China Primary Node)`
       break
     default:
       break
@@ -295,12 +295,12 @@ export function p11SidebarDataOf(params: P11PreviewParams, overrides: { style?: 
     collapsed: params.collapsed,
     search: { open: searchOpen, query: searchOpen ? "relay" : "", results: searchOpen ? searchResultsOf(groups) : undefined },
     now: P11_DEV_NOW,
-    newSessionLabel: "新会话",
+    newSessionLabel: "New session",
     localPages: allSessions.length ? undefined : undefined,
   }
 }
 
-/** 移动数据（同一 PiSidebarData；移动壳用 data.summary 出第二行） */
+/** Mobile data (same PiSidebarData; mobile shell renders data.summary on line 2) */
 export function p11MobileDataOf(params: P11PreviewParams): PiSidebarData {
   const scenario = params.scenario
   const desktopParams: P11PreviewParams = { ...params, scenario: ["list-base", "list-swipe", "settings-nav", "search", "longpress", "list-folded", "drawer-folded"].includes(scenario) ? "base-expanded" : scenario }
@@ -311,8 +311,8 @@ export function p11MobileDataOf(params: P11PreviewParams): PiSidebarData {
   if (scenario === "list-long") {
     const longify = (session: PiSidebarSession, index: number): PiSidebarSession => ({
       ...session,
-      title: `第 ${index + 1} 组超长会话标题：统一侧边栏六套皮肤与移动端双模式手势阈值回归（长标题省略号测试）`,
-      summary: `长摘要 ${index + 1}：正在对图六套深浅并校验抽屉宽度公式、左滑阈值与长按卡定位（第二行单行截断验证）`,
+      title: `Group ${index + 1} extra-long session title: six unified sidebar themes and mobile dual-mode gesture regression (ellipsis test)`,
+      summary: `Long summary ${index + 1}: verifying six light/dark themes, drawer width formula, swipe threshold, and long-press card placement (single-line clamp)`,
     })
     return {
       ...data,
@@ -329,7 +329,7 @@ export function p11MobileDataOf(params: P11PreviewParams): PiSidebarData {
 }
 
 /* ------------------------------------------------------------------------------------------------
- * 纯 reducer（预览交互 + 单测；全部返回新 PiSidebarData，不改入参）
+ * Pure reducers (preview interaction + unit tests; always return a new PiSidebarData without mutating input)
  * ---------------------------------------------------------------------------------------------- */
 
 function cloneGroups(groups: readonly PiSidebarGroup[]): PiSidebarGroup[] {
@@ -356,7 +356,7 @@ export function p11TogglePin(data: PiSidebarData, sessionKey: string): PiSidebar
       break
     }
     if (index >= 0 && group.kind === "pinned") {
-      // 取消置顶：回原组
+      // Unpin: return to original group
       const session = group.sessions[index]
       group.sessions.splice(index, 1)
       group.count = group.sessions.length
@@ -375,7 +375,7 @@ export function p11TogglePin(data: PiSidebarData, sessionKey: string): PiSidebar
     pinned.sessions.unshift(pinnedSession)
     pinned.count = pinned.sessions.length
   } else {
-    groups.unshift({ id: "pinned", kind: "pinned", label: "置顶", collapsed: false, sessions: [pinnedSession], count: 1 })
+    groups.unshift({ id: "pinned", kind: "pinned", label: "Pinned", collapsed: false, sessions: [pinnedSession], count: 1 })
   }
   return { ...data, groups }
 }
@@ -428,7 +428,7 @@ export function p11SetSearchQuery(data: PiSidebarData, query: string): PiSidebar
   return { ...data, search: { ...data.search, query, results: results.length ? results : undefined } }
 }
 
-/** 预览用 actions（绑定到 React setState；生产宿主自行实现） */
+/** Preview actions (bound to React setState; production host supplies its own) */
 export function p11DevActions(setData: (updater: (data: PiSidebarData) => PiSidebarData) => void, hooks: { onNewSession?: () => void; onSettings?: () => void } = {}): PiSidebarActions {
   return {
     selectSession: (key) => setData((data) => p11SelectSession(data, key)),
@@ -453,5 +453,5 @@ export function p11DevActions(setData: (updater: (data: PiSidebarData) => PiSide
   }
 }
 
-/** 侧栏预设（arch gallery 注入接口；预览只用 cursor 的浅 / 深两套） */
+/** Sidebar presets (arch gallery injection interface; preview uses cursor light / dark only) */
 export { PI_SIDEBAR_GALLERY_PRESETS }

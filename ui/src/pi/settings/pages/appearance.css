@@ -1,8 +1,8 @@
 /**
- * 设置 › 外观 · 页面级样式。
+ * Settings > Appearance · page-level styles.
  *
- * 只消费 tokens.css 的 --st-*；五个强调色色样（--ap-accent-*）是设计册固定的身份色，
- * 只属于色样本身，不被其他地方引用。行 / 卡 / 分段 / 色点都走 settings.css 的共享样式。
+ * Consumes only --st-* from tokens.css; the five accent swatches (--ap-accent-*) are fixed identity colors
+ * used strictly for the swatch dots. Rows / cards / segmented controls / dots reuse shared settings.css styles.
  */
 
 .settings-appearance {
@@ -13,7 +13,7 @@
   --ap-accent-graphite: #6e6e76;
 }
 
-/* ---------------- 字号预览（写在「字号」行的说明位） ---------------- */
+/* ---------------- Font size preview (in description slot of Font size row) ---------------- */
 
 .settings-appearance-preview {
   display: flex;
@@ -48,8 +48,8 @@
 }
 
 /*
- * 界面密度作用于全部设置页（不止本页）：PiSettingsHost 把偏好镜像到 <html data-pi-density>，
- * 紧凑（默认）不写属性 = settings.css 的基础行高 46；说明行 / 小标题 / 堆叠行不跟档位。
+ * Density applies across all settings pages: PiSettingsHost mirrors the pref onto <html data-pi-density>.
+ * Compact (default) omits the attribute = 46px base height from settings.css; note / subhead / stack rows ignore density.
  */
 :root[data-pi-density="standard"] [data-pi-settings] .settings-row:not(.settings-row--stack, .settings-row--note, .settings-row--subhead) {
   min-height: 50px;

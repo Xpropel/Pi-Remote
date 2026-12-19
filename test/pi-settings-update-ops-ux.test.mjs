@@ -1,4 +1,4 @@
-// Pi-Remote 设置页 · Pi 升级与系统操作体验闭环测试（纯 Node：直载 .ts 纯逻辑 + 页面接线静态守卫）。
+// Pi-Remote Settings · Pi update and system operations UX loop tests (pure Node: direct .ts logic + static page wiring guards).
 import test from "node:test"
 import assert from "node:assert/strict"
 import fs from "node:fs"
@@ -39,15 +39,15 @@ function npmUpdate(over = {}) {
   }
 }
 
-test("aboutData：GITHUB_RELEASES_API 指向真实仓库 Xpropel/Pi-Remote", () => {
+test("aboutData: GITHUB_RELEASES_API points to Xpropel/Pi-Remote", () => {
   assert.equal(
     aboutData.GITHUB_RELEASES_API,
     "https://api.github.com/repos/Xpropel/Pi-Remote/releases?per_page=10",
   )
 })
 
-test("settingsPiUpdateRowOf：覆盖不可用 / 检查中 / 已是最新 / 有新版本(含忙碌警告) / 非 npm / 失败 / 运行中 / 其他操作互斥", () => {
-  // 1. 离线或不支持 device.ops
+test("settingsPiUpdateRowOf: covers unavailable / checking / up to date / update available (with busy warning) / non-npm / failed / running / other op locked", () => {
+  // 1. Offline or device.ops unsupported
   const offline = updateLogic.settingsPiUpdateRowOf({
     target: readyTarget({ canRestart: false, reason: opsLogic.SYSTEM_OPS_OFFLINE_TEXT }),
     checking: false,
@@ -59,10 +59,10 @@ test("settingsPiUpdateRowOf：覆盖不可用 / 检查中 / 已是最新 / 有�
   })
   assert.equal(offline.disabled, true)
   assert.equal(offline.actionKind, "none")
-  assert.equal(offline.actionLabel, "不可用")
+  assert.equal(offline.actionLabel, "Unavailable")
   assert.equal(offline.description, opsLogic.SYSTEM_OPS_OFFLINE_TEXT)
 
-  // 2. 正在检查更新（尚无结果）
+  // 2. Checking for updates (no result yet)
   const checking = updateLogic.settingsPiUpdateRowOf({
     target: readyTarget(),
     checking: true,
@@ -73,10 +73,10 @@ test("settingsPiUpdateRowOf：覆盖不可用 / 检查中 / 已是最新 / 有�
     now: NOW,
   })
   assert.equal(checking.disabled, true)
-  assert.equal(checking.actionLabel, "检查中…")
-  assert.match(checking.description, /npm 注册表/)
+  assert.equal(checking.actionLabel, "Checking…")
+  assert.match(checking.description, /npm registry/)
 
-  // 3. 已是最新版本
+  // 3. Already up to date
   const latest = updateLogic.settingsPiUpdateRowOf({
     target: readyTarget(),
     checking: false,
@@ -89,10 +89,10 @@ test("settingsPiUpdateRowOf：覆盖不可用 / 检查中 / 已是最新 / 有�
   assert.equal(latest.disabled, false)
   assert.equal(latest.canUpdate, false)
   assert.equal(latest.actionKind, "recheck")
-  assert.equal(latest.actionLabel, "重新检查")
-  assert.match(latest.description, /当前 Pi 1\.5\.2 已是最新版本/)
+  assert.equal(latest.actionLabel, "Check again")
+  assert.match(latest.description, /Current Pi 1\.5\.2 is already up to date/)
 
-  // 4. 更新完成后的 latest 显示完成前缀
+  // 4. After update succeeds, latest shows completed prefix
   const succeeded = updateLogic.settingsPiUpdateRowOf({
     target: readyTarget(),
     checking: false,
@@ -110,9 +110,9 @@ test("settingsPiUpdateRowOf：覆盖不可用 / 检查中 / 已是最新 / 有�
     otherRunning: false,
     now: NOW,
   })
-  assert.match(succeeded.description, /^已更新到最新版本 · 当前 Pi 1\.6\.0/)
+  assert.match(succeeded.description, /^Updated to the latest version · Current Pi 1\.6\.0/)
 
-  // 5. 发现新版本 + 忙碌提示
+  // 5. New version found + busy warning
   const availBusy = updateLogic.settingsPiUpdateRowOf({
     target: readyTarget({ busy: { generating: true, pendingDialog: false } }),
     checking: false,
@@ -125,12 +125,12 @@ test("settingsPiUpdateRowOf：覆盖不可用 / 检查中 / 已是最新 / 有�
   assert.equal(availBusy.disabled, false)
   assert.equal(availBusy.canUpdate, true)
   assert.equal(availBusy.actionKind, "update")
-  assert.equal(availBusy.actionLabel, "更新到 1.6.0")
-  assert.equal(availBusy.badgeText, "新版 1.6.0")
-  assert.match(availBusy.description, /正在生成回复/)
-  assert.match(availBusy.description, /发现新版本 1\.6\.0/)
+  assert.equal(availBusy.actionLabel, "Update to 1.6.0")
+  assert.equal(availBusy.badgeText, "New version 1.6.0")
+  assert.match(availBusy.description, /generating a reply/)
+  assert.match(availBusy.description, /New version 1\.6\.0 found/)
 
-  // 6. 非 npm 全局安装（other / unknown）
+  // 6. Non-npm global install (other / unknown)
   const otherInstall = updateLogic.settingsPiUpdateRowOf({
     target: readyTarget(),
     checking: false,
@@ -142,7 +142,7 @@ test("settingsPiUpdateRowOf：覆盖不可用 / 检查中 / 已是最新 / 有�
   })
   assert.equal(otherInstall.canUpdate, false)
   assert.equal(otherInstall.actionKind, "recheck")
-  assert.match(otherInstall.description, /非 npm 全局安装/)
+  assert.match(otherInstall.description, /Not an npm global installation/)
 
   const unknownInstall = updateLogic.settingsPiUpdateRowOf({
     target: readyTarget(),
@@ -153,9 +153,9 @@ test("settingsPiUpdateRowOf：覆盖不可用 / 检查中 / 已是最新 / 有�
     otherRunning: false,
     now: NOW,
   })
-  assert.match(unknownInstall.description, /未能识别 Pi 安装方式/)
+  assert.match(unknownInstall.description, /Could not identify Pi installation method/)
 
-  // 7. 注册表检查失败
+  // 7. Registry check failed
   const checkErr = updateLogic.settingsPiUpdateRowOf({
     target: readyTarget(),
     checking: false,
@@ -167,9 +167,9 @@ test("settingsPiUpdateRowOf：覆盖不可用 / 检查中 / 已是最新 / 有�
   })
   assert.equal(checkErr.canUpdate, false)
   assert.equal(checkErr.actionKind, "recheck")
-  assert.match(checkErr.description, /检查更新失败：ETIMEDOUT/)
+  assert.match(checkErr.description, /Update check failed: ETIMEDOUT/)
 
-  // 8. 正在安装中
+  // 8. Installing
   const running = updateLogic.settingsPiUpdateRowOf({
     target: readyTarget(),
     checking: false,
@@ -188,11 +188,11 @@ test("settingsPiUpdateRowOf：覆盖不可用 / 检查中 / 已是最新 / 有�
     now: NOW,
   })
   assert.equal(running.disabled, true)
-  assert.equal(running.actionLabel, "更新中…")
-  assert.match(running.description, /正在安装 1\.6\.0/)
-  assert.match(running.description, /已用时 24 秒/)
+  assert.equal(running.actionLabel, "Updating…")
+  assert.match(running.description, /Installing 1\.6\.0/)
+  assert.match(running.description, /Elapsed 24 sec/)
 
-  // 9. 上次更新失败（有新版本可直达重试更新）
+  // 9. Previous update failed (can retry directly when newer version exists)
   const failed = updateLogic.settingsPiUpdateRowOf({
     target: readyTarget(),
     checking: false,
@@ -212,10 +212,10 @@ test("settingsPiUpdateRowOf：覆盖不可用 / 检查中 / 已是最新 / 有�
   })
   assert.equal(failed.disabled, false)
   assert.equal(failed.actionKind, "update")
-  assert.equal(failed.actionLabel, "重试更新到 1.6.0")
-  assert.match(failed.description, /上次更新失败：EACCES/)
+  assert.equal(failed.actionLabel, "Retry update to 1.6.0")
+  assert.match(failed.description, /Last update failed: EACCES/)
 
-  // 10. 同设备有其他操作正在进行
+  // 10. Another operation is running on the same device
   const locked = updateLogic.settingsPiUpdateRowOf({
     target: readyTarget(),
     checking: false,
@@ -226,16 +226,16 @@ test("settingsPiUpdateRowOf：覆盖不可用 / 检查中 / 已是最新 / 有�
     now: NOW,
   })
   assert.equal(locked.disabled, true)
-  assert.equal(locked.actionLabel, "请稍候")
+  assert.equal(locked.actionLabel, "Please wait")
 })
 
-test("compactSystemOpLabelOf 与 compactSystemOpsSummaryOf：单行紧凑标签与去重摘要", () => {
+test("compactSystemOpLabelOf and compactSystemOpsSummaryOf: single-line compact labels and deduplicated summary", () => {
   const mkRow = (over) => ({
     kind: "update_pi",
-    title: "更新 Pi",
+    title: "Update Pi",
     subtitle: "",
     description: "",
-    buttonLabel: "检查更新",
+    buttonLabel: "Check for updates",
     buttonAction: "run",
     buttonEnabled: true,
     buttonPrimary: false,
@@ -247,46 +247,46 @@ test("compactSystemOpLabelOf 与 compactSystemOpsSummaryOf：单行紧凑标签�
   })
 
   assert.equal(
-    opsLogic.compactSystemOpLabelOf(mkRow({ kind: "update_pi", buttonPrimary: true, buttonLabel: "更新到 1.6.0" })),
-    "更新 Pi (1.6.0)",
+    opsLogic.compactSystemOpLabelOf(mkRow({ kind: "update_pi", buttonPrimary: true, buttonLabel: "Update to 1.6.0" })),
+    "Update Pi (1.6.0)",
   )
   assert.equal(
     opsLogic.compactSystemOpLabelOf(mkRow({ kind: "update_pi", buttonAction: "recheck" })),
-    "检查 Pi 更新",
+    "Check for Pi updates",
   )
   assert.equal(
-    opsLogic.compactSystemOpLabelOf(mkRow({ kind: "update_pi", buttonLabel: "已是最新" })),
-    "Pi 已是最新",
+    opsLogic.compactSystemOpLabelOf(mkRow({ kind: "update_pi", buttonLabel: "Up to date" })),
+    "Pi is up to date",
   )
   assert.equal(
-    opsLogic.compactSystemOpLabelOf(mkRow({ kind: "harness_restart", phaseText: "重启中" })),
-    "重启 Pi 中…",
+    opsLogic.compactSystemOpLabelOf(mkRow({ kind: "harness_restart", phaseText: "Restarting" })),
+    "Restarting Pi…",
   )
   assert.equal(
     opsLogic.compactSystemOpLabelOf(mkRow({ kind: "update_components", buttonAction: "retry" })),
-    "重试更新设备端组件",
+    "Retry Update device components",
   )
 
   const summary = opsLogic.compactSystemOpsSummaryOf(
     [
-      mkRow({ kind: "update_pi", buttonEnabled: true, warningText: "当前会话忙；" }),
-      mkRow({ kind: "harness_restart", buttonEnabled: false, description: "未绑定会话，仅可更新 Pi" }),
-      mkRow({ kind: "restart_host", buttonEnabled: false, description: "设备端不是常驻方式启动" }),
-      mkRow({ kind: "update_components", buttonEnabled: false, description: "设备端不是常驻方式启动" }),
+      mkRow({ kind: "update_pi", buttonEnabled: true, warningText: "Current session busy;" }),
+      mkRow({ kind: "harness_restart", buttonEnabled: false, description: "No session bound; only Pi update is available" }),
+      mkRow({ kind: "restart_host", buttonEnabled: false, description: "The device is not running in persistent mode" }),
+      mkRow({ kind: "update_components", buttonEnabled: false, description: "The device is not running in persistent mode" }),
     ],
-    { kind: "harness_restart", ok: true, title: "Pi 已重启", text: "版本号未变化", finishedAt: NOW },
+    { kind: "harness_restart", ok: true, title: "Pi restarted", text: "Version unchanged", finishedAt: NOW },
   )
   assert.equal(summary.runningRow, null)
   assert.equal(summary.failedRow, null)
-  assert.equal(summary.okText, "Pi 已重启 · 版本号未变化")
-  assert.equal(summary.warnText, "当前会话忙")
+  assert.equal(summary.okText, "Pi restarted · Version unchanged")
+  assert.equal(summary.warnText, "Current session busy")
   assert.equal(
     summary.mutedText,
-    "未绑定会话，仅可更新 Pi · 非守护模式启动，暂不支持远程重启或更新设备端组件",
+    "No session bound; only Pi update is available · Not running in daemon mode; remote restart or device agent component updates are not supported yet",
   )
 })
 
-test("设置页升级 Pi 与系统操作接线守卫（含紧凑横向操作条）", () => {
+test("settings Pi update and system ops wiring guards (including compact horizontal action bar)", () => {
   const sysOpsSrc = read("ui/src/pi/settings/pages/useSystemOps.ts")
   assert.match(sysOpsSrc, /notifySettingsPiRestarted/)
   assert.match(sysOpsSrc, /nextStatus\.kind === "harness_restart" \|\| nextStatus\.kind === "update_pi"/)
@@ -308,29 +308,29 @@ test("设置页升级 Pi 与系统操作接线守卫（含紧凑横向操作条�
   assert.match(generalSrc, /SettingsActionBar/)
   assert.match(mobileGeneralSrc, /MobileActionBar/)
   for (const src of [generalSrc, mobileGeneralSrc]) {
-    assert.match(src, /title="更新 Pi"/)
-    assert.match(src, /title="重启 Pi"/)
-    assert.match(src, /title="设备端更新与系统操作"/)
+    assert.match(src, /title=\{t\("Update Pi"\)\}/)
+    assert.match(src, /title=\{t\("Restart Pi"\)\}/)
+    assert.match(src, /title=\{t\("Device updates and system operations"\)\}/)
     assert.match(src, /SettingsPiUpdateDialog/)
   }
 
   const aboutSrc = read("ui/src/pi/settings/pages/AboutPage.tsx")
   const mobileAboutSrc = read("ui/src/pi/settings/mobile/pages/AboutPage.tsx")
   assert.match(aboutSrc, /resolveSettingsPiRestartDevice/)
-  assert.match(aboutSrc, /设备运行与升级/)
+  assert.match(aboutSrc, /Device operation and updates/)
   assert.match(aboutSrc, /settings-about-row--bar/)
   assert.match(aboutSrc, /settings-about-actions/)
-  assert.match(aboutSrc, /更新 Pi/)
-  assert.match(aboutSrc, /重启 Pi/)
-  assert.match(aboutSrc, /系统操作/)
+  assert.match(aboutSrc, /Update Pi/)
+  assert.match(aboutSrc, /Restart Pi/)
+  assert.match(aboutSrc, /System operations/)
   assert.match(aboutSrc, /SettingsPiUpdateDialog/)
 
   assert.match(mobileAboutSrc, /resolveSettingsPiRestartDevice/)
-  assert.match(mobileAboutSrc, /设备运行与升级/)
+  assert.match(mobileAboutSrc, /Device operation and updates/)
   assert.match(mobileAboutSrc, /MobileActionBar/)
-  assert.match(mobileAboutSrc, /title="更新 Pi"/)
-  assert.match(mobileAboutSrc, /title="重启 Pi"/)
-  assert.match(mobileAboutSrc, /title="设备端更新与系统操作"/)
+  assert.match(mobileAboutSrc, /title=\{t\("Update Pi"\)\}/)
+  assert.match(mobileAboutSrc, /title=\{t\("Restart Pi"\)\}/)
+  assert.match(mobileAboutSrc, /title=\{t\("Device updates and system operations"\)\}/)
   assert.match(mobileAboutSrc, /SettingsPiUpdateDialog/)
 
   const modelSrc = read("ui/src/pi/settings/pages/ModelPage.tsx")
@@ -349,10 +349,10 @@ test("设置页升级 Pi 与系统操作接线守卫（含紧凑横向操作条�
 
   const devicesSrc = read("ui/src/pi/settings/pages/DevicesPage.tsx")
   assert.match(devicesSrc, /initialAutoExpandedRef/)
-  assert.match(devicesSrc, />\s*系统操作\s*</)
+  assert.match(devicesSrc, />\{t\("System operations"\)\}</)
 
   const mobileDevicesSrc = read("ui/src/pi/settings/mobile/pages/DevicesPage.tsx")
-  assert.doesNotMatch(mobileDevicesSrc, /系统操作 · 更新与重启 Pi/)
+  assert.doesNotMatch(mobileDevicesSrc, /System operations · Update and restart Pi/)
 
   const settingsPageSrc = read("ui/src/pi/settings/SettingsPage.tsx")
   assert.match(settingsPageSrc, /data-settings-rail-update-btn/)

@@ -2,17 +2,17 @@ import type { ComponentPropsWithoutRef, CSSProperties, ReactNode } from "react"
 import { STREAM_INSET, STREAM_LINE_GAP, STREAM_TEXT } from "@/components/kit/stream/styles"
 import { cn } from "@/lib/utils"
 
-/** 两个已见角色（#6 hunt-og-render）：Explorer 浅长春花蓝、Designer 浅丁香紫 */
+/** Two observed roles (#6 hunt-og-render): Explorer light periwinkle, Designer light lilac */
 export type SubagentTone = "explorer" | "designer"
 
 export interface SubagentRowProps extends Omit<ComponentPropsWithoutRef<"div">, "role" | "color"> {
-  /** 角色名原文："Explorer"、"Designer" */
+  /** Raw role name: "Explorer", "Designer" */
   role: ReactNode
-  /** 任务描述原文（灰字），例如 "Map turn event types and rendering order" */
+  /** Raw task description (muted text), e.g. "Map turn event types and rendering order" */
   description: ReactNode
-  /** 角色色：explorer = --cw-role-explorer，designer = --cw-role-designer（tokens，均为估计值） */
+  /** Role color: explorer = --cw-role-explorer, designer = --cw-role-designer (estimated tokens) */
   tone?: SubagentTone
-  /** 自定义角色色（任意 CSS 颜色 / var()）；给了就覆盖 tone */
+  /** Custom role color (any CSS color / var()); overrides tone */
   color?: string
 }
 
@@ -22,9 +22,9 @@ const TONE: Record<SubagentTone, string> = {
 }
 
 /**
- * 流内 subagent 署名行（specs/ch2 §1.3 #7 #8，§5.1）：彩色角色名 + 空格 + 灰色任务描述。
- * 无图标、无框、单行截断；字号行高同正文（14/21），与 ToolLine 同属"轻"一档，左右内缩跟随对话列。
- * 静态行：帧里没有展开 / 点击结果（不做交互，见 specs/ch2 §1.4）。
+ * In-stream subagent attribution row (specs/ch2 §1.3 #7 #8, §5.1): colored role name + space + muted task description.
+ * No icon, no border, single-line truncation; matches body font/line-height (14/21), shares the "light" tier with ToolLine, and follows column inset.
+ * Static row: reference frames show no expand/click behavior (non-interactive per specs/ch2 §1.4).
  */
 export function SubagentRow({ role, description, tone = "explorer", color, className, style, ...rest }: SubagentRowProps) {
   const roleColor = color ?? TONE[tone]

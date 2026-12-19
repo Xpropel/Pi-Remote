@@ -1,8 +1,9 @@
 /**
- * P11 gallery 注入接口（arch 冻结；dev 画廊/验证线按此出两套截图）。
- * 只放"风格×明暗"预设与 token 无关的展示元数据；**不放 mock 会话数据**（dev fixture 在 pi/dev 下，task-37）。
+ * P11 gallery injection interface (frozen by arch; dev gallery/verification captures both themes from this).
+ * Holds only style x theme presets and token-independent metadata; **no mock session data** (dev fixtures live under pi/dev, task-37).
  */
 import { PI_SIDEBAR_STYLES, PI_SIDEBAR_THEMES, type PiSidebarStyle, type PiSidebarTheme } from "./types.ts"
+import { t } from "../../i18n/index.ts"
 
 export interface PiSidebarGalleryPreset {
   id: string
@@ -16,7 +17,7 @@ export const PI_SIDEBAR_GALLERY_PRESETS: readonly PiSidebarGalleryPreset[] = PI_
     id: `${style}-${theme}`,
     style,
     theme,
-    label: `Cursor · ${theme === "dark" ? "深色" : "浅色"}`,
+    label: `Cursor · ${theme === "dark" ? t("Dark") : t("Light")}`,
   })),
 )
 

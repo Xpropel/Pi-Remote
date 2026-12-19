@@ -1,6 +1,6 @@
-// settings_set 写桥：白名单校验、全局 agentDir 原子写、0600、失败不破坏原文件、
-// 诚实 restartRequired；同时回归 get_settings 只读脱敏行为不变。
-// 运行时不碰真实 ~/.pi：所有写测试都用临时 PI_CODING_AGENT_DIR。
+// settings_set write bridge: allowlist validation, atomic writes to global agentDir, 0600 mode,
+// non-destructive failures, honest restartRequired; also regresses read-only redaction in get_settings.
+// Never touches real ~/.pi at runtime: all write tests use a temporary PI_CODING_AGENT_DIR.
 import test, { after } from "node:test"
 import assert from "node:assert/strict"
 import fs from "node:fs"
@@ -48,7 +48,7 @@ function badArgs(fn, pattern) {
   })
 }
 
-/** 设置 agentDir 并在结束后恢复（测试文件内顺序执行，不影响其他文件）。 */
+/** Override agentDir and restore on cleanup (tests in this file run sequentially). */
 function useAgentDir(dir) {
   const previous = process.env.PI_CODING_AGENT_DIR
   process.env.PI_CODING_AGENT_DIR = dir
@@ -58,7 +58,7 @@ function useAgentDir(dir) {
   }
 }
 
-test("settingsFilePath：PI_CODING_AGENT_DIR 优先、~ 展开、默认 ~/.pi/agent；只落到 settings.json", () => {
+test("settingsFilePath: prefers PI_CODING_AGENT_DIR, expands ~, defaults to ~/.pi/agent; targets settings.json only", () => {
   const home = path.join(os.tmpdir(), "settings-home")
   assert.equal(ext.settingsFilePath({}, home), path.join(home, ".pi", "agent", "settings.json"))
   assert.equal(ext.settingsFilePath({ PI_CODING_AGENT_DIR: "  " }, home), path.join(home, ".pi", "agent", "settings.json"))
@@ -69,7 +69,7 @@ test("settingsFilePath：PI_CODING_AGENT_DIR 优先、~ 展开、默认 ~/.pi/ag
   assert.equal(ext.settingsFilePath({ PI_CODING_AGENT_DIR: fileUrl }, home), path.join(os.tmpdir(), "agent-z", "settings.json"))
 })
 
-test("白名单：全部允许字段（嵌套 + 点号）归一为点号扁平；七档 thinking level 全收", () => {
+test("allowlist: normalizes all allowed fields (nested + dotted) to flat dotted keys; accepts all seven thinking levels", () => {
   const patch = {
     steeringMode: "all",
     followUpMode: "one-at-a-time",
@@ -100,7 +100,7 @@ test("白名单：全部允许字段（嵌套 + 点号）归一为点号扁平�
     defaultModel: "step-5-preview",
     defaultProvider: "stepfun",
   })
-  assert.equal(Object.getPrototypeOf(normalized), null, "归一结果用 null 原型，避免原型键污染")
+  assert.equal(Object.getPrototypeOf(normalized), null, "normalized result uses null prototype to avoid prototype pollution")
 
   assert.deepEqual({ ...ext.validateSettingsPatch({ "compaction.enabled": false, "images.blockImages": true }) },
     { "compaction.enabled": false, "images.blockImages": true })
@@ -119,14 +119,14 @@ test("白名单：全部允许字段（嵌套 + 点号）归一为点号扁平�
   }
 })
 
-test("白名单拒绝：未知字段（含嵌套/点号）、原型键、空补丁、重复、model/provider 不成对", () => {
+test("allowlist rejections: unknown fields (nested/dotted), prototype keys, empty patches, duplicates, unpaired model/provider", () => {
   for (const [patch, pattern] of [
     [{ theme: "light" }, /theme/],
     [{ terminal: { showImages: true } }, /terminal/],
     [{ compaction: { modelOverrides: {} } }, /compaction\.modelOverrides/],
     [{ "compaction.enabled.extra": true }, /compaction\.enabled\.extra/],
     [{ "compaction.modelOverrides": {} }, /compaction\.modelOverrides/],
-    [{ "": true }, /不在写桥白名单/],
+    [{ "": true }, /is not in the write bridge allowlist/],
   ]) {
     badArgs(() => ext.validateSettingsPatch(patch), pattern)
   }
@@ -134,23 +134,23 @@ test("白名单拒绝：未知字段（含嵌套/点号）、原型键、空补�
     const patch = JSON.parse(`{"${key}":{"polluted":true}}`)
     badArgs(() => ext.validateSettingsPatch(patch), new RegExp(key))
   }
-  assert.equal({}.polluted, undefined, "原型不能被补丁污染")
+  assert.equal({}.polluted, undefined, "prototype must not be polluted by patch")
 
-  badArgs(() => ext.validateSettingsPatch(null), /settings 对象/)
-  badArgs(() => ext.validateSettingsPatch([]), /settings 对象/)
-  badArgs(() => ext.validateSettingsPatch("x"), /settings 对象/)
-  badArgs(() => ext.validateSettingsPatch(1), /settings 对象/)
-  badArgs(() => ext.validateSettingsPatch({}), /至少要有一个/)
-  badArgs(() => ext.validateSettingsPatch({ compaction: {} }), /不能是空对象/)
-  badArgs(() => ext.validateSettingsPatch({ compaction: true }), /必须是对象/)
-  badArgs(() => ext.validateSettingsPatch({ images: null }), /必须是对象/)
-  badArgs(() => ext.validateSettingsPatch({ compaction: { enabled: true }, "compaction.enabled": false }), /重复/)
-  badArgs(() => ext.validateSettingsPatch({ defaultModel: "m" }), /成对/)
-  badArgs(() => ext.validateSettingsPatch({ defaultProvider: "p" }), /成对/)
+  badArgs(() => ext.validateSettingsPatch(null), /settings object/)
+  badArgs(() => ext.validateSettingsPatch([]), /settings object/)
+  badArgs(() => ext.validateSettingsPatch("x"), /settings object/)
+  badArgs(() => ext.validateSettingsPatch(1), /settings object/)
+  badArgs(() => ext.validateSettingsPatch({}), /at least one/)
+  badArgs(() => ext.validateSettingsPatch({ compaction: {} }), /cannot be an empty object/)
+  badArgs(() => ext.validateSettingsPatch({ compaction: true }), /must be an object/)
+  badArgs(() => ext.validateSettingsPatch({ images: null }), /must be an object/)
+  badArgs(() => ext.validateSettingsPatch({ compaction: { enabled: true }, "compaction.enabled": false }), /duplicated/)
+  badArgs(() => ext.validateSettingsPatch({ defaultModel: "m" }), /provided together/)
+  badArgs(() => ext.validateSettingsPatch({ defaultProvider: "p" }), /provided together/)
   assert.doesNotThrow(() => ext.validateSettingsPatch({ defaultModel: "m", defaultProvider: "p" }))
 })
 
-test("类型/范围按 pi 1.3 schema 校验：枚举、布尔、非负安全整数、字符串", () => {
+test("type/range validation matches pi 1.3 schema: enums, booleans, non-negative safe integers, strings", () => {
   for (const field of ["steeringMode", "followUpMode"]) {
     for (const value of ["one", "all ", "", 1, null]) badArgs(() => ext.validateSettingsPatch({ [field]: value }), new RegExp(field))
   }
@@ -179,7 +179,7 @@ test("类型/范围按 pi 1.3 schema 校验：枚举、布尔、非负安全整�
   }
 })
 
-test("settings_set 合法写：合并保留未知键、0600、只回 applied/restartRequired，不泄露路径与密钥", async () => {
+test("settings_set valid write: preserves unknown keys, enforces 0600, returns only applied/restartRequired without leaking path or secret", async () => {
   const agentDir = tempDir()
   const file = path.join(agentDir, "settings.json")
   const existing = {
@@ -204,8 +204,8 @@ test("settings_set 合法写：合并保留未知键、0600、只回 applied/res
     })
     assert.equal(result.ok, true)
     assert.equal(result.restartRequired, true)
-    assert.match(result.restartReason, /内存/)
-    assert.match(result.reloadHint, /重启/)
+    assert.match(result.restartReason, /memory/)
+    assert.match(result.reloadHint, /restarting/)
     assert.deepEqual(result.applied, {
       steeringMode: "all",
       "compaction.enabled": false,
@@ -215,14 +215,14 @@ test("settings_set 合法写：合并保留未知键、0600、只回 applied/res
     })
 
     const wire = JSON.stringify(result)
-    assert.equal(wire.includes(agentDir), false, "不得回传路径")
-    assert.equal(wire.includes("sk-should-never-appear"), false, "不得回传密钥")
-    assert.equal("settings" in result, false, "不得回传完整设置")
+    assert.equal(wire.includes(agentDir), false, "must not return path")
+    assert.equal(wire.includes("sk-should-never-appear"), false, "must not return secret")
+    assert.equal("settings" in result, false, "must not return full settings")
     assert.equal("path" in result, false)
 
     const saved = readJson(file)
-    assert.equal(saved.apiKey, "sk-should-never-appear", "文件里的其他键原样保留")
-    assert.equal(saved.compaction.reserveTokens, 1000, "未触碰的嵌套字段保留")
+    assert.equal(saved.apiKey, "sk-should-never-appear", "unrelated keys in file remain intact")
+    assert.equal(saved.compaction.reserveTokens, 1000, "untouched nested fields remain intact")
     assert.deepEqual(saved.compaction.modelOverrides, existing.compaction.modelOverrides)
     assert.equal(saved.compaction.enabled, false)
     assert.equal(saved.compaction.keepRecentTokens, 123)
@@ -231,10 +231,10 @@ test("settings_set 合法写：合并保留未知键、0600、只回 applied/res
     assert.equal(saved.defaultModel, "new-model")
     assert.deepEqual(saved.packages, ["npm:pi-subagents"])
 
-    if (isPosix) assert.equal(fs.statSync(file).mode & 0o777, 0o600, "已有 0644 文件写入后收紧到 0600")
-    assert.deepEqual(fs.readdirSync(agentDir).filter((name) => name.includes(".tmp-")), [], "不留临时文件")
+    if (isPosix) assert.equal(fs.statSync(file).mode & 0o777, 0o600, "tightens existing 0644 file to 0600 after write")
+    assert.deepEqual(fs.readdirSync(agentDir).filter((name) => name.includes(".tmp-")), [], "leaves no temp files")
 
-    // 写文件不会假装热更新：运行中的 getSettings 还是旧值；诚实要求重启
+    // Writing to disk does not pretend to hot-reload: live getSettings keeps old values and asks for restart
     assert.equal(bridge.cmdGetSettings().settings.steeringMode, "one-at-a-time")
     assert.equal(bridge.cmdGetSettings().settings.defaultProvider, "old-provider")
   } finally {
@@ -242,7 +242,7 @@ test("settings_set 合法写：合并保留未知键、0600、只回 applied/res
   }
 })
 
-test("settings_set 命令帧：command_result 带 applied/restartRequired；bad_args 帧不写文件", async () => {
+test("settings_set command frame: command_result returns applied/restartRequired; bad_args frame skips writing", async () => {
   const agentDir = tempDir()
   const file = path.join(agentDir, "settings.json")
   const restore = useAgentDir(agentDir)
@@ -264,7 +264,7 @@ test("settings_set 命令帧：command_result 带 applied/restartRequired；bad_
     assert.equal(ok.ok, true)
     assert.deepEqual(ok.data.applied, { steeringMode: "all" })
     assert.equal(ok.data.restartRequired, true)
-    assert.equal(JSON.stringify(ok).includes(agentDir), false, "命令帧不回传路径")
+    assert.equal(JSON.stringify(ok).includes(agentDir), false, "command frame must not return path")
     assert.equal(readJson(file).steeringMode, "all")
 
     const before = fs.readFileSync(file, "utf8")
@@ -278,7 +278,7 @@ test("settings_set 命令帧：command_result 带 applied/restartRequired；bad_
   }
 })
 
-test("settings_set 新文件：目录/文件权限 0600、空文件与 BOM 文件按空设置处理", async () => {
+test("settings_set new file: dir/file permissions 0700/0600; empty and BOM files treated as empty settings", async () => {
   const agentDir = tempDir()
   const file = path.join(agentDir, "settings.json")
   const restore = useAgentDir(agentDir)
@@ -304,7 +304,7 @@ test("settings_set 新文件：目录/文件权限 0600、空文件与 BOM 文�
   }
 })
 
-test("settings_set 参数 wrapper：settings / patch / 平铺都收；同带两者、非对象、空参数拒绝", async () => {
+test("settings_set arg wrappers: accepts settings, patch, or flat args; rejects both wrappers, non-objects, and empty args", async () => {
   const agentDir = tempDir()
   const restore = useAgentDir(agentDir)
   try {
@@ -316,13 +316,13 @@ test("settings_set 参数 wrapper：settings / patch / 平铺都收；同带两�
     await assert.rejects(bridge.executeCommand("settings_set", null), (e) => e.code === "bad_args")
     await assert.rejects(bridge.executeCommand("settings_set", { settings: [] }), (e) => e.code === "bad_args")
     await assert.rejects(bridge.executeCommand("settings_set", { settings: { steeringMode: "all" }, patch: { steeringMode: "all" } }),
-      (e) => e.code === "bad_args" && /不能同时带/.test(e.message))
+      (e) => e.code === "bad_args" && /cannot include both/.test(e.message))
   } finally {
     restore()
   }
 })
 
-test("未知/非法字段、坏 JSON、顶层非对象、嵌套非对象：拒绝且原文件逐字不变", async () => {
+test("unknown/invalid fields, bad JSON, non-object root, non-object nested: rejects and leaves original file byte-identical", async () => {
   const agentDir = tempDir()
   const file = path.join(agentDir, "settings.json")
   const restore = useAgentDir(agentDir)
@@ -338,33 +338,33 @@ test("未知/非法字段、坏 JSON、顶层非对象、嵌套非对象：拒�
       const before = writeJson(file, { keep: "me", compaction: { reserveTokens: 7 } }, 0o644)
       const beforeMode = fs.statSync(file).mode & 0o777
       await assert.rejects(bridge.executeCommand("settings_set", args), (e) => e.code === code)
-      assert.equal(fs.readFileSync(file, "utf8"), before, "拒绝时文件正文不变")
-      assert.equal(fs.statSync(file).mode & 0o777, beforeMode, "拒绝时权限不变")
+      assert.equal(fs.readFileSync(file, "utf8"), before, "file contents unchanged on rejection")
+      assert.equal(fs.statSync(file).mode & 0o777, beforeMode, "file permissions unchanged on rejection")
     }
 
     for (const bad of ["{\"theme\":", "[]", "null", "\"x\"", "42"]) {
       const before = writeJson(file, bad, 0o644)
       await assert.rejects(bridge.executeCommand("settings_set", { settings: { steeringMode: "all" } }),
-        (e) => e.code === "internal" && /未写入/.test(e.message))
+        (e) => e.code === "internal" && /skipped writing/.test(e.message))
       assert.equal(fs.readFileSync(file, "utf8"), before)
     }
 
     const nonObjectNested = writeJson(file, { compaction: "not-an-object", images: [] }, 0o644)
     await assert.rejects(bridge.executeCommand("settings_set", { settings: { compaction: { enabled: true } } }),
-      (e) => e.code === "internal" && /compaction 不是对象/.test(e.message))
+      (e) => e.code === "internal" && /compaction is not an object/.test(e.message))
     assert.equal(fs.readFileSync(file, "utf8"), nonObjectNested)
 
     const tooBig = "{\"x\":\"" + "a".repeat(1024 * 1024 + 10) + "\"}"
     writeJson(file, tooBig, 0o644)
     await assert.rejects(bridge.executeCommand("settings_set", { settings: { steeringMode: "all" } }),
-      (e) => e.code === "internal" && /过大/.test(e.message))
+      (e) => e.code === "internal" && /too large/.test(e.message))
     assert.equal(fs.readFileSync(file, "utf8"), tooBig)
   } finally {
     restore()
   }
 })
 
-test("符号链接 settings.json 拒绝写入，链接与目标都不变", { skip: !isPosix }, async () => {
+test("symlink settings.json refuses write and leaves link and target intact", { skip: !isPosix }, async () => {
   const agentDir = tempDir()
   const targetDir = tempDir()
   const target = path.join(targetDir, "real-settings.json")
@@ -375,7 +375,7 @@ test("符号链接 settings.json 拒绝写入，链接与目标都不变", { ski
   try {
     const bridge = new ext.Bridge()
     await assert.rejects(bridge.executeCommand("settings_set", { settings: { steeringMode: "all" } }),
-      (e) => e.code === "internal" && /符号链接/.test(e.message))
+      (e) => e.code === "internal" && /symlink/.test(e.message))
     assert.equal(fs.lstatSync(link).isSymbolicLink(), true)
     assert.equal(fs.readFileSync(target, "utf8"), before)
   } finally {
@@ -383,7 +383,7 @@ test("符号链接 settings.json 拒绝写入，链接与目标都不变", { ski
   }
 })
 
-test("原子性：fsync / rename 失败、tmp 半写失败 → 原文件不变、tmp 清理", async () => {
+test("atomicity: fsync / rename / partial tmp write failures leave original intact and clean up tmp", async () => {
   const agentDir = tempDir()
   const file = path.join(agentDir, "settings.json")
   const before = writeJson(file, { steeringMode: "one-at-a-time", keep: true }, 0o600)
@@ -406,16 +406,16 @@ test("原子性：fsync / rename 失败、tmp 半写失败 → 原文件不变�
     assert.throws(() => ext.settingsWritePatch(file, { steeringMode: "all" }, { fs: failAt(method, impl) }),
       (e) => {
         assert.equal(e.code, "internal")
-        assert.match(e.message, /原文件未改动/)
-        assert.equal(e.message.includes(agentDir), false, "IO 错误不回传绝对路径")
+        assert.match(e.message, /original file was not modified/)
+        assert.equal(e.message.includes(agentDir), false, "IO errors must not leak absolute paths")
         return true
       }, method)
-    assert.equal(fs.readFileSync(file, "utf8"), before, method + " 失败后原文件不变")
-    assert.deepEqual(fs.readdirSync(agentDir).filter((name) => name.includes(".tmp-")), [], method + " 失败后不留 tmp")
+    assert.equal(fs.readFileSync(file, "utf8"), before, method + " failure keeps original file intact")
+    assert.deepEqual(fs.readdirSync(agentDir).filter((name) => name.includes(".tmp-")), [], method + " failure leaves no tmp")
   }
 })
 
-test("IO 错误只回错误码，不回传文件路径/目录", () => {
+test("IO errors return only the error code without leaking file paths or directories", () => {
   const agentDir = tempDir()
   const file = path.join(agentDir, "settings.json")
   writeJson(file, { steeringMode: "one-at-a-time" }, 0o600)
@@ -443,7 +443,7 @@ test("IO 错误只回错误码，不回传文件路径/目录", () => {
   assert.equal(readJson(file).steeringMode, "one-at-a-time")
 })
 
-test("原子写顺序：open(wx,0600) → write → fsync → close → chmod → rename", () => {
+test("atomic write order: open(wx,0600) -> write -> fsync -> close -> chmod -> rename", () => {
   const agentDir = tempDir()
   const file = path.join(agentDir, "settings.json")
   writeJson(file, { keep: 1 }, 0o600)
@@ -466,18 +466,18 @@ test("原子写顺序：open(wx,0600) → write → fsync → close → chmod �
   const ops = calls.filter((c) => c.op !== "openSync" || !String(c.args[0]).startsWith(agentDir + path.sep + "."))
   const main = calls.filter((c) => c.op !== "openSync" || String(c.args[0]).includes("settings.json.tmp-") || c.args[0] === agentDir)
   const seq = main.map((c) => c.op)
-  assert.ok(seq.indexOf("writeFileSync") < seq.indexOf("fsyncSync"), "先写后 fsync")
-  assert.ok(seq.indexOf("fsyncSync") < seq.indexOf("renameSync"), "fsync 在 rename 前")
-  assert.ok(seq.indexOf("chmodSync") < seq.indexOf("renameSync"), "chmod 在 rename 前")
+  assert.ok(seq.indexOf("writeFileSync") < seq.indexOf("fsyncSync"), "write before fsync")
+  assert.ok(seq.indexOf("fsyncSync") < seq.indexOf("renameSync"), "fsync before rename")
+  assert.ok(seq.indexOf("chmodSync") < seq.indexOf("renameSync"), "chmod before rename")
   const tmpOpen = calls.find((c) => c.op === "openSync" && String(c.args[0]).includes(".settings.json.tmp-"))
-  assert.ok(tmpOpen, "写的是同目录 .tmp")
-  assert.equal(tmpOpen.args[1], "wx", "tmp 用 wx 防碰撞")
-  assert.equal(tmpOpen.args[2], 0o600, "tmp 创建即 0600")
+  assert.ok(tmpOpen, "writes to same-directory .tmp")
+  assert.equal(tmpOpen.args[1], "wx", "tmp uses wx to prevent collisions")
+  assert.equal(tmpOpen.args[2], 0o600, "tmp is created with mode 0600")
   assert.deepEqual(fs.readdirSync(agentDir).filter((name) => name.includes(".tmp-")), [])
   void ops
 })
 
-test("写失败旧文件不变（真实只读目录）", { skip: !isPosix || isRoot }, async () => {
+test("write failure keeps old file intact (real read-only directory)", { skip: !isPosix || isRoot }, async () => {
   const agentDir = tempDir()
   const file = path.join(agentDir, "settings.json")
   const before = writeJson(file, { steeringMode: "one-at-a-time" }, 0o600)
@@ -495,7 +495,7 @@ test("写失败旧文件不变（真实只读目录）", { skip: !isPosix || isR
   }
 })
 
-test("只写全局 agentDir，不创建项目本地 .pi/settings.json", async () => {
+test("writes only to global agentDir and never creates project-local .pi/settings.json", async () => {
   const agentDir = tempDir()
   const projectDir = tempDir("pi-remote-project-")
   const previousCwd = process.cwd()
@@ -504,7 +504,7 @@ test("只写全局 agentDir，不创建项目本地 .pi/settings.json", async ()
   try {
     const bridge = new ext.Bridge()
     await bridge.executeCommand("settings_set", { settings: { enableInstallTelemetry: false } })
-    assert.equal(fs.existsSync(path.join(projectDir, ".pi", "settings.json")), false, "不写项目本地设置")
+    assert.equal(fs.existsSync(path.join(projectDir, ".pi", "settings.json")), false, "does not write project-local settings")
     assert.equal(readJson(path.join(agentDir, "settings.json")).enableInstallTelemetry, false)
   } finally {
     process.chdir(previousCwd)
@@ -512,7 +512,7 @@ test("只写全局 agentDir，不创建项目本地 .pi/settings.json", async ()
   }
 })
 
-test("get_settings 行为保留：只读 + 敏感键脱敏；settings_set 不冒充热更新", async () => {
+test("get_settings behavior preserved: read-only + redacts secrets; settings_set does not pretend to hot-reload", async () => {
   const bridge = new ext.Bridge()
   bridge.pi = {
     getSettings: () => ({
@@ -525,7 +525,7 @@ test("get_settings 行为保留：只读 + 敏感键脱敏；settings_set 不冒
   const got = await bridge.executeCommand("get_settings")
   assert.equal(got.settings.apiKey, "***")
   assert.equal(got.settings.refresh_token, "***")
-  assert.equal(got.settings.maxTokens, 42, "maxTokens 不因 token$ 规则被误打码")
+  assert.equal(got.settings.maxTokens, 42, "maxTokens is not masked by token$ rule")
   assert.equal(got.settings.compaction.reserveTokens, 1234)
 
   const agentDir = tempDir()
@@ -534,13 +534,13 @@ test("get_settings 行为保留：只读 + 敏感键脱敏；settings_set 不冒
     const written = await bridge.executeCommand("settings_set", { settings: { steeringMode: "all" } })
     assert.equal(written.restartRequired, true)
     assert.equal("sk-live-secret" in written, false)
-    assert.equal(bridge.cmdGetSettings().settings.steeringMode, undefined, "运行中 pi 的内存设置没有变")
+    assert.equal(bridge.cmdGetSettings().settings.steeringMode, undefined, "in-memory settings of running pi are unchanged")
   } finally {
     restore()
   }
 })
 
-test("RPC_UNSUPPORTED 文案指向 settings_set，并保留 retry 未开放的边界", async () => {
+test("RPC_UNSUPPORTED messages point to settings_set and keep retry unexposed", async () => {
   const bridge = new ext.Bridge()
   await assert.rejects(bridge.executeCommand("set_steering_mode", { mode: "all" }),
     (e) => e.code === "unsupported" && /settings_set/.test(e.message) && /steeringMode/.test(e.message))
@@ -552,7 +552,7 @@ test("RPC_UNSUPPORTED 文案指向 settings_set，并保留 retry 未开放的�
     (e) => e.code === "unsupported" && /retry\.enabled/.test(e.message))
 })
 
-test("upsert_provider_model：编辑保留省略的 baseUrl/input，仅在显式传入空串时清除", async () => {
+test("upsert_provider_model: edit preserves omitted baseUrl/input and clears only on explicit empty string", async () => {
   const agentDir = tempDir()
   const modelsPath = path.join(agentDir, "models.json")
   writeJson(modelsPath, {
@@ -574,7 +574,7 @@ test("upsert_provider_model：编辑保留省略的 baseUrl/input，仅在显式
   const restore = useAgentDir(agentDir)
   try {
     const bridge = new ext.Bridge()
-    // 1. 省略 baseUrl 与 input 时不得误删已有配置
+    // 1. Omitting baseUrl and input must preserve existing values
     await bridge.executeCommand("upsert_provider_model", {
       provider: "deepseek",
       originalId: "deepseek-v4.1-flash-1017",
@@ -586,7 +586,7 @@ test("upsert_provider_model：编辑保留省略的 baseUrl/input，仅在显式
     assert.deepEqual(saved.input, ["text", "image"])
     assert.equal(saved.reasoning, false)
 
-    // 2. 更新 input 与显式清空 baseUrl/name
+    // 2. Update input and explicitly clear baseUrl/name
     await bridge.executeCommand("upsert_provider_model", {
       provider: "deepseek",
       originalId: "deepseek-v4.1-flash-1017",
@@ -608,7 +608,7 @@ test("upsert_provider_model：编辑保留省略的 baseUrl/input，仅在显式
   }
 })
 
-test("Bridge settings_set 写入 defaultProvider/defaultModel 后，cmdGetModels 立刻返回新默认模型而 cmdGetSettings 保持内存快照", async () => {
+test("Bridge settings_set updating defaultProvider/defaultModel makes cmdGetModels return new default while cmdGetSettings keeps memory snapshot", async () => {
   const agentDir = tempDir()
   writeJson(path.join(agentDir, "models.json"), {
     providers: {
@@ -645,7 +645,7 @@ test("Bridge settings_set 写入 defaultProvider/defaultModel 后，cmdGetModels
 const { createRequire: createNodeRequire } = await import("node:module")
 const { attachWriteSettingsPatch } = createNodeRequire(import.meta.url)("../deploy/attach.cjs")
 
-test("settings_set 与 attachWriteSettingsPatch 对等支持 skills/prompts/extensions/packages 读写、删除与校验", async () => {
+test("settings_set and attachWriteSettingsPatch match on skills/prompts/extensions/packages read/write, deletion, and validation", async () => {
   const agentDir = tempDir()
   const file = path.join(agentDir, "settings.json")
   writeJson(file, { keepUnknown: true }, 0o644)
@@ -684,7 +684,7 @@ test("settings_set 与 attachWriteSettingsPatch 对等支持 skills/prompts/exte
       { source: "npm:pi-bar", skills: ["s1"], extensions: [] },
     ])
 
-    // attachWriteSettingsPatch 与 Bridge 行为保持对等（先写再传 null 删除）
+    // attachWriteSettingsPatch matches Bridge behavior (write first, then pass null to delete)
     const attachWrite = attachWriteSettingsPatch(agentDir, {
       patch: {
         skills: ["  attach/skill  "],
@@ -697,7 +697,7 @@ test("settings_set 与 attachWriteSettingsPatch 对等支持 skills/prompts/exte
     })
     saved = readJson(file)
     assert.deepEqual(saved.skills, ["attach/skill"])
-    assert.equal("prompts" in saved, false, "传 null 时删除该字段")
+    assert.equal("prompts" in saved, false, "passing null deletes the field")
 
     const delBridge = await bridge.executeCommand("settings_set", {
       settings: { skills: null, extensions: null, packages: null },
@@ -708,7 +708,7 @@ test("settings_set 与 attachWriteSettingsPatch 对等支持 skills/prompts/exte
     assert.equal("extensions" in saved, false)
     assert.equal("packages" in saved, false)
 
-    // 校验非法入参 / 原型污染在 Bridge 与 attach 两侧都被拒绝
+    // Invalid inputs and prototype pollution keys are rejected on both Bridge and attach sides
     const pollutedPkg = JSON.parse('{"source":"npm:x","__proto__":{"polluted":true}}')
     await assert.rejects(
       () => bridge.executeCommand("settings_set", { settings: { skills: ["   "] } }),
@@ -730,7 +730,7 @@ test("settings_set 与 attachWriteSettingsPatch 对等支持 skills/prompts/exte
   }
 })
 
-test("Bridge 审批策略命令（get/set_approval_policy）与 checkToolCallApproval 运行时执行", async () => {
+test("Bridge approval policy commands (get/set_approval_policy) and checkToolCallApproval runtime enforcement", async () => {
   const ws = tempDir()
   const outside = tempDir()
   const bridge = new ext.Bridge()
@@ -744,13 +744,13 @@ test("Bridge 审批策略命令（get/set_approval_policy）与 checkToolCallApp
   }
   const ctxNoUi = { cwd: ws, hasUI: false }
 
-  // 1. 默认策略
+  // 1. Default policy
   assert.deepEqual(await bridge.executeCommand("get_approval_policy", {}), {
     scope: "workspace",
     allowlist: [],
   })
 
-  // 2. read-only 档位放行只读工具，拦截写入/执行工具（即便审批门总开关关闭）
+  // 2. read-only allows read-only tools and blocks write/exec even when the approval gate master switch is off
   const roRes = await bridge.executeCommand("set_approval_policy", {
     scope: "read-only",
     allowlist: ["git status", "npm test *"],
@@ -764,23 +764,23 @@ test("Bridge 审批策略命令（get/set_approval_policy）与 checkToolCallApp
   const roBlockWrite = await bridge.checkToolCallApproval({ toolName: "write", input: { path: "a.txt" } }, ctxNoUi)
   assert.equal(roBlockWrite?.block, true)
   const roBlockBash = await bridge.checkToolCallApproval({ toolName: "bash", input: { command: "git status" } }, ctxNoUi)
-  assert.equal(roBlockBash?.block, true, "read-only 下 bash 仍被拦截")
+  assert.equal(roBlockBash?.block, true, "bash stays blocked under read-only")
 
-  // 3. workspace 档位允许工作区内写入，fail-closed 拦截越界写入
+  // 3. workspace allows writes inside cwd and fails closed on escapes
   await bridge.executeCommand("set_approval_policy", { scope: "workspace" })
   assert.equal(
     await bridge.checkToolCallApproval({ toolName: "write", input: { path: path.join(ws, "ok.txt") } }, ctxNoUi),
     undefined,
   )
   const wsBlockRel = await bridge.checkToolCallApproval({ toolName: "write", input: { path: "../escape.txt" } }, ctxNoUi)
-  assert.equal(wsBlockRel?.block, true, "相对路径越出 cwd 必须拦截")
+  assert.equal(wsBlockRel?.block, true, "relative path escaping cwd must be blocked")
   const wsBlockAbs = await bridge.checkToolCallApproval(
     { toolName: "edit", input: { path: path.join(outside, "evil.txt") } },
     ctxNoUi,
   )
-  assert.equal(wsBlockAbs?.block, true, "工作区外绝对路径必须 fail-closed 拦截")
+  assert.equal(wsBlockAbs?.block, true, "absolute path outside workspace must fail closed")
 
-  // 4. 开启审批门后：allowlist 仅放行匹配的单条命令，复合壳注入旁路仍被拦截
+  // 4. With approval gate enabled: allowlist permits matching single commands only; shell chaining bypasses remain blocked
   bridge.approvalGateEnabled = true
   bridge.approvalGateTier = "high-risk"
   assert.equal(
@@ -799,10 +799,10 @@ test("Bridge 审批策略命令（get/set_approval_policy）与 checkToolCallApp
     "ls -la",
   ]) {
     const blocked = await bridge.checkToolCallApproval({ toolName: "bash", input: { command: bypass } }, ctxNoUi)
-    assert.equal(blocked?.block, true, `必须拦截旁路或未授权命令：${bypass}`)
+    assert.equal(blocked?.block, true, `must block bypass or unauthorized command: ${bypass}`)
   }
 
-  // 5. full 档位放行工作区外写入（若门禁关闭）并拒绝非法策略参数
+  // 5. full allows writes outside workspace (when gate is off) and rejects invalid scopes
   bridge.approvalGateEnabled = false
   await bridge.executeCommand("set_approval_policy", { scope: "full" })
   assert.equal(

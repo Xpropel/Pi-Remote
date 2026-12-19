@@ -1,4 +1,4 @@
-// 中转端统一语音转文字（STT）接口、供应商配置存储、三协议适配、WAV 编码与 UI 接线测试。
+// Relay unified speech-to-text (STT) API, provider store, three protocol adapters, WAV encoder, and UI wiring tests.
 import test from "node:test"
 import assert from "node:assert/strict"
 import fs from "node:fs"
@@ -20,7 +20,7 @@ const voiceMod = await import("../ui/src/platform/voice.ts")
 const LOCAL_TOKEN = "test-stt-local-token-3a9d7c"
 const VIEWER_TOKEN = "test-stt-viewer-token-8f4e2b"
 
-test("SttStore：默认内置阿里云百炼与 DeepSeek、0600 落盘、密钥脱敏、自定义增删与 SSRF 防护", () => {
+test("SttStore: built-in Bailian & DeepSeek defaults, 0600 storage, key masking, custom CRUD, and SSRF guard", () => {
   const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "pi-stt-store-"))
   try {
     const store = new sttMod.SttStore(tmpDir, { env: {} })
@@ -37,14 +37,14 @@ test("SttStore：默认内置阿里云百炼与 DeepSeek、0600 落盘、密钥�
     assert.deepEqual(initial.providers[0].models, ["qwen3.8-omni-flash", "qwen3-asr-flash"])
     assert.equal(initial.providers[1].model, "deepseek-asr")
 
-    // SSRF / 非法地址拦截
+    // SSRF / invalid URL checks
     assert.equal(sttMod.normalizeSttBaseUrl("http://169.254.169.254/latest").ok, false)
     assert.equal(sttMod.normalizeSttBaseUrl("http://api.example.com/v1").ok, false)
     assert.equal(sttMod.normalizeSttBaseUrl("https://user:pass@api.example.com/v1").ok, false)
     assert.equal(sttMod.normalizeSttBaseUrl("http://127.0.0.1:9000/v1/").ok, true)
     assert.equal(sttMod.normalizeSttBaseUrl("https://api.deepseek.com/v1/").url, "https://api.deepseek.com/v1")
 
-    // 保存阿里云百炼密钥（脱敏输出，原始密钥不回传）
+    // Save Bailian API key (masked output, raw key never returned)
     const saved = store.upsertProvider("admin", {
       id: "dashscope",
       protocol: "dashscope_chat_audio",
@@ -58,16 +58,16 @@ test("SttStore：默认内置阿里云百炼与 DeepSeek、0600 落盘、密钥�
     const dash = saved.config.providers.find((p) => p.id === "dashscope")
     assert.equal(dash.hasApiKey, true)
     assert.equal(dash.apiKeyHint, "sk-ws-…xyz")
-    assert.equal("apiKey" in dash, false, "publicConfig 绝不能回传原始 apiKey")
+    assert.equal("apiKey" in dash, false, "publicConfig must never return raw apiKey")
 
-    // 文件权限检查（POSIX 0600）
+    // File permissions check (POSIX 0600)
     const sttFile = path.join(tmpDir, safeKey("admin"), "stt.json")
     assert.equal(fs.existsSync(sttFile), true)
     if (process.platform !== "win32") {
       assert.equal(fs.statSync(sttFile).mode & 0o777, 0o600)
     }
 
-    // 二次保存留空密钥：保持原密钥不变，只改模型
+    // Save again without key: keeps existing key, updates model only
     const updated = store.upsertProvider("admin", {
       id: "dashscope",
       protocol: "dashscope_chat_audio",
@@ -78,12 +78,12 @@ test("SttStore：默认内置阿里云百炼与 DeepSeek、0600 落盘、密钥�
     assert.equal(updated.config.providers[0].model, "qwen3-asr-flash")
     assert.equal(updated.config.providers[0].hasApiKey, true)
 
-    // 新增自定义 OpenAI Whisper 兼容供应商并设为默认
+    // Add custom OpenAI Whisper-compatible provider and set active
     const added = store.upsertProvider(
       "admin",
       {
         id: "siliconflow",
-        name: "SiliconFlow 语音",
+        name: "SiliconFlow Voice",
         protocol: "openai_whisper",
         baseUrl: "https://api.siliconflow.cn/v1",
         model: "FunAudioLLM/SenseVoiceSmall",
@@ -95,13 +95,13 @@ test("SttStore：默认内置阿里云百炼与 DeepSeek、0600 落盘、密钥�
     assert.equal(added.config.activeProviderId, "siliconflow")
     assert.equal(added.config.providers.length, 3)
 
-    // 删除自定义供应商：完整移除并回落到已配置的内置供应商
+    // Delete custom provider: removes it and falls back to configured built-in
     const removed = store.deleteProvider("admin", "siliconflow")
     assert.equal(removed.ok, true)
     assert.equal(removed.config.providers.length, 2)
     assert.equal(removed.config.activeProviderId, "dashscope")
 
-    // 删除内置供应商 = 清除其密钥并恢复默认
+    // Delete built-in provider: clears key and resets default
     const resetBuiltin = store.deleteProvider("admin", "dashscope")
     assert.equal(resetBuiltin.ok, true)
     assert.equal(resetBuiltin.config.providers.length, 2)
@@ -112,7 +112,7 @@ test("SttStore：默认内置阿里云百炼与 DeepSeek、0600 落盘、密钥�
   }
 })
 
-test("纯 WAV 编码器与降采样：输出合法 16kHz 16-bit mono PCM WAV", () => {
+test("pure WAV encoder and downsampler: emits valid 16kHz 16-bit mono PCM WAV", () => {
   const rateIn = 48000
   const samples48k = new Float32Array(rateIn * 0.5)
   for (let i = 0; i < samples48k.length; i += 1) {
@@ -133,11 +133,11 @@ test("纯 WAV 编码器与降采样：输出合法 16kHz 16-bit mono PCM WAV", (
   assert.deepEqual(detected, { format: "wav", mime: "audio/wav", ext: "wav" })
 })
 
-test("Relay /api/stt/* 端到端：鉴权、CORS、三协议转写（binary/JSON/multipart）、测试接口与体积限制", async () => {
+test("Relay /api/stt/* e2e: auth, CORS, three protocol adapters (binary/JSON/multipart), test endpoint, and size limit", async () => {
   const base = fs.mkdtempSync(path.join(os.tmpdir(), "pi-stt-e2e-"))
   const seenRequests = []
 
-  // 本地 Mock 上游服务（模拟阿里云百炼 /chat/completions、DeepSeek /tools/asr、Whisper /audio/transcriptions）
+  // Local mock upstream (Bailian /chat/completions, DeepSeek /tools/asr, Whisper /audio/transcriptions)
   const mockUpstream = http.createServer((req, res) => {
     const chunks = []
     req.on("data", (c) => chunks.push(c))
@@ -155,19 +155,19 @@ test("Relay /api/stt/* 端到端：鉴权、CORS、三协议转写（binary/JSON
       if (req.url === "/v1/chat/completions") {
         const parsed = JSON.parse(body.toString("utf8"))
         const isAsr = parsed.model === "qwen3-asr-flash"
-        const text = isAsr ? "百炼ASR识别结果" : "百炼3.8Omni识别结果"
+        const text = isAsr ? "Bailian ASR result" : "Bailian 3.8 Omni result"
         res.writeHead(200, { "Content-Type": "application/json" })
         res.end(JSON.stringify({ choices: [{ message: { content: text } }] }))
         return
       }
       if (req.url === "/v1/tools/asr") {
         res.writeHead(200, { "Content-Type": "application/json" })
-        res.end(JSON.stringify({ request_id: "req-ds-1", text: "DeepSeek语音识别结果", duration_ms: 620 }))
+        res.end(JSON.stringify({ request_id: "req-ds-1", text: "DeepSeek ASR result", duration_ms: 620 }))
         return
       }
       if (req.url === "/v1/audio/transcriptions") {
         res.writeHead(200, { "Content-Type": "application/json" })
-        res.end(JSON.stringify({ text: "Whisper自定义识别结果" }))
+        res.end(JSON.stringify({ text: "Whisper custom result" }))
         return
       }
       res.writeHead(404, { "Content-Type": "application/json" })
@@ -195,27 +195,27 @@ test("Relay /api/stt/* 端到端：鉴权、CORS、三协议转写（binary/JSON
     const relayHttpBase = `http://127.0.0.1:${relay.viewerPort}`
     const relayWsUrl = `ws://127.0.0.1:${relay.viewerPort}/`
 
-    // 1. OPTIONS 预检（无需 token，带 CORS 头）
+    // 1. OPTIONS preflight (no token required, includes CORS header)
     const optRes = await fetch(`${relayHttpBase}/api/stt/transcribe`, { method: "OPTIONS" })
     assert.equal(optRes.status, 204)
     assert.equal(optRes.headers.get("access-control-allow-origin"), "*")
 
-    // 2. 未带 token 必须 401
+    // 2. Missing token returns 401
     const unauth = await fetch(`${relayHttpBase}/api/stt/config`)
     assert.equal(unauth.status, 401)
 
-    // 3. 客户端 SDK 读取初始配置
+    // 3. Client SDK reads initial config
     const cfg0 = await clientStt.fetchSttConfig({ relayUrl: relayWsUrl, token: VIEWER_TOKEN })
     assert.equal(cfg0.configured, false)
     assert.equal(cfg0.providers.length, 2)
 
-    // 4. 配置阿里云百炼 + DeepSeek + 自定义 Whisper 供应商
+    // 4. Configure Bailian, DeepSeek, and custom Whisper providers
     await clientStt.saveSttConfig({
       relayUrl: relayWsUrl,
       token: VIEWER_TOKEN,
       provider: {
         id: "dashscope",
-        name: "阿里云百炼",
+        name: "Alibaba Cloud Bailian",
         protocol: "dashscope_chat_audio",
         baseUrl: mockBaseUrl,
         model: "qwen3.8-omni-flash",
@@ -228,7 +228,7 @@ test("Relay /api/stt/* 端到端：鉴权、CORS、三协议转写（binary/JSON
       token: VIEWER_TOKEN,
       provider: {
         id: "deepseek",
-        name: "DeepSeek 语音",
+        name: "DeepSeek Voice",
         protocol: "deepseek_asr",
         baseUrl: mockBaseUrl,
         model: "deepseek-asr",
@@ -240,7 +240,7 @@ test("Relay /api/stt/* 端到端：鉴权、CORS、三协议转写（binary/JSON
       token: VIEWER_TOKEN,
       provider: {
         id: "local-whisper",
-        name: "本地 Whisper",
+        name: "Local Whisper",
         protocol: "openai_whisper",
         baseUrl: mockBaseUrl,
         model: "whisper-large-v3",
@@ -251,7 +251,7 @@ test("Relay /api/stt/* 端到端：鉴权、CORS、三协议转写（binary/JSON
     assert.equal(cfgAfter.activeProviderId, "dashscope")
     assert.equal(cfgAfter.providers.length, 3)
 
-    // 5. 测试 /api/stt/test 连通性探活
+    // 5. Test /api/stt/test connectivity check
     const testDash = await clientStt.testSttProvider({
       relayUrl: relayWsUrl,
       token: VIEWER_TOKEN,
@@ -259,9 +259,9 @@ test("Relay /api/stt/* 端到端：鉴权、CORS、三协议转写（binary/JSON
     })
     assert.equal(testDash.ok, true)
     assert.equal(testDash.model, "qwen3.8-omni-flash")
-    assert.equal(testDash.text, "百炼3.8Omni识别结果")
+    assert.equal(testDash.text, "Bailian 3.8 Omni result")
 
-    // 6. 测试 /api/stt/transcribe（raw WAV binary → 默认阿里云百炼 3.8 omni）
+    // 6. Test /api/stt/transcribe (raw WAV binary -> default Bailian 3.8 omni)
     const wav = sttMod.createTestWavBuffer(0.4, 16000)
     const r1 = await clientStt.transcribeAudioViaRelay({
       relayUrl: relayWsUrl,
@@ -273,12 +273,12 @@ test("Relay /api/stt/* 端到端：鉴权、CORS、三协议转写（binary/JSON
     assert.equal(r1.ok, true)
     assert.equal(r1.providerId, "dashscope")
     assert.equal(r1.model, "qwen3.8-omni-flash")
-    assert.equal(r1.text, "百炼3.8Omni识别结果")
+    assert.equal(r1.text, "Bailian 3.8 Omni result")
     const omniReq = JSON.parse(seenRequests.at(-1).bodyText)
     assert.deepEqual(omniReq.modalities, ["text"])
     assert.equal(omniReq.messages[0].content[0].input_audio.format, "wav")
 
-    // 7. 指定模型覆盖：qwen3-asr-flash（走 pure ASR 格式 + asr_options）
+    // 7. Model override: qwen3-asr-flash (pure ASR format + asr_options)
     const r2 = await clientStt.transcribeAudioViaRelay({
       relayUrl: relayWsUrl,
       token: VIEWER_TOKEN,
@@ -288,12 +288,12 @@ test("Relay /api/stt/* 端到端：鉴权、CORS、三协议转写（binary/JSON
       model: "qwen3-asr-flash",
       language: "zh-CN",
     })
-    assert.equal(r2.text, "百炼ASR识别结果")
+    assert.equal(r2.text, "Bailian ASR result")
     const asrReq = JSON.parse(seenRequests.at(-1).bodyText)
     assert.equal(asrReq.asr_options.enable_itn, true)
     assert.equal(asrReq.asr_options.language, "zh")
 
-    // 8. 指定供应商 DeepSeek ASR（JSON base64 形态）
+    // 8. Explicit DeepSeek ASR provider (JSON base64 payload)
     const dsRes = await fetch(`${relayHttpBase}/api/stt/transcribe`, {
       method: "POST",
       headers: {
@@ -309,12 +309,12 @@ test("Relay /api/stt/* 端到端：鉴权、CORS、三协议转写（binary/JSON
     assert.equal(dsRes.status, 200)
     const dsJson = await dsRes.json()
     assert.equal(dsJson.ok, true)
-    assert.equal(dsJson.text, "DeepSeek语音识别结果")
+    assert.equal(dsJson.text, "DeepSeek ASR result")
     assert.equal(dsJson.durationMs, 620)
     assert.equal(seenRequests.at(-1).url, "/v1/tools/asr")
     assert.equal(seenRequests.at(-1).auth, "Bearer sk-ds-mock-deepseek-key")
 
-    // 9. DeepSeek 拒收 webm 并给出清晰 400 提示
+    // 9. DeepSeek rejects webm with clear 400 error
     const webmBad = await fetch(`${relayHttpBase}/api/stt/transcribe?provider=deepseek`, {
       method: "POST",
       headers: {
@@ -327,7 +327,7 @@ test("Relay /api/stt/* 端到端：鉴权、CORS、三协议转写（binary/JSON
     const webmJson = await webmBad.json()
     assert.equal(webmJson.code, "unsupported_audio_format")
 
-    // 10. 自定义 OpenAI Whisper 供应商（multipart/form-data 上传形态）
+    // 10. Custom OpenAI Whisper provider (multipart/form-data upload)
     const form = new FormData()
     form.append("file", new Blob([wav], { type: "audio/wav" }), "voice.wav")
     form.append("providerId", "local-whisper")
@@ -339,10 +339,10 @@ test("Relay /api/stt/* 端到端：鉴权、CORS、三协议转写（binary/JSON
     })
     assert.equal(mpRes.status, 200)
     const mpJson = await mpRes.json()
-    assert.equal(mpJson.text, "Whisper自定义识别结果")
+    assert.equal(mpJson.text, "Whisper custom result")
     assert.equal(seenRequests.at(-1).url, "/v1/audio/transcriptions")
 
-    // 11. 超过 8 MiB 上限返回 413
+    // 11. Exceeding 8 MiB limit returns 413
     const huge = Buffer.alloc(sttMod.STT_MAX_BYTES + 1024, 0x41)
     const hugeRes = await fetch(`${relayHttpBase}/api/stt/transcribe`, {
       method: "POST",
@@ -354,7 +354,7 @@ test("Relay /api/stt/* 端到端：鉴权、CORS、三协议转写（binary/JSON
     })
     assert.equal(hugeRes.status, 413)
 
-    // 12. 删除自定义供应商
+    // 12. Delete custom provider
     const afterDel = await clientStt.deleteSttProvider({
       relayUrl: relayWsUrl,
       token: VIEWER_TOKEN,
@@ -368,11 +368,11 @@ test("Relay /api/stt/* 端到端：鉴权、CORS、三协议转写（binary/JSON
   }
 })
 
-test("设置页语音供应商 UI 守卫：无字面色值、无 localStorage、桌面与手机双端接线", () => {
+test("settings STT provider UI guard: no literal colors, no localStorage, desktop and mobile wired", () => {
   const sttSection = fs.readFileSync(path.join(ROOT, "ui/src/pi/settings/pages/SttSection.tsx"), "utf8")
   const clean = sttSection.replace(/\/\*[\s\S]*?\*\//g, "").replace(/^\s*\/\/.*$/gm, "")
-  assert.deepEqual(clean.match(/#[0-9a-fA-F]{3,8}\b|\brgba?\(/g) ?? [], [], "SttSection 不得写死颜色")
-  assert.doesNotMatch(clean, /localStorage/, "SttSection 不得直写 localStorage")
+  assert.deepEqual(clean.match(/#[0-9a-fA-F]{3,8}\b|\brgba?\(/g) ?? [], [], "SttSection must not hardcode colors")
+  assert.doesNotMatch(clean, /localStorage/, "SttSection must not write localStorage directly")
   assert.match(clean, /export function DesktopSttSettingsRows/)
   assert.match(clean, /export function MobileSttSettingsRows/)
 

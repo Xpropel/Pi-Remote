@@ -16,6 +16,7 @@ import {
   type OperationKind,
   type PiUpdateInfo,
 } from "./systemOpsLogic.ts"
+import { t } from "../../../i18n/index.ts"
 
 export interface SystemOpsConfirmProps {
   viewport: PiLayout
@@ -44,7 +45,7 @@ export function SystemOpsConfirm({ viewport, open, onOpenChange, kind, deviceNam
       await onConfirm()
       onOpenChange(false)
     } catch (e) {
-      setError(e instanceof Error && e.message ? e.message : "操作没有被设备接受，请重试")
+      setError(e instanceof Error && e.message ? e.message : t("The device didn't accept the action. Please try again."))
       setPending(false)
     }
   }
@@ -59,9 +60,7 @@ export function SystemOpsConfirm({ viewport, open, onOpenChange, kind, deviceNam
       onOpenChange={onOpenChange}
       footer={
         <>
-          <PiButton kind="outline" variant={variant} className={phone ? "flex-1" : undefined} data-pi-autofocus="" onClick={() => onOpenChange(false)}>
-            取消
-          </PiButton>
+          <PiButton kind="outline" variant={variant} className={phone ? "flex-1" : undefined} data-pi-autofocus="" onClick={() => onOpenChange(false)}>{t("Cancel")}</PiButton>
           <PiButton variant={variant} className={phone ? "flex-1" : undefined} disabled={pending} onClick={() => void confirm()}>
             {pending ? copy.pendingLabel : copy.confirmLabel}
           </PiButton>

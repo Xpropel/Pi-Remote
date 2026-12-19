@@ -15,33 +15,34 @@ import { PiProse } from "./PiProse"
 import { useCachedHighlightLines } from "./useCachedHighlightLines"
 import { T_SECONDARY, TOUCH_44 } from "./styles"
 import type { PiFileResult } from "@/components/pi/shared/types"
+import { t } from "../../../i18n/index.ts"
 
 export interface PiCodeHighlightRange {
-  /** 1-based 起始行（含） */
+  /** 1-based start line (inclusive) */
   start: number
-  /** 1-based 结束行（含） */
+  /** 1-based end line (inclusive) */
   end: number
 }
 
 export interface PiCodeViewProps {
   text: string
   /**
-   * 语言名（PLAN 4.4）：文件视图传 highlightLangOfPath(路径)。kit 认的 6 种走 kit 分词器（tokenizeLines，画廊 L1 不变）；
-   * 其余走 shiki（按需加载，回来之前按纯文本）；text / 空 = 纯文本。行数和行号不受分流影响。
+   * Language name (PLAN 4.4): file view passes highlightLangOfPath(path). The 6 languages known to kit use tokenizeLines (keeps gallery L1 unchanged);
+   * others use shiki (lazy-loaded, plain text until ready); text / empty = plain text. Line count and numbers are unaffected.
    */
   lang: string
-  /** 手机：软换行、保留行号（续行留在代码列里）；桌面：不折行、横向滚动 */
+  /** Phone: soft-wrap while keeping line numbers aligned; desktop: no wrap, horizontal scroll */
   wrap?: boolean
-  /** 1-based 行号高亮范围（点击带 `:10-20` / `#L10-L20` 的文件引用时传入） */
+  /** 1-based highlight line range (passed when clicking file links with `:10-20` / `#L10-L20`) */
   highlightRange?: PiCodeHighlightRange
-  /** 每次定位变化时改变该键，确保重复点同一文件的不同行也能滚到位 */
+  /** Changes on each jump so clicking different lines in the same file always scrolls to target */
   focusKey?: string
   className?: string
 }
 
 /**
- * 只读代码视图（PiCodeView；compose from kit: SyntaxTokens / tokenizeLines；参照 ch5/CodeViewer 的版式）。
- * 行号浅灰、低饱和高亮；没有 minimap、LSP、blame（§8）。
+ * Read-only code view (PiCodeView; composed from kit SyntaxTokens / tokenizeLines, modeled on ch5/CodeViewer).
+ * Light gray line numbers, muted highlighting; no minimap, LSP, or blame (§8).
  */
 export function PiCodeView({ text, lang, wrap, highlightRange, focusKey, className }: PiCodeViewProps) {
   const rootRef = useRef<HTMLDivElement>(null)
@@ -51,7 +52,7 @@ export function PiCodeView({ text, lang, wrap, highlightRange, focusKey, classNa
   const tokens = useMemo(() => tokenizeLines(lines, kitLang), [lines, kitLang])
   const shiki = useCachedHighlightLines(route.via === "shiki" ? lines.join("\n") : null, route.via === "shiki" ? route.lang : null)
   const gutter = `${Math.max(2, String(lines.length).length) + 1}ch`
-  // shiki 结果的行数和 lines 对不上（不应该发生）时不用它，免得行号错位
+  // Ignore shiki output if line count disagrees with lines (should not happen) to avoid misaligned line numbers
   const shikiLines = shiki && shiki.length === lines.length ? shiki : null
   const highlightStart = highlightRange?.start
   const highlightEnd = highlightRange?.end
@@ -61,7 +62,7 @@ export function PiCodeView({ text, lang, wrap, highlightRange, focusKey, classNa
     const row = rootRef.current?.querySelector<HTMLElement>(`[data-pi-line="${clamped}"]`)
     row?.scrollIntoView?.({ block: "center", behavior: "auto" })
   }, [focusKey, highlightStart, highlightEnd, lines.length])
-  // 空行写一个空格撑住行高（和原来一样按记号数判断）
+  // Render a single space on empty lines to preserve line height (matching token-count check)
   const lineNode = (i: number): ReactNode => {
     if (shikiLines) return shikiLines[i].length > 0 ? <PiHighlightTokens line={shikiLines[i]} /> : " "
     const kit = tokens[i] ?? []
@@ -112,30 +113,30 @@ export function PiCodeView({ text, lang, wrap, highlightRange, focusKey, classNa
   )
 }
 
-/** 手机端文件工具栏按钮触控热区（32×44，保留足够纵向点击范围且 6 枚按钮横向互不重叠） */
+/** Touch hit target for phone file toolbar buttons (32x44: generous vertical area without overlapping across 6 buttons) */
 const TOOLBAR_TOUCH =
   "relative after:absolute after:top-1/2 after:left-1/2 after:h-11 after:w-8 after:-translate-x-1/2 after:-translate-y-1/2 after:content-['']"
 
 export interface PiFileToolbarProps {
   file: PiFileResult
   variant: "desktop" | "phone"
-  /** 可交互（P5.4）：下载钮（浏览器本地生成文件，不回传服务端） */
+  /** Interactive (P5.4): download button (generated locally in browser, never sent to server) */
   onDownload?: () => void
-  /** 可交互：内联打开/切换文件 */
+  /** Interactive: open/switch file inline */
   onOpenPath?: (path: string) => void
-  /** 可交互：绕过 5 分钟临时缓存，重新从本机拉取最新文件 */
+  /** Interactive: bypass 5-minute temporary cache and re-fetch latest file from device */
   onRefresh?: () => void
-  /** Markdown 文件当前是否处于渲染预览态 */
+  /** Whether Markdown file is currently in rendered preview mode */
   markdownPreview?: boolean
-  /** 切换 Markdown 预览 / 源码（仅 .md/.markdown 文本文件传入） */
+  /** Toggle Markdown preview / source (passed only for .md/.markdown text files) */
   onToggleMarkdownPreview?: () => void
   className?: string
 }
 
 /**
- * 文件视图的工具行（PiFileToolbar；compose from kit: GhostIconButton, ChevronRight）：
- * 面包屑 "ui › src › mobile › useMobileViewport.ts"（末段深色）+ 右端灰字"3 KB · TypeScript"+ 打开/复制/下载；
- * 手机面包屑可横滑，"大小 · 语言"挪到第二行。手机推入页放进 PiPhonePage.subHeader，钉在顶栏下（M-10）。
+ * File view toolbar (PiFileToolbar; composed from kit GhostIconButton, ChevronRight):
+ * Breadcrumb "ui > src > mobile > useMobileViewport.ts" (dark final segment) + trailing muted "3 KB · TypeScript" + open/copy/download;
+ * on phone, breadcrumbs scroll horizontally and "size · language" moves to a second row. Pushed phone pages mount it in PiPhonePage.subHeader (M-10).
  */
 export function PiFileToolbar({
   file,
@@ -180,19 +181,19 @@ export function PiFileToolbar({
     })
   }
   const binary = file.encoding === "base64"
-  // "3 KB · TypeScript"：具体的 mime 先查表，笼统的（text/plain 等）按扩展名认（"Python""Go""Shell"，PLAN 4.4）
+  // "3 KB · TypeScript": specific MIME matches the table first; generic types (e.g. text/plain) fall back to file extension ("Python", "Go", "Shell", PLAN 4.4)
   const meta = `${piBytes(file.size)} · ${fileLangLabelOf(file.mime, file.path)}`
   return (
     <div data-pi-part="file-toolbar" className={cn("shrink-0 bg-(--cw-bg)", className)}>
       <div
         className={cn(
           "flex items-center gap-1 border-b border-(--cw-divider)",
-          // 手机：右端按钮中心离屏幕边 22，44×44 点击区不出屏（§4.4；B3）
+          // Phone: trailing button center sits 22px from screen edge so 44x44 hit target stays onscreen (§4.4; B3)
           phone ? "h-11 pr-2.5 pl-4" : "h-9 pr-2 pl-3.5",
         )}
       >
         <nav
-          aria-label="文件路径"
+          aria-label={t("File path")}
           className={cn(
             "flex min-w-0 flex-1 items-center overflow-hidden whitespace-nowrap",
             phone ? "text-(length:--cw-text-md)" : "text-(length:--cw-text-sm)",
@@ -254,8 +255,8 @@ export function PiFileToolbar({
               <GhostIconButton
                 data-cw-id="pi-file-markdown-toggle"
                 aria-pressed={markdownPreview}
-                label={markdownPreview ? "查看源码" : "预览 Markdown"}
-                title={markdownPreview ? "查看源码" : "预览 Markdown"}
+                label={markdownPreview ? t("View source") : t("Preview Markdown")}
+                title={markdownPreview ? t("View source") : t("Preview Markdown")}
                 icon={markdownPreview ? <Code2 /> : <Eye />}
                 className={cn(TOOLBAR_TOUCH, markdownPreview && "text-(--cw-blue) hover:text-(--cw-blue)")}
                 onClick={() => {
@@ -266,15 +267,15 @@ export function PiFileToolbar({
             ) : (
               <span data-cw-id="pi-file-markdown-toggle" className="mr-0.5 inline-flex">
                 <PiSegmentedControl
-                  ariaLabel="预览模式"
+                  ariaLabel={t("Preview mode")}
                   size="sm"
                   value={markdownPreview ? "preview" : "source"}
                   onChange={(next) => {
                     if ((next === "preview") !== Boolean(markdownPreview)) onToggleMarkdownPreview()
                   }}
                   options={[
-                    { value: "preview", label: "预览" },
-                    { value: "source", label: "源码" },
+                    { value: "preview", label: t("Preview") },
+                    { value: "source", label: t("Source") },
                   ]}
                 />
               </span>
@@ -283,8 +284,8 @@ export function PiFileToolbar({
           {onRefresh && (
             <GhostIconButton
               data-cw-id="pi-file-refresh"
-              label="重新拉取文件"
-              title="重新拉取文件"
+              label={t("Reload file from device")}
+              title={t("Reload file from device")}
               icon={<RefreshCw />}
               className={cn(phone && TOOLBAR_TOUCH)}
               onClick={onRefresh}
@@ -293,8 +294,8 @@ export function PiFileToolbar({
           {onOpenPath && (
             <GhostIconButton
               data-cw-id="pi-file-switch"
-              label="打开文件…"
-              title="打开文件…"
+              label={t("Open file…")}
+              title={t("Open file…")}
               aria-expanded={openForm}
               icon={<FolderOpen />}
               className={cn(phone && TOOLBAR_TOUCH)}
@@ -307,8 +308,8 @@ export function PiFileToolbar({
           <GhostIconButton
             data-cw-id="pi-file-copy-path"
             data-copied={copiedPath ? "true" : undefined}
-            label={copiedPath ? "已复制路径" : "复制路径"}
-            title={copiedPath ? "已复制路径" : "复制路径"}
+            label={copiedPath ? t("Path copied") : t("Copy path")}
+            title={copiedPath ? t("Path copied") : t("Copy path")}
             icon={copiedPath ? <Check /> : <Copy />}
             className={cn(phone && TOOLBAR_TOUCH, copiedPath && "text-(--cw-green) hover:text-(--cw-green)")}
             onClick={() => copyFeedback(file.path, "path")}
@@ -316,14 +317,14 @@ export function PiFileToolbar({
           <GhostIconButton
             data-cw-id="pi-file-copy-content"
             data-copied={copiedContent ? "true" : undefined}
-            label={copiedContent ? "已复制内容" : "复制内容"}
-            title={binary ? "二进制或图片文件不支持复制文本" : copiedContent ? "已复制内容" : "复制内容"}
+            label={copiedContent ? t("Content copied") : t("Copy content")}
+            title={binary ? t("Copying text from binary or image files is not supported") : copiedContent ? t("Content copied") : t("Copy content")}
             disabled={binary}
             icon={copiedContent ? <Check /> : <ClipboardCopy />}
             className={cn(phone && TOOLBAR_TOUCH, copiedContent && "text-(--cw-green) hover:text-(--cw-green)")}
             onClick={() => copyFeedback(file.text, "content")}
           />
-          <GhostIconButton label="下载文件" title="下载文件" icon={<Download />} className={cn(phone && TOOLBAR_TOUCH)} onClick={onDownload} />
+          <GhostIconButton label={t("Download file")} title={t("Download file")} icon={<Download />} className={cn(phone && TOOLBAR_TOUCH)} onClick={onDownload} />
         </span>
       </div>
       {openForm && onOpenPath && (
@@ -347,8 +348,8 @@ export function PiFileToolbar({
         >
           <MenuSearch
             autoFocus
-            aria-label="打开文件"
-            placeholder="打开文件…"
+            aria-label={t("Open file")}
+            placeholder={t("Open file…")}
             enterKeyHint="go"
             value={draftPath}
             onValueChange={setDraftPath}
@@ -361,9 +362,7 @@ export function PiFileToolbar({
               "shrink-0 rounded-(--cw-radius-button) bg-(--cw-primary) px-2.5 text-(length:--cw-text-sm) font-medium text-(--cw-primary-fg) disabled:opacity-40",
               phone ? "h-11 px-3.5 text-[15px]" : "h-7",
             )}
-          >
-            打开
-          </button>
+          >{t("Open")}</button>
           <button
             type="button"
             onClick={() => setOpenForm(false)}
@@ -371,9 +370,7 @@ export function PiFileToolbar({
               "shrink-0 rounded-(--cw-radius-button) border border-(--cw-border) px-2 text-(length:--cw-text-sm) text-(--cw-text-2) hover:bg-(--cw-row-hover)",
               phone ? "h-11 px-3 text-[15px]" : "h-7",
             )}
-          >
-            取消
-          </button>
+          >{t("Cancel")}</button>
         </form>
       )}
       {phone && (
@@ -382,7 +379,7 @@ export function PiFileToolbar({
           {onToggleMarkdownPreview && !binary && (
             <div
               role="tablist"
-              aria-label="预览模式"
+              aria-label={t("Preview mode")}
               data-cw-id="pi-file-markdown-seg"
               className="inline-flex shrink-0 items-center rounded-[10px] border border-(--cw-divider-soft) bg-(--cw-chip-bg) p-[2px]"
             >
@@ -400,9 +397,7 @@ export function PiFileToolbar({
                   "h-6 rounded-[8px] px-2.5 text-[12px] font-medium transition-colors",
                   !markdownPreview ? "bg-(--cw-surface) text-(--cw-text) shadow-(--cw-shadow-card)" : "text-(--cw-pi-text-secondary)",
                 )}
-              >
-                源码
-              </button>
+              >{t("Source")}</button>
               <button
                 type="button"
                 role="tab"
@@ -417,9 +412,7 @@ export function PiFileToolbar({
                   "h-6 rounded-[8px] px-2.5 text-[12px] font-medium transition-colors",
                   markdownPreview ? "bg-(--cw-surface) text-(--cw-text) shadow-(--cw-shadow-card)" : "text-(--cw-pi-text-secondary)",
                 )}
-              >
-                预览
-              </button>
+              >{t("Preview")}</button>
             </div>
           )}
         </div>
@@ -431,37 +424,37 @@ export function PiFileToolbar({
 export interface PiFilePaneProps {
   file: PiFileResult
   variant: "desktop" | "phone"
-  /** 画不画自带的工具行（默认画）；手机推入页传 false，改把 PiFileToolbar 放进 PiPhonePage.subHeader（M-10） */
+  /** Whether to render the built-in toolbar (default true); pushed phone pages pass false and mount PiFileToolbar in PiPhonePage.subHeader (M-10) */
   toolbar?: boolean
-  /** 截断时的说明（默认"只显示前 256 KB"；产品按 get_file 的真实上限写，P5.4 / G10） */
+  /** Truncation note (defaults to "Showing only the first 256 KB"; app passes the real get_file limit, P5.4 / G10) */
   truncatedNote?: string
-  /** 可交互（P5.4）：自带工具行的下载钮 */
+  /** Interactive (P5.4): download button in built-in toolbar */
   onDownload?: () => void
-  /** 可交互：自带工具行的打开/切换文件回调 */
+  /** Interactive: open/switch file callback for built-in toolbar */
   onOpenPath?: (path: string) => void
-  /** 可交互：自带工具行的重新拉取回调 */
+  /** Interactive: refresh callback for built-in toolbar */
   onRefresh?: () => void
-  /** 1-based 行号高亮范围 */
+  /** 1-based line highlight range */
   highlightRange?: PiCodeHighlightRange
-  /** 定位刷新键 */
+  /** Scroll-jump refresh key */
   focusKey?: string
-  /** Markdown 渲染预览态 */
+  /** Markdown rendered preview state */
   markdownPreview?: boolean
-  /** 切换 Markdown 预览 / 源码 */
+  /** Toggle Markdown preview / source */
   onToggleMarkdownPreview?: () => void
   className?: string
 }
 
 /**
- * 文件视图（PiFilePane；工具行 PiFileToolbar + PiCodeView）。
- * P5.4：get_file 回 base64 的图片（png / jpeg / gif / webp）画图（MediaImage 那一档的描边圆角，不放大超过原尺寸）；
- * 其余 base64 是二进制，写"二进制文件，不能预览 · 下载"。
+ * File viewer (PiFilePane; PiFileToolbar + PiCodeView).
+ * P5.4: base64 images from get_file (png / jpeg / gif / webp) render as <img> (bordered rounded card matching MediaImage, not upscaled past natural size);
+ * other base64 responses are binary and show "Binary file; preview unavailable · Download".
  */
 export function PiFilePane({
   file,
   variant,
   toolbar = true,
-  truncatedNote = "只显示前 256 KB",
+  truncatedNote = t("Showing only the first 256 KB"),
   onDownload,
   onOpenPath,
   onRefresh,
@@ -505,15 +498,11 @@ export function PiFilePane({
             />
           </div>
         ) : file.encoding === "base64" ? (
-          <div className={cn("px-4 py-6 text-(length:--cw-text-md)", T_SECONDARY)}>
-            二进制文件，不能预览
-            {onDownload && (
+          <div className={cn("px-4 py-6 text-(length:--cw-text-md)", T_SECONDARY)}>{t("Binary file; preview unavailable")}{onDownload && (
               <>
                 {" "}
                 ·{" "}
-                <button type="button" className={cn("text-(--cw-link) hover:underline", TOUCH_44)} onClick={onDownload}>
-                  下载
-                </button>
+                <button type="button" className={cn("text-(--cw-link) hover:underline", TOUCH_44)} onClick={onDownload}>{t("Download")}</button>
               </>
             )}
           </div>
@@ -557,16 +546,16 @@ const FILE_LOADING_SKELETON_LINES: readonly { indent: number; width: string }[] 
 ]
 
 export interface PiFileLoadingProps {
-  /** 正在打开或拉取的文件路径 */
+  /** Path of the file being opened or fetched */
   path: string
   variant: "desktop" | "phone"
   className?: string
 }
 
 /**
- * 文件展示窗口里的加载动画（PiFileLoading）：
- * 点击文件后立刻进入文件视图，顶部保留面包屑与流动传输条，正文铺代码骨架并居中浮现加载状态卡；
- * 超过 350ms 仍在拉取（例如 5 分钟临时缓存已过期，正在从电脑实时回拉）时给出“正在从电脑拉取文件”提示。
+ * Loading animation inside the file viewer (PiFileLoading):
+ * Enters the file view immediately on click with breadcrumb and streaming bar at top, code skeleton in body, and centered status card;
+ * after 350ms still fetching (e.g. 5-min cache expired, pulling live from device), shows the "Fetching file from your computer" hint.
  */
 export function PiFileLoading({ path, variant, className }: PiFileLoadingProps) {
   const phone = variant === "phone"
@@ -589,7 +578,7 @@ export function PiFileLoading({ path, variant, className }: PiFileLoadingProps) 
           )}
         >
           <nav
-            aria-label="文件路径"
+            aria-label={t("File path")}
             className={cn(
               "flex min-w-0 flex-1 items-center whitespace-nowrap",
               phone ? "overflow-x-auto text-(length:--cw-text-md) [scrollbar-width:none] [&::-webkit-scrollbar]:hidden" : "overflow-hidden text-(length:--cw-text-sm)",
@@ -608,8 +597,8 @@ export function PiFileLoading({ path, variant, className }: PiFileLoadingProps) 
             })}
           </nav>
           <span className={cn("inline-flex shrink-0 items-center gap-1.5 text-(length:--cw-text-sm)", T_SECONDARY)}>
-            <PiSpinner size={12} className="text-(--cw-blue)" label="正在加载" />
-            <span>加载中…</span>
+            <PiSpinner size={12} className="text-(--cw-blue)" label={t("Loading")} />
+            <span>{t("Loading…")}</span>
           </span>
         </div>
         <div aria-hidden className="pointer-events-none absolute inset-x-0 bottom-0 h-[2px] overflow-hidden bg-(--cw-divider)/60">
@@ -618,7 +607,7 @@ export function PiFileLoading({ path, variant, className }: PiFileLoadingProps) 
       </div>
 
       <div className="relative min-h-0 flex-1 overflow-hidden">
-        {/* 代码视图骨架背景，呈现平滑的逐行波浪脉动 */}
+        {/* Code view skeleton background with smooth line-by-line wave pulse */}
         <div
           aria-hidden
           className={cn(
@@ -641,7 +630,7 @@ export function PiFileLoading({ path, variant, className }: PiFileLoadingProps) 
           ))}
         </div>
 
-        {/* 居中浮现的加载状态卡 */}
+        {/* Centered loading status card */}
         <div className="absolute inset-0 flex items-center justify-center bg-gradient-to-b from-(--cw-bg)/35 via-(--cw-bg)/70 to-(--cw-bg)/85 p-5">
           <div
             role="status"
@@ -652,11 +641,11 @@ export function PiFileLoading({ path, variant, className }: PiFileLoadingProps) 
             <div className="relative mb-3 flex size-11 items-center justify-center rounded-2xl bg-(--cw-pi-hub-icon-bg) text-(--cw-blue)">
               <FileText aria-hidden size={20} strokeWidth={1.6} />
               <span className="absolute -right-1 -bottom-1 flex size-5 items-center justify-center rounded-full border border-(--cw-border) bg-(--cw-surface) shadow-xs">
-                <PiSpinner size={12} className="text-(--cw-blue)" label="正在加载文件" />
+                <PiSpinner size={12} className="text-(--cw-blue)" label={t("Loading file")} />
               </span>
             </div>
             <div className="flex items-center gap-1.5 text-(length:--cw-text-md) font-semibold text-(--cw-text)">
-              <span>正在加载文件</span>
+              <span>{t("Loading file")}</span>
               <span aria-hidden className="inline-flex items-center gap-0.5 pt-0.5">
                 <span className="pi-file-loading-dot size-1 rounded-full bg-(--cw-blue)" style={{ animationDelay: "0ms" }} />
                 <span className="pi-file-loading-dot size-1 rounded-full bg-(--cw-blue)" style={{ animationDelay: "160ms" }} />
@@ -667,7 +656,7 @@ export function PiFileLoading({ path, variant, className }: PiFileLoadingProps) 
               {piBaseName(path) || path}
             </div>
             <div className="mt-2 text-(length:--cw-text-xs) text-(--cw-text-3)">
-              {slowPull ? "正在从电脑拉取文件，请稍候…" : "正在准备文件预览…"}
+              {slowPull ? t("Fetching file from your computer, please wait…") : t("Preparing file preview…")}
             </div>
           </div>
         </div>
@@ -678,14 +667,14 @@ export function PiFileLoading({ path, variant, className }: PiFileLoadingProps) 
 
 export interface PiFileOpenRowProps {
   variant: "desktop" | "phone"
-  /** 回车：打开这个路径（相对会话的工作目录，由本机扩展读） */
+  /** Submit: open this path (relative to session working directory, read by host extension) */
   onOpen: (path: string) => void
   className?: string
 }
 
 /**
- * 文件视图顶部的"打开文件…"输入行（design B09，MenuSearch 样式）：手动输入路径，回车读取。
- * 手机 16px 字号（iOS 聚焦不放大）、44 高。
+ * "Open file..." input row at top of file view (design B09, MenuSearch style): enter a path manually and press Enter to load.
+ * Phone uses 16px font (prevents iOS focus zoom) and 44px height.
  */
 export function PiFileOpenRow({ variant, onOpen, className }: PiFileOpenRowProps) {
   const phone = variant === "phone"
@@ -701,8 +690,8 @@ export function PiFileOpenRow({ variant, onOpen, className }: PiFileOpenRowProps
       }}
     >
       <MenuSearch
-        aria-label="打开文件"
-        placeholder="打开文件…"
+        aria-label={t("Open file")}
+        placeholder={t("Open file…")}
         enterKeyHint="go"
         value={value}
         onValueChange={setValue}
@@ -715,9 +704,7 @@ export function PiFileOpenRow({ variant, onOpen, className }: PiFileOpenRowProps
           "shrink-0 rounded-(--cw-radius-button) bg-(--cw-primary) px-2.5 text-(length:--cw-text-sm) font-medium text-(--cw-primary-fg) disabled:opacity-40",
           phone ? "h-11 px-3.5 text-[15px]" : "h-8",
         )}
-      >
-        打开
-      </button>
+      >{t("Open")}</button>
     </form>
   )
 }

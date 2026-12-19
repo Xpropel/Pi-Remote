@@ -1,16 +1,17 @@
 /**
  * P11 unified left sidebar (desktop) shared contract — the single sidebar component, cursor style only (light/dark token sets).
  *
- * 边界：本文件只含类型/常量/逐字文案（无 React 组件、无 DOM/localStorage 副作用），node --test 可直载。
- * 组件与样式：UnifiedSidebar.tsx + SidebarSections/…（claude-dev，P11.3）；本文件由 arch 冻结，API 只增不改。
+ * Boundary: types/constants/verbatim copy only (no React components, no DOM/localStorage side effects); loadable directly by node --test.
+ * Components & styles: UnifiedSidebar.tsx + SidebarSections/... (claude-dev, P11.3); arch-frozen, API append-only.
  * Data flow: host -> useSidebarModel (dev data adapter) -> UnifiedSidebar(data/actions/slots);
  *       visuals come only from `data.style x theme` selecting the `--sb-*` tokens (tokens.css).
- * 设计源：统一左侧边栏设计规格（数值唯一出处）。
+ * Design source: unified left sidebar design spec (single numeric source of truth).
  *
- * Surface：P11-SIDE-01..14（实现挂 data-p11-surface）；验证/截图按 data-p11-surface + data-pi-sidebar-style。
+ * Surface: P11-SIDE-01..14 (impl attaches data-p11-surface); verify/screenshots by data-p11-surface + data-pi-sidebar-style.
  */
 import type { ReactNode } from "react"
 import type { RoomEncReason } from "../../relay/devices.ts"
+import { t } from "../../i18n/index.ts"
 
 /** The one visual style left; mirrors PiUiVariant one-to-one (drift asserted by test/pi-p11-framework). */
 export const PI_SIDEBAR_STYLES = ["cursor"] as const
@@ -20,13 +21,13 @@ export type PiSidebarStyle = (typeof PI_SIDEBAR_STYLES)[number]
 export const PI_SIDEBAR_THEMES = ["dark", "light"] as const
 export type PiSidebarTheme = (typeof PI_SIDEBAR_THEMES)[number]
 
-/** 侧栏几何（P11-SIDE-12）：拖宽 220–360，默认 272，折叠 56。 */
+/** Sidebar geometry (P11-SIDE-12): resize width 220-360, default 272, collapsed 56. */
 export const SIDEBAR_WIDTH_MIN = 220
 export const SIDEBAR_WIDTH_DEFAULT = 272
 export const SIDEBAR_WIDTH_MAX = 360
 export const SIDEBAR_WIDTH_COLLAPSED = 56
 
-/** 桌面设计几何常量（施工/断言用；与 tokens.css 的 --sb-* 几何变量同值）。 */
+/** Desktop design geometry constants (for build/assertions; matches --sb-* geometry vars in tokens.css). */
 export const PI_SIDEBAR_METRICS = {
   widthDefault: SIDEBAR_WIDTH_DEFAULT,
   widthMin: SIDEBAR_WIDTH_MIN,
@@ -51,50 +52,50 @@ export const PI_SIDEBAR_METRICS = {
   archiveTimeGap: 4,
 } as const
 
-/** P11-SIDE-01..14（与 p11-spec §0.3 对齐）。 */
+/** P11-SIDE-01..14 (aligned with p11-spec §0.3). */
 export const PI_SIDEBAR_SURFACES = [
-  { id: "P11-SIDE-01", name: "工具行（折叠/搜索/后退前进；无红绿灯）" },
-  { id: "P11-SIDE-02", name: "设备选择器收起行" },
-  { id: "P11-SIDE-03", name: "设备选择器展开菜单" },
-  { id: "P11-SIDE-04", name: "新会话 pill" },
-  { id: "P11-SIDE-05", name: "朴素行（工作区/归档）" },
-  { id: "P11-SIDE-06", name: "分区标题行（工作区）" },
-  { id: "P11-SIDE-07", name: "工作区行 + 文件夹两态" },
-  { id: "P11-SIDE-08", name: "会话行 + 状态字形 + 对齐线" },
-  { id: "P11-SIDE-09", name: "悬停操作（置顶/归档）" },
-  { id: "P11-SIDE-10", name: "信息气泡" },
-  { id: "P11-SIDE-11", name: "底部身份行（中转服务器名 + 设置）" },
-  { id: "P11-SIDE-12", name: "调宽 220–360 / 折叠 56 / 右锚定" },
-  { id: "P11-SIDE-13", name: "置顶分区" },
-  { id: "P11-SIDE-14", name: "搜索入口/浮层" },
+  { id: "P11-SIDE-01", name: t("Toolbar row (collapse/search/back/forward; no traffic lights)") },
+  { id: "P11-SIDE-02", name: t("Collapsed device selector row") },
+  { id: "P11-SIDE-03", name: t("Expanded device selector menu") },
+  { id: "P11-SIDE-04", name: t("New session pill") },
+  { id: "P11-SIDE-05", name: t("Plain row (workspace/archive)") },
+  { id: "P11-SIDE-06", name: t("Section header row (workspace)") },
+  { id: "P11-SIDE-07", name: t("Workspace row + two folder states") },
+  { id: "P11-SIDE-08", name: t("Session row + status glyph + alignment line") },
+  { id: "P11-SIDE-09", name: t("Hover actions (pin/archive)") },
+  { id: "P11-SIDE-10", name: t("Info bubble") },
+  { id: "P11-SIDE-11", name: t("Bottom identity row (relay name + settings)") },
+  { id: "P11-SIDE-12", name: t("Resize 220–360 / collapse 56 / right-anchored") },
+  { id: "P11-SIDE-13", name: t("Pinned section") },
+  { id: "P11-SIDE-14", name: t("Search entry/overlay") },
 ] as const
 export type PiSidebarSurfaceId = (typeof PI_SIDEBAR_SURFACES)[number]["id"]
 
-/** P11-MOB-01..12（与 p11-spec §0.3 对齐；移动端共享壳）。 */
+/** P11-MOB-01..12 (aligned with p11-spec §0.3; mobile shared shell). */
 export const PI_MOBILE_SURFACES = [
-  { id: "P11-MOB-01", name: "会话页顶栏 54" },
-  { id: "P11-MOB-02", name: "抽屉壳（宽=屏宽−68，288–340；遮罩/手势/层级）" },
-  { id: "P11-MOB-03", name: "抽屉内部各段" },
-  { id: "P11-MOB-04", name: "列表式首页" },
-  { id: "P11-MOB-05", name: "设备切换条" },
-  { id: "P11-MOB-06", name: "新会话主按钮" },
-  { id: "P11-MOB-07", name: "分组头 / 会话行 60 两行 / 摘要 / 时间" },
-  { id: "P11-MOB-08", name: "左滑操作（148=74+74）" },
-  { id: "P11-MOB-09", name: "长按预览卡" },
-  { id: "P11-MOB-10", name: "设置项「移动端交互 UI」两卡" },
-  { id: "P11-MOB-11", name: "移动全屏搜索页" },
-  { id: "P11-MOB-12", name: "断点 767 / 安全区 30 / 触控 ≥44" },
+  { id: "P11-MOB-01", name: t("Session page top bar 54") },
+  { id: "P11-MOB-02", name: t("Drawer shell (width=screen width−68, 288–340; backdrop/gestures/layering)") },
+  { id: "P11-MOB-03", name: t("Drawer sections") },
+  { id: "P11-MOB-04", name: t("List-style home") },
+  { id: "P11-MOB-05", name: t("Device switcher bar") },
+  { id: "P11-MOB-06", name: t("New session primary button") },
+  { id: "P11-MOB-07", name: t("Group header / session row 60, two lines / summary / time") },
+  { id: "P11-MOB-08", name: t("Swipe-left actions (148=74+74)") },
+  { id: "P11-MOB-09", name: t("Long-press preview card") },
+  { id: "P11-MOB-10", name: t("Two cards for the “Mobile interaction UI” setting") },
+  { id: "P11-MOB-11", name: t("Mobile full-screen search page") },
+  { id: "P11-MOB-12", name: t("Breakpoint 767 / safe area 30 / touch ≥44") },
 ] as const
 export type PiMobileSurfaceId = (typeof PI_MOBILE_SURFACES)[number]["id"]
 
-/** 状态语义（设计 D §10）：运行=强调、等待琥珀、出错红、空闲灰；**无法判定时一律空闲**（不发假 chip）。 */
+/** Status semantics (design D §10): running=accent, waiting=amber, error=red, idle=gray; **always idle when indeterminate** (never emit fake chips). */
 export type PiSessionTone = "running" | "waiting" | "error" | "idle"
 
 export interface PiSidebarStatus {
   tone: PiSessionTone
-  /** 主区标题行「运行中」chip 只在该值 true 时显示（移动顶栏/桌面主区共用） */
+  /** Main header "Running" chip shows only when true (shared by mobile top bar / desktop main area) */
   showChip: boolean
-  /** 可访问名称（aria-label） */
+  /** Accessible name (aria-label) */
   label: string
 }
 
@@ -103,39 +104,39 @@ export interface PiSidebarDevice {
   name: string
   online: boolean
   platform?: string
-  /** 当前侧栏绑定的设备 */
+  /** Device currently bound to the sidebar */
   current: boolean
-  /** 设备菜单右端状态字（在线/离线/当前），缺省由组件按 online/current 生成 */
+  /** Trailing status text in device menu (Online/Offline/Current); defaults from online/current in component */
   statusLabel?: string
 }
 
 export interface PiSidebarSession {
-  /** 稳定本地 key = deviceId::roomId/sessionId（pin/archive 持久化用） */
+  /** Stable local key = deviceId::roomId/sessionId (for pin/archive persistence) */
   key: string
   id: string
   title: string
   status: PiSidebarStatus
-  /** 绝对时间；时间标签由 model 的 relativeTimeLabel 生成（见 timeLabel） */
+  /** Absolute time; time label produced by relativeTimeLabel in model (see timeLabel) */
   eventAt?: number
   timeLabel: string
-  /** Full timestamp (model's fullTimeLabel, e.g. "2026年11月4日 21:07") for the hover
+  /** Full timestamp (model's fullTimeLabel, e.g. "Nov 4, 2026 21:07") for the hover
    *  card and the accessible row label, so same-title stored rows stay
    *  distinguishable (D-3). Absent = host did not fill it; label falls back
    *  to the title alone. */
   dateTimeLabel?: string
-  /** 会话事件流一句人话（移动列表第二行/气泡副行用）；无事件时必须为空，不编造 */
+  /** Concise session event summary (second line of mobile list / hover card subline); must be empty when no events, never fabricated */
   summary?: string
-  /** 一行实时状态全句（设计 D §2.2 的 roomStatusLine 输出；悬停气泡加行用）。缺省 = 宿主没接状态面，气泡不加行 */
+  /** Full live status sentence (roomStatusLine output from design D §2.2; extra line in hover card). Omitted = host hasn't wired status surface, skip line */
   statusLine?: string
   cwd: string
-  /** 仓库全名（如 your-org/Pi-Remote）；未知留空 */
+  /** Full repo name (e.g. your-org/Pi-Remote); empty if unknown */
   repo?: string
   deviceName?: string
-  /** 当前选中会话（空心圆/中性行底） */
+  /** Currently selected session (hollow circle / neutral row bg) */
   selected: boolean
   pinned: boolean
   archived: boolean
-  /** 分组 id（工作区/未分组）；置顶组由 model 重排 */
+  /** Group id (workspace / ungrouped); pinned group reordered by model */
   groupId: string
   /** Content encryption state from the relay roster (crypto Phase 3): true = end-to-end encrypted room,
    *  false = legacy plaintext room (old device, bodies readable by the relay), undefined = relay did not say. */
@@ -151,26 +152,26 @@ export interface PiSidebarGroup {
   id: string
   kind: PiSidebarGroupKind
   label: string
-  /** 工作区默认展示名（重命名后保留用于占位与恢复默认） */
+  /** Default workspace display name (retained after rename for placeholder and reset) */
   defaultLabel?: string
-  /** 是否使用了本机自定义工作区名 */
+  /** Whether a local custom workspace name is active */
   customLabel?: boolean
-  /** 所属设备 id（用于工作区快捷新建会话） */
+  /** Owning device id (for quick new session in workspace) */
   deviceId?: string
-  /** 工作区组 = 项目文件夹；无 cwd 组用 "未分组" */
+  /** Workspace group = project folder; groups without cwd use "Ungrouped" */
   cwd?: string
   collapsed: boolean
   sessions: PiSidebarSession[]
-  /** 组计数（组内会话数；置顶组=置顶数；归档组=归档数） */
+  /** Group count (sessions in group; pinned group = pinned count; archive group = archived count) */
   count: number
   /** Rows hidden by the per-group cap (sidebarGroups "more"); > 0 renders a
-   *  "更多 N" expand row (D-3: capped groups were unreachable past row 5). */
+   *  "More N" expand row (D-3: capped groups were unreachable past row 5). */
   more?: number
-  /** The group is currently expanded past the cap; renders a "收起" row. */
+  /** The group is currently expanded past the cap; renders a "Collapse" row. */
   expanded?: boolean
 }
 
-/** Codex 扩展位：RunLocation/本地页入口（扩展/代码审查/计划任务/技能）以行数据注入，不复制共享核。 */
+/** Codex extension slot: RunLocation / local page entries (extensions / code review / schedules / skills) injected as row data without duplicating shared core. */
 export interface PiSidebarLocalPage {
   id: string
   label: string
@@ -211,44 +212,44 @@ export interface PiSidebarSearchState {
   open: boolean
   query: string
   results?: PiSidebarSearchResult[]
-  /** A-3: 正文匹配块（宿主在选中设备上搜正文后给；不给 = 没有正文组） */
+  /** A-3: body match blocks (supplied by host after searching bodies on selected device; omitted = no body group) */
   body?: PiSidebarSearchBody
 }
 
-/** 侧栏全部输入（宿主只传数据/动作/slots；视觉由 style×theme 决定）。 */
+/** Full sidebar inputs (host passes data/actions/slots only; visuals determined by style x theme). */
 export interface PiSidebarData {
   /** Visual style = host UI (always "cursor"). */
   style: PiSidebarStyle
-  /** 明暗跟随宿主主题（PiRoot 的 data-pi-theme） */
+  /** Light/dark follows host theme (PiRoot data-pi-theme) */
   theme: PiSidebarTheme
-  /** 底部身份行 = 中转服务器名（不是用户名）；空串时组件用 hostname 兜底由宿主/model 处理 */
+  /** Bottom identity row = relay server name (not username); when empty, component/model falls back to hostname */
   serverName: string
-  /** tooltip 全 URL（可选；不展示在行内） */
+  /** Full URL tooltip (optional; not shown inline) */
   serverUrl?: string
-  /** relay 在线状态（身份行/设备在线点用真实数据，不虚构） */
+  /** Relay online status (real data used for identity row / device online dots; never fabricated) */
   online: boolean
   devices: PiSidebarDevice[]
   selectedDeviceId: string | null
-  /** 设备菜单是否展开（受控，宿主/组件状态） */
+  /** Device menu open state (controlled, host/component state) */
   deviceMenuOpen?: boolean
   groups: PiSidebarGroup[]
-  /** 收件箱入口（设计 D §1）：待答行角标数 = attention 清单的 waiting+error+done 之和
-   *  （与账本 pending 数恒等，计数只出 attention 单一出口）；缺省 = 不渲染待答行。 */
+  /** Inbox entry (design D §1): needs-reply badge = waiting+error+done from attention list
+   *  (identical to ledger pending count, single attention exit); omitted = don't render inbox row. */
   inboxCount?: number
-  /** Codex 扩展位：本地页入口（可为空） */
+  /** Codex extension slot: local page entries (nullable) */
   localPages?: PiSidebarLocalPage[]
   newSessionLabel?: string
-  /** 侧栏当前宽度（px，已 clamp）与折叠态 */
+  /** Current sidebar width (px, clamped) and collapsed state */
   width: number
   collapsed: boolean
   search: PiSidebarSearchState
-  /** 周期刷新时间标签用（useNow）；缺省 Date.now() */
+  /** Periodic refresh for time labels (useNow); defaults to Date.now() */
   now?: number
 }
 
 export type PiSidebarPlainRow = "workspace" | "archive"
 
-/** 侧栏动作（宿主实现数据/路由；组件不直接碰 relay/localStorage）。 */
+/** Sidebar actions (host implements data/routing; component never touches relay/localStorage directly). */
 export interface PiSidebarActions {
   selectSession: (sessionKey: string) => void
   newSession: () => void
@@ -258,37 +259,37 @@ export interface PiSidebarActions {
   openDeviceHub?: () => void
   back?: () => void
   forward?: () => void
-  /** 置顶/归档（本机状态；诚实提示见 PI_SIDEBAR_COPY） */
+  /** Pin/archive (local state; honest notice in PI_SIDEBAR_COPY) */
   togglePin: (sessionKey: string) => void
   toggleArchive: (sessionKey: string) => void
-  /** 在工作区组目录新建会话（组头 + / 工作区菜单） */
+  /** Create new session in workspace directory (group header + / workspace menu) */
   newSessionInGroup?: (group: PiSidebarGroup) => void
-  /** 分组折叠；plain 行「工作区」=全部展开/收起 */
+  /** Group collapse; plain row "Workspaces" = expand/collapse all */
   toggleGroup: (groupId: string) => void
-  /** Expand/collapse a group's capped row list ("更多 N" / "收起"); groupId is
+  /** Expand/collapse a group's capped row list ("More N" / "Collapse"); groupId is
    *  the sidebarGroups key (deviceId:cwd). Optional: shells that never cap
    *  their groups may omit it, and the sections render no expand row. */
   toggleExpanded?: (groupId: string) => void
   togglePlainRow?: (row: PiSidebarPlainRow) => void
-  /** 搜索 = 既有命令面板/搜索（spec §6.7）；默认无常驻输入框 */
+  /** Search = existing command palette/search (spec §6.7); no persistent input box by default */
   openSearch: () => void
   closeSearch: () => void
   setSearchQuery?: (query: string) => void
-  /** A-3: 打开一条正文命中（按 hit id；宿主保存最近一页命中并走打开会话路径） */
+  /** A-3: open a body match (by hit id; host retains last page of hits and navigates to session) */
   selectBodyHit?: (hitId: string) => void
   openSettings: () => void
-  /** 调宽（拖拽结束/键盘微调）；组件先 clamp 再回调 */
+  /** Resize (end of drag / keyboard nudge); component clamps before callback */
   resize: (width: number) => void
   toggleCollapse: () => void
-  /** Codex 扩展位：选中本地页（可选） */
+  /** Codex extension slot: select local page (optional) */
   selectLocalPage?: (pageId: string) => void
-  /** 归档视图（本地归档列表；可选） */
+  /** Archive view (local archive list; optional) */
   openArchiveView?: () => void
-  /** 收件箱视图（设计 D §1：全局待答清单；可选） */
+  /** Inbox view (design D §1: global needs-reply list; optional) */
   openInbox?: () => void
 }
 
-/** 扩展位（Codex 标题栏 tab / RunLocation / 变体自定义入口）；共享核只给挂载点。 */
+/** Extension slots (Codex title bar tab / RunLocation / variant custom entries); shared core exposes mount points only. */
 export interface PiSidebarSlots {
   beforePlainRows?: ReactNode
   beforeGroups?: ReactNode
@@ -297,26 +298,26 @@ export interface PiSidebarSlots {
   identityExtra?: ReactNode
 }
 
-/** UnifiedSidebar 组件 props（claude-dev 实现；宿主三套只传 style=自身）。 */
+/** UnifiedSidebar component props (implemented by claude-dev; all three hosts pass style=self). */
 export interface PiSidebarProps {
   data: PiSidebarData
   actions: PiSidebarActions
   slots?: PiSidebarSlots
   className?: string
-  /** 悬停行变化（气泡/预览卡由组件内部处理；宿主可做预取） */
+  /** Hovered row changed (tooltip/preview card handled internally by component; host may prefetch) */
   onHoverSession?: (sessionKey: string | null) => void
 }
 
-/** 别名：spec 中组件名 UnifiedSidebar。 */
+/** Alias: component name UnifiedSidebar in spec. */
 export type UnifiedSidebarProps = PiSidebarProps
 
-/** 逐字诚实提示（spec §6.4/§6.5；设置脚注/行 title/归档空态共用）。 */
+/** Verbatim honest notices (spec §6.4/§6.5; shared by settings footer / row title / archive empty state). */
 export const PI_SIDEBAR_COPY = {
-  pinHint: "已置顶",
-  pinTitle: "置顶仅保存在本机浏览器，不同步到其他设备",
-  archiveHint: "已归档",
-  archiveTitle: "归档仅在本机隐藏，不会修改或同步到其他设备",
-  archiveEmpty: "本机暂无归档",
-  archiveViewTitle: "归档的会话会显示在这里（仅本机）",
-  settingsFootnote: "置顶与归档目前只保存在本机浏览器，不会修改或同步到其他设备；后续 pi 支持后再接真实能力。",
+  pinHint: t("Pinned"),
+  pinTitle: t("Pins are saved only in this local browser and are not synced to other devices"),
+  archiveHint: t("Archived"),
+  archiveTitle: t("Archived sessions are hidden only on this device and are not modified or synced to other devices"),
+  archiveEmpty: t("No local archives yet"),
+  archiveViewTitle: t("Archived sessions appear here (this device only)"),
+  settingsFootnote: t("Pins and archives are currently saved only in this local browser; they are not modified or synced to other devices. Connect to the actual functionality once pi support is available."),
 } as const

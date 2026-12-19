@@ -354,15 +354,15 @@ test("Desktop & Mobile ModelPage place provider toolbar on headerActions and dis
   const modalsSrc = fs.readFileSync(path.join(ROOT, "ui", "src", "pi", "settings", "ConfigModals.tsx"), "utf8");
 
   for (const [label, src] of [["desktop ModelPage", desktopSrc], ["mobile ModelPage", mobileSrc]]) {
-    assert.ok(src.includes('label="供应商"') && src.includes("headerActions={"), `${label} must place global provider actions in "供应商" headerActions`);
+    assert.ok(src.includes('label={t("Provider")}') && src.includes("headerActions={"), `${label} must place global provider actions in "Provider" headerActions`);
     assert.ok(src.includes('"fetch_provider_models"'), `${label} must invoke host-side fetch_provider_models RPC`);
     assert.ok(src.includes('"upsert_provider_models"'), `${label} must invoke batch upsert_provider_models RPC`);
     assert.ok(src.includes("ProviderModelsFetchModal"), `${label} must render ProviderModelsFetchModal`);
-    assert.ok(src.includes("拉取模型"), `${label} must render per-provider 拉取模型 button`);
-    const fetchIdx = src.indexOf('title="拉取模型"');
-    const addIdx = src.indexOf('title="添加模型"');
-    const cfgIdx = src.indexOf('title="配置"', addIdx);
-    assert.ok(fetchIdx > 0 && addIdx > fetchIdx && cfgIdx > addIdx, `${label} must place 拉取模型 and 添加模型 to the left of 配置 in the provider header row`);
+    assert.ok(src.includes("Fetch models"), `${label} must render per-provider Fetch models button`);
+    const fetchIdx = src.indexOf('title={t("Fetch models")}');
+    const addIdx = src.indexOf('title={t("Add model")}');
+    const cfgIdx = src.indexOf('title={t("Configure")}', addIdx);
+    assert.ok(fetchIdx > 0 && addIdx > fetchIdx && cfgIdx > addIdx, `${label} must place Fetch models and Add model to the left of Configure in the provider header row`);
     assert.ok(!/\bfetch\s*\(/.test(src), `${label} must NOT call browser fetch() directly for provider discovery`);
   }
 

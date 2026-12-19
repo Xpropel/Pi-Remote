@@ -14,43 +14,43 @@ import type { MenuKind } from "@/components/kit"
 import { createPiLayerStore, PI_LAYERS_EMPTY, type PiLayerKind, type PiLayerSnapshot, type PiLayerStore } from "@/pi/model/layers"
 
 /*
- * P4 交互层的共享契约（R2/p4-lanes.md §1）。只放逻辑、context 和 hook（不写 JSX，免得和部件文件混在一起）：
- *   1. 静态态：部件的 `static` prop 优先；没传时取 PiStaticContext（开发画廊的舞台给整屏提供 true，产品和可交互路由不提供 = false）。
- *      静态态下部件必须和冻结版逐像素一致：不接 Radix、不 portal、不挂监听、不抢焦点。
- *   2. 受控 open：`open` 给了就受控，没给就由部件自己管（usePiControllableOpen）；状态变化一律经 onOpenChange 通知。
- *   3. 浮层登记：可交互的菜单 / 浮层打开时 usePiLayer 登记，外壳（usePiShellShortcuts）据此拼 Esc 分层与 ⌘ 快捷键的开关。
- *   4. 模态的背后：usePiInertOthers 给浮层以外的兄弟节点（沿祖先一路到 body）加 inert（design §4.7「背后加 inert」）。
- *   5. 焦点：打开时进 piInitialFocusOf 选出的元素，关闭后回触发元素；触发元素已不在页面上时回 [data-pi-focus-fallback]（顶栏标题）。
- *   6. 菜单行为层：PiMenu 里的菜单内容用 usePiMenuSurface() 拿 kit MenuSurface 的 kind（dropdown / context），其余为 static。
+ * Shared contract for P4 interactive layers (R2/p4-lanes.md section 1). Logic, contexts, and hooks only (no JSX so component files stay clean):
+ *   1. Static mode: component `static` prop wins; otherwise read PiStaticContext (gallery stage provides true; product and interactive routes default to false).
+ *      In static mode components must match frozen screenshots pixel-for-pixel: no Radix, no portal, no listeners, no focus capture.
+ *   2. Controlled open: if `open` is provided it is controlled; otherwise managed internally (usePiControllableOpen); changes always notify onOpenChange.
+ *   3. Layer registration: interactive menus/overlays register via usePiLayer so shell shortcuts (usePiShellShortcuts) can layer Esc and Cmd toggles.
+ *   4. Inert background for modals: usePiInertOthers marks siblings outside the overlay (walking ancestors up to body) inert (design section 4.7).
+ *   5. Focus: enters the element selected by piInitialFocusOf on open, returns to trigger on close; falls back to [data-pi-focus-fallback] (topbar title) if trigger is gone.
+ *   6. Menu behavior layer: contents inside PiMenu call usePiMenuSurface() to get kit MenuSurface kind (dropdown / context); everything else gets static.
  */
 
-/* ======================= 1. 静态态 ======================= */
+/* ======================= 1. Static Mode ======================= */
 
 const PiStaticContext = createContext(false)
 
-/** 整棵子树的部件默认按静态态渲染（开发画廊的舞台用）；value = false 可在静态子树里局部恢复可交互 */
+/** Renders the entire subtree in static mode by default (for gallery stages); value = false locally restores interactivity inside a static subtree */
 export function PiStaticProvider({ value = true, children }: { value?: boolean; children?: ReactNode }) {
   return createElement(PiStaticContext.Provider, { value }, children)
 }
 
-/** 部件是否按静态态渲染：显式 prop 优先，否则取 context（默认 false = 可交互） */
+/** Whether this component renders statically: explicit prop wins, otherwise reads context (default false = interactive) */
 export function usePiStatic(explicit?: boolean): boolean {
   const fromContext = useContext(PiStaticContext)
   return explicit ?? fromContext
 }
 
-/** 所有浮层部件共用的三个 prop（P4 契约） */
+/** Three shared props across all overlay components (P4 contract) */
 export interface PiOverlayControl {
-  /** 受控的打开状态；不传 = 部件自己管（PiSheet / PiDialog 不传时按"渲染即打开"） */
+  /** Controlled open state; omitted = self-managed (PiSheet / PiDialog treat omission as open-on-render) */
   open?: boolean
   onOpenChange?: (open: boolean) => void
-  /** true = 静态态（画廊截图）：和冻结版逐像素一致，不可交互。不传时取 PiStaticContext */
+  /** true = static mode (gallery screenshot): pixel-identical to frozen version, non-interactive. Defaults to PiStaticContext */
   static?: boolean
 }
 
-/* ======================= 2. 受控 / 非受控 ======================= */
+/* ======================= 2. Controlled / Uncontrolled ======================= */
 
-/** open 给了就受控；没给就用内部状态（初值 defaultOpen）。返回的 setter 两种情况都会调 onOpenChange */
+/** Controlled when `open` is provided; otherwise internal state (initial defaultOpen). Returned setter calls onOpenChange in both cases */
 export function usePiControllableOpen(
   open: boolean | undefined,
   onOpenChange: ((open: boolean) => void) | undefined,
@@ -72,17 +72,17 @@ export function usePiControllableOpen(
   return [controlled ? open : inner, set]
 }
 
-/* ======================= 3. 浮层登记 ======================= */
+/* ======================= 3. Layer Registration ======================= */
 
 const PiLayerContext = createContext<PiLayerStore | null>(null)
 
-/** 外壳根上放一个；没有 provider 时 usePiLayer 什么都不做、usePiLayerState 恒为空 */
+/** Mount once at shell root; without a provider, usePiLayer no-ops and usePiLayerState is always empty */
 export function PiLayerProvider({ children }: { children?: ReactNode }) {
   const [store] = useState(createPiLayerStore)
   return createElement(PiLayerContext.Provider, { value: store }, children)
 }
 
-/** active 期间登记一层；close 是 Esc 落到这一层时的关闭函数（总是调用最新传入的那个） */
+/** Registers a layer while active; close is called when Esc hits this layer (always invokes the latest callback) */
 export function usePiLayer(active: boolean, kind: PiLayerKind, close?: () => void): void {
   const store = useContext(PiLayerContext)
   const latest = useRef(close)
@@ -101,11 +101,11 @@ const noSubscribe = () => () => {}
 const emptySnapshot = () => PI_LAYERS_EMPTY
 
 export interface PiLayerState extends PiLayerSnapshot {
-  /** 关掉 kind 类里最后打开的一层；返回是否关了 */
+  /** Closes the topmost open layer of the given kind; returns whether anything closed */
   closeTop: (kind: PiLayerKind) => boolean
 }
 
-/** 外壳读：现在有没有菜单 / 浮层开着，以及按层关闭 */
+/** Read by shell: whether any menu/overlay is open, plus close-by-layer helper */
 export function usePiLayerState(): PiLayerState {
   const store = useContext(PiLayerContext)
   const snapshot = useSyncExternalStore(store ? store.subscribe : noSubscribe, store ? store.getSnapshot : emptySnapshot, emptySnapshot)
@@ -113,20 +113,20 @@ export function usePiLayerState(): PiLayerState {
   return { ...snapshot, closeTop }
 }
 
-/* ======================= 4. 模态背后加 inert ======================= */
+/* ======================= 4. Background Inert for Modals ======================= */
 
-/** 不动的节点：脚本样式类、Radix 的焦点哨兵（FocusScope 靠它们把焦点圈在浮层里） */
+/** Nodes left untouched: script/style elements and Radix focus guards (FocusScope uses them to trap focus inside overlays) */
 function keepLive(el: Element): boolean {
   const tag = el.tagName
   return tag === "SCRIPT" || tag === "STYLE" || tag === "LINK" || tag === "TEMPLATE" || tag === "NOSCRIPT" || el.hasAttribute("data-radix-focus-guard")
 }
 
-/** 每个节点被几层模态设了 inert（嵌套模态各自恢复，最后一层关掉才去掉） */
+/** Number of modal layers marking each element inert (nested modals restore independently; removed only when the last closes) */
 const inertCount = new WeakMap<Element, number>()
 
 /**
- * 给 target 以外的兄弟节点加 inert：从 target 往上，每一级的兄弟都加，直到 boundary（默认 body）。
- * 原本就有 inert、不是这里加的节点不碰。返回恢复函数。
+ * Marks siblings outside target inert, walking up ancestors to boundary (default body).
+ * Leaves elements that were already inert untouched. Returns a cleanup function.
  */
 export function piInertOthers(target: Element, boundary: Element = target.ownerDocument.body): () => void {
   const marked: Element[] = []
@@ -159,8 +159,8 @@ export function piInertOthers(target: Element, boundary: Element = target.ownerD
 }
 
 /**
- * active 期间给浮层根加"背后 inert"。传元素本身（用 useState 的 setter 当 callback ref）：
- * Radix Portal 要等挂载后的下一次渲染才把内容放进 body，ref 对象拿不到这个时机。
+ * Applies background inert while active. Pass the element itself (use a useState setter as callback ref):
+ * Radix Portal mounts content into body on the render after mount, so a ref object misses that timing.
  */
 export function usePiInertOthers(el: Element | null, active: boolean): void {
   useEffect(() => {
@@ -169,7 +169,7 @@ export function usePiInertOthers(el: Element | null, active: boolean): void {
   }, [el, active])
 }
 
-/* ======================= 5. 焦点 ======================= */
+/* ======================= 5. Focus ======================= */
 
 const TABBABLE =
   'button:not([disabled]), [href], input:not([disabled]):not([type="hidden"]), select:not([disabled]), textarea:not([disabled]), [tabindex]:not([tabindex="-1"]), [contenteditable="true"]'
@@ -180,9 +180,9 @@ const first = (root: HTMLElement, selector: string, skip?: (el: HTMLElement) => 
   Array.from(root.querySelectorAll<HTMLElement>(selector)).find((el) => shown(el) && !skip?.(el)) ?? null
 
 /**
- * 浮层打开时焦点进哪（design §4.7 焦点表）：
- *   [data-pi-autofocus]（调用方点名，如危险确认弹窗的"取消"）→ 第一个输入框 →（弹窗）主按钮 [data-pi-primary]
- *   → 第一个可聚焦元素（弹窗的 × 排到最后）→ null（调用方退回浮层容器本身）
+ * Initial focus target when an overlay opens (design section 4.7 focus table):
+ *   [data-pi-autofocus] (caller-designated, e.g. Cancel on destructive confirm) -> first text input -> (dialog) primary button [data-pi-primary]
+ *   -> first focusable element (dialog close button last) -> null (caller falls back to overlay container itself)
  */
 export function piInitialFocusOf(root: HTMLElement, kind: "dialog" | "sheet"): HTMLElement | null {
   const isClose = (el: HTMLElement) => el.hasAttribute("data-pi-dialog-close")
@@ -195,20 +195,20 @@ export function piInitialFocusOf(root: HTMLElement, kind: "dialog" | "sheet"): H
   )
 }
 
-/** 触发元素已不在页面上时焦点的去处：顶栏标题（PiTopBar 标了 [data-pi-focus-fallback]） */
+/** Fallback focus target if trigger is no longer in the DOM: topbar title (PiTopBar marks [data-pi-focus-fallback]) */
 export function piFocusFallback(doc: Document = document): HTMLElement | null {
   return Array.from(doc.querySelectorAll<HTMLElement>("[data-pi-focus-fallback]")).find(shown) ?? null
 }
 
-/** 关闭后焦点回哪：元素，或者打开时才算得出来的元素 */
+/** Where focus returns on close: an element, or a callback resolved at close time */
 export type PiReturnFocus = HTMLElement | null | (() => HTMLElement | null)
 
 const usable = (el: HTMLElement | null | undefined): el is HTMLElement => !!el && el.isConnected && !el.closest("[inert]")
 
 /**
- * PiOverlay（PiDialog / PiSheet / 命令面板 / 灯箱）的焦点进出（Radix Dialog 的 onOpenAutoFocus / onCloseAutoFocus）：
- * 打开前记下当时的焦点元素（触发元素）；打开时按 piInitialFocusOf 进（kind = content 时进容器本身）；关闭时回 returnFocus → 记下的元素 → piFocusFallback。
- * 受控打开、没有 Radix Trigger 时 Radix 自己找不到触发元素，所以这里接管。
+ * Focus management for PiOverlay (PiDialog / PiSheet / command palette / lightbox) via Radix Dialog onOpenAutoFocus / onCloseAutoFocus:
+ * saves the active element before opening; enters via piInitialFocusOf on open (container itself when kind = content); restores returnFocus -> saved element -> piFocusFallback on close.
+ * Controlled opens without a Radix Trigger cannot locate the trigger automatically, so this handles it.
  */
 export function usePiDialogFocus(open: boolean, kind: "dialog" | "sheet" | "content", returnFocus?: PiReturnFocus) {
   const contentRef = useRef<HTMLDivElement>(null)
@@ -219,7 +219,7 @@ export function usePiDialogFocus(open: boolean, kind: "dialog" | "sheet" | "cont
     returnTo.current = returnFocus
     isOpen.current = open
   })
-  // 父组件直接卸掉浮层（没先把 open 置 false）时也要能归还焦点
+  // Still restore focus if parent unmounts overlay directly without setting open=false first
   useLayoutEffect(
     () => () => {
       isOpen.current = false
@@ -236,14 +236,14 @@ export function usePiDialogFocus(open: boolean, kind: "dialog" | "sheet" | "cont
       event.preventDefault()
       const root = contentRef.current
       if (!root) return
-      // content：焦点落在浮层容器本身（灯箱，design §4.7 焦点表）；其余按 piInitialFocusOf，找不到也落在容器上
+      // content: focus lands on overlay container itself (lightbox, design section 4.7 focus table); otherwise piInitialFocusOf, falling back to container
       ;((kind === "content" ? null : piInitialFocusOf(root, kind)) ?? root).focus({ preventScroll: true })
     },
     [kind],
   )
   const onCloseAutoFocus = useCallback((event: Event) => {
     event.preventDefault()
-    // Radix FocusScope 的卸载回调在 setTimeout 里发；开发模式 StrictMode 的模拟卸载会在浮层仍开着时触发它，这时不动焦点
+    // Radix FocusScope fires unmount cleanup in setTimeout; StrictMode's simulated unmount triggers it while still open, so leave focus alone then
     if (isOpen.current) return
     const given = returnTo.current
     const explicit = typeof given === "function" ? given() : given
@@ -254,16 +254,16 @@ export function usePiDialogFocus(open: boolean, kind: "dialog" | "sheet" | "cont
   return { contentRef, onOpenAutoFocus, onCloseAutoFocus }
 }
 
-/* ======================= 6. 菜单行为层 ======================= */
+/* ======================= 6. Menu Behavior Layer ======================= */
 
-/** 菜单内容拿到的行为层：传给 kit MenuSurface（`<MenuSurface {...usePiMenuSurface()} …>`） */
+/** Behavior layer passed to menu contents for kit MenuSurface (`<MenuSurface {...usePiMenuSurface()} ...>`) */
 export interface PiMenuSurfaceOptions {
   kind: MenuKind
   side?: "top" | "right" | "bottom" | "left"
   align?: "start" | "center" | "end"
   sideOffset?: number
   alignOffset?: number
-  /** ↑↓ 到头后绕回（PiMenu 里为 true） */
+  /** Wrap arrow navigation at ends (true inside PiMenu) */
   loop?: boolean
   onCloseAutoFocus?: (event: Event) => void
 }
@@ -271,12 +271,12 @@ export interface PiMenuSurfaceOptions {
 export const PI_STATIC_SURFACE: PiMenuSurfaceOptions = Object.freeze({ kind: "static" as MenuKind })
 export const PiMenuSurfaceContext = createContext<PiMenuSurfaceOptions>(PI_STATIC_SURFACE)
 
-/** 菜单内容部件用它决定 MenuSurface 的 kind：在 PiMenu 里 = dropdown / context，其余（静态态、画廊、sheet 里的同一组项）= static */
+/** Menu content components use this for MenuSurface kind: dropdown/context inside PiMenu; static everywhere else (static mode, gallery, reused inside sheets) */
 export function usePiMenuSurface(): PiMenuSurfaceOptions {
   return useContext(PiMenuSurfaceContext)
 }
 
-/** 菜单内容自己不想当 Radix Content 时（例如嵌在别的菜单 / sheet 里的同一组项），用它把子树恢复成 static */
+/** Resets a subtree back to static when menu content should not act as Radix Content (e.g. embedded inside another menu or sheet) */
 export function PiMenuStatic({ children }: { children?: ReactNode }) {
   return createElement(PiMenuSurfaceContext.Provider, { value: PI_STATIC_SURFACE }, children)
 }

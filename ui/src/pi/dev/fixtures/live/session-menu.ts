@@ -1,11 +1,11 @@
-/** a/session-menu：对 r-s4「整理 README 的配对步骤」（不是当前会话、不忙、已载入）打开会话菜单；当前仍是 r-s1。 */
+/** a/session-menu: opens the session menu for r-s4 "Clean up pairing steps in README" (inactive, idle, loaded); r-s1 remains current. */
 import { BASE, commandTable, PI_REMOTE } from "../shared.ts"
 import { MOCK_NOW, type PiLiveFixture } from "../types.ts"
 
 const fixture: PiLiveFixture = {
   id: "session-menu",
   now: MOCK_NOW,
-  note: "菜单目标 r-s4 是界面状态（右键 / 长按的行，#/live 的 seeds-a.ts），不在 relay 里。",
+  note: "Menu target r-s4 is UI state (right-click / long-press row, #/live seeds-a.ts), not in relay.",
   relay: {
     ...BASE,
     runCommand: commandTable({ get_git_branch: { branch: "main", repoRoot: PI_REMOTE, detached: false } }),

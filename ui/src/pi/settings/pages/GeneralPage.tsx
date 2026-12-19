@@ -1,13 +1,13 @@
 /**
- * 设置 › 通用（设计册第 3 节，v3 定稿）。
+ * Settings > General (design book section 3, v3 final).
  *
- * 状态口径：
- *   ○ 本机项（打开时进入 / 常驻搜索 / 语言 / 发送键 / 自动滚底 / 自动归档 / 语音两项）
- *     改完立即写入本机偏好并呈现；
- *   ● 插话投递 / 收尾投递 / 图片自动缩小：设备端 pi 设置，经 settings_set 写全局 settings.json；
- *     保存后需重启 pi 生效，成功提示带 reloadHint；
- *   ● 连接状态 / 服务器地址 / 连接诊断 / 重新配对：接真实 relay。
- *   ◌ 本页没有预留项。
+ * Status breakdown:
+ *   ○ Local prefs (start view / persistent search / language / send key / auto-scroll / auto-archive / two voice options)
+ *     write immediately to local storage and update UI;
+ *   ● Interjection delivery / follow-up delivery / auto-resize images: device-side pi settings written to global settings.json via settings_set;
+ *     requires restarting pi to apply, success toast includes reloadHint;
+ *   ● Connection status / server URL / diagnostics / re-pair: backed by live relay.
+ *   ◌ No reserved items on this page.
  *   (Conversation group: local preferences, but not the v2 settings store —
  *    read/written via cShared useSettingsPrefs/usePrefsWriter, the same dual
  *    PiPrefs + legacy-style path the composer settings popover uses.)
@@ -59,28 +59,29 @@ import {
   SettingsStatusDot,
   SettingsSwitch,
 } from "../ui"
+import { t, tpl } from "../../../i18n/index.ts"
 
 
 const START_VIEW_OPTIONS = [
-  { value: "last", label: "上次会话" },
-  { value: "list", label: "新建会话页" },
-  { value: "hub", label: "设备选择页" },
+  { value: "last", label: t("Last session") },
+  { value: "list", label: t("New session page") },
+  { value: "hub", label: t("Device selection page") },
 ] as const satisfies readonly { value: SettingsStartView; label: string }[]
 
 const SEND_KEY_OPTIONS = [
-  { value: "enter", label: "Enter 发送" },
-  { value: "ctrl-enter", label: "Ctrl + Enter 发送" },
+  { value: "enter", label: t("Enter to send") },
+  { value: "ctrl-enter", label: t("Ctrl + Enter to send") },
 ] as const satisfies readonly { value: SettingsSendKey; label: string }[]
 
 const AUTO_ARCHIVE_OPTIONS = [
-  { value: "never", label: "不自动" },
-  { value: "7d", label: "7 天后" },
-  { value: "30d", label: "30 天后" },
+  { value: "never", label: t("Never") },
+  { value: "7d", label: t("After 7 days") },
+  { value: "30d", label: t("After 30 days") },
 ] as const satisfies readonly { value: (typeof SETTINGS_AUTO_ARCHIVE)[number]; label: string }[]
 
 const DELIVERY_OPTIONS = [
-  { value: "one-at-a-time", label: "逐条发送" },
-  { value: "all", label: "全部一起" },
+  { value: "one-at-a-time", label: t("Send one at a time") },
+  { value: "all", label: t("Send all together") },
 ] as const satisfies readonly { value: SettingsDeliveryMode; label: string }[]
 
 const LANGUAGE_OPTIONS = SETTINGS_LANGUAGES.map((language) => ({ value: language, label: LANGUAGE_LABELS[language] })) as readonly {
@@ -89,9 +90,9 @@ const LANGUAGE_OPTIONS = SETTINGS_LANGUAGES.map((language) => ({ value: language
 }[]
 
 const APPROVAL_TIER_OPTIONS = [
-  { value: "high-risk", label: "只问高危操作" },
-  { value: "all-non-readonly", label: "所有非只读操作都问" },
-  { value: "list", label: "只问名单里的工具" },
+  { value: "high-risk", label: t("Ask only about high-risk actions") },
+  { value: "all-non-readonly", label: t("Ask about all non-read-only actions") },
+  { value: "list", label: t("Ask only about allowlisted tools") },
 ] as const satisfies readonly { value: PiApprovalGateTier; label: string }[]
 
 function serverAddress(): string {
@@ -142,7 +143,7 @@ export function GeneralPage() {
   const document = useSettingsDocument(relay)
   const writer = useSettingsWriter(relay)
   const connected = relay.authed && relay.browserOnline
-  const connectionText = connected ? `已连接 · ${serverDisplayName(relay.serverName, hostname())}` : relay.browserOnline ? "未连接" : "浏览器离线"
+  const connectionText = connected ? tpl`Connected · ${serverDisplayName(relay.serverName, hostname())}` : relay.browserOnline ? t("Not connected") : t("Browser offline")
   const dictationKeys = prefs.dictationShortcut.split(/\s+\+\s+/).filter(Boolean)
 
   const writeHint = readOnlyHintOf(document, writer)
@@ -161,7 +162,7 @@ export function GeneralPage() {
       if (settingsCommandsReady(relay) && relay.browserOnline) {
         await settingsRunCommand(relay, "get_host_diag")
         const ms = Math.max(1, Math.round((typeof performance !== "undefined" ? performance.now() : Date.now()) - started))
-        const text = `设备与中转连通 · ${ms} ms`
+        const text = tpl`Device and relay connected · ${ms} ms`
         setDiag({ phase: "ok", text })
         act.notify(text)
         return
@@ -171,65 +172,65 @@ export function GeneralPage() {
       const res = await fetch(probeUrl, { method: httpBase ? "GET" : "HEAD", cache: "no-store" })
       if (!res.ok) throw new Error(`HTTP ${res.status}`)
       const ms = Math.max(1, Math.round((typeof performance !== "undefined" ? performance.now() : Date.now()) - started))
-      const text = `中转服务器连通 · ${ms} ms`
+      const text = tpl`Relay server connected · ${ms} ms`
       setDiag({ phase: "ok", text })
       act.notify(text)
     } catch (error) {
       const msg = commandErrorText(error)
-      setDiag({ phase: "error", text: `诊断失败：${msg}` })
-      act.notify(`连接诊断失败：${msg}`, "bad")
+      setDiag({ phase: "error", text: tpl`Diagnostics failed: ${msg}` })
+      act.notify(tpl`Connection diagnostics failed: ${msg}`, "bad")
     }
   }
 
   return (
     <div className="settings-page" data-settings-page="general">
-      <SettingsPageTitle title="通用" />
+      <SettingsPageTitle title={t("General")} />
 
-      <SettingsGroup label="启动与导航" first>
+      <SettingsGroup label={t("Startup and navigation")} first>
         <SettingsRadioGroup
-          label="打开时进入"
+          label={t("Open on launch")}
           value={prefs.startView}
           options={START_VIEW_OPTIONS}
           onChange={(value) => act.setPref("startView", value)}
         />
-        <SettingsRow title="侧边栏常驻搜索框">
+        <SettingsRow title={t("Keep search box visible in sidebar")}>
           <SettingsSwitch
-            label="侧边栏常驻搜索框"
+            label={t("Keep search box visible in sidebar")}
             checked={prefs.sidebarPersistentSearch}
             onChange={(checked) => act.setPref("sidebarPersistentSearch", checked)}
           />
         </SettingsRow>
         <SettingsSelect
-          label="界面语言"
+          label={t("Interface language")}
           value={prefs.language}
           options={LANGUAGE_OPTIONS}
           onChange={(value) => act.setPref("language", value)}
         />
       </SettingsGroup>
 
-      <SettingsGroup label="发送与会话">
+      <SettingsGroup label={t("Sending and sessions")}>
         <SettingsRadioGroup
-          label="发送消息"
+          label={t("Send messages")}
           value={prefs.sendKey}
           options={SEND_KEY_OPTIONS}
           onChange={(value) => act.setPref("sendKey", value)}
         />
-        <SettingsRow title="生成时自动滚到底部">
+        <SettingsRow title={t("Automatically scroll to bottom while generating")}>
           <SettingsSwitch
-            label="生成时自动滚到底部"
+            label={t("Automatically scroll to bottom while generating")}
             checked={prefs.autoScroll}
             onChange={(checked) => act.setPref("autoScroll", checked)}
           />
         </SettingsRow>
         <SettingsInlineRadio
-          label="已完成会话自动归档"
+          label={t("Automatically archive completed sessions")}
           value={prefs.autoArchive}
           options={AUTO_ARCHIVE_OPTIONS}
           onChange={(value) => act.setPref("autoArchive", value)}
         />
         <SettingsRadioGroup
-          label="插话消息投递"
-          tooltip="模型生成期间发送新消息时的投递策略（逐条插入或合并发送）；写入设备 settings.json，重启 Pi 后生效。"
+          label={t("Steering message delivery")}
+          tooltip={t("Delivery strategy for new messages sent while the model is generating (insert one at a time or merge and send); written to the device's settings.json and takes effect after restarting Pi.")}
           value={steering}
           options={DELIVERY_OPTIONS}
           disabled={writeDisabled}
@@ -238,8 +239,8 @@ export function GeneralPage() {
           }}
         />
         <SettingsRadioGroup
-          label="收尾消息投递"
-          tooltip="模型本轮生成结束后排队消息的投递策略；写入设备 settings.json，重启 Pi 后生效。"
+          label={t("Follow-up message delivery")}
+          tooltip={t("Delivery strategy for queued messages after the model finishes generating this turn; written to the device's settings.json and takes effect after restarting Pi.")}
           value={followUp}
           options={DELIVERY_OPTIONS}
           disabled={writeDisabled}
@@ -248,11 +249,11 @@ export function GeneralPage() {
           }}
         />
         <SettingsRow
-          title="发送图片前自动缩小"
-          tooltip="发送前将超尺寸图片等比压缩至 2000px 以内以降低上下文占用；写入设备 settings.json，重启 Pi 后生效。"
+          title={t("Automatically resize images before sending")}
+          tooltip={t("Before sending, proportionally compress oversized images to within 2000px to reduce context usage; written to the device's settings.json and takes effect after restarting Pi.")}
         >
           <SettingsSwitch
-            label="发送图片前自动缩小"
+            label={t("Automatically resize images before sending")}
             checked={autoResize === true}
             disabled={writeDisabled || autoResize === null}
             onChange={(checked) => {
@@ -264,29 +265,29 @@ export function GeneralPage() {
       <SettingsWriteNote feedback={writer.feedback} fallback={writeHint} />
 
       <SettingsGroup
-        label="对话"
+        label={t("Conversation")}
         description={
           identityRequired
-            ? "这三项开关归设备所有。当前观看端没有可用的身份，读不到设备上的真实状态；本机保存的值不是设备状态，所以不在这里显示。"
+            ? t("These three toggles are device-owned. The current viewer has no available identity and cannot read the actual settings on the device. Values saved locally do not reflect the device's state, so they are not shown here.")
             : undefined
         }
       >
         {identityRequired ? (
           <SettingsActionRow
-            title="启用观看端身份"
-            description="启用后，这里会显示并修改设备上的真实开关状态"
+            title={t("Enable viewer identity")}
+            description={t("When enabled, this will show and let you change the actual toggle states on the device")}
             onClick={() => setPage("devices")}
           />
         ) : null}
         <SettingsRow
-          title="允许智能体向我提问"
-          tooltip="允许模型调用 ask_user 工具向当前网页发起单选、多选或填空提问。"
+          title={t("Allow the agent to ask me questions")}
+          tooltip={t("Allow the model to use the ask_user tool to ask the current webpage a single-choice, multiple-choice, or free-text question.")}
         >
           {identityRequired ? (
-            <span className="settings-value">需先启用身份</span>
+            <span className="settings-value">{t("Enable identity first")}</span>
           ) : (
             <SettingsSwitch
-              label="允许智能体向我提问"
+              label={t("Allow the agent to ask me questions")}
               checked={conversation.askUser}
               disabled={switchesPending}
               onChange={(checked) => writeConversation({ askUser: checked })}
@@ -294,14 +295,14 @@ export function GeneralPage() {
           )}
         </SettingsRow>
         <SettingsRow
-          title="在网页上回答电脑上的确认框"
-          tooltip="将设备终端弹出的确认框转发到网页端作答；关闭后仅能在设备终端内确认。"
+          title={t("Answer confirmation prompts on your computer from the web")}
+          tooltip={t("Forward confirmation dialogs shown in the device terminal to the webpage for a response; when disabled, confirmation is only possible in the device terminal.")}
         >
           {identityRequired ? (
-            <span className="settings-value">需先启用身份</span>
+            <span className="settings-value">{t("Enable identity first")}</span>
           ) : (
             <SettingsSwitch
-              label="在网页上回答电脑上的确认框"
+              label={t("Answer confirmation prompts on your computer from the web")}
               checked={conversation.dialogRemote}
               disabled={switchesPending}
               onChange={(checked) => writeConversation({ dialogRemote: checked })}
@@ -309,14 +310,14 @@ export function GeneralPage() {
           )}
         </SettingsRow>
         <SettingsRow
-          title="工具执行审批门"
-          tooltip="执行受控工具前先暂停并请求你的批准；与终端确认框转发相互独立。"
+          title={t("Tool execution approval gate")}
+          tooltip={t("Pause and request your approval before running controlled tools; this is independent of forwarding terminal confirmation dialogs.")}
         >
           {identityRequired ? (
-            <span className="settings-value">需先启用身份</span>
+            <span className="settings-value">{t("Enable identity first")}</span>
           ) : (
             <SettingsSwitch
-              label="工具执行审批门"
+              label={t("Tool execution approval gate")}
               checked={conversation.approvalGate}
               disabled={switchesPending}
               onChange={(checked) => writeConversation({ approvalGate: checked })}
@@ -325,15 +326,15 @@ export function GeneralPage() {
         </SettingsRow>
         {identityRequired ? (
           <SettingsRow
-            title="审批门问哪些工具"
-            tooltip="选择「只问名单里的工具」时，具体工具名单由设备端扩展配置维护。"
+            title={t("Which tools should the approval gate ask about?")}
+            tooltip={t("When “Ask only about listed tools” is selected, the specific tool list is managed by the device-side extension configuration.")}
           >
-            <span className="settings-value">需先启用身份</span>
+            <span className="settings-value">{t("Enable identity first")}</span>
           </SettingsRow>
         ) : (
           <SettingsRadioGroup
-            label="审批门问哪些工具"
-            tooltip="选择「只问名单里的工具」时，具体工具名单由设备端扩展配置维护。"
+            label={t("Which tools should the approval gate ask about?")}
+            tooltip={t("When “Ask only about listed tools” is selected, the specific tool list is managed by the device-side extension configuration.")}
             disabled={switchesPending}
             value={conversation.approvalGateTier}
             options={APPROVAL_TIER_OPTIONS}
@@ -342,17 +343,17 @@ export function GeneralPage() {
         )}
       </SettingsGroup>
 
-      <SettingsGroup label="语音输入">
-        <SettingsRow title="语音转文字">
+      <SettingsGroup label={t("Voice input")}>
+        <SettingsRow title={t("Speech-to-text")}>
           <SettingsSwitch
-            label="语音转文字"
+            label={t("Speech-to-text")}
             checked={prefs.speechToText}
             onChange={(checked) => act.setPref("speechToText", checked)}
           />
         </SettingsRow>
-        <SettingsRow title="听写快捷键">
+        <SettingsRow title={t("Dictation shortcut")}>
           <SettingsShortcutCapture
-            label="听写快捷键"
+            label={t("Dictation shortcut")}
             keys={dictationKeys}
             onChange={(keys) => act.setPref("dictationShortcut", keys.join(" + "))}
           />
@@ -360,29 +361,29 @@ export function GeneralPage() {
         <DesktopSttSettingsRows />
       </SettingsGroup>
 
-      <SettingsGroup label="中转服务器">
-        <SettingsRow title="连接状态">
+      <SettingsGroup label={t("Relay server")}>
+        <SettingsRow title={t("Connection status")}>
           <span className="settings-value">
             <SettingsStatusDot tone={connected ? "online" : "offline"} />
             {connectionText}
           </span>
         </SettingsRow>
-        <SettingsRow title="服务器地址">
+        <SettingsRow title={t("Server address")}>
           <span className="settings-value">{serverAddress()}</span>
         </SettingsRow>
         <SettingsActionBar
-          title="连接与配对"
+          title={t("Connection & pairing")}
           description={diag.text}
         >
           <SettingsActionButton
-            title="连接诊断"
-            label={diag.phase === "probing" ? "检测中…" : diag.phase === "ok" ? "重新诊断" : "连接诊断"}
+            title={t("Connection diagnostics")}
+            label={diag.phase === "probing" ? t("Checking…") : diag.phase === "ok" ? t("Run diagnostics again") : t("Connection diagnostics")}
             disabled={diag.phase === "probing"}
             onClick={() => {
               void runDiag()
             }}
           />
-          <SettingsActionButton title="重新配对" onClick={act.openPairing} />
+          <SettingsActionButton title={t("Pair again")} onClick={act.openPairing} />
         </SettingsActionBar>
       </SettingsGroup>
 
@@ -420,8 +421,8 @@ function GeneralRestartGroup({
     unsupportedReason: restart.target.reason,
   })
   const description = piUpdate.running
-    ? "正在更新 Pi，更新完成后会自动重启"
-    : banner.title !== "重启 Pi"
+    ? t("Updating Pi. It will restart automatically when the update is complete.")
+    : banner.title !== t("Restart Pi")
       ? `${banner.title} · ${banner.description}`
       : banner.description
   const barSummary =
@@ -433,28 +434,28 @@ function GeneralRestartGroup({
 
   return (
     <>
-      <SettingsGroup label="运行与重启">
+      <SettingsGroup label={t("Run & restart")}>
         <SettingsActionBar description={barSummary}>
           <SettingsActionButton
-            title="更新 Pi"
-            label={updateRow.canUpdate ? updateRow.actionLabel : piUpdate.checking ? "检查中…" : piUpdate.running ? "更新中…" : "检查更新"}
+            title={t("Update Pi")}
+            label={updateRow.canUpdate ? updateRow.actionLabel : piUpdate.checking ? t("Checking…") : piUpdate.running ? t("Updating…") : t("Check for updates")}
             tone={updateRow.canUpdate ? "primary" : "default"}
             hint={updateRow.description}
             disabled={updateRow.disabled}
             onClick={() => piUpdate.triggerPrimaryAction(restart.running)}
           />
           <SettingsActionButton
-            title="重启 Pi"
-            label={restart.running ? "重启中…" : banner.buttonLabel}
+            title={t("Restart Pi")}
+            label={restart.running ? t("Restarting…") : banner.buttonLabel}
             tone={restart.pendingRestart ? "primary" : "default"}
             hint={description}
             disabled={banner.buttonDisabled || piUpdate.running}
             onClick={restart.requestRestart}
           />
           <SettingsActionButton
-            title="设备端更新与系统操作"
-            label="系统操作"
-            hint="查看 Pi / 扩展 / Attach 版本矩阵，或执行重启设备端、更新设备端组件"
+            title={t("Device updates and system operations")}
+            label={t("System operations")}
+            hint={t("View the Pi / extension / Attach version matrix, or restart the device-side service or update device-side components")}
             onClick={onOpenDevices}
           />
         </SettingsActionBar>

@@ -9,15 +9,15 @@ import { PiRoot, PiSheet } from "@/components/pi/shared"
 export const piScreen: PiScreenMeta = {
   id: "attach-menu",
   area: "c",
-  title: "+ 菜单",
+  title: "+ menu",
   states: [
-    "键盘开着时（改为输入框上方浮层）",
-    "图片被拒（warning「这张图压到 128 KB 也放不下」，同 key 合并计数）",
-    "桌面拖入遮罩（「松开以添加图片」）",
-    "未载入会话（「命令…」禁用）",
+    "When keyboard is open (switches to popover above input)",
+    "Image rejected (warning \"This image couldn't fit under 128 KB\", deduped count)",
+    "Desktop drop overlay (\"Release to add image\")",
+    "Unloaded session (\"Commands…\" disabled)",
   ],
   notes:
-    "E05 E06 E07。菜单项：图片…（png / jpeg / gif / webp，最多 5 张）、文本文件…（64 KB 以内的 UTF-8 文本，插进输入框）—— 命令…、用量与费用 —— 脚注 @ 引用说明；去掉了现状的「不支持 @ 引用」错误底注。桌面从 + 上方弹出、宽 280；手机键盘收起时用底部 PiSheet，行 52。",
+    "E05 E06 E07. Menu items: Image… (png / jpeg / gif / webp, max 5), Text file… (UTF-8 up to 64 KB, inserted into input) — Commands…, Usage & cost — @ mention footnote (replaces the old \"@ mentions unsupported\" error footer). Desktop opens above + at 280px wide; phone uses bottom PiSheet with 52px rows when keyboard is closed.",
 }
 
 export default function Screen({ viewport, theme }: PiScreenProps) {
@@ -41,7 +41,7 @@ export default function Screen({ viewport, theme }: PiScreenProps) {
           roomId="r-s1"
           dock={dock}
           sheet={
-            <PiSheet static title="添加" bodyClassName="px-2">
+            <PiSheet static title="Add" bodyClassName="px-2">
               <PiAttachMenu variant={variant} bare />
             </PiSheet>
           }

@@ -1,16 +1,17 @@
 /**
- * 主机诊断（get_host_diag）的口径（PLAN §7.3 settings / 弹窗家族行、design B07「设置 › 设备 › 某台 › 诊断」）。
+ * Host diagnostics (`get_host_diag`) semantics (PLAN §7.3 settings / dialog family, design B07 "Settings > Devices > device > Diagnostics").
  *
- * 上半部分是从 conversation/HostDiagView.tsx 原样挪过来的纯函数（P5 第 2 轮，审查 P5-R1-1）：
- *  - 只消费 get_host_diag 的契约字段：piVersion / nodeVersion / platform / arch / extensionVersion / attach / tap / recentErrors / logTail；
- *  - 后端负责脱敏；前端仍不渲染任何未知字段，并对日志 / 错误文本做一次保守 token 遮罩；
- *  - 复制诊断只拼白名单字段。
- * 旧界面的 HostDiagView.tsx 改成从这里 import 并转出（一份实现）；新界面不能 import 旧 .tsx（test/pi-structure 第 7 条），所以放在 pi/model。
+ * Upper half holds pure helpers moved verbatim from conversation/HostDiagView.tsx (P5 round 2, review P5-R1-1):
+ *  - Consumes only allowlisted `get_host_diag` fields: piVersion / nodeVersion / platform / arch / extensionVersion / attach / tap / recentErrors / logTail;
+ *  - Backend handles redaction; frontend still ignores unknown fields and applies conservative token masking to logs/errors;
+ *  - Copy diagnostics includes allowlisted fields only.
+ * Legacy HostDiagView.tsx re-exports from here (single implementation); new UI cannot import legacy .tsx (test/pi-structure rule 7).
  *
- * 下半部分是新界面弹窗（PiHostDiagDialog）的视图口径：设备离线 / 加载中 / 不支持 / 出错 / 就绪五种，缺字段写"未提供"，不编字段（design §1.9）。
- * node --test 直接加载：相对导入带 .ts 扩展名，不 import tsx。
+ * Lower half defines PiHostDiagDialog view states: offline / loading / unsupported / error / ready; missing fields show "Not provided" (design §1.9).
+ * Directly loadable via node --test: relative imports include .ts extension and never import tsx.
  */
 import { errorCode } from "../../relay/devices.ts"
+import { t, tpl } from "../../i18n/index.ts"
 
 export type HostDiagAttach = {
   active: boolean | null
@@ -24,7 +25,7 @@ export type HostDiagRecentError = {
   at: number | null
 }
 
-/** 对话框观察 tap 健康度（扩展 get_host_diag 的 tap 字段）：failed = 自检判失效、已回退信号模式。 */
+/** Dialog observation tap health (`tap` field of `get_host_diag`): `failed` = self-check failed, fell back to signal mode. */
 export type HostDiagTap = {
   state: string
   captures: number | null
@@ -61,8 +62,8 @@ function versionField(value: unknown): string {
 }
 
 /**
- * 时间戳统一成毫秒：契约未写单位，实机 JSON 里 10 位秒和 13 位毫秒都可能出现。
- * ISO 字符串也接受；无法解析就留 null，界面显示“未提供”。
+ * Normalize timestamps to milliseconds: contract omits unit so real JSON may contain 10-digit seconds or 13-digit ms.
+ * Also accepts ISO strings; unparseable values stay null (UI shows "Not provided").
  */
 function timestampField(value: unknown): number | null {
   if (typeof value === "number" && Number.isFinite(value) && value > 0) {
@@ -76,8 +77,8 @@ function timestampField(value: unknown): number | null {
 }
 
 /**
- * 保守脱敏：后端已经脱敏，这里只挡常见 key=value / Bearer 形态，避免日志意外把令牌带上来。
- * 不处理自由文本里的裸 token（那需要后端保证），只在明确的键值/Bearer 上下文替换。
+ * Conservative redaction: backend already redacts; this catches common `key=value` / `Bearer` forms so logs never accidentally leak tokens.
+ * Leaves bare tokens in free text to the backend; replaces only explicit key-value / Bearer contexts.
  */
 export function redactSecrets(text: string): string {
   if (!text) return ""
@@ -126,8 +127,8 @@ function normalizeLogTail(value: unknown): string {
 }
 
 /**
- * 解析 get_host_diag 回包。没有任何可展示字段时返回 null（无数据状态）；
- * 缺单个字段只留空，界面显示“未提供”，不用默认值冒充机器信息。
+ * Parse `get_host_diag` response. Returns null if no displayable fields exist (no-data state);
+ * missing individual fields stay empty (UI shows "Not provided") rather than fabricating defaults.
  */
 function countField(value: unknown): number | null {
   return typeof value === "number" && Number.isFinite(value) && value >= 0 ? Math.floor(value) : null
@@ -180,21 +181,21 @@ export function normalizeHostDiag(value: unknown): HostDiag | null {
 }
 
 export function tapStateText(state: string): string {
-  if (state === "ok") return "正常（弹窗内容可见）"
-  if (state === "failed") return "已失效（回退等待信号）"
-  if (state === "off") return "未启用"
-  return state || "未知"
+  if (state === "ok") return t("Normal (popup content visible)")
+  if (state === "failed") return t("Expired (falling back to waiting for signal)")
+  if (state === "off") return t("Not enabled")
+  return state || t("Unknown")
 }
 
 export function attachStateText(active: boolean | null): string {
-  if (active === true) return "已连接"
-  if (active === false) return "未连接"
-  return "未知"
+  if (active === true) return t("Connected")
+  if (active === false) return t("Not connected")
+  return t("Unknown")
 }
 
 const pad2 = (value: number) => String(value).padStart(2, "0")
 
-/** 固定格式，避免截图/测试受 locale 影响；使用浏览器本地时区。 */
+/** Fixed format to keep screenshots/tests locale-independent; uses browser local timezone. */
 export function formatDiagTimestamp(value: number | null): string {
   if (value == null) return ""
   const date = new Date(value)
@@ -208,55 +209,55 @@ function formatErrorLine(error: HostDiagRecentError): string {
   return `${time ? `${time} ` : ""}${code}${error.message}`
 }
 
-/** 复制诊断的唯一出口：只拼白名单字段，未知字段（含 token）不会进来。 */
+/** Single copy-diagnostics output: allowlisted fields only; unknown fields (including tokens) cannot leak. */
 export function formatHostDiag(diag: HostDiag): string {
-  const lines: string[] = ["Pi-Remote 主机诊断", ""]
-  lines.push(`Pi：${diag.piVersion || "未提供"}`)
-  lines.push(`Node：${diag.nodeVersion || "未提供"}`)
-  lines.push(`平台：${diag.platform || "未提供"}${diag.arch ? ` · ${diag.arch}` : ""}`)
-  lines.push(`扩展：${diag.extensionVersion || "未提供"}`)
+  const lines: string[] = [t("Pi-Remote host diagnostics"), ""]
+  lines.push(tpl`Pi: ${diag.piVersion || t("Not provided")}`)
+  lines.push(tpl`Node: ${diag.nodeVersion || t("Not provided")}`)
+  lines.push(tpl`Platform: ${diag.platform || t("Not provided")}${diag.arch ? ` · ${diag.arch}` : ""}`)
+  lines.push(tpl`Extension: ${diag.extensionVersion || t("Not provided")}`)
   lines.push("")
-  lines.push(`Attach：${attachStateText(diag.attach.active)}`)
-  if (diag.attach.expiresAt != null) lines.push(`到期：${formatDiagTimestamp(diag.attach.expiresAt)}`)
-  if (diag.attach.deviceId) lines.push(`设备 ID：${diag.attach.deviceId}`)
+  lines.push(tpl`Attach: ${attachStateText(diag.attach.active)}`)
+  if (diag.attach.expiresAt != null) lines.push(tpl`Expires: ${formatDiagTimestamp(diag.attach.expiresAt)}`)
+  if (diag.attach.deviceId) lines.push(tpl`Device ID: ${diag.attach.deviceId}`)
   if (diag.tap) {
     const counts = [
-      diag.tap.captures != null ? `捕获 ${diag.tap.captures}` : "",
-      diag.tap.open != null ? `在开 ${diag.tap.open}` : "",
+      diag.tap.captures != null ? tpl`Captured ${diag.tap.captures}` : "",
+      diag.tap.open != null ? tpl`Active ${diag.tap.open}` : "",
     ].filter(Boolean)
-    lines.push(`弹窗捕获：${tapStateText(diag.tap.state)}${counts.length ? `（${counts.join(" · ")}）` : ""}`)
+    lines.push(tpl`Popup capture: ${tapStateText(diag.tap.state)}${counts.length ? tpl` (${counts.join(" · ")})` : ""}`)
   }
   lines.push("")
-  lines.push(`最近错误（${diag.recentErrors.length}）：`)
+  lines.push(tpl`Recent errors (${diag.recentErrors.length}):`)
   if (diag.recentErrors.length) {
     for (const error of diag.recentErrors) lines.push(`- ${formatErrorLine(error)}`)
   } else {
-    lines.push("- 无")
+    lines.push(t("- None"))
   }
   lines.push("")
-  lines.push("日志尾部：")
-  lines.push(diag.logTail || "（空）")
+  lines.push(t("Log tail:"))
+  lines.push(diag.logTail || t("(empty)"))
   return lines.join("\n")
 }
 
 const DIAG_ERROR_COPY: Record<string, string> = {
-  unknown_command: "当前 pi 扩展还没有 get_host_diag 命令，更新扩展后重试",
-  unknown_type: "当前 pi 扩展还没有 get_host_diag 命令，更新扩展后重试",
-  unsupported: "当前环境不支持主机诊断：更新 pi 扩展后重试",
-  internal: "本机读取诊断失败：请稍后重试",
-  bad_args: "诊断请求参数不合法：请重试",
-  not_found: "本机没有找到诊断数据",
-  not_loaded: "这个会话还没载入：先发送一条消息载入会话",
-  no_room: "先选择一个会话",
-  room_offline: "这个会话已结束，无法读取本机诊断",
-  device_offline: "设备未连接：先在电脑上打开 attach 窗口",
-  offline: "连接已断开：重连后再读取",
-  timeout: "本机没有回应：请重试",
-  result_unknown: "没有收到诊断结果，命令可能已经执行：请重试",
-  closed: "连接已关闭：重连后再读取",
+  unknown_command: t("The current Pi extension doesn't have the get_host_diag command yet; update the extension and try again"),
+  unknown_type: t("The current Pi extension doesn't have the get_host_diag command yet; update the extension and try again"),
+  unsupported: t("Host diagnostics aren't supported in the current environment; update the Pi extension and try again"),
+  internal: t("Failed to read diagnostics locally; please try again later"),
+  bad_args: t("Invalid diagnostic request parameters: please try again"),
+  not_found: t("No diagnostic data found on this device"),
+  not_loaded: t("This session hasn't been loaded yet: send a message first to load the session"),
+  no_room: t("Select a session first"),
+  room_offline: t("This session has ended; local diagnostics can’t be read"),
+  device_offline: t("Device not connected: open the attach window on your computer first"),
+  offline: t("Connection lost: reconnect before reading"),
+  timeout: t("No response from this device: please try again"),
+  result_unknown: t("No diagnostic results received; the command may have already run: please try again"),
+  closed: t("Connection closed: reconnect before reading"),
 }
 
-/** 这些码由后端给出更具体的原因，优先展示服务端原文。 */
+/** These error codes carry more specific server reasons; prefer showing the server text verbatim. */
 const DIAG_SPECIFIC_MESSAGE_CODES = new Set(["unsupported", "internal", "bad_args"])
 
 export function hostDiagErrorText(error: unknown): string {
@@ -264,40 +265,40 @@ export function hostDiagErrorText(error: unknown): string {
   const message = error instanceof Error ? error.message.trim() : ""
   if (code && DIAG_SPECIFIC_MESSAGE_CODES.has(code) && message) return message
   if (code && DIAG_ERROR_COPY[code]) return DIAG_ERROR_COPY[code]
-  return message || "读取主机诊断失败：请稍后重试"
+  return message || t("Failed to read host diagnostics: please try again later")
 }
 
 export function hostDiagErrorCode(error: unknown): string {
   return errorCode(error)
 }
 
-/* ======================= 新界面：设置 › 设备 › 某台 › 诊断（PiHostDiagDialog） ======================= */
+/* ======================= New UI: Settings > Devices > device > Diagnostics (PiHostDiagDialog) ======================= */
 
-/** 扩展没有这条命令（旧扩展）或环境不支持：按"不支持"写，不当成出错、不给重试 */
+/** Extension lacks this command (older version) or environment is unsupported: report as unsupported (not an error, no retry). */
 const HOST_DIAG_UNSUPPORTED_CODES = new Set(["unknown_command", "unknown_type", "unsupported"])
-/** 命令发出去以后设备掉线：按"设备离线"写（不是出错） */
+/** Device dropped after command was sent: report as offline (not an error). */
 const HOST_DIAG_OFFLINE_CODES = new Set(["device_offline"])
 
-/** 回包里没有任何可展示字段（normalizeHostDiag → null）：口径同旧界面的"无数据"状态 */
-export const HOST_DIAG_EMPTY_TEXT = "没有可展示的诊断数据。本机可能还没升级到支持 get_host_diag 的扩展版本。"
+/** Response had no displayable fields (normalizeHostDiag -> null): matches legacy "no data" state. */
+export const HOST_DIAG_EMPTY_TEXT = t("No diagnostic data to display. This device may not have been upgraded to an extension version that supports get_host_diag.")
 
-/** 整句收尾：错误文案（含服务端原文）没有句末标点时补一个"。" */
+/** Ensure trailing punctuation on sentences (including server-provided text). */
 function sentence(text: string): string {
-  return /[。.！!？?）)]$/.test(text) ? text : `${text}。`
+  return /[。.！!？?）)]$/.test(text) ? text : tpl`${text}.`
 }
 
 /**
- * 不发命令的原因（设备离线 / 没连上服务器 / 名册里没有这台）；能发时 null。
- * get_host_diag 是设备级只读命令（relay/commands.js 的 READONLY_DEVICE_COMMANDS）：按 deviceId 寻址，不需要打开会话。
+ * Reason command cannot be sent (device offline / relay disconnected / missing from roster); null when sendable.
+ * `get_host_diag` is a read-only device command (READONLY_DEVICE_COMMANDS in relay/commands.js): addressed by deviceId with no open session needed.
  */
 export function hostDiagUnavailableOf(input: {
   authed: boolean
   browserOnline: boolean
   device: { name: string; online: boolean } | null
 }): string | null {
-  if (!input.authed || !input.browserOnline) return "未连接服务器：连上后再读取主机诊断。"
-  if (!input.device) return "名册里没有这台设备了（可能已经撤销）。"
-  if (!input.device.online) return `${input.device.name} 未连接：先在这台电脑上打开 attach 窗口，再读取诊断。`
+  if (!input.authed || !input.browserOnline) return t("Server not connected: connect before reading host diagnostics.")
+  if (!input.device) return t("This device is no longer in the roster (it may have been revoked).")
+  if (!input.device.online) return tpl`${input.device.name} not connected: open the attach window on this computer first, then read diagnostics.`
   return null
 }
 
@@ -306,19 +307,19 @@ export type HostDiagViewState =
   | { kind: "loading" }
   | { kind: "unsupported"; text: string }
   | { kind: "error"; text: string; code: string }
-  /** refreshing = 刷新中（下面仍是上一次的结果）；note = 刷新失败的说明（下面仍是上一次成功读取的结果） */
+  /** refreshing = reload in flight (keeps previous result below); note = refresh error note (keeps previous successful result below). */
   | { kind: "ready"; diag: HostDiag; refreshing: boolean; note: string | null }
 
 /**
- * 弹窗的状态：unavailable（hostDiagUnavailableOf）优先；读取中有上一次的结果就接着显示它；
- * 出错时"不支持 / 掉线"单独写，其余出错有上一次的结果就留着它并写一句刷新失败（口径同旧界面 HostDiagView）。
+ * Dialog state: `unavailable` (`hostDiagUnavailableOf`) wins; keep previous result while refreshing;
+ * handle "unsupported / offline" separately on error; other errors keep previous result with a refresh-failed note (matching legacy HostDiagView).
  */
 export function hostDiagViewOf(input: {
   unavailable: string | null
   phase: "idle" | "loading" | "ready" | "error"
   data?: unknown
   error?: unknown
-  /** 上一次成功读取的结果（normalizeHostDiag 之后） */
+  /** Previous successful result (after `normalizeHostDiag`). */
   last?: HostDiag | null
 }): HostDiagViewState {
   if (input.unavailable) return { kind: "offline", text: input.unavailable }
@@ -331,7 +332,7 @@ export function hostDiagViewOf(input: {
     const text = hostDiagErrorText(input.error)
     if (HOST_DIAG_OFFLINE_CODES.has(code)) return { kind: "offline", text: sentence(text) }
     if (HOST_DIAG_UNSUPPORTED_CODES.has(code)) return { kind: "unsupported", text: sentence(text) }
-    if (last) return { kind: "ready", diag: last, refreshing: false, note: `刷新失败：${text}；下面仍是上一次成功读取的结果。` }
+    if (last) return { kind: "ready", diag: last, refreshing: false, note: tpl`Refresh failed: ${text}; showing the results from the last successful read below.` }
     return { kind: "error", text, code }
   }
   const diag = normalizeHostDiag(input.data)
@@ -342,22 +343,22 @@ export interface HostDiagErrorRow {
   key: string
   code: string
   message: string
-  /** 本地时间 YYYY-MM-DD HH:mm:ss；没有时间戳是空串 */
+  /** Local time YYYY-MM-DD HH:mm:ss; empty string when no timestamp. */
   time: string
-  /** <time dateTime>；没有时间戳是 undefined */
+  /** `<time dateTime>`; undefined when no timestamp. */
   iso?: string
 }
 
 export interface HostDiagSections {
-  /** 键值行（标签, 值）：缺的值写"未提供" */
+  /** Key/value row (label, value); missing values show "Not provided". */
   version: [string, string][]
   attach: [string, string][]
   errors: HostDiagErrorRow[]
-  /** 日志尾部；空写"（空）" */
+  /** Log tail; shows "(empty)" when blank. */
   logTail: string
 }
 
-const MISSING = "未提供"
+const MISSING = t("Not provided")
 
 function isoOf(value: number | null): string | undefined {
   if (value == null) return undefined
@@ -365,28 +366,28 @@ function isoOf(value: number | null): string | undefined {
   return Number.isNaN(date.getTime()) ? undefined : date.toISOString()
 }
 
-/** 弹窗的四组（版本 / Attach / 最近错误 / 日志尾部），行和写法照旧界面 HostDiagView 的分组 */
+/** Four dialog groups (Versions / Attach / Recent errors / Log tail), matching legacy HostDiagView. */
 export function hostDiagSectionsOf(diag: HostDiag): HostDiagSections {
   const tap = diag.tap
   return {
     version: [
       ["Pi", diag.piVersion || MISSING],
       ["Node", diag.nodeVersion || MISSING],
-      ["扩展", diag.extensionVersion || MISSING],
-      ["平台", `${diag.platform || MISSING}${diag.arch ? ` · ${diag.arch}` : ""}`],
+      [t("Extensions"), diag.extensionVersion || MISSING],
+      [t("Platform"), `${diag.platform || MISSING}${diag.arch ? ` · ${diag.arch}` : ""}`],
     ],
     attach: [
-      ["状态", attachStateText(diag.attach.active)],
-      ...(diag.attach.expiresAt != null ? ([["到期", formatDiagTimestamp(diag.attach.expiresAt) || MISSING]] as [string, string][]) : []),
-      ["设备 ID", diag.attach.deviceId || MISSING],
+      [t("Status"), attachStateText(diag.attach.active)],
+      ...(diag.attach.expiresAt != null ? ([[t("Expires"), formatDiagTimestamp(diag.attach.expiresAt) || MISSING]] as [string, string][]) : []),
+      [t("Device ID"), diag.attach.deviceId || MISSING],
       [
-        "弹窗捕获",
+        t("Popup capture"),
         tap
-          ? `${tapStateText(tap.state)}${tap.captures != null ? ` · 捕获 ${tap.captures}` : ""}${tap.open != null ? ` · 在开 ${tap.open}` : ""}`
+          ? `${tapStateText(tap.state)}${tap.captures != null ? tpl` · Captured ${tap.captures}` : ""}${tap.open != null ? tpl` · Open ${tap.open}` : ""}`
           : MISSING,
       ],
     ],
     errors: diag.recentErrors.map((e, i) => ({ key: `${i}-${e.at ?? "na"}-${e.code}`, code: e.code, message: e.message, time: formatDiagTimestamp(e.at), iso: isoOf(e.at) })),
-    logTail: diag.logTail || "（空）",
+    logTail: diag.logTail || t("(empty)"),
   }
 }

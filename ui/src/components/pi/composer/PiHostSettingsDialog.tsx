@@ -1,9 +1,10 @@
 import { PiDialog, usePiStatic } from "@/components/pi/shared"
 import { PiDialogStatus, PiTextBlock, type PiDialogPhase } from "./PiDialogParts"
 import type { PiFamilyDialogProps } from "./PiRegenerateDialog"
+import { t } from "../../../i18n/index.ts"
 
 export interface PiJsonDialogData {
-  /** JSON 全文（≤ 200k 字符，dialogsData.jsonTextOf） */
+  /** Full JSON text (<= 200k chars, dialogsData.jsonTextOf) */
   json?: string
   clipped?: boolean
   phase?: PiDialogPhase
@@ -12,8 +13,8 @@ export interface PiJsonDialogData {
 }
 
 /**
- * 本机设置（G14，design §2 H：PiDialog + JSON；敏感键 *** 不变）。get_settings 的回包，扩展侧已脱敏，这里只读。
- * 桌面 PiDialog 560；手机全高 sheet。版式推断（design 写 PiCodeBlock(json)；这里用等宽可选中的文本块，不加高亮，免得为它加载 shiki）。
+ * Local settings (G14, design §2 H: PiDialog + JSON; sensitive keys remain ***). Displays the redacted get_settings response read-only.
+ * Desktop PiDialog 560; phone full-height sheet. Layout note: design mentions PiCodeBlock(json), but we use a selectable monospace text block without highlighting to avoid loading shiki for it.
  */
 export function PiHostSettingsDialog({
   viewport,
@@ -33,7 +34,7 @@ export function PiHostSettingsDialog({
   const v = phone ? "phone" : "desktop"
   return (
     <PiDialog
-      title="本机设置"
+      title={t("Local settings")}
       subtitle={subtitle ?? undefined}
       viewport={viewport}
       width={560}
@@ -44,7 +45,7 @@ export function PiHostSettingsDialog({
     >
       <div data-slot="pi-host-settings-dialog" className="flex flex-col gap-3 pt-1">
         <PiDialogStatus variant={v} phase={phase} error={loadError} onRetry={onRetry}>
-          <PiTextBlock variant={v} text={json} clipped={clipped} label="本机设置（JSON）" maxHeight={phone ? 480 : 360} />
+          <PiTextBlock variant={v} text={json} clipped={clipped} label={t("Local settings (JSON)")} maxHeight={phone ? 480 : 360} />
         </PiDialogStatus>
       </div>
     </PiDialog>

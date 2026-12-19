@@ -13,6 +13,7 @@ import {
   applyStickyCtrl,
 } from "@/relay/shellTouchKeys"
 import { nativeHapticTap, nativeReadClipboardText } from "@/platform/android"
+import { t, tpl } from "../../../i18n/index.ts"
 
 export interface PiShellPaneProps {
   roomId: string
@@ -178,28 +179,28 @@ export function PiShellPane({
       if (shellEncryptedRef.current) {
         const encryptor = encryptShellInputRef.current
         if (!encryptor) {
-          onNotifyRef.current?.("加密终端输入失败：缺少房间内容钥", "bad")
+          onNotifyRef.current?.(t("Encrypted shell input failed: missing room content key"), "bad")
           return
         }
         inputChainRef.current = inputChainRef.current.then(async () => {
           if (shellIdRef.current !== sid || roomIdRef.current !== activeRoom) return
           const ct = await encryptor(activeRoom, data)
           if (!ct) {
-            onNotifyRef.current?.("加密终端输入失败：无法加密输入内容", "bad")
+            onNotifyRef.current?.(t("Encrypted shell input failed: unable to encrypt input"), "bad")
             return
           }
           if (shellIdRef.current !== sid || roomIdRef.current !== activeRoom) return
           try {
             await runCommand("shell_input", { shellId: sid, enc: 1, ct })
           } catch (err: unknown) {
-            const msg = err instanceof Error ? err.message : "终端输入失败"
+            const msg = err instanceof Error ? err.message : t("Shell input failed")
             onNotifyRef.current?.(msg, "bad")
           }
         })
         return
       }
       void runCommand("shell_input", { shellId: sid, data }).catch((err: unknown) => {
-        const msg = err instanceof Error ? err.message : "终端输入失败"
+        const msg = err instanceof Error ? err.message : t("Shell input failed")
         onNotifyRef.current?.(msg, "bad")
       })
     },
@@ -237,8 +238,8 @@ export function PiShellPane({
         dataSub = null
         setStatus("exited")
         setExitInfo({ code: ev.code, signal: ev.signal })
-        const label = ev.code !== null ? `退出码 ${ev.code}` : ev.signal ? `信号 ${ev.signal}` : "已关闭"
-        const exitLine = `进程已退出：${label}`
+        const label = ev.code !== null ? tpl`code ${ev.code}` : ev.signal ? tpl`signal ${ev.signal}` : t("closed")
+        const exitLine = tpl`Process exited: ${label}`
         term.write(`\r\n\r\n[${exitLine}]\r\n`)
       }
     }
@@ -378,7 +379,7 @@ export function PiShellPane({
         const isEncShell = res.enc === 1
         if (roomEncrypted && !isEncShell) {
           void runCommand("shell_close", { shellId: res.shellId }).catch(() => {})
-          const msg = "宿主端暂不支持端到端加密交互终端，请升级宿主端扩展"
+          const msg = t("Host does not support end-to-end encrypted interactive shells yet; please upgrade the host extension")
           setStatus("error")
           setErrorMsg(msg)
           term.write(`\r\n[${msg}]\r\n`)
@@ -391,7 +392,7 @@ export function PiShellPane({
           if (typeof res.bufferEnc === "string" && res.bufferEnc) {
             const decryptor = decryptShellTextRef.current
             if (!decryptor) {
-              const msg = "缺少房间内容钥，无法解密加密终端历史缓冲"
+              const msg = t("Missing room content key; unable to decrypt encrypted shell scrollback")
               setStatus("error")
               setErrorMsg(msg)
               term.write(`\r\n[${msg}]\r\n`)
@@ -400,7 +401,7 @@ export function PiShellPane({
             const plain = await decryptor(roomId, res.bufferEnc)
             if (disposed) return
             if (plain === null) {
-              const msg = "解密加密终端历史缓冲失败"
+              const msg = t("Failed to decrypt encrypted shell scrollback")
               setStatus("error")
               setErrorMsg(msg)
               term.write(`\r\n[${msg}]\r\n`)
@@ -448,10 +449,10 @@ export function PiShellPane({
         })
       } catch (err: unknown) {
         if (disposed) return
-        const msg = err instanceof Error ? err.message : "启动交互终端失败"
+        const msg = err instanceof Error ? err.message : t("Failed to start interactive shell")
         setStatus("error")
         setErrorMsg(msg)
-        const failLine = `打开终端失败：${msg}`
+        const failLine = tpl`Failed to open shell: ${msg}`
         term?.write(`\r\n[${failLine}]\r\n`)
       }
     }
@@ -478,10 +479,8 @@ export function PiShellPane({
   if (unloaded) {
     return (
       <div data-pi-part="shell-pane" data-empty="unloaded" className={cn("flex min-h-0 flex-1 flex-col items-center justify-center px-6 text-center", className)}>
-        <div className="text-(length:--cw-text-md) text-(--cw-text-2)">会话未载入</div>
-        <div className={cn("mt-1 text-(length:--cw-text-sm)", T_SECONDARY)}>
-          先发送一条消息或载入这个会话，再开启交互终端
-        </div>
+        <div className="text-(length:--cw-text-md) text-(--cw-text-2)">{t("Session not loaded")}</div>
+        <div className={cn("mt-1 text-(length:--cw-text-sm)", T_SECONDARY)}>{t("Send a message or load this session first to open an interactive shell")}</div>
       </div>
     )
   }
@@ -489,10 +488,8 @@ export function PiShellPane({
   if (!online) {
     return (
       <div data-pi-part="shell-pane" data-empty="offline" className={cn("flex min-h-0 flex-1 flex-col items-center justify-center px-6 text-center", className)}>
-        <div className="text-(length:--cw-text-md) text-(--cw-text-2)">设备离线</div>
-        <div className={cn("mt-1 text-(length:--cw-text-sm)", T_SECONDARY)}>
-          连接宿主设备后即可开启交互终端
-        </div>
+        <div className="text-(length:--cw-text-md) text-(--cw-text-2)">{t("Device offline")}</div>
+        <div className={cn("mt-1 text-(length:--cw-text-sm)", T_SECONDARY)}>{t("Connect the host device to open an interactive shell")}</div>
       </div>
     )
   }
@@ -500,13 +497,13 @@ export function PiShellPane({
   const shellLabel = shellMeta ? `${shellBaseName(shellMeta.shell)}${shellMeta.pty ? " (PTY)" : ""}` : "Shell"
   const statusText =
     status === "connecting"
-      ? "正在启动终端…"
+      ? t("Starting shell…")
       : status === "error"
-        ? errorMsg || "终端出错"
+        ? errorMsg || t("Shell error")
         : status === "exited"
           ? exitInfo?.code !== null && exitInfo?.code !== undefined
-            ? `${shellLabel} · 已退出（${exitInfo.code}）`
-            : `${shellLabel} · 已退出`
+            ? tpl`${shellLabel} · Exited (${exitInfo.code})`
+            : tpl`${shellLabel} · Exited`
           : shellMeta?.cwd
             ? `${shellLabel} · ${shellMeta.cwd}`
             : shellLabel
@@ -553,14 +550,14 @@ export function PiShellPane({
       }
       const readText = typeof navigator !== "undefined" ? navigator.clipboard?.readText : undefined
       if (typeof readText !== "function") {
-        onNotifyRef.current?.("无法读取剪贴板，请长按终端手动粘贴", "warn")
+        onNotifyRef.current?.(t("Unable to read clipboard; long-press the terminal to paste manually"), "warn")
         termRef.current?.focus()
         return
       }
       void readText.call(navigator.clipboard).then(
         (text) => deliver(text),
         () => {
-          onNotifyRef.current?.("无法读取剪贴板，请长按终端手动粘贴", "warn")
+          onNotifyRef.current?.(t("Unable to read clipboard; long-press the terminal to paste manually"), "warn")
           termRef.current?.focus()
         },
       )
@@ -582,7 +579,7 @@ export function PiShellPane({
     if (!text) return
     void piCopyText(text).then((ok) => {
       if (!ok) {
-        onNotify?.("复制失败：当前浏览器环境无法访问剪贴板", "bad")
+        onNotify?.(t("Copy failed: clipboard access is unavailable in this browser context"), "bad")
         return
       }
       setCopied(true)
@@ -633,8 +630,8 @@ export function PiShellPane({
         {shellEncrypted && (
           <span
             data-cw-id="pi-shell-encrypted"
-            title="端到端加密"
-            aria-label="端到端加密"
+            title={t("End-to-end encrypted")}
+            aria-label={t("End-to-end encrypted")}
             className={cn("inline-flex shrink-0 items-center", phone ? "text-(--cw-pi-shell-green)" : "text-(--cw-green)")}
           >
             <Lock size={12} strokeWidth={1.8} aria-hidden />
@@ -651,8 +648,8 @@ export function PiShellPane({
         </span>
         <GhostIconButton
           data-cw-id="pi-shell-clear"
-          label="清空终端"
-          title="清空"
+          label={t("Clear terminal")}
+          title={t("Clear")}
           icon={<Eraser />}
           className={cn(phone && TOUCH_44, phone && "text-(--cw-pi-shell-muted) hover:bg-white/10 hover:text-(--cw-pi-shell-key-fg)")}
           onClick={onClear}
@@ -660,8 +657,8 @@ export function PiShellPane({
         <GhostIconButton
           data-cw-id="pi-shell-copy"
           data-copied={copied ? "true" : undefined}
-          label={copied ? "已复制" : "复制输出"}
-          title={copied ? "已复制" : "复制选中内容或终端缓冲"}
+          label={copied ? t("Copied") : t("Copy output")}
+          title={copied ? t("Copied") : t("Copy selection or buffer")}
           icon={copied ? <Check /> : <Copy />}
           className={cn(
             phone && TOUCH_44,
@@ -672,8 +669,8 @@ export function PiShellPane({
         />
         <GhostIconButton
           data-cw-id="pi-shell-restart"
-          label="重启终端"
-          title="重启终端"
+          label={t("Restart shell")}
+          title={t("Restart shell")}
           icon={<RotateCcw />}
           className={cn(phone && TOUCH_44, phone && "text-(--cw-pi-shell-muted) hover:bg-white/10 hover:text-(--cw-pi-shell-key-fg)")}
           onClick={onRestart}
@@ -681,8 +678,8 @@ export function PiShellPane({
         {phone && <span aria-hidden className="mx-0.5 h-4 w-px shrink-0 bg-(--cw-pi-shell-chrome-border)" />}
         <GhostIconButton
           data-cw-id="pi-shell-sigint"
-          label="发送 Ctrl+C"
-          title="中断（Ctrl+C）"
+          label={t("Send Ctrl+C")}
+          title={t("Interrupt (Ctrl+C)")}
           icon={<Square />}
           disabled={status !== "running"}
           className={cn(phone && TOUCH_44, phone && "text-(--cw-pi-shell-danger) hover:bg-white/10")}
@@ -702,7 +699,7 @@ export function PiShellPane({
       {phone && (
         <div
           role="toolbar"
-          aria-label="终端快捷按键栏"
+          aria-label={t("Terminal quick key bar")}
           data-pi-part="shell-touch-bar"
           data-cw-id="pi-shell-touch-bar"
           className="flex shrink-0 items-center gap-1.5 overflow-x-auto border-t border-(--cw-pi-shell-chrome-border) bg-(--cw-pi-shell-chrome-bg) px-2.5 py-2"
@@ -727,7 +724,7 @@ export function PiShellPane({
           <button
             type="button"
             data-cw-id="pi-shell-key-ctrl"
-            aria-label="切换粘滞 Ctrl 修饰键"
+            aria-label={t("Toggle sticky Ctrl modifier")}
             aria-pressed={ctrlArmed}
             disabled={status !== "running"}
             onPointerDown={preventBlur}
@@ -761,8 +758,8 @@ export function PiShellPane({
           <button
             type="button"
             data-cw-id="pi-shell-key-paste"
-            aria-label="粘贴剪贴板内容"
-            title="粘贴剪贴板内容"
+            aria-label={t("Paste clipboard text")}
+            title={t("Paste clipboard text")}
             disabled={status !== "running"}
             onPointerDown={preventBlur}
             onClick={onPasteTouch}
@@ -770,9 +767,7 @@ export function PiShellPane({
               TOUCH_KEY_BASE,
               "border-(--cw-pi-shell-key-border) bg-(--cw-pi-shell-key-bg) font-sans text-(--cw-pi-shell-key-fg) active:bg-(--cw-pi-shell-key-active)",
             )}
-          >
-            粘贴
-          </button>
+          >{t("Paste")}</button>
         </div>
       )}
     </div>

@@ -10,35 +10,36 @@ import { SidebarSections } from "./components/SidebarSections"
 import { SidebarIdentity } from "./components/SidebarIdentity"
 import { SidebarSearchOverlay } from "./components/SidebarSearchOverlay"
 import { InboxIcon, SearchIcon, SendIcon } from "./components/icons"
+import { t, tpl } from "../../i18n/index.ts"
 
 const clampWidth = (width: number) => Math.min(SIDEBAR_WIDTH_MAX, Math.max(SIDEBAR_WIDTH_MIN, Math.round(width)))
 
-/** 宿主可选的视图状态（不进 PiSidebarData：只有桌面 Cursor 宿主用） */
+/** Optional host view state (kept out of PiSidebarData: used only by desktop Cursor host) */
 export interface UnifiedSidebarView {
-  /** 归档视图开着（宿主本地状态；朴素行「归档」再点一次回到工作区） */
+  /** Archive view open (host-local state; clicking "Archive" again returns to workspace) */
   archiveView?: boolean
-  /** 主区正在显示待答页 */
+  /** Main pane is currently showing the inbox / awaiting-input view */
   inboxActive?: boolean
-  /** 会话行的会话菜单内容（右键整行 / 行尾 …）；不给就没有会话菜单 */
+  /** Session row context menu content (right-click row / trailing ...); omit to disable menu */
   rowMenu?: (session: PiSidebarSession) => ReactNode
-  /** 工作区组头的菜单触发器与菜单（行尾 ⋮）；不给就没有工作区菜单 */
+  /** Workspace header menu trigger and content (trailing ⋮); omit to disable menu */
   workspaceMenu?: (group: PiSidebarGroup) => ReactNode
-  /** 静态态（画廊对图）会话菜单作用的那一行 id：保证它可见并作为菜单锚点 */
+  /** Static gallery mode target row id for open session menu: kept visible as menu anchor */
   menuTargetId?: string
-  /** 快捷键显示串（只进提示与行尾 kbd） */
+  /** Shortcut display strings (used only in tooltips and trailing kbd hints) */
   shortcuts?: { newSession?: string; toggleSidebar?: string; settings?: string; search?: string }
-  /** 侧栏顶部常驻搜索栏（开启时替代工具行里的放大镜按钮）。 */
+  /** Persistent search bar at top of sidebar (replaces magnifying glass icon in tool row when enabled). */
   persistentSearch?: boolean
-  /** 身份行「显示选项」菜单内容（设备筛选 / 分组 / 主题）；不给就不出这颗钮 */
+  /** Identity row "Display options" menu content (device filter / grouping / theme); omit to hide button */
   displayOptions?: ReactNode
-  /** 静态对图：显示选项菜单开着（钮呈按下态） */
+  /** Static visual compare: Display options menu open (button styled active) */
   displayOptionsOpen?: boolean
 }
 
 /**
- * P11 统一桌面左侧边栏（三套宿主共享，只换 `data.style × theme` 六套 token）：
- * 工具行 → 设备选择器(+菜单) → 新会话 → 导航行/分区标题/工作区组/会话行（悬停图钉归档…+悬停卡）
- * → 身份行；拖宽 220–360（双击复位）/ 折叠 56（窄栏只留图标）由宿主 actions 持久化。颜色只消费 `--sb-*`。
+ * P11 unified desktop left sidebar (shared across three hosts, swapping only `data.style x theme` token sets):
+ * tool row -> device picker (+menu) -> new session -> nav rows / section headers / workspace groups / session rows (hover pin/archive/... + hover card)
+ * -> identity row; resizable 220-360 (double-click resets) / collapsible to 56px icon rail, persisted via host actions. Consumes only `--sb-*` colors.
  */
 export function UnifiedSidebar({ data, actions, slots, className, onHoverSession, view }: PiSidebarProps & { view?: UnifiedSidebarView }) {
   const widthRef = useRef(data.width)
@@ -46,12 +47,12 @@ export function UnifiedSidebar({ data, actions, slots, className, onHoverSession
   const [dragging, setDragging] = useState(false)
   widthRef.current = data.width
   const collapsed = data.collapsed
-  const newLabel = data.newSessionLabel ?? "新会话"
+  const newLabel = data.newSessionLabel ?? t("New session")
   const shortcuts = view?.shortcuts
-  // a11y：搜索关闭后把焦点还给工具行搜索按钮（portal/浮层关闭不丢焦点）
+  // a11y: restore focus to the search button after closing search.
   useEffect(() => {
     if (wasSearchOpen.current && !data.search.open) {
-      const button = document.querySelector<HTMLButtonElement>(`[data-pi-sidebar] [aria-label="${translate("搜索会话")}"]`)
+      const button = document.querySelector<HTMLButtonElement>(`[data-pi-sidebar] [aria-label="${translate("Search sessions")}"]`)
       button?.focus()
     }
     wasSearchOpen.current = data.search.open
@@ -95,7 +96,7 @@ export function UnifiedSidebar({ data, actions, slots, className, onHoverSession
       data-pi-theme={data.theme}
       data-sb-collapsed={collapsed ? "" : undefined}
       style={style}
-      aria-label="会话与工作区导航"
+      aria-label={t("Session and workspace navigation")}
     >
       <SidebarToolRow
         collapsed={collapsed}
@@ -108,12 +109,12 @@ export function UnifiedSidebar({ data, actions, slots, className, onHoverSession
         endSlot={slots?.toolbarEnd}
       />
       {collapsed ? (
-        <nav className="sb-rail" aria-label="快捷入口">
+        <nav className="sb-rail" aria-label={t("Quick access")}>
           <button
             type="button"
             className="sb-iconbtn"
             aria-label={newLabel}
-            title={shortcuts?.newSession ? `${newLabel}（${shortcuts.newSession}）` : newLabel}
+            title={shortcuts?.newSession ? tpl`${newLabel} (${shortcuts.newSession})` : newLabel}
             onClick={actions.newSession}
           >
             <SendIcon size={16} />
@@ -124,8 +125,8 @@ export function UnifiedSidebar({ data, actions, slots, className, onHoverSession
               className="sb-iconbtn sb-rail-inbox"
               data-active={view?.inboxActive ? "" : undefined}
               aria-current={view?.inboxActive ? "page" : undefined}
-              aria-label={inboxCount > 0 ? `待答，${inboxCount} 项待处理` : "待答"}
-              title="待答"
+              aria-label={inboxCount > 0 ? tpl`Awaiting response, ${inboxCount} items pending` : t("Pending")}
+              title={t("Pending")}
               onClick={() => actions.openInbox?.()}
             >
               <InboxIcon size={16} />
@@ -141,12 +142,12 @@ export function UnifiedSidebar({ data, actions, slots, className, onHoverSession
             <button
               type="button"
               className="sb-searchbar"
-              aria-label="搜索会话"
-              title={shortcuts?.search ? `搜索会话（${shortcuts.search}）` : "搜索会话"}
+              aria-label={t("Search sessions")}
+              title={shortcuts?.search ? tpl`Search sessions (${shortcuts.search})` : t("Search sessions")}
               onClick={actions.openSearch}
             >
               <SearchIcon size={15} />
-              <span className="sb-searchbar-text">{data.search.query || "搜索会话…"}</span>
+              <span className="sb-searchbar-text">{data.search.query || t("Search sessions…")}</span>
               {shortcuts?.search ? <kbd className="sb-kbd sb-searchbar-kbd">{shortcuts.search}</kbd> : null}
             </button>
           ) : null}
@@ -182,7 +183,7 @@ export function UnifiedSidebar({ data, actions, slots, className, onHoverSession
           className="sb-resize"
           role="separator"
           tabIndex={0}
-          aria-label="调整侧栏宽度（方向键，双击复位）"
+          aria-label={t("Adjust sidebar width (arrow keys; double-click to reset)")}
           aria-orientation="vertical"
           aria-valuemin={SIDEBAR_WIDTH_MIN}
           aria-valuemax={SIDEBAR_WIDTH_MAX}

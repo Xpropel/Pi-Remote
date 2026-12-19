@@ -24,31 +24,31 @@ import { findPiScreen, PI_STAGE, PI_THEMES, PI_VIEWPORTS, type PiTheme, type PiS
 import { stageVars, useReady, useStageHtml } from "./stage"
 
 /*
- * #/live/<id>?vp=1440x900|390x844&theme=light|dark（plan P5.2、§8.2 L2）：真实容器树 + 假 relay。
- * fixture（fixtures/live/<id>.ts，只有 relay 的原始字段）→ liveRelayOf（用真实函数补 useRelay 的派生字段）→ makeFakeRelay → PiAppBody，
- * 和产品入口 PiApp 走同一个分支（没有 token → 登录，否则按视口进 DesktopApp / PhoneApp）。
- * now 钉在 fixture 的 now（PiNowProvider）；界面起始状态来自 live/seeds*.ts（usePiUiState 的 seed，不读写存储）。
- * 舞台和 #/pi 一样（贴在 (0,0)、data-pi-stage / data-pi-ready、键盘屏在 390 下叠键盘占位），另有 data-pi-live；
- * L2 比的是静态样子，所以默认整棵树包在 PiStaticProvider 里（P4 契约 §1.1）。截图：ui-pi-shots --route live。
- * 带 &interactive 时不包 PiStaticProvider、改包 PiLayerProvider（同 #/play）：部件走可交互分支，给 ui-interact 在真实容器上点
- * （例如 plan 5.4 的灯箱用例）；假 relay 的动作都是 no-op，只有界面状态会变。data-pi-live="interactive"，不参加对图。本文件归 p5-base。
- * 唯一的例外是草稿（P5 第 2 轮）：可交互时 draft / setDraft 存在这里（composer 跟着按真实函数重算 S0 / S1），
- * 输入框能打字、↑ / ↓ 提示词历史（K04）能换草稿；其余函数成员仍是 fixture / 假 relay 的同一份（引用不变，取数不会每打一个字重跑）。
- * P6（p6-base）：vp=device 是设备模式——不画固定尺寸的舞台，PiRoot 走产品模式（和 PiApp 同一个 usePiDevice：1024 断点、
- * useMobileViewport 的键盘、env() 安全区、100dvh），总是可交互；给 R2/tools/ui-device.mjs 在 Chrome 设备模拟里量（平板 820×1180 等）。
- * data-pi-live="device"，不参加对图。
+ * #/live/<id>?vp=1440x900|390x844&theme=light|dark (plan P5.2, §8.2 L2): real container tree + fake relay.
+ * fixture (fixtures/live/<id>.ts, raw relay fields only) -> liveRelayOf (fills derived useRelay fields using real functions) -> makeFakeRelay -> PiAppBody,
+ * taking the same branch as the product entry PiApp (no token -> login, otherwise DesktopApp / PhoneApp by viewport).
+ * `now` is pinned to the fixture's `now` (PiNowProvider); initial UI state comes from live/seeds*.ts (usePiUiState seed, no storage read/write).
+ * The stage matches #/pi (anchored at (0,0), data-pi-stage / data-pi-ready, keyboard placeholder overlaid on keyboard screens at 390), plus data-pi-live;
+ * L2 compares static appearance, so by default the entire tree is wrapped in PiStaticProvider (P4 contract §1.1). Screenshots: ui-pi-shots --route live.
+ * With &interactive, PiStaticProvider is replaced with PiLayerProvider (same as #/play): widgets take the interactive branch for ui-interact clicks on real containers
+ * (e.g., lightbox cases in plan 5.4); fake relay actions are no-ops, only UI state changes. data-pi-live="interactive", excluded from screenshot diffing. Owned by p5-base.
+ * The only exception is draft (P5 round 2): in interactive mode draft / setDraft live here (composer recomputes S0 / S1 via real functions),
+ * so the input accepts typing and ↑ / ↓ prompt history (K04) can swap drafts; other function members remain the same fixture / fake relay references (stable refs so fetches don't re-run on every keystroke).
+ * P6 (p6-base): vp=device is device mode — no fixed-size stage is drawn; PiRoot runs in product mode (same usePiDevice as PiApp: 1024 breakpoint,
+ * useMobileViewport keyboard, env() safe areas, 100dvh), always interactive; measured by R2/tools/ui-device.mjs under Chrome device emulation (tablet 820×1180, etc.).
+ * data-pi-live="device", excluded from screenshot diffing.
  */
 
 const FIXTURES = import.meta.glob<PiLiveFixture>("./fixtures/live/*.ts", { eager: true, import: "default" })
 
 const BY_ID = new Map(Object.values(FIXTURES).map((fx) => [fx.id, fx]))
 
-/** 外壳的起始状态 + 三条线各自的（同 id 时线的覆盖外壳的；每层先 ui 再叠当前视口的） */
+/** Shell initial state + each of the three lanes (lane overrides shell on matching id; each layer applies ui first, then overlays current viewport) */
 
-/** dev-only：`?mobileNav=drawer|list` 预置起始偏好（gallery seed persist:false，localStorage 不生效），仅预览层。 */
+/** dev-only: `?mobileNav=drawer|list` presets initial preference (gallery seed persist:false, localStorage ignored), preview layer only. */
 function liveSeedWithDevPrefs(id: string, variant: PiVariant): PiUiSeed {
   const seed = liveSeedOf(id, variant)
-  // search 与 hash query 都要读，hash 覆盖 search
+  // Read both search and hash query; hash overrides search
   const params = new URLSearchParams(window.location.search)
   const hashQuery = window.location.hash.includes("?") ? window.location.hash.slice(window.location.hash.indexOf("?") + 1) : ""
   for (const [key, value] of new URLSearchParams(hashQuery)) params.set(key, value)
@@ -58,11 +58,11 @@ function liveSeedWithDevPrefs(id: string, variant: PiVariant): PiUiSeed {
 }
 
 /**
- * dev-only：`&notify=done|error|waiting|waiting-stop` 给假 relay 注入一条真实形状的通知信号。
- * done / error = 当前房间的一条 turnEnd；waiting = 挂载 600ms 后新开一个 ui_prompt，
- * 让宿主走「等待条目新增」的动态路径（不是预先存在的等待）；waiting-stop 再过 3 秒把它关掉（像停止回合），
- * 看等待提醒按 scope 撤回、不停满 8 秒。
- * 只给可交互态用（静态对图不跑通知副作用）；验证设置 v2 的通知开关时用它代替真实回合。
+ * dev-only: `&notify=done|error|waiting|waiting-stop` injects a real-shaped notification signal into the fake relay.
+ * done / error = a turnEnd on the current room; waiting = opens a new ui_prompt 600ms after mount,
+ * sending the host through the dynamic "new waiting item added" path (rather than a pre-existing wait); waiting-stop closes it 3s later (like stopping the turn),
+ * so we can observe the waiting notice retracting by scope instead of lingering the full 8s.
+ * Interactive mode only (static screenshot diffing runs no notification side effects); used to verify settings v2 notification toggles without real turns.
  */
 function liveDevNotificationKind(interactive: boolean): "done" | "error" | "waiting" | "waiting-stop" | null {
   if (!interactive) return null
@@ -81,13 +81,13 @@ function liveSeedOf(id: string, variant: PiVariant): PiUiSeed {
 }
 
 /**
- * fixture → 假 relay；可交互时草稿 / 设备选择存在这里（见文件头）。
- * 设备选择必须回写为可渲染状态，否则设置 v2 的「默认设备自动选中」在画廊里点了也看不出来。
+ * fixture -> fake relay; in interactive mode draft / device selection live here (see file header).
+ * Device selection must write back to renderable state, otherwise clicking "auto-select default device" in settings v2 shows no effect in the gallery.
  */
 function useLiveRelay(fixture: PiLiveFixture | undefined, variant: PiVariant, interactive: boolean) {
   const notify = liveDevNotificationKind(interactive)
   const waits = notify === "waiting" || notify === "waiting-stop"
-  // waiting 走「挂载后新开弹窗」的动态路径，避免把预置等待误当成新事件。
+  // waiting follows the dynamic "open dialog after mount" path to avoid mistaking a pre-seeded wait for a new event.
   const [waitingEvent, setWaitingEvent] = useState(false)
   useEffect(() => {
     setWaitingEvent(false)
@@ -103,25 +103,25 @@ function useLiveRelay(fixture: PiLiveFixture | undefined, variant: PiVariant, in
   const fake = useMemo(() => {
     if (!fixture) return null
     const derived = liveRelayOf(fixture, { mobile: variant === "phone" })
-    // dev-only 通知信号：真实产品由 useRelay 消费真实回合 / 真实 dialog。
+    // dev-only notification signal: in production useRelay consumes real turns / real dialogs.
     const turnEnd =
       notify === "done" || notify === "error"
         ? { turnEnd: { seq: 1, at: fixture.now, roomId: derived.roomId ?? fixture.relay.roomId ?? "", error: notify === "error" } }
         : {}
     const waiting =
       waits && waitingEvent
-        ? { uiPrompt: { kind: "confirm", title: "等你确认（画廊受控事件）", startedAt: fixture.now } }
+        ? { uiPrompt: { kind: "confirm", title: "Waiting for your confirmation (gallery controlled event)", startedAt: fixture.now } }
         : {}
     return makeFakeRelay({ ...derived, ...turnEnd, ...waiting })
   }, [fixture, variant, notify, waits, waitingEvent])
-  // 可交互时的草稿（null = 还没打过字，用 fixture 的）；静态对图不碰它
+  // Draft in interactive mode (null = nothing typed yet, use fixture value); untouched in static diff mode
   const [draft, setDraft] = useState<string | null>(null)
   const [devicePick, setDevicePick] = useState<string | null>(null)
-  /** 画廊里模拟 selectDevice：改 selectedDeviceId / selectedDevice，保持 fixture 其它字段不动 */
+  /** Simulate selectDevice in gallery: updates selectedDeviceId / selectedDevice while keeping other fixture fields intact */
   const selectDevice = useCallback((id: string) => {
     setDevicePick(id)
   }, [])
-  // 与 useRelay 返回的通知栈接口一一对应，缺一个画廊就和产品行为不一样（例如等待提醒撤不回）
+  // Matches the notice stack interface returned by useRelay 1:1; missing any breaks parity (e.g. waiting notice fails to retract)
   const noticeOverrides = interactive
     ? {
         notices: noticeState.visible,
@@ -153,11 +153,11 @@ function LiveMissing({ id }: { id: string }) {
   return (
     <div data-pi-missing="" className="p-8 text-(--cw-text-2)">
       <p className="mt-0 font-semibold">
-        #/live/{id}：没有这个 fixture，或参数不对（vp = {PI_VIEWPORTS.join(" | ")} | device；theme = {PI_THEMES.join(" | ")}）。可用：
-        {[...BY_ID.keys()].sort().join("、")}
+        #/live/{id}: fixture not found or invalid params (vp = {PI_VIEWPORTS.join(" | ")} | device; theme = {PI_THEMES.join(" | ")}). Available:{" "}
+        {[...BY_ID.keys()].sort().join(", ")}
       </p>
       <a className="text-(--cw-link) underline" href="#/pi">
-        回索引
+        Back to index
       </a>
     </div>
   )
@@ -228,8 +228,8 @@ function LiveStageRoute({ id, vp, theme, interactive = false }: { id: string; vp
 }
 
 /**
- * 设备模式（vp=device，P6）：外层只是一个不占位的标记盒（data-pi-stage / data-pi-ready 照旧，ui-device 的就绪选择器不用改）；
- * 不设 contain、不挂舞台变量，PiRoot（产品模式，fixed）直接铺满窗口。桌面 / 手机随窗口宽度切换（≥ 1024 桌面）。
+ * Device mode (vp=device, P6): outer div is just a non-layout marker box (data-pi-stage / data-pi-ready kept as-is so ui-device readiness selectors don't need changes);
+ * no `contain`, no stage vars; PiRoot (product mode, fixed) fills the window directly. Desktop / phone switches by window width (≥ 1024 desktop).
  */
 function LiveDeviceRoute({ id, theme }: { id: string; theme: string | null }) {
   const fixture = BY_ID.get(id)

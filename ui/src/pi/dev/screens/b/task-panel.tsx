@@ -20,10 +20,10 @@ import { PiRoot, PiSheet } from "@/components/pi/shared"
 export const piScreen: PiScreenMeta = {
   id: "task-panel",
   area: "b",
-  title: "任务面板",
-  states: ["全部完成（pill 短暂高亮一次后保留）", "回合结束后（面板仍可看）", "空数组（不出现 pill）"],
+  title: "Task panel",
+  states: ["All done (pill flashes briefly then stays)", "After turn ends (panel stays viewable)", "Empty array (pill hidden)"],
   notes:
-    "F02 D13。运行中的 r-s1，task_list_state 4 项（2 完成 / 1 进行中 / 1 待做）→ tray「任务 2/4」选中。桌面：tray 上方浮层宽 360；手机：半高 PiSheet「任务」，行高 48。面板版式整套推断（run-brief ⑦：tray 面板展开态未核实）；去掉了现有的蓝色进度条。",
+    "F02 D13. Running r-s1 with 4 task_list_state items (2 done / 1 in progress / 1 pending) -> tray 'Tasks 2/4' active. Desktop: 360px popover above tray; phone: half-height PiSheet 'Tasks' with 48px rows. Panel layout inferred (run-brief #7: expanded tray panel unverified); removed the legacy blue progress bar.",
 }
 
 export default function Screen({ viewport, theme }: PiScreenProps) {
@@ -57,7 +57,7 @@ export default function Screen({ viewport, theme }: PiScreenProps) {
           roomId="r-s1"
           dock={dock}
           sheet={
-            <PiSheet static title="任务" subtitle={`${done}/${total} 完成`} size="half">
+            <PiSheet static title="Tasks" subtitle={`${done}/${total} done`} size="half">
               <PiTaskRows tasks={TASKS} variant="phone" />
             </PiSheet>
           }
@@ -67,7 +67,7 @@ export default function Screen({ viewport, theme }: PiScreenProps) {
       ) : (
         <BDesktop roomId="r-s1" dock={dock}>
           {transcript}
-          {/* tray 上方的浮层：与对话列左对齐（tray 第一颗 pill 就是「任务」） */}
+          {/* Popover above tray: left-aligned with chat column (first tray pill is "Tasks") */}
           <div className="pointer-events-none absolute inset-x-0 bottom-2 z-20 px-(--cw-pi-chat-gutter)">
             <div className="mx-auto w-full max-w-(--cw-pi-chat-w)">
               <PiTaskPanel tasks={TASKS} className="pointer-events-auto" />

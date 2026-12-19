@@ -1,18 +1,19 @@
 "use strict";
-/** 设备配对与令牌（device.token）：配对码、配对限速的来源、令牌校验 */
+/** Device pairing and tokens (device.token): pairing codes, per-source rate limiting, token verification */
 const crypto = require("node:crypto");
 const net = require("node:net");
 const PROTOCOL = require("./protocol.json");
 const { safeEqual } = require("./util");
 const { boundAccount } = require("./devices");
 
-/* ---------------- 设备配对与令牌（device.token） ---------------- */
-// 配对码 32^8 种、10 分钟有效，本来就猜不中；失败计数只为挡住刷接口，所以按来源记：一个来源一分钟错满 10 次
-// 就停它一分钟，别的来源照常配对（全局计数的话，谁连上 7001 刷 10 个错码就能把所有人堵住）
+/* ---------------- Device pairing and tokens (device.token) ---------------- */
+// With 32^8 codes and a 10-minute TTL, codes are unguessable; failure tracking only throttles abuse
+// per source (10 failures in 1 min pauses that source for 1 min while others proceed -- a global cap
+// would let anyone spamming 7001 lock out every user).
 const PAIR_FAIL_WINDOW_MS = 60 * 1000;
 const PAIR_FAIL_MAX = 10;
-const PAIR_FAIL_SOURCES_MAX = 1000; // 记账的来源数上限（只在内存里），满了挤掉最久没出错的
-const PAIR_CODES_MAX = 20; // 同时有效的配对码上限（只在内存里）
+const PAIR_FAIL_SOURCES_MAX = 1000; // In-memory cap on tracked sources; evicts least-recently-failed first
+const PAIR_CODES_MAX = 20; // In-memory cap on concurrently active pairing codes
 
 function sha256hex(text) {
   return crypto.createHash("sha256").update(String(text)).digest("hex");
@@ -27,16 +28,17 @@ function newPairCode(taken) {
   }
 }
 
-/** 展示形式 XXXX-XXXX */
+/** Display form XXXX-XXXX */
 function formatPairCode(code) {
   const half = Math.ceil(code.length / 2);
   return code.slice(0, half) + "-" + code.slice(half);
 }
 
 /**
- * 核对字（防误批）：对裸码做带域分隔的 sha256，取摘要前两字节折成 00-99 的两位数（补零成 2 字符）。
- * 只由 relay 计算：pair_request_result 与 pair_lookup 的回包都带 checkDigits，终端与手机确认页同显
- * 这两位数供人工核对，展示端只显示、不许自己算——算法只此一份实现，避免三端各写一份日久漂移。
+ * Check digits (anti-misapproval): domain-separated sha256 over the bare code, taking the first
+ * two bytes modulo 100 (zero-padded to 2 digits). Computed only by the relay and returned in both
+ * pair_request_result and pair_lookup so terminal and mobile approval screens show the same pair
+ * for human verification; display clients must never compute it themselves.
  */
 function pairCheckDigits(code) {
   const digest = crypto.createHash("sha256").update("pair-check:" + String(code)).digest();
@@ -44,24 +46,24 @@ function pairCheckDigits(code) {
 }
 
 /**
- * 核对字 v2（SAS，加密设计 §3.2）：声明 crypto.auth 的配对把核对字改绑握手记录——
- * sha256("pair-check-v2:" + 裸码 + ":" + signPub + ":" + boxPub) 同法折 00–99。
- * 公钥被中间人替换时两端数字必然不一致；relay 仍是唯一计算方，展示端只显示不许自算。
- * 只在带 keys 的配对上用；未带 keys 的旧设备继续用 pairCheckDigits（v1），逐字节不变。
+ * Check digits v2 (SAS, encryption design section 3.2): pairings declaring crypto.auth bind check digits
+ * to the handshake transcript via sha256("pair-check-v2:" + bareCode + ":" + signPub + ":" + boxPub) mod 100.
+ * A MITM swapping public keys makes the digits diverge; relay remains the sole computer.
+ * Legacy pairings without keys continue using pairCheckDigits (v1) unchanged.
  */
 function pairCheckDigitsV2(code, signPub, boxPub) {
   const digest = crypto.createHash("sha256").update("pair-check-v2:" + String(code) + ":" + String(signPub) + ":" + String(boxPub)).digest();
   return String((digest[0] * 256 + digest[1]) % 100).padStart(2, "0");
 }
 
-/* ---------------- 设备公钥（加密地基阶段 1，设计 §3） ----------------
- * 签名载荷的字节口径在此钉死（跨端契约，扩展/attach 必须同源实现、测试对拍）：
- * - pop（持有证明）：Ed25519 对「裸配对码」的 UTF-8 字节签名（裸码 = 归一后的大写无横线码）。
- * - auth：Buffer.concat(utf8("pi-remote-auth-v1"), utf8(deviceId), relayNonce 原始字节, clientNonce 原始字节)。
- * - key_update：Buffer.concat(utf8("pi-remote-keyupdate-v1"), utf8(deviceId), utf8(newSignPub), utf8(newBoxPub))，
- *   公钥按帧里的 base64 字符串形态签（避免 DER 重编码歧义）。 */
+/* ---------------- Device public keys (crypto foundation phase 1, design section 3) ----------------
+ * Signature payload byte layouts are fixed here (cross-end contract; extension/attach must match):
+ * - pop (proof of possession): Ed25519 signature over UTF-8 bytes of the bare uppercase pairing code (no hyphens).
+ * - auth: Buffer.concat(utf8("pi-remote-auth-v1"), utf8(deviceId), raw relayNonce, raw clientNonce).
+ * - key_update: Buffer.concat(utf8("pi-remote-keyupdate-v1"), utf8(deviceId), utf8(newSignPub), utf8(newBoxPub)),
+ *   signing the base64 public key strings as carried on the wire (avoids DER re-encoding ambiguity). */
 
-/** base64 串 → Buffer；非法/空返回 null。只接受标准 base64（含 +/ 与 = 填充），与两端编码器口径一致 */
+/** base64 string -> Buffer; returns null on invalid/empty input. Standard base64 only (+/ and = padding). */
 function b64buf(value) {
   if (typeof value !== "string" || !value || value.length > 4096 || !/^[A-Za-z0-9+/]+={0,2}$/.test(value)) return null;
   try {
@@ -72,7 +74,7 @@ function b64buf(value) {
   }
 }
 
-/** 签名公钥（spki der base64）→ KeyObject；不是 Ed25519 返回 null */
+/** Signing public key (spki der base64) -> KeyObject; returns null if not Ed25519 */
 function ed25519PubKey(signPub) {
   const derBytes = b64buf(signPub);
   if (!derBytes || derBytes.length > PROTOCOL.limits.signPubKeyBytes) return null;
@@ -84,7 +86,7 @@ function ed25519PubKey(signPub) {
   }
 }
 
-/** box 公钥（spki der base64）→ KeyObject；不是 P-256 返回 null */
+/** box public key (spki der base64) -> KeyObject; returns null if not P-256 */
 function p256PubKey(boxPub) {
   const derBytes = b64buf(boxPub);
   if (!derBytes || derBytes.length > PROTOCOL.limits.boxPubKeyBytes) return null;
@@ -96,7 +98,7 @@ function p256PubKey(boxPub) {
   }
 }
 
-/** Ed25519 验签：公钥/签名/载荷任一不合规一律 false，不抛 */
+/** Ed25519 signature verification: returns false on any malformed input, never throws */
 function verifyEd25519(signPub, payload, sigB64) {
   const key = ed25519PubKey(signPub);
   const signature = b64buf(sigB64);
@@ -109,9 +111,9 @@ function verifyEd25519(signPub, payload, sigB64) {
 }
 
 /**
- * 配对帧 keys 的白名单清洗（名册会落盘，进门前先按协议 limits 把尺寸钉死）：
- * {signPub, boxPub} 必须是可解析的 Ed25519 / P-256 spki 公钥。pop 在内时一并校验
- * 形状（验签由调用方对裸码做）。任一不合规返回 null，调用方拒绝整帧 keys。
+ * Pairing frame `keys` whitelist validation (roster persists to disk, enforce protocol limits upfront):
+ * {signPub, boxPub} must parse as Ed25519 / P-256 spki public keys. pop shape is checked here
+ * (callers verify pop against the bare code). Returns null if anything is invalid.
  */
 function cleanPubKeys(raw) {
   if (!raw || typeof raw !== "object") return null;
@@ -130,17 +132,17 @@ function cleanPairKeys(raw) {
   return { ...pubs, pop };
 }
 
-/** pop 的签名载荷：裸配对码的 UTF-8 字节 */
+/** pop signature payload: UTF-8 bytes of the bare pairing code */
 function popPayload(code) {
   return Buffer.from(String(code), "utf8");
 }
 
-/** auth 签名载荷（§3.3 域分隔）：域串 ‖ deviceId ‖ relayNonce ‖ clientNonce（nonce 均为原始字节） */
+/** auth signature payload (section 3.3 domain separation): domain || deviceId || relayNonce || clientNonce (raw nonce bytes) */
 function authPayload(deviceId, relayNonce, clientNonce) {
   return Buffer.concat([Buffer.from("pi-remote-auth-v1", "utf8"), Buffer.from(String(deviceId), "utf8"), relayNonce, clientNonce]);
 }
 
-/** key_update 签名载荷（§3.5 域分隔）：域串 ‖ deviceId ‖ 新 signPub ‖ 新 boxPub（公钥取帧内 base64 串形态） */
+/** key_update signature payload (section 3.5 domain separation): domain || deviceId || new signPub || new boxPub (wire base64 strings) */
 function keyUpdatePayload(deviceId, newSignPub, newBoxPub) {
   return Buffer.concat([Buffer.from("pi-remote-keyupdate-v1", "utf8"), Buffer.from(String(deviceId), "utf8"), Buffer.from(String(newSignPub), "utf8"), Buffer.from(String(newBoxPub), "utf8")]);
 }
@@ -212,7 +214,7 @@ function adminPayload(frame) {
   ]);
 }
 
-/** 用户输入的配对码：不分大小写，忽略空格和短横线；长度或字符不对返回空串 */
+/** User-entered pairing code: case-insensitive, strips spaces and hyphens; returns "" on bad length or alphabet */
 function normalizePairCode(value) {
   if (typeof value !== "string") return "";
   const bare = value.toUpperCase().replace(/[\s-]/g, "");
@@ -220,7 +222,7 @@ function normalizePairCode(value) {
   return bare.length === pairCodeLength && [...bare].every((character) => pairCodeAlphabet.includes(character)) ? bare : "";
 }
 
-/** 规整成裸 IP：去掉 IPv6 区域号和 IPv4 映射前缀（::ffff:1.2.3.4）；不是合法 IP 返回空串 */
+/** Normalize to a bare IP string: strip IPv6 zone IDs and IPv4-mapped prefixes (::ffff:1.2.3.4); "" if invalid */
 function plainIp(value) {
   let address = typeof value === "string" ? value.trim().toLowerCase() : "";
   if (address.includes("%")) address = address.slice(0, address.indexOf("%"));
@@ -228,7 +230,7 @@ function plainIp(value) {
   return net.isIP(address) ? address : "";
 }
 
-/** IPv6 的前 64 位，形如 2001:db8:1:2::/64（结尾的点分 IPv4 占两组） */
+/** First 64 bits of an IPv6 address, formatted as 2001:db8:1:2::/64 (trailing dotted IPv4 spans two groups) */
 function ipv6Prefix64(ip) {
   const groupWidth = (groups) => groups.reduce((total, group) => total + (group.includes(".") ? 2 : 1), 0);
   const [head, tail] = ip.split("::");
@@ -239,9 +241,10 @@ function ipv6Prefix64(ip) {
 }
 
 /**
- * 配对限速按哪个来源记账：对端 IP。对端是回环又带 X-Forwarded-For（本机反代，比如 Caddy 把 wss 转到 127.0.0.1:7001）时
- * 取最后一跳——那一跳是反代自己填的，前面几跳客户端可以随便写；对端不是回环就不看这个头，否则谁都能换个头绕开限速。
- * IPv6 按 /64 记：一个用户手里通常是整段，按单个地址记等于不限。
+ * Source key for pairing rate limiting: peer IP. Only when peer is loopback and X-Forwarded-For is
+ * present (local reverse proxy such as Caddy forwarding wss to 127.0.0.1:7001), use the last hop
+ * (written by the proxy; earlier hops can be spoofed). Non-loopback peers ignore the header.
+ * IPv6 addresses are grouped by /64 since users typically control a whole prefix.
  */
 function requestSource(req) {
   const peer = plainIp(req && req.socket && req.socket.remoteAddress);
@@ -255,10 +258,9 @@ function requestSource(req) {
 }
 
 /**
- * 配对失败记账（ctx.pairFailures：来源 → 最近失败时间戳数组），pair / pair_request / pair_lookup 共用一本账。
- * pairSourceBlocked 只查不记：窗口内失败已达上限返回 true，调用方直接回 rate_limited（被限时不再追加记账，
- * 免得锁定窗口被自己的重试一直续命）。notePairFailure 记一次失败：先剪掉窗口外的旧账，
- * 再把来源挪到 Map 末尾（按最近出错排序），来源太多时挤掉最久没出错的。
+ * Pairing failure ledger (ctx.pairFailures: source -> recent failure timestamps), shared by pair / pair_request / pair_lookup.
+ * pairSourceBlocked only checks without recording (returns true at limit so blocked retries don't extend the lock).
+ * notePairFailure prunes old timestamps, moves the source to the Map tail (LRU order), and evicts the oldest source when full.
  */
 function pairSourceBlocked(failures, source, now) {
   const recent = (failures.get(source) || []).filter((failedAt) => failedAt > now - PAIR_FAIL_WINDOW_MS);
@@ -273,8 +275,8 @@ function notePairFailure(failures, source, now) {
 }
 
 /**
- * v4 设备鉴权：令牌的 sha256 和账号下每一行做定时安全比较。
- * 令牌属于别的设备 → device_mismatch；属于这台但已作废 → device_revoked；对不上任何一行 → auth_failed。
+ * v4 device auth: constant-time compare token sha256 against every row under the account.
+ * Wrong device -> device_mismatch; revoked -> device_revoked; no match -> auth_failed.
  */
 function checkDeviceToken(index, devices, config, deviceId, token) {
   const accountId = boundAccount(index, devices, deviceId, config.accountId);

@@ -1,131 +1,131 @@
 /**
- * P10「使用活动」共享数据契约（`usage.activity.v1`，唯一事实源）。
+ * P10 "Usage Activity" shared data contract (`usage.activity.v1`, single source of truth).
  *
- * 数据链路：pi 会话 jsonl（设备本地）→ extension 聚合 `UsageSnapshotV1` → relay 校验/缓存 →
- * viewer 经 `usage_get`/`usage_snapshot` 帧读取 → 三套设置页「使用活动」渲染。
+ * Pipeline: pi session jsonl (local on device) -> extension aggregates `UsageSnapshotV1` -> relay validates/caches ->
+ * viewer reads via `usage_get`/`usage_snapshot` frames -> all 3 settings pages render "Usage Activity".
  *
- * 红线（详见 `.agents/tasks/pi-ui-refs-2026-10-26/p10-usage-data-plan.md`）：
- * - **不读/不传/不展示金额**（pi 的 usage.cost 字段实测不可信）；
- * - 只上聚合计数：**无消息正文、无标题、无 cwd、无消息 id**；
- * - 分天按设备本地时区；`totalTokens` = API 处理量口径（每轮上下文重报），文案只能写「Token 活动/用量」；
- * - 旧端兼容：无 `usage.activity.v1` cap 的扩展/relay/UI 互不发送未知帧，降级为空态。
+ * Red lines (see `.agents/tasks/pi-ui-refs-2026-10-26/p10-usage-data-plan.md`):
+ * - **Never read/send/display monetary amounts** (pi `usage.cost` is unreliable);
+ * - Aggregate counts only: **no message text, titles, cwd, or message IDs**;
+ * - Bucketed by device local timezone; `totalTokens` = API processed volume (re-reports context each turn), so copy says "Token activity/usage";
+ * - Backward compatibility: peers without `usage.activity.v1` cap never send unknown frames and degrade to empty state.
  *
- * 本文件纯类型/常量（无 React/无 Node）：UI、relay、extension 镜像契约与单测都引用它；
- * extension 是单文件安装（无法 import 仓库文件），其内部镜像一份并在 `test/usage-contract.test.mjs` 校验。
+ * Pure types/constants (no React / no Node): shared by UI, relay, extension mirror, and tests;
+ * extension is single-file installed (cannot import repo files), mirrored internally and verified by `test/usage-contract.test.mjs`.
  */
 
-/** 能力位（protocol/v4.json caps；extension CLIENT_CAPS 与 relay 都声明） */
+/** Capability flag (protocol/v4.json caps; declared by both extension CLIENT_CAPS and relay). */
 export const USAGE_ACTIVITY_CAP = "usage.activity.v1" as const
-/** 快照/协议版本（破坏性变更升版本；新增字段必须可选） */
+/** Snapshot/protocol version (bump on breaking changes; new fields must be optional). */
 export const USAGE_ACTIVITY_VERSION = "usage.activity.v1" as const
 
-/** 快照保留天数上限（一年多的热力图；超出截断最旧并标 truncated） */
+/** Maximum days retained in snapshot (over a year of heatmap; truncates oldest and sets `truncated`). */
 export const USAGE_DAYS_MAX = 400
-/** 模型分布行数上限（UI 第 5 名起合并「其他」；聚合层仍给到 8 行） */
+/** Maximum model breakdown rows (UI folds rank 5+ into "Other"; aggregator emits up to 8). */
 export const USAGE_MODELS_MAX = 8
-/** 快照 JSON 字节上限（relay 校验；超出丢弃/截断） */
+/** Snapshot JSON byte limit (validated by relay; oversized snapshots are dropped/truncated). */
 export const USAGE_SNAPSHOT_MAX_BYTES = 256 * 1024
-/** relay 请求设备刷新的超时（超时回缓存/空态；协议 limits.usageRequestTimeoutMs = 8000） */
+/** Relay timeout when requesting device refresh (falls back to cache/empty; protocol limits.usageRequestTimeoutMs = 8000). */
 export const USAGE_REQUEST_TIMEOUT_MS = 8000
 /**
- * viewer 侧等待上限（UI·usage 低危 24）：由协议 8s 派生并多留 1s，让 relay 自己的 timeout/stale 帧先到。
- * **禁止**在别处再写 12_000 之类的独立硬编码（useRelay 的 12s 旧值应改为引用本常量）。
+ * Viewer wait timeout (UI usage low-24): derived from protocol 8s + 1s buffer so relay timeout/stale frames arrive first.
+ * **Do not** hardcode separate timeouts like 12_000 elsewhere (legacy 12s in useRelay should reference this constant).
  */
 export const USAGE_VIEWER_TIMEOUT_MS = USAGE_REQUEST_TIMEOUT_MS + 1000
-/** relay 缓存新鲜期（此窗口内 usage_get 不触发设备重扫） */
+/** Relay cache freshness TTL (within this window `usage_get` skips device rescan). */
 export const USAGE_CACHE_TTL_MS = 5 * 60 * 1000
-/** 设备侧增量缓存版本（usage-days.json；不兼容时全量重扫） */
+/** Device incremental cache version (`usage-days.json`; mismatch triggers full rescan). */
 export const USAGE_CACHE_VERSION = 1
 
-/** 本地时区标识（快照随附，relay 不参与时间换算） */
+/** Local timezone descriptor (carried with snapshot; relay does no timezone math). */
 export interface UsageTimezone {
-  /** IANA 名称（如 Asia/Shanghai）；取不到时 "local" */
+  /** IANA name (e.g. Asia/Shanghai); "local" if unavailable. */
   id: string
-  /** 采样时刻的 UTC 偏移（分钟，**有符号**：东八区 = 480，纽约 = -300；合法范围 ±840） */
+  /** Signed UTC offset in minutes at sample time (UTC+8 = 480, New York = -300; valid range +/-840). */
   offsetMinutes: number
 }
 
-/** Token 聚合（单位：token；全部非负整数。total = API 处理量口径，含每轮重报上下文） */
+/** Token aggregates (unit: tokens; non-negative integers. `total` = API processed volume including re-reported context). */
 export interface UsageTokens {
-  /** Σ assistant.message.usage.totalTokens（主指标） */
+  /** Sum of `assistant.message.usage.totalTokens` (primary metric). */
   total: number
-  /** Σ usage.input（不含缓存；口径见 data-feasibility §五） */
+  /** Sum of `usage.input` (excludes cache; see data-feasibility section 5). */
   input: number
-  /** Σ usage.output（reasoning 已包含在 output，不重复加） */
+  /** Sum of `usage.output` (reasoning is already included in output; do not double count). */
   output: number
   cacheRead: number
   cacheWrite: number
 }
 
-/** 消息计数（单位：条） */
+/** Message counts (unit: messages). */
 export interface UsageMessages {
-  /** 只数 role=user（排除 system/toolResult/custom…） */
+  /** Counts `role=user` only (excludes system/toolResult/custom...). */
   user: number
-  /** role=assistant（含失败轮 error/aborted） */
+  /** `role=assistant` (includes failed turns error/aborted). */
   assistant: number
 }
 
-/** 一天（设备本地时区自然日）的聚合值 */
+/** Aggregates for one calendar day (device local timezone). */
 export interface UsageDay {
-  /** YYYY-MM-DD（本地时区） */
+  /** YYYY-MM-DD (local timezone). */
   date: string
   tokens: UsageTokens
   messages: UsageMessages
-  /** 当日开始的会话数（一个 jsonl = 一个会话，按 header timestamp 分天） */
+  /** Sessions started on this day (one jsonl = one session, bucketed by header timestamp). */
   sessions: number
 }
 
-/** 模型分布片（按 token 降序，最多 USAGE_MODELS_MAX；UI 第 5 名起合并「其他」） */
+/** Model breakdown entry (sorted by tokens desc, max USAGE_MODELS_MAX; UI merges rank 5+ into "Other"). */
 export interface UsageModelSlice {
   provider: string
   model: string
-  /** 该模型近 30 天 token 合计 */
+  /** Total tokens for this model over the last 30 days. */
   tokens: number
 }
-/** 兼容别名（旧草稿命名） */
+/** Backward-compatible alias (legacy draft name). */
 export type UsageModelRow = UsageModelSlice
 
-/** 单日峰值 */
+/** Single-day peak. */
 export interface UsagePeak {
   date: string
   value: number
 }
 
-/** 汇总总量：**近 30 天**（以设备本地“今天”为锚，含今天；前 30 天环比由 UI 从 days 自算，更早历史不计入）；streak/peaks 为全期派生 */
+/** Summary totals: **last 30 days** (anchored to device local today, inclusive; prior 30-day delta computed by UI from `days`); streak/peaks span full window. */
 export interface UsageTotals {
   tokens: number
   messagesUser: number
   messagesAssistant: number
   sessions: number
-  /** 有任意会话的天数（与设计「当天有任一会话即活跃」一致） */
+  /** Number of days with any session (matches design "active if any session on that day"). */
   activeDays: number
 }
 
-/** 单日/峰值 */
+/** Single-day peaks. */
 export interface UsagePeaks {
-  /** 快照窗口内单日 **totalTokens** 峰值（API 处理量口径） */
+  /** Peak single-day **totalTokens** in snapshot window (API processed volume). */
   tokens: UsagePeak | null
-  /** 快照窗口内单日 **user 消息数** 峰值（只数 role=user，不叠加 assistant；设计「最活跃的一天」口径） */
+  /** Peak single-day **user message count** in snapshot window (`role=user` only, excludes assistant; design "most active day"). */
   messages: UsagePeak | null
 }
 
-/** 汇总（快照 summary 字段） */
+/** Snapshot summary (`summary` field). */
 export interface UsageSummary {
   /**
-   * **近 30 天总量**（设备本地「今天」为锚，含今天）：与设计汇总卡口径一致；
-   * 前 30 天环比由 UI 从 `days` 自算（本快照不预计算上一窗口），更早历史**不计入** totals。
-   * 窗口与 `modelsWindowDays = 30` 相同；streak/peaks 见各字段注释（全期/快照窗口）。
+   * **Last 30 days** (anchored to device local today, inclusive): matches design summary cards;
+   * UI computes prior-30-day delta from `days` (not precomputed here); older history is **excluded** from totals.
+   * Window matches `modelsWindowDays = 30`; streak/peaks see field comments (all-time / snapshot window).
    */
   totals: UsageTotals
-  /** 以最后一天为基准；current 含今天（若无今天数据则 0） */
+  /** Anchored to last day; `current` includes today (0 if no activity today). */
   streaks: { current: number; longest: number }
   peaks: UsagePeaks
-  /** 近 30 天模型分布（按 token 降序，≤ USAGE_MODELS_MAX） */
+  /** Last 30 days model breakdown (tokens desc, <= USAGE_MODELS_MAX). */
   models: UsageModelSlice[]
   modelsWindowDays: 30
 }
 
-/** 快照覆盖信息（诊断/空态用；不做展示主数据） */
+/** Snapshot coverage metadata (diagnostics / empty states only; not primary display metrics). */
 export interface UsageCoverage {
   files: number
   parsedFiles: number
@@ -137,27 +137,27 @@ export interface UsageCoverage {
   source: "pi-sessions"
 }
 
-/** 快照生成来源（relay/UI 诊断用） */
+/** Snapshot source (relay/UI diagnostics). */
 export interface UsageSnapshotCacheInfo {
   hit: boolean
   generatedFrom: "incremental" | "full"
 }
 
-/** `usage.activity.v1` 快照（extension → relay → viewer） */
+/** `usage.activity.v1` snapshot (extension -> relay -> viewer). */
 export interface UsageSnapshotV1 {
   v: typeof USAGE_ACTIVITY_VERSION
-  /** 生成时刻（ms） */
+  /** Generation timestamp (ms). */
   generatedAt: number
   deviceId?: string
   timezone: UsageTimezone
   range: {
-    /** 现存最早会话日；无数据 = null */
+    /** Earliest existing session day; null if no data. */
     firstDay: string | null
     lastDay: string | null
     /** days.length */
     days: number
   }
-  /** 升序、无重复、≤ USAGE_DAYS_MAX */
+  /** Ascending, deduplicated, <= USAGE_DAYS_MAX. */
   days: UsageDay[]
   summary: UsageSummary
   coverage: UsageCoverage
@@ -165,47 +165,47 @@ export interface UsageSnapshotV1 {
 }
 
 /* ------------------------------------------------------------------------------------------------
- * 帧契约（viewer ↔ relay ↔ extension）
+ * Frame contract (viewer <-> relay <-> extension)
  * ---------------------------------------------------------------------------------------------- */
 
-/** viewer → relay：请求某设备的使用活动（requestId 由 viewer 生成，回帧原样带回） */
+/** viewer -> relay: request usage activity for a device (`requestId` generated by viewer and echoed back). */
 export interface UsageGetFrame {
   type: "usage_get"
-  /** viewer 只能取本账号设备（未知/越权 → 空态） */
+  /** Viewers may only query devices owned by their account (unknown/unauthorized -> empty state). */
   deviceId: string
   requestId: string
-  /** true = 跳过 relay 缓存，要求设备重扫（设置页下拉刷新） */
+  /** true = bypass relay cache and ask device to rescan (settings pull-to-refresh). */
   force?: boolean
 }
 
-/** relay → extension：请求增量重扫（extension 以 usage_snapshot 回） */
+/** relay -> extension: request incremental rescan (extension replies with `usage_snapshot`). */
 export interface UsageRefreshFrame {
   type: "usage_refresh"
   deviceId: string
   requestId: string
 }
 
-/** 空态原因（UI 文案映射；不报错） */
+/** Empty-state reason (mapped to UI copy; not an error). */
 export type UsageUnavailableReason = "no_data" | "device_offline" | "unsupported" | "timeout" | "stale"
 
-/** relay → viewer / extension → relay：快照或空态 */
+/** relay -> viewer / extension -> relay: snapshot or empty state. */
 export interface UsageSnapshotFrame {
   type: "usage_snapshot"
-  /** 快照所属设备：新 relay 必须回显请求的 deviceId；旧 relay 漏发时 UI 只能按 requestId 对号（兼容放行） */
+  /** Owning device: new relays always echo requested deviceId; older relays omitting it match by requestId (compat fallback). */
   deviceId: string
-  /** 回 viewer 时带回请求 id；extension → relay 时也可带 */
+  /** Echoed request id to viewer; also optional on extension -> relay. */
   requestId?: string
-  /** false = 空态（无数据/离线/旧端/超时），snapshot 为空 */
+  /** false = empty state (no data/offline/legacy/timeout); snapshot is absent. */
   available: boolean
   reason?: UsageUnavailableReason
   snapshot?: UsageSnapshotV1
-  /** relay 回缓存时的收帧时刻（ms） */
+  /** Relay frame receive timestamp when serving cache (ms). */
   receivedAt?: number
-  /** true = 缓存过期/设备离线但仍可用（UI 可标「数据可能不是最新」） */
+  /** true = cached data is stale or device offline, still usable (UI may note "data may be outdated"). */
   stale?: boolean
 }
 
-/** relay 侧缓存文件结构（data/accounts/<acct>/usage/<device>.json） */
+/** Relay cache file shape (`data/accounts/<acct>/usage/<device>.json`). */
 export interface UsageRelayCacheFile {
   v: typeof USAGE_CACHE_VERSION
   accountId: string

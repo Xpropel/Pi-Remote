@@ -1,15 +1,15 @@
 /**
- * 对话流按回合切分（PiTranscript 用；纯函数，node --test 直接加载，所以只用相对路径 + .ts 后缀）。
- * - 回合 = 一条用户消息 + 它后面的回复；第一条用户消息之前的回复自成一个没有用户卡的回合。
- * - 重试折叠：「重新回答」= pi 把上一条用户消息原样再发一遍，接在后面成为新的一轮，不替换也不分叉（data-interface regenerate）。
- *   以出错结束、又被下一轮一字不差重发过的回合折进下一轮（"上次出错，已重试"）；自己把同一句话再发一遍也算重试。
+ * Split the conversation stream into turns (used by PiTranscript; pure functions loaded directly by node --test, hence relative imports + .ts extensions).
+ * - Turn = one user message + subsequent replies; replies before the first user message form a turn with no user card.
+ * - Retry collapse: "Regenerate" = pi re-sends the previous user message verbatim as a new trailing turn without replacing or forking (data-interface regenerate).
+ *   An errored turn later re-sent verbatim by the next turn collapses into the next turn ("Last attempt failed, retried"); manually re-sending the same text also counts as a retry.
  */
 import { turnErrorOf } from "../../../pi/model/turnError.ts"
 import type { PiAssistantItem, PiItem, PiUserItem } from "../shared/types.ts"
 
 export type Turn = { user?: PiUserItem; rest: PiItem[] }
 
-/** 按用户消息切回合 */
+/** Split turns by user message */
 export function splitTurns(items: readonly PiItem[]): Turn[] {
   const turns: Turn[] = []
   for (const item of items) {
@@ -30,7 +30,7 @@ export function lastAssistantOf(turn: Turn): PiAssistantItem | undefined {
   return undefined
 }
 
-/** 以出错结束的这一轮被下一轮重试过：下一轮的用户消息和它一字不差，并且已经交给了 pi（发送失败、还在排队 / 等重连的不算） */
+/** An errored turn was retried by the next turn: next user message matches verbatim and was handed off to pi (failed sends, queued, or waiting-for-reconnect don't count) */
 export function retriedBy(turn: Turn, next: Turn | undefined): boolean {
   const text = turn.user?.text.trim()
   const again = next?.user
@@ -39,7 +39,7 @@ export function retriedBy(turn: Turn, next: Turn | undefined): boolean {
   return !!last && turnErrorOf(last.stopReason, last.errorMessage)?.error === true
 }
 
-/** 渲染单位：一个回合（index = 它在 splitTurns 里的位置）+ 折进它的那几轮（之前出错、被它重试掉的，按先后） */
+/** Render unit: one turn (index = its position in splitTurns) + turns collapsed into it (earlier errored turns it retried, in order) */
 export type TurnView = { turn: Turn; index: number; attempts: Turn[] }
 export function turnViewsOf(turns: readonly Turn[]): TurnView[] {
   const views: TurnView[] = []
@@ -54,14 +54,14 @@ export function turnViewsOf(turns: readonly Turn[]): TurnView[] {
   return views
 }
 
-/** 用户卡还没交到 pi（排队等注入、等重连、发送失败）：它既不是 pi 在跑的回合，也不标志前一回合收尾 */
+/** User card not yet handed to pi (queued for injection, waiting to reconnect, send failed): neither a running turn in pi nor closing the previous turn */
 export function notYetWithPi(user: PiUserItem): boolean {
   return !!(user.queued || user.outbox || user.awaiting || user.failed) || user.status === "awaiting"
 }
 
 /**
- * 正在跑的回合（-1 = 没在跑）：最后一个 pi 已经收下用户消息的回合。流尾还没交到 pi、也还没有回复的用户卡跳过 ——
- * 排队的消息要等前一回合的工具跑完才插进去，在那之前 pi 还在前一回合里（它不出用时与操作行，思考计时、subagent 行照旧挂在它上面）。
+ * Currently running turn (-1 = none): last turn whose user message pi has accepted. Skip trailing user cards not handed to pi and without replies yet --
+ * queued messages wait until the previous turn's tools finish, so until then pi is still in the previous turn (no duration or action row; thinking timer and subagent rows stay attached).
  */
 export function runningTurnOf(turns: readonly Turn[], running: boolean): number {
   if (!running) return -1
@@ -73,7 +73,7 @@ export function runningTurnOf(turns: readonly Turn[], running: boolean): number 
   return t
 }
 
-/** 条目的结束时刻：助手消息 = 结束时间（没有就 开始 + 时长）；其余 = 时间戳 */
+/** Entry end timestamp: assistant message = end time (or start + duration); others = timestamp */
 export function itemEndOf(item: PiItem): number | undefined {
   if (item.kind === "assistant") {
     if (item.endedAt != null) return item.endedAt
@@ -85,12 +85,12 @@ export function itemEndOf(item: PiItem): number | undefined {
 const SETTLED_TOOL = new Set<string>(["output-available", "output-error", "denied", "cancelled"])
 
 /**
- * 回合用时（§1.9，毫秒；缺一端、还没有回复时 null）：用户消息时间戳 → 回合里最后结束的那条消息。
- * 回合平时以一条助手消息收尾，工具都在它之前跑完。停在调工具的那条助手消息上（stopReason toolUse）的回合例外：
- * 工具执行的时间不在任何一条消息的起止里（工具结果并进了工具块，转录不记它的时刻），终点只能从下一条消息推。
- * - 插进正在跑的回合的消息（排队的 steer）：pi 在工具跑完（turn_end）时注入它，前一回合的终点取它的时间戳（和最后一个工具结果只差 1–2 ms，会话文件实测）；
- * - 推不出来就不出用时，不先写短了再改口：工具还没出结果、下一条还没交到 pi、pi 中途退出过，
- *   以及停止的那一端（本端按下停止就不算在跑了，工具结果和停止收尾随后才到）。中途停止的回合最后以停止收尾消息结束，按它算。
+ * Turn duration (§1.9, ms; null if missing either end or no reply yet): user message timestamp -> last finished message in the turn.
+ * Turns normally end with an assistant message after all tools finish. Exception: turns stopping on a tool-calling assistant message (stopReason toolUse),
+ * where tool execution time isn't inside any message's start/end (tool results fold into tool blocks, transcript omits their timestamps), so end must be inferred from the next message.
+ * - Message injected into a running turn (queued steer): pi injects it when tools finish (turn_end), taking its timestamp as the previous turn's end (within 1-2 ms of last tool result in session files);
+ * - If uninferrable, omit duration rather than showing a short number and correcting later: tools haven't returned, next message not handed to pi, pi exited midway,
+ *   and the stop edge (once local user clicks stop it's no longer running; tool results and stop finalization arrive later). Mid-stopped turns end with the stop-finalizing message and use that.
  */
 export function turnDurationOf(turns: readonly Turn[], index: number): number | null {
   const turn = turns[index]
@@ -112,8 +112,8 @@ export function turnDurationOf(turns: readonly Turn[], index: number): number | 
 }
 
 /**
- * 「重新回答」挂在哪个回合（-1 = 不挂）：它重发的是 pi 收到的最后一条用户消息，所以是最近一个有回复的回合
- * （后面还没发出去 / 发送失败的用户卡不算）；pi 在跑时不挂（忙时 regenerate 直接被拒）。
+ * Which turn owns "Regenerate" (-1 = none): it re-sends the last user message pi received, so pick the latest turn with a reply
+ * (trailing unsent / failed user cards don't count); omit while pi is running (regenerate is rejected while busy).
  */
 export function retryTurnOf(turns: readonly Turn[], running: boolean): number {
   if (running) return -1

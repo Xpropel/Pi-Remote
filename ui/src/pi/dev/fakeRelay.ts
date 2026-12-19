@@ -1,10 +1,11 @@
 /**
- * 假 relay（P5.2）：给 gallery 的 live 路由和容器测试用，不连网络。
+ * Fake relay (P5.2): used by gallery live routes and container tests, without network access.
  *
- * makeFakeRelay(state) 用一份完整的默认值打底，再盖上调用方给的原始字段。
- * 默认值的类型就是 Relay（= ReturnType<typeof useRelay>）：useRelay 多返回一个字段、
- * 这里没跟上，tsc 直接报错，fixture 不会悄悄缺数据。
- * 函数成员默认 no-op：同步的什么都不做，异步的回 resolved Promise，查询类回"没有"。
+ * makeFakeRelay(state) starts from a full set of defaults and overlays raw fields from the caller.
+ * The default object is typed as Relay (= ReturnType<typeof useRelay>): if useRelay gains a field
+ * and this file falls behind, tsc errors directly so fixtures never silently miss data.
+ * Function members default to no-ops: sync ones do nothing, async ones return resolved Promises,
+ * and query helpers return "none".
  */
 import type { Relay } from "@/relay/useRelay"
 import { deriveComposer } from "@/chat/composerMachine"
@@ -21,7 +22,7 @@ function defaults(): Relay {
     setAdminToken: noop,
     authed: false,
     isViaTunnel: false,
-    status: "未连接",
+    status: "Disconnected",
     everConnected: false,
     retryAt: null,
     retryCount: 0,
@@ -51,7 +52,7 @@ function defaults(): Relay {
     sessionArchive: () => null,
     lazySend: null,
     roomId: "",
-    // P9 B：当前会话被删且无可切会话时的一次性信号（假 relay 不产生它，画廊不跳新建页）
+    // P9 B: one-shot signal when the current session is purged and none can be switched to (fake relay never emits it so the gallery won't jump to new-session)
     purgedRoom: null,
     selectionNonce: 0,
     online: false,
@@ -137,11 +138,11 @@ function defaults(): Relay {
     getImage: resolved,
     getHostDiag: resolved,
     runDeviceCommand: resolved,
-    // P9 C：list_dirs 的默认回包（空目录）；live fixture 要浏览的话自己盖
+    // P9 C: default response for list_dirs (empty dir); live fixtures override if they need browsing
     listDirs: async () => ({ root: "", path: "", parent: null, entries: [], truncated: false }),
     searchSessionBodies: resolved,
     deleteSessionFile: resolved,
-    // P9 B：新入口（有 session.purge 走设备命令；假 relay 没有服务端，够画廊返回成功形状即可）
+    // P9 B: new entry points (uses device command when session.purge exists; fake relay has no server so returning a success shape is enough for the gallery)
     deleteSession: () => Promise.resolve({ status: "deleted", method: null }),
     hideSession: () => Promise.resolve({ status: "hidden" as const }),
     renameSessionFile: resolved,
@@ -156,7 +157,7 @@ function defaults(): Relay {
     refreshSessions: noop,
     createSession: async () => ({ ok: true as const }),
     createPairCode: async () => ({ code: "", expiresAt: 0 }),
-    // 二维码设备链接：假 relay 没有待链接条目，回一个空形状让画廊能渲染落地页骨架
+    // QR device link: fake relay has no pending link entries; return an empty shape so the gallery can render the landing skeleton
     lookupPairLink: async () => ({ name: "", platform: "", expiresAt: 0, checkDigits: "" }),
     approvePairLink: resolved,
     // Viewer identity (crypto Phase 2): the fake has no identity; enable and
@@ -202,7 +203,7 @@ function defaults(): Relay {
   }
 }
 
-/** 默认值 + 调用方给的字段（浅合并：给了 transcript 就整份替换） */
+/** Defaults + caller-supplied fields (shallow merge: passing transcript replaces it wholesale) */
 export function makeFakeRelay(state: Partial<Relay> = {}): Relay {
   return { ...defaults(), ...state }
 }

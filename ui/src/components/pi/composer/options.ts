@@ -1,28 +1,29 @@
 /**
- * c 区的界面文案、选项表和小工具（P3.3 从 c/mock.ts 拆出：这些是界面口径，不是 mock）。
+ * Copy, option tables, and small helpers for zone c (split from c/mock.ts in P3.3: UI conventions, not mock data).
  */
 import type { CHostMessage } from "./types"
+import { t, tpl } from "../../../i18n/index.ts"
 
-/** 投递方式文案（E04；协议术语 steer / follow_up 不上界面） */
+/** Delivery mode labels (E04; protocol terms steer / follow_up do not appear in UI) */
 export const DELIVERY_LABEL: Record<"steer" | "follow_up", string> = {
-  steer: "插入当前回合",
-  follow_up: "等这轮结束",
+  steer: t("Insert into current turn"),
+  follow_up: t("Wait for this turn to finish"),
 }
 
 export const THEME_OPTIONS = [
-  { value: "system", label: "跟随系统" },
-  { value: "light", label: "浅色" },
-  { value: "dark", label: "深色" },
+  { value: "system", label: t("Follow system") },
+  { value: "light", label: t("Light") },
+  { value: "dark", label: t("Dark") },
 ]
 export const FONT_OPTIONS = [
-  { value: "small", label: "小" },
-  { value: "standard", label: "标准" },
-  { value: "large", label: "大" },
+  { value: "small", label: t("Small") },
+  { value: "standard", label: t("Standard") },
+  { value: "large", label: t("Large") },
 ]
 export const DENSITY_OPTIONS = [
-  { value: "compact", label: "精简" },
-  { value: "balanced", label: "平衡" },
-  { value: "detailed", label: "详细" },
+  { value: "compact", label: t("Compact") },
+  { value: "balanced", label: t("Balanced") },
+  { value: "detailed", label: t("Detailed") },
 ]
 
 export function mentionLabel(path: string): string {
@@ -35,7 +36,7 @@ export function mentionDir(path: string): string {
   return i > 0 ? path.slice(0, i + 1) : ""
 }
 
-/** filterMentionFiles 的排序：文件名开头 > 文件名包含 > 路径包含；同档保持入参顺序；不区分大小写；上限 8 */
+/** filterMentionFiles ranking: filename prefix > filename contains > path contains; preserve order within tier; case-insensitive; cap 8 */
 export function filterMentions(pool: readonly string[], query: string, exclude: readonly string[] = []): string[] {
   const q = query.toLowerCase()
   const tiers: string[][] = [[], [], []]
@@ -49,7 +50,7 @@ export function filterMentions(pool: readonly string[], query: string, exclude: 
   return tiers.flat().slice(0, 8)
 }
 
-/** 队列消息的正文（只取 text 块；产品里同一口径） */
+/** Body text of a queued message (text blocks only; shared rule across product) */
 export function hostMessageText(m: CHostMessage): string {
   if (typeof m.content === "string") return m.content
   return m.content
@@ -57,22 +58,22 @@ export function hostMessageText(m: CHostMessage): string {
     .join("")
 }
 
-/** "40 秒前" / "3 分钟前"（排队面板的行内时间） */
+/** "40s ago" / "3m ago" (inline timestamp in queue panel) */
 export function agoText(ts: number, now: number): string {
   const s = Math.max(0, Math.round((now - ts) / 1000))
-  if (s < 60) return `${s} 秒前`
-  return `${Math.floor(s / 60)} 分钟前`
+  if (s < 60) return tpl`${s} seconds ago`
+  return tpl`${Math.floor(s / 60)} minutes ago`
 }
 
 const OVERFLOW_EXPAND_SLACK = 2
 const OVERFLOW_SHRINK_HYSTERESIS = 48
 
 /**
- * 桌面单行 ↔ 多行（两层）的文字溢出状态机：
- * - 空草稿立即收回单行；
- * - 单行态下，独立探针测得的单行无折行宽度超出单行可用槽宽（留 2px 余量）时升为两层；
- * - 已在两层态下，输入法组字（composing）期间绝不跳回单行；
- *   组字结束后，必须回退至少 48px 迟滞余量才收回单行，避免边界打字与拼音上屏反复跳变。
+ * Desktop single-line <-> multi-line (two-tier) text overflow state machine:
+ * - Empty draft immediately collapses to single-line;
+ * - In single-line mode, upgrade to two-tier when unwrapped probe width exceeds available slot width (2px margin);
+ * - In two-tier mode, never snap back to single-line during IME composition;
+ *   after composition ends, require at least 48px hysteresis margin before collapsing to avoid flicker near the boundary.
  */
 export function nextComposerTextOverflow(opts: {
   prev: boolean

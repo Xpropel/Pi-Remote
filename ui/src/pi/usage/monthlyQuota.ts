@@ -1,8 +1,9 @@
 /**
- * 设置 › 使用活动 · 本月用量预算与供应商分布（无 React / 无 DOM，node --test 直载）。
- * 数据全部源自 usage.activity.v1 真实聚合快照与本机 monthlyTokenBudget 偏好。
+ * Settings > Usage activity · monthly usage budget and provider share (no React / DOM, tested with node --test).
+ * Derived purely from real usage.activity.v1 aggregate snapshots and local monthlyTokenBudget pref.
  */
 import type { UsageSnapshotV1 } from "./types.ts"
+import { t, tpl } from "../../i18n/index.ts"
 
 export const MONTHLY_BUDGET_PRESETS = [0, 5_000_000, 20_000_000, 50_000_000, 100_000_000] as const
 
@@ -27,7 +28,7 @@ export interface MonthlyQuotaSummary {
 }
 
 export function monthlyBudgetPresetLabel(tokens: number): string {
-  if (!Number.isFinite(tokens) || tokens <= 0) return "不设上限"
+  if (!Number.isFinite(tokens) || tokens <= 0) return t("No limit")
   const millions = Math.round(tokens / 1_000_000)
   return `${millions}M`
 }
@@ -35,18 +36,18 @@ export function monthlyBudgetPresetLabel(tokens: number): string {
 function resolveMonthPrefix(todayKey: string): { prefix: string; label: string } {
   const match = /^(\d{4})-(\d{2})/.exec((todayKey ?? "").trim())
   if (match) {
-    return { prefix: `${match[1]}-${match[2]}`, label: `${Number(match[2])}月` }
+    return { prefix: `${match[1]}-${match[2]}`, label: tpl`Month ${Number(match[2])}` }
   }
   const now = new Date()
   const year = now.getFullYear()
   const month = now.getMonth() + 1
   return {
     prefix: `${year}-${String(month).padStart(2, "0")}`,
-    label: `${month}月`,
+    label: tpl`Month ${month}`,
   }
 }
 
-/** 汇总当自然月已用 Token / 消息 / 会话，并按近 30 天模型快照归纳供应商占比。 */
+/** Summarize current calendar month tokens / messages / sessions and 30-day provider share from model snapshot. */
 export function monthlyQuotaSummaryOf(
   snapshot: UsageSnapshotV1 | null | undefined,
   todayKey: string,
@@ -76,7 +77,7 @@ export function monthlyQuotaSummaryOf(
   for (const slice of snapshot?.summary?.models ?? []) {
     const tokens = Number.isFinite(slice.tokens) && slice.tokens > 0 ? slice.tokens : 0
     if (tokens <= 0) continue
-    const key = (slice.provider ?? "").trim() || "其他"
+    const key = (slice.provider ?? "").trim() || t("Other")
     byProvider.set(key, (byProvider.get(key) ?? 0) + tokens)
     totalModelTokens += tokens
   }
@@ -97,7 +98,7 @@ export function monthlyQuotaSummaryOf(
   return {
     monthPrefix: prefix,
     monthLabel: label,
-    resetLabel: "每月 1 日重置",
+    resetLabel: t("Resets on the 1st of each month"),
     monthTokens,
     monthMessages,
     monthSessions,

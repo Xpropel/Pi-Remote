@@ -1,25 +1,24 @@
 /**
- * 工具渲染配置表（声明式）：一张表决定每个工具在转录里长什么样，
- * 渲染器（faces.tsx 的 ToolCard）与展示字段生产者（transcript.ts）只查表分发，
- * 不再逐个工具散写判断。新工具接入 = 在表里填一行；没填的走分类兜底，
- * 再不然走 DEFAULT_TOOL_RENDER_CONFIG，永远有呈现、永不白屏。
+ * Declarative tool render config table: a single table controls how each tool appears in the transcript.
+ * The renderer (ToolCard in faces.tsx) and display-field producer (transcript.ts) dispatch via lookup instead of per-tool branches.
+ * Adding a tool = adding a row; unmapped tools fall back by category, then DEFAULT_TOOL_RENDER_CONFIG, so nothing ever renders blank.
  *
- * 字段口径：
- *   form          形态：one-line 单行卡（头部即全部，默认折叠）/
- *                 collapsible 标准可折叠卡 / plan 计划块（清单体）/
- *                 panel 行面板（展开才挂载内部内容）。
- *   resultKind    结果面的内容类型，决定卡体怎么渲染结果区。
- *   defaultOpen   "closed" = 默认折叠（失败也折叠，靠状态徽标标错）；
- *                 "auto" = 沿用既有语义（运行/失败展开、成功稍后收起）。
- *   badge         状态徽标来源："state" 只用展示态；"state+exit" 额外把
- *                 非零退出码进徽标/摘要（命令行工具用）。
- *   fields        从 details / structuredContent 里“提升”为一等展示字段的
- *                 结构化字段名；transcript.ts 按此清单提取，其余键走
- *                 genericDetails 的通用键值呈现，不丢。
- *   genericDetails 是否把未被提升的 details 键做通用键值呈现（兜底）。
+ * Field semantics:
+ *   form          Shape: one-line compact card (header is the whole card, collapsed by default) /
+ *                 collapsible standard collapsible card / plan checklist block /
+ *                 panel row panel (mounts internals only when expanded).
+ *   resultKind    Content kind for the result section, determining how the body renders it.
+ *   defaultOpen   "closed" = collapsed by default (even on failure, flagged via status badge);
+ *                 "auto" = existing behavior (open while running/failed, collapse later on success).
+ *   badge         Status badge source: "state" uses display state only; "state+exit" also surfaces
+ *                 non-zero exit codes in the badge/summary (for CLI tools).
+ *   fields        Structured field names "promoted" from details / structuredContent to first-class
+ *                 display fields; transcript.ts extracts these, and remaining keys render via
+ *                 genericDetails key-value fallback without data loss.
+ *   genericDetails Whether unpromoted details keys render as generic key-value pairs (fallback).
  *
- * 本表按 pi 工具集与本仓转录结构原创填写；分类兜底复用
- * conversation/toolDisplay.ts 的 toolKind 归类（变体名如 read_file 也能落位）。
+ * Populated for the pi toolset and this repo's transcript format; category fallback reuses
+ * toolKind from conversation/toolDisplay.ts (so variant names like read_file still resolve).
  */
 import { toolKind, type ToolKind } from "../../conversation/toolDisplay.ts"
 
@@ -36,7 +35,7 @@ export type ToolResultKind =
   | "subagent"
   | "key-value"
 
-/** 可从 details 提升的结构化字段。新增字段先在这里登记，再在 transcript.ts 的生产者里实现提取。 */
+/** Structured fields promotable from details. Register new fields here before implementing extraction in transcript.ts. */
 export type ToolFieldSpec = "exitCode" | "stderr" | "tasks" | "patch"
 
 export type ToolRenderConfig = {
@@ -50,7 +49,7 @@ export type ToolRenderConfig = {
 
 const COMMON_FIELDS: readonly ToolFieldSpec[] = ["exitCode", "stderr"]
 
-/** 未知工具的兜底：标准折叠卡 + 通用键值，details 一个键都不丢。 */
+/** Fallback for unknown tools: standard collapsible card + generic key-value pairs so no details key is lost. */
 export const DEFAULT_TOOL_RENDER_CONFIG: ToolRenderConfig = {
   form: "collapsible",
   resultKind: "key-value",
@@ -60,7 +59,7 @@ export const DEFAULT_TOOL_RENDER_CONFIG: ToolRenderConfig = {
   genericDetails: true,
 }
 
-/** 精确名表：键是 pi 工具的真实注册名（小写）。 */
+/** Exact-name table: keys are the real lowercase registered pi tool names. */
 const TOOL_RENDER_CONFIGS: Record<string, ToolRenderConfig> = {
   bash: {
     form: "one-line",
@@ -78,7 +77,7 @@ const TOOL_RENDER_CONFIGS: Record<string, ToolRenderConfig> = {
     fields: COMMON_FIELDS,
     genericDetails: true,
   },
-  // edit：pi 的 details.patch（unified diff）+ firstChangedLine 提升为一等字段（G5），不再进通用区
+  // edit: promote pi's details.patch (unified diff) + firstChangedLine to first-class fields (G5), excluding them from generic details
   edit: {
     form: "collapsible",
     resultKind: "diff",
@@ -119,8 +118,8 @@ const TOOL_RENDER_CONFIGS: Record<string, ToolRenderConfig> = {
     fields: COMMON_FIELDS,
     genericDetails: true,
   },
-  // todo 工具集（扩展 TODO_TOOL_NAMES 同名集合）：结果体是任务清单，
-  // 提升 tasks 为一等字段，卡体渲染清单 + 顶部进度条。
+  // todo toolset (matches extension TODO_TOOL_NAMES): result body is a task list;
+  // promote tasks to a first-class field and render checklist + top progress bar.
   todo: {
     form: "plan",
     resultKind: "todo-list",
@@ -153,8 +152,8 @@ const TOOL_RENDER_CONFIGS: Record<string, ToolRenderConfig> = {
     fields: ["tasks"],
     genericDetails: true,
   },
-  // 子智能体本体（#68）未落地：先入表占位。生产者接通前结果区只有
-  // 空态占位（“暂无子任务结果”），不造假数据；接通后按 subagent 体渲染。
+  // Subagent support (#68) is not implemented yet: placeholder entry. Until the producer is wired,
+  // the result area shows only an empty placeholder ("No subagent result yet") with no fake data.
   subagent: {
     form: "panel",
     resultKind: "subagent",
@@ -165,7 +164,7 @@ const TOOL_RENDER_CONFIGS: Record<string, ToolRenderConfig> = {
   },
 }
 
-/** 分类兜底：变体名（read_file / apply_patch / ripgrep …）按类别落到同类行。 */
+/** Category fallback: variant names (read_file / apply_patch / ripgrep ...) map to the matching row by kind. */
 const KIND_FALLBACK: Record<ToolKind, ToolRenderConfig> = {
   bash: TOOL_RENDER_CONFIGS.bash,
   read: TOOL_RENDER_CONFIGS.read,
@@ -184,7 +183,7 @@ const KIND_FALLBACK: Record<ToolKind, ToolRenderConfig> = {
   other: DEFAULT_TOOL_RENDER_CONFIG,
 }
 
-/** 查表：精确名 → 类别兜底 → 默认兜底。返回的对象是表内常量，调用方只读。 */
+/** Lookup: exact name -> category fallback -> default fallback. Returned object is a table constant; treat as read-only. */
 export function toolRenderConfigFor(name: string): ToolRenderConfig {
   const key = (name || "").trim().toLowerCase()
   const exact = TOOL_RENDER_CONFIGS[key]

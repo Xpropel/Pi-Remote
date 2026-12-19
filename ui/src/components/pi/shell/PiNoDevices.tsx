@@ -2,39 +2,40 @@ import { cn } from "@/lib/utils"
 import { SuggestionPills } from "@/components/kit/composer/SuggestionPills"
 import { Plus } from "@/components/kit/icons"
 import { PiCenteredState, PiMark, PiStepIndicator, usePiStatic } from "@/components/pi/shared"
+import { t } from "../../../i18n/index.ts"
 
 export interface PiNoDevicesProps {
   variant: "desktop" | "phone"
-  /** relay 没声明 device.token：不显示"配对新设备"，只写接入说明（states） */
+  /** Relay does not declare device.token: hide "Pair new device" and show setup instructions only (states) */
   pairingSupported?: boolean
-  /** P5：点"配对新设备"（开设备与配对）。静态态不接 */
+  /** P5: click "Pair new device" (opens devices & pairing). Unwired in static mode */
   onPair?: () => void
-  /** P5：点"查看接入说明" */
+  /** P5: click "View setup guide" */
   onGuide?: () => void
   className?: string
 }
 
 const PILLS_ID = "pi-no-devices-pills"
-const STEPS = ["在设置 › 设备里用管理员令牌生成配对码", "在电脑终端运行页面给出的配对命令"]
+const STEPS = [t("Generate a pairing code with the admin token under Settings › Devices"), t("Run the pairing command provided on the page in your computer's terminal")]
 
 /**
- * 还没有设备（design §3.3 no-devices；PiCenteredState + PiMark + ch4/SuggestionPills）。
- * 两步说明 + 一黑一描边 pill；手机 pill 竖排整宽、高 44。
- * 可交互（P5）：kit SuggestionPills 没有逐颗的回调，pill 是 <button data-cw-id="<id>-<key>">，这里在外层按 data-cw-id 分派（kit 不改）。
+ * No devices yet (design §3.3 no-devices; PiCenteredState + PiMark + ch4/SuggestionPills).
+ * Two-step guide + one black and one outlined pill; stacked full-width 44px pills on phone.
+ * Interactive (P5): kit SuggestionPills has no per-pill callback; pills render <button data-cw-id="<id>-<key>">, dispatched here by data-cw-id (kit unchanged).
  */
 export function PiNoDevices({ variant, pairingSupported = true, onPair, onGuide, className }: PiNoDevicesProps) {
   const isStatic = usePiStatic()
   const phone = variant === "phone"
   const items = pairingSupported
     ? [
-        { key: "pair", label: "配对新设备", primary: true, icon: <Plus strokeWidth={2} /> },
-        { key: "guide", label: "查看接入说明" },
+        { key: "pair", label: t("Pair a new device"), primary: true, icon: <Plus strokeWidth={2} /> },
+        { key: "guide", label: t("View connection instructions") },
       ]
-    : [{ key: "guide", label: "查看接入说明", primary: true }]
+    : [{ key: "guide", label: t("View connection instructions"), primary: true }]
   return (
     <PiCenteredState
       icon={<PiMark size={32} />}
-      title={<span className="pi-balance">还没有电脑连上 Pi-Remote</span>}
+      title={<span className="pi-balance">{t("No computers are connected to Pi-Remote yet")}</span>}
       body={
         <PiStepIndicator
           className="mt-2"

@@ -12,22 +12,22 @@ import { PLAY_PRESETS_C } from "./presets-c"
 import { PlayPrimitives } from "./overlays"
 import { PLAY_PRESETS, PLAY_PRIMITIVES_ID, type PlayPreset } from "./state"
 
-/** 外壳的起始状态 + 三条线各自的（同 id 时线的覆盖外壳的） */
+/** Shell initial presets merged with the three tracks' presets (track overrides shell on id clash) */
 const PRESETS: Record<string, PlayPreset> = { ...PLAY_PRESETS, ...PLAY_PRESETS_A, ...PLAY_PRESETS_B, ...PLAY_PRESETS_C }
 
 /**
- * #/play/<id>?vp=1440x900|390x844&theme=light|dark（P4，R2/p4-lanes.md §4）：同一批部件的可交互版，不参加对图。
- * 舞台和 #/pi 一样（贴在 (0,0)、data-pi-stage / data-pi-ready，ui-interact 的默认就绪选择器直接能用），但不提供 PiStaticProvider：
- * 部件走可交互分支（Radix、焦点管理、Esc 分层），外壳在 PiLayerProvider 里接 usePiShellShortcuts。
- * id = 起始状态（state.ts 的 PLAY_PRESETS 和各线的 PLAY_PRESETS_<线>，多数和设计屏同名），另有 overlays = 浮层原语自测页。
+ * #/play/<id>?vp=1440x900|390x844&theme=light|dark (P4, R2/p4-lanes.md §4): interactive version of the same components, excluded from visual diffs.
+ * Same stage setup as #/pi (pinned at (0,0), data-pi-stage / data-pi-ready so ui-interact's default ready selector works), without PiStaticProvider:
+ * components run their interactive branch (Radix, focus management, layered Esc), and the shell wires usePiShellShortcuts inside PiLayerProvider.
+ * id = initial preset (PLAY_PRESETS in state.ts and each track's PLAY_PRESETS_<track>, mostly matching screen names), plus overlays = overlay primitive test page.
  */
 export function PlayRoute(props: { id: string; vp: string | null; theme: string | null }) {
   return props.vp === "device" ? <PlayDeviceRoute id={props.id} theme={props.theme} /> : <PlayStageRoute {...props} />
 }
 
 /**
- * 设备模式（vp=device，P6，同 #/live 的设备模式）：不画固定尺寸的舞台，PiRoot 走产品模式铺满窗口（usePiDevice），
- * 给 R2/tools/ui-device.mjs 在 Chrome 设备模拟里量浮层原语（overlays 页的改名 sheet 遇到键盘等）。
+ * Device mode (vp=device, P6, same as #/live device mode): skips the fixed-size stage and lets PiRoot fill the viewport (usePiDevice),
+ * for R2/tools/ui-device.mjs to measure overlay primitives under Chrome device emulation (e.g. rename sheet meeting the keyboard on the overlays page).
  */
 function PlayDeviceRoute({ id, theme }: { id: string; theme: string | null }) {
   const th = (theme ?? "light") as PiTheme
@@ -40,7 +40,7 @@ function PlayDeviceRoute({ id, theme }: { id: string; theme: string | null }) {
     return (
       <div data-pi-missing="" className="p-8 text-(--cw-text-2)">
         <p className="mt-0 font-semibold">
-          #/play/{id}：没有这个起始状态，或参数不对。可用：{[...Object.keys(PRESETS), PLAY_PRIMITIVES_ID].join("、")}
+          #/play/{id}: unknown preset or invalid parameters. Available: {[...Object.keys(PRESETS), PLAY_PRIMITIVES_ID].join(", ")}
         </p>
       </div>
     )
@@ -83,10 +83,10 @@ function PlayStageRoute({ id, vp, theme }: { id: string; vp: string | null; them
     return (
       <div data-pi-missing="" className="p-8 text-(--cw-text-2)">
         <p className="mt-0 font-semibold">
-          #/play/{id}：没有这个起始状态，或参数不对。可用：{[...Object.keys(PRESETS), PLAY_PRIMITIVES_ID].join("、")}
+          #/play/{id}: unknown preset or invalid parameters. Available: {[...Object.keys(PRESETS), PLAY_PRIMITIVES_ID].join(", ")}
         </p>
         <a className="text-(--cw-link) underline" href="#/pi">
-          回索引
+          Back to index
         </a>
       </div>
     )

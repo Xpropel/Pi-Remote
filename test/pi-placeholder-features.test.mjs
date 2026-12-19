@@ -1,4 +1,4 @@
-// Pi-Remote 占位功能转实装回归守卫（about / extensions / approval / voice / quota / pane switcher）。
+// Regression guards for Pi-Remote placeholder features promoted to real implementations (about / extensions / approval / voice / quota / pane switcher).
 import test from "node:test"
 import assert from "node:assert/strict"
 import fs from "node:fs"
@@ -14,7 +14,7 @@ const approvalData = await import("../ui/src/pi/settings/pages/approvalData.ts")
 const voice = await import("../ui/src/pi/model/voiceDictation.ts")
 const quota = await import("../ui/src/pi/usage/monthlyQuota.ts")
 
-test("aboutData：/healthz 版本拉取、格式化与诊断导出字段", async () => {
+test("aboutData: /healthz version fetch, formatting, and diagnostics export fields", async () => {
   assert.equal(aboutData.formatRelayVersionText("4.0.0", 21), "4.0.0 (proto v21)")
   assert.equal(aboutData.formatRelayVersionText("4.0.0", null), "4.0.0")
   assert.equal(aboutData.formatRelayVersionText("", 21), "proto v21")
@@ -53,7 +53,7 @@ test("aboutData：/healthz 版本拉取、格式化与诊断导出字段", async
   assert.equal(parsed.relay.serverProto, 21)
 })
 
-test("extensionsLogic：资源前缀、内置开关、自定义资源与 packages 增删启停", () => {
+test("extensionsLogic: resource prefixes, built-in toggles, custom resources, and package add/remove/toggle", () => {
   assert.deepEqual(extLogic.stripResourcePrefix("  -skills/a "), { prefix: "-", bare: "skills/a" })
   assert.deepEqual(extLogic.stripResourcePrefix("+builtin:mcp"), { prefix: "+", bare: "builtin:mcp" })
   assert.deepEqual(extLogic.stripResourcePrefix("prompts/p.md"), { prefix: "", bare: "prompts/p.md" })
@@ -85,7 +85,7 @@ test("extensionsLogic：资源前缀、内置开关、自定义资源与 package
   assert.deepEqual(extLogic.removePackageEntry(pkgs, 0), [{ source: "npm:pi-b", skills: ["s1"] }])
 })
 
-test("approvalData：询问模式映射与免审命令名单安全校验", () => {
+test("approvalData: ask mode mapping and allowlist command safety validation", () => {
   assert.equal(approvalData.approvalAskModeOf(false, false), "never")
   assert.equal(approvalData.approvalAskModeOf(false, true), "never")
   assert.equal(approvalData.approvalAskModeOf(true, true), "allowlist")
@@ -97,11 +97,11 @@ test("approvalData：询问模式映射与免审命令名单安全校验", () =>
   assert.equal(approvalData.validateAllowlistCommand("a".repeat(161)).ok, false)
   assert.equal(approvalData.validateAllowlistCommand("git status\nrm -rf /").ok, false)
   for (const bad of ["git status && ls", "a || b", "a; b", "a | grep x", "echo `id`", "a > b", "echo $(id)"]) {
-    assert.equal(approvalData.validateAllowlistCommand(bad).ok, false, `必须拒绝危险符号：${bad}`)
+    assert.equal(approvalData.validateAllowlistCommand(bad).ok, false, `must reject unsafe token: ${bad}`)
   }
 })
 
-test("voiceDictation：SpeechRecognition 探测、结果拼接、草稿合入、语言与快捷键匹配", () => {
+test("voiceDictation: SpeechRecognition detection, transcript join, draft merge, language, and shortcut matching", () => {
   class StdRec {}
   class WebkitRec {}
   assert.equal(voice.speechRecognitionCtorOf({ SpeechRecognition: StdRec, webkitSpeechRecognition: WebkitRec }), StdRec)
@@ -109,17 +109,17 @@ test("voiceDictation：SpeechRecognition 探测、结果拼接、草稿合入、
   assert.equal(voice.speechRecognitionCtorOf({}), null)
 
   const transcript = voice.collectRecognitionTranscript([
-    { 0: { transcript: "打开" } },
-    { 0: { transcript: "设置页" } },
+    { 0: { transcript: "open " } },
+    { 0: { transcript: "settings" } },
   ])
-  assert.equal(transcript, "打开设置页")
+  assert.equal(transcript, "open settings")
   assert.equal(voice.collectRecognitionTranscript(null), "")
 
-  assert.equal(voice.mergeDictationDraft("", " 你好 "), "你好")
-  assert.equal(voice.mergeDictationDraft("检查", "测试"), "检查 测试")
-  assert.equal(voice.mergeDictationDraft("检查 ", "测试"), "检查 测试")
-  assert.equal(voice.mergeDictationDraft("检查\n", "测试"), "检查\n测试")
-  assert.equal(voice.mergeDictationDraft("检查", "   "), "检查")
+  assert.equal(voice.mergeDictationDraft("", " hello "), "hello")
+  assert.equal(voice.mergeDictationDraft("check", "tests"), "check tests")
+  assert.equal(voice.mergeDictationDraft("check ", "tests"), "check tests")
+  assert.equal(voice.mergeDictationDraft("check\n", "tests"), "check\ntests")
+  assert.equal(voice.mergeDictationDraft("check", "   "), "check")
 
   assert.equal(voice.resolveRecognitionLang("zh", "en-US"), "zh-CN")
   assert.equal(voice.resolveRecognitionLang("en", "zh-CN"), "en-US")
@@ -136,11 +136,11 @@ test("voiceDictation：SpeechRecognition 探测、结果拼接、草稿合入、
   assert.equal(voice.dictationShortcutMatchesEvent("Alt + Space", { key: " ", altKey: true, repeat: true }), false)
 })
 
-test("monthlyQuota：当月累计、预算比、供应商分布，且不含费用文案", () => {
+test("monthlyQuota: current-month totals, budget ratio, provider share, and no cost copy", () => {
   const src = read("ui/src/pi/usage/monthlyQuota.ts")
-  assert.doesNotMatch(src, /费用|cost/i)
+  assert.doesNotMatch(src, /cost/i)
 
-  assert.equal(quota.monthlyBudgetPresetLabel(0), "不设上限")
+  assert.equal(quota.monthlyBudgetPresetLabel(0), "No limit")
   assert.equal(quota.monthlyBudgetPresetLabel(20_000_000), "20M")
 
   const summary = quota.monthlyQuotaSummaryOf(
@@ -163,7 +163,7 @@ test("monthlyQuota：当月累计、预算比、供应商分布，且不含费�
     5_000_000,
   )
   assert.equal(summary.monthPrefix, "2026-11")
-  assert.equal(summary.monthLabel, "11月")
+  assert.equal(summary.monthLabel, "Month 11")
   assert.equal(summary.monthTokens, 6_000_000)
   assert.equal(summary.monthMessages, 12)
   assert.equal(summary.monthSessions, 4)
@@ -172,7 +172,7 @@ test("monthlyQuota：当月累计、预算比、供应商分布，且不含费�
   assert.ok(Math.abs((summary.usageRatio ?? 0) - 1.2) < 1e-9)
   assert.equal(summary.topProviders[0].provider, "anthropic")
   assert.ok(Math.abs(summary.topProviders[0].share - 0.6) < 1e-9)
-  assert.equal(summary.topProviders[2].provider, "其他")
+  assert.equal(summary.topProviders[2].provider, "Other")
 
   const empty = quota.monthlyQuotaSummaryOf(null, "2026-11-15", 0)
   assert.equal(empty.monthTokens, 0)
@@ -181,7 +181,7 @@ test("monthlyQuota：当月累计、预算比、供应商分布，且不含费�
   assert.deepEqual(empty.topProviders, [])
 })
 
-test("UI 接线契约：手机端面板标题下拉菜单与输入框语音麦克风按钮", () => {
+test("UI wiring contracts: mobile pane title dropdown and composer voice microphone button", () => {
   const paneTabs = read("ui/src/components/pi/conversation/PiPaneTabs.tsx")
   const paneContainer = read("ui/src/pi/containers/PaneContainer.tsx")
   const composerContainer = read("ui/src/pi/containers/ComposerContainer.tsx")

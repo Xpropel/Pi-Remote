@@ -1,26 +1,26 @@
 "use strict";
 /**
- * deploy/lib/local-qr.cjs —— 本地/临时随机域名部署的手机扫码加入公共模块。
+ * deploy/lib/local-qr.cjs -- shared mobile QR-code join helpers for local / temporary-domain deployments.
  *
- * 供以下入口共用：
- *   - relay/server.js（`npm run relay:qr` / `npm run relay:tunnel` / `--public-url`）
- *   - deploy/attach.cjs & deploy/lib/attach-local-mode.cjs（`--tunnel` / `--qr` / `--share`）
- *   - deploy/qr.cjs（独立命令：随时为本机/Docker/自定义临时域名生成终端与网页二维码）
+ * Shared by:
+ *   - relay/server.js (`npm run relay:qr` / `npm run relay:tunnel` / `--public-url`)
+ *   - deploy/attach.cjs & deploy/lib/attach-local-mode.cjs (`--tunnel` / `--qr` / `--share`)
+ *   - deploy/qr.cjs (standalone CLI for local / Docker / custom temporary domains)
  *
- * 三种扫码负载形态：
- *   1) 一键加入通用链接：`<origin>/#t=<viewerToken>`
- *      - 手机浏览器扫码打开：页面启动时自动提取 `#t=` 并立即用 `history.replaceState` 清掉 hash，
- *        fragment 永不经 HTTP 发往 Cloudflare / 反代日志，免手输 43 位随机令牌。
- *      - Android / iOS App「扫码填入」：自动解析服务器地址与令牌并直接连接。
- *   2) App 直连深链：`pi-remote://connect?url=<origin>&token=<viewerToken>&name=<serverName>`
- *      - 手机系统相机扫描可直接唤起已安装的 Android / iOS Pi-Remote App 一键连入。
- *   3) 仅网址（无令牌）：`<origin>/`
- *      - 适合公开投屏或只需分享地址的场景。
+ * Three QR payload modes:
+ *   1) One-tap join URL: `<origin>/#t=<viewerToken>`
+ *      - Mobile browser camera scan: extracts `#t=` on boot and immediately strips it via `history.replaceState`
+ *        so the fragment is never sent over HTTP to Cloudflare or reverse proxy logs.
+ *      - Android / iOS App "Scan to fill": parses server URL and token and connects directly.
+ *   2) Native App deep link: `pi-remote://connect?url=<origin>&token=<viewerToken>&name=<serverName>`
+ *      - Opens the installed Android / iOS Pi-Remote App directly when scanned with the system camera.
+ *   3) URL only (no token): `<origin>/`
+ *      - Safe for screen sharing or displaying the address publicly.
  *
- * 安全原则：
- *   - 终端文本行永远只打印干净网址，不回显 viewerToken 明文。
- *   - 二维码窗口页只绑定 `127.0.0.1`，且 `GET /state` 不返回明文 viewerToken；
- *     「复制一键加入链接」通过同源随机 nonce 校验的 `POST /copy-link` 按需返回。
+ * Security principles:
+ *   - Plain terminal lines print only clean URLs and never echo `viewerToken`.
+ *   - The QR window binds only to `127.0.0.1`, and `GET /state` never returns `viewerToken`;
+ *     "Copy join link" fetches it on demand via `POST /copy-link` guarded by a same-origin random nonce.
  */
 const fs = require("node:fs");
 const os = require("node:os");
@@ -51,7 +51,7 @@ function loadCloudflaredLib() {
   }
 }
 
-/** 规范化公开/局域网访问基址：只允许 http/https，补齐末尾斜杠并剔除 query/hash。 */
+/** Normalize a public/LAN viewer origin: allow only http/https, ensure trailing slash, strip query/hash. */
 function normalizeViewerOrigin(raw) {
   const trimmed = String(raw == null ? "" : raw).trim();
   if (!trimmed) return "";
@@ -68,9 +68,9 @@ function normalizeViewerOrigin(raw) {
 }
 
 /**
- * 手机一键扫码加入通用网址（浏览器 + App 通用）：
- *   有 viewerToken → `<origin>#t=<token>`（走 URL fragment，不经 HTTP 发往隧道/反代日志）
- *   无 viewerToken → `<origin>`
+ * Universal one-tap mobile join URL (browser + App):
+ *   with viewerToken -> `<origin>#t=<token>` (passed via URL fragment, never sent in HTTP logs)
+ *   without viewerToken -> `<origin>`
  */
 function buildMobileJoinUrl(origin, viewerToken) {
   const clean = normalizeViewerOrigin(origin);
@@ -81,9 +81,9 @@ function buildMobileJoinUrl(origin, viewerToken) {
 }
 
 /**
- * 原生手机 App（Android / iOS）深链：
+ * Native mobile App (Android / iOS) deep link:
  *   `pi-remote://connect?url=<origin>[&token=<viewerToken>][&name=<serverName>]`
- * 系统相机扫码可直接拉起已安装的 Pi-Remote App 并一键连接。
+ * Scanning with the system camera launches the installed Pi-Remote App directly.
  */
 function buildAppDeepLink(origin, options = {}) {
   const clean = normalizeViewerOrigin(origin);
@@ -101,14 +101,14 @@ function buildAppDeepLink(origin, options = {}) {
   return `pi-remote://connect?${params.toString()}`;
 }
 
-/** 按负载字节数自适应选择纠错等级：短网址用 M，含 token 的长网址用 L（大幅缩小二维码尺寸，方便终端与手机扫码）。 */
+/** Choose ECC level adaptively by payload size: M for short URLs, L for longer tokenized URLs to keep QR compact. */
 function pickEccLevel(text, explicitEcc) {
   if (explicitEcc) return explicitEcc;
   const bytes = Buffer.byteLength(String(text || ""), "utf8");
   return bytes > 64 ? "L" : "M";
 }
 
-/** 生成内联 SVG 二维码；超限或缺少 qrcode.js 时返回空串。 */
+/** Generate an inline SVG QR code; returns "" if oversized or qrcode.js is missing. */
 function qrSvgForText(text, opts = {}) {
   if (!text) return "";
   const qr = loadQrLib();
@@ -127,9 +127,9 @@ function qrSvgForText(text, opts = {}) {
 }
 
 /**
- * 在终端打印字符二维码（Unicode 半块字符）。
- * 自动适配终端宽度：优先 4 模块静区，80 列窄终端面对较长链接自动收紧到 2 模块静区，
- * 确保 100 字节左右的随机隧道域名 + 令牌二维码也能在普通 80 列终端里清晰画出。
+ * Print a Unicode half-block QR code in the terminal.
+ * Adapts quiet zone to terminal width: prefers 4 modules, tightening to 2 or 1 so ~100-byte
+ * tunnel URL + token payloads still fit inside an 80-column terminal.
  */
 function printTerminalQr(text, { out, terminalWidth = 80, ecc, maxVersion = 16 } = {}) {
   const qr = loadQrLib();
@@ -152,7 +152,7 @@ function printTerminalQr(text, { out, terminalWidth = 80, ecc, maxVersion = 16 }
   }
 }
 
-/* ---------------- 轻量局域网 IP 探测（独立复用，不依赖 attach-local-mode 避免循环引用） ---------------- */
+/* ---------------- Lightweight LAN IP probe (standalone to avoid circular deps with attach-local-mode) ---------------- */
 
 const VIRTUAL_IFACE_TOKENS = ["utun", "tun", "tap", "wg", "tailscale", "docker", "br-", "veth", "virbr", "vmnet", "vbox", "vethernet", "hyper-v", "wsl", "bridge", "awdl", "llw", "lo"];
 
@@ -167,7 +167,7 @@ function rankLanCandidates(interfaces, defaultAddress = "") {
       if (!fam || info.internal) continue;
       const addr = String(info.address || "").trim();
       if (!addr || addr.startsWith("169.254.") || addr.startsWith("127.")) continue;
-      // 198.18.0.0/15（RFC 2544）常被 Clash / Surge / sing-box 等代理 TUN 用作假 IP，局域网手机无法直连
+      // 198.18.0.0/15 (RFC 2544) is commonly used by proxy TUN modes (Clash/Surge/sing-box) as fake IPs unreachable on LAN.
       if (addr.startsWith("198.18.") || addr.startsWith("198.19.")) continue;
       if (seen.has(addr)) continue;
       seen.add(addr);
@@ -261,11 +261,11 @@ function cachedQrSvg(state, cacheKey, payload) {
 }
 
 /**
- * 分享 / 本地扫码窗口的 `/state` 数据面：
- *   - 永远保持 `lanUrl` / `tunnelUrl` 为干净地址（不含令牌），兼容既有调用与单测。
- *   - 永远不把 `viewerToken` 明文写进 `/state` JSON。
- *   - 当本机持有 `viewerToken` 时，额外生成 `lanJoinQrSvg` / `tunnelJoinQrSvg`（浏览器+App 通用一键扫码）
- *     与 `lanAppQrSvg` / `tunnelAppQrSvg`（`pi-remote://` 原生 App 直连码），并标记 `hasJoinToken: true`。
+ * `/state` payload for the share / local QR window:
+ *   - Keeps `lanUrl` / `tunnelUrl` clean (no token) for compatibility with existing callers and tests.
+ *   - Never exposes plaintext `viewerToken` in `/state` JSON.
+ *   - When `viewerToken` is present, adds `lanJoinQrSvg` / `tunnelJoinQrSvg` (universal browser+App)
+ *     and `lanAppQrSvg` / `tunnelAppQrSvg` (`pi-remote://` deep link), plus `hasJoinToken: true`.
  */
 function buildQrWindowStateJson(state) {
   const lanUrl = state.lanUrl || "";
@@ -282,7 +282,7 @@ function buildQrWindowStateJson(state) {
   return {
     deviceName: state.deviceName || "",
     platformLabel: state.platformLabel || "",
-    modeLabel: state.modeLabel || "免服务器（本地）模式",
+    modeLabel: state.modeLabel || "Serverless (local) mode",
     hasJoinToken,
     lanUrl,
     lanCandidates: state.lanCandidates || [],
@@ -295,12 +295,12 @@ function buildQrWindowStateJson(state) {
     tunnelJoinQrSvg: cachedQrSvg(state, "tunnelJoin", tunnelJoinUrl),
     tunnelAppQrSvg: cachedQrSvg(state, "tunnelApp", tunnelAppUrl),
     tunnelError: state.tunnel && state.tunnel.error ? state.tunnel.error : "",
-    tunnelLabel: state.tunnelLabel || "公网地址 · 随机临时域名",
+    tunnelLabel: state.tunnelLabel || "Public URL · Random temporary domain",
     serverNow: Date.now(),
   };
 }
 
-/** 供本机 `127.0.0.1` 页面的 `POST /copy-link` 按需构造复制内容（不暴露给跨站脚本）。 */
+/** Build the copied URL on demand for local `127.0.0.1` `POST /copy-link` requests (not exposed cross-origin). */
 function resolveCopyLink(state, { source = "tunnel", mode = "join" } = {}) {
   const rawOrigin = source === "lan" ? state.lanUrl || "" : (state.tunnel && state.tunnel.url) || "";
   const clean = normalizeViewerOrigin(rawOrigin);
@@ -312,22 +312,22 @@ function resolveCopyLink(state, { source = "tunnel", mode = "join" } = {}) {
   return buildMobileJoinUrl(clean, viewerToken);
 }
 
-/** 渲染本机 127.0.0.1 扫码窗口页（同时服务 attach --share / --tunnel / --qr、relay --qr / --tunnel 与 deploy/qr.cjs）。 */
+/** Render the local 127.0.0.1 QR window page (shared by attach --share/--tunnel/--qr, relay --qr/--tunnel, and deploy/qr.cjs). */
 function renderQrWindowPage(state, options = {}) {
   const initialJson = buildQrWindowStateJson(state);
   const initial = JSON.stringify(initialJson).replace(/</g, "\\u003c");
   const copyNonce = String(options.copyNonce || "");
   const deviceName = escapeHtml(state.deviceName || os.hostname() || "Pi-Remote");
   const subtitleMeta = escapeHtml(
-    [state.platformLabel || "", state.modeLabel || "免服务器（本地）模式"].filter(Boolean).join(" · "),
+    [state.platformLabel || "", state.modeLabel || "Serverless (local) mode"].filter(Boolean).join(" · "),
   );
-  const titleText = escapeHtml(state.pageTitle || "分享访问地址");
+  const titleText = escapeHtml(state.pageTitle || "Share Access URL");
   const subtitleText = escapeHtml(
     state.pageSubtitle ||
-      "这台电脑正以免服务器模式运行 Pi-Remote。出门用公网地址，在家用局域网地址，手机扫码即可快速加入。",
+      "This computer is running Pi-Remote in serverless mode. Use the public URL when away and the LAN URL on the same Wi-Fi.",
   );
   return `<!DOCTYPE html>
-<html lang="zh-CN">
+<html lang="en">
 <head>
 <meta charset="UTF-8">
 <meta name="viewport" content="width=device-width, initial-scale=1.0">
@@ -406,7 +406,7 @@ function renderQrWindowPage(state, options = {}) {
 </head>
 <body>
 <div class="stage">
-  <section class="win" aria-label="分享访问地址窗口">
+  <section class="win" aria-label="Share access URL window">
     <div class="whead">
       <div class="tt">
         <h1>${titleText}</h1>
@@ -421,35 +421,35 @@ function renderQrWindowPage(state, options = {}) {
         <div class="n">${deviceName}</div>
         <div class="m">${subtitleMeta}</div>
       </div>
-      <span class="ondot" title="在线"></span><span class="st">在线</span>
+      <span class="ondot" title="Online"></span><span class="st">Online</span>
     </div>
-    <div class="modes" id="modes" role="tablist" aria-label="二维码模式">
-      <button type="button" class="modebtn active" data-mode="join" role="tab" aria-selected="true">一键扫码加入</button>
-      <button type="button" class="modebtn" data-mode="app" role="tab" aria-selected="false">App 直连码</button>
-      <button type="button" class="modebtn" data-mode="url" role="tab" aria-selected="false">仅网址</button>
+    <div class="modes" id="modes" role="tablist" aria-label="QR code mode">
+      <button type="button" class="modebtn active" data-mode="join" role="tab" aria-selected="true">One-tap join</button>
+      <button type="button" class="modebtn" data-mode="app" role="tab" aria-selected="false">App link</button>
+      <button type="button" class="modebtn" data-mode="url" role="tab" aria-selected="false">URL only</button>
     </div>
     <div class="modehint" id="modehint"></div>
     <div class="wbody">
       <div id="tsec">
-        <div class="seclab"><span class="lb" id="tlabel">公网地址 · 出门用</span><span class="alt" id="tstatus">隧道启动中…</span></div>
-        <div class="qrcard"><div class="qrbox" id="tqr"><div class="empty">隧道就绪后这里会出现二维码</div></div></div>
-        <div class="urlbox dim" id="turl">正在申请临时公网网址…</div>
+        <div class="seclab"><span class="lb" id="tlabel">Public URL · Remote</span><span class="alt" id="tstatus">Starting tunnel...</span></div>
+        <div class="qrcard"><div class="qrbox" id="tqr"><div class="empty">A QR code will appear once the tunnel is ready</div></div></div>
+        <div class="urlbox dim" id="turl">Requesting temporary public URL...</div>
         <div class="actrow" id="tacts">
-          <button type="button" class="actbtn primary" id="tcopyjoin" disabled>复制一键加入链接</button>
-          <button type="button" class="actbtn" id="tcopyurl" disabled>复制纯网址</button>
+          <button type="button" class="actbtn primary" id="tcopyjoin" disabled>Copy join link</button>
+          <button type="button" class="actbtn" id="tcopyurl" disabled>Copy URL only</button>
         </div>
-        <div class="foot">临时公网网址每次重启都会变，手机扫码即可自动切换；关掉本机窗口后隧道立即失效。</div>
+        <div class="foot">Temporary public URLs change on every restart; scan the new code to switch. Closing this window stops the tunnel immediately.</div>
         <div class="divider"></div>
       </div>
-      <div class="seclab"><span class="lb">局域网地址 · 同一 Wi-Fi</span><span class="alt">在家用这个，不用等隧道</span></div>
-      <div class="qrcard"><div class="qrbox" id="lqr"><div class="empty">没有可用的局域网地址</div></div></div>
+      <div class="seclab"><span class="lb">LAN URL · Same Wi-Fi</span><span class="alt">Instant on local network</span></div>
+      <div class="qrcard"><div class="qrbox" id="lqr"><div class="empty">No LAN address available</div></div></div>
       <div class="urlbox" id="lurl"></div>
       <div class="actrow" id="lacts">
-        <button type="button" class="actbtn primary" id="lcopyjoin" disabled>复制一键加入链接</button>
-        <button type="button" class="actbtn" id="lcopyurl" disabled>复制纯网址</button>
+        <button type="button" class="actbtn primary" id="lcopyjoin" disabled>Copy join link</button>
+        <button type="button" class="actbtn" id="lcopyurl" disabled>Copy URL only</button>
       </div>
       <div class="cand" id="lcand"></div>
-      <div class="foot">只有 viewer 端口会经隧道对外，本地通道永远只留在这台电脑上。本页仅在本机 127.0.0.1 可见；一键加入码含查看端令牌（通过 #fragment 传递，不经过代理日志），请勿截屏公开转发。</div>
+      <div class="foot">Only the viewer port is exposed through the tunnel; the local channel stays on this computer. This page is reachable only on 127.0.0.1; the one-tap join QR embeds the viewer token via #fragment (not sent in proxy logs) -- do not share screenshots publicly.</div>
     </div>
   </section>
 </div>
@@ -492,16 +492,16 @@ function renderQrWindowPage(state, options = {}) {
     }
     var hint = el('modehint');
     if (MODE === 'join'){
-      hint.textContent = '推荐：手机浏览器相机或 Pi-Remote App「扫码填入」均可一键加入，自动填入地址与查看端令牌（免手输）。';
+      hint.textContent = 'Recommended: scan with your phone camera or Pi-Remote App "Scan to fill" to fill the URL and viewer token automatically.';
     } else if (MODE === 'app'){
-      hint.textContent = '原生 App 直连（pi-remote://）：手机系统相机扫描可直接唤起 Android / iOS Pi-Remote App 并自动连接。';
+      hint.textContent = 'Native App deep link (pi-remote://): scan with your system camera to launch the Android / iOS Pi-Remote App and connect.';
     } else {
-      hint.textContent = '仅含访问地址（不含令牌），适合投屏或公开分享；扫码后需在手机上手动输入 viewer 令牌。';
+      hint.textContent = 'URL only (no token), safe for screen sharing or public display; enter the viewer token manually on your phone.';
     }
   }
   function copyText(text, btn, origLabel){
     function flash(ok){
-      btn.textContent = ok ? '已复制' : '复制失败';
+      btn.textContent = ok ? 'Copied' : 'Copy failed';
       setTimeout(function(){ btn.textContent = origLabel; }, 1600);
     }
     if (navigator.clipboard && navigator.clipboard.writeText){
@@ -536,9 +536,9 @@ function renderQrWindowPage(state, options = {}) {
       body: JSON.stringify({ source: source, mode: mode })
     }).then(function(r){ return r.ok ? r.json() : null; }).then(function(data){
       if (data && data.link) copyText(data.link, btn, orig);
-      else { btn.textContent = '不可用'; setTimeout(function(){ btn.textContent = orig; }, 1500); }
+      else { btn.textContent = 'Unavailable'; setTimeout(function(){ btn.textContent = orig; }, 1500); }
     }).catch(function(){
-      btn.textContent = '复制失败'; setTimeout(function(){ btn.textContent = orig; }, 1500);
+      btn.textContent = 'Copy failed'; setTimeout(function(){ btn.textContent = orig; }, 1500);
     });
   }
   function applyState(s){
@@ -549,20 +549,20 @@ function renderQrWindowPage(state, options = {}) {
     var ts = el('tstatus'), tu = el('turl');
     var tReady = s.tunnelStatus === 'ready' && !!s.tunnelUrl;
     if (tReady){
-      ts.textContent = '已就绪'; ts.className = 'alt ready';
+      ts.textContent = 'Ready'; ts.className = 'alt ready';
       tu.textContent = s.tunnelUrl; tu.className = 'urlbox';
       setQr('tqr', pickSvg(s, 'tunnel'));
     } else if (s.tunnelStatus === 'failed'){
-      ts.textContent = '没开起来'; ts.className = 'alt waiting';
-      tu.textContent = s.tunnelError || '隧道没能建立，局域网地址照常可用'; tu.className = 'urlbox dim';
-      setQr('tqr', '', '隧道未就绪，可使用下方局域网二维码');
+      ts.textContent = 'Failed'; ts.className = 'alt waiting';
+      tu.textContent = s.tunnelError || 'Tunnel failed to start; the LAN URL still works'; tu.className = 'urlbox dim';
+      setQr('tqr', '', 'Tunnel unavailable; use the LAN QR code below');
     } else if (s.tunnelStatus === 'starting'){
-      ts.textContent = '启动中…'; ts.className = 'alt waiting';
-      tu.textContent = '正在向 Cloudflare 申请临时随机域名…'; tu.className = 'urlbox dim';
+      ts.textContent = 'Starting...'; ts.className = 'alt waiting';
+      tu.textContent = 'Requesting temporary random domain from Cloudflare...'; tu.className = 'urlbox dim';
     } else {
-      ts.textContent = '未开启'; ts.className = 'alt';
-      tu.textContent = '隧道未开启（启动时加 --tunnel 可自动获取临时公网域名）'; tu.className = 'urlbox dim';
-      setQr('tqr', '', '未开启公网隧道');
+      ts.textContent = 'Off'; ts.className = 'alt';
+      tu.textContent = 'Tunnel is off (start with --tunnel to get a temporary public domain)'; tu.className = 'urlbox dim';
+      setQr('tqr', '', 'Public tunnel is off');
     }
     el('tcopyurl').disabled = !tReady;
     el('tcopyjoin').disabled = !tReady || !s.hasJoinToken;
@@ -574,11 +574,11 @@ function renderQrWindowPage(state, options = {}) {
       el('lurl').className = 'urlbox';
       setQr('lqr', pickSvg(s, 'lan'));
       el('lcand').textContent = (s.lanCandidates && s.lanCandidates.length)
-        ? '打不开时试试：' + s.lanCandidates.join(' 、 ') : '';
+        ? 'Alternatives if unreachable: ' + s.lanCandidates.join(', ') : '';
     } else {
-      el('lurl').textContent = '没有可用的局域网地址（没连 Wi-Fi/网线？）';
+      el('lurl').textContent = 'No LAN address available (not connected to Wi-Fi or Ethernet?)';
       el('lurl').className = 'urlbox dim';
-      setQr('lqr', '', '没有可用的局域网地址');
+      setQr('lqr', '', 'No LAN address available');
     }
     el('lcopyurl').disabled = !hasLan;
     el('lcopyjoin').disabled = !hasLan || !s.hasJoinToken;
@@ -604,7 +604,7 @@ function renderQrWindowPage(state, options = {}) {
 </html>`;
 }
 
-/** 启动仅绑定 `127.0.0.1` 的本地扫码窗口服务（支持 `/state` 轮询与 nonce 保护的 `POST /copy-link`）。 */
+/** Start the local QR window server bound strictly to `127.0.0.1` (serves `/state` and nonce-guarded `POST /copy-link`). */
 function startQrWindowServer(state, options = {}) {
   const copyNonce = crypto.randomBytes(16).toString("hex");
   const port = Number(options.port) > 0 ? Number(options.port) : 0;
@@ -704,8 +704,8 @@ function openBrowserBestEffort(url, platform = process.platform, spawnImpl = req
 }
 
 /**
- * 在终端打印一段带二维码的接入卡片（干净文本地址 + 可选内嵌令牌的一键扫码二维码）。
- * 终端纯文本绝不回显 viewerToken 明文。
+ * Print a terminal join card with a clean URL and optional token-bearing QR code.
+ * Plain terminal text never echoes `viewerToken`.
  */
 function printMobileJoinOffer({
   title,
@@ -732,22 +732,22 @@ function printMobileJoinOffer({
   if (qrRes.printed) {
     if (appLinkQr) {
       out(tok
-        ? "  ↑ 上方二维码为 App 直连码（已内嵌查看端令牌），手机相机扫码可直达 Android / iOS App；请勿截屏公开转发"
-        : "  ↑ 上方二维码为 App 直连码（不含令牌），扫码后需手动输入查看端令牌");
+        ? "  ^ App deep-link QR code (embeds viewer token); scan with phone camera to open the Android / iOS App. Do not share screenshots publicly."
+        : "  ^ App deep-link QR code (no token); enter the viewer token manually after scanning.");
     } else if (tok) {
-      out("  ↑ 上方二维码已内嵌查看端令牌（#t=），手机相机或 App「扫码填入」即可一键加入；文本地址不回显令牌，请勿公开截屏");
+      out("  ^ QR code embeds the viewer token (#t=); scan with your phone camera or App \"Scan to fill\" to join. Text URL omits the token; do not share screenshots publicly.");
     }
   } else if (tok) {
-    out("  （当前终端宽度不足以完整绘制二维码，请拉宽终端或打开本机扫码页查看高清二维码）");
+    out("  (Terminal is too narrow to render the full QR code; widen the window or open the local QR page.)");
   }
   if (alternatives && alternatives.length) {
-    out("  手机打不开时试试：" + alternatives.join(" 、 "));
+    out("  Alternatives if unreachable: " + alternatives.join(", "));
   }
   if (footer) out("  " + footer);
   return { printed: qrRes.printed, qrPayload };
 }
 
-/** 解析 `relay/server.js` 的本地扫码 / 隧道 CLI 参数与环境变量。 */
+/** Parse local QR / tunnel CLI flags and env vars for `relay/server.js`. */
 function parseRelayCliArgs(argv = [], env = process.env) {
   const envFlag = (name) => /^(1|true|yes|on)$/i.test(String((env && env[name]) || "").trim());
   const envExplicitOff = (name) => /^(0|false|no|off)$/i.test(String((env && env[name]) || "").trim());
@@ -775,16 +775,16 @@ function parseRelayCliArgs(argv = [], env = process.env) {
     else if (a === "--public-url" || a.startsWith("--public-url=")) {
       const raw = a.startsWith("--public-url=") ? a.slice("--public-url=".length) : args[++i];
       const norm = normalizeViewerOrigin(raw);
-      if (!norm) throw new Error("--public-url 需要合法的 http:// 或 https:// 访问地址");
+      if (!norm) throw new Error("--public-url requires a valid http:// or https:// URL");
       out.publicUrl = norm;
       out.qr = true;
     } else if (a === "--qr-port" || a.startsWith("--qr-port=")) {
       const raw = a.startsWith("--qr-port=") ? a.slice("--qr-port=".length) : args[++i];
       const port = Number(raw);
-      if (!Number.isSafeInteger(port) || port < 0 || port > 65535) throw new Error("--qr-port 需要 0-65535 的端口");
+      if (!Number.isSafeInteger(port) || port < 0 || port > 65535) throw new Error("--qr-port requires a port between 0 and 65535");
       out.qrPort = port;
     } else if (a.startsWith("-")) {
-      throw new Error("未知参数：" + a);
+      throw new Error("Unknown argument: " + a);
     }
   }
   if (out.publicUrl) out.qr = true;
@@ -792,8 +792,8 @@ function parseRelayCliArgs(argv = [], env = process.env) {
 }
 
 /**
- * 为已启动的本地 relay 附加手机扫码（可选内置 Cloudflare 随机公网隧道 + 本地 127.0.0.1 二维码网页）。
- * 返回 `{ win, stop(), state }`，供 `relay/server.js` 在收到 SIGINT/SIGTERM 时统一清理。
+ * Attach mobile QR display (optional built-in Cloudflare quick tunnel + local 127.0.0.1 QR web page)
+ * to a running local relay. Returns `{ win, stop(), state }` for cleanup on SIGINT/SIGTERM.
  */
 async function startRelayLocalCompanion({
   cfg,
@@ -819,10 +819,10 @@ async function startRelayLocalCompanion({
     deviceName: cfg.serverName || os.hostname() || "Pi-Remote Relay",
     serverName: cfg.serverName || "",
     platformLabel: platform === "darwin" ? "macOS" : platform === "win32" ? "Windows" : "Linux",
-    modeLabel: cli.tunnel ? "本地中转 · 随机公网隧道" : cli.publicUrl ? "本地中转 · 自定义公网域名" : "本地中转 · 局域网",
-    pageTitle: "手机扫码加入 Pi-Remote",
-    pageSubtitle: "打开手机相机或 Pi-Remote App「扫码填入」，扫下方二维码即可自动填入地址与令牌并加入，无需逐字输入。",
-    tunnelLabel: cli.publicUrl && !cli.tunnel ? "公网地址 · 自定义临时域名" : "公网地址 · 随机临时域名",
+    modeLabel: cli.tunnel ? "Local relay · Random public tunnel" : cli.publicUrl ? "Local relay · Custom public domain" : "Local relay · LAN",
+    pageTitle: "Scan to Join Pi-Remote",
+    pageSubtitle: "Scan with your phone camera or Pi-Remote App \"Scan to fill\" to fill the server URL and token automatically.",
+    tunnelLabel: cli.publicUrl && !cli.tunnel ? "Public URL · Custom temporary domain" : "Public URL · Random temporary domain",
     lanUrl: lan.origin,
     lanCandidates: lan.alternatives,
     viewerToken: cli.urlOnlyQr ? "" : cfg.viewerToken || "",
@@ -834,7 +834,7 @@ async function startRelayLocalCompanion({
 
   const win = await startQrWindowServer(state, { port: cli.qrPort || 0 });
   if (win) {
-    out(`[relay] 本机扫码页：${win.url}（仅 127.0.0.1 可访问；支持一键加入码 / App 直连码 / 纯网址切换与复制）`);
+    out(`[relay] Local QR page: ${win.url} (127.0.0.1 only; switch between join / App link / URL only and copy)`);
     if (!cli.noBrowser) {
       (openBrowserImpl || openBrowserBestEffort)(win.url, platform);
     }
@@ -842,7 +842,7 @@ async function startRelayLocalCompanion({
 
   if (cli.publicUrl) {
     printMobileJoinOffer({
-      title: "公网访问二维码（自定义临时域名，手机扫码加入）：",
+      title: "Public access QR code (custom temporary domain; scan on mobile to join):",
       url: cli.publicUrl,
       viewerToken: state.viewerToken,
       serverName: state.serverName,
@@ -855,7 +855,7 @@ async function startRelayLocalCompanion({
 
   if (lan.origin) {
     printMobileJoinOffer({
-      title: "局域网访问二维码（手机连同一 Wi-Fi，扫码即可加入）：",
+      title: "LAN access QR code (connect mobile to the same Wi-Fi and scan to join):",
       url: lan.origin,
       viewerToken: state.viewerToken,
       serverName: state.serverName,
@@ -866,7 +866,7 @@ async function startRelayLocalCompanion({
       terminalWidth,
     });
   } else if (!cli.tunnel && !cli.publicUrl) {
-    out(`[relay] 未探测到可用局域网 IP：本机可打开 http://127.0.0.1:${cfg.viewerPort}/ ，跨网请加 --tunnel 或 --public-url`);
+    out(`[relay] No LAN IP detected: open http://127.0.0.1:${cfg.viewerPort}/ locally, or pass --tunnel / --public-url for remote access`);
   }
 
   let tunnelHandle = null;
@@ -875,11 +875,11 @@ async function startRelayLocalCompanion({
   if (cli.tunnel) {
     const cf = loadCloudflaredLib();
     if (!cf) {
-      state.tunnel = { status: "failed", url: "", error: "缺少 deploy/cloudflared.cjs，无法启动内置公网隧道" };
+      state.tunnel = { status: "failed", url: "", error: "Missing deploy/cloudflared.cjs; cannot start built-in public tunnel" };
       err("[relay] " + state.tunnel.error);
     } else {
       try {
-        out("[relay] 正在启动 Cloudflare 临时随机域名隧道（仅暴露 viewer 端口，local 通道保持回环隔离）…");
+        out("[relay] Starting Cloudflare temporary tunnel (exposes viewer port only; local channel stays loopback-only)...");
         const resolved = await (resolveCloudflared || ((o) => cf.resolveCloudflared(o)))({ log: out });
         if (!stopped) {
           let printed = false;
@@ -898,13 +898,13 @@ async function startRelayLocalCompanion({
               if (readyUrl && !printed) {
                 printed = true;
                 printMobileJoinOffer({
-                  title: "临时随机域名已就绪（公网可用，手机直接扫码加入）：",
+                  title: "Temporary public domain ready (scan on mobile to join):",
                   url: readyUrl,
                   viewerToken: state.viewerToken,
                   serverName: state.serverName,
                   urlOnlyQr: cli.urlOnlyQr,
                   appLinkQr: cli.appQr,
-                  footer: "此随机域名每次重启都会变化，关停 relay 后隧道立即失效。",
+                  footer: "This random domain changes on every restart and stops immediately when the relay exits.",
                   out,
                   terminalWidth,
                 });
@@ -913,9 +913,9 @@ async function startRelayLocalCompanion({
             onExit: () => {
               if (stopped) return;
               if (state.tunnel.status === "ready") {
-                state.tunnel = { status: "failed", url: "", error: "隧道进程已退出，局域网地址仍可使用" };
+                state.tunnel = { status: "failed", url: "", error: "Tunnel process exited; LAN URL still works" };
                 notifyPublicUrl("");
-                err("[relay] Cloudflare 临时隧道已退出，局域网地址仍可使用");
+                err("[relay] Cloudflare temporary tunnel exited; LAN URL still works");
               }
             },
           });
@@ -925,14 +925,14 @@ async function startRelayLocalCompanion({
               if (stopped) return;
               const msg = tunnelErr && tunnelErr.message ? tunnelErr.message : String(tunnelErr);
               state.tunnel = { status: "failed", url: "", error: msg };
-              err("[relay] 公网隧道未能启动：" + msg);
+              err("[relay] Public tunnel failed to start: " + msg);
             },
           );
         }
       } catch (resolveErr) {
         const msg = resolveErr && resolveErr.message ? resolveErr.message : String(resolveErr);
         state.tunnel = { status: "failed", url: "", error: msg };
-        err("[relay] 公网隧道初始化失败：" + msg);
+        err("[relay] Public tunnel initialization failed: " + msg);
       }
     }
   }

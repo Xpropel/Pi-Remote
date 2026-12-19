@@ -10,6 +10,7 @@ import { hapticImpact, hapticSelection } from "@/platform/haptics"
 import type { PiDeviceHubCard } from "@/pi/model/deviceHub"
 import type { RemoteControllersState } from "@/relay/controllers"
 import { PiDeviceHubRemote } from "./PiDeviceHubRemote"
+import { t, tpl } from "../../../i18n/index.ts"
 
 export interface PiDeviceHubProps {
   variant: "desktop" | "phone"
@@ -33,8 +34,8 @@ export interface PiDeviceHubProps {
 }
 
 /**
- * 登录后设备中心（上下两区：上方 Pi 设备方 +「添加设备」，下方远程控制设备方 +「添加控制设备」扫码分享）。
- * 全组件不写字面色值，视觉细节全部走 --cw-* / --cw-pi-* 令牌与 pi-theme.css。
+ * Post-login device hub (two stacked sections: Pi host devices + "Add device" above; remote control devices + "Add controller" QR share below).
+ * No literal color values; all visuals consume --cw-* / --cw-pi-* tokens and pi-theme.css.
  */
 export function PiDeviceHub({
   variant,
@@ -61,8 +62,8 @@ export function PiDeviceHub({
   const showServerName = Boolean(serverName && serverName !== relayHost && serverName !== cleanHost)
   const onlineCount = cards.filter((c) => c.online).length
   const connectingEmpty = bootKind === "connecting" && cards.length === 0
-  const title = connectingEmpty ? "正在同步设备…" : "我的设备"
-  const subtitle = connectingEmpty ? null : cards.length === 0 ? null : onlineCount > 0 ? `${onlineCount} 台在线` : `${cards.length} 台离线`
+  const title = connectingEmpty ? t("Syncing devices…") : t("My devices")
+  const subtitle = connectingEmpty ? null : cards.length === 0 ? null : onlineCount > 0 ? tpl`${onlineCount} online` : tpl`${cards.length} offline`
 
   return (
     <div
@@ -73,7 +74,7 @@ export function PiDeviceHub({
         className,
       )}
     >
-      {/* 顶栏：中转服务身份与快捷控制 */}
+      {/* Top bar: relay identity and quick controls */}
       <header className={cn("flex items-center justify-between gap-3", !phone && "flex-wrap")}>
         <div className="flex min-w-0 flex-1 items-center gap-3">
           <div className="flex size-10 shrink-0 items-center justify-center rounded-[14px] border border-(--cw-border) bg-(--cw-surface) shadow-(--cw-shadow-float)">
@@ -93,12 +94,12 @@ export function PiDeviceHub({
               {relayOnline ? (
                 <>
                   <span aria-hidden className="size-1.5 shrink-0 rounded-full bg-(--cw-green-solid)" />
-                  <span className="truncate">已连接 {relayHost}</span>
+                  <span className="truncate">{t("Connected ")}{relayHost}</span>
                 </>
               ) : (
                 <>
-                  <PiSpinner size={11} label="正在连接" className="shrink-0 text-(--cw-pi-text-secondary)" />
-                  <span className="truncate">正在连接 {relayHost}…</span>
+                  <PiSpinner size={11} label={t("Connecting")} className="shrink-0 text-(--cw-pi-text-secondary)" />
+                  <span className="truncate">{t("Connecting ")}{relayHost}…</span>
                 </>
               )}
             </div>
@@ -109,8 +110,8 @@ export function PiDeviceHub({
           <button
             type="button"
             data-pi-hub-action="settings"
-            aria-label="设置"
-            title="设置"
+            aria-label={t("Settings")}
+            title={t("Settings")}
             onClick={onOpenSettings}
             className={cn(
               "inline-flex items-center justify-center rounded-full border border-(--cw-border) bg-(--cw-surface) text-(length:--cw-text-md) font-medium text-(--cw-text-2) shadow-(--cw-shadow-card) transition hover:border-(--cw-border-strong) hover:bg-(--cw-row-hover) hover:text-(--cw-text) active:scale-[0.97]",
@@ -118,13 +119,13 @@ export function PiDeviceHub({
             )}
           >
             <Settings size={phone ? 16 : 14} strokeWidth={1.7} aria-hidden />
-            {!phone && <span>设置</span>}
+            {!phone && <span>{t("Settings")}</span>}
           </button>
           <button
             type="button"
             data-pi-hub-action="logout"
-            aria-label="退出"
-            title="退出"
+            aria-label={t("Exit")}
+            title={t("Exit")}
             onClick={onLogout}
             className={cn(
               "inline-flex items-center justify-center rounded-full border border-(--cw-border) bg-(--cw-surface) text-(length:--cw-text-md) font-medium text-(--cw-pi-text-secondary) shadow-(--cw-shadow-card) transition hover:border-(--cw-border-strong) hover:bg-(--cw-row-hover) hover:text-(--cw-text) active:scale-[0.97]",
@@ -132,13 +133,13 @@ export function PiDeviceHub({
             )}
           >
             <LogOut size={phone ? 16 : 14} strokeWidth={1.7} aria-hidden />
-            {!phone && <span>退出</span>}
+            {!phone && <span>{t("Exit")}</span>}
           </button>
         </div>
       </header>
 
-      {/* 上半区：Pi 设备方（运行 pi 的主机列表 + 添加设备） */}
-      <section data-pi-hub-hosts="" aria-label="设备列表" className={cn(phone ? "mt-6" : "mt-9")}>
+      {/* Upper section: Pi hosts (hosts running pi + Add device) */}
+      <section data-pi-hub-hosts="" aria-label={t("Device list")} className={cn(phone ? "mt-6" : "mt-9")}>
         <div className={cn("flex justify-between gap-3", phone ? "flex-col" : "flex-wrap items-end")}>
           <div className="min-w-0">
             <div className="flex flex-wrap items-center gap-2.5">
@@ -182,7 +183,7 @@ export function PiDeviceHub({
                   phone ? "h-10 w-full" : "h-9",
                 )}
               >
-                <span>进入工作区</span>
+                <span>{t("Open workspace")}</span>
               </button>
             )}
             <button
@@ -199,7 +200,7 @@ export function PiDeviceHub({
               )}
             >
               <Plus size={14} strokeWidth={2} aria-hidden />
-              <span>添加设备</span>
+              <span>{t("Add device")}</span>
             </button>
           </div>
         </div>
@@ -211,11 +212,9 @@ export function PiDeviceHub({
             <div className="rounded-[26px] border border-(--cw-border) bg-(--cw-surface) p-6 shadow-(--cw-shadow-composer) md:p-10">
               <PiCenteredState
                 icon={<PiMark size={32} />}
-                title={<h2 className="m-0 text-(length:--cw-text-lg) leading-[22px] font-semibold text-(--cw-text)">暂无设备</h2>}
+                title={<h2 className="m-0 text-(length:--cw-text-lg) leading-[22px] font-semibold text-(--cw-text)">{t("No devices")}</h2>}
                 body={
-                  <code className="mt-1 inline-block rounded-(--cw-radius-input) border border-(--cw-border) bg-(--cw-bg) px-3 py-1.5 font-(family-name:--cw-font-mono) text-(length:--cw-text-code) text-(--cw-text-2) select-all">
-                    deploy/attach.sh --pair &lt;配对码&gt;
-                  </code>
+                  <code className="mt-1 inline-block rounded-(--cw-radius-input) border border-(--cw-border) bg-(--cw-bg) px-3 py-1.5 font-(family-name:--cw-font-mono) text-(length:--cw-text-code) text-(--cw-text-2) select-all">{t("deploy/attach.sh --pair <pairing code>")}</code>
                 }
                 actions={
                   pairingSupported ? (
@@ -226,7 +225,7 @@ export function PiDeviceHub({
                       className={cn("gap-1.5 rounded-full px-4", phone && "w-full justify-center")}
                     >
                       <Plus size={14} strokeWidth={2} aria-hidden />
-                      <span>生成配对码</span>
+                      <span>{t("Generate pairing code")}</span>
                     </PiButton>
                   ) : (
                     <PiButton
@@ -235,9 +234,7 @@ export function PiDeviceHub({
                       data-pi-hub-action="pair"
                       onClick={onPairDevice}
                       className={cn("rounded-full px-4", phone && "w-full justify-center")}
-                    >
-                      接入说明
-                    </PiButton>
+                    >{t("Connection instructions")}</PiButton>
                   )
                 }
                 actionsClassName={phone ? "w-full" : undefined}
@@ -310,7 +307,7 @@ export function PiDeviceHub({
                               : "bg-(--cw-status-pending)",
                           )}
                         />
-                        <span>{card.online ? (card.runningCount > 0 ? "运行中" : "在线") : "离线"}</span>
+                        <span>{card.online ? (card.runningCount > 0 ? t("Running") : t("Online")) : t("Offline")}</span>
                       </span>
                     </div>
 
@@ -319,8 +316,7 @@ export function PiDeviceHub({
                         {card.activityLabel}
                       </p>
                       {card.recentTitle && (
-                        <p className="m-0 truncate text-(length:--cw-text-sm) text-(--cw-pi-text-secondary)">
-                          最近：{card.recentTitle}
+                        <p className="m-0 truncate text-(length:--cw-text-sm) text-(--cw-pi-text-secondary)">{t("Recent:")}{card.recentTitle}
                         </p>
                       )}
                     </div>
@@ -341,7 +337,7 @@ export function PiDeviceHub({
 
                   <div className="mt-4 flex items-center justify-between border-t border-(--cw-divider-soft) pt-3">
                     <span className="text-(length:--cw-text-sm) font-medium text-(--cw-pi-text-secondary) transition-colors group-hover:text-(--cw-text)">
-                      {card.online ? "进入" : "历史会话"}
+                      {card.online ? t("Open") : t("Session history")}
                     </span>
                     <span className="flex size-7 items-center justify-center rounded-full border border-(--cw-divider-soft) bg-(--cw-chip-bg)/70 text-(--cw-text-2) transition duration-200 group-hover:translate-x-0.5 group-hover:border-transparent group-hover:bg-(--cw-primary) group-hover:text-(--cw-primary-fg)">
                       <ArrowRight size={14} strokeWidth={1.8} aria-hidden />
@@ -354,7 +350,7 @@ export function PiDeviceHub({
         </div>
       </section>
 
-      {/* 下半区：Pi 远程方（在线 Web / 手机 / 平板控制端 + 添加控制设备二维码） */}
+      {/* Lower section: Pi remotes (online Web/phone/tablet controllers + Add controller QR) */}
       <PiDeviceHubRemote
         variant={variant}
         remoteControllers={remoteControllers}

@@ -17,28 +17,29 @@ import { useRelay } from "@/relay/useRelay"
 import { attachAndroidAppListeners, resolveAndroidBackAction } from "@/platform/android"
 import { androidLiveUpdateRequestPermission, androidLiveUpdateRunDemo } from "@/platform/liveActivity"
 import "@/pi/styles/privacy.css"
+import { t } from "../i18n/index.ts"
 
 /**
- * 新界面入口（index.html，P7 B1 起；plan §7.0、P5.3、P5.7）：useRelay() 只在这里调用一次；界面状态 usePiUiState 也在这里（桌面 / 手机切换时不丢）。
- * 没有 token → 登录，否则按 1024 断点进桌面 / 手机外壳（PiAppBody，开发画廊的 #/live 用同一个）。
- * 注意力外显（P5.7）：标题前缀、完成角标、提示音仍复用旧界面的三个 hook，但改由 PiSettingsHost 统一接线：
- * 它读设置页 v2 的本机偏好（pi_remote_pi_settings_v2），按通知开关 / 仅页面外 / 总是 / 角标 / 提示音 / 隐私模式
- * 决定发不发；同时消费默认设备、快捷键与隐私模式。P9 的「等你回答」派生仍在 host 里（attentionItemsOf 唯一出口）。
- * P6.1（p6-base）：PiRoot 走产品模式（device = usePiDevice()：1024 断点 + useMobileViewport 的键盘与可视视口；
- * 安全区取 env()、根高 100dvh，见 PiRoot / pi-theme.css）；keyboardOpen 交给容器树。
- * P6.4（a 线）：主题 = usePiTheme(prefs.theme)：首帧由 index.html 的脚本按同一条规则写好，这里接手（设置里改了立刻生效，跟随系统时跟 matchMedia）。
- * 展示树只有一套：CursorApp（PiRoot + PiAppBody），外面包 PiVariantBoundary 兜住渲染异常（不白屏）。
+ * New UI entry point (index.html, since P7 B1; plan §7.0, P5.3, P5.7): calls useRelay() once; UI state usePiUiState lives here too (preserved across desktop/phone switches).
+ * No token -> login, otherwise enters desktop/phone shell at the 1024px breakpoint (PiAppBody, shared with gallery #/live).
+ * Attention indicators (P5.7): title prefix, completion badge, and sound still reuse the legacy hooks, now wired through PiSettingsHost,
+ * which reads local v2 preferences (pi_remote_pi_settings_v2) for notification/away-only/always/badge/sound/privacy behavior,
+ * plus default device and shortcuts. P9 "waiting for you" derivation stays in the host (attentionItemsOf is the single source).
+ * P6.1 (p6-base): PiRoot runs in product mode (device = usePiDevice(): 1024px breakpoint + useMobileViewport keyboard/visualViewport;
+ * safe areas from env(), root height 100dvh, see PiRoot / pi-theme.css); keyboardOpen passes down to containers.
+ * P6.4 (lane a): theme = usePiTheme(prefs.theme); index.html writes the first frame with the same rule, then this hook takes over (live updates + matchMedia for system).
+ * Single presentation tree: CursorApp (PiRoot + PiAppBody), wrapped in PiVariantBoundary to catch render errors.
  */
 export default function PiApp() {
   const relay = useRelay()
   const device = usePiDevice()
   const [ui, act] = usePiUiState()
-  // 本地/随机域名一键扫码落地：若浏览器经 `<url>/#t=<viewerToken>` 打开，立即取出令牌并清空 hash（不留地址栏与历史），
-  // 自动完成登录；若同时带有 `#pair=` 则保留 pair 段给紧随其后的 takePairLinkFromLocation。
+  // Local/random-domain one-click QR landing: if opened via `<url>/#t=<viewerToken>`, consume token and clear hash immediately (not kept in address bar/history)
+  // to auto-login; preserve any `#pair=` fragment for takePairLinkFromLocation right below.
   const [hashJoinToken] = useState(() => takeViewerTokenFromLocation())
   const hashJoinAppliedRef = useRef(false)
-  // 二维码设备链接落地（qr-pairing §3.2）：启动时命中 #pair= 就先进落地视图（hash 在取码时已清掉，
-  // 码只留在内存里），退出后才进下面的界面树。
+  // QR device-link landing (qr-pairing §3.2): when #pair= is present at boot, open the landing view first (hash cleared on read,
+  // code kept in memory only), then enter the main UI tree after exiting.
   const [pairEntry, setPairEntry] = useState(() => takePairLinkFromLocation())
   useEffect(() => {
     if (!hashJoinToken || hashJoinAppliedRef.current) return
@@ -47,11 +48,11 @@ export default function PiApp() {
       relay.login(hashJoinToken)
     }
   }, [hashJoinToken, relay])
-  // P11 prefs-sync（additive）：mobileNav 跨设备跟随账号。
-  // 1) 采用服务端值（旧 relay = null 不覆盖本地）；采用后记入 lastPushed，避免回声回发。
-  // 2) 本地值变化且已认证 → 上行 {mobileNav}；首连无服务端记录时以本地值 seed。
+  // P11 prefs-sync (additive): mobileNav follows account across devices.
+  // 1) Adopt server value (legacy relay = null does not overwrite local); record in lastPushed to avoid echoing back.
+  // 2) When local value changes while authenticated -> push {mobileNav}; seed with local value on first connect if server has none.
   const lastPushedNav = useRef<PiMobileNavMode | null>(null)
-  /** 已采用过的服务端值：只在服务端值变化时采用，避免把用户刚改的本地值又打回旧服务端值。 */
+  /** Last adopted server value: only adopt on change so a freshly edited local value isn't reverted to a stale server value. */
   const lastAdoptedNav = useRef<PiMobileNavMode | null>(null)
   const localNavRef = useRef<PiMobileNavMode>(ui.prefs.mobileNav)
   localNavRef.current = ui.prefs.mobileNav
@@ -147,8 +148,8 @@ export default function PiApp() {
             document.querySelector<HTMLButtonElement>('[data-cw-id="pi-qr-scanner-close"]') ??
             document.querySelector<HTMLButtonElement>('[data-cw-id="pi-qr-source-cancel"]') ??
             document.querySelector<HTMLButtonElement>('[data-cw-id="pi-model-sheet-back"]') ??
-            document.querySelector<HTMLButtonElement>('[data-pi-hub-qr-panel] button[aria-label="关闭二维码面板"]') ??
-            document.querySelector<HTMLButtonElement>('[data-controller-qr-panel] button[aria-label="关闭二维码面板"]') ??
+            document.querySelector<HTMLButtonElement>(`[data-pi-hub-qr-panel] button[aria-label="${t("Close QR code panel")}"]`) ??
+            document.querySelector<HTMLButtonElement>(`[data-controller-qr-panel] button[aria-label="${t("Close QR code panel")}"]`) ??
             document.querySelector<HTMLButtonElement>('[data-pi-settings-mobile] .sm-ops-back') ??
             document.querySelector<HTMLButtonElement>('[data-pi-settings-mobile]:not([data-pi-settings-page="index"]) .sm-back')
           if (nestedBack) {
@@ -207,7 +208,7 @@ export default function PiApp() {
         }
       },
       onExitWarn: () => {
-        androidStateRef.current.relay.notify("再按一次返回退出 Pi-Remote", "warn")
+        androidStateRef.current.relay.notify(t("Press back again to exit Pi-Remote"), "warn")
       },
       onResume: () => {
         const curRelay = androidStateRef.current.relay
@@ -243,9 +244,9 @@ export default function PiApp() {
     layout: device.viewport,
     device: device.frame,
   }
-  // 免服务器模式 §4.3：页面经 Cloudflare quick tunnel 打开时，顶部居中一条小徽标说明连接方式。
-  // 纯前端判定（relay.isViaTunnel 看页面源 hostname），只提示不拦截操作；
-  // 落地页（扫隧道二维码链接新设备时先到这里）与主界面都出示。
+  // Serverless mode §4.3: when opened via a Cloudflare quick tunnel, show a subtle top-center badge explaining the connection mode.
+  // Pure frontend check (relay.isViaTunnel inspects page origin hostname), informational only;
+  // shown on both the landing page (tunnel QR scan for linking a new device) and the main app.
   const tunnelBadge = relay.isViaTunnel ? (
     <div className="pointer-events-none fixed inset-x-0 top-2 z-[90] flex justify-center px-4">
       <span className="rounded-full border border-solid border-(--cw-border) bg-(--cw-surface) px-3 py-1 text-(length:--cw-text-sm) leading-(--cw-leading-sm) text-(--cw-pi-text-secondary) shadow-lg">
@@ -254,7 +255,7 @@ export default function PiApp() {
     </div>
   ) : null
   if (pairEntry) {
-    // 成功后「查看设备列表」：先把配对对话框的开态写进 ui 状态，再退落地页——界面树挂载时它就是开的
+    // "View devices" after success: set pairing overlay open in ui state before leaving landing page so it mounts open immediately
     const showDevices = () => {
       const overlay = { id: PI_UI_IDS.pairing }
       if (device.viewport === "phone") act.openSheet(overlay)

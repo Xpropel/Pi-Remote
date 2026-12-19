@@ -23,7 +23,7 @@ export function LanguagePicker() {
       <div className="relative inline-flex h-8 items-center rounded-full border border-solid border-(--cw-border) bg-(--cw-surface)/90 pl-2.5 pr-2 text-(length:--cw-text-sm) text-(--cw-text-2) shadow-(--cw-shadow-card) backdrop-blur-md">
         <Globe size={13} strokeWidth={1.8} aria-hidden className="pointer-events-none shrink-0 text-(--cw-pi-text-secondary)" />
         <select
-          aria-label={translate("界面语言")}
+          aria-label={translate("Interface language")}
           value={getLanguage()}
           onChange={(event) => change(event.target.value as Language)}
           className="cursor-pointer appearance-none bg-transparent pl-1.5 pr-5 text-(length:--cw-text-sm) font-medium text-(--cw-text) focus:outline-none"
@@ -43,7 +43,7 @@ export function LanguagePicker() {
       </div>
       {error && (
         <span role="alert" className="text-(length:--cw-text-xs) text-(--cw-pi-error)">
-          {translate("无法保存语言设置，请允许浏览器存储。")}
+          {translate("Unable to save language setting. Please allow browser storage.")}
         </span>
       )}
     </div>

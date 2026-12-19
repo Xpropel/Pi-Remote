@@ -6,24 +6,25 @@ import { PiMark, usePiStatic } from "@/components/pi/shared"
 import { hapticImpact, hapticSelection } from "@/platform/haptics"
 import type { RelayServerProfile } from "@/relay/relayEndpoint"
 import { APrimaryButton, ATokenInput } from "./parts"
+import { t, tpl } from "../../../i18n/index.ts"
 
 export interface PiLoginCardProps {
   variant: "desktop" | "phone"
-  /** relay 地址（脚注） */
+  /** Relay URL (footnote) */
   relayHost: string
   /**
-   * empty = 空表单（"连接"禁用，design §9.2）；typing = 已输入（"连接"可点）；
-   * error = token 错（输入框下红字，已清掉本地 token）；connecting = 按钮内 Spinner
+   * empty = blank form ("Connect" disabled, design §9.2); typing = text entered ("Connect" enabled);
+   * error = bad token (red text under input, local token cleared); connecting = Spinner in button
    */
   state?: "empty" | "typing" | "error" | "connecting"
-  /** P5（可交互）：输入框里的 token，受控。不传 onValueChange = 静态（画廊截图，值按 state 画） */
+  /** P5 (interactive): controlled token input value. Omitting onValueChange = static (gallery screenshot, value derived from state) */
   value?: string
   onValueChange?: (value: string) => void
-  /** P5：点"连接" / 回车（只在 token 去空白后非空时调用） */
+  /** P5: click "Connect" / press Enter (called only when trimmed token is non-empty) */
   onSubmit?: () => void
-  /** P5：输入框下的红字（relay.authError 的人话）；不传时 error 态用默认文案 */
+  /** P5: red text under input (humanized relay.authError); defaults to generic copy in error state */
   errorText?: string
-  /** 多中转服务器输入（安卓 App 默认展开；Web 端可点脚注切换） */
+  /** Multi-relay server input (expanded by default in Android App; toggleable from footnote on Web) */
   serverEditable?: boolean
   serverValue?: string
   onServerChange?: (value: string) => void
@@ -33,21 +34,21 @@ export interface PiLoginCardProps {
   onDeleteServer?: (id: string) => void
   onPasteLink?: () => void
   onScanQr?: () => void
-  /** 正在从相册图片中解码二维码 */
+  /** Decoding QR code from album image */
   scanningQr?: boolean
   onToggleServerEdit?: () => void
-  /** P4 契约：静态态（画廊截图）。不传时取 PiStaticContext */
+  /** P4 contract: static mode (gallery screenshot). Defaults to PiStaticContext */
   static?: boolean
   className?: string
 }
 
-const DEFAULT_ERROR = "token 不正确，已清除这个浏览器里保存的 token"
+const DEFAULT_ERROR = t("Incorrect token. The token saved in this browser has been cleared.")
 
 /**
- * 登录卡（design A01；compose from kit: Button(solid-black), GhostIconButton；推断：Cursor 帧里没有登录页）。
- * 白卡细描边：PiMark 40 → "连接 Pi-Remote" → 说明 → [可选多服务器选择与地址栏] → 密码框 → 黑色"连接"（整宽）→ 脚注 relay 地址。
- * 桌面卡宽 400、输入框 / 按钮高 40；手机卡整宽、高 48，输入框字号 16。
- * 可交互（P5 LoginContainer）：value 受控，"连接"只在 token 去空白后非空时可点（design §9.2），回车同"连接"；token 不进日志。
+ * Login card (design A01; composed from kit: Button(solid-black), GhostIconButton; inferred: no login page in Cursor frames).
+ * White bordered card: PiMark 40 -> "Connect to Pi-Remote" -> description -> [optional multi-server picker & URL] -> password input -> black full-width "Connect" -> footnote relay URL.
+ * Desktop card 400 wide, input / button 40 tall; mobile card full width, 48 tall, input font size 16.
+ * Interactive (P5 LoginContainer): controlled value, "Connect" enabled only when trimmed token is non-empty (design §9.2), Enter = "Connect"; token never logged.
  */
 export function PiLoginCard({
   variant,
@@ -88,7 +89,7 @@ export function PiLoginCard({
   return (
     <form
       data-pi-login-card={state}
-      aria-label="连接 Pi-Remote"
+      aria-label={t("Connect to Pi-Remote")}
       noValidate
       onSubmit={(event) => {
         event.preventDefault()
@@ -108,14 +109,14 @@ export function PiLoginCard({
           <PiMark size={28} />
         </div>
         <div className="min-w-0">
-          <h1 className="m-0 text-(length:--cw-text-2xl) leading-[26px] font-semibold tracking-[-0.02em] text-(--cw-text)">连接 Pi-Remote</h1>
+          <h1 className="m-0 text-(length:--cw-text-2xl) leading-[26px] font-semibold tracking-[-0.02em] text-(--cw-text)">{t("Connect to Pi-Remote")}</h1>
           <p className="pi-balance mt-0.5 mb-0 text-(length:--cw-text-sm) leading-[18px] text-(--cw-pi-text-secondary)">
             {serverEditable ? (
-              "填写中转地址与令牌，或扫码 / 粘贴链接"
+              t("Enter relay address & token, or scan QR / paste a link")
             ) : phone ? (
-              "输入查看端 token，仅保存在本机。"
+              t("Enter your viewer token (stored locally on this device).")
             ) : (
-              "输入查看端 token。token 只存在这个浏览器里。"
+              t("Enter the viewer token. The token is stored only in this browser.")
             )}
           </p>
         </div>
@@ -124,9 +125,7 @@ export function PiLoginCard({
       {live && serverEditable && (
         <div className="mt-6 flex flex-col gap-2.5" data-cw-id="pi-login-server-section">
           <div className="flex items-center justify-between">
-            <label htmlFor={serverInputId} className="text-(length:--cw-text-xs) font-medium text-(--cw-pi-text-secondary)">
-              中转服务器
-            </label>
+            <label htmlFor={serverInputId} className="text-(length:--cw-text-xs) font-medium text-(--cw-pi-text-secondary)">{t("Relay server")}</label>
           </div>
           {hasSaved && (
             <div className="pi-edge-fade-x flex flex-nowrap gap-1.5 overflow-x-auto pb-0.5 [scrollbar-width:none] [&::-webkit-scrollbar]:hidden" data-cw-id="pi-login-saved-servers">
@@ -158,7 +157,7 @@ export function PiLoginCard({
                     {onDeleteServer && (
                       <button
                         type="button"
-                        aria-label="删除已保存服务器"
+                        aria-label={t("Remove saved server")}
                         onClick={() => onDeleteServer(srv.id)}
                         className="inline-flex size-5 items-center justify-center rounded-full bg-transparent text-(--cw-text-3) hover:text-(--cw-text)"
                       >
@@ -181,10 +180,10 @@ export function PiLoginCard({
                 autoCapitalize="none"
                 autoCorrect="off"
                 spellCheck={false}
-                aria-label="中转服务器地址"
+                aria-label={t("Relay server address")}
                 aria-invalid={serverError ? true : undefined}
                 aria-describedby={serverError ? serverErrorId : undefined}
-                placeholder="192.168.1.10:7002 或 https://..."
+                placeholder={t("192.168.1.10:7002 or https://...")}
                 value={serverValue}
                 onChange={(e) => onServerChange?.(e.target.value)}
                 className={cn(
@@ -236,7 +235,7 @@ export function PiLoginCard({
                     )}
                   >
                     <ClipboardPaste size={14} strokeWidth={1.8} aria-hidden />
-                    <span>粘贴链接</span>
+                    <span>{t("Paste link")}</span>
                   </button>
                 )}
                 {onScanQr && (
@@ -252,13 +251,13 @@ export function PiLoginCard({
                   >
                     {scanningQr ? (
                       <>
-                        <PiSpinner size={13} label="识别中…" />
-                        <span>识别中…</span>
+                        <PiSpinner size={13} label={t("Scanning…")} />
+                        <span>{t("Scanning…")}</span>
                       </>
                     ) : (
                       <>
                         <Camera size={14} strokeWidth={1.8} aria-hidden />
-                        <span>扫码填入</span>
+                        <span>{t("Scan QR")}</span>
                       </>
                     )}
                   </button>
@@ -270,14 +269,12 @@ export function PiLoginCard({
       )}
 
       {live && serverEditable && (
-        <div className="mt-4 mb-1.5 text-(length:--cw-text-xs) font-medium text-(--cw-pi-text-secondary)">
-          访问令牌
-        </div>
+        <div className="mt-4 mb-1.5 text-(length:--cw-text-xs) font-medium text-(--cw-pi-text-secondary)">{t("Access token")}</div>
       )}
 
       <ATokenInput
-        label="查看端 token"
-        placeholder="查看端 token"
+        label={t("Viewer token")}
+        placeholder={t("Viewer token")}
         value={live ? value : state === "empty" || state === "error" ? "" : "pi-viewer-token-example"}
         scale={scale}
         className={serverEditable ? "mt-0" : "mt-6"}
@@ -299,17 +296,17 @@ export function PiLoginCard({
           disabled && "!bg-(--cw-pi-disabled-bg) !text-(--cw-pi-disabled-fg) !opacity-100",
         )}
       >
-        <span className={cn("inline-flex items-center gap-1.5", connecting && "opacity-0")}>连接</span>
+        <span className={cn("inline-flex items-center gap-1.5", connecting && "opacity-0")}>{t("Connect")}</span>
         {connecting && (
           <span className="pointer-events-none absolute inset-0 inline-flex items-center justify-center gap-1.5">
-            <PiSpinner size={14} label="正在连接" className="text-current" />
-            <span>正在连接…</span>
+            <PiSpinner size={14} label={t("Connecting")} className="text-current" />
+            <span>{t("Connecting…")}</span>
           </span>
         )}
       </APrimaryButton>
       <div className="mt-4 flex items-center justify-between gap-2 text-(length:--cw-text-xs) leading-(--cw-leading-sm) text-(--cw-pi-text-secondary)">
         <p className="m-0 min-w-0 truncate">
-          {relayHost ? `连接到 ${relayHost}` : "尚未配置中转服务器"}
+          {relayHost ? tpl`Connect to ${relayHost}` : t("No relay server configured yet")}
         </p>
         {live && onToggleServerEdit && (
           <button
@@ -318,7 +315,7 @@ export function PiLoginCard({
             onClick={onToggleServerEdit}
             className="shrink-0 bg-transparent p-0 text-(length:--cw-text-xs) text-(--cw-pi-text-secondary) underline underline-offset-2 hover:text-(--cw-text)"
           >
-            {serverEditable ? "收起服务器" : "切换服务器"}
+            {serverEditable ? t("Hide server") : t("Switch server")}
           </button>
         )}
       </div>

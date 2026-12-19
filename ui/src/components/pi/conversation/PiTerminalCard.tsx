@@ -12,7 +12,7 @@ import { cn } from "@/lib/utils"
 import { CARD, CARD_GAP, CARD_TERMINAL_HEAD_H, INSET_FOCUS, PiDisclosure } from "./PiCard"
 import { ROW_HL_FOCUS, ROW_HL_HOVER, T_ATTENTION, T_ERROR, T_SECONDARY } from "./styles"
 
-/** 横向终端图标（几何照 ch2/TerminalCard 的 TerminalWideIcon；不 import ch2，免得带进 ch2.css） */
+/** Wide terminal icon (geometry matches TerminalWideIcon in ch2/TerminalCard; avoids importing ch2 and ch2.css) */
 export const PiTerminalIcon = createLucideIcon("PiTerminalWide", [
   ["rect", { x: "2.8", y: "4.4", width: "18.4", height: "15.2", rx: "2.6", key: "frame" }],
   ["path", { d: "m7.2 9.6 3.6 2.4-3.6 2.4", key: "chevron" }],
@@ -20,8 +20,8 @@ export const PiTerminalIcon = createLucideIcon("PiTerminalWide", [
 ])
 
 /**
- * 终端卡的状态：TerminalItem.state（running / succeeded / failed / timed_out / aborted）
- * 加上工具块结果性质（denied / timeout，§1.5）和连接断开后的 unknown。
+ * Terminal card status: TerminalItem.state (running / succeeded / failed / timed_out / aborted)
+ * plus tool outcome kinds (denied / timeout, §1.5) and unknown after disconnect.
  */
 export type PiTerminalStatus =
   | "running"
@@ -31,36 +31,36 @@ export type PiTerminalStatus =
   | "aborted"
   | "denied"
   | "unknown"
-  /** 工具块 state = waiting_approval（数据源将来才给；推断）：卡在审批前，行尾蓝字"等你批准" */
+  /** Tool block state = waiting_approval (future data source; inferred): blocked on approval with blue "Awaiting approval" trailing text */
   | "waiting"
-  /** 工具块 state = queued：行尾灰字"排队中" */
+  /** Tool block state = queued: muted trailing "Queued" */
   | "queued"
 
 export interface PiTerminalCardProps {
-  /** 人话短语（--cw-text-2）。pane 里不给，只显示命令 */
+  /** Human-readable phrase (--cw-text-2). Omitted in pane view to show command only */
   phrase?: ReactNode
-  /** 命令原文（等宽灰字；单行水平滚动，悬停显示横向滑动条） */
+  /** Raw command (muted monospace; single-line horizontal scroll with thumb on hover) */
   command: string
   status: PiTerminalStatus
   exitCode?: number
-  /** 超时秒数（"超时（120 秒）"） */
+  /** Timeout in seconds (e.g. "Timed out (120s)") */
   timeoutSec?: number
-  /** 行尾灰字：运行中的已用时 / 结束后的耗时（pane 里显示；流内成功卡不显示） */
+  /** Trailing muted text: elapsed while running / total duration when done (shown in pane; hidden on succeeded stream cards) */
   elapsed?: string
   output?: string
   stderr?: string
-  /** 展开输出区 */
+  /** Expand output section */
   open?: boolean
-  /** 展开/收起回调（受控模式时同步给外层） */
+  /** Expand/collapse callback (syncs controlled state to parent) */
   onOpenChange?: (open: boolean) => void
-  /** 输出区最高（CSS px），超出滚动并贴底跟随 */
+  /** Max output height (CSS px); overflows with scrolling pinned to bottom */
   outputMaxHeight?: number
-  /** 输出只露最后 N 行（流内详细密度 10 行） */
+  /** Show only the last N output lines (10 in detailed in-stream density) */
   tailLines?: number
-  /** 手机：输出软换行（修 U-15）；命令头部始终单行不折行 */
+  /** Phone: soft-wrap output (fixes U-15); command header stays single-line */
   wrap?: boolean
   lineNumbers?: boolean
-  /** 输出被截断（上游截断或超过 200 行）：输出区顶部灰字 */
+  /** Output truncated (upstream or >200 lines): muted notice at top of output */
   truncated?: boolean
   className?: string
 }
@@ -121,11 +121,11 @@ function useCmdScrollThumb(scrollerRef: RefObject<HTMLSpanElement | null>, depsK
 }
 
 /**
- * 终端卡（PiTerminalCard；compose from kit: Spinner；参照 ch2/TerminalCard 的几何）。
- * 白底 1px 描边长条：终端图标 + 人话短语 + 灰色命令后缀（规则 6 medium）。
- * 运行 / 成功 / 失败 / 拒绝 / 超时整卡态 Cursor 没拍到（run-brief ⑦），按 §1.5 推断：
- * 运行中 = 行首半圆 spinner 代替图标；成功 = 无标记；失败 = 行尾红字"失败 · 退出 1"；拒绝 / 超时 / 取消 = 行尾灰字。
- * 展开：输出区等宽 12、--cw-code-chip-bg 底；stderr 行红字；贴底跟随（推断）。
+ * Terminal card (PiTerminalCard; composed from kit Spinner, geometry matching ch2/TerminalCard).
+ * White 1px bordered bar: terminal icon + human phrase + muted command suffix (rule 6 medium).
+ * Card states for running/succeeded/failed/denied/timeout are uncaptured in Cursor frames (run-brief ⑦), inferred per §1.5:
+ * running = half-arc spinner replaces icon; succeeded = no marker; failed = red trailing "Failed · exit 1"; denied/timeout/cancelled = muted trailing text.
+ * Expanded: monospace 12 output on --cw-code-chip-bg; stderr lines in red; pinned to bottom (inferred).
  */
 export function PiTerminalCard({
   phrase,
@@ -145,7 +145,7 @@ export function PiTerminalCard({
   truncated,
   className,
 }: PiTerminalCardProps) {
-  // open 是容器给的默认（运行中展开、跑完收起；失败的卡报错还要看时展开，见 liveExpandedOf），跟着它变。用户点过以后听用户的
+  // open is the container default (open while running, closed when done; stays open on failure when errors remain visible, see liveExpandedOf); user toggle wins afterward
   const [userOpen, setUserOpen] = useState<boolean | null>(null)
   const open = userOpen ?? !!openProp
   const scroller = useRef<HTMLDivElement>(null)
@@ -162,7 +162,7 @@ export function PiTerminalCard({
 
   useLayoutEffect(() => () => dragCleanup.current?.(), [])
 
-  // 贴底跟随：同步设置，截图时就在底部（舞台不允许依赖计时器）
+  // Stick to bottom synchronously so screenshots capture the bottom (stage must not rely on timers)
   useLayoutEffect(() => {
     const el = scroller.current
     if (open && el) el.scrollTop = el.scrollHeight
@@ -219,7 +219,7 @@ export function PiTerminalCard({
       data-pi-part="terminal-card"
       data-state={status}
       data-open={open ? "" : undefined}
-      // relative（CARD）：排在后面的卡压在前一行文字开关的 44 外扩区之上，卡头整条都点得到
+      // relative (CARD): keeps later cards above the preceding text toggle's 44px hit expansion so the entire card header stays clickable
       className={cn(CARD, CARD_GAP, className)}
     >
       <button
@@ -235,7 +235,7 @@ export function PiTerminalCard({
           if (openProp === undefined || onOpenChange === undefined) setUserOpen(!open)
           onOpenChange?.(next)
         }}
-        // 卡头始终保持紧凑单行高（26px），命令超出时单行水平滚动
+        // Keep card header a compact single line (26px); long commands scroll horizontally
         className={cn(
           CARD_TERMINAL_HEAD_H,
           "flex w-full min-w-0 items-center gap-1.5 px-2.5 text-left font-(family-name:--cw-font-sans) text-(length:--cw-text-md) leading-[18px] outline-none",
@@ -259,7 +259,7 @@ export function PiTerminalCard({
           <span
             className={cn(
               "font-(family-name:--cw-font-mono) text-(length:--cw-text-code)",
-              // 命令段是要读的细节：secondary（§4.6；R2-B-01，浅 --cw-text-3 只有 3.78:1）
+              // Command text requires contrast: secondary (§4.6; R2-B-01, light --cw-text-3 is only 3.78:1)
               phrase != null ? cn("ml-1.5", T_SECONDARY) : "text-[color:var(--cw-pi-stream-fg,var(--cw-text))]",
             )}
           >
@@ -313,7 +313,7 @@ export function PiTerminalCard({
                 l.err && T_ERROR,
               )}
             >
-              {/* 行号和 diff 行号同一个 token（N1：浅色 --cw-text-3 在 --cw-code-chip-bg 上只有 3.11） */}
+              {/* Line numbers share the diff line-number token (N1: light --cw-text-3 is only 3.11 on --cw-code-chip-bg) */}
               {lineNumbers && (
                 <span className="mr-3 min-w-6 shrink-0 text-right text-(--cw-diff-lineno) select-none">{lineOffset + i + 1}</span>
               )}

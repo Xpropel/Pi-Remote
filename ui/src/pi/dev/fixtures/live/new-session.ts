@@ -1,11 +1,11 @@
-/** c/new-session：在 MacBook Pro 上新建会话：还没打开房间，选择器预选 pi-remote，输入框为空（黑圆钮浅灰）。 */
+/** c/new-session: create a new session on MacBook Pro: no room open yet, picker preselects pi-remote, composer empty (muted round button). */
 import { BASE } from "../shared.ts"
 import { MOCK_NOW, type PiLiveFixture } from "../types.ts"
 
 const fixture: PiLiveFixture = {
   id: "new-session",
   now: MOCK_NOW,
-  note: "选中的目录（pi-remote）是 NewSessionContainer 的本地状态；发送时才 harness_start（决定 12）。",
+  note: "Selected folder (pi-remote) is local state inside NewSessionContainer; harness_start runs only on send (decision 12).",
   relay: {
     ...BASE,
     roomId: "",

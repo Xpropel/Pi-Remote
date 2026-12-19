@@ -5,14 +5,15 @@ import { MobileListHome } from "./MobileListHome"
 import { MobileSearchPage } from "./MobileSearchPage"
 import { MobileTopBar } from "./MobileTopBar"
 import type { PiMobileNavProps } from "./types.ts"
+import { t } from "../../i18n/index.ts"
 
 /**
- * P11 共享移动壳装配（宿主接入点，MobileNavShell）：
- * - 根元素同时挂 data-pi-sidebar / data-pi-mobile / data-pi-sidebar-style / data-pi-theme，--sb-* token 命中；
- * - list 模式：page=list → 列表式首页；page=session → 顶栏（返回列表）+ children 会话页；
- * - drawer 模式：page=session → 顶栏（侧栏钮）+ children 会话页 + 抽屉；左缘右滑唤出、选中自动关；
- * - 会话页顶栏的标题 / 设备 / 待处理计数 / 会话信息 / 会话菜单由宿主映射当前会话后传入；
- * - 搜索由 shell 托管（data.search.open，两种模式都换成全屏搜索页；入口：列表首页顶栏、抽屉头）；不直接碰 relay。
+ * P11 shared mobile shell assembly (host integration point, MobileNavShell):
+ * - Root carries data-pi-sidebar / data-pi-mobile / data-pi-sidebar-style / data-pi-theme so --sb-* tokens apply;
+ * - list mode: page=list -> list home; page=session -> top bar (back to list) + children chat page;
+ * - drawer mode: page=session -> top bar (drawer toggle) + children chat page + drawer; left-edge swipe opens, selection closes;
+ * - Chat top bar title / device / pending count / session info / session menu are passed in by host from active session;
+ * - Search is hosted by shell (data.search.open swaps to full-screen search in both modes; entry points: list top bar, drawer header); never touches relay directly.
  */
 export function MobileNavShell({
   mode,
@@ -104,8 +105,8 @@ export function MobileNavShell({
                   type="button"
                   className="pm-icon-btn"
                   data-cw-id="pi-phone-pane-trigger"
-                  aria-label="面板与工具"
-                  title="打开 Shell / 改动 / 文件"
+                  aria-label={t("Panels & tools")}
+                  title={t("Open Shell / Changes / Files")}
                   aria-haspopup="dialog"
                   onClick={onSessionPane}
                 >
@@ -113,7 +114,7 @@ export function MobileNavShell({
                 </button>
               ) : null}
               {onSessionMenu ? (
-                <button type="button" className="pm-icon-btn" aria-label="会话菜单" aria-haspopup="dialog" data-pi-session-more="" onClick={onSessionMenu}>
+                <button type="button" className="pm-icon-btn" aria-label={t("Session menu")} aria-haspopup="dialog" data-pi-session-more="" onClick={onSessionMenu}>
                   <IconMore size={20} />
                 </button>
               ) : null}
@@ -144,5 +145,5 @@ export function MobileNavShell({
   )
 }
 
-/** spec 7.1 建议名别名（会话页顶栏 + 现有会话页由宿主组合） */
+/** Suggested alias from spec 7.1 (chat top bar + existing chat page composed by host) */
 export const MobileSessionPage = MobileTopBar

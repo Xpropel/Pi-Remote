@@ -4,13 +4,13 @@ import { LEGACY_THEME_KEY, PI_PREFS_KEY, piThemePrefOf, resolvePiTheme, storedTh
 import { nativeSyncStatusBar } from "@/platform/android"
 
 /*
- * 运行中的主题（PLAN 6.4，a 线；R2/p6-lanes.md §2.6）。首帧由 ui/index.html 的同步脚本按同一条规则写好，React 起来以后这里接手：
- *   偏好 = usePiUiState 的 prefs.theme（设置页、显示选项改的就是它，立刻生效）；"system" 时跟 matchMedia("(prefers-color-scheme: dark)")；
- *   别的标签页改了主题（storage 事件）由 usePiUiState 接进 prefs.theme（只接主题、不写回存储），这里照常跟着变；
- *   结果写到 <html data-pi-theme> 和 style.colorScheme（PiRoot 也会写同一个值），
- *   两个 theme-color 只留和主题一致的那一份生效（跟随系统时照原来的 media；design §4.3"状态栏颜色跟主题走"）。
- * 旧主题键 pi-remote.theme 的迁移：usePiUiState 只读新键，新键里没有合法 theme、旧键是 light / dark 时，
- * 第一次渲染就按旧键的值画（和首帧一致，不闪），再经 act.setPref 写回新键。
+ * Runtime theme (PLAN 6.4, lane a; R2/p6-lanes.md §2.6). ui/index.html writes the first frame using the same rule; React takes over here:
+ *   preference = usePiUiState's prefs.theme (updated live by settings / display options); "system" follows matchMedia("(prefers-color-scheme: dark)");
+ *   cross-tab theme changes (storage event) flow into prefs.theme via usePiUiState (theme only, without writing back to storage);
+ *   result is applied to <html data-pi-theme> and style.colorScheme (PiRoot writes the same value),
+ *   and only the matching theme-color meta remains active ("system" keeps original media queries; design §4.3 "status bar color follows theme").
+ * Legacy pi-remote.theme migration: usePiUiState only reads the new key; if the new key lacks a valid theme and the legacy key is light / dark,
+ * render with the legacy value on the first pass (matching first frame without flash) and write back to the new key via act.setPref.
  */
 
 const DARK_QUERY = "(prefers-color-scheme: dark)"
@@ -26,7 +26,7 @@ function subscribeDark(onChange: () => void): () => void {
     mql.addEventListener("change", onChange)
     return () => mql.removeEventListener("change", onChange)
   }
-  // 旧 Safari（< 14）
+  // Legacy Safari (< 14)
   mql.addListener(onChange)
   return () => mql.removeListener(onChange)
 }
@@ -41,7 +41,7 @@ function readStorage(key: string): string | null {
   }
 }
 
-/** 主题落到文档上（首帧脚本做的是同一件事） */
+/** Apply theme to document (matches the inline first-frame script) */
 export function applyPiTheme(doc: Document, theme: "light" | "dark", pref: PiThemePref): void {
   const root = doc.documentElement
   root.setAttribute("data-pi-theme", theme)
@@ -52,7 +52,7 @@ export function applyPiTheme(doc: Document, theme: "light" | "dark", pref: PiThe
   }
 }
 
-/** 旧主题键要不要搬：新键里没有合法 theme、旧键是 light / dark 时返回旧键的值（规则同 piThemePrefOf） */
+/** Whether to migrate legacy theme key: returns its value when new key lacks a valid theme and legacy is light / dark (matches piThemePrefOf) */
 function legacyMigration(): PiThemePref | null {
   if (typeof window === "undefined") return null
   const stored = readStorage(PI_PREFS_KEY)
@@ -61,9 +61,9 @@ function legacyMigration(): PiThemePref | null {
   return pref === "system" ? null : pref
 }
 
-/** prefs.theme → 实际主题（"light" / "dark"），并接管 <html> 上的主题。act 引用要稳定（usePiUiState 的 act 就是） */
+/** prefs.theme -> resolved theme ("light" / "dark"), taking over <html> theme attributes. act ref must be stable (usePiUiState's act is). */
 export function usePiTheme(pref: PiThemePref, act?: Pick<PiUiActions, "setPref">): "light" | "dark" {
-  // 在 usePiUiState 把默认值写回存储之前读（第一次渲染）；写回新键以后（偏好不再是默认的 system）就不再用它
+  // Read before usePiUiState writes defaults back to storage (first render); drop once written to the new key (pref is no longer default "system")
   const [migrating, setMigrating] = useState(legacyMigration)
   if (migrating && pref !== "system") setMigrating(null)
   useEffect(() => {

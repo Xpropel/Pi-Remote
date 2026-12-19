@@ -6,15 +6,15 @@ import { focusRing, type Forced } from "./shared"
 
 export interface CheckboxProps extends ComponentProps<typeof CheckboxPrimitive.Root> {
   /**
-   * diff：14×14、圆角 4、浅灰底的「灰色圆角方框」（diffs view 的汇总行 / 文件行，#5 #12 #13，默认）；
-   * menu：12.5×12.5、圆角 3、白底（RepoPicker L2 的多选行，#18）。
-   * 勾选态两者相同：--cw-blue 实底 + 白勾。checked="indeterminate"：未勾的底 + 灰色短横线（推断）。
+   * diff: 14x14, radius 4, light gray rounded square (diffs view summary / file rows, #5 #12 #13, default);
+   * menu: 12.5x12.5, radius 3, white background (RepoPicker L2 multi-select rows, #18).
+   * Checked state is the same for both: --cw-blue fill + white check. checked="indeterminate": unchecked background + gray dash (inferred).
    */
   variant?: "diff" | "menu"
   forced?: Forced
 }
 
-/** Radix Checkbox。checked / defaultChecked / onCheckedChange 同 Radix。 */
+/** Radix Checkbox. checked / defaultChecked / onCheckedChange match Radix. */
 export function Checkbox({ variant = "diff", forced, className, ...rest }: CheckboxProps) {
   return (
     <CheckboxPrimitive.Root
@@ -33,7 +33,7 @@ export function Checkbox({ variant = "diff", forced, className, ...rest }: Check
       {...rest}
     >
       <CheckboxPrimitive.Indicator data-slot="checkbox-indicator" className="grid place-items-center">
-        {/* indeterminate（推断，帧里没有；kit-requests ch3 #12）：框保持未勾的灰底，中间画一条 --cw-text-2 短横线 */}
+        {/* indeterminate (inferred, absent in reference frames; kit-requests ch3 #12): keep unchecked gray fill with a centered --cw-text-2 dash */}
         <Check
           aria-hidden
           strokeWidth={3}

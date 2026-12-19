@@ -1,6 +1,6 @@
-// Pi 共享原语总出口（a 区拥有；props 清单见任务文件夹 pi/shared-ready.md）。
+// Barrel export for Pi shared primitives (owned by section a; props list in task folder pi/shared-ready.md).
 // import { PiRoot, PiDesktopShell, PiSidebar, piSessionGroups } from "@/components/pi/shared"
-// 画廊 mock 不在这里（P3.3 起放在开发画廊的 fixtures/gallery 目录，部件目录不 import 它）
+// Gallery mocks do not live here (since P3.3 they live in dev gallery fixtures/gallery; component dirs never import them)
 export * from "./types"
 export * from "./format"
 export * from "./adapters"

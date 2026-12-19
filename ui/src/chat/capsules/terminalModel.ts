@@ -1,29 +1,29 @@
 /**
- * 终端胶囊的派生层（纯函数，不依赖 React / DOM）。
+ * Derived layer for the terminal capsule (pure functions, no React / DOM).
  *
- * 数据纪律（对齐《终端胶囊功能规格》§三/§四）：
- *  - 只认 bash / powershell 两种工具，一次 toolCall 等于一张独立终端窗口；
- *  - id 就是 toolCallId，按 id 去重；状态单调，已结束条目不接受迟到的 running 类更新；
- *  - settled 后的兜底推定记 inferredEnd，迟到的权威 end 可以覆盖它（唯一例外）；
- *  - 超时/取消只读 end 帧的 termStatus 枚举，退出码/耗时只读 exitCode / wall_time_seconds，
- *    绝不从输出文本里解析；
- *  - ANSI 与 `\r` 只在展示派生层处理，不改转发载荷；显示只留最后 200 行；
- *    stderr 只认数据层明确分流的字段，合并文本不猜、不染。
+ * Data rules (aligned with Terminal Capsule Spec §3 / §4):
+ *  - Only recognize bash / powershell tools; each toolCall maps to one independent terminal window;
+ *  - id is toolCallId, deduplicated by id; status is monotonic, finished items ignore late running updates;
+ *  - Fallback estimation after settled is marked inferredEnd; a late authoritative end may override it (sole exception);
+ *  - Timeout/cancel only reads the end frame termStatus enum; exit code/duration only reads exitCode / wall_time_seconds,
+ *    never parsed from output text;
+ *  - ANSI and `\r` are handled only in the display derivation layer without altering forwarded payloads; keep only last 200 lines;
+ *    stderr only accepts explicitly separated data-layer fields; merged text is neither guessed nor colored.
  */
 
 export const TERMINAL_TAIL_LINES = 200
-/** 输出尾巴默认只露最后 10 行（顶部渐隐）；展开后才铺到 200 行。 */
+/** Output tail defaults to showing the last 10 lines (top fade); expands up to 200 lines. */
 export const TERMINAL_PREVIEW_LINES = 10
-/** 条目总数上限；running 永不滚出。 */
+/** Max total entries; running entries are never evicted. */
 export const TERMINAL_MAX_ITEMS = 20
-/** 工具中间输出的合并刷新间隔：250ms 一帧。 */
+/** Coalescing flush interval for intermediate tool output: one frame per 250ms. */
 export const TERMINAL_UPDATE_FLUSH_MS = 250
-/** 每张已结束窗口自己的停留：完成/取消 30s，失败/超时 60s。 */
+/** Retention per finished window: 30s for done/cancelled, 60s for failed/timed out. */
 export const TERMINAL_DONE_MS = 30_000
 export const TERMINAL_FAILED_DONE_MS = 60_000
-/** relay `tool_end_meta` 帧类型（订阅/补发全量 entries，live end 后单条）。 */
+/** Relay `tool_end_meta` frame type (full entries on subscribe/replay, single entry after live end). */
 export const TOOL_END_META_TYPE = "tool_end_meta"
-/** 暂存元数据的条数上限：与 relay 的 2000 条保留上限对齐，避免浏览器先丢历史。 */
+/** Cap on buffered metadata entries: aligned with relay 2000-entry retention so the browser does not drop history early. */
 export const TOOL_END_META_MAX = 2_000
 
 export type TerminalEntryState = "running" | "succeeded" | "failed" | "timed_out" | "aborted"
@@ -33,22 +33,22 @@ export type TerminalItem = {
   id: string
   toolName: string
   command: string
-  /** start 事件的 startedAt（relay 补丁 1）或这一帧的接收时刻；end-only 时为 null。 */
+  /** startedAt from start event (relay patch 1) or frame receipt time; null for end-only. */
   startedAt: number | null
   endedAt: number | null
-  /** end 的 wall_time_seconds（秒 → 毫秒）或 endedAt - startedAt；未知保持 null。 */
+  /** wall_time_seconds from end (s → ms) or endedAt - startedAt; null if unknown. */
   durationMs: number | null
   state: TerminalEntryState
   exitCode?: number
-  /** 归一化后的输出尾巴（ANSI 已剥离、`\r` 已按覆盖本行处理、最多 200 行）。 */
+  /** Normalized output tail (ANSI stripped, `\r` overwrites current line, max 200 lines). */
   output: string
-  /** 输出被截断：上游截断或超过 200 行。 */
+  /** Output was truncated: upstream truncation or over 200 lines. */
   outputTruncated: boolean
-  /** 数据层明确分流的 stderr（同样剥离 ANSI、最多 200 行）；合并文本不猜、不染。 */
+  /** Explicitly separated stderr from the data layer (ANSI stripped, max 200 lines); merged text is never guessed or colored. */
   stderr?: string
-  /** settled 兜底的推定结束；迟到 end 到达时以 end 为准覆盖。 */
+  /** Inferred end from settled fallback; overridden when a late end arrives. */
   inferredEnd: boolean
-  /** 由 tool_end_meta 先结束：随后到达的 live end 仍可补命令/结果/输出。 */
+  /** Ended early by tool_end_meta: a subsequent live end may still fill command/result/output. */
   metaEnded?: boolean
 }
 
@@ -62,46 +62,46 @@ export type TerminalEvent = {
   isError?: unknown
   startedAt?: unknown
   endedAt?: unknown
-  /** 帧发出时刻（relay 时钟）：首帧用它做一次时钟偏移校正。 */
+  /** Frame emit time (relay clock): used on the first frame for one-time clock offset correction. */
   at?: unknown
   exitCode?: unknown
   exit_code?: unknown
   termStatus?: unknown
   wall_time_seconds?: unknown
   wallTimeSeconds?: unknown
-  /** 元数据合成事件带的毫秒墙钟（已经是毫秒，不再乘 1000）。 */
+  /** Wall-clock ms carried by metadata-synthesized event (already ms, do not multiply by 1000). */
   durationMs?: unknown
-  /** 由 `tool_end_meta` 合成的权威结束帧：允许补齐/覆盖已结束条目的元数据。 */
+  /** Authoritative end frame synthesized from `tool_end_meta`: allowed to fill/override finished entry metadata. */
   meta?: unknown
   truncated?: unknown
 }
 
 /**
- * relay `tool_end_meta` 的单条元数据：
- * `{toolCallId, exitCode?, wallTimeSeconds?, termStatus?, endedAt?, isError?}`。
- * 这里绝不带命令/输出/工具名，历史条目只能由 transcript 工具块与它合并，不能凭空造。
+ * Single relay `tool_end_meta` metadata entry:
+ * `{toolCallId, exitCode?, wallTimeSeconds?, termStatus?, endedAt?, isError?}`.
+ * Never carries command/output/tool name; historical entries can only be merged with transcript tool blocks, never fabricated.
  */
 export type ToolEndMeta = {
   toolCallId: string
   exitCode?: number
-  /** relay 主字段（秒），兼容 `wall_time_seconds`。 */
+  /** Primary relay field (seconds), compatible with `wall_time_seconds`. */
   wallTimeSeconds?: number
   termStatus?: "timeout" | "aborted" | null
   endedAt?: number
   isError?: boolean
-  /** 契约未要求；帧里真有时才用，不猜。 */
+  /** Not required by contract; used only if present in the frame, never guessed. */
   startedAt?: number
 }
 
 export type TerminalCapsuleView =
   | {
       kind: "running"
-      /** 坞里所有可见窗口（running + 保留窗内的已结束窗口）。 */
+      /** All visible windows in the dock (running + finished windows within retention). */
       count: number
-      /** 保留窗内已失败的条目数：运行态只用来追加一个 ✕ 静默提示。 */
+      /** Failed entries within retention: while running, only used to append a quiet ✕ hint. */
       failed: number
       aborted: number
-      /** 房间离线：不假装还在跑，耗时停走、文字降 tertiary。 */
+      /** Room offline: do not pretend still running; freeze elapsed time and dim text to tertiary. */
       unknown: boolean
     }
   | {
@@ -127,7 +127,7 @@ function textOf(value: unknown): string {
   return parts.join("\n")
 }
 
-/** partialResult / result 的正文：字符串、content 数组或 { content } 对象。 */
+/** Body of partialResult / result: string, content array, or { content } object. */
 function resultTextOf(result: unknown): string {
   if (typeof result === "string") return result
   if (Array.isArray(result)) return textOf(result)
@@ -143,21 +143,21 @@ function textField(value: unknown): string {
   return typeof value === "string" ? value.trim() : ""
 }
 
-/** 首帧校正锚点：帧发出时刻 `at` 优先，其次事件自带的 startedAt。 */
+/** First-frame anchor: prefer frame emit time `at`, otherwise event startedAt. */
 export function terminalClockStamp(event: TerminalEvent): number | null {
   return finiteNumber(event.at) ?? finiteNumber(event.startedAt)
 }
 
 /**
- * 首帧时钟偏移：本地 now - relay 事件时刻。
- * 只应在每个房间的第一帧调用一次；返回值加到事件时间戳上即换成本地时钟。
+ * First-frame clock offset: local now - relay event time.
+ * Should be called only once per room on the first frame; adding the return value converts timestamps to local clock.
  */
 export function terminalClockOffset(event: TerminalEvent, now: number): number | null {
   const stamp = terminalClockStamp(event)
   return stamp === null ? null : now - stamp
 }
 
-/** 把 relay 时刻（startedAt / endedAt / at）平移成本地时钟；无变化时保持原引用。 */
+/** Shift relay timestamps (startedAt / endedAt / at) to local clock; preserve reference when unchanged. */
 export function shiftTerminalEvent(event: TerminalEvent, offset: number): TerminalEvent {
   if (!offset) return event
   const next = { ...event }
@@ -172,7 +172,7 @@ export function shiftTerminalEvent(event: TerminalEvent, offset: number): Termin
   return changed ? next : event
 }
 
-/** 同一条元数据里的 relay 时刻平移（endedAt / startedAt）。 */
+/** Shift relay timestamps within a single metadata entry (endedAt / startedAt). */
 export function shiftToolEndMeta(meta: ToolEndMeta, offset: number): ToolEndMeta {
   if (!offset) return meta
   const next = { ...meta }
@@ -181,7 +181,7 @@ export function shiftToolEndMeta(meta: ToolEndMeta, offset: number): ToolEndMeta
   return next
 }
 
-/** 胶囊只数父会话直接发起的 bash 类执行；Windows 的 powershell 等价。 */
+/** Capsule counts only bash-like executions started directly by the parent session; powershell is equivalent on Windows. */
 export function isTerminalToolName(value: unknown): boolean {
   const name = textField(value).toLowerCase()
   return name === "bash" || name === "powershell"
@@ -192,13 +192,13 @@ const ANSI_DCS = /\u001b[P^_][\s\S]*?\u001b\\/g
 const ANSI_CSI =
   /[\u001b\u009b][[\]()#;?]*(?:(?:(?:[a-zA-Z\d]*(?:;[-a-zA-Z\d/#&.:=?%@~_]+)*)?\u0007)|(?:(?:\d{1,4}(?:[;:]\d{0,4})*)?[\dA-PR-TZcf-nq-uy=><~]))/g
 
-/** 剥离 ANSI 转义（CSI / OSC / DCS）；只作用于胶囊展示文本。 */
+/** Strip ANSI escapes (CSI / OSC / DCS); applied only to capsule display text. */
 export function stripAnsi(text: string): string {
   if (!text) return ""
   return text.replace(ANSI_OSC, "").replace(ANSI_DCS, "").replace(ANSI_CSI, "")
 }
 
-/** `\r` 覆盖本行：同一物理行里只保留最后一截非空文本（进度条式输出）。 */
+/** `\r` line overwrite: keep only the last non-empty segment per physical line (progress-bar output). */
 export function applyCarriageReturns(text: string): string {
   if (!text || !text.includes("\r")) return text
   return text
@@ -220,7 +220,7 @@ export function normalizeTerminalOutput(text: string): string {
 
 export type TerminalTail = { text: string; lines: string[]; truncated: boolean }
 
-/** 显示侧尾巴：最多 200 行；返回保留的行与是否截断。 */
+/** Display tail: max 200 lines; returns retained lines and truncation flag. */
 export function tailTerminalOutput(text: string, limit = TERMINAL_TAIL_LINES): TerminalTail {
   const normalized = normalizeTerminalOutput(text)
   const all = normalized.split("\n")
@@ -230,7 +230,7 @@ export function tailTerminalOutput(text: string, limit = TERMINAL_TAIL_LINES): T
   return { text: lines.join("\n"), lines, truncated }
 }
 
-/** 工具参数里的命令：bash 是 command，兼容 cmd/script；只取非空字符串。 */
+/** Command from tool args: command for bash, also accepts cmd/script; non-empty string only. */
 function commandFromInput(input: unknown): string {
   if (!isRecord(input)) return ""
   for (const key of ["command", "cmd", "script"]) {
@@ -244,10 +244,10 @@ function argsCommandOf(event: TerminalEvent): string {
   return commandFromInput(event.args)
 }
 
-/** pi 的工具被停止时的结果样板（结果 isError）：bash 接在已有输出后面（"…\n\nCommand aborted"），其余工具整段是 "Operation aborted" */
+/** pi result template when a tool is aborted (result isError): bash appends to output ("...\n\nCommand aborted"), other tools return "Operation aborted". */
 const ABORTED_RESULT_SUFFIX = /(?:Command|Operation) aborted\s*$/
 
-/** 工具结果是停止打断的、不是命令自己失败：对话里的工具块只有结果原文，实时帧带的 termStatus 到不了那里 */
+/** Tool result was interrupted by stop, not a command failure: transcript tool blocks only carry raw result text, without live frame termStatus. */
 export function abortedToolResult(text: string | null | undefined): boolean {
   return !!text && ABORTED_RESULT_SUFFIX.test(text)
 }
@@ -272,7 +272,7 @@ function wallTimeMsOf(event: TerminalEvent): number | null {
   return Math.round(seconds * 1000)
 }
 
-/** end 状态映射（写死）：termStatus 优先，其次 isError / 非零退出码。 */
+/** Hardcoded end status mapping: prefer termStatus, then isError / non-zero exit code. */
 export function terminalStateForEnd(input: {
   isError?: boolean
   termStatus?: "timeout" | "aborted" | null
@@ -297,8 +297,8 @@ function outputState(text: string, upstreamTruncated: boolean): { output: string
 }
 
 /**
- * 工具结果里明确分流的 stderr：与 transcript 工具卡同一口径，只读
- * `details` / `structuredContent`；合并输出里不猜、不染。缺就返回空串。
+ * Explicitly separated stderr from tool result: same rule as transcript tool cards, only read
+ * `details` / `structuredContent`; never guess or color merged output. Return empty string if missing.
  */
 function stderrTextOf(result: unknown): string {
   if (!isRecord(result)) return ""
@@ -317,7 +317,7 @@ function stderrTextOf(result: unknown): string {
   return ""
 }
 
-/** 输出尾巴的可视窗口：默认只取最后 10 行，展开后原样返回（派生态已 ≤200 行）。 */
+/** Visible window of output tail: defaults to last 10 lines; returns full derived tail when expanded (already <= 200 lines). */
 export function terminalOutputWindow(
   lines: readonly string[],
   expanded: boolean,
@@ -327,7 +327,7 @@ export function terminalOutputWindow(
   return lines.slice(-limit)
 }
 
-/** 运行中按校正后的 startedAt 走字；已结束一律用 durationMs 冻结。 */
+/** While running, tick from adjusted startedAt; once finished, freeze at durationMs. */
 export function terminalElapsedMs(item: TerminalItem, now: number): number | null {
   if (item.state === "running") {
     if (item.startedAt === null) return null
@@ -336,18 +336,18 @@ export function terminalElapsedMs(item: TerminalItem, now: number): number | nul
   return item.durationMs
 }
 
-/** `tool_end_meta` 帧判定：只认契约里的类型，不按文案猜。 */
+/** Check for `tool_end_meta` frame: only match the contract type, never guess from text. */
 export function isToolEndMetaEvent(value: unknown): boolean {
   return isRecord(value) && textField(value.type) === TOOL_END_META_TYPE
 }
 
 /**
- * 解析 `{type:"tool_end_meta", entries:[...]}`。
- *  - 只认 `entries` 数组；坏条目/重复 id 跳过；
- *  - 主字段 exitCode / wallTimeSeconds / termStatus / endedAt / isError，
- *    兼容旧字段 exit_code / wall_time_seconds；
- *  - 一条结束证据都没有的条目跳过，不把“只有 id”当成成功。
- * 返回 null = 不是这个帧；[] = 是合法帧但没有可用条目。
+ * Parse `{type:"tool_end_meta", entries:[...]}`.
+ *  - Only accept `entries` array; skip malformed entries / duplicate ids;
+ *  - Primary fields: exitCode / wallTimeSeconds / termStatus / endedAt / isError,
+ *    compatible with legacy exit_code / wall_time_seconds;
+ *  - Skip entries with no end evidence at all; never treat "id only" as success.
+ * Returns null = not this frame; [] = valid frame with no usable entries.
  */
 export function parseToolEndMetaFrame(event: unknown): ToolEndMeta[] | null {
   if (!isRecord(event) || textField(event.type) !== TOOL_END_META_TYPE) return null
@@ -380,12 +380,12 @@ export function parseToolEndMetaFrame(event: unknown): ToolEndMeta[] | null {
   return result
 }
 
-/** 有足够的结束证据才允许改条目状态：缺 status 的元数据只暂存，不伪造成功。 */
+/** Require sufficient end evidence before updating entry status: metadata lacking status is only buffered, never faked as success. */
 export function toolEndMetaHasStatus(meta: ToolEndMeta): boolean {
   return meta.exitCode !== undefined || meta.termStatus != null || typeof meta.isError === "boolean"
 }
 
-/** 元数据 → 权威 end 帧；结果/命令故意不带，避免覆盖 live 输出。 */
+/** Metadata → authoritative end frame; intentionally omits result/command to avoid overwriting live output. */
 export function toolEndMetaEvent(meta: ToolEndMeta): TerminalEvent {
   const event: TerminalEvent = {
     type: "tool_execution_end",
@@ -405,8 +405,8 @@ export function toolEndMetaEvent(meta: ToolEndMeta): TerminalEvent {
 }
 
 /**
- * 把元数据合入现有条目。没有对应条目时不做任何事（没有 toolName/命令，
- * 不能凭空造终端条目）；start/end 后到时由调用方暂存并再次合并。
+ * Merge metadata into an existing entry. Do nothing if no entry exists (no toolName/command,
+ * cannot fabricate a terminal entry); caller buffers and retries when start/end arrives later.
  */
 export function applyToolEndMeta(
   items: TerminalItem[],
@@ -427,7 +427,7 @@ export type TerminalHistoryToolBlock = {
   command: string
   outputText: string
   stderr?: string
-  /** 工具块的 state / outcome / exitCode，原样带出（会话历史按它判结果；exitCode 只认数据层给的字段） */
+  /** Tool block state / outcome / exitCode passed through verbatim (history judges outcome from it; exitCode only reads data-layer field). */
   state?: string
   outcome?: string
   exitCode?: number
@@ -450,10 +450,10 @@ function toolBlockOf(raw: Record<string, unknown>, id: string, toolName: string)
   return block
 }
 
-/** 原始工具块 → 它在会话历史里的结束条目（工具块对象不变就复用，流式每一批不重算整段输出） */
+/** Raw tool block → finished entry in session history (reused while the tool block object is unchanged so streaming batches do not recompute output). */
 const sessionItemCache = new WeakMap<object, TerminalItem | null>()
 
-/** 从 transcript 条目里提取 bash/powershell 工具块（只读，不改正文）。 */
+/** Extract bash/powershell tool blocks from transcript entries (read-only, does not mutate text). */
 export function terminalToolBlocks(items: readonly unknown[]): TerminalHistoryToolBlock[] {
   return terminalToolBlockEntries(items).map((entry) => entry.block)
 }
@@ -475,7 +475,7 @@ function terminalToolBlockEntries(items: readonly unknown[]): { raw: Record<stri
   return result
 }
 
-/** 工具块的结果 → 终端条目状态（口径同 transcript 的工具卡）；还没出结果 / 被拒绝 / 在等审批或排队（没跑过）返回 null */
+/** Tool block result → terminal entry status (same rule as transcript tool cards); returns null if pending / denied / waiting for approval or queued (never ran). */
 function blockEndState(block: TerminalHistoryToolBlock): TerminalEntryState | null {
   if (block.state === "denied" || block.outcome === "denied") return null
   if (block.state === "output-error" && block.outcome === "timeout") return "timed_out"
@@ -511,13 +511,13 @@ function historyItemOf(block: TerminalHistoryToolBlock, state: TerminalEntryStat
 }
 
 /**
- * 终端视图的会话历史：对话里的命令卡（bash / powershell 工具块）按对话里的先后列出来 —— 页面重开后保留期外的命令也在，
- * 空态只留给真没跑过命令的会话。
- *  - 有实时条目的（这次打开页面后跑的、relay 元数据重建的）用实时条目：起止、耗时、退出码、实时输出都在它上面；
- *  - 只在对话里的：结果只读工具块（成功 / 失败 / 超时 / 已取消，退出码只认工具块的 exitCode 字段），没有起止时刻就不写耗时；
- *    被拒绝、在等审批 / 排队的没跑过，不列；还没出结果的只在回合在跑（busy）时按运行中列（页面重开后实时帧还没来），否则不列。
- *  - 实时条目里对话还没有卡的（工具块还没到）接在最后，按开始时间。
- * 不受 20 条上限和保留期影响：这是会话的命令记录，胶囊的「终端 N」才按保留期数。
+ * Session history for the terminal view: command cards in conversation (bash / powershell tool blocks) in conversation order -- commands past retention remain after reload,
+ * leaving the empty state only for sessions that truly ran no commands.
+ *  - Entries with a live record (run after opening this page, or rebuilt from relay metadata) use the live record for timestamps, duration, exit code, and live output;
+ *  - Transcript-only entries: result reads only the tool block (done / failed / timed out / cancelled; exit code only from exitCode field), no duration when timestamps are absent;
+ *    denied, awaiting approval, or queued commands never ran and are omitted; pending ones show as running only while the turn is busy (live frame has not arrived after reload).
+ *  - Live entries without a transcript card yet (tool block not arrived) are appended at the end, sorted by start time.
+ * Not subject to the 20-entry cap or retention window: this is the session command log; the capsule "Terminal N" still counts by retention.
  */
 export function terminalSessionItems(transcript: readonly unknown[], live: readonly TerminalItem[], busy = false): TerminalItem[] {
   const byId = new Map(live.map((item) => [item.id, item]))
@@ -542,10 +542,10 @@ export function terminalSessionItems(transcript: readonly unknown[], live: reado
 }
 
 /**
- * 历史重建：transcript 里已有工具块 + relay 元数据 → 终端条目。
- *  - 元数据未到 / 结束状态不足：不生成，不伪造；
- *  - 没有 endedAt 的条目不生成（无法进入保留窗，会永久滞留）；
- *  - 超过失败保留期（60s）的旧历史不生成；避免整会话的旧命令涌进胶囊。
+ * History rebuild: existing transcript tool blocks + relay metadata → terminal entries.
+ *  - Missing metadata / insufficient end status: do not generate or fabricate;
+ *  - Entries without endedAt are skipped (cannot enter retention window and would linger forever);
+ *  - Old history past failure retention (60s) is skipped to avoid flooding the capsule with old commands.
  */
 export function terminalHistoryItems(
   items: readonly unknown[],
@@ -564,7 +564,7 @@ export function terminalHistoryItems(
       termStatus: meta.termStatus ?? null,
       exitCode: meta.exitCode,
     })
-    // 每条历史也按自己的完成态保留：成功 30s、失败/超时 60s，过期的不涌进坞。
+    // Keep each history entry per its own terminal state: 30s done, 60s failed/timed out; do not flood the dock with expired entries.
     const retention = state === "failed" || state === "timed_out" ? TERMINAL_FAILED_DONE_MS : TERMINAL_DONE_MS
     if (now - meta.endedAt > Math.min(maxAgeMs, retention)) continue
     const wallMs = meta.wallTimeSeconds === undefined ? null : Math.round(meta.wallTimeSeconds * 1000)
@@ -590,7 +590,7 @@ export function terminalHistoryItems(
   return result
 }
 
-/** 历史条目并回现有列表：按 id 幂等、按时间排序、仍走 20 条上限（running 不滚出）。 */
+/** Merge history entries back into the list: idempotent by id, sorted by time, still subject to the 20-entry cap (running never evicted). */
 export function mergeTerminalHistoryItems(
   current: TerminalItem[],
   history: readonly TerminalItem[],
@@ -613,9 +613,9 @@ export function mergeTerminalHistoryItems(
 }
 
 /**
- * 面板打开期间的数据级保留：新终端开始会触发派生层清理过期完成批次，
- * 但用户正看着旧条目，不能当面抽走。这里把打开时的已结束快照补回缺失的
- * id；running 不补（它必须跟实时状态走），当前数据永远优先。
+ * Data-level retention while the panel is open: starting a new terminal triggers cleanup of expired finished batches,
+ * but the user is reading older entries so they must not vanish in place. Restore missing finished ids from
+ * the open-time snapshot; never restore running entries (they must track live state); current data always wins.
  */
 export function holdTerminalItems(current: readonly TerminalItem[], snapshot: readonly TerminalItem[]): readonly TerminalItem[] {
   if (!snapshot.length) return current
@@ -628,7 +628,7 @@ function pruneItems(items: TerminalItem[]): TerminalItem[] {
   if (items.length <= TERMINAL_MAX_ITEMS) return items
   let remove = items.length - TERMINAL_MAX_ITEMS
   const drop = new Set<string>()
-  // 最旧的已结束条目先滚出；running 永不滚出。
+  // Evict oldest finished entries first; running entries are never evicted.
   for (const item of items) {
     if (remove <= 0) break
     if (item.state === "running") continue
@@ -645,10 +645,10 @@ function replaceAt(items: TerminalItem[], index: number, next: TerminalItem): Te
 }
 
 /**
- * 已结束条目的幂等补全：
- *  - 普通迟到的 end：只补空字段，不改状态；
- *  - `tool_end_meta` 合成的权威帧：可覆盖 exitCode / durationMs / endedAt / 状态，
- *    重复应用同一份元数据必须返回原引用。
+ * Idempotent enrichment for finished entries:
+ *  - Normal late end: only fill empty fields, do not change status;
+ *  - Authoritative frame synthesized from `tool_end_meta`: may override exitCode / durationMs / endedAt / status,
+ *    reapplying identical metadata must return the original reference.
  */
 function enrichEndedTerminalItem(
   items: TerminalItem[],
@@ -682,7 +682,7 @@ function enrichEndedTerminalItem(
     })
     if (state !== existing.state) patch.state = state
   }
-  // 元数据先结束、live end 后到：live 结果仍是权威输出（覆盖中间 partialResult）。
+  // Metadata ended first, live end arrived later: live result remains authoritative output (overrides intermediate partialResult).
   const resultText = resultTextOf(event.result)
   if (resultText && (existing.metaEnded === true || !existing.output)) {
     const nextOutput = outputState(resultText, truncatedFlagOf(event.result))
@@ -694,7 +694,7 @@ function enrichEndedTerminalItem(
     if (stderr) patch.stderr = stderr
   }
   if (!authoritative) {
-    // 真正的 live end 到了：之后重复的 end 不应再动输出。
+    // Real live end has arrived: subsequent duplicate ends must not touch output.
     if (existing.metaEnded === true) patch.metaEnded = false
     const command = argsCommandOf(event)
     if (command && !existing.command) patch.command = command
@@ -708,14 +708,14 @@ function enrichEndedTerminalItem(
 }
 
 /**
- * 单窗口保留期：成功/取消 30s，失败/超时 60s。
- * 保留按每张窗口自己的结束时刻计算，不是整批共享一个倒计时。
+ * Per-window retention: 30s for done/cancelled, 60s for failed/timed out.
+ * Retention is calculated from each window own end time, not a shared batch countdown.
  */
 export function terminalRetentionMs(item: Pick<TerminalItem, "state">): number {
   return item.state === "failed" || item.state === "timed_out" ? TERMINAL_FAILED_DONE_MS : TERMINAL_DONE_MS
 }
 
-/** 单窗口到期时刻；running / 没有结束锚点的窗口返回 null（不按猜测倒计时）。 */
+/** Expiry timestamp for a window; running / unanchored windows return null (no guessed countdown). */
 export function terminalWindowExpiresAt(item: TerminalItem): number | null {
   if (item.state === "running" || item.endedAt === null) return null
   return item.endedAt + terminalRetentionMs(item)
@@ -729,8 +729,8 @@ function terminalWindowVisible(item: TerminalItem, now: number, holdExpired: boo
 }
 
 /**
- * 新终端开始时清掉已经过期的旧结束窗口：过期窗口不能因为“又来了一个
- * running”而复活；running 与仍在保留窗内的窗口原样保留。逐条判断，不整批清空。
+ * Drop already-expired finished windows when a new terminal starts: expired windows must not revive just because
+ * another running entry arrived; keep running and still-retained windows verbatim. Decide per entry, never clear in bulk.
  */
 export function pruneExpiredTerminalItems(items: readonly TerminalItem[], now: number): TerminalItem[] {
   const list = items as TerminalItem[]
@@ -740,8 +740,8 @@ export function pruneExpiredTerminalItems(items: readonly TerminalItem[], now: n
 }
 
 /**
- * 单帧归约。start / end / settle 由 useRelay 立即应用；update 走 250ms 合并后批量调用。
- * 非法帧、非终端工具、缺 id 的帧原样返回，保持现有列表。
+ * Single-frame reducer. start / end / settle are applied immediately by useRelay; update is batched after 250ms coalescing.
+ * Invalid frames, non-terminal tools, and frames missing id return the existing list unchanged.
  */
 export function reduceTerminalEvent(items: TerminalItem[], event: TerminalEvent, now: number): TerminalItem[] {
   if (!event || typeof event !== "object") return items
@@ -756,7 +756,7 @@ export function reduceTerminalEvent(items: TerminalItem[], event: TerminalEvent,
   if (type === "tool_execution_start") {
     if (toolName && !isTerminalToolName(toolName)) return items
     if (existing) {
-      // 去重 + 状态单调：已结束条目忽略迟到的 start；running 只补信息，不重置锚点。
+      // Deduplicate + monotonic status: finished entries ignore late start; running only fills info without resetting anchor.
       if (existing.state !== "running") return items
       const nextStartedAt =
         typeof finiteNumber(event.startedAt) === "number"
@@ -813,7 +813,7 @@ export function reduceTerminalEvent(items: TerminalItem[], event: TerminalEvent,
         },
       ])
     }
-    // 已结束（含推定结束）条目不接受迟到的 update。
+    // Finished (including inferred-end) entries ignore late update frames.
     if (existing.state !== "running") return items
     if (!Object.prototype.hasOwnProperty.call(event, "partialResult")) return items
     const next = outputState(resultTextOf(event.partialResult), truncatedFlagOf(event.partialResult))
@@ -868,7 +868,7 @@ export function reduceTerminalEvent(items: TerminalItem[], event: TerminalEvent,
   return pruneItems([...pruneExpiredTerminalItems(items, now), next])
 }
 
-/** 一次合并多帧：update 批量落地时保持顺序，后者覆盖前者的累积快照。 */
+/** Reduce multiple frames at once: keep order when update batches flush so later snapshots overwrite earlier ones. */
 export function reduceTerminalEvents(items: TerminalItem[], events: readonly TerminalEvent[], now: number): TerminalItem[] {
   let next = items
   for (const event of events) next = reduceTerminalEvent(next, event, now)
@@ -876,8 +876,8 @@ export function reduceTerminalEvents(items: TerminalItem[], events: readonly Ter
 }
 
 /**
- * 回合 settled 兜底：仍 running 的条目推定结束（已取消）。
- * 迟到的权威 end 会在 reduceTerminalEvent 里覆盖它；不编造退出码。
+ * Turn settled fallback: entries still running are inferred as ended (cancelled).
+ * A late authoritative end overrides it in reduceTerminalEvent; never fabricate an exit code.
  */
 export function settleTerminalItems(items: TerminalItem[], now: number): TerminalItem[] {
   if (!items.some((item) => item.state === "running")) return items
@@ -893,7 +893,7 @@ export function settleTerminalItems(items: TerminalItem[], now: number): Termina
   })
 }
 
-/** 断线时 running 呈现为 unknown（空心点、耗时停走），数据本身仍是 running。 */
+/** When offline, running renders as unknown (hollow dot, elapsed frozen), while underlying data remains running. */
 export function terminalDisplayState(item: TerminalItem, offline: boolean): TerminalDisplayState {
   return offline && item.state === "running" ? "unknown" : item.state
 }
@@ -903,10 +903,10 @@ function isFailure(item: TerminalItem): boolean {
 }
 
 /**
- * 可见窗口：每条已结束窗口按自己的完成态保留 30s / 失败 60s，running 永不消失。
+ * Visible windows: each finished window retains 30s on success / 60s on failure from its own end time; running never disappears.
  *
- * holdExpired：终端坞打开期间为 true —— 到期也不当面抽走窗口；坞关闭后的
- * 下一次状态变更再由调用方摘掉这个标记。状态转换本身（running→done）不延迟。
+ * holdExpired: true while the terminal dock is open -- do not pull windows out while the user is looking; cleared on the next
+ * state change after closing. Status transitions themselves (running → done) are not delayed.
  */
 export function visibleTerminalItems(items: readonly TerminalItem[], now: number, holdExpired = false): TerminalItem[] {
   const list = items as TerminalItem[]
@@ -915,7 +915,7 @@ export function visibleTerminalItems(items: readonly TerminalItem[], now: number
   return kept.length === list.length ? list : kept
 }
 
-/** 胶囊行摘要：running 数或完成态汇总；没有可显示内容返回 null（不显示 0 terminals）。 */
+/** Capsule summary: running count or terminal-state summary; null when nothing to show (never show "0 terminals"). */
 export function terminalCapsuleView(
   items: readonly TerminalItem[],
   now: number,
@@ -929,7 +929,7 @@ export function terminalCapsuleView(
   const failed = ended.filter(isFailure).length
   const aborted = ended.filter((item) => item.state === "aborted").length
   if (running.length) {
-    // 坞里 running 与保留窗内的已结束窗口都算“几 terminal”；胶囊只做汇总，不藏窗口。
+    // Both running and retained finished windows in the dock count as "N terminals"; capsule summarizes without hiding windows.
     return { kind: "running", count: visible.length, failed, aborted, unknown: offline }
   }
   if (!ended.length) return null
@@ -948,7 +948,7 @@ export function terminalCapsuleView(
   }
 }
 
-/** 面板条目顺序：按开始时间正序，结束不换位；缺 startedAt 的条目落在后面。 */
+/** Panel entry order: ascending by start time (never reorder on finish); entries without startedAt trail at the end. */
 export function sortTerminalItems(items: readonly TerminalItem[]): TerminalItem[] {
   return items
     .map((item, index) => ({ item, index }))

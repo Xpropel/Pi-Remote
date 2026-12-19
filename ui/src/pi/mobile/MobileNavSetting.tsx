@@ -7,7 +7,7 @@ const OPTIONS: readonly { value: PiMobileNavMode; title: string; desc: string }[
   { value: "list", title: PI_MOBILE_NAV_COPY.listName, desc: PI_MOBILE_NAV_COPY.listDesc },
 ]
 
-/** P11-MOB-10 设置项「移动端交互 UI」：两卡 84/gap10，默认 list；文案逐字取 PI_MOBILE_NAV_COPY。 */
+/** P11-MOB-10 "Mobile navigation UI" setting: two 84px cards with 10px gap, default list; copy comes verbatim from PI_MOBILE_NAV_COPY. */
 export function MobileNavSetting({ value, onChange, disabled = false }: PiMobileNavSettingProps) {
   const refs = useRef<(HTMLButtonElement | null)[]>([])
   const move = (delta: number) => {
@@ -82,5 +82,5 @@ export function MobileNavSetting({ value, onChange, disabled = false }: PiMobile
   )
 }
 
-/** spec 7.1 建议名别名 */
+/** Alias recommended by spec 7.1. */
 export const MobileSettingsPicker = MobileNavSetting

@@ -3,6 +3,7 @@ import { commandErrorText } from "@/pi/containers/cShared"
 import { useSettings } from "../SettingsContext.tsx"
 import { parsePreventSleepData, preventSleepViewOf, type PreventSleepState } from "./deviceBehavior.ts"
 import { settingsFallbackDeviceIdOf, settingsRunCommand, type SettingsRelayLike } from "./settingsWrite.ts"
+import { t, tpl } from "../../../i18n/index.ts"
 
 export interface PreventSleepQueryLike {
   phase: "idle" | "loading" | "ready" | "error"
@@ -57,9 +58,9 @@ export function usePreventSleepToggle(
       }
       setOptimistic({ key: deviceKey, state: nextState, baseData: queryDataRef.current })
       query.reload()
-      act.notify(nextEnabled ? "已开启被控设备防休眠" : "已关闭被控设备防休眠")
+      act.notify(nextEnabled ? t("Sleep prevention enabled on the controlled device") : t("Sleep prevention disabled on the controlled device"))
     } catch (error) {
-      act.notify(`防休眠设置失败：${commandErrorText(error)}`, "bad")
+      act.notify(tpl`Failed to update sleep-prevention settings: ${commandErrorText(error)}`, "bad")
     } finally {
       setSaving(false)
     }

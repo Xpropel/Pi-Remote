@@ -1,10 +1,11 @@
-/** 远程自管待发缓冲（P1 §6）的纯逻辑：事件解析、标签与摘要。
+/** Pure logic for remote-managed pending queue (P1 §6): event parsing, labels, and summaries.
  *
- *  - 只是 relay/扩展快照的镜像：不在这里合成任务、不改编辑内容；
- *  - `remote_queue_state` 是整份替换，`items: []` 合法表示清空；坏帧保留上一帧；
- *  - 编辑/取消只对 pending 开放；injected/failed 是终态。
+ *  - Pure mirror of relay/extension snapshots: never synthesizes tasks or mutates edit drafts;
+ *  - `remote_queue_state` replaces wholesale (`items: []` clears); invalid frames keep the previous frame;
+ *  - Edit/cancel apply only to `pending`; `injected`/`failed` are terminal.
  */
 
+import { t, tpl } from "../i18n/index.ts"
 export type RemoteQueueSegment = "steer" | "follow_up"
 export type RemoteQueueStatus = "pending" | "injected" | "failed"
 
@@ -15,13 +16,13 @@ export type RemoteQueueItem = {
   segment: RemoteQueueSegment
   source: string
   text: string
-  /** 扩展投影把正文截到 4000 字时必带此标记（R3-3 第 1 项）：text 只是截断版，
-   *  编辑前必须按 id 拉全文；拉不到就只读明示，不许拿截断版当编辑初值保存。 */
+  /** Required when extension projection truncates text to 4000 chars (R3-3 item 1):
+   *  must fetch full text by id before editing; if unavailable, stay read-only and never save truncated text. */
   truncated?: boolean
-  /** truncated 时的全文长度（字数），供呈现层告知用户全文规模。 */
+  /** Full text length (chars) when `truncated` is true, shown so users know the full size. */
   textLen?: number
-  /** 全文版本指纹（扩展对全文计算，投影截断与否同值）：编辑保存的乐观并发基线
-   *  （queue_edit 的 baseHash）与全文缓存的失效判定都吃它；老扩展不带时为 undefined。 */
+  /** Full-text version hash (computed over full text regardless of truncation): optimistic-concurrency baseline
+   *  (`baseHash` in `queue_edit`) and cache invalidation key; undefined on older extensions. */
   textHash?: string
   images: RemoteQueueImage[]
   status: RemoteQueueStatus
@@ -86,7 +87,7 @@ function parseItem(raw: unknown): RemoteQueueItem | null {
     at: finiteNumber(raw.at) ?? 0,
   }
   if (typeof raw.truncated === "boolean") {
-    // 显式 false 也要透传：全文回包靠它区分"已确认全文"与"老帧没带标记"。
+    // Pass through explicit false too: full-text responses distinguish "confirmed complete" from older frames lacking the flag.
     item.truncated = raw.truncated
     const len = finiteNumber(raw.textLen)
     if (len != null && len >= 0) item.textLen = Math.floor(len)
@@ -102,16 +103,16 @@ function parseItem(raw: unknown): RemoteQueueItem | null {
   return item
 }
 
-/** 解析单条投影（queue_get 单条/full 回包）：形状不合法返回 null，口径与快照内单条一致。 */
+/** Parse a single projected item (`queue_get` single/full response): returns null on invalid shape, matching snapshot rules. */
 export function parseRemoteQueueItem(raw: unknown): RemoteQueueItem | null {
   return parseItem(raw)
 }
 
 /**
- * 解析 remote_queue_state。
- * - `items` 不是数组：返回 null（忽略坏帧，保留上一帧）；
- * - 单条缺 id/segment/status 或枚举非法：跳过该条，不补默认值；
- * - 空数组是合法的清空。
+ * Parse `remote_queue_state`.
+ * - `items` not an array: return null (ignore bad frame, keep previous frame);
+ * - item missing id/segment/status or invalid enum: skip item without filling defaults;
+ * - empty array validly clears the queue.
  */
 export function parseRemoteQueueState(event: unknown): RemoteQueueState | null {
   if (!isRecord(event) || !Array.isArray(event.items)) return null
@@ -132,45 +133,43 @@ export function remoteQueuePendingCount(items: readonly RemoteQueueItem[]): numb
 }
 
 export function remoteQueueSegmentLabel(segment: RemoteQueueSegment): string {
-  return segment === "steer" ? "当前回合后" : "等结束后"
+  return segment === "steer" ? t("After current turn") : t("After it ends")
 }
 
 export function remoteQueueStatusLabel(status: RemoteQueueStatus): string {
-  if (status === "pending") return "待发"
-  if (status === "injected") return "已注入"
-  return "失败"
+  if (status === "pending") return t("Pending")
+  if (status === "injected") return t("Injected")
+  return t("Failed")
 }
 
 export function remoteQueueSourceLabel(source: string): string {
-  if (source === "web") return "网页"
-  return source || "未知"
+  if (source === "web") return t("Web")
+  return source || t("Unknown")
 }
 
 export function remoteQueueImagesLabel(images: readonly RemoteQueueImage[]): string {
-  return images.length ? `${images.length} 张图` : ""
+  return images.length ? tpl`${images.length} images` : ""
 }
 
-/** 列表里的单行摘要：压掉换行、截到 max（不改变真正要编辑的全文）。 */
+/** Single-line summary for list rows: collapses newlines and truncates to `max` (never mutates editable full text). */
 export function remoteQueueTextSummary(text: string, max = 96): string {
   const oneLine = String(text || "").replace(/\s+/g, " ").trim()
   if (oneLine.length <= max) return oneLine
   return oneLine.slice(0, max) + "…"
 }
 
-/** 是否还能编辑/取消：只有 pending 可以；终态由界面显示锁定原因。 */
+/** Whether an item can still be edited/cancelled: `pending` only; terminal items show lock reason in UI. */
 export function canMutateRemoteQueueItem(item: RemoteQueueItem): boolean {
   return item.status === "pending"
 }
 
-/** 全文缓存的基线（C-2）：hash = 缓存里那份全文的指纹；frameHash = 写入缓存那一刻
- *  状态帧里该条目的指纹（自己保存后、新帧还没到时帧会暂时停在这里）。 */
+/** Baseline for full-text cache (C-2): `hash` = cached full text fingerprint; `frameHash` = frame fingerprint
+ *  when cached (the frame may temporarily still hold this after local save before the new frame arrives). */
 export type QueueFullTextBase = { hash: string; frameHash: string }
 
-/** 全文缓存是否已过期（C-2）：条目已不在清单 → 过期；帧指纹既不等于缓存内容指纹
- *  （帧还没跟上我方保存）、也不等于写入时的帧指纹（帧还停在我方保存前），而是变成
- *  第三个值 → 他端改过，缓存过期，必须丢弃重拉，绝不拿旧全文当下一次编辑的初值。
- *  任一侧没指纹（老扩展）→ 不判过期，无从比对时不假装能判。判错方向只有"多丢一次
- *  缓存、重拉一回"，不会把过期全文当新鲜用。 */
+/** Whether full-text cache is stale (C-2): missing item -> stale; frame hash matching neither cached `hash`
+ *  (frame catching up to our save) nor `frameHash` (frame predating our save) means a third value -> modified elsewhere, discard and refetch.
+ *  Missing hash on either side (old extension) -> cannot compare, treat as not stale. Errors err on refetching once rather than editing stale text. */
 export function queueFullTextCacheStale(item: RemoteQueueItem | undefined, base: QueueFullTextBase | undefined): boolean {
   if (!item) return true
   if (!base || !base.hash || !item.textHash) return false
