@@ -132,6 +132,8 @@ export interface PiSidebarSession {
   /** Full repo name (e.g. your-org/Pi-Remote); empty if unknown */
   repo?: string
   deviceName?: string
+  /** Unread completed reply indicator (model finished replying while user hasn't viewed this session yet) */
+  unread?: boolean
   /** Currently selected session (hollow circle / neutral row bg) */
   selected: boolean
   pinned: boolean

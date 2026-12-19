@@ -36,12 +36,19 @@ export interface PiDesktopShellProps {
    * Omitted = desktop tier (sidebar and pane occupy layout flow).
    */
   tablet?: boolean
+  /** Landscape compact-tablet mode (e.g. iPad 1024-1319px): collapse sidebar to rail + overlay drawer while keeping right pane in-flow side-by-side. */
+  sidebarOverlayOnly?: boolean
   /** Tablet floating sidebar is open: covers main content with a transparent click-to-dismiss scrim. */
   sidebarOverlay?: boolean
   /** Called when clicking outside the tablet floating sidebar. */
   onSidebarOverlayClose?: () => void
   /** Tablet: called on pointer press outside the floating pane (body / narrow rail); excludes buttons, links, and notice cards. */
   onPaneDismiss?: () => void
+  /** Physical vertical dual-screen hinge (Surface Duo / Duo 2): left = rail + conversation, middle = blank hinge, right = files/changes/terminal pane. */
+  dualPane?: boolean
+  dualSidebar?: ReactNode
+  dualSidebarOverlay?: boolean
+  onDualSidebarOverlayClose?: () => void
   className?: string
 }
 
@@ -64,14 +71,20 @@ export function PiDesktopShell({
   paneWidth,
   overlay,
   tablet = false,
+  sidebarOverlayOnly = false,
   sidebarOverlay = false,
   onSidebarOverlayClose,
   onPaneDismiss,
+  dualPane = false,
+  dualSidebar,
+  dualSidebarOverlay = false,
+  onDualSidebarOverlayClose,
   className,
 }: PiDesktopShellProps) {
   const paneOpen = pane != null
+  const sidebarAsDrawer = tablet || sidebarOverlayOnly
   const paneInFlow = paneOpen && !tablet
-  const drawerOpen = tablet && sidebarOverlay
+  const drawerOpen = sidebarAsDrawer && sidebarOverlay
   const paneFloatW = `min(${paneWidth != null ? `${paneWidth}px` : "var(--cw-pi-pane-w)"}, var(--cw-pi-pane-float-max-w))`
   const rootRef = useRef<HTMLDivElement>(null)
   const dismissPane = useRef(onPaneDismiss)
@@ -113,6 +126,81 @@ export function PiDesktopShell({
     "--cw-pi-chat-w": paneInFlow ? "100%" : "var(--cw-pi-chat-max-w)",
     "--cw-pi-chat-gutter": paneInFlow ? "24px" : "40px",
   } as CSSProperties
+  if (dualPane) {
+    const leftOverlayOpen = dualSidebar != null ? dualSidebarOverlay : sidebarOverlay
+    const closeLeftOverlay = dualSidebar != null ? onDualSidebarOverlayClose : onSidebarOverlayClose
+    return (
+      <div
+        ref={rootRef}
+        data-pi-shell="desktop"
+        data-pi-dual-pane=""
+        data-pane-open={paneOpen ? "" : undefined}
+        className={cn("pi-dual-pane-shell absolute inset-0 grid overflow-hidden bg-(--cw-bg)", className)}
+        style={{
+          "--cw-pi-chat-w": "100%",
+          "--cw-pi-chat-gutter": "16px",
+          gridTemplateColumns: "var(--pi-fold-x, calc(50% - var(--pi-fold-w, 0px) / 2)) var(--pi-fold-w, 0px) minmax(0, 1fr)",
+          gridTemplateRows: "minmax(0, 1fr)",
+        } as CSSProperties}
+      >
+        <div
+          data-pi-dual-left=""
+          className="pi-dual-pane-left relative col-start-1 flex h-full min-w-0 overflow-hidden bg-(--cw-bg)"
+        >
+          <div data-pi-sidebar-slot="" className="relative h-full w-(--cw-pi-tablet-rail-w) shrink-0">
+            <div
+              data-pi-sidebar-float=""
+              data-open={leftOverlayOpen ? "" : undefined}
+              className={cn("absolute inset-y-0 left-0 z-(--cw-pi-z-sheet) flex", leftOverlayOpen && "shadow-(--cw-shadow-popover)")}
+            >
+              {dualSidebar ?? sidebar}
+            </div>
+          </div>
+          <main data-pi-main="" className="relative flex h-full min-w-0 flex-1 flex-col bg-(--cw-bg)">
+            {topBar}
+            {statusLine}
+            <div data-pi-main-body="" className="relative flex min-h-0 flex-1 flex-col">
+              <div data-pi-main-content="" className="relative min-h-0 flex-1">
+                {children}
+              </div>
+              {dock != null && (
+                <div data-pi-dock="" className="relative shrink-0 px-(--cw-pi-chat-gutter) pb-4">
+                  <div className="mx-auto w-full max-w-(--cw-pi-chat-w)">{dock}</div>
+                </div>
+              )}
+              {notice != null && (
+                <div
+                  data-pi-notice-slot=""
+                  className="pointer-events-none absolute inset-x-0 bottom-20 z-(--cw-pi-z-raised) flex justify-center px-(--cw-pi-chat-gutter)"
+                >
+                  <div className="pointer-events-auto max-w-full">{notice}</div>
+                </div>
+              )}
+            </div>
+          </main>
+          {leftOverlayOpen && (
+            <div data-pi-sidebar-scrim="" aria-hidden className="absolute inset-0 z-(--cw-pi-z-popover)" onClick={closeLeftOverlay} />
+          )}
+        </div>
+        <div
+          data-pi-dual-hinge=""
+          aria-hidden="true"
+          className="pi-dual-pane-hinge pointer-events-none col-start-2 h-full w-full bg-(--cw-bg)"
+        />
+        <aside
+          data-pi-pane=""
+          className="pi-dual-pane-right col-start-3 flex h-full min-w-0 flex-col bg-(--cw-surface-pane)"
+        >
+          {pane}
+        </aside>
+        {overlay != null && (
+          <div data-pi-overlay="" className="absolute inset-0 z-(--cw-pi-z-modal) empty:hidden">
+            {overlay}
+          </div>
+        )}
+      </div>
+    )
+  }
   return (
     <div
       ref={rootRef}
@@ -122,7 +210,7 @@ export function PiDesktopShell({
       className={cn("absolute inset-0 flex overflow-hidden bg-(--cw-bg)", className)}
       style={vars}
     >
-      {tablet ? (
+      {sidebarAsDrawer ? (
         <div data-pi-sidebar-slot="" className="relative h-full w-(--cw-pi-tablet-rail-w) shrink-0">
           <div
             data-pi-sidebar-float=""

@@ -6,6 +6,7 @@ import { attachDiagState, caseInsensitivePaths, currentPiVersion, deleteLikePi, 
 import { BASH_COMMAND_MAX_CHARS, BASH_CONTEXT_MAX_CHARS, BASH_RESULT_MAX_CHARS, addressEntryImages, addressMessageImages, availableThinkingLevels, entryAddressableBlocks, extractMessages, mirrorMessages, redactDeep, shrinkDeep, shrinkEntryDeep, toModel } from "./event-projection";
 import { manifestProjectDirs, sessionIdFromFile } from "./session-files";
 import { deleteMcpServerConfig, deleteModelProviderConfig, deleteProviderModelConfig, fetchProviderModelsConfig, mcpReadConfigList, modelsReadConfig, settingsFilePath, settingsPatchFromArgs, settingsReadFile, settingsWritePatch, toggleMcpServerConfig, upsertMcpServerConfig, upsertModelProviderConfig, upsertProviderModelConfig, upsertProviderModelsConfig } from "./config-bridge";
+import { bridgeApplyIdleTimeout, effectivePiRemoteSettings, isIdleKillManaged } from "./bridge-sync";
 
 /* ---------- Remote commands: read-only run immediately, others serialize; timeout follows relay timeoutMs ---------- */
 export function bridgeRunCommand(bridge: any, msg: any) {
@@ -838,36 +839,50 @@ export function bridgeCmdDeleteSession(bridge: any, args: any) {
 }
 
 export function bridgeCmdGetSettings(bridge: any) {
-  if (!bridge.pi || typeof bridge.pi.getSettings !== "function") return { settings: {} };
+  const piRemoteCfg = effectivePiRemoteSettings();
+  const piRemote = {
+    ...piRemoteCfg,
+    idleKillAt: bridge && typeof bridge.idleKillAt === "number" ? bridge.idleKillAt : null,
+    managed: isIdleKillManaged(bridge),
+  };
+  if (!bridge.pi || typeof bridge.pi.getSettings !== "function") return { settings: { piRemote } };
   try {
     const settings = bridge.pi.getSettings() || {};
     const redact = redactDeep(settings);
-    return { settings: redact };
-  } catch (e) {
-    return { settings: {}, error: e.message };
+    return { settings: { ...redact, piRemote } };
+  } catch (e: any) {
+    return { settings: { piRemote }, error: e.message };
   }
 }
 
 /** settings_set (additive): writes allowlisted fields to global agentDir settings.json only.
- *  pi 1.3 exposes no setSettings / event-ctx reload, so running SettingsManager does not re-read the file;
- *  always returns restartRequired:true. Never returns file paths, full settings, or secrets. */
+ *  pi-native fields are not hot-reloaded (restartRequired:true); piRemote.* fields apply live without restart. */
 export function bridgeCmdSettingsSet(bridge: any, args: any) {
   const patch = settingsPatchFromArgs(args);
   const filePath = settingsFilePath();
   const result = settingsWritePatch(filePath, patch);
+  const appliedKeys = Object.keys(result.applied);
+  const onlyPiRemote = appliedKeys.length > 0 && appliedKeys.every((k) => k.startsWith("piRemote."));
+  if (appliedKeys.some((k) => k.startsWith("piRemote.idleTimeoutMinutes"))) {
+    bridgeApplyIdleTimeout(bridge);
+  }
   if (typeof result.applied.defaultProvider === "string" && typeof result.applied.defaultModel === "string") {
     const p = result.applied.defaultProvider.trim();
     const m = result.applied.defaultModel.trim();
     if (p && m) bridge._writtenDefaultModel = { provider: p, id: m };
   }
   // Log field names only, never values
-  log("settings_set wrote allowlisted settings:", Object.keys(result.applied).join(",") || "(none)");
+  log("settings_set wrote allowlisted settings:", appliedKeys.join(",") || "(none)");
   return {
     ok: true,
     applied: result.applied,
-    restartRequired: true,
-    restartReason: "Running pi reads settings from memory (SettingsManager cache); writing settings.json does not hot-reload",
-    reloadHint: "Takes effect after restarting pi. Running /reload in the local TUI reloads settings and extensions, but startup settings (theme, TUI mode, etc.) still require a restart.",
+    restartRequired: !onlyPiRemote,
+    restartReason: onlyPiRemote
+      ? "pi-remote settings applied immediately; idle timeout rescheduled and launcher applies to newly opened sessions"
+      : "Running pi reads settings from memory (SettingsManager cache); writing settings.json does not hot-reload",
+    reloadHint: onlyPiRemote
+      ? "No restart required."
+      : "Takes effect after restarting pi. Running /reload in the local TUI reloads settings and extensions, but startup settings (theme, TUI mode, etc.) still require a restart.",
   };
 }
 

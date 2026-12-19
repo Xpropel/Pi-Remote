@@ -37,16 +37,15 @@
 
 .settings-about-panel {
   margin-top: 20px;
-  overflow: hidden;
-  border: 1px solid var(--st-card-border);
-  border-radius: var(--st-radius-card);
-  corner-shape: squircle;
-  background: var(--st-card-bg);
-  box-shadow: var(--st-card-shadow);
+  border: 0;
+  border-bottom: 1px solid var(--st-divider);
+  border-radius: 0;
+  background: transparent;
+  box-shadow: none;
 }
 
 .settings-about .settings-group-label {
-  margin: 28px 2px 8px;
+  margin: 34px 0 0;
 }
 
 .settings-about .settings-group-label + .settings-about-panel {
@@ -56,13 +55,13 @@
 .settings-about .settings-about-row {
   display: flex;
   align-items: center;
-  gap: 12px;
+  gap: 24px;
   width: 100%;
-  min-height: 44px;
-  padding: 0 16px;
+  min-height: 60px;
+  padding: 14px 0;
   color: var(--st-text-1);
-  font-size: 13px;
-  line-height: 1.4;
+  font-size: 14px;
+  line-height: 1.45;
 }
 
 .settings-about-row + .settings-about-row {
@@ -108,7 +107,7 @@
 .settings-about .settings-about-row--desc {
   min-height: 0;
   align-items: center;
-  padding: 10px 16px;
+  padding: 15px 0;
 }
 
 .settings-about-text {
@@ -124,17 +123,17 @@
   align-items: center;
   gap: 8px;
   color: var(--st-text-1);
-  font-size: 13px;
-  font-weight: 500;
-  line-height: 1.4;
+  font-size: 14px;
+  font-weight: 400;
+  line-height: 1.45;
 }
 
 .settings-about-rd {
   display: block;
   margin-top: 2px;
-  color: var(--st-text-4);
-  font-size: 12px;
-  line-height: 1.5;
+  color: var(--st-text-3);
+  font-size: 13.5px;
+  line-height: 1.45;
 }
 
 .settings-about-row-end {
@@ -160,23 +159,22 @@
   align-items: center;
   justify-content: center;
   flex: none;
-  height: 28px;
+  height: 36px;
   margin-left: 12px;
-  padding: 0 12px;
-  border: 1px solid var(--st-control-border);
-  border-radius: var(--st-radius-control);
-  corner-shape: squircle;
-  background: var(--st-control-bg);
+  padding: 0 14px;
+  border: 1px solid transparent;
+  border-radius: var(--st-radius-pill);
+  background: var(--st-tint-bg);
   color: var(--st-text-1);
-  font-size: 12.5px;
-  font-weight: 500;
+  font-size: 14px;
+  font-weight: 400;
   line-height: 1;
-  transition: background-color 120ms ease, border-color 120ms ease;
+  transition: background-color 120ms ease, color 120ms ease;
 }
 
 .settings-about .settings-about-button:hover:not(:disabled) {
-  border-color: var(--st-control-border-hover);
-  background: var(--st-control-hover-bg);
+  border-color: transparent;
+  background: var(--st-tint-hover);
 }
 
 .settings-about .settings-about-button:disabled {
@@ -189,7 +187,7 @@
   flex-wrap: wrap;
   gap: 8px 14px;
   min-height: 0;
-  padding: 10px 16px;
+  padding: 15px 0;
 }
 
 .settings-about .settings-about-row--bar .settings-about-text {
@@ -206,9 +204,9 @@
 
 .settings-about .settings-about-actions .settings-about-button {
   margin-left: 0;
-  height: 27px;
-  padding: 0 10px;
-  font-size: 12px;
+  height: 32px;
+  padding: 0 12px;
+  font-size: 13px;
 }
 
 .settings-about .settings-about-button.is-primary {
@@ -223,12 +221,12 @@
 }
 
 .settings-about-licenses {
-  margin-top: 12px;
+  margin-top: 14px;
   padding: 14px 16px;
-  border: 1px solid var(--st-card-border);
-  border-radius: var(--st-radius-card);
+  border: 1px solid var(--st-divider);
+  border-radius: 12px;
   corner-shape: squircle;
-  background: var(--st-card-bg);
+  background: var(--st-notice-bg);
 }
 
 .settings-about-licenses-title {

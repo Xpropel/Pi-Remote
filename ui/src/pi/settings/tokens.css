@@ -20,31 +20,38 @@
   --st-content-w-wide: 880px;
   --st-radius-card: 16px;
   --st-radius-row: 10px;
+  --st-radius-nav: 10px;
   --st-radius-control: 10px;
+  --st-radius-pill: 999px;
   --st-hairline: color-mix(in srgb, var(--st-text-1) 7%, transparent);
-  --st-tint-bg: color-mix(in srgb, var(--st-text-1) 5%, transparent);
-  --st-tint-hover: color-mix(in srgb, var(--st-text-1) 9%, transparent);
-  --st-danger-soft: color-mix(in srgb, var(--st-error) 10%, transparent);
+  --st-border-soft: color-mix(in srgb, var(--st-text-1) 8%, transparent);
+  --st-tint-bg: color-mix(in srgb, var(--st-text-1) 6%, transparent);
+  --st-tint-hover: color-mix(in srgb, var(--st-text-1) 11%, transparent);
+  --st-danger-soft: color-mix(in srgb, var(--st-error) 14%, transparent);
+  --st-danger-soft-hover: color-mix(in srgb, var(--st-error) 22%, transparent);
   --st-card-highlight: inset 0 0.5px 0 color-mix(in srgb, var(--st-text-1) 6%, transparent);
 
   --st-font-sans: -apple-system, BlinkMacSystemFont, "SF Pro Text", system-ui, "Segoe UI", Roboto, "Helvetica Neue", "PingFang SC", "Microsoft YaHei", "Noto Sans CJK SC", sans-serif;
   --st-font-mono: ui-monospace, "SF Mono", Menlo, Consolas, "Noto Sans CJK SC", monospace;
   --st-font-display: var(--st-font-sans);
 
-  /* Card adds a faint ink layer over page bg; dark mode lifts by only 2% so text-4 on card stays >= 4.5:1. */
-  --st-card-bg: color-mix(in srgb, var(--st-text-1) 3%, var(--st-page-bg));
+  /* Same-surface layout matching chatgpt.com/settings: rail and main pane share --st-page-bg
+     separated only by a crisp hairline divider. Keep --st-card-bg as 0% color-mix so modals,
+     dot rings, and primary buttons remain opaque and appearance contrast tests stay exact. */
+  --st-rail-surface: var(--st-page-bg);
+  --st-card-bg: color-mix(in srgb, var(--st-text-1) 0%, var(--st-page-bg));
   --st-card-border: var(--st-menu-border);
-  /* Row dividers inside cards: translucent ink overlay so lines stay visible on dark cards (--st-border nearly vanishes there). */
-  --st-divider: color-mix(in srgb, var(--st-text-1) 8%, transparent);
+  /* Row dividers: subtle translucent ink line visible in both light and dark modes. */
+  --st-divider: color-mix(in srgb, var(--st-text-1) 9%, transparent);
   --st-row-hover-bg: color-mix(in srgb, var(--st-text-1) 4%, transparent);
   --st-field-bg: var(--st-menu-bg);
-  /* Raised surfaces (segmented active item, keycaps, subtle chips): white in light mode, lifted one shade above card in dark mode. */
+  /* Raised surfaces (popovers, menus, dialogs). */
   --st-raised-bg: var(--st-menu-bg);
-  /* Selects / buttons / inputs: white fill with hairline border; border darkens one step on hover. */
-  --st-control-bg: var(--st-menu-bg);
-  --st-control-border: color-mix(in srgb, var(--st-text-1) 15%, transparent);
-  --st-control-border-hover: color-mix(in srgb, var(--st-text-1) 26%, transparent);
-  --st-control-hover-bg: color-mix(in srgb, var(--st-text-1) 3%, var(--st-menu-bg));
+  /* Pill outline controls (selects, search, swatch trigger). */
+  --st-control-bg: var(--st-page-bg);
+  --st-control-border: color-mix(in srgb, var(--st-text-1) 14%, transparent);
+  --st-control-border-hover: color-mix(in srgb, var(--st-text-1) 24%, transparent);
+  --st-control-hover-bg: color-mix(in srgb, var(--st-text-1) 4.5%, var(--st-page-bg));
   /* Radio circle: unchecked must still hit >=3:1 so it reads as a control. */
   --st-radio-ring: color-mix(in srgb, var(--st-text-1) 50%, transparent);
   /* Disabled: avoid opacity dimming; use lighter track/ring + readable text so values remain legible. */
@@ -65,6 +72,8 @@
   --st-switch-knob-disabled: color-mix(in srgb, var(--st-switch-knob) 80%, var(--st-card-bg));
   /* Keyboard focus ring for buttons / nav rows: same blue as global pi-theme and sidebar. */
   --st-focus-ring: var(--st-focus);
+  /* Selected theme thumbnail ring (crisp foreground ring like ChatGPT dark / blue accent light). */
+  --st-theme-ring: var(--st-focus);
   /* A11Y-02: neutral focus ring for select / slider (no browser or brand blue), >=3:1 against card. */
   --st-field-focus-ring: color-mix(in srgb, var(--st-text-1) 72%, var(--st-menu-bg));
   /* Slider fill uses neutral ink like switches; accent color is reserved for charts and status dots. */
@@ -134,7 +143,8 @@
   --st-hover-bg: rgba(255, 255, 255, 0.055);
   --st-accent: #a897cf;
   --st-accent-soft: rgba(168, 151, 207, 0.28);
-  --st-card-bg: color-mix(in srgb, var(--st-text-1) 2%, var(--st-page-bg));
+  --st-rail-surface: var(--st-page-bg);
+  --st-card-bg: color-mix(in srgb, var(--st-text-1) 0%, var(--st-page-bg));
   --st-raised-bg: color-mix(in srgb, var(--st-text-1) 9%, var(--st-menu-bg));
   --st-shadow-ink: var(--st-rail-bg);
   --st-switch-off: color-mix(in srgb, var(--st-text-1) 42%, var(--st-menu-bg));

@@ -229,6 +229,8 @@ async function doctorMain(args, envPath, options = {}) {
     // P13 deploy low-1: give a platform/distro-specific install hint (never suggest brew on Linux).
     const installHint = tmuxInstallHint(platform);
     add(tmux ? "ok" : "fail", "tmux launcher", tmux ? `${tmux.version}${tmux.keepFailed ? "" : " (<3.2, failed panes cannot be kept)"}` : "tmux not found; " + installHint);
+  } else if (picked.launcher === "hidden") {
+    add("ok", "Launcher", `Hidden background session (pi --mode rpc, no window) · wait ${config.launchWaitMs || 15000}ms for session`);
   } else {
     add(
       "ok",

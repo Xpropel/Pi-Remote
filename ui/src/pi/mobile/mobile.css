@@ -302,6 +302,9 @@
   background: transparent;
   color: var(--pm-text-1);
   text-align: left;
+  user-select: none;
+  -webkit-user-select: none;
+  -webkit-touch-callout: none;
   transition: background-color 140ms ease, transform 120ms cubic-bezier(0.32, 0.72, 0, 1), opacity 140ms ease;
 }
 .pm-home-nav-row:active {
@@ -456,9 +459,6 @@
   padding: 6px 32px;
   margin: 0;
 }
-.pm-home-inbox-pill {
-  margin-bottom: 14px;
-}
 .pm-home-folders {
   padding-top: 10px;
 }
@@ -474,6 +474,9 @@
   justify-content: space-between;
   gap: 12px;
   pointer-events: none;
+  user-select: none;
+  -webkit-user-select: none;
+  -webkit-touch-callout: none;
 }
 .pm-home-dock > * {
   pointer-events: auto;
@@ -777,6 +780,14 @@
   position: relative;
   overflow: hidden;
   background: transparent;
+  user-select: none;
+  -webkit-user-select: none;
+  -webkit-touch-callout: none;
+}
+.pm-swipe * {
+  user-select: none;
+  -webkit-user-select: none;
+  -webkit-touch-callout: none;
 }
 /* Design System v3: indented hairline divider aligns to title left edge (x=41) instead of cutting through status dot */
 .pm-swipe + .pm-swipe::before {
@@ -832,34 +843,29 @@
   align-items: flex-start;
   gap: 11px;
   height: calc(60px + var(--pm-density));
-  padding: calc(10px + var(--pm-density) / 2) 20px 0 22px;
+  margin: 0 8px;
+  padding: calc(10px + var(--pm-density) / 2) 12px 0 14px;
+  border-radius: 16px;
+  corner-shape: squircle;
   background: transparent;
   cursor: pointer;
   touch-action: pan-y;
   user-select: none;
   -webkit-user-select: none;
   -webkit-touch-callout: none;
-  transition: transform 160ms ease;
-  will-change: transform;
-}
-.pm-swipe[data-dragging] .pm-swipe-row,
-.pm-swipe[data-open] .pm-swipe-row {
-  background: var(--pm-ambient-bg);
+  transition: background-color 130ms ease, transform 120ms cubic-bezier(0.32, 0.72, 0, 1);
 }
 .pm-swipe-row-minimal {
   align-items: center;
   gap: 12px;
+  width: calc(100% - 28px);
   height: auto;
   min-height: calc(52px + var(--pm-density));
-  padding: calc(11px + var(--pm-density) / 2) 28px calc(11px + var(--pm-density) / 2) 32px;
+  margin: 0 14px;
+  padding: calc(11px + var(--pm-density) / 2) 18px;
   background: transparent;
-  border-radius: 14px;
-  corner-shape: squircle;
-}
-.pm-swipe[data-dragging] .pm-swipe-row-minimal,
-.pm-swipe[data-open] .pm-swipe-row-minimal {
-  background: var(--pm-ambient-bg);
-  border-radius: 0;
+  border-radius: 999px;
+  corner-shape: round;
 }
 .pm-minimal-title {
   min-width: 0;
@@ -876,17 +882,24 @@
 .pm-minimal-dot {
   margin-top: 0;
 }
-.pm-swipe-row[data-dragging] {
-  transition: none;
-}
-/* Layer pressed tint atop opaque row fill (row must hide swipe tray underneath, never translucent) */
 @media (hover: hover) {
   .pm-swipe-row:hover {
-    background-image: linear-gradient(var(--pm-hover), var(--pm-hover));
+    background: var(--pm-hover);
   }
 }
-.pm-swipe-row:active:not([data-dragging]) {
-  background-image: linear-gradient(var(--pm-selected), var(--pm-selected));
+.pm-swipe-row[data-pressed],
+.pm-swipe-row[data-menu-open],
+.pm-swipe-row:active {
+  background: rgba(255, 255, 255, 0.088);
+}
+.pm-swipe-row[data-pressed],
+.pm-swipe-row:active {
+  transform: scale(0.985);
+}
+:root[data-pi-theme="light"] .pm-swipe-row[data-pressed],
+:root[data-pi-theme="light"] .pm-swipe-row[data-menu-open],
+:root[data-pi-theme="light"] .pm-swipe-row:active {
+  background: rgba(0, 0, 0, 0.06);
 }
 .pm-row-dot {
   display: inline-flex;
@@ -898,16 +911,37 @@
   flex: none;
   color: var(--pm-text-5);
 }
+@keyframes pm-dot-pulse {
+  0%,
+  100% {
+    opacity: 1;
+    transform: scale(1);
+  }
+  50% {
+    opacity: 0.62;
+    transform: scale(0.9);
+  }
+}
 .pm-row-dot[data-marker="running"] {
   color: var(--pm-run);
-  box-shadow: 0 0 0 3.5px color-mix(in srgb, var(--pm-run) 16%, transparent);
+  box-shadow: 0 0 0 3.5px color-mix(in srgb, var(--pm-run) 20%, transparent);
   border-radius: 50%;
+  animation: pm-dot-pulse 1.8s ease-in-out infinite;
 }
 .pm-row-dot[data-marker="waiting"] {
   color: var(--pm-wait);
+  box-shadow: 0 0 0 3.5px color-mix(in srgb, var(--pm-wait) 22%, transparent);
+  border-radius: 50%;
+}
+.pm-row-dot[data-marker="unread"] {
+  color: var(--pm-azure);
+  box-shadow: 0 0 0 3.5px color-mix(in srgb, var(--pm-azure) 22%, transparent);
+  border-radius: 50%;
 }
 .pm-row-dot[data-marker="error"] {
   color: var(--pm-error);
+  box-shadow: 0 0 0 3.5px color-mix(in srgb, var(--pm-error) 22%, transparent);
+  border-radius: 50%;
 }
 .pm-row-dot[data-marker="idle"],
 .pm-row-dot[data-marker="none"] {
@@ -998,6 +1032,9 @@
   -webkit-backdrop-filter: blur(34px) saturate(1.45);
   backdrop-filter: blur(34px) saturate(1.45);
   overflow: hidden;
+  user-select: none;
+  -webkit-user-select: none;
+  -webkit-touch-callout: none;
   /* Enter/exit motion (anim audit B2b): previously the drawer popped in
      and out with no transition at all, unlike this shell's 240ms sheet
      and page transitions. Enter slides in on the shared sheet easing;
@@ -1258,97 +1295,141 @@
   background: transparent;
 }
 
-/* ---------------- Long-press card (P11-MOB-09) ---------------- */
+/* ---------------- Anchored long-press context popover (P11-MOB-09) ---------------- */
+@keyframes pm-card-mask-in {
+  from {
+    opacity: 0;
+  }
+  to {
+    opacity: 1;
+  }
+}
+@keyframes pm-popover-in {
+  from {
+    opacity: 0;
+    transform: scale(0.92);
+  }
+  to {
+    opacity: 1;
+    transform: scale(1);
+  }
+}
 .pm-card-layer {
   position: absolute;
   inset: 0;
   z-index: 50;
-  display: flex;
-  align-items: center;
-  justify-content: center;
-  padding: 24px;
-  background: var(--pm-mask);
-  -webkit-backdrop-filter: blur(8px);
-  backdrop-filter: blur(8px);
+  padding: max(16px, var(--pm-inset-top)) 16px max(96px, calc(var(--pm-inset-bottom) + 76px));
+  background: rgba(0, 0, 0, 0.22);
+  -webkit-backdrop-filter: blur(2px);
+  backdrop-filter: blur(2px);
+  user-select: none;
+  -webkit-user-select: none;
+  -webkit-touch-callout: none;
+  animation: pm-card-mask-in 150ms ease both;
+}
+.pm-card-layer * {
+  user-select: none;
+  -webkit-user-select: none;
+  -webkit-touch-callout: none;
+}
+:root[data-pi-theme="light"] .pm-card-layer {
+  background: rgba(0, 0, 0, 0.12);
 }
 .pm-longpress-card {
+  position: absolute;
   display: flex;
   flex-direction: column;
-  width: min(320px, 100%);
-  padding: 14px 16px 0;
-  border: 0.75px solid var(--pm-dock-glass-border);
-  border-radius: 20px;
-  corner-shape: squircle;
-  background: var(--pm-card);
-  -webkit-backdrop-filter: blur(32px) saturate(1.45);
-  backdrop-filter: blur(32px) saturate(1.45);
-  box-shadow: 0 24px 60px rgba(0, 0, 0, 0.48);
+  width: min(256px, calc(100vw - 32px));
+  padding: 6px 6px 10px;
+  border: 1px solid rgba(255, 255, 255, 0.085);
+  border-radius: 26px;
+  corner-shape: round;
+  background: rgba(47, 47, 49, 0.96);
+  -webkit-backdrop-filter: blur(28px) saturate(1.35);
+  backdrop-filter: blur(28px) saturate(1.35);
+  box-shadow: 0 18px 46px rgba(0, 0, 0, 0.56), 0 2px 10px rgba(0, 0, 0, 0.28);
+  transform-origin: top left;
+  animation: pm-popover-in 170ms cubic-bezier(0.22, 1, 0.36, 1) both;
 }
-.pm-longpress-head {
+:root[data-pi-theme="light"] .pm-longpress-card {
+  border-color: rgba(0, 0, 0, 0.075);
+  background: rgba(255, 255, 255, 0.97);
+  box-shadow: 0 18px 44px rgba(0, 0, 0, 0.18), 0 2px 10px rgba(0, 0, 0, 0.06);
+}
+.pm-longpress-meta {
+  padding: 12px 16px 6px;
+  overflow: hidden;
+  white-space: nowrap;
+  text-overflow: ellipsis;
+  color: var(--pm-text-4);
+  font-size: calc(14px + var(--pm-fs));
+  font-weight: 450;
+  line-height: calc(19px + var(--pm-lh));
+}
+.pm-longpress-actions {
   display: flex;
-  align-items: flex-start;
-  gap: 8px;
+  flex-direction: column;
+  gap: 2px;
 }
-.pm-longpress-title {
+.pm-longpress-action {
+  display: flex;
+  align-items: center;
+  justify-content: flex-start;
+  gap: 16px;
+  width: 100%;
+  min-height: 48px;
+  padding: 0 16px;
+  border: 0;
+  border-radius: 18px;
+  corner-shape: round;
+  background: transparent;
+  color: var(--pm-text-1);
+  font-size: calc(16.5px + var(--pm-fs));
+  font-weight: 460;
+  line-height: calc(22px + var(--pm-lh));
+  text-align: left;
+  transition: background-color 120ms ease, transform 100ms ease;
+}
+@media (hover: hover) {
+  .pm-longpress-action:hover {
+    background: rgba(255, 255, 255, 0.085);
+  }
+  :root[data-pi-theme="light"] .pm-longpress-action:hover {
+    background: rgba(0, 0, 0, 0.055);
+  }
+}
+.pm-longpress-action:active {
+  background: rgba(255, 255, 255, 0.11);
+  transform: scale(0.985);
+}
+:root[data-pi-theme="light"] .pm-longpress-action:active {
+  background: rgba(0, 0, 0, 0.075);
+}
+.pm-longpress-icon {
+  flex: none;
+  opacity: 0.92;
+}
+.pm-longpress-label {
   min-width: 0;
   flex: 1 1 auto;
   overflow: hidden;
-  padding-top: 4px;
-  color: var(--pm-text-1);
-  font-size: calc(15px + var(--pm-fs));
-  font-weight: 600;
-  line-height: calc(20px + var(--pm-lh));
-  text-overflow: ellipsis;
   white-space: nowrap;
+  text-overflow: ellipsis;
 }
-.pm-longpress-line {
-  display: flex;
-  gap: 8px;
-  margin: 6px 0 0;
-  font-size: calc(12.5px + var(--pm-fs));
-  line-height: calc(17px + var(--pm-lh));
-}
-.pm-longpress-key {
+.pm-longpress-chevron {
   flex: none;
+  margin-left: auto;
   color: var(--pm-text-4);
 }
-.pm-longpress-value {
-  min-width: 0;
-  overflow: hidden;
-  color: var(--pm-text-2);
-  text-overflow: ellipsis;
-  white-space: nowrap;
+.pm-longpress-danger {
+  color: #e05d5d;
+}
+:root[data-pi-theme="light"] .pm-longpress-danger {
+  color: #dc2626;
 }
 .pm-mono {
   font-family: ui-monospace, "SF Mono", Menlo, Consolas, monospace;
   font-size: calc(11.5px + var(--pm-fs));
-}
-.pm-longpress-sub {
-  margin: 8px 0 0;
-  color: var(--pm-text-4);
-  font-size: calc(12px + var(--pm-fs));
-  line-height: calc(17px + var(--pm-lh));
-}
-.pm-longpress-actions {
-  display: flex;
-  margin: 0 -16px;
-  border-top: 1px solid var(--pm-border);
-}
-.pm-longpress-action {
-  display: flex;
-  flex: 1 1 0;
-  align-items: center;
-  justify-content: center;
-  gap: 7px;
-  height: 44px;
-  color: var(--pm-text-2);
-  font-size: calc(14px + var(--pm-fs));
-}
-.pm-longpress-action + .pm-longpress-action {
-  border-left: 1px solid var(--pm-border);
-}
-.pm-longpress-archive {
-  color: var(--pm-text-3);
 }
 
 /* ---------------- Full-screen search (P11-MOB-11) ---------------- */
@@ -1605,6 +1686,10 @@
 @media (prefers-reduced-motion: reduce) {
   .pm-topbar,
   .pm-swipe-row,
+  .pm-row-dot,
+  .pm-card-layer,
+  .pm-longpress-card,
+  .pm-longpress-action,
   .pm-device-strip,
   .pm-new-pill,
   .pm-list-page,

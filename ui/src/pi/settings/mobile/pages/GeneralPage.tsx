@@ -37,6 +37,7 @@ import { settingsPiUpdateRowOf } from "../../pages/settingsPiUpdate.ts"
 import { SettingsPiRestartDialog, useSettingsPiRestart } from "../../pages/useSettingsPiRestart.tsx"
 import { SettingsPiUpdateDialog, useSettingsPiUpdate } from "../../pages/useSettingsPiUpdate.tsx"
 import { MobileSttSettingsRows } from "../../pages/SttSection.tsx"
+import { MobilePiRemoteRuntimeGroup } from "../../pages/PiRemoteRuntimeSection.tsx"
 import {
   MobileActionBar,
   MobileActionButton,
@@ -361,6 +362,13 @@ export function GeneralPage() {
           />
         </MobileActionBar>
       </MobileGroup>
+
+      <MobilePiRemoteRuntimeGroup
+        relay={relay}
+        document={settingsDoc}
+        platform={relay.selectedDevice?.platform ?? null}
+        notify={act.notify}
+      />
 
       <MobileGeneralRestartGroup relay={relay} notify={act.notify} onOpenDevices={() => setPage("devices")} />
     </MobilePageBody>

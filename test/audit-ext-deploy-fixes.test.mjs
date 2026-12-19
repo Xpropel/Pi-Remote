@@ -781,6 +781,7 @@ test("H-12 & M-12: restartLaunchedPi clears stale onlineRooms, preserves CLI sou
 
   const ctl = new attach.AttachController({
     platform: "linux",
+    launcher: "tmux",
     relay: "ws://127.0.0.1:7001",
     deviceId: "dev-h12",
     projects: [], // cliDir is NOT in projects — only in dirs!

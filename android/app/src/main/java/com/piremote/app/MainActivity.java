@@ -16,6 +16,7 @@ import androidx.core.view.WindowCompat;
 import androidx.core.view.WindowInsetsCompat;
 import androidx.core.view.WindowInsetsControllerCompat;
 import com.getcapacitor.BridgeActivity;
+import com.getcapacitor.PluginHandle;
 
 public class MainActivity extends BridgeActivity {
     private static final int CANVAS_DARK = Color.parseColor("#111111");
@@ -32,6 +33,7 @@ public class MainActivity extends BridgeActivity {
         registerPlugin(PiSpeechPlugin.class);
         registerPlugin(PiHapticsPlugin.class);
         registerPlugin(PiSystemUiPlugin.class);
+        registerPlugin(PiWindowMetricsPlugin.class);
         super.onCreate(savedInstanceState);
         applyAdaptiveCanvasBackground();
         applySafeInsets();
@@ -41,6 +43,7 @@ public class MainActivity extends BridgeActivity {
     public void onConfigurationChanged(Configuration newConfig) {
         super.onConfigurationChanged(newConfig);
         applyAdaptiveCanvasBackground();
+        notifyWindowMetricsChanged();
     }
 
     @Override
@@ -66,8 +69,17 @@ public class MainActivity extends BridgeActivity {
             WindowInsetsCompat current = ViewCompat.getRootWindowInsets(root);
             if (current != null) {
                 Insets sysBars = current.getInsets(WindowInsetsCompat.Type.systemBars());
-                if (root.getPaddingBottom() != sysBars.bottom) {
-                    root.setPadding(sysBars.left, sysBars.top, sysBars.right, sysBars.bottom);
+                Insets cutout = current.getInsets(WindowInsetsCompat.Type.displayCutout());
+                int left = Math.max(sysBars.left, cutout.left);
+                int top = Math.max(sysBars.top, cutout.top);
+                int right = Math.max(sysBars.right, cutout.right);
+                if (
+                    root.getPaddingLeft() != left
+                        || root.getPaddingTop() != top
+                        || root.getPaddingRight() != right
+                        || root.getPaddingBottom() != sysBars.bottom
+                ) {
+                    root.setPadding(left, top, right, sysBars.bottom);
                     root.requestLayout();
                 }
             }
@@ -112,17 +124,21 @@ public class MainActivity extends BridgeActivity {
 
     private void applyInsetsToView(View view, WindowInsetsCompat windowInsets) {
         Insets sysBars = windowInsets.getInsets(WindowInsetsCompat.Type.systemBars());
+        Insets cutout = windowInsets.getInsets(WindowInsetsCompat.Type.displayCutout());
+        int left = Math.max(sysBars.left, cutout.left);
+        int top = Math.max(sysBars.top, cutout.top);
+        int right = Math.max(sysBars.right, cutout.right);
         boolean imeVisible = windowInsets.isVisible(WindowInsetsCompat.Type.ime());
         Insets ime = imeVisible ? windowInsets.getInsets(WindowInsetsCompat.Type.ime()) : Insets.NONE;
         int bottom = Math.max(sysBars.bottom, ime.bottom);
         boolean changed = resetContentChildHeight(view);
         if (
-            view.getPaddingLeft() != sysBars.left
-                || view.getPaddingTop() != sysBars.top
-                || view.getPaddingRight() != sysBars.right
+            view.getPaddingLeft() != left
+                || view.getPaddingTop() != top
+                || view.getPaddingRight() != right
                 || view.getPaddingBottom() != bottom
         ) {
-            view.setPadding(sysBars.left, sysBars.top, sysBars.right, bottom);
+            view.setPadding(left, top, right, bottom);
             changed = true;
         }
         if (changed) {
@@ -130,6 +146,19 @@ public class MainActivity extends BridgeActivity {
             if (getBridge() != null && getBridge().getWebView() != null) {
                 getBridge().getWebView().requestLayout();
             }
+        }
+        notifyWindowMetricsChanged();
+    }
+
+    private void notifyWindowMetricsChanged() {
+        try {
+            if (getBridge() == null) return;
+            PluginHandle handle = getBridge().getPlugin("PiWindowMetrics");
+            if (handle != null && handle.getInstance() instanceof PiWindowMetricsPlugin) {
+                ((PiWindowMetricsPlugin) handle.getInstance()).scheduleMetricsEmit();
+            }
+        } catch (Throwable ignored) {
+            // Best-effort refresh; plugin also listens to WindowLayoutInfo directly.
         }
     }
 

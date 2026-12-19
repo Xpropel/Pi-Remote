@@ -27,7 +27,7 @@ const config: CapacitorConfig = {
     contentInset: "never",
     allowsLinkPreview: false,
     scrollEnabled: false,
-    backgroundColor: "#111111",
+    backgroundColor: "#000000",
     webContentsDebuggingEnabled: false,
   },
   server: {

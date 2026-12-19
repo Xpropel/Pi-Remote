@@ -1,234 +1,310 @@
 /**
- * Comprehensive ChatGPT-inspired iOS 26 (Liquid Glass) design layer for Pi-Remote.
+ * ChatGPT Mobile Measured Design Spec layer for Pi-Remote iOS.
  *
  * Scoped strictly to `:root[data-pi-platform="ios"]` (set by PiApp when running
  * inside the native Capacitor iOS WKWebView) so Desktop Web and Android remain
- * untouched while every iOS screen — Home, Drawer, Search, Inbox, Chat, Composer,
- * Code/Terminal/Approval cards, Sheets/Dialogs, Device Hub, Login, Connecting, and
- * all 13 Mobile Settings pages — shares one cohesive atmospheric glass aesthetic.
+ * untouched.
+ *
+ * Measured dark palette (com.openai.chatgpt):
+ *   Canvas:  #000000 (pure OLED black)
+ *   Surface: #303030 (unified elevated cards, pills, buttons, menus, inputs)
+ *   Stroke:  #4f4f4f (crisp 1px outer borders & full-bleed edge-to-edge dividers)
+ *   Primary: #ffffff | Secondary: #afafaf | Accent: #63a8f8 / #00a6f0
+ *   User bubble: #032837 | Drawer gradient: #1d1d1d -> #272727
+ *
+ * Light mode mirrors the same crisp high-contrast architectural geometry:
+ *   Canvas: #f2f2f7 | Surface: #ffffff | Stroke: #d1d1d6 | Secondary: #5e5e63
  */
 
-/* ---------- 1. Semantic atmospheric tokens (Dark default + Light) ---------- */
+/* ---------- 1. Measured Semantic Tokens (Dark default + Light) ---------- */
 :root[data-pi-platform="ios"],
 :root[data-pi-platform="ios"][data-pi-theme="dark"] {
-  --ios-ambient-bg: #111111;
-  --ios-ambient-clouds:
-    radial-gradient(72% 44% at 8% 42%, rgba(84, 96, 90, 0.23) 0%, rgba(84, 96, 90, 0.08) 40%, transparent 78%),
-    radial-gradient(66% 42% at 86% 18%, rgba(255, 255, 255, 0.046) 0%, rgba(255, 255, 255, 0.014) 42%, transparent 78%),
-    radial-gradient(74% 46% at 24% 82%, rgba(124, 130, 128, 0.14) 0%, rgba(124, 130, 128, 0.04) 44%, transparent 78%),
-    radial-gradient(60% 38% at 52% 52%, rgba(255, 255, 255, 0.036) 0%, transparent 74%);
+  --ios-canvas: #000000;
+  --ios-drawer-bg: linear-gradient(180deg, #1d1d1d 0%, #242424 58%, #272727 100%);
+  --ios-surface: #303030;
+  --ios-surface-active: #3c3c3c;
+  --ios-stroke: #4f4f4f;
+  --ios-stroke-soft: #3f3f3f;
+  --ios-ink: #ffffff;
+  --ios-ink-2: #e5e5e5;
+  --ios-muted: #afafaf;
+  --ios-accent-text: #63a8f8;
   --ios-azure: #00a6f0;
-  --ios-azure-hover: #0db0fa;
+  --ios-azure-hover: #14b3fa;
   --ios-azure-glow:
-    inset 0 0.75px 0 rgba(255, 255, 255, 0.3),
-    0 12px 30px -8px rgba(0, 166, 240, 0.5),
-    0 2px 10px rgba(0, 0, 0, 0.38);
-  --ios-glass-bg: rgba(54, 56, 60, 0.44);
-  --ios-glass-strong: rgba(34, 36, 40, 0.72);
-  --ios-glass-card: rgba(30, 31, 35, 0.62);
-  --ios-glass-chip: rgba(255, 255, 255, 0.085);
-  --ios-glass-chip-active: rgba(255, 255, 255, 0.14);
-  --ios-glass-border: rgba(255, 255, 255, 0.14);
-  --ios-glass-hairline: rgba(255, 255, 255, 0.085);
-  --ios-glass-shadow:
-    inset 0 0.75px 0 rgba(255, 255, 255, 0.2),
-    inset 0 -0.5px 0 rgba(255, 255, 255, 0.05),
-    0 12px 32px rgba(0, 0, 0, 0.46);
-  --ios-sheet-bg: rgba(26, 27, 30, 0.86);
-  --ios-user-bubble-bg: rgba(44, 46, 51, 0.78);
-  --ios-user-bubble-border: rgba(255, 255, 255, 0.09);
-  --ios-user-bubble-shadow:
-    inset 0 0.5px 0 rgba(255, 255, 255, 0.1),
-    0 6px 20px -8px rgba(0, 0, 0, 0.55);
-  --ios-code-bg: rgba(18, 19, 22, 0.82);
-  --ios-scrim-fade: linear-gradient(
+    0 8px 24px -8px rgba(0, 166, 240, 0.55),
+    0 2px 8px rgba(0, 0, 0, 0.45);
+  --ios-user-bubble: #032837;
+  --ios-user-bubble-border: #0a4155;
+  --ios-code-bg: #181818;
+  --ios-menu-shadow: 0 18px 48px rgba(0, 0, 0, 0.72);
+  --ios-overlay-mask: rgba(0, 0, 0, 0.6);
+  --ios-scrim-up: linear-gradient(
     to top,
-    var(--ios-ambient-bg) 0%,
-    rgba(17, 17, 17, 0.88) 46%,
-    rgba(17, 17, 17, 0.28) 78%,
+    #000000 0%,
+    rgba(0, 0, 0, 0.88) 48%,
+    rgba(0, 0, 0, 0.25) 80%,
     transparent 100%
   );
-  --ios-blur: blur(30px) saturate(1.45);
-  --ios-blur-strong: blur(36px) saturate(1.55);
-  --ios-overlay-mask: rgba(0, 0, 0, 0.52);
+  --ios-scrim-down: linear-gradient(
+    to bottom,
+    #000000 0%,
+    rgba(0, 0, 0, 0.86) 54%,
+    rgba(0, 0, 0, 0.24) 82%,
+    transparent 100%
+  );
 
-  /* Align shared Pi tokens on iOS Dark so kit primitives inherit seamlessly */
-  --cw-bg: #111111;
-  --cw-surface: #1c1d20;
-  --cw-user-bubble: #2c2e33;
-  --cw-code-bg: #151619;
-  --cw-pi-canvas: #111111;
+  /* Align shared Pi tokens on iOS Dark so kit primitives match seamlessly */
+  --cw-bg: #000000;
+  --cw-surface: #303030;
+  --cw-user-bubble: #032837;
+  --cw-code-bg: #181818;
+  --cw-text: #ffffff;
+  --cw-text-2: #e5e5e5;
+  --cw-text-3: #afafaf;
+  --cw-border: #4f4f4f;
+  --cw-divider: #4f4f4f;
+  --cw-divider-soft: #3f3f3f;
+  --cw-pi-canvas: #000000;
+  --cw-pi-text-secondary: #afafaf;
   --cw-pi-accent: #00a6f0;
   --cw-pi-accent-hover: #14b3fa;
   --cw-pi-accent-fg: #ffffff;
-  --cw-pi-accent-text: #45c2ff;
-  --cw-pi-accent-soft: rgba(0, 166, 240, 0.16);
-  --cw-pi-accent-soft-strong: rgba(0, 166, 240, 0.24);
-  --cw-pi-accent-border: rgba(0, 166, 240, 0.36);
-  --cw-pi-sticky-bg: rgba(17, 17, 17, 0.72);
-  --cw-pi-hairline: rgba(255, 255, 255, 0.085);
-  --cw-pi-hairline-strong: rgba(255, 255, 255, 0.14);
+  --cw-pi-accent-text: #63a8f8;
+  --cw-pi-accent-soft: rgba(99, 168, 248, 0.16);
+  --cw-pi-accent-soft-strong: rgba(99, 168, 248, 0.24);
+  --cw-pi-accent-border: rgba(99, 168, 248, 0.42);
+  --cw-pi-sticky-bg: rgba(0, 0, 0, 0.86);
+  --cw-pi-hairline: #3f3f3f;
+  --cw-pi-hairline-strong: #4f4f4f;
+  --pm-ambient-bg: #000000;
+  --pm-ambient-clouds: none;
 }
 
 :root[data-pi-platform="ios"][data-pi-theme="light"] {
-  --ios-ambient-bg: #f5f6f8;
-  --ios-ambient-clouds:
-    radial-gradient(64% 40% at 10% 38%, rgba(154, 178, 204, 0.22) 0%, transparent 72%),
-    radial-gradient(58% 36% at 86% 18%, rgba(255, 255, 255, 0.94) 0%, transparent 70%),
-    radial-gradient(64% 40% at 24% 82%, rgba(176, 192, 210, 0.18) 0%, transparent 72%);
+  --ios-canvas: #f2f2f7;
+  --ios-drawer-bg: linear-gradient(180deg, #f7f7fa 0%, #efeff4 100%);
+  --ios-surface: #ffffff;
+  --ios-surface-active: #ececf1;
+  --ios-stroke: #d1d1d6;
+  --ios-stroke-soft: #e2e2e7;
+  --ios-ink: #111113;
+  --ios-ink-2: #2c2c2e;
+  --ios-muted: #5e5e63;
+  --ios-accent-text: #006fc9;
   --ios-azure: #0095e8;
   --ios-azure-hover: #05a1f7;
   --ios-azure-glow:
-    inset 0 0.75px 0 rgba(255, 255, 255, 0.34),
-    0 12px 26px -8px rgba(0, 149, 232, 0.45),
-    0 2px 8px rgba(0, 0, 0, 0.09);
-  --ios-glass-bg: rgba(255, 255, 255, 0.72);
-  --ios-glass-strong: rgba(255, 255, 255, 0.84);
-  --ios-glass-card: rgba(255, 255, 255, 0.78);
-  --ios-glass-chip: rgba(15, 23, 42, 0.055);
-  --ios-glass-chip-active: rgba(15, 23, 42, 0.1);
-  --ios-glass-border: rgba(15, 23, 42, 0.08);
-  --ios-glass-hairline: rgba(15, 23, 42, 0.065);
-  --ios-glass-shadow:
-    inset 0 0.75px 0 rgba(255, 255, 255, 0.96),
-    0 10px 28px -8px rgba(15, 23, 42, 0.14);
-  --ios-sheet-bg: rgba(248, 249, 252, 0.9);
-  --ios-user-bubble-bg: rgba(255, 255, 255, 0.92);
-  --ios-user-bubble-border: rgba(15, 23, 42, 0.075);
-  --ios-user-bubble-shadow:
-    inset 0 0.5px 0 rgba(255, 255, 255, 0.95),
-    0 4px 16px -6px rgba(15, 23, 42, 0.08);
-  --ios-code-bg: rgba(255, 255, 255, 0.88);
-  --ios-scrim-fade: linear-gradient(
+    0 8px 22px -8px rgba(0, 149, 232, 0.46),
+    0 2px 8px rgba(15, 23, 42, 0.1);
+  --ios-user-bubble: #e4f2f8;
+  --ios-user-bubble-border: #c4dfec;
+  --ios-code-bg: #ffffff;
+  --ios-menu-shadow: 0 14px 36px -6px rgba(15, 23, 42, 0.18);
+  --ios-overlay-mask: rgba(15, 23, 42, 0.28);
+  --ios-scrim-up: linear-gradient(
     to top,
-    var(--ios-ambient-bg) 0%,
-    rgba(245, 246, 248, 0.88) 46%,
-    rgba(245, 246, 248, 0.28) 78%,
+    #f2f2f7 0%,
+    rgba(242, 242, 247, 0.88) 48%,
+    rgba(242, 242, 247, 0.25) 80%,
     transparent 100%
   );
-  --ios-overlay-mask: rgba(15, 23, 42, 0.28);
+  --ios-scrim-down: linear-gradient(
+    to bottom,
+    #f2f2f7 0%,
+    rgba(242, 242, 247, 0.88) 54%,
+    rgba(242, 242, 247, 0.24) 82%,
+    transparent 100%
+  );
 
-  --cw-bg: #f5f6f8;
+  --cw-bg: #f2f2f7;
   --cw-surface: #ffffff;
-  --cw-user-bubble: #ffffff;
-  --cw-code-bg: #fafbfc;
-  --cw-pi-canvas: #f5f6f8;
+  --cw-user-bubble: #e4f2f8;
+  --cw-code-bg: #ffffff;
+  --cw-text: #111113;
+  --cw-text-2: #2c2c2e;
+  --cw-text-3: #5e5e63;
+  --cw-border: #d1d1d6;
+  --cw-divider: #d1d1d6;
+  --cw-divider-soft: #e2e2e7;
+  --cw-pi-canvas: #f2f2f7;
+  --cw-pi-text-secondary: #5e5e63;
   --cw-pi-accent: #0095e8;
   --cw-pi-accent-hover: #05a1f7;
   --cw-pi-accent-fg: #ffffff;
-  --cw-pi-accent-text: #0074b8;
+  --cw-pi-accent-text: #006fc9;
   --cw-pi-accent-soft: rgba(0, 149, 232, 0.1);
   --cw-pi-accent-soft-strong: rgba(0, 149, 232, 0.16);
-  --cw-pi-accent-border: rgba(0, 149, 232, 0.28);
-  --cw-pi-sticky-bg: rgba(245, 246, 248, 0.78);
-  --cw-pi-hairline: rgba(15, 23, 42, 0.075);
-  --cw-pi-hairline-strong: rgba(15, 23, 42, 0.12);
+  --cw-pi-accent-border: rgba(0, 149, 232, 0.32);
+  --cw-pi-sticky-bg: rgba(242, 242, 247, 0.88);
+  --cw-pi-hairline: #e2e2e7;
+  --cw-pi-hairline-strong: #d1d1d6;
+  --pm-ambient-bg: #f2f2f7;
+  --pm-ambient-clouds: none;
 }
 
-/* Native touch polish: zero Safari grey flash anywhere on iOS */
+/* Override [data-pi-root] theme tokens on phone compact ONLY so iPad landscape & Duo keep the Web IDE palette */
+:root[data-pi-platform="ios"][data-pi-form-factor="compact"] [data-pi-root],
+:root[data-pi-platform="ios"][data-pi-form-factor="tablet-compact"] [data-pi-shell="phone"] {
+  --cw-bg: var(--ios-canvas);
+  --cw-surface: var(--ios-surface);
+  --cw-user-bubble: var(--ios-user-bubble);
+  --cw-code-bg: var(--ios-code-bg);
+  --cw-text: var(--ios-ink);
+  --cw-text-2: var(--ios-ink-2);
+  --cw-text-3: var(--ios-muted);
+  --cw-border: var(--ios-stroke);
+  --cw-divider: var(--ios-stroke);
+  --cw-divider-soft: var(--ios-stroke-soft);
+  --cw-pi-canvas: var(--ios-canvas);
+  --cw-pi-text-secondary: var(--ios-muted);
+}
+
+/* Native touch polish: zero grey tap flash anywhere on iOS */
 :root[data-pi-platform="ios"] button,
 :root[data-pi-platform="ios"] a,
 :root[data-pi-platform="ios"] [role="button"] {
   -webkit-tap-highlight-color: transparent;
 }
 
-/* ---------- 2. Full-bleed atmospheric shells (Login, Connecting, Hub, Chat, New, Pane) ---------- */
-:root[data-pi-platform="ios"] [data-pi-shell="phone"],
-:root[data-pi-platform="ios"] .pi-hub-surface {
-  background-color: var(--ios-ambient-bg);
-  background-image: var(--ios-ambient-clouds);
-  background-repeat: no-repeat;
+/* ---------- 2. Pure OLED / Clean Canvas Shells & 48px Circular Top Bar ---------- */
+:root[data-pi-platform="ios"][data-pi-form-factor="compact"] [data-pi-shell="phone"],
+:root[data-pi-platform="ios"][data-pi-form-factor="compact"] .pi-hub-surface,
+:root[data-pi-platform="ios"][data-pi-form-factor="compact"] .pm-list-page,
+:root[data-pi-platform="ios"][data-pi-form-factor="compact"] .pm-search-page,
+:root[data-pi-platform="ios"][data-pi-form-factor="compact"] .pm-inbox-page {
+  background: var(--ios-canvas);
+  background-image: none;
+}
+:root[data-pi-platform="ios"][data-pi-form-factor="compact"] .pm-drawer {
+  background: var(--ios-drawer-bg);
 }
 
-/* Frosted glass circular navigation buttons on pushed / chat / inbox / search top bars */
-:root[data-pi-platform="ios"] .pi-mobile .pm-topbar[data-pi-topbar]:not([data-variant="home"]) {
-  background: color-mix(in srgb, var(--ios-ambient-bg) 68%, transparent);
-  -webkit-backdrop-filter: var(--ios-blur);
-  backdrop-filter: var(--ios-blur);
-  box-shadow: inset 0 -0.5px 0 var(--ios-glass-hairline);
+/* Top bar on Chat / Pushed / Inbox / Search: pure transparent fade, crisp 48px circular buttons */
+:root[data-pi-platform="ios"][data-pi-form-factor="compact"] .pi-mobile .pm-topbar[data-pi-topbar]:not([data-variant="home"]) {
+  min-height: calc(60px + var(--pm-inset-top, 0px));
+  padding-left: 16px;
+  padding-right: 16px;
+  background: var(--ios-scrim-down);
+  box-shadow: none;
+  border-bottom: 0;
+  gap: 12px;
 }
-:root[data-pi-platform="ios"] .pi-mobile .pm-topbar:not([data-variant="home"]) .pm-icon-btn,
-:root[data-pi-platform="ios"] .pi-mobile .pm-search-bar .pm-icon-btn {
-  width: 36px;
-  height: 36px;
+:root[data-pi-platform="ios"][data-pi-form-factor="compact"] .pi-mobile .pm-topbar:not([data-variant="home"]) > .pm-icon-btn,
+:root[data-pi-platform="ios"][data-pi-form-factor="compact"] .pi-mobile .pm-search-bar .pm-icon-btn {
+  width: 48px;
+  height: 48px;
   border-radius: 999px;
   corner-shape: round;
-  background: var(--ios-glass-chip);
-  box-shadow: inset 0 0.5px 0 var(--ios-glass-border);
-  -webkit-backdrop-filter: blur(18px) saturate(1.3);
-  backdrop-filter: blur(18px) saturate(1.3);
+  border: 1px solid var(--ios-stroke);
+  background: var(--ios-surface);
+  color: var(--ios-ink);
+  box-shadow: none;
   transition: background-color 140ms ease, transform 120ms cubic-bezier(0.32, 0.72, 0, 1);
 }
-:root[data-pi-platform="ios"] .pi-mobile .pm-topbar:not([data-variant="home"]) .pm-icon-btn:active,
-:root[data-pi-platform="ios"] .pi-mobile .pm-search-bar .pm-icon-btn:active {
-  background: var(--ios-glass-chip-active);
-  transform: scale(0.92);
+:root[data-pi-platform="ios"][data-pi-form-factor="compact"] .pi-mobile .pm-topbar:not([data-variant="home"]) > .pm-icon-btn:active,
+:root[data-pi-platform="ios"][data-pi-form-factor="compact"] .pi-mobile .pm-search-bar .pm-icon-btn:active {
+  background: var(--ios-surface-active);
+  transform: scale(0.94);
 }
-:root[data-pi-platform="ios"] .pi-mobile .pm-topbar-actions {
-  gap: 8px;
-}
-
-/* Keep pushed PiTopBar pages (New session / Terminal / Changes / Files / Opening) equally frosted */
-:root[data-pi-platform="ios"] [data-pi-shell="phone"] > [data-pi-topbar] {
-  background: color-mix(in srgb, var(--ios-ambient-bg) 68%, transparent);
-  -webkit-backdrop-filter: var(--ios-blur);
-  backdrop-filter: var(--ios-blur);
-  border-bottom-color: var(--ios-glass-hairline);
-}
-:root[data-pi-platform="ios"] [data-pi-shell="phone"] [data-pi-topbar="phone-page"] {
-  padding-left: 12px;
-  padding-right: 12px;
-}
-:root[data-pi-platform="ios"] [data-pi-shell="phone"] [data-pi-topbar="phone-page"] button {
-  width: 36px;
-  height: 36px;
-  border-radius: 999px;
-  corner-shape: round;
-  background: var(--ios-glass-chip);
-  box-shadow: inset 0 0.5px 0 var(--ios-glass-border);
-  -webkit-backdrop-filter: blur(18px) saturate(1.3);
-  backdrop-filter: blur(18px) saturate(1.3);
+:root[data-pi-platform="ios"][data-pi-form-factor="compact"] .pi-mobile .pm-topbar-title {
+  color: var(--ios-ink);
+  font-size: 17px;
+  font-weight: 550;
+  letter-spacing: -0.01em;
 }
 
-/* ---------- 3. Home, Folders, Search & Inbox glass refinements ---------- */
-:root[data-pi-platform="ios"] .pm-nav-row:not(.pm-nav-row-quiet) {
-  background: var(--ios-glass-bg);
-  box-shadow: var(--ios-glass-shadow), inset 0 0 0 0.75px var(--ios-glass-border);
-  -webkit-backdrop-filter: var(--ios-blur);
-  backdrop-filter: var(--ios-blur);
+/* Chat top bar right actions: single merged #303030 + #4f4f4f full capsule [Terminal | More] */
+:root[data-pi-platform="ios"][data-pi-form-factor="compact"] .pi-mobile .pm-topbar[data-variant="chat"] .pm-topbar-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 0;
+  height: 48px;
+  padding: 0 4px;
+  border: 1px solid var(--ios-stroke);
   border-radius: 999px;
   corner-shape: round;
+  background: var(--ios-surface);
 }
-:root[data-pi-platform="ios"] .pm-home-inbox-pill {
+:root[data-pi-platform="ios"][data-pi-form-factor="compact"] .pi-mobile .pm-topbar[data-variant="chat"] .pm-topbar-actions .pm-icon-btn {
+  width: 40px;
+  height: 40px;
+  border: 0;
+  border-radius: 999px;
+  corner-shape: round;
+  background: transparent;
+  box-shadow: none;
+  color: var(--ios-ink);
+}
+:root[data-pi-platform="ios"][data-pi-form-factor="compact"] .pi-mobile .pm-topbar[data-variant="chat"] .pm-topbar-actions .pm-icon-btn::after {
+  inset: -4px -1px;
+}
+:root[data-pi-platform="ios"][data-pi-form-factor="compact"] .pi-mobile .pm-topbar[data-variant="chat"] .pm-topbar-actions .pm-icon-btn:active {
+  background: var(--ios-surface-active);
+}
+
+/* Pushed PiTopBar pages (New session / Terminal / Changes / Files / Opening) */
+:root[data-pi-platform="ios"][data-pi-form-factor="compact"] [data-pi-shell="phone"] > [data-pi-topbar] {
+  min-height: calc(60px + var(--cw-pi-safe-top, 0px));
+  background: var(--ios-scrim-down);
+  border-bottom: 0;
+}
+:root[data-pi-platform="ios"][data-pi-form-factor="compact"] [data-pi-shell="phone"] [data-pi-topbar="phone-page"] {
+  padding-left: 16px;
+  padding-right: 16px;
+}
+:root[data-pi-platform="ios"][data-pi-form-factor="compact"] [data-pi-shell="phone"] [data-pi-topbar="phone-page"] button {
+  width: 48px;
+  height: 48px;
+  border-radius: 999px;
+  corner-shape: round;
+  border: 1px solid var(--ios-stroke);
+  background: var(--ios-surface);
+  color: var(--ios-ink);
+  box-shadow: none;
+}
+
+/* ---------- 3. Home, Folders, Search & Inbox ---------- */
+:root[data-pi-platform="ios"][data-pi-form-factor="compact"] .pm-nav-row:not(.pm-nav-row-quiet),
+:root[data-pi-platform="ios"][data-pi-form-factor="compact"] .pm-home-dock .pm-dock-capsule,
+:root[data-pi-platform="ios"][data-pi-form-factor="compact"] .pm-search-field {
+  border: 1px solid var(--ios-stroke);
+  border-radius: 999px;
+  corner-shape: round;
+  background: var(--ios-surface);
+  box-shadow: none;
+  color: var(--ios-ink);
+}
+:root[data-pi-platform="ios"][data-pi-form-factor="compact"] .pm-home-inbox-pill {
   width: calc(100% - 40px);
-  margin: 0 20px 22px;
-  padding: 0 14px 0 16px;
+  min-height: 54px;
+  margin: 0 20px 26px;
+  padding: 0 18px 0 20px;
 }
-:root[data-pi-platform="ios"] .pm-home-folders .pm-swipe + .pm-swipe::before {
-  background: var(--ios-glass-hairline);
+:root[data-pi-platform="ios"][data-pi-form-factor="compact"] .pm-home-folders .pm-swipe + .pm-swipe::before {
+  background: var(--ios-stroke-soft);
 }
-:root[data-pi-platform="ios"] .pm-home-folders .pm-swipe-row {
+:root[data-pi-platform="ios"][data-pi-form-factor="compact"] .pm-home-folders .pm-swipe-row {
   background: transparent;
 }
-:root[data-pi-platform="ios"] .pm-home-folders .pm-swipe[data-dragging] .pm-swipe-row,
-:root[data-pi-platform="ios"] .pm-home-folders .pm-swipe[data-open] .pm-swipe-row {
-  background: var(--ios-ambient-bg);
+:root[data-pi-platform="ios"][data-pi-form-factor="compact"] .pm-home-dock .pm-new-pill {
+  height: 52px;
+  background: var(--ios-azure);
+  color: #ffffff;
+  box-shadow: var(--ios-azure-glow);
 }
-
-:root[data-pi-platform="ios"] .pm-device-menu {
-  background: var(--ios-sheet-bg);
-  border: 0.75px solid var(--ios-glass-border);
+:root[data-pi-platform="ios"][data-pi-form-factor="compact"] .pm-device-menu {
+  border: 1px solid var(--ios-stroke);
   border-radius: 24px;
-  -webkit-backdrop-filter: var(--ios-blur-strong);
-  backdrop-filter: var(--ios-blur-strong);
-  box-shadow: var(--ios-glass-shadow);
-  animation: ios-glass-pop 180ms cubic-bezier(0.22, 1, 0.36, 1) both;
+  corner-shape: round;
+  background: var(--ios-surface);
+  box-shadow: var(--ios-menu-shadow);
+  animation: ios-menu-pop 160ms cubic-bezier(0.22, 1, 0.36, 1) both;
 }
-
-@keyframes ios-glass-pop {
+@keyframes ios-menu-pop {
   from {
     opacity: 0;
-    transform: translateY(-6px) scale(0.96);
+    transform: translateY(-6px) scale(0.97);
   }
   to {
     opacity: 1;
@@ -236,326 +312,641 @@
   }
 }
 
-/* Search page: floating full-pill search bar + borderless airy result rows */
-:root[data-pi-platform="ios"] .pm-search-field {
-  height: 40px;
-  padding: 0 14px;
-  border-radius: 999px;
-  corner-shape: round;
-  background: var(--ios-glass-bg);
-  box-shadow: inset 0 0.75px 0 rgba(255, 255, 255, 0.16), inset 0 0 0 0.75px var(--ios-glass-border);
-  -webkit-backdrop-filter: var(--ios-blur);
-  backdrop-filter: var(--ios-blur);
+/* Search page */
+:root[data-pi-platform="ios"][data-pi-form-factor="compact"] .pm-search-field {
+  height: 48px;
+  padding: 0 16px;
 }
-:root[data-pi-platform="ios"] .pm-search-row {
-  border-bottom-color: var(--ios-glass-hairline);
-  transition: background-color 140ms ease;
+:root[data-pi-platform="ios"][data-pi-form-factor="compact"] .pm-search-row {
+  border-bottom-color: var(--ios-stroke-soft);
 }
 
-/* Pending inbox: translucent glass grouped cards + pill Allow / Deny actions */
-:root[data-pi-platform="ios"] .pm-inbox-group {
-  margin-top: 16px;
+/* Pending inbox: crisp #303030 + #4f4f4f 24px cards */
+:root[data-pi-platform="ios"][data-pi-form-factor="compact"] .pm-inbox-group {
+  margin-top: 24px;
 }
-:root[data-pi-platform="ios"] .pm-inbox-row {
-  margin: 8px 16px 0;
-  border: 0.75px solid var(--ios-glass-border);
-  border-radius: 20px;
-  background: var(--ios-glass-card);
-  -webkit-backdrop-filter: var(--ios-blur);
-  backdrop-filter: var(--ios-blur);
-  box-shadow: inset 0 0.5px 0 var(--ios-glass-hairline);
+:root[data-pi-platform="ios"][data-pi-form-factor="compact"] .pm-inbox-row {
+  margin: 10px 20px 0;
+  border: 1px solid var(--ios-stroke);
+  border-radius: 24px;
+  corner-shape: round;
+  background: var(--ios-surface);
+  box-shadow: none;
   overflow: hidden;
 }
-:root[data-pi-platform="ios"] .pm-inbox-btn {
+:root[data-pi-platform="ios"][data-pi-form-factor="compact"] .pm-inbox-btn {
   border-radius: 999px;
 }
-:root[data-pi-platform="ios"] .pm-inbox-btn[data-primary] {
+:root[data-pi-platform="ios"][data-pi-form-factor="compact"] .pm-inbox-btn[data-primary] {
   background: var(--ios-azure);
   color: #ffffff;
   border-color: transparent;
   box-shadow: var(--ios-azure-glow);
 }
 
-/* Long-press preview card */
-:root[data-pi-platform="ios"] .pm-card-layer {
-  background: var(--ios-overlay-mask);
-  -webkit-backdrop-filter: blur(8px);
-  backdrop-filter: blur(8px);
+/* Long-press floating context popover: let mobile.css translucent veil & glass menu shine */
+:root[data-pi-platform="ios"][data-pi-form-factor="compact"] .pm-longpress-card {
+  border-radius: 26px;
+  corner-shape: round;
 }
-:root[data-pi-platform="ios"] .pm-longpress-card {
-  border-radius: 24px;
-  border-color: var(--ios-glass-border);
-  background: var(--ios-sheet-bg);
-  -webkit-backdrop-filter: var(--ios-blur-strong);
-  backdrop-filter: var(--ios-blur-strong);
-  box-shadow: var(--ios-glass-shadow);
-}
-
-/* ---------- 4. Chat transcript, user bubbles, code/terminal & approval cards ---------- */
-:root[data-pi-platform="ios"] .pm-session-host [data-pi-shell="phone"][data-pi-page="chat"] {
+:root[data-pi-platform="ios"][data-pi-form-factor="compact"] .pm-longpress-action:focus,
+:root[data-pi-platform="ios"][data-pi-form-factor="compact"] .pm-longpress-action:focus-visible {
+  outline: none;
   background: transparent;
 }
-:root[data-pi-platform="ios"] [data-pi-part="transcript"][data-variant="phone"] {
-  padding-top: 8px;
-  padding-bottom: 20px;
+:root[data-pi-platform="ios"][data-pi-form-factor="compact"] .pm-longpress-action:active {
+  background: rgba(255, 255, 255, 0.11);
+}
+:root[data-pi-platform="ios"][data-pi-theme="light"][data-pi-form-factor="compact"] .pm-longpress-action:active {
+  background: rgba(0, 0, 0, 0.075);
 }
 
-/* User message bubble: elevated rounded pill card (ChatGPT iOS feel) */
-:root[data-pi-platform="ios"] [data-pi-part="user-turn"] > :first-child {
+/* ---------- 4. Chat Transcript, #032837 User Bubble & Crisp Tool Cards ---------- */
+:root[data-pi-platform="ios"][data-pi-form-factor="compact"] .pm-session-host [data-pi-shell="phone"][data-pi-page="chat"] {
+  background: var(--ios-canvas);
+}
+:root[data-pi-platform="ios"][data-pi-form-factor="compact"] [data-pi-part="transcript"][data-variant="phone"] {
+  padding-top: 10px;
+  padding-bottom: 22px;
+}
+
+/* User message bubble: deep ocean teal #032837 (Dark) / soft ice #e4f2f8 (Light) */
+:root[data-pi-platform="ios"][data-pi-form-factor="compact"] [data-pi-part="user-turn"] > :first-child {
   border-radius: 22px;
-  border: 0.75px solid var(--ios-user-bubble-border);
-  background: var(--ios-user-bubble-bg);
-  box-shadow: var(--ios-user-bubble-shadow);
+  corner-shape: round;
+  border: 1px solid var(--ios-user-bubble-border) !important;
+  background: var(--ios-user-bubble) !important;
+  box-shadow: none;
   padding: 11px 16px;
-  -webkit-backdrop-filter: blur(18px) saturate(1.3);
-  backdrop-filter: blur(18px) saturate(1.3);
 }
 
-/* Code blocks, terminal cards, diff cards, and approval cards: frosted obsidian / pearl surfaces */
-:root[data-pi-platform="ios"] [data-pi-part="code-block"],
-:root[data-pi-platform="ios"] [data-pi-part="terminal-card"],
-:root[data-pi-platform="ios"] [data-pi-part="diff-card"] {
-  border-radius: 18px;
-  border-color: var(--ios-glass-border);
+/* Code, terminal, diff & approval cards */
+:root[data-pi-platform="ios"][data-pi-form-factor="compact"] [data-pi-part="code-block"],
+:root[data-pi-platform="ios"][data-pi-form-factor="compact"] [data-pi-part="terminal-card"],
+:root[data-pi-platform="ios"][data-pi-form-factor="compact"] [data-pi-part="diff-card"] {
+  border: 1px solid var(--ios-stroke);
+  border-radius: 20px;
+  corner-shape: round;
   background: var(--ios-code-bg);
-  box-shadow: inset 0 0.5px 0 var(--ios-glass-hairline);
+  box-shadow: none;
 }
-:root[data-pi-platform="ios"] [data-pi-part="approval-card"] {
+:root[data-pi-platform="ios"][data-pi-form-factor="compact"] [data-pi-part="approval-card"] {
+  border: 1px solid var(--ios-stroke);
   border-radius: 24px;
-  border: 0.75px solid var(--ios-glass-border);
-  background: var(--ios-sheet-bg);
-  -webkit-backdrop-filter: var(--ios-blur-strong);
-  backdrop-filter: var(--ios-blur-strong);
-  box-shadow: var(--ios-glass-shadow);
+  corner-shape: round;
+  background: var(--ios-surface);
+  box-shadow: var(--ios-menu-shadow);
 }
-:root[data-pi-platform="ios"] [data-pi-part="approval-card"] [role="radio"],
-:root[data-pi-platform="ios"] [data-pi-part="approval-card"] [role="checkbox"],
-:root[data-pi-platform="ios"] [data-pi-part="approval-card"] .rounded-\(--cw-radius-button\) {
-  border-radius: 14px;
-  background: var(--ios-glass-chip);
-  border-color: var(--ios-glass-border);
+:root[data-pi-platform="ios"][data-pi-form-factor="compact"] [data-pi-part="retry-cancel"] {
+  border: 1px solid var(--ios-stroke);
+  border-radius: 999px;
+  corner-shape: round;
+  background: var(--ios-surface);
+  color: var(--ios-ink);
+}
+:root[data-pi-platform="ios"][data-pi-form-factor="compact"] [data-pi-part="approval-card"] [role="radio"],
+:root[data-pi-platform="ios"][data-pi-form-factor="compact"] [data-pi-part="approval-card"] [role="checkbox"],
+:root[data-pi-platform="ios"][data-pi-form-factor="compact"] [data-pi-part="approval-card"] .rounded-\(--cw-radius-button\) {
+  border-radius: 16px;
+  border-color: var(--ios-stroke);
+  background: var(--ios-surface-active);
 }
 
-/* ---------- 5. Signature Floating Liquid Glass Composer Dock ---------- */
-:root[data-pi-platform="ios"] [data-pi-shell="phone"][data-pi-page="chat"] > [data-pi-dock] {
+/* ---------- 5. Signature 52dp Full-Capsule Composer Dock ---------- */
+:root[data-pi-platform="ios"][data-pi-form-factor="compact"] [data-pi-shell="phone"][data-pi-page="chat"] > [data-pi-dock] {
   position: relative;
   background: transparent;
 }
-:root[data-pi-platform="ios"] [data-pi-shell="phone"][data-pi-page="chat"] > [data-pi-dock]::before {
+:root[data-pi-platform="ios"][data-pi-form-factor="compact"] [data-pi-shell="phone"][data-pi-page="chat"] > [data-pi-dock]::before {
   content: "";
   position: absolute;
   inset: -28px 0 0;
-  background: var(--ios-scrim-fade);
+  background: var(--ios-scrim-up);
   pointer-events: none;
   z-index: 0;
 }
-:root[data-pi-platform="ios"] [data-pi-shell="phone"][data-pi-page="chat"] > [data-pi-dock] > * {
+:root[data-pi-platform="ios"][data-pi-form-factor="compact"] [data-pi-shell="phone"][data-pi-page="chat"] > [data-pi-dock] > * {
   position: relative;
   z-index: 1;
 }
 
-/* Composer pill (single-line) & rounded card (multi-line) */
-:root[data-pi-platform="ios"] [data-slot="pi-follow-up-composer"] {
-  border: 0.75px solid var(--ios-glass-border);
-  background: var(--ios-glass-strong);
-  -webkit-backdrop-filter: var(--ios-blur-strong);
-  backdrop-filter: var(--ios-blur-strong);
-  box-shadow: var(--ios-glass-shadow);
-  transition: border-radius 180ms cubic-bezier(0.32, 0.72, 0, 1), border-color 150ms ease, box-shadow 180ms ease;
+:root[data-pi-platform="ios"][data-pi-form-factor="compact"] [data-slot="pi-follow-up-composer"],
+:root[data-pi-platform="ios"][data-pi-form-factor="compact"] [data-slot="pi-empty-box"] {
+  border: 1px solid var(--ios-stroke);
+  background: var(--ios-surface);
+  box-shadow: none;
+  transition: border-radius 180ms cubic-bezier(0.32, 0.72, 0, 1), border-color 150ms ease;
 }
-:root[data-pi-platform="ios"] [data-slot="pi-follow-up-composer"][data-layered="false"] {
+:root[data-pi-platform="ios"][data-pi-form-factor="compact"] [data-slot="pi-follow-up-composer"][data-layered="false"] {
+  min-height: 52px;
   border-radius: 999px;
   corner-shape: round;
 }
-:root[data-pi-platform="ios"] [data-slot="pi-follow-up-composer"][data-layered="true"] {
+:root[data-pi-platform="ios"][data-pi-form-factor="compact"] [data-slot="pi-follow-up-composer"][data-layered="true"],
+:root[data-pi-platform="ios"][data-pi-form-factor="compact"] [data-slot="pi-empty-box"] {
   border-radius: 26px;
-}
-/* New session empty composer & selectors — match ChatGPT iOS glass world */
-:root[data-pi-platform="ios"] [data-slot="pi-empty-box"] {
-  border-radius: 26px;
-  border: 0.75px solid var(--ios-glass-border);
-  background: var(--ios-glass-strong);
-  -webkit-backdrop-filter: var(--ios-blur-strong);
-  backdrop-filter: var(--ios-blur-strong);
-  box-shadow: var(--ios-glass-shadow);
-}
-:root[data-pi-platform="ios"] [data-cw-id="pi-new-device"],
-:root[data-pi-platform="ios"] [data-cw-id="pi-new-folder"] {
-  border-radius: 999px;
   corner-shape: round;
-  background: var(--ios-glass-chip);
-  border: 0.5px solid var(--ios-glass-border);
-  -webkit-backdrop-filter: blur(20px) saturate(1.35);
-  backdrop-filter: blur(20px) saturate(1.35);
 }
-:root[data-pi-platform="ios"] [data-cw-id="pi-new-plus"] {
-  background: var(--ios-glass-chip);
-  border: 0.5px solid var(--ios-glass-hairline);
-}
-:root[data-pi-platform="ios"] [data-cw-id="pi-new-send"] {
-  background: var(--ios-azure);
-  color: #ffffff;
-  box-shadow: var(--ios-azure-glow);
-}
-:root[data-pi-platform="ios"] [data-slot="pi-follow-up-composer"]:focus-within {
-  border-color: color-mix(in srgb, var(--ios-azure) 42%, var(--ios-glass-border));
-  box-shadow:
-    inset 0 0.75px 0 rgba(255, 255, 255, 0.22),
-    0 0 0 3px color-mix(in srgb, var(--ios-azure) 14%, transparent),
-    0 14px 36px rgba(0, 0, 0, 0.44);
-}
-:root[data-pi-platform="ios"][data-pi-theme="light"] [data-slot="pi-follow-up-composer"]:focus-within {
-  box-shadow:
-    inset 0 0.75px 0 rgba(255, 255, 255, 0.96),
-    0 0 0 3px color-mix(in srgb, var(--ios-azure) 14%, transparent),
-    0 14px 32px -8px rgba(15, 23, 42, 0.16);
+:root[data-pi-platform="ios"][data-pi-form-factor="compact"] [data-slot="pi-follow-up-composer"]:focus-within {
+  border-color: var(--ios-accent-text);
 }
 
-/* Composer + button, model chip, voice mic & vibrant Azure send circle */
-:root[data-pi-platform="ios"] [data-cw-id="pi-composer-plus"],
-:root[data-pi-platform="ios"] [data-cw-id="pi-composer-model"] {
-  background: var(--ios-glass-chip);
-  border: 0.5px solid var(--ios-glass-hairline);
+:root[data-pi-platform="ios"][data-pi-form-factor="compact"] [data-cw-id="pi-composer-plus"],
+:root[data-pi-platform="ios"][data-pi-form-factor="compact"] [data-cw-id="pi-composer-model"],
+:root[data-pi-platform="ios"][data-pi-form-factor="compact"] [data-cw-id="pi-new-device"],
+:root[data-pi-platform="ios"][data-pi-form-factor="compact"] [data-cw-id="pi-new-folder"],
+:root[data-pi-platform="ios"][data-pi-form-factor="compact"] [data-cw-id="pi-new-plus"] {
+  border: 1px solid var(--ios-stroke);
+  border-radius: 999px;
+  corner-shape: round;
+  background: var(--ios-surface-active);
+  color: var(--ios-ink);
 }
-:root[data-pi-platform="ios"] [data-cw-id="pi-composer-send"] {
+/* Slide Over (<= 360px): let the model pill shrink cleanly instead of overlapping the mic button */
+@media (max-width: 360px) {
+  :root[data-pi-platform="ios"][data-pi-form-factor="compact"] [data-slot="pi-follow-up-composer"][data-layered="true"] > div:has([data-cw-id="pi-composer-model"]) {
+    gap: 6px;
+    padding-inline: 8px;
+  }
+  :root[data-pi-platform="ios"][data-pi-form-factor="compact"] [data-slot="pi-follow-up-composer"] [data-cw-id="pi-composer-model"] {
+    width: auto;
+    min-width: 0;
+    max-width: 100%;
+    flex: 0 1 136px;
+  }
+}
+:root[data-pi-platform="ios"][data-pi-form-factor="compact"] [data-cw-id="pi-composer-send"],
+:root[data-pi-platform="ios"][data-pi-form-factor="compact"] [data-cw-id="pi-new-send"] {
   background: var(--ios-azure);
   color: #ffffff;
   box-shadow: var(--ios-azure-glow);
 }
-:root[data-pi-platform="ios"] [data-cw-id="pi-composer-send"]:active {
+:root[data-pi-platform="ios"][data-pi-form-factor="compact"] [data-cw-id="pi-composer-send"]:active {
   background: var(--ios-azure-hover);
   transform: scale(0.93);
 }
-:root[data-pi-platform="ios"] [data-slot="pi-tray"] button {
-  background: var(--ios-glass-bg);
-  border: 0.5px solid var(--ios-glass-border);
+:root[data-pi-platform="ios"][data-pi-form-factor="compact"] [data-slot="pi-tray"] button {
+  border: 1px solid var(--ios-stroke);
   border-radius: 999px;
-  -webkit-backdrop-filter: blur(22px) saturate(1.4);
-  backdrop-filter: blur(22px) saturate(1.4);
-  box-shadow: inset 0 0.5px 0 var(--ios-glass-hairline);
+  corner-shape: round;
+  background: var(--ios-surface);
+  color: var(--ios-ink-2);
+  box-shadow: none;
 }
-:root[data-pi-platform="ios"] [data-pi-composer-popover] {
-  border-radius: 22px;
-  border: 0.75px solid var(--ios-glass-border);
-  background: var(--ios-sheet-bg);
-  -webkit-backdrop-filter: var(--ios-blur-strong);
-  backdrop-filter: var(--ios-blur-strong);
-  box-shadow: var(--ios-glass-shadow);
+:root[data-pi-platform="ios"][data-pi-form-factor="compact"] [data-pi-composer-popover] {
+  border: 1px solid var(--ios-stroke);
+  border-radius: 24px;
+  corner-shape: round;
+  background: var(--ios-surface);
+  box-shadow: var(--ios-menu-shadow);
 }
 
-/* ---------- 6. Bottom Sheets, Dialogs & Popover Menus ---------- */
-:root[data-pi-platform="ios"] [data-pi-sheet-backdrop],
-:root[data-pi-platform="ios"] [data-pi-overlay-layer] > div[aria-hidden],
-:root[data-pi-platform="ios"] [data-pi-dialog] > div[aria-hidden] {
+/* ---------- 6. Sheets & Dialogs ---------- */
+:root[data-pi-platform="ios"][data-pi-form-factor="compact"] [data-pi-sheet-backdrop],
+:root[data-pi-platform="ios"][data-pi-form-factor="compact"] [data-pi-overlay-layer] > div[aria-hidden],
+:root[data-pi-platform="ios"][data-pi-form-factor="compact"] [data-pi-dialog] > div[aria-hidden] {
   background: var(--ios-overlay-mask);
-  -webkit-backdrop-filter: blur(8px);
-  backdrop-filter: blur(8px);
 }
-:root[data-pi-platform="ios"] [data-pi-sheet-card] {
+:root[data-pi-platform="ios"][data-pi-form-factor="compact"] [data-pi-sheet-card] {
+  border-top: 1px solid var(--ios-stroke);
   border-top-left-radius: 28px;
   border-top-right-radius: 28px;
-  border-top: 0.75px solid var(--ios-glass-border);
-  background: var(--ios-sheet-bg);
-  -webkit-backdrop-filter: var(--ios-blur-strong);
-  backdrop-filter: var(--ios-blur-strong);
-  box-shadow: var(--ios-glass-shadow);
+  background: var(--ios-surface);
+  box-shadow: var(--ios-menu-shadow);
 }
-:root[data-pi-platform="ios"] [data-pi-dialog] [role="dialog"] {
+:root[data-pi-platform="ios"][data-pi-form-factor="compact"] [data-pi-dialog] [role="dialog"] {
+  border: 1px solid var(--ios-stroke);
   border-radius: 24px;
-  border: 0.75px solid var(--ios-glass-border);
-  background: var(--ios-sheet-bg);
-  -webkit-backdrop-filter: var(--ios-blur-strong);
-  backdrop-filter: var(--ios-blur-strong);
-  box-shadow: var(--ios-glass-shadow);
+  corner-shape: round;
+  background: var(--ios-surface);
+  box-shadow: var(--ios-menu-shadow);
 }
 
-/* ---------- 7. Login Card, Connecting Stage & Device Hub ---------- */
-:root[data-pi-platform="ios"] [data-pi-login-card] {
-  border-radius: 28px;
-  border: 0.75px solid var(--ios-glass-border);
-  background: var(--ios-glass-card);
-  -webkit-backdrop-filter: var(--ios-blur-strong);
-  backdrop-filter: var(--ios-blur-strong);
-  box-shadow: var(--ios-glass-shadow);
+/* ---------- 7. Login Card & Device Hub ---------- */
+:root[data-pi-platform="ios"][data-pi-form-factor="compact"] [data-pi-login-card] {
+  border: 1px solid var(--ios-stroke);
+  border-radius: 24px;
+  corner-shape: round;
+  background: var(--ios-surface);
+  box-shadow: none;
 }
-:root[data-pi-platform="ios"] [data-pi-login-card] button[type="submit"],
-:root[data-pi-platform="ios"] [data-pi-hub-action="workspace"],
-:root[data-pi-platform="ios"] [data-pi-hub-action="pair"] {
+:root[data-pi-platform="ios"][data-pi-form-factor="compact"] [data-pi-login-card] button[type="submit"],
+:root[data-pi-platform="ios"][data-pi-form-factor="compact"] [data-pi-hub-action="workspace"],
+:root[data-pi-platform="ios"][data-pi-form-factor="compact"] [data-pi-hub-action="pair"],
+:root[data-pi-platform="ios"][data-pi-form-factor="compact"] [data-cw-id="pi-login-paste-link"],
+:root[data-pi-platform="ios"][data-pi-form-factor="compact"] [data-cw-id="pi-login-scan-qr"] {
   border-radius: 999px;
+  corner-shape: round;
 }
-:root[data-pi-platform="ios"] [data-pi-login-card] button[type="submit"]:not(:disabled) {
+:root[data-pi-platform="ios"][data-pi-form-factor="compact"] [data-pi-login-card] button[type="submit"]:not(:disabled) {
   background: var(--ios-azure) !important;
   color: #ffffff !important;
   box-shadow: var(--ios-azure-glow);
 }
-:root[data-pi-platform="ios"] [data-cw-id="pi-login-paste-link"],
-:root[data-pi-platform="ios"] [data-cw-id="pi-login-scan-qr"] {
-  border-radius: 999px;
-  border-color: var(--ios-glass-border);
-  background: var(--ios-glass-chip);
+:root[data-pi-platform="ios"][data-pi-form-factor="compact"] [data-cw-id="pi-login-paste-link"],
+:root[data-pi-platform="ios"][data-pi-form-factor="compact"] [data-cw-id="pi-login-scan-qr"],
+:root[data-pi-platform="ios"][data-pi-form-factor="compact"] [data-cw-id="pi-login-server-input"],
+:root[data-pi-platform="ios"][data-pi-form-factor="compact"] [data-pi-token-field] {
+  border: 1px solid var(--ios-stroke);
+  background: var(--ios-surface-active);
+  color: var(--ios-ink);
 }
-:root[data-pi-platform="ios"] [data-cw-id="pi-login-server-input"],
-:root[data-pi-platform="ios"] [data-pi-token-field] {
-  border-radius: 16px;
-  background: var(--ios-glass-chip);
-  border-color: var(--ios-glass-border);
-}
-
-/* ---------- 8. Mobile Settings (all 13 pages) — Frosted Inset Grouped Glass ---------- */
-:root[data-pi-platform="ios"] [data-pi-settings-mobile] {
-  --st-page-bg: var(--ios-ambient-bg);
-  --st-rail-bg: color-mix(in srgb, var(--ios-ambient-bg) 68%, transparent);
-  --st-card-bg: var(--ios-glass-card);
-  --st-card-border: var(--ios-glass-border);
-  --st-divider: var(--ios-glass-hairline);
-  --st-hairline: var(--ios-glass-hairline);
-  --st-backdrop: var(--ios-blur);
-  --st-menu-bg: var(--ios-sheet-bg);
-  --st-radius-card: 20px;
-  --st-card-highlight: inset 0 0.75px 0 var(--ios-glass-border);
-
-  background-color: var(--ios-ambient-bg);
-  background-image: var(--ios-ambient-clouds);
-  background-repeat: no-repeat;
-}
-:root[data-pi-platform="ios"] [data-pi-settings-mobile] .sm-topbar {
-  border-bottom-color: var(--ios-glass-hairline);
-  background: color-mix(in srgb, var(--ios-ambient-bg) 68%, transparent);
-  -webkit-backdrop-filter: var(--ios-blur);
-  backdrop-filter: var(--ios-blur);
-}
-:root[data-pi-platform="ios"] [data-pi-settings-mobile] .sm-back {
-  position: relative;
-  width: 36px;
-  height: 36px;
-  margin-left: 6px;
-  margin-right: 4px;
+:root[data-pi-platform="ios"][data-pi-form-factor="compact"] [data-cw-id="pi-login-server-input"],
+:root[data-pi-platform="ios"][data-pi-form-factor="compact"] [data-pi-token-field] {
   border-radius: 999px;
   corner-shape: round;
-  background: var(--ios-glass-chip);
-  box-shadow: inset 0 0.5px 0 var(--ios-glass-border);
-  -webkit-backdrop-filter: blur(18px) saturate(1.3);
-  backdrop-filter: blur(18px) saturate(1.3);
 }
-:root[data-pi-platform="ios"] [data-pi-settings-mobile] .sm-back::after {
+
+/* ---------- 8. Mobile Settings (all 13 pages) — Measured ChatGPT Spec ---------- */
+:root[data-pi-platform="ios"][data-pi-form-factor="compact"] [data-pi-settings-mobile],
+:root[data-pi-platform="ios"][data-pi-form-factor="compact"][data-pi-theme="dark"] [data-pi-settings-mobile] {
+  --st-page-bg: #000000;
+  --st-rail-bg: rgba(0, 0, 0, 0.85);
+  --st-card-bg: #303030;
+  --st-card-border: #4f4f4f;
+  --st-divider: #4f4f4f;
+  --st-hairline: #4f4f4f;
+  --st-text-1: #ffffff;
+  --st-text-2: #e5e5e5;
+  --st-text-3: #afafaf;
+  --st-text-4: #afafaf;
+  --st-icon: #ffffff;
+  --st-hover-bg: #3c3c3c;
+  --st-tint-bg: transparent;
+  --st-switch-on: #ffffff;
+  --st-switch-knob-on: #212121;
+  --st-switch-off: #303030;
+  --st-switch-knob: #afafaf;
+  --st-menu-bg: #303030;
+  --st-radius-card: 24px;
+  --st-card-highlight: none;
+
+  position: fixed;
+  background-color: #000000;
+  background-image: none;
+}
+:root[data-pi-platform="ios"][data-pi-form-factor="compact"][data-pi-theme="light"] [data-pi-settings-mobile] {
+  --st-page-bg: #f2f2f7;
+  --st-rail-bg: rgba(242, 242, 247, 0.88);
+  --st-card-bg: #ffffff;
+  --st-card-border: #d1d1d6;
+  --st-divider: #d1d1d6;
+  --st-hairline: #d1d1d6;
+  --st-text-1: #111113;
+  --st-text-2: #2c2c2e;
+  --st-text-3: #5e5e63;
+  --st-text-4: #5e5e63;
+  --st-icon: #111113;
+  --st-hover-bg: #ececf1;
+  --st-tint-bg: transparent;
+  --st-switch-on: #111113;
+  --st-switch-knob-on: #ffffff;
+  --st-switch-off: #e5e5ea;
+  --st-switch-knob: #ffffff;
+  --st-menu-bg: #ffffff;
+  --st-radius-card: 24px;
+  --st-card-highlight: none;
+
+  background-color: #f2f2f7;
+  background-image: none;
+}
+
+/* Floating top bar with 48x48 crisp circular back button & centered title */
+:root[data-pi-platform="ios"][data-pi-form-factor="compact"] [data-pi-settings-mobile] .sm-topbar {
   position: absolute;
-  inset: -4px;
-  content: "";
+  inset: 0 0 auto 0;
+  z-index: 6;
+  justify-content: center;
+  min-height: calc(68px + env(safe-area-inset-top, 0px));
+  padding: env(safe-area-inset-top, 0px) 76px 8px;
+  border-bottom: 0;
+  background: var(--ios-scrim-down);
+  -webkit-backdrop-filter: none;
+  backdrop-filter: none;
+  pointer-events: none;
 }
-:root[data-pi-platform="ios"] [data-pi-settings-mobile] .sm-back:active {
-  background: var(--ios-glass-chip-active);
-  transform: scale(0.92);
-}
-:root[data-pi-platform="ios"] [data-pi-settings-mobile] .sm-card {
-  border: 0.75px solid var(--ios-glass-border);
-  border-radius: 20px;
-  background: var(--ios-glass-card);
-  -webkit-backdrop-filter: var(--ios-blur);
-  backdrop-filter: var(--ios-blur);
-  box-shadow: inset 0 0.75px 0 var(--ios-glass-hairline);
-}
-:root[data-pi-platform="ios"] [data-pi-settings-mobile] .sm-note-action {
+:root[data-pi-platform="ios"][data-pi-form-factor="compact"] [data-pi-settings-mobile] .sm-back {
+  position: absolute;
+  left: 20px;
+  top: calc(env(safe-area-inset-top, 0px) + 10px);
+  width: 48px;
+  height: 48px;
+  margin: 0;
+  border: 1px solid var(--ios-stroke);
   border-radius: 999px;
+  corner-shape: round;
+  background: var(--ios-surface);
+  color: var(--ios-ink);
+  box-shadow: none;
+  pointer-events: auto;
+  transition: transform 140ms cubic-bezier(0.32, 0.72, 0, 1), background-color 140ms ease;
+}
+:root[data-pi-platform="ios"][data-pi-form-factor="compact"] [data-pi-settings-mobile] .sm-back:focus-visible {
+  outline: none;
+  border-color: var(--ios-stroke);
+}
+:root[data-pi-platform="ios"][data-pi-form-factor="compact"] [data-pi-settings-mobile] .sm-back:active {
+  transform: scale(0.93);
+  background: var(--ios-surface-active);
+}
+:root[data-pi-platform="ios"][data-pi-form-factor="compact"] [data-pi-settings-mobile] .sm-topbar-title {
+  color: var(--ios-ink);
+  font-size: 18px;
+  font-weight: 550;
+  letter-spacing: -0.012em;
+  text-align: center;
+}
+
+/* Generous 20px side gutters & 32px vertical spacing between cards */
+:root[data-pi-platform="ios"][data-pi-form-factor="compact"] [data-pi-settings-mobile] .sm-main {
+  padding-top: calc(74px + env(safe-area-inset-top, 0px));
+  padding-bottom: calc(36px + env(safe-area-inset-bottom, 0px));
+}
+:root[data-pi-platform="ios"][data-pi-form-factor="compact"] [data-pi-settings-mobile] .sm-page {
+  padding: 6px calc(20px + env(safe-area-inset-right, 0px)) 32px
+    calc(20px + env(safe-area-inset-left, 0px));
+}
+:root[data-pi-platform="ios"][data-pi-form-factor="compact"] [data-pi-settings-mobile][data-pi-settings-page="index"] .sm-page {
+  padding-bottom: calc(120px + env(safe-area-inset-bottom, 0px));
+}
+:root[data-pi-platform="ios"][data-pi-form-factor="compact"] [data-pi-settings-mobile] .sm-group {
+  margin-top: 32px;
+}
+:root[data-pi-platform="ios"][data-pi-form-factor="compact"] [data-pi-settings-mobile] .sm-page > .sm-group:first-child {
+  margin-top: 6px;
+}
+/* Hide redundant "Mobile" header above the first standalone pill on Settings Index */
+:root[data-pi-platform="ios"][data-pi-form-factor="compact"] [data-pi-settings-mobile] .sm-page[data-sm-page="index"] > .sm-group:first-child > .sm-group-label {
+  display: none;
+}
+:root[data-pi-platform="ios"][data-pi-form-factor="compact"] [data-pi-settings-mobile] .sm-group-label {
+  margin: 0 18px 10px;
+  color: var(--ios-muted);
+  font-size: 14px;
+  font-weight: 450;
+  line-height: 1.35;
+}
+:root[data-pi-platform="ios"][data-pi-form-factor="compact"] [data-pi-settings-mobile] .sm-group-description,
+:root[data-pi-platform="ios"][data-pi-form-factor="compact"] [data-pi-settings-mobile] .sm-group-footnote {
+  margin: 10px 18px 0;
+  color: var(--ios-muted);
+  font-size: 13.5px;
+  line-height: 1.48;
+}
+:root[data-pi-platform="ios"][data-pi-form-factor="compact"] [data-pi-settings-mobile] .sm-group-description {
+  margin: -2px 18px 12px;
+}
+
+/* Unified #303030 + 1px #4f4f4f cards: pure 24px circular arcs; single-row cards become 999px full capsules! */
+:root[data-pi-platform="ios"][data-pi-form-factor="compact"] [data-pi-settings-mobile] .sm-card,
+:root[data-pi-platform="ios"][data-pi-form-factor="compact"] [data-pi-settings-mobile] .sm-stat,
+:root[data-pi-platform="ios"][data-pi-form-factor="compact"] [data-pi-settings-mobile] .sm-nav-card {
+  border: 1px solid var(--ios-stroke);
+  border-radius: 24px;
+  corner-shape: round;
+  background: var(--ios-surface);
+  box-shadow: none;
+}
+:root[data-pi-platform="ios"][data-pi-form-factor="compact"] [data-pi-settings-mobile] .sm-card:has(> :only-child) {
+  border-radius: 999px;
+}
+:root[data-pi-platform="ios"][data-pi-form-factor="compact"] [data-pi-settings-mobile] .sm-card:has(> .sm-field:only-child),
+:root[data-pi-platform="ios"][data-pi-form-factor="compact"] [data-pi-settings-mobile] .sm-card:has(> .sm-accent-row:only-child),
+:root[data-pi-platform="ios"][data-pi-form-factor="compact"] [data-pi-settings-mobile] .sm-card:has(> .sm-action-bar:only-child),
+:root[data-pi-platform="ios"][data-pi-form-factor="compact"] [data-pi-settings-mobile] .sm-card:has(> .sm-device-row:only-child),
+:root[data-pi-platform="ios"][data-pi-form-factor="compact"] [data-pi-settings-mobile] .sm-card:has(> .sm-restart-card-head) {
+  border-radius: 24px;
+}
+
+/* Full-bleed edge-to-edge 1px #4f4f4f horizontal dividers inside multi-row cards */
+:root[data-pi-platform="ios"][data-pi-form-factor="compact"] [data-pi-settings-mobile] .sm-card > * + *,
+:root[data-pi-platform="ios"][data-pi-form-factor="compact"] [data-pi-settings-mobile] .sm-option + .sm-option,
+:root[data-pi-platform="ios"][data-pi-form-factor="compact"] [data-pi-settings-mobile] .sm-index-card > .sm-row + .sm-row {
+  border-top: 1px solid var(--ios-stroke);
+}
+:root[data-pi-platform="ios"][data-pi-form-factor="compact"] [data-pi-settings-mobile] .sm-index-card > .sm-row + .sm-row::before {
+  display: none;
+}
+
+/* Row heights & restrained, super-readable typography (16.5px title, 14px desc, 16px value) */
+:root[data-pi-platform="ios"][data-pi-form-factor="compact"] [data-pi-settings-mobile] .sm-row {
+  min-height: 54px;
+  padding: 13px 20px 13px 18px;
+  gap: 15px;
+}
+:root[data-pi-platform="ios"][data-pi-form-factor="compact"] [data-pi-settings-mobile] .sm-row-copy {
+  gap: 3px;
+}
+:root[data-pi-platform="ios"][data-pi-form-factor="compact"] [data-pi-settings-mobile] .sm-row-title,
+:root[data-pi-platform="ios"][data-pi-form-factor="compact"] [data-pi-settings-mobile] .sm-field-title,
+:root[data-pi-platform="ios"][data-pi-form-factor="compact"] [data-pi-settings-mobile] .sm-option-title,
+:root[data-pi-platform="ios"][data-pi-form-factor="compact"] [data-pi-settings-mobile] .sm-accent-title {
+  color: var(--ios-ink);
+  font-size: 16.5px;
+  font-weight: 450;
+  line-height: 1.32;
+  letter-spacing: -0.01em;
+}
+:root[data-pi-platform="ios"][data-pi-form-factor="compact"] [data-pi-settings-mobile] .sm-row-description,
+:root[data-pi-platform="ios"][data-pi-form-factor="compact"] [data-pi-settings-mobile] .sm-field-description,
+:root[data-pi-platform="ios"][data-pi-form-factor="compact"] [data-pi-settings-mobile] .sm-option-description {
+  color: var(--ios-muted);
+  font-size: 13.5px;
+  line-height: 1.44;
+}
+:root[data-pi-platform="ios"][data-pi-form-factor="compact"] [data-pi-settings-mobile] .sm-value,
+:root[data-pi-platform="ios"][data-pi-form-factor="compact"] [data-pi-settings-mobile] .sm-select-value {
+  color: var(--ios-muted);
+  font-size: 16px;
+  line-height: 1.3;
+}
+:root[data-pi-platform="ios"][data-pi-form-factor="compact"] [data-pi-settings-mobile] .sm-chevron,
+:root[data-pi-platform="ios"][data-pi-form-factor="compact"] [data-pi-settings-mobile] .sm-select-chevron {
+  width: 18px;
+  height: 18px;
+  color: var(--ios-muted);
+}
+:root[data-pi-platform="ios"][data-pi-form-factor="compact"] [data-pi-settings-mobile] .sm-field {
+  padding: 15px 20px;
+}
+:root[data-pi-platform="ios"][data-pi-form-factor="compact"] [data-pi-settings-mobile] .sm-option {
+  min-height: 54px;
+  padding: 12px 20px;
+}
+:root[data-pi-platform="ios"][data-pi-form-factor="compact"] [data-pi-settings-mobile] .sm-note {
+  margin-top: 18px;
+  padding: 0 18px;
+  color: var(--ios-muted);
+  font-size: 13.5px;
+  line-height: 1.5;
+}
+:root[data-pi-platform="ios"][data-pi-form-factor="compact"] [data-pi-settings-mobile] .sm-note[data-settings-write-feedback] {
+  padding: 11px 16px;
+  border-radius: 16px;
+  corner-shape: round;
+  border-color: var(--ios-stroke);
+}
+
+/* Settings Index: clean bare 22px pure-white outline icons directly on #303030 surface */
+:root[data-pi-platform="ios"][data-pi-form-factor="compact"] [data-pi-settings-mobile] .sm-index-card .sm-row {
+  min-height: 54px;
+  padding: 13px 20px 13px 18px;
+  gap: 15px;
+}
+:root[data-pi-platform="ios"][data-pi-form-factor="compact"] [data-pi-settings-mobile] .sm-index-card .sm-row-leading {
+  width: 24px;
+  height: 24px;
+  border-radius: 0;
+  background: transparent;
+  box-shadow: none;
+  color: var(--ios-ink);
+}
+:root[data-pi-platform="ios"][data-pi-form-factor="compact"] [data-pi-settings-mobile] .sm-index-card .sm-row-leading svg {
+  width: 22px;
+  height: 22px;
+}
+
+/* Anchored right-side #303030 + #4f4f4f 24px floating dropdown menu */
+:root[data-pi-platform="ios"][data-pi-form-factor="compact"] [data-pi-settings-mobile] .sm-dropdown-menu {
+  border: 1px solid var(--ios-stroke);
+  border-radius: 24px;
+  corner-shape: round;
+  background: var(--ios-surface);
+  box-shadow: var(--ios-menu-shadow);
+  padding: 6px 0;
+}
+:root[data-pi-platform="ios"][data-pi-form-factor="compact"] [data-pi-settings-mobile] .sm-dropdown-item {
+  min-height: 50px;
+  padding: 12px 20px;
+  color: var(--ios-ink);
+  font-size: 16px;
+  font-weight: 450;
+}
+:root[data-pi-platform="ios"][data-pi-form-factor="compact"] [data-pi-settings-mobile] .sm-dropdown-item:active:not(:disabled) {
+  background: var(--ios-surface-active);
+}
+:root[data-pi-platform="ios"][data-pi-form-factor="compact"] [data-pi-settings-mobile] .sm-dropdown-check {
+  color: var(--ios-ink);
+}
+
+/* Plump 52x32 switches: ON = pure white track + #212121 thumb; OFF = #303030 + visible #4f4f4f ring */
+:root[data-pi-platform="ios"][data-pi-form-factor="compact"] [data-pi-settings-mobile] .sm-switch-track {
+  width: 52px;
+  height: 32px;
+  border-radius: 999px;
+  background: var(--st-switch-off);
+  box-shadow: inset 0 0 0 1.5px var(--ios-stroke);
+}
+:root[data-pi-platform="ios"][data-pi-form-factor="compact"] [data-pi-settings-mobile] .sm-switch.is-on .sm-switch-track {
+  background: var(--st-switch-on);
+  box-shadow: none;
+}
+:root[data-pi-platform="ios"][data-pi-form-factor="compact"] [data-pi-settings-mobile] .sm-switch-thumb {
+  top: 4px;
+  left: 4px;
+  width: 24px;
+  height: 24px;
+  background: var(--st-switch-knob);
+  box-shadow: none;
+}
+:root[data-pi-platform="ios"][data-pi-form-factor="compact"] [data-pi-settings-mobile] .sm-switch.is-on .sm-switch-thumb {
+  transform: translateX(20px);
+  background: var(--st-switch-knob-on);
+}
+
+/* Bottom floating 52px Search settings pill */
+:root[data-pi-platform="ios"][data-pi-form-factor="compact"] [data-pi-settings-mobile] .sm-index-search-wrap {
+  right: 20px;
+  bottom: calc(20px + env(safe-area-inset-bottom, 0px));
+  left: 20px;
+}
+:root[data-pi-platform="ios"][data-pi-form-factor="compact"] [data-pi-settings-mobile] .sm-index-search-wrap::before {
+  content: "";
+  position: fixed;
+  inset: auto 0 0 0;
+  height: calc(122px + env(safe-area-inset-bottom, 0px));
+  background: linear-gradient(
+    to top,
+    var(--ios-canvas) 0%,
+    var(--ios-canvas) 44%,
+    color-mix(in srgb, var(--ios-canvas) 88%, transparent) 72%,
+    transparent 100%
+  );
+  pointer-events: none;
+  z-index: -1;
+}
+:root[data-pi-platform="ios"][data-pi-form-factor="compact"] [data-pi-settings-mobile] .sm-index-search {
+  height: 52px;
+  padding: 0 16px 0 18px;
+  border: 1px solid var(--ios-stroke);
+  border-radius: 999px;
+  corner-shape: round;
+  background: var(--ios-surface);
+  box-shadow: none;
+  -webkit-backdrop-filter: none;
+  backdrop-filter: none;
+}
+:root[data-pi-platform="ios"][data-pi-form-factor="compact"] [data-pi-settings-mobile] .sm-index-search-input {
+  color: var(--ios-ink);
+  font-size: 16.5px;
+}
+:root[data-pi-platform="ios"][data-pi-form-factor="compact"] [data-pi-settings-mobile] .sm-index-search-input::placeholder,
+:root[data-pi-platform="ios"][data-pi-form-factor="compact"] [data-pi-settings-mobile] .sm-index-search-icon {
+  color: var(--ios-muted);
+}
+
+/* Pill buttons, action bars & segmented controls (Appearance font size / Usage period) */
+:root[data-pi-platform="ios"][data-pi-form-factor="compact"] [data-pi-settings-mobile] .sm-action-bar {
+  padding: 15px 20px;
+  gap: 10px;
+}
+:root[data-pi-platform="ios"][data-pi-form-factor="compact"] [data-pi-settings-mobile] .sm-action-bar-btns {
+  gap: 8px;
+}
+:root[data-pi-platform="ios"][data-pi-form-factor="compact"] [data-pi-settings-mobile] .sm-device-action,
+:root[data-pi-platform="ios"][data-pi-form-factor="compact"] [data-pi-settings-mobile] .sm-clear-button,
+:root[data-pi-platform="ios"][data-pi-form-factor="compact"] [data-pi-settings-mobile] .sm-note-action {
+  min-height: 40px;
+  padding: 0 16px;
+  border: 1px solid var(--ios-stroke);
+  border-radius: 999px;
+  corner-shape: round;
+  background: var(--ios-surface-active);
+  color: var(--ios-ink);
+  font-size: 15px;
+  font-weight: 450;
+}
+:root[data-pi-platform="ios"][data-pi-form-factor="compact"] [data-pi-settings-mobile] .sm-segmented {
+  border-radius: 999px;
+  corner-shape: round;
+  padding: 4px;
+  background: var(--ios-canvas);
+  border: 1px solid var(--ios-stroke);
+}
+:root[data-pi-platform="ios"][data-pi-form-factor="compact"] [data-pi-settings-mobile] .sm-segment {
+  border-radius: 999px;
+  corner-shape: round;
+  font-size: 15px;
+  font-weight: 450;
+}
+
+/* ---------- 9. Inline Dialog Notices & Subtle Status Strip ---------- */
+:root[data-pi-platform="ios"][data-pi-form-factor="compact"] [data-pi-notice][data-variant="phone"],
+:root[data-pi-platform="ios"][data-pi-form-factor="tablet-compact"] [data-pi-shell="phone"] [data-pi-notice][data-variant="phone"] {
+  border: 1px solid var(--ios-stroke);
+  border-radius: 20px;
+  corner-shape: round;
+  background: var(--ios-surface);
+  box-shadow: var(--ios-menu-shadow);
+}
+:root[data-pi-platform="ios"][data-pi-form-factor="compact"] [data-pi-notice][data-variant="phone"] > div > button,
+:root[data-pi-platform="ios"][data-pi-form-factor="tablet-compact"] [data-pi-shell="phone"] [data-pi-notice][data-variant="phone"] > div > button {
+  border-radius: 999px;
+}
+:root[data-pi-platform="ios"][data-pi-form-factor="compact"] [data-pi-status-line],
+:root[data-pi-platform="ios"][data-pi-form-factor="tablet-compact"] [data-pi-shell="phone"] [data-pi-status-line] {
+  border-bottom: 1px solid var(--ios-stroke-soft);
+  background: var(--ios-canvas);
 }
 
 @media (prefers-reduced-motion: reduce) {

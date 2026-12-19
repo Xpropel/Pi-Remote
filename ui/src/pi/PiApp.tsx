@@ -1,8 +1,10 @@
 import { useEffect, useLayoutEffect, useRef, useState } from "react"
 import { PiSettingsHost } from "@/pi/hooks/PiSettingsHost"
 import { usePiDevice } from "@/pi/hooks/usePiDevice"
+import { useFormFactor } from "@/pi/tablet/useFormFactor"
 import { usePiTheme } from "@/pi/hooks/usePiTheme"
 import { usePiUiState } from "@/pi/hooks/usePiUiState"
+import { setSidebarDrawerOpen, sidebarDrawerState, toggleSidebarOrDrawer } from "@/pi/hooks/useSidebarDrawer"
 import type { PiMobileNavMode } from "@/pi/mobile/types"
 import type { PiApprovalGateTier } from "@/pi/model/prefs"
 import { PI_UI_IDS } from "@/pi/containers/types"
@@ -12,20 +14,21 @@ import { CursorApp } from "@/pi/variants/cursor/CursorApp"
 import type { VariantAppProps } from "@/pi/variants/types"
 import { TUNNEL_COPY } from "@/relay/devices"
 import { takePairLinkFromLocation } from "@/relay/pairLink"
-import { isIosNative, parseRelayInput, takeViewerTokenFromLocation } from "@/relay/relayEndpoint"
+import { isAndroidNative, isIosNative, parseRelayInput, takeViewerTokenFromLocation } from "@/relay/relayEndpoint"
 import { useRelay } from "@/relay/useRelay"
-import { attachAndroidAppListeners, resolveAndroidBackAction } from "@/platform/android"
+import { attachAndroidAppListeners, resolveAndroidBackAction, resolveDeXShortcut } from "@/platform/android"
 import { androidLiveUpdateRequestPermission, androidLiveUpdateRunDemo } from "@/platform/liveActivity"
 import "@/pi/styles/privacy.css"
 import { t } from "../i18n/index.ts"
 
 /**
  * New UI entry point (index.html, since P7 B1; plan §7.0, P5.3, P5.7): calls useRelay() once; UI state usePiUiState lives here too (preserved across desktop/phone switches).
- * No token -> login, otherwise enters desktop/phone shell at the 1024px breakpoint (PiAppBody, shared with gallery #/live).
+ * No token -> login, otherwise enters desktop/phone shell at the 768px breakpoint (PiAppBody, shared with gallery #/live);
+ * 6-tier `data-pi-form-factor` is maintained by `useFormFactor()` for tablets and foldables.
  * Attention indicators (P5.7): title prefix, completion badge, and sound still reuse the legacy hooks, now wired through PiSettingsHost,
  * which reads local v2 preferences (pi_remote_pi_settings_v2) for notification/away-only/always/badge/sound/privacy behavior,
  * plus default device and shortcuts. P9 "waiting for you" derivation stays in the host (attentionItemsOf is the single source).
- * P6.1 (p6-base): PiRoot runs in product mode (device = usePiDevice(): 1024px breakpoint + useMobileViewport keyboard/visualViewport;
+ * P6.1 (p6-base): PiRoot runs in product mode (device = usePiDevice(): 768px breakpoint + useMobileViewport keyboard/visualViewport;
  * safe areas from env(), root height 100dvh, see PiRoot / pi-theme.css); keyboardOpen passes down to containers.
  * P6.4 (lane a): theme = usePiTheme(prefs.theme); index.html writes the first frame with the same rule, then this hook takes over (live updates + matchMedia for system).
  * Single presentation tree: CursorApp (PiRoot + PiAppBody), wrapped in PiVariantBoundary to catch render errors.
@@ -33,6 +36,7 @@ import { t } from "../i18n/index.ts"
 export default function PiApp() {
   const relay = useRelay()
   const device = usePiDevice()
+  const formFactorState = useFormFactor()
   const [ui, act] = usePiUiState()
   // Local/random-domain one-click QR landing: if opened via `<url>/#t=<viewerToken>`, consume token and clear hash immediately (not kept in address bar/history)
   // to auto-login; preserve any `#pair=` fragment for takePairLinkFromLocation right below.
@@ -133,19 +137,135 @@ export default function PiApp() {
       delete document.documentElement.dataset.piPlatform
     }
   }, [])
+  // iPadOS native UIKeyCommand shortcuts dispatched by PiBridgeViewController (`pi:native-shortcut`).
+  useEffect(() => {
+    if (!isIosNative() || typeof window === "undefined") return
+    const onShortcut = (event: Event) => {
+      const action = (event as CustomEvent<{ action?: string }>).detail?.action
+      if (!action) return
+      const cur = androidStateRef.current
+      switch (action) {
+        case "palette":
+          act.setPaletteOpen(!cur.ui.paletteOpen)
+          break
+        case "new-session":
+          act.newSession()
+          break
+        case "toggle-sidebar":
+          act.toggleSidebar()
+          break
+        case "toggle-pane":
+          act.setPane(cur.ui.pane ? null : "changes")
+          break
+        case "pane:shell":
+          act.setPane("shell")
+          break
+        case "pane:terminal":
+          act.setPane("terminal")
+          break
+        case "pane:changes":
+          act.setPane("changes")
+          break
+        case "pane:file":
+          act.setPane("file")
+          break
+        case "stop":
+          cur.relay.abort()
+          break
+        case "prev-session":
+        case "next-session": {
+          const onlineRooms = cur.relay.rooms.filter((room) => room.online)
+          if (onlineRooms.length < 2) break
+          const idx = onlineRooms.findIndex((room) => room.id === cur.relay.roomId)
+          const delta = action === "next-session" ? 1 : -1
+          const next = onlineRooms[(idx < 0 ? 0 : idx + delta + onlineRooms.length) % onlineRooms.length]
+          if (next) {
+            cur.relay.selectRoom(next.id)
+            act.openSession()
+          }
+          break
+        }
+        default:
+          break
+      }
+    }
+    window.addEventListener("pi:native-shortcut", onShortcut)
+    return () => window.removeEventListener("pi:native-shortcut", onShortcut)
+  }, [act])
   // Native Android lifecycle: hardware/gesture back stack, foreground reconnect, and pi-remote:// deep links.
   const androidStateRef = useRef({
     ui,
     pairEntry,
     isPhone: device.viewport === "phone",
+    formFactor: formFactorState.formFactor,
+    snapshot: formFactorState.snapshot,
     relay,
   })
   androidStateRef.current = {
     ui,
     pairEntry,
     isPhone: device.viewport === "phone",
+    formFactor: formFactorState.formFactor,
+    snapshot: formFactorState.snapshot,
     relay,
   }
+  useEffect(() => {
+    if (!isAndroidNative() || typeof window === "undefined") return
+    const onKeyDown = (event: KeyboardEvent) => {
+      const cur = androidStateRef.current
+      if (cur.formFactor === "compact") return
+      if (cur.snapshot.windowMode !== "dex" && !cur.snapshot.hardwareKeyboardConnected) return
+      const target = event.target as HTMLElement | null
+      const inEditable = Boolean(
+        target && (target.tagName === "INPUT" || target.tagName === "TEXTAREA" || target.isContentEditable),
+      )
+      const shortcut = resolveDeXShortcut(event)
+      if (!shortcut) return
+      if (inEditable && shortcut !== "escape" && shortcut !== "palette") return
+      event.preventDefault()
+      switch (shortcut) {
+        case "palette":
+          act.setPaletteOpen(true)
+          break
+        case "new-session":
+          act.newSession()
+          break
+        case "toggle-sidebar":
+          toggleSidebarOrDrawer(act.toggleSidebar)
+          break
+        case "toggle-pane":
+          act.togglePane()
+          break
+        case "tab-1":
+          act.setPane("changes")
+          break
+        case "tab-2":
+          act.setPane("terminal")
+          break
+        case "tab-3":
+          act.setPane("shell")
+          break
+        case "tab-4":
+          act.setPane("file")
+          break
+        case "abort":
+          void cur.relay.abort()
+          break
+        case "escape": {
+          const drawer = sidebarDrawerState()
+          if (cur.ui.paletteOpen) act.setPaletteOpen(false)
+          else if (cur.ui.dialog) act.closeDialog()
+          else if (cur.ui.sheet) act.closeSheet()
+          else if (cur.ui.menu) act.closeMenu()
+          else if (drawer.active && drawer.open) setSidebarDrawerOpen(false)
+          else if (cur.ui.pane) act.setPane(null)
+          break
+        }
+      }
+    }
+    window.addEventListener("keydown", onKeyDown)
+    return () => window.removeEventListener("keydown", onKeyDown)
+  }, [act])
   useEffect(() => {
     return attachAndroidAppListeners({
       onBack: () => {
@@ -165,6 +285,7 @@ export default function PiApp() {
           }
         }
         const cur = androidStateRef.current
+        const drawer = sidebarDrawerState()
         const action = resolveAndroidBackAction({
           hasPairEntry: !!cur.pairEntry,
           hasMenu: !!cur.ui.menu,
@@ -174,6 +295,8 @@ export default function PiApp() {
           hasSearch: cur.ui.search !== null,
           view: cur.ui.view,
           hasPane: cur.ui.pane !== null,
+          hasTabletOverlayPane: cur.formFactor === "tablet-compact" && cur.ui.pane !== null,
+          hasTabletOverlaySidebar: drawer.active && drawer.open,
           deviceHub: cur.ui.deviceHub,
           phonePage: cur.ui.phonePage,
           isPhone: cur.isPhone,
@@ -204,8 +327,12 @@ export default function PiApp() {
           case "close-subview":
             act.openSession()
             return true
+          case "close-overlay-pane":
           case "close-pane":
             act.setPane(null)
+            return true
+          case "close-overlay-sidebar":
+            setSidebarDrawerOpen(false)
             return true
           case "back-to-list":
             act.setPhonePage("list")

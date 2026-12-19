@@ -12,6 +12,10 @@
 @import "./motion.css";
 /* Comprehensive ChatGPT-inspired iOS 26 (Liquid Glass) layer; scoped to [data-pi-platform="ios"]. */
 @import "./ios-chatgpt.css";
+/* Android tablet, Surface Duo dual-screen, foldable tabletop, and DeX layer; scoped to [data-pi-platform="android"]. */
+@import "../tablet/tablet-android.css";
+/* iPadOS / iPad mini incremental layout layer; scoped to [data-pi-platform="ios"][data-pi-form-factor^="tablet"]. */
+@import "../tablet/tablet-ios.css";
 
 @source "../../components/kit";
 @source "../../components/pi";

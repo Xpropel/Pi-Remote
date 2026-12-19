@@ -1,0 +1,777 @@
+/**
+ * Android Tablet (Landscape-First), Surface Duo Dual-Screen, Foldable Tabletop,
+ * and Samsung DeX App-Grade IDE Layer — crafted directly after `tablet-ios.css`.
+ *
+ * Scoped strictly to `:root[data-pi-platform="android"]` across non-compact
+ * form factors (`tablet-*`, `dual-pane`, `tabletop`) so Android phones (`compact`),
+ * iOS/iPadOS, and Desktop Web remain untouched.
+ *
+ * Design language:
+ *   - Spatial IA: Landscape-first Web-IDE side-by-side workspace — Conversation
+ *     on the left, Files / Terminal / Shell / Changes open in-flow on the right.
+ *     (`dual-pane` puts the physical hinge cleanly between Left Conversation and
+ *     Right Inspector with zero chrome crossing.)
+ *   - Visual Craft: Refined luminous dark OLED `#000000` (dark) / grouped `#F2F2F7`
+ *     (light) canvas under elevated `24px` circular-arc islands with hairline
+ *     strokes and `0.5px` inner top highlights, borderless tactile `34px` header
+ *     circles, segmented capsule pane tabs with floating active pill, `#032837` /
+ *     `#E4F2F8` user bubbles, floating `24px` composer capsule with glowing `#00A6F0`
+ *     azure send button, upward fade scrim, and inset rounded code/terminal/diff cards.
+ */
+
+/* ---------- 1. App-Grade Island Tokens (Dark default + Light) ---------- */
+:root[data-pi-platform="android"]:not([data-pi-form-factor="compact"]),
+:root[data-pi-platform="android"][data-pi-theme="dark"]:not([data-pi-form-factor="compact"]) {
+  --pi-tab-canvas: #000000;
+  --pi-tab-island-main: #0f0f11;
+  --pi-tab-island-side: #161618;
+  --pi-tab-island-pane: #151517;
+  --pi-tab-card: #1e1e21;
+  --pi-tab-card-head: #26262a;
+  --pi-tab-composer: #202024;
+  --pi-tab-pill: #2c2c30;
+  --pi-tab-pill-active: #3a3a40;
+  --pi-tab-stroke: rgba(255, 255, 255, 0.11);
+  --pi-tab-stroke-strong: rgba(255, 255, 255, 0.18);
+  --pi-tab-hairline: rgba(255, 255, 255, 0.08);
+  --pi-tab-shadow-island: 0 8px 28px rgba(0, 0, 0, 0.42), inset 0 0.5px 0 rgba(255, 255, 255, 0.08);
+  --pi-tab-shadow-float: 0 12px 32px rgba(0, 0, 0, 0.54), inset 0 0.5px 0 rgba(255, 255, 255, 0.12);
+  --pi-tab-shadow-tab: 0 1px 4px rgba(0, 0, 0, 0.45);
+  --pi-tab-code-bg: #121215;
+  --pi-tab-user-bubble: #032837;
+  --pi-tab-user-bubble-border: #0e4a62;
+  --pi-tab-azure: #00a6f0;
+  --pi-tab-azure-hover: #14b3fa;
+  --pi-tab-azure-glow:
+    0 8px 24px -8px rgba(0, 166, 240, 0.55),
+    0 2px 8px rgba(0, 0, 0, 0.45);
+  --pi-tab-allow: #16a34a;
+  --pi-tab-deny: #ef4444;
+  --pi-tab-on-accent: #ffffff;
+  --pi-tab-scrim-up: linear-gradient(
+    to top,
+    #0f0f11 0%,
+    rgba(15, 15, 17, 0.9) 48%,
+    rgba(15, 15, 17, 0.25) 82%,
+    transparent 100%
+  );
+
+  --cw-bg: #000000;
+  --cw-surface: #1e1e21;
+  --cw-surface-pane: #151517;
+  --cw-pi-sidebar-island-bg: #161618;
+  --cw-pi-island-border: rgba(255, 255, 255, 0.11);
+  --cw-pi-island-shadow: 0 8px 28px rgba(0, 0, 0, 0.42), inset 0 0.5px 0 rgba(255, 255, 255, 0.08);
+  --cw-divider: rgba(255, 255, 255, 0.09);
+  --cw-border: rgba(255, 255, 255, 0.12);
+  --cw-border-strong: rgba(255, 255, 255, 0.2);
+  --cw-chip-bg: #26262a;
+  --cw-row-hover: rgba(255, 255, 255, 0.07);
+  --cw-row-active: #2c2c32;
+  --cw-code-bg: #121215;
+  --cw-text: #ffffff;
+  --cw-text-2: #e5e5ea;
+  --cw-text-3: #9e9ea7;
+  --cw-pi-text-secondary: #a1a1aa;
+  --cw-pi-accent: #00a6f0;
+  --cw-pi-accent-hover: #14b3fa;
+  --cw-pi-accent-fg: #ffffff;
+  --cw-pi-accent-text: #63a8f8;
+  --cw-pi-topbar-h: 52px;
+
+  --sb-bg: transparent;
+  --sb-main-bg: #000000;
+  --sb-hover-bg: rgba(255, 255, 255, 0.07);
+  --sb-selected-bg: #2c2c32;
+  --sb-selected-shadow: none;
+  --sb-device-bg: #242428;
+  --sb-t1: #ffffff;
+  --sb-t2: #e5e5ea;
+  --sb-t3: #a1a1aa;
+  --sb-t4: #8e8e93;
+  --sb-icon: #e5e5ea;
+  --sb-icon-muted: #9e9ea7;
+}
+
+:root[data-pi-platform="android"][data-pi-theme="light"]:not([data-pi-form-factor="compact"]) {
+  --pi-tab-canvas: #f2f2f7;
+  --pi-tab-island-main: #ffffff;
+  --pi-tab-island-side: #f9f9fc;
+  --pi-tab-island-pane: #fbfbfd;
+  --pi-tab-card: #f5f5f9;
+  --pi-tab-card-head: #ececf2;
+  --pi-tab-composer: #ffffff;
+  --pi-tab-pill: #eeeef3;
+  --pi-tab-pill-active: #ffffff;
+  --pi-tab-stroke: rgba(15, 23, 42, 0.09);
+  --pi-tab-stroke-strong: rgba(15, 23, 42, 0.16);
+  --pi-tab-hairline: rgba(15, 23, 42, 0.06);
+  --pi-tab-shadow-island: 0 4px 18px rgba(15, 23, 42, 0.055), 0 1px 2px rgba(15, 23, 42, 0.03);
+  --pi-tab-shadow-float: 0 10px 28px rgba(15, 23, 42, 0.1), 0 1px 3px rgba(15, 23, 42, 0.05);
+  --pi-tab-shadow-tab: 0 1px 4px rgba(15, 23, 42, 0.12), 0 0.5px 1px rgba(15, 23, 42, 0.06);
+  --pi-tab-code-bg: #f6f6fa;
+  --pi-tab-user-bubble: #e4f2f8;
+  --pi-tab-user-bubble-border: #bddcec;
+  --pi-tab-azure: #0095e8;
+  --pi-tab-azure-hover: #05a1f7;
+  --pi-tab-azure-glow:
+    0 8px 22px -8px rgba(0, 149, 232, 0.46),
+    0 2px 8px rgba(15, 23, 42, 0.1);
+  --pi-tab-allow: #15803d;
+  --pi-tab-deny: #b91c1c;
+  --pi-tab-on-accent: #ffffff;
+  --pi-tab-scrim-up: linear-gradient(
+    to top,
+    #ffffff 0%,
+    rgba(255, 255, 255, 0.92) 48%,
+    rgba(255, 255, 255, 0.25) 82%,
+    transparent 100%
+  );
+
+  --cw-bg: #f2f2f7;
+  --cw-surface: #ffffff;
+  --cw-surface-pane: #fbfbfd;
+  --cw-pi-sidebar-island-bg: #f9f9fc;
+  --cw-pi-island-border: rgba(15, 23, 42, 0.09);
+  --cw-pi-island-shadow: 0 4px 18px rgba(15, 23, 42, 0.055), 0 1px 2px rgba(15, 23, 42, 0.03);
+  --cw-divider: rgba(15, 23, 42, 0.07);
+  --cw-border: rgba(15, 23, 42, 0.1);
+  --cw-border-strong: rgba(15, 23, 42, 0.17);
+  --cw-chip-bg: #eeeef3;
+  --cw-row-hover: rgba(15, 23, 42, 0.045);
+  --cw-row-active: #e8e8ee;
+  --cw-code-bg: #f6f6fa;
+  --cw-text: #111113;
+  --cw-text-2: #2c2c2e;
+  --cw-text-3: #636369;
+  --cw-pi-text-secondary: #5e5e65;
+  --cw-pi-accent: #0095e8;
+  --cw-pi-accent-hover: #05a1f7;
+  --cw-pi-accent-fg: #ffffff;
+  --cw-pi-accent-text: #006fc9;
+  --cw-pi-topbar-h: 52px;
+
+  --sb-bg: transparent;
+  --sb-main-bg: #f2f2f7;
+  --sb-hover-bg: rgba(17, 17, 19, 0.045);
+  --sb-selected-bg: #e8e8ee;
+  --sb-selected-shadow: none;
+  --sb-device-bg: #f0f0f5;
+  --sb-t1: #111113;
+  --sb-t2: #2c2c2e;
+  --sb-t3: #636369;
+  --sb-t4: #6e6e73;
+  --sb-icon: #2c2c2e;
+  --sb-icon-muted: #636369;
+}
+
+/* ---------- 2. Landscape Island Architecture (Left Conversation + Right Files/Terminal) ---------- */
+:root[data-pi-platform="android"][data-pi-form-factor^="tablet"] [data-pi-shell="desktop"],
+:root[data-pi-platform="android"][data-pi-form-factor="dual-pane"] [data-pi-shell="desktop"] {
+  gap: 10px;
+  padding: max(10px, env(safe-area-inset-top, 0px)) max(10px, env(safe-area-inset-right, 0px))
+    max(10px, env(safe-area-inset-bottom, 0px)) max(10px, env(safe-area-inset-left, 0px));
+  background: var(--pi-tab-canvas);
+  color: var(--cw-text);
+  --cw-pi-tablet-rail-w: 58px;
+}
+
+:root[data-pi-platform="android"][data-pi-form-factor="tablet-regular"] [data-pi-shell="desktop"] {
+  --cw-pi-pane-w: clamp(390px, 42vw, 480px);
+}
+:root[data-pi-platform="android"][data-pi-form-factor="tablet-workstation"] [data-pi-shell="desktop"] {
+  --cw-pi-pane-w: clamp(420px, 42vw, 520px);
+}
+@media (min-width: 1320px) {
+  :root[data-pi-platform="android"][data-pi-form-factor="tablet-workstation"] [data-pi-shell="desktop"] {
+    --cw-pi-pane-w: clamp(450px, 37vw, 540px);
+  }
+}
+
+/* Crisp 24px circular-arc floating islands with top 0.5px specular highlight */
+:root[data-pi-platform="android"][data-pi-form-factor^="tablet"] [data-pi-shell="desktop"] .sb-root[data-pi-sidebar],
+:root[data-pi-platform="android"][data-pi-form-factor^="tablet"] [data-pi-shell="desktop"] > [data-pi-main],
+:root[data-pi-platform="android"][data-pi-form-factor^="tablet"] [data-pi-shell="desktop"] > [data-pi-pane],
+:root[data-pi-platform="android"][data-pi-form-factor="dual-pane"] [data-pi-dual-left],
+:root[data-pi-platform="android"][data-pi-form-factor="dual-pane"] [data-pi-pane] {
+  border: 1px solid var(--pi-tab-stroke);
+  border-radius: 24px;
+  corner-shape: round;
+  box-shadow: var(--pi-tab-shadow-island);
+  overflow: hidden;
+}
+:root[data-pi-platform="android"][data-pi-form-factor^="tablet"] [data-pi-shell="desktop"] .sb-root[data-pi-sidebar] {
+  background: var(--pi-tab-island-side);
+}
+:root[data-pi-platform="android"][data-pi-form-factor^="tablet"] [data-pi-shell="desktop"] > [data-pi-main],
+:root[data-pi-platform="android"][data-pi-form-factor="dual-pane"] [data-pi-main] {
+  background: var(--pi-tab-island-main);
+}
+:root[data-pi-platform="android"][data-pi-form-factor^="tablet"] [data-pi-shell="desktop"] > [data-pi-pane],
+:root[data-pi-platform="android"][data-pi-form-factor="dual-pane"] [data-pi-pane] {
+  background: var(--pi-tab-island-pane);
+}
+
+/* Surface Duo / Duo 2 physical dual-pane: strict 3-column grid with blank hinge gap */
+:root[data-pi-platform="android"][data-pi-form-factor="dual-pane"] [data-pi-shell="desktop"][data-pi-dual-pane] {
+  display: grid;
+  grid-template-columns: var(--pi-fold-x, 50%) var(--pi-fold-w, 0px) minmax(0, 1fr);
+  grid-template-rows: minmax(0, 1fr);
+  gap: 0;
+  padding: 0;
+  background: var(--pi-tab-canvas);
+}
+:root[data-pi-platform="android"][data-pi-form-factor="dual-pane"] [data-pi-dual-left] {
+  grid-column: 1;
+  margin: 8px 6px 8px 8px;
+  background: var(--pi-tab-island-main);
+}
+:root[data-pi-platform="android"][data-pi-form-factor="dual-pane"] [data-pi-dual-left] [data-pi-sidebar-slot] {
+  background: var(--pi-tab-island-side);
+  border-right: 1px solid var(--pi-tab-hairline);
+}
+:root[data-pi-platform="android"][data-pi-form-factor="dual-pane"] [data-pi-dual-hinge] {
+  grid-column: 2;
+  width: var(--pi-fold-w, 0px);
+  height: 100%;
+  background: var(--pi-tab-canvas);
+  border: 0;
+  box-shadow: none;
+  pointer-events: none;
+}
+:root[data-pi-platform="android"][data-pi-form-factor="dual-pane"] [data-pi-pane] {
+  grid-column: 3;
+  position: static;
+  width: auto;
+  max-width: none;
+  margin: 8px 8px 8px 6px;
+}
+
+/* Hide redundant desktop toggle/close buttons on Duo where both planes are permanently active */
+:root[data-pi-platform="android"][data-pi-form-factor="dual-pane"] [data-pi-pane-toggle],
+:root[data-pi-platform="android"][data-pi-form-factor="dual-pane"] [data-pi-part="pane-tabs"] button:not([role="tab"]) {
+  display: none;
+}
+
+/* Keep dialogs strictly inside the left conversation plane on Surface Duo */
+:root[data-pi-platform="android"][data-pi-form-factor="dual-pane"] [data-pi-dialog] [role="dialog"] {
+  position: fixed;
+  left: 16px;
+  right: calc(100vw - var(--pi-fold-x, 50%) + 16px);
+  max-width: min(480px, calc(var(--pi-fold-x, 50%) - 32px));
+  margin-inline: auto;
+  border: 1px solid var(--pi-tab-stroke-strong);
+  border-radius: 24px;
+  corner-shape: round;
+  background: var(--pi-tab-card);
+  box-shadow: var(--pi-tab-shadow-float);
+}
+
+/* Workstation defaults to dual-pane (2 cols) only when explicitly unpinned */
+:root[data-pi-platform="android"][data-pi-form-factor="tablet-workstation"]
+  [data-pi-shell="desktop"][data-pi-tablet-pane-pinned="false"]
+  [data-pi-pane] {
+  position: fixed;
+  top: 10px;
+  right: 10px;
+  bottom: 10px;
+  width: min(46vw, 520px);
+  max-width: 560px;
+  z-index: 40;
+  box-shadow: var(--pi-tab-shadow-float);
+}
+
+/* ---------- 3. Touch-First Top Bar & Segmented Capsule Inspector Tabs ---------- */
+:root[data-pi-platform="android"][data-pi-form-factor^="tablet"] [data-pi-topbar="desktop"],
+:root[data-pi-platform="android"][data-pi-form-factor="dual-pane"] [data-pi-topbar="desktop"] {
+  min-height: 54px;
+  padding-inline: 14px;
+  background: var(--pi-tab-island-main);
+  border-bottom: 1px solid var(--pi-tab-hairline);
+}
+:root[data-pi-platform="android"][data-pi-form-factor^="tablet"] [data-pi-topbar="desktop"] [data-pi-title],
+:root[data-pi-platform="android"][data-pi-form-factor="dual-pane"] [data-pi-topbar="desktop"] [data-pi-title] {
+  font-size: 15.5px;
+  font-weight: 600;
+  letter-spacing: -0.015em;
+  min-width: 0;
+}
+:root[data-pi-platform="android"][data-pi-form-factor^="tablet"] [data-pi-topbar="desktop"] button,
+:root[data-pi-platform="android"][data-pi-form-factor="dual-pane"] [data-pi-topbar="desktop"] button {
+  min-width: 34px;
+  min-height: 34px;
+  border-radius: 999px;
+  corner-shape: round;
+  transition: background-color 140ms ease, transform 120ms cubic-bezier(0.32, 0.72, 0, 1);
+}
+:root[data-pi-platform="android"][data-pi-form-factor^="tablet"] [data-pi-topbar="desktop"] button:active,
+:root[data-pi-platform="android"][data-pi-form-factor="dual-pane"] [data-pi-topbar="desktop"] button:active {
+  transform: scale(0.92);
+  background: var(--pi-tab-pill);
+}
+
+/* Right pane header: native segmented capsule tab bar (floating active pill, zero harsh borders) */
+:root[data-pi-platform="android"][data-pi-form-factor^="tablet"] [data-pi-part="pane-tabs"],
+:root[data-pi-platform="android"][data-pi-form-factor="dual-pane"] [data-pi-part="pane-tabs"] {
+  min-height: 54px;
+  padding: 8px 10px;
+  gap: 6px;
+  background: var(--pi-tab-island-pane);
+  border-bottom: 1px solid var(--pi-tab-hairline);
+}
+:root[data-pi-platform="android"][data-pi-form-factor^="tablet"] [data-pi-part="pane-tabs"] [role="tablist"],
+:root[data-pi-platform="android"][data-pi-form-factor="dual-pane"] [data-pi-part="pane-tabs"] [role="tablist"] {
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+  padding: 3px;
+  border: 1px solid var(--pi-tab-stroke);
+  border-radius: 999px;
+  corner-shape: round;
+  background: var(--pi-tab-card);
+  min-width: 0;
+  overflow-x: auto;
+  scrollbar-width: none;
+}
+:root[data-pi-platform="android"][data-pi-form-factor^="tablet"] [data-pi-part="pane-tabs"] [role="tablist"]::-webkit-scrollbar,
+:root[data-pi-platform="android"][data-pi-form-factor="dual-pane"] [data-pi-part="pane-tabs"] [role="tablist"]::-webkit-scrollbar {
+  display: none;
+}
+:root[data-pi-platform="android"][data-pi-form-factor^="tablet"] [data-pi-part="pane-tabs"] [role="tab"],
+:root[data-pi-platform="android"][data-pi-form-factor="dual-pane"] [data-pi-part="pane-tabs"] [role="tab"] {
+  height: 30px;
+  max-width: 146px;
+  padding: 0 11px;
+  border-radius: 999px;
+  corner-shape: round;
+  font-size: 12.5px;
+  font-weight: 550;
+  color: var(--cw-text-3);
+  border: 0;
+  background: transparent;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  flex-shrink: 0;
+  transition: background-color 140ms ease, color 140ms ease, transform 120ms ease;
+}
+:root[data-pi-platform="android"][data-pi-form-factor^="tablet"] [data-pi-part="pane-tabs"] [role="tab"] > span,
+:root[data-pi-platform="android"][data-pi-form-factor="dual-pane"] [data-pi-part="pane-tabs"] [role="tab"] > span {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+:root[data-pi-platform="android"][data-pi-form-factor^="tablet"] [data-pi-part="pane-tabs"] [role="tab"]:last-child,
+:root[data-pi-platform="android"][data-pi-form-factor="dual-pane"] [data-pi-part="pane-tabs"] [role="tab"]:last-child {
+  min-width: 0;
+  flex-shrink: 1;
+}
+:root[data-pi-platform="android"][data-pi-form-factor^="tablet"] [data-pi-part="pane-tabs"] [role="tab"][aria-selected="true"],
+:root[data-pi-platform="android"][data-pi-form-factor="dual-pane"] [data-pi-part="pane-tabs"] [role="tab"][aria-selected="true"] {
+  background: var(--pi-tab-pill-active);
+  color: var(--cw-text);
+  box-shadow: var(--pi-tab-shadow-tab);
+}
+:root[data-pi-platform="android"][data-pi-form-factor^="tablet"] [data-pi-part="pane-tabs"] > button,
+:root[data-pi-platform="android"][data-pi-form-factor^="tablet"] [data-pi-part="pane-tabs"] > div:last-child button {
+  flex: none;
+  width: 34px;
+  height: 34px;
+  border: 1px solid var(--pi-tab-stroke);
+  border-radius: 999px;
+  corner-shape: round;
+  background: var(--pi-tab-card);
+  color: var(--cw-text-2);
+}
+
+/* ---------- 4. App-Grade Conversation Stream, #032837 Bubble & Inset Cards ---------- */
+:root[data-pi-platform="android"][data-pi-form-factor^="tablet"] [data-pi-part="transcript"],
+:root[data-pi-platform="android"][data-pi-form-factor="dual-pane"] [data-pi-part="transcript"] {
+  font-size: 14.5px;
+  line-height: 1.56;
+}
+:root[data-pi-platform="android"][data-pi-form-factor^="tablet"] [data-pi-part="user-turn"] > :first-child,
+:root[data-pi-platform="android"][data-pi-form-factor="dual-pane"] [data-pi-part="user-turn"] > :first-child {
+  border: 1px solid var(--pi-tab-user-bubble-border) !important;
+  border-radius: 20px;
+  corner-shape: round;
+  background: var(--pi-tab-user-bubble) !important;
+  box-shadow: none;
+  padding: 11px 16px;
+}
+
+/* Inset rounded cards for code, terminal, diffs & approval rows */
+:root[data-pi-platform="android"][data-pi-form-factor^="tablet"] [data-pi-part="code-block"],
+:root[data-pi-platform="android"][data-pi-form-factor^="tablet"] [data-pi-part="terminal-card"],
+:root[data-pi-platform="android"][data-pi-form-factor^="tablet"] [data-pi-part="diff-card"],
+:root[data-pi-platform="android"][data-pi-form-factor="dual-pane"] [data-pi-part="code-block"],
+:root[data-pi-platform="android"][data-pi-form-factor="dual-pane"] [data-pi-part="terminal-card"],
+:root[data-pi-platform="android"][data-pi-form-factor="dual-pane"] [data-pi-part="diff-card"] {
+  border: 1px solid var(--pi-tab-stroke);
+  border-radius: 18px;
+  corner-shape: round;
+  background: var(--pi-tab-code-bg);
+  box-shadow: none;
+  overflow: hidden;
+}
+:root[data-pi-platform="android"][data-pi-form-factor^="tablet"] [data-pi-part="approval-card"],
+:root[data-pi-platform="android"][data-pi-form-factor="dual-pane"] [data-pi-part="approval-card"] {
+  border: 1px solid var(--pi-tab-stroke-strong);
+  border-radius: 22px;
+  corner-shape: round;
+  background: var(--pi-tab-card);
+  box-shadow: var(--pi-tab-shadow-float);
+}
+
+/* Right pane subtle inner card polish (Changes, Terminal, File preview) */
+:root[data-pi-platform="android"][data-pi-form-factor^="tablet"] [data-pi-pane] [data-pi-part="code-block"],
+:root[data-pi-platform="android"][data-pi-form-factor^="tablet"] [data-pi-pane] [data-pi-part="diff-card"],
+:root[data-pi-platform="android"][data-pi-form-factor^="tablet"] [data-pi-pane] [data-pi-part="terminal-card"],
+:root[data-pi-platform="android"][data-pi-form-factor="dual-pane"] [data-pi-pane] [data-pi-part="code-block"],
+:root[data-pi-platform="android"][data-pi-form-factor="dual-pane"] [data-pi-pane] [data-pi-part="diff-card"],
+:root[data-pi-platform="android"][data-pi-form-factor="dual-pane"] [data-pi-pane] [data-pi-part="terminal-card"] {
+  border-radius: 16px;
+}
+:root[data-pi-platform="android"][data-pi-form-factor^="tablet"] [data-pi-pane] ::-webkit-scrollbar,
+:root[data-pi-platform="android"][data-pi-form-factor^="tablet"] [data-pi-main] ::-webkit-scrollbar,
+:root[data-pi-platform="android"][data-pi-form-factor="dual-pane"] [data-pi-pane] ::-webkit-scrollbar,
+:root[data-pi-platform="android"][data-pi-form-factor="dual-pane"] [data-pi-main] ::-webkit-scrollbar {
+  width: 6px;
+  height: 6px;
+}
+:root[data-pi-platform="android"][data-pi-form-factor^="tablet"] [data-pi-pane] ::-webkit-scrollbar-thumb,
+:root[data-pi-platform="android"][data-pi-form-factor^="tablet"] [data-pi-main] ::-webkit-scrollbar-thumb,
+:root[data-pi-platform="android"][data-pi-form-factor="dual-pane"] [data-pi-pane] ::-webkit-scrollbar-thumb,
+:root[data-pi-platform="android"][data-pi-form-factor="dual-pane"] [data-pi-main] ::-webkit-scrollbar-thumb {
+  background: var(--pi-tab-stroke-strong);
+  border-radius: 999px;
+}
+
+/* ---------- 5. Elevated Floating 24px Composer Capsule & #00A6F0 Azure Action ---------- */
+:root[data-pi-platform="android"][data-pi-form-factor^="tablet"] [data-pi-shell="desktop"] [data-pi-dock],
+:root[data-pi-platform="android"][data-pi-form-factor="dual-pane"] [data-pi-shell="desktop"] [data-pi-dock] {
+  position: relative;
+  padding-top: 8px;
+  padding-bottom: 14px;
+  margin-bottom: var(--pi-kb-inset, 0px);
+}
+:root[data-pi-platform="android"][data-pi-form-factor^="tablet"] [data-pi-shell="desktop"] [data-pi-dock]::before,
+:root[data-pi-platform="android"][data-pi-form-factor="dual-pane"] [data-pi-shell="desktop"] [data-pi-dock]::before {
+  content: "";
+  position: absolute;
+  inset: -24px 0 0;
+  background: var(--pi-tab-scrim-up);
+  pointer-events: none;
+  z-index: 0;
+}
+:root[data-pi-platform="android"][data-pi-form-factor^="tablet"] [data-pi-shell="desktop"] [data-pi-dock] > *,
+:root[data-pi-platform="android"][data-pi-form-factor="dual-pane"] [data-pi-shell="desktop"] [data-pi-dock] > * {
+  position: relative;
+  z-index: 1;
+}
+
+:root[data-pi-platform="android"][data-pi-form-factor^="tablet"] [data-slot="pi-follow-up-composer"],
+:root[data-pi-platform="android"][data-pi-form-factor^="tablet"] [data-slot="pi-empty-box"],
+:root[data-pi-platform="android"][data-pi-form-factor="dual-pane"] [data-slot="pi-follow-up-composer"],
+:root[data-pi-platform="android"][data-pi-form-factor="dual-pane"] [data-slot="pi-empty-box"] {
+  border: 1px solid var(--pi-tab-stroke-strong);
+  border-radius: 24px;
+  corner-shape: round;
+  background: var(--pi-tab-composer);
+  box-shadow: var(--pi-tab-shadow-float);
+  transition: border-color 150ms ease, box-shadow 150ms ease;
+}
+:root[data-pi-platform="android"][data-pi-form-factor^="tablet"] [data-slot="pi-follow-up-composer"]:focus-within,
+:root[data-pi-platform="android"][data-pi-form-factor="dual-pane"] [data-slot="pi-follow-up-composer"]:focus-within {
+  border-color: var(--cw-pi-accent-text);
+}
+:root[data-pi-platform="android"][data-pi-form-factor^="tablet"] [data-cw-id="pi-composer-plus"],
+:root[data-pi-platform="android"][data-pi-form-factor^="tablet"] [data-cw-id="pi-composer-model"],
+:root[data-pi-platform="android"][data-pi-form-factor="dual-pane"] [data-cw-id="pi-composer-plus"],
+:root[data-pi-platform="android"][data-pi-form-factor="dual-pane"] [data-cw-id="pi-composer-model"] {
+  border: 1px solid var(--pi-tab-stroke);
+  border-radius: 999px;
+  corner-shape: round;
+  background: var(--pi-tab-pill);
+  color: var(--cw-text);
+}
+:root[data-pi-platform="android"][data-pi-form-factor^="tablet"] [data-cw-id="pi-composer-send"]:not(:disabled),
+:root[data-pi-platform="android"][data-pi-form-factor^="tablet"] [data-cw-id="pi-new-send"]:not(:disabled),
+:root[data-pi-platform="android"][data-pi-form-factor="dual-pane"] [data-cw-id="pi-composer-send"]:not(:disabled),
+:root[data-pi-platform="android"][data-pi-form-factor="dual-pane"] [data-cw-id="pi-new-send"]:not(:disabled) {
+  background: var(--pi-tab-azure) !important;
+  color: #ffffff !important;
+  box-shadow: var(--pi-tab-azure-glow);
+}
+:root[data-pi-platform="android"][data-pi-form-factor^="tablet"] [data-slot="pi-tray"] button,
+:root[data-pi-platform="android"][data-pi-form-factor="dual-pane"] [data-slot="pi-tray"] button {
+  height: 32px;
+  padding-inline: 12px;
+  border: 1px solid var(--pi-tab-stroke);
+  border-radius: 999px;
+  corner-shape: round;
+  background: var(--pi-tab-card);
+  color: var(--cw-text-2);
+  font-size: 12.5px;
+  font-weight: 500;
+}
+
+/* Inline dock notices stay cleanly inside the conversation island */
+:root[data-pi-platform="android"][data-pi-form-factor^="tablet"] [data-pi-shell="desktop"] [data-pi-notice-slot],
+:root[data-pi-platform="android"][data-pi-form-factor="dual-pane"] [data-pi-shell="desktop"] [data-pi-notice-slot] {
+  top: auto;
+  bottom: 92px;
+}
+
+/* ---------- 6. App-Grade Sidebar Search, Active Pills & Touch Rows ---------- */
+:root[data-pi-platform="android"][data-pi-form-factor^="tablet"] [data-pi-sidebar] .sb-searchbar,
+:root[data-pi-platform="android"][data-pi-form-factor^="tablet"] [data-pi-sidebar] [role="search"] input,
+:root[data-pi-platform="android"][data-pi-form-factor^="tablet"] [data-pi-sidebar] .sb-devrow,
+:root[data-pi-platform="android"][data-pi-form-factor^="tablet"] [data-pi-sidebar] .sb-newpill {
+  border-radius: 999px;
+}
+:root[data-pi-platform="android"][data-pi-form-factor^="tablet"] [data-pi-sidebar] button,
+:root[data-pi-platform="android"][data-pi-form-factor^="tablet"] [data-pi-sidebar] a {
+  border-radius: 14px;
+}
+:root[data-pi-platform="android"][data-pi-form-factor^="tablet"] [data-pi-sidebar] .sb-row {
+  min-height: 36px;
+}
+
+/* Right inspector panel cap only when floating in tablet-compact (`700-1023px`) */
+:root[data-pi-platform="android"][data-pi-form-factor="tablet-compact"] [data-pi-pane][data-floating] {
+  top: 10px;
+  right: 10px;
+  bottom: 10px;
+  max-width: 52vw;
+  border: 1px solid var(--pi-tab-stroke-strong);
+  border-radius: 24px;
+  corner-shape: round;
+  box-shadow: var(--pi-tab-shadow-float);
+}
+
+/* Spacious reading width when right pane is closed */
+:root[data-pi-platform="android"][data-pi-form-factor="tablet-regular"] [data-pi-root] {
+  --cw-pi-chat-max-w: 740px;
+}
+:root[data-pi-platform="android"][data-pi-form-factor="tablet-workstation"] [data-pi-root] {
+  --cw-pi-chat-max-w: 780px;
+}
+@media (min-width: 1320px) {
+  :root[data-pi-platform="android"][data-pi-form-factor="tablet-workstation"] [data-pi-root] {
+    --cw-pi-chat-max-w: 840px;
+  }
+}
+
+/* Resize handle generous touch/S Pen hit area */
+:root[data-pi-platform="android"][data-pi-form-factor^="tablet"] [data-pi-resize-handle],
+:root[data-pi-platform="android"][data-pi-form-factor="dual-pane"] [data-pi-resize-handle] {
+  position: relative;
+}
+:root[data-pi-platform="android"][data-pi-form-factor^="tablet"] [data-pi-resize-handle]::after,
+:root[data-pi-platform="android"][data-pi-form-factor="dual-pane"] [data-pi-resize-handle]::after {
+  content: "";
+  position: absolute;
+  inset: 0 -7px;
+  pointer-events: auto;
+}
+
+/* Trackpad / mouse cursor polish when DeX or Bluetooth keyboard+mouse is attached */
+@media (hover: hover) {
+  :root[data-pi-platform="android"][data-pi-form-factor^="tablet"] [data-pi-resize-handle],
+  :root[data-pi-platform="android"][data-pi-form-factor="dual-pane"] [data-pi-resize-handle] {
+    cursor: col-resize;
+  }
+}
+
+/* Prevent horizontal swipe-to-archive accidents when hovering/writing with S Pen / fine pointer */
+@media (any-pointer: fine) {
+  :root[data-pi-platform="android"][data-pi-form-factor^="tablet"] .pm-swipe-row {
+    touch-action: pan-y;
+  }
+}
+
+/* Smooth settings width on tablet */
+:root[data-pi-platform="android"][data-pi-form-factor^="tablet"] [data-pi-settings-mobile] .sm-page {
+  max-width: 720px;
+  margin-inline: auto;
+}
+
+/* ---------- 7. Foldable Tabletop Console (`tabletop`) — Matching Island Craft ---------- */
+:root[data-pi-platform="android"][data-pi-form-factor="tabletop"] .pi-tabletop-shell {
+  display: grid;
+  grid-template-rows: var(--pi-fold-y, 50%) var(--pi-fold-h, 0px) minmax(0, 1fr);
+  grid-template-columns: minmax(0, 1fr);
+  width: 100%;
+  height: 100%;
+  overflow: hidden;
+  background: var(--pi-tab-canvas);
+}
+:root[data-pi-platform="android"][data-pi-form-factor="tabletop"] .pi-tabletop-display {
+  grid-row: 1;
+  min-height: 0;
+  margin: 8px 8px 4px;
+  border: 1px solid var(--pi-tab-stroke);
+  border-radius: 24px;
+  corner-shape: round;
+  background: var(--pi-tab-island-main);
+  box-shadow: var(--pi-tab-shadow-island);
+  overflow-y: auto;
+  overscroll-behavior: contain;
+}
+:root[data-pi-platform="android"][data-pi-form-factor="tabletop"] .pi-tabletop-hinge {
+  grid-row: 2;
+  height: var(--pi-fold-h, 0px);
+  width: 100%;
+  background: var(--pi-tab-canvas);
+  border: 0;
+  box-shadow: none;
+  pointer-events: none;
+}
+:root[data-pi-platform="android"][data-pi-form-factor="tabletop"] .pi-tabletop-dock {
+  grid-row: 3;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  margin: 4px 8px max(8px, env(safe-area-inset-bottom, 0px));
+  padding: 14px 16px;
+  border: 1px solid var(--pi-tab-stroke);
+  border-radius: 24px;
+  corner-shape: round;
+  background: var(--pi-tab-island-pane);
+  box-shadow: var(--pi-tab-shadow-island);
+  overflow-y: auto;
+  color: var(--cw-text);
+}
+
+.pi-tabletop-dock {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  padding: 14px 16px;
+}
+.pi-tabletop-approval {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 12px 16px;
+  border-radius: 20px;
+  border: 1px solid var(--pi-tab-stroke-strong, var(--cw-border));
+  background: var(--pi-tab-card, var(--cw-surface));
+  box-shadow: var(--pi-tab-shadow-float);
+}
+.pi-tabletop-approval-copy {
+  min-width: 0;
+  flex: 1 1 auto;
+}
+.pi-tabletop-approval-kicker {
+  font-size: 11px;
+  font-weight: 600;
+  letter-spacing: 0.03em;
+  color: var(--cw-pi-accent-text, var(--cw-pi-accent));
+}
+.pi-tabletop-approval-title {
+  margin-top: 2px;
+  font-size: 14.5px;
+  font-weight: 600;
+  color: var(--cw-text);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.pi-tabletop-approval-detail {
+  margin-top: 2px;
+  font-family: var(--cw-font-mono, ui-monospace, monospace);
+  font-size: 12px;
+  color: var(--cw-text-3);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.pi-tabletop-approval-actions {
+  display: flex;
+  gap: 8px;
+  flex: none;
+}
+.pi-tabletop-btn {
+  min-width: 84px;
+  min-height: 48px;
+  padding: 0 18px;
+  border-radius: 999px;
+  border: 1px solid transparent;
+  font-size: 14.5px;
+  font-weight: 600;
+  cursor: pointer;
+}
+.pi-tabletop-btn-deny {
+  background: var(--pi-tab-pill, transparent);
+  border-color: var(--pi-tab-stroke-strong, var(--cw-border));
+  color: var(--pi-tab-deny, var(--cw-text));
+}
+.pi-tabletop-btn-allow {
+  background: var(--pi-tab-allow, var(--cw-pi-accent));
+  color: var(--pi-tab-on-accent, var(--cw-pi-accent-fg));
+}
+.pi-tabletop-keypad {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+.pi-tabletop-key {
+  min-width: 48px;
+  min-height: 48px;
+  padding: 0 12px;
+  border-radius: 14px;
+  border: 1px solid var(--pi-tab-stroke, var(--cw-divider));
+  background: var(--pi-tab-card, var(--cw-surface));
+  color: var(--cw-text);
+  font-family: var(--cw-font-mono, ui-monospace, monospace);
+  font-size: 13px;
+  font-weight: 500;
+  font-variant-numeric: tabular-nums;
+  cursor: pointer;
+}
+.pi-tabletop-key.is-armed {
+  border-color: var(--cw-pi-accent-text, var(--cw-pi-accent));
+  background: var(--pi-tab-pill-active, var(--cw-surface));
+  color: var(--cw-pi-accent-text, var(--cw-pi-accent));
+}
+.pi-tabletop-slashes {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+.pi-tabletop-chip {
+  min-height: 36px;
+  padding: 0 14px;
+  border-radius: 999px;
+  border: 1px solid var(--pi-tab-stroke, var(--cw-divider));
+  background: var(--pi-tab-card, transparent);
+  color: var(--cw-text-2);
+  font-family: var(--cw-font-mono, ui-monospace, monospace);
+  font-size: 12.5px;
+  font-weight: 500;
+  cursor: pointer;
+}
+.pi-tabletop-composer {
+  min-width: 0;
+}
+
+/* ---------- 8. Samsung DeX & Hardware Keyboard Focus Rings ---------- */
+:root[data-pi-platform="android"]:is([data-pi-window-mode="dex"], [data-pi-hw-keyboard="true"])
+  :is(button, a, [role="tab"]):focus-visible {
+  outline: 2px solid var(--pi-tab-azure);
+  outline-offset: 2px;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  :root[data-pi-platform="android"] [data-pi-topbar="desktop"] button,
+  :root[data-pi-platform="android"] [data-pi-part="pane-tabs"] [role="tab"],
+  :root[data-pi-platform="android"] [data-slot="pi-follow-up-composer"],
+  :root[data-pi-platform="android"] .pi-tabletop-key,
+  :root[data-pi-platform="android"] .pi-tabletop-btn {
+    transition: none;
+  }
+}

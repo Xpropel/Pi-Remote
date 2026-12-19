@@ -54,6 +54,7 @@ function makeCtl(tmux, extra = {}) {
   const logs = [];
   const ctl = new attach.AttachController({
     platform: "linux",
+    launcher: "tmux",
     relay: "ws://127.0.0.1:7001",
     deviceId: "dev-linux",
     projects: [app],
@@ -78,17 +79,17 @@ function makeCtl(tmux, extra = {}) {
 }
 
 test("buildSpawnSpec (tmux): escapes trailing ; as \\;, appends remain-on-exit failed on >=3.2, returns session name", () => {
-  const spec = attach.buildSpawnSpec({ cwd: "/srv/a b;", sessionPath: "/s/x;", startPi: "/k/start-pi.sh", platform: "linux", keepFailed: true });
+  const spec = attach.buildSpawnSpec({ cwd: "/srv/a b;", sessionPath: "/s/x;", startPi: "/k/start-pi.sh", platform: "linux", launcher: "tmux", keepFailed: true });
   const name = spec.tmuxSession;
   assert.match(name, /^pi-a_b_-[a-z0-9]+$/);
   assert.deepEqual(spec.args, [
     "new-session", "-d", "-s", name, "-c", "/srv/a b\\;", "/bin/bash", "/k/start-pi.sh", "--session", "/s/x\\;",
     ";", "set-option", "-w", "-t", `=${name}:`, "remain-on-exit", "failed",
   ]);
-  const old = attach.buildSpawnSpec({ cwd: "/srv/app", startPi: "/k/start-pi.sh", platform: "linux" });
+  const old = attach.buildSpawnSpec({ cwd: "/srv/app", startPi: "/k/start-pi.sh", platform: "linux", launcher: "tmux" });
   assert.equal(old.args.includes("remain-on-exit"), false, "omitted by default because tmux < 3.2 lacks 'failed'");
-  const mac = attach.buildSpawnSpec({ cwd: "/Users/user/app", startPi: "/k/start-pi.sh", platform: "darwin", scriptDir: os.tmpdir(), keepFailed: true });
-  assert.equal(mac.file, "open", "macOS defaults to Terminal, unaffected");
+  const mac = attach.buildSpawnSpec({ cwd: "/Users/user/app", startPi: "/k/start-pi.sh", platform: "darwin", launcher: "terminal", scriptDir: os.tmpdir(), keepFailed: true });
+  assert.equal(mac.file, "open", "macOS Terminal launcher remains intact");
   assert.equal(mac.tmuxSession, undefined);
 });
 
@@ -226,6 +227,7 @@ test("Windows new console: arms online waiter; timeout and non-zero exit both re
     const frames = [];
     const ctl = new attach.AttachController({
       platform: "win32",
+      launcher: "console",
       relay: "ws://127.0.0.1:7001",
       deviceId: "dev-win",
       projects: ["D:\\work\\app"],

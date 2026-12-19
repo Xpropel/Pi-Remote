@@ -4,6 +4,7 @@ import { hydrateAutoEnv } from "./auto-online";
 import { ASK_USER_PARAMETERS, ASK_USER_TOOL_NAME } from "./dialog-approval";
 import { loadDeviceKey } from "./crypto";
 import { Bridge } from "./bridge";
+import { bridgeScheduleIdleKill } from "./bridge-sync";
 
 export default function (pi: any) {
   const autoProfile = hydrateAutoEnv(process.env);
@@ -83,6 +84,12 @@ export default function (pi: any) {
   try {
     pi.on("input", (event: any, ctx: any) => {
       if (ctx) bridge.ctx = ctx;
+      bridge.pendingRetryError = null;
+      bridge.syntheticRetryAttempt = 0;
+      bridge.syntheticRetryActive = false;
+      bridge.lastRetryError = null;
+      bridge.idleKillAt = null;
+      if (bridge.idleKillTimer) { clearTimeout(bridge.idleKillTimer); bridge.idleKillTimer = null; }
       try { bridge.noteQueuedInput(event); } catch (e: any) { log("Failed to queue input:", e?.message); }
       return undefined;
     });
@@ -100,6 +107,10 @@ export default function (pi: any) {
       // At turn end pi flushes pending bashExecution / custom messages (without message_end): reconcile the mirror once.
       bridge.scheduleProbe(400);
       try { bridge.noteManifestActivity(); } catch {}
+      if (!bridge.syntheticRetryActive && !bridge.pendingRetryError) {
+        bridge.lastReplyAt = Date.now();
+        try { bridgeScheduleIdleKill(bridge); } catch {}
+      }
     });
   } catch {}
   try {
@@ -112,7 +123,7 @@ export default function (pi: any) {
   } catch {}
   try {
     pi.on("agent_end", (ev: any) => {
-      if (ev && ev.willRetry) return; // Auto-retrying: still busy.
+      if ((ev && ev.willRetry) || bridge.syntheticRetryActive || bridge.pendingRetryError) return; // Auto-retrying: still busy.
       try {
         const ctx: any = bridge.ctx;
         if (ctx && typeof ctx.isIdle === "function") bridge.setBusy(!ctx.isIdle());

@@ -26,12 +26,12 @@ import { t, tpl } from "../../../../i18n/index.ts"
 
 function EntryIcon({ page }: { page: MobileSettingsDestination }) {
   if (page === "interaction") {
-    return <PanelLeft size={17} strokeWidth={1.8} aria-hidden="true" className="sm-index-icon" />
+    return <PanelLeft size={22} strokeWidth={1.75} aria-hidden="true" className="sm-index-icon" />
   }
-  return <SettingsIcon name={SETTINGS_PAGE_META[page].icon} size={17} />
+  return <SettingsIcon name={SETTINGS_PAGE_META[page].icon} size={22} />
 }
 
-export function MobileIndexPage({ onNavigate }: { onNavigate: (page: MobileSettingsPageId) => void }) {
+export function MobileIndexPage({ onNavigate, query = "" }: { onNavigate: (page: MobileSettingsPageId) => void; query?: string }) {
   const { p, act } = useSettings()
   const restart = useSettingsPiRestart(p.relay, act.notify)
   const piUpdate = useSettingsPiUpdate(p.relay, act.notify, { autoCheck: false })
@@ -75,9 +75,20 @@ export function MobileIndexPage({ onNavigate }: { onNavigate: (page: MobileSetti
   })
 
   const native = isNativeApp()
+  const needle = query.trim().toLowerCase()
+  const filteredGroups = MOBILE_INDEX_GROUPS.map((group) => {
+    const entries = group.entries.filter((page) => {
+      if (native && page === "shortcuts") return false
+      if (!needle) return true
+      const label = MOBILE_SETTINGS_PAGE_LABELS[page].toLowerCase()
+      return label.includes(needle) || page.toLowerCase().includes(needle) || (group.label ?? "").toLowerCase().includes(needle)
+    })
+    return { ...group, entries }
+  }).filter((group) => group.entries.length > 0)
+
   return (
     <MobilePageBody page="index">
-      {showUpdateCard ? (
+      {!needle && showUpdateCard ? (
         <MobileGroup label={t("Pi upgrade")} stacked>
           <MobileCard className="sm-restart-card">
             <div className="sm-restart-card-head">
@@ -98,7 +109,7 @@ export function MobileIndexPage({ onNavigate }: { onNavigate: (page: MobileSetti
           </MobileCard>
         </MobileGroup>
       ) : null}
-      {showRestartCard ? (
+      {!needle && showRestartCard ? (
         <MobileGroup label={t("Run & restart")} stacked>
           <MobileCard className="sm-restart-card">
             <div className="sm-restart-card-head">
@@ -122,13 +133,11 @@ export function MobileIndexPage({ onNavigate }: { onNavigate: (page: MobileSetti
           </MobileCard>
         </MobileGroup>
       ) : null}
-      {MOBILE_INDEX_GROUPS.map((group) => {
-        const entries = native ? group.entries.filter((page) => page !== "shortcuts") : group.entries
-        if (entries.length === 0) return null
-        return (
+      {filteredGroups.length > 0 ? (
+        filteredGroups.map((group) => (
           <MobileGroup key={group.id} label={group.label} stacked>
             <MobileCard className="sm-index-card">
-              {entries.map((page) => (
+              {group.entries.map((page) => (
                 <MobileActionRow
                   key={page}
                   title={MOBILE_SETTINGS_PAGE_LABELS[page]}
@@ -138,11 +147,15 @@ export function MobileIndexPage({ onNavigate }: { onNavigate: (page: MobileSetti
               ))}
             </MobileCard>
           </MobileGroup>
-        )
-      })}
-      <p className="sm-note">
-        {native ? t("Settings are stored only in this app; transcripts stay on your connected devices.") : t("Settings are stored only in this browser; session history remains on the connected device.")}
-      </p>
+        ))
+      ) : (
+        <p className="sm-index-empty">{t("No matching settings")}</p>
+      )}
+      {!needle ? (
+        <p className="sm-note">
+          {native ? t("Settings are stored only in this app; transcripts stay on your connected devices.") : t("Settings are stored only in this browser; session history remains on the connected device.")}
+        </p>
+      ) : null}
       <SettingsPiUpdateDialog viewport="phone" piUpdate={piUpdate} />
       <SettingsPiRestartDialog viewport="phone" restart={restart} />
     </MobilePageBody>

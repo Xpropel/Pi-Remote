@@ -19,9 +19,10 @@ import {
 } from "react"
 import {
   Activity,
+  ArrowLeft,
   Bell,
+  Check,
   ChevronDown,
-  ChevronLeft,
   ChevronRight,
   Cpu,
   Info,
@@ -61,7 +62,7 @@ const ICONS: Record<SettingsIconName, LucideIcon> = {
 
 export function SettingsIcon({ name, size = 15 }: { name: SettingsIconName; size?: number }) {
   const Icon = ICONS[name]
-  return <Icon size={size} strokeWidth={1.8} aria-hidden="true" className="settings-icon" />
+  return <Icon size={size} strokeWidth={1.55} aria-hidden="true" className="settings-icon" />
 }
 
 /**
@@ -242,7 +243,7 @@ export function SettingsNote({ children }: { children: ReactNode }) {
 export function SettingsBackButton({ label = t("Return to session"), onClick }: { label?: string; onClick: () => void }) {
   return (
     <button type="button" className="settings-back" onClick={onClick}>
-      <ChevronLeft size={13} strokeWidth={2} aria-hidden="true" className="settings-back-icon" />
+      <ArrowLeft size={16} strokeWidth={1.6} aria-hidden="true" className="settings-back-icon" />
       <span>{label}</span>
     </button>
   )
@@ -816,34 +817,89 @@ export function SettingsColorDots({
   status?: SettingsItemStatus
 }) {
   const inert = settingsItemInert(status, disabled)
+  const [open, setOpen] = useState(false)
+  const wrapRef = useRef<HTMLSpanElement | null>(null)
+  const activeOption = options.find((option) => option.value === value) ?? options[0]
+
+  useEffect(() => {
+    if (!open) return
+    const onPointerDown = (event: PointerEvent) => {
+      if (!wrapRef.current?.contains(event.target as Node)) setOpen(false)
+    }
+    const onKeyDown = (event: KeyboardEvent) => {
+      if (event.key === "Escape") {
+        event.stopPropagation()
+        setOpen(false)
+      }
+    }
+    window.addEventListener("pointerdown", onPointerDown, true)
+    window.addEventListener("keydown", onKeyDown, true)
+    return () => {
+      window.removeEventListener("pointerdown", onPointerDown, true)
+      window.removeEventListener("keydown", onKeyDown, true)
+    }
+  }, [open])
+
+  useEffect(() => {
+    if (inert && open) setOpen(false)
+  }, [inert, open])
+
   const control = (
-    <span
-      className="settings-color-dots"
-      role="radiogroup"
-      aria-label={label ?? t("Color")}
-      onKeyDown={(event) => handleRadioArrow(event, options, value, inert, onChange)}
-    >
-      {options.map((option) => {
-        const on = option.value === value
-        const style = { "--settings-dot-color": option.color } as CSSProperties
-        return (
-          <button
-            key={option.value}
-            type="button"
-            role="radio"
-            aria-checked={on}
-            aria-label={typeof option.label === "string" ? option.label : undefined}
-            title={option.label}
-            disabled={inert}
-            style={style}
-            className={on ? "settings-color-dot is-on" : "settings-color-dot"}
-            onClick={() => {
-              if (!inert) onChange?.(option.value)
-            }}
-          />
-        )
-      })}
-      {value ? <span className="settings-color-current">{options.find((option) => option.value === value)?.label ?? ""}</span> : null}
+    <span ref={wrapRef} className="settings-color-picker">
+      <button
+        type="button"
+        className="settings-color-trigger"
+        disabled={inert}
+        aria-haspopup="true"
+        aria-expanded={open}
+        aria-label={label ?? activeOption?.label ?? t("Color")}
+        onClick={() => {
+          if (!inert) setOpen((prev) => !prev)
+        }}
+      >
+        <span
+          className="settings-color-trigger-dot"
+          style={{ "--settings-dot-color": activeOption?.color } as CSSProperties}
+          aria-hidden="true"
+        />
+        <span className="settings-color-trigger-label">{activeOption?.label ?? ""}</span>
+        <ChevronDown size={14} strokeWidth={1.7} aria-hidden="true" className="settings-color-trigger-chevron" />
+      </button>
+      {open ? (
+        <span
+          className="settings-color-menu settings-color-dots"
+          role="radiogroup"
+          aria-label={label ?? t("Color")}
+          onKeyDown={(event) => handleRadioArrow(event, options, value, inert, onChange)}
+        >
+          {options.map((option) => {
+            const on = option.value === value
+            const style = { "--settings-dot-color": option.color } as CSSProperties
+            return (
+              <button
+                key={option.value}
+                type="button"
+                role="radio"
+                aria-checked={on}
+                aria-label={typeof option.label === "string" ? option.label : undefined}
+                title={option.label}
+                disabled={inert}
+                className={on ? "settings-color-option is-on" : "settings-color-option"}
+                onClick={() => {
+                  if (!inert) {
+                    onChange?.(option.value)
+                    setOpen(false)
+                  }
+                }}
+              >
+                <span className="settings-color-dot" style={style} aria-hidden="true" />
+                <span className="settings-color-option-label">{option.label}</span>
+                {on ? <Check size={14} strokeWidth={2} aria-hidden="true" className="settings-color-option-check" /> : null}
+              </button>
+            )
+          })}
+        </span>
+      ) : null}
     </span>
   )
   if (!label) return control

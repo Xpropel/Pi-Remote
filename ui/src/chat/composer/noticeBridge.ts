@@ -85,6 +85,57 @@ function countOf(value: unknown): number | null {
   return Number.isInteger(n) && n > 0 ? n : null
 }
 
+export type AutoRetryState = {
+  attempt: number | null
+  maxAttempts: number | null
+  retryAt: number | null
+  reason: string | null
+  /** True when inferred client-side on an older host that omitted auto_retry_start. */
+  synthetic?: boolean
+}
+
+const RETRYABLE_TURN_ERROR_KINDS = new Set([
+  "overloaded_error",
+  "rate_limit_error",
+  "service_unavailable",
+  "timeout_error",
+  "network_error",
+  "connect_error",
+  "api_error",
+])
+
+/** True only for transient provider/network failures where pi automatically retries. */
+export function isRetryableTurnError(errorMessage: unknown): boolean {
+  const raw = typeof errorMessage === "string" ? errorMessage.trim() : ""
+  if (!raw) return false
+  const kind = turnErrorKindOf(raw)
+  return kind != null && RETRYABLE_TURN_ERROR_KINDS.has(kind)
+}
+
+/** Extract structured auto-retry state without leaking raw provider error payloads into UI state. */
+export function autoRetryStateOf(event: RetryEvent, now = Date.now()): AutoRetryState {
+  const delayMs = Number(event.delayMs)
+  const retryAt = Number.isFinite(delayMs) && delayMs > 0 ? now + delayMs : null
+  const reason = event.errorMessage ? autoRetryReasonOf(event.errorMessage) : null
+  return {
+    attempt: countOf(event.attempt),
+    maxAttempts: countOf(event.maxAttempts),
+    retryAt,
+    reason,
+  }
+}
+
+/** Concise terminal-style retry status without ticking countdown digits. */
+export function autoRetryActivityText(state: AutoRetryState): string {
+  const hasCount = state.attempt != null && state.maxAttempts != null
+  if (hasCount) {
+    return state.reason
+      ? tpl`Retrying (${state.attempt}/${state.maxAttempts}) · ${state.reason}`
+      : tpl`Retrying (${state.attempt}/${state.maxAttempts})…`
+  }
+  return state.reason ? tpl`Retrying · ${state.reason}` : t("Retrying…")
+}
+
 /** auto_retry_start -> "Model service busy (529), retrying (1/3)"; without raw error text it is just a transient composer status line hint. */
 export function autoRetryStartNotice(event: RetryEvent): AutoRetryNotice {
   if (!event.errorMessage) return { text: t("Retrying"), tone: "warn", codes: ["progress"] }

@@ -6,9 +6,10 @@
  * and pi-theme.css updates global tokens by attribute so switches apply immediately across the UI.
  * Content column width and monospace font aren't exposed here because they can't apply globally without altering defaults (pref fields retained).
  */
-import { Contrast, Moon, Sun } from "lucide-react"
+import type { KeyboardEvent as ReactKeyboardEvent } from "react"
 import "@fontsource-variable/inter/wght.css"
 import "@fontsource-variable/geist/wght.css"
+import { nextEnabledOptionIndex, radioArrowStep } from "../radioNav.ts"
 import { useSettings } from "../SettingsContext"
 import {
   SETTINGS_ACCENT_LABELS,
@@ -44,11 +45,33 @@ const ACCENT_SWATCHES = [
   { value: "graphite", label: SETTINGS_ACCENT_LABELS.graphite, color: "var(--ap-accent-graphite)" },
 ] as const satisfies readonly { value: SettingsAccent; label: string; color: string }[]
 
-const THEME_OPTIONS = [
-  { value: "dark", label: t("Dark"), icon: Moon },
-  { value: "light", label: t("Light"), icon: Sun },
-  { value: "system", label: t("Follow system"), icon: Contrast },
-] as const satisfies readonly { value: SettingsThemePref; label: string; icon: typeof Moon }[]
+const THEME_OPTIONS: readonly { value: SettingsThemePref; label: string; disabled?: boolean }[] = [
+  { value: "system", label: t("Follow system") },
+  { value: "light", label: t("Light") },
+  { value: "dark", label: t("Dark") },
+]
+
+function ThemeWindowPreview({ variant }: { variant: "light" | "dark" }) {
+  return (
+    <span className={`settings-theme-window settings-theme-window--${variant}`} aria-hidden="true">
+      <span className="settings-theme-frame">
+        <span className="settings-theme-sidebar">
+          <span className="settings-theme-dot" />
+          <span className="settings-theme-rail-line" />
+          <span className="settings-theme-rail-line is-short" />
+        </span>
+        <span className="settings-theme-canvas">
+          <span className="settings-theme-lines">
+            <span className="settings-theme-bar is-top" />
+            <span className="settings-theme-bar is-mid" />
+            <span className="settings-theme-bar is-accent" />
+          </span>
+          <span className="settings-theme-composer" />
+        </span>
+      </span>
+    </span>
+  )
+}
 
 const FONT_SIZE_OPTIONS = SETTINGS_FONT_SIZES.map((value) => ({
   value,
@@ -112,6 +135,18 @@ export function AppearancePage() {
     if (root) root.dataset.piTheme = resolvedTheme(next)
   }
 
+  const handleThemeKeyDown = (event: ReactKeyboardEvent<HTMLDivElement>) => {
+    const step = radioArrowStep(event.key)
+    if (!step) return
+    const current = THEME_OPTIONS.findIndex((option) => option.value === themePref)
+    const next = nextEnabledOptionIndex(THEME_OPTIONS, current, step)
+    if (next < 0) return
+    event.preventDefault()
+    const buttons = event.currentTarget.querySelectorAll<HTMLButtonElement>('[role="radio"]')
+    buttons[next]?.focus()
+    selectTheme(THEME_OPTIONS[next].value)
+  }
+
   return (
     <div
       className="settings-page settings-appearance"
@@ -123,9 +158,13 @@ export function AppearancePage() {
 
       <SettingsGroup label={t("Theme")} first>
         <SettingsRow title={t("Light / dark")}>
-          <div className="settings-segmented" role="radiogroup" aria-label={t("Light / dark")}>
+          <div
+            className="settings-theme-cards"
+            role="radiogroup"
+            aria-label={t("Light / dark")}
+            onKeyDown={handleThemeKeyDown}
+          >
             {THEME_OPTIONS.map((option) => {
-              const Icon = option.icon
               const on = themePref === option.value
               return (
                 <button
@@ -133,13 +172,25 @@ export function AppearancePage() {
                   type="button"
                   role="radio"
                   aria-checked={on}
-                  className={on ? "settings-segment is-on" : "settings-segment"}
+                  aria-label={option.label}
+                  title={option.label}
+                  className={on ? "settings-theme-card is-on" : "settings-theme-card"}
                   onClick={() => {
                     if (!on) selectTheme(option.value)
                   }}
                 >
-                  <Icon size={13.5} strokeWidth={1.8} aria-hidden="true" className="settings-icon" />
-                  <span>{option.label}</span>
+                  <span className={`settings-theme-thumb settings-theme-thumb--${option.value}`} aria-hidden="true">
+                    {option.value === "system" ? (
+                      <>
+                        <ThemeWindowPreview variant="light" />
+                        <span className="settings-theme-split">
+                          <ThemeWindowPreview variant="dark" />
+                        </span>
+                      </>
+                    ) : (
+                      <ThemeWindowPreview variant={option.value} />
+                    )}
+                  </span>
                 </button>
               )
             })}

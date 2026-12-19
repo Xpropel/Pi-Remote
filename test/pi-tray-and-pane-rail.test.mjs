@@ -93,7 +93,7 @@ describe("top-right floating pane rail", () => {
   test("DesktopApp mounts PaneRailContainer only in product session mode when pane is hidden", () => {
     const app = code(read("ui/src/pi/containers/DesktopApp.tsx"))
     assert.match(app, /import \{ PaneContainer, PaneRailContainer \} from "\.\/PaneContainer"/)
-    assert.match(app, /paneRail=\{frame\.mode === "product" && session && ready && !ui\.pane \? <PaneRailContainer \{\.\.\.p\} \/> : undefined\}/)
+    assert.match(app, /paneRail=\{frame\.mode === "product" && session && ready && !ui\.pane && !dualPaneMode \? <PaneRailContainer \{\.\.\.p\} \/> : undefined\}/)
   })
 
   test("pi-theme.css styles pane-rail with squircle continuous rounding and fallback radius", () => {

@@ -96,6 +96,14 @@ export interface PiTranscriptProps {
   autoScroll?: boolean
   /** Running row label (default "Working"; "Waiting for approval" for tool approval, "Waiting for answer" for prompts/dialogs). */
   runningLabel?: string
+  /** Optional visual tone for the running row ("retry" renders a dedicated amber retry indicator). */
+  runningTone?: "default" | "retry"
+  /** Optional concise secondary reason shown alongside the retry status text. */
+  runningDetail?: string
+  /** Optional cancel/stop callback rendered at the trailing edge of the retry indicator. */
+  onCancelRunning?: () => void
+  /** Accessible + visible label for the trailing cancel/stop button. */
+  cancelRunningLabel?: string
   className?: string
   /* ---- P4 (PLAN 4.3; R2/p4-lanes.md §1) ---- */
   /** Static mode (gallery screenshots): matches frozen output pixel-for-pixel with no scroll listeners. Defaults to PiStaticProvider (stage = true, app / #/play = false). */
@@ -361,6 +369,10 @@ function TranscriptContent({ src, items, hidden, nextPage, onShowEarlier, onOpen
     folded = NO_BLOCK_KEYS,
     thinkingSince,
     runningLabel,
+    runningTone,
+    runningDetail,
+    onCancelRunning,
+    cancelRunningLabel,
     foldLong = false,
   } = src
   const phone = variant === "phone"
@@ -443,7 +455,14 @@ function TranscriptContent({ src, items, hidden, nextPage, onShowEarlier, onOpen
         )
       })}
       {running && running.line !== false && (
-        <PiRunningLine label={runningLabel} elapsed={running.since != null ? piDuration(now - running.since, { zero: true }) : undefined} />
+        <PiRunningLine
+          label={runningLabel}
+          tone={runningTone}
+          detail={runningDetail}
+          onCancel={onCancelRunning}
+          cancelLabel={cancelRunningLabel}
+          elapsed={running.since != null ? piDuration(now - running.since, { zero: true }) : undefined}
+        />
       )}
     </>
   )

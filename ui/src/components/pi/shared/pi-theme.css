@@ -2383,8 +2383,9 @@
   display: inline-flex;
   align-items: center;
   margin-inline: auto;
-  padding: 5px 12px;
-  border-radius: 999px;
+  padding: 6px 12px;
+  border-radius: 14px;
+  corner-shape: squircle;
   background: var(--cw-chip-bg);
   border: 0;
 }

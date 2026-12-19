@@ -52,8 +52,12 @@ export interface PiMobileNavProps {
   onSessionInfo?: () => void
   onSessionPane?: () => void
   onSessionMenu?: () => void
-  /** Long-press card "More": opens full session menu for that row (rename / delete / fork...); otherwise pin / archive only */
+  /** Long-press menu "More": opens full session menu for that row (fork / clone / export / tree...); otherwise pin / archive only */
   onRowMenu?: (session: PiSidebarSession) => void
+  /** Long-press menu direct rename action */
+  onRowRename?: (session: PiSidebarSession) => void
+  /** Long-press menu direct delete action */
+  onRowDelete?: (session: PiSidebarSession) => void
   /** Archive view (local archive list, matching desktop sidebar plain "Archive" row): list shows archived rows only, toggled by actions.openArchiveView */
   archiveView?: boolean
   /** Count of locally archived sessions ("Archive" entry on list home shows only when > 0) */

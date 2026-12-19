@@ -7,8 +7,9 @@
  *
  * Uses `sm-` class prefix throughout; colors consume --st-* only, never hardcoded.
  */
-import type { ReactNode } from "react"
-import { Check, ChevronRight } from "lucide-react"
+import { useEffect, useLayoutEffect, useRef, useState, type CSSProperties, type ReactNode } from "react"
+import { createPortal } from "react-dom"
+import { Check, ChevronDown, ChevronRight, ChevronUp } from "lucide-react"
 import { hapticSelection } from "@/platform/haptics"
 import { settingsItemInert, type SettingsItemStatus } from "../types.ts"
 import { SettingsHoverTitle, SettingsStatusBadge, SettingsStatusDot } from "../ui.tsx"
@@ -411,7 +412,7 @@ export function MobileSegmented<T extends string>({
   )
 }
 
-/** Field row: title + desc in top half of card, segmented control spanning bottom half (mockup "Send / Font size"). */
+/** Field row: title/desc + control; when given value + options without children, renders ChatGPT-style "Title   Value ∨" anchored dropdown. */
 export function MobileField<T extends string>({
   title,
   description,
@@ -437,6 +438,24 @@ export function MobileField<T extends string>({
   children?: ReactNode
 }) {
   const inert = settingsItemInert(status, disabled)
+  if (children === undefined && value !== undefined && options && typeof title === "string") {
+    return (
+      <MobileSelect
+        label={title}
+        description={description}
+        tooltip={tooltip}
+        status={status}
+        disabled={disabled}
+        value={value}
+        options={options.map((opt) => ({
+          value: opt.value,
+          label: typeof opt.label === "string" ? opt.label : String(opt.value),
+          disabled: opt.disabled,
+        }))}
+        onChange={onChange}
+      />
+    )
+  }
   return (
     <div
       className={stacked === false ? "sm-field sm-field--inline" : "sm-field"}
@@ -446,10 +465,7 @@ export function MobileField<T extends string>({
     >
       <RowCopy title={title} description={description} status={status} tooltip={tooltip} />
       <div className="sm-field-control" inert={inert || undefined}>
-        {children ??
-          (value !== undefined && options ? (
-            <MobileSegmented label={typeof title === "string" ? title : t("Option")} value={value} options={options} onChange={onChange} />
-          ) : null)}
+        {children}
       </div>
     </div>
   )
@@ -520,9 +536,16 @@ export function MobileOptionList<T extends string>({
   )
 }
 
-/** Dropdown select (few-option fields matching mockup "value + ›" style). */
+interface MobileDropdownOption<T extends string> {
+  value: T
+  label: string
+  disabled?: boolean
+}
+
+/** ChatGPT-style anchored dropdown row: "Title   Current value ∨", flips to ∧ when open with ✓ on selected item. */
 export function MobileSelect<T extends string>({
   label,
+  description,
   tooltip,
   value,
   options,
@@ -532,47 +555,163 @@ export function MobileSelect<T extends string>({
   status,
 }: {
   label: string
+  description?: ReactNode
   tooltip?: string
   value: T
-  options: readonly { value: T; label: string }[]
-  /** Optional grouped options, rendered as <optgroup> after the flat ones
-   *  (F7: the default-model select groups models by provider). */
-  groups?: readonly { label: string; options: readonly { value: T; label: string }[] }[]
+  options: readonly MobileDropdownOption<T>[]
+  /** Optional grouped options (e.g. default-model picker grouped by provider). */
+  groups?: readonly { label: string; options: readonly MobileDropdownOption<T>[] }[]
   onChange?: (value: T) => void
   disabled?: boolean
   status?: SettingsItemStatus
 }) {
   const inert = settingsItemInert(status, disabled)
+  const [open, setOpen] = useState(false)
+  const [menuStyle, setMenuStyle] = useState<CSSProperties | null>(null)
+  const triggerRef = useRef<HTMLButtonElement | null>(null)
+  const menuRef = useRef<HTMLDivElement | null>(null)
+
+  const allOptions: MobileDropdownOption<T>[] = [...options]
+  if (groups) {
+    for (const g of groups) allOptions.push(...g.options)
+  }
+  const currentLabel = allOptions.find((o) => o.value === value)?.label ?? String(value)
+
+  useLayoutEffect(() => {
+    if (!open || !triggerRef.current) return
+    const rect = triggerRef.current.getBoundingClientRect()
+    const vw = window.innerWidth
+    const vh = window.innerHeight
+    const right = Math.max(16, vw - rect.right)
+    const spaceBelow = vh - rect.bottom - 20
+    const openUp = spaceBelow < 180 && rect.top > spaceBelow
+    const maxH = Math.max(160, Math.min(340, openUp ? rect.top - 24 : spaceBelow))
+    setMenuStyle(
+      openUp
+        ? { right, bottom: vh - rect.top + 8, maxHeight: maxH }
+        : { right, top: rect.bottom + 8, maxHeight: maxH },
+    )
+  }, [open])
+
+  useEffect(() => {
+    if (!open) return
+    const onPointerDown = (event: PointerEvent) => {
+      const target = event.target as Node | null
+      if (triggerRef.current?.contains(target) || menuRef.current?.contains(target)) return
+      setOpen(false)
+    }
+    const onKeyDown = (event: KeyboardEvent) => {
+      if (event.key === "Escape") {
+        event.stopPropagation()
+        setOpen(false)
+        triggerRef.current?.focus()
+      }
+    }
+    const onScroll = (event: Event) => {
+      const target = event.target as Node | null
+      if (menuRef.current?.contains(target)) return
+      setOpen(false)
+    }
+    document.addEventListener("pointerdown", onPointerDown, true)
+    document.addEventListener("keydown", onKeyDown, true)
+    window.addEventListener("scroll", onScroll, true)
+    return () => {
+      document.removeEventListener("pointerdown", onPointerDown, true)
+      document.removeEventListener("keydown", onKeyDown, true)
+      window.removeEventListener("scroll", onScroll, true)
+    }
+  }, [open])
+
+  const portalTarget =
+    (typeof document !== "undefined" ? (triggerRef.current?.closest("[data-pi-settings-mobile]") ?? document.body) : null)
+
+  const pick = (option: MobileDropdownOption<T>) => {
+    if (option.disabled) return
+    hapticSelection()
+    setOpen(false)
+    if (option.value !== value) onChange?.(option.value)
+  }
+
   return (
-    <MobileRow title={label} tooltip={tooltip} status={status}>
-      <span className="sm-select-wrap">
-        <select
-          className="sm-select"
-          aria-label={label}
-          value={value}
-          disabled={inert}
-          onChange={(event) => {
-            if (!inert) onChange?.(event.target.value as T)
-          }}
-        >
-          {options.map((option) => (
-            <option key={option.value} value={option.value}>
-              {option.label}
-            </option>
-          ))}
-          {groups?.map((group) => (
-            <optgroup key={group.label} label={group.label}>
-              {group.options.map((option) => (
-                <option key={option.value} value={option.value}>
-                  {option.label}
-                </option>
-              ))}
-            </optgroup>
-          ))}
-        </select>
-        <ChevronRight size={16} strokeWidth={2} aria-hidden="true" className="sm-chevron" />
+    <button
+      ref={triggerRef}
+      type="button"
+      className={open ? "sm-row sm-row--action sm-select-trigger is-open" : "sm-row sm-row--action sm-select-trigger"}
+      aria-haspopup="listbox"
+      aria-expanded={open}
+      aria-label={label}
+      data-settings-status={status}
+      data-settings-inert={inert ? "true" : undefined}
+      disabled={inert}
+      onClick={() => {
+        if (inert) return
+        hapticSelection()
+        setOpen((prev) => !prev)
+      }}
+    >
+      <RowCopy title={label} description={description} status={status} tooltip={tooltip} />
+      <span className="sm-select-value-wrap">
+        <span className="sm-select-value">{currentLabel}</span>
+        {open ? (
+          <ChevronUp size={18} strokeWidth={2} aria-hidden="true" className="sm-select-chevron" />
+        ) : (
+          <ChevronDown size={18} strokeWidth={2} aria-hidden="true" className="sm-select-chevron" />
+        )}
       </span>
-    </MobileRow>
+      {open && menuStyle && portalTarget
+        ? createPortal(
+            <div
+              ref={menuRef}
+              className="sm-dropdown-menu"
+              role="listbox"
+              aria-label={label}
+              style={menuStyle}
+              onClick={(event) => event.stopPropagation()}
+            >
+              {options.map((option) => {
+                const selected = option.value === value
+                return (
+                  <button
+                    key={option.value}
+                    type="button"
+                    role="option"
+                    aria-selected={selected}
+                    disabled={option.disabled}
+                    className={selected ? "sm-dropdown-item is-selected" : "sm-dropdown-item"}
+                    onClick={() => pick(option)}
+                  >
+                    <span className="sm-dropdown-label">{option.label}</span>
+                    {selected ? <Check size={18} strokeWidth={2.2} aria-hidden="true" className="sm-dropdown-check" /> : null}
+                  </button>
+                )
+              })}
+              {groups?.map((group) => (
+                <div key={group.label} className="sm-dropdown-group" role="group" aria-label={group.label}>
+                  <div className="sm-dropdown-group-label">{group.label}</div>
+                  {group.options.map((option) => {
+                    const selected = option.value === value
+                    return (
+                      <button
+                        key={option.value}
+                        type="button"
+                        role="option"
+                        aria-selected={selected}
+                        disabled={option.disabled}
+                        className={selected ? "sm-dropdown-item is-selected" : "sm-dropdown-item"}
+                        onClick={() => pick(option)}
+                      >
+                        <span className="sm-dropdown-label">{option.label}</span>
+                        {selected ? <Check size={18} strokeWidth={2.2} aria-hidden="true" className="sm-dropdown-check" /> : null}
+                      </button>
+                    )
+                  })}
+                </div>
+              ))}
+            </div>,
+            portalTarget,
+          )
+        : null}
+    </button>
   )
 }
 

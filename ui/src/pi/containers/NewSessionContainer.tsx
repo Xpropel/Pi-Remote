@@ -5,6 +5,7 @@ import { SuggestionPills } from "@/components/kit/composer/SuggestionPills"
 import { ModelExplainerCard } from "@/components/kit/menu/ModelExplainerCard"
 import { EMPTY_MODEL_FALLBACK, PiAttachMenu, PiEmptyComposer, PiFolderBrowser, PiFolderPicker, PiModelMenu, type PiAttachPick, type PiEmptyMenu } from "@/components/pi/composer"
 import { C_EXPLAINER_ORANGE, TOUCH_44_DOWN } from "@/components/pi/composer/styles"
+import { PiReceipt } from "@/components/pi/conversation/PiStreamLines"
 import { PiDeviceMenu, PiMark, PiPhonePage, PiSheet, PiTopBar } from "@/components/pi/shared"
 import { piBaseName } from "@/components/pi/shared/format"
 import { usePiStatic } from "@/components/pi/shared/layers"
@@ -15,11 +16,13 @@ import { browseAccessOf, initialBrowsePathOf, knownFoldersOf } from "@/pi/model/
 import { modelContextWindowOf, modelExplainerOf, modelPillName } from "@/pi/model/models"
 import { deviceScopeLabel, folderForDevice, newSessionDefaultsOf, offlineReasonOf, recentFoldersOf, runningRoomOf, sessionCountsOf, startingText } from "@/pi/model/newSession"
 import { useMissingFolders } from "@/pi/model/folderExistence"
+import { clearSessionLaunching, markSessionLaunching } from "@/pi/model/sessionLaunch"
 import { rememberMobileSettingsPage, rememberSettingsPage } from "@/pi/settings/rememberPage"
 import { HARNESS_START_TIMEOUT_MS } from "@/relay/devices"
 import { newSessionDraftOf, setNewSessionDraft, subscribeNewSessionDraft } from "@/relay/drafts"
 import { C_IDS, commandErrorText, useDeviceDefaultModel, useDeviceDefaultModelName, useDeviceModelData } from "./cShared"
 import { SheetHost } from "./ComposerContainer"
+import { NoticeContainer } from "./NoticeContainer"
 import { PairingContainer } from "./PairingContainer"
 import { openPiDialog, PI_UI_IDS, type PiContainerProps, type Relay } from "./types"
 import { t, tpl } from "../../i18n/index.ts"
@@ -281,44 +284,51 @@ function useStartFlow(p: PiContainerProps, state: NewState) {
       const askMode = curSettings.newSessionMode === "ask"
       const autoTitle = curSettings.newSessionAutoTitle ? firstLineTitleOf(s.text) : ""
       const targetRoomId = relay.roomId
-      if (targetRoomId) activeRelayRoomId = targetRoomId
+      if (targetRoomId) {
+        activeRelayRoomId = targetRoomId
+        markSessionLaunching(targetRoomId)
+      }
       void (async () => {
         let askApplied = false
         let modelApplied = !chosenModel
         let thinkingApplied = !chosenThinking
-        if (relay.online) {
-          if (chosenModel) {
-            try {
-              await relay.runCommand("set_model", { provider: chosenModel.provider, modelId: chosenModel.modelId })
-              modelApplied = true
-            } catch (err) {
-              if (explicitModel) relay.notify(tpl`Failed to switch model: ${commandErrorText(err)}`, "warn")
+        try {
+          if (relay.online) {
+            if (chosenModel) {
+              try {
+                await relay.runCommand("set_model", { provider: chosenModel.provider, modelId: chosenModel.modelId })
+                modelApplied = true
+              } catch (err) {
+                if (explicitModel) relay.notify(tpl`Failed to switch model: ${commandErrorText(err)}`, "warn")
+              }
+            }
+            if (chosenThinking) {
+              try {
+                await relay.runCommand("set_thinking_level", { level: chosenThinking })
+                thinkingApplied = true
+              } catch (err) {
+                relay.notify(tpl`Failed to switch thinking level: ${commandErrorText(err)}`, "warn")
+              }
+            }
+            if (askMode) {
+              try {
+                await relay.runCommand("set_active_tools", { tools: [...ASK_TOOLS] })
+                askApplied = true
+              } catch {
+                askApplied = false
+              }
+            }
+            if (autoTitle) {
+              void relay.runCommand("set_session_name", { name: autoTitle }).catch(() => {})
             }
           }
-          if (chosenThinking) {
-            try {
-              await relay.runCommand("set_thinking_level", { level: chosenThinking })
-              thinkingApplied = true
-            } catch (err) {
-              relay.notify(tpl`Failed to switch thinking level: ${commandErrorText(err)}`, "warn")
-            }
-          }
-          if (askMode) {
-            try {
-              await relay.runCommand("set_active_tools", { tools: [...ASK_TOOLS] })
-              askApplied = true
-            } catch {
-              askApplied = false
-            }
-          }
-          if (autoTitle) {
-            void relay.runCommand("set_session_name", { name: autoTitle }).catch(() => {})
-          }
-        }
-        const promptText = askMode && !askApplied ? tpl`[Ask only; don't modify files]
+          const promptText = askMode && !askApplied ? tpl`[Ask only; don't modify files]
 
 ${s.text}` : s.text
-        await relay.sendText(promptText)
+          await relay.sendText(promptText)
+        } finally {
+          if (targetRoomId) clearSessionLaunching(targetRoomId)
+        }
         if (!relay.online && targetRoomId && (askMode || autoTitle || !modelApplied || !thinkingApplied)) {
           const runWhenReady = async (command: string, args: Record<string, unknown>) => {
             const deadline = Date.now() + Math.max(20_000, HARNESS_START_TIMEOUT_MS)
@@ -740,6 +750,31 @@ function NewSheets(p: PiContainerProps & { onPickAttach?: (pick: PiAttachPick) =
   return null
 }
 
+function PhoneNewHero({ relay }: { relay: Relay }) {
+  const state = useNewState()
+  const now = useNow(1000)
+  const starting = state.starting
+  if (starting) {
+    const devName = relay.devices.find((d) => d.id === starting.deviceId)?.name ?? t("Device")
+    return (
+      <div className="pi-new-hero-stage flex flex-1 flex-col items-center justify-center py-6 text-center">
+        <PiMark size={38} />
+        <h2 className="mt-4 mb-0 text-[22px] leading-[28px] font-semibold tracking-[-0.025em] text-(--cw-text)">{t("Starting local session…")}</h2>
+        <div className="mt-3 flex justify-center">
+          <PiReceipt spinner>{startingText(devName, starting.at, now)}</PiReceipt>
+        </div>
+      </div>
+    )
+  }
+  return (
+    <div className="pi-new-hero-stage flex flex-1 flex-col items-center justify-center py-6 text-center">
+      <PiMark size={38} />
+      <h2 className="mt-4 mb-0 text-[22px] leading-[28px] font-semibold tracking-[-0.025em] text-(--cw-text)">{t("Start a new session")}</h2>
+      <p className="mt-1.5 mb-0 max-w-[260px] text-(length:--cw-text-sm) leading-[20px] text-(--cw-pi-text-secondary)">{t("Pick a device and workspace below, or tap a prompt to begin.")}</p>
+    </div>
+  )
+}
+
 export function NewSessionContainer(props: PiContainerProps) {
   const { act, variant, relay } = props
   const textInputRef = useRef<HTMLInputElement>(null)
@@ -791,6 +826,11 @@ export function NewSessionContainer(props: PiContainerProps) {
         contentClassName="h-full"
         dock={
           <div className="px-4 pt-2 pb-2">
+            {relay.notices.length > 0 ? (
+              <div data-pi-notice-slot="" data-pi-notice-placement="inline-dock" className="mb-2">
+                <NoticeContainer {...props} />
+              </div>
+            ) : null}
             <NewComposer {...props} onPickAttach={onPickAttach} />
           </div>
         }
@@ -804,11 +844,7 @@ export function NewSessionContainer(props: PiContainerProps) {
         }
       >
         <div className="flex h-full flex-col justify-between px-4 pt-6 pb-3">
-          <div className="pi-new-hero-stage flex flex-1 flex-col items-center justify-center py-6 text-center">
-            <PiMark size={38} />
-            <h2 className="mt-4 mb-0 text-[22px] leading-[28px] font-semibold tracking-[-0.025em] text-(--cw-text)">{t("Start a new session")}</h2>
-            <p className="mt-1.5 mb-0 max-w-[260px] text-(length:--cw-text-sm) leading-[20px] text-(--cw-pi-text-secondary)">{t("Pick a device and workspace below, or tap a prompt to begin.")}</p>
-          </div>
+          <PhoneNewHero relay={relay} />
           <SuggestionPills
             data-cw-id="pi-new-suggestions"
             items={SUGGESTIONS}

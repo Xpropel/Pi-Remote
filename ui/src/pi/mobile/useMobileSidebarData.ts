@@ -177,11 +177,16 @@ export function useMobileSidebarData(p: VariantAppProps, input: MobileSidebarDat
         const key = sidebarSessionKeyOf(row.deviceId ?? deviceId, row.id)
         // Status line recomputes with this container's 30s useNow tick and roster broadcasts (no extra timer per design D §2.2)
         const status = sessionStatusLineOf({ room: roomById.get(row.id), session: listed, turnEnd: turnEndByRoom.get(row.id), now })
+        const rowStatus =
+          row.marker === "idle" && (status.tone === "waiting" || status.tone === "error" || status.tone === "running")
+            ? markerStatus(status.tone)
+            : markerStatus(row.marker)
         return {
           key,
           id: row.id,
           title: row.title,
-          status: markerStatus(row.marker),
+          status: rowStatus,
+          unread: row.marker === "unread" || status.tone === "done",
           eventAt: row.at,
           // D-3: stored (not live) rows get date+time once past an hour;
           // live rows keep the relative label.

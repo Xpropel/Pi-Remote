@@ -146,7 +146,13 @@ export function DeviceHubContainer(props: PiAppProps & { variant: PiVariant; the
       <PiPhonePage
         className="pi-hub-surface"
         contentClassName="px-4 pt-5 pb-10"
-        notice={relay.notices.length > 0 ? <NoticeContainer {...p} /> : undefined}
+        footer={
+          relay.notices.length > 0 ? (
+            <div data-pi-notice-slot="" data-pi-notice-placement="inline-dock" className="px-4 pt-2 pb-3">
+              <NoticeContainer {...p} />
+            </div>
+          ) : undefined
+        }
         sheet={<PairingContainer {...p} />}
       >
         {hubNode}

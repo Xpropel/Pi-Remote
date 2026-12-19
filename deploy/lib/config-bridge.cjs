@@ -29,9 +29,11 @@ const ATTACH_SETTINGS_NULLABLE_FIELDS = new Set([
   "skills", "prompts", "extensions", "packages",
 ]);
 const ATTACH_PACKAGE_FILTER_KEYS = ["extensions", "skills", "prompts", "themes"];
+const PI_REMOTE_LAUNCHERS = ["hidden", "tmux", "terminal", "console"];
 const ATTACH_SETTINGS_NESTED = {
   compaction: new Set(["enabled", "reserveTokens", "keepRecentTokens"]),
   images: new Set(["blockImages", "autoResize"]),
+  piRemote: new Set(["idleTimeoutMinutes", "launcher"]),
 };
 const ATTACH_FORBIDDEN_KEYS = new Set(["__proto__", "constructor", "prototype"]);
 const ATTACH_SENSITIVE_KEY = /api[-_]?key|access[-_]?key|signing[-_]?key|private[-_]?key|session[-_]?key|client[-_]?secret|refresh[-_]?token|auth[-_]?token|jwt|passphrase|authorization|secret|password|passwd|credential|bearer|cookie|token$/i;
@@ -210,6 +212,16 @@ function attachValidateSetting(field, value) {
     case "compaction.keepRecentTokens":
       if (typeof value !== "number" || !Number.isSafeInteger(value) || value < 0) {
         throw new AttachCommandError("bad_args", `Setting ${field} must be a non-negative safe integer`);
+      }
+      return value;
+    case "piRemote.idleTimeoutMinutes":
+      if (typeof value !== "number" || !Number.isSafeInteger(value) || value < 0 || value > 1440) {
+        throw new AttachCommandError("bad_args", `Setting ${field} must be a safe integer between 0 and 1440`);
+      }
+      return value;
+    case "piRemote.launcher":
+      if (typeof value !== "string" || !PI_REMOTE_LAUNCHERS.includes(value)) {
+        throw new AttachCommandError("bad_args", `Setting ${field} must be one of: ${PI_REMOTE_LAUNCHERS.join(", ")}`);
       }
       return value;
     case "defaultProjectTrust":

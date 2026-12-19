@@ -191,7 +191,7 @@ test("F7: mobile modelGroupsOf groups choices under their provider rows and skip
 
 test("F7: both selects render optgroup headers", () => {
   assert.match(read("ui/src/pi/settings/ui.tsx"), /<optgroup/)
-  assert.match(read("ui/src/pi/settings/mobile/atoms.tsx"), /<optgroup/)
+  assert.match(read("ui/src/pi/settings/mobile/atoms.tsx"), /role="group" aria-label=\{group\.label\}[\s\S]*sm-dropdown-group-label/)
 })
 
 /* ------------------------------------------------------------- A3-F2/F3 -- */

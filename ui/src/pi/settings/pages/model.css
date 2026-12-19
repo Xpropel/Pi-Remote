@@ -4,7 +4,7 @@
  */
 
 .settings-root .settings-card:has([data-settings-provider]) > .settings-row:not(.settings-row--action):not(.settings-model-provider-row) {
-  padding-left: 40px;
+  padding-left: 24px;
 }
 
 .settings-model-provider-actions {

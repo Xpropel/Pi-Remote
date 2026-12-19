@@ -287,7 +287,7 @@ export function PiEmptyComposer({
                 open={current === "model"}
                 aria-label={tpl`Select model for new session: ${modelLabel}`}
                 aria-haspopup={sheetMenus ? "dialog" : "menu"}
-                className={cn("min-w-0", phone && TOUCH_44)}
+                className={cn("min-w-0", phone ? "max-w-[200px]" : "max-w-[260px]", phone && TOUCH_44)}
                 onClick={sheetClick("model", modelMenu)}
               />,
               modelMenu,

@@ -1,0 +1,542 @@
+/**
+ * iPadOS Landscape-First & Apple Duo App-Grade IDE Layer.
+ *
+ * Scoped strictly to `:root[data-pi-platform="ios"][data-pi-form-factor^="tablet"]`
+ * and `dual-pane` so iPhone (`compact`), Android, and Desktop Web remain untouched.
+ *
+ * Design principle (explicit user direction):
+ *   - **Layout**: Landscape-first Web-IDE side-by-side workspace — Conversation on
+ *     the left, Files / Terminal / Shell / Changes open in-flow on the right.
+ *     (`1024-1319px` collapses the sidebar to a sleek 56px rail so Conversation +
+ *     Right Pane breathe; `>= 1320px` displays all 3 rounded islands side-by-side.)
+ *   - **Visual Craft**: Native Apple App-Grade polish — NOT raw rough desktop web
+ *     styling. Deep OLED `#000000` (dark) / iOS grouped `#F2F2F7` (light) canvas
+ *     under elevated `24px` circular-arc islands, touch-friendly `52px` headers,
+ *     segmented capsule pane tabs, `#032837`/`#E4F2F8` user bubbles, floating
+ *     `24px` composer capsule with glowing `#00A6F0` azure action button, crisp
+ *     inset code/terminal/diff cards, and smooth native press feedback.
+ */
+
+/* ---------- 1. Native Apple App-Grade Island Tokens (Dark default + Light) ---------- */
+:root[data-pi-platform="ios"][data-pi-form-factor^="tablet"],
+:root[data-pi-platform="ios"][data-pi-form-factor="dual-pane"],
+:root[data-pi-platform="ios"][data-pi-theme="dark"][data-pi-form-factor^="tablet"],
+:root[data-pi-platform="ios"][data-pi-theme="dark"][data-pi-form-factor="dual-pane"] {
+  --ipad-canvas: #000000;
+  --ipad-island-main: #0f0f11;
+  --ipad-island-side: #161618;
+  --ipad-island-pane: #151517;
+  --ipad-card: #1e1e21;
+  --ipad-card-head: #26262a;
+  --ipad-composer: #202024;
+  --ipad-pill: #2c2c30;
+  --ipad-pill-active: #3a3a40;
+  --ipad-stroke: rgba(255, 255, 255, 0.11);
+  --ipad-stroke-strong: rgba(255, 255, 255, 0.18);
+  --ipad-hairline: rgba(255, 255, 255, 0.08);
+  --ipad-shadow-island: 0 8px 28px rgba(0, 0, 0, 0.42), inset 0 0.5px 0 rgba(255, 255, 255, 0.08);
+  --ipad-shadow-float: 0 12px 32px rgba(0, 0, 0, 0.54), inset 0 0.5px 0 rgba(255, 255, 255, 0.12);
+  --ipad-shadow-tab: 0 1px 4px rgba(0, 0, 0, 0.45);
+  --ipad-code-bg: #121215;
+  --ipad-user-bubble: #032837;
+  --ipad-user-bubble-border: #0e4a62;
+  --ipad-scrim-up: linear-gradient(
+    to top,
+    #0f0f11 0%,
+    rgba(15, 15, 17, 0.9) 48%,
+    rgba(15, 15, 17, 0.25) 82%,
+    transparent 100%
+  );
+  --cw-bg: #000000;
+  --cw-surface: #1e1e21;
+  --cw-surface-pane: #151517;
+  --cw-pi-sidebar-island-bg: #161618;
+  --cw-pi-island-border: rgba(255, 255, 255, 0.11);
+  --cw-pi-island-shadow: 0 8px 28px rgba(0, 0, 0, 0.42), inset 0 0.5px 0 rgba(255, 255, 255, 0.08);
+  --cw-divider: rgba(255, 255, 255, 0.09);
+  --cw-border: rgba(255, 255, 255, 0.12);
+  --cw-border-strong: rgba(255, 255, 255, 0.2);
+  --cw-chip-bg: #26262a;
+  --cw-row-hover: rgba(255, 255, 255, 0.07);
+  --cw-row-active: #2c2c32;
+  --cw-code-bg: #121215;
+  --cw-text: #ffffff;
+  --cw-text-2: #e5e5ea;
+  --cw-text-3: #9e9ea7;
+  --cw-pi-text-secondary: #a1a1aa;
+  --cw-pi-accent: #00a6f0;
+  --cw-pi-accent-hover: #14b3fa;
+  --cw-pi-accent-fg: #ffffff;
+  --cw-pi-accent-text: #63a8f8;
+  --cw-pi-topbar-h: 52px;
+}
+
+:root[data-pi-platform="ios"][data-pi-theme="light"][data-pi-form-factor^="tablet"],
+:root[data-pi-platform="ios"][data-pi-theme="light"][data-pi-form-factor="dual-pane"] {
+  --ipad-canvas: #f2f2f7;
+  --ipad-island-main: #ffffff;
+  --ipad-island-side: #f9f9fc;
+  --ipad-island-pane: #fbfbfd;
+  --ipad-card: #f5f5f9;
+  --ipad-card-head: #ececf2;
+  --ipad-composer: #ffffff;
+  --ipad-pill: #eeeef3;
+  --ipad-pill-active: #ffffff;
+  --ipad-stroke: rgba(15, 23, 42, 0.09);
+  --ipad-stroke-strong: rgba(15, 23, 42, 0.16);
+  --ipad-hairline: rgba(15, 23, 42, 0.06);
+  --ipad-shadow-island: 0 4px 18px rgba(15, 23, 42, 0.055), 0 1px 2px rgba(15, 23, 42, 0.03);
+  --ipad-shadow-float: 0 10px 28px rgba(15, 23, 42, 0.1), 0 1px 3px rgba(15, 23, 42, 0.05);
+  --ipad-shadow-tab: 0 1px 4px rgba(15, 23, 42, 0.12), 0 0.5px 1px rgba(15, 23, 42, 0.06);
+  --ipad-code-bg: #f6f6fa;
+  --ipad-user-bubble: #e4f2f8;
+  --ipad-user-bubble-border: #bddcec;
+  --ipad-scrim-up: linear-gradient(
+    to top,
+    #ffffff 0%,
+    rgba(255, 255, 255, 0.92) 48%,
+    rgba(255, 255, 255, 0.25) 82%,
+    transparent 100%
+  );
+  --cw-bg: #f2f2f7;
+  --cw-surface: #ffffff;
+  --cw-surface-pane: #fbfbfd;
+  --cw-pi-sidebar-island-bg: #f9f9fc;
+  --cw-pi-island-border: rgba(15, 23, 42, 0.09);
+  --cw-pi-island-shadow: 0 4px 18px rgba(15, 23, 42, 0.055), 0 1px 2px rgba(15, 23, 42, 0.03);
+  --cw-divider: rgba(15, 23, 42, 0.07);
+  --cw-border: rgba(15, 23, 42, 0.1);
+  --cw-border-strong: rgba(15, 23, 42, 0.17);
+  --cw-chip-bg: #eeeef3;
+  --cw-row-hover: rgba(15, 23, 42, 0.045);
+  --cw-row-active: #e8e8ee;
+  --cw-code-bg: #f6f6fa;
+  --cw-text: #111113;
+  --cw-text-2: #2c2c2e;
+  --cw-text-3: #636369;
+  --cw-pi-text-secondary: #5e5e65;
+  --cw-pi-accent: #0095e8;
+  --cw-pi-accent-hover: #05a1f7;
+  --cw-pi-accent-fg: #ffffff;
+  --cw-pi-accent-text: #006fc9;
+  --cw-pi-topbar-h: 52px;
+}
+
+/* ---------- 2. Landscape Island Architecture (Left Conversation + Right Files/Terminal) ---------- */
+:root[data-pi-platform="ios"][data-pi-form-factor^="tablet"] [data-pi-shell="desktop"],
+:root[data-pi-platform="ios"][data-pi-form-factor="dual-pane"] [data-pi-shell="desktop"] {
+  gap: 10px;
+  padding: max(10px, env(safe-area-inset-top, 0px)) max(10px, env(safe-area-inset-right, 0px))
+    max(10px, env(safe-area-inset-bottom, 0px)) max(10px, env(safe-area-inset-left, 0px));
+  background: var(--ipad-canvas);
+  color: var(--cw-text);
+  --cw-pi-tablet-rail-w: 58px;
+}
+
+:root[data-pi-platform="ios"][data-pi-form-factor="tablet-regular"] [data-pi-shell="desktop"] {
+  --cw-pi-pane-w: clamp(390px, 42vw, 480px);
+}
+:root[data-pi-platform="ios"][data-pi-form-factor="tablet-workstation"] [data-pi-shell="desktop"] {
+  --cw-pi-pane-w: clamp(420px, 42vw, 520px);
+}
+@media (min-width: 1320px) {
+  :root[data-pi-platform="ios"][data-pi-form-factor="tablet-workstation"] [data-pi-shell="desktop"] {
+    --cw-pi-pane-w: clamp(450px, 37vw, 540px);
+  }
+}
+
+/* Crisp 24px circular-arc floating islands (Apple App-Grade, never flat boxy desktop) */
+:root[data-pi-platform="ios"][data-pi-form-factor^="tablet"] [data-pi-shell="desktop"] .sb-root[data-pi-sidebar],
+:root[data-pi-platform="ios"][data-pi-form-factor^="tablet"] [data-pi-shell="desktop"] > [data-pi-main],
+:root[data-pi-platform="ios"][data-pi-form-factor^="tablet"] [data-pi-shell="desktop"] > [data-pi-pane],
+:root[data-pi-platform="ios"][data-pi-form-factor="dual-pane"] [data-pi-dual-left],
+:root[data-pi-platform="ios"][data-pi-form-factor="dual-pane"] [data-pi-pane] {
+  border: 1px solid var(--ipad-stroke);
+  border-radius: 24px;
+  corner-shape: round;
+  box-shadow: var(--ipad-shadow-island);
+  overflow: hidden;
+}
+:root[data-pi-platform="ios"][data-pi-form-factor^="tablet"] [data-pi-shell="desktop"] .sb-root[data-pi-sidebar] {
+  background: var(--ipad-island-side);
+}
+:root[data-pi-platform="ios"][data-pi-form-factor^="tablet"] [data-pi-shell="desktop"] > [data-pi-main],
+:root[data-pi-platform="ios"][data-pi-form-factor="dual-pane"] [data-pi-main] {
+  background: var(--ipad-island-main);
+}
+:root[data-pi-platform="ios"][data-pi-form-factor^="tablet"] [data-pi-shell="desktop"] > [data-pi-pane],
+:root[data-pi-platform="ios"][data-pi-form-factor="dual-pane"] [data-pi-pane] {
+  background: var(--ipad-island-pane);
+}
+
+/* Dual-pane: clean blank physical hinge gap */
+:root[data-pi-platform="ios"][data-pi-form-factor="dual-pane"] [data-pi-shell="desktop"] {
+  gap: 0;
+}
+:root[data-pi-platform="ios"][data-pi-form-factor="dual-pane"] [data-pi-dual-hinge] {
+  background: var(--ipad-canvas);
+}
+
+/* ---------- 3. Touch-First Top Bar & Segmented Capsule Inspector Tabs ---------- */
+:root[data-pi-platform="ios"][data-pi-form-factor^="tablet"] [data-pi-topbar="desktop"],
+:root[data-pi-platform="ios"][data-pi-form-factor="dual-pane"] [data-pi-topbar="desktop"] {
+  min-height: 54px;
+  padding-inline: 14px;
+  background: var(--ipad-island-main);
+  border-bottom: 1px solid var(--ipad-hairline);
+}
+:root[data-pi-platform="ios"][data-pi-form-factor^="tablet"] [data-pi-topbar="desktop"] [data-pi-title],
+:root[data-pi-platform="ios"][data-pi-form-factor="dual-pane"] [data-pi-topbar="desktop"] [data-pi-title] {
+  font-size: 15.5px;
+  font-weight: 600;
+  letter-spacing: -0.015em;
+  min-width: 0;
+}
+:root[data-pi-platform="ios"][data-pi-form-factor^="tablet"][data-pi-window-mode="full"] [data-pi-topbar="desktop"] [data-pi-title],
+:root[data-pi-platform="ios"][data-pi-form-factor^="tablet"][data-pi-window-mode="split"] [data-pi-topbar="desktop"] [data-pi-title] {
+  padding-right: 48px;
+}
+:root[data-pi-platform="ios"][data-pi-form-factor^="tablet"] [data-pi-topbar="desktop"] button,
+:root[data-pi-platform="ios"][data-pi-form-factor="dual-pane"] [data-pi-topbar="desktop"] button {
+  min-width: 34px;
+  min-height: 34px;
+  border-radius: 999px;
+  corner-shape: round;
+  transition: background-color 140ms ease, transform 120ms cubic-bezier(0.32, 0.72, 0, 1);
+}
+:root[data-pi-platform="ios"][data-pi-form-factor^="tablet"] [data-pi-topbar="desktop"] button:active,
+:root[data-pi-platform="ios"][data-pi-form-factor="dual-pane"] [data-pi-topbar="desktop"] button:active {
+  transform: scale(0.92);
+  background: var(--ipad-pill);
+}
+
+/* Right pane header: native iOS segmented capsule tab bar */
+:root[data-pi-platform="ios"][data-pi-form-factor^="tablet"] [data-pi-part="pane-tabs"],
+:root[data-pi-platform="ios"][data-pi-form-factor="dual-pane"] [data-pi-part="pane-tabs"] {
+  min-height: 54px;
+  padding: 8px 10px;
+  gap: 6px;
+  background: var(--ipad-island-pane);
+  border-bottom: 1px solid var(--ipad-hairline);
+}
+:root[data-pi-platform="ios"][data-pi-form-factor^="tablet"] [data-pi-part="pane-tabs"] [role="tablist"],
+:root[data-pi-platform="ios"][data-pi-form-factor="dual-pane"] [data-pi-part="pane-tabs"] [role="tablist"] {
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+  padding: 3px;
+  border: 1px solid var(--ipad-stroke);
+  border-radius: 999px;
+  corner-shape: round;
+  background: var(--ipad-card);
+  min-width: 0;
+  overflow-x: auto;
+  scrollbar-width: none;
+}
+:root[data-pi-platform="ios"][data-pi-form-factor^="tablet"] [data-pi-part="pane-tabs"] [role="tablist"]::-webkit-scrollbar,
+:root[data-pi-platform="ios"][data-pi-form-factor="dual-pane"] [data-pi-part="pane-tabs"] [role="tablist"]::-webkit-scrollbar {
+  display: none;
+}
+:root[data-pi-platform="ios"][data-pi-form-factor^="tablet"] [data-pi-part="pane-tabs"] [role="tab"],
+:root[data-pi-platform="ios"][data-pi-form-factor="dual-pane"] [data-pi-part="pane-tabs"] [role="tab"] {
+  height: 30px;
+  max-width: 146px;
+  padding: 0 11px;
+  border-radius: 999px;
+  corner-shape: round;
+  font-size: 12.5px;
+  font-weight: 550;
+  color: var(--cw-text-3);
+  border: 0;
+  background: transparent;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  flex-shrink: 0;
+  transition: background-color 140ms ease, color 140ms ease, transform 120ms ease;
+}
+:root[data-pi-platform="ios"][data-pi-form-factor^="tablet"] [data-pi-part="pane-tabs"] [role="tab"] > span,
+:root[data-pi-platform="ios"][data-pi-form-factor="dual-pane"] [data-pi-part="pane-tabs"] [role="tab"] > span {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+:root[data-pi-platform="ios"][data-pi-form-factor^="tablet"] [data-pi-part="pane-tabs"] [role="tab"]:last-child,
+:root[data-pi-platform="ios"][data-pi-form-factor="dual-pane"] [data-pi-part="pane-tabs"] [role="tab"]:last-child {
+  min-width: 0;
+  flex-shrink: 1;
+}
+:root[data-pi-platform="ios"][data-pi-form-factor^="tablet"] [data-pi-part="pane-tabs"] [role="tab"][aria-selected="true"],
+:root[data-pi-platform="ios"][data-pi-form-factor="dual-pane"] [data-pi-part="pane-tabs"] [role="tab"][aria-selected="true"] {
+  background: var(--ipad-pill-active);
+  color: var(--cw-text);
+  box-shadow: var(--ipad-shadow-tab);
+}
+:root[data-pi-platform="ios"][data-pi-form-factor^="tablet"] [data-pi-part="pane-tabs"] > button,
+:root[data-pi-platform="ios"][data-pi-form-factor="dual-pane"] [data-pi-part="pane-tabs"] > button,
+:root[data-pi-platform="ios"][data-pi-form-factor^="tablet"] [data-pi-part="pane-tabs"] > div:last-child button,
+:root[data-pi-platform="ios"][data-pi-form-factor="dual-pane"] [data-pi-part="pane-tabs"] > div:last-child button {
+  width: 34px;
+  height: 34px;
+  border: 1px solid var(--ipad-stroke);
+  border-radius: 999px;
+  corner-shape: round;
+  background: var(--ipad-card);
+  color: var(--cw-text-2);
+}
+
+/* ---------- 4. App-Grade Conversation Stream, #032837 Bubble & Inset Cards ---------- */
+:root[data-pi-platform="ios"][data-pi-form-factor^="tablet"] [data-pi-part="transcript"],
+:root[data-pi-platform="ios"][data-pi-form-factor="dual-pane"] [data-pi-part="transcript"] {
+  font-size: 14.5px;
+  line-height: 1.56;
+}
+:root[data-pi-platform="ios"][data-pi-form-factor^="tablet"] [data-pi-part="user-turn"] > :first-child,
+:root[data-pi-platform="ios"][data-pi-form-factor="dual-pane"] [data-pi-part="user-turn"] > :first-child {
+  border: 1px solid var(--ipad-user-bubble-border) !important;
+  border-radius: 20px;
+  corner-shape: round;
+  background: var(--ipad-user-bubble) !important;
+  box-shadow: none;
+  padding: 11px 16px;
+}
+
+/* Inset rounded cards for code, terminal, diffs & tool rows */
+:root[data-pi-platform="ios"][data-pi-form-factor^="tablet"] [data-pi-part="code-block"],
+:root[data-pi-platform="ios"][data-pi-form-factor^="tablet"] [data-pi-part="terminal-card"],
+:root[data-pi-platform="ios"][data-pi-form-factor^="tablet"] [data-pi-part="diff-card"],
+:root[data-pi-platform="ios"][data-pi-form-factor="dual-pane"] [data-pi-part="code-block"],
+:root[data-pi-platform="ios"][data-pi-form-factor="dual-pane"] [data-pi-part="terminal-card"],
+:root[data-pi-platform="ios"][data-pi-form-factor="dual-pane"] [data-pi-part="diff-card"] {
+  border: 1px solid var(--ipad-stroke);
+  border-radius: 18px;
+  corner-shape: round;
+  background: var(--ipad-code-bg);
+  box-shadow: none;
+  overflow: hidden;
+}
+:root[data-pi-platform="ios"][data-pi-form-factor^="tablet"] [data-pi-part="approval-card"],
+:root[data-pi-platform="ios"][data-pi-form-factor="dual-pane"] [data-pi-part="approval-card"] {
+  border: 1px solid var(--ipad-stroke-strong);
+  border-radius: 22px;
+  corner-shape: round;
+  background: var(--ipad-card);
+  box-shadow: var(--ipad-shadow-float);
+}
+
+/* Right pane subtle inner card polish (Changes, Terminal, File preview) */
+:root[data-pi-platform="ios"][data-pi-form-factor^="tablet"] [data-pi-pane] [data-pi-part="code-block"],
+:root[data-pi-platform="ios"][data-pi-form-factor^="tablet"] [data-pi-pane] [data-pi-part="diff-card"],
+:root[data-pi-platform="ios"][data-pi-form-factor^="tablet"] [data-pi-pane] [data-pi-part="terminal-card"] {
+  border-radius: 16px;
+}
+:root[data-pi-platform="ios"][data-pi-form-factor^="tablet"] [data-pi-pane] ::-webkit-scrollbar,
+:root[data-pi-platform="ios"][data-pi-form-factor^="tablet"] [data-pi-main] ::-webkit-scrollbar {
+  width: 6px;
+  height: 6px;
+}
+:root[data-pi-platform="ios"][data-pi-form-factor^="tablet"] [data-pi-pane] ::-webkit-scrollbar-thumb,
+:root[data-pi-platform="ios"][data-pi-form-factor^="tablet"] [data-pi-main] ::-webkit-scrollbar-thumb {
+  background: var(--ipad-stroke-strong);
+  border-radius: 999px;
+}
+
+/* ---------- 5. Elevated Floating 24px Composer Capsule & #00A6F0 Azure Action ---------- */
+:root[data-pi-platform="ios"][data-pi-form-factor^="tablet"] [data-pi-shell="desktop"] [data-pi-dock],
+:root[data-pi-platform="ios"][data-pi-form-factor="dual-pane"] [data-pi-shell="desktop"] [data-pi-dock] {
+  position: relative;
+  padding-top: 8px;
+  padding-bottom: 14px;
+  margin-bottom: var(--pi-kb-inset, 0px);
+}
+:root[data-pi-platform="ios"][data-pi-form-factor^="tablet"] [data-pi-shell="desktop"] [data-pi-dock]::before,
+:root[data-pi-platform="ios"][data-pi-form-factor="dual-pane"] [data-pi-shell="desktop"] [data-pi-dock]::before {
+  content: "";
+  position: absolute;
+  inset: -24px 0 0;
+  background: var(--ipad-scrim-up);
+  pointer-events: none;
+  z-index: 0;
+}
+:root[data-pi-platform="ios"][data-pi-form-factor^="tablet"] [data-pi-shell="desktop"] [data-pi-dock] > *,
+:root[data-pi-platform="ios"][data-pi-form-factor="dual-pane"] [data-pi-shell="desktop"] [data-pi-dock] > * {
+  position: relative;
+  z-index: 1;
+}
+:root[data-pi-platform="ios"][data-pi-form-factor^="tablet"][data-pi-hw-keyboard="true"] [data-pi-shell="desktop"] [data-pi-dock] {
+  padding-bottom: 12px;
+}
+
+:root[data-pi-platform="ios"][data-pi-form-factor^="tablet"] [data-slot="pi-follow-up-composer"],
+:root[data-pi-platform="ios"][data-pi-form-factor^="tablet"] [data-slot="pi-empty-box"],
+:root[data-pi-platform="ios"][data-pi-form-factor="dual-pane"] [data-slot="pi-follow-up-composer"],
+:root[data-pi-platform="ios"][data-pi-form-factor="dual-pane"] [data-slot="pi-empty-box"] {
+  border: 1px solid var(--ipad-stroke-strong);
+  border-radius: 24px;
+  corner-shape: round;
+  background: var(--ipad-composer);
+  box-shadow: var(--ipad-shadow-float);
+  transition: border-color 150ms ease, box-shadow 150ms ease;
+}
+:root[data-pi-platform="ios"][data-pi-form-factor^="tablet"] [data-slot="pi-follow-up-composer"]:focus-within,
+:root[data-pi-platform="ios"][data-pi-form-factor="dual-pane"] [data-slot="pi-follow-up-composer"]:focus-within {
+  border-color: var(--cw-pi-accent-text);
+}
+:root[data-pi-platform="ios"][data-pi-form-factor^="tablet"] [data-cw-id="pi-composer-plus"],
+:root[data-pi-platform="ios"][data-pi-form-factor^="tablet"] [data-cw-id="pi-composer-model"],
+:root[data-pi-platform="ios"][data-pi-form-factor="dual-pane"] [data-cw-id="pi-composer-plus"],
+:root[data-pi-platform="ios"][data-pi-form-factor="dual-pane"] [data-cw-id="pi-composer-model"] {
+  border: 1px solid var(--ipad-stroke);
+  border-radius: 999px;
+  corner-shape: round;
+  background: var(--ipad-pill);
+  color: var(--cw-text);
+}
+:root[data-pi-platform="ios"][data-pi-form-factor^="tablet"] [data-cw-id="pi-composer-send"]:not(:disabled),
+:root[data-pi-platform="ios"][data-pi-form-factor^="tablet"] [data-cw-id="pi-new-send"]:not(:disabled),
+:root[data-pi-platform="ios"][data-pi-form-factor="dual-pane"] [data-cw-id="pi-composer-send"]:not(:disabled),
+:root[data-pi-platform="ios"][data-pi-form-factor="dual-pane"] [data-cw-id="pi-new-send"]:not(:disabled) {
+  background: var(--ios-azure) !important;
+  color: #ffffff !important;
+  box-shadow: var(--ios-azure-glow);
+}
+:root[data-pi-platform="ios"][data-pi-form-factor^="tablet"] [data-slot="pi-tray"] button,
+:root[data-pi-platform="ios"][data-pi-form-factor="dual-pane"] [data-slot="pi-tray"] button {
+  height: 32px;
+  padding-inline: 12px;
+  border: 1px solid var(--ipad-stroke);
+  border-radius: 999px;
+  corner-shape: round;
+  background: var(--ipad-card);
+  color: var(--cw-text-2);
+  font-size: 12.5px;
+  font-weight: 500;
+}
+
+/* Inline dock notices stay cleanly inside the conversation island */
+:root[data-pi-platform="ios"][data-pi-form-factor^="tablet"] [data-pi-shell="desktop"] [data-pi-notice-slot],
+:root[data-pi-platform="ios"][data-pi-form-factor="dual-pane"] [data-pi-shell="desktop"] [data-pi-notice-slot] {
+  top: auto;
+  bottom: 92px;
+}
+
+/* ---------- 6. App-Grade Sidebar Search, Active Pills & Touch Rows ---------- */
+:root[data-pi-platform="ios"][data-pi-form-factor^="tablet"] [data-pi-sidebar] .sb-search,
+:root[data-pi-platform="ios"][data-pi-form-factor^="tablet"] [data-pi-sidebar] [role="search"] input {
+  border-radius: 999px;
+}
+:root[data-pi-platform="ios"][data-pi-form-factor^="tablet"] [data-pi-sidebar] button,
+:root[data-pi-platform="ios"][data-pi-form-factor^="tablet"] [data-pi-sidebar] a {
+  border-radius: 14px;
+}
+
+/* Right inspector panel cap only when floating in portrait tablet-compact (`768-1023px`) */
+:root[data-pi-platform="ios"][data-pi-form-factor="tablet-compact"] [data-pi-pane][data-floating] {
+  top: 10px;
+  right: 10px;
+  bottom: 10px;
+  max-width: 52vw;
+  border: 1px solid var(--ipad-stroke-strong);
+  border-radius: 24px;
+  corner-shape: round;
+  box-shadow: var(--ipad-shadow-float);
+}
+
+/* Spacious reading width when right pane is closed */
+:root[data-pi-platform="ios"][data-pi-form-factor="tablet-regular"] [data-pi-root] {
+  --cw-pi-chat-max-w: 740px;
+}
+:root[data-pi-platform="ios"][data-pi-form-factor="tablet-workstation"] [data-pi-root] {
+  --cw-pi-chat-max-w: 780px;
+}
+@media (min-width: 1320px) {
+  :root[data-pi-platform="ios"][data-pi-form-factor="tablet-workstation"] [data-pi-root] {
+    --cw-pi-chat-max-w: 840px;
+  }
+}
+
+/* Resize handle generous touch/pencil hit area */
+:root[data-pi-platform="ios"][data-pi-form-factor^="tablet"] [data-pi-resize-handle],
+:root[data-pi-platform="ios"][data-pi-form-factor="dual-pane"] [data-pi-resize-handle] {
+  position: relative;
+}
+:root[data-pi-platform="ios"][data-pi-form-factor^="tablet"] [data-pi-resize-handle]::after,
+:root[data-pi-platform="ios"][data-pi-form-factor="dual-pane"] [data-pi-resize-handle]::after {
+  content: "";
+  position: absolute;
+  inset: 0 -7px;
+  pointer-events: auto;
+}
+
+/* Trackpad hover & split cursor polish when Magic Keyboard is attached */
+@media (hover: hover) {
+  :root[data-pi-platform="ios"][data-pi-form-factor^="tablet"] [data-pi-resize-handle],
+  :root[data-pi-platform="ios"][data-pi-form-factor="dual-pane"] [data-pi-resize-handle] {
+    cursor: col-resize;
+  }
+}
+
+/* Disable horizontal swipe-to-archive accidents when hovering/using Apple Pencil / fine pointer */
+@media (any-pointer: fine) {
+  :root[data-pi-platform="ios"][data-pi-form-factor^="tablet"] .pm-swipe-row {
+    touch-action: pan-y;
+  }
+}
+
+/* Smooth settings overlay on iPad: sit above the collapsed rail and respect status bar safe area */
+:root[data-pi-platform="ios"][data-pi-form-factor^="tablet"] [data-pi-settings],
+:root[data-pi-platform="ios"][data-pi-form-factor="dual-pane"] [data-pi-settings] {
+  z-index: calc(var(--cw-pi-z-sheet, 40) + 1);
+  padding: env(safe-area-inset-top, 0px) env(safe-area-inset-right, 0px) env(safe-area-inset-bottom, 0px)
+    env(safe-area-inset-left, 0px);
+  background: var(--ipad-canvas);
+}
+:root[data-pi-platform="ios"][data-pi-form-factor^="tablet"] [data-pi-settings-mobile] .sm-page {
+  max-width: 720px;
+  margin-inline: auto;
+}
+
+/* ---------- 7. iPad mini 744pt Portrait Fallback (`PhoneApp` < 768px compat) ---------- */
+:root[data-pi-platform="ios"][data-pi-form-factor="tablet-compact"] [data-pi-shell="phone"],
+:root[data-pi-platform="ios"][data-pi-form-factor="tablet-compact"] [data-pi-shell="phone"] .pm-list-page,
+:root[data-pi-platform="ios"][data-pi-form-factor="tablet-compact"] [data-pi-shell="phone"] .pm-search-page,
+:root[data-pi-platform="ios"][data-pi-form-factor="tablet-compact"] [data-pi-shell="phone"] .pm-inbox-page,
+:root[data-pi-platform="ios"][data-pi-form-factor="tablet-compact"] [data-pi-shell="phone"] .pi-hub-surface {
+  background: var(--ios-canvas);
+  background-image: none;
+}
+:root[data-pi-platform="ios"][data-pi-form-factor="tablet-compact"] [data-pi-shell="phone"] .pm-home-dock {
+  max-width: 640px;
+  margin-inline: auto;
+}
+:root[data-pi-platform="ios"][data-pi-form-factor="tablet-compact"] [data-pi-shell="phone"] [data-pi-part="user-turn"] > :first-child {
+  border: 1px solid var(--ios-user-bubble-border) !important;
+  border-radius: 22px;
+  corner-shape: round;
+  background: var(--ios-user-bubble) !important;
+  box-shadow: none;
+  padding: 11px 16px;
+}
+:root[data-pi-platform="ios"][data-pi-form-factor="tablet-compact"] [data-pi-settings-mobile] {
+  --st-page-bg: var(--ios-canvas);
+  --st-card-bg: var(--ios-surface);
+  --st-card-border: var(--ios-stroke);
+  --st-divider: var(--ios-stroke);
+  --st-hairline: var(--ios-stroke);
+  --st-text-1: var(--ios-ink);
+  --st-text-2: var(--ios-ink-2);
+  --st-text-3: var(--ios-muted);
+  --st-text-4: var(--ios-muted);
+  background: var(--ios-canvas);
+  background-image: none;
+}
+:root[data-pi-platform="ios"][data-pi-form-factor="tablet-compact"] [data-pi-settings-mobile] .sm-card {
+  border: 1px solid var(--ios-stroke);
+  border-radius: 24px;
+  corner-shape: round;
+  background: var(--ios-surface);
+  box-shadow: none;
+}
+:root[data-pi-platform="ios"][data-pi-form-factor="tablet-compact"] [data-pi-settings-mobile] .sm-card > * + * {
+  border-top: 1px solid var(--ios-stroke);
+}

@@ -62,13 +62,14 @@ describe("PiDesktopShell tablet tier", () => {
   const shell = code(read("src/components/pi/shared/PiShell.tsx"))
 
   test("sidebar slot stays narrow rail width while sidebar floats in sheet layer; desktop renders inline", () => {
-    assert.match(shell, /\{tablet \? \(\s*<div data-pi-sidebar-slot="" className="relative h-full w-\(--cw-pi-tablet-rail-w\) shrink-0">/)
+    assert.match(shell, /const sidebarAsDrawer = tablet \|\| sidebarOverlayOnly/)
+    assert.match(shell, /\{sidebarAsDrawer \? \(\s*<div data-pi-sidebar-slot="" className="relative h-full w-\(--cw-pi-tablet-rail-w\) shrink-0">/)
     assert.match(
       shell,
       /data-pi-sidebar-float=""\s*data-open=\{drawerOpen \? "" : undefined\}\s*className=\{cn\("absolute inset-y-0 left-0 z-\(--cw-pi-z-sheet\) flex"/,
     )
     assert.match(shell, /\) : \(\s*sidebar\s*\)\}/)
-    assert.match(shell, /const drawerOpen = tablet && sidebarOverlay/)
+    assert.match(shell, /const drawerOpen = sidebarAsDrawer && sidebarOverlay/)
   })
 
   test("scrim lives in popover layer (above pane, below floating sidebar) and closes on click", () => {
@@ -105,8 +106,9 @@ describe("DesktopApp / sidebar / shortcut wiring", () => {
   test("tablet tier activates only in product mode at 768-1023 and cleans up on unmount or resize", () => {
     assert.match(app, /const tabletWidth = useWidthValue\(isTabletWidth\)/)
     assert.match(app, /const tablet = tabletWidth && frame\.mode === "product"/)
-    assert.match(app, /setSidebarDrawerActive\(tablet\)\s*return \(\) => setSidebarDrawerActive\(false\)\s*\}, \[tablet\]\)/)
-    assert.match(app, /const drawerOpen = useSidebarDrawer\(\)\.open && tablet/)
+    assert.match(app, /const sidebarAsDrawer = tablet \|\| iosCompactLandscape/)
+    assert.match(app, /setSidebarDrawerActive\(sidebarAsDrawer\)\s*return \(\) => setSidebarDrawerActive\(false\)\s*\}, \[sidebarAsDrawer\]\)/)
+    assert.match(app, /const drawerOpen = useSidebarDrawer\(\)\.open && sidebarAsDrawer/)
   })
 
   test("Esc closes overlay; switching room/view collapses it; focus returns to rail expand button", () => {
@@ -120,8 +122,8 @@ describe("DesktopApp / sidebar / shortcut wiring", () => {
   test("all toggle-sidebar entry points route through toggleSidebarOrDrawer", () => {
     assert.match(app, /toggleSidebar: \(\) => toggleSidebarOrDrawer\(props\.act\.toggleSidebar\)/)
     assert.match(app, /onToggleSidebar: act\.toggleSidebar/)
-    assert.match(app, /tablet \? \{ open: drawerOpen, toggle: act\.toggleSidebar, close: closeDrawer \} : undefined/)
-    assert.match(app, /<PiDesktopShell\s+tablet=\{tablet\}\s+sidebarOverlay=\{drawerOpen\}\s+onSidebarOverlayClose=\{closeDrawer\}/)
+    assert.match(app, /sidebarAsDrawer \? \{ open: drawerOpen, toggle: act\.toggleSidebar, close: closeDrawer \} : undefined/)
+    assert.match(app, /<PiDesktopShell\s+tablet=\{tablet\}\s+sidebarOverlayOnly=\{iosCompactLandscape\}\s+sidebarOverlay=\{drawerOpen\}\s+onSidebarOverlayClose=\{closeDrawer\}/)
     assert.match(app, /sidebar=\{<SidebarContainer \{\.\.\.p\} theme=\{theme\} drawer=\{drawer\} \/>\}/)
     const host = code(read("src/pi/hooks/PiSettingsHost.tsx"))
     assert.match(host, /case "toggleSidebar":\s*toggleSidebarOrDrawer\(act\.toggleSidebar\)\s*return true/)

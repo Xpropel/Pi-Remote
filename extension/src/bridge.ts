@@ -97,6 +97,19 @@ export class Bridge {
   /** Set to true when the user explicitly runs `/pi-remote offline` in this pi session. */
   autoStopped = false;
 
+  /** Retry-status tracker for pi versions that emit auto_retry_* only to session subscribers (not extension hooks). */
+  nativeRetrySeen = false;
+  pendingRetryError: string | null = null;
+  syntheticRetryAttempt = 0;
+  syntheticRetryActive = false;
+  lastRetryError: string | null = null;
+
+  /** Idle auto-kill state for hidden/remote-managed background sessions (default 30 min after last reply; 0 = disabled). */
+  lastReplyAt = 0;
+  idleKillTimer: any = null;
+  idleKillAt: number | null = null;
+  idlePollTimer: any = null;
+
   /** PID file and stop-signal watcher injected by attach when launched in a standalone window (Windows console / macOS Terminal) */
   pidFilePath: string | null = null;
 

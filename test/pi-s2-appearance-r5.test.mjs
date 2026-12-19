@@ -194,8 +194,8 @@ describe("pi-theme.css section 5", () => {
     const settingsCss = css(read("src/pi/settings/pages/appearance.css"))
     assert.doesNotMatch(settingsCss, /\[data-density/, "no longer scoped only to the appearance page")
     const row = ".settings-row:not(.settings-row--stack, .settings-row--note, .settings-row--subhead)"
-    assert.match(blockOf(settingsCss, `:root[data-pi-density="standard"] [data-pi-settings] ${row}`), /min-height: 50px;\s*padding-block: 12px;/)
-    assert.match(blockOf(settingsCss, `:root[data-pi-density="relaxed"] [data-pi-settings] ${row}`), /min-height: 54px;\s*padding-block: 14px;/)
+    assert.match(blockOf(settingsCss, `:root[data-pi-density="standard"] [data-pi-settings] ${row}`), /min-height: 64px;\s*padding-block: 16px;/)
+    assert.match(blockOf(settingsCss, `:root[data-pi-density="relaxed"] [data-pi-settings] ${row}`), /min-height: 72px;\s*padding-block: 20px;/)
   })
 
   test("UI font: kit/sidebar/settings font variables switch together and match imported font family names", () => {

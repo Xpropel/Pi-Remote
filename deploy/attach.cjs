@@ -313,21 +313,34 @@ class AttachController {
     this.accountId = options.accountId || "admin";
     this.deviceId = options.deviceId || "";
     this.deviceName = options.deviceName || defaultDeviceName(this.platform);
-    const picked = resolveLauncher(options.launcher, this.platform);
+    const savedLauncher = (() => {
+      if (options.launcher) return options.launcher;
+      try {
+        const cfgDir = resolveConfigAgentDir(options.env || process.env, path.dirname(options.attachFile || defaultAttachFile()), !!options.agentDir);
+        const saved = attachReadJsonObjectFile(path.join(cfgDir, "settings.json"), "settings.json").data;
+        const val = saved && saved.piRemote && typeof saved.piRemote === "object" ? saved.piRemote.launcher : "";
+        return typeof val === "string" ? val : "";
+      } catch {
+        return "";
+      }
+    })();
+    const picked = resolveLauncher(savedLauncher, this.platform);
     this.launcher = picked.launcher;
     this.launcherWarning = picked.warning;
     this.terminalApp = options.terminalApp || "Terminal";
     this.scriptDir = options.scriptDir || null;
     /**
-     * Upper bound waiting for a session to appear after launching Terminal/console. Exit code 0 from `open`
+     * Upper bound waiting for a session to appear after launching hidden/Terminal/console. Exit code 0 from `open`
      * only confirms Terminal accepted the script; without waiting, failures stall the web UI for 60s and
      * leave the directory claimed for 10 min. 0 disables waiting (tests / legacy behavior).
      */
     this.launchWaitMs = options.launchWaitMs != null
       ? Math.max(0, Number(options.launchWaitMs) || 0)
-      : this.platform === "win32"
-        ? WIN_LAUNCH_WAIT_MS
-        : (this.platform === "darwin" && picked.launcher === "terminal" ? TERMINAL_LAUNCH_WAIT_MS : 0);
+      : picked.launcher === "hidden"
+        ? 15000
+        : this.platform === "win32"
+          ? WIN_LAUNCH_WAIT_MS
+          : (this.platform === "darwin" && picked.launcher === "terminal" ? TERMINAL_LAUNCH_WAIT_MS : 0);
     /** Pending launch waiters awaiting room arrival: { kind: "cwd"|"session", key, resolve }. */
     this.launchWaiters = new Set();
     this.claimGraceMs = options.claimGraceMs != null ? Math.max(0, Number(options.claimGraceMs) || 0) : TERMINAL_CLAIM_GRACE_MS;
@@ -1938,7 +1951,7 @@ class AttachController {
 
   /** Returns null when launched immediately, or a Promise<{failed?}|{roomId?}> for async launchers. */
   spawnPlanned(plan) {
-    if (!fs.existsSync(this.startPi)) throw new Error("Not found: " + this.startPi);
+    if (this.launcher !== "hidden" && !fs.existsSync(this.startPi)) throw new Error("Not found: " + this.startPi);
     let tmux = null;
     if (this.launcher === "tmux") {
       tmux = this.tmux();
@@ -1983,15 +1996,17 @@ class AttachController {
         this.seenOnline.delete(k);
       }
     };
-    // Terminal / Windows console return 0 before pi starts; arm a waiter to detect room arrival.
-    const waiter = (spec.script || this.platform === "win32")
+    // Hidden / Terminal / Windows console return 0 before pi starts; arm a waiter to detect room arrival.
+    const waiter = (spec.hidden || spec.script || this.platform === "win32")
       ? this.armLaunchWaiter(
           plan.sessionId ? "session" : "cwd",
           plan.sessionId ? String(plan.sessionId) : normalizeDir(plan.cwd, this.platform),
           this.launchWaitMs,
-          this.platform === "win32"
-            ? { timeoutIsFailure: true, timeoutMessage: `Session did not come online within ${Math.max(1, Math.round(this.launchWaitMs / 1000))}s (window may still be starting; check the new console for errors if pi is missing or failed)` }
-            : {},
+          spec.hidden
+            ? { timeoutIsFailure: true, timeoutMessage: `Hidden session did not come online within ${Math.max(1, Math.round(this.launchWaitMs / 1000))}s${spec.logFile ? ` (check log: ${spec.logFile})` : ""}` }
+            : this.platform === "win32"
+              ? { timeoutIsFailure: true, timeoutMessage: `Session did not come online within ${Math.max(1, Math.round(this.launchWaitMs / 1000))}s (window may still be starting; check the new console for errors if pi is missing or failed)` }
+              : {},
         )
       : null;
     const child = this.spawnImpl(spec.file, spec.args, spec.options);
@@ -2000,7 +2015,14 @@ class AttachController {
     const claimSource = plan.source || "remote";
     const claim = spec.tmuxSession
       ? { at: Date.now(), tmuxSession: spec.tmuxSession, source: claimSource }
-      : { at: Date.now(), source: claimSource, ...(spec.pidFile ? { pidFile: spec.pidFile } : {}) };
+      : {
+          at: Date.now(),
+          source: claimSource,
+          ...(spec.hidden ? { hidden: true } : {}),
+          ...(spec.exitFile ? { exitFile: spec.exitFile } : {}),
+          ...(spec.logFile ? { logFile: spec.logFile } : {}),
+          ...(spec.pidFile ? { pidFile: spec.pidFile } : {}),
+        };
     if (plan.sessionId) this.spawnedBySession.set(String(plan.sessionId), claim);
     else {
       const key = normalizeDir(plan.cwd, this.platform);
@@ -2015,10 +2037,17 @@ class AttachController {
         release(why);
         if (waiter) waiter.fail(why);
       });
-      // `open` / `cmd` return immediately: non-zero exit means launch failed.
+      // `open` / `cmd` return immediately; hidden runner exits non-zero on startup failure.
       child.on("exit", (code) => {
         if (!code) return;
-        const why = `${spec.file} exited with code ${code}`;
+        let detail = "";
+        if (spec.hidden && spec.logFile) {
+          try {
+            const lines = fs.readFileSync(spec.logFile, "utf8").trim().split(/\r?\n/).filter(Boolean);
+            if (lines.length) detail = `: ${lines[lines.length - 1].slice(0, 200)}`;
+          } catch {}
+        }
+        const why = spec.hidden ? `pi exited (code ${code})${detail}` : `${spec.file} exited with code ${code}`;
         release(why);
         if (waiter) waiter.fail(why);
       });
@@ -2074,7 +2103,16 @@ class AttachController {
   }
 
   claimAlive(rec) {
-    return !(rec && rec.tmuxSession) || this.tmuxAlive(rec.tmuxSession);
+    if (!rec) return false;
+    if (rec.tmuxSession) return this.tmuxAlive(rec.tmuxSession);
+    if (rec.exitFile && readExitCodePath(rec.exitFile) !== null) return false;
+    if (rec.hidden && rec.pidFile) {
+      const info = readPidFile(rec.pidFile);
+      if (info && Number.isInteger(info.pid) && info.pid > 0) return pidAlive(info.pid);
+      // Grace period before the extension writes pidFile right after spawn.
+      return Date.now() - (rec.at || 0) < 15000;
+    }
+    return true;
   }
 
   /** B-4: live pi panes on this host that an attach window launched (possibly a previous one). tmux launchers only. */
@@ -2620,7 +2658,23 @@ class AttachController {
     this.runConfigCommand(frame, () => {
       const dir = this.configAgentDir();
       const raw = attachReadJsonObjectFile(path.join(dir, "settings.json"), "settings.json").data;
-      return { settings: attachRedactDeep(raw), fallbackSource: "device" };
+      const saved = raw && raw.piRemote && typeof raw.piRemote === "object" && !Array.isArray(raw.piRemote) ? raw.piRemote : {};
+      const envIdle = this.env && this.env.PI_REMOTE_IDLE_TIMEOUT_MINUTES !== undefined && String(this.env.PI_REMOTE_IDLE_TIMEOUT_MINUTES).trim() !== ""
+        ? Number(this.env.PI_REMOTE_IDLE_TIMEOUT_MINUTES)
+        : NaN;
+      const idleTimeoutMinutes = Number.isSafeInteger(envIdle) && envIdle >= 0 && envIdle <= 1440
+        ? envIdle
+        : Number.isSafeInteger(saved.idleTimeoutMinutes) && saved.idleTimeoutMinutes >= 0 && saved.idleTimeoutMinutes <= 1440
+          ? saved.idleTimeoutMinutes
+          : 30;
+      const merged = {
+        ...attachRedactDeep(raw),
+        piRemote: {
+          idleTimeoutMinutes,
+          launcher: this.launcher,
+        },
+      };
+      return { settings: merged, fallbackSource: "device" };
     });
   }
 
@@ -2628,15 +2682,26 @@ class AttachController {
     this.runConfigCommand(frame, () => {
       const dir = this.configAgentDir();
       const res = attachWriteSettingsPatch(dir, frame.args || {});
+      const appliedKeys = Object.keys(res.applied || {});
+      const onlyPiRemote = appliedKeys.length > 0 && appliedKeys.every((k) => k.startsWith("piRemote."));
+      if (typeof res.applied["piRemote.launcher"] === "string") {
+        const picked = resolveLauncher(res.applied["piRemote.launcher"], this.platform);
+        this.launcher = picked.launcher;
+        this.launcherWarning = picked.warning;
+      }
       const hasLiveRooms = this.activeSessionCount() > 0;
       return {
         ok: true,
         applied: res.applied,
-        restartRequired: hasLiveRooms,
-        restartReason: hasLiveRooms
-          ? "Running pi reads settings from memory; writing settings.json will take effect the next time pi starts"
-          : "No active pi sessions; newly opened sessions will read the saved settings directly",
-        reloadHint: "Takes effect in new sessions; run /reload or restart existing pi sessions in the terminal",
+        restartRequired: onlyPiRemote ? false : hasLiveRooms,
+        restartReason: onlyPiRemote
+          ? "pi-remote settings saved; idle timeout applies immediately to running background sessions and launcher applies to newly opened sessions"
+          : hasLiveRooms
+            ? "Running pi reads settings from memory; writing settings.json will take effect the next time pi starts"
+            : "No active pi sessions; newly opened sessions will read the saved settings directly",
+        reloadHint: onlyPiRemote
+          ? "No restart required."
+          : "Takes effect in new sessions; run /reload or restart existing pi sessions in the terminal",
       };
     });
   }

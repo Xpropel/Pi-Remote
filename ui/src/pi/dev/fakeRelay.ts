@@ -77,6 +77,7 @@ function defaults(): Relay {
     switchSyncView: { mode: "pending", dialogRemoteAnswer: null, approvalGateEnabled: null, approvalGateTier: null, askUserEnabled: null },
     adoptedSwitches: null,
     activity: "",
+    autoRetry: null,
     activeToolCalls: [],
     notice: null,
     notices: [],

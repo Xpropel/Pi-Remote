@@ -31,6 +31,8 @@ export function MobileNavShell({
   onSessionPane,
   onSessionMenu,
   onRowMenu,
+  onRowRename,
+  onRowDelete,
   archiveView,
   archivedCount,
   children,
@@ -69,6 +71,8 @@ export function MobileNavShell({
           onOpenSession={onOpenSession}
           onBackToList={onBackToList}
           onRowMenu={onRowMenu}
+          onRowRename={onRowRename}
+          onRowDelete={onRowDelete}
           archiveView={archiveView}
           archivedCount={archivedCount}
         />
@@ -138,6 +142,8 @@ export function MobileNavShell({
           onOpenSession={onOpenSession}
           onBackToList={onBackToList}
           onRowMenu={onRowMenu}
+          onRowRename={onRowRename}
+          onRowDelete={onRowDelete}
           archiveView={archiveView}
         />
       ) : null}

@@ -50,6 +50,7 @@ test("settings.json patch writes and rejections stay identical across attach and
       defaultModel: "gpt-5",
       compaction: { enabled: true, reserveTokens: 8192 },
       images: { blockImages: false, autoResize: true },
+      piRemote: { idleTimeoutMinutes: 15, launcher: "hidden" },
       enabledModels: ["openai/gpt-5", "openai/gpt-5", "anthropic/claude-sonnet-4-5"],
       packages: ["npm:pi-demo", { source: "npm:pi-extra", skills: ["a", "a", "b"] }],
     },
@@ -81,6 +82,10 @@ test("settings.json patch writes and rejections stay identical across attach and
     { settings: { defaultModel: "gpt-5" } }, // missing paired defaultProvider
     { settings: { defaultThinkingLevel: "ultra" } },
     { settings: { compaction: { reserveTokens: -1 } } },
+    { settings: { piRemote: { idleTimeoutMinutes: -1 } } },
+    { settings: { piRemote: { idleTimeoutMinutes: 1441 } } },
+    { settings: { piRemote: { idleTimeoutMinutes: 1.5 } } },
+    { settings: { piRemote: { launcher: "bogus" } } },
     { settings: JSON.parse('{"__proto__": {"polluted": true}}') },
     { settings: { steeringMode: "all" }, patch: { steeringMode: "all" } },
   ];

@@ -8,6 +8,7 @@ import { tapSink } from "./dialog-approval";
 import { addressProjectedFrame, entryAddressableBlocks, isTodoToolName, mergeableDelta, oversizeFallback, projectedHasOmittedImage, rawHasAddressableImage, taskListFromBranch, taskListFromDetails, taskListFromPlanEntry } from "./event-projection";
 import type { TaskItem, TaskSource } from "./event-projection";
 import { CLIENT_NONCE_BYTES, loadDeviceKey } from "./crypto";
+import { bridgeCancelIdleKill, bridgeScheduleIdleKill, isIdleKillManaged } from "./bridge-sync";
 
 export function registerBridgePidFile(bridge: any, env: any = process.env, opts: { pid?: number; ppid?: number; cwd?: string; pollMs?: number; exit?: (code: number) => void; exitDelayMs?: number } = {}): boolean {
   const raw = env && typeof env.PI_REMOTE_PID_FILE === "string" ? env.PI_REMOTE_PID_FILE.trim() : "";
@@ -120,6 +121,14 @@ export function bridgeStart(bridge: any) {
   if (insecure) log(insecure);
   bridge.armAttachWatch();
   bridge.armLiveness();
+  if (isIdleKillManaged(bridge)) {
+    if (bridge.idlePollTimer) clearInterval(bridge.idlePollTimer);
+    // Periodically reconcile settings.json so device-level settings_set updates apply to idle background sessions without restart.
+    bridge.idlePollTimer = setInterval(() => {
+      if (bridge.lastReplyAt > 0) bridgeScheduleIdleKill(bridge);
+    }, 30_000);
+    if (bridge.idlePollTimer && typeof bridge.idlePollTimer.unref === "function") bridge.idlePollTimer.unref();
+  }
   bridge.evaluateGate("start");
 }
 
@@ -155,6 +164,8 @@ export function bridgeClearTimers(bridge: any) {
   if (bridge.manifestTimer) { clearTimeout(bridge.manifestTimer); bridge.manifestTimer = null; }
   if (bridge.livenessTimer) { clearInterval(bridge.livenessTimer); bridge.livenessTimer = null; }
   if (bridge.pidStopTimer) { clearInterval(bridge.pidStopTimer); bridge.pidStopTimer = null; }
+  if (bridge.idlePollTimer) { clearInterval(bridge.idlePollTimer); bridge.idlePollTimer = null; }
+  bridgeCancelIdleKill(bridge);
   bridge.pendingManifest = null;
   bridge.releaseAttachWatch();
   for (const p of bridge.pendingDeliveries) clearTimeout(p.timer);

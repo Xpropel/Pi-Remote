@@ -2,7 +2,7 @@ import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } fr
 import { hapticImpact, hapticSelection } from "@/platform/haptics"
 import { PI_SIDEBAR_COPY, type PiSidebarActions, type PiSidebarData, type PiSidebarGroup, type PiSidebarSession } from "../sidebar/types.ts"
 import { MOBILE_GROUP_TONE_LABEL, mobileGroupToneOf } from "./groupTone.ts"
-import { IconArchive, IconChevronRight, IconCompose, IconFolder, IconGrid, IconHome, IconInbox, IconMonitor, IconPin, IconSearch, IconSettings } from "./icons"
+import { IconArchive, IconChevronRight, IconCompose, IconFolder, IconGrid, IconHome, IconMonitor, IconPin, IconSearch, IconSettings } from "./icons"
 import { LongPressCard } from "./LongPressCard"
 import { MobileTopBar } from "./MobileTopBar"
 import { SwipeRow } from "./SwipeRow"
@@ -146,14 +146,26 @@ export function MobileDeviceMenu({
  * + 148 swipe + long-press card + 30 bottom safe strip. All data/actions come from arch PiSidebarData/Actions.
  * Pending-reply rows appear above groups; archive entry (when local archives exist) appears below and swaps to archive view inline.
  */
-export function MobileListHome({ mode, data, actions, onOpenSession, onRowMenu, archiveView = false, archivedCount = 0 }: PiMobileNavProps) {
-  const [preview, setPreview] = useState<PiSidebarSession | null>(null)
+export function MobileListHome({
+  mode,
+  data,
+  actions,
+  onOpenSession,
+  onRowMenu,
+  onRowRename,
+  onRowDelete,
+  archiveView = false,
+  archivedCount = 0,
+}: PiMobileNavProps) {
+  const [preview, setPreview] = useState<{ session: PiSidebarSession; rect: DOMRect | null } | null>(null)
+  const openPreview = useCallback((session: PiSidebarSession, rect?: DOMRect) => {
+    setPreview({ session, rect: rect ?? null })
+  }, [])
   const [showFolders, setShowFolders] = useState(false)
   const scrollRef = useRef<HTMLDivElement>(null)
   const dev = useMobileDeviceMenu(data, actions)
   const groups = useMemo(() => data.groups.filter((group) => group.kind !== "archive"), [data.groups])
   const visibleCount = useMemo(() => groups.reduce((count, group) => count + group.count, 0), [groups])
-  const inboxCount = data.inboxCount ?? 0
   // Flat recent conversations list (ChatGPT mobile style): deduplicated, pinned first, newest eventAt first.
   const recentSessions = useMemo(() => {
     const seen = new Set<string>()
@@ -229,11 +241,6 @@ export function MobileListHome({ mode, data, actions, onOpenSession, onRowMenu, 
               >
                 <IconGrid size={25} className="pm-home-nav-icon" />
                 <span className="pm-home-nav-label">{t("More")}</span>
-                {inboxCount > 0 ? (
-                  <span className="pm-nav-badge" aria-hidden>
-                    {inboxCount > 99 ? "99+" : inboxCount}
-                  </span>
-                ) : null}
               </button>
             </nav>
           ) : null}
@@ -246,24 +253,14 @@ export function MobileListHome({ mode, data, actions, onOpenSession, onRowMenu, 
               </div>
             ) : (
               groups.map((group) => (
-                <ListGroup key={group.id} group={group} actions={actions} onOpen={onOpenSession} onLongPress={setPreview} />
+                <ListGroup key={group.id} group={group} actions={actions} onOpen={onOpenSession} activeMenuKey={preview?.session.key ?? null} onLongPress={openPreview} />
               ))
             )
           ) : showFolders ? (
             <div className="pm-home-folders">
-              {inboxCount > 0 && actions.openInbox ? (
-                <button type="button" className="pm-nav-row" aria-label={tpl`Awaiting response, ${inboxCount} items pending`} onClick={() => actions.openInbox?.()}>
-                  <IconInbox size={17} />
-                  <span className="pm-nav-row-label">{t("Pending")}</span>
-                  <span className="pm-nav-badge" aria-hidden>
-                    {inboxCount > 99 ? "99+" : inboxCount}
-                  </span>
-                  <IconChevronRight size={15} className="pm-nav-row-chevron" />
-                </button>
-              ) : null}
               {!data.groups.length ? <p className="pm-home-note">{visibleCount === 0 ? t("No sessions yet") : t("Loading sessions…")}</p> : null}
               {groups.map((group) => (
-                <ListGroup key={group.id} group={group} actions={actions} onOpen={onOpenSession} onLongPress={setPreview} />
+                <ListGroup key={group.id} group={group} actions={actions} onOpen={onOpenSession} activeMenuKey={preview?.session.key ?? null} onLongPress={openPreview} />
               ))}
               {archivedCount > 0 && actions.openArchiveView ? (
                 <button type="button" className="pm-nav-row pm-nav-row-quiet" title={PI_SIDEBAR_COPY.archiveTitle} onClick={() => actions.openArchiveView?.()}>
@@ -276,16 +273,6 @@ export function MobileListHome({ mode, data, actions, onOpenSession, onRowMenu, 
             </div>
           ) : (
             <section className="pm-chats-section" aria-label={t("Chats")}>
-              {inboxCount > 0 && actions.openInbox ? (
-                <button type="button" className="pm-nav-row pm-home-inbox-pill" aria-label={tpl`Awaiting response, ${inboxCount} items pending`} onClick={() => actions.openInbox?.()}>
-                  <IconInbox size={17} />
-                  <span className="pm-nav-row-label">{t("Pending")}</span>
-                  <span className="pm-nav-badge" aria-hidden>
-                    {inboxCount > 99 ? "99+" : inboxCount}
-                  </span>
-                  <IconChevronRight size={15} className="pm-nav-row-chevron" />
-                </button>
-              ) : null}
               <h2 className="pm-chats-heading">{t("Chats")}</h2>
               {recentSessions.length === 0 ? (
                 <p className="pm-home-note pm-chats-empty">{t("No sessions yet")}</p>
@@ -296,10 +283,9 @@ export function MobileListHome({ mode, data, actions, onOpenSession, onRowMenu, 
                       key={session.key}
                       session={session}
                       minimal
+                      menuOpen={preview?.session.key === session.key}
                       onOpen={onOpenSession}
-                      onPin={actions.togglePin}
-                      onArchive={actions.toggleArchive}
-                      onLongPress={setPreview}
+                      onLongPress={openPreview}
                     />
                   ))}
                 </div>
@@ -351,10 +337,13 @@ export function MobileListHome({ mode, data, actions, onOpenSession, onRowMenu, 
       </div>
       {preview ? (
         <LongPressCard
-          session={preview}
+          session={preview.session}
+          anchorRect={preview.rect}
           onPin={actions.togglePin}
           onArchive={actions.toggleArchive}
-          onMore={onRowMenu ? () => onRowMenu(preview) : undefined}
+          onRename={onRowRename ? () => onRowRename(preview.session) : undefined}
+          onMore={onRowMenu ? () => onRowMenu(preview.session) : undefined}
+          onDelete={onRowDelete ? () => onRowDelete(preview.session) : undefined}
           onClose={() => setPreview(null)}
         />
       ) : null}
@@ -366,12 +355,14 @@ function ListGroup({
   group,
   actions,
   onOpen,
+  activeMenuKey,
   onLongPress,
 }: {
   group: PiSidebarGroup
   actions: PiMobileNavProps["actions"]
   onOpen: (sessionKey: string) => void
-  onLongPress: (session: PiSidebarSession) => void
+  activeMenuKey: string | null
+  onLongPress: (session: PiSidebarSession, rect?: DOMRect) => void
 }) {
   const pinned = group.kind === "pinned"
   const collapsed = !pinned && group.collapsed
@@ -396,9 +387,8 @@ function ListGroup({
             <SwipeRow
               key={session.key}
               session={session}
+              menuOpen={activeMenuKey === session.key}
               onOpen={onOpen}
-              onPin={actions.togglePin}
-              onArchive={actions.toggleArchive}
               onLongPress={onLongPress}
             />
           ))

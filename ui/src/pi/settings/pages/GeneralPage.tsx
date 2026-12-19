@@ -45,6 +45,7 @@ import { settingsPiUpdateRowOf } from "./settingsPiUpdate.ts"
 import { SettingsPiRestartDialog, useSettingsPiRestart } from "./useSettingsPiRestart.tsx"
 import { SettingsPiUpdateDialog, useSettingsPiUpdate } from "./useSettingsPiUpdate.tsx"
 import { DesktopSttSettingsRows } from "./SttSection.tsx"
+import { DesktopPiRemoteRuntimeGroup } from "./PiRemoteRuntimeSection.tsx"
 import {
   SettingsActionBar,
   SettingsActionButton,
@@ -386,6 +387,13 @@ export function GeneralPage() {
           <SettingsActionButton title={t("Pair again")} onClick={act.openPairing} />
         </SettingsActionBar>
       </SettingsGroup>
+
+      <DesktopPiRemoteRuntimeGroup
+        relay={relay}
+        document={document}
+        platform={relay.selectedDevice?.platform ?? null}
+        notify={act.notify}
+      />
 
       <GeneralRestartGroup relay={relay} notify={act.notify} onOpenDevices={() => setPage("devices")} />
     </div>

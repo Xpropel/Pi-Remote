@@ -26,9 +26,14 @@ export function MobileDrawerNav({
   onSearch,
   onOpenSession,
   onRowMenu,
+  onRowRename,
+  onRowDelete,
   archiveView = false,
 }: PiMobileNavProps & { open: boolean; onClose: () => void; onSearch?: () => void }) {
-  const [preview, setPreview] = useState<PiSidebarSession | null>(null)
+  const [preview, setPreview] = useState<{ session: PiSidebarSession; rect: DOMRect | null } | null>(null)
+  const openPreview = useCallback((session: PiSidebarSession, rect?: DOMRect) => {
+    setPreview({ session, rect: rect ?? null })
+  }, [])
   const asideRef = useRef<HTMLElement>(null)
   const { sheetSlide } = usePiMotion()
   /*
@@ -232,7 +237,7 @@ export function MobileDrawerNav({
                 <span>{pinnedGroup.label}</span>
               </div>
               {pinnedGroup.sessions.map((session) => (
-                <DrawerSessionRow key={session.key} session={session} selected={session.selected} onOpen={pick} onLongPress={setPreview} />
+                <DrawerSessionRow key={session.key} session={session} selected={session.selected} onOpen={pick} onLongPress={openPreview} />
               ))}
             </section>
           ) : null}
@@ -262,7 +267,7 @@ export function MobileDrawerNav({
                   </button>
                   {!group.collapsed
                     ? group.sessions.map((session) => (
-                        <DrawerSessionRow key={session.key} session={session} selected={session.selected} onOpen={pick} onLongPress={setPreview} />
+                        <DrawerSessionRow key={session.key} session={session} selected={session.selected} onOpen={pick} onLongPress={openPreview} />
                       ))
                     : null}
                   {/* D-3: rows past the per-group cap need a visible way in. */}
@@ -294,13 +299,30 @@ export function MobileDrawerNav({
       </aside>
       {preview ? (
         <LongPressCard
-          session={preview}
+          session={preview.session}
+          anchorRect={preview.rect}
           onPin={actions.togglePin}
           onArchive={actions.toggleArchive}
+          onRename={
+            onRowRename
+              ? () => {
+                  onRowRename(preview.session)
+                  beginClose()
+                }
+              : undefined
+          }
           onMore={
             onRowMenu
               ? () => {
-                  onRowMenu(preview)
+                  onRowMenu(preview.session)
+                  beginClose()
+                }
+              : undefined
+          }
+          onDelete={
+            onRowDelete
+              ? () => {
+                  onRowDelete(preview.session)
                   beginClose()
                 }
               : undefined
@@ -327,7 +349,7 @@ function DrawerSessionRow({
   session: PiSidebarSession
   selected: boolean
   onOpen: (sessionKey: string) => void
-  onLongPress: (session: PiSidebarSession) => void
+  onLongPress: (session: PiSidebarSession, rect?: DOMRect) => void
 }) {
   /*
    * Touch long-press: before this, the row only answered contextmenu and
@@ -368,11 +390,12 @@ function DrawerSessionRow({
           clearTimer()
           suppressClickRef.current = false
           originRef.current = { x: event.clientX, y: event.clientY }
+          const rect = event.currentTarget.getBoundingClientRect()
           timerRef.current = window.setTimeout(() => {
             timerRef.current = null
             originRef.current = null
             suppressClickRef.current = true
-            onLongPress(session)
+            onLongPress(session, rect)
           }, DRAWER_LONG_PRESS_MS)
         }}
         onPointerMove={(event) => {
@@ -388,17 +411,17 @@ function DrawerSessionRow({
           // (Android long-press) must not reopen the card a second time.
           if (suppressClickRef.current) return
           clearTimer()
-          onLongPress(session)
+          onLongPress(session, event.currentTarget.getBoundingClientRect())
         }}
         onKeyDown={(event) => {
           if (event.key === "F10" && event.shiftKey) {
             event.preventDefault()
-            onLongPress(session)
+            onLongPress(session, event.currentTarget.getBoundingClientRect())
           }
         }}
       >
         <span className="pm-drawer-slot" aria-hidden>
-          <span className="pm-row-dot" data-marker={session.status.tone}>
+          <span className="pm-row-dot" data-marker={session.status.tone !== "idle" ? session.status.tone : session.unread ? "unread" : "idle"}>
             <span className="pm-dot-core" />
           </span>
         </span>

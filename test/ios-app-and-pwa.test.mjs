@@ -124,7 +124,7 @@ test("resolveRelayWsUrl & resolveRelayDisplayHost handle iOS capacitor://localho
 test("Capacitor iOS config, SwiftPM package, AppDelegate, and Info.plist meet iOS 14+ & sideload requirements", () => {
   const capCfg = fs.readFileSync(path.join(ROOT, "ui", "capacitor.config.ts"), "utf8");
   assert.match(capCfg, /iosScheme:\s*"capacitor"/);
-  assert.match(capCfg, /ios:\s*\{[\s\S]*path:\s*"\.\.\/ios"[\s\S]*contentInset:\s*"never"[\s\S]*backgroundColor:\s*"#111111"/);
+  assert.match(capCfg, /ios:\s*\{[\s\S]*path:\s*"\.\.\/ios"[\s\S]*contentInset:\s*"never"[\s\S]*backgroundColor:\s*"#000000"/);
 
   const appDelegate = fs.readFileSync(path.join(ROOT, "ios", "App", "App", "AppDelegate.swift"), "utf8");
   assert.match(appDelegate, /PiBridgeViewController\(\)/);
@@ -642,8 +642,8 @@ test("iOS native Cloud STT 16kHz PCM WAV recorder integrates cleanly with voice.
 
 test("iOS ChatGPT-style mobile chrome: smoky obsidian/pearl adaptive canvas, floating dock, and frosted drawer", () => {
   const bridgeVc = fs.readFileSync(path.join(ROOT, "ios", "App", "App", "PiBridgeViewController.swift"), "utf8");
-  assert.match(bridgeVc, /17\.0 \/ 255\.0/);
-  assert.match(bridgeVc, /245\.0 \/ 255\.0/);
+  assert.match(bridgeVc, /red:\s*0\.0,\s*green:\s*0\.0,\s*blue:\s*0\.0/);
+  assert.match(bridgeVc, /242\.0 \/ 255\.0/);
   assert.equal(/[\u3400-\u9fff\uf900-\ufaff]/.test(bridgeVc), false, "PiBridgeViewController.swift must contain zero CJK characters");
 
   const listHome = fs.readFileSync(path.join(ROOT, "ui", "src", "pi", "mobile", "MobileListHome.tsx"), "utf8");
@@ -678,4 +678,139 @@ test("iOS ChatGPT-style mobile chrome: smoky obsidian/pearl adaptive canvas, flo
   assert.match(iosCss, /\[data-pi-sheet-card\]/);
   assert.match(iosCss, /\[data-pi-login-card\]/);
   assert.match(iosCss, /prefers-reduced-motion: reduce/);
+});
+
+test("mobile composer shows truncated model name, TranscriptContainer surfaces live auto-retry & cold-start launch states", async () => {
+  const { markSessionLaunching, clearSessionLaunching } = await import("../ui/src/pi/model/sessionLaunch.ts");
+  assert.equal(typeof markSessionLaunching, "function");
+  assert.equal(typeof clearSessionLaunching, "function");
+
+  const composer = fs.readFileSync(
+    path.join(ROOT, "ui", "src", "components", "pi", "composer", "PiFollowUpComposer.tsx"),
+    "utf8",
+  );
+  assert.match(composer, /data-slot="pi-composer-model-label"/);
+  assert.match(composer, /w-\[132px\]/);
+  assert.match(composer, /w-\[164px\]/);
+  assert.match(composer, /max-w-\[240px\]/);
+  assert.match(composer, /truncate/);
+
+  const streamLines = fs.readFileSync(
+    path.join(ROOT, "ui", "src", "components", "pi", "conversation", "PiStreamLines.tsx"),
+    "utf8",
+  );
+  assert.match(streamLines, /export function PiRunningLine[\s\S]*?<Shimmer on=\{!isStatic\}>\{label\}<\/Shimmer>/);
+
+  const transcript = fs.readFileSync(
+    path.join(ROOT, "ui", "src", "pi", "containers", "TranscriptContainer.tsx"),
+    "utf8",
+  );
+  assert.match(transcript, /runningLabel=\{runningLabel\}/);
+  assert.match(transcript, /runningTone=\{runningTone\}/);
+  assert.match(transcript, /runningDetail=\{runningDetail\}/);
+  assert.match(transcript, /lazySendPhaseText\(activeLazySend\.phase\)/);
+  assert.match(transcript, /relay\.autoRetry/);
+  assert.match(transcript, /Retrying \(\$\{activeRetry\.attempt\}\/\$\{activeRetry\.maxAttempts\}\)…/);
+  assert.match(transcript, /relay\.activity/);
+  assert.match(transcript, /useSessionLaunching\(roomId\)/);
+
+  assert.match(streamLines, /data-pi-part="retry-line"/);
+  assert.match(streamLines, /data-pi-part="retry-cancel"/);
+  assert.equal(/pi-retry-spin|pi-retry-bar/.test(streamLines), false, "retry row stays calm without flashy spin/bar animations");
+  assert.match(transcript, /onCancelRunning=/);
+  assert.match(transcript, /relay\.abort\(\)/);
+
+  const streamCss = fs.readFileSync(
+    path.join(ROOT, "ui", "src", "components", "pi", "conversation", "stream.css"),
+    "utf8",
+  );
+  assert.equal(/pi-retry-spin|pi-retry-sweep/.test(streamCss), false);
+
+  const useRelay = fs.readFileSync(path.join(ROOT, "ui", "src", "relay", "useRelay.ts"), "utf8");
+  assert.match(useRelay, /case "auto_retry_start":[\s\S]{0,400}setAutoRetry\(autoRetryStateOf\(event\)\)/);
+  assert.equal(/auto_retry_start[\s\S]{0,400}setNotice\(/.test(useRelay), false, "no top retry notices");
+  assert.equal(/auto_retry_end[\s\S]{0,200}setNotice\(/.test(useRelay), false, "no top retry outcome notices");
+  assert.match(useRelay, /autoRetryActivityText/);
+
+  const newSess = fs.readFileSync(
+    path.join(ROOT, "ui", "src", "pi", "containers", "NewSessionContainer.tsx"),
+    "utf8",
+  );
+  assert.match(newSess, /markSessionLaunching\(targetRoomId\)/);
+  assert.match(newSess, /clearSessionLaunching\(targetRoomId\)/);
+
+  const phoneApp = fs.readFileSync(path.join(ROOT, "ui", "src", "pi", "containers", "PhoneApp.tsx"), "utf8");
+  assert.equal(/top:\s*`calc\(var\(--cw-pi-safe-top/.test(phoneApp), false, "no floating top notice banner on mobile");
+  assert.match(phoneApp, /data-pi-notice-placement="inline-dock"/);
+  assert.match(phoneApp, /data-pi-notice-placement="bottom"/);
+
+  const hub = fs.readFileSync(path.join(ROOT, "ui", "src", "pi", "containers", "DeviceHubContainer.tsx"), "utf8");
+  const phoneHub = hub.slice(hub.indexOf('if (variant === "phone")'), hub.indexOf('return (\n    <div className="pi-hub-surface'));
+  assert.equal(phoneHub.includes("notice={"), false, "no top notice prop on phone DeviceHub");
+  assert.match(phoneHub, /data-pi-notice-placement="inline-dock"/);
+
+  const iosCss = fs.readFileSync(path.join(ROOT, "ui", "src", "pi", "styles", "ios-chatgpt.css"), "utf8");
+  assert.match(iosCss, /\[data-pi-notice\]\[data-variant="phone"\]/);
+});
+
+test("iPadOS & iPad mini upgrade: PiWindowMetricsPlugin, UIKeyCommand HUD, scoped compact CSS, and Info.plist multitasking", () => {
+  // Info.plist must never lock iPad into fullscreen-only mode
+  const plist = fs.readFileSync(path.join(ROOT, "ios", "App", "App", "Info.plist"), "utf8");
+  assert.equal(/UIRequiresFullScreen[\s\S]{0,60}<true\/>/.test(plist), false, "UIRequiresFullScreen must not be true");
+  assert.match(plist, /CFBundleIcons~ipad/);
+  assert.match(plist, /AppIcon76x76/);
+  assert.match(plist, /AppIcon83\.5x83\.5/);
+  assert.match(plist, /NSSupportsLiveActivities/);
+  assert.match(plist, /UISupportedInterfaceOrientations~ipad[\s\S]{0,120}UIInterfaceOrientationLandscapeLeft/, "iPad prefers Landscape first");
+  assert.equal(/UIApplicationSupportsMultipleScenes[\s\S]{0,60}<true\/>/.test(plist), false, "Multiple Scenes deferred to M4");
+
+  const pbx = fs.readFileSync(path.join(ROOT, "ios", "App", "App.xcodeproj", "project.pbxproj"), "utf8");
+  assert.match(pbx, /PiWindowMetricsPlugin\.swift in Sources/);
+  assert.match(pbx, /TARGETED_DEVICE_FAMILY = "1,2"/);
+
+  const metricsSwift = fs.readFileSync(path.join(ROOT, "ios", "App", "App", "PiWindowMetricsPlugin.swift"), "utf8");
+  assert.equal(/[\u3400-\u9fff\uf900-\ufaff]/.test(metricsSwift), false, "PiWindowMetricsPlugin.swift must be pure ASCII");
+  const metricsSwiftCode = metricsSwift.replace(/\/\/[^\n]*/g, "");
+  assert.equal(/UIScreen\.main\.bounds/.test(metricsSwiftCode), false, "must use view.bounds, never UIScreen.main.bounds");
+  assert.match(metricsSwift, /public let jsName = "PiWindowMetrics"/);
+  assert.match(metricsSwift, /notifyListeners\("windowMetricsChange"/);
+  assert.match(metricsSwift, /view\.convert\(keyboardScreenFrame, from: nil\)/);
+  assert.match(metricsSwift, /view\.bounds\.intersection\(kbInView\)/);
+  assert.match(metricsSwift, /GCKeyboardDidConnect/);
+  assert.match(metricsSwift, /"slide-over"/);
+  assert.match(metricsSwift, /"stage-manager"/);
+
+  const bridgeVc = fs.readFileSync(path.join(ROOT, "ios", "App", "App", "PiBridgeViewController.swift"), "utf8");
+  assert.equal(/[\u3400-\u9fff\uf900-\ufaff]/.test(bridgeVc), false, "PiBridgeViewController.swift must be pure ASCII");
+  assert.match(bridgeVc, /registerPluginInstance\(metrics\)/);
+  assert.match(bridgeVc, /currentFormFactorIsCompact\(for: view\)/);
+  assert.match(bridgeVc, /override open var keyCommands: \[UIKeyCommand\]\?/);
+  assert.match(bridgeVc, /pi:native-shortcut/);
+  assert.match(bridgeVc, /keyboardWillChangeFrameNotification/);
+
+  // Phone-only rules in ios-chatgpt.css must be scoped strictly to compact form factor
+  const iosCss = fs.readFileSync(path.join(ROOT, "ui", "src", "pi", "styles", "ios-chatgpt.css"), "utf8");
+  assert.match(iosCss, /\[data-pi-platform="ios"\]\[data-pi-form-factor="compact"\] \[data-slot="pi-follow-up-composer"\]\[data-layered="false"\]/);
+  assert.match(iosCss, /\[data-pi-platform="ios"\]\[data-pi-form-factor="compact"\] \[data-pi-settings-mobile\] \.sm-card/);
+
+  const tabletCss = fs.readFileSync(path.join(ROOT, "ui", "src", "pi", "tablet", "tablet-ios.css"), "utf8");
+  assert.match(tabletCss, /\[data-pi-form-factor\^="tablet"\]/);
+  assert.match(tabletCss, /\[data-pi-form-factor="dual-pane"\]/);
+  assert.match(tabletCss, /\[data-pi-form-factor="tablet-compact"\]/);
+  assert.match(tabletCss, /\[data-pi-form-factor="tablet-workstation"\]/);
+  assert.match(tabletCss, /\[data-pi-part="pane-tabs"\]/);
+  assert.match(tabletCss, /--pi-kb-inset/);
+  assert.match(tabletCss, /any-pointer: fine/);
+
+  const desktopApp = fs.readFileSync(path.join(ROOT, "ui", "src", "pi", "containers", "DesktopApp.tsx"), "utf8");
+  assert.match(desktopApp, /sidebarOverlayOnly/);
+  assert.match(desktopApp, /IPAD_PANE_DISMISSED_KEY/);
+  assert.match(desktopApp, /iosLandscapePane/);
+
+  const indexCss = fs.readFileSync(path.join(ROOT, "ui", "src", "pi", "styles", "index.css"), "utf8");
+  assert.match(indexCss, /@import "\.\.\/tablet\/tablet-ios\.css";/);
+
+  const piApp = fs.readFileSync(path.join(ROOT, "ui", "src", "pi", "PiApp.tsx"), "utf8");
+  assert.match(piApp, /useFormFactor\(\)/);
+  assert.match(piApp, /pi:native-shortcut/);
 });

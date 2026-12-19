@@ -388,20 +388,21 @@ function fallbackManifestRow(file, id, mtimeMs) {
 }
 
 /**
- * Launcher selection (PI_REMOTE_LAUNCHER): Windows always uses `console` (new console window);
- * macOS defaults to `terminal` (new Terminal window) or `tmux`; Linux supports only `tmux`.
- * Unsupported or unknown values fall back to the platform default with a warning.
+ * Launcher selection (PI_REMOTE_LAUNCHER / settings.json piRemote.launcher):
+ * Defaults to `hidden` (headless `pi --mode rpc`, no visible terminal window) on Windows, macOS, and Linux.
+ * Explicit opt-ins remain supported: `console` on Windows; `terminal` / `tmux` on macOS; `tmux` on Linux.
+ * Unsupported or unknown values fall back to `hidden` with a warning.
  */
 function resolveLauncher(value, platform = HOST_PLATFORM) {
   const want = String(value || "").trim().toLowerCase();
+  if (!want || want === "hidden") return { launcher: "hidden", warning: "" };
   if (platform === "win32") {
-    return { launcher: "console", warning: want && want !== "console" ? `Windows only supports a new console window; ignoring PI_REMOTE_LAUNCHER=${want}` : "" };
+    if (want === "console") return { launcher: "console", warning: "" };
+    return { launcher: "hidden", warning: `PI_REMOTE_LAUNCHER=${want} is not supported on Windows; using hidden instead` };
   }
-  const fallback = platform === "darwin" ? "terminal" : "tmux";
-  if (!want) return { launcher: fallback, warning: "" };
   if (want === "tmux") return { launcher: "tmux", warning: "" };
   if (want === "terminal" && platform === "darwin") return { launcher: "terminal", warning: "" };
-  return { launcher: fallback, warning: `PI_REMOTE_LAUNCHER=${want} is not supported on this platform; using ${fallback} instead` };
+  return { launcher: "hidden", warning: `PI_REMOTE_LAUNCHER=${want} is not supported on this platform; using hidden instead` };
 }
 
 /** POSIX single-quote escaping: 'a'\''b'. */
@@ -489,7 +490,12 @@ function probeTmux(spawnSyncImpl = spawnSync) {
   return { version, keepFailed: !m || Number(m[1]) > 3 || (Number(m[1]) === 3 && Number(m[2]) >= 2) };
 }
 
-function buildSpawnSpec({ cwd, sessionPath, startPi, platform = HOST_PLATFORM, launcher, terminalApp, scriptDir, keepFailed = false, exitHome = "", exitFile = "", pidFile = "", childEnv = null }) {
+function hiddenLogPath(sessionKey, home = os.homedir()) {
+  const safe = String(sessionKey || "pi").replace(/[^A-Za-z0-9._-]+/g, "_").slice(0, 80) || "pi";
+  return path.join(home, ".pi", "remote-hidden", `${safe}.log`);
+}
+
+function buildSpawnSpec({ cwd, sessionPath, startPi, platform = HOST_PLATFORM, launcher, terminalApp, scriptDir, keepFailed = false, exitHome = "", exitFile = "", pidFile = "", logFile = "", hiddenRunner = "", childEnv = null }) {
   const piArgs = sessionPath ? ["--session", sessionPath] : [];
   // childEnv carries attach's resolved PI_REMOTE_* config into the pi process
   // (piChildEnv). Only well-formed keys with non-empty string values pass;
@@ -498,6 +504,37 @@ function buildSpawnSpec({ cwd, sessionPath, startPi, platform = HOST_PLATFORM, l
     childEnv && typeof childEnv === "object"
       ? Object.entries(childEnv).filter(([k, v]) => /^[A-Za-z_][A-Za-z0-9_]*$/.test(k) && typeof v === "string" && v !== "")
       : [];
+  const mode = resolveLauncher(launcher, platform).launcher;
+  if (mode === "hidden") {
+    const id = `hidden-${Date.now().toString(36)}-${crypto.randomBytes(3).toString("hex")}`;
+    const resolvedPidFile = pidFile || (exitHome ? pidFilePath(id, exitHome) : "");
+    const resolvedExitFile = exitFile || (exitHome ? exitCodePath(id, exitHome) : "");
+    const resolvedLogFile = logFile || (exitHome ? hiddenLogPath(id, exitHome) : "");
+    const runner = hiddenRunner || path.resolve(__dirname, "..", "run-pi-hidden.cjs");
+    const mergedEnv = { ...Object.fromEntries(envEntries), PI_REMOTE_HIDDEN_SESSION: "1" };
+    if (resolvedPidFile) mergedEnv.PI_REMOTE_PID_FILE = resolvedPidFile;
+    if (resolvedExitFile) mergedEnv.PI_REMOTE_EXIT_FILE = resolvedExitFile;
+    if (resolvedLogFile) mergedEnv.PI_REMOTE_HIDDEN_LOG_FILE = resolvedLogFile;
+    const args = [runner, "--cwd", cwd];
+    if (sessionPath) args.push("--session", sessionPath);
+    if (mergedEnv.PI_REMOTE_PI_ENV_FILE) args.push("--env-file", mergedEnv.PI_REMOTE_PI_ENV_FILE);
+    if (resolvedLogFile) args.push("--log-file", resolvedLogFile);
+    return {
+      file: process.execPath,
+      args,
+      options: {
+        detached: true,
+        stdio: "ignore",
+        windowsHide: true,
+        cwd,
+        env: { ...process.env, ...mergedEnv },
+      },
+      hidden: true,
+      exitFile: resolvedExitFile,
+      logFile: resolvedLogFile,
+      ...(resolvedPidFile ? { pidFile: resolvedPidFile } : {}),
+    };
+  }
   if (platform === "win32") {
     const resolvedPidFile = pidFile || (exitHome ? pidFilePath(`win-${Date.now().toString(36)}-${crypto.randomBytes(3).toString("hex")}`, exitHome) : "");
     const options = {
@@ -520,7 +557,6 @@ function buildSpawnSpec({ cwd, sessionPath, startPi, platform = HOST_PLATFORM, l
       ...(resolvedPidFile ? { pidFile: resolvedPidFile } : {}),
     };
   }
-  const mode = resolveLauncher(launcher, platform).launcher;
   if (mode === "tmux") {
     // Pass argv directly so tmux execs without `sh -c`; spaces, quotes, and `$` are not re-parsed (only trailing `;` needs escaping).
     const session = tmuxSessionName(cwd, platform);
@@ -698,6 +734,7 @@ module.exports = {
   manifestWireRow,
   fallbackManifestRow,
   resolveLauncher,
+  hiddenLogPath,
   shellQuote,
   displayPathOf,
   tmuxSessionName,

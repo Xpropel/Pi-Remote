@@ -6,14 +6,13 @@
 .settings-shortcut-search {
   display: flex;
   align-items: center;
-  gap: 8px;
-  height: 34px;
-  margin-top: 18px;
-  padding: 0 12px;
+  gap: 10px;
+  height: 44px;
+  margin-top: 20px;
+  padding: 0 16px;
   border: 1px solid var(--st-control-border);
-  border-radius: 8px;
-  corner-shape: squircle;
-  background: var(--st-control-bg);
+  border-radius: var(--st-radius-pill);
+  background: var(--st-tint-bg);
   transition: border-color 120ms ease;
 }
 
@@ -37,8 +36,8 @@
   outline: 0;
   background: transparent;
   color: var(--st-text-1);
-  font-size: 13px;
-  line-height: 1;
+  font-size: 15px;
+  line-height: 1.25;
 }
 
 .settings-shortcut-search-input::placeholder {
@@ -64,21 +63,22 @@
 }
 
 .settings-shortcuts .settings-group--first .settings-group-label {
-  margin-top: 20px;
+  margin-top: 26px;
 }
 
 .settings-shortcut-row {
   display: flex;
   align-items: center;
   gap: 12px;
-  min-height: 44px;
+  min-height: 56px;
+  padding: 12px 0;
 }
 
 .settings-shortcut-name {
   flex: 1;
   min-width: 0;
   color: var(--st-text-1);
-  font-size: 13px;
+  font-size: 14px;
   line-height: 1.4;
 }
 
@@ -93,7 +93,11 @@
 }
 
 .settings-shortcut-conflict {
-  margin: -4px 0 10px;
+  margin: -2px 0 10px;
+  padding: 6px 10px;
+  border-radius: 8px;
+  corner-shape: squircle;
+  background: var(--st-notice-bad-bg);
   color: var(--st-error);
   font-size: 12px;
   line-height: 1.45;

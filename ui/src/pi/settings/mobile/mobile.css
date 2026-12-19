@@ -100,8 +100,7 @@
   justify-content: center;
   width: var(--sm-touch);
   height: var(--sm-touch);
-  border-radius: 10px;
-  corner-shape: squircle;
+  border-radius: 999px;
   color: var(--st-text-1);
 }
 
@@ -829,6 +828,100 @@
 [data-pi-settings-mobile] .sm-select option {
   background: var(--st-menu-bg);
   color: var(--st-text-1);
+}
+
+/* ChatGPT-style right-anchored dropdown trigger + floating menu */
+[data-pi-settings-mobile] .sm-select-trigger {
+  text-align: left;
+}
+
+[data-pi-settings-mobile] .sm-select-trigger:disabled {
+  opacity: 0.6;
+}
+
+[data-pi-settings-mobile] .sm-select-value-wrap {
+  display: inline-flex;
+  flex: none;
+  align-items: center;
+  gap: 6px;
+  max-width: 52%;
+}
+
+[data-pi-settings-mobile] .sm-select-value {
+  overflow: hidden;
+  color: var(--st-text-3);
+  font-size: 16px;
+  line-height: 1.3;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+[data-pi-settings-mobile] .sm-select-chevron {
+  flex: none;
+  color: var(--st-text-3);
+}
+
+[data-pi-settings-mobile] .sm-dropdown-menu {
+  position: fixed;
+  z-index: 40;
+  min-width: 224px;
+  max-width: min(300px, calc(100vw - 40px));
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  padding: 6px 0;
+  border: 1px solid var(--st-card-border);
+  border-radius: 24px;
+  background: var(--st-card-bg);
+  box-shadow: var(--st-card-highlight);
+}
+
+[data-pi-settings-mobile] .sm-dropdown-item {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  width: 100%;
+  min-height: 48px;
+  padding: 10px 20px;
+  color: var(--st-text-1);
+  font-size: 16px;
+  font-weight: 450;
+  line-height: 1.3;
+  text-align: left;
+}
+
+[data-pi-settings-mobile] .sm-dropdown-item:active:not(:disabled) {
+  background: var(--st-hover-bg);
+}
+
+[data-pi-settings-mobile] .sm-dropdown-item:disabled {
+  color: var(--st-text-3);
+  opacity: 0.55;
+}
+
+[data-pi-settings-mobile] .sm-dropdown-label {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+[data-pi-settings-mobile] .sm-dropdown-check {
+  flex: none;
+  color: var(--st-text-1);
+}
+
+[data-pi-settings-mobile] .sm-dropdown-group + .sm-dropdown-group {
+  margin-top: 4px;
+  padding-top: 4px;
+  border-top: 1px solid var(--st-divider);
+}
+
+[data-pi-settings-mobile] .sm-dropdown-group-label {
+  padding: 8px 20px 4px;
+  color: var(--st-text-3);
+  font-size: 12.5px;
+  font-weight: 500;
 }
 
 /* ---------------- Stat cards ---------------- */
@@ -1798,6 +1891,76 @@
 }
 
 [data-pi-settings-mobile] .sm-index-icon {
+  color: var(--st-text-2);
+}
+
+[data-pi-settings-mobile] .sm-index-empty {
+  margin: 32px 16px;
+  color: var(--st-text-3);
+  font-size: 15px;
+  text-align: center;
+}
+
+[data-pi-settings-mobile][data-pi-settings-page="index"] .sm-page {
+  padding-bottom: calc(92px + env(safe-area-inset-bottom, 0px));
+}
+
+[data-pi-settings-mobile] .sm-index-search-wrap {
+  position: fixed;
+  right: calc(16px + env(safe-area-inset-right, 0px));
+  bottom: calc(14px + env(safe-area-inset-bottom, 0px));
+  left: calc(16px + env(safe-area-inset-left, 0px));
+  z-index: 8;
+  pointer-events: none;
+}
+
+[data-pi-settings-mobile] .sm-index-search {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  height: 48px;
+  padding: 0 14px 0 16px;
+  border: 1px solid var(--st-card-border);
+  border-radius: 999px;
+  background: var(--st-card-bg);
+  -webkit-backdrop-filter: var(--st-backdrop);
+  backdrop-filter: var(--st-backdrop);
+  pointer-events: auto;
+}
+
+[data-pi-settings-mobile] .sm-index-search-icon {
+  flex: none;
+  color: var(--st-text-3);
+}
+
+[data-pi-settings-mobile] .sm-index-search-input {
+  flex: 1;
+  min-width: 0;
+  height: 100%;
+  border: 0;
+  background: transparent;
+  color: var(--st-text-1);
+  font-size: 16px;
+  outline: none;
+}
+
+[data-pi-settings-mobile] .sm-index-search-input::placeholder {
+  color: var(--st-text-3);
+}
+
+[data-pi-settings-mobile] .sm-index-search-input::-webkit-search-cancel-button {
+  display: none;
+}
+
+[data-pi-settings-mobile] .sm-index-search-clear {
+  display: inline-flex;
+  flex: none;
+  align-items: center;
+  justify-content: center;
+  width: 28px;
+  height: 28px;
+  border-radius: 999px;
+  background: var(--st-hover-bg);
   color: var(--st-text-2);
 }
 
@@ -2837,55 +3000,224 @@
   text-align: center;
 }
 
-/* ---------------- Smoky obsidian ChatGPT-mobile harmony ---------------- */
-/* Only literal color allowed in this file is --sm-usage-clay; all values below use black/white/transparent/tokens. */
+/* ---------------- ChatGPT-style mobile settings polish (measured on PLQ110 @ 560dpi) ---------------- */
+/* Only literal color allowed in this file is --sm-usage-clay; exact shades use color-mix with black/white/tokens. */
+
+[data-pi-settings-mobile] {
+  --sm-topbar-h: 68px;
+  --sm-pad-x: 20px;
+  --sm-card-gap: 16px;
+  --sm-surface: color-mix(in srgb, white 18.8%, black);
+  --sm-surface-active: color-mix(in srgb, white 23.5%, black);
+  --sm-border: color-mix(in srgb, white 31%, black);
+  --sm-muted: color-mix(in srgb, white 68.6%, black);
+  --sm-knob-on: color-mix(in srgb, white 13%, black);
+  font-size: 16px;
+}
 
 [data-pi-settings-mobile][data-pi-theme="dark"] {
-  background-color: color-mix(in srgb, black 93%, white);
-  background-image:
-    radial-gradient(62% 36% at 10% 34%, color-mix(in srgb, white 5.5%, transparent) 0%, transparent 72%),
-    radial-gradient(56% 32% at 86% 14%, color-mix(in srgb, white 4%, transparent) 0%, transparent 70%),
-    radial-gradient(64% 40% at 24% 84%, color-mix(in srgb, white 3.5%, transparent) 0%, transparent 72%);
-  background-repeat: no-repeat;
+  --st-text-1: white;
+  --st-text-2: color-mix(in srgb, white 88%, black);
+  --st-text-3: var(--sm-muted);
+  background-color: black;
+  background-image: none;
 }
 
 [data-pi-settings-mobile][data-pi-theme="light"] {
-  background-color: color-mix(in srgb, var(--st-rail-bg) 72%, white);
-  background-image:
-    radial-gradient(60% 34% at 10% 24%, color-mix(in srgb, var(--st-text-1) 3.5%, transparent) 0%, transparent 72%),
-    radial-gradient(56% 32% at 86% 14%, color-mix(in srgb, white 88%, transparent) 0%, transparent 70%);
-  background-repeat: no-repeat;
+  --sm-surface: white;
+  --sm-surface-active: color-mix(in srgb, black 6%, white);
+  --sm-border: color-mix(in srgb, black 12%, transparent);
+  --sm-muted: color-mix(in srgb, black 55%, white);
+  --sm-knob-on: white;
+  background-color: color-mix(in srgb, black 4%, white);
+  background-image: none;
 }
 
 [data-pi-settings-mobile] .sm-topbar {
+  position: absolute;
+  top: 0;
+  right: 0;
+  left: 0;
+  z-index: 5;
+  justify-content: flex-start;
+  min-height: calc(var(--sm-topbar-h) + env(safe-area-inset-top, 0px));
+  padding: env(safe-area-inset-top, 0px) 20px 8px;
   border-bottom: 0;
   background: transparent;
-  -webkit-backdrop-filter: blur(22px) saturate(1.3);
-  backdrop-filter: blur(22px) saturate(1.3);
+  background-image: none;
+  -webkit-backdrop-filter: none;
+  backdrop-filter: none;
+  pointer-events: none;
+}
+
+/* Feathered translucent frosted scrim behind the floating top bar so scrolled cards pass softly underneath. */
+[data-pi-settings-mobile] .sm-topbar::before {
+  content: "";
+  position: absolute;
+  inset: 0 0 -22px 0;
+  z-index: 0;
+  pointer-events: none;
+  -webkit-backdrop-filter: blur(16px) saturate(1.25);
+  backdrop-filter: blur(16px) saturate(1.25);
+  -webkit-mask-image: linear-gradient(to bottom, black 58%, transparent 100%);
+  mask-image: linear-gradient(to bottom, black 58%, transparent 100%);
+}
+
+[data-pi-settings-mobile][data-pi-theme="dark"] .sm-topbar::before {
+  background: linear-gradient(
+    to bottom,
+    color-mix(in srgb, black 64%, transparent) 0%,
+    color-mix(in srgb, black 46%, transparent) 58%,
+    transparent 100%
+  );
+}
+
+[data-pi-settings-mobile][data-pi-theme="light"] .sm-topbar::before {
+  background: linear-gradient(
+    to bottom,
+    color-mix(in srgb, color-mix(in srgb, black 4%, white) 68%, transparent) 0%,
+    color-mix(in srgb, color-mix(in srgb, black 4%, white) 48%, transparent) 58%,
+    transparent 100%
+  );
+}
+
+[data-pi-settings-mobile] .sm-back {
+  position: relative;
+  z-index: 1;
+  width: 48px;
+  height: 48px;
+  border: 1px solid var(--sm-border);
+  border-radius: 999px;
+  corner-shape: round;
+  background: color-mix(in srgb, var(--sm-surface) 74%, transparent);
+  color: var(--st-text-1);
+  pointer-events: auto;
+  -webkit-backdrop-filter: blur(16px) saturate(1.25);
+  backdrop-filter: blur(16px) saturate(1.25);
+  transition: transform 140ms cubic-bezier(0.32, 0.72, 0, 1), background-color 140ms ease;
+}
+
+[data-pi-settings-mobile] .sm-back:active {
+  transform: scale(0.93);
+  background: var(--sm-surface-active);
+  filter: none;
+}
+
+[data-pi-settings-mobile][data-pi-theme="dark"] .sm-back {
+  background: color-mix(in srgb, var(--sm-surface) 74%, transparent);
+  color: white;
+  box-shadow: none;
+}
+
+[data-pi-settings-mobile][data-pi-theme="light"] .sm-back {
+  background: color-mix(in srgb, var(--sm-surface) 78%, transparent);
+  color: black;
+  box-shadow: 0 4px 14px -8px color-mix(in srgb, black 20%, transparent);
+}
+
+[data-pi-settings-mobile][data-pi-theme="dark"] .sm-back:active,
+[data-pi-settings-mobile][data-pi-theme="light"] .sm-back:active {
+  background: var(--sm-surface-active);
+}
+
+[data-pi-settings-mobile] .sm-topbar-title {
+  position: absolute;
+  right: 76px;
+  left: 76px;
+  z-index: 1;
+  font-size: 18px;
+  font-weight: 550;
+  letter-spacing: -0.012em;
+  text-align: center;
+  pointer-events: none;
+}
+
+[data-pi-settings-mobile] .sm-main {
+  padding-top: calc(var(--sm-topbar-h) + env(safe-area-inset-top, 0px) + 6px);
+}
+
+[data-pi-settings-mobile] .sm-page {
+  padding-top: 4px;
+  padding-bottom: 32px;
+}
+
+[data-pi-settings-mobile] .sm-page[data-sm-page="index"] {
+  padding-bottom: calc(120px + env(safe-area-inset-bottom, 0px));
+}
+
+[data-pi-settings-mobile] .sm-group {
+  margin-top: 32px;
+}
+
+[data-pi-settings-mobile] .sm-page > .sm-group:first-child {
+  margin-top: 8px;
+}
+
+/* Hide redundant "Mobile" header above the first standalone pill on Settings Index (keep restart/upgrade headers). */
+[data-pi-settings-mobile] .sm-page[data-sm-page="index"] > .sm-group:first-child:not(:has(.sm-restart-card)) > .sm-group-label {
+  display: none;
+}
+
+[data-pi-settings-mobile] .sm-group-label {
+  margin: 0 18px 10px;
+  color: var(--st-text-3);
+  font-size: 14px;
+  font-weight: 450;
+  letter-spacing: 0;
+}
+
+[data-pi-settings-mobile] .sm-group-description {
+  margin: -2px 18px 12px;
+  color: var(--st-text-3);
+  font-size: 13.5px;
+  line-height: 1.5;
+}
+
+[data-pi-settings-mobile] .sm-group-footnote,
+[data-pi-settings-mobile] .sm-note {
+  margin: 12px 18px 0;
+  color: var(--st-text-3);
+  font-size: 13.5px;
+  line-height: 1.5;
+}
+
+[data-pi-settings-mobile] .sm-note[data-settings-write-feedback] {
+  padding: 11px 16px;
+  border: 1px solid var(--sm-border);
+  border-radius: 16px;
+  corner-shape: round;
+  font-size: 14px;
+  line-height: 1.45;
 }
 
 [data-pi-settings-mobile] .sm-card,
 [data-pi-settings-mobile] .sm-stat,
 [data-pi-settings-mobile] .sm-nav-card {
-  border: 0;
-  border-radius: 18px;
-  corner-shape: squircle;
+  border: 1px solid var(--sm-border);
+  border-radius: 24px;
+  corner-shape: round;
+  background: var(--sm-surface);
+  box-shadow: none;
 }
 
 [data-pi-settings-mobile][data-pi-theme="dark"] .sm-card,
 [data-pi-settings-mobile][data-pi-theme="dark"] .sm-stat,
 [data-pi-settings-mobile][data-pi-theme="dark"] .sm-nav-card {
-  background: color-mix(in srgb, white 6.5%, transparent);
-  box-shadow: inset 0 0.75px 0 color-mix(in srgb, white 7%, transparent);
+  background: var(--sm-surface);
+  box-shadow: none;
 }
 
 [data-pi-settings-mobile][data-pi-theme="light"] .sm-card,
 [data-pi-settings-mobile][data-pi-theme="light"] .sm-stat,
 [data-pi-settings-mobile][data-pi-theme="light"] .sm-nav-card {
-  background: white;
-  box-shadow:
-    inset 0 0 0 0.5px color-mix(in srgb, black 5%, transparent),
-    0 6px 20px -12px color-mix(in srgb, black 12%, transparent);
+  background: var(--sm-surface);
+  box-shadow: 0 6px 20px -14px color-mix(in srgb, black 14%, transparent);
+}
+
+/* Single-line standalone items render as full 999px capsules (matches ChatGPT Settings) */
+[data-pi-settings-mobile] .sm-card:has(> .sm-row:only-child:not(:has(.sm-row-description))),
+[data-pi-settings-mobile] .sm-card:has(> .sm-select-trigger:only-child) {
+  border-radius: 999px;
 }
 
 [data-pi-settings-mobile] .sm-nav-card.is-on {
@@ -2894,17 +3226,273 @@
 
 [data-pi-settings-mobile] .sm-card > * + *,
 [data-pi-settings-mobile] .sm-option + .sm-option {
-  border-top-color: color-mix(in srgb, var(--st-hairline) 65%, transparent);
+  border-top: 1px solid var(--sm-border);
+}
+
+[data-pi-settings-mobile][data-pi-theme="dark"] .sm-card > * + *,
+[data-pi-settings-mobile][data-pi-theme="dark"] .sm-option + .sm-option,
+[data-pi-settings-mobile][data-pi-theme="light"] .sm-card > * + *,
+[data-pi-settings-mobile][data-pi-theme="light"] .sm-option + .sm-option {
+  border-top-color: var(--sm-border);
+}
+
+[data-pi-settings-mobile] .sm-row {
+  min-height: 54px;
+  padding: 13px 20px;
+  gap: 14px;
+}
+
+[data-pi-settings-mobile] .sm-row:has(.sm-row-description) {
+  min-height: 70px;
+  padding: 14px 20px;
+}
+
+[data-pi-settings-mobile] .sm-row-title,
+[data-pi-settings-mobile] .sm-field-title,
+[data-pi-settings-mobile] .sm-option-title,
+[data-pi-settings-mobile] .sm-accent-title {
+  font-size: 16.5px;
+  font-weight: 450;
+  line-height: 1.32;
+  letter-spacing: -0.01em;
+}
+
+[data-pi-settings-mobile] .sm-row-description,
+[data-pi-settings-mobile] .sm-field-description,
+[data-pi-settings-mobile] .sm-option-description {
+  color: var(--st-text-3);
+  font-size: 13.5px;
+  line-height: 1.44;
+}
+
+[data-pi-settings-mobile] .sm-value,
+[data-pi-settings-mobile] .sm-select,
+[data-pi-settings-mobile] .sm-select-value {
+  color: var(--st-text-3);
+  font-size: 16px;
+}
+
+[data-pi-settings-mobile] .sm-select-chevron {
+  flex: none;
+  color: var(--st-text-3);
+}
+
+[data-pi-settings-mobile] .sm-chevron {
+  width: 18px;
+  height: 18px;
+  color: var(--st-text-3);
+}
+
+/* Match ChatGPT anchored dropdown popover (elevated surface + crisp 1px border + 24px radius) */
+[data-pi-settings-mobile] .sm-dropdown-menu {
+  padding: 6px 0;
+  border: 1px solid var(--sm-border);
+  border-radius: 24px;
+  corner-shape: round;
+  background: var(--sm-surface);
+  box-shadow: 0 18px 48px -12px color-mix(in srgb, black 62%, transparent);
+}
+
+[data-pi-settings-mobile] .sm-dropdown-item {
+  min-height: 50px;
+  padding: 12px 20px;
+  font-size: 16px;
+  font-weight: 450;
+}
+
+[data-pi-settings-mobile] .sm-dropdown-item:active:not(:disabled) {
+  background: var(--sm-surface-active);
+}
+
+[data-pi-settings-mobile] .sm-dropdown-check {
+  color: var(--st-text-1);
+}
+
+[data-pi-settings-mobile] .sm-dropdown-group + .sm-dropdown-group {
+  border-top-color: var(--sm-border);
+}
+
+[data-pi-settings-mobile] .sm-index-card .sm-row {
+  min-height: 54px;
+  padding: 13px 20px 13px 18px;
+  gap: 15px;
 }
 
 [data-pi-settings-mobile] .sm-index-card .sm-row-leading {
-  background: color-mix(in srgb, var(--st-text-1) 6%, transparent);
+  width: 24px;
+  height: 24px;
+  border-radius: 0;
+  background: transparent;
   color: var(--st-text-1);
+}
+
+[data-pi-settings-mobile] .sm-index-card > .sm-row + .sm-row::before {
+  left: 0;
+  right: 0;
+  background: var(--sm-border);
+}
+
+[data-pi-settings-mobile][data-pi-theme="dark"] .sm-index-card > .sm-row + .sm-row::before,
+[data-pi-settings-mobile][data-pi-theme="light"] .sm-index-card > .sm-row + .sm-row::before {
+  background: var(--sm-border);
 }
 
 [data-pi-settings-mobile] .sm-index-icon,
 [data-pi-settings-mobile] .sm-index-card .sm-row-leading .settings-icon {
   color: var(--st-text-1);
+}
+
+/* Plump 52x32 ChatGPT pill toggle switch */
+[data-pi-settings-mobile] .sm-switch {
+  width: 52px;
+}
+
+[data-pi-settings-mobile] .sm-switch-track {
+  width: 52px;
+  height: 32px;
+  border-radius: 999px;
+  background: var(--sm-surface);
+  box-shadow: inset 0 0 0 1.5px var(--sm-border);
+}
+
+[data-pi-settings-mobile] .sm-switch-thumb {
+  top: 4px;
+  left: 4px;
+  width: 24px;
+  height: 24px;
+  background: var(--sm-muted);
+  box-shadow: none;
+}
+
+[data-pi-settings-mobile] .sm-switch.is-on .sm-switch-track {
+  background: var(--st-text-1);
+  box-shadow: none;
+}
+
+[data-pi-settings-mobile] .sm-switch.is-on .sm-switch-thumb {
+  transform: translateX(20px);
+  background: var(--sm-knob-on);
+}
+
+[data-pi-settings-mobile] .sm-index-search-wrap {
+  position: absolute;
+  right: 0;
+  bottom: 0;
+  left: 0;
+  z-index: 4;
+  display: flex;
+  justify-content: center;
+  margin-top: 0;
+  padding: 14px calc(var(--sm-pad-x) + env(safe-area-inset-right, 0px))
+    calc(16px + env(safe-area-inset-bottom, 0px))
+    calc(var(--sm-pad-x) + env(safe-area-inset-left, 0px));
+  background: transparent;
+  background-image: none;
+  pointer-events: none;
+}
+
+/* Feathered translucent frosted scrim behind the floating bottom search pill. */
+[data-pi-settings-mobile] .sm-index-search-wrap::before {
+  content: "";
+  position: absolute;
+  inset: -20px 0 0 0;
+  z-index: 0;
+  pointer-events: none;
+  -webkit-backdrop-filter: blur(16px) saturate(1.25);
+  backdrop-filter: blur(16px) saturate(1.25);
+  -webkit-mask-image: linear-gradient(to top, black 56%, transparent 100%);
+  mask-image: linear-gradient(to top, black 56%, transparent 100%);
+}
+
+[data-pi-settings-mobile][data-pi-theme="dark"] .sm-index-search-wrap::before {
+  background: linear-gradient(
+    to top,
+    color-mix(in srgb, black 66%, transparent) 0%,
+    color-mix(in srgb, black 46%, transparent) 58%,
+    transparent 100%
+  );
+}
+
+[data-pi-settings-mobile][data-pi-theme="light"] .sm-index-search-wrap::before {
+  background: linear-gradient(
+    to top,
+    color-mix(in srgb, color-mix(in srgb, black 4%, white) 72%, transparent) 0%,
+    color-mix(in srgb, color-mix(in srgb, black 4%, white) 48%, transparent) 58%,
+    transparent 100%
+  );
+}
+
+[data-pi-settings-mobile] .sm-index-search {
+  position: relative;
+  z-index: 1;
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  width: 100%;
+  max-width: 560px;
+  height: 52px;
+  padding: 0 18px;
+  border: 1px solid var(--sm-border);
+  border-radius: 999px;
+  corner-shape: round;
+  background: color-mix(in srgb, var(--sm-surface) 78%, transparent);
+  pointer-events: auto;
+  -webkit-backdrop-filter: blur(16px) saturate(1.25);
+  backdrop-filter: blur(16px) saturate(1.25);
+}
+
+[data-pi-settings-mobile][data-pi-theme="dark"] .sm-index-search {
+  background: color-mix(in srgb, var(--sm-surface) 78%, transparent);
+  box-shadow: none;
+}
+
+[data-pi-settings-mobile][data-pi-theme="light"] .sm-index-search {
+  background: color-mix(in srgb, var(--sm-surface) 82%, transparent);
+  box-shadow: 0 8px 24px -12px color-mix(in srgb, black 16%, transparent);
+}
+
+[data-pi-settings-mobile] .sm-index-search-icon {
+  flex: none;
+  color: var(--st-text-3);
+}
+
+[data-pi-settings-mobile] .sm-index-search-input {
+  flex: 1;
+  min-width: 0;
+  height: 100%;
+  border: 0;
+  outline: 0;
+  background: transparent;
+  color: var(--st-text-1);
+  font-size: 16.5px;
+  line-height: 1.3;
+}
+
+[data-pi-settings-mobile] .sm-index-search-input::placeholder {
+  color: var(--st-text-3);
+}
+
+[data-pi-settings-mobile] .sm-index-search-input::-webkit-search-cancel-button {
+  display: none;
+}
+
+[data-pi-settings-mobile] .sm-index-search-clear {
+  flex: none;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 28px;
+  height: 28px;
+  border-radius: 999px;
+  color: var(--st-text-2);
+  background: color-mix(in srgb, var(--st-text-1) 12%, transparent);
+}
+
+[data-pi-settings-mobile] .sm-index-empty {
+  margin: 28px 14px;
+  color: var(--st-text-3);
+  font-size: 15.5px;
+  text-align: center;
 }
 
 [data-pi-settings-mobile] .sm-usage-controls {
@@ -2914,38 +3502,65 @@
 }
 
 [data-pi-settings-mobile] .sm-device-action,
-[data-pi-settings-mobile] .sm-clear-button {
+[data-pi-settings-mobile] .sm-clear-button,
+[data-pi-settings-mobile] .sm-note-action {
+  min-height: 40px;
+  padding: 0 16px;
+  font-size: 15px;
+  font-weight: 450;
+  border: 1px solid var(--sm-border);
+  border-radius: 999px;
+  corner-shape: round;
   box-shadow: none;
-  background-color: color-mix(in srgb, var(--st-text-1) 8%, transparent);
+  background-color: var(--sm-surface-active);
+  color: var(--st-text-1);
 }
 
 [data-pi-settings-mobile] .sm-device-action.is-primary {
+  border-color: var(--st-text-1);
   box-shadow: none;
   background-color: var(--st-text-1);
   color: var(--st-page-bg);
 }
 
 [data-pi-settings-mobile] .sm-segmented {
-  background: color-mix(in srgb, var(--st-text-1) 6%, transparent);
+  padding: 4px;
+  border: 1px solid var(--sm-border);
+  background: color-mix(in srgb, var(--st-text-1) 8%, transparent);
+  border-radius: 999px;
+  corner-shape: round;
+}
+
+[data-pi-settings-mobile] .sm-segment {
+  font-size: 15px;
+  font-weight: 450;
+  border-radius: 999px;
+  corner-shape: round;
 }
 
 [data-pi-settings-mobile] .sm-segment.is-on {
-  box-shadow: inset 0 0 0 0.5px color-mix(in srgb, var(--st-text-1) 10%, transparent);
+  box-shadow: inset 0 0 0 1px var(--sm-border);
 }
 
 [data-pi-settings-mobile][data-pi-theme="dark"] .sm-segment.is-on {
-  box-shadow: inset 0 0.75px 0 color-mix(in srgb, white 10%, transparent);
+  background: var(--sm-surface);
+  box-shadow: inset 0 0 0 1px var(--sm-border);
 }
 
 [data-pi-settings-mobile] .settings-modal {
-  border: 0;
-  border-radius: 22px;
-  corner-shape: squircle;
+  border: 1px solid var(--sm-border);
+  border-radius: 24px;
+  corner-shape: round;
+  background: var(--sm-surface);
 }
 
 [data-pi-settings-mobile][data-pi-theme="dark"] .settings-modal {
-  background: color-mix(in srgb, black 88%, white);
-  box-shadow:
-    inset 0 0.75px 0 color-mix(in srgb, white 10%, transparent),
-    0 24px 60px color-mix(in srgb, black 55%, transparent);
+  background: var(--sm-surface);
+  box-shadow: 0 24px 60px color-mix(in srgb, black 65%, transparent);
+}
+
+@media (prefers-reduced-motion: reduce) {
+  [data-pi-settings-mobile] .sm-back {
+    transition: none;
+  }
 }

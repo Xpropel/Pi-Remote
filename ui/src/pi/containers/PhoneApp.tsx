@@ -48,7 +48,7 @@ import { A_SESSION_MENU, SessionMenuContainer } from "./SessionMenuContainer"
 import { preloadSettingsPage, SettingsRoute } from "./SettingsRoute"
 import { TaskPanelContainer } from "./TaskPanelContainer"
 import { TranscriptContainer } from "./TranscriptContainer"
-import type { PiAppProps, PiContainerProps, PiSessionExtras, Relay } from "./types"
+import { openPiDialog, PI_UI_IDS, type PiAppProps, type PiContainerProps, type PiSessionExtras, type Relay } from "./types"
 import { translate as __piT, tpl } from "../../i18n/index.ts"
 
 /**
@@ -58,7 +58,7 @@ import { translate as __piT, tpl } from "../../i18n/index.ts"
  *   List/chat      P11: managed by shared MobileNavShell (list default / drawer dual mode; P4 anchors kept in CursorMobileShell wrapper);
  *                  settings/new/pane still use PiPhonePage pushed pages; legacy SidebarContainer mobile branch and PhoneAccountFooter were removed in P11
  *   Chat body      Embedded PiPhonePage: status row LinkStatusContainer (a), body TranscriptContainer (b), dock ComposerContainer (c)
- *   Notices        All pages share one PhoneNoticeOutlet (placed after page); individual pages no longer mount notice slots
+ *   Notices        Inline inside chat/new composer dock; bottom-anchored above safe area/dock on other mobile pages (no top notice banner)
  *   Sheet slot (shared): a: SessionMenuContainer, SessionInfoSheet, PairingContainer · b: TaskPanelContainer ·
  *                  c: ComposerSheets, DisplayOptionsSheet, CommandPaletteContainer, DialogsContainer
  * Shows list page on initial connect, when no devices exist, no session is open, or ui.phonePage === "list".
@@ -321,6 +321,11 @@ function CursorMobileShell({
         statusLine={<LinkStatusContainer {...p} />}
         dock={
           <div className="px-4 pt-2">
+            {relay.notices.length > 0 ? (
+              <div data-pi-notice-slot="" data-pi-notice-placement="inline-dock" className="mb-2">
+                <NoticeContainer {...p} />
+              </div>
+            ) : null}
             <ComposerContainer {...p} extras={extras} />
           </div>
         }
@@ -345,6 +350,8 @@ function CursorMobileShell({
           onSessionPane={showPaneTrigger ? () => act.openSheet({ id: A_PHONE_PANE_SHEET }) : undefined}
           onSessionMenu={roomId && head.row ? () => act.openSheet({ id: A_SESSION_MENU, arg: roomId }) : undefined}
           onRowMenu={isStatic ? undefined : (session) => act.openSheet({ id: A_SESSION_MENU, arg: session.id })}
+          onRowRename={isStatic ? undefined : (session) => openPiDialog(p, { id: PI_UI_IDS.rename, arg: session.id })}
+          onRowDelete={isStatic ? undefined : (session) => openPiDialog(p, { id: PI_UI_IDS.delete, arg: session.id })}
           archiveView={archiveView}
           archivedCount={mobileSide.archivedCount}
         >
@@ -389,7 +396,12 @@ function PhoneShell({ nav, theme, ...app }: PiAppProps & { nav?: Omit<PiPhoneNav
   return (
     <>
       <PhonePage p={p} page={page} nav={nav} opening={opening} theme={theme} boot={boot} />
-      <PhoneNoticeOutlet p={p} page={page} piTopBar={page === "new" || page === "pane" || opening != null} />
+      <PhoneNoticeOutlet
+        p={p}
+        page={page}
+        inlineInDock={page === "new" || (page === "chat" && opening == null)}
+        hasHomeDock={page === "list" && ui.search == null && (isStatic || boot !== "connecting")}
+      />
       {isProduct && !isStatic && !isNativeApp() ? (
         <PiLiveCapsule
           currentRoomId={page === "chat" ? relay.roomId : undefined}
@@ -405,24 +417,36 @@ function PhoneShell({ nav, theme, ...app }: PiAppProps & { nav?: Omit<PiPhoneNav
 }
 
 /**
- * Sole mobile notice outlet: shared by all pages, individual pages no longer mount notice slots (only one place at any time, no duplicates).
- * 8px below top bar (mobile shell / settings / inbox top bar 54, PiTopBar pushed page 52), horizontal max(16, safeArea), centered with content column on wide mobile layouts.
- * Tier raised: covers body text, while drawers / menus / sheets / dialogs sit above it. Settings page root is fixed + popover tier (independent settings system),
- * so bump only on that page to the same tier and place after it to sit on top, still below pairing / diagnostics sheets.
+ * Bottom-anchored mobile notice outlet for non-composer pages (list, pane, inbox, settings, opening).
+ * Chat and New Session render NoticeContainer directly inside their composer dock so errors/notices
+ * always appear inside the dialog area (above the soft keyboard) and never as a top floating banner.
  */
-function PhoneNoticeOutlet({ p, page, piTopBar }: { p: PiContainerProps; page: PiPhonePageKey; piTopBar: boolean }) {
-  if (p.relay.notices.length === 0) return null
-  const bar = piTopBar ? "var(--cw-pi-topbar-h-phone)" : `${PI_MOBILE_METRICS.topBarH}px`
+function PhoneNoticeOutlet({
+  p,
+  page,
+  inlineInDock,
+  hasHomeDock,
+}: {
+  p: PiContainerProps
+  page: PiPhonePageKey
+  inlineInDock: boolean
+  hasHomeDock: boolean
+}) {
+  if (inlineInDock || p.relay.notices.length === 0) return null
+  const bottom = hasHomeDock
+    ? "calc(max(var(--cw-pi-safe-bottom, 0px), 20px) + var(--cw-pi-keyboard-h, 0px) + 64px)"
+    : "calc(var(--cw-pi-safe-bottom, 0px) + var(--cw-pi-keyboard-h, 0px) + 16px)"
   return (
     <div
       data-pi-notice-slot=""
+      data-pi-notice-placement="bottom"
       className={
         page === "settings"
           ? "pointer-events-none absolute z-(--cw-pi-z-popover) flex justify-center"
           : "pointer-events-none absolute z-(--cw-pi-z-raised) flex justify-center"
       }
       style={{
-        top: `calc(var(--cw-pi-safe-top, 0px) + ${bar} + 8px)`,
+        bottom,
         left: "max(16px, var(--cw-pi-safe-left, 0px))",
         right: "max(16px, var(--cw-pi-safe-right, 0px))",
       }}

@@ -708,8 +708,10 @@ function loadConfig(envPath, environ = process.env, platform = HOST_PLATFORM) {
     browseRoots: parseBrowseRoots(pick("PI_REMOTE_BROWSE_ROOTS"), platform),
     // P9 B: reverse-sync scan interval (empty = 30s; controller clamps minimum to 5s).
     libraryRescanMs: pick("PI_REMOTE_LIBRARY_RESCAN_MS"),
-    // Empty = platform default (macOS Terminal 4000ms, Windows console 6000ms, others 0); 0 disables wait explicitly.
+    // Empty = platform default (hidden 15000ms, macOS Terminal 4000ms, Windows console 6000ms, others 0); 0 disables wait explicitly.
     launchWaitMs: pick("PI_REMOTE_LAUNCH_WAIT_MS"),
+    // Idle auto-kill timeout for background sessions in minutes (0 = disabled; default 30).
+    idleTimeoutMinutes: pick("PI_REMOTE_IDLE_TIMEOUT_MINUTES"),
   };
 }
 
@@ -738,6 +740,7 @@ const PI_CHILD_ENV_KEYS = [
   "PI_REMOTE_LABEL",
   "PI_REMOTE_ATTACH_FILE",
   "PI_REMOTE_ALWAYS_ONLINE",
+  "PI_REMOTE_IDLE_TIMEOUT_MINUTES",
 ];
 
 const DEVICE_KEY_FILE_NAME = "pi-remote-device.key.json";
@@ -1087,9 +1090,9 @@ function inspectAttachWindow(attachFile, now = Date.now(), alive = attachPidAliv
 }
 
 function launcherText(platform = HOST_PLATFORM) {
-  if (platform === "win32") return "new console window";
-  if (platform === "darwin") return "new Terminal window; set PI_REMOTE_LAUNCHER=tmux in .env to use tmux background sessions";
-  return "tmux background session (run `tmux attach` to take over)";
+  if (platform === "win32") return "hidden background process by default; set PI_REMOTE_LAUNCHER=console in .env for a visible console window";
+  if (platform === "darwin") return "hidden background process by default; set PI_REMOTE_LAUNCHER=terminal or tmux in .env to opt into a visible/tmux session";
+  return "hidden background process by default; set PI_REMOTE_LAUNCHER=tmux in .env to use tmux background sessions";
 }
 
 function printHelp() {

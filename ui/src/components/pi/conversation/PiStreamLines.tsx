@@ -1,5 +1,6 @@
 import { useEffect, useId, useState, type ReactNode } from "react"
 import { Collapsible } from "radix-ui"
+import { RotateCw, Square } from "lucide-react"
 import { InlineLink, ReceiptLine, ThinkingBlock, ToolLine } from "@/components/kit"
 import { STREAM_INSET, STREAM_LINE_GAP, STREAM_TEXT } from "@/components/kit/stream/styles"
 import { piThinkSeconds } from "@/components/pi/shared/format"
@@ -77,17 +78,62 @@ export function PiReceipt({
   )
 }
 
-/** Running line at stream tail (F01; compose from kit: Spinner, ReceiptLine): "Working 42s"; omits duration when start timestamp is unknown */
-export function PiRunningLine({ label = "Working", elapsed }: { label?: string; elapsed?: string }) {
+/** Running line at stream tail (F01; compose from kit: Spinner, ReceiptLine): "Working 42s"; omits duration when start timestamp is unknown.
+ *  When tone="retry", renders a calm single-line monochrome retry status with a trailing icon-only stop button. */
+export function PiRunningLine({
+  label = "Working",
+  elapsed,
+  tone = "default",
+  detail,
+  onCancel,
+  cancelLabel = "Stop",
+}: {
+  label?: string
+  elapsed?: string
+  tone?: "default" | "retry"
+  detail?: string
+  onCancel?: () => void
+  cancelLabel?: string
+}) {
+  const isStatic = usePiStatic()
+  if (tone === "retry") {
+    void detail
+    return (
+      <div
+        data-pi-part="retry-line"
+        role="status"
+        aria-live="polite"
+        className="my-0.5 flex min-w-0 items-center justify-between gap-2 text-(length:--cw-text-sm) leading-(--cw-leading-sm) text-(--cw-pi-text-secondary,var(--cw-text-3))"
+      >
+        <span className="inline-flex min-w-0 items-center gap-1.5">
+          <RotateCw aria-hidden size={13} strokeWidth={1.75} className="shrink-0 opacity-75" />
+          <span className="pi-tabular truncate whitespace-nowrap">{label}</span>
+        </span>
+        {onCancel ? (
+          <button
+            type="button"
+            data-pi-part="retry-cancel"
+            aria-label={cancelLabel}
+            onPointerDown={(event) => event.preventDefault()}
+            onMouseDown={(event) => event.preventDefault()}
+            onClick={onCancel}
+            className="relative inline-flex h-6 w-6 shrink-0 cursor-pointer items-center justify-center rounded-full border border-solid border-(--cw-border) bg-(--cw-chip-bg) text-(--cw-text-2) transition active:scale-[0.94] hover:border-(--cw-border-strong) hover:text-(--cw-text) after:absolute after:inset-[-9px] after:content-['']"
+          >
+            <Square aria-hidden size={8} strokeWidth={2} fill="currentColor" />
+          </button>
+        ) : null}
+      </div>
+    )
+  }
   return (
     <PiReceipt spinner>
       {elapsed != null ? (
         <span className="inline-flex items-baseline gap-1">
-          <span>{label}</span>
+          <Shimmer on={!isStatic}>{label}</Shimmer>
           <span className="pi-tabular">{elapsed}</span>
         </span>
       ) : (
-        label
+        <Shimmer on={!isStatic}>{label}</Shimmer>
       )}
     </PiReceipt>
   )

@@ -13,6 +13,7 @@
 		504EC3081FED79650016851F /* AppDelegate.swift in Sources */ = {isa = PBXBuildFile; fileRef = 504EC3071FED79650016851F /* AppDelegate.swift */; };
 		504EC31A1FED79650016851F /* PiLiveActivityAttributes.swift in Sources */ = {isa = PBXBuildFile; fileRef = 504EC3191FED79650016851F /* PiLiveActivityAttributes.swift */; };
 		504EC31C1FED79650016851F /* PiLiveUpdatePlugin.swift in Sources */ = {isa = PBXBuildFile; fileRef = 504EC31B1FED79650016851F /* PiLiveUpdatePlugin.swift */; };
+		504EC3201FED79650016851F /* PiWindowMetricsPlugin.swift in Sources */ = {isa = PBXBuildFile; fileRef = 504EC31F1FED79650016851F /* PiWindowMetricsPlugin.swift */; };
 		504EC31E1FED79650016851F /* PiBridgeViewController.swift in Sources */ = {isa = PBXBuildFile; fileRef = 504EC31D1FED79650016851F /* PiBridgeViewController.swift */; };
 		504EC30F1FED79650016851F /* Assets.xcassets in Resources */ = {isa = PBXBuildFile; fileRef = 504EC30E1FED79650016851F /* Assets.xcassets */; };
 		50B271D11FEDC1A000F3C39B /* public in Resources */ = {isa = PBXBuildFile; fileRef = 50B271D01FEDC1A000F3C39B /* public */; };
@@ -53,6 +54,7 @@
 		504EC3071FED79650016851F /* AppDelegate.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = AppDelegate.swift; sourceTree = "<group>"; };
 		504EC3191FED79650016851F /* PiLiveActivityAttributes.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = PiLiveActivityAttributes.swift; sourceTree = "<group>"; };
 		504EC31B1FED79650016851F /* PiLiveUpdatePlugin.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = PiLiveUpdatePlugin.swift; sourceTree = "<group>"; };
+		504EC31F1FED79650016851F /* PiWindowMetricsPlugin.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = PiWindowMetricsPlugin.swift; sourceTree = "<group>"; };
 		504EC31D1FED79650016851F /* PiBridgeViewController.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = PiBridgeViewController.swift; sourceTree = "<group>"; };
 		504EC30E1FED79650016851F /* Assets.xcassets */ = {isa = PBXFileReference; lastKnownFileType = folder.assetcatalog; path = Assets.xcassets; sourceTree = "<group>"; };
 		504EC3131FED79650016851F /* Info.plist */ = {isa = PBXFileReference; lastKnownFileType = text.plist.xml; path = Info.plist; sourceTree = "<group>"; };
@@ -119,6 +121,7 @@
 				504EC3071FED79650016851F /* AppDelegate.swift */,
 				504EC3191FED79650016851F /* PiLiveActivityAttributes.swift */,
 				504EC31B1FED79650016851F /* PiLiveUpdatePlugin.swift */,
+				504EC31F1FED79650016851F /* PiWindowMetricsPlugin.swift */,
 				504EC31D1FED79650016851F /* PiBridgeViewController.swift */,
 				504EC30E1FED79650016851F /* Assets.xcassets */,
 				504EC3131FED79650016851F /* Info.plist */,
@@ -240,6 +243,7 @@
 				504EC3081FED79650016851F /* AppDelegate.swift in Sources */,
 				504EC31A1FED79650016851F /* PiLiveActivityAttributes.swift in Sources */,
 				504EC31C1FED79650016851F /* PiLiveUpdatePlugin.swift in Sources */,
+				504EC3201FED79650016851F /* PiWindowMetricsPlugin.swift in Sources */,
 				504EC31E1FED79650016851F /* PiBridgeViewController.swift in Sources */,
 			);
 			runOnlyForDeploymentPostprocessing = 0;

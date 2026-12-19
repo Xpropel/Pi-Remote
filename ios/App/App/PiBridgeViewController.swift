@@ -8,20 +8,22 @@ import UniformTypeIdentifiers
 import Vision
 
 /// Custom Capacitor ViewController that registers Pi-Remote's local iOS native plugins
-/// (`PiLiveUpdatePlugin`, `PiFileSharePlugin`, `PiQrPhotoPlugin`, `PiSpeechPlugin`) and mirrors
-/// Android's keyboard/resume viewport hygiene so returning from background never leaves
+/// (`PiLiveUpdatePlugin`, `PiFileSharePlugin`, `PiQrPhotoPlugin`, `PiSpeechPlugin`, `PiWindowMetricsPlugin`)
+/// and mirrors Android's keyboard/resume viewport hygiene so returning from background never leaves
 /// a stale keyboard offset or empty bottom void in WKWebView.
 class PiBridgeViewController: CAPBridgeViewController, UIGestureRecognizerDelegate {
     private var fastResyncWorkItem: DispatchWorkItem?
     private var settledResyncWorkItem: DispatchWorkItem?
     private var edgeBackGesture: UIScreenEdgePanGestureRecognizer?
+    private var windowMetricsPlugin: PiWindowMetricsPlugin?
+    private var lastKeyboardOverlap: CGFloat = 0
 
-    /// Adaptive ambient canvas color matching mobile Web/Android (`#F5F6F8` light / `#111111` dark).
+    /// Adaptive OLED canvas color matching native iOS & iPadOS App-Grade islands (`#F2F2F7` light / `#000000` dark).
     static let adaptiveCanvasColor: UIColor = UIColor { traits in
         if traits.userInterfaceStyle == .dark {
-            return UIColor(red: 17.0 / 255.0, green: 17.0 / 255.0, blue: 17.0 / 255.0, alpha: 1.0)
+            return UIColor(red: 0.0, green: 0.0, blue: 0.0, alpha: 1.0)
         }
-        return UIColor(red: 245.0 / 255.0, green: 246.0 / 255.0, blue: 248.0 / 255.0, alpha: 1.0)
+        return UIColor(red: 242.0 / 255.0, green: 242.0 / 255.0, blue: 247.0 / 255.0, alpha: 1.0)
     }
 
     override open func capacitorDidLoad() {
@@ -29,6 +31,9 @@ class PiBridgeViewController: CAPBridgeViewController, UIGestureRecognizerDelega
         bridge?.registerPluginInstance(PiFileSharePlugin())
         bridge?.registerPluginInstance(PiQrPhotoPlugin())
         bridge?.registerPluginInstance(PiSpeechPlugin())
+        let metrics = PiWindowMetricsPlugin()
+        windowMetricsPlugin = metrics
+        bridge?.registerPluginInstance(metrics)
     }
 
     override open func viewDidLoad() {
@@ -37,6 +42,12 @@ class PiBridgeViewController: CAPBridgeViewController, UIGestureRecognizerDelega
         webView?.backgroundColor = Self.adaptiveCanvasColor
         configureWebViewScrollBehavior()
         installLeftEdgeBackGesture()
+        NotificationCenter.default.addObserver(
+            self,
+            selector: #selector(handleKeyboardWillChangeFrame(_:)),
+            name: UIResponder.keyboardWillChangeFrameNotification,
+            object: nil
+        )
         NotificationCenter.default.addObserver(
             self,
             selector: #selector(handleKeyboardDidHide),
@@ -49,9 +60,82 @@ class PiBridgeViewController: CAPBridgeViewController, UIGestureRecognizerDelega
         NotificationCenter.default.removeObserver(self)
     }
 
+    override open var canBecomeFirstResponder: Bool {
+        return true
+    }
+
+    override open var keyCommands: [UIKeyCommand]? {
+        let specs: [(input: String, flags: UIKeyModifierFlags, title: String, action: String, priority: Bool)] = [
+            ("k", .command, "Command Palette", "palette", false),
+            ("n", .command, "New Session", "new-session", false),
+            ("b", .command, "Toggle Sidebar", "toggle-sidebar", false),
+            ("\\", .command, "Toggle Side Panel", "toggle-pane", false),
+            ("1", .command, "Shell Panel", "pane:shell", false),
+            ("2", .command, "Terminal Panel", "pane:terminal", false),
+            ("3", .command, "Changes Panel", "pane:changes", false),
+            ("4", .command, "Files Panel", "pane:file", false),
+            (".", .command, "Stop Generation", "stop", true),
+            ("[", .command, "Previous Session", "prev-session", true),
+            ("]", .command, "Next Session", "next-session", true),
+        ]
+        return specs.map { spec in
+            let cmd = UIKeyCommand(
+                input: spec.input,
+                modifierFlags: spec.flags,
+                action: #selector(handleNativeKeyCommand(_:))
+            )
+            cmd.discoverabilityTitle = spec.title
+            if #available(iOS 15.0, *), spec.priority {
+                cmd.wantsPriorityOverSystemBehavior = true
+            }
+            return cmd
+        }
+    }
+
+    @objc private func handleNativeKeyCommand(_ command: UIKeyCommand) {
+        guard let input = command.input else { return }
+        let action: String
+        switch input {
+        case "k": action = "palette"
+        case "n": action = "new-session"
+        case "b": action = "toggle-sidebar"
+        case "\\": action = "toggle-pane"
+        case "1": action = "pane:shell"
+        case "2": action = "pane:terminal"
+        case "3": action = "pane:changes"
+        case "4": action = "pane:file"
+        case ".": action = "stop"
+        case "[": action = "prev-session"
+        case "]": action = "next-session"
+        default: return
+        }
+        let js = "window.dispatchEvent(new CustomEvent('pi:native-shortcut',{detail:{action:'\(action)'}}));"
+        webView?.evaluateJavaScript(js, completionHandler: nil)
+    }
+
     override open func viewDidAppear(_ animated: Bool) {
         super.viewDidAppear(animated)
+        windowMetricsPlugin?.update(from: view, keyboardInsetBottom: lastKeyboardOverlap, force: true)
         scheduleWebViewViewportResync()
+    }
+
+    override open func viewDidLayoutSubviews() {
+        super.viewDidLayoutSubviews()
+        windowMetricsPlugin?.update(from: view, keyboardInsetBottom: lastKeyboardOverlap)
+    }
+
+    override open func viewWillTransition(to size: CGSize, with coordinator: UIViewControllerTransitionCoordinator) {
+        super.viewWillTransition(to: size, with: coordinator)
+        coordinator.animate(alongsideTransition: nil) { [weak self] _ in
+            guard let self = self else { return }
+            self.windowMetricsPlugin?.update(from: self.view, keyboardInsetBottom: self.lastKeyboardOverlap, force: true)
+            self.resyncWebViewViewportNow()
+        }
+    }
+
+    override open func traitCollectionDidChange(_ previousTraitCollection: UITraitCollection?) {
+        super.traitCollectionDidChange(previousTraitCollection)
+        windowMetricsPlugin?.update(from: view, keyboardInsetBottom: lastKeyboardOverlap)
     }
 
     private func installLeftEdgeBackGesture() {
@@ -64,6 +148,15 @@ class PiBridgeViewController: CAPBridgeViewController, UIGestureRecognizerDelega
         edgeBackGesture = edge
     }
 
+    public func gestureRecognizerShouldBegin(_ gestureRecognizer: UIGestureRecognizer) -> Bool {
+        if gestureRecognizer === edgeBackGesture {
+            // Only intercept left-edge swipe-back on compact phone / Slide Over widths so iPadOS
+            // Split View, Stage Manager, and sidebar gestures never conflict.
+            return PiWindowMetricsPlugin.currentFormFactorIsCompact(for: view)
+        }
+        return true
+    }
+
     public func gestureRecognizer(
         _ gestureRecognizer: UIGestureRecognizer,
         shouldRecognizeSimultaneouslyWith otherGestureRecognizer: UIGestureRecognizer
@@ -73,6 +166,7 @@ class PiBridgeViewController: CAPBridgeViewController, UIGestureRecognizerDelega
 
     @objc private func handleLeftEdgeSwipeBack(_ recognizer: UIScreenEdgePanGestureRecognizer) {
         guard recognizer.state == .ended else { return }
+        guard PiWindowMetricsPlugin.currentFormFactorIsCompact(for: view) else { return }
         let translation = recognizer.translation(in: view)
         let velocity = recognizer.velocity(in: view)
         let horizontalIntent = translation.x > 0 && abs(translation.x) > abs(translation.y) * 1.15
@@ -82,7 +176,20 @@ class PiBridgeViewController: CAPBridgeViewController, UIGestureRecognizerDelega
         webView?.evaluateJavaScript("window.dispatchEvent(new CustomEvent('pi:ios-edge-back'));", completionHandler: nil)
     }
 
+    @objc private func handleKeyboardWillChangeFrame(_ notification: Notification) {
+        guard
+            let userInfo = notification.userInfo,
+            let frameValue = userInfo[UIResponder.keyboardFrameEndUserInfoKey] as? NSValue
+        else { return }
+        let kbScreenFrame = frameValue.cgRectValue
+        let overlap = PiWindowMetricsPlugin.computeKeyboardOverlap(in: view, keyboardScreenFrame: kbScreenFrame)
+        lastKeyboardOverlap = overlap
+        windowMetricsPlugin?.update(from: view, keyboardInsetBottom: overlap)
+    }
+
     @objc private func handleKeyboardDidHide() {
+        lastKeyboardOverlap = 0
+        windowMetricsPlugin?.update(from: view, keyboardInsetBottom: 0)
         resetWebViewScrollInsets()
         webView?.evaluateJavaScript("window.dispatchEvent(new Event('resize'));", completionHandler: nil)
     }
@@ -91,6 +198,8 @@ class PiBridgeViewController: CAPBridgeViewController, UIGestureRecognizerDelega
     /// preserve a stale bottom keyboard gap when the user resumes Pi-Remote.
     func dismissKeyboardForBackground() {
         cancelScheduledResync()
+        lastKeyboardOverlap = 0
+        windowMetricsPlugin?.update(from: view, keyboardInsetBottom: 0)
         view.endEditing(true)
         webView?.endEditing(true)
         resetWebViewScrollInsets()

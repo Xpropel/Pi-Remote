@@ -1,4 +1,7 @@
 import * as crypto from "node:crypto";
+import * as fs from "node:fs";
+import * as os from "node:os";
+import * as path from "node:path";
 import { FRAME_MAX_BYTES, INTERNAL_EVENTS, MANIFEST_COALESCE_MS, MANIFEST_THROTTLE_MS, PROTOCOL, RECONNECT_MIN, validCid } from "./constants";
 import { canonicalCwd, currentPiVersion, deviceIdentity, log } from "./diag";
 import { bridgePrefetchMessageFiles, bridgeInvalidateFileCacheForTool } from "./file-prefetch";
@@ -6,6 +9,7 @@ import { NOTIFY_PROJECTED, OVERSIZE_STRING_KEEP, extractMessages, hashOf, mirror
 import { contentHashOf, decryptTextCt, encryptAckText, remoteHashOf, sealBody, shrinkImagesWithBudget, signAuthChallenge } from "./crypto";
 import { buildSessionManifest, defaultSessionLister, manifestProjectDirs, normalizeSessionEntry } from "./session-files";
 import { usageEmptySnapshot, usageScanSnapshot } from "./usage-scanner";
+import { settingsFilePath, settingsReadFile } from "./config-bridge";
 
 export function bridgeRoomPayload(bridge: any) {
   const idn = deviceIdentity(process.env, bridge.platform);
@@ -197,6 +201,11 @@ export function bridgeBindSession(bridge: any, ctx: any, opts?: { preserveContex
       if (bridge.migrationPending && bridge.migrationPending.roomId !== String(id)) bridge.migrationPending = null;
     }
     bridge.roomId = String(id);
+    if (changed) {
+      bridgeResetRetryState(bridge);
+      bridge.lastReplyAt = 0;
+      bridgeCancelIdleKill(bridge);
+    }
     bridge.cwd = sm?.cwd || ctx?.cwd || null;
     const name = (sm && typeof sm.getSessionName === "function" ? sm.getSessionName() : null) || (bridge.pi && typeof bridge.pi.getSessionName === "function" ? bridge.pi.getSessionName() : null) || null;
     bridge.sessionName = name ? String(name) : null;
@@ -690,6 +699,232 @@ export function bridgeTranslateCompactionHook(bridge: any, event: any): boolean 
   return false;
 }
 
+// Mirrors pi-ai's retry classification so extension-only hosts still surface auto_retry_* progress.
+const NON_RETRYABLE_ERROR_RE = /GoUsageLimitError|FreeUsageLimitError|Monthly usage limit reached|available balance|insufficient_quota|out of budget|quota exceeded|billing|subscription_sharing_usage_limit_exceeded|subscription_sharing_workplace_individual_usage_limit_exceeded|"code"\s*:\s*"?1308(?![0-9])|reached (?:your monthly|today's) .*?(?:allowance|limit)|Monthly Google AI Ultra allowance reached|is not available on the Google AI Ultra plan|context.?length|prompt is too long|too many tokens|maximum context/i;
+const RETRYABLE_ERROR_RE = /overloaded|server_busy|servers are currently busy|currently experiencing high demand|model is at capacity|admission ceiling|rate.?limit|too many requests|^throttling error:|rate increased too quickly|(?<![a-z0-9])(?:429|500|502|503|504|520|524|525)(?![a-z0-9])|service.?(?:is.?)?(?:temporarily.?)?unavailable|provider.?(?:is.?)?temporarily.?unavailable|server.?error|internal.?error|provider.?returned.?(?:an.?)?error|"type"\s*:\s*"api_error"|exceeded request buffer limit while retrying upstream|unable to forward upstream|upstream.?request.?failed|upstream_stream_read_error|stream was interrupted|http\/?2 stream failed|upstream.?sse.?stream.?failed|network.?error|connection.?error|connection.?refused|connection.?lost|connection.?closed|other side closed|fetch failed|request to \S+ failed, reason:|getaddrinfo|(?<![a-z0-9_])(?:ECONNRESET|ECONNABORTED|ECONNREFUSED|ETIMEDOUT|EPIPE)(?![a-z0-9_])|connection reset by peer|ENOTFOUND|EAI_AGAIN|upstream.?connect|reset before headers|socket hang up|socket connection was closed|timed? out|timeout|terminated|websocket.?closed|websocket.?error|websocket.?connection.?limit.?reached|stream ended (?:without|before)/i;
+
+function isRetryableErrorMessage(msg: string): boolean {
+  const s = msg.trim();
+  if (!s || NON_RETRYABLE_ERROR_RE.test(s)) return false;
+  return RETRYABLE_ERROR_RE.test(s);
+}
+
+function readPiRetrySettings(cwd: string | null): { enabled: boolean; maxRetries: number; baseDelayMs: number; maxAgentDelayMs: number } {
+  const defaults = { enabled: true, maxRetries: 3, baseDelayMs: 2000, maxAgentDelayMs: 60000 };
+  const agentDir = process.env.PI_CODING_AGENT_DIR || path.join(os.homedir(), ".pi", "agent");
+  const files = [path.join(agentDir, "settings.json")];
+  if (cwd) files.push(path.join(cwd, ".pi", "settings.json"));
+  let out = { ...defaults };
+  for (const file of files) {
+    try {
+      if (!fs.existsSync(file)) continue;
+      const parsed = JSON.parse(fs.readFileSync(file, "utf8"));
+      const r = parsed && typeof parsed === "object" ? parsed.retry : null;
+      if (!r || typeof r !== "object") continue;
+      if (typeof r.enabled === "boolean") out.enabled = r.enabled;
+      if (typeof r.maxRetries === "number" && Number.isFinite(r.maxRetries) && r.maxRetries >= 0) out.maxRetries = Math.floor(r.maxRetries);
+      if (typeof r.baseDelayMs === "number" && Number.isFinite(r.baseDelayMs) && r.baseDelayMs > 0) out.baseDelayMs = r.baseDelayMs;
+      if (typeof r.maxAgentDelayMs === "number" && Number.isFinite(r.maxAgentDelayMs) && r.maxAgentDelayMs > 0) out.maxAgentDelayMs = r.maxAgentDelayMs;
+    } catch {}
+  }
+  return out;
+}
+
+export const DEFAULT_IDLE_TIMEOUT_MINUTES = 30;
+export const IDLE_TIMEOUT_MAX_MINUTES = 1440;
+
+/** Effective pi-remote host settings from env override > global settings.json > defaults. */
+export function effectivePiRemoteSettings(env: any = process.env, home: string = os.homedir()): { idleTimeoutMinutes: number; launcher: string } {
+  let saved: any = {};
+  try {
+    const file = settingsFilePath(env, home);
+    const data = settingsReadFile(file).settings;
+    if (data && data.piRemote && typeof data.piRemote === "object" && !Array.isArray(data.piRemote)) saved = data.piRemote;
+  } catch {}
+  const envIdleRaw = env && env.PI_REMOTE_IDLE_TIMEOUT_MINUTES !== undefined ? String(env.PI_REMOTE_IDLE_TIMEOUT_MINUTES).trim() : "";
+  const envIdle = envIdleRaw !== "" ? Number(envIdleRaw) : NaN;
+  const idleTimeoutMinutes = Number.isSafeInteger(envIdle) && envIdle >= 0 && envIdle <= IDLE_TIMEOUT_MAX_MINUTES
+    ? envIdle
+    : Number.isSafeInteger(saved.idleTimeoutMinutes) && saved.idleTimeoutMinutes >= 0 && saved.idleTimeoutMinutes <= IDLE_TIMEOUT_MAX_MINUTES
+      ? saved.idleTimeoutMinutes
+      : DEFAULT_IDLE_TIMEOUT_MINUTES;
+  const envLauncher = env && typeof env.PI_REMOTE_LAUNCHER === "string" ? env.PI_REMOTE_LAUNCHER.trim().toLowerCase() : "";
+  const savedLauncher = typeof saved.launcher === "string" ? saved.launcher.trim().toLowerCase() : "";
+  const launcher = ["hidden", "tmux", "terminal", "console"].includes(envLauncher)
+    ? envLauncher
+    : ["hidden", "tmux", "terminal", "console"].includes(savedLauncher)
+      ? savedLauncher
+      : "hidden";
+  return { idleTimeoutMinutes, launcher };
+}
+
+/** Auto-kill applies only to background/remote-launched sessions (or explicit PI_REMOTE_IDLE_AUTO_KILL=1 opt-in). */
+export function isIdleKillManaged(bridge: any, env: any = process.env): boolean {
+  if (!bridge) return false;
+  if (env && (env.PI_REMOTE_HIDDEN_SESSION === "1" || env.PI_REMOTE_IDLE_AUTO_KILL === "1")) return true;
+  return typeof bridge.pidFilePath === "string" && bridge.pidFilePath.trim().length > 0;
+}
+
+export function bridgeCancelIdleKill(bridge: any) {
+  if (!bridge) return;
+  if (bridge.idleKillTimer) {
+    clearTimeout(bridge.idleKillTimer);
+    bridge.idleKillTimer = null;
+  }
+  bridge.idleKillAt = null;
+}
+
+function bridgeHasIdleBlocker(bridge: any): boolean {
+  if (!bridge || bridge.closing || bridge.busy || bridge.compacting) return true;
+  if (bridge.syntheticRetryActive || bridge.pendingRetryError) return true;
+  if (bridge.dialogHeld && bridge.dialogHeld.size > 0) return true;
+  if (bridge.tapOpenDialogs && bridge.tapOpenDialogs.size > 0) return true;
+  if (bridge.activeShell && !bridge.activeShell.closed) return true;
+  return false;
+}
+
+function executeIdleKill(bridge: any, mins: number, opts: { exit?: (code: number) => void; exitDelayMs?: number } = {}) {
+  if (!bridge || bridge.closing || bridge.pidStopping) return;
+  bridgeCancelIdleKill(bridge);
+  bridge.pidStopping = true;
+  log(`Idle timeout reached (${mins}m after last reply); shutting down background session`);
+  try { bridge.stop(); } catch {}
+  try {
+    if (bridge.ctx && typeof bridge.ctx.shutdown === "function") bridge.ctx.shutdown();
+  } catch {}
+  const exitFn = typeof opts.exit === "function" ? opts.exit : (code: number) => process.exit(code);
+  const delayMs = Number.isFinite(opts.exitDelayMs) && (opts.exitDelayMs as number) >= 0 ? (opts.exitDelayMs as number) : 250;
+  const t = setTimeout(() => { try { exitFn(0); } catch {} }, delayMs);
+  if (t && typeof t.unref === "function") t.unref();
+}
+
+export function bridgeScheduleIdleKill(
+  bridge: any,
+  opts: { env?: any; home?: string; now?: number; exit?: (code: number) => void; exitDelayMs?: number; minDelayMs?: number } = {},
+): number | null {
+  bridgeCancelIdleKill(bridge);
+  const env = opts.env || process.env;
+  if (!isIdleKillManaged(bridge, env)) return null;
+  if (!(bridge.lastReplyAt > 0) || bridgeHasIdleBlocker(bridge)) return null;
+  const mins = effectivePiRemoteSettings(env, opts.home).idleTimeoutMinutes;
+  if (!(mins > 0)) return null;
+  const now = typeof opts.now === "number" ? opts.now : Date.now();
+  const targetAt = bridge.lastReplyAt + mins * 60_000;
+  const minDelay = typeof opts.minDelayMs === "number" && opts.minDelayMs >= 0 ? opts.minDelayMs : 50;
+  const waitMs = Math.max(minDelay, targetAt - now);
+  bridge.idleKillAt = targetAt;
+  bridge.idleKillTimer = setTimeout(() => {
+    bridge.idleKillTimer = null;
+    if (bridgeHasIdleBlocker(bridge) || !isIdleKillManaged(bridge, env)) {
+      bridge.idleKillAt = null;
+      return;
+    }
+    // Re-read settings.json right before killing in case the timeout was raised or disabled externally.
+    const latestMins = effectivePiRemoteSettings(env, opts.home).idleTimeoutMinutes;
+    if (!(latestMins > 0)) {
+      bridge.idleKillAt = null;
+      return;
+    }
+    const latestTarget = bridge.lastReplyAt + latestMins * 60_000;
+    if (Date.now() < latestTarget) {
+      bridgeScheduleIdleKill(bridge, opts);
+      return;
+    }
+    executeIdleKill(bridge, latestMins, opts);
+  }, waitMs);
+  if (bridge.idleKillTimer && typeof bridge.idleKillTimer.unref === "function") bridge.idleKillTimer.unref();
+  return targetAt;
+}
+
+export function bridgeApplyIdleTimeout(bridge: any, env: any = process.env, opts: { home?: string; exit?: (code: number) => void; exitDelayMs?: number } = {}) {
+  return bridgeScheduleIdleKill(bridge, { env, ...opts, minDelayMs: 500 });
+}
+
+export function bridgeResetRetryState(bridge: any) {
+  bridge.pendingRetryError = null;
+  bridge.syntheticRetryAttempt = 0;
+  bridge.syntheticRetryActive = false;
+  bridge.lastRetryError = null;
+}
+
+function bridgeTrackSyntheticRetry(bridge: any, event: any) {
+  const t = event.type;
+  if (t === "auto_retry_start" || t === "auto_retry_end") {
+    bridge.nativeRetrySeen = true;
+    bridgeResetRetryState(bridge);
+    return;
+  }
+  if (bridge.nativeRetrySeen) return;
+
+  if (t === "message_end" && event.message && event.message.role === "assistant") {
+    const stopReason = event.message.stopReason;
+    const errText = typeof event.message.errorMessage === "string" ? event.message.errorMessage : "";
+    if (stopReason === "error" && isRetryableErrorMessage(errText)) {
+      bridge.pendingRetryError = errText || "Unknown error";
+      bridge.lastRetryError = bridge.pendingRetryError;
+    } else if (stopReason === "aborted") {
+      bridge.pendingRetryError = null;
+      if (bridge.syntheticRetryActive || bridge.syntheticRetryAttempt > 0) {
+        const attempt = bridge.syntheticRetryAttempt;
+        bridgeResetRetryState(bridge);
+        bridge.forward({ type: "auto_retry_end", success: false, attempt, finalError: "Retry cancelled" }, false);
+      }
+    } else if (stopReason !== "error") {
+      bridge.pendingRetryError = null;
+      if (bridge.syntheticRetryActive || bridge.syntheticRetryAttempt > 0) {
+        const attempt = bridge.syntheticRetryAttempt;
+        bridgeResetRetryState(bridge);
+        bridge.forward({ type: "auto_retry_end", success: true, attempt }, false);
+      }
+    } else {
+      bridge.pendingRetryError = null;
+      if (bridge.syntheticRetryActive || bridge.syntheticRetryAttempt > 0) {
+        const attempt = bridge.syntheticRetryAttempt;
+        bridgeResetRetryState(bridge);
+        bridge.forward({ type: "auto_retry_end", success: false, attempt, finalError: errText || "Unknown error" }, false);
+      }
+    }
+    return;
+  }
+
+  if (t === "agent_end") {
+    if (event.willRetry || !bridge.pendingRetryError) return;
+    const settings = readPiRetrySettings(bridge.cwd);
+    const errText = bridge.pendingRetryError;
+    bridge.pendingRetryError = null;
+    if (settings.enabled && bridge.syntheticRetryAttempt < settings.maxRetries) {
+      bridge.syntheticRetryAttempt += 1;
+      bridge.syntheticRetryActive = true;
+      bridge.lastRetryError = errText;
+      const delayMs = Math.min(settings.baseDelayMs * Math.pow(2, bridge.syntheticRetryAttempt - 1), settings.maxAgentDelayMs);
+      bridge.setBusy(true);
+      bridge.forward({
+        type: "auto_retry_start",
+        attempt: bridge.syntheticRetryAttempt,
+        maxAttempts: settings.maxRetries,
+        delayMs,
+        errorMessage: errText,
+      }, false);
+    } else if (bridge.syntheticRetryActive || bridge.syntheticRetryAttempt > 0) {
+      const attempt = bridge.syntheticRetryAttempt;
+      bridgeResetRetryState(bridge);
+      bridge.forward({ type: "auto_retry_end", success: false, attempt, finalError: errText }, false);
+    }
+    return;
+  }
+
+  if (t === "agent_settled") {
+    if (bridge.syntheticRetryActive || bridge.syntheticRetryAttempt > 0) {
+      const attempt = bridge.syntheticRetryAttempt;
+      const finalError = bridge.lastRetryError || "Retry cancelled";
+      bridgeResetRetryState(bridge);
+      bridge.forward({ type: "auto_retry_end", success: false, attempt, finalError }, false);
+    } else {
+      bridgeResetRetryState(bridge);
+    }
+  }
+}
+
 /** Event forwarding: preserves every event in order; payloads go through projectEvent and deltas coalesce via emitEvent.
  *  Never throws into pi's event loop. translate=false avoids recursion from session_compact_failed. */
 export function bridgeForward(bridge: any, event: any, translate = true) {
@@ -757,6 +992,26 @@ export function bridgeForward(bridge: any, event: any, translate = true) {
       else bridge.send({ type: "room_label", room: bridge.roomId, label: bridge.roomPayload().label, sessionName: bridge.sessionName || null });
     }
     if (bridge.roomId) bridge.enqueueManifest({ ids: [bridge.roomId] });
+  }
+  if (translate) {
+    try { bridgeTrackSyntheticRetry(bridge, event); } catch (e: any) { log("Retry status tracking failed:", e?.message); }
+  }
+  // Idle auto-kill tracking: cancel on any activity or open wait; re-arm once idle after a reply.
+  if (
+    t === "before_agent_start" || t === "agent_start" || t === "turn_start" ||
+    t === "compaction_start" || t === "auto_retry_start" || t === "ui_prompt_start" || t === "dialog_open" ||
+    (t === "message_start" && event.message && event.message.role === "user")
+  ) {
+    bridgeCancelIdleKill(bridge);
+  } else if (t === "message_end" && event.message && event.message.role === "assistant" && event.message.stopReason !== "error" && event.message.stopReason !== "aborted") {
+    bridge.lastReplyAt = Date.now();
+  } else if (t === "agent_settled") {
+    if (!bridge.syntheticRetryActive && !bridge.pendingRetryError) {
+      bridge.lastReplyAt = Date.now();
+      bridgeScheduleIdleKill(bridge);
+    }
+  } else if (t === "compaction_end" || t === "auto_retry_end" || t === "dialog_close" || t === "ui_prompt_end") {
+    bridgeScheduleIdleKill(bridge);
   }
   // Remote queue turn boundaries: turn_end flushes steer; agent_settled also flushes follow_up.
   // Inject after emitting the boundary event so synchronous events from sendUserMessage stay ordered after it.

@@ -8,6 +8,7 @@ import { PiStreamTopLine, type PiStreamTopLineItem } from "@/components/pi/conve
 import { PiTranscript, type PiOpenImage } from "@/components/pi/conversation/PiTranscript"
 import type { PiImagePart, PiUserItem } from "@/components/pi/shared/types"
 import { loadRemoteImage, remoteImageRef, type RemoteImageRef } from "@/conversation/remoteImage"
+import { hapticImpact } from "@/platform/haptics"
 import { useNow } from "@/pi/hooks/useNow"
 import { usePiSettingsPrefs } from "@/pi/hooks/usePiSettingsPrefs"
 import { piTranscriptStick } from "@/pi/hooks/useTranscriptStick"
@@ -30,8 +31,10 @@ import {
   type PiTreeLike,
 } from "@/pi/model/transcriptView"
 import { COPY } from "@/relay/devices"
+import { lazySendPhaseText } from "@/relay/lazySession"
 import { forkedSessionRow } from "@/relay/useRelay"
 import { rememberSettingsPage } from "@/pi/settings/rememberPage"
+import { useSessionLaunching } from "@/pi/model/sessionLaunch"
 import type { Item } from "@/relay/transcript"
 import { resolveFileRefFromItems } from "@/shell/filePreview"
 import { openPiDialog, PI_UI_IDS, type PiContainerProps, type PiSessionExtras } from "./types"
@@ -123,8 +126,58 @@ export function TranscriptContainer(props: PiContainerProps & { extras?: PiSessi
 
   // Card awaiting input (approval / legacy confirm signal): waiting state lives on the card only, no running row at stream tail (§5)
   const waiting = relay.dialogs.length > 0 || relay.uiPrompt != null
-  const busy = relay.busy && !lazy
-  const running = runningOf(liveItems, busy, waiting)
+  const activeLazySend = relay.lazySend && relay.lazySend.sessionId === roomId ? relay.lazySend : null
+  const activePendingStart =
+    relay.pendingStart && relay.pendingStart.kind === "session" && relay.pendingStart.key === roomId
+      ? relay.pendingStart
+      : null
+  const launchingAt = useSessionLaunching(roomId)
+  const [lazyStart, setLazyStart] = useState<{ token: number; at: number } | null>(null)
+  if (activeLazySend) {
+    if (lazyStart?.token !== activeLazySend.token) setLazyStart({ token: activeLazySend.token, at: now })
+  } else if (lazyStart !== null) {
+    setLazyStart(null)
+  }
+  const lastLive = liveItems.length > 0 ? liveItems[liveItems.length - 1] : null
+  const awaitingTail =
+    !lazy &&
+    !relay.busy &&
+    !activeLazySend &&
+    !activePendingStart &&
+    launchingAt == null &&
+    lastLive?.kind === "user" &&
+    (lastLive.status === "sending" || lastLive.status === "awaiting")
+  const activeRetry = !lazy && !activeLazySend && !activePendingStart && launchingAt == null ? (relay.autoRetry ?? null) : null
+  const busy = (relay.busy && !lazy) || Boolean(activeLazySend) || Boolean(activePendingStart) || launchingAt != null || Boolean(activeRetry)
+  const loadingSnapshot = !lazy && !busy && !awaitingTail && snapshotPending
+  const running = activeLazySend
+    ? { since: lazyStart?.token === activeLazySend.token ? lazyStart.at : null, line: !waiting }
+    : activePendingStart
+      ? { since: activePendingStart.at, line: !waiting }
+      : launchingAt != null
+        ? { since: launchingAt, line: !waiting }
+        : awaitingTail
+          ? { since: lastLive?.kind === "user" && typeof lastLive.timestamp === "number" ? lastLive.timestamp : null, line: !waiting }
+          : loadingSnapshot
+            ? { since: null, line: true }
+            : activeRetry
+              ? { since: null, line: !waiting }
+              : runningOf(liveItems, busy, waiting)
+  const runningTone: "default" | "retry" = activeRetry ? "retry" : "default"
+  const runningDetail = activeRetry?.reason ?? undefined
+  const runningLabel = activeLazySend
+    ? lazySendPhaseText(activeLazySend.phase)
+    : activePendingStart || launchingAt != null
+      ? t("Starting local session…")
+      : awaitingTail
+        ? t("Sending…")
+        : loadingSnapshot
+          ? t("Loading…")
+          : activeRetry
+            ? activeRetry.attempt != null && activeRetry.maxAttempts != null
+              ? `Retrying (${activeRetry.attempt}/${activeRetry.maxAttempts})…`
+              : "Retrying…"
+            : relay.activity || undefined
   const expanded = useMemo(
     () => liveExpandedOf(liveItems, { running: busy, waiting, paneOpen: variant === "desktop" && ui.pane != null }),
     [liveItems, busy, waiting, variant, ui.pane],
@@ -354,6 +407,18 @@ export function TranscriptContainer(props: PiContainerProps & { extras?: PiSessi
         sessionKey={roomId}
         topLine={topLine}
         running={running}
+        runningLabel={runningLabel}
+        runningTone={runningTone}
+        runningDetail={runningDetail}
+        onCancelRunning={
+          activeRetry
+            ? () => {
+                hapticImpact("light")
+                void relay.abort()
+              }
+            : undefined
+        }
+        cancelRunningLabel={activeRetry ? t("Stop") : undefined}
         subagents={subagents.length > 0 ? subagents : undefined}
         expanded={expanded}
         thinkingSince={thinkingSince}

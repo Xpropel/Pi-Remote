@@ -657,15 +657,22 @@ export function PiFollowUpComposer({
       data-open={modelPressed ? "" : undefined}
       disabled={disabled}
       className={cn(
-        "inline-flex h-8 shrink-0 items-center gap-1.5 rounded-full bg-(--cw-chip-bg) px-2.5 text-(--cw-text) transition-colors",
+        "inline-flex h-8 shrink-0 items-center gap-1.5 rounded-full bg-(--cw-chip-bg) pr-2 pl-2 text-(--cw-text) transition-colors",
+        twoLayer ? "w-[164px] max-w-[52vw]" : "w-[132px] max-w-[40vw]",
         "active:bg-(--cw-row-hover) disabled:opacity-45",
         TOUCH_44_SELECTOR,
       )}
       onClick={!isStatic && (sheetMenus || popoverMenus || modelMenu == null) ? () => setModelOpen(!modelIsOpen) : undefined}
       {...keepInputFocus}
     >
-      <ProviderIcon provider={model.provider} model={model.modelId || model.name} size={18} />
-      <ChevronDown aria-hidden size={12} strokeWidth={2} className="text-(--cw-text-3)" />
+      <ProviderIcon provider={model.provider} model={model.modelId || model.name} size={16} className="shrink-0" />
+      <span
+        data-slot="pi-composer-model-label"
+        className="min-w-0 flex-1 truncate text-left text-[12.5px] leading-none font-medium text-(--cw-text-2)"
+      >
+        {model.name}
+      </span>
+      <ChevronDown aria-hidden size={12} strokeWidth={2} className="shrink-0 text-(--cw-text-3)" />
     </button>
   )
   const selector = phone ? (
@@ -675,16 +682,18 @@ export function PiFollowUpComposer({
       data-cw-id="pi-composer-model"
       tone="secondary"
       size="md"
+      icon={<ProviderIcon provider={model.provider} model={model.modelId || model.name} size={14} className="shrink-0" />}
       // P5: omit thinking detail when model doesn't support it (empty thinking). Keep thinking non-shrinking so model name truncates first and level stays visible
       label={model.name}
       detail={model.thinking ? `· ${model.thinking}` : undefined}
+      title={model.thinking ? `${model.name} · ${model.thinking}` : model.name}
       aria-label={model.thinking ? tpl`Model ${model.name}, reasoning level ${model.thinking}, switch model` : tpl`Model ${model.name}, switch model`}
       aria-haspopup={!isStatic && sheetMenus ? "dialog" : "menu"}
       aria-expanded={modelPressed ? true : false}
       open={modelPressed}
       disabled={disabled}
       // C6: model name is the sole visible cue for the active model, so use --cw-pi-text-secondary (kit secondary --cw-text-3 is 3.8:1)
-      className={cn("min-w-0", C_SECONDARY_LABEL)}
+      className={cn("min-w-0 max-w-[240px]", C_SECONDARY_LABEL)}
       onClick={!isStatic && (sheetMenus || popoverMenus || modelMenu == null) ? () => setModelOpen(!modelIsOpen) : undefined}
       {...keepInputFocus}
     />
@@ -1069,7 +1078,7 @@ export function PiFollowUpComposer({
         {[
           <Fragment key="plus">{plus}</Fragment>,
           top,
-          <div key="controls" className="flex shrink-0 items-center gap-2.5">
+          <div key="controls" className={cn("flex shrink-0 items-center", phone ? "gap-1.5" : "gap-2.5")}>
             {modelNode}
             {effectiveVoiceSlot}
             {ghostStop}

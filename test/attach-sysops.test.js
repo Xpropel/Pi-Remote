@@ -563,6 +563,7 @@ test("harness_restart: tmux pi is SIGTERMed, relaunched with its session, and co
   const frames = [];
   const ctl = new attach.AttachController({
     platform: "linux",
+    launcher: "tmux",
     relay: "ws://127.0.0.1:7001",
     deviceId: "dev-linux",
     projects: [app],
@@ -619,6 +620,7 @@ test("harness_restart: Windows console pi with pidFile receives .stop signal, cl
   const frames = [];
   const ctl = new attach.AttachController({
     platform: "win32",
+    launcher: "console",
     relay: "ws://127.0.0.1:7001",
     deviceId: "dev-win",
     projects: [app],

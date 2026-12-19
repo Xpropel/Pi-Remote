@@ -11,7 +11,7 @@
  * Phase-2 pages must not edit this file; edit the corresponding pages/*.tsx instead.
  */
 import { useCallback, useMemo, useRef, useState, type ComponentType } from "react"
-import { ArrowUpCircle, RotateCw } from "lucide-react"
+import { ArrowUpCircle, RotateCw, Search, X } from "lucide-react"
 import { openPiDialog, PI_UI_IDS, piDialogOf, type PiContainerProps } from "@/pi/containers/types"
 import { useNow } from "@/pi/hooks/useNow"
 import { useSettingsDialogFocus } from "./dialogFocus"
@@ -22,10 +22,12 @@ import { settingsPiUpdateRowOf } from "./pages/settingsPiUpdate.ts"
 import { SettingsPiRestartDialog, useSettingsPiRestart } from "./pages/useSettingsPiRestart.tsx"
 import { SettingsPiUpdateDialog, useSettingsPiUpdate } from "./pages/useSettingsPiUpdate.tsx"
 import {
+  SETTINGS_PAGE_GROUP_LABELS,
   SETTINGS_PAGES,
   settingsPageIdOf,
   settingsThemeOf,
   type SettingsActions,
+  type SettingsPageGroup,
   type SettingsPageId,
   type SettingsTheme,
 } from "./types"
@@ -46,6 +48,8 @@ import { UsagePage } from "./pages/UsagePage"
 import "./tokens.css"
 import "./settings.css"
 import { t, tpl } from "../../i18n/index.ts"
+
+const NAV_GROUP_ORDER: readonly SettingsPageGroup[] = ["session", "experience", "data", "about"]
 
 const PAGE_COMPONENTS: Record<SettingsPageId, ComponentType> = {
   general: GeneralPage,
@@ -110,6 +114,7 @@ export function SettingsPage({ p, theme, page, initialPage, onPageChange, onBack
     settingsPageIdOf(page ?? initialPage ?? getRememberedSettingsPage() ?? lastSettingsPage ?? "general"),
   )
   const [documentTheme] = useState<SettingsTheme>(themeFromDocument)
+  const [navQuery, setNavQuery] = useState("")
   const activePage = settingsPageIdOf(page ?? innerPage)
   const activeTheme = theme ?? documentTheme
   const { toast, show: showToast } = useSettingsToast()
@@ -161,6 +166,25 @@ export function SettingsPage({ p, theme, page, initialPage, onPageChange, onBack
 
   const ActivePage = PAGE_COMPONENTS[activePage]
   const wide = SETTINGS_PAGES.find((entry) => entry.id === activePage)?.wide === true
+  const indexedPages = useMemo(
+    () =>
+      SETTINGS_PAGES.map((entry) => ({
+        entry,
+        haystack: `${entry.label} ${SETTINGS_PAGE_GROUP_LABELS[entry.group]} ${entry.id}`.toLowerCase(),
+      })),
+    [],
+  )
+  const trimmedQuery = navQuery.trim().toLowerCase()
+  const groupedNav = useMemo(() => {
+    const matched = trimmedQuery
+      ? indexedPages.filter((item) => item.haystack.includes(trimmedQuery)).map((item) => item.entry)
+      : indexedPages.map((item) => item.entry)
+    return NAV_GROUP_ORDER.map((group) => ({
+      group,
+      label: SETTINGS_PAGE_GROUP_LABELS[group],
+      items: matched.filter((entry) => entry.group === group),
+    })).filter((section) => section.items.length > 0)
+  }, [indexedPages, trimmedQuery])
 
   return (
     <SettingsProvider
@@ -186,26 +210,76 @@ export function SettingsPage({ p, theme, page, initialPage, onPageChange, onBack
       >
         <aside className="settings-rail" aria-label={t("Settings navigation")}>
           <div className="settings-rail-title">{t("Settings")}</div>
-          <SettingsBackButton onClick={act.back} />
-          <nav className="settings-nav" aria-label={t("Settings page")}>
-            {SETTINGS_PAGES.map((entry) => {
-              const current = entry.id === activePage
-              return (
+          <div className="settings-rail-top">
+            <SettingsBackButton onClick={act.back} />
+            <div className="settings-rail-search">
+              <Search size={15} strokeWidth={1.65} aria-hidden="true" className="settings-rail-search-icon" />
+              <input
+                type="search"
+                className="settings-rail-search-input"
+                aria-label={t("Search settings")}
+                placeholder={t("Search settings")}
+                value={navQuery}
+                onChange={(event) => setNavQuery(event.target.value)}
+                onKeyDown={(event) => {
+                  if (event.key === "Escape" && navQuery) {
+                    event.stopPropagation()
+                    setNavQuery("")
+                  }
+                }}
+              />
+              {navQuery ? (
                 <button
-                  key={entry.id}
                   type="button"
-                  className="settings-nav-item"
-                  data-settings-page-id={entry.id}
-                  aria-current={current ? "page" : undefined}
-                  onClick={() => {
-                    if (!current) setPage(entry.id)
-                  }}
+                  className="settings-rail-search-clear"
+                  aria-label={t("Clear")}
+                  onClick={() => setNavQuery("")}
                 >
-                  <SettingsIcon name={entry.icon} />
-                  <span>{entry.label}</span>
+                  <X size={13} strokeWidth={2} aria-hidden="true" />
                 </button>
-              )
-            })}
+              ) : null}
+            </div>
+          </div>
+          <nav className="settings-nav" aria-label={t("Settings page")}>
+            {groupedNav.length === 0 ? (
+              <p className="settings-nav-empty">{t("No matching settings")}</p>
+            ) : (
+              groupedNav.map((section) => {
+                const showHeading = section.group !== "about"
+                return (
+                  <div
+                    key={section.group}
+                    className={
+                      showHeading
+                        ? "settings-nav-section"
+                        : "settings-nav-section settings-nav-section--footer"
+                    }
+                  >
+                    {showHeading ? (
+                      <div className="settings-nav-group-label">{section.label}</div>
+                    ) : null}
+                    {section.items.map((entry) => {
+                      const current = entry.id === activePage
+                      return (
+                        <button
+                          key={entry.id}
+                          type="button"
+                          className="settings-nav-item"
+                          data-settings-page-id={entry.id}
+                          aria-current={current ? "page" : undefined}
+                          onClick={() => {
+                            if (!current) setPage(entry.id)
+                          }}
+                        >
+                          <SettingsIcon name={entry.icon} size={18} />
+                          <span>{entry.label}</span>
+                        </button>
+                      )
+                    })}
+                  </div>
+                )
+              })
+            )}
           </nav>
           <SettingsRailRestart />
         </aside>

@@ -10,7 +10,7 @@
  * Desktop SettingsPage and shared model / context / ui atoms stay untouched.
  */
 import { useCallback, useEffect, useMemo, useRef, useState, type ComponentType } from "react"
-import { ChevronLeft } from "lucide-react"
+import { ArrowLeft, Search, X } from "lucide-react"
 import { hapticSelection } from "@/platform/haptics"
 import { openPiDialog, PI_UI_IDS, piDialogOf, type PiContainerProps } from "@/pi/containers/types"
 import { useSettingsDialogFocus } from "../dialogFocus.ts"
@@ -126,6 +126,7 @@ export function MobileSettingsPage({ p, theme, page, initialPage, onPageChange, 
     mobilePageIdOf(page ?? initialPage ?? getRememberedMobileSettingsPage() ?? lastMobileSettingsPage ?? "index"),
   )
   const [previewTheme, setPreviewTheme] = useState<SettingsThemePref | null>(null)
+  const [indexQuery, setIndexQuery] = useState("")
   const { toast, show: showToast } = useSettingsToast()
   const [prefs, prefActions] = useSettingsLocalState({
     onPersistError: (next, prev) => {
@@ -200,7 +201,7 @@ export function MobileSettingsPage({ p, theme, page, initialPage, onPageChange, 
   })
 
   const renderPage = () => {
-    if (activePage === "index") return <MobileIndexPage onNavigate={navigate} />
+    if (activePage === "index") return <MobileIndexPage query={indexQuery} onNavigate={navigate} />
     const Component = CONTENT_COMPONENTS[activePage === "interaction" ? "interaction" : activePage]
     if (activePage === "appearance") {
       return <AppearancePage onPreviewTheme={setPreviewTheme} />
@@ -235,13 +236,39 @@ export function MobileSettingsPage({ p, theme, page, initialPage, onPageChange, 
               back()
             }}
           >
-            <ChevronLeft size={22} strokeWidth={2} aria-hidden="true" />
+            <ArrowLeft size={21} strokeWidth={2} aria-hidden="true" />
           </button>
           <h1 className="sm-topbar-title">{MOBILE_SETTINGS_PAGE_LABELS[activePage]}</h1>
         </header>
         <main ref={mainRef} className="sm-main" data-sm-scroll="">
           {renderPage()}
         </main>
+        {activePage === "index" ? (
+          <div className="sm-index-search-wrap" role="search">
+            <div className="sm-index-search">
+              <Search size={20} strokeWidth={1.9} aria-hidden="true" className="sm-index-search-icon" />
+              <input
+                type="search"
+                className="sm-index-search-input"
+                value={indexQuery}
+                placeholder={t("Search settings")}
+                aria-label={t("Search settings")}
+                onChange={(event) => setIndexQuery(event.currentTarget.value)}
+              />
+              {indexQuery ? (
+                <button
+                  type="button"
+                  className="sm-index-search-clear"
+                  aria-label={t("Clear search")}
+                  onPointerDown={(event) => event.preventDefault()}
+                  onClick={() => setIndexQuery("")}
+                >
+                  <X size={16} strokeWidth={2.2} aria-hidden="true" />
+                </button>
+              ) : null}
+            </div>
+          </div>
+        ) : null}
         <SettingsToast toast={toast} prefix="sm-toast" />
       </div>
     </SettingsProvider>

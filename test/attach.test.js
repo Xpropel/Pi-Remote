@@ -27,6 +27,7 @@ function makeCtl(extra = {}) {
   const logs = [];
   const ctl = new attach.AttachController({
     platform: "win32",
+    launcher: extra.platform === "darwin" ? "terminal" : extra.platform === "linux" ? "tmux" : "console",
     relay: "ws://127.0.0.1:7001",
     token: "tok",
     deviceId: "dev-1",
@@ -278,16 +279,19 @@ test("platform id and default device name: windows / macos / linux", () => {
   assert.equal(attach.startPiFor("linux").endsWith("start-pi.sh"), true);
 });
 
-test("launcher selection: Windows always console; macOS defaults to Terminal with tmux option; Linux tmux only", () => {
-  assert.deepEqual(attach.resolveLauncher("", "win32"), { launcher: "console", warning: "" });
-  assert.equal(attach.resolveLauncher("tmux", "win32").launcher, "console");
+test("launcher selection: defaults to hidden on all platforms; explicit console/terminal/tmux opt-ins still work", () => {
+  assert.deepEqual(attach.resolveLauncher("", "win32"), { launcher: "hidden", warning: "" });
+  assert.deepEqual(attach.resolveLauncher("console", "win32"), { launcher: "console", warning: "" });
+  assert.equal(attach.resolveLauncher("tmux", "win32").launcher, "hidden");
   assert.match(attach.resolveLauncher("tmux", "win32").warning, /Windows/);
-  assert.deepEqual(attach.resolveLauncher("", "darwin"), { launcher: "terminal", warning: "" });
+  assert.deepEqual(attach.resolveLauncher("", "darwin"), { launcher: "hidden", warning: "" });
+  assert.deepEqual(attach.resolveLauncher("terminal", "darwin"), { launcher: "terminal", warning: "" });
   assert.deepEqual(attach.resolveLauncher("TMUX", "darwin"), { launcher: "tmux", warning: "" });
-  assert.deepEqual(attach.resolveLauncher("", "linux"), { launcher: "tmux", warning: "" });
-  assert.equal(attach.resolveLauncher("terminal", "linux").launcher, "tmux");
+  assert.deepEqual(attach.resolveLauncher("", "linux"), { launcher: "hidden", warning: "" });
+  assert.deepEqual(attach.resolveLauncher("tmux", "linux"), { launcher: "tmux", warning: "" });
+  assert.equal(attach.resolveLauncher("terminal", "linux").launcher, "hidden");
   assert.match(attach.resolveLauncher("terminal", "linux").warning, /not supported/);
-  assert.equal(attach.resolveLauncher("iterm", "darwin").launcher, "terminal");
+  assert.equal(attach.resolveLauncher("iterm", "darwin").launcher, "hidden");
 });
 
 test("tmux: command passed as separate argv exec without shell; session name uses safe chars only", () => {
@@ -296,6 +300,7 @@ test("tmux: command passed as separate argv exec without shell; session name use
     sessionPath: "/home/u/.pi/agent/sessions/x/t_s1.jsonl",
     startPi: "/opt/pi remote/deploy/start-pi.sh",
     platform: "linux",
+    launcher: "tmux",
   });
   assert.equal(spec.file, "tmux");
   assert.deepEqual(spec.args.slice(0, 3), ["new-session", "-d", "-s"]);
@@ -317,6 +322,7 @@ test("tmux exit code persistence: injects PI_REMOTE_EXIT_FILE, deterministic per
     cwd: "/srv/app",
     startPi: "/k/start-pi.sh",
     platform: "linux",
+    launcher: "tmux",
     keepFailed: true,
     exitHome: home,
   });
@@ -379,14 +385,14 @@ test("macOS Terminal: one-shot .command script deletes itself first and passes s
   const fake = path.join(root, "fake start-pi.sh");
   fs.writeFileSync(fake, `printf '%s\\n' "$PWD" "$@" > ${attach.shellQuote(out)}\n`, "utf8");
   const sessionPath = path.join(root, "s 'x' $(id).jsonl");
-  const spec = attach.buildSpawnSpec({ cwd, sessionPath, startPi: fake, platform: "darwin", scriptDir: root });
+  const spec = attach.buildSpawnSpec({ cwd, sessionPath, startPi: fake, platform: "darwin", launcher: "terminal", scriptDir: root });
   assert.equal(spec.file, "open");
   assert.deepEqual(spec.args, ["-a", "Terminal", spec.script.path]);
   assert.equal(path.dirname(spec.script.path), root);
   assert.match(spec.script.path, /\.command$/);
   assert.equal(spec.script.mode, 0o700);
   assert.match(spec.script.text, /^#!\/bin\/bash\nrm -f -- "\$0"\n/);
-  assert.equal(attach.buildSpawnSpec({ cwd, startPi: fake, platform: "darwin", terminalApp: "iTerm", scriptDir: root }).args[1], "iTerm");
+  assert.equal(attach.buildSpawnSpec({ cwd, startPi: fake, platform: "darwin", launcher: "terminal", terminalApp: "iTerm", scriptDir: root }).args[1], "iTerm");
 
   fs.writeFileSync(spec.script.path, spec.script.text, { mode: spec.script.mode });
   const run = require("node:child_process").spawnSync("/bin/bash", [spec.script.path], { encoding: "utf8" });
@@ -449,18 +455,18 @@ test("piChildEnv: resolves key file via attach fallback chain (default beside en
 
 test("buildSpawnSpec: childEnv passed across all three launchers (tmux env wrapper / Terminal export / Windows spawn env)", () => {
   const childEnv = { PI_REMOTE_RELAY: "ws://127.0.0.1:7111", PI_REMOTE_ATTACH_FILE: "/tmp/w 'x'.json", BAD: "", "1BAD": "x" };
-  const tmuxSpec = attach.buildSpawnSpec({ cwd: "/srv/app", startPi: "/k/start-pi.sh", platform: "linux", childEnv });
+  const tmuxSpec = attach.buildSpawnSpec({ cwd: "/srv/app", startPi: "/k/start-pi.sh", platform: "linux", launcher: "tmux", childEnv });
   const envAt = tmuxSpec.args.indexOf("/usr/bin/env");
   assert.ok(envAt > 0, tmuxSpec.args.join(" "));
   assert.deepEqual(tmuxSpec.args.slice(envAt + 1, envAt + 3), ["PI_REMOTE_RELAY=ws://127.0.0.1:7111", "PI_REMOTE_ATTACH_FILE=/tmp/w 'x'.json"]);
   assert.equal(tmuxSpec.args[envAt + 3], "/bin/bash", "empty values and invalid keys are dropped from pane command");
 
-  const termSpec = attach.buildSpawnSpec({ cwd: "/srv/app", startPi: "/k/start-pi.sh", platform: "darwin", scriptDir: tmpDir(), childEnv });
+  const termSpec = attach.buildSpawnSpec({ cwd: "/srv/app", startPi: "/k/start-pi.sh", platform: "darwin", launcher: "terminal", scriptDir: tmpDir(), childEnv });
   assert.match(termSpec.script.text, /export PI_REMOTE_RELAY='ws:\/\/127\.0\.0\.1:7111'/);
   assert.match(termSpec.script.text, /export PI_REMOTE_ATTACH_FILE='\/tmp\/w '\\''x'\\''\.json'/);
   assert.doesNotMatch(termSpec.script.text, /1BAD|export BAD=/);
 
-  const winSpec = attach.buildSpawnSpec({ cwd: "C:\\app", startPi: "C:\\k\\start-pi.cmd", platform: "win32", childEnv });
+  const winSpec = attach.buildSpawnSpec({ cwd: "C:\\app", startPi: "C:\\k\\start-pi.cmd", platform: "win32", launcher: "console", childEnv });
   assert.equal(winSpec.options.windowsHide, true, "Windows outer cmd /c start must hide its window so no extra shell flashes");
   assert.equal(winSpec.options.env.PI_REMOTE_CLOSE_ON_EXIT, "1", "Windows standalone console launch must set PI_REMOTE_CLOSE_ON_EXIT=1 so window auto-closes when pi exits");
   assert.equal(winSpec.options.env.PI_REMOTE_RELAY, "ws://127.0.0.1:7111");
@@ -503,6 +509,7 @@ test("F2 regression: pi launched by attach --env reads the --env file instead of
     cwd: path.join(root, "work"),
     startPi: path.join(root, "deploy", "start-pi.sh"),
     platform: "linux",
+    launcher: "tmux",
     childEnv,
   });
   // Execute the tmux pane command directly (bypassing tmux itself): /usr/bin/env K=V ... /bin/bash start-pi.sh
@@ -2746,6 +2753,7 @@ function makeLinuxCtl({ panes = [], extra = {} } = {}) {
   };
   const ctl = new attach.AttachController({
     platform: "linux",
+    launcher: "tmux",
     relay: "ws://127.0.0.1:7001",
     deviceId: "dev-l1",
     accountId: "admin",

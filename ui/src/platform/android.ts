@@ -17,6 +17,8 @@ export type AndroidBackAction =
   | "close-pair"
   | "close-settings"
   | "close-subview"
+  | "close-overlay-pane"
+  | "close-overlay-sidebar"
   | "close-pane"
   | "back-to-list"
   | "exit"
@@ -30,6 +32,8 @@ export interface AndroidBackState {
   hasSearch: boolean
   view: "session" | "new" | "settings" | "inbox"
   hasPane: boolean
+  hasTabletOverlayPane?: boolean
+  hasTabletOverlaySidebar?: boolean
   deviceHub: boolean
   phonePage: "list" | "chat"
   isPhone: boolean
@@ -49,9 +53,54 @@ export function resolveAndroidBackAction(state: AndroidBackState): AndroidBackAc
   if (state.hasSearch) return "close-search"
   if (state.view === "settings") return "close-settings"
   if (state.view === "new" || state.view === "inbox") return "close-subview"
+  if (state.hasTabletOverlayPane) return "close-overlay-pane"
+  if (state.hasTabletOverlaySidebar) return "close-overlay-sidebar"
   if (state.hasPane) return "close-pane"
   if (state.isPhone && !state.deviceHub && state.phonePage === "chat") return "back-to-list"
   return "exit"
+}
+
+/** Guard list row swipe-to-archive against accidental S Pen / stylus taps & drags. */
+export function shouldSuppressPenSwipe(pointerType: string | null | undefined): boolean {
+  return pointerType === "pen"
+}
+
+export type DeXShortcutAction =
+  | "palette"
+  | "new-session"
+  | "toggle-sidebar"
+  | "toggle-pane"
+  | "tab-1"
+  | "tab-2"
+  | "tab-3"
+  | "tab-4"
+  | "abort"
+  | "escape"
+
+/**
+ * Pure hardware-keyboard shortcut mapper for Samsung DeX and Android tablets
+ * (`Ctrl+K`, `Ctrl+N`, `Ctrl+B`, `Ctrl+\`, `Ctrl+1..4`, `Ctrl+.`, `Esc`).
+ */
+export function resolveDeXShortcut(ev: {
+  ctrlKey?: boolean
+  metaKey?: boolean
+  altKey?: boolean
+  key: string
+}): DeXShortcutAction | null {
+  if (ev.altKey) return null
+  if (ev.key === "Escape") return "escape"
+  if (!ev.ctrlKey && !ev.metaKey) return null
+  const k = ev.key.toLowerCase()
+  if (k === "k") return "palette"
+  if (k === "n") return "new-session"
+  if (k === "b") return "toggle-sidebar"
+  if (ev.key === "\\") return "toggle-pane"
+  if (k === "1") return "tab-1"
+  if (k === "2") return "tab-2"
+  if (k === "3") return "tab-3"
+  if (k === "4") return "tab-4"
+  if (ev.key === ".") return "abort"
+  return null
 }
 
 export { isAndroidNative, isIosNative, isNativeApp }

@@ -11,6 +11,213 @@
   --ap-accent-clay: #d97757;
   --ap-accent-green: #3fb970;
   --ap-accent-graphite: #6e6e76;
+  /* Measured from chatgpt.com/settings appearance theme preview SVGs */
+  --ap-preview-light-surround: #f4f4f4;
+  --ap-preview-light-bg: #ffffff;
+  --ap-preview-light-rail: rgba(0, 0, 0, 0.03);
+  --ap-preview-light-stroke: rgba(0, 0, 0, 0.1);
+  --ap-preview-light-line: rgba(0, 0, 0, 0.1);
+  --ap-preview-light-accent: #0169cc;
+  --ap-preview-dark-surround: #262626;
+  --ap-preview-dark-bg: #0d0d0d;
+  --ap-preview-dark-rail: rgba(255, 255, 255, 0.08);
+  --ap-preview-dark-stroke: rgba(255, 255, 255, 0.1);
+  --ap-preview-dark-line: rgba(255, 255, 255, 0.3);
+  --ap-preview-dark-accent: #66b5ff;
+}
+
+/* ---------------- Theme preview cards (80x60 crisp rounded, zero squircle warp) ---------------- */
+
+.settings-theme-cards {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  flex: none;
+}
+
+.settings-root .settings-theme-card {
+  position: relative;
+  display: inline-flex;
+  width: 80px;
+  height: 60px;
+  padding: 0;
+  border: 0;
+  border-radius: 10px;
+  overflow: hidden;
+  background: transparent;
+  transition: transform 120ms ease;
+}
+
+.settings-root .settings-theme-card::after {
+  content: "";
+  position: absolute;
+  inset: 0;
+  z-index: 3;
+  border-radius: 10px;
+  border: 1px solid var(--st-control-border);
+  pointer-events: none;
+}
+
+.settings-root .settings-theme-card:hover:not(.is-on)::after {
+  border-color: var(--st-control-border-hover);
+}
+
+.settings-root .settings-theme-card.is-on::after {
+  border: 2px solid var(--st-theme-ring);
+}
+
+.settings-theme-thumb {
+  position: relative;
+  display: block;
+  width: 100%;
+  height: 100%;
+  overflow: hidden;
+  border-radius: 10px;
+}
+
+.settings-theme-window {
+  position: absolute;
+  inset: 0;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 8px;
+}
+
+.settings-theme-split {
+  position: absolute;
+  inset: 0;
+  clip-path: inset(0 0 0 50%);
+}
+
+.settings-theme-frame {
+  display: flex;
+  width: 100%;
+  height: 100%;
+  overflow: hidden;
+  border-radius: 4px;
+}
+
+.settings-theme-sidebar {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  width: 26%;
+  height: 100%;
+  padding: 6px 4px;
+}
+
+.settings-theme-canvas {
+  display: flex;
+  flex: 1;
+  flex-direction: column;
+  justify-content: space-between;
+  gap: 4px;
+  padding: 6px 6px 5px;
+}
+
+.settings-theme-lines {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+}
+
+.settings-theme-dot {
+  width: 5px;
+  height: 5px;
+  border-radius: 50%;
+}
+
+.settings-theme-rail-line {
+  width: 100%;
+  height: 2px;
+  border-radius: 1px;
+}
+
+.settings-theme-rail-line.is-short {
+  width: 72%;
+}
+
+.settings-theme-bar {
+  height: 3px;
+  border-radius: 2px;
+}
+
+.settings-theme-bar.is-top {
+  width: 68%;
+  align-self: flex-end;
+}
+
+.settings-theme-bar.is-mid {
+  width: 82%;
+  align-self: flex-start;
+}
+
+.settings-theme-bar.is-accent {
+  width: 56%;
+  align-self: flex-end;
+}
+
+.settings-theme-composer {
+  width: 100%;
+  height: 7px;
+  border-radius: 3px;
+}
+
+.settings-theme-window--light {
+  background: var(--ap-preview-light-surround);
+}
+
+.settings-theme-window--light .settings-theme-frame {
+  background: var(--ap-preview-light-bg);
+  box-shadow: inset 0 0 0 0.5px var(--ap-preview-light-stroke);
+}
+
+.settings-theme-window--light .settings-theme-sidebar {
+  background: var(--ap-preview-light-rail);
+  border-right: 0.5px solid var(--ap-preview-light-stroke);
+}
+
+.settings-theme-window--light .settings-theme-dot,
+.settings-theme-window--light .settings-theme-rail-line,
+.settings-theme-window--light .settings-theme-bar {
+  background: var(--ap-preview-light-line);
+}
+
+.settings-theme-window--light .settings-theme-bar.is-accent {
+  background: var(--ap-preview-light-accent);
+}
+
+.settings-theme-window--light .settings-theme-composer {
+  box-shadow: inset 0 0 0 0.5px var(--ap-preview-light-stroke);
+}
+
+.settings-theme-window--dark {
+  background: var(--ap-preview-dark-surround);
+}
+
+.settings-theme-window--dark .settings-theme-frame {
+  background: var(--ap-preview-dark-bg);
+  box-shadow: inset 0 0 0 0.5px var(--ap-preview-dark-stroke);
+}
+
+.settings-theme-window--dark .settings-theme-sidebar {
+  background: var(--ap-preview-dark-rail);
+  border-right: 0.5px solid var(--ap-preview-dark-stroke);
+}
+
+.settings-theme-window--dark .settings-theme-dot,
+.settings-theme-window--dark .settings-theme-rail-line,
+.settings-theme-window--dark .settings-theme-bar {
+  background: var(--ap-preview-dark-line);
+}
+
+.settings-theme-window--dark .settings-theme-bar.is-accent {
+  background: var(--ap-preview-dark-accent);
+}
+
+.settings-theme-window--dark .settings-theme-composer {
+  box-shadow: inset 0 0 0 0.5px var(--ap-preview-dark-stroke);
 }
 
 /* ---------------- Font size preview (in description slot of Font size row) ---------------- */
@@ -49,16 +256,22 @@
 
 /*
  * Density applies across all settings pages: PiSettingsHost mirrors the pref onto <html data-pi-density>.
- * Compact (default) omits the attribute = 46px base height from settings.css; note / subhead / stack rows ignore density.
+ * Compact (default) omits the attribute = 68px base height from settings.css; note / subhead / stack rows ignore density.
  */
 :root[data-pi-density="standard"] [data-pi-settings] .settings-row:not(.settings-row--stack, .settings-row--note, .settings-row--subhead) {
-  min-height: 50px;
-  padding-block: 12px;
+  min-height: 64px;
+  padding-block: 16px;
 }
 
 :root[data-pi-density="relaxed"] [data-pi-settings] .settings-row:not(.settings-row--stack, .settings-row--note, .settings-row--subhead) {
-  min-height: 54px;
-  padding-block: 14px;
+  min-height: 72px;
+  padding-block: 20px;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .settings-root .settings-theme-card {
+    transition: none;
+  }
 }
 
 .settings-appearance[data-reduced-motion="true"] *,

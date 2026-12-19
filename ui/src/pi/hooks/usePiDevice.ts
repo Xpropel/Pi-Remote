@@ -4,7 +4,7 @@ import { useMobileViewport } from "@/mobile/useMobileViewport"
 import { useDesktop } from "@/shell/breakpoints"
 
 export interface PiDevice {
-  /** >= 1024 uses desktop shell (shell/breakpoints.ts isDesktop); < 1024 (including tablets 768-1023) always uses mobile layout */
+  /** >= 768 uses desktop shell (shell/breakpoints.ts isDesktop); <= 767 uses phone shell (tablet form factors handled via useFormFactor). */
   desktop: boolean
   /** Component viewport (PiLayout: desktop / phone layout) */
   viewport: PiLayout
@@ -13,7 +13,7 @@ export interface PiDevice {
 }
 
 /**
- * Product-mode viewport (P6.1, design sections 4.2 / 4.5): layout follows useDesktop() (1024 breakpoint); keyboard and visual viewport follow useMobileViewport
+ * Product-mode viewport (P6.1, design sections 4.2 / 4.5): layout follows useDesktop() (768px breakpoint); keyboard and visual viewport follow useMobileViewport
  * (focusin + visualViewport resize/scroll; enters on shrink >= 120 or ratio <= 0.82, exits after delta <= 48 for 120ms or blur).
  * Called once each by PiApp and dev route device mode (#/live, #/play with vp=device). Keyboard is always closed on desktop.
  */

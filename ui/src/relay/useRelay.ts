@@ -66,7 +66,8 @@ import {
 import { setRemoteImageLoader } from "@/conversation/remoteImage"
 import { ACK_TIMEOUT_MS, createSendLock } from "@/chat/composerMachine"
 import { OFFLINE_SEND_COPY } from "@/chat/composer/composerPlan"
-import { autoRetryEndNotice, autoRetryStartNotice, compactionErrorNotice, legacyNoticeInput, NOTICE_LINK_DOWN_SCOPE, noticeChannel } from "@/chat/composer/noticeBridge"
+import { autoRetryActivityText, autoRetryStateOf, compactionErrorNotice, legacyNoticeInput, NOTICE_LINK_DOWN_SCOPE, noticeChannel } from "@/chat/composer/noticeBridge"
+import { useRelayAutoRetry } from "./useRelayAutoRetry"
 import { taskListAfterEvent, type TaskListItem } from "@/chat/composer/taskList"
 import { expandMentionText } from "@/chat/composer/mention"
 import {
@@ -505,6 +506,7 @@ export function useRelay() {
     setRoomTurnEnds(roomTurnEndsOf(next))
   }
   const [activity, setActivity] = useState("")
+  const { autoRetry, setAutoRetry, clearRetryFallback, markNativeAutoRetry, hasPendingRetryFallback, scheduleFallbackRetry } = useRelayAutoRetry(setActivity)
   /** Only connectivity / progress notices stay in this single slot (connection banner and status line); everything else enters notice stack. */
   const [notice, setChannelNotice] = useState<Notice>(null)
   const noticeStack = useNotices()
@@ -971,6 +973,7 @@ export function useRelay() {
       setOnline(false)
       setBusy(false)
       setActivity("")
+      clearRetryFallback(false)
       setRoomDown(true)
       // Device confirmed offline: no dialog can still be waiting; completion signal no longer belongs to an interactive session
       setUiPrompt(null)
@@ -1392,6 +1395,7 @@ export function useRelay() {
           const assistantMessageEvent = (event.assistantMessageEvent || {}) as AssistantEvent
           dispatch({ type: "message-update", event: assistantMessageEvent })
           if (assistantMessageEvent.type === "thinking_start" || assistantMessageEvent.type === "thinking_delta") {
+            clearRetryFallback(false)
             setActivity(t("Thinking"))
           } else if (
             assistantMessageEvent.type === "thinking_end" ||
@@ -1400,6 +1404,7 @@ export function useRelay() {
             assistantMessageEvent.type === "toolcall_start" ||
             assistantMessageEvent.type === "toolcall_delta"
           ) {
+            clearRetryFallback(false)
             setActivity((prev) => (prev === t("Thinking") || !prev ? t("Outputting") : prev))
           }
           // User stop / reason=aborted is not an error; error field may contain the full assistant message, so read errorMessage
@@ -1427,8 +1432,9 @@ export function useRelay() {
               finishTurn(ended.stopReason === "error" || !!ended.errorMessage)
             }
             setBusy(false)
-            setActivity("")
             setActiveToolCalls([])
+            if (ended.stopReason === "error") scheduleFallbackRetry(ended.errorMessage, stopRequestedRef.current)
+            else { clearRetryFallback(false); setActivity("") }
           }
           break
         }
@@ -1488,11 +1494,9 @@ export function useRelay() {
         case "agent_settled":
           finishTurn()
           setBusy(false)
-          setActivity("")
-          // Clear only transient progress notices; preserve errors and switch outcomes for the user
+          if (!hasPendingRetryFallback()) { setActivity(""); clearRetryFallback(false) }
           setNotice((prev) => (hasNoticeCode(prev, "progress") ? null : prev))
           dispatch({ type: "settle" })
-          // Terminals still running at turn settle: assume ended (cancelled); a late end frame overrides.
           settleTerminalsNow()
           break
         case "remote_message":
@@ -1562,17 +1566,16 @@ export function useRelay() {
           setAgentState((current) => agentStateAfterEvent(current, event))
           break
         case "auto_retry_start":
-          // New retry attempt: ignore previous error for now; final message / agent_settled decides
+          markNativeAutoRetry()
           startTurn()
           setBusy(true)
-          setActivity(tpl`Retrying in ${Math.max(1, Math.round(Number(event.delayMs || 0) / 1000))}s (${event.attempt}/${event.maxAttempts})`)
-          // Omit progress flag when carrying an error message so settle does not clear a user-visible error
-          setNotice(autoRetryStartNotice(event))
+          setAutoRetry(autoRetryStateOf(event))
+          setActivity(autoRetryActivityText(autoRetryStateOf(event)))
           break
         case "auto_retry_end":
           if (!event.success) turnErrorRef.current = true
-          setNotice(autoRetryEndNotice(event))
-          setActivity(t("Outputting"))
+          clearRetryFallback(false)
+          setActivity(event.success ? t("Outputting") : "")
           break
         case "summarization_retry_scheduled":
           setNotice({
@@ -2918,6 +2921,7 @@ export function useRelay() {
     setBusy(false)
     busyRef.current = false
     setActivity("")
+    clearRetryFallback(true)
     setSnapshotPending(false)
     resetModelState(false)
     // Drop task list with room; next room rebuilds strictly from its own events
@@ -3376,6 +3380,7 @@ export function useRelay() {
 
   /** retryKey: passed when retrying a failed bubble; under v4 drops old bubble before sending a new one */
   const sendText = useCallback(async (textOverride?: string, retryKey?: string) => {
+    clearRetryFallback(false)
     const text = (textOverride ?? draftRef.current).trim()
     const fromDraft = textOverride === undefined
     // P3-2: allow image-only send (empty text with pending images; delivered via content array);
@@ -3664,6 +3669,7 @@ export function useRelay() {
     stopRequestedRef.current = true
     setBusy(false)
     setActivity("")
+    clearRetryFallback(false)
     try {
       await commandSendRef.current("abort")
     } catch (error) {
@@ -3964,6 +3970,7 @@ export function useRelay() {
     setBusy(false)
     busyRef.current = false
     setActivity("")
+    clearRetryFallback(true)
     setSnapshotPending(false)
     seedSessionModel(row.id, device.id, { rowHint: selection, fetchIfMissing: true })
     setQueue({ steering: [], followUp: [] })
@@ -4920,6 +4927,7 @@ export function useRelay() {
     switchSyncView,
     adoptedSwitches,
     activity,
+    autoRetry,
     notice,
     /** Chapter 5 notice stack (N1-N8): visible cards, queue, and all actions. */
     notices: noticeStack.visible,

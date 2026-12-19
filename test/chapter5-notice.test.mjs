@@ -436,7 +436,7 @@ test("R4 layering: notice slot sits at raised z-index below popover/sheet/modal"
   const shell = readFileSync(new URL("../ui/src/components/pi/shared/PiShell.tsx", import.meta.url), "utf8")
   const theme = readFileSync(new URL("../ui/src/components/pi/shared/pi-theme.css", import.meta.url), "utf8")
   const slots = [...shell.matchAll(/data-pi-notice-slot=""\s+className="([^"]+)"/g)].map((match) => match[1])
-  assert.equal(slots.length, 2, "desktop + phone notice slots")
+  assert.equal(slots.length, 3, "dual-pane + desktop + phone notice slots")
   for (const cls of slots) {
     assert.match(cls, /z-\(--cw-pi-z-raised\)/)
     assert.doesNotMatch(cls, /z-\(--cw-pi-z-(?:popover|sheet|modal|chrome)\)/)

@@ -16,7 +16,7 @@ import {
   type SettingsFontSize,
   type SettingsThemePref,
 } from "../../types.ts"
-import { MobileGroup, MobilePageBody, MobileRow, MobileSegmented, MobileSwitch } from "../atoms.tsx"
+import { MobileGroup, MobilePageBody, MobileRow, MobileSegmented, MobileSelect, MobileSwitch } from "../atoms.tsx"
 import "./appearance.css"
 import { t } from "../../../../i18n/index.ts"
 
@@ -51,18 +51,16 @@ export function AppearancePage({ onPreviewTheme }: { onPreviewTheme?: (theme: Se
   return (
     <MobilePageBody page="appearance">
       <MobileGroup label={t("Light / dark")}>
-        <div className="sm-pad">
-          <MobileSegmented
-            label={t("Light / dark")}
-            value={themePref}
-            options={THEME_OPTIONS}
-            onChange={(value) => {
-              act.setPref("appearanceTheme", value)
-              p.act.setPref("theme", value)
-              onPreviewTheme?.(value)
-            }}
-          />
-        </div>
+        <MobileSelect
+          label={t("Light / dark")}
+          value={themePref}
+          options={THEME_OPTIONS}
+          onChange={(value) => {
+            act.setPref("appearanceTheme", value)
+            p.act.setPref("theme", value)
+            onPreviewTheme?.(value)
+          }}
+        />
       </MobileGroup>
 
       <MobileGroup label={t("Accent color")}>

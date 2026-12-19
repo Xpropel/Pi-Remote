@@ -30,9 +30,12 @@ const SETTINGS_TOP_LEVEL_FIELDS = new Set([
   "skills", "prompts", "extensions", "packages",
 ]);
 
+const PI_REMOTE_LAUNCHERS = ["hidden", "tmux", "terminal", "console"];
+
 const SETTINGS_NESTED_FIELDS: Record<string, Set<string>> = {
   compaction: new Set(["enabled", "reserveTokens", "keepRecentTokens"]),
   images: new Set(["blockImages", "autoResize"]),
+  piRemote: new Set(["idleTimeoutMinutes", "launcher"]),
 };
 
 const SETTINGS_PATCH_MAX_FIELDS = 32;
@@ -144,6 +147,16 @@ function validateSettingValue(field: string, value: any): any {
     case "compaction.keepRecentTokens":
       if (typeof value !== "number" || !Number.isSafeInteger(value) || value < 0) {
         settingsBadArg(field, "must be a non-negative safe integer");
+      }
+      return value;
+    case "piRemote.idleTimeoutMinutes":
+      if (typeof value !== "number" || !Number.isSafeInteger(value) || value < 0 || value > 1440) {
+        settingsBadArg(field, "must be a safe integer between 0 and 1440");
+      }
+      return value;
+    case "piRemote.launcher":
+      if (typeof value !== "string" || PI_REMOTE_LAUNCHERS.indexOf(value) < 0) {
+        settingsBadArg(field, "must be one of: " + PI_REMOTE_LAUNCHERS.join(", "));
       }
       return value;
     case "defaultProjectTrust":

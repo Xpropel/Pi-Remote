@@ -45,11 +45,11 @@
 }
 
 .settings-usage-card {
-  border: 1px solid var(--st-card-border);
+  border: 1px solid var(--st-divider);
   border-radius: var(--st-radius-card);
   corner-shape: squircle;
-  background: var(--st-card-bg);
-  box-shadow: var(--st-card-shadow);
+  background: transparent;
+  box-shadow: none;
 }
 
 .settings-usage-stale {
@@ -650,22 +650,21 @@
 .settings-usage .settings-usage-retry {
   display: inline-flex;
   align-items: center;
-  height: 28px;
+  height: 36px;
   margin-top: 14px;
-  padding: 0 12px;
-  border: 1px solid var(--st-control-border);
-  border-radius: var(--st-radius-control);
-  corner-shape: squircle;
-  background: var(--st-control-bg);
+  padding: 0 14px;
+  border: 1px solid transparent;
+  border-radius: var(--st-radius-pill);
+  background: var(--st-tint-bg);
   color: var(--st-text-1);
-  font-size: 12.5px;
-  font-weight: 500;
+  font-size: 14px;
+  font-weight: 400;
   line-height: 1;
 }
 
 .settings-usage .settings-usage-retry:hover {
-  border-color: var(--st-control-border-hover);
-  background: var(--st-control-hover-bg);
+  border-color: transparent;
+  background: var(--st-tint-hover);
 }
 
 .settings-usage-tip {

@@ -200,3 +200,23 @@ export function IconCompose(props: IconProps) {
     </Svg>
   )
 }
+
+export function IconEdit(props: IconProps) {
+  return (
+    <Svg {...props}>
+      <path d="M16.86 3.49a2.1 2.1 0 0 1 2.97 2.97L7.6 18.7l-4.1.9.9-4.1z" />
+      <path d="m14.8 5.55 3.65 3.65" />
+    </Svg>
+  )
+}
+
+export function IconTrash(props: IconProps) {
+  return (
+    <Svg {...props}>
+      <path d="M3 6h18" />
+      <path d="M8 6V4a1 1 0 0 1 1-1h6a1 1 0 0 1 1 1v2" />
+      <path d="M19 6l-1 14a2 2 0 0 1-2 2H8a2 2 0 0 1-2-2L5 6" />
+      <path d="M10 11v6M14 11v6" />
+    </Svg>
+  )
+}

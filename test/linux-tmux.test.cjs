@@ -184,6 +184,7 @@ test("attach (Linux rules) + real tmux: harness_start launches start-pi in detac
   const frames = [];
   const ctl = new attach.AttachController({
     platform: "linux",
+    launcher: "tmux",
     relay: "ws://127.0.0.1:9",
     deviceId: "dev-linux",
     projects: [dirA, dirB],
@@ -320,7 +321,7 @@ test("attach (real tmux): trailing semicolon works; immediate pi exit returns sp
   const good = `printf '%s\\n' "$PWD" > ${attach.shellQuote(out)}\nexec sleep 600\n`;
   fs.writeFileSync(startPi, "echo '[error] pi not found: install it (npm i -g) or set PI_REMOTE_PI_BIN in .env' >&2\nexit 127\n");
   const frames = [];
-  const ctl = new attach.AttachController({ platform: "linux", relay: "ws://127.0.0.1:9", deviceId: "d", projects: [dir], attachFile: path.join(root, "s.json"), startPi, status: false, writeOut: () => {}, exit: () => {}, tmuxSettleMs: 400 });
+  const ctl = new attach.AttachController({ platform: "linux", launcher: "tmux", relay: "ws://127.0.0.1:9", deviceId: "d", projects: [dir], attachFile: path.join(root, "s.json"), startPi, status: false, writeOut: () => {}, exit: () => {}, tmuxSettleMs: 400 });
   ctl.ws = { readyState: 1, send: (s) => frames.push(JSON.parse(s)), close() {} };
 
   await ctl.onHarness({ id: "bad", args: { cwd: dir } });
