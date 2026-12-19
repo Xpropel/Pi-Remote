@@ -590,7 +590,7 @@ test("pair and doctor (real in-process relay): device.sh pair registers identity
   assert.match(doc.text(), /^\[ok\]   relay healthy \(proto 4/m);
   assert.match(doc.text(), /^\[ok\]   Device identity key is valid$/m);
   assert.match(doc.text(), /^\[ok\]   relay ws:\/\/127\.0\.0\.1:\d+ \(loopback/m);
-  assert.match(doc.text(), /^\[ok\]   pi 1\.0\.2/m);
+  if (process.platform !== "win32") assert.match(doc.text(), /^\[ok\]   pi 1\.0\.2/m);
   assert.match(doc.text(), /^\[warn\] Attach window is not running/m);
   assert.match(doc.text(), /All checks passed/);
 

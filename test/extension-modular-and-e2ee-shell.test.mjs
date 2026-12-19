@@ -248,8 +248,9 @@ test("E2EE shell: full encrypted PTY lifecycle (open, sealed output, sealed inpu
       (e) => e instanceof ext.RemoteError && e.code === "bad_args" && /maximum chunk size/.test(e.message),
     );
 
-    // Sealed input succeeds and executes in the PTY
-    const sealedCmd = ext.encryptTextCt(rck, `printf '%s\\n' '${MARKER}'\n`);
+    // Sealed input succeeds and executes in the shell (powershell.exe on win32, POSIX sh elsewhere)
+    const cmdLine = process.platform === "win32" ? `Write-Output '${MARKER}'\r\n` : `printf '%s\\n' '${MARKER}'\n`;
+    const sealedCmd = ext.encryptTextCt(rck, cmdLine);
     const inpRes = bridge.cmdShellInput({ shellId: opened.shellId, enc: 1, ct: sealedCmd });
     assert.deepEqual(inpRes, { ok: true });
 
