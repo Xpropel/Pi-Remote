@@ -203,6 +203,7 @@ test("AttachController hidden claim liveness, spawn error surfacing, and piRemot
     attachFile: path.join(dir, "remote-attach.json"),
     startPi: path.join(dir, "missing-start-pi.sh"), // hidden launcher must NOT require start-pi.sh
     exitHome: dir,
+    existsDir: () => true,
     status: false,
     exit: () => {},
     writeOut: () => {},
