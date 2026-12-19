@@ -46,7 +46,7 @@ function cleanPrefsSubset(raw) {
 function fsyncFile(file) {
   let fd;
   try {
-    fd = fs.openSync(file, "r");
+    fd = fs.openSync(file, "r+");
     fs.fsyncSync(fd);
     return true;
   } catch (fsyncError) {

@@ -297,8 +297,10 @@ test("storeAckInKeyFile: read-modify-write preserves concurrent fields and other
   assert.equal(afterDisk.createdAt, 1700000099999, "must not overwrite fields changed after load")
   assert.equal(afterDisk.contentKeys.other, Buffer.alloc(32, 7).toString("base64"))
   assert.equal(afterDisk.contentKeys.admin, ack.toString("base64"))
-  const mode = fs.statSync(file).mode & 0o777
-  assert.equal(mode, 0o600, "key file must persist with mode 0600")
+  if (process.platform !== "win32") {
+    const mode = fs.statSync(file).mode & 0o777
+    assert.equal(mode, 0o600, "key file must persist with mode 0600")
+  }
 })
 
 test("key file with preloaded ACK skips content_key_request on auth_result(key)", () => {

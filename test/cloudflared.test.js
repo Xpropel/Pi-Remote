@@ -183,6 +183,7 @@ test("startTunnel: fires URL callback, waits for /ready before resolving, and ki
   let urlSeen = "";
   let probes = 0;
   const handle = cf.startTunnel({
+    platform: "linux",
     bin: "/fake/cloudflared",
     viewerPort: 7002,
     localPort: 7001,
@@ -217,6 +218,7 @@ test("startTunnel: child exiting before ready rejects ready and invokes onExit",
   const child = new FakeChild(4243);
   let exitInfo = null;
   const handle = cf.startTunnel({
+    platform: "linux",
     bin: "/fake/cloudflared",
     viewerPort: 7002,
     localPort: 7001,
@@ -240,6 +242,7 @@ test("startTunnel: child exiting before ready rejects ready and invokes onExit",
 test("startTunnel: rejects during arg assembly when viewerPort equals localPort without spawning", async () => {
   let spawned = false;
   const handle = cf.startTunnel({
+    platform: "linux",
     bin: "/fake/cloudflared",
     viewerPort: 7001,
     localPort: 7001,

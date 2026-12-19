@@ -47,18 +47,18 @@ test("resolveEnvFile: --env > ATTACH_ENV_FILE > default root .env (traceable sou
   const def = attach.resolveEnvFile([], {})
   assert.deepEqual(def, { path: path.join(ROOT, ".env"), source: "default root .env", explicit: false })
   assert.deepEqual(attach.resolveEnvFile([], { ATTACH_ENV_FILE: "/tmp/pi-attach.env" }), {
-    path: "/tmp/pi-attach.env",
+    path: path.resolve("/tmp/pi-attach.env"),
     source: "ATTACH_ENV_FILE",
     explicit: true,
   })
   assert.deepEqual(attach.resolveEnvFile(["--env", "/tmp/cli.env"], { ATTACH_ENV_FILE: "/tmp/var.env" }), {
-    path: "/tmp/cli.env",
+    path: path.resolve("/tmp/cli.env"),
     source: "--env",
     explicit: true,
   })
-  assert.deepEqual(attach.resolveEnvFile(["--env=/tmp/eq.env"], {}).path, "/tmp/eq.env")
+  assert.deepEqual(attach.resolveEnvFile(["--env=/tmp/eq.env"], {}).path, path.resolve("/tmp/eq.env"))
   assert.deepEqual(attach.resolveEnvFile([], {}, "/tmp/custom-root"), {
-    path: "/tmp/custom-root/.env",
+    path: path.join("/tmp/custom-root", ".env"),
     source: "default root .env",
     explicit: false,
   })

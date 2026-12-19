@@ -368,7 +368,7 @@ function makeDarwinCtx(box, extra = {}) {
   return { ctx, out, err, text: () => out.join("\n"), errText: () => err.join("\n"), launchctlCalls };
 }
 
-test("darwin launchd helpers: launchAgentPath and buildLaunchAgentPlist with XML escaping", (t) => {
+test("darwin launchd helpers: launchAgentPath and buildLaunchAgentPlist with XML escaping", { skip: process.platform === "win32" }, (t) => {
   const box = makeDarwinSandbox(t, { withSpecialChars: true });
 
   // Path helper: default label, custom label, context override, invalid label rejection

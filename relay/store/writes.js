@@ -443,7 +443,22 @@ const writeMethods = {
         }
         try {
           // A failing syscall may still have written unaccounted bytes; always cut back to the last full line.
-          if (fs.fstatSync(fd).size > cut) fs.ftruncateSync(fd, cut);
+          if (fs.fstatSync(fd).size > cut) {
+            try {
+              fs.ftruncateSync(fd, cut);
+            } catch {
+              // On Windows, libuv may reject ftruncate on an O_APPEND ("a+") handle; retry via a writable "r+" handle.
+              const curFd = fd;
+              fd = undefined;
+              try { fs.closeSync(curFd); } catch {}
+              const rfd = fs.openSync(room.file, "r+");
+              try {
+                fs.ftruncateSync(rfd, cut);
+              } finally {
+                fs.closeSync(rfd);
+              }
+            }
+          }
         } catch {
           partial = true;
         }

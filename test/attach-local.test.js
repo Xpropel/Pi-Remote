@@ -221,7 +221,7 @@ test("keeper: restarts crashed owned relay with backoff and recovers health", as
   await keeper.stop();
 });
 
-test("keeper: reaps orphan relay left by dead owner after cmdline verification", async (t) => {
+test("keeper: reaps orphan relay left by dead owner after cmdline verification", { skip: process.platform === "win32" }, async (t) => {
   const { root, config, viewerPort, stateFile, keeper } = await keeperFixture(t);
   // Spawn a relay manually as an orphan and write a state record with a dead owner PID
   const orphan = spawn(process.execPath, [path.join(root, "relay", "server.js")], { cwd: root, stdio: "ignore", detached: true, env: { ...process.env } });

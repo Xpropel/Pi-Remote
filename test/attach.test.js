@@ -2120,7 +2120,7 @@ test("identity key generation: matches protocol limits, mode 0600, idempotent en
   const ctx = attach.ensureDeviceKeys(envPath, { env: {}, deviceId: "dev-1" });
   assert.equal(ctx.created, true);
   assert.equal(ctx.file, path.join(dir, "pi-remote-device.key.json"));
-  assert.equal((fs.statSync(ctx.file).mode & 0o777).toString(8), "600");
+  if (process.platform !== "win32") assert.equal((fs.statSync(ctx.file).mode & 0o777).toString(8), "600");
   const saved = JSON.parse(fs.readFileSync(ctx.file, "utf8"));
   assert.equal(saved.v, 1);
   assert.equal(saved.deviceId, "dev-1");

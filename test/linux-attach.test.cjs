@@ -105,7 +105,7 @@ test("probeTmux: version string, 3.2 threshold, unknown versions treated as mode
   assert.equal(attach.probeTmux(() => { throw new Error("boom"); }), null);
 });
 
-test("missing tmux: harness_start returns spawn_failed immediately without claiming cwd; works after tmux is installed", async () => {
+test("missing tmux: harness_start returns spawn_failed immediately without claiming cwd; works after tmux is installed", { skip: process.platform === "win32" }, async () => {
   const tmux = fakeTmux({ version: "" });
   const { ctl, app, harness } = makeCtl(tmux);
   const r = await harness({ cwd: app });
@@ -121,7 +121,7 @@ test("missing tmux: harness_start returns spawn_failed immediately without claim
   assert.deepEqual([again.ok, again.status], [true, "started"]);
 });
 
-test("tmux new-session non-zero exit returns spawn_failed and clears claim", async () => {
+test("tmux new-session non-zero exit returns spawn_failed and clears claim", { skip: process.platform === "win32" }, async () => {
   const tmux = fakeTmux({ exitCode: 1 });
   const { ctl, app, harness, logs } = makeCtl(tmux);
   const r = await harness({ cwd: app });
@@ -131,7 +131,7 @@ test("tmux new-session non-zero exit returns spawn_failed and clears claim", asy
   assert.ok(logs.some((l) => /Launch failed: tmux exited with code 1/.test(l)), "also logs a line in the attach window");
 });
 
-test("pi exits immediately (127 = not found): returns spawn_failed with exit code, last pane line, and tmux attach hint; >=3.2 sets remain-on-exit", async () => {
+test("pi exits immediately (127 = not found): returns spawn_failed with exit code, last pane line, and tmux attach hint; >=3.2 sets remain-on-exit", { skip: process.platform === "win32" }, async () => {
   const tmux = fakeTmux({ panes: () => [{ dead: true, status: 127 }], screen: "[pi-remote] relay=ws://127.0.0.1:7001\n[error] pi not found: install it (npm i -g) or set PI_REMOTE_PI_BIN in .env" });
   const { ctl, app, harness } = makeCtl(tmux);
   const r = await harness({ cwd: app });
@@ -144,7 +144,7 @@ test("pi exits immediately (127 = not found): returns spawn_failed with exit cod
   for (const q of tmux.queries) if (q.includes("-t")) assert.match(q[q.indexOf("-t") + 1], /^=/, "all queries use exact target match: " + q.join(" "));
 });
 
-test("tmux < 3.2: omits remain-on-exit; vanished session reports immediate exit and hints manual start-pi.sh", async () => {
+test("tmux < 3.2: omits remain-on-exit; vanished session reports immediate exit and hints manual start-pi.sh", { skip: process.platform === "win32" }, async () => {
   const tmux = fakeTmux({ version: "tmux 3.0a", panes: () => null });
   const { app, harness } = makeCtl(tmux);
   const r = await harness({ cwd: app });
@@ -153,7 +153,7 @@ test("tmux < 3.2: omits remain-on-exit; vanished session reports immediate exit 
   assert.match(r.error, /pi exited immediately after launch.*< 3\.2.*start-pi\.sh/);
 });
 
-test("healthy pi: returns started; second call returns already_running; retry works immediately once tmux session exits", async () => {
+test("healthy pi: returns started; second call returns already_running; retry works immediately once tmux session exits", { skip: process.platform === "win32" }, async () => {
   const gone = new Set();
   const tmux = fakeTmux({ panes: (s) => (gone.has(s) ? null : [{ dead: false }]) });
   const { ctl, app, harness } = makeCtl(tmux);
@@ -171,7 +171,7 @@ test("healthy pi: returns started; second call returns already_running; retry wo
   assert.equal(tmux.spawned.length, 2);
 });
 
-test("sessionId claim also checks tmux liveness; dead kept pane counts as exited", async () => {
+test("sessionId claim also checks tmux liveness; dead kept pane counts as exited", { skip: process.platform === "win32" }, async () => {
   const dead = new Set();
   const tmux = fakeTmux({ panes: (s) => [dead.has(s) ? { dead: true, status: 1 } : { dead: false }] });
   const sessionPath = "/home/u/.pi/agent/sessions/x/t_s1.jsonl";
@@ -192,7 +192,7 @@ test("sessionId claim also checks tmux liveness; dead kept pane counts as exited
   assert.equal(tmux.spawned.length, 2);
 });
 
-test("unresponsive tmux: assumes started at timeout cap; tmux query errors assume pi is still running", async () => {
+test("unresponsive tmux: assumes started at timeout cap; tmux query errors assume pi is still running", { skip: process.platform === "win32" }, async () => {
   const tmux = fakeTmux({ exitCode: null });
   const { ctl, app, harness } = makeCtl(tmux, { tmuxExitWaitMs: 30 });
   const t0 = Date.now();
@@ -204,7 +204,7 @@ test("unresponsive tmux: assumes started at timeout cap; tmux query errors assum
   assert.equal(again.status, "already_running", "do not relaunch when liveness check fails");
 });
 
-test("concurrent launch while tmux settles returns harness_busy without queueing", async () => {
+test("concurrent launch while tmux settles returns harness_busy without queueing", { skip: process.platform === "win32" }, async () => {
   const tmux = fakeTmux({ exitCode: null });
   const { app, frames, ctl } = makeCtl(tmux, { tmuxExitWaitMs: 200 });
   const other = path.join(path.dirname(app), "other");
@@ -287,7 +287,7 @@ test("Windows new console: arms online waiter; timeout and non-zero exit both re
   }
 });
 
-test("missing pane_dead_status in tmux: prefers pane value when present, falls back to persisted exit code", async () => {
+test("missing pane_dead_status in tmux: prefers pane value when present, falls back to persisted exit code", { skip: process.platform === "win32" }, async () => {
   // Pane value present: wins even if persisted file holds a different code
   {
     const exitDir = tmp();

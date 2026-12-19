@@ -45,7 +45,7 @@ test("low-risk 1: dir fsync failure stays unsynced and retries with backoff unti
   const dir = tmpDir();
   let clock = 1_000;
   const s = new RoomStore(dir, { persist: true, prewarm: false, now: () => clock });
-  const realFsyncDir = s._fsyncDir.bind(s);
+  const realFsyncDir = process.platform === "win32" ? () => true : s._fsyncDir.bind(s);
   let calls = 0;
   let fail = true;
   s._fsyncDir = () => {

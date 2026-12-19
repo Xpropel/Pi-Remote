@@ -141,7 +141,9 @@ test("PrefsStore: monotonic rev, full replacement, disk reload, mode 0o600", () 
   assert.equal(back.rev, 2)
   assert.deepEqual(back.subset, SUBSET_B)
   const file = path.join(dir, safeKey("admin"), "prefs.json")
-  assert.equal(fs.statSync(file).mode & 0o777, 0o600, "prefs file mode must be 0o600")
+  if (process.platform !== "win32") {
+    assert.equal(fs.statSync(file).mode & 0o777, 0o600, "prefs file mode must be 0o600")
+  }
   // Separate account is isolated
   assert.equal(again.get("other"), null)
 })

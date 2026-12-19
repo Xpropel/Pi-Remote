@@ -154,7 +154,7 @@ test("init: creates .env (600) from template, loopback relay, clears placeholder
   const other = path.join(box.work, "we ird $x");
   const { ctx, text } = ctxFor(box);
   assert.equal(await device.main(["init", "--projects", `${app}/; ${other}`, "--name", "MacBook"], ctx), 0);
-  assert.equal(fs.statSync(box.envPath).mode & 0o777, 0o600);
+  if (process.platform !== "win32") assert.equal(fs.statSync(box.envPath).mode & 0o777, 0o600);
   const env = attach.parseEnv(fs.readFileSync(box.envPath, "utf8"));
   assert.equal(env.PI_REMOTE_RELAY, device.LOOPBACK_RELAY);
   assert.equal(env.PI_REMOTE_TOKEN, "", "template change-me must not remain for login");
@@ -346,8 +346,8 @@ test("unknown command returns exit code 2", async (t) => {
 
 test("makeContext: superviseSh and deviceSh point under deploy/darwin/", (t) => {
   const ctx = device.makeContext({ kit: "/fake/kit", platform: "darwin" });
-  assert.match(ctx.superviseSh, /deploy\/darwin\/supervise-attach\.sh$/);
-  assert.match(ctx.deviceSh, /deploy\/darwin\/device\.sh$/);
+  assert.match(ctx.superviseSh, /deploy[\\/]darwin[\\/]supervise-attach\.sh$/);
+  assert.match(ctx.deviceSh, /deploy[\\/]darwin[\\/]device\.sh$/);
 });
 
 // ---------- piFallbacks includes Homebrew paths ----------

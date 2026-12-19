@@ -68,8 +68,19 @@ if ($same) {
     if (Test-Path -LiteralPath $tmp) { Remove-Item -LiteralPath $tmp -Force -ErrorAction SilentlyContinue }
   }
 
-  $h1 = (Get-FileHash $src -Algorithm MD5).Hash
-  $h2 = (Get-FileHash $dst -Algorithm MD5).Hash
+  function Get-Md5Hex([string]$filePath) {
+    # Use .NET MD5 directly instead of Get-FileHash so it works even when PS 7 pollutes PSModulePath for powershell.exe 5.1.
+    $md5 = [System.Security.Cryptography.MD5]::Create()
+    $stream = [System.IO.File]::OpenRead($filePath)
+    try {
+      return ([System.BitConverter]::ToString($md5.ComputeHash($stream))).Replace("-", "").ToUpperInvariant()
+    } finally {
+      $stream.Dispose()
+      $md5.Dispose()
+    }
+  }
+  $h1 = Get-Md5Hex $src
+  $h2 = Get-Md5Hex $dst
   if ($h1 -ne $h2) { throw "MD5 mismatch, sync failed: $h1 vs $h2" }
 
   Write-Host "OK extension synced -> $dst" -ForegroundColor Green

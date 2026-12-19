@@ -219,10 +219,10 @@ test("findPiPackageDir: walks up to the pi package.json and reads its version", 
   const packageDir = path.join(dir, "lib", "node_modules", "@earendil-works", "pi-coding-agent");
   fs.mkdirSync(path.join(packageDir, "dist"), { recursive: true });
   fs.writeFileSync(path.join(packageDir, "package.json"), JSON.stringify({ name: "@earendil-works/pi-coding-agent", version: "1.4.2" }));
-  const found = attach.findPiPackageDir(path.join(packageDir, "dist", "cli.js"), "linux");
+  const found = attach.findPiPackageDir(path.join(packageDir, "dist", "cli.js"), process.platform);
   assert.equal(found.version, "1.4.2");
   assert.equal(found.packageDir, packageDir);
-  assert.equal(attach.findPiPackageDir(path.join(dir, "elsewhere.txt"), "linux"), null);
+  assert.equal(attach.findPiPackageDir(path.join(dir, "elsewhere.txt"), process.platform), null);
 });
 
 test("parseSha256Sums + pickReleaseAsset", () => {
@@ -552,7 +552,7 @@ function fakeTmuxWorld() {
   return { sessions, signals, spawnSyncImpl, spawnImpl, killProcess, newSessions: () => newSessionCount };
 }
 
-test("harness_restart: tmux pi is SIGTERMed, relaunched with its session, and confirmed when the room returns", async () => {
+test("harness_restart: tmux pi is SIGTERMed, relaunched with its session, and confirmed when the room returns", { skip: process.platform === "win32" }, async () => {
   const dir = tmpDir();
   const app = path.join(dir, "app");
   fs.mkdirSync(app);
@@ -693,7 +693,7 @@ test("harness_restart: Windows console pi with pidFile receives .stop signal, cl
   assert.ok(spawnedSpecs[0].options?.env?.PI_REMOTE_PID_FILE, "relaunched Windows pi must receive a fresh PI_REMOTE_PID_FILE");
 });
 
-test("harness_restart: macOS Terminal pi with pidFile sends .stop + SIGTERM and escalates to SIGKILL when hung", async () => {
+test("harness_restart: macOS Terminal pi with pidFile sends .stop + SIGTERM and escalates to SIGKILL when hung", { skip: process.platform === "win32" }, async () => {
   const dir = tmpDir();
   const app = path.join(dir, "app");
   fs.mkdirSync(app);

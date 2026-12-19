@@ -737,7 +737,7 @@ test("H-11: .dockerignore excludes nested .env & config.json while allowing ui/;
 
 /* ==================== 10. H-12, M-12, M-19, L-5: attach.cjs ==================== */
 
-test("H-12 & M-12: restartLaunchedPi clears stale onlineRooms, preserves CLI source, and stopLaunchedPi reaps dead remain-on-exit pane + .code file", async () => {
+test("H-12 & M-12: restartLaunchedPi clears stale onlineRooms, preserves CLI source, and stopLaunchedPi reaps dead remain-on-exit pane + .code file", { skip: process.platform === "win32" }, async () => {
   const dir = tmpDir("h12-")
   const cliDir = path.join(dir, "cli-only-proj")
   fs.mkdirSync(cliDir)

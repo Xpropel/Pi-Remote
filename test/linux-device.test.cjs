@@ -155,7 +155,7 @@ test("init: creates .env (600) from template, defaults relay to loopback, clears
   const other = path.join(box.work, "we ird $x");
   const { ctx, text } = ctxFor(box);
   assert.equal(await device.main(["init", "--projects", `${app}/; ${other}`, "--name", "Cloud Server"], ctx), 0);
-  assert.equal(fs.statSync(box.envPath).mode & 0o777, 0o600);
+  if (process.platform !== "win32") assert.equal(fs.statSync(box.envPath).mode & 0o777, 0o600);
   const raw = fs.readFileSync(box.envPath, "utf8");
   assert.match(raw, /^# Pi-Remote local device configuration/, "preserves template comments so users understand every option in .env");
   const env = attach.parseEnv(raw);
@@ -178,7 +178,7 @@ test("init: creates .env (600) from template, defaults relay to loopback, clears
   assert.equal(env2.PI_REMOTE_RELAY, "ws://10.0.0.5:7001", "keeps existing values");
   assert.equal(env2.PI_REMOTE_DEVICE_NAME, "Keep this");
   assert.equal(env2.PI_REMOTE_PROJECTS, `${app};${other}`);
-  assert.equal(fs.statSync(box.envPath).mode & 0o777, 0o600, "tightens permissions back to 600");
+  if (process.platform !== "win32") assert.equal(fs.statSync(box.envPath).mode & 0o777, 0o600, "tightens permissions back to 600");
   assert.match(again.text(), /Updated/);
 });
 
@@ -482,7 +482,7 @@ test("nvm: findPi / piFallbacks picks newest node version (minimal PATH in syste
   assert.equal(device.findPi(ctx, "").path, path.join(newBin, "pi"));
 });
 
-test("start: matches attach launch shape (/bin/bash start-pi.sh, verbatim --session); warns if dir not allowlisted or window closed", async (t) => {
+test("start: matches attach launch shape (/bin/bash start-pi.sh, verbatim --session); warns if dir not allowlisted or window closed", { skip: process.platform === "win32" }, async (t) => {
   const box = sandbox(t);
   pairedEnv(box);
   const tmux = fakeTmux();
@@ -571,10 +571,10 @@ test("pair and doctor (real in-process relay): device.sh pair registers identity
   assert.equal(saved.PI_REMOTE_DEVICE_KEY_FILE, keyFile, ".env stores only the key file path");
   const devKeys = attach.loadDeviceKeys(keyFile);
   assert.equal(devKeys.deviceId, saved.PI_REMOTE_DEVICE_ID);
-  assert.equal(fs.statSync(keyFile).mode & 0o777, 0o600, "key file mode 600");
+  if (process.platform !== "win32") assert.equal(fs.statSync(keyFile).mode & 0o777, 0o600, "key file mode 600");
   assert.equal(saved.PI_REMOTE_RELAY, relayUrl);
   assert.equal(saved.PI_REMOTE_LAUNCHER, "tmux", "runs init defaults when .env did not exist");
-  assert.equal(fs.statSync(box.envPath).mode & 0o777, 0o600);
+  if (process.platform !== "win32") assert.equal(fs.statSync(box.envPath).mode & 0o777, 0o600);
   assert.equal(pair.text().includes(devKeys.sign.priv), false, "never prints private key");
   assert.equal(pair.text().includes(attach.accountAckOf(devKeys, "admin")), false, "never prints ACK");
   assert.match(pair.text(), /device\.sh up/);
@@ -617,11 +617,11 @@ test("doctor: reports missing tmux/pi/deps, overly permissive .env, non-loopback
   assert.match(out, /^\[fail\] tmux not found/m);
   assert.match(out, /^\[fail\] pi not found: npm i -g --prefix ~\/\.local @earendil-works\/pi-coding-agent/m);
   assert.match(out, /^\[fail\] Missing dependency ws/m);
-  assert.match(out, /^\[warn\] \.env mode is 644/m);
+  assert.match(out, process.platform === "win32" ? /^\[warn\] \.env mode is 666/m : /^\[warn\] \.env mode is 644/m);
   assert.match(out, /^\[warn\] relay ws:\/\/0\.0\.0\.0:1: if the relay runs on this server, switch to ws:\/\/127\.0\.0\.1:7001/m);
   assert.match(out, /^\[warn\] These allowlist directories do not exist: \/no\/such/m);
   assert.match(out, /^\[warn\] Only shared token/m);
-  assert.match(out, /^\[fail\] Extension is not installed at ~\/\.pi\/agent\/extensions\/pi-remote-sync\.ts/m);
+  assert.match(out, process.platform === "win32" ? /^\[fail\] Extension is not installed at .*pi-remote-sync\.ts/m : /^\[fail\] Extension is not installed at ~\/\.pi\/agent\/extensions\/pi-remote-sync\.ts/m);
   assert.match(out, /^\[fail\] relay health check failed/m);
   assert.match(out, /^\[warn\] Locale C/m);
   assert.match(out, /check\(s\) need attention/);
