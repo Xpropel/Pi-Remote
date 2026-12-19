@@ -365,7 +365,7 @@ function main() {
       console.error(`FAIL: ${path.relative(ROOT, OUT_FILE)} is missing. Run: node scripts/build-extension.mjs`);
       process.exit(1);
     }
-    const current = fs.readFileSync(OUT_FILE, "utf8");
+    const current = fs.readFileSync(OUT_FILE, "utf8").replace(/\r\n/g, "\n");
     if (current !== generated) {
       const diff = firstDiffLine(generated, current);
       console.error(

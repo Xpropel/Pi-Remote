@@ -260,7 +260,7 @@ test("device.sh full flow (real tmux + in-process relay): init -> pair -> up -> 
 
   const again = await box.device(["up"], viewerEnv);
   assert.equal(again.code, 0);
-  assert.match(again.stdout, /Attach window is already running/);
+  assert.match(again.stdout, /Attach window is running \(tmux session pi-remote-attach\)/);
 
   frames.length = 0;
   const down = await box.device(["down"]);
@@ -328,7 +328,7 @@ test("attach (real tmux): trailing semicolon works; immediate pi exit returns sp
   assert.deepEqual([bad.ok, bad.code], [false, "spawn_failed"], JSON.stringify(bad));
   if (KEEPS_FAILED) {
     assert.match(bad.error, /pi exited \(code 127\): \[error\] pi not found/);
-    const name = /tmux attach -t (pi-\S+)`? to inspect/.exec(bad.error)[1];
+    const name = /tmux attach -t (pi-[^`\s]+)`? to inspect/.exec(bad.error)[1];
     assert.ok(tmuxPanes().some((p) => p.name === name && p.dead && p.status === 127), "failed pane preserved");
   } else {
     assert.match(bad.error, /pi exited immediately after launch/);

@@ -77,12 +77,16 @@ test("doctor: non-local relay only emits a warning (read-only probe, no exit, no
   const dir = tmpDir()
   const envPath = path.join(dir, ".env")
   fs.writeFileSync(envPath, "PI_REMOTE_RELAY=ws://relay.prod.example:7001\nPI_REMOTE_DEVICE_ID=d1\nPI_REMOTE_TOKEN=t\n", "utf8")
+  const agentDir = path.join(dir, "agent")
+  const extDir = path.join(agentDir, "extensions")
+  fs.mkdirSync(extDir, { recursive: true })
+  fs.copyFileSync(path.join(ROOT, "extension", "pi-remote-sync.ts"), path.join(extDir, "pi-remote-sync.ts"))
   const lines = []
   const code = await attach.doctorMain({}, envPath, {
     writeOut: (line) => lines.push(String(line)),
     platform: "darwin",
     probe: async () => ({ ok: true }),
-    env: { PI_REMOTE_ATTACH_FILE: path.join(dir, "none.json"), PI_REMOTE_PI_BIN: process.execPath },
+    env: { PI_REMOTE_ATTACH_FILE: path.join(dir, "none.json"), PI_REMOTE_PI_BIN: process.execPath, PI_CODING_AGENT_DIR: agentDir },
     spawnSyncImpl: () => ({ status: 0, stdout: "" }),
   })
   assert.equal(code, 0)

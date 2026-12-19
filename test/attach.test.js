@@ -699,12 +699,16 @@ test("--doctor: warns on stale attach state file instead of falsely reporting on
   fs.writeFileSync(envPath, "PI_REMOTE_RELAY=ws://127.0.0.1:7001\nPI_REMOTE_DEVICE_ID=d1\nPI_REMOTE_TOKEN=t\n", "utf8");
   const state = path.join(dir, "state.json");
   fs.writeFileSync(state, JSON.stringify({ pid: 999999, deviceId: "d1", expiresAt: Date.now() + 3600_000 }), "utf8");
+  const agentDir = path.join(dir, "agent");
+  const extDir = path.join(agentDir, "extensions");
+  fs.mkdirSync(extDir, { recursive: true });
+  fs.copyFileSync(path.join(__dirname, "..", "extension", "pi-remote-sync.ts"), path.join(extDir, "pi-remote-sync.ts"));
   const lines = [];
   const code = await attach.doctorMain({}, envPath, {
     writeOut: (line) => lines.push(String(line)),
     platform: "darwin",
     probe: async () => ({ ok: true }),
-    env: { PI_REMOTE_ATTACH_FILE: state, PI_REMOTE_PI_BIN: process.execPath },
+    env: { PI_REMOTE_ATTACH_FILE: state, PI_REMOTE_PI_BIN: process.execPath, PI_CODING_AGENT_DIR: agentDir },
     spawnSyncImpl: () => ({ status: 0, stdout: "", stderr: "" }),
   });
   assert.equal(code, 0, lines.join("\n"));

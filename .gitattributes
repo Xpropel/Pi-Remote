@@ -1,3 +1,4 @@
 *.cmd text eol=crlf
 *.bat text eol=crlf
 *.sh text eol=lf
+extension/pi-remote-sync.ts text eol=lf
