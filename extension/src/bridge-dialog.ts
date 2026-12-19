@@ -36,6 +36,29 @@ export function bridgeInstallDialogTap(bridge: any) {
       if (ui[name] === wrapped && !bridge.tapOriginals.has(name)) bridge.tapOriginals.set(name, cur);
     }
     bridge.tapUi = ui;
+    // Compat mode (PI_REMOTE_ASK_USER=0): a host extension such as pi-ask-user
+    // owns the ask_user tool. Its option prompts use ctx.ui.custom(), which the
+    // dialog tap cannot observe; while a remote viewer can answer, return
+    // undefined so the host takes its own dialog fallback (select/input/confirm)
+    // that this tap can hold for the relay. Without a viewer the original custom
+    // component runs unchanged.
+    if (bridge.askUserRegistrationSkipped && typeof ui.custom === "function" && !(ui.custom as any)[TAP_TAG]) {
+      const origCustom = ui.custom;
+      const wrappedCustom: any = function (...args: any[]) {
+        const b = tapSink.bridge;
+        if (b && b.askUserRegistrationSkipped) {
+          try {
+            if (typeof b.canRemoteAnswerDirect === "function" && b.canRemoteAnswerDirect()) return Promise.resolve(undefined);
+          } catch {}
+        }
+        return origCustom.apply(ui, args);
+      };
+      wrappedCustom[TAP_TAG] = "customFallback";
+      try {
+        ui.custom = wrappedCustom;
+        if (ui.custom === wrappedCustom && !bridge.tapOriginals.has("custom")) bridge.tapOriginals.set("custom", origCustom);
+      } catch {}
+    }
     const ready = dialogMethods.every((name) => typeof ui[name] === "function" && !!(ui[name] as any)[TAP_TAG]);
     if (ready) {
       if (bridge.tapState !== "ok") {
@@ -554,12 +577,16 @@ export function bridgeForeignAskUserPresent(bridge: any): boolean {
 export function bridgeSyncAskUserActivation(bridge: any) {
   const pi = bridge.pi;
   if (!pi || typeof pi.getActiveTools !== "function" || typeof pi.setActiveTools !== "function") return;
+  // Our own ask_user is absent from the registry (skipped via env or host rejected
+  // registration). The name in the active set belongs to a foreign tool (if any),
+  // so never touch its membership.
+  if (bridge.askUserRegistrationSkipped || bridge.askUserRegisterFailed) return;
   let active: string[] = [];
   try { active = pi.getActiveTools() || []; } catch { return; }
   if (!Array.isArray(active)) return;
   const has = active.includes(ASK_USER_TOOL_NAME);
   const remove = () => { try { pi.setActiveTools(active.filter((t: string) => t !== ASK_USER_TOOL_NAME)); } catch {} };
-  if (!bridge.askUserEnabled || bridge.askUserRegisterFailed) {
+  if (!bridge.askUserEnabled) {
     if (has) remove();
     return;
   }
@@ -568,7 +595,6 @@ export function bridgeSyncAskUserActivation(bridge: any) {
       bridge._askConflictLogged = true;
       log("Detected another extension registering ask_user: keeping this extension's ask_user inactive (disable the other extension to use ours)");
     }
-    if (has) remove();
     return;
   }
   if (!has) {
@@ -578,6 +604,13 @@ export function bridgeSyncAskUserActivation(bridge: any) {
 
 /** Apply ask_user switch (ask_user_switch frame): in-memory only, resets to env default on restart. */
 export function bridgeSetAskUserEnabled(bridge: any, enabled: boolean) {
+  if (bridge.askUserRegistrationSkipped || bridge.askUserRegisterFailed) {
+    if (bridge.askUserEnabled) {
+      bridge.askUserEnabled = false;
+      try { bridge.emitExtStatus(); } catch {}
+    }
+    return;
+  }
   const on = enabled === true;
   if (on !== bridge.askUserEnabled) {
     bridge.askUserEnabled = on;

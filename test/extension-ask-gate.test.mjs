@@ -137,3 +137,139 @@ test("By default ask_user enters active set on session bind and is removed when 
     b.clearTimers()
   }
 })
+
+/* ---------------- PI_REMOTE_ASK_USER=0 compatibility (host pi-ask-user) ---------------- */
+
+test("PI_REMOTE_ASK_USER=0：跳过注册 ask_user，命令与其他 handler 照常注册", () => {
+  process.env.PI_REMOTE_ASK_USER = "0"
+  try {
+    const registered = []
+    const commands = []
+    const handlers = new Map()
+    const pi = {
+      registerCommand: (name) => commands.push(name),
+      registerTool: (def) => registered.push(def),
+      on: (name, fn) => { if (!handlers.has(name)) handlers.set(name, []); handlers.get(name).push(fn) },
+      getAllTools: () => [{ name: "ask_user", sourceInfo: { path: "/x/pi-ask-user/index.ts" } }],
+      getActiveTools: () => ["ask_user"],
+      setActiveTools: () => {},
+    }
+    ext.default(pi)
+    assert.equal(registered.some((d) => d.name === "ask_user"), false, "不得注册第二个 ask_user")
+    assert.ok(commands.includes("pi-remote"), "其他命令仍注册")
+    assert.ok((handlers.get("tool_call") || []).length >= 1, "审批 handler 仍注册")
+  } finally {
+    delete process.env.PI_REMOTE_ASK_USER
+  }
+})
+
+test("PI_REMOTE_ASK_USER=0：不改动宿主 ask_user 的 active-set 成员", () => {
+  process.env.PI_REMOTE_ASK_USER = "0"
+  try {
+    let active = ["read", "ask_user"]
+    const b = new ext.Bridge()
+    b.pi = {
+      getAllTools: () => [{ name: "ask_user", sourceInfo: { path: "/x/pi-ask-user/index.ts" } }],
+      getActiveTools: () => active.slice(),
+      setActiveTools: (next) => { active = next.slice() },
+    }
+    try {
+      b.syncAskUserActivation()
+      assert.deepEqual(active, ["read", "ask_user"], "同步不得移除宿主的 ask_user")
+      b.setAskUserEnabled(true)
+      assert.deepEqual(active, ["read", "ask_user"], "开关打开也不得改动宿主工具")
+      b.setAskUserEnabled(false)
+      assert.deepEqual(active, ["read", "ask_user"], "开关关闭也不得改动宿主工具")
+      assert.equal(b.askUserEnabled, false)
+    } finally {
+      b.pi = null
+      b.clearTimers()
+    }
+  } finally {
+    delete process.env.PI_REMOTE_ASK_USER
+  }
+})
+
+test("PI_REMOTE_ASK_USER=0 兼容模式：远程可答时 custom 回退，无 viewer 保留原组件", async () => {
+  process.env.PI_REMOTE_ASK_USER = "0"
+  try {
+    const calls = []
+    const ui = {
+      select: async () => "x",
+      confirm: async () => true,
+      input: async () => "x",
+      editor: async () => "",
+      custom: async () => { calls.push("custom"); return "custom-value" },
+      notify: () => {},
+      setStatus: () => {},
+      setWidget: () => {},
+      setTitle: () => {},
+      setWorkingMessage: () => {},
+      setWorkingVisible: () => {},
+      setWorkingIndicator: () => {},
+      setHiddenThinkingLabel: () => {},
+    }
+    const b = new ext.Bridge()
+    b.ctx = { hasUI: true, mode: "tui", ui }
+    b.roomId = "r"
+    b.installDialogTap()
+    try {
+      const local = await ui.custom(() => ({}), {})
+      assert.equal(local, "custom-value", "无 viewer 时原 custom 组件照常运行")
+      assert.deepEqual(calls, ["custom"])
+      b.dialogGateHasViewers = true
+      const remote = await ui.custom(() => ({}), {})
+      assert.equal(remote, undefined, "远程可答时回退到 pi-ask-user 的 dialog fallback")
+      assert.deepEqual(calls, ["custom"], "原 custom 不再被调用")
+    } finally {
+      b.uninstallDialogTap()
+      b.clearTimers()
+    }
+    assert.equal(typeof ui.custom, "function", "卸载后恢复原方法")
+  } finally {
+    delete process.env.PI_REMOTE_ASK_USER
+  }
+})
+
+test("PI_REMOTE_ASK_USER=0 兼容模式：custom 回退后的 select 可被远程持留作答", async () => {
+  process.env.PI_REMOTE_ASK_USER = "0"
+  try {
+    const frames = []
+    const picked = []
+    const ui = {
+      select: async (title, options) => { picked.push(["select", title, options]); return options[0] },
+      confirm: async () => true,
+      input: async () => "x",
+      editor: async () => "",
+      custom: async () => "custom-value",
+      notify: () => {},
+      setStatus: () => {},
+      setWidget: () => {},
+      setTitle: () => {},
+      setWorkingMessage: () => {},
+      setWorkingVisible: () => {},
+      setWorkingIndicator: () => {},
+      setHiddenThinkingLabel: () => {},
+    }
+    const b = new ext.Bridge()
+    b.emitEvent = (ev) => frames.push(ev)
+    b.ctx = { hasUI: true, mode: "tui", ui }
+    b.roomId = "r"
+    b.dialogGateHasViewers = true
+    b.installDialogTap()
+    try {
+      assert.equal(await ui.custom(() => ({}), {}), undefined)
+      const p = ui.select("Pick one", ["A", "B"], {})
+      assert.ok(b.dialogActiveId, "select 被持留等远程作答")
+      assert.ok(frames.some((f) => f.type === "dialog_open" && f.kind === "select"), "viewer 收到 dialog_open")
+      assert.equal(picked.length, 0, "持留时本机不弹窗")
+      b.noteDialogAnswer({ aid: "a1", dialogId: b.dialogActiveId, action: "submit", value: "A" })
+      assert.equal(await p, "A")
+    } finally {
+      b.uninstallDialogTap()
+      b.clearTimers()
+    }
+  } finally {
+    delete process.env.PI_REMOTE_ASK_USER
+  }
+})

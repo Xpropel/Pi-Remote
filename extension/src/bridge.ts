@@ -201,10 +201,15 @@ export class Bridge {
   /* ---------------- G1/G2 producer state (in-memory only; see the G1/G2 section) ----------------
    * Env vars only seed the initial value. ask_user is ON by default (2026-10-30
    * ruling: the tool must be in the model's default tool set or the ask flow
-   * can never start); PI_REMOTE_ASK_USER=0 is the explicit opt-out. The
+   * can never start); PI_REMOTE_ASK_USER=0 is the explicit opt-out (it also
+   * skips registering our own ask_user tool so a host extension such as
+   * pi-ask-user stays authoritative). The
    * approval gate stays opt-in: PI_REMOTE_APPROVAL_GATE=1 (+ _TIER / _TOOLS).
    * Runtime changes still arrive via ask_user_switch / approval_gate_switch. */
   askUserEnabled = process.env.PI_REMOTE_ASK_USER !== "0";
+
+  /** PI_REMOTE_ASK_USER=0: this extension does not register ask_user (the host's existing implementation stays authoritative). */
+  askUserRegistrationSkipped = process.env.PI_REMOTE_ASK_USER === "0";
 
   /** Set true if registerTool throws (e.g. host rejects duplicate tool name): ask_user stays inactive permanently */
   askUserRegisterFailed = false;
