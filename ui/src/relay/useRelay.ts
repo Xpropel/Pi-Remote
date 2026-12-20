@@ -275,6 +275,7 @@ import { useRelayTranscriptBatch } from "./useRelayTranscriptBatch"
 import { useRelaySwitchSync } from "./useRelaySwitchSync"
 import { useRelayDialogsAndSchedules } from "./useRelayDialogsAndSchedules"
 import { useRelaySessionOps } from "./useRelaySessionOps"
+import { useRelayArchiveFetch } from "./useRelayArchiveFetch"
 import { useRelayConnectionOps } from "./useRelayConnectionOps"
 import { useRelayPendingFiles } from "./useRelayAttachments"
 import { useRelayOutbox } from "./useRelayOutbox"
@@ -386,6 +387,8 @@ export function useRelay() {
   const pairLookupStashRef = useRef<{ code: string; info: PairLookupInfo } | null>(null)
   const roomKeyCacheRef = useRef(new RoomKeyCache())
   const archivesRef = useRef(new Map<string, ArchiveSession>())
+  /** Archive already requested for `${deviceId}\n${sessionId}`: ask the device only once per open */
+  const archiveRequestedRef = useRef(new Set<string>())
   const [archiveTick, setArchiveTick] = useState(0)
   const bumpArchiveTick = useCallback(() => setArchiveTick((n) => n + 1), [])
   const [authed, setAuthed] = useState(false)
@@ -3300,6 +3303,7 @@ export function useRelay() {
     setDraft("")
     // Session archive cache / backfill window / draft baseline belong to this login: clear on logout (UI relay M-4)
     archivesRef.current.clear()
+    archiveRequestedRef.current.clear()
     setArchiveTick((n) => n + 1)
     historyCacheRef.current = null
     draftBaseRef.current = ""
@@ -3719,6 +3723,8 @@ export function useRelay() {
   useEffect(() => {
     runDeviceCommandRef.current = runDeviceCommand
   }, [runDeviceCommand])
+
+  useRelayArchiveFetch({ authed, lazySession, devices, archiveTick, archivesRef, archiveRequestedRef, runDeviceCommand })
 
   const runCommand = useCallback(async (command: string, args?: Record<string, unknown>, targetRoomId?: string) => {
     const pinnedRoomId = targetRoomId || pinnedCommandRoomRef.current || undefined
