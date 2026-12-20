@@ -10,7 +10,7 @@ const os = require("node:os");
 const path = require("node:path");
 const WebSocket = require("ws");
 const { startRelay } = require("../relay/server.js");
-const { DEVICE_COMMANDS, READONLY_DEVICE_COMMANDS, DEVICE_OPERATION_COMMANDS, commandTimeoutMs } = require("../relay/commands");
+const { DEVICE_COMMANDS, READONLY_DEVICE_COMMANDS, DIRECT_DEVICE_COMMANDS, DEVICE_OPERATION_COMMANDS, commandTimeoutMs } = require("../relay/commands");
 const { RELAY_CAPS } = require("../relay/wire");
 const PROTOCOL = require("../relay/protocol.json");
 
@@ -135,6 +135,10 @@ test("device.ops registration: whitelist membership, read-only split, timeout ti
   }
   assert.ok(READONLY_DEVICE_COMMANDS.has("get_pi_update_info"), "get_pi_update_info is a read-only member of the ops group");
   assert.ok(READONLY_DEVICE_COMMANDS.has("get_operation_status"), "get_operation_status is a read-only member of the ops group");
+  assert.ok(DEVICE_COMMANDS.has("get_session_archive"), "get_session_archive is a device command");
+  assert.ok(READONLY_DEVICE_COMMANDS.has("get_session_archive"), "get_session_archive is read-only");
+  assert.ok(DIRECT_DEVICE_COMMANDS.has("get_session_archive"), "get_session_archive always routes to attach");
+  assert.equal(commandTimeoutMs("get_session_archive", {}), 30000, "on-demand archive read gets the slow-read tier");
   assert.equal(commandTimeoutMs("get_operation_status", {}), 10000, "the operation status read is a local attach answer: 10s");
   for (const command of MUTATING_OPS) {
     assert.ok(!READONLY_DEVICE_COMMANDS.has(command), command + " mutates device state and must not be read-only");
@@ -244,6 +248,33 @@ test("device.ops routing with an active session: still attach, never the room", 
   // connection never saw the operation.
   await new Promise((resolve) => setTimeout(resolve, 200));
   assert.equal(ext.frames.some((f) => f.type === "command"), false, "extension room connection must not receive device operations");
+});
+
+test("get_session_archive: on-demand archive reads reach attach even with an active room", async (t) => {
+  const relay = await boot();
+  t.after(() => relay.close());
+  const DEV = "dev-archive-fetch";
+  const win = await attachWindow(relay, deviceOf(DEV), ["err.v4", "session.file_ops"]);
+  t.after(() => win.close());
+  const ext = await extensionRoom(relay, "room-archive-fetch", DEV);
+  t.after(() => ext.close());
+  const { v } = await viewer(relay);
+  t.after(() => v.close());
+
+  v.send({ type: "command", id: "arch-1", deviceId: DEV, command: "get_session_archive", args: { sessionId: "old-session" } });
+  const accepted = await v.type("command_accepted", (f) => f.id === "arch-1");
+  assert.equal(accepted.timeoutMs, 30000);
+  assert.equal("room" in accepted, false);
+  const forwarded = await win.type("command", (f) => f.command === "get_session_archive");
+  assert.deepEqual(forwarded.args, { sessionId: "old-session" });
+  win.send({ type: "session_archive", deviceId: DEV, session: { id: "old-session", messages: [{ role: "user", text: "earlier history" }] } });
+  const archive = await v.type("session_archive", (f) => f.session && f.session.id === "old-session");
+  assert.equal(archive.session.messages[0].text, "earlier history");
+  win.send({ type: "command_result", id: forwarded.id, ok: true, status: "sent", data: { sessionId: "old-session" } });
+  const ack = await v.type("ack", (f) => f.id === "arch-1");
+  assert.equal(ack.ok, true);
+  await new Promise((resolve) => setTimeout(resolve, 100));
+  assert.equal(ext.frames.some((f) => f.type === "command"), false, "the active extension room must not see the archive request");
 });
 
 test("device.ops cap passthrough: roster features carry the cap only when attach declares it", async (t) => {

@@ -342,14 +342,46 @@ function sealAckText(ack, text) {
  * The local archive object is never mutated -- attach's own window/status
  * surfaces keep working on the plaintext in memory.
  */
+const ARCHIVE_WIRE_MAX_BYTES = 200 * 1024;
+
 function archiveWireBody(archive, ack) {
   const body = archiveBody(archive);
-  if (!ack) return body;
-  const sealed = { ...body, messages: [], enc: 1, ct: sealAckText(ack, JSON.stringify({ messages: body.messages })) };
-  if (typeof body.firstMessage === "string" && body.firstMessage) {
-    sealed.firstMessage = { enc: 1, ct: sealAckText(ack, body.firstMessage) };
+  const messages = Array.isArray(body.messages) ? body.messages : [];
+  const baseOmitted = Number(body.omitted) || 0;
+  const baseTruncated = body.truncated === true;
+  const wireAt = (start) => {
+    const kept = messages.slice(start);
+    const next = {
+      ...body,
+      messages: kept,
+      truncated: baseTruncated || start > 0,
+      omitted: baseOmitted + start,
+    };
+    if (!ack) return next;
+    const sealed = { ...next, messages: [], enc: 1, ct: sealAckText(ack, JSON.stringify({ messages: kept })) };
+    if (typeof next.firstMessage === "string" && next.firstMessage) {
+      sealed.firstMessage = { enc: 1, ct: sealAckText(ack, next.firstMessage) };
+    }
+    return sealed;
+  };
+  const bytesOf = (wire) => Buffer.byteLength(JSON.stringify(wire), "utf8");
+  const full = wireAt(0);
+  if (bytesOf(full) <= ARCHIVE_WIRE_MAX_BYTES) return full;
+  // Dropping the oldest messages is monotonic: find the smallest drop that fits.
+  let low = 1;
+  let high = messages.length;
+  let fit = null;
+  while (low <= high) {
+    const mid = (low + high) >> 1;
+    const candidate = wireAt(mid);
+    if (bytesOf(candidate) <= ARCHIVE_WIRE_MAX_BYTES) {
+      fit = candidate;
+      high = mid - 1;
+    } else {
+      low = mid + 1;
+    }
   }
-  return sealed;
+  return fit || wireAt(messages.length);
 }
 
 /**

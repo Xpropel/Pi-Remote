@@ -1674,6 +1674,39 @@ test("onDeleteSession: invalid id -> bad_args", async (t) => {
   }
 });
 
+test("get_session_archive: reads body by id from the session root, sends via session_archive and acks", async (t) => {
+  const root = tmpSessionRoot(t);
+  writeSessionFile(root, "arch-1");
+  const { ctl, frames } = p9Ctl();
+  ctl.handleMessage({ type: "command", id: "cmd-arch-1", command: "get_session_archive", args: { sessionId: "arch-1" } });
+  const result = lastResult(frames);
+  assert.equal(result.ok, true);
+  assert.equal(result.data.sessionId, "arch-1");
+  const frame = frames.find((f) => f.type === "session_archive" && f.session && f.session.id === "arch-1");
+  assert.ok(frame, "on-demand body is delivered via a session_archive frame");
+  assert.equal(frame.session.firstMessage, "hi");
+  assert.deepEqual(frame.session.messages.map((m) => m.text), ["hi"]);
+});
+
+test("get_session_archive: rejects invalid id / unknown session / symlink escaping the root", async (t) => {
+  const root = tmpSessionRoot(t);
+  const outside = fs.mkdtempSync(path.join(os.tmpdir(), "pi-attach-outside-"));
+  t.after(() => fs.rmSync(outside, { recursive: true, force: true }));
+  writeSessionFile(outside, "evil-arch", { dirName: "." });
+  fs.symlinkSync(outside, path.join(root, "--linked--"), "dir");
+  const { ctl, frames } = p9Ctl();
+
+  ctl.handleMessage({ type: "command", id: "cmd-arch-bad", command: "get_session_archive", args: { sessionId: "../../etc/passwd" } });
+  assert.equal(lastResult(frames).code, "bad_args");
+
+  ctl.handleMessage({ type: "command", id: "cmd-arch-miss", command: "get_session_archive", args: { sessionId: "missing-session" } });
+  assert.equal(lastResult(frames).code, "session_not_found");
+
+  ctl.handleMessage({ type: "command", id: "cmd-arch-link", command: "get_session_archive", args: { sessionId: "evil-arch" } });
+  assert.equal(lastResult(frames).code, "bad_args");
+  assert.equal(frames.some((f) => f.type === "session_archive" && f.session && f.session.id === "evil-arch"), false, "session body outside the root must never be sent");
+});
+
 test("reverse scan: deleted files emit removed; new/modified files emit manifest row + session_archive", async (t) => {
   const root = tmpSessionRoot(t);
   withoutTrashOnPath(t);
@@ -2518,6 +2551,37 @@ test("archiveWireBody: with an ACK the blob and firstMessage are sealed, metadat
   assert.equal(archive.firstMessage, MARKER_FIRST);
   assert.equal(archive.messages.length, 2);
   assert.equal(archive.messages[1].text, MARKER_BODY);
+});
+
+test("archiveWireBody: oversized archives drop the oldest messages to fit the 200KB relay cap", () => {
+  const big = {
+    ...sampleArchive(),
+    id: "sess-big-1",
+    messageCount: 60,
+    messages: Array.from({ length: 60 }, (_, i) => ({
+      id: "m" + i,
+      role: i % 2 === 0 ? "user" : "assistant",
+      text: "长".repeat(8000),
+      timestamp: 1700000000000 + i,
+    })),
+  };
+  const plain = attach.archiveWireBody(big, null);
+  assert.ok(Buffer.byteLength(JSON.stringify(plain), "utf8") <= 200 * 1024);
+  assert.equal(plain.truncated, true);
+  assert.ok(plain.omitted > 0);
+  assert.ok(plain.messages.length < big.messages.length);
+  assert.equal(plain.messages[plain.messages.length - 1].text, big.messages[big.messages.length - 1].text);
+  assert.equal(plain.messageCount, 60);
+
+  const sealed = attach.archiveWireBody(big, ARCHIVE_ACK);
+  assert.equal(sealed.enc, 1);
+  assert.ok(Buffer.byteLength(JSON.stringify(sealed), "utf8") <= 200 * 1024);
+  assert.equal(sealed.messages.length, 0);
+  assert.equal(sealed.truncated, true);
+  assert.ok(sealed.omitted > 0);
+  const parsed = JSON.parse(openAckText(ARCHIVE_ACK, sealed.ct));
+  assert.ok(parsed.messages.length < big.messages.length);
+  assert.equal(parsed.messages[parsed.messages.length - 1].text, big.messages[big.messages.length - 1].text);
 });
 
 function writeMarkerSessionFile(root, id) {

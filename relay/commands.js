@@ -6,7 +6,7 @@ const { send, ackFrame } = require("./wire");
 
 /* ---------------- Command timeout table (relay is sole authority; forwarded to extension and viewer) ---------------- */
 const SESSION_OP_COMMANDS = new Set(["new_session", "switch_session", "fork", "clone", "navigate_tree", "delete_session"]);
-const SLOW_READ_COMMANDS = new Set(["export_session", "list_sessions", "get_entries", "get_projection", "get_tree", "get_session_stats", "get_file", "get_image", "search_session_bodies", "fetch_provider_models"]);
+const SLOW_READ_COMMANDS = new Set(["export_session", "list_sessions", "get_entries", "get_projection", "get_tree", "get_session_stats", "get_file", "get_image", "get_session_archive", "search_session_bodies", "fetch_provider_models"]);
 /** Session file ops allowed on a target .jsonl even with no active room (rename/export/cold fork). */
 const INACTIVE_SESSION_COMMANDS = new Set(["rename_session_file", "export_session_file", "fork_session_file"]);
 /** Mutating system operations (device.ops): attach executes them fire-and-track,
@@ -50,7 +50,7 @@ const REMOTE_MESSAGE_EVENTS = new Set(["remote_message", "remote_message_deliver
 /** Device-level command allowlist. Message-sending commands must go through a room and never appear here. */
 const DEVICE_COMMANDS = new Set([
   "switch_session", "new_session", "fork", "clone", "get_state", "get_sessions", "harness_start",
-  "get_file", "get_image", "get_host_diag", "search_session_bodies", "list_dirs",
+  "get_file", "get_image", "get_session_archive", "get_host_diag", "search_session_bodies", "list_dirs",
   "get_pi_update_info", "get_operation_status", ...DEVICE_OPERATION_COMMANDS,
   ...INACTIVE_SESSION_COMMANDS,
   "get_settings", "settings_set", "get_available_models", "get_provider_auth",
@@ -63,10 +63,23 @@ const DEVICE_COMMANDS = new Set([
 
 /** Read-only device commands: allowed straight to the device even without an active session (diagnostics/files are needed most when no session is open).
  *  Still a subset of DEVICE_COMMANDS: allowlist and online checks still apply; message commands never belong here. */
-const READONLY_DEVICE_COMMANDS = new Set(["get_file", "get_image", "get_host_diag", "get_pi_update_info", "get_operation_status"]);
+const READONLY_DEVICE_COMMANDS = new Set(["get_file", "get_image", "get_session_archive", "get_host_diag", "get_pi_update_info", "get_operation_status"]);
+
+/** Host-mutating configuration / system commands: any viewer token alone must not
+ *  be enough (upsert_mcp_server can register an arbitrary stdio command). The
+ *  relay requires adminToken / adminSig for these, on both the room and the
+ *  device command routes. */
+const ADMIN_ONLY_COMMANDS = new Set([
+  "settings_set",
+  "upsert_model_provider", "delete_model_provider",
+  "upsert_provider_model", "upsert_provider_models", "delete_provider_model",
+  "upsert_mcp_server", "toggle_mcp_server", "delete_mcp_server",
+  "set_prevent_sleep",
+  "harness_restart", "update_pi", "restart_host", "update_components",
+]);
 
 /** Device-level commands always routed straight to attach (bypassing the active room extension): prevent-sleep state lives in attach. */
-const DIRECT_DEVICE_COMMANDS = new Set(["get_prevent_sleep", "set_prevent_sleep"]);
+const DIRECT_DEVICE_COMMANDS = new Set(["get_prevent_sleep", "set_prevent_sleep", "get_session_archive"]);
 
 /** Config and read-only commands allowed to fall back directly to attach when no room is active (message commands always use a room). */
 const FALLBACK_DEVICE_COMMANDS = new Set([

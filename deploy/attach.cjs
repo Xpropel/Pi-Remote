@@ -1214,6 +1214,7 @@ class AttachController {
       const name = String(frame.command || "");
       if (name === "harness_start") return void this.onHarness(frame);
       if (name === "delete_session") return void this.onDeleteSession(frame);
+      if (name === "get_session_archive") return void this.onGetSessionArchive(frame);
       if (name === "rename_session_file") return void this.onRenameSessionFile(frame);
       if (name === "export_session_file") return void this.onExportSessionFile(frame);
       if (name === "fork_session_file") return void this.onForkSessionFile(frame);
@@ -1478,6 +1479,46 @@ class AttachController {
     this.writeOut("Deleted session " + sessionId + " (" + response.method + ")");
     this.sendRemoved([sessionId]);
     this.reply(frame.id, { ok: true, status: "deleted", data: { method: response.method } });
+  }
+
+  /** On-demand archive fetch: the web asks for a session that is not in the relay cache; find it by sessionId inside
+   *  this device's session root only (never trust a path from the wire), keep it inside the root after realpath,
+   *  then broadcast it via the existing session_archive frame. */
+  onGetSessionArchive(frame) {
+    const args = frame && frame.args && typeof frame.args === "object" ? frame.args : {};
+    const sessionId = typeof args.sessionId === "string" ? args.sessionId.trim() : "";
+    if (!/^[A-Za-z0-9_-]{1,200}$/.test(sessionId)) {
+      return this.reply(frame.id, { ok: false, code: "bad_args", error: "Invalid session id" });
+    }
+    const root = this.sessionRoot();
+    const file = findSessionFileAnywhere(root, sessionId, this.platform);
+    if (!file) {
+      const message = (PROTOCOL.errors.session_not_found && PROTOCOL.errors.session_not_found.message) || "This session does not exist on this device";
+      return this.reply(frame.id, { ok: false, code: "session_not_found", error: message });
+    }
+    let realFile;
+    let realRoot;
+    try {
+      realFile = fs.realpathSync.native(file);
+      realRoot = fs.realpathSync.native(root);
+    } catch (e) {
+      return this.reply(frame.id, { ok: false, code: "internal", error: "Failed to read session path: " + (e && e.message ? e.message : e) });
+    }
+    if (!insideDir(realFile, realRoot, this.platform)) {
+      return this.reply(frame.id, { ok: false, code: "bad_args", error: "Session path is out of bounds" });
+    }
+    let archive;
+    try {
+      archive = readArchive(realFile);
+    } catch (e) {
+      return this.reply(frame.id, { ok: false, code: "internal", error: "Failed to read session: " + (e && e.message ? e.message : e) });
+    }
+    if (!archive || !archive.id) {
+      return this.reply(frame.id, { ok: false, code: "session_not_found", error: "This session does not exist on this device" });
+    }
+    this.send({ type: "session_archive", deviceId: this.deviceId, session: this.archiveWire(archive) });
+    this.archiveSentAt.set(String(archive.id), Date.now());
+    return this.reply(frame.id, { ok: true, status: "sent", data: { sessionId: archive.id } });
   }
 
   /** Resolve and validate that a session file sits inside sessionRoot (lexical check, stat, then realpath). */

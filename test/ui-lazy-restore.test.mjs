@@ -149,6 +149,19 @@ test("useRelay wiring: restored device becomes initial selected device (applyRos
   )
 })
 
+test("useRelay wiring: requests get_session_archive on demand when a lazy session has no cached archive", () => {
+  const fetchSrc = readFileSync(new URL("../ui/src/relay/useRelayArchiveFetch.ts", import.meta.url), "utf8")
+  assert.match(relay, /import \{ useRelayArchiveFetch \} from "\.\/useRelayArchiveFetch"/)
+  assert.match(relay, /useRelayArchiveFetch\(\{ authed, lazySession, devices, archiveTick, archivesRef, archiveRequestedRef, runDeviceCommand \}\)/)
+  assert.match(
+    fetchSrc,
+    /runDeviceCommand\(selected\.deviceId, "get_session_archive", \{ sessionId: selected\.id \}\)/,
+    "missing archive is fetched from the device by sessionId",
+  )
+  assert.match(fetchSrc, /archiveRequestedRef\.current\.add\(key\)/, "one request per open")
+  assert.match(relay, /archiveRequestedRef\.current\.clear\(\)/, "logout clears requested keys")
+})
+
 test("useRelay wiring: auth_result lazy branch does not subscribe to another room and marks device online when online", () => {
   const at = relay.indexOf("if (lazySessionRef.current) {")
   const body = relay.slice(at, relay.indexOf("} else if (!deviceModeRef.current) {", at))
