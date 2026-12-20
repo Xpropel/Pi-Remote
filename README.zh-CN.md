@@ -11,7 +11,7 @@
   <a href="https://github.com/Xpropel/Pi-Remote/stargazers"><img src="https://img.shields.io/github/stars/Xpropel/Pi-Remote?style=flat-square&logo=github&color=f59e0b" alt="Stars"></a>
   <a href="https://github.com/Xpropel/Pi-Remote/network/members"><img src="https://img.shields.io/github/forks/Xpropel/Pi-Remote?style=flat-square&logo=github&color=6366f1" alt="Forks"></a>
   <a href="https://github.com/Xpropel/Pi-Remote/commits/main"><img src="https://img.shields.io/github/last-commit/Xpropel/Pi-Remote?style=flat-square&logo=git&logoColor=white&color=10b981" alt="Last Commit"></a>
-  <a href="LICENSE"><img src="https://img.shields.io/badge/License-MITNC--1.0-dc2626?style=flat-square" alt="许可证: MITNC-1.0"></a>
+  <a href="LICENSE"><img src="https://img.shields.io/github/license/Xpropel/Pi-Remote?style=flat-square&color=0ea5e9" alt="License"></a>
   <a href="#一起参与优化和改进"><img src="https://img.shields.io/badge/PRs-welcome-10b981?style=flat-square&logo=githubsponsors&logoColor=white" alt="PRs Welcome"></a>
 </p>
 
@@ -235,6 +235,4 @@ cd ui && npx tsc -b && npm run build
 
 ## 许可证
 
-[MITNC-1.0](LICENSE) — MIT + No Claude License（`LicenseRef-MITNC-1.0`，源代码可用协议，禁止 Anthropic, PBC 及 Claude 相关系统使用）。
-
-> **说明**：第三方依赖与内置文件（如 `qrcode-generator`、`@lobehub/icons-static-svg`、Gradle wrapper 等）继续保留其原有许可证；本次变更仅适用于版权持有人授权重新许可的内容，历史以 MIT 提交的外部贡献仍尊重其原始授权。
+[MIT](LICENSE)
