@@ -11,7 +11,7 @@
   <a href="https://github.com/Xpropel/Pi-Remote/stargazers"><img src="https://img.shields.io/github/stars/Xpropel/Pi-Remote?style=flat-square&logo=github&color=f59e0b" alt="Stars"></a>
   <a href="https://github.com/Xpropel/Pi-Remote/network/members"><img src="https://img.shields.io/github/forks/Xpropel/Pi-Remote?style=flat-square&logo=github&color=6366f1" alt="Forks"></a>
   <a href="https://github.com/Xpropel/Pi-Remote/commits/main"><img src="https://img.shields.io/github/last-commit/Xpropel/Pi-Remote?style=flat-square&logo=git&logoColor=white&color=10b981" alt="Last Commit"></a>
-  <a href="LICENSE"><img src="https://img.shields.io/github/license/Xpropel/Pi-Remote?style=flat-square&color=0ea5e9" alt="License"></a>
+  <a href="LICENSE"><img src="https://img.shields.io/badge/License-MITNC--1.0-dc2626?style=flat-square" alt="License: MITNC-1.0"></a>
   <a href="#contributing--community"><img src="https://img.shields.io/badge/PRs-welcome-10b981?style=flat-square&logo=githubsponsors&logoColor=white" alt="PRs Welcome"></a>
 </p>
 
@@ -235,4 +235,6 @@ If you find Pi-Remote helpful, feel free to star the repo, share ideas in Issues
 
 ## License
 
-[MIT](LICENSE)
+[MITNC-1.0](LICENSE) — MIT + No Claude License (`LicenseRef-MITNC-1.0`, source-available; excludes Anthropic, PBC and Claude systems).
+
+> **Note:** Third-party dependencies and vendored files (e.g., `qrcode-generator`, `@lobehub/icons-static-svg`, Gradle wrapper) retain their original licenses. This license change applies only to work for which the copyright holders authorize relicensing; prior contributions submitted under MIT are noted for transparency.
