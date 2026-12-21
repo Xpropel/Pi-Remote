@@ -38,11 +38,11 @@ export type CommandChannelOptions = {
   slackMs?: number
   /** Max wait for reconnect after disconnect before failing */
   graceMs?: number
-  /** 管理命令随帧携带的管理员令牌（relay 对 ADMIN_ONLY_COMMANDS 强制要求） */
+  /** Admin token carried with admin commands (relay enforces it for ADMIN_ONLY_COMMANDS) */
   getAdminToken?: () => string | null | undefined
 }
 
-/** 与 relay/commands.js 的 ADMIN_ONLY_COMMANDS 保持同一清单：这些命令随帧附带 adminToken。 */
+/** Mirrors relay/commands.js's ADMIN_ONLY_COMMANDS: these commands carry adminToken. */
 export const ADMIN_ONLY_COMMANDS: ReadonlySet<string> = new Set([
   "settings_set",
   "upsert_model_provider",

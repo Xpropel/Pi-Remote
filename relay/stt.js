@@ -999,7 +999,7 @@ function createSttHttpHandler({
       // change provider endpoints or fire /api/stt/test: both would let any
       // authenticated viewer redirect stored provider API keys to a host
       // of its choosing.
-      sendSttError(response, 403, "该操作需要管理员令牌", "admin_required");
+      sendSttError(response, 403, "Admin token required", "admin_required");
       return false;
     }
     if (typeof noteAuthSuccess === "function") noteAuthSuccess(source);
