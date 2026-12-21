@@ -251,7 +251,6 @@ test("device.ops routing with an active session: still attach, never the room", 
   assert.equal(ext.frames.some((f) => f.type === "command"), false, "extension room connection must not receive device operations");
 });
 
-<<<<<<< HEAD
 test("admin-only commands: viewer token alone is rejected (admin_required); adminToken passes", async (t) => {
   const relay = await boot();
   t.after(() => relay.close());
