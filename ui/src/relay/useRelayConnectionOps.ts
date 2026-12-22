@@ -3,6 +3,7 @@
  * identity action callbacks extracted from `useRelay.ts`.
  */
 import { useCallback, useRef, type Dispatch, type MutableRefObject, type SetStateAction } from "react"
+import { watchRelaySocket } from "./heartbeat.ts"
 import { payloadLimitMessage, type CommandChannel } from "./commands.ts"
 import {
   COPY,
@@ -123,28 +124,28 @@ export function useRelayConnectionOps(args: UseRelayConnectionOpsArgs) {
     [channel, queriesRef, wsRef],
   )
 
-  const suspendSocketRef = useRef<(() => void) | null>(null)
+  const socketWatchRef = useRef<ReturnType<typeof watchRelaySocket> | null>(null)
   const reconnectRef = useRef<number | null>(null)
   const clearConnectionHandlers = useCallback(() => {
     if (reconnectRef.current !== null) window.clearTimeout(reconnectRef.current)
     reconnectRef.current = null
-    suspendSocketRef.current = null
+    socketWatchRef.current?.dispose()
+    socketWatchRef.current = null
   }, [])
   const suspendConnection = useCallback(() => {
-    const suspend = suspendSocketRef.current
+    socketWatchRef.current?.suspend()
     clearConnectionHandlers()
     setRetryAt(null)
-    suspend?.()
   }, [clearConnectionHandlers, setRetryAt])
 
-  /** Both close paths release the socket once. A network outage waits for
-   * recovery. A server disconnect uses backoff while the network is up. */
-  const bindDisconnect = useCallback((ws: WebSocket, gen: number, guard: number, clearLiveState: () => void) => {
+  /** A network outage waits for recovery. A server disconnect or a
+   * handshake timeout uses normal backoff while the network is up. */
+  const bindDisconnect = useCallback((ws: WebSocket, gen: number, clearLiveState: () => void) => {
     const disconnected = (suspended: boolean) => {
       if (gen !== genRef.current || wsRef.current !== ws) return
-      suspendSocketRef.current = null
-      window.clearTimeout(guard)
-      if (suspended) ++genRef.current
+      socketWatchRef.current = null
+      // Reject late frames immediately, including during the backoff window.
+      ++genRef.current
       if (stopRef.current) {
         channel.dispose(t("Connection closed"))
         return
@@ -178,13 +179,7 @@ export function useRelayConnectionOps(args: UseRelayConnectionOpsArgs) {
       setRetryAt(Date.now() + wait)
       reconnectRef.current = window.setTimeout(() => connectRef.current(), wait)
     }
-    ws.onclose = () => disconnected(false)
-    suspendSocketRef.current = () => {
-      // WebSocket.close() may wait for the dead network. Do not depend
-      // on its close event to fence commands, queries or outbox claims.
-      disconnected(true)
-      try { ws.close() } catch { /* already detached */ }
-    }
+    socketWatchRef.current = watchRelaySocket(ws, () => authedRef.current, disconnected)
   }, [authedRef, backoffRef, channel, connectRef, genRef, rejectQueries, setAuthed,
     setRetryAt, setRetryCount, setStatus, setTrying, stopRef, tokenRef, wsRef])
 

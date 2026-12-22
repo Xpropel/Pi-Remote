@@ -199,7 +199,6 @@ import {
 } from "./transcript"
 import { watchRelayHeartbeat } from "./heartbeat"
 import {
-  CONNECT_TIMEOUT_MS,
   DELIVERY_CONFIRM_TIMEOUT_COPY,
   FINAL_FRAME_FAILED_COPY,
   KNOWN_ROOM_IDS_MAX,
@@ -1759,10 +1758,6 @@ export function useRelay(landing?: RelayLanding) {
     wsRef.current = ws
     if (check) { authedRef.current = false; channel.attach(null) }
     else channel.attach(ws, commandTarget)
-    const guard = window.setTimeout(() => {
-      if (wsRef.current === ws && !authedRef.current) ws.close()
-    }, CONNECT_TIMEOUT_MS)
-    ws.addEventListener("close", () => window.clearTimeout(guard))
     const authenticate = (requireKey = false) => {
       // Reset backoff only after **auth success** (auth_result.ok): open socket does not prove link health;
       // resetting on immediate close / auth failure degrades into unbounded ~1s retry loops (UI relay M-1).
@@ -2896,7 +2891,7 @@ export function useRelay(landing?: RelayLanding) {
       setSchedulesByRoom({})
       ws.close()
     }
-    bindDisconnect(ws, gen, guard, () => {
+    bindDisconnect(ws, gen, () => {
       traffic.reset()
       navSync.disconnect()
       setRemoteControllers(EMPTY_CONTROLLERS_STATE)

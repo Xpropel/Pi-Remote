@@ -1,4 +1,36 @@
-import { PING_INTERVAL_MS, PROBE_TIMEOUT_MS } from "./relayTypes.ts"
+import { CONNECT_TIMEOUT_MS, PING_INTERVAL_MS, PROBE_TIMEOUT_MS } from "./relayTypes.ts"
+
+/** End a connection once, even when a stalled peer never returns a close
+ * frame. A replaced socket must not schedule another attempt. */
+export function watchRelaySocket(
+  socket: WebSocket,
+  authenticated: () => boolean,
+  disconnected: (suspended: boolean) => void,
+) {
+  // A user can try a LAN connection while the OS reports no network.
+  // A failed manual attempt must not start a background retry loop.
+  const startedOffline = window.navigator?.onLine === false
+  let active = true
+  const timer = window.setTimeout(() => {
+    if (!authenticated()) finish("timeout")
+  }, CONNECT_TIMEOUT_MS)
+
+  function dispose() {
+    active = false
+    window.clearTimeout(timer)
+    socket.onclose = null
+  }
+  function finish(reason: "closed" | "timeout" | "offline") {
+    if (!active) return
+    dispose()
+    disconnected(reason === "offline" || (startedOffline && window.navigator?.onLine === false))
+    if (reason !== "closed") {
+      try { socket.close() } catch { /* already retired */ }
+    }
+  }
+  socket.onclose = () => finish("closed")
+  return { dispose, suspend: () => finish("offline") }
+}
 
 type Sample = { socket: WebSocket; received: number }
 
@@ -14,7 +46,7 @@ export function watchRelayHeartbeat(
   reconnect: (force: boolean) => void,
   suspend: () => void,
 ) {
-  let suspended = false
+  let suspended = window.navigator?.onLine === false
   let pending: Sample | null = null
   let probe: (Sample & { timer: number }) | null = null
   const visible = () => document.visibilityState === "visible"

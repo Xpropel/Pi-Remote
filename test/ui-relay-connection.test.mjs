@@ -106,9 +106,9 @@ test("reconnect backoff: not reset on ws.onopen, reset only on auth_result.ok", 
   const authOk = relay.slice(authAt, relay.indexOf("const pendingResync", authAt))
   assert.match(authOk, /backoffRef\.current = 1000/, "reset backoff only on auth_result.ok")
   const ops = readFileSync(new URL("../ui/src/relay/useRelayConnectionOps.ts", import.meta.url), "utf8")
-  assert.match(relay, /bindDisconnect\(ws, gen, guard,/)
-  assert.match(ops, /ws\.onclose = \(\) => disconnected\(false\)/)
-  const close = ops.slice(ops.indexOf("const disconnected = (suspended: boolean)"), ops.indexOf("ws.onclose ="))
+  assert.match(relay, /bindDisconnect\(ws, gen,/)
+  assert.match(ops, /watchRelaySocket\(ws, \(\) => authedRef\.current, disconnected\)/)
+  const close = ops.slice(ops.indexOf("const disconnected = (suspended: boolean)"), ops.indexOf("socketWatchRef.current = watchRelaySocket"))
   assert.match(close, /backoffRef\.current = Math\.min\(wait \* 2, 20000\)/, "close doubles backoff up to 20s")
 })
 
@@ -248,6 +248,93 @@ test("wiring: useRelay exposes isViaTunnel and PiApp renders TUNNEL_COPY.badge (
   assert.equal(TUNNEL_COPY.badge, "Connected through a Cloudflare tunnel")
   const fake = readFileSync(new URL("../ui/src/pi/dev/fakeRelay.ts", import.meta.url), "utf8")
   assert.match(fake, /isViaTunnel: false/, "fake relay includes isViaTunnel default")
+})
+
+async function setupSocketWatch(t, { online = true, throwsOnClose = false } = {}) {
+  const { watchRelaySocket } = await import("../ui/src/relay/heartbeat.ts")
+  const prev = globalThis.window
+  const timers = new Map()
+  const network = { onLine: online }
+  globalThis.window = {
+    navigator: network,
+    setTimeout(fn, ms) { timers.set(1, { fn, ms }); return 1 },
+    clearTimeout(id) { timers.delete(id) },
+  }
+  t.after(() => {
+    if (prev === undefined) delete globalThis.window
+    else globalThis.window = prev
+  })
+  const actions = []
+  const socket = {
+    onclose: null,
+    close() {
+      actions.push("close")
+      if (throwsOnClose) throw Error("transport unavailable")
+      this.onclose?.()
+    },
+  }
+  let authed = false
+  const watch = watchRelaySocket(socket, () => authed, suspended => actions.push(suspended ? "suspend" : "retry"))
+  const { fn, ms } = timers.get(1)
+  assert.equal(ms, 12000)
+  return {
+    ...watch, actions, timers, network, expire: fn, closed: socket.onclose,
+    login: () => { authed = true },
+  }
+}
+
+test("a silent handshake retires before close, even if close fails or arrives late", async t => {
+  const s = await setupSocketWatch(t, { throwsOnClose: true })
+  s.expire()
+  assert.deepEqual(s.actions, ["retry", "close"])
+  assert.equal(s.timers.size, 0)
+  s.closed()
+  s.expire()
+  s.suspend()
+  assert.deepEqual(s.actions, ["retry", "close"], "one attempt schedules only one retry")
+})
+
+test("an authenticated socket outlives the handshake timer and a normal close is counted once", async t => {
+  const s = await setupSocketWatch(t)
+  s.login()
+  s.expire()
+  assert.deepEqual(s.actions, [])
+  s.closed()
+  s.closed()
+  assert.equal(s.timers.size, 0)
+  assert.deepEqual(s.actions, ["retry"])
+})
+
+test("offline suspension wins a race with handshake timeout and synchronous close", async t => {
+  const s = await setupSocketWatch(t)
+  s.suspend()
+  s.expire()
+  s.closed()
+  assert.deepEqual(s.actions, ["suspend", "close"])
+  assert.equal(s.timers.size, 0)
+})
+
+test("replacing a socket cancels the handshake and ignores callbacks already queued", async t => {
+  const s = await setupSocketWatch(t)
+  s.dispose()
+  s.closed()
+  s.expire()
+  s.suspend()
+  assert.equal(s.timers.size, 0)
+  assert.deepEqual(s.actions, [])
+})
+
+test("one manual attempt while the browser is offline does not launch a retry loop", async t => {
+  const s = await setupSocketWatch(t, { online: false })
+  s.closed()
+  assert.deepEqual(s.actions, ["suspend"])
+})
+
+test("link recovery during a manual attempt permits ordinary backoff if the handshake then stalls", async t => {
+  const s = await setupSocketWatch(t, { online: false })
+  s.network.onLine = true
+  s.expire()
+  assert.deepEqual(s.actions, ["retry", "close"])
 })
 
 test("viewer heartbeat follows one socket through wakeups, stale callbacks, same-tick frames and cleanup", async t => {
