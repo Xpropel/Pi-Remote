@@ -33,6 +33,8 @@
 
 <p align="center">English | <a href="README.zh-CN.md">简体中文</a></p>
 
+**Using Pi on your own devices?** [Start on one computer](#quick-start) with a local-only setup. Then [connect your phone](#connect-a-phone-on-trusted-wi-fi), [pause sharing](#stop-or-pause-access) or [troubleshoot an installation](#find-and-repair-a-problem). Personal access has no time limit. A new background session stays open when idle.
+
 Pi-Remote attaches to a running [pi](https://github.com/earendil-works/pi) session through pi's official extension API. It never modifies pi's source code and never hijacks your terminal. Your session stays in the local pi process on Windows, macOS, or Linux at all times, while your browser, Android app, or iPhone stays synced in real time — letting you read replies, inspect referenced files, answer model questions, switch models, run commands, and launch sessions across multiple machines.
 
 > **Relationship to pi**: Pi-Remote is a companion tool built for [pi](https://github.com/earendil-works/pi), Earendil's terminal coding agent, using pi's official extension API. It is not a fork, variant, or replacement of pi — pi continues running in your local terminal while Pi-Remote adds a remote mirror and control surface.
@@ -104,7 +106,7 @@ npm run build:ios
 - **Interactive Q&A & Approvals (`ask_user`)** — Answer model questions (single-select with inline custom input while keeping all options visible, multi-select, confirmations, free text) and tool approval prompts directly from web or mobile, including live hot-reclamation of open local prompts.
 - **Remote File Viewer with 5-Minute Ephemeral Cache** — Click Markdown links (`[label](path)`, `file:///...#L10-L20`), inline code paths with line ranges (`bridge.ts:160-170`), or bare file path mentions in model replies — including in archived / unloaded sessions:
   - Line-range jump & highlight, Markdown Preview / Source toggle, animated file loading view, and one-click manual refresh.
-  - **Zero persistent file storage on the relay**: small referenced files (≤ 512 KB) are pre-uploaded asynchronously to a pure in-memory 5-minute TTL cache on the relay (never written to disk, automatically invalidated after `write`/`edit`, and disabled for E2EE rooms). Once expired (> 5 min), clicking immediately pulls the latest version from your machine (up to 5 MB).
+  - **In-memory file previews.** The extension can prefetch referenced files up to 512 KiB. Previews expire after five minutes by default. Edits through Pi invalidate the preview. Encrypted rooms skip prefetching. For a fresh copy, open the file while the source computer is connected. Manual requests support up to 5 MiB.
 - **Smart Session, Model Picker & Official Context Presets** — Existing sessions automatically resume with their last-used model and thinking level; new sessions use your configured default model. Cursor-style model picker shows context window + thinking level (`1M Max`, `128K High`, `Fast`) with hover-only descriptions and an inline Edit panel (`Context`, `Effort`, `Options`); Settings › Models offers official catalog/family context-window & max-output presets.
 - **Unified Cloud Speech-to-Text (STT) & Push-to-Talk** — Relay exposes `/api/stt/{config,test,transcribe}` (supporting binary WAV, JSON base64, and multipart upload) with `0600` masked key storage and pure in-memory audio forwarding. Built-in support for **Alibaba Cloud DashScope** (`qwen3.8-omni-flash`, `qwen3-asr-flash`), **DeepSeek ASR** (`/tools/asr`), and user-defined custom providers (`openai_whisper`, `dashscope_chat_audio`, `deepseek_asr`) managed in Settings › General › Voice Input, paired with universal 16kHz PCM WAV push-to-talk across Web, iOS, and Android.
 - **Multi-Device, Remote Controllers & QR Join** — Connect Windows, macOS, and Linux machines to one relay simultaneously. Settings › Devices is organized into two halves: **Pi Hosts** on top (`Add Device` pairing) and **Remote Control Devices** below (live online Web / Phone / Tablet controller counts and roster), with an **Add Control Device** QR share panel (one-scan join link, native App deep link, URL-only mode, copy link, and PNG export; automatically detects configured `PI_REMOTE_PUBLIC_URL`, live `--tunnel` random domains, and LAN IPs). You can also run completely serverless via `setup --local` or `npm run relay:tunnel`.
@@ -123,7 +125,7 @@ npm run build:ios
 |---|---|---|
 | Sync extension | `extension/src/` → `extension/pi-remote-sync.ts` | Runs inside the local `pi` process. Streams session events, executes remote commands, handles interactive prompts, and pre-uploads referenced small files to the relay's 5-min ephemeral RAM cache |
 | Device attach daemon | `deploy/attach.cjs` & `deploy/lib/` | Keeps the device reachable, launches new sessions on demand, manages session archives, and serves `get_file` for archived/unloaded sessions inside allowed directories |
-| Relay server | `relay/` | Lightweight Node WebSocket relay handling auth, routing, device/session index, and a pure-RAM 5-minute ephemeral file cache (no model credentials, no persistent file storage) |
+| Relay server | `relay/` | Authenticates devices and viewers, routes traffic and maintains the session index. File previews stay in memory. The relay stores operational data and can also store [message history](#stored-sessions-and-recovery). |
 | Web UI | `ui/` | Cursor-style desktop, tablet, and mobile interface built with React + Vite |
 | Mobile apps | `android/` & `ios/` | Native Capacitor wrappers adding Android 16 Live Updates / Fluid Cloud, iOS Dynamic Island Live Activities, multi-server profiles, and native file export |
 
@@ -151,6 +153,8 @@ Use `npm run personal -- --plan` to preview changes or `npm run personal -- --ch
 
 Rerun `npm run personal` after a failed installation. It keeps existing credentials, user preferences and unrelated developer packages. A damaged relay dependency is replaced only after the replacement loads successfully. The prior copy is kept in the reported backup directory. If two terminals start setup, let the first finish and retry. The installer checks UI source files, the lockfile and the built assets, including pages loaded on demand. Unchanged installs reuse the current build.
 
+**Keep the data folder private.** The relay can save device and session names, preferences and delivery receipts even with message storage off. Scheduled prompts are saved as plaintext for later delivery. Check [stored sessions and recovery](#stored-sessions-and-recovery) before sharing a backup.
+
 #### Sign in and connect another device
 
 - **Open your sessions on a browser or phone.** Use the viewer address and `viewerToken` from the same installation. A join QR contains a reusable secret. Treat it like a password. Use the URL-only option for screenshots or screen sharing. The default address works on this computer. See the private network instructions below before adding a phone.
@@ -173,6 +177,10 @@ npm run personal -- --workspace="../My project"
 - These settings govern folder browsing and remote launches. An already running Pi session, its tools and the session library have their own access. Keep viewer credentials private. The diagnostics report folder counts without exposing paths.
 
 The folder browser lets you switch roots. Large folders use pages of up to 500 entries. If a folder disappears, retry opens that same folder. You can also select a different root or return to the last folder.
+
+If a **tmux** session stays offline on first launch, look for a prompt on the computer running Pi. The web app can show an attach command for the exact session. Run it on that computer, check the folder and decide whether you trust it. In tmux, press `Ctrl+b`, release both keys, then press `d` to detach without stopping Pi. Check the conversation before sending a waiting draft again.
+
+**Working in two tabs.** An untouched editor can pick up the shared draft for the same conversation. If the tabs contain different edits, the page that detects the conflict keeps its version in that tab and displays a notice. Finish or copy that version before closing the tab, signing out or clearing local caches. If the browser reports an outage, queued texts wait for a fresh sign-in. Check the conversation before retrying a message whose delivery is uncertain.
 
 #### Stop or pause access
 
@@ -208,11 +216,16 @@ In `relay/config.json`, `cacheTotalMaxBytes` targets 96 MiB of recent message pa
 
 Pi keeps its own session files on the computer. The relay keeps recent messages in memory by default. Reopen the session in Pi with `pi --continue` in the same project, or use `pi --resume` to choose one. Existing session names, device information, preferences and delivery receipts can still be stored on the relay.
 
+**If you chose a custom Pi history folder**, keep `PI_CODING_AGENT_SESSION_DIR` consistent across your terminal and launcher. That variable takes precedence over Pi's `sessionDir`. A relative `sessionDir` is resolved from the project folder. Add the project itself with `--workspace` so the device can find its history. For a shared directory outside the projects, set the location in your own global Pi settings. A setting inside a project cannot expand the device library to an unrelated folder.
+
+If reopening fails, confirm which file is open in Pi. Keep the original at its original path and store backup copies outside the active history folder. When two files have the same session ID, Pi Remote may ask you to resolve the ambiguity. Preserve both files until you have checked them.
+
 If you need a separate disk copy of the messages, set `persistTranscripts` to `true` in `relay/config.json` and restart the relay. Check for a `PI_REMOTE_PERSIST_TRANSCRIPTS` override. Protect the data directory and keep the original Pi files. The relay maintains a copy of the current branch, with a default 256 MiB file budget per session and a separate retention policy. The browser normally loads up to 10,000 recent messages or 24 MiB. A short view alone does not mean the original is gone.
 
 - **Delivery records or settings are waiting for storage.** Run `npm run personal -- --diagnose`. Keep Pi open while checking free space and write access. If storage remains unavailable at shutdown the relay exits with an error identifying any unsaved tables. Check pending cancellations and messages in Pi after restart.
 - **Delivery records are unavailable.** Check the conversation on your computer before sending the same message again. Pi keeps a small recovery copy of recent receipts while it is running. The warning clears when the relay can verify and save them. Check disk space, folder access and any sync client that might replace files while the relay runs. Stop the relay before restoring a backup.
 - **Changing the personal account.** Only the configured profile runs its timers. Stop the relay before changing configuration and keep the original account and data directories together. Include the hidden `.pi-remote-profile.json` and `.profiles/` entries in backups. A different profile uses its own transcript directory. Switching back restores the original data and normal missed-run rules apply. A device registered under a different profile cannot join the current one. Check the account before pairing again. If old files have several possible owners the relay leaves them in place. Check the originals in Pi before any migration.
+- **The relay history file changed or is missing.** Keep Pi open. Pause any file sync on the relay computer. Preserve both versions. If a sync client temporarily moved the original, let it return to its original path and wait for the warning to clear. Check the latest reply in Pi before closing anything. If the warning stays, save a copy of your work in Pi first. Pending messages have a bounded memory buffer and may be lost on shutdown. Stop the relay before restoring a backup. Only one writer should manage the relay data directory.
 - **Saving is delayed.** Check free space and write access for the relay account. Keep Pi running while the relay retries. An interrupted write can lose unflushed data. If the retry buffer fills, confirm the missing messages in Pi.
 - **Saving is paused.** Stop the relay before repairing its files. Back up the entire affected directory, including numbered segments. Check the disk and restore missing or damaged files from a verified copy. Restart the relay and reopen the original in Pi. The updated extension can refresh the live view while preserving damaged files. It does not repair missing records on disk.
 - **Session at its storage limit.** New replies still reach live viewers. Keep the session in Pi. Start another session or check free space and review `persistMaxRoomBytes` before restarting. Raising the limit does not recover omitted records by itself.
@@ -261,6 +274,7 @@ Run `npm run personal` first. Close Pi, run `node deploy/attach.cjs --stop` and 
 #### Web updates and recovery
 
 - After updating this checkout run `npm run personal`. To request a fresh build use `npm run personal -- --rebuild`. If local build dependencies need replacing, the installer can use a separate directory to preserve developer packages.
+- For this web build, npm installs the development tools, platform-specific packages and local command links. Your npm settings stay unchanged. If an existing compiler fails, setup can retry once in a temporary directory. With an empty cache, reconnect to the npm registry and rerun the command. Keep your lockfile and any local packages.
 - Leave `.personal-web/` in place. It contains verified web builds outside the served directory. If an update stops midway, run the same setup command again. For manual edits made after a crash, save your version of the affected file before retrying.
 - To restore the previous web release run `npm run personal -- --rollback-web`, then refresh open pages. This only changes the web app. It preserves the relay, Pi, credentials, conversations and unrelated files in `web/`. The restored version stays selected across ordinary reruns until the web sources change or you use `--rebuild`.
 - The current and previous releases are kept so older pages can open settings during an upgrade. A tab older than that may need a reload. Save any unsent draft before refreshing.

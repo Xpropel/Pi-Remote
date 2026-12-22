@@ -156,6 +156,8 @@ One pending choice can survive a reload of the same tab, bound to relay, account
 
 For relays advertising `session.launch`, a new `harness_start` by directory can return `data.launchId`, a random 32-digit hexadecimal value. The extension echoes it for that first room, including reconnects, and drops it after a session change. An online room can include this value in the live roster. Match the device, canonical directory, launch ID and any returned room ID before delivering a waiting draft. A pending start can complete after its reply deadline. An older hidden runner can confirm its own session by RPC. An unconfirmed result leaves the draft unsent.
 
+A device using tmux can return an optional `data.tmuxSession` to help the user locate a pending trust prompt. The viewer constructs an exact local attach command only for a valid generated name. The user makes the trust decision on the host. Continue waiting for the matching online room before delivering a draft.
+
 The Pi instance ID has a separate purpose. A device receives `hostInstance` for its own online rooms to correlate them with local process records. The viewer roster omits it. Neither identifier grants access.
 
 ### 7.3 Device maintenance
@@ -171,6 +173,20 @@ Use `deviceId` for `device.ops`. The relay routes these commands to the device c
 A terminal response includes `operationStatus.state` of `succeeded` or `failed`. The optional `installedVersion` identifies an installed release even if a subsequent restart failed. `result.restarted` counts successful restarts and `result.failed` lists failures. A completed component update may need a separate Pi restart. Zero managed workers means the installation can complete without restarting Pi. Report the distinction to the user.
 
 The device keeps up to 16 previous results in memory. A pending supervised operation carries its ID across the requested restart. An unknown ID returns `operationUnavailable: true`. Report an unknown outcome and check the computer before repeating a change.
+
+### 7.4 Message storage and recovery
+
+The `room.storage` viewer capability enables the following optional room list fields. Older viewers still receive their usual room list. Omit cleared flags and never include a file path in a reason.
+
+| Field | Meaning | Viewer action |
+| --- | --- | --- |
+| `writePending: true` | A write or disk sync is waiting to be retried | Keep Pi running. Check disk space and permissions |
+| `writeConflict: true` with `writePending` | The file the relay opened is missing or has changed | Protect the original. Wait for the right file to return before closing the service |
+| `historyIncomplete: true` | Some history could not be indexed safely | Treat a snapshot as incomplete. Verify the original in Pi before any repair |
+| `receiptState: "pending"` | A delivery outcome is waiting to be saved | Keep Pi open while storage recovers |
+| `receiptState: "unavailable"` | Saved outcomes cannot be verified | Check the conversation before resending anything |
+
+Delivery receipts can be stored even with transcript persistence disabled. A pending write does not imply the model failed. A newly received room list clears flags omitted for that room. Never carry a warning across devices or sessions. The existing `fileCapped`, `fileWarned` and `dropped` fields continue to indicate capacity and lost records.
 
 ## 8. Development Conventions
 
