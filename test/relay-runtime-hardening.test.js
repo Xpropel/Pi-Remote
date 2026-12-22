@@ -231,6 +231,73 @@ test("relay mid-16: keyless in-flight command still invokes onResult after viewe
   assert.equal(relay.store.exists(target), false, "session removed from store");
 });
 
+test("a lost viewer before dispatch can verify its exact unsent message, without a lookup ever sending it", async (t) => {
+  const relay = await boot();
+  let release;
+  t.after(async () => {
+    release?.();
+    await relay.close();
+    fs.rmSync(relay.cfg.dataDir, { recursive: true, force: true });
+  });
+  const host = await localRoom(relay);
+  const first = await authedViewer(relay);
+  const ask = {
+    type: "command", room: ROOM, command: "prompt", id: "qid-1", dedupeKey: "once",
+    args: { cid: "queued-1", message: "First in queue" },
+  };
+  const receipts = relay.rooms.receipts;
+  const original = receipts.reserveSend;
+  receipts.reserveSend = function (...args) {
+    const claim = original.apply(this, args);
+    receipts.reserveSend = original;
+    const confirmed = claim.ready;
+    const gate = new Promise(done => { release = done; });
+    claim.ready = Promise.all([confirmed, gate]).then(([ok]) => ok);
+    return claim;
+  };
+  first.send(ask);
+  await until(() => release, "durability wait");
+  first.close();
+  await until(() => !relay.rooms.viewers.size, "original viewer left");
+  const next = await authedViewer(relay);
+  const lookup = async (override = {}) => {
+    const frame = { ...ask, lookupOnly: true, checkUnsent: true, ...override };
+    next.send(frame);
+    return next.type("ack", f => f.id === frame.id);
+  };
+  release();
+  for (const other of [
+    { id: "different" }, { command: "steer" }, { dedupeKey: "another" },
+    { args: { ...ask.args, message: "Something else" } }, { checkUnsent: false },
+  ]) {
+    const result = await lookup(other);
+    assert.equal(result.code, "result_unknown");
+    assert.equal(result.notForwarded, undefined);
+  }
+  const verified = await lookup();
+  assert.equal(verified.code, "offline");
+  assert.equal(verified.dedup, true);
+  assert.equal(verified.notForwarded, true);
+  assert.equal(host.frames.filter(f => f.type === "command").length, 0);
+
+  // Re-enter through the regular send path. A later lookup must see the
+  // real request and its result, never the earlier negative observation.
+  next.send({ ...ask, id: "qid-2" });
+  const copy = await host.type("command");
+  assert.deepEqual(copy.args, ask.args);
+  await next.type("command_accepted", f => f.id === "qid-2");
+  host.send({ type: "command_result", id: copy.id, room: ROOM, ok: true, data: { disposition: "started" } });
+  await next.type("ack", f => f.id === "qid-2");
+  const done = await lookup();
+  assert.equal(done.ok, true);
+  assert.equal(done.notForwarded, undefined);
+  relay.rooms.dedupe.clear();
+  const miss = await lookup();
+  assert.equal(miss.code, "result_unknown");
+  assert.equal(miss.notForwarded, undefined, "eviction must not reveal the earlier aborted attempt");
+  assert.equal(host.frames.filter(f => f.type === "command").length, 1);
+});
+
 test("a parked write stays result_unknown across host reconnect, while interrupted reads can retry", async (t) => {
   const { CommandChannel } = await import("../ui/src/relay/commands.ts");
   const relay = await boot();

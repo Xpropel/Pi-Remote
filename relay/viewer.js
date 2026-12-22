@@ -113,6 +113,9 @@ function sendCachedQueue(socket, room, config) {
 function startViewerServer(config, rooms, store, relayContext, onListening, onError) {
   const index = relayContext.index;
   const dispatches = new MessageDispatch(rooms, config, store);
+  // One recent, definitely unforwarded command per live room. Do not retain
+  // sockets or message bodies, or let an old attempt displace a real result.
+  const unforwardedByRoom = new WeakMap();
   const viewerBudget = createViewerBudget();
   rooms.viewerBudget = viewerBudget;
   const devices = relayContext.devices;
@@ -528,6 +531,7 @@ function startViewerServer(config, rooms, store, relayContext, onListening, onEr
   // terminal receipt is still the only proof that the message ran.
   function prepareSend(socket, room, cid, id) {
     if (!cid) return {};
+    if (unforwardedByRoom.get(room)?.cid === cid) unforwardedByRoom.delete(room);
     const claim = rooms.receipts.reserveSend(room, cid, true);
     if (claim.state === "reserved") return claim;
     const reasons = {
@@ -590,6 +594,13 @@ function startViewerServer(config, rooms, store, relayContext, onListening, onEr
     // A lookup is allowed to join a waiter or return a cached result only.
     // Missing, expired, differently scoped or evicted keys cannot start work.
     if (frame.lookupOnly === true) {
+      const last = frame.checkUnsent === true && room && unforwardedByRoom.get(room);
+      if (last && last.key === dedupeKey && last.id === origId && last.cid === commandArgs.cid &&
+          last.instance === room.instance && last.epoch === room.epoch && last.generation === room.generation &&
+          performance.now() < last.until) {
+        send(socket, { ...ackFrame(origId, false, { ...ackExtra, code: "offline", dedup: true }), notForwarded: true }, config);
+        return;
+      }
       send(socket, ackFrame(origId, false, {
         ...ackExtra, code: "result_unknown",
         error: "The previous result is unavailable. Check the session before retrying.",
@@ -603,8 +614,17 @@ function startViewerServer(config, rooms, store, relayContext, onListening, onEr
     }
     const handoff = MESSAGE_COMMANDS.has(cmdName) ? prepareSend(socket, room, commandArgs.cid, origId) : {};
     if (!handoff) return;
-    if (handoff.ready) return { handoff, dispatch };
+    if (handoff.ready) return { handoff, dispatch, viewerLeft };
     return dispatch();
+
+    function viewerLeft(job) {
+      if (!dedupeKey || !origId || origId.length > 128) return;
+      unforwardedByRoom.set(room, {
+        key: dedupeKey, id: origId, cid: commandArgs.cid,
+        instance: job.instance, epoch: job.epoch, generation: job.generation,
+        until: performance.now() + COMMAND_RECONCILE_GRACE_MS,
+      });
+    }
 
     function dispatch() {
       if (handoff.ready && rejectChangedTarget(socket, frame, room, origId)) {

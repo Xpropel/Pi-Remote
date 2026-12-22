@@ -27,6 +27,7 @@ type Pending = {
   sends: number
   retry: boolean
   parked: boolean
+  checkingUnsent?: boolean
   lostMessage: string
   /** Wait deadline for device-level commands: frontend cap before accept; relay timeoutMs + margin after command_accepted */
   deadlineAt: number | null
@@ -60,7 +61,7 @@ function roomFrame(id: string, room: string, command: string, args?: Record<stri
 
 const OPEN = 1
 
-export type CodedError = Error & { code: string; retryable?: boolean; data?: unknown }
+export type CodedError = Error & { code: string; retryable?: boolean; data?: unknown; notForwarded?: boolean }
 
 /** Channel-originated failures also carry codes (DOC/71 §2): missing response or unrecoverable disconnect → result_unknown (may have run); send failure → offline */
 function coded(code: string, message: string, retryable?: unknown): CodedError {
@@ -150,7 +151,7 @@ export class CommandChannel {
   }
 
   /** Handle ack; return whether it belonged to this channel. v4 failures always carry code (legacy relay may omit it, empty string) */
-  ack(msg: { id?: unknown; ok?: unknown; data?: unknown; error?: unknown; code?: unknown; retryable?: unknown }): boolean {
+  ack(msg: { id?: unknown; ok?: unknown; data?: unknown; error?: unknown; code?: unknown; retryable?: unknown; dedup?: unknown; notForwarded?: unknown }): boolean {
     const p = typeof msg.id === "string" ? this.pending.get(msg.id) : undefined
     if (!p) return false
     this.clear(p)
@@ -159,6 +160,15 @@ export class CommandChannel {
     else {
       const rawError = String(msg.error || t("Failed"))
       const error = coded(typeof msg.code === "string" ? msg.code : "", localizeServerMessage(rawError), msg.retryable)
+      if (msg.notForwarded === true) {
+        // An accepted command, ordinary failure or unsolicited hint can
+        // never authorize a second attempt at a write.
+        if (!p.checkingUnsent || p.acceptedUntil !== null || msg.dedup !== true || msg.code !== "offline") {
+          p.reject(coded("result_unknown", p.lostMessage))
+          return true
+        }
+        error.notForwarded = true
+      }
       ;(error as Error & { rawMessage?: string }).rawMessage = rawError
       // Keep the ack's structured detail on the rejection: the code alone
       // cannot always say WHY a command was refused (an encrypted room and
@@ -256,10 +266,12 @@ export class CommandChannel {
       this.fail(p, unsent(t("Connection unavailable")))
       return
     }
+    p.checkingUnsent = lookup && p.parked && p.acceptedUntil === null &&
+      (p.command === "prompt" || p.command === "steer" || p.command === "follow_up")
     p.parked = false
     p.sends += 1
     try {
-      const frame = lookup ? JSON.stringify({ ...JSON.parse(p.frame), lookupOnly: true }) : p.frame
+      const frame = lookup ? JSON.stringify({ ...JSON.parse(p.frame), lookupOnly: true, checkUnsent: p.checkingUnsent || undefined }) : p.frame
       if (!this.acceptsFrame(frame)) {
         this.fail(p, lookup ? coded("result_unknown", p.lostMessage) : coded("payload_too_large", payloadLimitMessage(), false))
         return

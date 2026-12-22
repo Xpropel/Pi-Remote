@@ -127,6 +127,12 @@ class MessageDispatch {
         }
         if (!this.current(job)) {
           handoff.onResult({ ok: false, code: "offline" });
+          // Only this branch knows the reservation finished and dispatch()
+          // was never called. A missing result after dispatch proves nothing.
+          if (plan.viewerLeft && socket.readyState !== 1 && !job.expired && !this.rooms.shuttingDown &&
+              performance.now() < job.deadline && handoff.current()) {
+            plan.viewerLeft(job);
+          }
           continue;
         }
         if (!handoff.current()) {

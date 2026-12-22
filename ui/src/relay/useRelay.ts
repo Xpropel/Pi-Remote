@@ -3,7 +3,7 @@ import type { UsageSnapshotFrame } from "@/pi/usage/types"
 import { bodySearchTargetsOf, mergeBodySearchReplies, type BodySearchReply } from "./bodySearch"
 import { incompleteHistoryText, rosterLimitText } from "./flowNotice"
 import { createRoomTraffic } from "./roomTraffic"
-import { CommandChannel, payloadLimitMessage } from "./commands"
+import { CommandChannel, payloadLimitMessage, type CodedError } from "./commands"
 import { clearHidden, hiddenFor, readDeletedSessions, withoutDeletedRooms, withoutDeletedSessions } from "./deletedSessions"
 import { composerFactsOf } from "./composerFacts"
 import { sessionTitleOf } from "./titleText"
@@ -3588,13 +3588,16 @@ export function useRelay(landing?: RelayLanding) {
         } catch (error) {
           const code = errorCode(error)
           if (OUTBOX_REQUEUE_CODES.has(code)) {
-            // Never reached pi: put back at head of queue and wait for link / device state change
-            await commitFlight({ type: "requeue", roomId, cid: entry.cid, owner })
+            const requeued = await commitFlight({ type: "requeue", roomId, cid: entry.cid, owner })
             dispatch({ type: "send-failed", cid: entry.cid, error: "", drop: true })
             if (roomRef.current !== roomId || !sameTarget(target, targetOf(roomId))) {
               startedTurn = false
               continue
             }
+            // A reconnect lookup can prove the old socket went away before
+            // dispatch. The new socket is already live. Reclaim the same
+            // queue head through storage, checking cancellations and receipts.
+            if (requeued && code === "offline" && (error as CodedError).notForwarded) continue
             outboxHoldRef.current = true
             return
           }

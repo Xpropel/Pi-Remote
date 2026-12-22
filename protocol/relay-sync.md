@@ -123,6 +123,23 @@ for automated write retries on the same relay. With an older relay it reports an
 unknown outcome instead of repeating a write. Reads can still run again. Repeating
 the same ID on one socket does not start a second timer or deliver two final replies.
 
+On a reconnect to the same process, a viewer can add `checkUnsent: true` to a
+lookup for a message it never saw accepted. If the original socket closed
+while the relay was saving the send reservation and the relay then abandoned
+that attempt **before dispatch**, the relay keeps one short-lived record per
+live room. The record contains identifiers and a request fingerprint. It does
+not contain message text. An exact match of the request ID, message ID,
+scoped deduplication key and session generation can return
+`ack{ok:false, code:"offline", dedup:true, notForwarded:true}`. This response
+allows the offline queue to reclaim the same message in order, after checking
+the current target, ownership, cancellation and receipts. The lookup itself
+cannot send a message.
+
+A new attempt for the same message invalidates the record. A real command
+result or in-flight request takes precedence. An expired or absent record,
+a relay restart or an older peer cannot establish that a message was never
+sent. The viewer keeps the ordinary unknown-outcome protection in those cases.
+
 The following table describes an ordinary request without the lookup flag.
 
 | Relay state | On retry with same key | Result |

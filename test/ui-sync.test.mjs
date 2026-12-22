@@ -426,6 +426,49 @@ test("CommandChannel: parks on disconnect and replays on reconnect to same relay
   assert.deepEqual(await p, { disposition: "queued" })
 })
 
+test("CommandChannel: only a reconnect lookup of an unaccepted message can verify it never went to the host", async () => {
+  for (const command of ["prompt", "steer", "follow_up"]) {
+    const ch = new CommandChannel()
+    const first = fakeSocket()
+    ch.attach(first)
+    ch.connected("boot", true)
+    const p = ch.command("r", command, { cid: "queued-1", message: "first" }, "lost", "once")
+    const frame = first.sent[0]
+    assert.equal(frame.checkUnsent, undefined)
+    ch.disconnected()
+    const next = fakeSocket()
+    ch.attach(next)
+    ch.connected("boot", true)
+    assert.deepEqual(next.sent, [{ ...frame, lookupOnly: true, checkUnsent: true }])
+    ch.ack({ id: frame.id, ok: false, code: "offline", dedup: true, notForwarded: true })
+    await assert.rejects(p, e => e.code === "offline" && e.notForwarded === true)
+    assert.equal(next.sent.length, 1, "the channel never starts a second write")
+  }
+})
+
+test("CommandChannel: an incomplete or contradictory not-forwarded hint leaves the outcome unknown", async () => {
+  for (const kind of ["normal", "accepted", "accepted after reconnect", "other command", "not cached", "unknown"]) {
+    const ch = new CommandChannel()
+    const first = fakeSocket()
+    ch.attach(first)
+    ch.connected("boot", true)
+    const p = ch.command("r", kind === "other command" ? "compact" : "prompt", { cid: "id" }, "lost", "once")
+    const { id } = first.sent[0]
+    if (kind === "accepted") ch.accepted(id, 500)
+    if (kind !== "normal") {
+      ch.disconnected()
+      const next = fakeSocket()
+      ch.attach(next)
+      ch.connected("boot", true)
+      assert.equal(next.sent.length, 1)
+      if (kind === "accepted" || kind === "other command") assert.equal(next.sent[0].checkUnsent, undefined)
+    }
+    if (kind === "accepted after reconnect") ch.accepted(id, 500)
+    ch.ack({ id, ok: false, code: kind === "unknown" ? "result_unknown" : "offline", dedup: kind !== "not cached", notForwarded: true })
+    await assert.rejects(p, e => e.code === "result_unknown" && !e.notForwarded)
+  }
+})
+
 test("CommandChannel: on relay restart (boot changed) replays read-only commands and fails writes as result_unknown", async () => {
   const ch = new CommandChannel({ acceptTimeoutMs: 1000, graceMs: 500 })
   ch.connected("boot1")
